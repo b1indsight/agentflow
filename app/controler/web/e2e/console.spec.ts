@@ -1524,68 +1524,72 @@ test("overview identifies coding paused without a PR", async ({ page }) => {
   });
 });
 
-test("Flow SSE moves a sibling into Inbox despite late pages, and repairs a reconnect gap", async ({
-  page,
-}) => {
-  const selected = { ...flow, reason: "", next_condition: "", sources: [] };
-  let sibling: FlowDetail = { ...selected, id: 43, title: "另一项任务" };
-  await mockFlows(page, () => [selected, sibling]);
-  let listReads = 0;
-  page.on("request", (request) => {
-    if (new URL(request.url()).pathname === "/api/flows") listReads++;
-  });
-  const counts = { queued: 0, running: 1, review: 0, blocked: 1, archived: 0 };
-  const item = {
-    ...sibling,
-    phase: "blocked",
-    lifecycle: "blocked",
-    state_version: 3,
-  };
-  const prefix = "1795856400000-000000000000000000";
-  const server = "eeab7756-8472-413c-bf9e-7d0b74c4c5e2";
-  const ready = `id: ${prefix}0-${server}\nevent: ready\ndata: {}\n\n`;
-  const finished = (
-    n: number,
-    card: typeof item | FlowDetail,
-    totals: typeof counts,
-  ) =>
-    `id: ${prefix}${n}-${server}\nevent: flow.job.finished.v1\ndata: ${JSON.stringify({ flow_id: sibling.id, payload: { job_id: n, kind: "initial", state: "done" }, board: { item: card, counts: totals } })}\n\n`;
-  let reconnect!: () => void;
-  const disconnected = new Promise<void>((resolve) => (reconnect = resolve));
-  let connections = 0;
-  await page.route("**/api/flow-events?**", async (route) => {
-    if (++connections > 1) await disconnected;
-    await route.fulfill({
-      contentType: "text/event-stream",
-      body:
-        connections === 1
-          ? `retry: 50\n${ready}${finished(1, item, counts)}: keep-alive\n\n`
-          : `retry: 60000\nevent: flow.result.v1\ndata: {}\n\n${finished(2, sibling, { ...counts, blocked: 0, archived: 1 })}`,
+for (const query of ["", "is:active"]) {
+  test(`Flow SSE moves a sibling despite late pages and replays after reconnect (filter: ${query || "all"})`, async ({
+    page,
+  }) => {
+    const selected = { ...flow, reason: "", next_condition: "", sources: [] };
+    const sibling: FlowDetail = { ...selected, id: 43, title: "另一项任务" };
+    await mockFlows(page, () => [selected, sibling]);
+    let listReads = 0;
+    page.on("request", (request) => {
+      if (new URL(request.url()).pathname === "/api/flows") listReads++;
     });
+    const prefix = "1795856400000-000000000000000000";
+    const server = "eeab7756-8472-413c-bf9e-7d0b74c4c5e2";
+    const ready = `id: ${prefix}0-${server}\nevent: ready\ndata: {}\n\n`;
+    const status = (lifecycle: string, micros: string) => ({
+      lifecycle,
+      updated_at: `2026-10-18T00:00:00.${micros}Z`,
+      current_attempt_id: sibling.current_attempt_id,
+      archive_reason: null,
+      archive_summary: null,
+    });
+    const frame = (n: number, name: string, payload: object, id = sibling.id) =>
+      `id: ${prefix}${n}-${server}\nevent: ${name}\ndata: ${JSON.stringify({ flow_id: id, payload })}\n\n`;
+    let reconnect!: () => void;
+    const disconnected = new Promise<void>((resolve) => (reconnect = resolve));
+    let connections = 0;
+    await page.route("**/api/flow-events", async (route) => {
+      if (++connections > 1) await disconnected;
+      await route.fulfill({
+        contentType: "text/event-stream",
+        body:
+          connections === 1
+            ? `retry: 50\n${ready}${frame(1, "flow.job.finished.v2", { job_id: 7, kind: "initial", state: "failed", status: status("blocked", "000001") })}: keep-alive\n\n`
+            : `retry: 60000\nevent: flow.result.v1\ndata: {}\n\n` +
+              frame(2, "flow.status.v1", {
+                status: status("archived", "000003"),
+              }) +
+              frame(3, "flow.status.v1", {
+                status: status("review", "000002"),
+              }) +
+              frame(
+                4,
+                "flow.status.v1",
+                { status: status("blocked", "000004") },
+                777,
+              ),
+      });
+    });
+    await page.goto(`/?q=${query}#flow/42/overview`);
+    // The running page still contains the old sibling, and the blocked page is empty.
+    await expect(
+      page.locator(".phase-running.rail-group .flow-tab"),
+    ).toHaveText([selected.title!]);
+    await expect(
+      page.locator(".phase-blocked.rail-group .flow-tab"),
+    ).toHaveText(sibling.title!);
+    await expect(page.locator(".rail-inbox .count")).toHaveText("1");
+    expect(listReads).toBe(5);
+    reconnect();
+    await expect(page.locator(".rail-inbox .count")).toHaveText("0");
+    await expect(
+      page.locator(".phase-archived.rail-group .flow-tab"),
+    ).toHaveText(query ? [] : [sibling.title!]);
+    expect(listReads).toBe(5);
   });
-  await page.goto("/#flow/42/overview");
-  // The running page still contains the old sibling, and the blocked page is empty.
-  await expect(page.locator(".phase-running.rail-group .flow-tab")).toHaveText([
-    selected.title!,
-  ]);
-  await expect(page.locator(".phase-blocked.rail-group .flow-tab")).toHaveText(
-    sibling.title!,
-  );
-  await expect(page.locator(".rail-inbox .count")).toHaveText("1");
-  expect(listReads).toBe(5);
-  sibling = {
-    ...sibling,
-    phase: "archived",
-    lifecycle: "archived",
-    state_version: 4,
-  };
-  reconnect();
-  await expect(page.locator(".phase-archived.rail-group .flow-tab")).toHaveText(
-    sibling.title!,
-  );
-  await expect(page.locator(".rail-inbox .count")).toHaveText("0");
-  expect(listReads).toBe(5);
-});
+}
 
 test("detail reads synchronize sidebar and board without reloading the page", async ({
   page,

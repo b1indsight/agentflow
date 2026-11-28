@@ -160,7 +160,7 @@ class ResultApplication:
         except ValueError:
             failure = InferenceFailure(code="invalid_response")
         with self.database.transaction() as tx:
-            self.inference.using(tx).complete_inference_result(job.id, failure=failure)
+            applied = self.inference.using(tx).complete_inference_result(job.id, failure=failure)
             current = self.jobs.using(tx).get_job(job.id)
             assert current is not None
             if (current.state is JobState.DONE and job.flow_id is not None
@@ -171,6 +171,8 @@ class ResultApplication:
                         and flow.current_attempt_id == inference.source_attempt_id):
                     assert isinstance(title, str)
                     self.flows.using(tx).set_title(flow.id, job.id, title.strip())
+        if applied and current.state in (JobState.DONE, JobState.FAILED):
+            emit_hook(self.plugins, "on_job_finished", job=current, state=current.state, flow=None)
         return current.state
 
     async def recover_pending_results(self, *, concurrency: int = 4, batch_size: int = 64) -> None:
@@ -259,6 +261,7 @@ class ResultApplication:
                     assert flow is not None
                     self.flows.using(tx).transition(flow, FlowEvent.RESULT_FAILED)
             if pending:
+                emit_hook(self.plugins, "on_flow_state", flow=flow)
                 raise ResultPending(failure)
         with self.flows.locked(plan.flow_id) as context:
             tx = context.database
@@ -302,6 +305,7 @@ class ResultApplication:
                 # must confirm stop/reclamation before releasing the binding.
                 self.flows.using(tx).try_archive(flow.id)
             flow = self.flows.using(tx).get_flow(flow.id) or flow
+        emit_hook(self.plugins, "on_job_finished", job=current, state=state, flow=flow)
         if not retired:
             self._after_commit(flow, current, plan, state)
         return state

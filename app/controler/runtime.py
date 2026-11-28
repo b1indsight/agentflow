@@ -178,7 +178,7 @@ class ServerRuntime:
     def startup(self) -> None:
         self.database.init_db()
         self.flow_events = FlowEventStream()
-        self.database.on_flow_events = self.flow_events.publish
+        self.service.plugins.register(self.flow_events)
         self.result_store.recover_claims()
         self.workers.recover_abandoned_assignments()
         self._tasks = [
@@ -303,5 +303,4 @@ class ServerRuntime:
                 try:
                     await self.access.close()
                 finally:
-                    self.database.on_flow_events = None
                     self.database.close()

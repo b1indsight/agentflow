@@ -12,7 +12,6 @@ from psycopg import Connection
 from psycopg.rows import class_row, dict_row
 from psycopg_pool import ConnectionPool
 
-from app.communication.flow_events import DisplayEvent
 from app.domain.models import Flow, Job, utcnow
 from app.persistence.console_schema import CONSOLE_FACTS_VIEW
 from app.persistence.records import Row
@@ -143,8 +142,6 @@ class Database:
         self._clock = clock
         self.lease_duration = lease_duration
         self.recovery_grace = recovery_grace
-        self.on_flow_events: Callable[[list[DisplayEvent]], None] | None = None
-        self._finished_jobs: list[DisplayEvent] = []
         self._bound_connection: Connection[Row] | None = None
         self._transaction_closed = False
         self._read_snapshot = False
@@ -181,24 +178,10 @@ class Database:
         with self.connection() as connection, connection.transaction():
             bound = copy(self)
             bound._bound_connection = connection
-            bound._finished_jobs = []
             try:
                 yield bound
             finally:
                 bound._transaction_closed = True
-        if self._bound_connection is not None:
-            # A successful savepoint can still be rolled back by its parent.
-            self._finished_jobs.extend(bound._finished_jobs)
-        elif bound._finished_jobs and (notify := self.on_flow_events) is not None:
-            notify(bound._finished_jobs)
-
-    def job_finished(self, flow_id: int, job_id: int, kind: str, state: str) -> None:
-        """Hold a display notice until the outer workflow transaction commits."""
-        if self._bound_connection is None or self._transaction_closed:
-            raise RuntimeError("job completion requires an active workflow transaction")
-        if self.on_flow_events is not None:
-            self._finished_jobs.append(DisplayEvent(event_type="flow.job.finished.v1", flow_id=flow_id,
-                                                   payload={"job_id": job_id, "kind": kind, "state": state}))
 
     @contextmanager
     def read_snapshot(self) -> Iterator[Database]:

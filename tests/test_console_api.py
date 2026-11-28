@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import aclosing
@@ -23,6 +22,7 @@ from app.controler.console.events import flow_events
 from app.controler.console.sync import ConsoleSynchronizer
 from app.controler.workflow.service import ControlService
 from app.domain.flow_policy import FlowEvent
+from app.domain.inference_models import InferenceMessage, InferenceTask
 from app.domain.models import (
     ArchiveReason,
     DeliveryState,
@@ -59,6 +59,7 @@ def console_runtime(store):
         access=issuer.auth,
         issuer=issuer,
         metrics=Metrics(),
+        service=ControlService(database=store._db),
         startup=lambda: None,
         shutdown=issuer.auth.close,
         console=ConsoleSynchronizer(SimpleNamespace(), SimpleNamespace(), database=store._db),
@@ -307,40 +308,36 @@ async def streaming_console(server_runtime, monkeypatch):
 
 
 async def test_flow_stream_replays_committed_job_ends_after_last_event_id(streaming_console, store):
-    # Two tabs disconnect at different points. Reopening either must not skip a job
-    # (even on the same flow), repeat the cursor, or publish a rolled-back finish.
-    flow = store.flows.create_flow("owner/repo", 7, 42)
-    register_worker(store, "worker-1", repo=flow.repo, epoch="epoch")
-    first = enqueue_job(store, flow.id, JobKind.INITIAL)
-    assert store.assignments.assign_job("worker-1", "token", "epoch").id == first.id
-    second = enqueue_job(store, flow.id, JobKind.REVISION)
+    # A failed result and a subsequent bulk cancellation replay their own state,
+    # even though a fresh read at replay time would show only the archive.
+    flow, first = running(store)
     expires = int(time.time()) + 60
-    console = ConsoleStore(store.database)
 
-    def stream(cursor=None, query=""):
-        return aclosing(flow_events(streaming_console, console.watch_flows(query), expires, cursor))
+    def stream(cursor=None):
+        return aclosing(flow_events(streaming_console.flow_events, expires, cursor))
 
     async with asyncio.timeout(5), stream() as board:
         baseline, ready, _ = (await anext(board)).splitlines()[:3]
         assert ready == "event: ready"
         start = baseline.removeprefix("id: ")
-        apply_flow_event(store, flow, FlowEvent.RESULT_FAILED)
-        assignments = streaming_console.assignments
-        with pytest.raises(ValueError, match="roll back"), streaming_console.database.transaction() as tx:
-            assignments.using(tx).retire_queued_work(flow.id)
-            raise ValueError("roll back")
-        assert assignments.finish_assignment(first.id, "worker-1", "token", JobState.DONE, "epoch")
+        await streaming_console.coordinator.fail(first, "worker failed")
         frame = await anext(board)
         identity, name, data = frame.splitlines()[:3]
         last_id = identity.removeprefix("id: ")
-        assert name == "event: flow.job.finished.v1"
+        assert name == "event: flow.job.finished.v2"
         event = json.loads(data.removeprefix("data: "))
-        assert event["flow_id"] == flow.id and event["board"]["item"]["phase"] == "blocked"
-        assert event["payload"] == {"job_id": first.id, "kind": "initial", "state": "done"}
+        payload = event["payload"]
+        assert event["flow_id"] == flow.id and payload["status"]["lifecycle"] == "blocked"
+        assert (payload["job_id"], payload["kind"], payload["state"]) == (first.id, "initial", "failed")
 
-    assert not assignments.finish_assignment(first.id, "worker-1", "token", JobState.DONE, "epoch")
-    assignments.retire_queued_work(flow.id)
-    async with asyncio.timeout(5), stream(start) as all_events, stream(last_id, "status:queued") as resumed:
+    assert await streaming_console.results.apply(first.id) is JobState.FAILED
+    enqueue_job(store, flow.id, JobKind.INITIAL)
+    enqueue_job(store, flow.id, JobKind.REVISION)
+    # Cancelling queued inference can itself archive this attempt during cleanup.
+    store.inference.enqueue_inference(InferenceTask(messages=[InferenceMessage(role="user", content="name")]),
+                                      flow_id=flow.id)
+    await asyncio.to_thread(streaming_console.service.cancel, flow)
+    async with asyncio.timeout(5), stream(start) as all_events, stream(last_id) as resumed:
         replay = (await anext(all_events)).splitlines()
         assert replay[:2] == [identity, name]
         assert json.loads(replay[2].removeprefix("data: "))["payload"] == event["payload"]
@@ -349,23 +346,23 @@ async def test_flow_stream_replays_committed_job_ends_after_last_event_id(stream
         stamp, seq, server = final.split("-", 2)
         assert int(stamp) > 0 and int(seq) == 2 and server == start.split("-", 2)[2]
         identity, name, data = (await anext(resumed)).splitlines()[:3]
-        assert identity == f"id: {final}" and name == "event: flow.job.finished.v1"
+        assert identity == f"id: {final}" and name == "event: flow.status.v1"
         event = json.loads(data.removeprefix("data: "))
-        assert event["payload"] == {"job_id": second.id, "kind": "revision", "state": "failed"}
-        assert event["board"]["item"] is None and event["board"]["counts"]["blocked"] == 0
+        assert event["payload"]["status"]["lifecycle"] == store.flows.get_flow(flow.id).state == "archived"
     async with stream(last_id.replace(server, str(uuid4()))) as reset:
         assert await anext(reset) == f"id: {final}\nevent: ready\ndata: {{}}\n\n"
 
 
 async def test_flow_stream_replay_window_without_database():
-    event = DisplayEvent(event_type="flow.job.finished.v1", flow_id=7, payload={"job_id": 9})
+    event = DisplayEvent(event_type="flow.job.finished.v2", flow_id=7, payload={"job_id": 9})
     server = FlowEventStream()
     async with asyncio.timeout(5):
         live = server.after(None)
         baseline, _ = await anext(live)
-        server.publish([event])
+        server.publish(event)
         first, _ = await anext(live)
-        server.publish([event] * REPLAY_LIMIT)
+        for _ in range(REPLAY_LIMIT):
+            server.publish(event)
         replay = [await anext(live) for _ in range(REPLAY_LIMIT)]
         head = replay[-1][0]
         # The first cursor can still resume; a tab one event further behind needs a snapshot.
@@ -383,27 +380,26 @@ async def test_flow_stream_heartbeats_and_only_notifies_for_serve_jobs(streaming
     assert events.KEEP_ALIVE_SECONDS == 15
     monkeypatch.setattr(events, "KEEP_ALIVE_SECONDS", 0.1)
     async with asyncio.timeout(15), aclosing(flow_events(
-        streaming_console, ConsoleStore(store.database).watch_flows(""), int(time.time()) + 60, None
+        streaming_console.flow_events, int(time.time()) + 60, None
     )) as stream:
         assert "event: ready" in await anext(stream)
         assert await anext(stream) == ": keep-alive\n\n"
         flow = store.flows.create_flow("owner/repo", 7, 42)
-        cli_job = enqueue_job(store, flow.id, JobKind.INITIAL)
-        writer = await asyncio.create_subprocess_exec(
-            sys.executable, "-c", "from app.persistence.store import Store\n"
-            "s = Store(input()); s.assignments.retire_queued_work(int(input())); s.close()",
-            stdin=asyncio.subprocess.PIPE,
-        )
-        await writer.communicate(f"{store.database_url}\n{flow.id}\n".encode())
-        assert writer.returncode == 0
-        assert store.jobs.get_job(cli_job.id).state == JobState.FAILED
-        # The CLI commit is visible on read, but only the local commit should wake the tab.
-        job = enqueue_job(store, flow.id, JobKind.REVISION)
-        await asyncio.to_thread(streaming_console.assignments.retire_queued_work, flow.id)
+        # An independent CLI service and a direct write through serve's own DB
+        # cannot publish. A failed business command must stay silent too.
+        ControlService(database=store.database).cancel(flow)
+        other = store.flows.create_flow("owner/repo", 8, 42)
+        enqueue_job(store, other.id, JobKind.INITIAL)
+        streaming_console.assignments.retire_queued_work(other.id)
+        with pytest.raises(ValueError, match="conclusion"):
+            streaming_console.service.finish(other, reason=ArchiveReason.SUCCEEDED, summary="",
+                                             expected_attempt_id=other.required_attempt_id)
+        streaming_console.service.cancel(other)
         while (frame := await anext(stream)).startswith(":"):
             pass
-        assert "event: flow.job.finished.v1" in frame
-        assert json.loads(frame.split("data: ")[1])["payload"]["job_id"] == job.id
+        assert "event: flow.status.v1" in frame
+        assert json.loads(frame.split("data: ")[1])["flow_id"] == other.id
+        assert await anext(stream) == ": keep-alive\n\n"
 
 
 def test_console_and_every_public_read_require_owner_before_io(console_runtime, store):
@@ -437,7 +433,6 @@ def test_console_and_every_public_read_require_owner_before_io(console_runtime, 
         for path in paths:
             assert client.get(path, headers={"If-None-Match": "anything"}).status_code == 401
         headers = console_runtime.issuer.headers()
-        assert client.get("/api/flow-events?q=status:invalid", headers=headers).status_code == 422
         response = client.get("/api/flows?q=repo:owner/repo", headers=headers)
         assert response.status_code == 200
         assert response.headers["cache-control"] == "no-store"

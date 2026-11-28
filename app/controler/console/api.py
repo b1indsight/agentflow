@@ -134,9 +134,9 @@ async def repos(
 
 
 @router.get("/flow-events", response_class=StreamingResponse)
-async def events(request: Request, q: str = Query(default="", max_length=2000)) -> StreamingResponse:
+async def events(request: Request) -> StreamingResponse:
     runtime: ServerRuntime = request.app.state.runtime
-    frames = flow_events(runtime, ConsoleStore(runtime.database).watch_flows(q), request.state.owner_expires_at,
+    frames = flow_events(runtime.flow_events, request.state.owner_expires_at,
                          request.headers.get("last-event-id"))
     return StreamingResponse(frames, media_type="text/event-stream", headers={"X-Accel-Buffering": "no"})
 
@@ -279,7 +279,7 @@ async def archive(request: Request, flow_id: FlowId, body: ArchiveRequest) -> Fl
         if flow is None:
             raise ConsoleFailure("flow_not_found", 404)
         try:
-            ControlService(database=runtime.database, jobs_available=notify_jobs).finish(
+            ControlService(runtime.service.plugins, notify_jobs, database=runtime.database).finish(
                 flow,
                 reason=body.reason,
                 summary=body.summary,
@@ -333,6 +333,7 @@ async def retry(request: Request, flow_id: FlowId, body: RetryRequest) -> FlowDe
         if flow is None:
             raise ConsoleFailure("flow_not_found", 404)
         service = ControlService(
+            plugins=runtime.service.plugins,
             database=runtime.database,
             jobs_available=notify_jobs,
         )

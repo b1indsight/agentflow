@@ -4,13 +4,21 @@ from __future__ import annotations
 
 import pluggy
 
-from app.domain.models import Flow
+from app.domain.models import Flow, Job, JobState
 
 hookspec = pluggy.HookspecMarker("agentflow")
 hookimpl = pluggy.HookimplMarker("agentflow")
 
 
 class FlowHooks:
+    @hookspec
+    def on_flow_state(self, flow: Flow) -> None:
+        """A business operation committed the Flow's final lifecycle state."""
+
+    @hookspec
+    def on_job_finished(self, job: Job, state: JobState, flow: Flow | None) -> None:
+        """A known Job finished; include the resulting Flow when the caller has it."""
+
     @hookspec
     def on_flow_start(self, flow: Flow) -> None:
         """flow 进入 CODING 时。"""

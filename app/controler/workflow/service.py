@@ -179,10 +179,11 @@ class ControlService:
                 flows_tx.transition(fresh, FlowEvent.FINALIZATION_REQUESTED)
                 stops_tx.request(fresh.id)
                 self.assignments.using(tx).retire_queued_work(fresh.id)
-                flows_tx.try_archive(fresh.id)
+                fresh = flows_tx.try_archive(fresh.id) or fresh
         if merged:
             self.notify_merge(fresh)
         else:
+            self.notify_flow_state(fresh)
             self._jobs_available()
         logger.info("flow {} finalization requested", flow.id)
 
@@ -250,7 +251,7 @@ class ControlService:
                 delivery_id, "pull_request", flow.id, payload
             ):
                 return
-            close_delivery(
+            fresh = close_delivery(
                 fresh,
                 delivery,
                 deliveries=deliveries,
@@ -258,6 +259,7 @@ class ControlService:
                 stops=self.stops.using(tx),
                 assignments=self.assignments.using(tx),
             )
+        self.notify_flow_state(fresh)
         self._jobs_available()
 
     def on_merged(self, flow: Flow, delivery_id: str, payload: dict) -> None:
@@ -301,6 +303,7 @@ class ControlService:
 
     def notify_merge(self, flow: Flow) -> None:
         """Notify plugins and workers only after merge facts and archive work have committed."""
+        self.notify_flow_state(flow)
         self._fire("on_merged", flow=flow)
         if flow.state is FlowState.ARCHIVED:
             self._fire("on_archived", flow=flow)
@@ -486,28 +489,29 @@ class ControlService:
                     )
                 if fresh.archive_reason is not None:
                     flows_tx.transition(fresh, FlowEvent.RETRY_REQUESTED)
-                    flows_tx.try_archive(fresh.id)
-                    return True
-                # Recovery may have failed the Flow before its queued work was swept.
-                assignments_tx.retire_queued_work(fresh.id)
-                failed_job = jobs_tx.latest_failed_job(fresh.id)
-                kind = failed_job.kind if failed_job is not None else JobKind.INITIAL
-                delivery = deliveries_tx.get_delivery(fresh.id)
-                if delivery is not None and delivery.supersedes(kind):
-                    raise RetryRejected(
-                        "retry_delivery_merged", "a merged PR cannot retry coding or review jobs"
-                    )
-                flows_tx.transition(fresh, FlowEvent.RETRY_REQUESTED)
-                if failed_job is not None and kind is JobKind.REVISION:
-                    notes = (AgentInputStore(tx).take(fresh)
-                             if (failed_job.payload or {}).get("purpose") != "answer" else [])
-                    self._retry_revision(tx, fresh, failed_job, notes)
+                    fresh = flows_tx.try_archive(fresh.id) or fresh
                 else:
-                    jobs_tx.enqueue_job(fresh, kind, payload=failed_job.payload if failed_job else (
-                        {"issue_number": fresh.issue_number} if fresh.issue_number is not None else {}))
-        if fresh.state is FlowState.ARCHIVED:
+                    # Recovery may have failed the Flow before its queued work was swept.
+                    assignments_tx.retire_queued_work(fresh.id)
+                    failed_job = jobs_tx.latest_failed_job(fresh.id)
+                    kind = failed_job.kind if failed_job is not None else JobKind.INITIAL
+                    delivery = deliveries_tx.get_delivery(fresh.id)
+                    if delivery is not None and delivery.supersedes(kind):
+                        raise RetryRejected(
+                            "retry_delivery_merged", "a merged PR cannot retry coding or review jobs"
+                        )
+                    flows_tx.transition(fresh, FlowEvent.RETRY_REQUESTED)
+                    if failed_job is not None and kind is JobKind.REVISION:
+                        notes = (AgentInputStore(tx).take(fresh)
+                                 if (failed_job.payload or {}).get("purpose") != "answer" else [])
+                        self._retry_revision(tx, fresh, failed_job, notes)
+                    else:
+                        jobs_tx.enqueue_job(fresh, kind, payload=failed_job.payload if failed_job else (
+                            {"issue_number": fresh.issue_number} if fresh.issue_number is not None else {}))
+        if fresh.state is FlowState.ARCHIVED and delivery is not None and delivery.state is DeliveryState.MERGED:
             self.notify_merge(fresh)
         else:
+            self.notify_flow_state(fresh)
             self._jobs_available()
         return True
 
@@ -544,6 +548,9 @@ class ControlService:
 
     def notify_jobs(self) -> None:
         self._jobs_available()
+
+    def notify_flow_state(self, flow: Flow) -> None:
+        self._fire("on_flow_state", flow=flow)
 
     def list_workers(self) -> list[WorkerView]:
         views: list[WorkerView] = []

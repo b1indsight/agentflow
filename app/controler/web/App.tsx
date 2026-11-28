@@ -62,7 +62,7 @@ import { Button } from "./components/ui/button";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "./components/ui/tabs";
 import type {
   FlowDetail,
-  FlowJobFinishedV1,
+  FlowStatus,
   FlowSummary,
   JobSummary,
   Phase,
@@ -73,8 +73,41 @@ import { focusableControls } from "./focus";
 
 const FileViewer = lazy(() => import("./FileViewer"));
 
+// Date.parse alone loses ordering between two commits in the same millisecond.
+function timestamp(value: string) {
+  const fraction = value.match(/\.(\d+)/)?.[1] ?? "";
+  return Date.parse(value) * 1000 + Number(fraction.padEnd(6, "0").slice(3, 6));
+}
+
+function supersedes(status: FlowStatus, old?: FlowStatus) {
+  if (!old) return true;
+  if (status.current_attempt_id !== old.current_attempt_id)
+    return status.current_attempt_id > old.current_attempt_id;
+  // An archived attempt cannot reopen. Only resume can create a later attempt.
+  if ((status.lifecycle === "archived") !== (old.lifecycle === "archived"))
+    return status.lifecycle === "archived";
+  return timestamp(status.updated_at) >= timestamp(old.updated_at);
+}
+
+function applyStatus(row: FlowSummary, status?: FlowStatus): FlowSummary {
+  if (!status || !supersedes(status, row)) return row;
+  const { lifecycle } = status;
+  let action = lifecycle === row.lifecycle ? row.action : "unknown";
+  if (lifecycle === "blocked")
+    action = status.archive_reason ? "archive_blocked" : "execution_failed";
+  if (lifecycle === "finalizing" || lifecycle === "archived")
+    action = lifecycle;
+  return {
+    ...row,
+    ...status,
+    phase: lifecycle === "finalizing" ? "running" : lifecycle,
+    action,
+    worker_historical: lifecycle === "archived" || row.worker_historical,
+  };
+}
+
 type Column = {
-  items: FlowSummary[];
+  items: (FlowSummary & { status?: FlowStatus })[];
   next: string | null;
   more: boolean;
   busy: boolean;
@@ -1677,8 +1710,12 @@ export default function App() {
     const search = parseSearch(query, []);
     for (const [phase] of phases) {
       for (const row of pages[phase].items) {
-        const updated = updates.get(row.id);
-        if (!updated || updated.state_version <= row.state_version) continue;
+        const detail = updates.get(row.id);
+        const updated = applyStatus(
+          detail && detail.state_version > row.state_version ? detail : row,
+          row.status,
+        );
+        if (updated === row) continue;
         const visible = search.ok && matchesSearch(search.query, updated);
         const source = columns[phase];
         if (visible && phase === updated.phase) {
@@ -1706,7 +1743,10 @@ export default function App() {
     return { columns, counts };
   }, [pages, pageCounts, updates, query]);
   const boardRequests = useRef(
-    new Map<Phase, { controller: AbortController; changed: Set<number> }>(),
+    new Map<
+      Phase,
+      { controller: AbortController; changed: Map<number, FlowStatus> }
+    >(),
   );
   useEffect(() => {
     const sync = () => {
@@ -1741,7 +1781,7 @@ export default function App() {
     if ((prior.busy || !prior.more) && !reset) return;
     boardRequests.current.get(phase)?.controller.abort();
     const c = new AbortController();
-    const changed = new Set<number>();
+    const changed = new Map<number, FlowStatus>();
     boardRequests.current.set(phase, { controller: c, changed });
     setColumns((x) => ({
       ...x,
@@ -1765,10 +1805,12 @@ export default function App() {
       .then((page) => {
         if (c.signal.aborted) return;
         const first = reset || prior.next === null;
-        if (first && !changed.size)
-          setCounts((x) => ({ ...x, [phase]: page.counts[phase] }));
-        // A delayed page must not restore a card already moved by the stream.
-        let items = page.items.filter((item) => !changed.has(item.id));
+        if (first) setCounts((x) => ({ ...x, [phase]: page.counts[phase] }));
+        // An event may arrive before the page containing its card.
+        let items = page.items.map((item) => ({
+          ...item,
+          status: changed.get(item.id),
+        }));
         if (!first) {
           // A move inferred from a detail read can reappear below the old cursor.
           // Keep its original membership as the baseline for the count adjustment.
@@ -1782,9 +1824,7 @@ export default function App() {
           });
         }
         setColumns((x) => {
-          const keep = first
-            ? x[phase].items.filter((row) => changed.has(row.id))
-            : x[phase].items;
+          const keep = first ? [] : x[phase].items;
           return {
             ...x,
             [phase]: {
@@ -1819,43 +1859,38 @@ export default function App() {
       setUpdates(new Map());
       phases.forEach(([p]) => load(p, true));
     };
-    const events = new EventSource(
-      `/api/flow-events?${new URLSearchParams({ q: query })}`,
-    );
+    const events = new EventSource("/api/flow-events");
     events.addEventListener("ready", snapshot); // Only a new or invalid cursor needs a snapshot.
     events.onerror = () => {
       if (!initialized) snapshot(); // Keep manual reads usable without SSE.
     };
-    events.addEventListener(
-      "flow.job.finished.v1",
-      (event: MessageEvent<string>) => {
-        const {
-          flow_id,
-          board: { item, counts },
-        }: FlowJobFinishedV1 = JSON.parse(event.data);
-        boardRequests.current.forEach(({ changed }) => changed.add(flow_id));
-        setCounts(counts);
-        setColumns((prior) => {
-          const next = { ...prior };
-          for (const [phase] of phases) {
-            if (
-              item?.phase !== phase &&
-              !prior[phase].items.some((row) => row.id === flow_id)
-            )
-              continue;
-            const items = prior[phase].items.filter(
-              (row) => row.id !== flow_id,
-            );
-            if (item?.phase === phase) {
-              items.push(item);
-              items.sort((a, b) => b.id - a.id);
-            }
-            next[phase] = { ...prior[phase], items };
-          }
-          return next;
-        });
-      },
-    );
+    const onStatus = (event: MessageEvent<string>) => {
+      const {
+        flow_id,
+        payload: { status },
+      }: { flow_id: number; payload: { status: FlowStatus | null } } =
+        JSON.parse(event.data);
+      if (!status) return;
+      boardRequests.current.forEach(({ changed }) => {
+        if (supersedes(status, changed.get(flow_id)))
+          changed.set(flow_id, status);
+      });
+      setColumns((prior) => {
+        let next = prior;
+        for (const [phase] of phases) {
+          const col = prior[phase];
+          const index = col.items.findIndex((row) => row.id === flow_id);
+          if (index < 0 || !supersedes(status, col.items[index].status))
+            continue;
+          const items = col.items.slice();
+          items[index] = { ...items[index], status };
+          next = { ...next, [phase]: { ...col, items } };
+        }
+        return next;
+      });
+    };
+    events.addEventListener("flow.status.v1", onStatus);
+    events.addEventListener("flow.job.finished.v2", onStatus);
     return () => {
       events.close();
       boardRequests.current.forEach(({ controller }) => controller.abort());
