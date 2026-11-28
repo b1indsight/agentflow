@@ -95,12 +95,6 @@ def _pending_schema_updates(connection: Connection[Row], relations: dict[str, st
             require_worker_key(connection)
             updates = [ddl for column, ddl in COLUMN_ADDITIONS.items() if column not in columns]
             if connection.execute(
-                "SELECT 1 FROM pg_trigger WHERE (tgrelid,tgname) IN "
-                "(('jobs'::regclass,'console_job_finished'),('console_flows'::regclass,'console_notify_flow'))"
-            ).fetchone():
-                updates.append("DROP TRIGGER IF EXISTS console_job_finished ON jobs; "
-                               "DROP TRIGGER IF EXISTS console_notify_flow ON console_flows;")
-            if connection.execute(
                 "SELECT 1 WHERE strpos(pg_get_viewdef('console_facts'::regclass), quote_literal('awaiting_input')) = 0"
             ).fetchone():
                 updates.append(CONSOLE_FACTS_VIEW)
