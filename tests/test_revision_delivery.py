@@ -103,7 +103,7 @@ async def revision_workspace(tmp_path):
         branch="flow/1", base_branch="main", pr_number=17, expected_head_sha=sha, previous_head_sha=sha,
         session_id="session-1", session_generation=0, instruction="Fix the feedback", feedback=[],
         task_content="Original task\n\nOriginal requirements",
-        previous_summary="", open_points=[],
+        previous_summary="",
     )
     secret = AssignmentSecret(push=PushSecret(
         repository="owner/repo", token=SecretStr("fresh-token"),
@@ -875,7 +875,6 @@ async def test_thread_mapping_errors_stay_local_without_consuming_feedback(revis
     assert [(f.item_id, f.version) for f in store.reviews.pending(job.flow_id)] == [
         (f.item_id, f.version) for f in task.feedback
     ]
-    assert store.reviews.for_job(job).open_points
     assert store.reviews.for_job(job).state.value == "waiting"
     assert github.comments == ["修订交付（无新提交）：Already satisfied"]
     assert github.thread_replies == github.review_requests == []

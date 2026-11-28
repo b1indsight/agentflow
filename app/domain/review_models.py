@@ -45,7 +45,7 @@ class BatchState(StrEnum):
 
 
 class ReviewBatch(BaseModel):
-    """Frozen feedback and unresolved questions shared by every stage of a review batch."""
+    """Frozen feedback shared by every stage of a review batch."""
 
     id: int
     flow_id: int
@@ -55,16 +55,7 @@ class ReviewBatch(BaseModel):
     job_id: int | None
     inference_job_id: int | None = None
     feedback: list[ReviewFeedback]
-    open_points: list[str]
     created_at: datetime
     context: ReviewContext | None = None
     threads: ReviewThreads | None = None
     decision: JudgeDecision | None = None
-
-    @property
-    def discussion(self) -> str:
-        """Render frozen feedback for an authorized direct revision."""
-        text = "\n".join(f"{item.author}: {item.body}" for item in self.feedback)
-        if self.open_points:
-            text += "\nUnresolved questions:\n" + "\n".join(self.open_points)
-        return text

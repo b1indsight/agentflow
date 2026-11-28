@@ -495,7 +495,7 @@ class ResultApplication:
             flows_tx.transition(flow, FlowEvent.DELIVERY_APPLIED)
         if plan.batch_id is not None and plan.batch_state is not None:
             consumed = plan.consumed
-            batch_state, open_points = plan.batch_state, list(plan.open_points)
+            batch_state = plan.batch_state
             addressed_by = None
             if plan.revision is not None:
                 records = result_store_tx.list_effects(plan.job_id)
@@ -504,21 +504,16 @@ class ResultApplication:
                            and r.receipt is not None and r.receipt.pending_reason
                            for f in r.payload.feedback_refs}
                 consumed = [f for f in consumed if (f.item_id, f.version) not in blocked]
-                if plan.revision_purpose == "answer" and any(
-                    r.receipt is not None and r.receipt.pending_reason for r in records
-                ):
-                    consumed = []
-                open_points.extend(r.receipt.pending_reason for r in records
-                                   if r.receipt is not None and r.receipt.pending_reason)
-                if open_points:
+                if any(r.receipt is not None and r.receipt.pending_reason for r in records):
+                    if plan.revision_purpose == "answer":
+                        consumed = []
                     batch_state = BatchState.WAITING
                 assert plan.revision.commit_sha is not None
                 assert plan.delivery is not None and plan.delivery.head_sha is not None
                 head = (frozen_revision(job).expected_head_sha if plan.revision_purpose == "answer"
                         else plan.revision.commit_sha)
                 addressed_by = (head, job.id)
-            reviews_tx.complete(plan.batch_id, batch_state, consumed, list(dict.fromkeys(open_points)),
-                                addressed_by=addressed_by)
+            reviews_tx.complete(plan.batch_id, batch_state, consumed, addressed_by=addressed_by)
 
     @staticmethod
     def _commit_initial_delivery(

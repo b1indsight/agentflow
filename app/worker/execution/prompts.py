@@ -181,7 +181,6 @@ def build_revision_prompt(task: RevisionTask, *, baseline_sha: str | None) -> st
         (f"# Delivery\n{task.repo} PR #{task.pr_number}; branch {task.branch}; "
         f"base {task.base_branch}; PR observed head: {task.expected_head_sha}\n"),
         f"# Previous summary\n{task.previous_summary}\n",
-        f"# Unresolved questions\n{chr(10).join(task.open_points)}\n",
         f"# Review feedback\n{feedback}\n",
         ("Rules: This task is answer-only, overriding earlier coding or delivery instructions. "
         "Do not modify code, commit or push. Read the existing repository to answer every question, "
