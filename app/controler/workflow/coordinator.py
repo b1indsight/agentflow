@@ -102,10 +102,10 @@ class JobCoordinator:
         verdict = decision.verdict
         if context.limitations or decision.failure:
             verdict = TriageVerdict(verdict=Verdict.WAIT, reason=decision.failure
-                or "incomplete-context", open_points=verdict.open_points)
+                or "incomplete-context")
         elif verdict.verdict is Verdict.REVISE and verdict.confidence < self.settings.confidence_threshold:
             verdict = TriageVerdict(verdict=Verdict.WAIT, confidence=verdict.confidence,
-                reason=f"low-confidence: {verdict.reason}"[:2000], open_points=verdict.open_points)
+                reason=f"low-confidence: {verdict.reason}"[:2000])
         # Remote reads can outlive close/merge or a changed PR baseline.
         remote = (await PullRequest(repo, context.pr_number).refetch()
                   if verdict.verdict in {Verdict.ANSWER, Verdict.REVISE} else None)
@@ -130,9 +130,7 @@ class JobCoordinator:
             else:
                 reviews_tx.complete(batch.id,
                     BatchState.COMPLETED if verdict.verdict is Verdict.IGNORE else BatchState.WAITING,
-                    list(batch.feedback) if verdict.verdict is Verdict.IGNORE else [],
-                    verdict.open_points or ([verdict.reason or "Awaiting more discussion."]
-                        if verdict.verdict is Verdict.WAIT else []))
+                    list(batch.feedback) if verdict.verdict is Verdict.IGNORE else [])
         emit_hook(self.plugins, "on_review", flow=flow)
 
     async def prepare_for_assignment(

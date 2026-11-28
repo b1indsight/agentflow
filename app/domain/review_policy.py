@@ -13,12 +13,10 @@ class ReviewBatchDecision:
 
     trigger: Literal["strong", "discussion"]
     instruction: str | None
-    open_points: tuple[str, ...]
 
 
 def decide_review_batch(
     feedback: Sequence[ReviewFeedback], *, has_unused_signal: bool,
-    previous_open_points: Sequence[str],
 ) -> ReviewBatchDecision | None:
     """Preserve feedback order and authorize direct revision only from a current strong signal.
 
@@ -31,5 +29,4 @@ def decide_review_batch(
         trigger="strong" if has_unused_signal else "discussion",
         instruction="\n".join(f"{item.author}: {item.body}" for item in feedback if item.body)
         if has_unused_signal else None,
-        open_points=tuple(dict.fromkeys(previous_open_points)),
     )

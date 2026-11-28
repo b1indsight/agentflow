@@ -368,8 +368,7 @@ class ControlService:
         elif delivery.state is DeliveryState.WAITING:
             jobs.enqueue_job(flow, JobKind.INITIAL, {"owner_messages": notes, "agent_task_request_id": request_id})
         else:
-            batch = reviews.create_batch(flow, trigger="strong", feedback=[],
-                                         open_points=reviews.waiting_open_points(flow.id))
+            batch = reviews.create_batch(flow, trigger="strong", feedback=[])
             job = jobs.enqueue_job(flow, JobKind.REVISION, {
                 "batch_id": batch.id, "instruction": "\n\n".join(notes),
                 "purpose": "revise", "agent_task_request_id": request_id, "owner_messages": notes,

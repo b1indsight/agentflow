@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from datetime import datetime, timedelta
 from typing import Literal
 
@@ -40,6 +39,7 @@ from app.persistence.webhooks import WebhookStore
 _CURRENT = ("NOT EXISTS (SELECT 1 FROM review_versions n"
             " WHERE n.kind=v.kind AND n.github_id=v.github_id AND n.version>v.version)")
 _KIND_CODES = {ReviewItemKind.REVIEW_BODY: 1, ReviewItemKind.INLINE: 2, ReviewItemKind.CONVERSATION: 3}
+_BATCH_COLUMNS = ",".join(f"b.{name}" for name in ReviewBatch.model_fields)
 
 
 class ReviewStore(Repository):
@@ -307,7 +307,6 @@ class ReviewStore(Repository):
             connection.execute("UPDATE review_buffers SET due_at=NULL WHERE flow_id=%s", (flow_id,))
             decision = decide_review_batch(
                 feedback, has_unused_signal=has_unused_signal,
-                previous_open_points=self.waiting_open_points(flow_id),
             )
             if decision is None:
                 return None
@@ -315,8 +314,7 @@ class ReviewStore(Repository):
                 "UPDATE review_batches SET state='completed' WHERE attempt_id=%s AND state='waiting'",
                 (attempt_id,),
             )
-            batch = self.create_batch(flow, trigger=decision.trigger, feedback=feedback,
-                                      open_points=decision.open_points)
+            batch = self.create_batch(flow, trigger=decision.trigger, feedback=feedback)
             if decision.instruction is not None:
                 job = JobStore(self._db).enqueue_job(flow, JobKind.REVISION,
                     {"batch_id": batch.id, "instruction": decision.instruction, "purpose": "revise"})
@@ -335,31 +333,21 @@ class ReviewStore(Repository):
                 is not None
             )
 
-    def waiting_open_points(self, flow_id: int) -> list[str]:
-        """Carry unresolved questions into the next review or owner-requested revision."""
-        with self._db.connection() as connection:
-            rows = connection.execute(
-                "SELECT open_points FROM review_batches WHERE attempt_id=(SELECT current_attempt_id FROM flows WHERE id=%s) AND state='waiting'"
-                " ORDER BY id", (flow_id,),
-            ).fetchall()
-        return list(dict.fromkeys(point for row in rows for point in row["open_points"]))
-
     def create_batch(
         self, flow: Flow, *, trigger: Literal["strong", "discussion"],
-        feedback: list[ReviewFeedback], open_points: Sequence[str],
+        feedback: list[ReviewFeedback],
     ) -> ReviewBatch:
         """Freeze ordinary revision inputs under the caller's workflow lock."""
         assert flow.current_attempt_id is not None
         with self._db.connection() as connection:
             row = connection.execute(
                 "INSERT INTO review_batches(flow_id,attempt_id,state,trigger,feedback,"
-                " open_points,created_at) VALUES(%s,%s,'ready',%s,%s,%s,%s) RETURNING id",
+                " open_points,created_at) VALUES(%s,%s,'ready',%s,%s,'[]'::jsonb,%s) RETURNING id",
                 (
                     flow.id,
                     flow.current_attempt_id,
                     trigger,
                     Jsonb([f.model_dump(mode="json") for f in feedback]),
-                    Jsonb(list(open_points)),
                     self._db.now(),
                 ),
             ).fetchone()
@@ -372,7 +360,7 @@ class ReviewStore(Repository):
             return (
                 connection.cursor(row_factory=class_row(ReviewBatch))
                 .execute(
-                    "SELECT b.* FROM review_batches b JOIN flows f ON f.id=b.flow_id"
+                    f"SELECT {_BATCH_COLUMNS} FROM review_batches b JOIN flows f ON f.id=b.flow_id"
                     " JOIN attempts a ON a.id=b.attempt_id"
                     " WHERE b.state='ready' AND b.job_id IS NULL AND f.state IN ('queued','running','review')"
                     " AND f.archive_reason IS NULL"
@@ -403,7 +391,7 @@ class ReviewStore(Repository):
             connection.cursor(row_factory=class_row(ReviewBatch)) as cursor,
         ):
             batch = cursor.execute(
-                "SELECT * FROM review_batches WHERE id=%s", (batch_id,)
+                f"SELECT {_BATCH_COLUMNS} FROM review_batches b WHERE b.id=%s", (batch_id,)
             ).fetchone()
         if batch is None:
             raise ValueError(f"review batch {batch_id} does not exist")
@@ -560,8 +548,8 @@ class ReviewStore(Repository):
         if batch.context is None or batch.context.digest != decision.context_digest:
             raise ValueError("decision does not match its frozen context")
         with self._db.connection() as connection:
-            connection.execute("UPDATE review_batches SET decision=%s,open_points=%s WHERE id=%s",
-                (Jsonb(decision.model_dump(mode="json")), Jsonb(decision.verdict.open_points), batch.id))
+            connection.execute("UPDATE review_batches SET decision=%s WHERE id=%s",
+                (Jsonb(decision.model_dump(mode="json")), batch.id))
 
     def advance(self, batch_id: int, job: Job) -> None:
         """Transfer a batch to its one derived job without releasing the active-batch constraint."""
@@ -594,7 +582,6 @@ class ReviewStore(Repository):
         batch_id: int,
         state: BatchState,
         consumed: list[FeedbackRef],
-        open_points: list[str],
         *,
         addressed_by: tuple[str, int] | None = None,
     ) -> None:
@@ -613,8 +600,7 @@ class ReviewStore(Repository):
                     (self._db.now(), sha, job_id, item.item_id, item.version),
                 )
             connection.execute(
-                "UPDATE review_batches SET state=%s,open_points=%s WHERE id=%s",
-                (state, Jsonb(open_points), batch_id),
+                "UPDATE review_batches SET state=%s WHERE id=%s", (state, batch_id),
             )
             # Completing one bounded batch must expose omitted, never-relayed feedback.
             unseen = connection.execute(

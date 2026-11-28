@@ -37,7 +37,6 @@ def feedback_link(repo: str, number: int, kind: ReviewItemKind, github_id: int) 
 class ResolutionNotes:
     effects: list[Effect] = field(default_factory=list)
     blocked: list[FeedbackRef] = field(default_factory=list)
-    problems: list[str] = field(default_factory=list)
 
 
 def plan_resolution(
@@ -66,8 +65,6 @@ def plan_resolution(
             threads and threads.complete and threads.repo == flow.repo and threads.pr_number == number
         ) else []
         if len(candidates) != 1:
-            reason = f"[{item.github_id}]({link})：线程映射缺失、不完整或评论版本已变，保留待处理。"
-            notes.problems.append(reason)
             notes.blocked.append(FeedbackRef(item_id=item.item_id, version=item.version))
             continue
         thread = candidates[0]
@@ -100,8 +97,6 @@ def plan_resolution(
                 feedback_refs=[FeedbackRef(item_id=f.item_id, version=f.version) for f in items],
             ))
         elif lines:
-            reason = f"{thread_id}：无法确认根评论，保留待处理。"
-            notes.problems.append(reason)
             notes.blocked.extend(FeedbackRef(item_id=f.item_id, version=f.version) for f in items)
             reply_key = None
         coverage = [item for comment in thread.comments.items

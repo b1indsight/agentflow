@@ -8,7 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Annotated, Literal
+from typing import Literal
 
 from pydantic import (
     BaseModel,
@@ -412,9 +412,6 @@ class TriageVerdict(BaseModel):
     reason: str = Field(default="", strict=True, max_length=2000)
     instruction: str = Field(default="", strict=True, max_length=8000)
     answer: str = Field(default="", strict=True, max_length=12000)
-    open_points: list[Annotated[str, Field(strict=True, min_length=1, max_length=1000)]] = Field(
-        default_factory=list, max_length=20,
-    )
 
     @model_validator(mode="after")
     def _action_fields(self, info: ValidationInfo) -> TriageVerdict:
@@ -425,12 +422,10 @@ class TriageVerdict(BaseModel):
                 raise ValueError("revise requires an instruction and forbids an answer")
         elif self.verdict is Verdict.ANSWER:
             # Saved pre-wire22 decisions contain the final answer, not a worker instruction.
-            if (bool(self.answer.strip()) == bool(self.instruction.strip()) or self.open_points):
-                raise ValueError("answer requires an instruction (or historical answer) with no unresolved work")
+            if bool(self.answer.strip()) == bool(self.instruction.strip()):
+                raise ValueError("answer requires an instruction or historical answer")
         elif self.instruction or self.answer:
             raise ValueError("wait/ignore cannot contain an instruction or answer")
-        if self.verdict is Verdict.IGNORE and self.open_points:
-            raise ValueError("ignore cannot discard unresolved work")
         return self
 
 

@@ -7,7 +7,7 @@
 | 模块 | 手里的输入 | 负责交给下一步的东西 |
 |---|---|---|
 | 事件路由器、`ReviewStore` | GitHub 事件、Flow 和当前 attempt（一次执行） | 带类别和版本的反馈、合批截止时间，以及到期后认领的 `ReviewBatch`（一批待处理版本）。 |
-| 上下文构建器、Judge 和任务协调器 | 冻结的反馈、相关 PR 事实、上轮遗留问题 | 判定和理由。需要回答或改码时，协调器另建 `REVISION` Job，把判定转成给 worker 的指令。 |
+| 上下文构建器、Judge 和任务协调器 | 冻结的反馈和相关 PR 事实 | 判定和理由。需要回答或改码时，协调器另建 `REVISION` Job，把判定转成给 worker 的指令。 |
 | 编码 worker | 绑定原仓库和会话的 `RevisionTask`、本轮允许处理的版本 | 每项处理说明或暂缓原因，连同工作区、提交以及执行过程的证据。 |
 | 结果处理器、线程处理器 | 已收件的结果、GitHub 上的 PR 与线程、本地冻结的反馈 | 核验事实，发布说明，确认能消费哪些版本、能否解决整条线程，以及能否请求复审。 |
 
@@ -51,13 +51,13 @@ worker 交回结构化结果后，control 仍会核验交付、保存摘要及�
 
 ## B.2 冻结批次与任务协议
 
-对普通讨论，[上下文构建器](../../app/controler/review/context.py)把已选反馈、PR 标题与正文、来源和目标提交、上一轮未决点放入快照。只有 inline 反馈会补读关联线程，沿用评论自带的文件路径和 diff 片段；不会把整个仓库 diff、原 Issue 或其他线程全部送给 Judge。每组最多 60 项、每项最多 4,000 字符、快照最多 96,000 个 JSON 字节。相关线程缺失、被截断或读取期间提交变化时，判断可停在 `wait`；没有现成代码片段不等于不能让 worker 去仓库定位。GitHub 读取报错也不会被保存为「查过、没有内容」。[上下文边界测试](../../tests/test_review_context.py)
+对普通讨论，[上下文构建器](../../app/controler/review/context.py)把已选反馈、PR 标题与正文、来源和目标提交放入快照。只有 inline 反馈会补读关联线程，沿用评论自带的文件路径和 diff 片段；不会把整个仓库 diff、原 Issue 或其他线程全部送给 Judge。每组最多 60 项、每项最多 4,000 字符、快照最多 96,000 个 JSON 字节。相关证据不完整时可停在 `wait`；没有代码片段不妨碍 worker 查仓库回答问题。[上下文边界测试](../../tests/test_review_context.py)
 
 [Judge](../../app/controler/review/judge.py)通过独立的 `INFERENCE` Job 判断下一步，不占用 Flow 的编码会话。批次保存上下文及其摘要、推理任务关联和决定；重启可接着取结果。如果尚未执行时发现 PR 的 head/base 已变化，control 丢弃不再适用的上下文和决定，重新观察。下发的 `RevisionTask` 则绑定原 worker、仓库、attempt、batch、会话代次和反馈清单；worker 必须交回这些身份对应的结果。[推理持久化](../../app/persistence/inference.py) · [任务准备](../../app/controler/workflow/revisions.py)
 
-Judge 交回的结构化判定 [`TriageVerdict`](../../app/domain/models.py#L395-L429) 包含 `verdict`、`confidence`、`reason`、`instruction` 和 `open_points`。模型拒绝额外字段，要求置信度为 `[0,1]` 内的有限数。`answer` 和 `revise` 都需要非空任务指令；Judge 不能填写最终答案，旧记录的 `answer` 字段仅供兼容。`wait`、`ignore` 不得带任务指令，`answer`、`ignore` 不得带未决点。
+Judge 交回的结构化判定 [`TriageVerdict`](../../app/domain/models.py) 包含 `verdict`、`confidence`、`reason` 和 `instruction`。在完整证据上，先处理已同意的修改，再处理可独立回答的问题，都无法处理时才等待；整批无关则忽略。`answer` 和 `revise` 需要非空任务指令，`wait`、`ignore` 不得带指令。Judge 不写最终答案。
 
-**快照里看得到什么？** [相关线程用例](../../tests/test_review_context.py#L110-L156)在一张 PR 里放进巨大的无关补丁、很长的旧 Issue 正文，再挑出 `app.py` 上关于 `+limit = 10` 的行内意见。调用 `build_review_context(repo, flow, batch, 17)` 后，当前反馈仍带路径、片段和原提交 ID；相关讨论只含编号 499，未决点是 `Why ten?`。`files` 为空，`issue`、`task_content` 为 `None`，`ci` 为 `not-fetched`；代码没有请求完整文件列表或 Issue 正文。读到 `not-fetched` 不能报告「检查已通过」，就像没有完整补丁不能报告「PR 没改文件」。
+**快照里看得到什么？** [相关线程用例](../../tests/test_review_context.py)验证当前反馈带路径、片段和原提交 ID，相关讨论只含编号 499。`files` 为空，`issue`、`task_content` 为 `None`，`ci` 为 `not-fetched`；代码没有请求完整文件列表或 Issue 正文。
 
 时间边界也适用于同一线程的旁证。冻结时知道评论 500，随后在 GitHub 读线程时看到 499、500、501。如果 501 在截止时间之后发布，上下文可以把 499 作为背景，保留 500 作为本轮输入，却不能绕过截止时间把 501 塞回背景。否则 Judge 会看见 worker 无权消费的意见。[截止时间用例](../../tests/test_review_context.py#L318-L336)分别断言 `feedback` 和 `discussions` 的 ID，检查的正是这个区别。
 
@@ -72,7 +72,7 @@ worker 在绑定的工作区里调用 [`build_revision_prompt`](../../app/worker
 | 段落（出现顺序） | 从哪里来，怎么读 |
 |---|---|
 | `Original task` → `Delivery` | [原任务](../../app/controler/workflow/preparation.py#L75-L82)取 Flow 保存的正文；Issue 任务没有这份正文时，读取 Issue 当时的标题和正文。交付段列出仓库、PR、源分支、目标分支和 control 观察到的 PR head。 |
-| `Previous summary` → `Coding start` → `Unresolved questions` | 分别是当前 Attempt 的上次修订摘要、worker 实际同步到的编码基线、批次遗留问题。普通 `revise` 必须有编码基线，不能拿较早观察到的 PR head 代替；`answer` 只查本地提交，没有 `Coding start`。摘要和遗留问题可以为空。 |
+| `Previous summary` → `Coding start` | 上次修订摘要（可能为空）和 worker 实际同步到的编码基线。普通 `revise` 必须有编码基线，不能拿较早观察到的 PR head 代替；`answer` 只查本地提交，没有 `Coding start`。 |
 | `Review feedback` | 本轮认领的反馈版本。每项带 `item_id`、`version`、`comment_id`、作者和正文；有 diff 片段的行内意见还带文件、原提交和片段。网页单独追加任务时，此段显示 `(no inline items)`。 |
 | `Rules` → 输出要求 → 可选的 `Frozen PR context` | `answer` 只查证，不改码、不推送；`revise` 在原分支交付，并要求在编码里程碑报告进展。两者都要求返回 `summary`、`vcs_backend_used`、`addressed`、`deferred`、`needs_clarification`。只有任务带评审快照时才追加其 JSON。 |
 | `Current request` | 本轮要做什么，取 `RevisionTask.instruction`。这段在上下文标记外，始终可见。 |
@@ -87,7 +87,7 @@ worker 在绑定的工作区里调用 [`build_revision_prompt`](../../app/worker
 |---|---|
 | `answer` | 把问题交给原工作区的 worker 查证，作为 `purpose=answer` 的 REVISION 执行。Control 负责发布答案。 |
 | `revise` | 达到置信度阈值才创建 `purpose=revise` 的 REVISION；混合反馈中需要改码的问题和需要解释的问题一并写进指令。 |
-| `wait` 或低置信度 `revise` | 保存原因、未决点和未消费版本；新反馈到来时接续，无新信息不重复作语义判断。 |
+| `wait` 或低置信度 `revise` | 保存判定原因，不消费反馈版本；新反馈到来时接续。 |
 | `ignore` | 消费这一批的精确版本，不写 GitHub，也不消费同一评论后来的编辑。 |
 
 先区分「还需要证据」和「推理服务没有返回」。遇到证据不全、非法输出或不可恢复的配置错误，Judge 可以留下等待决定；遇到可恢复的推理错误或后端不可用，Judge 把错误交回 Job 调度，批次保留待判定。推理存储保存每次调用的派发次数与总期限，重启不会刷新预算。Control 不会把这类运行故障当成答案发给审查者。
@@ -98,12 +98,12 @@ worker 在绑定的工作区里调用 [`build_revision_prompt`](../../app/worker
 
 ```json
 {"verdict":"revise","confidence":0.6,"reason":"已约定设置上限，命名尚未确定。",
- "instruction":"为重试次数增加上限。","open_points":["配置项应叫什么？"]}
+ "instruction":"为重试次数增加上限。"}
 ```
 
-协调器比较的是「小于阈值」，因此 `0.6` 已经够，预期生成 REVISION，批次保留命名问题。只把 `confidence` 改为 `0.599`，同一份输入转入等待，不创建编码 Job，不发布 GitHub 评论，继续扫描也不会为同一份证据反复调用 Judge。[阈值用例](../../tests/test_review_batches.py#L456-L477)检查了两个具体值。若 Judge 填的是 `ignore` 却留下 `open_points`，则属于结构化输出不合法，不能按有效的忽略决定消费反馈。
+协调器比较的是「小于阈值」，因此 `0.6` 已经够，预期生成 REVISION。只把 `confidence` 改为 `0.599`，同一份输入转入等待，不创建编码 Job，不发布 GitHub 评论，继续扫描也不会为同一份证据反复调用 Judge。[阈值用例](../../tests/test_review_batches.py)检查了两个具体值。
 
-等待后的下一轮带着前因。例如先存下 `Which limit?`，没有新版本时扫描拿不到批次；作者补充 `Use 10.` 后，新批次包含旧反馈和新答复，并携带之前的未决点。若审查者进一步要求解释，Judge 可以给出 `answer` 及指令 `Explain the configured retry limit.`。这时查看数据库能找到 `purpose=answer` 的 REVISION、批次与 Job 的关联和仍待处理的反馈；查看 GitHub 则还看不到 bot 回复。实际解释须等 worker 查证并通过结果核验。[问答派发用例](../../tests/test_review_batches.py#L561-L583)
+等待后没有新输入时不会重复判定。新评论到来时，新批次仍可包含未消费的原始反馈，但不继承之前批次整理的问句。[问答派发用例](../../tests/test_review_batches.py)验证新评论可以送去回答，历史问题不进入新快照。
 
 ## B.4 修订结果
 
@@ -177,4 +177,4 @@ Control 把核验事实、待发布的说明和处理依据冻结成 `ResultPlan
 
 核对一次「修订次数多了一次」时，先按 attempt 找 `Started`，不要数评论、批次或响应包。[计数原子性用例](../../tests/test_revision_recovery.py#L275-L286)在事务里接受 `Started` 后模拟崩溃，回滚后次数为 0，Job 的 `started_at` 也为空。再接受同一任务的开始消息才记 1；相同消息重复到达时返回未再次启动，次数仍是 1。这能区分三种现场：准备阶段重试消耗的是准备窗口，编码真正开始消耗修订次数，核验或通知恢复则继续处理既有结果。
 
-观察一次评审可以依次记下：**评论类别、ID 和版本 → 批次与截止时间 → 判定与 Job 的 purpose → 实际基线和结果 → 说明及线程回执**。例如 PR 上暂时没有回复：若批次还在等安静窗口，先核对截止时间；若在等澄清，找 `open_points`；若 worker 已经完成，查看结果计划和哪一项远端写入缺回执。三种现场的 GitHub 页面可能一样，但只有最后一种需要核实写入，前两种重新派编码任务都无助于完成当前讨论。
+观察一次评审可以依次记下：**评论类别、ID 和版本 → 批次与截止时间 → 判定与 Job 的 purpose → 实际基线和结果 → 说明及线程回执**。批次在等安静窗口时先核对截止时间；Judge 判为 `wait` 时看判定的 `reason`；worker 已经完成时查看结果和远端写入回执。

@@ -266,7 +266,7 @@ async def test_permission_denial_keeps_diagnostic_without_rerunning_code(
     assert store.deliveries.get_delivery(flow.id).head_sha == "revision"
     batch = batch_for(store, store.jobs.get_job(job.id))
     assert batch.state.value == "waiting"
-    assert any("permission" in point for point in batch.open_points)
+    assert any(r.receipt and "permission" in (r.receipt.pending_reason or "") for r in store.results.list_effects(job.id))
     assert github.review_requests == []
     assert len(store.reviews.pending(flow.id)) == (1 if operation == "reply_review_thread" else 0)
 
@@ -395,7 +395,7 @@ async def test_new_feedback_during_notification_query_fences_dispatch(
     assert await subject.results.apply(job.id) is JobState.DONE
     assert getattr(github, write) == [] and github.review_requests == []
     batch = batch_for(store, store.jobs.get_job(job.id))
-    assert batch.state.value == "waiting" and batch.open_points
+    assert batch.state.value == "waiting"
     assert [f.github_id for f in store.reviews.pending(flow.id)] == [2]
     assert await coordinator(store, github).results.apply(job.id) is JobState.DONE
     assert getattr(github, write) == []
