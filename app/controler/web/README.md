@@ -93,7 +93,7 @@ Inbox 可折叠，原有阶段分组保留；它只提供导航，不自动重�
 ```text
 id: 1795856400123-0000000000000000042-eeab7756-8472-413c-bf9e-7d0b74c4c5e2
 event: flow.job.finished.v2
-data: {"flow_id":43,"payload":{"job_id":71,"kind":"initial","state":"failed","status":{"lifecycle":"blocked","current_attempt_id":12,"updated_at":"2026-11-28T09:00:00Z","archive_reason":null,"archive_summary":null}}}
+data: {"flow_id":43,"payload":{"job_id":71,"kind":"initial","state":"failed","status":{"lifecycle":"blocked","current_attempt_id":12,"updated_at":"2026-11-28T09:00:00Z","archive_reason":null}}}
 ```
 
 `payload.status` 是操作完成时的 Flow 状态。只有 Job 结果、没有 Flow 快照时，`status` 为 `null`，侧栏不会把 Job 失败误判为 Flow 受阻。批量清理（例如结束 Flow、关闭或合并 PR、重试）只发 `flow.status.v1`，其 `payload` 只有 `status`，不枚举清理过的 Job。

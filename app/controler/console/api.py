@@ -30,7 +30,6 @@ from app.contracts.console import (
     UpdateSettingsRequest,
     UpdateSkillRepositoryRequest,
 )
-from app.controler.console.events import flow_events
 from app.controler.runtime import ServerRuntime
 from app.controler.workers.catalog import read_catalog
 from app.controler.workflow.service import AgentTaskRejected, ControlService, RetryRejected
@@ -136,8 +135,7 @@ async def repos(
 @router.get("/flow-events", response_class=StreamingResponse)
 async def events(request: Request) -> StreamingResponse:
     runtime: ServerRuntime = request.app.state.runtime
-    frames = flow_events(runtime.flow_events, request.state.owner_expires_at,
-                         request.headers.get("last-event-id"))
+    frames = runtime.flow_events.frames(request.state.owner_expires_at, request.headers.get("last-event-id"))
     return StreamingResponse(frames, media_type="text/event-stream", headers={"X-Accel-Buffering": "no"})
 
 

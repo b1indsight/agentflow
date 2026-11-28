@@ -15,10 +15,9 @@ import pytest
 from pydantic import ValidationError
 from starlette.testclient import TestClient
 
-from app.communication.flow_events import REPLAY_LIMIT, DisplayEvent, FlowEventStream
 from app.contracts.console import ArchiveRequest, ResumeRequest
 from app.controler.api import create_app
-from app.controler.console.events import flow_events
+from app.controler.console.events import REPLAY_LIMIT, FlowEventStream
 from app.controler.console.sync import ConsoleSynchronizer
 from app.controler.workflow.service import ControlService
 from app.domain.flow_policy import FlowEvent
@@ -26,6 +25,7 @@ from app.domain.inference_models import InferenceMessage, InferenceTask
 from app.domain.models import (
     ArchiveReason,
     DeliveryState,
+    Flow,
     FlowState,
     JobKind,
     JobState,
@@ -314,7 +314,7 @@ async def test_flow_stream_replays_committed_job_ends_after_last_event_id(stream
     expires = int(time.time()) + 60
 
     def stream(cursor=None):
-        return aclosing(flow_events(streaming_console.flow_events, expires, cursor))
+        return aclosing(streaming_console.flow_events.frames(expires, cursor))
 
     async with asyncio.timeout(5), stream() as board:
         baseline, ready, _ = (await anext(board)).splitlines()[:3]
@@ -354,24 +354,28 @@ async def test_flow_stream_replays_committed_job_ends_after_last_event_id(stream
 
 
 async def test_flow_stream_replay_window_without_database():
-    event = DisplayEvent(event_type="flow.job.finished.v2", flow_id=7, payload={"job_id": 9})
+    flow = Flow(id=7, repo="owner/repo", issue_number=1, state=FlowState.RUNNING, current_attempt_id=9)
     server = FlowEventStream()
+    expires = int(time.time()) + 60
+
+    def identity(frame):
+        return frame.splitlines()[0].removeprefix("id: ")
+
     async with asyncio.timeout(5):
-        live = server.after(None)
-        baseline, _ = await anext(live)
-        server.publish(event)
-        first, _ = await anext(live)
+        live = server.frames(expires)
+        baseline = identity(await anext(live))
+        server.on_flow_state(flow)
+        first = identity(await anext(live))
         for _ in range(REPLAY_LIMIT):
-            server.publish(event)
+            server.on_flow_state(flow)
         replay = [await anext(live) for _ in range(REPLAY_LIMIT)]
-        head = replay[-1][0]
+        head = identity(replay[-1])
         # The first cursor can still resume; a tab one event further behind needs a snapshot.
-        resumed = server.after(first)
+        resumed = server.frames(expires, first)
         assert [await anext(resumed) for _ in range(REPLAY_LIMIT)] == replay
-        assert await anext(server.after(baseline)) == (head, None)
-        restarted = FlowEventStream()
-        identity, ready = await anext(restarted.after(head))
-        assert ready is None and identity.split("-", 2)[2] != head.split("-", 2)[2]
+        assert await anext(server.frames(expires, baseline)) == f"id: {head}\nevent: ready\ndata: {{}}\n\n"
+        ready = await anext(FlowEventStream().frames(expires, head))
+        assert "event: ready" in ready and identity(ready) != baseline
 
 
 async def test_flow_stream_heartbeats_and_only_notifies_for_serve_jobs(streaming_console, store, monkeypatch):
@@ -379,9 +383,7 @@ async def test_flow_stream_heartbeats_and_only_notifies_for_serve_jobs(streaming
 
     assert events.KEEP_ALIVE_SECONDS == 15
     monkeypatch.setattr(events, "KEEP_ALIVE_SECONDS", 0.1)
-    async with asyncio.timeout(15), aclosing(flow_events(
-        streaming_console.flow_events, int(time.time()) + 60, None
-    )) as stream:
+    async with asyncio.timeout(15), aclosing(streaming_console.flow_events.frames(int(time.time()) + 60)) as stream:
         assert "event: ready" in await anext(stream)
         assert await anext(stream) == ": keep-alive\n\n"
         flow = store.flows.create_flow("owner/repo", 7, 42)

@@ -128,7 +128,7 @@ def adopt_created_pull_request(
                 stops=stops_tx,
                 assignments=assignments.using(tx),
             )
-    if archived or (not cancelled and remote.state == "closed"):
+    if archived or not cancelled:
         emit_hook(plugins, "on_flow_state", flow=flow)
     if archived:
         # Match ControlService.notify_merge: plugins observe the committed business

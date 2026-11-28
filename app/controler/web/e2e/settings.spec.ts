@@ -1068,7 +1068,7 @@ test("returning from settings preserves loaded board pages and column reading po
   let reads = 0;
   const items = Array.from({ length: 80 }, (_, index) => ({
     ...flow,
-    id: 80 - index,
+    id: index + 1,
     title: `看板分页任务 ${index + 1}`,
   }));
   await page.route("**/api/flows?**", (route) => {

@@ -2,46 +2,76 @@
 
 import asyncio
 import json
+from collections import deque
 from collections.abc import AsyncGenerator
-from contextlib import aclosing
-from time import time
+from contextlib import suppress
+from itertools import pairwise
+from time import time, time_ns
+from uuid import uuid4
 
-import anyio
-
-from app.communication.flow_events import FlowEventStream
+from app.domain.models import Flow, Job, JobState
+from app.plugins.hookspecs import hookimpl
 
 KEEP_ALIVE_SECONDS = 15
+REPLAY_LIMIT = 256
+READY = "event: ready\ndata: {}\n\n"
 
 
-async def _frames(stream: FlowEventStream, last_id: str | None) -> AsyncGenerator[str]:
-    async for identity, event in stream.after(last_id):
-        if event is None:
-            yield f"id: {identity}\nevent: ready\ndata: {{}}\n\n"
-            continue
-        data = {"flow_id": event.flow_id, "payload": event.payload}
-        yield f"id: {identity}\nevent: {event.event_type}\ndata: {json.dumps(data)}\n\n"
+class FlowEventStream:
+    """Broadcast committed workflow notifications to authenticated tabs in this serve process."""
 
+    def __init__(self) -> None:
+        self._loop = asyncio.get_running_loop()
+        self._server = uuid4()
+        self._ms = self._seq = 0
+        self._recent = deque([(self._identity(), READY)], maxlen=REPLAY_LIMIT + 1)
+        self._changed = asyncio.Event()
 
-async def flow_events(stream: FlowEventStream, expires_at: int,
-                      last_id: str | None) -> AsyncGenerator[str]:
-    """Keep heartbeats and credential expiry independent of idle, busy or replaying readers."""
-    loop = asyncio.get_running_loop()
-    heartbeat = loop.time() + KEEP_ALIVE_SECONDS
-    async with aclosing(_frames(stream, last_id)) as frames:
-        pending = asyncio.ensure_future(anext(frames))
-        try:
-            while (remaining := expires_at - time()) > 0:
-                if loop.time() >= heartbeat:
-                    heartbeat = loop.time() + KEEP_ALIVE_SECONDS
-                    yield ": keep-alive\n\n"
-                elif pending.done():
-                    yield pending.result()
-                    pending = asyncio.ensure_future(anext(frames))
-                else:
-                    await asyncio.wait({pending}, timeout=min(heartbeat - loop.time(), remaining))
-        finally:
-            # Starlette cancels the response on disconnect. Drain the active read
-            # before closing its generator, even inside that cancelled scope.
-            with anyio.CancelScope(shield=True):
-                pending.cancel()
-                await asyncio.gather(pending, return_exceptions=True)
+    def _identity(self) -> str:
+        return f"{self._ms:013d}-{self._seq:019d}-{self._server}"
+
+    @staticmethod
+    def _status(flow: Flow) -> dict[str, object]:
+        return {"lifecycle": flow.state, **flow.model_dump(mode="json", include={
+            "current_attempt_id", "updated_at", "archive_reason",
+        })}
+
+    @hookimpl
+    def on_flow_state(self, flow: Flow) -> None:
+        self._publish("flow.status.v1", flow.id, status=self._status(flow))
+
+    @hookimpl
+    def on_job_finished(self, job: Job, state: JobState, flow: Flow | None) -> None:
+        if job.flow_id is not None:
+            self._publish("flow.job.finished.v2", job.flow_id, job_id=job.id, kind=job.kind,
+                          state=state, status=self._status(flow) if flow is not None else None)
+
+    def _publish(self, event: str, flow_id: int, **payload: object) -> None:
+        data = json.dumps({"flow_id": flow_id, "payload": payload})
+        with suppress(RuntimeError):  # A worker thread can finish after serve shuts down.
+            self._loop.call_soon_threadsafe(self._append, f"event: {event}\ndata: {data}\n\n")
+
+    def _append(self, frame: str) -> None:
+        self._ms = max(self._ms, time_ns() // 1_000_000)
+        self._seq += 1
+        self._recent.append((self._identity(), frame))
+        self._changed.set()
+
+    async def frames(self, expires_at: int, last_id: str | None = None) -> AsyncGenerator[str]:
+        """Resume after the tab's cursor, or send ready so it reloads its snapshot."""
+        heartbeat = self._loop.time() + KEEP_ALIVE_SECONDS
+        while (remaining := expires_at - time()) > 0:
+            head = self._recent[-1][0]
+            if (delay := heartbeat - self._loop.time()) <= 0:
+                heartbeat = self._loop.time() + KEEP_ALIVE_SECONDS
+                yield ": keep-alive\n\n"
+            elif last_id == head:
+                self._changed.clear()
+                with suppress(TimeoutError):
+                    async with asyncio.timeout(min(delay, remaining)):
+                        await self._changed.wait()
+            else:
+                # A live tab normally needs only the newest pair.
+                last_id, frame = next((newer for newer, (cursor, _) in pairwise(reversed(self._recent))
+                                       if cursor == last_id), (head, READY))
+                yield f"id: {last_id}\n{frame}"

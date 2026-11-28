@@ -92,17 +92,10 @@ function supersedes(status: FlowStatus, old?: FlowStatus) {
 function applyStatus(row: FlowSummary, status?: FlowStatus): FlowSummary {
   if (!status || !supersedes(status, row)) return row;
   const { lifecycle } = status;
-  let action = lifecycle === row.lifecycle ? row.action : "unknown";
-  if (lifecycle === "blocked")
-    action = status.archive_reason ? "archive_blocked" : "execution_failed";
-  if (lifecycle === "finalizing" || lifecycle === "archived")
-    action = lifecycle;
   return {
     ...row,
     ...status,
     phase: lifecycle === "finalizing" ? "running" : lifecycle,
-    action,
-    worker_historical: lifecycle === "archived" || row.worker_historical,
   };
 }
 
@@ -1823,21 +1816,16 @@ export default function App() {
             return false;
           });
         }
-        setColumns((x) => {
-          const keep = first ? [] : x[phase].items;
-          return {
-            ...x,
-            [phase]: {
-              items: keep.length
-                ? [...keep, ...items].sort((a, b) => b.id - a.id)
-                : items,
-              next: page.next_cursor,
-              more: page.has_more,
-              busy: false,
-              error: "",
-            },
-          };
-        });
+        setColumns((x) => ({
+          ...x,
+          [phase]: {
+            items: first ? items : [...x[phase].items, ...items],
+            next: page.next_cursor,
+            more: page.has_more,
+            busy: false,
+            error: "",
+          },
+        }));
       })
       .catch(
         (e) =>

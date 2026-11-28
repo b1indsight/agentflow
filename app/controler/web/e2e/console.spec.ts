@@ -1202,7 +1202,7 @@ test("shared virtual lists preserve distant focus, omitted gaps and keyboard ord
       json: {
         items: Array.from({ length: Math.min(50, total - start) }, (_, i) => ({
           ...flow,
-          id: (phase === "running" ? 180 : 400) - start - i,
+          id: (phase === "running" ? 42 : 200) + start + i,
           lifecycle: phase,
           phase,
           title: `${phase} Flow ${start + i}`,
@@ -1535,18 +1535,15 @@ for (const query of ["", "is:active"]) {
     page.on("request", (request) => {
       if (new URL(request.url()).pathname === "/api/flows") listReads++;
     });
-    const prefix = "1795856400000-000000000000000000";
-    const server = "eeab7756-8472-413c-bf9e-7d0b74c4c5e2";
-    const ready = `id: ${prefix}0-${server}\nevent: ready\ndata: {}\n\n`;
+    const ready = "id: 0\nevent: ready\ndata: {}\n\n";
     const status = (lifecycle: string, micros: string) => ({
       lifecycle,
       updated_at: `2026-10-18T00:00:00.${micros}Z`,
       current_attempt_id: sibling.current_attempt_id,
       archive_reason: null,
-      archive_summary: null,
     });
     const frame = (n: number, name: string, payload: object, id = sibling.id) =>
-      `id: ${prefix}${n}-${server}\nevent: ${name}\ndata: ${JSON.stringify({ flow_id: id, payload })}\n\n`;
+      `id: ${n}\nevent: ${name}\ndata: ${JSON.stringify({ flow_id: id, payload })}\n\n`;
     let reconnect!: () => void;
     const disconnected = new Promise<void>((resolve) => (reconnect = resolve));
     let connections = 0;

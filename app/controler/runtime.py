@@ -7,12 +7,12 @@ from datetime import timedelta
 
 from loguru import logger
 
-from app.communication.flow_events import FlowEventStream
 from app.communication.gateway import Gateway
 from app.communication.session import Session
 from app.contracts.protocol import Register, ServerMessageUnion, WorkerMessageUnion
 from app.controler.access import OwnerAccess
 from app.controler.config import ServerSettings
+from app.controler.console.events import FlowEventStream
 from app.controler.console.sync import ConsoleSynchronizer
 from app.controler.events.webhooks import WebhookConsumer
 from app.controler.reconciliation.feedback import FeedbackReconciler

@@ -74,11 +74,7 @@ export interface FlowPage {
 }
 export type FlowStatus = Pick<
   FlowSummary,
-  | "current_attempt_id"
-  | "updated_at"
-  | "lifecycle"
-  | "archive_reason"
-  | "archive_summary"
+  "current_attempt_id" | "updated_at" | "lifecycle" | "archive_reason"
 >;
 export interface RepositoryPage {
   items: string[];
