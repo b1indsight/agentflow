@@ -448,7 +448,6 @@ async def test_append_agent_task_uses_revision_pipeline_and_records_input_once(
     assert store.flows.get_current_attempt(flow).last_revision_summary == output.summary
     assert store.deliveries.get_delivery(flow.id).head_sha == "new"
     batch = store.reviews.for_job(job)
-    assert batch.open_points == questions
     assert batch.state is (BatchState.WAITING if questions else BatchState.COMPLETED)
     assert store.flows.get_flow(flow.id).state is FlowState.REVIEW
     assert store.flows.get_current_attempt(flow).codex_session_id == "original-session"
@@ -498,7 +497,7 @@ def test_append_agent_task_accepts_without_starting_unsafe_work(console_runtime,
         elif scenario == "triage":
             with store.flows.locked(flow.id) as context:
                 store.reviews.using(context.database).create_batch(
-                    context.flow, trigger="discussion", feedback=[], open_points=[],
+                    context.flow, trigger="discussion", feedback=[],
                 )
     if scenario == "stop":
         with store.flows.locked(flow.id) as context:
@@ -619,7 +618,7 @@ def test_concurrent_agent_task_requests_enqueue_once(console_runtime, store, flo
     assert len(store.jobs.list_jobs(flow_ready_for_agent_task.id)) == 2
 
 
-def test_append_agent_task_preserves_waiting_questions_and_due_feedback(console_runtime, store, flow_ready_for_agent_task):
+def test_append_agent_task_preserves_due_feedback(console_runtime, store, flow_ready_for_agent_task):
     # Already-relayed feedback keeps its deadline; the owner batch does not consume or reschedule it.
     flow = flow_ready_for_agent_task
     store.reviews.ingest(flow.id, "feedback", "issue_comment", {}, FeedbackUpdate(
@@ -628,7 +627,7 @@ def test_append_agent_task_preserves_waiting_questions_and_due_feedback(console_
     ), settle_seconds=0, submit_grace_seconds=0)
     waiting = store.reviews.claim_due()[0]
     store.reviews.relayed(waiting)
-    store.reviews.complete(waiting.id, BatchState.WAITING, [], ["Which limit?"])
+    store.reviews.complete(waiting.id, BatchState.WAITING, [])
     with store.connection() as connection:
         connection.execute("UPDATE review_buffers SET due_at=now() WHERE flow_id=%s", (flow.id,))
         before = connection.execute("SELECT due_at FROM review_buffers WHERE flow_id=%s", (flow.id,)).fetchone()
@@ -637,13 +636,11 @@ def test_append_agent_task_preserves_waiting_questions_and_due_feedback(console_
                                json={"instruction": "Use 10", "request_id": str(uuid4())})
         assert response.status_code == 200
     batch = store.reviews.for_job(store.jobs.list_jobs(flow.id)[-1])
-    assert batch.open_points == ["Which limit?"]
     assert [item.body for item in store.reviews.pending(flow.id)] == ["Which limit?"]
     with store.connection() as connection:
         assert connection.execute("SELECT due_at FROM review_buffers WHERE flow_id=%s", (flow.id,)).fetchone() == before
-    store.reviews.complete(batch.id, BatchState.COMPLETED, [], [])
+    store.reviews.complete(batch.id, BatchState.COMPLETED, [])
     resumed = store.reviews.claim_due()[0]
-    assert resumed.id != batch.id and resumed.open_points == ["Which limit?"]
     assert resumed.id > batch.id > waiting.id
     assert [item.github_id for item in resumed.feedback] == [101]
 

@@ -35,7 +35,7 @@ async def test_reopen_retained_signals_stay_retired_across_batches_and_restart(
         tx.reviews.relayed(batch_for(tx, first))
         consumed = ([FeedbackRef(item_id=f.item_id, version=f.version) for f in batch.feedback]
                     if outcome is BatchState.COMPLETED else [])
-        tx.reviews.complete(batch.id, outcome, consumed, [])
+        tx.reviews.complete(batch.id, outcome, consumed)
     await check(store, flow, GitHub(flow))
     await check(store, flow, GitHub(flow, "open"))
     archived = ActivityStore(store.database).archived(flow.id, flow.current_attempt_id)

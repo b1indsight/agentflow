@@ -47,7 +47,7 @@ def review_data(*, kind=ReviewItemKind.INLINE):
              state=FlowState.REVIEW),
         ReviewBatch(
             id=1, flow_id=1, attempt_id=1, generation=1, state=BatchState.READY,
-            trigger="discussion", job_id=None, open_points=["Why ten?"], created_at=observed_at,
+            trigger="discussion", job_id=None, created_at=observed_at,
             feedback=[ReviewFeedback(
                 item_id=101, version=2, kind=kind, github_id=500,
                 author="reviewer", body="Where is runtime.files used?", updated_at=observed_at,
@@ -157,7 +157,7 @@ async def test_unrelated_large_patch_and_discussion_do_not_block_current_questio
     assert result.feedback[0].path == "app.py"
     assert result.feedback[0].original_commit_id == "old-sha"
     assert [item.github_id for item in result.discussions] == [499]
-    assert result.open_points == ["Why ten?"] and result.ci == "not-fetched"
+    assert result.ci == "not-fetched"
     assert result.limitations == []
     client.rest.pulls.async_list_files.assert_not_awaited()
     client.rest.issues.async_get.assert_not_awaited()
@@ -378,12 +378,10 @@ async def test_selected_context_has_multibyte_byte_and_item_budgets(remote):
     batch.feedback = [batch.feedback[0].model_copy(update={
         "item_id": i + 1, "github_id": i + 1, "body": "大" * 4000,
     }) for i in range(61)]
-    batch.open_points = ["大" * 4000] * 61
     result = await build_review_context(repo, flow, batch, 17)
     assert len(result.model_dump_json().encode()) <= MAX_CONTEXT_BYTES
     assert "context:truncated" in result.limitations
     assert "feedback:truncated" in result.limitations
-    assert "open-points:truncated" in result.limitations
 
 
 @pytest.mark.parametrize("operation", ["pr", "threads", "comments"])

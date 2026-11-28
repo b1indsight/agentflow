@@ -177,18 +177,15 @@ async def build_review_context(
     if len(discussion) > MAX_DISCUSSIONS:
         limitations.append("discussion:truncated")
     discussions = [bound_comment(item) for item in discussion[:MAX_DISCUSSIONS]]
-    if len(batch.open_points) > MAX_DISCUSSIONS:
-        limitations.append("open-points:truncated")
     snapshot = ReviewContext(
         batch_id=batch.id, repo=flow.repo, issue_number=flow.issue_number, pr_number=pr_number,
         pull_request=pr, discussions=discussions, feedback=feedback,
-        open_points=[clip(point, "open-points") for point in batch.open_points[:MAX_DISCUSSIONS]],
         limitations=sorted(set(limitations)),
     )
     # JSON bytes, not character count, bound the wire/journal size even for multibyte discussion.
     if len(snapshot.model_dump_json().encode()) > MAX_CONTEXT_BYTES:
         snapshot.limitations.append("context:truncated")
-        for collection in (snapshot.discussions, snapshot.feedback, snapshot.open_points):
+        for collection in (snapshot.discussions, snapshot.feedback):
             while collection and len(snapshot.model_dump_json().encode()) > MAX_CONTEXT_BYTES:
                 collection.pop()
         if len(snapshot.model_dump_json().encode()) > MAX_CONTEXT_BYTES:

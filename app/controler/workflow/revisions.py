@@ -125,7 +125,6 @@ async def prepare_revision(
         session_generation=attempt.session_generation,
         task_content=task_content,
         previous_summary=attempt.last_revision_summary,
-        open_points=batch.open_points,
         context=batch.context if retry_status is None else None,
         retry_status=retry_status,
         instruction=payload.get("instruction", "Address the review feedback." if retry_status is None else ""),
@@ -306,7 +305,7 @@ def revision_plan(
                                 reviews.addressed(flow.id, attempt.id), purpose=task.purpose)
         blocked = {(f.item_id, f.version) for f in notes.blocked}
         consumed = [f for f in consumed if (f.item_id, f.version) not in blocked]
-        unresolved |= bool(notes.problems)
+        unresolved |= bool(blocked)
         new_commit = task.purpose == "revise" and result.commit_sha != (
             result.baseline_sha or task.expected_head_sha
         )
@@ -330,8 +329,6 @@ def revision_plan(
             "revision_purpose": task.purpose,
             "batch_state": BatchState.WAITING if unresolved else BatchState.COMPLETED,
             "consumed": consumed,
-            "open_points": [*notes.problems, *result.output.needs_clarification,
-                            *(item.reason for item in result.output.deferred)],
         }
     )
 

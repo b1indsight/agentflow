@@ -80,7 +80,7 @@ async def model_endpoint(*, output=None, status=200, delay=0, tool_calls=None, f
     {"confidence": 1.1}, {"confidence": "0.9"},
     {"verdict": "resolve"}, {"extra": True}, {"verdict": "revise"},
     {"verdict": "answer", "answer": " "}, {"answer": "Unexpected answer"},
-    {"verdict": "answer", "answer": "Reply", "open_points": ["Unresolved change"]},
+    {"verdict": "answer", "answer": "Reply", "instruction": "Explain it"},
 ])
 def test_verdict_rejects_invalid_numbers_types_and_action_fields(change):
     with pytest.raises(ValidationError):

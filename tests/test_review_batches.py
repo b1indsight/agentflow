@@ -107,7 +107,7 @@ def test_legacy_frozen_context_keeps_digest_and_completed_decision(store, review
         tx.lock_workflow(flow.id)
         assert tx.reviews.freeze_context(batch, snapshot) == snapshot
         tx.reviews.record_decision(batch, decision)
-        tx.reviews.complete(batch.id, BatchState.COMPLETED, list(batch.feedback), [])
+        tx.reviews.complete(batch.id, BatchState.COMPLETED, list(batch.feedback))
     with store.connection() as connection:
         stored = connection.execute(
             "SELECT context FROM review_batches WHERE id=%s", (batch.id,),
@@ -167,7 +167,7 @@ def test_batch_completion_cannot_consume_new_comments_or_edits(store, review_flo
     assert claim(store, clock) == []  # A running batch owns the Flow until result completion.
     with store.transaction() as tx:
         tx.lock_workflow(flow.id)
-        tx.reviews.complete(batch.id, BatchState.COMPLETED, batch.feedback, [])
+        tx.reviews.complete(batch.id, BatchState.COMPLETED, batch.feedback)
     next_job = settle(store)[0]
     next_batch = batch_for(store, next_job)
     assert [(f.github_id, f.version) for f in next_batch.feedback] == [(101, 2), (102, 1)]
@@ -229,18 +229,17 @@ def test_failed_batch_claim_rolls_back_deadline_and_job(store, review_flow, monk
     assert len(settle(store)) == 1
 
 
-def test_wait_needs_new_generation_and_carries_questions(store, review_flow):
+def test_wait_needs_new_feedback(store, review_flow):
     flow, clock = review_flow
     ingest(store, flow, feedback(clock))
     batch = batch_for(store, claim(store, clock)[0])
     with store.transaction() as tx:
         tx.lock_workflow(flow.id)
-        tx.reviews.complete(batch.id, BatchState.WAITING, [], ["Which limit?"])
+        tx.reviews.complete(batch.id, BatchState.WAITING, [])
     assert claim(store, clock) == []
     ingest(store, flow, feedback(clock, 102, body="Use 10."), "answer")
     resumed = batch_for(store, claim(store, clock)[0])
     assert len(resumed.feedback) == 2
-    assert resumed.open_points == ["Which limit?"]
 
 
 def test_deletion_is_a_tombstone_and_cannot_be_resurrected(store, review_flow):
@@ -454,7 +453,7 @@ async def run_triage(store, flow, batch, verdict, *, before_apply=None, github=N
 
 
 @pytest.mark.parametrize("confidence,expected", [(0.6, JobKind.REVISION), (0.599, None)])
-async def test_revise_confidence_boundary_and_unresolved_points_persist(
+async def test_revise_confidence_boundary(
     store, review_flow, confidence, expected, recording_resources,
 ):
     flow, clock = review_flow
@@ -462,10 +461,9 @@ async def test_revise_confidence_boundary_and_unresolved_points_persist(
     job = claim(store, clock)[0]
     _, github, _ = await run_triage(store, flow, job, TriageVerdict(
         verdict=Verdict.REVISE, confidence=confidence, instruction="Add a bound",
-        reason="Agreed limit, but naming remains open.", open_points=["Which name?"],
+        reason="Agreed limit, but naming remains open.",
     ))
     batch = store.reviews.get_batch(batch_for(store, job).id)
-    assert batch.open_points == ["Which name?"]
     assert batch.decision.verdict.confidence == confidence
     if expected:
         assert store.jobs.list_jobs(flow.id)[-1].kind is expected
@@ -543,7 +541,7 @@ def test_retry_after_successful_replacement_does_not_select_historical_failure(
     service.retry(flow)
     replacement = store.jobs.list_jobs(flow.id)[-1]
     batch = batch_for(store, replacement)
-    store.reviews.complete(batch.id, outcome, [], [])
+    store.reviews.complete(batch.id, outcome, [])
     with store.connection() as connection:
         connection.execute("UPDATE jobs SET state='done' WHERE id=%s", (replacement.id,))
 
@@ -558,20 +556,29 @@ def test_retry_after_successful_replacement_does_not_select_historical_failure(
     assert resumed.current_attempt_id != flow.current_attempt_id
 
 
-async def test_answer_carries_waiting_questions_into_worker_task(store, review_flow, recording_resources):
+async def test_new_question_does_not_inherit_historical_clarifications(store, review_flow, recording_resources):
     flow, clock = review_flow
     ingest(store, flow, feedback(clock))
     job = claim(store, clock)[0]
     await run_triage(store, flow, job, TriageVerdict(
-        verdict=Verdict.WAIT, open_points=["Why is the limit 10?"],
+        verdict=Verdict.WAIT, reason="Which limit?",
     ))
+    # Simulate an existing waiting row written before the column was retired.
+    old_id = batch_for(store, job).id
+    with store.connection() as connection:
+        connection.execute("UPDATE review_batches SET open_points='[\"Approve snapshot cleanup?\"]' WHERE id=%s", (old_id,))
     ingest(store, flow, feedback(clock, 102, body="Please explain it."), "reply")
     job = claim(store, clock)[0]
     _, github, _ = await run_triage(store, flow, job, TriageVerdict(
         verdict=Verdict.ANSWER, instruction="Explain the configured retry limit.", confidence=0.9,
     ))
     batch = batch_for(store, job)
-    assert "Why is the limit 10?" in batch.context.open_points
+    assert "Approve snapshot cleanup?" not in batch.context.model_dump_json()
+    assert "Please explain it." in batch.context.model_dump_json()
+    with store.connection() as connection:
+        rows = connection.execute("SELECT open_points FROM review_batches WHERE id IN (%s,%s) ORDER BY id",
+                                  (old_id, batch.id)).fetchall()
+    assert [row["open_points"] for row in rows] == [["Approve snapshot cleanup?"], []]
     assert batch.decision.verdict.instruction == "Explain the configured retry limit."
     task, = store.jobs.list_jobs(flow.id)
     assert task.kind is JobKind.REVISION and task.payload["purpose"] == "answer"
@@ -589,7 +596,7 @@ async def test_approval_invalidates_body_without_waking_waiting_feedback(
     ingest(store, flow, feedback(clock, kind=ReviewItemKind.REVIEW_BODY))
     ingest(store, flow, feedback(clock, 201), "inline")
     batch = batch_for(store, claim(store, clock)[0])
-    store.reviews.complete(batch.id, BatchState.WAITING, [], ["Which limit?"])
+    store.reviews.complete(batch.id, BatchState.WAITING, [])
     router = EventRouter(
         ControlService(
             database=store.database,

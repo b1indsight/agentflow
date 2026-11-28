@@ -113,7 +113,6 @@ class ResultPlan(FrozenModel):
     batch_id: int | None = None
     batch_state: BatchState | None = None
     consumed: list[FeedbackRef] = Field(default_factory=list)
-    open_points: list[str] = Field(default_factory=list)
     effects: list[Effect] = Field(default_factory=list)
 
 

@@ -317,7 +317,7 @@ def accepted_coding(store: Store, *, receive: bool = True, started: bool = True)
         flow_id=flow.id, repo=flow.repo, branch=f"flow/{flow.id}", repo_identity=binding.repo_identity,
         pr_number=17, base_branch="trunk", expected_head_sha="abc123", session_id="session",
         session_generation=0, instruction=job.payload["instruction"], task_content="Issue",
-        previous_summary="", open_points=batch.open_points,
+        previous_summary="",
     )
     with store.transaction() as tx:
         assert tx.lock_workflow(flow.id) is not None

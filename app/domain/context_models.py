@@ -50,7 +50,6 @@ class ReviewContext(BaseModel):
     files: list[ContextFile] = Field(default_factory=list)
     discussions: list[ContextDiscussion] = Field(default_factory=list)
     feedback: list[ContextDiscussion] = Field(default_factory=list)
-    open_points: list[str] = Field(default_factory=list)
     limitations: list[str] = Field(default_factory=list)
     ci: str = "not-fetched"
     # Legacy frozen contexts must retain their exact JSON/digest for saved decisions.
