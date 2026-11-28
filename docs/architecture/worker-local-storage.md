@@ -1,6 +1,6 @@
 # Worker 写哪些本地文件？需要 SQLite 吗？
 
-**建议目前保留文件，不给 worker 新增数据库。** 控制端 PostgreSQL 保存任务、分配和结果；执行 worker 需要在断线或重启后证明「哪个进程在这台机器上做过什么，哪个目录还属于这个 Flow」。本地记录必须和真实目录一起核对。最值得先考虑 SQLite 的是 `file-links.json`：它长期累积，即使只查一个 ID，也要解析整份注册表。[控制端与 worker 的完成边界](decisions.md) · [文件链接读写](../../app/worker/state/file_links.py#L22-L57)
+**如果目标是统一管理 worker 状态，建议每个 worker root 用一个 SQLite，优先把工作区清单和执行 journal 一起迁入。** 收益在于同一次分配的两份记录可以一起提交，不必等到文件数量造成性能问题。目前运行时仍使用下列文件。控制端 PostgreSQL 继续负责派发任务和确认业务结果；worker 库只保存这台机器上的执行证据。[工作区分配和 journal 绑定](../../app/worker/execution/executor.py#L137-L149) · [控制端确认结果的边界](decisions.md)
 
 ## 哪些要跨重启保留
 
@@ -28,10 +28,16 @@
 | 附件下载、原生历史修复和 VCS 操作的临时目录 | 读取 Amp 附件时才下载到 `<root>/.amp-attachment-*/attachment`；历史回填在 `amp-history/` 下写候选文件。clone 在种子同级暂存，diff、修订 fetch、远端核验另用临时仓库或索引。临时数据正常退出时清理或发布，强杀可能留下残片，不能据此判断任务成功。[附件](../../app/worker/execution/amp_agent.py#L510-L536) · [历史发布](../../app/worker/execution/amp_history.py#L239-L255) · [clone](../../app/worker/execution/vcs.py#L177-L198) · [diff](../../app/worker/execution/workspace_diff.py#L25-L39) |
 | worker 安装环境 | 显式 `worker --update` 会通过 uv 更新现有虚拟环境内的软件包和入口，不是每次接单的持久化步骤。[更新流程](../deployment/worker-update.md) |
 
-## 什么情况下值得改用 SQLite
+## 一个库管哪些状态
 
-**当前的恢复单位通常是一个 Flow 或一个已登记的槽位。** 一个执行进程独占 root，但可并发处理不同 Flow。[私有记录写入](../../app/worker/state/files.py#L17-L33)用同目录 `0600` 临时文件、文件 `fsync`、原子替换和目录 `fsync`，保证单个记录发布完整；多个文件和 Git 操作之间没有共同事务。例如归档先持久化清理意图，再移除 worktree；若此时掉电，重启仍需比对目录和 Git 的登记信息。SQLite 也不能回滚一次 `git worktree remove`。[清理协议](../../app/worker/execution/workspaces.py#L477-L517) · [崩溃窗口测试](../../tests/test_workspace_archive.py#L157-L193)
+目前[私有记录写入](../../app/worker/state/files.py#L17-L33)用同目录 `0600` 临时文件，先 `fsync` 文件，原子替换后再 `fsync` 目录。它保证一次发布一份完整记录。改用 `<worker_root>/worker-state.sqlite3` 后，应保留断电后的持久性，限制数据库、辅助文件和备份的访问权限。按记录建表，保留现有业务键：
 
-**先量文件链接，再决定是否迁移。** [`FileLinks.lookup/register`](../../app/worker/state/file_links.py#L26-L57) 在锁内读取整个 JSON，注册还要扫描重复来源，新增时重写整表。本机用合成路径分别预置 100、1,000、10,000 条，每组交替执行 11 次单 ID 查询和新增；查询中位数约 0.06、0.39、4.53 ms，新增约 0.29、0.83、7.52 ms。这说明成本随表增长，不代表线上延迟。应看真实 worker 的注册表大小、调用量和高分位延迟；若已拖慢历史页或文件读取，优先只将链接元数据迁到带 ID 与来源索引的 SQLite 表，沿用旧 ID、来源去重和 inode 校验，正文留在原处。
+- **先迁清单和 journal。** 每个槽位一行，记录目录身份、Flow 绑定、分配代次和清理凭据；每个 Flow 一条当前 journal，原样保留 job、assignment token、结果摘要、可重放的结果和 ACK。工作区准备好之后，在一个短事务内核对代次，把槽位基线和 journal 的绑定一起提交。收到控制端 ACK 是之后的另一笔事务，不能在结果落盘时提前记成已确认。[当前清单的发布点](../../app/worker/execution/workspaces.py#L390-L412) · [绑定校验](../../app/worker/state/execution.py#L335-L349) · [结果与 ACK](../../app/worker/state/execution.py#L402-L439)
+- **其他索引和回执可随后进同一个库。** 文件链接保留原 ID，按来源去重，读取正文时仍核对 inode；skills 的版本索引和每个槽位的链接回执可以入库，快照和软链接留在磁盘。当前 [`FileLinks.lookup/register`](../../app/worker/state/file_links.py#L26-L57) 每次都解析整表。本机用 100、1,000、10,000 条合成记录，各交替查询和新增 11 次，查询中位数分别为 0.06、0.39、4.53 ms，新增为 0.29、0.83、7.52 ms。这是现有 JSON 的增长成本，未测量 SQLite 的提速。
+- **保留有独立读者或依赖真实路径的文件。** `.worker-id` 和 `.worker.lock` 继续用于启动核对和进程独占；数据库写锁只覆盖事务。探针仍从状态文件读心跳。Amp 检查点先与它校验的 JSONL 放在一起；Git/jj 工作区、原生会话、附件、skills 快照和临时文件仍按上表管理。只备份数据库不足以恢复一台 worker。
 
-若以后启动扫描 journal 明显超出恢复时限，或必须把**多条本地元数据**作为一次事务提交，再评估将清单和 journal 一起迁移。届时要验证旧记录导入、断电重放、ACK 和槽位代次；仓库、会话正文、skills 快照和临时文件继续留在文件系统。控制端仍负责跨 worker 调度与业务结果，不能靠本机数据库授权重跑或释放目录。[启动扫描](../../app/worker/runtime.py#L213-L224) · [丢失 journal 时的恢复测试](../../tests/test_workspace_archive.py#L194-L213)
+## SQLite 提交不了 Git 操作，迁移也不能丢掉恢复证据
+
+归档是判断事务边界的例子：先提交「允许清理哪个槽位、哪一代、哪个 job」，再执行 `git worktree remove`，核对实际目录和 Git 登记后，才提交清理结果。不在等待 Git 或网络时占着写事务。如果进程在删除后、记结果前退出，重启时用原凭据核验，不能仅凭目录消失就释放槽位。[现有清理协议](../../app/worker/execution/workspaces.py#L477-L517) · [删除后崩溃的测试](../../tests/test_workspace_archive.py#L157-L193)
+
+切换前先停止派发、备份原 root。新版首次启动持有原进程锁，在同一事务内校验并导入旧记录，核对 worker ID、root 路径/设备号/inode、槽位代次及待重报结果，再提交格式版本。导入失败保留旧文件并停止接单；成功后只读写数据库，保留离线备份，不让旧版从过期 JSON 接单。数据库损坏也应停止恢复，不能新建空库接管已有目录。验收至少覆盖导入中断后重试、终态结果在 ACK 前重报、清理中途重启，以及错误 root 或代次被拒绝。[旧格式中断恢复测试](../../tests/test_worker_session.py#L274-L315) · [缺少归档证据时拒绝接管](../../tests/test_workspace_archive.py#L194-L213)
