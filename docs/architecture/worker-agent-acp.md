@@ -13,6 +13,23 @@
 
 **证据边界。** ACP 注册表在 2026-11-28 对上述四个版本的 v1 `initialize` 均探测成功，四者都声明支持加载、列举和恢复会话。该环境里 Amp 和 Claude 的 `session/new` 成功，Codex 和 Antigravity 返回 `auth_required`。这些结果验证了共用握手的可行性。本次没有用四家账号端到端执行同一个 Flow，带凭据调用工具、旧会话修订和交付成功率仍待验证。[逐后端探测结果](https://github.com/agentclientprotocol/registry/blob/cb1ae677f995987a76f1116129096576e19d39d7/.protocol-matrix/snapshots/2026-11-28.json)
 
+## agy 能像当前的 codex exec 一样按作业运行吗？
+
+可以。Worker 现在为每轮作业在指定工作区启动一次 `codex exec`。Antigravity 对应的入口是 `agy -p`，用默认 agent 执行一条任务，输出结果后退出。每个 Flow 可以有自己的工作区、进程和会话 ID。这个用法无需启动 ACP 服务或定义角色。[Codex 驱动](../../app/worker/execution/codex.py) · [Google 无界面运行说明](https://antigravity.google/docs/cli/headless/)
+
+```sh
+# 首轮，schema_path 指向本轮作业的 JSON Schema 文件
+agy -p "修复失败的测试" --output-format stream-json --json-schema "$schema_path"
+
+# 修订，conversation_id 取自该 Flow 首轮输出
+agy --conversation "$conversation_id" -p "根据评审意见修订" \
+  --output-format stream-json --json-schema "$revision_schema_path"
+```
+
+驱动可从首条 `init` 事件保存 `conversation_id`，用 `step_update` 展示进度，最后检查 `result.status` 并读取 `result.structured_output`。并行作业修订时要传各自的 ID；`-c` 会选最近的会话。[输出格式与 Schema](https://antigravity.google/docs/cli/headless/) · [续接参数](https://antigravity.google/docs/cli/reference/)
+
+AgentFlow 目前只注册了 Codex 和 Amp。接入原生 agy 需要新增驱动来解析这些事件，并为每轮配置 Flow 的 HTTP MCP 地址和授权头，再由现有执行器核验工具回执与推送结果。agy 支持工作区级 MCP 配置，作业凭据应随作业注入，避免提交到仓库。后台队列仍应使用 Gemini API key 或 Google Cloud 项目凭据；个人订阅 OAuth 的使用限制同样适用于这种调用方式。本次依据 CLI 文档核对，尚未用 agy 跑通完整 Flow。[Worker 驱动注册](../../app/worker/runtime.py) · [交付核验](../../app/worker/execution/executor.py) · [Google MCP 配置](https://antigravity.google/docs/mcp?tab=cli) · [后台认证说明](https://github.com/google-antigravity/antigravity-cli/issues/1493#issuecomment-6814901159)
+
 ## `agy acp --agent <自定义 agent>` 怎么用？
 
 `agy acp` 启动一个供 ACP 客户端通过 stdin/stdout 调用的服务。`--agent` 选择这个服务为会话使用的主 agent。尖括号是占位符，实际传入 Antigravity 已发现的 agent 名称，例如 `agy acp --agent repo-reviewer`。模型在会话的 Model 选项里另选，每轮任务正文由客户端通过 `session/prompt` 发送。[Google ACP 命令与会话选项](https://antigravity.google/docs/ide/extensions/acp/)
