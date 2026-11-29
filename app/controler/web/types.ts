@@ -72,6 +72,10 @@ export interface FlowPage {
   next_cursor: string | null;
   has_more: boolean;
 }
+export type FlowStatus = Pick<
+  FlowSummary,
+  "current_attempt_id" | "updated_at" | "lifecycle" | "archive_reason"
+>;
 export interface RepositoryPage {
   items: string[];
   next_cursor: string | null;

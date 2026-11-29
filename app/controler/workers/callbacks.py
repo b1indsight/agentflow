@@ -86,6 +86,7 @@ from app.persistence.jobs import JobStore
 from app.persistence.settings import SettingsStore, TextSetting
 from app.persistence.stops import StopIntent, StopStore
 from app.persistence.workers import WorkerStore
+from app.plugins import emit_hook
 from app.telemetry.metrics import Metrics
 
 PROVISION_RETRY_SECONDS = 30.0
@@ -821,8 +822,8 @@ class ServerCallbacks:
         if isinstance(prepared, JobState):
             if prepared is JobState.QUEUED:
                 self.assignments.requeue_assignment(job.id, self.worker_id, token, self.epoch)
-            else:
-                self.assignments.finish_assignment(job.id, self.worker_id, token, prepared, self.epoch)
+            elif self.assignments.finish_assignment(job.id, self.worker_id, token, prepared, self.epoch):
+                emit_hook(self.coordinator.plugins, "on_job_finished", job=job, state=prepared, flow=None)
             self.notify_jobs()
             return
         if not self.stops.authorize_dispatch(job.id, self.worker_id, token, self.epoch):

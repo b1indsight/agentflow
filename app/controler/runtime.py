@@ -12,6 +12,7 @@ from app.communication.session import Session
 from app.contracts.protocol import Register, ServerMessageUnion, WorkerMessageUnion
 from app.controler.access import OwnerAccess
 from app.controler.config import ServerSettings
+from app.controler.console.events import FlowEventStream
 from app.controler.console.sync import ConsoleSynchronizer
 from app.controler.events.webhooks import WebhookConsumer
 from app.controler.reconciliation.feedback import FeedbackReconciler
@@ -176,6 +177,8 @@ class ServerRuntime:
 
     def startup(self) -> None:
         self.database.init_db()
+        self.flow_events = FlowEventStream()
+        self.service.plugins.register(self.flow_events)
         self.result_store.recover_claims()
         self.workers.recover_abandoned_assignments()
         self._tasks = [
