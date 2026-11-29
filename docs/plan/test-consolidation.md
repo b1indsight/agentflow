@@ -126,7 +126,7 @@
 
 本轮从当前工作区收集用例，逐个核对 Python 测试、前端单测、Playwright 场景和 Prometheus 告警样例。参数化用例按实际输入和预期分支核对。按行为记录重复项和承接位置，核对 fixture 副作用、触发故障的时机和独有断言，再决定合并或精简。不设删例数量目标。保留已有工作区修改，变更限于测试及其辅助。
 
-- **验收示例**：运行 `pytest tests/test_codex_driver.py -k 'adapter_returns_raw_output or full_access_requires_explicit'`。在已有 `CodexAgent.start("task", tmp_path, ...)` 场景验证实际命令、任务文本、仓库目录、权限及默认禁用的 MCP broker，然后移除直接调用 `_start_args` 的重复成功路径。非受信主机仍须触发独立的拒绝用例。临时破坏默认 broker 参数时，承接测试应失败。
+- **验收示例**：运行 `pytest tests/test_codex_driver.py -k 'adapter_returns_raw_output or require_explicit_trusted_host_mode'`。在已有 `CodexAgent.start("task", tmp_path, ...)` 场景验证实际命令、任务文本、仓库目录、权限及默认禁用的 MCP broker，然后移除直接调用 `_start_args` 的重复成功路径。非受信主机仍须触发独立的拒绝用例。临时破坏默认 broker 参数时，承接测试应失败。
 - **确定性与最小场景**：核对 [Judge 的假服务](../../tests/test_judge.py) 中无人传入的延迟参数，以及[指标快照测试](../../tests/test_observability.py) 对工作线程启动的毫秒轮询。后者可由工作线程通知事件循环，保留数据库读取阻塞时仍可抓取指标的断言和有界等待。回归用例的注释注明真实场景和触发机制。
 - **取舍**：同一 helper 的调用可能来自不同产品入口。分别核对输入、观察结果与故障阶段，保留协议、兼容性、时序及权限的独立边界。真实进程被终止、事务回滚等依赖真实边界的测试保留相应依赖。产品接口、schema 与 CI 配置均无变更需求。
 - **验证**：在同一工作区比较收集结果和删除项映射，运行受影响用例、带 PostgreSQL 的 Python 全套、Ruff 和 Mypy；前端或告警测试有改动时运行相应现有验证。报告实际执行结果及跳过项。

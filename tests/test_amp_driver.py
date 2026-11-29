@@ -162,6 +162,7 @@ async def test_amp_uses_current_capabilities_and_raw_caller_schema(monkeypatch, 
         images=(PNG_IMAGE,),
     )
     directories = []
+    model = "anthropic/claude-opus-5-5"
 
     def github(capability, directory, source):
         directories.append(directory)
@@ -191,7 +192,7 @@ async def test_amp_uses_current_capabilities_and_raw_caller_schema(monkeypatch, 
             assert broker == {"url": "http://127.0.0.1:0/mcp"}
             assert "AGENTFLOW_MCP_TOKEN" not in env
         else:
-            assert args[args.index("--model") + 1] == "anthropic/claude-opus-5-5"
+            assert args[args.index("--model") + 1] == model
             assert "--mode" not in args
             assert args[args.index("--effort") + 1] == "xhigh"
             assert broker["url"] == context.mcp_url
@@ -204,22 +205,27 @@ async def test_amp_uses_current_capabilities_and_raw_caller_schema(monkeypatch, 
     monkeypatch.setattr("app.worker.execution.amp_agent.github_environment", github)
     monkeypatch.setattr(AmpCodingAgent, "run_process", staticmethod(execute))
     agent = AmpCodingAgent(trusted_host=True)
-    result = (await agent.resume(THREAD, build_revision_retry_prompt("retry", "task"), cwd=tmp_path, output_schema=schema, context=context)
-              if resume else await agent.start("task", tmp_path, output_schema=schema, context=context,
-                                              model="anthropic/claude-opus-5-5", effort="xhigh"))
+    if resume:
+        result = await agent.resume(
+            THREAD, build_revision_retry_prompt("retry", "task"), cwd=tmp_path,
+            output_schema=schema, context=context, model=model, effort="xhigh",
+        )
+    else:
+        result = await agent.start(
+            "task", tmp_path, output_schema=schema, context=context, model=model, effort="xhigh",
+        )
     assert result.session_id == THREAD and result.exit_code == 0
-    assert result.backend == "amp" and result.model == (None if resume else "anthropic/claude-opus-5-5")
+    assert result.backend == "amp" and result.model == (None if resume else model)
     assert result.last_message == '{"caller_owned":"[REDACTED]"}'
     assert settings.read_text() == native_settings
     assert all(not directory.exists() for directory in directories)
 
 
-@pytest.mark.parametrize("resume,model,effort,expected", [
-    (False, None, None, {"--mode": "low"}),
-    (False, "anthropic/claude-opus-5-5", None, {"--model": "anthropic/claude-opus-5-5"}),
-    (True, "anthropic/claude-opus-5-5", "xhigh", {}),
+@pytest.mark.parametrize("model,expected", [
+    (None, {"--mode": "low"}),
+    ("anthropic/claude-opus-5-5", {"--model": "anthropic/claude-opus-5-5"}),
 ])
-async def test_model_flags_apply_only_to_new_threads(monkeypatch, tmp_path, resume, model, effort, expected):
+async def test_start_model_flags_without_effort(monkeypatch, tmp_path, model, expected):
     async def execute(args, **kwargs):
         flags = {arg: args[i + 1] for i, arg in enumerate(args) if arg in {"--mode", "--model", "--effort"}}
         assert flags == expected
@@ -227,12 +233,8 @@ async def test_model_flags_apply_only_to_new_threads(monkeypatch, tmp_path, resu
 
     monkeypatch.setattr(AmpCodingAgent, "run_process", staticmethod(execute))
     agent = AmpCodingAgent(trusted_host=True)
-    if resume:
-        result = await agent.resume(THREAD, "task", cwd=tmp_path, model=model, effort=effort)
-    else:
-        result = await agent.start("task", tmp_path, model=model, effort=effort)
-    assert result.exit_code == 0
-    assert result.model == (None if resume else model)
+    result = await agent.start("task", tmp_path, model=model)
+    assert result.exit_code == 0 and result.model == model
 
 
 async def test_jsonl_keeps_unicode_separators_inside_the_final_answer(monkeypatch, tmp_path):

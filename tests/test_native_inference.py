@@ -46,6 +46,8 @@ async def test_schema_calls_use_existing_cwd_and_clean_only_owned_files(monkeypa
             script = f"open({args[args.index('-o') + 1]!r},'w').write('{{\"caller_owned\":true}}')"
         else:
             assert ("continue" in args) == resume
+            if resume:
+                assert {"--mode", "--model", "--effort"}.isdisjoint(args)
             assert "127.0.0.1:0/mcp" in " ".join(args)
             script = "import sys; prompt = sys.stdin.read(); "
             if not resume:
@@ -61,6 +63,7 @@ async def test_schema_calls_use_existing_cwd_and_clean_only_owned_files(monkeypa
                   if resume else await agent.start(messages, tmp_path, **options))
         assert result.exit_code == 0 and result.last_message == '{"caller_owned":true}'
         assert result.backend == backend
+        assert result.model is None
     assert len(schemas) == 2 and schemas[0] != schemas[1]
     assert all(not schema.exists() for schema in schemas)
     assert set(tmp_path.iterdir()) == {existing, native}
