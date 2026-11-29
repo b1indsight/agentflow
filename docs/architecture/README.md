@@ -41,7 +41,20 @@ agentflow flow show 42
 | 谁可以触发任务？为什么 worker 能推送却不用保管 App 私钥？ | [GitHub App 与仓库的边界](github-app.md)。 |
 | 多条评审评论如何变成一次修订？ | [评审循环](review-loop.md)：反馈版本、批次、判定和原线程回复。 |
 | 为什么能看到任务卡片，却可能读不到编码对话？ | [会话查询](conversation-api.md)：数据库和原执行机器分别保留什么。 |
-| 子任务、跨机器迁移现在能用吗？ | [路线图](roadmap.md)区分现有行为和未来方向；[派生 Flow](derivable-flows.md)是设计提案。 |
+| 多个 Flow 怎样分给多个 worker？能自动委派子任务吗？ | [多 Flow 与多 worker 的协调进度](#多-flow-与多-worker-的协调进度) |
+
+### 多 Flow 与多 worker 的协调进度
+
+截至 2026-11-29，单个控制端已能把独立 Flow 分给多个 worker，同一个 worker 也能在不同工作区并行编码。父 Flow 自动创建子 Flow、等待并验收结果，仍处于设计阶段。[调度实现](../../app/persistence/assignments.py#L141-L194) · [派生 Flow 提案](derivable-flows.md)
+
+- **任务怎样分。** 每个 worker 用自己的 ID 和 token 连接，按仓库上报工作区。控制端为可用目录选最早符合条件的 Job，在同一事务里锁定 Flow、复核目录并登记分配。两个 worker 同时争取同一 Job 时只有一个能领到。Flow 等待评审时保留绑定。只要绑定仍在，后续编码和修订就串行回到原 worker 的同一工作区。[连接鉴权](../../app/controler/workers/transport.py#L55-L67) · [竞争领取测试](../../tests/test_store.py#L588-L621) · [评审期间的绑定](../../tests/test_workspace_dispatch.py#L148-L154)
+- **能同时跑多少。** `AGENTFLOW_WORKER_REPO_WORKSPACE_LIMIT` 默认是每个 worker 每个仓库 2 个工作区。配额测试给两个 worker 分别配置 3 和 2，向同一仓库排入 6 个 Flow，5 个领取成功，第 6 个继续排队。此时第一个 worker 仍可为另一个仓库准备目录并领取任务。要看实际占用，可在控制端运行 `agentflow workers`，逐个工作区核对仓库、Flow 和 Job。[默认配置](../../app/worker/config.py#L24-L31) · [配额测试](../../tests/test_workspace_claims.py#L92-L110) · [命令输出](../../app/cli.py#L218-L242)
+- **断线后谁能续跑。** 原 worker 重连后，控制端核对分配凭据、连接和工作区，才能接回原执行。租约到期、能证明尚未执行且没有待确认停止请求的 Job 可以重排。可能已经执行的编码 Job 超过恢复期限、仍无法确认结果时会受阻，其他 worker 不能自动接管。跨机接管还需要可恢复的仓库及会话快照，以及撤销旧执行写权限的机制。多个控制端共同调度也仍在路线图上。[重连续租](../../app/persistence/assignments.py#L357-L409) · [恢复判定](../../app/domain/recovery_policy.py#L61-L77) · [跨机恢复与多控制端路线图](roadmap.md#演进方向及其前提)
+- **Flow 之间怎样协作。** 已启动的首轮编码 Job 可用 `search_flows` 查询同仓库的 Flow 摘要，也可在推送后用 `request_user_input` 留下待办。用户把另一项工作的结果填回原 Flow，系统就能在原会话继续。[搜索权限](../../app/controler/workflow/tools.py#L55-L79) · [人工回填与续办测试](../../tests/test_remote_e2e.py#L299-L334)
+
+Flow 模型里的 `child_flow_id` 默认指向自身。创建 Flow 时，控制端仍只登记独立任务。提案的下一步是让父任务有权派生子任务，并保证同一请求重试只创建一次。之后才加入跨重启的等待、唤醒和按结果版本验收。[Flow 模型](../../app/domain/models.py#L118-L144) · [创建流程](../../app/persistence/flows.py#L62-L90) · [提案顺序](derivable-flows.md#落地顺序与停止条件)
+
+并行与恢复已有 PostgreSQL 和进程内连接测试覆盖。真实部署的验收表仍将「serve 重启 / worker 短断连」列为未执行，线上恢复情况需看目标环境的演练记录。[并行执行与重连测试](../../tests/test_workspace_dispatch.py#L85-L154) · [真实环境验收表](../verification/m5-live-e2e.md#扩展验收矩阵与记录)
 
 ## 从实现走到真实部署
 
