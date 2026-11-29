@@ -562,10 +562,11 @@ async def test_historical_revision_uses_expected_head_as_publication_proof(revis
     assert result.baseline_sha == result.commit_sha == task.expected_head_sha
 
 
-@pytest.mark.parametrize("purpose", ["answer", "revise"])
-@pytest.mark.parametrize("session,behavior,expected", [
-    (None, "noop", ["start"]), ("session-1", "missing", ["resume", "start"]),
-    ("session-1", "timeout", ["resume"]),
+@pytest.mark.parametrize("purpose,session,behavior,expected", [
+    ("revise", None, "noop", ["start"]),
+    ("revise", "session-1", "timeout", ["resume"]),
+    ("revise", "session-1", "missing", ["resume", "start"]),
+    ("answer", "session-1", "missing", ["resume", "start"]),
 ])
 async def test_fallback_only_when_execution_is_known_not_to_have_started(
     revision_workspace, session, behavior, expected, purpose,

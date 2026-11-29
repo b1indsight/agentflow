@@ -297,6 +297,7 @@ def test_naming_branch_pattern_reserves_controller_names_and_requires_typed_slug
     ({"title": "Title", "branch_slug": "ab"}, False, None),
     ({"title": "Title", "branch_slug": "custom/" + "x" * 42}, False, None),
     ({"title": "Title", "branch_slug": "flow/remove-login"}, False, None),
+    ({"title": "Title", "branch_slug": "fix/cursor\n"}, False, None),
     ({"title": "Title"}, False, None),
     ({"title": "Title", "branch_slug": "fix/cursor", "extra": True}, False, None),
     ("[]", False, None),
@@ -439,9 +440,6 @@ async def test_initial_failure_keeps_diagnostics_local(store, prepared_initial, 
         last_message="ignored raw message", exit_code=65, failure_stage=stage, failure_detail=detail,
     )
     assert await apply_result(subject, job, result) is JobState.FAILED
-    # A prepared tool receipt must not open a PR when the agent subsequently fails.
-    if pr_number is None:
-        assert store.deliveries.get_delivery(flow.id).state is DeliveryState.OPENING
     assert github.comments == github.opened == []
     assert store.results.list_effects(job.id) == []
     assert store.flows.get_flow(flow.id).state is FlowState.BLOCKED

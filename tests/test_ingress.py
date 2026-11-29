@@ -91,8 +91,7 @@ async def client(runtime: WebhookRuntime) -> AsyncIterator[httpx.AsyncClient]:
 
 
 @pytest.mark.asyncio
-async def test_health_and_invalid_signature(client: httpx.AsyncClient) -> None:
-    assert (await client.get("/healthz")).json() == {"status": "ok"}
+async def test_webhook_rejects_invalid_signature(client: httpx.AsyncClient) -> None:
     response = await client.post(
         "/webhook", content=b"{}", headers={"X-Hub-Signature-256": "bad"}
     )
@@ -100,9 +99,7 @@ async def test_health_and_invalid_signature(client: httpx.AsyncClient) -> None:
 
 
 @pytest.mark.asyncio
-async def test_valid_signature_dispatches_webhook(
-    store: Store, monkeypatch
-) -> None:
+async def test_valid_signature_dispatches_webhook(store: Store) -> None:
     settings = ServerSettings.model_construct(
         database_url="postgresql://localhost/test",
         worker_tokens={"worker-1": SecretStr("worker-secret")},

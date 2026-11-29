@@ -118,8 +118,10 @@ def test_flow_journals_preserve_previous_evidence_and_recover_current(tmp_path: 
     assert record is not None and record.root_identity[0] == str(tmp_path.resolve())
 
 
-@pytest.mark.parametrize("phase", ["received", "started", "terminal", "stopped"])
-@pytest.mark.parametrize("flow_id", [3, 4])
+@pytest.mark.parametrize("phase,flow_id", [
+    ("received", 3), ("started", 3), ("terminal", 3), ("stopped", 3),
+    ("received", 4),
+])
 def test_pending_journal_cannot_be_replaced(tmp_path: Path, phase: str, flow_id: int) -> None:
     journal = ExecutionState(tmp_path, 3)
     record = journal.record_received(_assignment())

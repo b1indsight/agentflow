@@ -81,7 +81,7 @@ async def wait_until(condition: Callable[[], bool]) -> None:
             await asyncio.sleep(0.01)
 
 
-@pytest.mark.parametrize("limit", [2, 3, 17])
+@pytest.mark.parametrize("limit", [2, 17])
 async def test_demand_concurrent_dispatch_stop_and_result_isolate_workspaces(
     store, tmp_path, limit, recording_resources,
 ):

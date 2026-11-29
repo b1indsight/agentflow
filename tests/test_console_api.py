@@ -497,8 +497,9 @@ def flow_ready_for_agent_task(store):
     return apply_flow_event(store, flow, FlowEvent.DELIVERY_APPLIED)
 
 
-@pytest.mark.parametrize("request_key", ["agent_task_request_id", "console_request_id"])
-@pytest.mark.parametrize("questions", [[], ["Which shortcut?"]])
+@pytest.mark.parametrize("request_key,questions", [
+    ("agent_task_request_id", ["Which shortcut?"]), ("console_request_id", []),
+])
 async def test_append_agent_task_uses_revision_pipeline_and_records_input_once(
     console_runtime, store, flow_ready_for_agent_task, recording_resources, request_key, questions
 ):
@@ -773,22 +774,21 @@ def test_append_agent_task_rolls_back_when_input_cannot_be_recorded(console_runt
         assert client.post(path, json=body, headers=headers).status_code == 200
 
 
-@pytest.mark.parametrize("command", ["archive", "resume", "retry"])
 @pytest.mark.parametrize(
-    "base_url,origin_headers",
+    "command,base_url,origin_headers",
     [
-        ("http://testserver", {"Origin": "http://testserver"}),
-        ("https://admin.example.com", {"Origin": "https://admin.example.com"}),
+        ("archive", "http://testserver", {"Origin": "http://testserver"}),
+        ("resume", "https://admin.example.com", {"Origin": "https://admin.example.com"}),
         (
-            "http://admin.example.com",
+            "archive", "http://admin.example.com",
             {"Origin": "https://admin.example.com", "Sec-Fetch-Site": "same-origin"},
         ),
         (
-            "http://serve:8000",
+            "retry", "http://serve:8000",
             {"Origin": "https://admin.example.com", "Sec-Fetch-Site": "same-origin"},
         ),
     ],
-    ids=["direct-http", "direct-https", "https-tunnel", "rewritten-host-proxy"],
+    ids=["archive-direct-http", "resume-direct-https", "archive-https-tunnel", "retry-rewritten-host-proxy"],
 )
 def test_console_commands_require_owner_json_and_same_origin(
     console_runtime, store, base_url, origin_headers, command

@@ -139,13 +139,8 @@ def stream(*, result=None, session=THREAD, tools=None, **overrides):
     ]).encode()
 
 
-@pytest.mark.parametrize("resume,model,effort", [
-    (False, None, None),
-    (False, "anthropic/claude-opus-5-5", None),
-    (False, "anthropic/claude-opus-5-5", "xhigh"),
-    (True, "anthropic/claude-opus-5-5", "xhigh"),
-])
-async def test_amp_uses_current_capabilities_and_raw_caller_schema(monkeypatch, tmp_path, resume, model, effort):
+@pytest.mark.parametrize("resume", [False, True], ids=["start", "resume"])
+async def test_amp_uses_current_capabilities_and_raw_caller_schema(monkeypatch, tmp_path, resume):
     # Native workspace/user config and custom MCP credentials must survive every round.
     settings = tmp_path / ".amp" / "settings.jsonc"
     settings.parent.mkdir()
@@ -196,17 +191,9 @@ async def test_amp_uses_current_capabilities_and_raw_caller_schema(monkeypatch, 
             assert broker == {"url": "http://127.0.0.1:0/mcp"}
             assert "AGENTFLOW_MCP_TOKEN" not in env
         else:
-            if model is None:
-                assert args[args.index("--mode") + 1] == "low"
-                assert "--model" not in args
-            else:
-                # A concrete model must not compete with the old default --mode low.
-                assert args[args.index("--model") + 1] == model
-                assert "--mode" not in args
-            if effort is None:
-                assert "--effort" not in args
-            else:
-                assert args[args.index("--effort") + 1] == effort
+            assert args[args.index("--model") + 1] == "anthropic/claude-opus-5-5"
+            assert "--mode" not in args
+            assert args[args.index("--effort") + 1] == "xhigh"
             assert broker["url"] == context.mcp_url
             assert broker["headers"]["Authorization"] == "Bearer ${AGENTFLOW_MCP_TOKEN}"
             assert env["AGENTFLOW_MCP_TOKEN"] == "broker-secret"
@@ -217,15 +204,35 @@ async def test_amp_uses_current_capabilities_and_raw_caller_schema(monkeypatch, 
     monkeypatch.setattr("app.worker.execution.amp_agent.github_environment", github)
     monkeypatch.setattr(AmpCodingAgent, "run_process", staticmethod(execute))
     agent = AmpCodingAgent(trusted_host=True)
-    result = (await agent.resume(THREAD, build_revision_retry_prompt("retry", "task"), cwd=tmp_path, output_schema=schema, context=context,
-                                 model=model, effort=effort)
+    result = (await agent.resume(THREAD, build_revision_retry_prompt("retry", "task"), cwd=tmp_path, output_schema=schema, context=context)
               if resume else await agent.start("task", tmp_path, output_schema=schema, context=context,
-                                              model=model, effort=effort))
+                                              model="anthropic/claude-opus-5-5", effort="xhigh"))
     assert result.session_id == THREAD and result.exit_code == 0
-    assert result.backend == "amp" and result.model == (None if resume else model)
+    assert result.backend == "amp" and result.model == (None if resume else "anthropic/claude-opus-5-5")
     assert result.last_message == '{"caller_owned":"[REDACTED]"}'
     assert settings.read_text() == native_settings
     assert all(not directory.exists() for directory in directories)
+
+
+@pytest.mark.parametrize("resume,model,effort,expected", [
+    (False, None, None, {"--mode": "low"}),
+    (False, "anthropic/claude-opus-5-5", None, {"--model": "anthropic/claude-opus-5-5"}),
+    (True, "anthropic/claude-opus-5-5", "xhigh", {}),
+])
+async def test_model_flags_apply_only_to_new_threads(monkeypatch, tmp_path, resume, model, effort, expected):
+    async def execute(args, **kwargs):
+        flags = {arg: args[i + 1] for i, arg in enumerate(args) if arg in {"--mode", "--model", "--effort"}}
+        assert flags == expected
+        return AmpProcessResult(stream(), b"", 0)
+
+    monkeypatch.setattr(AmpCodingAgent, "run_process", staticmethod(execute))
+    agent = AmpCodingAgent(trusted_host=True)
+    if resume:
+        result = await agent.resume(THREAD, "task", cwd=tmp_path, model=model, effort=effort)
+    else:
+        result = await agent.start("task", tmp_path, model=model, effort=effort)
+    assert result.exit_code == 0
+    assert result.model == (None if resume else model)
 
 
 async def test_jsonl_keeps_unicode_separators_inside_the_final_answer(monkeypatch, tmp_path):
@@ -317,7 +324,7 @@ async def test_incomplete_or_failed_execution_never_succeeds(monkeypatch, tmp_pa
     assert result.exit_code != 0 and result.failure_detail
 
 
-async def test_unproven_missing_thread_does_not_trigger_replay(monkeypatch, tmp_path):
+async def test_missing_thread_failure_keeps_bounded_redacted_diagnostics(monkeypatch, tmp_path):
     # A single observed stderr spelling cannot establish all authentication/network cases.
     monkeypatch.setenv("AMP_API_KEY", "current-test-token")
 
@@ -334,9 +341,16 @@ async def test_unproven_missing_thread_does_not_trigger_replay(monkeypatch, tmp_
     assert len(result.failure_detail) <= 4000
     assert "current-test-token" not in result.failure_detail
     assert "sgamp_old-client_ABC" not in result.failure_detail
+
+
+async def test_resume_rejects_invalid_thread_ids(tmp_path):
+    # Uppercasing a real thread ID changes its native identity even when it still looks like a UUID.
     for invalid_session in ("../thread", THREAD.upper(), THREAD[2:]):
         with pytest.raises(ValueError, match="Amp thread"):
             await AmpCodingAgent(trusted_host=True).resume(invalid_session, "task", cwd=tmp_path)
+
+
+async def test_start_requires_a_trusted_host(tmp_path):
     with pytest.raises(RuntimeError, match="trusted-host"):
         await AmpCodingAgent().start("task", tmp_path)
 
@@ -380,12 +394,12 @@ async def test_process_supervisor_drains_both_pipes_and_bounds_output(monkeypatc
     monkeypatch.setattr("app.worker.execution.amp_agent.AMP_BIN", sys.executable)
     result = await AmpCodingAgent.run_process(
         ["-c", "import os; os.write(1,b'o'*131072); os.write(2,b'e'*131072)"],
-        cwd=tmp_path, max_stdout=262144, timeout_kind="idle",
+        cwd=tmp_path, max_stdout=262144, timeout=5, timeout_kind="idle",
     )
     assert result.exit_code == 0 and len(result.stdout) == len(result.stderr) == 131072
     result = await AmpCodingAgent.run_process(
         ["-c", "import os,time; os.write(2,b'e'*262144); time.sleep(20)"],
-        cwd=tmp_path, max_stdout=1024, timeout_kind="idle",
+        cwd=tmp_path, max_stdout=1024, timeout=5, timeout_kind="idle",
     )
     assert result.overflow and not result.timed_out and len(result.stderr) <= 1024
 
