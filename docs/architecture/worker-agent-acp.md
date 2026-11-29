@@ -13,7 +13,23 @@
 | 带截图修复问题，再在原线程处理评审 | 已支持传图、选择模型和推理强度、恢复指定线程，以及按游标读取历史。[Codex 调用](../../app/worker/execution/codex.py#L195-L223) · [历史查询](conversation-api.md) | 也支持这些输入和会话恢复，并提供结构化上下文、会话选项和历史回放。它使用 Codex 线程 ID，接入后仍要实测旧线程可读、分页不重不漏，以及恢复时能换成本次作业的授权。单为传图或续聊，迁移收益有限。[能力声明](https://github.com/agentclientprotocol/codex-acp/blob/v2.12.1/src/CodexAcpServer.ts#L883-L921) · [线程标识](https://github.com/agentclientprotocol/codex-acp/blob/v2.12.1/src/CodexAcpClient.ts#L1709) |
 | 后台开 PR，或修订后准确回报处理了哪些评论 | 驱动按任务传入 `--output-schema` 并读取独立的最终回答文件。执行器校验业务字段，首轮还核对推送的 SHA 和 Flow 工具回执。即使 CLI 成功退出，缺少证据也会失败。[驱动参数](../../app/worker/execution/codex.py#L220-L223) · [首轮校验](../../app/worker/execution/executor.py#L267-L291) · [修订结果](../../app/worker/execution/executor.py#L350-L391) | v2.12.1 支持带请求头的 HTTP MCP，因而可以连本轮 Flow 工具。但普通 `sendPrompt` 没有把调用方的结果 Schema 传给 Codex。直接替换会失去生成时的约束，还需从事件中还原最终回答。`end_turn` 后仍应由现有执行器验证 JSON、VCS 和工具回执。[HTTP MCP 转换](https://github.com/agentclientprotocol/codex-acp/blob/v2.12.1/src/McpServerConfig.ts#L109-L122) · [普通 prompt 参数](https://github.com/agentclientprotocol/codex-acp/blob/v2.12.1/src/CodexAcpClient.ts#L1541-L1578) |
 
-**迁移范围建议。** 第一阶段可在 Worker 的 `CodingAgent` 接口下并行提供 ACP 客户端，用 `codex-acp` 验证一项用户能感知的收益，例如控制台显示正在修改的文件，并让用户在本回合纠正方向。引入其他 ACP agent 时可以复用握手、消息和工具事件处理。作业分派、隔离、重试和交付核验继续由 AgentFlow 负责，Amp 可以沿用现有驱动。[Worker 驱动接口](../../app/worker/coding_agent.py#L65-L119) · [ACP 回合内指令扩展](https://github.com/agentclientprotocol/codex-acp/blob/v2.12.1/docs/steering.md)
+## 两个会话怎样同时运行？
+
+**一个 `codex-acp` 实例可以同时服务多个独立会话。** 以 v2.12.1 的 ACP v1 路径为例，客户端保持一条 stdio 连接，适配器启动并复用一个 `codex app-server` 子进程。客户端两次调用 `session/new`，适配器分别用传入的工作目录和 MCP 配置创建 Codex thread，把各自的 `thread.id` 作为 `sessionId` 返回，并按 ID 保存会话状态。[启动与连接](https://github.com/agentclientprotocol/codex-acp/blob/v2.12.1/src/index.ts#L64-L101) · [创建线程](https://github.com/agentclientprotocol/codex-acp/blob/v2.12.1/src/CodexAcpClient.ts#L985-L1009) · [登记会话](https://github.com/agentclientprotocol/codex-acp/blob/v2.12.1/src/CodexAcpServer.ts#L1696-L1702)
+
+假设 A 在修改登录页，B 在补 API 测试。客户端发出 A 的 `session/prompt` 后，可以在它返回前就发送 B 的请求。
+
+| 此时发生什么 | 适配器怎样处理 |
+|---|---|
+| A、B 各发第一条指令 | 等待队列按 `sessionId` 建立，A 和 B 可以各自发出 `turn/start`。同一会话 A 的第二个普通 v1 prompt 才需要等待 A 的前一个 prompt 释放队列位置。要在 A 当前回合中途改指令，可以用上文的 steering 扩展。[按会话排队](https://github.com/agentclientprotocol/codex-acp/blob/v2.12.1/src/CodexAcpServer.ts#L4913-L4935) · [v1 prompt 入口](https://github.com/agentclientprotocol/codex-acp/blob/v2.12.1/src/CodexAcpServer.ts#L5400-L5423) |
+| 两边的输出交错，B 先完成 | 会话通知各自按序处理，向客户端发送的 `session/update` 带有会话 ID。每个 prompt 等待对应 `(threadId, turnId)` 的完成通知。B 完成只结束 B 的请求，A 的旧回合即使迟到也不会结束 A 的当前请求。[通知队列](https://github.com/agentclientprotocol/codex-acp/blob/v2.12.1/src/CodexAcpClient.ts#L1514-L1538) · [更新消息](https://github.com/agentclientprotocol/codex-acp/blob/v2.12.1/src/ACPSessionConnection.ts#L482-L488) · [双会话乱序完成测试](https://github.com/agentclientprotocol/codex-acp/blob/v2.12.1/src/__tests__/CodexACPAgent/CodexAcpClient.test.ts#L1782-L1805) |
+| 两边仍在运行，用户取消 A | `session/cancel(A)` 找到 A 的活动请求，撤销它待答的交互，并按 A 的线程和回合发送 `turn/interrupt`。B 可以继续。如果共享的 App Server 进程崩溃，两个会话都可能受影响。上游另有双会话崩溃后的历史恢复测试。[取消入口](https://github.com/agentclientprotocol/codex-acp/blob/v2.12.1/src/CodexAcpServer.ts#L6278-L6311) · [定向中断](https://github.com/agentclientprotocol/codex-acp/blob/v2.12.1/src/CodexAcpServer.ts#L5012-L5018) · [共享进程恢复测试](https://github.com/agentclientprotocol/codex-acp/blob/v2.12.1/src/__tests__/app-server-recovery/recovery.test.ts#L796-L820) |
+
+**AgentFlow 已能让两个 Flow 同时编码。** 当前 Worker 按 `flow_id` 保存执行状态，为可运行的作业启动独立异步任务。Codex 驱动每次调用各起一个 `codex exec` 子进程，使用本轮的工作目录、凭据环境和最终结果文件。同一 Worker 对每个仓库的工作区数量默认上限为 2，并拒绝两个仍可能写入的执行占用同一工作区。若改为复用 ACP 连接，仍要把各 Flow 分配到各自的目录，并把事件与取消路由到对应会话。两个 ACP 会话即使对话互不干扰，传入相同的 `cwd` 仍会修改同一份文件。[分派与占用检查](../../app/worker/runtime.py#L250-L282) · [异步执行](../../app/worker/execution/lifecycle.py#L121-L131) · [Codex 子进程](../../app/worker/execution/codex.py#L212-L234) · [工作区上限](../../app/worker/config.py#L30) · [并发与单独停止测试](../../tests/test_workspace_dispatch.py#L123-L161)
+
+## 迁移范围建议
+
+第一阶段可在 Worker 的 `CodingAgent` 接口下并行提供 ACP 客户端，用 `codex-acp` 验证一项用户能感知的收益，例如控制台显示正在修改的文件，并让用户在本回合纠正方向。引入其他 ACP agent 时可以复用握手、消息和工具事件处理。作业分派、隔离、重试和交付核验继续由 AgentFlow 负责，Amp 可以沿用现有驱动。[Worker 驱动接口](../../app/worker/coding_agent.py#L65-L119) · [ACP 回合内指令扩展](https://github.com/agentclientprotocol/codex-acp/blob/v2.12.1/docs/steering.md)
 
 改变无人值守作业的默认驱动之前，值得让两条路径在相同模型、任务和权限下完成首轮交付和一次评审修订。验收时核对推送 SHA 与 PR 回执是否一致、修订能否续接旧线程并返回有效的逐项结果，再模拟推送后断连和运行中取消，分别检查是否重复执行、是否遗留子进程。还应比较结构化输出不合格而需要纠正的次数和完成耗时。现有交付与进程清理测试可作为对照，ACP 路径达到相同要求后再决定是否切换默认值。[首轮与纠正测试](../../tests/test_worker_executor.py) · [修订恢复](../../tests/test_revision_recovery.py) · [空闲超时与清理](../../tests/test_worker_idle.py)
 
