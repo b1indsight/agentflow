@@ -30,6 +30,12 @@ agy --conversation "$conversation_id" -p "根据评审意见修订" \
 
 AgentFlow 目前只注册了 Codex 和 Amp。接入原生 agy 需要新增驱动来解析这些事件，并为每轮配置 Flow 的 HTTP MCP 地址和授权头，再由现有执行器核验工具回执与推送结果。agy 支持工作区级 MCP 配置，作业凭据应随作业注入，避免提交到仓库。后台队列仍应使用 Gemini API key 或 Google Cloud 项目凭据；个人订阅 OAuth 的使用限制同样适用于这种调用方式。本次依据 CLI 文档核对，尚未用 agy 跑通完整 Flow。[Worker 驱动注册](../../app/worker/runtime.py) · [交付核验](../../app/worker/execution/executor.py) · [Google MCP 配置](https://antigravity.google/docs/mcp?tab=cli) · [后台认证说明](https://github.com/google-antigravity/antigravity-cli/issues/1493#issuecomment-6814901159)
 
+### 这对正在跑的 Worker 有什么影响？
+
+现有编码作业默认运行 `codex exec`，也可选 Amp。两条驱动都没有调用 Antigravity，因此这些作业不会扣 Google 的 Antigravity 配额，也不会触发前述 Google 账号限制。Codex 的用量取决于它自己的登录方式。`codex exec` 默认复用 CLI 登录，OpenAI 对自动化首选 API key，也说明了受信任 runner 如何使用 ChatGPT 账号，并明确该账号认证流程不适用于公开或开源仓库。AgentFlow 仓库是公开的；给它跑无人值守 Codex 作业时，应采用 API key 方案。[仓库可见性](https://github.com/b1indsight/agentflow) · [Worker 配置](../../app/worker/config.py#L31) · [驱动注册](../../app/worker/runtime.py#L203-L210) · [OpenAI 自动化认证说明](https://developers.openai.com/codex/noninteractive/#authenticate-in-automation)
+
+如果把同一条 Issue → PR 流程接到 agy，即使 Issue 由人填写，后续仍是 Worker 根据任务和评审意见组装 prompt、启动或续接会话，必要时自动纠正重试。这符合 Google 所说的后台队列。维护者允许个人固定脚本直接调用 `agy -p`，但上述队列用 `agy -p` 或 `agy acp` 都需要 Gemini API key 或 Google Cloud 项目凭据；用个人订阅 OAuth 即使只跑一个会话也可能被限流或停用。按项目认证可沿用现有调度方式，用量计入对应 API 或项目。[首轮与自动纠正](../../app/worker/execution/executor.py#L177-L236) · [评审修订](../../app/worker/execution/executor.py#L347-L355) · [Google 维护者对两种用法的区分](https://github.com/google-antigravity/antigravity-cli/issues/1493#issuecomment-6814901159)
+
 ## `agy acp --agent <自定义 agent>` 怎么用？
 
 `agy acp` 启动一个供 ACP 客户端通过 stdin/stdout 调用的服务。`--agent` 选择这个服务为会话使用的主 agent。尖括号是占位符，实际传入 Antigravity 已发现的 agent 名称，例如 `agy acp --agent repo-reviewer`。模型在会话的 Model 选项里另选，每轮任务正文由客户端通过 `session/prompt` 发送。[Google ACP 命令与会话选项](https://antigravity.google/docs/ide/extensions/acp/)
