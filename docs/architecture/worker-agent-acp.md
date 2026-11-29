@@ -1,8 +1,21 @@
-# Worker 应该改用 codex-acp 吗？
+# Worker 接入多家编码 agent，应该复用 ACP 吗？
+
+**建议复用 ACP v1 作为 Worker 调用外部 agent 的协议，保留 AgentFlow 自己的作业与交付契约。** Codex、Amp、Claude Code 和 Google Antigravity CLI 都已有可用的 ACP 入口。自定义线协议仍需为这四种实现分别翻译会话、事件和错误，厂商升级后也要自己维护。采用 ACP，Python Worker 可以复用现成 SDK 收发消息。直接维护厂商驱动的优势是能使用 CLI 独有的功能，例如 Codex 的结果 Schema。这类差异可以保留在个别驱动里。[ACP 注册表探测](https://github.com/agentclientprotocol/registry/blob/cb1ae677f995987a76f1116129096576e19d39d7/.protocol-matrix/snapshots/2026-11-28.md) · [ACP Python SDK](https://agentclientprotocol.github.io/python-sdk/)
+
+## 四种 agent 的接入依据
+
+| 编码 agent | 可复用的 ACP 入口 | 对 AgentFlow 的实际影响 |
+|---|---|---|
+| Codex | `@agentclientprotocol/codex-acp` 2.12.1 是 ACP 项目维护的适配器，底层运行 Codex App Server。 | 多个会话可共享进程，支持流式工具事件、权限请求和 HTTP MCP。普通 prompt 没有传入本轮结果 Schema。现有 `codex exec --output-schema` 路径适合继续承担无人值守交付，并作为 ACP 路径的对照。[适配器](https://github.com/agentclientprotocol/codex-acp/blob/v2.12.1/README.md) · [prompt 参数](https://github.com/agentclientprotocol/codex-acp/blob/v2.12.1/src/CodexAcpClient.ts#L1541-L1578) · [现有驱动](../../app/worker/execution/codex.py#L208-L223) |
+| Amp | 社区维护的 `amp-acp` 0.13.0 默认包装已安装、已登录的 Amp CLI，可传入 HTTP MCP。本地模式每个 ACP 会话复用一个 Amp 进程。 | 同一会话的普通输入排队，插话依赖适配器的取消模式。已有 Worker 直接用 `threads continue` 续接原生线程。迁移前要验证旧线程和历史归属、取消后的进程清理，以及固定版本的 Amp CLI 与适配器配合。可先保留原生驱动。[社区适配器与取消语义](https://github.com/tao12345666333/amp-acp/blob/v0.13.0/README.md#native-cancel-then-prompt-steering) · [现有调用](../../app/worker/execution/amp_agent.py#L435-L469) |
+| Claude Code | `@agentclientprotocol/claude-agent-acp` 0.113.0 基于 Anthropic 的 Claude Agent SDK，注册表列出的作者包括 Anthropic、Zed 和 JetBrains。 | 适配器支持图片、工具审批、HTTP MCP 和会话恢复。组织策略可能禁止客户端注入 MCP，此时会话仍可建立。应实测本轮 Flow 工具可调用。若必须在生成时约束 JSON，Claude 原生 CLI 有 `--json-schema`，这项能力要与 ACP 普通 prompt 分开验证。[适配器说明](https://github.com/agentclientprotocol/claude-agent-acp/blob/v0.113.0/README.md) · [v1 能力声明](https://github.com/agentclientprotocol/claude-agent-acp/blob/v0.113.0/src/v1/acp-agent.ts#L1979-L2000) · [作者记录](https://github.com/agentclientprotocol/registry/blob/cb1ae677f995987a76f1116129096576e19d39d7/claude-acp/agent.json) · [Claude CLI 参数](https://code.claude.com/docs/en/cli-reference) |
+| Google Antigravity CLI | Google 原生提供 `agy acp`。注册表探测的 CLI 版本为 1.5.2，可通过 stdio 直连。 | 支持续接和回放、工具审批、图片与回合内追加指令。对于 Worker 传入的本地 HTTP MCP，Google 文档要求启动为 `agy acp --process-per-session`。可预先登录或使用支持的凭据，在专用工作目录验证不同会话各自拿到本轮授权。[Google ACP 入口](https://antigravity.google/docs/cli/acp) · [会话、认证与启动参数](https://antigravity.google/docs/ide/extensions/acp/) · [Flow MCP 地址](../../app/worker/transport/mcp.py#L63-L70) |
+
+**证据边界。** ACP 注册表在 2026-11-28 对上述四个版本的 v1 `initialize` 均探测成功，四者都声明支持加载、列举和恢复会话。该环境里 Amp 和 Claude 的 `session/new` 成功，Codex 和 Antigravity 返回 `auth_required`。这些结果验证了共用握手的可行性。本次没有用四家账号端到端执行同一个 Flow，带凭据调用工具、旧会话修订和交付成功率仍待验证。[逐后端探测结果](https://github.com/agentclientprotocol/registry/blob/cb1ae677f995987a76f1116129096576e19d39d7/.protocol-matrix/snapshots/2026-11-28.json)
+
+## 同一个编码任务，原生 Codex 与 codex-acp 怎么选？
 
 **建议无人值守的 Issue → PR 任务继续默认使用现有 Codex 驱动。需要在执行中查看修改、批准命令或调整指令时，优先试用 `codex-acp`。** 值得让 Worker 支持 ACP 作为可选接入方式，现阶段不宜全面替换。两条路径都调用 Codex。下面比较的是客户端能看见什么、能控制什么，以及 Worker 怎么确认交付。编码质量、耗时和费用还缺少同任务、同模型的对照数据。[Worker 交付核验](../../app/worker/execution/executor.py#L252-L291) · [codex-acp 功能说明](https://github.com/agentclientprotocol/codex-acp/blob/v2.12.1/README.md#features)
-
-## 同一个编码任务，两种驱动各自做得更好的地方
 
 对照对象是仓库镜像中的 `codex exec`（Codex CLI 0.153.4）和 `@agentclientprotocol/codex-acp` v2.12.1。后者是启动 Codex App Server 的 ACP agent，发布时配套 Codex 0.172.0。以下聚焦它对 ACP v1 客户端实际暴露的能力。[Worker 镜像](../../Dockerfile#L35) · [上游发布记录](https://github.com/agentclientprotocol/codex-acp/releases/tag/v2.12.1) · [适配器入口说明](https://github.com/agentclientprotocol/codex-acp/blob/v2.12.1/README.md#readme)
 
@@ -29,7 +42,9 @@
 
 ## 迁移范围建议
 
-第一阶段可在 Worker 的 `CodingAgent` 接口下并行提供 ACP 客户端，用 `codex-acp` 验证一项用户能感知的收益，例如控制台显示正在修改的文件，并让用户在本回合纠正方向。引入其他 ACP agent 时可以复用握手、消息和工具事件处理。作业分派、隔离、重试和交付核验继续由 AgentFlow 负责，Amp 可以沿用现有驱动。[Worker 驱动接口](../../app/worker/coding_agent.py#L65-L119) · [ACP 回合内指令扩展](https://github.com/agentclientprotocol/codex-acp/blob/v2.12.1/docs/steering.md)
+先在现有 `CodingAgent` 接口下实现一个 ACP 客户端，用同一套代码试接 **Claude Code 和 Antigravity**。这能同时检验 SDK 适配器和厂商原生服务，两个新增后端都有直接收益。共用握手、会话创建、prompt、更新和取消。每个后端保留启动命令、认证和能力配置，按握手结果启用可选方法，单独判断 steering 等扩展。Codex 和 Amp 暂时沿用原生驱动，遇到标准接口表达不了的必要功能时，再针对该功能评估原生调用的维护成本。[Worker 驱动接口](../../app/worker/coding_agent.py#L65-L119) · [ACP 能力协商](https://agentclientprotocol.com/protocol/v1/initialization)
+
+试点应让两个新后端各完成一次开 PR 和一次旧线程修订。核对每个会话使用分配给它的工作目录和本轮 MCP 授权，审批和取消能结束对应请求，历史可以恢复，最终 JSON、远端 SHA 和工具回执均能通过现有执行器校验。缺少必需工具或认证时，应在执行前报告具体缺项。已经执行过的回合遇到断连，沿用 Flow 的恢复与核验规则，避免换驱动重跑同一份工作。[作业授权](../../app/worker/execution/executor.py#L185-L193) · [交付核验](../../app/worker/execution/executor.py#L252-L291) · [修订恢复](../../app/worker/execution/executor.py#L350-L378)
 
 改变无人值守作业的默认驱动之前，值得让两条路径在相同模型、任务和权限下完成首轮交付和一次评审修订。验收时核对推送 SHA 与 PR 回执是否一致、修订能否续接旧线程并返回有效的逐项结果，再模拟推送后断连和运行中取消，分别检查是否重复执行、是否遗留子进程。还应比较结构化输出不合格而需要纠正的次数和完成耗时。现有交付与进程清理测试可作为对照，ACP 路径达到相同要求后再决定是否切换默认值。[首轮与纠正测试](../../tests/test_worker_executor.py) · [修订恢复](../../tests/test_revision_recovery.py) · [空闲超时与清理](../../tests/test_worker_idle.py)
 
