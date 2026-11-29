@@ -1,4 +1,25 @@
-# Worker 能直接接入标准 ACP agent 吗？
+# Worker 应该改用 codex-acp 吗？
+
+**建议无人值守的 Issue → PR 任务继续默认使用现有 Codex 驱动。需要在执行中查看修改、批准命令或调整指令时，优先试用 `codex-acp`。** 值得让 Worker 支持 ACP 作为可选接入方式，现阶段不宜全面替换。两条路径都调用 Codex。下面比较的是客户端能看见什么、能控制什么，以及 Worker 怎么确认交付。编码质量、耗时和费用还缺少同任务、同模型的对照数据。[Worker 交付核验](../../app/worker/execution/executor.py#L252-L291) · [codex-acp 功能说明](https://github.com/agentclientprotocol/codex-acp/blob/v2.12.1/README.md#features)
+
+## 同一个编码任务，两种驱动各自做得更好的地方
+
+对照对象是仓库镜像中的 `codex exec`（Codex CLI 0.153.4）和 `@agentclientprotocol/codex-acp` v2.12.1。后者是启动 Codex App Server 的 ACP agent，发布时配套 Codex 0.172.0。以下聚焦它对 ACP v1 客户端实际暴露的能力。[Worker 镜像](../../Dockerfile#L35) · [上游发布记录](https://github.com/agentclientprotocol/codex-acp/releases/tag/v2.12.1) · [适配器入口说明](https://github.com/agentclientprotocol/codex-acp/blob/v2.12.1/README.md#readme)
+
+| 任务场景 | 今天使用 AgentFlow 的体验 | 换成 codex-acp 能得到什么 |
+|---|---|---|
+| 想知道当前在改哪个文件，或让 agent 暂停改动、先跑测试 | 控制台展示采集到的会话活动，Worker 可分页读原生记录。运行中追加的指令先登记，待可以派发时再进入作业。[会话读取](conversation-api.md) · [追加输入](../feature-walkthroughs/continuation.md) | 客户端可实时接收回答片段、命令输出、文件修改和计划更新。v1 客户端还能协商 `_session/steering` 扩展，向正在运行的普通回合追加指令。要让网页用户得到这个体验，AgentFlow 还需把更新送到控制台，并区分「已登记」和「本回合已接收」。其他 ACP agent 需要单独检查扩展能力。[事件支持](https://github.com/agentclientprotocol/codex-acp/blob/v2.12.1/README.md#features) · [回合内追加指令](https://github.com/agentclientprotocol/codex-acp/blob/v2.12.1/docs/steering.md) |
+| 某条命令需要人批准 | 编码作业在操作者启用的隔离环境中以全访问模式运行。首轮 agent 调用 `flow.request_user_input` 可以交还整个作业，控制台没有给当前 Codex 命令逐项放行的入口。[启动参数](../../app/worker/execution/codex.py#L93-L119) · [Flow 工具](../../app/worker/transport/mcp.py#L129-L143) | 可以按会话选择沙箱和审批策略，由客户端回应具体工具调用的权限请求。有人值守时可在执行点批准或拒绝。后台批处理则需要明确由谁应答、无人应答时如何收尾，否则任务可能一直等待。[会话选项](https://github.com/agentclientprotocol/codex-acp/blob/v2.12.1/docs/session-options.md) · [权限策略](https://github.com/agentclientprotocol/codex-acp/blob/v2.12.1/docs/permission-profiles.md) |
+| 带截图修复问题，再在原线程处理评审 | 已支持传图、选择模型和推理强度、恢复指定线程，以及按游标读取历史。[Codex 调用](../../app/worker/execution/codex.py#L195-L223) · [历史查询](conversation-api.md) | 也支持这些输入和会话恢复，并提供结构化上下文、会话选项和历史回放。它使用 Codex 线程 ID，接入后仍要实测旧线程可读、分页不重不漏，以及恢复时能换成本次作业的授权。单为传图或续聊，迁移收益有限。[能力声明](https://github.com/agentclientprotocol/codex-acp/blob/v2.12.1/src/CodexAcpServer.ts#L883-L921) · [线程标识](https://github.com/agentclientprotocol/codex-acp/blob/v2.12.1/src/CodexAcpClient.ts#L1709) |
+| 后台开 PR，或修订后准确回报处理了哪些评论 | 驱动按任务传入 `--output-schema` 并读取独立的最终回答文件。执行器校验业务字段，首轮还核对推送的 SHA 和 Flow 工具回执。即使 CLI 成功退出，缺少证据也会失败。[驱动参数](../../app/worker/execution/codex.py#L220-L223) · [首轮校验](../../app/worker/execution/executor.py#L267-L291) · [修订结果](../../app/worker/execution/executor.py#L350-L391) | v2.12.1 支持带请求头的 HTTP MCP，因而可以连本轮 Flow 工具。但普通 `sendPrompt` 没有把调用方的结果 Schema 传给 Codex。直接替换会失去生成时的约束，还需从事件中还原最终回答。`end_turn` 后仍应由现有执行器验证 JSON、VCS 和工具回执。[HTTP MCP 转换](https://github.com/agentclientprotocol/codex-acp/blob/v2.12.1/src/McpServerConfig.ts#L109-L122) · [普通 prompt 参数](https://github.com/agentclientprotocol/codex-acp/blob/v2.12.1/src/CodexAcpClient.ts#L1541-L1578) |
+
+**迁移范围建议。** 第一阶段可在 Worker 的 `CodingAgent` 接口下并行提供 ACP 客户端，用 `codex-acp` 验证一项用户能感知的收益，例如控制台显示正在修改的文件，并让用户在本回合纠正方向。引入其他 ACP agent 时可以复用握手、消息和工具事件处理。作业分派、隔离、重试和交付核验继续由 AgentFlow 负责，Amp 可以沿用现有驱动。[Worker 驱动接口](../../app/worker/coding_agent.py#L65-L119) · [ACP 回合内指令扩展](https://github.com/agentclientprotocol/codex-acp/blob/v2.12.1/docs/steering.md)
+
+改变无人值守作业的默认驱动之前，值得让两条路径在相同模型、任务和权限下完成首轮交付和一次评审修订。验收时核对推送 SHA 与 PR 回执是否一致、修订能否续接旧线程并返回有效的逐项结果，再模拟推送后断连和运行中取消，分别检查是否重复执行、是否遗留子进程。还应比较结构化输出不合格而需要纠正的次数和完成耗时。现有交付与进程清理测试可作为对照，ACP 路径达到相同要求后再决定是否切换默认值。[首轮与纠正测试](../../tests/test_worker_executor.py) · [修订恢复](../../tests/test_revision_recovery.py) · [空闲超时与清理](../../tests/test_worker_idle.py)
+
+本次核对运行了上游 v2.12.1 的消息事件和回合内追加指令测试，22 项通过。这些测试使用模拟的 Codex 事件，验证客户端收到的消息，不衡量真实模型的任务成功率。[消息事件测试](https://github.com/agentclientprotocol/codex-acp/blob/v2.12.1/src/__tests__/CodexACPAgent/agent-message-events.test.ts) · [追加指令测试](https://github.com/agentclientprotocol/codex-acp/blob/v2.12.1/src/__tests__/CodexACPAgent/steer-events.test.ts)
+
+## 标准 ACP agent 能直接接入吗？
 
 **当前不能直接接入。** 这里的 ACP 指 Agent Client Protocol v1。要让第三方 ACP agent 执行编码任务，Worker 需要充当 ACP **客户端**。将 `AGENTFLOW_CODING_AGENT` 设为 `acp` 会在配置校验时失败。可选的 `codex` 和 `amp` 各自启动原生 CLI。`CodingAgent` 是 Worker 进程内的 Python 接口，注入实现也需要满足编码后端的名称校验。[Worker 配置](../../app/worker/config.py#L17-L35) · [运行时选择](../../app/worker/runtime.py#L165-L174) · [内置驱动](../../app/worker/runtime.py#L199-L210) · [ACP v1 协议总览](https://agentclientprotocol.com/protocol/v1/overview)
 
