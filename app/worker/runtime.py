@@ -48,7 +48,7 @@ from app.domain.inference_models import (
     InferenceTask,
 )
 from app.inference.transport import InferenceProtocolError, WorkerInferenceCallbacks
-from app.worker.coding_agent import CodingAgent
+from app.worker.coding_agent import CodingAgent, LocalHistoryPage
 from app.worker.config import WorkerSettings
 from app.worker.execution.amp_agent import AmpCodingAgent
 from app.worker.execution.codex import CodexAgent
@@ -294,7 +294,8 @@ class WorkerRuntime:
                 page = await asyncio.to_thread(source.read_history, query)
         except TimeoutError:
             raise ConversationFailure("query_timeout") from None
-        return await link_history(page, self.register_file, backend=backend, deadline=deadline)
+        cwd = page.cwd if isinstance(page, LocalHistoryPage) else None
+        return await link_history(page, self.register_file, backend=backend, deadline=deadline, cwd=cwd)
 
     def inference_capability(self) -> InferenceCapability | None:
         """Describe the authorized backend; actual execution checks native prerequisites."""

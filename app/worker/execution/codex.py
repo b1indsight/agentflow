@@ -17,7 +17,6 @@ from pathlib import Path
 from typing import BinaryIO
 
 from loguru import logger
-from pydantic import PrivateAttr
 
 from app.contracts.catalog import CatalogModel
 from app.contracts.conversation import (
@@ -32,7 +31,7 @@ from app.domain.models import (
     CodingExecutionResult,
     SessionUnavailable,
 )
-from app.worker.coding_agent import AgentPrompt, CodingAgent, cli_prompt
+from app.worker.coding_agent import AgentPrompt, CodingAgent, LocalHistoryPage, cli_prompt
 from app.worker.execution.credentials import (
     credential_values,
     git_credential_environment,
@@ -316,16 +315,6 @@ class CodexAgent(CodingAgent):
             )
 
 
-class CodexHistoryPage(HistoryPage):
-    """Worker-local page with the native directory used to resolve file links."""
-
-    _cwd: Path | None = PrivateAttr(default=None)
-
-    @property
-    def cwd(self) -> Path | None:
-        return self._cwd
-
-
 class CodexHistory:
     """Read only explicit session IDs under the same CODEX_HOME used by Codex exec.
 
@@ -415,8 +404,7 @@ class CodexHistory:
 
     def _read_page(self, file: BinaryIO, query: HistoryQuery, identity: str, cwd: Path | None) -> HistoryPage:
         """Scan complete records, retaining the offset of any unconsumed record."""
-        page = CodexHistoryPage(session_id=query.session_id)
-        page._cwd = cwd
+        page = LocalHistoryPage(session_id=query.session_id, cwd=cwd)
         offset = file.tell()
         scanned = size = 0
         while True:

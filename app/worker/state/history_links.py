@@ -14,10 +14,10 @@ from mdit_py_plugins.footnote import footnote_plugin
 from app.contracts.conversation import HistoryPage
 from app.contracts.files import FileFailure
 from app.worker.execution.amp_agent import AmpAttachment
-from app.worker.execution.codex import MAX_PAGE, CodexHistoryPage
 from app.worker.execution.prompts import revision_markdown_parts
 
 MAX_LOCAL_FILES = 16
+MAX_LINKED_PAGE_BYTES = 256 * 1024
 
 
 def _local_path(destination: str, *, allow_relative: bool = False) -> Path | None:
@@ -184,11 +184,10 @@ def _resolve_relative(cwd: Path, path: Path) -> Path | None:
 
 async def link_history(
     page: HistoryPage, register: Callable[[Path | str, str], Awaitable[str]], *,
-    backend: str, deadline: float,
+    backend: str, deadline: float, cwd: Path | None = None,
 ) -> HistoryPage:
     """Best-effort registration within the history request's remaining time and size budgets."""
     # Amp's page contains shared cache objects, and its cursor hashes their native text.
-    cwd = page.cwd if isinstance(page, CodexHistoryPage) else None
     page = page.model_copy(deep=True)
     destinations = []
     for item in page.items:
@@ -245,7 +244,7 @@ async def link_history(
             before = len(item.model_dump_json().encode())
             item.content.text = text
             after = len(item.model_dump_json().encode())
-            if size + after - before > MAX_PAGE or len(page.model_dump_json().encode()) > 512 * 1024:
+            if size + after - before > MAX_LINKED_PAGE_BYTES or len(page.model_dump_json().encode()) > 512 * 1024:
                 item.content.text = previous
             else:
                 size += after - before

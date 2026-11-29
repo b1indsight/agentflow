@@ -10,7 +10,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Protocol
 
-from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError
 
 from app.contracts.catalog import CatalogModel
 from app.contracts.conversation import HistoryPage, HistoryQuery
@@ -21,6 +21,12 @@ from app.domain.models import CodingExecutionContext, CodingExecutionResult
 from app.worker.state.file_links import FileLinks
 
 type AgentPrompt = str | list[InferenceMessage]
+
+
+class LocalHistoryPage(HistoryPage):
+    """A history page with optional worker-side context for resolving file links."""
+
+    cwd: Path | None = Field(default=None, exclude=True)
 
 
 def cli_prompt(prompt: AgentPrompt) -> str:
