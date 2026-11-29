@@ -36,13 +36,9 @@ from app.persistence.flows import FlowStore
 from app.persistence.inference import InferenceStore
 from app.persistence.jobs import JobStore
 
-# Shared with the naming schema. The final lookahead anchors the absolute end in
-# both Python and JSON Schema regexes, unlike $ which also permits a final newline.
-BRANCH_SLUG_PATTERN = (
-    r"^(?!(?:flow|heads)/)(?!.*-attempt(?:-[0-9]+)?$)"
-    r"[a-z][a-z0-9]*/"
-    r"[a-z0-9]+(?:-[a-z0-9]+)*(?![\s\S])"
-)
+# Codex accepts the slug shape, but reserved names require controller-side validation.
+_BRANCH_SLUG_SHAPE = r"[a-z][a-z0-9]*/[a-z0-9]+(?:-[a-z0-9]+)*"
+BRANCH_SLUG_PATTERN = r"(?!(?:flow|heads)/)(?!.*-attempt(?:-[0-9]+)?$)" + _BRANCH_SLUG_SHAPE
 
 
 def reopened_branch(stem: str, attempt_id: int) -> str:
@@ -200,7 +196,7 @@ class InitialPreparation:
                         "title": {"type": "string", "minLength": 1, "maxLength": 256},
                         "branch_slug": {
                             "type": "string", "minLength": 3, "maxLength": 48,
-                            "pattern": BRANCH_SLUG_PATTERN,
+                            "pattern": f"^{_BRANCH_SLUG_SHAPE}$",
                         },
                     },
                 },
