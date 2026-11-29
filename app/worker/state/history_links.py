@@ -20,7 +20,7 @@ MAX_LOCAL_FILES = 16
 MAX_LINKED_PAGE_BYTES = 256 * 1024
 
 
-def _local_path(destination: str, *, allow_relative: bool = False) -> Path | None:
+def _local_path(destination: str) -> Path | None:
     if len(destination) > 1024:
         return None
     try:
@@ -33,14 +33,14 @@ def _local_path(destination: str, *, allow_relative: bool = False) -> Path | Non
         if not path or any(ord(char) < 32 for char in path):
             return None
         local = Path(path)
-        if local.is_absolute() or (allow_relative and not url.scheme):
+        if not url.scheme or local.is_absolute():
             return local
     except ValueError:
         pass
     return None
 
 
-def _destinations(text: str, *, allow_relative: bool) -> dict[tuple[int, int], Path | AmpAttachment]:
+def _destinations(text: str) -> dict[tuple[int, int], Path | AmpAttachment]:
     """Use CommonMark rules to collect source spans, including used reference definitions.
 
     markdown-it strips list/quote prefixes from inline tokens. Map those unchanged
@@ -50,7 +50,9 @@ def _destinations(text: str, *, allow_relative: bool) -> dict[tuple[int, int], P
     md = MarkdownIt("commonmark", {"store_labels": True, "inline_definitions": True})
     md.use(footnote_plugin, inline=False, move_to_end=False)
     validate = md.validateLink
-    md.validateLink = lambda url: _local_path(url) is not None or validate(url)  # type: ignore[method-assign]
+    md.validateLink = lambda url: validate(url) or (  # type: ignore[method-assign]
+        url.lower().startswith("file:") and _local_path(url) is not None
+    )
     spans: dict[tuple[int, int], Path | AmpAttachment] = {}
     definitions: dict[str, tuple[int, int, Path | AmpAttachment]] = {}
     used: set[str] = set()
@@ -63,7 +65,7 @@ def _destinations(text: str, *, allow_relative: bool) -> dict[tuple[int, int], P
         result = md.helpers.parseLinkDestination(source, start, end)
         if not result.ok:
             return None
-        path: Path | AmpAttachment | None = _local_path(result.str, allow_relative=allow_relative)
+        path: Path | AmpAttachment | None = _local_path(result.str)
         if path is None:
             try:
                 path = AmpAttachment(url=result.str)
@@ -172,19 +174,9 @@ def _destinations(text: str, *, allow_relative: bool) -> dict[tuple[int, int], P
             for (start, end), path in sorted(spans.items())}
 
 
-def _resolve_relative(cwd: Path, path: Path) -> Path | None:
-    """Use the recorded session directory, without following links out of it."""
-    try:
-        root = cwd.resolve(strict=True)
-        target = (root / path).resolve(strict=True)
-        return target if target.is_relative_to(root) else None
-    except (OSError, RuntimeError, ValueError):
-        return None
-
-
 async def link_history(
     page: HistoryPage, register: Callable[[Path | str, str], Awaitable[str]], *,
-    backend: str, deadline: float, cwd: Path | None = None,
+    backend: str, deadline: float,
 ) -> HistoryPage:
     """Best-effort registration within the history request's remaining time and size budgets."""
     # Amp's page contains shared cache objects, and its cursor hashes their native text.
@@ -195,30 +187,24 @@ async def link_history(
         if item.kind == "message" and item.role == "user":
             destinations.append({(positions[start], positions[end - 1] + 1): path
                                  for part, positions in revision_markdown_parts(text)
-                                 for (start, end), path in _destinations(
-                                     part, allow_relative=cwd is not None,
-                                 ).items()})
+                                 for (start, end), path in _destinations(part).items()})
         else:
-            destinations.append(_destinations(text, allow_relative=cwd is not None)
-                                if item.kind == "message" and item.role == "assistant" else {})
+            destinations.append(_destinations(text) if item.kind == "message" and item.role == "assistant" else {})
     paths = dict.fromkeys(path for spans in destinations for path in spans.values())
-    paths = dict(list(paths.items())[:MAX_LOCAL_FILES])
+    # Relative candidates must not exhaust the existing budget for explicit files.
+    selected = sorted(paths, key=lambda path: isinstance(path, Path) and not path.is_absolute())[:MAX_LOCAL_FILES]
     links: dict[Path | AmpAttachment, str] = {}
     slots = asyncio.Semaphore(4)
 
     async def register_one(path: Path | AmpAttachment) -> None:
         async with slots:
             try:
-                source: Path | str | None
+                source: Path | str
                 if isinstance(path, AmpAttachment):
                     # Copied Amp URLs retain their native owner.
                     source, owner = path.url, "amp"
                 else:
                     source, owner = path, backend
-                    if not path.is_absolute():
-                        source = await asyncio.to_thread(_resolve_relative, cwd, path) if cwd is not None else None
-                if source is None:
-                    return
                 # Basename is display-only; fragments never reach the opaque attachment endpoint.
                 links[path] = f"{await register(source, owner)}#name={quote(path.name, safe='')}"
             except FileFailure:
@@ -227,7 +213,7 @@ async def link_history(
     try:
         async with asyncio.timeout_at(deadline):
             async with asyncio.TaskGroup() as group:
-                for path in paths:
+                for path in selected:
                     group.create_task(register_one(path))
     except TimeoutError:
         pass  # Children have settled; retain already registered destinations.

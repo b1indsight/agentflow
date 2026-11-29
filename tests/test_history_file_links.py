@@ -14,6 +14,7 @@ from app.persistence.activity import ActivityStore
 from app.persistence.console import ConsoleStore
 from app.worker.config import WorkerSettings
 from app.worker.execution.amp_agent import AmpCodingAgent, AmpProcessResult
+from app.worker.execution.codex import CodexAgent
 from app.worker.execution.prompts import build_revision_retry_prompt
 from app.worker.runtime import WorkerRuntime
 from tests.test_conversation_history import AMP_SESSION, SESSION, message, rollout
@@ -57,7 +58,9 @@ async def test_only_message_markdown_destinations_are_registered(worker, tmp_pat
     )
     source = rollout(tmp_path / "codex", [message("assistant", text), message("system", "[系统](/tmp/system)")])
 
-    async def register(path, backend):
+    async def register(path, backend, *, session_id=None):
+        if session_id is not None:
+            return worker._agents[backend].register_file(path, worker.files, session_id=session_id)
         assert path == target
         assert backend == "codex"
         return LINK
@@ -87,7 +90,15 @@ async def test_codex_relative_file_links_use_session_workspace_on_each_page(work
     )
     source = rollout(tmp_path / "codex", [message("assistant", text)] * 2, cwd=cwd)
     original = source.read_bytes()
-    register = AsyncMock(return_value=LINK)
+    registered = []
+
+    async def register(path, backend, *, session_id):
+        assert not path.is_absolute()
+        assert backend == "codex" and session_id == SESSION
+        file_id = worker._agents[backend].register_file(path, worker.files, session_id=session_id)
+        registered.append(worker.files.lookup(file_id)[1]["path"])
+        return LINK
+
     monkeypatch.setattr(worker, "register_file", register)
 
     query = HistoryQuery(session_id=SESSION, limit=1)
@@ -97,7 +108,7 @@ async def test_codex_relative_file_links_use_session_workspace_on_each_page(work
     expected = text.replace("./local%20notes.md", named).replace("](local%20notes.md)", f"]({named})")
     assert first.items[0].content.text == second.items[0].content.text == expected
     assert first.has_more and not second.has_more
-    assert register.await_args_list == [((target, "codex"), {}), ((target, "codex"), {})]
+    assert registered == [str(target.resolve())] * 2
     assert type(first) is HistoryPage  # Only the public page leaves the worker.
     assert str(cwd) not in first.model_dump_json()
     assert source.read_bytes() == original
@@ -227,11 +238,13 @@ async def test_expanding_short_links_never_overflows_item_or_page(worker, tmp_pa
 
 
 async def test_file_count_and_duplicate_targets_are_bounded(worker, tmp_path, monkeypatch):
-    text = " ".join(f"[{i}](/tmp/file-{i})" for i in range(17)) + " [重复](file:///tmp/file-0)"
+    text = "[relative](./missing) " + " ".join(f"[{i}](/tmp/file-{i})" for i in range(17))
+    text += " [重复](file:///tmp/file-0)"
     rollout(tmp_path / "codex", [message("assistant", text)])
     monkeypatch.setattr(worker, "register_file", AsyncMock(return_value=LINK))
     page = await worker.read_history(HistoryQuery(session_id=SESSION))
     assert page.items[0].content.text.count(LINK) == 17
+    assert "[relative](./missing)" in page.items[0].content.text
     assert "[16](/tmp/file-16)" in page.items[0].content.text
 
 
@@ -246,6 +259,8 @@ async def test_uploaded_history_and_refresh_use_real_registered_files(
     destination = f"./{quote(path.name)}" if relative else path.as_uri()
     text = f"[报告](<{destination}>)"
     rollout(tmp_path / "codex", [message("assistant", text)] * 53, cwd=tmp_path)
+    if relative:
+        monkeypatch.setattr(agent, "register_file", CodexAgent().register_file)
     finish = agent.finish
 
     async def finish_session(context):

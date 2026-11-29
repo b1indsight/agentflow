@@ -246,10 +246,10 @@ class AmpCodingAgent(CodingAgent):
         """Read a native thread without granting permission to execute coding tasks."""
         return self._history.query(query)
 
-    def register_file(self, source: Path | str, files: FileLinks) -> str:
+    def register_file(self, source: Path | str, files: FileLinks, *, session_id: str | None = None) -> str:
         """Register native attachments lazily; local paths use the common identity checks."""
         if isinstance(source, Path):
-            return super().register_file(source, files)
+            return super().register_file(source, files, session_id=session_id)
         try:
             attachment = AmpAttachment(url=source)
             return files.register(self.backend, attachment.model_dump(mode="json"))

@@ -10,7 +10,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Protocol
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError
+from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError
 
 from app.contracts.catalog import CatalogModel
 from app.contracts.conversation import HistoryPage, HistoryQuery
@@ -21,12 +21,6 @@ from app.domain.models import CodingExecutionContext, CodingExecutionResult
 from app.worker.state.file_links import FileLinks
 
 type AgentPrompt = str | list[InferenceMessage]
-
-
-class LocalHistoryPage(HistoryPage):
-    """A history page with optional worker-side context for resolving file links."""
-
-    cwd: Path | None = Field(default=None, exclude=True)
 
 
 def cli_prompt(prompt: AgentPrompt) -> str:
@@ -195,9 +189,9 @@ class CodingAgent(Protocol):
 
     def read_history(self, query: HistoryQuery) -> HistoryPage: ...
 
-    def register_file(self, source: Path | str, files: FileLinks) -> str:
-        """Register a local path; backends may additionally accept their native URI strings."""
-        if not isinstance(source, Path):
+    def register_file(self, source: Path | str, files: FileLinks, *, session_id: str | None = None) -> str:
+        """Register a local path. Only the backend can interpret its session-relative paths."""
+        if not isinstance(source, Path) or (session_id is not None and not source.is_absolute()):
             raise FileFailure("file_unreadable")
         try:
             identity, _ = _read(source.resolve(strict=True))

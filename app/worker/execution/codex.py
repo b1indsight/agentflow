@@ -26,12 +26,13 @@ from app.contracts.conversation import (
     HistoryPage,
     HistoryQuery,
 )
+from app.contracts.files import FileFailure
 from app.domain.models import (
     CodingExecutionContext,
     CodingExecutionResult,
     SessionUnavailable,
 )
-from app.worker.coding_agent import AgentPrompt, CodingAgent, LocalHistoryPage, cli_prompt
+from app.worker.coding_agent import AgentPrompt, CodingAgent, cli_prompt
 from app.worker.execution.credentials import (
     credential_values,
     git_credential_environment,
@@ -48,6 +49,7 @@ from app.worker.execution.permissions import (
 from app.worker.execution.process_groups import process_groups, signal_groups
 from app.worker.execution.prompts import history_text
 from app.worker.model_catalog import read_model_catalog
+from app.worker.state.file_links import FileLinks
 
 CODEX_BIN = "codex"
 MAX_LINE = 256 * 1024
@@ -163,6 +165,20 @@ class CodexAgent(CodingAgent):
     def read_history(self, query: HistoryQuery) -> HistoryPage:
         """Read native rollout history independently of coding authorization."""
         return self._history.query(query)
+
+    def register_file(self, source: Path | str, files: FileLinks, *, session_id: str | None = None) -> str:
+        """Resolve relative links against the Codex session before registering the file identity."""
+        if session_id is not None and isinstance(source, Path) and not source.is_absolute():
+            try:
+                root = self._history.working_directory(session_id).resolve(strict=True)
+                source = (root / source).resolve(strict=True)
+                if not source.is_relative_to(root):
+                    raise FileFailure("file_unreadable")
+            except FileNotFoundError:
+                raise FileFailure("file_not_found") from None
+            except (ConversationFailure, OSError, ValueError, RuntimeError):
+                raise FileFailure("file_unreadable") from None
+        return super().register_file(source, files)
 
     async def _run(
         self, prompt: AgentPrompt, cwd: Path, *, session_id: str | None = None,
@@ -363,6 +379,30 @@ class CodexHistory:
     def _walk_error(error: OSError) -> None:
         raise error
 
+    def working_directory(self, session_id: str) -> Path:
+        path = self._path(session_id)
+        if path is None:
+            raise FileFailure("file_not_found")
+        with self._open(path) as file:
+            _, payload = self._read_metadata(file, session_id)
+        cwd = payload.get("cwd")
+        if not isinstance(cwd, str) or not Path(cwd).is_absolute():
+            raise FileFailure("file_unreadable")
+        return Path(cwd)
+
+    @staticmethod
+    def _read_metadata(file: BinaryIO, session_id: str) -> tuple[bytes, dict]:
+        raw = file.readline(MAX_LINE + 1)
+        if len(raw) > MAX_LINE or not raw.endswith(b"\n"):
+            raise ConversationFailure("history_unreadable")
+        meta = json.loads(raw)
+        if not isinstance(meta, dict) or meta.get("type") != "session_meta":
+            raise ConversationFailure("history_unreadable")
+        payload = meta.get("payload")
+        if not isinstance(payload, dict) or payload.get("id") != session_id:
+            raise ConversationFailure("history_unreadable")
+        return raw, payload
+
     def _read(self, query: HistoryQuery) -> HistoryPage:
         """Locate the source, validate its position, and read one bounded page."""
         path = self._path(query.session_id)
@@ -371,40 +411,32 @@ class CodexHistory:
                 raise ConversationFailure("cursor_invalid")
             return HistoryPage(session_id=query.session_id, status="not_found")
         with self._open(path) as file:
-            identity, cwd = self._seek_history(file, query)
-            return self._read_page(file, query, identity, cwd)
+            identity = self._seek_history(file, query)
+            return self._read_page(file, query, identity)
 
     @staticmethod
-    def _seek_history(file: BinaryIO, query: HistoryQuery) -> tuple[str, Path | None]:
+    def _seek_history(file: BinaryIO, query: HistoryQuery) -> str:
         """Validate the source and cursor, seek to the first record, and return its identity."""
         offset, previous_identity = query.position
         file_stat = os.fstat(file.fileno())
         # Report a stale cursor before parsing metadata, even if the file was emptied.
         if previous_identity is not None and offset > file_stat.st_size:
             raise ConversationFailure("cursor_invalid")
-        meta_line = file.readline(MAX_LINE + 1)
-        if len(meta_line) > MAX_LINE or not meta_line.endswith(b"\n"):
-            raise ConversationFailure("history_unreadable")
-        meta = json.loads(meta_line)
-        payload = meta.get("payload", {})
-        if meta.get("type") != "session_meta" or payload.get("id") != query.session_id:
-            raise ConversationFailure("history_unreadable")
-        raw_cwd = payload.get("cwd")
-        cwd = Path(raw_cwd) if isinstance(raw_cwd, str) and Path(raw_cwd).is_absolute() else None
+        meta_line, _ = CodexHistory._read_metadata(file, query.session_id)
         identity = f"{file_stat.st_dev}:{file_stat.st_ino}:{hashlib.sha256(meta_line).hexdigest()}"
         if previous_identity is None:
-            return identity, cwd
+            return identity
         # Query validation cannot detect file replacement or a cursor inside a record.
         if identity != previous_identity or offset < len(meta_line):
             raise ConversationFailure("cursor_invalid")
         file.seek(offset - 1)
         if file.read(1) != b"\n":
             raise ConversationFailure("cursor_invalid")
-        return identity, cwd
+        return identity
 
-    def _read_page(self, file: BinaryIO, query: HistoryQuery, identity: str, cwd: Path | None) -> HistoryPage:
+    def _read_page(self, file: BinaryIO, query: HistoryQuery, identity: str) -> HistoryPage:
         """Scan complete records, retaining the offset of any unconsumed record."""
-        page = LocalHistoryPage(session_id=query.session_id, cwd=cwd)
+        page = HistoryPage(session_id=query.session_id)
         offset = file.tell()
         scanned = size = 0
         while True:
