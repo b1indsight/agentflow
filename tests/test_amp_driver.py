@@ -345,14 +345,22 @@ async def test_missing_thread_failure_keeps_bounded_redacted_diagnostics(monkeyp
     assert "sgamp_old-client_ABC" not in result.failure_detail
 
 
-async def test_resume_rejects_invalid_thread_ids(tmp_path):
+@pytest.fixture
+def forbid_amp_process(monkeypatch):
+    def unexpected_process(*args, **kwargs):
+        pytest.fail("Worker validation reached Amp process execution")
+
+    monkeypatch.setattr(AmpCodingAgent, "run_process", staticmethod(unexpected_process))
+
+
+async def test_resume_rejects_invalid_thread_ids(tmp_path, forbid_amp_process):
     # Uppercasing a real thread ID changes its native identity even when it still looks like a UUID.
     for invalid_session in ("../thread", THREAD.upper(), THREAD[2:]):
         with pytest.raises(ValueError, match="Amp thread"):
             await AmpCodingAgent(trusted_host=True).resume(invalid_session, "task", cwd=tmp_path)
 
 
-async def test_start_requires_a_trusted_host(tmp_path):
+async def test_start_requires_a_trusted_host(tmp_path, forbid_amp_process):
     with pytest.raises(RuntimeError, match="trusted-host"):
         await AmpCodingAgent().start("task", tmp_path)
 
