@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import { ArrowDown, Plus, RefreshCw, X } from "lucide-react";
 import { createFailure, createFlow, getFlowTargets } from "./api";
 import { Button } from "./components/ui/button";
+import { Select } from "./components/ui/select";
 import { FlowTaskInput } from "./FlowTaskInput";
 import { taskContentFromText } from "./flowInput";
 import type { FlowTarget } from "./types";
@@ -144,7 +145,7 @@ export function CreateFlow({
             选择 GitHub 代码仓库，输入任务内容即可开启，无需 Issue。
           </p>
           <label htmlFor={`${id}-project`}>Project（代码仓库）</label>
-          <select
+          <Select
             id={`${id}-project`}
             required
             autoFocus
@@ -168,7 +169,7 @@ export function CreateFlow({
                 {target.repo}
               </option>
             ))}
-          </select>
+          </Select>
           <p id={`${id}-targets`} className="create-flow-hint" role="status">
             {loading
               ? "正在读取项目…"

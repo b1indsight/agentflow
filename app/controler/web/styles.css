@@ -330,7 +330,12 @@ svg {
   margin: 18px 0 8px;
   font-weight: 550;
 }
-.create-flow-dialog select,
+.console-select {
+  display: block;
+  position: relative;
+  min-width: 0;
+}
+.console-select select,
 .create-flow-dialog textarea {
   display: block;
   width: 100%;
@@ -343,13 +348,103 @@ svg {
   font: inherit;
   font-size: 1rem;
 }
+.console-select select {
+  appearance: none;
+  padding-inline-end: 40px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+.console-select > svg {
+  position: absolute;
+  inset-inline-end: 12px;
+  top: 50%;
+  translate: 0 -50%;
+  color: var(--muted);
+  pointer-events: none;
+}
+.console-select select:enabled:hover,
+.console-select select:open {
+  border-color: var(--accent-soft);
+}
+.console-select select:open + svg {
+  rotate: 180deg;
+  color: var(--accent);
+}
+.console-select select:disabled {
+  background: var(--surface-soft);
+  color: var(--muted);
+  cursor: default;
+}
+/* Keep the platform picker when the browser cannot style the open list. */
+@supports (appearance: base-select) and selector(select::picker(select)) {
+  .console-select select,
+  .console-select select::picker(select) {
+    appearance: base-select;
+  }
+  .console-select select::picker-icon {
+    display: none;
+  }
+  .console-select select > button {
+    display: block;
+    width: 100%;
+    text-align: start;
+  }
+  .console-select selectedcontent {
+    display: block;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+  .console-select select::picker(select) {
+    inline-size: anchor-size(width);
+    max-block-size: min(480px, 50dvh);
+    margin-block: 4px;
+    padding: 4px;
+    overflow: auto;
+    border: 1px solid var(--line);
+    border-radius: 0;
+    background: var(--paper);
+    color: var(--ink);
+    font: inherit;
+    box-shadow: 0 8px 24px color-mix(in srgb, var(--ink) 10%, transparent);
+  }
+  .console-select option {
+    padding: 8px 10px;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    cursor: pointer;
+  }
+  .console-select option:checked {
+    background: var(--selected);
+    color: var(--accent);
+  }
+  .console-select option::checkmark {
+    order: 1;
+    margin-inline-start: auto;
+  }
+  .console-select option:enabled:hover,
+  .console-select option:focus-visible {
+    background: var(--wash);
+    color: var(--accent);
+  }
+  .console-select option:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+  }
+  .console-select option:disabled {
+    color: var(--muted);
+    cursor: default;
+  }
+}
 .create-flow-dialog textarea {
   resize: none;
   max-height: 55dvh;
   min-height: 140px;
   line-height: 1.6;
 }
-.create-flow-dialog select:focus-visible,
+.console-select select:focus-visible,
 .create-flow-dialog textarea:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
@@ -445,24 +540,10 @@ svg {
   font-weight: 550;
 }
 .settings-field select {
-  width: 100%;
-  min-width: 0;
   height: 40px;
-  border: 1px solid var(--line);
-  border-radius: 0;
-  background: var(--paper);
-  color: var(--ink);
-  padding: 8px 12px;
+  padding-block: 8px;
   font-family: var(--mono);
   font-size: var(--text-control);
-}
-.settings-field select:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
-}
-.settings-field select:disabled {
-  background: var(--surface-soft);
-  color: var(--muted);
 }
 .settings-feedback p {
   margin: 8px 0;
