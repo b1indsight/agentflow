@@ -54,9 +54,13 @@ agentflow flow show 42
 | 11 月 24 日 · [子 Flow 引用字段（#209）](https://github.com/b1indsight/agentflow/pull/209) | `child_flow_id` 默认指向 Flow 自身，旧记录的空值也按自身读取。当前创建入口只登记独立任务，还没有把 B 创建为 A 的子任务的操作。[字段定义](../../app/domain/models.py#L118-L144) · [创建入口](../../app/persistence/flows.py#L62-L90) |
 | 11 月 24 日 · [等待外部输入（#212）](https://github.com/b1indsight/agentflow/pull/212) | A 推送分支后可用 `request_user_input` 留下待办，结束当前 Job。用户在 A 的控制台提交 B 的结果后，A 可以在原会话和工作区继续。[等待与续办测试](../../tests/test_remote_e2e.py#L299-L350) |
 
-例如，A 负责改解析器，B 负责验证旧格式。今天可以让 A 留下“等兼容性报告”，再由用户把 B 测试的提交和结论填回 A。触发续办的是提交给 A 的这条输入。即使 B 已经合并 PR，A 也没有订阅 B 的完成事件。[输入登记与续办条件](../../app/controler/workflow/service.py#L312-L374)
+#### 多个 Flow 能组成有向无环图（DAG）吗？
 
-提案把下一步定为**可授权、可去重的委派**，让 A 重试同一次派活时仍得到同一个 B。之后才是持久等待和版本验收，例如 B 交回报告 v1 时只唤醒 A 一次，A 可以接受 v1，或要求 B 修改后提交 v2。这些能力尚无可调用接口。[落地顺序与验收条件](derivable-flows.md#落地顺序与停止条件)
+**目前可以由人按依赖顺序推进，系统还不能声明或自动执行跨 Flow 的 DAG。** 创建 Flow 时，控制端会在同一事务里排入首个 Job。创建入口没有前置 Flow 列表，`child_flow_id` 也不参与调度，因此无法登记依赖边、检查成环或让下游等到所有前置结果齐备。[创建与入队](../../app/controler/workflow/service.py#L106-L129) · [Flow 字段](../../app/domain/models.py#L118-L144)
+
+例如，A 提交解析器改动，B 验证旧格式，C 测性能，D 汇总两份报告。今天可以在 A 交付后，把同一提交交给 B 和 C 并行验证。两份报告到齐后，由用户带着结果创建 D，或把结果填回已暂停的 D。若提前创建 D，仅在描述里写“等 B 和 C”不会阻止它的首个 Job 入队。[输入与续办条件](../../app/controler/workflow/service.py#L312-L374)
+
+提案先引入可授权、重试时可去重的父子委派，再引入持久等待和按版本验收。父子关系构成树，另加的依赖须保持无环。对于上述汇合点，提案中的 `all` 表示 B、C 的指定结果均已到达，即使通知重复或控制端重启，也只应唤醒一次。这些是设计目标，尚无可调用接口。[关系约束](derivable-flows.md#提案一把委派关系存入控制端) · [等待条件](derivable-flows.md#提案二把等待条件与执行进程分开) · [落地顺序](derivable-flows.md#落地顺序与停止条件)
 
 ## 从实现走到真实部署
 
