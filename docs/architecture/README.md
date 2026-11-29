@@ -56,7 +56,9 @@ agentflow flow show 42
 
 #### 多个 Flow 能组成有向无环图（DAG）吗？
 
-**目前可以由人按依赖顺序推进，系统还不能声明或自动执行跨 Flow 的 DAG。** 创建 Flow 时，控制端会在同一事务里排入首个 Job。创建入口没有前置 Flow 列表，`child_flow_id` 也不参与调度，因此无法登记依赖边、检查成环或让下游等到所有前置结果齐备。[创建与入队](../../app/controler/workflow/service.py#L106-L129) · [Flow 字段](../../app/domain/models.py#L118-L144)
+**可以用现有 Flow ID 在外部表示 DAG。** 假设同一实例内四个 Flow 的 ID 是 101 到 104，你可以在自己的文件里把边记为 `101 → 102`、`101 → 103`、`102 → 104`、`103 → 104`。箭头从前置任务指向后继任务。这就表达了 101 分成两支、两支在 104 汇合。Flow ID 只标识节点，边由这份文件保存。[Flow 主键](../../app/persistence/schema.py#L16-L18) · [查询返回的 ID](../../app/contracts/protocol.py#L421-L427)
+
+**AgentFlow 内部目前不能用这些 ID 登记整张图。** 每条 Flow 记录只有一个 `child_flow_id` 外键，多条记录可以指向 104，但 101 的同一字段放不下 102 和 103 两个目标。字段为空时，模型读回自身 ID，这个默认值不表示任务依赖自己。外键只检查所指的 Flow 是否存在，不检查环。现有接口也没有添加依赖边的操作。[外键定义](../../app/persistence/schema.py#L356) · [模型默认值](../../app/domain/models.py#L118-L144) · [创建请求](../../app/contracts/console.py#L85-L97) · [Flow 工具](../../app/worker/transport/mcp.py#L129-L153)
 
 例如，A 提交解析器改动，B 验证旧格式，C 测性能，D 汇总两份报告。今天可以在 A 交付后，把同一提交交给 B 和 C 并行验证。两份报告到齐后，由用户带着结果创建 D，或把结果填回已暂停的 D。若提前创建 D，仅在描述里写“等 B 和 C”不会阻止它的首个 Job 入队。[输入与续办条件](../../app/controler/workflow/service.py#L312-L374)
 
