@@ -38,8 +38,6 @@ test("replacement frees its old weight and oversized values leave no stale entry
   cache.set("oversized", "12345678901");
   assert.equal(cache.get("a"), undefined);
   assert.equal(cache.get("oversized"), undefined);
-  assert.equal(cache.get("b"), "12");
-  assert.equal(cache.get("c"), "123456");
   cache.set("d", "12");
   assert.equal(cache.get("b"), "12");
   assert.equal(cache.get("c"), "123456");

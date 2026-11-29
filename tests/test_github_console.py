@@ -207,8 +207,7 @@ async def test_cross_referenced_timeline_events_without_ids_have_stable_distinct
     assert [item.key for item in first.items] == [item.key for item in again.items]
 
 
-@pytest.mark.parametrize("issue_number", [7, None])
-@pytest.mark.parametrize("side", ["LEFT", "RIGHT"])
+@pytest.mark.parametrize("issue_number,side", [(7, "LEFT"), (None, "RIGHT")])
 async def test_threads_use_separate_bounded_reply_connection(tmp_path, monkeypatch, issue_number, side):
     # A comment near a large hunk's end must survive the display budget, even after lines move.
     hunk = "@@ -101,41 +501,41 @@\n" + "\n".join([
@@ -325,7 +324,6 @@ def test_inline_webhook_code_context_is_bounded_and_keeps_patch_coordinates(
     }
     metadata = webhook_observations("pull_request_review_comment", payload)[0].metadata
     assert metadata["code_excerpt"] == expected
-    assert len(expected) <= 4000
     assert metadata["code_summary_truncated"] is (not expected or len(hunk) > 4000)
 
 

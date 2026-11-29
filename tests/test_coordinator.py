@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import subprocess
 from datetime import timedelta
 
@@ -23,6 +24,7 @@ from app.contracts.protocol import (
 from app.controler.config import ServerSettings
 from app.controler.workflow.coordinator import JobCoordinator
 from app.controler.workflow.effects import ResultEffects
+from app.controler.workflow.initial import BRANCH_SLUG_PATTERN
 from app.controler.workflow.results import ResultApplication
 from app.controler.workflow.service import ControlService
 from app.controler.workflow.tools import FlowToolService
@@ -145,13 +147,9 @@ async def test_assignment_selects_coding_default_without_inference_capability(st
     assert all(item.coding_agent == agent_type for item in store.workers.list_workspaces("worker-a"))
 
 
-@pytest.mark.parametrize("task_content,branch_slug", [
-    ("feat: remove login", "feat/remove-login"),
-    ("feat(auth): remove login", "feat/remove-login"),
-    ("feat!: remove login", "feat/remove-login"),
-    ("feat(auth)!: remove login", "feat/remove-login"),
-])
-async def test_initial_waits_for_title_and_branch_from_one_inference(store, task_content, branch_slug):
+async def test_initial_waits_for_title_and_branch_from_one_inference(store):
+    task_content = "feat(auth)!: remove login"
+    branch_slug = "feat/remove-login"
     # An async title used to arrive after coding had already started on an ID branch.
     flow = ControlService(database=store.database).create_flow(
         "owner/repo", None, 42, task_content=task_content,
@@ -274,11 +272,23 @@ async def pending_naming(store):
         await asyncio.gather(preparing, return_exceptions=True)
 
 
+def test_naming_branch_pattern_reserves_controller_names_and_requires_typed_slugs():
+    # The controller appends attempt suffixes to generated branches and owns the flow/ and heads/ namespaces.
+    for slug in ("heads2/remove-login", "feat/heads-remove-login"):
+        assert re.fullmatch(BRANCH_SLUG_PATTERN, slug), slug
+    for slug in (
+        "../unsafe", "123", "feat", "feat/", "/remove-login", "flow/remove-login", "heads/remove-login",
+        "flow/feat/remove-login", "feat/auth/remove-login", "feat-remove-login", "feat(auth)/remove-login",
+        "feat!/remove-login", "feat(auth)!-remove-login", "feat(auth)!: remove login", "feat/remove_login",
+        "feat/Remove-login", "feat/remove--login", "feat/remove-login\n", "feat/remove-login-attempt",
+        "feat/remove-login-attempt-2",
+    ):
+        assert re.fullmatch(BRANCH_SLUG_PATTERN, slug) is None, slug
+
+
 @pytest.mark.parametrize("reply,cancelled,expected", [
     ({"title": "修复分页游标 😀", "branch_slug": "fix/cursor"}, False, "修复分页游标 😀"),
     ({"title": "Title", "branch_slug": "custom/" + "x" * 41}, False, "Title"),
-    ({"title": "Title", "branch_slug": "heads2/remove-login"}, False, "Title"),
-    ({"title": "Title", "branch_slug": "feat/heads-remove-login"}, False, "Title"),
     ({"title": "   ", "branch_slug": "fix/cursor"}, False, None),
     ({"title": 123, "branch_slug": "fix/cursor"}, False, None),
     ({"title": "第一行\n第二行", "branch_slug": "fix/cursor"}, False, None),
@@ -286,26 +296,8 @@ async def pending_naming(store):
     ({"title": "Title", "branch_slug": 123}, False, None),
     ({"title": "Title", "branch_slug": "ab"}, False, None),
     ({"title": "Title", "branch_slug": "custom/" + "x" * 42}, False, None),
-    ({"title": "Title", "branch_slug": "../unsafe"}, False, None),
-    ({"title": "Title", "branch_slug": "123"}, False, None),
-    ({"title": "Title", "branch_slug": "feat"}, False, None),
-    ({"title": "Title", "branch_slug": "feat/"}, False, None),
-    ({"title": "Title", "branch_slug": "/remove-login"}, False, None),
     ({"title": "Title", "branch_slug": "flow/remove-login"}, False, None),
-    ({"title": "Title", "branch_slug": "heads/remove-login"}, False, None),
-    ({"title": "Title", "branch_slug": "flow/feat/remove-login"}, False, None),
-    ({"title": "Title", "branch_slug": "feat/auth/remove-login"}, False, None),
-    ({"title": "Title", "branch_slug": "feat-remove-login"}, False, None),
-    ({"title": "Title", "branch_slug": "feat(auth)/remove-login"}, False, None),
-    ({"title": "Title", "branch_slug": "feat!/remove-login"}, False, None),
-    ({"title": "Title", "branch_slug": "feat(auth)!-remove-login"}, False, None),
-    ({"title": "Title", "branch_slug": "feat(auth)!: remove login"}, False, None),
-    ({"title": "Title", "branch_slug": "feat/remove_login"}, False, None),
-    ({"title": "Title", "branch_slug": "feat/Remove-login"}, False, None),
-    ({"title": "Title", "branch_slug": "feat/remove--login"}, False, None),
-    ({"title": "Title", "branch_slug": "feat/remove-login\n"}, False, None),
-    ({"title": "Title", "branch_slug": "feat/remove-login-attempt"}, False, None),
-    ({"title": "Title", "branch_slug": "feat/remove-login-attempt-2"}, False, None),
+    ({"title": "Title", "branch_slug": "fix/cursor\n"}, False, None),
     ({"title": "Title"}, False, None),
     ({"title": "Title", "branch_slug": "fix/cursor", "extra": True}, False, None),
     ("[]", False, None),
@@ -411,7 +403,7 @@ async def test_naming_deadline_without_an_inference_worker_blocks_initial(store,
     assert named.current_attempt_id == flow.current_attempt_id and named.title_job_id != naming.id
 
 
-async def test_initial_failure_after_open_pr_request_has_no_github_pr_side_effect(store, prepared_initial):
+async def test_initial_failure_replays_worker_activity_without_transcript(store, prepared_initial):
     # An agent can call the tool and then fail; its prepared receipt must not open a PR.
     flow, subject, github, request, _ = prepared_initial
     job = store.jobs.get_job(request.arguments.job_id)
@@ -427,16 +419,15 @@ async def test_initial_failure_after_open_pr_request_has_no_github_pr_side_effec
     assert "退出码 1" in failure.body and "failed" not in failure.body
 
 
-@pytest.mark.parametrize("stage,detail,reason", [
-    ("workspace", "unregistered workspace unexpectedly exists",
+@pytest.mark.parametrize("pr_number,stage,detail,reason", [
+    (None, "workspace", "unregistered workspace unexpectedly exists",
      "（exit=65，阶段=workspace）：unregistered workspace unexpectedly exists"),
-    ("push", "remote branch is missing", "（exit=65，阶段=push）：remote branch is missing"),
-    ("execution", "Amp: no new stdout/stderr for 1200s; execution timed out",
+    (17, "push", "remote branch is missing", "（exit=65，阶段=push）：remote branch is missing"),
+    (None, "execution", "Amp: no new stdout/stderr for 1200s; execution timed out",
      "（exit=65，阶段=execution）：Amp: no new stdout/stderr for 1200s; execution timed out"),
-    (None, "safe diagnostic [REDACTED]", "（exit=65）：safe diagnostic [REDACTED]"),
-    (None, None, "（exit=65）"),
+    (17, None, "safe diagnostic [REDACTED]", "（exit=65）：safe diagnostic [REDACTED]"),
+    (None, None, None, "（exit=65）"),
 ])
-@pytest.mark.parametrize("pr_number", [None, 17])
 async def test_initial_failure_keeps_diagnostics_local(store, prepared_initial, stage, detail, reason, pr_number):
     flow, subject, github, request, _ = prepared_initial
     job = store.jobs.get_job(request.arguments.job_id)

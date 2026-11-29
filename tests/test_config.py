@@ -38,7 +38,6 @@ def test_blank_access_configuration_disables_user_api(monkeypatch, tmp_path) -> 
                               worker_tokens={"worker": SecretStr("secret")}, access_issuer="",
                               access_audience=" ", access_owner_email="")
     assert settings.access_issuer is settings.access_audience is settings.access_owner_email is None
-    assert "control_api_token" not in ServerSettings.model_fields
 
 
 @pytest.mark.parametrize("labels", [

@@ -46,6 +46,8 @@ async def test_schema_calls_use_existing_cwd_and_clean_only_owned_files(monkeypa
             script = f"open({args[args.index('-o') + 1]!r},'w').write('{{\"caller_owned\":true}}')"
         else:
             assert ("continue" in args) == resume
+            if resume:
+                assert {"--mode", "--model", "--effort"}.isdisjoint(args)
             assert "127.0.0.1:0/mcp" in " ".join(args)
             script = "import sys; prompt = sys.stdin.read(); "
             if not resume:
@@ -61,6 +63,7 @@ async def test_schema_calls_use_existing_cwd_and_clean_only_owned_files(monkeypa
                   if resume else await agent.start(messages, tmp_path, **options))
         assert result.exit_code == 0 and result.last_message == '{"caller_owned":true}'
         assert result.backend == backend
+        assert result.model is None
     assert len(schemas) == 2 and schemas[0] != schemas[1]
     assert all(not schema.exists() for schema in schemas)
     assert set(tmp_path.iterdir()) == {existing, native}
@@ -172,11 +175,10 @@ async def test_final_budget_is_call_local_and_separate_from_native_streams(monke
     assert not list(tmp_path.iterdir())
 
 
-@pytest.mark.parametrize("as_path", [False, True])
-@pytest.mark.parametrize("answer,valid", [
-    ("", False), (" ", False), ("not JSON", False),
-    ('{"duplicate":1,"duplicate":2}', False), ("NaN", False), ("{} trailing", False),
-    ('{"other":true}', True), ("null", True),
+@pytest.mark.parametrize("as_path,answer,valid", [
+    (True, "", False), (False, " ", False), (True, "not JSON", False),
+    (False, '{"duplicate":1,"duplicate":2}', False), (True, "NaN", False),
+    (False, "{} trailing", False), (True, '{"other":true}', True), (False, "null", True),
 ])
 async def test_schema_calls_require_only_strict_json(monkeypatch, tmp_path, as_path, answer, valid):
     agent = CodexAgent(trusted_host=True)

@@ -70,9 +70,13 @@ async def test_adapter_returns_raw_output_without_interpreting_business_schema(m
     assert run.backend == "codex" and run.model == model
 
 
-def test_full_access_requires_explicit_trusted_host_mode() -> None:
+async def test_start_and_resume_require_explicit_trusted_host_mode() -> None:
+    agent = CodexAgent(trusted_host=False)
+    cwd = Path("/worker/repos/flow-1")
     with pytest.raises(RuntimeError, match="trusted-host"):
-        _start_args("do the task", Path("/worker/repos/flow-1"), trusted_host=False)
+        await agent.start("do the task", cwd)
+    with pytest.raises(RuntimeError, match="trusted-host"):
+        await agent.resume("session-1", "continue", cwd=cwd)
 
 
 def test_codex_environment_removes_worker_and_github_credentials() -> None:
@@ -138,13 +142,6 @@ def test_run_context_injects_only_scoped_push_and_mcp_capabilities() -> None:
 
 
 @pytest.mark.asyncio
-async def test_resume_also_requires_explicit_trusted_host_mode() -> None:
-    agent = CodexAgent(trusted_host=False)
-
-    with pytest.raises(RuntimeError, match="trusted-host"):
-        await agent.resume("session-1", "continue", cwd=Path("/worker/repos/flow-1"))
-
-
 @pytest.mark.parametrize("model,effort", [(None, None), ("custom-codex-model", "high")])
 async def test_resume_uses_current_directory_and_disables_saved_broker(monkeypatch, tmp_path, model, effort):
     # A recovered session can retain another directory and an expired INITIAL broker.

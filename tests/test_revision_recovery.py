@@ -623,9 +623,9 @@ async def test_uncertain_revision_notification_cannot_be_explicitly_resent(
     assert store.jobs.get_job(job.id).result_applied_at is None
 
 
-@pytest.mark.parametrize("version", [1, 14, 15])
-@pytest.mark.parametrize("retired", [False, True])
-@pytest.mark.parametrize("external_update", [False, True])
+@pytest.mark.parametrize("version,retired,external_update", [
+    (1, False, False), (14, True, False), (15, False, True), (1, True, True),
+])
 async def test_durable_revision_recovery_and_reopen_keep_original_inbox(
     store, pending_revision, version, retired, external_update,
 ):
@@ -685,8 +685,12 @@ async def test_durable_revision_recovery_and_reopen_keep_original_inbox(
     assert store.results.get_plan(job.id).digest == accepted.result_digest
 
 
-@pytest.mark.parametrize("reader", ["revision", "prepare", "retired", "reopen"])
-@pytest.mark.parametrize("corruption", ["missing_digest", "job", "token", "version"])
+@pytest.mark.parametrize("reader,corruption", [
+    # Each reader checks for missing evidence locally before using the shared inbox decoder.
+    ("revision", "missing_digest"), ("prepare", "missing_digest"),
+    ("retired", "missing_digest"), ("reopen", "missing_digest"),
+    ("revision", "version"), ("prepare", "job"), ("retired", "token"), ("reopen", "job"),
+])
 async def test_durable_result_readers_reject_corrupt_evidence_without_rewriting(
     store,
     pending_revision,

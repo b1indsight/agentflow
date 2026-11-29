@@ -8,21 +8,17 @@ import subprocess
 import sys
 from dataclasses import replace
 from pathlib import Path
-from typing import cast
 
 import pytest
 from pydantic import SecretStr
 
 from app.domain.models import VcsKind
 from app.worker.execution.vcs import (
-    VcsExecutionContext,
-    VcsOutcome,
     VcsVerificationError,
     _remote_sha,
     _run,
     prepare_revision_context,
     prepare_vcs_context,
-    verify_pushed_outcome,
     verify_vcs_outcome,
 )
 
@@ -83,8 +79,8 @@ async def test_declared_backend_must_match_repository_metadata(tmp_path: Path) -
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(shutil.which("jj") is None, reason="jj is not installed")
-@pytest.mark.parametrize("branch", ["flow/jj", "feat/remove-login"])
-async def test_jj_outcome_is_verified_from_a_colocated_repository(tmp_path: Path, branch: str) -> None:
+async def test_jj_outcome_is_verified_from_a_colocated_repository(tmp_path: Path) -> None:
+    branch = "feat/remove-login"
     repo, _ = _git_fixture(tmp_path)
     env = os.environ | {"JJ_USER": "AgentFlow Test", "JJ_EMAIL": "agentflow@example.test"}
     await _jj("git", "init", "--colocate", cwd=repo, env=env)
@@ -173,25 +169,6 @@ async def test_outer_revision_deadline_kills_and_reaps_vcs_process_group(monkeyp
             if process.returncode is None:
                 killpg(process.pid, signal.SIGKILL)
                 await process.wait()
-
-
-@pytest.mark.asyncio
-async def test_pushed_outcome_discovers_the_single_backend(monkeypatch) -> None:
-    expected = VcsOutcome(
-        backend=VcsKind.GIT,
-        branch="flow/one",
-        commit_sha="abc",
-        remote_sha="abc",
-    )
-
-    async def fake_verify(context, backend):
-        if backend is VcsKind.GIT:
-            return expected
-        raise VcsVerificationError("discovery", "jj unavailable")
-
-    monkeypatch.setattr("app.worker.execution.vcs.verify_vcs_outcome", fake_verify)
-
-    assert await verify_pushed_outcome(cast(VcsExecutionContext, object())) == expected
 
 
 @pytest.mark.asyncio

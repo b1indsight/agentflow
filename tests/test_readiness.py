@@ -22,7 +22,9 @@ async def test_database_failure_is_not_liveness_failure(monkeypatch, server_runt
     monkeypatch.setattr(type(runtime.coordinator.github), "fetch_installations",
                         AsyncMock(return_value=Batch()))
     with TestClient(create_app(runtime)) as client:
-        assert client.get('/healthz').status_code == 200
+        health = client.get('/healthz')
+        assert health.status_code == 200
+        assert health.json() == {'status': 'ok'}
         response = client.get('/readyz')
         assert response.status_code == 503
         assert 'secret' not in response.text

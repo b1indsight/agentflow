@@ -29,7 +29,7 @@ def judge_for():
 
 
 @asynccontextmanager
-async def model_endpoint(*, output=None, status=200, delay=0, tool_calls=None, finish="stop"):
+async def model_endpoint(*, output=None, status=200, tool_calls=None, finish="stop"):
     requests = []
     tasks = set()
 
@@ -41,7 +41,6 @@ async def model_endpoint(*, output=None, status=200, delay=0, tool_calls=None, f
             length = next(int(line.split(b":", 1)[1]) for line in header.splitlines()
                           if line.lower().startswith(b"content-length:"))
             requests.append(json.loads(await reader.readexactly(length)))
-            await asyncio.sleep(delay)
             chunks = [
                 {"id": "test", "object": "chat.completion.chunk", "created": 1,
                  "model": "test", "choices": [{"index": 0, "delta": {"content": output},

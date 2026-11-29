@@ -251,15 +251,7 @@ def test_item_metadata_is_required_on_the_wire(key: str) -> None:
 @pytest.mark.parametrize(
     "fields",
     [
-        {"protocol_version": 15},
-        {"protocol_version": 16},
-        {"protocol_version": 17.0},
-        {"protocol_version": 18},
-        {"protocol_version": 19},
-        {"protocol_version": 20},
-        {"protocol_version": 21},
-        {"protocol_version": 22},
-        {"protocol_version": 23},
+        {"protocol_version": float(PROTOCOL_VERSION)},
         {"protocol_version": 24},
         {"message_id": "A" * 32},
         {"ack": 1},

@@ -53,7 +53,11 @@ def installation(tmp_path):
     for path in Path(sysconfig.get_path("purelib")).glob("*.dist-info"):
         if not path.name.startswith("agentflow-"):
             shutil.copytree(path, site / path.name)
-    shutil.copytree(SOURCE / "app", site / "app", ignore=shutil.ignore_patterns("__pycache__"))
+    # Model the installed package. Frontend build/test output can change during this copy.
+    shutil.copytree(
+        SOURCE / "app", site / "app",
+        ignore=shutil.ignore_patterns("__pycache__", "node_modules", "dist", "test-results"),
+    )
     (site / "app" / "__init__.py").write_text(f'INSTALLED_BODY = "{OLD_SHA}"\n')
     metadata = site / "agentflow-0.0.1.dist-info"
     metadata.mkdir()

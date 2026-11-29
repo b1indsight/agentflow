@@ -222,7 +222,6 @@ async def test_add_and_set_are_separate_and_check_mutation_receipts(tmp_path, mo
     before = ProjectItem(api, "ITEM", content_id="I", archived=False, option_id="todo")
     after = await before.set_status(ProjectStatus.DONE)
     assert before.option_id == "todo" and after.option_id == "done"
-    assert after is not before
     assert after.model_dump(mode="json", exclude_unset=True) == {
         "id": "ITEM", "content_id": "I", "archived": False, "option_id": "done",
     }

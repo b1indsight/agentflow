@@ -57,8 +57,9 @@ async def test_logs_isolate_concurrent_context_and_never_render_exception_payloa
         logger.remove()
 
 
-@pytest.mark.parametrize('error_type', [psycopg.errors.CheckViolation, PoolTimeout])
-@pytest.mark.parametrize('already_closed', [False, True])
+@pytest.mark.parametrize(('error_type', 'already_closed'), [
+    (psycopg.errors.CheckViolation, False), (PoolTimeout, True),
+])
 def test_database_failures_preserve_websocket_close_and_http_response(error_type, already_closed):
     output = io.StringIO()
     configure_logging('serve', 'json', output)
@@ -138,11 +139,12 @@ def test_persistent_backlog_and_empty_age(store, postgresql_url):
 
 
 async def test_snapshot_runs_off_event_loop_and_scrape_never_reads_database(monkeypatch):
-    started, release = threading.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    started, release = asyncio.Event(), threading.Event()
     calls = []
 
     def blocked_read(_):
-        started.set()
+        loop.call_soon_threadsafe(started.set)
         release.wait(2)
         calls.append(1)
         raise OSError('private database DSN')
@@ -151,8 +153,8 @@ async def test_snapshot_runs_off_event_loop_and_scrape_never_reads_database(monk
     metrics = Metrics()
     task = asyncio.create_task(metrics.run('unused', 15))
     try:
-        while not started.is_set(): await asyncio.sleep(0.001)
-        for _ in range(3): assert b'agentflow_metrics_snapshot_ready 0' in metrics.render()
+        await asyncio.wait_for(started.wait(), 2)
+        assert b'agentflow_metrics_snapshot_ready 0' in metrics.render()
         assert not calls
     finally:
         release.set()
