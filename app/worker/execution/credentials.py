@@ -1,13 +1,15 @@
 """Agent environment inheritance and assignment-scoped Git credentials."""
 
-from collections.abc import Mapping
+import json
+import re
+from collections.abc import Iterable, Mapping
 
 from pydantic import SecretStr
 
 
 def credential_values(environment: Mapping[str, str]) -> tuple[str, ...]:
     """Known CLI and worker secrets, longest first so a shared prefix cannot mask a longer key."""
-    keys = ("AMP_API_KEY", "OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN",
+    keys = ("GEMINI_API_KEY", "GOOGLE_API_KEY", "AMP_API_KEY", "OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN",
             "AGENTFLOW_WORKER_TOKEN", "AGENTFLOW_PUSH_TOKEN", "AGENTFLOW_MCP_TOKEN", "GH_TOKEN", "GITHUB_TOKEN")
     return tuple(sorted({value for key in keys if (value := environment.get(key))}, key=len, reverse=True))
 
@@ -41,3 +43,34 @@ def git_credential_environment(push_token: SecretStr | None) -> dict[str, str]:
         "GIT_CONFIG_KEY_2": "credential.https://github.com.helper",
         "GIT_CONFIG_VALUE_2": '!f() { [ "$1" = get ] && printf "password=%s\\n" "$AGENTFLOW_PUSH_TOKEN"; }; f',
     }
+
+
+_SECRET_PATTERN = re.compile(
+    r"\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|sgamp_[A-Za-z0-9_-]+|sk-[A-Za-z0-9_-]{16,})"
+)
+_BEARER_PATTERN = re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/-]+")
+# Escaped quotes cannot open a JSON literal; skip them when an unterminated string fails.
+_JSON_STRING = re.compile(
+    r'(?<!\\)"[^"\\\x00-\x1f]*(?:\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4})[^"\\\x00-\x1f]*)*"'
+)
+
+
+def redact_agent_text(value: str, secrets: Iterable[str] = ()) -> str:
+    """Redact plaintext and escaped JSON strings without parsing entire documents."""
+    secrets = tuple(secret for secret in secrets if secret)
+
+    def literal(match: re.Match[str]) -> str:
+        raw = match.group()
+        if "\\" not in raw:
+            return raw
+        decoded: str = json.loads(raw)
+        redacted = redact_agent_text(decoded, secrets)
+        return raw if redacted == decoded else json.dumps(redacted)
+
+    # Decode string boundaries before plaintext rules, including escaped Bearer slashes.
+    # Only replaced literals are rewritten; non-sensitive formatting stays unchanged.
+    value = _JSON_STRING.sub(literal, value)
+    for secret in secrets:
+        value = value.replace(secret, "[REDACTED]")
+    value = _SECRET_PATTERN.sub("[REDACTED]", value)
+    return _BEARER_PATTERN.sub(r"\1[REDACTED]", value)

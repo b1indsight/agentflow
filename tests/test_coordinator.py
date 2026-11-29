@@ -118,7 +118,7 @@ async def prepare_initial(subject, coding):
 
 
 @pytest.mark.parametrize("agent_type,expected,effort", [
-    ("codex", "codex-selected", "ultra"), ("amp", "openai/gpt-6.1-sol", "low"),
+    ("codex", "codex-selected", "ultra"), ("amp", "openai/gpt-6.1-sol", "low"), ("agy", None, None),
 ])
 async def test_assignment_selects_coding_default_without_inference_capability(store, agent_type, expected, effort):
     from app.contracts.protocol import AssignmentArguments

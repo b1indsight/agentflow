@@ -316,6 +316,9 @@ class WorkspaceInventory(BaseModel):
     flow_id: int | None
 
 
+type CodingBackend = Literal["codex", "amp", "agy"]
+
+
 class WorkerRecord(BaseModel):
     draining: bool = False
     worker_id: str
@@ -327,7 +330,7 @@ class WorkerRecord(BaseModel):
     protocol_version: int
     status: WorkerStatus
     execute: bool = True
-    coding_agent: Literal["codex", "amp"] | None = None
+    coding_agent: CodingBackend | None = None
     inference: InferenceCapability | None = None
     current_inference_job_id: int | None = None
     last_inference_assigned_at: datetime | None = None

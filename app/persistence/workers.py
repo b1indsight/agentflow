@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
-from typing import Literal
-
 from psycopg.rows import class_row
 from psycopg.types.json import Jsonb
 
 from app.domain.inference_models import InferenceCapability
-from app.domain.models import JobState, WorkerRecord, WorkerStatus, WorkspaceInventory
+from app.domain.models import (
+    CodingBackend,
+    JobState,
+    WorkerRecord,
+    WorkerStatus,
+    WorkspaceInventory,
+)
 from app.persistence.inference import InferenceStore
 from app.persistence.jobs import MAY_HAVE_EXECUTED_SQL
 from app.persistence.records import required
@@ -29,7 +33,7 @@ class WorkerStore(Repository):
         protocol_version: int,
         connection_epoch: str = "",
         *, workspace: str, repo_workspace_limit: int, execute: bool = True,
-        coding_agent: Literal["codex", "amp"] | None,
+        coding_agent: CodingBackend | None,
     ) -> WorkerRecord:
         WorkspaceInventory(workspace=workspace, repository=None, generation=1, flow_id=None)
         if repo_workspace_limit <= 0:

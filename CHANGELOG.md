@@ -8,6 +8,8 @@
 
 ## Unreleased
 
+- Worker 可通过 `AGENTFLOW_CODING_AGENT=agy` 选择 Antigravity CLI，以 `agy -p` 执行编码任务并续接原会话。启用前先更新控制端，使其能登记 agy Worker。
+
 - 控制台侧栏通过当前 `serve` 的 SSE 连接接收 Job 结果和批量清理后的 Flow 状态，直接移动已加载的卡片，不再为这些变化请求列表。独立 CLI 的变更可手动刷新查看。
 
 - 新评审批次不再继承历史澄清问题。Judge 优先派发已同意的改动，其次回答独立问题；数据库定义和已有批次的历史列值不变。控制端与 Worker 需协调升级到协议 v35。

@@ -37,6 +37,7 @@ from app.domain.inference_models import (
     InferenceTask,
 )
 from app.domain.models import (
+    CodingBackend,
     FeedbackRef,
     RevisionCodingOutput,
     VcsKind,
@@ -818,7 +819,7 @@ class Register(Message[WorkerPayload], InventoryPage):
     workspace: str = Field(pattern=r"^[0-9a-f]{32}$")
     repo_workspace_limit: int = Field(strict=True, gt=0)
     execute: StrictBool = True
-    coding_agent: Literal["codex", "amp"] | None
+    coding_agent: CodingBackend | None
     inference: InferenceCapability | None
 
     @model_validator(mode="after")

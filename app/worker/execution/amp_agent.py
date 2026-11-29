@@ -6,13 +6,11 @@ import asyncio
 import json
 import os
 import re
-import signal
 import stat
 import sys
 import tempfile
 import threading
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import unquote, urlsplit
@@ -33,58 +31,29 @@ from app.contracts.files import MAX_FILE_BYTES, FileFailure
 from app.domain.models import CodingExecutionContext, CodingExecutionResult
 from app.worker.coding_agent import AgentPrompt, CodingAgent, cli_prompt
 from app.worker.execution.amp_history import MAX_RECOVERY, AmpTranscript, Capture
+from app.worker.execution.cli_process import ProcessResult as AmpProcessResult
+from app.worker.execution.cli_process import run_cli_process
 from app.worker.execution.credentials import (
     credential_values,
     git_credential_environment,
     inherited_agent_environment,
+    redact_agent_text,
 )
 from app.worker.execution.gh import github_environment
 from app.worker.execution.git_identity import disables_amp_coauthor
-from app.worker.execution.idle import wait_for_inactivity
 from app.worker.execution.input_images import write_images
 from app.worker.execution.permissions import (
     FULL_ACCESS,
     PermissionProfile,
     require_supported_permissions,
 )
-from app.worker.execution.process_groups import process_groups, signal_groups
 from app.worker.execution.prompts import add_backend_instructions, history_text
 from app.worker.model_catalog import read_model_catalog
 from app.worker.state.file_links import FileLinks
 
 _SESSION_ID = TypeAdapter(SessionId)
 AMP_BIN = "amp"
-TERMINATION_GRACE = 3.0
 EXPORT_TIMEOUT = 20
-_SECRET_PATTERN = re.compile(
-    r"\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|sgamp_[A-Za-z0-9_-]+|sk-[A-Za-z0-9_-]{16,})"
-)
-_BEARER_PATTERN = re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/-]+")
-# Escaped quotes cannot open a JSON literal; skip them when an unterminated string fails.
-_JSON_STRING = re.compile(
-    r'(?<!\\)"[^"\\\x00-\x1f]*(?:\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4})[^"\\\x00-\x1f]*)*"'
-)
-
-
-def redact_amp_text(value: str, secrets: Iterable[str] = ()) -> str:
-    """Redact plaintext and escaped JSON strings without parsing entire documents."""
-    secrets = tuple(secret for secret in secrets if secret)
-
-    def literal(match: re.Match[str]) -> str:
-        raw = match.group()
-        if "\\" not in raw:
-            return raw
-        decoded: str = json.loads(raw)
-        redacted = redact_amp_text(decoded, secrets)
-        return raw if redacted == decoded else json.dumps(redacted)
-
-    # Decode string boundaries before plaintext rules, including escaped Bearer slashes.
-    # Only replaced literals are rewritten; non-sensitive formatting stays unchanged.
-    value = _JSON_STRING.sub(literal, value)
-    for secret in secrets:
-        value = value.replace(secret, "[REDACTED]")
-    value = _SECRET_PATTERN.sub("[REDACTED]", value)
-    return _BEARER_PATTERN.sub(r"\1[REDACTED]", value)
 
 
 def redact_amp_json(value: JsonValue, secrets: Iterable[str] = ()) -> str:
@@ -93,11 +62,11 @@ def redact_amp_json(value: JsonValue, secrets: Iterable[str] = ()) -> str:
 
     def walk(item: JsonValue) -> JsonValue:
         if isinstance(item, str):
-            return redact_amp_text(item, secrets)
+            return redact_agent_text(item, secrets)
         if isinstance(item, list):
             return [walk(child) for child in item]
         if isinstance(item, dict):
-            return {redact_amp_text(key, secrets): walk(child) for key, child in item.items()}
+            return {redact_agent_text(key, secrets): walk(child) for key, child in item.items()}
         return item
 
     return json.dumps(walk(value), separators=(",", ":"))
@@ -115,34 +84,6 @@ def amp_environment(
         if context.mcp_token is not None:
             environment["AGENTFLOW_MCP_TOKEN"] = context.mcp_token.get_secret_value()
     return environment
-
-
-@dataclass(frozen=True)
-class AmpProcessResult:
-    stdout: bytes
-    stderr: bytes
-    exit_code: int
-    timed_out: bool = False
-    overflow: bool = False
-
-
-class _OutputLimit(Exception):
-    pass
-
-
-async def _stop_amp(proc: asyncio.subprocess.Process) -> None:
-    """Bound cleanup before propagating cancellation; arbitrary daemons need external isolation."""
-    groups = await asyncio.to_thread(process_groups, proc.pid)
-    signal_groups({proc.pid}, signal.SIGTERM)
-    try:
-        await asyncio.wait_for(proc.wait(), timeout=TERMINATION_GRACE)
-    except TimeoutError:
-        logger.warning("Amp forced termination; detached-process cleanup is best effort")
-    finally:
-        # Include separate native shell PGIDs captured while the CLI still owned them.
-        signal_groups(groups, signal.SIGTERM)
-        signal_groups(groups, signal.SIGKILL)
-        await asyncio.wait_for(proc.wait(), timeout=5)
 
 
 def _outcome(process: AmpProcessResult, expected: str | None, timeout: float) -> CodingExecutionResult:
@@ -305,102 +246,23 @@ class AmpCodingAgent(CodingAgent):
                 "os.execvpe(sys.argv[2],sys.argv[2:],os.environ)"),
                 str(max_file_bytes), *command,
             ]
-        proc = await asyncio.create_subprocess_exec(
-            *command, cwd=cwd, env=env if env is not None else amp_environment(),
-            stdin=asyncio.subprocess.PIPE if input_text is not None else asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, start_new_session=True,
-        )
-        stdout, stderr = bytearray(), bytearray()
-        loop = asyncio.get_running_loop()
-        last_activity = loop.time()
+        fresh_thread = "--execute" in args and args[:2] != ["threads", "continue"]
 
-        async def read(stream: asyncio.StreamReader | None, buffer: bytearray) -> None:
-            nonlocal last_activity
-            assert stream is not None
-            received = 0
-            while chunk := await stream.read(65536):
-                last_activity = loop.time()
-                available = max_stdout - received
-                received += len(chunk)
-                if buffer is stdout and stream_stdout is not None:
-                    stream_stdout(chunk[:available])
-                else:
-                    buffer.extend(chunk[:available])
-                    if buffer is stdout and observe_stdout is not None:
-                        observe_stdout(chunk[:available])
-                if len(chunk) > available:
-                    raise _OutputLimit
-
-        async def feed() -> None:
-            if proc.stdin is not None:
-                try:
-                    proc.stdin.write((input_text or "").encode())
-                    await proc.stdin.drain()
-                    proc.stdin.close()
-                    await proc.stdin.wait_closed()
-                except (BrokenPipeError, ConnectionResetError):
-                    pass  # Early CLI rejections can close stdin before consuming the prompt.
-
-        tasks = [asyncio.create_task(read(proc.stdout, stdout)),
-                 asyncio.create_task(read(proc.stderr, stderr)),
-                 asyncio.create_task(feed()), asyncio.create_task(proc.wait())]
-        io = asyncio.gather(*tasks)
-        timed_out = overflow = cancelled = False
-
-        async def cleanup() -> None:
-            for task in tasks:
-                if not task.done():
-                    task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            await asyncio.gather(io, return_exceptions=True)
-
-            async def discard(stream: asyncio.StreamReader | None) -> None:
-                assert stream is not None
-                while await stream.read(8192):
-                    pass
-
-            # Like CodexAgent.cleanup, drain after overflow without retaining any more bytes.
-            draining = asyncio.gather(discard(proc.stdout), discard(proc.stderr))
-            try:
-                await _stop_amp(proc)
-                try:
-                    await asyncio.wait_for(draining, timeout=5)
-                except TimeoutError:
-                    logger.warning("Amp cleanup exceeded its pipe-drain limit after termination")
-            finally:
-                draining.cancel()
-                await asyncio.gather(draining, return_exceptions=True)
-
-        try:
-            if timeout_kind == "idle":
-                await wait_for_inactivity(io, timeout=timeout, last_activity=lambda: last_activity)
-            else:
-                await asyncio.wait_for(asyncio.shield(io), timeout=timeout)
-        except TimeoutError:
-            timed_out = True
-        except _OutputLimit:
-            overflow = True
-        except asyncio.CancelledError:
-            cancelled = True
-        finally:
-            stopping = asyncio.create_task(cleanup())
-            while not stopping.done():
-                try:
-                    await asyncio.shield(stopping)
-                except asyncio.CancelledError:
-                    cancelled = True
-            stopping.result()
-        if ("--execute" in args and args[:2] != ["threads", "continue"]
-                and (cancelled or ("--no-archive-after-execute" not in args
-                                   and (timed_out or overflow or proc.returncode)))):
-            # A killed CLI cannot finish auto-archiving; a cancelled start never returns its ID.
-            init = bytes(stdout.partition(b"\n")[0])
+        async def archive(stdout: bytes) -> None:
+            init = stdout.partition(b"\n")[0]
             thread = _outcome(AmpProcessResult(init, b"", 1), None, timeout).session_id
             if thread:
                 await AmpCodingAgent.archive_thread(thread)
-        if cancelled:
-            raise asyncio.CancelledError
-        return AmpProcessResult(bytes(stdout), bytes(stderr), proc.returncode or 0, timed_out, overflow)
+
+        result = await run_cli_process(
+            command, cwd=cwd, env=env if env is not None else amp_environment(),
+            input_text=input_text, timeout=timeout, max_stdout=max_stdout, timeout_kind=timeout_kind,
+            observe_stdout=observe_stdout, stream_stdout=stream_stdout, on_cancel=archive if fresh_thread else None,
+        )
+        if (fresh_thread and "--no-archive-after-execute" not in args
+                and (result.timed_out or result.overflow or result.exit_code)):
+            await archive(result.stdout)
+        return result
 
     async def _run(
         self, prompt: AgentPrompt, cwd: Path, *, session_id: str | None = None,
@@ -475,9 +337,9 @@ class AmpCodingAgent(CodingAgent):
             finally:
                 if capture:
                     capture.close(complete)
-            result.last_message = redact_amp_text(result.last_message, secrets)
+            result.last_message = redact_agent_text(result.last_message, secrets)
             if result.failure_detail:
-                result.failure_detail = redact_amp_text(result.failure_detail, secrets)[-4000:]
+                result.failure_detail = redact_agent_text(result.failure_detail, secrets)[-4000:]
             return result
 
 
@@ -600,7 +462,7 @@ class AmpHistory:
                 continue
             item_id = f"{session_id}:{message_id}:{block_index}"
             if kind == "text" and isinstance(block.get("text"), str):
-                text, truncated = history_text(redact_amp_text(block["text"], secrets),
+                text, truncated = history_text(redact_agent_text(block["text"], secrets),
                                                user_message=role == "user" and not automated)
                 items.append(HistoryItem(id=item_id, timestamp=timestamp,
                                          role="system" if automated else role, kind="message",

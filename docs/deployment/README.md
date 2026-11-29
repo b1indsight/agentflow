@@ -60,7 +60,7 @@ Judge 配置只提供给 control，在 serve 的 `.env` 配置 `AGENTFLOW_JUDGE_
 其就绪、推理槽空闲且能力匹配时优先领取；未配置、半配、忙或其他条件不满足时选普通 worker。
 若只希望使用 Codex/Amp，清空 control 的 model/key/base 三项。预检失败只记录安全分类，不注册 bub。
 总预算沿用 `AGENTFLOW_JUDGE_TIMEOUT_SECONDS`（默认 60 秒），包含排队、最多 3 次授权派发、通信与退避，
-截止和次数持久化；清理可有有界余量，但超过预算的答案不再接纳。worker 无需 bub key，使用 `AGENTFLOW_CODING_AGENT=codex|amp`
+截止和次数持久化；清理可有有界余量，但超过预算的答案不再接纳。worker 无需 bub key，使用 `AGENTFLOW_CODING_AGENT=codex|amp|agy`
 及对应专用账号的原生认证、trusted-host 和隔离配置。能力登记只检查本机可执行文件和目录，
 不证明 provider 登录、额度或外部服务可用。
 
@@ -137,13 +137,16 @@ AGENTFLOW_WORKER_ROOT=~/.agentflow/workers/worker-1
 AGENTFLOW_WORKER_REPO_WORKSPACE_LIMIT=2
 AGENTFLOW_TRUSTED_HOST_EXECUTION=true
 AGENTFLOW_EXECUTION_ISOLATION=dedicated-account
-# 默认 codex；仅在该空闲 worker 明确采用 Amp 时改为 amp。
+# 默认 codex；可在空闲 worker 上改为 amp 或 agy。
 AGENTFLOW_CODING_AGENT=codex
+AGENTFLOW_AGY_RUN_TIMEOUT_SECONDS=1200
 AGENTFLOW_AMP_RUN_TIMEOUT_SECONDS=1200
 AGENTFLOW_CODEX_RUN_TIMEOUT_SECONDS=1200
 ```
 
-两个 `*_RUN_TIMEOUT_SECONDS` 均为编码的**空闲**秒数，默认 1200，必须为正有限值。
+选择 `agy` 时，先在 Worker 的 PATH 中安装并配置 Antigravity CLI。Worker 用 `agy -p` 和 CLI 的默认模型执行任务，通过会话 ID 续接修订。Flow 的 HTTP MCP 配置按作业生成在仓库外。此驱动暂未提供历史分页和控制台模型目录。[CLI 无界面模式](https://antigravity.google/docs/cli/headless/) · [额外工作目录的配置发现规则](https://antigravity.google/docs/customization-discovery/)
+
+各后端的 `*_RUN_TIMEOUT_SECONDS` 均为编码的**空闲**秒数，默认 1200，必须为正有限值。
 直接 CLI stdout/stderr 读到非空新数据即续期（包括半行、工具调用/结果和进度）；连续
 20 分钟无新输出才终止，持续输出没有编码总时限。worker 心跳、历史查询、EOF 和进程存活
 不续期；静默工具仍可能超时，持续诊断输出也算活动。历史导出 20 秒、VCS 单命令 30 秒

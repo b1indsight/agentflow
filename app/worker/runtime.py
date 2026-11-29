@@ -50,6 +50,7 @@ from app.domain.inference_models import (
 from app.inference.transport import InferenceProtocolError, WorkerInferenceCallbacks
 from app.worker.coding_agent import CodingAgent
 from app.worker.config import WorkerSettings
+from app.worker.execution.agy import AgyAgent
 from app.worker.execution.amp_agent import AmpCodingAgent
 from app.worker.execution.codex import CodexAgent
 from app.worker.execution.executor import WorkerExecutor
@@ -200,6 +201,8 @@ class WorkerRuntime:
     def _agents(self) -> dict[str, CodingAgent]:
         # Coding, inference, history and files share instances; per-run state stays in each call.
         return {
+            "agy": AgyAgent(trusted_host=self.settings.trusted_host_execution,
+                            timeout=self.settings.agy_run_timeout_seconds),
             "codex": CodexAgent(trusted_host=self.settings.trusted_host_execution,
                                 permissions=FULL_ACCESS,
                                 timeout=self.settings.codex_run_timeout_seconds),
@@ -288,6 +291,8 @@ class WorkerRuntime:
             return HistoryPage(session_id=query.session_id, status="unsupported")
         deadline = asyncio.get_running_loop().time() + HISTORY_TIMEOUT
         backend = "amp" if query.session_id.startswith("T-") else "codex"
+        if query.session_id.startswith("agy-"):
+            backend = "agy"
         source = self._agents[backend]
         try:
             async with asyncio.timeout_at(deadline):

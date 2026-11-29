@@ -47,7 +47,7 @@ async def test_silent_cli_reports_timeout_even_after_process_exit(monkeypatch, t
                               stdout=asyncio.StreamReader(), stderr=asyncio.StreamReader())
     process.stderr.feed_data(b"last progress")
     monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=process))
-    monkeypatch.setattr("app.worker.execution.amp_agent._stop_amp", AsyncMock())
+    monkeypatch.setattr("app.worker.execution.cli_process.stop_process", AsyncMock())
     monkeypatch.setattr("app.worker.execution.codex.os.killpg", lambda *_args: None)
     agent = (AmpCodingAgent if backend == "amp" else CodexAgent)(trusted_host=True, timeout=0.01)
     result = await agent.resume(THREAD if backend == "amp" else "session-1", "task", cwd=tmp_path)
@@ -76,7 +76,7 @@ time.sleep(60)
     cli.chmod(0o700)
     if backend == "amp":
         monkeypatch.setattr("app.worker.execution.amp_agent.AMP_BIN", str(cli))
-        monkeypatch.setattr("app.worker.execution.amp_agent.TERMINATION_GRACE", 0.1)
+        monkeypatch.setattr("app.worker.execution.cli_process.TERMINATION_GRACE", 0.1)
         run = AmpCodingAgent(trusted_host=True, timeout=2).resume(sid, "task", cwd=tmp_path)
     else:
         monkeypatch.setattr("app.worker.execution.codex.CODEX_BIN", str(cli))

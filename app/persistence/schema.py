@@ -155,7 +155,7 @@ CREATE TABLE IF NOT EXISTS workers (
   last_assigned_at TIMESTAMPTZ,
   last_error TEXT,
   last_disconnect_reason TEXT,
-  coding_agent TEXT CHECK (coding_agent IN ('codex','amp')),
+  coding_agent TEXT CHECK (coding_agent IN ('codex','amp','agy')),
   execute BOOLEAN NOT NULL DEFAULT TRUE,
   inference JSONB,
   current_inference_job_id BIGINT REFERENCES jobs(id),

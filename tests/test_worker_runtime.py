@@ -28,6 +28,7 @@ from app.contracts.protocol import (
 from app.domain.inference_models import InferenceError, InferenceMessage, InferenceTask
 from app.domain.models import CodingExecutionResult
 from app.worker.config import WorkerSettings
+from app.worker.execution.agy import AgyAgent
 from app.worker.execution.amp_agent import AmpCodingAgent
 from app.worker.execution.codex import CodexAgent
 from app.worker.execution.lifecycle import WorkerProtocolError
@@ -206,7 +207,7 @@ def isolated_worker_environment(monkeypatch):
         monkeypatch.delenv(key, raising=False)
 
 
-@pytest.mark.parametrize("backend,expected", [("codex", CodexAgent), ("amp", AmpCodingAgent)])
+@pytest.mark.parametrize("backend,expected", [("codex", CodexAgent), ("amp", AmpCodingAgent), ("agy", AgyAgent)])
 async def test_runtime_inference_uses_shared_agent_with_call_local_configuration(
     tmp_path, monkeypatch, backend, expected, isolated_worker_environment,
 ):
