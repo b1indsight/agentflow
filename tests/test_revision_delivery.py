@@ -595,10 +595,12 @@ async def test_fallback_only_when_execution_is_known_not_to_have_started(
         assert result.mode == "fallback"
 
 
-@pytest.mark.parametrize("problem", [
-    "unpublished", "tracked", "untracked", "cache-file", "cache-directory", "cache-parent",
-    "cache-symlink", "jj-metadata", "branch",
-])
+@pytest.mark.parametrize("revision_backend,problem", [
+    (backend, problem)
+    for backend in (VcsKind.GIT, VcsKind.JJ)
+    for problem in ("unpublished", "tracked", "untracked", "cache-file", "cache-directory",
+                    "cache-parent", "cache-symlink", "branch")
+] + [(VcsKind.JJ, "jj-metadata")], indirect=["revision_backend"])
 async def test_revision_preflight_rejects_before_model_execution(
     revision_workspace, revision_collaborator, revision_backend, problem,
 ):
@@ -644,8 +646,6 @@ async def test_revision_preflight_rejects_before_model_execution(
             subprocess.check_output, ["git", "rev-parse", "HEAD"], cwd=revision_collaborator, text=True,
         )).strip()
     elif problem == "jj-metadata":
-        if revision_backend is not VcsKind.JJ:
-            pytest.skip("requires jj metadata to retain")
         preserved = repo / ".jj/retained"
         preserved.write_text("jj metadata must survive")
         (revision_collaborator / ".jj").write_text("upstream tracked contents")

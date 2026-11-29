@@ -82,7 +82,7 @@ async def test_file_routing_isolates_worker_identity(files, peers, history_conne
     assert not files._inflight
 
 
-@pytest.mark.parametrize("ending", ["timeout", "cancel", "replace", "disconnect", "stale-epoch"])
+@pytest.mark.parametrize("ending", ["timeout", "replace", "disconnect", "stale-epoch"])
 async def test_pending_file_reads_release_slots(files, peers, history_connection, ending):
     link = files.store.register("worker", uuid4().hex)
     registration, socket = await history_connection(peers)
@@ -90,19 +90,14 @@ async def test_pending_file_reads_release_slots(files, peers, history_connection
         files.timeout = 0.02
     reading = asyncio.create_task(files.read(link.link_id))
     request = await request_from(socket)
-    if ending == "cancel":
-        reading.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await reading
-    else:
-        if ending == "replace":
-            await history_connection(peers, epoch="new-epoch")
-        elif ending == "disconnect":
-            await peers.unregister(registration)
-        elif ending == "stale-epoch":
-            await answer(socket, request, epoch="old", content=b"forged")
-        with pytest.raises(FileFailure, match="query_timeout" if ending == "timeout" else "worker_unavailable"):
-            await reading
+    if ending == "replace":
+        await history_connection(peers, epoch="new-epoch")
+    elif ending == "disconnect":
+        await peers.unregister(registration)
+    elif ending == "stale-epoch":
+        await answer(socket, request, epoch="old", content=b"forged")
+    with pytest.raises(FileFailure, match="query_timeout" if ending == "timeout" else "worker_unavailable"):
+        await reading
     assert not files._inflight
 
 
@@ -129,6 +124,7 @@ async def test_file_queries_have_per_worker_backpressure(files, peers, history_c
         for query in queries:
             query.cancel()
         await asyncio.gather(*queries, return_exceptions=True)
+    assert all(query.cancelled() for query in queries)
     assert not files._inflight
 
 

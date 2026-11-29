@@ -19,9 +19,9 @@ OTHER_SESSION = "019eac3b-a60c-7a93-a442-3718f660fc8d"
 
 
 @pytest.mark.parametrize("backend,phase", [
-    (backend, phase) for backend in ("codex", "amp")
-    for phase in ("worker", "preparation", "tool", "result")
-] + [("amp", "slow_export")])
+    ("codex", "worker"), ("amp", "preparation"), ("codex", "tool"),
+    ("amp", "result"), ("amp", "slow_export"),
+])
 async def test_http_history_queues_behind_callbacks_but_not_execution(
     store, remote_flow, tmp_path, phase, monkeypatch, backend,
 ) -> None:

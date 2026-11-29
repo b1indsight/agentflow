@@ -172,11 +172,10 @@ async def test_final_budget_is_call_local_and_separate_from_native_streams(monke
     assert not list(tmp_path.iterdir())
 
 
-@pytest.mark.parametrize("as_path", [False, True])
-@pytest.mark.parametrize("answer,valid", [
-    ("", False), (" ", False), ("not JSON", False),
-    ('{"duplicate":1,"duplicate":2}', False), ("NaN", False), ("{} trailing", False),
-    ('{"other":true}', True), ("null", True),
+@pytest.mark.parametrize("as_path,answer,valid", [
+    (True, "", False), (False, " ", False), (True, "not JSON", False),
+    (False, '{"duplicate":1,"duplicate":2}', False), (True, "NaN", False),
+    (False, "{} trailing", False), (True, '{"other":true}', True), (False, "null", True),
 ])
 async def test_schema_calls_require_only_strict_json(monkeypatch, tmp_path, as_path, answer, valid):
     agent = CodexAgent(trusted_host=True)

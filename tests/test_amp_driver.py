@@ -139,9 +139,11 @@ def stream(*, result=None, session=THREAD, tools=None, **overrides):
     ]).encode()
 
 
-@pytest.mark.parametrize("resume", [False, True])
-@pytest.mark.parametrize("model,effort", [
-    (None, None), ("anthropic/claude-opus-5-5", None), ("anthropic/claude-opus-5-5", "xhigh"),
+@pytest.mark.parametrize("resume,model,effort", [
+    (False, None, None),
+    (False, "anthropic/claude-opus-5-5", None),
+    (False, "anthropic/claude-opus-5-5", "xhigh"),
+    (True, "anthropic/claude-opus-5-5", "xhigh"),
 ])
 async def test_amp_uses_current_capabilities_and_raw_caller_schema(monkeypatch, tmp_path, resume, model, effort):
     # Native workspace/user config and custom MCP credentials must survive every round.

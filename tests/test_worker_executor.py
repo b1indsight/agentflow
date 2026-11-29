@@ -1,4 +1,5 @@
 import asyncio
+import json
 import shutil
 import subprocess
 from datetime import UTC, datetime, timedelta
@@ -401,6 +402,9 @@ async def test_initial_bootstrap_push_mcp_and_final_verification_share_current_c
     class Agent(RecordingAgent):
         async def start(self, task, cwd, *, output_schema=None, context=None, model=None,
                         effort=None, max_output_bytes=None):
+            schema = json.loads(output_schema.read_text())
+            assert set(schema["required"]) == {"summary", "vcs_backend_used"}
+            assert schema["additionalProperties"] is False
             assert context.github.token.get_secret_value() == "push-token"
             _git("checkout", "-b", "flow/issue-8", cwd=cwd)
             (cwd / "README.md").write_text("implemented\n")
