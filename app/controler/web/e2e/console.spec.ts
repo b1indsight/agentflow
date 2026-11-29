@@ -6229,7 +6229,17 @@ for (const width of [1440, 390]) {
       await expect(button).toHaveCSS("border-top-width", "0px");
       await expect(button.locator("svg")).toHaveCount(1);
     }
-    await project.selectOption({ label: created.repo });
+    // Escape from the project picker must return focus inside the creation dialog.
+    await project.press("Space");
+    const target = project.getByRole("option", { name: created.repo });
+    await expect(target).toBeVisible();
+    await page.screenshot({
+      path: `../../../.amp/in/artifacts/flow-project-picker-${width}.png`,
+    });
+    await page.keyboard.press("Escape");
+    await expect(project).toBeFocused();
+    await project.click();
+    await target.click();
     const content = dialog.getByLabel("任务内容", { exact: true });
     // Browser paste normally normalizes CRLF; the submitted string must retain the clipboard bytes.
     await content.evaluate((input, text) => {

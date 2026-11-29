@@ -1,6 +1,7 @@
 import type { ComponentProps, PropsWithChildren } from "react";
 import { Save } from "lucide-react";
 import { Button } from "./components/ui/button";
+import { Select } from "./components/ui/select";
 
 type FieldProps = {
   id: string;
@@ -43,7 +44,7 @@ export function SettingSelect({
   );
   return (
     <SettingField id={select.id} label={label}>
-      <select {...select} value={value}>
+      <Select {...select} value={value}>
         {children}
         {missing.map((id) => (
           <option key={id} value={id}>
@@ -56,7 +57,7 @@ export function SettingSelect({
             {option.displayName}
           </option>
         ))}
-      </select>
+      </Select>
     </SettingField>
   );
 }

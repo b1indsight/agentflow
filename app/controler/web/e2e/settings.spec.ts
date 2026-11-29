@@ -245,7 +245,14 @@ for (const width of [1440, 390]) {
     await expect(choice).toBeEnabled();
     await expect(submit).toBeDisabled();
     await page.screenshot({ path: `${artifactRoot}/skill-empty-${width}.png` });
-    await choice.selectOption("owner/skills");
+    // Open the picker itself so a regression to an unstyled system popup is visible.
+    await choice.click();
+    const repository = choice.getByRole("option", { name: "owner/skills" });
+    await expect(repository).toBeVisible();
+    await page.screenshot({
+      path: `${artifactRoot}/skill-picker-${width}.png`,
+    });
+    await repository.click();
     await submit.click();
     await expect(page.getByText("Skill 仓库设置已保存。")).toBeVisible();
     // A saved repository may no longer appear in the installation inventory.
