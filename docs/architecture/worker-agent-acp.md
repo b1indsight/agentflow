@@ -13,6 +13,24 @@
 
 **证据边界。** ACP 注册表在 2026-11-28 对上述四个版本的 v1 `initialize` 均探测成功，四者都声明支持加载、列举和恢复会话。该环境里 Amp 和 Claude 的 `session/new` 成功，Codex 和 Antigravity 返回 `auth_required`。这些结果验证了共用握手的可行性。本次没有用四家账号端到端执行同一个 Flow，带凭据调用工具、旧会话修订和交付成功率仍待验证。[逐后端探测结果](https://github.com/agentclientprotocol/registry/blob/cb1ae677f995987a76f1116129096576e19d39d7/.protocol-matrix/snapshots/2026-11-28.json)
 
+## `agy acp --agent <自定义 agent>` 怎么用？
+
+`agy acp` 启动一个供 ACP 客户端通过 stdin/stdout 调用的服务。`--agent` 选择这个服务为会话使用的主 agent。尖括号是占位符，实际传入 Antigravity 已发现的 agent 名称，例如 `agy acp --agent repo-reviewer`。模型在会话的 Model 选项里另选，每轮任务正文由客户端通过 `session/prompt` 发送。[Google ACP 命令与会话选项](https://antigravity.google/docs/ide/extensions/acp/)
+
+例如，要定义一个专门检查补丁的主 agent，在项目的 `.agents/agents/repo-reviewer/agent.md` 写入以下内容。文件头声明名称和可用工具，正文描述这个角色每次审查都应遵循的指令。[项目级 agent 的发现规则](https://antigravity.google/docs/cli/commands/agents) · [定义字段](https://antigravity.google/docs/subagents?tab=cli)
+
+```markdown
+---
+name: repo-reviewer
+description: Review changed code for correctness.
+mainAgent: true
+tools: [view_file, grep_search]
+---
+Review the supplied patch for behavior changes. Cite the affected file and line for each finding.
+```
+
+在该项目的交互式 CLI 中用 `/agents` 确认能看到 `repo-reviewer`。让 ACP 客户端以该项目为工作目录启动 `agy`，参数列表填 `["acp", "--agent", "repo-reviewer"]`，再从客户端发送要审查的补丁。**AgentFlow 使用默认 Antigravity agent 时可以省略 `--agent`**，任务指令照常通过 prompt 发送。若需传入 Flow 的 HTTP MCP，启动参数用 `["acp", "--process-per-session"]`。自制 ACP 客户端与通过 `--agent` 选择自定义角色是两个独立选择，下节的配额对照涉及后者。[ACP 客户端配置和参数](https://antigravity.google/docs/ide/extensions/acp/) · [主 agent 与子 agent](https://antigravity.google/docs/subagents?tab=cli)
+
 ## Antigravity 使用 ACP 会多耗 token 或触发风控吗？
 
 截至 2026-11-29，Google 项目维护者说明，在允许的个人交互用法中，同一订阅、同一模型、默认 agent 通过官方 `agy acp` 与交互式 CLI 使用相同配额池和 token 权重。一次任务实际消耗多少仍取决于模型处理的内容。新会话首轮要处理系统提示、工具定义和工作区上下文，缓存输入的配额权重较低。因此，反复新建会话可能比在已有会话里继续更快耗尽配额。[ACP 计量答复](https://github.com/google-antigravity/antigravity-cli/issues/1493#issuecomment-6814901159) · [缓存和配额权重说明](https://github.com/google-antigravity/antigravity-cli/issues/1411#issuecomment-6681347816)
