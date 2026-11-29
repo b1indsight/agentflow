@@ -294,7 +294,12 @@ class WorkerRuntime:
                 page = await asyncio.to_thread(source.read_history, query)
         except TimeoutError:
             raise ConversationFailure("query_timeout") from None
-        return await link_history(page, self.register_file, backend=backend, deadline=deadline)
+        async def register(path: Path | str, owner: str) -> str:
+            if isinstance(path, Path) and not path.is_absolute():
+                return await self.register_file(path, owner, session_id=query.session_id)
+            return await self.register_file(path, owner)
+
+        return await link_history(page, register, backend=backend, deadline=deadline)
 
     def inference_capability(self) -> InferenceCapability | None:
         """Describe the authorized backend; actual execution checks native prerequisites."""
@@ -365,7 +370,9 @@ class WorkerRuntime:
         assert response.page is not None
         return response.page
 
-    async def register_file(self, source: Path | str, backend: str | None = None) -> str:
+    async def register_file(
+        self, source: Path | str, backend: str | None = None, *, session_id: str | None = None,
+    ) -> str:
         """Return an owner-only URL for local bytes or a private Amp attachment (at most 512 KiB).
 
         Call on this runtime's loop, outside Session callbacks, after registration.
@@ -381,7 +388,10 @@ class WorkerRuntime:
             registration.session.check_request()
             async with asyncio.timeout(10):
                 agent = self._agents[backend or self.settings.coding_agent]
-                file_id = await asyncio.to_thread(agent.register_file, source, self.files)
+                if session_id is None:
+                    file_id = await asyncio.to_thread(agent.register_file, source, self.files)
+                else:
+                    file_id = await asyncio.to_thread(agent.register_file, source, self.files, session_id=session_id)
                 call = FileRegister(**call_header(), method="server.file_register", file_id=file_id)
                 response, _ = await request_reply(
                     registration, call, FileRegistered,

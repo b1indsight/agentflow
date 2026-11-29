@@ -14,10 +14,10 @@ from mdit_py_plugins.footnote import footnote_plugin
 from app.contracts.conversation import HistoryPage
 from app.contracts.files import FileFailure
 from app.worker.execution.amp_agent import AmpAttachment
-from app.worker.execution.codex import MAX_PAGE
 from app.worker.execution.prompts import revision_markdown_parts
 
 MAX_LOCAL_FILES = 16
+MAX_LINKED_PAGE_BYTES = 256 * 1024
 
 
 def _local_path(destination: str) -> Path | None:
@@ -30,11 +30,14 @@ def _local_path(destination: str) -> Path | None:
         if (not url.scheme and url.netloc) or url.query:
             return None
         path = unquote(url.path, errors="strict")
-        if not path.startswith("/") or any(ord(char) < 32 for char in path):
+        if not path or any(ord(char) < 32 for char in path):
             return None
-        return Path(path)
+        local = Path(path)
+        if not url.scheme or local.is_absolute():
+            return local
     except ValueError:
-        return None
+        pass
+    return None
 
 
 def _destinations(text: str) -> dict[tuple[int, int], Path | AmpAttachment]:
@@ -47,7 +50,9 @@ def _destinations(text: str) -> dict[tuple[int, int], Path | AmpAttachment]:
     md = MarkdownIt("commonmark", {"store_labels": True, "inline_definitions": True})
     md.use(footnote_plugin, inline=False, move_to_end=False)
     validate = md.validateLink
-    md.validateLink = lambda url: _local_path(url) is not None or validate(url)  # type: ignore[method-assign]
+    md.validateLink = lambda url: validate(url) or (  # type: ignore[method-assign]
+        url.lower().startswith("file:") and _local_path(url) is not None
+    )
     spans: dict[tuple[int, int], Path | AmpAttachment] = {}
     definitions: dict[str, tuple[int, int, Path | AmpAttachment]] = {}
     used: set[str] = set()
@@ -186,17 +191,21 @@ async def link_history(
         else:
             destinations.append(_destinations(text) if item.kind == "message" and item.role == "assistant" else {})
     paths = dict.fromkeys(path for spans in destinations for path in spans.values())
-    paths = dict(list(paths.items())[:MAX_LOCAL_FILES])
+    # Relative candidates must not exhaust the existing budget for explicit files.
+    selected = sorted(paths, key=lambda path: isinstance(path, Path) and not path.is_absolute())[:MAX_LOCAL_FILES]
     links: dict[Path | AmpAttachment, str] = {}
     slots = asyncio.Semaphore(4)
 
     async def register_one(path: Path | AmpAttachment) -> None:
         async with slots:
             try:
+                source: Path | str
+                if isinstance(path, AmpAttachment):
+                    # Copied Amp URLs retain their native owner.
+                    source, owner = path.url, "amp"
+                else:
+                    source, owner = path, backend
                 # Basename is display-only; fragments never reach the opaque attachment endpoint.
-                source = path if isinstance(path, Path) else path.url
-                # Copied Amp URLs keep their native owner even inside another backend's history.
-                owner = backend if isinstance(path, Path) else "amp"
                 links[path] = f"{await register(source, owner)}#name={quote(path.name, safe='')}"
             except FileFailure:
                 pass  # Optional attachments must not discard readable conversation text.
@@ -204,7 +213,7 @@ async def link_history(
     try:
         async with asyncio.timeout_at(deadline):
             async with asyncio.TaskGroup() as group:
-                for path in paths:
+                for path in selected:
                     group.create_task(register_one(path))
     except TimeoutError:
         pass  # Children have settled; retain already registered destinations.
@@ -221,7 +230,7 @@ async def link_history(
             before = len(item.model_dump_json().encode())
             item.content.text = text
             after = len(item.model_dump_json().encode())
-            if size + after - before > MAX_PAGE or len(page.model_dump_json().encode()) > 512 * 1024:
+            if size + after - before > MAX_LINKED_PAGE_BYTES or len(page.model_dump_json().encode()) > 512 * 1024:
                 item.content.text = previous
             else:
                 size += after - before

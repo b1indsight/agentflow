@@ -189,9 +189,9 @@ class CodingAgent(Protocol):
 
     def read_history(self, query: HistoryQuery) -> HistoryPage: ...
 
-    def register_file(self, source: Path | str, files: FileLinks) -> str:
-        """Register a local path; backends may additionally accept their native URI strings."""
-        if not isinstance(source, Path):
+    def register_file(self, source: Path | str, files: FileLinks, *, session_id: str | None = None) -> str:
+        """Register a local path. Only the backend can interpret its session-relative paths."""
+        if not isinstance(source, Path) or (session_id is not None and not source.is_absolute()):
             raise FileFailure("file_unreadable")
         try:
             identity, _ = _read(source.resolve(strict=True))
