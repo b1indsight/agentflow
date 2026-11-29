@@ -120,7 +120,7 @@ def adopt_created_pull_request(
             current.version += 1
             deliveries_tx.update_delivery(current)
         else:
-            close_delivery(
+            flow = close_delivery(
                 flow,
                 current,
                 deliveries=deliveries_tx,
@@ -128,6 +128,8 @@ def adopt_created_pull_request(
                 stops=stops_tx,
                 assignments=assignments.using(tx),
             )
+    if archived or not cancelled:
+        emit_hook(plugins, "on_flow_state", flow=flow)
     if archived:
         # Match ControlService.notify_merge: plugins observe the committed business
         # conclusion, including PR creation recovered after a lost response.
@@ -162,11 +164,11 @@ def close_delivery(
     flows: FlowStore,
     stops: StopStore,
     assignments: AssignmentStore,
-) -> None:
+) -> Flow:
     """An unmerged close ends the current attempt; a later reopen grants no new work."""
     if (delivery.attempt_id != flow.current_attempt_id or flow.state is FlowState.ARCHIVED
             or delivery.state is DeliveryState.MERGED):
-        return
+        return flow
     pause_delivery(delivery, deliveries=deliveries, assignments=assignments)
     if flow.archive_reason is None:
         flow.archive_reason = ArchiveReason.ABANDONED
@@ -174,7 +176,7 @@ def close_delivery(
         flows.transition(flow, FlowEvent.FINALIZATION_REQUESTED)
     stops.request(flow.id)
     assignments.retire_queued_work(flow.id)
-    flows.try_archive(flow.id)
+    return flows.try_archive(flow.id) or flow
 
 
 async def prove_reopen(

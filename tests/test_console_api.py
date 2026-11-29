@@ -1,6 +1,10 @@
 """Owner authentication, whitelist reads and installed static routing contracts."""
 
+import asyncio
+import json
+import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import aclosing
 from datetime import timedelta
 from threading import Barrier, get_ident
 from types import SimpleNamespace
@@ -13,19 +17,22 @@ from starlette.testclient import TestClient
 
 from app.contracts.console import ArchiveRequest, ResumeRequest
 from app.controler.api import create_app
+from app.controler.console.events import REPLAY_LIMIT, FlowEventStream
 from app.controler.console.sync import ConsoleSynchronizer
 from app.controler.workflow.service import ControlService
 from app.domain.flow_policy import FlowEvent
+from app.domain.inference_models import InferenceMessage, InferenceTask
 from app.domain.models import (
     ArchiveReason,
     DeliveryState,
+    Flow,
     FlowState,
     JobKind,
     JobState,
     ReviewItemKind,
 )
 from app.domain.review_models import BatchState, FeedbackUpdate
-from app.github import PullRequest
+from app.github import Batch, PullRequest
 from app.github import repositories as repo_api
 from app.github.console import Observation
 from app.persistence.activity import ActivityStore
@@ -52,6 +59,7 @@ def console_runtime(store):
         access=issuer.auth,
         issuer=issuer,
         metrics=Metrics(),
+        service=ControlService(database=store._db),
         startup=lambda: None,
         shutdown=issuer.auth.close,
         console=ConsoleSynchronizer(SimpleNamespace(), SimpleNamespace(), database=store._db),
@@ -291,6 +299,111 @@ def test_creation_targets_include_new_repositories_and_continue_empty_inventory_
     assert store.flows.list_flows() == []
 
 
+@pytest.fixture
+async def streaming_console(server_runtime, monkeypatch):
+    runtime = server_runtime()
+    monkeypatch.setattr(type(runtime.github), "fetch_installations", AsyncMock(return_value=Batch()))
+    runtime.startup()
+    return runtime
+
+
+async def test_flow_stream_replays_committed_job_ends_after_last_event_id(streaming_console, store):
+    # A failed result and a subsequent bulk cancellation replay their own state,
+    # even though a fresh read at replay time would show only the archive.
+    flow, first = running(store)
+    expires = int(time.time()) + 60
+
+    def stream(cursor=None):
+        return aclosing(streaming_console.flow_events.frames(expires, cursor))
+
+    async with asyncio.timeout(5), stream() as board:
+        baseline, ready, _ = (await anext(board)).splitlines()[:3]
+        assert ready == "event: ready"
+        start = baseline.removeprefix("id: ")
+        await streaming_console.coordinator.fail(first, "worker failed")
+        frame = await anext(board)
+        identity, name, data = frame.splitlines()[:3]
+        last_id = identity.removeprefix("id: ")
+        assert name == "event: flow.job.finished.v2"
+        event = json.loads(data.removeprefix("data: "))
+        payload = event["payload"]
+        assert event["flow_id"] == flow.id and payload["status"]["lifecycle"] == "blocked"
+        assert (payload["job_id"], payload["kind"], payload["state"]) == (first.id, "initial", "failed")
+
+    assert await streaming_console.results.apply(first.id) is JobState.FAILED
+    enqueue_job(store, flow.id, JobKind.INITIAL)
+    enqueue_job(store, flow.id, JobKind.REVISION)
+    # Cancelling queued inference can itself archive this attempt during cleanup.
+    store.inference.enqueue_inference(InferenceTask(messages=[InferenceMessage(role="user", content="name")]),
+                                      flow_id=flow.id)
+    await asyncio.to_thread(streaming_console.service.cancel, flow)
+    async with asyncio.timeout(5), stream(start) as all_events, stream(last_id) as resumed:
+        replay = (await anext(all_events)).splitlines()
+        assert replay[:2] == [identity, name]
+        assert json.loads(replay[2].removeprefix("data: "))["payload"] == event["payload"]
+        final = (await anext(all_events)).splitlines()[0].removeprefix("id: ")
+        assert start < last_id < final
+        stamp, seq, server = final.split("-", 2)
+        assert int(stamp) > 0 and int(seq) == 2 and server == start.split("-", 2)[2]
+        identity, name, data = (await anext(resumed)).splitlines()[:3]
+        assert identity == f"id: {final}" and name == "event: flow.status.v1"
+        event = json.loads(data.removeprefix("data: "))
+        assert event["payload"]["status"]["lifecycle"] == store.flows.get_flow(flow.id).state == "archived"
+    async with stream(last_id.replace(server, str(uuid4()))) as reset:
+        assert await anext(reset) == f"id: {final}\nevent: ready\ndata: {{}}\n\n"
+
+
+async def test_flow_stream_replay_window_without_database():
+    flow = Flow(id=7, repo="owner/repo", issue_number=1, state=FlowState.RUNNING, current_attempt_id=9)
+    server = FlowEventStream()
+    expires = int(time.time()) + 60
+
+    def identity(frame):
+        return frame.splitlines()[0].removeprefix("id: ")
+
+    async with asyncio.timeout(5):
+        live = server.frames(expires)
+        baseline = identity(await anext(live))
+        server.on_flow_state(flow)
+        first = identity(await anext(live))
+        for _ in range(REPLAY_LIMIT):
+            server.on_flow_state(flow)
+        replay = [await anext(live) for _ in range(REPLAY_LIMIT)]
+        head = identity(replay[-1])
+        # The first cursor can still resume; a tab one event further behind needs a snapshot.
+        resumed = server.frames(expires, first)
+        assert [await anext(resumed) for _ in range(REPLAY_LIMIT)] == replay
+        assert await anext(server.frames(expires, baseline)) == f"id: {head}\nevent: ready\ndata: {{}}\n\n"
+        ready = await anext(FlowEventStream().frames(expires, head))
+        assert "event: ready" in ready and identity(ready) != baseline
+
+
+async def test_flow_stream_heartbeats_and_only_notifies_for_serve_jobs(streaming_console, store, monkeypatch):
+    from app.controler.console import events
+
+    assert events.KEEP_ALIVE_SECONDS == 15
+    monkeypatch.setattr(events, "KEEP_ALIVE_SECONDS", 0.1)
+    async with asyncio.timeout(15), aclosing(streaming_console.flow_events.frames(int(time.time()) + 60)) as stream:
+        assert "event: ready" in await anext(stream)
+        assert await anext(stream) == ": keep-alive\n\n"
+        flow = store.flows.create_flow("owner/repo", 7, 42)
+        # An independent CLI service and a direct write through serve's own DB
+        # cannot publish. A failed business command must stay silent too.
+        ControlService(database=store.database).cancel(flow)
+        other = store.flows.create_flow("owner/repo", 8, 42)
+        enqueue_job(store, other.id, JobKind.INITIAL)
+        streaming_console.assignments.retire_queued_work(other.id)
+        with pytest.raises(ValueError, match="conclusion"):
+            streaming_console.service.finish(other, reason=ArchiveReason.SUCCEEDED, summary="",
+                                             expected_attempt_id=other.required_attempt_id)
+        streaming_console.service.cancel(other)
+        while (frame := await anext(stream)).startswith(":"):
+            pass
+        assert "event: flow.status.v1" in frame
+        assert json.loads(frame.split("data: ")[1])["flow_id"] == other.id
+        assert await anext(stream) == ": keep-alive\n\n"
+
+
 def test_console_and_every_public_read_require_owner_before_io(console_runtime, store):
     flow = store.flows.create_flow("owner/repo", 7, 42)
     ActivityStore(store._db).append(
@@ -312,6 +425,7 @@ def test_console_and_every_public_read_require_owner_before_io(console_runtime, 
             "/console/assets/missing.js",
             "/api/repos",
             "/api/flows",
+            "/api/flow-events",
             f"/api/flows/{flow.id}",
             f"/api/flows/{flow.id}/jobs",
             f"/api/flows/{flow.id}/activity",

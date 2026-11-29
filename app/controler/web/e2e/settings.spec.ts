@@ -137,6 +137,8 @@ async function server(page: Page, initial = defaults) {
     });
     if (url.pathname === "/api/repos")
       return route.fulfill({ json: pageOf([flow.repo]) });
+    if (url.pathname === "/api/flow-events")
+      return route.fulfill({ status: 204 });
     if (url.pathname === "/api/flows")
       return route.fulfill({
         json: {

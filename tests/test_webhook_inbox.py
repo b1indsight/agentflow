@@ -437,11 +437,16 @@ def test_all_business_routes_rollback_with_receipt(store, monkeypatch, event, ac
     # Receipt-local construction must keep the supplied plugin and run its hook only
     # after commit; failed completion must not leak an external merge notification.
     observed = []
+    statuses = []
 
     class MergeObserver:
         @hookimpl
         def on_merged(self, flow):
             observed.append((flow.id, inbox.list()[0].state))
+
+        @hookimpl
+        def on_flow_state(self, flow):
+            statuses.append((flow.state, inbox.list()[0].state))
 
     plugins = get_plugin_manager()
     plugins.register(MergeObserver())
@@ -465,12 +470,14 @@ def test_all_business_routes_rollback_with_receipt(store, monkeypatch, event, ac
     assert store.deliveries.get_delivery(flow.id).state == DeliveryState.OPEN
     assert not store.reviews.pending(flow.id)
     assert observed == []
+    assert statuses == []
     with store.connection() as conn:
         conn.execute("UPDATE events SET next_at=%s WHERE state='pending'", (store.now(),))
     worker.sweep()
     assert inbox.list()[0].state == "done"
     assert store.webhooks.event_seen("route")
     assert observed == ([(flow.id, "done")] if event == "pull_request" else [])
+    assert statuses == ([(FlowState.ARCHIVED, "done")] if event in {"issues", "pull_request"} else [])
 
 
 @pytest.mark.asyncio

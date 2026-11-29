@@ -387,8 +387,8 @@ class FlowStore(Repository):
                     raise ValueError("Flow release lost its locked workspace generation")
         return result.rowcount == 1
 
-    def try_archive(self, flow_id: int) -> bool:
-        """Finish a requested Attempt or settle its already-archived resources.
+    def try_archive(self, flow_id: int) -> Flow | None:
+        """Return the archived Flow (including prior archival), or None while still open.
 
         Business archival is independent of the original Worker's cleanup.
         Its stop/result callbacks still release that binding through the controller's
@@ -397,13 +397,14 @@ class FlowStore(Repository):
         with self._db.transaction() as tx:
             flow = tx.lock_workflow(flow_id)
             if flow is not None and flow.state is FlowState.ARCHIVED:
-                return FlowStore(tx).release_flow_execution(flow_id)
+                FlowStore(tx).release_flow_execution(flow_id)
+                return flow
             if (
                 flow is None
                 or flow.state is not FlowState.FINALIZING
                 or flow.archive_reason is None
             ):
-                return False
+                return None
             delivery = DeliveryStore(tx).get_delivery(flow_id)
             # A server-side PR creation may already have succeeded without a receipt.
             # Settle that business outcome before freezing its PR identity in the ledger.
@@ -414,18 +415,18 @@ class FlowStore(Repository):
                         " WHERE j.attempt_id=%s AND e.payload->>'kind'='pull_request' AND "
                         f"{UNCONFIRMED_EFFECT_SQL} LIMIT 1", (flow.current_attempt_id,),
                     ).fetchone():
-                        return False
+                        return None
             if delivery is not None and delivery.state is DeliveryState.MERGED:
                 if flow.archive_reason is not ArchiveReason.SUCCEEDED:
-                    return False
+                    return None
             elif flow.archive_reason is ArchiveReason.SUCCEEDED and (
                 not (flow.archive_summary or "").strip()
                 or (delivery is not None and delivery.pr_number is not None)
             ):
-                return False
+                return None
             flows = FlowStore(tx)
             flows.archive_attempt(flow, delivery)
-            return True
+            return flow
 
     def archive_attempt(self, flow: Flow, delivery: FlowDelivery | None) -> None:
         """Commit an already-proved business conclusion under the caller's workflow lock.

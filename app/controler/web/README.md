@@ -86,6 +86,22 @@ API 错误显式显示，已有内容不会被示例数据替换；Worker 离线
 点击条目保留当前详情页签，手机点击后关闭任务导航；刷新当前视图同时更新 Inbox。
 Inbox 可折叠，原有阶段分组保留；它只提供导航，不自动重试、归档或修改 GitHub。
 
+看板与侧栏共用同源 SSE 连接 `GET /api/flow-events`。首次连接收到 `ready` 后读取各阶段首页。之后，`serve` 在业务操作提交成功后广播已知结果，推送和补发都不读写数据库，不按标签页查询卡片。每 15 秒发送一条 `: keep-alive` 注释，不改变事件 ID。
+
+业务事件用 `event:` 区分类型和版本。例如，Flow #43 的 Job 失败，Flow 进入受阻状态：
+
+```text
+id: 1795856400123-0000000000000000042-eeab7756-8472-413c-bf9e-7d0b74c4c5e2
+event: flow.job.finished.v2
+data: {"flow_id":43,"payload":{"job_id":71,"kind":"initial","state":"failed","status":{"lifecycle":"blocked","current_attempt_id":12,"updated_at":"2026-11-28T09:00:00Z","archive_reason":null}}}
+```
+
+`payload.status` 是操作完成时的 Flow 状态。只有 Job 结果、没有 Flow 快照时，`status` 为 `null`，侧栏不会把 Job 失败误判为 Flow 受阻。批量清理（例如结束 Flow、关闭或合并 PR、重试）只发 `flow.status.v1`，其 `payload` 只有 `status`，不枚举清理过的 Job。
+
+展示事件不写数据库。`serve` 按收到通知的顺序生成 `id`：毫秒时间戳、递增序号、本次进程的 `server_id`。`EventSource` 重连时自动带上 `Last-Event-ID`；内存最多补发该游标之后的 256 条事件。没有有效游标、落后超过窗口或 `serve` 重启时，服务端发送带新游标的 `ready`，前端重新取各阶段首页。
+
+浏览器只移动已加载（或正在加载）的卡片，并按当前筛选调整可确定的计数；不为单条事件请求列表。未加载的卡片、无法从本地判断的总数，以及独立 CLI 或其他进程的变更，在下次正常读取时校准。手动刷新可读取完整现状。
+
 「显示字体」分别设置正文和代码字体，点「保存字体」后在当前浏览器生效。清空其中一项并保存即可恢复该项默认值：正文沿用原系统字体栈，代码优先使用内置的 [GitHub Monaspace Neon v1.400](https://github.com/githubnext/monaspace/tree/v1.400/fonts/Web%20Fonts/Variable%20Web%20Fonts/Monaspace%20Neon)，其次为 `Microsoft Sans Serif` 和原等宽字体栈。控制台从同源加载官方 WOFF2，无需安装或访问第三方字体服务。[OFL 1.1 许可证](public/fonts/monaspace-v1.400/LICENSE.txt)与字体随包分发。
 
 在「设置 → Skill 仓库」从当前授权项目中选择一个仓库，点击「保存仓库」即可生效，无需重启。选择「不指定」可取消。此选择独立于模型设置，不会下载或安装 skill。

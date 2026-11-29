@@ -203,7 +203,7 @@ class Reconciler:
                         return  # Merge evidence belongs to A; B owns the active scheduling row.
                 elif fresh.state is not FlowState.ARCHIVED:
                     if remote.state == "closed":
-                        close_delivery(
+                        fresh = close_delivery(
                             fresh,
                             current,
                             deliveries=deliveries_tx,
@@ -238,6 +238,8 @@ class Reconciler:
                 reconcile_store_tx.succeeded(flow.id, delay, diagnostic, hint_version=check.hint_version)
             if merged:
                 self.service.notify_merge(fresh)
+            elif fresh.state != flow.state or current.version != delivery.version:
+                self.service.notify_flow_state(fresh)
         except GitHubError as error:
             delay = retry_delay(check.failures + 1, self.database.now(), error)
             if error.kind not in {GitHubErrorKind.TRANSIENT, GitHubErrorKind.RATE_LIMITED}:
