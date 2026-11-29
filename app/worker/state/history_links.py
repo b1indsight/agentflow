@@ -20,7 +20,7 @@ from app.worker.execution.prompts import revision_markdown_parts
 MAX_LOCAL_FILES = 16
 
 
-def _local_path(destination: str) -> Path | None:
+def _local_path(destination: str, *, allow_relative: bool = False) -> Path | None:
     if len(destination) > 1024:
         return None
     try:
@@ -30,14 +30,17 @@ def _local_path(destination: str) -> Path | None:
         if (not url.scheme and url.netloc) or url.query:
             return None
         path = unquote(url.path, errors="strict")
-        if not path.startswith("/") or any(ord(char) < 32 for char in path):
+        if not path or any(ord(char) < 32 for char in path):
             return None
-        return Path(path)
+        local = Path(path)
+        if local.is_absolute() or (allow_relative and not url.scheme):
+            return local
     except ValueError:
-        return None
+        pass
+    return None
 
 
-def _destinations(text: str) -> dict[tuple[int, int], Path | AmpAttachment]:
+def _destinations(text: str, *, allow_relative: bool) -> dict[tuple[int, int], Path | AmpAttachment]:
     """Use CommonMark rules to collect source spans, including used reference definitions.
 
     markdown-it strips list/quote prefixes from inline tokens. Map those unchanged
@@ -60,7 +63,7 @@ def _destinations(text: str) -> dict[tuple[int, int], Path | AmpAttachment]:
         result = md.helpers.parseLinkDestination(source, start, end)
         if not result.ok:
             return None
-        path: Path | AmpAttachment | None = _local_path(result.str)
+        path: Path | AmpAttachment | None = _local_path(result.str, allow_relative=allow_relative)
         if path is None:
             try:
                 path = AmpAttachment(url=result.str)
@@ -169,6 +172,16 @@ def _destinations(text: str) -> dict[tuple[int, int], Path | AmpAttachment]:
             for (start, end), path in sorted(spans.items())}
 
 
+def _resolve_relative(cwd: Path, path: Path) -> Path | None:
+    """Use the recorded session directory, without following links out of it."""
+    try:
+        root = cwd.resolve(strict=True)
+        target = (root / path).resolve(strict=True)
+        return target if target.is_relative_to(root) else None
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
 async def link_history(
     page: HistoryPage, register: Callable[[Path | str, str], Awaitable[str]], *,
     backend: str, deadline: float,
@@ -176,15 +189,19 @@ async def link_history(
     """Best-effort registration within the history request's remaining time and size budgets."""
     # Amp's page contains shared cache objects, and its cursor hashes their native text.
     page = page.model_copy(deep=True)
+    cwd = page._native_cwd
     destinations = []
     for item in page.items:
         text = item.content.text
         if item.kind == "message" and item.role == "user":
             destinations.append({(positions[start], positions[end - 1] + 1): path
                                  for part, positions in revision_markdown_parts(text)
-                                 for (start, end), path in _destinations(part).items()})
+                                 for (start, end), path in _destinations(
+                                     part, allow_relative=cwd is not None,
+                                 ).items()})
         else:
-            destinations.append(_destinations(text) if item.kind == "message" and item.role == "assistant" else {})
+            destinations.append(_destinations(text, allow_relative=cwd is not None)
+                                if item.kind == "message" and item.role == "assistant" else {})
     paths = dict.fromkeys(path for spans in destinations for path in spans.values())
     paths = dict(list(paths.items())[:MAX_LOCAL_FILES])
     links: dict[Path | AmpAttachment, str] = {}
@@ -193,10 +210,17 @@ async def link_history(
     async def register_one(path: Path | AmpAttachment) -> None:
         async with slots:
             try:
+                source: Path | str | None
+                if isinstance(path, AmpAttachment):
+                    # Copied Amp URLs retain their native owner.
+                    source, owner = path.url, "amp"
+                else:
+                    source, owner = path, backend
+                    if not path.is_absolute():
+                        source = await asyncio.to_thread(_resolve_relative, cwd, path) if cwd is not None else None
+                if source is None:
+                    return
                 # Basename is display-only; fragments never reach the opaque attachment endpoint.
-                source = path if isinstance(path, Path) else path.url
-                # Copied Amp URLs keep their native owner even inside another backend's history.
-                owner = backend if isinstance(path, Path) else "amp"
                 links[path] = f"{await register(source, owner)}#name={quote(path.name, safe='')}"
             except FileFailure:
                 pass  # Optional attachments must not discard readable conversation text.

@@ -2,6 +2,7 @@
 
 import base64
 import json
+from pathlib import Path
 from typing import Annotated, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
@@ -87,6 +88,8 @@ class HistoryPage(ConversationModel):
     status: Literal["available", "not_found", "unsupported"] = "available"
     next_cursor: str | None = Field(default=None, max_length=1024)
     has_more: bool = False
+    # Backend context for local link resolution, never serialized on the wire.
+    _native_cwd: Path | None = PrivateAttr(default=None)
 
 
 class ConversationItem(HistoryItem):

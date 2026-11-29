@@ -71,6 +71,37 @@ async def test_only_message_markdown_destinations_are_registered(worker, tmp_pat
     assert json.loads(source.read_text().split("\n")[1])["payload"]["content"][0]["text"] == text
 
 
+async def test_codex_relative_file_links_use_session_workspace_on_each_page(worker, tmp_path, monkeypatch):
+    cwd = tmp_path / "checkout"
+    cwd.mkdir()
+    target = cwd / "local notes.md"
+    target.write_text("inside")
+    outside = tmp_path / "outside.md"
+    outside.write_text("outside")
+    (cwd / "escape.md").symlink_to(outside)
+    text = (
+        "[explicit](./local%20notes.md) [plain](local%20notes.md)\n\n"
+        "[ref][local]\n\n[local]: ./local%20notes.md\n\n"
+        "[outside](../outside.md) [symlink](./escape.md) [missing](./missing.md) "
+        "[external](https://example.test/local%20notes.md) [anchor](#here)"
+    )
+    source = rollout(tmp_path / "codex", [message("assistant", text)] * 2, cwd=cwd)
+    original = source.read_bytes()
+    register = AsyncMock(return_value=LINK)
+    monkeypatch.setattr(worker, "register_file", register)
+
+    query = HistoryQuery(session_id=SESSION, limit=1)
+    first = await worker.read_history(query)
+    second = await worker.read_history(HistoryQuery(session_id=SESSION, cursor=first.next_cursor, limit=1))
+    named = LINK + "#name=local%20notes.md"
+    expected = text.replace("./local%20notes.md", named).replace("](local%20notes.md)", f"]({named})")
+    assert first.items[0].content.text == second.items[0].content.text == expected
+    assert first.has_more and not second.has_more
+    assert register.await_args_list == [((target, "codex"), {}), ((target, "codex"), {})]
+    assert str(cwd) not in first.model_dump_json()
+    assert source.read_bytes() == original
+
+
 async def test_amp_repeat_and_next_page_keep_native_cursor_and_cache(worker, monkeypatch):
     # Browsing old Amp sessions must work on a Codex worker with no current assignment.
     assert worker.executions == {}
@@ -203,13 +234,17 @@ async def test_file_count_and_duplicate_targets_are_bounded(worker, tmp_path, mo
     assert "[16](/tmp/file-16)" in page.items[0].content.text
 
 
-async def test_uploaded_history_and_refresh_use_real_registered_files(store, remote_flow, tmp_path, monkeypatch):
+@pytest.mark.parametrize("relative", [False, True])
+async def test_uploaded_history_and_refresh_use_real_registered_files(
+    store, remote_flow, tmp_path, monkeypatch, relative,
+):
     # First archive a missing file, then make it available. An EOF-only refresh
     # would never revisit those messages or repair their file links.
     flow, runtime, _github, worker, agent = remote_flow
     path = tmp_path / "报告.md"
-    text = f"[报告](<{path.as_uri()}>)"
-    rollout(tmp_path / "codex", [message("assistant", text)] * 53)
+    destination = f"./{quote(path.name)}" if relative else path.as_uri()
+    text = f"[报告](<{destination}>)"
+    rollout(tmp_path / "codex", [message("assistant", text)] * 53, cwd=tmp_path)
     finish = agent.finish
 
     async def finish_session(context):

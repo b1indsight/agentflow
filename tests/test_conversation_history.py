@@ -37,10 +37,13 @@ def codex_agent(root: Path, monkeypatch: pytest.MonkeyPatch) -> CodingAgent:
     return CodexAgent()
 
 
-def rollout(root: Path, records: list[dict]) -> Path:
+def rollout(root: Path, records: list[dict], *, cwd: Path | None = None) -> Path:
     path = root / "sessions" / "2026" / f"rollout-test-{SESSION}.jsonl"
     path.parent.mkdir(parents=True, exist_ok=True)
-    records = [{"type": "session_meta", "payload": {"id": SESSION}}, *records]
+    metadata = {"id": SESSION}
+    if cwd is not None:
+        metadata["cwd"] = str(cwd)
+    records = [{"type": "session_meta", "payload": metadata}, *records]
     path.write_text("".join(json.dumps(row) + "\n" for row in records))
     return path
 

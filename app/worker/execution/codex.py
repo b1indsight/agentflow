@@ -371,11 +371,13 @@ class CodexHistory:
                 raise ConversationFailure("cursor_invalid")
             return HistoryPage(session_id=query.session_id, status="not_found")
         with self._open(path) as file:
-            identity = self._seek_history(file, query)
-            return self._read_page(file, query, identity)
+            identity, cwd = self._seek_history(file, query)
+            page = self._read_page(file, query, identity)
+            page._native_cwd = cwd
+            return page
 
     @staticmethod
-    def _seek_history(file: BinaryIO, query: HistoryQuery) -> str:
+    def _seek_history(file: BinaryIO, query: HistoryQuery) -> tuple[str, Path | None]:
         """Validate the source and cursor, seek to the first record, and return its identity."""
         offset, previous_identity = query.position
         file_stat = os.fstat(file.fileno())
@@ -386,18 +388,21 @@ class CodexHistory:
         if len(meta_line) > MAX_LINE or not meta_line.endswith(b"\n"):
             raise ConversationFailure("history_unreadable")
         meta = json.loads(meta_line)
-        if meta.get("type") != "session_meta" or meta.get("payload", {}).get("id") != query.session_id:
+        payload = meta.get("payload", {})
+        if meta.get("type") != "session_meta" or payload.get("id") != query.session_id:
             raise ConversationFailure("history_unreadable")
+        raw_cwd = payload.get("cwd")
+        cwd = Path(raw_cwd) if isinstance(raw_cwd, str) and Path(raw_cwd).is_absolute() else None
         identity = f"{file_stat.st_dev}:{file_stat.st_ino}:{hashlib.sha256(meta_line).hexdigest()}"
         if previous_identity is None:
-            return identity
+            return identity, cwd
         # Query validation cannot detect file replacement or a cursor inside a record.
         if identity != previous_identity or offset < len(meta_line):
             raise ConversationFailure("cursor_invalid")
         file.seek(offset - 1)
         if file.read(1) != b"\n":
             raise ConversationFailure("cursor_invalid")
-        return identity
+        return identity, cwd
 
     def _read_page(self, file: BinaryIO, query: HistoryQuery, identity: str) -> HistoryPage:
         """Scan complete records, retaining the offset of any unconsumed record."""
