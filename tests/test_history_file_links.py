@@ -8,7 +8,7 @@ from urllib.parse import quote
 import pytest
 from pydantic import SecretStr
 
-from app.contracts.conversation import HistoryQuery
+from app.contracts.conversation import HistoryPage, HistoryQuery
 from app.contracts.files import FileFailure
 from app.persistence.activity import ActivityStore
 from app.persistence.console import ConsoleStore
@@ -98,6 +98,7 @@ async def test_codex_relative_file_links_use_session_workspace_on_each_page(work
     assert first.items[0].content.text == second.items[0].content.text == expected
     assert first.has_more and not second.has_more
     assert register.await_args_list == [((target, "codex"), {}), ((target, "codex"), {})]
+    assert type(first) is HistoryPage  # Only the public page leaves the worker.
     assert str(cwd) not in first.model_dump_json()
     assert source.read_bytes() == original
 

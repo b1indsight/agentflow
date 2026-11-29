@@ -14,7 +14,7 @@ from mdit_py_plugins.footnote import footnote_plugin
 from app.contracts.conversation import HistoryPage
 from app.contracts.files import FileFailure
 from app.worker.execution.amp_agent import AmpAttachment
-from app.worker.execution.codex import MAX_PAGE
+from app.worker.execution.codex import MAX_PAGE, CodexHistoryPage
 from app.worker.execution.prompts import revision_markdown_parts
 
 MAX_LOCAL_FILES = 16
@@ -188,8 +188,8 @@ async def link_history(
 ) -> HistoryPage:
     """Best-effort registration within the history request's remaining time and size budgets."""
     # Amp's page contains shared cache objects, and its cursor hashes their native text.
+    cwd = page.cwd if isinstance(page, CodexHistoryPage) else None
     page = page.model_copy(deep=True)
-    cwd = page._native_cwd
     destinations = []
     for item in page.items:
         text = item.content.text

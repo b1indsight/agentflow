@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import BinaryIO
 
 from loguru import logger
+from pydantic import PrivateAttr
 
 from app.contracts.catalog import CatalogModel
 from app.contracts.conversation import (
@@ -315,6 +316,16 @@ class CodexAgent(CodingAgent):
             )
 
 
+class CodexHistoryPage(HistoryPage):
+    """Worker-local page with the native directory used to resolve file links."""
+
+    _cwd: Path | None = PrivateAttr(default=None)
+
+    @property
+    def cwd(self) -> Path | None:
+        return self._cwd
+
+
 class CodexHistory:
     """Read only explicit session IDs under the same CODEX_HOME used by Codex exec.
 
@@ -372,9 +383,7 @@ class CodexHistory:
             return HistoryPage(session_id=query.session_id, status="not_found")
         with self._open(path) as file:
             identity, cwd = self._seek_history(file, query)
-            page = self._read_page(file, query, identity)
-            page._native_cwd = cwd
-            return page
+            return self._read_page(file, query, identity, cwd)
 
     @staticmethod
     def _seek_history(file: BinaryIO, query: HistoryQuery) -> tuple[str, Path | None]:
@@ -404,9 +413,10 @@ class CodexHistory:
             raise ConversationFailure("cursor_invalid")
         return identity, cwd
 
-    def _read_page(self, file: BinaryIO, query: HistoryQuery, identity: str) -> HistoryPage:
+    def _read_page(self, file: BinaryIO, query: HistoryQuery, identity: str, cwd: Path | None) -> HistoryPage:
         """Scan complete records, retaining the offset of any unconsumed record."""
-        page = HistoryPage(session_id=query.session_id)
+        page = CodexHistoryPage(session_id=query.session_id)
+        page._cwd = cwd
         offset = file.tell()
         scanned = size = 0
         while True:
