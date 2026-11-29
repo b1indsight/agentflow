@@ -33,9 +33,9 @@ class PageCursor(Cursor):
     ceiling: int
 
     @classmethod
-    def for_scope(cls, token: str, scope: str) -> "PageCursor":
+    def for_scope(cls, token: str, scope: str, *other_scopes: str) -> "PageCursor":
         result = cls.decode(token)
-        if result.scope != scope or not 0 <= result.after <= result.ceiling:
+        if result.scope not in (scope, *other_scopes) or not 0 <= result.after <= result.ceiling:
             raise ConsoleFailure("cursor_invalid")
         return result
 
@@ -230,7 +230,8 @@ class ConsoleStore(Repository):
             ).fetchone()
             assert ceiling is not None
             position = (
-                PageCursor.for_scope(cursor, scope)
+                # A column can continue the mixed first page at the same ID watermark.
+                PageCursor.for_scope(cursor, scope, _scope("flows", q, None, *repo_values))
                 if cursor
                 else PageCursor(scope=scope, after=ceiling["n"], ceiling=ceiling["n"])
             )

@@ -142,7 +142,7 @@ async function server(page: Page, initial = defaults) {
     if (url.pathname === "/api/flows")
       return route.fulfill({
         json: {
-          ...pageOf(url.searchParams.get("phase") === "running" ? [flow] : []),
+          ...pageOf([flow]),
           counts: { queued: 0, running: 1, review: 0, blocked: 0, archived: 0 },
         },
       });
@@ -1074,7 +1074,7 @@ test("returning from settings preserves loaded board pages and column reading po
   await page.route("**/api/flows?**", (route) => {
     reads++;
     const params = new URL(route.request().url()).searchParams;
-    const running = params.get("phase") === "running";
+    const running = !params.has("phase") || params.get("phase") === "running";
     const start = Number(params.get("cursor") ?? 0);
     return route.fulfill({
       json: {
