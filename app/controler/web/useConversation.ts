@@ -20,7 +20,8 @@ type Page = {
   records: ActivityIdentity[];
   upper: ActivityIdentity;
 };
-type Read = "next" | "refresh" | "revisit" | "body";
+type Read = "next" | "tail" | "refresh" | "revisit" | "body";
+export type ActivityRefresh = { toolbar: number; inputs: number };
 
 /** Pages retain their own version until revisited; only full items are evictable. */
 export interface ConversationState {
@@ -296,11 +297,13 @@ export async function readConversationProvenance(
  */
 export function useConversation(
   flowId: number,
-  refresh: number | null,
-  lastRefresh: React.RefObject<number>,
+  refresh: ActivityRefresh | null,
+  lastRefresh: React.RefObject<ActivityRefresh>,
 ) {
   const [state, setState] = useState(() => cache.get(flowId) ?? empty());
   const historyOnly = refresh === null;
+  const toolbar = refresh?.toolbar,
+    inputs = refresh?.inputs;
   const current = useRef(state),
     controller = useRef<AbortController | null>(null),
     wanted = useRef(new Set<string>()),
@@ -338,8 +341,8 @@ export function useConversation(
             cursor,
             snapshot:
               range || historyOnly ? (before.snapshot ?? undefined) : undefined,
-            ...(mode === "refresh" && {
-              refresh: true,
+            ...(mode === "refresh" && { refresh: true }),
+            ...((mode === "refresh" || mode === "tail") && {
               since: before.snapshot ?? undefined,
             }),
           },
@@ -363,10 +366,10 @@ export function useConversation(
     [flowId, historyOnly],
   );
   const load = useCallback(
-    (refresh = false) => {
+    (mode: "next" | "tail" | "refresh" = "next") => {
       const s = current.current;
-      if (s.busy || (!refresh && !s.has_more)) return false;
-      void read(refresh ? "refresh" : "next");
+      if (s.busy || (mode === "next" && !s.has_more)) return false;
+      void read(mode);
       return true;
     },
     [read],
@@ -432,16 +435,23 @@ export function useConversation(
     // The detail owns this watermark: a send on another tab must refresh even a cached snapshot.
     // Don't consume it when a tab switch or StrictMode aborts the in-flight read.
     let mounted = true;
-    if (refresh !== null && lastRefresh.current !== refresh) {
-      void read("refresh").then(() => {
-        if (mounted) lastRefresh.current = refresh;
+    if (
+      toolbar !== undefined &&
+      inputs !== undefined &&
+      (lastRefresh.current.toolbar !== toolbar ||
+        lastRefresh.current.inputs !== inputs)
+    ) {
+      void read(
+        lastRefresh.current.toolbar !== toolbar ? "refresh" : "tail",
+      ).then(() => {
+        if (mounted) lastRefresh.current = { toolbar, inputs };
       });
     } else if (current.current.snapshot === null) void read("next");
     return () => {
       mounted = false;
       controller.current?.abort();
     };
-  }, [read, refresh, lastRefresh]);
+  }, [read, toolbar, inputs, lastRefresh]);
   return {
     state,
     load,

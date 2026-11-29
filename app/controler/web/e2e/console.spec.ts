@@ -627,6 +627,13 @@ for (const width of [1440, 390]) {
     });
     if (width === 390)
       await page.getByRole("tab", { name: "执行记录", exact: true }).click();
+    const afterSend = page.waitForRequest((req) => {
+      const url = new URL(req.url());
+      return (
+        url.pathname === "/api/flows/42/activity" &&
+        url.searchParams.has("since")
+      );
+    });
     finish();
     await expect(send).toHaveAccessibleName("消息已记录");
     await expect(composer.getByRole("img")).toHaveCount(0);
@@ -637,6 +644,9 @@ for (const width of [1440, 390]) {
     await expect(
       page.locator(`[data-entry="agent_task:${requests[1].request_id}"]`),
     ).toContainText("保留原有行为");
+    expect(new URL((await afterSend).url()).searchParams.has("refresh")).toBe(
+      false,
+    );
     await composer.screenshot({
       path: `../../../.amp/in/artifacts/active-flow-input-${width}-success.png`,
     });
@@ -3490,7 +3500,11 @@ test("empty conversations stay cached until explicit refresh or page reload", as
   await page.route("**/api/flows/42/activity?**", (route) => {
     reads++;
     const url = new URL(route.request().url());
-    if (url.searchParams.get("refresh") === "true") snapshot = 2;
+    if (
+      url.searchParams.get("since") === "0" &&
+      !url.searchParams.has("refresh")
+    )
+      snapshot = 2;
     return route.fulfill({
       json: {
         items: snapshot ? [activity] : [],
@@ -3583,8 +3597,7 @@ test("an oversized refreshed conversation stays readable without retaining its o
   const largeMetadata = "x".repeat(8 * 1024 * 1024);
   await page.route("**/api/flows/42/activity?**", (route) => {
     reads++;
-    if (new URL(route.request().url()).searchParams.get("refresh") === "true")
-      snapshot = 3;
+    if (new URL(route.request().url()).searchParams.has("since")) snapshot = 3;
     return route.fulfill({
       json: activityAfter(
         route.request().url(),

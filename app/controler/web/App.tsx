@@ -60,6 +60,7 @@ import { SettingsPage } from "./SettingsPage";
 import { WorkspaceDiff } from "./WorkspaceDiff";
 import { Button } from "./components/ui/button";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "./components/ui/tabs";
+import { type ActivityRefresh, useConversation } from "./useConversation";
 import type {
   FlowDetail,
   FlowStatus,
@@ -67,7 +68,6 @@ import type {
   JobSummary,
   Phase,
 } from "./types";
-import { useConversation } from "./useConversation";
 import { SavedDetails, WindowList } from "./windowing";
 import { focusableControls } from "./focus";
 
@@ -515,7 +515,10 @@ function DetailPanel({
     "archive" | "resume" | "retry" | "agent-task" | null
   >(null);
   const [acceptedInputs, setAcceptedInputs] = useState(0);
-  const lastActivityRefresh = useRef(refresh);
+  const lastActivityRefresh = useRef({
+    toolbar: refresh,
+    inputs: acceptedInputs,
+  });
   const writing = useRef(false);
   const [writeError, setWriteError] = useState("");
   const [writeNotice, setWriteNotice] = useState("");
@@ -1192,7 +1195,7 @@ function DetailPanel({
                             refresh={
                               flow.history_only
                                 ? null
-                                : refresh + acceptedInputs
+                                : { toolbar: refresh, inputs: acceptedInputs }
                             }
                             lastRefresh={lastActivityRefresh}
                           />
@@ -1354,8 +1357,8 @@ function Conversation({
 }: {
   id: number;
   root: React.RefObject<HTMLElement | null>;
-  refresh: number | null;
-  lastRefresh: React.RefObject<number>;
+  refresh: ActivityRefresh | null;
+  lastRefresh: React.RefObject<ActivityRefresh>;
 }) {
   const historyOnly = refresh === null;
   const { state, load, onRange, onLookBack, readProvenance, retry } =
@@ -1578,7 +1581,7 @@ function Conversation({
         <ConversationSources
           sources={state.sources}
           busy={state.busy}
-          refresh={() => load(true)}
+          refresh={() => load("refresh")}
         />
       )}
       {Object.values(state.changes).some(Boolean) && (
@@ -1703,7 +1706,7 @@ function Conversation({
         <button
           className="refresh-boundary conversation-divider"
           disabled={state.busy}
-          onClick={() => void load(true)}
+          onClick={() => void load("tail")}
         >
           <RefreshCw aria-hidden="true" />
           {state.busy ? "正在检查更新…" : "已到当前本地快照末尾 · 点击刷新"}
