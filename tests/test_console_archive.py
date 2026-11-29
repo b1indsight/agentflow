@@ -140,6 +140,14 @@ def test_filter_counts_precede_column_pagination_and_payloads_are_private(store)
     assert not {f.id for f in first.items} & {f.id for f in second.items}
     with pytest.raises(ConsoleFailure, match="cursor"):
         console.flows(q="repo:other/repo", phase="queued", cursor=first.next_cursor)
+    # The sidebar can show only archived rows initially. Continue the omitted
+    # queued group at the same watermark, then keep its own phase-bound cursor.
+    newest = console.flows(q="repo:octo/repo", limit=1)
+    assert [item.phase for item in newest.items] == ["archived"]
+    queued = console.flows(q="repo:octo/repo", phase="queued", limit=2, cursor=newest.next_cursor)
+    assert queued == first
+    with pytest.raises(ConsoleFailure, match="cursor"):
+        console.flows(q="repo:octo/repo", phase="archived", cursor=queued.next_cursor)
     assert console.repos(limit=1).has_more
     assert "installation_id" not in first.model_dump_json()
 

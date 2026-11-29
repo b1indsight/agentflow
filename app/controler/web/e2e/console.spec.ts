@@ -68,11 +68,7 @@ async function mockFlows(page: Page, current: () => FlowDetail[]) {
     const items = current();
     return route.fulfill({
       json: {
-        items: items.filter(
-          (item) =>
-            item.phase ===
-            new URL(route.request().url()).searchParams.get("phase"),
-        ),
+        items,
         counts: Object.fromEntries(
           ["queued", "running", "review", "blocked", "archived"].map(
             (phase) => [
@@ -223,7 +219,7 @@ test.beforeEach(async ({ page }) => {
     if (url.pathname === "/api/flows")
       return route.fulfill({
         json: {
-          ...pageOf(url.searchParams.get("phase") === "running" ? [flow] : []),
+          ...pageOf([flow]),
           counts: { queued: 0, running: 1, review: 0, blocked: 0, archived: 0 },
         },
       });
@@ -330,11 +326,10 @@ test("switching flows keeps navigation stable while only the detail panel loads 
   ];
   const listReads: string[] = [];
   await page.route("**/api/flows?**", (route) => {
-    const phase = new URL(route.request().url()).searchParams.get("phase")!;
-    listReads.push(phase);
+    listReads.push(route.request().url());
     return route.fulfill({
       json: {
-        items: phase === "running" ? flows : [],
+        items: flows,
         counts: {
           queued: 0,
           running: flows.length,
@@ -1215,18 +1210,21 @@ test("shared virtual lists preserve distant focus, omitted gaps and keyboard ord
     const url = new URL(route.request().url());
     const phase = url.searchParams.get("phase");
     const start = Number(url.searchParams.get("cursor") ?? 0);
-    const total = phase === "queued" || phase === "running" ? 70 : 0;
+    const rows = (phase: string, size: number) =>
+      Array.from({ length: size }, (_, i) => ({
+        ...flow,
+        id: (phase === "running" ? 42 : 200) + start + i,
+        lifecycle: phase,
+        phase,
+        title: `${phase} Flow ${start + i}`,
+      }));
     return route.fulfill({
       json: {
-        items: Array.from({ length: Math.min(50, total - start) }, (_, i) => ({
-          ...flow,
-          id: (phase === "running" ? 42 : 200) + start + i,
-          lifecycle: phase,
-          phase,
-          title: `${phase} Flow ${start + i}`,
-        })),
-        next_cursor: start + 50 < total ? String(start + 50) : null,
-        has_more: start + 50 < total,
+        items: phase
+          ? rows(phase, 70 - start)
+          : [...rows("queued", 25), ...rows("running", 25)],
+        next_cursor: phase ? null : "25",
+        has_more: !phase,
         counts: { queued: 70, running: 70, review: 0, blocked: 0, archived: 0 },
       },
     });
@@ -1549,10 +1547,13 @@ for (const query of ["", "is:active"]) {
     const selected = { ...flow, reason: "", next_condition: "", sources: [] };
     const sibling: FlowDetail = { ...selected, id: 43, title: "另一项任务" };
     await mockFlows(page, () => [selected, sibling]);
-    let listReads = 0;
+    const listReads: Record<string, string>[] = [];
     page.on("request", (request) => {
-      if (new URL(request.url()).pathname === "/api/flows") listReads++;
+      const url = new URL(request.url());
+      if (url.pathname === "/api/flows")
+        listReads.push(Object.fromEntries(url.searchParams));
     });
+    const expectedReads = [{ ...(query ? { q: query } : {}), limit: "50" }];
     const ready = "id: 0\nevent: ready\ndata: {}\n\n";
     const status = (lifecycle: string, micros: string) => ({
       lifecycle,
@@ -1588,7 +1589,7 @@ for (const query of ["", "is:active"]) {
       });
     });
     await page.goto(`/?q=${query}#flow/42/overview`);
-    // The running page still contains the old sibling, and the blocked page is empty.
+    // The shared snapshot still places the sibling in running when the event arrives.
     await expect(
       page.locator(".phase-running.rail-group .flow-tab"),
     ).toHaveText([selected.title!]);
@@ -1596,13 +1597,13 @@ for (const query of ["", "is:active"]) {
       page.locator(".phase-blocked.rail-group .flow-tab"),
     ).toHaveText(sibling.title!);
     await expect(page.locator(".rail-inbox .count")).toHaveText("1");
-    expect(listReads).toBe(5);
+    expect(listReads).toEqual(expectedReads);
     reconnect();
     await expect(page.locator(".rail-inbox .count")).toHaveText("0");
     await expect(
       page.locator(".phase-archived.rail-group .flow-tab"),
     ).toHaveText(query ? [] : [sibling.title!]);
-    expect(listReads).toBe(5);
+    expect(listReads).toEqual(expectedReads);
   });
 }
 
@@ -2651,19 +2652,29 @@ test("reads a complete patch once and windows parsed rows without losing line nu
 test("surfaces API failures without replacing existing UI", async ({
   page,
 }) => {
-  await page.route("**/api/flows?**", (route) =>
-    route.fulfill({ status: 503, json: { detail: "服务暂不可用" } }),
-  );
+  const listReads: string[] = [];
+  await page.route("**/api/flows?**", (route) => {
+    listReads.push(new URL(route.request().url()).search);
+    if (listReads.length === 1)
+      return route.fulfill({ status: 503, json: { detail: "服务暂不可用" } });
+    return route.fallback();
+  });
   await page.goto("/");
-  await expect(
-    page
-      .getByRole("button", { name: "读取失败：服务暂不可用（重试）" })
-      .first(),
-  ).toBeVisible();
+  const retry = page
+    .getByRole("button", { name: "读取失败：服务暂不可用（重试）" })
+    .first();
+  await expect(retry).toBeVisible();
   await page.screenshot({
     path: "../../../.amp/in/artifacts/console-error.png",
     fullPage: true,
   });
+  // Retrying from one column must restore the shared first page for every group.
+  await retry.click();
+  await expect(page.locator(".column.phase-running .card")).toHaveText(
+    /真实 DTO Flow/,
+  );
+  await expect(retry).toHaveCount(0);
+  expect(listReads).toEqual(["?limit=50", "?limit=50"]);
 });
 
 for (const width of [1440, 390]) {
@@ -5842,7 +5853,7 @@ test("detail Inbox combines manual work with pagination, navigation, filtering a
       action: "awaiting_review",
     },
     { ...blockedFlow, title: "等待修复与重试" },
-    { ...blockedFlow, id: 43, title: "等待归档处理" },
+    { ...blockedFlow, id: 40, title: "等待归档处理" },
     {
       ...blockedFlow,
       id: 44,
@@ -5851,6 +5862,7 @@ test("detail Inbox combines manual work with pagination, navigation, filtering a
       lifecycle: "running",
     },
     { ...archivedFlow, id: 45, title: "已归档任务" },
+    ...Array.from({ length: 45 }, (_, i) => ({ ...archivedFlow, id: 47 + i })),
     {
       ...blockedFlow,
       id: 46,
@@ -5873,14 +5885,17 @@ test("detail Inbox combines manual work with pagination, navigation, filtering a
       archived: 0,
     };
     for (const item of visible) counts[item.phase]++;
-    const group = visible.filter((item) => item.phase === params.get("phase"));
-    const offset = params.has("cursor") ? 1 : 0;
+    const phase = params.get("phase");
+    const after = Number(params.get("cursor") ?? Infinity);
+    const group = visible
+      .filter((item) => (!phase || item.phase === phase) && item.id < after)
+      .sort((a, b) => b.id - a.id);
     return route.fulfill({
       json: {
-        items: group.slice(offset, offset + 1),
+        items: group.slice(0, 50),
         counts,
-        next_cursor: group.length > offset + 1 ? "next" : null,
-        has_more: group.length > offset + 1,
+        next_cursor: group.length > 50 ? String(group[49].id) : null,
+        has_more: group.length > 50,
       },
     });
   });
@@ -5948,7 +5963,7 @@ test("detail Inbox combines manual work with pagination, navigation, filtering a
     ),
   ).toBe(true);
   await inbox.getByRole("button", { name: /等待归档处理/ }).click();
-  await expect(page).toHaveURL(/#flow\/43\/conversation$/);
+  await expect(page).toHaveURL(/#flow\/40\/conversation$/);
   await expect(page.getByRole("dialog")).toHaveCount(0);
   await page.getByRole("button", { name: "切换任务" }).click();
   await page.keyboard.press("Escape");
@@ -5985,22 +6000,34 @@ test("detail Inbox preserves partial results and distinguishes failed reads from
   const loaded = new Promise<void>((resolve) => {
     release = resolve;
   });
+  const counts = { queued: 0, running: 49, review: 1, blocked: 1, archived: 0 };
   await page.route("**/api/flows?**", async (route) => {
-    const phase = new URL(route.request().url()).searchParams.get("phase");
-    if (phase === "blocked") {
-      if (fail)
-        return route.fulfill({ status: 503, json: { detail: "暂时不可用" } });
-      await loaded;
-    }
+    const params = new URL(route.request().url()).searchParams;
+    // An older blocked Flow is outside the initial page of 50.
+    if (!params.has("phase"))
+      return route.fulfill({
+        json: {
+          items: [
+            { ...flow, id: 92, phase: "review", title: "等待人工审核" },
+            ...Array.from({ length: 49 }, (_, i) => ({ ...flow, id: 91 - i })),
+          ],
+          counts,
+          next_cursor: "older",
+          has_more: true,
+        },
+      });
+    expect(Object.fromEntries(params)).toEqual({
+      phase: "blocked",
+      cursor: "older",
+      limit: "50",
+    });
+    if (fail)
+      return route.fulfill({ status: 503, json: { detail: "暂时不可用" } });
+    await loaded;
     return route.fulfill({
       json: {
-        items:
-          phase === "blocked"
-            ? [blockedFlow]
-            : phase === "review"
-              ? [{ ...flow, id: 41, phase: "review", title: "等待人工审核" }]
-              : [],
-        counts: { queued: 0, running: 0, review: 1, blocked: 1, archived: 0 },
+        items: [blockedFlow],
+        counts,
         next_cursor: null,
         has_more: false,
       },
@@ -6008,6 +6035,7 @@ test("detail Inbox preserves partial results and distinguishes failed reads from
   });
   await page.goto("/#flow/42/overview");
   const inbox = page.locator(".rail-inbox");
+  await inbox.getByRole("button", { name: "更多受阻任务" }).click();
   await expect(inbox.getByRole("alert")).toContainText(
     "受阻读取失败：暂时不可用",
   );

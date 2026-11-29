@@ -102,24 +102,19 @@ function applyStatus(row: FlowSummary, status?: FlowStatus): FlowSummary {
 type Column = {
   items: (FlowSummary & { status?: FlowStatus })[];
   next: string | null;
-  more: boolean;
   busy: boolean;
   error: string;
 };
-const column = (): Column => ({
-  items: [],
-  next: null,
-  more: true,
-  busy: false,
-  error: "",
-});
-const blank = (): Record<Phase, Column> => ({
-  queued: column(),
-  running: column(),
-  review: column(),
-  blocked: column(),
-  archived: column(),
-});
+function blank(error = ""): Record<Phase, Column> {
+  const column = (): Column => ({ items: [], next: null, busy: !error, error });
+  return {
+    queued: column(),
+    running: column(),
+    review: column(),
+    blocked: column(),
+    archived: column(),
+  };
+}
 const sidebarGroups: {
   key: string;
   label: string;
@@ -179,7 +174,7 @@ function Board({
 }: {
   columns: ReturnType<typeof blank>;
   counts: Record<Phase, number>;
-  load: (p: Phase) => void;
+  load: (p?: Phase) => void;
   go: (id: number) => void;
   mobile: Phase;
   onMobile: (phase: Phase) => void;
@@ -229,7 +224,11 @@ function Board({
                 data-phase={phase}
                 onScroll={(e) => {
                   const x = e.currentTarget;
-                  if (x.scrollTop + x.clientHeight >= x.scrollHeight - 120)
+                  if (
+                    c.next &&
+                    !c.error &&
+                    x.scrollTop + x.clientHeight >= x.scrollHeight - 120
+                  )
                     load(phase);
                 }}
               >
@@ -271,14 +270,26 @@ function Board({
                   }}
                 </WindowList>
                 {c.error && (
-                  <button className="btn" onClick={() => load(phase)}>
+                  <button
+                    className="btn"
+                    onClick={() => load(c.next ? phase : undefined)}
+                  >
                     <RefreshCw aria-hidden="true" />
                     <span>读取失败：{c.error}（重试）</span>
                   </button>
                 )}
                 {c.busy && <p>正在加载…</p>}
-                {!c.busy && c.more && <div className="load-sentinel" />}
-                {!c.items.length && !c.busy && (
+                {!c.busy && !c.error && c.next && (
+                  <button
+                    className="btn"
+                    aria-label={`更多${label}任务`}
+                    title={`更多${label}任务`}
+                    onClick={() => load(phase)}
+                  >
+                    <ArrowDown aria-hidden="true" />
+                  </button>
+                )}
+                {!c.items.length && !c.busy && !c.next && !c.error && (
                   <div className="empty-col">暂无任务</div>
                 )}
               </div>
@@ -306,7 +317,7 @@ function Detail({
   tab: Tab;
   columns: Record<Phase, Column>;
   counts: Record<Phase, number>;
-  load: (p: Phase) => void;
+  load: (p?: Phase) => void;
   refresh: number;
   onChanged: (flow: FlowDetail) => void;
   onBack: () => void;
@@ -423,7 +434,7 @@ function Detail({
                   !group.length &&
                   members.every(
                     ([p]) =>
-                      !columns[p].busy && !columns[p].error && !columns[p].more,
+                      !columns[p].busy && !columns[p].error && !columns[p].next,
                   ) && (
                     <p className="inbox-note">当前筛选下暂无待人工处理的任务</p>
                   )}
@@ -444,13 +455,13 @@ function Detail({
                           {phaseLabel}读取失败：{c.error}
                         </p>
                       )}
-                      {(c.more || c.error) && (
+                      {(c.next || c.error) && (
                         <button
                           className="btn"
                           aria-label={label}
                           title={label}
                           disabled={c.busy}
-                          onClick={() => load(p)}
+                          onClick={() => load(c.next ? p : undefined)}
                         >
                           {c.error ? (
                             <RefreshCw aria-hidden="true" />
@@ -1800,9 +1811,10 @@ export default function App() {
     }
     return { columns, counts };
   }, [pages, pageCounts, updates, query]);
+  const loadedIds = useRef(new Set<number>());
   const boardRequests = useRef(
     new Map<
-      Phase,
+      Phase | undefined,
       { controller: AbortController; changed: Map<number, FlowStatus> }
     >(),
   );
@@ -1834,74 +1846,78 @@ export default function App() {
       .catch((e) => !c.signal.aborted && setRepoError(e.message));
     return () => c.abort();
   }, [boardStarted]);
-  const load = (phase: Phase, reset = false) => {
-    const prior = columns[phase];
-    if ((prior.busy || !prior.more) && !reset) return;
-    boardRequests.current.get(phase)?.controller.abort();
+  const load = (phase?: Phase) => {
+    const requests = boardRequests.current;
+    const cursor = phase && pages[phase].next;
+    if (phase) {
+      if (!cursor || requests.has(phase) || requests.has(undefined)) return;
+      setColumns((x) => ({
+        ...x,
+        [phase]: { ...x[phase], busy: true, error: "" },
+      }));
+    } else {
+      requests.forEach(({ controller }) => controller.abort());
+      requests.clear();
+      setColumns(blank());
+    }
     const c = new AbortController();
     const changed = new Map<number, FlowStatus>();
-    boardRequests.current.set(phase, { controller: c, changed });
-    setColumns((x) => ({
-      ...x,
-      [phase]: {
-        ...(reset
-          ? { items: [], next: null, more: true, error: "" }
-          : x[phase]),
-        busy: true,
-        error: "",
-      },
-    }));
+    requests.set(phase, { controller: c, changed });
     void getFlows(
-      {
-        q: query,
-        phase,
-        cursor: reset ? undefined : (prior.next ?? undefined),
-        limit: 50,
-      },
+      { q: query, phase, cursor: cursor ?? undefined, limit: 50 },
       c.signal,
     )
       .then((page) => {
         if (c.signal.aborted) return;
-        const first = reset || prior.next === null;
-        if (first) setCounts((x) => ({ ...x, [phase]: page.counts[phase] }));
         // An event may arrive before the page containing its card.
-        let items = page.items.map((item) => ({
+        const items = page.items.map((item) => ({
           ...item,
           status: changed.get(item.id),
         }));
-        if (!first) {
-          // A move inferred from a detail read can reappear below the old cursor.
-          // Keep its original membership as the baseline for the count adjustment.
-          const known = new Set(
-            phases.flatMap(([p]) => pages[p].items.map((f) => f.id)),
-          );
-          items = items.filter((item) => {
-            if (!known.has(item.id)) return true;
+        if (!phase) {
+          const groups = blank();
+          for (const item of items) groups[item.phase].items.push(item);
+          for (const [p] of phases) {
+            const group = groups[p];
+            group.busy = false;
+            if (group.items.length < page.counts[p])
+              group.next = page.next_cursor;
+          }
+          loadedIds.current = new Set(items.map((item) => item.id));
+          setCounts(page.counts);
+          setColumns(groups);
+          return;
+        }
+        // Preserve the original phase for count adjustments when a moved card
+        // reappears below a cursor, including on concurrently loaded pages.
+        const additional = items.filter((item) => {
+          if (loadedIds.current.has(item.id)) {
             updateSummary(item);
             return false;
-          });
-        }
+          }
+          loadedIds.current.add(item.id);
+          return true;
+        });
         setColumns((x) => ({
           ...x,
           [phase]: {
-            items: first ? items : [...x[phase].items, ...items],
+            items: [...x[phase].items, ...additional],
             next: page.next_cursor,
-            more: page.has_more,
             busy: false,
             error: "",
           },
         }));
       })
-      .catch(
-        (e) =>
-          !c.signal.aborted &&
-          setColumns((x) => ({
-            ...x,
-            [phase]: { ...x[phase], busy: false, error: e.message },
-          })),
-      )
+      .catch((e) => {
+        if (c.signal.aborted) return;
+        setColumns((x) =>
+          phase
+            ? { ...x, [phase]: { ...x[phase], busy: false, error: e.message } }
+            : blank(e.message),
+        );
+      })
       .finally(() => {
-        if (!c.signal.aborted) boardRequests.current.delete(phase);
+        if (!c.signal.aborted) requests.delete(phase);
       });
   };
   useEffect(() => {
@@ -1910,7 +1926,7 @@ export default function App() {
     const snapshot = () => {
       initialized = true;
       setUpdates(new Map());
-      phases.forEach(([p]) => load(p, true));
+      load();
     };
     const events = new EventSource("/api/flow-events");
     events.addEventListener("ready", snapshot); // Only a new or invalid cursor needs a snapshot.
