@@ -5,12 +5,16 @@ from types import SimpleNamespace
 import pytest
 
 from app.contracts.protocol import RevisionTask
+from app.controler.reconciliation.ci import queue_ci_revision
 from app.controler.reconciliation.feedback import FeedbackReconciler
+from app.controler.workflow.service import ControlService
 from app.domain.models import FlowState, JobKind, JobState
+from app.persistence.agent_inputs import AgentInputStore
 from tests.test_coordinator import apply_result
 from tests.test_github_client import AsyncEndpoint, install_client
 from tests.test_revision_delivery import verified_result
 from tests.test_webhook_inbox import consumer
+from tests.workspace_fixtures import report_settled
 
 
 def checks_page(pr, nodes):
@@ -86,12 +90,44 @@ async def test_ci_failure_reaches_worker_only_for_current_head(
                '"old CI summary"'::jsonb) || '{"owner_messages":["Run unit tests first."]}'::jsonb
                WHERE id=%s""", (job.id,),
         )
+    ControlService(database=store.database).append_agent_task(flow.id, "Later message", "late")
     replay = await subject.prepare(store.jobs.get_job(job.id))
     assert isinstance(replay, RevisionTask)
-    assert replay.instruction == task.instruction + "\n\nRun unit tests first."
-    assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "revision", "epoch")
-    subject.mark_started(job, task, "worker-a")
-    assert await apply_result(subject, job, verified_result(task)) is JobState.DONE
+    assert replay == task.model_copy(update={"instruction": task.instruction + "\n\nRun unit tests first."})
+    assert store.jobs.get_job(job.id).payload["revision"] == replay.model_dump(mode="json")
+    assert await subject.prepare(store.jobs.get_job(job.id)) == replay
+    with store.flows.locked(flow.id) as locked:
+        assert AgentInputStore(locked.database).take(locked.flow) == ["Later message"]
+    assert store.assignments.start_assignment(job.id, replay.attempt_id, "worker-a", "revision", "epoch")
+    subject.mark_started(job, replay, "worker-a")
+    assert await apply_result(subject, job, verified_result(replay)) is JobState.DONE
     # A controller restart can observe the very same failed run after the agent finished.
     await scanner._check(check)
     assert [j.id for j in store.jobs.list_jobs(flow.id) if j.kind is JobKind.REVISION] == [job.id]
+
+
+@pytest.mark.parametrize("note", ["", "Finish the push."])
+async def test_manual_ci_retry_after_head_change_uses_only_owner_input(store, completed_open_initial, note):
+    # The agent already fixed CI, but delivery failed. A retry resumes at the new branch head.
+    flow, subject, github, _, _ = completed_open_initial
+    pr = github.pull_request
+    with store.flows.locked(flow.id) as locked:
+        queue_ci_revision(locked.database, locked.flow, pr.head_sha, ["mypy"])
+    job = store.assignments.assign_job("worker-a", "revision", "epoch")
+    task = await subject.prepare(job)
+    assert isinstance(task, RevisionTask)
+    assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "revision", "epoch")
+    subject.mark_started(job, task, "worker-a")
+    service = ControlService(database=store.database)
+    if note:
+        service.append_agent_task(flow.id, note, "retry-note")
+    failed = verified_result(task, exit_code=1, failure_stage="push", failure_detail="Push interrupted")
+    assert await apply_result(subject, job, failed) is JobState.FAILED
+    report_settled(store, job.id, epoch="epoch")
+    github.pull_request = pr.model_copy(update={"head_sha": "changed"})
+    github.refs[pr.head_branch] = "changed"
+    assert service.retry(flow)
+    retry = await subject.prepare(store.assignments.assign_job("worker-a", "retry", "epoch"))
+    assert isinstance(retry, RevisionTask) and retry.retry_status
+    assert retry.expected_head_sha == "changed" and retry.session_id == task.session_id
+    assert retry.instruction == note

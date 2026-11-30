@@ -178,18 +178,15 @@ async def prepare_revision(
         current_payload = current.payload or {}
         if "ci_head_sha" in current_payload:
             # Older queued and frozen jobs included provider output in their instruction.
-            instruction = "\n\n".join([
-                ("CI failed on this pull request. Run the repository's CI checks locally, "
-                 "fix the failures, rerun the checks and push the fix."),
-                *current_payload.get("owner_messages", []),
-            ])
+            instructions = list(current_payload.get("owner_messages", []))
+            if retry_status is None:
+                instructions.insert(
+                    0, "CI failed on this pull request. Run the repository's CI checks locally, "
+                    "fix the failures, rerun the checks and push the fix.",
+                )
+            task.instruction = "\n\n".join(instructions)
             if current_payload.get("revision") is not None:
-                task = frozen_revision(current)
-                if task.instruction == instruction:
-                    return task
-                # Preserve the frozen assignment and owner input when replacing its unsafe prompt.
-                current.payload = {k: v for k, v in current_payload.items() if k != "revision"}
-            task.instruction = instruction
+                return reviews_tx.replace_frozen_instruction(current, task.instruction)
         if (purpose == "revise" and current_payload.get("revision") is None
                 and (messages := AgentInputStore(tx).take(fresh))):
             task.instruction = "\n\n".join(filter(None, [task.instruction, *messages]))
