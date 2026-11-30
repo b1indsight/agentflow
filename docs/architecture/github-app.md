@@ -47,7 +47,7 @@ assert capability.repository == "octo/repo"
 
 安装方需要批准新增的 [GitHub 权限](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/choosing-permissions-for-a-github-app)。Control 管理者另行维护两份名单：`AGENTFLOW_ALLOWLIST` 决定谁能通过标签启动任务，也决定谁提交的 Request Changes 可以直接进入[修订循环](review-loop.md)；`AGENTFLOW_REVIEWERS` 决定交付后向谁请求评审，留空就不请求。调整任一名单都不会扩大安装权限。
 
-Control 默认每五分钟复查评审中 PR 的当前提交。安装时可额外订阅 **Check run** 和 **Status** 事件，让 Control 收到 CI 更新后提前复查。任务带有失败检查的名称、结果和可用的详情链接。同一次执行中，重复收到同一个失败结果只触发一轮修订。
+Control 默认每五分钟复查评审中 PR 的当前提交。安装时可额外订阅 **Check run** 和 **Status** 事件，让 Control 收到失败状态后提前复查。Control 根据状态判定失败，用检查 ID 去重，再用固定指令要求 agent 在本地运行仓库的 CI 检查、修复、验证并推送。CI 提供方的文字和链接不会进入修复提示词。
 
 部署时逐项核对入口和出口，可以避免把不同的问题都归因于「缺权限」：
 

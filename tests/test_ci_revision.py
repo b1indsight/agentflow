@@ -36,6 +36,14 @@ async def test_ci_failure_reaches_worker_only_for_current_head(
     store.reconcile.feedback_seed(64)
     check = store.reconcile.feedback_get(flow.id, "ci")
     await scanner._check(check)
+    query, _ = endpoint.calls[0][0]
+    assert "CheckRun{id status conclusion}" in query and "StatusContext{id state}" in query
+    # Successful bot events can carry arbitrary text too. Only failure fields wake a scan.
+    store.webhooks.receive("success-event", "status", {
+        "repository": {"full_name": flow.repo}, "sha": pr.head_sha,
+        "state": "success", "description": "failure", "sender": {"type": "Bot"},
+    }, "success-digest")
+    assert consumer(store).sweep() == 1
     assert "ci" not in {c.source for c in store.reconcile.feedback_due(64)}
     assert not any(j.kind is JobKind.REVISION for j in store.jobs.list_jobs(flow.id))
 
@@ -65,9 +73,22 @@ async def test_ci_failure_reaches_worker_only_for_current_head(
     task = await subject.prepare(job)
     assert isinstance(task, RevisionTask) and task.expected_head_sha == pr.head_sha
     assert task.purpose == "revise" and task.feedback == []
-    for detail in ("Mypy", "Incompatible return type", url, "lint failed", pr.head_sha):
-        assert detail in task.instruction
-    assert "Ruff" not in task.instruction
+    assert task.instruction == (
+        "CI failed on this pull request. Run the repository's CI checks locally, "
+        "fix the failures, rerun the checks and push the fix."
+    )
+    assert job.payload["ci_failure_ids"] == ["mypy", "lint"]
+
+    # Replay a pre-upgrade frozen assignment. Only the separately stored owner's note survives.
+    with store.connection() as conn:
+        conn.execute(
+            """UPDATE jobs SET payload=jsonb_set(payload, '{revision,instruction}',
+               '"old CI summary"'::jsonb) || '{"owner_messages":["Run unit tests first."]}'::jsonb
+               WHERE id=%s""", (job.id,),
+        )
+    replay = await subject.prepare(store.jobs.get_job(job.id))
+    assert isinstance(replay, RevisionTask)
+    assert replay.instruction == task.instruction + "\n\nRun unit tests first."
     assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "revision", "epoch")
     subject.mark_started(job, task, "worker-a")
     assert await apply_result(subject, job, verified_result(task)) is JobState.DONE

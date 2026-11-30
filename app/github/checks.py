@@ -1,7 +1,5 @@
 """Read failures from the current head of a tracked pull request."""
 
-from dataclasses import dataclass
-
 from app.github.errors import translate_errors
 from app.github.pagination import next_cursor
 from app.github.pull_requests import PullRequest
@@ -13,8 +11,8 @@ query($owner:String!,$name:String!,$number:Int!,$cursor:String){
     headRef{target{... on Commit{oid statusCheckRollup{state
       contexts(first:100,after:$cursor){
         nodes{
-          ... on CheckRun{id name status conclusion permalink title summary}
-          ... on StatusContext{id context state targetUrl description}
+          ... on CheckRun{id status conclusion}
+          ... on StatusContext{id state}
         }
         pageInfo{hasNextPage endCursor}
       }
@@ -24,16 +22,11 @@ query($owner:String!,$name:String!,$number:Int!,$cursor:String){
 """
 
 
-@dataclass(frozen=True)
-class FailedCheck:
-    id: str
-    name: str
-    result: str
-    url: str | None
-    detail: str | None
+FAILED_CONCLUSIONS = {"FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED"}
+FAILED_STATUSES = {"FAILURE", "ERROR"}
 
 
-async def failed_checks(pr: PullRequest, branch: str) -> tuple[str, list[FailedCheck]] | None:
+async def failed_check_ids(pr: PullRequest, branch: str) -> tuple[str, list[str]] | None:
     """Read current check runs and legacy statuses, discarding a scan if the PR head moves."""
     repo = pr.repository
     client = repo.installation._client(auto_retry=False)
@@ -61,15 +54,9 @@ async def failed_checks(pr: PullRequest, branch: str) -> tuple[str, list[FailedC
                 return None
             contexts = rollup["contexts"]
             for item in contexts["nodes"]:
-                if item.get("status") == "COMPLETED" and item.get("conclusion") in {
-                    "FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED",
-                }:
-                    detail = "\n".join(filter(None, (item["title"], item["summary"])))
-                    failures.append(FailedCheck(item["id"], item["name"], item["conclusion"],
-                                                item["permalink"], detail))
-                elif item.get("state") in {"FAILURE", "ERROR"}:
-                    failures.append(FailedCheck(item["id"], item["context"], item["state"],
-                                                item["targetUrl"], item["description"]))
+                if ((item.get("status") == "COMPLETED" and item.get("conclusion") in FAILED_CONCLUSIONS)
+                        or item.get("state") in FAILED_STATUSES):
+                    failures.append(item["id"])
             cursor = next_cursor(contexts, cursor)
             if cursor is None:
                 return head, failures

@@ -26,7 +26,7 @@ from app.github import (
     retry_delay,
 )
 from app.github import threads as thread_api
-from app.github.checks import failed_checks
+from app.github.checks import failed_check_ids
 from app.persistence.database import Database
 from app.persistence.deliveries import DeliveryStore
 from app.persistence.reconciliation import FeedbackCheck, ReconcileStore
@@ -137,7 +137,7 @@ class FeedbackReconciler:
             updates: list[FeedbackUpdate] = []
             ci = None
             if check.source == "ci":
-                ci = await failed_checks(PullRequest(repo, number), delivery.branch)
+                ci = await failed_check_ids(PullRequest(repo, number), delivery.branch)
                 following = None
             elif check.source == "threads":
                 threads, following = await self._scan_threads(PullRequest(repo, number), check.cursor)
