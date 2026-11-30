@@ -9,7 +9,7 @@
 - **HTTP 入口**在 control 上。它识别 owner，校验 Flow ID 和分页参数，启动一次只读查询，把查不到 Flow、等待超时等结果译成 HTTP 状态。调用者只需要能访问 control，不需要知道执行机的地址，更不需要在浏览器里持有 Worker 的连接凭据。[入口实现](../../app/controler/api.py#L139-L171)
 - **归属与分页服务**把一个 Flow 下的多轮执行整理成有序的会话清单。Flow 是用户跟踪的任务，Attempt 是该任务的一轮执行；后端 session 是编码工具实际写对话的地方。三者不能互换：一轮尚未启动时可能还没有 session，重新开工后还是原来的 Flow，却可能要去另一台机器找另一份记录。[清单构造](../../app/controler/workers/conversation.py#L114-L150)
 - **Broker 和 Worker 传输层**负责一次有期限的问答。Broker 在 control 的已注册连接中找到指定 Worker；Worker 收到请求后交给自己的历史读取逻辑。连接上还可能有其他请求或业务结果，所以仅仅收到一个看起来像历史页的回复，并不代表能把它交给这次 GET。[发起请求](../../app/controler/workers/conversation.py#L48-L82) · [回包关联测试](../../tests/test_conversation_proxy.py#L429)
-- **源记录读取器**在 Worker 进程一侧工作。Codex 读取本机 rollout，Amp 读取 worker 采集的公开事件；两者都返回 [`HistoryPage`](../../app/contracts/conversation.py)。消费者应原样使用 `next_cursor`；条目 ID 不是文件行号。
+- **源记录读取器**在 Worker 进程一侧工作。Codex 读取本机 rollout，Amp 读取 worker 采集的公开事件，agy 读取本机 transcript。三个驱动都返回 [`HistoryPage`](../../app/contracts/conversation.py)。消费者应原样使用 `next_cursor`；条目 ID 不是文件行号。
 
 还有一个容易混淆的读者：control 的后台采集器也调用这个服务，但它会另外把归一化的条目交给活动存储。网页请求 `/activity` 时看的是那次发布的内容；直接请求 `/conversation` 时，则会触发本次 Worker 读取。比如 Worker 掉线后，前者仍能给出早先保存的说明，后者可能返回 503。选择接口取决于要核对「已保存了什么」还是「现在还能从源头读到什么」。[采集与发布](../../app/controler/console/sync.py#L102-L121)
 
@@ -52,7 +52,7 @@ Amp 的例子展示了另一个区别。一条原生消息可以含多个块：�
 
 ## 谁找到原来的 Worker？
 
-`ConversationService` 先查 Flow 和执行绑定，再按 Attempt 的创建时间、ID 排序，从 `codex_session_id` 取会话（该字段也承载 Amp thread ID），对相同 session 保留首次归属，最多 128 个。读每一页前，它按该 Attempt 最近一次有 Worker 的 `initial` / `revision` 作业选 Worker。于是即使重新开工时换了机器，也不会向新机器索取旧轮次的历史。[归属查询](../../app/persistence/flows.py#L273-L289) · [两台 Worker 的行为测试](../../tests/test_single_session_history.py#L39-L105)
+`ConversationService` 先查 Flow 和执行绑定，再按 Attempt 的创建时间、ID 排序，从 `codex_session_id` 取会话（该字段也承载 Amp 和 agy 会话 ID），对相同 session 保留首次归属，最多 128 个。读每一页前，它按该 Attempt 最近一次有 Worker 的 `initial` / `revision` 作业选 Worker。于是即使重新开工时换了机器，也不会向新机器索取旧轮次的历史。[归属查询](../../app/persistence/flows.py#L273-L289) · [两台 Worker 的行为测试](../../tests/test_single_session_history.py#L39-L105)
 
 `ConversationBroker` 在这台 Worker 的在线连接上发送一次 `worker.history`：只交给后端 `session_id`、`cursor` 和 `limit`。回复要匹配本次调用和连接，Broker 还检查会话 ID、条目数、ID 前缀和续读位置。只有 control 能给结果附上 `attempt_id`、`session_id`、`session_generation`。断连不会把旧请求改投另一台机器；查询取消或超时会释放名额。[请求与回包校验](../../app/controler/workers/conversation.py#L39-L110) · [标注与翻页](../../app/controler/workers/conversation.py#L179-L227)
 
@@ -62,7 +62,7 @@ Amp 的例子展示了另一个区别。一条原生消息可以含多个块：�
 |---|---|
 | [HTTP 路由](../../app/controler/api.py#L139-L170) → [ConversationService.read](../../app/controler/workers/conversation.py#L141-L150) | 路由完成 owner 验证后传 `flow_id=42, cursor=None, limit=1`。服务负责返回整个 `ConversationPage`，客户端不提供 Worker 地址或后端会话 ID。 |
 | [服务按 Attempt 查归属](../../app/controler/workers/conversation.py#L177-L198) → [ConversationBroker.query](../../app/controler/workers/conversation.py#L48-L81) | 服务用 `session_worker(3)` 找到 `worker-a`，传给 Broker 的是这个 Worker ID 和 `HistoryQuery`。数据库归属查询已结束，等 Worker 回包时不持有 Flow 事务。Broker 返回经过校验的 `HistoryPage`，它只描述这一份源记录。 |
-| [WorkerBusinessCallbacks.on_history](../../app/worker/transport/business.py#L53-L62) → [WorkerRuntime.read_history](../../app/worker/runtime.py#L268-L278) | Worker 按会话 ID 选读取器，`T-` 开头交给 Amp，其余交给 Codex；只在发出的副本上处理文件链接。读到的页或 `ConversationFailure` 错误码由[回包逻辑](../../app/worker/transport/business.py#L86-L96)关联到原调用。control 再给条目标上 Attempt 3，并生成供下次 GET 使用的外层游标。 |
+| [WorkerBusinessCallbacks.on_history](../../app/worker/transport/business.py#L53-L62) → [WorkerRuntime.read_history](../../app/worker/runtime.py#L268-L278) | Worker 按会话 ID 选读取器，`T-` 开头交给 Amp，`agy-` 开头交给 agy，裸 UUID 交给 Codex；只在发出的副本上处理文件链接。读到的页或 `ConversationFailure` 错误码由[回包逻辑](../../app/worker/transport/business.py#L86-L96)关联到原调用。control 再给条目标上 Attempt 3，并生成供下次 GET 使用的外层游标。 |
 
 例如 Worker 的历史和模型目录查询共用两个异步查询名额，用满时 `on_history` 直接回 `query_busy`。即使 Broker 自己还有名额，这次 GET 也会返回 503：由 HTTP 客户端稍后按原游标重读，运行中的编码 Job 不参与重试。[Worker 名额检查](../../app/worker/transport/business.py#L53-L71) · [HTTP 错误映射](../../app/controler/api.py#L161-L166)
 
@@ -70,12 +70,13 @@ Amp 的例子展示了另一个区别。一条原生消息可以含多个块：�
 |---|---|
 | [Codex](../../app/worker/execution/codex.py#L315-L398) | 在执行所用的 `CODEX_HOME`（默认 `~/.codex`）先查 `sessions` 再查 `archived_sessions`，验证 rollout 文件身份和 `session_meta.id`。按 JSONL 行提取公开 `response_item` 消息和工具操作，跳过重复事件及内部推理；末尾尚未写完的一行留待下次查询。目录最多检查 50,000 项，单页扫描预算 8 MiB，单条记录上限 256 KiB。 |
 | [Amp](../../app/worker/execution/amp_history.py) | 编码首轮与续聊把输入、助手消息和工具活动脱敏后追加到 `worker_root/amp-history/`，按字节游标分页。旧会话没有文件、文件损坏或写入中断时，空闲 worker 用 `threads export` 流式回填；原始导出和候选文件各限 64 MiB，导出限时 20 秒。只有覆盖已知条目且没有并发续写才替换。回填后的旧游标返回 `cursor_invalid`；失败保留旧数据，可再次查询。正常分页不调用 Amp，不跟踪其他客户端的新增或编辑。 |
+| [Antigravity CLI](../../app/worker/execution/agy_history.py) | 按 `agy-<UUID>` 读取 `<app_data_dir>/brain/<UUID>/.system_generated/logs/transcript.jsonl`。目录取 `ANTIGRAVITY_APP_DATA_DIR`，默认是 `~/.gemini/antigravity-cli`，其中 `~/.gemini` 可通过 `ANTIGRAVITY_GEMINI_DIR` 指定。用户请求、助手回复、工具调用和结果可分页查询。忽略内部推理和上下文摘要。CLI 已截短的记录会标记 `truncated`，文件未生成或已清理时返回 `not_found`。[Google 日志路径说明](https://antigravity.google/docs/hooks?tab=cli) · [CLI 日志格式样本](https://github.com/rimio-ai/rimz/blob/main/docs/externals/agent-adapter/antigravity-reference.md#transcripts) |
 
 Codex 登记会话内的相对 Markdown 文件链接时，从原始会话的 `session_meta.cwd` 把路径转为绝对路径。只有在该目录内实际存在的目标才会登记。链接处理不接收该目录，Worker 也不改写原始日志或游标。已经同步过的消息可通过控制台的会话刷新重新读取。Amp 和缺少工作目录的旧会话不推断相对文件路径。
 
 Amp 新采集的条目用工具调用 ID 区分调用与结果，普通文本的 ID 取最近工具锚点及段内序号。回填在两个已知锚点间按顺序匹配，保留已发布的 ID；补入中段的记录不会改变后续文本的序号。若有多种匹配，返回 `history_unreadable`，不替换本地文件。仅从 export 读取的旧会话继续使用原生条目 ID。见[回填验收测试](../../tests/test_amp_driver.py)。
 
-两端读取器的条目页预算为 256 KiB，文本和工具参数最多 8,192 字符；已知凭据会脱敏，但不要把响应当作已排除所有秘密的公开日志。Broker 限全局 64 个、每连接 4 个待响应查询；回复条目加共享协议头上限 512 KiB，单次往返预算 30 秒。工具或结果处理占用连接时会拖慢历史查询，查询超时不说明编码任务失败。[Codex 测试](../../tests/test_conversation_history.py#L136-L160) · [Amp 测试](../../tests/test_conversation_history.py#L247-L275) · [慢回调测试](../../tests/test_conversation_e2e.py#L104-L145)
+各读取器的条目页预算为 256 KiB，文本和工具参数最多 8,192 字符；已知凭据会脱敏，但不要把响应当作已排除所有秘密的公开日志。Broker 限全局 64 个、每连接 4 个待响应查询；回复条目加共享协议头上限 512 KiB，单次往返预算 30 秒。工具或结果处理占用连接时会拖慢历史查询，查询超时不说明编码任务失败。[Codex 测试](../../tests/test_conversation_history.py#L136-L160) · [Amp 测试](../../tests/test_conversation_history.py#L247-L275) · [慢回调测试](../../tests/test_conversation_e2e.py#L104-L145)
 
 ### 方法契约：什么样的回包可以交给调用者？
 

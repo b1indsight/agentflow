@@ -21,7 +21,7 @@ OTHER_SESSION = "019eac3b-a60c-7a93-a442-3718f660fc8d"
 @pytest.mark.parametrize("backend,phase", [
     (backend, phase) for backend in ("codex", "amp")
     for phase in ("worker", "preparation", "tool", "result")
-] + [("amp", "slow_export")])
+] + [("amp", "slow_export"), ("agy", "worker")])
 async def test_http_history_queues_behind_callbacks_but_not_execution(
     store, remote_flow, tmp_path, phase, monkeypatch, backend,
 ) -> None:
@@ -49,8 +49,15 @@ async def test_http_history_queues_behind_callbacks_but_not_execution(
         json.dumps({"type": "session_meta", "payload": {"id": OTHER_SESSION}}) + "\n"
         + json.dumps(message("assistant", "Follow-up")) + "\n"
     )
-    session = ("T-" if backend == "amp" else "") + SESSION
-    other_session = ("T-" if backend == "amp" else "") + OTHER_SESSION
+    prefix = {"amp": "T-", "agy": "agy-", "codex": ""}[backend]
+    session, other_session = prefix + SESSION, prefix + OTHER_SESSION
+    if backend == "agy":
+        monkeypatch.setenv("ANTIGRAVITY_APP_DATA_DIR", str(tmp_path))
+        for uuid, steps in [(SESSION, [("USER_INPUT", "PR feedback"), ("PLANNER_RESPONSE", "Fixed")]),
+                            (OTHER_SESSION, [("PLANNER_RESPONSE", "Follow-up")])]:
+            log = tmp_path / "brain" / uuid / ".system_generated/logs/transcript.jsonl"
+            log.parent.mkdir(parents=True)
+            log.write_text("".join(json.dumps({"type": kind, "content": text}) + "\n" for kind, text in steps))
     # Real persisted metadata keeps the history cursor stable while execution moves
     # through preparation, tool dispatch and terminal application.
     attempt = store.flows.get_current_attempt(flow)

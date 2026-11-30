@@ -25,7 +25,7 @@ async def test_agy_worker_starts_and_resumes_in_checkout(tmp_path, monkeypatch):
     # The same native UUID can also name a Codex thread. Exercise both sides of the namespace.
     binary = tmp_path / "agy"
     binary.write_text(f"""#!{sys.executable}
-import json, pathlib, sys
+import json, os, pathlib, sys
 args = sys.argv[1:]
 def arg(key):
     return args[args.index(key) + 1]
@@ -44,6 +44,11 @@ assert config['mcpServers']['flow'] == {{'serverUrl':'http://localhost/mcp','hea
 assert not (pathlib.Path.cwd() / '.agents').exists()
 assert arg('-p') == 'task'
 pathlib.Path('config-location').write_text(str(root))
+log = pathlib.Path(os.environ['ANTIGRAVITY_APP_DATA_DIR']) / 'brain' / native / '.system_generated/logs/transcript.jsonl'
+log.parent.mkdir(parents=True, exist_ok=True)
+with log.open('a') as transcript:
+    for step, content in [('USER_INPUT', arg('-p')), ('PLANNER_RESPONSE', token)]:
+        print(json.dumps({{'type':step,'content':content}}), file=transcript)
 print(json.dumps({{'event':'init','conversation_id':native}}))
 print(json.dumps({{'event':'step_update','step_update':{{'conversation_id':native}}}}))
 print(json.dumps({{'event':'result','result':{{'conversation_id':native,'status':'SUCCESS',
@@ -51,6 +56,7 @@ print(json.dumps({{'event':'result','result':{{'conversation_id':native,'status'
 """)
     binary.chmod(0o700)
     monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    monkeypatch.setenv("ANTIGRAVITY_APP_DATA_DIR", str(tmp_path / "data"))
     runtime = WorkerRuntime(WorkerSettings(
         worker_id="test", serve_ws_url=None, worker_root=tmp_path, coding_agent="agy",
         trusted_host_execution=True, execution_isolation="dedicated-account",
@@ -67,7 +73,9 @@ print(json.dumps({{'event':'result','result':{{'conversation_id':native,'status'
         context=CodingExecutionContext(mcp_url=context.mcp_url, mcp_token=SecretStr("next")),
     )
     assert revised.exit_code == 0 and revised.session_id == result.session_id
-    assert (await runtime.read_history(HistoryQuery(session_id=result.session_id))).status == "unsupported"
+    history = await runtime.read_history(HistoryQuery(session_id=result.session_id))
+    assert history.status == "available"
+    assert [item.content.text for item in history.items] == ["task", "first", "task", "next"]
 
 
 @pytest.mark.parametrize("case", ["wrong_session", "missing_result", "error", "extra", "no_schema_result", "exit"])

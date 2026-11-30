@@ -1,0 +1,150 @@
+"""Page one agy conversation from its compact native transcript without launching the CLI."""
+
+import hashlib
+import json
+import os
+import threading
+from collections.abc import Iterator
+from pathlib import Path
+from typing import BinaryIO
+
+from app.contracts.conversation import ConversationFailure, HistoryItem, HistoryPage, HistoryQuery
+from app.worker.execution.credentials import credential_values, redact_agent_text
+from app.worker.execution.history_file import MAX_LINE, MAX_PAGE, MAX_SCAN, open_history_file
+from app.worker.execution.prompts import history_text
+
+# Other native steps can contain model context, summaries or internal instructions.
+_TOOL_STEPS = {
+    "GENERIC", "RUN_COMMAND", "COMMAND_STATUS", "SEND_COMMAND_INPUT", "VIEW_FILE",
+    "LIST_DIR", "GREP_SEARCH", "FIND_BY_NAME", "WRITE_TO_FILE", "REPLACE_FILE_CONTENT",
+    "MULTI_REPLACE_FILE_CONTENT", "INVOKE_SUBAGENT", "ASK_QUESTION", "MCP_TOOL",
+}
+_PUBLIC_STEPS = _TOOL_STEPS | {"USER_INPUT", "PLANNER_RESPONSE"}
+# Cancelling an asyncio.to_thread caller cannot interrupt an in-progress file read.
+_READS = threading.BoundedSemaphore(2)
+
+
+def _items(row: dict, sid: str, offset: int, secrets: tuple[str, ...]) -> Iterator[HistoryItem]:
+    """Project only the public message or tool fields, never the entire native step."""
+    kind = row.get("type")
+    source = row.get("source")
+    content = row.get("content", "")
+    step = row.get("step_index")
+
+    def item(suffix: str, role: str, kind: str, value: str, *, name: str | None = None,
+             call: str | None = None) -> HistoryItem:
+        preview, clipped = history_text(redact_agent_text(value, secrets), user_message=role == "user")
+        fields = {"text": preview}
+        if name is not None:
+            safe_name = redact_agent_text(name, secrets)
+            fields = {"name": safe_name[:256], "arguments": preview}
+            clipped |= len(safe_name) > 256
+        return HistoryItem.model_validate({
+            "id": f"{sid}:{offset}:{suffix}", "timestamp": row.get("created_at"),
+            "role": role, "kind": kind, "call_id": call, "content": fields,
+            "truncated": clipped or bool(row.get("truncated_fields")),
+        })
+
+    def call_id(index: int = 0) -> str | None:
+        # agy places each tool's result immediately after its planner step, in call order.
+        return f"{sid}:step:{step + index}" if type(step) is int and step >= 0 else None
+
+    if kind == "USER_INPUT" and source in (None, "USER_EXPLICIT"):
+        if content.startswith("<USER_REQUEST>"):
+            request = content.removeprefix("<USER_REQUEST>")
+            content = request.partition("</USER_REQUEST>")[0].strip("\n")
+        yield item("user", "user", "message", content)
+    elif kind == "PLANNER_RESPONSE" and source in (None, "MODEL"):
+        if content:
+            yield item("reply", "assistant", "message", content)
+        for i, tool in enumerate(row.get("tool_calls", [])):
+            args = tool.get("args", {})
+            args_text = args if isinstance(args, str) else json.dumps(args, ensure_ascii=False)
+            yield item(f"call:{i}", "assistant", "tool_call", args_text, name=tool["name"], call=call_id(i + 1))
+    elif (source == "TOOL" or (kind in _TOOL_STEPS and source == "MODEL")) and (content or row.get("error")):
+        yield item("result", "tool", "tool_result", content or row["error"], call=call_id())
+
+
+def _anchor(file: BinaryIO, offset: int, part: int) -> str:
+    """Bind a cursor to its file, the preceding boundary and any partly consumed row."""
+    info = os.fstat(file.fileno())
+    if offset > info.st_size:
+        raise ConversationFailure("cursor_invalid")
+    start = max(0, offset - 4096)
+    file.seek(start)
+    prefix = file.read(offset - start)
+    if offset and not prefix.endswith(b"\n"):
+        raise ConversationFailure("cursor_invalid")
+    digest = hashlib.sha256(prefix)
+    if part:
+        digest.update(file.readline(MAX_LINE + 1))
+    file.seek(offset)
+    return f"{info.st_dev}:{info.st_ino}:{digest.hexdigest()}:{part}"
+
+
+def _page(file: BinaryIO, query: HistoryQuery) -> HistoryPage:
+    """Resume at a JSONL byte offset and, for a split planner step, its item index."""
+    offset, identity = query.position
+    part = 0
+    if identity is not None:
+        try:
+            part = int(identity.rsplit(":", 1)[-1])
+        except ValueError:
+            raise ConversationFailure("cursor_invalid") from None
+        if part < 0 or identity != _anchor(file, offset, part):
+            raise ConversationFailure("cursor_invalid")
+    size = scanned = 0
+    secrets = credential_values(os.environ)
+    page = HistoryPage(session_id=query.session_id)
+    while scanned < MAX_SCAN:
+        raw = file.readline(MAX_LINE + 1)
+        if len(raw) > MAX_LINE:
+            raise ConversationFailure("history_limit")
+        if not raw.endswith(b"\n"):
+            if part:
+                raise ConversationFailure("cursor_invalid")
+            break  # A live writer can finish this row after we return the EOF cursor.
+        scanned += len(raw)
+        row = json.loads(raw)
+        if row.get("source") in {"MODEL", "USER_EXPLICIT"} and row.get("type") not in _PUBLIC_STEPS:
+            page.status = "unsupported"
+        count = 0
+        for count, item in enumerate(_items(row, query.session_id, offset, secrets), start=1):
+            if count <= part:
+                continue
+            item_size = len(item.model_dump_json().encode())
+            if len(page.items) == query.limit or size + item_size > MAX_PAGE:
+                page.has_more = True
+                page.next_cursor = query.cursor_at(offset, _anchor(file, offset, count - 1))
+                return page
+            page.items.append(item)
+            size += item_size
+        if part > count:
+            raise ConversationFailure("cursor_invalid")
+        offset, part = file.tell(), 0
+    else:
+        page.has_more = file.readline(MAX_LINE + 1).endswith(b"\n")
+    page.next_cursor = query.cursor_at(offset, _anchor(file, offset, 0))
+    return page
+
+
+def read_agy_history(query: HistoryQuery) -> HistoryPage:
+    """Read the requested agy UUID using the worker account's CLI data directory."""
+    if not query.session_id.startswith("agy-"):
+        return HistoryPage(session_id=query.session_id, status="unsupported")
+    gemini = Path(os.environ.get("ANTIGRAVITY_GEMINI_DIR") or Path.home() / ".gemini")
+    root = Path(os.environ.get("ANTIGRAVITY_APP_DATA_DIR") or gemini / "antigravity-cli")
+    path = root / "brain" / query.session_id[4:] / ".system_generated" / "logs" / "transcript.jsonl"
+    if not _READS.acquire(blocking=False):
+        raise ConversationFailure("query_busy")
+    try:
+        with open_history_file(root, path) as file:
+            return _page(file, query)
+    except FileNotFoundError:
+        if query.cursor is not None:
+            raise ConversationFailure("cursor_invalid") from None
+        return HistoryPage(session_id=query.session_id, status="not_found")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        raise ConversationFailure("history_unreadable") from None
+    finally:
+        _READS.release()

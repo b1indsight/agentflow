@@ -144,7 +144,7 @@ AGENTFLOW_AMP_RUN_TIMEOUT_SECONDS=1200
 AGENTFLOW_CODEX_RUN_TIMEOUT_SECONDS=1200
 ```
 
-选择 `agy` 时，先在 Worker 的 PATH 中安装并配置 Antigravity CLI。可在控制台「设置」选择该 Worker 的 `agy models` 返回的模型和推理强度；未指定时使用 CLI 默认值。Worker 用 `agy -p` 执行任务，通过会话 ID 续接修订。Flow 的 HTTP MCP 配置按作业生成在仓库外。此驱动暂未提供历史分页。[CLI 无界面模式](https://antigravity.google/docs/cli/headless/) · [额外工作目录的配置发现规则](https://antigravity.google/docs/customization-discovery/)
+选择 `agy` 时，先在 Worker 的 PATH 中安装并配置 Antigravity CLI。可在控制台「设置」选择该 Worker 的 `agy models` 返回的模型和推理强度；未指定时使用 CLI 默认值。Worker 用 `agy -p` 执行任务，通过会话 ID 续接修订。Flow 的 HTTP MCP 配置按作业生成在仓库外。控制台的会话历史直接分页读取该 Worker 账号的本地 agy 日志，已有会话只要保留了日志也可查询。[会话历史的数据来源](../architecture/conversation-api.md) · [CLI 无界面模式](https://antigravity.google/docs/cli/headless/) · [额外工作目录的配置发现规则](https://antigravity.google/docs/customization-discovery/)
 
 各后端的 `*_RUN_TIMEOUT_SECONDS` 均为编码的**空闲**秒数，默认 1200，必须为正有限值。
 直接 CLI stdout/stderr 读到非空新数据即续期（包括半行、工具调用/结果和进度）；连续

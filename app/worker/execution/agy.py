@@ -12,6 +12,7 @@ from app.contracts.conversation import HistoryPage, HistoryQuery
 from app.domain.json import strict_json
 from app.domain.models import CodingExecutionContext, CodingExecutionResult
 from app.worker.coding_agent import AgentPrompt, CodingAgent, cli_prompt
+from app.worker.execution.agy_history import read_agy_history
 from app.worker.execution.cli_process import ProcessResult, run_cli_process
 from app.worker.execution.credentials import (
     credential_values,
@@ -91,7 +92,7 @@ class AgyAgent(CodingAgent):
         self.timeout = timeout
 
     def read_history(self, query: HistoryQuery) -> HistoryPage:
-        return HistoryPage(session_id=query.session_id, status="unsupported")
+        return read_agy_history(query)
 
     async def discover_models(self) -> list[CatalogModel]:
         """Group the tiered slugs from `agy models` into base models for --model and --effort."""
