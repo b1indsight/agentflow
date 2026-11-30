@@ -43,6 +43,13 @@ class EventRouter:
         if event_type == "pull_request":
             self._on_pull_request(delivery_id, payload)
             return
+        if event_type in {"check_run", "status"}:
+            # CI providers are normally bots. Their events wake a read of the current PR.
+            if self.webhook_store.record_event(delivery_id, event_type, None, payload):
+                sha = (payload.get("check_run") or {}).get("head_sha") or payload.get("sha")
+                if sha:
+                    self.reconcile_store.hint_ci(payload["repository"]["full_name"], sha)
+            return
         sender = (payload.get("sender") or {}).get("login", "")
         if sender.casefold() == self.bot_login or (payload.get("sender") or {}).get("type") == "Bot":
             return

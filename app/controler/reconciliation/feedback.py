@@ -7,6 +7,7 @@ import asyncio
 from loguru import logger
 from pydantic import BaseModel, ConfigDict, model_validator
 
+from app.controler.reconciliation.ci import queue_ci_revision
 from app.domain.models import DeliveryState, JobKind, ReviewItemKind
 from app.domain.review_models import FeedbackUpdate
 from app.github import (
@@ -25,6 +26,7 @@ from app.github import (
     retry_delay,
 )
 from app.github import threads as thread_api
+from app.github.checks import failed_checks
 from app.persistence.database import Database
 from app.persistence.deliveries import DeliveryStore
 from app.persistence.reconciliation import FeedbackCheck, ReconcileStore
@@ -125,14 +127,19 @@ class FeedbackReconciler:
                 if flow.installation_id is None:
                     raise ValueError("missing installation")
                 boundary = reviews_tx.observation_boundary()
-            bot_login = (await self.github.resolve_bot_login()).casefold()
+            if check.source != "ci":
+                bot_login = (await self.github.resolve_bot_login()).casefold()
             number = flow.issue_number if check.source == "issue_comments" else delivery.pr_number
             assert number is not None
             repo = Repository(self.github.installation(flow.installation_id), flow.repo)
             threads, diagnostic = None, None
             page: Batch[RemoteFeedback] | None = None
             updates: list[FeedbackUpdate] = []
-            if check.source == "threads":
+            ci = None
+            if check.source == "ci":
+                ci = await failed_checks(PullRequest(repo, number), delivery.branch)
+                following = None
+            elif check.source == "threads":
                 threads, following = await self._scan_threads(PullRequest(repo, number), check.cursor)
                 threads = threads.model_copy(update={"threads": tuple(thread.model_copy(update={
                     "comments": thread.comments.model_copy(update={"items": tuple(
@@ -180,7 +187,10 @@ class FeedbackReconciler:
                         if len(current_ids) < len(page.items):
                             diagnostic = "historical or undated Issue comments ignored"
                         updates = [item for item in updates if item.github_id in current_ids]
-                if threads is None:
+                if check.source == "ci":
+                    if ci is not None:
+                        queue_ci_revision(tx, fresh, *ci)
+                elif threads is None:
                     reviews_tx.observe_feedback(flow.id, flow.current_attempt_id, updates, boundary, self.settle_seconds)
                 else:
                     reviews_tx.observe_threads(

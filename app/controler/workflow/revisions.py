@@ -21,6 +21,7 @@ from app.controler.workflow.preparation import (
     preparation_retired,
     required_delivery,
 )
+from app.domain.flow_policy import FlowEvent
 from app.domain.models import (
     TERMINAL_STATES,
     AddressedComment,
@@ -43,6 +44,7 @@ from app.persistence.agent_inputs import AgentInputStore
 from app.persistence.database import Database
 from app.persistence.deliveries import DeliveryStore
 from app.persistence.flows import FlowStore
+from app.persistence.jobs import JobStore
 from app.persistence.results import ResultStore
 from app.persistence.reviews import ReviewStore
 
@@ -156,6 +158,12 @@ async def prepare_revision(
                     current.lease_expires_at is None
                     or current.lease_expires_at <= tx.now()))):
             return JobState.QUEUED
+        if retry_status is None and payload.get("ci_head_sha", remote.head_sha) != remote.head_sha:
+            # Another push may fix CI while this revision waits for a worker.
+            JobStore(tx).retire_preparation(current)
+            reviews_tx.complete(batch.id, BatchState.CANCELLED, [])
+            flows_tx.transition(fresh, FlowEvent.DELIVERY_APPLIED)
+            return JobState.DONE
         if retry_status is None and batch.context is not None and (
             batch.context.pull_request is None
             or (batch.context.pull_request.head_sha, batch.context.pull_request.base_sha,
@@ -299,7 +307,7 @@ def revision_plan(
     unresolved = (len(consumed) != len(batch.feedback)
                   or bool(result.output.needs_clarification))
     notes = ResolutionNotes()
-    # Console-only revisions have no GitHub feedback to reply to.
+    # Console requests and CI repairs have no review comments to reply to.
     if batch.feedback:
         notes = plan_resolution(flow, number, batch, result,
                                 reviews.addressed(flow.id, attempt.id), purpose=task.purpose)
