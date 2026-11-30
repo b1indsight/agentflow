@@ -50,17 +50,25 @@ def test_startup_does_not_repair_an_incomplete_current_schema(store):
 
 
 def test_startup_adds_missing_columns_to_existing_v3_settings(store):
+    from app.domain.models import AgentModelSettings
+    from app.persistence.settings import SettingsStore
+
     # An older installation already has live model settings and a revision used by open tabs.
     with store.connection() as connection:
         connection.execute("ALTER TABLE runtime_settings DROP COLUMN skill_repository, DROP COLUMN agy_model,"
-                           " DROP COLUMN agy_effort")
+                           " DROP COLUMN agy_effort, DROP COLUMN models")
         connection.execute("UPDATE runtime_settings SET codex_model='existing', revision=7 WHERE id=1")
     store.init_db()
+    settings = SettingsStore(store.database)
+    assert settings.get().model_dump() == {"models": {}, "revision": 7}
+    settings.update({"codex": AgentModelSettings(model="new", effort=None)}, expected_revision=7)
+    store.init_db()
+    assert settings.get().models["codex"].model == "new"
     with store.connection() as connection:
         assert connection.execute(
             "SELECT codex_model, revision, skill_repository, agy_model, agy_effort FROM runtime_settings WHERE id=1"
         ).fetchone() == {
-            "codex_model": "existing", "revision": 7, "skill_repository": None, "agy_model": None, "agy_effort": None,
+            "codex_model": "existing", "revision": 8, "skill_repository": None, "agy_model": None, "agy_effort": None,
         }
 
 

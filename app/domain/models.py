@@ -105,15 +105,27 @@ class VcsKind(StrEnum):
 # --------------------------------------------------------------------- 持久化模型
 
 
+class AgentModelSettings(BaseModel):
+    """Model overrides for one coding backend."""
+
+    model_config = ConfigDict(extra="forbid")
+    model: str | None = Field(max_length=256, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/-]*$")
+    effort: str | None = Field(max_length=64, pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+    @field_validator("model", mode="before")
+    @classmethod
+    def _normalize_model(cls, value: object) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str) or any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in value):
+            raise ValueError("model must be text without control characters")
+        return value.strip() or None
+
+
 class CodingModelSettings(BaseModel):
     """Global defaults applied only when starting a new coding session."""
 
-    codex_model: str | None
-    amp_model: str | None
-    agy_model: str | None
-    agy_effort: str | None
-    codex_effort: str | None
-    amp_effort: str | None
+    models: dict[str, AgentModelSettings]
     revision: int
 
 

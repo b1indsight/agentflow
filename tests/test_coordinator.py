@@ -27,7 +27,7 @@ from app.controler.workflow.results import ResultApplication
 from app.controler.workflow.service import ControlService
 from app.controler.workflow.tools import FlowToolService
 from app.domain.inference_models import InferenceCapability, InferenceFailure, InferenceOutput
-from app.domain.models import DeliveryState, FlowState, Job, JobKind, JobState
+from app.domain.models import AgentModelSettings, DeliveryState, FlowState, Job, JobKind, JobState
 from app.github import GitHubApp
 from app.persistence.activity import ActivityStore
 from app.persistence.store import Store
@@ -134,13 +134,19 @@ async def test_assignment_selects_coding_default_without_inference_capability(st
     store.workers.worker_ready("worker-a", "epoch", None)
     assert store.workers.list_workers()[0].inference is None
     SettingsStore(store.database).update(
-        "codex-selected", "openai/gpt-6.1-sol", codex_effort="ultra", amp_effort="low",
-        agy=("gemini-4-neon", "high"), expected_revision=0,
+        {
+            "codex": AgentModelSettings(model="codex-selected", effort="ultra"),
+            "amp": AgentModelSettings(model="openai/gpt-6.1-sol", effort="low"),
+            "agy": AgentModelSettings(model="gemini-4-neon", effort="high"),
+        }, expected_revision=0,
     )
     assignment = await subject.prepare_for_assignment(job, "worker-a", "token", "epoch")
     assert isinstance(assignment, AssignmentArguments) and assignment.model == expected
     SettingsStore(store.database).update(
-        "new-codex", "anthropic/claude-opus-5-5", codex_effort="high", amp_effort="max", expected_revision=1,
+        {
+            "codex": AgentModelSettings(model="new-codex", effort="high"),
+            "amp": AgentModelSettings(model="anthropic/claude-opus-5-5", effort="max"),
+        }, expected_revision=1,
     )
     assert assignment.model == expected and assignment.effort == effort
     assert all(item.coding_agent == agent_type for item in store.workers.list_workspaces("worker-a"))

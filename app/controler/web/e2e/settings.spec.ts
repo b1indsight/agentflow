@@ -2,12 +2,11 @@ import { expect, test, type Page, type Route } from "@playwright/test";
 import type { CodingModelSettings, FlowDetail, ModelCatalog } from "../types";
 
 const defaults: CodingModelSettings = {
-  agy_model: null,
-  agy_effort: null,
-  codex_model: null,
-  amp_model: null,
-  codex_effort: null,
-  amp_effort: null,
+  models: {
+    codex: { model: null, effort: null },
+    amp: { model: null, effort: null },
+    agy: { model: null, effort: null },
+  },
   revision: 0,
 };
 const artifactRoot =
@@ -81,7 +80,7 @@ const flow: FlowDetail = {
 /** Mutable server state and request gates make races deterministic without real services. */
 async function server(page: Page, initial = defaults) {
   const state = {
-    saved: { ...initial },
+    saved: structuredClone(initial),
     skillRepository: null as string | null,
     puts: [] as Record<string, unknown>[],
     reads: [] as string[],
@@ -123,12 +122,7 @@ async function server(page: Page, initial = defaults) {
         state.puts.push(body);
         if (state.put) return state.put(route);
         state.saved = {
-          agy_model: body.agy_model,
-          agy_effort: body.agy_effort,
-          codex_model: body.codex_model,
-          amp_model: body.amp_model,
-          codex_effort: body.codex_effort,
-          amp_effort: body.amp_effort,
+          models: body.models,
           revision: state.saved.revision + 1,
         };
       } else {
@@ -185,7 +179,11 @@ const save = (page: Page) =>
 test("Antigravity model and supported effort survive a settings reload", async ({
   page,
 }) => {
-  const state = await server(page);
+  const futureAgent = { model: "vendor/custom", effort: "deep" };
+  const state = await server(page, {
+    models: { "future-acp": futureAgent },
+    revision: 0,
+  });
   await page.goto("/console/#settings");
   const model = page.getByRole("combobox", { name: "Antigravity 模型" });
   const effort = page.getByRole("combobox", { name: "Antigravity 推理强度" });
@@ -195,8 +193,10 @@ test("Antigravity model and supported effort survive a settings reload", async (
   await save(page).click();
   await expect(save(page)).toBeDisabled();
   expect(state.saved).toMatchObject({
-    agy_model: "gemini-test",
-    agy_effort: "high",
+    models: {
+      agy: { model: "gemini-test", effort: "high" },
+      "future-acp": futureAgent,
+    },
   });
   await page.reload();
   await expect(model).toHaveValue("gemini-test");
@@ -308,9 +308,11 @@ test("an empty discovery is distinct from a failed provider and keeps saved defa
 }) => {
   const state = await server(page, {
     ...defaults,
-    amp_model: "retired/model",
-    amp_effort: "prior-level",
-    codex_effort: "medium",
+    models: {
+      ...defaults.models,
+      codex: { model: null, effort: "medium" },
+      amp: { model: "retired/model", effort: "prior-level" },
+    },
   });
   await page.route("**/api/settings/model-catalog", (route) =>
     route.fulfill({
@@ -338,7 +340,10 @@ for (const width of [1440, 390]) {
     await page.setViewportSize({ width, height: 900 });
     const state = await server(page, {
       ...defaults,
-      amp_model: "old/saved",
+      models: {
+        ...defaults.models,
+        amp: { model: "old/saved", effort: null },
+      },
       revision: 4,
     });
     await page.goto("/console/#settings");
@@ -397,18 +402,17 @@ for (const width of [1440, 390]) {
     await expect(page.getByRole("status")).toContainText("设置已保存");
     expect(state.puts).toEqual([
       {
-        agy_model: null,
-        agy_effort: null,
-        codex_model: "new-model",
-        codex_effort: "high",
-        amp_model: "anthropic/claude-opus-5-5",
-        amp_effort: "max",
+        models: {
+          codex: { model: "new-model", effort: "high" },
+          amp: { model: "anthropic/claude-opus-5-5", effort: "max" },
+          agy: { model: null, effort: null },
+        },
         expected_revision: 4,
       },
     ]);
   });
 
-  test(`settings four-field save, reload, defaults and accessible layout at ${width}px`, async ({
+  test(`settings save, reload, defaults and accessible layout at ${width}px`, async ({
     page,
   }) => {
     await page.setViewportSize({ width, height: width === 390 ? 1200 : 1000 });
@@ -450,12 +454,11 @@ for (const width of [1440, 390]) {
     await save(page).click();
     await expect(save(page)).toBeDisabled();
     expect(state.puts.at(-1)).toEqual({
-      agy_model: null,
-      agy_effort: null,
-      codex_model: null,
-      amp_model: null,
-      codex_effort: "medium",
-      amp_effort: null,
+      models: {
+        codex: { model: null, effort: "medium" },
+        amp: { model: null, effort: null },
+        agy: { model: null, effort: null },
+      },
       expected_revision: 0,
     });
 
@@ -481,12 +484,11 @@ for (const width of [1440, 390]) {
     await save(page).click();
     await expect(page.getByRole("status")).toContainText("设置已保存");
     expect(state.puts.at(-1)).toEqual({
-      agy_model: null,
-      agy_effort: null,
-      codex_model: "gpt-6.1-sol",
-      amp_model: "anthropic/claude-opus-5-5",
-      codex_effort: "ultra",
-      amp_effort: "max",
+      models: {
+        codex: { model: "gpt-6.1-sol", effort: "ultra" },
+        amp: { model: "anthropic/claude-opus-5-5", effort: "max" },
+        agy: { model: null, effort: null },
+      },
       expected_revision: 1,
     });
     await page.screenshot({
@@ -505,12 +507,11 @@ for (const width of [1440, 390]) {
     await save(page).click();
     await expect(save(page)).toBeDisabled();
     expect(state.puts.at(-1)).toEqual({
-      agy_model: null,
-      agy_effort: null,
-      codex_model: null,
-      amp_model: null,
-      codex_effort: "medium",
-      amp_effort: null,
+      models: {
+        codex: { model: null, effort: "medium" },
+        amp: { model: null, effort: null },
+        agy: { model: null, effort: null },
+      },
       expected_revision: 2,
     });
     await page.reload();
@@ -576,12 +577,11 @@ for (const width of [1440, 390]) {
       animations: "disabled",
     });
     state.saved = {
-      agy_model: null,
-      agy_effort: null,
-      codex_model: "another-owner-tab",
-      amp_model: "another-provider/new-model",
-      codex_effort: "medium",
-      amp_effort: "low",
+      models: {
+        codex: { model: "another-owner-tab", effort: "medium" },
+        amp: { model: "another-provider/new-model", effort: "low" },
+        agy: { model: null, effort: null },
+      },
       revision: 7,
     };
     state.get = (route) =>
@@ -606,12 +606,11 @@ for (const width of [1440, 390]) {
     await save(page).click();
     await expect(page.getByRole("status")).toContainText("设置已保存");
     expect(state.puts.at(-1)).toEqual({
-      agy_model: null,
-      agy_effort: null,
-      codex_model: "gpt-6-astra",
-      amp_model: "openai/gpt-6.1-sol",
-      codex_effort: "ultra",
-      amp_effort: "max",
+      models: {
+        codex: { model: "gpt-6-astra", effort: "ultra" },
+        amp: { model: "openai/gpt-6.1-sol", effort: "max" },
+        agy: { model: null, effort: null },
+      },
       expected_revision: 7,
     });
   });
@@ -635,12 +634,11 @@ for (const outcome of [
     await ampEffort(page).selectOption("max");
     state.put = async (route) => {
       state.saved = {
-        agy_model: null,
-        agy_effort: null,
-        codex_model: "gpt-6.1-sol",
-        amp_model: "anthropic/claude-opus-5-5",
-        codex_effort: "ultra",
-        amp_effort: "max",
+        models: {
+          codex: { model: "gpt-6.1-sol", effort: "ultra" },
+          amp: { model: "anthropic/claude-opus-5-5", effort: "max" },
+          agy: { model: null, effort: null },
+        },
         revision: state.saved.revision + 1,
       };
       if (outcome === "network") return route.abort("failed");
@@ -650,7 +648,13 @@ for (const outcome of [
           outcome === "503"
             ? { detail: "database_unavailable" }
             : outcome === "effort-mismatch"
-              ? { ...state.saved, amp_effort: "low" }
+              ? {
+                  ...state.saved,
+                  models: {
+                    ...state.saved.models,
+                    amp: { ...state.saved.models.amp, effort: "low" },
+                  },
+                }
               : { revision: 1 },
       });
     };
@@ -700,8 +704,8 @@ for (const outcome of [
     await expect(page.getByText(/设置读取失败/)).toBeVisible();
     await expect(save(page)).toBeDisabled();
     // Matching models and a newer revision cannot confirm a write whose effort differs.
-    state.saved.codex_effort = "high";
-    state.saved.amp_effort = "low";
+    state.saved.models.codex.effort = "high";
+    state.saved.models.amp.effort = "low";
     state.get = null;
     await page.getByRole("button", { name: "回读核对", exact: true }).click();
     await expect(page.getByRole("status")).toContainText("与上次提交不同");
@@ -734,7 +738,13 @@ test("settings isolates late reads, saving and route changes from the current dr
   state.get = async (route) => {
     await gate;
     await route.fulfill({
-      json: { ...defaults, codex_model: "late-old-model", codex_effort: "low" },
+      json: {
+        ...defaults,
+        models: {
+          ...defaults.models,
+          codex: { model: "late-old-model", effort: "low" },
+        },
+      },
     });
   };
   await page.getByRole("button", { name: "刷新当前视图" }).click();
@@ -753,7 +763,10 @@ test("settings isolates late reads, saving and route changes from the current dr
     await route.fulfill({
       json: {
         ...defaults,
-        codex_effort: "ultra",
+        models: {
+          ...defaults.models,
+          codex: { model: null, effort: "ultra" },
+        },
         revision: 1,
       },
     });
@@ -789,12 +802,12 @@ test("settings isolates late reads, saving and route changes from the current dr
   state.get = null;
   state.saved = {
     ...defaults,
-    agy_model: null,
-    agy_effort: null,
-    codex_model: "new-route-model",
-    amp_model: "provider/new-route-model",
-    codex_effort: "future-codex-effort",
-    amp_effort: "future-amp-effort",
+    models: {
+      ...defaults.models,
+      codex: { model: "new-route-model", effort: "future-codex-effort" },
+      amp: { model: "provider/new-route-model", effort: "future-amp-effort" },
+      agy: { model: null, effort: null },
+    },
     revision: 2,
   };
   await page.getByRole("link", { name: "设置", exact: true }).click();
@@ -816,10 +829,21 @@ test("settings malformed reads and auth refusals stay actionable without changin
   await expect(page.getByRole("alert")).toContainText("登录已失效");
   await expect(save(page)).toBeDisabled();
   for (const malformed of [
-    { ...defaults, amp_model: { id: "provider/model" } },
-    { ...defaults, codex_effort: 3 },
-    { ...defaults, codex_effort: undefined },
-    { ...defaults, amp_effort: undefined },
+    {
+      ...defaults,
+      models: {
+        amp: { ...defaults.models.amp, model: { id: "provider/model" } },
+      },
+    },
+    { ...defaults, models: { codex: { ...defaults.models.codex, effort: 3 } } },
+    {
+      ...defaults,
+      models: { codex: { ...defaults.models.codex, effort: undefined } },
+    },
+    {
+      ...defaults,
+      models: { amp: { ...defaults.models.amp, effort: undefined } },
+    },
   ]) {
     state.get = (route) => route.fulfill({ json: malformed });
     await page
@@ -846,12 +870,15 @@ test("settings preserves noncatalog current identifiers through selection, rerea
   // An offline worker can leave saved IDs absent from discovery; never silently save them as null.
   const state = await server(page, {
     ...defaults,
-    agy_model: null,
-    agy_effort: null,
-    codex_model: "codex-future-model",
-    amp_model: "future-provider/Future-Model",
-    codex_effort: "future-codex-effort",
-    amp_effort: "future-amp-effort",
+    models: {
+      ...defaults.models,
+      codex: { model: "codex-future-model", effort: "future-codex-effort" },
+      amp: {
+        model: "future-provider/Future-Model",
+        effort: "future-amp-effort",
+      },
+      agy: { model: null, effort: null },
+    },
     revision: 4,
   });
   await page.goto("/console/#settings");
@@ -871,23 +898,25 @@ test("settings preserves noncatalog current identifiers through selection, rerea
   await save(page).click();
   await expect(page.getByRole("status")).toContainText("设置已保存");
   expect(state.puts.at(-1)).toEqual({
-    agy_model: null,
-    agy_effort: null,
-    codex_model: "gpt-6.1-sol",
-    amp_model: "future-provider/Future-Model",
-    codex_effort: "medium",
-    amp_effort: "future-amp-effort",
+    models: {
+      codex: { model: "gpt-6.1-sol", effort: "medium" },
+      amp: {
+        model: "future-provider/Future-Model",
+        effort: "future-amp-effort",
+      },
+      agy: { model: null, effort: null },
+    },
     expected_revision: 4,
   });
   await amp(page).selectOption("minimax/MiniMax-M3");
   state.saved = {
     ...defaults,
-    agy_model: null,
-    agy_effort: null,
-    codex_model: "server-newer-codex",
-    amp_model: "server/newer-amp",
-    codex_effort: "another-codex-effort",
-    amp_effort: "another-amp-effort",
+    models: {
+      ...defaults.models,
+      codex: { model: "server-newer-codex", effort: "another-codex-effort" },
+      amp: { model: "server/newer-amp", effort: "another-amp-effort" },
+      agy: { model: null, effort: null },
+    },
     revision: 6,
   };
   await page.getByRole("button", { name: "刷新当前视图" }).click();
@@ -907,12 +936,11 @@ test("settings preserves noncatalog current identifiers through selection, rerea
   await save(page).click();
   await expect(page.getByRole("status")).toContainText("设置已保存");
   expect(state.puts.at(-1)).toEqual({
-    agy_model: null,
-    agy_effort: null,
-    codex_model: "gpt-6.1-terra",
-    amp_model: "server/newer-amp",
-    codex_effort: "medium",
-    amp_effort: "another-amp-effort",
+    models: {
+      codex: { model: "gpt-6.1-terra", effort: "medium" },
+      amp: { model: "server/newer-amp", effort: "another-amp-effort" },
+      agy: { model: null, effort: null },
+    },
     expected_revision: 6,
   });
   await page.reload();
@@ -999,12 +1027,12 @@ test("settings labels saved noncatalog efforts explicitly even for known or zero
 }) => {
   const state = await server(page, {
     ...defaults,
-    agy_model: null,
-    agy_effort: null,
-    codex_model: "gpt-6.1-sol",
-    amp_model: "xai/grok-4.5",
-    codex_effort: "future-codex-effort",
-    amp_effort: "future-amp-effort",
+    models: {
+      ...defaults.models,
+      codex: { model: "gpt-6.1-sol", effort: "future-codex-effort" },
+      amp: { model: "xai/grok-4.5", effort: "future-amp-effort" },
+      agy: { model: null, effort: null },
+    },
   });
   await page.goto("/console/#settings");
   await expect(codexEffort(page)).toHaveValue("future-codex-effort");
@@ -1022,12 +1050,11 @@ test("settings labels saved noncatalog efforts explicitly even for known or zero
   await save(page).click();
   await expect(page.getByRole("status")).toContainText("设置已保存");
   expect(state.puts.at(-1)).toEqual({
-    agy_model: null,
-    agy_effort: null,
-    codex_model: "gpt-6.1-sol",
-    amp_model: "xai/grok-4.5",
-    codex_effort: "high",
-    amp_effort: "future-amp-effort",
+    models: {
+      codex: { model: "gpt-6.1-sol", effort: "high" },
+      amp: { model: "xai/grok-4.5", effort: "future-amp-effort" },
+      agy: { model: null, effort: null },
+    },
     expected_revision: 0,
   });
   await amp(page).selectOption("xai/grok-build-0.1");

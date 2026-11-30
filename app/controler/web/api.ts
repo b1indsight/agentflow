@@ -57,12 +57,15 @@ function checkedSettings(value: CodingModelSettings): CodingModelSettings {
     !value ||
     !Number.isSafeInteger(value.revision) ||
     value.revision < 0 ||
-    !(value.codex_model === null || typeof value.codex_model === "string") ||
-    !(value.amp_model === null || typeof value.amp_model === "string") ||
-    !(value.codex_effort === null || typeof value.codex_effort === "string") ||
-    !(value.agy_model === null || typeof value.agy_model === "string") ||
-    !(value.agy_effort === null || typeof value.agy_effort === "string") ||
-    !(value.amp_effort === null || typeof value.amp_effort === "string")
+    !value.models ||
+    typeof value.models !== "object" ||
+    Array.isArray(value.models) ||
+    !Object.values(value.models).every(
+      (entry) =>
+        entry &&
+        (entry.model === null || typeof entry.model === "string") &&
+        (entry.effort === null || typeof entry.effort === "string"),
+    )
   )
     throw new Error("设置响应不完整，请重新读取核对。");
   return value;
@@ -105,6 +108,19 @@ export async function getModelCatalog(
   }
   return catalog;
 }
+export function sameModels(
+  a: CodingModelSettings["models"],
+  b: CodingModelSettings["models"],
+) {
+  return (
+    Object.keys(a).length === Object.keys(b).length &&
+    Object.entries(a).every(
+      ([agent, entry]) =>
+        entry.model === b[agent]?.model && entry.effort === b[agent]?.effort,
+    )
+  );
+}
+
 export const updateSettings = async (
   request: Omit<CodingModelSettings, "revision"> & {
     expected_revision: number;
@@ -124,12 +140,7 @@ export const updateSettings = async (
   );
   if (
     saved.revision !== request.expected_revision + 1 ||
-    saved.codex_model !== request.codex_model ||
-    saved.amp_model !== request.amp_model ||
-    saved.codex_effort !== request.codex_effort ||
-    saved.agy_model !== request.agy_model ||
-    saved.agy_effort !== request.agy_effort ||
-    saved.amp_effort !== request.amp_effort
+    !sameModels(saved.models, request.models)
   )
     throw new Error("保存响应与提交不一致，请重新读取核对。");
   return saved;

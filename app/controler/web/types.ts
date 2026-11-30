@@ -3,12 +3,7 @@ export type FlowLifecycle = Phase | "finalizing";
 export type ArchiveReason = "succeeded" | "abandoned";
 /** Server-global defaults for newly created coding sessions, guarded by a revision. */
 export interface CodingModelSettings {
-  codex_model: string | null;
-  amp_model: string | null;
-  codex_effort: string | null;
-  amp_effort: string | null;
-  agy_model: string | null;
-  agy_effort: string | null;
+  models: Record<string, { model: string | null; effort: string | null }>;
   revision: number;
 }
 export interface CatalogModel {

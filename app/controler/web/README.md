@@ -127,10 +127,10 @@ Amp 未指定模型、未知模型或没有可选强度时，禁用空强度框�
 切换模型保留兼容强度，否则预选 `mid`；若支持其他强度但没有 `medium`，需选择可用档位后才能保存。
 非空 Amp 强度要求明确模型。agy 的模型和强度各自可留空以采用 CLI 默认值，未指定模型时可选当前目录中的强度并集。agy 目录从 `agy models` 读取，将同一模型的强度变体合并为一个选项。服务端负责最终格式和组合校验，不自动保存。
 
-可写设置统一使用 `GET / PUT /api/settings/values/{key}`，当前支持 `coding-models` 和 `skill-repository`。新增设置只需在控制台 API 的 `setting_values` 注册表中加入 key 及其带类型的读写函数。所有写入共用同源 JSON 检查；每项独立校验请求、处理并发并保存。旧模型设置路径 `/api/settings` 保留兼容。
+可写设置统一使用 `GET / PUT /api/settings/values/{key}`，当前支持 `coding-models` 和 `skill-repository`。新增设置只需在控制台 API 的 `setting_values` 注册表中加入 key 及其带类型的读写函数。所有写入共用同源 JSON 检查；每项独立校验请求、处理并发并保存。旧路径 `/api/settings` 也是模型设置端点的别名。
 
-模型设置通过 `GET /api/settings/values/coding-models` 读取 `{codex_model, amp_model, agy_model, codex_effort, amp_effort, agy_effort, revision}`，不使用会话响应缓存。
-显式保存以 `PUT` 向同一路径提交六项（包括 `null`）和 `expected_revision`；成功响应须回显六项，版本恰好加一。
+模型设置通过 `GET /api/settings/values/coding-models` 读取 `{models, revision}`，不使用会话响应缓存。
+`models` 按 agent 标识保存模型和强度，例如 `{"agy":{"model":"gemini-4-neon","effort":"high"}}`。显式保存提交完整的 `models` 和 `expected_revision`，成功响应回显配置，版本加一。
 读取、校验和权限失败保留草稿；409 冲突须先重新读取，再对照服务器当前设置显式保存或选择「使用服务器设置」。
 网络、5xx 或不完整的成功响应视为保存结果未知，锁定重发；「回读核对」仅发 GET，并保留草稿供比较，
 失败时不解除锁定，也不会自动重发 PUT。离开设置时取消读取；迟到响应不能覆盖新页面或读取期间编辑的草稿。
@@ -372,7 +372,7 @@ CI=1 PLAYWRIGHT_PORT=5175 npm run test:e2e -- e2e/settings.spec.ts --workers=2
 ```
 
 覆盖目录刷新发现新模型、部分来源可用、目录失败时保留草稿和旧值，截图为 `catalog-{partial,failure}-{1440,390}.png`。
-另覆盖模型清空、四项保存/重载、`mid` 预选及原值保留、按模型过滤与切换兼容性、目录外当前值保留、冲突、读取/校验/权限错误、未知写入回读且不重发、
+另覆盖模型清空、按 agent 保存和重载模型配置、`mid` 预选及原值保留、按模型过滤与切换兼容性、目录外当前值保留、冲突、读取/校验/权限错误、未知写入回读且不重发、
 迟到读取隔离、hash 与浏览器导航、看板搜索/手机阶段和原有会话缓存。
 1440px / 390px 默认、选择后、保存成功、读取失败、未知写入和冲突截图名为
 `code-agent-settings-compact-{default,selected,saved,read-error,unknown,conflict}-{width}.png`。

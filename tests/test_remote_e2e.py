@@ -15,7 +15,7 @@ from app.contracts.receipts import decode_result_inbox
 from app.controler.api import create_app
 from app.controler.workers.transport import serve_worker
 from app.controler.workflow.service import ControlService
-from app.domain.models import DeliveryState, FlowState, JobState
+from app.domain.models import AgentModelSettings, DeliveryState, FlowState, JobState
 from app.github import GitHubError, GitHubErrorKind, RemoteRef
 from app.github import pull_requests as pr_api
 from app.github import repositories as repo_api
@@ -193,7 +193,10 @@ async def test_console_detail_keeps_the_completed_workspace_snapshot(store, remo
 async def test_control_gateway_and_worker_client_complete_one_remote_job(store, remote_flow, skill_repository, monkeypatch):
     settings = SettingsStore(store.database)
     settings.update(
-        "codex-wire-model", "anthropic/claude-opus-5-5", codex_effort="ultra", amp_effort="low", expected_revision=0,
+        {
+            "codex": AgentModelSettings(model="codex-wire-model", effort="ultra"),
+            "amp": AgentModelSettings(model="anthropic/claude-opus-5-5", effort="low"),
+        }, expected_revision=0,
     )
     settings.set_value(TextSetting.SKILL_REPOSITORY, "owner/skills", expected=None)
     published = skill_repository / "style/SKILL.md"

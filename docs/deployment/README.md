@@ -77,8 +77,8 @@ serve 和 worker 需协调升级到 wire31，以传递网页任务附图。数�
 wire26 独立登记 worker 的 Codex / Amp 类型，并随 assignment 下发全局编码模型和推理强度默认值；
 升级前 drain 并收敛在途执行和未决回执，再成组更新两端。启动时幂等新增 `runtime_settings`
 配置表和 nullable `workers.coding_agent` 列；旧 worker 类型待重新注册后补齐，不从 inference 猜测。
-通过 `/console/#settings` 下拉框保存 Codex / Amp 模型与推理强度，仅影响后续新建编码会话；
-数据库初始化幂等增加 nullable `codex_effort` / `amp_effort`，已有模型值和 revision 保留。
+通过 `/console/#settings` 下拉框保存 Codex / Amp / agy 模型与推理强度，仅影响后续新建编码会话；
+数据库启动时自动新增 `runtime_settings.models` JSONB 列，初始值为 `{}`，沿用已有 revision。旧字段留存并停止读写。升级后如需沿用原先的模型偏好，请刷新控制台并重新保存。
 强度为空沿用原生默认；Amp 指定强度前须选择具体模型。Amp 使用
 `provider/name`，worker 镜像中的 CLI 已固定到 `0.0.1794672034-g01d6fa`。直接运行 worker 的
 专用账号也须安装该版本，模型权限和原生恢复仍需实际验收；CLI 目录不验证账号可用性，不更改独立 inference / Judge。
