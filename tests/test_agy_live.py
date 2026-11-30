@@ -9,12 +9,20 @@ from pathlib import Path
 import pytest
 
 from app.contracts.conversation import HistoryQuery
-from app.contracts.protocol import InitialTaskResult, RevisionTask, RevisionTaskResult, Succeeded
+from app.contracts.protocol import (
+    FlowSearchPage,
+    FlowSearchQuery,
+    InitialTaskResult,
+    RevisionTask,
+    RevisionTaskResult,
+    Succeeded,
+)
 from app.domain.delivery_models import PreparedDelivery
-from app.domain.models import JobState, VcsKind, utcnow
+from app.domain.models import JobState, ReviewItemKind, VcsKind, utcnow
 from app.domain.review_models import ReviewFeedback
 from app.worker.execution.agy import AgyAgent
 from app.worker.execution.executor import InitialCodingOutput, WorkerExecutor
+from app.worker.execution.vcs import VcsOutcome
 from tests.test_worker_executor import assignment_secret
 from tests.test_worker_executor import (
     initial_workspace as initial_workspace,  # noqa: PLC0414 -- fixture re-export
@@ -40,11 +48,17 @@ async def test_agy_delivers_and_revises_with_real_cli(tmp_path: Path, initial_wo
     assignment.model = os.getenv("AGENTFLOW_TEST_AGY_MODEL")
     agent = AgyAgent(trusted_host=True)
     executor = WorkerExecutor(tmp_path, agent, worker_id=pool.worker_id, state=journal, workspaces=pool)
-    calls = []
+    calls: list[tuple[str, str]] = []
 
     class Delivery:
-        async def call_tool(self, name, arguments, *, call_id, vcs_outcome):
+        async def search_flows(self, query: FlowSearchQuery) -> FlowSearchPage:
+            return FlowSearchPage(items=[], counts={}, next_cursor=None, has_more=False)
+
+        async def call_tool(
+            self, name: str, arguments: dict[str, object], *, call_id: str | None = None, vcs_outcome: VcsOutcome,
+        ) -> PreparedDelivery:
             assert name == "flow.open_pr" and arguments["title"] and arguments["body"]
+            assert call_id
             calls.append((call_id, vcs_outcome.commit_sha))
             return PreparedDelivery(head_sha=vcs_outcome.commit_sha, delivery_version=1)
 
@@ -71,7 +85,7 @@ async def test_agy_delivers_and_revises_with_real_cli(tmp_path: Path, initial_wo
     journal.record_terminal(Succeeded(job_id=assignment.job_id, assignment_token=assignment.assignment_token,
                                       result=first))
     journal.acknowledge(assignment.job_id, JobState.DONE)
-    feedback = ReviewFeedback(item_id=1, version=2, github_id=17, kind="inline", author="reviewer",
+    feedback = ReviewFeedback(item_id=1, version=2, github_id=17, kind=ReviewItemKind.INLINE, author="reviewer",
                               path="counter.py", updated_at=utcnow(),
                               body="Support increment(value, amount=1). Run a check for increment(4, 3) == 7.")
     revision = RevisionTask(flow_id=task.flow_id, attempt_id=task.attempt_id, batch_id=1, repo=task.repo,
