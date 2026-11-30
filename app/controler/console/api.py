@@ -9,7 +9,7 @@ from fastapi import APIRouter, Depends, Path, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.contracts.catalog import CatalogGroup
+from app.contracts.catalog import MODEL_EFFORTS, CatalogGroup
 from app.contracts.console import (
     ActivityPage,
     AppendAgentTaskRequest,
@@ -209,12 +209,18 @@ async def update_skill_repository(request: Request, body: UpdateSkillRepositoryR
 @router.put("/settings", include_in_schema=False, dependencies=[Depends(_require_same_origin_json)])
 async def update_settings(request: Request, body: UpdateSettingsRequest) -> CodingModelSettings:
     runtime: ServerRuntime = request.app.state.runtime
+    store = SettingsStore(runtime.database)
+    legacy = {agent: entry for agent, entry in body.models.items()
+              if entry.effort is not None and entry.effort not in MODEL_EFFORTS}
     try:
-        return await runtime.console.db(partial(
-            SettingsStore(runtime.database).update, body.codex_model, body.amp_model,
-            codex_effort=body.codex_effort, amp_effort=body.amp_effort,
-            expected_revision=body.expected_revision,
-        ))
+        if legacy:
+            # A full-form save can echo an old effort when editing another backend.
+            saved = await runtime.console.db(store.get)
+            if saved.revision != body.expected_revision:
+                raise SettingsConflict
+            if any(saved.models.get(agent) != entry for agent, entry in legacy.items()):
+                raise ConsoleFailure("unsupported_model_effort", 422)
+        return await runtime.console.db(partial(store.update, body.models, expected_revision=body.expected_revision))
     except SettingsConflict as error:
         raise ConsoleFailure("settings_conflict") from error
 

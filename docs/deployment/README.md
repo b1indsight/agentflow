@@ -60,7 +60,7 @@ Judge 配置只提供给 control，在 serve 的 `.env` 配置 `AGENTFLOW_JUDGE_
 其就绪、推理槽空闲且能力匹配时优先领取；未配置、半配、忙或其他条件不满足时选普通 worker。
 若只希望使用 Codex/Amp，清空 control 的 model/key/base 三项。预检失败只记录安全分类，不注册 bub。
 总预算沿用 `AGENTFLOW_JUDGE_TIMEOUT_SECONDS`（默认 60 秒），包含排队、最多 3 次授权派发、通信与退避，
-截止和次数持久化；清理可有有界余量，但超过预算的答案不再接纳。worker 无需 bub key，使用 `AGENTFLOW_CODING_AGENT=codex|amp`
+截止和次数持久化；清理可有有界余量，但超过预算的答案不再接纳。worker 无需 bub key，使用 `AGENTFLOW_CODING_AGENT=codex|amp|agy`
 及对应专用账号的原生认证、trusted-host 和隔离配置。能力登记只检查本机可执行文件和目录，
 不证明 provider 登录、额度或外部服务可用。
 
@@ -77,8 +77,8 @@ serve 和 worker 需协调升级到 wire31，以传递网页任务附图。数�
 wire26 独立登记 worker 的 Codex / Amp 类型，并随 assignment 下发全局编码模型和推理强度默认值；
 升级前 drain 并收敛在途执行和未决回执，再成组更新两端。启动时幂等新增 `runtime_settings`
 配置表和 nullable `workers.coding_agent` 列；旧 worker 类型待重新注册后补齐，不从 inference 猜测。
-通过 `/console/#settings` 下拉框保存 Codex / Amp 模型与推理强度，仅影响后续新建编码会话；
-数据库初始化幂等增加 nullable `codex_effort` / `amp_effort`，已有模型值和 revision 保留。
+通过 `/console/#settings` 下拉框保存 Codex / Amp / agy 模型与推理强度，仅影响后续新建编码会话；
+数据库启动时自动新增 `runtime_settings.models` JSONB 列，初始值为 `{}`，沿用已有 revision。旧字段留存并停止读写。升级后如需沿用原先的模型偏好，请刷新控制台并重新保存。
 强度为空沿用原生默认；Amp 指定强度前须选择具体模型。Amp 使用
 `provider/name`，worker 镜像中的 CLI 已固定到 `0.0.1794672034-g01d6fa`。直接运行 worker 的
 专用账号也须安装该版本，模型权限和原生恢复仍需实际验收；CLI 目录不验证账号可用性，不更改独立 inference / Judge。
@@ -123,7 +123,7 @@ uv run agentflow workers
 
 为 worker 使用专用 OS 账号及独立应用检出目录，执行 `uv sync --locked`。确保该账号不能读取
 control 的 `.env`、App 私钥和隧道凭据。仅换终端或更换 repo 目录不等同于账号隔离。
-Codex 和 Amp 都按 `FULL_ACCESS` 执行；路径与 TCP 策略只能独立判定，没有受限部署开关，
+Codex、Amp 和 agy 都按 `FULL_ACCESS` 执行；路径与 TCP 策略只能独立判定，没有受限部署开关，
 也不会拦截进程访问文件或网络。请继续在部署层提供隔离。
 在 worker 账号下，将下列配置填入自己创建的私有文件（例如 `~/.config/agentflow/worker.env`），
 文件仅包含 shell 变量赋值，权限设置为 `600`；替换 token、模型和 API key 占位符：
@@ -137,13 +137,18 @@ AGENTFLOW_WORKER_ROOT=~/.agentflow/workers/worker-1
 AGENTFLOW_WORKER_REPO_WORKSPACE_LIMIT=2
 AGENTFLOW_TRUSTED_HOST_EXECUTION=true
 AGENTFLOW_EXECUTION_ISOLATION=dedicated-account
-# 默认 codex；仅在该空闲 worker 明确采用 Amp 时改为 amp。
+# 默认 codex；可在空闲 worker 上改为 amp 或 agy。
 AGENTFLOW_CODING_AGENT=codex
+AGENTFLOW_AGY_RUN_TIMEOUT_SECONDS=1200
 AGENTFLOW_AMP_RUN_TIMEOUT_SECONDS=1200
 AGENTFLOW_CODEX_RUN_TIMEOUT_SECONDS=1200
 ```
 
-两个 `*_RUN_TIMEOUT_SECONDS` 均为编码的**空闲**秒数，默认 1200，必须为正有限值。
+选择 `agy` 时，先在 Worker 的 PATH 中安装并配置 Antigravity CLI。可在控制台「设置」选择该 Worker 的 `agy models` 返回的模型和推理强度；未指定时使用 CLI 默认值。Worker 用 `agy -p` 执行任务，通过会话 ID 续接修订。Flow 的 HTTP MCP 配置按作业生成在仓库外。控制台的会话历史直接分页读取该 Worker 账号的本地 agy 日志，已有会话只要保留了日志也可查询。[会话历史的数据来源](../architecture/conversation-api.md) · [CLI 无界面模式](https://antigravity.google/docs/cli/headless/) · [额外工作目录的配置发现规则](https://antigravity.google/docs/customization-discovery/)
+
+在已配置 agy 的 Worker 账号下，从仓库根目录运行 `AGENTFLOW_TEST_LIVE_AGY=1 uv run pytest -q tests/test_agy_live.py` 可验收真实 CLI。测试会消耗模型配额，可用 `AGENTFLOW_TEST_AGY_MODEL` 指定本机 `agy models` 中的模型。它在临时 Git 仓库执行首轮编码和同会话修订，核对本地远端的提交、Flow MCP 回执和评审项编号。GitHub 接收 PR 的步骤使用测试替身。
+
+各后端的 `*_RUN_TIMEOUT_SECONDS` 均为编码的**空闲**秒数，默认 1200，必须为正有限值。
 直接 CLI stdout/stderr 读到非空新数据即续期（包括半行、工具调用/结果和进度）；连续
 20 分钟无新输出才终止，持续输出没有编码总时限。worker 心跳、历史查询、EOF 和进程存活
 不续期；静默工具仍可能超时，持续诊断输出也算活动。历史导出 20 秒、VCS 单命令 30 秒
@@ -242,7 +247,7 @@ worker 身份可访问的位置。Amp 不再提供替代用户配置的 `--setti
 INITIAL 使用当前 endpoint 和 token 引用；无当前 broker 的 REVISION/fallback 使用
 `http://127.0.0.1:0/mcp` 替换旧 endpoint，并移除旧 token。此路径沿用不可连接的端口，
 没有设置原生 `disabled` 字段：CLI 会重试并显示 `flow` 连接错误，其他 MCP
-仍可连接。Codex 沿用 `enabled=false`。不要把已有自定义 server 命名为 `flow`。
+仍可连接。Codex 使用 `enabled=false`。agy 在附加目录写入本轮配置，没有授权时将该条目标为 `disabled`。agy 1.5.20 仍可能向项目或用户配置中的同名服务发送初始化和工具列表请求，请将 `flow` 名称专用于 Worker。
 
 用户的工具禁用、MCP 权限与 workspace 审批继续交给原生 CLI；worker 不自动批准或覆写
 这些规则。配置损坏、缺凭据或必要工具被禁止时，不扩大权限或重放未知执行。

@@ -4,8 +4,9 @@ from enum import StrEnum
 
 from psycopg import sql
 from psycopg.rows import class_row
+from psycopg.types.json import Jsonb
 
-from app.domain.models import CodingModelSettings
+from app.domain.models import AgentModelSettings, CodingModelSettings
 from app.persistence.records import required
 from app.persistence.repository import Repository
 
@@ -43,18 +44,17 @@ class SettingsStore(Repository):
     def get(self) -> CodingModelSettings:
         with self._db.connection() as connection:
             return required(connection.cursor(row_factory=class_row(CodingModelSettings)).execute(
-                "SELECT codex_model,amp_model,codex_effort,amp_effort,revision FROM runtime_settings WHERE id=1",
+                "SELECT models,revision FROM runtime_settings WHERE id=1",
             ).fetchone())
 
     def update(
-        self, codex_model: str | None, amp_model: str | None, *,
-        codex_effort: str | None, amp_effort: str | None, expected_revision: int,
+        self, models: dict[str, AgentModelSettings], *, expected_revision: int,
     ) -> CodingModelSettings:
         with self._db.connection() as connection:
             row = connection.cursor(row_factory=class_row(CodingModelSettings)).execute(
-                "UPDATE runtime_settings SET codex_model=%s,amp_model=%s,codex_effort=%s,amp_effort=%s,revision=revision+1"
-                " WHERE id=1 AND revision=%s RETURNING codex_model,amp_model,codex_effort,amp_effort,revision",
-                (codex_model, amp_model, codex_effort, amp_effort, expected_revision),
+                "UPDATE runtime_settings SET models=%s,revision=revision+1 WHERE id=1 AND revision=%s "
+                "RETURNING models,revision",
+                (Jsonb({agent: settings.model_dump() for agent, settings in models.items()}), expected_revision),
             ).fetchone()
             if row is None:
                 raise SettingsConflict

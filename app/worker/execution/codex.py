@@ -8,7 +8,6 @@ import json
 import os
 import re
 import signal
-import stat
 import tempfile
 import threading
 from collections.abc import Mapping
@@ -32,13 +31,14 @@ from app.domain.models import (
     CodingExecutionResult,
     SessionUnavailable,
 )
-from app.worker.coding_agent import AgentPrompt, CodingAgent, cli_prompt
+from app.worker.coding_agent import AgentPrompt, CodingAgent, cli_prompt, resolve_session_file
 from app.worker.execution.credentials import (
     credential_values,
     git_credential_environment,
     inherited_agent_environment,
 )
 from app.worker.execution.gh import github_environment
+from app.worker.execution.history_file import MAX_LINE, MAX_PAGE, MAX_SCAN, open_history_file
 from app.worker.execution.idle import wait_for_inactivity
 from app.worker.execution.input_images import write_images
 from app.worker.execution.permissions import (
@@ -52,9 +52,6 @@ from app.worker.model_catalog import read_model_catalog
 from app.worker.state.file_links import FileLinks
 
 CODEX_BIN = "codex"
-MAX_LINE = 256 * 1024
-MAX_SCAN = 8 * 1024 * 1024
-MAX_PAGE = 256 * 1024
 
 
 class _OutputLimit(Exception):
@@ -170,14 +167,12 @@ class CodexAgent(CodingAgent):
         """Resolve relative links against the Codex session before registering the file identity."""
         if session_id is not None and isinstance(source, Path) and not source.is_absolute():
             try:
-                root = self._history.working_directory(session_id).resolve(strict=True)
-                source = (root / source).resolve(strict=True)
-                if not source.is_relative_to(root):
-                    raise FileFailure("file_unreadable")
+                root = self._history.working_directory(session_id)
             except FileNotFoundError:
                 raise FileFailure("file_not_found") from None
             except (ConversationFailure, OSError, ValueError, RuntimeError):
                 raise FileFailure("file_unreadable") from None
+            source = resolve_session_file(root, source)
         return super().register_file(source, files)
 
     async def _run(
@@ -383,7 +378,7 @@ class CodexHistory:
         path = self._path(session_id)
         if path is None:
             raise FileFailure("file_not_found")
-        with self._open(path) as file:
+        with open_history_file(self.root, path) as file:
             _, payload = self._read_metadata(file, session_id)
         cwd = payload.get("cwd")
         if not isinstance(cwd, str) or not Path(cwd).is_absolute():
@@ -410,7 +405,7 @@ class CodexHistory:
             if query.cursor is not None:
                 raise ConversationFailure("cursor_invalid")
             return HistoryPage(session_id=query.session_id, status="not_found")
-        with self._open(path) as file:
+        with open_history_file(self.root, path) as file:
             identity = self._seek_history(file, query)
             return self._read_page(file, query, identity)
 
@@ -464,24 +459,6 @@ class CodexHistory:
                 break
         page.next_cursor = query.cursor_at(offset, identity)
         return page
-
-    def _open(self, path: Path) -> BinaryIO:
-        # Resolve each component with no-follow opens: checking resolve() alone has a
-        # race if a writable directory is replaced by a symlink between check and open.
-        parts = path.relative_to(self.root).parts
-        directory = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            for part in parts[:-1]:
-                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
-                os.close(directory)
-                directory = child
-            descriptor = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
-        finally:
-            os.close(directory)
-        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
-            os.close(descriptor)
-            raise ConversationFailure("history_unreadable")
-        return os.fdopen(descriptor, "rb")
 
     @staticmethod
     def _has_complete_line(file: BinaryIO) -> bool:

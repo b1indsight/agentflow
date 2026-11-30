@@ -155,7 +155,7 @@ CREATE TABLE IF NOT EXISTS workers (
   last_assigned_at TIMESTAMPTZ,
   last_error TEXT,
   last_disconnect_reason TEXT,
-  coding_agent TEXT CHECK (coding_agent IN ('codex','amp')),
+  coding_agent TEXT CHECK (coding_agent IN ('codex','amp','agy')),
   execute BOOLEAN NOT NULL DEFAULT TRUE,
   inference JSONB,
   current_inference_job_id BIGINT REFERENCES jobs(id),
@@ -351,6 +351,9 @@ CREATE INDEX IF NOT EXISTS ix_projects_due ON project_projections(next_at,id) WH
 
 # These declarations also apply to existing v3 databases when the column is absent.
 COLUMN_ADDITIONS = {
+    ("runtime_settings", "models"): "ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS models JSONB NOT NULL DEFAULT '{}'::jsonb",
+    ("runtime_settings", "agy_model"): "ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS agy_model TEXT",
+    ("runtime_settings", "agy_effort"): "ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS agy_effort TEXT",
     ("amp_thread_archives", "thread_id"): "CREATE TABLE IF NOT EXISTS amp_thread_archives ("
         "worker_id TEXT NOT NULL, thread_id TEXT NOT NULL, PRIMARY KEY(worker_id,thread_id))",
     ("flows", "child_flow_id"): "ALTER TABLE flows ADD COLUMN IF NOT EXISTS child_flow_id BIGINT REFERENCES flows(id)",

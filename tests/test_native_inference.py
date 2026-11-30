@@ -11,12 +11,27 @@ import pytest
 
 from app.domain.inference_models import InferenceMessage
 from app.domain.models import CodingExecutionResult
+from app.worker.execution.agy import AgyAgent
 from app.worker.execution.amp_agent import AmpCodingAgent
 from app.worker.execution.codex import CodexAgent
 from tests.test_amp_driver import THREAD, stream
 
+DRIVERS = {"codex": CodexAgent, "amp": AmpCodingAgent, "agy": AgyAgent}
+NATIVE = THREAD.removeprefix("T-")
+SESSIONS = {"codex": "session-1", "amp": THREAD, "agy": f"agy-{NATIVE}"}
 
-@pytest.mark.parametrize("backend", ["codex", "amp"])
+
+def agy_stream(answer):
+    events = [
+        {"event": "init", "conversation_id": NATIVE},
+        {"event": "step_update", "step_update": {"conversation_id": NATIVE, "text_delta": "x" * 4096}},
+        {"event": "result", "result": {"conversation_id": NATIVE, "status": "SUCCESS",
+                                      "response": answer, "structured_output": json.loads(answer)}},
+    ]
+    return b"\n".join(json.dumps(entry).encode() for entry in events)
+
+
+@pytest.mark.parametrize("backend", DRIVERS)
 @pytest.mark.parametrize("resume", [False, True])
 async def test_schema_calls_use_existing_cwd_and_clean_only_owned_files(monkeypatch, tmp_path, backend, resume):
     spawn = asyncio.create_subprocess_exec
@@ -44,6 +59,14 @@ async def test_schema_calls_use_existing_cwd_and_clean_only_owned_files(monkeypa
             if not resume:
                 assert args[2].startswith("Return only the requested result") and evidence in args[2]
             script = f"open({args[args.index('-o') + 1]!r},'w').write('{{\"caller_owned\":true}}')"
+        elif backend == "agy":
+            assert ("--conversation" in args) == resume
+            assert Path(args[args.index("--json-schema") + 1]) == schema
+            config = Path(args[args.index("--add-dir") + 1]) / ".agents/mcp_config.json"
+            assert json.loads(config.read_text())["mcpServers"]["flow"]["disabled"]
+            if not resume:
+                assert evidence in args[args.index("-p") + 1]
+            script = f"import sys; sys.stdout.buffer.write({agy_stream('{"caller_owned":true}')!r})"
         else:
             assert ("continue" in args) == resume
             assert "127.0.0.1:0/mcp" in " ".join(args)
@@ -54,12 +77,12 @@ async def test_schema_calls_use_existing_cwd_and_clean_only_owned_files(monkeypa
         return await spawn(sys.executable, "-c", script, **kwargs)
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", cli)
-    agent = (CodexAgent if backend == "codex" else AmpCodingAgent)(trusted_host=True)
+    agent = DRIVERS[backend](trusted_host=True)
     options = {"output_schema": {"type": "object"}, "max_output_bytes": 64, "timeout_seconds": 10}
     for _ in range(2):
-        result = (await agent.resume(THREAD if backend == "amp" else "session-1", "Answer", cwd=tmp_path, **options)
+        result = (await agent.resume(SESSIONS[backend], "Answer", cwd=tmp_path, **options)
                   if resume else await agent.start(messages, tmp_path, **options))
-        assert result.exit_code == 0 and result.last_message == '{"caller_owned":true}'
+        assert result.exit_code == 0 and json.loads(result.last_message) == {"caller_owned": True}
         assert result.backend == backend
     assert len(schemas) == 2 and schemas[0] != schemas[1]
     assert all(not schema.exists() for schema in schemas)
@@ -68,7 +91,7 @@ async def test_schema_calls_use_existing_cwd_and_clean_only_owned_files(monkeypa
     assert (native / "settings.json").read_text() == "caller-owned settings"
 
 
-@pytest.mark.parametrize("backend", ["codex", "amp"])
+@pytest.mark.parametrize("backend", DRIVERS)
 @pytest.mark.parametrize("stop", ["timeout", "cancel"])
 async def test_total_budget_joins_child_cleanup_before_deleting_schema(monkeypatch, tmp_path, backend, stop):
     # An active CLI continually renews its idle timer; the caller's total deadline must still win.
@@ -92,7 +115,7 @@ async def test_total_budget_joins_child_cleanup_before_deleting_schema(monkeypat
         return child
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", cli)
-    agent = (CodexAgent if backend == "codex" else AmpCodingAgent)(trusted_host=True, timeout=10)
+    agent = DRIVERS[backend](trusted_host=True, timeout=10)
     options = {"output_schema": {"type": "object"}, "timeout_seconds": .3 if stop == "timeout" else 10}
     running = asyncio.create_task(agent.start("Answer", tmp_path, **options))
     try:
@@ -114,7 +137,7 @@ async def test_total_budget_joins_child_cleanup_before_deleting_schema(monkeypat
         os.kill(children[0].pid, 0)
 
 
-@pytest.mark.parametrize("backend", ["codex", "amp"])
+@pytest.mark.parametrize("backend", DRIVERS)
 async def test_flooded_native_pipe_is_drained_before_output_limit_is_reported(monkeypatch, tmp_path, backend):
     spawn = asyncio.create_subprocess_exec
     children = []
@@ -126,7 +149,7 @@ async def test_flooded_native_pipe_is_drained_before_output_limit_is_reported(mo
         return child
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", cli)
-    agent = (CodexAgent if backend == "codex" else AmpCodingAgent)(trusted_host=True)
+    agent = DRIVERS[backend](trusted_host=True)
     try:
         result = await asyncio.wait_for(agent.start(
             "Answer", tmp_path, output_schema={"type": "object"}, timeout_seconds=10,
@@ -139,7 +162,7 @@ async def test_flooded_native_pipe_is_drained_before_output_limit_is_reported(mo
     assert not list(tmp_path.iterdir())
 
 
-@pytest.mark.parametrize("backend", ["codex", "amp"])
+@pytest.mark.parametrize("backend", DRIVERS)
 async def test_final_budget_is_call_local_and_separate_from_native_streams(monkeypatch, tmp_path, backend):
     spawn = asyncio.create_subprocess_exec
     answer = json.dumps("答" * 16, ensure_ascii=False)  # 50 UTF-8 bytes, not 18 characters.
@@ -148,6 +171,8 @@ async def test_final_budget_is_call_local_and_separate_from_native_streams(monke
         if backend == "codex":
             script = (f"from pathlib import Path; Path({args[args.index('-o') + 1]!r}).write_text({answer!r}); "
                       "print('x'*4096)")
+        elif backend == "agy":
+            script = f"import sys; sys.stdout.buffer.write({agy_stream(answer)!r})"
         else:
             events = stream(result=answer).split(b"\n")
             events.insert(1, json.dumps({"type": "assistant", "content": "x" * 4096}).encode())
@@ -155,7 +180,7 @@ async def test_final_budget_is_call_local_and_separate_from_native_streams(monke
         return await spawn(sys.executable, "-c", script, **kwargs)
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", cli)
-    agent = (CodexAgent if backend == "codex" else AmpCodingAgent)(trusted_host=True, max_output_bytes=32)
+    agent = DRIVERS[backend](trusted_host=True, max_output_bytes=32)
     output, small = await asyncio.gather(
         agent.start("Answer", tmp_path, output_schema={"type": "string"}, max_output_bytes=64),
         agent.start("Small coding answer", tmp_path, max_output_bytes=16),
@@ -163,7 +188,7 @@ async def test_final_budget_is_call_local_and_separate_from_native_streams(monke
     assert output.last_message == answer and output.exit_code == 0
     assert small.failure_kind == "output_limit"
     default = await agent.start("Default budget", tmp_path)
-    session = THREAD if backend == "amp" else "session-1"
+    session = SESSIONS[backend]
     resumed = await agent.resume(session, "Resume budget", cwd=tmp_path)
     larger = await agent.resume(session, "Larger budget", cwd=tmp_path, max_output_bytes=64)
     assert default.failure_kind == resumed.failure_kind == "output_limit"

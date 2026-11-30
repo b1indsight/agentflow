@@ -213,7 +213,7 @@ FULL_ACCESS = PermissionProfile()
 
 
 def require_supported_permissions(
-    profile: PermissionProfile, *, agent: Literal["Codex", "Amp"]
+    profile: PermissionProfile, *, agent: Literal["Codex", "Amp", "Agy"]
 ) -> None:
     """Reject restricted execution until the adapter has an enforcement backend."""
     if not profile.is_unrestricted:

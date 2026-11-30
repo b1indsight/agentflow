@@ -1,0 +1,143 @@
+"""Antigravity CLI compact transcript fixtures for live and existing conversations."""
+
+import json
+import sqlite3
+from pathlib import Path
+
+import pytest
+
+from app.contracts.conversation import ConversationFailure, HistoryQuery
+from app.contracts.files import FileFailure
+from app.worker.execution import agy_history
+from app.worker.execution.agy import AgyAgent
+from app.worker.state.file_links import FileLinks
+
+UUID = "055a398f-db14-4c5f-abbb-1bf03f8120a7"
+SESSION = f"agy-{UUID}"
+
+
+@pytest.fixture
+def transcript(tmp_path, monkeypatch):
+    monkeypatch.delenv("ANTIGRAVITY_APP_DATA_DIR", raising=False)
+    monkeypatch.setenv("ANTIGRAVITY_GEMINI_DIR", str(tmp_path))
+    path = tmp_path / "antigravity-cli" / "brain" / UUID / ".system_generated/logs/transcript.jsonl"
+    path.parent.mkdir(parents=True)
+    return path
+
+
+def page(cursor=None, limit=100):
+    return agy_history.read_agy_history(HistoryQuery(session_id=SESSION, cursor=cursor, limit=limit))
+
+
+def test_page_through_public_messages_and_parallel_calls(transcript, monkeypatch):
+    # One planner step can produce several display items spanning page boundaries.
+    monkeypatch.setenv("GEMINI_API_KEY", "private-token")
+    rows = [
+        {"type": "CONVERSATION_HISTORY", "source": "SYSTEM", "content": "hidden summary"},
+        {"type": "USER_INPUT", "source": "USER_EXPLICIT",
+         "content": "<USER_REQUEST>Check it</USER_REQUEST>\n<ADDITIONAL_METADATA>hidden</ADDITIONAL_METADATA>"},
+        {"type": "PLANNER_RESPONSE", "source": "MODEL", "step_index": 2, "thinking": "hidden reasoning",
+         "content": "Checking", "created_at": "2026-11-29T12:00:00Z", "tool_calls": [
+             {"name": "run_command", "args": {"cmd": "use private-token"}},
+             {"name": "view_file", "args": {"path": "README.md"}},
+         ]},
+        {"type": "RUN_COMMAND", "source": "MODEL", "step_index": 3, "content": "output",
+         "truncated_fields": ["content"]},
+        {"type": "GENERIC", "source": "MODEL", "step_index": 4, "status": "ERROR", "error": "file missing"},
+    ]
+    transcript.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    complete = page()
+    assert [(i.role, i.kind) for i in complete.items] == [
+        ("user", "message"), ("assistant", "message"), ("assistant", "tool_call"), ("assistant", "tool_call"),
+        ("tool", "tool_result"), ("tool", "tool_result"),
+    ]
+    user, assistant, cmd, view, output, error = complete.items
+    assert user.content.text == "Check it"
+    assert assistant.timestamp == "2026-11-29T12:00:00Z"
+    assert cmd.content.name == "run_command" and json.loads(cmd.content.arguments) == {"cmd": "use [REDACTED]"}
+    assert cmd.call_id == output.call_id and view.call_id == error.call_id and cmd.call_id != view.call_id
+    assert output.truncated and error.content.text == "file missing"
+    assert "hidden" not in complete.model_dump_json()
+    cursor = None
+    for index, item in enumerate(complete.items):
+        segment = page(cursor, limit=1)
+        assert segment.items == [item] and segment.has_more == (index < len(complete.items) - 1)
+        cursor = segment.next_cursor
+    assert not page(cursor).items
+
+
+def test_cursor_survives_append_and_rejects_replacement(transcript):
+    # A resume can start writing before its last line becomes readable.
+    assert page().status == "not_found"
+    transcript.write_bytes(b'{"type":"USER_INPUT","content":"first"}\n{"type":"PLANNER_RESPONSE"')
+    first = page()
+    assert not first.has_more and len(first.items) == 1
+    with transcript.open("ab") as writer:
+        writer.write(b',"content":"second"}\n')
+    assert [i.content.text for i in page(first.next_cursor).items] == ["second"]
+    transcript.rename(transcript.with_suffix(".old"))
+    transcript.write_bytes(transcript.with_suffix(".old").read_bytes())
+    with pytest.raises(ConversationFailure, match="cursor_invalid"):
+        page(first.next_cursor)
+
+
+def test_edit_to_partly_consumed_step_invalidates_cursor(transcript):
+    row = {"type": "PLANNER_RESPONSE", "content": "answer", "tool_calls": [{"name": "view_file"}]}
+    transcript.write_text(json.dumps(row) + "\n")
+    first = page(limit=1)
+    assert first.has_more
+    transcript.write_text(json.dumps(dict(row, content="edited")) + "\n")
+    with pytest.raises(ConversationFailure, match="cursor_invalid"):
+        page(first.next_cursor)
+
+
+def test_rejects_symlinks_and_invalid_or_oversized_records(transcript, tmp_path):
+    # A worker with access to other files must stay within this session's log.
+    outside = tmp_path / "other.jsonl"
+    outside.write_text('{"type":"USER_INPUT","content":"another session"}\n')
+    transcript.symlink_to(outside)
+    with pytest.raises(ConversationFailure, match="history_unreadable"):
+        page()
+    transcript.unlink()
+    transcript.write_text("invalid json\n")
+    with pytest.raises(ConversationFailure, match="history_unreadable"):
+        page()
+    transcript.write_bytes(b"x" * (agy_history.MAX_LINE + 1))
+    with pytest.raises(ConversationFailure, match="history_limit"):
+        page()
+
+
+def test_scan_budget_advances_past_unknown_steps(transcript, monkeypatch):
+    # Polling a new CLI's unrecognized step must neither expose its payload nor hide later replies.
+    unknown = b'{"source":"MODEL","type":"NEW_STEP","content":"private"}\n'
+    transcript.write_bytes(unknown + b'{"type":"PLANNER_RESPONSE","content":"done"}\n')
+    monkeypatch.setattr(agy_history, "MAX_SCAN", len(unknown))
+    first = page()
+    assert first.status == "unsupported" and first.has_more and not first.items
+    second = page(first.next_cursor)
+    assert [i.content.text for i in second.items] == ["done"] and not second.has_more
+
+
+async def test_register_and_read_links_from_primary_workspace(tmp_path, monkeypatch):
+    # agy saves --add-dir MCP and image directories after the checkout. A history link
+    # must still open the checkout file after a worker restart or a newer conversation.
+    monkeypatch.setenv("ANTIGRAVITY_APP_DATA_DIR", str(tmp_path))
+    checkout = tmp_path / "project with spaces"
+    checkout.mkdir()
+    (checkout / "report").write_text("report")
+    (tmp_path / "report").write_text("unrelated")
+    (checkout / "escape").symlink_to(tmp_path / "report")
+    with sqlite3.connect(tmp_path / "conversation_summaries.db") as conn:
+        conn.execute("CREATE TABLE conversation_summaries (conversation_id TEXT, workspace_uris TEXT)")
+        conn.execute("INSERT INTO conversation_summaries VALUES (?,?)",
+                     (UUID, json.dumps([checkout.as_uri(), tmp_path.as_uri()])))
+    files = FileLinks(tmp_path)
+    agent = AgyAgent()
+    relative = agent.register_file(Path("report"), files, session_id=SESSION)
+    assert agent.register_file(checkout / "report", files) == relative
+    owner, source = FileLinks(tmp_path).lookup(relative)
+    assert owner == "agy" and await AgyAgent().read_file(source, root=tmp_path) == b"report"
+    with pytest.raises(FileFailure):
+        agent.register_file(Path("escape"), files, session_id=SESSION)
+    with pytest.raises(FileFailure):
+        agent.register_file(Path("report"), files, session_id=SESSION.replace("055a", "155a"))

@@ -75,20 +75,20 @@ def test_settings_are_owner_only_durable_and_reject_stale_tabs(console_runtime, 
     from app.persistence.database import Database
     from app.persistence.settings import SettingsStore
 
-    payload = {
-        "codex_model": " gpt-custom ", "amp_model": amp_model,
-        "codex_effort": "ultra", "amp_effort": "xhigh", "expected_revision": 0,
+    models = {
+        "codex": {"model": " gpt-custom ", "effort": "max"},
+        "amp": {"model": amp_model, "effort": "xhigh"},
+        "agy": {"model": " gemini-4-neon ", "effort": "high"},
+        "future-acp": {"model": "custom/model", "effort": "low"},
     }
+    payload = {"models": models, "expected_revision": 0}
     with TestClient(create_app(console_runtime)) as client:
         assert client.get("/api/settings").status_code == 401
         assert client.put("/api/settings", json=payload).status_code == 401
         headers = console_runtime.issuer.headers()
         initial = client.get("/api/settings", headers=headers)
         assert initial.status_code == 200
-        assert initial.json() == {
-            "codex_model": None, "amp_model": None,
-            "codex_effort": None, "amp_effort": None, "revision": 0,
-        }
+        assert initial.json() == {"models": {}, "revision": 0}
         assert initial.headers["cache-control"] == "no-store"
         assert client.put("/api/settings", json=payload, headers={
             **headers, "Origin": "https://other.test",
@@ -100,10 +100,8 @@ def test_settings_are_owner_only_durable_and_reject_stale_tabs(console_runtime, 
         assert sorted(response.status_code for response in responses) == [200, 409]
         conflict = next(response for response in responses if response.status_code == 409)
         assert conflict.json() == {"detail": "settings_conflict"}
-        saved = {
-            "codex_model": "gpt-custom", "amp_model": amp_model.strip(),
-            "codex_effort": "ultra", "amp_effort": "xhigh", "revision": 1,
-        }
+        saved = {"models": {agent: {**entry, "model": entry["model"].strip()} for agent, entry in models.items()},
+                 "revision": 1}
         assert client.get("/api/settings", headers=headers).json() == saved
         # Schema initialization / a second server must retain the saved values.
         other = Database(store.database_url)
@@ -112,14 +110,29 @@ def test_settings_are_owner_only_durable_and_reject_stale_tabs(console_runtime, 
             assert SettingsStore(other).get().model_dump() == saved
         finally:
             other.close()
-        cleared = client.put("/api/settings", json={
-            "codex_model": "  ", "amp_model": None,
-            "codex_effort": None, "amp_effort": None, "expected_revision": 1,
+        effort_only = client.put("/api/settings", json={
+            "models": {"agy": {"model": "  ", "effort": "low"}}, "expected_revision": 1,
         }, headers=headers)
-        assert cleared.json() == {
-            "codex_model": None, "amp_model": None,
-            "codex_effort": None, "amp_effort": None, "revision": 2,
-        }
+        assert effort_only.json() == {"models": {"agy": {"model": None, "effort": "low"}}, "revision": 2}
+        reset = client.put("/api/settings", json={"models": {}, "expected_revision": 2}, headers=headers)
+        assert reset.json() == {"models": {}, "revision": 3}
+
+
+def test_settings_can_retain_but_not_copy_a_legacy_effort(console_runtime, store):
+    from app.domain.models import AgentModelSettings
+    from app.persistence.settings import SettingsStore
+
+    SettingsStore(store.database).update({"codex": AgentModelSettings(model="prior", effort="ultra")}, expected_revision=0)
+    path = "/api/settings/values/coding-models"
+    with TestClient(create_app(console_runtime)) as client:
+        headers = console_runtime.issuer.headers()
+        models = client.get(path, headers=headers).json()["models"]
+        models["agy"] = {"model": None, "effort": "max"}
+        payload = {"models": models, "expected_revision": 1}
+        assert client.put(path, json=payload, headers=headers).json() == {"models": models, "revision": 2}
+        assert client.put(path, json=payload, headers=headers).status_code == 409
+        models["codex"]["model"] = "other"
+        assert client.put(path, json={**payload, "expected_revision": 2}, headers=headers).status_code == 422
 
 
 def test_skill_repository_can_be_selected_and_cleared_without_changing_models(console_runtime, recording_resources, monkeypatch):
@@ -146,24 +159,35 @@ def test_skill_repository_can_be_selected_and_cleared_without_changing_models(co
         assert client.get("/api/settings/values/coding-models", headers=headers).json()["revision"] == 0
 
 
+@pytest.mark.parametrize("agent,model,effort", [
+    ("codex", "model\nargument", None), ("codex", "x" * 257, None), ("codex", "--flag", None),
+    ("codex", 17, None), ("codex", "has space", None), ("codex", None, "ultra"), ("codex", None, "minimal"),
+    ("amp", "openai/gpt", "none"), ("future-acp", None, "deep"),
+    ("codex", None, 17), ("codex", None, "high\n"), ("amp", "high", None), ("amp", "openai/", None),
+    ("amp", "openai/has space", None), ("amp", "--flag/model", None), ("amp", "openai/model\n", None),
+    ("amp", "openai/" + "x" * 250, None), ("amp", 17, None), ("amp", "openai/gpt", "ultra"),
+    ("amp", "openai/gpt", "--flag"), ("amp", None, "high"), ("agy", "--flag", None),
+    ("agy", "gemini", "ultra"), ("bad key", None, None),
+])
+def test_invalid_model_settings_never_write(console_runtime, agent, model, effort):
+    with TestClient(create_app(console_runtime)) as client:
+        headers = console_runtime.issuer.headers()
+        response = client.put("/api/settings", json={
+            "models": {agent: {"model": model, "effort": effort}}, "expected_revision": 0,
+        }, headers=headers)
+        assert response.status_code == 422, response.text
+        assert client.get("/api/settings", headers=headers).json()["revision"] == 0
+
+
 @pytest.mark.parametrize("changes", [
-    {"codex_model": "model\nargument"}, {"codex_model": "x" * 257},
-    {"codex_model": "--flag"}, {"codex_model": 17}, {"codex_model": "has space"},
-    {"amp_model": "high"}, {"amp_model": "openai/"}, {"amp_model": "openai/has space"},
-    {"amp_model": "--flag/model"}, {"amp_model": "openai/model\n"},
-    {"amp_model": "openai/" + "x" * 250}, {"amp_model": 17},
-    {"codex_effort": "extreme"}, {"codex_effort": 17}, {"codex_effort": "high\n"},
-    {"amp_model": "openai/gpt-6.1-sol", "amp_effort": "ultra"},
-    {"amp_model": "openai/gpt-6.1-sol", "amp_effort": "--flag"},
-    {"amp_effort": "high"},
     {"expected_revision": True}, {"expected_revision": -1}, {"extra": "value"},
+    {"models": {"agy": {"model": "gemini"}}}, {"models": []}, {"codex_model": "obsolete"},
 ])
 def test_invalid_settings_never_write(console_runtime, changes):
     with TestClient(create_app(console_runtime)) as client:
         headers = console_runtime.issuer.headers()
         response = client.put("/api/settings", json={
-            "codex_model": None, "amp_model": None,
-            "codex_effort": None, "amp_effort": None, "expected_revision": 0, **changes,
+            "models": {}, "expected_revision": 0, **changes,
         }, headers=headers)
         assert response.status_code == 422, response.text
         assert client.get("/api/settings", headers=headers).json()["revision"] == 0

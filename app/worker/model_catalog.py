@@ -20,7 +20,7 @@ class CatalogUnavailable(Exception):
     """The CLI did not return a complete, readable catalog within worker limits."""
 
 
-async def _read_cli(command: list[str], env: dict[str, str]) -> bytearray:
+async def read_catalog_output(command: list[str], env: dict[str, str]) -> bytearray:
     async with asyncio.timeout(_TIMEOUT):
         async with await anyio.open_process(
             command, env=env, start_new_session=True, stdin=subprocess.DEVNULL,
@@ -47,7 +47,7 @@ async def read_model_catalog(command: list[str], env: dict[str, str],
                              parse: Callable[[dict], CatalogModel | None]) -> list[CatalogModel]:
     """Read a bounded models array; the backend selects and decodes its own rows."""
     try:
-        rows = json.loads(await _read_cli(command, env))["models"]
+        rows = json.loads(await read_catalog_output(command, env))["models"]
         if not isinstance(rows, list):
             raise TypeError
         return [model for row in rows if (model := parse(row)) is not None]

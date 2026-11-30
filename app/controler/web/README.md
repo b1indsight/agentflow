@@ -107,30 +107,30 @@ data: {"flow_id":43,"payload":{"job_id":71,"kind":"initial","state":"failed","st
 在「设置 → Skill 仓库」从当前授权项目中选择一个仓库，点击「保存仓库」即可生效，无需重启。选择「不指定」可取消。此选择独立于模型设置，不会下载或安装 skill。
 已有 v3 数据库首次启动时会自动添加缺少的 `runtime_settings.skill_repository` 列，保留现有设置，Skill 仓库默认为「不指定」。首次补列需要应用数据库账号有权修改 `runtime_settings` 表。
 
-「设置」按 Codex / Amp 后端分别保存本服务器全局默认值，仅用于新建编码会话。
+「设置」按 Codex / Amp / Antigravity 后端分别保存本服务器全局默认值，仅用于新建编码会话。
 正在运行或恢复的已有会话不被强制换模型，独立 inference / Judge 不受影响。
 模型与推理强度使用动态目录下拉框，不提供手动输入。
-模型「不指定」保存为 `null`：Codex 沿用原生模型，Amp 新会话保持 `--mode low` 默认。
+模型「不指定」保存为 `null`：Codex 和 agy 沿用原生模型，Amp 新会话保持 `--mode low` 默认。
 Amp CLI `0.0.1794672034-g01d6fa` 支持显式 `--model provider/name`；页面不再提供原生模式选项，
 已有会话恢复行为不变。
 
 打开设置页或刷新当前视图时，同时请求 `GET /api/settings/model-catalog`。标题旁的「刷新模型目录」只更新选项，
-不读取或写入设置，也不更改草稿或保存使用的 revision。目录按 `codex` / `amp` 分别返回 `status` 和 `models`；
+不读取或写入设置，也不更改草稿或保存使用的 revision。目录按 `codex` / `amp` / `agy` 分别返回 `status` 和 `models`；
 模型下拉展示 `displayName`、提交原始 `id`，强度取自模型的 `efforts`。部分可用时仍展示返回的模型；
 目录不可用或请求失败时提示重试，不回退到打包时的预设。草稿或已保存的模型及强度即使不再出现在目录中，
 也会保留并标为「目录外」。目录不代表账号授权或模型执行已验证。
 每组只显示模型标题，强度下拉保留可访问名称；顶栏设置入口仅显示图标，不显示静态说明或已读取提示。
-未指定强度时，支持 `medium` 的模型在草稿中预选 `mid`，显式保存时提交 `medium`，不再提供「模型默认」选项。
+Codex 和 Amp 未指定强度时，支持 `medium` 的模型在草稿中预选 `mid`，显式保存时提交 `medium`，不再提供「模型默认」选项。
 已有显式强度保持不变；预选不会自动写入数据库或修改已有会话。
-已知模型只提供自身的强度，Codex 未指定或未知模型可选当前 Codex 目录中的强度并集。
+各 agent 的模型设置共用 `low`、`medium`、`high`、`xhigh`、`max` 五档。升级前保存的其他档位可以随原模型保留，修改该模型或强度时须改选支持的档位。已知模型只提供自身上报且在这五档内的强度，Codex 未指定或未知模型可选当前 Codex 目录中的强度并集。
 Amp 未指定模型、未知模型或没有可选强度时，禁用空强度框；已保存的目录外强度仍可保留。
 切换模型保留兼容强度，否则预选 `mid`；若支持其他强度但没有 `medium`，需选择可用档位后才能保存。
-非空 Amp 强度要求明确模型。服务端负责最终格式和组合校验，不自动保存。
+非空 Amp 强度要求明确模型。agy 的模型和强度各自可留空以采用 CLI 默认值，未指定模型时可选当前目录中的强度并集。agy 目录从 `agy models` 读取，将同一模型的强度变体合并为一个选项。服务端负责最终格式和组合校验，不自动保存。
 
-可写设置统一使用 `GET / PUT /api/settings/values/{key}`，当前支持 `coding-models` 和 `skill-repository`。新增设置只需在控制台 API 的 `setting_values` 注册表中加入 key 及其带类型的读写函数。所有写入共用同源 JSON 检查；每项独立校验请求、处理并发并保存。旧模型设置路径 `/api/settings` 保留兼容。
+可写设置统一使用 `GET / PUT /api/settings/values/{key}`，当前支持 `coding-models` 和 `skill-repository`。新增设置只需在控制台 API 的 `setting_values` 注册表中加入 key 及其带类型的读写函数。所有写入共用同源 JSON 检查；每项独立校验请求、处理并发并保存。旧路径 `/api/settings` 也是模型设置端点的别名。
 
-模型设置通过 `GET /api/settings/values/coding-models` 读取 `{codex_model, amp_model, codex_effort, amp_effort, revision}`，不使用会话响应缓存。
-显式保存以 `PUT` 向同一路径提交四项（包括 `null`）和 `expected_revision`；成功响应须回显四项，版本恰好加一。
+模型设置通过 `GET /api/settings/values/coding-models` 读取 `{models, revision}`，不使用会话响应缓存。
+`models` 按 agent 标识保存模型和强度，例如 `{"agy":{"model":"gemini-4-neon","effort":"high"}}`。显式保存提交完整的 `models` 和 `expected_revision`，成功响应回显配置，版本加一。
 读取、校验和权限失败保留草稿；409 冲突须先重新读取，再对照服务器当前设置显式保存或选择「使用服务器设置」。
 网络、5xx 或不完整的成功响应视为保存结果未知，锁定重发；「回读核对」仅发 GET，并保留草稿供比较，
 失败时不解除锁定，也不会自动重发 PUT。离开设置时取消读取；迟到响应不能覆盖新页面或读取期间编辑的草稿。
@@ -372,7 +372,7 @@ CI=1 PLAYWRIGHT_PORT=5175 npm run test:e2e -- e2e/settings.spec.ts --workers=2
 ```
 
 覆盖目录刷新发现新模型、部分来源可用、目录失败时保留草稿和旧值，截图为 `catalog-{partial,failure}-{1440,390}.png`。
-另覆盖模型清空、四项保存/重载、`mid` 预选及原值保留、按模型过滤与切换兼容性、目录外当前值保留、冲突、读取/校验/权限错误、未知写入回读且不重发、
+另覆盖模型清空、按 agent 保存和重载模型配置、`mid` 预选及原值保留、按模型过滤与切换兼容性、目录外当前值保留、冲突、读取/校验/权限错误、未知写入回读且不重发、
 迟到读取隔离、hash 与浏览器导航、看板搜索/手机阶段和原有会话缓存。
 1440px / 390px 默认、选择后、保存成功、读取失败、未知写入和冲突截图名为
 `code-agent-settings-compact-{default,selected,saved,read-error,unknown,conflict}-{width}.png`。

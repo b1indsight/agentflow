@@ -151,9 +151,9 @@ class JobCoordinator:
                           if item.repository is None and item.connection_epoch == epoch), None)
             if owner is None or owner.coding_agent is None:
                 raise PreparationStale("coding worker identity changed during preparation")
-            defaults = SettingsStore(self.database).get()
-            model = defaults.codex_model if owner.coding_agent == "codex" else defaults.amp_model
-            effort = defaults.codex_effort if owner.coding_agent == "codex" else defaults.amp_effort
+            defaults = SettingsStore(self.database).get().models.get(owner.coding_agent)
+            if defaults is not None:
+                model, effort = defaults.model, defaults.effort
         try:
             secret = await self._assignment_secret(job, prepared)
         except Exception as exc:  # noqa: BLE001 - signing errors become durable control failures

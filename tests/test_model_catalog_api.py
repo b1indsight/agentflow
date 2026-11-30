@@ -34,8 +34,9 @@ async def test_catalog_unions_live_workers_and_survives_partial_failure(server_r
         http.headers.update(issuer.headers())
         assert (await http.get(path)).json()["codex"] == {"status": "unavailable", "models": []}
         for i, (agent, responses) in enumerate((
-            ("codex", [[model("a"), model("b", "low")], [model("d")]]),
-            ("amp", [[], []]),
+            ("codex", [[model("a"), model("b", "low", "ultra")], [model("d")]]),
+            ("amp", [[model("e", "none", "minimal", "max")], []]),
+            ("agy", [[model("gemini", "high", "low")], []]),
             ("codex", [[model("b", "high"), model("c")], CatalogUnavailable()]),
         )):
             worker = WorkerRuntime(WorkerSettings(worker_id=f"w{i}", worker_token="worker-secret",
@@ -45,7 +46,8 @@ async def test_catalog_unions_live_workers_and_survives_partial_failure(server_r
             await wait_until(lambda worker=worker: worker._connected)
         before = (await http.get("/api/settings")).json()
         first = (await http.get(path)).json()
-        assert first["amp"] == {"status": "ok", "models": []}
+        assert first["agy"] == {"status": "ok", "models": [model("gemini", "low", "high").model_dump()]}
+        assert first["amp"] == {"status": "ok", "models": [model("e", "max").model_dump()]}
         assert first["codex"]["status"] == "ok"
         assert {m["id"]: sorted(m["efforts"]) for m in first["codex"]["models"]} == {
             "a": [], "b": ["high", "low"], "c": [],

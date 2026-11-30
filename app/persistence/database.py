@@ -95,6 +95,14 @@ def _pending_schema_updates(connection: Connection[Row], relations: dict[str, st
             require_worker_key(connection)
             updates = [ddl for column, ddl in COLUMN_ADDITIONS.items() if column not in columns]
             if connection.execute(
+                "SELECT 1 FROM pg_constraint WHERE conrelid='workers'::regclass"
+                " AND conname='workers_coding_agent_check' AND strpos(pg_get_constraintdef(oid), quote_literal('agy'))=0"
+            ).fetchone():
+                updates.append(
+                    "ALTER TABLE workers DROP CONSTRAINT workers_coding_agent_check,"
+                    " ADD CONSTRAINT workers_coding_agent_check CHECK (coding_agent IN ('codex','amp','agy'))"
+                )
+            if connection.execute(
                 "SELECT 1 WHERE strpos(pg_get_viewdef('console_facts'::regclass), quote_literal('awaiting_input')) = 0"
             ).fetchone():
                 updates.append(CONSOLE_FACTS_VIEW)

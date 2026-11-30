@@ -1,17 +1,16 @@
 """Explicit simulated worker inventory for persistence tests, never a product fallback."""
 
-from typing import Literal
 from uuid import NAMESPACE_URL, uuid5
 
 from app.contracts.protocol import PROTOCOL_VERSION
-from app.domain.models import WorkerRecord, WorkspaceInventory
+from app.domain.models import CodingBackend, WorkerRecord, WorkspaceInventory
 from app.persistence.records import required
 from app.persistence.store import Store
 
 
 def register_worker(
     store: Store, worker_id: str, *, repo: str | None = None, epoch: str = "",
-    coding_agent: Literal["codex", "amp"] = "codex",
+    coding_agent: CodingBackend = "codex",
 ) -> WorkerRecord:
     """Register a stable default directory and, when requested, one concrete repo slot."""
     worker = store.workers.worker_connected(

@@ -5,8 +5,7 @@ from typing import get_args
 
 from app.communication.gateway import Gateway, Registration
 from app.communication.requests import ReplyRejected, request_reply
-from app.contracts.catalog import CatalogGroup, CatalogModel
-from app.contracts.console import AmpEffort, CodexEffort
+from app.contracts.catalog import MODEL_EFFORTS, CatalogGroup, CatalogModel
 from app.contracts.protocol import (
     CatalogQuery,
     CatalogResult,
@@ -17,6 +16,7 @@ from app.contracts.protocol import (
     message_header,
 )
 from app.controler.workers.callbacks import ServerCallbacks
+from app.domain.models import CodingBackend
 
 
 async def _query(peer: Registration[WorkerMessageUnion, ServerMessageUnion]) -> list[CatalogModel] | None:
@@ -44,14 +44,14 @@ async def read_catalog(gateway: Gateway[WorkerMessageUnion, ServerMessageUnion],
             queries.append(_query(peer))
     replies = await asyncio.gather(*queries)
     groups = {}
-    for backend, levels in (("codex", get_args(CodexEffort)), ("amp", get_args(AmpEffort))):
+    for backend in get_args(CodingBackend.__value__):
         entries = [reply for agent, reply in zip(agents, replies, strict=True) if agent == backend]
         successful = [entry for entry in entries if entry is not None]
         by_id: dict[str, CatalogModel] = {}
         for models in successful:
             for model in models:
                 merged = by_id.setdefault(model.id, model.model_copy(update={"efforts": []}))
-                merged.efforts = [level for level in levels if level in merged.efforts or level in model.efforts]
+                merged.efforts = [level for level in MODEL_EFFORTS if level in merged.efforts or level in model.efforts]
         groups[backend] = CatalogGroup(
             status="unavailable" if not successful else "partial" if len(successful) < len(entries) else "ok",
             models=[by_id[key] for key in sorted(by_id)],

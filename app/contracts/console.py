@@ -13,17 +13,14 @@ from pydantic import (
     Field,
     JsonValue,
     StringConstraints,
-    field_validator,
     model_validator,
 )
 
 from app.contracts.input_images import InputImage
 from app.domain.inference_models import AdapterVersion, FailureCode, StopReason
-from app.domain.models import ArchiveReason, FlowState, WorkspaceDiff
+from app.domain.models import AgentModelSettings, ArchiveReason, FlowState, WorkspaceDiff
 
 Phase = Literal["queued", "running", "review", "blocked", "archived"]
-CodexEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
-AmpEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]
 
 
 class ConsoleModel(BaseModel):
@@ -33,34 +30,18 @@ class ConsoleModel(BaseModel):
 class UpdateSettingsRequest(ConsoleModel):
     """Explicit replacement; a stale form cannot overwrite newer coding defaults."""
 
-    codex_model: str | None = Field(max_length=256)
-    amp_model: str | None = Field(
-        max_length=256, pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$",
-    )
-    codex_effort: CodexEffort | None
-    amp_effort: AmpEffort | None
+    models: dict[Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9._-]*$", max_length=128)], AgentModelSettings]
     expected_revision: int = Field(strict=True, ge=0)
 
-    @field_validator("codex_model", "amp_model", mode="before")
-    @classmethod
-    def _normalize_model(cls, value: object) -> str | None:
-        if value is None:
-            return None
-        if not isinstance(value, str) or any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in value):
-            raise ValueError("model must be text without control characters")
-        return value.strip() or None
-
-    @field_validator("codex_model")
-    @classmethod
-    def _codex_model(cls, value: str | None) -> str | None:
-        if value is not None and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]*", value) is None:
-            raise ValueError("invalid model identifier")
-        return value
-
     @model_validator(mode="after")
-    def _amp_effort_requires_model(self) -> UpdateSettingsRequest:
-        if self.amp_effort is not None and self.amp_model is None:
-            raise ValueError("Amp reasoning effort requires an explicit model")
+    def _validate_model_settings(self) -> UpdateSettingsRequest:
+        amp = self.models.get("amp")
+        if amp is not None:
+            identifier = r"[A-Za-z0-9][A-Za-z0-9._-]*"
+            if amp.model is not None and not re.fullmatch(f"{identifier}/{identifier}", amp.model):
+                raise ValueError("invalid Amp provider/model identifier")
+            if amp.effort is not None and amp.model is None:
+                raise ValueError("Amp reasoning effort requires an explicit model")
         return self
 
 

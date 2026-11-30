@@ -8,6 +8,8 @@ from typing import TYPE_CHECKING, Literal
 from pydantic import Field, SecretStr, ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from app.domain.models import CodingBackend
+
 
 class WorkerSettings(BaseSettings):
     """Set execute=False to serve inference without opening repository workspaces."""
@@ -28,8 +30,9 @@ class WorkerSettings(BaseSettings):
     worker_status_path: Path | None = None
     worker_root: Path = Path("~/.agentflow/workers/{worker_id}")
     worker_repo_workspace_limit: int = Field(default=2, ge=1)
-    coding_agent: Literal["codex", "amp"] = "codex"
+    coding_agent: CodingBackend = "codex"
     codex_run_timeout_seconds: float = Field(default=1200.0, gt=0, allow_inf_nan=False)
+    agy_run_timeout_seconds: float = Field(default=1200.0, gt=0, allow_inf_nan=False)
     amp_run_timeout_seconds: float = Field(default=1200.0, gt=0, allow_inf_nan=False)
     trusted_host_execution: bool = False
     execution_isolation: Literal["dedicated-account", "container", "vm"] | None = None

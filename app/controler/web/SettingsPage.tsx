@@ -1,43 +1,45 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { Fragment, useEffect, useId, useRef, useState } from "react";
 import { ArrowLeft, Check, RefreshCw } from "lucide-react";
-import { ApiError, getModelCatalog, getSettings, updateSettings } from "./api";
+import {
+  ApiError,
+  getModelCatalog,
+  getSettings,
+  sameModels,
+  updateSettings,
+} from "./api";
 import { Button } from "./components/ui/button";
 import { FontSettings } from "./FontSettings";
 import { SettingActions, SettingSelect } from "./SettingControls";
 import { SkillRepositorySetting } from "./SkillRepositorySetting";
 import type { CodingModelSettings, ModelCatalog } from "./types";
 
-type Values = Omit<CodingModelSettings, "revision">;
-type Draft = Record<keyof Values, string>;
-type Agent = "codex" | "amp";
+type Models = CodingModelSettings["models"];
+type Draft = Record<string, { model: string; effort: string }>;
+const agents = ["codex", "amp", "agy"] as const;
+type Agent = (typeof agents)[number];
+const labels = { codex: "Codex", amp: "Amp", agy: "Antigravity" };
+const defaultModelLabel = (agent: Agent) =>
+  agent === "amp" ? "不指定（默认 low）" : "不指定（原生默认）";
 type WriteState =
   | { kind: "idle" | "saving" }
   | { kind: "notice" | "error" | "conflict"; message: string }
-  | { kind: "unknown"; submitted: Values; revision: number; message: string };
+  | { kind: "unknown"; submitted: Models; revision: number; message: string };
 
-function draftFrom(saved: Values, catalog: ModelCatalog | null): Draft {
-  return {
-    codex_model: saved.codex_model ?? "",
-    amp_model: saved.amp_model ?? "",
-    codex_effort:
-      saved.codex_effort ??
-      defaultEffort(catalog, "codex", saved.codex_model ?? ""),
-    amp_effort:
-      saved.amp_effort ?? defaultEffort(catalog, "amp", saved.amp_model ?? ""),
-  };
+function draftFrom(models: Models, catalog: ModelCatalog | null): Draft {
+  return Object.fromEntries(
+    agents.map((agent) => {
+      const entry = models[agent];
+      const model = entry?.model ?? "";
+      return [
+        agent,
+        {
+          model,
+          effort: entry?.effort ?? defaultEffort(catalog, agent, model),
+        },
+      ];
+    }),
+  );
 }
-
-const valuesFrom = (draft: Draft): Values => ({
-  codex_model: draft.codex_model || null,
-  amp_model: draft.amp_model || null,
-  codex_effort: draft.codex_effort || null,
-  amp_effort: draft.amp_effort || null,
-});
-const sameValues = (a: Values, b: Values) =>
-  a.codex_model === b.codex_model &&
-  a.amp_model === b.amp_model &&
-  a.codex_effort === b.codex_effort &&
-  a.amp_effort === b.amp_effort;
 
 function effortsFor(
   catalog: ModelCatalog | null,
@@ -47,7 +49,7 @@ function effortsFor(
   const models = catalog?.[agent].models ?? [];
   const known = models.find((entry) => entry.id === model);
   if (known) return known.efforts;
-  if (agent === "amp") return [];
+  if (agent === "amp" || (agent === "agy" && model)) return [];
   return [...new Set(models.flatMap((entry) => entry.efforts))];
 }
 
@@ -56,6 +58,7 @@ function defaultEffort(
   agent: Agent,
   model: string,
 ): string {
+  if (agent === "agy") return "";
   if (agent === "codex" && !model) return "medium";
   return effortsFor(catalog, agent, model).includes("medium") ? "medium" : "";
 }
@@ -88,24 +91,25 @@ export function SettingsPage({
   const submitting = useRef(false);
   const edits = useRef(0);
   const [saved, setSaved] = useState<CodingModelSettings | null>(null);
-  const [draft, setDraft] = useState<Draft>({
-    codex_model: "",
-    amp_model: "",
-    codex_effort: "medium",
-    amp_effort: "",
-  });
+  const [draft, setDraft] = useState<Draft>(() => draftFrom({}, null));
   const [loading, setLoading] = useState(false);
   const [readError, setReadError] = useState("");
   const [write, setWrite] = useState<WriteState>({ kind: "idle" });
   const [showServer, setShowServer] = useState(false);
-  const values = valuesFrom(draft);
-  const dirty = saved !== null && !sameValues(values, saved);
+  const models = { ...saved?.models };
+  for (const agent of agents) {
+    const { model, effort } = draft[agent];
+    if (model || effort || models[agent])
+      models[agent] = { model: model || null, effort: effort || null };
+  }
+  const dirty = saved !== null && !sameModels(models, saved.models);
   const pending = write.kind === "saving";
   const locked = write.kind === "unknown" || write.kind === "conflict";
-  const missingEffort = (["codex", "amp"] as const).some(
+  const missingEffort = agents.some(
     (agent) =>
-      effortsFor(catalog, agent, draft[`${agent}_model`]).length > 0 &&
-      !draft[`${agent}_effort`],
+      agent !== "agy" &&
+      effortsFor(catalog, agent, draft[agent].model).length > 0 &&
+      !draft[agent].effort,
   );
 
   const readCatalog = async () => {
@@ -149,8 +153,8 @@ export function SettingsPage({
       setSaved(current);
       // A refresh may overlap typing; only a pristine, unchanged draft can be replaced.
       if (!preserve && version === edits.current) {
-        if (!saved || !sameValues(saved, current))
-          setDraft(draftFrom(current, options));
+        if (!saved || !sameModels(saved.models, current.models))
+          setDraft(draftFrom(current.models, options));
         setShowServer(false);
       } else setShowServer(true);
       if (write.kind === "unknown") {
@@ -158,7 +162,7 @@ export function SettingsPage({
           kind: "notice",
           message:
             current.revision > write.revision &&
-            sameValues(current, write.submitted)
+            sameModels(current.models, write.submitted)
               ? "已回读核对：服务器设置与上次提交一致。草稿已保留。"
               : "已回读核对：服务器当前设置与上次提交不同。草稿已保留，请核对后再保存。",
         });
@@ -200,17 +204,16 @@ export function SettingsPage({
       setWrite({ kind: "idle" });
   };
   const changeModel = (agent: Agent, next: string) => {
-    const modelField = `${agent}_model` as const;
-    const effortField = `${agent}_effort` as const;
-    if (next === draft[modelField]) return;
+    if (next === draft[agent].model) return;
+    const effort = draft[agent].effort;
     change({
       ...draft,
-      [modelField]: next,
-      [effortField]: effortsFor(catalog, agent, next).includes(
-        draft[effortField],
-      )
-        ? draft[effortField]
-        : defaultEffort(catalog, agent, next),
+      [agent]: {
+        model: next,
+        effort: effortsFor(catalog, agent, next).includes(effort)
+          ? effort
+          : defaultEffort(catalog, agent, next),
+      },
     });
   };
   const submit = async () => {
@@ -225,11 +228,11 @@ export function SettingsPage({
     setWrite({ kind: "saving" });
     try {
       const current = await updateSettings({
-        ...values,
+        models,
         expected_revision: saved.revision,
       });
       setSaved(current);
-      setDraft(draftFrom(current, catalog));
+      setDraft(draftFrom(current.models, catalog));
       setShowServer(false);
       setWrite({ kind: "notice", message: "设置已保存，仅用于新建编码会话。" });
     } catch (error) {
@@ -253,7 +256,7 @@ export function SettingsPage({
       else
         setWrite({
           kind: "unknown",
-          submitted: values,
+          submitted: models,
           revision: saved.revision,
           message:
             "保存结果未知：请先回读核对服务器设置。草稿已保留，不会自动重发。",
@@ -302,11 +305,11 @@ export function SettingsPage({
             ) : catalogError ? (
               <span className="settings-error">{catalogError}</span>
             ) : (
-              (["codex", "amp"] as const).map((agent) => {
+              agents.map((agent) => {
                 const group = catalog?.[agent];
                 if (!group || (group.status === "ok" && group.models.length))
                   return null;
-                const label = agent === "codex" ? "Codex" : "Amp";
+                const label = labels[agent];
                 const message = {
                   ok: "目录未返回模型",
                   partial: "模型目录部分可用",
@@ -327,35 +330,29 @@ export function SettingsPage({
             }}
             aria-busy={pending}
           >
-            {(["codex", "amp"] as const).map((agent) => {
-              const label = agent === "codex" ? "Codex" : "Amp";
-              const modelField = `${agent}_model` as const;
-              const effortField = `${agent}_effort` as const;
-              const efforts = effortsFor(catalog, agent, draft[modelField]);
+            {agents.map((agent) => {
+              const label = labels[agent];
+              const { model, effort } = draft[agent];
+              const server = saved?.models[agent];
+              const efforts = effortsFor(catalog, agent, model);
               const currentEffort =
-                saved?.[modelField] === draft[modelField]
-                  ? saved[effortField]
-                  : undefined;
+                server?.model === model ? server?.effort : undefined;
               const hasEfforts =
-                efforts.length > 0 || !!draft[effortField] || !!currentEffort;
+                efforts.length > 0 || !!effort || !!currentEffort;
               return (
                 <div className="settings-agent" key={agent}>
                   <SettingSelect
                     label={`${label} 模型`}
                     options={catalog?.[agent].models ?? []}
-                    savedValue={saved?.[modelField]}
+                    savedValue={server?.model}
                     missingSuffix=" · 目录外"
                     id={`${id}-${agent}`}
-                    title={draft[modelField] || undefined}
-                    value={draft[modelField]}
+                    title={model || undefined}
+                    value={model}
                     disabled={!saved || pending}
                     onChange={(event) => changeModel(agent, event.target.value)}
                   >
-                    <option value="">
-                      {agent === "codex"
-                        ? "不指定（原生默认）"
-                        : "不指定（默认 low）"}
-                    </option>
+                    <option value="">{defaultModelLabel(agent)}</option>
                   </SettingSelect>
                   <SettingSelect
                     options={efforts.map((level) => ({
@@ -366,16 +363,23 @@ export function SettingsPage({
                     missingSuffix=" · 目录外"
                     id={`${id}-${agent}-effort`}
                     aria-label={`${label} 推理强度`}
-                    value={draft[effortField]}
+                    value={effort}
                     disabled={!saved || pending || !hasEfforts}
                     onChange={(event) =>
-                      change({ ...draft, [effortField]: event.target.value })
+                      change({
+                        ...draft,
+                        [agent]: { model, effort: event.target.value },
+                      })
                     }
                   >
-                    {!draft[effortField] && (
-                      <option value="" disabled>
-                        {hasEfforts ? "选择强度" : "—"}
-                      </option>
+                    {agent === "agy" ? (
+                      <option value="">不指定（原生默认）</option>
+                    ) : (
+                      !effort && (
+                        <option value="" disabled>
+                          {hasEfforts ? "选择强度" : "—"}
+                        </option>
+                      )
                     )}
                   </SettingSelect>
                 </div>
@@ -411,20 +415,18 @@ export function SettingsPage({
               <section className="settings-server" aria-label="服务器当前设置">
                 <h3>服务器当前设置 · 版本 {saved.revision}</h3>
                 <dl>
-                  <dt>Codex</dt>
-                  <dd>
-                    {saved.codex_model ?? "不指定（原生默认）"} /{" "}
-                    {saved.codex_effort === "medium"
-                      ? "mid"
-                      : (saved.codex_effort ?? "—")}
-                  </dd>
-                  <dt>Amp</dt>
-                  <dd>
-                    {saved.amp_model ?? "不指定（默认 low）"} /{" "}
-                    {saved.amp_effort === "medium"
-                      ? "mid"
-                      : (saved.amp_effort ?? "—")}
-                  </dd>
+                  {agents.map((agent) => (
+                    <Fragment key={agent}>
+                      <dt>{labels[agent]}</dt>
+                      <dd>
+                        {saved.models[agent]?.model ?? defaultModelLabel(agent)}{" "}
+                        /{" "}
+                        {saved.models[agent]?.effort === "medium"
+                          ? "mid"
+                          : (saved.models[agent]?.effort ?? "—")}
+                      </dd>
+                    </Fragment>
+                  ))}
                 </dl>
                 <Button
                   type="button"
@@ -432,7 +434,7 @@ export function SettingsPage({
                   disabled={pending || loading || locked}
                   onClick={() => {
                     edits.current++;
-                    setDraft(draftFrom(saved, catalog));
+                    setDraft(draftFrom(saved.models, catalog));
                     setShowServer(false);
                     setWrite({ kind: "idle" });
                   }}
