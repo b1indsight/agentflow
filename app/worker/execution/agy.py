@@ -4,9 +4,10 @@ import json
 import os
 import tempfile
 from pathlib import Path
+from typing import get_args
 from uuid import UUID
 
-from app.contracts.catalog import CatalogModel
+from app.contracts.catalog import AgyEffort, CatalogModel
 from app.contracts.conversation import HistoryPage, HistoryQuery
 from app.domain.json import strict_json
 from app.domain.models import CodingExecutionContext, CodingExecutionResult
@@ -21,7 +22,7 @@ from app.worker.execution.credentials import (
 from app.worker.execution.gh import github_environment
 from app.worker.execution.input_images import write_images
 from app.worker.execution.prompts import add_backend_instructions
-from app.worker.model_catalog import CatalogUnavailable
+from app.worker.model_catalog import CatalogUnavailable, read_catalog_output
 
 
 def _conversation_id(value: object) -> str:
@@ -93,7 +94,26 @@ class AgyAgent(CodingAgent):
         return HistoryPage(session_id=query.session_id, status="unsupported")
 
     async def discover_models(self) -> list[CatalogModel]:
-        raise CatalogUnavailable("agy uses the model configured in the CLI")
+        """Group the tiered slugs from `agy models` into base models for --model and --effort."""
+        models: dict[str, CatalogModel] = {}
+        try:
+            output = await read_catalog_output(["agy", "models"], inherited_agent_environment(os.environ))
+            for row in output.decode().splitlines():
+                if not row.strip():
+                    continue
+                slug, label = row.strip().split(maxsplit=1)
+                base, _, tier = slug.rpartition("-")
+                suffix = f" ({tier})"
+                adjustable = bool(base and tier in get_args(AgyEffort) and label.lower().endswith(suffix))
+                key = base if adjustable else slug
+                if key not in models:
+                    models[key] = CatalogModel(id=key, displayName=label[:-len(suffix)] if adjustable else label,
+                                               efforts=[])
+                if adjustable and tier not in models[key].efforts:
+                    models[key].efforts.append(tier)
+            return list(models.values())
+        except (OSError, ValueError):
+            raise CatalogUnavailable("agy model catalog unavailable") from None
 
     async def _run(
         self, prompt: AgentPrompt, cwd: Path, *, session_id: str | None,

@@ -110,6 +110,8 @@ class CodingModelSettings(BaseModel):
 
     codex_model: str | None
     amp_model: str | None
+    agy_model: str | None
+    agy_effort: str | None
     codex_effort: str | None
     amp_effort: str | None
     revision: int

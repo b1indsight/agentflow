@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { Fragment, useEffect, useId, useRef, useState } from "react";
 import { ArrowLeft, Check, RefreshCw } from "lucide-react";
 import { ApiError, getModelCatalog, getSettings, updateSettings } from "./api";
 import { Button } from "./components/ui/button";
@@ -9,7 +9,11 @@ import type { CodingModelSettings, ModelCatalog } from "./types";
 
 type Values = Omit<CodingModelSettings, "revision">;
 type Draft = Record<keyof Values, string>;
-type Agent = "codex" | "amp";
+const agents = ["codex", "amp", "agy"] as const;
+type Agent = (typeof agents)[number];
+const labels = { codex: "Codex", amp: "Amp", agy: "Antigravity" };
+const defaultModelLabel = (agent: Agent) =>
+  agent === "amp" ? "不指定（默认 low）" : "不指定（原生默认）";
 type WriteState =
   | { kind: "idle" | "saving" }
   | { kind: "notice" | "error" | "conflict"; message: string }
@@ -18,6 +22,9 @@ type WriteState =
 function draftFrom(saved: Values, catalog: ModelCatalog | null): Draft {
   return {
     codex_model: saved.codex_model ?? "",
+    agy_model: saved.agy_model ?? "",
+    agy_effort:
+      saved.agy_effort ?? defaultEffort(catalog, "agy", saved.agy_model ?? ""),
     amp_model: saved.amp_model ?? "",
     codex_effort:
       saved.codex_effort ??
@@ -29,15 +36,18 @@ function draftFrom(saved: Values, catalog: ModelCatalog | null): Draft {
 
 const valuesFrom = (draft: Draft): Values => ({
   codex_model: draft.codex_model || null,
+  agy_model: draft.agy_model || null,
+  agy_effort: draft.agy_effort || null,
   amp_model: draft.amp_model || null,
   codex_effort: draft.codex_effort || null,
   amp_effort: draft.amp_effort || null,
 });
 const sameValues = (a: Values, b: Values) =>
-  a.codex_model === b.codex_model &&
-  a.amp_model === b.amp_model &&
-  a.codex_effort === b.codex_effort &&
-  a.amp_effort === b.amp_effort;
+  agents.every(
+    (agent) =>
+      a[`${agent}_model`] === b[`${agent}_model`] &&
+      a[`${agent}_effort`] === b[`${agent}_effort`],
+  );
 
 function effortsFor(
   catalog: ModelCatalog | null,
@@ -47,7 +57,7 @@ function effortsFor(
   const models = catalog?.[agent].models ?? [];
   const known = models.find((entry) => entry.id === model);
   if (known) return known.efforts;
-  if (agent === "amp") return [];
+  if (agent === "amp" || (agent === "agy" && model)) return [];
   return [...new Set(models.flatMap((entry) => entry.efforts))];
 }
 
@@ -56,6 +66,7 @@ function defaultEffort(
   agent: Agent,
   model: string,
 ): string {
+  if (agent === "agy") return "";
   if (agent === "codex" && !model) return "medium";
   return effortsFor(catalog, agent, model).includes("medium") ? "medium" : "";
 }
@@ -93,6 +104,8 @@ export function SettingsPage({
     amp_model: "",
     codex_effort: "medium",
     amp_effort: "",
+    agy_model: "",
+    agy_effort: "",
   });
   const [loading, setLoading] = useState(false);
   const [readError, setReadError] = useState("");
@@ -102,8 +115,9 @@ export function SettingsPage({
   const dirty = saved !== null && !sameValues(values, saved);
   const pending = write.kind === "saving";
   const locked = write.kind === "unknown" || write.kind === "conflict";
-  const missingEffort = (["codex", "amp"] as const).some(
+  const missingEffort = agents.some(
     (agent) =>
+      agent !== "agy" &&
       effortsFor(catalog, agent, draft[`${agent}_model`]).length > 0 &&
       !draft[`${agent}_effort`],
   );
@@ -302,11 +316,11 @@ export function SettingsPage({
             ) : catalogError ? (
               <span className="settings-error">{catalogError}</span>
             ) : (
-              (["codex", "amp"] as const).map((agent) => {
+              agents.map((agent) => {
                 const group = catalog?.[agent];
                 if (!group || (group.status === "ok" && group.models.length))
                   return null;
-                const label = agent === "codex" ? "Codex" : "Amp";
+                const label = labels[agent];
                 const message = {
                   ok: "目录未返回模型",
                   partial: "模型目录部分可用",
@@ -327,8 +341,8 @@ export function SettingsPage({
             }}
             aria-busy={pending}
           >
-            {(["codex", "amp"] as const).map((agent) => {
-              const label = agent === "codex" ? "Codex" : "Amp";
+            {agents.map((agent) => {
+              const label = labels[agent];
               const modelField = `${agent}_model` as const;
               const effortField = `${agent}_effort` as const;
               const efforts = effortsFor(catalog, agent, draft[modelField]);
@@ -351,11 +365,7 @@ export function SettingsPage({
                     disabled={!saved || pending}
                     onChange={(event) => changeModel(agent, event.target.value)}
                   >
-                    <option value="">
-                      {agent === "codex"
-                        ? "不指定（原生默认）"
-                        : "不指定（默认 low）"}
-                    </option>
+                    <option value="">{defaultModelLabel(agent)}</option>
                   </SettingSelect>
                   <SettingSelect
                     options={efforts.map((level) => ({
@@ -372,10 +382,14 @@ export function SettingsPage({
                       change({ ...draft, [effortField]: event.target.value })
                     }
                   >
-                    {!draft[effortField] && (
-                      <option value="" disabled>
-                        {hasEfforts ? "选择强度" : "—"}
-                      </option>
+                    {agent === "agy" ? (
+                      <option value="">不指定（原生默认）</option>
+                    ) : (
+                      !draft[effortField] && (
+                        <option value="" disabled>
+                          {hasEfforts ? "选择强度" : "—"}
+                        </option>
+                      )
                     )}
                   </SettingSelect>
                 </div>
@@ -411,20 +425,17 @@ export function SettingsPage({
               <section className="settings-server" aria-label="服务器当前设置">
                 <h3>服务器当前设置 · 版本 {saved.revision}</h3>
                 <dl>
-                  <dt>Codex</dt>
-                  <dd>
-                    {saved.codex_model ?? "不指定（原生默认）"} /{" "}
-                    {saved.codex_effort === "medium"
-                      ? "mid"
-                      : (saved.codex_effort ?? "—")}
-                  </dd>
-                  <dt>Amp</dt>
-                  <dd>
-                    {saved.amp_model ?? "不指定（默认 low）"} /{" "}
-                    {saved.amp_effort === "medium"
-                      ? "mid"
-                      : (saved.amp_effort ?? "—")}
-                  </dd>
+                  {agents.map((agent) => (
+                    <Fragment key={agent}>
+                      <dt>{labels[agent]}</dt>
+                      <dd>
+                        {saved[`${agent}_model`] ?? defaultModelLabel(agent)} /{" "}
+                        {saved[`${agent}_effort`] === "medium"
+                          ? "mid"
+                          : (saved[`${agent}_effort`] ?? "—")}
+                      </dd>
+                    </Fragment>
+                  ))}
                 </dl>
                 <Button
                   type="button"

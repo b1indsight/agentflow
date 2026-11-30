@@ -60,6 +60,8 @@ function checkedSettings(value: CodingModelSettings): CodingModelSettings {
     !(value.codex_model === null || typeof value.codex_model === "string") ||
     !(value.amp_model === null || typeof value.amp_model === "string") ||
     !(value.codex_effort === null || typeof value.codex_effort === "string") ||
+    !(value.agy_model === null || typeof value.agy_model === "string") ||
+    !(value.agy_effort === null || typeof value.agy_effort === "string") ||
     !(value.amp_effort === null || typeof value.amp_effort === "string")
   )
     throw new Error("设置响应不完整，请重新读取核对。");
@@ -83,7 +85,7 @@ export async function getModelCatalog(
     {},
     signal,
   );
-  for (const agent of ["codex", "amp"] as const) {
+  for (const agent of ["codex", "amp", "agy"] as const) {
     const section = catalog?.[agent];
     if (
       !section ||
@@ -125,6 +127,8 @@ export const updateSettings = async (
     saved.codex_model !== request.codex_model ||
     saved.amp_model !== request.amp_model ||
     saved.codex_effort !== request.codex_effort ||
+    saved.agy_model !== request.agy_model ||
+    saved.agy_effort !== request.agy_effort ||
     saved.amp_effort !== request.amp_effort
   )
     throw new Error("保存响应与提交不一致，请重新读取核对。");

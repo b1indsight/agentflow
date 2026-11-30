@@ -156,6 +156,8 @@ class JobCoordinator:
                 model, effort = defaults.codex_model, defaults.codex_effort
             elif owner.coding_agent == "amp":
                 model, effort = defaults.amp_model, defaults.amp_effort
+            elif owner.coding_agent == "agy":
+                model, effort = defaults.agy_model, defaults.agy_effort
         try:
             secret = await self._assignment_secret(job, prepared)
         except Exception as exc:  # noqa: BLE001 - signing errors become durable control failures

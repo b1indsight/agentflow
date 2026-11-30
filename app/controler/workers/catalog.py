@@ -5,7 +5,7 @@ from typing import get_args
 
 from app.communication.gateway import Gateway, Registration
 from app.communication.requests import ReplyRejected, request_reply
-from app.contracts.catalog import CatalogGroup, CatalogModel
+from app.contracts.catalog import AgyEffort, CatalogGroup, CatalogModel
 from app.contracts.console import AmpEffort, CodexEffort
 from app.contracts.protocol import (
     CatalogQuery,
@@ -44,7 +44,8 @@ async def read_catalog(gateway: Gateway[WorkerMessageUnion, ServerMessageUnion],
             queries.append(_query(peer))
     replies = await asyncio.gather(*queries)
     groups = {}
-    for backend, levels in (("codex", get_args(CodexEffort)), ("amp", get_args(AmpEffort))):
+    for backend, levels in (("codex", get_args(CodexEffort)), ("amp", get_args(AmpEffort)),
+                            ("agy", get_args(AgyEffort))):
         entries = [reply for agent, reply in zip(agents, replies, strict=True) if agent == backend]
         successful = [entry for entry in entries if entry is not None]
         by_id: dict[str, CatalogModel] = {}

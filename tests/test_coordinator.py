@@ -118,7 +118,7 @@ async def prepare_initial(subject, coding):
 
 
 @pytest.mark.parametrize("agent_type,expected,effort", [
-    ("codex", "codex-selected", "ultra"), ("amp", "openai/gpt-6.1-sol", "low"), ("agy", None, None),
+    ("codex", "codex-selected", "ultra"), ("amp", "openai/gpt-6.1-sol", "low"), ("agy", "gemini-4-neon", "high"),
 ])
 async def test_assignment_selects_coding_default_without_inference_capability(store, agent_type, expected, effort):
     from app.contracts.protocol import AssignmentArguments
@@ -134,7 +134,8 @@ async def test_assignment_selects_coding_default_without_inference_capability(st
     store.workers.worker_ready("worker-a", "epoch", None)
     assert store.workers.list_workers()[0].inference is None
     SettingsStore(store.database).update(
-        "codex-selected", "openai/gpt-6.1-sol", codex_effort="ultra", amp_effort="low", expected_revision=0,
+        "codex-selected", "openai/gpt-6.1-sol", codex_effort="ultra", amp_effort="low",
+        agy=("gemini-4-neon", "high"), expected_revision=0,
     )
     assignment = await subject.prepare_for_assignment(job, "worker-a", "token", "epoch")
     assert isinstance(assignment, AssignmentArguments) and assignment.model == expected

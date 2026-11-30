@@ -35,7 +35,9 @@ assert '--dangerously-skip-permissions' in args
 assert json.loads(pathlib.Path(arg('--json-schema')).read_text())['type'] == 'object'
 token = 'next' if '--conversation' in args else 'first'
 if token == 'next':
-    assert arg('--conversation') == native
+    assert arg('--conversation') == native and '--model' not in args and '--effort' not in args
+else:
+    assert arg('--model') == 'gemini-4-neon' and arg('--effort') == 'high'
 root = pathlib.Path(arg('--add-dir'))
 config = json.loads((root / '.agents/mcp_config.json').read_text())
 assert config['mcpServers']['flow'] == {{'serverUrl':'http://localhost/mcp','headers':{{'Authorization':'Bearer ' + token}}}}
@@ -55,7 +57,8 @@ print(json.dumps({{'event':'result','result':{{'conversation_id':native,'status'
     ))
     agent = runtime.coding_agent
     context = CodingExecutionContext(mcp_url="http://localhost/mcp", mcp_token=SecretStr("first"))
-    result = await agent.start("task", tmp_path, output_schema={"type": "object"}, context=context)
+    result = await agent.start("task", tmp_path, output_schema={"type": "object"}, context=context,
+                               model="gemini-4-neon", effort="high")
     assert result.exit_code == 0 and result.session_id == f"agy-{NATIVE_ID}"
     assert json.loads(result.last_message) == {"done": True}
     assert not Path((tmp_path / "config-location").read_text()).exists()

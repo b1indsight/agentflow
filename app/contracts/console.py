@@ -17,6 +17,7 @@ from pydantic import (
     model_validator,
 )
 
+from app.contracts.catalog import AgyEffort
 from app.contracts.input_images import InputImage
 from app.domain.inference_models import AdapterVersion, FailureCode, StopReason
 from app.domain.models import ArchiveReason, FlowState, WorkspaceDiff
@@ -39,9 +40,11 @@ class UpdateSettingsRequest(ConsoleModel):
     )
     codex_effort: CodexEffort | None
     amp_effort: AmpEffort | None
+    agy_model: str | None = Field(default=None, max_length=256)
+    agy_effort: AgyEffort | None = None
     expected_revision: int = Field(strict=True, ge=0)
 
-    @field_validator("codex_model", "amp_model", mode="before")
+    @field_validator("codex_model", "amp_model", "agy_model", mode="before")
     @classmethod
     def _normalize_model(cls, value: object) -> str | None:
         if value is None:
@@ -50,15 +53,17 @@ class UpdateSettingsRequest(ConsoleModel):
             raise ValueError("model must be text without control characters")
         return value.strip() or None
 
-    @field_validator("codex_model")
+    @field_validator("codex_model", "agy_model")
     @classmethod
-    def _codex_model(cls, value: str | None) -> str | None:
+    def _model_id(cls, value: str | None) -> str | None:
         if value is not None and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]*", value) is None:
             raise ValueError("invalid model identifier")
         return value
 
     @model_validator(mode="after")
-    def _amp_effort_requires_model(self) -> UpdateSettingsRequest:
+    def _validate_model_settings(self) -> UpdateSettingsRequest:
+        if ("agy_model" in self.model_fields_set) != ("agy_effort" in self.model_fields_set):
+            raise ValueError("submit both agy settings together")
         if self.amp_effort is not None and self.amp_model is None:
             raise ValueError("Amp reasoning effort requires an explicit model")
         return self

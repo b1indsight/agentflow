@@ -7,6 +7,8 @@ export interface CodingModelSettings {
   amp_model: string | null;
   codex_effort: string | null;
   amp_effort: string | null;
+  agy_model: string | null;
+  agy_effort: string | null;
   revision: number;
 }
 export interface CatalogModel {
@@ -15,7 +17,7 @@ export interface CatalogModel {
   efforts: string[];
 }
 export type ModelCatalog = Record<
-  "codex" | "amp",
+  "codex" | "amp" | "agy",
   { status: "ok" | "partial" | "unavailable"; models: CatalogModel[] }
 >;
 export interface FlowSummary {

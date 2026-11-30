@@ -8,7 +8,7 @@
 
 ## Unreleased
 
-- Worker 可通过 `AGENTFLOW_CODING_AGENT=agy` 选择 Antigravity CLI，以 `agy -p` 执行编码任务并续接原会话。启用前先更新控制端，使其能登记 agy Worker。
+- Worker 可通过 `AGENTFLOW_CODING_AGENT=agy` 选择 Antigravity CLI，在控制台选择新编码会话的模型与推理强度，以 `agy -p` 执行编码任务并续接原会话。启用前先更新控制端，使其能登记 agy Worker。
 
 - 控制台侧栏通过当前 `serve` 的 SSE 连接接收 Job 结果和批量清理后的 Flow 状态，直接移动已加载的卡片，不再为这些变化请求列表。独立 CLI 的变更可手动刷新查看。
 

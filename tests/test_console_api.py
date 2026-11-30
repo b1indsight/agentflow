@@ -77,7 +77,8 @@ def test_settings_are_owner_only_durable_and_reject_stale_tabs(console_runtime, 
 
     payload = {
         "codex_model": " gpt-custom ", "amp_model": amp_model,
-        "codex_effort": "ultra", "amp_effort": "xhigh", "expected_revision": 0,
+        "codex_effort": "ultra", "amp_effort": "xhigh", "agy_model": " gemini-4-neon ",
+        "agy_effort": "high", "expected_revision": 0,
     }
     with TestClient(create_app(console_runtime)) as client:
         assert client.get("/api/settings").status_code == 401
@@ -87,7 +88,7 @@ def test_settings_are_owner_only_durable_and_reject_stale_tabs(console_runtime, 
         assert initial.status_code == 200
         assert initial.json() == {
             "codex_model": None, "amp_model": None,
-            "codex_effort": None, "amp_effort": None, "revision": 0,
+            "codex_effort": None, "amp_effort": None, "agy_model": None, "agy_effort": None, "revision": 0,
         }
         assert initial.headers["cache-control"] == "no-store"
         assert client.put("/api/settings", json=payload, headers={
@@ -102,7 +103,7 @@ def test_settings_are_owner_only_durable_and_reject_stale_tabs(console_runtime, 
         assert conflict.json() == {"detail": "settings_conflict"}
         saved = {
             "codex_model": "gpt-custom", "amp_model": amp_model.strip(),
-            "codex_effort": "ultra", "amp_effort": "xhigh", "revision": 1,
+            "codex_effort": "ultra", "amp_effort": "xhigh", "agy_model": "gemini-4-neon", "agy_effort": "high", "revision": 1,
         }
         assert client.get("/api/settings", headers=headers).json() == saved
         # Schema initialization / a second server must retain the saved values.
@@ -116,10 +117,20 @@ def test_settings_are_owner_only_durable_and_reject_stale_tabs(console_runtime, 
             "codex_model": "  ", "amp_model": None,
             "codex_effort": None, "amp_effort": None, "expected_revision": 1,
         }, headers=headers)
+        # A legacy tab clearing its four fields must preserve the newer agy settings.
         assert cleared.json() == {
             "codex_model": None, "amp_model": None,
-            "codex_effort": None, "amp_effort": None, "revision": 2,
+            "codex_effort": None, "amp_effort": None, "agy_model": "gemini-4-neon", "agy_effort": "high", "revision": 2,
         }
+        effort_only = client.put("/api/settings", json={
+            **payload, "agy_model": None, "agy_effort": "low", "expected_revision": 2,
+        }, headers=headers)
+        assert effort_only.status_code == 200 and effort_only.json()["agy_effort"] == "low"
+        reset = client.put("/api/settings", json={
+            **payload, "agy_model": None, "agy_effort": None, "expected_revision": 3,
+        }, headers=headers)
+        assert reset.status_code == 200
+        assert reset.json()["agy_model"] is None and reset.json()["agy_effort"] is None
 
 
 def test_skill_repository_can_be_selected_and_cleared_without_changing_models(console_runtime, recording_resources, monkeypatch):
@@ -155,7 +166,8 @@ def test_skill_repository_can_be_selected_and_cleared_without_changing_models(co
     {"codex_effort": "extreme"}, {"codex_effort": 17}, {"codex_effort": "high\n"},
     {"amp_model": "openai/gpt-6.1-sol", "amp_effort": "ultra"},
     {"amp_model": "openai/gpt-6.1-sol", "amp_effort": "--flag"},
-    {"amp_effort": "high"},
+    {"amp_effort": "high"}, {"agy_model": "gemini"}, {"agy_model": "--flag", "agy_effort": None},
+    {"agy_model": "gemini", "agy_effort": "ultra"},
     {"expected_revision": True}, {"expected_revision": -1}, {"extra": "value"},
 ])
 def test_invalid_settings_never_write(console_runtime, changes):

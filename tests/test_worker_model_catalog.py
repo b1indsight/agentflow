@@ -10,6 +10,7 @@ from typing import Literal
 import pytest
 
 from app.worker import model_catalog
+from app.worker.execution.agy import AgyAgent
 from app.worker.execution.amp_agent import AmpCodingAgent
 from app.worker.execution.codex import CodexAgent
 
@@ -105,3 +106,16 @@ async def test_interrupted_discovery_reaps_cli(
         await task
     with pytest.raises(ProcessLookupError):
         os.kill(int(pidfile.read_text()), 0)
+
+async def test_agy_catalog_groups_available_variants_and_keeps_fixed_models(cli):
+    cli("agy", """
+        import sys
+        assert sys.argv[1:] == ['models']
+        print('gemini-4-neon-xhigh  Gemini 4 Neon (XHigh)')
+        print('gemini-4-neon-low    Gemini 4 Neon (Low)  ')
+        print('gemini-pro-orchestrator   Orchestrator (Carbon)')
+    """)
+    assert [row.model_dump() for row in await AgyAgent().discover_models()] == [
+        {"id": "gemini-4-neon", "displayName": "Gemini 4 Neon", "efforts": ["xhigh", "low"]},
+        {"id": "gemini-pro-orchestrator", "displayName": "Orchestrator (Carbon)", "efforts": []},
+    ]

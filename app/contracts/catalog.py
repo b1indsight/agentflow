@@ -4,6 +4,8 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field
 
+AgyEffort = Literal["low", "medium", "high", "xhigh", "max"]
+
 
 class CatalogModel(BaseModel, extra="forbid"):
     id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/-]*$", max_length=256)

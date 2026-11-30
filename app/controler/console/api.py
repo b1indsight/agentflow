@@ -213,6 +213,7 @@ async def update_settings(request: Request, body: UpdateSettingsRequest) -> Codi
         return await runtime.console.db(partial(
             SettingsStore(runtime.database).update, body.codex_model, body.amp_model,
             codex_effort=body.codex_effort, amp_effort=body.amp_effort,
+            agy=(body.agy_model, body.agy_effort) if "agy_model" in body.model_fields_set else None,
             expected_revision=body.expected_revision,
         ))
     except SettingsConflict as error:

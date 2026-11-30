@@ -2,6 +2,8 @@ import { expect, test, type Page, type Route } from "@playwright/test";
 import type { CodingModelSettings, FlowDetail, ModelCatalog } from "../types";
 
 const defaults: CodingModelSettings = {
+  agy_model: null,
+  agy_effort: null,
   codex_model: null,
   amp_model: null,
   codex_effort: null,
@@ -26,6 +28,10 @@ const catalog: ModelCatalog = {
       model("gpt-5.6-luna", levels),
       model("gpt-6.1-terra", levels),
     ],
+  },
+  agy: {
+    status: "ok",
+    models: [model("gemini-test", ["low", "high"], "Gemini Test")],
   },
   amp: {
     status: "ok",
@@ -117,6 +123,8 @@ async function server(page: Page, initial = defaults) {
         state.puts.push(body);
         if (state.put) return state.put(route);
         state.saved = {
+          agy_model: body.agy_model,
+          agy_effort: body.agy_effort,
           codex_model: body.codex_model,
           amp_model: body.amp_model,
           codex_effort: body.codex_effort,
@@ -173,6 +181,27 @@ const ampEffort = (page: Page) =>
   page.getByRole("combobox", { name: "Amp 推理强度" });
 const save = (page: Page) =>
   page.getByRole("button", { name: "保存设置", exact: true });
+
+test("Antigravity model and supported effort survive a settings reload", async ({
+  page,
+}) => {
+  const state = await server(page);
+  await page.goto("/console/#settings");
+  const model = page.getByRole("combobox", { name: "Antigravity 模型" });
+  const effort = page.getByRole("combobox", { name: "Antigravity 推理强度" });
+  await expect(effort).toHaveValue("");
+  await model.selectOption("gemini-test");
+  await effort.selectOption("high");
+  await save(page).click();
+  await expect(save(page)).toBeDisabled();
+  expect(state.saved).toMatchObject({
+    agy_model: "gemini-test",
+    agy_effort: "high",
+  });
+  await page.reload();
+  await expect(model).toHaveValue("gemini-test");
+  await expect(effort).toHaveValue("high");
+});
 
 for (const width of [1440, 390]) {
   test(`body and code fonts persist and reset independently at ${width}px`, async ({
@@ -287,6 +316,7 @@ test("an empty discovery is distinct from a failed provider and keeps saved defa
     route.fulfill({
       json: {
         codex: { status: "ok", models: [] },
+        agy: catalog.agy,
         amp: { status: "unavailable", models: [] },
       },
     }),
@@ -330,6 +360,7 @@ for (const width of [1440, 390]) {
               model("new-model", ["high"], "新模型"),
             ],
           },
+          agy: catalog.agy,
           amp: { status: "unavailable", models: [] },
         },
       }),
@@ -366,6 +397,8 @@ for (const width of [1440, 390]) {
     await expect(page.getByRole("status")).toContainText("设置已保存");
     expect(state.puts).toEqual([
       {
+        agy_model: null,
+        agy_effort: null,
         codex_model: "new-model",
         codex_effort: "high",
         amp_model: "anthropic/claude-opus-5-5",
@@ -417,6 +450,8 @@ for (const width of [1440, 390]) {
     await save(page).click();
     await expect(save(page)).toBeDisabled();
     expect(state.puts.at(-1)).toEqual({
+      agy_model: null,
+      agy_effort: null,
       codex_model: null,
       amp_model: null,
       codex_effort: "medium",
@@ -446,6 +481,8 @@ for (const width of [1440, 390]) {
     await save(page).click();
     await expect(page.getByRole("status")).toContainText("设置已保存");
     expect(state.puts.at(-1)).toEqual({
+      agy_model: null,
+      agy_effort: null,
       codex_model: "gpt-6.1-sol",
       amp_model: "anthropic/claude-opus-5-5",
       codex_effort: "ultra",
@@ -468,6 +505,8 @@ for (const width of [1440, 390]) {
     await save(page).click();
     await expect(save(page)).toBeDisabled();
     expect(state.puts.at(-1)).toEqual({
+      agy_model: null,
+      agy_effort: null,
       codex_model: null,
       amp_model: null,
       codex_effort: "medium",
@@ -537,6 +576,8 @@ for (const width of [1440, 390]) {
       animations: "disabled",
     });
     state.saved = {
+      agy_model: null,
+      agy_effort: null,
       codex_model: "another-owner-tab",
       amp_model: "another-provider/new-model",
       codex_effort: "medium",
@@ -565,6 +606,8 @@ for (const width of [1440, 390]) {
     await save(page).click();
     await expect(page.getByRole("status")).toContainText("设置已保存");
     expect(state.puts.at(-1)).toEqual({
+      agy_model: null,
+      agy_effort: null,
       codex_model: "gpt-6-astra",
       amp_model: "openai/gpt-6.1-sol",
       codex_effort: "ultra",
@@ -592,6 +635,8 @@ for (const outcome of [
     await ampEffort(page).selectOption("max");
     state.put = async (route) => {
       state.saved = {
+        agy_model: null,
+        agy_effort: null,
         codex_model: "gpt-6.1-sol",
         amp_model: "anthropic/claude-opus-5-5",
         codex_effort: "ultra",
@@ -744,6 +789,8 @@ test("settings isolates late reads, saving and route changes from the current dr
   state.get = null;
   state.saved = {
     ...defaults,
+    agy_model: null,
+    agy_effort: null,
     codex_model: "new-route-model",
     amp_model: "provider/new-route-model",
     codex_effort: "future-codex-effort",
@@ -799,6 +846,8 @@ test("settings preserves noncatalog current identifiers through selection, rerea
   // An offline worker can leave saved IDs absent from discovery; never silently save them as null.
   const state = await server(page, {
     ...defaults,
+    agy_model: null,
+    agy_effort: null,
     codex_model: "codex-future-model",
     amp_model: "future-provider/Future-Model",
     codex_effort: "future-codex-effort",
@@ -822,6 +871,8 @@ test("settings preserves noncatalog current identifiers through selection, rerea
   await save(page).click();
   await expect(page.getByRole("status")).toContainText("设置已保存");
   expect(state.puts.at(-1)).toEqual({
+    agy_model: null,
+    agy_effort: null,
     codex_model: "gpt-6.1-sol",
     amp_model: "future-provider/Future-Model",
     codex_effort: "medium",
@@ -831,6 +882,8 @@ test("settings preserves noncatalog current identifiers through selection, rerea
   await amp(page).selectOption("minimax/MiniMax-M3");
   state.saved = {
     ...defaults,
+    agy_model: null,
+    agy_effort: null,
     codex_model: "server-newer-codex",
     amp_model: "server/newer-amp",
     codex_effort: "another-codex-effort",
@@ -854,6 +907,8 @@ test("settings preserves noncatalog current identifiers through selection, rerea
   await save(page).click();
   await expect(page.getByRole("status")).toContainText("设置已保存");
   expect(state.puts.at(-1)).toEqual({
+    agy_model: null,
+    agy_effort: null,
     codex_model: "gpt-6.1-terra",
     amp_model: "server/newer-amp",
     codex_effort: "medium",
@@ -944,6 +999,8 @@ test("settings labels saved noncatalog efforts explicitly even for known or zero
 }) => {
   const state = await server(page, {
     ...defaults,
+    agy_model: null,
+    agy_effort: null,
     codex_model: "gpt-6.1-sol",
     amp_model: "xai/grok-4.5",
     codex_effort: "future-codex-effort",
@@ -965,6 +1022,8 @@ test("settings labels saved noncatalog efforts explicitly even for known or zero
   await save(page).click();
   await expect(page.getByRole("status")).toContainText("设置已保存");
   expect(state.puts.at(-1)).toEqual({
+    agy_model: null,
+    agy_effort: null,
     codex_model: "gpt-6.1-sol",
     amp_model: "xai/grok-4.5",
     codex_effort: "high",
