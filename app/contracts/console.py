@@ -16,7 +16,6 @@ from pydantic import (
     model_validator,
 )
 
-from app.contracts.catalog import EFFORTS_BY_AGENT
 from app.contracts.input_images import InputImage
 from app.domain.inference_models import AdapterVersion, FailureCode, StopReason
 from app.domain.models import AgentModelSettings, ArchiveReason, FlowState, WorkspaceDiff
@@ -36,10 +35,6 @@ class UpdateSettingsRequest(ConsoleModel):
 
     @model_validator(mode="after")
     def _validate_model_settings(self) -> UpdateSettingsRequest:
-        for agent, settings in self.models.items():
-            levels = EFFORTS_BY_AGENT.get(agent)
-            if levels is not None and settings.effort is not None and settings.effort not in levels:
-                raise ValueError(f"unsupported {agent} reasoning effort")
         amp = self.models.get("amp")
         if amp is not None:
             identifier = r"[A-Za-z0-9][A-Za-z0-9._-]*"

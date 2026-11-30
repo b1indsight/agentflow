@@ -4,12 +4,11 @@ import json
 import os
 import tempfile
 from pathlib import Path
-from typing import get_args
 from uuid import UUID
 
 from pydantic import JsonValue
 
-from app.contracts.catalog import AgyEffort, CatalogModel
+from app.contracts.catalog import MODEL_EFFORTS, CatalogModel
 from app.contracts.conversation import HistoryPage, HistoryQuery
 from app.domain.json import strict_json
 from app.domain.models import CodingExecutionContext, CodingExecutionResult, SessionUnavailable
@@ -136,7 +135,7 @@ class AgyAgent(CodingAgent):
                 slug, label = row.strip().split(maxsplit=1)
                 base, _, tier = slug.rpartition("-")
                 suffix = f" ({tier})"
-                adjustable = bool(base and tier in get_args(AgyEffort) and label.lower().endswith(suffix))
+                adjustable = bool(base and tier in MODEL_EFFORTS and label.lower().endswith(suffix))
                 key = base if adjustable else slug
                 if key not in models:
                     models[key] = CatalogModel(id=key, displayName=label[:-len(suffix)] if adjustable else label,

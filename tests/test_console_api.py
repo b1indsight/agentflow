@@ -76,10 +76,10 @@ def test_settings_are_owner_only_durable_and_reject_stale_tabs(console_runtime, 
     from app.persistence.settings import SettingsStore
 
     models = {
-        "codex": {"model": " gpt-custom ", "effort": "ultra"},
+        "codex": {"model": " gpt-custom ", "effort": "max"},
         "amp": {"model": amp_model, "effort": "xhigh"},
         "agy": {"model": " gemini-4-neon ", "effort": "high"},
-        "future-acp": {"model": "custom/model", "effort": "deep"},
+        "future-acp": {"model": "custom/model", "effort": "low"},
     }
     payload = {"models": models, "expected_revision": 0}
     with TestClient(create_app(console_runtime)) as client:
@@ -118,6 +118,23 @@ def test_settings_are_owner_only_durable_and_reject_stale_tabs(console_runtime, 
         assert reset.json() == {"models": {}, "revision": 3}
 
 
+def test_settings_can_retain_but_not_copy_a_legacy_effort(console_runtime, store):
+    from app.domain.models import AgentModelSettings
+    from app.persistence.settings import SettingsStore
+
+    SettingsStore(store.database).update({"codex": AgentModelSettings(model="prior", effort="ultra")}, expected_revision=0)
+    path = "/api/settings/values/coding-models"
+    with TestClient(create_app(console_runtime)) as client:
+        headers = console_runtime.issuer.headers()
+        models = client.get(path, headers=headers).json()["models"]
+        models["agy"] = {"model": None, "effort": "max"}
+        payload = {"models": models, "expected_revision": 1}
+        assert client.put(path, json=payload, headers=headers).json() == {"models": models, "revision": 2}
+        assert client.put(path, json=payload, headers=headers).status_code == 409
+        models["codex"]["model"] = "other"
+        assert client.put(path, json={**payload, "expected_revision": 2}, headers=headers).status_code == 422
+
+
 def test_skill_repository_can_be_selected_and_cleared_without_changing_models(console_runtime, recording_resources, monkeypatch):
     console_runtime.github = RecordingGitHub()
     sdk = Mock()
@@ -144,7 +161,8 @@ def test_skill_repository_can_be_selected_and_cleared_without_changing_models(co
 
 @pytest.mark.parametrize("agent,model,effort", [
     ("codex", "model\nargument", None), ("codex", "x" * 257, None), ("codex", "--flag", None),
-    ("codex", 17, None), ("codex", "has space", None), ("codex", None, "extreme"),
+    ("codex", 17, None), ("codex", "has space", None), ("codex", None, "ultra"), ("codex", None, "minimal"),
+    ("amp", "openai/gpt", "none"), ("future-acp", None, "deep"),
     ("codex", None, 17), ("codex", None, "high\n"), ("amp", "high", None), ("amp", "openai/", None),
     ("amp", "openai/has space", None), ("amp", "--flag/model", None), ("amp", "openai/model\n", None),
     ("amp", "openai/" + "x" * 250, None), ("amp", 17, None), ("amp", "openai/gpt", "ultra"),

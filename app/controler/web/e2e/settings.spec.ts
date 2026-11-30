@@ -21,10 +21,10 @@ const catalog: ModelCatalog = {
   codex: {
     status: "ok",
     models: [
-      model("gpt-6.1-sol", [...levels, "ultra"], "GPT-6.1 Sol"),
-      model("gpt-6-astra", [...levels, "ultra"]),
-      model("gpt-6-luna", levels),
-      model("gpt-5.6-luna", levels),
+      model("gpt-6.1-sol", levels, "GPT-6.1 Sol"),
+      model("gpt-6-astra", levels),
+      model("gpt-6-luna", ["low", "medium", "high", "max"]),
+      model("gpt-5.6-luna", ["low", "medium", "high", "max"]),
       model("gpt-6.1-terra", levels),
     ],
   },
@@ -37,11 +37,11 @@ const catalog: ModelCatalog = {
     models: [
       model("anthropic/claude-opus-5-5", levels, "Claude Opus 5.5"),
       model("openai/gpt-6.1-sol", levels),
-      model("deepseek/deepseek-v4.1-flash", ["none", "high", "max"]),
+      model("deepseek/deepseek-v4.1-flash", ["high", "max"]),
       model("xai/grok-4.5", []),
       model("xai/grok-build-0.1", []),
-      model("minimax/MiniMax-M3", ["none", "high"]),
-      model("anthropic/claude-sonnet-4-6", ["none", "high"]),
+      model("minimax/MiniMax-M3", ["high"]),
+      model("anthropic/claude-sonnet-4-6", ["high"]),
       model("google-vertex/gemini-3.1-pro-preview", ["low", "medium", "high"]),
     ],
   },
@@ -179,7 +179,7 @@ const save = (page: Page) =>
 test("Antigravity model and supported effort survive a settings reload", async ({
   page,
 }) => {
-  const futureAgent = { model: "vendor/custom", effort: "deep" };
+  const futureAgent = { model: "vendor/custom", effort: "high" };
   const state = await server(page, {
     models: { "future-acp": futureAgent },
     revision: 0,
@@ -436,7 +436,7 @@ for (const width of [1440, 390]) {
     ).toHaveCount(0);
     await expect(
       amp(page).locator(
-        'option:is([value="low"], [value="medium"], [value="high"], [value="ultra"])',
+        'option:is([value="low"], [value="medium"], [value="high"], [value="xhigh"])',
       ),
     ).toHaveCount(0);
     await expect(
@@ -479,13 +479,13 @@ for (const width of [1440, 390]) {
       path: `${artifactRoot}/code-agent-settings-compact-selected-${width}.png`,
       animations: "disabled",
     });
-    await codexEffort(page).selectOption("ultra");
+    await codexEffort(page).selectOption("xhigh");
     await ampEffort(page).selectOption("max");
     await save(page).click();
     await expect(page.getByRole("status")).toContainText("设置已保存");
     expect(state.puts.at(-1)).toEqual({
       models: {
-        codex: { model: "gpt-6.1-sol", effort: "ultra" },
+        codex: { model: "gpt-6.1-sol", effort: "xhigh" },
         amp: { model: "anthropic/claude-opus-5-5", effort: "max" },
         agy: { model: null, effort: null },
       },
@@ -499,7 +499,7 @@ for (const width of [1440, 390]) {
     await page.reload();
     await expect(codex(page)).toHaveValue("gpt-6.1-sol");
     await expect(amp(page)).toHaveValue("anthropic/claude-opus-5-5");
-    await expect(codexEffort(page)).toHaveValue("ultra");
+    await expect(codexEffort(page)).toHaveValue("xhigh");
     await expect(ampEffort(page)).toHaveValue("max");
     await codex(page).selectOption("");
     await amp(page).selectOption("");
@@ -553,7 +553,7 @@ for (const width of [1440, 390]) {
     await expect(codex(page)).toBeEnabled();
     await codex(page).selectOption("gpt-6.1-sol");
     await amp(page).selectOption("openai/gpt-6.1-sol");
-    await codexEffort(page).selectOption("ultra");
+    await codexEffort(page).selectOption("xhigh");
     await ampEffort(page).selectOption("max");
     state.put = (route) =>
       route.fulfill({ status: 422, json: { detail: "invalid_model" } });
@@ -561,7 +561,7 @@ for (const width of [1440, 390]) {
     await expect(page.getByRole("alert")).toContainText("校验失败");
     await expect(codex(page)).toHaveValue("gpt-6.1-sol");
     await expect(amp(page)).toHaveValue("openai/gpt-6.1-sol");
-    await expect(codexEffort(page)).toHaveValue("ultra");
+    await expect(codexEffort(page)).toHaveValue("xhigh");
     await expect(ampEffort(page)).toHaveValue("max");
     state.put = (route) =>
       route.fulfill({ status: 409, json: { detail: "settings_conflict" } });
@@ -570,7 +570,7 @@ for (const width of [1440, 390]) {
     await expect(page.getByRole("alert")).toContainText("设置冲突");
     await expect(save(page)).toBeDisabled();
     await expect(codex(page)).toHaveValue("gpt-6-astra");
-    await expect(codexEffort(page)).toHaveValue("ultra");
+    await expect(codexEffort(page)).toHaveValue("xhigh");
     await expect(ampEffort(page)).toHaveValue("max");
     await page.screenshot({
       path: `${artifactRoot}/code-agent-settings-compact-conflict-${width}.png`,
@@ -600,14 +600,14 @@ for (const width of [1440, 390]) {
       page.getByRole("region", { name: "服务器当前设置" }),
     ).toContainText("another-owner-tab");
     await expect(codex(page)).toHaveValue("gpt-6-astra");
-    await expect(codexEffort(page)).toHaveValue("ultra");
+    await expect(codexEffort(page)).toHaveValue("xhigh");
     await expect(ampEffort(page)).toHaveValue("max");
     state.put = null;
     await save(page).click();
     await expect(page.getByRole("status")).toContainText("设置已保存");
     expect(state.puts.at(-1)).toEqual({
       models: {
-        codex: { model: "gpt-6-astra", effort: "ultra" },
+        codex: { model: "gpt-6-astra", effort: "xhigh" },
         amp: { model: "openai/gpt-6.1-sol", effort: "max" },
         agy: { model: null, effort: null },
       },
@@ -630,12 +630,12 @@ for (const outcome of [
     await expect(codex(page)).toBeEnabled();
     await codex(page).selectOption("gpt-6.1-sol");
     await amp(page).selectOption("anthropic/claude-opus-5-5");
-    await codexEffort(page).selectOption("ultra");
+    await codexEffort(page).selectOption("xhigh");
     await ampEffort(page).selectOption("max");
     state.put = async (route) => {
       state.saved = {
         models: {
-          codex: { model: "gpt-6.1-sol", effort: "ultra" },
+          codex: { model: "gpt-6.1-sol", effort: "xhigh" },
           amp: { model: "anthropic/claude-opus-5-5", effort: "max" },
           agy: { model: null, effort: null },
         },
@@ -669,7 +669,7 @@ for (const outcome of [
         });
         await expect(codex(page)).toHaveValue("gpt-6.1-sol");
         await expect(amp(page)).toHaveValue("anthropic/claude-opus-5-5");
-        await expect(codexEffort(page)).toHaveValue("ultra");
+        await expect(codexEffort(page)).toHaveValue("xhigh");
         await expect(ampEffort(page)).toHaveValue("max");
         await expect(
           page.getByRole("button", { name: "回读核对", exact: true }),
@@ -685,7 +685,7 @@ for (const outcome of [
     await page.getByRole("link", { name: "设置", exact: true }).click();
     await expect(page.getByRole("status")).toContainText("已回读核对");
     await expect(codex(page)).toHaveValue("gpt-6.1-sol");
-    await expect(codexEffort(page)).toHaveValue("ultra");
+    await expect(codexEffort(page)).toHaveValue("xhigh");
     await expect(ampEffort(page)).toHaveValue("max");
     expect(state.puts).toHaveLength(1);
 
@@ -749,11 +749,11 @@ test("settings isolates late reads, saving and route changes from the current dr
   };
   await page.getByRole("button", { name: "刷新当前视图" }).click();
   await expect(page.getByRole("status")).toContainText("正在读取设置");
-  await codexEffort(page).selectOption("ultra");
+  await codexEffort(page).selectOption("xhigh");
   release();
   await expect(page.getByRole("status")).not.toContainText("正在读取设置");
   await expect(codex(page)).toHaveValue("");
-  await expect(codexEffort(page)).toHaveValue("ultra");
+  await expect(codexEffort(page)).toHaveValue("xhigh");
   let finish!: () => void;
   const pending = new Promise<void>((resolve) => {
     finish = resolve;
@@ -765,7 +765,7 @@ test("settings isolates late reads, saving and route changes from the current dr
         ...defaults,
         models: {
           ...defaults.models,
-          codex: { model: null, effort: "ultra" },
+          codex: { model: null, effort: "xhigh" },
         },
         revision: 1,
       },
@@ -781,7 +781,7 @@ test("settings isolates late reads, saving and route changes from the current dr
   finish();
   await expect(page.getByRole("status")).toContainText("设置已保存");
   await expect(codex(page)).toHaveValue("");
-  await expect(codexEffort(page)).toHaveValue("ultra");
+  await expect(codexEffort(page)).toHaveValue("xhigh");
 
   let releaseOld!: () => void;
   const oldGate = new Promise<void>((resolve) => {
@@ -960,7 +960,6 @@ test("settings model-dependent efforts preserve compatible selections and reset 
     "high",
     "xhigh",
     "max",
-    "ultra",
   ]);
   await expect(ampEffort(page).locator("option")).toHaveText(["—"]);
   await expect(ampEffort(page)).toBeDisabled();
@@ -971,20 +970,19 @@ test("settings model-dependent efforts preserve compatible selections and reset 
     "high",
     "xhigh",
     "max",
-    "ultra",
   ]);
-  await codexEffort(page).selectOption("ultra");
+  await codexEffort(page).selectOption("xhigh");
   await codex(page).selectOption("gpt-6-astra");
-  await expect(codexEffort(page)).toHaveValue("ultra");
+  await expect(codexEffort(page)).toHaveValue("xhigh");
   await codex(page).selectOption("gpt-6-luna");
   await expect(codexEffort(page)).toHaveValue("medium");
-  await expect(codexEffort(page).locator('option[value="ultra"]')).toHaveCount(
+  await expect(codexEffort(page).locator('option[value="xhigh"]')).toHaveCount(
     0,
   );
   await codexEffort(page).selectOption("max");
   await codex(page).selectOption("gpt-5.6-luna");
   await expect(codexEffort(page)).toHaveValue("max");
-  await expect(codexEffort(page).locator('option[value="ultra"]')).toHaveCount(
+  await expect(codexEffort(page).locator('option[value="xhigh"]')).toHaveCount(
     0,
   );
   await amp(page).selectOption("anthropic/claude-opus-5-5");
@@ -1009,7 +1007,6 @@ test("settings model-dependent efforts preserve compatible selections and reset 
   await expect(ampEffort(page)).toHaveValue("");
   await expect(ampEffort(page).locator("option")).toHaveText([
     "选择强度",
-    "none",
     "high",
   ]);
   await expect(save(page)).toBeDisabled();
