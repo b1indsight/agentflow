@@ -12,6 +12,8 @@ SELECT f.id, f.repo, f.issue_number, f.state AS lifecycle, f.created_at,
  CASE WHEN f.state='finalizing' THEN 'running' ELSE f.state END AS phase,
  CASE WHEN f.state='archived' THEN 'archived'
  WHEN f.state='blocked' AND f.archive_reason IS NOT NULL THEN 'archive_blocked'
+ WHEN f.state='blocked' AND j.state='running' AND j.recovery_deadline IS NOT NULL
+      AND j.result_received_at IS NULL THEN 'execution_uncertain'
  WHEN f.state='blocked' THEN 'execution_failed'
  WHEN f.state='finalizing' THEN 'finalizing'
  WHEN j.result_received_at IS NOT NULL AND j.result_applied_at IS NULL THEN 'applying_result'

@@ -103,12 +103,15 @@ def _pending_schema_updates(connection: Connection[Row], relations: dict[str, st
                     " ADD CONSTRAINT workers_coding_agent_check CHECK (coding_agent IN ('codex','amp','agy'))"
                 )
             if connection.execute(
-                "SELECT 1 WHERE strpos(pg_get_viewdef('console_facts'::regclass), quote_literal('awaiting_input')) = 0"
+                "SELECT 1 FROM (SELECT pg_get_viewdef('console_facts'::regclass) AS definition) v"
+                " WHERE strpos(definition, quote_literal('awaiting_input')) = 0"
+                " OR strpos(definition, quote_literal('execution_uncertain')) = 0"
             ).fetchone():
                 updates.append(CONSOLE_FACTS_VIEW)
                 updates.append(
-                    "SELECT console_refresh(flow_id) FROM console_flows WHERE facts->>'action'='unknown'"
-                    " AND facts->>'delivery_state'='waiting' AND NOT (facts->>'history_only')::boolean ORDER BY flow_id"
+                    "SELECT console_refresh(flow_id) FROM console_flows WHERE NOT (facts->>'history_only')::boolean"
+                    " AND ((facts->>'action'='unknown' AND facts->>'delivery_state'='waiting')"
+                    " OR (facts->>'action'='execution_failed' AND facts->>'job_state'='running')) ORDER BY flow_id"
                 )
             return updates
     raise ValueError(
