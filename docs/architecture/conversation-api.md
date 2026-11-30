@@ -72,7 +72,7 @@ Amp 的例子展示了另一个区别。一条原生消息可以含多个块：�
 | [Amp](../../app/worker/execution/amp_history.py) | 编码首轮与续聊把输入、助手消息和工具活动脱敏后追加到 `worker_root/amp-history/`，按字节游标分页。旧会话没有文件、文件损坏或写入中断时，空闲 worker 用 `threads export` 流式回填；原始导出和候选文件各限 64 MiB，导出限时 20 秒。只有覆盖已知条目且没有并发续写才替换。回填后的旧游标返回 `cursor_invalid`；失败保留旧数据，可再次查询。正常分页不调用 Amp，不跟踪其他客户端的新增或编辑。 |
 | [Antigravity CLI](../../app/worker/execution/agy_history.py) | 按 `agy-<UUID>` 读取 `<app_data_dir>/brain/<UUID>/.system_generated/logs/transcript.jsonl`。目录取 `ANTIGRAVITY_APP_DATA_DIR`，默认是 `~/.gemini/antigravity-cli`，其中 `~/.gemini` 可通过 `ANTIGRAVITY_GEMINI_DIR` 指定。用户请求、助手回复、工具调用和结果可分页查询。忽略内部推理和上下文摘要。CLI 已截短的记录会标记 `truncated`，文件未生成或已清理时返回 `not_found`。[Google 日志路径说明](https://antigravity.google/docs/hooks?tab=cli) · [CLI 日志格式样本](https://github.com/rimio-ai/rimz/blob/main/docs/externals/agent-adapter/antigravity-reference.md#transcripts) |
 
-Codex 登记会话内的相对 Markdown 文件链接时，从原始会话的 `session_meta.cwd` 把路径转为绝对路径。只有在该目录内实际存在的目标才会登记。链接处理不接收该目录，Worker 也不改写原始日志或游标。已经同步过的消息可通过控制台的会话刷新重新读取。Amp 和缺少工作目录的旧会话不推断相对文件路径。
+Codex 登记会话内的相对 Markdown 文件链接时，从原始会话的 `session_meta.cwd` 把路径转为绝对路径。只有在该目录内实际存在的目标才会登记。链接处理不接收该目录，Worker 也不改写原始日志或游标。已经同步过的消息可通过控制台的会话刷新重新读取。agy 按会话 ID 只读查询本机 `conversation_summaries.db`，从 `workspace_uris` 的首项取得原始工作目录；后续附加目录用于本轮 MCP 和图片。两种后端都只登记解析后仍在原工作目录内的相对链接。Amp 和缺少可用工作目录的会话保留相对链接原文。
 
 Amp 新采集的条目用工具调用 ID 区分调用与结果，普通文本的 ID 取最近工具锚点及段内序号。回填在两个已知锚点间按顺序匹配，保留已发布的 ID；补入中段的记录不会改变后续文本的序号。若有多种匹配，返回 `history_unreadable`，不替换本地文件。仅从 export 读取的旧会话继续使用原生条目 ID。见[回填验收测试](../../tests/test_amp_driver.py)。
 

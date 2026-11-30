@@ -3,12 +3,16 @@
 import hashlib
 import json
 import os
+import sqlite3
 import threading
 from collections.abc import Iterator
+from contextlib import closing
 from pathlib import Path
 from typing import BinaryIO
+from urllib.parse import unquote, urlsplit
 
 from app.contracts.conversation import ConversationFailure, HistoryItem, HistoryPage, HistoryQuery
+from app.contracts.files import FileFailure
 from app.worker.execution.credentials import credential_values, redact_agent_text
 from app.worker.execution.history_file import MAX_LINE, MAX_PAGE, MAX_SCAN, open_history_file
 from app.worker.execution.prompts import history_text
@@ -128,12 +132,41 @@ def _page(file: BinaryIO, query: HistoryQuery) -> HistoryPage:
     return page
 
 
+def _data_directory() -> Path:
+    gemini = Path(os.environ.get("ANTIGRAVITY_GEMINI_DIR") or Path.home() / ".gemini")
+    return Path(os.environ.get("ANTIGRAVITY_APP_DATA_DIR") or gemini / "antigravity-cli")
+
+
+def agy_working_directory(session_id: str) -> Path:
+    """Read only the requested conversation's primary workspace; --add-dir roots follow it."""
+    if not session_id.startswith("agy-"):
+        raise FileFailure("file_unreadable")
+    db = _data_directory() / "conversation_summaries.db"
+    try:
+        with closing(sqlite3.connect(db.absolute().as_uri() + "?mode=ro", uri=True, timeout=0.25)) as conn:
+            conn.execute("PRAGMA trusted_schema=OFF")
+            row = conn.execute(
+                "SELECT workspace_uris FROM conversation_summaries "
+                "WHERE conversation_id=? AND length(workspace_uris)<=65536", (session_id[4:],),
+            ).fetchone()
+        uris = json.loads(row[0]) if row else None
+        if not isinstance(uris, list) or not uris or not isinstance(uris[0], str):
+            raise FileFailure("file_unreadable")
+        uri = urlsplit(uris[0])
+        root = Path(unquote(uri.path, errors="strict"))
+        if (uri.scheme == "file" and uri.netloc in ("", "localhost") and not uri.query
+                and not uri.fragment and root.is_absolute()):
+            return root
+    except (OSError, sqlite3.Error, ValueError, RecursionError):
+        pass
+    raise FileFailure("file_unreadable")
+
+
 def read_agy_history(query: HistoryQuery) -> HistoryPage:
     """Read the requested agy UUID using the worker account's CLI data directory."""
     if not query.session_id.startswith("agy-"):
         return HistoryPage(session_id=query.session_id, status="unsupported")
-    gemini = Path(os.environ.get("ANTIGRAVITY_GEMINI_DIR") or Path.home() / ".gemini")
-    root = Path(os.environ.get("ANTIGRAVITY_APP_DATA_DIR") or gemini / "antigravity-cli")
+    root = _data_directory()
     path = root / "brain" / query.session_id[4:] / ".system_generated" / "logs" / "transcript.jsonl"
     if not _READS.acquire(blocking=False):
         raise ConversationFailure("query_busy")

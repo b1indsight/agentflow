@@ -202,7 +202,7 @@ class WorkerRuntime:
         # Coding, inference, history and files share instances; per-run state stays in each call.
         return {
             "agy": AgyAgent(trusted_host=self.settings.trusted_host_execution,
-                            timeout=self.settings.agy_run_timeout_seconds),
+                            permissions=FULL_ACCESS, timeout=self.settings.agy_run_timeout_seconds),
             "codex": CodexAgent(trusted_host=self.settings.trusted_host_execution,
                                 permissions=FULL_ACCESS,
                                 timeout=self.settings.codex_run_timeout_seconds),

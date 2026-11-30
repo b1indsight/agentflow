@@ -1,8 +1,10 @@
 """Antigravity print-mode contract fixtures, runnable without the vendor binary."""
 
+import base64
 import json
 import os
 import sys
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
@@ -12,11 +14,12 @@ from pydantic import SecretStr
 
 from app.contracts.conversation import HistoryQuery
 from app.contracts.protocol import PROTOCOL_VERSION
-from app.domain.models import CodingExecutionContext
+from app.domain.models import CodingExecutionContext, GitHubCapability, SessionUnavailable
 from app.worker.config import WorkerSettings
 from app.worker.execution.agy import AgyAgent, _result
 from app.worker.execution.cli_process import ProcessResult
 from app.worker.runtime import WorkerRuntime
+from tests.flow_fixtures import PNG_IMAGE
 
 NATIVE_ID = "055a398f-db14-4c5f-abbb-1bf03f8120a7"
 
@@ -69,7 +72,7 @@ print(json.dumps({{'event':'result','result':{{'conversation_id':native,'status'
     assert json.loads(result.last_message) == {"done": True}
     assert not Path((tmp_path / "config-location").read_text()).exists()
     revised = await agent.resume(
-        result.session_id, "task", cwd=tmp_path, output_schema={"type": "object"},
+        result.session_id, "task", cwd=tmp_path, output_schema={"type": "object"}, model="changed", effort="low",
         context=CodingExecutionContext(mcp_url=context.mcp_url, mcp_token=SecretStr("next")),
     )
     assert revised.exit_code == 0 and revised.session_id == result.session_id
@@ -94,7 +97,7 @@ def test_agy_rejects_incomplete_or_mismatched_results(case):
     elif case == "no_schema_result":
         del final["result"]["structured_output"]
     output = "\n".join(map(json.dumps, events)).encode()
-    result = _result(ProcessResult(output, b"", int(case == "exit")), f"agy-{NATIVE_ID}", schema=True)
+    result = _result(ProcessResult(output, b"", int(case == "exit")), f"agy-{NATIVE_ID}", schema=True, timeout=10)
     assert result.exit_code != 0 and result.last_message == ""
 
 
@@ -139,3 +142,51 @@ def test_existing_workers_can_register_agy_after_upgrade(store, postgresql_url):
     worker = store.workers.worker_connected("test", PROTOCOL_VERSION, "after", workspace=slot,
                                             repo_workspace_limit=1, coding_agent="agy")
     assert worker.coding_agent == "agy"
+
+
+@pytest.mark.parametrize("case", ["missing", "wrong_id", "executed", "initialized", "timeout", "overflow"])
+def test_missing_session_fallback_requires_proof_of_no_execution(case):
+    # Replaying a revision after a push would duplicate work. Agy 1.5.20 returns only this
+    # zero-turn result (without init) when it rejects a saved conversation before execution.
+    missing = f'conversation "{NATIVE_ID}" not found'
+    result = {"conversation_id": str(uuid4()) if case == "wrong_id" else NATIVE_ID,
+              "status": "ERROR", "error": missing, "num_turns": int(case == "executed")}
+    stdout = json.dumps({"event": "result", "result": result}).encode()
+    if case == "initialized":
+        stdout = json.dumps({"event": "init", "conversation_id": NATIVE_ID}).encode() + b"\n" + stdout
+    process = ProcessResult(stdout, f"error: {missing}".encode(), 1, case == "timeout", case == "overflow")
+    if case == "missing":
+        with pytest.raises(SessionUnavailable):
+            _result(process, f"agy-{NATIVE_ID}", schema=False, timeout=10)
+    else:
+        failure = _result(process, f"agy-{NATIVE_ID}", schema=False, timeout=10)
+        assert failure.exit_code != 0
+
+
+async def test_task_images_and_git_capability_are_scoped_to_the_turn(tmp_path, monkeypatch):
+    # An image and the bot's Git credentials travel through separate CLI channels.
+    # Neither the image nor the credential wrapper should survive the job.
+    monkeypatch.setenv("GH_TOKEN", "ambient")
+    gh = tmp_path / "gh"
+    gh.touch(mode=0o700)
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    context = CodingExecutionContext(images=(PNG_IMAGE,), github=GitHubCapability(
+        SecretStr("job-token"), "owner/repo", datetime.now(UTC) + timedelta(hours=1), "bot", 123,
+    ))
+    owned = []
+
+    async def cli(command, *, env, cwd, **kwargs):
+        image = Path(command[command.index("-p") + 1].splitlines()[-1])
+        assert image.read_bytes() == base64.b64decode(PNG_IMAGE.split(",")[1])
+        assert str(image.parent) in command and not image.is_relative_to(cwd)
+        assert env["AGENTFLOW_PUSH_TOKEN"] == env["GH_TOKEN"] == "job-token"
+        assert env["GH_REPO"] == "owner/repo" and "job-token" not in " ".join(command)
+        wrapper = Path(env["PATH"].split(os.pathsep)[0]) / "gh"
+        assert wrapper.is_file() and wrapper != gh
+        owned.extend([image, wrapper])
+        return ProcessResult(b"", b"rejected: job-token", 1)
+
+    monkeypatch.setattr("app.worker.execution.agy.run_cli_process", cli)
+    result = await AgyAgent(trusted_host=True).start("Read image", tmp_path, context=context)
+    assert result.failure_detail == "rejected: [REDACTED]"
+    assert all(not path.exists() for path in owned)

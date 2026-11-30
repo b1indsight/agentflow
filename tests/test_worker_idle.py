@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from app.worker.execution.agy import AgyAgent
 from app.worker.execution.amp_agent import AmpCodingAgent
 from app.worker.execution.codex import CodexAgent
 from app.worker.execution.idle import wait_for_inactivity
@@ -40,7 +41,7 @@ async def test_cli_partial_output_renews_idle_timeout(monkeypatch, tmp_path, bac
     assert result.exit_code == 0 and result.last_message == '{"caller_owned":true}'
 
 
-@pytest.mark.parametrize("backend", ["amp", "codex"])
+@pytest.mark.parametrize("backend", ["amp", "codex", "agy"])
 async def test_silent_cli_reports_timeout_even_after_process_exit(monkeypatch, tmp_path, backend):
     # A CLI can exit while a descendant holds its pipes open; wait() alone is insufficient.
     process = SimpleNamespace(pid=999999999, returncode=0, stdin=None, wait=AsyncMock(return_value=0),
@@ -49,8 +50,9 @@ async def test_silent_cli_reports_timeout_even_after_process_exit(monkeypatch, t
     monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=process))
     monkeypatch.setattr("app.worker.execution.cli_process.stop_process", AsyncMock())
     monkeypatch.setattr("app.worker.execution.codex.os.killpg", lambda *_args: None)
-    agent = (AmpCodingAgent if backend == "amp" else CodexAgent)(trusted_host=True, timeout=0.01)
-    result = await agent.resume(THREAD if backend == "amp" else "session-1", "task", cwd=tmp_path)
+    agent = {"amp": AmpCodingAgent, "codex": CodexAgent, "agy": AgyAgent}[backend](trusted_host=True, timeout=0.01)
+    session = {"amp": THREAD, "codex": "session-1", "agy": THREAD.replace("T-", "agy-")}[backend]
+    result = await agent.resume(session, "task", cwd=tmp_path)
     assert result.exit_code == 124
     assert result.failure_detail == f"{backend.title()}: no new stdout/stderr for 0.01s; execution timed out"
 

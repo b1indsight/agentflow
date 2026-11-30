@@ -1,11 +1,16 @@
 """Antigravity CLI compact transcript fixtures for live and existing conversations."""
 
 import json
+import sqlite3
+from pathlib import Path
 
 import pytest
 
 from app.contracts.conversation import ConversationFailure, HistoryQuery
+from app.contracts.files import FileFailure
 from app.worker.execution import agy_history
+from app.worker.execution.agy import AgyAgent
+from app.worker.state.file_links import FileLinks
 
 UUID = "055a398f-db14-4c5f-abbb-1bf03f8120a7"
 SESSION = f"agy-{UUID}"
@@ -111,3 +116,28 @@ def test_scan_budget_advances_past_unknown_steps(transcript, monkeypatch):
     assert first.status == "unsupported" and first.has_more and not first.items
     second = page(first.next_cursor)
     assert [i.content.text for i in second.items] == ["done"] and not second.has_more
+
+
+async def test_register_and_read_links_from_primary_workspace(tmp_path, monkeypatch):
+    # agy saves --add-dir MCP and image directories after the checkout. A history link
+    # must still open the checkout file after a worker restart or a newer conversation.
+    monkeypatch.setenv("ANTIGRAVITY_APP_DATA_DIR", str(tmp_path))
+    checkout = tmp_path / "project with spaces"
+    checkout.mkdir()
+    (checkout / "report").write_text("report")
+    (tmp_path / "report").write_text("unrelated")
+    (checkout / "escape").symlink_to(tmp_path / "report")
+    with sqlite3.connect(tmp_path / "conversation_summaries.db") as conn:
+        conn.execute("CREATE TABLE conversation_summaries (conversation_id TEXT, workspace_uris TEXT)")
+        conn.execute("INSERT INTO conversation_summaries VALUES (?,?)",
+                     (UUID, json.dumps([checkout.as_uri(), tmp_path.as_uri()])))
+    files = FileLinks(tmp_path)
+    agent = AgyAgent()
+    relative = agent.register_file(Path("report"), files, session_id=SESSION)
+    assert agent.register_file(checkout / "report", files) == relative
+    owner, source = FileLinks(tmp_path).lookup(relative)
+    assert owner == "agy" and await AgyAgent().read_file(source, root=tmp_path) == b"report"
+    with pytest.raises(FileFailure):
+        agent.register_file(Path("escape"), files, session_id=SESSION)
+    with pytest.raises(FileFailure):
+        agent.register_file(Path("report"), files, session_id=SESSION.replace("055a", "155a"))

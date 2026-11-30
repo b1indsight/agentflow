@@ -2,6 +2,7 @@ from pathlib import PurePosixPath as Path
 
 import pytest
 
+from app.worker.execution.agy import AgyAgent
 from app.worker.execution.amp_agent import AmpCodingAgent
 from app.worker.execution.codex import CodexAgent
 from app.worker.execution.permissions import (
@@ -130,7 +131,7 @@ def test_invalid_rules_are_rejected(construct, args):
         construct(*args)
 
 
-@pytest.mark.parametrize("agent", [CodexAgent, AmpCodingAgent])
+@pytest.mark.parametrize("agent", [CodexAgent, AmpCodingAgent, AgyAgent])
 @pytest.mark.parametrize(
     "permissions",
     [

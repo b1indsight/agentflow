@@ -434,6 +434,8 @@ async def test_initial_failure_after_open_pr_request_has_no_github_pr_side_effec
     ("push", "remote branch is missing", "（exit=65，阶段=push）：remote branch is missing"),
     ("execution", "Amp: no new stdout/stderr for 1200s; execution timed out",
      "（exit=65，阶段=execution）：Amp: no new stdout/stderr for 1200s; execution timed out"),
+    ("execution", "Agy: no new stdout/stderr for 30s; execution timed out",
+     "（exit=65，阶段=execution）：Agy: no new stdout/stderr for 30s; execution timed out"),
     (None, "safe diagnostic [REDACTED]", "（exit=65）：safe diagnostic [REDACTED]"),
     (None, None, "（exit=65）"),
 ])

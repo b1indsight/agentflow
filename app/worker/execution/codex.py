@@ -31,7 +31,7 @@ from app.domain.models import (
     CodingExecutionResult,
     SessionUnavailable,
 )
-from app.worker.coding_agent import AgentPrompt, CodingAgent, cli_prompt
+from app.worker.coding_agent import AgentPrompt, CodingAgent, cli_prompt, resolve_session_file
 from app.worker.execution.credentials import (
     credential_values,
     git_credential_environment,
@@ -167,14 +167,12 @@ class CodexAgent(CodingAgent):
         """Resolve relative links against the Codex session before registering the file identity."""
         if session_id is not None and isinstance(source, Path) and not source.is_absolute():
             try:
-                root = self._history.working_directory(session_id).resolve(strict=True)
-                source = (root / source).resolve(strict=True)
-                if not source.is_relative_to(root):
-                    raise FileFailure("file_unreadable")
+                root = self._history.working_directory(session_id)
             except FileNotFoundError:
                 raise FileFailure("file_not_found") from None
             except (ConversationFailure, OSError, ValueError, RuntimeError):
                 raise FileFailure("file_unreadable") from None
+            source = resolve_session_file(root, source)
         return super().register_file(source, files)
 
     async def _run(

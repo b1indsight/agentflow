@@ -21,7 +21,7 @@ _PUBLIC_DETAILS = {
     "remote branch is missing", "local commit does not match the remote branch",
     "original coding session is missing", "original coding session is unavailable",
     "missing strict revision output or session", "Amp execution output exceeded byte limit",
-    "Codex execution output exceeded byte limit",
+    "Codex execution output exceeded byte limit", "Agy execution output exceeded byte limit",
 }
 
 
@@ -32,7 +32,7 @@ def coding_failure_status(result: InitialTaskResult | RevisionTaskResult) -> str
     if stage is None or stage not in _PUBLIC_STAGES:
         return status
     if detail in _PUBLIC_DETAILS or re.fullmatch(
-        r"(?:Amp|Codex): no new stdout/stderr for [0-9]{1,6}(?:\.[0-9]{1,6})?s; execution timed out", detail,
+        r"(?:Amp|Codex|Agy): no new stdout/stderr for [0-9]{1,6}(?:\.[0-9]{1,6})?s; execution timed out", detail,
     ):
         return f"{status}{stage}: {detail}"
     return status + stage

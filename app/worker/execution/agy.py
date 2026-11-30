@@ -7,12 +7,14 @@ from pathlib import Path
 from typing import get_args
 from uuid import UUID
 
+from pydantic import JsonValue
+
 from app.contracts.catalog import AgyEffort, CatalogModel
 from app.contracts.conversation import HistoryPage, HistoryQuery
 from app.domain.json import strict_json
-from app.domain.models import CodingExecutionContext, CodingExecutionResult
-from app.worker.coding_agent import AgentPrompt, CodingAgent, cli_prompt
-from app.worker.execution.agy_history import read_agy_history
+from app.domain.models import CodingExecutionContext, CodingExecutionResult, SessionUnavailable
+from app.worker.coding_agent import AgentPrompt, CodingAgent, cli_prompt, resolve_session_file
+from app.worker.execution.agy_history import agy_working_directory, read_agy_history
 from app.worker.execution.cli_process import ProcessResult, run_cli_process
 from app.worker.execution.credentials import (
     credential_values,
@@ -22,8 +24,14 @@ from app.worker.execution.credentials import (
 )
 from app.worker.execution.gh import github_environment
 from app.worker.execution.input_images import write_images
+from app.worker.execution.permissions import (
+    FULL_ACCESS,
+    PermissionProfile,
+    require_supported_permissions,
+)
 from app.worker.execution.prompts import add_backend_instructions
 from app.worker.model_catalog import CatalogUnavailable, read_catalog_output
+from app.worker.state.file_links import FileLinks
 
 
 def _conversation_id(value: object) -> str:
@@ -32,25 +40,39 @@ def _conversation_id(value: object) -> str:
     return value
 
 
-def _result(process: ProcessResult, expected: str | None, *, schema: bool) -> CodingExecutionResult:
+def _result(process: ProcessResult, expected: str | None, *, schema: bool, timeout: float) -> CodingExecutionResult:
     """Accept one complete init/result pair from the requested native conversation."""
-    lines = (strict_json(line) for line in process.stdout.splitlines() if line.strip())
+    lines = (strict_json(line) for line in process.stdout.split(b"\n") if line.strip())
     native = None
     session = expected
+    first = None
     try:
-        init = next(lines, None)
-        if isinstance(init, dict) and init.get("event") == "init":
-            candidate = _conversation_id(init.get("conversation_id"))
+        first = next(lines, None)
+        if isinstance(first, dict) and first.get("event") == "init":
+            candidate = _conversation_id(first.get("conversation_id"))
             if expected is None or expected == f"agy-{candidate}":
                 native, session = candidate, f"agy-{candidate}"
     except (ValueError, RecursionError):
         pass  # A truncated init cannot establish a new session on failure.
     if process.timed_out:
-        return CodingExecutionResult(session, "", 124, "agy exceeded the idle timeout", "timeout")
+        detail = f"Agy: no new stdout/stderr for {timeout:g}s; execution timed out"
+        return CodingExecutionResult(session, "", 124, detail, "timeout")
     if process.overflow:
-        return CodingExecutionResult(session, "", 1, "agy output exceeded the byte limit", "output_limit")
+        return CodingExecutionResult(session, "", 1, "Agy execution output exceeded byte limit", "output_limit")
     if process.exit_code:
         detail = process.stderr.decode(errors="replace").strip() or "agy exited unsuccessfully"
+        # Only agy's single pre-init, zero-turn rejection proves the executor may safely
+        # start a replacement. A later error can follow a push or other tool side effect.
+        if expected and b"\n" not in process.stdout.strip() and isinstance(first, dict):
+            rejection = first.get("result")
+            requested = expected.removeprefix("agy-")
+            missing = f'conversation "{requested}" not found'
+            if (first.get("event") == "result" and isinstance(rejection, dict)
+                    and rejection.get("conversation_id") == requested
+                    and rejection.get("status") == "ERROR" and type(rejection.get("num_turns")) is int
+                    and rejection["num_turns"] == 0 and rejection.get("error") == missing
+                    and detail == f"error: {missing}"):
+                raise SessionUnavailable("agy rejected the saved conversation before execution")
         return CodingExecutionResult(session, "", process.exit_code, detail, "backend_error")
     if native is None:
         return CodingExecutionResult(expected, "", 1, "Invalid agy session initialization", "invalid_response")
@@ -87,12 +109,21 @@ class AgyAgent(CodingAgent):
 
     backend = "agy"
 
-    def __init__(self, *, trusted_host: bool = False, timeout: float = 1200.0):
+    def __init__(self, *, trusted_host: bool = False, timeout: float = 1200.0,
+                 max_output_bytes: int = 8 * 1024 * 1024, permissions: PermissionProfile = FULL_ACCESS):
+        require_supported_permissions(permissions, agent="Agy")
+        self.permissions = permissions
+        self.max_output_bytes = max_output_bytes
         self.trusted_host = trusted_host
         self.timeout = timeout
 
     def read_history(self, query: HistoryQuery) -> HistoryPage:
         return read_agy_history(query)
+
+    def register_file(self, source: Path | str, files: FileLinks, *, session_id: str | None = None) -> str:
+        if session_id and isinstance(source, Path) and not source.is_absolute():
+            source = resolve_session_file(agy_working_directory(session_id), source)
+        return super().register_file(source, files, session_id=session_id)
 
     async def discover_models(self) -> list[CatalogModel]:
         """Group the tiered slugs from `agy models` into base models for --model and --effort."""
@@ -135,9 +166,9 @@ class AgyAgent(CodingAgent):
                 return CodingExecutionResult(session_id, "", 1, "Expected an agy session ID", "configuration")
         if output_schema is not None:
             args.extend(["--json-schema", str(output_schema.absolute())])
-        if model is not None:
+        if session_id is None and model is not None:
             args.extend(["--model", model])
-        if effort is not None:
+        if session_id is None and effort is not None:
             args.extend(["--effort", effort])
 
         environment = inherited_agent_environment(os.environ)
@@ -145,24 +176,25 @@ class AgyAgent(CodingAgent):
         with tempfile.TemporaryDirectory(prefix="agentflow-agy-") as directory:
             run = Path(directory)
             secrets = list(credential_values(environment))
+            url = context.mcp_url if context else None
+            token = context.mcp_token if context else None
+            if (url is None) != (token is None):
+                raise ValueError("worker MCP requires an endpoint and scoped token together")
+            # Supply the reserved server for every turn, including answer-only inference.
+            # Keep its token out of argv, the checkout and the user's permanent configuration.
+            flow: dict[str, JsonValue] = {"serverUrl": "http://127.0.0.1:0/mcp", "disabled": True}
+            if token is not None and url is not None:
+                secrets.append(token.get_secret_value())
+                flow = {"serverUrl": url, "headers": {"Authorization": f"Bearer {token.get_secret_value()}"}}
+            config = run / "tools" / ".agents"
+            config.mkdir(parents=True)
+            (config / "mcp_config.json").write_text(json.dumps({"mcpServers": {"flow": flow}}))
+            args.extend(["--add-dir", str(config.parent)])
             if context:
-                if (context.mcp_url is None) != (context.mcp_token is None):
-                    raise ValueError("worker MCP requires an endpoint and scoped token together")
                 if context.github:
                     environment.update(git_credential_environment(context.github.token))
                     environment.update(github_environment(context.github, run, environment))
                     secrets.append(context.github.token.get_secret_value())
-                if context.mcp_token is not None:
-                    token = context.mcp_token.get_secret_value()
-                    secrets.append(token)
-                    # agy discovers .agents/mcp_config.json in additional workspace roots.
-                    # Never stage job credentials or replace the project's own MCP configuration.
-                    config = run / "tools" / ".agents"
-                    config.mkdir(parents=True)
-                    (config / "mcp_config.json").write_text(json.dumps({"mcpServers": {"flow": {
-                        "serverUrl": context.mcp_url, "headers": {"Authorization": f"Bearer {token}"},
-                    }}}))
-                    args.extend(["--add-dir", str(config.parent)])
                 if context.images:
                     images = run / "images"
                     images.mkdir()
@@ -175,7 +207,7 @@ class AgyAgent(CodingAgent):
                                                 timeout=self.timeout, timeout_kind="idle")
             except FileNotFoundError:
                 return CodingExecutionResult(session_id, "", 1, "agy executable unavailable", "configuration")
-            result = _result(process, session_id, schema=output_schema is not None)
+            result = _result(process, session_id, schema=output_schema is not None, timeout=self.timeout)
             result.last_message = redact_agent_text(result.last_message, secrets)
             if result.failure_detail:
                 result.failure_detail = redact_agent_text(result.failure_detail, secrets)[-4000:]

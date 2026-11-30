@@ -123,7 +123,7 @@ uv run agentflow workers
 
 为 worker 使用专用 OS 账号及独立应用检出目录，执行 `uv sync --locked`。确保该账号不能读取
 control 的 `.env`、App 私钥和隧道凭据。仅换终端或更换 repo 目录不等同于账号隔离。
-Codex 和 Amp 都按 `FULL_ACCESS` 执行；路径与 TCP 策略只能独立判定，没有受限部署开关，
+Codex、Amp 和 agy 都按 `FULL_ACCESS` 执行；路径与 TCP 策略只能独立判定，没有受限部署开关，
 也不会拦截进程访问文件或网络。请继续在部署层提供隔离。
 在 worker 账号下，将下列配置填入自己创建的私有文件（例如 `~/.config/agentflow/worker.env`），
 文件仅包含 shell 变量赋值，权限设置为 `600`；替换 token、模型和 API key 占位符：
@@ -245,7 +245,7 @@ worker 身份可访问的位置。Amp 不再提供替代用户配置的 `--setti
 INITIAL 使用当前 endpoint 和 token 引用；无当前 broker 的 REVISION/fallback 使用
 `http://127.0.0.1:0/mcp` 替换旧 endpoint，并移除旧 token。此路径沿用不可连接的端口，
 没有设置原生 `disabled` 字段：CLI 会重试并显示 `flow` 连接错误，其他 MCP
-仍可连接。Codex 沿用 `enabled=false`。不要把已有自定义 server 命名为 `flow`。
+仍可连接。Codex 使用 `enabled=false`。agy 在附加目录写入本轮配置，没有授权时将该条目标为 `disabled`。agy 1.5.20 仍可能向项目或用户配置中的同名服务发送初始化和工具列表请求，请将 `flow` 名称专用于 Worker。
 
 用户的工具禁用、MCP 权限与 workspace 审批继续交给原生 CLI；worker 不自动批准或覆写
 这些规则。配置损坏、缺凭据或必要工具被禁止时，不扩大权限或重放未知执行。
