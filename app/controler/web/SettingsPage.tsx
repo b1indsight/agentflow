@@ -55,14 +55,15 @@ function draftFrom(models: Models, catalog: ModelCatalog | null): Draft {
     ),
     utility: Object.fromEntries(
       agents.map((agent) => {
-        const entry = models[agent]?.utility;
-        const model = entry?.model ?? "";
+        const entry = models[agent];
+        const model = entry?.utility_model ?? "";
         return [
           agent,
           {
             model,
             effort:
-              entry?.effort ?? defaultUtilityEffort(catalog, agent, model),
+              entry?.utility_effort ??
+              defaultUtilityEffort(catalog, agent, model),
           },
         ];
       }),
@@ -129,15 +130,12 @@ export function SettingsPage({
   for (const agent of agents) {
     const { model, effort } = draft.coding[agent];
     const { model: utilityModel, effort: utilityEffort } = draft.utility[agent];
-    const utility =
-      utilityModel || utilityEffort
-        ? { model: utilityModel || null, effort: utilityEffort || null }
-        : null;
-    if (model || effort || utility || models[agent])
+    if (model || effort || utilityModel || utilityEffort || models[agent])
       models[agent] = {
         model: model || null,
         effort: effort || null,
-        utility,
+        utility_model: utilityModel || null,
+        utility_effort: utilityEffort || null,
       };
   }
   const dirty = saved !== null && !sameModels(models, saved.models);
@@ -446,10 +444,12 @@ export function SettingsPage({
               {agents.map((agent) => {
                 const label = labels[agent];
                 const { model, effort } = draft.utility[agent];
-                const server = saved?.models[agent]?.utility;
+                const server = saved?.models[agent];
                 const efforts = effortsFor(catalog, agent, model);
                 const currentEffort =
-                  server?.model === model ? server?.effort : undefined;
+                  server?.utility_model === model
+                    ? server?.utility_effort
+                    : undefined;
                 const hasEfforts =
                   efforts.length > 0 || !!effort || !!currentEffort;
                 return (
@@ -457,7 +457,7 @@ export function SettingsPage({
                     <SettingSelect
                       label={`${label} 工具模型`}
                       options={catalog?.[agent].models ?? []}
-                      savedValue={server?.model}
+                      savedValue={server?.utility_model}
                       missingSuffix=" · 目录外"
                       id={`${id}-utility-${agent}`}
                       title={model || undefined}
@@ -540,12 +540,12 @@ export function SettingsPage({
                       </dd>
                       <dt>{labels[agent]} 工具模型</dt>
                       <dd>
-                        {saved.models[agent]?.utility?.model ??
+                        {saved.models[agent]?.utility_model ??
                           defaultModelLabel(agent)}{" "}
                         /{" "}
-                        {saved.models[agent]?.utility?.effort === "medium"
+                        {saved.models[agent]?.utility_effort === "medium"
                           ? "mid"
-                          : (saved.models[agent]?.utility?.effort ?? "—")}
+                          : (saved.models[agent]?.utility_effort ?? "—")}
                       </dd>
                     </Fragment>
                   ))}

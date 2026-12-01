@@ -38,12 +38,13 @@ class UpdateSettingsRequest(ConsoleModel):
         amp = self.models.get("amp")
         if amp is not None:
             identifier = r"[A-Za-z0-9][A-Za-z0-9._-]*"
-            for choice in (amp, amp.utility):
-                if choice is None:
-                    continue
-                if choice.model is not None and not re.fullmatch(f"{identifier}/{identifier}", choice.model):
+            for model_value, effort_value in (
+                (amp.model, amp.effort),
+                (amp.utility_model, amp.utility_effort),
+            ):
+                if model_value is not None and not re.fullmatch(f"{identifier}/{identifier}", model_value):
                     raise ValueError("invalid Amp provider/model identifier")
-                if choice.effort is not None and choice.model is None:
+                if effort_value is not None and model_value is None:
                     raise ValueError("Amp reasoning effort requires an explicit model")
         return self
 

@@ -105,14 +105,16 @@ class VcsKind(StrEnum):
 # --------------------------------------------------------------------- 持久化模型
 
 
-class ModelSelection(BaseModel):
-    """A model identifier and optional reasoning effort."""
+class AgentModelSettings(BaseModel):
+    """Model overrides for one coding backend, including its optional utility model."""
 
     model_config = ConfigDict(extra="forbid")
     model: str | None = Field(max_length=256, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/-]*$")
     effort: str | None = Field(max_length=64, pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+    utility_model: str | None = Field(default=None, max_length=256, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/-]*$")
+    utility_effort: str | None = Field(default=None, max_length=64, pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
-    @field_validator("model", mode="before")
+    @field_validator("model", "utility_model", mode="before")
     @classmethod
     def _normalize_model(cls, value: object) -> str | None:
         if value is None:
@@ -120,12 +122,6 @@ class ModelSelection(BaseModel):
         if not isinstance(value, str) or any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in value):
             raise ValueError("model must be text without control characters")
         return value.strip() or None
-
-
-class AgentModelSettings(ModelSelection):
-    """Model overrides for one coding backend, including its optional utility model."""
-
-    utility: ModelSelection | None = None
 
 
 class CodingModelSettings(BaseModel):

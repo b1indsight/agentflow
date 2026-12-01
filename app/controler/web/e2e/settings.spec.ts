@@ -3,9 +3,24 @@ import type { CodingModelSettings, FlowDetail, ModelCatalog } from "../types";
 
 const defaults: CodingModelSettings = {
   models: {
-    codex: { model: null, effort: null, utility: null },
-    amp: { model: null, effort: null, utility: null },
-    agy: { model: null, effort: null, utility: null },
+    codex: {
+      model: null,
+      effort: null,
+      utility_model: null,
+      utility_effort: null,
+    },
+    amp: {
+      model: null,
+      effort: null,
+      utility_model: null,
+      utility_effort: null,
+    },
+    agy: {
+      model: null,
+      effort: null,
+      utility_model: null,
+      utility_effort: null,
+    },
   },
   revision: 0,
 };
@@ -208,9 +223,24 @@ test("utility models persist independently alongside coding models", async ({
 }) => {
   const state = await server(page, {
     models: {
-      codex: { model: "gpt-6.1-sol", effort: "high", utility: null },
-      amp: { model: "anthropic/claude-opus-5-5", effort: "max", utility: null },
-      agy: { model: null, effort: null, utility: null },
+      codex: {
+        model: "gpt-6.1-sol",
+        effort: "high",
+        utility_model: null,
+        utility_effort: null,
+      },
+      amp: {
+        model: "anthropic/claude-opus-5-5",
+        effort: "max",
+        utility_model: null,
+        utility_effort: null,
+      },
+      agy: {
+        model: null,
+        effort: null,
+        utility_model: null,
+        utility_effort: null,
+      },
     },
     revision: 2,
   });
@@ -250,17 +280,20 @@ test("utility models persist independently alongside coding models", async ({
       codex: {
         model: "gpt-6.1-sol",
         effort: "high",
-        utility: { model: "gpt-6-luna", effort: "low" },
+        utility_model: "gpt-6-luna",
+        utility_effort: "low",
       },
       amp: {
         model: "anthropic/claude-opus-5-5",
         effort: "max",
-        utility: { model: "openai/gpt-6.1-sol", effort: "low" },
+        utility_model: "openai/gpt-6.1-sol",
+        utility_effort: "low",
       },
       agy: {
         model: null,
         effort: null,
-        utility: { model: "gemini-test", effort: "low" },
+        utility_model: "gemini-test",
+        utility_effort: "low",
       },
     },
     expected_revision: 2,
@@ -476,13 +509,24 @@ for (const width of [1440, 390]) {
     expect(state.puts).toEqual([
       {
         models: {
-          codex: { model: "new-model", effort: "high", utility: null },
+          codex: {
+            model: "new-model",
+            effort: "high",
+            utility_model: null,
+            utility_effort: null,
+          },
           amp: {
             model: "anthropic/claude-opus-5-5",
             effort: "max",
-            utility: null,
+            utility_model: null,
+            utility_effort: null,
           },
-          agy: { model: null, effort: null, utility: null },
+          agy: {
+            model: null,
+            effort: null,
+            utility_model: null,
+            utility_effort: null,
+          },
         },
         expected_revision: 4,
       },
@@ -532,9 +576,24 @@ for (const width of [1440, 390]) {
     await expect(save(page)).toBeDisabled();
     expect(state.puts.at(-1)).toEqual({
       models: {
-        codex: { model: null, effort: "medium", utility: null },
-        amp: { model: null, effort: null, utility: null },
-        agy: { model: null, effort: null, utility: null },
+        codex: {
+          model: null,
+          effort: "medium",
+          utility_model: null,
+          utility_effort: null,
+        },
+        amp: {
+          model: null,
+          effort: null,
+          utility_model: null,
+          utility_effort: null,
+        },
+        agy: {
+          model: null,
+          effort: null,
+          utility_model: null,
+          utility_effort: null,
+        },
       },
       expected_revision: 0,
     });
@@ -562,13 +621,24 @@ for (const width of [1440, 390]) {
     await expect(page.getByRole("status")).toContainText("设置已保存");
     expect(state.puts.at(-1)).toEqual({
       models: {
-        codex: { model: "gpt-6.1-sol", effort: "xhigh", utility: null },
+        codex: {
+          model: "gpt-6.1-sol",
+          effort: "xhigh",
+          utility_model: null,
+          utility_effort: null,
+        },
         amp: {
           model: "anthropic/claude-opus-5-5",
           effort: "max",
-          utility: null,
+          utility_model: null,
+          utility_effort: null,
         },
-        agy: { model: null, effort: null, utility: null },
+        agy: {
+          model: null,
+          effort: null,
+          utility_model: null,
+          utility_effort: null,
+        },
       },
       expected_revision: 1,
     });
@@ -589,9 +659,24 @@ for (const width of [1440, 390]) {
     await expect(save(page)).toBeDisabled();
     expect(state.puts.at(-1)).toEqual({
       models: {
-        codex: { model: null, effort: "medium", utility: null },
-        amp: { model: null, effort: null, utility: null },
-        agy: { model: null, effort: null, utility: null },
+        codex: {
+          model: null,
+          effort: "medium",
+          utility_model: null,
+          utility_effort: null,
+        },
+        amp: {
+          model: null,
+          effort: null,
+          utility_model: null,
+          utility_effort: null,
+        },
+        agy: {
+          model: null,
+          effort: null,
+          utility_model: null,
+          utility_effort: null,
+        },
       },
       expected_revision: 2,
     });
@@ -659,13 +744,24 @@ for (const width of [1440, 390]) {
     });
     state.saved = {
       models: {
-        codex: { model: "another-owner-tab", effort: "medium", utility: null },
+        codex: {
+          model: "another-owner-tab",
+          effort: "medium",
+          utility_model: null,
+          utility_effort: null,
+        },
         amp: {
           model: "another-provider/new-model",
           effort: "low",
-          utility: null,
+          utility_model: null,
+          utility_effort: null,
         },
-        agy: { model: null, effort: null, utility: null },
+        agy: {
+          model: null,
+          effort: null,
+          utility_model: null,
+          utility_effort: null,
+        },
       },
       revision: 7,
     };
@@ -692,9 +788,24 @@ for (const width of [1440, 390]) {
     await expect(page.getByRole("status")).toContainText("设置已保存");
     expect(state.puts.at(-1)).toEqual({
       models: {
-        codex: { model: "gpt-6-astra", effort: "xhigh", utility: null },
-        amp: { model: "openai/gpt-6.1-sol", effort: "max", utility: null },
-        agy: { model: null, effort: null, utility: null },
+        codex: {
+          model: "gpt-6-astra",
+          effort: "xhigh",
+          utility_model: null,
+          utility_effort: null,
+        },
+        amp: {
+          model: "openai/gpt-6.1-sol",
+          effort: "max",
+          utility_model: null,
+          utility_effort: null,
+        },
+        agy: {
+          model: null,
+          effort: null,
+          utility_model: null,
+          utility_effort: null,
+        },
       },
       expected_revision: 7,
     });
@@ -720,13 +831,24 @@ for (const outcome of [
     state.put = async (route) => {
       state.saved = {
         models: {
-          codex: { model: "gpt-6.1-sol", effort: "xhigh", utility: null },
+          codex: {
+            model: "gpt-6.1-sol",
+            effort: "xhigh",
+            utility_model: null,
+            utility_effort: null,
+          },
           amp: {
             model: "anthropic/claude-opus-5-5",
             effort: "max",
-            utility: null,
+            utility_model: null,
+            utility_effort: null,
           },
-          agy: { model: null, effort: null, utility: null },
+          agy: {
+            model: null,
+            effort: null,
+            utility_model: null,
+            utility_effort: null,
+          },
         },
         revision: state.saved.revision + 1,
       };
@@ -988,13 +1110,24 @@ test("settings preserves noncatalog current identifiers through selection, rerea
   await expect(page.getByRole("status")).toContainText("设置已保存");
   expect(state.puts.at(-1)).toEqual({
     models: {
-      codex: { model: "gpt-6.1-sol", effort: "medium", utility: null },
+      codex: {
+        model: "gpt-6.1-sol",
+        effort: "medium",
+        utility_model: null,
+        utility_effort: null,
+      },
       amp: {
         model: "future-provider/Future-Model",
         effort: "future-amp-effort",
-        utility: null,
+        utility_model: null,
+        utility_effort: null,
       },
-      agy: { model: null, effort: null, utility: null },
+      agy: {
+        model: null,
+        effort: null,
+        utility_model: null,
+        utility_effort: null,
+      },
     },
     expected_revision: 4,
   });
@@ -1027,13 +1160,24 @@ test("settings preserves noncatalog current identifiers through selection, rerea
   await expect(page.getByRole("status")).toContainText("设置已保存");
   expect(state.puts.at(-1)).toEqual({
     models: {
-      codex: { model: "gpt-6.1-terra", effort: "medium", utility: null },
+      codex: {
+        model: "gpt-6.1-terra",
+        effort: "medium",
+        utility_model: null,
+        utility_effort: null,
+      },
       amp: {
         model: "server/newer-amp",
         effort: "another-amp-effort",
-        utility: null,
+        utility_model: null,
+        utility_effort: null,
       },
-      agy: { model: null, effort: null, utility: null },
+      agy: {
+        model: null,
+        effort: null,
+        utility_model: null,
+        utility_effort: null,
+      },
     },
     expected_revision: 6,
   });
@@ -1142,13 +1286,24 @@ test("settings labels saved noncatalog efforts explicitly even for known or zero
   await expect(page.getByRole("status")).toContainText("设置已保存");
   expect(state.puts.at(-1)).toEqual({
     models: {
-      codex: { model: "gpt-6.1-sol", effort: "high", utility: null },
+      codex: {
+        model: "gpt-6.1-sol",
+        effort: "high",
+        utility_model: null,
+        utility_effort: null,
+      },
       amp: {
         model: "xai/grok-4.5",
         effort: "future-amp-effort",
-        utility: null,
+        utility_model: null,
+        utility_effort: null,
       },
-      agy: { model: null, effort: null, utility: null },
+      agy: {
+        model: null,
+        effort: null,
+        utility_model: null,
+        utility_effort: null,
+      },
     },
     expected_revision: 0,
   });

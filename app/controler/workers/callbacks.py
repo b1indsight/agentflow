@@ -428,8 +428,8 @@ class ServerCallbacks:
                 model, effort = None, None
                 if self.register.coding_agent is not None:
                     defaults = self.settings.get().models.get(self.register.coding_agent)
-                    if defaults is not None and defaults.utility is not None:
-                        model, effort = defaults.utility.model, defaults.utility.effort
+                    if defaults is not None:
+                        model, effort = defaults.utility_model, defaults.utility_effort
                 self.inference_current = job
                 request = InferenceRequest(
                     **call_header(task.request_id), method="worker.infer", arguments=task,

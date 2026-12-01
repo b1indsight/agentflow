@@ -216,11 +216,9 @@ async def update_settings(request: Request, body: UpdateSettingsRequest) -> Codi
         if entry.effort is not None and entry.effort not in MODEL_EFFORTS
     }
     legacy_utility = {
-        agent: entry.utility
+        agent: (entry.utility_model, entry.utility_effort)
         for agent, entry in body.models.items()
-        if entry.utility is not None
-        and entry.utility.effort is not None
-        and entry.utility.effort not in MODEL_EFFORTS
+        if entry.utility_effort is not None and entry.utility_effort not in MODEL_EFFORTS
     }
     try:
         if legacy_coding or legacy_utility:
@@ -232,8 +230,9 @@ async def update_settings(request: Request, body: UpdateSettingsRequest) -> Codi
                 (prev := saved.models.get(agent)) is None or (prev.model, prev.effort) != pair
                 for agent, pair in legacy_coding.items()
             ) or any(
-                (prev := saved.models.get(agent)) is None or prev.utility != choice
-                for agent, choice in legacy_utility.items()
+                (prev := saved.models.get(agent)) is None
+                or (prev.utility_model, prev.utility_effort) != pair
+                for agent, pair in legacy_utility.items()
             ):
                 raise ConsoleFailure("unsupported_model_effort", 422)
         return await runtime.console.db(partial(

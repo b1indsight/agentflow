@@ -1,12 +1,11 @@
 export type Phase = "queued" | "running" | "review" | "blocked" | "archived";
 export type FlowLifecycle = Phase | "finalizing";
 export type ArchiveReason = "succeeded" | "abandoned";
-export interface ModelSelection {
+export interface AgentModelSettings {
   model: string | null;
   effort: string | null;
-}
-export interface AgentModelSettings extends ModelSelection {
-  utility?: ModelSelection | null;
+  utility_model?: string | null;
+  utility_effort?: string | null;
 }
 /** Server-global defaults for newly created coding sessions and utility inference, guarded by a revision. */
 export interface CodingModelSettings {
