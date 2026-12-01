@@ -52,6 +52,10 @@ export async function api<T>(
   return response.json() as Promise<T>;
 }
 
+function isNullableText(value: unknown): value is string | null {
+  return value === null || typeof value === "string";
+}
+
 function checkedSettings(value: CodingModelSettings): CodingModelSettings {
   if (
     !value ||
@@ -63,8 +67,14 @@ function checkedSettings(value: CodingModelSettings): CodingModelSettings {
     !Object.values(value.models).every(
       (entry) =>
         entry &&
-        (entry.model === null || typeof entry.model === "string") &&
-        (entry.effort === null || typeof entry.effort === "string"),
+        typeof entry === "object" &&
+        !Array.isArray(entry) &&
+        isNullableText(entry.model) &&
+        isNullableText(entry.effort) &&
+        (entry.utility_model === undefined ||
+          isNullableText(entry.utility_model)) &&
+        (entry.utility_effort === undefined ||
+          isNullableText(entry.utility_effort)),
     )
   )
     throw new Error("设置响应不完整，请重新读取核对。");
@@ -116,7 +126,10 @@ export function sameModels(
     Object.keys(a).length === Object.keys(b).length &&
     Object.entries(a).every(
       ([agent, entry]) =>
-        entry.model === b[agent]?.model && entry.effort === b[agent]?.effort,
+        entry.model === b[agent]?.model &&
+        entry.effort === b[agent]?.effort &&
+        (entry.utility_model ?? null) === (b[agent]?.utility_model ?? null) &&
+        (entry.utility_effort ?? null) === (b[agent]?.utility_effort ?? null),
     )
   );
 }

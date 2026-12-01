@@ -481,6 +481,8 @@ class InferenceRequest(ToolCall):
     job_id: int = Field(strict=True, gt=0)
     assignment_token: str = Field(strict=True, min_length=1)
     arguments: InferenceTask
+    model: str | None = None
+    effort: str | None = None
 
     @model_validator(mode="after")
     def _request_identity(self) -> Self:

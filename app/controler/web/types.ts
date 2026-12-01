@@ -1,9 +1,15 @@
 export type Phase = "queued" | "running" | "review" | "blocked" | "archived";
 export type FlowLifecycle = Phase | "finalizing";
 export type ArchiveReason = "succeeded" | "abandoned";
-/** Server-global defaults for newly created coding sessions, guarded by a revision. */
+export interface AgentModelSettings {
+  model: string | null;
+  effort: string | null;
+  utility_model?: string | null;
+  utility_effort?: string | null;
+}
+/** Server-global defaults for newly created coding sessions and utility inference, guarded by a revision. */
 export interface CodingModelSettings {
-  models: Record<string, { model: string | null; effort: string | null }>;
+  models: Record<string, AgentModelSettings>;
   revision: number;
 }
 export interface CatalogModel {

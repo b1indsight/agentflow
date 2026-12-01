@@ -106,13 +106,15 @@ class VcsKind(StrEnum):
 
 
 class AgentModelSettings(BaseModel):
-    """Model overrides for one coding backend."""
+    """Model overrides for one coding backend, including its optional utility model."""
 
     model_config = ConfigDict(extra="forbid")
     model: str | None = Field(max_length=256, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/-]*$")
     effort: str | None = Field(max_length=64, pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+    utility_model: str | None = Field(default=None, max_length=256, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/-]*$")
+    utility_effort: str | None = Field(default=None, max_length=64, pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
-    @field_validator("model", mode="before")
+    @field_validator("model", "utility_model", mode="before")
     @classmethod
     def _normalize_model(cls, value: object) -> str | None:
         if value is None:
@@ -123,7 +125,7 @@ class AgentModelSettings(BaseModel):
 
 
 class CodingModelSettings(BaseModel):
-    """Global defaults applied only when starting a new coding session."""
+    """Global defaults applied to new coding sessions and utility inference calls."""
 
     models: dict[str, AgentModelSettings]
     revision: int

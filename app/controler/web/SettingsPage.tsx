@@ -14,31 +14,61 @@ import { SkillRepositorySetting } from "./SkillRepositorySetting";
 import type { CodingModelSettings, ModelCatalog } from "./types";
 
 type Models = CodingModelSettings["models"];
-type Draft = Record<string, { model: string; effort: string }>;
+type Slot = "coding" | "utility";
+type SlotDraft = Record<string, { model: string; effort: string }>;
+type Draft = Record<Slot, SlotDraft>;
 const agents = ["codex", "amp", "agy"] as const;
+const slots: readonly Slot[] = ["coding", "utility"];
 type Agent = (typeof agents)[number];
 const labels = { codex: "Codex", amp: "Amp", agy: "Antigravity" };
+const slotMeta = {
+  coding: {
+    modelKey: "model",
+    effortKey: "effort",
+    idPrefix: "",
+    modelSuffix: "模型",
+    effortSuffix: "推理强度",
+    serverSuffix: "",
+    allowEmptyEffort: (agent: Agent) => agent === "agy",
+  },
+  utility: {
+    modelKey: "utility_model",
+    effortKey: "utility_effort",
+    idPrefix: "utility-",
+    modelSuffix: "工具模型",
+    effortSuffix: "工具推理强度",
+    serverSuffix: " 工具模型",
+    allowEmptyEffort: () => true,
+  },
+} as const;
 const defaultModelLabel = (agent: Agent) =>
   agent === "amp" ? "不指定（默认 low）" : "不指定（原生默认）";
+const formatEffort = (effort: string | null | undefined) =>
+  effort === "medium" ? "mid" : (effort ?? "—");
 type WriteState =
   | { kind: "idle" | "saving" }
   | { kind: "notice" | "error" | "conflict"; message: string }
   | { kind: "unknown"; submitted: Models; revision: number; message: string };
 
 function draftFrom(models: Models, catalog: ModelCatalog | null): Draft {
-  return Object.fromEntries(
-    agents.map((agent) => {
-      const entry = models[agent];
-      const model = entry?.model ?? "";
-      return [
-        agent,
-        {
-          model,
-          effort: entry?.effort ?? defaultEffort(catalog, agent, model),
-        },
-      ];
-    }),
-  );
+  const build = (slot: Slot): SlotDraft => {
+    const { modelKey, effortKey } = slotMeta[slot];
+    return Object.fromEntries(
+      agents.map((agent) => {
+        const entry = models[agent];
+        const model = entry?.[modelKey] ?? "";
+        return [
+          agent,
+          {
+            model,
+            effort:
+              entry?.[effortKey] ?? defaultEffort(catalog, agent, model, slot),
+          },
+        ];
+      }),
+    );
+  };
+  return { coding: build("coding"), utility: build("utility") };
 }
 
 function effortsFor(
@@ -57,8 +87,18 @@ function defaultEffort(
   catalog: ModelCatalog | null,
   agent: Agent,
   model: string,
+  slot: Slot,
 ): string {
   if (agent === "agy") return "";
+  if (slot === "utility") {
+    if (!model) return "";
+    const efforts = effortsFor(catalog, agent, model);
+    return efforts.includes("low")
+      ? "low"
+      : efforts.includes("medium")
+        ? "medium"
+        : "";
+  }
   if (agent === "codex" && !model) return "medium";
   return effortsFor(catalog, agent, model).includes("medium") ? "medium" : "";
 }
@@ -96,11 +136,17 @@ export function SettingsPage({
   const [readError, setReadError] = useState("");
   const [write, setWrite] = useState<WriteState>({ kind: "idle" });
   const [showServer, setShowServer] = useState(false);
-  const models = { ...saved?.models };
+  const models: Models = { ...saved?.models };
   for (const agent of agents) {
-    const { model, effort } = draft[agent];
-    if (model || effort || models[agent])
-      models[agent] = { model: model || null, effort: effort || null };
+    const { model, effort } = draft.coding[agent];
+    const { model: utilityModel, effort: utilityEffort } = draft.utility[agent];
+    if (model || effort || utilityModel || utilityEffort || models[agent])
+      models[agent] = {
+        model: model || null,
+        effort: effort || null,
+        utility_model: utilityModel || null,
+        utility_effort: utilityEffort || null,
+      };
   }
   const dirty = saved !== null && !sameModels(models, saved.models);
   const pending = write.kind === "saving";
@@ -108,8 +154,8 @@ export function SettingsPage({
   const missingEffort = agents.some(
     (agent) =>
       agent !== "agy" &&
-      effortsFor(catalog, agent, draft[agent].model).length > 0 &&
-      !draft[agent].effort,
+      effortsFor(catalog, agent, draft.coding[agent].model).length > 0 &&
+      !draft.coding[agent].effort,
   );
 
   const readCatalog = async () => {
@@ -203,16 +249,19 @@ export function SettingsPage({
     if (write.kind === "notice" || write.kind === "error")
       setWrite({ kind: "idle" });
   };
-  const changeModel = (agent: Agent, next: string) => {
-    if (next === draft[agent].model) return;
-    const effort = draft[agent].effort;
+  const changeModel = (slot: Slot, agent: Agent, next: string) => {
+    if (next === draft[slot][agent].model) return;
+    const effort = draft[slot][agent].effort;
     change({
       ...draft,
-      [agent]: {
-        model: next,
-        effort: effortsFor(catalog, agent, next).includes(effort)
-          ? effort
-          : defaultEffort(catalog, agent, next),
+      [slot]: {
+        ...draft[slot],
+        [agent]: {
+          model: next,
+          effort: effortsFor(catalog, agent, next).includes(effort)
+            ? effort
+            : defaultEffort(catalog, agent, next, slot),
+        },
       },
     });
   };
@@ -234,7 +283,10 @@ export function SettingsPage({
       setSaved(current);
       setDraft(draftFrom(current.models, catalog));
       setShowServer(false);
-      setWrite({ kind: "notice", message: "设置已保存，仅用于新建编码会话。" });
+      setWrite({
+        kind: "notice",
+        message: "设置已保存，用于新建编码会话及后续推理任务。",
+      });
     } catch (error) {
       if (error instanceof ApiError && error.status === 409)
         setWrite({
@@ -264,6 +316,77 @@ export function SettingsPage({
     } finally {
       submitting.current = false;
     }
+  };
+
+  const renderAgentRows = (slot: Slot) => {
+    const {
+      modelKey,
+      effortKey,
+      idPrefix,
+      modelSuffix,
+      effortSuffix,
+      allowEmptyEffort,
+    } = slotMeta[slot];
+    return agents.map((agent) => {
+      const label = labels[agent];
+      const { model, effort } = draft[slot][agent];
+      const server = saved?.models[agent];
+      const serverModel = server?.[modelKey];
+      const serverEffort = server?.[effortKey];
+      const efforts = effortsFor(catalog, agent, model);
+      const currentEffort = serverModel === model ? serverEffort : undefined;
+      const hasEfforts = efforts.length > 0 || !!effort || !!currentEffort;
+      return (
+        <div className="settings-agent" key={`${idPrefix}${agent}`}>
+          <SettingSelect
+            label={`${label} ${modelSuffix}`}
+            options={catalog?.[agent].models ?? []}
+            savedValue={serverModel}
+            missingSuffix=" · 目录外"
+            id={`${id}-${idPrefix}${agent}`}
+            title={model || undefined}
+            value={model}
+            disabled={!saved || pending}
+            onChange={(event) => changeModel(slot, agent, event.target.value)}
+          >
+            <option value="">{defaultModelLabel(agent)}</option>
+          </SettingSelect>
+          <SettingSelect
+            options={efforts.map((level) => ({
+              id: level,
+              displayName: formatEffort(level),
+            }))}
+            savedValue={currentEffort}
+            missingSuffix=" · 目录外"
+            id={`${id}-${idPrefix}${agent}-effort`}
+            aria-label={`${label} ${effortSuffix}`}
+            value={effort}
+            disabled={!saved || pending || !hasEfforts}
+            onChange={(event) =>
+              change({
+                ...draft,
+                [slot]: {
+                  ...draft[slot],
+                  [agent]: { model, effort: event.target.value },
+                },
+              })
+            }
+          >
+            {allowEmptyEffort(agent) ? (
+              <option value="">
+                {slot === "utility" && !hasEfforts ? "—" : "不指定（原生默认）"}
+              </option>
+            ) : (
+              !effort && (
+                <option value="" disabled>
+                  {hasEfforts ? "选择强度" : "—"}
+                </option>
+              )
+            )}
+          </SettingSelect>
+        </div>
+      );
+    });
   };
 
   if (!active) return null;
@@ -330,61 +453,14 @@ export function SettingsPage({
             }}
             aria-busy={pending}
           >
-            {agents.map((agent) => {
-              const label = labels[agent];
-              const { model, effort } = draft[agent];
-              const server = saved?.models[agent];
-              const efforts = effortsFor(catalog, agent, model);
-              const currentEffort =
-                server?.model === model ? server?.effort : undefined;
-              const hasEfforts =
-                efforts.length > 0 || !!effort || !!currentEffort;
-              return (
-                <div className="settings-agent" key={agent}>
-                  <SettingSelect
-                    label={`${label} 模型`}
-                    options={catalog?.[agent].models ?? []}
-                    savedValue={server?.model}
-                    missingSuffix=" · 目录外"
-                    id={`${id}-${agent}`}
-                    title={model || undefined}
-                    value={model}
-                    disabled={!saved || pending}
-                    onChange={(event) => changeModel(agent, event.target.value)}
-                  >
-                    <option value="">{defaultModelLabel(agent)}</option>
-                  </SettingSelect>
-                  <SettingSelect
-                    options={efforts.map((level) => ({
-                      id: level,
-                      displayName: level === "medium" ? "mid" : level,
-                    }))}
-                    savedValue={currentEffort}
-                    missingSuffix=" · 目录外"
-                    id={`${id}-${agent}-effort`}
-                    aria-label={`${label} 推理强度`}
-                    value={effort}
-                    disabled={!saved || pending || !hasEfforts}
-                    onChange={(event) =>
-                      change({
-                        ...draft,
-                        [agent]: { model, effort: event.target.value },
-                      })
-                    }
-                  >
-                    {agent === "agy" ? (
-                      <option value="">不指定（原生默认）</option>
-                    ) : (
-                      !effort && (
-                        <option value="" disabled>
-                          {hasEfforts ? "选择强度" : "—"}
-                        </option>
-                      )
-                    )}
-                  </SettingSelect>
-                </div>
-              );
-            })}
+            {renderAgentRows("coding")}
+            <div className="settings-model-group">
+              <h3>工具模型</h3>
+              <p className="settings-catalog-notice">
+                用于命名、评审推理等辅助任务；未指定时沿用各后端原生默认。
+              </p>
+              {renderAgentRows("utility")}
+            </div>
             <div className="settings-feedback">
               <p role="status" aria-live="polite">
                 {pending
@@ -415,18 +491,25 @@ export function SettingsPage({
               <section className="settings-server" aria-label="服务器当前设置">
                 <h3>服务器当前设置 · 版本 {saved.revision}</h3>
                 <dl>
-                  {agents.map((agent) => (
-                    <Fragment key={agent}>
-                      <dt>{labels[agent]}</dt>
-                      <dd>
-                        {saved.models[agent]?.model ?? defaultModelLabel(agent)}{" "}
-                        /{" "}
-                        {saved.models[agent]?.effort === "medium"
-                          ? "mid"
-                          : (saved.models[agent]?.effort ?? "—")}
-                      </dd>
-                    </Fragment>
-                  ))}
+                  {agents.map((agent) =>
+                    slots.map((slot) => {
+                      const { modelKey, effortKey, serverSuffix } =
+                        slotMeta[slot];
+                      const entry = saved.models[agent];
+                      return (
+                        <Fragment key={`${slot}-${agent}`}>
+                          <dt>
+                            {labels[agent]}
+                            {serverSuffix}
+                          </dt>
+                          <dd>
+                            {entry?.[modelKey] ?? defaultModelLabel(agent)} /{" "}
+                            {formatEffort(entry?.[effortKey])}
+                          </dd>
+                        </Fragment>
+                      );
+                    }),
+                  )}
                 </dl>
                 <Button
                   type="button"

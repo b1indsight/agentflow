@@ -210,17 +210,34 @@ async def update_skill_repository(request: Request, body: UpdateSkillRepositoryR
 async def update_settings(request: Request, body: UpdateSettingsRequest) -> CodingModelSettings:
     runtime: ServerRuntime = request.app.state.runtime
     store = SettingsStore(runtime.database)
-    legacy = {agent: entry for agent, entry in body.models.items()
-              if entry.effort is not None and entry.effort not in MODEL_EFFORTS}
+    legacy_coding = {
+        agent: (entry.model, entry.effort)
+        for agent, entry in body.models.items()
+        if entry.effort is not None and entry.effort not in MODEL_EFFORTS
+    }
+    legacy_utility = {
+        agent: (entry.utility_model, entry.utility_effort)
+        for agent, entry in body.models.items()
+        if entry.utility_effort is not None and entry.utility_effort not in MODEL_EFFORTS
+    }
     try:
-        if legacy:
-            # A full-form save can echo an old effort when editing another backend.
+        if legacy_coding or legacy_utility:
+            # A full-form save can echo an old effort when editing another backend or utility choice.
             saved = await runtime.console.db(store.get)
             if saved.revision != body.expected_revision:
                 raise SettingsConflict
-            if any(saved.models.get(agent) != entry for agent, entry in legacy.items()):
+            if any(
+                (prev := saved.models.get(agent)) is None or (prev.model, prev.effort) != pair
+                for agent, pair in legacy_coding.items()
+            ) or any(
+                (prev := saved.models.get(agent)) is None
+                or (prev.utility_model, prev.utility_effort) != pair
+                for agent, pair in legacy_utility.items()
+            ):
                 raise ConsoleFailure("unsupported_model_effort", 422)
-        return await runtime.console.db(partial(store.update, body.models, expected_revision=body.expected_revision))
+        return await runtime.console.db(partial(
+            store.update, body.models, expected_revision=body.expected_revision,
+        ))
     except SettingsConflict as error:
         raise ConsoleFailure("settings_conflict") from error
 

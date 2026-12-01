@@ -2,6 +2,7 @@
 
 import asyncio
 from collections.abc import Callable
+from typing import Protocol
 
 from loguru import logger
 
@@ -18,8 +19,20 @@ from app.contracts.protocol import (
     message_header,
     result_header,
 )
-from app.domain.inference_models import InferenceError, InferenceFailure
-from app.domain.ports import Inference
+from app.domain.inference_models import (
+    InferenceError,
+    InferenceFailure,
+    InferenceOutput,
+    InferenceTask,
+)
+
+
+class WorkerInference(Protocol):
+    """Worker-side inference execution with optional per-dispatch model overrides."""
+
+    async def infer(
+        self, task: InferenceTask, *, model: str | None = None, effort: str | None = None,
+    ) -> InferenceOutput: ...
 
 
 class InferenceProtocolError(RuntimeError):
@@ -34,7 +47,7 @@ class WorkerInferenceCallbacks:
     """
 
     def __init__(self, *, session: Session[ServerMessageUnion, WorkerMessageUnion],
-                 inference: Inference, ready: Callable[[], bool]) -> None:
+                 inference: WorkerInference, ready: Callable[[], bool]) -> None:
         self.session, self.inference, self.ready = session, inference, ready
         self._call: InferenceRequest | None = None
         self._task: asyncio.Task[InferenceResult] | None = None
@@ -82,7 +95,7 @@ class WorkerInferenceCallbacks:
 
     async def _run(self, call: InferenceRequest) -> InferenceResult:
         try:
-            output = await self.inference.infer(call.arguments)
+            output = await self.inference.infer(call.arguments, model=call.model, effort=call.effort)
             return InferenceResult(
                 **result_header(call.message_id), method="worker.infer", output=output,
                 job_id=call.job_id, assignment_token=call.assignment_token,

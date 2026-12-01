@@ -425,10 +425,15 @@ class ServerCallbacks:
             if job is not None:
                 assert job.inference is not None and job.inference.current_task is not None
                 task = job.inference.current_task
+                model, effort = None, None
+                if self.register.coding_agent is not None:
+                    defaults = self.settings.get().models.get(self.register.coding_agent)
+                    if defaults is not None:
+                        model, effort = defaults.utility_model, defaults.utility_effort
                 self.inference_current = job
                 request = InferenceRequest(
                     **call_header(task.request_id), method="worker.infer", arguments=task,
-                    job_id=job.id, assignment_token=token,
+                    job_id=job.id, assignment_token=token, model=model, effort=effort,
                 )
                 self.routes.expect_reply(
                     request, InferenceResult, self.on_inference_result,

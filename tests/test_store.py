@@ -61,13 +61,27 @@ def test_startup_adds_missing_columns_to_existing_v3_settings(store):
     store.init_db()
     settings = SettingsStore(store.database)
     assert settings.get().model_dump() == {"models": {}, "revision": 7}
-    settings.update({"codex": AgentModelSettings(model="new", effort=None)}, expected_revision=7)
+    # Legacy JSONB rows without utility_model/utility_effort fill defaults on read and persist them on save.
+    with store.connection() as connection:
+        connection.execute(
+            "UPDATE runtime_settings SET models='{\"codex\":{\"model\":\"legacy\",\"effort\":\"high\"}}'::jsonb WHERE id=1"
+        )
+    assert settings.get().models["codex"] == AgentModelSettings(
+        model="legacy", effort="high", utility_model=None, utility_effort=None,
+    )
+    settings.update(
+        {"codex": AgentModelSettings(model="new", effort=None, utility_model="fast", utility_effort="low")},
+        expected_revision=7,
+    )
     store.init_db()
-    assert settings.get().models["codex"].model == "new"
+    assert settings.get().models["codex"] == AgentModelSettings(
+        model="new", effort=None, utility_model="fast", utility_effort="low",
+    )
     with store.connection() as connection:
         assert connection.execute(
-            "SELECT codex_model, revision, skill_repository, agy_model, agy_effort FROM runtime_settings WHERE id=1"
+            "SELECT models, codex_model, revision, skill_repository, agy_model, agy_effort FROM runtime_settings WHERE id=1"
         ).fetchone() == {
+            "models": {"codex": {"model": "new", "effort": None, "utility_model": "fast", "utility_effort": "low"}},
             "codex_model": "existing", "revision": 8, "skill_repository": None, "agy_model": None, "agy_effort": None,
         }
 
