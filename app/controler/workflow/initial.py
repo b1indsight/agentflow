@@ -200,7 +200,7 @@ class InitialPreparation:
                         },
                     },
                 },
-                max_output_bytes=4096, timeout_seconds=30,
+                max_output_bytes=4096, timeout_seconds=60,
             ), flow_id=flow.id, validation="flow_naming")
             self._flows.using(tx).set_title_job(flow.id, naming.id)
             return naming.id
