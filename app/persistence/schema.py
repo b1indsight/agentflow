@@ -352,7 +352,6 @@ CREATE INDEX IF NOT EXISTS ix_projects_due ON project_projections(next_at,id) WH
 # These declarations also apply to existing v3 databases when the column is absent.
 COLUMN_ADDITIONS = {
     ("runtime_settings", "models"): "ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS models JSONB NOT NULL DEFAULT '{}'::jsonb",
-    ("runtime_settings", "utility_models"): "ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS utility_models JSONB NOT NULL DEFAULT '{}'::jsonb",
     ("runtime_settings", "agy_model"): "ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS agy_model TEXT",
     ("runtime_settings", "agy_effort"): "ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS agy_effort TEXT",
     ("amp_thread_archives", "thread_id"): "CREATE TABLE IF NOT EXISTS amp_thread_archives ("

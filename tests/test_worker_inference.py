@@ -475,12 +475,16 @@ async def test_slow_coding_preparation_keeps_inference_live(store, remote_flow, 
 async def test_utility_model_settings_apply_to_worker_inference_independently_of_coding_models(
     store, tmp_path, server_runtime, monkeypatch,
 ):
-    from app.domain.models import AgentModelSettings
+    from app.domain.models import AgentModelSettings, ModelSelection
     from app.persistence.settings import SettingsStore
 
     SettingsStore(store.database).update(
-        {"codex": AgentModelSettings(model="gpt-6.1-sol", effort="high")},
-        utility_models={"codex": AgentModelSettings(model="gpt-6-luna", effort="low")},
+        {
+            "codex": AgentModelSettings(
+                model="gpt-6.1-sol", effort="high",
+                utility=ModelSelection(model="gpt-6-luna", effort="low"),
+            ),
+        },
         expected_revision=0,
     )
     server = server_runtime()

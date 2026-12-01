@@ -105,8 +105,8 @@ class VcsKind(StrEnum):
 # --------------------------------------------------------------------- 持久化模型
 
 
-class AgentModelSettings(BaseModel):
-    """Model overrides for one coding backend."""
+class ModelSelection(BaseModel):
+    """A model identifier and optional reasoning effort."""
 
     model_config = ConfigDict(extra="forbid")
     model: str | None = Field(max_length=256, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/-]*$")
@@ -122,11 +122,16 @@ class AgentModelSettings(BaseModel):
         return value.strip() or None
 
 
+class AgentModelSettings(ModelSelection):
+    """Model overrides for one coding backend, including its optional utility model."""
+
+    utility: ModelSelection | None = None
+
+
 class CodingModelSettings(BaseModel):
     """Global defaults applied to new coding sessions and utility inference calls."""
 
     models: dict[str, AgentModelSettings]
-    utility_models: dict[str, AgentModelSettings] = Field(default_factory=dict)
     revision: int
 
 

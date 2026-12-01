@@ -10,6 +10,7 @@ import type {
   InferenceNoticePage,
   JobPage,
   ModelCatalog,
+  ModelSelection,
   RepositoryPage,
 } from "./types";
 
@@ -52,18 +53,15 @@ export async function api<T>(
   return response.json() as Promise<T>;
 }
 
-function isModelMap(value: unknown): value is CodingModelSettings["models"] {
+function isSelection(value: unknown): value is ModelSelection {
   return (
     !!value &&
     typeof value === "object" &&
     !Array.isArray(value) &&
-    Object.values(value).every(
-      (entry) =>
-        entry &&
-        typeof entry === "object" &&
-        (entry.model === null || typeof entry.model === "string") &&
-        (entry.effort === null || typeof entry.effort === "string"),
-    )
+    ((value as ModelSelection).model === null ||
+      typeof (value as ModelSelection).model === "string") &&
+    ((value as ModelSelection).effort === null ||
+      typeof (value as ModelSelection).effort === "string")
   );
 }
 
@@ -72,8 +70,16 @@ function checkedSettings(value: CodingModelSettings): CodingModelSettings {
     !value ||
     !Number.isSafeInteger(value.revision) ||
     value.revision < 0 ||
-    !isModelMap(value.models) ||
-    !isModelMap(value.utility_models)
+    !value.models ||
+    typeof value.models !== "object" ||
+    Array.isArray(value.models) ||
+    !Object.values(value.models).every(
+      (entry) =>
+        isSelection(entry) &&
+        (entry.utility === undefined ||
+          entry.utility === null ||
+          isSelection(entry.utility)),
+    )
   )
     throw new Error("设置响应不完整，请重新读取核对。");
   return value;
@@ -116,6 +122,16 @@ export async function getModelCatalog(
   }
   return catalog;
 }
+function sameSelection(
+  a: ModelSelection | null | undefined,
+  b: ModelSelection | null | undefined,
+) {
+  return (
+    (a?.model ?? null) === (b?.model ?? null) &&
+    (a?.effort ?? null) === (b?.effort ?? null)
+  );
+}
+
 export function sameModels(
   a: CodingModelSettings["models"],
   b: CodingModelSettings["models"],
@@ -124,7 +140,8 @@ export function sameModels(
     Object.keys(a).length === Object.keys(b).length &&
     Object.entries(a).every(
       ([agent, entry]) =>
-        entry.model === b[agent]?.model && entry.effort === b[agent]?.effort,
+        sameSelection(entry, b[agent]) &&
+        sameSelection(entry.utility, b[agent]?.utility),
     )
   );
 }
@@ -148,8 +165,7 @@ export const updateSettings = async (
   );
   if (
     saved.revision !== request.expected_revision + 1 ||
-    !sameModels(saved.models, request.models) ||
-    !sameModels(saved.utility_models, request.utility_models)
+    !sameModels(saved.models, request.models)
   )
     throw new Error("保存响应与提交不一致，请重新读取核对。");
   return saved;
