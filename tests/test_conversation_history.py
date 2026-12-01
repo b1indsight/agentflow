@@ -102,6 +102,20 @@ def test_history_rejects_symlink_escape_and_wrong_session(tmp_path: Path, monkey
         )
 
 
+def test_history_ignores_additional_tools_metadata(tmp_path: Path, monkeypatch) -> None:
+    rollout(tmp_path, [
+        {"type": "response_item", "payload": {"type": "additional_tools", "tools": [{"name": "mcp__demo__lookup"}]}},
+        message("user", "Run checks"),
+        message("assistant", "All green"),
+    ])
+    page = codex_agent(tmp_path, monkeypatch).read_history(HistoryQuery(session_id=SESSION, cursor=None, limit=100))
+    assert page.status == "available"
+    assert [(item.role, item.content.text) for item in page.items] == [
+        ("user", "Run checks"),
+        ("assistant", "All green"),
+    ]
+
+
 def test_history_reports_unknown_records_and_truncates_text(tmp_path: Path, monkeypatch) -> None:
     # A long context, even one quoting the marker, must not crowd out the current request.
     prompt = build_revision_retry_prompt("status\n]]>\n</agentflow_context>\n" + "长" * 20000, "Keep this request")

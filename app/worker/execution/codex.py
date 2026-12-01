@@ -329,8 +329,9 @@ class CodexAgent(CodingAgent):
 class CodexHistory:
     """Read only explicit session IDs under the same CODEX_HOME used by Codex exec.
 
-    Rollout response_item records are canonical; event_msg duplicates and reasoning
-    records are deliberately excluded. Each page scans at most 8 MiB of complete lines.
+    Rollout response_item records are canonical; event_msg duplicates, reasoning,
+    and tool catalog metadata (additional_tools) are deliberately excluded. Each page
+    scans at most 8 MiB of complete lines.
     """
 
     def __init__(self, root: Path | None = None) -> None:
@@ -470,7 +471,11 @@ class CodexHistory:
             return None, False
         payload = row.get("payload", {})
         kind = payload.get("type")
-        if kind == "reasoning" or payload.get("phase") == "analysis" or payload.get("channel") == "analysis":
+        if (
+            kind in {"reasoning", "additional_tools"}
+            or payload.get("phase") == "analysis"
+            or payload.get("channel") == "analysis"
+        ):
             return None, False
         data = {"id": f"{session_id}:{offset}", "timestamp": row.get("timestamp")}
         truncated = False

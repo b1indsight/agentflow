@@ -19,6 +19,7 @@ from app.contracts.console import ArchiveRequest, ResumeRequest
 from app.controler.api import create_app
 from app.controler.console.events import REPLAY_LIMIT, FlowEventStream
 from app.controler.console.sync import ConsoleSynchronizer
+from app.controler.workers.conversation import ConversationService
 from app.controler.workflow.service import ControlService
 from app.domain.flow_policy import FlowEvent
 from app.domain.inference_models import InferenceMessage, InferenceTask
@@ -43,6 +44,7 @@ from tests.access import AccessIssuer
 from tests.flow_fixtures import PNG_IMAGE, apply_flow_event, enqueue_job
 from tests.github import RecordingGitHub
 from tests.test_cancel_drain import running
+from tests.test_conversation_history import SESSION, codex_agent, message, rollout
 from tests.test_coordinator import apply_result, coordinator, prepare_initial
 from tests.test_merge import route_merge
 from tests.test_revision_delivery import revision_output, verified_result
@@ -1414,3 +1416,111 @@ def test_edited_hint_and_diff_compare_full_immutable_content_not_preview(console
         params["version"] = comment()["version"]
         response = client.get(path + "/content", headers=headers, params=params)
         assert response.status_code == 422 and response.json()["detail"] == "diff_too_large"
+
+
+async def test_additional_tools_preserves_eof_cursor_and_surfaces_appended_message(
+    console_runtime, store, tmp_path, monkeypatch
+):
+    flow = store.flows.create_flow("owner/repo", 7, 42)
+    register_worker(store, "worker-a", repo=flow.repo, epoch="epoch-1")
+    enqueue_job(store, flow.id, JobKind.INITIAL)
+    assert store.assignments.assign_job("worker-a", "assignment-1", "epoch-1")
+    attempt = store.flows.get_current_attempt(flow)
+    assert attempt is not None
+    attempt.codex_session_id = SESSION
+    store.flows.update_attempt(attempt)
+
+    def stamped(role: str, text: str, seconds: int) -> dict:
+        row = message(role, text)
+        row["timestamp"] = (flow.created_at + timedelta(seconds=seconds)).isoformat()
+        return row
+
+    # Multi-page history (> 50 items) with early additional_tools metadata.
+    records = [
+        {
+            "type": "response_item",
+            "timestamp": (flow.created_at + timedelta(seconds=1)).isoformat(),
+            "payload": {"type": "additional_tools", "tools": [{"name": "mcp__demo__lookup"}]},
+        },
+        *(
+            stamped("user" if index % 2 == 0 else "assistant", f"message-{index}", index + 2)
+            for index in range(52)
+        ),
+    ]
+    path = rollout(tmp_path, records)
+    reader = codex_agent(tmp_path, monkeypatch)
+    seen_cursors: list[str | None] = []
+
+    async def query(worker_id, request):
+        assert worker_id == "worker-a"
+        seen_cursors.append(request.cursor)
+        return reader.read_history(request)
+
+    conversations = ConversationService(SimpleNamespace(query=query), database=store._db)
+    sync = ConsoleSynchronizer(Mock(), conversations, database=store._db)
+
+    def only_worker_due(*, clear_dirty: bool = False) -> None:
+        with store.connection() as connection:
+            if clear_dirty:
+                connection.execute("UPDATE console_sync SET pending=(source='worker'),dirty=FALSE,next_at=now()")
+            else:
+                connection.execute("UPDATE console_sync SET pending=(source='worker'),next_at=now()")
+
+    only_worker_due(clear_dirty=True)
+    first_claim = sync.store.claim()
+    assert first_claim is not None and first_claim.source == "worker" and first_claim.cursor is None
+    await sync.sync(first_claim)
+
+    only_worker_due()
+    second_claim = sync.store.claim()
+    assert second_claim is not None and second_claim.source == "worker"
+    assert second_claim.cursor is not None
+    await sync.sync(second_claim)
+    assert sync.store.claim() is None
+    assert len(seen_cursors) == 2 and seen_cursors[0] is None and seen_cursors[1] is not None
+    eof_source = next(s for s in ConsoleStore(store._db).sources(flow.id) if s.source == "worker")
+    assert eof_source.status == "available" and eof_source.reason is None
+
+    with store.connection() as connection:
+        checkpoint = connection.execute(
+            "SELECT cursor FROM console_sync WHERE flow_id=%s AND source='worker'",
+            (flow.id,),
+        ).fetchone()
+    assert checkpoint is not None and checkpoint["cursor"] is not None
+    eof_cursor = checkpoint["cursor"]
+
+    # Append a new assistant reply after EOF and enqueue the next incremental sync.
+    with path.open("a") as file:
+        file.write(json.dumps(stamped("assistant", "Final appended assistant reply", 100)) + "\n")
+
+    ConsoleStore(store._db).request_sync(flow.id)
+    only_worker_due()
+    third_claim = sync.store.claim()
+    assert third_claim is not None and third_claim.source == "worker"
+    assert third_claim.cursor == eof_cursor
+    await sync.sync(third_claim)
+    assert len(seen_cursors) == 3 and seen_cursors[2] is not None
+
+    with TestClient(create_app(console_runtime)) as client:
+        api_path = f"/api/flows/{flow.id}/activity"
+        headers = console_runtime.issuer.headers()
+        items: list[dict] = []
+        cursor: str | None = None
+        sources: list[dict] = []
+        while True:
+            params = {"limit": 50} if cursor is None else {"limit": 50, "cursor": cursor}
+            body = client.get(api_path, headers=headers, params=params).json()
+            items.extend(body["items"])
+            sources = body["sources"]
+            if not body["has_more"]:
+                break
+            cursor = body["next_cursor"]
+
+    worker_source = next(source for source in sources if source["source"] == "worker")
+    assert worker_source["status"] == "available" and worker_source["reason"] is None
+    assert any(
+        item["source"] == "worker"
+        and item["author"] == "assistant"
+        and item["body"] == "Final appended assistant reply"
+        for item in items
+    )
