@@ -398,8 +398,9 @@ async def test_title_enqueue_failure_blocks_coding_without_an_id_fallback(store,
 async def test_naming_deadline_without_an_inference_worker_blocks_initial(store, pending_naming, monkeypatch):
     # A coding-only worker cannot leave preparation waiting forever for inference.
     flow, subject, coding, preparing, naming = pending_naming
-    deadline = naming.inference.deadline_at + timedelta(seconds=1)
-    monkeypatch.setattr(store.database, "_clock", lambda: deadline)
+    deadline = naming.created_at + timedelta(seconds=60)
+    assert naming.inference.deadline_at == deadline
+    monkeypatch.setattr(store.database, "_clock", lambda: deadline + timedelta(seconds=1))
     assert await asyncio.wait_for(preparing, 2) is JobState.FAILED
     assert store.flows.get_flow(flow.id).state is FlowState.BLOCKED
     assert store.deliveries.get_delivery(flow.id) is None
