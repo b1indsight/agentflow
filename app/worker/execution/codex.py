@@ -326,11 +326,72 @@ class CodexAgent(CodingAgent):
             )
 
 
+_IGNORED_RESPONSE_ITEMS = frozenset({
+    "reasoning",
+    "additional_tools",
+    "compaction",
+    "context_compaction",
+    "compaction_trigger",
+    "configuration_update",
+})
+
+_NON_TEXT_BLOCK_PLACEHOLDERS = {
+    "input_image": "[image]",
+    "input_audio": "[audio]",
+    "encrypted_content": "[encrypted_content]",
+}
+
+
+def _call_id(payload: dict) -> str | None:
+    for key in ("call_id", "id"):
+        value = payload.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return None
+
+
+def _tool_name(entry: object) -> str | None:
+    if isinstance(entry, str) and entry:
+        return entry
+    if isinstance(entry, dict):
+        if isinstance(entry.get("name"), str) and entry["name"]:
+            return entry["name"]
+        function = entry.get("function")
+        if isinstance(function, dict) and isinstance(function.get("name"), str) and function["name"]:
+            return function["name"]
+    return None
+
+
+def _content_blocks(blocks: list) -> tuple[str, bool]:
+    parts: list[str] = []
+    unsupported = False
+    for block in blocks:
+        if not isinstance(block, dict):
+            parts.append("[unsupported]")
+            unsupported = True
+            continue
+        block_type = block.get("type")
+        if block_type in {"input_text", "output_text"}:
+            value = block["text"]
+            if not isinstance(value, str):
+                raise TypeError("non-text history field")
+            parts.append(value)
+        elif isinstance(block_type, str) and block_type in _NON_TEXT_BLOCK_PLACEHOLDERS:
+            parts.append(_NON_TEXT_BLOCK_PLACEHOLDERS[block_type])
+        else:
+            label = block_type if isinstance(block_type, str) and block_type else None
+            parts.append(f"[unsupported: {label}]" if label else "[unsupported]")
+            unsupported = True
+    return "\n".join(parts), unsupported
+
+
 class CodexHistory:
     """Read only explicit session IDs under the same CODEX_HOME used by Codex exec.
 
-    Rollout response_item records are canonical; event_msg duplicates and reasoning
-    records are deliberately excluded. Each page scans at most 8 MiB of complete lines.
+    Rollout response_item records are canonical; event_msg duplicates, reasoning,
+    tool catalog metadata (additional_tools), and internal compaction/configuration
+    controls are deliberately excluded. Non-text blocks and unknown records map to
+    explicit placeholders. Each page scans at most 8 MiB of complete lines.
     """
 
     def __init__(self, root: Path | None = None) -> None:
@@ -443,8 +504,6 @@ class CodexHistory:
                 break
             scanned += len(raw)
             item, unsupported = self._item(json.loads(raw), query.session_id, offset)
-            if unsupported:
-                page.status = "unsupported"
             if item is not None:
                 item_size = len(item.model_dump_json().encode())
                 if len(page.items) >= query.limit or size + item_size > MAX_PAGE:
@@ -453,6 +512,8 @@ class CodexHistory:
                     break
                 page.items.append(item)
                 size += item_size
+            if unsupported:
+                page.status = "unsupported"
             offset = file.tell()
             if scanned >= MAX_SCAN:
                 page.has_more = self._has_complete_line(file)
@@ -470,7 +531,11 @@ class CodexHistory:
             return None, False
         payload = row.get("payload", {})
         kind = payload.get("type")
-        if kind == "reasoning" or payload.get("phase") == "analysis" or payload.get("channel") == "analysis":
+        if (
+            kind in _IGNORED_RESPONSE_ITEMS
+            or payload.get("phase") == "analysis"
+            or payload.get("channel") == "analysis"
+        ):
             return None, False
         data = {"id": f"{session_id}:{offset}", "timestamp": row.get("timestamp")}
         truncated = False
@@ -492,13 +557,30 @@ class CodexHistory:
         if kind == "message":
             role = payload.get("role")
             if role not in {"user", "assistant", "system", "developer"}:
-                return None, True
+                label = f"role={role}" if isinstance(role, str) and role else "role"
+                data.update(
+                    role="system",
+                    kind="message",
+                    content=ConversationContent(text=text(f"[unsupported: {label}]")),
+                )
+                unsupported = True
+            else:
+                blocks = payload.get("content", [])
+                if not isinstance(blocks, list):
+                    raise TypeError("non-list content blocks")
+                body, unsupported = _content_blocks(blocks)
+                data.update(role=role, kind="message", content=ConversationContent(text=text(body)))
+        elif kind == "agent_message":
             blocks = payload.get("content", [])
-            unsupported = any(block.get("type") not in {"input_text", "output_text"} for block in blocks)
-            content = ConversationContent(text=text("\n".join(
-                block["text"] for block in blocks if block.get("type") in {"input_text", "output_text"}
-            )))
-            data.update(role=role, kind="message", content=content)
+            if not isinstance(blocks, list):
+                raise TypeError("non-list content blocks")
+            body, unsupported = _content_blocks(blocks)
+            author = payload.get("author")
+            recipient = payload.get("recipient")
+            if isinstance(author, str) and author and isinstance(recipient, str) and recipient:
+                header = f"[{author} -> {recipient}]"
+                body = f"{header}\n{body}" if body else header
+            data.update(role="assistant", kind="message", content=ConversationContent(text=text(body)))
         elif kind in {"function_call", "custom_tool_call"}:
             unsupported = False
             content = ConversationContent(name=payload["name"], arguments=text(
@@ -509,11 +591,112 @@ class CodexHistory:
             unsupported = False
             output = payload["output"]
             if isinstance(output, list):
-                unsupported = any(block.get("type") not in {"input_text", "output_text"} for block in output)
-                output = "\n".join(block["text"] for block in output
-                                   if block.get("type") in {"input_text", "output_text"})
-            data.update(role="tool", kind="tool_result", call_id=payload["call_id"],
+                output, unsupported = _content_blocks(output)
+            data.update(role="tool", kind="tool_result", call_id=_call_id(payload),
                         content=ConversationContent(text=text(output)))
+        elif kind == "local_shell_call":
+            unsupported = False
+            action = payload.get("action")
+            if isinstance(action, dict):
+                cleaned = {
+                    key: (
+                        {env_key: "[REDACTED]" for env_key in value}
+                        if key == "env" and isinstance(value, dict)
+                        else value
+                    )
+                    for key, value in action.items()
+                    if value is not None
+                }
+                raw_args = json.dumps(cleaned, ensure_ascii=False)
+            elif action is None:
+                raw_args = ""
+            else:
+                raw_args = json.dumps(action, ensure_ascii=False)
+            data.update(
+                role="assistant",
+                kind="tool_call",
+                call_id=_call_id(payload),
+                content=ConversationContent(name="local_shell", arguments=text(raw_args)),
+            )
+        elif kind == "web_search_call":
+            unsupported = False
+            action = payload.get("action")
+            if isinstance(action, dict):
+                cleaned = {key: value for key, value in action.items() if value is not None}
+                raw_args = json.dumps(cleaned, ensure_ascii=False)
+            elif action is not None:
+                raw_args = json.dumps(action, ensure_ascii=False)
+            elif payload.get("status") is not None:
+                raw_args = json.dumps({"status": payload["status"]}, ensure_ascii=False)
+            else:
+                raw_args = ""
+            data.update(
+                role="assistant",
+                kind="tool_call",
+                call_id=_call_id(payload),
+                content=ConversationContent(name="web_search", arguments=text(raw_args)),
+            )
+        elif kind == "tool_search_call":
+            unsupported = False
+            arguments = payload.get("arguments")
+            if isinstance(arguments, str):
+                raw_args = arguments
+            elif arguments is None:
+                raw_args = ""
+            else:
+                raw_args = json.dumps(arguments, ensure_ascii=False)
+            data.update(
+                role="assistant",
+                kind="tool_call",
+                call_id=_call_id(payload),
+                content=ConversationContent(name="tool_search", arguments=text(raw_args)),
+            )
+        elif kind == "tool_search_output":
+            unsupported = False
+            tools = payload.get("tools")
+            summary: dict[str, object] = {}
+            if payload.get("status") is not None:
+                summary["status"] = payload["status"]
+            if isinstance(tools, list):
+                summary["tools"] = [
+                    name if (name := _tool_name(entry)) is not None else entry
+                    for entry in tools
+                ]
+                raw_output = json.dumps(summary, ensure_ascii=False)
+            elif tools is not None:
+                summary["tools"] = tools
+                raw_output = json.dumps(summary, ensure_ascii=False)
+            else:
+                raw_output = json.dumps(summary, ensure_ascii=False) if summary else ""
+            data.update(
+                role="tool",
+                kind="tool_result",
+                call_id=_call_id(payload),
+                content=ConversationContent(text=text(raw_output)),
+            )
+        elif kind == "image_generation_call":
+            unsupported = False
+            summary = {}
+            if payload.get("status") is not None:
+                summary["status"] = payload["status"]
+            revised_prompt = payload.get("revised_prompt")
+            if isinstance(revised_prompt, str) and revised_prompt:
+                summary["revised_prompt"] = revised_prompt
+            if payload.get("result"):
+                summary["result"] = "[image]"
+            raw_args = json.dumps(summary, ensure_ascii=False) if summary else "[image]"
+            data.update(
+                role="assistant",
+                kind="tool_call",
+                call_id=_call_id(payload),
+                content=ConversationContent(name="image_generation", arguments=text(raw_args)),
+            )
         else:
-            return None, True
+            placeholder = f"[unsupported: {kind}]" if isinstance(kind, str) and kind else "[unsupported]"
+            data.update(
+                role="system",
+                kind="message",
+                content=ConversationContent(text=text(placeholder)),
+            )
+            unsupported = True
         return HistoryItem.model_validate({**data, "truncated": truncated}), unsupported

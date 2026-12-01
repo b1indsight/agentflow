@@ -102,6 +102,149 @@ def test_history_rejects_symlink_escape_and_wrong_session(tmp_path: Path, monkey
         )
 
 
+def test_history_ignores_non_display_metadata(tmp_path: Path, monkeypatch) -> None:
+    rollout(tmp_path, [
+        {"type": "response_item", "payload": {"type": "additional_tools", "tools": [{"name": "mcp__demo__lookup"}]}},
+        {"type": "response_item", "payload": {"type": "compaction", "encrypted_content": "opaque"}},
+        {"type": "response_item", "payload": {"type": "context_compaction", "encrypted_content": "opaque"}},
+        {"type": "response_item", "payload": {"type": "compaction_trigger"}},
+        {"type": "response_item", "payload": {"type": "configuration_update", "reasoning": {"effort": "high"}}},
+        message("user", "Run checks"),
+        message("assistant", "All green"),
+    ])
+    page = codex_agent(tmp_path, monkeypatch).read_history(HistoryQuery(session_id=SESSION, cursor=None, limit=100))
+    assert page.status == "available"
+    assert [(item.role, item.content.text) for item in page.items] == [
+        ("user", "Run checks"),
+        ("assistant", "All green"),
+    ]
+
+
+def test_history_converts_structured_tools_and_non_text_placeholders(tmp_path: Path, monkeypatch) -> None:
+    rollout(tmp_path, [
+        {
+            "type": "response_item",
+            "payload": {
+                "type": "local_shell_call",
+                "call_id": "sh-1",
+                "status": "completed",
+                "action": {
+                    "type": "exec",
+                    "command": ["pytest", "-q"],
+                    "working_directory": "/repo",
+                    "env": {"CUSTOM_SECRET": "top-secret-value"},
+                    "user": None,
+                },
+            },
+        },
+        {
+            "type": "response_item",
+            "payload": {
+                "type": "web_search_call",
+                "id": "ws-1",
+                "status": "completed",
+                "action": {"type": "search", "query": "codex rollout", "queries": None},
+            },
+        },
+        {
+            "type": "response_item",
+            "payload": {
+                "type": "tool_search_call",
+                "call_id": "ts-1",
+                "execution": "client",
+                "arguments": {"query": "github"},
+            },
+        },
+        {
+            "type": "response_item",
+            "payload": {
+                "type": "tool_search_output",
+                "call_id": "ts-1",
+                "execution": "client",
+                "status": "completed",
+                "tools": [
+                    {"type": "function", "name": "mcp__github__get_issue", "parameters": {"type": "object"}},
+                    {"function": {"name": "mcp__github__list_prs"}},
+                ],
+            },
+        },
+        {
+            "type": "response_item",
+            "payload": {
+                "type": "image_generation_call",
+                "id": "ig-1",
+                "status": "completed",
+                "revised_prompt": "Sync state diagram",
+                "result": "RAW_BASE64_IMAGE_DATA",
+            },
+        },
+        {
+            "type": "response_item",
+            "payload": {
+                "type": "agent_message",
+                "author": "planner",
+                "recipient": "coder",
+                "content": [
+                    {"type": "input_text", "text": "Inspect parser"},
+                    {"type": "encrypted_content", "encrypted_content": "ciphertext"},
+                ],
+            },
+        },
+        {
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "See attachment"},
+                    {"type": "input_image", "image_url": "data:image/png;base64,INLINE_IMAGE"},
+                    {"type": "input_audio", "audio_url": "data:audio/wav;base64,INLINE_AUDIO"},
+                ],
+            },
+        },
+        {
+            "type": "response_item",
+            "payload": {
+                "type": "function_call_output",
+                "output": [
+                    {"type": "input_text", "text": "Captured"},
+                    {"type": "input_image", "file_id": "file-img-1"},
+                    {"type": "encrypted_content", "encrypted_content": "opaque"},
+                ],
+            },
+        },
+    ])
+    page = codex_agent(tmp_path, monkeypatch).read_history(HistoryQuery(session_id=SESSION, cursor=None, limit=100))
+    assert page.status == "available"
+    assert [(item.role, item.kind, item.call_id, item.content.name) for item in page.items] == [
+        ("assistant", "tool_call", "sh-1", "local_shell"),
+        ("assistant", "tool_call", "ws-1", "web_search"),
+        ("assistant", "tool_call", "ts-1", "tool_search"),
+        ("tool", "tool_result", "ts-1", None),
+        ("assistant", "tool_call", "ig-1", "image_generation"),
+        ("assistant", "message", None, None),
+        ("user", "message", None, None),
+        ("tool", "tool_result", None, None),
+    ]
+    shell_args = json.loads(page.items[0].content.arguments or "")
+    assert shell_args["command"] == ["pytest", "-q"]
+    assert shell_args["env"] == {"CUSTOM_SECRET": "[REDACTED]"}
+    assert "top-secret-value" not in (page.items[0].content.arguments or "")
+    assert json.loads(page.items[1].content.arguments or "") == {"type": "search", "query": "codex rollout"}
+    assert json.loads(page.items[2].content.arguments or "") == {"query": "github"}
+    assert json.loads(page.items[3].content.text) == {
+        "status": "completed",
+        "tools": ["mcp__github__get_issue", "mcp__github__list_prs"],
+    }
+    image_args = json.loads(page.items[4].content.arguments or "")
+    assert image_args == {"status": "completed", "revised_prompt": "Sync state diagram", "result": "[image]"}
+    assert "RAW_BASE64_IMAGE_DATA" not in (page.items[4].content.arguments or "")
+    assert page.items[5].content.text == "[planner -> coder]\nInspect parser\n[encrypted_content]"
+    assert page.items[6].content.text == "See attachment\n[image]\n[audio]"
+    assert "INLINE_IMAGE" not in page.items[6].content.text and "INLINE_AUDIO" not in page.items[6].content.text
+    assert page.items[7].content.text == "Captured\n[image]\n[encrypted_content]"
+
+
 def test_history_reports_unknown_records_and_truncates_text(tmp_path: Path, monkeypatch) -> None:
     # A long context, even one quoting the marker, must not crowd out the current request.
     prompt = build_revision_retry_prompt("status\n]]>\n</agentflow_context>\n" + "长" * 20000, "Keep this request")
@@ -113,7 +256,56 @@ def test_history_reports_unknown_records_and_truncates_text(tmp_path: Path, monk
     preview = page.items[1].content.text
     assert page.items[1].truncated and len(preview) <= 8192
     assert preview.partition("\n]]>\n</agentflow_context>")[2] == "\n\n# Current request\nKeep this request"
+    assert (page.items[2].role, page.items[2].kind, page.items[2].content.text) == (
+        "system", "message", "[unsupported: future_item]",
+    )
     assert page.status == "unsupported"
+
+
+def test_history_maps_unknown_roles_blocks_and_items_to_unsupported_placeholders(
+    tmp_path: Path, monkeypatch
+) -> None:
+    rollout(tmp_path, [
+        message("user", "clean page first"),
+        {"type": "response_item", "payload": {"type": "message", "role": "observer", "content": []}},
+        {
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "assistant",
+                "content": [
+                    {"type": "output_text", "text": "Part 1"},
+                    {"type": "future_block"},
+                    "bad-block",
+                ],
+            },
+        },
+        {
+            "type": "response_item",
+            "payload": {
+                "type": "function_call_output",
+                "call_id": "c-unknown",
+                "output": [{"type": "input_text", "text": "Out"}, {"type": "mystery_output"}],
+            },
+        },
+        {"type": "response_item", "payload": {"type": "other"}},
+        {"type": "response_item", "payload": {}},
+    ])
+    reader = codex_agent(tmp_path, monkeypatch)
+    # A deferred unsupported record on the next page must not taint the current clean page.
+    first = reader.read_history(HistoryQuery(session_id=SESSION, cursor=None, limit=1))
+    assert first.status == "available" and first.has_more
+    assert [item.content.text for item in first.items] == ["clean page first"]
+
+    rest = reader.read_history(HistoryQuery(session_id=SESSION, cursor=first.next_cursor, limit=100))
+    assert rest.status == "unsupported" and not rest.has_more
+    assert [(item.role, item.kind, item.content.text) for item in rest.items] == [
+        ("system", "message", "[unsupported: role=observer]"),
+        ("assistant", "message", "Part 1\n[unsupported: future_block]\n[unsupported]"),
+        ("tool", "tool_result", "Out\n[unsupported: mystery_output]"),
+        ("system", "message", "[unsupported: other]"),
+        ("system", "message", "[unsupported]"),
+    ]
 
 
 def test_history_archive_and_truncated_source(tmp_path: Path, monkeypatch) -> None:
