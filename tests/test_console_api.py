@@ -1435,15 +1435,43 @@ async def test_additional_tools_preserves_eof_cursor_and_surfaces_appended_messa
         row["timestamp"] = (flow.created_at + timedelta(seconds=seconds)).isoformat()
         return row
 
-    # Multi-page history (> 50 items) with early additional_tools metadata.
+    # Multi-page history (> 50 items) with early additional_tools metadata, structured tools,
+    # compaction metadata, and non-text placeholders.
     records = [
         {
             "type": "response_item",
             "timestamp": (flow.created_at + timedelta(seconds=1)).isoformat(),
             "payload": {"type": "additional_tools", "tools": [{"name": "mcp__demo__lookup"}]},
         },
+        {
+            "type": "response_item",
+            "timestamp": (flow.created_at + timedelta(seconds=2)).isoformat(),
+            "payload": {"type": "compaction", "encrypted_content": "opaque"},
+        },
+        {
+            "type": "response_item",
+            "timestamp": (flow.created_at + timedelta(seconds=3)).isoformat(),
+            "payload": {
+                "type": "web_search_call",
+                "id": "ws-1",
+                "status": "completed",
+                "action": {"type": "search", "query": "incremental checkpoint"},
+            },
+        },
+        {
+            "type": "response_item",
+            "timestamp": (flow.created_at + timedelta(seconds=4)).isoformat(),
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "Attached UI screenshot"},
+                    {"type": "input_image", "image_url": "data:image/png;base64,INLINE"},
+                ],
+            },
+        },
         *(
-            stamped("user" if index % 2 == 0 else "assistant", f"message-{index}", index + 2)
+            stamped("user" if index % 2 == 0 else "assistant", f"message-{index}", index + 5)
             for index in range(52)
         ),
     ]
@@ -1518,6 +1546,19 @@ async def test_additional_tools_preserves_eof_cursor_and_surfaces_appended_messa
 
     worker_source = next(source for source in sources if source["source"] == "worker")
     assert worker_source["status"] == "available" and worker_source["reason"] is None
+    assert any(
+        item["source"] == "worker"
+        and item["kind"] == "tool_call"
+        and item["title"] == "web_search"
+        and "incremental checkpoint" in item["body"]
+        for item in items
+    )
+    assert any(
+        item["source"] == "worker"
+        and item["author"] == "user"
+        and item["body"] == "Attached UI screenshot\n[image]"
+        for item in items
+    )
     assert any(
         item["source"] == "worker"
         and item["author"] == "assistant"
