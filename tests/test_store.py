@@ -56,19 +56,27 @@ def test_startup_adds_missing_columns_to_existing_v3_settings(store):
     # An older installation already has live model settings and a revision used by open tabs.
     with store.connection() as connection:
         connection.execute("ALTER TABLE runtime_settings DROP COLUMN skill_repository, DROP COLUMN agy_model,"
-                           " DROP COLUMN agy_effort, DROP COLUMN models")
+                           " DROP COLUMN agy_effort, DROP COLUMN models, DROP COLUMN utility_models")
         connection.execute("UPDATE runtime_settings SET codex_model='existing', revision=7 WHERE id=1")
     store.init_db()
     settings = SettingsStore(store.database)
-    assert settings.get().model_dump() == {"models": {}, "revision": 7}
-    settings.update({"codex": AgentModelSettings(model="new", effort=None)}, expected_revision=7)
+    assert settings.get().model_dump() == {"models": {}, "utility_models": {}, "revision": 7}
+    settings.update(
+        {"codex": AgentModelSettings(model="new", effort=None)},
+        utility_models={"codex": AgentModelSettings(model="fast", effort="low")},
+        expected_revision=7,
+    )
     store.init_db()
     assert settings.get().models["codex"].model == "new"
+    assert settings.get().utility_models["codex"] == AgentModelSettings(model="fast", effort="low")
+    # Omitting utility_models preserves existing utility defaults.
+    settings.update({"codex": AgentModelSettings(model="newer", effort="high")}, expected_revision=8)
+    assert settings.get().utility_models["codex"] == AgentModelSettings(model="fast", effort="low")
     with store.connection() as connection:
         assert connection.execute(
             "SELECT codex_model, revision, skill_repository, agy_model, agy_effort FROM runtime_settings WHERE id=1"
         ).fetchone() == {
-            "codex_model": "existing", "revision": 8, "skill_repository": None, "agy_model": None, "agy_effort": None,
+            "codex_model": "existing", "revision": 9, "skill_repository": None, "agy_model": None, "agy_effort": None,
         }
 
 

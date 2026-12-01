@@ -100,7 +100,7 @@ async def test_inference_cleanup_keeps_its_slot_without_blocking_coding(store, r
         def inference_capability(self):
             return InferenceCapability(adapter_version="codex/v1")
 
-        async def infer(self, task):
+        async def infer(self, task, *, model=None, effort=None):
             if task.output_schema is not None:
                 return await NamingInference().infer(task)
             infer_entered.set()
@@ -158,7 +158,7 @@ async def test_local_mini_and_repo_free_worker_share_dispatch_and_results(
         def inference_capability(self):
             return InferenceCapability(adapter_version="codex/v1")
 
-        async def infer(self, task):
+        async def infer(self, task, *, model=None, effort=None):
             return InferenceOutput(request_id=task.request_id, request_digest=task.digest,
                                    text="Remote answer", adapter_version="codex/v1")
 
@@ -437,7 +437,7 @@ async def test_slow_coding_preparation_keeps_inference_live(store, remote_flow, 
         def inference_capability(self):
             return InferenceCapability(adapter_version="codex/v1")
 
-        async def infer(self, task):
+        async def infer(self, task, *, model=None, effort=None):
             if task.output_schema is not None:
                 return await NamingInference().infer(task)
             inferring.set()
@@ -470,3 +470,39 @@ async def test_slow_coding_preparation_keeps_inference_live(store, remote_flow, 
         prepare_release.set()
         await settled(store, coding, JobState.DONE)
         prepare_call.assert_awaited_once()
+
+
+async def test_utility_model_settings_apply_to_worker_inference_independently_of_coding_models(
+    store, tmp_path, server_runtime, monkeypatch,
+):
+    from app.domain.models import AgentModelSettings
+    from app.persistence.settings import SettingsStore
+
+    SettingsStore(store.database).update(
+        {"codex": AgentModelSettings(model="gpt-6.1-sol", effort="high")},
+        utility_models={"codex": AgentModelSettings(model="gpt-6-luna", effort="low")},
+        expected_revision=0,
+    )
+    server = server_runtime()
+    worker = WorkerRuntime(WorkerSettings(
+        worker_id="worker-1", worker_token="worker-secret", serve_ws_url="wss://unused",
+        worker_root=tmp_path / "worker", trusted_host_execution=True, execution_isolation="container",
+    ))
+    worker.initialize()
+    seen: list[tuple[str | None, str | None]] = []
+
+    async def capture_infer(task, *, model=None, effort=None):
+        seen.append((model, effort))
+        return InferenceOutput(
+            request_id=task.request_id, request_digest=task.digest,
+            text="Utility answer", adapter_version="codex/v1", model=model,
+        )
+
+    monkeypatch.setattr(worker, "infer", capture_infer)
+    async with connected(server, worker):
+        job = store.inference.enqueue_inference(request())
+        server.gateway.wake_all()
+        await settled(store, job, JobState.DONE)
+        assert seen == [("gpt-6-luna", "low")]
+        stored = store.jobs.get_job(job.id)
+        assert stored is not None and stored.result_payload["output"]["model"] == "gpt-6-luna"

@@ -210,17 +210,23 @@ async def update_skill_repository(request: Request, body: UpdateSkillRepositoryR
 async def update_settings(request: Request, body: UpdateSettingsRequest) -> CodingModelSettings:
     runtime: ServerRuntime = request.app.state.runtime
     store = SettingsStore(runtime.database)
-    legacy = {agent: entry for agent, entry in body.models.items()
-              if entry.effort is not None and entry.effort not in MODEL_EFFORTS}
+    legacy_models = {agent: entry for agent, entry in body.models.items()
+                     if entry.effort is not None and entry.effort not in MODEL_EFFORTS}
+    legacy_utility = {agent: entry for agent, entry in (body.utility_models or {}).items()
+                      if entry.effort is not None and entry.effort not in MODEL_EFFORTS}
     try:
-        if legacy:
+        if legacy_models or legacy_utility:
             # A full-form save can echo an old effort when editing another backend.
             saved = await runtime.console.db(store.get)
             if saved.revision != body.expected_revision:
                 raise SettingsConflict
-            if any(saved.models.get(agent) != entry for agent, entry in legacy.items()):
+            if (any(saved.models.get(agent) != entry for agent, entry in legacy_models.items())
+                    or any(saved.utility_models.get(agent) != entry for agent, entry in legacy_utility.items())):
                 raise ConsoleFailure("unsupported_model_effort", 422)
-        return await runtime.console.db(partial(store.update, body.models, expected_revision=body.expected_revision))
+        return await runtime.console.db(partial(
+            store.update, body.models, utility_models=body.utility_models,
+            expected_revision=body.expected_revision,
+        ))
     except SettingsConflict as error:
         raise ConsoleFailure("settings_conflict") from error
 

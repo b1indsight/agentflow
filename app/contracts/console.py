@@ -27,21 +27,26 @@ class ConsoleModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+AgentKey = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9._-]*$", max_length=128)]
+
+
 class UpdateSettingsRequest(ConsoleModel):
     """Explicit replacement; a stale form cannot overwrite newer coding defaults."""
 
-    models: dict[Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9._-]*$", max_length=128)], AgentModelSettings]
+    models: dict[AgentKey, AgentModelSettings]
+    utility_models: dict[AgentKey, AgentModelSettings] | None = None
     expected_revision: int = Field(strict=True, ge=0)
 
     @model_validator(mode="after")
     def _validate_model_settings(self) -> UpdateSettingsRequest:
-        amp = self.models.get("amp")
-        if amp is not None:
-            identifier = r"[A-Za-z0-9][A-Za-z0-9._-]*"
-            if amp.model is not None and not re.fullmatch(f"{identifier}/{identifier}", amp.model):
-                raise ValueError("invalid Amp provider/model identifier")
-            if amp.effort is not None and amp.model is None:
-                raise ValueError("Amp reasoning effort requires an explicit model")
+        identifier = r"[A-Za-z0-9][A-Za-z0-9._-]*"
+        for group in (self.models, self.utility_models or {}):
+            amp = group.get("amp")
+            if amp is not None:
+                if amp.model is not None and not re.fullmatch(f"{identifier}/{identifier}", amp.model):
+                    raise ValueError("invalid Amp provider/model identifier")
+                if amp.effort is not None and amp.model is None:
+                    raise ValueError("Amp reasoning effort requires an explicit model")
         return self
 
 

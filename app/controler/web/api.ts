@@ -52,20 +52,28 @@ export async function api<T>(
   return response.json() as Promise<T>;
 }
 
+function isModelMap(value: unknown): value is CodingModelSettings["models"] {
+  return (
+    !!value &&
+    typeof value === "object" &&
+    !Array.isArray(value) &&
+    Object.values(value).every(
+      (entry) =>
+        entry &&
+        typeof entry === "object" &&
+        (entry.model === null || typeof entry.model === "string") &&
+        (entry.effort === null || typeof entry.effort === "string"),
+    )
+  );
+}
+
 function checkedSettings(value: CodingModelSettings): CodingModelSettings {
   if (
     !value ||
     !Number.isSafeInteger(value.revision) ||
     value.revision < 0 ||
-    !value.models ||
-    typeof value.models !== "object" ||
-    Array.isArray(value.models) ||
-    !Object.values(value.models).every(
-      (entry) =>
-        entry &&
-        (entry.model === null || typeof entry.model === "string") &&
-        (entry.effort === null || typeof entry.effort === "string"),
-    )
+    !isModelMap(value.models) ||
+    !isModelMap(value.utility_models)
   )
     throw new Error("设置响应不完整，请重新读取核对。");
   return value;
@@ -140,7 +148,8 @@ export const updateSettings = async (
   );
   if (
     saved.revision !== request.expected_revision + 1 ||
-    !sameModels(saved.models, request.models)
+    !sameModels(saved.models, request.models) ||
+    !sameModels(saved.utility_models, request.utility_models)
   )
     throw new Error("保存响应与提交不一致，请重新读取核对。");
   return saved;

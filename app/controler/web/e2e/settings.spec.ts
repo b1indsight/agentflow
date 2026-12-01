@@ -7,6 +7,7 @@ const defaults: CodingModelSettings = {
     amp: { model: null, effort: null },
     agy: { model: null, effort: null },
   },
+  utility_models: {},
   revision: 0,
 };
 const artifactRoot =
@@ -123,6 +124,7 @@ async function server(page: Page, initial = defaults) {
         if (state.put) return state.put(route);
         state.saved = {
           models: body.models,
+          utility_models: body.utility_models ?? state.saved.utility_models,
           revision: state.saved.revision + 1,
         };
       } else {
@@ -182,6 +184,7 @@ test("Antigravity model and supported effort survive a settings reload", async (
   const futureAgent = { model: "vendor/custom", effort: "high" };
   const state = await server(page, {
     models: { "future-acp": futureAgent },
+    utility_models: {},
     revision: 0,
   });
   await page.goto("/console/#settings");
@@ -201,6 +204,73 @@ test("Antigravity model and supported effort survive a settings reload", async (
   await page.reload();
   await expect(model).toHaveValue("gemini-test");
   await expect(effort).toHaveValue("high");
+});
+
+test("utility models persist independently alongside coding models", async ({
+  page,
+}) => {
+  const state = await server(page, {
+    models: {
+      codex: { model: "gpt-6.1-sol", effort: "high" },
+      amp: { model: "anthropic/claude-opus-5-5", effort: "max" },
+      agy: { model: null, effort: null },
+    },
+    utility_models: {},
+    revision: 2,
+  });
+  await page.goto("/console/#settings");
+  const codexUtility = page.getByRole("combobox", { name: "Codex 工具模型" });
+  const codexUtilityEffort = page.getByRole("combobox", {
+    name: "Codex 工具推理强度",
+  });
+  const ampUtility = page.getByRole("combobox", { name: "Amp 工具模型" });
+  const ampUtilityEffort = page.getByRole("combobox", {
+    name: "Amp 工具推理强度",
+  });
+  const agyUtility = page.getByRole("combobox", {
+    name: "Antigravity 工具模型",
+  });
+  const agyUtilityEffort = page.getByRole("combobox", {
+    name: "Antigravity 工具推理强度",
+  });
+
+  await expect(codexUtility).toHaveValue("");
+  await expect(codexUtilityEffort).toHaveValue("");
+  await expect(ampUtilityEffort).toBeDisabled();
+  await expect(save(page)).toBeDisabled();
+
+  await codexUtility.selectOption("gpt-6-luna");
+  await expect(codexUtilityEffort).toHaveValue("low");
+  await ampUtility.selectOption("openai/gpt-6.1-sol");
+  await expect(ampUtilityEffort).toHaveValue("low");
+  await agyUtility.selectOption("gemini-test");
+  await expect(agyUtilityEffort).toHaveValue("");
+  await agyUtilityEffort.selectOption("low");
+
+  await save(page).click();
+  await expect(page.getByRole("status")).toContainText("设置已保存");
+  expect(state.puts.at(-1)).toEqual({
+    models: {
+      codex: { model: "gpt-6.1-sol", effort: "high" },
+      amp: { model: "anthropic/claude-opus-5-5", effort: "max" },
+      agy: { model: null, effort: null },
+    },
+    utility_models: {
+      codex: { model: "gpt-6-luna", effort: "low" },
+      amp: { model: "openai/gpt-6.1-sol", effort: "low" },
+      agy: { model: "gemini-test", effort: "low" },
+    },
+    expected_revision: 2,
+  });
+
+  await page.reload();
+  await expect(codexUtility).toHaveValue("gpt-6-luna");
+  await expect(codexUtilityEffort).toHaveValue("low");
+  await expect(ampUtility).toHaveValue("openai/gpt-6.1-sol");
+  await expect(ampUtilityEffort).toHaveValue("low");
+  await expect(agyUtility).toHaveValue("gemini-test");
+  await expect(agyUtilityEffort).toHaveValue("low");
+  await expect(save(page)).toBeDisabled();
 });
 
 for (const width of [1440, 390]) {
@@ -407,6 +477,7 @@ for (const width of [1440, 390]) {
           amp: { model: "anthropic/claude-opus-5-5", effort: "max" },
           agy: { model: null, effort: null },
         },
+        utility_models: {},
         expected_revision: 4,
       },
     ]);
@@ -459,6 +530,7 @@ for (const width of [1440, 390]) {
         amp: { model: null, effort: null },
         agy: { model: null, effort: null },
       },
+      utility_models: {},
       expected_revision: 0,
     });
 
@@ -489,6 +561,7 @@ for (const width of [1440, 390]) {
         amp: { model: "anthropic/claude-opus-5-5", effort: "max" },
         agy: { model: null, effort: null },
       },
+      utility_models: {},
       expected_revision: 1,
     });
     await page.screenshot({
@@ -512,6 +585,7 @@ for (const width of [1440, 390]) {
         amp: { model: null, effort: null },
         agy: { model: null, effort: null },
       },
+      utility_models: {},
       expected_revision: 2,
     });
     await page.reload();
@@ -582,6 +656,7 @@ for (const width of [1440, 390]) {
         amp: { model: "another-provider/new-model", effort: "low" },
         agy: { model: null, effort: null },
       },
+      utility_models: {},
       revision: 7,
     };
     state.get = (route) =>
@@ -611,6 +686,7 @@ for (const width of [1440, 390]) {
         amp: { model: "openai/gpt-6.1-sol", effort: "max" },
         agy: { model: null, effort: null },
       },
+      utility_models: {},
       expected_revision: 7,
     });
   });
@@ -639,6 +715,7 @@ for (const outcome of [
           amp: { model: "anthropic/claude-opus-5-5", effort: "max" },
           agy: { model: null, effort: null },
         },
+        utility_models: {},
         revision: state.saved.revision + 1,
       };
       if (outcome === "network") return route.abort("failed");
@@ -906,6 +983,7 @@ test("settings preserves noncatalog current identifiers through selection, rerea
       },
       agy: { model: null, effort: null },
     },
+    utility_models: {},
     expected_revision: 4,
   });
   await amp(page).selectOption("minimax/MiniMax-M3");
@@ -941,6 +1019,7 @@ test("settings preserves noncatalog current identifiers through selection, rerea
       amp: { model: "server/newer-amp", effort: "another-amp-effort" },
       agy: { model: null, effort: null },
     },
+    utility_models: {},
     expected_revision: 6,
   });
   await page.reload();
@@ -1052,6 +1131,7 @@ test("settings labels saved noncatalog efforts explicitly even for known or zero
       amp: { model: "xai/grok-4.5", effort: "future-amp-effort" },
       agy: { model: null, effort: null },
     },
+    utility_models: {},
     expected_revision: 0,
   });
   await amp(page).selectOption("xai/grok-build-0.1");

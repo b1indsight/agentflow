@@ -265,6 +265,57 @@ async def test_runtime_inference_uses_shared_agent_with_call_local_configuration
         await asyncio.gather(serving, return_exceptions=True)
 
 
+@pytest.mark.parametrize("backend,expected,model_id", [
+    ("codex", CodexAgent, "gpt-6-fast"),
+    ("amp", AmpCodingAgent, "openai/gpt-6-fast"),
+    ("agy", AgyAgent, "gemini-flash"),
+])
+async def test_runtime_inference_forwards_utility_model_and_effort(
+    tmp_path, monkeypatch, backend, expected, model_id, isolated_worker_environment,
+):
+    runtime = WorkerRuntime(WorkerSettings(
+        worker_id="worker", worker_token=SecretStr("secret"), worker_root=tmp_path,
+        serve_ws_url="wss://control.example/connect", coding_agent=backend,
+        trusted_host_execution=True, execution_isolation="container",
+    ))
+    runtime.initialize()
+    agent = runtime._agents[backend]
+    original_fields = vars(agent).copy()
+    seen = []
+
+    async def start(self, prompt, cwd, *, output_schema=None, context=None, model=None,
+                    effort=None, max_output_bytes=None, timeout_seconds=None):
+        seen.append((model, effort))
+        return CodingExecutionResult(None, "fast answer", 0, model=model)
+
+    monkeypatch.setattr(expected, "start", start)
+    outgoing, incoming = asyncio.Queue(), asyncio.Queue()
+    serving = asyncio.create_task(run_worker(runtime, QueueConnection(outgoing, incoming)))
+    try:
+        await asyncio.wait_for(outgoing.get(), 2)
+        await incoming.put(registered_message().model_dump_json())
+        task = InferenceTask(messages=[InferenceMessage(role="user", content="Name this task")])
+        call = InferenceRequest(
+            **call_header(task.request_id), method="worker.infer", job_id=2,
+            assignment_token="token-2", arguments=task, model=model_id, effort="low",
+        )
+        await incoming.put(ServerMessage(**message_header("epoch-1"), control=None,
+                                         payload=[call]).model_dump_json())
+        async with asyncio.timeout(2):
+            while True:
+                message = parse_worker_message(await outgoing.get())
+                output = next((item for item in message.payload if isinstance(item, InferenceResult)), None)
+                if output is not None:
+                    break
+        assert output.output is not None and output.output.model == model_id
+        output.output.validate_for(task)
+        assert seen == [(model_id, "low")]
+        assert vars(agent) == original_fields
+    finally:
+        serving.cancel()
+        await asyncio.gather(serving, return_exceptions=True)
+
+
 async def test_inference_requires_trusted_host_opt_in(tmp_path):
     runtime = WorkerRuntime(WorkerSettings(
         worker_id="worker", worker_token=SecretStr("secret"), worker_root=tmp_path,

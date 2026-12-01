@@ -534,6 +534,19 @@ svg {
   align-items: end;
   margin-bottom: 24px;
 }
+.settings-model-group {
+  margin-top: 28px;
+  padding-top: 24px;
+  border-top: 1px solid var(--line);
+}
+.settings-model-group h3 {
+  margin: 0 0 4px;
+  font-size: 1rem;
+  font-weight: 600;
+}
+.settings-model-group > .settings-catalog-notice {
+  margin: 0 0 18px;
+}
 .settings-field label {
   display: block;
   margin-bottom: 8px;

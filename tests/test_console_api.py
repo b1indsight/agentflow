@@ -83,14 +83,19 @@ def test_settings_are_owner_only_durable_and_reject_stale_tabs(console_runtime, 
         "agy": {"model": " gemini-4-neon ", "effort": "high"},
         "future-acp": {"model": "custom/model", "effort": "low"},
     }
-    payload = {"models": models, "expected_revision": 0}
+    utility_models = {
+        "codex": {"model": " gpt-fast ", "effort": "low"},
+        "amp": {"model": amp_model, "effort": "low"},
+        "agy": {"model": " gemini-flash ", "effort": None},
+    }
+    payload = {"models": models, "utility_models": utility_models, "expected_revision": 0}
     with TestClient(create_app(console_runtime)) as client:
         assert client.get("/api/settings").status_code == 401
         assert client.put("/api/settings", json=payload).status_code == 401
         headers = console_runtime.issuer.headers()
         initial = client.get("/api/settings", headers=headers)
         assert initial.status_code == 200
-        assert initial.json() == {"models": {}, "revision": 0}
+        assert initial.json() == {"models": {}, "utility_models": {}, "revision": 0}
         assert initial.headers["cache-control"] == "no-store"
         assert client.put("/api/settings", json=payload, headers={
             **headers, "Origin": "https://other.test",
@@ -102,8 +107,13 @@ def test_settings_are_owner_only_durable_and_reject_stale_tabs(console_runtime, 
         assert sorted(response.status_code for response in responses) == [200, 409]
         conflict = next(response for response in responses if response.status_code == 409)
         assert conflict.json() == {"detail": "settings_conflict"}
-        saved = {"models": {agent: {**entry, "model": entry["model"].strip()} for agent, entry in models.items()},
-                 "revision": 1}
+        saved = {
+            "models": {agent: {**entry, "model": entry["model"].strip()} for agent, entry in models.items()},
+            "utility_models": {
+                agent: {**entry, "model": entry["model"].strip()} for agent, entry in utility_models.items()
+            },
+            "revision": 1,
+        }
         assert client.get("/api/settings", headers=headers).json() == saved
         # Schema initialization / a second server must retain the saved values.
         other = Database(store.database_url)
@@ -112,28 +122,48 @@ def test_settings_are_owner_only_durable_and_reject_stale_tabs(console_runtime, 
             assert SettingsStore(other).get().model_dump() == saved
         finally:
             other.close()
+        # Omitting utility_models keeps existing utility defaults intact.
         effort_only = client.put("/api/settings", json={
             "models": {"agy": {"model": "  ", "effort": "low"}}, "expected_revision": 1,
         }, headers=headers)
-        assert effort_only.json() == {"models": {"agy": {"model": None, "effort": "low"}}, "revision": 2}
-        reset = client.put("/api/settings", json={"models": {}, "expected_revision": 2}, headers=headers)
-        assert reset.json() == {"models": {}, "revision": 3}
+        assert effort_only.json() == {
+            "models": {"agy": {"model": None, "effort": "low"}},
+            "utility_models": saved["utility_models"],
+            "revision": 2,
+        }
+        reset = client.put(
+            "/api/settings",
+            json={"models": {}, "utility_models": {}, "expected_revision": 2},
+            headers=headers,
+        )
+        assert reset.json() == {"models": {}, "utility_models": {}, "revision": 3}
 
 
 def test_settings_can_retain_but_not_copy_a_legacy_effort(console_runtime, store):
     from app.domain.models import AgentModelSettings
     from app.persistence.settings import SettingsStore
 
-    SettingsStore(store.database).update({"codex": AgentModelSettings(model="prior", effort="ultra")}, expected_revision=0)
+    SettingsStore(store.database).update(
+        {"codex": AgentModelSettings(model="prior", effort="ultra")},
+        utility_models={"codex": AgentModelSettings(model="prior-fast", effort="ultra")},
+        expected_revision=0,
+    )
     path = "/api/settings/values/coding-models"
     with TestClient(create_app(console_runtime)) as client:
         headers = console_runtime.issuer.headers()
-        models = client.get(path, headers=headers).json()["models"]
+        current = client.get(path, headers=headers).json()
+        models = current["models"]
+        utility_models = current["utility_models"]
         models["agy"] = {"model": None, "effort": "max"}
-        payload = {"models": models, "expected_revision": 1}
-        assert client.put(path, json=payload, headers=headers).json() == {"models": models, "revision": 2}
+        payload = {"models": models, "utility_models": utility_models, "expected_revision": 1}
+        assert client.put(path, json=payload, headers=headers).json() == {
+            "models": models, "utility_models": utility_models, "revision": 2,
+        }
         assert client.put(path, json=payload, headers=headers).status_code == 409
         models["codex"]["model"] = "other"
+        assert client.put(path, json={**payload, "expected_revision": 2}, headers=headers).status_code == 422
+        models["codex"]["model"] = "prior"
+        utility_models["codex"]["model"] = "other-fast"
         assert client.put(path, json={**payload, "expected_revision": 2}, headers=headers).status_code == 422
 
 
@@ -174,10 +204,10 @@ def test_skill_repository_can_be_selected_and_cleared_without_changing_models(co
 def test_invalid_model_settings_never_write(console_runtime, agent, model, effort):
     with TestClient(create_app(console_runtime)) as client:
         headers = console_runtime.issuer.headers()
-        response = client.put("/api/settings", json={
-            "models": {agent: {"model": model, "effort": effort}}, "expected_revision": 0,
-        }, headers=headers)
-        assert response.status_code == 422, response.text
+        for field in ("models", "utility_models"):
+            payload = {"models": {}, "expected_revision": 0, field: {agent: {"model": model, "effort": effort}}}
+            response = client.put("/api/settings", json=payload, headers=headers)
+            assert response.status_code == 422, response.text
         assert client.get("/api/settings", headers=headers).json()["revision"] == 0
 
 

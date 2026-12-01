@@ -123,9 +123,10 @@ class AgentModelSettings(BaseModel):
 
 
 class CodingModelSettings(BaseModel):
-    """Global defaults applied only when starting a new coding session."""
+    """Global defaults applied to new coding sessions and utility inference calls."""
 
     models: dict[str, AgentModelSettings]
+    utility_models: dict[str, AgentModelSettings] = Field(default_factory=dict)
     revision: int
 
 

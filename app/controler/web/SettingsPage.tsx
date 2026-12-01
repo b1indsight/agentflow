@@ -14,7 +14,9 @@ import { SkillRepositorySetting } from "./SkillRepositorySetting";
 import type { CodingModelSettings, ModelCatalog } from "./types";
 
 type Models = CodingModelSettings["models"];
-type Draft = Record<string, { model: string; effort: string }>;
+type ModelGroup = "models" | "utility_models";
+type GroupDraft = Record<string, { model: string; effort: string }>;
+type Draft = Record<ModelGroup, GroupDraft>;
 const agents = ["codex", "amp", "agy"] as const;
 type Agent = (typeof agents)[number];
 const labels = { codex: "Codex", amp: "Amp", agy: "Antigravity" };
@@ -23,9 +25,29 @@ const defaultModelLabel = (agent: Agent) =>
 type WriteState =
   | { kind: "idle" | "saving" }
   | { kind: "notice" | "error" | "conflict"; message: string }
-  | { kind: "unknown"; submitted: Models; revision: number; message: string };
+  | {
+      kind: "unknown";
+      submitted: { models: Models; utility_models: Models };
+      revision: number;
+      message: string;
+    };
 
-function draftFrom(models: Models, catalog: ModelCatalog | null): Draft {
+function defaultUtilityEffort(
+  catalog: ModelCatalog | null,
+  agent: Agent,
+  model: string,
+): string {
+  if (agent === "agy" || !model) return "";
+  const efforts = effortsFor(catalog, agent, model);
+  if (efforts.includes("low")) return "low";
+  return efforts.includes("medium") ? "medium" : "";
+}
+
+function draftGroupFrom(
+  models: Models,
+  catalog: ModelCatalog | null,
+  group: ModelGroup,
+): GroupDraft {
   return Object.fromEntries(
     agents.map((agent) => {
       const entry = models[agent];
@@ -34,10 +56,48 @@ function draftFrom(models: Models, catalog: ModelCatalog | null): Draft {
         agent,
         {
           model,
-          effort: entry?.effort ?? defaultEffort(catalog, agent, model),
+          effort:
+            entry?.effort ??
+            (group === "utility_models"
+              ? defaultUtilityEffort(catalog, agent, model)
+              : defaultEffort(catalog, agent, model)),
         },
       ];
     }),
+  );
+}
+
+function draftFrom(
+  settings: Pick<CodingModelSettings, "models" | "utility_models">,
+  catalog: ModelCatalog | null,
+): Draft {
+  return {
+    models: draftGroupFrom(settings.models, catalog, "models"),
+    utility_models: draftGroupFrom(
+      settings.utility_models,
+      catalog,
+      "utility_models",
+    ),
+  };
+}
+
+function buildGroup(savedGroup: Models | undefined, draft: GroupDraft): Models {
+  const next = { ...savedGroup };
+  for (const agent of agents) {
+    const { model, effort } = draft[agent];
+    if (model || effort || next[agent])
+      next[agent] = { model: model || null, effort: effort || null };
+  }
+  return next;
+}
+
+function sameSettings(
+  a: Pick<CodingModelSettings, "models" | "utility_models">,
+  b: Pick<CodingModelSettings, "models" | "utility_models">,
+) {
+  return (
+    sameModels(a.models, b.models) &&
+    sameModels(a.utility_models, b.utility_models)
   );
 }
 
@@ -91,25 +151,25 @@ export function SettingsPage({
   const submitting = useRef(false);
   const edits = useRef(0);
   const [saved, setSaved] = useState<CodingModelSettings | null>(null);
-  const [draft, setDraft] = useState<Draft>(() => draftFrom({}, null));
+  const [draft, setDraft] = useState<Draft>(() =>
+    draftFrom({ models: {}, utility_models: {} }, null),
+  );
   const [loading, setLoading] = useState(false);
   const [readError, setReadError] = useState("");
   const [write, setWrite] = useState<WriteState>({ kind: "idle" });
   const [showServer, setShowServer] = useState(false);
-  const models = { ...saved?.models };
-  for (const agent of agents) {
-    const { model, effort } = draft[agent];
-    if (model || effort || models[agent])
-      models[agent] = { model: model || null, effort: effort || null };
-  }
-  const dirty = saved !== null && !sameModels(models, saved.models);
+  const models = buildGroup(saved?.models, draft.models);
+  const utilityModels = buildGroup(saved?.utility_models, draft.utility_models);
+  const dirty =
+    saved !== null &&
+    !sameSettings({ models, utility_models: utilityModels }, saved);
   const pending = write.kind === "saving";
   const locked = write.kind === "unknown" || write.kind === "conflict";
   const missingEffort = agents.some(
     (agent) =>
       agent !== "agy" &&
-      effortsFor(catalog, agent, draft[agent].model).length > 0 &&
-      !draft[agent].effort,
+      effortsFor(catalog, agent, draft.models[agent].model).length > 0 &&
+      !draft.models[agent].effort,
   );
 
   const readCatalog = async () => {
@@ -153,8 +213,8 @@ export function SettingsPage({
       setSaved(current);
       // A refresh may overlap typing; only a pristine, unchanged draft can be replaced.
       if (!preserve && version === edits.current) {
-        if (!saved || !sameModels(saved.models, current.models))
-          setDraft(draftFrom(current.models, options));
+        if (!saved || !sameSettings(saved, current))
+          setDraft(draftFrom(current, options));
         setShowServer(false);
       } else setShowServer(true);
       if (write.kind === "unknown") {
@@ -162,7 +222,7 @@ export function SettingsPage({
           kind: "notice",
           message:
             current.revision > write.revision &&
-            sameModels(current.models, write.submitted)
+            sameSettings(current, write.submitted)
               ? "已回读核对：服务器设置与上次提交一致。草稿已保留。"
               : "已回读核对：服务器当前设置与上次提交不同。草稿已保留，请核对后再保存。",
         });
@@ -203,16 +263,23 @@ export function SettingsPage({
     if (write.kind === "notice" || write.kind === "error")
       setWrite({ kind: "idle" });
   };
-  const changeModel = (agent: Agent, next: string) => {
-    if (next === draft[agent].model) return;
-    const effort = draft[agent].effort;
+  const changeModel = (group: ModelGroup, agent: Agent, next: string) => {
+    if (next === draft[group][agent].model) return;
+    const effort = draft[group][agent].effort;
+    const fallback =
+      group === "utility_models"
+        ? defaultUtilityEffort(catalog, agent, next)
+        : defaultEffort(catalog, agent, next);
     change({
       ...draft,
-      [agent]: {
-        model: next,
-        effort: effortsFor(catalog, agent, next).includes(effort)
-          ? effort
-          : defaultEffort(catalog, agent, next),
+      [group]: {
+        ...draft[group],
+        [agent]: {
+          model: next,
+          effort: effortsFor(catalog, agent, next).includes(effort)
+            ? effort
+            : fallback,
+        },
       },
     });
   };
@@ -229,12 +296,16 @@ export function SettingsPage({
     try {
       const current = await updateSettings({
         models,
+        utility_models: utilityModels,
         expected_revision: saved.revision,
       });
       setSaved(current);
-      setDraft(draftFrom(current.models, catalog));
+      setDraft(draftFrom(current, catalog));
       setShowServer(false);
-      setWrite({ kind: "notice", message: "设置已保存，仅用于新建编码会话。" });
+      setWrite({
+        kind: "notice",
+        message: "设置已保存，用于新建编码会话及后续推理任务。",
+      });
     } catch (error) {
       if (error instanceof ApiError && error.status === 409)
         setWrite({
@@ -256,7 +327,7 @@ export function SettingsPage({
       else
         setWrite({
           kind: "unknown",
-          submitted: models,
+          submitted: { models, utility_models: utilityModels },
           revision: saved.revision,
           message:
             "保存结果未知：请先回读核对服务器设置。草稿已保留，不会自动重发。",
@@ -332,7 +403,7 @@ export function SettingsPage({
           >
             {agents.map((agent) => {
               const label = labels[agent];
-              const { model, effort } = draft[agent];
+              const { model, effort } = draft.models[agent];
               const server = saved?.models[agent];
               const efforts = effortsFor(catalog, agent, model);
               const currentEffort =
@@ -350,7 +421,9 @@ export function SettingsPage({
                     title={model || undefined}
                     value={model}
                     disabled={!saved || pending}
-                    onChange={(event) => changeModel(agent, event.target.value)}
+                    onChange={(event) =>
+                      changeModel("models", agent, event.target.value)
+                    }
                   >
                     <option value="">{defaultModelLabel(agent)}</option>
                   </SettingSelect>
@@ -368,7 +441,10 @@ export function SettingsPage({
                     onChange={(event) =>
                       change({
                         ...draft,
-                        [agent]: { model, effort: event.target.value },
+                        models: {
+                          ...draft.models,
+                          [agent]: { model, effort: event.target.value },
+                        },
                       })
                     }
                   >
@@ -385,6 +461,66 @@ export function SettingsPage({
                 </div>
               );
             })}
+            <div className="settings-model-group">
+              <h3>工具模型</h3>
+              <p className="settings-catalog-notice">
+                用于命名、评审推理等辅助任务；未指定时沿用各后端原生默认。
+              </p>
+              {agents.map((agent) => {
+                const label = labels[agent];
+                const { model, effort } = draft.utility_models[agent];
+                const server = saved?.utility_models[agent];
+                const efforts = effortsFor(catalog, agent, model);
+                const currentEffort =
+                  server?.model === model ? server?.effort : undefined;
+                const hasEfforts =
+                  efforts.length > 0 || !!effort || !!currentEffort;
+                return (
+                  <div className="settings-agent" key={`utility-${agent}`}>
+                    <SettingSelect
+                      label={`${label} 工具模型`}
+                      options={catalog?.[agent].models ?? []}
+                      savedValue={server?.model}
+                      missingSuffix=" · 目录外"
+                      id={`${id}-utility-${agent}`}
+                      title={model || undefined}
+                      value={model}
+                      disabled={!saved || pending}
+                      onChange={(event) =>
+                        changeModel("utility_models", agent, event.target.value)
+                      }
+                    >
+                      <option value="">{defaultModelLabel(agent)}</option>
+                    </SettingSelect>
+                    <SettingSelect
+                      options={efforts.map((level) => ({
+                        id: level,
+                        displayName: level === "medium" ? "mid" : level,
+                      }))}
+                      savedValue={currentEffort}
+                      missingSuffix=" · 目录外"
+                      id={`${id}-utility-${agent}-effort`}
+                      aria-label={`${label} 工具推理强度`}
+                      value={effort}
+                      disabled={!saved || pending || !hasEfforts}
+                      onChange={(event) =>
+                        change({
+                          ...draft,
+                          utility_models: {
+                            ...draft.utility_models,
+                            [agent]: { model, effort: event.target.value },
+                          },
+                        })
+                      }
+                    >
+                      <option value="">
+                        {hasEfforts ? "不指定（原生默认）" : "—"}
+                      </option>
+                    </SettingSelect>
+                  </div>
+                );
+              })}
+            </div>
             <div className="settings-feedback">
               <p role="status" aria-live="polite">
                 {pending
@@ -427,6 +563,19 @@ export function SettingsPage({
                       </dd>
                     </Fragment>
                   ))}
+                  {agents.map((agent) => (
+                    <Fragment key={`utility-${agent}`}>
+                      <dt>{labels[agent]} 工具模型</dt>
+                      <dd>
+                        {saved.utility_models[agent]?.model ??
+                          defaultModelLabel(agent)}{" "}
+                        /{" "}
+                        {saved.utility_models[agent]?.effort === "medium"
+                          ? "mid"
+                          : (saved.utility_models[agent]?.effort ?? "—")}
+                      </dd>
+                    </Fragment>
+                  ))}
                 </dl>
                 <Button
                   type="button"
@@ -434,7 +583,7 @@ export function SettingsPage({
                   disabled={pending || loading || locked}
                   onClick={() => {
                     edits.current++;
-                    setDraft(draftFrom(saved.models, catalog));
+                    setDraft(draftFrom(saved, catalog));
                     setShowServer(false);
                     setWrite({ kind: "idle" });
                   }}

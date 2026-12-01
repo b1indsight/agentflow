@@ -312,7 +312,9 @@ class WorkerRuntime:
             return None
         return InferenceCapability(adapter_version=self.coding_agent.adapter_version)
 
-    async def infer(self, task: InferenceTask) -> InferenceOutput:
+    async def infer(
+        self, task: InferenceTask, *, model: str | None = None, effort: str | None = None,
+    ) -> InferenceOutput:
         """Adapt the external inference contract to the shared agent's normal start API."""
         adapter_version = self.coding_agent.adapter_version
         if self.inference_capability() is None:
@@ -323,7 +325,8 @@ class WorkerRuntime:
                    Path(cleanup.enter_context(TemporaryDirectory(prefix="agentflow-infer-"))))
             result = await self.coding_agent.start(
                 task.messages, cwd, output_schema=task.output_schema,
-                context=None, max_output_bytes=task.max_output_bytes, timeout_seconds=task.timeout_seconds,
+                context=None, model=model, effort=effort,
+                max_output_bytes=task.max_output_bytes, timeout_seconds=task.timeout_seconds,
             )
         if result.exit_code != 0 or result.failure_kind is not None:
             raise InferenceError(InferenceFailure(
