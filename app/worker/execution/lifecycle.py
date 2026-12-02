@@ -40,6 +40,10 @@ class WorkerProtocolError(RuntimeError):
     """A worker message cannot be applied to the owned execution."""
 
 
+class StopFailed(RuntimeError):
+    """A valid stop request whose writer exit cannot be proven."""
+
+
 class FlowToolCallError(WorkerProtocolError):
     """A classified control-plane tool rejection surfaced to the local MCP caller."""
 
@@ -423,9 +427,9 @@ class WorkerExecution:
         receipt = record.stopped
         if receipt is None:
             if record.execution_nonce is None:
-                raise WorkerProtocolError("stop blocked: session lacks execution ownership nonce")
+                raise StopFailed("stop blocked: session lacks execution ownership nonce")
             if record.state == "started" and self._execution is None:
-                raise WorkerProtocolError("stop blocked: old process ownership is unknown")
+                raise StopFailed("stop blocked: old process ownership is unknown")
             execution = self._request_cancel()
             if execution is not None:
                 try:
@@ -434,7 +438,7 @@ class WorkerExecution:
                     if not execution.cancelled():
                         raise
                 except Exception as exc:
-                    raise WorkerProtocolError(
+                    raise StopFailed(
                         "stop blocked: executor cleanup was not confirmed"
                     ) from exc
             receipt = ExecutionStopped(

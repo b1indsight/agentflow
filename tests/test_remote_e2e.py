@@ -4,13 +4,21 @@ import asyncio
 import subprocess
 from collections.abc import Mapping
 from contextlib import asynccontextmanager
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
 from pydantic import SecretStr
 
-from app.contracts.protocol import SkillRepositorySource
+from app.contracts.protocol import (
+    Assignment,
+    Heartbeat,
+    SkillRepositorySource,
+    StopExecution,
+    StopResult,
+    parse_server_message,
+    parse_worker_message,
+)
 from app.contracts.receipts import decode_result_inbox
 from app.controler.api import create_app
 from app.controler.workers.transport import serve_worker
@@ -168,6 +176,98 @@ async def remote_connection(server, worker):
         for outcome in outcomes:
             if isinstance(outcome, Exception):
                 raise outcome
+
+
+@pytest.mark.parametrize("scenario", ["lost", "restarted", "started_in_flight", "receipt_io_failure"])
+async def test_stop_after_dispatch_leaves_connection_usable(store, remote_flow, monkeypatch, scenario):
+    flow, server, _, worker, _ = remote_flow
+    control = ControlService(database=store.database, jobs_available=server.gateway.wake_all)
+    lost, stops = [], []
+    send = QueueSocket.send_text
+
+    async def intercept(socket, raw):
+        for item in parse_server_message(raw).payload:
+            if isinstance(item, Assignment) and item.arguments.flow_id == flow.id:
+                lost.append(item.arguments)
+                if scenario == "started_in_flight":
+                    # Cancel after authorization but before the controller processes Started.
+                    control.cancel(flow)
+                    break
+                return  # The authorized assignment never reached the Worker.
+            if isinstance(item, StopExecution):
+                stops.append(item.arguments)
+        await send(socket, raw)
+
+    monkeypatch.setattr(QueueSocket, "send_text", intercept)
+    if scenario == "restarted":
+        async with remote_connection(server, worker):
+            await wait_until(lambda: bool(lost))
+        worker = WorkerRuntime(worker.settings)
+        inference = NamingInference()
+        monkeypatch.setattr(worker, "infer", inference.infer)
+        monkeypatch.setattr(worker, "inference_capability", inference.inference_capability)
+    if scenario == "receipt_io_failure":
+        def fail_write(*args):
+            raise OSError("cannot persist receipt")
+
+        monkeypatch.setattr("app.worker.runtime.write_private_record", fail_write)
+    server.settings.worker_heartbeat_timeout = 0.4
+    server.settings.worker_heartbeat_interval = 0.05
+    monkeypatch.setattr("app.worker.execution.executor.WorkerExecutor.execute",
+                        AsyncMock(side_effect=RuntimeError("scripted executor exit")))
+    async with remote_connection(server, worker):
+        await wait_until(lambda: bool(lost))
+        if scenario != "started_in_flight":
+            control.cancel(flow)
+        await wait_until(lambda: bool(stops))
+        await asyncio.sleep(0.55)  # Exceed the stop deadline without unrelated heartbeat traffic.
+        assert (store.stops.pending("worker-1") is not None) == (scenario == "receipt_io_failure")
+        binding = required(store.flows.get_flow_execution(flow.id))
+        assert (binding.released_at is None) == (scenario == "receipt_io_failure")
+        next_flow = required(control.create_flow("owner/repo", 9, 42))
+        await wait_until(lambda: any(j.kind.value == "initial" and j.started_at is not None
+                                     for j in store.jobs.list_jobs(next_flow.id)))
+        assert len(stops) == 1 and stops[0].job_id == lost[0].job_id
+        assert (required(store.jobs.get_job(stops[0].job_id)).started_at is not None) == (scenario == "started_in_flight")
+
+
+async def test_live_stop_read_failure_ignores_only_the_retired_heartbeat(store, remote_flow, monkeypatch):
+    flow, server, _, worker, _ = remote_flow
+    control = ControlService(database=store.database, jobs_available=server.gateway.wake_all)
+    server.settings.worker_heartbeat_interval = 0.03
+    server.settings.worker_heartbeat_timeout = 0.3
+    heartbeats, late = [], asyncio.Event()
+    send = QueueConnection.send
+
+    async def intercept(connection, raw):
+        message = parse_worker_message(raw)
+        await send(connection, raw)
+        if isinstance(message, Heartbeat) and not message.payload:
+            job = required(store.jobs.get_job(message.job_id))
+            if job.flow_id == flow.id and job.kind.value == "initial":
+                heartbeats.append(raw)
+        if any(isinstance(item, StopResult) and item.error for item in message.payload):
+            await send(connection, heartbeats[-1])  # Already queued before the failure response.
+            late.set()
+
+    async def live_executor(*args, **kwargs):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(QueueConnection, "send", intercept)
+    monkeypatch.setattr("app.worker.execution.executor.WorkerExecutor.execute", live_executor)
+    async with remote_connection(server, worker):
+        await wait_until(lambda: bool(heartbeats))
+        with monkeypatch.context() as patch:
+            patch.setattr(worker, "lookup_execution", Mock(side_effect=OSError("journal read failed")))
+            control.cancel(flow)
+            await asyncio.wait_for(late.wait(), 2)
+        count = len(heartbeats)
+        await asyncio.sleep(0.4)
+        assert len(heartbeats) == count  # The live executor no longer renews the failed stop.
+        assert store.stops.pending("worker-1").flow_id == flow.id
+        assert required(store.flows.get_flow_execution(flow.id)).released_at is None
+        other = required(control.create_flow("owner/repo", 9, 42))
+        await wait_until(lambda: any(j.kind.value == "initial" and j.started_at for j in store.jobs.list_jobs(other.id)))
 
 
 async def test_console_detail_keeps_the_completed_workspace_snapshot(store, remote_flow):

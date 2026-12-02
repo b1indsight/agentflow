@@ -26,6 +26,8 @@
 
 ## 场景二：准备维护，先停止接新任务
 
+若取消发生在授权派发与 Worker 接单之间，Worker 返回 `not_received`，包括首次回答前正常重启的情况。检查控制端只发一次 stop、同一连接可启动另一项任务，见[丢失派发的双端测试](../../tests/test_remote_e2e.py)。
+
 有原工作区的 Flow 可能还会收到评审意见。如果只是准备更新机器，在控制端对指定 worker 执行 `agentflow worker-drain <worker_id>`，再用 `agentflow workers` 查看。此时它不再接新 Flow，已有绑定的工作仍能修订或收尾；重连不会抹掉这个设置。待现有工作真正结束后再维护；确认可以接单时用 `--undo` 撤销 drain。[排空与重连测试](../../tests/test_cancel_drain.py#L81)比较了旧 Flow、新 Flow 和撤销设置后的分配结果。
 
 [CLI 的 `worker_drain`](../../app/cli.py#L209-L213)把 worker ID 和 `not undo` 交给 [`WorkerStore.drain`](../../app/persistence/workers.py#L234-L240)，命令输出的是保存的开关。以后调度器[用 `_assign_coding` 选作业](../../app/persistence/assignments.py#L141-L160)时，原绑定按 worker、目录和代次匹配；一个新 Flow 要占空目录，还必须检查这个开关没打开。这就是为什么同一台机器可以在排空时完成旧 Flow 的修订，新 Flow 却仍留在队列里。

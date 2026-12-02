@@ -29,6 +29,7 @@ from app.contracts.protocol import (
     InferenceResult,
     Inventory,
     InventoryPage,
+    MissingExecution,
     PayloadValidationError,
     ProtocolError,
     ProvisionError,
@@ -129,6 +130,7 @@ class ServerCallbacks:
         self.inference_cancelling = False
         self.starting: set[int] = set()
         self.stopping: dict[int, StopIntent] = {}
+        self.failed_stops: dict[int, str] = {}
         self.stopped: dict[int, StopResult] = {}
         self.provisioning: dict[str, tuple[RepositoryDemand, float]] = {}
         self._provision_retry_at: dict[str, float] = {}
@@ -217,10 +219,9 @@ class ServerCallbacks:
         if not registering and page.recoveries:
             raise ProtocolViolation("recovery is only allowed during registration")
         for item in page.inventory:
-            if registering:
-                if item.workspace in self._seen_workspaces:
-                    raise ProtocolViolation("duplicate workspace in registration")
-                self._seen_workspaces.add(item.workspace)
+            if registering and item.workspace in self._seen_workspaces:
+                raise ProtocolViolation("duplicate workspace in registration")
+            self._seen_workspaces.add(item.workspace)
             if not self.workers.report_workspace(self.worker_id, self.epoch, item):
                 raise ProtocolViolation("inventory conflicts with workspace ownership")
         if not registering:
@@ -235,7 +236,12 @@ class ServerCallbacks:
             stop = pending.get(recovery.job_id)
             if stop is None and recovery.stop_request_id is not None:
                 stop = self.stops.receipt_request(self.worker_id, recovery.stop_request_id)
-            if stop is not None:
+            if stop is not None and stop.state in {"confirmed", "stopped"}:
+                if (stop.job_id, stop.assignment_token) != (recovery.job_id, recovery.assignment_token):
+                    raise ProtocolViolation("stop replay conflicts with registered assignment")
+                decisions.append(RecoveryDecision(job_id=stop.job_id, assignment_token=stop.assignment_token,
+                                                  action="replay_stop"))
+            elif stop is not None:
                 await self._begin_stop(stop)
             else:
                 decision = await self._recover(recovery)
@@ -269,7 +275,7 @@ class ServerCallbacks:
             raise ProtocolViolation("message does not match the active assignment")
 
     async def _begin_stop(self, intent: StopIntent) -> None:
-        if intent.job_id in self.stopping:
+        if intent.job_id in self.stopping or intent.job_id in self.failed_stops:
             return
         self.stopping[intent.job_id] = intent
         for job_id, (job, token, task) in list(self.preparing.items()):
@@ -312,8 +318,7 @@ class ServerCallbacks:
                 await self._send(SyncSkills(**call_header(), method="worker.sync_skills", source=source))
                 self._sent_skills = source is not None
         for stop in self.stops.pending_for_worker(self.worker_id):
-            if stop.job_id not in self.starting:
-                await self._begin_stop(stop)
+            await self._begin_stop(stop)
         for thread in self.coordinator.flows.take_thread_archives(self.worker_id, 1):
             await self._send(ArchiveAmpThread(**call_header(), method="worker.archive_amp_thread", thread_id=thread))
         for job_id, (job, token, task) in list(self.preparing.items()):
@@ -454,6 +459,8 @@ class ServerCallbacks:
         if message.connection_epoch != self.epoch or isinstance(message, Register):
             raise ProtocolViolation("message does not match the connection epoch")
         if isinstance(message, (Heartbeat, HeartbeatHeaders)):
+            if self.failed_stops.get(message.job_id) == message.assignment_token:
+                return True  # Already queued before the stop error; do not renew this lease or the session.
             if any(
                 isinstance(reply, StopAccepted)
                 and (reply.result.job_id, reply.result.assignment_token)
@@ -524,7 +531,7 @@ class ServerCallbacks:
         execution = item.execution()
         if execution is None:
             return  # Independent queries need no Started and cannot initiate execution effects.
-        if execution[0] in self.starting and not isinstance(item, Started):
+        if execution[0] in self.starting and not isinstance(item, (Started, StopResult)):
             raise ProtocolViolation("assignment must be acknowledged with Started")
         for stop in self.stops.pending_for_worker(self.worker_id):
             if stop.job_id not in self.starting:
@@ -538,7 +545,7 @@ class ServerCallbacks:
 
     async def on_started(self, item: Started, message: WorkerMessageUnion) -> None:
         job_id = item.arguments.job_id
-        if job_id not in self.starting or job_id not in self.current or job_id in self.stopping:
+        if job_id not in self.starting or job_id not in self.current:
             raise ProtocolViolation("unexpected Started")
         self._validate_active(item.arguments.job_id, item.arguments.assignment_token)
         job, token, task = self.current[job_id]
@@ -622,10 +629,18 @@ class ServerCallbacks:
 
     async def on_stopped(self, item: StopResult, message: WorkerMessageUnion) -> None:
         receipt = item.result
+        if receipt is None:
+            failed = next((s for s in self.stopping.values() if item.reply_to == stop_call_id(s.fence())), None)
+            if failed is None:
+                raise ProtocolViolation("unexpected stop failure")
+            logger.warning("stop failed for job {}: {}", failed.job_id, item.error)
+            self.failed_stops[failed.job_id] = failed.assignment_token
+            self._finish_stop(failed)
+            return
         stop = self.stopping.get(receipt.job_id)
         if stop is None:
             stop = self.stops.receipt_request(self.worker_id, receipt.request_id)
-            if stop is None or stop.state != "confirmed":
+            if stop is None or stop.state not in {"confirmed", "stopped"}:
                 raise ProtocolViolation("unexpected stop receipt")
         fence = stop.fence()
         if (
@@ -633,8 +648,15 @@ class ServerCallbacks:
             or item.message_id != stop_receipt_id(receipt)
             or (receipt.request_id, receipt.flow_id, receipt.job_id, receipt.assignment_token)
             != (fence.request_id, fence.flow_id, fence.job_id, fence.assignment_token)
-            or not self.stops.confirm(self.worker_id, receipt, self.epoch)
         ):
+            raise ProtocolViolation("stop receipt does not match its request")
+        if isinstance(receipt, MissingExecution):
+            if stop.workspace not in self._seen_workspaces or not self.stops.confirm(self.worker_id, receipt, self.epoch):
+                logger.warning("not_received conflicts with stored assignment or workspace for job {}", stop.job_id)
+                self.failed_stops[stop.job_id] = stop.assignment_token
+            self._finish_stop(stop)
+            return
+        if not self.stops.confirm(self.worker_id, receipt, self.epoch):
             raise ProtocolViolation("stop blocked: receipt or external effects not converged")
         self.stopping[receipt.job_id] = stop
         self.stopped[receipt.job_id] = item
@@ -658,7 +680,7 @@ class ServerCallbacks:
             or item.message_id != accept_stop_id(stopped.message_id)
             or (args.request_id, args.flow_id, args.job_id, args.assignment_token)
             != (fence.request_id, fence.flow_id, fence.job_id, fence.assignment_token)
-            or not self.stops.confirm(self.worker_id, stopped.result, self.epoch)
+            or stopped.result is None or not self.stops.confirm(self.worker_id, stopped.result, self.epoch)
         ):
             raise ProtocolViolation("stop acceptance conflicts with persisted facts")
         if await self._send(
@@ -666,14 +688,17 @@ class ServerCallbacks:
                 **result_header(item.message_id), method="server.accept_stop", result=fence
             )
         ):
-            if self._matches_current(fence.job_id, fence.assignment_token):
-                self.routes.forget_reply(execution_call_id(fence.job_id, fence.assignment_token))
-                self.current.pop(fence.job_id)
-            self.routes.forget_reply(stop_call_id(fence))
-            self.stopping.pop(fence.job_id)
-            self.stopped.pop(fence.job_id)
-            self.starting.discard(fence.job_id)
-            self.notify_jobs()
+            self._finish_stop(stop)
+
+    def _finish_stop(self, stop: StopIntent) -> None:
+        if self._matches_current(stop.job_id, stop.assignment_token):
+            self.routes.forget_reply(execution_call_id(stop.job_id, stop.assignment_token))
+            self.current.pop(stop.job_id)
+        self.routes.forget_reply(stop_call_id(stop.fence()))
+        self.stopping.pop(stop.job_id, None)
+        self.stopped.pop(stop.job_id, None)
+        self.starting.discard(stop.job_id)
+        self.notify_jobs()
 
     async def on_error(self, error: ValidationErrorResult,
                        message: WorkerMessageUnion | RejectedMessage) -> None:

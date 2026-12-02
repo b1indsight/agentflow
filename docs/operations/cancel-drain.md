@@ -9,6 +9,10 @@
 
 ## 停止确认
 
+协议 v36 中，Worker 在启动前持久记录接单。在原工作区的完整存储中没有匹配 journal 时，先持久保存此次分配的停止回执，再返回 `not_received`，不清理目录。正常进程重启不改变这个结果。已落盘的回执可以重放，迟到的派发不启动。
+
+控制端核对工作区、分配身份、启动及结果记录。收到并持久接受成功回执后，不再派发 stop；待处理的结果及外部操作由控制端继续结清。停止失败会返回单任务错误，保留绑定，不用断线重试。不要删除 journal 或用不完整的快照替换运行中的 Worker 存储。
+
 同一鉴权 WebSocket 使用 wire25 的 `worker.stop` 调用及 `[停止结果 R, server.accept_stop 调用 B]`。
 请求绑定 flow、worker、job、assignment token、binding 创建时间、当前 epoch 和独立 request ID；
 控制端还核对 job 与 stop 保存的 workspace/generation 快照。停止只作用于目标 workspace 的执行。

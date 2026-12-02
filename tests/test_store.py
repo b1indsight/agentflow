@@ -878,10 +878,13 @@ def test_stop_confirmation_replays_real_receipt_without_rewriting_known_digest(
         store.assignments.record_assignment_result(job.id, "worker", "token", "epoch-1", terminal)
         == "pending"
     )
-    assert not store.stops.confirm("worker", receipt, "epoch-1")
+    assert store.stops.confirm("worker", receipt, "epoch-1")
+    assert store.stops.pending_for_worker("worker") == []
     assert store.stops.receipt_request("worker", intent.request_id).receipt_digest == expected
     assert store.flows.get_flow_execution(flow.id).released_at is None
     assert store.jobs.complete_persisted_result(job.id, JobState.FAILED)
+    store.flows.try_archive(flow.id)
+    assert store.flows.get_flow_execution(flow.id).released_at is not None
     register_worker(store, "worker", repo=flow.repo, epoch="epoch-2")
     assert not store.stops.confirm("worker", receipt, "epoch-1")
     assert store.stops.confirm("worker", receipt, "epoch-2")

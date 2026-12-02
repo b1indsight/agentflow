@@ -396,6 +396,25 @@ class FlowStore(Repository):
         """
         with self._db.transaction() as tx:
             flow = tx.lock_workflow(flow_id)
+            # A receipt is durable before business effects settle. Both receipt and
+            # result completion enter here, including when the Worker is offline.
+            if flow is not None:
+                with tx.connection() as conn:
+                    conn.execute(
+                        "UPDATE execution_stops s SET state='confirmed', confirmed_at=%s"
+                        " WHERE s.flow_id=%s AND s.state='stopped' AND s.receipt_digest IS NOT NULL"
+                        " AND EXISTS (SELECT 1 FROM flow_executions b WHERE b.flow_id=s.flow_id"
+                        " AND (b.worker_id,b.workspace,b.generation,b.bound_at)="
+                        " (s.worker_id,s.workspace,s.generation,s.binding_at))"
+                        " AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.flow_id=s.flow_id AND j.attempt_id=%s"
+                        f" AND j.kind<>'inference' AND {RESOURCE_JOB_SQL} AND j.result_received_at IS NOT NULL"
+                        " AND j.result_applied_at IS NULL)"
+                        " AND NOT EXISTS (SELECT 1 FROM result_effects e JOIN jobs j ON j.id=e.job_id"
+                        f" WHERE j.flow_id=s.flow_id AND {RESOURCE_JOB_SQL} AND {UNCONFIRMED_EFFECT_SQL})"
+                        " AND (%s OR NOT EXISTS (SELECT 1 FROM attempts a WHERE a.id=%s AND a.delivery_state='merged'))",
+                        (tx.now(), flow_id, flow.current_attempt_id,
+                         flow.state in {FlowState.FINALIZING, FlowState.BLOCKED, FlowState.ARCHIVED}, flow.current_attempt_id),
+                    )
             if flow is not None and flow.state is FlowState.ARCHIVED:
                 FlowStore(tx).release_flow_execution(flow_id)
                 return flow

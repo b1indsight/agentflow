@@ -8,6 +8,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from loguru import logger
+from pydantic import ValidationError
 
 from app.communication.dispatch import Dispatcher
 from app.communication.session import Ready, Session
@@ -63,8 +64,9 @@ from app.domain.inference_models import InferenceCapability
 from app.domain.models import WorkspaceInventory
 from app.inference.transport import WorkerInferenceCallbacks
 from app.worker.execution.amp_agent import AmpCodingAgent
-from app.worker.execution.lifecycle import WorkerProtocolError
+from app.worker.execution.lifecycle import StopFailed, WorkerProtocolError
 from app.worker.execution.workspaces import RepositoryProvisionError
+from app.worker.state.execution import ExecutionStateError
 
 if TYPE_CHECKING:
     from app.worker.runtime import WorkerRuntime
@@ -255,6 +257,13 @@ class WorkerStateCallbacks:
             for recovery in message.recoveries:
                 execution = self.runtime.execution_for(recovery.job_id, recovery.assignment_token)
                 execution.state.validate_recovery(recovery.job_id, recovery.assignment_token)
+                if recovery.action == "replay_stop":
+                    record = execution.state.load()
+                    if record is None or record.stopped is None:
+                        raise WorkerProtocolError("stop replay requires a durable receipt")
+                    fence = record.stopped
+                    await self._send_stopped(fence)
+                    continue
                 if recovery.action == "resume":
                     execution.resume(recovery)
                 self._authorized.add(recovery.job_id)
@@ -299,21 +308,13 @@ class WorkerStateCallbacks:
         """Deliver only completed work; a slow stop never blocks another workspace's driver."""
         for job_id, (call, task) in list(self._stops.items()):
             if task.done() and job_id not in self.expected_stop:
-                receipt = task.result()
-                identity = stop_receipt_id(receipt)
-                expected = AcceptStop(
-                    **call_header(accept_stop_id(identity)), method="server.accept_stop",
-                    arguments=AcceptStopArguments(**call.arguments.model_dump(), receipt_id=identity),
-                )
-                self.expected_stop[job_id] = expected
-                self.routes.expect_reply(expected, StopAccepted, self.on_accept_stop)
-                stopped = StopResult(
-                    **result_header(call.message_id, identity), method="worker.stop", result=receipt,
-                )
-                self._stopped[job_id] = stopped
-                await self.session.send(WorkerMessage(
-                    **message_header(self.session.epoch), control=None, payload=[stopped, expected],
-                ))
+                try:
+                    receipt = task.result()
+                except (StopFailed, ExecutionStateError, OSError) as error:
+                    self._stops.pop(job_id)
+                    await self._stop_error(call, str(error) if isinstance(error, StopFailed) else "journal I/O failed")
+                    continue
+                await self._send_stopped(receipt)
         for execution in self.runtime.executions.values():
             terminal = execution.result_for_registration()
             if (terminal is not None and terminal.job_id in self._authorized
@@ -341,6 +342,9 @@ class WorkerStateCallbacks:
             arguments.job_id, arguments.assignment_token
         ):
             raise WorkerProtocolError("assignment has no authorized execution identity")
+        token = arguments.assignment_token
+        if self.runtime.unreceived_stop_path(arguments.job_id, token).exists():
+            return  # Cancellation was persisted before this dispatch arrived.
         execution = self.runtime.receive(arguments)
         record = execution.state.load()
         assert record is not None
@@ -414,12 +418,47 @@ class WorkerStateCallbacks:
         self._authorized.discard(record.job_id)
         self._remember_acceptance(reply)
 
+    async def _send_stopped(self, receipt: ExecutionStopped) -> None:
+        identity = stop_receipt_id(receipt)
+        expected = AcceptStop(
+            **call_header(accept_stop_id(identity)), method="server.accept_stop",
+            arguments=AcceptStopArguments(**receipt.model_dump(exclude={"execution_nonce"}), receipt_id=identity),
+        )
+        self.expected_stop[receipt.job_id] = expected
+        self.routes.expect_reply(expected, StopAccepted, self.on_accept_stop)
+        stopped = StopResult(**result_header(stop_call_id(receipt), identity), method="worker.stop", result=receipt)
+        self._stopped[receipt.job_id] = stopped
+        await self.session.send(WorkerMessage(
+            **message_header(self.session.epoch), control=None, payload=[stopped, expected],
+        ))
+
+    async def _stop_error(self, call: StopExecution, reason: str) -> None:
+        self._authorized.discard(call.arguments.job_id)
+        await self.session.send(WorkerMessage(
+            **message_header(self.session.epoch), control=None, payload=[StopResult(
+                **result_header(call.message_id), method="worker.stop", error=reason,
+            )],
+        ))
+
     async def on_stop(self, call: StopExecution, message: ServerMessageUnion) -> None:
         if call.message_id != stop_call_id(call.arguments):
             raise WorkerProtocolError("stop invocation identity does not match its fence")
         assert message.connection_epoch is not None
         self._bind_epoch(message.connection_epoch)
-        execution = self.runtime.execution_for(call.arguments.job_id, call.arguments.assignment_token)
+        try:
+            execution = self.runtime.lookup_execution(call.arguments.job_id, call.arguments.assignment_token)
+            if execution is None:
+                receipt = self.runtime.missing_stop(call.arguments)
+        except (OSError, ExecutionStateError, ValidationError):
+            await self._stop_error(call, "cannot read or persist stop evidence")
+            return
+        if execution is None:
+            await self.session.send(WorkerMessage(
+                **message_header(self.session.epoch), control=None, payload=[StopResult(
+                    **result_header(call.message_id, stop_receipt_id(receipt)), method="worker.stop", result=receipt,
+                )],
+            ))
+            return
         previous = self._stops.get(call.arguments.job_id)
         if previous is not None:
             if previous[0].arguments != call.arguments:

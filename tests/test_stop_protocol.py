@@ -30,6 +30,7 @@ from app.contracts.protocol import (
     Succeeded,
     accept_stop_id,
     call_header,
+    execution_call_id,
     message_header,
     parse_server_message,
     parse_worker_message,
@@ -267,6 +268,46 @@ async def test_reconnection_during_stop_joins_executor_and_preserves_original_re
         await owner.shutdown()
 
 
+async def test_missing_journal_answers_stop_without_closing_session(tmp_path):
+    client = await worker_runtime(execution=WorkerExecution(
+        worker_id="w", executor=SimpleNamespace(), state=ExecutionState(tmp_path, 1),
+    ))
+    token = "legacy"
+    request = StopFence(job_id=473, flow_id=69, assignment_token=token, request_id="cancel")
+    connection = AckConnection(request, lost=True)
+    # Losing the receipt cannot let a late copy of this assignment start after reboot.
+    with pytest.raises(ConnectionError, match="ack lost"):
+        await asyncio.wait_for(run_worker(client, connection), 3)
+    receipt = next(item.result for item in connection.sent if isinstance(item, StopResult))
+    assert receipt.outcome == "not_received"
+
+    class LateDispatch(AckConnection):
+        async def recv(self):
+            if self.step < 2:
+                if self.step == 1:
+                    await self.receipt.wait()
+                    self.step = 2
+                return await super().recv()  # replay stop, then register the new session
+            if self.step == 3:
+                self.step += 1
+                args = assignment().model_copy(update={
+                    "job_id": 473, "flow_id": 69, "assignment_token": token,
+                    "task": assignment().task.model_copy(update={"flow_id": 69}),
+                    "workspace": next(i.workspace for i in restarted.workspaces.inventory() if i.repository),
+                })
+                late = Assignment(**call_header(execution_call_id(473, token)), method="worker.execute", arguments=args)
+                return ServerMessage(**message_header(self.epoch), control=None, payload=[late]).model_dump_json()
+            return await super().recv()
+
+    restarted = WorkerRuntime(client.settings)
+    connection = LateDispatch(request, epoch="new")
+    with pytest.raises(ConnectionError, match="script complete"):
+        await asyncio.wait_for(run_worker(restarted, connection), 3)
+    assert next(item.result for item in connection.sent if isinstance(item, StopResult)) == receipt
+    assert not any(getattr(item, "method", None) == "server.execution_started" for item in connection.sent)
+    assert ExecutionState(tmp_path, 69).load() is None
+
+
 async def test_restarted_worker_does_not_infer_stopped_from_absent_task(tmp_path):
     work = assignment()
     journal = ExecutionState(tmp_path, 1)
@@ -277,8 +318,11 @@ async def test_restarted_worker_does_not_infer_stopped_from_absent_task(tmp_path
         execution=WorkerExecution(worker_id="w", executor=SimpleNamespace(), state=journal),
     )
     request = StopFence(job_id=1, flow_id=1, assignment_token="token", request_id="stop")
-    with pytest.raises(WorkerProtocolError, match="ownership is unknown"):
-        await run_worker(client, AckConnection(request))
+    connection = AckConnection(request, lost=True)
+    with pytest.raises(ConnectionError, match="ack lost"):
+        await asyncio.wait_for(run_worker(client, connection), 3)
+    reply = next(item for item in connection.sent if isinstance(item, StopResult))
+    assert reply.result is None and "ownership is unknown" in reply.error
     assert journal.load().stopped is None
 
 
@@ -534,7 +578,11 @@ async def test_stopping_consumes_a_and_requires_real_r_before_b(
         assert accepted[-1] == accepted[0]
         assert accepted[0].reply_to == accept.message_id and accepted[0].result == intent.fence()
     else:
-        assert accepted == [] and socket.closed == 1008
+        if delivery == "effects_pending":
+            assert len(accepted) == 1 and accepted[0].result == intent.fence()
+            assert store.stops.pending_for_worker("worker-a") == []
+        else:
+            assert accepted == [] and socket.closed == 1008
         assert persisted.state == ("stopped" if delivery == "effects_pending" else "pending")
         assert persisted.confirmed_at is None
         assert required(store.jobs.get_job(job.id)).result_applied_at is None

@@ -471,7 +471,8 @@ def test_archived_stop_settlement_reuses_only_exact_cleaned_generation(store, mo
     elif blocker == "remote-effect":
         uncertain_effect(store, job.id)
     if blocker in {"remote-result", "remote-effect"}:
-        assert not store.stops.confirm("a", receipt, "epoch")
+        assert store.stops.confirm("a", receipt, "epoch")
+        assert store.stops.pending_for_worker("a") == []
         assert not store.workers.report_workspace("a", "epoch", fresh)
         with store.connection() as conn:
             conn.execute("UPDATE jobs SET result_applied_at=%s WHERE id=%s", (store.now(), job.id))
@@ -486,6 +487,8 @@ def test_archived_stop_settlement_reuses_only_exact_cleaned_generation(store, mo
         assert current.current_job_id is None and current.generation == job.generation
         assert store.flows.get_flow_execution(flow.id).released_at is None
         assert not store.workers.report_workspace("a", "epoch", fresh)
+        assert store.flows.try_archive(flow.id)
+    elif blocker in {"remote-result", "remote-effect"}:
         assert store.flows.try_archive(flow.id)
     else:
         assert store.stops.confirm("a", receipt, "epoch")
@@ -536,8 +539,8 @@ def test_only_local_merge_notice_is_independent_of_resource_settlement(store, mi
     uncertain_effect(store, notice.id)
     intent = store.stops.pending_for_worker("a")[0]
     receipt = ExecutionStopped(**intent.fence().model_dump(), execution_nonce="original-cleanup")
-    confirmed = store.stops.confirm("a", receipt, "epoch")
-    assert confirmed is (mismatch is None)
+    assert store.stops.confirm("a", receipt, "epoch")
+    assert (store.stops.receipt_request("a", intent.request_id).state == "confirmed") is (mismatch is None)
     fresh = item.model_copy(update={"generation": 2})
     assert store.workers.report_workspace("a", "epoch", fresh) is (mismatch is None)
     assert (store.flows.get_flow_execution(flow.id).released_at is not None) is (mismatch is None)

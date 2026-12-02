@@ -2,7 +2,7 @@ from datetime import timedelta
 
 import pytest
 
-from app.contracts.protocol import ExecutionStopped, Failed
+from app.contracts.protocol import ExecutionStopped, Failed, MissingExecution
 from app.contracts.result_models import EffectState, PullRequestEffect, ResultPlan
 from app.controler.workflow.effects import ResultEffects
 from app.controler.workflow.service import ControlService
@@ -59,6 +59,8 @@ def test_confirmation_requires_current_epoch_and_exact_request(store):
         execution_nonce="owned",
     )
     assert not stops.confirm("w", receipt, "old")
+    assert not stops.confirm("w", MissingExecution(**stop.fence().model_dump(), outcome="not_received"), "epoch")
+    assert stops.pending("w").state == "pending"  # Started contradicts a negative receipt.
     assert stops.confirm("w", receipt, "epoch")
     assert stops.confirm("w", receipt, "epoch")
     assert store.flows.get_flow_execution(flow.id).released_at is not None
@@ -166,13 +168,15 @@ def test_unresolved_dispatched_effect_blocks_stop_except_skipped_status_labels(s
     stop = store.stops.pending("w")
     receipt = ExecutionStopped(**stop.fence().model_dump(), execution_nonce="owned")
     if kind != "label":
-        assert not store.stops.confirm("w", receipt, "epoch")
+        assert store.stops.confirm("w", receipt, "epoch")
         assert store.flows.get_flow_execution(flow.id).released_at is None
-        assert store.stops.pending("w").state == "stopped"
+        assert store.stops.pending_for_worker("w") == []
         assert all(w.current_job_id is None for w in store.workers.list_workspaces("w"))
         with store.connection() as conn:
             conn.execute("UPDATE result_effects SET receipt='{}' WHERE job_id=%s", (job.id,))
-    assert store.stops.confirm("w", receipt, "epoch")
+        store.flows.try_archive(flow.id)
+    else:
+        assert store.stops.confirm("w", receipt, "epoch")
     assert store.flows.get_flow(flow.id).state is FlowState.ARCHIVED
     assert store.flows.get_flow_execution(flow.id).released_at is not None
 
@@ -186,12 +190,13 @@ def test_stopped_writer_does_not_block_its_pending_terminal_application(store):
     ControlService(database=store.database).cancel(flow)
     stop = store.stops.pending("w")
     receipt = ExecutionStopped(**stop.fence().model_dump(), execution_nonce="owned")
-    assert not store.stops.confirm("w", receipt, "epoch")
-    assert store.stops.pending("w").state == "stopped"
+    assert store.stops.confirm("w", receipt, "epoch")
+    assert store.stops.pending_for_worker("w") == []
     assert all(w.current_job_id is None for w in store.workers.list_workspaces("w"))
     assert store.flows.get_flow_execution(flow.id).released_at is None
     assert store.jobs.complete_persisted_result(job.id, JobState.FAILED)
-    assert store.stops.confirm("w", receipt, "epoch")
+    store.flows.try_archive(flow.id)
+    assert store.flows.get_flow_execution(flow.id).released_at is not None
     assert store.flows.get_flow(flow.id).state is FlowState.ARCHIVED
 
 
