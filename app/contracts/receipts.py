@@ -24,6 +24,7 @@ from pydantic import (
 from app.contracts.protocol import (
     ExecutionStopped,
     Failed,
+    MissingExecution,
     ProtocolModel,
     Succeeded,
     terminal_digest,
@@ -157,15 +158,19 @@ def _stop_digest(receipt: ExecutionStopped, version: Literal[14, 15]) -> str:
     return hashlib.sha256(_JSON.dump_json(projection)).hexdigest()
 
 
-def stop_receipt_digest(receipt: ExecutionStopped) -> str:
-    """Hash new stop evidence using the fixed historical v15 projection."""
+def stop_receipt_digest(receipt: ExecutionStopped | MissingExecution) -> str:
+    """Preserve historical hashes; negative receipts have a separate digest domain."""
+    if isinstance(receipt, MissingExecution):
+        return hashlib.sha256(b"missing_execution:" + receipt.model_dump_json().encode()).hexdigest()
     return _stop_digest(receipt, 15)
 
 
-def matches_stop_receipt(receipt: ExecutionStopped, stored_digest: str) -> bool:
+def matches_stop_receipt(receipt: ExecutionStopped | MissingExecution, stored_digest: str) -> bool:
     """Check a real receipt against known v14/v15 hashes; never reconstruct evidence.
 
     A match is only a content check. The caller must still prove the original stop fence,
     execution cleanup and application/effect completion before acknowledging a stop.
     """
-    return stored_digest in (stop_receipt_digest(receipt), _stop_digest(receipt, 14))
+    return stored_digest == stop_receipt_digest(receipt) or (
+        isinstance(receipt, ExecutionStopped) and stored_digest == _stop_digest(receipt, 14)
+    )

@@ -29,6 +29,7 @@ from app.contracts.protocol import (
     InferenceResult,
     Inventory,
     InventoryPage,
+    MissingExecution,
     PayloadValidationError,
     ProtocolError,
     ProvisionError,
@@ -633,9 +634,21 @@ class ServerCallbacks:
             or item.message_id != stop_receipt_id(receipt)
             or (receipt.request_id, receipt.flow_id, receipt.job_id, receipt.assignment_token)
             != (fence.request_id, fence.flow_id, fence.job_id, fence.assignment_token)
+            or (isinstance(receipt, MissingExecution) and stop.workspace not in self._seen_workspaces
+                and not self._matches_current(receipt.job_id, receipt.assignment_token))
             or not self.stops.confirm(self.worker_id, receipt, self.epoch)
         ):
             raise ProtocolViolation("stop blocked: receipt or external effects not converged")
+        if isinstance(receipt, MissingExecution):
+            # No writer journal exists to acknowledge in a second exchange.
+            self.routes.forget_reply(item.reply_to)
+            self.stopping.pop(receipt.job_id, None)
+            if self._matches_current(receipt.job_id, receipt.assignment_token):
+                self.routes.forget_reply(execution_call_id(receipt.job_id, receipt.assignment_token))
+                self.current.pop(receipt.job_id)
+                self.starting.discard(receipt.job_id)
+            self.notify_jobs()
+            return
         self.stopping[receipt.job_id] = stop
         self.stopped[receipt.job_id] = item
 

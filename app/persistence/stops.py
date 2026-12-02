@@ -8,7 +8,7 @@ from uuid import uuid4
 from psycopg.rows import class_row
 from pydantic import BaseModel
 
-from app.contracts.protocol import ExecutionStopped, StopFence
+from app.contracts.protocol import ExecutionStopped, MissingExecution, StopFence
 from app.contracts.receipts import matches_stop_receipt, stop_receipt_digest
 from app.domain.models import DeliveryState, FlowState
 from app.persistence.assignments import AssignmentStore
@@ -116,7 +116,7 @@ class StopStore(Repository):
                 (worker_id, request_id),
             ).fetchone()
 
-    def confirm(self, worker_id: str, receipt: ExecutionStopped, connection_epoch: str) -> bool:
+    def confirm(self, worker_id: str, receipt: ExecutionStopped | MissingExecution, connection_epoch: str) -> bool:
         """Record writer exit immediately; confirm business completion only after effects settle."""
         with self._db.transaction() as tx:
             flow = tx.lock_workflow(receipt.flow_id)
@@ -152,8 +152,10 @@ class StopStore(Repository):
                     "SELECT 1 FROM workers w JOIN jobs j ON j.assigned_worker_id=w.worker_id"
                     " AND j.workspace=w.workspace AND j.generation=w.generation"
                     " WHERE w.worker_id=%s AND w.workspace=%s AND w.generation=%s"
-                    " AND j.id=%s AND j.assignment_token=%s",
-                    (worker_id, intent.workspace, intent.generation, intent.job_id, intent.assignment_token),
+                    " AND j.id=%s AND j.assignment_token=%s AND (%s OR (j.started_at IS NULL"
+                    " AND j.result_received_at IS NULL AND j.result_applied_at IS NULL))",
+                    (worker_id, intent.workspace, intent.generation, intent.job_id, intent.assignment_token,
+                     isinstance(receipt, ExecutionStopped)),
                 ).fetchone() is None:
                     return False
                 if (binding is None or binding.worker_id != worker_id or binding.bound_at != intent.binding_at
@@ -170,6 +172,12 @@ class StopStore(Repository):
                 )
                 conn.execute("UPDATE jobs SET state='failed',last_error='execution stopped',updated_at=%s"
                              " WHERE id=%s AND result_received_at IS NULL", (tx.now(), intent.job_id))
+                if isinstance(receipt, MissingExecution):
+                    # No writer needs cleanup. Normal archive/release checks still fence pending Flow effects.
+                    conn.execute("UPDATE execution_stops SET state='confirmed',confirmed_at=%s WHERE request_id=%s",
+                                 (tx.now(), intent.request_id))
+                    FlowStore(tx).try_archive(intent.flow_id)
+                    return True
                 if JobStore(tx).has_pending_result(receipt.flow_id) or conn.execute(
                         "SELECT 1 FROM result_effects e JOIN jobs j ON j.id=e.job_id"
                         f" WHERE j.flow_id=%s AND {RESOURCE_JOB_SQL} AND {UNCONFIRMED_EFFECT_SQL} LIMIT 1",

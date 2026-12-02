@@ -10,6 +10,8 @@
 
 哪些模块还不能按「高层导入底层」排列，见[反向导入清单](import-direction-audit.md)。
 
+Worker 根据持久 journal 停止执行，或用 `not_received` 确认未接单。控制端接受 `not_received` 后不再为这笔分配派发 stop。详见[停止确认](../operations/cancel-drain.md#停止确认)。
+
 ### 跟踪一张任务卡，应该记住哪些编号？
 
 先记 **Flow ID**，再分清要查的是哪次开工、哪份作业或哪张 PR。Issue 编号帮助定位仓库里的输入；控制台也能直接用一段文字创建 Flow，此时没有 Issue 编号。[Flow 的输入检查](../../app/domain/models.py#L118-L149)要求 Issue 编号和直接任务正文恰好二选一。两种入口都可以产生后续交付，届时从交付记录读取 PR 编号即可。
