@@ -141,9 +141,6 @@ export function CreateFlow({
           aria-busy={pending}
         >
           <h2 id={`${id}-heading`}>新建 Flow</h2>
-          <p className="create-flow-intro">
-            选择 GitHub 代码仓库，输入任务内容即可开启，无需 Issue。
-          </p>
           <label htmlFor={`${id}-project`}>Project（代码仓库）</label>
           <Select
             id={`${id}-project`}
@@ -242,17 +239,15 @@ export function CreateFlow({
             value={body}
             disabled={pending || uncertain}
             aria-invalid={Boolean(body && !content.ok)}
-            aria-describedby={`${id}-body-hint${body && !content.ok ? ` ${id}-validation` : ""}`}
+            aria-describedby={
+              body && !content.ok ? `${id}-validation` : undefined
+            }
             placeholder="描述任务要求、背景和验收方式…"
             onValueChange={(value) => {
               setBody(value);
               setFailure(null);
             }}
           />
-          <p id={`${id}-body-hint`} className="create-flow-hint">
-            全文原样保存，最多 32 KiB
-            UTF-8。创建后由服务器生成标题；暂无标题时显示 Flow 编号。
-          </p>
           {body && !content.ok && (
             <p
               id={`${id}-validation`}

@@ -321,10 +321,6 @@ svg {
 .create-flow-dialog p {
   line-height: 1.65;
 }
-.create-flow-intro {
-  margin: 0 0 20px;
-  color: var(--muted);
-}
 .create-flow-dialog label {
   display: block;
   margin: 18px 0 8px;
