@@ -549,17 +549,10 @@ function DetailPanel({
       mounted.current = false;
     };
   }, []);
-  const requestSequence = useRef(0);
-  const acceptedDetail = useRef({ version: -1, sequence: 0 });
-  const acceptDetail = (value: FlowDetail, sequence: number) => {
-    // Backoff and recovery can change the projection within one workflow version.
-    const prior = acceptedDetail.current;
-    if (
-      value.state_version < prior.version ||
-      (value.state_version === prior.version && sequence < prior.sequence)
-    )
-      return;
-    acceptedDetail.current = { version: value.state_version, sequence };
+  const acceptedVersion = useRef(-1);
+  const acceptDetail = (value: FlowDetail) => {
+    if (value.state_version < acceptedVersion.current) return;
+    acceptedVersion.current = value.state_version;
     if (mounted.current) setFlow(value);
     onChanged(value);
   };
@@ -567,7 +560,6 @@ function DetailPanel({
     // Fence all writes synchronously, before React renders disabled buttons.
     if (writing.current || !flow || flow.history_only) return;
     writing.current = true;
-    const sequence = ++requestSequence.current;
     setPending(action);
     setWriteError("");
     setWriteNotice("");
@@ -578,7 +570,7 @@ function DetailPanel({
         : action === "resume"
           ? resumeFlow(id, flow.current_attempt_id)
           : archiveFlow(id, flow.current_attempt_id));
-      acceptDetail(value, sequence);
+      acceptDetail(value);
       if (mounted.current) {
         setWriteNotice(
           action === "retry"
@@ -832,21 +824,20 @@ function DetailPanel({
       window.removeEventListener("resize", update);
     };
   }, [id, tab, Boolean(flow)]);
-  const latestRead = useRef(0);
+  const latestRead = useRef<AbortSignal | null>(null);
   const readDetail = useEffectEvent((signal: AbortSignal, sync: boolean) => {
-    const sequence = ++requestSequence.current;
-    latestRead.current = sequence;
+    latestRead.current = signal;
     if (sync) setSyncError("");
     void getFlow(id, signal, sync).then(
       (value) => {
         if (signal.aborted || !mounted.current) return;
-        if (sequence === latestRead.current) setProjectionError("");
-        acceptDetail(value, sequence);
+        if (signal === latestRead.current) setProjectionError("");
+        acceptDetail(value);
       },
       (e) => {
         if (signal.aborted || !mounted.current) return;
         if (sync) setSyncError(e.message);
-        else if (sequence === latestRead.current) setProjectionError(e.message);
+        else if (signal === latestRead.current) setProjectionError(e.message);
       },
     );
   });
@@ -1379,7 +1370,6 @@ function DetailPanel({
               if (writing.current)
                 throw new Error("正在提交其他操作，请稍候。");
               writing.current = true;
-              const sequence = ++requestSequence.current;
               setPending("agent-task");
               try {
                 const value = await appendAgentTask(
@@ -1388,7 +1378,7 @@ function DetailPanel({
                   requestId,
                   files,
                 );
-                acceptDetail(value, sequence);
+                acceptDetail(value);
                 if (mounted.current) setAcceptedInputs((count) => count + 1);
               } finally {
                 writing.current = false;
@@ -2072,7 +2062,8 @@ export default function App() {
               if (current.settings) setSettingsRefresh((x) => x + 1);
               else {
                 if (current.id) setRefresh((x) => x + 1);
-                setBoardRevision((x) => x + 1);
+                setUpdates(new Map());
+                load();
               }
             }}
           >

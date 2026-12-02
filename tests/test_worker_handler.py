@@ -1,7 +1,4 @@
 import asyncio
-import json
-from contextlib import aclosing
-from time import time
 from unittest.mock import AsyncMock
 
 import pytest
@@ -44,7 +41,6 @@ from app.contracts.protocol import (
     terminal_id,
 )
 from app.contracts.result_models import ResultPending
-from app.controler.console.events import FlowEventStream
 from app.controler.workers.callbacks import ServerCallbacks
 from app.controler.workers.conversation import ConversationBroker
 from app.controler.workers.transport import serve_worker
@@ -185,39 +181,30 @@ class WaitingSocket(ScriptedSocket):
         raise AssertionError("unreachable")
 
 
-async def test_claim_and_start_publish_readable_overview(store, queued_initial, server_runtime):
+async def test_claim_and_start_advance_the_overview_version(store, queued_initial, server_runtime):
     # A claim already says "running", but the explanation changes again on Started.
     flow, job = queued_initial
     runtime = server_runtime()
-    events = FlowEventStream()
-    runtime.coordinator.plugins.register(events)
     callbacks = server_callbacks(runtime, "worker-1", "epoch")
     callbacks.session.send = AsyncMock(return_value=True)
     callbacks.bind(Dispatcher[WorkerMessageUnion]())
     callbacks.on_published()
     await callbacks.on_opened()
     console = ConsoleStore(store.database)
-    async with asyncio.timeout(5), aclosing(events.frames(int(time()) + 60)) as frames:
-        assert "event: ready" in await anext(frames)
-
-        async def changed_detail():
-            frame = (await anext(frames)).splitlines()
-            assert frame[1] == "event: flow.detail.v1"
-            assert json.loads(frame[2].removeprefix("data: ")) == {"flow_id": flow.id, "payload": {}}
-            return console.detail(flow.id)
-
-        await callbacks.poll()
-        claimed = await changed_detail()
-        assert claimed.action == "initial:running" and "等待 Worker 确认开始" in claimed.reason
-        _, token, preparing = callbacks.preparing[job.id]
-        await preparing
-        await callbacks.poll()
-        started = Started(**call_header(), method="server.execution_started",
-                          arguments=ExecutionIdentity(job_id=job.id, assignment_token=token))
-        await callbacks.on_started(started, worker_message(started, epoch="epoch"))
-        executing = await changed_detail()
-        assert executing.state_version > claimed.state_version
-        assert "正在执行" in executing.reason and executing.next_condition == "等待 Worker 返回执行结果"
+    queued = console.detail(flow.id)
+    await callbacks.poll()
+    claimed = console.detail(flow.id)
+    assert claimed.state_version > queued.state_version
+    assert claimed.action == "initial:running" and "等待 Worker 确认开始" in claimed.reason
+    _, token, preparing = callbacks.preparing[job.id]
+    await preparing
+    await callbacks.poll()
+    started = Started(**call_header(), method="server.execution_started",
+                      arguments=ExecutionIdentity(job_id=job.id, assignment_token=token))
+    await callbacks.on_started(started, worker_message(started, epoch="epoch"))
+    executing = console.detail(flow.id)
+    assert executing.state_version > claimed.state_version
+    assert "正在执行" in executing.reason and executing.next_condition == "等待 Worker 返回执行结果"
 
 
 async def test_gateway_authorizes_dispatch_after_preparation(store, queued_initial, monkeypatch, server_runtime):

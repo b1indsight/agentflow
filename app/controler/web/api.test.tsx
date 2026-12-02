@@ -61,7 +61,6 @@ test("Flow events revalidate only the open detail and ready restores snapshots",
   open = null;
   events.dispatchEvent(new Event("ready"));
   assert.deepEqual(reads, [
-    "/api/flows/42?sync=false",
     "/api/flows/7?sync=false",
     "/api/flows/7?sync=false",
   ]);

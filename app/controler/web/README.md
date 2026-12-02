@@ -100,7 +100,9 @@ data: {"flow_id":43,"payload":{"job_id":71,"kind":"initial","state":"failed","st
 
 展示事件不写数据库。`serve` 按收到通知的顺序生成 `id`：毫秒时间戳、递增序号、本次进程的 `server_id`。`EventSource` 重连时自动带上 `Last-Event-ID`；内存最多补发该游标之后的 256 条事件。没有有效游标、落后超过窗口或 `serve` 重启时，服务端发送带新游标的 `ready`，前端重新读取最新 50 条，并校准当前打开的 Flow 详情。
 
-任务领取、Worker 确认开始、收到执行结果和执行恢复等操作会改变概览的说明。仅有 Flow ID 时，服务端发送 `flow.detail.v1`（`payload` 为空对象）。详情页收到当前 Flow 的上述三种业务事件之一时，重新读取本地详情投影（`GET /api/flows/<id>?sync=false`），包括 Job 结束但 `status` 为空的情况。打开详情和手动刷新仍会请求来源同步。其他 Flow 的事件只按原规则处理列表。自动刷新保留当前页签、阅读位置和输入草稿；详情请求失败时，已有内容旁会提示错误。
+PostgreSQL 的 `console_facts` 视图汇总当前动作、退避和恢复等诊断事实。`console_refresh` 在这些事实变化时更新 `console_flows`。详情版本 `state_version` 递增（含标题更新）会触发同一 schema 的 `NOTIFY`。PostgreSQL 在提交后投递，回滚丢弃，同一事务对同一 Flow 的通知合并。每个 `serve` 进程用独立连接 `LISTEN`，收到 Flow ID 就广播 `flow.detail.v1`（`payload` 为空对象）。监听连接恢复后，`ready` 让浏览器重新校准列表和打开的详情。
+
+详情页收到当前 Flow 的 `flow.detail.v1` 或 `ready` 时，读取本地投影（`GET /api/flows/<id>?sync=false`）。打开详情和手动刷新仍请求来源同步。手动刷新复用 SSE 连接，来源同步失败的提示保留到下次手动刷新。自动读取保留当前页签、阅读位置和草稿。
 
 浏览器只移动已加载（或正在加载）的卡片，并按当前筛选调整可确定的计数；不为单条事件请求列表。未加载的卡片、无法从本地判断的总数，以及独立 CLI 或其他进程的变更，在下次正常读取时校准。手动刷新可读取完整现状。
 

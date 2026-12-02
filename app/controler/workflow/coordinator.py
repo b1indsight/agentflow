@@ -136,10 +136,6 @@ class JobCoordinator:
             emit_hook(self.plugins, "on_flow_state", flow=locked.flow)
         emit_hook(self.plugins, "on_review", flow=flow)
 
-    def notify_flow_detail(self, flow_id: int) -> None:
-        """Invalidate detail after a committed assignment or result change."""
-        emit_hook(self.plugins, "on_flow_detail", flow_id=flow_id)
-
     async def prepare_for_assignment(
         self,
         job: Job,
@@ -200,11 +196,8 @@ class JobCoordinator:
             else:
                 if isinstance(prepared, JobState):
                     assert prepared in (JobState.QUEUED, JobState.DONE, JobState.FAILED)
-                else:
-                    if not self.assignments.clear_preparation(job.id, worker, token, epoch):
-                        raise PreparationStale("preparation changed before dispatch")
-                    if job.prepare_next_at is not None:
-                        self.notify_flow_detail(job.required_flow_id)
+                if not isinstance(prepared, JobState) and not self.assignments.clear_preparation(job.id, worker, token, epoch):
+                    raise PreparationStale("preparation changed before dispatch")
                 return prepared
         state = self.assignments.defer_preparation(
             job.id, worker, token, epoch, error, max_failures=self.settings.prepare_max_failures,
@@ -213,8 +206,6 @@ class JobCoordinator:
         if state is None:
             raise PreparationStale("preparation changed before retry")
         assert state in (JobState.QUEUED, JobState.DONE, JobState.FAILED)
-        if state in (JobState.QUEUED, JobState.FAILED):
-            self.notify_flow_detail(job.required_flow_id)
         if state is JobState.FAILED and worker is not None:
             await self.results.apply(job.id)
         return state
@@ -317,14 +308,11 @@ class JobCoordinator:
             current = tx.lock_job(job.id)
             if current is None or current.state is not JobState.RUNNING:
                 return
-            new_result = current.result_received_at is None
-            if new_result:
+            if current.result_received_at is None:
                 message = Failed(
                     job_id=job.id,
                     assignment_token=current.assignment_token or "control",
                     error=reason,
                 )
                 jobs_tx.record_control_result(job.id, message, reason)
-        if new_result:
-            self.notify_flow_detail(job.required_flow_id)
         await self.results.apply(job.id)

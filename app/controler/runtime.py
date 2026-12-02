@@ -33,6 +33,7 @@ from app.domain.inference_models import InferenceError
 from app.github import GitHubApp
 from app.inference.local import start_local_bub
 from app.persistence.assignments import AssignmentStore
+from app.persistence.console_listener import ConsoleListener
 from app.persistence.database import Database
 from app.persistence.readiness import database_ready
 from app.persistence.results import ResultStore
@@ -178,11 +179,13 @@ class ServerRuntime:
 
     def startup(self) -> None:
         self.database.init_db()
-        self.flow_events = FlowEventStream()
+        listener = ConsoleListener(self.database.database_url)
+        self.flow_events = FlowEventStream(listener.first_listen)
         self.service.plugins.register(self.flow_events)
         self.result_store.recover_claims()
         self.workers.recover_abandoned_assignments()
         self._tasks = [
+            asyncio.create_task(listener.run(self.flow_events.notify_detail, self.flow_events.notify_resync)),
             asyncio.create_task(self.webhooks.run()),
             asyncio.create_task(self.console.run()),
             asyncio.create_task(self.project_sync.run()),
@@ -245,11 +248,7 @@ class ServerRuntime:
 
     def _settle_reviews(self) -> None:
         self.service.dispatch_pending_inputs()
-        batches = self.reviews.claim_due()
-        for batch in batches:
-            if batch.job_id is not None:
-                self.coordinator.notify_flow_detail(batch.flow_id)
-        if batches:
+        if self.reviews.claim_due():
             self.gateway.wake_all()
 
         if self._triage_task is None or self._triage_task.done():

@@ -1588,10 +1588,10 @@ test("open Flow overview follows its SSE events and resynchronizes on ready", as
   await page.goto("/#flow/42/overview", { waitUntil: "domcontentloaded" });
   const card = page.locator(".execution-summary");
   const draft = page.locator(".flow-input textarea");
-  // Ready must leave the opening source sync alive, even when both reads have the same version.
+  // Ready must leave the opening source sync alive while the projection advances.
   const delayed = await opening;
   const original = selected;
-  selected = { ...selected, reason: "等待领取确认" };
+  selected = { ...selected, state_version: 3, reason: "等待领取确认" };
   await send("ready", {});
   await expect(card).toContainText(selected.reason);
   expect(detailReads).toEqual([null, "false"]);
@@ -1627,6 +1627,7 @@ test("open Flow overview follows its SSE events and resynchronizes on ready", as
 
   selected = {
     ...selected,
+    state_version: 4,
     reason: "初始编码正在执行",
     next_condition: "等待 Worker 返回执行结果",
   };
@@ -1634,11 +1635,8 @@ test("open Flow overview follows its SSE events and resynchronizes on ready", as
   await expect(card).toContainText(selected.reason);
   await expect(card).toContainText(selected.next_condition);
 
-  selected = { ...blockedFlow, state_version: 3 };
-  await send("flow.job.finished.v2", {
-    flow_id: flow.id,
-    payload: { status: null },
-  });
+  selected = { ...blockedFlow, state_version: 5 };
+  await send("flow.detail.v1", { flow_id: flow.id, payload: {} });
   await expect(card.getByRole("heading")).toHaveText(selected.action);
   await expect(card).toContainText(selected.reason);
   await expect(card).toContainText(selected.next_condition);
@@ -1650,24 +1648,14 @@ test("open Flow overview follows its SSE events and resynchronizes on ready", as
     (route) => route.fulfill({ status: 503 }),
     { times: 1 },
   );
-  await send("flow.status.v1", {
-    flow_id: flow.id,
-    payload: {
-      status: {
-        lifecycle: selected.lifecycle,
-        updated_at: selected.updated_at,
-        current_attempt_id: selected.current_attempt_id,
-        archive_reason: selected.archive_reason,
-      },
-    },
-  });
+  await send("flow.detail.v1", { flow_id: flow.id, payload: {} });
   await expect(page.getByRole("alert")).toContainText("刷新 Flow 失败");
   await expect(card.getByRole("button", { name: "重试" })).toBeVisible();
   selected = { ...archivedFlow, state_version: 2 };
   await send("flow.detail.v1", { flow_id: flow.id, payload: {} });
   await expect(page.getByRole("alert")).toHaveCount(0);
   await expect(card.getByRole("heading")).toHaveText(blockedFlow.action);
-  selected = { ...archivedFlow, state_version: 4 };
+  selected = { ...archivedFlow, state_version: 6 };
   await send("ready", {});
   await expect(card.getByRole("heading")).toHaveText("已归档 · 成功");
   await expect(card.getByRole("button", { name: "重新开工" })).toBeVisible();
@@ -1677,7 +1665,7 @@ test("open Flow overview follows its SSE events and resynchronizes on ready", as
 });
 
 for (const command of ["retry", "agent-tasks"]) {
-  test(`a delayed ${command} response preserves the same-version SSE detail`, async ({
+  test(`a delayed ${command} response preserves the newer SSE detail`, async ({
     page,
   }) => {
     // Recovery can clear backoff while the owner is still waiting for a command receipt.
@@ -1697,6 +1685,7 @@ for (const command of ["retry", "agent-tasks"]) {
     await page.route(`**/api/flows/42/${command}`, async (route) => {
       selected = {
         ...blockedFlow,
+        state_version: blockedFlow.state_version + 1,
         reason: "校验退避已结束",
         next_condition: "等待写入确认",
       };
@@ -1731,19 +1720,23 @@ test("a manual source sync failure survives a successful ready refresh", async (
 }) => {
   let selected = blockedFlow;
   await mockFlows(page, () => [selected]);
-  await page.goto("/#flow/42/overview");
+  // Simulate loss of the replay cursor on the existing connection during a toolbar refresh.
+  let emitReady!: () => void;
+  const ready = new Promise<void>((resolve) => (emitReady = resolve));
+  let connections = 0;
+  await page.route("**/api/flow-events", async (route) => {
+    connections++;
+    await ready;
+    await route.fulfill({
+      contentType: "text/event-stream",
+      body: "retry: 60000\nevent: ready\ndata: {}\n\n",
+    });
+  });
+  await page.goto("/#flow/42/overview", { waitUntil: "domcontentloaded" });
   const card = page.locator(".execution-summary");
   await expect(card).toContainText(selected.reason);
-  // The toolbar reconnects SSE. Ready can recover the projection even when source sync fails.
-  await page.route(
-    "**/api/flow-events",
-    (route) =>
-      route.fulfill({
-        contentType: "text/event-stream",
-        body: "retry: 60000\nevent: ready\ndata: {}\n\n",
-      }),
-    { times: 1 },
-  );
+  await expect.poll(() => connections).toBeGreaterThan(0);
+  const originalConnections = connections;
   let holdProjection!: (route: Route) => void;
   const projection = new Promise<Route>(
     (resolve) => (holdProjection = resolve),
@@ -1752,6 +1745,7 @@ test("a manual source sync failure survives a successful ready refresh", async (
   await page.route(
     "**/api/flows/42",
     async (route) => {
+      emitReady();
       await projection;
       await route.fulfill({ status: 503 });
     },
@@ -1761,14 +1755,15 @@ test("a manual source sync failure survives a successful ready refresh", async (
   await refresh.click();
   const alert = page.getByRole("alert");
   await expect(alert).toContainText("503");
-  selected = { ...selected, reason: "已重新读取本地状态" };
+  selected = { ...selected, state_version: 3, reason: "已重新读取本地状态" };
   await (await projection).fulfill({ json: selected });
   await expect(card).toContainText(selected.reason);
   await expect(alert).toContainText("503");
-  selected = { ...selected, reason: "来源同步请求已受理" };
+  selected = { ...selected, state_version: 4, reason: "来源同步请求已受理" };
   await refresh.click();
   await expect(card).toContainText(selected.reason);
   await expect(alert).toHaveCount(0);
+  expect(connections).toBe(originalConnections);
 });
 
 for (const query of ["", "is:active"]) {

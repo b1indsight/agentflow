@@ -14,7 +14,6 @@ from app.github import GitHubApp, GitHubError, GitHubErrorKind, Installation, Is
 from app.github import repositories as repo_api
 from app.persistence.console import ConsoleStore
 from app.persistence.store import Store
-from app.plugins.hookspecs import hookimpl
 from tests.github import NATIVE_FETCH_REF, NATIVE_PULL_REQUEST_REFETCH
 from tests.test_coordinator import coordinator
 from tests.test_github_client import settings
@@ -71,35 +70,35 @@ async def test_verification_recovery_publishes_before_github_write_backoff(store
     flow, job, task, github, subject = pending_revision
     github.sha = "revision"
     accept(store, job, verified_result(task, commit_sha="revision", remote_sha="revision"))
-    notices = []
-
-    class Observer:
-        @hookimpl
-        def on_flow_detail(self, flow_id):
-            notices.append((flow_id, ConsoleStore(store.database).detail(flow_id).reason))
-
-    subject.plugins.register(Observer())
+    console = ConsoleStore(store.database)
+    pending = console.detail(flow.id)
     with monkeypatch.context() as patch:
         error = GitHubError(GitHubErrorKind.TRANSIENT, "verify")
         patch.setattr(PullRequest, "refetch", AsyncMock(side_effect=error))
         with pytest.raises(ResultPending, match="verify"):
             await subject.results.apply(job.id)
+    backoff = console.detail(flow.id)
+    assert backoff.state_version > pending.state_version and "结果校验暂时失败" in backoff.reason
+    # A new deadline while already backing off doesn't change the projection.
+    store.results.defer_verification(store.jobs.get_job(job.id), error)
+    assert console.detail(flow.id).state_version == backoff.state_version
     deadline = store.jobs.get_job(job.id).verify_next_at
     assert deadline is not None
     monkeypatch.setattr(store.database, "_clock", lambda: deadline)
 
     async def limited_comment(issue, body):
-        assert len(notices) == 2 and "尚未完成校验与应用" in notices[1][1]
+        resumed = console.detail(flow.id)
+        assert resumed.state_version > backoff.state_version and "尚未完成校验与应用" in resumed.reason
         raise GitHubError(GitHubErrorKind.RATE_LIMITED, "comment", request_rejected=True)
 
     monkeypatch.setattr(Issue, "comment", limited_comment)
     with pytest.raises(ResultPending, match="comment"):
         await subject.results.apply(job.id)
+    resumed_version = console.detail(flow.id).state_version
     # Replaying the frozen plan while the write is deferred must not publish another transition.
     with pytest.raises(ResultPending):
         await subject.results.apply(job.id)
-    assert [flow_id for flow_id, _ in notices] == [flow.id, flow.id]
-    assert "结果校验暂时失败" in notices[0][1]
+    assert console.detail(flow.id).state_version == resumed_version
 
 
 async def test_permanent_verification_failure_is_applied_without_backoff(store, pending_revision, monkeypatch):

@@ -20,7 +20,8 @@ READY = "event: ready\ndata: {}\n\n"
 class FlowEventStream:
     """Broadcast committed workflow notifications to authenticated tabs in this serve process."""
 
-    def __init__(self) -> None:
+    def __init__(self, first_listen: asyncio.Event | None = None) -> None:
+        self._first_listen = first_listen
         self._loop = asyncio.get_running_loop()
         self._server = uuid4()
         self._ms = self._seq = 0
@@ -40,9 +41,11 @@ class FlowEventStream:
     def on_flow_state(self, flow: Flow) -> None:
         self._publish("flow.status.v1", flow.id, status=self._status(flow))
 
-    @hookimpl
-    def on_flow_detail(self, flow_id: int) -> None:
+    def notify_detail(self, flow_id: int) -> None:
         self._publish("flow.detail.v1", flow_id)
+
+    def notify_resync(self) -> None:
+        self._append(READY)
 
     @hookimpl
     def on_job_finished(self, job: Job, state: JobState, flow: Flow | None) -> None:
@@ -63,6 +66,13 @@ class FlowEventStream:
 
     async def frames(self, expires_at: int, last_id: str | None = None) -> AsyncGenerator[str]:
         """Resume after the tab's cursor, or send ready so it reloads its snapshot."""
+        if self._first_listen is not None:
+            # A snapshot taken before LISTEN could miss a commit during startup.
+            try:
+                async with asyncio.timeout(expires_at - time()):
+                    await self._first_listen.wait()
+            except TimeoutError:
+                return
         heartbeat = self._loop.time() + KEEP_ALIVE_SECONDS
         while (remaining := expires_at - time()) > 0:
             head = self._recent[-1][0]

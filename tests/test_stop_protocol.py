@@ -2,9 +2,10 @@ import asyncio
 import os
 import sys
 from types import SimpleNamespace
-from unittest.mock import Mock
 
+import psycopg
 import pytest
+from psycopg import sql
 
 from app.communication.session import Session
 from app.contracts.protocol import (
@@ -41,7 +42,6 @@ from app.contracts.protocol import (
 )
 from app.contracts.receipts import stop_receipt_digest
 from app.contracts.result_models import ResultPending
-from app.controler.console.events import FlowEventStream
 from app.controler.workers.transport import serve_worker
 from app.controler.workflow.service import ControlService
 from app.domain.models import FlowState, JobKind, JobState, VcsKind
@@ -424,7 +424,7 @@ async def test_gateway_and_worker_cancel_over_duplex_protocol(
         await asyncio.gather(*(execution.shutdown() for execution in client.executions.values()))
 
 
-async def test_repeated_stopped_receipt_publishes_one_detail_update(store, prepared_initial, server_runtime, monkeypatch):
+async def test_repeated_stopped_receipt_publishes_one_detail_update(store, prepared_initial, server_runtime):
     # The worker may replay ExecutionStopped before the StopAccepted exchange finishes.
     flow, _, github, _, _ = prepared_initial
     runtime = server_runtime(github=github)
@@ -432,18 +432,19 @@ async def test_repeated_stopped_receipt_publishes_one_detail_update(store, prepa
     stop, = store.stops.pending_for_worker("worker-a")
     callbacks = server_callbacks(runtime, "worker-a", "epoch")
     callbacks.stopping[stop.job_id] = stop
-    events = FlowEventStream()
-    publish = Mock()
-    monkeypatch.setattr(events, "_publish", publish)
-    runtime.coordinator.plugins.register(events)
     receipt = ExecutionStopped(**stop.fence().model_dump(), execution_nonce="actual-executor")
     result = StopResult(
         **result_header(stop_call_id(stop.fence()), stop_receipt_id(receipt)), method="worker.stop", result=receipt,
     )
     message = worker_message(result, epoch="epoch")
-    await callbacks.on_stopped(result, message)
-    await callbacks.on_stopped(result, message)
-    publish.assert_called_once_with("flow.detail.v1", flow.id)
+    with psycopg.connect(store.database_url, autocommit=True) as listener:
+        channel, = listener.execute("SELECT 'console_flow_' || md5(current_schema())").fetchone()
+        listener.execute(sql.SQL("LISTEN {}").format(sql.Identifier(channel)))
+        await callbacks.on_stopped(result, message)
+        await callbacks.on_stopped(result, message)
+        # A round trip on this session receives all notifications from the two committed receipts.
+        listener.execute("SELECT 1")
+        assert [n.payload for n in listener.notifies(timeout=0)] == [str(flow.id)]
     assert callbacks.stopped[stop.job_id] == result
 
 

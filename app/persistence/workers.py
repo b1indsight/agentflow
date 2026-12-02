@@ -145,14 +145,13 @@ class WorkerStore(Repository):
         worker_id: str,
         reason: str | None = None,
         connection_epoch: str = "",
-    ) -> set[int]:
-        """Fence this session and return the Flows newly waiting for execution recovery."""
+    ) -> None:
         now = self._db.now()
         with self._db.transaction() as tx, tx.connection() as connection:
             tx.lock_workers()
             if connection.execute("SELECT 1 FROM workers WHERE repository IS NULL AND worker_id=%s AND connection_epoch=%s",
                                   (worker_id, connection_epoch)).fetchone() is None:
-                return set()
+                return
             InferenceStore(tx).recover_inference(worker_id)
             connection.execute(
                 "UPDATE flow_executions SET recovery_deadline=COALESCE(recovery_deadline,%s)"
@@ -161,12 +160,12 @@ class WorkerStore(Repository):
                 " AND connection_epoch=%s)",
                 (now + self._db.recovery_grace, worker_id, worker_id, connection_epoch),
             )
-            recovering = connection.execute(
-                "UPDATE jobs SET recovery_deadline=%s, updated_at=%s"
+            connection.execute(
+                "UPDATE jobs SET recovery_deadline=COALESCE(recovery_deadline,%s), updated_at=%s"
                 " WHERE state=%s AND " + MAY_HAVE_EXECUTED_SQL + " AND assigned_worker_id=%s"
-                " AND kind<>'inference' AND recovery_deadline IS NULL"
+                " AND kind<>'inference'"
                 " AND EXISTS (SELECT 1 FROM workers WHERE repository IS NULL AND worker_id=%s"
-                " AND connection_epoch=%s) RETURNING flow_id",
+                " AND connection_epoch=%s)",
                 (
                     now + self._db.recovery_grace,
                     now,
@@ -175,7 +174,7 @@ class WorkerStore(Repository):
                     worker_id,
                     connection_epoch,
                 ),
-            ).fetchall()
+            )
             connection.execute(
                 "UPDATE workers SET status=CASE WHEN EXISTS (SELECT 1 FROM jobs"
                 " WHERE jobs.id=workers.current_job_id AND jobs.state=%s"
@@ -195,8 +194,6 @@ class WorkerStore(Repository):
                     connection_epoch,
                 ),
             )
-
-        return {row["flow_id"] for row in recovering}
 
     def recover_abandoned_assignments(self) -> None:
         """Fence startup: preserve coding recovery and retry unknown inference attempts."""

@@ -217,8 +217,7 @@ class ResultApplication:
             )
         except GitHubError as error:
             if error.retryable:
-                if self.result_store.defer_verification(job, error):
-                    emit_hook(self.plugins, "on_flow_detail", flow_id=job.required_flow_id)
+                self.result_store.defer_verification(job, error)
                 raise ResultPending(str(error)) from error
             revision_error = str(error)
         with self.flows.locked(job.required_flow_id) as context:
@@ -233,14 +232,11 @@ class ResultApplication:
             if current.result_payload is None or current.result_digest is None:
                 raise ValueError("result application requires a persisted terminal message")
             plan = result_store_tx.get_plan(job_id)
-            cleared_backoff = plan is None and current.verify_next_at is not None
             if plan is None:
                 plan = self._prepare(tx, flow, current, revision_error)
                 result_store_tx.prepare(plan)
             if plan.digest != current.result_digest:
                 raise ValueError("result plan digest conflicts with inbox")
-        if cleared_backoff:
-            emit_hook(self.plugins, "on_flow_detail", flow_id=plan.flow_id)
         failure = await self.effects.run(plan)
         if failure and plan.archive_notice is not None:
             # A permission failure is retryable notification work, never a reversal

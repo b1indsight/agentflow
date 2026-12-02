@@ -269,12 +269,6 @@ class ServerCallbacks:
         elif not self._matches_current(job_id, token):
             raise ProtocolViolation("message does not match the active assignment")
 
-    def _requeue(self, job: Job, token: str) -> bool:
-        if not self.assignments.requeue_assignment(job.id, self.worker_id, token, self.epoch):
-            return False
-        self.coordinator.notify_flow_detail(job.required_flow_id)
-        return True
-
     async def _begin_stop(self, intent: StopIntent) -> None:
         if intent.job_id in self.stopping:
             return
@@ -284,7 +278,7 @@ class ServerCallbacks:
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
                 self.preparing.pop(job_id)
-                self._requeue(job, token)
+                self.assignments.requeue_assignment(job.id, self.worker_id, token, self.epoch)
                 self.notify_jobs()
         fence = intent.fence()
         stop = StopExecution(**call_header(stop_call_id(fence)), method="worker.stop", arguments=fence)
@@ -338,7 +332,6 @@ class ServerCallbacks:
                 claimed = self.assignments.assign_job(self.worker_id, token, self.epoch)
                 if claimed is None:
                     break
-                self.coordinator.notify_flow_detail(claimed.required_flow_id)
                 task = asyncio.create_task(self._prepare_assignment(claimed, token))
                 self.preparing[claimed.id] = claimed, token, task
                 task.add_done_callback(self._preparation_ready)
@@ -555,7 +548,6 @@ class ServerCallbacks:
             job.id, task.attempt_id, self.worker_id, token, self.epoch
         ):
             raise ProtocolViolation("assignment is no longer active")
-        self.coordinator.notify_flow_detail(job.required_flow_id)
         self.coordinator.mark_started(job, task, self.worker_id)
         self.starting.discard(job_id)
 
@@ -584,8 +576,6 @@ class ServerCallbacks:
         )
         if receipt in {"conflict", "rejected"}:
             raise ProtocolViolation("result conflicts with persisted assignment facts")
-        if receipt == "pending" and job.result_received_at is None:
-            self.coordinator.notify_flow_detail(job.required_flow_id)
         await self.results.apply(job.id)
 
     async def on_inference_result(
@@ -646,13 +636,9 @@ class ServerCallbacks:
             != (fence.request_id, fence.flow_id, fence.job_id, fence.assignment_token)
             or (isinstance(receipt, MissingExecution) and stop.workspace not in self._seen_workspaces
                 and not self._matches_current(receipt.job_id, receipt.assignment_token))
+            or not self.stops.confirm(self.worker_id, receipt, self.epoch)
         ):
-            raise ProtocolViolation("stop blocked: receipt does not match the pending stop")
-        confirmation = self.stops.confirm_receipt(self.worker_id, receipt, self.epoch)
-        if confirmation is None:
             raise ProtocolViolation("stop blocked: receipt or external effects not converged")
-        if confirmation == "confirmed":
-            self.coordinator.notify_flow_detail(stop.flow_id)
         if isinstance(receipt, MissingExecution):
             # No writer journal exists to acknowledge in a second exchange.
             self.routes.forget_reply(item.reply_to)
@@ -724,7 +710,6 @@ class ServerCallbacks:
                         raise ProtocolViolation(
                             "assignment rejection fence expired; recovery required"
                         )
-                    self.coordinator.notify_flow_detail(job.required_flow_id)
                     await self.results.apply(job.id)
                     current = self.jobs.get_job(job.id)
                     if (
@@ -819,11 +804,9 @@ class ServerCallbacks:
         raise error
 
     def on_closed(self) -> None:
-        changed = self.workers.worker_disconnected(
+        self.workers.worker_disconnected(
             self.worker_id, self.disconnect_reason, connection_epoch=self.epoch
         )
-        for flow_id in changed:
-            self.coordinator.notify_flow_detail(flow_id)
 
     async def _send(self, item: ServerPayload) -> bool:
         identity = item.reply_to if isinstance(item, ToolResult) else item.message_id
@@ -856,12 +839,9 @@ class ServerCallbacks:
         """Resume on the serial driver; preparing never authorizes worker execution."""
         if isinstance(prepared, JobState):
             if prepared is JobState.QUEUED:
-                self._requeue(job, token)
+                self.assignments.requeue_assignment(job.id, self.worker_id, token, self.epoch)
             elif self.assignments.finish_assignment(job.id, self.worker_id, token, prepared, self.epoch):
                 emit_hook(self.coordinator.plugins, "on_job_finished", job=job, state=prepared, flow=None)
-            elif prepared is JobState.DONE:
-                # Preparation can retire a stale revision in its own transaction.
-                self.coordinator.notify_flow_detail(job.required_flow_id)
             self.notify_jobs()
             return
         if not self.stops.authorize_dispatch(job.id, self.worker_id, token, self.epoch):
@@ -1010,7 +990,9 @@ class ServerCallbacks:
             self.current[job.id] = job, recovery.assignment_token, None
             return RecoveryDecision(job_id=job.id, assignment_token=recovery.assignment_token, action="replay")
         if recovery.state == "received":
-            requeued = self._requeue(job, recovery.assignment_token)
+            requeued = self.assignments.requeue_assignment(
+                job.id, self.worker_id, recovery.assignment_token, self.epoch
+            )
             reason = "unstarted assignment abandoned"
             retired_unstarted = (job.state in {JobState.DONE, JobState.FAILED}
                                  and job.started_at is None and job.dispatch_authorized_at is None)
@@ -1032,7 +1014,6 @@ class ServerCallbacks:
         ):
             await reject("recovery deadline expired")
             return None
-        self.coordinator.notify_flow_detail(job.required_flow_id)
         self.current[job.id] = job, recovery.assignment_token, None
         self.routes.expect_reply(
             ToolCall(**call_header(execution_call_id(job.id, recovery.assignment_token)), method="worker.execute"),
@@ -1047,7 +1028,9 @@ class ServerCallbacks:
         job = self.jobs.get_job(job_id)
         if job is None or job.assignment_token is None:
             return
-        if job.started_at is None and self._requeue(job, job.assignment_token):
+        if job.started_at is None and self.assignments.requeue_assignment(
+            job.id, self.worker_id, job.assignment_token, self.epoch
+        ):
             self.notify_jobs()
             return
         logger.warning("retaining workspace for job {}: original journal is missing", job.id)

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Literal
 from uuid import uuid4
 
 from psycopg.rows import class_row
@@ -118,17 +117,11 @@ class StopStore(Repository):
             ).fetchone()
 
     def confirm(self, worker_id: str, receipt: ExecutionStopped | MissingExecution, connection_epoch: str) -> bool:
-        """Accept both first confirmations and replays of the same durable evidence."""
-        return self.confirm_receipt(worker_id, receipt, connection_epoch) is not None
-
-    def confirm_receipt(
-        self, worker_id: str, receipt: ExecutionStopped | MissingExecution, connection_epoch: str,
-    ) -> Literal["confirmed", "replayed"] | None:
-        """Record writer exit and distinguish a committed confirmation from an idempotent replay."""
+        """Record writer exit immediately; confirm business completion only after effects settle."""
         with self._db.transaction() as tx:
             flow = tx.lock_workflow(receipt.flow_id)
             if flow is None:
-                return None
+                return False
             with tx.connection() as conn:
                 intent = conn.cursor(row_factory=class_row(StopIntent)).execute(
                     "SELECT * FROM execution_stops WHERE request_id=%s FOR UPDATE", (receipt.request_id,),
@@ -146,15 +139,15 @@ class StopStore(Repository):
                     or intent.flow_id != receipt.flow_id
                     or intent.assignment_token != receipt.assignment_token
                 ):
-                    return None
+                    return False
                 if intent.receipt_digest is not None and not matches_stop_receipt(
                     receipt, intent.receipt_digest
                 ):
-                    return None
+                    return False
                 if intent.state == 'confirmed':
                     # Re-ACK immutable evidence without touching a newer allocation.
                     # The current generation is required only for a first confirmation.
-                    return "replayed" if intent.receipt_digest is not None else None
+                    return intent.receipt_digest is not None
                 if conn.execute(
                     "SELECT 1 FROM workers w JOIN jobs j ON j.assigned_worker_id=w.worker_id"
                     " AND j.workspace=w.workspace AND j.generation=w.generation"
@@ -164,10 +157,10 @@ class StopStore(Repository):
                     (worker_id, intent.workspace, intent.generation, intent.job_id, intent.assignment_token,
                      isinstance(receipt, ExecutionStopped)),
                 ).fetchone() is None:
-                    return None
+                    return False
                 if (binding is None or binding.worker_id != worker_id or binding.bound_at != intent.binding_at
                         or binding.workspace != intent.workspace or binding.generation != intent.generation):
-                    return None
+                    return False
                 # A valid historical hash remains the durable identity of this receipt.
                 digest = intent.receipt_digest or stop_receipt_digest(receipt)
                 conn.execute("UPDATE execution_stops SET state='stopped',receipt_digest=%s WHERE request_id=%s",
@@ -184,13 +177,13 @@ class StopStore(Repository):
                     conn.execute("UPDATE execution_stops SET state='confirmed',confirmed_at=%s WHERE request_id=%s",
                                  (tx.now(), intent.request_id))
                     FlowStore(tx).try_archive(intent.flow_id)
-                    return "confirmed"
+                    return True
                 if JobStore(tx).has_pending_result(receipt.flow_id) or conn.execute(
                         "SELECT 1 FROM result_effects e JOIN jobs j ON j.id=e.job_id"
                         f" WHERE j.flow_id=%s AND {RESOURCE_JOB_SQL} AND {UNCONFIRMED_EFFECT_SQL} LIMIT 1",
                         (receipt.flow_id,),
                 ).fetchone() is not None:
-                    return None
+                    return False
                 delivery = DeliveryStore(tx).get_delivery(intent.flow_id)
                 if (
                     delivery is not None
@@ -198,11 +191,11 @@ class StopStore(Repository):
                     and flow.state
                     not in {FlowState.FINALIZING, FlowState.BLOCKED, FlowState.ARCHIVED}
                 ):
-                    return None
+                    return False
                 # Required dispatched effects must converge through the existing result engine.
                 conn.execute("UPDATE execution_stops SET state='confirmed',confirmed_at=%s WHERE request_id=%s",
                              (tx.now(), intent.request_id))
                 # Merged finalization retains this generation for its archive command.
                 # Only actual Flow release advances the controller's generation.
                 FlowStore(tx).try_archive(intent.flow_id)
-                return "confirmed"
+                return True

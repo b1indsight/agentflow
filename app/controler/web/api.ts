@@ -303,12 +303,14 @@ export function subscribeFlowEvents({
       flow_id: number;
       payload: { status?: FlowStatus | null };
     } = JSON.parse(event.data);
-    if (flow_id === openFlowId()) refreshDetail();
     if (payload.status) applyStatus(flow_id, payload.status);
   };
   events.addEventListener("flow.status.v1", changed);
   events.addEventListener("flow.job.finished.v2", changed);
-  events.addEventListener("flow.detail.v1", changed);
+  events.addEventListener("flow.detail.v1", (event: MessageEvent<string>) => {
+    const { flow_id }: { flow_id: number } = JSON.parse(event.data);
+    if (flow_id === openFlowId()) refreshDetail();
+  });
   return events;
 }
 

@@ -34,13 +34,100 @@ SELECT f.id, f.repo, f.issue_number, f.state AS lifecycle, f.created_at,
  OR j.verify_last_error IS NOT NULL THEN 'execution_error' ELSE NULL END AS error_code,
  a.id AS attempt_id,a.codex_session_id,a.session_generation,a.last_revision_summary,
  f.current_attempt_id,a.created_at AS attempt_started_at,f.archive_reason,
- f.archive_summary,f.archived_at,f.title AS task_title,f.history_only
+ f.archive_summary,f.archived_at,f.title AS task_title,f.history_only,
+ diagnostic.*
 FROM flows f
 LEFT JOIN flow_executions x ON x.flow_id=f.id
 LEFT JOIN attempts a ON a.id=f.current_attempt_id
 LEFT JOIN LATERAL (SELECT candidate.*
  FROM jobs candidate WHERE flow_id=f.id AND attempt_id=f.current_attempt_id
- AND kind<>'inference' ORDER BY id DESC LIMIT 1) j ON TRUE;
+ AND kind<>'inference' ORDER BY id DESC LIMIT 1) j ON TRUE
+LEFT JOIN LATERAL (
+ SELECT d.id AS diagnostic_job_id,d.kind AS diagnostic_kind,d.state AS diagnostic_state,
+ d.started_at IS NOT NULL AS execution_started,d.recovery_deadline IS NOT NULL AS recovering,
+ d.prepare_next_at IS NOT NULL AS preparation_retry,d.verify_next_at IS NOT NULL AS verification_retry,
+ (d.result_received_at IS NOT NULL AND d.result_applied_at IS NULL) AS result_pending,
+ EXISTS (SELECT 1 FROM result_effects e WHERE e.job_id=d.id AND d.result_applied_at IS NULL
+         AND e.state='failed') AS effect_failed
+ FROM jobs d WHERE d.flow_id=f.id AND d.attempt_id=f.current_attempt_id AND d.kind<>'inference'
+ ORDER BY effect_failed DESC,result_pending DESC,(d.state='running') DESC,(d.state='queued') DESC,d.id DESC
+ LIMIT 1) diagnostic ON TRUE;
+"""
+
+CONSOLE_REFRESH = """
+CREATE OR REPLACE FUNCTION console_refresh(identity BIGINT, baseline BOOLEAN DEFAULT FALSE)
+RETURNS VOID AS $$
+DECLARE next_facts JSONB; previous_facts JSONB; next_version BIGINT; state_revision BIGINT;
+ diagnostic_fields CONSTANT TEXT[] := ARRAY['updated_at','diagnostic_job_id','diagnostic_kind','diagnostic_state',
+   'execution_started','recovering','preparation_retry','verification_retry','result_pending','effect_failed'];
+BEGIN
+ -- This per-Flow row is also the publication fence: allocation and archive commit together.
+ INSERT INTO console_flows(flow_id,facts) VALUES(identity,'{}') ON CONFLICT DO NOTHING;
+ SELECT facts INTO previous_facts
+ FROM console_flows WHERE flow_id=identity FOR UPDATE;
+ SELECT to_jsonb(f) INTO next_facts FROM console_facts f WHERE id=identity;
+ IF (next_facts->>'history_only')::boolean THEN
+   -- Keep the last published card and its activity history. Classification is not a new event.
+   IF previous_facts->>'history_only'='true' AND previous_facts ? 'diagnostic_job_id' THEN RETURN; END IF;
+   -- Older cards may lack an Attempt or its start time, filled by the offline migration.
+   next_facts := next_facts || previous_facts || jsonb_build_object('history_only',TRUE,
+     'current_attempt_id',next_facts->'current_attempt_id','attempt_started_at',next_facts->'attempt_started_at');
+   UPDATE console_flows SET facts=next_facts,state_version=state_version+1
+    WHERE flow_id=identity AND facts IS DISTINCT FROM next_facts;
+   RETURN;
+ END IF;
+ IF next_facts->>'current_attempt_id' IS NULL THEN RETURN; END IF;
+ IF previous_facts-'updated_at'=next_facts-'updated_at' THEN RETURN; END IF;
+ -- Diagnostic-only changes (including the v3 backfill) need no source scan or synthetic activity.
+ IF previous_facts-diagnostic_fields = next_facts-diagnostic_fields THEN
+   UPDATE console_flows SET facts=next_facts,state_version=state_version+1 WHERE flow_id=identity;
+   RETURN;
+ END IF;
+ UPDATE console_flows SET facts=next_facts,state_version=state_version+1,
+ activity_version=activity_version+1 WHERE flow_id=identity
+ RETURNING activity_version,state_version INTO next_version,state_revision;
+ INSERT INTO console_activity(flow_id,version,attempt_id,key,source,kind,occurred_at,updated_at,
+ author,title,body,metadata,digest) VALUES(identity,next_version,
+ (next_facts->>'current_attempt_id')::bigint,
+ 'flow:'||identity||':'||state_revision,'flow',CASE WHEN baseline THEN 'baseline' ELSE 'state' END,
+ clock_timestamp(),clock_timestamp(),'AgentFlow',
+ CASE WHEN baseline THEN '迁移基线：此前业务历史不可还原' ELSE 'Flow 状态变更' END,
+ jsonb_build_object('before',previous_facts,'after',next_facts)::text,
+ jsonb_build_object('baseline',baseline),
+ encode(sha256(convert_to(next_facts::text,'UTF8')),'hex'));
+ PERFORM console_enqueue(identity);
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION console_fact_changed() RETURNS TRIGGER AS $$
+DECLARE identity BIGINT;
+BEGIN
+ IF TG_TABLE_NAME='flows' THEN identity=NEW.id;
+ ELSIF TG_TABLE_NAME='result_effects' THEN
+ SELECT flow_id INTO identity FROM jobs WHERE id=CASE WHEN TG_OP='DELETE' THEN OLD.job_id ELSE NEW.job_id END;
+ ELSE identity=CASE WHEN TG_OP='DELETE' THEN OLD.flow_id ELSE NEW.flow_id END;
+ END IF;
+ IF identity IS NOT NULL THEN PERFORM console_refresh(identity); END IF;
+ RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+DO $$ DECLARE target TEXT; BEGIN
+ FOREACH target IN ARRAY ARRAY['flows','jobs','attempts','flow_executions','result_effects'] LOOP
+ EXECUTE format('CREATE OR REPLACE TRIGGER console_fact_changed AFTER INSERT OR UPDATE OR DELETE ON %I'
+                ' FOR EACH ROW EXECUTE FUNCTION console_fact_changed()',target);
+ END LOOP;
+END $$;
+"""
+
+CONSOLE_NOTIFY = """
+CREATE OR REPLACE FUNCTION console_notify_detail() RETURNS TRIGGER AS $$
+BEGIN
+ PERFORM pg_notify('console_flow_' || md5(current_schema()), NEW.flow_id::text);
+ RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+CREATE OR REPLACE TRIGGER console_notify_detail AFTER UPDATE OF state_version ON console_flows
+ FOR EACH ROW WHEN (NEW.state_version > OLD.state_version) EXECUTE FUNCTION console_notify_detail();
 """
 
 CONSOLE_SCHEMA = CONSOLE_FACTS_VIEW + """
@@ -126,61 +213,7 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
-CREATE OR REPLACE FUNCTION console_refresh(identity BIGINT, baseline BOOLEAN DEFAULT FALSE)
-RETURNS VOID AS $$
-DECLARE next_facts JSONB; previous_facts JSONB; next_version BIGINT; state_revision BIGINT;
-BEGIN
- -- This per-Flow row is also the publication fence: allocation and archive commit together.
- INSERT INTO console_flows(flow_id,facts) VALUES(identity,'{}') ON CONFLICT DO NOTHING;
- SELECT facts INTO previous_facts
- FROM console_flows WHERE flow_id=identity FOR UPDATE;
- SELECT to_jsonb(f) INTO next_facts FROM console_facts f WHERE id=identity;
- IF (next_facts->>'history_only')::boolean THEN
-   -- Keep the last published card and its activity history. Classification is not a new event.
-   IF previous_facts->>'history_only'='true' THEN RETURN; END IF;
-   -- Older cards may lack an Attempt or its start time, filled by the offline migration.
-   next_facts := next_facts || previous_facts || jsonb_build_object('history_only',TRUE,
-     'current_attempt_id',next_facts->'current_attempt_id','attempt_started_at',next_facts->'attempt_started_at');
-   UPDATE console_flows SET facts=next_facts,state_version=state_version+1
-    WHERE flow_id=identity AND facts IS DISTINCT FROM next_facts;
-   RETURN;
- END IF;
- IF next_facts->>'current_attempt_id' IS NULL THEN RETURN; END IF;
- IF previous_facts-'updated_at'=next_facts-'updated_at' THEN RETURN; END IF;
- UPDATE console_flows SET facts=next_facts,state_version=state_version+1,
- activity_version=activity_version+1 WHERE flow_id=identity
- RETURNING activity_version,state_version INTO next_version,state_revision;
- INSERT INTO console_activity(flow_id,version,attempt_id,key,source,kind,occurred_at,updated_at,
- author,title,body,metadata,digest) VALUES(identity,next_version,
- (next_facts->>'current_attempt_id')::bigint,
- 'flow:'||identity||':'||state_revision,'flow',CASE WHEN baseline THEN 'baseline' ELSE 'state' END,
- clock_timestamp(),clock_timestamp(),'AgentFlow',
- CASE WHEN baseline THEN '迁移基线：此前业务历史不可还原' ELSE 'Flow 状态变更' END,
- jsonb_build_object('before',previous_facts,'after',next_facts)::text,
- jsonb_build_object('baseline',baseline),
- encode(sha256(convert_to(next_facts::text,'UTF8')),'hex'));
- PERFORM console_enqueue(identity);
-END;
-$$ LANGUAGE plpgsql;
-
-CREATE OR REPLACE FUNCTION console_fact_changed() RETURNS TRIGGER AS $$
-DECLARE identity BIGINT;
-BEGIN
- IF TG_TABLE_NAME='flows' THEN identity=NEW.id;
- ELSIF TG_TABLE_NAME='result_effects' THEN
- SELECT flow_id INTO identity FROM jobs WHERE id=NEW.job_id;
- ELSE identity=NEW.flow_id;
- END IF;
- IF identity IS NOT NULL THEN PERFORM console_refresh(identity); END IF;
- RETURN NEW;
-END;
-$$ LANGUAGE plpgsql;
-DO $$ DECLARE target TEXT; BEGIN
- FOREACH target IN ARRAY ARRAY['flows','jobs','attempts','flow_executions','result_effects'] LOOP
- EXECUTE format('CREATE OR REPLACE TRIGGER console_fact_changed AFTER INSERT OR UPDATE ON %I'
-                ' FOR EACH ROW EXECUTE FUNCTION console_fact_changed()',target);
- END LOOP;
-END $$;
+""" + CONSOLE_REFRESH + CONSOLE_NOTIFY + """
 CREATE OR REPLACE FUNCTION console_worker_changed() RETURNS TRIGGER AS $$
 BEGIN
  IF TG_OP='INSERT' OR NEW.connection_epoch IS DISTINCT FROM OLD.connection_epoch THEN

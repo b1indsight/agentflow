@@ -56,14 +56,14 @@ class ResultStore(Repository):
                 raise ValueError("result plan belongs to another Attempt")
             return plan
 
-    def defer_verification(self, job: Job, error: GitHubError) -> bool:
-        """Retain a retry deadline and report entry into verification backoff."""
+    def defer_verification(self, job: Job, error: GitHubError) -> None:
+        """Retain a server deadline only while this accepted result still needs verification."""
         with self._db.transaction() as tx:
             tx.lock_workflow(job.required_flow_id)
             current = tx.lock_job(job.id)
             if (current is None or current.result_digest != job.result_digest
                     or current.result_applied_at is not None or ResultStore(tx).get_plan(job.id) is not None):
-                return False
+                return
             failures = current.verify_failures + 1
             next_at = tx.now() + timedelta(seconds=retry_delay(failures, tx.now(), error))
             with tx.connection() as connection:
@@ -72,8 +72,6 @@ class ResultStore(Repository):
                     " verify_last_error=%s,last_error=%s WHERE id=%s",
                     (failures, next_at, str(error), str(error), job.id),
                 )
-
-        return current.verify_next_at is None
 
     def prepare(self, plan: ResultPlan) -> None:
         """Reserve a frozen plan and its effects atomically; caller holds the workflow/job locks."""
