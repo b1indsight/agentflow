@@ -10,7 +10,7 @@ from pydantic import BaseModel
 
 from app.github import FeedbackSource
 
-ReconcileSource = FeedbackSource | Literal["threads"]
+ReconcileSource = FeedbackSource | Literal["threads", "ci"]
 # PR status checks share reconcile_checks with the feedback sources under this source name.
 PR_SOURCE = "pull_request"
 PR_RECONCILE_ELIGIBLE = "NOT f.history_only AND a.delivery_pr_number IS NOT NULL AND a.delivery_state<>'merged'"
@@ -18,6 +18,7 @@ _FEEDBACK_RECONCILE_ELIGIBLE = (
     "f.state IN ('queued','running','review') AND f.archive_reason IS NULL"
     " AND a.delivery_state='open' AND a.delivery_pr_number IS NOT NULL"
     " AND (s.source<>'issue_comments' OR f.issue_number IS NOT NULL)"
+    " AND (s.source<>'ci' OR (f.state='review' AND a.delivery_head_sha IS NOT NULL))"
 )
 
 from app.persistence.repository import Repository
@@ -64,7 +65,7 @@ class ReconcileStore(Repository):
             connection.execute(
                 "INSERT INTO reconcile_checks(flow_id,source,next_at)"
                 " SELECT f.id,s.source,%s FROM flows f JOIN attempts a ON a.id=f.current_attempt_id"
-                " CROSS JOIN (VALUES ('issue_comments'),('pr_comments'),('reviews'),('threads')) s(source)"
+                " CROSS JOIN (VALUES ('issue_comments'),('pr_comments'),('reviews'),('threads'),('ci')) s(source)"
                 f" WHERE {_FEEDBACK_RECONCILE_ELIGIBLE}"
                 " AND NOT EXISTS (SELECT 1 FROM reconcile_checks r"
                 " WHERE r.flow_id=f.id AND r.source=s.source) ORDER BY f.id,s.source"
@@ -129,6 +130,17 @@ class ReconcileStore(Repository):
                 " next_at=CASE WHEN reconcile_checks.failures=0"
                 " THEN LEAST(reconcile_checks.next_at,EXCLUDED.next_at)"
                 " ELSE reconcile_checks.next_at END", (flow_id, PR_SOURCE, self._db.now()),
+            )
+
+    def hint_ci(self, repo: str, sha: str) -> None:
+        """Expedite a healthy CI scan. The scan verifies the live PR before scheduling work."""
+        with self._db.connection() as connection:
+            connection.execute(
+                "UPDATE reconcile_checks s SET next_at=least(s.next_at,%s)"
+                " FROM flows f JOIN attempts a ON a.id=f.current_attempt_id"
+                " WHERE s.flow_id=f.id AND s.source='ci' AND s.failures=0"
+                " AND lower(f.repo)=lower(%s) AND a.delivery_head_sha=%s",
+                (self._db.now(), repo, sha),
             )
 
     def seed(self, limit: int) -> None:

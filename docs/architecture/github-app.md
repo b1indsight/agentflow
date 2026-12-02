@@ -42,10 +42,12 @@ assert capability.repository == "octo/repo"
 | Repository Metadata: read；Contents: read/write | 识别仓库、读分支与提交、通过 HTTP Git 推送。下发给 worker 的权限另行收窄。 |
 | Issues: read/write | Control 读取 Issue、管理标签、回写讨论。 |
 | Pull requests: read/write | Control 创建或复用 PR，读取评审，回复或解决线程，请求 reviewer。 |
-| Checks: read；Commit statuses: read；Actions: read | 控制台读取检查与提交状态；Actions 权限用于按 check suite 补全工作流名称。名称查询失败仍显示已读到的检查，附缺失原因。 |
+| Checks: read；Commit statuses: read；Actions: read | Control 读取当前 PR 的失败检查与提交状态，派发给 agent 修复。控制台使用 Actions 权限补全工作流名称。 |
 | Organization Projects: read/write（可选） | 将 Issue 卡片的 Status 同步到已配置的组织看板。 |
 
 安装方需要批准新增的 [GitHub 权限](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/choosing-permissions-for-a-github-app)。Control 管理者另行维护两份名单：`AGENTFLOW_ALLOWLIST` 决定谁能通过标签启动任务，也决定谁提交的 Request Changes 可以直接进入[修订循环](review-loop.md)；`AGENTFLOW_REVIEWERS` 决定交付后向谁请求评审，留空就不请求。调整任一名单都不会扩大安装权限。
+
+Control 默认每五分钟复查评审中 PR 的当前提交。安装时可额外订阅 **Check run** 和 **Status** 事件，让 Control 收到失败状态后提前复查。Control 根据状态判定失败，用检查 ID 去重，再用固定指令要求 agent 在本地运行仓库的 CI 检查、修复、验证并推送。CI 提供方的文字和链接不会进入修复提示词。
 
 部署时逐项核对入口和出口，可以避免把不同的问题都归因于「缺权限」：
 

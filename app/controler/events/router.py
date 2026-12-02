@@ -11,6 +11,7 @@ from app.controler.config import ServerSettings
 from app.controler.workflow.service import ControlService
 from app.domain.models import ReviewItemKind
 from app.domain.review_models import FeedbackUpdate
+from app.github.checks import FAILED_CONCLUSIONS, FAILED_STATUSES
 from app.persistence.database import Database
 from app.persistence.deliveries import DeliveryStore
 from app.persistence.flows import FlowStore
@@ -42,6 +43,23 @@ class EventRouter:
         # Merge is a PR fact, including bot-authored events, and owns its atomic reservation.
         if event_type == "pull_request":
             self._on_pull_request(delivery_id, payload)
+            return
+        if event_type in {"check_run", "status"}:
+            # CI providers are normally bots. Their events wake a read of the current PR.
+            if not self.webhook_store.record_event(delivery_id, event_type, None, payload):
+                return
+            if event_type == "check_run":
+                check = payload.get("check_run") or {}
+                if (payload.get("action") != "completed"
+                        or (check.get("conclusion") or "").upper() not in FAILED_CONCLUSIONS):
+                    return
+                sha = check.get("head_sha")
+            else:
+                if (payload.get("state") or "").upper() not in FAILED_STATUSES:
+                    return
+                sha = payload.get("sha")
+            if sha:
+                self.reconcile_store.hint_ci(payload["repository"]["full_name"], sha)
             return
         sender = (payload.get("sender") or {}).get("login", "")
         if sender.casefold() == self.bot_login or (payload.get("sender") or {}).get("type") == "Bot":
