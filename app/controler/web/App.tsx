@@ -525,7 +525,9 @@ function DetailPanel({
   onNav: () => void;
 }) {
   const [freshFlow, setFlow] = useState<FlowDetail | null>(null),
-    [error, setError] = useState("");
+    [syncError, setSyncError] = useState(""),
+    [projectionError, setProjectionError] = useState("");
+  const error = syncError ? `来源同步失败：${syncError}` : projectionError;
   // A previously visited conversation can mount while its mutable detail revalidates.
   const flow = freshFlow ?? (tab === "conversation" ? summary : null);
   const showDetail = !!flow;
@@ -547,10 +549,25 @@ function DetailPanel({
       mounted.current = false;
     };
   }, []);
+  const requestSequence = useRef(0);
+  const acceptedDetail = useRef({ version: -1, sequence: 0 });
+  const acceptDetail = (value: FlowDetail, sequence: number) => {
+    // Backoff and recovery can change the projection within one workflow version.
+    const prior = acceptedDetail.current;
+    if (
+      value.state_version < prior.version ||
+      (value.state_version === prior.version && sequence < prior.sequence)
+    )
+      return;
+    acceptedDetail.current = { version: value.state_version, sequence };
+    if (mounted.current) setFlow(value);
+    onChanged(value);
+  };
   const submit = async (action: "archive" | "resume" | "retry") => {
     // Fence all writes synchronously, before React renders disabled buttons.
     if (writing.current || !flow || flow.history_only) return;
     writing.current = true;
+    const sequence = ++requestSequence.current;
     setPending(action);
     setWriteError("");
     setWriteNotice("");
@@ -561,11 +578,8 @@ function DetailPanel({
         : action === "resume"
           ? resumeFlow(id, flow.current_attempt_id)
           : archiveFlow(id, flow.current_attempt_id));
-      onChanged(value);
+      acceptDetail(value, sequence);
       if (mounted.current) {
-        setFlow((prior) =>
-          prior && prior.state_version > value.state_version ? prior : value,
-        );
         setWriteNotice(
           action === "retry"
             ? "重试请求已受理，请查看当前动作及执行记录。"
@@ -819,33 +833,20 @@ function DetailPanel({
     };
   }, [id, tab, Boolean(flow)]);
   const latestRead = useRef(0);
-  const acceptedRead = useRef({ version: -1, sequence: 0 });
   const readDetail = useEffectEvent((signal: AbortSignal, sync: boolean) => {
-    const sequence = ++latestRead.current;
+    const sequence = ++requestSequence.current;
+    latestRead.current = sequence;
+    if (sync) setSyncError("");
     void getFlow(id, signal, sync).then(
       (value) => {
         if (signal.aborted || !mounted.current) return;
-        if (sequence === latestRead.current) setError("");
-        const prior = acceptedRead.current;
-        if (
-          value.state_version < prior.version ||
-          (value.state_version === prior.version && sequence < prior.sequence)
-        )
-          return;
-        acceptedRead.current = { version: value.state_version, sequence };
-        // A write command may also have installed a newer detail during this read.
-        setFlow((flow) =>
-          flow && flow.state_version > value.state_version ? flow : value,
-        );
-        onChanged(value);
+        if (sequence === latestRead.current) setProjectionError("");
+        acceptDetail(value, sequence);
       },
       (e) => {
-        if (
-          !signal.aborted &&
-          mounted.current &&
-          sequence === latestRead.current
-        )
-          setError(e.message);
+        if (signal.aborted || !mounted.current) return;
+        if (sync) setSyncError(e.message);
+        else if (sequence === latestRead.current) setProjectionError(e.message);
       },
     );
   });
@@ -1378,6 +1379,7 @@ function DetailPanel({
               if (writing.current)
                 throw new Error("正在提交其他操作，请稍候。");
               writing.current = true;
+              const sequence = ++requestSequence.current;
               setPending("agent-task");
               try {
                 const value = await appendAgentTask(
@@ -1386,15 +1388,8 @@ function DetailPanel({
                   requestId,
                   files,
                 );
-                onChanged(value);
-                if (mounted.current) {
-                  setAcceptedInputs((count) => count + 1);
-                  setFlow((prior) =>
-                    prior && prior.state_version > value.state_version
-                      ? prior
-                      : value,
-                  );
-                }
+                acceptDetail(value, sequence);
+                if (mounted.current) setAcceptedInputs((count) => count + 1);
               } finally {
                 writing.current = false;
                 if (mounted.current) setPending(null);

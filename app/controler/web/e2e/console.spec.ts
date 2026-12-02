@@ -1676,6 +1676,101 @@ test("open Flow overview follows its SSE events and resynchronizes on ready", as
   await (await next).fulfill({ status: 204 });
 });
 
+for (const command of ["retry", "agent-tasks"]) {
+  test(`a delayed ${command} response preserves the same-version SSE detail`, async ({
+    page,
+  }) => {
+    // Recovery can clear backoff while the owner is still waiting for a command receipt.
+    let selected = blockedFlow;
+    await mockFlows(page, () => [selected]);
+    let emit!: () => void;
+    const commandStarted = new Promise<void>((resolve) => (emit = resolve));
+    await page.route("**/api/flow-events", async (route) => {
+      await commandStarted;
+      await route.fulfill({
+        contentType: "text/event-stream",
+        body: 'retry: 60000\nevent: flow.detail.v1\ndata: {"flow_id":42,"payload":{}}\n\n',
+      });
+    });
+    let release!: () => void;
+    const delayed = new Promise<void>((resolve) => (release = resolve));
+    await page.route(`**/api/flows/42/${command}`, async (route) => {
+      selected = {
+        ...blockedFlow,
+        reason: "校验退避已结束",
+        next_condition: "等待写入确认",
+      };
+      emit();
+      await delayed;
+      await route.fulfill({ json: blockedFlow });
+    });
+    await page.goto("/#flow/42/overview", { waitUntil: "domcontentloaded" });
+    const card = page.locator(".execution-summary");
+    await expect(card).toContainText(blockedFlow.reason);
+    if (command === "retry") {
+      await card.getByRole("button", { name: "重试" }).click();
+    } else {
+      await page.locator(".flow-input textarea").fill("继续执行");
+      await page.getByRole("button", { name: "发送", exact: true }).click();
+    }
+    await expect(card).toContainText("校验退避已结束");
+    release();
+    if (command === "retry")
+      await expect(card.getByRole("status")).toContainText("重试请求已受理");
+    else
+      await expect(
+        page.getByRole("button", { name: "消息已记录" }),
+      ).toBeVisible();
+    await expect(card).toContainText(selected.reason);
+    await expect(card).toContainText(selected.next_condition);
+  });
+}
+
+test("a manual source sync failure survives a successful ready refresh", async ({
+  page,
+}) => {
+  let selected = blockedFlow;
+  await mockFlows(page, () => [selected]);
+  await page.goto("/#flow/42/overview");
+  const card = page.locator(".execution-summary");
+  await expect(card).toContainText(selected.reason);
+  // The toolbar reconnects SSE. Ready can recover the projection even when source sync fails.
+  await page.route(
+    "**/api/flow-events",
+    (route) =>
+      route.fulfill({
+        contentType: "text/event-stream",
+        body: "retry: 60000\nevent: ready\ndata: {}\n\n",
+      }),
+    { times: 1 },
+  );
+  let holdProjection!: (route: Route) => void;
+  const projection = new Promise<Route>(
+    (resolve) => (holdProjection = resolve),
+  );
+  await page.route("**/api/flows/42?sync=false", holdProjection, { times: 1 });
+  await page.route(
+    "**/api/flows/42",
+    async (route) => {
+      await projection;
+      await route.fulfill({ status: 503 });
+    },
+    { times: 1 },
+  );
+  const refresh = page.getByRole("button", { name: "刷新当前视图" });
+  await refresh.click();
+  const alert = page.getByRole("alert");
+  await expect(alert).toContainText("503");
+  selected = { ...selected, reason: "已重新读取本地状态" };
+  await (await projection).fulfill({ json: selected });
+  await expect(card).toContainText(selected.reason);
+  await expect(alert).toContainText("503");
+  selected = { ...selected, reason: "来源同步请求已受理" };
+  await refresh.click();
+  await expect(card).toContainText(selected.reason);
+  await expect(alert).toHaveCount(0);
+});
+
 for (const query of ["", "is:active"]) {
   test(`Flow SSE moves a sibling despite late pages and replays after reconnect (filter: ${query || "all"})`, async ({
     page,

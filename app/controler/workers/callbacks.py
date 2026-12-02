@@ -646,10 +646,12 @@ class ServerCallbacks:
             != (fence.request_id, fence.flow_id, fence.job_id, fence.assignment_token)
             or (isinstance(receipt, MissingExecution) and stop.workspace not in self._seen_workspaces
                 and not self._matches_current(receipt.job_id, receipt.assignment_token))
-            or not self.stops.confirm(self.worker_id, receipt, self.epoch)
         ):
+            raise ProtocolViolation("stop blocked: receipt does not match the pending stop")
+        confirmation = self.stops.confirm_receipt(self.worker_id, receipt, self.epoch)
+        if confirmation is None:
             raise ProtocolViolation("stop blocked: receipt or external effects not converged")
-        if stop.state != "confirmed":
+        if confirmation == "confirmed":
             self.coordinator.notify_flow_detail(stop.flow_id)
         if isinstance(receipt, MissingExecution):
             # No writer journal exists to acknowledge in a second exchange.
