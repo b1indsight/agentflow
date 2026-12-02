@@ -168,8 +168,8 @@ def _explanation(row: Row) -> tuple[str, str]:
     if row["diagnostic_state"] == "running":
         if row["recovering"]:
             return (
-                f"{job}：{label}执行状态待确认",
-                "等待原 Worker 恢复连接并确认执行或结果；不能强制释放绑定或启动重复执行",
+                f"{job}的执行状态待确认。服务端暂时无法判断任务是否仍在运行。",
+                "等待原 Worker 重新连接并报告执行状态或结果。系统会保留任务绑定，避免重复执行。",
             )
         if not row["execution_started"]:
             if row["preparation_retry"]:

@@ -1610,7 +1610,7 @@ for (const query of ["", "is:active"]) {
 test("detail reads synchronize sidebar and board without reloading the page", async ({
   page,
 }) => {
-  // A worker can fail a Flow after the board loaded, before its detail is opened.
+  // Recovery can time out after the board loads, before the user opens the Flow.
   let current: FlowDetail = {
     ...flow,
     phase: "running",
@@ -1630,9 +1630,10 @@ test("detail reads synchronize sidebar and board without reloading the page", as
     ...current,
     lifecycle: "blocked",
     phase: "blocked",
-    action: "failed",
+    action: "execution_uncertain",
     state_version: 3,
-    reason: "Flow 已失败",
+    reason: "初始编码的执行状态待确认。",
+    next_condition: "等待原 Worker 报告执行状态或结果。",
   };
   await page.locator('.card[data-flow="42"]').click();
   await expect(page.locator(".detail-head .badge")).toHaveText("受阻");
@@ -1647,9 +1648,12 @@ test("detail reads synchronize sidebar and board without reloading the page", as
   );
   await page.getByRole("tab", { name: "概览", exact: true }).click();
   await expect(page.locator(".task-facts")).toContainText("blocked / 受阻");
+  await expect(
+    page.getByRole("heading", { name: "执行受阻，等待 Worker 确认" }),
+  ).toBeVisible();
   expect(listReads).toEqual([]);
   await page.screenshot({
-    path: "../../../.amp/in/artifacts/detail-board-sync-failed.png",
+    path: "../../../.amp/in/artifacts/detail-board-sync-uncertain.png",
   });
 
   current = {

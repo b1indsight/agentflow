@@ -33,6 +33,10 @@ export function actionLabel(flow: FlowSummary): string {
   if (flow.lifecycle === "finalizing") return "正在收尾（finalizing）";
   const { action } = flow;
   if (action === "archive_blocked") return "收尾受阻";
+  if (action === "execution_uncertain") return "执行受阻，等待 Worker 确认";
+  if (action === "recovering") return "等待 Worker 确认";
+  if (action === "execution_failed")
+    return flow.phase === "blocked" ? "执行受阻" : "执行失败";
   if (action === "awaiting_input") return "编码已暂停";
   return action;
 }

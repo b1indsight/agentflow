@@ -1165,7 +1165,7 @@ def test_browser_retry_reports_business_refusal_without_changes(console_runtime,
         ("effect_failed", FlowState.BLOCKED, "GitHub 写入失败", "核对远端写入结果"),
         ("older_result", FlowState.BLOCKED, "GitHub 写入失败", "核对远端写入结果"),
         ("closed", FlowState.BLOCKED, "GitHub 写入失败", "核对远端写入结果"),
-        ("archive_recovery", FlowState.BLOCKED, "归档执行状态待确认", "不能强制释放"),
+        ("archive_recovery", FlowState.BLOCKED, "（归档）的执行状态待确认", "保留任务绑定"),
         ("archive_failed", FlowState.BLOCKED, "归档失败", "原 Worker"),
         ("archive_effect_failed", FlowState.BLOCKED, "GitHub 写入失败", "核对远端写入结果"),
         ("archive_running", FlowState.FINALIZING, "正在结束本次执行，尚未归档", "停止确认"),
@@ -1217,7 +1217,7 @@ def test_detail_explains_execution_facts_without_exposing_internal_errors(
                 job_state,
                 None if job_state == "queued" or scenario in {"preparing", "dispatching"} else now,
                 now + timedelta(minutes=5)
-                if scenario in {"archive_recovery", "recovering", "applying"}
+                if scenario in {"archive_recovery", "recovering", "applying", "effect_failed"}
                 else None,
                 now if result_pending else None,
                 now + timedelta(minutes=1) if scenario == "preparing" else None,
@@ -1269,6 +1269,8 @@ def test_detail_explains_execution_facts_without_exposing_internal_errors(
         )
     if scenario in {"effect_failed", "older_result", "running", "preparing"}:
         assert f"#{job.id}" in body["reason"]
+    if scenario in {"execution_failed", "effect_failed"}:
+        assert body["action"] == "execution_failed"
 
 
 @pytest.mark.parametrize("state", list(FlowState))

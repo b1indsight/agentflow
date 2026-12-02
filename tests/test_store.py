@@ -101,6 +101,27 @@ def test_startup_repairs_waiting_actions_on_existing_v3(store):
     assert console.detail(flow.id).action == "awaiting_input"
 
 
+def test_startup_repairs_existing_blocked_recovery_action(store):
+    # An already-disconnected worker may never send another event to refresh its card.
+    with store.connection() as connection:
+        definition = connection.execute("SELECT pg_get_viewdef('console_facts'::regclass) AS sql").fetchone()["sql"]
+        old_definition = definition.replace("'execution_uncertain'", "'execution_failed'")
+        connection.execute("CREATE OR REPLACE VIEW console_facts AS " + old_definition)
+    flow = store.flows.create_flow("owner/recovery", 1, None)
+    job = enqueue_job(store, flow.id, JobKind.INITIAL)
+    register_worker(store, "worker-1", repo=flow.repo, epoch="epoch-1")
+    assert store.assignments.assign_job("worker-1", "token-1", "epoch-1")
+    assert store.assignments.start_assignment(job.id, flow.required_attempt_id, "worker-1", "token-1", "epoch-1")
+    store.workers.worker_disconnected("worker-1", connection_epoch="epoch-1")
+    apply_flow_event(store, flow, FlowEvent.EXECUTION_UNCERTAIN)
+    console = ConsoleStore(store.database)
+    assert console.detail(flow.id).action == "execution_failed"
+    store.init_db()
+    detail = console.detail(flow.id)
+    assert (detail.phase, detail.action) == ("blocked", "execution_uncertain")
+    assert "暂时无法判断任务是否仍在运行" in detail.reason
+
+
 def test_current_schema_restarts_in_a_read_only_transaction(store):
     with store.database.transaction() as db:
         with db.connection() as connection:
@@ -522,6 +543,7 @@ def test_epoch_fencing_and_started_recovery_grace(postgresql_url: str) -> None:
         recovering = store.jobs.get_job(queued.id)
         assert recovering is not None
         assert recovering.recovery_deadline == now + timedelta(seconds=90)
+        assert ConsoleStore(store.database).detail(flow.id).action == "recovering"
 
         register_worker(store, "worker-1", repo=flow.repo, epoch="epoch-2")
         assert not store.assignments.heartbeat_assignment(
@@ -542,6 +564,7 @@ def test_epoch_fencing_and_started_recovery_grace(postgresql_url: str) -> None:
         assert store.assignments.sweep_expired_assignments() == (0, 0)
         assert store.jobs.get_job(queued.id).state is JobState.RUNNING  # type: ignore[union-attr]
         assert store.flows.get_flow(flow.id).state is FlowState.BLOCKED  # type: ignore[union-attr]
+        assert ConsoleStore(store.database).detail(flow.id).action == "execution_uncertain"
         assert store.flows.get_flow_execution(flow.id).released_at is None  # type: ignore[union-attr]
     finally:
         store.close()
