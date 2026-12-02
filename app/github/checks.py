@@ -1,0 +1,62 @@
+"""Read failures from the current head of a tracked pull request."""
+
+from app.github.errors import translate_errors
+from app.github.pagination import next_cursor
+from app.github.pull_requests import PullRequest
+
+_CHECKS = """
+query($owner:String!,$name:String!,$number:Int!,$cursor:String){
+  repository(owner:$owner,name:$name){pullRequest(number:$number){
+    state headRefName headRepository{nameWithOwner}
+    headRef{target{... on Commit{oid statusCheckRollup{state
+      contexts(first:100,after:$cursor){
+        nodes{
+          ... on CheckRun{id status conclusion}
+          ... on StatusContext{id state}
+        }
+        pageInfo{hasNextPage endCursor}
+      }
+    }}}}
+  }}
+}
+"""
+
+
+FAILED_CONCLUSIONS = {"FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED"}
+FAILED_STATUSES = {"FAILURE", "ERROR"}
+
+
+async def failed_check_ids(pr: PullRequest, branch: str) -> tuple[str, list[str]] | None:
+    """Read current check runs and legacy statuses, discarding a scan if the PR head moves."""
+    repo = pr.repository
+    client = repo.installation._client(auto_retry=False)
+    cursor: str | None = None
+    head: str | None = None
+    failures = []
+    with translate_errors("pr_checks"):
+        while True:
+            data = await client.async_graphql(_CHECKS, {
+                "owner": repo.owner, "name": repo.name, "number": pr.number, "cursor": cursor,
+            })
+            if data.get("errors"):
+                raise ValueError("partial check response")
+            remote = data["repository"]["pullRequest"]
+            if (remote["state"] != "OPEN" or remote["headRefName"] != branch
+                    or (remote["headRepository"] or {}).get("nameWithOwner") != repo.full_name
+                    or not remote["headRef"]):
+                return None
+            commit = remote["headRef"]["target"]
+            if head is not None and head != commit["oid"]:
+                return None
+            head = commit["oid"]
+            rollup = commit["statusCheckRollup"]
+            if rollup is None or rollup["state"] == "SUCCESS":
+                return None
+            contexts = rollup["contexts"]
+            for item in contexts["nodes"]:
+                if ((item.get("status") == "COMPLETED" and item.get("conclusion") in FAILED_CONCLUSIONS)
+                        or item.get("state") in FAILED_STATUSES):
+                    failures.append(item["id"])
+            cursor = next_cursor(contexts, cursor)
+            if cursor is None:
+                return head, failures

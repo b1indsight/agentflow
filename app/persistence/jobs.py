@@ -41,6 +41,16 @@ CURRENT_WORKSPACE_SQL = (
 class JobStore(Repository):
     """Durable jobs, lifecycle checks, and accepted-result application."""
 
+    def reported_ci_failures(self, attempt_id: int, head: str) -> set[str]:
+        """Ignore preparations retired before a worker received their failures."""
+        with self._db.connection() as connection:
+            return {row["id"] for row in connection.execute(
+                "SELECT jsonb_array_elements_text(payload->'ci_failure_ids') AS id FROM jobs"
+                " WHERE attempt_id=%s AND payload->>'ci_head_sha'=%s"
+                " AND (started_at IS NOT NULL OR result_received_at IS NOT NULL)",
+                (attempt_id, head),
+            )}
+
     def lifecycle_job(self, flow_id: int) -> Job | None:
         """Latest coding execution, excluding jobs cancelled before they could run."""
         with self._db.connection() as connection:

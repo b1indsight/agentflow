@@ -29,6 +29,7 @@ from app.domain.review_models import (
 )
 from app.domain.review_policy import decide_review_batch
 from app.github import ReviewThreads
+from app.persistence.agent_inputs import AgentInputStore
 from app.persistence.deliveries import DeliveryStore
 from app.persistence.flows import FlowStore
 from app.persistence.jobs import JobStore
@@ -571,6 +572,19 @@ class ReviewStore(Repository):
         self.for_job(job)
         if job.payload is not None and job.payload.get("revision") is not None:
             return RevisionTask.model_validate(job.payload["revision"])
+        return self._save_revision(job, task)
+
+    def replace_frozen_instruction(self, job: Job, instruction: str) -> RevisionTask:
+        """Correct the prompt and its image references under the undispatched job's lock."""
+        self.for_job(job)
+        task = RevisionTask.model_validate((job.payload or {})["revision"])
+        if task.instruction == instruction:
+            return task
+        task.instruction = instruction
+        task.images = AgentInputStore(self._db).images_for(task.flow_id, task.task_content + "\n" + instruction)
+        return self._save_revision(job, task)
+
+    def _save_revision(self, job: Job, task: RevisionTask) -> RevisionTask:
         payload = {**(job.payload or {}), "revision": task.model_dump(mode="json")}
         with self._db.connection() as connection:
             connection.execute("UPDATE jobs SET payload=%s WHERE id=%s", (Jsonb(payload), job.id))
