@@ -261,7 +261,7 @@ class ExecutionStopped(StopFence):
 
 
 class MissingExecution(StopFence):
-    """Durable cancellation of an assignment absent from the Worker journal."""
+    """Stop result for an assignment the worker has not received."""
 
     outcome: Literal["not_received"]
 

@@ -39,7 +39,6 @@ from app.contracts.protocol import (
     WorkerMessage,
     WorkerMessageUnion,
     call_header,
-    execution_call_id,
     message_header,
 )
 from app.contracts.validation import parse_server_input
@@ -63,7 +62,6 @@ from app.worker.execution.workspaces import RepositoryWorkspaces
 from app.worker.health import HealthFile
 from app.worker.state.execution import ExecutionState, ExecutionStateError
 from app.worker.state.file_links import FileLinks
-from app.worker.state.files import write_private_record
 from app.worker.state.history_links import link_history
 from app.worker.transport.business import WorkerBusinessCallbacks
 from app.worker.transport.files import WorkerFileCallbacks
@@ -260,25 +258,11 @@ class WorkerRuntime:
             raise WorkerProtocolError("execution journal is missing")
         return execution
 
-    def unreceived_stop_path(self, job_id: int, token: str) -> Path:
-        return self.settings.worker_root / f"unreceived-{execution_call_id(job_id, token)}.json"
-
     def missing_stop(self, fence: StopFence) -> MissingExecution:
         owner = self.executions.get(fence.flow_id)
         if owner is not None and owner.state.assignment is not None and owner.state.assignment.job_id == fence.job_id:
             raise ExecutionStateError("accepted assignment lost its journal")
-        path = self.unreceived_stop_path(fence.job_id, fence.assignment_token)
-        if path.is_symlink():
-            raise ExecutionStateError("invalid stop receipt path")
-        if path.exists():
-            recorded = MissingExecution.model_validate_json(path.read_bytes())
-            if recorded.model_dump(exclude={"outcome"}) != fence.model_dump():
-                raise WorkerProtocolError("stop conflicts with durable receipt")
-            return recorded
-        # Receive persists the journal before launching. Fence late delivery before replying.
-        receipt = MissingExecution(**fence.model_dump(), outcome="not_received")
-        write_private_record(path, receipt.model_dump_json())
-        return receipt
+        return MissingExecution(**fence.model_dump(), outcome="not_received")
 
     def receive(self, assignment: AssignmentArguments) -> WorkerExecution:
         """Validate the supplied concrete location before recording or starting an executor."""

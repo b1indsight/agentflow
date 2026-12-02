@@ -341,8 +341,6 @@ class WorkerStateCallbacks:
             arguments.job_id, arguments.assignment_token
         ):
             raise WorkerProtocolError("assignment has no authorized execution identity")
-        if self.runtime.unreceived_stop_path(arguments.job_id, arguments.assignment_token).exists():
-            return  # The cancellation arrived before this assignment.
         execution = self.runtime.receive(arguments)
         record = execution.state.load()
         assert record is not None

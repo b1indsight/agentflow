@@ -30,7 +30,6 @@ from app.contracts.protocol import (
     Succeeded,
     accept_stop_id,
     call_header,
-    execution_call_id,
     message_header,
     parse_server_message,
     parse_worker_message,
@@ -272,39 +271,16 @@ async def test_missing_journal_answers_stop_without_closing_session(tmp_path):
     client = await worker_runtime(execution=WorkerExecution(
         worker_id="w", executor=SimpleNamespace(), state=ExecutionState(tmp_path, 1),
     ))
-    token = "legacy"
-    request = StopFence(job_id=473, flow_id=69, assignment_token=token, request_id="cancel")
-    connection = AckConnection(request, lost=True)
-    # Losing the receipt cannot let a late copy of this assignment start after reboot.
-    with pytest.raises(ConnectionError, match="ack lost"):
-        await asyncio.wait_for(run_worker(client, connection), 3)
-    receipt = next(item.result for item in connection.sent if isinstance(item, StopResult))
-    assert receipt.outcome == "not_received"
-
-    class LateDispatch(AckConnection):
-        async def recv(self):
-            if self.step < 2:
-                if self.step == 1:
-                    await self.receipt.wait()
-                    self.step = 2
-                return await super().recv()  # replay stop, then register the new session
-            if self.step == 3:
-                self.step += 1
-                args = assignment().model_copy(update={
-                    "job_id": 473, "flow_id": 69, "assignment_token": token,
-                    "task": assignment().task.model_copy(update={"flow_id": 69}),
-                    "workspace": next(i.workspace for i in restarted.workspaces.inventory() if i.repository),
-                })
-                late = Assignment(**call_header(execution_call_id(473, token)), method="worker.execute", arguments=args)
-                return ServerMessage(**message_header(self.epoch), control=None, payload=[late]).model_dump_json()
-            return await super().recv()
-
-    restarted = WorkerRuntime(client.settings)
-    connection = LateDispatch(request, epoch="new")
-    with pytest.raises(ConnectionError, match="script complete"):
-        await asyncio.wait_for(run_worker(restarted, connection), 3)
-    assert next(item.result for item in connection.sent if isinstance(item, StopResult)) == receipt
-    assert not any(getattr(item, "method", None) == "server.execution_started" for item in connection.sent)
+    request = StopFence(job_id=473, flow_id=69, assignment_token="legacy", request_id="cancel")
+    before = set(tmp_path.iterdir())
+    # After a lost reply, a restarted worker can answer the same stop without a saved receipt.
+    for runtime in (client, WorkerRuntime(client.settings)):
+        connection = AckConnection(request, lost=True)
+        with pytest.raises(ConnectionError, match="ack lost"):
+            await asyncio.wait_for(run_worker(runtime, connection), 3)
+        receipt = next(item.result for item in connection.sent if isinstance(item, StopResult))
+        assert receipt.model_dump() == {**request.model_dump(), "outcome": "not_received"}
+    assert set(tmp_path.iterdir()) == before
     assert ExecutionState(tmp_path, 69).load() is None
 
 
