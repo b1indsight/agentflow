@@ -318,11 +318,8 @@ async def test_restarted_worker_does_not_infer_stopped_from_absent_task(tmp_path
         execution=WorkerExecution(worker_id="w", executor=SimpleNamespace(), state=journal),
     )
     request = StopFence(job_id=1, flow_id=1, assignment_token="token", request_id="stop")
-    connection = AckConnection(request, lost=True)
-    with pytest.raises(ConnectionError, match="ack lost"):
-        await asyncio.wait_for(run_worker(client, connection), 3)
-    reply = next(item for item in connection.sent if isinstance(item, StopResult))
-    assert reply.result is None and "ownership is unknown" in reply.error
+    with pytest.raises(WorkerProtocolError, match="ownership is unknown"):
+        await run_worker(client, AckConnection(request))
     assert journal.load().stopped is None
 
 
@@ -578,11 +575,7 @@ async def test_stopping_consumes_a_and_requires_real_r_before_b(
         assert accepted[-1] == accepted[0]
         assert accepted[0].reply_to == accept.message_id and accepted[0].result == intent.fence()
     else:
-        if delivery == "effects_pending":
-            assert len(accepted) == 1 and accepted[0].result == intent.fence()
-            assert store.stops.pending_for_worker("worker-a") == []
-        else:
-            assert accepted == [] and socket.closed == 1008
+        assert accepted == [] and socket.closed == 1008
         assert persisted.state == ("stopped" if delivery == "effects_pending" else "pending")
         assert persisted.confirmed_at is None
         assert required(store.jobs.get_job(job.id)).result_applied_at is None

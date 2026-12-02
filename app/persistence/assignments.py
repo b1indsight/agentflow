@@ -273,11 +273,7 @@ class AssignmentStore(Repository):
                 " AND attempt_id=%s AND kind<>'inference' AND assigned_worker_id=%s AND assignment_token=%s"
                 " AND started_at IS NULL AND EXISTS (SELECT 1 FROM workers"
                 " WHERE repository IS NULL AND worker_id=%s AND connection_epoch=%s) AND "
-                # Started may already be in flight when cancellation archives the Flow.
-                # Keep the exact claim/epoch checks and record that start for its pending stop.
-                + CURRENT_WORKSPACE_SQL + " AND (" + _ASSIGNMENT_FLOW +
-                " OR EXISTS (SELECT 1 FROM execution_stops s WHERE s.job_id=jobs.id"
-                " AND s.assignment_token=jobs.assignment_token AND s.state='pending')) FOR UPDATE",
+                + CURRENT_WORKSPACE_SQL + " AND " + _ASSIGNMENT_FLOW + " FOR UPDATE",
                 (job_id, JobState.RUNNING, attempt_id, worker_id, token, worker_id, connection_epoch),
             ).fetchone()
             if job is None:

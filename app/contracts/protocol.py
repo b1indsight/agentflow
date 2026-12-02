@@ -232,7 +232,7 @@ class ExecutionIdentity(ProtocolModel):
 
 
 class RecoveryDecision(ExecutionIdentity):
-    action: Literal["resume", "replay", "replay_stop"]
+    action: Literal["resume", "replay"]
 
 
 class Succeeded(ExecutionIdentity):
@@ -606,17 +606,10 @@ class ExecuteResult(ToolResult):
 
 class StopResult(ToolResult):
     method: Literal["worker.stop"]
-    result: ExecutionStopped | MissingExecution | None = None
-    error: str | None = None
+    result: ExecutionStopped | MissingExecution
 
-    @model_validator(mode="after")
-    def _one_outcome(self) -> Self:
-        if (self.result is None) == (self.error is None):
-            raise ValueError("stop requires exactly one of result or error")
-        return self
-
-    def execution(self) -> tuple[int, str] | None:
-        return (self.result.job_id, self.result.assignment_token) if self.result else None
+    def execution(self) -> tuple[int, str]:
+        return self.result.job_id, self.result.assignment_token
 
 
 class ConversationResult(ToolResult):

@@ -10,7 +10,7 @@
 
 哪些模块还不能按「高层导入底层」排列，见[反向导入清单](import-direction-audit.md)。
 
-Worker 根据持久 journal 停止执行，或用 `not_received` 确认未接单。控制端接受回执后自行检查结果和外部操作，再释放绑定；不会因等待收尾而重新派发 stop。详见[停止确认](../operations/cancel-drain.md#停止确认)。
+Worker 根据持久 journal 停止执行，或用 `not_received` 确认未接单。控制端接受 `not_received` 后不再为这笔分配派发 stop。详见[停止确认](../operations/cancel-drain.md#停止确认)。
 
 ### 跟踪一张任务卡，应该记住哪些编号？
 
