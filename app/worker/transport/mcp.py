@@ -171,7 +171,7 @@ class WorkerMCP:
             raise ValueError("invalid completion tool arguments")
         try:
             async with self._delivery_lock:
-                if self.last_result is not None or self.input_request is not None:
+                if self.input_request is not None or (pause and self.last_result is not None):
                     raise ValueError("a completion tool already succeeded")
                 if pause:
                     message = arguments["message"].strip()
@@ -180,9 +180,14 @@ class WorkerMCP:
                     self.input_request = message
                     return {"content": [{"type": "text", "text": "Pause recorded. Return the final coding result."}]}
                 outcome = await verify_pushed_outcome(self.vcs_context)
-                call_id = uuid4().hex
-                result = await self.caller.call_tool("flow.open_pr", arguments, call_id=call_id, vcs_outcome=outcome)
-                self.last_call_id, self.last_result, self.last_vcs_outcome = call_id, result, outcome
+                if self.last_result is None:
+                    call_id = uuid4().hex
+                    result = await self.caller.call_tool("flow.open_pr", arguments, call_id=call_id, vcs_outcome=outcome)
+                    self.last_call_id, self.last_result, self.last_vcs_outcome = call_id, result, outcome
+                elif outcome != self.last_vcs_outcome:
+                    raise ValueError("VCS outcome changed after flow.open_pr")
+                else:
+                    result = self.last_result
             payload = result.model_dump(mode="json")
             return {"content": [{"type": "text", "text": json.dumps(payload)}], "structuredContent": payload}
         except (RuntimeError, ValueError) as exc:
