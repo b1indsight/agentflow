@@ -46,7 +46,7 @@ from app.domain.models import (
 )
 from app.domain.review_models import ReviewFeedback
 
-PROTOCOL_VERSION: Literal[35] = 35
+PROTOCOL_VERSION: Literal[36] = 36
 MAX_PAYLOAD_ITEMS = 32
 MessageId = Annotated[str, Field(strict=True, pattern=r"^[0-9a-f]{32}$")]
 ConnectionEpoch = Annotated[str, Field(strict=True, min_length=1, max_length=64)]
@@ -258,6 +258,12 @@ class ExecutionStopped(StopFence):
     """Durable evidence of stopped execution, without delivery metadata."""
 
     execution_nonce: str = Field(min_length=1, max_length=128)
+
+
+class MissingExecution(StopFence):
+    """Stop result for an assignment the worker has not received."""
+
+    outcome: Literal["not_received"]
 
 
 TerminalPayload = Annotated[Succeeded | Failed, Field(discriminator="type")]
@@ -600,7 +606,7 @@ class ExecuteResult(ToolResult):
 
 class StopResult(ToolResult):
     method: Literal["worker.stop"]
-    result: ExecutionStopped
+    result: ExecutionStopped | MissingExecution
 
     def execution(self) -> tuple[int, str]:
         return self.result.job_id, self.result.assignment_token
@@ -762,7 +768,7 @@ class Message[Payload: ToolCall | ToolResult](ProtocolModel):
     performs static checks only; receipt ACKs confer no business completion or authority.
     """
 
-    protocol_version: Literal[35]
+    protocol_version: Literal[36]
     message_id: MessageId
     connection_epoch: ConnectionEpoch | None
     ack: StrictBool
@@ -949,8 +955,10 @@ def stop_call_id(fence: StopFence) -> MessageId:
     )
 
 
-def stop_receipt_id(receipt: ExecutionStopped) -> MessageId:
+def stop_receipt_id(receipt: ExecutionStopped | MissingExecution) -> MessageId:
     """R: evidence from one actual execution, including its nonce."""
+    if isinstance(receipt, MissingExecution):
+        return _stable_id(["missing_execution", stop_call_id(receipt), receipt.outcome])
     return _stable_id(
         [
             "execution_stopped",
@@ -969,7 +977,7 @@ def accept_stop_id(receipt_id: MessageId) -> MessageId:
 
 
 class MessageHeader(TypedDict):
-    protocol_version: Literal[35]
+    protocol_version: Literal[36]
     message_id: MessageId
     connection_epoch: str | None
     ack: bool

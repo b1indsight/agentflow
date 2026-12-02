@@ -10,7 +10,12 @@ import httpx
 import pytest
 from pydantic import SecretStr
 
-from app.contracts.protocol import SkillRepositorySource
+from app.contracts.protocol import (
+    Assignment,
+    SkillRepositorySource,
+    StopExecution,
+    parse_server_message,
+)
 from app.contracts.receipts import decode_result_inbox
 from app.controler.api import create_app
 from app.controler.workers.transport import serve_worker
@@ -168,6 +173,41 @@ async def remote_connection(server, worker):
         for outcome in outcomes:
             if isinstance(outcome, Exception):
                 raise outcome
+
+
+async def test_cancel_unreceived_dispatch_after_worker_restart(store, remote_flow, monkeypatch):
+    flow, server, _, worker, _ = remote_flow
+    control = ControlService(database=store.database, jobs_available=server.gateway.wake_all)
+    lost, stops = asyncio.Event(), []
+    send = QueueSocket.send_text
+
+    async def intercept(socket, raw):
+        for item in parse_server_message(raw).payload:
+            if isinstance(item, Assignment) and item.arguments.flow_id == flow.id:
+                lost.set()
+                return  # Drop the dispatch before the Worker receives it.
+            if isinstance(item, StopExecution):
+                stops.append(item.arguments)
+        await send(socket, raw)
+
+    monkeypatch.setattr(QueueSocket, "send_text", intercept)
+    async with remote_connection(server, worker):
+        await asyncio.wait_for(lost.wait(), 5)
+    control.cancel(flow)
+    intent = required(store.stops.pending("worker-1"))
+    restarted = WorkerRuntime(worker.settings)
+    inference = NamingInference()
+    monkeypatch.setattr(restarted, "infer", inference.infer)
+    monkeypatch.setattr(restarted, "inference_capability", inference.inference_capability)
+    monkeypatch.setattr("app.worker.execution.executor.WorkerExecutor.execute",
+                        AsyncMock(side_effect=RuntimeError("scripted executor exit")))
+    async with remote_connection(server, restarted):
+        await wait_until(lambda: store.stops.pending("worker-1") is None)
+        assert required(store.jobs.get_job(intent.job_id)).started_at is None
+        assert required(store.flows.get_flow_execution(flow.id)).released_at is not None
+        other = required(control.create_flow("owner/repo", 9, 42))
+        await wait_until(lambda: any(j.kind.value == "initial" and j.started_at for j in store.jobs.list_jobs(other.id)))
+        assert stops == [intent.fence()]
 
 
 async def test_console_detail_keeps_the_completed_workspace_snapshot(store, remote_flow):

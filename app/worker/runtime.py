@@ -33,7 +33,9 @@ from app.contracts.protocol import (
     FlowSearchQuery,
     FlowSearchResult,
     InitialTask,
+    MissingExecution,
     ServerMessageUnion,
+    StopFence,
     WorkerMessage,
     WorkerMessageUnion,
     call_header,
@@ -58,7 +60,7 @@ from app.worker.execution.lifecycle import WorkerExecution, WorkerProtocolError
 from app.worker.execution.permissions import FULL_ACCESS
 from app.worker.execution.workspaces import RepositoryWorkspaces
 from app.worker.health import HealthFile
-from app.worker.state.execution import ExecutionState
+from app.worker.state.execution import ExecutionState, ExecutionStateError
 from app.worker.state.file_links import FileLinks
 from app.worker.state.history_links import link_history
 from app.worker.transport.business import WorkerBusinessCallbacks
@@ -240,7 +242,7 @@ class WorkerRuntime:
             on_change=self.notify, search=self._search_flows,
         )
 
-    def execution_for(self, job_id: int, token: str | None = None) -> WorkerExecution:
+    def lookup_execution(self, job_id: int, token: str | None = None) -> WorkerExecution | None:
         """Resolve immutable job credentials, never a worker-wide current pointer."""
         for execution in self.executions.values():
             record = execution.state.load()
@@ -248,7 +250,19 @@ class WorkerRuntime:
                 if token is not None and record.assignment_token != token:
                     raise WorkerProtocolError("execution token does not match its journal")
                 return execution
-        raise WorkerProtocolError("execution journal is missing")
+        return None
+
+    def execution_for(self, job_id: int, token: str | None = None) -> WorkerExecution:
+        execution = self.lookup_execution(job_id, token)
+        if execution is None:
+            raise WorkerProtocolError("execution journal is missing")
+        return execution
+
+    def missing_stop(self, fence: StopFence) -> MissingExecution:
+        owner = self.executions.get(fence.flow_id)
+        if owner is not None and owner.state.assignment is not None and owner.state.assignment.job_id == fence.job_id:
+            raise ExecutionStateError("accepted assignment lost its journal")
+        return MissingExecution(**fence.model_dump(), outcome="not_received")
 
     def receive(self, assignment: AssignmentArguments) -> WorkerExecution:
         """Validate the supplied concrete location before recording or starting an executor."""

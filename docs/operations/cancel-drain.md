@@ -9,6 +9,10 @@
 
 ## 停止确认
 
+协议 v36 中，Worker 在启动前持久记录接单。对于未接单的分配，收到 stop 时直接返回 `not_received`，不写停止回执文件，也不清理工作区。重复 stop 或正常重启后再次收到 stop，只要仍未接单，就返回相同结果。
+
+控制端核对工作区、分配身份、启动及结果记录。接受 `not_received` 后，不再为该分配派发 stop；工作区仍受现有释放条件约束。不要删除 journal 或用不完整的快照替换运行中的 Worker 存储。
+
 同一鉴权 WebSocket 使用 wire25 的 `worker.stop` 调用及 `[停止结果 R, server.accept_stop 调用 B]`。
 请求绑定 flow、worker、job、assignment token、binding 创建时间、当前 epoch 和独立 request ID；
 控制端还核对 job 与 stop 保存的 workspace/generation 快照。停止只作用于目标 workspace 的执行。

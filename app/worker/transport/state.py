@@ -419,7 +419,15 @@ class WorkerStateCallbacks:
             raise WorkerProtocolError("stop invocation identity does not match its fence")
         assert message.connection_epoch is not None
         self._bind_epoch(message.connection_epoch)
-        execution = self.runtime.execution_for(call.arguments.job_id, call.arguments.assignment_token)
+        execution = self.runtime.lookup_execution(call.arguments.job_id, call.arguments.assignment_token)
+        if execution is None:
+            receipt = self.runtime.missing_stop(call.arguments)
+            await self.session.send(WorkerMessage(
+                **message_header(self.session.epoch), control=None, payload=[StopResult(
+                    **result_header(call.message_id, stop_receipt_id(receipt)), method="worker.stop", result=receipt,
+                )],
+            ))
+            return
         previous = self._stops.get(call.arguments.job_id)
         if previous is not None:
             if previous[0].arguments != call.arguments:

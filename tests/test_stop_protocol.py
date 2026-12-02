@@ -267,6 +267,23 @@ async def test_reconnection_during_stop_joins_executor_and_preserves_original_re
         await owner.shutdown()
 
 
+async def test_missing_journal_answers_stop_without_closing_session(tmp_path):
+    client = await worker_runtime(execution=WorkerExecution(
+        worker_id="w", executor=SimpleNamespace(), state=ExecutionState(tmp_path, 1),
+    ))
+    request = StopFence(job_id=473, flow_id=69, assignment_token="legacy", request_id="cancel")
+    before = set(tmp_path.iterdir())
+    # After a lost reply, a restarted worker can answer the same stop without a saved receipt.
+    for runtime in (client, WorkerRuntime(client.settings)):
+        connection = AckConnection(request, lost=True)
+        with pytest.raises(ConnectionError, match="ack lost"):
+            await asyncio.wait_for(run_worker(runtime, connection), 3)
+        receipt = next(item.result for item in connection.sent if isinstance(item, StopResult))
+        assert receipt.model_dump() == {**request.model_dump(), "outcome": "not_received"}
+    assert set(tmp_path.iterdir()) == before
+    assert ExecutionState(tmp_path, 69).load() is None
+
+
 async def test_restarted_worker_does_not_infer_stopped_from_absent_task(tmp_path):
     work = assignment()
     journal = ExecutionState(tmp_path, 1)
