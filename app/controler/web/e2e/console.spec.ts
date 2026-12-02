@@ -6268,6 +6268,7 @@ for (const width of [1440, 390]) {
     await expect(dialog).not.toContainText("无需 Issue");
     await expect(dialog).not.toContainText("全文原样保存");
     await expect(dialog).not.toContainText("创建后由服务器生成标题");
+    await expect(content).not.toHaveAttribute("aria-describedby");
     await expect(dialog.getByLabel("标题预览")).toHaveCount(0);
     await project.focus();
     await page.keyboard.press("Tab");
