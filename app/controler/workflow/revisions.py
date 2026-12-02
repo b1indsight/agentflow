@@ -235,16 +235,10 @@ async def verify_revision_result(
     assert result.commit_sha is not None
     if flow.installation_id is None:
         return "revision has no open verified delivery"
-    try:
-        installation = github.installation(flow.installation_id)
-        if task.purpose == "answer":
-            return await verify_answer_remote(Repository(installation, flow.repo), flow, task)
-        return await verify_revision_remote(installation, flow, task, result)
-    except GitHubError as error:
-        if error.retryable:
-            result_store.defer_verification(job, error)
-            raise ResultPending(str(error)) from error
-        return str(error)
+    installation = github.installation(flow.installation_id)
+    if task.purpose == "answer":
+        return await verify_answer_remote(Repository(installation, flow.repo), flow, task)
+    return await verify_revision_remote(installation, flow, task, result)
 
 
 def revision_plan(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Callable
 from datetime import datetime
 from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
@@ -712,7 +713,7 @@ class AssignmentStore(Repository):
             )
             InferenceStore(tx).cancel_flow_inference(flow_id)
 
-    def sweep_expired_assignments(self) -> tuple[int, int]:
+    def sweep_expired_assignments(self, on_flow_state: Callable[[Flow], None] | None = None) -> tuple[int, int]:
         """Apply pure recovery decisions under the existing worker-first transaction fence."""
 
         now = self._db.now()
@@ -764,8 +765,12 @@ class AssignmentStore(Repository):
                 " AND result_received_at IS NULL",
                 (RECOVERY_BLOCKED, actions[RecoveryAction.BLOCKED]),
             )
+            changed = set(flow_actions[RecoveryAction.REQUEUE])
             for flow_id in sorted(flow_actions[RecoveryAction.BLOCKED]):
+                before = flows[flow_id].state
                 FlowStore(tx).transition(flows[flow_id], FlowEvent.EXECUTION_UNCERTAIN, now=now)
+                if flows[flow_id].state != before:
+                    changed.add(flow_id)
             requeued_ids = [row["id"] for row in requeued_rows]
             if requeued_ids:
                 connection.execute(
@@ -776,4 +781,7 @@ class AssignmentStore(Repository):
             # A recovery timeout says nothing about whether a writer has stopped.
             # Keep every binding until explicit settlement and release; never clear
             # sibling workspace claims when one Flow's recovery window expires.
+        if on_flow_state is not None:
+            for flow_id in sorted(changed):
+                on_flow_state(flows[flow_id])
         return len(requeued_rows) + inference_requeued, inference_failed

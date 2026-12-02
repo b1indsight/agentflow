@@ -379,10 +379,14 @@ async def test_flow_stream_replays_committed_job_ends_after_last_event_id(stream
         return aclosing(streaming_console.flow_events.frames(expires, cursor))
 
     async with asyncio.timeout(5), stream() as board:
-        baseline, ready, _ = (await anext(board)).splitlines()[:3]
+        _, ready, _ = (await anext(board)).splitlines()[:3]
         assert ready == "event: ready"
-        start = baseline.removeprefix("id: ")
         await streaming_console.coordinator.fail(first, "worker failed")
+        # A control failure commits its result inbox before applying it.
+        progress, event_type, body = (await anext(board)).splitlines()[:3]
+        assert event_type == "event: flow.detail.v1"
+        assert json.loads(body.removeprefix("data: ")) == {"flow_id": flow.id, "payload": {}}
+        start = progress.removeprefix("id: ")
         frame = await anext(board)
         identity, name, data = frame.splitlines()[:3]
         last_id = identity.removeprefix("id: ")
@@ -406,7 +410,7 @@ async def test_flow_stream_replays_committed_job_ends_after_last_event_id(stream
         final = (await anext(all_events)).splitlines()[0].removeprefix("id: ")
         assert start < last_id < final
         stamp, seq, server = final.split("-", 2)
-        assert int(stamp) > 0 and int(seq) == 2 and server == start.split("-", 2)[2]
+        assert int(stamp) > 0 and int(seq) == 3 and server == start.split("-", 2)[2]
         identity, name, data = (await anext(resumed)).splitlines()[:3]
         assert identity == f"id: {final}" and name == "event: flow.status.v1"
         event = json.loads(data.removeprefix("data: "))
@@ -426,8 +430,12 @@ async def test_flow_stream_replay_window_without_database():
     async with asyncio.timeout(5):
         live = server.frames(expires)
         baseline = identity(await anext(live))
-        server.on_flow_state(flow)
-        first = identity(await anext(live))
+        server.on_flow_detail(flow.id)
+        progress = await anext(live)
+        first = identity(progress)
+        assert "event: flow.detail.v1" in progress
+        assert json.loads(progress.split("data: ")[1]) == {"flow_id": flow.id, "payload": {}}
+        assert await anext(server.frames(expires, baseline)) == progress
         for _ in range(REPLAY_LIMIT):
             server.on_flow_state(flow)
         replay = [await anext(live) for _ in range(REPLAY_LIMIT)]
@@ -1312,6 +1320,9 @@ def test_explicit_refresh_retries_stopped_sources_in_every_lifecycle(console_run
         headers = console_runtime.issuer.headers()
         assert client.get(path, headers=headers).status_code == 200
         assert client.get(path, params={"refresh": True}).status_code == 401
+        assert sync.claim() is None
+        # SSE revalidates locally many times during execution. It must not restart source scans.
+        assert client.get(f"/api/flows/{flow.id}?sync=false", headers=headers).status_code == 200
         assert sync.claim() is None
         response = client.get(path, headers=headers, params={"refresh": True})
         assert response.status_code == 200

@@ -56,6 +56,7 @@ from app.persistence.jobs import JobStore
 from app.persistence.results import ResultStore
 from app.persistence.reviews import ReviewStore
 from app.persistence.stops import StopStore
+from app.plugins import emit_hook
 
 
 class _PendingReviewFeedback(RuntimeError):
@@ -218,6 +219,7 @@ class ResultEffects:
                     definitely_unsent=definite_rejection and not uncertain,
                 )
                 if state is EffectState.FAILED:
+                    emit_hook(self.plugins, "on_flow_detail", flow_id=plan.flow_id)
                     return str(exc)
                 raise ResultPending(str(exc)) from exc
             else:

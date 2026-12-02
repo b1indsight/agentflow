@@ -41,6 +41,10 @@ class FlowEventStream:
         self._publish("flow.status.v1", flow.id, status=self._status(flow))
 
     @hookimpl
+    def on_flow_detail(self, flow_id: int) -> None:
+        self._publish("flow.detail.v1", flow_id)
+
+    @hookimpl
     def on_job_finished(self, job: Job, state: JobState, flow: Flow | None) -> None:
         if job.flow_id is not None:
             self._publish("flow.job.finished.v2", job.flow_id, job_id=job.id, kind=job.kind,

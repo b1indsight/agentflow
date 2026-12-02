@@ -16,6 +16,10 @@ class FlowHooks:
         """A business operation committed the Flow's final lifecycle state."""
 
     @hookspec
+    def on_flow_detail(self, flow_id: int) -> None:
+        """Committed execution facts changed without a complete Flow snapshot."""
+
+    @hookspec
     def on_job_finished(self, job: Job, state: JobState, flow: Flow | None) -> None:
         """A known Job finished; include the resulting Flow when the caller has it."""
 

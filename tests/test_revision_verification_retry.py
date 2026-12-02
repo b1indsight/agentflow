@@ -2,6 +2,7 @@
 
 import asyncio
 from datetime import timedelta
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -9,9 +10,11 @@ from githubkit import GitHub as SDK
 
 from app.contracts.result_models import ResultPending
 from app.domain.models import JobState
-from app.github import GitHubApp, Installation, PullRequest
+from app.github import GitHubApp, GitHubError, GitHubErrorKind, Installation, Issue, PullRequest
 from app.github import repositories as repo_api
+from app.persistence.console import ConsoleStore
 from app.persistence.store import Store
+from app.plugins.hookspecs import hookimpl
 from tests.github import NATIVE_FETCH_REF, NATIVE_PULL_REQUEST_REFETCH
 from tests.test_coordinator import coordinator
 from tests.test_github_client import settings
@@ -61,3 +64,49 @@ async def test_result_verification_honors_retry_after_across_restart(store, pend
         assert restarted.jobs.get_job(job.id).verify_next_at is None
     finally:
         restarted.close()
+
+
+async def test_verification_recovery_publishes_before_github_write_backoff(store, pending_revision, monkeypatch):
+    # A delayed write leaves the result pending, so no job-finished event can clear the verification warning.
+    flow, job, task, github, subject = pending_revision
+    github.sha = "revision"
+    accept(store, job, verified_result(task, commit_sha="revision", remote_sha="revision"))
+    notices = []
+
+    class Observer:
+        @hookimpl
+        def on_flow_detail(self, flow_id):
+            notices.append((flow_id, ConsoleStore(store.database).detail(flow_id).reason))
+
+    subject.plugins.register(Observer())
+    with monkeypatch.context() as patch:
+        error = GitHubError(GitHubErrorKind.TRANSIENT, "verify")
+        patch.setattr(PullRequest, "refetch", AsyncMock(side_effect=error))
+        with pytest.raises(ResultPending, match="verify"):
+            await subject.results.apply(job.id)
+    deadline = store.jobs.get_job(job.id).verify_next_at
+    assert deadline is not None
+    monkeypatch.setattr(store.database, "_clock", lambda: deadline)
+
+    async def limited_comment(issue, body):
+        assert len(notices) == 2 and "尚未完成校验与应用" in notices[1][1]
+        raise GitHubError(GitHubErrorKind.RATE_LIMITED, "comment", request_rejected=True)
+
+    monkeypatch.setattr(Issue, "comment", limited_comment)
+    with pytest.raises(ResultPending, match="comment"):
+        await subject.results.apply(job.id)
+    # Replaying the frozen plan while the write is deferred must not publish another transition.
+    with pytest.raises(ResultPending):
+        await subject.results.apply(job.id)
+    assert [flow_id for flow_id, _ in notices] == [flow.id, flow.id]
+    assert "结果校验暂时失败" in notices[0][1]
+
+
+async def test_permanent_verification_failure_is_applied_without_backoff(store, pending_revision, monkeypatch):
+    _, job, task, _, subject = pending_revision
+    accept(store, job, verified_result(task, commit_sha="revision", remote_sha="revision"))
+    error = GitHubError(GitHubErrorKind.PERMISSION, "verify", status_code=403)
+    monkeypatch.setattr(PullRequest, "refetch", AsyncMock(side_effect=error))
+    assert await subject.results.apply(job.id) is JobState.FAILED
+    assert store.results.get_plan(job.id).error == str(error)
+    assert store.jobs.get_job(job.id).verify_next_at is None

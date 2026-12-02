@@ -46,7 +46,7 @@ from app.domain.models import (
     TriageVerdict,
 )
 from app.domain.review_models import BatchState
-from app.github import GitHubApp
+from app.github import GitHubApp, GitHubError
 from app.github.console import Observation
 from app.persistence.activity import ActivityStore
 from app.persistence.database import Database
@@ -210,10 +210,17 @@ class ResultApplication:
         job = self.jobs.get_job(job_id)
         if job is None:
             raise ValueError(f"job {job_id} disappeared")
-        revision_error = await verify_revision_result(
-            job, github=self.github, database=self.database, flows=self.flows,
-            deliveries=self.deliveries, result_store=self.result_store,
-        )
+        try:
+            revision_error = await verify_revision_result(
+                job, github=self.github, database=self.database, flows=self.flows,
+                deliveries=self.deliveries, result_store=self.result_store,
+            )
+        except GitHubError as error:
+            if error.retryable:
+                if self.result_store.defer_verification(job, error):
+                    emit_hook(self.plugins, "on_flow_detail", flow_id=job.required_flow_id)
+                raise ResultPending(str(error)) from error
+            revision_error = str(error)
         with self.flows.locked(job.required_flow_id) as context:
             tx = context.database
             result_store_tx = self.result_store.using(tx)
@@ -226,11 +233,14 @@ class ResultApplication:
             if current.result_payload is None or current.result_digest is None:
                 raise ValueError("result application requires a persisted terminal message")
             plan = result_store_tx.get_plan(job_id)
+            cleared_backoff = plan is None and current.verify_next_at is not None
             if plan is None:
                 plan = self._prepare(tx, flow, current, revision_error)
                 result_store_tx.prepare(plan)
             if plan.digest != current.result_digest:
                 raise ValueError("result plan digest conflicts with inbox")
+        if cleared_backoff:
+            emit_hook(self.plugins, "on_flow_detail", flow_id=plan.flow_id)
         failure = await self.effects.run(plan)
         if failure and plan.archive_notice is not None:
             # A permission failure is retryable notification work, never a reversal

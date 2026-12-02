@@ -111,6 +111,7 @@ class ServerRuntime:
         )
         self.feedback_reconciler = FeedbackReconciler(
             github,
+            on_flow_state=self.service.notify_flow_state,
             settle_seconds=self.settings.settle_seconds,
             interval=self.settings.reconcile_interval_seconds,
             batch_size=self.settings.reconcile_batch_size,
@@ -216,7 +217,7 @@ class ServerRuntime:
         while True:
             await asyncio.sleep(self.settings.worker_sweep_interval)
             try:
-                requeued, failed = self.assignments.sweep_expired_assignments()
+                requeued, failed = self.assignments.sweep_expired_assignments(self.service.notify_flow_state)
                 self.metrics.expired.labels("requeued").inc(requeued)
                 self.metrics.expired.labels("failed").inc(failed)
                 if requeued or failed:
@@ -244,7 +245,11 @@ class ServerRuntime:
 
     def _settle_reviews(self) -> None:
         self.service.dispatch_pending_inputs()
-        if self.reviews.claim_due():
+        batches = self.reviews.claim_due()
+        for batch in batches:
+            if batch.job_id is not None:
+                self.coordinator.notify_flow_detail(batch.flow_id)
+        if batches:
             self.gateway.wake_all()
 
         if self._triage_task is None or self._triage_task.done():
