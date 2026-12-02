@@ -45,7 +45,7 @@ class FlowEventStream:
         self._publish("flow.detail.v1", flow_id)
 
     def notify_resync(self) -> None:
-        self._append(READY)
+        self._schedule(READY)
 
     @hookimpl
     def on_job_finished(self, job: Job, state: JobState, flow: Flow | None) -> None:
@@ -55,8 +55,11 @@ class FlowEventStream:
 
     def _publish(self, event: str, flow_id: int, **payload: object) -> None:
         data = json.dumps({"flow_id": flow_id, "payload": payload})
+        self._schedule(f"event: {event}\ndata: {data}\n\n")
+
+    def _schedule(self, frame: str) -> None:
         with suppress(RuntimeError):  # A worker thread can finish after serve shuts down.
-            self._loop.call_soon_threadsafe(self._append, f"event: {event}\ndata: {data}\n\n")
+            self._loop.call_soon_threadsafe(self._append, frame)
 
     def _append(self, frame: str) -> None:
         self._ms = max(self._ms, time_ns() // 1_000_000)

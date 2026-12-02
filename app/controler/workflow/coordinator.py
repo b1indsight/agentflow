@@ -122,8 +122,7 @@ class JobCoordinator:
                 reviews_tx.invalidate_context(batch, context)
                 return
             reviews_tx.record_decision(batch, decision.model_copy(update={"verdict": verdict}))
-            queued = verdict.verdict in {Verdict.ANSWER, Verdict.REVISE}
-            if queued:
+            if verdict.verdict in {Verdict.ANSWER, Verdict.REVISE}:
                 job = jobs_tx.enqueue_job(locked.flow, JobKind.REVISION,
                     {"batch_id": batch.id, "instruction": verdict.instruction,
                      "purpose": verdict.verdict.value})
@@ -132,8 +131,6 @@ class JobCoordinator:
                 reviews_tx.complete(batch.id,
                     BatchState.COMPLETED if verdict.verdict is Verdict.IGNORE else BatchState.WAITING,
                     list(batch.feedback) if verdict.verdict is Verdict.IGNORE else [])
-        if queued:
-            emit_hook(self.plugins, "on_flow_state", flow=locked.flow)
         emit_hook(self.plugins, "on_review", flow=flow)
 
     async def prepare_for_assignment(

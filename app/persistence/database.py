@@ -110,6 +110,8 @@ def _pending_schema_updates(connection: Connection[Row], relations: dict[str, st
             old_refresh = connection.execute(
                 "SELECT 1 FROM pg_proc WHERE oid=to_regprocedure('console_refresh(bigint,boolean)')"
                 " AND strpos(prosrc,'diagnostic_fields')>0"
+                " AND EXISTS (SELECT 1 FROM pg_proc WHERE oid=to_regprocedure('console_fact_changed()')"
+                " AND strpos(prosrc,'THEN RETURN NULL;')>0)"
             ).fetchone() is None
             if old_refresh:
                 updates.append(CONSOLE_REFRESH)

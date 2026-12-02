@@ -964,7 +964,11 @@ function DetailPanel({
               </button>
             </div>
           )}
-          {error && <p role="alert">刷新 Flow 失败：{error}</p>}
+          {error && (
+            <p role="alert" className="my-2 wrap-anywhere text-destructive">
+              刷新 Flow 失败：{error}
+            </p>
+          )}
           <div className="detail-head-full" hidden={compactHead}>
             <button
               className="btn mobile-nav"

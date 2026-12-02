@@ -112,7 +112,6 @@ class ServerRuntime:
         )
         self.feedback_reconciler = FeedbackReconciler(
             github,
-            on_flow_state=self.service.notify_flow_state,
             settle_seconds=self.settings.settle_seconds,
             interval=self.settings.reconcile_interval_seconds,
             batch_size=self.settings.reconcile_batch_size,
@@ -220,7 +219,7 @@ class ServerRuntime:
         while True:
             await asyncio.sleep(self.settings.worker_sweep_interval)
             try:
-                requeued, failed = self.assignments.sweep_expired_assignments(self.service.notify_flow_state)
+                requeued, failed = self.assignments.sweep_expired_assignments()
                 self.metrics.expired.labels("requeued").inc(requeued)
                 self.metrics.expired.labels("failed").inc(failed)
                 if requeued or failed:

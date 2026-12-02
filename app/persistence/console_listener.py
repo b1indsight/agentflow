@@ -35,7 +35,9 @@ class ConsoleListener:
                             continue
                         if flow_id > 0:
                             notify_detail(flow_id)
-            except (psycopg.OperationalError, psycopg.InterfaceError):
-                logger.warning("Console LISTEN disconnected; retrying in {} seconds", delay)
+            except (psycopg.Error, OSError) as error:
+                logger.warning("Console LISTEN failed ({}); retrying in {} seconds", type(error).__name__, delay)
+            else:
+                logger.warning("Console LISTEN reached EOF; retrying in {} seconds", delay)
             await asyncio.sleep(delay)
             delay = min(30, delay * 2)

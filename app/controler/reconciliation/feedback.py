@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
 
 from loguru import logger
 from pydantic import BaseModel, ConfigDict, model_validator
 
 from app.controler.reconciliation.ci import queue_ci_revision
-from app.domain.models import DeliveryState, Flow, JobKind, ReviewItemKind
+from app.domain.models import DeliveryState, JobKind, ReviewItemKind
 from app.domain.review_models import FeedbackUpdate
 from app.github import (
     Batch,
@@ -65,13 +64,11 @@ class FeedbackReconciler:
         github: GitHubApp,
         *,
         settle_seconds: float,
-        on_flow_state: Callable[[Flow], None] | None = None,
         interval: float = 300,
         batch_size: int = 64,
         concurrency: int = 4,
         database: Database,
     ) -> None:
-        self.on_flow_state = on_flow_state
         self.database = database
         self.deliveries = DeliveryStore(database)
         self.reconcile_store = ReconcileStore(database)
@@ -190,10 +187,9 @@ class FeedbackReconciler:
                         if len(current_ids) < len(page.items):
                             diagnostic = "historical or undated Issue comments ignored"
                         updates = [item for item in updates if item.github_id in current_ids]
-                queued = False
                 if check.source == "ci":
                     if ci is not None:
-                        queued = queue_ci_revision(tx, fresh, *ci)
+                        queue_ci_revision(tx, fresh, *ci)
                 elif threads is None:
                     reviews_tx.observe_feedback(flow.id, flow.current_attempt_id, updates, boundary, self.settle_seconds)
                 else:
@@ -205,8 +201,6 @@ class FeedbackReconciler:
                     diagnostic or ("scan incomplete; continuation saved" if following else None),
                     complete=not threads.limitations if threads is not None else True,
                 )
-            if queued and self.on_flow_state is not None:
-                self.on_flow_state(fresh)
         except GitHubError as error:
             delay = retry_delay(check.failures + 1, self.database.now(), error)
             if error.kind not in {GitHubErrorKind.TRANSIENT, GitHubErrorKind.RATE_LIMITED}:

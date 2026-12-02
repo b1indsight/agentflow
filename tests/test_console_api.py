@@ -389,7 +389,9 @@ async def test_flow_stream_replays_committed_job_ends_after_last_event_id(stream
         return aclosing(streaming_console.flow_events.frames(expires, cursor))
 
     async with asyncio.timeout(5), stream() as board:
-        start = (await anext(board)).splitlines()[0].removeprefix("id: ")
+        baseline, ready, _ = (await anext(board)).splitlines()[:3]
+        assert ready == "event: ready"
+        start = baseline.removeprefix("id: ")
         await streaming_console.coordinator.fail(first, "worker failed")
         finished = await _next_event(board, "flow.job.finished.v2")
         last_id = finished.splitlines()[0].removeprefix("id: ")
@@ -408,9 +410,17 @@ async def test_flow_stream_replays_committed_job_ends_after_last_event_id(stream
         assert await _next_event(replay, "flow.job.finished.v2") == finished
         final = await _next_event(resumed, "flow.status.v1")
         assert await _next_event(replay, "flow.status.v1") == final
-        assert start < last_id < final.splitlines()[0].removeprefix("id: ")
+        final_id = final.splitlines()[0].removeprefix("id: ")
+        assert start < last_id < final_id
+        stamp, seq, server = final_id.split("-", 2)
+        assert int(stamp) > 0 and int(seq) >= 2 and server == start.split("-", 2)[2]
         event = json.loads(final.split("data: ")[1])
         assert event["payload"]["status"]["lifecycle"] == store.flows.get_flow(flow.id).state == "archived"
+    async with asyncio.timeout(5), stream(last_id.replace(server, str(uuid4()))) as reset:
+        frame = await anext(reset)
+        reset_id = frame.splitlines()[0].removeprefix("id: ")
+        assert reset_id >= final_id
+        assert frame == f"id: {reset_id}\nevent: ready\ndata: {{}}\n\n"
 
 
 async def test_flow_stream_replay_window_without_database():
@@ -440,12 +450,15 @@ async def test_flow_stream_replay_window_without_database():
         assert await anext(server.frames(expires, baseline)) == f"id: {head}\nevent: ready\ndata: {{}}\n\n"
         ready = await anext(FlowEventStream().frames(expires, head))
         assert "event: ready" in ready and identity(ready) != baseline
-        # A live tab and a disconnected tab must both see the listening gap before new detail.
+        # The final pre-disconnect detail and the first post-reconnect detail bracket the reset.
+        server.notify_detail(flow.id)
         server.notify_resync()
         server.notify_detail(flow.id)
+        prior = await anext(live)
+        assert "event: flow.detail.v1" in prior
         reset = await anext(live)
-        assert "event: ready" in reset and identity(reset) > head
-        assert await anext(server.frames(expires, head)) == reset
+        assert "event: ready" in reset and head < identity(prior) < identity(reset)
+        assert await anext(server.frames(expires, identity(prior))) == reset
         assert "event: flow.detail.v1" in await anext(live)
 
 
@@ -474,12 +487,53 @@ async def test_console_listener_shutdown_closes_idle_autocommit_session(monkeypa
     resync.assert_not_called()
 
 
+@pytest.mark.parametrize("failure", [OSError(), psycopg.DatabaseError(), None], ids=["socket", "database", "eof"])
+async def test_console_listener_resyncs_and_delivers_after_reconnect(monkeypatch, failure):
+    # Both a broken socket and a finished notification iterator leave a gap in the replay stream.
+    first, second = AsyncMock(), AsyncMock()
+    for connection in (first, second):
+        connection.__aenter__.return_value = connection
+        connection.execute.return_value.fetchone.return_value = ("console_flow_test",)
+
+    async def before_disconnect():
+        yield SimpleNamespace(payload="17")
+        if failure is not None:
+            raise failure
+
+    async def after_reconnect():
+        yield SimpleNamespace(payload="23")
+        await asyncio.Event().wait()
+
+    first.notifies, second.notifies = before_disconnect, after_reconnect
+    monkeypatch.setattr(psycopg.AsyncConnection, "connect", AsyncMock(side_effect=[first, second]))
+    backoff = AsyncMock()
+    monkeypatch.setattr(asyncio, "sleep", backoff)
+    received: asyncio.Queue[int | str] = asyncio.Queue()
+    async with asyncio.timeout(2), asyncio.TaskGroup() as tasks:
+        task = tasks.create_task(ConsoleListener("scoped database").run(
+            received.put_nowait, lambda: received.put_nowait("ready"),
+        ))
+        assert [await received.get() for _ in range(3)] == [17, "ready", 23]
+        task.cancel()
+    assert task.cancelled()
+    backoff.assert_awaited_once_with(1)
+    first.__aexit__.assert_awaited_once()
+    second.__aexit__.assert_awaited_once()
+
+
 async def test_flow_stream_notifies_committed_projection_changes(streaming_console, store, monkeypatch):
     from app.controler.console import events
 
     assert events.KEEP_ALIVE_SECONDS == 15
     monkeypatch.setattr(events, "KEEP_ALIVE_SECONDS", 0.1)
     async with asyncio.timeout(10), aclosing(streaming_console.flow_events.frames(int(time.time()) + 60)) as stream:
+        async def expect_detail(flow_id):
+            frame = await anext(stream)
+            while frame.startswith(":"):
+                frame = await anext(stream)
+            assert frame.splitlines()[1] == "event: flow.detail.v1"
+            assert json.loads(frame.split("data: ")[1]) == {"flow_id": flow_id, "payload": {}}
+
         assert "event: ready" in await anext(stream)
         assert await anext(stream) == ": keep-alive\n\n"
         # An independent writer commits multiple changes to one Flow in a single transaction.
@@ -487,8 +541,7 @@ async def test_flow_stream_notifies_committed_projection_changes(streaming_conso
             flow = ControlService(database=tx).create_flow("owner/repo", 7, None)
             assert flow is not None
             assert await anext(stream) == ": keep-alive\n\n"
-        frame = await _next_event(stream, "flow.detail.v1")
-        assert json.loads(frame.split("data: ")[1]) == {"flow_id": flow.id, "payload": {}}
+        await expect_detail(flow.id)
 
         # Neither an aborted title change nor an idempotent update has anything to publish.
         with pytest.raises(RuntimeError, match="rollback"), store.connection() as conn:
@@ -502,10 +555,18 @@ async def test_flow_stream_notifies_committed_projection_changes(streaming_conso
         observation = Observation(key="issue:7", source="issue.description", kind="description", author="owner",
                                   title="Issue title", occurred_at=flow.created_at, updated_at=flow.created_at)
         assert ActivityStore(store.database).append(flow.id, observation)
-        assert json.loads((await _next_event(stream, "flow.detail.v1")).split("data: ")[1])["flow_id"] == flow.id
+        await expect_detail(flow.id)
         # The next distinct Flow fences all prior commits, including the title update.
         sentinel = store.flows.create_flow("owner/repo", 9, None)
-        assert json.loads((await _next_event(stream, "flow.detail.v1")).split("data: ")[1])["flow_id"] == sentinel.id
+        await expect_detail(sentinel.id)
+
+        # Both commands commit a projection. Only serve's command publishes a board status.
+        ControlService(database=store.database).cancel(flow)
+        await expect_detail(flow.id)
+        streaming_console.service.cancel(sentinel)
+        status = await _next_event(stream, "flow.status.v1")
+        data = json.loads(status.split("data: ")[1])
+        assert data["flow_id"] == sentinel.id and data["payload"]["status"]["lifecycle"] == "archived"
 
 
 async def test_flow_stream_isolates_schemas_and_resyncs_after_listener_loss(streaming_console, store):

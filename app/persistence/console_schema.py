@@ -102,7 +102,9 @@ $$ LANGUAGE plpgsql;
 CREATE OR REPLACE FUNCTION console_fact_changed() RETURNS TRIGGER AS $$
 DECLARE identity BIGINT;
 BEGIN
- IF TG_TABLE_NAME='flows' THEN identity=NEW.id;
+ IF TG_TABLE_NAME='flows' THEN
+   IF TG_OP='DELETE' THEN RETURN NULL; END IF;
+   identity=NEW.id;
  ELSIF TG_TABLE_NAME='result_effects' THEN
  SELECT flow_id INTO identity FROM jobs WHERE id=CASE WHEN TG_OP='DELETE' THEN OLD.job_id ELSE NEW.job_id END;
  ELSE identity=CASE WHEN TG_OP='DELETE' THEN OLD.flow_id ELSE NEW.flow_id END;

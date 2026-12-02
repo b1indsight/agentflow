@@ -479,10 +479,9 @@ async def test_handler_cleanup_joins_communication_before_presence_and_propagate
 
     def record_disconnect(repository, worker_id, reason=None, connection_epoch=""):
         assert joined.is_set()
-        changed = disconnected(repository, worker_id, reason, connection_epoch)
+        disconnected(repository, worker_id, reason, connection_epoch)
         if failure == "database":
             raise ConnectionError("database disconnect failed")
-        return changed
 
     monkeypatch.setattr(WorkerStore, "worker_disconnected", record_disconnect)
     handler, socket = server_runtime(), ClosingSocket()

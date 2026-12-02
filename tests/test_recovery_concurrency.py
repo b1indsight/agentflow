@@ -209,8 +209,8 @@ async def test_runtime_sweeps_continue_while_result_recovery_waits(store, monkey
         settled.set()
         return result
 
-    def sweep_expired(on_flow_state):
-        result = sweep(on_flow_state)
+    def sweep_expired():
+        result = sweep()
         lease.set()
         return result
 

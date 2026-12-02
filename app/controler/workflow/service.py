@@ -125,7 +125,6 @@ class ControlService:
                 flow, JobKind.INITIAL,
                 payload={"issue_number": issue_number} if issue_number is not None else {},
             )
-        self.notify_flow_state(flow)
         self._jobs_available()
         logger.info("flow {} created (queued) for {}", flow.id, repo)
         return flow
@@ -225,7 +224,6 @@ class ControlService:
                 payload={"issue_number": resumed.issue_number}
                 if resumed.issue_number is not None else {},
             )
-        self.notify_flow_state(resumed)
         self._jobs_available()
         return resumed
 
@@ -336,18 +334,15 @@ class ControlService:
             inputs.record(fresh, request_id, instruction)
             queued = self._queue_agent_inputs(tx, fresh, request_id)
         if queued:
-            self.notify_flow_state(fresh)
             self._jobs_available()
 
     def dispatch_pending_inputs(self) -> None:
         """Recover queued messages after a busy execution settles or the controller restarts."""
         for flow_id in AgentInputStore(self.database).ready_flows():
             with self.flows.locked(flow_id) as context:
-                flow = context.flow
-                if flow is None or not self._queue_agent_inputs(context.database, flow):
-                    continue
-            self.notify_flow_state(flow)
-            self._jobs_available()
+                queued = context.flow and self._queue_agent_inputs(context.database, context.flow)
+            if queued:
+                self._jobs_available()
 
     def _queue_agent_inputs(self, tx: Database, flow: Flow, request_id: str | None = None) -> bool:
         if flow.archive_reason or flow.state not in {FlowState.REVIEW, FlowState.BLOCKED}:

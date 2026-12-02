@@ -46,7 +46,7 @@ from app.domain.models import (
     TriageVerdict,
 )
 from app.domain.review_models import BatchState
-from app.github import GitHubApp, GitHubError
+from app.github import GitHubApp
 from app.github.console import Observation
 from app.persistence.activity import ActivityStore
 from app.persistence.database import Database
@@ -210,16 +210,10 @@ class ResultApplication:
         job = self.jobs.get_job(job_id)
         if job is None:
             raise ValueError(f"job {job_id} disappeared")
-        try:
-            revision_error = await verify_revision_result(
-                job, github=self.github, database=self.database, flows=self.flows,
-                deliveries=self.deliveries, result_store=self.result_store,
-            )
-        except GitHubError as error:
-            if error.retryable:
-                self.result_store.defer_verification(job, error)
-                raise ResultPending(str(error)) from error
-            revision_error = str(error)
+        revision_error = await verify_revision_result(
+            job, github=self.github, database=self.database, flows=self.flows,
+            deliveries=self.deliveries, result_store=self.result_store,
+        )
         with self.flows.locked(job.required_flow_id) as context:
             tx = context.database
             result_store_tx = self.result_store.using(tx)

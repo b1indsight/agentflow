@@ -1155,11 +1155,6 @@ svg {
 .detail-head-full[hidden] {
   display: none;
 }
-.detail-head > [role="alert"] {
-  margin: 8px 0;
-  color: var(--destructive);
-  overflow-wrap: anywhere;
-}
 .detail-head.compact {
   padding: 6px 14px;
 }
