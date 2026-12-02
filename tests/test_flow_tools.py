@@ -219,19 +219,27 @@ async def test_github_rate_limit_is_returned_as_retryable(
     assert store.deliveries.get_tool_call(fresh_tool_request.arguments.call_id).response is None
 
 
-async def test_new_call_cannot_change_existing_pr_arguments(store, prepared_initial, fresh_tool_request):
+@pytest.mark.parametrize("bound", [False, True])
+async def test_open_pr_retry_reuses_prepared_or_bound_delivery(store, prepared_initial, fresh_tool_request, bound):
+    # A restarted agent can describe the same push differently after its first receipt was lost.
     flow, subject, github, _, _ = prepared_initial
     before = store.deliveries.get_delivery(flow.id)
+    if bound:
+        before.state, before.pr_number, before.url = DeliveryState.OPEN, 17, "https://github.com/owner/repo/pull/17"
+        store.deliveries.update_delivery(before)
     conflicting = fresh_tool_request.model_copy(update={
         "arguments": fresh_tool_request.arguments.model_copy(update={
-            "arguments": {"title": "Different", "body": "Body"},
+            "arguments": {"title": "Different", "body": "Reworded"},
         }),
     })
     response = await subject.tools.execute(conflicting, worker_id="worker-a", connection_epoch="epoch")
-    assert response.result is None and response.error_kind is FlowToolErrorKind.CONFLICT
-    assert response.error == "flow.open_pr arguments conflict with the existing delivery"
+    assert response.error is None and response.result.head_sha == before.head_sha
+    if bound:
+        assert response.result.status == "opened" and response.result.pr_number == 17 and response.result.url == before.url
+    else:
+        assert response.result.status == "prepared"
     assert store.deliveries.get_delivery(flow.id) == before
-    assert store.deliveries.get_tool_call(conflicting.arguments.call_id) is None
+    assert store.deliveries.get_tool_call(conflicting.arguments.call_id).response == response.result
     assert github.opened == []
 
 

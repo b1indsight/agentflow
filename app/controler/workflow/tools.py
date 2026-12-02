@@ -179,15 +179,6 @@ class FlowToolService:
                 FlowToolErrorKind.INVALID_REQUEST,
                 "flow.open_pr body must be a string",
             )
-        title = title.strip()
-        body = self._closing_body(body, flow.issue_number)
-        if (delivery.title is not None and delivery.title != title) or (
-            delivery.body is not None and delivery.body != body
-        ):
-            raise FlowToolRejected(
-                FlowToolErrorKind.CONFLICT,
-                "flow.open_pr arguments conflict with the existing delivery",
-            )
         try:
             call, _ = self.deliveries.reserve_tool_call(
                 call_id=arguments.call_id,
@@ -255,11 +246,14 @@ class FlowToolService:
                     )
                 prepared_response: DeliveryReceipt = self._delivery_response(delivery)
             else:
-                delivery.state = DeliveryState.OPENING
-                delivery.head_sha = remote.sha
-                delivery.title = title
-                delivery.body = body
-                deliveries_tx.update_delivery(delivery)
+                if delivery.state is not DeliveryState.OPENING or delivery.head_sha != remote.sha:
+                    delivery.state = DeliveryState.OPENING
+                    delivery.head_sha = remote.sha
+                    if delivery.title is None:
+                        delivery.title = title.strip()
+                    if delivery.body is None:
+                        delivery.body = self._closing_body(body, flow.issue_number)
+                    deliveries_tx.update_delivery(delivery)
                 prepared_response = PreparedDelivery(
                     status="prepared", head_sha=remote.sha, delivery_version=delivery.version,
                 )
