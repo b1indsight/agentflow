@@ -226,6 +226,8 @@ test.beforeEach(async ({ page }) => {
     });
     if (url.pathname === "/api/flow-events")
       return route.fulfill({ status: 204 });
+    if (url.pathname === "/api/settings/values/worker-agents")
+      return route.fulfill({ json: { workers: [] } });
     if (url.pathname === "/api/repos")
       return route.fulfill({ json: pageOf([flow.repo]) });
     if (url.pathname === "/api/flows")

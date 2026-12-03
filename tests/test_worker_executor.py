@@ -24,7 +24,6 @@ from app.domain.models import (
     VcsKind,
 )
 from app.worker.coding_agent import AgentPrompt, CodingAgent, cli_prompt
-from app.worker.execution.amp_agent import AmpCodingAgent
 from app.worker.execution.executor import InitialCodingOutput, WorkerExecutor
 from app.worker.execution.lifecycle import WorkerExecution
 from app.worker.execution.vcs import VcsOutcome
@@ -166,14 +165,16 @@ async def test_initial_exit_zero_without_a_declared_backend_is_a_failure(
     assert "missing VCS backend" in result.last_message
 
 
-async def test_selected_cli_unavailable_does_not_fall_back_to_default(tmp_path, initial_workspace, monkeypatch):
+async def test_selected_cli_unavailable_does_not_fall_back_to_default(tmp_path, initial_workspace):
     journal, pool = initial_workspace
     task = journal.assignment.task
     task.coding_agent = "amp"
-    monkeypatch.setattr("app.worker.execution.amp_agent.AMP_BIN", str(tmp_path / "missing-amp"))
+    selected = RecordingAgent()
+    selected.backend = "amp"
+    selected.finish = AsyncMock(side_effect=FileNotFoundError("amp"))
     default = RecordingAgent()
     executor = WorkerExecutor(tmp_path, default, worker_id="worker-1", state=journal, workspaces=pool,
-                              allowed_agents={"amp": AmpCodingAgent(trusted_host=True)})
+                              allowed_agents={"amp": selected})
     result = await executor.execute(task, assignment_secret(), tool_caller=RecordingToolCaller())
     assert result.exit_code != 0 and result.failure_detail == "amp execution unavailable"
     assert not default.started and not default.resumed
