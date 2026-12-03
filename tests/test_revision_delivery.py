@@ -331,14 +331,14 @@ async def test_fetch_snapshot_remains_the_baseline_when_remote_changes_before_ag
     async def advance_after_fetch(*args, **kwargs):
         if "fetch" in args and f"refs/heads/{task.branch}" in args:
             assert kwargs["cwd"] != repo
-            assert kwargs["environment"]["AGENTFLOW_PUSH_TOKEN"] == "fresh-token"
+            assert "AGENTFLOW_PUSH_TOKEN" not in kwargs["environment"]
             assert "AGENTFLOW_WORKER_TOKEN" not in kwargs["environment"]
             assert all("fresh-token" not in arg and "stale-secret" not in arg for arg in args)
             # Resolve credentials offline with the actual fetch flags: a later command-line
             # helper reset used to erase the assignment helper despite its environment presence.
             resolved = await asyncio.to_thread(
                 subprocess.run, (*args[:args.index("fetch")], "credential", "fill"),
-                input="protocol=https\nhost=github.com\n\n", cwd=kwargs["cwd"],
+                input="protocol=https\nhost=github.com\npath=owner/repo.git\n\n", cwd=kwargs["cwd"],
                 env=kwargs["environment"], capture_output=True, text=True, check=False,
             )
             assert resolved.returncode == 0, resolved.stderr
@@ -512,7 +512,8 @@ async def test_revision_verifies_real_git_delivery(revision_workspace, monkeypat
     if behavior in {"dirty", "push"}:
         # Count the initial delivery and this revision's new line, even when it was not committed.
         assert result.workspace_diff.model_dump() == {"added": 2, "deleted": 0, "modified": 0}
-    assert agent.calls[0][1].github.token.get_secret_value() == "fresh-token"
+    assert agent.calls[0][1].github.repository == task.repo
+    assert not Path(agent.calls[0][1].github.endpoint).exists()
     assert "flow.open_pr" not in agent.calls[0][2]
     if success:
         assert result.clean_worktree and result.commit_sha == result.remote_sha

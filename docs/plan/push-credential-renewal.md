@@ -19,3 +19,7 @@ Worker 在任务生命周期内通过私有本地凭据服务向 Git helper、`g
 **范围与取舍：** 不引入固定 24 小时上限、长期 PAT、定时签发或控制端私钥下放。只更新 Worker 内存无法改变子进程继承的环境，因此凭据必须在 Git、jj 和 gh 实际使用时获取。保留原任务派发签发和独立的 skills 只读凭据；这次变更不承诺一次跨越令牌有效期的网络传输永不失败。实现时更新[身份与权限架构](../architecture/github-app.md)、[首次交付](../feature-walkthroughs/first-delivery.md)和[部署说明](../deployment/README.md)，用实际子进程与假签发端验证交付及拒绝路径。
 
 ## 2. 方案变更记录
+
+### [001] 运行中的凭据请求走 Worker 协议 v37
+
+编码进程通过每次任务独立的 Unix socket 取证，控制端从已绑定的任务读取签发范围。GitHub 签发期间，控制连接继续处理同一 Worker 的心跳和停止指令；交付 token 前再核对分配。升级时需协调更新两端，原有数据库和工作区不需要迁移。参见[签发边界](../architecture/github-app.md#a5-密钥管理)和[验收路径](../feature-walkthroughs/first-delivery.md#路径一有明确改动需要你审阅)。

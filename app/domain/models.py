@@ -409,10 +409,21 @@ class GitHubCapability:
 
 
 @dataclass(frozen=True)
+class PushCredentialAccess:
+    """Task-local socket and client key, never the GitHub installation credential."""
+
+    endpoint: str
+    client_key: SecretStr = field(repr=False)
+    repository: str
+    bot_login: str
+    bot_user_id: int
+
+
+@dataclass(frozen=True)
 class CodingExecutionContext:
     """Ephemeral per-run capabilities; never persist or log this value."""
 
-    github: GitHubCapability | None = None
+    github: PushCredentialAccess | None = None
     mcp_url: str | None = None
     mcp_token: SecretStr | None = None
     images: tuple[str, ...] = ()

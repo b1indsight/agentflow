@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Literal
 from uuid import uuid4
 
-from pydantic import TypeAdapter, ValidationError
+from pydantic import SecretStr, TypeAdapter, ValidationError
 
 from app.contracts.protocol import (
     ArchiveTask,
@@ -52,6 +52,8 @@ class ExecutionState:
         self._legacy = worker_root / "assignment-journal.json"
         self._selection_path = self.directory / "current.json"
         self.assignment: AssignmentArguments | None = None
+        # Any issued token may be echoed much later in the agent's terminal output.
+        self.renewed_tokens: set[SecretStr] = set()
 
     @property
     def path(self) -> Path:
@@ -209,13 +211,13 @@ class ExecutionState:
                 result=outcome,
             )
         if assignment.secret is not None:
-            terminal = type(terminal).model_validate_json(
-                terminal.model_dump_json().replace(
-                    assignment.secret.push.token.get_secret_value(),
-                    "[REDACTED]",
-                )
-            )
+            serialized = terminal.model_dump_json()
+            tokens = self.renewed_tokens | {assignment.secret.push.token}
+            for value in sorted((token.get_secret_value() for token in tokens), key=len, reverse=True):
+                serialized = serialized.replace(value, "[REDACTED]")
+            terminal = type(terminal).model_validate_json(serialized)
         self.record_terminal(terminal)
+        self.renewed_tokens.clear()
         return terminal
 
     def load(self) -> ExecutionRecord | None:
@@ -299,6 +301,7 @@ class ExecutionState:
             ),
         )
         self._write(record)
+        self.renewed_tokens.clear()
         self.assignment = assignment
         return record
 
@@ -315,6 +318,7 @@ class ExecutionState:
         record.acknowledged = False
         record.retire_after_ack = False
         self._write(record)
+        self.renewed_tokens.clear()
 
     def acknowledge_stop(self, accepted: StopFence) -> None:
         record = self._required()

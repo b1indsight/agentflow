@@ -257,16 +257,12 @@ class JobCoordinator:
         flow = self.flows.get_flow(job.required_flow_id)
         if flow is None or flow.installation_id is None:
             raise ValueError("coding assignment has no GitHub installation")
-        capability = await self.github.installation(flow.installation_id).create_push_capability(flow.repo)
-        return AssignmentSecret(
-            push=PushSecret(
-                token=capability.token,
-                repository=capability.repository,
-                expires_at=capability.expires_at,
-                bot_login=capability.bot_login,
-                bot_user_id=capability.bot_user_id,
-            )
-        )
+        return AssignmentSecret(push=await self.issue_push_secret(flow.installation_id, flow.repo))
+
+    async def issue_push_secret(self, installation_id: int, repository: str) -> PushSecret:
+        """Mint the same repository-only grant for dispatch and for fenced renewal."""
+        capability = await self.github.installation(installation_id).create_push_capability(repository)
+        return PushSecret.model_validate(capability, from_attributes=True)
 
     def mark_started(self, job: Job, task: ExecutionTask, worker_id: str) -> None:
         flow = self.flows.get_flow(job.required_flow_id)

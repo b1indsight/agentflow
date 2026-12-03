@@ -107,7 +107,7 @@ def assignment_secret() -> AssignmentSecret:
         push=PushSecret(
             token=SecretStr("push-token"),
             repository="owner/repo",
-            expires_at=datetime.now(UTC) + timedelta(minutes=5),
+            expires_at=datetime.now(UTC) + timedelta(hours=1),
             bot_login="agentflow[bot]", bot_user_id=7654321,
         )
     )
@@ -299,8 +299,8 @@ async def test_initial_correction_does_not_cross_execution_authority(
 ):
     journal, pool = initial_workspace
     secret = assignment_secret()
-    clock = Mock(wraps=datetime)
-    monkeypatch.setattr("app.worker.execution.gh.datetime", clock)
+    clock = Mock(return_value=datetime.now(UTC))
+    monkeypatch.setattr("app.worker.execution.push_credentials.utcnow", clock)
     if boundary == "lost-during-verification":
         async def lost_assignment(context, backend):
             from app.worker.execution.vcs import VcsVerificationError
@@ -323,7 +323,7 @@ async def test_initial_correction_does_not_cross_execution_authority(
                 journal.assignment = None
             elif boundary == "capability-expired":
                 # The adapter call may consume the remaining lifetime of the frozen capability.
-                clock.now.return_value = secret.push.expires_at + timedelta(seconds=1)
+                clock.return_value = secret.push.expires_at + timedelta(seconds=1)
             return result
 
         async def resume(self, session_id, prompt, **kwargs):
@@ -389,10 +389,25 @@ async def test_initial_bootstrap_push_mcp_and_final_verification_share_current_c
     authenticated = []
     deliveries: list[VcsOutcome] = []
     run = vcs._run
+    secret = assignment_secret()
+    clock = Mock(return_value=datetime.now(UTC))
+    monkeypatch.setattr("app.worker.execution.push_credentials.utcnow", clock)
+    late = secret.push.expires_at + timedelta(hours=24)
+    renewed = secret.push.model_copy(update={"token": SecretStr("renewed-token"),
+                                              "expires_at": late + timedelta(hours=1)})
+
+    async def check_helper(environment, expected):
+        filled = await asyncio.to_thread(
+            subprocess.run, ["git", "credential", "fill"], env=environment, cwd=tmp_path,
+            input="protocol=https\nhost=github.com\npath=owner/repo.git\n\n", capture_output=True, text=True,
+        )
+        assert filled.returncode == 0, filled.stderr
+        assert f"password={expected}\n" in filled.stdout
 
     async def offline(*args, **kwargs):
         if "clone" in args or "ls-remote" in args:
-            assert kwargs["environment"]["AGENTFLOW_PUSH_TOKEN"] == "push-token"
+            assert "AGENTFLOW_PUSH_TOKEN" not in kwargs["environment"]
+            await check_helper(kwargs["environment"], "push-token" if "clone" in args else "renewed-token")
             authenticated.append("clone" if "clone" in args else "verify")
             args = tuple(str(remote) if value == "https://github.com/owner/repo.git" else value
                          for value in args)
@@ -401,7 +416,11 @@ async def test_initial_bootstrap_push_mcp_and_final_verification_share_current_c
     class Agent(RecordingAgent):
         async def start(self, task, cwd, *, output_schema=None, context=None, model=None,
                         effort=None, max_output_bytes=None):
-            assert context.github.token.get_secret_value() == "push-token"
+            from app.worker.execution.credentials import git_credential_environment
+
+            # The original coding process first needs GitHub after 25 hours of local work.
+            clock.return_value = late
+            await check_helper(vcs._vcs_environment() | git_credential_environment(context.github), "renewed-token")
             _git("checkout", "-b", "flow/issue-8", cwd=cwd)
             (cwd / "README.md").write_text("implemented\n")
             _git("add", ".", cwd=cwd)
@@ -424,8 +443,8 @@ async def test_initial_bootstrap_push_mcp_and_final_verification_share_current_c
     })
     agent = Agent()
     result = await WorkerExecutor(root, agent, worker_id="worker-1", state=journal,
-                                  workspaces=pool).execute(
-        journal.assignment.task, assignment_secret(), tool_caller=Caller(),
+                                  workspaces=pool, renew=AsyncMock(return_value=renewed)).execute(
+        journal.assignment.task, secret, tool_caller=Caller(),
     )
     assert isinstance(result, InitialTaskResult)
     assert len(agent.started) == 1 and not agent.resumed

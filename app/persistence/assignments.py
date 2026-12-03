@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
@@ -63,6 +64,16 @@ _ELIGIBLE_JOB = (
     " WHERE held.current_job_id=prior.id)))"
 )
 
+
+
+@dataclass(frozen=True)
+class PushCredentialScope:
+    """Signing target and workspace binding that must still match before delivery."""
+
+    installation_id: int
+    repo: str
+    workspace: str
+    generation: int
 
 
 class AssignmentStore(Repository):
@@ -425,6 +436,31 @@ class AssignmentStore(Repository):
                 (job_id, JobState.RUNNING, worker_id, connection_epoch, token, worker_id, connection_epoch),
             ).fetchone()
         return row is not None
+
+    def push_credential_scope(
+        self, job_id: int, worker_id: str, token: str, epoch: str,
+    ) -> PushCredentialScope | None:
+        """Read signing authority in one snapshot without renewing or recovering the lease."""
+        with self._db.connection() as conn:
+            return conn.cursor(row_factory=class_row(PushCredentialScope)).execute(
+                "SELECT f.installation_id,f.repo,j.workspace,j.generation FROM jobs j"
+                " JOIN flows f ON f.id=j.flow_id JOIN attempts a ON a.id=f.current_attempt_id AND a.id=j.attempt_id"
+                " JOIN workers owner ON owner.worker_id=j.assigned_worker_id AND owner.repository IS NULL"
+                " JOIN workers slot ON slot.worker_id=owner.worker_id AND slot.repository=f.repo"
+                " AND slot.workspace=j.workspace AND slot.generation=j.generation AND slot.current_job_id=j.id"
+                " JOIN flow_executions e ON e.flow_id=f.id AND e.worker_id=owner.worker_id"
+                " AND e.workspace=slot.workspace AND e.generation=slot.generation AND e.released_at IS NULL"
+                " WHERE j.id=%s AND j.assigned_worker_id=%s AND j.assignment_token=%s AND owner.connection_epoch=%s"
+                " AND owner.execute AND owner.status IN ('online','busy') AND slot.inventory_epoch=owner.connection_epoch"
+                " AND j.kind IN ('initial','revision') AND j.state='running' AND j.started_at IS NOT NULL"
+                " AND j.result_received_at IS NULL AND j.lease_expires_at>%s"
+                " AND NOT f.history_only AND f.state IN ('queued','running','review') AND f.archive_reason IS NULL"
+                " AND f.installation_id IS NOT NULL AND a.delivery_state IS DISTINCT FROM 'closed'"
+                " AND a.delivery_state IS DISTINCT FROM 'merged'"
+                " AND NOT EXISTS (SELECT 1 FROM execution_stops s WHERE s.flow_id=f.id"
+                " AND (s.state<>'confirmed' OR (s.job_id=j.id AND s.assignment_token=j.assignment_token)))",
+                (job_id, worker_id, token, epoch, self._db.now()),
+            ).fetchone()
 
     def record_assignment_result(
         self,

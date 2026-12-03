@@ -2,15 +2,26 @@
 
 import json
 import re
+import shlex
+import sys
 from collections.abc import Iterable, Mapping
+from contextvars import ContextVar
+from pathlib import Path
 
 from pydantic import SecretStr
+
+from app.domain.models import PushCredentialAccess
+
+# A turn may echo a token long after rotation. Keep exact redactions in task memory only.
+push_redactions: ContextVar[list[SecretStr] | None] = ContextVar("push_redactions", default=None)
+PUSH_CLIENT = shlex.join((sys.executable, "-I", str(Path(__file__).resolve().with_name("push_client.py"))))
 
 
 def credential_values(environment: Mapping[str, str]) -> tuple[str, ...]:
     """Known CLI and worker secrets, longest first so a shared prefix cannot mask a longer key."""
     keys = ("GEMINI_API_KEY", "GOOGLE_API_KEY", "AMP_API_KEY", "OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN",
-            "AGENTFLOW_WORKER_TOKEN", "AGENTFLOW_PUSH_TOKEN", "AGENTFLOW_MCP_TOKEN", "GH_TOKEN", "GITHUB_TOKEN")
+            "AGENTFLOW_WORKER_TOKEN", "AGENTFLOW_PUSH_TOKEN", "AGENTFLOW_PUSH_KEY", "AGENTFLOW_MCP_TOKEN",
+            "GH_TOKEN", "GITHUB_TOKEN")
     return tuple(sorted({value for key in keys if (value := environment.get(key))}, key=len, reverse=True))
 
 
@@ -28,10 +39,34 @@ def inherited_agent_environment(source: Mapping[str, str]) -> dict[str, str]:
     }
 
 
-def git_credential_environment(push_token: SecretStr | None) -> dict[str, str]:
+def push_client_environment(access: PushCredentialAccess) -> dict[str, str]:
+    """Pass only the socket address, repository binding and task-local client key."""
+    return {"AGENTFLOW_PUSH_SOCKET": access.endpoint, "AGENTFLOW_PUSH_REPO": access.repository,
+            "AGENTFLOW_PUSH_KEY": access.client_key.get_secret_value()}
+
+
+def git_credential_environment(push_token: PushCredentialAccess | SecretStr | None) -> dict[str, str]:
     """Supply the current capability without placing a token in argv or repository config."""
     if push_token is None:
         return {}
+    if isinstance(push_token, PushCredentialAccess):
+        config = [
+            ("credential.https://github.com.useHttpPath", "true"),
+            ("credential.helper", ""),
+            ("credential.helper", f"!{PUSH_CLIENT} git"),
+            ("credential.https://github.com.username", "x-access-token"),
+        ]
+        # URL-specific Authorization headers can win over a generic empty http.extraHeader.
+        for suffix in ("", ".git"):
+            http = f"http.https://github.com/{push_token.repository}{suffix}"
+            config.extend([(f"{http}.extraHeader", ""), (f"{http}.emptyAuth", "false"),
+                           (f"{http}.proactiveAuth", "basic")])
+        env = push_client_environment(push_token) | {
+            "GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "/bin/false", "GIT_CONFIG_COUNT": str(len(config)),
+        }
+        for i, (key, value) in enumerate(config):
+            env[f"GIT_CONFIG_KEY_{i}"], env[f"GIT_CONFIG_VALUE_{i}"] = key, value
+        return env
     return {
         "AGENTFLOW_PUSH_TOKEN": push_token.get_secret_value(),
         "GIT_TERMINAL_PROMPT": "0",
@@ -46,7 +81,7 @@ def git_credential_environment(push_token: SecretStr | None) -> dict[str, str]:
 
 
 _SECRET_PATTERN = re.compile(
-    r"\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|sgamp_[A-Za-z0-9_-]+|sk-[A-Za-z0-9_-]{16,})"
+    r"\b(?:gh[pousr]_[A-Za-z0-9_.-]+|github_pat_[A-Za-z0-9_]+|(?:sgamp|afpush)_[A-Za-z0-9_-]+|sk-[A-Za-z0-9_-]{16,})"
 )
 _BEARER_PATTERN = re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/-]+")
 # Escaped quotes cannot open a JSON literal; skip them when an unterminated string fails.
@@ -57,7 +92,9 @@ _JSON_STRING = re.compile(
 
 def redact_agent_text(value: str, secrets: Iterable[str] = ()) -> str:
     """Redact plaintext and escaped JSON strings without parsing entire documents."""
-    secrets = tuple(secret for secret in secrets if secret)
+    secrets = tuple(sorted({secret for secret in secrets if secret}
+                           | {token.get_secret_value() for token in push_redactions.get() or ()},
+                           key=len, reverse=True))
 
     def literal(match: re.Match[str]) -> str:
         raw = match.group()

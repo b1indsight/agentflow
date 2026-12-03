@@ -34,12 +34,15 @@ from app.contracts.protocol import (
     ProtocolError,
     ProvisionError,
     ProvisionResult,
+    PushSecret,
     RecoveryDecision,
     RecoveryDescriptor,
     RecoveryRejected,
     RecoveryRejectedArguments,
     Register,
     Registered,
+    RenewPushCredential,
+    RenewPushCredentialResult,
     RepositoryDemand,
     ResultAcceptance,
     ServerMessage,
@@ -79,7 +82,7 @@ from app.controler.workflow.tools import FlowToolService
 from app.domain.inference_models import InferenceFailure
 from app.domain.models import Job, JobKind, JobState, WorkerRecord
 from app.github import GitHubError
-from app.persistence.assignments import AssignmentStore
+from app.persistence.assignments import AssignmentStore, PushCredentialScope
 from app.persistence.database import Database
 from app.persistence.deliveries import DeliveryStore
 from app.persistence.inference import InferenceStore
@@ -126,6 +129,7 @@ class ServerCallbacks:
         self.worker: WorkerRecord | None = None
         self.current: dict[int, tuple[Job, str, ExecutionTask | None]] = {}
         self.preparing: dict[int, tuple[Job, str, asyncio.Task[AssignmentArguments | PreparationState]]] = {}
+        self._renewals: dict[int, tuple[RenewPushCredential, PushCredentialScope, asyncio.Task[PushSecret]]] = {}
         self.inference_current: Job | None = None
         self.inference_cancelling = False
         self.starting: set[int] = set()
@@ -162,6 +166,8 @@ class ServerCallbacks:
     def bind(self, routes: Dispatcher[WorkerMessageUnion]) -> None:
         self.routes = routes
         routes.register("server.execution_started", Started, self.on_started)
+        routes.register("worker.renew_push_credential", RenewPushCredential, self.on_renew_push_credential)
+        routes.before_wait(self._deliver_renewals)
         self.flow.bind(routes)
         routes.register("server.accept_result", AcceptResultRequest, self.on_accept_result)
         routes.register("server.accept_stop", AcceptStop, self.on_accept_stop)
@@ -334,7 +340,7 @@ class ServerCallbacks:
                     break
                 task = asyncio.create_task(self._prepare_assignment(claimed, token))
                 self.preparing[claimed.id] = claimed, token, task
-                task.add_done_callback(self._preparation_ready)
+                task.add_done_callback(self._background_ready)
             else:
                 self.session.wake()
         await self._poll_inference()
@@ -393,16 +399,18 @@ class ServerCallbacks:
             raise ProtocolViolation("provision result belongs to another repository")
         self._finish_provision(call, reply.error, retryable=reply.error is ProvisionError.FILESYSTEM_ERROR)
 
-    def _preparation_ready(self, task: asyncio.Task) -> None:
+    def _background_ready(self, task: asyncio.Task) -> None:
         if not task.cancelled():
             task.exception()
         self.session.wake()
 
     async def aclose(self) -> None:
-        tasks = [task for _, _, task in self.preparing.values()]
+        tasks: list[asyncio.Task] = [task for _, _, task in self.preparing.values()]
+        tasks.extend(task for _, _, task in self._renewals.values())
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        self._renewals.clear()
 
     async def _poll_inference(self) -> None:
         """The same driver claims a second slot; provider work never runs in this callback."""
@@ -481,7 +489,8 @@ class ServerCallbacks:
         liveness = not self._inference_heartbeat(message) or (not self.current and not self.stopping)
         self._refresh_receive = liveness and message.connection_epoch == self.epoch and (
             message.control is not None
-            or any(item.execution() is not None for item in message.payload)
+            or any(item.execution() is not None and not isinstance(item, RenewPushCredential)
+                   for item in message.payload)
         )
         if (
             message.control is None
@@ -536,6 +545,48 @@ class ServerCallbacks:
             raise ProtocolViolation("critical protocol payload rejected; recovery required")
         if self._refresh_receive:
             self.receive_deadline = asyncio.get_running_loop().time() + self.heartbeat_timeout
+
+    async def on_renew_push_credential(self, item: RenewPushCredential, message: WorkerMessageUnion) -> None:
+        """Admit bounded signing work without holding up this worker's heartbeats and stops."""
+        job_id, token = item.execution()
+        self._validate_active(job_id, token)
+        error = "inactive coding assignment"
+        if job_id in self._renewals or len(self._renewals) >= MAX_PAYLOAD_ITEMS:
+            error = "push credential renewal busy"
+        elif self.register.execute and job_id not in self.stopping:
+            scope = self.assignments.push_credential_scope(job_id, self.worker_id, token, self.epoch)
+            if scope is not None:
+                task = asyncio.create_task(self.coordinator.issue_push_secret(scope.installation_id, scope.repo))
+                self._renewals[job_id] = item, scope, task
+                task.add_done_callback(self._background_ready)
+                return
+        await self._send(RenewPushCredentialResult(**result_header(item.message_id), method=item.method, error=error))
+
+    async def _deliver_renewals(self) -> None:
+        """Only the serial driver delivers completed grants, fenced at the actual write."""
+        for job_id, (item, scope, task) in tuple(self._renewals.items()):
+            if not task.done():
+                continue
+            del self._renewals[job_id]
+            header = result_header(item.message_id)
+            try:
+                secret = task.result()
+            except GitHubError:
+                error = "push credential unavailable"
+            else:
+                token = item.arguments.assignment_token
+                reply = RenewPushCredentialResult(**header, method=item.method, secret=secret)
+                if await self.session.send(
+                    ServerMessage(**message_header(self.epoch), control=None, payload=[reply]),
+                    is_current=partial(self._renewal_current, job_id, token, scope),
+                ):
+                    continue
+                error = "inactive coding assignment"
+            await self._send(RenewPushCredentialResult(**header, method=item.method, error=error))
+
+    def _renewal_current(self, job_id: int, token: str, scope: PushCredentialScope) -> bool:
+        return (job_id not in self.stopping and self._matches_current(job_id, token)
+                and self.assignments.push_credential_scope(job_id, self.worker_id, token, self.epoch) == scope)
 
     async def on_started(self, item: Started, message: WorkerMessageUnion) -> None:
         job_id = item.arguments.job_id

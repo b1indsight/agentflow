@@ -4,6 +4,7 @@ import asyncio
 import subprocess
 from collections.abc import Mapping
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
 
 import httpx
@@ -21,13 +22,14 @@ from app.controler.api import create_app
 from app.controler.workers.transport import serve_worker
 from app.controler.workflow.service import ControlService
 from app.domain.models import AgentModelSettings, DeliveryState, FlowState, JobState
-from app.github import GitHubError, GitHubErrorKind, RemoteRef
+from app.github import GitHubError, GitHubErrorKind, Installation, RemoteRef
 from app.github import pull_requests as pr_api
 from app.github import repositories as repo_api
 from app.persistence.records import required
 from app.persistence.settings import SettingsStore, TextSetting
 from app.worker.config import WorkerSettings
 from app.worker.execution import skills
+from app.worker.execution.credentials import git_credential_environment
 from app.worker.execution.vcs import VcsVerificationError, _required_stdout
 from app.worker.runtime import WorkerRuntime
 from tests.access import AccessIssuer
@@ -173,6 +175,36 @@ async def remote_connection(server, worker):
         for outcome in outcomes:
             if isinstance(outcome, Exception):
                 raise outcome
+
+
+async def test_running_worker_obtains_replacement_over_current_connection(store, remote_flow, monkeypatch):
+    flow, server, _, worker, agent = remote_flow
+    start = agent.start
+    issue = Installation.create_push_capability
+    clock = datetime.now(UTC)
+    monkeypatch.setattr("app.worker.execution.push_credentials.utcnow", lambda: clock)
+
+    async def mint(installation, repo):
+        cap = await issue(installation, repo)
+        return cap.model_copy(update={"expires_at": clock + timedelta(hours=1),
+                                      "token": SecretStr(f"test-token-{clock.date()}")})
+
+    async def delayed_push(task, cwd, *, context, **kwargs):
+        nonlocal clock
+        clock += timedelta(hours=25)
+        filled = await asyncio.to_thread(
+            subprocess.run, ["git", "credential", "fill"], cwd=cwd, env=git_credential_environment(context.github),
+            input="url=https://github.com/owner/repo.git\n\n", capture_output=True, text=True, check=True,
+        )
+        assert f"password=test-token-{clock.date()}\n" in filled.stdout
+        return await start(task, cwd, context=context, **kwargs)
+
+    monkeypatch.setattr(Installation, "create_push_capability", mint)
+    monkeypatch.setattr(agent, "start", delayed_push)
+    async with remote_connection(server, worker):
+        await wait_until(lambda: store.jobs.list_jobs(flow.id)[0].result_applied_at is not None)
+        assert required(store.flows.get_flow(flow.id)).state is FlowState.REVIEW
+        assert len(agent.started) == 1
 
 
 async def test_cancel_unreceived_dispatch_after_worker_restart(store, remote_flow, monkeypatch):

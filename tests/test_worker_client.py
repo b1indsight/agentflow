@@ -4,6 +4,7 @@ from unittest.mock import Mock
 
 import httpx
 import pytest
+from pydantic import SecretStr
 
 from app.contracts.conversation import HistoryPage
 from app.contracts.protocol import (
@@ -376,13 +377,16 @@ async def test_completion_between_register_and_resume_is_persisted_without_reexe
 async def test_worker_redacts_echoed_push_capability_before_journal_and_wire(tmp_path, fails):
     class EchoingExecutor:
         async def execute(self, task, secret=None, *, tool_caller=None):
+            state.renewed_tokens.add(SecretStr("rotated-secret"))
+            message = "command echoed push-secret and rotated-secret"
             if fails:
-                raise RuntimeError("command echoed push-secret")
-            return InitialTaskResult(session_id="session", last_message="push-secret", exit_code=0)
+                raise RuntimeError(message)
+            return InitialTaskResult(session_id="session", last_message=message, exit_code=0)
 
     class InspectJournal(ExecutionState):
         def record_terminal(self, terminal):
             assert "push-secret" not in terminal.model_dump_json()
+            assert "rotated-secret" not in terminal.model_dump_json()
             return super().record_terminal(terminal)
 
     state = InspectJournal(tmp_path, 3)
