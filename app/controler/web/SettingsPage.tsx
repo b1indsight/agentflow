@@ -407,149 +407,157 @@ export function SettingsPage({
             设置
           </h1>
         </div>
-        <section aria-labelledby={`${id}-models`}>
-          <div className="settings-catalog-heading">
-            <h2 id={`${id}-models`}>Code agent 模型</h2>
-            <Button
-              type="button"
-              className="btn"
-              size="icon"
-              aria-label="刷新模型目录"
-              title="刷新模型目录"
-              disabled={catalogLoading || loading || pending}
-              onClick={() => void readCatalog()}
-            >
-              <RefreshCw aria-hidden="true" />
-            </Button>
-          </div>
-          <div aria-live="polite" className="settings-catalog-notice">
-            {catalogLoading ? (
-              "正在读取模型目录…"
-            ) : catalogError ? (
-              <span className="settings-error">{catalogError}</span>
-            ) : (
-              agents.map((agent) => {
-                const group = catalog?.[agent];
-                if (!group || (group.status === "ok" && group.models.length))
-                  return null;
-                const label = labels[agent];
-                const message = {
-                  ok: "目录未返回模型",
-                  partial: "模型目录部分可用",
-                  unavailable: "模型目录不可用",
-                }[group.status];
-                return (
-                  <div key={agent}>
-                    {label} {message}
-                  </div>
-                );
-              })
-            )}
-          </div>
-          <form
-            onSubmit={(event) => {
-              event.preventDefault();
-              void submit();
-            }}
-            aria-busy={pending}
-          >
-            {renderAgentRows("coding")}
-            <div className="settings-model-group">
-              <h3>工具模型</h3>
-              <p className="settings-catalog-notice">
-                用于命名、评审推理等辅助任务；未指定时沿用各后端原生默认。
-              </p>
-              {renderAgentRows("utility")}
-            </div>
-            <div className="settings-feedback">
-              <p role="status" aria-live="polite">
-                {pending
-                  ? "正在保存，请勿重复提交…"
-                  : loading
-                    ? "正在读取设置…"
-                    : write.kind === "notice"
-                      ? write.message
-                      : dirty
-                        ? "未保存修改"
-                        : ""}
-              </p>
-              {write.kind === "notice" && dirty && <p>未保存修改</p>}
-              {readError && (
-                <p className="settings-error" role="alert">
-                  {readError}
-                </p>
-              )}
-              {(write.kind === "error" ||
-                write.kind === "conflict" ||
-                write.kind === "unknown") && (
-                <p className="settings-error" role="alert">
-                  {write.message}
-                </p>
-              )}
-            </div>
-            {showServer && saved && (
-              <section className="settings-server" aria-label="服务器当前设置">
-                <h3>服务器当前设置 · 版本 {saved.revision}</h3>
-                <dl>
-                  {agents.map((agent) =>
-                    slots.map((slot) => {
-                      const { modelKey, effortKey, serverSuffix } =
-                        slotMeta[slot];
-                      const entry = saved.models[agent];
-                      return (
-                        <Fragment key={`${slot}-${agent}`}>
-                          <dt>
-                            {labels[agent]}
-                            {serverSuffix}
-                          </dt>
-                          <dd>
-                            {entry?.[modelKey] ?? defaultModelLabel(agent)} /{" "}
-                            {formatEffort(entry?.[effortKey])}
-                          </dd>
-                        </Fragment>
-                      );
-                    }),
-                  )}
-                </dl>
+        <form
+          className="settings-models"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void submit();
+          }}
+          aria-busy={pending}
+        >
+          {slots.map((slot) => (
+            <section key={slot} aria-labelledby={`${id}-${slot}-models`}>
+              <div className="settings-catalog-heading">
+                <h2
+                  id={`${id}-${slot}-models`}
+                  title={
+                    slot === "utility"
+                      ? "用于命名、评审推理等辅助任务；未指定时沿用各后端原生默认。"
+                      : undefined
+                  }
+                >
+                  {slot === "coding" ? "Code agent 模型" : "工具模型"}
+                </h2>
                 <Button
                   type="button"
                   className="btn"
-                  disabled={pending || loading || locked}
-                  onClick={() => {
-                    edits.current++;
-                    setDraft(draftFrom(saved.models, catalog));
-                    setShowServer(false);
-                    setWrite({ kind: "idle" });
-                  }}
+                  size="icon"
+                  aria-label={
+                    slot === "coding" ? "刷新模型目录" : "刷新工具模型目录"
+                  }
+                  title="刷新模型目录"
+                  disabled={catalogLoading || loading || pending}
+                  onClick={() => void readCatalog()}
                 >
-                  <Check aria-hidden="true" />
-                  使用服务器设置
+                  <RefreshCw aria-hidden="true" />
                 </Button>
-              </section>
+              </div>
+              <div
+                aria-live={slot === "coding" ? "polite" : undefined}
+                className="settings-catalog-notice"
+              >
+                {catalogLoading ? (
+                  "正在读取模型目录…"
+                ) : catalogError ? (
+                  <span className="settings-error">{catalogError}</span>
+                ) : (
+                  agents.map((agent) => {
+                    const group = catalog?.[agent];
+                    if (
+                      !group ||
+                      (group.status === "ok" && group.models.length)
+                    )
+                      return null;
+                    const label = labels[agent];
+                    const message = {
+                      ok: "目录未返回模型",
+                      partial: "模型目录部分可用",
+                      unavailable: "模型目录不可用",
+                    }[group.status];
+                    return (
+                      <div key={agent}>
+                        {label} {message}
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+              <div className="settings-model-rows">{renderAgentRows(slot)}</div>
+            </section>
+          ))}
+          <div className="settings-feedback">
+            <p role="status" aria-live="polite">
+              {pending
+                ? "正在保存，请勿重复提交…"
+                : loading
+                  ? "正在读取设置…"
+                  : write.kind === "notice"
+                    ? write.message
+                    : dirty
+                      ? "未保存修改"
+                      : ""}
+            </p>
+            {write.kind === "notice" && dirty && <p>未保存修改</p>}
+            {readError && (
+              <p className="settings-error" role="alert">
+                {readError}
+              </p>
             )}
-            <SettingActions
-              submitLabel={pending ? "正在保存…" : "保存设置"}
-              disabled={
-                !saved ||
-                !dirty ||
-                pending ||
-                loading ||
-                locked ||
-                missingEffort
-              }
-            >
+            {(write.kind === "error" ||
+              write.kind === "conflict" ||
+              write.kind === "unknown") && (
+              <p className="settings-error" role="alert">
+                {write.message}
+              </p>
+            )}
+          </div>
+          {showServer && saved && (
+            <section className="settings-server" aria-label="服务器当前设置">
+              <h3>服务器当前设置 · 版本 {saved.revision}</h3>
+              <dl>
+                {agents.map((agent) =>
+                  slots.map((slot) => {
+                    const { modelKey, effortKey, serverSuffix } =
+                      slotMeta[slot];
+                    const entry = saved.models[agent];
+                    return (
+                      <Fragment key={`${slot}-${agent}`}>
+                        <dt>
+                          {labels[agent]}
+                          {serverSuffix}
+                        </dt>
+                        <dd>
+                          {entry?.[modelKey] ?? defaultModelLabel(agent)} /{" "}
+                          {formatEffort(entry?.[effortKey])}
+                        </dd>
+                      </Fragment>
+                    );
+                  }),
+                )}
+              </dl>
               <Button
                 type="button"
                 className="btn"
-                disabled={loading || pending}
-                onClick={() => void read()}
+                disabled={pending || loading || locked}
+                onClick={() => {
+                  edits.current++;
+                  setDraft(draftFrom(saved.models, catalog));
+                  setShowServer(false);
+                  setWrite({ kind: "idle" });
+                }}
               >
-                <RefreshCw aria-hidden="true" />
-                {write.kind === "unknown" ? "回读核对" : "重新读取设置"}
+                <Check aria-hidden="true" />
+                使用服务器设置
               </Button>
-            </SettingActions>
-          </form>
-        </section>
+            </section>
+          )}
+          <SettingActions
+            submitLabel={pending ? "正在保存…" : "保存设置"}
+            disabled={
+              !saved || !dirty || pending || loading || locked || missingEffort
+            }
+          >
+            <Button
+              type="button"
+              className="btn"
+              disabled={loading || pending}
+              onClick={() => void read()}
+            >
+              <RefreshCw aria-hidden="true" />
+              {write.kind === "unknown" ? "回读核对" : "重新读取设置"}
+            </Button>
+          </SettingActions>
+        </form>
         <WorkerAgentSettings refresh={refresh} />
         <SkillRepositorySetting refresh={refresh} />
         <FontSettings />

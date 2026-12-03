@@ -33,15 +33,18 @@ async def test_catalog_unions_live_workers_and_survives_partial_failure(server_r
         assert (await http.get(path)).status_code == 401
         http.headers.update(issuer.headers())
         assert (await http.get(path)).json()["codex"] == {"status": "unavailable", "models": []}
-        for i, (agent, responses) in enumerate((
-            ("codex", [[model("a"), model("b", "low", "ultra")], [model("d")]]),
-            ("amp", [[model("e", "none", "minimal", "max")], []]),
-            ("agy", [[model("gemini", "high", "low")], []]),
-            ("codex", [[model("b", "high"), model("c")], CatalogUnavailable()]),
+        # One worker allows all three agents but starts with agy. Non-startup
+        # catalogs must survive a sibling's failure and merge across workers.
+        for i, catalogs in enumerate((
+            {"codex": [[model("a"), model("b", "low", "ultra")], [model("d")]],
+             "amp": [[model("e", "none", "minimal", "max")], CatalogUnavailable()],
+             "agy": [[model("gemini", "high", "low")], []]},
+            {"codex": [[model("b", "high"), model("c")], CatalogUnavailable()]},
         )):
             worker = WorkerRuntime(WorkerSettings(worker_id=f"w{i}", worker_token="worker-secret",
-                                   allowed_coding_agents=(agent,), serve_ws_url="wss://unused", worker_root=tmp_path / str(i)))
-            monkeypatch.setattr(worker._agents[agent], "discover_models", AsyncMock(side_effect=responses))
+                                   allowed_coding_agents=tuple(catalogs), serve_ws_url="wss://unused", worker_root=tmp_path / str(i)))
+            for agent, responses in catalogs.items():
+                monkeypatch.setattr(worker._agents[agent], "discover_models", AsyncMock(side_effect=responses))
             await stack.enter_async_context(remote_connection(runtime, worker))
             await wait_until(lambda worker=worker: worker._connected)
         before = (await http.get("/api/settings")).json()
@@ -52,7 +55,10 @@ async def test_catalog_unions_live_workers_and_survives_partial_failure(server_r
         assert {m["id"]: sorted(m["efforts"]) for m in first["codex"]["models"]} == {
             "a": [], "b": ["high", "low"], "c": [],
         }
-        assert (await http.get(path)).json()["codex"] == {
+        second = (await http.get(path)).json()
+        assert second["amp"] == {"status": "unavailable", "models": []}
+        assert second["agy"] == {"status": "ok", "models": []}
+        assert second["codex"] == {
             "status": "partial", "models": [model("d").model_dump()],
         }
         assert (await http.get("/api/settings")).json() == before

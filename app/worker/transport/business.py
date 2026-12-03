@@ -23,7 +23,6 @@ from app.contracts.protocol import (
     result_header,
 )
 from app.worker.execution.lifecycle import PendingToolCall, WorkerExecution, WorkerProtocolError
-from app.worker.model_catalog import CatalogUnavailable
 
 if TYPE_CHECKING:
     from app.worker.runtime import WorkerRuntime
@@ -64,19 +63,15 @@ class WorkerBusinessCallbacks:
     async def on_catalog(self, call: CatalogQuery, message: ServerMessageUnion) -> None:
         if not self.ready() or len(self._queries) >= 2:
             await self._send_query(CatalogResult(**result_header(call.message_id), method=call.method,
-                                                 models=None), message.connection_epoch)
+                                                 catalogs={}), message.connection_epoch)
             return
         task = asyncio.create_task(self._read_catalog(call))
         self._queries[task] = message.connection_epoch
         task.add_done_callback(self._query_completed)
 
     async def _read_catalog(self, call: CatalogQuery) -> CatalogResult:
-        try:
-            models = await self.runtime.coding_agent.discover_models()
-        except CatalogUnavailable:
-            models = None
         return CatalogResult(**result_header(call.message_id), method=call.method,
-                             models=models if models is not None and len(models) <= 1024 else None)
+                             catalogs=await self.runtime.discover_catalogs())
 
     def _query_completed(self, task: asyncio.Task[ConversationResult | CatalogResult]) -> None:
         if not task.cancelled():
