@@ -4344,7 +4344,14 @@ test("paged revision context folds without hiding the current request", async ({
   page,
 }) => {
   const file = `/api/files/${"a".repeat(32)}`;
-  const prefix = `<agentflow_context>\n<![CDATA[\n# Previous summary\n说明评论路由。\n\n![上轮截图](${file}#name=preview.png)\n]]>\n</agentflow_`;
+  // Codex places attachment wrappers before the context marker in image revisions.
+  const attachments = [1, 2]
+    .map(
+      (n) =>
+        `<image name=[Image #${n}] path="/tmp/image ${n}.png">\n[image]\n</image>\n`,
+    )
+    .join("");
+  const prefix = `${attachments}<agentflow_context>\n<![CDATA[\n# Previous summary\n说明评论路由。\n\n![上轮截图](${file}#name=preview.png)\n]]>\n</agentflow_`;
   await page.route(`**${file}`, (route) =>
     route.fulfill({
       body: Buffer.from(
