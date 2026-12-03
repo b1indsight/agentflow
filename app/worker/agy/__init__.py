@@ -201,6 +201,8 @@ class AgyAgent(CodingAgent):
                     args.extend(["--add-dir", str(images)])
                     extra = "\n\nRead the supplied task images:\n" + "\n".join(map(str, paths))
                     text = add_backend_instructions(text, extra)
+                for skill_dir in dict.fromkeys(context.skill_dirs):
+                    args.extend(["--add-dir", str(skill_dir)])
             try:
                 process = await run_cli_process([*args, "-p", text], cwd=cwd, env=environment,
                                                 timeout=self.timeout, timeout_kind="idle")
