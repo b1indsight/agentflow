@@ -23,7 +23,9 @@ AgentFlow 在[执行修订](../../app/worker/execution/executor.py#L386-L399)时
 
 ## 为什么续聊时会看到 `<model_instructions>`？
 
-Worker 新建编码会话时传入任务选定的模型和推理强度，按会话 ID 续聊时调用 `agent.resume` 并省略这两个参数。Codex 适配器因而在续聊命令中省略 `--model` 和推理强度覆盖项。[首轮调用](../../app/worker/execution/executor.py#L235-L247) · [修订续聊](../../app/worker/execution/executor.py#L391-L399) · [CLI 参数](../../app/worker/codex/__init__.py#L179-L197)
+AgentFlow 将全局模型和推理强度设为**新会话的默认值**。为避免后来修改的全局设置覆盖已有会话，设计上把续聊时的模型选择交给 CLI 原生恢复。当时验证了命令参数，真实续聊会选中哪个模型仍待验证。[设计约定](../plan/code-agent-model-settings.md#L25) · [当时的验证范围](../plan/code-agent-model-settings.md#L107-L108)
+
+Worker 在修订时读取本次派发的 `model` 和 `effort`。有会话 ID 时，执行器调用 `agent.resume` 并省略这两个参数，因此 Codex 适配器生成的续聊命令没有 `--model` 和推理强度覆盖项。首轮新建会话或恢复失败后允许新建会话时，执行器才把派发值传给 `agent.start`。[首轮调用](../../app/worker/execution/executor.py#L235-L247) · [修订读取派发参数](../../app/worker/execution/executor.py#L360-L362) · [恢复与新建分支](../../app/worker/execution/executor.py#L391-L418) · [CLI 参数](../../app/worker/codex/__init__.py#L179-L197)
 
 在截图对应的会话和调查用的会话里，首轮模型都是 `gpt-6.2-sol`。第一次续聊时，两者都切到与本机默认配置一致的 `gpt-6.2-astra`。Codex 0.172.0 检测到模型及其基础指令发生变化，将更新作为一条 `developer` 消息写入历史。第二次续聊继续用 Astra，两份 rollout 均只保留第一次续聊的那条记录。截图中的 `AGENTS.md` 更新则单独记录为 `user` 消息。[Codex 判断模型和指令变化的实现](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/core/src/context/world_state/model.rs#L106-L144)
 
