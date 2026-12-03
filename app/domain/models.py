@@ -194,11 +194,16 @@ class Flow(BaseModel):
         )
 
 
+type CodingBackend = Literal["codex", "amp", "agy"]
+
+
 class Attempt(BaseModel):
     """One start of a Flow; recovery and retry keep this identity."""
 
     id: int
     flow_id: int
+    coding_agent: CodingBackend | None = None
+    coding_agent_unknown: bool = False  # Unattributed legacy execution; never resolve a new default.
     codex_session_id: str | None = None
     session_generation: int = 0
     last_revision_summary: str = ""
@@ -332,9 +337,6 @@ class WorkspaceInventory(BaseModel):
     flow_id: int | None
 
 
-type CodingBackend = Literal["codex", "amp", "agy"]
-
-
 class WorkerRecord(BaseModel):
     draining: bool = False
     worker_id: str
@@ -347,6 +349,8 @@ class WorkerRecord(BaseModel):
     status: WorkerStatus
     execute: bool = True
     coding_agent: CodingBackend | None = None
+    allowed_coding_agents: list[CodingBackend] | None = None
+    default_coding_agent: CodingBackend | None = None
     inference: InferenceCapability | None = None
     current_inference_job_id: int | None = None
     last_inference_assigned_at: datetime | None = None

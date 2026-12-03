@@ -29,6 +29,9 @@ from app.contracts.console import (
     RetryRequest,
     UpdateSettingsRequest,
     UpdateSkillRepositoryRequest,
+    UpdateWorkerAgentRequest,
+    WorkerAgentSetting,
+    WorkerAgentSettings,
 )
 from app.controler.runtime import ServerRuntime
 from app.controler.workers.catalog import read_catalog
@@ -41,6 +44,7 @@ from app.persistence.console import ConsoleStore
 from app.persistence.flows import FlowStore
 from app.persistence.inference_notices import InferenceNoticeStore
 from app.persistence.settings import SettingsConflict, SettingsStore, TextSetting
+from app.persistence.workers import WorkerStore
 
 router = APIRouter(prefix="/api")
 FlowId = Annotated[int, Path(gt=0)]
@@ -243,10 +247,36 @@ async def update_settings(request: Request, body: UpdateSettingsRequest) -> Codi
         raise ConsoleFailure("settings_conflict") from error
 
 
+async def worker_agents(request: Request) -> WorkerAgentSettings:
+    runtime: ServerRuntime = request.app.state.runtime
+    workers = await runtime.console.db(WorkerStore(runtime.database).list_workers)
+    return WorkerAgentSettings(workers=[
+        WorkerAgentSetting(worker_id=w.worker_id, coding_agent=w.coding_agent,
+                           allowed_coding_agents=w.allowed_coding_agents or [w.coding_agent],
+                           default_coding_agent=w.default_coding_agent)
+        for w in workers if w.execute and w.coding_agent is not None
+    ])
+
+
+async def update_worker_agent(request: Request, body: UpdateWorkerAgentRequest) -> WorkerAgentSettings:
+    runtime: ServerRuntime = request.app.state.runtime
+    try:
+        await runtime.console.db(partial(WorkerStore(runtime.database).set_default_coding_agent,
+                                        body.worker_id, body.default_coding_agent,
+                                        expected=body.expected_default_coding_agent))
+    except SettingsConflict as error:
+        raise ConsoleFailure("settings_conflict") from error
+    except ValueError as error:
+        raise ConsoleFailure("unsupported_worker_agent", 422) from error
+    runtime.gateway.wake_all()
+    return await worker_agents(request)
+
+
 # Register concrete paths so FastAPI validates and documents each setting's own payload.
 setting_values = APIRouter(prefix="/settings/values", tags=["settings"])
 for key, read, write in (
     ("coding-models", settings, update_settings),
+    ("worker-agents", worker_agents, update_worker_agent),
     ("skill-repository", skill_repository, update_skill_repository),
 ):
     setting_values.add_api_route(f"/{key}", read, methods=["GET"])
@@ -278,7 +308,7 @@ async def create_flow(request: Request, body: CreateFlowRequest) -> FlowDetail:
             database=runtime.database,
             jobs_available=notify_jobs,
         ).create_flow(repository.full_name, body.issue_number, body.installation_id,
-                      task_content=body.task_content, images=body.images)
+                      task_content=body.task_content, images=body.images, coding_agent=body.coding_agent)
         if flow is None:
             raise ConsoleFailure("flow_conflict")
         return ConsoleStore(runtime.database).detail(flow.id)
@@ -330,7 +360,7 @@ async def resume(request: Request, flow_id: FlowId, body: ResumeRequest) -> Flow
             raise ConsoleFailure("flow_not_found", 404)
         try:
             ControlService(database=runtime.database, jobs_available=notify_jobs).resume(
-                flow, expected_attempt_id=body.expected_attempt_id
+                flow, expected_attempt_id=body.expected_attempt_id, coding_agent=body.coding_agent
             )
         except ValueError as error:
             raise ConsoleFailure("resume_rejected") from error

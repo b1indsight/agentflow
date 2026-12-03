@@ -24,6 +24,7 @@ from app.communication.session import Session, SessionClosed, Transport
 from app.contracts.conversation import ConversationFailure, HistoryPage, HistoryQuery
 from app.contracts.files import FileFailure
 from app.contracts.protocol import (
+    ArchiveTask,
     AssignmentArguments,
     ExecutionIdentity,
     FileRegister,
@@ -236,6 +237,7 @@ class WorkerRuntime:
             self.settings.worker_root,
             self.coding_agent,
             worker_id=self.settings.worker_id, state=state, workspaces=self.workspaces,
+            allowed_agents={name: self._agents[name] for name in self.settings.allowed_coding_agents},
         )
         return WorkerExecution(
             worker_id=self.settings.worker_id, executor=executor, state=state,
@@ -274,9 +276,12 @@ class WorkerRuntime:
             if record is not None and (record.job_id, record.assignment_token) == (
                 assignment.job_id, assignment.assignment_token,
             ):
-                if (record.selected_workspace, record.selected_generation, record.selected_repository) != (
-                    assignment.workspace, assignment.generation, assignment.task.repo,
-                ) or (execution.state.assignment is not None and execution.state.assignment != assignment):
+                agent = None if isinstance(assignment.task, ArchiveTask) else assignment.task.coding_agent
+                target = (record.selected_workspace, record.selected_generation, record.selected_repository,
+                          record.coding_agent)
+                if target != (assignment.workspace, assignment.generation, assignment.task.repo, agent) or (
+                    execution.state.assignment is not None and execution.state.assignment != assignment
+                ):
                     raise WorkerProtocolError("repeated assignment changed its execution target")
                 return execution
         slot = next((item for item in self.workspaces.inventory()

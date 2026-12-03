@@ -11,6 +11,7 @@ from pydantic import SecretStr
 from app.contracts.conversation import HistoryPage, HistoryQuery
 from app.contracts.protocol import (
     ExecutionIdentity,
+    Failed,
     FlowSearchCall,
     FlowSearchPage,
     FlowSearchQuery,
@@ -140,6 +141,27 @@ async def test_runtime_shares_configured_agent_for_coding_and_history(
     assert other.executor.code_agent is agent
 
 
+async def test_unauthorized_coding_agent_is_rejected_before_claiming_workspace(tmp_path):
+    runtime = WorkerRuntime(WorkerSettings(worker_id="worker", worker_root=tmp_path, serve_ws_url=None))
+    target = (await runtime.workspaces.provision("owner/repo"))[1]
+    assignment = _assignment(workspace=target.workspace, generation=target.generation)
+    assignment.task.coding_agent = "amp"
+    owner = runtime.receive(assignment)
+    owner.start()
+    terminal = await owner.wait_terminal()
+    assert isinstance(terminal, Failed) and "amp is not authorized" in terminal.error
+    assert owner.state.load().workspace is None
+    assert runtime.settings.allowed_coding_agents == ("codex",)
+
+    # After restart only the journal remains; a duplicate cannot switch a failed call to Codex.
+    restarted = WorkerRuntime(runtime.settings)
+    restarted.initialize()
+    assert restarted.receive(assignment).state.replay() == terminal
+    assignment.task.coding_agent = "codex"
+    with pytest.raises(WorkerProtocolError, match="changed its execution target"):
+        restarted.receive(assignment)
+
+
 @pytest.mark.parametrize("outcome", ["page", "disconnect", "stop"])
 async def test_search_belongs_to_one_live_assignment_and_connection(tmp_path, outcome):
     # Unlike delivery, a disconnected read must fail, and a reply after stop grants no data.
@@ -212,6 +234,7 @@ async def test_runtime_inference_uses_shared_agent_with_call_local_configuration
     tmp_path, monkeypatch, backend, expected, isolated_worker_environment,
 ):
     # Inference and coding can overlap: inference must never reconfigure their shared agent.
+    monkeypatch.setenv("AGENTFLOW_ALLOWED_CODING_AGENTS", '["codex", "amp", "agy"]')
     runtime = WorkerRuntime(WorkerSettings(
         worker_id="worker", worker_token=SecretStr("secret"), worker_root=tmp_path,
         serve_ws_url="wss://control.example/connect", coding_agent=backend,
@@ -241,6 +264,7 @@ async def test_runtime_inference_uses_shared_agent_with_call_local_configuration
     try:
         registration = parse_worker_message(await asyncio.wait_for(outgoing.get(), 2))
         assert isinstance(registration, Register)
+        assert registration.allowed_coding_agents == ["codex", "amp", "agy"]
         assert registration.inference.adapter_version == f"{backend}/v1"
         await incoming.put(registered_message().model_dump_json())
         task = InferenceTask(messages=[InferenceMessage(**message) for message in messages],

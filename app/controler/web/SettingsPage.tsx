@@ -11,16 +11,16 @@ import { Button } from "./components/ui/button";
 import { FontSettings } from "./FontSettings";
 import { SettingActions, SettingSelect } from "./SettingControls";
 import { SkillRepositorySetting } from "./SkillRepositorySetting";
+import { WorkerAgentSettings } from "./WorkerAgentSettings";
+import { codingAgents as agents, agentLabels as labels } from "./types";
 import type { CodingModelSettings, ModelCatalog } from "./types";
 
 type Models = CodingModelSettings["models"];
 type Slot = "coding" | "utility";
 type SlotDraft = Record<string, { model: string; effort: string }>;
 type Draft = Record<Slot, SlotDraft>;
-const agents = ["codex", "amp", "agy"] as const;
 const slots: readonly Slot[] = ["coding", "utility"];
 type Agent = (typeof agents)[number];
-const labels = { codex: "Codex", amp: "Amp", agy: "Antigravity" };
 const slotMeta = {
   coding: {
     modelKey: "model",
@@ -550,6 +550,7 @@ export function SettingsPage({
             </SettingActions>
           </form>
         </section>
+        <WorkerAgentSettings refresh={refresh} />
         <SkillRepositorySetting refresh={refresh} />
         <FontSettings />
       </div>

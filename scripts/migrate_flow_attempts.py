@@ -14,7 +14,7 @@ from app.persistence.database import (
     schema_relations,
 )
 from app.persistence.records import Row
-from app.persistence.schema import SCHEMAS
+from app.persistence.schema import BACKFILL_ATTEMPT_AGENTS, SCHEMAS
 
 
 def flow_schema_version(connection: Connection[Row]) -> str:
@@ -203,6 +203,7 @@ def _freeze(c: Connection[Row]) -> None:
     c.execute("ALTER TABLE worker_file_links RENAME TO historical_worker_file_links")
     for schema in SCHEMAS:
         c.execute(schema)
+    c.execute(BACKFILL_ATTEMPT_AGENTS)
     # Keep coverage, timestamps, gaps, cursors and source content. Stopping a scan does not
     # imply it ever reached EOF. These are work queues, not external-write acknowledgements.
     c.execute("""

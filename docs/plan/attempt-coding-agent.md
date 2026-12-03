@@ -41,3 +41,11 @@ POST /api/flows/42/resume
 - **解析顺序：** 新 Attempt 显式指定的 agent 优先。未指定时，在首次编码派发前读取所选 worker 的控制台默认值；未设置才用该 worker 上报的启动默认值。一旦写入 Attempt，重试、修订和断线恢复只用已固定的值。修改设置无需重启 worker，也不会更改已固定的 Attempt。
 - **授权边界：** 服务端拒绝保存 worker 未授权的 agent，保留原设置。如果后来撤销授权，控制台标出该值不可用，派发时说明原因，不静默换 agent。
 - **验收示例：** A、B 的启动默认均为 Codex。只把 A 设为 Amp；不指定 agent 的新 Attempt 分配给 A 得到 Amp，分配给 B 仍得到 Codex。在 A 上显式选 Codex 也得到 Codex。清除 A 的设置后，下一轮未指定的 Attempt 用 Codex，之前已固定为 Amp 的 Attempt 重试仍用 Amp。
+
+### 002：按已确认的 001 实现
+
+控制台默认值随稳定的 worker 身份保存。领取首个编码作业与固定 Attempt 的 agent 在同一个事务中完成；未授权的 worker 不会预配该仓库或领取作业。编码作业使用固定 agent 的模型配置，历史会话归属不明确的旧 Attempt 不再派发编码任务。使用方法见[续办任务](../feature-walkthroughs/continuation.md)，本地授权配置见[部署指南](../deployment/README.md)。
+
+### 003：输入框内选择后端
+
+按用户反馈，设置页按已登记的 worker ID 列出授权后端及默认设置。新建和重新开工时，图片入口旁只显示当前选项，点击才展开；已固定的 Attempt 在概览中只读。

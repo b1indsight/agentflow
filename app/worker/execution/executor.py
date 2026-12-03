@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 import tempfile
+from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
 
@@ -84,9 +85,11 @@ class WorkerExecutor:
         worker_id: str,
         state: ExecutionState,
         workspaces: RepositoryWorkspaces,
+        allowed_agents: Mapping[str, CodingAgent] | None = None,
     ) -> None:
         self.worker_root = worker_root
         self.code_agent = code_agent
+        self.allowed_agents = allowed_agents or {}
         self.worker_id = worker_id
         self.state = state
         if workspaces.root != worker_root.absolute() or workspaces.worker_id != worker_id:
@@ -110,10 +113,16 @@ class WorkerExecutor:
             )
             return ArchiveResult(**task.model_dump(), cleanup=cleanup)
 
-        if isinstance(task, InitialTask):
-            result: InitialTaskResult | RevisionTaskResult = await self._initial(task, secret, tool_caller)
+        if task.coding_agent is None or task.coding_agent == self.code_agent.backend:
+            agent: CodingAgent | None = self.code_agent
         else:
-            result = await self._revision(task, secret)
+            agent = self.allowed_agents.get(task.coding_agent)
+        if agent is None:
+            raise ValueError(f"coding agent {task.coding_agent} is not authorized on this worker")
+        if isinstance(task, InitialTask):
+            result: InitialTaskResult | RevisionTaskResult = await self._initial(task, secret, tool_caller, agent)
+        else:
+            result = await self._revision(task, secret, agent)
         try:
             record = self.state.load()
             if record is not None and record.workspace is not None:
@@ -124,7 +133,7 @@ class WorkerExecutor:
         return result
 
     async def _initial(
-        self, task: InitialTask, secret: AssignmentSecret | None, tool_caller: FlowToolCaller
+        self, task: InitialTask, secret: AssignmentSecret | None, tool_caller: FlowToolCaller, agent: CodingAgent,
     ) -> InitialTaskResult:
         if task.repo_identity != f"{self.worker_id}:{task.repo}":
             return _vcs_failure(None, "", "binding", "repo identity does not match worker")
@@ -169,7 +178,7 @@ class WorkerExecutor:
                 clear_skill_links(workspace, receipt)
                 async with self.workspaces.skills.acquire() as checkout:
                     if checkout is not None:
-                        await link_skills(checkout, workspace, task.task_content, self.code_agent, model, effort, receipt)
+                        await link_skills(checkout, workspace, task.task_content, agent, model, effort, receipt)
         except VcsVerificationError as error:
             return _vcs_failure(task.resume_session_id, "", error.stage, str(error))
         except OSError:
@@ -189,12 +198,12 @@ class WorkerExecutor:
                 )
                 if task.resume_session_id:
                     try:
-                        run = await self.code_agent.resume(task.resume_session_id, prompt, cwd=workspace,
-                                                           output_schema=schema_path, context=context)
+                        run = await agent.resume(task.resume_session_id, prompt, cwd=workspace,
+                                                 output_schema=schema_path, context=context)
                     except SessionUnavailable:
                         return _vcs_failure(task.resume_session_id, "", "session", "original coding session is unavailable")
                 else:
-                    run = await self.code_agent.start(
+                    run = await agent.start(
                         prompt, workspace, output_schema=schema_path, context=context, model=model, effort=effort,
                     )
                 session_id = task.resume_session_id or run.session_id
@@ -233,7 +242,7 @@ class WorkerExecutor:
                     logger.info("feeding INITIAL failure back to CodingAgent: stage={} correction={}",
                                 result.failure_stage, corrections)
                     try:
-                        run = await self.code_agent.resume(
+                        run = await agent.resume(
                             session_id, correction, cwd=workspace,
                             output_schema=schema_path, context=context,
                         )
@@ -310,7 +319,7 @@ class WorkerExecutor:
         )
 
     async def _revision(
-        self, task: RevisionTask, secret: AssignmentSecret | None,
+        self, task: RevisionTask, secret: AssignmentSecret | None, agent: CodingAgent,
     ) -> RevisionTaskResult:
         """Resume with fresh credentials, falling back once only after proven non-execution."""
         result = RevisionTaskResult(
@@ -352,7 +361,7 @@ class WorkerExecutor:
             if task.session_id:
                 self.state.begin_revision("resume")
                 try:
-                    run = await self.code_agent.resume(
+                    run = await agent.resume(
                         task.session_id, prompt, cwd=workspace, output_schema=schema_path, context=context,
                     )
                 except SessionUnavailable:
@@ -373,7 +382,7 @@ class WorkerExecutor:
                 result.mode = "fallback"
                 result.session_generation += 1
                 self.state.begin_revision("fallback")
-                run = await self.code_agent.start(
+                run = await agent.start(
                     prompt, workspace, output_schema=schema_path, context=context, model=model, effort=effort,
                 )
             invocation = RevisionExecutionRecord(mode=result.mode, session_id=run.session_id,

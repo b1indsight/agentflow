@@ -1,4 +1,5 @@
 import { jsonCacheBytes, SessionCache } from "./sessionCache";
+import { codingAgents, type CodingAgent, type WorkerAgent } from "./types";
 import type {
   ActivityPage,
   CodingModelSettings,
@@ -82,8 +83,55 @@ function checkedSettings(value: CodingModelSettings): CodingModelSettings {
   return value;
 }
 
-type SettingKey = "coding-models" | "skill-repository";
+type SettingKey = "coding-models" | "skill-repository" | "worker-agents";
 export const settingPath = (key: SettingKey) => `/api/settings/values/${key}`;
+
+/** Read or replace one worker's override; never accept an unconfirmed save as success. */
+export async function workerAgentSettings(
+  signal: AbortSignal | undefined,
+  change?: {
+    worker_id: string;
+    default_coding_agent: CodingAgent | null;
+    expected_default_coding_agent: CodingAgent | null;
+  },
+) {
+  const result = await api<{ workers: WorkerAgent[] }>(
+    settingPath("worker-agents"),
+    {},
+    signal,
+    change
+      ? {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(change),
+        }
+      : {},
+  );
+  if (
+    !Array.isArray(result?.workers) ||
+    !result.workers.every(
+      (w) =>
+        w &&
+        typeof w.worker_id === "string" &&
+        codingAgents.includes(w.coding_agent) &&
+        (w.default_coding_agent === null ||
+          codingAgents.includes(w.default_coding_agent)) &&
+        Array.isArray(w.allowed_coding_agents) &&
+        w.allowed_coding_agents.every((a) => codingAgents.includes(a)),
+    )
+  )
+    throw new Error("Worker 设置响应不完整");
+  if (
+    change &&
+    !result.workers.some(
+      (w) =>
+        w.worker_id === change.worker_id &&
+        w.default_coding_agent === change.default_coding_agent,
+    )
+  )
+    throw new Error("保存响应与提交不一致");
+  return result.workers;
+}
 
 // Mutable settings deliberately bypass the immutable conversation/session caches below.
 export const getSettings = async (signal: AbortSignal) =>
@@ -235,6 +283,7 @@ export const createFlow = async (
   target: FlowTarget,
   task: string,
   files: File[] = [],
+  codingAgent?: CodingAgent,
 ) => {
   const flow = await api<FlowDetail>("/api/flows", {}, undefined, {
     method: "POST",
@@ -242,6 +291,7 @@ export const createFlow = async (
     body: JSON.stringify({
       ...target,
       task_content: task,
+      coding_agent: codingAgent,
       ...(await imagePayload(files)),
     }),
   });
@@ -326,11 +376,18 @@ export const archiveFlow = (id: number, expectedAttemptId: number) =>
       expected_attempt_id: expectedAttemptId,
     }),
   });
-export const resumeFlow = (id: number, expectedAttemptId: number) =>
+export const resumeFlow = (
+  id: number,
+  expectedAttemptId: number,
+  codingAgent?: CodingAgent,
+) =>
   api<FlowDetail>(`/api/flows/${id}/resume`, {}, undefined, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ expected_attempt_id: expectedAttemptId }),
+    body: JSON.stringify({
+      expected_attempt_id: expectedAttemptId,
+      coding_agent: codingAgent,
+    }),
   });
 export const retryFlow = (id: number) =>
   api<FlowDetail>(`/api/flows/${id}/retry`, {}, undefined, {

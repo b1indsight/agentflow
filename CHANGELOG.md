@@ -8,6 +8,8 @@
 
 ## Unreleased
 
+- 创建 Flow 或重新开工时可以选编码 Agent；控制台设置页也可以为每台 Worker 指定默认值。当前 Attempt 的重试和修订始终使用已选 Agent，不影响推理请求。
+
 - 取消未接单的任务时，Worker 返回 `not_received`，不清理工作区，也不因这次取消反复重连。控制端与 Worker 需协调升级到协议 v36。
 
 - Worker 可通过 `AGENTFLOW_CODING_AGENT=agy` 选择 Antigravity CLI，在控制台选择新编码会话的模型与推理强度，以 `agy -p` 执行编码任务并续接原会话。控制台可分页查看保留在 Worker 上的 agy 会话历史和工具记录，并打开指向原工作区的文件链接。修订时，只有 CLI 明确在执行前拒绝不存在的会话，才进入已有的会话恢复流程。启用前先更新控制端，使其能登记 agy Worker。

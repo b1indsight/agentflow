@@ -351,6 +351,14 @@ CREATE INDEX IF NOT EXISTS ix_projects_due ON project_projections(next_at,id) WH
 
 # These declarations also apply to existing v3 databases when the column is absent.
 COLUMN_ADDITIONS = {
+    ("attempts", "coding_agent"): "ALTER TABLE attempts ADD COLUMN IF NOT EXISTS coding_agent TEXT"
+        " CHECK (coding_agent IN ('codex','amp','agy'))",
+    ("attempts", "coding_agent_unknown"): "ALTER TABLE attempts ADD COLUMN IF NOT EXISTS coding_agent_unknown"
+        " BOOLEAN NOT NULL DEFAULT FALSE CHECK (NOT coding_agent_unknown OR coding_agent IS NULL)",
+    ("workers", "allowed_coding_agents"): "ALTER TABLE workers ADD COLUMN IF NOT EXISTS allowed_coding_agents TEXT[]"
+        " CHECK (allowed_coding_agents <@ ARRAY['codex','amp','agy'])",
+    ("workers", "default_coding_agent"): "ALTER TABLE workers ADD COLUMN IF NOT EXISTS default_coding_agent TEXT"
+        " CHECK (default_coding_agent IN ('codex','amp','agy'))",
     ("runtime_settings", "models"): "ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS models JSONB NOT NULL DEFAULT '{}'::jsonb",
     ("runtime_settings", "agy_model"): "ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS agy_model TEXT",
     ("runtime_settings", "agy_effort"): "ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS agy_effort TEXT",
@@ -362,6 +370,37 @@ COLUMN_ADDITIONS = {
         " data_url TEXT NOT NULL, PRIMARY KEY(flow_id,ref))",
     ("runtime_settings", "skill_repository"): "ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS skill_repository TEXT",
 }
+
+# Only canonical native session namespaces identify an old backend. A worker's
+# *current* configuration, even on the original binding, says nothing about history.
+_UUID = "[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+BACKFILL_ATTEMPT_AGENTS = f"""
+WITH sessions AS (
+ SELECT id,codex_session_id AS session FROM attempts
+ UNION ALL
+ SELECT j.attempt_id,p.plan #>> '{{run,session_id}}' FROM result_applications p JOIN jobs j ON j.id=p.job_id
+ WHERE j.kind IN ('initial','revision')
+), backends AS (
+ SELECT id,CASE WHEN session ~ '^T-{_UUID}$' THEN 'amp' WHEN session ~ '^agy-{_UUID}$' THEN 'agy'
+                WHEN session ~ '^{_UUID}$' THEN 'codex' ELSE 'unknown' END AS agent
+ FROM sessions WHERE session IS NOT NULL
+ UNION ALL
+ -- A dispatched run can still replace the saved session after this migration.
+ SELECT attempt_id,'unknown' FROM jobs WHERE kind IN ('initial','revision') AND result_applied_at IS NULL
+ AND (dispatch_authorized_at IS NOT NULL OR started_at IS NOT NULL OR result_received_at IS NOT NULL)
+), proven AS (
+ SELECT id,min(agent) AS agent FROM backends GROUP BY id HAVING count(DISTINCT agent)=1 AND min(agent)<>'unknown'
+), history AS (
+ SELECT id FROM backends
+ UNION SELECT attempt_id FROM jobs WHERE kind IN ('initial','revision') AND
+   (state IN ('done','failed') OR started_at IS NOT NULL OR dispatch_authorized_at IS NOT NULL
+    OR result_received_at IS NOT NULL)
+ UNION SELECT a.id FROM attempts a JOIN flows f ON f.id=a.flow_id WHERE f.history_only OR a.revision_cycles>0
+   OR a.session_generation>0 OR a.last_revision_summary<>'' OR a.delivery_state<>'none'
+)
+UPDATE attempts a SET coding_agent=p.agent,coding_agent_unknown=(p.agent IS NULL)
+FROM history h LEFT JOIN proven p USING(id) WHERE a.id=h.id AND a.coding_agent IS NULL;
+"""
 
 SCHEMAS = (
     SCHEMA,

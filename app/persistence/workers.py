@@ -17,6 +17,7 @@ from app.persistence.inference import InferenceStore
 from app.persistence.jobs import MAY_HAVE_EXECUTED_SQL
 from app.persistence.records import required
 from app.persistence.repository import Repository
+from app.persistence.settings import SettingsConflict
 
 
 class WorkerStore(Repository):
@@ -34,6 +35,7 @@ class WorkerStore(Repository):
         connection_epoch: str = "",
         *, workspace: str, repo_workspace_limit: int, execute: bool = True,
         coding_agent: CodingBackend | None,
+        allowed_coding_agents: list[CodingBackend] | None = None,
     ) -> WorkerRecord:
         WorkspaceInventory(workspace=workspace, repository=None, generation=1, flow_id=None)
         if repo_workspace_limit <= 0:
@@ -60,12 +62,12 @@ class WorkerStore(Repository):
             row = cursor.execute(
                 "INSERT INTO workers(worker_id,workspace,repo_workspace_limit, protocol_version, status, connection_epoch,"
                 " current_job_id, first_connected_at, last_connected_at, last_seen_at,"
-                " last_error, last_disconnect_reason,execute,coding_agent)"
-                " VALUES (%s,%s,%s,%s,%s,%s,NULL,%s,%s,%s,NULL,NULL,%s,%s)"
+                " last_error, last_disconnect_reason,execute,coding_agent,allowed_coding_agents)"
+                " VALUES (%s,%s,%s,%s,%s,%s,NULL,%s,%s,%s,NULL,NULL,%s,%s,%s)"
                 " ON CONFLICT(worker_id,workspace) DO UPDATE SET protocol_version=excluded.protocol_version,"
                 " status='online',repo_workspace_limit=excluded.repo_workspace_limit,"
                 " connection_epoch=excluded.connection_epoch,execute=excluded.execute,inference=NULL,"
-                " coding_agent=excluded.coding_agent,"
+                " coding_agent=excluded.coding_agent,allowed_coding_agents=excluded.allowed_coding_agents,"
                 " last_connected_at=excluded.last_connected_at,"
                 " last_seen_at=excluded.last_seen_at, last_error=NULL RETURNING *",
                 (
@@ -80,6 +82,7 @@ class WorkerStore(Repository):
                     now,
                     execute,
                     coding_agent,
+                    allowed_coding_agents,
                 ),
             ).fetchone()
             connection.execute(
@@ -230,10 +233,26 @@ class WorkerStore(Repository):
             return conn.cursor(row_factory=class_row(WorkerRecord)).execute(
                 "SELECT slot.*,owner.protocol_version,owner.status,owner.connection_epoch,owner.draining,"
                 " owner.execute,owner.coding_agent,owner.inference,owner.repo_workspace_limit,owner.last_seen_at,"
+                " owner.allowed_coding_agents,owner.default_coding_agent,"
                 " owner.first_connected_at,owner.last_connected_at,owner.last_disconnect_reason"
                 " FROM workers slot JOIN workers owner ON owner.worker_id=slot.worker_id AND owner.repository IS NULL"
                 " WHERE slot.worker_id=%s ORDER BY slot.workspace", (worker_id,),
             ).fetchall()
+
+    def set_default_coding_agent(self, worker_id: str, agent: CodingBackend | None,
+                                 *, expected: CodingBackend | None) -> None:
+        with self._db.transaction() as tx, tx.connection() as conn:
+            owner = conn.execute(
+                "SELECT default_coding_agent, coding_agent, allowed_coding_agents FROM workers"
+                " WHERE worker_id=%s AND repository IS NULL AND execute FOR UPDATE", (worker_id,),
+            ).fetchone()
+            if owner is None or (agent is not None and agent not in
+                                 (owner["allowed_coding_agents"] or [owner["coding_agent"]])):
+                raise ValueError("worker does not authorize this coding agent")
+            if owner["default_coding_agent"] != expected:
+                raise SettingsConflict
+            conn.execute("UPDATE workers SET default_coding_agent=%s WHERE worker_id=%s AND repository IS NULL",
+                         (agent, worker_id))
 
     def drain(self, worker_id: str, enabled: bool) -> None:
         with self._db.connection() as conn:

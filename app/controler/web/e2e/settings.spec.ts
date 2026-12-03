@@ -1,5 +1,10 @@
 import { expect, test, type Page, type Route } from "@playwright/test";
-import type { CodingModelSettings, FlowDetail, ModelCatalog } from "../types";
+import type {
+  CodingModelSettings,
+  FlowDetail,
+  ModelCatalog,
+  WorkerAgent,
+} from "../types";
 
 const setting = (
   model: string | null = null,
@@ -71,6 +76,7 @@ const flow: FlowDetail = {
   created_at: "2026-11-14T12:00:00Z",
   updated_at: "2026-11-14T12:00:00Z",
   current_attempt_id: 1,
+  current_attempt_coding_agent: null,
   attempt_started_at: "2026-10-17T12:00:00Z",
   archive_reason: null,
   archive_summary: null,
@@ -96,6 +102,10 @@ async function server(page: Page, initial = defaults) {
   await page.route("**/api/**", async (route) => {
     const request = route.request();
     const url = new URL(request.url());
+    if (url.pathname === "/api/settings/values/worker-agents") {
+      state.reads.push(url.pathname);
+      return route.fulfill({ json: { workers: [] } });
+    }
     if (url.pathname === "/api/settings/values/skill-repository") {
       if (request.method() === "PUT") {
         const body = request.postDataJSON();
@@ -276,6 +286,101 @@ test("utility models persist independently alongside coding models", async ({
 });
 
 for (const width of [1440, 390]) {
+  test(`worker agent overrides are isolated, guarded and clearable at ${width}px`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width, height: 900 });
+    await server(page);
+    const workers: WorkerAgent[] = [
+      {
+        worker_id: "worker-01",
+        coding_agent: "codex",
+        allowed_coding_agents: ["amp", "codex"],
+        default_coding_agent: null,
+      },
+      {
+        worker_id: "worker-02",
+        coding_agent: "codex",
+        allowed_coding_agents: ["codex"],
+        default_coding_agent: "agy",
+      },
+    ];
+    const changes: object[] = [];
+    await page.route("**/api/settings/values/worker-agents", (route) => {
+      if (route.request().method() === "PUT") {
+        const body = route.request().postDataJSON();
+        changes.push(body);
+        if (
+          body.expected_default_coding_agent !== workers[0].default_coding_agent
+        )
+          return route.fulfill({
+            status: 409,
+            json: { detail: "worker_agent_conflict" },
+          });
+        workers[0].default_coding_agent = body.default_coding_agent;
+      }
+      return route.fulfill({ json: { workers } });
+    });
+    await page.goto("/console/#settings");
+    const panel = page.getByRole("region", { name: "Worker 与编码后端" });
+    const choice = panel.getByRole("combobox", { name: "worker-01" });
+    const other = panel.getByRole("combobox", { name: "worker-02" });
+    await expect(panel.getByRole("form", { name: "worker-01" })).toContainText(
+      "授权后端：Amp、Codex",
+    );
+    const save = panel
+      .getByRole("form", { name: "worker-01" })
+      .getByRole("button", { name: "保存默认值" });
+    await expect(other.locator("option:checked")).toHaveText(
+      "Antigravity · 未授权",
+    );
+    await expect(other.locator('option[value="amp"]')).toHaveCount(0);
+    await choice.selectOption("amp");
+    // A second tab changes this worker after the draft opens. No blind overwrite or retry.
+    workers[0].default_coding_agent = "codex";
+    await save.click();
+    await expect(panel.getByRole("alert")).toContainText(
+      "worker_agent_conflict",
+    );
+    await expect(save).toBeDisabled();
+    await panel.getByRole("button", { name: "重新读取 Worker 设置" }).click();
+    await expect(choice).toHaveValue("amp");
+    await save.click();
+    await expect(save).toBeDisabled();
+    await page.reload();
+    await expect(choice).toHaveValue("amp");
+    await panel.scrollIntoViewIfNeeded();
+    await page.screenshot({
+      path: `${artifactRoot}/worker-agents-${width}.png`,
+    });
+    expect(
+      await page.evaluate(
+        () => document.documentElement.scrollWidth <= innerWidth,
+      ),
+    ).toBe(true);
+    await choice.selectOption("");
+    await save.click();
+    await expect(save).toBeDisabled();
+    expect(changes).toEqual([
+      {
+        worker_id: "worker-01",
+        default_coding_agent: "amp",
+        expected_default_coding_agent: null,
+      },
+      {
+        worker_id: "worker-01",
+        default_coding_agent: "amp",
+        expected_default_coding_agent: "codex",
+      },
+      {
+        worker_id: "worker-01",
+        default_coding_agent: null,
+        expected_default_coding_agent: "amp",
+      },
+    ]);
+    await expect(other).toHaveValue("agy");
+  });
+
   test(`body and code fonts persist and reset independently at ${width}px`, async ({
     page,
   }) => {
@@ -1141,6 +1246,7 @@ for (const width of [1440, 390]) {
       "/api/settings/model-catalog",
       "/api/settings/values/coding-models",
       "/api/settings/values/skill-repository",
+      "/api/settings/values/worker-agents",
     ];
     expect([...new Set(state.reads)].sort()).toEqual(settingsPaths);
     // Development StrictMode may abort a first mount read; count only the explicit refresh delta.

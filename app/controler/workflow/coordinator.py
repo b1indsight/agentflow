@@ -146,12 +146,17 @@ class JobCoordinator:
             return prepared
         model = None
         effort = None
-        if job.kind is not JobKind.ARCHIVE:
+        if isinstance(prepared, (InitialTask, RevisionTask)):
             owner = next((item for item in self.workers.list_workspaces(worker)
                           if item.repository is None and item.connection_epoch == epoch), None)
-            if owner is None or owner.coding_agent is None:
+            attempt = self.flows.get_attempt(prepared.attempt_id)
+            if (owner is None or owner.coding_agent is None or attempt is None or attempt.coding_agent is None
+                    or attempt.coding_agent not in (owner.allowed_coding_agents or [owner.coding_agent])):
                 raise PreparationStale("coding worker identity changed during preparation")
-            defaults = SettingsStore(self.database).get().models.get(owner.coding_agent)
+            # A legacy worker supports only its startup agent and rejects unknown task fields.
+            if owner.allowed_coding_agents is not None:
+                prepared.coding_agent = attempt.coding_agent
+            defaults = SettingsStore(self.database).get().models.get(attempt.coding_agent)
             if defaults is not None:
                 model, effort = defaults.model, defaults.effort
         try:
