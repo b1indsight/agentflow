@@ -482,7 +482,7 @@ async def test_answer_does_not_synchronize_external_updates(
     assert "Fetched coding baseline" not in agent.calls[0][2]
 
 
-@pytest.mark.parametrize("state_at_expiry", ["dirty", "remote-changed", "pushed"])
+@pytest.mark.parametrize("state_at_expiry", ["dirty", "remote-changed", "agent-error", "invalid-output", "pushed"])
 async def test_expired_revision_reconciles_before_resuming(revision_workspace, monkeypatch, state_at_expiry):
     root, repo, task, secret, pool = revision_workspace
     state = ExecutionState(root, task.flow_id)
@@ -508,15 +508,21 @@ async def test_expired_revision_reconciles_before_resuming(revision_workspace, m
                 _git("push", "origin", task.branch, cwd=cwd)
             elif state_at_expiry == "remote-changed":
                 _git("remote", "set-url", "origin", str(cwd / "wrong-remote"), cwd=cwd)
+            elif state_at_expiry == "agent-error":
+                return CodingExecutionResult(session_id, "", 1, "native stderr\x00fresh-token")
+            elif state_at_expiry == "invalid-output":
+                return CodingExecutionResult(session_id, "invalid JSON: fresh-token", 0)
             else:
                 (cwd / "unfinished.txt").write_text("finish after renewal\n")
             return CodingExecutionResult(session_id, revision_output().model_dump_json(), 0)
         assert context.github.token.get_secret_value() == "replacement"
+        reason = {"agent-error": "The previous agent run failed.",
+                  "invalid-output": "Agent output did not match the revision result schema."}.get(
+                      state_at_expiry, "The worker could not verify the revision delivery.")
+        assert prompt == f"Your push credential was renewed. Continue the original task.\n{reason}"
         if state_at_expiry == "remote-changed":
-            assert "configured remote changed" in prompt
             _git("remote", "set-url", "origin", origin, cwd=cwd)
-        else:
-            assert state_at_expiry == "dirty" and "uncommitted changes" in prompt
+        elif state_at_expiry == "dirty":
             _git("add", "unfinished.txt", cwd=cwd)
             _git("commit", "-m", "finish after renewal", cwd=cwd)
         _git("push", "origin", task.branch, cwd=cwd)

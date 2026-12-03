@@ -36,7 +36,7 @@ from app.domain.models import (
     utcnow,
 )
 from app.worker.coding_agent import CodingAgent
-from app.worker.execution.credentials import push_redactions, redact_agent_text
+from app.worker.execution.credentials import push_redactions
 from app.worker.execution.gh import require_gh
 from app.worker.execution.prompts import (
     build_initial_correction_prompt,
@@ -413,23 +413,21 @@ class WorkerExecutor:
                     and (result.mode != "resume" or run.session_id == task.session_id)):
                 capability = await self._credentials(secret, task.repo, assignment)
                 vcs_context = replace(vcs_context, push_token=capability)
-                reason = f"Agent exited with code {run.exit_code}"
+                reason = "The previous agent run failed."
                 if run.exit_code == 0:
                     try:
                         output = RevisionCodingOutput.model_validate_json(run.last_message)
                         outcome = await verify_revision_outcome(vcs_context, output.vcs_backend_used)
                     except ValidationError:
-                        reason = "Agent output did not match the revision result schema"
-                    except VcsVerificationError as error:
-                        reason = f"Verification failed [{error.stage}]: {error}"
-                elif run.failure_detail:
-                    reason += f": {run.failure_detail}"
+                        reason = "Agent output did not match the revision result schema."
+                    except VcsVerificationError:
+                        reason = "The worker could not verify the revision delivery."
                 if outcome is None:
                     if self.state.assignment is not assignment or self.workspaces.lookup(task.repo, task.flow_id) != binding:
                         raise VcsVerificationError("binding", "assignment changed during push recovery")
                     session = run.session_id
                     try:
-                        prompt = f"{PUSH_RENEWED}\n{redact_agent_text(reason)}"
+                        prompt = f"{PUSH_RENEWED}\n{reason}"
                         run = await self.code_agent.resume(session, prompt, cwd=workspace, output_schema=schema_path,
                                                            context=replace(context, github=capability))
                     except SessionUnavailable:
