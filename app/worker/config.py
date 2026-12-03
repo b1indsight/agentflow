@@ -55,10 +55,10 @@ class WorkerSettings(BaseSettings):
 
     @field_validator("allowed_coding_agents")
     @classmethod
-    def _unique_agents(cls, value: tuple[CodingBackend, ...]) -> tuple[CodingBackend, ...]:
+    def _ordered_agents(cls, value: tuple[CodingBackend, ...]) -> tuple[CodingBackend, ...]:
         if len(set(value)) != len(value):
             raise ValueError("duplicate allowed coding agent")
-        return value
+        return tuple(sorted(value))
 
     @model_validator(mode="after")
     def _require_full_access_isolation(self) -> WorkerSettings:

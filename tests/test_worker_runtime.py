@@ -235,10 +235,10 @@ async def test_runtime_inference_uses_shared_agent_with_call_local_configuration
     tmp_path, monkeypatch, backend, expected, isolated_worker_environment,
 ):
     # Inference and coding can overlap: inference must never reconfigure their shared agent.
-    allowed = [backend, *(name for name in ("codex", "amp", "agy") if name != backend)]
+    allowed = tuple(name for name in ("codex", "amp", "agy") if name >= backend)
     runtime = WorkerRuntime(WorkerSettings(
         worker_id="worker", worker_token=SecretStr("secret"), worker_root=tmp_path,
-        serve_ws_url="wss://control.example/connect", allowed_coding_agents=tuple(allowed),
+        serve_ws_url="wss://control.example/connect", allowed_coding_agents=allowed,
         trusted_host_execution=True, execution_isolation="container",
     ))
     runtime.initialize()
@@ -266,7 +266,7 @@ async def test_runtime_inference_uses_shared_agent_with_call_local_configuration
         registration = parse_worker_message(await asyncio.wait_for(outgoing.get(), 2))
         assert isinstance(registration, Register)
         assert registration.coding_agent == backend
-        assert registration.allowed_coding_agents == allowed
+        assert registration.allowed_coding_agents == list(reversed(allowed))
         assert registration.inference.adapter_version == f"{backend}/v1"
         await incoming.put(registered_message().model_dump_json())
         task = InferenceTask(messages=[InferenceMessage(**message) for message in messages],
