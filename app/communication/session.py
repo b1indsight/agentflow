@@ -325,9 +325,9 @@ class Session[Incoming: Message, Outgoing: Message]:
             self._receiving = False
 
     async def send(
-        self, message: Outgoing, *, is_current: Callable[[], bool] | None = None
+        self, message: Outgoing, *following: Outgoing, is_current: Callable[[], bool] | None = None
     ) -> bool:
-        """Return only after the actual write, or False if its last-moment guard declined.
+        """Write consecutive envelopes under one lock, or return False if the guard declined.
 
         A cancelled lock waiter is harmless. A cancelled/failed write has an unknown
         delivery outcome, so it seals the connection rather than allowing more writes.
@@ -335,7 +335,7 @@ class Session[Incoming: Message, Outgoing: Message]:
         async with self._send_lock:
             if self._closed:
                 raise self._write_error or SessionClosed("session closed")
-            write = asyncio.create_task(self._write_message(message, is_current))
+            write = asyncio.create_task(self._write_messages((message, *following), is_current))
             self._write = write
             try:
                 return await asyncio.shield(write)
@@ -361,23 +361,26 @@ class Session[Incoming: Message, Outgoing: Message]:
             finally:
                 self._write = None
 
-    async def _write_message(
-        self, message: Outgoing, is_current: Callable[[], bool] | None
+    async def _write_messages(
+        self, messages: tuple[Outgoing, ...], is_current: Callable[[], bool] | None
     ) -> bool:
         if self._closed:
             raise SessionClosed("session closed")
         # No await between this check and transport entry: covers lock AND task scheduling.
         if is_current is not None and not is_current():
             return False
-        ack_id = None
-        if self._acks and message.control != "register":
-            ack_id = self._acks[0]
-            message = message.model_copy(update={"ack": True, "ack_id": ack_id})
-        await self._transport.send_text(message.model_dump_json())
-        if ack_id is not None and not self._closed:
-            self._acks.popleft()
-            if not self._acks:
-                self._ack_ready.clear()
+        for message in messages:
+            if self._closed:
+                raise SessionClosed("session closed during write")
+            ack_id = None
+            if self._acks and message.control != "register":
+                ack_id = self._acks[0]
+                message = message.model_copy(update={"ack": True, "ack_id": ack_id})
+            await self._transport.send_text(message.model_dump_json())
+            if ack_id is not None and not self._closed:
+                self._acks.popleft()
+                if not self._acks:
+                    self._ack_ready.clear()
         return True
 
     async def _read(self) -> None:

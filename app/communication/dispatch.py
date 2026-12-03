@@ -12,6 +12,8 @@ from app.communication.reactions import Reaction, Ready
 from app.contracts.protocol import (
     CancelJob,
     Message,
+    ProvisionResult,
+    RepositoryDemand,
     ToolCall,
     ToolResult,
     ValidationErrorResult,
@@ -212,6 +214,9 @@ class Dispatcher[Incoming: Message]:
         if message.control == "inventory":
             keys.add("inventory")
         for item, _ in items:
+            if isinstance(item, (RepositoryDemand, ProvisionResult)):
+                # All provisioning calls publish to the same connection inventory.
+                keys.add("inventory")
             if isinstance(item, ValidationErrorResult):
                 fence = True  # Validation can fence all later deliveries on this connection.
             key = reaction_job(item)

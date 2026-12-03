@@ -507,26 +507,28 @@ class WorkerStateCallbacks:
             error = failure.code
         # Publish partial progress before completing the request. The result grants no
         # capacity, and must not trigger another demand before inventory is applied.
-        await self.report_inventory()
-        await self.session.send(WorkerMessage(
-            **message_header(self.session.epoch), control=None,
-            payload=[ProvisionResult(
-                **result_header(call.message_id), method=call.method,
-                repository=call.repository, error=error,
-            )],
+        await self.report_inventory(ProvisionResult(
+            **result_header(call.message_id), method=call.method,
+            repository=call.repository, error=error,
         ))
 
-    async def report_inventory(self) -> None:
+    async def report_inventory(self, result: ProvisionResult | None = None) -> None:
         if not self.ready:
             self._inventory_dirty = True
             return
         self._inventory_dirty = False
         inventory = self.runtime.workspaces.inventory()
-        for start in range(0, len(inventory), MAX_PAYLOAD_ITEMS):
-            await self.session.send(Inventory(
+        messages: list[WorkerMessageUnion] = [
+            Inventory(
                 **message_header(self.session.epoch), control="inventory", payload=[],
                 inventory=inventory[start:start + MAX_PAYLOAD_ITEMS], recoveries=[], inventory_complete=True,
-            ))
+            )
+            for start in range(0, len(inventory), MAX_PAYLOAD_ITEMS)
+        ]
+        if result is not None:
+            messages.append(WorkerMessage(**message_header(self.session.epoch), control=None, payload=[result]))
+        if messages:
+            await self.session.send(*messages)
 
     async def aclose(self) -> None:
         observers = [task for _, task in self._stops.values()]
