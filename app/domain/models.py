@@ -8,6 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
+from pathlib import Path
 from typing import Literal
 
 from pydantic import (
@@ -416,6 +417,7 @@ class CodingExecutionContext:
     mcp_url: str | None = None
     mcp_token: SecretStr | None = None
     images: tuple[str, ...] = ()
+    skill_dirs: tuple[Path, ...] = ()
 
 
 # ------------------------------------------------------------ 跨模型 JSON 契约（pydantic）

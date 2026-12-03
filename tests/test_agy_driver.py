@@ -26,6 +26,8 @@ NATIVE_ID = "055a398f-db14-4c5f-abbb-1bf03f8120a7"
 
 async def test_agy_worker_starts_and_resumes_in_checkout(tmp_path, monkeypatch):
     # The same native UUID can also name a Codex thread. Exercise both sides of the namespace.
+    skill = tmp_path / "linked-skill"
+    skill.mkdir()
     binary = tmp_path / "agy"
     binary.write_text(f"""#!{sys.executable}
 import json, os, pathlib, sys
@@ -41,7 +43,9 @@ if token == 'next':
     assert arg('--conversation') == native and '--model' not in args and '--effort' not in args
 else:
     assert arg('--model') == 'gemini-4-neon' and arg('--effort') == 'high'
-root = pathlib.Path(arg('--add-dir'))
+add_dirs = [args[i + 1] for i, flag in enumerate(args) if flag == '--add-dir']
+root = pathlib.Path(add_dirs[0])
+assert add_dirs[1:] == [{str(skill)!r}]
 config = json.loads((root / '.agents/mcp_config.json').read_text())
 assert config['mcpServers']['flow'] == {{'serverUrl':'http://localhost/mcp','headers':{{'Authorization':'Bearer ' + token}}}}
 assert not (pathlib.Path.cwd() / '.agents').exists()
@@ -65,7 +69,9 @@ print(json.dumps({{'event':'result','result':{{'conversation_id':native,'status'
         trusted_host_execution=True, execution_isolation="dedicated-account",
     ))
     agent = runtime.coding_agent
-    context = CodingExecutionContext(mcp_url="http://localhost/mcp", mcp_token=SecretStr("first"))
+    context = CodingExecutionContext(
+        mcp_url="http://localhost/mcp", mcp_token=SecretStr("first"), skill_dirs=(skill, skill),
+    )
     result = await agent.start("task", tmp_path, output_schema={"type": "object"}, context=context,
                                model="gemini-4-neon", effort="high")
     assert result.exit_code == 0 and result.session_id == f"agy-{NATIVE_ID}"
@@ -73,7 +79,9 @@ print(json.dumps({{'event':'result','result':{{'conversation_id':native,'status'
     assert not Path((tmp_path / "config-location").read_text()).exists()
     revised = await agent.resume(
         result.session_id, "task", cwd=tmp_path, output_schema={"type": "object"}, model="changed", effort="low",
-        context=CodingExecutionContext(mcp_url=context.mcp_url, mcp_token=SecretStr("next")),
+        context=CodingExecutionContext(
+            mcp_url=context.mcp_url, mcp_token=SecretStr("next"), skill_dirs=(skill,),
+        ),
     )
     assert revised.exit_code == 0 and revised.session_id == result.session_id
     history = await runtime.read_history(HistoryQuery(session_id=result.session_id))
