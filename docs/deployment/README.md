@@ -146,7 +146,9 @@ AGENTFLOW_AMP_RUN_TIMEOUT_SECONDS=1200
 AGENTFLOW_CODEX_RUN_TIMEOUT_SECONDS=1200
 ```
 
-升级前先 drain 并结清正在执行的编码作业，停止旧控制端写入，再更新控制端和 Worker。若旧 Attempt 已执行过、但迁移无法从会话记录确定其 Agent，控制端将阻止继续编码；核对原执行结果并安全归档后可重新开工。在 Worker 账号下安装并认证所允许的 CLI，并确保授权列表包含 `AGENTFLOW_CODING_AGENT`。改变本地授权需要重启 Worker；在这个范围内更改控制台默认值或创建 Attempt 时选择 Agent，均不需要重启。清除控制台覆盖恢复启动默认值。
+首次升级到按 Attempt 选择编码 Agent 的版本前，先结清并归档所有 Flow，停止旧控制端写入，再更新控制端和 Worker。旧 Attempt 不回填编码 Agent，历史显示「未记录」；重新开工会创建新 Attempt。
+
+在 Worker 账号下安装并认证所允许的 CLI，并确保授权列表包含 `AGENTFLOW_CODING_AGENT`。改变本地授权需要重启 Worker；在这个范围内更改控制台默认值或创建 Attempt 时选择 Agent，均不需要重启。清除控制台覆盖恢复启动默认值。
 
 选择 `agy` 时，先在 Worker 的 PATH 中安装并配置 Antigravity CLI。可在控制台「设置」选择该 Worker 的 `agy models` 返回的模型和推理强度；未指定时使用 CLI 默认值。Worker 用 `agy -p` 执行任务，通过会话 ID 续接修订。Flow 的 HTTP MCP 配置按作业生成在仓库外。控制台的会话历史直接分页读取该 Worker 账号的本地 agy 日志，已有会话只要保留了日志也可查询。[会话历史的数据来源](../architecture/conversation-api.md) · [CLI 无界面模式](https://antigravity.google/docs/cli/headless/) · [额外工作目录的配置发现规则](https://antigravity.google/docs/customization-discovery/)
 

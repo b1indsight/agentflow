@@ -52,7 +52,7 @@ _SELECTED_AGENT = "COALESCE(a.coding_agent,owner.default_coding_agent,owner.codi
 _ELIGIBLE_JOB = (
     " AND NOT f.history_only AND j.kind<>'inference' AND j.attempt_id=f.current_attempt_id"
     " AND ((j.kind='archive' AND f.state='finalizing') OR (j.kind<>'archive'"
-    f" AND NOT a.coding_agent_unknown AND {_SELECTED_AGENT}"
+    f" AND {_SELECTED_AGENT}"
     " = ANY(COALESCE(owner.allowed_coding_agents,ARRAY[owner.coding_agent]))"
     " AND f.state IN ('queued','running','review') AND f.archive_reason IS NULL))"
     " AND (j.prepare_next_at IS NULL OR j.prepare_next_at<=%s)"

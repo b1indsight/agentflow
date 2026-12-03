@@ -3,54 +3,11 @@
 import psycopg
 import pytest
 from psycopg.rows import dict_row
-from psycopg.types.json import Jsonb
 
 from app.controler.workflow.service import ControlService
-from app.domain.models import JobKind
 from app.persistence.database import Database
 from app.persistence.flows import FlowStore
-from app.persistence.store import Store
 from scripts.migrate_flow_attempts import migrate
-from tests.flow_fixtures import enqueue_job
-from tests.workspace_fixtures import register_worker
-
-
-def test_v3_agent_backfill_distinguishes_pending_from_unattributed_work(store: Store) -> None:
-    session = "00000000-0000-4000-8000-000000000001"
-    cases: list[tuple[str | None, str | None, str, str | None, bool]] = [
-        # An old failed/disconnected execution may have no saved session. Even
-        # when the original worker still exists its startup backend can change.
-        (None, None, "failed", None, True), ("opaque", None, "failed", None, True),
-        (None, None, "queued", None, False), (session, None, "failed", "codex", False),
-        (None, "T-" + session, "failed", "amp", False), ("agy-" + session, None, "failed", "agy", False),
-        (session, "T-" + session, "failed", None, True), (session, None, "running", None, True),
-    ]
-    flows = []
-    for index, (sid, run_session, state, _, _) in enumerate(cases):
-        flow = store.flows.create_flow(f"test/repo-{index}", index, None)
-        job = enqueue_job(store, flow.id, JobKind.INITIAL)
-        with store.connection() as c:
-            c.execute("UPDATE attempts SET codex_session_id=%s WHERE id=%s", (sid, flow.required_attempt_id))
-            if state != "queued":
-                c.execute("UPDATE jobs SET started_at=now(),state=%s,attempt=1,result_applied_at=%s WHERE id=%s",
-                          (state, store.now() if state == "failed" else None, job.id))
-            if run_session is not None:
-                c.execute("INSERT INTO result_applications VALUES (%s,'digest',%s,now())",
-                          (job.id, Jsonb({"run": {"session_id": run_session}})))
-        if state == "failed":
-            enqueue_job(store, flow.id, JobKind.INITIAL)
-        flows.append(flow)
-    with store.connection() as c:
-        c.execute("ALTER TABLE attempts DROP coding_agent_unknown, DROP coding_agent;"
-                  "ALTER TABLE workers DROP allowed_coding_agents, DROP default_coding_agent")
-    store.init_db()
-    store.init_db()
-    for flow, (_, _, _, expected, unknown) in zip(flows, cases, strict=True):
-        attempt = store.flows.get_current_attempt(flow)
-        assert (attempt.coding_agent, attempt.coding_agent_unknown) == (expected, unknown)
-    register_worker(store, "a", repo=flows[0].repo)
-    assert set(store.assignments.workspace_demand("a", "")) == {flows[2].repo, flows[3].repo}
-    assert store.assignments.assign_job("a", "no-guess") is None
 
 
 @pytest.fixture

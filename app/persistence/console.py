@@ -267,7 +267,7 @@ class ConsoleStore(Repository):
             row = connection.execute(
                 "SELECT c.flow_id,c.facts-'delivery_body'-'delivery_title' AS facts,"
                 "coalesce(c.facts->>'task_title',c.title,c.facts->>'delivery_title') AS title,"
-                "c.state_version,f.task_content,a.coding_agent,a.coding_agent_unknown,"
+                "c.state_version,f.task_content,a.coding_agent,"
                 " (SELECT j.result_payload#>'{terminal,result,workspace_diff}' FROM jobs j"
                 " JOIN flow_executions x ON x.flow_id=j.flow_id AND x.released_at IS NULL"
                 " AND (x.worker_id,x.workspace,x.generation)=(j.assigned_worker_id,j.workspace,j.generation)"
@@ -282,11 +282,8 @@ class ConsoleStore(Repository):
         facts = row["facts"]
         reason, condition = _explanation(facts)
         if facts["action"] in ("initial:queued", "revision:queued") and not facts["history_only"]:
-            if row["coding_agent_unknown"]:
-                reason, condition = "无法确认旧 Attempt 使用的编码 Agent", "安全归档后重新开工，显式选择 Agent。"
-            else:
-                agent = row["coding_agent"] or "该 Worker 的默认 Agent"
-                condition += f"；Worker 必须已授权使用 {agent}。"
+            agent = row["coding_agent"] or "该 Worker 的默认 Agent"
+            condition += f"；Worker 必须已授权使用 {agent}。"
         flow = _summary(row)
         return FlowDetail(
             **flow.model_dump(),

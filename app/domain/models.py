@@ -204,7 +204,6 @@ class Attempt(BaseModel):
     id: int
     flow_id: int
     coding_agent: CodingBackend | None = None
-    coding_agent_unknown: bool = False  # Unattributed legacy execution; never resolve a new default.
     codex_session_id: str | None = None
     session_generation: int = 0
     last_revision_summary: str = ""
