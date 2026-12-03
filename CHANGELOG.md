@@ -8,13 +8,15 @@
 
 ## Unreleased
 
+- Worker 不再读取 `AGENTFLOW_CODING_AGENT`。升级前将原启动后端放到 `AGENTFLOW_ALLOWED_CODING_AGENTS` JSON 列表首位；未设置列表时只允许 Codex。
+
 - 长时间编码和修订任务可在 Agent 返回后换发已过期的推送凭据。交付未完成时，Agent 可在原会话继续处理未提交的修改，无 24 小时上限。停止或改派的任务不能换发。控制端与 Worker 需协调升级到协议 v37；不需要数据库迁移。
 
 - 创建 Flow 或重新开工时可以选编码 Agent；控制台设置页也可以为每台 Worker 指定默认值。当前 Attempt 的重试和修订始终使用已选 Agent，不影响推理请求。
 
 - 取消未接单的任务时，Worker 返回 `not_received`，不清理工作区，也不因这次取消反复重连。控制端与 Worker 需协调升级到协议 v36。
 
-- Worker 可通过 `AGENTFLOW_CODING_AGENT=agy` 选择 Antigravity CLI，在控制台选择新编码会话的模型与推理强度，以 `agy -p` 执行编码任务并续接原会话。控制台可分页查看保留在 Worker 上的 agy 会话历史和工具记录，并打开指向原工作区的文件链接。修订时，只有 CLI 明确在执行前拒绝不存在的会话，才进入已有的会话恢复流程。启用前先更新控制端，使其能登记 agy Worker。
+- Worker 可通过在授权列表首位设置 `agy` 选择 Antigravity CLI，在控制台选择新编码会话的模型与推理强度，以 `agy -p` 执行编码任务并续接原会话。控制台可分页查看保留在 Worker 上的 agy 会话历史和工具记录，并打开指向原工作区的文件链接。修订时，只有 CLI 明确在执行前拒绝不存在的会话，才进入已有的会话恢复流程。启用前先更新控制端，使其能登记 agy Worker。
 
 - 控制台侧栏通过当前 `serve` 的 SSE 连接接收 Job 结果和批量清理后的 Flow 状态，直接移动已加载的卡片，不再为这些变化请求列表。独立 CLI 的变更可手动刷新查看。
 

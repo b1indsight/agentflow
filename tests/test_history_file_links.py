@@ -31,7 +31,7 @@ def worker(tmp_path, monkeypatch):
     return WorkerRuntime(WorkerSettings(
         worker_id="worker-1", worker_token=SecretStr("worker-secret"),
         serve_ws_url="wss://unused", worker_root=tmp_path / "worker",
-        coding_agent="codex", trusted_host_execution=False,
+        trusted_host_execution=False,
     ))
 
 

@@ -110,10 +110,11 @@ async def test_runtime_shares_configured_agent_for_coding_and_history(
     tmp_path, monkeypatch, backend, expected, timeout, trusted_host,
 ):
     # Sharing must include history requests and multiple Flows, without changing coding authorization.
+    monkeypatch.setenv("AGENTFLOW_CODING_AGENT", "agy")  # Removed setting must not affect startup.
     if backend is None:
-        monkeypatch.delenv("AGENTFLOW_CODING_AGENT", raising=False)
+        monkeypatch.delenv("AGENTFLOW_ALLOWED_CODING_AGENTS", raising=False)
     else:
-        monkeypatch.setenv("AGENTFLOW_CODING_AGENT", backend)
+        monkeypatch.setenv("AGENTFLOW_ALLOWED_CODING_AGENTS", '["amp", "codex"]')
     settings = WorkerSettings(worker_id="worker", worker_token=SecretStr("secret"),
                               worker_root=tmp_path, serve_ws_url="wss://control.example/connect",
                               codex_run_timeout_seconds=23, amp_run_timeout_seconds=47,
@@ -234,10 +235,10 @@ async def test_runtime_inference_uses_shared_agent_with_call_local_configuration
     tmp_path, monkeypatch, backend, expected, isolated_worker_environment,
 ):
     # Inference and coding can overlap: inference must never reconfigure their shared agent.
-    monkeypatch.setenv("AGENTFLOW_ALLOWED_CODING_AGENTS", '["codex", "amp", "agy"]')
+    allowed = [backend, *(name for name in ("codex", "amp", "agy") if name != backend)]
     runtime = WorkerRuntime(WorkerSettings(
         worker_id="worker", worker_token=SecretStr("secret"), worker_root=tmp_path,
-        serve_ws_url="wss://control.example/connect", coding_agent=backend,
+        serve_ws_url="wss://control.example/connect", allowed_coding_agents=tuple(allowed),
         trusted_host_execution=True, execution_isolation="container",
     ))
     runtime.initialize()
@@ -264,7 +265,8 @@ async def test_runtime_inference_uses_shared_agent_with_call_local_configuration
     try:
         registration = parse_worker_message(await asyncio.wait_for(outgoing.get(), 2))
         assert isinstance(registration, Register)
-        assert registration.allowed_coding_agents == ["codex", "amp", "agy"]
+        assert registration.coding_agent == backend
+        assert registration.allowed_coding_agents == allowed
         assert registration.inference.adapter_version == f"{backend}/v1"
         await incoming.put(registered_message().model_dump_json())
         task = InferenceTask(messages=[InferenceMessage(**message) for message in messages],
@@ -299,7 +301,7 @@ async def test_runtime_inference_forwards_utility_model_and_effort(
 ):
     runtime = WorkerRuntime(WorkerSettings(
         worker_id="worker", worker_token=SecretStr("secret"), worker_root=tmp_path,
-        serve_ws_url="wss://control.example/connect", coding_agent=backend,
+        serve_ws_url="wss://control.example/connect", allowed_coding_agents=(backend,),
         trusted_host_execution=True, execution_isolation="container",
     ))
     runtime.initialize()

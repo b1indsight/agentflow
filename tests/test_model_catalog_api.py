@@ -40,7 +40,7 @@ async def test_catalog_unions_live_workers_and_survives_partial_failure(server_r
             ("codex", [[model("b", "high"), model("c")], CatalogUnavailable()]),
         )):
             worker = WorkerRuntime(WorkerSettings(worker_id=f"w{i}", worker_token="worker-secret",
-                                   coding_agent=agent, serve_ws_url="wss://unused", worker_root=tmp_path / str(i)))
+                                   allowed_coding_agents=(agent,), serve_ws_url="wss://unused", worker_root=tmp_path / str(i)))
             monkeypatch.setattr(worker._agents[agent], "discover_models", AsyncMock(side_effect=responses))
             await stack.enter_async_context(remote_connection(runtime, worker))
             await wait_until(lambda worker=worker: worker._connected)

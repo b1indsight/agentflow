@@ -104,8 +104,8 @@ Amp 仅在 worker target 安装，固定为 `0.0.1794672034-g01d6fa`，不使用
 
 ### 可选 Amp worker
 
-`AGENTFLOW_CODING_AGENT` 未设置或为 `codex` 时保持 Codex。要让一个**空闲且已 drain** 的
-worker 使用 Amp，在其 worker.env 中设置 `AGENTFLOW_CODING_AGENT=amp`；
+`AGENTFLOW_ALLOWED_CODING_AGENTS` 未设置时只允许 Codex。要让一个**空闲且已 drain** 的
+worker 使用 Amp，在其 worker.env 中设置 `AGENTFLOW_ALLOWED_CODING_AGENTS=["amp"]`；
 `AGENTFLOW_AMP_RUN_TIMEOUT_SECONDS=1200` 是 Amp 连续无新 stdout/stderr 输出的空闲上限，
 Codex 对应 `AGENTFLOW_CODEX_RUN_TIMEOUT_SECONDS`，同样默认 1200；两者必须为正有限值。
 持续输出不会因累计运行时长而终止；静默工具仍可能超时，worker 心跳和历史查询不续期。
