@@ -46,6 +46,12 @@ _ASSIGNMENT_FLOW = (
     " AND current_flow.state<>'archived')"
 )
 
+_ACTIVE_ASSIGNMENT = (
+    "jobs.id=%s AND jobs.state='running' AND jobs.assigned_worker_id=%s AND jobs.assignment_token=%s"
+    " AND EXISTS (SELECT 1 FROM workers WHERE repository IS NULL"
+    " AND worker_id=jobs.assigned_worker_id AND connection_epoch=%s) AND " + CURRENT_WORKSPACE_SQL
+)
+
 # Shared by demand and claims: demand publishes repositories, never job ownership.
 # The state and delivery terms are the set form of Flow.accepts and
 # FlowDelivery.supersedes (app/domain/models.py); change them together.
@@ -428,12 +434,9 @@ class AssignmentStore(Repository):
     ) -> bool:
         with self._db.connection() as connection:
             row = connection.execute(
-                "SELECT 1 FROM jobs WHERE id=%s AND state=%s AND assigned_worker_id=%s"
-                " AND (kind<>'inference' OR inference->>'assignment_epoch'=%s)"
-                " AND assignment_token=%s AND EXISTS (SELECT 1 FROM workers"
-                " WHERE repository IS NULL AND worker_id=%s AND connection_epoch=%s) AND "
-                + CURRENT_WORKSPACE_SQL,
-                (job_id, JobState.RUNNING, worker_id, connection_epoch, token, worker_id, connection_epoch),
+                f"SELECT 1 FROM jobs WHERE {_ACTIVE_ASSIGNMENT}"
+                " AND (kind<>'inference' OR inference->>'assignment_epoch'=%s)",
+                (job_id, worker_id, token, connection_epoch, connection_epoch),
             ).fetchone()
         return row is not None
 
@@ -443,22 +446,13 @@ class AssignmentStore(Repository):
         """Read signing authority in one snapshot without renewing or recovering the lease."""
         with self._db.connection() as conn:
             return conn.cursor(row_factory=class_row(PushCredentialScope)).execute(
-                "SELECT f.installation_id,f.repo,j.workspace,j.generation FROM jobs j"
-                " JOIN flows f ON f.id=j.flow_id JOIN attempts a ON a.id=f.current_attempt_id AND a.id=j.attempt_id"
-                " JOIN workers owner ON owner.worker_id=j.assigned_worker_id AND owner.repository IS NULL"
-                " JOIN workers slot ON slot.worker_id=owner.worker_id AND slot.repository=f.repo"
-                " AND slot.workspace=j.workspace AND slot.generation=j.generation AND slot.current_job_id=j.id"
-                " JOIN flow_executions e ON e.flow_id=f.id AND e.worker_id=owner.worker_id"
-                " AND e.workspace=slot.workspace AND e.generation=slot.generation AND e.released_at IS NULL"
-                " WHERE j.id=%s AND j.assigned_worker_id=%s AND j.assignment_token=%s AND owner.connection_epoch=%s"
-                " AND owner.execute AND owner.status IN ('online','busy') AND slot.inventory_epoch=owner.connection_epoch"
-                " AND j.kind IN ('initial','revision') AND j.state='running' AND j.started_at IS NOT NULL"
-                " AND j.result_received_at IS NULL AND j.lease_expires_at>%s"
-                " AND NOT f.history_only AND f.state IN ('queued','running','review') AND f.archive_reason IS NULL"
-                " AND f.installation_id IS NOT NULL AND a.delivery_state IS DISTINCT FROM 'closed'"
-                " AND a.delivery_state IS DISTINCT FROM 'merged'"
+                "SELECT f.installation_id,f.repo,jobs.workspace,jobs.generation FROM jobs"
+                " JOIN flows f ON f.id=jobs.flow_id AND f.current_attempt_id=jobs.attempt_id"
+                f" WHERE {_ACTIVE_ASSIGNMENT} AND f.installation_id IS NOT NULL"
+                " AND jobs.kind IN ('initial','revision') AND jobs.started_at IS NOT NULL"
+                " AND jobs.result_received_at IS NULL AND jobs.lease_expires_at>%s"
                 " AND NOT EXISTS (SELECT 1 FROM execution_stops s WHERE s.flow_id=f.id"
-                " AND (s.state<>'confirmed' OR (s.job_id=j.id AND s.assignment_token=j.assignment_token)))",
+                " AND (s.state<>'confirmed' OR (s.job_id=jobs.id AND s.assignment_token=jobs.assignment_token)))",
                 (job_id, worker_id, token, epoch, self._db.now()),
             ).fetchone()
 
