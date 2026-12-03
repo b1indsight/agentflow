@@ -482,8 +482,8 @@ async def test_answer_does_not_synchronize_external_updates(
     assert "Fetched coding baseline" not in agent.calls[0][2]
 
 
-@pytest.mark.parametrize("already_pushed", [False, True])
-async def test_expired_revision_reconciles_before_resuming(revision_workspace, monkeypatch, already_pushed):
+@pytest.mark.parametrize("state_at_expiry", ["dirty", "remote-changed", "pushed"])
+async def test_expired_revision_reconciles_before_resuming(revision_workspace, monkeypatch, state_at_expiry):
     root, repo, task, secret, pool = revision_workspace
     state = ExecutionState(root, task.flow_id)
     binding = pool.lookup(task.repo, task.flow_id)
@@ -493,6 +493,9 @@ async def test_expired_revision_reconciles_before_resuming(revision_workspace, m
     monkeypatch.setattr("app.worker.execution.executor.utcnow", lambda: now)
     agent = RevisionAgent(repo)
     original = None
+    origin = (await asyncio.to_thread(
+        subprocess.check_output, ["git", "remote", "get-url", "origin"], cwd=repo, text=True,
+    )).strip()
 
     async def resume(session_id, prompt, *, cwd, context, **kwargs):
         nonlocal now, original
@@ -501,15 +504,21 @@ async def test_expired_revision_reconciles_before_resuming(revision_workspace, m
             _git("commit", "--allow-empty", "-m", "revision before expiry", cwd=cwd)
             original = await local_commit(cwd)
             now += timedelta(hours=25)
-            if already_pushed:
+            if state_at_expiry == "pushed":
                 _git("push", "origin", task.branch, cwd=cwd)
+            elif state_at_expiry == "remote-changed":
+                _git("remote", "set-url", "origin", str(cwd / "wrong-remote"), cwd=cwd)
             else:
                 (cwd / "unfinished.txt").write_text("finish after renewal\n")
             return CodingExecutionResult(session_id, revision_output().model_dump_json(), 0)
-        assert not already_pushed
         assert context.github.token.get_secret_value() == "replacement"
-        _git("add", "unfinished.txt", cwd=cwd)
-        _git("commit", "-m", "finish after renewal", cwd=cwd)
+        if state_at_expiry == "remote-changed":
+            assert "configured remote changed" in prompt
+            _git("remote", "set-url", "origin", origin, cwd=cwd)
+        else:
+            assert state_at_expiry == "dirty" and "uncommitted changes" in prompt
+            _git("add", "unfinished.txt", cwd=cwd)
+            _git("commit", "-m", "finish after renewal", cwd=cwd)
         _git("push", "origin", task.branch, cwd=cwd)
         return CodingExecutionResult(session_id, revision_output().model_dump_json(), 0)
 
@@ -518,8 +527,8 @@ async def test_expired_revision_reconciles_before_resuming(revision_workspace, m
     result = await WorkerExecutor(root, agent, state=state, worker_id="w", workspaces=pool,
                                   renew=AsyncMock(return_value=renewed)).execute(task, secret, tool_caller=RecordingToolCaller())
     assert result.exit_code == 0 and result.commit_sha == result.remote_sha == await local_commit(repo)
-    assert (result.commit_sha == original) is already_pushed
-    assert len(result.invocations) == (1 if already_pushed else 2)
+    assert (result.commit_sha != original) == (state_at_expiry == "dirty")
+    assert len(result.invocations) == (1 if state_at_expiry == "pushed" else 2)
     assert revision_mismatch(task, result) is None
 
 
