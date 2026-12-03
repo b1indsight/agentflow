@@ -35,6 +35,9 @@ from app.contracts.protocol import (
     FlowSearchResult,
     InitialTask,
     MissingExecution,
+    PushSecret,
+    RenewPushCredential,
+    RenewPushCredentialResult,
     ServerMessageUnion,
     StopFence,
     WorkerMessage,
@@ -56,9 +59,11 @@ from app.worker.amp import AmpCodingAgent
 from app.worker.codex import CodexAgent
 from app.worker.coding_agent import CodingAgent
 from app.worker.config import WorkerSettings
+from app.worker.execution.credentials import push_redactions
 from app.worker.execution.executor import WorkerExecutor
 from app.worker.execution.lifecycle import WorkerExecution, WorkerProtocolError
 from app.worker.execution.permissions import FULL_ACCESS
+from app.worker.execution.vcs import VcsVerificationError
 from app.worker.execution.workspaces import RepositoryWorkspaces
 from app.worker.health import HealthFile
 from app.worker.state.execution import ExecutionState, ExecutionStateError
@@ -238,6 +243,7 @@ class WorkerRuntime:
             self.coding_agent,
             worker_id=self.settings.worker_id, state=state, workspaces=self.workspaces,
             allowed_agents={name: self._agents[name] for name in self.settings.allowed_coding_agents},
+            renew=self._renew_push_credential,
         )
         return WorkerExecution(
             worker_id=self.settings.worker_id, executor=executor, state=state,
@@ -313,11 +319,18 @@ class WorkerRuntime:
         if query.session_id.startswith("agy-"):
             backend = "agy"
         source = self._agents[backend]
+        # History requests identify a session, not an assignment. Mask every token the
+        # worker still holds without sharing mutable executor state with the reader thread.
+        scope = push_redactions.set({token for execution in self.executions.values()
+                                     for token in execution.state.push_tokens}) if backend == "codex" else None
         try:
             async with asyncio.timeout_at(deadline):
                 page = await asyncio.to_thread(source.read_history, query)
         except TimeoutError:
             raise ConversationFailure("query_timeout") from None
+        finally:
+            if scope is not None:
+                push_redactions.reset(scope)
         async def register(path: Path | str, owner: str) -> str:
             if isinstance(path, Path) and not path.is_absolute():
                 return await self.register_file(path, owner, session_id=query.session_id)
@@ -370,6 +383,27 @@ class WorkerRuntime:
         if agent is None:
             raise FileFailure("file_unreadable")
         return agent, source
+
+    async def _renew_push_credential(self, assignment: AssignmentArguments) -> PushSecret:
+        """Use only the live execution and connection; a failed renewal is never replayed."""
+        registration = self.gateway.get("server")
+        execution = self.executions.get(assignment.flow_id)
+        if (not self._connected or registration is None or execution is None
+                or execution.lease() is not assignment):
+            raise VcsVerificationError("capability", "push credential renewal unavailable")
+        call = RenewPushCredential(
+            **call_header(), method="worker.renew_push_credential",
+            arguments=ExecutionIdentity(job_id=assignment.job_id, assignment_token=assignment.assignment_token),
+        )
+        message = WorkerMessage(**message_header(registration.session.epoch), control=None, payload=[call])
+        try:
+            response, _ = await request_reply(registration, call, RenewPushCredentialResult, message, timeout=25.0)
+        except (TimeoutError, SessionClosed, ReplyRejected):
+            raise VcsVerificationError("capability", "push credential renewal unavailable") from None
+        if (response.secret is None or execution.lease() is not assignment
+                or self.gateway.get("server") is not registration):
+            raise VcsVerificationError("capability", "push credential renewal denied")
+        return response.secret
 
     async def _search_flows(
         self, identity: ExecutionIdentity, query: FlowSearchQuery,

@@ -158,9 +158,8 @@ AGENTFLOW_CODEX_RUN_TIMEOUT_SECONDS=1200
 直接 CLI stdout/stderr 读到非空新数据即续期（包括半行、工具调用/结果和进度）；连续
 20 分钟无新输出才终止，持续输出没有编码总时限。worker 心跳、历史查询、EOF 和进程存活
 不续期；静默工具仍可能超时，持续诊断输出也算活动。历史导出 20 秒、VCS 单命令 30 秒
-的总时限不变。活跃任务可能超过 GitHub capability 有效期；本功能不自动续签凭据。
-更新 worker 并在空闲时重启后生效；controler 也需更新才能显示准确的执行阶段和失败原因。
-推荐先更新 controler，或同步更新两端；无需数据迁移，不自动重试已失败的 Flow。
+的总时限不变。GitHub 推送凭据独立按需换发：有效的首轮或修订任务即使运行超过一天，仍可在原会话中推送。需要换发时必须能连到 control；worker 不使用本机个人凭据兜底。
+先 drain 并等待正在运行的任务收尾，再协调升级 control 与 worker 至协议 v37；版本不一致不能注册。无需数据迁移，不自动重试已失败的 Flow。
 
 本文的明文 WS 只用于同机 loopback 联调；跨主机连接需要 WSS，不通过公开的 webhook 域名连接 worker。
 `dedicated-account` 必须对应已建立的真实账号边界。Codex 所需认证在该 worker 账号下独立准备，
@@ -266,8 +265,7 @@ INITIAL 使用当前 endpoint 和 token 引用；无当前 broker 的 REVISION/f
 
 ### 仓库准备与执行位置
 
-- 不需要提前登录个人 gh 或复制 controler token。controler 为每次编码任务下发目标仓库的
-  installation token，worker 为 Git 与 gh 注入它；每次执行销毁临时包装和空配置目录。
+- 不需要提前登录个人 gh 或复制 controler token。控制端只为本次编码任务的目标仓库签发安装令牌；Worker 在启动或恢复 Agent 时传入本轮 Git/gh 环境。
   App 需授权该仓库且具备 Contents write；worker 不持有 App 私钥，不新增 PR/Issue 权限。
   PR 仍经本地 MCP `open_pr` 提交交付意图，由 controler 在结果通过校验后创建或复用。
 - INITIAL 自动 clone 缺失/空的 `<worker_root>/repos/<owner>/<repo>`，使用任务的基线分支及
@@ -277,7 +275,7 @@ INITIAL 使用当前 endpoint 和 token 引用；无当前 broker 的 REVISION/f
   或 jj bookmarks，兼容 Git 和 colocated/non-colocated jj 完整副本。fetch 失败时不回退旧代码，
   也不修改位置的绑定与代次；修复后可重试同一分配。重复确认进行中 Flow 的原绑定不刷新，
   REVISION 沿用其 PR 分支准备流程，不切换到 INITIAL 基线。
-  空远端、缺分支、非空非仓库目录、symlink、缺 gh 或过期能力均在编码前失败。SSH remote
+  空远端、缺分支、非空非仓库目录、symlink、缺 gh 或无法取得有效凭据均在编码前失败。SSH remote
   不在当前核验范围内，使用不含凭据的 HTTPS URL。项目依赖、LFS/submodule 另行准备。
 - 执行目录位于 `<worker_root>/workspaces/<owner>/<repo>/<slot_id>`；
   `workspace-pool.json` 与 `journals/flow-<flow_id>.json` 一起保存所有权、分配代次和恢复证据，
@@ -296,9 +294,7 @@ INITIAL 使用当前 endpoint 和 token 引用；无当前 broker 的 REVISION/f
 - Git worktree 共享对象库，不共享可写依赖目录。tracked 修改、未知非 ignored 文件、进行中的
   VCS 操作或基线会覆盖缓存时拒绝复用，不使用 reset/clean 丢弃内容。jj 完整副本可复用；
   溢出要求独立 Git seed，只准备 Git worktree，不复制 `.jj`。本策略不提供总字节配额或后台 GC。
-- token 不自动续期，运行超出有效期可能失败。gh 包装每次调用检查有效期；普通绝对路径 gh
-  也继承 bot 环境，但不经包装的本地期限检查。认证最终由 GitHub 判断，任何权限失败都不
-  回退个人凭据或自动重放写操作。仍须专用账户/容器/VM 隔离。
+- Agent 运行途中令牌不会改变，长任务的第一次 push 可能因过期失败。等本轮返回后，Worker 按令牌的到期时间换发；交付未完成时，在原工作区用新环境恢复原会话。任务已停止、已结束、已改派或租约过期时拒绝换发。直接运行绝对路径 `gh` 也会继承本轮令牌；仍须专用账户/容器/VM 隔离。
 
 取消时先持久保存停止证据，再清理受管 workspace 的未提交修改和未跟踪文件；原 copy/worktree、
 已推送 commit 和 ignored 缓存保留。成功后才发送 `ExecutionStopped`，

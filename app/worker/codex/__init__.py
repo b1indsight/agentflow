@@ -27,6 +27,7 @@ from app.worker.execution.credentials import (
     credential_values,
     git_credential_environment,
     inherited_agent_environment,
+    redact_agent_text,
 )
 from app.worker.execution.gh import github_environment
 from app.worker.execution.idle import wait_for_inactivity
@@ -55,7 +56,7 @@ def _codex_environment(
 
     environment = inherited_agent_environment(os.environ if source is None else source)
     if context is not None:
-        environment.update(git_credential_environment(context.github.token if context.github else None))
+        environment.update(git_credential_environment(context.github))
         if context.mcp_token is not None:
             environment["AGENTFLOW_MCP_TOKEN"] = context.mcp_token.get_secret_value()
     return environment
@@ -294,12 +295,9 @@ class CodexAgent(CodingAgent):
             if len(raw) > max_output_bytes:
                 return CodingExecutionResult(session_id=sid, last_message="", exit_code=1,
                     failure_detail="Codex final answer exceeded byte limit", failure_kind="output_limit")
-            last_message = raw.decode()
-            detail = stderr.decode(errors="replace") if proc.returncode else None
-            for secret in credential_values(environment):
-                last_message = last_message.replace(secret, "[REDACTED]")
-                if detail:
-                    detail = detail.replace(secret, "[REDACTED]")
+            secrets = credential_values(environment)
+            last_message = redact_agent_text(raw.decode(), secrets)
+            detail = redact_agent_text(stderr.decode(errors="replace"), secrets) if proc.returncode else None
             if proc.returncode != 0:
                 logger.error("codex exit={}", proc.returncode)
                 # Only a complete pre-execution rejection permits fallback. Generic errors or

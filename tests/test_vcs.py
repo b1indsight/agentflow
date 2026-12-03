@@ -11,7 +11,6 @@ from pathlib import Path
 from typing import cast
 
 import pytest
-from pydantic import SecretStr
 
 from app.domain.models import VcsKind
 from app.worker.execution.vcs import (
@@ -25,6 +24,7 @@ from app.worker.execution.vcs import (
     verify_pushed_outcome,
     verify_vcs_outcome,
 )
+from tests.test_worker_github_environment import capability
 
 
 def _git(*args: str, cwd: Path) -> None:
@@ -125,7 +125,7 @@ async def test_remote_verification_uses_only_current_push_token(monkeypatch, tmp
 
     monkeypatch.setattr("app.worker.execution.vcs._run", run)
     assert await _remote_sha(
-        "https://github.com/owner/repo.git", "flow/1", SecretStr("fresh-push-secret"),
+        "https://github.com/owner/repo.git", "flow/1", capability("fresh-push-secret"),
     ) == "abc"
 
 

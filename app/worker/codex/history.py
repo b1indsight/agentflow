@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import re
 import threading
 from pathlib import Path
 from typing import BinaryIO
@@ -18,7 +17,7 @@ from app.contracts.conversation import (
     HistoryQuery,
 )
 from app.contracts.files import FileFailure
-from app.worker.execution.credentials import credential_values
+from app.worker.execution.credentials import credential_values, redact_agent_text
 from app.worker.execution.history_file import (
     MAX_LINE,
     MAX_PAGE,
@@ -244,12 +243,7 @@ class CodexHistory:
             if not isinstance(value, str):
                 raise TypeError("non-text history field")
             # Known runtime credentials and common token forms must not leak via tool text.
-            for secret in credential_values(os.environ):
-                value = value.replace(secret, "[REDACTED]")
-            value = re.sub(r"\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|sk-[A-Za-z0-9_-]{16,})",
-                           "[REDACTED]", value)
-            value = re.sub(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/-]+", r"\1[REDACTED]", value)
-            return value
+            return redact_agent_text(value, credential_values(os.environ))
 
         if kind == "message":
             role = payload.get("role")

@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Literal
 from uuid import uuid4
 
-from pydantic import TypeAdapter, ValidationError
+from pydantic import SecretStr, TypeAdapter, ValidationError
 
 from app.contracts.protocol import (
     ArchiveTask,
@@ -52,6 +52,8 @@ class ExecutionState:
         self._legacy = worker_root / "assignment-journal.json"
         self._selection_path = self.directory / "current.json"
         self.assignment: AssignmentArguments | None = None
+        # Any issued token may be echoed much later in the agent's terminal output.
+        self.push_tokens: set[SecretStr] = set()
 
     @property
     def path(self) -> Path:
@@ -209,13 +211,14 @@ class ExecutionState:
                 result=outcome,
             )
         if assignment.secret is not None:
-            terminal = type(terminal).model_validate_json(
-                terminal.model_dump_json().replace(
-                    assignment.secret.push.token.get_secret_value(),
-                    "[REDACTED]",
-                )
-            )
+            self.push_tokens.add(assignment.secret.push.token)
+        if self.push_tokens:
+            serialized = terminal.model_dump_json()
+            for value in sorted((token.get_secret_value() for token in self.push_tokens), key=len, reverse=True):
+                serialized = serialized.replace(value, "[REDACTED]")
+            terminal = type(terminal).model_validate_json(serialized)
         self.record_terminal(terminal)
+        self.push_tokens.clear()
         return terminal
 
     def load(self) -> ExecutionRecord | None:
@@ -301,6 +304,7 @@ class ExecutionState:
             ),
         )
         self._write(record)
+        self.push_tokens = set()
         self.assignment = assignment
         return record
 
@@ -317,6 +321,7 @@ class ExecutionState:
         record.acknowledged = False
         record.retire_after_ack = False
         self._write(record)
+        self.push_tokens.clear()
 
     def acknowledge_stop(self, accepted: StopFence) -> None:
         record = self._required()
@@ -395,7 +400,9 @@ class ExecutionState:
         self, invocation: RevisionExecutionRecord
     ) -> list[RevisionExecutionRecord]:
         record = self._required()
-        if record.state != "started" or record.revision_phase != invocation.mode:
+        continued = (invocation.after_push_expiry and record.invocations and invocation.mode == "resume"
+                     and invocation.session_id == record.invocations[-1].session_id)
+        if record.state != "started" or (record.revision_phase != invocation.mode and not continued):
             raise ExecutionStateError("invocation does not match durable revision phase")
         record.invocations.append(invocation)
         self._write(record)

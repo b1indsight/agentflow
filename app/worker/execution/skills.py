@@ -18,7 +18,7 @@ from pydantic import AliasChoices, AliasPath, BaseModel, ConfigDict, Field, Type
 
 from app.contracts.protocol import SkillRepositorySource
 from app.worker.coding_agent import CodingAgent
-from app.worker.execution.credentials import git_credential_environment
+from app.worker.execution.credentials import repository_credential_environment
 from app.worker.execution.vcs import (
     VcsVerificationError,
     _required_stdout,
@@ -76,7 +76,7 @@ async def clone_skills(inference: Path, source: SkillRepositorySource) -> Path:
             f"https://github.com/{source.repository}.git",
             str(checkout),
             cwd=Path(temporary),
-            environment=_vcs_environment() | git_credential_environment(source.token),
+            environment=_vcs_environment() | repository_credential_environment(source.repository, source.token),
             stage="bootstrap",
         )
         if code:

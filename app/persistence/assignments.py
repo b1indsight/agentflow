@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
@@ -45,6 +46,12 @@ _ASSIGNMENT_FLOW = (
     " AND current_flow.state<>'archived')"
 )
 
+_ACTIVE_ASSIGNMENT = (
+    "jobs.id=%s AND jobs.state='running' AND jobs.assigned_worker_id=%s AND jobs.assignment_token=%s"
+    " AND EXISTS (SELECT 1 FROM workers WHERE repository IS NULL"
+    " AND worker_id=jobs.assigned_worker_id AND connection_epoch=%s) AND " + CURRENT_WORKSPACE_SQL
+)
+
 # Shared by demand and claims: demand publishes repositories, never job ownership.
 # The state and delivery terms are the set form of Flow.accepts and
 # FlowDelivery.supersedes (app/domain/models.py); change them together.
@@ -66,6 +73,16 @@ _ELIGIBLE_JOB = (
     " WHERE held.current_job_id=prior.id)))"
 )
 
+
+
+@dataclass(frozen=True)
+class PushCredentialScope:
+    """Signing target and workspace binding that must still match before delivery."""
+
+    installation_id: int
+    repo: str
+    workspace: str
+    generation: int
 
 
 class AssignmentStore(Repository):
@@ -426,14 +443,27 @@ class AssignmentStore(Repository):
     ) -> bool:
         with self._db.connection() as connection:
             row = connection.execute(
-                "SELECT 1 FROM jobs WHERE id=%s AND state=%s AND assigned_worker_id=%s"
-                " AND (kind<>'inference' OR inference->>'assignment_epoch'=%s)"
-                " AND assignment_token=%s AND EXISTS (SELECT 1 FROM workers"
-                " WHERE repository IS NULL AND worker_id=%s AND connection_epoch=%s) AND "
-                + CURRENT_WORKSPACE_SQL,
-                (job_id, JobState.RUNNING, worker_id, connection_epoch, token, worker_id, connection_epoch),
+                f"SELECT 1 FROM jobs WHERE {_ACTIVE_ASSIGNMENT}"
+                " AND (kind<>'inference' OR inference->>'assignment_epoch'=%s)",
+                (job_id, worker_id, token, connection_epoch, connection_epoch),
             ).fetchone()
         return row is not None
+
+    def push_credential_scope(
+        self, job_id: int, worker_id: str, token: str, epoch: str,
+    ) -> PushCredentialScope | None:
+        """Read signing authority in one snapshot without renewing or recovering the lease."""
+        with self._db.connection() as conn:
+            return conn.cursor(row_factory=class_row(PushCredentialScope)).execute(
+                "SELECT f.installation_id,f.repo,jobs.workspace,jobs.generation FROM jobs"
+                " JOIN flows f ON f.id=jobs.flow_id AND f.current_attempt_id=jobs.attempt_id"
+                f" WHERE {_ACTIVE_ASSIGNMENT} AND f.installation_id IS NOT NULL"
+                " AND jobs.kind IN ('initial','revision') AND jobs.started_at IS NOT NULL"
+                " AND jobs.result_received_at IS NULL AND jobs.lease_expires_at>%s"
+                " AND NOT EXISTS (SELECT 1 FROM execution_stops s WHERE s.flow_id=f.id"
+                " AND (s.state<>'confirmed' OR (s.job_id=jobs.id AND s.assignment_token=jobs.assignment_token)))",
+                (job_id, worker_id, token, epoch, self._db.now()),
+            ).fetchone()
 
     def record_assignment_result(
         self,

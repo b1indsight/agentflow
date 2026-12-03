@@ -380,24 +380,34 @@ def revision_mismatch(task: RevisionTask, result: RevisionTaskResult) -> str | N
         return "revision session does not match the frozen assignment"
     if task.retry_status is not None and result.mode != "resume":
         return "explicit revision retry must resume the original session"
+    invocations = result.invocations
+    recovered = bool(invocations and invocations[-1].after_push_expiry)
+    if recovered:
+        resumed = invocations[-1]
+        if (task.purpose != "revise" or resumed.mode != "resume" or resumed.session_id != result.session_id
+                or resumed.exit_code != 0 or resumed.failure is not None):
+            return "invalid credential recovery evidence"
+        invocations = invocations[:-1]
+    if any(item.after_push_expiry for item in invocations):
+        return "unexpected credential recovery evidence"
     if result.mode == "resume":
         if (result.session_id != task.session_id
                 or result.session_generation != task.session_generation
-                or len(result.invocations) != 1):
+                or len(invocations) != 1):
             return "invalid resumed session evidence"
     else:
         if (result.session_generation != task.session_generation + 1
                 or result.session_id == task.session_id
-                or len(result.invocations) != (2 if task.session_id else 1)):
+                or len(invocations) != (2 if task.session_id else 1)):
             return "invalid fallback session evidence"
         if task.session_id:
-            first = result.invocations[0]
+            first = invocations[0]
             if (first.mode != "resume" or first.session_id != task.session_id
                     or first.failure != "session_unavailable" or first.exit_code == 0):
                 return "fallback did not follow a proven session rejection"
-    last = result.invocations[-1]
+    last = invocations[-1]
     if (last.mode != result.mode or last.session_id != result.session_id
-            or last.exit_code != 0 or last.failure is not None):
+            or (not recovered and last.exit_code != 0) or last.failure is not None):
         return "revision invocation does not match accepted session"
     return None
 

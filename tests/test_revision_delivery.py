@@ -26,6 +26,7 @@ from app.contracts.protocol import (
 )
 from app.contracts.result_models import ResolveEffect
 from app.controler.review.resolution import plan_resolution
+from app.controler.workflow.revisions import revision_mismatch
 from app.domain.models import (
     AddressedComment,
     CodingExecutionContext,
@@ -339,7 +340,7 @@ async def test_fetch_snapshot_remains_the_baseline_when_remote_changes_before_ag
             # helper reset used to erase the assignment helper despite its environment presence.
             resolved = await asyncio.to_thread(
                 subprocess.run, (*args[:args.index("fetch")], "credential", "fill"),
-                input="protocol=https\nhost=github.com\n\n", cwd=kwargs["cwd"],
+                input="protocol=https\nhost=github.com\npath=owner/repo.git\n\n", cwd=kwargs["cwd"],
                 env=kwargs["environment"], capture_output=True, text=True, check=False,
             )
             assert resolved.returncode == 0, resolved.stderr
@@ -482,6 +483,63 @@ async def test_answer_does_not_synchronize_external_updates(
     assert "Fetched coding baseline" not in agent.calls[0][2]
 
 
+@pytest.mark.parametrize("state_at_expiry", ["dirty", "remote-changed", "agent-error", "invalid-output", "pushed"])
+async def test_expired_revision_reconciles_before_resuming(revision_workspace, monkeypatch, state_at_expiry):
+    root, repo, task, secret, pool = revision_workspace
+    task = task.model_copy(update={"coding_agent": "amp"})
+    state = ExecutionState(root, task.flow_id)
+    binding = pool.lookup(task.repo, task.flow_id)
+    state.assignment = AssignmentArguments(job_id=1, flow_id=1, assignment_token="token", task=task,
+        workspace=binding.slot_id, generation=binding.generation, secret=secret)
+    now = datetime.now(UTC)
+    monkeypatch.setattr("app.worker.execution.executor.utcnow", lambda: now)
+    agent = RevisionAgent(repo)
+    original = None
+    origin = (await asyncio.to_thread(
+        subprocess.check_output, ["git", "remote", "get-url", "origin"], cwd=repo, text=True,
+    )).strip()
+
+    async def resume(session_id, prompt, *, cwd, context, **kwargs):
+        nonlocal now, original
+        assert session_id == task.session_id and cwd == repo
+        if original is None:
+            _git("commit", "--allow-empty", "-m", "revision before expiry", cwd=cwd)
+            original = await local_commit(cwd)
+            now += timedelta(hours=25)
+            if state_at_expiry == "pushed":
+                _git("push", "origin", task.branch, cwd=cwd)
+            elif state_at_expiry == "remote-changed":
+                _git("remote", "set-url", "origin", str(cwd / "wrong-remote"), cwd=cwd)
+            elif state_at_expiry == "agent-error":
+                return CodingExecutionResult(session_id, "", 1, "native stderr\x00fresh-token")
+            elif state_at_expiry == "invalid-output":
+                return CodingExecutionResult(session_id, "invalid JSON: fresh-token", 0)
+            else:
+                (cwd / "unfinished.txt").write_text("finish after renewal\n")
+            return CodingExecutionResult(session_id, revision_output().model_dump_json(), 0)
+        assert context.github.token.get_secret_value() == "replacement"
+        reason = {"agent-error": "The previous agent run failed.",
+                  "invalid-output": "Agent output did not match the revision result schema."}.get(
+                      state_at_expiry, "The worker could not verify the revision delivery.")
+        assert prompt == f"Your push credential was renewed. Continue the original task.\n{reason}"
+        if state_at_expiry == "remote-changed":
+            _git("remote", "set-url", "origin", origin, cwd=cwd)
+        elif state_at_expiry == "dirty":
+            _git("add", "unfinished.txt", cwd=cwd)
+            _git("commit", "-m", "finish after renewal", cwd=cwd)
+        _git("push", "origin", task.branch, cwd=cwd)
+        return CodingExecutionResult(session_id, revision_output().model_dump_json(), 0)
+
+    monkeypatch.setattr(agent, "resume", resume)
+    renewed = secret.push.model_copy(update={"expires_at": now + timedelta(hours=26), "token": SecretStr("replacement")})
+    result = await WorkerExecutor(root, RecordingAgent(), allowed_agents={"amp": agent}, state=state, worker_id="w", workspaces=pool,
+                                  renew=AsyncMock(return_value=renewed)).execute(task, secret, tool_caller=RecordingToolCaller())
+    assert result.exit_code == 0 and result.commit_sha == result.remote_sha == await local_commit(repo)
+    assert (result.commit_sha != original) == (state_at_expiry == "dirty")
+    assert len(result.invocations) == (1 if state_at_expiry == "pushed" else 2)
+    assert revision_mismatch(task, result) is None
+
+
 @pytest.mark.parametrize("behavior,success", [
     ("noop", True), ("push", True), ("unpushed", False), ("dirty", False), ("empty", False),
 ])
@@ -513,7 +571,8 @@ async def test_revision_verifies_real_git_delivery(revision_workspace, monkeypat
     if behavior in {"dirty", "push"}:
         # Count the initial delivery and this revision's new line, even when it was not committed.
         assert result.workspace_diff.model_dump() == {"added": 2, "deleted": 0, "modified": 0}
-    assert agent.calls[0][1].github.token.get_secret_value() == "fresh-token"
+    assert agent.calls[0][1].github.repository == task.repo
+    assert agent.calls[0][1].github.token == secret.push.token
     assert "flow.open_pr" not in agent.calls[0][2]
     if success:
         assert result.clean_worktree and result.commit_sha == result.remote_sha

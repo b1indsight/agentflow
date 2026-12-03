@@ -37,7 +37,7 @@ def github_environment(
     wrapper.write_text(
         '#!/bin/sh\n'
         f'if [ "$(/bin/date +%s)" -ge {int(capability.expires_at.timestamp())} ]; then\n'
-        '  printf "%s\\n" "GitHub capability expired; request a new assignment" >&2\n'
+        '  printf "%s\\n" "GitHub capability expired; report the unfinished delivery to the worker" >&2\n'
         '  exit 1\n'
         'fi\n'
         f'exec {shlex.quote(real_gh)} "$@"\n'

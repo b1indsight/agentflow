@@ -187,7 +187,7 @@ async def test_failed_initial_attempt_stops_workspace_before_resume(
     from tests.github import RecordingGitHub
     from tests.test_coordinator import coordinator, prepare_initial
     from tests.test_vcs import _git
-    from tests.test_worker_executor import RecordingAgent, assignment_secret
+    from tests.test_worker_executor import RecordingAgent
     from tests.test_worker_workspaces import managed_seed
 
     root, remote = managed_seed(tmp_path)
@@ -229,7 +229,7 @@ async def test_failed_initial_attempt_stops_workspace_before_resume(
         job.generation,
         base_branch=task.base_branch,
         remote="origin",
-        push_token=assignment_secret().push.token,
+        push_token=None,
     )
     state.bind_workspace(binding)
     workspace = executor.workspaces.path(binding)
@@ -304,7 +304,7 @@ async def test_failed_initial_attempt_stops_workspace_before_resume(
         next_job.generation,
         base_branch=next_task.base_branch,
         remote="origin",
-        push_token=assignment_secret().push.token,
+        push_token=None,
     )
     state.bind_workspace(next_binding)
     assert next_binding.generation > binding.generation

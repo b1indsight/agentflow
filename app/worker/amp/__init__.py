@@ -80,7 +80,7 @@ def amp_environment(
     environment = inherited_agent_environment(os.environ if source is None else source)
     environment["AMP_SKIP_UPDATE_CHECK"] = "1"
     if context is not None:
-        environment.update(git_credential_environment(context.github.token if context.github else None))
+        environment.update(git_credential_environment(context.github))
         if context.mcp_token is not None:
             environment["AGENTFLOW_MCP_TOKEN"] = context.mcp_token.get_secret_value()
     return environment

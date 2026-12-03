@@ -46,7 +46,7 @@ from app.domain.models import (
 )
 from app.domain.review_models import ReviewFeedback
 
-PROTOCOL_VERSION: Literal[36] = 36
+PROTOCOL_VERSION: Literal[37] = 37
 MAX_PAYLOAD_ITEMS = 32
 MessageId = Annotated[str, Field(strict=True, pattern=r"^[0-9a-f]{32}$")]
 ConnectionEpoch = Annotated[str, Field(strict=True, min_length=1, max_length=64)]
@@ -133,6 +133,7 @@ class RevisionExecutionRecord(ProtocolModel):
     session_id: str | None
     exit_code: int
     failure: str | None = None
+    after_push_expiry: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class ArchiveIdentity(ProtocolModel):
@@ -190,7 +191,7 @@ class RevisionTaskResult(CodingTaskResult):
     previous_session_id: str | None
     session_generation: int = Field(ge=0)
     mode: Literal["resume", "fallback"]
-    invocations: list[RevisionExecutionRecord] = Field(default_factory=list, max_length=2)
+    invocations: list[RevisionExecutionRecord] = Field(default_factory=list, max_length=3)
     output: RevisionCodingOutput | None = None
     failure_stage: str | None = None
     failure_detail: str | None = None
@@ -455,6 +456,28 @@ class FlowSearchResult(ToolResult):
         return self
 
 
+class RenewPushCredential(ToolCall):
+    """Worker-only request; installation, repository and permissions are server-owned."""
+
+    method: Literal["worker.renew_push_credential"]
+    arguments: ExecutionIdentity
+
+    def execution(self) -> tuple[int, str]:
+        return self.arguments.job_id, self.arguments.assignment_token
+
+
+class RenewPushCredentialResult(ToolResult):
+    method: Literal["worker.renew_push_credential"]
+    secret: PushSecret | None = None
+    error: str | None = None
+
+    @model_validator(mode="after")
+    def _one_outcome(self) -> Self:
+        if (self.secret is None) == (self.error is None):
+            raise ValueError("credential renewal requires exactly one outcome")
+        return self
+
+
 class FileQuery(ToolCall):
     method: Literal["worker.file_read"]
     file_id: FileId
@@ -692,7 +715,7 @@ class FlowToolResponse(ToolResult):
         return self
 
 
-# The two fixed packages, named by their method prefix and fixed in source. Each alias is
+# The two fixed packages, grouped by receiving endpoint. Each alias is
 # the only list of its members; directional parsing and _FIXED_METHODS derive from them.
 type WorkerCalls = (
     Assignment | StopExecution | ConversationQuery | FileQuery | InferenceRequest
@@ -702,8 +725,8 @@ type WorkerResults = (
     ExecuteResult | StopResult | ConversationResult | FileResult | InferenceResult | ProvisionResult
     | CatalogResult
 )
-type ServerCalls = Started | AcceptResultRequest | AcceptStop | FileRegister | FlowSearchCall
-type ServerResults = AcceptResultResponse | StopAccepted | FileRegistered | FlowSearchResult
+type ServerCalls = Started | AcceptResultRequest | AcceptStop | FileRegister | FlowSearchCall | RenewPushCredential
+type ServerResults = AcceptResultResponse | StopAccepted | FileRegistered | FlowSearchResult | RenewPushCredentialResult
 
 _FIXED_METHODS = frozenset(
     get_args(model.model_fields["method"].annotation)[0]
@@ -770,7 +793,7 @@ class Message[Payload: ToolCall | ToolResult](ProtocolModel):
     performs static checks only; receipt ACKs confer no business completion or authority.
     """
 
-    protocol_version: Literal[36]
+    protocol_version: Literal[37]
     message_id: MessageId
     connection_epoch: ConnectionEpoch | None
     ack: StrictBool
@@ -880,6 +903,8 @@ class Heartbeat(Message[WorkerPayload]):
 
     @model_validator(mode="after")
     def _execution_payload(self) -> Self:
+        if any(isinstance(item, RenewPushCredential) for item in self.payload):
+            raise ValueError("credential renewal must not refresh the assignment lease")
         for item in self.payload:
             identity = item.execution()
             if identity is not None and identity != (self.job_id, self.assignment_token):
@@ -986,7 +1011,7 @@ def accept_stop_id(receipt_id: MessageId) -> MessageId:
 
 
 class MessageHeader(TypedDict):
-    protocol_version: Literal[36]
+    protocol_version: Literal[37]
     message_id: MessageId
     connection_epoch: str | None
     ack: bool

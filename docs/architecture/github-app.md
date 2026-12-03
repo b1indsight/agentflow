@@ -90,7 +90,7 @@ Control 默认每五分钟复查评审中 PR 的当前提交。安装时可额�
 
 ## A.5 密钥管理
 
-App 私钥和验签 secret 留在 control。临近下发编码任务时，control 单独为这次 assignment 请求**指定仓库的 `contents: write`**，并核对返回的仓库、权限（允许附带隐式 `metadata: read`）和 bot 身份。短期令牌只随私密 assignment 字段传输；worker 给单次进程配置 Git credential helper、bot 身份的 `gh` 环境和临时配置目录，不将 token 写入任务结果或 journal。凭据过期后不会为正在运行的进程自动续签。[签发与校验](../../app/github/apps.py#L159-L183) · [worker 环境测试](../../tests/test_worker_github_environment.py)
+App 私钥和验签 secret 留在 control。派发编码任务时，control 为指定仓库申请 `contents: write`，核对返回的权限（允许附带隐式 `metadata: read`）和 bot 身份。[Worker](../../app/worker/execution/executor.py) 在启动 Agent 时传入本轮令牌。一轮结束后若令牌已过期，Worker 通过当前控制连接换发。交付未完成时，用新环境恢复原会话；恢复不要求工作区干净或已有可推送的提交。control 在签发前后复查任务仍有效；请求不能延长租约或选择其他仓库。停止任务后不会再换发，先前交付的令牌仍按 GitHub 的有效期失效。[签发与校验](../../app/github/apps.py#L159-L183)
 
 因此 worker 可以推分支，却不需要持有 control 用于写 PR 的凭据。首轮工具 `flow.open_pr` 只记录经远端 ref 核验的开 PR 意图；control 收到并接受终态结果后才创建或复用 PR。反过来，GitHub 收到了写请求却没返回响应，本地超时也不能证明远端没有执行：写评论要先按本 App 作者和精确标记找回，不能直接发送第二条。[工具服务](../../app/controler/workflow/tools.py) · [外部写入处理](../../app/controler/workflow/effects.py)
 
@@ -100,7 +100,7 @@ App 私钥和验签 secret 留在 control。临近下发编码任务时，contro
 
 **有个人 Git 配置的主机。** [凭据环境用例](../../tests/test_worker_github_environment.py#L26-L88)先配置一个能返回个人用户名的全局 credential helper，再在带 assignment 的子进程环境中对目标 URL 执行 `git credential fill`。Git 应返回用户名 `x-access-token` 和本轮凭据；个人名和个人密码均不出现。测试使用假 secret，并捕获输出做断言。在真实主机上，该命令会返回可用密码，不要把命令输出贴进排障记录。
 
-同组用例还覆盖会话恢复：即使父进程已经登录个人 `gh`，新启动和恢复的编码进程都应看到本轮的 `GH_TOKEN`、目标 `GH_REPO` 和独立的 `GH_CONFIG_DIR`。测试让子进程误把假 secret 写进结果，期望读到的结果显示 `[REDACTED]`，临时配置目录也已清理。这里验证的是传递和清理凭据的边界。worker 能用安装身份访问指定仓库，不代表某个 GitHub 写操作一定属于本次 Flow；control 仍需独立核实远端 ref、PR 和本地计划。
+编码进程使用本轮任务的 `GH_TOKEN` 和隔离的临时 gh 配置。推送成功后，control 仍需独立核实远端 ref、PR 和本地计划。
 
 ## A.6 可选的组织 Projects v2
 

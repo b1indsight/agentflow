@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from pydantic import SecretStr
 
 from app.contracts.conversation import HistoryPage
 from app.contracts.protocol import (
@@ -39,7 +40,7 @@ from app.contracts.protocol import (
 from app.worker.execution.executor import WorkerExecutor
 from app.worker.execution.lifecycle import WorkerExecution, WorkerProtocolError
 from app.worker.state.execution import ExecutionState, ExecutionStateError
-from tests.test_conversation_history import SESSION
+from tests.test_conversation_history import SESSION, rollout
 from tests.test_worker_client import registered_message
 from tests.test_worker_session import _assignment
 from tests.wire import registered, server_message
@@ -118,6 +119,35 @@ async def test_history_does_not_block_separate_registration(tmp_path, registered
         assert result.page.session_id == SESSION
     finally:
         release.set()
+        running.cancel()
+        await asyncio.gather(running, return_exceptions=True)
+
+
+async def test_history_reply_masks_task_push_tokens_without_rewriting_rollout(tmp_path, monkeypatch):
+    # The history request runs outside the executor's credential context.
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
+    state = ExecutionState(tmp_path, 3)
+    state.record_received(_assignment())
+    state.record_started()
+    state.push_tokens.update(map(SecretStr, ["opaque-old", "opaque-renewed"]))
+    client = await worker_runtime(execution=WorkerExecution(
+        worker_id="worker", executor=Mock(spec=WorkerExecutor), state=state,
+    ))
+    source = rollout(tmp_path / "codex", [{"type": "response_item", "payload": {
+        "type": "function_call_output", "call_id": "call", "output": "old=opaque-old new=opaque-renewed",
+    }}])
+    original = source.read_bytes()
+    connection = Connection()
+    query = ConversationQuery(**call_header(), method="worker.history", arguments=HistoryArguments(session_id=SESSION))
+    running = asyncio.create_task(run_worker(client, connection))
+    try:
+        await connection.receive_message()  # Registration request.
+        await connection.incoming.put(server_message(query, epoch="e1").model_dump_json())
+        result = (await connection.receive_message()).payload[0]
+        assert isinstance(result, ConversationResult) and result.page is not None
+        assert result.page.items[0].content.text == "old=[REDACTED] new=[REDACTED]"
+        assert source.read_bytes() == original
+    finally:
         running.cancel()
         await asyncio.gather(running, return_exceptions=True)
 

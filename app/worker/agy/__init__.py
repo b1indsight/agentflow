@@ -191,7 +191,7 @@ class AgyAgent(CodingAgent):
             args.extend(["--add-dir", str(config.parent)])
             if context:
                 if context.github:
-                    environment.update(git_credential_environment(context.github.token))
+                    environment.update(git_credential_environment(context.github))
                     environment.update(github_environment(context.github, run, environment))
                     secrets.append(context.github.token.get_secret_value())
                 if context.images:
