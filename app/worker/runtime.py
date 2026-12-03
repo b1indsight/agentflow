@@ -21,6 +21,7 @@ from app.communication.dispatch import SessionCallbacks
 from app.communication.gateway import Gateway
 from app.communication.requests import ReplyRejected, request_reply
 from app.communication.session import Session, SessionClosed, Transport
+from app.contracts.catalog import CatalogModel
 from app.contracts.conversation import ConversationFailure, HistoryPage, HistoryQuery
 from app.contracts.files import FileFailure
 from app.contracts.protocol import (
@@ -53,6 +54,7 @@ from app.domain.inference_models import (
     InferenceOutput,
     InferenceTask,
 )
+from app.domain.models import CodingBackend
 from app.inference.transport import InferenceProtocolError, WorkerInferenceCallbacks
 from app.worker.agy import AgyAgent
 from app.worker.amp import AmpCodingAgent
@@ -66,6 +68,7 @@ from app.worker.execution.permissions import FULL_ACCESS
 from app.worker.execution.vcs import VcsVerificationError
 from app.worker.execution.workspaces import RepositoryWorkspaces
 from app.worker.health import HealthFile
+from app.worker.model_catalog import CatalogUnavailable
 from app.worker.state.execution import ExecutionState, ExecutionStateError
 from app.worker.state.file_links import FileLinks
 from app.worker.state.history_links import link_history
@@ -235,6 +238,18 @@ class WorkerRuntime:
     @cached_property
     def coding_agent(self) -> CodingAgent:
         return self._agents[self.settings.coding_agent]
+
+    async def discover_catalogs(self) -> dict[CodingBackend, list[CatalogModel] | None]:
+        """Discover the allowed backends in parallel within the same request deadline."""
+        async def discover(backend: CodingBackend) -> list[CatalogModel] | None:
+            try:
+                models = await self._agents[backend].discover_models()
+            except (CatalogUnavailable, TimeoutError):
+                return None
+            return models if len(models) <= 1024 else None
+
+        backends = self.settings.allowed_coding_agents
+        return dict(zip(backends, await asyncio.gather(*(discover(b) for b in backends)), strict=True))
 
     def _create_execution(self, flow_id: int) -> WorkerExecution:
         state = ExecutionState(self.settings.worker_root, flow_id)

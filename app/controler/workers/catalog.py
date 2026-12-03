@@ -19,15 +19,15 @@ from app.controler.workers.callbacks import ServerCallbacks
 from app.domain.models import CodingBackend
 
 
-async def _query(peer: Registration[WorkerMessageUnion, ServerMessageUnion]) -> list[CatalogModel] | None:
+async def _query(peer: Registration[WorkerMessageUnion, ServerMessageUnion]) -> dict[CodingBackend, list[CatalogModel] | None]:
     call = CatalogQuery(**call_header(), method="worker.model_catalog")
     try:
         reply, _ = await request_reply(peer, call, CatalogResult, ServerMessage(
             **message_header(peer.session.epoch), control=None, payload=[call],
         ), timeout=30)
     except (TimeoutError, ConnectionError, ReplyRejected):
-        return None
-    return reply.models
+        return {}
+    return reply.catalogs
 
 
 async def read_catalog(gateway: Gateway[WorkerMessageUnion, ServerMessageUnion],
@@ -40,12 +40,12 @@ async def read_catalog(gateway: Gateway[WorkerMessageUnion, ServerMessageUnion],
         peer = gateway.get(worker.worker_id)
         if (worker.registered and worker.register.execute and agent is not None
                 and peer is not None and peer.session is worker.session):
-            agents.append(agent)
+            agents.append(worker.register.allowed_coding_agents or [agent])
             queries.append(_query(peer))
     replies = await asyncio.gather(*queries)
     groups = {}
     for backend in get_args(CodingBackend.__value__):
-        entries = [reply for agent, reply in zip(agents, replies, strict=True) if agent == backend]
+        entries = [reply.get(backend) for allowed, reply in zip(agents, replies, strict=True) if backend in allowed]
         successful = [entry for entry in entries if entry is not None]
         by_id: dict[str, CatalogModel] = {}
         for models in successful:

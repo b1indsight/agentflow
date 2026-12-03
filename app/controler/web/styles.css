@@ -518,7 +518,8 @@ svg {
   font-size: var(--text-control);
   color: var(--muted);
 }
-.settings-content form {
+.settings-content form:not(.settings-models),
+.settings-model-rows {
   margin-top: 24px;
   padding-top: 24px;
   border-top: 1px solid var(--line);
@@ -540,18 +541,11 @@ svg {
 .settings-worker > p {
   grid-column: 1 / -1;
 }
-.settings-model-group {
+.settings-model-group,
+.settings-models > section + section {
   margin-top: 28px;
   padding-top: 24px;
   border-top: 1px solid var(--line);
-}
-.settings-model-group h3 {
-  margin: 0 0 4px;
-  font-size: 1rem;
-  font-weight: 600;
-}
-.settings-model-group > .settings-catalog-notice {
-  margin: 0 0 18px;
 }
 .settings-field label {
   display: block;

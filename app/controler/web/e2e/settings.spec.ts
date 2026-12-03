@@ -501,8 +501,9 @@ test("an empty discovery is distinct from a failed provider and keeps saved defa
     }),
   );
   await page.goto("/console/#settings");
-  await expect(page.getByText("Codex 目录未返回模型")).toBeVisible();
-  await expect(page.getByText("Amp 模型目录不可用")).toBeVisible();
+  const coding = page.getByRole("region", { name: "Code agent 模型" });
+  await expect(coding.getByText("Codex 目录未返回模型")).toBeVisible();
+  await expect(coding.getByText("Amp 模型目录不可用")).toBeVisible();
   await expect(codex(page).locator("option")).toHaveCount(1);
   await expect(amp(page)).toHaveValue("retired/model");
   await expect(ampEffort(page)).toHaveValue("prior-level");
@@ -531,7 +532,8 @@ for (const width of [1440, 390]) {
     );
     // A worker comes online while another goes offline. Neither discovery nor its retry is a settings reread.
     const reads = state.reads.length;
-    const refresh = page.getByRole("button", { name: "刷新模型目录" });
+    const utility = page.getByRole("region", { name: "工具模型", exact: true });
+    const refresh = utility.getByRole("button", { name: "刷新工具模型目录" });
     await page.route("**/api/settings/model-catalog", (route) =>
       route.fulfill({
         json: {
@@ -548,8 +550,8 @@ for (const width of [1440, 390]) {
       }),
     );
     await refresh.click();
-    await expect(page.getByText("Codex 模型目录部分可用")).toBeVisible();
-    await expect(page.getByText("Amp 模型目录不可用")).toBeVisible();
+    await expect(utility.getByText("Codex 模型目录部分可用")).toBeVisible();
+    await expect(utility.getByText("Amp 模型目录不可用")).toBeVisible();
     await expect(amp(page)).toHaveValue("anthropic/claude-opus-5-5");
     await expect(amp(page).locator('option[value="old/saved"]')).toHaveCount(1);
     await expect(ampEffort(page)).toHaveValue("max");
@@ -562,7 +564,7 @@ for (const width of [1440, 390]) {
       route.abort("failed"),
     );
     await refresh.click();
-    await expect(page.getByText(/模型目录读取失败/)).toBeVisible();
+    await expect(utility.getByText(/模型目录读取失败/)).toBeVisible();
     await expect(codexEffort(page)).toHaveValue("high");
     await expect(ampEffort(page)).toHaveValue("max");
     await page.screenshot({
@@ -597,9 +599,12 @@ for (const width of [1440, 390]) {
     page.on("pageerror", (error) => errors.push(error.message));
     const state = await server(page);
     await page.goto("/console/#settings");
-    await expect(
-      page.getByRole("heading", { name: "Code agent 模型" }),
-    ).toBeVisible();
+    // Both model groups should be peers in the settings page outline.
+    for (const name of ["Code agent 模型", "工具模型"]) {
+      await expect(
+        page.getByRole("heading", { name, level: 2, exact: true }),
+      ).toBeVisible();
+    }
     await expect(codex(page)).toHaveValue("");
     await expect(amp(page)).toHaveValue("");
     await expect(codexEffort(page)).toHaveValue("medium");

@@ -229,3 +229,22 @@
 ### 2026-11-19 — 模型发现委派给已配置的 CodingAgent
 
 `CodingAgent.discover_models()` 由 Codex 和 Amp 适配器分别实现，各自选择命令、环境和解析规则；共用有界子进程读取和脱敏错误处理。worker 直接调用执行任务所用的 agent 实例，不再按后端名称二次分派。此次不更改 wire27、并集规则、HTTP 或前端。专用 PostgreSQL 三 worker 集成测试保留原有并集与部分失败断言；两个后端的命令、过滤、错误和取消回收用例通过。
+
+### 2026-12-03 — 提案：两组模型设置共用布局，读取每个允许的编码 agent
+
+- **验收示例：** 只连接一台允许 `agy,amp,codex` 的执行 worker，启动 agent 为 `agy`。让三个适配器分别报告不同的模型，然后打开设置。以下示例中的模型名为测试数据：
+
+  ```python
+  catalog = (await http.get("/api/settings/model-catalog")).json()
+  assert {agent: [m["id"] for m in group["models"]] for agent, group in catalog.items()} == {
+      "agy": ["gemini-example"], "amp": ["amp-example"], "codex": ["codex-example"],
+  }
+  ```
+
+  两组设置中都能选到对应 agent 的模型，可以为同一 agent 分别保存编码和工具用途的选择。若只有 Amp 查询失败，另外两个目录仍可选。宽屏和窄屏分别检查两组标题层级、分隔线、行间距和模型／强度控件对齐；保留共享刷新、单次保存与未保存草稿。
+- **跨模块约定：** 控制端仍向每台就绪执行 worker 发一次只读查询。worker 仅对允许的编码后端调用各自的 `discover_models()`，并行执行有时限的发现。wire 结果按后端区分模型列表（空列表表示查询成功但没有模型）和失败；连接失败或整体超时时，按注册的允许后端分别计入失败。协议版本随 server 和 worker 协调升级。HTTP 的分组、并集、`ok/partial/unavailable` 和保存 API 不变；前端两个同级分组使用同一布局。实施时同步更新[控制台说明](../../app/controler/web/README.md)。
+- **取舍：** 不在浏览器写死模型或跨后端混用候选项；两者都不能反映 worker 实际可用的 CLI 目录。不为每个后端分别发送并发 wire 请求，以免单次刷新就耗尽 worker 的查询并发名额。不修改调度、启动默认值或已保存的选择。
+
+### 2026-12-03 — 实现：按允许后端返回目录，两组设置共用布局
+
+wire v38 的 `worker.model_catalog` 一次返回按允许后端分组的目录，失败与成功空列表分别处理。控制端仅合并注册范围内的结果。编码和工具模型使用同一组标题、刷新、分隔线和模型行布局；两处刷新都更新同一份候选项，设置仍一次保存。未改动调度和设置持久化。
