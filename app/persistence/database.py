@@ -79,7 +79,7 @@ def _pending_schema_updates(connection: Connection[Row], relations: dict[str, st
             for r in connection.execute(
                 "SELECT c.relname,a.attname FROM pg_class c JOIN pg_attribute a ON c.oid=a.attrelid"
                 " WHERE c.relnamespace=current_schema()::regnamespace AND a.attnum>0 AND NOT a.attisdropped"
-                " AND c.relkind IN ('r','p','v')"
+                " AND c.relkind IN ('r','p')"
             )
         }
         if {
@@ -102,30 +102,22 @@ def _pending_schema_updates(connection: Connection[Row], relations: dict[str, st
                     "ALTER TABLE workers DROP CONSTRAINT workers_coding_agent_check,"
                     " ADD CONSTRAINT workers_coding_agent_check CHECK (coding_agent IN ('codex','amp','agy'))"
                 )
-            old_view = ("console_facts", "effect_failed") not in columns or connection.execute(
+            if connection.execute(
                 "SELECT 1 WHERE strpos(pg_get_viewdef('console_facts'::regclass), quote_literal('awaiting_input')) = 0"
-            ).fetchone() is not None
-            if old_view:
-                updates.append(CONSOLE_FACTS_VIEW)
-            old_refresh = connection.execute(
-                "SELECT 1 FROM pg_proc WHERE oid=to_regprocedure('console_refresh(bigint,boolean)')"
-                " AND strpos(prosrc,'diagnostic_fields')>0"
-                " AND EXISTS (SELECT 1 FROM pg_proc WHERE oid=to_regprocedure('console_fact_changed()')"
-                " AND strpos(prosrc,'THEN RETURN NULL;')>0)"
-            ).fetchone() is None
-            if old_refresh:
-                updates.append(CONSOLE_REFRESH)
-            if not connection.execute(
-                "SELECT 1 FROM pg_trigger WHERE tgrelid='console_flows'::regclass"
-                " AND tgname='console_notify_detail' AND tgenabled IN ('O','A')"
+                " OR strpos(pg_get_viewdef('console_facts'::regclass), 'effect_failed') = 0"
+                " OR NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid='console_flows'::regclass"
+                " AND tgname='console_notify_detail' AND tgenabled IN ('O','A'))"
             ).fetchone():
-                updates.append(CONSOLE_NOTIFY)
-            if old_view or old_refresh:
-                updates.append(
-                    "SELECT console_refresh(flow_id) FROM console_flows WHERE NOT (facts ? 'effect_failed')"
-                    " OR (facts->>'action'='unknown' AND facts->>'delivery_state'='waiting'"
-                    " AND NOT (facts->>'history_only')::boolean) ORDER BY flow_id"
-                )
+                updates.extend((
+                    CONSOLE_FACTS_VIEW,
+                    CONSOLE_REFRESH,
+                    CONSOLE_NOTIFY,
+                    (
+                        "SELECT console_refresh(flow_id) FROM console_flows WHERE NOT (facts ? 'effect_failed')"
+                        " OR (facts->>'action'='unknown' AND facts->>'delivery_state'='waiting'"
+                        " AND NOT (facts->>'history_only')::boolean) ORDER BY flow_id"
+                    ),
+                ))
             return updates
     raise ValueError(
         "expected Flow schema v3; inspect the database offline with scripts.migrate_flow_attempts"
