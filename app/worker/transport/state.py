@@ -216,6 +216,7 @@ class WorkerStateCallbacks:
             repo_workspace_limit=repo_limit,
             execute=self.runtime.settings.execute,
             coding_agent=coding_agent,
+            allowed_coding_agents=list(self.runtime.settings.allowed_coding_agents) if coding_agent else None,
             inference=self.inference,
             payload=[],
             **self._pages.popleft().model_dump(),

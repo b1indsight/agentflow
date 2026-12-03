@@ -18,7 +18,13 @@ from pydantic import (
 
 from app.contracts.input_images import InputImage
 from app.domain.inference_models import AdapterVersion, FailureCode, StopReason
-from app.domain.models import AgentModelSettings, ArchiveReason, FlowState, WorkspaceDiff
+from app.domain.models import (
+    AgentModelSettings,
+    ArchiveReason,
+    CodingBackend,
+    FlowState,
+    WorkspaceDiff,
+)
 
 Phase = Literal["queued", "running", "review", "blocked", "archived"]
 
@@ -67,9 +73,27 @@ class UpdateSkillRepositoryRequest(ConsoleModel):
     expected_repository: str | None = Field(max_length=256)
 
 
+class WorkerAgentSetting(ConsoleModel):
+    worker_id: str
+    coding_agent: CodingBackend
+    allowed_coding_agents: list[CodingBackend]
+    default_coding_agent: CodingBackend | None
+
+
+class WorkerAgentSettings(ConsoleModel):
+    workers: list[WorkerAgentSetting]
+
+
+class UpdateWorkerAgentRequest(ConsoleModel):
+    worker_id: str
+    default_coding_agent: CodingBackend | None
+    expected_default_coding_agent: CodingBackend | None
+
+
 class CreateFlowRequest(FlowTarget):
     """Manual intake accepts exactly one live Issue or bounded direct task."""
 
+    coding_agent: CodingBackend | None = None
     issue_number: int | None = Field(default=None, strict=True, gt=0)
     task_content: str | None = None
     images: list[InputImage] = Field(default_factory=list, max_length=4)
@@ -100,6 +124,7 @@ class ArchiveRequest(ConsoleModel):
 
 class ResumeRequest(ConsoleModel):
     expected_attempt_id: int = Field(strict=True, gt=0)
+    coding_agent: CodingBackend | None = None
 
 
 class RetryRequest(ConsoleModel):
@@ -160,6 +185,7 @@ class SourceStatus(ConsoleModel):
 
 
 class FlowDetail(FlowSummary):
+    current_attempt_coding_agent: CodingBackend | None = None
     reason: str
     next_condition: str
     sources: list[SourceStatus]
@@ -184,6 +210,7 @@ class JobSummary(ConsoleModel):
     id: int
     flow_id: int
     attempt_id: int
+    coding_agent: CodingBackend | None = None
     attempt: int
     kind: str
     state: str

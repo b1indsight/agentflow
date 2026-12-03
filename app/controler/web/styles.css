@@ -530,6 +530,16 @@ svg {
   align-items: end;
   margin-bottom: 24px;
 }
+.settings-worker {
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+.settings-worker > .btn {
+  height: 40px;
+  justify-self: end;
+}
+.settings-worker > p {
+  grid-column: 1 / -1;
+}
 .settings-model-group {
   margin-top: 28px;
   padding-top: 24px;
@@ -1091,6 +1101,29 @@ svg {
   display: flex;
   gap: 6px;
   overflow-x: auto;
+}
+.composer-agent {
+  flex: none;
+  color: var(--muted);
+  font-size: var(--text-control);
+}
+.composer-agent select {
+  width: auto;
+  field-sizing: content;
+  border: 0;
+  padding: 4px;
+  background: transparent;
+  color: inherit;
+  font-size: inherit;
+}
+.composer-agent select:hover {
+  background: var(--wash);
+}
+.composer-agent select::picker(select) {
+  min-width: 10rem;
+}
+.composer-agent .console-select > svg {
+  display: none;
 }
 .image-preview {
   position: relative;

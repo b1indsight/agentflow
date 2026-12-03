@@ -20,6 +20,7 @@ from app.domain.flow_policy import FlowEvent
 from app.domain.models import (
     WORKING_STATES,
     ArchiveReason,
+    CodingBackend,
     DeliveryState,
     Flow,
     FlowState,
@@ -106,6 +107,7 @@ class ControlService:
     def create_flow(
         self, repo: str, issue_number: int | None, installation_id: int | None,
         *, task_content: str | None = None, images: list[str] | None = None,
+        coding_agent: CodingBackend | None = None,
     ) -> Flow | None:
         """Atomically queue a task; only Issue identities deduplicate active Flows."""
         with self.database.transaction() as tx:
@@ -118,7 +120,8 @@ class ControlService:
             if images:
                 assert task_content is not None
                 task_content = attach_refs(task_content, images)
-            flow = flows_tx.create_flow(repo, issue_number, installation_id, task_content=task_content)
+            flow = flows_tx.create_flow(repo, issue_number, installation_id, task_content=task_content,
+                                        coding_agent=coding_agent)
             if images:
                 AgentInputStore(tx).save_images(flow.id, images)
             jobs_tx.enqueue_job(
@@ -187,7 +190,7 @@ class ControlService:
             self._jobs_available()
         logger.info("flow {} finalization requested", flow.id)
 
-    def resume(self, flow: Flow, *, expected_attempt_id: int) -> Flow:
+    def resume(self, flow: Flow, *, expected_attempt_id: int, coding_agent: CodingBackend | None = None) -> Flow:
         """Explicitly start a new Attempt; stale/repeated requests cannot revive old work."""
         with self.database.transaction() as tx:
             tx.serialize_issue(flow.repo, flow.issue_number)
@@ -210,7 +213,7 @@ class ControlService:
                 raise ValueError("archived execution is not released")
             ConsoleSyncStore(tx).reset_attempt(fresh.id)
             ReconcileStore(tx).reset_attempt(fresh.id)
-            resumed = flows.transition(fresh, FlowEvent.ATTEMPT_STARTED)
+            resumed = flows.transition(fresh, FlowEvent.ATTEMPT_STARTED, coding_agent=coding_agent)
             deliveries = self.deliveries.using(tx)
             delivery = deliveries.get_attempt_delivery(expected_attempt_id)
             if delivery is not None:

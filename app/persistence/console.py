@@ -267,21 +267,27 @@ class ConsoleStore(Repository):
             row = connection.execute(
                 "SELECT c.flow_id,c.facts-'delivery_body'-'delivery_title' AS facts,"
                 "coalesce(c.facts->>'task_title',c.title,c.facts->>'delivery_title') AS title,"
-                "c.state_version,f.task_content,"
+                "c.state_version,f.task_content,a.coding_agent,"
                 " (SELECT j.result_payload#>'{terminal,result,workspace_diff}' FROM jobs j"
                 " JOIN flow_executions x ON x.flow_id=j.flow_id AND x.released_at IS NULL"
                 " AND (x.worker_id,x.workspace,x.generation)=(j.assigned_worker_id,j.workspace,j.generation)"
                 " WHERE j.attempt_id=f.current_attempt_id AND j.kind IN ('initial','revision')"
                 " AND j.result_payload->>'source'='worker' ORDER BY j.id DESC LIMIT 1) AS workspace_diff"
-                " FROM console_flows c JOIN flows f ON f.id=c.flow_id WHERE c.flow_id=%s",
+                " FROM console_flows c JOIN flows f ON f.id=c.flow_id"
+                " JOIN attempts a ON a.id=f.current_attempt_id WHERE c.flow_id=%s",
                 (flow_id,),
             ).fetchone()
         if row is None:
             raise ConsoleFailure("flow_not_found", 404)
+        facts = row["facts"]
+        reason, condition = _explanation(facts)
+        if facts["action"] in ("initial:queued", "revision:queued") and not facts["history_only"]:
+            agent = row["coding_agent"] or "该 Worker 的默认 Agent"
+            condition += f"；Worker 必须已授权使用 {agent}。"
         flow = _summary(row)
-        reason, condition = _explanation(row["facts"])
         return FlowDetail(
             **flow.model_dump(),
+            current_attempt_coding_agent=row["coding_agent"],
             task_content=row["task_content"],
             workspace_diff=row["workspace_diff"],
             reason=reason,
@@ -354,6 +360,8 @@ class ConsoleStore(Repository):
             )
             rows = connection.execute(
                 "SELECT id,flow_id,attempt_id,attempt,kind,state,assigned_worker_id AS worker_id,"
+                " (SELECT coding_agent FROM attempts a WHERE a.id=jobs.attempt_id"
+                " AND jobs.kind IN ('initial','revision')) AS coding_agent,"
                 "started_at,updated_at,created_at,CASE WHEN state IN ('succeeded','failed')"
                 " THEN updated_at ELSE NULL END AS finished_at,CASE WHEN last_error IS NOT NULL"
                 " OR prepare_last_error IS NOT NULL OR verify_last_error IS NOT NULL"

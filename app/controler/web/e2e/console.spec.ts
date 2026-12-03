@@ -16,34 +16,40 @@ import type {
 } from "../types";
 
 const now = "2026-10-17T12:00:00Z";
-const flow: FlowSummary & Pick<FlowDetail, "task_content" | "workspace_diff"> =
-  {
-    id: 42,
-    history_only: false,
-    repo: "owner/agentflow",
-    issue_number: 85,
-    issue_url: "https://example.test/issues/85",
-    task_content: null,
-    workspace_diff: null,
-    title: "真实 DTO Flow",
-    pr_number: 87,
-    pr_url: "https://example.test/pulls/87",
-    lifecycle: "running",
-    phase: "running",
-    action: "正在验证",
-    worker_id: "worker-1",
-    worker_historical: false,
-    revision_cycles: 1,
-    branch: "flow/85",
-    created_at: now,
-    updated_at: now,
-    current_attempt_id: 73,
-    attempt_started_at: now,
-    archive_reason: null,
-    archive_summary: null,
-    archived_at: null,
-    state_version: 2,
-  };
+const artifactRoot =
+  process.env.PLAYWRIGHT_ARTIFACT_DIR ?? "../../../.amp/in/artifacts";
+const flow: FlowSummary &
+  Pick<
+    FlowDetail,
+    "task_content" | "workspace_diff" | "current_attempt_coding_agent"
+  > = {
+  id: 42,
+  history_only: false,
+  repo: "owner/agentflow",
+  issue_number: 85,
+  issue_url: "https://example.test/issues/85",
+  task_content: null,
+  workspace_diff: null,
+  title: "真实 DTO Flow",
+  pr_number: 87,
+  pr_url: "https://example.test/pulls/87",
+  lifecycle: "running",
+  phase: "running",
+  action: "正在验证",
+  worker_id: "worker-1",
+  worker_historical: false,
+  revision_cycles: 1,
+  branch: "flow/85",
+  created_at: now,
+  updated_at: now,
+  current_attempt_id: 73,
+  current_attempt_coding_agent: "codex",
+  attempt_started_at: now,
+  archive_reason: null,
+  archive_summary: null,
+  archived_at: null,
+  state_version: 2,
+};
 const blockedFlow: FlowDetail = {
   ...flow,
   lifecycle: "blocked",
@@ -220,6 +226,8 @@ test.beforeEach(async ({ page }) => {
     });
     if (url.pathname === "/api/flow-events")
       return route.fulfill({ status: 204 });
+    if (url.pathname === "/api/settings/values/worker-agents")
+      return route.fulfill({ json: { workers: [] } });
     if (url.pathname === "/api/repos")
       return route.fulfill({ json: pageOf([flow.repo]) });
     if (url.pathname === "/api/flows")
@@ -819,7 +827,8 @@ test("execution timeline keeps timestamps and metadata when loading older jobs",
     (state, i) => ({
       id: 4 - i,
       flow_id: flow.id,
-      attempt_id: 73,
+      attempt_id: i < 2 ? 73 : i === 2 ? 72 : 71,
+      coding_agent: i < 2 ? "codex" : i === 2 ? "amp" : null,
       attempt: 1,
       kind: "initial",
       state,
@@ -867,21 +876,29 @@ test("execution timeline keeps timestamps and metadata when loading older jobs",
     );
   }
   await expect(records.nth(3)).toContainText("无 Worker");
+  await expect(records.nth(2)).toContainText("Attempt #72 · 编码 Agent：Amp");
+  await expect(records.nth(3)).toContainText("编码 Agent：未记录");
   await expect(
     page.getByRole("button", { name: "读取更多执行记录" }),
   ).toHaveCount(0);
+  await records
+    .nth(2)
+    .evaluate((node) => node.scrollIntoView({ block: "center" }));
   await page.screenshot({
-    path: "../../../.amp/in/artifacts/jobs-timeline-desktop.png",
+    path: `${artifactRoot}/jobs-timeline-desktop.png`,
   });
   await page.setViewportSize({ width: 390, height: 844 });
   await expect(records.nth(3)).toBeVisible();
+  await records
+    .nth(2)
+    .evaluate((node) => node.scrollIntoView({ block: "center" }));
   expect(
     await page
       .locator(".detail-body")
       .evaluate((e) => e.scrollWidth <= e.clientWidth),
   ).toBe(true);
   await page.screenshot({
-    path: "../../../.amp/in/artifacts/jobs-timeline-mobile.png",
+    path: `${artifactRoot}/jobs-timeline-mobile.png`,
   });
 });
 
@@ -2117,6 +2134,18 @@ for (const width of [1440, 390]) {
       "新 PR",
     );
     let resumeRequests = 0;
+    const reopenAgent = page
+      .locator(".flow-input .input-images")
+      .getByLabel("新一轮编码 Agent");
+    await expect(reopenAgent).toHaveValue("");
+    await reopenAgent.click();
+    await expect(
+      page.getByRole("option", { name: "Amp", exact: true }),
+    ).toBeVisible();
+    await page.getByRole("option", { name: "Amp", exact: true }).click();
+    await page.screenshot({
+      path: `${artifactRoot}/attempt-agent-reopen-${width}.png`,
+    });
     let resume = () => {};
     const resumed = new Promise<void>((resolve) => {
       resume = resolve;
@@ -2129,6 +2158,7 @@ for (const width of [1440, 390]) {
       );
       expect(route.request().postDataJSON()).toEqual({
         expected_attempt_id: 73,
+        coding_agent: "amp",
       });
       await resumed;
       current = {
@@ -2136,6 +2166,7 @@ for (const width of [1440, 390]) {
         lifecycle: "queued",
         phase: "queued",
         current_attempt_id: 108,
+        current_attempt_coding_agent: "amp",
         action: "initial:queued",
         next_condition: "等待可用 Worker 领取任务",
         attempt_started_at: "2026-10-18T12:00:00Z",
@@ -2163,6 +2194,8 @@ for (const width of [1440, 390]) {
       page.locator(".execution-summary").getByRole("status"),
     ).toContainText("重新开工请求已受理");
     await expect(page.locator(".detail-head .badge")).toHaveText("待处理");
+    await expect(page.locator(".flow-input .composer-agent")).toHaveText("Amp");
+    await expect(reopenAgent).toHaveCount(0);
     await expect(page.locator(".task-facts")).not.toContainText("Attempt");
     const startLabel = page.getByText("开工时间", { exact: true });
     await page
@@ -2178,7 +2211,7 @@ for (const width of [1440, 390]) {
       ),
     );
     await page.screenshot({
-      path: `../../../.amp/in/artifacts/flow-execution-restarted-${width}.png`,
+      path: `${artifactRoot}/flow-execution-restarted-${width}.png`,
       animations: "disabled",
     });
     await expect(page).toHaveURL(
@@ -2215,6 +2248,9 @@ for (const action of ["archive", "resume"] as const) {
       let requests = 0;
       await page.route(`**/api/flows/42/${action}`, (route) => {
         requests++;
+        expect(route.request().postDataJSON()).not.toHaveProperty(
+          "coding_agent",
+        );
         return failure === "network"
           ? route.abort("failed")
           : route.fulfill({
@@ -6409,7 +6445,22 @@ for (const width of [1440, 390]) {
       reason: "任务已排队",
       next_condition: "等待空闲 Worker",
       task_content: body,
+      current_attempt_coding_agent: "agy",
     };
+    await page.route("**/api/settings/values/worker-agents", (route) =>
+      route.fulfill({
+        json: {
+          workers: [
+            {
+              worker_id: "worker-01",
+              coding_agent: "amp",
+              allowed_coding_agents: ["amp", "codex"],
+              default_coding_agent: "codex",
+            },
+          ],
+        },
+      }),
+    );
     await page.route("**/api/flows?**", (route) => {
       boardReads++;
       return route.fulfill({
@@ -6439,6 +6490,7 @@ for (const width of [1440, 390]) {
         repo: created.repo,
         installation_id: 71,
         task_content: body,
+        coding_agent: "agy",
       });
       await gate;
       return route.fulfill({ status: 201, json: created });
@@ -6480,6 +6532,30 @@ for (const width of [1440, 390]) {
     await expect(project).toBeFocused();
     await project.click();
     await target.click();
+    const agent = dialog
+      .locator(".input-images")
+      .getByLabel("新一轮编码 Agent");
+    await expect(agent).toHaveValue("");
+    await expect(agent.locator("button")).toHaveText("Codex（默认）");
+    await expect(
+      dialog.getByRole("option", { name: "Antigravity" }),
+    ).toBeHidden();
+    await page.screenshot({
+      path: `${artifactRoot}/create-agent-closed-${width}.png`,
+    });
+    await agent.click();
+    await expect(agent.getByRole("option")).toHaveText([
+      "Codex（默认）",
+      "Amp",
+      "Antigravity",
+    ]);
+    await expect(
+      dialog.getByRole("option", { name: "Antigravity" }),
+    ).toBeVisible();
+    await page.screenshot({
+      path: `${artifactRoot}/create-agent-open-${width}.png`,
+    });
+    await dialog.getByRole("option", { name: "Antigravity" }).click();
     const content = dialog.getByLabel("任务内容", { exact: true });
     // Browser paste normally normalizes CRLF; the submitted string must retain the clipboard bytes.
     await content.evaluate((input, text) => {
@@ -6521,6 +6597,13 @@ for (const width of [1440, 390]) {
     await resize.press("ArrowUp");
     await page.keyboard.press("Tab");
     await expect(dialog.getByLabel("任务内容", { exact: true })).toBeFocused();
+    await page.keyboard.press("Tab");
+    await expect(
+      dialog.getByRole("button", { name: "添加图片" }),
+    ).toBeFocused();
+    await page.keyboard.press("Tab");
+    await expect(agent).toBeFocused();
+    await content.focus();
     await page.keyboard.press("Shift+Tab");
     await expect(resize).toBeFocused();
     await page.keyboard.press("Shift+Tab");
@@ -6539,7 +6622,7 @@ for (const width of [1440, 390]) {
       await dialog.evaluate((node) => node.scrollWidth <= node.clientWidth),
     ).toBe(true);
     await page.screenshot({
-      path: `../../../.amp/in/artifacts/task-text-form-${width}.png`,
+      path: `${artifactRoot}/task-text-form-${width}.png`,
       animations: "disabled",
     });
     const readsBefore = boardReads;
@@ -6761,6 +6844,7 @@ for (const outcome of [
     );
     await page.route(/\/api\/flows$/, (route) => {
       posts++;
+      expect(route.request().postDataJSON()).not.toHaveProperty("coding_agent");
       return outcome === "network"
         ? route.abort("failed")
         : route.fulfill({

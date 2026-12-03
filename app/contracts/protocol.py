@@ -61,6 +61,7 @@ class ProtocolModel(BaseModel):
 
 class InitialTask(ProtocolModel):
     kind: Literal["initial"] = "initial"
+    coding_agent: CodingBackend | None = Field(default=None, exclude_if=lambda value: value is None)
     flow_id: int = Field(gt=0)
     attempt_id: int
     repo: str
@@ -98,6 +99,7 @@ class RevisionTask(ProtocolModel):
     attempt_id: int
     feedback: list[ReviewFeedback]
     kind: Literal["revision"] = "revision"
+    coding_agent: CodingBackend | None = Field(default=None, exclude_if=lambda value: value is None)
     purpose: Literal["answer", "revise"] = "revise"
     flow_id: int = Field(gt=0)
     repo: str
@@ -828,12 +830,19 @@ class Register(Message[WorkerPayload], InventoryPage):
     repo_workspace_limit: int = Field(strict=True, gt=0)
     execute: StrictBool = True
     coding_agent: CodingBackend | None
+    # Absence identifies a legacy worker: dispatch only its default, without a task field.
+    allowed_coding_agents: list[CodingBackend] | None = Field(default=None, exclude_if=lambda v: v is None)
     inference: InferenceCapability | None
 
     @model_validator(mode="after")
     def _recovery_payload(self) -> Self:
         if self.execute and self.coding_agent is None:
             raise ValueError("coding workers must declare their agent type")
+        if self.allowed_coding_agents is not None:
+            if self.execute and self.coding_agent not in self.allowed_coding_agents:
+                raise ValueError("allowed coding agents must include the default")
+            if not self.execute and self.allowed_coding_agents:
+                raise ValueError("infer-only workers cannot declare coding capabilities")
         if not self.execute and self.recoveries:
             raise ValueError("infer-only workers cannot recover coding execution")
         if self.payload:

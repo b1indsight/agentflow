@@ -48,9 +48,12 @@ _ASSIGNMENT_FLOW = (
 # Shared by demand and claims: demand publishes repositories, never job ownership.
 # The state and delivery terms are the set form of Flow.accepts and
 # FlowDelivery.supersedes (app/domain/models.py); change them together.
+_SELECTED_AGENT = "COALESCE(a.coding_agent,owner.default_coding_agent,owner.coding_agent)"
 _ELIGIBLE_JOB = (
     " AND NOT f.history_only AND j.kind<>'inference' AND j.attempt_id=f.current_attempt_id"
     " AND ((j.kind='archive' AND f.state='finalizing') OR (j.kind<>'archive'"
+    f" AND {_SELECTED_AGENT}"
+    " = ANY(COALESCE(owner.allowed_coding_agents,ARRAY[owner.coding_agent]))"
     " AND f.state IN ('queued','running','review') AND f.archive_reason IS NULL))"
     " AND (j.prepare_next_at IS NULL OR j.prepare_next_at<=%s)"
     " AND NOT EXISTS (SELECT 1 FROM execution_stops s WHERE s.flow_id=f.id AND s.state<>'confirmed')"
@@ -77,12 +80,12 @@ class AssignmentStore(Repository):
         with self._db.connection() as conn:
             return [row["repo"] for row in conn.execute(
                 "SELECT DISTINCT f.repo FROM jobs j JOIN flows f ON f.id=j.flow_id JOIN attempts a ON a.id=j.attempt_id"
-                " JOIN workers w ON w.worker_id=%s AND w.repository IS NULL"
-                " WHERE w.connection_epoch=%s AND w.status IN ('online','busy') AND w.execute AND NOT w.draining"
+                " JOIN workers owner ON owner.worker_id=%s AND owner.repository IS NULL"
+                " WHERE owner.connection_epoch=%s AND owner.status IN ('online','busy') AND owner.execute AND NOT owner.draining"
                 " AND j.state='queued' AND j.kind='initial'"
                 " AND NOT EXISTS (SELECT 1 FROM flow_executions e WHERE e.flow_id=f.id AND e.released_at IS NULL)"
-                " AND (SELECT count(*) FROM workers slot WHERE slot.worker_id=w.worker_id"
-                " AND slot.repository=f.repo) < w.repo_workspace_limit"
+                " AND (SELECT count(*) FROM workers slot WHERE slot.worker_id=owner.worker_id"
+                " AND slot.repository=f.repo) < owner.repo_workspace_limit"
                 + _ELIGIBLE_JOB + " ORDER BY f.repo", (worker_id, epoch, self._db.now()),
             ).fetchall()]
 
@@ -143,6 +146,7 @@ class AssignmentStore(Repository):
         with self._db.connection() as connection:
             selection = (
                 "SELECT j.id,j.flow_id,f.repo,slot.workspace,slot.generation,bound.flow_id AS bound_flow"
+                f", CASE WHEN j.kind<>'archive' AND a.coding_agent IS NULL THEN {_SELECTED_AGENT} END AS pin_agent"
                 " FROM jobs j JOIN flows f ON f.id=j.flow_id JOIN attempts a ON a.id=j.attempt_id"
                 " JOIN workers owner ON owner.worker_id=%s AND owner.repository IS NULL"
                 " JOIN workers slot ON slot.worker_id=owner.worker_id AND slot.repository=f.repo"
@@ -190,6 +194,11 @@ class AssignmentStore(Repository):
                     ).fetchone()
                     if bound is None:
                         continue
+                if row["pin_agent"] is not None:
+                    connection.execute(
+                        "UPDATE attempts SET coding_agent=%s,updated_at=%s WHERE id=%s AND coding_agent IS NULL",
+                        (row["pin_agent"], now, flow.required_attempt_id),
+                    )
                 return self._claim_job(row["id"], worker_id, token, connection_epoch, None, flow=flow)
             return None
 

@@ -1,6 +1,15 @@
 export type Phase = "queued" | "running" | "review" | "blocked" | "archived";
 export type FlowLifecycle = Phase | "finalizing";
 export type ArchiveReason = "succeeded" | "abandoned";
+export const codingAgents = ["codex", "amp", "agy"] as const;
+export type CodingAgent = (typeof codingAgents)[number];
+export const agentLabels = { codex: "Codex", amp: "Amp", agy: "Antigravity" };
+export interface WorkerAgent {
+  worker_id: string;
+  coding_agent: CodingAgent;
+  allowed_coding_agents: CodingAgent[];
+  default_coding_agent: CodingAgent | null;
+}
 export interface AgentModelSettings {
   model: string | null;
   effort: string | null;
@@ -54,6 +63,7 @@ export interface SourceStatus {
   limitations: string[];
 }
 export interface FlowDetail extends FlowSummary {
+  current_attempt_coding_agent: CodingAgent | null;
   reason: string;
   next_condition: string;
   sources: SourceStatus[];
@@ -88,6 +98,7 @@ export interface JobSummary {
   id: number;
   flow_id: number;
   attempt_id: number;
+  coding_agent: CodingAgent | null;
   attempt: number;
   kind: string;
   state: string;

@@ -351,6 +351,12 @@ CREATE INDEX IF NOT EXISTS ix_projects_due ON project_projections(next_at,id) WH
 
 # These declarations also apply to existing v3 databases when the column is absent.
 COLUMN_ADDITIONS = {
+    ("attempts", "coding_agent"): "ALTER TABLE attempts ADD COLUMN IF NOT EXISTS coding_agent TEXT"
+        " CHECK (coding_agent IN ('codex','amp','agy'))",
+    ("workers", "allowed_coding_agents"): "ALTER TABLE workers ADD COLUMN IF NOT EXISTS allowed_coding_agents TEXT[]"
+        " CHECK (allowed_coding_agents <@ ARRAY['codex','amp','agy'])",
+    ("workers", "default_coding_agent"): "ALTER TABLE workers ADD COLUMN IF NOT EXISTS default_coding_agent TEXT"
+        " CHECK (default_coding_agent IN ('codex','amp','agy'))",
     ("runtime_settings", "models"): "ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS models JSONB NOT NULL DEFAULT '{}'::jsonb",
     ("runtime_settings", "agy_model"): "ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS agy_model TEXT",
     ("runtime_settings", "agy_effort"): "ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS agy_effort TEXT",

@@ -69,7 +69,7 @@ from tests.test_github_client import AsyncEndpoint, install_client
 from tests.test_review_context import pr_data
 from tests.test_review_resolution import feedback, human, snapshot
 from tests.test_vcs import _git, _git_fixture, _jj
-from tests.test_worker_executor import RecordingToolCaller
+from tests.test_worker_executor import RecordingAgent, RecordingToolCaller
 
 
 def revision_output(**updates):
@@ -582,7 +582,8 @@ async def test_fallback_only_when_execution_is_known_not_to_have_started(
     root, repo, task, secret, pool = revision_workspace
     # A missing conversation must rebuild from the full direct text, not a generated display title.
     task_content = " \nPreserve these original requirements.\n\nKeep every detail.\t\n "
-    task = task.model_copy(update={"session_id": session, "task_content": task_content, "purpose": purpose})
+    task = task.model_copy(update={"session_id": session, "task_content": task_content,
+                                   "purpose": purpose, "coding_agent": "amp"})
     agent = RevisionAgent(repo, behavior)
     state = ExecutionState(root, 1)
     binding = pool.lookup(task.repo, task.flow_id)
@@ -590,7 +591,7 @@ async def test_fallback_only_when_execution_is_known_not_to_have_started(
         job_id=1, flow_id=1, assignment_token="token", task=task,
         workspace=binding.slot_id, generation=binding.generation, model="revision-selected", effort="xhigh",
     )
-    result = await WorkerExecutor(root, agent, state=state, worker_id="w",
+    result = await WorkerExecutor(root, RecordingAgent(), allowed_agents={"amp": agent}, state=state, worker_id="w",
                                    workspaces=pool).execute(task, secret, tool_caller=RecordingToolCaller())
     assert [call[0] for call in agent.calls] == expected
     assert agent.models == (["revision-selected"] if "start" in expected else [])

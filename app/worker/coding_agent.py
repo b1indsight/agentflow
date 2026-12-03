@@ -181,7 +181,7 @@ class CodingAgent(Protocol):
         except OSError:
             return CodingExecutionResult(
                 session_id=session_id, last_message="", exit_code=1, failure_kind="configuration",
-                failure_detail="Backend execution unavailable", backend=self.backend,
+                failure_detail=f"{self.backend} execution unavailable", backend=self.backend,
             )
         except UnicodeError:
             return CodingExecutionResult(

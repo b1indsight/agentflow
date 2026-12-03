@@ -25,9 +25,11 @@ from app.domain.models import (
     WorkspaceInventory,
 )
 from app.persistence.flows import FlowStore
+from app.worker.config import WorkerSettings
 from app.worker.execution.executor import WorkerExecutor
 from app.worker.execution.vcs import VcsVerificationError
 from app.worker.execution.workspaces import RepositoryWorkspaces, WorkspaceBinding
+from app.worker.runtime import WorkerRuntime
 from app.worker.state.execution import ExecutionState, ExecutionStateError
 from tests.flow_fixtures import enqueue_job
 from tests.test_worker_executor import RecordingAgent, RecordingToolCaller, assignment_secret
@@ -167,43 +169,55 @@ async def test_slow_preparation_does_not_overwrite_other_repository_inventory(tm
     assert len([i for i in pool.inventory() if i.repository == "other/repo"]) == 2
 
 
-async def test_two_executors_share_pool_but_agents_overlap_on_assigned_paths(tmp_path):
+async def test_two_executors_share_pool_but_agents_overlap_on_assigned_paths(tmp_path, monkeypatch):
     root, _ = managed_seed(tmp_path)
-    pool = RepositoryWorkspaces(root, "worker-a")
-    targets = (await pool.provision("owner/repo"))[1:]
+    runtime = WorkerRuntime(WorkerSettings(
+        worker_root=root, worker_id="worker-a", serve_ws_url=None, allowed_coding_agents=("amp", "codex"),
+    ))
+    targets = (await runtime.workspaces.provision("owner/repo"))[1:]
     entered, finish = asyncio.Event(), asyncio.Event()
-    paths: list[Path] = []
+    calls = {}
+    image = "data:image/png;base64,iVBORw0KGgo="
 
-    class Agent:
-        async def start(self, prompt, cwd, **kwargs):
-            paths.append(cwd)
-            if len(paths) == 2:
-                entered.set()
-            await finish.wait()
-            return CodingExecutionResult(session_id="s", last_message="controlled stop", exit_code=1)
+    async def start(self, prompt, cwd, *, model, effort, context, **kwargs):
+        calls[cwd.name] = (self.backend, model, effort, context.images)
+        if len(calls) == 2:
+            entered.set()
+        await finish.wait()
+        return CodingExecutionResult(f"{self.backend}-session", "controlled stop", 1)
 
-        async def resume(self, session_id, *args, **kwargs):
-            return CodingExecutionResult(session_id=session_id, last_message="controlled stop", exit_code=1)
+    async def resume(self, session_id, *args, cwd, **kwargs):
+        assert session_id == f"{calls[cwd.name][0]}-session" == f"{self.backend}-session"
+        return CodingExecutionResult(session_id, "controlled stop", 1)
+
+    for name in ("amp", "codex"):
+        adapter = type(runtime._agents[name])
+        monkeypatch.setattr(adapter, "start", start)
+        monkeypatch.setattr(adapter, "resume", resume)
 
     tasks = []
     for flow, target in enumerate(targets, 1):
-        state = ExecutionState(root, flow)
         received = assignment(flow, target.workspace)
-        state.record_received(received)
-        state.record_started()
-        executor = WorkerExecutor(root, Agent(), worker_id="worker-a", state=state, workspaces=pool)
-        tasks.append(asyncio.create_task(executor.execute(
-            received.task, assignment_secret(), tool_caller=RecordingToolCaller(),
-        )))
+        # The unpinned legacy assignment must still use Codex while Amp is running.
+        received.task.coding_agent = "amp" if flow == 1 else None
+        received.task.images = [image] if flow == 1 else []
+        received.model, received.effort = f"model-{flow}", f"effort-{flow}"
+        received.secret = assignment_secret()
+        owner = runtime.receive(received)
+        owner.start()
+        tasks.append(asyncio.create_task(owner.wait_terminal()))
     try:
         await asyncio.wait_for(entered.wait(), 5)
-        assert len(set(paths)) == 2
-        assert {path.name for path in paths} == {item.workspace for item in targets}
+        assert calls == {targets[0].workspace: ("amp", "model-1", "effort-1", (image,)),
+                         targets[1].workspace: ("codex", "model-2", "effort-2", ())}
+        assert runtime.coding_agent.backend == "codex"
     finally:
         finish.set()
         results = await asyncio.gather(*tasks)
-    assert all(result.exit_code == 1 for result in results)
+    assert [terminal.result.session_id for terminal in results] == ["amp-session", "codex-session"]
+    assert all(terminal.result.exit_code == 1 for terminal in results)
     assert ExecutionState.scan(root) == [1, 2]
+    assert ExecutionState(root, 1).load().coding_agent == "amp"
 
 
 async def test_flow_journals_isolate_unacknowledged_received_and_archive_resume(tmp_path):

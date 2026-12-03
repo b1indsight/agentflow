@@ -93,6 +93,15 @@ FLOW: dict[str, JsonValue] = {
 SESSION = "T-019eac3b-a60c-7a93-a442-3718f660fc8c"
 
 
+@pytest.mark.parametrize("task", [TASK, REVISION])
+def test_coding_agent_round_trips_without_changing_legacy_assignment_wire_shape(task):
+    for fields in ({}, {"coding_agent": "amp"}):
+        item = call("worker.execute", {**IDENTITY, **LOCATION, "flow_id": 3, "task": task | fields})
+        wire = json.loads(parse_server_message(json.dumps(message([item]))).model_dump_json())
+        output = wire["payload"][0]["arguments"]["task"]
+        assert {key: output[key] for key in output if key == "coding_agent"} == fields
+
+
 @pytest.mark.parametrize(
     ("direction", "item", "valid"),
     [
@@ -336,6 +345,7 @@ def test_register_recovery_and_registered_decisions_are_control_fields() -> None
     )
     parsed = parse_worker_message(json.dumps(data))
     assert isinstance(parsed, Register) and len(parsed.recoveries) == 1
+    assert parsed.allowed_coding_agents is None and "allowed_coding_agents" not in parsed.model_dump()
     assert parsed.payload == [] and parsed.inventory_complete
     empty = parse_worker_message(json.dumps({**data, "recoveries": []}))
     assert isinstance(empty, Register) and empty.recoveries == empty.payload == []

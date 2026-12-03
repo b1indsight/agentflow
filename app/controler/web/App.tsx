@@ -51,6 +51,8 @@ import {
 } from "./activity";
 import { ConversationSources, SourceList } from "./ConversationSources";
 import { CreateFlow } from "./CreateFlow";
+import { AttemptAgentSelect } from "./AttemptAgentSelect";
+import { agentLabels, type CodingAgent } from "./types";
 import { AgentTaskInput } from "./AgentTaskInput";
 import { FileTab, FileTabRow } from "./FileTab";
 import type { WorkerFile } from "./files";
@@ -74,6 +76,8 @@ import { SavedDetails, WindowList } from "./windowing";
 import { focusableControls } from "./focus";
 
 const FileViewer = lazy(() => import("./FileViewer"));
+const recordedAgent = (agent: CodingAgent | null) =>
+  agent ? agentLabels[agent] : "未记录";
 
 // Date.parse alone loses ordering between two commits in the same millisecond.
 function timestamp(value: string) {
@@ -535,6 +539,14 @@ function DetailPanel({
     "archive" | "resume" | "retry" | "agent-task" | null
   >(null);
   const [acceptedInputs, setAcceptedInputs] = useState(0);
+  const [reopenChoice, setReopenChoice] = useState<{
+    attempt: number;
+    agent?: CodingAgent;
+  }>();
+  const reopenAgent =
+    reopenChoice && reopenChoice.attempt === flow?.current_attempt_id
+      ? reopenChoice.agent
+      : undefined;
   const lastActivityRefresh = useRef({
     toolbar: refresh,
     inputs: acceptedInputs,
@@ -568,7 +580,7 @@ function DetailPanel({
       const value = await (action === "retry"
         ? retryFlow(id)
         : action === "resume"
-          ? resumeFlow(id, flow.current_attempt_id)
+          ? resumeFlow(id, flow.current_attempt_id, reopenAgent)
           : archiveFlow(id, flow.current_attempt_id));
       acceptDetail(value);
       if (mounted.current) {
@@ -1186,6 +1198,16 @@ function DetailPanel({
                                 flow.attempt_started_at,
                               ).toLocaleString()}
                             </dd>
+                            {flow.history_only && (
+                              <>
+                                <dt>本轮编码 Agent</dt>
+                                <dd>
+                                  {recordedAgent(
+                                    freshFlow.current_attempt_coding_agent,
+                                  )}
+                                </dd>
+                              </>
+                            )}
                             {flow.archive_reason && (
                               <>
                                 <dt>
@@ -1292,6 +1314,14 @@ function DetailPanel({
                                       ? ` · ${jobs[i].error_code}`
                                       : ""}
                                   </p>
+                                  {(jobs[i].kind === "initial" ||
+                                    jobs[i].kind === "revision") && (
+                                    <p>
+                                      Attempt #{jobs[i].attempt_id} · 编码
+                                      Agent：
+                                      {recordedAgent(jobs[i].coding_agent)}
+                                    </p>
+                                  )}
                                 </article>
                               )}
                             </WindowList>
@@ -1389,7 +1419,25 @@ function DetailPanel({
                 if (mounted.current) setPending(null);
               }
             }}
-          />
+          >
+            {tab === "overview" && flow.lifecycle === "archived" ? (
+              <AttemptAgentSelect
+                value={reopenAgent}
+                disabled={pending !== null}
+                onChange={(agent) =>
+                  setReopenChoice({ attempt: flow.current_attempt_id, agent })
+                }
+              />
+            ) : (
+              <span className="composer-agent" title="本轮编码后端（只读）">
+                {freshFlow.current_attempt_coding_agent
+                  ? agentLabels[freshFlow.current_attempt_coding_agent]
+                  : flow.lifecycle === "queued"
+                    ? "待分配"
+                    : "未记录"}
+              </span>
+            )}
+          </AgentTaskInput>
         )}
       </main>
     </Tabs>

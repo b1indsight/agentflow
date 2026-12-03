@@ -22,6 +22,7 @@ from app.domain.flow_policy import (
 from app.domain.models import (
     ArchiveReason,
     Attempt,
+    CodingBackend,
     DeliveryState,
     Flow,
     FlowDelivery,
@@ -61,7 +62,7 @@ class FlowStore(Repository):
 
     def create_flow(
         self, repo: str, issue_number: int | None, installation_id: int | None,
-        *, task_content: str | None = None,
+        *, task_content: str | None = None, coding_agent: CodingBackend | None = None,
     ) -> Flow:
         if (issue_number is None) == (task_content is None):
             raise ValueError("provide exactly one of issue_number and task_content")
@@ -79,7 +80,7 @@ class FlowStore(Repository):
                  decide_flow_state(None, FlowEvent.CREATED, archive_reason=None), now, now),
             ).fetchone()
             flow = required(row)
-            attempt = FlowStore(tx).create_current_attempt(flow)
+            attempt = FlowStore(tx).create_current_attempt(flow, coding_agent=coding_agent)
             ActivityStore(tx).append_flow(
                 flow.id, attempt.id, fact_kind(FlowEvent.CREATED), occurred_at=now,
                 metadata={"repo": repo, "issue_number": issue_number,
@@ -122,6 +123,7 @@ class FlowStore(Repository):
 
     def transition(
         self, flow: Flow, event: FlowEvent, *, now: datetime | None = None,
+        coding_agent: CodingBackend | None = None,
     ) -> Flow:
         """Apply an event to fresh, prelocked facts without acquiring locks out of order.
 
@@ -134,6 +136,8 @@ class FlowStore(Repository):
             raise RuntimeError("Flow transition requires a workflow transaction")
         if flow.history_only:
             raise ValueError("flow_read_only")
+        if coding_agent is not None and event is not FlowEvent.ATTEMPT_STARTED:
+            raise ValueError("only a new Attempt can select a coding agent")
         state = decide_flow_state(flow.state, event, archive_reason=flow.archive_reason)
         if state is None:
             return flow
@@ -148,7 +152,7 @@ class FlowStore(Repository):
                 ).fetchone()
                 if row is None:
                     raise ValueError("archived Attempt is no longer current")
-                self.create_current_attempt(row)
+                self.create_current_attempt(row, coding_agent=coding_agent)
                 self._record(row, event)
                 return row
             if (
@@ -238,7 +242,7 @@ class FlowStore(Repository):
         ):
             return cursor.execute(query).fetchall()
 
-    def create_current_attempt(self, flow: Flow) -> Attempt:
+    def create_current_attempt(self, flow: Flow, *, coding_agent: CodingBackend | None = None) -> Attempt:
         """Select the first Attempt for a new or reopening Flow in its transaction."""
         if self._db._bound_connection is None or flow.current_attempt_id is not None:
             raise ValueError("Attempt selection requires a new or reopening Flow in its transaction")
@@ -247,9 +251,9 @@ class FlowStore(Repository):
             connection.cursor(row_factory=class_row(Attempt)) as cursor,
         ):
             attempt = required(cursor.execute(
-                "INSERT INTO attempts(flow_id,created_at,updated_at)"
-                " SELECT id,updated_at,updated_at FROM flows"
-                " WHERE id=%s AND current_attempt_id IS NULL RETURNING *", (flow.id,),
+                "INSERT INTO attempts(flow_id,coding_agent,created_at,updated_at)"
+                " SELECT id,%s,updated_at,updated_at FROM flows"
+                " WHERE id=%s AND current_attempt_id IS NULL RETURNING *", (coding_agent, flow.id),
             ).fetchone())
             connection.execute("UPDATE flows SET current_attempt_id=%s WHERE id=%s", (attempt.id, flow.id))
         flow.current_attempt_id = attempt.id
