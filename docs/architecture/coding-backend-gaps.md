@@ -13,4 +13,10 @@
 
 历史来源也不同：[Codex](../../app/worker/codex/history.py)查找本机活动或归档的 rollout；[Amp](../plan/amp-session-history.md)在 Worker 运行期间记录公开消息，有缺口时尝试原生导出。两者都服务同一[会话分页接口](conversation-api.md)，不宜把存储方式不同记为功能缺失。
 
+## Codex 历史里的 AGENTS.md 消息从哪里来？
+
+AgentFlow 在[执行修订](../../app/worker/execution/executor.py#L386-L399)时构造任务正文，并把工作区目录和会话 ID 交给 [Codex CLI 适配器](../../app/worker/codex/__init__.py#L169-L191)。Codex 在准备模型上下文时读取该目录适用的 `AGENTS.md` 指令。以 CLI 0.172.0 为例，`AgentsMdState::render_diff` 会在指令发生变化且此前已有指令时重新注入整块内容，并加上替换提示。指令未变时不会重复发送。替换范围是先前注入的 `AGENTS.md` 指令。[Codex 0.172.0 源码](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/core/src/context/world_state/agents_md.rs#L42-L79)
+
+排查具体会话时，按顺序查看本机 rollout 的 `response_item`、`world_state.state.agents_md` 和任务正文。一次实际续跑中，同一会话前两轮的工作目录没变。第三轮开始时，Codex 记录了替换提示和更新后的指令快照，随后才记录 Worker 传入的 `<agentflow_context>` 修订请求。新旧快照分别与工作区 Git 中变更后的 `AGENTS.md` 和其父版本一致。[历史读取器](../../app/worker/codex/history.py#L230-L265)保留 rollout 中的 `user` 角色，因此自动注入的指令也会出现在用户消息列表里。
+
 **剩余优先项：** Codex 的最终输出仍可补齐对令牌格式和 JSON 转义的识别。Amp 的会话回退应等到有可稳定区分「尚未执行」的 CLI 证据后再做，避免重复操作。

@@ -246,6 +246,8 @@ class CodexHistory:
             return redact_agent_text(value, credential_values(os.environ))
 
         if kind == "message":
+            # Codex records generated AGENTS.md context as user-role messages too.
+            # Preserve the rollout role without inferring who authored the content.
             role = payload.get("role")
             if role not in {"user", "assistant", "system", "developer"}:
                 label = f"role={role}" if isinstance(role, str) and role else "role"
