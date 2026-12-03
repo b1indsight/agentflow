@@ -49,6 +49,21 @@ flowchart TD
 | `FlowDelivery`、`ReviewBatch` | `FlowDelivery` 保存本轮分支、提交和 PR。首轮调用 `FlowToolService` 可先得到已准备的回执；结果处理再确认交付。等待输入时补充指令会排入 INITIAL；已有 PR 时，用户指令、符合条件的 CI 失败也能触发 REVISION。评审分支按批次记录判定。[首轮交付](../../app/controler/workflow/initial.py#L258) · [工具回执](../../app/controler/workflow/tools.py#L257) · [补充指令](../../app/controler/workflow/service.py#L350) · [评审判定](../../app/controler/workflow/coordinator.py#L79) · [CI 修订](../../app/controler/reconciliation/ci.py#L10) |
 | 归档事实、执行绑定 | 手动归档可以在本轮尚未交付 PR 时发起。未确认的建 PR 操作可能使 Flow 暂留 `finalizing`；已核实的合并则可在同一事务中直接走完收尾并归档。归档事实保存 Attempt、原因和已知的 PR 证据。原 worker 的停止或结果回执另行驱动工作区释放，查看 `FlowExecution.released_at` 可确认释放时间。[手动归档](../../app/controler/workflow/service.py#L144) · [未合并关闭](../../app/controler/workflow/lifecycle.py#L159) · [合并归档](../../app/controler/workflow/lifecycle.py#L270) · [归档与释放条件](../../app/persistence/flows.py#L394) |
 
+### 放大创建这一步：哪一层拿锁，哪一层开工？
+
+从控制台、CLI 或 Issue 事件进入 `ControlService.create_flow` 后，**Flow、首个 Attempt 和 INITIAL Job 一起提交**。下面按一次新 Issue 创建成功时的调用顺序展开。
+
+| 顺序 | 调用方 | 在本次事务里做什么 |
+|---|---|---|
+| 1 | [ControlService.create_flow](../../app/controler/workflow/service.py#L107) | 打开外层事务，按 `(repo, issue_number)` 取得事务级 advisory lock，再查活跃 Flow。此时可能还没有 Flow 行可锁；按 Issue 加锁能让并发创建或重新开工依次检查。已有活跃 Flow 就返回 `None`。 |
+| 2 | [FlowStore.create_flow](../../app/persistence/flows.py#L63) | 在已绑定的连接上进入嵌套事务，再次调用 `serialize_issue`，随后插入 Flow。服务层在第 1 步已经持有这把锁，第 2 步在这条路径上多执行了一次加锁 SQL。直接调用仓储时，这里是第一次拿锁。正文任务的 `issue_number` 为 `None`，两处都会直接返回。[连接与锁实现](../../app/persistence/database.py#L173) |
+| 3 | [FlowStore.create_current_attempt](../../app/persistence/flows.py#L245) | 插入引用 `flow.id` 的首个 Attempt，并将其 ID 写回 `Flow.current_attempt_id`。仓储用这两个 ID 写入 `created` 事实，再返回 Flow。 |
+| 4 | [ControlService 调用 JobStore.enqueue_job](../../app/controler/workflow/service.py#L126) | 服务层在同一事务里排入 INITIAL Job。[入队 SQL](../../app/persistence/jobs.py#L135) 从 Flow 读取并核对当前 Attempt ID，将其写入 `Job.attempt_id`。事务成功退出后，服务层才通知调度器。 |
+
+**为什么两个方法分开？** `FlowStore.create_flow` 的调用者拿到的是一个已经选定 Attempt 的 Flow，直接调用仓储可以只创建这些记录。`ControlService.create_flow` 承诺把任务排入执行队列，因此由它再调用 JobStore。这个拆分让读者需要跨文件才能看到“开工”的全貌，但没有产生两次独立提交：如果首次入队抛错，Flow 和 Attempt 随外层事务一起回滚。[入队失败回滚测试](../../tests/test_workflow_transactions.py#L83)
+
+**可以简化的是锁的归属。** 可以让一个仓储入口负责“锁住 Issue → 检查活跃 Flow → 创建”，让服务层继续持有覆盖 INITIAL 入队的外层事务。调整时要保留两种已有调用约定：服务入口遇到重复 Issue 返回 `None`，直接插入重复活跃 Flow 的仓储调用抛出 `UniqueViolation`。也要保留创建与重新开工使用相同 Issue 键的并发保证。[重复创建测试](../../tests/test_store.py#L197) · [创建与重新开工并发测试](../../tests/test_workflow_transactions.py#L240)
+
 ## 哪些职责可以收拢
 
 按预计维护收益排序。“验证”列列出实施该项修改时应对照的行为。依据是当前实现和调用方，未对提案做原型或性能测量。[Workflow 的简化标准](https://github.com/b1indsight/skills/blob/3995b729c6761152997c20f6655fd5347bdb9a27/plan-first-workflow/references/review-gate.md#deslopify-the-outgoing-change)
