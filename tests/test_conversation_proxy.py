@@ -207,8 +207,21 @@ async def test_explicit_close_fails_waiter_while_serial_driver_is_busy(history_c
     registration, socket = await history_connection(peers, before_message=block)
     query = asyncio.create_task(broker.query("worker", HistoryQuery(session_id=SESSION)))
     try:
-        await answer(socket)
-        await entered.wait()
+        # A mixed delivery must remain on the driver, including its history reply.
+        request = parse_server_message(await socket.sent.get()).payload[0]
+        response = ConversationResult(
+            **result_header(request.message_id), method="worker.history",
+            page=HistoryPage(session_id=SESSION),
+        )
+        marker = ExecuteResult(
+            **result_header("1" * 32), method="worker.execute", job_id=5,
+            assignment_token="token", error="marker",
+        )
+        await socket.incoming.put(WorkerMessage(
+            **message_header("epoch"), control=None, payload=[response, marker],
+        ).model_dump_json())
+        await asyncio.wait_for(entered.wait(), 1)
+        assert not query.done()
         await peers.unregister(registration)
         with pytest.raises(ConversationFailure, match="worker_unavailable"):
             await asyncio.wait_for(query, 1)

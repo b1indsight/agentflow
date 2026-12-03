@@ -22,7 +22,7 @@ OTHER_SESSION = "019eac3b-a60c-7a93-a442-3718f660fc8d"
     (backend, phase) for backend in ("codex", "amp")
     for phase in ("worker", "preparation", "tool", "result")
 ] + [("amp", "slow_export"), ("agy", "worker")])
-async def test_http_history_queues_behind_callbacks_but_not_execution(
+async def test_http_history_finishes_while_execution_is_paused(
     store, remote_flow, tmp_path, phase, monkeypatch, backend,
 ) -> None:
     flow, runtime, _github, worker, agent = remote_flow
@@ -113,19 +113,11 @@ async def test_http_history_queues_behind_callbacks_but_not_execution(
             transport=httpx.ASGITransport(app=app), base_url="http://test", headers=issuer.headers(),
         ) as http:
             await asyncio.wait_for(started.wait(), 10)
-            # Execution and preparation run independently; serial callbacks still hold replies.
-            if phase in {"tool", "result"}:
-                broker.timeout = 0.02
-                blocked = await http.get(endpoint, params={"limit": 1})
-                assert blocked.status_code == 504, blocked.text
-                assert not release.is_set()
-                release.set()
-                await wait_until(lambda: required(store.jobs.get_job(job.id)).result_applied_at is not None)
-                broker.timeout = 1
+            # A real HTTP read must finish even while the worker's tool call or
+            # result application is holding the control connection's serial driver.
             first = await http.get(endpoint, params={"limit": 1})
             assert first.status_code == 200, first.text
-            if phase == "preparation":
-                assert not release.is_set()
+            assert not release.is_set()
             assert first.json()["items"][0]["role"] == "user"
             assert first.json()["sessions"][0]["starts_at_beginning"]
             assert not first.json()["sessions"][0]["reached_end"]
