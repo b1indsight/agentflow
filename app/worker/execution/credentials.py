@@ -13,7 +13,7 @@ from pydantic import SecretStr
 from app.domain.models import PushCredentialAccess
 
 # A turn may echo a token long after rotation. Keep exact redactions in task memory only.
-push_redactions: ContextVar[list[SecretStr] | None] = ContextVar("push_redactions", default=None)
+push_redactions: ContextVar[set[SecretStr] | None] = ContextVar("push_redactions", default=None)
 PUSH_CLIENT = shlex.join((sys.executable, "-I", str(Path(__file__).resolve().with_name("push_client.py"))))
 
 
@@ -45,39 +45,27 @@ def push_client_environment(access: PushCredentialAccess) -> dict[str, str]:
             "AGENTFLOW_PUSH_KEY": access.client_key.get_secret_value()}
 
 
-def git_credential_environment(push_token: PushCredentialAccess | SecretStr | None) -> dict[str, str]:
+def git_credential_environment(access: PushCredentialAccess | None) -> dict[str, str]:
     """Supply the current capability without placing a token in argv or repository config."""
-    if push_token is None:
+    if access is None:
         return {}
-    if isinstance(push_token, PushCredentialAccess):
-        config = [
-            ("credential.https://github.com.useHttpPath", "true"),
-            ("credential.helper", ""),
-            ("credential.helper", f"!{PUSH_CLIENT} git"),
-            ("credential.https://github.com.username", "x-access-token"),
-        ]
-        # URL-specific Authorization headers can win over a generic empty http.extraHeader.
-        for suffix in ("", ".git"):
-            http = f"http.https://github.com/{push_token.repository}{suffix}"
-            config.extend([(f"{http}.extraHeader", ""), (f"{http}.emptyAuth", "false"),
-                           (f"{http}.proactiveAuth", "basic")])
-        env = push_client_environment(push_token) | {
-            "GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "/bin/false", "GIT_CONFIG_COUNT": str(len(config)),
-        }
-        for i, (key, value) in enumerate(config):
-            env[f"GIT_CONFIG_KEY_{i}"], env[f"GIT_CONFIG_VALUE_{i}"] = key, value
-        return env
-    return {
-        "AGENTFLOW_PUSH_TOKEN": push_token.get_secret_value(),
-        "GIT_TERMINAL_PROMPT": "0",
-        "GIT_CONFIG_COUNT": "3",
-        "GIT_CONFIG_KEY_0": "credential.https://github.com.username",
-        "GIT_CONFIG_VALUE_0": "x-access-token",
-        "GIT_CONFIG_KEY_1": "credential.https://github.com.helper",
-        "GIT_CONFIG_VALUE_1": "",
-        "GIT_CONFIG_KEY_2": "credential.https://github.com.helper",
-        "GIT_CONFIG_VALUE_2": '!f() { [ "$1" = get ] && printf "password=%s\\n" "$AGENTFLOW_PUSH_TOKEN"; }; f',
+    config = [
+        ("credential.https://github.com.useHttpPath", "true"),
+        ("credential.helper", ""),
+        ("credential.helper", f"!{PUSH_CLIENT} git"),
+        ("credential.https://github.com.username", "x-access-token"),
+    ]
+    # URL-specific Authorization headers can win over a generic empty http.extraHeader.
+    for suffix in ("", ".git"):
+        http = f"http.https://github.com/{access.repository}{suffix}"
+        config.extend([(f"{http}.extraHeader", ""), (f"{http}.emptyAuth", "false"),
+                       (f"{http}.proactiveAuth", "basic")])
+    env = push_client_environment(access) | {
+        "GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "/bin/false", "GIT_CONFIG_COUNT": str(len(config)),
     }
+    for i, (key, value) in enumerate(config):
+        env[f"GIT_CONFIG_KEY_{i}"], env[f"GIT_CONFIG_VALUE_{i}"] = key, value
+    return env
 
 
 _SECRET_PATTERN = re.compile(

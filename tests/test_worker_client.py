@@ -377,7 +377,7 @@ async def test_completion_between_register_and_resume_is_persisted_without_reexe
 async def test_worker_redacts_echoed_push_capability_before_journal_and_wire(tmp_path, fails):
     class EchoingExecutor:
         async def execute(self, task, secret=None, *, tool_caller=None):
-            state.renewed_tokens.add(SecretStr("rotated-secret"))
+            state.push_tokens.add(SecretStr("rotated-secret"))
             message = "command echoed push-secret and rotated-secret"
             if fails:
                 raise RuntimeError(message)

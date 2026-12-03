@@ -459,6 +459,10 @@ async def test_initial_bootstrap_push_mcp_and_final_verification_share_current_c
     assert result.commit_sha != base_sha
     assert result.delivery_receipt.status == "prepared"
     assert authenticated == ["clone", "verify", "verify"]
+    # A late tool message can echo either token after the broker has already closed.
+    terminal = journal.complete(result.model_copy(update={"last_message": "push-token then renewed-token"}))
+    assert "[REDACTED] then [REDACTED]" in terminal.model_dump_json()
+    assert "renewed-token" not in journal.path.read_text()
     repo = agent.started[0][1]
     identities = await asyncio.to_thread(subprocess.check_output,
         ["git", "log", "-1", "--format=%an <%ae>%n%cn <%ce>"], cwd=repo, text=True,

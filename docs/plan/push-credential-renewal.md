@@ -23,3 +23,7 @@ Worker 在任务生命周期内通过私有本地凭据服务向 Git helper、`g
 ### [001] 运行中的凭据请求走 Worker 协议 v37
 
 编码进程通过每次任务独立的 Unix socket 取证，控制端从已绑定的任务读取签发范围。GitHub 签发期间，控制连接继续处理同一 Worker 的心跳和停止指令；交付 token 前再核对分配。升级时需协调更新两端，原有数据库和工作区不需要迁移。参见[签发边界](../architecture/github-app.md#a5-密钥管理)和[验收路径](../feature-walkthroughs/first-delivery.md#路径一有明确改动需要你审阅)。
+
+### [002] 修正等价仓库 URL，收窄 Worker 凭据接口
+
+Git helper 接受 GitHub 主机和仓库名的 ASCII 大小写差异，以及 HTTPS 默认端口 `:443`；其他端口或仓库仍被拒绝。首枚令牌和续签结果在 Worker 使用同一凭据类型。每个任务用同一组令牌对 Agent 输出和终态记录脱敏；任务 VCS 只接收凭据服务的访问方式，skills 的只读令牌仅供其独立 clone 使用。

@@ -13,7 +13,7 @@ from typing import cast
 import pytest
 from pydantic import SecretStr
 
-from app.domain.models import VcsKind
+from app.domain.models import PushCredentialAccess, VcsKind
 from app.worker.execution.vcs import (
     VcsExecutionContext,
     VcsOutcome,
@@ -117,15 +117,17 @@ async def test_remote_verification_uses_only_current_push_token(monkeypatch, tmp
         )
         assert cwd != tmp_path and cwd.is_dir()
         assert stage == "push"
-        assert environment["AGENTFLOW_PUSH_TOKEN"] == "fresh-push-secret"
+        assert "AGENTFLOW_PUSH_TOKEN" not in environment
+        assert environment["AGENTFLOW_PUSH_SOCKET"] == access.endpoint
         assert "AGENTFLOW_WORKER_TOKEN" not in environment
         assert "AGENTFLOW_MCP_TOKEN" not in environment
         assert environment["GIT_CONFIG_GLOBAL"] == os.devnull
         return 0, "abc refs/heads/flow/1\n", ""
 
     monkeypatch.setattr("app.worker.execution.vcs._run", run)
+    access = PushCredentialAccess("/task.sock", SecretStr("client-key"), "owner/repo", "bot[bot]", 1)
     assert await _remote_sha(
-        "https://github.com/owner/repo.git", "flow/1", SecretStr("fresh-push-secret"),
+        "https://github.com/owner/repo.git", "flow/1", access,
     ) == "abc"
 
 

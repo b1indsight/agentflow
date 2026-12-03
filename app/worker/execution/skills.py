@@ -18,7 +18,6 @@ from pydantic import AliasChoices, AliasPath, BaseModel, ConfigDict, Field, Type
 
 from app.contracts.protocol import SkillRepositorySource
 from app.worker.coding_agent import CodingAgent
-from app.worker.execution.credentials import git_credential_environment
 from app.worker.execution.vcs import (
     VcsVerificationError,
     _required_stdout,
@@ -76,7 +75,16 @@ async def clone_skills(inference: Path, source: SkillRepositorySource) -> Path:
             f"https://github.com/{source.repository}.git",
             str(checkout),
             cwd=Path(temporary),
-            environment=_vcs_environment() | git_credential_environment(source.token),
+            environment=_vcs_environment() | {
+                "AGENTFLOW_PUSH_TOKEN": source.token.get_secret_value(),
+                "GIT_CONFIG_COUNT": "3",
+                "GIT_CONFIG_KEY_0": "credential.https://github.com.username",
+                "GIT_CONFIG_VALUE_0": "x-access-token",
+                "GIT_CONFIG_KEY_1": "credential.https://github.com.helper",
+                "GIT_CONFIG_VALUE_1": "",
+                "GIT_CONFIG_KEY_2": "credential.https://github.com.helper",
+                "GIT_CONFIG_VALUE_2": '!f() { [ "$1" = get ] && printf "password=%s\\n" "$AGENTFLOW_PUSH_TOKEN"; }; f',
+            },
             stage="bootstrap",
         )
         if code:

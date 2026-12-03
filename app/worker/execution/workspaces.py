@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Literal, Self
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from app.contracts.protocol import ProvisionError
 from app.domain.models import PushCredentialAccess, WorkspaceDiff, WorkspaceInventory
@@ -360,7 +360,7 @@ class RepositoryWorkspaces:
     async def claim(
         self, repository: str, flow_id: int, workspace: str, generation: int,
         *, base_branch: str, remote: str,
-        push_token: PushCredentialAccess | SecretStr | None,
+        push_token: PushCredentialAccess | None,
     ) -> WorkspaceBinding:
         """Refresh the baseline, then claim and prepare exactly the advertised allocation."""
         owner, name = validate_repository(repository)

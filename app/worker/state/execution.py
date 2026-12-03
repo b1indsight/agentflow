@@ -53,7 +53,7 @@ class ExecutionState:
         self._selection_path = self.directory / "current.json"
         self.assignment: AssignmentArguments | None = None
         # Any issued token may be echoed much later in the agent's terminal output.
-        self.renewed_tokens: set[SecretStr] = set()
+        self.push_tokens: set[SecretStr] = set()
 
     @property
     def path(self) -> Path:
@@ -211,13 +211,14 @@ class ExecutionState:
                 result=outcome,
             )
         if assignment.secret is not None:
+            self.push_tokens.add(assignment.secret.push.token)
+        if self.push_tokens:
             serialized = terminal.model_dump_json()
-            tokens = self.renewed_tokens | {assignment.secret.push.token}
-            for value in sorted((token.get_secret_value() for token in tokens), key=len, reverse=True):
+            for value in sorted((token.get_secret_value() for token in self.push_tokens), key=len, reverse=True):
                 serialized = serialized.replace(value, "[REDACTED]")
             terminal = type(terminal).model_validate_json(serialized)
         self.record_terminal(terminal)
-        self.renewed_tokens.clear()
+        self.push_tokens.clear()
         return terminal
 
     def load(self) -> ExecutionRecord | None:
@@ -301,7 +302,7 @@ class ExecutionState:
             ),
         )
         self._write(record)
-        self.renewed_tokens.clear()
+        self.push_tokens = set()
         self.assignment = assignment
         return record
 
@@ -318,7 +319,7 @@ class ExecutionState:
         record.acknowledged = False
         record.retire_after_ack = False
         self._write(record)
-        self.renewed_tokens.clear()
+        self.push_tokens.clear()
 
     def acknowledge_stop(self, accepted: StopFence) -> None:
         record = self._required()

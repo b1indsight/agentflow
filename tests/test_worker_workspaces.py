@@ -7,10 +7,12 @@ import shutil
 import subprocess
 import threading
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 
-from app.domain.models import WorkspaceInventory
+from app.domain.models import GitHubCapability, WorkspaceInventory
+from app.worker.execution.push_credentials import PushCredentialBroker
 from app.worker.execution.vcs import VcsVerificationError
 from app.worker.execution.workspaces import RepositoryWorkspaces, WorkspaceBinding
 from tests.test_vcs import _git, _git_fixture, _jj
@@ -52,7 +54,7 @@ async def acquire(
     return await pool.claim("owner/repo", flow_id, target.workspace,
                             generation if generation is not None else target.generation,
                             base_branch="main", remote="origin",
-                            push_token=assignment_secret().push.token)
+                            push_token=None)
 
 
 async def release(pool, binding):
@@ -401,9 +403,17 @@ async def test_pool_does_not_adopt_a_replacement_at_a_previously_removed_locatio
     assert (path / "README.md").read_text() == "base\n"
 
 
+@pytest.fixture
+async def workspace_access():
+    push = assignment_secret().push
+    cap = GitHubCapability(push.token, push.repository, push.expires_at, push.bot_login, push.bot_user_id)
+    async with PushCredentialBroker(cap, AsyncMock(), set()) as broker:
+        yield broker.access
+
+
 @pytest.mark.parametrize("empty", [False, True])
 async def test_bootstrap_clones_atomically_with_current_token_and_task_baseline(
-    tmp_path, monkeypatch, empty,
+    tmp_path, monkeypatch, empty, workspace_access,
 ):
     seed, remote = _git_fixture(tmp_path)
     _git("branch", "trunk", cwd=seed)
@@ -418,15 +428,19 @@ async def test_bootstrap_clones_atomically_with_current_token_and_task_baseline(
     refreshes = []
 
     async def local_remote(*args, **kwargs):
+        if ("clone" in args or "fetch" in args) and "environment" in kwargs:
+            env = kwargs["environment"]
+            assert "push-token" not in env.values()
+            auth = await asyncio.to_thread(subprocess.check_output, ["git", "credential", "fill"],
+                input="url=https://github.com/owner/repo.git\n\n", env=env, cwd=tmp_path, text=True)
+            assert "password=push-token\n" in auth
         if "clone" in args:
             assert "https://github.com/owner/repo.git" in args
-            assert kwargs["environment"]["AGENTFLOW_PUSH_TOKEN"] == "push-token"
             assert "push-token" not in " ".join(args)
             clones.append(args)
             args = tuple(str(remote) if arg == "https://github.com/owner/repo.git" else arg
                          for arg in args)
         elif "fetch" in args and "environment" in kwargs:
-            assert kwargs["environment"]["AGENTFLOW_PUSH_TOKEN"] == "push-token"
             assert "push-token" not in " ".join(args)
             assert "+refs/heads/trunk:refs/agentflow/base" in args
             refreshes.append(args)
@@ -437,7 +451,7 @@ async def test_bootstrap_clones_atomically_with_current_token_and_task_baseline(
     location = (await pool.provision("owner/repo"))[1]
     binding = await pool.claim("owner/repo", 1, location.workspace, location.generation,
                                base_branch="trunk", remote="upstream",
-                               push_token=assignment_secret().push.token)
+                               push_token=workspace_access)
     assert len(clones) == 1 and (target / ".git").is_dir()
     repo = pool.path(binding)
     assert (await asyncio.to_thread(subprocess.check_output, ["git", "remote"], cwd=repo,
@@ -452,7 +466,7 @@ async def test_bootstrap_clones_atomically_with_current_token_and_task_baseline(
     _git("push", "origin", "trunk", cwd=seed)
     reused = await pool.claim("owner/repo", 2, binding.slot_id, binding.generation + 1,
                               base_branch="trunk", remote="upstream",
-                              push_token=assignment_secret().push.token)
+                              push_token=workspace_access)
     assert (pool.path(reused) / "README.md").read_text() == "updated trunk\n"
     assert len(refreshes) == 1 and len(clones) == 1
     assert "push-token" not in (target / ".git/config").read_text()

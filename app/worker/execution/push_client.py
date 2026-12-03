@@ -26,10 +26,11 @@ def main() -> int:
         repo = os.environ["AGENTFLOW_PUSH_REPO"]
         if git:
             fields = dict(line.rstrip("\n").split("=", 1) for line in sys.stdin if line.strip())
+            host, path = fields.get("host", ""), fields.get("path", "")
             if (
                 fields.get("protocol") != "https"
-                or fields.get("host") != "github.com"
-                or fields.get("path") not in (repo, repo + ".git")
+                or not host.isascii() or host.lower() not in ("github.com", "github.com:443")
+                or not path.isascii() or path.lower() not in (repo.lower(), repo.lower() + ".git")
                 or fields.get("username", "x-access-token") != "x-access-token"
             ):
                 raise ValueError

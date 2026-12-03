@@ -4,6 +4,7 @@ import asyncio
 import os
 import shutil
 import subprocess
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -11,7 +12,6 @@ from unittest.mock import AsyncMock
 import pytest
 from pydantic import SecretStr
 
-from app.contracts.protocol import PushSecret
 from app.domain.models import GitHubCapability
 from app.worker.execution.credentials import git_credential_environment, inherited_agent_environment
 from app.worker.execution.gh import github_environment
@@ -23,8 +23,7 @@ INITIAL = GitHubCapability(SecretStr("first-token"), "owner/repo", NOW + timedel
 
 
 def renewed(now):
-    return PushSecret(token=SecretStr("next-token"), repository=INITIAL.repository,
-                      expires_at=now + timedelta(hours=1), bot_login=INITIAL.bot_login, bot_user_id=INITIAL.bot_user_id)
+    return replace(INITIAL, token=SecretStr("next-token"), expires_at=now + timedelta(hours=1))
 
 
 async def test_concurrent_renewal_exactly_at_margin_survives_one_waiter_cancelling(monkeypatch):
@@ -38,7 +37,7 @@ async def test_concurrent_renewal_exactly_at_margin_survives_one_waiter_cancelli
         return renewed(now)
 
     renew = AsyncMock(side_effect=issue)
-    async with PushCredentialBroker(INITIAL, renew) as broker:
+    async with PushCredentialBroker(INITIAL, renew, set()) as broker:
         now = INITIAL.expires_at - timedelta(minutes=5, microseconds=1)
         assert await broker.current() is INITIAL
         now += timedelta(microseconds=1)
@@ -68,7 +67,7 @@ async def test_shutdown_with_inflight_renewal_never_releases_secret(monkeypatch)
         except asyncio.CancelledError:
             return renewed(INITIAL.expires_at)  # A reply raced with the stop.
 
-    async with PushCredentialBroker(INITIAL, slow_signer) as broker:
+    async with PushCredentialBroker(INITIAL, slow_signer, set()) as broker:
         reader, writer = await asyncio.open_unix_connection(broker.access.endpoint)
         writer.write(f"{broker.access.client_key.get_secret_value()}\nowner/repo\n".encode())
         await writer.drain()
@@ -85,7 +84,7 @@ async def test_live_git_helper_fails_closed_for_wrong_binding_or_unavailable_sig
     global_config = tmp_path / "gitconfig"
     global_config.write_text('[credential]\nhelper = "!echo password=personal-password"\nusername = personal\n'
                              '[http "https://github.com/owner/repo.git"]\nextraHeader = Authorization: personal\n')
-    async with PushCredentialBroker(INITIAL, renew) as broker:
+    async with PushCredentialBroker(INITIAL, renew, set()) as broker:
         env = inherited_agent_environment(os.environ) | git_credential_environment(broker.access) | {
             "GIT_CONFIG_GLOBAL": str(global_config), "GIT_CONFIG_NOSYSTEM": "1",
         }
@@ -99,7 +98,10 @@ async def test_live_git_helper_fails_closed_for_wrong_binding_or_unavailable_sig
             ["git", "config", "--get-urlmatch", "http.extraHeader", url], env=env, cwd=tmp_path)
         assert not headers.strip()
         assert "password=first-token" in (await fill(url)).stdout
+        for equivalent in ("https://GiTHuB.com/OWNER/Repo.git", "https://github.com:443/Owner/REPO"):
+            assert "password=first-token" in (await fill(equivalent)).stdout
         for result in [await fill(url + "-typo"), await fill(url.replace("https:", "http:")),
+                       await fill(url.replace("github.com", "github.com:444")),
                        await fill(url.replace("github.com", "other.example")),
                        await fill(url, AGENTFLOW_PUSH_KEY="another-task"),
                        await fill("https://github.com/other/repo", AGENTFLOW_PUSH_REPO="other/repo")]:
@@ -114,8 +116,8 @@ async def test_live_git_helper_fails_closed_for_wrong_binding_or_unavailable_sig
 @pytest.mark.parametrize("overrides", [{"repository": "other/repo"}, {"bot_user_id": 456}, {"expires_at": NOW}])
 async def test_renewed_secret_must_match_original_binding_and_be_usable(monkeypatch, overrides):
     monkeypatch.setattr("app.worker.execution.push_credentials.utcnow", lambda: INITIAL.expires_at)
-    wrong = renewed(INITIAL.expires_at).model_copy(update=overrides)
-    async with PushCredentialBroker(INITIAL, AsyncMock(return_value=wrong)) as broker:
+    wrong = replace(renewed(INITIAL.expires_at), **overrides)
+    async with PushCredentialBroker(INITIAL, AsyncMock(return_value=wrong), set()) as broker:
         with pytest.raises(VcsVerificationError, match="renewal unavailable"):
             await broker.current()
 
@@ -138,7 +140,7 @@ async def test_original_process_can_publish_after_25_hours(tmp_path, monkeypatch
         return subprocess.run(args, env=env, cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
 
     renew = AsyncMock(side_effect=lambda: renewed(now))
-    async with PushCredentialBroker(INITIAL, renew) as broker:
+    async with PushCredentialBroker(INITIAL, renew, set()) as broker:
         env.update(git_credential_environment(broker.access))
         if tool == "gh":
             stub = tmp_path / "gh"

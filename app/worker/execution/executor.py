@@ -136,18 +136,19 @@ class WorkerExecutor:
     ) -> PushCredentialBroker:
         if secret is None or secret.push.repository != repository:
             raise VcsVerificationError("capability", "push credential is missing or belongs to another repository")
-        push = secret.push
-        capability = GitHubCapability(push.token, push.repository, push.expires_at, push.bot_login, push.bot_user_id)
         assignment = self.state.assignment
 
-        async def renew() -> PushSecret:
+        def capability(push: PushSecret) -> GitHubCapability:
+            return GitHubCapability(push.token, push.repository, push.expires_at, push.bot_login, push.bot_user_id)
+
+        async def renew() -> GitHubCapability:
             if self.renew is None or assignment is None or self.state.assignment is not assignment:
                 raise VcsVerificationError("capability", "push credential renewal unavailable")
-            refreshed = await self.renew(assignment)
-            self.state.renewed_tokens.add(refreshed.token)
-            return refreshed
+            return capability(await self.renew(assignment))
 
-        broker = await resources.enter_async_context(PushCredentialBroker(capability, renew))
+        broker = await resources.enter_async_context(
+            PushCredentialBroker(capability(secret.push), renew, self.state.push_tokens)
+        )
         require_gh()
         await broker.current()
         return broker

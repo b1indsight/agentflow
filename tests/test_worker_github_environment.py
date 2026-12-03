@@ -12,7 +12,6 @@ from unittest.mock import AsyncMock
 import pytest
 from pydantic import SecretStr
 
-from app.contracts.protocol import PushSecret
 from app.domain.models import CodingExecutionContext, GitHubCapability
 from app.worker.execution.codex import CodexAgent
 from app.worker.execution.credentials import git_credential_environment
@@ -25,17 +24,18 @@ def capability() -> GitHubCapability:
                             datetime.now(UTC) + timedelta(minutes=5), "agentflow[bot]", 7654321)
 
 
-def test_git_uses_assignment_even_with_a_personal_helper(tmp_path):
+async def test_git_uses_assignment_even_with_a_personal_helper(tmp_path):
     # macOS/keychain or a preconfigured gh helper otherwise wins before the appended bot helper.
     config = tmp_path / "global.gitconfig"
-    subprocess.run(["git", "config", "--file", str(config), "credential.helper",
-                    '!f() { printf "username=personal\\npassword=inherited-secret\\n"; }; f'],
-                   check=True)
-    env = os.environ | git_credential_environment(capability().token) | {
-        "GIT_CONFIG_GLOBAL": str(config), "GIT_CONFIG_NOSYSTEM": "1",
-    }
-    result = subprocess.run(["git", "credential", "fill"], input="url=https://github.com/owner/repo.git\n\n",
-                             env=env, cwd=tmp_path, text=True, capture_output=True, check=True)
+    await asyncio.to_thread(subprocess.run, ["git", "config", "--file", str(config), "credential.helper",
+                            '!f() { printf "username=personal\\npassword=inherited-secret\\n"; }; f'], check=True)
+    cap = replace(capability(), expires_at=datetime.now(UTC) + timedelta(hours=1))
+    async with PushCredentialBroker(cap, AsyncMock(), set()) as broker:
+        env = os.environ | git_credential_environment(broker.access) | {
+            "GIT_CONFIG_GLOBAL": str(config), "GIT_CONFIG_NOSYSTEM": "1",
+        }
+        result = await asyncio.to_thread(subprocess.run, ["git", "credential", "fill"],
+            input="url=https://github.com/owner/repo.git\n\n", env=env, cwd=tmp_path, text=True, capture_output=True, check=True)
     assert "username=x-access-token" in result.stdout
     assert "password=current-bot-secret" in result.stdout
     assert "personal" not in result.stdout and "inherited-secret" not in result.stdout
@@ -83,10 +83,8 @@ print('{"type":"thread.started","thread_id":"session"}')
     monkeypatch.setenv("GH_DEBUG", "api")
     agent = CodexAgent(trusted_host=True)
     cap = capability()
-    renewed = PushSecret(token=SecretStr("renewed-bot-secret"), repository=cap.repository,
-                         expires_at=datetime.now(UTC) + timedelta(hours=1),
-                         bot_login=cap.bot_login, bot_user_id=cap.bot_user_id)
-    async with PushCredentialBroker(cap, AsyncMock(return_value=renewed)) as broker:
+    renewed = replace(cap, token=SecretStr("renewed-bot-secret"), expires_at=datetime.now(UTC) + timedelta(hours=1))
+    async with PushCredentialBroker(cap, AsyncMock(return_value=renewed), set()) as broker:
         context = CodingExecutionContext(github=broker.access)
         result = (await agent.resume("session", "task", cwd=tmp_path, context=context) if resume
                   else await agent.start("task", tmp_path, context=context))
@@ -104,7 +102,7 @@ async def test_signer_offline_refuses_to_exec_and_cancel_reaps_before_cleanup(tm
     gh.chmod(0o700)
     monkeypatch.setenv("PATH", f"{binaries}{os.pathsep}{os.environ['PATH']}")
     expired = replace(capability(), expires_at=datetime.now(UTC) - timedelta(seconds=1))
-    async with PushCredentialBroker(expired, AsyncMock(side_effect=OSError("sensitive details"))) as broker:
+    async with PushCredentialBroker(expired, AsyncMock(side_effect=OSError("sensitive details")), set()) as broker:
         env = github_environment(broker.access, tmp_path, os.environ)
         wrapper = Path(env["PATH"].split(os.pathsep)[0]) / "gh"
         result = await asyncio.to_thread(subprocess.run, [str(wrapper)], env=env, text=True,

@@ -18,8 +18,6 @@ from functools import partial
 from pathlib import Path
 from urllib.parse import urlparse
 
-from pydantic import SecretStr
-
 from app.domain.models import PushCredentialAccess, VcsKind
 from app.worker.execution.credentials import git_credential_environment
 
@@ -48,7 +46,7 @@ class VcsExecutionContext:
     git_base_sha: str | None
     jj_base_sha: str | None
     jj_ancestor_sha: str | None
-    push_token: PushCredentialAccess | SecretStr | None = field(default=None, repr=False)
+    push_token: PushCredentialAccess | None = field(default=None, repr=False)
     require_new_commit: bool = True
 
 
@@ -137,7 +135,7 @@ async def filesystem_operation[**P, T](
 
 
 async def ensure_seed(
-    seed: Path, repository: str, base_branch: str, remote: str, push_token: PushCredentialAccess | SecretStr | None,
+    seed: Path, repository: str, base_branch: str, remote: str, push_token: PushCredentialAccess | None,
 ) -> str:
     """Return the current remote baseline, cloning a missing seed atomically.
 
@@ -412,7 +410,7 @@ async def local_commit(repo_path: Path) -> str:
 
 async def prepare_revision_context(
     repo_path: Path, branch: str, previous_head_sha: str,
-    push_token: PushCredentialAccess | SecretStr | None = None, *, explicit_retry: bool = False,
+    push_token: PushCredentialAccess | None = None, *, explicit_retry: bool = False,
 ) -> VcsExecutionContext:
     """Capture the remote baseline; synchronize the checkout only on an ordinary revision.
 
@@ -492,7 +490,7 @@ async def prepare_revision_context(
     return replace(synchronized, push_token=push_token)
 
 
-async def _fetch_revision(context: VcsExecutionContext, push_token: PushCredentialAccess | SecretStr | None) -> str:
+async def _fetch_revision(context: VcsExecutionContext, push_token: PushCredentialAccess | None) -> str:
     """Fetch the fixed URL outside repo-controlled config, then import only the fetched objects."""
     assert context.git_remote_url is not None
     environment = _vcs_environment()
@@ -687,7 +685,7 @@ def _require_unchanged_remote(current: str, captured: str) -> None:
 
 
 async def _remote_sha(
-    remote: str, branch: str, push_token: PushCredentialAccess | SecretStr | None = None,
+    remote: str, branch: str, push_token: PushCredentialAccess | None = None,
 ) -> str:
     # Run outside the agent-controlled repository so local config cannot rewrite the fixed URL.
     with tempfile.TemporaryDirectory(prefix="agentflow-vcs-verify-") as directory:

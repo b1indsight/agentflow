@@ -11,7 +11,6 @@ from typing import Self
 
 from pydantic import SecretStr
 
-from app.contracts.protocol import PushSecret
 from app.domain.models import GitHubCapability, PushCredentialAccess, utcnow
 from app.worker.execution.credentials import push_redactions
 from app.worker.execution.vcs import VcsVerificationError
@@ -27,14 +26,15 @@ def _usable_token(token: SecretStr) -> bool:
 class PushCredentialBroker:
     """Open once per assignment. Child processes inherit only ``access`` and fetch on use."""
 
-    def __init__(self, initial: GitHubCapability, renew: Callable[[], Awaitable[PushSecret]]):
+    def __init__(self, initial: GitHubCapability, renew: Callable[[], Awaitable[GitHubCapability]],
+                 redactions: set[SecretStr]):
         self._capability = initial
         self._renew = renew
         self._pending: asyncio.Task[GitHubCapability] | None = None
         self._server: asyncio.Server | None = None
         self._clients: dict[asyncio.Task[None], asyncio.StreamWriter] = {}
-        self._redactions = [initial.token]
-        self._scope: Token[list[SecretStr] | None]
+        self._redactions = redactions
+        self._scope: Token[set[SecretStr] | None]
         self.access: PushCredentialAccess
 
     async def __aenter__(self) -> Self:
@@ -58,6 +58,7 @@ class PushCredentialBroker:
         except BaseException:
             self._directory.cleanup()
             raise
+        self._redactions.add(cap.token)
         self._scope = push_redactions.set(self._redactions)
         return self
 
@@ -77,7 +78,6 @@ class PushCredentialBroker:
         finally:
             self._directory.cleanup()
             push_redactions.reset(self._scope)
-            self._redactions.clear()
 
     async def current(self) -> GitHubCapability:
         """Return a usable capability, sharing an on-demand issuance across concurrent callers."""
@@ -107,10 +107,8 @@ class PushCredentialBroker:
             or not _usable_token(new.token)
         ):
             raise VcsVerificationError("capability", "task push credential renewal unavailable")
-        self._capability = GitHubCapability(
-            new.token, new.repository, new.expires_at, new.bot_login, new.bot_user_id
-        )
-        self._redactions.append(new.token)
+        self._capability = new
+        self._redactions.add(new.token)
         return self._capability
 
     def _connect(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
