@@ -28,7 +28,7 @@
 
 **控制端 → GitHub。** [恢复循环](../../app/controler/runtime.py#L253-L258)从未应用的持久结果继续。[`ResultApplication._apply`](../../app/controler/workflow/results.py#L220-L232)先在事务内保存计划并核对结果摘要，事务外才调用 `ResultEffects.run`。以评论为例，[`_execute`](../../app/controler/workflow/effects.py#L363-L391)先按稳定标记查找已有评论；尚未派发才经 [`_dispatch`](../../app/controler/workflow/effects.py#L224-L285)复核当前工作并写派发标记，然后发送。若评论已发但回信丢了，找到评论就用其 ID 补回执；已有派发记录却查不到时，保持 `ResultPending`，人的重试也不会再发一遍。见[补回执](../../tests/test_result_recovery.py#L292-L323)和[结果未知时不重发](../../tests/test_result_recovery.py#L401-L418)两种测试。
 
-两端都没有终态时，不能把重传换成重新执行命令。只有证明未启动的任务才可能在租约到期后重排；可能已执行的任务超过恢复期限会受阻，见[恢复判定](../../app/domain/recovery_policy.py#L61-L77)。另一个容易误读的超时是编码器的[空闲计时](../../app/worker/execution/idle.py#L7)：[Codex 等待 I/O 时](../../app/worker/execution/codex.py#L258)限制的是连续无输出时间，不是整项工作的总时长。
+两端都没有终态时，不能把重传换成重新执行命令。只有证明未启动的任务才可能在租约到期后重排；可能已执行的任务超过恢复期限会受阻，见[恢复判定](../../app/domain/recovery_policy.py#L61-L77)。另一个容易误读的超时是编码器的[空闲计时](../../app/worker/execution/idle.py#L7)：[Codex 等待 I/O 时](../../app/worker/codex/__init__.py#L266)限制的是连续无输出时间，不是整项工作的总时长。
 
 **同样是评论没出现，为什么有时可以再发？** 关键在上一次请求的结局。假设修订 Job 已交回结果，控制端计划在 Issue 留一条评论。下表的输入都发生在这一步，编码者不需要重新改代码。
 

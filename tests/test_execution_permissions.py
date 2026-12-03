@@ -2,9 +2,9 @@ from pathlib import PurePosixPath as Path
 
 import pytest
 
-from app.worker.execution.agy import AgyAgent
-from app.worker.execution.amp_agent import AmpCodingAgent
-from app.worker.execution.codex import CodexAgent
+from app.worker.agy import AgyAgent
+from app.worker.amp import AmpCodingAgent
+from app.worker.codex import CodexAgent
 from app.worker.execution.permissions import (
     FULL_ACCESS,
     PathRule,

@@ -13,7 +13,7 @@ from mdit_py_plugins.footnote import footnote_plugin
 
 from app.contracts.conversation import HistoryPage
 from app.contracts.files import FileFailure
-from app.worker.execution.amp_agent import AmpAttachment
+from app.worker.amp import AmpAttachment
 from app.worker.execution.prompts import revision_markdown_parts
 
 MAX_LOCAL_FILES = 16

@@ -50,11 +50,11 @@ from app.domain.inference_models import (
     InferenceTask,
 )
 from app.inference.transport import InferenceProtocolError, WorkerInferenceCallbacks
+from app.worker.agy import AgyAgent
+from app.worker.amp import AmpCodingAgent
+from app.worker.codex import CodexAgent
 from app.worker.coding_agent import CodingAgent
 from app.worker.config import WorkerSettings
-from app.worker.execution.agy import AgyAgent
-from app.worker.execution.amp_agent import AmpCodingAgent
-from app.worker.execution.codex import CodexAgent
 from app.worker.execution.executor import WorkerExecutor
 from app.worker.execution.lifecycle import WorkerExecution, WorkerProtocolError
 from app.worker.execution.permissions import FULL_ACCESS

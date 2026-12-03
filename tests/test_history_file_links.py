@@ -12,9 +12,9 @@ from app.contracts.conversation import HistoryPage, HistoryQuery
 from app.contracts.files import FileFailure
 from app.persistence.activity import ActivityStore
 from app.persistence.console import ConsoleStore
+from app.worker.amp import AmpCodingAgent, AmpProcessResult
+from app.worker.codex import CodexAgent
 from app.worker.config import WorkerSettings
-from app.worker.execution.amp_agent import AmpCodingAgent, AmpProcessResult
-from app.worker.execution.codex import CodexAgent
 from app.worker.execution.prompts import build_revision_retry_prompt
 from app.worker.runtime import WorkerRuntime
 from tests.test_conversation_history import AMP_SESSION, SESSION, message, rollout
