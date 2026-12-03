@@ -25,6 +25,7 @@ from app.contracts.protocol import (
 )
 from app.contracts.result_models import ResolveEffect
 from app.controler.review.resolution import plan_resolution
+from app.controler.workflow.revisions import revision_mismatch
 from app.domain.models import (
     AddressedComment,
     CodingExecutionContext,
@@ -331,7 +332,7 @@ async def test_fetch_snapshot_remains_the_baseline_when_remote_changes_before_ag
     async def advance_after_fetch(*args, **kwargs):
         if "fetch" in args and f"refs/heads/{task.branch}" in args:
             assert kwargs["cwd"] != repo
-            assert "AGENTFLOW_PUSH_TOKEN" not in kwargs["environment"]
+            assert kwargs["environment"]["AGENTFLOW_PUSH_TOKEN"] == "fresh-token"
             assert "AGENTFLOW_WORKER_TOKEN" not in kwargs["environment"]
             assert all("fresh-token" not in arg and "stale-secret" not in arg for arg in args)
             # Resolve credentials offline with the actual fetch flags: a later command-line
@@ -481,6 +482,42 @@ async def test_answer_does_not_synchronize_external_updates(
     assert "Fetched coding baseline" not in agent.calls[0][2]
 
 
+@pytest.mark.parametrize("already_pushed", [False, True])
+async def test_expired_revision_reconciles_before_resuming(revision_workspace, monkeypatch, already_pushed):
+    root, repo, task, secret, pool = revision_workspace
+    state = ExecutionState(root, task.flow_id)
+    binding = pool.lookup(task.repo, task.flow_id)
+    state.assignment = AssignmentArguments(job_id=1, flow_id=1, assignment_token="token", task=task,
+        workspace=binding.slot_id, generation=binding.generation, secret=secret)
+    now = datetime.now(UTC)
+    monkeypatch.setattr("app.worker.execution.executor.utcnow", lambda: now)
+    agent = RevisionAgent(repo)
+    original = None
+
+    async def resume(session_id, prompt, *, cwd, context, **kwargs):
+        nonlocal now, original
+        assert session_id == task.session_id and cwd == repo
+        if original is None:
+            _git("commit", "--allow-empty", "-m", "revision before expiry", cwd=cwd)
+            original = await local_commit(cwd)
+            now += timedelta(hours=25)
+            if already_pushed:
+                _git("push", "origin", task.branch, cwd=cwd)
+            return CodingExecutionResult(session_id, revision_output().model_dump_json(), 0)
+        assert not already_pushed and "Push the existing commit" in prompt
+        assert context.github.token.get_secret_value() == "replacement"
+        _git("push", "origin", task.branch, cwd=cwd)
+        return CodingExecutionResult(session_id, revision_output().model_dump_json(), 0)
+
+    monkeypatch.setattr(agent, "resume", resume)
+    renewed = secret.push.model_copy(update={"expires_at": now + timedelta(hours=26), "token": SecretStr("replacement")})
+    result = await WorkerExecutor(root, agent, state=state, worker_id="w", workspaces=pool,
+                                  renew=AsyncMock(return_value=renewed)).execute(task, secret, tool_caller=RecordingToolCaller())
+    assert result.exit_code == 0 and result.commit_sha == result.remote_sha == original
+    assert len(result.invocations) == (1 if already_pushed else 2)
+    assert revision_mismatch(task, result) is None
+
+
 @pytest.mark.parametrize("behavior,success", [
     ("noop", True), ("push", True), ("unpushed", False), ("dirty", False), ("empty", False),
 ])
@@ -513,7 +550,7 @@ async def test_revision_verifies_real_git_delivery(revision_workspace, monkeypat
         # Count the initial delivery and this revision's new line, even when it was not committed.
         assert result.workspace_diff.model_dump() == {"added": 2, "deleted": 0, "modified": 0}
     assert agent.calls[0][1].github.repository == task.repo
-    assert not Path(agent.calls[0][1].github.endpoint).exists()
+    assert agent.calls[0][1].github.token == secret.push.token
     assert "flow.open_pr" not in agent.calls[0][2]
     if success:
         assert result.clean_worktree and result.commit_sha == result.remote_sha

@@ -3,13 +3,14 @@ import base64
 import signal
 import sys
 import tomllib
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
 from pydantic import SecretStr
 
-from app.domain.models import CodingExecutionContext, PushCredentialAccess, SessionUnavailable
+from app.domain.models import CodingExecutionContext, GitHubCapability, SessionUnavailable
 from app.worker.execution.codex import CodexAgent, _codex_environment, _start_args
 from tests.flow_fixtures import PNG_IMAGE
 
@@ -110,7 +111,8 @@ def test_codex_environment_removes_worker_and_github_credentials() -> None:
 
 def test_run_context_injects_only_scoped_push_and_mcp_capabilities() -> None:
     context = CodingExecutionContext(
-        github=PushCredentialAccess("/task.sock", SecretStr("client-secret"), "owner/repo", "agentflow[bot]", 7654321),
+        github=GitHubCapability(SecretStr("push-secret"), "owner/repo",
+                                datetime.now(UTC) + timedelta(minutes=5), "agentflow[bot]", 7654321),
         mcp_url="http://127.0.0.1:12345/mcp",
         mcp_token=SecretStr("mcp-secret"),
     )
@@ -123,10 +125,9 @@ def test_run_context_injects_only_scoped_push_and_mcp_capabilities() -> None:
         context=context,
     )
 
-    assert "GH_TOKEN" not in environment and "AGENTFLOW_PUSH_TOKEN" not in environment
-    assert environment["AGENTFLOW_PUSH_KEY"] == "client-secret"
+    assert environment["AGENTFLOW_PUSH_TOKEN"] == "push-secret"
     assert environment["GIT_CONFIG_KEY_1"].endswith("helper")
-    assert "client-secret" not in " ".join(args)
+    assert "push-secret" not in " ".join(args)
     assert environment["AGENTFLOW_MCP_TOKEN"] == "mcp-secret"
     assert "mcp-secret" not in " ".join(args)
     assert any('url="http://127.0.0.1:12345/mcp"' in item for item in args)

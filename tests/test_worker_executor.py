@@ -300,7 +300,7 @@ async def test_initial_correction_does_not_cross_execution_authority(
     journal, pool = initial_workspace
     secret = assignment_secret()
     clock = Mock(return_value=datetime.now(UTC))
-    monkeypatch.setattr("app.worker.execution.push_credentials.utcnow", clock)
+    monkeypatch.setattr("app.worker.execution.executor.utcnow", clock)
     if boundary == "lost-during-verification":
         async def lost_assignment(context, backend):
             from app.worker.execution.vcs import VcsVerificationError
@@ -377,11 +377,15 @@ async def test_initial_preparation_failure_does_not_start_agent_or_expose_token(
     assert "push-token" not in result.model_dump_json()
 
 
-async def test_initial_bootstrap_push_mcp_and_final_verification_share_current_capability(
+async def test_initial_resumes_original_commit_with_new_credentials_after_25_hours(
     tmp_path, monkeypatch,
 ):
     from app.worker.execution import vcs
+    from app.worker.execution.credentials import git_credential_environment
     seed, remote = _git_fixture(tmp_path)
+    hook = remote / "hooks/pre-receive"
+    hook.write_text('#!/bin/sh\ntest "$AGENTFLOW_PUSH_TOKEN" = renewed-token || { echo expired >&2; exit 1; }\n')
+    hook.chmod(0o700)
     base_sha = (await asyncio.to_thread(
         subprocess.check_output, ["git", "rev-parse", "HEAD"], cwd=seed, text=True,
     )).strip()
@@ -391,7 +395,7 @@ async def test_initial_bootstrap_push_mcp_and_final_verification_share_current_c
     run = vcs._run
     secret = assignment_secret()
     clock = Mock(return_value=datetime.now(UTC))
-    monkeypatch.setattr("app.worker.execution.push_credentials.utcnow", clock)
+    monkeypatch.setattr("app.worker.execution.executor.utcnow", clock)
     late = secret.push.expires_at + timedelta(hours=24)
     renewed = secret.push.model_copy(update={"token": SecretStr("renewed-token"),
                                               "expires_at": late + timedelta(hours=1)})
@@ -406,7 +410,6 @@ async def test_initial_bootstrap_push_mcp_and_final_verification_share_current_c
 
     async def offline(*args, **kwargs):
         if "clone" in args or "ls-remote" in args:
-            assert "AGENTFLOW_PUSH_TOKEN" not in kwargs["environment"]
             await check_helper(kwargs["environment"], "push-token" if "clone" in args else "renewed-token")
             authenticated.append("clone" if "clone" in args else "verify")
             args = tuple(str(remote) if value == "https://github.com/owner/repo.git" else value
@@ -416,17 +419,27 @@ async def test_initial_bootstrap_push_mcp_and_final_verification_share_current_c
     class Agent(RecordingAgent):
         async def start(self, task, cwd, *, output_schema=None, context=None, model=None,
                         effort=None, max_output_bytes=None):
-            from app.worker.execution.credentials import git_credential_environment
-
-            # The original coding process first needs GitHub after 25 hours of local work.
+            self.started.append((task, cwd))
+            assert context.github.token == secret.push.token
             clock.return_value = late
-            await check_helper(vcs._vcs_environment() | git_credential_environment(context.github), "renewed-token")
             _git("checkout", "-b", "flow/issue-8", cwd=cwd)
             (cwd / "README.md").write_text("implemented\n")
             _git("add", ".", cwd=cwd)
             _git("commit", "-m", "implement", cwd=cwd)
-            _git("push", "origin", "flow/issue-8", cwd=cwd)
-            return await super().start(task, cwd, output_schema=output_schema, context=context)
+            self.original = (await asyncio.to_thread(subprocess.check_output, ["git", "rev-parse", "HEAD"],
+                                                     cwd=cwd, text=True)).strip()
+            first = await asyncio.to_thread(subprocess.run, ["git", "push", "origin", "flow/issue-8"], cwd=cwd,
+                env=vcs._vcs_environment() | git_credential_environment(context.github), capture_output=True, text=True)
+            assert first.returncode and "expired" in first.stderr
+            return CodingExecutionResult("session-1", first.stderr, first.returncode)
+
+        async def resume(self, session_id, prompt, *, cwd, output_schema=None, context=None):
+            assert session_id == "session-1" and cwd == self.started[0][1]
+            assert "Push the existing commit" in prompt and context.github.token == renewed.token
+            self.resumed.append((session_id, prompt))
+            await asyncio.to_thread(subprocess.run, ["git", "push", "origin", "flow/issue-8"], cwd=cwd,
+                env=vcs._vcs_environment() | git_credential_environment(context.github), capture_output=True, check=True)
+            return await self.finish(context)
 
     class Caller:
         async def call_tool(self, name, arguments, *, call_id=None, vcs_outcome):
@@ -447,7 +460,7 @@ async def test_initial_bootstrap_push_mcp_and_final_verification_share_current_c
         journal.assignment.task, secret, tool_caller=Caller(),
     )
     assert isinstance(result, InitialTaskResult)
-    assert len(agent.started) == 1 and not agent.resumed
+    assert len(agent.started) == len(agent.resumed) == 1
     assert agent.started[0][1] == pool.path(pool.lookup("owner/repo", journal.flow_id))
     assert task_content in agent.started[0][0]
     assert result.exit_code == 0 and result.pushed and result.open_pr_call_id
@@ -456,10 +469,10 @@ async def test_initial_bootstrap_push_mcp_and_final_verification_share_current_c
     assert deliveries[0].backend is VcsKind.GIT and deliveries[0].branch == result.branch
     assert (result.commit_sha == result.remote_sha == result.delivery_receipt.head_sha
             == deliveries[0].commit_sha == deliveries[0].remote_sha)
-    assert result.commit_sha != base_sha
+    assert result.commit_sha == agent.original != base_sha
     assert result.delivery_receipt.status == "prepared"
-    assert authenticated == ["clone", "verify", "verify"]
-    # A late tool message can echo either token after the broker has already closed.
+    assert authenticated == ["clone", "verify", "verify", "verify"]
+    # A late tool message can echo either turn's credential.
     terminal = journal.complete(result.model_copy(update={"last_message": "push-token then renewed-token"}))
     assert "[REDACTED] then [REDACTED]" in terminal.model_dump_json()
     assert "renewed-token" not in journal.path.read_text()

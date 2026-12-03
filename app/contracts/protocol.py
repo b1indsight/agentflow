@@ -131,6 +131,7 @@ class RevisionExecutionRecord(ProtocolModel):
     session_id: str | None
     exit_code: int
     failure: str | None = None
+    after_push_expiry: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class ArchiveIdentity(ProtocolModel):
@@ -188,7 +189,7 @@ class RevisionTaskResult(CodingTaskResult):
     previous_session_id: str | None
     session_generation: int = Field(ge=0)
     mode: Literal["resume", "fallback"]
-    invocations: list[RevisionExecutionRecord] = Field(default_factory=list, max_length=2)
+    invocations: list[RevisionExecutionRecord] = Field(default_factory=list, max_length=3)
     output: RevisionCodingOutput | None = None
     failure_stage: str | None = None
     failure_detail: str | None = None

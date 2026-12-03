@@ -398,7 +398,9 @@ class ExecutionState:
         self, invocation: RevisionExecutionRecord
     ) -> list[RevisionExecutionRecord]:
         record = self._required()
-        if record.state != "started" or record.revision_phase != invocation.mode:
+        continued = (invocation.after_push_expiry and record.invocations and invocation.mode == "resume"
+                     and invocation.session_id == record.invocations[-1].session_id)
+        if record.state != "started" or (record.revision_phase != invocation.mode and not continued):
             raise ExecutionStateError("invocation does not match durable revision phase")
         record.invocations.append(invocation)
         self._write(record)

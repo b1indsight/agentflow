@@ -4,6 +4,7 @@ import base64
 import json
 import os
 import sys
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
@@ -13,7 +14,7 @@ from pydantic import SecretStr
 
 from app.contracts.conversation import HistoryQuery
 from app.contracts.protocol import PROTOCOL_VERSION
-from app.domain.models import CodingExecutionContext, PushCredentialAccess, SessionUnavailable
+from app.domain.models import CodingExecutionContext, GitHubCapability, SessionUnavailable
 from app.worker.config import WorkerSettings
 from app.worker.execution.agy import AgyAgent, _result
 from app.worker.execution.cli_process import ProcessResult
@@ -169,8 +170,8 @@ async def test_task_images_and_git_capability_are_scoped_to_the_turn(tmp_path, m
     gh = tmp_path / "gh"
     gh.touch(mode=0o700)
     monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
-    context = CodingExecutionContext(images=(PNG_IMAGE,), github=PushCredentialAccess(
-        "/task.sock", SecretStr("job-token"), "owner/repo", "bot", 123,
+    context = CodingExecutionContext(images=(PNG_IMAGE,), github=GitHubCapability(
+        SecretStr("job-token"), "owner/repo", datetime.now(UTC) + timedelta(hours=1), "bot", 123,
     ))
     owned = []
 
@@ -178,8 +179,7 @@ async def test_task_images_and_git_capability_are_scoped_to_the_turn(tmp_path, m
         image = Path(command[command.index("-p") + 1].splitlines()[-1])
         assert image.read_bytes() == base64.b64decode(PNG_IMAGE.split(",")[1])
         assert str(image.parent) in command and not image.is_relative_to(cwd)
-        assert "GH_TOKEN" not in env and "AGENTFLOW_PUSH_TOKEN" not in env
-        assert env["AGENTFLOW_PUSH_KEY"] == "job-token"
+        assert env["AGENTFLOW_PUSH_TOKEN"] == env["GH_TOKEN"] == "job-token"
         assert env["GH_REPO"] == "owner/repo" and "job-token" not in " ".join(command)
         wrapper = Path(env["PATH"].split(os.pathsep)[0]) / "gh"
         assert wrapper.is_file() and wrapper != gh

@@ -18,7 +18,7 @@ from functools import partial
 from pathlib import Path
 from urllib.parse import urlparse
 
-from app.domain.models import PushCredentialAccess, VcsKind
+from app.domain.models import GitHubCapability, VcsKind
 from app.worker.execution.credentials import git_credential_environment
 
 
@@ -34,6 +34,10 @@ class PendingLocalWork(VcsVerificationError):
     """Local work that the original coding session can reconcile without moving refs."""
 
 
+class UnpublishedCommit(VcsVerificationError):
+    """A successful remote query did not find the expected commit on the branch."""
+
+
 @dataclass(frozen=True)
 class VcsExecutionContext:
     """Facts fixed before CodingAgent mutates a Flow-owned repository."""
@@ -46,7 +50,7 @@ class VcsExecutionContext:
     git_base_sha: str | None
     jj_base_sha: str | None
     jj_ancestor_sha: str | None
-    push_token: PushCredentialAccess | None = field(default=None, repr=False)
+    push_token: GitHubCapability | None = field(default=None, repr=False)
     require_new_commit: bool = True
 
 
@@ -135,7 +139,7 @@ async def filesystem_operation[**P, T](
 
 
 async def ensure_seed(
-    seed: Path, repository: str, base_branch: str, remote: str, push_token: PushCredentialAccess | None,
+    seed: Path, repository: str, base_branch: str, remote: str, push_token: GitHubCapability | None,
 ) -> str:
     """Return the current remote baseline, cloning a missing seed atomically.
 
@@ -410,7 +414,7 @@ async def local_commit(repo_path: Path) -> str:
 
 async def prepare_revision_context(
     repo_path: Path, branch: str, previous_head_sha: str,
-    push_token: PushCredentialAccess | None = None, *, explicit_retry: bool = False,
+    push_token: GitHubCapability | None = None, *, explicit_retry: bool = False,
 ) -> VcsExecutionContext:
     """Capture the remote baseline; synchronize the checkout only on an ordinary revision.
 
@@ -490,7 +494,7 @@ async def prepare_revision_context(
     return replace(synchronized, push_token=push_token)
 
 
-async def _fetch_revision(context: VcsExecutionContext, push_token: PushCredentialAccess | None) -> str:
+async def _fetch_revision(context: VcsExecutionContext, push_token: GitHubCapability | None) -> str:
     """Fetch the fixed URL outside repo-controlled config, then import only the fetched objects."""
     assert context.git_remote_url is not None
     environment = _vcs_environment()
@@ -685,7 +689,7 @@ def _require_unchanged_remote(current: str, captured: str) -> None:
 
 
 async def _remote_sha(
-    remote: str, branch: str, push_token: PushCredentialAccess | None = None,
+    remote: str, branch: str, push_token: GitHubCapability | None = None,
 ) -> str:
     # Run outside the agent-controlled repository so local config cannot rewrite the fixed URL.
     with tempfile.TemporaryDirectory(prefix="agentflow-vcs-verify-") as directory:
@@ -704,6 +708,8 @@ async def _remote_sha(
         if code != 0:
             raise VcsVerificationError("push", f"remote-ref query failed with exit {code}")
     lines = output.splitlines()
+    if not lines:
+        raise UnpublishedCommit("push", f"remote branch {branch!r} is missing")
     if len(lines) != 1:
         raise VcsVerificationError("push", f"remote branch {branch!r} is missing or ambiguous")
     return lines[0].split(maxsplit=1)[0]
@@ -711,7 +717,7 @@ async def _remote_sha(
 
 def _outcome(backend: VcsKind, branch: str, commit: str, remote: str) -> VcsOutcome:
     if commit != remote:
-        raise VcsVerificationError("push", "local commit does not match the remote branch")
+        raise UnpublishedCommit("push", "local commit does not match the remote branch")
     return VcsOutcome(
         backend=backend,
         branch=branch,

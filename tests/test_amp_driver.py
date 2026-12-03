@@ -5,13 +5,14 @@ import base64
 import json
 import subprocess
 import sys
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 from pydantic import SecretStr
 
 from app.contracts.conversation import ConversationFailure, HistoryQuery
-from app.domain.models import CodingExecutionContext, PushCredentialAccess
+from app.domain.models import CodingExecutionContext, GitHubCapability
 from app.worker.execution.amp_agent import AmpCodingAgent, AmpProcessResult, amp_environment
 from app.worker.execution.git_identity import configure_git_identity
 from app.worker.execution.prompts import build_revision_retry_prompt
@@ -157,7 +158,8 @@ async def test_amp_uses_current_capabilities_and_raw_caller_schema(monkeypatch, 
     schema = tmp_path / "schema.json"
     schema.write_text('{"type":"object","required":["caller_owned"]}')
     context = CodingExecutionContext(
-        github=PushCredentialAccess("/task.sock", SecretStr("bot-secret"), "owner/repo", "agentflow[bot]", 7654321),
+        github=GitHubCapability(SecretStr("bot-secret"), "owner/repo",
+                                datetime.now(UTC) + timedelta(minutes=5), "agentflow[bot]", 7654321),
         mcp_url=None if resume else "http://127.0.0.1:12345/mcp",
         mcp_token=None if resume else SecretStr("broker-secret"),
         images=(PNG_IMAGE,),
@@ -167,7 +169,7 @@ async def test_amp_uses_current_capabilities_and_raw_caller_schema(monkeypatch, 
     def github(capability, directory, source):
         directories.append(directory)
         assert capability == context.github
-        return {"GH_CONFIG_DIR": str(directory / "config")}
+        return {"GH_TOKEN": "bot-secret", "GH_CONFIG_DIR": str(directory / "config")}
 
     async def execute(args, *, cwd, env, input_text, **kwargs):
         assert cwd == tmp_path
@@ -178,8 +180,7 @@ async def test_amp_uses_current_capabilities_and_raw_caller_schema(monkeypatch, 
         instructions, _, request = input_text.partition("\n]]>\n</agentflow_context>")
         assert request == ("\n\n# Current request\ntask" if resume else "")
         assert Path(instructions.splitlines()[-1]).read_bytes() == base64.b64decode(PNG_IMAGE.split(",")[1])
-        assert "GH_TOKEN" not in env and "AGENTFLOW_PUSH_TOKEN" not in env
-        assert env["AGENTFLOW_PUSH_KEY"] == "bot-secret"
+        assert env["GH_TOKEN"] == env["AGENTFLOW_PUSH_TOKEN"] == "bot-secret"
         assert env["EXAMPLE_MCP_TOKEN"] == "custom-mcp-token"
         assert env["AMP_SETTINGS_FILE"] == str(tmp_path / "user.jsonc")
         assert env["AMP_DISABLE_AMP_COAUTHOR_TRAILER"] == "1"

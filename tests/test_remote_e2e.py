@@ -21,7 +21,13 @@ from app.contracts.receipts import decode_result_inbox
 from app.controler.api import create_app
 from app.controler.workers.transport import serve_worker
 from app.controler.workflow.service import ControlService
-from app.domain.models import AgentModelSettings, DeliveryState, FlowState, JobState
+from app.domain.models import (
+    AgentModelSettings,
+    CodingExecutionResult,
+    DeliveryState,
+    FlowState,
+    JobState,
+)
 from app.github import GitHubError, GitHubErrorKind, Installation, RemoteRef
 from app.github import pull_requests as pr_api
 from app.github import repositories as repo_api
@@ -179,10 +185,9 @@ async def remote_connection(server, worker):
 
 async def test_running_worker_obtains_replacement_over_current_connection(store, remote_flow, monkeypatch):
     flow, server, _, worker, agent = remote_flow
-    start = agent.start
     issue = Installation.create_push_capability
     clock = datetime.now(UTC)
-    monkeypatch.setattr("app.worker.execution.push_credentials.utcnow", lambda: clock)
+    monkeypatch.setattr("app.worker.execution.executor.utcnow", lambda: clock)
 
     async def mint(installation, repo):
         cap = await issue(installation, repo)
@@ -191,16 +196,26 @@ async def test_running_worker_obtains_replacement_over_current_connection(store,
 
     async def delayed_push(task, cwd, *, context, **kwargs):
         nonlocal clock
+        agent.started.append((task, cwd))
+        branch = store.deliveries.get_delivery(flow.id).branch
+        _git("checkout", "-b", branch, cwd=cwd)
+        _git("commit", "--allow-empty", "-m", "original", cwd=cwd)
         clock += timedelta(hours=25)
+        return CodingExecutionResult("session-1", "push failed", 1)
+
+    async def resumed_push(session, prompt, *, cwd, context, **kwargs):
+        assert session == "session-1" and cwd == agent.started[0][1]
         filled = await asyncio.to_thread(
             subprocess.run, ["git", "credential", "fill"], cwd=cwd, env=git_credential_environment(context.github),
             input="url=https://github.com/owner/repo.git\n\n", capture_output=True, text=True, check=True,
         )
         assert f"password=test-token-{clock.date()}\n" in filled.stdout
-        return await start(task, cwd, context=context, **kwargs)
+        _git("push", "origin", store.deliveries.get_delivery(flow.id).branch, cwd=cwd)
+        return await agent.finish(context)
 
     monkeypatch.setattr(Installation, "create_push_capability", mint)
     monkeypatch.setattr(agent, "start", delayed_push)
+    monkeypatch.setattr(agent, "resume", resumed_push)
     async with remote_connection(server, worker):
         await wait_until(lambda: store.jobs.list_jobs(flow.id)[0].result_applied_at is not None)
         assert required(store.flows.get_flow(flow.id)).state is FlowState.REVIEW

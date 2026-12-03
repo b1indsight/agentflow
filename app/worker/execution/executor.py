@@ -6,7 +6,6 @@ import json
 import subprocess
 import tempfile
 from collections.abc import Awaitable, Callable
-from contextlib import AsyncExitStack
 from dataclasses import replace
 from pathlib import Path
 
@@ -34,8 +33,10 @@ from app.domain.models import (
     RevisionCodingOutput,
     SessionUnavailable,
     VcsKind,
+    utcnow,
 )
 from app.worker.coding_agent import CodingAgent
+from app.worker.execution.credentials import push_redactions
 from app.worker.execution.gh import require_gh
 from app.worker.execution.prompts import (
     build_initial_correction_prompt,
@@ -43,10 +44,10 @@ from app.worker.execution.prompts import (
     build_revision_prompt,
     build_revision_retry_prompt,
 )
-from app.worker.execution.push_credentials import PushCredentialBroker
 from app.worker.execution.skills import clear_skill_links, link_skills
 from app.worker.execution.vcs import (
     PendingLocalWork,
+    UnpublishedCommit,
     VcsExecutionContext,
     VcsVerificationError,
     agent_guidance,
@@ -117,11 +118,14 @@ class WorkerExecutor:
             )
             return ArchiveResult(**task.model_dump(), cleanup=cleanup)
 
-        async with AsyncExitStack() as resources:
+        scope = push_redactions.set(self.state.push_tokens)
+        try:
             if isinstance(task, InitialTask):
-                result: InitialTaskResult | RevisionTaskResult = await self._initial(task, secret, tool_caller, resources)
+                result: InitialTaskResult | RevisionTaskResult = await self._initial(task, secret, tool_caller)
             else:
-                result = await self._revision(task, secret, resources)
+                result = await self._revision(task, secret)
+        finally:
+            push_redactions.reset(scope)
         try:
             record = self.state.load()
             if record is not None and record.workspace is not None:
@@ -132,29 +136,32 @@ class WorkerExecutor:
         return result
 
     async def _credentials(
-        self, secret: AssignmentSecret | None, repository: str, resources: AsyncExitStack,
-    ) -> PushCredentialBroker:
+        self, secret: AssignmentSecret | None, repository: str, assignment: AssignmentArguments | None,
+    ) -> GitHubCapability:
         if secret is None or secret.push.repository != repository:
             raise VcsVerificationError("capability", "push credential is missing or belongs to another repository")
-        assignment = self.state.assignment
-
-        def capability(push: PushSecret) -> GitHubCapability:
-            return GitHubCapability(push.token, push.repository, push.expires_at, push.bot_login, push.bot_user_id)
-
-        async def renew() -> GitHubCapability:
+        push = secret.push
+        if push.expires_at.tzinfo is None:
+            raise VcsVerificationError("capability", "push credential has no expiry timezone")
+        self.state.push_tokens.add(push.token)
+        if push.expires_at <= utcnow():
             if self.renew is None or assignment is None or self.state.assignment is not assignment:
                 raise VcsVerificationError("capability", "push credential renewal unavailable")
-            return capability(await self.renew(assignment))
-
-        broker = await resources.enter_async_context(
-            PushCredentialBroker(capability(secret.push), renew, self.state.push_tokens)
-        )
-        require_gh()
-        await broker.current()
-        return broker
+            push = await self.renew(assignment)
+            if (self.state.assignment is not assignment or push.repository != repository
+                    or push.bot_login != secret.push.bot_login or push.bot_user_id != secret.push.bot_user_id
+                    or push.expires_at.tzinfo is None or push.expires_at <= utcnow()):
+                raise VcsVerificationError("capability", "invalid renewed push credential")
+            self.state.push_tokens.add(push.token)
+        # Git credentials are line-delimited; never let a malformed grant inject another field.
+        if not all("!" <= c <= "~" for c in push.token.get_secret_value()):
+            raise VcsVerificationError("capability", "invalid push credential")
+        capability = GitHubCapability(push.token, repository, push.expires_at, push.bot_login, push.bot_user_id)
+        require_gh(capability, repository)
+        return capability
 
     async def _initial(
-        self, task: InitialTask, secret: AssignmentSecret | None, tool_caller: FlowToolCaller, resources: AsyncExitStack,
+        self, task: InitialTask, secret: AssignmentSecret | None, tool_caller: FlowToolCaller,
     ) -> InitialTaskResult:
         if task.repo_identity != f"{self.worker_id}:{task.repo}":
             return _vcs_failure(None, "", "binding", "repo identity does not match worker")
@@ -164,8 +171,7 @@ class WorkerExecutor:
                 raise VcsVerificationError("binding", "initial assignment target is missing")
             model = assignment.model
             effort = assignment.effort
-            broker = await self._credentials(secret, task.repo, resources)
-            capability = broker.access
+            capability = await self._credentials(secret, task.repo, assignment)
             if task.previous_head_sha:
                 binding = self.workspaces.lookup(task.repo, task.flow_id)
                 if (binding.slot_id, binding.generation) != (assignment.workspace, assignment.generation):
@@ -236,15 +242,18 @@ class WorkerExecutor:
                             session_id, run.last_message, "session", "resume returned a different session",
                         )
                     result = await self._initial_result(run, vcs_context, mcp)
-                    # Verification awaits subprocesses; recheck ownership before another Agent call.
-                    if self.state.assignment != assignment:
-                        return _vcs_failure(
-                            session_id, run.last_message, "binding", "initial assignment changed",
-                        )
-                    if self.workspaces.lookup(task.repo, task.flow_id) != binding:
-                        return _vcs_failure(
-                            session_id, run.last_message, "binding", "workspace allocation changed",
-                        )
+                    recovery = ""
+                    if result.exit_code and session_id and capability.expires_at <= utcnow():
+                        capability = await self._credentials(secret, task.repo, assignment)
+                        context = replace(context, github=capability)
+                        mcp.vcs_context = vcs_context = replace(vcs_context, push_token=capability)
+                        result = await self._initial_result(run, vcs_context, mcp)
+                        if (result.exit_code and corrections < INITIAL_CORRECTION_LIMIT
+                                and mcp.last_result is None and mcp.input_request is None):
+                            recovery, _ = await _push_recovery(vcs_context, run, revision=False)
+                    # Verification awaits subprocesses; check authority before accepting or resuming.
+                    if self.state.assignment is not assignment or self.workspaces.lookup(task.repo, task.flow_id) != binding:
+                        raise VcsVerificationError("binding", "assignment changed during completion checks")
                     if (result.exit_code == 0 or not session_id
                             or corrections == INITIAL_CORRECTION_LIMIT):
                         if result.exit_code != 0 and corrections:
@@ -252,14 +261,12 @@ class WorkerExecutor:
                                 f"\n\nCorrection attempts: {corrections}/{INITIAL_CORRECTION_LIMIT}"
                             )
                         return result
-                    try:
-                        await broker.current()
-                    except VcsVerificationError as error:
-                        return _vcs_failure(session_id, run.last_message, error.stage, str(error))
                     correction = build_initial_correction_prompt(
                         vcs_context, result.failure_stage or "execution",
                         result.failure_detail or "completion checks failed", mcp.last_result,
                     )
+                    if recovery:
+                        correction += "\n" + recovery
                     corrections += 1
                     logger.info("feeding INITIAL failure back to CodingAgent: stage={} correction={}",
                                 result.failure_stage, corrections)
@@ -341,7 +348,7 @@ class WorkerExecutor:
         )
 
     async def _revision(
-        self, task: RevisionTask, secret: AssignmentSecret | None, resources: AsyncExitStack,
+        self, task: RevisionTask, secret: AssignmentSecret | None,
     ) -> RevisionTaskResult:
         """Resume with fresh credentials, falling back once only after proven non-execution."""
         result = RevisionTaskResult(
@@ -357,7 +364,7 @@ class WorkerExecutor:
         try:
             if task.repo_identity != f"{self.worker_id}:{task.repo}":
                 raise VcsVerificationError("binding", "repo identity does not match worker")
-            capability = (await self._credentials(secret, task.repo, resources)).access
+            capability = await self._credentials(secret, task.repo, assignment)
             binding = self.workspaces.lookup(task.repo, task.flow_id)
             self.state.bind_workspace(binding)
             workspace = self.workspaces.path(binding)
@@ -412,6 +419,26 @@ class WorkerExecutor:
             result.invocations = self.state.finish_invocation(invocation)
             result.session_id = run.session_id
             result.last_message = run.last_message
+            if (vcs_context is not None and capability.expires_at <= utcnow() and run.session_id
+                    and (result.mode != "resume" or run.session_id == task.session_id)):
+                capability = await self._credentials(secret, task.repo, assignment)
+                vcs_context = replace(vcs_context, push_token=capability)
+                recovery, published = await _push_recovery(vcs_context, run, revision=True)
+                if not published or run.exit_code != 0:
+                    if self.state.assignment is not assignment or self.workspaces.lookup(task.repo, task.flow_id) != binding:
+                        raise VcsVerificationError("binding", "assignment changed during push recovery")
+                    session = run.session_id
+                    try:
+                        run = await self.code_agent.resume(session, recovery, cwd=workspace, output_schema=schema_path,
+                                                           context=replace(context, github=capability))
+                    except SessionUnavailable:
+                        raise VcsVerificationError("session", "original coding session is unavailable") from None
+                    if run.session_id != session:
+                        raise VcsVerificationError("session", "resume returned a different session")
+                    result.invocations = self.state.finish_invocation(RevisionExecutionRecord(
+                        mode="resume", session_id=session, exit_code=run.exit_code, after_push_expiry=True,
+                    ))
+                    result.last_message = run.last_message
             if run.exit_code != 0:
                 result.exit_code = run.exit_code
                 result.failure_stage = "execution"
@@ -448,6 +475,24 @@ class WorkerExecutor:
             if schema_path is not None:
                 schema_path.unlink(missing_ok=True)
         return result
+
+
+async def _push_recovery(context: VcsExecutionContext, run: CodingExecutionResult, *, revision: bool) -> tuple[str, bool]:
+    """Read the frozen target with the new credential before suggesting any write."""
+    try:
+        schema = RevisionCodingOutput if revision else InitialCodingOutput
+        backend = schema.model_validate_json(run.last_message).vcs_backend_used
+    except ValidationError:
+        backend = VcsKind.JJ if (context.repo_path / ".jj").exists() else VcsKind.GIT
+    try:
+        verify = verify_revision_outcome if revision else verify_vcs_outcome
+        await verify(context, backend)
+    except UnpublishedCommit:
+        instruction = (f"Your push credential was renewed. Push the existing commit on {context.branch} to "
+                       f"{context.remote} without force or a new commit. If rejected, report the blocker. "
+                       "Then complete the original delivery and return its requested output.")
+        return instruction, False
+    return "The remote already has the local commit. Do not push again. Return the requested output.", True
 
 
 def _write_output_schema(model: type[RevisionCodingOutput | InitialCodingOutput]) -> Path:
