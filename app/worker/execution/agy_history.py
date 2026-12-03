@@ -33,7 +33,7 @@ _PUBLIC_STEPS = _TOOL_STEPS | {"USER_INPUT", "PLANNER_RESPONSE"}
 _READS = threading.BoundedSemaphore(2)
 
 
-def _items(row: dict, sid: str, offset: int, secrets: tuple[str, ...]) -> Iterator[HistoryItem]:
+def _items(row: dict, sid: str, offset: int, secrets: tuple[str, ...], *, compact: bool) -> Iterator[HistoryItem]:
     """Project only the public message or tool fields, never the entire native step."""
     kind = row.get("type")
     source = row.get("source")
@@ -71,6 +71,16 @@ def _items(row: dict, sid: str, offset: int, secrets: tuple[str, ...]) -> Iterat
             args = tool.get("args", {})
             args_text = args if isinstance(args, str) else json.dumps(args, ensure_ascii=False)
             yield item(f"call:{i}", "assistant", "tool_call", args_text, name=tool["name"], call=call_id(i + 1))
+            if tool["name"] == "finish" and isinstance(args, dict):
+                summary = args.get("summary")
+                if compact and isinstance(summary, str) and summary.startswith('"'):
+                    # Compact transcripts JSON-encode each argument separately.
+                    try:
+                        summary = json.loads(summary)
+                    except ValueError:
+                        pass  # A clipped argument can still have readable text.
+                if isinstance(summary, str) and summary.strip() and summary != content:
+                    yield item(f"summary:{i}", "assistant", "message", summary)
     elif (source == "TOOL" or (kind in _TOOL_STEPS and source == "MODEL")) and (content or row.get("error")):
         yield item("result", "tool", "tool_result", content or row["error"], call=call_id())
 
@@ -92,7 +102,7 @@ def _anchor(file: BinaryIO, offset: int, part: int) -> str:
     return f"{info.st_dev}:{info.st_ino}:{digest.hexdigest()}:{part}"
 
 
-def _page(file: BinaryIO, query: HistoryQuery) -> HistoryPage:
+def _page(file: BinaryIO, query: HistoryQuery, *, compact: bool) -> HistoryPage:
     """Resume at a JSONL byte offset and, for a split planner step, its item index."""
     offset, identity = query.position
     part = 0
@@ -119,7 +129,7 @@ def _page(file: BinaryIO, query: HistoryQuery) -> HistoryPage:
         if row.get("source") in {"MODEL", "USER_EXPLICIT"} and row.get("type") not in _PUBLIC_STEPS:
             page.status = "unsupported"
         count = 0
-        for count, item in enumerate(_items(row, query.session_id, offset, secrets), start=1):
+        for count, item in enumerate(_items(row, query.session_id, offset, secrets, compact=compact), start=1):
             if count <= part:
                 continue
             item_size = fit_history_item(item)
@@ -179,10 +189,12 @@ def read_agy_history(query: HistoryQuery) -> HistoryPage:
     try:
         try:
             file = open_history_file(root, logs / "transcript_full.jsonl")
+            compact = False
         except FileNotFoundError:
             file = open_history_file(root, logs / "transcript.jsonl")
+            compact = True
         with file:
-            return _page(file, query)
+            return _page(file, query, compact=compact)
     except FileNotFoundError:
         if query.cursor is not None:
             raise ConversationFailure("cursor_invalid") from None

@@ -29,6 +29,20 @@ def page(cursor=None, limit=100):
     return agy_history.read_agy_history(HistoryQuery(session_id=SESSION, cursor=cursor, limit=limit))
 
 
+@pytest.mark.parametrize("compact", [False, True])
+def test_finish_summary_is_also_an_assistant_message(transcript, compact):
+    # agy can finish a turn without emitting a separate assistant reply.
+    summary = '原因：\n保留 "old_view"。'
+    args = {"summary": json.dumps(summary) if compact else summary}
+    row = {"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "finish", "args": args}]}
+    path = transcript if compact else transcript.with_name("transcript_full.jsonl")
+    path.write_text(json.dumps(row) + "\n")
+    first = page(limit=1)
+    assert first.items[0].content.name == "finish" and first.has_more
+    reply, = page(first.next_cursor).items
+    assert (reply.role, reply.kind, reply.content.text) == ("assistant", "message", summary)
+
+
 def test_full_transcript_preferred_over_clipped_preview(transcript):
     row = {"type": "PLANNER_RESPONSE", "content": "complete answer"}
     transcript.write_text(json.dumps(dict(row, content="<truncated 15 bytes>", truncated_fields=["content"])) + "\n")

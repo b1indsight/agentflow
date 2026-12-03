@@ -458,8 +458,9 @@ def test_amp_history_maps_public_blocks_and_invalidates_edited_prefix(monkeypatc
 def test_amp_history_pages_inside_native_messages_and_bounds_bytes(monkeypatch, tmp_path) -> None:
     # One native message may contain more blocks than a page: the cursor must advance.
     reader = AmpCodingAgent(history_root=tmp_path)
+    oversized_text = '字"' * 60000
     message = {"role": "assistant", "protocolMessageID": "M-many", "content": [
-        {"type": "text", "text": '字"' * 60000},
+        {"type": "text", "text": oversized_text},
         *[{"type": "text", "text": "字" * 10000} for _ in range(50)],
     ]}
 
@@ -471,7 +472,7 @@ def test_amp_history_pages_inside_native_messages_and_bounds_bytes(monkeypatch, 
     first = reader.read_history(HistoryQuery(session_id=AMP_SESSION, limit=1))
     assert len(first.items) == 1 and first.has_more
     item = first.items[0]
-    assert item.truncated and message["content"][0]["text"].startswith(item.content.text)
+    assert item.truncated and oversized_text.startswith(item.content.text)
     assert 256 * 1024 - 4 <= len(item.model_dump_json().encode()) + 1 <= 256 * 1024
     rest = reader.read_history(HistoryQuery(session_id=AMP_SESSION, cursor=first.next_cursor))
     assert rest.items[0].id == f"{AMP_SESSION}:M-many:1" and rest.has_more
