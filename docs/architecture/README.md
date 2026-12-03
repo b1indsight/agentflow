@@ -41,6 +41,7 @@ agentflow flow show 42
 | 谁可以触发任务？为什么 worker 能推送却不用保管 App 私钥？ | [GitHub App 与仓库的边界](github-app.md)。 |
 | 多条评审评论如何变成一次修订？ | [评审循环](review-loop.md)：反馈版本、批次、判定和原线程回复。 |
 | 为什么能看到任务卡片，却可能读不到编码对话？ | [会话查询](conversation-api.md)：数据库和原执行机器分别保留什么。 |
+| 哪些实现承担了相同职责，动手简化前要验证什么？ | [架构简化评估](simplified-architecture-table.md)按维护收益列出候选项、调用方和回归场景。 |
 | 子任务、跨机器迁移现在能用吗？ | [路线图](roadmap.md)区分现有行为和未来方向；[派生 Flow](derivable-flows.md)是设计提案。 |
 
 ## 从实现走到真实部署
