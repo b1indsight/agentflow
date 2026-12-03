@@ -17,6 +17,7 @@ from app.contracts.conversation import (
     HistoryQuery,
 )
 from app.contracts.files import FileFailure
+from app.domain.models import AgentModelSettings
 from app.worker.execution.credentials import credential_values, redact_agent_text
 from app.worker.execution.history_file import (
     MAX_LINE,
@@ -146,6 +147,29 @@ class CodexHistory:
             raise FileFailure("file_unreadable")
         return Path(cwd)
 
+    def initial_model_settings(self, session_id: str) -> AgentModelSettings | None:
+        """Read the actual first turn, including for sessions created before model pinning."""
+        path = self._path(session_id)
+        if path is None:
+            return None
+        with open_history_file(self.root, path) as file:
+            self._read_metadata(file, session_id)
+            # The first turn can follow a large tool catalog. Bound the whole prefix
+            # independently of transcript length and ignore incomplete final records.
+            while (remaining := MAX_SCAN - file.tell()) > 0:
+                raw = file.readline(remaining)
+                if not raw.endswith(b"\n"):
+                    break
+                if b'"turn_context"' not in raw:
+                    continue
+                row = json.loads(raw)
+                if isinstance(row, dict) and row.get("type") == "turn_context":
+                    payload = row.get("payload")
+                    if isinstance(payload, dict) and payload.get("model"):
+                        return AgentModelSettings(model=payload["model"], effort=payload.get("effort"))
+                    break
+        return None
+
     @staticmethod
     def _read_metadata(file: BinaryIO, session_id: str) -> tuple[bytes, dict]:
         raw = file.readline(MAX_LINE + 1)
@@ -246,6 +270,8 @@ class CodexHistory:
             return redact_agent_text(value, credential_values(os.environ))
 
         if kind == "message":
+            # Codex records generated AGENTS.md context as user-role messages too.
+            # Preserve the rollout role without inferring who authored the content.
             role = payload.get("role")
             if role not in {"user", "assistant", "system", "developer"}:
                 label = f"role={role}" if isinstance(role, str) and role else "role"
