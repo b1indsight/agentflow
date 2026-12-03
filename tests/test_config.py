@@ -4,8 +4,8 @@ import pytest
 from pydantic import SecretStr, ValidationError
 
 from app.controler.config import ServerSettings
+from app.worker.codex import _codex_environment
 from app.worker.config import WorkerSettings
-from app.worker.execution.codex import _codex_environment
 from app.worker.runtime import validate_worker_environment
 
 

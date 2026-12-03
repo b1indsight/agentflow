@@ -6,10 +6,10 @@ from pathlib import Path
 import pytest
 
 from app.contracts.conversation import ConversationFailure, HistoryQuery
+from app.worker.amp import AmpCodingAgent, AmpProcessResult
+from app.worker.codex import CodexAgent
+from app.worker.codex import history as codex_history
 from app.worker.coding_agent import CodingAgent
-from app.worker.execution import codex
-from app.worker.execution.amp_agent import AmpCodingAgent, AmpProcessResult
-from app.worker.execution.codex import CodexAgent
 from app.worker.execution.prompts import build_revision_retry_prompt
 
 SESSION = "019eac3b-a60c-7a93-a442-3718f660fc8c"
@@ -23,7 +23,7 @@ def test_long_amp_session_backfills_once_and_survives_restart(tmp_path, monkeypa
                       '"messages": [{"role":"assistant","protocolMessageID":"M-1","content": '
                       '[{"type":"thinking","thinking":"x"*2300000},{"type":"text","text":"answer"}]}]}))')
     binary.chmod(0o700)
-    monkeypatch.setattr("app.worker.execution.amp_agent.AMP_BIN", str(binary))
+    monkeypatch.setattr("app.worker.amp.AMP_BIN", str(binary))
     query = HistoryQuery(session_id=AMP_SESSION)
     for _ in range(2):
         page = AmpCodingAgent(history_root=tmp_path / "history").read_history(query)
@@ -361,7 +361,7 @@ def test_history_malformed_limits_and_secret_filter(tmp_path: Path, monkeypatch)
 
 
 def test_history_scan_budget_returns_continuation(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setattr(codex, "MAX_SCAN", 1)
+    monkeypatch.setattr(codex_history, "MAX_SCAN", 1)
     rollout(tmp_path, [{"type": "turn_context", "payload": {}}, message("user", "later")])
     reader = codex_agent(tmp_path, monkeypatch)
     page = reader.read_history(HistoryQuery(session_id=SESSION, cursor=None, limit=100))
@@ -383,15 +383,15 @@ def test_history_refuses_special_files_and_racing_directory_symlink(tmp_path: Pa
     outside.mkdir()
     (outside / "data").write_text("private")
     (root / "link").symlink_to(outside, target_is_directory=True)
-    monkeypatch.setattr(codex.CodexHistory, "_path", lambda *_args: root / "link" / "data")
+    monkeypatch.setattr(codex_history.CodexHistory, "_path", lambda *_args: root / "link" / "data")
     with pytest.raises(ConversationFailure, match="history_unreadable"):
         reader.read_history(HistoryQuery(session_id=SESSION))
 
 
 def test_amp_export_keeps_total_deadline_despite_continuous_progress(monkeypatch, tmp_path):
     # A slow export must not consume an unlimited history request budget.
-    monkeypatch.setattr("app.worker.execution.amp_agent.AMP_BIN", sys.executable)
-    monkeypatch.setattr("app.worker.execution.amp_agent.EXPORT_TIMEOUT", 0.4)
+    monkeypatch.setattr("app.worker.amp.AMP_BIN", sys.executable)
+    monkeypatch.setattr("app.worker.amp.EXPORT_TIMEOUT", 0.4)
     payload = json.dumps({"id": AMP_SESSION, "messages": []})
     script = ("import os,time\nfor _ in range(14):\n os.write(2,b'progress'); time.sleep(.05)\n"
               f"print({payload!r})")

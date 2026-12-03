@@ -16,9 +16,9 @@ from app.contracts.protocol import FileRegister, WorkerMessage, call_header, mes
 from app.controler.api import create_app
 from app.controler.workers.callbacks import ServerCallbacks
 from app.controler.workers.transport import serve_worker
+from app.worker.amp import AmpAttachment, AmpCodingAgent, AmpProcessResult
+from app.worker.codex import CodexAgent
 from app.worker.config import WorkerSettings
-from app.worker.execution.amp_agent import AmpAttachment, AmpCodingAgent, AmpProcessResult
-from app.worker.execution.codex import CodexAgent
 from app.worker.execution.lifecycle import WorkerProtocolError
 from app.worker.runtime import WorkerRuntime
 from app.worker.state.file_links import FileLinks

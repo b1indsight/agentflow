@@ -11,7 +11,7 @@ import pytest
 from pydantic import SecretStr
 
 from app.domain.models import CodingExecutionContext, GitHubCapability, SessionUnavailable
-from app.worker.execution.codex import CodexAgent, _codex_environment, _start_args
+from app.worker.codex import CodexAgent, _codex_environment, _start_args
 from tests.flow_fixtures import PNG_IMAGE
 
 
@@ -63,7 +63,7 @@ async def test_adapter_returns_raw_output_without_interpreting_business_schema(m
         Path(args[args.index("-o") + 1]).write_text(raw)
         return Process()
 
-    monkeypatch.setattr("app.worker.execution.codex.asyncio.create_subprocess_exec", spawn)
+    monkeypatch.setattr("app.worker.codex.asyncio.create_subprocess_exec", spawn)
     run = await CodexAgent(trusted_host=True).start("task", tmp_path, output_schema=schema, model=model, effort=effort,
                                                    context=CodingExecutionContext(images=(PNG_IMAGE,)))
     assert (run.session_id, run.last_message, run.exit_code) == ("session-1", raw, 0)
@@ -151,7 +151,7 @@ async def test_resume_uses_current_directory_and_disables_saved_broker(monkeypat
     process = AsyncMock(returncode=0, pid=999999999)
     process.stdout, process.stderr = pipe(), pipe()
     spawn = AsyncMock(return_value=process)
-    monkeypatch.setattr("app.worker.execution.codex.asyncio.create_subprocess_exec", spawn)
+    monkeypatch.setattr("app.worker.codex.asyncio.create_subprocess_exec", spawn)
 
     result = await CodexAgent(trusted_host=True).resume("session-1", "revise", cwd=tmp_path,
                                                       model=model, effort=effort)
@@ -191,7 +191,7 @@ async def test_cli_session_rejection_is_classified_only_before_any_events(
     async def spawn(*args, **kwargs):
         return Process()
 
-    monkeypatch.setattr("app.worker.execution.codex.asyncio.create_subprocess_exec", spawn)
+    monkeypatch.setattr("app.worker.codex.asyncio.create_subprocess_exec", spawn)
     agent = CodexAgent(trusted_host=True)
     if unavailable:
         with pytest.raises(SessionUnavailable):
@@ -226,8 +226,8 @@ async def test_cancellation_reaps_codex_group_before_removing_config(monkeypatch
         files.append(Path(args[args.index("-o") + 1]))
         return Process()
 
-    monkeypatch.setattr("app.worker.execution.codex.asyncio.create_subprocess_exec", spawn)
-    monkeypatch.setattr("app.worker.execution.codex.os.killpg", lambda pid, sig: stopped.append((pid, sig)))
+    monkeypatch.setattr("app.worker.codex.asyncio.create_subprocess_exec", spawn)
+    monkeypatch.setattr("app.worker.codex.os.killpg", lambda pid, sig: stopped.append((pid, sig)))
     running = asyncio.create_task(CodexAgent(trusted_host=True).resume(
         "session-1", "fix", cwd=tmp_path,
     ))
@@ -249,7 +249,7 @@ async def test_pipe_overflow_keeps_initialized_codex_session(monkeypatch, tmp_pa
                    f"print('{{\"type\":\"thread.started\",\"thread_id\":\"{sid}\"}}', flush=True)\n"
                    f"os.write({fd}, b'x' * (8 * 1024 * 1024 + 1))\n")
     cli.chmod(0o700)
-    monkeypatch.setattr("app.worker.execution.codex.CODEX_BIN", str(cli))
+    monkeypatch.setattr("app.worker.codex.CODEX_BIN", str(cli))
     result = await CodexAgent(trusted_host=True).start("task", tmp_path)
     assert (result.session_id, result.exit_code, result.failure_kind, result.last_message) == (
         sid, 1, "output_limit", "",
@@ -276,7 +276,7 @@ async def test_run_credentials_are_redacted_before_results_leave_driver(monkeypa
         Path(args[args.index("-o") + 1]).write_text(f"echoed {echoed}")
         return Process()
 
-    monkeypatch.setattr("app.worker.execution.codex.asyncio.create_subprocess_exec", spawn)
+    monkeypatch.setattr("app.worker.codex.asyncio.create_subprocess_exec", spawn)
     result = await CodexAgent(trusted_host=True).start(
         "task", tmp_path, context=CodingExecutionContext(
             mcp_url="http://127.0.0.1:12345/mcp", mcp_token=SecretStr("mcp-secret"),

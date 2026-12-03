@@ -8,8 +8,8 @@ import pytest
 
 from app.contracts.conversation import ConversationFailure, HistoryQuery
 from app.contracts.files import FileFailure
-from app.worker.execution import agy_history
-from app.worker.execution.agy import AgyAgent
+from app.worker.agy import AgyAgent
+from app.worker.agy import history as agy_history
 from app.worker.state.file_links import FileLinks
 
 UUID = "055a398f-db14-4c5f-abbb-1bf03f8120a7"

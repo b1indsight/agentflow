@@ -40,8 +40,8 @@ from app.domain.models import CodingExecutionResult, JobKind, JobState, utcnow
 from app.github import Batch
 from app.persistence.records import required
 from app.worker.bub import BubCodingAgent
+from app.worker.codex import CodexAgent
 from app.worker.config import WorkerSettings
-from app.worker.execution.codex import CodexAgent
 from app.worker.execution.lifecycle import WorkerProtocolError
 from app.worker.runtime import WorkerRuntime
 from tests.flow_fixtures import enqueue_job

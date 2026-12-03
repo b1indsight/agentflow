@@ -77,7 +77,7 @@ worker 在绑定的工作区里调用 [`build_revision_prompt`](../../app/worker
 | `Rules` → 输出要求 → 可选的 `Frozen PR context` | `answer` 只查证，不改码、不推送；`revise` 在原分支交付，并要求在编码里程碑报告进展。两者都要求返回 `summary`、`vcs_backend_used`、`addressed`、`deferred`、`needs_clarification`。只有任务带评审快照时才追加其 JSON。 |
 | `Current request` | 本轮要做什么，取 `RevisionTask.instruction`。这段在上下文标记外，始终可见。 |
 
-[执行器](../../app/worker/execution/executor.py#L321-L371)把 prompt、工作目录和 `RevisionCodingOutput` 的 JSON Schema 一起交给编码后端；图片通过执行上下文传入。[Codex](../../app/worker/execution/codex.py#L197-L200)用 `--output-schema` 传文件，[Amp](../../app/worker/execution/amp_agent.py)把 schema 和附件说明放进折叠的上下文。普通修订优先 `resume` 原会话；没有会话 ID，或后端明确报告会话不可用且工作区复核通过时，才用同一 prompt `start` 新会话。
+[执行器](../../app/worker/execution/executor.py#L321-L371)把 prompt、工作目录和 `RevisionCodingOutput` 的 JSON Schema 一起交给编码后端；图片通过执行上下文传入。[Codex](../../app/worker/codex/__init__.py#L204-L208)用 `--output-schema` 传文件，[Amp](../../app/worker/amp/__init__.py)把 schema 和附件说明放进折叠的上下文。普通修订优先 `resume` 原会话；没有会话 ID，或后端明确报告会话不可用且工作区复核通过时，才用同一 prompt `start` 新会话。
 
 **显式编码重试例外。** 有 `retry_status` 时，worker 用[短重试模板](../../app/worker/execution/prompts.py#L144-L151)，把上次状态和保留本地、远端工作的要求放进上下文。有新指令才在末尾显示 `Current request`；不重放原任务、评审快照或编码基线。输出仍受同一 schema 约束。这条路径必须续接原会话，会话缺失或不可用就失败，不另开会话。[重试与会话缺失用例](../../tests/test_revision_delivery.py#L190-L263)
 
