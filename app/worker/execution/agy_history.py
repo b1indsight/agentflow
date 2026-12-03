@@ -1,4 +1,4 @@
-"""Page one agy conversation from its compact native transcript without launching the CLI."""
+"""Page one agy conversation from its native transcript without launching the CLI."""
 
 import hashlib
 import json
@@ -14,8 +14,13 @@ from urllib.parse import unquote, urlsplit
 from app.contracts.conversation import ConversationFailure, HistoryItem, HistoryPage, HistoryQuery
 from app.contracts.files import FileFailure
 from app.worker.execution.credentials import credential_values, redact_agent_text
-from app.worker.execution.history_file import MAX_LINE, MAX_PAGE, MAX_SCAN, open_history_file
-from app.worker.execution.prompts import history_text
+from app.worker.execution.history_file import (
+    MAX_LINE,
+    MAX_PAGE,
+    MAX_SCAN,
+    fit_history_item,
+    open_history_file,
+)
 
 # Other native steps can contain model context, summaries or internal instructions.
 _TOOL_STEPS = {
@@ -37,7 +42,8 @@ def _items(row: dict, sid: str, offset: int, secrets: tuple[str, ...]) -> Iterat
 
     def item(suffix: str, role: str, kind: str, value: str, *, name: str | None = None,
              call: str | None = None) -> HistoryItem:
-        preview, clipped = history_text(redact_agent_text(value, secrets), user_message=role == "user")
+        preview = redact_agent_text(value, secrets)
+        clipped = bool(row.get("truncated_fields"))
         fields = {"text": preview}
         if name is not None:
             safe_name = redact_agent_text(name, secrets)
@@ -46,7 +52,7 @@ def _items(row: dict, sid: str, offset: int, secrets: tuple[str, ...]) -> Iterat
         return HistoryItem.model_validate({
             "id": f"{sid}:{offset}:{suffix}", "timestamp": row.get("created_at"),
             "role": role, "kind": kind, "call_id": call, "content": fields,
-            "truncated": clipped or bool(row.get("truncated_fields")),
+            "truncated": clipped,
         })
 
     def call_id(index: int = 0) -> str | None:
@@ -116,7 +122,7 @@ def _page(file: BinaryIO, query: HistoryQuery) -> HistoryPage:
         for count, item in enumerate(_items(row, query.session_id, offset, secrets), start=1):
             if count <= part:
                 continue
-            item_size = len(item.model_dump_json().encode())
+            item_size = fit_history_item(item)
             if len(page.items) == query.limit or size + item_size > MAX_PAGE:
                 page.has_more = True
                 page.next_cursor = query.cursor_at(offset, _anchor(file, offset, count - 1))
@@ -167,11 +173,15 @@ def read_agy_history(query: HistoryQuery) -> HistoryPage:
     if not query.session_id.startswith("agy-"):
         return HistoryPage(session_id=query.session_id, status="unsupported")
     root = _data_directory()
-    path = root / "brain" / query.session_id[4:] / ".system_generated" / "logs" / "transcript.jsonl"
+    logs = root / "brain" / query.session_id[4:] / ".system_generated" / "logs"
     if not _READS.acquire(blocking=False):
         raise ConversationFailure("query_busy")
     try:
-        with open_history_file(root, path) as file:
+        try:
+            file = open_history_file(root, logs / "transcript_full.jsonl")
+        except FileNotFoundError:
+            file = open_history_file(root, logs / "transcript.jsonl")
+        with file:
             return _page(file, query)
     except FileNotFoundError:
         if query.cursor is not None:

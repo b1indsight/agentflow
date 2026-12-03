@@ -29,6 +29,14 @@ def page(cursor=None, limit=100):
     return agy_history.read_agy_history(HistoryQuery(session_id=SESSION, cursor=cursor, limit=limit))
 
 
+def test_full_transcript_preferred_over_clipped_preview(transcript):
+    row = {"type": "PLANNER_RESPONSE", "content": "complete answer"}
+    transcript.write_text(json.dumps(dict(row, content="<truncated 15 bytes>", truncated_fields=["content"])) + "\n")
+    transcript.with_name("transcript_full.jsonl").write_text(json.dumps(row) + "\n")
+    item, = page().items
+    assert item.content.text == "complete answer" and not item.truncated
+
+
 def test_page_through_public_messages_and_parallel_calls(transcript, monkeypatch):
     # One planner step can produce several display items spanning page boundaries.
     monkeypatch.setenv("GEMINI_API_KEY", "private-token")

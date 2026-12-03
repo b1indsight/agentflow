@@ -38,7 +38,13 @@ from app.worker.execution.credentials import (
     inherited_agent_environment,
 )
 from app.worker.execution.gh import github_environment
-from app.worker.execution.history_file import MAX_LINE, MAX_PAGE, MAX_SCAN, open_history_file
+from app.worker.execution.history_file import (
+    MAX_LINE,
+    MAX_PAGE,
+    MAX_SCAN,
+    fit_history_item,
+    open_history_file,
+)
 from app.worker.execution.idle import wait_for_inactivity
 from app.worker.execution.input_images import write_images
 from app.worker.execution.permissions import (
@@ -47,7 +53,6 @@ from app.worker.execution.permissions import (
     require_supported_permissions,
 )
 from app.worker.execution.process_groups import process_groups, signal_groups
-from app.worker.execution.prompts import history_text
 from app.worker.model_catalog import read_model_catalog
 from app.worker.state.file_links import FileLinks
 
@@ -505,7 +510,7 @@ class CodexHistory:
             scanned += len(raw)
             item, unsupported = self._item(json.loads(raw), query.session_id, offset)
             if item is not None:
-                item_size = len(item.model_dump_json().encode())
+                item_size = fit_history_item(item)
                 if len(page.items) >= query.limit or size + item_size > MAX_PAGE:
                     # Keep offset before this record: it belongs to the next page.
                     page.has_more = True
@@ -538,10 +543,8 @@ class CodexHistory:
         ):
             return None, False
         data = {"id": f"{session_id}:{offset}", "timestamp": row.get("timestamp")}
-        truncated = False
 
         def text(value: str) -> str:
-            nonlocal truncated
             if not isinstance(value, str):
                 raise TypeError("non-text history field")
             # Known runtime credentials and common token forms must not leak via tool text.
@@ -550,9 +553,7 @@ class CodexHistory:
             value = re.sub(r"\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|sk-[A-Za-z0-9_-]{16,})",
                            "[REDACTED]", value)
             value = re.sub(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/-]+", r"\1[REDACTED]", value)
-            preview, clipped = history_text(value, user_message=kind == "message" and payload.get("role") == "user")
-            truncated |= clipped
-            return preview
+            return value
 
         if kind == "message":
             role = payload.get("role")
@@ -699,4 +700,4 @@ class CodexHistory:
                 content=ConversationContent(text=text(placeholder)),
             )
             unsupported = True
-        return HistoryItem.model_validate({**data, "truncated": truncated}), unsupported
+        return HistoryItem.model_validate(data), unsupported

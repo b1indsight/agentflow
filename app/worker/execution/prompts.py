@@ -147,18 +147,15 @@ def add_backend_instructions(prompt: str, extra: str) -> str:
     return prompt + extra
 
 
-def history_text(value: str, *, user_message: bool = False) -> tuple[str, bool]:
+def history_text(value: str, limit: int, *, user_message: bool) -> str:
     """Bound native history fields, reserving room for a revision's current request."""
-    limit = 8192
-    if len(value) <= limit:
-        return value, False
     if user_message and value.startswith(_CONTEXT_START):
         context, end, request = value.partition(_CONTEXT_END)
         if end:
             keep = max(len(_CONTEXT_START), limit - len(end) - len(request) - 1)
             if keep < len(context):
                 value = context[:keep] + "…" + end + request
-    return value[:limit], True
+    return value[:limit]
 
 
 def build_revision_retry_prompt(status: str, instruction: str) -> str:
