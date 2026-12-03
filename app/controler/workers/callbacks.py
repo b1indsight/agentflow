@@ -11,7 +11,8 @@ from loguru import logger
 from pydantic import ValidationError
 
 from app.communication.dispatch import Dispatcher
-from app.communication.session import Ready, Session, SessionOverflow
+from app.communication.reactions import Ready
+from app.communication.session import Session, SessionOverflow
 from app.contracts.protocol import (
     MAX_PAYLOAD_ITEMS,
     AcceptResultRequest,
@@ -75,7 +76,6 @@ from app.contracts.result_models import ResultPending
 from app.contracts.validation import HeartbeatHeaders, RejectedMessage
 from app.controler.workers.errors import ProtocolViolation
 from app.controler.workers.flow import ServerFlowCallbacks
-from app.controler.workers.operations import JobOperations
 from app.controler.workflow.coordinator import JobCoordinator
 from app.controler.workflow.preparation import PreparationStale, PreparationState
 from app.controler.workflow.results import ResultApplication
@@ -126,6 +126,7 @@ class ServerCallbacks:
         self.coordinator, self.results = coordinator, results
         self.notify_jobs, self.metrics = notify_jobs, metrics
         self.heartbeat_interval, self.heartbeat_timeout = heartbeat_interval, heartbeat_timeout
+        self.session.drain_timeout = heartbeat_timeout
         self.poll_interval = poll_interval
         self.worker: WorkerRecord | None = None
         self.current: dict[int, tuple[Job, str, ExecutionTask | None]] = {}
@@ -147,14 +148,11 @@ class ServerCallbacks:
         self._sent: dict[str, AcceptResultResponse | StopAccepted | RecoveryRejected] = {}
         self._unmatched_error_logged = False
         self._recovery_required = False
-        self._refresh_receive = False
-        self.operations = JobOperations(session.wake)
         self.flow = ServerFlowCallbacks(
             worker_id=worker_id,
             session=session,
             jobs=self.jobs,
             tools=tools,
-            operations=self.operations,
             validate_active=self._validate_active,
             is_stopping=lambda job_id: job_id in self.stopping,
         )
@@ -172,7 +170,6 @@ class ServerCallbacks:
         routes.register("worker.renew_push_credential", RenewPushCredential, self.on_renew_push_credential)
         routes.before_wait(self._deliver_renewals)
         self.flow.bind(routes)
-        routes.before_wait(self.operations.reap)
         routes.register("server.accept_result", AcceptResultRequest, self.on_accept_result)
         routes.register("server.accept_stop", AcceptStop, self.on_accept_stop)
         routes.configure(
@@ -410,7 +407,6 @@ class ServerCallbacks:
         self.session.wake()
 
     async def aclose(self) -> None:
-        await self.operations.aclose()
         tasks: list[asyncio.Task] = [task for _, _, task in self.preparing.values()]
         tasks.extend(task for _, _, task in self._renewals.values())
         for task in tasks:
@@ -429,11 +425,11 @@ class ServerCallbacks:
                 self.inference_current, self.inference_cancelling = None, False
             elif not self.inference_cancelling and self.inference.inference_needs_cancel(current.id):
                 assert current.assignment_token is not None
+                self.inference_cancelling = True
                 await self.session.send(CancelJob(
                     **message_header(self.epoch), control="cancel_job", payload=[],
                     job_id=current.id, assignment_token=current.assignment_token,
                 ))
-                self.inference_cancelling = True
         if self.inference_current is None and self.register.inference is not None:
             token = uuid4().hex
             job = self.assignments.assign_job(self.worker_id, token, self.epoch, slot="infer")
@@ -490,10 +486,10 @@ class ServerCallbacks:
             self._validate_active(message.job_id, message.assignment_token)
         return False
 
-    async def on_message(self, message: WorkerMessageUnion) -> None:
+    async def on_message(self, message: WorkerMessageUnion) -> Callable[[], None] | None:
         # Independent queries, capacity results and validation errors do not prove coding progress.
         liveness = not self._inference_heartbeat(message) or (not self.current and not self.stopping)
-        self._refresh_receive = liveness and message.connection_epoch == self.epoch and (
+        refresh = liveness and message.connection_epoch == self.epoch and (
             message.control is not None
             or any(item.execution() is not None and not isinstance(item, RenewPushCredential)
                    for item in message.payload)
@@ -503,19 +499,16 @@ class ServerCallbacks:
             and message.connection_epoch != self.epoch
             and all(isinstance(item, ValidationErrorResult) for item in message.payload)
         ):
-            return
+            return None
         if self._validate_control(message):
-            self._refresh_receive = False  # Old work cannot keep another assignment alive.
-            return  # Gateway still validates and dispatches every payload item.
+            return None  # Gateway still validates and dispatches every payload item.
         if isinstance(message, Inventory):
             await self._inventory(message)
-            return
-        if isinstance(message, Heartbeat) and self._inference_heartbeat(message):
+        elif isinstance(message, Heartbeat) and self._inference_heartbeat(message):
             self.assignments.heartbeat_assignment(
                 message.job_id, self.worker_id, message.assignment_token, self.epoch,
             )
-            return
-        if (
+        elif (
             isinstance(message, Heartbeat)
             and message.job_id not in self.stopping
             and not self.assignments.heartbeat_assignment(
@@ -531,6 +524,10 @@ class ServerCallbacks:
                 JobState.FAILED,
             }:
                 raise ProtocolViolation("heartbeat belongs to an inactive assignment")
+        return self._refresh_deadline if refresh else None
+
+    def _refresh_deadline(self) -> None:
+        self.receive_deadline = asyncio.get_running_loop().time() + self.heartbeat_timeout
 
     async def before_item(self, item: ToolCall | ToolResult, message: WorkerMessageUnion) -> None:
         if isinstance(item, ValidationErrorResult):
@@ -549,8 +546,6 @@ class ServerCallbacks:
     def on_message_done(self) -> None:
         if self._recovery_required:
             raise ProtocolViolation("critical protocol payload rejected; recovery required")
-        if self._refresh_receive:
-            self.receive_deadline = asyncio.get_running_loop().time() + self.heartbeat_timeout
 
     async def on_renew_push_credential(self, item: RenewPushCredential, message: WorkerMessageUnion) -> None:
         """Admit bounded signing work without holding up this worker's heartbeats and stops."""
@@ -628,18 +623,13 @@ class ServerCallbacks:
             )
         ):
             raise ProtocolViolation("result belongs to another assignment")
-        await self.operations.submit(job.id, partial(self._record_and_apply, terminal))
-
-    async def _record_and_apply(self, terminal: TerminalPayload) -> None:
-        # Recovery can pick up a durable result immediately. Publish it only after this
-        # job's preceding tool call has committed its delivery intent.
         receipt = self.assignments.record_assignment_result(
-            terminal.job_id, self.worker_id, terminal.assignment_token, self.epoch, terminal
+            job.id, self.worker_id, item.assignment_token, self.epoch, terminal
         )
         if receipt in {"conflict", "rejected"}:
             raise ProtocolViolation("result conflicts with persisted assignment facts")
         if receipt != "applied":
-            await self.results.apply(terminal.job_id)
+            await self.results.apply(job.id)
 
     async def on_inference_result(
         self, item: InferenceResult, message: WorkerMessageUnion | None = None
@@ -657,7 +647,8 @@ class ServerCallbacks:
             return
         await self.results.apply(item.job_id)
         self.routes.forget_reply(item.reply_to)
-        self.inference_current, self.inference_cancelling = None, False
+        if self.inference_current is current:
+            self.inference_current, self.inference_cancelling = None, False
         self.notify_jobs()
 
     async def _inference_rejected(self, request: InferenceRequest, reason: str) -> None:
@@ -669,14 +660,6 @@ class ServerCallbacks:
         ))
 
     async def on_accept_result(self, item: AcceptResultRequest, message: WorkerMessageUnion) -> None:
-        job_id, token = item.arguments.job_id, item.arguments.assignment_token
-        if self._matches_current(job_id, token):
-            await self.operations.submit(job_id, partial(self._finish_acceptance, item))
-        else:
-            # An old, committed receipt can be replayed without a current assignment.
-            await self.operations.after(job_id, partial(self._finish_acceptance, item))
-
-    async def _finish_acceptance(self, item: AcceptResultRequest) -> None:
         job = self._validate_result_call(item)
         if job.id in self.stopping:
             self._validate_active(job.id, item.arguments.assignment_token)
@@ -694,9 +677,6 @@ class ServerCallbacks:
             self.notify_jobs()
 
     async def on_stopped(self, item: StopResult, message: WorkerMessageUnion) -> None:
-        await self.operations.after(item.result.job_id, partial(self._confirm_stopped, item))
-
-    async def _confirm_stopped(self, item: StopResult) -> None:
         receipt = item.result
         stop = self.stopping.get(receipt.job_id)
         if stop is None:
@@ -728,9 +708,6 @@ class ServerCallbacks:
         self.stopped[receipt.job_id] = item
 
     async def on_accept_stop(self, item: AcceptStop, message: WorkerMessageUnion) -> None:
-        await self.operations.after(item.arguments.job_id, partial(self._accept_stop, item))
-
-    async def _accept_stop(self, item: AcceptStop) -> None:
         args = item.arguments
         stop, stopped = self.stopping.get(args.job_id), self.stopped.get(args.job_id)
         if stop is None or stopped is None:
@@ -853,14 +830,6 @@ class ServerCallbacks:
         return respond
 
     async def on_failed(self, error: Exception) -> int:
-        if isinstance(error, (WebSocketDisconnect, ConnectionError)) and not self.session.closed:
-            # The peer may have sent its terminal and acceptance immediately before EOF.
-            try:
-                async with asyncio.timeout(self.heartbeat_timeout):
-                    await self.operations.drain()
-            except (ResultPending, ProtocolViolation, SessionOverflow, ValidationError,
-                    WebSocketDisconnect, ConnectionError, TimeoutError) as operation_error:
-                error = operation_error
         if isinstance(error, ResultPending):
             self.disconnect_reason = str(error)
             return 1013

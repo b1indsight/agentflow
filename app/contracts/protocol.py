@@ -786,6 +786,17 @@ type ServerPayload = Annotated[
 ]
 
 
+def reaction_job(item: ToolCall | ToolResult) -> int | None:
+    """Identify job-local ordering, including server commands that carry no worker liveness."""
+    if identity := item.execution():
+        return identity[0]
+    if isinstance(item, (Assignment, StopExecution, RecoveryRejected)):
+        return item.arguments.job_id
+    if isinstance(item, (InferenceRequest, InferenceResult)):
+        return item.job_id
+    return None
+
+
 class Message[Payload: ToolCall | ToolResult](ProtocolModel):
     """Common message fields. Every field is required, including explicit nulls and [].
 

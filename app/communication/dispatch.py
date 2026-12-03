@@ -4,10 +4,19 @@ from __future__ import annotations
 
 import re
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from functools import partial
 from typing import Protocol, get_args
 
-from app.communication.session import Ready
-from app.contracts.protocol import Message, ToolCall, ToolResult, ValidationErrorResult
+from app.communication.reactions import Reaction, Ready
+from app.contracts.protocol import (
+    CancelJob,
+    Message,
+    ToolCall,
+    ToolResult,
+    ValidationErrorResult,
+    reaction_job,
+)
 from app.contracts.validation import RejectedMessage
 
 
@@ -15,31 +24,32 @@ class SessionCallbacks[Incoming: Message](Protocol):
     def bind(self, routes: Dispatcher[Incoming]) -> None: ...
 
 
+@dataclass(frozen=True)
+class ReplyReceiver[Incoming: Message]:
+    method: str
+    model: type[ToolResult]
+    deliver: Callable[[ToolResult, Incoming], Awaitable[None]]
+    on_rejected: Callable[[str], Awaitable[None]] | None
+    on_closed: Callable[[], None] | None
+    job_id: int | None
+
+
 class Dispatcher[Incoming: Message]:
     """Route requests by method and return replies to their original call owner.
 
     Business calls register a reply receiver before sending. Correlation precedes the
     optional on_reply hook, then delivery; caller lifetimes and authority stay with the
-    owner, including temporary queries dispatched through the same FIFO.
+    owner. Every envelope uses the same dispatch and correlation path.
     """
 
     def __init__(self) -> None:
         self._callbacks: dict[str, Callable[[ToolCall, Incoming], Awaitable[None]]] = {}
-        self._replies: dict[
-            str,
-            tuple[
-                str,
-                type[ToolResult],
-                Callable[[ToolResult, Incoming], Awaitable[None]],
-                Callable[[str], Awaitable[None]] | None,
-                Callable[[], None] | None,
-            ],
-        ] = {}
+        self._replies: dict[str, ReplyReceiver[Incoming]] = {}
         self._before_wait: list[Callable[[], Awaitable[None]]] = []
         self._configured = False
         self._frozen = False
         self.opened: Callable[[], Awaitable[None]]
-        self.message: Callable[[Incoming], Awaitable[None]]
+        self.message: Callable[[Incoming], Awaitable[Callable[[], None] | None]]
         self.unmatched_reply: Callable[[ToolResult, Incoming], Awaitable[None]]
         self.validation_error: Callable[[ValidationErrorResult, Incoming], Awaitable[None]]
         self.published: Callable[[], None] | None = None
@@ -106,7 +116,9 @@ class Dispatcher[Incoming: Message]:
                 await on_reply(item, message)
             await deliver(item, message)
 
-        self._replies[call.message_id] = call.method, model, invoke, on_rejected, on_closed
+        self._replies[call.message_id] = ReplyReceiver(
+            call.method, model, invoke, on_rejected, on_closed, reaction_job(call)
+        )
 
     async def reject_reply(self, reply: ToolResult, reason: str) -> bool:
         """Notify the original caller after the owner validates the whole message.
@@ -117,9 +129,9 @@ class Dispatcher[Incoming: Message]:
         if not self._frozen:
             raise RuntimeError("message routes are not frozen")
         entry = self._replies.get(reply.reply_to)
-        if entry is None or entry[0] != reply.method or entry[3] is None:
+        if entry is None or entry.method != reply.method or entry.on_rejected is None:
             return False
-        await entry[3](reason)
+        await entry.on_rejected(reason)
         return True
 
     def forget_reply(self, message_id: str) -> None:
@@ -128,12 +140,12 @@ class Dispatcher[Incoming: Message]:
     def clear_replies(self) -> None:
         """Withdraw receivers, notifying only callers that opted into connection closure."""
         replies, self._replies = self._replies, {}
-        for _, _, _, _, on_closed in replies.values():
-            if on_closed is not None:
-                on_closed()
+        for receiver in replies.values():
+            if receiver.on_closed is not None:
+                receiver.on_closed()
 
     def before_wait(self, callback: Callable[[], Awaitable[None]]) -> None:
-        """Mount an observer reconciler; it runs serially between complete events."""
+        """Mount an observer reconciler on the lifecycle driver."""
         if self._frozen:
             raise RuntimeError("message routes are frozen")
         self._before_wait.append(callback)
@@ -157,7 +169,7 @@ class Dispatcher[Incoming: Message]:
         self,
         *,
         opened: Callable[[], Awaitable[None]],
-        message: Callable[[Incoming], Awaitable[None]],
+        message: Callable[[Incoming], Awaitable[Callable[[], None] | None]],
         unmatched_reply: Callable[[ToolResult, Incoming], Awaitable[None]],
         validation_error: Callable[[ValidationErrorResult, Incoming], Awaitable[None]],
         published: Callable[[], None] | None = None,
@@ -171,7 +183,8 @@ class Dispatcher[Incoming: Message]:
     ) -> None:
         """Bind connection hooks before freeze; message authorizes control before item dispatch.
 
-        Gateway invokes message_done only after all items in that message finish successfully.
+        After all items succeed, run message_done, then the envelope-specific completion
+        callback returned by message (if any).
         """
         if self._configured or self._frozen:
             raise RuntimeError("session callbacks already configured")
@@ -189,20 +202,62 @@ class Dispatcher[Incoming: Message]:
             raise RuntimeError("session lifecycle is not configured")
         self._frozen = True
 
-    async def dispatch(self, item: ToolCall | ToolResult, message: Incoming) -> None:
+    def route(self, message: Incoming) -> Reaction:
+        """Resolve the entire envelope now. Its hooks and handlers run on the reaction task."""
+        items = [(item, self._select(item, message)) for item in message.payload]
+        keys: set[int | str] = set()
+        fence = message.control in {"register", "registered", "error"}
+        if isinstance(message, CancelJob):
+            keys.add(message.job_id)
+        if message.control == "inventory":
+            keys.add("inventory")
+        for item, _ in items:
+            if isinstance(item, ValidationErrorResult):
+                fence = True  # Validation can fence all later deliveries on this connection.
+            key = reaction_job(item)
+            if isinstance(item, ToolResult):
+                keys.add(item.reply_to)
+                if key is None and (receiver := self._replies.get(item.reply_to)) is not None:
+                    key = receiver.job_id
+            else:
+                keys.add(item.message_id)
+            if key is not None:
+                keys.add(key)
+
+        async def react() -> None:
+            finish = await self.message(message)
+            for item, handle in items:
+                if self.before_item is not None:
+                    await self.before_item(item, message)
+                await handle()
+            if self.message_done is not None:
+                self.message_done()
+            if finish is not None:
+                finish()
+
+        return Reaction(None if fence else frozenset(keys), react)
+
+    def _select(self, item: ToolCall | ToolResult, message: Incoming) -> Ready:
+        """Select a handler without executing user code."""
         if not self._frozen:
             raise RuntimeError("message routes are not frozen")
         if isinstance(item, ValidationErrorResult):
-            await self.validation_error(item, message)
-            return
+            return partial(self.validation_error, item, message)
         if isinstance(item, ToolResult):
-            entry = self._replies.get(item.reply_to)
-            if entry is None or item.method != entry[0] or not isinstance(item, entry[1]):
-                await self.unmatched_reply(item, message)
-            else:
-                await entry[2](item, message)
-            return
+            return partial(self._deliver_reply, self._replies.get(item.reply_to), item, message)
         callback = self._callbacks.get(item.method, self.unrouted)
         if callback is None:
-            raise ValueError("unregistered message route")
-        await callback(item, message)
+            async def missing() -> None:
+                raise ValueError("unregistered message route")
+            return missing
+        return partial(callback, item, message)
+
+    async def _deliver_reply(
+        self, entry: ReplyReceiver[Incoming] | None, item: ToolResult, message: Incoming
+    ) -> None:
+        # A timeout, retry or close can retire the selected receiver before execution.
+        if (entry is None or self._replies.get(item.reply_to) is not entry
+                or item.method != entry.method or not isinstance(item, entry.model)):
+            await self.unmatched_reply(item, message)
+        else:
+            await entry.deliver(item, message)

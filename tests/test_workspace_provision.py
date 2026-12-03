@@ -68,8 +68,7 @@ async def deliver(callbacks, routes, call, error=None, *, repository=None, epoch
         error=error,
     )
     message = parse_worker_message(worker_message(reply, epoch=epoch).model_dump_json())
-    await callbacks.on_message(message)
-    await routes.dispatch(message.payload[0], message)
+    await routes.route(message).run()
 
 
 async def test_bounded_demands_skip_blocked_repositories_and_reset_on_reconnect(store, controller):
@@ -154,7 +153,7 @@ async def test_provision_send_failure_and_validation_rejection_retire_waiters(st
             code="validation_error", message="message payload failed validation"
         ),
     )
-    await routes.dispatch(rejected, worker_message(rejected, epoch="epoch"))
+    await routes.route(worker_message(rejected, epoch="epoch")).run()
     await callbacks.poll()
     assert len(requests(callbacks)) == 2
     late = ProvisionResult(

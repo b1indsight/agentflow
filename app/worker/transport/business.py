@@ -1,4 +1,4 @@
-"""Flow tools and history on one serial connection; execution owns the original Futures."""
+"""Flow tools and history on one connection; execution owns the original Futures."""
 
 from __future__ import annotations
 
@@ -123,7 +123,7 @@ class WorkerBusinessCallbacks:
         if not self.ready():
             return
         active_jobs = set()
-        for execution in self.runtime.executions.values():
+        for execution in list(self.runtime.executions.values()):
             assignment = execution.state.assignment
             record = execution.state.load()
             if record is None:

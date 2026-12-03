@@ -10,7 +10,8 @@ from typing import TYPE_CHECKING
 from loguru import logger
 
 from app.communication.dispatch import Dispatcher
-from app.communication.session import Ready, Session
+from app.communication.reactions import Ready
+from app.communication.session import Session
 from app.contracts.protocol import (
     MAX_PAYLOAD_ITEMS,
     AcceptResultArguments,
@@ -315,7 +316,7 @@ class WorkerStateCallbacks:
                 await self.session.send(WorkerMessage(
                     **message_header(self.session.epoch), control=None, payload=[stopped, expected],
                 ))
-        for execution in self.runtime.executions.values():
+        for execution in list(self.runtime.executions.values()):
             terminal = execution.result_for_registration()
             if (terminal is not None and terminal.job_id in self._authorized
                     and terminal.job_id not in self.expected_result

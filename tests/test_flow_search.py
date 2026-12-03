@@ -62,8 +62,7 @@ def search_route(store, runtime, job_id, *, epoch="epoch", token="token"):
         item = FlowSearchCall(**call_header(), method="server.search_flows",
                               arguments=ExecutionIdentity(job_id=job_id, assignment_token=assignment_token),
                               query=FlowSearchQuery(q=q))
-        await routes.dispatch(item, worker_message(item, epoch=epoch))
-        await callbacks.operations.drain()
+        await routes.route(worker_message(item, epoch=epoch)).run()
         reply, = send.await_args.args[0].payload
         assert isinstance(reply, FlowSearchResult) and reply.reply_to == item.message_id
         return reply

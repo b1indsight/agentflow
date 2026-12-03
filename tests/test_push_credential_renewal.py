@@ -43,11 +43,11 @@ async def renew(runtime, job):
     session = callbacks.session
     session.start()
     try:
-        await callbacks.on_message(message)
-        await routes.dispatch(call, message)
-        deadline = callbacks.receive_deadline
+        # A renewal alone cannot extend liveness. Stop delivery has its own deadline.
+        finish = await callbacks.on_message(message)
+        await callbacks.on_renew_push_credential(call, message)
         callbacks.on_message_done()
-        assert callbacks.receive_deadline == deadline
+        assert finish is None
         if session._transport.sent.empty():
             assert await asyncio.wait_for(session.next_event(), 2) is None
             await routes.prepare()

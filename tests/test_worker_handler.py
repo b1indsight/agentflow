@@ -777,16 +777,7 @@ async def test_split_result_acceptance_orders_same_flow_successor_after_ack(stor
                       arguments=ExecutionIdentity(job_id=job.id, assignment_token="token"))
     await callbacks.on_started(started, worker_message(started, epoch="epoch"))
     terminal, accept = terminal_items(Failed(job_id=job.id, assignment_token="token", error="failed"))
-    # Publishing the terminal inbox would let recovery apply it before the tool's
-    # delivery intent is committed, even when live application waits for the tool.
-    tool_done = asyncio.Event()
-    assert callbacks.operations.try_tool(job.id, tool_done.wait)
-    try:
-        await asyncio.wait_for(callbacks.on_result(terminal, worker_message(terminal, epoch="epoch")), 1)
-        assert required(store.jobs.get_job(job.id)).result_payload is None
-    finally:
-        tool_done.set()
-    await callbacks.operations.drain()
+    await callbacks.on_result(terminal, worker_message(terminal, epoch="epoch"))
     assert required(store.jobs.get_job(job.id)).result_applied_at is not None
     assert ControlService(database=store.database).retry(queued_initial[0])
     report_settled(store, job.id, epoch="epoch")
@@ -801,7 +792,6 @@ async def test_split_result_acceptance_orders_same_flow_successor_after_ack(stor
         assert following.id in callbacks.preparing and following.id not in callbacks.current
         assert required(store.jobs.get_job(following.id)).dispatch_authorized_at is None
         await callbacks.on_accept_result(accept, worker_message(accept, epoch="epoch"))
-        await callbacks.operations.drain()
         await callbacks.poll()
         sent = [item for call in callbacks.session.send.call_args_list for item in call.args[0].payload]
         assert [type(item) for item in sent] == [Assignment, AcceptResultResponse, Assignment]

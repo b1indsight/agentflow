@@ -1,9 +1,8 @@
 """Single-reader, bidirectional communication for one peer and connection epoch.
 
-Send registration before ``start()`` when the protocol requires it. One business
-driver calls ``next_event()``; all payloads retain their place in its bounded FIFO.
-Always join ``close()`` before replacing a session. Closing owns only communication,
-never the execution, durable receipts, or business acknowledgements carried by it.
+The reader hands each envelope to the mounted dispatcher in arrival order. The
+session owns its in-flight reactions and joins them on close. The lifecycle
+driver consumes local observer completions independently of message execution.
 """
 
 from __future__ import annotations
@@ -14,10 +13,10 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from typing import Protocol
 
+from app.communication.reactions import Reaction, Reactions, Ready
 from app.contracts.protocol import Message
 from app.contracts.validation import PayloadRejected, RejectedMessage
 
-type Ready = Callable[[], Awaitable[None]]
 _MAX_WATCHES = 4
 _MAX_MESSAGES = 32
 _MAX_ITEMS = 32
@@ -59,6 +58,9 @@ class Session[Incoming: Message, Outgoing: Message]:
         self._reader: asyncio.Task[None] | None = None
         self._inbox: deque[tuple[Incoming | Ready, int, int]] = deque()
         self._reject: Callable[[RejectedMessage], Ready] | None = None
+        self._route: Callable[[Incoming], Reaction] | None = None
+        self._reactions = Reactions(self._reaction_done)
+        self.drain_timeout = 30.0
         self._ready = asyncio.Event()
         self._space_available = asyncio.Event()
         self._receiving = False
@@ -69,7 +71,7 @@ class Session[Incoming: Message, Outgoing: Message]:
         self._last_was_message = False
         self._handling = False
         self._periodic: asyncio.Task[None] | None = None
-        self._fault: Exception | None = None
+        self._fault: BaseException | None = None
         self._driver: asyncio.Task[object] | None = None
         self._scope: asyncio.Timeout | None = None
         self._read_error: Exception | None = None
@@ -116,7 +118,7 @@ class Session[Incoming: Message, Outgoing: Message]:
 
     @asynccontextmanager
     async def driving(self) -> AsyncIterator[None]:
-        """Fence a single driver; its deadline also covers awaited business callbacks."""
+        """Fence a single lifecycle driver and its connection deadline."""
         if self._driver is not None or self._handling:
             raise RuntimeError("nested or concurrent session driver")
         self._driver = asyncio.current_task()
@@ -130,7 +132,7 @@ class Session[Incoming: Message, Outgoing: Message]:
 
     @contextmanager
     def handling(self) -> Iterator[None]:
-        """Prevent a callback from waiting on a response queued behind itself."""
+        """Keep lifecycle callbacks from recursively consuming the driver's events."""
         if self._handling:
             raise RuntimeError("nested session handling")
         self._handling = True
@@ -140,13 +142,40 @@ class Session[Incoming: Message, Outgoing: Message]:
             self._handling = False
 
     def set_deadline(self, at: float | None) -> None:
-        if self._scope is None or asyncio.current_task() is not self._driver:
-            raise RuntimeError("only the session driver can set its deadline")
+        task = asyncio.current_task()
+        if self._scope is None or (task is not self._driver and task not in self._reactions.pending):
+            raise RuntimeError("only the driver or a session reaction can set its deadline")
         self._scope.reschedule(at)
 
     def wake(self) -> None:
         self._woken = True
         self._ready.set()
+
+    def route_with(self, route: Callable[[Incoming], Reaction]) -> None:
+        """Start dispatch after opening the connection, including inputs buffered during setup."""
+        if self._route is not None:
+            raise RuntimeError("message dispatcher already configured")
+        self._route = route
+        while self._inbox:
+            self._accept(*self._inbox.popleft())
+
+    def _accept(self, message: Incoming | Ready, size: int, count: int) -> None:
+        if self._route is None:
+            self._inbox.append((message, size, count))
+            self._ready.set()
+        else:
+            reaction = Reaction(None, message) if callable(message) else self._route(message)
+            self._reactions.submit(reaction, size)
+
+    def _reaction_done(self, task: asyncio.Task[None]) -> None:
+        if not task.cancelled():
+            error = task.exception()
+            if self._fault is None:
+                self._fault = error
+        elif not self._closed and self._fault is None:
+            self._fault = asyncio.CancelledError()
+        self._space_available.set()
+        self.wake()
 
     def reject_with(self, callback: Callable[[RejectedMessage], Ready] | None) -> None:
         """Install owner validation; every rejection retains its network FIFO position."""
@@ -161,8 +190,8 @@ class Session[Incoming: Message, Outgoing: Message]:
         self._on_close = callback
 
     def check_request(self) -> None:
-        """Admit an external waiter without letting the serial driver wait on itself."""
-        if asyncio.current_task() is self._driver:
+        """A mounted dispatcher can deliver replies even while the lifecycle driver waits."""
+        if self._route is None and asyncio.current_task() is self._driver:
             raise RuntimeError("session driver cannot wait for a queued reply")
         if (
             self._closed
@@ -243,7 +272,7 @@ class Session[Incoming: Message, Outgoing: Message]:
         Reader failure drains only buffered network inputs. Execution observers stay with
         their owner for the next connection; they cannot delay reporting the failed reader.
         """
-        if self._handling:
+        if self._handling or asyncio.current_task() in self._reactions.pending:
             raise RuntimeError("nested session consumption")
         if self._reader is None:
             raise RuntimeError("session reader not started")
@@ -254,11 +283,19 @@ class Session[Incoming: Message, Outgoing: Message]:
         self._receiving = True
         try:
             while True:
-                if self._closed:
-                    raise self._write_error or SessionClosed("session closed")
                 if self._fault is not None:
                     raise self._fault
+                if self._closed:
+                    raise self._write_error or SessionClosed("session closed")
                 if self._read_error is not None and not self._inbox:
+                    # Half-close can immediately follow a terminal and its acceptance.
+                    # Finish routed messages, but never wait indefinitely for missing input.
+                    async with asyncio.timeout(self.drain_timeout):
+                        while self._reactions.pending and not self._closed and self._fault is None:
+                            self._ready.clear()
+                            await self._ready.wait()
+                    if self._fault is not None:
+                        raise self._fault
                     raise self._read_error
                 if self._read_error is None:
                     if until is not None and asyncio.get_running_loop().time() >= until:
@@ -306,6 +343,8 @@ class Session[Incoming: Message, Outgoing: Message]:
                 caller = asyncio.current_task()
                 cancelled = caller is not None and caller.cancelling()
                 already_closed = self._closed
+                if write.cancelled() and not cancelled and not already_closed:
+                    self._fault = asyncio.CancelledError()
                 # Cancellation can race the shield's completion callback after a
                 # successful transport return; that write no longer has an unknown outcome.
                 if not write.done() or write.cancelled() or write.exception() is not None:
@@ -357,8 +396,7 @@ class Session[Incoming: Message, Outgoing: Message]:
                 self.register_control(message)
                 if message.control is None and not message.payload:
                     continue
-                self._inbox.append((message, size, len(message.payload)))
-                self._ready.set()
+                self._accept(message, size, len(message.payload))
         except Exception as exc:  # noqa: BLE001 — next_event re-raises after the FIFO drains.
             self._read_error = exc
         finally:
@@ -373,8 +411,8 @@ class Session[Incoming: Message, Outgoing: Message]:
         if size > _MAX_BYTES or count > _MAX_ITEMS:
             raise SessionOverflow("execution message buffer exceeded")
         while (
-            size + sum(buffered_size for _, buffered_size, _ in self._inbox) > _MAX_BYTES
-            or len(self._inbox) >= _MAX_MESSAGES
+            size + self._reactions.bytes + sum(buffered_size for _, buffered_size, _ in self._inbox) > _MAX_BYTES
+            or len(self._inbox) + len(self._reactions.pending) >= _MAX_MESSAGES
             or sum(items for _, _, items in self._inbox) + count > _MAX_ITEMS
         ):
             self._space_available.clear()
@@ -390,8 +428,7 @@ class Session[Incoming: Message, Outgoing: Message]:
             await prepare(message)()
 
         # Network rejection belongs at its arrival position, including EOF drain.
-        self._inbox.append((reject, size, count))
-        self._ready.set()
+        self._accept(reject, size, count)
 
     async def _send_acks(self) -> None:
         try:
@@ -413,6 +450,7 @@ class Session[Incoming: Message, Outgoing: Message]:
             self._ready.set()
             tasks: list[asyncio.Task[None] | asyncio.Task[bool] | asyncio.Task[Ready]] = [
                 *self._watches.values(),
+                *self._reactions.pending,
             ]
             self._watches.clear()
             self._done.clear()
