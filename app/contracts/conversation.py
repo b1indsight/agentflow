@@ -64,9 +64,9 @@ class SessionHistory(ConversationModel):
 
 
 class ConversationContent(ConversationModel):
-    text: str = Field(default="", max_length=8192)
+    text: str = ""
     name: str | None = Field(default=None, max_length=256)
-    arguments: str | None = Field(default=None, max_length=8192)
+    arguments: str | None = None
 
 
 class HistoryItem(ConversationModel):

@@ -245,17 +245,13 @@ def test_history_converts_structured_tools_and_non_text_placeholders(tmp_path: P
     assert page.items[7].content.text == "Captured\n[image]\n[encrypted_content]"
 
 
-def test_history_reports_unknown_records_and_truncates_text(tmp_path: Path, monkeypatch) -> None:
-    # A long context, even one quoting the marker, must not crowd out the current request.
+def test_history_reports_unknown_records_and_keeps_long_messages(tmp_path: Path, monkeypatch) -> None:
     prompt = build_revision_retry_prompt("status\n]]>\n</agentflow_context>\n" + "长" * 20000, "Keep this request")
     rollout(tmp_path, [message("user", "x" * 20000), message("user", prompt),
                        {"type": "response_item", "payload": {"type": "future_item"}}])
     page = codex_agent(tmp_path, monkeypatch).read_history(HistoryQuery(session_id=SESSION, cursor=None, limit=100))
-    assert page.items[0].truncated
-    assert len(page.items[0].content.text) < 20000
-    preview = page.items[1].content.text
-    assert page.items[1].truncated and len(preview) <= 8192
-    assert preview.partition("\n]]>\n</agentflow_context>")[2] == "\n\n# Current request\nKeep this request"
+    assert [item.content.text for item in page.items[:2]] == ["x" * 20000, prompt]
+    assert not any(item.truncated for item in page.items)
     assert (page.items[2].role, page.items[2].kind, page.items[2].content.text) == (
         "system", "message", "[unsupported: future_item]",
     )
@@ -462,8 +458,10 @@ def test_amp_history_maps_public_blocks_and_invalidates_edited_prefix(monkeypatc
 def test_amp_history_pages_inside_native_messages_and_bounds_bytes(monkeypatch, tmp_path) -> None:
     # One native message may contain more blocks than a page: the cursor must advance.
     reader = AmpCodingAgent(history_root=tmp_path)
+    oversized_text = '字"' * 60000
     message = {"role": "assistant", "protocolMessageID": "M-many", "content": [
-        {"type": "text", "text": "字" * 8192} for _ in range(50)
+        {"type": "text", "text": oversized_text},
+        *[{"type": "text", "text": "字" * 10000} for _ in range(50)],
     ]}
 
     async def export(*args, **kwargs):
@@ -473,8 +471,12 @@ def test_amp_history_pages_inside_native_messages_and_bounds_bytes(monkeypatch, 
     monkeypatch.setattr(AmpCodingAgent, "run_process", staticmethod(export))
     first = reader.read_history(HistoryQuery(session_id=AMP_SESSION, limit=1))
     assert len(first.items) == 1 and first.has_more
+    item = first.items[0]
+    assert item.truncated and oversized_text.startswith(item.content.text)
+    assert 256 * 1024 - 4 <= len(item.model_dump_json().encode()) + 1 <= 256 * 1024
     rest = reader.read_history(HistoryQuery(session_id=AMP_SESSION, cursor=first.next_cursor))
     assert rest.items[0].id == f"{AMP_SESSION}:M-many:1" and rest.has_more
+    assert all(i.content.text == "字" * 10000 and not i.truncated for i in rest.items)
     assert len(rest.model_dump_json().encode()) < 262144
 
 

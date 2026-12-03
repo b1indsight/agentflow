@@ -73,6 +73,8 @@ def _display_body(alias: str) -> str:
 
 _CURRENT_DISPLAY_BODY = _display_body("current")
 _PREVIOUS_DISPLAY_BODY = _display_body("p")
+# A worker slot's message time orders the timeline, not successive observations of that slot.
+_LATEST_ORDER = "ORDER BY key,deleted DESC,CASE WHEN source!='worker' THEN updated_at END DESC,version DESC"
 
 
 # Metadata-only observations do not make a comment look edited. The predecessor
@@ -80,10 +82,10 @@ _PREVIOUS_DISPLAY_BODY = _display_body("p")
 _PREVIOUS = (
     "CASE WHEN NOT current.deleted THEN (SELECT p.version FROM console_activity p"
     " WHERE p.flow_id=current.flow_id AND p.key=current.key AND p.version<current.version"
-    " AND p.updated_at<=current.updated_at AND NOT p.deleted"
+    " AND (current.source='worker' OR p.updated_at<=current.updated_at) AND NOT p.deleted"
     f" AND (p.title,{_PREVIOUS_DISPLAY_BODY}) IS DISTINCT FROM "
     f"(current.title,{_CURRENT_DISPLAY_BODY})"
-    " ORDER BY p.updated_at DESC,p.version DESC LIMIT 1) END AS previous_version"
+    " ORDER BY CASE WHEN p.source!='worker' THEN p.updated_at END DESC,p.version DESC LIMIT 1) END AS previous_version"
 )
 _SELECT = (
     "key,version,attempt_id,source,kind,occurred_at,updated_at,observed_at,author,title,"
@@ -241,11 +243,11 @@ class ActivityStore(Repository):
                 content["parent_key"] = previous["parent_key"]
             encoded = json.dumps(content, sort_keys=True, separators=(",", ":")).encode()
             digest = hashlib.sha256(encoded).hexdigest()
-            # Thread resolution and optional check enrichment have no remote revision clock.
+            # Worker slots, thread resolution and check enrichment have no remote revision clock.
             # Keep A→B→A transitions; repeated reads of the current A are still idempotent.
             duplicate = (
                 (previous and previous["digest"] == digest)
-                if item.kind in ("thread", "check")
+                if item.source == "worker" or item.kind in ("thread", "check")
                 else connection.execute(
                     "SELECT 1 FROM console_activity WHERE flow_id=%s AND key=%s AND digest=%s",
                     (flow_id, item.key, digest),
@@ -334,7 +336,7 @@ class ActivityStore(Repository):
         prefix = (
             "WITH latest AS (SELECT DISTINCT ON (key) * FROM console_activity"
             " WHERE flow_id=%s AND version<=%s AND source!='flow'"
-            " ORDER BY key,deleted DESC,updated_at DESC,version DESC) "
+            f" {_LATEST_ORDER}) "
         )
         with self._db.connection() as connection:
             count = connection.execute(
@@ -392,12 +394,12 @@ class ActivityStore(Repository):
                 "metadata,author,kind,url,parent_key"
                 " FROM console_activity"
                 " WHERE flow_id=%s AND version<=%s AND source!='flow'"
-                " ORDER BY key,deleted DESC,updated_at DESC,version DESC),"
+                f" {_LATEST_ORDER}),"
                 " new AS (SELECT DISTINCT ON(key) key,version,occurred_at,deleted,title,body,source,"
                 "metadata,author,kind,url,parent_key"
                 " FROM console_activity"
                 " WHERE flow_id=%s AND version<=%s AND source!='flow'"
-                " ORDER BY key,deleted DESC,updated_at DESC,version DESC)"
+                f" {_LATEST_ORDER})"
                 " SELECT CASE WHEN n.deleted THEN 'deleted' WHEN o.key IS NOT NULL THEN 'edited'"
                 " WHEN n.occurred_at<(SELECT max(occurred_at) FROM old) THEN 'backfilled' ELSE 'new' END AS kind,"
                 " count(*) AS n FROM new n LEFT JOIN old o USING(key)"

@@ -220,7 +220,7 @@ async def test_expanding_short_links_never_overflows_item_or_page(worker, tmp_pa
     rollout(tmp_path / "codex", [message("assistant", text), message("user", "[ok](/x)")])
     monkeypatch.setattr(worker, "register_file", AsyncMock(return_value=LINK))
     page = await worker.read_history(HistoryQuery(session_id=SESSION))
-    assert page.items[0].content.text == text
+    assert page.items[0].content.text == text.replace("(/x)", f"({LINK}#name=x)")
     assert page.items[1].content.text == f"[ok]({LINK}#name=x)"
     assert not page.items[0].truncated
 

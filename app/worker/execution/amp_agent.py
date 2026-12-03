@@ -47,7 +47,7 @@ from app.worker.execution.permissions import (
     PermissionProfile,
     require_supported_permissions,
 )
-from app.worker.execution.prompts import add_backend_instructions, history_text
+from app.worker.execution.prompts import add_backend_instructions
 from app.worker.model_catalog import read_model_catalog
 from app.worker.state.file_links import FileLinks
 
@@ -462,30 +462,28 @@ class AmpHistory:
                 continue
             item_id = f"{session_id}:{message_id}:{block_index}"
             if kind == "text" and isinstance(block.get("text"), str):
-                text, truncated = history_text(redact_agent_text(block["text"], secrets),
-                                               user_message=role == "user" and not automated)
+                text = redact_agent_text(block["text"], secrets)
                 items.append(HistoryItem(id=item_id, timestamp=timestamp,
                                          role="system" if automated else role, kind="message",
-                                         content=ConversationContent(text=text), truncated=truncated))
+                                         content=ConversationContent(text=text)))
             elif kind == "tool_use" and isinstance(block.get("name"), str):
-                arguments, truncated = history_text(redact_amp_json(block.get("input", {}), secrets))
+                arguments = redact_amp_json(block.get("input", {}), secrets)
                 call_id = block.get("id")
                 if not isinstance(call_id, str):
                     unsupported = True
                     continue
                 items.append(HistoryItem(id=item_id, timestamp=timestamp, role="assistant", kind="tool_call",
                                          call_id=call_id, content=ConversationContent(
-                                             name=block["name"], arguments=arguments), truncated=truncated))
+                                             name=block["name"], arguments=arguments)))
             elif kind == "tool_result" and isinstance(block.get("toolUseID"), str):
                 run = block.get("run")
                 if not isinstance(run, dict):
                     unsupported = True
                     continue
                 result = run.get("result", {})
-                text, truncated = history_text(redact_amp_json(result, secrets))
+                text = redact_amp_json(result, secrets)
                 items.append(HistoryItem(id=item_id, timestamp=timestamp, role="tool", kind="tool_result",
-                                         call_id=block["toolUseID"], content=ConversationContent(text=text),
-                                         truncated=truncated))
+                                         call_id=block["toolUseID"], content=ConversationContent(text=text)))
             else:
                 unsupported = True
         return items, unsupported

@@ -5,11 +5,43 @@ import stat
 from pathlib import Path
 from typing import BinaryIO
 
-from app.contracts.conversation import ConversationFailure
+from app.contracts.conversation import ConversationFailure, HistoryItem
+from app.worker.execution.prompts import history_text
 
 MAX_LINE = 256 * 1024
 MAX_SCAN = 8 * 1024 * 1024
 MAX_PAGE = 256 * 1024
+
+
+def fit_history_item(item: HistoryItem, budget: int = MAX_PAGE) -> int:
+    """Fit one item on an empty page, counting UTF-8, JSON escaping and metadata."""
+    def size() -> int:
+        return len(item.model_dump_json().encode())
+
+    original_size = size()
+    if original_size <= budget:
+        return original_size
+    item.truncated = True
+    arguments = item.content.arguments is not None
+    value = (item.content.arguments or "") if arguments else item.content.text
+
+    def shorten(limit: int) -> None:
+        preview = history_text(value, limit, user_message=item.role == "user")
+        if arguments:
+            item.content.arguments = preview
+        else:
+            item.content.text = preview
+
+    low, high = 0, min(len(value), budget)
+    while low < high:
+        mid = (low + high + 1) // 2
+        shorten(mid)
+        if size() <= budget:
+            low = mid
+        else:
+            high = mid - 1
+    shorten(low)
+    return size()
 
 
 def open_history_file(root: Path, path: Path) -> BinaryIO:
