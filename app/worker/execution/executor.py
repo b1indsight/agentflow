@@ -40,7 +40,7 @@ from app.worker.execution.prompts import (
     build_revision_prompt,
     build_revision_retry_prompt,
 )
-from app.worker.execution.skills import clear_skill_links, link_skills
+from app.worker.execution.skills import clear_skill_links, link_skills, skill_link_dirs
 from app.worker.execution.vcs import (
     PendingLocalWork,
     VcsExecutionContext,
@@ -173,12 +173,13 @@ class WorkerExecutor:
             await self.workspaces.configure_git_identity(
                 binding, capability.bot_login, capability.bot_user_id,
             )
+            receipt = self.workspaces.skill_receipt(binding)
             if not task.previous_head_sha:
-                receipt = self.workspaces.skill_receipt(binding)
                 clear_skill_links(workspace, receipt)
                 async with self.workspaces.skills.acquire() as checkout:
                     if checkout is not None:
                         await link_skills(checkout, workspace, task.task_content, agent, model, effort, receipt)
+            skill_dirs = skill_link_dirs(workspace, receipt)
         except VcsVerificationError as error:
             return _vcs_failure(task.resume_session_id, "", error.stage, str(error))
         except OSError:
@@ -195,6 +196,7 @@ class WorkerExecutor:
             async with WorkerMCP(tool_caller, vcs_context) as mcp:
                 context = CodingExecutionContext(
                     github=capability, mcp_url=mcp.url, mcp_token=mcp.token, images=tuple(task.images),
+                    skill_dirs=skill_dirs,
                 )
                 if task.resume_session_id:
                     try:
@@ -339,7 +341,10 @@ class WorkerExecutor:
             binding = self.workspaces.lookup(task.repo, task.flow_id)
             self.state.bind_workspace(binding)
             workspace = self.workspaces.path(binding)
-            context = CodingExecutionContext(github=capability, images=tuple(task.images))
+            skill_dirs = skill_link_dirs(workspace, self.workspaces.skill_receipt(binding))
+            context = CodingExecutionContext(
+                github=capability, images=tuple(task.images), skill_dirs=skill_dirs,
+            )
             if task.retry_status is not None and not task.session_id:
                 raise VcsVerificationError("session", "original coding session is missing")
             answer_sha = await local_commit(workspace) if task.purpose == "answer" else None

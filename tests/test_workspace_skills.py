@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from app.domain.models import CodingExecutionResult
-from app.worker.execution.skills import clear_skill_links, link_skills
+from app.worker.execution.skills import clear_skill_links, link_skills, skill_link_dirs
 from app.worker.execution.vcs import VcsVerificationError, _required_stdout
 from tests.test_vcs import _git_fixture
 
@@ -32,12 +32,30 @@ async def test_flow_links_only_always_on_and_selected_skills(tmp_path: Path):
     agent = AsyncMock()
     agent.start.side_effect = choose
     receipt = tmp_path / "receipt"
+    assert skill_link_dirs(workspace, receipt) == ()
     await link_skills(checkout, workspace, "Change the schema", agent, None, None, receipt)
     assert (links / "database").resolve() == checkout / "database"
     assert not (links / "ui").exists()
+    assert skill_link_dirs(workspace, receipt) == (
+        (checkout / "style").resolve(),
+        (checkout / "database").resolve(),
+    )
     assert not await _required_stdout("workspace", "git", "status", "--porcelain", cwd=workspace)
+    # Retargeting an installed symlink drops it instead of authorizing the new destination.
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (links / "database").unlink()
+    (links / "database").symlink_to(outside, target_is_directory=True)
+    assert skill_link_dirs(workspace, receipt) == ((checkout / "style").resolve(),)
+    (links / "database").unlink()
     clear_skill_links(workspace, receipt)
     assert not list(links.iterdir())
+    assert skill_link_dirs(workspace, receipt) == ()
+
+    receipt.write_text("{")
+    with pytest.raises(VcsVerificationError):
+        skill_link_dirs(workspace, receipt)
+    receipt.unlink()
 
     # A model response is data, not a filesystem path supplied to symlink().
     agent.start.side_effect = None

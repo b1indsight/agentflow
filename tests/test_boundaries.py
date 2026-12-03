@@ -87,6 +87,7 @@ def contains_forbidden(modules: set[str], prefixes: set[str]) -> bool:
 
 _SERVER_ENTRYPOINTS = {"app.controler.api", "app.controler.runtime"}
 _THREAD_MODULES = {"app.github.review_threads", "app.github.threads"}
+_CODING_BACKENDS = {"app.worker.agy", "app.worker.amp", "app.worker.bub", "app.worker.codex"}
 
 
 @pytest.mark.parametrize(("package", "forbidden"), [
@@ -105,7 +106,11 @@ _THREAD_MODULES = {"app.github.review_threads", "app.github.threads"}
     ("controler", {"app.worker"}),
     ("worker", {"app.controler", "app.persistence", "app.github", "app.telemetry.metrics",
                 "psycopg", "githubkit", "app.contracts.control"}),
-    ("worker/execution", {"fastapi"}),
+    ("worker/execution", {"fastapi"} | _CODING_BACKENDS),
+    ("worker/agy", {"fastapi"} | (_CODING_BACKENDS - {"app.worker.agy"})),
+    ("worker/amp", {"fastapi"} | (_CODING_BACKENDS - {"app.worker.amp"})),
+    ("worker/bub", {"fastapi"} | (_CODING_BACKENDS - {"app.worker.bub"})),
+    ("worker/codex", {"fastapi"} | (_CODING_BACKENDS - {"app.worker.codex"})),
     ("controler/workflow/lifecycle.py", {"app.controler.workflow.results", "app.controler.workflow.effects",
                                         "app.controler.workflow.service", "app.controler.workflow.tools"}),
     ("controler/workflow/initial.py", {"app.controler"}),

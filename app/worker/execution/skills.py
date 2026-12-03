@@ -267,6 +267,29 @@ def clear_skill_links(workspace: Path, receipt: Path) -> None:
     receipt.unlink()
 
 
+def skill_link_dirs(workspace: Path, receipt: Path) -> tuple[Path, ...]:
+    """Return verified real target directories for worker-installed skill links."""
+    if receipt.is_symlink() or (receipt.exists() and not receipt.is_file()):
+        raise VcsVerificationError("bootstrap", "invalid skill link receipt")
+    try:
+        entries = _LINKS.validate_json(receipt.read_bytes())
+    except FileNotFoundError:
+        return ()
+    except ValueError as error:
+        raise VcsVerificationError("bootstrap", "invalid skill link receipt") from error
+    links = workspace / ".agents/skills"
+    if (workspace / ".agents").is_symlink() or links.is_symlink():
+        return ()
+    directories: list[Path] = []
+    for name, target in entries.items():
+        path = links / name
+        if path.is_symlink() and str(path.readlink()) == target:
+            destination = Path(target)
+            if destination.is_absolute() and not destination.is_symlink() and destination.is_dir():
+                directories.append(destination.resolve())
+    return tuple(dict.fromkeys(directories))
+
+
 async def link_skills(
     checkout: Path,
     workspace: Path,

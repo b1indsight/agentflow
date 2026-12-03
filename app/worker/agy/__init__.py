@@ -12,8 +12,8 @@ from app.contracts.catalog import MODEL_EFFORTS, CatalogModel
 from app.contracts.conversation import HistoryPage, HistoryQuery
 from app.domain.json import strict_json
 from app.domain.models import CodingExecutionContext, CodingExecutionResult, SessionUnavailable
+from app.worker.agy.history import agy_working_directory, read_agy_history
 from app.worker.coding_agent import AgentPrompt, CodingAgent, cli_prompt, resolve_session_file
-from app.worker.execution.agy_history import agy_working_directory, read_agy_history
 from app.worker.execution.cli_process import ProcessResult, run_cli_process
 from app.worker.execution.credentials import (
     credential_values,
@@ -201,6 +201,8 @@ class AgyAgent(CodingAgent):
                     args.extend(["--add-dir", str(images)])
                     extra = "\n\nRead the supplied task images:\n" + "\n".join(map(str, paths))
                     text = add_backend_instructions(text, extra)
+                for skill_dir in dict.fromkeys(context.skill_dirs):
+                    args.extend(["--add-dir", str(skill_dir)])
             try:
                 process = await run_cli_process([*args, "-p", text], cwd=cwd, env=environment,
                                                 timeout=self.timeout, timeout_kind="idle")

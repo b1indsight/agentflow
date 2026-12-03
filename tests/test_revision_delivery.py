@@ -1,6 +1,7 @@
 """Revision delivery must be proven even when the model exits successfully."""
 
 import asyncio
+import json
 import os
 import shutil
 import subprocess
@@ -554,12 +555,20 @@ async def test_answer_checks_only_local_commit(revision_workspace, behavior, suc
 
 async def test_historical_revision_uses_expected_head_as_publication_proof(revision_workspace):
     root, repo, task, secret, pool = revision_workspace
+    skill = root / "skill-style"
+    skill.mkdir()
+    (repo / ".agents/skills").mkdir(parents=True)
+    (repo / ".agents/skills/.gitignore").write_text("/.gitignore\n/style\n")
+    (repo / ".agents/skills/style").symlink_to(skill, target_is_directory=True)
+    pool.skill_receipt(pool.lookup(task.repo, task.flow_id)).write_text(json.dumps({"style": str(skill)}))
     task = task.model_copy(update={"previous_head_sha": None})
-    result = await WorkerExecutor(root, RevisionAgent(repo), state=ExecutionState(root, 1),
+    agent = RevisionAgent(repo)
+    result = await WorkerExecutor(root, agent, state=ExecutionState(root, 1),
                                   worker_id="w", workspaces=pool).execute(
         task, secret, tool_caller=RecordingToolCaller())
     assert result.exit_code == 0
     assert result.baseline_sha == result.commit_sha == task.expected_head_sha
+    assert agent.calls[0][1] is not None and agent.calls[0][1].skill_dirs == (skill.resolve(),)
 
 
 @pytest.mark.parametrize("purpose", ["answer", "revise"])

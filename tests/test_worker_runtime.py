@@ -28,10 +28,10 @@ from app.contracts.protocol import (
 )
 from app.domain.inference_models import InferenceError, InferenceMessage, InferenceTask
 from app.domain.models import CodingExecutionResult
+from app.worker.agy import AgyAgent
+from app.worker.amp import AmpCodingAgent
+from app.worker.codex import CodexAgent
 from app.worker.config import WorkerSettings
-from app.worker.execution.agy import AgyAgent
-from app.worker.execution.amp_agent import AmpCodingAgent
-from app.worker.execution.codex import CodexAgent
 from app.worker.execution.lifecycle import WorkerProtocolError
 from app.worker.execution.permissions import FULL_ACCESS
 from app.worker.execution.vcs import _run

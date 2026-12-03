@@ -9,7 +9,7 @@ from app.contracts.protocol import ExecutionStopped
 from app.controler.workers.conversation import ConversationService
 from app.controler.workflow.service import ControlService
 from app.persistence.records import required
-from app.worker.execution import codex
+from app.worker.codex import history as codex_history
 from tests.test_conversation_history import SESSION, codex_agent, message, rollout
 from tests.workspace_fixtures import register_worker
 
@@ -111,7 +111,7 @@ def test_byte_budget_does_not_skip_record(tmp_path, monkeypatch):
     rollout(tmp_path, [message("user", "one"), message("assistant", "two")])
     reader = codex_agent(tmp_path, monkeypatch)
     all_items = reader.read_history(HistoryQuery(session_id=SESSION)).items
-    monkeypatch.setattr(codex, "MAX_PAGE", max(len(i.model_dump_json().encode()) for i in all_items))
+    monkeypatch.setattr(codex_history, "MAX_PAGE", max(len(i.model_dump_json().encode()) for i in all_items))
     first = reader.read_history(HistoryQuery(session_id=SESSION))
     second = reader.read_history(HistoryQuery(session_id=SESSION, cursor=first.next_cursor))
     assert first.has_more and first.items + second.items == all_items
