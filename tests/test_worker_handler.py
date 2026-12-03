@@ -46,6 +46,7 @@ from app.controler.workers.conversation import ConversationBroker
 from app.controler.workers.transport import serve_worker
 from app.controler.workflow.service import ControlService
 from app.domain.models import JobState, WorkerStatus, WorkspaceInventory
+from app.persistence.console import ConsoleStore
 from app.persistence.records import required
 from app.persistence.workers import WorkerStore
 from tests.test_communication_session import Socket
@@ -178,6 +179,32 @@ class WaitingSocket(ScriptedSocket):
             return self.registration.model_dump_json()
         await asyncio.Event().wait()
         raise AssertionError("unreachable")
+
+
+async def test_claim_and_start_advance_the_overview_version(store, queued_initial, server_runtime):
+    # A claim already says "running", but the explanation changes again on Started.
+    flow, job = queued_initial
+    runtime = server_runtime()
+    callbacks = server_callbacks(runtime, "worker-1", "epoch")
+    callbacks.session.send = AsyncMock(return_value=True)
+    callbacks.bind(Dispatcher[WorkerMessageUnion]())
+    callbacks.on_published()
+    await callbacks.on_opened()
+    console = ConsoleStore(store.database)
+    queued = console.detail(flow.id)
+    await callbacks.poll()
+    claimed = console.detail(flow.id)
+    assert claimed.state_version > queued.state_version
+    assert claimed.action == "initial:running" and "等待 Worker 确认开始" in claimed.reason
+    _, token, preparing = callbacks.preparing[job.id]
+    await preparing
+    await callbacks.poll()
+    started = Started(**call_header(), method="server.execution_started",
+                      arguments=ExecutionIdentity(job_id=job.id, assignment_token=token))
+    await callbacks.on_started(started, worker_message(started, epoch="epoch"))
+    executing = console.detail(flow.id)
+    assert executing.state_version > claimed.state_version
+    assert "正在执行" in executing.reason and executing.next_condition == "等待 Worker 返回执行结果"
 
 
 async def test_gateway_authorizes_dispatch_after_preparation(store, queued_initial, monkeypatch, server_runtime):

@@ -4,8 +4,10 @@ import {
   getActivity,
   getContent,
   getDiff,
+  getFlow,
   getFlowTargets,
   getThread,
+  subscribeFlowEvents,
 } from "./api";
 import type { ActivityPage, ContentPage } from "./types";
 
@@ -14,6 +16,56 @@ Object.defineProperty(globalThis, "location", {
   value: new URL("https://console.test"),
 });
 after(() => Reflect.deleteProperty(globalThis, "location"));
+
+test("Flow events revalidate only the open detail and ready restores snapshots", async (t) => {
+  // Users navigate between Flows on the same stream, including across a lost replay cursor.
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "EventSource");
+  Object.defineProperty(globalThis, "EventSource", {
+    configurable: true,
+    value: class extends EventTarget {},
+  });
+  t.after(() => {
+    if (previous) Object.defineProperty(globalThis, "EventSource", previous);
+    else Reflect.deleteProperty(globalThis, "EventSource");
+  });
+  let open: number | null = 42;
+  let snapshots = 0;
+  const statuses: number[] = [];
+  const reads: string[] = [];
+  t.mock.method(globalThis, "fetch", async (url: URL) => {
+    reads.push(url.pathname + url.search);
+    return Response.json({});
+  });
+  const events = subscribeFlowEvents({
+    openFlowId: () => open,
+    refreshList: () => snapshots++,
+    refreshDetail: () => {
+      void getFlow(open!, undefined, false);
+    },
+    applyStatus: (id) => statuses.push(id),
+  });
+  const send = (type: string, id: number, payload: object) =>
+    events.dispatchEvent(
+      new MessageEvent(type, {
+        data: JSON.stringify({ flow_id: id, payload }),
+      }),
+    );
+  send("flow.status.v1", 7, { status: { lifecycle: "blocked" } });
+  assert.deepEqual(statuses, [7]);
+  assert.deepEqual(reads, []);
+  send("flow.job.finished.v2", 42, { status: null });
+  open = 7;
+  send("flow.detail.v1", 42, {});
+  send("flow.detail.v1", 7, {});
+  events.dispatchEvent(new Event("ready"));
+  open = null;
+  events.dispatchEvent(new Event("ready"));
+  assert.deepEqual(reads, [
+    "/api/flows/7?sync=false",
+    "/api/flows/7?sync=false",
+  ]);
+  assert.equal(snapshots, 2);
+});
 
 test("project pickers share their first page until explicitly refreshed", async (t) => {
   // Settings and the create dialog read the same directory, but later cursors are distinct pages.

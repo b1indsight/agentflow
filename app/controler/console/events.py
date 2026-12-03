@@ -20,7 +20,8 @@ READY = "event: ready\ndata: {}\n\n"
 class FlowEventStream:
     """Broadcast committed workflow notifications to authenticated tabs in this serve process."""
 
-    def __init__(self) -> None:
+    def __init__(self, first_listen: asyncio.Event | None = None) -> None:
+        self._first_listen = first_listen
         self._loop = asyncio.get_running_loop()
         self._server = uuid4()
         self._ms = self._seq = 0
@@ -40,6 +41,12 @@ class FlowEventStream:
     def on_flow_state(self, flow: Flow) -> None:
         self._publish("flow.status.v1", flow.id, status=self._status(flow))
 
+    def notify_detail(self, flow_id: int) -> None:
+        self._publish("flow.detail.v1", flow_id)
+
+    def notify_resync(self) -> None:
+        self._schedule(READY)
+
     @hookimpl
     def on_job_finished(self, job: Job, state: JobState, flow: Flow | None) -> None:
         if job.flow_id is not None:
@@ -48,8 +55,11 @@ class FlowEventStream:
 
     def _publish(self, event: str, flow_id: int, **payload: object) -> None:
         data = json.dumps({"flow_id": flow_id, "payload": payload})
+        self._schedule(f"event: {event}\ndata: {data}\n\n")
+
+    def _schedule(self, frame: str) -> None:
         with suppress(RuntimeError):  # A worker thread can finish after serve shuts down.
-            self._loop.call_soon_threadsafe(self._append, f"event: {event}\ndata: {data}\n\n")
+            self._loop.call_soon_threadsafe(self._append, frame)
 
     def _append(self, frame: str) -> None:
         self._ms = max(self._ms, time_ns() // 1_000_000)
@@ -59,6 +69,13 @@ class FlowEventStream:
 
     async def frames(self, expires_at: int, last_id: str | None = None) -> AsyncGenerator[str]:
         """Resume after the tab's cursor, or send ready so it reloads its snapshot."""
+        if self._first_listen is not None:
+            # A snapshot taken before LISTEN could miss a commit during startup.
+            try:
+                async with asyncio.timeout(expires_at - time()):
+                    await self._first_listen.wait()
+            except TimeoutError:
+                return
         heartbeat = self._loop.time() + KEEP_ALIVE_SECONDS
         while (remaining := expires_at - time()) > 0:
             head = self._recent[-1][0]

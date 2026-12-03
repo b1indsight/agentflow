@@ -3,7 +3,9 @@ import os
 import sys
 from types import SimpleNamespace
 
+import psycopg
 import pytest
+from psycopg import sql
 
 from app.communication.session import Session
 from app.contracts.protocol import (
@@ -66,7 +68,7 @@ from tests.test_worker_handler import queued_initial as queued_initial  # noqa: 
 from tests.test_worker_workspaces import managed_seed
 from tests.test_workspace_inventory import merged_business
 from tests.wire import worker_message
-from tests.worker_fixtures import NamingInference, run_worker, worker_runtime
+from tests.worker_fixtures import NamingInference, run_worker, server_callbacks, worker_runtime
 
 
 def assignment():
@@ -420,6 +422,30 @@ async def test_gateway_and_worker_cancel_over_duplex_protocol(
         worker.cancel()
         await asyncio.gather(server, worker, return_exceptions=True)
         await asyncio.gather(*(execution.shutdown() for execution in client.executions.values()))
+
+
+async def test_repeated_stopped_receipt_publishes_one_detail_update(store, prepared_initial, server_runtime):
+    # The worker may replay ExecutionStopped before the StopAccepted exchange finishes.
+    flow, _, github, _, _ = prepared_initial
+    runtime = server_runtime(github=github)
+    runtime.service.cancel(flow)
+    stop, = store.stops.pending_for_worker("worker-a")
+    callbacks = server_callbacks(runtime, "worker-a", "epoch")
+    callbacks.stopping[stop.job_id] = stop
+    receipt = ExecutionStopped(**stop.fence().model_dump(), execution_nonce="actual-executor")
+    result = StopResult(
+        **result_header(stop_call_id(stop.fence()), stop_receipt_id(receipt)), method="worker.stop", result=receipt,
+    )
+    message = worker_message(result, epoch="epoch")
+    with psycopg.connect(store.database_url, autocommit=True) as listener:
+        channel, = listener.execute("SELECT 'console_flow_' || md5(current_schema())").fetchone()
+        listener.execute(sql.SQL("LISTEN {}").format(sql.Identifier(channel)))
+        await callbacks.on_stopped(result, message)
+        await callbacks.on_stopped(result, message)
+        # A round trip on this session receives all notifications from the two committed receipts.
+        listener.execute("SELECT 1")
+        assert [n.payload for n in listener.notifies(timeout=0)] == [str(flow.id)]
+    assert callbacks.stopped[stop.job_id] == result
 
 
 @pytest.mark.parametrize("delivery", ["combined", "split", "duplicate_B", "duplicate_RB", "B_only", "effects_pending"])
