@@ -11,11 +11,13 @@ from app.persistence.store import Store
 def register_worker(
     store: Store, worker_id: str, *, repo: str | None = None, epoch: str = "",
     coding_agent: CodingBackend = "codex",
+    allowed_coding_agents: list[CodingBackend] | None = None,
 ) -> WorkerRecord:
     """Register a stable default directory and, when requested, one concrete repo slot."""
     worker = store.workers.worker_connected(
         worker_id, PROTOCOL_VERSION, epoch,
         workspace=uuid5(NAMESPACE_URL, worker_id + ":default").hex, repo_workspace_limit=2, coding_agent=coding_agent,
+        allowed_coding_agents=allowed_coding_agents,
     )
     assert store.workers.report_workspace(worker_id, epoch, WorkspaceInventory(
         workspace=worker.workspace, repository=None, generation=1, flow_id=None,

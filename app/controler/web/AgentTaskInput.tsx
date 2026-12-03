@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { type ReactNode, useEffect, useId, useRef, useState } from "react";
 import { Check, CircleAlert, LoaderCircle, Send } from "lucide-react";
 import { FlowTaskInput } from "./FlowTaskInput";
 
@@ -22,7 +22,9 @@ export function AgentTaskInput({
   onSubmit,
   mode,
   busy,
+  children,
 }: {
+  children?: ReactNode;
   onSubmit: (
     instruction: string,
     requestId: string,
@@ -121,6 +123,7 @@ export function AgentTaskInput({
         }}
         onSubmitShortcut={() => void send()}
       >
+        {children}
         <small id={`${id}-hint`}>Ctrl / ⌘ + Enter 发送</small>
         <button
           type="submit"

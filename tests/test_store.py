@@ -307,7 +307,7 @@ def test_superseded_job_cannot_be_reowned_or_enqueue_work_for_new_attempt(store)
 
 
 def test_attempt_and_job_lifecycle_round_trip(store: Store) -> None:
-    flow = store.flows.create_flow("owner/repo", 8, installation_id=12)
+    flow = store.flows.create_flow("owner/repo", 8, installation_id=12, coding_agent="codex")
     attempt = store.flows.get_current_attempt(flow)
     delivery = store.deliveries.get_or_create_delivery(flow.required_attempt_id, f"flow/{flow.id}")
     register_worker(store, "worker-1", repo=flow.repo)

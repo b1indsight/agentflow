@@ -172,6 +172,27 @@ def test_settings_can_retain_but_not_copy_a_legacy_effort(console_runtime, store
         assert client.put(path, json={"models": models, "expected_revision": 3}, headers=headers).status_code == 422
 
 
+def test_worker_agent_override_is_scoped_and_survives_reconnect(console_runtime, store):
+    path = "/api/settings/values/worker-agents"
+    register_worker(store, "a", allowed_coding_agents=["codex", "amp"])
+    register_worker(store, "b")
+    with TestClient(create_app(console_runtime)) as client:
+        headers = console_runtime.issuer.headers()
+        body = {"worker_id": "a", "default_coding_agent": "amp", "expected_default_coding_agent": None}
+        assert client.put(path, json=body).status_code == 401
+        assert client.put(path, json={**body, "worker_id": "b"}, headers=headers).status_code == 422
+        assert client.put(path, json=body, headers=headers).status_code == 200
+        assert client.put(path, json=body, headers=headers).status_code == 409
+        # Re-registration can revoke a capability; it must not overwrite the operator's setting.
+        register_worker(store, "a", epoch="next")
+        a, b = client.get(path, headers=headers).json()["workers"]
+        assert a["default_coding_agent"] == "amp" and a["allowed_coding_agents"] == ["codex"]
+        assert b["default_coding_agent"] is None
+        reset = client.put(path, json={**body, "default_coding_agent": None, "expected_default_coding_agent": "amp"},
+                           headers=headers)
+        assert reset.json()["workers"][0]["default_coding_agent"] is None
+
+
 def test_skill_repository_can_be_selected_and_cleared_without_changing_models(console_runtime, recording_resources, monkeypatch):
     console_runtime.github = RecordingGitHub()
     sdk = Mock()
@@ -244,6 +265,7 @@ def test_manual_creation_without_issue_is_atomic_visible_and_owner_only(console_
     payload = {
         "repo": "owner/new-repo", "installation_id": 42,
         "task_content": task,
+        "coding_agent": "amp",
     }
     with TestClient(create_app(console_runtime)) as client:
         assert client.post("/api/flows", json=payload).status_code == 401
@@ -255,6 +277,7 @@ def test_manual_creation_without_issue_is_atomic_visible_and_owner_only(console_
         assert response.headers["cache-control"] == "no-store"
         assert detail["issue_number"] is None and detail["issue_url"] is None
         assert detail["title"] is None and detail["task_content"] == task
+        assert detail["current_attempt_coding_agent"] == "amp"
         assert detail["phase"] == "queued"
         assert client.get(f"/api/flows/{detail['id']}", headers=headers).json()["task_content"] == payload["task_content"]
         assert client.get("/api/flows", headers=headers).json()["items"][0]["id"] == detail["id"]
@@ -1069,7 +1092,7 @@ async def test_merged_console_is_archived_while_original_cleanup_is_pending(cons
 
 @pytest.mark.parametrize("reason", ["succeeded", "abandoned"])
 def test_archive_is_idempotent_and_resume_starts_a_new_attempt(console_runtime, store, reason):
-    flow = store.flows.create_flow("owner/repo", 7, 42)
+    flow = store.flows.create_flow("owner/repo", 7, 42, coding_agent="codex")
     path = f"/api/flows/{flow.id}/archive"
     payload = {"reason": reason, "summary": "本次执行结论", "expected_attempt_id": flow.current_attempt_id}
     with TestClient(create_app(console_runtime)) as client:
@@ -1097,11 +1120,12 @@ def test_archive_is_idempotent_and_resume_starts_a_new_attempt(console_runtime, 
         assert ConsoleStore(store.database).detail(flow.id).current_attempt_id == flow.current_attempt_id
         resumed = client.post(
             f"/api/flows/{flow.id}/resume",
-            json={"expected_attempt_id": flow.current_attempt_id},
+            json={"expected_attempt_id": flow.current_attempt_id, "coding_agent": "amp"},
             headers=headers,
         )
         assert resumed.status_code == 200
         body = resumed.json()
+        assert archived["current_attempt_coding_agent"] == "codex" and body["current_attempt_coding_agent"] == "amp"
         assert body["id"] == flow.id and body["current_attempt_id"] != flow.current_attempt_id
         assert body["lifecycle"] == body["phase"] == "queued"
         assert body["archive_reason"] is body["archive_summary"] is body["archived_at"] is None

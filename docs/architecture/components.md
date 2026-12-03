@@ -12,6 +12,8 @@
 
 Worker 根据持久 journal 停止执行，或用 `not_received` 确认未接单。控制端接受 `not_received` 后不再为这笔分配派发 stop。详见[停止确认](../operations/cancel-drain.md#停止确认)。
 
+编码 Agent 由 Attempt 持有。创建或重新开工时明确选择的 Agent 随 Attempt 保存；未指定时，控制端在首次领取编码作业的事务里固定该 Worker 的控制台默认值或启动默认值。控制端按这个值选模型和推理强度，Worker 根据自己的授权列表选择适配器。任一 Flow 的选择均不修改 Worker 的进程默认值，命名和评审推理仍走原来的推理通道。
+
 ### 跟踪一张任务卡，应该记住哪些编号？
 
 先记 **Flow ID**，再分清要查的是哪次开工、哪份作业或哪张 PR。Issue 编号帮助定位仓库里的输入；控制台也能直接用一段文字创建 Flow，此时没有 Issue 编号。[Flow 的输入检查](../../app/domain/models.py#L118-L149)要求 Issue 编号和直接任务正文恰好二选一。两种入口都可以产生后续交付，届时从交付记录读取 PR 编号即可。

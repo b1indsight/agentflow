@@ -254,11 +254,12 @@ class ExecutionState:
             raise ExecutionStateError("assignment does not match this Flow journal")
         previous = self.load()
         archive = assignment.task if isinstance(assignment.task, ArchiveTask) else None
+        agent = None if isinstance(assignment.task, ArchiveTask) else assignment.task.coding_agent
         if previous is not None and not previous.acknowledged:
             if (previous.job_id, previous.assignment_token, previous.selected_workspace,
-                previous.selected_generation, previous.archive_task) == (
+                previous.selected_generation, previous.archive_task, previous.coding_agent) == (
                     assignment.job_id, assignment.assignment_token, assignment.workspace,
-                    assignment.generation, archive,
+                    assignment.generation, archive, agent,
             ) and previous.state == "received" and previous.stopped is None:
                 self.assignment = assignment
                 return previous
@@ -292,6 +293,7 @@ class ExecutionState:
             state="received",
             execution_nonce=uuid4().hex,
             archive_task=archive,
+            coding_agent=agent,
             root_identity=self._root_identity(),
             workspace=binding,
             selected_repository=assignment.task.repo,

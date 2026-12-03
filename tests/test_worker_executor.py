@@ -165,6 +165,21 @@ async def test_initial_exit_zero_without_a_declared_backend_is_a_failure(
     assert "missing VCS backend" in result.last_message
 
 
+async def test_selected_cli_unavailable_does_not_fall_back_to_default(tmp_path, initial_workspace):
+    journal, pool = initial_workspace
+    task = journal.assignment.task
+    task.coding_agent = "amp"
+    selected = RecordingAgent()
+    selected.backend = "amp"
+    selected.finish = AsyncMock(side_effect=FileNotFoundError("amp"))
+    default = RecordingAgent()
+    executor = WorkerExecutor(tmp_path, default, worker_id="worker-1", state=journal, workspaces=pool,
+                              allowed_agents={"amp": selected})
+    result = await executor.execute(task, assignment_secret(), tool_caller=RecordingToolCaller())
+    assert result.exit_code != 0 and result.failure_detail == "amp execution unavailable"
+    assert not default.started and not default.resumed
+
+
 @pytest.mark.parametrize("detail", ["Amp: no new stdout/stderr for 1200s; execution timed out", None])
 async def test_initial_preserves_execution_failure_details(tmp_path, initial_workspace, detail):
     # INITIAL previously discarded the adapter's safe diagnostic before terminal persistence.

@@ -297,6 +297,7 @@ async def test_control_gateway_and_worker_client_complete_one_remote_job(store, 
         link = cwd / ".agents/skills/style"
         assert link.is_symlink() and link.resolve().is_relative_to(worker.workspaces.inference_path)
         assert (link / "SKILL.md").read_text() == original
+        assert context.skill_dirs == (link.resolve(),)
         async with httpx.AsyncClient(trust_env=False) as client:
             reply = await client.post(context.mcp_url, headers={
                 "Authorization": f"Bearer {context.mcp_token.get_secret_value()}",

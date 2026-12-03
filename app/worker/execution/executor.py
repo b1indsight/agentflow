@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 import tempfile
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
 
@@ -44,7 +44,7 @@ from app.worker.execution.prompts import (
     build_revision_prompt,
     build_revision_retry_prompt,
 )
-from app.worker.execution.skills import clear_skill_links, link_skills
+from app.worker.execution.skills import clear_skill_links, link_skills, skill_link_dirs
 from app.worker.execution.vcs import (
     PendingLocalWork,
     VcsExecutionContext,
@@ -90,10 +90,12 @@ class WorkerExecutor:
         worker_id: str,
         state: ExecutionState,
         workspaces: RepositoryWorkspaces,
+        allowed_agents: Mapping[str, CodingAgent] | None = None,
         renew: Callable[[AssignmentArguments], Awaitable[PushSecret]] | None = None,
     ) -> None:
         self.worker_root = worker_root
         self.code_agent = code_agent
+        self.allowed_agents = allowed_agents or {}
         self.worker_id = worker_id
         self.state = state
         self.renew = renew
@@ -118,12 +120,18 @@ class WorkerExecutor:
             )
             return ArchiveResult(**task.model_dump(), cleanup=cleanup)
 
+        if task.coding_agent is None or task.coding_agent == self.code_agent.backend:
+            agent: CodingAgent | None = self.code_agent
+        else:
+            agent = self.allowed_agents.get(task.coding_agent)
+        if agent is None:
+            raise ValueError(f"coding agent {task.coding_agent} is not authorized on this worker")
         scope = push_redactions.set(self.state.push_tokens)
         try:
             if isinstance(task, InitialTask):
-                result: InitialTaskResult | RevisionTaskResult = await self._initial(task, secret, tool_caller)
+                result: InitialTaskResult | RevisionTaskResult = await self._initial(task, secret, tool_caller, agent)
             else:
-                result = await self._revision(task, secret)
+                result = await self._revision(task, secret, agent)
         finally:
             push_redactions.reset(scope)
         try:
@@ -161,7 +169,7 @@ class WorkerExecutor:
         return capability
 
     async def _initial(
-        self, task: InitialTask, secret: AssignmentSecret | None, tool_caller: FlowToolCaller,
+        self, task: InitialTask, secret: AssignmentSecret | None, tool_caller: FlowToolCaller, agent: CodingAgent,
     ) -> InitialTaskResult:
         if task.repo_identity != f"{self.worker_id}:{task.repo}":
             return _vcs_failure(None, "", "binding", "repo identity does not match worker")
@@ -201,12 +209,13 @@ class WorkerExecutor:
             await self.workspaces.configure_git_identity(
                 binding, capability.bot_login, capability.bot_user_id,
             )
+            receipt = self.workspaces.skill_receipt(binding)
             if not task.previous_head_sha:
-                receipt = self.workspaces.skill_receipt(binding)
                 clear_skill_links(workspace, receipt)
                 async with self.workspaces.skills.acquire() as checkout:
                     if checkout is not None:
-                        await link_skills(checkout, workspace, task.task_content, self.code_agent, model, effort, receipt)
+                        await link_skills(checkout, workspace, task.task_content, agent, model, effort, receipt)
+            skill_dirs = skill_link_dirs(workspace, receipt)
         except VcsVerificationError as error:
             return _vcs_failure(task.resume_session_id, "", error.stage, str(error))
         except OSError:
@@ -223,15 +232,16 @@ class WorkerExecutor:
             async with WorkerMCP(tool_caller, vcs_context) as mcp:
                 context = CodingExecutionContext(
                     github=capability, mcp_url=mcp.url, mcp_token=mcp.token, images=tuple(task.images),
+                    skill_dirs=skill_dirs,
                 )
                 if task.resume_session_id:
                     try:
-                        run = await self.code_agent.resume(task.resume_session_id, prompt, cwd=workspace,
-                                                           output_schema=schema_path, context=context)
+                        run = await agent.resume(task.resume_session_id, prompt, cwd=workspace,
+                                                 output_schema=schema_path, context=context)
                     except SessionUnavailable:
                         return _vcs_failure(task.resume_session_id, "", "session", "original coding session is unavailable")
                 else:
-                    run = await self.code_agent.start(
+                    run = await agent.start(
                         prompt, workspace, output_schema=schema_path, context=context, model=model, effort=effort,
                     )
                 session_id = task.resume_session_id or run.session_id
@@ -268,7 +278,7 @@ class WorkerExecutor:
                     logger.info("feeding INITIAL failure back to CodingAgent: stage={} correction={}",
                                 result.failure_stage, corrections)
                     try:
-                        run = await self.code_agent.resume(
+                        run = await agent.resume(
                             session_id, correction, cwd=workspace,
                             output_schema=schema_path, context=context,
                         )
@@ -337,7 +347,7 @@ class WorkerExecutor:
         )
 
     async def _revision(
-        self, task: RevisionTask, secret: AssignmentSecret | None,
+        self, task: RevisionTask, secret: AssignmentSecret | None, agent: CodingAgent,
     ) -> RevisionTaskResult:
         """Resume with fresh credentials, falling back once only after proven non-execution."""
         result = RevisionTaskResult(
@@ -357,7 +367,10 @@ class WorkerExecutor:
             binding = self.workspaces.lookup(task.repo, task.flow_id)
             self.state.bind_workspace(binding)
             workspace = self.workspaces.path(binding)
-            context = CodingExecutionContext(github=capability, images=tuple(task.images))
+            skill_dirs = skill_link_dirs(workspace, self.workspaces.skill_receipt(binding))
+            context = CodingExecutionContext(
+                github=capability, images=tuple(task.images), skill_dirs=skill_dirs,
+            )
             if task.retry_status is not None and not task.session_id:
                 raise VcsVerificationError("session", "original coding session is missing")
             answer_sha = await local_commit(workspace) if task.purpose == "answer" else None
@@ -379,7 +392,7 @@ class WorkerExecutor:
             if task.session_id:
                 self.state.begin_revision("resume")
                 try:
-                    run = await self.code_agent.resume(
+                    run = await agent.resume(
                         task.session_id, prompt, cwd=workspace, output_schema=schema_path, context=context,
                     )
                 except SessionUnavailable:
@@ -400,7 +413,7 @@ class WorkerExecutor:
                 result.mode = "fallback"
                 result.session_generation += 1
                 self.state.begin_revision("fallback")
-                run = await self.code_agent.start(
+                run = await agent.start(
                     prompt, workspace, output_schema=schema_path, context=context, model=model, effort=effort,
                 )
             invocation = RevisionExecutionRecord(mode=result.mode, session_id=run.session_id,
@@ -428,8 +441,8 @@ class WorkerExecutor:
                     session = run.session_id
                     try:
                         prompt = f"{PUSH_RENEWED}\n{reason}"
-                        run = await self.code_agent.resume(session, prompt, cwd=workspace, output_schema=schema_path,
-                                                           context=replace(context, github=capability))
+                        run = await agent.resume(session, prompt, cwd=workspace, output_schema=schema_path,
+                                                 context=replace(context, github=capability))
                     except SessionUnavailable:
                         raise VcsVerificationError("session", "original coding session is unavailable") from None
                     if run.session_id != session:

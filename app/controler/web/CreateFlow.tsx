@@ -4,8 +4,9 @@ import { createFailure, createFlow, getFlowTargets } from "./api";
 import { Button } from "./components/ui/button";
 import { Select } from "./components/ui/select";
 import { FlowTaskInput } from "./FlowTaskInput";
+import { AttemptAgentSelect } from "./AttemptAgentSelect";
 import { taskContentFromText } from "./flowInput";
-import type { FlowTarget } from "./types";
+import type { CodingAgent, FlowTarget } from "./types";
 
 const targetKey = (target: FlowTarget) =>
   `${target.installation_id}:${target.repo}`;
@@ -25,6 +26,7 @@ export function CreateFlow({
   const submitting = useRef(false);
   const [targets, setTargets] = useState<FlowTarget[]>([]);
   const [selected, setSelected] = useState<FlowTarget | null>(null);
+  const [agent, setAgent] = useState<CodingAgent>();
   const [body, setBody] = useState("");
   const [files, setFiles] = useState<File[]>([]);
   const [loaded, setLoaded] = useState(false);
@@ -95,10 +97,11 @@ export function CreateFlow({
     setPending(true);
     setFailure(null);
     try {
-      const flow = await createFlow(selected, content.task, files);
+      const flow = await createFlow(selected, content.task, files, agent);
       setBody("");
       setFiles([]);
       setSelected(null);
+      setAgent(undefined);
       dialog.current?.close();
       onCreated(flow.id);
     } catch (error) {
@@ -247,7 +250,16 @@ export function CreateFlow({
               setBody(value);
               setFailure(null);
             }}
-          />
+          >
+            <AttemptAgentSelect
+              value={agent}
+              disabled={pending || uncertain}
+              onChange={(next) => {
+                setAgent(next);
+                setFailure(null);
+              }}
+            />
+          </FlowTaskInput>
           {body && !content.ok && (
             <p
               id={`${id}-validation`}

@@ -124,8 +124,9 @@ async def test_assignment_selects_coding_default_without_inference_capability(st
     from app.contracts.protocol import AssignmentArguments
     from app.persistence.settings import SettingsStore
 
-    flow = ControlService(database=store.database).create_flow("owner/repo", 8, 42)
-    register_worker(store, "worker-a", repo=flow.repo, epoch="epoch", coding_agent=agent_type)
+    flow = ControlService(database=store.database).create_flow("owner/repo", 8, 42, coding_agent=agent_type)
+    allowed = None if agent_type == "codex" else ["codex", agent_type]
+    register_worker(store, "worker-a", repo=flow.repo, epoch="epoch", allowed_coding_agents=allowed)
     job = store.assignments.assign_job("worker-a", "token", "epoch")
     github = RecordingGitHub()
     github.refs = {}
@@ -142,6 +143,7 @@ async def test_assignment_selects_coding_default_without_inference_capability(st
     )
     assignment = await subject.prepare_for_assignment(job, "worker-a", "token", "epoch")
     assert isinstance(assignment, AssignmentArguments) and assignment.model == expected
+    assert assignment.task.model_dump().get("coding_agent") == (agent_type if allowed else None)
     SettingsStore(store.database).update(
         {
             "codex": AgentModelSettings(model="new-codex", effort="high"),
@@ -149,7 +151,7 @@ async def test_assignment_selects_coding_default_without_inference_capability(st
         }, expected_revision=1,
     )
     assert assignment.model == expected and assignment.effort == effort
-    assert all(item.coding_agent == agent_type for item in store.workers.list_workspaces("worker-a"))
+    assert all(item.coding_agent == "codex" for item in store.workers.list_workspaces("worker-a"))
 
 
 @pytest.mark.parametrize("task_content,branch_slug", [

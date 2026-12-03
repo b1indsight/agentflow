@@ -212,6 +212,7 @@ class ServerCallbacks:
             self.worker_id, self.register.protocol_version, self.epoch, execute=self.register.execute,
             workspace=self.register.workspace, repo_workspace_limit=self.register.repo_workspace_limit,
             coding_agent=self.register.coding_agent,
+            allowed_coding_agents=self.register.allowed_coding_agents,
         )
 
     async def on_opened(self) -> None:

@@ -20,6 +20,7 @@ from app.contracts.protocol import (
     terminal_digest,
 )
 from app.contracts.receipts import LegacyTerminal, _LegacyHeader
+from app.domain.models import CodingBackend
 from app.worker.execution.workspaces import WorkspaceBinding
 
 _JSON = TypeAdapter(dict[str, JsonValue])
@@ -100,6 +101,7 @@ class ExecutionRecord(_RecordFields):
     """Current durable business data; no message, epoch or message identity is persisted."""
 
     version: Annotated[Literal[5], BeforeValidator(_INTEGER.validate_python)] = 5
+    coding_agent: CodingBackend | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class LegacyStopped(ExecutionStopped, _LegacyHeader):

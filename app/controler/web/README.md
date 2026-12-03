@@ -131,7 +131,9 @@ Amp 未指定模型、未知模型或没有可选强度时，禁用空强度框�
 切换模型保留兼容强度，否则预选 `mid`；若支持其他强度但没有 `medium`，需选择可用档位后才能保存。
 非空 Amp 强度要求明确模型。agy 的模型和强度各自可留空以采用 CLI 默认值，未指定模型时可选当前目录中的强度并集。agy 目录从 `agy models` 读取，将同一模型的强度变体合并为一个选项。服务端负责最终格式和组合校验，不自动保存。
 
-可写设置统一使用 `GET / PUT /api/settings/values/{key}`，当前支持 `coding-models` 和 `skill-repository`。新增设置只需在控制台 API 的 `setting_values` 注册表中加入 key 及其带类型的读写函数。所有写入共用同源 JSON 检查；每项独立校验请求、处理并发并保存。旧路径 `/api/settings` 也是模型设置端点的别名。
+可写设置统一使用 `GET / PUT /api/settings/values/{key}`，当前支持 `coding-models`、`skill-repository` 和 `worker-agents`。新增设置只需在控制台 API 的 `setting_values` 注册表中加入 key 及其带类型的读写函数。所有写入共用同源 JSON 检查；每项独立校验请求、处理并发并保存。旧路径 `/api/settings` 也是模型设置端点的别名。
+
+「Worker 与编码后端」列出每个 Worker 的 ID、授权后端和默认设置。只能选该 Worker 授权的 Agent，或选「使用 Worker 启动配置」清除覆盖。授权被撤销时会显示原设置并标明未授权。保存携带上次读取的覆盖值以检测并发修改；保存结果未知或冲突时，先重新读取核对，不自动重发。修改不影响已固定 Agent 的执行。
 
 模型设置通过 `GET /api/settings/values/coding-models` 读取 `{models, revision}`，不使用会话响应缓存。
 `models` 按 agent 标识保存模型和强度，例如 `{"agy":{"model":"gemini-4-neon","effort":"high"}}`。显式保存提交完整的 `models` 和 `expected_revision`，成功响应回显配置，版本加一。
@@ -141,7 +143,7 @@ Amp 未指定模型、未知模型或没有可选强度时，禁用空强度框�
 草稿与未知结果保护在当前页面内存中保留，切换设置、看板和详情不会丢失；整页刷新或关闭前应先回读核对。
 返回看板保留查询、未提交的搜索输入、阶段、滚动与分页状态；原有 Flow 深链接和会话缓存保持独立。
 
-「新建 Flow」选择 Project（代码仓库）并填写任务内容，不必关联 Issue。项目来自授权 installation 的分页仓库清单，
+「新建 Flow」选择 Project（代码仓库）并填写任务内容，不必关联 Issue。点击添加图片旁的后端名称，可为新 Attempt 指定 Codex、Amp 或 Antigravity。保留默认选项时不提交 `coding_agent`，由服务器在首次编码派发时确定；各 Worker 默认值一致且获授权时显示其名称，否则显示「Worker 默认」。概览在相同位置显示本轮后端，只在可重新开工时提供下一轮选择。执行记录按各自的 Attempt 展示首轮编码和修订使用的 Agent；缺少记录时不推断历史值。项目来自授权 installation 的分页仓库清单，
 不依赖历史 Flow；可继续读取空的中间页、重试或重新读取，并保留草稿。
 新建窗口和设置页在当前页面内共享已成功读取的项目首页；手动重新读取项目或刷新设置会向服务器获取最新清单。
 前端只提交 `task_content` 字符串，不推导或提交标题；全文保留前导空白和粘贴的 CRLF 等换行，
@@ -175,7 +177,7 @@ Enter 提交；聚焦或输入字段显示统一建议，方向键 / 点击选�
 `attempt_started_at` 是当前执行的开工时间；`archived_at` 是真实业务归档时间，不再存在 cancelled-only 展示归档。
 
 已归档 Flow 只提供显式「重新开工」，通过 `POST /api/flows/{id}/resume`
-提交 `{expected_attempt_id}`。页面明确提示：同一 Flow 开始新的执行、从待处理开始，后续使用新 PR，
+提交 `{expected_attempt_id}`，可附上本次新选的 `coding_agent`。页面明确提示：同一 Flow 开始新的执行、从待处理开始，后续使用新 PR，
 保留历史；不复用 `/retry` 恢复已归档的执行，也不提前移动卡片。
 
 只有 `blocked` Flow 可在「概览 → 当前动作」点击「重试」。

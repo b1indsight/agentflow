@@ -19,6 +19,7 @@ from app.domain.inference_models import (
 )
 from app.domain.models import (
     ArchiveReason,
+    CodingBackend,
     DeliveryState,
     FlowState,
     Job,
@@ -28,17 +29,18 @@ from app.domain.models import (
 )
 from app.persistence.records import required
 from app.persistence.store import Store
-from tests.flow_fixtures import enqueue_job
+from tests.flow_fixtures import apply_flow_event, enqueue_job
 
 
 def identity(name: str) -> str:
     return uuid5(NAMESPACE_URL, name).hex
 
 
-def connect(store: Store, worker: str, limit: int = 2, epoch: str = "epoch") -> None:
+def connect(store: Store, worker: str, limit: int = 2, epoch: str = "epoch", *,
+            allowed: list[CodingBackend] | None = None) -> None:
     store.workers.worker_connected(
         worker, PROTOCOL_VERSION, epoch, workspace=identity(worker + ":default"), repo_workspace_limit=limit,
-        coding_agent=None if worker == LOCAL_BUB_WORKER_ID else "codex",
+        coding_agent=None if worker == LOCAL_BUB_WORKER_ID else "codex", allowed_coding_agents=allowed,
     )
     assert store.workers.report_workspace(worker, epoch, WorkspaceInventory(
         workspace=identity(worker + ":default"), repository=None, generation=1, flow_id=None,
@@ -87,6 +89,56 @@ def test_demand_never_claims_without_registered_inventory(store: Store) -> None:
     assigned = claim(store)
     assert (assigned.workspace, assigned.generation) == (item.workspace, item.generation)
     assert required(store.flows.get_flow_execution(job.required_flow_id)).workspace == item.workspace
+
+
+def test_agent_capability_filters_provisioning_and_claims(store: Store) -> None:
+    connect(store, "legacy")
+    connect(store, "a", allowed=["codex", "amp"])
+    store.workers.set_default_coding_agent("a", "amp", expected=None)
+    # A reconnect revokes Amp without erasing the override. Neither the revoked
+    # worker nor a legacy Codex worker may silently fall back on Amp work.
+    connect(store, "a", epoch="new", allowed=["codex"])
+    for worker, epoch in (("a", "new"), ("legacy", "epoch")):
+        provision(store, worker, epoch=epoch)
+    explicit = store.flows.create_flow("owner/repo", 1, None, coding_agent="amp")
+    enqueue_job(store, explicit.id, JobKind.INITIAL)
+    for worker, epoch in (("a", "new"), ("legacy", "epoch")):
+        assert not store.assignments.workspace_demand(worker, epoch)
+        assert store.assignments.assign_job(worker, "no-match", epoch) is None
+    queued(store, issue=2)
+    assert not store.assignments.workspace_demand("a", "new")
+    assert store.assignments.assign_job("a", "revoked-default", "new") is None
+    assert store.assignments.workspace_demand("legacy", "epoch") == ["owner/repo"]
+    ordinary = claim(store, "legacy")
+    assert required(store.flows.get_attempt(required(ordinary.attempt_id))).coding_agent == "codex"
+    connect(store, "a", epoch="restored", allowed=["codex", "amp"])
+    provision(store, "a", epoch="restored")
+    assert claim(store, epoch="restored").attempt_id == explicit.required_attempt_id
+
+
+def test_default_is_pinned_across_retry_and_reopen_can_select_again(store: Store) -> None:
+    connect(store, "a", allowed=["codex", "amp", "agy"])
+    provision(store, "a")
+    store.workers.set_default_coding_agent("a", "amp", expected=None)
+    service = ControlService(database=store.database)
+    flow = required(service.create_flow("owner/repo", 1, None))
+    assert store.flows.get_current_attempt(flow).coding_agent is None
+    initial = claim(store)
+    attempt = store.flows.get_current_attempt(flow)
+    assert attempt.coding_agent == "amp"
+    finish(store, initial)
+    apply_flow_event(store, flow, FlowEvent.RESULT_FAILED)
+    store.workers.set_default_coding_agent("a", None, expected="amp")
+    assert service.retry(flow)
+    retry = claim(store, token="retry")
+    assert retry.attempt_id == attempt.id and store.flows.get_current_attempt(flow).coding_agent == "amp"
+    finish(store, retry)
+    service.cancel(flow)
+    reopened = service.resume(flow, expected_attempt_id=attempt.id, coding_agent="agy")
+    assert [(a.coding_agent, a.codex_session_id) for a in store.flows.list_attempts(flow.id)] == [
+        ("amp", None), ("agy", None),
+    ]
+    assert claim(store, token="reopen").attempt_id == reopened.required_attempt_id != attempt.id
 
 
 def test_worker_specific_limits_and_cross_repository_capacity(store: Store) -> None:
@@ -378,7 +430,8 @@ def test_claim_eligibility_matches_the_domain_dispatch_rules(store: Store) -> No
     for index, ((reason, events, archive), delivery_state, kind) in enumerate(product(stages, DeliveryState, kinds)):
         repo = f"owner/repo-{index}"
         slot = provision(store, "a", 0, repo)
-        flow = store.flows.create_flow(repo, 1, None)
+        # Cleanup never launches a coding backend, even if this worker lost its authorization.
+        flow = store.flows.create_flow(repo, 1, None, coding_agent="agy" if kind is JobKind.ARCHIVE else None)
         job = enqueue_job(store, flow.id, kind)
         delivery = store.deliveries.get_or_create_delivery(flow.required_attempt_id, "branch")
         delivery.state = delivery_state

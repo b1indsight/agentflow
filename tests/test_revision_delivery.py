@@ -1,6 +1,7 @@
 """Revision delivery must be proven even when the model exits successfully."""
 
 import asyncio
+import json
 import os
 import shutil
 import subprocess
@@ -69,7 +70,7 @@ from tests.test_github_client import AsyncEndpoint, install_client
 from tests.test_review_context import pr_data
 from tests.test_review_resolution import feedback, human, snapshot
 from tests.test_vcs import _git, _git_fixture, _jj
-from tests.test_worker_executor import RecordingToolCaller
+from tests.test_worker_executor import RecordingAgent, RecordingToolCaller
 
 
 def revision_output(**updates):
@@ -485,6 +486,7 @@ async def test_answer_does_not_synchronize_external_updates(
 @pytest.mark.parametrize("state_at_expiry", ["dirty", "remote-changed", "agent-error", "invalid-output", "pushed"])
 async def test_expired_revision_reconciles_before_resuming(revision_workspace, monkeypatch, state_at_expiry):
     root, repo, task, secret, pool = revision_workspace
+    task = task.model_copy(update={"coding_agent": "amp"})
     state = ExecutionState(root, task.flow_id)
     binding = pool.lookup(task.repo, task.flow_id)
     state.assignment = AssignmentArguments(job_id=1, flow_id=1, assignment_token="token", task=task,
@@ -530,7 +532,7 @@ async def test_expired_revision_reconciles_before_resuming(revision_workspace, m
 
     monkeypatch.setattr(agent, "resume", resume)
     renewed = secret.push.model_copy(update={"expires_at": now + timedelta(hours=26), "token": SecretStr("replacement")})
-    result = await WorkerExecutor(root, agent, state=state, worker_id="w", workspaces=pool,
+    result = await WorkerExecutor(root, RecordingAgent(), allowed_agents={"amp": agent}, state=state, worker_id="w", workspaces=pool,
                                   renew=AsyncMock(return_value=renewed)).execute(task, secret, tool_caller=RecordingToolCaller())
     assert result.exit_code == 0 and result.commit_sha == result.remote_sha == await local_commit(repo)
     assert (result.commit_sha != original) == (state_at_expiry == "dirty")
@@ -612,12 +614,20 @@ async def test_answer_checks_only_local_commit(revision_workspace, behavior, suc
 
 async def test_historical_revision_uses_expected_head_as_publication_proof(revision_workspace):
     root, repo, task, secret, pool = revision_workspace
+    skill = root / "skill-style"
+    skill.mkdir()
+    (repo / ".agents/skills").mkdir(parents=True)
+    (repo / ".agents/skills/.gitignore").write_text("/.gitignore\n/style\n")
+    (repo / ".agents/skills/style").symlink_to(skill, target_is_directory=True)
+    pool.skill_receipt(pool.lookup(task.repo, task.flow_id)).write_text(json.dumps({"style": str(skill)}))
     task = task.model_copy(update={"previous_head_sha": None})
-    result = await WorkerExecutor(root, RevisionAgent(repo), state=ExecutionState(root, 1),
+    agent = RevisionAgent(repo)
+    result = await WorkerExecutor(root, agent, state=ExecutionState(root, 1),
                                   worker_id="w", workspaces=pool).execute(
         task, secret, tool_caller=RecordingToolCaller())
     assert result.exit_code == 0
     assert result.baseline_sha == result.commit_sha == task.expected_head_sha
+    assert agent.calls[0][1] is not None and agent.calls[0][1].skill_dirs == (skill.resolve(),)
 
 
 @pytest.mark.parametrize("purpose", ["answer", "revise"])
@@ -631,7 +641,8 @@ async def test_fallback_only_when_execution_is_known_not_to_have_started(
     root, repo, task, secret, pool = revision_workspace
     # A missing conversation must rebuild from the full direct text, not a generated display title.
     task_content = " \nPreserve these original requirements.\n\nKeep every detail.\t\n "
-    task = task.model_copy(update={"session_id": session, "task_content": task_content, "purpose": purpose})
+    task = task.model_copy(update={"session_id": session, "task_content": task_content,
+                                   "purpose": purpose, "coding_agent": "amp"})
     agent = RevisionAgent(repo, behavior)
     state = ExecutionState(root, 1)
     binding = pool.lookup(task.repo, task.flow_id)
@@ -639,7 +650,7 @@ async def test_fallback_only_when_execution_is_known_not_to_have_started(
         job_id=1, flow_id=1, assignment_token="token", task=task,
         workspace=binding.slot_id, generation=binding.generation, model="revision-selected", effort="xhigh",
     )
-    result = await WorkerExecutor(root, agent, state=state, worker_id="w",
+    result = await WorkerExecutor(root, RecordingAgent(), allowed_agents={"amp": agent}, state=state, worker_id="w",
                                    workspaces=pool).execute(task, secret, tool_caller=RecordingToolCaller())
     assert [call[0] for call in agent.calls] == expected
     assert agent.models == (["revision-selected"] if "start" in expected else [])
