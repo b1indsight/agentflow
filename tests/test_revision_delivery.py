@@ -503,9 +503,13 @@ async def test_expired_revision_reconciles_before_resuming(revision_workspace, m
             now += timedelta(hours=25)
             if already_pushed:
                 _git("push", "origin", task.branch, cwd=cwd)
+            else:
+                (cwd / "unfinished.txt").write_text("finish after renewal\n")
             return CodingExecutionResult(session_id, revision_output().model_dump_json(), 0)
-        assert not already_pushed and "Push the existing commit" in prompt
+        assert not already_pushed
         assert context.github.token.get_secret_value() == "replacement"
+        _git("add", "unfinished.txt", cwd=cwd)
+        _git("commit", "-m", "finish after renewal", cwd=cwd)
         _git("push", "origin", task.branch, cwd=cwd)
         return CodingExecutionResult(session_id, revision_output().model_dump_json(), 0)
 
@@ -513,7 +517,8 @@ async def test_expired_revision_reconciles_before_resuming(revision_workspace, m
     renewed = secret.push.model_copy(update={"expires_at": now + timedelta(hours=26), "token": SecretStr("replacement")})
     result = await WorkerExecutor(root, agent, state=state, worker_id="w", workspaces=pool,
                                   renew=AsyncMock(return_value=renewed)).execute(task, secret, tool_caller=RecordingToolCaller())
-    assert result.exit_code == 0 and result.commit_sha == result.remote_sha == original
+    assert result.exit_code == 0 and result.commit_sha == result.remote_sha == await local_commit(repo)
+    assert (result.commit_sha == original) is already_pushed
     assert len(result.invocations) == (1 if already_pushed else 2)
     assert revision_mismatch(task, result) is None
 

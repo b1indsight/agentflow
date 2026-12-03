@@ -288,7 +288,7 @@ INITIAL 使用当前 endpoint 和 token 引用；无当前 broker 的 REVISION/f
 - Git worktree 共享对象库，不共享可写依赖目录。tracked 修改、未知非 ignored 文件、进行中的
   VCS 操作或基线会覆盖缓存时拒绝复用，不使用 reset/clean 丢弃内容。jj 完整副本可复用；
   溢出要求独立 Git seed，只准备 Git worktree，不复制 `.jj`。本策略不提供总字节配额或后台 GC。
-- Agent 运行途中令牌不会改变，长任务的第一次 push 可能因过期失败。等本轮返回后，Worker 按令牌的到期时间换发，再核对远端；需要补推时，在原工作区用新环境恢复原会话。任务已停止、已结束、已改派或租约过期时拒绝换发。直接运行绝对路径 `gh` 也会继承本轮令牌；仍须专用账户/容器/VM 隔离。
+- Agent 运行途中令牌不会改变，长任务的第一次 push 可能因过期失败。等本轮返回后，Worker 按令牌的到期时间换发；交付未完成时，在原工作区用新环境恢复原会话。任务已停止、已结束、已改派或租约过期时拒绝换发。直接运行绝对路径 `gh` 也会继承本轮令牌；仍须专用账户/容器/VM 隔离。
 
 取消时先持久保存停止证据，再清理受管 workspace 的未提交修改和未跟踪文件；原 copy/worktree、
 已推送 commit 和 ignored 缓存保留。成功后才发送 `ExecutionStopped`，

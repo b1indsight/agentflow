@@ -34,10 +34,6 @@ class PendingLocalWork(VcsVerificationError):
     """Local work that the original coding session can reconcile without moving refs."""
 
 
-class UnpublishedCommit(VcsVerificationError):
-    """A successful remote query did not find the expected commit on the branch."""
-
-
 @dataclass(frozen=True)
 class VcsExecutionContext:
     """Facts fixed before CodingAgent mutates a Flow-owned repository."""
@@ -709,7 +705,7 @@ async def _remote_sha(
             raise VcsVerificationError("push", f"remote-ref query failed with exit {code}")
     lines = output.splitlines()
     if not lines:
-        raise UnpublishedCommit("push", f"remote branch {branch!r} is missing")
+        raise VcsVerificationError("push", f"remote branch {branch!r} is missing")
     if len(lines) != 1:
         raise VcsVerificationError("push", f"remote branch {branch!r} is missing or ambiguous")
     return lines[0].split(maxsplit=1)[0]
@@ -717,7 +713,7 @@ async def _remote_sha(
 
 def _outcome(backend: VcsKind, branch: str, commit: str, remote: str) -> VcsOutcome:
     if commit != remote:
-        raise UnpublishedCommit("push", "local commit does not match the remote branch")
+        raise VcsVerificationError("push", "local commit does not match the remote branch")
     return VcsOutcome(
         backend=backend,
         branch=branch,

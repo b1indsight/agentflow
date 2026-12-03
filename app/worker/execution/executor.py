@@ -47,7 +47,6 @@ from app.worker.execution.prompts import (
 from app.worker.execution.skills import clear_skill_links, link_skills
 from app.worker.execution.vcs import (
     PendingLocalWork,
-    UnpublishedCommit,
     VcsExecutionContext,
     VcsVerificationError,
     agent_guidance,
@@ -64,6 +63,7 @@ from app.worker.transport.mcp import FlowToolCaller, WorkerMCP
 
 VCS_VERIFICATION_EXIT_CODE = 65
 INITIAL_CORRECTION_LIMIT = 2
+PUSH_RENEWED = "Your push credential was renewed. Continue the original task."
 
 
 class InitialCodingOutput(BaseModel):
@@ -241,16 +241,12 @@ class WorkerExecutor:
                         return _vcs_failure(
                             session_id, run.last_message, "session", "resume returned a different session",
                         )
-                    result = await self._initial_result(run, vcs_context, mcp)
-                    recovery = ""
-                    if result.exit_code and session_id and capability.expires_at <= utcnow():
+                    expired = bool(session_id) and capability.expires_at <= utcnow()
+                    if expired:
                         capability = await self._credentials(secret, task.repo, assignment)
                         context = replace(context, github=capability)
                         mcp.vcs_context = vcs_context = replace(vcs_context, push_token=capability)
-                        result = await self._initial_result(run, vcs_context, mcp)
-                        if (result.exit_code and corrections < INITIAL_CORRECTION_LIMIT
-                                and mcp.last_result is None and mcp.input_request is None):
-                            recovery, _ = await _push_recovery(vcs_context, run, revision=False)
+                    result = await self._initial_result(run, vcs_context, mcp)
                     # Verification awaits subprocesses; check authority before accepting or resuming.
                     if self.state.assignment is not assignment or self.workspaces.lookup(task.repo, task.flow_id) != binding:
                         raise VcsVerificationError("binding", "assignment changed during completion checks")
@@ -261,12 +257,13 @@ class WorkerExecutor:
                                 f"\n\nCorrection attempts: {corrections}/{INITIAL_CORRECTION_LIMIT}"
                             )
                         return result
-                    correction = build_initial_correction_prompt(
-                        vcs_context, result.failure_stage or "execution",
-                        result.failure_detail or "completion checks failed", mcp.last_result,
-                    )
-                    if recovery:
-                        correction += "\n" + recovery
+                    if expired and mcp.last_result is None and mcp.input_request is None:
+                        correction = PUSH_RENEWED
+                    else:
+                        correction = build_initial_correction_prompt(
+                            vcs_context, result.failure_stage or "execution",
+                            result.failure_detail or "completion checks failed", mcp.last_result,
+                        )
                     corrections += 1
                     logger.info("feeding INITIAL failure back to CodingAgent: stage={} correction={}",
                                 result.failure_stage, corrections)
@@ -290,9 +287,8 @@ class WorkerExecutor:
     async def _initial_result(
         run: CodingExecutionResult, vcs_context: VcsExecutionContext, mcp: WorkerMCP,
     ) -> InitialTaskResult:
-        """Check each turn against the original baseline and the confirmed delivery."""
+        """Verify the final push and return its outcome alongside the original tool receipt."""
         tool_call_id, tool_result = mcp.last_call_id, mcp.last_result
-        tool_vcs_outcome = mcp.last_vcs_outcome
         if run.exit_code != 0:
             return InitialTaskResult(
                 session_id=run.session_id,
@@ -319,13 +315,6 @@ class WorkerExecutor:
                 run.last_message,
                 "delivery",
                 "CodingAgent did not complete flow.open_pr or flow.request_user_input",
-            )
-        if tool_result is not None and (tool_vcs_outcome != outcome or tool_result.head_sha != outcome.commit_sha):
-            return _vcs_failure(
-                run.session_id,
-                run.last_message,
-                "delivery",
-                "VCS outcome changed after flow.open_pr",
             )
         logger.info(
             "verified CodingAgent VCS outcome: backend={} branch={} commit={}",
@@ -419,17 +408,24 @@ class WorkerExecutor:
             result.invocations = self.state.finish_invocation(invocation)
             result.session_id = run.session_id
             result.last_message = run.last_message
+            outcome = None
             if (vcs_context is not None and capability.expires_at <= utcnow() and run.session_id
                     and (result.mode != "resume" or run.session_id == task.session_id)):
                 capability = await self._credentials(secret, task.repo, assignment)
                 vcs_context = replace(vcs_context, push_token=capability)
-                recovery, published = await _push_recovery(vcs_context, run, revision=True)
-                if not published or run.exit_code != 0:
+                if run.exit_code == 0:
+                    try:
+                        output = RevisionCodingOutput.model_validate_json(run.last_message)
+                        outcome = await verify_revision_outcome(vcs_context, output.vcs_backend_used)
+                    except (ValidationError, VcsVerificationError):
+                        # Incomplete delivery can be repaired by the same session.
+                        pass
+                if outcome is None:
                     if self.state.assignment is not assignment or self.workspaces.lookup(task.repo, task.flow_id) != binding:
                         raise VcsVerificationError("binding", "assignment changed during push recovery")
                     session = run.session_id
                     try:
-                        run = await self.code_agent.resume(session, recovery, cwd=workspace, output_schema=schema_path,
+                        run = await self.code_agent.resume(session, PUSH_RENEWED, cwd=workspace, output_schema=schema_path,
                                                            context=replace(context, github=capability))
                     except SessionUnavailable:
                         raise VcsVerificationError("session", "original coding session is unavailable") from None
@@ -461,7 +457,7 @@ class WorkerExecutor:
                 result.commit_sha = answer_sha
             else:
                 assert vcs_context is not None
-                outcome = await verify_revision_outcome(vcs_context, output.vcs_backend_used)
+                outcome = outcome or await verify_revision_outcome(vcs_context, output.vcs_backend_used)
                 result.vcs_backend = outcome.backend
                 result.branch = outcome.branch
                 result.commit_sha = outcome.commit_sha
@@ -475,24 +471,6 @@ class WorkerExecutor:
             if schema_path is not None:
                 schema_path.unlink(missing_ok=True)
         return result
-
-
-async def _push_recovery(context: VcsExecutionContext, run: CodingExecutionResult, *, revision: bool) -> tuple[str, bool]:
-    """Read the frozen target with the new credential before suggesting any write."""
-    try:
-        schema = RevisionCodingOutput if revision else InitialCodingOutput
-        backend = schema.model_validate_json(run.last_message).vcs_backend_used
-    except ValidationError:
-        backend = VcsKind.JJ if (context.repo_path / ".jj").exists() else VcsKind.GIT
-    try:
-        verify = verify_revision_outcome if revision else verify_vcs_outcome
-        await verify(context, backend)
-    except UnpublishedCommit:
-        instruction = (f"Your push credential was renewed. Push the existing commit on {context.branch} to "
-                       f"{context.remote} without force or a new commit. If rejected, report the blocker. "
-                       "Then complete the original delivery and return its requested output.")
-        return instruction, False
-    return "The remote already has the local commit. Do not push again. Return the requested output.", True
 
 
 def _write_output_schema(model: type[RevisionCodingOutput | InitialCodingOutput]) -> Path:
