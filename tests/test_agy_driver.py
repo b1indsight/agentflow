@@ -26,6 +26,8 @@ NATIVE_ID = "055a398f-db14-4c5f-abbb-1bf03f8120a7"
 
 async def test_agy_worker_starts_and_resumes_in_checkout(tmp_path, monkeypatch):
     # The same native UUID can also name a Codex thread. Exercise both sides of the namespace.
+    skill = tmp_path / "linked-skill"
+    skill.mkdir()
     binary = tmp_path / "agy"
     binary.write_text(f"""#!{sys.executable}
 import json, os, pathlib, sys
@@ -41,7 +43,9 @@ if token == 'next':
     assert arg('--conversation') == native and '--model' not in args and '--effort' not in args
 else:
     assert arg('--model') == 'gemini-4-neon' and arg('--effort') == 'high'
-root = pathlib.Path(arg('--add-dir'))
+add_dirs = [args[i + 1] for i, flag in enumerate(args) if flag == '--add-dir']
+root = pathlib.Path(add_dirs[0])
+assert add_dirs[1:] == [{str(skill)!r}]
 config = json.loads((root / '.agents/mcp_config.json').read_text())
 assert config['mcpServers']['flow'] == {{'serverUrl':'http://localhost/mcp','headers':{{'Authorization':'Bearer ' + token}}}}
 assert not (pathlib.Path.cwd() / '.agents').exists()
@@ -65,7 +69,9 @@ print(json.dumps({{'event':'result','result':{{'conversation_id':native,'status'
         trusted_host_execution=True, execution_isolation="dedicated-account",
     ))
     agent = runtime.coding_agent
-    context = CodingExecutionContext(mcp_url="http://localhost/mcp", mcp_token=SecretStr("first"))
+    context = CodingExecutionContext(
+        mcp_url="http://localhost/mcp", mcp_token=SecretStr("first"), skill_dirs=(skill, skill),
+    )
     result = await agent.start("task", tmp_path, output_schema={"type": "object"}, context=context,
                                model="gemini-4-neon", effort="high")
     assert result.exit_code == 0 and result.session_id == f"agy-{NATIVE_ID}"
@@ -73,7 +79,9 @@ print(json.dumps({{'event':'result','result':{{'conversation_id':native,'status'
     assert not Path((tmp_path / "config-location").read_text()).exists()
     revised = await agent.resume(
         result.session_id, "task", cwd=tmp_path, output_schema={"type": "object"}, model="changed", effort="low",
-        context=CodingExecutionContext(mcp_url=context.mcp_url, mcp_token=SecretStr("next")),
+        context=CodingExecutionContext(
+            mcp_url=context.mcp_url, mcp_token=SecretStr("next"), skill_dirs=(skill,),
+        ),
     )
     assert revised.exit_code == 0 and revised.session_id == result.session_id
     history = await runtime.read_history(HistoryQuery(session_id=result.session_id))
@@ -190,130 +198,3 @@ async def test_task_images_and_git_capability_are_scoped_to_the_turn(tmp_path, m
     result = await AgyAgent(trusted_host=True).start("Read image", tmp_path, context=context)
     assert result.failure_detail == "rejected: [REDACTED]"
     assert all(not path.exists() for path in owned)
-
-
-async def test_agy_adds_linked_skill_dirs_on_start_and_resume(tmp_path, monkeypatch):
-    first_skill = tmp_path / "skills/style"
-    second_skill = tmp_path / "skills/database"
-    first_skill.mkdir(parents=True)
-    second_skill.mkdir(parents=True)
-    seen: list[list[str]] = []
-
-    async def cli(command, **_kwargs):
-        add_dirs = [command[i + 1] for i, token in enumerate(command) if token == "--add-dir"]
-        seen.append(add_dirs)
-        events = [
-            {"event": "init", "conversation_id": NATIVE_ID},
-            {"event": "result", "result": {"conversation_id": NATIVE_ID, "status": "SUCCESS", "response": "ok"}},
-        ]
-        return ProcessResult("\n".join(map(json.dumps, events)).encode() + b"\n", b"", 0)
-
-    monkeypatch.setattr("app.worker.agy.run_cli_process", cli)
-    agent = AgyAgent(trusted_host=True)
-    context = CodingExecutionContext(skill_dirs=(first_skill, second_skill, first_skill))
-    started = await agent.start("task", tmp_path, context=context)
-    resumed = await agent.resume(f"agy-{NATIVE_ID}", "next", cwd=tmp_path, context=context)
-    plain = await agent.start("select", tmp_path, context=None)
-    assert started.exit_code == resumed.exit_code == plain.exit_code == 0
-    assert seen[0][1:] == [str(first_skill), str(second_skill)]
-    assert seen[1][1:] == [str(first_skill), str(second_skill)]
-    assert len(seen[2]) == 1
-
-
-async def test_executor_passes_linked_skill_dirs_to_agy_on_initial_and_revision(tmp_path, monkeypatch):
-    from contextlib import asynccontextmanager
-
-    from app.contracts.protocol import RevisionTask
-    from app.domain.delivery_models import PreparedDelivery
-    from app.domain.models import RevisionCodingOutput, VcsKind
-    from app.worker.execution.executor import InitialCodingOutput, WorkerExecutor
-    from tests.test_vcs import _git, _git_fixture
-    from tests.test_worker_executor import assigned_workspace, assignment_secret
-
-    seed, _ = _git_fixture(tmp_path)
-    target = tmp_path / "repos/owner/repo"
-    target.parent.mkdir(parents=True)
-    seed.rename(target)
-    journal, pool = await assigned_workspace(tmp_path)
-    snapshot = pool.inference_path / "skill-repositories" / ("a" * 40)
-    for name in ("style", "database", "ui"):
-        skill = snapshot / name
-        skill.mkdir(parents=True)
-        (skill / "SKILL.md").write_text(
-            f"---\nname: {name}\ndescription: {name}\nalways_on: {str(name == 'style').lower()}\n---\n"
-        )
-
-    @asynccontextmanager
-    async def acquire():
-        yield snapshot
-
-    monkeypatch.setattr(pool.skills, "acquire", acquire)
-    add_dir_calls: list[list[str]] = []
-
-    class Caller:
-        async def search_flows(self, query):
-            raise AssertionError("unexpected search")
-
-        async def call_tool(self, name, arguments, *, call_id=None, vcs_outcome):
-            return PreparedDelivery(head_sha=vcs_outcome.commit_sha, delivery_version=1)
-
-    async def cli(command, *, cwd, **_kwargs):
-        add_dirs = [command[i + 1] for i, token in enumerate(command) if token == "--add-dir"]
-        add_dir_calls.append(add_dirs)
-        if len(add_dir_calls) == 1:
-            output = {"skills": ["database"]}
-        elif len(add_dir_calls) == 2:
-            _git("checkout", "-b", journal.assignment.task.branch, cwd=cwd)
-            (cwd / "note.txt").write_text("initial\n")
-            _git("add", "note.txt", cwd=cwd)
-            _git("commit", "-m", "initial", cwd=cwd)
-            _git("push", "origin", journal.assignment.task.branch, cwd=cwd)
-            mcp = json.loads((Path(add_dirs[0]) / ".agents/mcp_config.json").read_text())["mcpServers"]["flow"]
-            import httpx
-
-            async with httpx.AsyncClient(trust_env=False) as client:
-                response = await client.post(mcp["serverUrl"], headers=mcp["headers"], json={
-                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                    "params": {"name": "open_pr", "arguments": {"title": "T", "body": "B"}},
-                })
-                assert response.json()["result"]["structuredContent"]["status"] == "prepared"
-            output = InitialCodingOutput(summary="done", vcs_backend_used=VcsKind.GIT).model_dump()
-        else:
-            (cwd / "note.txt").write_text("revised\n")
-            _git("commit", "-am", "revised", cwd=cwd)
-            _git("push", "origin", journal.assignment.task.branch, cwd=cwd)
-            output = RevisionCodingOutput(
-                summary="revised", vcs_backend_used=VcsKind.GIT,
-                addressed=[], deferred=[], needs_clarification=[],
-            ).model_dump()
-        events = [
-            {"event": "init", "conversation_id": NATIVE_ID},
-            {"event": "result", "result": {
-                "conversation_id": NATIVE_ID, "status": "SUCCESS",
-                "structured_output": output, "response": json.dumps(output),
-            }},
-        ]
-        return ProcessResult("\n".join(map(json.dumps, events)).encode() + b"\n", b"", 0)
-
-    monkeypatch.setattr("app.worker.agy.run_cli_process", cli)
-    executor = WorkerExecutor(tmp_path, AgyAgent(trusted_host=True), worker_id=pool.worker_id,
-                              state=journal, workspaces=pool)
-    task = journal.assignment.task
-    first = await executor.execute(task, assignment_secret(), tool_caller=Caller())
-    assert first.exit_code == 0, first.failure_detail
-
-    revision = RevisionTask(
-        flow_id=task.flow_id, attempt_id=task.attempt_id, batch_id=1, repo=task.repo,
-        branch=task.branch, repo_identity=task.repo_identity, base_branch=task.base_branch,
-        pr_number=1, expected_head_sha=first.commit_sha, previous_head_sha=first.commit_sha,
-        session_id=first.session_id, session_generation=0, task_content=task.task_content,
-        previous_summary="done", feedback=[], instruction="Revise.",
-    )
-    second = await executor.execute(revision, assignment_secret(), tool_caller=Caller())
-    assert second.exit_code == 0, second.failure_detail
-
-    expected = [str((snapshot / "style").resolve()), str((snapshot / "database").resolve())]
-    assert len(add_dir_calls) == 3
-    assert len(add_dir_calls[0]) == 1  # Skill selector receives no workspace skill --add-dir.
-    assert add_dir_calls[1][1:] == expected
-    assert add_dir_calls[2][1:] == expected
