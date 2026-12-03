@@ -60,6 +60,34 @@ def test_archive_versions_snapshots_and_prior_interactions(store):
         archive.page(flow.id + 1, cursor=before.next_cursor, limit=20)
 
 
+def test_worker_slot_uses_recovered_version_without_changing_message_time(store):
+    flow = store.flows.create_flow("octo/repo", 7, 1)
+    archive = ActivityStore(store._db)
+
+    def message(slot, body, second):
+        timestamp = flow.created_at + timedelta(seconds=second)
+        return Observation(key=f"worker:{slot}", source="worker", kind="message", author="assistant",
+                           body=body, occurred_at=timestamp, updated_at=timestamp)
+
+    # The recovered middle message predates the C previously published in its slot.
+    c = message(1, "C", 2)
+    archive.append(flow.id, message(0, "A", 0))
+    archive.append(flow.id, c)
+    old = archive.page(flow.id)
+    b = message(1, "B", 1)
+    archive.append(flow.id, b)
+    archive.append(flow.id, message(2, "C", 2))
+    recovered = archive.page(flow.id, since=old.snapshot)
+    assert [i.body for i in recovered.items] == ["A", "B", "C"]
+    assert recovered.items[1].occurred_at == recovered.items[1].updated_at == b.occurred_at
+    assert recovered.items[1].previous_version == old.items[1].version
+    assert recovered.changes["edited"] == 1
+    assert archive.page(flow.id, snapshot=old.snapshot).items == old.items
+    assert archive.append(flow.id, c) and not archive.append(flow.id, c)
+    restored = archive.page(flow.id).items[1]
+    assert restored.body == "C" and restored.previous_version == recovered.items[1].version
+
+
 def test_activity_tail_resumes_in_latest_or_explicit_snapshot(store):
     # A late observation can fall before the reader's EOF while another arrives after it.
     flow = store.flows.create_flow("octo/repo", 7, 1)

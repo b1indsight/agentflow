@@ -13,7 +13,7 @@ from mdit_py_plugins.footnote import footnote_plugin
 
 from app.contracts.conversation import HistoryPage
 from app.contracts.files import FileFailure
-from app.worker.execution.amp_agent import AmpAttachment
+from app.worker.amp import AmpAttachment
 from app.worker.execution.prompts import revision_markdown_parts
 
 MAX_LOCAL_FILES = 16
@@ -225,8 +225,6 @@ async def link_history(
                 continue
             previous = item.content.text
             text = previous[:start] + links[path] + previous[end:]
-            if len(text) > 8192:
-                continue
             before = len(item.model_dump_json().encode())
             item.content.text = text
             after = len(item.model_dump_json().encode())

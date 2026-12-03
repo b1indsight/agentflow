@@ -5,6 +5,7 @@ import type {
   ContentPage,
   FlowDetail,
   FlowPage,
+  FlowStatus,
   FlowTarget,
   FlowTargetPage,
   InferenceNoticePage,
@@ -269,8 +270,52 @@ export function createFailure(error: unknown): {
       "无法确认 Flow 是否已创建。请先清空筛选、刷新看板核对；再次创建可能重复。此处不会自动重发。",
   };
 }
-export const getFlow = (id: number, signal?: AbortSignal) =>
-  api<FlowDetail>(`/api/flows/${id}`, {}, signal);
+/** Share one replay cursor between list updates and the currently open detail. */
+export function subscribeFlowEvents({
+  openFlowId,
+  refreshList,
+  refreshDetail,
+  applyStatus,
+}: {
+  openFlowId: () => number | null;
+  refreshList: () => void;
+  refreshDetail: () => void;
+  applyStatus: (id: number, status: FlowStatus) => void;
+}) {
+  const events = new EventSource("/api/flow-events");
+  let initialized = false;
+  const snapshot = () => {
+    initialized = true;
+    refreshList();
+  };
+  events.addEventListener("ready", () => {
+    snapshot();
+    if (openFlowId() !== null) refreshDetail();
+  });
+  events.onerror = () => {
+    if (!initialized) snapshot(); // Keep the initial list usable without SSE.
+  };
+  const changed = (event: MessageEvent<string>) => {
+    const {
+      flow_id,
+      payload,
+    }: {
+      flow_id: number;
+      payload: { status?: FlowStatus | null };
+    } = JSON.parse(event.data);
+    if (payload.status) applyStatus(flow_id, payload.status);
+  };
+  events.addEventListener("flow.status.v1", changed);
+  events.addEventListener("flow.job.finished.v2", changed);
+  events.addEventListener("flow.detail.v1", (event: MessageEvent<string>) => {
+    const { flow_id }: { flow_id: number } = JSON.parse(event.data);
+    if (flow_id === openFlowId()) refreshDetail();
+  });
+  return events;
+}
+
+export const getFlow = (id: number, signal?: AbortSignal, sync = true) =>
+  api<FlowDetail>(`/api/flows/${id}`, sync ? {} : { sync: false }, signal);
 export const archiveFlow = (id: number, expectedAttemptId: number) =>
   api<FlowDetail>(`/api/flows/${id}/archive`, {}, undefined, {
     method: "POST",

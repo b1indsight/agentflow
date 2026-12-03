@@ -4,6 +4,7 @@ import {
   type ReactNode,
   useCallback,
   useEffect,
+  useEffectEvent,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -35,6 +36,7 @@ import {
   retryFlow,
   retryFailureMessage,
   roundFailureMessage,
+  subscribeFlowEvents,
 } from "./api";
 import {
   ActivityMarkdown,
@@ -309,6 +311,7 @@ function Detail({
   counts,
   load,
   refresh,
+  detailRevision,
   onChanged,
   onBack,
 }: {
@@ -319,6 +322,7 @@ function Detail({
   counts: Record<Phase, number>;
   load: (p?: Phase) => void;
   refresh: number;
+  detailRevision: number;
   onChanged: (flow: FlowDetail) => void;
   onBack: () => void;
 }) {
@@ -489,6 +493,7 @@ function Detail({
         summary={summary}
         tab={tab}
         refresh={refresh}
+        detailRevision={detailRevision}
         onChanged={onChanged}
         onBack={onBack}
         nav={nav}
@@ -503,6 +508,7 @@ function DetailPanel({
   summary,
   tab,
   refresh,
+  detailRevision,
   onChanged,
   onBack,
   nav,
@@ -512,16 +518,19 @@ function DetailPanel({
   summary?: FlowSummary;
   tab: Tab;
   refresh: number;
+  detailRevision: number;
   onChanged: (flow: FlowDetail) => void;
   onBack: () => void;
   nav: boolean;
   onNav: () => void;
 }) {
   const [freshFlow, setFlow] = useState<FlowDetail | null>(null),
-    [error, setError] = useState("");
+    [syncError, setSyncError] = useState(""),
+    [projectionError, setProjectionError] = useState("");
+  const error = syncError ? `来源同步失败：${syncError}` : projectionError;
   // A previously visited conversation can mount while its mutable detail revalidates.
   const flow = freshFlow ?? (tab === "conversation" ? summary : null);
-  const showDetail = !!flow && !error;
+  const showDetail = !!flow;
   const [pending, setPending] = useState<
     "archive" | "resume" | "retry" | "agent-task" | null
   >(null);
@@ -540,6 +549,13 @@ function DetailPanel({
       mounted.current = false;
     };
   }, []);
+  const acceptedVersion = useRef(-1);
+  const acceptDetail = (value: FlowDetail) => {
+    if (value.state_version < acceptedVersion.current) return;
+    acceptedVersion.current = value.state_version;
+    if (mounted.current) setFlow(value);
+    onChanged(value);
+  };
   const submit = async (action: "archive" | "resume" | "retry") => {
     // Fence all writes synchronously, before React renders disabled buttons.
     if (writing.current || !flow || flow.history_only) return;
@@ -554,11 +570,8 @@ function DetailPanel({
         : action === "resume"
           ? resumeFlow(id, flow.current_attempt_id)
           : archiveFlow(id, flow.current_attempt_id));
-      onChanged(value);
+      acceptDetail(value);
       if (mounted.current) {
-        setFlow((prior) =>
-          prior && prior.state_version > value.state_version ? prior : value,
-        );
         setWriteNotice(
           action === "retry"
             ? "重试请求已受理，请查看当前动作及执行记录。"
@@ -811,20 +824,45 @@ function DetailPanel({
       window.removeEventListener("resize", update);
     };
   }, [id, tab, Boolean(flow)]);
+  const latestRead = useRef<AbortSignal | null>(null);
+  const readDetail = useEffectEvent((signal: AbortSignal, sync: boolean) => {
+    latestRead.current = signal;
+    if (sync) setSyncError("");
+    void getFlow(id, signal, sync).then(
+      (value) => {
+        if (signal.aborted || !mounted.current) return;
+        if (signal === latestRead.current) setProjectionError("");
+        acceptDetail(value);
+      },
+      (e) => {
+        if (signal.aborted || !mounted.current) return;
+        if (sync) setSyncError(e.message);
+        else if (signal === latestRead.current) setProjectionError(e.message);
+      },
+    );
+  });
+  const explicitRead = useRef<{
+    id: number;
+    refresh: number;
+    controller: AbortController;
+  } | null>(null);
   useEffect(() => {
-    const c = new AbortController();
-    setError("");
-    void getFlow(id, c.signal)
-      .then((value) => {
-        if (c.signal.aborted) return;
-        setFlow((prior) =>
-          prior && prior.state_version > value.state_version ? prior : value,
-        );
-        onChanged(value);
-      })
-      .catch((e) => !c.signal.aborted && setError(e.message));
-    return () => c.abort();
+    // Source sync belongs to the owner's action. Keep it through effect replay
+    // or navigation; only a subsequent explicit refresh supersedes it.
+    const prior = explicitRead.current;
+    if (prior?.id === id && prior.refresh === refresh) return;
+    prior?.controller.abort();
+    const controller = new AbortController();
+    explicitRead.current = { id, refresh, controller };
+    readDetail(controller.signal, true);
   }, [id, refresh]);
+  const openingRevision = useRef(detailRevision);
+  useEffect(() => {
+    if (detailRevision === openingRevision.current) return;
+    const controller = new AbortController();
+    readDetail(controller.signal, false);
+    return () => controller.abort();
+  }, [id, detailRevision]);
   const moreJobs = (reset = false) => {
     if (!reset && (!jobMore || jobsBusy.current)) return;
     jobsRequest.current?.abort();
@@ -925,6 +963,11 @@ function DetailPanel({
                 <ChevronDown />
               </button>
             </div>
+          )}
+          {error && (
+            <p role="alert" className="my-2 wrap-anywhere text-destructive">
+              刷新 Flow 失败：{error}
+            </p>
           )}
           <div className="detail-head-full" hidden={compactHead}>
             <button
@@ -1091,7 +1134,7 @@ function DetailPanel({
                                   </>
                                 ) : flow.lifecycle === "finalizing" ? (
                                   <p>
-                                    正在结束本次执行。停止确认、结果对账及收尾未完成前不会归档，请刷新查看进展。
+                                    正在结束本次执行。停止确认、结果对账及收尾完成后才会归档。
                                   </p>
                                 ) : (
                                   <Button
@@ -1339,15 +1382,8 @@ function DetailPanel({
                   requestId,
                   files,
                 );
-                onChanged(value);
-                if (mounted.current) {
-                  setAcceptedInputs((count) => count + 1);
-                  setFlow((prior) =>
-                    prior && prior.state_version > value.state_version
-                      ? prior
-                      : value,
-                  );
-                }
+                acceptDetail(value);
+                if (mounted.current) setAcceptedInputs((count) => count + 1);
               } finally {
                 writing.current = false;
                 if (mounted.current) setPending(null);
@@ -1759,6 +1795,7 @@ export default function App() {
     [settingsRefresh, setSettingsRefresh] = useState(0),
     [boardStarted, setBoardStarted] = useState(!current.settings),
     [mobilePhase, setMobilePhase] = useState<Phase>("running"),
+    [detailRevision, setDetailRevision] = useState(0),
     [boardRevision, setBoardRevision] = useState(0),
     [pages, setColumns] = useState(blank),
     [pageCounts, setCounts] = useState(
@@ -1920,46 +1957,35 @@ export default function App() {
         if (!c.signal.aborted) requests.delete(phase);
       });
   };
+  const openFlowId = useEffectEvent(() => current.id);
   useEffect(() => {
     if (!boardStarted) return;
-    let initialized = false;
-    const snapshot = () => {
-      initialized = true;
-      setUpdates(new Map());
-      load();
-    };
-    const events = new EventSource("/api/flow-events");
-    events.addEventListener("ready", snapshot); // Only a new or invalid cursor needs a snapshot.
-    events.onerror = () => {
-      if (!initialized) snapshot(); // Keep manual reads usable without SSE.
-    };
-    const onStatus = (event: MessageEvent<string>) => {
-      const {
-        flow_id,
-        payload: { status },
-      }: { flow_id: number; payload: { status: FlowStatus | null } } =
-        JSON.parse(event.data);
-      if (!status) return;
-      boardRequests.current.forEach(({ changed }) => {
-        if (supersedes(status, changed.get(flow_id)))
-          changed.set(flow_id, status);
-      });
-      setColumns((prior) => {
-        let next = prior;
-        for (const [phase] of phases) {
-          const col = prior[phase];
-          const index = col.items.findIndex((row) => row.id === flow_id);
-          if (index < 0 || !supersedes(status, col.items[index].status))
-            continue;
-          const items = col.items.slice();
-          items[index] = { ...items[index], status };
-          next = { ...next, [phase]: { ...col, items } };
-        }
-        return next;
-      });
-    };
-    events.addEventListener("flow.status.v1", onStatus);
-    events.addEventListener("flow.job.finished.v2", onStatus);
+    const events = subscribeFlowEvents({
+      openFlowId,
+      refreshList: () => {
+        setUpdates(new Map());
+        load();
+      },
+      refreshDetail: () => setDetailRevision((revision) => revision + 1),
+      applyStatus: (id, status) => {
+        boardRequests.current.forEach(({ changed }) => {
+          if (supersedes(status, changed.get(id))) changed.set(id, status);
+        });
+        setColumns((prior) => {
+          let next = prior;
+          for (const [phase] of phases) {
+            const col = prior[phase];
+            const index = col.items.findIndex((row) => row.id === id);
+            if (index < 0 || !supersedes(status, col.items[index].status))
+              continue;
+            const items = col.items.slice();
+            items[index] = { ...items[index], status };
+            next = { ...next, [phase]: { ...col, items } };
+          }
+          return next;
+        });
+      },
+    });
     return () => {
       events.close();
       boardRequests.current.forEach(({ controller }) => controller.abort());
@@ -2040,7 +2066,8 @@ export default function App() {
               if (current.settings) setSettingsRefresh((x) => x + 1);
               else {
                 if (current.id) setRefresh((x) => x + 1);
-                setBoardRevision((x) => x + 1);
+                setUpdates(new Map());
+                load();
               }
             }}
           >
@@ -2062,6 +2089,7 @@ export default function App() {
           counts={counts}
           load={load}
           refresh={refresh}
+          detailRevision={detailRevision}
           onChanged={({
             task_content,
             workspace_diff,

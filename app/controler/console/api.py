@@ -140,10 +140,11 @@ async def events(request: Request) -> StreamingResponse:
 
 
 @router.get("/flows/{flow_id}", response_model=FlowDetail)
-async def detail(request: Request, flow_id: FlowId) -> FlowDetail:
+async def detail(request: Request, flow_id: FlowId, sync: bool = True) -> FlowDetail:
     runtime: ServerRuntime = request.app.state.runtime
     store = ConsoleStore(runtime.database)
-    await runtime.console.db(partial(store.request_sync, flow_id))
+    if sync:
+        await runtime.console.db(partial(store.request_sync, flow_id))
     return await runtime.console.db(partial(store.detail, flow_id))
 
 

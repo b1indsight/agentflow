@@ -1,4 +1,10 @@
-import { expect, test, type Locator, type Page } from "@playwright/test";
+import {
+  expect,
+  test,
+  type Locator,
+  type Page,
+  type Route,
+} from "@playwright/test";
 import type {
   ActivityItem,
   ActivityPage,
@@ -82,7 +88,7 @@ async function mockFlows(page: Page, current: () => FlowDetail[]) {
       },
     });
   });
-  await page.route(/\/api\/flows\/\d+$/, (route) => {
+  await page.route(/\/api\/flows\/\d+(?:\?sync=false)?$/, (route) => {
     const id = Number(
       new URL(route.request().url()).pathname.split("/").at(-1),
     );
@@ -1538,6 +1544,226 @@ test("overview identifies coding paused without a PR", async ({ page }) => {
   await card.screenshot({
     path: "../../../.amp/in/artifacts/paused-action.png",
   });
+});
+
+test("open Flow overview follows its SSE events and resynchronizes on ready", async ({
+  page,
+}) => {
+  // Claims and start confirmations can change only the detail. A missed completion
+  // on reconnect must also replace the actions without unmounting the owner's draft.
+  let selected: FlowDetail = {
+    ...flow,
+    action: "initial:running",
+    reason: "等待 Worker 确认开始",
+    next_condition: "等待执行确认",
+    sources: [],
+  };
+  const sibling = { ...selected, id: 43, title: "另一个 Flow" };
+  await mockFlows(page, () => [selected, sibling]);
+  let holdOpening!: (route: Route) => void;
+  const opening = new Promise<Route>((resolve) => (holdOpening = resolve));
+  await page.route("**/api/flows/42", holdOpening, { times: 1 });
+  const detailReads: (string | null)[] = [];
+  page.on("request", (request) => {
+    const url = new URL(request.url());
+    if (url.pathname === "/api/flows/42")
+      detailReads.push(url.searchParams.get("sync"));
+  });
+  let connected!: (route: Route) => void;
+  const connection = () =>
+    new Promise<Route>((resolve) => {
+      connected = resolve;
+    });
+  let next = connection();
+  await page.route("**/api/flow-events", (route) => connected(route));
+  let cursor = 0;
+  const send = async (event: string, data: object) => {
+    const route = await next;
+    next = connection();
+    await route.fulfill({
+      contentType: "text/event-stream",
+      body: `retry: 10\nid: ${++cursor}\nevent: ${event}\ndata: ${JSON.stringify(data)}\n\n`,
+    });
+  };
+  await page.goto("/#flow/42/overview", { waitUntil: "domcontentloaded" });
+  const card = page.locator(".execution-summary");
+  const draft = page.locator(".flow-input textarea");
+  // Ready must leave the opening source sync alive while the projection advances.
+  const delayed = await opening;
+  const original = selected;
+  selected = { ...selected, state_version: 3, reason: "等待领取确认" };
+  await send("ready", {});
+  await expect(card).toContainText(selected.reason);
+  expect(detailReads).toEqual([null, "false"]);
+  const openingRequest = delayed.request();
+  expect(openingRequest.failure()).toBeNull();
+  await Promise.all([
+    page.waitForEvent(
+      "requestfinished",
+      (request) => request === openingRequest,
+    ),
+    delayed.fulfill({ json: original }),
+  ]);
+  expect(openingRequest.failure()).toBeNull();
+  await draft.fill("保留这段草稿");
+  await send("flow.status.v1", {
+    flow_id: sibling.id,
+    payload: {
+      status: {
+        lifecycle: "blocked",
+        updated_at: "2026-10-18T00:00:00Z",
+        current_attempt_id: sibling.current_attempt_id,
+        archive_reason: null,
+      },
+    },
+  });
+  await expect(page.locator(".phase-blocked.rail-group .flow-tab")).toHaveText(
+    sibling.title,
+  );
+  expect(detailReads).toEqual([null, "false"]);
+  // The sibling update has rendered without another detail read to mask a stale overwrite.
+  await expect(card).toContainText(selected.reason);
+  await expect(card).not.toContainText(original.reason);
+
+  selected = {
+    ...selected,
+    state_version: 4,
+    reason: "初始编码正在执行",
+    next_condition: "等待 Worker 返回执行结果",
+  };
+  await send("flow.detail.v1", { flow_id: flow.id, payload: {} });
+  await expect(card).toContainText(selected.reason);
+  await expect(card).toContainText(selected.next_condition);
+
+  selected = { ...blockedFlow, state_version: 5 };
+  await send("flow.detail.v1", { flow_id: flow.id, payload: {} });
+  await expect(card.getByRole("heading")).toHaveText(selected.action);
+  await expect(card).toContainText(selected.reason);
+  await expect(card).toContainText(selected.next_condition);
+  await expect(card.getByRole("button", { name: "重试" })).toBeVisible();
+  await expect(page.locator(".detail-head .badge")).toHaveText("受阻");
+
+  await page.route(
+    "**/api/flows/42?sync=false",
+    (route) => route.fulfill({ status: 503 }),
+    { times: 1 },
+  );
+  await send("flow.detail.v1", { flow_id: flow.id, payload: {} });
+  await expect(page.getByRole("alert")).toContainText("刷新 Flow 失败");
+  await expect(card.getByRole("button", { name: "重试" })).toBeVisible();
+  selected = { ...archivedFlow, state_version: 2 };
+  await send("flow.detail.v1", { flow_id: flow.id, payload: {} });
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  await expect(card.getByRole("heading")).toHaveText(blockedFlow.action);
+  selected = { ...archivedFlow, state_version: 6 };
+  await send("ready", {});
+  await expect(card.getByRole("heading")).toHaveText("已归档 · 成功");
+  await expect(card.getByRole("button", { name: "重新开工" })).toBeVisible();
+  await expect(card.getByRole("button", { name: "重试" })).toHaveCount(0);
+  await expect(draft).toHaveValue("保留这段草稿");
+  await (await next).fulfill({ status: 204 });
+});
+
+for (const command of ["retry", "agent-tasks"]) {
+  test(`a delayed ${command} response preserves the newer SSE detail`, async ({
+    page,
+  }) => {
+    // Recovery can clear backoff while the owner is still waiting for a command receipt.
+    let selected = blockedFlow;
+    await mockFlows(page, () => [selected]);
+    let emit!: () => void;
+    const commandStarted = new Promise<void>((resolve) => (emit = resolve));
+    await page.route("**/api/flow-events", async (route) => {
+      await commandStarted;
+      await route.fulfill({
+        contentType: "text/event-stream",
+        body: 'retry: 60000\nevent: flow.detail.v1\ndata: {"flow_id":42,"payload":{}}\n\n',
+      });
+    });
+    let release!: () => void;
+    const delayed = new Promise<void>((resolve) => (release = resolve));
+    await page.route(`**/api/flows/42/${command}`, async (route) => {
+      selected = {
+        ...blockedFlow,
+        state_version: blockedFlow.state_version + 1,
+        reason: "校验退避已结束",
+        next_condition: "等待写入确认",
+      };
+      emit();
+      await delayed;
+      await route.fulfill({ json: blockedFlow });
+    });
+    await page.goto("/#flow/42/overview", { waitUntil: "domcontentloaded" });
+    const card = page.locator(".execution-summary");
+    await expect(card).toContainText(blockedFlow.reason);
+    if (command === "retry") {
+      await card.getByRole("button", { name: "重试" }).click();
+    } else {
+      await page.locator(".flow-input textarea").fill("继续执行");
+      await page.getByRole("button", { name: "发送", exact: true }).click();
+    }
+    await expect(card).toContainText("校验退避已结束");
+    release();
+    if (command === "retry")
+      await expect(card.getByRole("status")).toContainText("重试请求已受理");
+    else
+      await expect(
+        page.getByRole("button", { name: "消息已记录" }),
+      ).toBeVisible();
+    await expect(card).toContainText(selected.reason);
+    await expect(card).toContainText(selected.next_condition);
+  });
+}
+
+test("a manual source sync failure survives a successful ready refresh", async ({
+  page,
+}) => {
+  let selected = blockedFlow;
+  await mockFlows(page, () => [selected]);
+  // Simulate loss of the replay cursor on the existing connection during a toolbar refresh.
+  let emitReady!: () => void;
+  const ready = new Promise<void>((resolve) => (emitReady = resolve));
+  let connections = 0;
+  await page.route("**/api/flow-events", async (route) => {
+    connections++;
+    await ready;
+    await route.fulfill({
+      contentType: "text/event-stream",
+      body: "retry: 60000\nevent: ready\ndata: {}\n\n",
+    });
+  });
+  await page.goto("/#flow/42/overview", { waitUntil: "domcontentloaded" });
+  const card = page.locator(".execution-summary");
+  await expect(card).toContainText(selected.reason);
+  await expect.poll(() => connections).toBeGreaterThan(0);
+  const originalConnections = connections;
+  let holdProjection!: (route: Route) => void;
+  const projection = new Promise<Route>(
+    (resolve) => (holdProjection = resolve),
+  );
+  await page.route("**/api/flows/42?sync=false", holdProjection, { times: 1 });
+  await page.route(
+    "**/api/flows/42",
+    async (route) => {
+      emitReady();
+      await projection;
+      await route.fulfill({ status: 503 });
+    },
+    { times: 1 },
+  );
+  const refresh = page.getByRole("button", { name: "刷新当前视图" });
+  await refresh.click();
+  const alert = page.getByRole("alert");
+  await expect(alert).toContainText("503");
+  selected = { ...selected, state_version: 3, reason: "已重新读取本地状态" };
+  await (await projection).fulfill({ json: selected });
+  await expect(card).toContainText(selected.reason);
+  await expect(alert).toContainText("503");
+  selected = { ...selected, state_version: 4, reason: "来源同步请求已受理" };
+  await refresh.click();
+  await expect(card).toContainText(selected.reason);
+  await expect(alert).toHaveCount(0);
+  expect(connections).toBe(originalConnections);
 });
 
 for (const query of ["", "is:active"]) {
@@ -5836,6 +6062,20 @@ test("mobile detail header contracts to one line without losing reading position
     e.scrollTop = 420;
   });
   await expect(head).not.toHaveClass(/compact/);
+
+  // A refresh failure must be readable without expanding the mobile header.
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(head).toHaveClass(/compact/);
+  await page.route(
+    "**/api/flows/42",
+    (route) => route.fulfill({ status: 503 }),
+    {
+      times: 1,
+    },
+  );
+  await page.getByRole("button", { name: "刷新当前视图" }).click();
+  await expect(head.getByRole("alert")).toBeVisible();
+  await expect(head).toHaveClass(/compact/);
 });
 
 test("detail Inbox combines manual work with pagination, navigation, filtering and refresh", async ({
@@ -7329,7 +7569,7 @@ for (const width of [1440, 390]) {
     await page.goto("/console/#flow/42/conversation");
     const conversation = page.getByRole("tab", { name: "会话", exact: true });
     if (width === 1440) {
-      // A failed refresh replaces the detail header even though the Flow data is retained.
+      // A failed refresh keeps the tabs and lets the toolbar retry in place.
       await expect(conversation).toBeVisible();
       await page.route(
         "**/api/flows/42",
@@ -7338,9 +7578,8 @@ for (const width of [1440, 390]) {
       );
       const refresh = page.getByRole("button", { name: "刷新当前视图" });
       await refresh.click();
-      await expect(
-        page.getByText("无法读取 Flow", { exact: true }),
-      ).toBeVisible();
+      await expect(page.getByRole("alert")).toContainText("刷新 Flow 失败");
+      await expect(conversation).toBeVisible();
       await refresh.click();
       await expect(conversation).toBeVisible();
       // Measure the detail, not the viewport: the task rail takes part of the width.

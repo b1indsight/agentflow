@@ -62,7 +62,7 @@ from app.contracts.validation import RejectedMessage
 from app.domain.inference_models import InferenceCapability
 from app.domain.models import WorkspaceInventory
 from app.inference.transport import WorkerInferenceCallbacks
-from app.worker.execution.amp_agent import AmpCodingAgent
+from app.worker.amp import AmpCodingAgent
 from app.worker.execution.lifecycle import WorkerProtocolError
 from app.worker.execution.workspaces import RepositoryProvisionError
 

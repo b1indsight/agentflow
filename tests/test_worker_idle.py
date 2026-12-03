@@ -9,9 +9,9 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from app.worker.execution.agy import AgyAgent
-from app.worker.execution.amp_agent import AmpCodingAgent
-from app.worker.execution.codex import CodexAgent
+from app.worker.agy import AgyAgent
+from app.worker.amp import AmpCodingAgent
+from app.worker.codex import CodexAgent
 from app.worker.execution.idle import wait_for_inactivity
 from tests.test_amp_driver import THREAD, stream
 
@@ -32,7 +32,7 @@ async def test_cli_partial_output_renews_idle_timeout(monkeypatch, tmp_path, bac
         return await supervisor(["-c", script], **kwargs)
 
     if backend == "amp":
-        monkeypatch.setattr("app.worker.execution.amp_agent.AMP_BIN", sys.executable)
+        monkeypatch.setattr("app.worker.amp.AMP_BIN", sys.executable)
         monkeypatch.setattr(AmpCodingAgent, "run_process", staticmethod(fake_cli))
     else:
         monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_cli)
@@ -49,7 +49,7 @@ async def test_silent_cli_reports_timeout_even_after_process_exit(monkeypatch, t
     process.stderr.feed_data(b"last progress")
     monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=process))
     monkeypatch.setattr("app.worker.execution.cli_process.stop_process", AsyncMock())
-    monkeypatch.setattr("app.worker.execution.codex.os.killpg", lambda *_args: None)
+    monkeypatch.setattr("app.worker.codex.os.killpg", lambda *_args: None)
     agent = {"amp": AmpCodingAgent, "codex": CodexAgent, "agy": AgyAgent}[backend](trusted_host=True, timeout=0.01)
     session = {"amp": THREAD, "codex": "session-1", "agy": THREAD.replace("T-", "agy-")}[backend]
     result = await agent.resume(session, "task", cwd=tmp_path)
@@ -77,11 +77,11 @@ time.sleep(60)
 """)
     cli.chmod(0o700)
     if backend == "amp":
-        monkeypatch.setattr("app.worker.execution.amp_agent.AMP_BIN", str(cli))
+        monkeypatch.setattr("app.worker.amp.AMP_BIN", str(cli))
         monkeypatch.setattr("app.worker.execution.cli_process.TERMINATION_GRACE", 0.1)
         run = AmpCodingAgent(trusted_host=True, timeout=2).resume(sid, "task", cwd=tmp_path)
     else:
-        monkeypatch.setattr("app.worker.execution.codex.CODEX_BIN", str(cli))
+        monkeypatch.setattr("app.worker.codex.CODEX_BIN", str(cli))
         run = CodexAgent(trusted_host=True, timeout=2).start("task", tmp_path)
     task = asyncio.create_task(run)
     pidfile = tmp_path / "child.pid"

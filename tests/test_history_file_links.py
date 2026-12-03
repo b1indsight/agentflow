@@ -12,9 +12,9 @@ from app.contracts.conversation import HistoryPage, HistoryQuery
 from app.contracts.files import FileFailure
 from app.persistence.activity import ActivityStore
 from app.persistence.console import ConsoleStore
+from app.worker.amp import AmpCodingAgent, AmpProcessResult
+from app.worker.codex import CodexAgent
 from app.worker.config import WorkerSettings
-from app.worker.execution.amp_agent import AmpCodingAgent, AmpProcessResult
-from app.worker.execution.codex import CodexAgent
 from app.worker.execution.prompts import build_revision_retry_prompt
 from app.worker.runtime import WorkerRuntime
 from tests.test_conversation_history import AMP_SESSION, SESSION, message, rollout
@@ -220,7 +220,7 @@ async def test_expanding_short_links_never_overflows_item_or_page(worker, tmp_pa
     rollout(tmp_path / "codex", [message("assistant", text), message("user", "[ok](/x)")])
     monkeypatch.setattr(worker, "register_file", AsyncMock(return_value=LINK))
     page = await worker.read_history(HistoryQuery(session_id=SESSION))
-    assert page.items[0].content.text == text
+    assert page.items[0].content.text == text.replace("(/x)", f"({LINK}#name=x)")
     assert page.items[1].content.text == f"[ok]({LINK}#name=x)"
     assert not page.items[0].truncated
 

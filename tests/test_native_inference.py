@@ -11,9 +11,9 @@ import pytest
 
 from app.domain.inference_models import InferenceMessage
 from app.domain.models import CodingExecutionResult
-from app.worker.execution.agy import AgyAgent
-from app.worker.execution.amp_agent import AmpCodingAgent
-from app.worker.execution.codex import CodexAgent
+from app.worker.agy import AgyAgent
+from app.worker.amp import AmpCodingAgent
+from app.worker.codex import CodexAgent
 from tests.test_amp_driver import THREAD, stream
 
 DRIVERS = {"codex": CodexAgent, "amp": AmpCodingAgent, "agy": AgyAgent}

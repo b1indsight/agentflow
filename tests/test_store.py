@@ -108,6 +108,37 @@ def test_current_schema_restarts_in_a_read_only_transaction(store):
         db.init_db()
 
 
+def test_v3_upgrade_backfills_diagnostics_without_creating_activity(store):
+    flow = store.flows.create_flow("owner/repo", 1, None)
+    job = enqueue_job(store, flow.id, JobKind.INITIAL)
+    # Reproduce the old view's column signature and stored card, including its real job.
+    with store.connection() as conn:
+        old_columns = conn.execute(
+            "SELECT string_agg(quote_ident(attname),',' ORDER BY attnum) AS names FROM pg_attribute"
+            " WHERE attrelid='console_facts'::regclass AND attnum BETWEEN 1 AND"
+            " (SELECT attnum FROM pg_attribute WHERE attrelid='console_facts'::regclass AND attname='history_only')"
+        ).fetchone()["names"]
+        conn.execute("ALTER VIEW console_facts RENAME TO original_facts")
+        conn.execute("CREATE VIEW console_facts AS SELECT " + old_columns + " FROM original_facts")
+        conn.execute("CREATE OR REPLACE FUNCTION console_refresh(identity bigint, baseline boolean DEFAULT false)"
+                     " RETURNS void AS $$ BEGIN RETURN; END; $$ LANGUAGE plpgsql")
+        conn.execute("DROP TRIGGER console_notify_detail ON console_flows")
+        before = conn.execute(
+            "UPDATE console_flows c SET facts=to_jsonb(f) FROM console_facts f WHERE f.id=c.flow_id"
+            " RETURNING state_version,activity_version"
+        ).fetchone()
+    store.init_db()
+    detail = ConsoleStore(store.database).detail(flow.id)
+    assert f"任务 #{job.id}" in detail.reason and detail.state_version == before["state_version"] + 1
+    with store.connection() as conn:
+        after = conn.execute("SELECT activity_version FROM console_flows").fetchone()
+        assert after["activity_version"] == before["activity_version"]
+    with store.database.transaction() as tx:
+        with tx.connection() as conn:
+            conn.execute("SET TRANSACTION READ ONLY")
+        tx.init_db()
+
+
 def test_unknown_version_rejected_even_when_all_tables_are_current(store):
     with store.connection() as connection:
         connection.execute("DROP TABLE flowtool_schema_version; CREATE TABLE flowtool_schema_version(version integer);")

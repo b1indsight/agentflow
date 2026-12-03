@@ -20,7 +20,7 @@ from app.contracts.protocol import (
 from app.domain.delivery_models import PreparedDelivery
 from app.domain.models import JobState, ReviewItemKind, VcsKind, utcnow
 from app.domain.review_models import ReviewFeedback
-from app.worker.execution.agy import AgyAgent
+from app.worker.agy import AgyAgent
 from app.worker.execution.executor import InitialCodingOutput, WorkerExecutor
 from app.worker.execution.vcs import VcsOutcome
 from tests.test_worker_executor import assignment_secret

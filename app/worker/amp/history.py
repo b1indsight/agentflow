@@ -26,9 +26,9 @@ from app.contracts.conversation import (
     HistoryPage,
     HistoryQuery,
 )
+from app.worker.execution.history_file import MAX_PAGE, fit_history_item
 from app.worker.state.files import write_private_record
 
-MAX_PAGE = 256 * 1024
 MAX_RECOVERY = 64 * 1024 * 1024
 Project = Callable[[dict[str, Any], str, tuple[str, ...]], tuple[list[HistoryItem], bool]]
 Export = Callable[[str, Callable[[bytes], None]], bool]
@@ -191,6 +191,7 @@ class AmpTranscript:
                     ids.assign(item, key, published or (native if not state.anchors else None))
                     if protected := state.protected.get(item.id):
                         item = HistoryItem.model_validate_json(protected)
+                    fit_history_item(item, MAX_PAGE - 1)  # The stored JSONL row includes a newline.
                     replacement.remember(native if item.call_id is None else key, item)
                     candidate.write(item.model_dump_json().encode() + b"\n")
                     if candidate.tell() > MAX_RECOVERY:
@@ -449,6 +450,7 @@ class Capture:
         for item in items:
             key = record_key(item)
             self.ids.assign(item, key)
+            fit_history_item(item, MAX_PAGE - 1)
             state.remember(key, item)
             self.file.write(item.model_dump_json().encode() + b"\n")
         state.size = self.file.tell()

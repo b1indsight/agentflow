@@ -129,9 +129,8 @@ def _summary(row: Row) -> FlowSummary:
     )
 
 
-def _explanation(row: Row) -> tuple[str, str]:
+def _explanation(facts: Row) -> tuple[str, str]:
     """Explain persisted blockers, without exposing errors or promising retry eligibility."""
-    facts = row["facts"]
     if facts["history_only"]:
         return "历史记录 · 只读", "仅展示升级前已保存的记录。"
     if facts["lifecycle"] == "archived":
@@ -140,16 +139,16 @@ def _explanation(row: Row) -> tuple[str, str]:
     if facts["lifecycle"] == "finalizing":
         return "正在结束本次执行，尚未归档", "等待停止确认、结果对账和工作区处置完成；不会继续编码"
     label = {"initial": "初始编码", "revision": "修订", "archive": "归档"}.get(
-        row["diagnostic_kind"], "任务"
+        facts["diagnostic_kind"], "任务"
     )
-    job = f"任务 #{row['diagnostic_job_id']}（{label}）"
-    if row["effect_failed"]:
+    job = f"任务 #{facts['diagnostic_job_id']}（{label}）"
+    if facts["effect_failed"]:
         return (
             f"{job}的 GitHub 写入失败，结果尚未应用",
             "核对远端写入结果与权限，排除故障后由运维核验是否允许重试；不要重复执行编码",
         )
-    if row["result_pending"]:
-        if row["verification_retry"]:
+    if facts["result_pending"]:
+        if facts["verification_retry"]:
             return (
                 f"{job}的结果校验暂时失败，已安排重试",
                 "等待 Control 按退避计划自动重试校验；持续失败时检查 GitHub 权限与可用性",
@@ -158,21 +157,21 @@ def _explanation(row: Row) -> tuple[str, str]:
             f"{job}的结果已收到，尚未完成校验与应用",
             "等待 Control 完成结果校验与应用及相关 GitHub 写入",
         )
-    if row["diagnostic_state"] == "failed":
+    if facts["diagnostic_state"] == "failed":
         condition = (
             "检查执行记录；归档只能在原 Worker 与执行状态确认安全后由运维重试"
-            if row["diagnostic_kind"] == "archive"
+            if facts["diagnostic_kind"] == "archive"
             else "检查执行记录与恢复状态，排除故障后由运维核验是否允许重试"
         )
         return f"{job}：{label}失败", condition
-    if row["diagnostic_state"] == "running":
-        if row["recovering"]:
+    if facts["diagnostic_state"] == "running":
+        if facts["recovering"]:
             return (
                 f"{job}：{label}执行状态待确认",
                 "等待原 Worker 恢复连接并确认执行或结果；不能强制释放绑定或启动重复执行",
             )
-        if not row["execution_started"]:
-            if row["preparation_retry"]:
+        if not facts["execution_started"]:
+            if facts["preparation_retry"]:
                 return (
                     f"{job}准备失败，已安排重试",
                     "等待 Control 按退避计划自动重试准备；持续失败时检查执行记录",
@@ -182,8 +181,8 @@ def _explanation(row: Row) -> tuple[str, str]:
                 "等待 Worker 确认执行；未收到开始确认不代表可以安全重派",
             )
         return f"{job}：{label}正在执行", "等待 Worker 返回执行结果"
-    if row["diagnostic_state"] == "queued":
-        if row["diagnostic_kind"] == "archive":
+    if facts["diagnostic_state"] == "queued":
+        if facts["diagnostic_kind"] == "archive":
             return f"{job}等待原 Worker 接收", "等待原 Worker 在线且无未确认执行，再接收归档任务"
         if facts["worker_id"] is None or facts["worker_historical"]:
             return f"{job}等待分配 Worker", "等待可用 Worker 接收任务"
@@ -268,32 +267,19 @@ class ConsoleStore(Repository):
             row = connection.execute(
                 "SELECT c.flow_id,c.facts-'delivery_body'-'delivery_title' AS facts,"
                 "coalesce(c.facts->>'task_title',c.title,c.facts->>'delivery_title') AS title,"
-                "c.state_version,f.task_content,diagnostic.*,"
+                "c.state_version,f.task_content,"
                 " (SELECT j.result_payload#>'{terminal,result,workspace_diff}' FROM jobs j"
                 " JOIN flow_executions x ON x.flow_id=j.flow_id AND x.released_at IS NULL"
                 " AND (x.worker_id,x.workspace,x.generation)=(j.assigned_worker_id,j.workspace,j.generation)"
                 " WHERE j.attempt_id=f.current_attempt_id AND j.kind IN ('initial','revision')"
                 " AND j.result_payload->>'source'='worker' ORDER BY j.id DESC LIMIT 1) AS workspace_diff"
-                " FROM console_flows c JOIN flows f ON f.id=c.flow_id LEFT JOIN LATERAL ("
-                " SELECT j.id AS diagnostic_job_id,j.kind AS diagnostic_kind,"
-                " j.state AS diagnostic_state,j.started_at IS NOT NULL AS execution_started,"
-                " j.recovery_deadline IS NOT NULL AS recovering,"
-                " j.prepare_next_at IS NOT NULL AS preparation_retry,"
-                " j.verify_next_at IS NOT NULL AS verification_retry,"
-                " (j.result_received_at IS NOT NULL AND j.result_applied_at IS NULL) AS result_pending,"
-                " EXISTS (SELECT 1 FROM result_effects e WHERE e.job_id=j.id"
-                " AND j.result_applied_at IS NULL AND e.state='failed') AS effect_failed"
-                " FROM jobs j WHERE j.flow_id=c.flow_id AND j.kind<>'inference'"
-                " AND j.attempt_id=(c.facts->>'current_attempt_id')::bigint"
-                " ORDER BY effect_failed DESC,result_pending DESC,(j.state='running') DESC,"
-                " (j.state='queued') DESC,j.id DESC LIMIT 1"
-                ") diagnostic ON TRUE WHERE c.flow_id=%s",
+                " FROM console_flows c JOIN flows f ON f.id=c.flow_id WHERE c.flow_id=%s",
                 (flow_id,),
             ).fetchone()
         if row is None:
             raise ConsoleFailure("flow_not_found", 404)
         flow = _summary(row)
-        reason, condition = _explanation(row)
+        reason, condition = _explanation(row["facts"])
         return FlowDetail(
             **flow.model_dump(),
             task_content=row["task_content"],

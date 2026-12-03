@@ -15,8 +15,8 @@ from pydantic import SecretStr
 from app.contracts.conversation import HistoryQuery
 from app.contracts.protocol import PROTOCOL_VERSION
 from app.domain.models import CodingExecutionContext, GitHubCapability, SessionUnavailable
+from app.worker.agy import AgyAgent, _result
 from app.worker.config import WorkerSettings
-from app.worker.execution.agy import AgyAgent, _result
 from app.worker.execution.cli_process import ProcessResult
 from app.worker.runtime import WorkerRuntime
 from tests.flow_fixtures import PNG_IMAGE
@@ -120,7 +120,7 @@ async def test_failed_turn_keeps_confirmed_id_and_redacts_job_credentials(tmp_pa
         init = json.dumps({"event": "init", "conversation_id": NATIVE_ID}).encode()
         return ProcessResult(init + b"\n", f"rejected {token}".encode(), 1)
 
-    monkeypatch.setattr("app.worker.execution.agy.run_cli_process", fail)
+    monkeypatch.setattr("app.worker.agy.run_cli_process", fail)
     result = await AgyAgent(trusted_host=True).start(
         "task", tmp_path, context=CodingExecutionContext(mcp_url="http://localhost/mcp", mcp_token=SecretStr(token)),
     )
@@ -186,7 +186,7 @@ async def test_task_images_and_git_capability_are_scoped_to_the_turn(tmp_path, m
         owned.extend([image, wrapper])
         return ProcessResult(b"", b"rejected: job-token", 1)
 
-    monkeypatch.setattr("app.worker.execution.agy.run_cli_process", cli)
+    monkeypatch.setattr("app.worker.agy.run_cli_process", cli)
     result = await AgyAgent(trusted_host=True).start("Read image", tmp_path, context=context)
     assert result.failure_detail == "rejected: [REDACTED]"
     assert all(not path.exists() for path in owned)
