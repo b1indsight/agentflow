@@ -73,7 +73,7 @@ def _items(row: dict, sid: str, offset: int, secrets: tuple[str, ...], *, compac
             yield item(f"call:{i}", "assistant", "tool_call", args_text, name=tool["name"], call=call_id(i + 1))
             if tool["name"] == "finish" and isinstance(args, dict):
                 summary = args.get("summary")
-                if compact and isinstance(summary, str) and summary.startswith('"'):
+                if compact and isinstance(summary, str):
                     # Compact transcripts JSON-encode each argument separately.
                     try:
                         summary = json.loads(summary)

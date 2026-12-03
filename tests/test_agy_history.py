@@ -43,6 +43,20 @@ def test_finish_summary_is_also_an_assistant_message(transcript, compact):
     assert (reply.role, reply.kind, reply.content.text) == ("assistant", "message", summary)
 
 
+@pytest.mark.parametrize("compact", [False, True])
+def test_null_finish_summary_has_no_reply(transcript, compact):
+    # JSON null and the literal string "null" are different tool arguments.
+    path = transcript if compact else transcript.with_name("transcript_full.jsonl")
+    with path.open("w") as file:
+        for value in (None, "null"):
+            args = {"summary": json.dumps(value) if compact else value}
+            call = {"name": "finish", "args": args}
+            file.write(json.dumps({"type": "PLANNER_RESPONSE", "tool_calls": [call]}) + "\n")
+    assert [(i.kind, i.content.text) for i in page().items] == [
+        ("tool_call", ""), ("tool_call", ""), ("message", "null"),
+    ]
+
+
 def test_full_transcript_preferred_over_clipped_preview(transcript):
     row = {"type": "PLANNER_RESPONSE", "content": "complete answer"}
     transcript.write_text(json.dumps(dict(row, content="<truncated 15 bytes>", truncated_fields=["content"])) + "\n")
