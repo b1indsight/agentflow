@@ -289,9 +289,12 @@ def test_superseded_job_cannot_be_reowned_or_enqueue_work_for_new_attempt(store)
     # A delayed derived job must not adopt the pointer it finds on the Flow after reopen.
     service = ControlService(database=store.database)
     old = service.create_flow("owner/repo", 4, 42)
+    original_attempt = store.flows.get_current_attempt(old)
     original, = store.jobs.list_jobs(old.id)
     service.cancel(old)
     new = service.resume(old, expected_attempt_id=old.required_attempt_id)
+    with pytest.raises(ValueError, match="another Attempt"), store.flows.locked(new.id) as context:
+        original_attempt.create_initial_job(context.flow, store.jobs.using(context.database).enqueue_job)
     with pytest.raises(ValueError, match="current Attempt"), store.flows.locked(new.id) as context:
         store.jobs.using(context.database).enqueue_job(
             context.flow, JobKind.REVISION, source_job_id=original.id, source_key="delayed",

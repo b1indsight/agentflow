@@ -64,31 +64,41 @@ class FlowStore(Repository):
         self, repo: str, issue_number: int | None, installation_id: int | None,
         *, task_content: str | None = None, coding_agent: CodingBackend | None = None,
     ) -> Flow:
+        """Create a Flow and its first Attempt without scheduling work."""
+        with self._db.transaction() as tx:
+            tx.serialize_issue(repo, issue_number)
+            flows = self.using(tx)
+            flow = flows.insert_flow(repo, issue_number, installation_id, task_content=task_content)
+            flows.create_first_attempt(flow, coding_agent=coding_agent)
+        return flow
+
+    def insert_flow(
+        self, repo: str, issue_number: int | None, installation_id: int | None, *, task_content: str | None,
+    ) -> Flow:
+        """Insert in the caller's Issue reservation; select the first Attempt before commit."""
+        if self._db._bound_connection is None:
+            raise RuntimeError("flow creation requires a workflow transaction")
         if (issue_number is None) == (task_content is None):
             raise ValueError("provide exactly one of issue_number and task_content")
         now = self._db.now()
-        with (
-            self._db.transaction() as tx,
-            tx.connection() as connection,
-            connection.cursor(row_factory=class_row(Flow)) as cursor,
-        ):
-            tx.serialize_issue(repo, issue_number)
-            row = cursor.execute(
+        with self._db.connection() as connection, connection.cursor(row_factory=class_row(Flow)) as cursor:
+            return required(cursor.execute(
                 "INSERT INTO flows(repo, issue_number, installation_id, task_content, state,"
                 " created_at, updated_at) VALUES (%s,%s,%s,%s,%s,%s,%s) RETURNING *",
                 (repo, issue_number, installation_id, task_content,
                  decide_flow_state(None, FlowEvent.CREATED, archive_reason=None), now, now),
-            ).fetchone()
-            flow = required(row)
-            attempt = FlowStore(tx).create_current_attempt(flow, coding_agent=coding_agent)
-            ActivityStore(tx).append_flow(
-                flow.id, attempt.id, fact_kind(FlowEvent.CREATED), occurred_at=now,
-                metadata={"repo": repo, "issue_number": issue_number,
-                          "installation_id": installation_id,
-                          "task_digest": task_digest(task_content)},
-            )
-            FlowStore(tx).select_owner(flow)
-        return flow
+            ).fetchone())
+
+    def create_first_attempt(self, flow: Flow, *, coding_agent: CodingBackend | None = None) -> Attempt:
+        """Select the first Attempt and record the creation fact that identifies it."""
+        attempt = self.create_current_attempt(flow, coding_agent=coding_agent)
+        ActivityStore(self._db).append_flow(
+            flow.id, attempt.id, fact_kind(FlowEvent.CREATED), occurred_at=flow.created_at,
+            metadata={"repo": flow.repo, "issue_number": flow.issue_number,
+                      "installation_id": flow.installation_id, "task_digest": task_digest(flow.task_content)},
+        )
+        self.select_owner(flow)
+        return attempt
 
     def get_flow(self, flow_id: int) -> Flow | None:
         with (

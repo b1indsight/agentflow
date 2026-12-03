@@ -13,6 +13,7 @@ from app.domain.flow_policy import FlowEvent
 from app.domain.models import (
     ArchiveReason,
     DeliveryState,
+    Flow,
     FlowState,
     Job,
     JobKind,
@@ -223,7 +224,7 @@ def test_retry_rolls_back_with_real_database(store: Store, monkeypatch, command)
 
     before = snapshot()
 
-    def fail_enqueue(self: JobStore, flow_id: int, kind: JobKind, **kwargs: object) -> Job:
+    def fail_enqueue(self: JobStore, flow: Flow, kind: JobKind, payload: dict | None = None) -> Job:
         assert kind is JobKind.INITIAL
         raise RuntimeError("enqueue interrupted")
 

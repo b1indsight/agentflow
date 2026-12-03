@@ -120,14 +120,11 @@ class ControlService:
             if images:
                 assert task_content is not None
                 task_content = attach_refs(task_content, images)
-            flow = flows_tx.create_flow(repo, issue_number, installation_id, task_content=task_content,
-                                        coding_agent=coding_agent)
+            flow = flows_tx.insert_flow(repo, issue_number, installation_id, task_content=task_content)
+            attempt = flows_tx.create_first_attempt(flow, coding_agent=coding_agent)
             if images:
                 AgentInputStore(tx).save_images(flow.id, images)
-            jobs_tx.enqueue_job(
-                flow, JobKind.INITIAL,
-                payload={"issue_number": issue_number} if issue_number is not None else {},
-            )
+            attempt.create_initial_job(flow, jobs_tx.enqueue_job)
         self._jobs_available()
         logger.info("flow {} created (queued) for {}", flow.id, repo)
         return flow
@@ -222,11 +219,8 @@ class ControlService:
                     resumed.required_attempt_id, reopened_branch(stem, resumed.required_attempt_id),
                 )
             flows.select_owner(resumed)
-            self.jobs.using(tx).enqueue_job(
-                resumed, JobKind.INITIAL,
-                payload={"issue_number": resumed.issue_number}
-                if resumed.issue_number is not None else {},
-            )
+            attempt = flows.get_current_attempt(resumed)
+            attempt.create_initial_job(resumed, self.jobs.using(tx).enqueue_job)
         self._jobs_available()
         return resumed
 
@@ -372,7 +366,10 @@ class ControlService:
             self.flows.using(tx).transition(flow, FlowEvent.RETRY_REQUESTED)
             self._retry_revision(tx, flow, failed, notes)
         elif delivery.state is DeliveryState.WAITING:
-            jobs.enqueue_job(flow, JobKind.INITIAL, {"owner_messages": notes, "agent_task_request_id": request_id})
+            attempt = self.flows.using(tx).get_current_attempt(flow)
+            attempt.create_initial_job(flow, jobs.enqueue_job, payload={
+                "owner_messages": notes, "agent_task_request_id": request_id,
+            })
         else:
             batch = reviews.create_batch(flow, trigger="strong", feedback=[])
             job = jobs.enqueue_job(flow, JobKind.REVISION, {

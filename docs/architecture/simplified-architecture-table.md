@@ -9,7 +9,7 @@
 ```mermaid
 flowchart TD
     source["控制台或 CLI 创建任务<br/>也可由 EventRouter 接收 Issue 标签事件"]
-    create["ControlService.create_flow<br/>同一事务创建 Flow、首个 Attempt 和 INITIAL Job"]
+    create["ControlService.create_flow<br/>创建 Flow 和首个 Attempt，由 Attempt 创建 INITIAL Job"]
     dispatch["ServerCallbacks 通过 AssignmentStore 领取 Job<br/>JobCoordinator 准备任务，控制端发送 Assignment"]
     run["WorkerStateCallbacks 接收分配<br/>WorkerExecutor 在绑定工作区调用 CodingAgent"]
     apply["控制端保存 Job 终态<br/>ResultApplication.apply 核验并应用结果"]
@@ -56,13 +56,13 @@ flowchart TD
 | 顺序 | 调用方 | 在本次事务里做什么 |
 |---|---|---|
 | 1 | [ControlService.create_flow](../../app/controler/workflow/service.py#L107) | 打开外层事务，按 `(repo, issue_number)` 取得事务级 advisory lock，再查活跃 Flow。此时可能还没有 Flow 行可锁；按 Issue 加锁能让并发创建或重新开工依次检查。已有活跃 Flow 就返回 `None`。 |
-| 2 | [FlowStore.create_flow](../../app/persistence/flows.py#L63) | 在已绑定的连接上进入嵌套事务，再次调用 `serialize_issue`，随后插入 Flow。服务层在第 1 步已经持有这把锁，第 2 步在这条路径上多执行了一次加锁 SQL。直接调用仓储时，这里是第一次拿锁。正文任务的 `issue_number` 为 `None`，两处都会直接返回。[连接与锁实现](../../app/persistence/database.py#L173) |
-| 3 | [FlowStore.create_current_attempt](../../app/persistence/flows.py#L245) | 插入引用 `flow.id` 的首个 Attempt，并将其 ID 写回 `Flow.current_attempt_id`。仓储用这两个 ID 写入 `created` 事实，再返回 Flow。 |
-| 4 | [ControlService 调用 JobStore.enqueue_job](../../app/controler/workflow/service.py#L126) | 服务层在同一事务里排入 INITIAL Job。[入队 SQL](../../app/persistence/jobs.py#L135) 从 Flow 读取并核对当前 Attempt ID，将其写入 `Job.attempt_id`。事务成功退出后，服务层才通知调度器。 |
+| 2 | [FlowStore.insert_flow](../../app/persistence/flows.py#L75) | 插入排队中的 Flow，返回本次事务内的 Flow 对象。 |
+| 3 | [FlowStore.create_first_attempt](../../app/persistence/flows.py#L92) | 服务层用 Flow 创建首个 Attempt。仓储选定当前 Attempt，用两个 ID 写入 `created` 事实，并将 Issue 的展示归属指向这个 Flow。 |
+| 4 | [Attempt.create_initial_job](../../app/domain/models.py#L215) | 服务层用刚返回的 Attempt 创建 INITIAL Job。Attempt 核对所属 Flow 和当前轮次，准备首轮输入；事务内的 [JobStore](../../app/persistence/jobs.py#L135) 核对数据库里的当前轮次并写入 Job。提交后才通知调度器。 |
 
-**为什么两个方法分开？** `FlowStore.create_flow` 的调用者拿到的是一个已经选定 Attempt 的 Flow，直接调用仓储可以只创建这些记录。`ControlService.create_flow` 承诺把任务排入执行队列，因此由它再调用 JobStore。这个拆分让读者需要跨文件才能看到“开工”的全貌，但没有产生两次独立提交：如果首次入队抛错，Flow 和 Attempt 随外层事务一起回滚。[入队失败回滚测试](../../tests/test_workflow_transactions.py#L83)
+在服务入口，Issue 锁覆盖查重、创建 Flow、选定 Attempt 和首次入队。直接调用 [FlowStore.create_flow](../../app/persistence/flows.py#L63) 的管理或测试代码自行取得同一把锁，只创建 Flow 和首个 Attempt。服务入口遇到重复 Issue 返回 `None`，仓储直接插入重复活跃 Flow 会触发唯一约束。[重复创建测试](../../tests/test_store.py#L197) · [创建与重新开工并发测试](../../tests/test_workflow_transactions.py#L240)
 
-**可以简化的是锁的归属。** 可以让一个仓储入口负责“锁住 Issue → 检查活跃 Flow → 创建”，让服务层继续持有覆盖 INITIAL 入队的外层事务。调整时要保留两种已有调用约定：服务入口遇到重复 Issue 返回 `None`，直接插入重复活跃 Flow 的仓储调用抛出 `UniqueViolation`。也要保留创建与重新开工使用相同 Issue 键的并发保证。[重复创建测试](../../tests/test_store.py#L197) · [创建与重新开工并发测试](../../tests/test_workflow_transactions.py#L240)
+首次入队失败，Flow、Attempt 和创建事实一起回滚。归档后重新开工会选定新 Attempt；等待输入时收到补充指令，则使用当前 Attempt 创建下一份 INITIAL Job。[回滚测试](../../tests/test_workflow_transactions.py#L83) · [重新开工](../../app/controler/workflow/service.py#L190) · [补充输入](../../app/controler/workflow/service.py#L344)
 
 ## 哪些职责可以收拢
 
