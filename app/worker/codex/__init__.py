@@ -180,6 +180,18 @@ class CodexAgent(CodingAgent):
         if session_id is None:
             args = _start_args(prompt, cwd, trusted_host=self.trusted_host, context=context)
         else:
+            # exec resume applies the new CLI process's config to the existing thread.
+            if model is None:
+                try:
+                    saved = await asyncio.to_thread(self._history.initial_model_settings, session_id)
+                except (ConversationFailure, OSError, ValueError, RecursionError):
+                    # Let Codex handle unavailable/legacy history and classify missing sessions.
+                    logger.warning("Could not read the original Codex model settings for resume")
+                else:
+                    if saved is not None:
+                        model = saved.model
+                        if effort is None:
+                            effort = saved.effort
             # CLI 0.153.4 accepts config overrides on resume, but not start's -C/-s flags.
             # Replace saved capabilities for every process, including recovered sessions.
             args = [

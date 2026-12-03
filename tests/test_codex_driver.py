@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import json
 import signal
 import sys
 import tomllib
@@ -166,6 +167,32 @@ async def test_resume_uses_current_directory_and_disables_saved_broker(monkeypat
     assert result.model == model
     assert f'cwd="{tmp_path}"' in args
     assert 'mcp_servers.flow={url="http://127.0.0.1", enabled=false}' in args
+
+
+async def test_resume_restores_first_turn_model_after_default_changed(monkeypatch, tmp_path):
+    # A revision can resume in a fresh worker after an earlier resume used the host default.
+    session = "12345678-1234-1234-1234-123456789abc"
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    (tmp_path / "config.toml").write_text('model = "host-default"\nmodel_reasoning_effort = "high"\n')
+    directory = tmp_path / "sessions"
+    directory.mkdir()
+    rows = [
+        {"type": "session_meta", "payload": {"id": session}},
+        {"type": "turn_context", "payload": {"model": "original", "effort": "medium"}},
+        {"type": "turn_context", "payload": {"model": "host-default", "effort": "high"}},
+    ]
+    (directory / f"rollout-test-{session}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    process = AsyncMock(returncode=0, pid=999999999)
+    process.stdout, process.stderr = pipe(), pipe()
+    spawn = AsyncMock(return_value=process)
+    monkeypatch.setattr("app.worker.codex.asyncio.create_subprocess_exec", spawn)
+
+    result = await CodexAgent(trusted_host=True).resume(session, "revise", cwd=tmp_path)
+
+    args = spawn.call_args.args
+    assert args[:4] == ("codex", "exec", "resume", session)
+    assert args[args.index("--model") + 1] == result.model == "original"
+    assert 'model_reasoning_effort="medium"' in args
 
 
 @pytest.mark.parametrize("events,error,unavailable", [

@@ -19,13 +19,13 @@ AgentFlow 在[执行修订](../../app/worker/execution/executor.py#L386-L399)时
 
 截图对应的会话使用 `b1indsight/skills` 工作区。对比 rollout 的两份 `world_state.state.agents_md` 快照，只有根目录 `AGENTS.md` 第 53 行发生变化：`plan-first-workflow` 的依赖从 `jj-review-gate` 改为 `deslopify` 和 `jj-review-gate`。两份快照分别与该提交的父版本和提交后的文件吻合。[skills 仓库中的变更](https://github.com/b1indsight/skills/commit/35a704999d36febd164fbdc21dcfdbd0a1e4d9d4)
 
-第三轮续跑开始时，Codex 先记录了替换提示和更新后的指令快照，随后才记录 Worker 传入的 `<agentflow_context>` 修订请求。历史读取器保留 rollout 中的 `user` 角色，因此自动注入的指令也会出现在用户消息列表里。[历史读取器](../../app/worker/codex/history.py#L230-L265)
+第三轮续跑开始时，Codex 先记录了替换提示和更新后的指令快照，随后才记录 Worker 传入的 `<agentflow_context>` 修订请求。历史读取器保留 rollout 中的 `user` 角色，因此自动注入的指令也会出现在用户消息列表里。[历史读取器](../../app/worker/codex/history.py#L272-L289)
 
 ## 为什么续聊时会看到 `<model_instructions>`？
 
-AgentFlow 将全局模型和推理强度设为**新会话的默认值**。为避免后来修改的全局设置覆盖已有会话，设计上把续聊时的模型选择交给 CLI 原生恢复。当时验证了命令参数，真实续聊会选中哪个模型仍待验证。[设计约定](../plan/code-agent-model-settings.md#L25) · [当时的验证范围](../plan/code-agent-model-settings.md#L107-L108)
+AgentFlow 的全局模型和推理强度用于新建编码会话。旧版 Worker 在恢复会话时把模型选择交给 CLI。Codex 0.172.0 用当前 CLI 进程的模型配置构造恢复请求，因此本机默认模型可能覆盖首轮选择。[设计约定](../plan/code-agent-model-settings.md#L25) · [Codex 恢复请求](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/exec/src/lib.rs#L1711-L1723)
 
-Worker 在修订时读取本次派发的 `model` 和 `effort`。有会话 ID 时，执行器调用 `agent.resume` 并省略这两个参数，因此 Codex 适配器生成的续聊命令没有 `--model` 和推理强度覆盖项。首轮新建会话或恢复失败后允许新建会话时，执行器才把派发值传给 `agent.start`。[首轮调用](../../app/worker/execution/executor.py#L235-L247) · [修订读取派发参数](../../app/worker/execution/executor.py#L360-L362) · [恢复与新建分支](../../app/worker/execution/executor.py#L391-L418) · [CLI 参数](../../app/worker/codex/__init__.py#L179-L197)
+现在，Worker 按会话 ID 续聊时，Codex 适配器会从该会话首个 `turn_context` 读取实际模型和推理强度，并随 `codex exec resume` 显式传入。这也能纠正旧版 Worker 在中途切换过模型的会话。历史无法读取或缺少首轮设置时，仍由 CLI 原生恢复。修订需要新建会话时，执行器使用本次派发的设置。[Codex 适配器](../../app/worker/codex/__init__.py) · [修订执行器](../../app/worker/execution/executor.py#L391-L418)
 
 在截图对应的会话和调查用的会话里，首轮模型都是 `gpt-6.2-sol`。第一次续聊时，两者都切到与本机默认配置一致的 `gpt-6.2-astra`。Codex 0.172.0 检测到模型及其基础指令发生变化，将更新作为一条 `developer` 消息写入历史。第二次续聊继续用 Astra，两份 rollout 均只保留第一次续聊的那条记录。截图中的 `AGENTS.md` 更新则单独记录为 `user` 消息。[Codex 判断模型和指令变化的实现](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/core/src/context/world_state/model.rs#L106-L144)
 
