@@ -82,7 +82,6 @@ class Session[Incoming: Message, Outgoing: Message]:
         self._closed = False
         self._close_task: asyncio.Task[None] | None = None
         self._on_close: Callable[[], None] | None = None
-        self._deliver_independent: Callable[[Incoming], bool] | None = None
 
     @property
     def epoch(self) -> str | None:
@@ -160,12 +159,6 @@ class Session[Incoming: Message, Outgoing: Message]:
         if self._on_close is not None or self._driver is not None or self._closed:
             raise RuntimeError("close callback cannot be configured")
         self._on_close = callback
-
-    def deliver_independent_with(self, callback: Callable[[Incoming], bool]) -> None:
-        """Install the connection owner's fast path before the serial driver runs."""
-        if self._driver is not None or self._deliver_independent is not None:
-            raise RuntimeError("independent reply callback already configured")
-        self._deliver_independent = callback
 
     def check_request(self) -> None:
         """Admit an external waiter without letting the serial driver wait on itself."""
@@ -360,11 +353,6 @@ class Session[Incoming: Message, Outgoing: Message]:
                     continue
                 # Validate the entire message before recording a receipt or delivering payloads.
                 size = len(raw.encode())
-                if (size <= _MAX_BYTES and self._epoch is not None
-                        and message.connection_epoch == self._epoch
-                        and self._deliver_independent is not None
-                        and self._deliver_independent(message)):
-                    continue
                 await self._wait_for_capacity(size, len(message.payload))
                 self.register_control(message)
                 if message.control is None and not message.payload:

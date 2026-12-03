@@ -121,7 +121,6 @@ class Gateway[Incoming: Message, Outgoing: Message]:
         if not replace and any(registration.peer_id == peer_id for registration in self._owned):
             raise RuntimeError("peer already registered")
         session.close_with(routes.clear_replies)
-        session.deliver_independent_with(routes.deliver_independent_reply)
         previous = self._current.get(peer_id)
         registration = Registration(peer_id, session, routes)
         self._current[peer_id] = registration

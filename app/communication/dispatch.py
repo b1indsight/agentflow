@@ -20,7 +20,7 @@ class Dispatcher[Incoming: Message]:
 
     Business calls register a reply receiver before sending. Correlation precedes the
     optional on_reply hook, then delivery; caller lifetimes and authority stay with the
-    owner. Standalone replies to opted-in read-only queries can bypass the FIFO.
+    owner, including temporary queries dispatched through the same FIFO.
     """
 
     def __init__(self) -> None:
@@ -33,7 +33,6 @@ class Dispatcher[Incoming: Message]:
                 Callable[[ToolResult, Incoming], Awaitable[None]],
                 Callable[[str], Awaitable[None]] | None,
                 Callable[[], None] | None,
-                Callable[[ToolResult, Incoming], None] | None,
             ],
         ] = {}
         self._before_wait: list[Callable[[], Awaitable[None]]] = []
@@ -83,15 +82,12 @@ class Dispatcher[Incoming: Message]:
         on_reply: Callable[[Reply, Incoming], Awaitable[None]] | None = None,
         on_rejected: Callable[[str], Awaitable[None]] | None = None,
         on_closed: Callable[[], None] | None = None,
-        deliver_independent: Callable[[Reply, Incoming], None] | None = None,
     ) -> None:
         """Bind this invocation before writing it, independently of frozen request routes.
 
         on_reply may validate or observe the matched reply; raising prevents delivery.
         on_rejected handles a validation failure only after the connection authorizes it.
         on_closed opts a temporary caller into failure when this connection is cleared.
-        deliver_independent permits a standalone, same-epoch reply to wake a read-only caller
-        from the reader. Its delivery must only resolve the caller's waiter.
         The owner forgets the receiver when its protocol finishes (not necessarily on
         the first reply), preserving idempotent result/stop receipts until acceptance.
         No Future, cancellation or replay policy is owned here.
@@ -100,10 +96,6 @@ class Dispatcher[Incoming: Message]:
             raise RuntimeError("session callbacks are not configured")
         if not issubclass(model, ToolResult) or issubclass(model, ValidationErrorResult):
             raise TypeError("reply receiver requires an ordinary result model")
-        if deliver_independent is not None and (
-            on_reply is not None or on_closed is None or call.execution() is not None
-        ):
-            raise ValueError("independent delivery requires a temporary, non-execution receiver")
         self._check_method(call.method, model)
         if call.message_id in self._replies:
             raise ValueError("duplicate reply receiver")
@@ -114,14 +106,7 @@ class Dispatcher[Incoming: Message]:
                 await on_reply(item, message)
             await deliver(item, message)
 
-        def wake(item: ToolResult, message: Incoming) -> None:
-            assert isinstance(item, model) and deliver_independent is not None
-            deliver_independent(item, message)
-
-        self._replies[call.message_id] = (
-            call.method, model, invoke, on_rejected, on_closed,
-            wake if deliver_independent is not None else None,
-        )
+        self._replies[call.message_id] = call.method, model, invoke, on_rejected, on_closed
 
     async def reject_reply(self, reply: ToolResult, reason: str) -> bool:
         """Notify the original caller after the owner validates the whole message.
@@ -143,25 +128,9 @@ class Dispatcher[Incoming: Message]:
     def clear_replies(self) -> None:
         """Withdraw receivers, notifying only callers that opted into connection closure."""
         replies, self._replies = self._replies, {}
-        for _, _, _, _, on_closed, _ in replies.values():
+        for _, _, _, _, on_closed in replies.values():
             if on_closed is not None:
                 on_closed()
-
-    def deliver_independent_reply(self, message: Incoming) -> bool:
-        """Resolve only a matched standalone waiter, without running business hooks."""
-        if message.control is not None or len(message.payload) != 1:
-            return False
-        item = message.payload[0]
-        if not isinstance(item, ToolResult) or item.execution() is not None:
-            return False
-        entry = self._replies.get(item.reply_to)
-        if entry is None or item.method != entry[0] or not isinstance(item, entry[1]):
-            return False
-        wake = entry[5]
-        if wake is None:
-            return False
-        wake(item, message)
-        return True
 
     def before_wait(self, callback: Callable[[], Awaitable[None]]) -> None:
         """Mount an observer reconciler; it runs serially between complete events."""

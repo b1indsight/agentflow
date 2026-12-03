@@ -13,19 +13,16 @@ class ReplyRejected(ValueError):
 
 async def request_reply[Incoming: Message, Outgoing: Message, Reply: ToolResult](
     registration: Registration[Incoming, Outgoing], call: ToolCall, reply_type: type[Reply],
-    message: Outgoing, *, timeout: float, independent: bool = False,
+    message: Outgoing, *, timeout: float,
 ) -> tuple[Reply, Incoming]:
     """Bind before sending and join owned writes on every exit, including EOF races."""
     session, routes = registration.session, registration.routes
     future: asyncio.Future[tuple[Reply, Incoming]] = asyncio.get_running_loop().create_future()
     sending: asyncio.Task[bool] | None = None
 
-    def resolve(reply: Reply, incoming: Incoming) -> None:
+    async def deliver(reply: Reply, incoming: Incoming) -> None:
         if not future.done():
             future.set_result((reply, incoming))
-
-    async def deliver(reply: Reply, incoming: Incoming) -> None:
-        resolve(reply, incoming)
 
     async def rejected(reason: str) -> None:
         if not future.done():
@@ -38,8 +35,7 @@ async def request_reply[Incoming: Message, Outgoing: Message, Reply: ToolResult]
 
     try:
         session.check_request()
-        routes.expect_reply(call, reply_type, deliver, on_rejected=rejected, on_closed=closed,
-                            deliver_independent=resolve if independent else None)
+        routes.expect_reply(call, reply_type, deliver, on_rejected=rejected, on_closed=closed)
         async with asyncio.timeout(timeout):
             sending = asyncio.create_task(session.send(message, is_current=lambda: not future.done()))
             await asyncio.wait((sending, future), return_when=asyncio.FIRST_COMPLETED)

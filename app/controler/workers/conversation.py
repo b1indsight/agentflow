@@ -37,7 +37,7 @@ from app.persistence.flows import FlowStore
 
 
 class ConversationBroker:
-    """Own bounded HTTP query waiters, independent of execution callbacks."""
+    """Own bounded HTTP query waiters; Dispatcher correlates replies on the serial driver."""
 
     def __init__(self, peers: Gateway[WorkerMessageUnion, ServerMessageUnion]) -> None:
         # Amp export allows 20s, followed by up to 9s of descendant/process cleanup.
@@ -66,7 +66,7 @@ class ConversationBroker:
             response, message = await request_reply(
                 registration, request, ConversationResult,
                 ServerMessage(**message_header(session.epoch), control=None, payload=[request]),
-                timeout=self.timeout, independent=True,
+                timeout=self.timeout,
             )
             return self._validated(request, response, message)
         except TimeoutError as exc:

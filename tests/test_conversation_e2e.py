@@ -44,7 +44,12 @@ async def test_http_history_finishes_while_execution_is_paused(
     pause(runtime.tools, "execute", "tool")
     pause(runtime.results, "_apply", "result")
     pause(agent, "start", "worker")
-    path = rollout(tmp_path / "codex", [message("user", "PR feedback"), message("assistant", "Fixed")])
+    # Resolving the Markdown link requires another round trip over the same connection.
+    attachment = tmp_path / "feedback.md"
+    attachment.write_text("PR feedback")
+    path = rollout(tmp_path / "codex", [
+        message("user", f"[PR feedback]({attachment})"), message("assistant", "Fixed"),
+    ])
     path.with_name(path.name.replace(SESSION, OTHER_SESSION)).write_text(
         json.dumps({"type": "session_meta", "payload": {"id": OTHER_SESSION}}) + "\n"
         + json.dumps(message("assistant", "Follow-up")) + "\n"
@@ -113,12 +118,12 @@ async def test_http_history_finishes_while_execution_is_paused(
             transport=httpx.ASGITransport(app=app), base_url="http://test", headers=issuer.headers(),
         ) as http:
             await asyncio.wait_for(started.wait(), 10)
-            # A real HTTP read must finish even while the worker's tool call or
-            # result application is holding the control connection's serial driver.
             first = await http.get(endpoint, params={"limit": 1})
             assert first.status_code == 200, first.text
             assert not release.is_set()
             assert first.json()["items"][0]["role"] == "user"
+            if backend == "codex":
+                assert "[PR feedback](/api/files/" in first.json()["items"][0]["content"]["text"]
             assert first.json()["sessions"][0]["starts_at_beginning"]
             assert not first.json()["sessions"][0]["reached_end"]
             release.set()
