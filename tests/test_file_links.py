@@ -258,7 +258,7 @@ async def test_links_reject_file_substitution_and_growth(tmp_path, agent_type):
     assert owner == agent.backend
     restarted = WorkerRuntime(WorkerSettings(
         worker_id="worker", worker_token=SecretStr("secret"), worker_root=root,
-        serve_ws_url="wss://unused", coding_agent=other.backend,
+        serve_ws_url="wss://unused", allowed_coding_agents=(other.backend,),
     ))
     selected, persisted = await restarted.resolve_file(handle)
     assert selected is restarted._agents[agent.backend]

@@ -198,8 +198,8 @@ async def test_two_executors_share_pool_but_agents_overlap_on_assigned_paths(tmp
     tasks = []
     for flow, target in enumerate(targets, 1):
         received = assignment(flow, target.workspace)
-        # The unpinned legacy assignment must still use Codex while Amp is running.
-        received.task.coding_agent = "amp" if flow == 1 else None
+        # The unpinned assignment must still use the startup default while Codex is running.
+        received.task.coding_agent = None if flow == 1 else "codex"
         received.task.images = [image] if flow == 1 else []
         received.model, received.effort = f"model-{flow}", f"effort-{flow}"
         received.secret = assignment_secret()
@@ -210,14 +210,14 @@ async def test_two_executors_share_pool_but_agents_overlap_on_assigned_paths(tmp
         await asyncio.wait_for(entered.wait(), 5)
         assert calls == {targets[0].workspace: ("amp", "model-1", "effort-1", (image,)),
                          targets[1].workspace: ("codex", "model-2", "effort-2", ())}
-        assert runtime.coding_agent.backend == "codex"
+        assert runtime.coding_agent.backend == "amp"
     finally:
         finish.set()
         results = await asyncio.gather(*tasks)
     assert [terminal.result.session_id for terminal in results] == ["amp-session", "codex-session"]
     assert all(terminal.result.exit_code == 1 for terminal in results)
     assert ExecutionState.scan(root) == [1, 2]
-    assert ExecutionState(root, 1).load().coding_agent == "amp"
+    assert ExecutionState(root, 2).load().coding_agent == "codex"
 
 
 async def test_flow_journals_isolate_unacknowledged_received_and_archive_resume(tmp_path):

@@ -60,7 +60,7 @@ Judge 配置只提供给 control，在 serve 的 `.env` 配置 `AGENTFLOW_JUDGE_
 其就绪、推理槽空闲且能力匹配时优先领取；未配置、半配、忙或其他条件不满足时选普通 worker。
 若只希望使用 Codex/Amp，清空 control 的 model/key/base 三项。预检失败只记录安全分类，不注册 bub。
 总预算沿用 `AGENTFLOW_JUDGE_TIMEOUT_SECONDS`（默认 60 秒），包含排队、最多 3 次授权派发、通信与退避，
-截止和次数持久化；清理可有有界余量，但超过预算的答案不再接纳。worker 无需 bub key，使用 `AGENTFLOW_CODING_AGENT=codex|amp|agy`
+截止和次数持久化；清理可有有界余量，但超过预算的答案不再接纳。worker 无需 bub key，使用 `AGENTFLOW_ALLOWED_CODING_AGENTS` 指定的启动默认后端
 及对应专用账号的原生认证、trusted-host 和隔离配置。能力登记只检查本机可执行文件和目录，
 不证明 provider 登录、额度或外部服务可用。
 
@@ -137,9 +137,7 @@ AGENTFLOW_WORKER_ROOT=~/.agentflow/workers/worker-1
 AGENTFLOW_WORKER_REPO_WORKSPACE_LIMIT=2
 AGENTFLOW_TRUSTED_HOST_EXECUTION=true
 AGENTFLOW_EXECUTION_ISOLATION=dedicated-account
-# 默认 codex；可在空闲 worker 上改为 amp 或 agy。
-AGENTFLOW_CODING_AGENT=codex
-# 可选：允许这台 Worker 为不同 Attempt 使用的后端；未配置时只允许启动默认值。
+# Worker 按后端 ID 的字符串升序取首项作为启动默认值；下面的配置默认用 amp。未配置时只允许 codex。
 AGENTFLOW_ALLOWED_CODING_AGENTS='["codex","amp"]'
 AGENTFLOW_AGY_RUN_TIMEOUT_SECONDS=1200
 AGENTFLOW_AMP_RUN_TIMEOUT_SECONDS=1200
@@ -148,7 +146,7 @@ AGENTFLOW_CODEX_RUN_TIMEOUT_SECONDS=1200
 
 首次升级到按 Attempt 选择编码 Agent 的版本前，先结清并归档所有 Flow，停止旧控制端写入，再更新控制端和 Worker。旧 Attempt 不回填编码 Agent，历史显示「未记录」；重新开工会创建新 Attempt。
 
-在 Worker 账号下安装并认证所允许的 CLI，并确保授权列表包含 `AGENTFLOW_CODING_AGENT`。改变本地授权需要重启 Worker；在这个范围内更改控制台默认值或创建 Attempt 时选择 Agent，均不需要重启。清除控制台覆盖恢复启动默认值。
+在 Worker 账号下安装并认证所允许的 CLI。授权列表不能为空或包含重复项；增减后端后需要重启 Worker，仅调整填写顺序没有影响。在这个范围内更改控制台默认值或创建 Attempt 时选择 Agent，均不需要重启。清除控制台覆盖恢复启动默认值。
 
 选择 `agy` 时，先在 Worker 的 PATH 中安装并配置 Antigravity CLI。可在控制台「设置」选择该 Worker 的 `agy models` 返回的模型和推理强度；未指定时使用 CLI 默认值。Worker 用 `agy -p` 执行任务，通过会话 ID 续接修订。Flow 的 HTTP MCP 配置按作业生成在仓库外。控制台的会话历史直接分页读取该 Worker 账号的本地 agy 日志，已有会话只要保留了日志也可查询。[会话历史的数据来源](../architecture/conversation-api.md) · [CLI 无界面模式](https://antigravity.google/docs/cli/headless/) · [额外工作目录的配置发现规则](https://antigravity.google/docs/customization-discovery/)
 

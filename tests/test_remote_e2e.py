@@ -143,7 +143,7 @@ def remote_flow(store, tmp_path, monkeypatch, recording_resources, server_runtim
     worker = WorkerRuntime(WorkerSettings(
         worker_id="worker-1", worker_token=SecretStr("worker-secret"),
         serve_ws_url="wss://unused", worker_root=root,
-        coding_agent=getattr(request, "param", "codex"),
+        allowed_coding_agents=(getattr(request, "param", "codex"),),
     ))
     # Script coding on the shared backend instance while keeping native history reads real.
     monkeypatch.setattr(agent, "read_history", worker._agents[worker.settings.coding_agent].read_history)

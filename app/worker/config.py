@@ -30,11 +30,7 @@ class WorkerSettings(BaseSettings):
     worker_status_path: Path | None = None
     worker_root: Path = Path("~/.agentflow/workers/{worker_id}")
     worker_repo_workspace_limit: int = Field(default=2, ge=1)
-    coding_agent: CodingBackend = "codex"
-    # AGENTFLOW_ALLOWED_CODING_AGENTS is a JSON array, not a list of installed CLIs.
-    allowed_coding_agents: tuple[CodingBackend, ...] = Field(
-        default_factory=lambda data: (data["coding_agent"],),
-    )
+    allowed_coding_agents: tuple[CodingBackend, ...] = Field(default=("codex",), min_length=1)
     codex_run_timeout_seconds: float = Field(default=1200.0, gt=0, allow_inf_nan=False)
     agy_run_timeout_seconds: float = Field(default=1200.0, gt=0, allow_inf_nan=False)
     amp_run_timeout_seconds: float = Field(default=1200.0, gt=0, allow_inf_nan=False)
@@ -53,14 +49,16 @@ class WorkerSettings(BaseSettings):
             return (init_settings,)
         return init_settings, env_settings, dotenv_settings, file_secret_settings
 
+    @property
+    def coding_agent(self) -> CodingBackend:
+        return self.allowed_coding_agents[0]
+
     @field_validator("allowed_coding_agents")
     @classmethod
-    def _include_default(cls, value: tuple[CodingBackend, ...], info: ValidationInfo) -> tuple[CodingBackend, ...]:
-        if info.data.get("coding_agent") not in value:
-            raise ValueError("allowed coding agents must include the startup coding agent")
+    def _ordered_agents(cls, value: tuple[CodingBackend, ...]) -> tuple[CodingBackend, ...]:
         if len(set(value)) != len(value):
             raise ValueError("duplicate allowed coding agent")
-        return value
+        return tuple(sorted(value))
 
     @model_validator(mode="after")
     def _require_full_access_isolation(self) -> WorkerSettings:
