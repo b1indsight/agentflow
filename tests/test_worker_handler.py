@@ -522,6 +522,34 @@ async def test_handler_cleanup_joins_communication_before_presence_and_propagate
         await asyncio.gather(running, peers.close(), return_exceptions=True)
 
 
+@pytest.mark.parametrize("fail", [False, True])
+async def test_only_successful_execution_message_refreshes_its_deadline(server_runtime, monkeypatch, fail):
+    # A history reply can finish during an execution handler without changing its liveness decision.
+    callbacks = server_callbacks(server_runtime(), "worker-1", "epoch")
+    routes = Dispatcher[WorkerMessageUnion]()
+    history = ConversationResult(**result_header("1" * 32), method="worker.history", error="query_busy")
+
+    async def handle_started(item, message):
+        await routes.route(worker_message(history, epoch="epoch")).run()
+        assert callbacks.receive_deadline == 0
+        if fail:
+            raise ValueError("handler failed")
+
+    monkeypatch.setattr(callbacks, "on_started", handle_started)
+    callbacks.bind(routes)
+    routes.freeze()
+    started = Started(**call_header(), method="server.execution_started",
+                      arguments=ExecutionIdentity(job_id=1, assignment_token="token"))
+    reaction = routes.route(worker_message(started, epoch="epoch"))
+    if fail:
+        with pytest.raises(ValueError, match="handler failed"):
+            await reaction.run()
+        assert callbacks.receive_deadline == 0
+    else:
+        await reaction.run()
+        assert callbacks.receive_deadline > asyncio.get_running_loop().time()
+
+
 @pytest.mark.parametrize("batch", ["started", "heartbeat", "wrong_epoch", "ack", "reversed"])
 async def test_control_and_payload_keep_order_and_trailing_acceptance(store, queued_initial, batch, server_runtime):
     # Started/T/A and heartbeat/history/T/A must not lose trailing lifecycle entries.

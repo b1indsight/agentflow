@@ -1,6 +1,7 @@
 """Connection dispatch, reaction lifetimes and local observer delivery."""
 
 import asyncio
+from contextlib import asynccontextmanager, nullcontext
 
 import pytest
 
@@ -125,7 +126,7 @@ async def test_gateway_deadline_covers_callback_and_cleanup(reverse):
         def bind(self, routes):
             routes.configure(
                 opened=self.opened,
-                message=self.message,
+                message_scope=self.message_scope,
                 unmatched_reply=self.on_error,
                 validation_error=self.on_error,
                 closed=self.closed,
@@ -134,8 +135,10 @@ async def test_gateway_deadline_covers_callback_and_cleanup(reverse):
         async def opened(self):
             seen.append("opened")
 
-        async def message(self, message):
+        @asynccontextmanager
+        async def message_scope(self, message):
             seen.append("message")
+            yield
 
         async def on_error(self, error, message):
             pytest.fail("unexpected validation error")
@@ -209,7 +212,7 @@ async def test_dispatch_runs_sibling_job_while_preserving_job_and_envelope_order
 
     class Callbacks:
         def bind(self, routes):
-            routes.configure(opened=ignore, message=ignore, unmatched_reply=ignore, validation_error=ignore)
+            routes.configure(opened=ignore, message_scope=lambda _: nullcontext(), unmatched_reply=ignore, validation_error=ignore)
             routes.register(first.method, Started, handle)
 
     gateway = Gateway()
@@ -250,7 +253,7 @@ async def test_handler_can_await_round_trip_on_its_own_connection():
 
     class Callbacks:
         def bind(self, routes):
-            routes.configure(opened=ignore, message=ignore, unmatched_reply=ignore, validation_error=ignore)
+            routes.configure(opened=ignore, message_scope=lambda _: nullcontext(), unmatched_reply=ignore, validation_error=ignore)
             routes.register("test.event", Call, handle)
 
     server = asyncio.create_task(gateway.serve("peer", session, Callbacks(), replace=False))
@@ -280,7 +283,7 @@ def test_registration_is_exact_frozen_and_direction_local():
         routes.register("test.query", Reply, callback)
     routes.configure(
         opened=lambda: callback(None, None),
-        message=lambda message: callback(None, message),
+        message_scope=lambda _: nullcontext(),
         unmatched_reply=callback,
         validation_error=callback,
     )
@@ -297,9 +300,6 @@ async def test_reply_hook_runs_after_correlation_before_original_caller(register
     first, second = query("first"), query("second")
     seen = []
     routes = Dispatcher[Packet]()
-
-    async def authorize(message):
-        pass
 
     async def unexpected(*args):
         pytest.fail("unexpected request or lifecycle dispatch")
@@ -324,7 +324,7 @@ async def test_reply_hook_runs_after_correlation_before_original_caller(register
         routes.register(first.method, Call, unexpected)
     routes.configure(
         opened=unexpected,
-        message=authorize,
+        message_scope=lambda _: nullcontext(),
         unmatched_reply=unmatched,
         validation_error=unexpected,
         unrouted=unexpected,

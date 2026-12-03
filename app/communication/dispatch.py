@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Awaitable, Callable
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from functools import partial
 from typing import Protocol, get_args
@@ -51,13 +52,12 @@ class Dispatcher[Incoming: Message]:
         self._configured = False
         self._frozen = False
         self.opened: Callable[[], Awaitable[None]]
-        self.message: Callable[[Incoming], Awaitable[Callable[[], None] | None]]
+        self.message_scope: Callable[[Incoming], AbstractAsyncContextManager[None]]
         self.unmatched_reply: Callable[[ToolResult, Incoming], Awaitable[None]]
         self.validation_error: Callable[[ValidationErrorResult, Incoming], Awaitable[None]]
         self.published: Callable[[], None] | None = None
         self.poll: Callable[[], Awaitable[float | None]] | None = None
         self.before_item: Callable[[ToolCall | ToolResult, Incoming], Awaitable[None]] | None = None
-        self.message_done: Callable[[], None] | None = None
         self.failed: Callable[[Exception], Awaitable[int]] | None = None
         self.closed: Callable[[], None] | None = None
         self.unrouted: Callable[[ToolCall, Incoming], Awaitable[None]] | None = None
@@ -171,30 +171,25 @@ class Dispatcher[Incoming: Message]:
         self,
         *,
         opened: Callable[[], Awaitable[None]],
-        message: Callable[[Incoming], Awaitable[Callable[[], None] | None]],
+        message_scope: Callable[[Incoming], AbstractAsyncContextManager[None]],
         unmatched_reply: Callable[[ToolResult, Incoming], Awaitable[None]],
         validation_error: Callable[[ValidationErrorResult, Incoming], Awaitable[None]],
         published: Callable[[], None] | None = None,
         poll: Callable[[], Awaitable[float | None]] | None = None,
         before_item: Callable[[ToolCall | ToolResult, Incoming], Awaitable[None]] | None = None,
-        message_done: Callable[[], None] | None = None,
         failed: Callable[[Exception], Awaitable[int]] | None = None,
         closed: Callable[[], None] | None = None,
         unrouted: Callable[[ToolCall, Incoming], Awaitable[None]] | None = None,
         rejected: Callable[[RejectedMessage], Ready] | None = None,
     ) -> None:
-        """Bind connection hooks before freeze; message authorizes control before item dispatch.
-
-        After all items succeed, run message_done, then the envelope-specific completion
-        callback returned by message (if any).
-        """
+        """Run each envelope's payload handlers inside its owner's message scope."""
         if self._configured or self._frozen:
             raise RuntimeError("session callbacks already configured")
-        self.opened, self.message = opened, message
+        self.opened, self.message_scope = opened, message_scope
         self.unmatched_reply = unmatched_reply
         self.validation_error = validation_error
         self.published, self.poll = published, poll
-        self.before_item, self.message_done = before_item, message_done
+        self.before_item = before_item
         self.failed, self.closed = failed, closed
         self.unrouted, self.rejected = unrouted, rejected
         self._configured = True
@@ -230,15 +225,11 @@ class Dispatcher[Incoming: Message]:
                 keys.add(key)
 
         async def react() -> None:
-            finish = await self.message(message)
-            for item, handle in items:
-                if self.before_item is not None:
-                    await self.before_item(item, message)
-                await handle()
-            if self.message_done is not None:
-                self.message_done()
-            if finish is not None:
-                finish()
+            async with self.message_scope(message):
+                for item, handle in items:
+                    if self.before_item is not None:
+                        await self.before_item(item, message)
+                    await handle()
 
         return Reaction(None if fence else frozenset(keys), react)
 

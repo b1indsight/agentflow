@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING
 
 from loguru import logger
@@ -140,11 +141,10 @@ class WorkerStateCallbacks:
             routes.register("worker.archive_amp_thread", ArchiveAmpThread, self.on_archive_thread)
         routes.configure(
             opened=self.on_opened,
-            message=self.on_message,
+            message_scope=self.message_scope,
             unmatched_reply=self.on_unmatched_reply,
             validation_error=self.on_error,
             before_item=self.before_item,
-            message_done=self.on_message_done,
             closed=self.on_closed,
             unrouted=self.on_unrouted,
             rejected=self.on_rejected,
@@ -169,7 +169,10 @@ class WorkerStateCallbacks:
         if self._recovery_required and not isinstance(item, ValidationErrorResult):
             raise WorkerProtocolError("critical protocol payload rejected; recovery required")
 
-    def on_message_done(self) -> None:
+    @asynccontextmanager
+    async def message_scope(self, message: ServerMessageUnion) -> AsyncIterator[None]:
+        await self.on_message(message)
+        yield
         if self._recovery_required:
             raise WorkerProtocolError("critical protocol payload rejected; recovery required")
 
