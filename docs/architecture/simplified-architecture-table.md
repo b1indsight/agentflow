@@ -2,6 +2,53 @@
 
 基线为 [48c63109](https://github.com/b1indsight/agentflow/tree/48c63109)。优先考虑两处涉及资源释放的实现：文件 RPC 在控制端和工作端各维护一套后台任务，原生编码器在两条进程执行路径中各自处理输出和取消。前者的约束已经一致，适合先做；后者的终止策略有差异，适合分步处理。
 
+## 一个 Flow 从创建到归档
+
+沿实线读一次任务的主流程。节点中的类名标出谁执行这一步，对象名标出下一步要读取什么。首轮与修订共用派工和结果处理路径。
+
+```mermaid
+flowchart TD
+    source["控制台或 CLI 创建任务<br/>也可由 EventRouter 接收 Issue 标签事件"]
+    create["ControlService.create_flow<br/>同一事务创建 Flow、首个 Attempt 和 INITIAL Job"]
+    dispatch["ServerCallbacks 通过 AssignmentStore 领取 Job<br/>JobCoordinator 准备任务，控制端发送 Assignment"]
+    run["WorkerStateCallbacks 接收分配<br/>WorkerExecutor 在绑定工作区调用 CodingAgent"]
+    apply["控制端保存 Job 终态<br/>ResultApplication.apply 核验并应用结果"]
+    waiting["Flow 进入 review<br/>FlowDelivery 为 waiting，等待用户输入"]
+    review["Flow 进入 review<br/>FlowDelivery 为 open，关联 GitHub PR"]
+    feedback["ReviewBatch 汇集评审意见<br/>JobCoordinator 和 ReviewJudge 决定答复、修订或等待"]
+    blocked["Flow 进入 blocked<br/>ControlService.retry 检查能否重试"]
+    finish["ControlService.finish 接受手动归档<br/>无 PR 且有结论可成功，也可选择放弃"]
+    closing["当前 PR 已关闭且未合并<br/>close_delivery 请求放弃本轮"]
+    merge["当前 PR 已确认合并<br/>record_merge 记录合并事实，请求成功归档"]
+    settle["Flow 进入 finalizing<br/>请求停止执行，撤回排队作业，核实交付结论"]
+    archived["FlowStore.archive_attempt<br/>ActivityStore 追加本轮归档事实，Flow 进入 archived"]
+    released["FlowStore.release_flow_execution<br/>释放原 worker 的工作区绑定"]
+
+    source --> create --> dispatch --> run --> apply
+    apply -->|首轮请求输入| waiting
+    waiting -->|用户补充指令，排入 INITIAL| dispatch
+    apply -->|首轮确认 PR 或修订成功返回评审| review
+    review -->|收到评审意见| feedback
+    feedback -->|答复或修订，排入 REVISION| dispatch
+    feedback -->|等待或忽略，本次不派工| review
+    apply -->|执行失败| blocked
+    blocked -->|普通编码重试获准| dispatch
+    review -->|GitHub 合并| merge
+    review -->|GitHub 关闭| closing
+    finish --> settle
+    closing --> settle
+    merge --> settle
+    settle -->|归档条件满足| archived
+    archived -.->|若仍占用工作区，待停止或结果回执满足释放条件| released
+```
+
+| 读图时要区分的对象 | 谁写入，下一步怎样使用 |
+|---|---|
+| `Flow`、`Attempt`、`Job` | `Flow` 标识整项任务，`current_attempt_id` 选中本次开工。一个 Attempt 可以先后运行多个 Job；等待输入后继续首轮、按意见修订都沿用本轮。创建事务提交后，控制端才唤醒派工。[创建入口](../../app/controler/console/api.py#L288) · [Issue 入口](../../app/controler/events/router.py#L90) · [创建事务](../../app/controler/workflow/service.py#L107) |
+| `FlowExecution`、`Assignment` | `FlowExecution` 保存 Flow 占用的 worker、工作区和代次。`Assignment` 是发给 worker 的一次作业分配；控制端按作业及分配凭据接收终态，再交给 `ResultApplication`。[绑定对象](../../app/domain/models.py#L215) · [准备派工](../../app/controler/workflow/coordinator.py#L136) · [接收分配](../../app/worker/transport/state.py#L339) · [接收终态](../../app/controler/workers/callbacks.py#L626) |
+| `FlowDelivery`、`ReviewBatch` | `FlowDelivery` 保存本轮分支、提交和 PR。首轮调用 `FlowToolService` 可先得到已准备的回执；结果处理再确认交付。等待输入时补充指令会排入 INITIAL；已有 PR 时，用户指令、符合条件的 CI 失败也能触发 REVISION。评审分支按批次记录判定。[首轮交付](../../app/controler/workflow/initial.py#L258) · [工具回执](../../app/controler/workflow/tools.py#L257) · [补充指令](../../app/controler/workflow/service.py#L350) · [评审判定](../../app/controler/workflow/coordinator.py#L79) · [CI 修订](../../app/controler/reconciliation/ci.py#L10) |
+| 归档事实、执行绑定 | 手动归档可以在本轮尚未交付 PR 时发起。未确认的建 PR 操作可能使 Flow 暂留 `finalizing`；已核实的合并则可在同一事务中直接走完收尾并归档。归档事实保存 Attempt、原因和已知的 PR 证据。原 worker 的停止或结果回执另行驱动工作区释放，查看 `FlowExecution.released_at` 可确认释放时间。[手动归档](../../app/controler/workflow/service.py#L144) · [未合并关闭](../../app/controler/workflow/lifecycle.py#L159) · [合并归档](../../app/controler/workflow/lifecycle.py#L270) · [归档与释放条件](../../app/persistence/flows.py#L394) |
+
 ## 哪些职责可以收拢
 
 按预计维护收益排序。“验证”列列出实施该项修改时应对照的行为。依据是当前实现和调用方，未对提案做原型或性能测量。[Workflow 的简化标准](https://github.com/b1indsight/skills/blob/3995b729c6761152997c20f6655fd5347bdb9a27/plan-first-workflow/references/review-gate.md#deslopify-the-outgoing-change)
