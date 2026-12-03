@@ -21,4 +21,10 @@ AgentFlow 在[执行修订](../../app/worker/execution/executor.py#L386-L399)时
 
 第三轮续跑开始时，Codex 先记录了替换提示和更新后的指令快照，随后才记录 Worker 传入的 `<agentflow_context>` 修订请求。历史读取器保留 rollout 中的 `user` 角色，因此自动注入的指令也会出现在用户消息列表里。[历史读取器](../../app/worker/codex/history.py#L230-L265)
 
+## 为什么续聊时会看到 `<model_instructions>`？
+
+Worker 新建编码会话时传入任务选定的模型和推理强度，按会话 ID 续聊时调用 `agent.resume` 并省略这两个参数。Codex 适配器因而在续聊命令中省略 `--model` 和推理强度覆盖项。[首轮调用](../../app/worker/execution/executor.py#L235-L247) · [修订续聊](../../app/worker/execution/executor.py#L391-L399) · [CLI 参数](../../app/worker/codex/__init__.py#L179-L197)
+
+在截图对应的会话和调查用的会话里，首轮模型都是 `gpt-6.2-sol`。第一次续聊时，两者都切到与本机默认配置一致的 `gpt-6.2-astra`。Codex 0.172.0 检测到模型及其基础指令发生变化，将更新作为一条 `developer` 消息写入历史。第二次续聊继续用 Astra，两份 rollout 均只保留第一次续聊的那条记录。截图中的 `AGENTS.md` 更新则单独记录为 `user` 消息。[Codex 判断模型和指令变化的实现](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/core/src/context/world_state/model.rs#L106-L144)
+
 **剩余优先项：** Codex 的最终输出仍可补齐对令牌格式和 JSON 转义的识别。Amp 的会话回退应等到有可稳定区分「尚未执行」的 CLI 证据后再做，避免重复操作。
