@@ -48,7 +48,7 @@ from app.domain.models import (
 )
 from app.domain.review_models import ReviewFeedback
 
-PROTOCOL_VERSION: Literal[39] = 39
+PROTOCOL_VERSION: Literal[40] = 40
 MAX_PAYLOAD_ITEMS = 32
 MessageId = Annotated[str, Field(strict=True, pattern=r"^[0-9a-f]{32}$")]
 ConnectionEpoch = Annotated[str, Field(strict=True, min_length=1, max_length=64)]
@@ -485,21 +485,23 @@ class WorkspaceDiffQuery(ToolCall):
     binding: WorkspaceBinding
 
 
-class WorkspaceDiffPayload(WorkspaceDiff):
-    """Carry Git bytes within the message budget for a single live read."""
-
-    patch_base64: str = Field(max_length=4 * ((MAX_WORKSPACE_DIFF_BYTES + 2) // 3))
-
-
 class WorkspaceDiffResult(ToolResult):
+    """Return the existing line counts and bounded Git bytes for a live read."""
+
+    model_config = ConfigDict(ser_json_bytes="base64", val_json_bytes="base64")
+
     method: Literal["worker.workspace_diff"]
-    diff: WorkspaceDiffPayload | None = None
+    counts: WorkspaceDiff | None = None
+    patch: bytes | None = Field(default=None, max_length=MAX_WORKSPACE_DIFF_BYTES)
     error: Literal["workspace_unavailable", "query_busy"] | None = None
 
     @model_validator(mode="after")
     def _one_outcome(self) -> Self:
-        if (self.diff is None) == (self.error is None):
-            raise ValueError("workspace diff requires exactly one outcome")
+        if self.error is None:
+            if self.counts is None or self.patch is None:
+                raise ValueError("workspace diff requires counts and patch")
+        elif self.counts is not None or self.patch is not None:
+            raise ValueError("failed workspace diff cannot contain counts or patch")
         return self
 
 
@@ -829,7 +831,7 @@ class Message[Payload: ToolCall | ToolResult](ProtocolModel):
     performs static checks only; receipt ACKs confer no business completion or authority.
     """
 
-    protocol_version: Literal[39]
+    protocol_version: Literal[40]
     message_id: MessageId
     connection_epoch: ConnectionEpoch | None
     ack: StrictBool
@@ -1047,7 +1049,7 @@ def accept_stop_id(receipt_id: MessageId) -> MessageId:
 
 
 class MessageHeader(TypedDict):
-    protocol_version: Literal[39]
+    protocol_version: Literal[40]
     message_id: MessageId
     connection_epoch: str | None
     ack: bool

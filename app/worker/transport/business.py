@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import subprocess
 from collections.abc import Callable
 from functools import partial
@@ -21,7 +20,6 @@ from app.contracts.protocol import (
     ServerMessageUnion,
     WorkerMessage,
     WorkerMessageUnion,
-    WorkspaceDiffPayload,
     WorkspaceDiffQuery,
     WorkspaceDiffResult,
     message_header,
@@ -81,8 +79,8 @@ class WorkerBusinessCallbacks:
             result = await self.runtime.workspaces.diff(call.binding)
             if result is not None:
                 counts, patch = result
-                diff = WorkspaceDiffPayload(**counts.model_dump(), patch_base64=base64.b64encode(patch).decode("ascii"))
-                return WorkspaceDiffResult(**result_header(call.message_id), method=call.method, diff=diff)
+                return WorkspaceDiffResult(**result_header(call.message_id), method=call.method,
+                                           counts=counts, patch=bytes(patch))
         except (OSError, VcsVerificationError, subprocess.CalledProcessError):
             # Ownership and filesystem failures are local to this read.
             pass
