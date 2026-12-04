@@ -118,6 +118,7 @@ class Flow(BaseModel):
     id: int
     child_flow_id: int = Field(default_factory=lambda data: data["id"])
     repo: str  # "owner/name"
+    base_branch: str | None = None
     issue_number: int | None
     task_content: str | None = None
     title: str | None = None

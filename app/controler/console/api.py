@@ -295,8 +295,7 @@ async def create_flow(request: Request, body: CreateFlowRequest) -> FlowDetail:
         repository = await repo_api.fetch_repository(runtime.github.installation(body.installation_id), body.repo)
         if repository.archived:
             raise ConsoleFailure("repository_archived")
-        if body.issue_number is not None:
-            await Issue(repository, body.issue_number).refetch()
+        issue = await Issue(repository, body.issue_number).refetch() if body.issue_number is not None else None
     except GitHubError as error:
         raise _github_failure(error) from error
     loop = asyncio.get_running_loop()
@@ -309,6 +308,7 @@ async def create_flow(request: Request, body: CreateFlowRequest) -> FlowDetail:
             database=runtime.database,
             jobs_available=notify_jobs,
         ).create_flow(repository.full_name, body.issue_number, body.installation_id,
+                      base_branch=repository.default_branch, issue_title=issue.title if issue else None,
                       task_content=body.task_content, images=body.images, coding_agent=body.coding_agent)
         if flow is None:
             raise ConsoleFailure("flow_conflict")

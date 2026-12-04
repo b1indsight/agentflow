@@ -108,12 +108,14 @@ class ControlService:
 
     def create_flow(
         self, repo: str, issue_number: int | None, installation_id: int | None,
-        *, task_content: str | None = None, images: list[str] | None = None,
+        *, base_branch: str | None = None, issue_title: str | None = None,
+        task_content: str | None = None, images: list[str] | None = None,
         coding_agent: CodingBackend | None = None,
     ) -> Flow | None:
         """Atomically queue a task; only Issue identities deduplicate active Flows."""
         return self.flow_service.create_flow(
-            repo, issue_number, installation_id, task_content=task_content, images=images, coding_agent=coding_agent,
+            repo, issue_number, installation_id, base_branch=base_branch, issue_title=issue_title,
+            task_content=task_content, images=images, coding_agent=coding_agent,
         )
 
     def cancel(self, flow: Flow) -> None:
@@ -496,7 +498,7 @@ class ControlService:
                         payload = failed_job.payload if failed_job else None
                         if kind is JobKind.INITIAL:
                             if failed_job is not None or not AttemptService(tx).retry_failed_naming(fresh):
-                                jobs_tx.enqueue_job(fresh, JobKind.INITIAL, payload=payload)
+                                AttemptService(tx).enqueue_initial(fresh, payload)
                         elif kind is JobKind.CODING and delivery is not None:
                             AttemptService(tx).enqueue_coding(fresh, branch=delivery.branch, payload=payload)
                         else:

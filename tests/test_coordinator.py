@@ -42,6 +42,11 @@ pytestmark = pytest.mark.usefixtures("recording_resources")
 class CoordinatorFixture(JobCoordinator):
     tools: FlowToolService
 
+    def load_coding_task(self, job: Job) -> CodingTask:
+        flow = self.flows.get_flow(job.required_flow_id)
+        assert flow is not None
+        return self.attempt_service.load_coding_task(job, flow)
+
 
 def accept_result(subject: JobCoordinator, job: Job, result: ExecutionResult) -> str:
     """Accept through the same fenced inbox used by the live worker connection."""
@@ -123,6 +128,38 @@ async def finish_naming_and_claim(store, subject, initial, worker, token, epoch)
     return coding
 
 
+async def test_initial_freezes_flow_base_and_coding_reads_latest_issue(store, monkeypatch):
+    from app.contracts.protocol import AssignmentArguments, WorkspaceInitResult
+    from app.github import Issue
+    from tests.workspace_fixtures import report_settled
+
+    flow = ControlService(database=store.database).create_flow("owner/repo", 8, 42, base_branch="stable", issue_title="Export orders")
+    initial, = store.jobs.list_jobs(flow.id)
+    assert initial.payload["workspace_init"]["base_branch"] == store.flows.get_flow(flow.id).base_branch == "stable"
+    register_worker(store, "worker-a", repo=flow.repo, epoch="epoch")
+    github = RecordingGitHub()
+    github.refs = {}
+    subject = coordinator(store, github)
+    initial = store.assignments.assign_job("worker-a", "init-token", "epoch")
+    assignment = await subject.prepare_for_assignment(initial, "worker-a", "init-token", "epoch")
+    assert isinstance(assignment, AssignmentArguments)
+    assert assignment.task.model_dump() == initial.payload["workspace_init"]
+    assert all(call["operation"] not in {"fetch_repository", "fetch_issue"} for call in github.resource_calls)
+    assert store.assignments.start_assignment(initial.id, flow.required_attempt_id, "worker-a", "init-token", "epoch")
+    assert await apply_result(subject, initial, WorkspaceInitResult()) is JobState.DONE
+    report_settled(store, initial.id, epoch="epoch")
+
+    assert all(call["operation"] != "fetch_issue" for call in github.resource_calls)
+
+    async def edited(issue):
+        return Issue(issue.repository, issue.number, title="Updated", body="Use CSV", state="open")
+
+    monkeypatch.setattr(Issue, "refetch", edited)
+    coding = await finish_naming_and_claim(store, subject, initial, "worker-a", "coding", "epoch")
+    assert coding.payload["coding"]["task_content"] == "Updated\n\nUse CSV"
+    assert coding.payload["coding"]["base_branch"] == "stable"
+
+
 @pytest.mark.parametrize("agent_type,expected,effort", [
     ("codex", "codex-selected", "ultra"), ("amp", "openai/gpt-6.1-sol", "low"), ("agy", "gemini-4-neon", "high"),
 ])
@@ -137,7 +174,7 @@ async def test_assignment_selects_coding_default_without_inference_capability(st
     github.refs = {}
     subject = coordinator(store, github)
     job = await claim_coding(store, subject)
-    await subject.load_coding_task(job)
+    subject.load_coding_task(job)
     store.workers.worker_ready("worker-a", "epoch", None)
     assert store.workers.list_workers()[0].inference is None
     SettingsStore(store.database).update(
@@ -206,14 +243,14 @@ async def test_initial_waits_for_title_and_branch_from_one_inference(store, task
     assert store.assignments.record_assignment_result(naming.id, "worker-a", "naming", "epoch", result) == "pending"
     await subject.results.apply(naming.id)
     coding = store.assignments.assign_job("worker-a", "token", "epoch")
-    task = await subject.load_coding_task(coding)
+    task = subject.load_coding_task(coding)
     assert isinstance(task, CodingTask) and task.branch == branch_slug
     assert task.base_branch == "trunk"
     assert all(c["operation"] not in {"fetch_repository", "fetch_issue"} for c in github.resource_calls)
     await asyncio.to_thread(subprocess.run, ["git", "check-ref-format", "--branch", task.branch],
                             check=True, capture_output=True)
     assert store.flows.get_flow(flow.id).title == "移除登录功能"
-    assert (await subject.load_coding_task(coding)).branch == task.branch
+    assert subject.load_coding_task(coding).branch == task.branch
     assert [job.kind for job in store.jobs.list_jobs(flow.id)] == [JobKind.INITIAL, JobKind.INFERENCE, JobKind.CODING]
 
 
@@ -222,7 +259,7 @@ async def test_initial_job_crosses_worker_boundary_and_opens_pr(store, prepared_
     flow, subject, github, request, result = prepared_initial
     job = store.jobs.get_job(request.arguments.job_id)
     github.resource_calls.clear()
-    task = await subject.load_coding_task(job)
+    task = subject.load_coding_task(job)
     assert not any(call["operation"] == "fetch_repository" for call in github.resource_calls)
     assert isinstance(task, CodingTask)
     assert task.flow_id == flow.id
@@ -261,7 +298,7 @@ async def test_issue_edits_do_not_change_queued_coding_input(store, prepared_ini
             return Issue(issue.repository, issue.number, title="改名 α", body=body, state="open")
 
         monkeypatch.setattr(Issue, "refetch", refetch)
-        task = await subject.load_coding_task(coding)
+        task = subject.load_coding_task(coding)
         assert task.task_content == coding.payload["coding"]["task_content"] == "Real issue\n\nReal body"
         assert store.flows.get_flow(flow.id).task_content is None
         assert store.flows.get_flow(flow.id).title_job_id == title_job.id
@@ -365,7 +402,7 @@ async def test_title_is_inferred_once_and_replayed_atomically(store, pending_nam
     assert store.flows.get_flow(flow.id).title == expected
     if expected is not None:
         coding = store.assignments.assign_job("worker-a", "token", "epoch")
-        task = await coordinator(store, subject.github).load_coding_task(coding)
+        task = coordinator(store, subject.github).load_coding_task(coding)
         assert isinstance(task, CodingTask) and task.branch == reply["branch_slug"]
         assert store.attempts.get_delivery(flow.id).branch == task.branch
         assert len([j for j in store.jobs.list_jobs(flow.id) if j.kind is JobKind.INFERENCE]) == 1
@@ -412,7 +449,7 @@ async def test_naming_deadline_without_an_inference_worker_blocks_initial(store,
     assert ControlService(database=store.database).retry(store.flows.get_flow(flow.id))
     initial = store.jobs.latest_initial(flow.required_attempt_id)
     retry = await finish_naming_and_claim(store, subject, initial, "worker-a", "retry", "epoch")
-    task = await subject.load_coding_task(retry)
+    task = subject.load_coding_task(retry)
     assert isinstance(task, CodingTask) and task.branch == "feat/implement-task"
     named = store.flows.get_flow(flow.id)
     assert named.current_attempt_id == flow.current_attempt_id and named.title_job_id != naming.id

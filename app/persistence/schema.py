@@ -350,6 +350,7 @@ CREATE INDEX IF NOT EXISTS ix_projects_due ON project_projections(next_at,id) WH
 
 # These declarations also apply to existing v3 databases when the column is absent.
 COLUMN_ADDITIONS = {
+    ("flows", "base_branch"): "ALTER TABLE flows ADD COLUMN IF NOT EXISTS base_branch TEXT",
     ("flow_executions", "repo_identity"): "ALTER TABLE flow_executions ADD COLUMN IF NOT EXISTS repo_identity TEXT",
     ("attempts", "coding_agent"): "ALTER TABLE attempts ADD COLUMN IF NOT EXISTS coding_agent TEXT"
         " CHECK (coding_agent IN ('codex','amp','agy'))",

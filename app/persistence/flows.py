@@ -76,6 +76,7 @@ class FlowStore(Repository):
 
     def insert_flow(
         self, repo: str, issue_number: int | None, installation_id: int | None, *, task_content: str | None,
+        base_branch: str | None = None,
     ) -> Flow:
         """Insert in the caller's Issue reservation; select the first Attempt before commit."""
         if self._db._bound_connection is None:
@@ -85,9 +86,9 @@ class FlowStore(Repository):
         now = self._db.now()
         with self._db.connection() as connection, connection.cursor(row_factory=class_row(Flow)) as cursor:
             return required(cursor.execute(
-                "INSERT INTO flows(repo, issue_number, installation_id, task_content, state,"
-                " created_at, updated_at) VALUES (%s,%s,%s,%s,%s,%s,%s) RETURNING *",
-                (repo, issue_number, installation_id, task_content,
+                "INSERT INTO flows(repo, issue_number, installation_id, task_content, base_branch, state,"
+                " created_at, updated_at) VALUES (%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *",
+                (repo, issue_number, installation_id, task_content, base_branch,
                  decide_flow_state(None, FlowEvent.CREATED, archive_reason=None), now, now),
             ).fetchone())
 

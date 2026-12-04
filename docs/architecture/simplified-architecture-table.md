@@ -65,7 +65,7 @@ flowchart TD
 | 1 | [FlowService.create_flow](../../app/controler/workflow/creation.py#L21) | FlowService 打开事务，按 `(repo, issue_number)` 加锁并查重。已有活跃 Flow 时返回 `None`。 |
 | 2 | FlowService → [AttemptService.create_attempt](../../app/controler/workflow/attempts.py#L62) | FlowService 写入 Flow 和随任务提交的图片，再把新 Flow 交给同一事务中的 AttemptService。 |
 | 3 | AttemptService → [AttemptStore.create](../../app/persistence/attempts.py#L30) → [FlowStore.select_attempt](../../app/persistence/flows.py#L93) | AttemptStore 插入本轮记录，并负责轮次查询、交付信息、编码会话和修订信息。FlowStore 写入 `Flow.current_attempt_id`、创建事实和 Issue 的展示归属。 |
-| 4 | AttemptService → [JobStore.enqueue_job](../../app/persistence/jobs.py#L112) | AttemptService 创建 INITIAL。初始化完成且分支就绪后，AttemptService 在同一事务内领取指令、组装 CodingTask 并创建 CODING，首次编码的 source_job_id 指向 INITIAL。JobStore 核对当前 Attempt 并写入作业。FlowService 完成创建事务后调用入口提供的通知。webhook 将唤醒延后到事件事务提交后，CLI 依靠轮询。 |
+| 4 | AttemptService → [JobStore.enqueue_job](../../app/persistence/jobs.py#L112) | AttemptService 从 Flow 读取基线，把工作区初始化任务随 INITIAL 一起入队。派发时控制端核对 worker 和工作区绑定。初始化完成且分支就绪后，控制端读取 Issue 的最新正文或已保存的直接输入，AttemptService 在同一事务内领取指令、组装 CodingTask 并创建 CODING，首次编码的 source_job_id 指向 INITIAL。JobStore 核对当前 Attempt 并写入作业。FlowService 完成创建事务后调用入口提供的通知。webhook 将唤醒延后到事件事务提交后，CLI 依靠轮询。 |
 
 在服务入口，Issue 锁覆盖查重、创建 Flow、选定 Attempt 和首次入队。直接调用 [FlowStore.create_flow](../../app/persistence/flows.py#L64) 的测试夹具自行取得同一把锁，只创建 Flow 和首个 Attempt。[恢复演练](../../scripts/smoke/recovery.py#L149)需要可领取的作业，也通过 FlowService 创建。服务入口遇到重复 Issue 返回 `None`，仓储直接插入重复活跃 Flow 会触发唯一约束。[重复创建测试](../../tests/test_store.py#L197) · [创建与重新开工并发测试](../../tests/test_workflow_transactions.py#L242)
 

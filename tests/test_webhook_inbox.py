@@ -167,8 +167,8 @@ def test_failure_after_event_reservation_rolls_back_business_and_replays(store, 
     receive(inbox)
     trigger = ControlService.create_flow
 
-    def fail_after_trigger(self, *args):
-        trigger(self, *args)
+    def fail_after_trigger(self, *args, **kwargs):
+        trigger(self, *args, **kwargs)
         raise RuntimeError("sensitive error must not persist")
 
     monkeypatch.setattr(ControlService, "create_flow", fail_after_trigger)
@@ -212,10 +212,10 @@ def test_expired_claim_is_replayed_but_old_ack_cannot_complete_it(store, monkeyp
 def test_poison_delivery_does_not_block_following_event_and_can_retry(store, monkeypatch):
     trigger = ControlService.create_flow
 
-    def unavailable(self, repo, number, installation):
+    def unavailable(self, repo, number, installation, **kwargs):
         if repo == "owner/repo":
             raise OperationalError("write unavailable")
-        return trigger(self, repo, number, installation)
+        return trigger(self, repo, number, installation, **kwargs)
 
     monkeypatch.setattr(ControlService, "create_flow", unavailable)
     inbox = store.webhooks
@@ -504,7 +504,7 @@ def test_retry_cannot_be_overtaken_by_cancellation(store, monkeypatch):
     inbox = store.webhooks
     trigger = ControlService.create_flow
     receive(inbox, 'trigger')
-    def fail(*args):
+    def fail(*args, **kwargs):
         raise RuntimeError('transient failure')
     monkeypatch.setattr(ControlService, 'create_flow', fail)
     consumer(store).sweep()

@@ -90,8 +90,24 @@ class JobCoordinator:
     ) -> AssignmentArguments | PreparationState:
         """Build an unstarted assignment, keeping read retries separate from signing failures."""
         prepared: ExecutionTask | PreparationState
-        if job.kind is JobKind.CODING:
-            prepared = await self.load_coding_task(job)
+        if job.kind in (JobKind.INITIAL, JobKind.CODING):
+            flow = self._active_flow(job)
+            if isinstance(flow, JobState):
+                return flow
+            try:
+                self.attempt_service.check_execution_binding(flow, job)
+                if job.kind is JobKind.CODING:
+                    prepared = self.attempt_service.load_coding_task(job, flow)
+                elif job.payload and "workspace_init" in job.payload:
+                    prepared = WorkspaceInitTask.model_validate(job.payload["workspace_init"])
+                    if (prepared.flow_id != flow.id or prepared.attempt_id != job.attempt_id
+                            or prepared.repo != flow.repo or prepared.base_branch != job.payload.get("base_branch")):
+                        raise AttemptTaskUnavailable("Workspace initialization task no longer matches its Flow")
+                else:
+                    prepared = await self._prepare_task(job, worker, token, epoch)
+            except AttemptTaskUnavailable as exc:
+                await self.fail(job, str(exc))
+                return JobState.FAILED
         else:
             prepared = await self._prepare_task(job, worker, token, epoch)
         if isinstance(prepared, JobState):
@@ -172,22 +188,12 @@ class JobCoordinator:
             return JobState.DONE
         return flow
 
-    async def load_coding_task(self, job: Job) -> CodingTask | PreparationState:
-        flow = self._active_flow(job)
-        if isinstance(flow, JobState):
-            return flow
-        try:
-            return self.attempt_service.load_coding_task(job, flow)
-        except AttemptTaskUnavailable as exc:
-            await self.fail(job, str(exc))
-            return JobState.FAILED
-
     async def prepare(self, job: Job) -> ExecutionTask | JobState:
         """Build a task from a persisted job and its current workflow state.
 
         Remote dispatch callers should use ``prepare_for_assignment`` after claiming
         the job; that boundary also handles read retries, signing, and final fences.
-        INITIAL prepares a workspace task.
+        An INITIAL without a saved checkout base uses the legacy discovery path.
         GitHub reads run outside transactions, with state rechecked before freezing.
 
         Return an execution task when ready, DONE when the work is retired, FAILED
@@ -202,7 +208,7 @@ class JobCoordinator:
 
         if job.kind is JobKind.INITIAL:
             try:
-                return await self.attempt_service.build_workspace_task(job, flow, github=self.github, reads=self.reads)
+                return await self.attempt_service.resolve_missing_workspace_base(job, flow, github=self.github, reads=self.reads)
             except AttemptTaskUnavailable as exc:
                 await self.fail(job, str(exc))
                 return JobState.FAILED

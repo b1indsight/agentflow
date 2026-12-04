@@ -181,25 +181,24 @@ def flow_create(
         raise typer.BadParameter(error.errors(include_input=False)[0]["msg"]) from error
     settings = ServerSettings()  # type: ignore[call-arg]
 
-    async def target() -> github.Repository:
+    async def target() -> tuple[github.Repository, str | None]:
         # Same read-only target checks as console/api.py; never hold a DB transaction over I/O.
         installation = github.GitHubApp(settings).installation(request.installation_id)
         repository = await repo_api.fetch_repository(installation, request.repo)
         if repository.archived:
             raise github.GitHubError(github.GitHubErrorKind.VALIDATION, "repository_archived")
-        if request.issue_number is not None:
-            await github.Issue(repository, request.issue_number).refetch()
-        return repository
+        issue = await github.Issue(repository, request.issue_number).refetch() if request.issue_number is not None else None
+        return repository, issue.title if issue else None
 
     try:
-        repository = asyncio.run(target())
+        repository, issue_title = asyncio.run(target())
     except github.GitHubError as error:
         typer.echo(str(error), err=True)
         raise typer.Exit(1) from None
     with _store() as store:
         flow = FlowService(store.database).create_flow(
             repository.full_name, request.issue_number, request.installation_id,
-            task_content=request.task_content,
+            base_branch=repository.default_branch, issue_title=issue_title, task_content=request.task_content,
         )
         if flow is None:
             typer.echo("an active Flow already exists for this Issue", err=True)

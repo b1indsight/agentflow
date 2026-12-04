@@ -83,7 +83,7 @@ async def test_merged_initial_retry_keeps_execution_facts_without_reopening(
     from tests.test_coordinator import claim_coding
 
     job = await claim_coding(store, subject, worker="worker-b", token="retry-token", epoch="epoch-b")
-    task = await subject.load_coding_task(job)
+    task = subject.load_coding_task(job)
     assert isinstance(task, CodingTask) and task.attempt_id == flow.current_attempt_id
     assert task.branch == initial_request.arguments.branch
     assert store.assignments.start_assignment(

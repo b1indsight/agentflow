@@ -19,7 +19,8 @@ class FlowService:
 
     def create_flow(
         self, repo: str, issue_number: int | None, installation_id: int | None,
-        *, task_content: str | None = None, images: list[str] | None = None,
+        *, base_branch: str | None = None, issue_title: str | None = None,
+        task_content: str | None = None, images: list[str] | None = None,
         coding_agent: CodingBackend | None = None,
     ) -> Flow | None:
         """Reserve the Issue, persist the input, and start its first Attempt atomically."""
@@ -32,10 +33,10 @@ class FlowService:
             if images:
                 assert task_content is not None
                 task_content = attach_refs(task_content, images)
-            flow = flows.insert_flow(repo, issue_number, installation_id, task_content=task_content)
+            flow = flows.insert_flow(repo, issue_number, installation_id, task_content=task_content, base_branch=base_branch)
             if images:
                 AgentInputStore(tx).save_images(flow.id, images)
-            flow = AttemptService(tx).create_attempt(flow, coding_agent=coding_agent)
+            flow = AttemptService(tx).create_attempt(flow, coding_agent=coding_agent, issue_title=issue_title)
         if self.jobs_available is not None:
             self.jobs_available()
         logger.info("flow {} created (queued) for {}", flow.id, repo)
