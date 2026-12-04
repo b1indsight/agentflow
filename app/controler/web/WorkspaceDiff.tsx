@@ -1,3 +1,4 @@
+import { GitCompareArrows } from "lucide-react";
 import type { FlowDetail } from "./types";
 
 const compact = new Intl.NumberFormat("en", {
@@ -10,8 +11,20 @@ export function WorkspaceDiff({
   onOpen,
 }: {
   onOpen: () => void;
-  counts: NonNullable<FlowDetail["workspace_diff"]>;
+  counts: FlowDetail["workspace_diff"];
 }) {
+  if (!counts)
+    return (
+      <button
+        type="button"
+        className="workspace-diff"
+        onClick={onOpen}
+        aria-label="查看工作区差异"
+        title="读取当前工作区的分支差异"
+      >
+        <GitCompareArrows aria-hidden="true" /> 分支差异
+      </button>
+    );
   const total = counts.added + counts.deleted + counts.modified;
   const label = `工作区差异：新增 ${counts.added} 行，删除 ${counts.deleted} 行，修改 ${counts.modified} 行`;
   const values = [counts.added, counts.deleted, counts.modified];

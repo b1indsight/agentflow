@@ -15,6 +15,30 @@ import type {
   SourceStatus,
 } from "../types";
 
+async function expectEvenIconSpacing(group: Locator, count: number) {
+  const bounds = (await group.boundingBox())!;
+  const icons = group.locator("button:visible svg, a:visible svg");
+  await expect(icons).toHaveCount(count);
+  const slot = bounds.width / count;
+  for (let i = 0; i < count; i++) {
+    const icon = (await icons.nth(i).boundingBox())!;
+    expect(
+      Math.abs(icon.x + icon.width / 2 - (bounds.x + (i + 0.5) * slot)),
+    ).toBeLessThan(1);
+  }
+}
+
+async function openWorkspaceActions(page: Page) {
+  const menu = page.getByRole("button", { name: "切换任务" });
+  if ((await menu.isVisible()) && !(await page.locator(".rail").isVisible()))
+    await menu.click();
+}
+
+async function refreshWorkspace(page: Page) {
+  await openWorkspaceActions(page);
+  await page.getByRole("button", { name: "刷新当前视图" }).click();
+}
+
 const now = "2026-10-17T12:00:00Z";
 const artifactRoot =
   process.env.PLAYWRIGHT_ARTIFACT_DIR ?? "../../../.amp/in/artifacts";
@@ -314,7 +338,7 @@ test("workspace diff shares the PR row and links the repository", async ({
     }),
   );
   await page.goto("/#flow/42/conversation");
-  const header = page.locator(".detail-head-full");
+  const header = page.locator(".detail-head");
   const badge = header.getByRole("button", {
     name: /工作区差异/,
   });
@@ -405,21 +429,22 @@ test("workspace diff shares the PR row and links the repository", async ({
   // Each completed execution replaces the snapshot served with ordinary Flow detail.
   snapshot = { added: 0, deleted: 0, modified: 0 };
   const indicator = header.getByRole("button", { name: /工作区/ });
-  const refresh = page.getByRole("button", { name: "刷新当前视图" });
-  await refresh.click();
+  await refreshWorkspace(page);
   await expect(indicator).toHaveText("+0−0~0");
   await header.screenshot({
     path: "../../../.amp/in/artifacts/workspace-diff-clean.png",
   });
   snapshot = { added: 0, deleted: 7, modified: 0 };
-  await refresh.click();
+  await refreshWorkspace(page);
   await expect(indicator).toHaveText("+0−7~0");
   await header.screenshot({
     path: "../../../.amp/in/artifacts/workspace-diff-single.png",
   });
   snapshot = null;
-  await refresh.click();
-  await expect(indicator).toHaveCount(0);
+  await refreshWorkspace(page);
+  await expect(indicator).toHaveText("分支差异");
+  await indicator.click();
+  await expect(indicator).toHaveText("+0−0~2");
 });
 
 test("workspace diff mounts nearby files as the pane scrolls in either direction", async ({
@@ -1261,7 +1286,7 @@ test("inference notice read failures preserve jobs and loaded notices, with safe
     { limit: "20", cursor: "next-notice", snapshot: "17" },
   ]);
   failJobs = true;
-  await page.getByRole("button", { name: "刷新当前视图" }).click();
+  await refreshWorkspace(page);
   await expect(
     page.getByRole("button", { name: /读取失败：jobs unavailable/ }),
   ).toBeVisible();
@@ -1269,7 +1294,7 @@ test("inference notice read failures preserve jobs and loaded notices, with safe
   expect(queries.at(-1)?.searchParams.has("snapshot")).toBe(false);
   failJobs = false;
   empty = true;
-  await page.getByRole("button", { name: "刷新当前视图" }).click();
+  await refreshWorkspace(page);
   await expect(notices).toContainText("暂无推理通知");
   await expect(notices.getByRole("article")).toHaveCount(0);
 });
@@ -1584,11 +1609,22 @@ for (const width of [1440, 390]) {
     }
     if (width === 390)
       await page.locator(".mobile-stages .phase-running").click();
+    if (width === 390) {
+      const group = page.locator(".bar-status");
+      const path = (await page.locator(".bar-path").boundingBox())!;
+      expect((await group.boundingBox())!.x - path.x - path.width).toBeCloseTo(
+        12,
+      );
+      await expectEvenIconSpacing(group, 3);
+    }
     await expect(page.locator(".column.phase-finalizing")).toHaveCount(0);
     await page.screenshot({
       path: `../../../.amp/in/artifacts/flow-default-${width}.png`,
     });
-    const search = page.getByRole("combobox", { name: "搜索任务与筛选条件" });
+    const search = page
+      .locator(".workspace-bar")
+      .getByRole("combobox", { name: "搜索任务与筛选条件" });
+    await expect(search).toBeVisible();
     await search.fill("status:arch");
     await expect(page.getByRole("option", { name: /已归档/ })).toContainText(
       "status:archived",
@@ -1899,8 +1935,7 @@ test("a manual source sync failure survives a successful ready refresh", async (
     },
     { times: 1 },
   );
-  const refresh = page.getByRole("button", { name: "刷新当前视图" });
-  await refresh.click();
+  await refreshWorkspace(page);
   const alert = page.getByRole("alert");
   await expect(alert).toContainText("503");
   selected = { ...selected, state_version: 3, reason: "已重新读取本地状态" };
@@ -1908,7 +1943,7 @@ test("a manual source sync failure survives a successful ready refresh", async (
   await expect(card).toContainText(selected.reason);
   await expect(alert).toContainText("503");
   selected = { ...selected, state_version: 4, reason: "来源同步请求已受理" };
-  await refresh.click();
+  await refreshWorkspace(page);
   await expect(card).toContainText(selected.reason);
   await expect(alert).toHaveCount(0);
   expect(connections).toBe(originalConnections);
@@ -2035,7 +2070,7 @@ test("detail reads synchronize sidebar and board without reloading the page", as
     reason: "PR 已打开，当前没有待执行任务",
     next_condition: "等待审核或人工合并",
   };
-  await page.getByRole("button", { name: "刷新当前视图" }).click();
+  await refreshWorkspace(page);
   await expect(page.locator(".detail-head .badge")).toHaveText("待审核");
   await expect(page.locator(".rail-group.phase-blocked .flow-tab")).toHaveCount(
     0,
@@ -2048,7 +2083,7 @@ test("detail reads synchronize sidebar and board without reloading the page", as
   // Same-phase updates must also replace cached card titles.
   const updatedTitle = "更新后的任务标题";
   current = { ...current, title: updatedTitle, state_version: 5 };
-  await page.getByRole("button", { name: "刷新当前视图" }).click();
+  await refreshWorkspace(page);
   await expect(page.locator(".detail-head h1")).toHaveText(updatedTitle);
   await expect(page.locator(".rail-group.phase-review .flow-tab")).toHaveText(
     updatedTitle,
@@ -2245,7 +2280,7 @@ for (const width of [1440, 390]) {
       reason: "本次执行已归档",
       next_condition: "可重新开工",
     };
-    await page.getByRole("button", { name: "刷新当前视图" }).click();
+    await refreshWorkspace(page);
     await expect(page.locator(".detail-head .badge")).toHaveText(
       "已归档 · 废弃",
     );
@@ -2614,7 +2649,6 @@ test("conversation sources keep routine diagnostics collapsed and surface action
   const status = page.getByRole("region", { name: "会话数据状态" });
   const details = status.locator("details");
   const warning = status.getByRole("alert");
-  const refresh = page.getByRole("button", { name: "刷新当前视图" });
   await expect(status).toBeVisible();
   await expect(details).not.toHaveAttribute("open");
   await expect(
@@ -2647,7 +2681,7 @@ test("conversation sources keep routine diagnostics collapsed and surface action
       limitations: [],
     },
   ];
-  await refresh.click();
+  await refreshWorkspace(page);
   await expect(warning).toContainText("Issue 时间线：来源返回了无法识别的数据");
   await expect(warning).not.toContainText("PR 提交记录");
   await expect(warning).not.toContainText("PR 评审讨论");
@@ -2664,21 +2698,21 @@ test("conversation sources keep routine diagnostics collapsed and surface action
     sources[0],
     { ...sources[1], status: "unavailable", reason: "no_session" },
   ];
-  await refresh.click();
+  await refreshWorkspace(page);
   await expect(status.getByRole("status")).toHaveText("尚无执行会话");
   await expect(warning).toHaveCount(0);
   await page.screenshot({
     path: "../../../.amp/in/artifacts/sources-empty.png",
   });
   sources = [sources[0], { ...sources[1], reason: "no_worker" }];
-  await refresh.click();
+  await refreshWorkspace(page);
   await expect(status.getByRole("status")).toHaveText(
     "尚未绑定 Worker，暂不读取执行会话",
   );
   await expect(warning).toHaveCount(0);
 
   sources = [sources[0], { ...sources[1], reason: "query_timeout" }];
-  await refresh.click();
+  await refreshWorkspace(page);
   await expect(warning).toContainText("执行会话：会话读取超时");
   await expect(page.getByText("真实活动正文", { exact: true })).toBeVisible();
   await page.screenshot({
@@ -2713,7 +2747,7 @@ test("conversation sources keep routine diagnostics collapsed and surface action
   // Unexplained or newly introduced partial coverage must not be hidden.
   for (const limitations of [[], ["new_unknown_limitation"]]) {
     sources = [{ ...sources[0], status: "partial", limitations }];
-    await refresh.click();
+    await refreshWorkspace(page);
     await expect(warning).toContainText("内容采集不完整");
   }
 });
@@ -2794,7 +2828,7 @@ test("activity content hierarchy keeps provenance secondary and expandable", asy
     // Plus and refresh have different path extents even with equal SVG boxes.
     // Only measure toolbar triggers, not buttons inside the closed create dialog.
     const ink = await page
-      .locator(".bar-status > button svg, .message-actions svg")
+      .locator(".workspace-actions > button:visible svg, .message-actions svg")
       .evaluateAll((icons) =>
         icons.map((svg) => {
           const bounds = [...svg.children].map((shape) => {
@@ -3125,7 +3159,7 @@ for (const width of [1440, 390]) {
     await expect(list).toHaveAttribute("data-window-count", "20");
     expect(cursors).toEqual([]);
     const reading = await root.evaluate(async (node) => {
-      // The mobile header changes the viewport height after the first scroll.
+      // Allow the virtual list to settle after scrolling.
       for (let step = 0; step < 2; step++) {
         node.scrollTop = node.scrollHeight - node.clientHeight * 4.5;
         for (let i = 0; i < 6; i++) await new Promise(requestAnimationFrame);
@@ -3377,7 +3411,7 @@ test("large activity stays windowed, re-reads evicted pages, and refreshes expli
     page.getByText("归档正文 319", { exact: true }),
   ).toBeInViewport();
   rereads.length = 0;
-  await page.getByRole("button", { name: "刷新当前视图" }).click();
+  await refreshWorkspace(page);
   await expect(
     page.getByRole("status").filter({ hasText: "快照更新" }),
   ).toBeVisible();
@@ -4081,7 +4115,7 @@ test("refresh resets reply cursors even when the thread version is unchanged", a
     page.getByText("快照 2 下一页 回复", { exact: true }),
   ).toBeVisible();
   await expect(page.getByText("快照 2 回复", { exact: true })).toHaveCount(0);
-  await page.getByRole("button", { name: "刷新当前视图" }).click();
+  await refreshWorkspace(page);
   await expect(page.getByText("快照 3 回复", { exact: true })).toBeVisible();
   await expect(
     page.getByText("快照 2 下一页 回复", { exact: true }),
@@ -5708,7 +5742,7 @@ for (const change of [
     await expect(
       page.locator('article[data-entry="refresh-main-0"]'),
     ).not.toBeInViewport();
-    await page.getByRole("button", { name: "刷新当前视图" }).click();
+    await refreshWorkspace(page);
     await expect(
       page.getByRole("status").filter({ hasText: "快照更新" }),
     ).toBeVisible();
@@ -6186,7 +6220,7 @@ for (const [expandedRows, width] of [
   });
 }
 
-test("mobile detail header contracts to one line without losing reading position", async ({
+test("mobile detail keeps the status line and tabs in place while reading", async ({
   page,
 }) => {
   await page.setViewportSize({ width: 390, height: 844 });
@@ -6223,51 +6257,17 @@ test("mobile detail header contracts to one line without losing reading position
   );
   await page.goto("/#flow/42/conversation");
   const head = page.locator(".detail-head");
-  await expect(page.getByRole("heading", { name: title })).toBeVisible();
-  await page.screenshot({
-    path: "../../../.amp/in/artifacts/console-fixes-mobile-expanded.png",
+  const line = head.locator(".status-line");
+  await expect(line).toBeVisible();
+  const rect = await line.boundingBox();
+  expect(rect!.y).toBe(0);
+  expect(rect!.height).toBeLessThan(48);
+  await page.locator(".detail-body").evaluate((node) => {
+    node.scrollTop = 420;
   });
-  const expanded = await head.evaluate((e) => e.getBoundingClientRect().height);
-  const anchorTop = await page.locator(".detail-body").evaluate((e, offset) => {
-    e.scrollTop = offset;
-    return e.querySelector('[data-entry="mobile-5"]')!.getBoundingClientRect()
-      .top;
-  }, expanded + 180);
-  await expect(head).toHaveClass(/compact/);
-  expect(
-    Math.abs(
-      (await page
-        .locator('[data-entry="mobile-5"]')
-        .evaluate((e) => e.getBoundingClientRect().top)) - anchorTop,
-    ),
-  ).toBeLessThan(2);
-  expect(
-    await head.evaluate((e) => e.getBoundingClientRect().height),
-  ).toBeLessThan(65);
-  expect(expanded).toBeGreaterThan(150);
-  await expect(head.getByRole("tablist")).not.toBeVisible();
-  await expect(head.getByRole("button", { name: "返回看板" })).toBeVisible();
-  await page.screenshot({
-    path: "../../../.amp/in/artifacts/console-fixes-mobile-compact.png",
-  });
-  await head.getByRole("button", { name: "展开详情标题" }).click();
+  expect(await line.boundingBox()).toEqual(rect);
   await expect(head.getByRole("tablist")).toBeVisible();
-  expect(
-    await page.locator(".detail-body").evaluate((e) => e.scrollTop),
-  ).toBeGreaterThan(350);
-  await page.locator(".detail-body").evaluate((e) => {
-    e.scrollTop = 0;
-  });
-  await expect(head).not.toHaveClass(/compact/);
-  await page.setViewportSize({ width: 1440, height: 900 });
-  await page.locator(".detail-body").evaluate((e) => {
-    e.scrollTop = 420;
-  });
-  await expect(head).not.toHaveClass(/compact/);
-
-  // A refresh failure must be readable without expanding the mobile header.
-  await page.setViewportSize({ width: 390, height: 844 });
-  await expect(head).toHaveClass(/compact/);
+  await page.screenshot({ path: `${artifactRoot}/mobile-status-line.png` });
   await page.route(
     "**/api/flows/42",
     (route) => route.fulfill({ status: 503 }),
@@ -6275,9 +6275,9 @@ test("mobile detail header contracts to one line without losing reading position
       times: 1,
     },
   );
-  await page.getByRole("button", { name: "刷新当前视图" }).click();
+  await refreshWorkspace(page);
   await expect(head.getByRole("alert")).toBeVisible();
-  await expect(head).toHaveClass(/compact/);
+  await expect(line).toBeVisible();
 });
 
 test("detail Inbox combines manual work with pagination, navigation, filtering and refresh", async ({
@@ -6294,7 +6294,11 @@ test("detail Inbox combines manual work with pagination, navigation, filtering a
       lifecycle: "review",
       action: "awaiting_review",
     },
-    { ...blockedFlow, title: "等待修复与重试" },
+    {
+      ...blockedFlow,
+      title: "等待修复与重试",
+      workspace_diff: { added: 36, deleted: 8, modified: 12 },
+    },
     { ...blockedFlow, id: 40, title: "等待归档处理" },
     {
       ...blockedFlow,
@@ -6377,7 +6381,38 @@ test("detail Inbox combines manual work with pagination, navigation, filtering a
   await expect(inbox.getByRole("button", { name: "更多受阻任务" })).toHaveCount(
     0,
   );
-  await page.getByRole("heading", { level: 1 }).hover();
+  await expect(page.locator(".phase-archived.rail-group")).not.toHaveAttribute(
+    "open",
+  );
+  const railHead = page.locator(".rail-head");
+  const statusLine = page.locator(".status-line");
+  for (const width of [1024, 1440]) {
+    await page.setViewportSize({ width, height: 900 });
+    const left = (await railHead.boundingBox())!;
+    const right = (await statusLine.boundingBox())!;
+    expect(left.y + left.height).toBe(right.y + right.height);
+    expect(right.x - (left.x + left.width)).toBe(1); // The sidebar's vertical border.
+    const controls = railHead.locator("button, a");
+    await expect(controls).toHaveCount(6);
+    const spacing = (left.width - 12) / 6;
+    let index = 0;
+    expect(
+      (await page.getByRole("tab", { name: "概览" }).boundingBox())!.x,
+    ).toBe(right.x);
+    for (const control of await controls.all()) {
+      const box = (await control.boundingBox())!;
+      expect(
+        Math.abs(
+          box.x + box.width / 2 - left.x - 6 - spacing * (index++ + 0.5),
+        ),
+      ).toBeLessThan(1);
+      expect(box.y + box.height / 2).toBeCloseTo(
+        left.y + (left.height - 1) / 2,
+      );
+      expect(box.x + box.width).toBeLessThanOrEqual(left.x + left.width);
+    }
+  }
+  await page.locator(".status-line").hover();
   await page.screenshot({
     path: "../../../.amp/in/artifacts/inbox-revision-desktop.png",
   });
@@ -6396,6 +6431,7 @@ test("detail Inbox combines manual work with pagination, navigation, filtering a
   await page.setViewportSize({ width: 390, height: 844 });
   await page.getByRole("button", { name: "切换任务" }).click();
   await expect(page.getByRole("dialog", { name: "Flow 导航" })).toBeVisible();
+  await expectEvenIconSpacing(railHead, 5);
   await page.screenshot({
     path: "../../../.amp/in/artifacts/inbox-revision-mobile.png",
   });
@@ -6411,7 +6447,18 @@ test("detail Inbox combines manual work with pagination, navigation, filtering a
   await page.keyboard.press("Escape");
   await expect(page.getByRole("dialog")).toHaveCount(0);
   await page.setViewportSize({ width: 1440, height: 900 });
+  await page.getByRole("button", { name: "搜索任务" }).click();
   const search = page.getByRole("combobox", { name: "搜索任务与筛选条件" });
+  await expect(search).toBeFocused();
+  for (const width of [390, 1440]) {
+    await page.setViewportSize({ width, height: 900 });
+    const bounds = (await search.boundingBox())!;
+    expect(bounds.x + bounds.width / 2).toBeCloseTo(width / 2);
+    expect(bounds.y + bounds.height / 2).toBeCloseTo(900 / 4);
+    await page.screenshot({
+      path: `${artifactRoot}/detail-search-quarter-${width}.png`,
+    });
+  }
   await search.fill("status:running");
   await search.press("Enter");
   await expect(inbox.locator("summary")).toHaveText("Inbox0");
@@ -6427,7 +6474,7 @@ test("detail Inbox combines manual work with pagination, navigation, filtering a
     phase: "archived",
     lifecycle: "archived",
   }));
-  await page.getByRole("button", { name: "刷新当前视图" }).click();
+  await refreshWorkspace(page);
   await expect(inbox.locator("summary")).toHaveText("Inbox0");
   await expect(inbox.locator(".flow-tab")).toHaveCount(0);
   await expect(inbox.getByText("当前筛选下暂无待人工处理的任务")).toBeVisible();
@@ -6566,7 +6613,7 @@ for (const width of [1440, 390]) {
     ).toBeVisible();
     await expect(page.getByRole("link", { name: "验证日志" })).toHaveCount(0);
     await expect(page.getByText("已到保存记录末尾")).toBeVisible();
-    await page.getByRole("button", { name: "刷新当前视图" }).click();
+    await refreshWorkspace(page);
     await page.getByRole("tab", { name: "执行记录" }).click();
     await expect(page.getByRole("heading", { name: "任务执行" })).toBeVisible();
     await page.getByRole("tab", { name: "概览" }).click();
@@ -6846,14 +6893,14 @@ for (const width of [1440, 390]) {
       page.waitForResponse(
         (response) => new URL(response.url()).pathname === "/api/flows/91",
       ),
-      page.getByRole("button", { name: "刷新当前视图" }).click(),
+      refreshWorkspace(page),
     ]);
     expect(await pendingTitle.json()).toMatchObject({ title: null });
     await expect(
       page.getByRole("heading", { name: "Flow #91", exact: true }),
     ).toBeVisible();
     created = { ...created, title, state_version: created.state_version + 1 };
-    await page.getByRole("button", { name: "刷新当前视图" }).click();
+    await refreshWorkspace(page);
     await expect(
       page.getByRole("heading", { name: title, exact: true }),
     ).toBeVisible();
@@ -6869,6 +6916,7 @@ for (const width of [1440, 390]) {
       path: `../../../.amp/in/artifacts/task-text-detail-generated-${width}.png`,
       animations: "disabled",
     });
+    await openWorkspaceActions(page);
     await trigger.click();
     await expect(dialog.getByLabel("任务内容", { exact: true })).toHaveValue(
       "",
@@ -7140,7 +7188,7 @@ test("direct Flow cards use Flow IDs for null titles and preserve PR and Issue i
       title: generatedTitle,
       state_version: direct.state_version + 1,
     };
-    await page.getByRole("button", { name: "刷新当前视图" }).click();
+    await refreshWorkspace(page);
     await expect(page.locator('[data-flow="93"] h2')).toHaveText(
       generatedTitle,
     );
@@ -7396,11 +7444,6 @@ for (const width of [1440, 390]) {
     await expect(numbers).toHaveCount(4);
     await expect(numbers.last()).toHaveAttribute("data-line-number", "4");
     expect(reads).toHaveLength(readsBeforeScroll);
-    const expand = page.getByRole("button", { name: "展开详情标题" });
-    if (width === 390) {
-      await expect(expand).toBeVisible();
-      await expand.click();
-    }
     await page.getByRole("tab", { name: "会话", exact: true }).click();
     await expect(message).toBeVisible();
     const after = await sampleReadingFrames(
@@ -7414,12 +7457,9 @@ for (const width of [1440, 390]) {
 
     const open = async (label: string, index: number) => {
       await message.getByRole("link", { name: label, exact: true }).click();
-      // Returning to an already scrolled file can collapse the mobile tab strip.
       await expect(panel).toHaveAccessibleName(names[index]);
     };
     const conversation = async () => {
-      const expand = page.getByRole("button", { name: "展开详情标题" });
-      if (await expand.isVisible()) await expand.click();
       await page.getByRole("tab", { name: "会话", exact: true }).click();
     };
     await open("源码", 0);
@@ -7826,11 +7866,10 @@ for (const width of [1440, 390]) {
         (route) => route.fulfill({ status: 503 }),
         { times: 1 },
       );
-      const refresh = page.getByRole("button", { name: "刷新当前视图" });
-      await refresh.click();
+      await refreshWorkspace(page);
       await expect(page.getByRole("alert")).toContainText("刷新 Flow 失败");
       await expect(conversation).toBeVisible();
-      await refresh.click();
+      await refreshWorkspace(page);
       await expect(conversation).toBeVisible();
       // Measure the detail, not the viewport: the task rail takes part of the width.
       const rail = await page
