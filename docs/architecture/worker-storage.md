@@ -10,6 +10,123 @@
 
 三张表共享一次格式迁移。数据库的事务范围是单次本地状态更新，进程锁仍覆盖整个 worker root。[数据库与导入逻辑](../../app/worker/state/database.py)
 
+## 表结构和样本行
+
+以下 DDL 取自 `worker.sqlite3` 的 `sqlite_schema`。样本来自测试分配，路径和设备身份使用示例值。
+
+```sql
+CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+
+CREATE TABLE executions (
+    flow_id INTEGER PRIMARY KEY, job_id INTEGER NOT NULL, assignment_token TEXT NOT NULL,
+    state TEXT NOT NULL, result_digest TEXT, terminal TEXT, revision_phase TEXT,
+    fallback_consumed INTEGER NOT NULL, invocations TEXT NOT NULL, archive_task TEXT,
+    root_identity TEXT NOT NULL, acknowledged INTEGER NOT NULL, retire_after_ack INTEGER NOT NULL,
+    cleanup_verified INTEGER NOT NULL, workspace TEXT, selected_repository TEXT,
+    selected_workspace TEXT, selected_generation INTEGER, execution_nonce TEXT, stopped TEXT,
+    version INTEGER NOT NULL, coding_agent TEXT
+);
+
+CREATE TABLE file_links (handle TEXT PRIMARY KEY, backend TEXT, source TEXT NOT NULL);
+
+CREATE INDEX file_links_source ON file_links(source);
+```
+
+### kv · 每个键保存一份完整记录
+
+| key | value（TEXT） |
+|---|---|
+| `.worker-id` | `worker-1` |
+| `workspace-pool.json` | 见下方 JSON |
+| `inference/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/skill-versions.json` | `{"owner/skills": "cccccccccccccccccccccccccccccccccccccccc"}` |
+| `skill-links-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json` | `{"review": "/srv/worker/inference/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/skill-repositories/cccccccccccccccccccccccccccccccccccccccc/review"}` |
+
+`workspace-pool.json` 的值展开如下。推理槽位与仓库槽位分别登记，仓库槽位已绑定 Flow 3。
+
+```json
+{
+  "version": 3,
+  "worker_id": "worker-1",
+  "root_identity": [
+    "/srv/worker",
+    1,
+    100
+  ],
+  "inference": {
+    "slot_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "directory_identity": [
+      1,
+      101
+    ]
+  },
+  "slots": [
+    {
+      "slot_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "repository": "owner/repo",
+      "generation": 1,
+      "binding": {
+        "repository": "owner/repo",
+        "slot_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "flow_id": 3,
+        "generation": 1
+      },
+      "baseline": null,
+      "relative_path": "workspaces/owner/repo/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "kind": "copy",
+      "directory_identity": [
+        1,
+        102
+      ],
+      "release_job_id": null,
+      "release_assignment_token": null
+    }
+  ]
+}
+```
+
+### executions · 一个 Flow 的完整行
+
+Flow 3 的 Job 5 已开始，结果尚未产生，ACK 标记为 0。下面按列名展示 SQLite 原始值。带引号的数组或对象是存入 TEXT 列的 JSON 字符串，裸 `null` 表示 SQL NULL。
+
+```json
+{
+  "flow_id": 3,
+  "job_id": 5,
+  "assignment_token": "assignment-1",
+  "state": "started",
+  "result_digest": null,
+  "terminal": null,
+  "revision_phase": null,
+  "fallback_consumed": 0,
+  "invocations": "[]",
+  "archive_task": null,
+  "root_identity": "[\"/srv/worker\", 1, 100]",
+  "acknowledged": 0,
+  "retire_after_ack": 0,
+  "cleanup_verified": 0,
+  "workspace": "{\"repository\": \"owner/repo\", \"slot_id\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"flow_id\": 3, \"generation\": 1}",
+  "selected_repository": "owner/repo",
+  "selected_workspace": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "selected_generation": 1,
+  "execution_nonce": "27679d5aa01d4a78b49943a51ed06ec0",
+  "stopped": null,
+  "version": 5,
+  "coding_agent": null
+}
+```
+
+### file_links · 一个已注册文件
+
+同一来源再次注册可取回这个 handle。`source` 是 JSON 文本，记录文件路径、设备号和 inode。旧映射的 `backend` 可以为 SQL NULL。
+
+```json
+{
+  "handle": "678d61588f54435db906606052333364",
+  "backend": "codex",
+  "source": "{\"device\": 1, \"inode\": 103, \"path\": \"/srv/worker/workspaces/owner/repo/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/README.md\"}"
+}
+```
+
 ## 单个 worker 的持久化清单
 
 | 数据及数量口径 | 当前载体 | 重启后谁还需要它 |
