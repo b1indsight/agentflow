@@ -11,6 +11,7 @@ from app.contracts.protocol import (
     AcceptResultRequest,
     Assignment,
     CancelJob,
+    CodingTaskResult,
     ExecuteResult,
     Failed,
     FlowToolRequest,
@@ -22,6 +23,14 @@ from app.contracts.protocol import (
     parse_worker_message,
     terminal_id,
 )
+
+
+def test_coding_result_rejects_patch_content() -> None:
+    # Reusing the live RPC payload here would write the whole patch into the job receipt.
+    with pytest.raises(ValidationError, match="extra_forbidden"):
+        CodingTaskResult.model_validate({
+            "workspace_diff": {"added": 1, "deleted": 0, "modified": 0, "patch_base64": "K3gK"},
+        })
 
 
 def message(payload: Sequence[JsonValue], **fields: JsonValue) -> dict[str, JsonValue]:

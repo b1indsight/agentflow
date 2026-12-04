@@ -9,7 +9,7 @@ from pathlib import Path
 
 import anyio
 
-from app.domain.models import WorkspaceDiff
+from app.domain.models import MAX_WORKSPACE_DIFF_BYTES, WorkspaceDiff
 from app.worker.execution.vcs import VcsVerificationError, _required_stdout, _vcs_environment
 
 _HUNK = re.compile(rb"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@", re.MULTILINE)
@@ -48,7 +48,7 @@ async def workspace_diff(repo: Path, baseline: str) -> tuple[WorkspaceDiff, byte
                 patch = bytearray()
                 try:
                     async for chunk in proc.stdout:
-                        if len(patch) + len(chunk) > 8 * 1024 * 1024:
+                        if len(patch) + len(chunk) > MAX_WORKSPACE_DIFF_BYTES:
                             raise VcsVerificationError("workspace", "diff exceeds preview limit")
                         patch.extend(chunk)
                     if await proc.wait():

@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import base64
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -337,23 +336,12 @@ class WorkspaceDiff(BaseModel):
     modified: int = Field(ge=0, strict=True)
 
 
-class WorkspaceDiffSnapshot(WorkspaceDiff):
-    """Bounded wire payload for a live diff, also accepted in historical terminal receipts."""
-
-    patch_base64: str | None = Field(default=None, max_length=4 * ((8 * 1024 * 1024 + 2) // 3),
-                                     exclude_if=lambda value: value is None)
-
-    @field_validator("patch_base64")
-    @classmethod
-    def _valid_patch(cls, value: str | None) -> str | None:
-        if value is not None:
-            base64.b64decode(value, validate=True)
-        return value
+MAX_WORKSPACE_DIFF_BYTES = 8 * 1024 * 1024
 
 
 class WorkspacePatch(BaseModel):
     counts: WorkspaceDiff
-    patch: str = Field(max_length=8 * 1024 * 1024)
+    patch: str = Field(max_length=MAX_WORKSPACE_DIFF_BYTES)
 
 
 class WorkspaceInventory(BaseModel):

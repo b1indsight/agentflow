@@ -21,12 +21,12 @@ from app.contracts.protocol import (
     ServerMessageUnion,
     WorkerMessage,
     WorkerMessageUnion,
+    WorkspaceDiffPayload,
     WorkspaceDiffQuery,
     WorkspaceDiffResult,
     message_header,
     result_header,
 )
-from app.domain.models import WorkspaceDiffSnapshot
 from app.worker.execution.lifecycle import PendingToolCall, WorkerExecution, WorkerProtocolError
 from app.worker.execution.vcs import VcsVerificationError
 
@@ -81,8 +81,7 @@ class WorkerBusinessCallbacks:
             result = await self.runtime.workspaces.diff(call.binding)
             if result is not None:
                 counts, patch = result
-                # Base64 keeps arbitrary Git bytes within the wire message budget, including control characters.
-                diff = WorkspaceDiffSnapshot(**counts.model_dump(), patch_base64=base64.b64encode(patch).decode("ascii"))
+                diff = WorkspaceDiffPayload(**counts.model_dump(), patch_base64=base64.b64encode(patch).decode("ascii"))
                 return WorkspaceDiffResult(**result_header(call.message_id), method=call.method, diff=diff)
         except (OSError, VcsVerificationError, subprocess.CalledProcessError):
             # Ownership and filesystem failures are local to this read.

@@ -45,7 +45,7 @@ from app.contracts.protocol import (
 from app.controler.runtime import ServerRuntime
 from app.controler.workers.catalog import read_catalog
 from app.controler.workflow.service import AgentTaskRejected, ControlService, RetryRejected
-from app.domain.models import CodingModelSettings, WorkspacePatch
+from app.domain.models import MAX_WORKSPACE_DIFF_BYTES, CodingModelSettings, WorkspacePatch
 from app.github import GitHubError, GitHubErrorKind, Issue, Repository
 from app.github import repositories as repo_api
 from app.persistence.activity import ActivityStore
@@ -179,10 +179,13 @@ async def workspace_patch(request: Request, flow_id: FlowId) -> WorkspacePatch:
     if reply.error is not None:
         raise ConsoleFailure(reply.error, 503 if reply.error == "query_busy" else 409)
     assert reply.diff is not None
-    if reply.diff.patch_base64 is None:
-        raise ConsoleFailure("invalid_response", 502)
-    return WorkspacePatch(counts=reply.diff,
-                          patch=base64.b64decode(reply.diff.patch_base64).decode("utf-8", errors="replace"))
+    try:
+        patch = base64.b64decode(reply.diff.patch_base64, validate=True)
+        if len(patch) > MAX_WORKSPACE_DIFF_BYTES:
+            raise ValueError("diff exceeds preview limit")
+    except ValueError:
+        raise ConsoleFailure("invalid_response", 502) from None
+    return WorkspacePatch(counts=reply.diff, patch=patch.decode("utf-8", errors="replace"))
 
 
 def _require_same_origin_json(request: Request) -> None:

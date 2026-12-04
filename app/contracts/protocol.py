@@ -37,13 +37,13 @@ from app.domain.inference_models import (
     InferenceTask,
 )
 from app.domain.models import (
+    MAX_WORKSPACE_DIFF_BYTES,
     CodingBackend,
     FeedbackRef,
     RevisionCodingOutput,
     VcsKind,
     WorkspaceBinding,
     WorkspaceDiff,
-    WorkspaceDiffSnapshot,
     WorkspaceInventory,
 )
 from app.domain.review_models import ReviewFeedback
@@ -160,8 +160,8 @@ ExecutionTask = Annotated[
 
 
 class CodingTaskResult(ProtocolModel):
-    # Omitting absent snapshots keeps historical result receipts and their digests unchanged.
-    workspace_diff: WorkspaceDiff | WorkspaceDiffSnapshot | None = Field(default=None, exclude_if=lambda value: value is None)
+    # Omit absent counts to preserve the digest of historical receipts.
+    workspace_diff: WorkspaceDiff | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class InitialTaskResult(CodingTaskResult):
@@ -485,9 +485,15 @@ class WorkspaceDiffQuery(ToolCall):
     binding: WorkspaceBinding
 
 
+class WorkspaceDiffPayload(WorkspaceDiff):
+    """Carry Git bytes within the message budget for a single live read."""
+
+    patch_base64: str = Field(max_length=4 * ((MAX_WORKSPACE_DIFF_BYTES + 2) // 3))
+
+
 class WorkspaceDiffResult(ToolResult):
     method: Literal["worker.workspace_diff"]
-    diff: WorkspaceDiffSnapshot | None = None
+    diff: WorkspaceDiffPayload | None = None
     error: Literal["workspace_unavailable", "query_busy"] | None = None
 
     @model_validator(mode="after")
