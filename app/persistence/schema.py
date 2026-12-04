@@ -348,6 +348,8 @@ CREATE TABLE IF NOT EXISTS project_projections (
 CREATE INDEX IF NOT EXISTS ix_projects_due ON project_projections(next_at,id) WHERE NOT blocked;
 """
 
+RELEASE_REPO_IDENTITY_CONSTRAINT = "ALTER TABLE flow_executions ALTER COLUMN repo_identity DROP NOT NULL"
+
 BASE_BRANCH_UPGRADE = (
     "UPDATE flows SET base_branch='main' WHERE base_branch IS NULL",
     "ALTER TABLE flows ALTER COLUMN base_branch SET DEFAULT 'main', ALTER COLUMN base_branch SET NOT NULL",
@@ -394,6 +396,7 @@ CREATE OR REPLACE TRIGGER dispatch_stop AFTER INSERT ON execution_stops
 SCHEMAS = (
     SCHEMA,
     *COLUMN_ADDITIONS.values(),
+    RELEASE_REPO_IDENTITY_CONSTRAINT,
     STOP_SCHEMA,
     DISPATCH_NOTIFY,
     RESULT_SCHEMA,

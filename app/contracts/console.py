@@ -13,10 +13,12 @@ from pydantic import (
     Field,
     JsonValue,
     StringConstraints,
+    field_validator,
     model_validator,
 )
 
 from app.contracts.input_images import InputImage
+from app.domain.branches import flow_base_branch
 from app.domain.inference_models import AdapterVersion, FailureCode, StopReason
 from app.domain.models import (
     AgentModelSettings,
@@ -98,6 +100,8 @@ class CreateFlowRequest(FlowTarget):
     issue_number: int | None = Field(default=None, strict=True, gt=0)
     task_content: str | None = None
     images: list[InputImage] = Field(default_factory=list, max_length=4)
+
+    _base_branch = field_validator("base_branch")(flow_base_branch)
 
     @model_validator(mode="after")
     def _input(self) -> CreateFlowRequest:

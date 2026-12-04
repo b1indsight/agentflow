@@ -20,7 +20,13 @@ from app.persistence.console_schema import (
     CONSOLE_WORKER_CHANGED,
 )
 from app.persistence.records import Row
-from app.persistence.schema import BASE_BRANCH_UPGRADE, COLUMN_ADDITIONS, DISPATCH_NOTIFY, SCHEMAS
+from app.persistence.schema import (
+    BASE_BRANCH_UPGRADE,
+    COLUMN_ADDITIONS,
+    DISPATCH_NOTIFY,
+    RELEASE_REPO_IDENTITY_CONSTRAINT,
+    SCHEMAS,
+)
 
 FLOW_TABLES = frozenset(
     [
@@ -108,7 +114,7 @@ def _pending_schema_updates(connection: Connection[Row], relations: dict[str, st
                 "SELECT 1 FROM pg_attribute WHERE attrelid='flow_executions'::regclass"
                 " AND attname='repo_identity' AND NOT attisdropped AND attnotnull"
             ).fetchone():
-                updates.append("ALTER TABLE flow_executions ALTER COLUMN repo_identity DROP NOT NULL")
+                updates.append(RELEASE_REPO_IDENTITY_CONSTRAINT)
             if connection.execute(
                 "SELECT 1 FROM pg_constraint WHERE conrelid='workers'::regclass"
                 " AND conname='workers_coding_agent_check' AND strpos(pg_get_constraintdef(oid), quote_literal('agy'))=0"

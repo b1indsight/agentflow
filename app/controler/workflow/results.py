@@ -136,9 +136,18 @@ class ResultApplication:
             job = self.jobs.get_job(job_id)
             if job is not None and job.result_applied_at is not None:
                 return job.state
+            if (job and job.kind in {JobKind.INFERENCE, JobKind.INITIAL}
+                    and job.verify_next_at is not None and self.database.now() < job.verify_next_at):
+                raise ResultPending(job.verify_last_error or "GitHub read deferred")
             if job is not None and job.kind is JobKind.INFERENCE:
                 return await self._apply_inference(job)
             return await self._apply(job_id)
+
+    def _defer_read(self, job: Job, failure: PreparationReadFailure) -> bool:
+        if not failure.error.retryable or job.result_received_at is None:
+            return False
+        deadline = job.result_received_at + timedelta(seconds=self.settings.prepare_retry_window_seconds)
+        return self.result_store.defer_verification(job, failure.error, deadline=deadline)
 
     async def _apply_inference(self, job: Job) -> JobState:
         """Validate saved inference results and publish only structured Flow names."""
@@ -185,9 +194,7 @@ class ResultApplication:
                         issue_content = await reads.task_content(job, flow, reads.repository(flow, self.github))
                     branch_verified = True
                 except PreparationReadFailure as exc:
-                    if (exc.error.retryable and job.result_received_at is not None
-                            and self.database.now() < job.result_received_at + timedelta(
-                                seconds=self.settings.prepare_retry_window_seconds)):
+                    if self._defer_read(job, exc):
                         raise ResultPending(str(exc.error)) from exc
                     branch_error = str(exc.error)
                 except AttemptTaskUnavailable as exc:
@@ -286,9 +293,7 @@ class ResultApplication:
                     flow, job, github=self.github, reads=PreparationReads(self.database, self.settings),
                 )
             except PreparationReadFailure as exc:
-                if (exc.error.retryable and job.result_received_at is not None
-                        and self.database.now() < job.result_received_at + timedelta(
-                            seconds=self.settings.prepare_retry_window_seconds)):
+                if self._defer_read(job, exc):
                     raise ResultPending(str(exc.error)) from exc
                 failure = str(exc.error)
             except AttemptTaskUnavailable as exc:

@@ -295,7 +295,9 @@ class JobStore(Repository):
         with self._db.transaction() as tx, tx.connection() as connection:
             tx.lock_workflow(candidate.required_flow_id)
             completed = connection.execute(
-                "UPDATE jobs SET state=%s, result_applied_at=%s, updated_at=%s"
+                "UPDATE jobs SET state=%s, result_applied_at=%s, updated_at=%s,"
+                " last_error=CASE WHEN last_error=verify_last_error AND %s='done' THEN NULL ELSE last_error END,"
+                " verify_failures=0,verify_next_at=NULL,verify_last_error=NULL"
                 " WHERE id=%s AND state=%s AND result_received_at IS NOT NULL"
                 " AND kind<>'inference' AND result_applied_at IS NULL"
                 " AND (assigned_worker_id IS NULL OR EXISTS (SELECT 1 FROM workers w"
@@ -305,7 +307,7 @@ class JobStore(Repository):
                 " WHERE s.job_id=jobs.id AND s.assignment_token=jobs.assignment_token"
                 " AND s.state IN ('stopped','confirmed'))))))"
                 " RETURNING assigned_worker_id",
-                (state, now, now, job_id, JobState.RUNNING),
+                (state, now, now, state, job_id, JobState.RUNNING),
             ).fetchone()
             if completed is not None:
                 # Unstarted control outcomes are preparation failures or explicit

@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from app.contracts.console import CreateFlowRequest
 from app.domain.models import WorkspaceInventory
 from app.worker.execution.vcs import VcsVerificationError
 from app.worker.execution.workspaces import RepositoryWorkspaces, WorkspaceBinding
@@ -53,6 +54,22 @@ async def acquire(
                             generation if generation is not None else target.generation,
                             base_branch="main", remote="origin",
                             push_token=None)
+
+
+async def test_creation_and_workspace_accept_the_same_base_branch(tmp_path):
+    # A valid intake branch must survive the real worker fetch and checkout.
+    root, _ = managed_seed(tmp_path)
+    pool = RepositoryWorkspaces(root, "worker-a", limit=1)
+    slot = next(s for s in await pool.provision("owner/repo") if s.repository == "owner/repo")
+    args = {"repo": "owner/repo", "installation_id": 1, "issue_number": 1}
+    branch = "release/中文"
+    request = CreateFlowRequest(**args, base_branch=branch)
+    _git("push", "origin", f"HEAD:refs/heads/{branch}", cwd=root / "repos/owner/repo")
+    binding = await pool.claim("owner/repo", 1, slot.workspace, slot.generation,
+                               base_branch=request.base_branch, remote="origin", push_token=None)
+    assert pool.path(binding).is_dir()
+    with pytest.raises(ValueError, match="invalid base_branch"):
+        CreateFlowRequest(**args, base_branch="release/../main")
 
 
 async def release(pool, binding):

@@ -85,14 +85,19 @@ async def connected(server, worker):
 async def test_pending_naming_result_keeps_worker_connected(store, remote_flow, monkeypatch):
     flow, server, _github, worker, _agent = remote_flow
     fetch_ref = repo_api.fetch_ref
-    monkeypatch.setattr(repo_api, "fetch_ref", AsyncMock(
-        side_effect=GitHubError(GitHubErrorKind.TRANSIENT, "get_ref", status_code=503),
+    limited = AsyncMock(side_effect=GitHubError(
+        GitHubErrorKind.RATE_LIMITED, "get_ref", status_code=429, retry_after="600",
     ))
+    monkeypatch.setattr(repo_api, "fetch_ref", limited)
     async with connected(server, worker) as (working, serving):
-        await wait_until(lambda: any(job.kind is JobKind.INFERENCE and job.result_payload is not None
+        await wait_until(lambda: any(job.kind is JobKind.INFERENCE and job.verify_next_at is not None
                                      for job in store.jobs.list_jobs(flow.id)))
         naming = required(store.jobs.get_job(store.flows.get_flow(flow.id).title_job_id))
         assert naming.result_applied_at is None
+        assert naming.verify_next_at >= naming.result_received_at + timedelta(seconds=600)
+        await server.results.recover_pending_results()
+        limited.assert_awaited_once()
+        monkeypatch.setattr(server.database, "_clock", lambda: naming.verify_next_at)
         monkeypatch.setattr(repo_api, "fetch_ref", fetch_ref)
         await server.results.recover_pending_results()
         await wait_until(lambda: any(job.kind is JobKind.CODING and job.started_at is not None

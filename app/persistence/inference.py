@@ -243,6 +243,7 @@ class InferenceStore(Repository):
             connection.execute(
                 "UPDATE jobs SET state=%s,inference=%s,last_error=%s,updated_at=%s,"
                 " lease_expires_at=NULL,recovery_deadline=NULL,"
+                " verify_failures=0,verify_next_at=NULL,verify_last_error=NULL,"
                 " result_applied_at=CASE WHEN result_received_at IS NOT NULL THEN %s ELSE NULL END WHERE id=%s",
                 (state, Jsonb(call.model_dump(mode="json")), failure.code if failure else None, now, now, job.id),
             )

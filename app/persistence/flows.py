@@ -11,6 +11,7 @@ from datetime import datetime, timedelta
 from psycopg.rows import class_row
 
 from app.contracts.conversation import AMP_THREAD_PATTERN
+from app.domain.branches import flow_base_branch
 from app.domain.flow_policy import (
     LEDGER_COLUMNS,
     FlowEvent,
@@ -88,7 +89,7 @@ class FlowStore(Repository):
             return required(cursor.execute(
                 "INSERT INTO flows(repo, issue_number, installation_id, task_content, base_branch, state,"
                 " created_at, updated_at) VALUES (%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *",
-                (repo, issue_number, installation_id, task_content, (base_branch or "").strip() or "main",
+                (repo, issue_number, installation_id, task_content, flow_base_branch(base_branch),
                  decide_flow_state(None, FlowEvent.CREATED, archive_reason=None), now, now),
             ).fetchone())
 
