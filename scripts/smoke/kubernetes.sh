@@ -33,7 +33,7 @@ from app.worker.state.database import read_execution
 root = Path('/var/lib/agentflow')
 with closing(sqlite3.connect((root / 'worker.sqlite3').as_uri() + '?mode=ro', uri=True)) as db:
     db.row_factory = sqlite3.Row
-    count = sum(1 for row in db.execute('SELECT * FROM executions') if read_execution(row, root))
+    count = sum(1 for row in db.execute('SELECT * FROM executions WHERE deleted=0') if read_execution(row, root))
 print(f'{count} Flow journals validated; active recovery not tested')
 PY
 if [ "${AGENTFLOW_K8S_RECREATE_IDLE_WORKER:-no}" = yes ]; then

@@ -28,7 +28,7 @@ _COLUMNS = """
     root_identity TEXT NOT NULL, acknowledged INTEGER NOT NULL, retire_after_ack INTEGER NOT NULL,
     cleanup_verified INTEGER NOT NULL, workspace TEXT, selected_repository TEXT,
     selected_workspace TEXT, selected_generation INTEGER, execution_nonce TEXT, stopped TEXT,
-    version INTEGER NOT NULL, coding_agent TEXT
+    version INTEGER NOT NULL, coding_agent TEXT, deleted INTEGER NOT NULL DEFAULT 0 CHECK (deleted IN (0, 1))
 """
 
 
@@ -45,6 +45,7 @@ def save_execution(db: sqlite3.Connection, record: ExecutionRecord) -> None:
 
 def read_execution(row: sqlite3.Row, root: Path) -> ExecutionRecord:
     data = dict(row)
+    del data["deleted"]  # Storage metadata is separate from execution evidence.
     try:
         for key in _COMPOUND:
             if data[key] is not None:
@@ -60,15 +61,16 @@ def read_execution(row: sqlite3.Row, root: Path) -> ExecutionRecord:
 
 def _initialize(db: sqlite3.Connection) -> None:
     version = db.execute("PRAGMA user_version").fetchone()[0]
-    if version == 2:
+    if version == 3:
         return
     if version != 0:
         raise RuntimeError("unsupported worker database version")
     db.execute("CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
     db.execute(f"CREATE TABLE executions ({_COLUMNS})")
+    db.execute("CREATE INDEX executions_active ON executions(flow_id) WHERE deleted=0")
     db.execute("CREATE TABLE file_links (handle TEXT PRIMARY KEY, backend TEXT NOT NULL, source TEXT NOT NULL)")
     db.execute("CREATE INDEX file_links_source ON file_links(source)")
-    db.execute("PRAGMA user_version=2")
+    db.execute("PRAGMA user_version=3")
 
 
 WORKER_ID = "worker/id"
@@ -93,7 +95,7 @@ def transaction(root: Path, *, write: bool = False) -> Iterator[sqlite3.Connecti
         os.close(fd)
     with closing(sqlite3.connect(path)) as db, db:
         db.row_factory = sqlite3.Row
-        initialize = db.execute("PRAGMA user_version").fetchone()[0] != 2
+        initialize = db.execute("PRAGMA user_version").fetchone()[0] != 3
         db.execute("BEGIN IMMEDIATE" if initialize or write else "BEGIN")
         if initialize:
             _initialize(db)

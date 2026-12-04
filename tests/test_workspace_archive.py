@@ -220,6 +220,9 @@ async def test_archive_ack_retirement_retries_without_mutating_pool(tmp_path, mo
     journal.complete(result)
     journal.acknowledge(assignment.job_id, JobState.DONE)
     assert (journal.load() is not None) and journal.load().retire_after_ack
+    with transaction(journal.worker_root) as db:
+        evidence = dict(db.execute("SELECT * FROM executions WHERE flow_id=3").fetchone())
+    assert evidence["deleted"] == 0
     pool = executor.workspaces
     before = manifest_json(pool)
     from app.worker.state import execution
@@ -243,6 +246,9 @@ async def test_archive_ack_retirement_retries_without_mutating_pool(tmp_path, mo
     assert ExecutionState.scan(journal.worker_root) == ([3] if window == "before-delete" else [])
     ExecutionState(journal.worker_root, 3).reconcile_acknowledgement()
     assert journal.load() is None
+    with transaction(journal.worker_root) as db:
+        retained = dict(db.execute("SELECT * FROM executions WHERE flow_id=3").fetchone())
+    assert retained == evidence | {"deleted": 1}
     assert manifest_json(restarted) == before
     item = next(i for i in restarted.inventory() if i.workspace == assignment.workspace)
     assert item.flow_id == assignment.flow_id and item.generation == assignment.generation

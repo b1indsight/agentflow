@@ -54,7 +54,7 @@ class ExecutionState:
     def scan(cls, root: Path) -> list[int]:
         with transaction(root) as db:
             return [read_execution(row, root).flow_id for row in db.execute(
-                "SELECT * FROM executions ORDER BY flow_id"
+                "SELECT * FROM executions WHERE deleted=0 ORDER BY flow_id"
             )]
 
     def recovery(self, *, executor_active: bool) -> RecoveryDescriptor | None:
@@ -152,7 +152,7 @@ class ExecutionState:
 
     def load(self) -> ExecutionRecord | None:
         with transaction(self.worker_root) as db:
-            row = db.execute("SELECT * FROM executions WHERE flow_id=?", (self.flow_id,)).fetchone()
+            row = db.execute("SELECT * FROM executions WHERE flow_id=? AND deleted=0", (self.flow_id,)).fetchone()
             return read_execution(row, self.worker_root) if row else None
 
     def record_received(self, assignment: AssignmentArguments) -> ExecutionRecord:
@@ -351,7 +351,11 @@ class ExecutionState:
             return
         if record.retire_after_ack:
             with transaction(self.worker_root, write=True) as db:
-                db.execute("DELETE FROM executions WHERE flow_id=?", (self.flow_id,))
+                db.execute(
+                    "UPDATE executions SET deleted=1 WHERE flow_id=? AND job_id=? AND assignment_token=? "
+                    "AND acknowledged=1 AND retire_after_ack=1 AND deleted=0",
+                    (self.flow_id, record.job_id, record.assignment_token),
+                )
 
     def clear_rejected(self, job_id: int) -> None:
         record = self._required()
