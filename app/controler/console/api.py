@@ -9,6 +9,8 @@ from fastapi import APIRouter, Depends, Path, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.communication.requests import ReplyRejected, request_reply
+from app.communication.session import SessionClosed
 from app.contracts.catalog import MODEL_EFFORTS, CatalogGroup
 from app.contracts.console import (
     ActivityPage,
@@ -33,10 +35,17 @@ from app.contracts.console import (
     WorkerAgentSetting,
     WorkerAgentSettings,
 )
+from app.contracts.protocol import (
+    ServerMessage,
+    WorkspaceDiffQuery,
+    WorkspaceDiffResult,
+    call_header,
+    message_header,
+)
 from app.controler.runtime import ServerRuntime
 from app.controler.workers.catalog import read_catalog
 from app.controler.workflow.service import AgentTaskRejected, ControlService, RetryRejected
-from app.domain.models import CodingModelSettings
+from app.domain.models import CodingModelSettings, WorkspacePatch
 from app.github import GitHubError, GitHubErrorKind, Issue, Repository
 from app.github import repositories as repo_api
 from app.persistence.activity import ActivityStore
@@ -152,11 +161,28 @@ async def detail(request: Request, flow_id: FlowId, sync: bool = True) -> FlowDe
     return await runtime.console.db(partial(store.detail, flow_id))
 
 
-@router.get("/flows/{flow_id}/workspace-diff/{snapshot_id}")
-async def workspace_patch(request: Request, flow_id: FlowId, snapshot_id: FlowId) -> str:
+@router.get("/flows/{flow_id}/workspace-diff")
+async def workspace_patch(request: Request, flow_id: FlowId) -> WorkspacePatch:
+    """Read the live allocation at click time. Only the controller supplies the ownership fence."""
     runtime: ServerRuntime = request.app.state.runtime
-    patch = await runtime.console.db(partial(ConsoleStore(runtime.database).workspace_patch, flow_id, snapshot_id))
-    return base64.b64decode(patch).decode("utf-8", errors="replace")
+    worker_id, binding = await runtime.console.db(partial(ConsoleStore(runtime.database).diff_binding, flow_id))
+    peer = runtime.gateway.get(worker_id)
+    if peer is None or peer.session.epoch is None:
+        raise ConsoleFailure("worker_unavailable", 503)
+    call = WorkspaceDiffQuery(**call_header(), method="worker.workspace_diff", binding=binding)
+    try:
+        reply, _ = await request_reply(peer, call, WorkspaceDiffResult,
+                                       ServerMessage(**message_header(peer.session.epoch), control=None, payload=[call]),
+                                       timeout=10)
+    except (SessionClosed, ReplyRejected, TimeoutError):
+        raise ConsoleFailure("worker_unavailable", 503) from None
+    if reply.error is not None:
+        raise ConsoleFailure(reply.error, 503 if reply.error == "query_busy" else 409)
+    assert reply.diff is not None
+    if reply.diff.patch_base64 is None:
+        raise ConsoleFailure("invalid_response", 502)
+    return WorkspacePatch(counts=reply.diff,
+                          patch=base64.b64decode(reply.diff.patch_base64).decode("utf-8", errors="replace"))
 
 
 def _require_same_origin_json(request: Request) -> None:

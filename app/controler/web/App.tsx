@@ -564,10 +564,22 @@ function DetailPanel({
     };
   }, []);
   const acceptedVersion = useRef(-1);
+  const [liveCounts, setLiveCounts] =
+    useState<FlowDetail["workspace_diff"]>(null);
+  const [diffRead, setDiffRead] = useState(0);
   const acceptDetail = (value: FlowDetail) => {
     if (value.state_version < acceptedVersion.current) return;
     acceptedVersion.current = value.state_version;
-    if (mounted.current) setFlow(value);
+    if (mounted.current) {
+      setFlow(value);
+      if (
+        value.state_version !== freshFlow?.state_version ||
+        value.workspace_diff?.added !== freshFlow?.workspace_diff?.added ||
+        value.workspace_diff?.deleted !== freshFlow?.workspace_diff?.deleted ||
+        value.workspace_diff?.modified !== freshFlow?.workspace_diff?.modified
+      )
+        setLiveCounts(null);
+    }
     onChanged(value);
   };
   const submit = async (action: "archive" | "resume" | "retry") => {
@@ -1024,8 +1036,11 @@ function DetailPanel({
                 )}
                 {freshFlow?.workspace_diff && (
                   <WorkspaceDiff
-                    counts={freshFlow.workspace_diff}
-                    onOpen={() => openFile(diffTab)}
+                    counts={liveCounts ?? freshFlow.workspace_diff}
+                    onOpen={() => {
+                      setDiffRead((n) => n + 1);
+                      openFile(diffTab);
+                    }}
                   />
                 )}
               </span>
@@ -1387,9 +1402,9 @@ function DetailPanel({
                     target &&
                     inPane(
                       <WorkspaceDiffViewer
-                        key={freshFlow?.workspace_diff?.snapshot_id}
+                        key={`${diffRead}-${freshFlow?.state_version}`}
                         flowId={id}
-                        snapshotId={freshFlow?.workspace_diff?.snapshot_id}
+                        onCounts={setLiveCounts}
                       />,
                     )
                   ) : (

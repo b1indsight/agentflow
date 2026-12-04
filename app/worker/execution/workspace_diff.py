@@ -1,7 +1,6 @@
 """Count changes in the live worktree without staging files or snapshotting jj's @."""
 
 import asyncio
-import base64
 import re
 import shutil
 import subprocess
@@ -10,13 +9,13 @@ from pathlib import Path
 
 import anyio
 
-from app.domain.models import WorkspaceDiffSnapshot
+from app.domain.models import WorkspaceDiff
 from app.worker.execution.vcs import VcsVerificationError, _required_stdout, _vcs_environment
 
 _HUNK = re.compile(rb"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@", re.MULTILINE)
 
 
-async def workspace_diff(repo: Path, baseline: str) -> WorkspaceDiffSnapshot:
+async def workspace_diff(repo: Path, baseline: str) -> tuple[WorkspaceDiff, bytearray]:
     """Compare the allocation commit to disk, pairing replaced lines per zero-context hunk."""
     async with asyncio.timeout(8):
         if (repo / ".git").exists():
@@ -64,5 +63,4 @@ async def workspace_diff(repo: Path, baseline: str) -> WorkspaceDiffSnapshot:
         added += new - paired
         deleted += old - paired
         modified += paired
-    return WorkspaceDiffSnapshot(added=added, deleted=deleted, modified=modified,
-                                 patch_base64=base64.b64encode(patch).decode("ascii") if patch else None)
+    return WorkspaceDiff(added=added, deleted=deleted, modified=modified), patch

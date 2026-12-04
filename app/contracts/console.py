@@ -184,17 +184,13 @@ class SourceStatus(ConsoleModel):
     limitations: list[str] = Field(default_factory=list)
 
 
-class WorkspaceDiffSummary(WorkspaceDiff):
-    snapshot_id: int | None = Field(default=None, exclude_if=lambda value: value is None)
-
-
 class FlowDetail(FlowSummary):
     current_attempt_coding_agent: CodingBackend | None = None
     reason: str
     next_condition: str
     sources: list[SourceStatus]
     task_content: str | None = None
-    workspace_diff: WorkspaceDiffSummary | None = None
+    workspace_diff: WorkspaceDiff | None = None
 
 
 class FlowPage(ConsoleModel):

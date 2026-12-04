@@ -72,7 +72,6 @@ export interface FlowDetail extends FlowSummary {
     added: number;
     deleted: number;
     modified: number;
-    snapshot_id?: number;
   } | null;
 }
 export interface FlowTarget {

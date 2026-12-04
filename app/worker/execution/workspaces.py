@@ -17,7 +17,7 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from app.contracts.protocol import ProvisionError
-from app.domain.models import GitHubCapability, WorkspaceDiffSnapshot, WorkspaceInventory
+from app.domain.models import GitHubCapability, WorkspaceBinding, WorkspaceDiff, WorkspaceInventory
 from app.worker.execution.git_identity import configure_git_identity
 from app.worker.execution.skills import SkillSnapshots, clear_skill_links
 from app.worker.execution.vcs import (
@@ -43,16 +43,6 @@ class RepositoryProvisionError(VcsVerificationError):
     def __init__(self, code: ProvisionError, message: str) -> None:
         super().__init__("workspace", message)
         self.code = code
-
-
-class WorkspaceBinding(BaseModel):
-    """Non-secret allocation fence carried by the assignment journal."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-    repository: str
-    slot_id: str = Field(pattern=r"^[0-9a-f]{32}$")
-    flow_id: int = Field(gt=0)
-    generation: int = Field(gt=0)
 
 
 class WorkspaceSlot(BaseModel):
@@ -339,14 +329,15 @@ class RepositoryWorkspaces:
     def _repository_lock(self, repository: str) -> asyncio.Lock:
         return self._repository_locks.setdefault(repository, asyncio.Lock())
 
-    async def diff(self, binding: WorkspaceBinding) -> WorkspaceDiffSnapshot | None:
-        """Snapshot the bound directory before the executor hands back its result."""
-        slot = self._owned(self._load(), binding)
-        if slot.baseline is None or slot.release_job_id is not None:
-            return None
-        path = self._verify_slot(slot)
-        require_repository(path)
-        return await workspace_diff(path, slot.baseline)
+    async def diff(self, binding: WorkspaceBinding) -> tuple[WorkspaceDiff, bytearray] | None:
+        """Compare one allocation while holding off workspace release and reassignment."""
+        async with self._repository_lock(binding.repository):
+            slot = self._owned(self._load(), binding)
+            if slot.baseline is None or slot.release_job_id is not None:
+                return None
+            path = self._verify_slot(slot)
+            require_repository(path)
+            return await workspace_diff(path, slot.baseline)
 
     async def configure_git_identity(
         self, binding: WorkspaceBinding, bot_login: str, bot_user_id: int,

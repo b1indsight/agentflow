@@ -137,7 +137,9 @@ class WorkerExecutor:
         try:
             record = self.state.load()
             if record is not None and record.workspace is not None:
-                result.workspace_diff = await self.workspaces.diff(record.workspace)
+                diff = await self.workspaces.diff(record.workspace)
+                if diff is not None:
+                    result.workspace_diff, _ = diff
         except (OSError, ExecutionStateError, VcsVerificationError, subprocess.CalledProcessError) as error:
             # Display metadata must not turn a completed coding task into a failure.
             logger.debug("workspace diff unavailable after execution: {}", type(error).__name__)

@@ -279,27 +279,30 @@ test("workspace diff shares the PR row and links the repository", async ({
     added: 2021,
     deleted: 1800,
     modified: 1300,
-    snapshot_id: 17,
   };
   await mockFlows(page, () => [
     { ...blockedFlow, ...flow, workspace_diff: snapshot },
   ]);
-  await page.route("**/api/flows/42/workspace-diff/17", (route) =>
+  let changedLine = "new";
+  await page.route("**/api/flows/42/workspace-diff", (route) =>
     route.fulfill({
-      json:
-        ["first.ts", "second.py"]
-          .map(
-            (path) =>
-              `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -1 +1 @@\n-old\n+new\n`,
-          )
-          .join("") +
-        "diff --git a/file with spaces b/file with spaces\nold mode 100644\nnew mode 100755\n",
+      json: {
+        counts: { added: 0, deleted: 0, modified: 2 },
+        patch:
+          ["first.ts", "second.py"]
+            .map(
+              (path) =>
+                `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -1 +1 @@\n-old\n+${changedLine}\n`,
+            )
+            .join("") +
+          "diff --git a/file with spaces b/file with spaces\nold mode 100644\nnew mode 100755\n",
+      },
     }),
   );
   await page.goto("/#flow/42/conversation");
   const header = page.locator(".detail-head-full");
   const badge = header.getByRole("button", {
-    name: "最近一次执行结束时的工作区差异：新增 2021 行，删除 1800 行，修改 1300 行",
+    name: /工作区差异/,
   });
   await expect(badge).toHaveText("+2k−1.8k~1.3k");
   await expect(
@@ -316,6 +319,7 @@ test("workspace diff shares the PR row and links the repository", async ({
     await header.screenshot({
       path: `../../../.amp/in/artifacts/workspace-diff-${width}.png`,
     });
+    changedLine = "new";
     await badge.click();
     const cards = page.locator(".workspace-diff-card");
     await expect(cards.getByRole("heading")).toHaveText([
@@ -323,9 +327,14 @@ test("workspace diff shares the PR row and links the repository", async ({
       "second.py",
       "file with spaces",
     ]);
+    await expect(badge).toHaveText("+0−0~2");
     await expect(cards.nth(2)).toContainText("new mode 100755");
     await expect(cards.nth(1).locator(".diff-code-insert")).toHaveText("new");
+    changedLine = "edited again";
     await badge.click();
+    await expect(cards.nth(1).locator(".diff-code-insert")).toHaveText(
+      changedLine,
+    );
     await expect(page.getByRole("tab", { name: "分支差异" })).toHaveCount(1);
     await page.screenshot({
       path: `../../../.amp/in/artifacts/workspace-diff-cards-${width}.png`,
@@ -337,7 +346,7 @@ test("workspace diff shares the PR row and links the repository", async ({
   const indicator = header.getByRole("button", { name: /工作区/ });
   const refresh = page.getByRole("button", { name: "刷新当前视图" });
   await refresh.click();
-  await expect(indicator).toHaveCount(0);
+  await expect(indicator).toHaveText("+0−0~0");
   await header.screenshot({
     path: "../../../.amp/in/artifacts/workspace-diff-clean.png",
   });

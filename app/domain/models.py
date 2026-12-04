@@ -318,6 +318,16 @@ class Job(BaseModel):
         return self.flow_id
 
 
+class WorkspaceBinding(BaseModel):
+    """Non-secret allocation fence carried by the assignment journal."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    repository: str
+    slot_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    flow_id: int = Field(gt=0)
+    generation: int = Field(gt=0)
+
+
 class WorkspaceDiff(BaseModel):
     """Disjoint text-line counts relative to the workspace's allocation baseline."""
 
@@ -328,7 +338,7 @@ class WorkspaceDiff(BaseModel):
 
 
 class WorkspaceDiffSnapshot(WorkspaceDiff):
-    """Base64 preserves arbitrary Git output across JSON and PostgreSQL boundaries."""
+    """Bounded wire payload for a live diff, also accepted in historical terminal receipts."""
 
     patch_base64: str | None = Field(default=None, max_length=4 * ((8 * 1024 * 1024 + 2) // 3),
                                      exclude_if=lambda value: value is None)
@@ -339,6 +349,11 @@ class WorkspaceDiffSnapshot(WorkspaceDiff):
         if value is not None:
             base64.b64decode(value, validate=True)
         return value
+
+
+class WorkspacePatch(BaseModel):
+    counts: WorkspaceDiff
+    patch: str = Field(max_length=8 * 1024 * 1024)
 
 
 class WorkspaceInventory(BaseModel):

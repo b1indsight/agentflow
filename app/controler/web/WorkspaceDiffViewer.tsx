@@ -1,46 +1,59 @@
 import { useEffect, useState } from "react";
 import { api } from "./api";
+import type { FlowDetail } from "./types";
 import DiffWindow from "./DiffWindow";
 
-/** Read the completed snapshot only while its file pane is visible. */
+type Counts = NonNullable<FlowDetail["workspace_diff"]>;
+
+const errors: Record<string, string> = {
+  worker_unavailable: "Worker 当前不可用。",
+  workspace_unavailable: "工作区已释放或暂时无法读取。",
+  query_busy: "Worker 忙，请稍后再试。",
+};
+
+/** Fetch a fresh comparison each time the diff tab is opened. */
 export default function WorkspaceDiffViewer({
   flowId,
-  snapshotId,
+  onCounts,
 }: {
   flowId: number;
-  snapshotId?: number;
+  onCounts: (counts: Counts) => void;
 }) {
   const [patch, setPatch] = useState<string>();
   const [error, setError] = useState("");
   useEffect(() => {
-    if (!snapshotId) return;
     const request = new AbortController();
-    api<string>(
-      `/api/flows/${flowId}/workspace-diff/${snapshotId}`,
+    api<{ counts: Counts; patch: string }>(
+      `/api/flows/${flowId}/workspace-diff`,
       {},
       request.signal,
     )
-      .then((text) => {
-        if (!request.signal.aborted) setPatch(text);
+      .then(({ counts, patch }) => {
+        if (request.signal.aborted) return;
+        setPatch(patch);
+        onCounts(counts);
       })
-      .catch((reason) => {
-        if (!request.signal.aborted) setError(String(reason));
+      .catch((reason: unknown) => {
+        if (request.signal.aborted) return;
+        const message =
+          reason instanceof Error ? reason.message : String(reason);
+        setError(errors[message] ?? message);
       });
     return () => request.abort();
-  }, [flowId, snapshotId]);
+  }, [flowId, onCounts]);
   return (
     <div className="workspace-diff-cards">
-      {!snapshotId ? (
-        <p>本次执行没有保存差异内容。</p>
-      ) : error ? (
+      {error ? (
         <p role="alert">读取分支差异失败：{error}</p>
       ) : patch === undefined ? (
         <p role="status">正在读取分支差异…</p>
+      ) : !patch ? (
+        <p>当前工作区没有差异。</p>
       ) : (
         <DiffWindow
           cards
           text={patch}
-          stateKey={`workspace-diff-${snapshotId}`}
+          stateKey={`workspace-diff-${flowId}`}
           fallback={<pre>{patch}</pre>}
         />
       )}
