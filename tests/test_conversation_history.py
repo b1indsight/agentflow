@@ -120,6 +120,34 @@ def test_history_ignores_non_display_metadata(tmp_path: Path, monkeypatch) -> No
     ]
 
 
+def test_large_codex_compaction_is_one_public_message(tmp_path: Path, monkeypatch) -> None:
+    # A checkpoint can contain a private copy of the thread larger than an ordinary line.
+    checkpoint = {"type": "compacted", "payload": {
+        "replacement_history": ["private" * 50000],
+        "compaction_response_id": "r1",
+        "latest_token_usage_record": {"response_id": "r1", "usage": {"input_tokens": 1200, "output_tokens": 42, "total_tokens": 1242},
+                                      "turn_token_usage": {"total_tokens": 9999}},
+    }}
+    def counter(tokens: int) -> dict:
+        return {"type": "event_msg", "payload": {"type": "token_count", "info": {
+            "last_token_usage": {"total_tokens": tokens}, "total_token_usage": {"total_tokens": 99000},
+        }}}
+
+    rollout(tmp_path, [message("assistant", "before"), counter(1600), {"type": "token_usage_record"}, checkpoint,
+                       {"type": "turn_context"}, counter(400), message("assistant", "after checkpoint"),
+                       {"type": "compacted", "payload": {}}, counter(0)])
+    reader = codex_agent(tmp_path, monkeypatch)
+    leading = reader.read_history(HistoryQuery(session_id=SESSION, limit=1))
+    first = reader.read_history(HistoryQuery(session_id=SESSION, cursor=leading.next_cursor, limit=1))
+    assert first.has_more and first.status == "available"
+    assert [(item.role, item.kind, item.content.text) for item in first.items] == [
+        ("system", "message", ("Codex 已压缩上下文。上下文估算：1,600 → 400 tokens（减少 75.0%）。"
+         "本次压缩调用：输入 1,200 · 输出 42 · 合计 1,242 tokens。")),
+    ]
+    rest = reader.read_history(HistoryQuery(session_id=SESSION, cursor=first.next_cursor))
+    assert [item.content.text for item in rest.items] == ["after checkpoint", "Codex 已压缩上下文。上下文估算：未知 → 0 tokens。"]
+
+
 def test_history_converts_structured_tools_and_non_text_placeholders(tmp_path: Path, monkeypatch) -> None:
     rollout(tmp_path, [
         {

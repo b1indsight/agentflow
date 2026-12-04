@@ -43,6 +43,38 @@ _NON_TEXT_BLOCK_PLACEHOLDERS = {
 }
 
 
+def _adjacent_context_tokens(file: BinaryIO, boundary: int, *, before: bool) -> int | None:
+    """Read the nearest context counter across checkpoint bookkeeping, never across another activity.
+
+    Positional reads leave pagination unchanged even when a page starts at the checkpoint.
+    Discard partial edge records and omit the estimate if the bounded window is insufficient.
+    """
+    size = min(MAX_LINE, boundary) if before else MAX_LINE
+    start = boundary - size if before else boundary
+    lines = os.pread(file.fileno(), size, start).split(b"\n")[:-1]
+    if before:
+        if start:
+            lines = lines[1:]
+        lines.reverse()
+    for raw in lines:
+        try:
+            row = json.loads(raw)
+            kind = row.get("type")
+            payload = row.get("payload", {})
+            if kind == "event_msg" and payload.get("type") == "token_count":
+                value = payload["info"]["last_token_usage"]["total_tokens"]
+                return value if type(value) is int and value >= 0 else None
+            if before and kind == "token_usage_record":
+                continue
+            if not before and (kind in ("world_state", "turn_context") or
+                               (kind == "event_msg" and payload.get("type") == "thread_settings_applied")):
+                continue
+        except (ValueError, KeyError, AttributeError, TypeError):
+            pass
+        break
+    return None
+
+
 def _call_id(payload: dict) -> str | None:
     for key in ("call_id", "id"):
         value = payload.get(key)
@@ -220,14 +252,21 @@ class CodexHistory:
         offset = file.tell()
         scanned = size = 0
         while True:
-            raw = file.readline(MAX_LINE + 1)
-            if len(raw) > MAX_LINE:
+            budget = max(MAX_LINE, MAX_SCAN - scanned)
+            raw = file.readline(budget + 1)
+            if len(raw) > budget:
+                if scanned:
+                    page.has_more = True
+                    break
                 raise ConversationFailure("history_limit")
             if not raw.endswith(b"\n"):
                 # Leave a partially written final record for the next poll.
                 break
+            row = json.loads(raw)
+            if len(raw) > MAX_LINE and row.get("type") != "compacted":
+                raise ConversationFailure("history_limit")
             scanned += len(raw)
-            item, unsupported = self._item(json.loads(raw), query.session_id, offset)
+            item, unsupported = self._item(row, query.session_id, offset, file)
             if item is not None:
                 item_size = fit_history_item(item)
                 if len(page.items) >= query.limit or size + item_size > MAX_PAGE:
@@ -247,10 +286,37 @@ class CodexHistory:
 
     @staticmethod
     def _has_complete_line(file: BinaryIO) -> bool:
-        return file.readline(MAX_LINE + 1).endswith(b"\n")
+        limit = max(MAX_LINE, MAX_SCAN)
+        preview = file.readline(limit + 1)
+        return len(preview) > limit or preview.endswith(b"\n")
 
     @staticmethod
-    def _item(row: dict, session_id: str, offset: int) -> tuple[HistoryItem | None, bool]:
+    def _item(row: dict, session_id: str, offset: int, file: BinaryIO) -> tuple[HistoryItem | None, bool]:
+        if row.get("type") == "compacted":
+            # Only counters are public; a checkpoint may contain the entire private context.
+            payload = row.get("payload", {})
+            record = payload.get("latest_token_usage_record")
+            usage = record.get("usage") if isinstance(record, dict) else None
+            body = "Codex 已压缩上下文。"
+            before = _adjacent_context_tokens(file, offset, before=True)
+            after = _adjacent_context_tokens(file, file.tell(), before=False)
+            if before is not None or after is not None:
+                left = f"{before:,}" if before is not None else "未知"
+                right = f"{after:,}" if after is not None else "未知"
+                body += f"上下文估算：{left} → {right} tokens"
+                if before and after is not None and after != before:
+                    direction = "减少" if after < before else "增加"
+                    body += f"（{direction} {abs(after - before) / before:.1%}）"
+                body += "。"
+            if isinstance(usage, dict):
+                counts = [f"{label} {value:,}" for key, label in (
+                    ("input_tokens", "输入"), ("output_tokens", "输出"), ("total_tokens", "合计"),
+                ) if type(value := usage.get(key)) is int and value >= 0]
+                if counts:
+                    matched = payload.get("compaction_response_id") and payload["compaction_response_id"] == record.get("response_id")
+                    body += ("本次压缩调用：" if matched else "最近一次用量：") + " · ".join(counts) + " tokens。"
+            return HistoryItem(id=f"{session_id}:{offset}", timestamp=row.get("timestamp"), role="system",
+                               kind="message", content=ConversationContent(text=body)), False
         if row.get("type") != "response_item":
             return None, False
         payload = row.get("payload", {})
