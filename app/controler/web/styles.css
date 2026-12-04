@@ -1097,6 +1097,8 @@ svg {
   border-left: 1px solid var(--line);
 }
 .flow-input {
+  --toolbar-inset: clamp(16px, 3vw, 42px);
+  --button-padding-inline: 12px;
   flex-shrink: 0;
   position: relative;
   border-top: 1px solid var(--line);
@@ -1107,7 +1109,8 @@ svg {
   width: 100%;
   max-height: 55dvh;
   field-sizing: content;
-  padding: 8px clamp(16px, 3vw, 42px);
+  /* The centered 14px glyph leaves 2px on either side of its 18px slot. */
+  padding: 8px calc(var(--toolbar-inset) + var(--button-padding-inline) + 2px);
   min-height: calc(2lh + 16px);
   border: 0;
   border-radius: 0;
@@ -1211,7 +1214,10 @@ svg {
 }
 .flow-input .input-images {
   margin: 0;
-  padding: 0 clamp(16px, 3vw, 42px) max(8px, env(safe-area-inset-bottom));
+  padding: 0 var(--toolbar-inset) max(8px, env(safe-area-inset-bottom));
+}
+.flow-input .input-images > .btn {
+  padding-inline: var(--button-padding-inline);
 }
 .flow-input .input-images > small {
   margin-left: auto;

@@ -680,6 +680,17 @@ for (const width of [1440, 390]) {
       0,
     );
     expect(submit.x - hint.x - hint.width).toBeCloseTo(6, 0);
+    // Compare the editable content box to the painted 14px icons inside their click targets.
+    const textEdges = await input.evaluate((el) => {
+      const rect = el.getBoundingClientRect();
+      const style = getComputedStyle(el);
+      return {
+        left: rect.left + parseFloat(style.paddingLeft),
+        right: rect.right - parseFloat(style.paddingRight),
+      };
+    });
+    expect(textEdges.left).toBeCloseTo(picker.x + (picker.width - 14) / 2, 0);
+    expect(textEdges.right).toBeCloseTo(submit.x + (submit.width + 14) / 2, 0);
     const initial = (await input.boundingBox())!;
     await input.fill("一\n二\n三");
     const expanded = (await input.boundingBox())!;
