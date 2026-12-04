@@ -281,7 +281,7 @@ class ResultApplication:
             if current.result_digest != plan.digest:
                 raise ValueError("result digest changed before commit")
             delivery = deliveries_tx.get_delivery(flow.id)
-            retired = flow.retires(current, delivery)
+            retired = flow.retires(current.kind, current.attempt_id, delivery)
             if retired:
                 # Preserve the frozen plan/receipts as history; only execution facts survive merge.
                 if plan.archive_notice is None:
@@ -351,7 +351,7 @@ class ResultApplication:
         if batch is not None:
             base = base.model_copy(update={"batch_id": batch.id})
         delivery = deliveries_tx.get_delivery(flow.id)
-        if flow.retires(job, delivery):
+        if flow.retires(job.kind, job.attempt_id, delivery):
             return self._retired_plan(job, base.attempt_id)
         if batch is not None and (batch.attempt_id != flow.current_attempt_id
                 or batch.state not in {BatchState.READY, BatchState.PROCESSING}):

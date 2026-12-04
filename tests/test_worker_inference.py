@@ -418,8 +418,8 @@ async def test_slow_coding_preparation_keeps_inference_live(store, remote_flow, 
     inferring, infer_release = asyncio.Event(), asyncio.Event()
     flow, server, _github, worker, _agent = remote_flow
     server.settings.worker_heartbeat_interval = .02
-    attempts = server.coordinator.attempt_service
-    prepare = attempts.build_coding_task
+    coordinator = server.coordinator
+    prepare = coordinator._prepare_coding
 
     async def delayed_prepare(*args, **kwargs):
         preparing.set()
@@ -427,7 +427,7 @@ async def test_slow_coding_preparation_keeps_inference_live(store, remote_flow, 
         return await prepare(*args, **kwargs)
 
     prepare_call = AsyncMock(side_effect=delayed_prepare)
-    monkeypatch.setattr(attempts, "build_coding_task", prepare_call)
+    monkeypatch.setattr(coordinator, "_prepare_coding", prepare_call)
 
     class Inference:
         def inference_capability(self):

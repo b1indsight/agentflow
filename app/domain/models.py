@@ -187,12 +187,12 @@ class Flow(BaseModel):
             return self.state is FlowState.FINALIZING
         return self.state in WORKING_STATES and self.archive_reason is None
 
-    def retires(self, job: Job, delivery: FlowDelivery | None) -> bool:
+    def retires(self, kind: JobKind, attempt_id: int | None, delivery: FlowDelivery | None) -> bool:
         """Check superseded intent; callers retain stage, attempt and dispatch fences."""
         return (
-            job.attempt_id != self.required_attempt_id
-            or (self.archive_reason is not None and job.kind is not JobKind.ARCHIVE)
-            or (delivery is not None and delivery.supersedes(job.kind))
+            attempt_id != self.required_attempt_id
+            or (self.archive_reason is not None and kind is not JobKind.ARCHIVE)
+            or (delivery is not None and delivery.supersedes(kind))
         )
 
 

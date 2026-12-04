@@ -7,7 +7,7 @@ from collections.abc import Awaitable, Callable
 
 from app.contracts.protocol import CodingTask, InferenceResult, WorkspaceInitTask
 from app.controler.workflow.preparation import (
-    PreparationReadFailure,
+    AttemptTaskUnavailable,
     PreparationReads,
     PreparationStale,
     preparation_retired,
@@ -15,6 +15,7 @@ from app.controler.workflow.preparation import (
 from app.domain.inference_models import InferenceMessage, InferenceTask
 from app.domain.json import strict_json
 from app.domain.models import (
+    Attempt,
     CodingBackend,
     DeliveryState,
     Flow,
@@ -23,8 +24,7 @@ from app.domain.models import (
     JobKind,
     JobState,
 )
-from app.github import GitHubApp, GitHubError, GitHubErrorKind, Repository
-from app.github import repositories as repo_api
+from app.github import GitHubApp
 from app.persistence.activity import ActivityStore
 from app.persistence.agent_inputs import AgentInputStore
 from app.persistence.attempts import AttemptStore
@@ -46,10 +46,6 @@ def reopened_branch(stem: str, attempt_id: int) -> str:
     return f"{prefix}{suffix}"
 
 
-class AttemptTaskUnavailable(Exception):
-    """A required workflow input is invalid and this initial task cannot run."""
-
-
 class AttemptService:
     """Start Attempts atomically and resolve their initial task at dispatch time."""
 
@@ -68,33 +64,20 @@ class AttemptService:
         self._jobs.enqueue_job(flow, JobKind.INITIAL)
         return flow
 
-    def _execution(self, flow: Flow, job: Job) -> FlowExecution:
+    def execution_for_worker(self, flow: Flow, worker_id: str | None) -> FlowExecution:
         execution = self._flows.get_flow_execution(flow.id)
         if execution is None or execution.released_at is not None:
             raise AttemptTaskUnavailable("Flow 缺少 active execution binding。")
-        if job.assigned_worker_id and execution.worker_id != job.assigned_worker_id:
+        if worker_id and execution.worker_id != worker_id:
             raise AttemptTaskUnavailable("Flow execution binding 与 assignment 不匹配。")
         return execution
-
-    @staticmethod
-    async def _repository(flow: Flow, job: Job, github: GitHubApp, reads: PreparationReads) -> Repository:
-        if flow.installation_id is None:
-            raise AttemptTaskUnavailable("Flow 缺少 GitHub installation。")
-        installation = github.installation(flow.installation_id)
-        try:
-            repository = await reads.read(job, lambda: repo_api.fetch_repository(installation, flow.repo))
-        except GitHubError as exc:
-            raise PreparationReadFailure(exc) from exc
-        if repository.full_name != flow.repo:
-            raise AttemptTaskUnavailable("GitHub repository identity 不匹配。")
-        return repository
 
     async def build_workspace_task(
         self, job: Job, flow: Flow, *, github: GitHubApp, reads: PreparationReads,
     ) -> WorkspaceInitTask:
         """Resolve only the worker binding and checkout base; task input belongs to coding."""
-        execution = self._execution(flow, job)
-        repository = await self._repository(flow, job, github, reads)
+        execution = self.execution_for_worker(flow, job.assigned_worker_id)
+        repository = await reads.repository(job, flow, github)
         delivery = self._deliveries.get_delivery(flow.id)
         base_branch = delivery.base_branch if delivery and delivery.base_branch else repository.default_branch
         frozen_base = self._jobs.freeze_workspace_base(job, base_branch)
@@ -103,93 +86,64 @@ class AttemptService:
         return WorkspaceInitTask(flow_id=flow.id, attempt_id=flow.required_attempt_id, repo=flow.repo,
                                  repo_identity=execution.repo_identity, base_branch=frozen_base)
 
-    async def build_coding_task(
-        self, job: Job, flow: Flow, *, github: GitHubApp, reads: PreparationReads,
-        apply_result: Callable[[int], Awaitable[JobState]],
-    ) -> CodingTask | None:
-        """Build the task, returning None if the Attempt retired during preparation."""
-        execution = self._execution(flow, job)
-        with self._flows.locked(flow.id) as locked:
-            tx = locked.database
-            deliveries_tx = self._deliveries.using(tx)
-            fresh = locked.flow
-            if fresh is None or preparation_retired(fresh, job, deliveries=deliveries_tx):
-                return None
-            if job.attempt_id is None or job.attempt_id != fresh.current_attempt_id:
-                return None
-            attempt = AttemptStore(tx).get_attempt(job.attempt_id)
-            if attempt is None or attempt.flow_id != fresh.id:
-                raise ValueError("initial Job has no matching Attempt")
-            delivery = deliveries_tx.get_delivery(fresh.id)
-            flow = fresh
-        repository = await self._repository(flow, job, github, reads)
-        try:
-            task_content = await reads.task_content(job, flow, repository)
-        except GitHubError as exc:
-            raise PreparationReadFailure(exc) from exc
+    def build_coding_task(
+        self, flow: Flow, attempt: Attempt, *, branch: str, base_branch: str,
+        task_content: str, repo_identity: str,
+    ) -> CodingTask:
+        """Record the delivery and build its worker task inside the caller's locked transaction."""
+        delivery = self._deliveries.get_delivery(flow.id)
         if delivery is None:
-            try:
-                naming_job_id = self._ensure_naming(flow, job, task_content)
-            except ValueError as exc:
-                raise AttemptTaskUnavailable("Flow title/branch naming could not be queued") from exc
-            branch = await self._await_naming(job, flow, naming_job_id, apply_result)
-            if branch is None:
-                return None
-        else:
-            branch = delivery.branch
-        if delivery is None or delivery.base_branch is None:
-            try:
-                await reads.read(job, lambda: repo_api.fetch_ref(repository.installation, flow.repo, branch))
-            except GitHubError as error:
-                if error.kind is not GitHubErrorKind.NOT_FOUND:
-                    raise PreparationReadFailure(error) from error
-            else:
-                raise AttemptTaskUnavailable("Flow branch already exists on the remote; refusing to take it over")
-        with self._flows.locked(flow.id) as locked:
-            tx = locked.database
-            deliveries_tx = self._deliveries.using(tx)
-            fresh = locked.flow
-            if (fresh is None or preparation_retired(fresh, job, deliveries=deliveries_tx)
-                    or fresh.current_attempt_id != attempt.id):
-                return None
-            current_delivery = deliveries_tx.get_delivery(flow.id)
-            if current_delivery is None:
-                current_delivery = deliveries_tx.get_or_create_delivery(attempt.id, branch)
-            base_branch = (current_delivery.base_branch or (job.payload or {}).get("base_branch")
-                           or repository.default_branch)
-            current_delivery.base_branch = base_branch
-            deliveries_tx.update_delivery(current_delivery)
-            delivery = current_delivery
-            inputs = AgentInputStore(tx)
-            task_content = inputs.initial_content(fresh, job, task_content)
-            images = inputs.images_for(flow.id, task_content)
+            delivery = self._deliveries.get_or_create_delivery(attempt.id, branch)
+        delivery.base_branch = delivery.base_branch or base_branch
+        self._deliveries.update_delivery(delivery)
         return CodingTask(
             flow_id=flow.id,
             attempt_id=attempt.id,
             repo=flow.repo,
             issue_number=flow.issue_number,
             task_content=task_content,
-            images=images,
+            images=AgentInputStore(self._database).images_for(flow.id, task_content),
             resume_session_id=attempt.codex_session_id if delivery.state is DeliveryState.WAITING else None,
             previous_head_sha=delivery.head_sha if delivery.state is DeliveryState.WAITING else None,
             branch=delivery.branch,
-            base_branch=base_branch,
+            base_branch=delivery.base_branch,
             remote="origin",
-            repo_identity=execution.repo_identity,
+            repo_identity=repo_identity,
         )
 
-    def _ensure_naming(self, flow: Flow, job: Job, task_content: str) -> int:
+    async def resolve_coding_branch(
+        self, flow: Flow, task_content: str, *, retry_naming_id: int | None,
+        apply_result: Callable[[int], Awaitable[JobState]], check_new_branch: Callable[[str], Awaitable[None]],
+    ) -> str | None:
+        """Reuse the delivery branch or name a new one before checking for a remote collision."""
+        delivery = self._deliveries.get_delivery(flow.id)
+        if delivery is None:
+            try:
+                naming_id = self._ensure_naming(flow, retry_naming_id, task_content)
+            except ValueError as exc:
+                raise AttemptTaskUnavailable("Flow title/branch naming could not be queued") from exc
+            branch = await self._await_naming(flow, naming_id, apply_result)
+            if branch is None:
+                return None
+        else:
+            branch = delivery.branch
+        if delivery is None or delivery.base_branch is None:
+            await check_new_branch(branch)
+        return branch
+
+    def _ensure_naming(self, flow: Flow, retry_naming_id: int | None, task_content: str) -> int:
         """Extend the existing title call to name its branch in the same inference."""
         with self._flows.locked(flow.id) as locked:
             tx, fresh = locked.database, locked.flow
-            if (fresh is None or preparation_retired(fresh, job, deliveries=self._deliveries.using(tx))
-                    or fresh.current_attempt_id != flow.current_attempt_id):
+            if fresh is None or preparation_retired(
+                fresh, JobKind.CODING, flow.current_attempt_id, deliveries=self._deliveries.using(tx),
+            ):
                 raise PreparationStale("Flow changed before naming")
             previous = self._jobs.using(tx).get_job(fresh.title_job_id) if fresh.title_job_id else None
             if previous is not None:
                 assert previous.inference is not None
                 if (previous.attempt_id == fresh.current_attempt_id
-                        and not (previous.state is JobState.FAILED and previous.id < job.id)):
+                        and not (previous.state is JobState.FAILED and previous.id == retry_naming_id)):
                     return previous.id
             naming = self._inference.using(tx).enqueue_inference(InferenceTask(
                 messages=[
@@ -231,13 +185,14 @@ class AttemptService:
             return naming.id
 
     async def _await_naming(
-        self, job: Job, flow: Flow, naming_job_id: int, apply_result: Callable[[int], Awaitable[JobState]],
+        self, flow: Flow, naming_job_id: int, apply_result: Callable[[int], Awaitable[JobState]],
     ) -> str | None:
         """Wait without holding workflow locks or the connection's inference lane."""
         while True:
             fresh = self._flows.get_flow(flow.id)
-            if (fresh is None or preparation_retired(fresh, job, deliveries=self._deliveries)
-                    or fresh.current_attempt_id != flow.current_attempt_id):
+            if fresh is None or preparation_retired(
+                fresh, JobKind.CODING, flow.current_attempt_id, deliveries=self._deliveries,
+            ):
                 return None
             naming = self._jobs.get_job(naming_job_id)
             assert naming is not None and naming.inference is not None

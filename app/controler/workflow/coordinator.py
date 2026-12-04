@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import timedelta
+from functools import partial
 
 from pluggy import PluginManager
 
@@ -19,8 +20,9 @@ from app.contracts.protocol import (
 from app.controler.config import ServerSettings
 from app.controler.review.context import build_review_context
 from app.controler.workflow.archive import prepare_archive
-from app.controler.workflow.attempts import AttemptService, AttemptTaskUnavailable
+from app.controler.workflow.attempts import AttemptService
 from app.controler.workflow.preparation import (
+    AttemptTaskUnavailable,
     PreparationReadFailure,
     PreparationReads,
     PreparationStale,
@@ -32,6 +34,7 @@ from app.controler.workflow.results import ResultApplication
 from app.controler.workflow.revisions import prepare_revision
 from app.domain.models import (
     DeliveryState,
+    Flow,
     Job,
     JobKind,
     JobState,
@@ -40,7 +43,8 @@ from app.domain.models import (
 )
 from app.domain.ports import Judge
 from app.domain.review_models import BatchState, ReviewBatch
-from app.github import GitHubApp, PullRequest, Repository
+from app.github import GitHubApp, GitHubError, PullRequest, Repository
+from app.persistence.agent_inputs import AgentInputStore
 from app.persistence.assignments import AssignmentStore
 from app.persistence.attempts import AttemptStore
 from app.persistence.database import Database
@@ -233,16 +237,14 @@ class JobCoordinator:
         flow = self.flows.get_flow(job.required_flow_id)
         if flow is None:
             return JobState.FAILED
-        if preparation_retired(flow, job, deliveries=self.deliveries):
+        if preparation_retired(flow, job.kind, job.attempt_id, deliveries=self.deliveries):
             return JobState.DONE
 
         if job.kind in {JobKind.INITIAL, JobKind.CODING}:
             try:
                 if job.kind is JobKind.INITIAL:
                     return await self.attempt_service.build_workspace_task(job, flow, github=self.github, reads=self.reads)
-                task = await self.attempt_service.build_coding_task(
-                    job, flow, github=self.github, reads=self.reads, apply_result=self.results.apply,
-                )
+                task = await self._prepare_coding(job, flow)
             except AttemptTaskUnavailable as exc:
                 await self.fail(job, str(exc))
                 return JobState.FAILED
@@ -266,6 +268,37 @@ class JobCoordinator:
             )
         raise ValueError(f"unsupported job kind: {job.kind}")
 
+    async def _prepare_coding(self, job: Job, flow: Flow) -> CodingTask | None:
+        """Resolve dispatch inputs, then freeze this job's messages with the Attempt's delivery."""
+        execution = self.attempt_service.execution_for_worker(flow, job.assigned_worker_id)
+        repository = await self.reads.repository(job, flow, self.github)
+        try:
+            content = await self.reads.task_content(job, flow, repository)
+        except GitHubError as exc:
+            raise PreparationReadFailure(exc) from exc
+        # A new coding job can retry a failed naming call from an earlier dispatch.
+        retry_id = flow.title_job_id if flow.title_job_id is not None and flow.title_job_id < job.id else None
+        branch = await self.attempt_service.resolve_coding_branch(
+            flow, content, retry_naming_id=retry_id, apply_result=self.results.apply,
+            check_new_branch=partial(self.reads.require_available_branch, job, repository),
+        )
+        if branch is None:
+            return None
+        with self.flows.locked(flow.id) as locked:
+            tx, fresh = locked.database, locked.flow
+            if fresh is None or preparation_retired(
+                fresh, job.kind, job.attempt_id, deliveries=self.deliveries.using(tx),
+            ):
+                return None
+            attempt = self.attempts.using(tx).get_current_attempt(fresh)
+            if attempt.flow_id != fresh.id:
+                raise ValueError("coding job has no matching Attempt")
+            return AttemptService(tx).build_coding_task(
+                fresh, attempt, branch=branch, repo_identity=execution.repo_identity,
+                base_branch=(job.payload or {}).get("base_branch") or repository.default_branch,
+                task_content=AgentInputStore(tx).initial_content(fresh, job, content),
+            )
+
     async def _assignment_secret(self, job: Job, task: ExecutionTask) -> AssignmentSecret | None:
         if not isinstance(task, (WorkspaceInitTask, CodingTask, RevisionTask)):
             return None
@@ -283,7 +316,7 @@ class JobCoordinator:
         flow = self.flows.get_flow(job.required_flow_id)
         if flow is None:
             raise ValueError(f"flow {job.flow_id} disappeared")
-        if preparation_retired(flow, job, deliveries=self.deliveries):
+        if preparation_retired(flow, job.kind, job.attempt_id, deliveries=self.deliveries):
             return
         attempt = self.attempts.get_attempt(task.attempt_id)
         if attempt is None:
@@ -301,7 +334,7 @@ class JobCoordinator:
                 if (
                     fresh is None
                     or current is None
-                    or preparation_retired(fresh, job, deliveries=deliveries_tx)
+                    or preparation_retired(fresh, job.kind, job.attempt_id, deliveries=deliveries_tx)
                 ):
                     return
                 reviews_tx.started(current)

@@ -144,7 +144,7 @@ async def prepare_revision(
         if (
             fresh is None
             or current is None
-            or preparation_retired(fresh, job, deliveries=deliveries_tx)
+            or preparation_retired(fresh, job.kind, job.attempt_id, deliveries=deliveries_tx)
             or fresh.current_attempt_id != attempt.id
         ):
             return JobState.DONE
@@ -210,7 +210,7 @@ async def verify_revision_result(
             or flow.current_attempt_id != job.attempt_id):
         return None
     delivery = deliveries.get_attempt_delivery(job.attempt_id)
-    if flow.retires(job, delivery):
+    if flow.retires(job.kind, job.attempt_id, delivery):
         return None
     if job.result_digest is None:
         raise ValueError("result inbox is missing its digest")
