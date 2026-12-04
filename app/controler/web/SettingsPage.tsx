@@ -113,10 +113,12 @@ function failureMessage(error: unknown): string {
 
 /** Kept mounted by App so drafts and uncertain-write guards survive hash navigation. */
 export function SettingsPage({
+  actions,
   active,
   refresh,
   onBack,
 }: {
+  actions: React.ReactNode;
   active: boolean;
   refresh: number;
   onBack: () => void;
@@ -406,6 +408,7 @@ export function SettingsPage({
           <h1 ref={heading} tabIndex={-1}>
             设置
           </h1>
+          {actions}
         </div>
         <form
           className="settings-models"
