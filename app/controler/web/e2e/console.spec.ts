@@ -335,13 +335,20 @@ test("workspace diff shares the PR row and links the repository", async ({
       "file with spaces",
     ]);
     await expect(badge).toHaveText("+0−0~2");
+    await expect(cards.locator(".diff-window")).toHaveCount(1);
+    await expect(cards.first().getByRole("button")).toHaveAttribute(
+      "aria-expanded",
+      "true",
+    );
+    await cards.nth(2).getByRole("button").click();
+    await expect(cards.locator(".diff-window")).toHaveCount(0);
     await expect(cards.nth(2)).toContainText("new mode 100755");
+    await cards.nth(1).getByRole("button").click();
+    await expect(cards.nth(2).locator("pre")).toHaveCount(0);
     await expect(cards.nth(1).locator(".diff-code-insert")).toHaveText("new");
     changedLine = "edited again";
     await badge.click();
-    await expect(cards.nth(1).locator(".diff-code-insert")).toHaveText(
-      changedLine,
-    );
+    await expect(cards.nth(1).locator(".diff-code-insert")).toHaveCount(0);
     await expect(page.getByRole("tab", { name: "分支差异" })).toHaveCount(1);
     await page.screenshot({
       path: `../../../.amp/in/artifacts/workspace-diff-cards-${width}.png`,
@@ -367,6 +374,14 @@ test("workspace diff shares the PR row and links the repository", async ({
     await expect(
       longDiff.getByText("line 1", { exact: true }),
     ).toBeInViewport();
+    const secondFile = cards.nth(1).getByRole("button");
+    await secondFile.click();
+    await expect(longDiff.locator(".diff-line")).toHaveCount(0);
+    await expect(cards.nth(1).locator(".diff-code-insert")).toHaveText(
+      changedLine,
+    );
+    await secondFile.press("Enter");
+    await expect(cards.locator(".diff-window")).toHaveCount(0);
     await page.getByRole("button", { name: "关闭 分支差异" }).click();
   }
   // Each completed execution replaces the snapshot served with ordinary Flow detail.

@@ -1,6 +1,6 @@
-import { type ReactNode, useMemo } from "react";
+import { type ReactNode, useMemo, useState } from "react";
 import { highlightCode } from "@lezer/highlight";
-import { ArrowLeft, ArrowRight } from "lucide-react";
+import { ArrowLeft, ArrowRight, ChevronRight } from "lucide-react";
 import {
   Decoration,
   Diff,
@@ -61,30 +61,8 @@ export default function DiffWindow({
       return [];
     }
   }, [text, path]);
-  if (cards && files.length) {
-    const patches = text.split(/^(?=diff --git )/m);
-    return files.map((file, index) => {
-      const patch = patches[index];
-      const rename = /^rename from (.+)\nrename to (.+)$/m.exec(patch);
-      // Metadata-only patches lack ---/+++ headers. Match both copies of the
-      // path because Git leaves ordinary spaces unquoted in its diff header.
-      const samePath = /^diff --git a\/(.+) b\/\1\n/.exec(patch);
-      const title = rename
-        ? `${rename[1]} → ${rename[2]}`
-        : (samePath?.[1] ??
-          (file.newPath === "/dev/null" ? file.oldPath : file.newPath));
-      return (
-        <article className="workspace-diff-card" key={index}>
-          <h3 className="diff-file-path">{title}</h3>
-          {file.hunks.length ? (
-            <ContinuousFileDiff file={file} />
-          ) : (
-            <pre>{patch}</pre>
-          )}
-        </article>
-      );
-    });
-  }
+  if (cards && files.length)
+    return <WorkspaceDiffCards files={files} text={text} />;
   if (
     !files.length ||
     files.some((file) => !file.hunks.some((hunk) => hunk.changes.length))
@@ -98,6 +76,50 @@ export default function DiffWindow({
       showPath={files.length > 1}
     />
   ));
+}
+
+function WorkspaceDiffCards({
+  files,
+  text,
+}: {
+  files: FileData[];
+  text: string;
+}) {
+  const [open, setOpen] = useState<number | null>(0);
+  const patches = useMemo(() => text.split(/^(?=diff --git )/m), [text]);
+  return files.map((file, index) => {
+    const patch = patches[index];
+    const rename = /^rename from (.+)\nrename to (.+)$/m.exec(patch);
+    // Metadata-only patches lack ---/+++ headers. Match both copies of the
+    // path because Git leaves ordinary spaces unquoted in its diff header.
+    const samePath = /^diff --git a\/(.+) b\/\1\n/.exec(patch);
+    const title = rename
+      ? `${rename[1]} → ${rename[2]}`
+      : (samePath?.[1] ??
+        (file.newPath === "/dev/null" ? file.oldPath : file.newPath));
+    const expanded = index === open;
+    return (
+      <article className="workspace-diff-card" key={index}>
+        <h3>
+          <button
+            type="button"
+            className="diff-file-path"
+            aria-expanded={expanded}
+            onClick={() => setOpen(expanded ? null : index)}
+          >
+            <ChevronRight aria-hidden="true" />
+            {title}
+          </button>
+        </h3>
+        {expanded &&
+          (file.hunks.length ? (
+            <ContinuousFileDiff file={file} />
+          ) : (
+            <pre>{patch}</pre>
+          ))}
+      </article>
+    );
+  });
 }
 
 /** Parse each side of a hunk separately: missing lines between hunks are not source context. */
