@@ -45,6 +45,16 @@ class ExecutionRecord(ProtocolModel):
     execution_nonce: str | None = None
     stopped: ExecutionStopped | None = None
 
+    @model_validator(mode="before")
+    @classmethod
+    def _historical_archive_task(cls, data: object) -> object:
+        # A finished pre-v41 archive keeps the original terminal payload for digest checks.
+        if isinstance(data, dict) and (data.get("acknowledged") or data.get("state") in ("succeeded", "failed")):
+            archive = data.get("archive_task")
+            if isinstance(archive, dict) and "repo_identity" in archive:
+                return {**data, "archive_task": {key: value for key, value in archive.items() if key != "repo_identity"}}
+        return data
+
     @model_validator(mode="after")
     def _evidence(self) -> Self:
         if self.retire_after_ack and (not self.acknowledged or self.archive_task is None):

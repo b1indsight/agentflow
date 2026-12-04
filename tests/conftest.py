@@ -165,31 +165,30 @@ async def server_runtime(store: Store, monkeypatch: pytest.MonkeyPatch):
 async def prepared_initial(store: Store, recording_resources: None, request):
     """Reuse the INITIAL workflow up to its prepared tool receipt, before terminal acceptance."""
     from app.contracts.protocol import (
+        CodingResult,
+        CodingTask,
         FlowToolArguments,
         FlowToolRequest,
-        InitialTask,
-        InitialTaskResult,
         call_header,
     )
     from app.controler.workflow.service import ControlService
     from app.domain.models import VcsKind
     from tests.github import RecordingGitHub
-    from tests.test_coordinator import coordinator, prepare_initial
+    from tests.test_coordinator import claim_coding, coordinator
     from tests.workspace_fixtures import register_worker
 
     content = getattr(request, "param", None)
     flow = ControlService(database=store.database).create_flow(
-        "owner/repo", None if content is not None else 8, 42, task_content=content,
+        "owner/repo", None if content is not None else 8, 42, task_content=content, base_branch="trunk",
     )
     assert flow is not None
     register_worker(store, "worker-a", repo=flow.repo, epoch="epoch")
-    job = store.assignments.assign_job("worker-a", "token", "epoch")
-    assert job is not None
     github = RecordingGitHub()
     github.refs = {}
     subject = coordinator(store, github)
-    task = await prepare_initial(subject, job)
-    assert isinstance(task, InitialTask)
+    job = await claim_coding(store, subject)
+    task = subject.load_coding_task(job)
+    assert isinstance(task, CodingTask)
     github.refs[task.branch] = "abc123"
     assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "token", "epoch")
     subject.mark_started(job, task, "worker-a")
@@ -203,7 +202,7 @@ async def prepared_initial(store: Store, recording_resources: None, request):
     )
     tool = await subject.tools.execute(request, worker_id="worker-a", connection_epoch="epoch")
     assert tool.result is not None
-    result = InitialTaskResult(
+    result = CodingResult(
         session_id="initial-session", last_message="done", exit_code=0,
         vcs_backend=VcsKind.GIT, branch=task.branch, commit_sha="abc123", remote_sha="abc123",
         pushed=True, open_pr_call_id="initial-open", delivery_receipt=tool.result,

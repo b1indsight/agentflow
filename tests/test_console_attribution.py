@@ -17,11 +17,11 @@ from tests.test_review_batches import review_flow as review_flow  # noqa: PLC041
 
 
 def attach_pr(store: Store, flow: Flow, number: int) -> None:
-    delivery = store.deliveries.get_attempt_delivery(flow.required_attempt_id)
+    delivery = store.attempts.get_current_attempt(flow).delivery
     if delivery is None:
-        delivery = store.deliveries.get_or_create_delivery(flow.required_attempt_id, flow.initial_branch)
+        delivery = store.attempts.bind_delivery(flow.required_attempt_id, flow.initial_branch)
     delivery.pr_number, delivery.state, delivery.head_sha = number, DeliveryState.OPEN, "a" * 40
-    store.deliveries.update_delivery(delivery)
+    store.attempts.update_delivery(delivery)
 
 
 def archive(store: Store, flow: Flow) -> Flow:
@@ -37,7 +37,7 @@ def archive(store: Store, flow: Flow) -> Flow:
 def test_foreign_worker_attempt_cannot_publish_or_advance_checkpoint(store):
     flow = store.flows.create_flow("owner/repo", 7, 42)
     foreign = store.flows.create_flow("owner/repo", 8, 42)
-    attempt = store.flows.get_current_attempt(foreign)
+    attempt = store.attempts.get_current_attempt(foreign)
     assert attempt is not None
     with store.connection() as connection:
         connection.execute("UPDATE console_sync SET pending=(source='worker' AND flow_id=%s)", (flow.id,))

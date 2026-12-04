@@ -27,8 +27,8 @@ from app.github import (
 )
 from app.github import threads as thread_api
 from app.github.checks import failed_check_ids
+from app.persistence.attempts import AttemptStore
 from app.persistence.database import Database
-from app.persistence.deliveries import DeliveryStore
 from app.persistence.reconciliation import FeedbackCheck, ReconcileStore
 from app.persistence.reviews import ReviewStore
 
@@ -70,7 +70,7 @@ class FeedbackReconciler:
         database: Database,
     ) -> None:
         self.database = database
-        self.deliveries = DeliveryStore(database)
+        self.attempts = AttemptStore(database)
         self.reconcile_store = ReconcileStore(database)
         self.reviews = ReviewStore(database)
         self.github = github
@@ -108,10 +108,10 @@ class FeedbackReconciler:
     async def _check(self, check: FeedbackCheck) -> None:
         try:
             with self.database.transaction() as tx:
-                deliveries_tx = self.deliveries.using(tx)
+                attempts_tx = self.attempts.using(tx)
                 reviews_tx = self.reviews.using(tx)
                 flow = tx.lock_workflow(check.flow_id)
-                delivery = deliveries_tx.get_delivery(check.flow_id)
+                delivery = attempts_tx.get_delivery(check.flow_id)
                 if (
                     flow is None
                     or not flow.accepts(JobKind.REVISION)
@@ -161,11 +161,11 @@ class FeedbackReconciler:
                 updates, diagnostic = self._discussion_updates(page, check.source)
                 following = page.next_cursor
             with self.database.transaction() as tx:
-                deliveries_tx = self.deliveries.using(tx)
+                attempts_tx = self.attempts.using(tx)
                 reconcile_store_tx = self.reconcile_store.using(tx)
                 reviews_tx = self.reviews.using(tx)
                 fresh = tx.lock_workflow(flow.id)
-                current = deliveries_tx.get_delivery(flow.id)
+                current = attempts_tx.get_delivery(flow.id)
                 if fresh is None or fresh.current_attempt_id != check.attempt_id:
                     return  # Resume also replaced the cursor: never advance or delay the new scan.
                 if (

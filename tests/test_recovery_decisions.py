@@ -21,7 +21,7 @@ NOW = datetime(2026, 9, 29, tzinfo=UTC)
 def expiring(store, *, started=False):
     store._db._clock = lambda: NOW
     flow = store.flows.create_flow("owner/recovery", 1, 1)
-    attempt = store.flows.get_current_attempt(flow)
+    attempt = store.attempts.get_current_attempt(flow)
     assert attempt is not None
     register_worker(store, "w", repo=flow.repo, epoch="epoch")
     job = enqueue_job(store, flow.id, JobKind.INITIAL)

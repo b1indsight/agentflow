@@ -19,7 +19,6 @@ from app.controler.workflow.preparation import (
     PreparationReadFailure,
     PreparationReads,
     preparation_retired,
-    required_delivery,
 )
 from app.domain.flow_policy import FlowEvent
 from app.domain.models import (
@@ -41,8 +40,8 @@ from app.github import GitHubApp, GitHubError, Installation, PullRequest, Reposi
 from app.github import repositories as repo_api
 from app.github import threads as thread_api
 from app.persistence.agent_inputs import AgentInputStore
+from app.persistence.attempts import AttemptStore
 from app.persistence.database import Database
-from app.persistence.deliveries import DeliveryStore
 from app.persistence.flows import FlowStore
 from app.persistence.jobs import JobStore
 from app.persistence.results import ResultStore
@@ -54,7 +53,7 @@ if TYPE_CHECKING:
 
 async def prepare_revision(
     job: Job, flow: Flow, attempt: Attempt, *, github: GitHubApp,
-    reads: PreparationReads, flows: FlowStore, deliveries: DeliveryStore,
+    reads: PreparationReads, flows: FlowStore, attempts: AttemptStore,
     reviews: ReviewStore, settings: ServerSettings, fail: FailJob,
 ) -> RevisionTask | JobState:
     """Read current PR facts outside locks, then freeze only a still-current assignment."""
@@ -66,12 +65,12 @@ async def prepare_revision(
     }:
         raise ValueError("review batch is no longer current")
 
-    delivery = required_delivery(flow, deliveries=deliveries)
+    delivery = attempts.get_delivery(flow.id)
+    if delivery is None:
+        raise ValueError(f"flow {flow.id} has no delivery")
     if delivery.attempt_id != job.attempt_id:
         return JobState.DONE
-    number = delivery.pr_number
-    if number is None:
-        raise ValueError(f"flow {flow.id} has no pull request")
+    number = delivery.required_pr_number
     assert flow.installation_id is not None
     installation = github.installation(flow.installation_id)
     repository = Repository(installation, flow.repo)
@@ -115,7 +114,6 @@ async def prepare_revision(
         attempt_id=attempt.id,
         repo=flow.repo,
         branch=delivery.branch,
-        repo_identity=execution.repo_identity,
         pr_number=number,
         base_branch=remote.base_branch,
         expected_head_sha=remote.head_sha,
@@ -131,17 +129,17 @@ async def prepare_revision(
     )
     with flows.locked(flow.id) as locked:
         tx = locked.database
-        deliveries_tx = deliveries.using(tx)
+        attempts_tx = attempts.using(tx)
         reviews_tx = reviews.using(tx)
         flows_tx = flows.using(tx)
         fresh = locked.flow
         current = tx.lock_job(job.id)
         binding = flows_tx.get_flow_execution(flow.id)
-        latest = deliveries_tx.get_delivery(flow.id)
+        latest = attempts_tx.get_delivery(flow.id)
         if (
             fresh is None
             or current is None
-            or preparation_retired(fresh, job, deliveries=deliveries_tx)
+            or preparation_retired(fresh, job.kind, job.attempt_id, attempts=attempts_tx)
             or fresh.current_attempt_id != attempt.id
         ):
             return JobState.DONE
@@ -173,17 +171,6 @@ async def prepare_revision(
         if threads is not None:
             reviews_tx.freeze_threads(current, threads)
         current_payload = current.payload or {}
-        if "ci_head_sha" in current_payload:
-            # Older queued and frozen jobs included provider output in their instruction.
-            instructions = list(current_payload.get("owner_messages", []))
-            if retry_status is None:
-                instructions.insert(
-                    0, "CI failed on this pull request. Run the repository's CI checks locally, "
-                    "fix the failures, rerun the checks and push the fix.",
-                )
-            task.instruction = "\n\n".join(instructions)
-            if current_payload.get("revision") is not None:
-                return reviews_tx.replace_frozen_instruction(current, task.instruction)
         if (purpose == "revise" and current_payload.get("revision") is None
                 and (messages := AgentInputStore(tx).take(fresh))):
             task.instruction = "\n\n".join(filter(None, [task.instruction, *messages]))
@@ -196,7 +183,7 @@ async def prepare_revision(
 
 async def verify_revision_result(
     job: Job, *, github: GitHubApp, database: Database,
-    flows: FlowStore, deliveries: DeliveryStore, result_store: ResultStore,
+    flows: FlowStore, attempts: AttemptStore, result_store: ResultStore,
 ) -> str | None:
     """Perform network reads outside the result transaction, once per frozen plan."""
     if (job.kind is not JobKind.REVISION or job.result_applied_at is not None
@@ -206,8 +193,8 @@ async def verify_revision_result(
     if (flow is None or flow.state in TERMINAL_STATES or job.attempt_id is None
             or flow.current_attempt_id != job.attempt_id):
         return None
-    delivery = deliveries.get_attempt_delivery(job.attempt_id)
-    if flow.retires(job, delivery):
+    delivery = attempts.get_current_attempt(flow).delivery
+    if flow.retires(job.kind, job.attempt_id, delivery):
         return None
     if job.result_digest is None:
         raise ValueError("result inbox is missing its digest")
@@ -247,7 +234,7 @@ async def verify_revision_result(
 def revision_plan(
     base: ResultPlan, flow: Flow, job: Job, attempt: Attempt, batch: ReviewBatch,
     result: RevisionTaskResult, revision_error: str | None, *,
-    deliveries: DeliveryStore, flows: FlowStore, reviews: ReviewStore,
+    flows: FlowStore, reviews: ReviewStore,
     in_review_label: str, reviewers: Sequence[str],
 ) -> ResultPlan:
     """Freeze accepted revision facts, exact feedback consumption, and ordered effects."""
@@ -277,7 +264,7 @@ def revision_plan(
             f"{result.failure_detail or '执行结果不确定'}。反馈保留，需核对工作区和远端。",
         )
     task = frozen_revision(job)
-    delivery = deliveries.get_attempt_delivery(attempt.id)
+    delivery = attempt.delivery
     execution = flows.get_flow_execution(flow.id)
     mismatch = revision_error or revision_mismatch(task, result)
     if mismatch:
@@ -289,7 +276,7 @@ def revision_plan(
             or attempt.codex_session_id != task.session_id
             or attempt.session_generation != task.session_generation
             or execution is None or execution.released_at is not None
-            or execution.repo_identity != task.repo_identity):
+            or execution.worker_id != job.assigned_worker_id):
         return failed_plan(base, "revision assignment is no longer current")
     assert result.output is not None
     number = task.pr_number

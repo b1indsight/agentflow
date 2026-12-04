@@ -33,7 +33,7 @@ from app.domain.inference_models import InferenceError
 from app.github import GitHubApp
 from app.inference.local import start_local_bub
 from app.persistence.assignments import AssignmentStore
-from app.persistence.console_listener import ConsoleListener
+from app.persistence.controller_listener import ControllerListener
 from app.persistence.database import Database
 from app.persistence.readiness import database_ready
 from app.persistence.results import ResultStore
@@ -88,7 +88,6 @@ class ServerRuntime:
         self._triage_task: asyncio.Task[None] | None = None
         self.service = ControlService(
             plugins,
-            self.gateway.wake_all,
             database=database,
         )
         self.conversations = ConversationService(conversations, database=database)
@@ -99,7 +98,6 @@ class ServerRuntime:
             github,
             database=database,
             plugins=plugins,
-            jobs_available=self.gateway.wake_all,
             request_skill_sync=self.request_skill_sync,
         )
         self.reconciler = Reconciler(
@@ -178,13 +176,15 @@ class ServerRuntime:
 
     def startup(self) -> None:
         self.database.init_db()
-        listener = ConsoleListener(self.database.database_url)
+        listener = ControllerListener(self.database.database_url)
         self.flow_events = FlowEventStream(listener.first_listen)
         self.service.plugins.register(self.flow_events)
         self.result_store.recover_claims()
         self.workers.recover_abandoned_assignments()
         self._tasks = [
-            asyncio.create_task(listener.run(self.flow_events.notify_detail, self.flow_events.notify_resync)),
+            asyncio.create_task(listener.run(
+                self.flow_events.notify_detail, self.flow_events.notify_resync, self.gateway.wake_all,
+            )),
             asyncio.create_task(self.webhooks.run()),
             asyncio.create_task(self.console.run()),
             asyncio.create_task(self.project_sync.run()),
@@ -228,6 +228,7 @@ class ServerRuntime:
                         requeued,
                         failed,
                     )
+                if failed:
                     self.gateway.wake_all()
             except Exception:  # noqa: BLE001 -- keep periodic recovery alive after operational errors
                 logger.exception("assignment recovery sweep failed; retrying next sweep")
@@ -240,15 +241,13 @@ class ServerRuntime:
                     concurrency=self.settings.result_recovery_concurrency,
                     batch_size=self.settings.result_recovery_batch_size,
                 )
-                self.gateway.wake_all()
             except Exception:  # noqa: BLE001 -- a failed inbox query is retried next sweep
                 logger.exception("result recovery sweep failed; retrying next sweep")
             await asyncio.sleep(self.settings.worker_sweep_interval)
 
     def _settle_reviews(self) -> None:
         self.service.dispatch_pending_inputs()
-        if self.reviews.claim_due():
-            self.gateway.wake_all()
+        self.reviews.claim_due()
 
         if self._triage_task is None or self._triage_task.done():
             self._triage_task = asyncio.create_task(self._run_triage())
@@ -261,7 +260,7 @@ class ServerRuntime:
             return
         for batch in batches:
             judge = ReviewJudge(JobInference(
-                self.database, self.gateway.wake_all, flow_id=batch.flow_id, batch_id=batch.id,
+                self.database, flow_id=batch.flow_id, batch_id=batch.id,
             ), timeout=self.settings.judge_timeout_seconds)
             try:
                 await self.coordinator.triage(batch, judge)
@@ -272,7 +271,6 @@ class ServerRuntime:
                                batch.id, error.failure.code)
             except Exception:  # noqa: BLE001 -- isolate unavailable providers/feedback batches
                 logger.exception("review prerequisite interrupted; unfinished batch will be retried")
-        self.gateway.wake_all()
 
     async def _sweep_reviews(self) -> None:
         """Keep settle independent of both lease errors and slow remote receipt checks."""

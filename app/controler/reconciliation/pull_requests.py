@@ -26,12 +26,13 @@ from app.github import (
     retry_delay,
 )
 from app.persistence.assignments import AssignmentStore
+from app.persistence.attempts import AttemptStore
 from app.persistence.database import Database
-from app.persistence.deliveries import DeliveryStore
 from app.persistence.flows import FlowStore
 from app.persistence.jobs import JobStore
 from app.persistence.reconciliation import ReconcileState, ReconcileStore
 from app.persistence.stops import StopStore
+from app.persistence.tool_calls import ToolCallStore
 
 
 class Reconciler:
@@ -48,7 +49,7 @@ class Reconciler:
         database: Database,
     ) -> None:
         self.database = database
-        self.deliveries = DeliveryStore(database)
+        self.attempts = AttemptStore(database)
         self.flows = FlowStore(database)
         self.jobs = JobStore(database)
         self.reconcile_store = ReconcileStore(database)
@@ -78,7 +79,7 @@ class Reconciler:
                 try:
                     with self.flows.locked(flow_id) as context:
                         tx, flow = context.database, context.flow
-                        delivery = self.deliveries.using(tx).get_delivery(flow_id)
+                        delivery = self.attempts.using(tx).get_delivery(flow_id)
                         if (flow is None or flow.history_only or flow.state is FlowState.ARCHIVED
                                 or delivery is None or delivery.state is not DeliveryState.MERGED):
                             continue
@@ -88,7 +89,7 @@ class Reconciler:
                             "merge_commit_sha": delivery.merge_commit_sha,
                         })
                         archived = record_merge(
-                            flow, delivery, merge, deliveries=self.deliveries.using(tx),
+                            flow, delivery, merge, attempts=self.attempts.using(tx),
                             flows=self.flows.using(tx), jobs=self.jobs.using(tx),
                             stops=self.stops.using(tx), assignments=self.assignments.using(tx),
                             origin="merged_backlog",
@@ -117,10 +118,10 @@ class Reconciler:
         try:
             with self.flows.locked(check.flow_id) as context:
                 tx = context.database
-                deliveries_tx = self.deliveries.using(tx)
+                attempts_tx = self.attempts.using(tx)
                 jobs_tx = self.jobs.using(tx)
                 flow = context.flow
-                delivery = deliveries_tx.get_delivery(check.flow_id)
+                delivery = attempts_tx.get_delivery(check.flow_id)
                 if (
                     flow is None
                     or flow.history_only
@@ -155,13 +156,13 @@ class Reconciler:
                         delivery,
                         remote,
                         coding,
-                        deliveries=self.deliveries,
-                        flows=self.flows,
+                        attempts=self.attempts,
+                        tool_calls=ToolCallStore(self.database),
                     )
             merged = False
             with self.flows.locked(flow.id) as context:
                 tx = context.database
-                deliveries_tx = self.deliveries.using(tx)
+                attempts_tx = self.attempts.using(tx)
                 flows_tx = self.flows.using(tx)
                 jobs_tx = self.jobs.using(tx)
                 reconcile_store_tx = self.reconcile_store.using(tx)
@@ -172,7 +173,8 @@ class Reconciler:
                 historical = fresh.current_attempt_id != check.attempt_id
                 if historical and not remote.merged:
                     return
-                current = deliveries_tx.get_attempt_delivery(check.attempt_id)
+                attempt = attempts_tx.get_attempt(check.attempt_id)
+                current = attempt.delivery if attempt else None
                 if (current is None
                     or fresh.installation_id != flow.installation_id
                     or current.pr_number != delivery.pr_number
@@ -192,7 +194,7 @@ class Reconciler:
                         fresh,
                         current,
                         merge,
-                        deliveries=deliveries_tx,
+                        attempts=attempts_tx,
                         flows=flows_tx,
                         jobs=jobs_tx,
                         stops=stops_tx,
@@ -206,7 +208,7 @@ class Reconciler:
                         fresh = close_delivery(
                             fresh,
                             current,
-                            deliveries=deliveries_tx,
+                            attempts=attempts_tx,
                             flows=flows_tx,
                             stops=stops_tx,
                             assignments=self.assignments.using(tx),
@@ -221,8 +223,7 @@ class Reconciler:
                                 fresh,
                                 current,
                                 proof,
-                                deliveries=deliveries_tx,
-                                flows=flows_tx,
+                                attempts=attempts_tx,
                             )
                         elif diagnostic is None:
                             diagnostic = "old executor or result changed during reopen verification"
@@ -231,7 +232,7 @@ class Reconciler:
                             diagnostic = "in-flight coding delivery awaits its original result verification"
                         else:
                             pause_delivery(
-                                current, deliveries=deliveries_tx, assignments=self.assignments.using(tx))
+                                current, attempts=attempts_tx, assignments=self.assignments.using(tx))
                             flows_tx.transition(fresh, FlowEvent.DELIVERY_BASELINE_REJECTED)
                             diagnostic = "PR source branch changed; verified delivery is unchanged"
                 delay = max(1800.0, self.interval) if fresh.state in TERMINAL_STATES else self.interval

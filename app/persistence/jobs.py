@@ -57,7 +57,7 @@ class JobStore(Repository):
             return (
                 connection.cursor(row_factory=class_row(Job))
                 .execute(
-                    "SELECT * FROM jobs WHERE flow_id=%s AND kind IN ('initial','revision')"
+                    "SELECT * FROM jobs WHERE flow_id=%s AND kind IN ('coding','revision')"
                     " AND attempt_id=(SELECT current_attempt_id FROM flows WHERE id=jobs.flow_id)"
                     " AND (state='running' OR started_at IS NOT NULL OR result_received_at IS NOT NULL)"
                     " AND NOT (started_at IS NULL AND COALESCE("
@@ -219,6 +219,20 @@ class JobStore(Repository):
                 "SELECT * FROM jobs WHERE flow_id=%s ORDER BY id", (flow_id,)
             ).fetchall()
 
+    def coding_issue_content(self, attempt_id: int) -> str | None:
+        """Reuse the first coding job's unmodified Issue input when the owner continues."""
+        with self._db.connection() as connection:
+            row = connection.execute(
+                "SELECT payload->>'issue_content' AS content FROM jobs WHERE attempt_id=%s AND source_key='coding'"
+                " ORDER BY id DESC LIMIT 1", (attempt_id,),
+            ).fetchone()
+        return row["content"] if row else None
+
+    def latest_initial(self, attempt_id: int) -> Job | None:
+        with self._db.connection() as conn, conn.cursor(row_factory=class_row(Job)) as cursor:
+            return cursor.execute("SELECT * FROM jobs WHERE attempt_id=%s AND kind='initial' ORDER BY id DESC LIMIT 1",
+                                  (attempt_id,)).fetchone()
+
     def freeze_archive(self, job: Job, task: ArchiveTask) -> None:
         """Persist the command under the caller's workflow/job locks before dispatch."""
         with self._db.connection() as connection:
@@ -281,7 +295,9 @@ class JobStore(Repository):
         with self._db.transaction() as tx, tx.connection() as connection:
             tx.lock_workflow(candidate.required_flow_id)
             completed = connection.execute(
-                "UPDATE jobs SET state=%s, result_applied_at=%s, updated_at=%s"
+                "UPDATE jobs SET state=%s, result_applied_at=%s, updated_at=%s,"
+                " last_error=CASE WHEN last_error=verify_last_error AND %s='done' THEN NULL ELSE last_error END,"
+                " verify_failures=0,verify_next_at=NULL,verify_last_error=NULL"
                 " WHERE id=%s AND state=%s AND result_received_at IS NOT NULL"
                 " AND kind<>'inference' AND result_applied_at IS NULL"
                 " AND (assigned_worker_id IS NULL OR EXISTS (SELECT 1 FROM workers w"
@@ -291,7 +307,7 @@ class JobStore(Repository):
                 " WHERE s.job_id=jobs.id AND s.assignment_token=jobs.assignment_token"
                 " AND s.state IN ('stopped','confirmed'))))))"
                 " RETURNING assigned_worker_id",
-                (state, now, now, job_id, JobState.RUNNING),
+                (state, now, now, state, job_id, JobState.RUNNING),
             ).fetchone()
             if completed is not None:
                 # Unstarted control outcomes are preparation failures or explicit

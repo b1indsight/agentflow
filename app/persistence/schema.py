@@ -176,7 +176,6 @@ CREATE TABLE IF NOT EXISTS flow_executions (
   worker_id TEXT NOT NULL,
   workspace TEXT NOT NULL,
   generation BIGINT NOT NULL CHECK (generation>0),
-  repo_identity TEXT NOT NULL,
   bound_at TIMESTAMPTZ NOT NULL,
   recovery_deadline TIMESTAMPTZ,
   released_at TIMESTAMPTZ
@@ -349,8 +348,16 @@ CREATE TABLE IF NOT EXISTS project_projections (
 CREATE INDEX IF NOT EXISTS ix_projects_due ON project_projections(next_at,id) WHERE NOT blocked;
 """
 
+BASE_BRANCH_UPGRADE = (
+    "UPDATE flows SET base_branch='main' WHERE base_branch IS NULL",
+    "ALTER TABLE flows ALTER COLUMN base_branch SET DEFAULT 'main', ALTER COLUMN base_branch SET NOT NULL",
+)
+
+
 # These declarations also apply to existing v3 databases when the column is absent.
 COLUMN_ADDITIONS = {
+    ("flows", "base_branch"): "ALTER TABLE flows ADD COLUMN IF NOT EXISTS base_branch TEXT NOT NULL DEFAULT 'main'",
+    ("flow_executions", "repo_identity"): "ALTER TABLE flow_executions ADD COLUMN IF NOT EXISTS repo_identity TEXT",
     ("attempts", "coding_agent"): "ALTER TABLE attempts ADD COLUMN IF NOT EXISTS coding_agent TEXT"
         " CHECK (coding_agent IN ('codex','amp','agy'))",
     ("workers", "allowed_coding_agents"): "ALTER TABLE workers ADD COLUMN IF NOT EXISTS allowed_coding_agents TEXT[]"
@@ -369,10 +376,26 @@ COLUMN_ADDITIONS = {
     ("runtime_settings", "skill_repository"): "ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS skill_repository TEXT",
 }
 
+DISPATCH_NOTIFY = """
+CREATE OR REPLACE FUNCTION notify_dispatch() RETURNS TRIGGER AS $$
+BEGIN
+ PERFORM pg_notify('dispatch_' || md5(TG_TABLE_SCHEMA), '');
+ RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+CREATE OR REPLACE TRIGGER dispatch_enqueue AFTER INSERT ON jobs
+ FOR EACH ROW WHEN (NEW.state='queued') EXECUTE FUNCTION notify_dispatch();
+CREATE OR REPLACE TRIGGER dispatch_requeue AFTER UPDATE OF state ON jobs
+ FOR EACH ROW WHEN (OLD.state IS DISTINCT FROM NEW.state AND NEW.state='queued') EXECUTE FUNCTION notify_dispatch();
+CREATE OR REPLACE TRIGGER dispatch_stop AFTER INSERT ON execution_stops
+ FOR EACH ROW WHEN (NEW.state='pending') EXECUTE FUNCTION notify_dispatch();
+"""
+
 SCHEMAS = (
     SCHEMA,
     *COLUMN_ADDITIONS.values(),
     STOP_SCHEMA,
+    DISPATCH_NOTIFY,
     RESULT_SCHEMA,
     REVIEW_SCHEMA,
     RECONCILE_SCHEMA,

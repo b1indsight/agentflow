@@ -1,0 +1,39 @@
+"""Create a Flow and start its first unit of work in one transaction."""
+
+
+from loguru import logger
+
+from app.contracts.input_images import attach_refs
+from app.controler.workflow.attempts import AttemptService
+from app.domain.models import CodingBackend, Flow
+from app.persistence.agent_inputs import AgentInputStore
+from app.persistence.database import Database
+from app.persistence.flows import FlowStore
+
+
+class FlowService:
+    def __init__(self, database: Database) -> None:
+        self.database = database
+
+    def create_flow(
+        self, repo: str, issue_number: int | None, installation_id: int | None,
+        *, base_branch: str | None = None, issue_title: str | None = None,
+        task_content: str | None = None, images: list[str] | None = None,
+        coding_agent: CodingBackend | None = None,
+    ) -> Flow | None:
+        """Reserve the Issue, persist the input, and start its first Attempt atomically."""
+        with self.database.transaction() as tx:
+            flows = FlowStore(tx)
+            tx.serialize_issue(repo, issue_number)
+            if flows.get_active_flow(repo, issue_number):
+                logger.info("flow already active for {}#{}", repo, issue_number)
+                return None
+            if images:
+                assert task_content is not None
+                task_content = attach_refs(task_content, images)
+            flow = flows.insert_flow(repo, issue_number, installation_id, task_content=task_content, base_branch=base_branch)
+            if images:
+                AgentInputStore(tx).save_images(flow.id, images)
+            flow = AttemptService(tx).create_attempt(flow, coding_agent=coding_agent, issue_title=issue_title)
+        logger.info("flow {} created (queued) for {}", flow.id, repo)
+        return flow

@@ -132,6 +132,25 @@ CREATE OR REPLACE TRIGGER console_notify_detail AFTER UPDATE OF state_version ON
  FOR EACH ROW WHEN (NEW.state_version > OLD.state_version) EXECUTE FUNCTION console_notify_detail();
 """
 
+CONSOLE_WORKER_CHANGED = """
+CREATE OR REPLACE FUNCTION console_worker_changed() RETURNS TRIGGER AS $$
+BEGIN
+ IF TG_OP='INSERT' OR NEW.connection_epoch IS DISTINCT FROM OLD.connection_epoch THEN
+ PERFORM console_enqueue(flow_id) FROM (
+   SELECT flow_id FROM flow_executions WHERE worker_id=NEW.worker_id
+   UNION
+   -- Include outstanding historical gaps and in-flight scans racing this reconnect.
+   SELECT j.flow_id FROM jobs j JOIN console_sync s ON s.flow_id=j.flow_id
+   WHERE j.assigned_worker_id=NEW.worker_id AND j.kind IN ('initial','coding','revision')
+   AND ((s.pending AND s.source='worker') OR
+        (s.reason='worker_unavailable' AND s.source LIKE 'worker:'||j.attempt_id||':%'))
+ ) affected ORDER BY flow_id;
+ END IF;
+ RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+"""
+
 CONSOLE_SCHEMA = CONSOLE_FACTS_VIEW + """
 CREATE TABLE IF NOT EXISTS console_flows (
  flow_id BIGINT PRIMARY KEY REFERENCES flows(id),
@@ -215,23 +234,7 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
-""" + CONSOLE_REFRESH + CONSOLE_NOTIFY + """
-CREATE OR REPLACE FUNCTION console_worker_changed() RETURNS TRIGGER AS $$
-BEGIN
- IF TG_OP='INSERT' OR NEW.connection_epoch IS DISTINCT FROM OLD.connection_epoch THEN
- PERFORM console_enqueue(flow_id) FROM (
-   SELECT flow_id FROM flow_executions WHERE worker_id=NEW.worker_id
-   UNION
-   -- Include outstanding historical gaps and in-flight scans racing this reconnect.
-   SELECT j.flow_id FROM jobs j JOIN console_sync s ON s.flow_id=j.flow_id
-   WHERE j.assigned_worker_id=NEW.worker_id AND j.kind IN ('initial','revision')
-   AND ((s.pending AND s.source='worker') OR
-        (s.reason='worker_unavailable' AND s.source LIKE 'worker:'||j.attempt_id||':%'))
- ) affected ORDER BY flow_id;
- END IF;
- RETURN NEW;
-END;
-$$ LANGUAGE plpgsql;
+""" + CONSOLE_REFRESH + CONSOLE_NOTIFY + CONSOLE_WORKER_CHANGED + """
 CREATE OR REPLACE TRIGGER console_worker_changed AFTER INSERT OR UPDATE ON workers
  FOR EACH ROW EXECUTE FUNCTION console_worker_changed();
 """

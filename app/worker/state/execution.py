@@ -14,12 +14,12 @@ from app.contracts.protocol import (
     ExecutionResult,
     ExecutionStopped,
     Failed,
-    InitialTask,
     RecoveryDescriptor,
     RevisionExecutionRecord,
     StopFence,
     Succeeded,
     TerminalPayload,
+    WorkspaceInitTask,
     terminal_digest,
 )
 from app.domain.models import JobState
@@ -160,7 +160,7 @@ class ExecutionState:
             raise ExecutionStateError("assignment does not match this Flow journal")
         previous = self.load()
         archive = assignment.task if isinstance(assignment.task, ArchiveTask) else None
-        agent = None if isinstance(assignment.task, ArchiveTask) else assignment.task.coding_agent
+        agent = None if isinstance(assignment.task, (ArchiveTask, WorkspaceInitTask)) else assignment.task.coding_agent
         if previous is not None and not previous.acknowledged:
             if (previous.job_id, previous.assignment_token, previous.selected_workspace,
                 previous.selected_generation, previous.archive_task, previous.coding_agent) == (
@@ -187,7 +187,7 @@ class ExecutionState:
         ):
             raise ExecutionStateError("cannot replace unacknowledged archive cleanup evidence")
         binding = (previous.workspace if previous is not None
-                   and not isinstance(assignment.task, InitialTask) else None)
+                   and not isinstance(assignment.task, WorkspaceInitTask) else None)
         if binding is not None and (binding.slot_id, binding.generation) != (
             assignment.workspace, assignment.generation
         ):

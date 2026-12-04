@@ -337,14 +337,14 @@ async def test_service_resolves_existing_database_metadata_and_released_binding(
         database=store.database,
     )
     assert (await service.read(flow.id, None, 100)).unavailable_reason == "no_worker"
-    attempt = store.flows.get_current_attempt(flow)
+    attempt = store.attempts.get_current_attempt(flow)
     assert attempt is not None
     register_worker(store, "worker-1", repo=flow.repo, epoch="epoch")
     enqueue_job(store, flow.id, JobKind.INITIAL)
     assert store.assignments.assign_job("worker-1", "assignment", "epoch") is not None
     assert (await service.read(flow.id, None, 100)).unavailable_reason == "no_session"
     attempt.codex_session_id = SESSION
-    store.flows.update_attempt(attempt)
+    store.attempts.update_attempt(attempt)
     ControlService(database=store.database).cancel(flow)
     assert store.flows.get_flow_execution(flow.id).released_at is not None
     query = AsyncMock(return_value=HistoryPage(session_id=SESSION))

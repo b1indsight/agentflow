@@ -8,13 +8,13 @@ from app.contracts.protocol import (
     AcceptResultRequest,
     AcceptResultResponse,
     Assignment,
+    CodingResult,
+    CodingTask,
     ExecuteResult,
     ExecutionIdentity,
     FlowToolArguments,
     FlowToolRequest,
     FlowToolResponse,
-    InitialTask,
-    InitialTaskResult,
     Inventory,
     Register,
     Registered,
@@ -36,13 +36,13 @@ from app.github import Batch
 from app.persistence.records import required
 from app.persistence.store import Store
 from tests.github import RecordingGitHub
-from tests.test_worker_handler import queued_initial as queued_initial  # noqa: PLC0414
+from tests.test_worker_handler import queued_coding as queued_coding  # noqa: PLC0414
 from tests.wire import worker_message
 from tests.worker_fixtures import inventory
 
 
 def test_real_asgi_websocket_completes_a_postgresql_job(
-    store: Store, queued_initial, recording_resources, monkeypatch, server_runtime,
+    store: Store, queued_coding, recording_resources, monkeypatch, server_runtime,
 ) -> None:
     disconnected = Event()
     serve = ServerRuntime.serve_worker_session
@@ -52,7 +52,7 @@ def test_real_asgi_websocket_completes_a_postgresql_job(
         disconnected.set()
 
     monkeypatch.setattr(ServerRuntime, "serve_worker_session", handle_until_disconnected)
-    flow, job = queued_initial
+    flow, job = queued_coding
     github = RecordingGitHub()
     monkeypatch.setattr(RecordingGitHub, "fetch_installations", AsyncMock(return_value=Batch()))
     runtime = server_runtime(github=github)
@@ -102,7 +102,7 @@ def test_real_asgi_websocket_completes_a_postgresql_job(
                 assignment, epoch = item, message.connection_epoch
         assert epoch is not None
         work = assignment.arguments
-        assert isinstance(work.task, InitialTask)
+        assert isinstance(work.task, CodingTask)
         assert assignment.message_id == execution_call_id(work.job_id, work.assignment_token)
         started = Started(
             **call_header(),
@@ -131,13 +131,14 @@ def test_real_asgi_websocket_completes_a_postgresql_job(
         terminal = Succeeded(
             job_id=work.job_id,
             assignment_token=work.assignment_token,
-            result=InitialTaskResult(
+            result=CodingResult(
                 session_id="session-1", last_message="done", exit_code=0,
                 vcs_backend=VcsKind.GIT, branch=work.task.branch,
                 commit_sha="abc123", remote_sha="abc123", pushed=True,
                 open_pr_call_id=tool.arguments.call_id, delivery_receipt=receipt.result,
             ),
         )
+        assert isinstance(terminal.result, CodingResult)
         outcome = ExecuteResult(
             **result_header(assignment.message_id, terminal_id(terminal)),
             method="worker.execute",
@@ -177,5 +178,5 @@ def test_real_asgi_websocket_completes_a_postgresql_job(
     assert completed is not None
     assert completed.state is JobState.DONE
     assert required(store.flows.get_flow(flow.id)).state is FlowState.REVIEW
-    assert required(store.deliveries.get_delivery(flow.id)).state is DeliveryState.OPEN
+    assert required(store.attempts.get_delivery(flow.id)).state is DeliveryState.OPEN
     assert github.opened == ["flow/implement-task"]

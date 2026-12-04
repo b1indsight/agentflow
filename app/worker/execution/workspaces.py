@@ -16,6 +16,7 @@ from typing import Literal
 from uuid import uuid4
 
 from app.contracts.protocol import ProvisionError
+from app.domain.branches import validate_base_branch
 from app.domain.models import GitHubCapability, WorkspaceBinding, WorkspaceDiff, WorkspaceInventory
 from app.worker.execution.git_identity import configure_git_identity
 from app.worker.execution.skill import SkillLinks, SkillSnapshots, clear_skill_links
@@ -322,8 +323,12 @@ class RepositoryWorkspaces:
     ) -> WorkspaceBinding:
         """Refresh the baseline, then claim and prepare exactly the advertised allocation."""
         owner, name = validate_repository(repository)
-        if flow_id <= 0 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_./-]*", base_branch):
-            raise VcsVerificationError("bootstrap", "invalid Flow or base branch")
+        if flow_id <= 0:
+            raise VcsVerificationError("bootstrap", "invalid Flow")
+        try:
+            validate_base_branch(base_branch)
+        except ValueError as error:
+            raise VcsVerificationError("bootstrap", str(error)) from error
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", remote):
             raise VcsVerificationError("bootstrap", "invalid task remote")
         # Serialize seed refreshes and preparation, without blocking other repositories.

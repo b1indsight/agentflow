@@ -13,6 +13,7 @@ from app.contracts.protocol import (
     AcceptResultResponse,
     Assignment,
     AssignmentArguments,
+    CodingResult,
     ConversationResult,
     ExecuteResult,
     ExecutionIdentity,
@@ -60,12 +61,23 @@ pytestmark = pytest.mark.usefixtures("recording_resources")
 
 
 @pytest.fixture
-def queued_initial(store):
-    flow = required(ControlService(database=store.database).create_flow("owner/repo", 8, 42))
-    # These wire tests start after naming; the full inference wire is covered in remote_e2e.
-    delivery = store.deliveries.get_or_create_delivery(flow.required_attempt_id, "flow/implement-task")
+def queued_coding(store):
+    from app.domain.models import JobKind
+    from tests.flow_fixtures import enqueue_job
+
+    # These scripted peers exercise a coding dispatch after workspace initialization.
+    flow = store.flows.create_flow("owner/repo", 8, 42)
+    with store.connection() as conn:
+        conn.execute("INSERT INTO flow_executions(flow_id,worker_id,workspace,generation,bound_at)"
+                     " VALUES(%s,'worker-1',%s,1,now())", (flow.id, "a" * 32))
+    from app.contracts.protocol import CodingTask
+    task = CodingTask(flow_id=flow.id, attempt_id=flow.required_attempt_id, repo=flow.repo,
+                      issue_number=8, task_content="Real issue", branch="flow/implement-task",
+                      base_branch="trunk")
+    enqueue_job(store, flow.id, JobKind.CODING, {"coding": task.model_dump(mode="json")})
+    delivery = store.attempts.bind_delivery(flow.required_attempt_id, "flow/implement-task")
     delivery.base_branch = "trunk"
-    store.deliveries.update_delivery(delivery)
+    store.attempts.update_delivery(delivery)
     job, = store.jobs.list_jobs(flow.id)
     return flow, job
 
@@ -99,10 +111,12 @@ def recovery_registration(store, job, recovery):
 
 def terminal_items(terminal: TerminalPayload) -> tuple[ExecuteResult, AcceptResultRequest]:
     identity = terminal_id(terminal)
+    payload = terminal.result if isinstance(terminal, Succeeded) else None
+    assert not isinstance(payload, InitialTaskResult)
     result = ExecuteResult(
         **result_header(execution_call_id(terminal.job_id, terminal.assignment_token), identity),
         method="worker.execute", job_id=terminal.job_id, assignment_token=terminal.assignment_token,
-        result=terminal.result if isinstance(terminal, Succeeded) else None,
+        result=payload,
         error=terminal.error if isinstance(terminal, Failed) else None,
     )
     accept = AcceptResultRequest(
@@ -167,7 +181,7 @@ class ScriptedSocket:
         if self._step == 3:
             return worker_message(*terminal_items(Succeeded(
                 job_id=assignment.job_id, assignment_token=assignment.assignment_token,
-                result=InitialTaskResult(session_id="session-1", last_message="failed", exit_code=1),
+                result=CodingResult(session_id="session-1", last_message="failed", exit_code=1),
             )), epoch=epoch).model_dump_json()
         raise WebSocketDisconnect()
 
@@ -181,9 +195,9 @@ class WaitingSocket(ScriptedSocket):
         raise AssertionError("unreachable")
 
 
-async def test_claim_and_start_advance_the_overview_version(store, queued_initial, server_runtime):
+async def test_claim_and_start_advance_the_overview_version(store, queued_coding, server_runtime):
     # A claim already says "running", but the explanation changes again on Started.
-    flow, job = queued_initial
+    flow, job = queued_coding
     runtime = server_runtime()
     callbacks = server_callbacks(runtime, "worker-1", "epoch")
     callbacks.session.send = AsyncMock(return_value=True)
@@ -195,7 +209,7 @@ async def test_claim_and_start_advance_the_overview_version(store, queued_initia
     await callbacks.poll()
     claimed = console.detail(flow.id)
     assert claimed.state_version > queued.state_version
-    assert claimed.action == "initial:running" and "等待 Worker 确认开始" in claimed.reason
+    assert claimed.action == "coding:running" and "等待 Worker 确认开始" in claimed.reason
     _, token, preparing = callbacks.preparing[job.id]
     await preparing
     await callbacks.poll()
@@ -207,7 +221,7 @@ async def test_claim_and_start_advance_the_overview_version(store, queued_initia
     assert "正在执行" in executing.reason and executing.next_condition == "等待 Worker 返回执行结果"
 
 
-async def test_gateway_authorizes_dispatch_after_preparation(store, queued_initial, monkeypatch, server_runtime):
+async def test_gateway_authorizes_dispatch_after_preparation(store, queued_coding, monkeypatch, server_runtime):
     handler, socket = server_runtime(), ScriptedSocket()
     prepare = handler.coordinator.prepare_for_assignment
 
@@ -223,12 +237,12 @@ async def test_gateway_authorizes_dispatch_after_preparation(store, queued_initi
     await serve_worker(socket, serve=handler.serve_worker_session,
                        worker_tokens={"worker-1": "worker-secret"})
     assert not any(isinstance(item, Assignment) for item in sent_items(socket.sent))
-    persisted = required(store.jobs.get_job(queued_initial[1].id))
+    persisted = required(store.jobs.get_job(queued_coding[1].id))
     assert persisted.started_at is None and persisted.dispatch_authorized_at is None
     assert persisted.assignment_token == "reassigned-token"
 
 
-async def test_gateway_never_acknowledges_an_uncommitted_result(store, queued_initial, monkeypatch, server_runtime):
+async def test_gateway_never_acknowledges_an_uncommitted_result(store, queued_coding, monkeypatch, server_runtime):
     handler, socket = server_runtime(), ScriptedSocket()
 
     async def unfinished(*args):
@@ -237,7 +251,7 @@ async def test_gateway_never_acknowledges_an_uncommitted_result(store, queued_in
     monkeypatch.setattr(handler.results, "_apply", unfinished)
     await serve_worker(socket, serve=handler.serve_worker_session,
                        worker_tokens={"worker-1": "worker-secret"})
-    persisted = required(store.jobs.get_job(queued_initial[1].id))
+    persisted = required(store.jobs.get_job(queued_coding[1].id))
     assert persisted.result_payload is not None and persisted.result_received_at is not None
     assert persisted.result_applied_at is None
     assert not any(isinstance(item, AcceptResultResponse) for item in sent_items(socket.sent))
@@ -367,7 +381,7 @@ async def test_overlapping_replacements_do_not_republish_old_route(store, server
 
 
 @pytest.mark.parametrize("disconnect_after_start", [False, True])
-async def test_gateway_disconnect_policy(store, queued_initial, disconnect_after_start, server_runtime):
+async def test_gateway_disconnect_policy(store, queued_coding, disconnect_after_start, server_runtime):
     class DisconnectingSocket(ScriptedSocket):
         async def receive_text(self):
             if self._step == (2 if disconnect_after_start else 1):
@@ -376,7 +390,7 @@ async def test_gateway_disconnect_policy(store, queued_initial, disconnect_after
 
     await serve_worker(DisconnectingSocket(), serve=server_runtime().serve_worker_session,
                        worker_tokens={"worker-1": "worker-secret"})
-    job = required(store.jobs.get_job(queued_initial[1].id))
+    job = required(store.jobs.get_job(queued_coding[1].id))
     assert job.state is JobState.RUNNING and job.result_received_at is None
     assert (job.started_at is not None) == disconnect_after_start
     binding = required(store.flows.get_flow_execution(job.flow_id))
@@ -551,7 +565,7 @@ async def test_only_successful_execution_message_refreshes_its_deadline(server_r
 
 
 @pytest.mark.parametrize("batch", ["started", "heartbeat", "wrong_epoch", "ack", "reversed"])
-async def test_control_and_payload_keep_order_and_trailing_acceptance(store, queued_initial, batch, server_runtime):
+async def test_control_and_payload_keep_order_and_trailing_acceptance(store, queued_coding, batch, server_runtime):
     # Started/T/A and heartbeat/history/T/A must not lose trailing lifecycle entries.
     class BatchedSocket(ScriptedSocket):
         async def receive_text(self):
@@ -591,7 +605,7 @@ async def test_control_and_payload_keep_order_and_trailing_acceptance(store, que
     await serve_worker(socket, serve=server_runtime().serve_worker_session,
                        worker_tokens={"worker-1": "worker-secret"})
     responses = [item for item in sent_items(socket.sent) if isinstance(item, AcceptResultResponse)]
-    job = required(store.jobs.get_job(queued_initial[1].id))
+    job = required(store.jobs.get_job(queued_coding[1].id))
     if batch in {"reversed", "wrong_epoch"}:
         assert (job.started_at is not None) == (batch == "wrong_epoch")
         assert job.result_payload is None and responses == [] and socket.closed == 1008
@@ -603,7 +617,7 @@ async def test_control_and_payload_keep_order_and_trailing_acceptance(store, que
 
 @pytest.mark.parametrize("acceptance", ["later", "heartbeat", "absent", "write_failed"])
 async def test_terminal_waits_for_actual_acceptance_write_before_retiring_assignment(
-    store, queued_initial, acceptance, monkeypatch, server_runtime,
+    store, queued_coding, acceptance, monkeypatch, server_runtime,
 ):
     applied = asyncio.Event()
     callbacks = []
@@ -660,13 +674,13 @@ async def test_terminal_waits_for_actual_acceptance_write_before_retiring_assign
     monkeypatch.setattr(handler.results, "_apply", commit)
     await serve_worker(socket, serve=handler.serve_worker_session,
                        worker_tokens={"worker-1": "worker-secret"})
-    job = required(store.jobs.get_job(queued_initial[1].id))
+    job = required(store.jobs.get_job(queued_coding[1].id))
     assert job.result_applied_at is not None
     assert (job.id not in callbacks[0].current) == (acceptance in {"later", "heartbeat"})
 
 
 @pytest.mark.parametrize("defect", ["execution_id", "terminal_id", "accept_id", "result_id", "missing"])
-async def test_result_identities_and_durable_inbox_are_required(store, queued_initial, defect, server_runtime):
+async def test_result_identities_and_durable_inbox_are_required(store, queued_coding, defect, server_runtime):
     class InvalidResultSocket(ScriptedSocket):
         async def receive_text(self):
             if self._step < 2:
@@ -694,7 +708,7 @@ async def test_result_identities_and_durable_inbox_are_required(store, queued_in
                        worker_tokens={"worker-1": "worker-secret"})
     assert socket.closed == 1008
     assert not any(isinstance(item, AcceptResultResponse) for item in sent_items(socket.sent))
-    job = required(store.jobs.get_job(queued_initial[1].id))
+    job = required(store.jobs.get_job(queued_coding[1].id))
     assert (job.result_payload is not None) == (defect in {"accept_id", "result_id"})
 
 
@@ -788,7 +802,7 @@ async def test_duplicate_prior_job_result_does_not_retire_current_assignment(sto
     assert socket.closed == 1000
 
 
-async def test_split_result_acceptance_orders_same_flow_successor_after_ack(store, queued_initial, server_runtime):
+async def test_split_result_acceptance_orders_same_flow_successor_after_ack(store, queued_coding, server_runtime):
     # Completion releases the DB claim before A. A prepared successor must wait for
     # the ACK that makes this Flow's worker journal replaceable on the ordered writer.
     callbacks = server_callbacks(server_runtime(), "worker-1", "epoch")
@@ -807,7 +821,7 @@ async def test_split_result_acceptance_orders_same_flow_successor_after_ack(stor
     terminal, accept = terminal_items(Failed(job_id=job.id, assignment_token="token", error="failed"))
     await callbacks.on_result(terminal, worker_message(terminal, epoch="epoch"))
     assert required(store.jobs.get_job(job.id)).result_applied_at is not None
-    assert ControlService(database=store.database).retry(queued_initial[0])
+    assert ControlService(database=store.database).retry(queued_coding[0])
     report_settled(store, job.id, epoch="epoch")
     following = required(store.assignments.assign_job("worker-1", "next", "epoch"))
     preparation = asyncio.create_task(callbacks.coordinator.prepare_for_assignment(

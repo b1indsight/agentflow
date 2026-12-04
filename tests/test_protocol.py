@@ -73,7 +73,7 @@ INVENTORY: list[JsonValue] = [{
 }]
 FENCE: dict[str, JsonValue] = {**IDENTITY, "flow_id": 3, "request_id": "stop-1"}
 TASK: dict[str, JsonValue] = {
-    "kind": "initial",
+    "kind": "coding",
     "flow_id": 3,
     "attempt_id": 7,
     "repo": "owner/repo",
@@ -83,7 +83,7 @@ TASK: dict[str, JsonValue] = {
 }
 REVISION: dict[str, JsonValue] = {
     "kind": "revision", "flow_id": 3, "attempt_id": 7, "batch_id": 1,
-    "repo": "owner/repo", "repo_identity": "w:owner/repo", "branch": "flow/3",
+    "repo": "owner/repo", "branch": "flow/3",
     "base_branch": "main", "pr_number": 17, "expected_head_sha": "abc",
     "session_id": None, "session_generation": 0, "instruction": "Fix feedback",
     "task_content": "test\n\nOriginal requirements", "previous_summary": "", "feedback": [],
@@ -149,7 +149,7 @@ def test_coding_agent_round_trips_without_changing_legacy_assignment_wire_shape(
                 "worker.execute",
                 **IDENTITY,
                 result={
-                    "kind": "initial",
+                    "kind": "coding",
                     "session_id": None,
                     "last_message": "done",
                     "exit_code": 0,
@@ -317,7 +317,7 @@ def test_mixed_control_ack_and_business_have_independent_identities() -> None:
         [terminal_item, accept, history], control="heartbeat", **IDENTITY, ack=True, ack_id="c" * 32
     )
     parsed = parse_worker_message(json.dumps(data))
-    assert PROTOCOL_VERSION == 40
+    assert PROTOCOL_VERSION == 42
     assert isinstance(parsed.payload[0], ExecuteResult)
     assert parsed.payload[0].terminal() == terminal
     assert isinstance(parsed.payload[1], AcceptResultRequest)

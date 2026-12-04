@@ -1,0 +1,157 @@
+"""Persist coding Attempts and the session facts associated with each one."""
+
+from datetime import datetime
+from typing import Any
+
+from psycopg.rows import kwargs_row
+
+from app.domain.attempts import Attempt, CodingBackend, DeliveryState, FlowDelivery
+from app.domain.models import Flow
+from app.persistence.records import required
+from app.persistence.repository import Repository
+
+
+def _delivery_row(**row: Any) -> FlowDelivery | None:
+    if row["delivery_branch"] is None:
+        return None
+    return FlowDelivery(
+        flow_id=row["flow_id"], attempt_id=row["id"],
+        **{key.removeprefix("delivery_"): value for key, value in row.items() if key.startswith("delivery_")},
+    )
+
+
+def _attempt_row(**row: Any) -> Attempt:
+    return Attempt.model_validate({**row, "delivery": _delivery_row(**row)})
+
+
+class AttemptStore(Repository):
+    """Persist attempts, session progress, and delivery state."""
+
+    def create(self, flow_id: int, *, coding_agent: CodingBackend | None, created_at: datetime) -> Attempt:
+        """Insert the Attempt in the transaction that selects it on the Flow."""
+        if self._db._bound_connection is None:
+            raise RuntimeError("Attempt creation requires a workflow transaction")
+        with self._db.connection() as connection, connection.cursor(row_factory=kwargs_row(_attempt_row)) as cursor:
+            return required(cursor.execute(
+                "INSERT INTO attempts(flow_id,coding_agent,created_at,updated_at) VALUES (%s,%s,%s,%s) RETURNING *",
+                (flow_id, coding_agent, created_at, created_at),
+            ).fetchone())
+
+    def get_attempt(self, attempt_id: int) -> Attempt | None:
+        with (
+            self._db.connection() as connection,
+            connection.cursor(row_factory=kwargs_row(_attempt_row)) as cursor,
+        ):
+            return cursor.execute("SELECT * FROM attempts WHERE id=%s", (attempt_id,)).fetchone()
+
+    def get_current_attempt(self, flow: Flow) -> Attempt:
+        """Load the Attempt selected by this Flow snapshot, not a later replacement."""
+        return required(self.get_attempt(flow.required_attempt_id))
+
+    def list_attempts(self, flow_id: int) -> list[Attempt]:
+        with (
+            self._db.connection() as connection,
+            connection.cursor(row_factory=kwargs_row(_attempt_row)) as cursor,
+        ):
+            return cursor.execute(
+                "SELECT * FROM attempts WHERE flow_id=%s ORDER BY created_at,id", (flow_id,)
+            ).fetchall()
+
+    def session_worker(self, attempt_id: int) -> str | None:
+        """Resolve the session owner, falling back to the worker that initialized its workspace."""
+        with self._db.connection() as connection:
+            row = connection.execute(
+                "SELECT assigned_worker_id FROM jobs WHERE attempt_id=%s AND kind IN ('initial','coding','revision')"
+                " AND assigned_worker_id IS NOT NULL ORDER BY (kind='initial'), id DESC LIMIT 1", (attempt_id,),
+            ).fetchone()
+        return row["assigned_worker_id"] if row else None
+
+    def update_attempt(self, attempt: Attempt) -> None:
+        """Update session progress independently of any concurrent delivery changes."""
+        attempt.updated_at = self._db.now()
+        with self._db.connection() as connection:
+            connection.execute(
+                "UPDATE attempts SET codex_session_id=%s, revision_cycles=%s,"
+                " session_generation=%s,last_revision_summary=%s,"
+                " updated_at=%s WHERE id=%s",
+                (
+                    attempt.codex_session_id,
+                    attempt.revision_cycles,
+                    attempt.session_generation,
+                    attempt.last_revision_summary,
+                    attempt.updated_at,
+                    attempt.id,
+                ),
+            )
+
+    def bind_delivery(self, attempt_id: int, branch: str, *, base_branch: str | None = None) -> FlowDelivery:
+        """Bind a branch once. Coding preparation may supply the base after the attempt is opened."""
+        now = self._db.now()
+        with (
+            self._db.connection() as connection,
+            connection.cursor(row_factory=kwargs_row(_delivery_row)) as cursor,
+        ):
+            delivery = cursor.execute(
+                "UPDATE attempts SET delivery_branch=%s,delivery_base_branch=%s,"
+                " delivery_state=COALESCE(delivery_state,%s),delivery_version=COALESCE(delivery_version,0),"
+                " delivery_created_at=COALESCE(delivery_created_at,%s),delivery_updated_at=%s"
+                " WHERE id=%s AND (delivery_branch IS NULL OR"
+                " (delivery_branch=%s AND delivery_base_branch IS NULL AND %s::text IS NOT NULL)) RETURNING *",
+                (branch, base_branch, DeliveryState.NONE, now, now, attempt_id, branch, base_branch),
+            ).fetchone()
+            if delivery is None:
+                delivery = required(cursor.execute("SELECT * FROM attempts WHERE id=%s", (attempt_id,)).fetchone())
+        if delivery.branch != branch:
+            raise ValueError(f"attempt {attempt_id} is already bound to branch {delivery.branch}")
+        return delivery
+
+    def get_delivery(self, flow_id: int) -> FlowDelivery | None:
+        """Read only the selected attempt's delivery, including while archived."""
+        with (
+            self._db.connection() as connection,
+            connection.cursor(row_factory=kwargs_row(_delivery_row)) as cursor,
+        ):
+            return cursor.execute(
+                "SELECT * FROM attempts WHERE delivery_branch IS NOT NULL"
+                " AND id=(SELECT current_attempt_id FROM flows WHERE id=%s)", (flow_id,),
+            ).fetchone()
+
+    def get_delivery_by_pr(self, repo: str, pr_number: int) -> FlowDelivery | None:
+        """Find the original delivery even if the flow has since selected a new attempt."""
+        with self._db.connection() as connection:
+            rows = connection.cursor(row_factory=kwargs_row(_delivery_row)).execute(
+                "SELECT * FROM attempts WHERE delivery_pr_number=%s AND delivery_branch IS NOT NULL"
+                " AND flow_id IN (SELECT id FROM flows WHERE NOT history_only AND lower(repo)=lower(%s)) LIMIT 2",
+                (pr_number, repo),
+            ).fetchall()
+        if len(rows) > 1:
+            raise ValueError(f"multiple attempts claim PR {repo}#{pr_number}")
+        return rows[0] if rows else None
+
+    def update_delivery(self, delivery: FlowDelivery) -> None:
+        delivery.updated_at = self._db.now()
+        with self._db.connection() as connection:
+            result = connection.execute(
+                "UPDATE attempts SET delivery_base_branch=%s,delivery_state=%s,"
+                " delivery_pr_number=%s,delivery_url=%s,delivery_head_sha=%s,delivery_title=%s,delivery_body=%s,"
+                " delivery_merged_at=%s,delivery_merge_commit_sha=%s,delivery_version=%s,delivery_updated_at=%s"
+                " WHERE id=%s AND flow_id=%s AND delivery_branch=%s",
+                (
+                    delivery.base_branch,
+                    delivery.state,
+                    delivery.pr_number,
+                    delivery.url,
+                    delivery.head_sha,
+                    delivery.title,
+                    delivery.body,
+                    delivery.merged_at,
+                    delivery.merge_commit_sha,
+                    delivery.version,
+                    delivery.updated_at,
+                    delivery.attempt_id,
+                    delivery.flow_id,
+                    delivery.branch,
+                ),
+            )
+            if result.rowcount != 1:
+                raise ValueError("delivery does not belong to this attempt")

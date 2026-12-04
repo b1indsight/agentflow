@@ -20,12 +20,13 @@ from app.domain.models import DeliveryState, FlowDelivery, JobKind
 from app.github import GitHubApp, GitHubError, GitHubErrorKind
 from app.github import repositories as repo_api
 from app.persistence.assignments import AssignmentStore
+from app.persistence.attempts import AttemptStore
 from app.persistence.console import ConsoleStore
 from app.persistence.database import Database
-from app.persistence.deliveries import DeliveryStore
 from app.persistence.flows import FlowStore
 from app.persistence.jobs import JobStore
 from app.persistence.stops import StopStore
+from app.persistence.tool_calls import ToolCallStore
 
 
 class FlowToolRejected(RuntimeError):
@@ -46,25 +47,26 @@ class FlowToolService:
         database: Database,
     ) -> None:
         self.database = database
-        self.deliveries = DeliveryStore(database)
+        self.attempts = AttemptStore(database)
+        self.tool_calls = ToolCallStore(database)
         self.flows = FlowStore(database)
         self.assignments = AssignmentStore(database)
         self.github = github
         self._locks: dict[int, asyncio.Lock] = {}
 
     def search(self, request: FlowSearchCall, *, worker_id: str, connection_epoch: str) -> FlowSearchResult:
-        """Resolve scope from the live, started initial job in the same snapshot as its page."""
+        """Resolve scope from the live, started delivery coding job in the same snapshot as its page."""
         args = request.arguments
         header = result_header(request.message_id)
         with self.database.read_snapshot() as tx:
             job = JobStore(tx).get_job(args.job_id)
             flow = (
                 FlowStore(tx).get_flow(job.required_flow_id)
-                if job is not None and job.kind is JobKind.INITIAL else None
+                if job is not None and job.kind is JobKind.CODING else None
             )
             if (
                 job is None or job.started_at is None or job.result_received_at is not None
-                or flow is None or not flow.accepts(JobKind.INITIAL) or flow.current_attempt_id != job.attempt_id
+                or flow is None or not flow.accepts(JobKind.CODING) or flow.current_attempt_id != job.attempt_id
                 or not AssignmentStore(tx).assignment_active(job.id, worker_id, args.assignment_token, connection_epoch)
                 or StopStore(tx).has_pending(flow.id)
             ):
@@ -127,12 +129,11 @@ class FlowToolService:
         flow = self.flows.get_flow(arguments.flow_id)
         job = JobStore(self.database).get_job(arguments.job_id)
         execution = self.flows.get_flow_execution(arguments.flow_id)
-        delivery = self.deliveries.get_attempt_delivery(arguments.attempt_id)
-        if flow is None or not flow.accepts(JobKind.INITIAL):
+        if flow is None or not flow.accepts(JobKind.CODING):
             raise FlowToolRejected(FlowToolErrorKind.CONFLICT, "Flow is not active")
         if (
             job is None
-            or job.kind is not JobKind.INITIAL
+            or job.kind is not JobKind.CODING
             or job.flow_id != flow.id
             or job.attempt_id != arguments.attempt_id
             or flow.current_attempt_id != arguments.attempt_id
@@ -150,6 +151,7 @@ class FlowToolService:
                 FlowToolErrorKind.STALE_ASSIGNMENT,
                 "Flow execution binding does not match worker",
             )
+        delivery = self.attempts.get_current_attempt(flow).delivery
         if delivery is None or delivery.base_branch is None:
             raise FlowToolRejected(
                 FlowToolErrorKind.CONFLICT,
@@ -180,7 +182,7 @@ class FlowToolService:
                 "flow.open_pr body must be a string",
             )
         try:
-            call, _ = self.deliveries.reserve_tool_call(
+            call, _ = self.tool_calls.reserve(
                 call_id=arguments.call_id,
                 flow_id=flow.id,
                 attempt_id=arguments.attempt_id,
@@ -214,12 +216,12 @@ class FlowToolService:
         # The remote read may overlap cancellation or reconnect. Recheck the fence and save
         # both pieces of prepared intent on one connection before acknowledging the tool call.
         with self.database.transaction() as tx:
-            deliveries_tx = self.deliveries.using(tx)
+            attempts_tx = self.attempts.using(tx)
             assignments_tx = self.assignments.using(tx)
             current_flow = tx.lock_workflow(flow.id)
             if (
                 current_flow is None
-                or not current_flow.accepts(JobKind.INITIAL)
+                or not current_flow.accepts(JobKind.CODING)
                 or current_flow.current_attempt_id != arguments.attempt_id
                 or not assignments_tx.assignment_active(
                     arguments.job_id,
@@ -232,7 +234,7 @@ class FlowToolService:
                     FlowToolErrorKind.STALE_ASSIGNMENT,
                     "Flow changed during remote verification",
                 )
-            current_delivery = deliveries_tx.get_delivery(flow.id)
+            current_delivery = attempts_tx.get_delivery(flow.id)
             if current_delivery != delivery:
                 raise FlowToolRejected(
                     FlowToolErrorKind.CONFLICT,
@@ -253,11 +255,11 @@ class FlowToolService:
                         delivery.title = title.strip()
                     if delivery.body is None:
                         delivery.body = self._closing_body(body, flow.issue_number)
-                    deliveries_tx.update_delivery(delivery)
+                    attempts_tx.update_delivery(delivery)
                 prepared_response = PreparedDelivery(
                     status="prepared", head_sha=remote.sha, delivery_version=delivery.version,
                 )
-            deliveries_tx.complete_tool_call(arguments.call_id, prepared_response)
+            self.tool_calls.using(tx).complete(arguments.call_id, prepared_response)
         return prepared_response
 
     @staticmethod

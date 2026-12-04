@@ -140,8 +140,8 @@ def flows(active: bool = typer.Option(False, help="只看未终结的")) -> None
     """列出 flows。"""
     with _store() as store:
         for f in store.flows.list_flows(active_only=active):
-            att = store.flows.get_current_attempt(f)
-            delivery = store.deliveries.get_delivery(f.id)
+            att = store.attempts.get_current_attempt(f)
+            delivery = store.attempts.get_delivery(f.id)
             pr = f"PR#{delivery.pr_number}" if delivery and delivery.pr_number else "-"
             cycles = att.revision_cycles if att else 0
             target = f"{f.repo}#{f.issue_number}" if f.issue_number is not None else f.repo
@@ -152,6 +152,7 @@ def flows(active: bool = typer.Option(False, help="只看未终结的")) -> None
 @flow_app.command("create")
 def flow_create(
     repo: str,
+    base_branch: str | None = typer.Option(None, help="工作分支的来源，默认 main"),
     installation_id: int = typer.Option(..., min=1),
     issue_number: int | None = typer.Option(None, min=1),
     content: str | None = typer.Option(None),
@@ -160,7 +161,7 @@ def flow_create(
     """从 Issue 或直接任务内容创建 Flow；不要求 webhook。"""
     from app.contracts.console import CreateFlowRequest
     from app.controler.config import ServerSettings
-    from app.controler.workflow.service import ControlService
+    from app.controler.workflow.creation import FlowService
 
     try:
         if content_file is not None:
@@ -172,7 +173,7 @@ def flow_create(
                 with content_file.open(encoding="utf-8", newline="") as stream:
                     content = stream.read(32769)
         request = CreateFlowRequest(
-            repo=repo, installation_id=installation_id, issue_number=issue_number,
+            repo=repo, installation_id=installation_id, issue_number=issue_number, base_branch=base_branch,
             task_content=content,
         )
     except (OSError, UnicodeError) as error:
@@ -181,25 +182,24 @@ def flow_create(
         raise typer.BadParameter(error.errors(include_input=False)[0]["msg"]) from error
     settings = ServerSettings()  # type: ignore[call-arg]
 
-    async def target() -> github.Repository:
+    async def target() -> tuple[github.Repository, str | None]:
         # Same read-only target checks as console/api.py; never hold a DB transaction over I/O.
         installation = github.GitHubApp(settings).installation(request.installation_id)
         repository = await repo_api.fetch_repository(installation, request.repo)
         if repository.archived:
             raise github.GitHubError(github.GitHubErrorKind.VALIDATION, "repository_archived")
-        if request.issue_number is not None:
-            await github.Issue(repository, request.issue_number).refetch()
-        return repository
+        issue = await github.Issue(repository, request.issue_number).refetch() if request.issue_number is not None else None
+        return repository, issue.title if issue else None
 
     try:
-        repository = asyncio.run(target())
+        repository, issue_title = asyncio.run(target())
     except github.GitHubError as error:
         typer.echo(str(error), err=True)
         raise typer.Exit(1) from None
     with _store() as store:
-        flow = ControlService(database=store.database).create_flow(
+        flow = FlowService(store.database).create_flow(
             repository.full_name, request.issue_number, request.installation_id,
-            task_content=request.task_content,
+            base_branch=request.base_branch, issue_title=issue_title, task_content=request.task_content,
         )
         if flow is None:
             typer.echo("an active Flow already exists for this Issue", err=True)
@@ -275,10 +275,10 @@ def flow_show(flow_id: int) -> None:
         if f.task_content is not None:
             typer.echo(f"  task:\n{f.task_content}")
         execution = store.flows.get_flow_execution(f.id)
-        delivery = store.deliveries.get_delivery(f.id)
+        delivery = store.attempts.get_delivery(f.id)
         if execution is not None:
             typer.echo(
-                f"  execution: worker={execution.worker_id} repo={execution.repo_identity}"
+                f"  execution: worker={execution.worker_id} repo={f.repo}"
                 f" workspace={execution.workspace} generation={execution.generation}"
                 f" active={execution.released_at is None}"
             )
@@ -302,7 +302,7 @@ def flow_show(flow_id: int) -> None:
                 typer.echo(f"  feedback {source}: cursor={observation.cursor or '-'}"
                            f" last={observation.last_success_at or '-'} next={observation.next_at}"
                            f" failures={observation.failures} reason={observation.last_error or '-'}")
-        for att in store.flows.list_attempts(f.id):
+        for att in store.attempts.list_attempts(f.id):
             cur = " (current)" if att.id == f.current_attempt_id else ""
             typer.echo(
                 f"  session={att.codex_session_id or '-'}{cur}: started={att.created_at}"

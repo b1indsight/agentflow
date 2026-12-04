@@ -83,17 +83,10 @@ async def test_ci_failure_reaches_worker_only_for_current_head(
     )
     assert job.payload["ci_failure_ids"] == ["mypy", "lint"]
 
-    # Replay a pre-upgrade frozen assignment. Only the separately stored owner's note survives.
-    with store.connection() as conn:
-        conn.execute(
-            """UPDATE jobs SET payload=jsonb_set(payload, '{revision,instruction}',
-               '"old CI summary"'::jsonb) || '{"owner_messages":["Run unit tests first."]}'::jsonb
-               WHERE id=%s""", (job.id,),
-        )
     ControlService(database=store.database).append_agent_task(flow.id, "Later message", "late")
     replay = await subject.prepare(store.jobs.get_job(job.id))
     assert isinstance(replay, RevisionTask)
-    assert replay == task.model_copy(update={"instruction": task.instruction + "\n\nRun unit tests first."})
+    assert replay == task
     assert store.jobs.get_job(job.id).payload["revision"] == replay.model_dump(mode="json")
     assert await subject.prepare(store.jobs.get_job(job.id)) == replay
     with store.flows.locked(flow.id) as locked:

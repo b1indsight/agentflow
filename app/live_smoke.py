@@ -25,8 +25,8 @@ from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
 from app.contracts.protocol import PROTOCOL_VERSION
 from app.domain.models import FlowState, JobKind, JobState
+from app.persistence.attempts import AttemptStore
 from app.persistence.database import Database
-from app.persistence.deliveries import DeliveryStore
 from app.persistence.flows import FlowStore
 from app.persistence.jobs import JobStore
 from app.persistence.store import Store
@@ -214,7 +214,7 @@ class SmokeSession:
 
     def observe(
         self, github: GitHubProbe, revision: str, *, database: Database,
-        flows: FlowStore, deliveries: DeliveryStore, jobs: JobStore,
+        flows: FlowStore, attempts: AttemptStore, jobs: JobStore,
     ) -> Evidence:
         """Only read persistent workflow facts; never initialize or repair the database."""
         if self.state.issue is None:
@@ -222,7 +222,7 @@ class SmokeSession:
         evidence = Evidence(issue=self.state.issue, source_revision=revision, phase="waiting-for-flow")
         with database.transaction() as tx, tx.connection() as conn:
             flows_tx = flows.using(tx)
-            deliveries_tx = deliveries.using(tx)
+            attempts_tx = attempts.using(tx)
             jobs_tx = jobs.using(tx)
             conn.execute("SET TRANSACTION READ ONLY")
             conn.execute("SET LOCAL statement_timeout = '2s'")
@@ -237,9 +237,8 @@ class SmokeSession:
                 evidence.flow = flow.id
                 if flow.state is FlowState.BLOCKED or flow.archive_reason == "abandoned":
                     raise SmokeError("Flow blocked or was abandoned; inspect flow show privately")
-                delivery = deliveries_tx.get_delivery(flow.id)
-                attempts = flows_tx.list_attempts(flow.id)
-                evidence.revisions = sum(attempt.revision_cycles for attempt in attempts)
+                delivery = attempts_tx.get_delivery(flow.id)
+                evidence.revisions = sum(attempt.revision_cycles for attempt in attempts_tx.list_attempts(flow.id))
                 binding = flows_tx.get_flow_execution(flow.id)
                 job_records = jobs_tx.list_jobs(flow.id)
                 evidence.archived = (
@@ -302,7 +301,7 @@ def _run(args: argparse.Namespace, deadline: float) -> int:
                         args.source_revision,
                         database=store.database,
                         flows=store.flows,
-                        deliveries=store.deliveries,
+                        attempts=store.attempts,
                         jobs=store.jobs,
                     )
                     print(evidence.model_dump_json())

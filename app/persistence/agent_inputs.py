@@ -2,10 +2,8 @@
 
 import re
 
-from psycopg.types.json import Jsonb
-
 from app.contracts.input_images import image_ref
-from app.domain.models import Flow, Job, JobState
+from app.domain.models import Flow
 from app.github.console import Observation
 from app.persistence.activity import ActivityStore
 from app.persistence.repository import Repository
@@ -82,17 +80,3 @@ class AgentInputStore(Repository):
                 " SELECT body FROM taken ORDER BY version", (flow.id, flow.current_attempt_id),
             )
             return [row["body"] for row in rows]
-
-    def initial_content(self, flow: Flow, job: Job, content: str) -> str:
-        # A preparation can be replayed before Started. Keep the claimed input on the job.
-        with self._db.connection() as conn:
-            current = self._db.lock_job(job.id)
-            assert current is not None
-            notes = (current.payload or {}).get("owner_messages", [])
-            if (current.state is JobState.RUNNING and current.assignment_token == job.assignment_token
-                    and current.attempt_id == flow.current_attempt_id and current.started_at is None
-                    and current.dispatch_authorized_at is None and (pending := self.take(flow))):
-                notes = [*notes, *pending]
-                conn.execute("UPDATE jobs SET payload=COALESCE(payload,'{}') || %s WHERE id=%s",
-                             (Jsonb({"owner_messages": notes}), job.id))
-            return "\n\n".join([content, *notes])

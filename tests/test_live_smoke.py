@@ -107,9 +107,9 @@ def test_observe_reads_without_creating_work_and_does_not_claim_partial_success(
     gh = FakeGitHub()
     gh.issue = 7
     flow = store.flows.create_flow("owner/smoke", 7, 42)
-    delivery = store.deliveries.get_or_create_delivery(flow.required_attempt_id, "flow/7")
+    delivery = store.attempts.bind_delivery(flow.required_attempt_id, "flow/7")
     delivery.state, delivery.pr_number, delivery.head_sha = DeliveryState.OPEN, 8, "a"*40
-    store.deliveries.update_delivery(delivery)
+    store.attempts.update_delivery(delivery)
     probe = GitHubProbe()
     remote = Pull(number=8, merged=False, head={"sha": "a"*40, "ref": "flow/7",
                   "repo": {"full_name": "owner/smoke"}}, base={"sha": "b"*40, "ref": "main",
@@ -122,7 +122,7 @@ def test_observe_reads_without_creating_work_and_does_not_claim_partial_success(
             "test-revision",
             database=store.database,
             flows=store.flows,
-            deliveries=store.deliveries,
+            attempts=store.attempts,
             jobs=store.jobs,
         )
         assert observed.pr == 8 and not observed.core_passed
@@ -132,7 +132,7 @@ def test_observe_reads_without_creating_work_and_does_not_claim_partial_success(
             "test-revision",
             database=store.database,
             flows=store.flows,
-            deliveries=store.deliveries,
+            attempts=store.attempts,
             jobs=store.jobs,
         )
         assert smoke.state.observed_heads == ["a"*40]
@@ -143,7 +143,7 @@ def test_observe_reads_without_creating_work_and_does_not_claim_partial_success(
                 "test-revision",
                 database=store.database,
                 flows=store.flows,
-                deliveries=store.deliveries,
+                attempts=store.attempts,
                 jobs=store.jobs,
             )
     assert not store.jobs.list_jobs(flow.id)
@@ -162,11 +162,11 @@ async def test_core_pass_requires_three_verified_heads_and_matching_merge(
     gh = FakeGitHub()
     gh.issue = 7
     flow = store.flows.create_flow("owner/smoke", 7, 42)
-    attempt = store.flows.get_current_attempt(flow)
+    attempt = store.attempts.get_current_attempt(flow)
     assert attempt is not None
-    delivery = store.deliveries.get_or_create_delivery(flow.required_attempt_id, "flow/7")
+    delivery = store.attempts.bind_delivery(flow.required_attempt_id, "flow/7")
     delivery.state, delivery.pr_number = DeliveryState.OPEN, 8
-    store.deliveries.update_delivery(delivery)
+    store.attempts.update_delivery(delivery)
     register_worker(store, "worker-1", repo=flow.repo)
     initial = enqueue_job(store, flow.id, JobKind.INITIAL)
     assert store.assignments.assign_job("worker-1", "initial").id == initial.id
@@ -182,14 +182,14 @@ async def test_core_pass_requires_three_verified_heads_and_matching_merge(
         smoke.ensure_issue()
         for revisions, letter in enumerate(["a", "b", "c"]):
             attempt.revision_cycles = revisions
-            store.flows.update_attempt(attempt)
+            store.attempts.update_attempt(attempt)
             delivery.head_sha = remote.head.sha = letter*40
             if letter == "c":
                 delivery.state = DeliveryState.MERGED
                 delivery.merge_commit_sha = remote.merge_commit_sha = "d"*40
                 delivery.merged_at = utcnow()
                 remote.merged = True
-            store.deliveries.update_delivery(delivery)
+            store.attempts.update_delivery(delivery)
             if letter == "c":
                 ControlService(database=store.database).finish(
                     flow,
@@ -209,7 +209,7 @@ async def test_core_pass_requires_three_verified_heads_and_matching_merge(
                     "actual-revision",
                     database=store.database,
                     flows=store.flows,
-                    deliveries=store.deliveries,
+                    attempts=store.attempts,
                     jobs=store.jobs,
                 ).core_passed
                 stop = store.stops.pending("worker-1")
@@ -224,7 +224,7 @@ async def test_core_pass_requires_three_verified_heads_and_matching_merge(
                 "actual-revision",
                 database=store.database,
                 flows=store.flows,
-                deliveries=store.deliveries,
+                attempts=store.attempts,
                 jobs=store.jobs,
             )
             assert result.core_passed == (letter == "c")

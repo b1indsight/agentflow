@@ -109,9 +109,9 @@ def test_resume_does_not_replay_prior_feedback_or_cursors(store):
     flow = service.create_flow("owner/repo", 7, 42)
     # Attempt identities are globally allocated, not contiguous execution numbers.
     store.flows.create_flow("owner/other", 7, 42)
-    delivery = store.deliveries.get_or_create_delivery(flow.required_attempt_id, "feat/remove-login")
+    delivery = store.attempts.bind_delivery(flow.required_attempt_id, "feat/remove-login")
     delivery.state, delivery.pr_number = DeliveryState.OPEN, 17
-    store.deliveries.update_delivery(delivery)
+    store.attempts.update_delivery(delivery)
     store.reviews.ingest(
         flow.id,
         "old-feedback",
@@ -135,8 +135,8 @@ def test_resume_does_not_replay_prior_feedback_or_cursors(store):
     assert store.reconcile.feedback_get(flow.id, "reviews") is not None
     service.cancel(flow)
     resumed = service.resume(flow, expected_attempt_id=flow.required_attempt_id)
-    assert store.deliveries.get_delivery(flow.id).branch == f"feat/remove-login-attempt-{resumed.current_attempt_id}"
-    assert store.deliveries.get_attempt_delivery(flow.required_attempt_id) == delivery
+    assert store.attempts.get_delivery(flow.id).branch == f"feat/remove-login-attempt-{resumed.current_attempt_id}"
+    assert store.attempts.get_current_attempt(flow).delivery == delivery
     assert store.reviews.pending(flow.id) == []
     assert store.reviews.claim_due() == []
     assert store.reconcile.feedback_get(flow.id, "reviews") is None
@@ -147,22 +147,23 @@ def test_resume_does_not_replay_prior_feedback_or_cursors(store):
 
 async def test_resume_before_first_delivery_still_requires_worker_naming(store, recording_resources):
     # A task abandoned before preparation has no branch for resume to reset.
-    from app.contracts.protocol import InitialTask
+    from app.contracts.protocol import CodingTask
     from tests.github import RecordingGitHub
-    from tests.test_coordinator import coordinator, prepare_initial
+    from tests.test_coordinator import claim_coding, coordinator
     from tests.workspace_fixtures import register_worker
 
     service = ControlService(database=store.database)
     flow = service.create_flow("owner/repo", 8, 42)
     service.cancel(flow)
     resumed = service.resume(flow, expected_attempt_id=flow.required_attempt_id)
-    assert resumed.current_attempt_id != flow.current_attempt_id and store.deliveries.get_delivery(flow.id) is None
+    assert resumed.current_attempt_id != flow.current_attempt_id and store.attempts.get_delivery(flow.id) is None
     register_worker(store, "worker-a", repo=flow.repo, epoch="epoch")
-    coding = store.assignments.assign_job("worker-a", "token", "epoch")
     github = RecordingGitHub()
     github.refs = {}
-    task = await prepare_initial(coordinator(store, github), coding)
-    assert isinstance(task, InitialTask) and task.branch == f"feat/implement-task-attempt-{resumed.current_attempt_id}"
+    subject = coordinator(store, github)
+    coding = await claim_coding(store, subject)
+    task = subject.load_coding_task(coding)
+    assert isinstance(task, CodingTask) and task.branch == f"feat/implement-task-attempt-{resumed.current_attempt_id}"
 
 
 async def test_failed_initial_attempt_stops_workspace_before_resume(
@@ -176,8 +177,8 @@ async def test_failed_initial_attempt_stops_workspace_before_resume(
     from app.contracts.protocol import (
         PROTOCOL_VERSION,
         AssignmentArguments,
-        InitialTask,
-        InitialTaskResult,
+        CodingResult,
+        CodingTask,
     )
     from app.domain.models import JobState
     from app.worker.execution.executor import WorkerExecutor
@@ -185,7 +186,7 @@ async def test_failed_initial_attempt_stops_workspace_before_resume(
     from app.worker.execution.workspaces import RepositoryWorkspaces
     from app.worker.state.execution import ExecutionState
     from tests.github import RecordingGitHub
-    from tests.test_coordinator import coordinator, prepare_initial
+    from tests.test_coordinator import claim_coding, coordinator
     from tests.test_vcs import _git
     from tests.test_worker_executor import RecordingAgent
     from tests.test_worker_workspaces import managed_seed
@@ -195,19 +196,19 @@ async def test_failed_initial_attempt_stops_workspace_before_resume(
     _git("branch", "trunk", cwd=seed)
     _git("push", "origin", "trunk", cwd=seed)
     service = ControlService(database=store.database)
-    flow = service.create_flow("owner/repo", 8, 42)
+    flow = service.create_flow("owner/repo", 8, 42, base_branch="trunk")
     pool = RepositoryWorkspaces(root, "worker-a", limit=1)
     default = pool.initialize()
     store.workers.worker_connected("worker-a", PROTOCOL_VERSION, "epoch",
                                    workspace=default.workspace, repo_workspace_limit=1, coding_agent="codex")
     for item in await pool.provision(flow.repo):
         assert store.workers.report_workspace("worker-a", "epoch", item)
-    job = store.assignments.assign_job("worker-a", "first", "epoch")
     github = RecordingGitHub()
     github.refs = {}
     subject = coordinator(store, github)
-    task = await prepare_initial(subject, job)
-    assert isinstance(task, InitialTask)
+    job = await claim_coding(store, subject, token="first")
+    task = subject.load_coding_task(job)
+    assert isinstance(task, CodingTask)
     assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "first", "epoch")
     state = ExecutionState(root, flow.id)
     executor = WorkerExecutor(root, RecordingAgent(), worker_id="worker-a", state=state, workspaces=pool)
@@ -238,7 +239,7 @@ async def test_failed_initial_attempt_stops_workspace_before_resume(
     (workspace / "README.md").write_text("unfinished old-round changes")
     (workspace / "unfinished.txt").write_text("untracked old-round changes")
     terminal = state.complete(
-        InitialTaskResult(session_id=None, last_message="failed", exit_code=1)
+        CodingResult(session_id=None, last_message="failed", exit_code=1)
     )
     assert (
         store.assignments.record_assignment_result(job.id, "worker-a", "first", "epoch", terminal)
@@ -279,12 +280,14 @@ async def test_failed_initial_attempt_stops_workspace_before_resume(
         assert store.workers.report_workspace("worker-a", "epoch", item)
     assert store.flows.get_flow(flow.id).state is FlowState.ARCHIVED
     resumed = service.resume(flow, expected_attempt_id=flow.required_attempt_id)
+    from app.contracts.protocol import WorkspaceInitTask
+
     next_job = store.assignments.assign_job("worker-a", "second", "epoch")
-    next_task = await subject.prepare(next_job)
-    assert isinstance(next_task, InitialTask)
-    assert next_task.branch == f"{task.branch}-attempt-{resumed.current_attempt_id}"
-    assert store.flows.get_flow(flow.id).title_job_id == store.jobs.list_jobs(flow.id)[1].id
-    assert store.deliveries.get_delivery(flow.id).branch == next_task.branch
+    next_task = WorkspaceInitTask.model_validate(next_job.payload["workspace_init"])
+    assert isinstance(next_task, WorkspaceInitTask)
+    next_branch = store.attempts.get_delivery(flow.id).branch
+    assert next_branch == f"{task.branch}-attempt-{resumed.current_attempt_id}"
+    assert store.flows.get_flow(flow.id).title_job_id == next(j.id for j in store.jobs.list_jobs(flow.id) if j.kind.value == "inference")
     state.record_received(
         AssignmentArguments(
             flow_id=flow.id,
@@ -310,10 +313,10 @@ async def test_failed_initial_attempt_stops_workspace_before_resume(
     assert next_binding.generation > binding.generation
     assert (workspace / "README.md").read_text() == "base\n"
     assert not (workspace / "unfinished.txt").exists()
-    _git("checkout", "-b", next_task.branch, cwd=workspace)
-    _git("push", "origin", next_task.branch, cwd=workspace)
+    _git("checkout", "-b", next_branch, cwd=workspace)
+    _git("push", "origin", next_branch, cwd=workspace)
     _git("show-ref", "--verify", f"refs/heads/{task.branch}", cwd=remote)
-    _git("show-ref", "--verify", f"refs/heads/{next_task.branch}", cwd=remote)
+    _git("show-ref", "--verify", f"refs/heads/{next_branch}", cwd=remote)
 
 
 @pytest.mark.ledger_unverified

@@ -12,8 +12,8 @@ from app.controler.workflow.service import ControlService
 from app.domain.models import ReviewItemKind
 from app.domain.review_models import FeedbackUpdate
 from app.github.checks import FAILED_CONCLUSIONS, FAILED_STATUSES
+from app.persistence.attempts import AttemptStore
 from app.persistence.database import Database
-from app.persistence.deliveries import DeliveryStore
 from app.persistence.flows import FlowStore
 from app.persistence.reconciliation import ReconcileStore
 from app.persistence.reviews import ReviewStore
@@ -87,7 +87,10 @@ class EventRouter:
             if actor not in self.settings.allowlist:
                 logger.warning("trigger by non-allowlisted user {} ignored", actor)
                 return
-            self.service.create_flow(repo, issue_number, installation_id)
+            self.service.create_flow(
+                repo, issue_number, installation_id,
+                issue_title=payload["issue"].get("title"),
+            )
         elif action == "unlabeled" and trigger:
             flow = self.flows.get_active_flow(repo, issue_number)
             if flow:
@@ -159,7 +162,7 @@ class EventRouter:
             original_commit_id=item.get("original_commit_id"),
             diff_hunk=item.get("diff_hunk"),
         )
-        if self.reviews.ingest(
+        self.reviews.ingest(
             flow.id,
             delivery_id,
             event_type,
@@ -167,8 +170,7 @@ class EventRouter:
             update,
             settle_seconds=self.settings.settle_seconds,
             submit_grace_seconds=self.settings.submit_grace_seconds,
-        ):
-            self.service.notify_jobs()
+        )
 
     def _on_pull_request(self, delivery_id: str, payload: dict) -> None:
         pull_request = payload.get("pull_request") or {}
@@ -176,7 +178,7 @@ class EventRouter:
         if action not in {"closed", "reopened", "synchronize"}:
             return
         repo = payload["repository"]["full_name"]
-        delivery = DeliveryStore(self.database).delivery_by_pr(repo, pull_request["number"])
+        delivery = AttemptStore(self.database).get_delivery_by_pr(repo, pull_request["number"])
         if delivery is None:
             return
         flow_id = delivery.flow_id

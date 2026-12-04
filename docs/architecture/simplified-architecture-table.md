@@ -1,0 +1,113 @@
+# AgentFlow 架构简化评估
+
+基线为 [48c63109](https://github.com/b1indsight/agentflow/tree/48c63109)。优先考虑两处涉及资源释放的实现：文件 RPC 在控制端和工作端各维护一套后台任务，原生编码器在两条进程执行路径中各自处理输出和取消。前者的约束已经一致，适合先做；后者的终止策略有差异，适合分步处理。
+
+## 一个 Flow 从创建到归档
+
+沿实线读一次任务的主流程。节点中的类名标出谁执行这一步，对象名标出下一步要读取什么。首轮与修订共用派工和结果处理路径。
+
+```mermaid
+flowchart TD
+    source["控制台或 CLI 创建任务"]
+    issue["EventRouter 接收 Issue 标签事件"]
+    control["ControlService.create_flow"]
+    create["FlowService.create_flow<br/>查重并写入 Flow"]
+    attempt["AttemptService.create_attempt<br/>创建并选定本轮 Attempt"]
+    initial["JobStore.enqueue_job<br/>为当前 Attempt 写入 INITIAL"]
+    bootstrap["WorkerExecutor 准备工作区并返回结果"]
+    coding["初始化成功时按需排入分支命名推理<br/>分支就绪后组装 CodingTask 并创建 CODING"]
+    dispatch["ServerCallbacks 通过 AssignmentStore 领取 Job<br/>JobCoordinator 调用对应的准备逻辑<br/>控制端读取已保存的编码任务并发送 Assignment"]
+    run["WorkerStateCallbacks 接收分配<br/>WorkerExecutor 在绑定工作区调用 CodingAgent"]
+    apply["控制端保存 Job 终态<br/>ResultApplication.apply 核验并应用结果"]
+    waiting["Flow 进入 review<br/>FlowDelivery 为 waiting，等待用户输入"]
+    review["Flow 进入 review<br/>FlowDelivery 为 open，关联 GitHub PR"]
+    feedback["ReviewBatch 汇集评审意见<br/>triage_review 和 ReviewJudge 决定答复、修订或等待"]
+    blocked["Flow 进入 blocked<br/>ControlService.retry 检查能否重试"]
+    finish["ControlService.finish 接受手动归档<br/>无 PR 且有结论可成功，也可选择放弃"]
+    closing["当前 PR 已关闭且未合并<br/>close_delivery 请求放弃本轮"]
+    merge["当前 PR 已确认合并<br/>record_merge 记录合并事实，请求成功归档"]
+    settle["Flow 进入 finalizing<br/>请求停止执行，撤回排队作业，核实交付结论"]
+    archived["FlowStore.archive_attempt<br/>ActivityStore 追加本轮归档事实，Flow 进入 archived"]
+    released["FlowStore.release_flow_execution<br/>释放原 worker 的工作区绑定"]
+
+    issue --> control --> create
+    source --> create --> attempt --> initial --> bootstrap --> coding --> dispatch --> run --> apply
+    apply -->|首轮请求输入| waiting
+    waiting -->|用户补充指令，排入 CODING| dispatch
+    apply -->|首轮确认 PR 或修订成功返回评审| review
+    review -->|收到评审意见| feedback
+    feedback -->|答复或修订，排入 REVISION| dispatch
+    feedback -->|等待或忽略，本次不派工| review
+    apply -->|执行失败| blocked
+    blocked -->|普通编码重试获准| dispatch
+    review -->|GitHub 合并| merge
+    review -->|GitHub 关闭| closing
+    finish --> settle
+    closing --> settle
+    merge --> settle
+    settle -->|归档条件满足| archived
+    archived -.->|若仍占用工作区，待停止或结果回执满足释放条件| released
+```
+
+| 读图时要区分的对象 | 谁写入，下一步怎样使用 |
+|---|---|
+| `Flow`、`Attempt`、`Job` | `Flow` 标识整项任务，`current_attempt_id` 选中本次开工。一个 Attempt 可以先后运行多个 Job；等待输入后继续首轮、按意见修订都沿用本轮。创建事务提交后，控制端才唤醒派工。[创建入口](../../app/controler/console/api.py#L288) · [Issue 入口](../../app/controler/events/router.py#L90) · [创建事务](../../app/controler/workflow/creation.py#L27) |
+| `FlowExecution`、`Assignment` | `FlowExecution` 保存 Flow 占用的 worker、工作区和代次。`Assignment` 是发给 worker 的一次作业分配；控制端按作业及分配凭据接收终态，再交给 `ResultApplication`。[绑定对象](../../app/domain/models.py#L178) · [准备派工](../../app/controler/workflow/coordinator.py#L136) · [接收分配](../../app/worker/transport/state.py#L339) · [接收终态](../../app/controler/workers/callbacks.py#L626) |
+| `Attempt.delivery`、`ReviewBatch` | [Attempt](../../app/domain/attempts.py) 的可选属性 `delivery` 保存本轮分支、提交和 PR。[AttemptStore](../../app/persistence/attempts.py) 在同一条 Attempt 记录上读写这些字段。首轮调用 `FlowToolService` 可先得到已准备的回执；结果处理再确认交付。等待输入时补充指令会排入 CODING；已有 PR 时，用户指令、符合条件的 CI 失败也能触发 REVISION。评审分支按批次记录判定。[首轮交付](../../app/controler/workflow/initial.py#L42) · [工具回执](../../app/controler/workflow/tools.py#L257) · [补充指令](../../app/controler/workflow/service.py#L350) · [评审判定](../../app/controler/review/triage.py#L19) · [CI 修订](../../app/controler/reconciliation/ci.py#L10) |
+| 归档事实、执行绑定 | 手动归档可以在本轮尚未交付 PR 时发起。未确认的建 PR 操作可能使 Flow 暂留 `finalizing`；已核实的合并则可在同一事务中直接走完收尾并归档。归档事实保存 Attempt、原因和已知的 PR 证据。原 worker 的停止或结果回执另行驱动工作区释放，查看 `FlowExecution.released_at` 可确认释放时间。[手动归档](../../app/controler/workflow/service.py#L144) · [未合并关闭](../../app/controler/workflow/lifecycle.py#L159) · [合并归档](../../app/controler/workflow/lifecycle.py#L270) · [归档与释放条件](../../app/persistence/flows.py#L347) |
+
+### 放大创建这一步：哪一层拿锁，哪一层开工？
+
+控制台和 CLI 直接调用 `FlowService.create_flow`，Issue 事件通过 `ControlService` 委托给同一方法。**Flow、首个 Attempt 和 INITIAL 一起提交**。下面按一次新 Issue 创建成功时的调用顺序展开。
+
+| 顺序 | 调用方 | 在本次事务里做什么 |
+|---|---|---|
+| 1 | [FlowService.create_flow](../../app/controler/workflow/creation.py#L21) | FlowService 打开事务，按 `(repo, issue_number)` 加锁并查重。已有活跃 Flow 时返回 `None`。 |
+| 2 | FlowService → [AttemptService.create_attempt](../../app/controler/workflow/attempts.py#L62) | FlowService 保存 Flow 的基线分支（未指定时为 `main`）和随任务提交的图片，再把新 Flow 交给同一事务中的 AttemptService。 |
+| 3 | AttemptService → [AttemptStore.create](../../app/persistence/attempts.py#L30) → [FlowStore.select_attempt](../../app/persistence/flows.py#L93) | AttemptStore 插入本轮记录，并负责轮次查询、交付信息、编码会话和修订信息。FlowStore 写入 `Flow.current_attempt_id`、创建事实和 Issue 的展示归属。 |
+| 4 | AttemptService → [JobStore.enqueue_job](../../app/persistence/jobs.py#L112) | AttemptService 从 Flow 读取基线，把工作区初始化任务随 INITIAL 一起入队。派发时控制端核对 worker 和工作区绑定。初始化完成且分支就绪后，控制端读取 Issue 的最新正文或已保存的直接输入，AttemptService 在同一事务内领取指令、组装 CodingTask 并创建 CODING，首次编码的 source_job_id 指向 INITIAL。JobStore 核对当前 Attempt 并写入作业。Job 入队、重新入队或创建停止请求时，PostgreSQL 在事务提交后通知监听同一 schema 的控制端，由控制端唤醒 worker 会话。 |
+
+在服务入口，Issue 锁覆盖查重、创建 Flow、选定 Attempt 和首次入队。直接调用 [FlowStore.create_flow](../../app/persistence/flows.py#L64) 的测试夹具自行取得同一把锁，只创建 Flow 和首个 Attempt。[恢复演练](../../scripts/smoke/recovery.py#L149)需要可领取的作业，也通过 FlowService 创建。服务入口遇到重复 Issue 返回 `None`，仓储直接插入重复活跃 Flow 会触发唯一约束。[重复创建测试](../../tests/test_store.py#L197) · [创建与重新开工并发测试](../../tests/test_workflow_transactions.py#L242)
+
+部署在没有活跃 Flow 时进行，控制端和 worker 一起升级。历史回执保留原有格式。
+
+首次入队失败，Flow、Attempt 和创建事实一起回滚。归档后重新开工也由 AttemptService 选定新 Attempt 并入队。等待输入时收到补充指令，则为已有 Attempt 排入 CODING，复用已初始化的工作区。[回滚测试](../../tests/test_workflow_transactions.py#L85) · [重新开工](../../app/controler/workflow/service.py#L177) · [补充输入](../../app/controler/workflow/service.py#L328)
+
+### AttemptStore 的方法按职责划分
+
+| 职责 | 方法 | 使用时机 |
+|---|---|---|
+| 创建与定位轮次 | `create`、`get_attempt`、`get_current_attempt`、`list_attempts` | 已知 Attempt ID 时直接读取。持有 Flow 快照时按快照选中的 ID 读取，即使后来重新开工，也能定位原轮次。 |
+| 编码会话 | `session_worker`、`update_attempt` | 查找会话所在的 worker，或更新会话与修订进度。写入范围限于会话字段和更新时间。 |
+| 准备与更新交付 | `bind_delivery`、`update_delivery` | 重新开工可以先绑定工作分支，编码准备再补基线分支。后续 PR 状态和提交 SHA 通过 `update_delivery` 保存。 |
+| 定位交付 | `get_delivery`、`get_delivery_by_pr` | 按 Flow ID 读取数据库当前选中的交付，或按仓库和 PR 号定位原轮次。已加载的轮次直接使用 `attempt.delivery`。 |
+
+工具调用由 [ToolCallStore](../../app/persistence/tool_calls.py) 按调用 ID 登记（`reserve`）、保存回执（`complete`）和读取（`get`）。交付状态与工具回执在同一事务中提交。
+
+
+## 哪些职责可以收拢
+
+按预计维护收益排序。“验证”列列出实施该项修改时应对照的行为。依据是当前实现和调用方，未对提案做原型或性能测量。[Workflow 的简化标准](https://github.com/b1indsight/skills/blob/3995b729c6761152997c20f6655fd5347bdb9a27/plan-first-workflow/references/review-gate.md#deslopify-the-outgoing-change)
+
+| 范围与调用路径 | 当前维护成本 | 建议及兼容条件 | 怎样验证 |
+|---|---|---|---|
+| **文件 RPC · 跨端内部设计**。[控制端会话](../../app/controler/runtime.py#L165)绑定[文件登记](../../app/controler/workers/files.py#L83)，[工作端会话](../../app/worker/runtime.py#L571)绑定[文件读取](../../app/worker/transport/files.py#L25)。 | 两端各维护一个任务集合。第四个任务占满容量，后续请求返回 `query_busy`。任务完成会唤醒会话，由串行驱动发送结果；断线还要取消并等待全部任务。改动其中一个时，需要在另一端逐项核对。 | 将任务集合、唤醒、取出已完成结果和关闭操作交给通信层的同一个对象，每个会话独立持有实例。登记鉴权、读取文件、消息封装和错误码仍由各端负责。继续在驱动中发回复，保留容量限制和会话关闭时的清理顺序。 | 对两端分别挂起四项操作，验证第五项被拒、完成后容量恢复。关闭连接时验证旧结果不能发到新连接，慢文件操作期间作业仍能推进。[慢 I/O 与断连](../../tests/test_file_links.py#L151) · [代理背压](../../tests/test_file_proxy.py#L119) |
+| **原生编码器 · 分步收拢进程 I/O**。[Codex 执行](../../app/worker/codex/__init__.py#L223)自行读管道；[Amp](../../app/worker/amp/__init__.py#L257) 和 [Agy](../../app/worker/agy/__init__.py#L207) 使用[共用执行器](../../app/worker/execution/cli_process.py#L44)。 | 双管道并发读取、空闲计时、输出超限后的排空，以及取消期间等待清理，在两条路径上分别维护。Codex 立即发 KILL；共用执行器先给进程 TERM 宽限期。直接替换会改变取消时序。 | 先共用有界读取和排空操作，再分别验证两种终止顺序。Codex 继续从已捕获的 stdout 恢复线程 ID，从最后消息文件读取答案；Amp 可流式消费 stdout。进程组和临时凭据的生命周期应覆盖清理完成的时刻。 | 分别让 stdout、stderr 超限，核对已有会话 ID 和失败类型；取消后检查子进程已结束，再检查凭据目录被删除。对 Amp 再测流式输出与超时。[Codex 回归](../../tests/test_codex_driver.py#L231) · [Amp 管道测试](../../tests/test_amp_driver.py#L381) |
+| **GitHub 资源 · 模型内部约束**。[首轮准备](../../app/controler/workflow/attempts.py#L99)读取仓库，[修订准备](../../app/controler/workflow/revisions.py#L83)读取评审线程。 | [Repository](../../app/github/repositories.py#L67)、[Issue](../../app/github/issues.py#L168)、[PullRequest](../../app/github/pull_requests.py#L114)、[ProjectItem](../../app/github/projects.py#L213) 和 [ReviewThread](../../app/github/review_threads.py#L94) 各自检查 Pydantic 的已赋值字段集合，防止把未加载的远端事实当成默认值。 | 在已有的[未观测字段定义](../../app/github/_fields.py)旁集中属性访问判断。保持各资源的错误提示、绑定对象与校验规则，尤其要区分显式读到的 `null` 和未返回的字段。 | 同一字段分别用缺省、显式空值和实际值构造，核对读取结果与异常，再比对持久化 JSON 的字段顺序。[部分 PR 与序列化回归](../../tests/test_github_client.py#L368) |
+| **新建 Flow · 局部界面状态**。[创建对话框](../../app/controler/web/CreateFlow.tsx#L54)通过 [getFlowTargets](../../app/controler/web/api.ts#L248)读取目标仓库。 | 每次成功读取后，组件分别更新 `next`、`more`、`loaded`。[服务端](../../app/controler/console/api.py#L111)从同一个后续游标生成 `next_cursor` 和 `has_more`。数量为零的中间页也可能有下一页。 | 用一个可区分“尚未加载／已加载到末页／有后续游标”的分页值驱动按钮与提示。保留在途请求和错误状态，使重新加载失败时仍能显示旧清单、保留选择并用原方式重试。HTTP 响应字段可保持兼容。 | 走过空首页、空中间页和空末页，检查发出的游标、重试按钮和已选仓库。现有[浏览器用例](../../app/controler/web/e2e/console.spec.ts#L6731)已构造这些路径。 |
+| **控制台 HTTP 错误 · 局部实现**。[通用 JSON 请求](../../app/controler/web/api.ts#L29)与[文件预览读取](../../app/controler/web/files.ts#L86)都向调用方抛出 `ApiError`。 | 两处分别解析失败响应的 `detail`，代理返回空响应或非 JSON 时用 HTTP 状态回退。错误格式变动要同步两处。 | 共用失败响应到 `ApiError` 的转换。成功分支各自保留 JSON 解码或文件字节流读取；文件分支先处理 ETag 命中的 304，再进入通用失败处理。 | 两条路径分别返回带 `detail` 的错误和无正文的 503，核对提示与状态码；文件路径另测 304、取消与 512 KiB 上限。[文件读取测试](../../app/controler/web/files.test.tsx#L41) · [API 测试](../../app/controler/web/api.test.tsx) |
+
+## 全库检查范围
+
+以基线的受版本控制文件为清单，扫描 Python 定义、前端模块、脚本入口及部署配置，再沿候选项检查调用方和测试。`app/` 包含 176 个 Python 文件、45 个 TS/TSX 文件、2 个 CSS 和 2 个 HTML 文件，上述计数包括包入口、前端测试与构建配置。另查阅了 9 个脚本、22 个部署文件和 4 个 CI 工作流。测试与夹具用于核对行为，锁文件、字体、忽略目录中的生成物不计作实现。
+
+| 实现范围 | 职责与边界 | 本轮判断 |
+|---|---|---|
+| [CLI、发布信息与冒烟入口](../../app/cli.py)、[插件](../../app/plugins)、[遥测](../../app/telemetry) | 启动服务和管理命令、注册扩展、输出日志与指标。 | 启动接线与业务操作有不同调用方。 |
+| [控制端](../../app/controler)的 API、runtime、console、events、workflow、workers、review、reconciliation | 接收用户与 GitHub 事件，协调作业、外部效果及后台核对，把确认结果写回数据库。 | 文件登记任务可与工作端共用。作业回执和 GitHub 操作回执分别参与恢复。[结果应用](../../app/controler/workflow/results.py) |
+| [协议](../../app/contracts)、[领域策略](../../app/domain)、[通信](../../app/communication)、[推理](../../app/inference) | 协议校验入站数据，领域策略判断状态转换，会话负责消息与请求关联，推理适配器执行推理请求。 | 文件任务生命周期适合放在通信层，文件语义留给端点。 |
+| [数据库及具体仓储](../../app/persistence) | 保存 Flow、开工轮次、作业、租约、交付与控制台投影。 | 拒收分配和准备失败都需核对当前轮次，但拒收还要证明已授权派发，准备失败涉及重试预算；两者已有共用的锁定步骤。[分配事务](../../app/persistence/assignments.py#L575) |
+| [GitHub 资源与 API](../../app/github) | 绑定安装与仓库身份，区分部分读取和完整读取，处理外部请求。 | 五类资源的未观测字段判断可收拢。 |
+| [工作端](../../app/worker)的 runtime、state、transport、execution 和 Codex、Amp、Agy、Bub 后端 | 维护本机工作区、会话和作业记录，启动编码器，回传结果。 | 文件任务与进程 I/O 见上表。各后端的会话标识和历史格式决定了各自的解析路径。 |
+| [Web 控制台](../../app/controler/web) | 将服务端投影、会话历史和文件预览呈现给用户，管理请求、滚动与焦点。 | 优先收拢目标分页状态和失败响应解码。文件字节上限与 JSON 响应的解码契约各自保留。 |
+| [构建、迁移、更新和冒烟脚本](../../scripts)、[部署配置](../../deploy)、[CI](../../.github/workflows)、[镜像](../../Dockerfile)及[本地 Compose](../../compose.yaml) | 构建制品、升级与恢复数据库，部署服务并验证目标环境。 | 本轮未找到调用方和运行约束均相同、值得跨部署环境合并的实现。 |

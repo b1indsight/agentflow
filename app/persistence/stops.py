@@ -12,7 +12,7 @@ from app.contracts.protocol import ExecutionStopped, MissingExecution, StopFence
 from app.contracts.receipts import matches_stop_receipt, stop_receipt_digest
 from app.domain.models import DeliveryState, FlowState
 from app.persistence.assignments import AssignmentStore
-from app.persistence.deliveries import DeliveryStore
+from app.persistence.attempts import AttemptStore
 from app.persistence.flows import FlowStore
 from app.persistence.jobs import JobStore
 from app.persistence.repository import Repository
@@ -80,7 +80,7 @@ class StopStore(Repository):
             flow = tx.lock_workflow(job.required_flow_id)
             if flow is None or not flow.accepts(job.kind) or flow.current_attempt_id != job.attempt_id:
                 return False
-            delivery = DeliveryStore(tx).get_delivery(flow.id)
+            delivery = AttemptStore(tx).get_delivery(flow.id)
             if delivery is not None and (delivery.state is DeliveryState.CLOSED or delivery.supersedes(job.kind)):
                 return False
             if not AssignmentStore(tx).assignment_active(job_id, worker_id, token, epoch):
@@ -184,7 +184,7 @@ class StopStore(Repository):
                         (receipt.flow_id,),
                 ).fetchone() is not None:
                     return False
-                delivery = DeliveryStore(tx).get_delivery(intent.flow_id)
+                delivery = AttemptStore(tx).get_delivery(intent.flow_id)
                 if (
                     delivery is not None
                     and delivery.state is DeliveryState.MERGED

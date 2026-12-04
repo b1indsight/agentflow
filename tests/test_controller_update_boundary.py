@@ -44,7 +44,6 @@ async def test_running_worker_reconnects_to_new_controller_and_finishes_once(
     # replay on the new connection without a deployment pause or second execution.
     flow, original, github, client, agent = remote_flow
     SettingsStore(store.database).set_value(TextSetting.SKILL_REPOSITORY, "owner/skills", expected=None)
-    job, = store.jobs.list_jobs(flow.id)
     started, proceed = asyncio.Event(), asyncio.Event()
     issuing, issue = asyncio.Event(), asyncio.Event()
     configure = client.workspaces.configure_git_identity
@@ -70,6 +69,7 @@ async def test_running_worker_reconnects_to_new_controller_and_finishes_once(
         worker = asyncio.create_task(run_worker(client, old))
         tasks.extend([server, worker])
         await asyncio.wait_for(started.wait(), 5)
+        job, = [j for j in store.jobs.list_jobs(flow.id) if j.kind.value == "coding"]
         owner = client.executions[flow.id]
         session = owner.state
         await old.close(code=1001)
@@ -108,7 +108,7 @@ async def test_running_worker_reconnects_to_new_controller_and_finishes_once(
         assert github.opened == ["feat/implement-task"]
         receipt = session.load().terminal.result.delivery_receipt
         assert receipt.status == "prepared"
-        assert receipt.head_sha == store.deliveries.get_delivery(flow.id).head_sha
+        assert receipt.head_sha == store.attempts.get_delivery(flow.id).head_sha
         assert store.flows.get_flow_execution(flow.id).released_at is None
     finally:
         proceed.set()

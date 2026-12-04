@@ -33,7 +33,8 @@ async def test_http_history_finishes_while_execution_is_paused(
         original = getattr(target, method)
 
         async def invoke(*args, **kwargs):
-            if blocked_phase == selected:
+            coding_phase = (selected != "result" or store.jobs.get_job(args[0]).kind.value == "coding")
+            if blocked_phase == selected and coding_phase:
                 started.set()
                 await release.wait()
             return await original(*args, **kwargs)
@@ -65,10 +66,10 @@ async def test_http_history_finishes_while_execution_is_paused(
             log.write_text("".join(json.dumps({"type": kind, "content": text}) + "\n" for kind, text in steps))
     # Real persisted metadata keeps the history cursor stable while execution moves
     # through preparation, tool dispatch and terminal application.
-    attempt = store.flows.get_current_attempt(flow)
+    attempt = store.attempts.get_current_attempt(flow)
     assert attempt is not None
     attempt.codex_session_id = session
-    store.flows.update_attempt(attempt)
+    store.attempts.update_attempt(attempt)
     await worker.workspaces.provision(flow.repo)
     slots = worker.workspaces.inventory()
     store.workers.worker_connected("worker-1", PROTOCOL_VERSION, "prior", workspace=slots[0].workspace,
@@ -79,10 +80,9 @@ async def test_http_history_finishes_while_execution_is_paused(
     control = ControlService(database=store.database)
     control.cancel(flow)
     flow = control.resume(flow, expected_attempt_id=attempt.id)
-    job, = (job for job in store.jobs.list_jobs(flow.id) if job.attempt_id == flow.current_attempt_id)
-    continuation = required(store.flows.get_current_attempt(flow))
+    continuation = required(store.attempts.get_current_attempt(flow))
     continuation.codex_session_id, continuation.session_generation = other_session, 1
-    store.flows.update_attempt(continuation)
+    store.attempts.update_attempt(continuation)
     finish = agent.finish
 
     async def finish_session(context):
@@ -127,7 +127,7 @@ async def test_http_history_finishes_while_execution_is_paused(
             assert first.json()["sessions"][0]["starts_at_beginning"]
             assert not first.json()["sessions"][0]["reached_end"]
             release.set()
-            await wait_until(lambda: required(store.jobs.get_job(job.id)).result_applied_at is not None)
+            await wait_until(lambda: store.flows.get_flow(flow.id).state.value == "review")
             second = await http.get(endpoint, params={"cursor": first.json()["next_cursor"]})
             assert second.status_code == 200, second.text
             assert second.json()["items"][0]["content"]["text"] == "Fixed"

@@ -11,8 +11,8 @@ from psycopg import Connection
 
 from app.domain.models import Flow, Job, utcnow
 from app.persistence.assignments import AssignmentStore
+from app.persistence.attempts import AttemptStore
 from app.persistence.database import Database
-from app.persistence.deliveries import DeliveryStore
 from app.persistence.flows import FlowStore
 from app.persistence.inference import InferenceStore
 from app.persistence.jobs import JobStore
@@ -22,6 +22,7 @@ from app.persistence.records import Row
 from app.persistence.results import ResultStore
 from app.persistence.reviews import ReviewStore
 from app.persistence.stops import StopStore
+from app.persistence.tool_calls import ToolCallStore
 from app.persistence.webhooks import WebhookStore
 from app.persistence.workers import WorkerStore
 
@@ -47,8 +48,9 @@ class Store:
 
     def _bind_repositories(self, db: Database) -> None:
         self._db = db
+        self.attempts = AttemptStore(db)
+        self.tool_calls = ToolCallStore(db)
         self.flows = FlowStore(db)
-        self.deliveries = DeliveryStore(db)
         self.jobs = JobStore(db)
         self.workers = WorkerStore(db)
         self.assignments = AssignmentStore(db)

@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
 from typing import Literal
@@ -23,13 +23,16 @@ from pydantic import (
 )
 from pydantic_core import PydanticUseDefault
 
+from app.domain import utcnow
+from app.domain.attempts import (  # noqa: F401 -- public model imports
+    Attempt,
+    CodingBackend,
+    DeliveryState,
+    FlowDelivery,
+)
 from app.domain.delivery_models import DeliveryReceipt
 from app.domain.inference_models import FailureCode, InferenceCapability, InferenceJob
-
-
-def utcnow() -> datetime:
-    return datetime.now(UTC)
-
+from app.domain.jobs import JobKind, JobState
 
 # --------------------------------------------------------------------------- 枚举
 
@@ -52,29 +55,6 @@ WORKING_STATES = frozenset({FlowState.QUEUED, FlowState.RUNNING, FlowState.REVIE
 class ArchiveReason(StrEnum):
     SUCCEEDED = "succeeded"
     ABANDONED = "abandoned"
-
-
-class DeliveryState(StrEnum):
-    NONE = "none"
-    WAITING = "waiting"
-    OPENING = "opening"
-    OPEN = "open"
-    CLOSED = "closed"
-    MERGED = "merged"
-
-
-class JobKind(StrEnum):
-    INITIAL = "initial"  # 首轮编码
-    REVISION = "revision"  # 修订
-    ARCHIVE = "archive"  # 收尾归档
-    INFERENCE = "inference"
-
-
-class JobState(StrEnum):
-    QUEUED = "queued"
-    RUNNING = "running"
-    DONE = "done"
-    FAILED = "failed"
 
 
 class WorkerStatus(StrEnum):
@@ -138,6 +118,7 @@ class Flow(BaseModel):
     id: int
     child_flow_id: int = Field(default_factory=lambda data: data["id"])
     repo: str  # "owner/name"
+    base_branch: str = "main"
     issue_number: int | None
     task_content: str | None = None
     title: str | None = None
@@ -186,30 +167,13 @@ class Flow(BaseModel):
             return self.state is FlowState.FINALIZING
         return self.state in WORKING_STATES and self.archive_reason is None
 
-    def retires(self, job: Job, delivery: FlowDelivery | None) -> bool:
+    def retires(self, kind: JobKind, attempt_id: int | None, delivery: FlowDelivery | None) -> bool:
         """Check superseded intent; callers retain stage, attempt and dispatch fences."""
         return (
-            job.attempt_id != self.required_attempt_id
-            or (self.archive_reason is not None and job.kind is not JobKind.ARCHIVE)
-            or (delivery is not None and delivery.supersedes(job.kind))
+            attempt_id != self.required_attempt_id
+            or (self.archive_reason is not None and kind is not JobKind.ARCHIVE)
+            or (delivery is not None and delivery.supersedes(kind))
         )
-
-
-type CodingBackend = Literal["codex", "amp", "agy"]
-
-
-class Attempt(BaseModel):
-    """One start of a Flow; recovery and retry keep this identity."""
-
-    id: int
-    flow_id: int
-    coding_agent: CodingBackend | None = None
-    codex_session_id: str | None = None
-    session_generation: int = 0
-    last_revision_summary: str = ""
-    revision_cycles: int = 0
-    created_at: datetime = Field(default_factory=utcnow)
-    updated_at: datetime = Field(default_factory=utcnow)
 
 
 class FlowExecution(BaseModel):
@@ -219,34 +183,9 @@ class FlowExecution(BaseModel):
     worker_id: str
     workspace: str
     generation: int = Field(gt=0)
-    repo_identity: str
     bound_at: datetime = Field(default_factory=utcnow)
     recovery_deadline: datetime | None = None
     released_at: datetime | None = None
-
-
-class FlowDelivery(BaseModel):
-    """The branch and pull request belonging to a specific Attempt."""
-
-    flow_id: int
-    attempt_id: int
-    branch: str
-    base_branch: str | None = None
-    state: DeliveryState = DeliveryState.NONE
-    pr_number: int | None = None
-    url: str | None = None
-    head_sha: str | None = None
-    merged_at: datetime | None = None
-    merge_commit_sha: str | None = None
-    title: str | None = None
-    body: str | None = None
-    version: int = 0
-    created_at: datetime = Field(default_factory=utcnow)
-    updated_at: datetime = Field(default_factory=utcnow)
-
-    def supersedes(self, kind: JobKind) -> bool:
-        """Closed PRs retire coding/review intent; merged deliveries still require archive."""
-        return self.state in {DeliveryState.CLOSED, DeliveryState.MERGED} and kind is not JobKind.ARCHIVE
 
 
 class FlowToolCall(BaseModel):
@@ -308,6 +247,11 @@ class Job(BaseModel):
         elif self.flow_id is None or self.inference is not None:
             raise ValueError("coding jobs require a Flow and cannot contain inference")
         return self
+
+    @property
+    def execution_kind(self) -> str:
+        """Discriminator used in worker execution receipts."""
+        return "workspace_init" if self.kind is JobKind.INITIAL else self.kind.value
 
     @property
     def required_flow_id(self) -> int:

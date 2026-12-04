@@ -113,6 +113,7 @@ _CODING_BACKENDS = {"app.worker.agy", "app.worker.amp", "app.worker.bub", "app.w
     ("worker/codex", {"fastapi"} | (_CODING_BACKENDS - {"app.worker.codex"})),
     ("controler/workflow/lifecycle.py", {"app.controler.workflow.results", "app.controler.workflow.effects",
                                         "app.controler.workflow.service", "app.controler.workflow.tools"}),
+    ("controler/workflow/attempts.py", {"app.controler"}),
     ("controler/workflow/initial.py", {"app.controler"}),
     ("controler/workflow/preparation.py", {"app.controler"}),
     ("controler/workflow/plans.py", {"app.controler"}),
@@ -138,8 +139,8 @@ def test_packages_keep_responsibility_boundaries(package: str, forbidden: set[st
     if github_layer:
         # The public facade also re-exports the higher-level resources.
         assert "app.github" not in modules
-    if package == "controler/workflow/initial.py":
-        # INITIAL owns preparation and plans; neither leaf may depend on orchestration.
+    if package in {"controler/workflow/initial.py", "controler/workflow/attempts.py"}:
+        # Task preparation and result planning must stay independent of the job coordinator.
         leaves = {"app.controler.workflow.preparation", "app.controler.workflow.plans"}
         modules = {module for module in modules if not contains_forbidden({module}, leaves)}
     assert not contains_forbidden(modules, forbidden)
@@ -155,20 +156,15 @@ def test_only_isolated_bub_entrypoint_imports_the_sdk():
 
 
 def test_flow_lifecycle_sql_writes_have_one_runtime_owner():
-    # The delivery store shares the row but must never bypass the lifecycle ledger.
     writers = set()
     for path in Path("app").rglob("*.py"):
+        if path.as_posix() == "app/persistence/schema.py":  # One-time schema upgrades run before scheduling.
+            continue
         for node in ast.walk(ast.parse(path.read_text())):
             if (isinstance(node, ast.Constant) and isinstance(node.value, str)
                     and re.search(r"\b(?:UPDATE|INSERT\s+INTO)\s+flows\b", node.value,
                                   re.IGNORECASE)):
-                if path == Path("app/persistence/deliveries.py"):
-                    assignments = re.search(r"UPDATE flows SET (.+?) WHERE", node.value, re.IGNORECASE | re.DOTALL)
-                    assert assignments and all(
-                        part.strip().startswith("delivery_") for part in assignments[1].split(",")
-                    ), node.value
-                else:
-                    writers.add(path.as_posix())
+                writers.add(path.as_posix())
     assert writers == {"app/persistence/flows.py"}
 
 

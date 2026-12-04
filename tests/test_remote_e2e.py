@@ -26,6 +26,7 @@ from app.domain.models import (
     CodingExecutionResult,
     DeliveryState,
     FlowState,
+    JobKind,
     JobState,
 )
 from app.github import GitHubError, GitHubErrorKind, Installation, RemoteRef
@@ -92,7 +93,7 @@ class QueueConnection:
 @pytest.fixture
 def remote_flow(store, tmp_path, monkeypatch, recording_resources, server_runtime, request):
     """Use the normal coordinator/executor; only GitHub and the coding agent are scripted."""
-    flow = required(ControlService(database=store.database).create_flow("owner/repo", 8, 42))
+    flow = required(ControlService(database=store.database).create_flow("owner/repo", 8, 42, base_branch="trunk"))
     github = RecordingGitHub()
     server = server_runtime(github=github)
     root, remote = managed_seed(tmp_path)
@@ -130,7 +131,7 @@ def remote_flow(store, tmp_path, monkeypatch, recording_resources, server_runtim
             self.models.append(model)
             self.efforts.append(effort)
             self.started.append((task, cwd))
-            branch = store.deliveries.get_delivery(flow.id).branch
+            branch = store.attempts.get_delivery(flow.id).branch
             _git("checkout", "-b", branch, cwd=cwd)
             (cwd / "README.md").write_text("implemented\n")
             _git("add", "README.md", cwd=cwd)
@@ -197,7 +198,7 @@ async def test_running_worker_obtains_replacement_over_current_connection(store,
     async def delayed_push(task, cwd, *, context, **kwargs):
         nonlocal clock
         agent.started.append((task, cwd))
-        branch = store.deliveries.get_delivery(flow.id).branch
+        branch = store.attempts.get_delivery(flow.id).branch
         _git("checkout", "-b", branch, cwd=cwd)
         _git("commit", "--allow-empty", "-m", "original", cwd=cwd)
         clock += timedelta(hours=25)
@@ -210,21 +211,21 @@ async def test_running_worker_obtains_replacement_over_current_connection(store,
             input="url=https://github.com/owner/repo.git\n\n", capture_output=True, text=True, check=True,
         )
         assert f"password=test-token-{clock.date()}\n" in filled.stdout
-        _git("push", "origin", store.deliveries.get_delivery(flow.id).branch, cwd=cwd)
+        _git("push", "origin", store.attempts.get_delivery(flow.id).branch, cwd=cwd)
         return await agent.finish(context)
 
     monkeypatch.setattr(Installation, "create_push_capability", mint)
     monkeypatch.setattr(agent, "start", delayed_push)
     monkeypatch.setattr(agent, "resume", resumed_push)
     async with remote_connection(server, worker):
-        await wait_until(lambda: store.jobs.list_jobs(flow.id)[0].result_applied_at is not None)
+        await wait_until(lambda: store.flows.get_flow(flow.id).state is FlowState.REVIEW)
         assert required(store.flows.get_flow(flow.id)).state is FlowState.REVIEW
         assert len(agent.started) == 1
 
 
 async def test_cancel_unreceived_dispatch_after_worker_restart(store, remote_flow, monkeypatch):
     flow, server, _, worker, _ = remote_flow
-    control = ControlService(database=store.database, jobs_available=server.gateway.wake_all)
+    control = ControlService(database=store.database)
     lost, stops = asyncio.Event(), []
     send = QueueSocket.send_text
 
@@ -252,7 +253,7 @@ async def test_cancel_unreceived_dispatch_after_worker_restart(store, remote_flo
         await wait_until(lambda: store.stops.pending("worker-1") is None)
         assert required(store.jobs.get_job(intent.job_id)).started_at is None
         assert required(store.flows.get_flow_execution(flow.id)).released_at is not None
-        other = required(control.create_flow("owner/repo", 9, 42))
+        other = required(control.create_flow("owner/repo", 9, 42, base_branch="trunk"))
         await wait_until(lambda: any(j.kind.value == "initial" and j.started_at for j in store.jobs.list_jobs(other.id)))
         assert stops == [intent.fence()]
 
@@ -318,9 +319,11 @@ async def test_control_gateway_and_worker_client_complete_one_remote_job(store, 
         return await start(task, cwd, context=context, **kwargs)
 
     monkeypatch.setattr(agent, "start", search_then_start)
-    job, = store.jobs.list_jobs(flow.id)
+    initial, = store.jobs.list_jobs(flow.id)
     async with remote_connection(subject, worker):
-        await wait_until(lambda: required(store.jobs.get_job(job.id)).result_applied_at is not None)
+        await wait_until(lambda: store.flows.get_flow(flow.id).state is FlowState.REVIEW)
+        job = next(j for j in store.jobs.list_jobs(flow.id) if j.kind is JobKind.CODING)
+        assert job.source_job_id == initial.id
         # A server commit alone is not completion: the correlated business ACK must
         # reach the worker and retire its durable journal, independently of inventory.
         await wait_until(lambda: worker.executions[flow.id].state.load().acknowledged)
@@ -365,10 +368,10 @@ async def test_control_gateway_and_worker_client_complete_one_remote_job(store, 
     ).terminal
     assert terminal == journal.terminal and terminal.result.session_id == "session-1"
     assert required(store.flows.get_flow(flow.id)).state is FlowState.REVIEW
-    delivery = required(store.deliveries.get_delivery(flow.id))
+    delivery = required(store.attempts.get_delivery(flow.id))
     assert delivery.state is DeliveryState.OPEN and delivery.pr_number == 17
     assert delivery.head_sha == terminal.result.commit_sha
-    call = required(store.deliveries.get_tool_call(terminal.result.open_pr_call_id))
+    call = required(store.tool_calls.get(terminal.result.open_pr_call_id))
     assert call.response == terminal.result.delivery_receipt
     assert github.opened == ["feat/implement-task"] and len(agent.started) == 1
     assert agent.models == ["codex-wire-model" if worker.settings.coding_agent == "codex"
@@ -425,10 +428,12 @@ async def test_initial_yields_until_input_or_archive(store, remote_flow, monkeyp
 
     monkeypatch.setattr(agent, "finish", pause)
     monkeypatch.setattr(agent, "resume", resume)
-    job, = store.jobs.list_jobs(flow.id)
+    initial, = store.jobs.list_jobs(flow.id)
     async with (httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://test") as console,
                 remote_connection(server, worker)):
-        await wait_until(lambda: store.jobs.get_job(job.id).result_applied_at is not None)
+        await wait_until(lambda: store.flows.get_flow(flow.id).state is FlowState.REVIEW)
+        job = next(j for j in store.jobs.list_jobs(flow.id) if j.kind is JobKind.CODING)
+        assert job.source_job_id == initial.id
         assert store.jobs.get_job(job.id).state is JobState.DONE
         assert store.flows.get_flow(flow.id).state is FlowState.REVIEW and not github.opened
         assert ConsoleStore(store.database).detail(flow.id).action == "awaiting_input"
@@ -445,8 +450,9 @@ async def test_initial_yields_until_input_or_archive(store, remote_flow, monkeyp
                     await submit_input()
             else:
                 server.service.dispatch_pending_inputs()
-            await wait_until(lambda: store.deliveries.get_delivery(flow.id).pr_number is not None)
-            assert len([j for j in store.jobs.list_jobs(flow.id) if j.kind.value == "initial"]) == 2
+            await wait_until(lambda: store.attempts.get_delivery(flow.id).pr_number is not None)
+            assert len([j for j in store.jobs.list_jobs(flow.id) if j.kind.value == "initial"]) == 1
+            assert len([j for j in store.jobs.list_jobs(flow.id) if j.kind.value == "coding"]) == 2
             assert len(agent.started) == 1 and len(github.opened) == 1
         else:
             response = await console.post(f"/api/flows/{flow.id}/archive", headers=issuer.headers(), json={
@@ -466,15 +472,15 @@ async def test_existing_remote_branch_is_not_taken_over(store, remote_flow):
     _git("branch", branch, cwd=seed)
     _git("push", "origin", branch, cwd=seed)
     before = _git("ls-remote", "origin", f"refs/heads/{branch}", cwd=seed)
-    coding, = store.jobs.list_jobs(flow.id)
     async with remote_connection(server, worker):
-        await wait_until(lambda: store.jobs.get_job(coding.id).result_applied_at is not None)
-    failed = store.jobs.get_job(coding.id)
-    assert failed.state is JobState.FAILED and failed.started_at is None
+        await wait_until(lambda: store.flows.get_flow(flow.id).state is FlowState.BLOCKED)
+    assert not any(j.kind is JobKind.CODING for j in store.jobs.list_jobs(flow.id))
+    failed = store.jobs.get_job(store.flows.get_flow(flow.id).title_job_id)
+    assert failed.state is JobState.FAILED
     assert "already exists" in failed.last_error
-    assert store.deliveries.get_delivery(flow.id) is None
+    assert store.attempts.get_delivery(flow.id) is None
     assert github.opened == agent.started == []
-    assert not any(call["operation"] == "create_push_capability" for call in github.resource_calls)
+    assert sum(call["operation"] == "create_push_capability" for call in github.resource_calls) == 1
     assert _git("ls-remote", "origin", f"refs/heads/{branch}", cwd=seed) == before
 
 
@@ -564,3 +570,23 @@ async def test_first_new_assignment_without_a_source_ignores_previous_connection
         (_, workspace), = agent.started
         assert not (workspace / ".agents/skills/style").is_symlink()
         await wait_until(lambda: worker.executions[flow.id].state.load().acknowledged)
+
+
+async def test_workspace_failure_retries_initialization_before_coding(store, remote_flow, monkeypatch):
+    # A failed checkout must not start naming or coding; retry can reuse the reserved slot.
+    flow, server, _, worker, agent = remote_flow
+    claim = worker.workspaces.claim
+    with monkeypatch.context() as patch:
+        patch.setattr(worker.workspaces, "claim", AsyncMock(side_effect=OSError("checkout failed")))
+        async with remote_connection(server, worker):
+            await wait_until(lambda: store.flows.get_flow(flow.id).state is FlowState.BLOCKED)
+            initial, = store.jobs.list_jobs(flow.id)
+            assert initial.state is JobState.FAILED
+            assert not agent.started
+            await wait_until(lambda: worker.executions[flow.id].state.load().acknowledged)
+            patch.setattr(worker.workspaces, "claim", claim)
+            assert server.service.retry(store.flows.get_flow(flow.id))
+            await wait_until(lambda: store.flows.get_flow(flow.id).state is FlowState.REVIEW)
+            jobs = store.jobs.list_jobs(flow.id)
+            assert [job.kind.value for job in jobs] == ["initial", "initial", "inference", "coding"]
+            assert jobs[3].source_job_id == jobs[1].id and len(agent.started) == 1

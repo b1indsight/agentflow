@@ -9,8 +9,9 @@ from psycopg.types.json import Jsonb
 from app.contracts.protocol import (
     ArchiveTask,
     AssignmentArguments,
+    CodingTask,
     ExecutionStopped,
-    InitialTask,
+    WorkspaceInitTask,
 )
 from app.domain.flow_policy import FlowEvent
 from app.domain.models import (
@@ -42,9 +43,17 @@ def assignment(flow: int, workspace: str, generation: int = 1) -> AssignmentArgu
     return AssignmentArguments(
         job_id=flow, flow_id=flow, assignment_token=f"token-{flow}",
         workspace=workspace, generation=generation,
-        task=InitialTask(flow_id=flow, attempt_id=flow, repo="owner/repo",
-                         repo_identity="worker-a:owner/repo", issue_number=flow,
+        task=CodingTask(flow_id=flow, attempt_id=flow, repo="owner/repo",
+                         issue_number=flow,
                          task_content="Issue\n\nBody", branch=f"flow/{flow}"),
+    )
+
+
+def init_assignment(flow: int, workspace: str, generation: int = 1) -> AssignmentArguments:
+    return AssignmentArguments(
+        job_id=flow, flow_id=flow, assignment_token=f"token-{flow}", workspace=workspace, generation=generation,
+        task=WorkspaceInitTask(flow_id=flow, attempt_id=flow, repo="owner/repo",
+                               base_branch="main"),
     )
 
 
@@ -196,6 +205,7 @@ async def test_two_executors_share_pool_but_agents_overlap_on_assigned_paths(tmp
 
     tasks = []
     for flow, target in enumerate(targets, 1):
+        await claim(runtime.workspaces, flow, target)
         received = assignment(flow, target.workspace)
         # The unpinned assignment must still use the startup default while Codex is running.
         received.task.coding_agent = None if flow == 1 else "codex"
@@ -243,7 +253,7 @@ async def test_flow_journals_isolate_unacknowledged_received_and_archive_resume(
     archive = received.model_copy(update={
         "job_id": 3, "assignment_token": "archive",
         "task": ArchiveTask(flow_id=1, attempt_id=1, repo="owner/repo", worker_id="worker-a",
-                            repo_identity="worker-a:owner/repo", delivery_version=1),
+                            delivery_version=1),
     })
     first.record_received(archive)
     first.record_started()
@@ -295,7 +305,7 @@ async def test_failed_preparation_ack_does_not_mutate_selected_target(
     pool = RepositoryWorkspaces(root, "worker-a")
     target = (await pool.provision("owner/repo"))[1]
     state = ExecutionState(root, 1)
-    received = assignment(1, target.workspace)
+    received = init_assignment(1, target.workspace)
     state.record_received(received)
     state.record_started()
 
@@ -305,13 +315,11 @@ async def test_failed_preparation_ack_does_not_mutate_selected_target(
     monkeypatch.setattr("app.worker.execution.workspaces.ensure_seed", failed_seed)
     agent = RecordingAgent()
     executor = WorkerExecutor(root, agent, worker_id="worker-a", state=state, workspaces=pool)
-    result = await executor.execute(
-        received.task, assignment_secret() if during_claim else None,
-        tool_caller=RecordingToolCaller(),
-    )
-    assert result.exit_code != 0 and state.load().workspace is None
-    assert not agent.started
-    state.complete(result)
+    with pytest.raises(VcsVerificationError, match="controlled preparation failure" if during_claim else "credential") as failure:
+        await executor.execute(received.task, assignment_secret() if during_claim else None,
+                               tool_caller=RecordingToolCaller())
+    assert state.load().workspace is None and not agent.started
+    state.complete(failure.value)
     before = manifest_json(pool)
     state.acknowledge(1, JobState.FAILED)
     restarted = ExecutionState(root, 1)
@@ -348,12 +356,12 @@ async def test_late_result_ack_never_mutates_newer_binding(tmp_path):
 def merged_business(store, flow_id):
     """Model the business commit independently of the resource settlement under test."""
     flow = store.flows.get_flow(flow_id)
-    delivery = store.deliveries.get_delivery(flow.id)
+    delivery = store.attempts.get_delivery(flow.id)
     if delivery is None:
-        delivery = store.deliveries.get_or_create_delivery(flow.required_attempt_id, flow.initial_branch)
+        delivery = store.attempts.bind_delivery(flow.required_attempt_id, flow.initial_branch)
     delivery.state, delivery.pr_number = DeliveryState.MERGED, 17
     delivery.merged_at, delivery.merge_commit_sha = store.now(), "a" * 40
-    store.deliveries.update_delivery(delivery)
+    store.attempts.update_delivery(delivery)
     with store.flows.locked(flow.id) as context:
         flow = context.flow
         flow.archive_reason = ArchiveReason.SUCCEEDED

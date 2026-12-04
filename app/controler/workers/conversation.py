@@ -32,6 +32,7 @@ from app.contracts.protocol import (
 )
 from app.controler.workflow.service import FlowReadOnly
 from app.domain.models import Attempt
+from app.persistence.attempts import AttemptStore
 from app.persistence.database import Database
 from app.persistence.flows import FlowStore
 
@@ -114,6 +115,7 @@ class ConversationService:
     """Resolve trusted flow/session metadata before sending a worker query."""
 
     def __init__(self, broker: ConversationBroker, *, database: Database) -> None:
+        self.attempts = AttemptStore(database)
         self.flows = FlowStore(database)
         self.broker = broker
 
@@ -127,7 +129,7 @@ class ConversationService:
         if execution is None:
             return None, []
         attempts: dict[str, Attempt] = {}
-        for attempt in self.flows.list_attempts(flow_id):
+        for attempt in self.attempts.list_attempts(flow_id):
             if attempt.codex_session_id:
                 try:
                     HistoryQuery(session_id=attempt.codex_session_id)
@@ -180,7 +182,7 @@ class ConversationService:
             )
         except ValidationError as exc:
             raise ConversationFailure("cursor_invalid") from exc
-        owner = await asyncio.to_thread(self.flows.session_worker, attempt.id)
+        owner = await asyncio.to_thread(self.attempts.session_worker, attempt.id)
         try:
             if owner is None:
                 raise ConversationFailure("worker_unavailable")

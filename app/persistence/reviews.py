@@ -29,8 +29,7 @@ from app.domain.review_models import (
 )
 from app.domain.review_policy import decide_review_batch
 from app.github import ReviewThreads
-from app.persistence.agent_inputs import AgentInputStore
-from app.persistence.deliveries import DeliveryStore
+from app.persistence.attempts import AttemptStore
 from app.persistence.flows import FlowStore
 from app.persistence.jobs import JobStore
 from app.persistence.repository import Repository
@@ -62,7 +61,7 @@ class ReviewStore(Repository):
             flow = tx.lock_workflow(flow_id)
             if not WebhookStore(tx).record_event(delivery_id, event_type, flow_id, payload):
                 return False
-            delivery = DeliveryStore(tx).get_delivery(flow_id)
+            delivery = AttemptStore(tx).get_delivery(flow_id)
             if (
                 flow is None
                 or flow.history_only
@@ -293,7 +292,7 @@ class ReviewStore(Repository):
 
     def _claim(self, flow: Flow) -> ReviewBatch | None:
         flow_id, attempt_id = flow.id, flow.current_attempt_id
-        delivery = DeliveryStore(self._db).get_delivery(flow_id)
+        delivery = AttemptStore(self._db).get_delivery(flow_id)
         if attempt_id is None or delivery is None or delivery.state is not DeliveryState.OPEN:
             return None
         with self._db.connection() as connection:
@@ -373,7 +372,7 @@ class ReviewStore(Repository):
     def current(self, batch: ReviewBatch) -> bool:
         """Check under the workflow lock before accepting a batch prerequisite."""
         flow = FlowStore(self._db).get_flow(batch.flow_id)
-        delivery = DeliveryStore(self._db).get_delivery(batch.flow_id)
+        delivery = AttemptStore(self._db).get_delivery(batch.flow_id)
         fresh = self.get_batch(batch.id)
         return (
             flow is not None
@@ -441,7 +440,7 @@ class ReviewStore(Repository):
         Observations never manufacture an addressed or remote-resolution receipt from observed flags.
         """
         flow = FlowStore(self._db).get_flow(flow_id)
-        delivery = DeliveryStore(self._db).get_delivery(flow_id)
+        delivery = AttemptStore(self._db).get_delivery(flow_id)
         if (flow is None or flow.current_attempt_id is None or delivery is None
                 or snapshot.repo != flow.repo or snapshot.pr_number != delivery.pr_number):
             raise ValueError("thread observation does not belong to active PR")
@@ -572,19 +571,6 @@ class ReviewStore(Repository):
         self.for_job(job)
         if job.payload is not None and job.payload.get("revision") is not None:
             return RevisionTask.model_validate(job.payload["revision"])
-        return self._save_revision(job, task)
-
-    def replace_frozen_instruction(self, job: Job, instruction: str) -> RevisionTask:
-        """Correct the prompt and its image references under the undispatched job's lock."""
-        self.for_job(job)
-        task = RevisionTask.model_validate((job.payload or {})["revision"])
-        if task.instruction == instruction:
-            return task
-        task.instruction = instruction
-        task.images = AgentInputStore(self._db).images_for(task.flow_id, task.task_content + "\n" + instruction)
-        return self._save_revision(job, task)
-
-    def _save_revision(self, job: Job, task: RevisionTask) -> RevisionTask:
         payload = {**(job.payload or {}), "revision": task.model_dump(mode="json")}
         with self._db.connection() as connection:
             connection.execute("UPDATE jobs SET payload=%s WHERE id=%s", (Jsonb(payload), job.id))

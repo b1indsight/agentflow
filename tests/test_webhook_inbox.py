@@ -52,7 +52,6 @@ def consumer(store, request_skill_sync=lambda: None):
         RecordingGitHub(),
         database=store.database,
         plugins=get_plugin_manager(),
-        jobs_available=lambda: None,
         request_skill_sync=request_skill_sync,
     )
 
@@ -102,8 +101,6 @@ async def test_bot_lookup_retries_without_claiming_receipts(
     receive(store.webhooks)
     worker = consumer(store)
     worker.github = GitHubApp(app_settings(tmp_path))
-    applied = asyncio.Event()
-    worker.jobs_available = applied.set
     sleeping, release = asyncio.Event(), asyncio.Event()
     attempts = 0
 
@@ -147,7 +144,9 @@ async def test_bot_lookup_retries_without_claiming_receipts(
             assert attempts == 1 and receipt.state == "pending" and receipt.attempts == 0
         if not cancel:
             release.set()
-            await asyncio.wait_for(applied.wait(), 5)
+            async with asyncio.timeout(5):
+                while store.webhooks.list()[0].state != "done":
+                    await asyncio.sleep(0.01)
     finally:
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -167,8 +166,8 @@ def test_failure_after_event_reservation_rolls_back_business_and_replays(store, 
     receive(inbox)
     trigger = ControlService.create_flow
 
-    def fail_after_trigger(self, *args):
-        trigger(self, *args)
+    def fail_after_trigger(self, *args, **kwargs):
+        trigger(self, *args, **kwargs)
         raise RuntimeError("sensitive error must not persist")
 
     monkeypatch.setattr(ControlService, "create_flow", fail_after_trigger)
@@ -212,10 +211,10 @@ def test_expired_claim_is_replayed_but_old_ack_cannot_complete_it(store, monkeyp
 def test_poison_delivery_does_not_block_following_event_and_can_retry(store, monkeypatch):
     trigger = ControlService.create_flow
 
-    def unavailable(self, repo, number, installation):
+    def unavailable(self, repo, number, installation, **kwargs):
         if repo == "owner/repo":
             raise OperationalError("write unavailable")
-        return trigger(self, repo, number, installation)
+        return trigger(self, repo, number, installation, **kwargs)
 
     monkeypatch.setattr(ControlService, "create_flow", unavailable)
     inbox = store.webhooks
@@ -245,9 +244,7 @@ def test_poison_delivery_does_not_block_following_event_and_can_retry(store, mon
 def test_failed_completion_rolls_back_business_and_notifications(store, monkeypatch):
     inbox = store.webhooks
     receive(inbox)
-    notifications = []
     service = ControlService(
-        jobs_available=lambda: notifications.append(True),
         database=store.database,
     )
 
@@ -260,19 +257,13 @@ def test_failed_completion_rolls_back_business_and_notifications(store, monkeypa
         RecordingGitHub(),
         database=store.database,
         plugins=service.plugins,
-        jobs_available=service.notify_jobs,
         request_skill_sync=lambda: None,
     ).sweep()
     assert store.flows.get_active_flow("owner/repo", 7) is None
-    assert not notifications
 
 
 def test_webhook_transaction_does_not_rebind_the_root_service(store):
-    # The API service shares the database and notification callback with receipt-local
-    # services; replay must not expire its connection or defer its later notifications.
-    notifications = []
     service = ControlService(
-        jobs_available=lambda: notifications.append(True),
         database=store.database,
     )
     worker = WebhookConsumer(
@@ -280,15 +271,12 @@ def test_webhook_transaction_does_not_rebind_the_root_service(store):
         RecordingGitHub(),
         database=store.database,
         plugins=service.plugins,
-        jobs_available=service.notify_jobs,
         request_skill_sync=lambda: None,
     )
     receive(store.webhooks)
     assert worker.sweep() == 1
-    assert notifications == [True]
     flow = service.create_flow("owner/repo", 8, 42)
     assert flow is not None and store.flows.get_flow(flow.id) is not None
-    assert notifications == [True, True]
 
 
 def test_cleanup_preserves_pending_and_dedup_identity(store):
@@ -421,10 +409,10 @@ def test_distinct_receipt_waits_for_older_repository_transaction(store: Store) -
 ])
 def test_all_business_routes_rollback_with_receipt(store, monkeypatch, event, action):
     flow = store.flows.create_flow("owner/repo", 7, 42)
-    delivery = store.deliveries.get_or_create_delivery(flow.required_attempt_id, "flow/7")
+    delivery = store.attempts.bind_delivery(flow.required_attempt_id, "flow/7")
     delivery.state, delivery.pr_number = DeliveryState.OPEN, 17
     delivery.head_sha = "b" * 40
-    store.deliveries.update_delivery(delivery)
+    store.attempts.update_delivery(delivery)
     body = payload()
     body.update(action=action, pull_request={"number": 17, "merged": True,
                 "merged_at": "2026-09-18T01:00:00Z", "merge_commit_sha": "a" * 40})
@@ -455,7 +443,6 @@ def test_all_business_routes_rollback_with_receipt(store, monkeypatch, event, ac
         RecordingGitHub(),
         database=store.database,
         plugins=plugins,
-        jobs_available=lambda: None,
         request_skill_sync=lambda: None,
     )
 
@@ -467,7 +454,7 @@ def test_all_business_routes_rollback_with_receipt(store, monkeypatch, event, ac
         worker.sweep()
     assert not store.webhooks.event_seen("route")
     assert store.flows.get_flow(flow.id).state == FlowState.QUEUED
-    assert store.deliveries.get_delivery(flow.id).state == DeliveryState.OPEN
+    assert store.attempts.get_delivery(flow.id).state == DeliveryState.OPEN
     assert not store.reviews.pending(flow.id)
     assert observed == []
     assert statuses == []
@@ -504,7 +491,7 @@ def test_retry_cannot_be_overtaken_by_cancellation(store, monkeypatch):
     inbox = store.webhooks
     trigger = ControlService.create_flow
     receive(inbox, 'trigger')
-    def fail(*args):
+    def fail(*args, **kwargs):
         raise RuntimeError('transient failure')
     monkeypatch.setattr(ControlService, 'create_flow', fail)
     consumer(store).sweep()

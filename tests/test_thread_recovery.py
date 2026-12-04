@@ -111,19 +111,19 @@ def thread_resources(revision_resources, monkeypatch):
 async def thread_revision(store, request, thread_resources):
     mode = getattr(request, "param", "one")
     flow = store.flows.create_flow("owner/repo", 8, 42)
-    attempt = store.flows.get_current_attempt(flow)
+    attempt = store.attempts.get_current_attempt(flow)
     assert attempt is not None
     attempt.codex_session_id = "old-session"
-    store.flows.update_attempt(attempt)
+    store.attempts.update_attempt(attempt)
     register_worker(store, "worker-a", repo=flow.repo, epoch="epoch")
     initial = enqueue_job(store, flow.id, JobKind.INITIAL)
     assert store.assignments.assign_job("worker-a", "initial", "epoch") is not None
     assert store.assignments.finish_assignment(initial.id, "worker-a", "initial", JobState.DONE, "epoch")
     report_settled(store, initial.id, epoch="epoch")
-    delivery = store.deliveries.get_or_create_delivery(flow.required_attempt_id, "flow/1")
+    delivery = store.attempts.bind_delivery(flow.required_attempt_id, "flow/1")
     delivery.pr_number, delivery.state = 17, DeliveryState.OPEN
     delivery.head_sha, delivery.base_branch = "baseline", "main"
-    store.deliveries.update_delivery(delivery)
+    store.attempts.update_delivery(delivery)
     github = ThreadGitHub()
     if mode in {"multiple", "mixed"}:
         github.thread = github.thread.model_copy(update={"comments": Batch[ReviewComment](items=(*github.thread.comments.items, human(2, reply_to_id=1)))})
@@ -172,7 +172,7 @@ async def test_lost_response_replays_one_reply_and_one_resolve(store, thread_rev
     assert await subject.results.apply(job.id) is JobState.DONE
     assert len(github.replies) == 1 and github.resolves == ["T1"]
     assert store.reviews.pending(flow.id) == []
-    assert store.deliveries.get_delivery(flow.id).head_sha == "revision"
+    assert store.attempts.get_delivery(flow.id).head_sha == "revision"
 
 
 @pytest.mark.parametrize("status", [401, 429])
@@ -263,7 +263,7 @@ async def test_permission_denial_keeps_diagnostic_without_rerunning_code(
 
     monkeypatch.setattr(ReviewThread, "reply" if operation == "reply_review_thread" else "resolve", denied)
     assert await subject.results.apply(job.id) is JobState.DONE
-    assert store.deliveries.get_delivery(flow.id).head_sha == "revision"
+    assert store.attempts.get_delivery(flow.id).head_sha == "revision"
     batch = batch_for(store, store.jobs.get_job(job.id))
     assert batch.state.value == "waiting"
     assert any(r.receipt and "permission" in (r.receipt.pending_reason or "") for r in store.results.list_effects(job.id))
@@ -364,7 +364,7 @@ async def test_missing_status_label_does_not_suppress_revision_or_reviewers(
     monkeypatch.setattr(Issue, "add_label", missing)
     assert await subject.results.apply(job.id) is JobState.DONE
     assert store.flows.get_flow(flow.id).state is FlowState.REVIEW
-    assert store.deliveries.get_delivery(flow.id).head_sha == "revision"
+    assert store.attempts.get_delivery(flow.id).head_sha == "revision"
     assert store.reviews.pending(flow.id) == []
     record = next(
         r for r in store.results.list_effects(job.id) if isinstance(r.payload, LabelEffect)
@@ -470,6 +470,6 @@ async def test_next_revision_combines_valid_historical_coverage_on_the_same_pr(
     assert accept(store, job, result)
     assert await subject.results.apply(job.id) is JobState.DONE
     assert len(github.replies) == 2 and github.resolves == ["T1"]
-    assert github.opened == [] and store.deliveries.get_delivery(flow.id).pr_number == 17
+    assert github.opened == [] and store.attempts.get_delivery(flow.id).pr_number == 17
     assert store.reviews.pending(flow.id) == []
-    assert store.flows.get_current_attempt(store.flows.get_flow(flow.id)).revision_cycles == 2
+    assert store.attempts.get_current_attempt(store.flows.get_flow(flow.id)).revision_cycles == 2

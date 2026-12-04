@@ -11,7 +11,13 @@ from uuid import uuid4
 from psycopg.rows import class_row
 from psycopg.types.json import Jsonb
 
-from app.contracts.protocol import Failed, InferenceResult, TerminalPayload, terminal_digest
+from app.contracts.protocol import (
+    Failed,
+    InferenceResult,
+    Succeeded,
+    TerminalPayload,
+    terminal_digest,
+)
 from app.contracts.receipts import ResultInbox
 from app.domain.flow_policy import FlowEvent
 from app.domain.inference_models import InferenceFailure, InferenceTask
@@ -28,7 +34,7 @@ from app.domain.recovery_policy import (
     decide_job_recovery,
     decide_preparation_retry,
 )
-from app.persistence.deliveries import DeliveryStore
+from app.persistence.attempts import AttemptStore
 from app.persistence.flows import FlowStore
 from app.persistence.inference import InferenceStore
 from app.persistence.jobs import CURRENT_WORKSPACE_SQL, WRITABLE_JOB_SQL, JobStore
@@ -162,7 +168,7 @@ class AssignmentStore(Repository):
         """Claim the oldest eligible job for a workspace this worker holds or may bind."""
         with self._db.connection() as connection:
             selection = (
-                "SELECT j.id,j.flow_id,f.repo,slot.workspace,slot.generation,bound.flow_id AS bound_flow"
+                "SELECT j.id,j.flow_id,slot.workspace,slot.generation,bound.flow_id AS bound_flow"
                 f", CASE WHEN j.kind<>'archive' AND a.coding_agent IS NULL THEN {_SELECTED_AGENT} END AS pin_agent"
                 " FROM jobs j JOIN flows f ON f.id=j.flow_id JOIN attempts a ON a.id=j.attempt_id"
                 " JOIN workers owner ON owner.worker_id=%s AND owner.repository IS NULL"
@@ -199,15 +205,15 @@ class AssignmentStore(Repository):
                     continue
                 self._db.lock_job(row["id"])
                 if row["bound_flow"] is None:
+                    # Older databases require a value for the unused repo_identity column.
                     bound = connection.execute(
-                        "INSERT INTO flow_executions(flow_id,worker_id,workspace,generation,repo_identity,bound_at)"
-                        " VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT(flow_id) DO UPDATE SET"
+                        "INSERT INTO flow_executions(flow_id,worker_id,workspace,generation,bound_at,repo_identity)"
+                        " VALUES (%s,%s,%s,%s,%s,'') ON CONFLICT(flow_id) DO UPDATE SET"
                         " worker_id=EXCLUDED.worker_id,workspace=EXCLUDED.workspace,generation=EXCLUDED.generation,"
-                        " repo_identity=EXCLUDED.repo_identity,bound_at=EXCLUDED.bound_at,"
+                        " bound_at=EXCLUDED.bound_at,"
                         " recovery_deadline=NULL,released_at=NULL WHERE flow_executions.released_at IS NOT NULL"
                         " RETURNING flow_id",
-                        (row["flow_id"], worker_id, row["workspace"], row["generation"],
-                         f"{worker_id}:{row['repo']}", now),
+                        (row["flow_id"], worker_id, row["workspace"], row["generation"], now),
                     ).fetchone()
                     if bound is None:
                         continue
@@ -403,7 +409,7 @@ class AssignmentStore(Repository):
                 " AND f.state IN ('finalizing','blocked') AND a.delivery_state='merged' AND e.released_at IS NULL"
                 " AND e.worker_id=jobs.assigned_worker_id AND jobs.payload->'archive'=jsonb_build_object("
                 " 'kind','archive','flow_id',f.id,'attempt_id',f.current_attempt_id,'repo',f.repo,"
-                " 'worker_id',e.worker_id,'repo_identity',e.repo_identity,'delivery_version',a.delivery_version))))"
+                " 'worker_id',e.worker_id,'delivery_version',a.delivery_version))))"
                 " AND assigned_worker_id=%s"
                 " AND assignment_token=%s AND (recovery_deadline IS NULL"
                 " OR recovery_deadline>%s OR EXISTS (SELECT 1 FROM flows f JOIN flow_executions e ON e.flow_id=f.id JOIN attempts a ON a.id=f.current_attempt_id"
@@ -458,7 +464,7 @@ class AssignmentStore(Repository):
                 "SELECT f.installation_id,f.repo,jobs.workspace,jobs.generation FROM jobs"
                 " JOIN flows f ON f.id=jobs.flow_id AND f.current_attempt_id=jobs.attempt_id"
                 f" WHERE {_ACTIVE_ASSIGNMENT} AND f.installation_id IS NOT NULL"
-                " AND jobs.kind IN ('initial','revision') AND jobs.started_at IS NOT NULL"
+                " AND jobs.kind IN ('initial','coding','revision') AND jobs.started_at IS NOT NULL"
                 " AND jobs.result_received_at IS NULL AND jobs.lease_expires_at>%s"
                 " AND NOT EXISTS (SELECT 1 FROM execution_stops s WHERE s.flow_id=f.id"
                 " AND (s.state<>'confirmed' OR (s.job_id=jobs.id AND s.assignment_token=jobs.assignment_token)))",
@@ -510,6 +516,8 @@ class AssignmentStore(Repository):
                 if row.result_digest != digest:
                     return "conflict"
                 return "applied" if row.result_applied_at is not None else "pending"
+            if isinstance(terminal, Succeeded) and terminal.result.kind != row.execution_kind:
+                return "rejected"
             if not self.assignment_active(job_id, worker_id, token, connection_epoch):
                 return "rejected"
             stored = connection.execute(
@@ -591,7 +599,7 @@ class AssignmentStore(Repository):
             flows = FlowStore(tx)
             flow = flows.get_flow(current.required_flow_id)
             binding = flows.get_flow_execution(current.required_flow_id)
-            delivery = DeliveryStore(tx).get_delivery(current.required_flow_id)
+            delivery = AttemptStore(tx).get_delivery(current.required_flow_id)
             if (
                 flow is None
                 or not flow.accepts(current.kind)
@@ -656,7 +664,7 @@ class AssignmentStore(Repository):
             if current is None:
                 return None
             flow = FlowStore(tx).get_flow(current.required_flow_id)
-            delivery = DeliveryStore(tx).get_delivery(current.required_flow_id)
+            delivery = AttemptStore(tx).get_delivery(current.required_flow_id)
             if (
                 flow is None
                 or not flow.accepts(current.kind)

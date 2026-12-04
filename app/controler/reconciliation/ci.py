@@ -21,5 +21,7 @@ def queue_ci_revision(tx: Database, flow: Flow, head: str, failures: list[str]) 
     batch = reviews.create_batch(flow, trigger="strong", feedback=[])
     job = jobs.enqueue_job(flow, JobKind.REVISION, {
         "batch_id": batch.id, "purpose": "revise", "ci_head_sha": head, "ci_failure_ids": new,
+        "instruction": ("CI failed on this pull request. Run the repository's CI checks locally, "
+                        "fix the failures, rerun the checks and push the fix."),
     })
     reviews.advance(batch.id, job)

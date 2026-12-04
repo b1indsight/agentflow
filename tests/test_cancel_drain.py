@@ -19,7 +19,7 @@ from tests.workspace_fixtures import register_worker
 
 def running(store):
     flow = store.flows.create_flow("owner/repo", 1, 1)
-    attempt = store.flows.get_current_attempt(flow)
+    attempt = store.attempts.get_current_attempt(flow)
     assert attempt is not None
     register_worker(store, "w", repo=flow.repo, epoch="epoch")
     job = enqueue_job(store, flow.id, JobKind.INITIAL)
@@ -114,9 +114,9 @@ def test_never_dispatched_cancel_needs_no_stop(store):
 @pytest.mark.parametrize("reconnect", [False, True])
 async def test_merge_during_cancel_retains_binding_until_original_stop_settles(store, reconnect):
     flow, job = running(store)
-    delivery = store.deliveries.get_or_create_delivery(flow.required_attempt_id, "flow/1")
+    delivery = store.attempts.bind_delivery(flow.required_attempt_id, "flow/1")
     delivery.state, delivery.pr_number, delivery.head_sha = DeliveryState.OPEN, 17, "b" * 40
-    store.deliveries.update_delivery(delivery)
+    store.attempts.update_delivery(delivery)
     ControlService(
         database=store.database,
     ).cancel(flow)
@@ -197,9 +197,9 @@ def test_stopped_writer_does_not_block_its_pending_terminal_application(store):
 
 async def test_finished_flow_releases_issue_while_workspace_waits_for_stop(store):
     flow, _job = running(store)
-    delivery = store.deliveries.get_or_create_delivery(flow.required_attempt_id, "flow/1")
+    delivery = store.attempts.bind_delivery(flow.required_attempt_id, "flow/1")
     delivery.state, delivery.pr_number = DeliveryState.OPEN, 17
-    store.deliveries.update_delivery(delivery)
+    store.attempts.update_delivery(delivery)
     ControlService(
         database=store.database,
     ).cancel(flow)
@@ -283,13 +283,13 @@ async def test_cancelled_creation_persists_pr_identity_and_merge_before_stop(
     recording_resources,
 ):
     flow, job = running(store)
-    delivery = store.deliveries.get_or_create_delivery(flow.required_attempt_id, "flow/1")
+    delivery = store.attempts.bind_delivery(flow.required_attempt_id, "flow/1")
     delivery.state, delivery.base_branch, delivery.head_sha = (
         DeliveryState.OPENING,
         "main",
         "a" * 40,
     )
-    store.deliveries.update_delivery(delivery)
+    store.attempts.update_delivery(delivery)
     effect = PullRequestEffect(
         key="pr",
         installation_id=1,
@@ -351,7 +351,7 @@ async def test_cancelled_creation_persists_pr_identity_and_merge_before_stop(
         is None
     )
     assert observed == ([FlowState.ARCHIVED] if remote_state == "merged" else [])
-    recovered = store.deliveries.get_delivery(flow.id)
+    recovered = store.attempts.get_delivery(flow.id)
     assert recovered.pr_number == 17 and recovered.state is DeliveryState(remote_state)
     assert recovered.merge_commit_sha == remote.merge_commit_sha
     assert store.flows.get_flow_by_pr(flow.repo, 17).id == flow.id

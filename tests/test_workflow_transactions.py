@@ -8,11 +8,13 @@ from threading import Barrier, Event
 import pytest
 
 from app.contracts.protocol import RevisionTask, Succeeded
+from app.controler.workflow.creation import FlowService
 from app.controler.workflow.service import ControlService
 from app.domain.flow_policy import FlowEvent
 from app.domain.models import (
     ArchiveReason,
     DeliveryState,
+    Flow,
     FlowState,
     Job,
     JobKind,
@@ -20,6 +22,7 @@ from app.domain.models import (
     ReviewItemKind,
 )
 from app.domain.review_models import FeedbackUpdate
+from app.github import GitHubError, GitHubErrorKind
 from app.persistence.database import Database
 from app.persistence.jobs import JobStore
 from app.persistence.store import Store
@@ -119,12 +122,31 @@ def test_direct_tasks_keep_independent_inputs_through_retry_and_resume(store: St
     with store.connection() as connection:
         owners = connection.execute("SELECT count(*) AS n FROM flows WHERE is_issue_owner").fetchone()
         assert owners is not None and owners["n"] == 0
-    assert store.jobs.list_jobs(first.id)[-1].kind is JobKind.INITIAL
+    assert [job.kind for job in store.jobs.list_jobs(first.id)[-1:]] == [JobKind.INITIAL]
+
+
+def test_coding_waits_while_workspace_initialization_is_requeued(store):
+    # A retrying checkout has a worker binding and no running job, but still cannot host coding.
+    flow = ControlService(database=store.database).create_flow("owner/repo", 8, 42)
+    register_worker(store, "worker-1", repo=flow.repo, epoch="epoch")
+    initial = store.assignments.assign_job("worker-1", "init", "epoch")
+    assert initial.kind is JobKind.INITIAL
+    state = store.assignments.defer_preparation(
+        initial.id, "worker-1", "init", "epoch", GitHubError(GitHubErrorKind.TRANSIENT, "read", status_code=503),
+        max_failures=3, window_seconds=900,
+    )
+    assert state is JobState.QUEUED
+    assert store.assignments.assign_job("worker-1", "early", "epoch") is None
+    assert [j.kind for j in store.jobs.list_jobs(flow.id)] == [JobKind.INITIAL]
 
 
 def test_direct_task_creation_rolls_back_input_and_initial_job(store: Store, monkeypatch):
-    def fail_enqueue(*args, **kwargs):
-        raise RuntimeError("enqueue interrupted")
+    enqueue = JobStore.enqueue_job
+
+    def fail_enqueue(self, flow, kind, *args, **kwargs):
+        if kind is JobKind.INITIAL:
+            raise RuntimeError("enqueue interrupted")
+        return enqueue(self, flow, kind, *args, **kwargs)
 
     monkeypatch.setattr(JobStore, "enqueue_job", fail_enqueue)
     with pytest.raises(RuntimeError, match="enqueue interrupted"):
@@ -198,9 +220,9 @@ def test_retry_rolls_back_with_real_database(store: Store, monkeypatch, command)
     service = ControlService(database=store.database)
     if command == "resume":
         enqueue_job(store, flow.id, JobKind.INITIAL)
-        delivery = store.deliveries.get_or_create_delivery(flow.required_attempt_id, flow.initial_branch)
+        delivery = store.attempts.bind_delivery(flow.required_attempt_id, flow.initial_branch)
         delivery.state, delivery.pr_number = DeliveryState.OPEN, 17
-        store.deliveries.update_delivery(delivery)
+        store.attempts.update_delivery(delivery)
         store.reconcile.feedback_seed(10)
         store.reconcile.hint(flow.id)
         service.cancel(flow)
@@ -223,7 +245,7 @@ def test_retry_rolls_back_with_real_database(store: Store, monkeypatch, command)
 
     before = snapshot()
 
-    def fail_enqueue(self: JobStore, flow_id: int, kind: JobKind, **kwargs: object) -> Job:
+    def fail_enqueue(self: JobStore, flow: Flow, kind: JobKind, payload: dict | None = None) -> Job:
         assert kind is JobKind.INITIAL
         raise RuntimeError("enqueue interrupted")
 
@@ -273,21 +295,23 @@ def test_trigger_and_operator_resume_share_issue_reservation(store: Store, postg
     active = store.flows.get_active_flow(flow.repo, flow.issue_number)
     assert active is not None and active.id == (created.id if created else flow.id)
     assert resume_won is (created is None)
-    assert len([job for job in store.jobs.list_jobs(active.id) if job.state is JobState.QUEUED]) == 1
+    assert [job.kind for job in store.jobs.list_jobs(active.id) if job.state is JobState.QUEUED] == [
+        JobKind.INITIAL,
+    ]
 
 
 def bound_review_flow(store: Store):
     """Bind a review-ready fixture without inventing evidence of remote execution."""
     register_worker(store, "worker-a", repo="owner/repo", epoch="epoch-a")
     flow = store.flows.create_flow("owner/repo", 703, 42)
-    attempt = store.flows.get_current_attempt(flow)
+    attempt = store.attempts.get_current_attempt(flow)
     assert attempt is not None
     attempt.codex_session_id = "session"
-    store.flows.update_attempt(attempt)
-    delivery = store.deliveries.get_or_create_delivery(flow.required_attempt_id, f"flow/{flow.id}")
+    store.attempts.update_attempt(attempt)
+    delivery = store.attempts.bind_delivery(flow.required_attempt_id, f"flow/{flow.id}")
     delivery.state, delivery.base_branch, delivery.pr_number = DeliveryState.OPEN, "trunk", 17
     delivery.head_sha = "abc123"
-    store.deliveries.update_delivery(delivery)
+    store.attempts.update_delivery(delivery)
     initial = enqueue_job(store, flow.id, JobKind.INITIAL)
     assert store.assignments.assign_job("worker-a", "initial-token", "epoch-a") is not None
     # The fixture supplies the delivery directly; no INITIAL process was dispatched.
@@ -314,7 +338,7 @@ def accepted_coding(store: Store, *, receive: bool = True, started: bool = True)
     assert flow.current_attempt_id is not None and binding is not None
     task = RevisionTask(
         batch_id=batch.id, attempt_id=flow.current_attempt_id, feedback=batch.feedback,
-        flow_id=flow.id, repo=flow.repo, branch=f"flow/{flow.id}", repo_identity=binding.repo_identity,
+        flow_id=flow.id, repo=flow.repo, branch=f"flow/{flow.id}",
         pr_number=17, base_branch="trunk", expected_head_sha="abc123", session_id="session",
         session_generation=0, instruction=job.payload["instruction"], task_content="Issue",
         previous_summary="",
@@ -380,3 +404,42 @@ async def test_accepted_result_survives_expired_worker_recovery(
     assert finished is not None and finished.state is JobState.DONE
     execution = store.flows.get_flow_execution(job.flow_id)
     assert execution is not None and execution.released_at is None
+
+
+async def test_dispatch_notifications_follow_committed_queue_and_stop_transitions(store):
+    import asyncio
+
+    from app.persistence.controller_listener import ControllerListener
+
+    wakes: asyncio.Queue[None] = asyncio.Queue()
+    listener = ControllerListener(store.database.database_url)
+    task = asyncio.create_task(listener.run(lambda _: None, lambda: None, lambda: wakes.put_nowait(None)))
+    try:
+        async with asyncio.timeout(5):
+            await wakes.get()  # Listener is subscribed and schedules its initial sweep.
+            with pytest.raises(RuntimeError), store.database.transaction() as tx:
+                FlowService(tx).create_flow("owner/repo", 16, 42)
+                raise RuntimeError("rollback")
+            with store.database.transaction() as tx:
+                flow = FlowService(tx).create_flow("owner/repo", 17, 42)
+                assert flow is not None
+                FlowService(tx).create_flow("owner/repo", 18, 42)
+            await wakes.get()
+            assert ControlService(database=store.database).create_flow("owner/repo", 17, 42) is None
+            job, = store.jobs.list_jobs(flow.id)
+            with store.connection() as conn:
+                conn.execute("UPDATE jobs SET state='failed' WHERE id=%s", (job.id,))
+                conn.execute("UPDATE jobs SET state='queued' WHERE id=%s", (job.id,))
+            await wakes.get()
+            register_worker(store, "w", repo=flow.repo, epoch="epoch")
+            assigned = store.assignments.assign_job("w", "token", "epoch")
+            assert assigned.id == job.id
+            assert store.stops.authorize_dispatch(job.id, "w", "token", "epoch")
+            ControlService(database=store.database).cancel(flow)
+            await wakes.get()
+            assert store.stops.pending("w").job_id == job.id
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(wakes.get(), 0.1)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)

@@ -58,10 +58,10 @@ async def route_merge(store: Store, flow: Flow, event: str = "merge-1", payload=
 @pytest.fixture
 def merge_flow(store: Store) -> Flow:
     flow = store.flows.create_flow("owner/repo", 7, 42)
-    delivery = store.deliveries.get_or_create_delivery(flow.required_attempt_id, f"flow/{flow.id}")
+    delivery = store.attempts.bind_delivery(flow.required_attempt_id, f"flow/{flow.id}")
     delivery.state, delivery.pr_number = DeliveryState.OPEN, 17
     delivery.head_sha = "b" * 40  # A squash/rebase merge need not equal the PR head.
-    store.deliveries.update_delivery(delivery)
+    store.attempts.update_delivery(delivery)
     return flow
 
 
@@ -84,7 +84,7 @@ async def test_merge_transaction_failure_can_replay_same_delivery(store, monkeyp
         with pytest.raises(RuntimeError, match="archive commit interrupted"):
             await route_merge(store, flow)
     assert not store.webhooks.event_seen("merge-1")
-    assert store.deliveries.get_delivery(flow.id).state is DeliveryState.OPEN
+    assert store.attempts.get_delivery(flow.id).state is DeliveryState.OPEN
     assert store.flows.get_flow(flow.id).state is FlowState.RUNNING
     assert not store.stops.has_pending(flow.id)
     assert ActivityStore(store.database).archived(flow.id, flow.required_attempt_id) is None
@@ -102,7 +102,7 @@ def test_concurrent_merge_deliveries_enqueue_once(store, merge_flow):
             lambda event: asyncio.run(route_merge(store, merge_flow, event)),
             ["merge-1", "merge-1", "merge-2"],
         ))
-    delivery = store.deliveries.get_delivery(merge_flow.id)
+    delivery = store.attempts.get_delivery(merge_flow.id)
     assert delivery.state is DeliveryState.MERGED
     assert delivery.merge_commit_sha == "a" * 40
     assert delivery.merged_at == datetime(2026, 9, 8, 8, tzinfo=UTC)
@@ -134,7 +134,7 @@ async def test_invalid_merge_facts_can_be_corrected_before_redelivery(store, mer
         await route_merge(store, merge_flow, payload=payload)
     assert not store.webhooks.event_seen("merge-1")
     await route_merge(store, merge_flow)
-    assert store.deliveries.get_delivery(merge_flow.id).state is DeliveryState.MERGED
+    assert store.attempts.get_delivery(merge_flow.id).state is DeliveryState.MERGED
 
 
 @pytest.mark.parametrize("binding", ["missing", "released", "running", "offline"])
@@ -180,7 +180,7 @@ async def test_merge_retires_review_but_keeps_resources_until_stop_cleanup(store
     assert await subject.results.apply(job.id) is JobState.DONE
     assert github.comments == []
     assert store.flows.get_flow(flow.id).state is FlowState.ARCHIVED
-    assert store.deliveries.get_delivery(flow.id).state is DeliveryState.MERGED
+    assert store.attempts.get_delivery(flow.id).state is DeliveryState.MERGED
     assert store.assignments.assign_job("worker-a", "before-ack", "epoch-a") is None
     report_settled(store, job.id, epoch="epoch-a")
     assert store.assignments.assign_job("worker-a", "after-coding-ack", "epoch-a") is None

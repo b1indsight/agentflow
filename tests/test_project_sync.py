@@ -268,11 +268,11 @@ async def test_projects_maps_flow_phase_without_inference_from_delivery(
 ):
     flow, clock, _, remote, sync = projection
     await sync.sweep()
-    current = store.deliveries.get_delivery(flow.id)
+    current = store.attempts.get_delivery(flow.id)
     current.state = delivery
     if delivery is DeliveryState.NONE:
         current.pr_number = None
-    store.deliveries.update_delivery(current)
+    store.attempts.update_delivery(current)
     if flow_state is FlowState.ARCHIVED:
         ControlService(database=store.database).finish(
             flow,
@@ -303,9 +303,9 @@ async def test_unbound_initial_is_todo_then_bound_work_is_in_progress(store, pro
     from tests.flow_fixtures import apply_flow_event
 
     flow = apply_flow_event(store, flow, FlowEvent.JOB_ENQUEUED)
-    delivery = store.deliveries.get_delivery(flow.id)
+    delivery = store.attempts.get_delivery(flow.id)
     delivery.state, delivery.pr_number = DeliveryState.NONE, None
-    store.deliveries.update_delivery(delivery)
+    store.attempts.update_delivery(delivery)
     enqueue_job(store, flow.id, JobKind.INITIAL)
     await converge(sync)
     assert state(store).desired_status is ProjectStatus.TODO

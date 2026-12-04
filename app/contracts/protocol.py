@@ -48,7 +48,7 @@ from app.domain.models import (
 )
 from app.domain.review_models import ReviewFeedback
 
-PROTOCOL_VERSION: Literal[40] = 40
+PROTOCOL_VERSION: Literal[42] = 42
 MAX_PAYLOAD_ITEMS = 32
 MessageId = Annotated[str, Field(strict=True, pattern=r"^[0-9a-f]{32}$")]
 ConnectionEpoch = Annotated[str, Field(strict=True, min_length=1, max_length=64)]
@@ -61,8 +61,20 @@ class ProtocolModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
-class InitialTask(ProtocolModel):
-    kind: Literal["initial"] = "initial"
+class WorkspaceInitTask(ProtocolModel):
+    kind: Literal["workspace_init"] = "workspace_init"
+    flow_id: int = Field(gt=0)
+    attempt_id: int
+    repo: str
+    base_branch: str
+
+
+class WorkspaceInitResult(ProtocolModel):
+    kind: Literal["workspace_init"] = "workspace_init"
+
+
+class CodingTask(ProtocolModel):
+    kind: Literal["coding"] = "coding"
     coding_agent: CodingBackend | None = Field(default=None, exclude_if=lambda value: value is None)
     flow_id: int = Field(gt=0)
     attempt_id: int
@@ -73,7 +85,6 @@ class InitialTask(ProtocolModel):
     branch: str
     base_branch: str = "main"
     remote: str = "origin"
-    repo_identity: str = ""
     resume_session_id: str | None = Field(default=None, exclude_if=lambda v: v is None)
     previous_head_sha: str | None = Field(default=None, exclude_if=lambda v: v is None)
 
@@ -106,7 +117,6 @@ class RevisionTask(ProtocolModel):
     flow_id: int = Field(gt=0)
     repo: str
     branch: str
-    repo_identity: str
     pr_number: int = Field(gt=0)
     base_branch: str
     expected_head_sha: str = Field(min_length=1)
@@ -145,7 +155,6 @@ class ArchiveIdentity(ProtocolModel):
     attempt_id: int = Field(gt=0)
     repo: str
     worker_id: str
-    repo_identity: str
     delivery_version: int = Field(ge=0)
 
 
@@ -154,7 +163,7 @@ class ArchiveTask(ArchiveIdentity):
 
 
 ExecutionTask = Annotated[
-    InitialTask | RevisionTask | ArchiveTask,
+    WorkspaceInitTask | CodingTask | RevisionTask | ArchiveTask,
     Field(discriminator="kind"),
 ]
 
@@ -164,8 +173,7 @@ class CodingTaskResult(ProtocolModel):
     workspace_diff: WorkspaceDiff | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
-class InitialTaskResult(CodingTaskResult):
-    kind: Literal["initial"] = "initial"
+class _DeliveryResult(CodingTaskResult):
     session_id: str | None
     last_message: str
     exit_code: int
@@ -179,6 +187,16 @@ class InitialTaskResult(CodingTaskResult):
     open_pr_call_id: str | None = None
     delivery_receipt: DeliveryReceipt | None = None
     input_request: str | None = Field(default=None, min_length=1, max_length=4000, exclude_if=lambda v: v is None)
+
+
+class CodingResult(_DeliveryResult):
+    kind: Literal["coding"] = "coding"
+
+
+class InitialTaskResult(_DeliveryResult):
+    """Original combined-job receipt, including its historical digest."""
+
+    kind: Literal["initial"] = "initial"
 
 
 class RevisionTaskResult(CodingTaskResult):
@@ -214,9 +232,15 @@ class ArchiveResult(ArchiveIdentity):
 
 
 ExecutionResult = Annotated[
-    InitialTaskResult | RevisionTaskResult | ArchiveResult,
+    WorkspaceInitResult | CodingResult | RevisionTaskResult | ArchiveResult,
     Field(discriminator="kind"),
 ]
+
+
+class HistoricalArchiveResult(ArchiveResult):
+    """Preserve the original digest when replaying archive receipts written before v41."""
+
+    repo_identity: str
 
 
 class RecoveryDescriptor(ProtocolModel):
@@ -244,7 +268,7 @@ class Succeeded(ExecutionIdentity):
     """Durable terminal data; never a standalone wire message."""
 
     type: Literal["succeeded"] = "succeeded"
-    result: ExecutionResult
+    result: ExecutionResult | InitialTaskResult | HistoricalArchiveResult
 
 
 class Failed(ExecutionIdentity):
@@ -831,7 +855,7 @@ class Message[Payload: ToolCall | ToolResult](ProtocolModel):
     performs static checks only; receipt ACKs confer no business completion or authority.
     """
 
-    protocol_version: Literal[40]
+    protocol_version: Literal[42]
     message_id: MessageId
     connection_epoch: ConnectionEpoch | None
     ack: StrictBool
@@ -1049,7 +1073,7 @@ def accept_stop_id(receipt_id: MessageId) -> MessageId:
 
 
 class MessageHeader(TypedDict):
-    protocol_version: Literal[40]
+    protocol_version: Literal[42]
     message_id: MessageId
     connection_epoch: str | None
     ack: bool

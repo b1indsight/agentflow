@@ -270,7 +270,7 @@ async def test_uploaded_history_and_refresh_use_real_registered_files(
 
     monkeypatch.setattr(agent, "finish", finish_session)
     async with remote_connection(runtime, worker):
-        await wait_until(lambda: worker.executions.get(flow.id) is not None
+        await wait_until(lambda: store.flows.get_flow(flow.id).state.value == "review"
                          and worker.executions[flow.id].state.load().acknowledged)
         jobs_before = store.jobs.list_jobs(flow.id)
         console = ConsoleStore(store.database)

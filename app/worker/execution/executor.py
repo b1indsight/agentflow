@@ -17,14 +17,16 @@ from app.contracts.protocol import (
     ArchiveTask,
     AssignmentArguments,
     AssignmentSecret,
+    CodingResult,
+    CodingTask,
     ExecutionResult,
     ExecutionTask,
-    InitialTask,
-    InitialTaskResult,
     PushSecret,
     RevisionExecutionRecord,
     RevisionTask,
     RevisionTaskResult,
+    WorkspaceInitResult,
+    WorkspaceInitTask,
 )
 from app.domain.models import (
     CodingExecutionContext,
@@ -67,7 +69,7 @@ PUSH_RENEWED = "Your push credential was renewed. Continue the original task."
 
 
 class InitialCodingOutput(BaseModel):
-    """Strict structured result required from an INITIAL CodingAgent run."""
+    """Strict structured result required from a delivery coding run."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -109,9 +111,8 @@ class WorkerExecutor:
     ) -> ExecutionResult:
         """Use the execution owner's tool caller, independent of the current connection."""
         if isinstance(task, ArchiveTask):
-            if (self.worker_id != task.worker_id
-                    or task.repo_identity != f"{self.worker_id}:{task.repo}"):
-                raise ValueError("archive repository identity does not match worker")
+            if self.worker_id != task.worker_id:
+                raise ValueError("archive task belongs to another worker")
             binding = self.state.verify_cleanup(task)
             record = self.state.load()
             assert record is not None
@@ -120,16 +121,19 @@ class WorkerExecutor:
             )
             return ArchiveResult(**task.model_dump(), cleanup=cleanup)
 
-        if task.coding_agent is None or task.coding_agent == self.code_agent.backend:
-            agent: CodingAgent | None = self.code_agent
-        else:
-            agent = self.allowed_agents.get(task.coding_agent)
-        if agent is None:
-            raise ValueError(f"coding agent {task.coding_agent} is not authorized on this worker")
         scope = push_redactions.set(self.state.push_tokens)
         try:
-            if isinstance(task, InitialTask):
-                result: InitialTaskResult | RevisionTaskResult = await self._initial(task, secret, tool_caller, agent)
+            if isinstance(task, WorkspaceInitTask):
+                return await self._initialize_workspace(task, secret)
+            if task.coding_agent is None or task.coding_agent == self.code_agent.backend:
+                agent: CodingAgent | None = self.code_agent
+            else:
+                agent = self.allowed_agents.get(task.coding_agent)
+            if agent is None:
+                raise ValueError(f"coding agent {task.coding_agent} is not authorized on this worker")
+            if isinstance(task, CodingTask):
+                result: CodingResult | RevisionTaskResult
+                result = await self._code(task, secret, tool_caller, agent)
             else:
                 result = await self._revision(task, secret, agent)
         finally:
@@ -144,6 +148,18 @@ class WorkerExecutor:
             # Display metadata must not turn a completed coding task into a failure.
             logger.debug("workspace diff unavailable after execution: {}", type(error).__name__)
         return result
+
+    async def _initialize_workspace(self, task: WorkspaceInitTask, secret: AssignmentSecret | None) -> WorkspaceInitResult:
+        assignment = self.state.assignment
+        if assignment is None or assignment.task != task:
+            raise VcsVerificationError("binding", "workspace initialization target changed")
+        capability = await self._credentials(secret, task.repo, assignment)
+        binding = await self.workspaces.claim(
+            task.repo, task.flow_id, assignment.workspace, assignment.generation,
+            base_branch=task.base_branch, remote="origin", push_token=capability,
+        )
+        self.state.bind_workspace(binding)
+        return WorkspaceInitResult()
 
     async def _credentials(
         self, secret: AssignmentSecret | None, repository: str, assignment: AssignmentArguments | None,
@@ -170,27 +186,19 @@ class WorkerExecutor:
         require_gh(capability, repository)
         return capability
 
-    async def _initial(
-        self, task: InitialTask, secret: AssignmentSecret | None, tool_caller: FlowToolCaller, agent: CodingAgent,
-    ) -> InitialTaskResult:
-        if task.repo_identity != f"{self.worker_id}:{task.repo}":
-            return _vcs_failure(None, "", "binding", "repo identity does not match worker")
+    async def _code(
+        self, task: CodingTask, secret: AssignmentSecret | None, tool_caller: FlowToolCaller, agent: CodingAgent,
+    ) -> CodingResult:
         try:
             assignment = self.state.assignment
             if assignment is None or assignment.task != task:
-                raise VcsVerificationError("binding", "initial assignment target is missing")
+                raise VcsVerificationError("binding", "coding assignment target is missing")
             model = assignment.model
             effort = assignment.effort
             capability = await self._credentials(secret, task.repo, assignment)
-            if task.previous_head_sha:
-                binding = self.workspaces.lookup(task.repo, task.flow_id)
-                if (binding.slot_id, binding.generation) != (assignment.workspace, assignment.generation):
-                    raise VcsVerificationError("binding", "continuation workspace changed")
-            else:
-                binding = await self.workspaces.claim(
-                    task.repo, task.flow_id, assignment.workspace, assignment.generation,
-                    base_branch=task.base_branch, remote=task.remote, push_token=capability,
-                )
+            binding = self.workspaces.lookup(task.repo, task.flow_id)
+            if (binding.slot_id, binding.generation) != (assignment.workspace, assignment.generation):
+                raise VcsVerificationError("binding", "coding workspace changed")
             self.state.bind_workspace(binding)
             workspace = self.workspaces.path(binding)
             pending_work = ""
@@ -295,11 +303,11 @@ class WorkerExecutor:
     @staticmethod
     async def _initial_result(
         run: CodingExecutionResult, vcs_context: VcsExecutionContext, mcp: WorkerMCP,
-    ) -> InitialTaskResult:
+    ) -> CodingResult:
         """Verify the final push and return its outcome alongside the original tool receipt."""
         tool_call_id, tool_result = mcp.last_call_id, mcp.last_result
         if run.exit_code != 0:
-            return InitialTaskResult(
+            return CodingResult(
                 session_id=run.session_id,
                 last_message=run.last_message,
                 exit_code=run.exit_code,
@@ -331,7 +339,7 @@ class WorkerExecutor:
             outcome.branch,
             outcome.commit_sha,
         )
-        return InitialTaskResult(
+        return CodingResult(
             session_id=run.session_id,
             last_message=run.last_message,
             exit_code=run.exit_code,
@@ -360,8 +368,6 @@ class WorkerExecutor:
         model = assignment.model if assignment is not None else None
         effort = assignment.effort if assignment is not None else None
         try:
-            if task.repo_identity != f"{self.worker_id}:{task.repo}":
-                raise VcsVerificationError("binding", "repo identity does not match worker")
             capability = await self._credentials(secret, task.repo, assignment)
             binding = self.workspaces.lookup(task.repo, task.flow_id)
             self.state.bind_workspace(binding)
@@ -500,11 +506,11 @@ def _write_output_schema(model: type[RevisionCodingOutput | InitialCodingOutput]
 
 def _vcs_failure(
     session_id: str | None, last_message: str, stage: str, detail: str
-) -> InitialTaskResult:
+) -> CodingResult:
     message = f"VCS verification failed [{stage}]: {detail}"
     if last_message:
         message = f"{last_message.rstrip()}\n\n{message}"
-    return InitialTaskResult(
+    return CodingResult(
         session_id=session_id,
         last_message=message,
         exit_code=VCS_VERIFICATION_EXIT_CODE,

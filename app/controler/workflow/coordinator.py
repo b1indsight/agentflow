@@ -1,4 +1,4 @@
-"""Prepare worker assignments and interpret frozen review decisions."""
+"""Coordinate job preparation, dispatch, and worker lifecycle notifications."""
 
 from __future__ import annotations
 
@@ -9,40 +9,40 @@ from pluggy import PluginManager
 from app.contracts.protocol import (
     AssignmentArguments,
     AssignmentSecret,
+    CodingTask,
     ExecutionTask,
     Failed,
-    InitialTask,
     PushSecret,
     RevisionTask,
+    WorkspaceInitTask,
 )
 from app.controler.config import ServerSettings
-from app.controler.review.context import build_review_context
+from app.controler.review.triage import triage_review
 from app.controler.workflow.archive import prepare_archive
-from app.controler.workflow.initial import InitialPreparation
+from app.controler.workflow.attempts import AttemptService
 from app.controler.workflow.preparation import (
+    AttemptTaskUnavailable,
     PreparationReadFailure,
     PreparationReads,
     PreparationStale,
     PreparationState,
     preparation_retired,
-    required_pr_number,
 )
 from app.controler.workflow.results import ResultApplication
 from app.controler.workflow.revisions import prepare_revision
 from app.domain.models import (
     DeliveryState,
+    Flow,
     Job,
     JobKind,
     JobState,
-    TriageVerdict,
-    Verdict,
 )
 from app.domain.ports import Judge
-from app.domain.review_models import BatchState, ReviewBatch
-from app.github import GitHubApp, PullRequest, Repository
+from app.domain.review_models import ReviewBatch
+from app.github import GitHubApp
 from app.persistence.assignments import AssignmentStore
+from app.persistence.attempts import AttemptStore
 from app.persistence.database import Database
-from app.persistence.deliveries import DeliveryStore
 from app.persistence.flows import FlowStore
 from app.persistence.jobs import JobStore
 from app.persistence.reviews import ReviewStore
@@ -52,7 +52,7 @@ from app.plugins import emit_hook, get_plugin_manager
 
 
 class JobCoordinator:
-    """Build worker tasks and interpret review decisions, delegating durable result application."""
+    """Coordinate job dispatch and delegate task preparation and durable decisions."""
 
     def __init__(
         self,
@@ -64,7 +64,7 @@ class JobCoordinator:
         results: ResultApplication,
     ) -> None:
         self.database = database
-        self.deliveries = DeliveryStore(database)
+        self.attempts = AttemptStore(database)
         self.flows = FlowStore(database)
         self.jobs = JobStore(database)
         self.reviews = ReviewStore(database)
@@ -75,63 +75,11 @@ class JobCoordinator:
         self.settings = settings
         self.plugins = plugins or get_plugin_manager()
         self.results = results
+        self.attempt_service = AttemptService(database)
 
     async def triage(self, batch: ReviewBatch, judge: Judge) -> None:
-        """Resolve feedback into an answer/revise worker task or a wait/ignore decision."""
-        with self.flows.locked(batch.flow_id) as locked:
-            tx = locked.database
-            reviews_tx = self.reviews.using(tx)
-            flow = locked.flow
-            if not reviews_tx.current(batch):
-                return
-        assert flow is not None and flow.installation_id is not None
-        repo = Repository(self.github.installation(flow.installation_id), flow.repo)
-        context = batch.context or await build_review_context(
-            repo, flow, batch, required_pr_number(flow, deliveries=self.deliveries),
-        )
-        with self.flows.locked(flow.id) as locked:
-            tx = locked.database
-            reviews_tx = self.reviews.using(tx)
-            if not reviews_tx.current(batch):
-                return
-            context = reviews_tx.freeze_context(batch, context)
-            reviews_tx.relayed(batch)
-        decision = batch.decision or await judge.triage(context)
-        if decision.context_digest != context.digest:
-            raise ValueError("Judge decision does not match its frozen context")
-        verdict = decision.verdict
-        if context.limitations or decision.failure:
-            verdict = TriageVerdict(verdict=Verdict.WAIT, reason=decision.failure
-                or "incomplete-context")
-        elif verdict.verdict is Verdict.REVISE and verdict.confidence < self.settings.confidence_threshold:
-            verdict = TriageVerdict(verdict=Verdict.WAIT, confidence=verdict.confidence,
-                reason=f"low-confidence: {verdict.reason}"[:2000])
-        # Remote reads can outlive close/merge or a changed PR baseline.
-        remote = (await PullRequest(repo, context.pr_number).refetch()
-                  if verdict.verdict in {Verdict.ANSWER, Verdict.REVISE} else None)
-        with self.flows.locked(flow.id) as locked:
-            tx = locked.database
-            jobs_tx = self.jobs.using(tx)
-            reviews_tx = self.reviews.using(tx)
-            if not reviews_tx.current(batch):
-                return
-            assert locked.flow is not None
-            if remote is not None and (context.pull_request is None or remote.state != "open" or remote.merged
-                    or remote.head_sha != context.pull_request.head_sha
-                    or remote.base_sha != context.pull_request.base_sha):
-                reviews_tx.invalidate_context(batch, context)
-                return
-            reviews_tx.record_decision(batch, decision.model_copy(update={"verdict": verdict}))
-            if verdict.verdict in {Verdict.ANSWER, Verdict.REVISE}:
-                job = jobs_tx.enqueue_job(locked.flow, JobKind.REVISION,
-                    {"batch_id": batch.id, "instruction": verdict.instruction,
-                     "purpose": verdict.verdict.value})
-                reviews_tx.advance(batch.id, job)
-            else:
-                reviews_tx.complete(batch.id,
-                    BatchState.COMPLETED if verdict.verdict is Verdict.IGNORE else BatchState.WAITING,
-                    list(batch.feedback) if verdict.verdict is Verdict.IGNORE else [])
-        emit_hook(self.plugins, "on_review", flow=flow)
+        await triage_review(batch, judge, database=self.database, github=self.github,
+                            confidence_threshold=self.settings.confidence_threshold, plugins=self.plugins)
 
     async def prepare_for_assignment(
         self,
@@ -141,15 +89,37 @@ class JobCoordinator:
         epoch: str,
     ) -> AssignmentArguments | PreparationState:
         """Build an unstarted assignment, keeping read retries separate from signing failures."""
-        prepared = await self._prepare_task(job, worker, token, epoch)
+        prepared: ExecutionTask | PreparationState
+        if job.kind in (JobKind.INITIAL, JobKind.CODING):
+            flow = self._active_flow(job)
+            if isinstance(flow, JobState):
+                return flow
+            try:
+                self.attempt_service.check_execution_binding(flow, job)
+                if job.kind is JobKind.CODING:
+                    prepared = self.attempt_service.load_coding_task(job, flow)
+                elif job.payload and "workspace_init" in job.payload:
+                    prepared = WorkspaceInitTask.model_validate(job.payload["workspace_init"])
+                    if (prepared.flow_id != flow.id or prepared.attempt_id != job.attempt_id
+                            or prepared.repo != flow.repo or prepared.base_branch != flow.base_branch):
+                        raise AttemptTaskUnavailable("Workspace initialization task no longer matches its Flow")
+                else:
+                    raise AttemptTaskUnavailable("Workspace initialization task is missing")
+            except AttemptTaskUnavailable as exc:
+                await self.fail(job, str(exc))
+                return JobState.FAILED
+        else:
+            prepared = await self._prepare_task(job, worker, token, epoch)
         if isinstance(prepared, JobState):
             return prepared
+        if not self.assignments.clear_preparation(job.id, worker, token, epoch):
+            raise PreparationStale("preparation changed before dispatch")
         model = None
         effort = None
-        if isinstance(prepared, (InitialTask, RevisionTask)):
+        if isinstance(prepared, (CodingTask, RevisionTask)):
             owner = next((item for item in self.workers.list_workspaces(worker)
                           if item.repository is None and item.connection_epoch == epoch), None)
-            attempt = self.flows.get_attempt(prepared.attempt_id)
+            attempt = self.attempts.get_attempt(prepared.attempt_id)
             if (owner is None or owner.coding_agent is None or attempt is None or attempt.coding_agent is None
                     or attempt.coding_agent not in (owner.allowed_coding_agents or [owner.coding_agent])):
                 raise PreparationStale("coding worker identity changed during preparation")
@@ -169,7 +139,7 @@ class JobCoordinator:
         # Signing may outlive the lease or race a webhook; validate even without a gateway.
         if not self.assignments.clear_preparation(job.id, worker, token, epoch):
             raise PreparationStale("assignment changed before dispatch")
-        delivery = self.deliveries.get_delivery(job.required_flow_id)
+        delivery = self.attempts.get_delivery(job.required_flow_id)
         if delivery is not None and delivery.supersedes(job.kind):
             if delivery.state is DeliveryState.CLOSED:
                 return JobState.DONE
@@ -198,8 +168,6 @@ class JobCoordinator:
             else:
                 if isinstance(prepared, JobState):
                     assert prepared in (JobState.QUEUED, JobState.DONE, JobState.FAILED)
-                if not isinstance(prepared, JobState) and not self.assignments.clear_preparation(job.id, worker, token, epoch):
-                    raise PreparationStale("preparation changed before dispatch")
                 return prepared
         state = self.assignments.defer_preparation(
             job.id, worker, token, epoch, error, max_failures=self.settings.prepare_max_failures,
@@ -212,12 +180,19 @@ class JobCoordinator:
             await self.results.apply(job.id)
         return state
 
+    def _active_flow(self, job: Job) -> Flow | PreparationState:
+        flow = self.flows.get_flow(job.required_flow_id)
+        if flow is None:
+            return JobState.FAILED
+        if preparation_retired(flow, job.kind, job.attempt_id, attempts=self.attempts):
+            return JobState.DONE
+        return flow
+
     async def prepare(self, job: Job) -> ExecutionTask | JobState:
         """Build a task from a persisted job and its current workflow state.
 
         Remote dispatch callers should use ``prepare_for_assignment`` after claiming
         the job; that boundary also handles read retries, signing, and final fences.
-        This method may create INITIAL intent or freeze REVISION/ARCHIVE inputs.
         GitHub reads run outside transactions, with state rechecked before freezing.
 
         Return an execution task when ready, DONE when the work is retired, FAILED
@@ -226,38 +201,26 @@ class JobCoordinator:
         invalid internal state raises ValueError. Failure handling may itself raise
         ResultPending while durable failure effects await recovery.
         """
-        flow = self.flows.get_flow(job.required_flow_id)
-        if flow is None:
-            return JobState.FAILED
-        if preparation_retired(flow, job, deliveries=self.deliveries):
-            return JobState.DONE
-
-        if job.kind is JobKind.INITIAL:
-            return await InitialPreparation(
-                self.github, database=self.database, reads=self.reads, fail=self.fail,
-                apply_result=self.results.apply,
-            ).prepare(job, flow)
-
-        attempt = self.flows.get_current_attempt(flow)
-        if attempt is None:
-            await self.fail(job, f"{job.kind} job has no current attempt")
-            return JobState.FAILED
+        flow = self._active_flow(job)
+        if isinstance(flow, JobState):
+            return flow
 
         if job.kind is JobKind.REVISION:
+            attempt = self.attempts.get_current_attempt(flow)
             return await prepare_revision(
                 job, flow, attempt, github=self.github, reads=self.reads,
-                flows=self.flows, deliveries=self.deliveries, reviews=self.reviews,
+                flows=self.flows, attempts=self.attempts, reviews=self.reviews,
                 settings=self.settings, fail=self.fail,
             )
         if job.kind is JobKind.ARCHIVE:
             return await prepare_archive(
-                job, flow, flows=self.flows, deliveries=self.deliveries,
+                job, flow, flows=self.flows, attempts=self.attempts,
                 jobs=self.jobs, fail=self.fail,
             )
         raise ValueError(f"unsupported job kind: {job.kind}")
 
     async def _assignment_secret(self, job: Job, task: ExecutionTask) -> AssignmentSecret | None:
-        if not isinstance(task, (InitialTask, RevisionTask)):
+        if not isinstance(task, (WorkspaceInitTask, CodingTask, RevisionTask)):
             return None
         flow = self.flows.get_flow(job.required_flow_id)
         if flow is None or flow.installation_id is None:
@@ -273,9 +236,9 @@ class JobCoordinator:
         flow = self.flows.get_flow(job.required_flow_id)
         if flow is None:
             raise ValueError(f"flow {job.flow_id} disappeared")
-        if preparation_retired(flow, job, deliveries=self.deliveries):
+        if preparation_retired(flow, job.kind, job.attempt_id, attempts=self.attempts):
             return
-        attempt = self.flows.get_attempt(task.attempt_id)
+        attempt = self.attempts.get_attempt(task.attempt_id)
         if attempt is None:
             raise ValueError(f"attempt {task.attempt_id} disappeared")
         execution = self.flows.get_flow_execution(flow.id)
@@ -284,14 +247,14 @@ class JobCoordinator:
         if job.kind is JobKind.REVISION:
             with self.flows.locked(flow.id) as locked:
                 tx = locked.database
-                deliveries_tx = self.deliveries.using(tx)
+                attempts_tx = self.attempts.using(tx)
                 reviews_tx = self.reviews.using(tx)
                 fresh = locked.flow
                 current = tx.lock_job(job.id)
                 if (
                     fresh is None
                     or current is None
-                    or preparation_retired(fresh, job, deliveries=deliveries_tx)
+                    or preparation_retired(fresh, job.kind, job.attempt_id, attempts=attempts_tx)
                 ):
                     return
                 reviews_tx.started(current)

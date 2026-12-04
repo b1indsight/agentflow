@@ -11,6 +11,7 @@ from psycopg.rows import class_row
 from psycopg.types.json import Jsonb
 
 from app.contracts.protocol import InferenceResult
+from app.domain.flow_policy import FlowEvent
 from app.domain.inference_models import InferenceFailure, InferenceJob, InferenceTask
 from app.domain.inference_policy import decide_inference_cancellation, decide_inference_settlement
 from app.domain.models import Job, JobKind, JobState
@@ -242,6 +243,7 @@ class InferenceStore(Repository):
             connection.execute(
                 "UPDATE jobs SET state=%s,inference=%s,last_error=%s,updated_at=%s,"
                 " lease_expires_at=NULL,recovery_deadline=NULL,"
+                " verify_failures=0,verify_next_at=NULL,verify_last_error=NULL,"
                 " result_applied_at=CASE WHEN result_received_at IS NOT NULL THEN %s ELSE NULL END WHERE id=%s",
                 (state, Jsonb(call.model_dump(mode="json")), failure.code if failure else None, now, now, job.id),
             )
@@ -255,6 +257,9 @@ class InferenceStore(Repository):
         if job.flow_id is not None:
             flow = FlowStore(self._db).get_flow(job.flow_id)
             if flow is not None and job.attempt_id == flow.current_attempt_id:
+                if (state is JobState.FAILED and call.validation == "flow_naming"
+                        and flow.title_job_id == job.id and flow.accepts(JobKind.CODING)):
+                    FlowStore(self._db).transition(flow, FlowEvent.RESULT_FAILED)
                 FlowStore(self._db).try_archive(job.flow_id)
 
     def recover_inference(self, worker_id: str | None = None) -> None:

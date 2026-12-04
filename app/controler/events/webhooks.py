@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from datetime import UTC, datetime
-from functools import partial
 
 from loguru import logger
 from pluggy import PluginManager
@@ -38,7 +37,6 @@ class WebhookConsumer:
         *,
         database: Database,
         plugins: PluginManager,
-        jobs_available: Callable[[], None],
         request_skill_sync: Callable[[], None],
     ) -> None:
         self.database = database
@@ -46,7 +44,6 @@ class WebhookConsumer:
         self.settings = settings
         self.github = github
         self.plugins = plugins
-        self.jobs_available = jobs_available
         self.request_skill_sync = request_skill_sync
         self.wakeup = asyncio.Event()
 
@@ -75,7 +72,6 @@ class WebhookConsumer:
                     # dispatch is synchronous DB-only work; nested transactions share this connection.
                     service = ControlService(
                         plugins=self.plugins,
-                        jobs_available=partial(callbacks.append, self.jobs_available),
                         after_commit=callbacks,
                         database=tx,
                     )

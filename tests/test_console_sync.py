@@ -87,9 +87,9 @@ async def test_direct_task_registers_only_real_remote_sources_and_still_reads_wo
         names = {row["source"] for row in connection.execute("SELECT source FROM console_sync").fetchall()}
     assert names == {"github", "worker"}
 
-    delivery = store.deliveries.get_or_create_delivery(flow.required_attempt_id, flow.initial_branch)
+    delivery = store.attempts.bind_delivery(flow.required_attempt_id, flow.initial_branch)
     delivery.pr_number, delivery.state = 17, DeliveryState.OPEN
-    store.deliveries.update_delivery(delivery)
+    store.attempts.update_delivery(delivery)
     remote = sync.store.claim()
     assert remote and remote.source == "github" and remote.pr_number == 17
     await sync.sync(remote)
@@ -105,7 +105,7 @@ async def test_worker_is_actively_queried_and_eof_checkpoint_survives_refresh(
     store, resume_during_read, monkeypatch
 ):
     flow = store.flows.create_flow("owner/repo", 7, 42)
-    attempt = store.flows.get_current_attempt(flow)
+    attempt = store.attempts.get_current_attempt(flow)
     assert attempt is not None
     only_worker(store._db)
     conversations = Mock(spec=ConversationService)

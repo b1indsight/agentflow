@@ -7,16 +7,21 @@ from collections.abc import Awaitable, Callable
 from datetime import timedelta
 from typing import TYPE_CHECKING, Literal
 
-from app.domain.models import Flow, FlowDelivery, Job, JobState
-from app.github import GitHubError, GitHubErrorKind, Issue, Repository
+from app.domain.models import Flow, Job, JobKind, JobState
+from app.github import GitHubApp, GitHubError, GitHubErrorKind, Issue, Repository
+from app.github import repositories as repo_api
+from app.persistence.attempts import AttemptStore
 from app.persistence.database import Database
-from app.persistence.deliveries import DeliveryStore
 
 if TYPE_CHECKING:
     from app.controler.config import ServerSettings
 
 PreparationState = Literal[JobState.QUEUED, JobState.DONE, JobState.FAILED]
 type FailJob = Callable[[Job, str], Awaitable[None]]
+
+
+class AttemptTaskUnavailable(Exception):
+    """A required workflow input is invalid and the worker task cannot run."""
 
 
 class PreparationReadFailure(Exception):
@@ -29,26 +34,10 @@ class PreparationStale(Exception):
     """The original unstarted token/epoch no longer authorizes preparation changes."""
 
 
-def preparation_retired(flow: Flow, job: Job, *, deliveries: DeliveryStore) -> bool:
+def preparation_retired(flow: Flow, kind: JobKind, attempt_id: int | None, *, attempts: AttemptStore) -> bool:
     """Retire work no longer accepted by the Flow or its current delivery."""
-    delivery = deliveries.get_delivery(flow.id)
-    return not flow.accepts(job.kind) or flow.retires(job, delivery)
-
-
-def required_delivery(flow: Flow, *, deliveries: DeliveryStore) -> FlowDelivery:
-    """Read the delivery required by review preparation."""
-    delivery = deliveries.get_delivery(flow.id)
-    if delivery is None:
-        raise ValueError(f"flow {flow.id} has no delivery")
-    return delivery
-
-
-def required_pr_number(flow: Flow, *, deliveries: DeliveryStore) -> int:
-    """Read the PR identity required by triage and revision preparation."""
-    number = required_delivery(flow, deliveries=deliveries).pr_number
-    if number is None:
-        raise ValueError(f"flow {flow.id} has no pull request")
-    return number
+    delivery = attempts.get_delivery(flow.id)
+    return not flow.accepts(kind) or flow.retires(kind, attempt_id, delivery)
 
 
 class PreparationReads:
@@ -72,11 +61,29 @@ class PreparationReads:
                 GitHubErrorKind.TRANSIENT, "preparation read window expired",
             )) from error
 
+    @staticmethod
+    def repository(flow: Flow, github: GitHubApp) -> Repository:
+        if flow.installation_id is None:
+            raise AttemptTaskUnavailable("Flow 缺少 GitHub installation。")
+        return Repository(github.installation(flow.installation_id), flow.repo)
+
+    async def require_available_branch(self, job: Job, repository: Repository, branch: str) -> None:
+        try:
+            await self.read(job, lambda: repo_api.fetch_ref(repository.installation, repository.full_name, branch))
+        except GitHubError as error:
+            if error.kind is GitHubErrorKind.NOT_FOUND:
+                return
+            raise PreparationReadFailure(error) from error
+        raise AttemptTaskUnavailable("Flow branch already exists on the remote; refusing to take it over")
+
     async def task_content(self, job: Job, flow: Flow, repository: Repository) -> str:
         """Preserve direct input while Issue tasks continue to observe current Issue edits."""
         if flow.task_content is not None:
             return flow.task_content
         number = flow.issue_number
         assert number is not None
-        issue = await self.read(job, Issue(repository, number).refetch)
+        try:
+            issue = await self.read(job, Issue(repository, number).refetch)
+        except GitHubError as exc:
+            raise PreparationReadFailure(exc) from exc
         return f"{issue.title}\n\n{issue.body}" if issue.body else issue.title

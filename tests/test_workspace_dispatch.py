@@ -25,7 +25,7 @@ from app.contracts.validation import parse_worker_input
 from app.controler.workers.callbacks import ServerCallbacks
 from app.controler.workers.transport import control_ack
 from app.controler.workflow.service import ControlService
-from app.domain.models import ArchiveReason, JobState
+from app.domain.models import ArchiveReason, JobKind, JobState
 from app.persistence.records import required
 from app.worker.config import WorkerSettings
 from app.worker.execution.executor import WorkerExecutor
@@ -91,7 +91,7 @@ async def test_demand_concurrent_dispatch_stop_and_result_isolate_workspaces(
     control = ControlService(database=store.database)
     flows = [required(control.create_flow(repo, issue, 42)) for repo in ("owner/repo", "owner/other")
              for issue in range(1, limit + 2)]
-    jobs = [job for flow in flows for job in store.jobs.list_jobs(flow.id)]
+    jobs = [job for flow in flows for job in store.jobs.list_jobs(flow.id) if job.kind is JobKind.INITIAL]
     worker = ControlledWorker(root, limit)
     worker.root_lock.acquire()
     worker.initialize()
@@ -157,11 +157,10 @@ async def test_demand_concurrent_dispatch_stop_and_result_isolate_workspaces(
         # Stopping one Flow must not stop its siblings; writer exit permits higher-generation reuse.
         stopped_job = required(store.jobs.get_job(stopped))
         flow = required(store.flows.get_flow(stopped_job.required_flow_id))
-        # Completed naming is retained when a running coding task is stopped.
+        # Stopping initialization releases the slot before coding or naming begins.
         control.finish(flow, reason=ArchiveReason.ABANDONED, summary="",
                        expected_attempt_id=flow.required_attempt_id)
-        title_job = required(store.jobs.get_job(required(store.flows.get_flow(flow.id)).title_job_id))
-        assert title_job.state is JobState.DONE
+        assert required(store.flows.get_flow(flow.id)).title_job_id is None
         peers.wake_all()
         await wait_until(lambda: bool(set(worker.running) - initial))
         assert set(siblings) <= set(worker.running)

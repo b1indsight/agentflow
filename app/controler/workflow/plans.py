@@ -4,10 +4,9 @@ import re
 from collections.abc import Sequence
 from typing import Literal
 
-from app.contracts.protocol import InitialTaskResult, RevisionTaskResult
+from app.contracts.protocol import CodingResult, RevisionTaskResult
 from app.contracts.result_models import Effect, LabelEffect, ResultPlan, ReviewersEffect
 from app.domain.models import Flow, FlowState, JobState
-from app.persistence.deliveries import DeliveryStore
 
 _PUBLIC_STAGES = {
     "baseline", "binding", "bootstrap", "branch", "commit", "delivery", "discovery",
@@ -25,7 +24,7 @@ _PUBLIC_DETAILS = {
 }
 
 
-def coding_failure_status(result: InitialTaskResult | RevisionTaskResult) -> str:
+def coding_failure_status(result: CodingResult | RevisionTaskResult) -> str:
     """Describe a coding outcome without copying command stderr, URLs or native final messages."""
     status = f"运行退出码 {result.exit_code}。"
     stage, detail = result.failure_stage, result.failure_detail or ""
@@ -82,11 +81,3 @@ def installation_id(flow: Flow) -> int:
     if flow.installation_id is None:
         raise ValueError("Flow has no GitHub installation")
     return flow.installation_id
-
-
-def delivered_pr_number(flow: Flow, *, deliveries: DeliveryStore) -> int:
-    """Read the PR identity required by result plans and post-commit notifications."""
-    delivery = deliveries.get_delivery(flow.id)
-    if delivery is None or delivery.pr_number is None:
-        raise ValueError("Flow has no delivered PR")
-    return delivery.pr_number

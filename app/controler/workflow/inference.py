@@ -1,6 +1,5 @@
 """Submit/read inference jobs without owning workers, retries or a second scheduler."""
 
-from collections.abc import Callable
 
 from app.contracts.protocol import InferenceResult
 from app.domain.inference_models import (
@@ -30,10 +29,9 @@ class JobInference:
     Pending work yields immediately; it must not hold the batch scanner or a Session driver.
     """
 
-    def __init__(self, database: Database, notify_jobs: Callable[[], None], *,
+    def __init__(self, database: Database, *,
                  flow_id: int | None = None, batch_id: int | None = None) -> None:
         self.inference = InferenceStore(database)
-        self.notify_jobs = notify_jobs
         self.flow_id, self.batch_id = flow_id, batch_id
 
     async def infer(self, task: InferenceTask) -> InferenceOutput:
@@ -42,7 +40,6 @@ class JobInference:
         state = job.inference
         assert state is not None
         if job.state in {JobState.QUEUED, JobState.RUNNING}:
-            self.notify_jobs()
             raise InferencePending(job.id)
         if job.state is JobState.FAILED:
             summary = state.summary

@@ -9,21 +9,21 @@ from app.controler.workflow.plans import failed_plan
 from app.controler.workflow.preparation import FailJob
 from app.domain.models import DeliveryState, Flow, FlowDelivery, FlowState, Job, JobKind, JobState
 from app.persistence.activity import ActivityStore
-from app.persistence.deliveries import DeliveryStore
+from app.persistence.attempts import AttemptStore
 from app.persistence.flows import FlowStore
 from app.persistence.jobs import JobStore
 from app.persistence.results import ResultStore
 
 
 async def prepare_archive(
-    job: Job, flow: Flow, *, flows: FlowStore, deliveries: DeliveryStore,
+    job: Job, flow: Flow, *, flows: FlowStore, attempts: AttemptStore,
     jobs: JobStore, fail: FailJob,
 ) -> ArchiveTask | JobState:
     """Freeze cleanup under the workflow lock, reporting failure after the transaction exits."""
     try:
         with flows.locked(flow.id) as locked:
             tx = locked.database
-            deliveries_tx = deliveries.using(tx)
+            attempts_tx = attempts.using(tx)
             jobs_tx = jobs.using(tx)
             flows_tx = flows.using(tx)
             fresh = locked.flow
@@ -31,7 +31,7 @@ async def prepare_archive(
             if fresh is None or current is None:
                 raise ValueError("archive workflow disappeared")
             archive = archive_task(
-                fresh, current, deliveries=deliveries_tx, flows=flows_tx, jobs=jobs_tx
+                fresh, current, attempts=attempts_tx, flows=flows_tx, jobs=jobs_tx
             )
             jobs_tx.freeze_archive(current, archive)
             return archive
@@ -56,15 +56,15 @@ def merge_notice_plan(
 
 def archive_plan(
     base: ResultPlan, flow: Flow, job: Job, result: ArchiveResult, *,
-    deliveries: DeliveryStore, flows: FlowStore, jobs: JobStore,
+    attempts: AttemptStore, flows: FlowStore, jobs: JobStore,
     done_label: str, in_review_label: str,
 ) -> ResultPlan:
     """Convert a verified cleanup receipt into its local outcome and ordered notifications."""
     try:
-        verify_archive(flow, job, result, deliveries=deliveries, flows=flows, jobs=jobs)
+        verify_archive(flow, job, result, attempts=attempts, flows=flows, jobs=jobs)
     except ValueError as error:
         return failed_plan(base, str(error))
-    delivery = deliveries.get_delivery(flow.id)
+    delivery = attempts.get_delivery(flow.id)
     assert delivery is not None
     return base.model_copy(
         update={
@@ -78,11 +78,11 @@ def archive_plan(
 
 
 def archive_task(
-    flow: Flow, job: Job, *, deliveries: DeliveryStore, flows: FlowStore, jobs: JobStore
+    flow: Flow, job: Job, *, attempts: AttemptStore, flows: FlowStore, jobs: JobStore
 ) -> ArchiveTask:
     """Check current ownership and quiescence before freezing or accepting cleanup."""
     execution = flows.get_flow_execution(flow.id)
-    delivery = deliveries.get_delivery(flow.id)
+    delivery = attempts.get_delivery(flow.id)
     if (
         flow.state not in {FlowState.FINALIZING, FlowState.BLOCKED}
         or flow.current_attempt_id is None
@@ -94,14 +94,13 @@ def archive_task(
     ):
         raise ValueError("archive requires an active Flow with a merged delivery")
     if (execution is None or execution.released_at is not None
-            or execution.worker_id != job.assigned_worker_id
-            or execution.repo_identity != f"{execution.worker_id}:{flow.repo}"):
+            or execution.worker_id != job.assigned_worker_id):
         raise ValueError("archive requires the original worker and repository binding")
     if jobs.has_unsettled_jobs(flow.id, excluding_job_id=job.id):
         raise ValueError("archive is blocked by an executor or unapplied result")
     task = ArchiveTask(
         flow_id=flow.id, attempt_id=flow.current_attempt_id, repo=flow.repo,
-        worker_id=execution.worker_id, repo_identity=execution.repo_identity,
+        worker_id=execution.worker_id,
         delivery_version=delivery.version,
     )
     frozen = (job.payload or {}).get("archive")
@@ -115,14 +114,14 @@ def verify_archive(
     job: Job,
     result: ArchiveResult,
     *,
-    deliveries: DeliveryStore,
+    attempts: AttemptStore,
     flows: FlowStore,
     jobs: JobStore,
 ) -> None:
     """Accept cleanup only against both the dispatched command and current binding."""
-    expected = archive_task(flow, job, deliveries=deliveries, flows=flows, jobs=jobs)
+    expected = archive_task(flow, job, attempts=attempts, flows=flows, jobs=jobs)
     if (job.started_at is None or "archive" not in (job.payload or {})
-            or ArchiveTask.model_validate(result.model_dump(exclude={"cleanup"})) != expected):
+            or ArchiveTask.model_validate(result.model_dump(include=set(ArchiveTask.model_fields))) != expected):
         raise ValueError("archive receipt does not match its frozen command")
 
 

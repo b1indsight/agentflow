@@ -148,7 +148,7 @@ async def test_review_recomputes_after_pr_push_without_replaying_old_answer(
     runtime = server_runtime(github=github, clock=lambda: clock.now)
     subject = runtime.coordinator
     judge = ReviewJudge(JobInference(
-        runtime.database, runtime.gateway.wake_all, flow_id=flow.id, batch_id=batch.id,
+        runtime.database, flow_id=flow.id, batch_id=batch.id,
     ))
     register_worker(store, "plain", epoch="epoch")
     store.workers.worker_ready("plain", "epoch", InferenceCapability(adapter_version="codex/v1"))

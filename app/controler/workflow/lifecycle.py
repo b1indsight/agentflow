@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from pluggy import PluginManager
 
 from app.contracts.protocol import (
-    InitialTaskResult,
+    CodingResult,
     RevisionTaskResult,
     Succeeded,
 )
@@ -28,11 +28,12 @@ from app.domain.models import (
 from app.github import Installation, PullRequest, PullRequestMerge, Repository
 from app.github import repositories as repo_api
 from app.persistence.assignments import AssignmentStore
+from app.persistence.attempts import AttemptStore
 from app.persistence.database import Database
-from app.persistence.deliveries import DeliveryStore
 from app.persistence.flows import FlowStore
 from app.persistence.jobs import JobStore
 from app.persistence.stops import StopStore
+from app.persistence.tool_calls import ToolCallStore
 from app.plugins import emit_hook
 
 
@@ -73,7 +74,7 @@ def adopt_created_pull_request(
     remote: PullRequest,
     *,
     database: Database,
-    deliveries: DeliveryStore,
+    attempts: AttemptStore,
     flows: FlowStore,
     jobs: JobStore,
     stops: StopStore,
@@ -83,12 +84,12 @@ def adopt_created_pull_request(
     """Bind a verified creation receipt and apply its lifecycle under the unchanged intent."""
     with flows.using(database).locked(expected.flow_id) as context:
         tx = context.database
-        deliveries_tx = deliveries.using(tx)
+        attempts_tx = attempts.using(tx)
         flows_tx = flows.using(tx)
         jobs_tx = jobs.using(tx)
         stops_tx = stops.using(tx)
         flow = context.flow
-        current = deliveries_tx.get_delivery(expected.flow_id)
+        current = attempts_tx.get_delivery(expected.flow_id)
         if (flow is None or current is None or flow.current_attempt_id != attempt_id
                 or expected.attempt_id != attempt_id
                 or current.version != expected.version or current.head_sha != expected.head_sha
@@ -108,7 +109,7 @@ def adopt_created_pull_request(
                 flow,
                 current,
                 _merge_observation(remote),
-                deliveries=deliveries_tx,
+                attempts=attempts_tx,
                 flows=flows_tx,
                 jobs=jobs_tx,
                 stops=stops_tx,
@@ -118,12 +119,12 @@ def adopt_created_pull_request(
         elif cancelled:
             current.state = DeliveryState.CLOSED if remote.state == "closed" else DeliveryState.OPEN
             current.version += 1
-            deliveries_tx.update_delivery(current)
+            attempts_tx.update_delivery(current)
         else:
             flow = close_delivery(
                 flow,
                 current,
-                deliveries=deliveries_tx,
+                attempts=attempts_tx,
                 flows=flows_tx,
                 stops=stops_tx,
                 assignments=assignments.using(tx),
@@ -144,14 +145,14 @@ def _merge_observation(remote: PullRequest) -> PullRequestMerge:
 
 
 def pause_delivery(
-    delivery: FlowDelivery, *, deliveries: DeliveryStore, assignments: AssignmentStore,
+    delivery: FlowDelivery, *, attempts: AttemptStore, assignments: AssignmentStore,
 ) -> None:
     """Runs under the Flow lock; leave running executors and the binding untouched."""
     if delivery.state in {DeliveryState.CLOSED, DeliveryState.MERGED}:
         return
     delivery.state = DeliveryState.CLOSED
     delivery.version += 1
-    deliveries.update_delivery(delivery)
+    attempts.update_delivery(delivery)
     assignments.retire_queued_work(
         delivery.flow_id, reason="PR closed or baseline changed; queued work retired")
 
@@ -160,7 +161,7 @@ def close_delivery(
     flow: Flow,
     delivery: FlowDelivery,
     *,
-    deliveries: DeliveryStore,
+    attempts: AttemptStore,
     flows: FlowStore,
     stops: StopStore,
     assignments: AssignmentStore,
@@ -169,7 +170,7 @@ def close_delivery(
     if (delivery.attempt_id != flow.current_attempt_id or flow.state is FlowState.ARCHIVED
             or delivery.state is DeliveryState.MERGED):
         return flow
-    pause_delivery(delivery, deliveries=deliveries, assignments=assignments)
+    pause_delivery(delivery, attempts=attempts, assignments=assignments)
     if flow.archive_reason is None:
         flow.archive_reason = ArchiveReason.ABANDONED
         flow.archive_summary = "Current PR closed without merge"
@@ -186,8 +187,8 @@ async def prove_reopen(
     remote: PullRequest,
     job: Job | None,
     *,
-    deliveries: DeliveryStore,
-    flows: FlowStore,
+    attempts: AttemptStore,
+    tool_calls: ToolCallStore,
 ) -> tuple[ReopenProof | None, str | None]:
     """Retain settled delivery evidence while accepting external updates to the same source branch."""
     if (not delivery.head_sha or not delivery.base_branch or flow.installation_id is None
@@ -212,9 +213,9 @@ async def prove_reopen(
         if not isinstance(message, Succeeded):
             return None, "old coding execution failed; repository requires manual reconciliation"
         result = message.result
-        if isinstance(result, InitialTaskResult):
-            attempt = flows.get_current_attempt(flow)
-            call = deliveries.get_tool_call(result.open_pr_call_id) if result.open_pr_call_id else None
+        if isinstance(result, CodingResult):
+            attempt = attempts.get_current_attempt(flow)
+            call = tool_calls.get(result.open_pr_call_id) if result.open_pr_call_id else None
             if (attempt is None or result.exit_code != 0 or not result.session_id
                     or initial_delivery_mismatch(job, attempt, result,
                                                 delivery.model_copy(update={"state": DeliveryState.OPEN}), call)):
@@ -249,23 +250,22 @@ def record_reopen(
     delivery: FlowDelivery,
     proof: ReopenProof,
     *,
-    deliveries: DeliveryStore,
-    flows: FlowStore,
+    attempts: AttemptStore,
 ) -> None:
     """Record verified baseline facts only; reopen never resumes business work."""
     if flow.current_attempt_id != delivery.attempt_id:
         raise ValueError("cannot reopen a historical delivery")
     delivery.state, delivery.head_sha = DeliveryState.OPEN, proof.head_sha
     delivery.version += 1
-    deliveries.update_delivery(delivery)
+    attempts.update_delivery(delivery)
     if proof.session_id is not None:
-        attempt = flows.get_current_attempt(flow)
+        attempt = attempts.get_current_attempt(flow)
         if attempt is None:
             raise ValueError("reopen attempt disappeared")
         attempt.codex_session_id = proof.session_id
         if proof.session_generation is not None:
             attempt.session_generation = proof.session_generation
-        flows.update_attempt(attempt)
+        attempts.update_attempt(attempt)
 
 
 def record_merge(
@@ -273,7 +273,7 @@ def record_merge(
     delivery: FlowDelivery,
     merge: PullRequestMerge,
     *,
-    deliveries: DeliveryStore,
+    attempts: AttemptStore,
     flows: FlowStore,
     jobs: JobStore,
     stops: StopStore,
@@ -293,7 +293,7 @@ def record_merge(
         delivery.merged_at = merge.merged_at
         delivery.merge_commit_sha = merge.merge_commit_sha
         delivery.version += 1
-        deliveries.update_delivery(delivery)
+        attempts.update_delivery(delivery)
     if delivery.attempt_id != flow.current_attempt_id or flow.state is FlowState.ARCHIVED:
         flows.observe_archived_merge(flow.id, delivery.attempt_id, merge, origin=origin)
         return False

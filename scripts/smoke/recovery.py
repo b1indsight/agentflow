@@ -28,10 +28,11 @@ from app.contracts.protocol import (
     PROTOCOL_VERSION,
     AssignmentArguments,
     AssignmentSecret,
-    InitialTask,
     PushSecret,
+    WorkspaceInitTask,
 )
-from app.domain.models import FlowState, JobKind
+from app.controler.workflow.creation import FlowService
+from app.domain.models import FlowState
 from app.persistence.records import required
 from app.persistence.store import Store
 from app.worker.execution.workspaces import RepositoryWorkspaces
@@ -146,7 +147,7 @@ def drill(work: Path, postgres_bin: Path, revision: str) -> dict:
     try:
         root_lock.acquire()
         store.init_db()
-        flow = store.flows.create_flow('fixture/no-network', 1, 1)
+        flow = required(FlowService(store.database).create_flow('fixture/no-network', 1, 1))
         attempt_id = flow.required_attempt_id
         pool = RepositoryWorkspaces(root, 'fixture-worker')
         default = pool.initialize()
@@ -158,8 +159,6 @@ def drill(work: Path, postgres_bin: Path, revision: str) -> dict:
         for item in asyncio.run(pool.provision(flow.repo)):
             if not store.workers.report_workspace('fixture-worker', 'fixture-epoch', item):
                 raise RuntimeError('fixture inventory rejected')
-        with store.flows.locked(flow.id) as context:
-            store.jobs.using(context.database).enqueue_job(required(context.flow), JobKind.INITIAL)
         job = store.assignments.assign_job('fixture-worker', 'fixture-token', 'fixture-epoch')
         if job is None or job.workspace is None or job.generation is None:
             raise RuntimeError('fixture assignment failed')
@@ -180,8 +179,8 @@ def drill(work: Path, postgres_bin: Path, revision: str) -> dict:
             secret=AssignmentSecret(push=PushSecret(
                 token=SecretStr('fixture-not-a-credential'), repository=flow.repo,
                 expires_at=datetime.now(UTC), bot_login='fixture[bot]', bot_user_id=1)),
-            task=InitialTask(flow_id=flow.id, attempt_id=attempt_id, repo=flow.repo,
-                             issue_number=1, task_content='fixture', branch='fixture'),
+            task=WorkspaceInitTask(flow_id=flow.id, attempt_id=attempt_id, repo=flow.repo,
+                             base_branch='main'),
         ))
         original = journal.record_started()
     finally:

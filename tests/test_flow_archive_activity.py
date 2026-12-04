@@ -36,9 +36,9 @@ def store(postgresql_url):
 def archived(store):
     service = ControlService(database=store.database)
     flow = service.create_flow("owner/repo", 7, 42)
-    delivery = store.deliveries.get_or_create_delivery(flow.required_attempt_id, flow.initial_branch)
+    delivery = store.attempts.bind_delivery(flow.required_attempt_id, flow.initial_branch)
     delivery.pr_number, delivery.state = MERGE.number, DeliveryState.OPEN
-    store.deliveries.update_delivery(delivery)
+    store.attempts.update_delivery(delivery)
     service.cancel(flow)
     return store.flows.get_flow(flow.id)
 
@@ -52,11 +52,14 @@ def merge_payload(flow, merge=MERGE):
     }
 
 
-def authority(store, flow_id):
+def authority(store, flow_id, *, corrected_attempt_id=None):
     with store.connection() as connection:
         return {
             "jobs": store.jobs.list_jobs(flow_id),
-            "attempts": store.flows.list_attempts(flow_id),
+            "attempts": [
+                item.model_copy(update={"delivery": None}) if item.id == corrected_attempt_id else item
+                for item in store.attempts.list_attempts(flow_id)
+            ],
             "execution": store.flows.get_flow_execution(flow_id),
             "owners": connection.execute("SELECT id FROM flows WHERE is_issue_owner ORDER BY id").fetchall(),
         }
@@ -66,15 +69,15 @@ def test_delayed_merge_automatically_corrects_without_resuming(store, archived, 
     # GitHub merged before local archive, but its delivery arrives after abandonment.
     activity = ActivityStore(store.database)
     original = activity.archived(archived.id, archived.required_attempt_id)
-    before = authority(store, archived.id)
+    before = authority(store, archived.id, corrected_attempt_id=archived.required_attempt_id)
     service = ControlService(database=store.database)
     router = EventRouter(service, SimpleNamespace(), bot_login="agentflow[bot]", database=store.database)
     router.dispatch("pull_request", "delayed", merge_payload(archived))
     assert store.webhooks.event_seen("delayed")
     current = store.flows.get_flow(archived.id)
     assert current == archived.model_copy(update={"archive_reason": ArchiveReason.SUCCEEDED})
-    assert authority(store, archived.id) == before
-    delivery = store.deliveries.get_attempt_delivery(archived.required_attempt_id)
+    assert authority(store, archived.id, corrected_attempt_id=archived.required_attempt_id) == before
+    delivery = store.attempts.get_current_attempt(archived).delivery
     assert delivery.state is DeliveryState.MERGED and delivery.merge_commit_sha == MERGE.merge_commit_sha
     assert activity.archived(archived.id, archived.required_attempt_id) == original
     assert original.metadata["archive_reason"] == "abandoned"
@@ -93,8 +96,8 @@ def test_delayed_merge_automatically_corrects_without_resuming(store, archived, 
     router.dispatch("pull_request", "duplicate-fact", merge_payload(archived))
     assert not store.flows.observe_archived_merge(archived.id, archived.required_attempt_id, MERGE, origin="reconciliation")
     assert activity.history(archived.id, archived.required_attempt_id) == events
-    assert authority(store, archived.id) == before
-    assert store.deliveries.get_delivery(archived.id) == delivery
+    assert authority(store, archived.id, corrected_attempt_id=archived.required_attempt_id) == before
+    assert store.attempts.get_delivery(archived.id) == delivery
 
 
 def test_delayed_old_attempt_merge_does_not_change_resumed_flow(store, archived):
@@ -104,10 +107,10 @@ def test_delayed_old_attempt_merge_does_not_change_resumed_flow(store, archived)
     original = activity.archived(archived.id, archived.required_attempt_id)
     assert original is not None and original.metadata["archive_reason"] == "abandoned"
     resumed = service.resume(archived, expected_attempt_id=archived.required_attempt_id)
-    current_delivery = store.deliveries.get_delivery(resumed.id)
+    current_delivery = store.attempts.get_delivery(resumed.id)
     current_delivery.pr_number, current_delivery.state = 29, DeliveryState.OPEN
-    store.deliveries.update_delivery(current_delivery)
-    before = authority(store, archived.id)
+    store.attempts.update_delivery(current_delivery)
+    before = authority(store, archived.id, corrected_attempt_id=archived.required_attempt_id)
     router = EventRouter(service, SimpleNamespace(), bot_login="agentflow[bot]", database=store.database)
     payload = merge_payload(resumed)
     payload["installation"]["id"] = 99
@@ -117,7 +120,7 @@ def test_delayed_old_attempt_merge_does_not_change_resumed_flow(store, archived)
     router.dispatch("pull_request", "late-merge", payload)
     router.dispatch("pull_request", "late-merge", payload)
     assert store.flows.get_flow(resumed.id) == resumed
-    assert authority(store, resumed.id) == before
+    assert authority(store, resumed.id, corrected_attempt_id=archived.required_attempt_id) == before
     assert activity.archived(resumed.id, archived.required_attempt_id) == original
     history = activity.history(resumed.id, archived.required_attempt_id)
     merges = [item for item in history if item.kind == "merge"]
@@ -126,9 +129,9 @@ def test_delayed_old_attempt_merge_does_not_change_resumed_flow(store, archived)
     assert len([item for item in history if item.kind == "archive_correction"]) == 1
     assert activity.archived(resumed.id, resumed.required_attempt_id) is None
     assert not any(e.kind == "archive_correction" for e in activity.history(resumed.id, resumed.required_attempt_id))
-    assert [job.kind for job in store.jobs.list_jobs(resumed.id)] == [JobKind.INITIAL, JobKind.INITIAL]
-    assert store.deliveries.get_attempt_delivery(archived.required_attempt_id).state is DeliveryState.MERGED
-    assert store.deliveries.get_delivery(resumed.id) == current_delivery
+    assert [job.kind for job in store.jobs.list_jobs(resumed.id)] == [JobKind.INITIAL] * 2
+    assert store.attempts.get_current_attempt(archived).delivery.state is DeliveryState.MERGED
+    assert store.attempts.get_delivery(resumed.id) == current_delivery
 
 
 @pytest.mark.parametrize("seconds_before", [2, 1.000001, 1, 0.999999, 0, -1])

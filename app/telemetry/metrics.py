@@ -14,7 +14,7 @@ from prometheus_client.core import GaugeMetricFamily, Metric
 
 from app.persistence.metrics import Snapshot, read_snapshot
 
-KINDS = ('initial', 'triage', 'revision', 'answer', 'archive', 'other')
+KINDS = ('initial', 'coding', 'triage', 'revision', 'answer', 'archive', 'other')
 FAMILIES: dict[str, tuple[tuple[str, ...], tuple[tuple[str, ...], ...]]] = {
     'inbox': (('state',), (('pending', 'processing', 'done', 'blocked', 'other'),)),
     'jobs': (('kind', 'state'), (KINDS, ('queued', 'running', 'done', 'failed', 'other'))),

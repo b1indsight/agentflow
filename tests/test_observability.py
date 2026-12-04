@@ -18,7 +18,7 @@ import app.controler.config as server_config
 import app.controler.runtime as server_runtime
 import app.telemetry.metrics as metrics_module
 from app import cli
-from app.contracts.protocol import InitialTaskResult, Succeeded
+from app.contracts.protocol import Succeeded, WorkspaceInitResult
 from app.controler.api import create_app
 from app.controler.config import ServerSettings
 from app.controler.workflow.service import ControlService
@@ -166,7 +166,7 @@ def test_repeated_snapshots_do_not_count_execution_receipt_twice(store, postgres
     register_worker(store, 'w', repo=flow.repo, epoch='epoch')
     assert store.assignments.assign_job('w', 'token', 'epoch')
     result = Succeeded(job_id=job.id, assignment_token='token',
-                       result=InitialTaskResult(session_id='session', last_message='', exit_code=1))
+                       result=WorkspaceInitResult())
     assert store.assignments.record_assignment_result(job.id, 'w', 'token', 'epoch',
                                           result) == 'pending'
     with store.connection() as connection:
@@ -265,9 +265,9 @@ def test_reconcile_metrics_match_scheduler_eligibility(store, postgresql_url):
         (5, FlowState.QUEUED, DeliveryState.NONE, None),
     ]:
         flow = store.flows.create_flow('fixture/repo', number, 1)
-        delivery = store.deliveries.get_or_create_delivery(flow.required_attempt_id, f'flow/{number}')
+        delivery = store.attempts.bind_delivery(flow.required_attempt_id, f'flow/{number}')
         delivery.state, delivery.pr_number = delivery_state, pr
-        store.deliveries.update_delivery(delivery)
+        store.attempts.update_delivery(delivery)
         if state is FlowState.ARCHIVED:
             ControlService(database=store.database).cancel(flow)
             assert ActivityStore(store.database).archived(flow.id, flow.required_attempt_id) is not None

@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from psycopg.rows import class_row
 from psycopg.types.json import Jsonb
 
 from app.contracts.result_models import EffectReceipt, EffectRecord, EffectState, ResultPlan
-from app.domain.models import Job
+from app.domain.models import Job, JobKind
 from app.github import GitHubError, retry_delay
 from app.persistence.repository import Repository
 
@@ -56,22 +56,29 @@ class ResultStore(Repository):
                 raise ValueError("result plan belongs to another Attempt")
             return plan
 
-    def defer_verification(self, job: Job, error: GitHubError) -> None:
-        """Retain a server deadline only while this accepted result still needs verification."""
+    def defer_verification(self, job: Job, error: GitHubError, *, deadline: datetime | None = None) -> bool:
+        """Persist the next allowed read. Return False if it would exceed the retry window."""
+        assert job.flow_id is not None
         with self._db.transaction() as tx:
-            tx.lock_workflow(job.required_flow_id)
+            tx.lock_workflow(job.flow_id)
             current = tx.lock_job(job.id)
             if (current is None or current.result_digest != job.result_digest
-                    or current.result_applied_at is not None or ResultStore(tx).get_plan(job.id) is not None):
-                return
+                    or current.result_applied_at is not None
+                    or (job.kind is JobKind.REVISION and ResultStore(tx).get_plan(job.id) is not None)):
+                return True
             failures = current.verify_failures + 1
-            next_at = tx.now() + timedelta(seconds=retry_delay(failures, tx.now(), error))
+            now = tx.now()
+            delay = retry_delay(failures, now, error)
+            if deadline is not None and delay >= (deadline - now).total_seconds():
+                return False
+            next_at = now + timedelta(seconds=delay)
             with tx.connection() as connection:
                 connection.execute(
                     "UPDATE jobs SET verify_failures=%s,verify_next_at=GREATEST(verify_next_at,%s),"
                     " verify_last_error=%s,last_error=%s WHERE id=%s",
                     (failures, next_at, str(error), str(error), job.id),
                 )
+            return True
 
     def prepare(self, plan: ResultPlan) -> None:
         """Reserve a frozen plan and its effects atomically; caller holds the workflow/job locks."""

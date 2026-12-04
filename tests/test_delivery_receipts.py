@@ -38,7 +38,7 @@ def test_current_receipts_round_trip_through_tool_and_terminal_messages(receipt)
             "job_id": 1,
             "assignment_token": "token",
             "result": {
-                "kind": "initial",
+                "kind": "coding",
                 "session_id": "session",
                 "last_message": "done",
                 "exit_code": 0,

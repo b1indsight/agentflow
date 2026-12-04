@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from app.contracts.protocol import HistoricalArchiveResult, Succeeded, terminal_digest
 from app.worker.runtime import WorkerRootLock
 from app.worker.state.database import KeyValue, transaction
 from app.worker.state.execution import ExecutionState
@@ -72,6 +73,25 @@ def test_mixed_worker_directory_imports_atomically_and_only_once(tmp_path: Path)
     with pytest.raises(FileExistsError):
         migrate(tmp_path)
     assert FileLinks(tmp_path).lookup(slot) == ("codex", {"path": "/old"})
+
+
+def test_migrate_finished_archive_preserves_its_original_receipt(tmp_path: Path) -> None:
+    archive = {"flow_id": 3, "attempt_id": 1, "repo": "org/code", "worker_id": "w",
+               "delivery_version": 1, "repo_identity": "w:org/code"}
+    terminal = Succeeded(job_id=5, assignment_token="token",
+                         result=HistoricalArchiveResult.model_validate({**archive, "cleanup": "released"}))
+    stat = tmp_path.stat()
+    directory = tmp_path / "journals"
+    directory.mkdir()
+    (directory / "flow-3.json").write_text(json.dumps({
+        "version": 5, "flow_id": 3, "job_id": 5, "assignment_token": "token", "state": "succeeded",
+        "root_identity": [str(tmp_path.resolve()), stat.st_dev, stat.st_ino], "archive_task": archive,
+        "terminal": terminal.model_dump(mode="json"), "result_digest": terminal_digest(terminal),
+    }))
+    migrate(tmp_path)
+    record = ExecutionState(tmp_path, 3).load()
+    assert record is not None and record.terminal == terminal
+    assert record.result_digest == terminal_digest(terminal)
 
 
 def test_concurrent_first_registrations_share_a_handle(tmp_path: Path) -> None:

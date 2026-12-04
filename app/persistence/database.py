@@ -13,9 +13,19 @@ from psycopg.rows import class_row, dict_row
 from psycopg_pool import ConnectionPool
 
 from app.domain.models import Flow, Job, utcnow
-from app.persistence.console_schema import CONSOLE_FACTS_VIEW, CONSOLE_NOTIFY, CONSOLE_REFRESH
+from app.persistence.console_schema import (
+    CONSOLE_FACTS_VIEW,
+    CONSOLE_NOTIFY,
+    CONSOLE_REFRESH,
+    CONSOLE_WORKER_CHANGED,
+)
 from app.persistence.records import Row
-from app.persistence.schema import COLUMN_ADDITIONS, SCHEMAS
+from app.persistence.schema import (
+    BASE_BRANCH_UPGRADE,
+    COLUMN_ADDITIONS,
+    DISPATCH_NOTIFY,
+    SCHEMAS,
+)
 
 FLOW_TABLES = frozenset(
     [
@@ -94,6 +104,11 @@ def _pending_schema_updates(connection: Connection[Row], relations: dict[str, st
         ).fetchall() == [{"version": 3}]:
             require_worker_key(connection)
             updates = [ddl for column, ddl in COLUMN_ADDITIONS.items() if column not in columns]
+            if ("flows", "base_branch") not in columns or connection.execute(
+                "SELECT 1 FROM pg_attribute WHERE attrelid='flows'::regclass AND attname='base_branch'"
+                " AND NOT attisdropped AND NOT attnotnull"
+            ).fetchone():
+                updates.extend(BASE_BRANCH_UPGRADE)
             if connection.execute(
                 "SELECT 1 FROM pg_constraint WHERE conrelid='workers'::regclass"
                 " AND conname='workers_coding_agent_check' AND strpos(pg_get_constraintdef(oid), quote_literal('agy'))=0"
@@ -105,6 +120,7 @@ def _pending_schema_updates(connection: Connection[Row], relations: dict[str, st
             if connection.execute(
                 "SELECT 1 WHERE strpos(pg_get_viewdef('console_facts'::regclass), quote_literal('awaiting_input')) = 0"
                 " OR strpos(pg_get_viewdef('console_facts'::regclass), 'effect_failed') = 0"
+                " OR strpos(pg_get_viewdef('console_facts'::regclass), 'prerequisite') > 0"
                 " OR NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid='console_flows'::regclass"
                 " AND tgname='console_notify_detail' AND tgenabled IN ('O','A'))"
             ).fetchone():
@@ -118,6 +134,17 @@ def _pending_schema_updates(connection: Connection[Row], relations: dict[str, st
                         " AND NOT (facts->>'history_only')::boolean) ORDER BY flow_id"
                     ),
                 ))
+            if connection.execute(
+                "SELECT 1 WHERE strpos(pg_get_functiondef('console_worker_changed()'::regprocedure),"
+                " quote_literal('coding')) = 0"
+            ).fetchone():
+                updates.append(CONSOLE_WORKER_CHANGED)
+            if connection.execute(
+                "SELECT 1 FROM pg_trigger WHERE tgenabled IN ('O','A') AND"
+                " ((tgrelid='jobs'::regclass AND tgname IN ('dispatch_enqueue','dispatch_requeue'))"
+                " OR (tgrelid='execution_stops'::regclass AND tgname='dispatch_stop')) HAVING count(*) <> 3"
+            ).fetchone():
+                updates.append(DISPATCH_NOTIFY)
             return updates
     raise ValueError(
         "expected Flow schema v3; inspect the database offline with scripts.migrate_flow_attempts"

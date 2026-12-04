@@ -15,13 +15,13 @@ from app.contracts.protocol import (
     AcceptStopArguments,
     Assignment,
     AssignmentArguments,
+    CodingResult,
+    CodingTask,
     ExecutionStopped,
     Failed,
     FlowToolArguments,
     FlowToolRequest,
     Heartbeat,
-    InitialTask,
-    InitialTaskResult,
     RecoveryDescriptor,
     Registered,
     ServerMessage,
@@ -64,7 +64,7 @@ from tests.test_worker_handler import (
     sent_items,
     terminal_items,
 )
-from tests.test_worker_handler import queued_initial as queued_initial  # noqa: PLC0414
+from tests.test_worker_handler import queued_coding as queued_coding  # noqa: PLC0414
 from tests.test_worker_workspaces import managed_seed
 from tests.test_workspace_inventory import merged_business
 from tests.wire import worker_message
@@ -79,7 +79,7 @@ def assignment():
         assignment_token="token",
         workspace="a" * 32,
         generation=1,
-        task=InitialTask(
+        task=CodingTask(
             flow_id=1,
             attempt_id=1,
             repo="owner/repo",
@@ -215,7 +215,7 @@ async def test_reconnection_during_stop_joins_executor_and_preserves_original_re
                 cleaning.set()
                 await release.wait()
             # Returning during cancellation cleanup is not a successful job result.
-            return InitialTaskResult(session_id="session", last_message="cancelled", exit_code=0)
+            return CodingResult(session_id="session", last_message="cancelled", exit_code=0)
 
     state, executor = ExecutionState(tmp_path, 1), Executor()
     owner = WorkerExecution(worker_id="w", executor=executor, state=state)
@@ -377,11 +377,10 @@ async def test_gateway_and_worker_cancel_over_duplex_protocol(
     try:
         async with asyncio.timeout(10):
             for issue_number in (1, 2):
-                flow = store.flows.create_flow("owner/repo", issue_number, 1)
-                attempt = store.flows.get_current_attempt(flow)
+                flow = ControlService(database=store.database).create_flow("owner/repo", issue_number, 1, base_branch="trunk")
+                attempt = store.attempts.get_current_attempt(flow)
                 assert attempt is not None
                 session = ExecutionState(root, flow.id)
-                enqueue_job(store, flow.id, JobKind.INITIAL)
                 started.clear()
                 handler.gateway.wake_all()
                 while not started.is_set():
@@ -393,7 +392,7 @@ async def test_gateway_and_worker_cancel_over_duplex_protocol(
                 binding = session.load().workspace
                 path = pool.path(binding)
                 allocations.append((binding, path.stat().st_ino))
-                ControlService(jobs_available=handler.gateway.wake_all, database=store.database).cancel(
+                ControlService(database=store.database).cancel(
                     flow
                 )
                 while not session.load().acknowledged:
@@ -567,7 +566,7 @@ async def test_stopping_consumes_a_and_requires_real_r_before_b(
     )
     assert not any(isinstance(message, Registered) for message in messages[:stop_index])
     assert not any(isinstance(item, AcceptResultResponse) for item in sent_items(socket.sent))
-    assert store.deliveries.get_tool_call("call") is None
+    assert store.tool_calls.get("call") is None
     accepted = [item for item in sent_items(socket.sent) if isinstance(item, StopAccepted)]
     persisted = required(store.stops.receipt_request("worker-a", intent.request_id))
     if delivery in {"combined", "split", "duplicate_B", "duplicate_RB"}:
@@ -597,13 +596,10 @@ async def test_stop_without_ack_reuses_workspace_and_reconnect_ack_preserves_new
     root, _ = managed_seed(tmp_path)
     _git("branch", "trunk", cwd=root / "repos/owner/repo")
     _git("push", "origin", "trunk", cwd=root / "repos/owner/repo")
-    flows, jobs = [], []
+    flows = []
     for issue in (1, 2):
-        flow = store.flows.create_flow("owner/repo", issue, 1)
-        attempt = store.flows.get_current_attempt(flow)
-        assert attempt is not None
+        flow = ControlService(database=store.database).create_flow("owner/repo", issue, 1, base_branch="trunk")
         flows.append(flow)
-        jobs.append(enqueue_job(store, flow.id, JobKind.INITIAL))
     started, successor_dispatched = asyncio.Event(), asyncio.Event()
     executed = []
 
@@ -689,7 +685,7 @@ async def test_stop_without_ack_reuses_workspace_and_reconnect_ack_preserves_new
                 merged_business(store, flows[0].id)
                 handler.gateway.wake_all()
             else:
-                ControlService(database=store.database, jobs_available=handler.gateway.wake_all).cancel(
+                ControlService(database=store.database).cancel(
                     flows[0]
                 )
             while len(executed) < 2:
@@ -699,7 +695,8 @@ async def test_stop_without_ack_reuses_workspace_and_reconnect_ack_preserves_new
                     worker.result()
                 await asyncio.sleep(0.01)
         assert not session.load().acknowledged
-        assert store.jobs.get_job(jobs[1].id).started_at is not None
+        successor_id = next(j.id for j in store.jobs.list_jobs(flows[1].id) if j.kind is JobKind.CODING)
+        assert store.jobs.get_job(successor_id).started_at is not None
         assert successor_dispatched.is_set()
         assert store.stops.pending_for_worker("worker-1") == []
         manifest = manifest_json(pool)
@@ -719,7 +716,7 @@ async def test_stop_without_ack_reuses_workspace_and_reconnect_ack_preserves_new
                 if worker.done():
                     worker.result()
                 await asyncio.sleep(0.01)
-        successor = store.jobs.get_job(jobs[1].id)
+        successor = store.jobs.get_job(successor_id)
         assert successor.started_at is not None and executed == [f.id for f in flows]
         assert session.load().acknowledged and successor_dispatched.is_set()
         assert next_state.load().selected_workspace == session.load().selected_workspace
@@ -735,9 +732,9 @@ async def test_stop_without_ack_reuses_workspace_and_reconnect_ack_preserves_new
 
 
 async def test_stop_wakes_assignment_waiting_for_missing_a(
-    store, queued_initial, monkeypatch, recording_resources, server_runtime,
+    store, queued_coding, monkeypatch, recording_resources, server_runtime,
 ):
-    flow, job = queued_initial
+    flow, job = queued_coding
     waiting, command = asyncio.Event(), asyncio.Event()
 
     class MissingAcceptSocket(ScriptedSocket):
@@ -756,7 +753,7 @@ async def test_stop_wakes_assignment_waiting_for_missing_a(
                 )
                 return worker_message(result, epoch=epoch).model_dump_json()
             await waiting.wait()
-            ControlService(database=store.database, jobs_available=handler.gateway.wake_all).cancel(flow)
+            ControlService(database=store.database).cancel(flow)
             await asyncio.wait_for(command.wait(), 1)
             raise ConnectionError("stop delivered while A was absent")
 

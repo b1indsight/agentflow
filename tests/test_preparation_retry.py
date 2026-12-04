@@ -43,7 +43,7 @@ async def test_coordinator_rechecks_after_capability_io(store, pending_revision,
             with store.transaction() as tx:
                 tx.lock_workflow(flow.id)
                 pause_delivery(
-                    tx.deliveries.get_delivery(flow.id), deliveries=tx.deliveries, assignments=tx.assignments
+                    tx.attempts.get_delivery(flow.id), attempts=tx.attempts, assignments=tx.assignments
                 )
         elif change == "merged":
             with store.connection() as connection:
@@ -102,7 +102,7 @@ async def test_transient_read_requeues_and_recovers_without_a_revision_cycle(sto
     pending = store.jobs.get_job(job.id)
     assert pending.prepare_failures == 1 and pending.prepare_next_at > store.now()
     assert pending.state is JobState.QUEUED and pending.result_received_at is None
-    assert store.flows.get_attempt(task.attempt_id).revision_cycles == 0
+    assert store.attempts.get_attempt(task.attempt_id).revision_cycles == 0
     assert store.flows.get_flow_execution(flow.id).released_at is None
     assert store.assignments.assign_job("worker-a", "too-early", "epoch") is None
     future = pending.prepare_next_at + timedelta(seconds=1)
@@ -183,7 +183,7 @@ async def test_close_wins_over_a_read_failure(store, pending_revision, monkeypat
         with store.transaction() as tx:
             tx.lock_workflow(flow.id)
             pause_delivery(
-                tx.deliveries.get_delivery(flow.id), deliveries=tx.deliveries, assignments=tx.assignments
+                tx.attempts.get_delivery(flow.id), attempts=tx.attempts, assignments=tx.assignments
             )
         raise GitHubError(GitHubErrorKind.TRANSIENT, "get_pull_request")
 

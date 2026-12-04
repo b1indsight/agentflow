@@ -11,8 +11,8 @@ from app.contracts.protocol import (
     ArchiveResult,
     ArchiveTask,
     AssignmentArguments,
+    CodingResult,
     Failed,
-    InitialTaskResult,
     StopFence,
     Succeeded,
 )
@@ -44,7 +44,6 @@ def archive_assignment(
             attempt_id=7,
             repo="owner/repo",
             worker_id="worker-a",
-            repo_identity="worker-a:owner/repo",
             delivery_version=2,
         ),
     )
@@ -67,7 +66,7 @@ async def workspace(tmp_path: Path, *, start=True, overflow=False, archive=True)
     journal.bind_workspace(binding)
     journal.record_terminal(Succeeded(
         job_id=5, assignment_token="assignment-1",
-        result=InitialTaskResult(session_id="session", last_message="done", exit_code=0),
+        result=CodingResult(session_id="session", last_message="done", exit_code=0),
     ))
     journal.acknowledge(5, JobState.DONE)
     journal.reconcile_acknowledgement()
@@ -87,8 +86,8 @@ async def test_archive_releases_copy_retains_directory_and_replays_same_fence(tm
     binding = journal.load().workspace
     result = await executor.execute(assignment.task, tool_caller=RecordingToolCaller())
     assert isinstance(result, ArchiveResult) and result.cleanup == "released"
-    assert (result.flow_id, result.attempt_id, result.repo_identity, result.delivery_version) == (
-        3, 7, "worker-a:owner/repo", 2,
+    assert (result.flow_id, result.attempt_id, result.delivery_version) == (
+        3, 7, 2,
     )
     assert repo.is_dir() and seed.is_dir() and executor.workspaces.path(other).is_dir()
     assert (journal.load() is not None)
