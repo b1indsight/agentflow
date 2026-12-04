@@ -1273,7 +1273,32 @@ svg {
 .workspace-diff-card .diff-window .diff {
   table-layout: fixed;
 }
-.workspace-diff-card h3 {
+.workspace-diff-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.workspace-diff-header button {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  flex: none;
+  color: var(--muted);
+}
+.workspace-diff-header button:hover {
+  background: var(--wash);
+}
+.workspace-diff-header button[aria-expanded="true"] svg {
+  rotate: 90deg;
+}
+.workspace-diff-header span {
+  font-size: var(--text-small);
+  white-space: nowrap;
+}
+.workspace-diff-header h3 {
+  flex: 1;
+  min-width: 0;
   margin: 0;
   font-size: var(--text-control);
 }
@@ -1281,10 +1306,12 @@ svg {
   padding: 8px;
   overflow-x: auto;
 }
-.workspace-diff .added {
+.workspace-diff .added,
+.workspace-diff-header .added {
   color: var(--diff-added);
 }
-.workspace-diff .deleted {
+.workspace-diff .deleted,
+.workspace-diff-header .deleted {
   color: var(--diff-deleted);
 }
 .workspace-diff .modified {

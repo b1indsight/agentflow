@@ -1,6 +1,6 @@
 import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { highlightCode } from "@lezer/highlight";
-import { ArrowLeft, ArrowRight } from "lucide-react";
+import { ArrowLeft, ArrowRight, ChevronRight } from "lucide-react";
 import {
   Decoration,
   Diff,
@@ -102,6 +102,19 @@ function ViewportFileCard({ file, patch }: { file: FileData; patch: string }) {
   const card = useRef<HTMLElement>(null);
   const measuredHeight = useRef<number>(undefined);
   const [visible, setVisible] = useState(false);
+  const [expanded, setExpanded] = useState(true);
+  const title = fileTitle(file, patch);
+  const { added, deleted } = useMemo(() => {
+    let added = 0;
+    let deleted = 0;
+    for (const hunk of file.hunks) {
+      for (const change of hunk.changes) {
+        if (change.type === "insert") added++;
+        if (change.type === "delete") deleted++;
+      }
+    }
+    return { added, deleted };
+  }, [file]);
   const estimatedHeight = useMemo(() => {
     const rows = file.hunks.length
       ? file.hunks.reduce((sum, hunk) => sum + 1 + hunk.changes.length, 0)
@@ -115,7 +128,11 @@ function ViewportFileCard({ file, patch }: { file: FileData; patch: string }) {
     const observer = new IntersectionObserver(
       (entries) => {
         const entry = entries[entries.length - 1];
-        if (!entry.isIntersecting && entry.boundingClientRect.height > 0)
+        if (
+          expanded &&
+          !entry.isIntersecting &&
+          entry.boundingClientRect.height > 0
+        )
           measuredHeight.current = entry.boundingClientRect.height;
         setVisible(entry.isIntersecting);
       },
@@ -123,28 +140,41 @@ function ViewportFileCard({ file, patch }: { file: FileData; patch: string }) {
     );
     observer.observe(node);
     return () => observer.disconnect();
-  }, []);
+  }, [expanded]);
 
   return (
     <article
       ref={card}
       className="workspace-diff-card"
       style={
-        visible
+        visible || !expanded
           ? undefined
           : { height: measuredHeight.current ?? estimatedHeight }
       }
     >
-      {visible && (
-        <>
-          <h3 className="diff-file-path">{fileTitle(file, patch)}</h3>
-          {file.hunks.length ? (
-            <ContinuousFileDiff file={file} />
-          ) : (
-            <pre>{patch}</pre>
-          )}
-        </>
+      {(visible || !expanded) && (
+        <header className="diff-file-path workspace-diff-header">
+          <button
+            type="button"
+            aria-expanded={expanded}
+            aria-label={`${expanded ? "折叠" : "展开"} ${title}`}
+            title={expanded ? "折叠文件差异" : "展开文件差异"}
+            onClick={() => setExpanded(!expanded)}
+          >
+            <ChevronRight aria-hidden="true" />
+          </button>
+          <h3>{title}</h3>
+          <span className="added">+{added}</span>
+          <span className="deleted">−{deleted}</span>
+        </header>
       )}
+      {visible &&
+        expanded &&
+        (file.hunks.length ? (
+          <ContinuousFileDiff file={file} />
+        ) : (
+          <pre>{patch}</pre>
+        ))}
     </article>
   );
 }

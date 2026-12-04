@@ -339,6 +339,18 @@ test("workspace diff shares the PR row and links the repository", async ({
     await expect(cards.locator(".diff-window")).toHaveCount(2);
     await expect(cards.nth(2)).toContainText("new mode 100755");
     await expect(cards.nth(1).locator(".diff-code-insert")).toHaveText("new");
+    // A collapsed file keeps its own counts and leaves the adjacent diff readable.
+    const first = cards.first();
+    const toggle = first.getByRole("button");
+    await toggle.focus();
+    await toggle.press("Space");
+    await expect(toggle).toHaveAttribute("aria-expanded", "false");
+    await expect(first.locator(".diff-window")).toHaveCount(0);
+    await expect(first.locator(".added")).toHaveText("+1");
+    await expect(first.locator(".deleted")).toHaveText("−1");
+    await expect(cards.nth(1).locator(".diff-window")).toBeVisible();
+    await toggle.press("Enter");
+    await expect(first.locator(".diff-window")).toBeVisible();
     patch = refreshedPatch;
     await badge.click();
     await expect(cards.nth(1).locator(".diff-code-insert")).toHaveCount(0);
