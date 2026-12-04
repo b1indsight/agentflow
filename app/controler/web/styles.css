@@ -1296,6 +1296,29 @@ svg {
   font-size: var(--text-small);
   white-space: nowrap;
 }
+.diffstat-blocks {
+  display: inline-flex;
+  flex: none;
+  gap: 1px;
+}
+.diffstat-blocks > span {
+  width: 8px;
+  height: 8px;
+  background: var(--surface-soft);
+  border: 1px solid var(--line);
+}
+.diffstat-blocks > .diffstat-add {
+  background: var(--diff-added);
+  border-color: var(--diff-added);
+}
+.diffstat-blocks > .diffstat-delete {
+  background: repeating-linear-gradient(
+    135deg,
+    var(--diff-deleted) 0 2px,
+    var(--paper) 2px 3px
+  );
+  border-color: var(--diff-deleted);
+}
 .workspace-diff-header h3 {
   flex: 1;
   min-width: 0;

@@ -291,7 +291,13 @@ test("workspace diff shares the PR row and links the repository", async ({
     "diff --git a/file with spaces b/file with spaces\nold mode 100644\nnew mode 100755\n";
   const replacement = "@@ -1 +1 @@\n-old\n+new\n";
   const initialPatch =
-    firstHeader + replacement + secondHeader + replacement + modeChange;
+    firstHeader +
+    "@@ -1,12 +1,12 @@\n" +
+    "-old\n".repeat(12) +
+    "+new\n".repeat(12) +
+    secondHeader +
+    replacement +
+    modeChange;
   const longHunk =
     "@@ -0,0 +1,2100 @@\n" +
     Array.from({ length: 2100 }, (_, i) => `+line ${i + 1}\n`).join("");
@@ -330,14 +336,8 @@ test("workspace diff shares the PR row and links the repository", async ({
     patch = initialPatch;
     await badge.click();
     const cards = page.locator(".workspace-diff-card");
-    await expect(cards.getByRole("heading")).toHaveText([
-      "first.ts",
-      "second.py",
-      "file with spaces",
-    ]);
     await expect(badge).toHaveText("+0−0~2");
     await expect(cards.locator(".diff-window")).toHaveCount(2);
-    await expect(cards.nth(2)).toContainText("new mode 100755");
     await expect(cards.nth(1).locator(".diff-code-insert")).toHaveText("new");
     // A collapsed file keeps its own counts and leaves the adjacent diff readable.
     const first = cards.first();
@@ -346,11 +346,28 @@ test("workspace diff shares the PR row and links the repository", async ({
     await toggle.press("Space");
     await expect(toggle).toHaveAttribute("aria-expanded", "false");
     await expect(first.locator(".diff-window")).toHaveCount(0);
-    await expect(first.locator(".added")).toHaveText("+1");
-    await expect(first.locator(".deleted")).toHaveText("−1");
+    await expect(first.locator(".added")).toHaveText("+12");
+    await expect(first.locator(".deleted")).toHaveText("−12");
+    await expect(cards.getByRole("heading")).toHaveText([
+      "first.ts",
+      "second.py",
+      "file with spaces",
+    ]);
+    await expect(cards.nth(2)).toContainText("new mode 100755");
+    const blocks = first.locator(".diffstat-blocks");
+    await expect(blocks).toBeVisible();
+    await expect(blocks.locator("span")).toHaveCount(5);
+    await expect(blocks.locator(".diffstat-add")).toHaveCount(2);
+    await expect(blocks.locator(".diffstat-delete")).toHaveCount(2);
+    await first.locator("header").screenshot({
+      path: `../../../.amp/in/artifacts/workspace-diff-collapsed-header-${width}.png`,
+    });
     await expect(cards.nth(1).locator(".diff-window")).toBeVisible();
     await toggle.press("Enter");
     await expect(first.locator(".diff-window")).toBeVisible();
+    await first.locator("header").screenshot({
+      path: `../../../.amp/in/artifacts/workspace-diff-expanded-file-${width}.png`,
+    });
     patch = refreshedPatch;
     await badge.click();
     await expect(cards.nth(1).locator(".diff-code-insert")).toHaveCount(0);
