@@ -36,8 +36,8 @@ from app.worker.state.database import (
     POOL_ROOT,
     SLOTS,
     WORKER_ID,
+    KeyValue,
     SkillLinks,
-    save_values,
     transaction,
 )
 from app.worker.state.files import sync_directory
@@ -127,7 +127,7 @@ class RepositoryWorkspaces:
 
     def _write_slots(self, *slots: WorkspaceSlot) -> None:
         with transaction(self.root, write=True) as db:
-            save_values(db, {SLOTS + slot.slot_id: slot.model_dump_json() for slot in slots})
+            KeyValue.set_many(db, {SLOTS + slot.slot_id: slot.model_dump_json() for slot in slots})
 
     @staticmethod
     def _directory_identity(path: Path) -> tuple[int, int]:
@@ -143,8 +143,11 @@ class RepositoryWorkspaces:
                 raise VcsVerificationError("workspace", "unregistered inference workspace")
             manifest.inference = InferenceWorkspace(slot_id=uuid4().hex)
             with transaction(self.root, write=True) as db:
-                save_values(db, {WORKER_ID: self.worker_id, POOL_ROOT: json.dumps(manifest.root_identity),
-                                 INFERENCE: manifest.inference.model_dump_json()})
+                KeyValue.set_many(db, {
+                    WORKER_ID: self.worker_id,
+                    POOL_ROOT: json.dumps(manifest.root_identity),
+                    INFERENCE: manifest.inference.model_dump_json(),
+                })
         inference = manifest.inference
         path = self._managed(Path("inference", inference.slot_id))
         if inference.directory_identity is None:
@@ -155,7 +158,7 @@ class RepositoryWorkspaces:
             sync_directory(path.parent)
             inference.directory_identity = self._directory_identity(path)
             with transaction(self.root, write=True) as db:
-                save_values(db, {INFERENCE: inference.model_dump_json()})
+                KeyValue.set_many(db, {INFERENCE: inference.model_dump_json()})
         self._verify_inference(manifest)
         return WorkspaceInventory(workspace=inference.slot_id, repository=None,
                                   generation=1, flow_id=None)

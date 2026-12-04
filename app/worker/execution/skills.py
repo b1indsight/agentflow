@@ -28,7 +28,6 @@ from app.worker.state.database import (
     KeyValue,
     SkillLinks,
     latest_key,
-    save_values,
     transaction,
     version_key,
 )
@@ -148,8 +147,10 @@ class SkillSnapshots:
             if self.pending is asyncio.current_task():  # Late completions may prune, but never retarget installs.
                 slot = self._slot_id(inference)
                 with transaction(self.root, write=True) as db:
-                    save_values(db, {version_key(slot, source.repository.casefold()): path.name,
-                                     latest_key(slot): path.name})
+                    KeyValue.set_many(db, {
+                        version_key(slot, source.repository.casefold()): path.name,
+                        latest_key(slot): path.name,
+                    })
         try:
             await self._prune(inference)
         except (OSError, RuntimeError) as error:

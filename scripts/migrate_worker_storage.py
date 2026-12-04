@@ -20,10 +20,10 @@ from app.worker.state.database import (
     SLOTS,
     WORKER_ID,
     ExecutionStateError,
+    KeyValue,
     latest_key,
     link_prefix,
     save_execution,
-    save_values,
     transaction,
     version_key,
 )
@@ -111,7 +111,7 @@ def _import_kv(db: sqlite3.Connection, root: Path) -> None:
         if links is not None:
             for name, target in SKILL_LINKS.validate_json(links).items():
                 values[link_prefix(slot_id) + name] = target
-    save_values(db, values)
+    KeyValue.set_many(db, values)
 
 
 def _import_file_links(db: sqlite3.Connection, root: Path) -> None:

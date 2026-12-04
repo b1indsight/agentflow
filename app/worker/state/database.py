@@ -76,13 +76,6 @@ WORKER_ID = "worker/id"
 POOL_ROOT = "workspace/root"
 INFERENCE = "workspace/inference"
 SLOTS = "workspace/slot/"
-# Preserve allocation order on updates. Replacing the row changes its rowid.
-_PUT = ("INSERT INTO kv(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE "
-        "SET value=excluded.value WHERE kv.value<>excluded.value")
-
-
-def save_values(db: sqlite3.Connection, values: dict[str, str]) -> None:
-    db.executemany(_PUT, values.items())
 
 
 def version_key(slot: str, repository: str) -> str:
@@ -133,7 +126,16 @@ class KeyValue:
 
     def set(self, value: str) -> None:
         with transaction(self.root, write=True) as db:
-            db.execute(_PUT, (self.key, value))
+            self.set_many(db, {self.key: value})
+
+    @staticmethod
+    def set_many(db: sqlite3.Connection, values: dict[str, str]) -> None:
+        """Write keys in the caller's transaction, preserving existing row order."""
+        db.executemany(
+            "INSERT INTO kv(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE "
+            "SET value=excluded.value WHERE kv.value<>excluded.value",
+            values.items(),
+        )
 
 
 class SkillLinks:
@@ -153,7 +155,7 @@ class SkillLinks:
 
     def update(self, entries: dict[str, str]) -> None:
         with transaction(self.root, write=True) as db:
-            save_values(db, {self.prefix + name: target for name, target in entries.items()})
+            KeyValue.set_many(db, {self.prefix + name: target for name, target in entries.items()})
 
     def delete(self) -> None:
         with transaction(self.root, write=True) as db:
