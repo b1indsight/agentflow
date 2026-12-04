@@ -1602,6 +1602,14 @@ for (const width of [1440, 390]) {
     });
     await page.getByRole("button", { name: "搜索任务" }).click();
     const search = page.getByRole("combobox", { name: "搜索任务与筛选条件" });
+    await expect(search).toBeFocused();
+    const bounds = (await search.boundingBox())!;
+    const viewport = page.viewportSize()!;
+    expect(bounds.x + bounds.width / 2).toBeCloseTo(viewport.width / 2);
+    expect(bounds.y + bounds.height / 2).toBeCloseTo(viewport.height / 2);
+    await page.screenshot({
+      path: `${artifactRoot}/centered-search-${width}.png`,
+    });
     await search.fill("status:arch");
     await expect(page.getByRole("option", { name: /已归档/ })).toContainText(
       "status:archived",
