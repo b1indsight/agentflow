@@ -2632,7 +2632,7 @@ pre code {
   .workspace-bar {
     height: auto;
     display: grid;
-    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-columns: auto minmax(0, 1fr);
     gap: 12px;
     padding: 14px 16px;
   }
@@ -2647,7 +2647,11 @@ pre code {
     display: block;
   }
   .bar-status {
-    justify-content: end;
+    display: grid;
+    grid-auto-flow: column;
+    grid-auto-columns: minmax(0, 1fr);
+    margin: 0;
+    gap: 0;
   }
   .bar-status .btn {
     padding: 6px 8px;
@@ -2732,6 +2736,9 @@ pre code {
     display: inline-flex;
     font-size: var(--text-control);
     margin: 0;
+  }
+  .rail-head {
+    padding-inline: 0;
   }
   .rail-toggle {
     display: none;

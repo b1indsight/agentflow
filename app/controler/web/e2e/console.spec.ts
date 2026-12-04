@@ -15,6 +15,19 @@ import type {
   SourceStatus,
 } from "../types";
 
+async function expectEvenIconSpacing(group: Locator, count: number) {
+  const bounds = (await group.boundingBox())!;
+  const icons = group.locator("button:visible svg, a:visible svg");
+  await expect(icons).toHaveCount(count);
+  const slot = bounds.width / count;
+  for (let i = 0; i < count; i++) {
+    const icon = (await icons.nth(i).boundingBox())!;
+    expect(
+      Math.abs(icon.x + icon.width / 2 - (bounds.x + (i + 0.5) * slot)),
+    ).toBeLessThan(1);
+  }
+}
+
 async function openWorkspaceActions(page: Page) {
   const menu = page.getByRole("button", { name: "切换任务" });
   if ((await menu.isVisible()) && !(await page.locator(".rail").isVisible()))
@@ -1596,6 +1609,14 @@ for (const width of [1440, 390]) {
     }
     if (width === 390)
       await page.locator(".mobile-stages .phase-running").click();
+    if (width === 390) {
+      const group = page.locator(".bar-status");
+      const path = (await page.locator(".bar-path").boundingBox())!;
+      expect((await group.boundingBox())!.x - path.x - path.width).toBeCloseTo(
+        12,
+      );
+      await expectEvenIconSpacing(group, 3);
+    }
     await expect(page.locator(".column.phase-finalizing")).toHaveCount(0);
     await page.screenshot({
       path: `../../../.amp/in/artifacts/flow-default-${width}.png`,
@@ -6410,6 +6431,7 @@ test("detail Inbox combines manual work with pagination, navigation, filtering a
   await page.setViewportSize({ width: 390, height: 844 });
   await page.getByRole("button", { name: "切换任务" }).click();
   await expect(page.getByRole("dialog", { name: "Flow 导航" })).toBeVisible();
+  await expectEvenIconSpacing(railHead, 5);
   await page.screenshot({
     path: "../../../.amp/in/artifacts/inbox-revision-mobile.png",
   });
