@@ -115,6 +115,12 @@ function ViewportFileCard({ file, patch }: { file: FileData; patch: string }) {
     }
     return { added, deleted };
   }, [file]);
+  const total = added + deleted;
+  // Keep both kinds visible in a mixed diff and leave fractional blocks neutral.
+  const blocksFor = (count: number) =>
+    count ? Math.max(1, Math.floor((count * Math.min(total, 5)) / total)) : 0;
+  const addedBlocks = blocksFor(added);
+  const deletedBlocks = blocksFor(deleted);
   const estimatedHeight = useMemo(() => {
     const rows = file.hunks.length
       ? file.hunks.reduce((sum, hunk) => sum + 1 + hunk.changes.length, 0)
@@ -166,9 +172,19 @@ function ViewportFileCard({ file, patch }: { file: FileData; patch: string }) {
           <h3>{title}</h3>
           <span className="added">+{added}</span>
           <span className="deleted">−{deleted}</span>
-          <span className="diffstat-bar" aria-hidden="true">
-            <span className="diffstat-add" style={{ flexGrow: added }} />
-            <span className="diffstat-delete" style={{ flexGrow: deleted }} />
+          <span className="diffstat-blocks" aria-hidden="true">
+            {Array.from({ length: 5 }, (_, i) => (
+              <span
+                key={i}
+                className={
+                  i < addedBlocks
+                    ? "diffstat-add"
+                    : i < addedBlocks + deletedBlocks
+                      ? "diffstat-delete"
+                      : undefined
+                }
+              />
+            ))}
           </span>
         </header>
       )}

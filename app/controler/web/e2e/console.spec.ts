@@ -354,17 +354,11 @@ test("workspace diff shares the PR row and links the repository", async ({
       "file with spaces",
     ]);
     await expect(cards.nth(2)).toContainText("new mode 100755");
-    const bar = first.locator(".diffstat-bar");
-    await expect(bar).toBeVisible();
-    const barWidth = (await bar.boundingBox())!.width;
-    await expect(bar.locator(".diffstat-add")).toHaveCSS(
-      "width",
-      `${barWidth / 2}px`,
-    );
-    await expect(bar.locator(".diffstat-delete")).toHaveCSS(
-      "width",
-      `${barWidth / 2}px`,
-    );
+    const blocks = first.locator(".diffstat-blocks");
+    await expect(blocks).toBeVisible();
+    await expect(blocks.locator("span")).toHaveCount(5);
+    await expect(blocks.locator(".diffstat-add")).toHaveCount(2);
+    await expect(blocks.locator(".diffstat-delete")).toHaveCount(2);
     await first.locator("header").screenshot({
       path: `../../../.amp/in/artifacts/workspace-diff-collapsed-header-${width}.png`,
     });

@@ -1296,22 +1296,29 @@ svg {
 .workspace-diff-header > span {
   white-space: nowrap;
 }
-.diffstat-bar {
-  display: flex;
+.diffstat-blocks {
+  display: inline-flex;
   flex: none;
-  width: 4em;
-  height: 0.5em;
-  background: var(--line);
+  gap: 2px;
 }
-.diffstat-add {
+.diffstat-blocks > span {
+  width: 0.75em;
+  height: 0.6em;
+  border-radius: 2px;
+  background: var(--surface-soft);
+  border: 1px solid var(--line);
+}
+.diffstat-blocks > .diffstat-add {
   background: var(--diff-added);
+  border-color: var(--diff-added);
 }
-.diffstat-delete {
+.diffstat-blocks > .diffstat-delete {
   background: repeating-linear-gradient(
     135deg,
     var(--diff-deleted) 0 2px,
     var(--paper) 2px 3px
   );
+  border-color: var(--diff-deleted);
 }
 .workspace-diff-header h3 {
   flex: 1;
