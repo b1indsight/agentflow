@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
+from uuid import uuid4
 
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -28,7 +29,7 @@ class WorkerSettings(BaseSettings):
     worker_token: SecretStr | None = None
     serve_ws_url: str | None  # Explicit None selects a caller-supplied transport.
     worker_status_path: Path | None = None
-    worker_root: Path = Path("~/.agentflow/workers/worker-1")
+    worker_root: Path = Field(default_factory=lambda: Path("~/.agentflow/workers") / str(uuid4()))
     worker_repo_workspace_limit: int = Field(default=2, ge=1)
     allowed_coding_agents: tuple[CodingBackend, ...] = Field(default=("codex",), min_length=1)
     codex_run_timeout_seconds: float = Field(default=1200.0, gt=0, allow_inf_nan=False)
