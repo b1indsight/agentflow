@@ -1,6 +1,6 @@
-import { type ReactNode, useMemo, useState } from "react";
+import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { highlightCode } from "@lezer/highlight";
-import { ArrowLeft, ArrowRight, ChevronRight } from "lucide-react";
+import { ArrowLeft, ArrowRight } from "lucide-react";
 import {
   Decoration,
   Diff,
@@ -85,7 +85,6 @@ function WorkspaceDiffCards({
   files: FileData[];
   text: string;
 }) {
-  const [open, setOpen] = useState<number | null>(0);
   const patches = useMemo(() => text.split(/^(?=diff --git )/m), [text]);
   return files.map((file, index) => {
     const patch = patches[index];
@@ -97,29 +96,70 @@ function WorkspaceDiffCards({
       ? `${rename[1]} → ${rename[2]}`
       : (samePath?.[1] ??
         (file.newPath === "/dev/null" ? file.oldPath : file.newPath));
-    const expanded = index === open;
     return (
-      <article className="workspace-diff-card" key={index}>
-        <h3>
-          <button
-            type="button"
-            className="diff-file-path"
-            aria-expanded={expanded}
-            onClick={() => setOpen(expanded ? null : index)}
-          >
-            <ChevronRight aria-hidden="true" />
-            {title}
-          </button>
-        </h3>
-        {expanded &&
-          (file.hunks.length ? (
+      <ViewportFileCard key={index} file={file} patch={patch} title={title} />
+    );
+  });
+}
+
+/** Keep each file's place in the pane while its diff and syntax tokens are unmounted. */
+function ViewportFileCard({
+  file,
+  patch,
+  title,
+}: {
+  file: FileData;
+  patch: string;
+  title: string;
+}) {
+  const card = useRef<HTMLElement>(null);
+  const measuredHeight = useRef<number>(undefined);
+  const [visible, setVisible] = useState(false);
+  const estimatedHeight = useMemo(() => {
+    const rows = file.hunks.length
+      ? file.hunks.reduce((sum, hunk) => sum + 1 + hunk.changes.length, 0)
+      : patch.trimEnd().split("\n").length;
+    return 28 + rows * 20;
+  }, [file, patch]);
+
+  useEffect(() => {
+    const node = card.current;
+    if (!node) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const entry = entries[entries.length - 1];
+        if (!entry.isIntersecting && entry.boundingClientRect.height > 0)
+          measuredHeight.current = entry.boundingClientRect.height;
+        setVisible(entry.isIntersecting);
+      },
+      { root: node.closest("[data-scroll-root]"), rootMargin: "160px 0px" },
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, []);
+
+  return (
+    <article
+      ref={card}
+      className="workspace-diff-card"
+      style={
+        visible
+          ? undefined
+          : { height: measuredHeight.current ?? estimatedHeight }
+      }
+    >
+      {visible && (
+        <>
+          <h3 className="diff-file-path">{title}</h3>
+          {file.hunks.length ? (
             <ContinuousFileDiff file={file} />
           ) : (
             <pre>{patch}</pre>
-          ))}
-      </article>
-    );
-  });
+          )}
+        </>
+      )}
+    </article>
+  );
 }
 
 /** Parse each side of a hunk separately: missing lines between hunks are not source context. */

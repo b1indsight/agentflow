@@ -335,24 +335,13 @@ test("workspace diff shares the PR row and links the repository", async ({
       "file with spaces",
     ]);
     await expect(badge).toHaveText("+0−0~2");
-    await expect(cards.locator(".diff-window")).toHaveCount(1);
-    await expect(cards.first().getByRole("button")).toHaveAttribute(
-      "aria-expanded",
-      "true",
-    );
-    await cards.nth(2).getByRole("button").click();
-    await expect(cards.locator(".diff-window")).toHaveCount(0);
+    await expect(cards.locator(".diff-window")).toHaveCount(2);
     await expect(cards.nth(2)).toContainText("new mode 100755");
-    await cards.nth(1).getByRole("button").click();
-    await expect(cards.nth(2).locator("pre")).toHaveCount(0);
     await expect(cards.nth(1).locator(".diff-code-insert")).toHaveText("new");
     changedLine = "edited again";
     await badge.click();
     await expect(cards.nth(1).locator(".diff-code-insert")).toHaveCount(0);
     await expect(page.getByRole("tab", { name: "分支差异" })).toHaveCount(1);
-    await page.screenshot({
-      path: `../../../.amp/in/artifacts/workspace-diff-cards-${width}.png`,
-    });
     const longDiff = cards.first();
     await expect(longDiff.getByRole("button", { name: /段差异/ })).toHaveCount(
       0,
@@ -361,12 +350,18 @@ test("workspace diff shares the PR row and links the repository", async ({
     await expect(
       longDiff.getByText("line 1", { exact: true }),
     ).toBeInViewport();
+    await page.screenshot({
+      path: `../../../.amp/in/artifacts/workspace-diff-cards-${width}.png`,
+    });
     await pane.evaluate((node) => {
       node.scrollTop = node.scrollHeight;
     });
     await expect(
       longDiff.getByText("line 2100", { exact: true }),
     ).toBeInViewport();
+    await expect(cards.nth(1).locator(".diff-code-insert")).toHaveText(
+      changedLine,
+    );
     await expect(cards.nth(2).getByRole("heading")).toBeInViewport();
     await pane.evaluate((node) => {
       node.scrollTop = 0;
@@ -374,14 +369,7 @@ test("workspace diff shares the PR row and links the repository", async ({
     await expect(
       longDiff.getByText("line 1", { exact: true }),
     ).toBeInViewport();
-    const secondFile = cards.nth(1).getByRole("button");
-    await secondFile.click();
-    await expect(longDiff.locator(".diff-line")).toHaveCount(0);
-    await expect(cards.nth(1).locator(".diff-code-insert")).toHaveText(
-      changedLine,
-    );
-    await secondFile.press("Enter");
-    await expect(cards.locator(".diff-window")).toHaveCount(0);
+    await expect(cards.nth(1).locator(".diff-window")).toHaveCount(0);
     await page.getByRole("button", { name: "关闭 分支差异" }).click();
   }
   // Each completed execution replaces the snapshot served with ordinary Flow detail.
@@ -402,6 +390,39 @@ test("workspace diff shares the PR row and links the repository", async ({
   snapshot = null;
   await refresh.click();
   await expect(indicator).toHaveCount(0);
+});
+
+test("workspace diff mounts nearby files as the pane scrolls in either direction", async ({
+  page,
+}) => {
+  const counts = { added: 100, deleted: 0, modified: 0 };
+  await mockFlows(page, () => [
+    { ...blockedFlow, ...flow, workspace_diff: counts },
+  ]);
+  const patch = Array.from(
+    { length: 100 },
+    (_, i) =>
+      `diff --git a/f${i}.ts b/f${i}.ts\n--- a/f${i}.ts\n+++ b/f${i}.ts\n@@ -0,0 +1 @@\n+const n = ${i};\n`,
+  ).join("");
+  await page.route("**/api/flows/42/workspace-diff", (route) =>
+    route.fulfill({ json: { counts, patch } }),
+  );
+  await page.goto("/#flow/42/conversation");
+  await page.getByRole("button", { name: /工作区差异/ }).click();
+  const cards = page.locator(".workspace-diff-card");
+  const bodies = cards.locator(".diff-window");
+  // Scrolling through many short files must release distant diffs while adjacent files coexist.
+  for (const index of [0, 49, 98, 0]) {
+    await cards.nth(index).scrollIntoViewIfNeeded();
+    await expect(cards.nth(index).locator(".diff-code-insert")).toHaveText(
+      `const n = ${index};`,
+    );
+    await expect(cards.nth(index + 1).locator(".diff-window")).toHaveCount(1);
+    await expect(
+      cards.nth(index === 0 ? 99 : 0).locator(".diff-window"),
+    ).toHaveCount(0);
+    await expect.poll(() => bodies.count()).toBeLessThan(30);
+  }
 });
 
 test("switching flows keeps navigation stable while only the detail panel loads or fails", async ({

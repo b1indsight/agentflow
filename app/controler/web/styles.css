@@ -1256,7 +1256,6 @@ svg {
 }
 .workspace-diff-card {
   border-block: 1px solid var(--line);
-  content-visibility: auto;
 }
 .workspace-diff-card + .workspace-diff-card {
   margin-block-start: var(--file-preview-line-height);
@@ -1277,16 +1276,6 @@ svg {
 .workspace-diff-card h3 {
   margin: 0;
   font-size: var(--text-control);
-}
-.workspace-diff-card button.diff-file-path {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  width: 100%;
-  text-align: start;
-}
-.workspace-diff-card button[aria-expanded="true"] svg {
-  transform: rotate(90deg);
 }
 .workspace-diff-card pre {
   padding: 8px;
