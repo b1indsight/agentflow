@@ -491,7 +491,7 @@ async def test_repository_identity_cannot_escape_managed_paths(tmp_path, reposit
     pool = RepositoryWorkspaces(tmp_path, "worker-a", limit=2)
     with pytest.raises(VcsVerificationError):
         await pool.provision(repository)
-    assert not (tmp_path / "workspace-pool.json").exists()
+    assert not (tmp_path / "repos").exists()
 
 
 async def test_unsupported_slot_fields_are_rejected_without_adopting_contents(tmp_path):

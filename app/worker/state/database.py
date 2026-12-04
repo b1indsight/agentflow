@@ -67,7 +67,7 @@ def _initialize(db: sqlite3.Connection) -> None:
         raise RuntimeError("unsupported worker database version")
     db.execute("CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
     db.execute(f"CREATE TABLE executions ({_COLUMNS})")
-    db.execute("CREATE TABLE file_links (handle TEXT PRIMARY KEY, backend TEXT, source TEXT NOT NULL)")
+    db.execute("CREATE TABLE file_links (handle TEXT PRIMARY KEY, backend TEXT NOT NULL, source TEXT NOT NULL)")
     db.execute("CREATE INDEX file_links_source ON file_links(source)")
     db.execute("PRAGMA user_version=2")
 
@@ -135,9 +135,6 @@ class KeyValue:
         with transaction(self.root, write=True) as db:
             db.execute(_PUT, (self.key, value))
 
-    def delete(self) -> None:
-        with transaction(self.root, write=True) as db:
-            db.execute("DELETE FROM kv WHERE key=?", (self.key,))
 
 class SkillLinks:
     """Installed link targets for one workspace. Persist only newly installed names."""

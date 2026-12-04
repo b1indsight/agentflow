@@ -71,10 +71,7 @@ serve 与 worker 协调升级并考虑现有 recovery grace。回退 v16 也须�
 
 ## v15 及更早版本的持久格式边界
 
-新版本严格读取 v4 journal 中已知
-v14/v15 回执及已知历史 worker/control inbox，保留原摘要、停止证据和 tool ledger。
-升级前由[离线迁移脚本](../architecture/worker-storage.md#迁移与验证)将转换后的 journal v5 保存到 SQLite，新结果写 inbox v1。
-终态和停止凭据可重放；未知、混合或损坏记录拒绝并保留，不据此假定真实部署已有哪些格式。
+SQLite 离线导入接受按 Flow 分文件保存的 journal v5。更早的 worker 执行证据需要单独处理。控制端继续校验其支持的历史 inbox 记录。[导入范围](../architecture/worker-storage.md#迁移与验证)
 
 **不能直接降级到旧持久格式：** 写入 v5/v1 后，早于 v16 的二进制与旧来源 SQL 不理解新格式。默认向前修复；
 反向转换和 effects 对账需要单独设计。不能用旧备份覆盖升级后的外部事实，也不能删除

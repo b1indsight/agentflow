@@ -19,7 +19,11 @@ from app.domain.models import CodingBackend, WorkspaceBinding
 _INTEGER = TypeAdapter(StrictInt)
 
 
-class _RecordFields(ProtocolModel):
+class ExecutionRecord(ProtocolModel):
+    """Validated execution evidence for one Flow."""
+
+    version: Annotated[Literal[5], BeforeValidator(_INTEGER.validate_python)] = 5
+    coding_agent: CodingBackend | None = Field(default=None, exclude_if=lambda value: value is None)
     job_id: int
     flow_id: int
     assignment_token: str
@@ -50,14 +54,8 @@ class _RecordFields(ProtocolModel):
         if self.workspace is not None:
             if self.workspace.flow_id != self.flow_id:
                 raise ValueError("workspace belongs to another Flow")
-            if self.selected_repository is None:
-                self.selected_repository = self.workspace.repository
             if self.selected_repository != self.workspace.repository:
                 raise ValueError("workspace belongs to another selected repository")
-            if self.selected_workspace is None:
-                # Old v4/v5 records carry the same target in their established binding.
-                self.selected_workspace = self.workspace.slot_id
-                self.selected_generation = self.workspace.generation
             if (self.selected_workspace, self.selected_generation) != (
                 self.workspace.slot_id, self.workspace.generation
             ):
@@ -81,10 +79,3 @@ class _RecordFields(ProtocolModel):
         ) != (self.job_id, self.flow_id, self.assignment_token, self.execution_nonce):
             raise ValueError("journal stop receipt does not match its execution")
         return self
-
-
-class ExecutionRecord(_RecordFields):
-    """Current durable business data; no message, epoch or message identity is persisted."""
-
-    version: Annotated[Literal[5], BeforeValidator(_INTEGER.validate_python)] = 5
-    coding_agent: CodingBackend | None = Field(default=None, exclude_if=lambda value: value is None)

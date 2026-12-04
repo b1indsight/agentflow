@@ -7,13 +7,11 @@ import re
 import sqlite3
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Annotated, Literal, Self
+from typing import Annotated
 
-from pydantic import BeforeValidator, Field, JsonValue, StrictInt, TypeAdapter, model_validator
+from pydantic import BaseModel, Field, JsonValue, TypeAdapter
 
 from app.contracts.files import FileId
-from app.contracts.protocol import ExecutionStopped, ProtocolModel
-from app.contracts.receipts import LegacyTerminal, _LegacyHeader
 from app.worker.execution.vcs import VcsVerificationError
 from app.worker.runtime import WorkerRootLock
 from app.worker.state.database import (
@@ -30,90 +28,16 @@ from app.worker.state.database import (
     version_key,
 )
 from app.worker.state.inventory import SKILL_COMMIT, SKILL_LINKS, WorkspaceManifest
-from app.worker.state.record import ExecutionRecord, _RecordFields
+from app.worker.state.record import ExecutionRecord
 
-_LINKS = TypeAdapter(dict[FileId, dict[str, JsonValue]])
+
+class FileRegistration(BaseModel, extra="forbid"):
+    backend: str
+    source: dict[str, JsonValue]
+
+
+_LINKS = TypeAdapter(dict[FileId, FileRegistration])
 _SKILL_VERSIONS = TypeAdapter(dict[str, Annotated[str, Field(pattern=rf"^{SKILL_COMMIT.pattern}$")]])
-_JSON = TypeAdapter(dict[str, JsonValue])
-_INTEGER = TypeAdapter(StrictInt)
-
-
-class JournalSelection(ProtocolModel):
-    """Legacy selection evidence, validated only during locked layout migration."""
-
-    flow_id: StrictInt = Field(gt=0)
-
-
-class LegacyStopped(ExecutionStopped, _LegacyHeader):
-    type: Literal["execution_stopped"]
-
-    def receipt(self) -> ExecutionStopped:
-        return ExecutionStopped(
-            request_id=self.request_id,
-            flow_id=self.flow_id,
-            job_id=self.job_id,
-            assignment_token=self.assignment_token,
-            execution_nonce=self.execution_nonce,
-        )
-
-
-class _LegacyRecord(_RecordFields):
-    version: Annotated[Literal[4], BeforeValidator(_INTEGER.validate_python)]
-    terminal: LegacyTerminal | None = None
-    stopped: LegacyStopped | None = None
-
-    @model_validator(mode="after")
-    def _receipt_versions(self) -> Self:
-        if (
-            self.terminal is not None
-            and self.stopped is not None
-            and self.terminal.protocol_version != self.stopped.protocol_version
-        ):
-            raise ValueError("mixed journal receipt versions")
-        return self
-
-    def current(self) -> ExecutionRecord:
-        # Explicit projection preserves every execution field and strips only the validated
-        # historical receipt header. No unknown data is discarded to make validation pass.
-        return ExecutionRecord(
-            job_id=self.job_id,
-            flow_id=self.flow_id,
-            assignment_token=self.assignment_token,
-            state=self.state,
-            result_digest=self.result_digest,
-            terminal=self.terminal.terminal() if self.terminal is not None else None,
-            revision_phase=self.revision_phase,
-            fallback_consumed=self.fallback_consumed,
-            invocations=self.invocations,
-            archive_task=self.archive_task,
-            root_identity=self.root_identity,
-            acknowledged=self.acknowledged,
-            retire_after_ack=self.retire_after_ack,
-            cleanup_verified=self.cleanup_verified,
-            workspace=self.workspace,
-            selected_repository=self.selected_repository,
-            selected_workspace=self.selected_workspace,
-            selected_generation=self.selected_generation,
-            execution_nonce=self.execution_nonce,
-            stopped=self.stopped.receipt() if self.stopped is not None else None,
-        )
-
-
-def decode_journal(raw: str, *, root_identity: tuple[str, int, int]) -> ExecutionRecord:
-    """Validate an existing v4/v5 record without changing its bytes or retirement state."""
-    data = _JSON.validate_json(raw)
-    version = data.get("version")
-    if type(version) is not int:
-        raise ValueError("journal version must be an explicit integer")
-    if version == 5:
-        record = ExecutionRecord.model_validate(data)
-    elif version == 4:
-        record = _LegacyRecord.model_validate(data).current()
-    else:
-        raise ValueError("unsupported worker journal version")
-    if record.root_identity != root_identity:
-        raise ValueError("worker journal belongs to another worker root")
-    return record
 
 
 def _import_journals(db: sqlite3.Connection, root: Path) -> None:
@@ -123,26 +47,19 @@ def _import_journals(db: sqlite3.Connection, root: Path) -> None:
         raise ExecutionStateError("invalid worker journal directory")
     stat = root.stat()
     identity = str(root.resolve()), stat.st_dev, stat.st_ino
-    selected = None
     paths = sorted(directory.iterdir()) if directory.exists() else []
     if legacy.exists() or legacy.is_symlink():
-        paths.append(legacy)
+        raise ExecutionStateError(f"unsupported single-file worker journal at {legacy}")
     for path in paths:
         try:
             if path.is_symlink() or not path.is_file():
                 raise ValueError("invalid journal file")
-            if path.name == "current.json":
-                selected = JournalSelection.model_validate_json(path.read_bytes()).flow_id
+            if re.fullmatch(r"\.flow-[1-9][0-9]*\.json\.[a-z0-9_]{8}", path.name):
                 continue
-            if re.fullmatch(r"\.(?:flow-[1-9][0-9]*|current)\.json\.[a-z0-9_]{8}", path.name):
-                continue
-            record = decode_journal(path.read_text(), root_identity=identity)
-            if path == legacy:
-                if (selected is not None and selected != record.flow_id) or db.execute(
-                    "SELECT 1 FROM executions WHERE flow_id=?", (record.flow_id,)
-                ).fetchone():
-                    raise ExecutionStateError("legacy worker journal conflicts with journals directory")
-            elif path.name != f"flow-{record.flow_id}.json":
+            record = ExecutionRecord.model_validate_json(path.read_bytes())
+            if "version" not in record.model_fields_set or record.root_identity != identity:
+                raise ValueError("missing journal version or incorrect root identity")
+            if path.name != f"flow-{record.flow_id}.json":
                 raise ValueError("invalid journal filename")
             save_execution(db, record)
         except (OSError, ValueError) as error:
@@ -203,11 +120,8 @@ def _import_file_links(db: sqlite3.Connection, root: Path) -> None:
         raise ValueError("invalid file links")
     if links.exists():
         for handle, item in _LINKS.validate_json(links.read_bytes()).items():
-            source = item.get("source", item)
-            backend = item.get("backend") if "source" in item else None
-            if not isinstance(source, dict) or ("source" in item and not isinstance(backend, str)):
-                raise ValueError("invalid file registration")
-            db.execute("INSERT INTO file_links VALUES (?, ?, ?)", (handle, backend, json.dumps(source, sort_keys=True)))
+            db.execute("INSERT INTO file_links VALUES (?, ?, ?)",
+                       (handle, item.backend, json.dumps(item.source, sort_keys=True)))
 
 
 def migrate(root: Path) -> None:

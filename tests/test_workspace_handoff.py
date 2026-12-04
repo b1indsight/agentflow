@@ -1,7 +1,6 @@
 """Workspace handoff waits for writers, independently of result/stop acknowledgement."""
 
 import asyncio
-import json
 
 import pytest
 from pydantic import SecretStr
@@ -100,4 +99,3 @@ async def test_inventory_io_failure_does_not_persist_workspace_faults(tmp_path, 
             await pool.provision("owner/repo")
     assert manifest_json(pool) == before
     assert len(await pool.provision("owner/repo")) == 2
-    assert "state" not in json.loads(manifest_json(pool))["slots"][0]

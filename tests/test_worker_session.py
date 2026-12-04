@@ -1,13 +1,11 @@
 import asyncio
-import hashlib
-import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import Mock
 from uuid import UUID, uuid4
 
 import pytest
-from pydantic import JsonValue, SecretStr, ValidationError
+from pydantic import SecretStr
 
 from app.contracts.protocol import (
     AssignmentArguments,
@@ -22,16 +20,14 @@ from app.contracts.protocol import (
     ResultAcceptance,
     StopFence,
     Succeeded,
-    parse_worker_message,
-    terminal_digest,
 )
 from app.domain.delivery_models import DeliveryReceipt, PreparedDelivery
-from app.domain.models import JobState, VcsKind
+from app.domain.models import JobState, VcsKind, WorkspaceBinding
 from app.worker.execution.executor import WorkerExecutor
 from app.worker.execution.lifecycle import WorkerExecution, WorkerProtocolError
 from app.worker.execution.vcs import VcsOutcome
+from app.worker.state.database import transaction
 from app.worker.state.execution import ExecutionState, ExecutionStateError
-from scripts.migrate_worker_storage import migrate
 from tests.worker_storage import journal_json
 
 
@@ -87,6 +83,18 @@ def test_journal_persists_terminal_result_until_ack(tmp_path: Path) -> None:
     assert retained is not None and retained.acknowledged
 
 
+def test_scan_rejects_incomplete_allocation_evidence(tmp_path: Path) -> None:
+    journal = ExecutionState(tmp_path, 3)
+    journal.record_received(_assignment())
+    journal.record_started()
+    journal.bind_workspace(WorkspaceBinding(repository="owner/repo", slot_id="a" * 32, generation=1, flow_id=3))
+    # A surviving binding must not fill in lost assignment columns during recovery.
+    with transaction(tmp_path, write=True) as db:
+        db.execute("UPDATE executions SET selected_workspace=NULL, selected_generation=NULL WHERE flow_id=3")
+    with pytest.raises(ExecutionStateError, match="invalid worker journal in SQLite"):
+        ExecutionState.scan(tmp_path)
+
+
 def test_flow_records_preserve_previous_evidence_and_recover_current(tmp_path: Path) -> None:
     # Restart enumerates each Flow explicitly, regardless of job ordering.
     journal = ExecutionState(tmp_path, 3)
@@ -95,8 +103,6 @@ def test_flow_records_preserve_previous_evidence_and_recover_current(tmp_path: P
     journal.complete(RuntimeError("first result"))
     journal.acknowledge(5, JobState.FAILED)
     first, original = journal, journal_json(journal)
-    assert not (tmp_path / "journals").exists()
-    assert not (tmp_path / "assignment-journal.json").exists()
 
     journal = ExecutionState(tmp_path, 4)
     journal.record_received(_assignment(job_id=4, flow_id=4))
@@ -169,261 +175,6 @@ def test_interrupted_flow_write_does_not_change_other_flow(
     restarted.record_started()
     recovery = ExecutionState(tmp_path, 4).recovery(executor_active=False)
     assert recovery is not None and recovery.job_id == 6
-
-
-@pytest.mark.parametrize("damage", ["corrupt", "filename", "pointer"])
-def test_recovery_preserves_conflicting_journal_files(tmp_path: Path, damage: str) -> None:
-    directory = tmp_path / "journals"
-    directory.mkdir()
-    first = directory / "flow-3.json"
-    first.write_text(json.dumps(_previous_journal(tmp_path)))
-    if damage == "corrupt":
-        first.write_text("not-json")
-    elif damage == "filename":
-        first.rename(first.with_name("flow-03.json"))
-    elif damage == "pointer":
-        (tmp_path / "journals/current.json").write_text('{"flow_id": true}')
-    before = {p: p.read_bytes() for p in tmp_path.rglob("*.json")}
-    with pytest.raises(ExecutionStateError):
-        migrate(tmp_path)
-    assert {p: p.read_bytes() for p in tmp_path.rglob("*.json")} == before
-
-
-def test_corrupt_journal_is_preserved_for_diagnosis(tmp_path: Path) -> None:
-    path = tmp_path / "assignment-journal.json"
-    path.write_text("not-json")
-
-    with pytest.raises(ExecutionStateError, match="invalid worker journal"):
-        migrate(tmp_path)
-
-    assert path.read_text() == "not-json"
-
-
-def _previous_journal(
-    root: Path,
-    *,
-    success: bool = False,
-    stopped: bool = False,
-) -> dict[str, JsonValue]:
-    # Literal v14 payloads keep the upgrade fixture independent of current message serializers.
-    content: dict[str, JsonValue] = {"type": "failed", "error": "previous failure"}
-    if success:
-        content = {
-            "type": "succeeded",
-            "result": {
-                "kind": "initial",
-                "session_id": "session-1",
-                "last_message": "done",
-                "exit_code": 0,
-                "failure_stage": None,
-                "failure_detail": None,
-                "vcs_backend": None,
-                "branch": None,
-                "commit_sha": None,
-                "remote_sha": None,
-                "pushed": False,
-                "open_pr_call_id": None,
-                "delivery_receipt": None,
-            },
-        }
-    digest = hashlib.sha256(json.dumps(content, sort_keys=True, separators=(",", ":")).encode())
-    return {
-        "version": 4,
-        "job_id": 5,
-        "flow_id": 3,
-        "assignment_token": "assignment-1",
-        "state": "succeeded" if success else "failed",
-        "result_digest": digest.hexdigest(),
-        "terminal": {
-            **content,
-            "protocol_version": 14,
-            "job_id": 5,
-            "assignment_token": "assignment-1",
-            "connection_epoch": "old-epoch",
-        },
-        "root_identity": [str(root.resolve()), root.stat().st_dev, root.stat().st_ino],
-        "execution_nonce": "execution-1",
-        "acknowledged": False,
-        "workspace": {
-            "repository": "owner/repo",
-            "slot_id": "a" * 32,
-            "flow_id": 3,
-            "generation": 2,
-        },
-        "stopped": {
-            "protocol_version": 14,
-            "type": "execution_stopped",
-            "request_id": "stop-1",
-            "job_id": 5,
-            "flow_id": 3,
-            "assignment_token": "assignment-1",
-            "execution_nonce": "execution-1",
-            "connection_epoch": "old-epoch",
-        }
-        if stopped
-        else None,
-    }
-
-
-def test_legacy_layout_migration_preserves_previous_flow_bytes(tmp_path: Path) -> None:
-    data = _previous_journal(tmp_path)
-    data["acknowledged"] = True
-    original = json.dumps(data)
-    legacy = tmp_path / "assignment-journal.json"
-    legacy.write_text(original)
-    migrate(tmp_path)
-    journal = ExecutionState(tmp_path, 3)
-    assert journal.load() is not None
-    assert legacy.read_text() == original and not (tmp_path / "journals").exists()
-
-    journal = ExecutionState(tmp_path, 4)
-    journal.record_received(_assignment(job_id=6, flow_id=4))
-    assert legacy.read_text() == original
-    assert ExecutionState.scan(tmp_path) == [3, 4]
-    recovery = ExecutionState(tmp_path, 4).recovery(executor_active=False)
-    assert recovery is not None and recovery.job_id == 6
-
-
-@pytest.mark.parametrize("conflict", [False, True])
-def test_interrupted_legacy_import_can_resume_without_overwriting_evidence(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, conflict: bool,
-) -> None:
-    from scripts import migrate_worker_storage
-
-    original = json.dumps(_previous_journal(tmp_path))
-    legacy = tmp_path / "assignment-journal.json"
-    legacy.write_text(original)
-    save = migrate_worker_storage.save_execution
-
-    def interrupt(db, record):
-        save(db, record)
-        raise OSError("migration interrupted")
-
-    monkeypatch.setattr(migrate_worker_storage, "save_execution", interrupt)
-    with pytest.raises(ExecutionStateError, match="invalid worker journal"):
-        migrate(tmp_path)
-    assert legacy.read_text() == original
-    monkeypatch.setattr(migrate_worker_storage, "save_execution", save)
-    if conflict:
-        directory = tmp_path / "journals"
-        directory.mkdir()
-        (directory / "flow-3.json").write_text(original)
-        with pytest.raises(ExecutionStateError, match="conflicts"):
-            migrate(tmp_path)
-    else:
-        migrate(tmp_path)
-        resumed = ExecutionState(tmp_path, 3)
-        resumed.acknowledge(5, JobState.FAILED)
-        saved = resumed.load()
-        assert saved is not None and saved.acknowledged and saved.version == 5
-        assert legacy.read_text() == original
-
-
-@pytest.mark.parametrize("success", [False, True])
-@pytest.mark.parametrize("stopped", [False, True])
-def test_predecessor_journal_recovers_and_upgrades_on_ack(
-    tmp_path: Path,
-    success: bool,
-    stopped: bool,
-) -> None:
-    # An ordinary package upgrade leaves v14 results/stop receipts inside a still-v4 journal.
-    data = _previous_journal(tmp_path, success=success, stopped=stopped)
-    original = json.dumps(data)
-    session = ExecutionState(tmp_path, 3)
-    legacy = tmp_path / "assignment-journal.json"
-    legacy.write_text(original)
-    migrate(tmp_path)
-
-    recovery = session.recovery(executor_active=False)
-    assert recovery is not None
-    assert (recovery.job_id, recovery.assignment_token, recovery.result_digest) == (
-        5,
-        "assignment-1",
-        data["result_digest"],
-    )
-    assert recovery.stop_request_id == ("stop-1" if stopped else None)
-    replay = session.replay()
-    assert "connection_epoch" not in replay.model_dump()
-    assert terminal_digest(replay) == data["result_digest"]
-    assert legacy.read_text() == original
-    with pytest.raises(ValidationError):
-        parse_worker_message(json.dumps(data["terminal"]))
-
-    if stopped:
-        session.acknowledge_stop(
-            StopFence(
-                request_id="stop-1",
-                job_id=5,
-                flow_id=3,
-                assignment_token="assignment-1",
-            )
-        )
-    else:
-        session.acknowledge(5, JobState.DONE if success else JobState.FAILED)
-    saved = session.load()
-    assert saved is not None and saved.acknowledged and saved.terminal is not None
-    assert saved.version == 5
-    if stopped:
-        assert saved.stopped is not None
-    persisted = json.loads(journal_json(session))
-    for name in ("terminal", "stopped"):
-        if persisted[name] is not None:
-            assert "protocol_version" not in persisted[name]
-            assert "connection_epoch" not in persisted[name]
-    assert persisted["version"] == 5
-    for key in (
-        "job_id",
-        "flow_id",
-        "assignment_token",
-        "root_identity",
-        "workspace",
-        "execution_nonce",
-        "result_digest",
-        "state",
-    ):
-        assert persisted[key] == data[key]
-
-
-@pytest.mark.parametrize(
-    ("field", "value"),
-    [
-        ("version", 3),
-        ("version", 5),
-        ("terminal.protocol_version", 13),
-        ("terminal.protocol_version", 15),
-        ("stopped.protocol_version", 16),
-        ("stopped.protocol_version", None),
-        ("terminal.job_id", 6),
-        ("terminal.assignment_token", "other"),
-        ("stopped.flow_id", 4),
-        ("stopped.execution_nonce", "other"),
-        ("result_digest", "changed"),
-        ("result_digest", None),
-        ("root_identity", ["other-root", 0, 0]),
-        ("unexpected", True),
-    ],
-)
-def test_invalid_predecessor_journal_is_preserved(
-    tmp_path: Path,
-    field: str,
-    value: JsonValue,
-) -> None:
-    data = _previous_journal(tmp_path, stopped=True)
-    target = data
-    *parents, key = field.split(".")
-    for parent in parents:
-        child = target[parent]
-        assert isinstance(child, dict)
-        target = child
-    target[key] = value
-    original = json.dumps(data)
-    legacy = tmp_path / "assignment-journal.json"
-    legacy.write_text(original)
-
-    with pytest.raises(ExecutionStateError):
-        migrate(tmp_path)
-
-    assert legacy.read_text() == original
 
 
 async def test_owner_reuses_tool_future_and_matches_original_item(tmp_path: Path) -> None:

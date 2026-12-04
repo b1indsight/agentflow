@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import shutil
 
 import pytest
 from psycopg.types.json import Jsonb
@@ -31,10 +30,8 @@ from app.worker.execution.workspaces import RepositoryWorkspaces, WorkspaceBindi
 from app.worker.runtime import WorkerRuntime
 from app.worker.state.database import KeyValue
 from app.worker.state.execution import ExecutionState, ExecutionStateError
-from scripts.migrate_worker_storage import migrate
 from tests.flow_fixtures import enqueue_job
 from tests.test_worker_executor import RecordingAgent, RecordingToolCaller, assignment_secret
-from tests.test_worker_session import _previous_journal
 from tests.test_worker_workspaces import managed_seed
 from tests.test_workspace_claims import claim as claim_job
 from tests.test_workspace_claims import connect, finish, provision, queued
@@ -251,24 +248,6 @@ async def test_flow_journals_isolate_unacknowledged_received_and_archive_resume(
     first.record_received(archive)
     first.record_started()
     assert ExecutionState(tmp_path, 1).resume(executor_active=False) == archive
-    assert not (tmp_path / "journals/current.json").exists()
-
-
-@pytest.mark.parametrize("damage", ["symlink", "root", "record"])
-def test_scan_preserves_all_evidence_on_invalid_inventory(tmp_path, damage):
-    directory = tmp_path / "journals"
-    directory.mkdir()
-    path = directory / "flow-3.json"
-    data = _previous_journal(tmp_path)
-    if damage == "symlink":
-        (directory / "flow-2.json").symlink_to(path)
-    else:
-        data["root_identity" if damage == "root" else "flow_id"] = ["other", 1, 2] if damage == "root" else 2
-    path.write_text(json.dumps(data))
-    original = path.read_bytes()
-    with pytest.raises(ExecutionStateError):
-        migrate(tmp_path)
-    assert path.read_bytes() == original
 
 
 def test_binding_must_match_assignment_target(tmp_path):
@@ -278,54 +257,6 @@ def test_binding_must_match_assignment_target(tmp_path):
     with pytest.raises(ExecutionStateError, match="allocation"):
         state.bind_workspace(WorkspaceBinding(repository="owner/repo", slot_id="b" * 32,
                                                flow_id=1, generation=1))
-
-
-@pytest.mark.parametrize("version", [4, 5])
-def test_scan_migrates_legacy_selection_without_losing_unselected_records(tmp_path, monkeypatch, version):
-    directory = tmp_path / "journals"
-    directory.mkdir()
-    other = _previous_journal(tmp_path)
-    other["flow_id"] = 4
-    other["workspace"] = None
-    (directory / "flow-4.json").write_text(json.dumps(other))
-    legacy = tmp_path / "assignment-journal.json"
-    record = _previous_journal(tmp_path)
-    if version == 5:
-        from scripts.migrate_worker_storage import decode_journal
-        record = decode_journal(json.dumps(record), root_identity=tuple(record["root_identity"])).model_dump(mode="json")
-    legacy.write_text(json.dumps(record))
-    (directory / "current.json").write_text('{"flow_id": 3}')
-    migrate(tmp_path)
-    assert ExecutionState.scan(tmp_path) == [3, 4]
-    legacy.write_text("obsolete backup")
-    assert ExecutionState.scan(tmp_path) == [3, 4]
-    assert not ExecutionState(tmp_path, 3).load().acknowledged
-    assert not ExecutionState(tmp_path, 4).load().acknowledged
-
-
-@pytest.mark.parametrize("state", ["occupied", "idle"])
-async def test_legacy_pool_is_rejected_without_changing_files(tmp_path, state):
-    root, _ = managed_seed(tmp_path)
-    binding = WorkspaceBinding(repository="owner/repo", slot_id="a" * 32, flow_id=1, generation=7)
-    relative = "workspaces/owner/repo/" + binding.slot_id
-    shutil.copytree(root / "repos/owner/repo", root / relative)
-    stat = root.stat()
-    manifest_path = root / "workspace-pool.json"
-    manifest_path.write_text(json.dumps({
-        "version": 1, "worker_id": "worker-a",
-        "root_identity": [str(root.resolve()), stat.st_dev, stat.st_ino],
-        "slots": [{"binding": binding.model_dump(), "relative_path": relative,
-                   "kind": "copy", "state": state}],
-    }))
-    original = manifest_path.read_bytes()
-    modified = manifest_path.stat().st_mtime_ns
-    contents = sorted(path.relative_to(root) for path in root.rglob("*"))
-    with pytest.raises(VcsVerificationError, match="invalid workspace manifest"):
-        migrate(root)
-    assert manifest_path.read_bytes() == original
-    assert manifest_path.stat().st_mtime_ns == modified
-    assert sorted(path.relative_to(root) for path in root.rglob("*") if path.name != ".worker.lock") == contents
-    assert (root / relative / "README.md").read_text() == "base\n"
 
 
 async def test_cleanup_completion_cannot_rewrite_a_changed_allocation(tmp_path, monkeypatch):
@@ -391,7 +322,6 @@ async def test_failed_preparation_ack_does_not_mutate_selected_target(
     # Seed refresh now fails before the local binding, so ACK has no allocation to settle.
     assert item.flow_id is None
     assert restarted.load().acknowledged
-    assert "pool_acknowledged" not in json.loads(journal_json(restarted))
     restarted.record_received(received.model_copy(update={"job_id": 2, "assignment_token": "next"}))
     assert restarted.load().job_id == 2
 

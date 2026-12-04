@@ -406,9 +406,6 @@ class WorkerRuntime:
         if not self.settings.execute:
             raise FileFailure("worker_unavailable")
         backend, source = await asyncio.to_thread(self.files.lookup, file_id)
-        if backend is None:
-            # Pre-ownership records used only local identities and Amp attachment URLs.
-            backend = "amp" if "url" in source else self.settings.coding_agent
         agent = self._agents.get(backend)
         if agent is None:
             raise FileFailure("file_unreadable")

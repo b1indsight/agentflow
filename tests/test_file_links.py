@@ -1,7 +1,6 @@
 """File links expose only explicitly registered bytes, through the authenticated server."""
 
 import asyncio
-import json
 import os
 import threading
 from contextlib import asynccontextmanager
@@ -23,7 +22,6 @@ from app.worker.execution.lifecycle import WorkerProtocolError
 from app.worker.runtime import WorkerRuntime
 from app.worker.state.file_links import FileLinks
 from app.worker.transport.state import WorkerStateCallbacks
-from scripts.migrate_worker_storage import migrate
 from tests.access import AccessIssuer
 from tests.test_remote_e2e import QueueConnection, QueueSocket, remote_connection
 from tests.test_remote_e2e import remote_flow as remote_flow  # noqa: PLC0414
@@ -305,21 +303,11 @@ def test_amp_attachment_rejects_other_authorities_and_paths(url, tmp_path):
         AmpCodingAgent().register_file(url, FileLinks(tmp_path))
 
 
-@pytest.mark.parametrize("legacy", [False, True])
-async def test_amp_download_is_lazy_private_ephemeral_and_restartable(server_runtime, tmp_path, monkeypatch, legacy):
-    # Remote registrations survive restart alongside old local records, without storing image bytes.
+async def test_amp_download_is_lazy_private_ephemeral_and_restartable(server_runtime, tmp_path, monkeypatch):
+    # Remote registrations survive restart alongside local records, without storing image bytes.
     root = tmp_path / "worker"
     local = tmp_path / "local.txt"
     local.write_bytes(b"local")
-    if legacy:
-        # Real pre-ownership records, rather than records created by the new registration API.
-        root.mkdir()
-        metadata = local.stat()
-        (root / "file-links.json").write_text(json.dumps({
-            "a" * 32: {"path": str(local), "device": metadata.st_dev, "inode": metadata.st_ino},
-            "c" * 32: {"url": AMP_ATTACHMENT},
-        }))
-        migrate(root)
     content = b"\x89PNG\r\n\x1a\n" + b"x" * (MAX_FILE_BYTES - 8)
     downloads = []
 
@@ -342,9 +330,6 @@ async def test_amp_download_is_lazy_private_ephemeral_and_restartable(server_run
         handle = worker._agents["amp"].register_file(source.url, worker.files)
         agent, _ = await worker.resolve_file(handle)
         assert agent is worker._agents["amp"]
-        if legacy:
-            assert handle == "c" * 32
-            assert agent.register_file(local, worker.files) == "a" * 32
         assert downloads == []
         assert (await http.get(link, headers={"cf-access-jwt-assertion": "invalid"})).status_code == 401
         assert downloads == []

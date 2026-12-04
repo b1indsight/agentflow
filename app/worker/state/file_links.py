@@ -33,14 +33,14 @@ class FileLinks:
         except (OSError, ValueError, RuntimeError, sqlite3.Error):
             raise FileFailure("file_unreadable") from None
 
-    def lookup(self, handle: str) -> tuple[str | None, dict[str, JsonValue]]:
+    def lookup(self, handle: str) -> tuple[str, dict[str, JsonValue]]:
         try:
             with transaction(self.root) as db:
                 row = db.execute("SELECT backend, source FROM file_links WHERE handle=?", (handle,)).fetchone()
                 if row is None:
                     raise FileFailure("file_not_found")
                 backend, source = row
-                if backend is not None and not isinstance(backend, str):
+                if not isinstance(backend, str):
                     raise FileFailure("file_unreadable")
                 return backend, _SOURCE.validate_json(source)
         except (OSError, ValueError, RuntimeError, sqlite3.Error):
