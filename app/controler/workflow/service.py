@@ -14,7 +14,7 @@ from app.contracts.protocol import RevisionTaskResult, Succeeded
 from app.contracts.receipts import decode_result_inbox
 from app.controler.workflow.archive import verify_archive, verify_merge_notice
 from app.controler.workflow.creation import AttemptService, FlowService
-from app.controler.workflow.initial import reopened_branch
+from app.controler.workflow.initial_task_service import reopened_branch
 from app.controler.workflow.lifecycle import close_delivery, record_merge
 from app.controler.workflow.plans import coding_failure_status
 from app.domain.flow_policy import FlowEvent
