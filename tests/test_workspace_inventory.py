@@ -13,6 +13,7 @@ from app.contracts.protocol import (
     AssignmentArguments,
     CodingTask,
     ExecutionStopped,
+    WorkspaceInitTask,
 )
 from app.domain.flow_policy import FlowEvent
 from app.domain.models import (
@@ -46,6 +47,14 @@ def assignment(flow: int, workspace: str, generation: int = 1) -> AssignmentArgu
         task=CodingTask(flow_id=flow, attempt_id=flow, repo="owner/repo",
                          repo_identity="worker-a:owner/repo", issue_number=flow,
                          task_content="Issue\n\nBody", branch=f"flow/{flow}"),
+    )
+
+
+def init_assignment(flow: int, workspace: str, generation: int = 1) -> AssignmentArguments:
+    return AssignmentArguments(
+        job_id=flow, flow_id=flow, assignment_token=f"token-{flow}", workspace=workspace, generation=generation,
+        task=WorkspaceInitTask(flow_id=flow, attempt_id=flow, repo="owner/repo",
+                               repo_identity="worker-a:owner/repo", base_branch="main"),
     )
 
 
@@ -197,6 +206,7 @@ async def test_two_executors_share_pool_but_agents_overlap_on_assigned_paths(tmp
 
     tasks = []
     for flow, target in enumerate(targets, 1):
+        await claim(runtime.workspaces, flow, target)
         received = assignment(flow, target.workspace)
         # The unpinned assignment must still use the startup default while Codex is running.
         received.task.coding_agent = None if flow == 1 else "codex"
@@ -374,7 +384,7 @@ async def test_failed_preparation_ack_does_not_mutate_selected_target(
     pool = RepositoryWorkspaces(root, "worker-a")
     target = (await pool.provision("owner/repo"))[1]
     state = ExecutionState(root, 1)
-    received = assignment(1, target.workspace)
+    received = init_assignment(1, target.workspace)
     state.record_received(received)
     state.record_started()
 
@@ -384,13 +394,11 @@ async def test_failed_preparation_ack_does_not_mutate_selected_target(
     monkeypatch.setattr("app.worker.execution.workspaces.ensure_seed", failed_seed)
     agent = RecordingAgent()
     executor = WorkerExecutor(root, agent, worker_id="worker-a", state=state, workspaces=pool)
-    result = await executor.execute(
-        received.task, assignment_secret() if during_claim else None,
-        tool_caller=RecordingToolCaller(),
-    )
-    assert result.exit_code != 0 and state.load().workspace is None
-    assert not agent.started
-    state.complete(result)
+    with pytest.raises(VcsVerificationError, match="controlled preparation failure" if during_claim else "credential") as failure:
+        await executor.execute(received.task, assignment_secret() if during_claim else None,
+                               tool_caller=RecordingToolCaller())
+    assert state.load().workspace is None and not agent.started
+    state.complete(failure.value)
     before = pool.manifest_path.read_bytes()
     state.acknowledge(1, JobState.FAILED)
     restarted = ExecutionState(root, 1)
