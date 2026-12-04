@@ -7,7 +7,6 @@ from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
 
-from app.worker.state.inventory import SKILL_LINKS
 from app.worker.state.record import ExecutionRecord
 
 
@@ -78,18 +77,6 @@ INFERENCE = "workspace/inference"
 SLOTS = "workspace/slot/"
 
 
-def version_key(slot: str, repository: str) -> str:
-    return f"skill/version/{slot}/{repository}"
-
-
-def latest_key(slot: str) -> str:
-    return f"skill/latest/{slot}"
-
-
-def link_prefix(slot: str) -> str:
-    return f"skill/link/{slot}/"
-
-
 @contextmanager
 def transaction(root: Path, *, write: bool = False) -> Iterator[sqlite3.Connection]:
     """Open one short transaction. Create the current schema on first use."""
@@ -136,27 +123,3 @@ class KeyValue:
             "SET value=excluded.value WHERE kv.value<>excluded.value",
             values.items(),
         )
-
-
-class SkillLinks:
-    """Installed link targets for one workspace. Persist only newly installed names."""
-
-    def __init__(self, root: Path, slot: str) -> None:
-        self.root = root
-        self.prefix = link_prefix(slot)
-        # Bound the indexed prefix literally, even for names containing SQL wildcards.
-        self.bounds = (self.prefix, self.prefix[:-1] + "0")
-
-    def entries(self) -> dict[str, str]:
-        with transaction(self.root) as db:
-            rows = db.execute("SELECT key,value FROM kv WHERE key>=? AND key<? ORDER BY rowid",
-                              self.bounds)
-            return SKILL_LINKS.validate_python({key[len(self.prefix):]: value for key, value in rows})
-
-    def update(self, entries: dict[str, str]) -> None:
-        with transaction(self.root, write=True) as db:
-            KeyValue.set_many(db, {self.prefix + name: target for name, target in entries.items()})
-
-    def delete(self) -> None:
-        with transaction(self.root, write=True) as db:
-            db.execute("DELETE FROM kv WHERE key>=? AND key<?", self.bounds)

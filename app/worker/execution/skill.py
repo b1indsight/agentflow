@@ -8,11 +8,12 @@ from collections import Counter
 from collections.abc import AsyncIterator, Callable, Iterable
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Annotated
 from xml.sax.saxutils import escape
 
 import yaml
 from loguru import logger
-from pydantic import AliasChoices, AliasPath, BaseModel, ConfigDict, Field
+from pydantic import AliasChoices, AliasPath, BaseModel, ConfigDict, Field, TypeAdapter
 
 from app.contracts.protocol import SkillRepositorySource
 from app.worker.coding_agent import CodingAgent
@@ -24,15 +25,48 @@ from app.worker.execution.vcs import (
     _vcs_environment,
     filesystem_operation,
 )
-from app.worker.state.database import (
-    KeyValue,
-    SkillLinks,
-    latest_key,
-    transaction,
-    version_key,
-)
+from app.worker.state.database import KeyValue, transaction
 from app.worker.state.files import write_private_record
-from app.worker.state.inventory import SKILL_COMMIT, SkillName
+
+SkillName = Annotated[str, Field(pattern=r"^[a-z0-9]+(-[a-z0-9]+)*$")]
+SKILL_LINKS = TypeAdapter(dict[SkillName, str])
+SKILL_COMMIT = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+
+
+def version_key(slot: str, repository: str) -> str:
+    return f"skill/version/{slot}/{repository}"
+
+
+def latest_key(slot: str) -> str:
+    return f"skill/latest/{slot}"
+
+
+def link_prefix(slot: str) -> str:
+    return f"skill/link/{slot}/"
+
+
+class SkillLinks:
+    """Installed link targets for one workspace. Persist only newly installed names."""
+
+    def __init__(self, root: Path, slot: str) -> None:
+        self.root = root
+        self.prefix = link_prefix(slot)
+        # Bound the indexed prefix literally, even for names containing SQL wildcards.
+        self.bounds = (self.prefix, self.prefix[:-1] + "0")
+
+    def entries(self) -> dict[str, str]:
+        with transaction(self.root) as db:
+            rows = db.execute("SELECT key,value FROM kv WHERE key>=? AND key<? ORDER BY rowid",
+                              self.bounds)
+            return SKILL_LINKS.validate_python({key[len(self.prefix):]: value for key, value in rows})
+
+    def update(self, entries: dict[str, str]) -> None:
+        with transaction(self.root, write=True) as db:
+            KeyValue.set_many(db, {self.prefix + name: target for name, target in entries.items()})
+
+    def delete(self) -> None:
+        with transaction(self.root, write=True) as db:
+            db.execute("DELETE FROM kv WHERE key>=? AND key<?", self.bounds)
 
 
 class _Skill(BaseModel):
@@ -116,6 +150,16 @@ class SkillSnapshots:
         self._pins: Counter[Path] = Counter()
         self.repository: str | None = None
         self.pending: asyncio.Task[None] | None = None
+
+    async def install(
+        self, workspace: Path, task: str, agent: CodingAgent, model: str | None,
+        effort: str | None, receipt: SkillLinks,
+    ) -> None:
+        """Replace this workspace's installed links using one pinned snapshot."""
+        clear_skill_links(workspace, receipt)
+        async with self.acquire() as checkout:
+            if checkout is not None:
+                await link_skills(checkout, workspace, task, agent, model, effort, receipt)
 
     def reset(self) -> None:
         """Disable shared skills for new work without discarding local snapshots or live pins."""

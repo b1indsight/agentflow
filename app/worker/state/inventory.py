@@ -2,16 +2,12 @@
 
 import re
 from pathlib import Path
-from typing import Annotated, Literal, Self
+from typing import Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.domain.models import WorkspaceBinding
 from app.worker.execution.vcs import VcsVerificationError
-
-SkillName = Annotated[str, Field(pattern=r"^[a-z0-9]+(-[a-z0-9]+)*$")]
-SKILL_LINKS = TypeAdapter(dict[SkillName, str])
-SKILL_COMMIT = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 
 
 class WorkspaceSlot(BaseModel):

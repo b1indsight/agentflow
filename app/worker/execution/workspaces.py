@@ -18,7 +18,7 @@ from uuid import uuid4
 from app.contracts.protocol import ProvisionError
 from app.domain.models import GitHubCapability, WorkspaceBinding, WorkspaceDiff, WorkspaceInventory
 from app.worker.execution.git_identity import configure_git_identity
-from app.worker.execution.skills import SkillSnapshots, clear_skill_links
+from app.worker.execution.skill import SkillLinks, SkillSnapshots, clear_skill_links
 from app.worker.execution.vcs import (
     VcsVerificationError,
     _required_stdout,
@@ -37,7 +37,6 @@ from app.worker.state.database import (
     SLOTS,
     WORKER_ID,
     KeyValue,
-    SkillLinks,
     transaction,
 )
 from app.worker.state.files import sync_directory
