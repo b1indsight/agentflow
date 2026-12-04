@@ -273,7 +273,12 @@ async def test_console_detail_keeps_the_completed_workspace_snapshot(store, remo
             await wait_until(lambda: store.flows.get_flow(flow.id).state is FlowState.REVIEW)
             (_, repo), = agent.started
             (repo / "draft").write_text("one\ntwo\n")
-        assert (await http.get(endpoint)).json()["workspace_diff"] == {"added": 0, "deleted": 0, "modified": 1}
+        summary = (await http.get(endpoint)).json()["workspace_diff"]
+        snapshot_id = summary.pop("snapshot_id")
+        assert summary == {"added": 0, "deleted": 0, "modified": 1}
+        patch = (await http.get(f"{endpoint}/workspace-diff/{snapshot_id}")).json()
+        assert "diff --git a/README.md b/README.md" in patch
+        assert "+implemented\n" in patch and "draft" not in patch
 
 
 @pytest.mark.parametrize("remote_flow", ["codex", "amp"], indirect=True)

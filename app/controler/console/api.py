@@ -152,6 +152,13 @@ async def detail(request: Request, flow_id: FlowId, sync: bool = True) -> FlowDe
     return await runtime.console.db(partial(store.detail, flow_id))
 
 
+@router.get("/flows/{flow_id}/workspace-diff/{snapshot_id}")
+async def workspace_patch(request: Request, flow_id: FlowId, snapshot_id: FlowId) -> str:
+    runtime: ServerRuntime = request.app.state.runtime
+    patch = await runtime.console.db(partial(ConsoleStore(runtime.database).workspace_patch, flow_id, snapshot_id))
+    return base64.b64decode(patch).decode("utf-8", errors="replace")
+
+
 def _require_same_origin_json(request: Request) -> None:
     """Protect console writes, including behind TLS and Host-rewriting proxies."""
     origin = request.headers.get("origin")

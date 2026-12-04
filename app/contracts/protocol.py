@@ -41,7 +41,7 @@ from app.domain.models import (
     FeedbackRef,
     RevisionCodingOutput,
     VcsKind,
-    WorkspaceDiff,
+    WorkspaceDiffSnapshot,
     WorkspaceInventory,
 )
 from app.domain.review_models import ReviewFeedback
@@ -159,7 +159,7 @@ ExecutionTask = Annotated[
 
 class CodingTaskResult(ProtocolModel):
     # Omitting absent snapshots keeps historical result receipts and their digests unchanged.
-    workspace_diff: WorkspaceDiff | None = Field(default=None, exclude_if=lambda value: value is None)
+    workspace_diff: WorkspaceDiffSnapshot | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class InitialTaskResult(CodingTaskResult):

@@ -7,11 +7,13 @@ const compact = new Intl.NumberFormat("en", {
 
 export function WorkspaceDiff({
   counts,
+  onOpen,
 }: {
+  onOpen: () => void;
   counts: NonNullable<FlowDetail["workspace_diff"]>;
 }) {
   const total = counts.added + counts.deleted + counts.modified;
-  if (total === 0) return null;
+  if (total === 0 && !counts.snapshot_id) return null;
   const label = `最近一次执行结束时的工作区差异：新增 ${counts.added} 行，删除 ${counts.deleted} 行，修改 ${counts.modified} 行`;
   const values = [counts.added, counts.deleted, counts.modified];
   const colors = ["added", "deleted", "modified"];
@@ -20,11 +22,12 @@ export function WorkspaceDiff({
   const coloredLength = 100 - segments * gap;
   let offset = gap / 2;
   return (
-    <span
+    <button
+      type="button"
+      onClick={onOpen}
       className="workspace-diff"
-      role="img"
       aria-label={label}
-      title={label}
+      title={`查看分支差异。${label}`}
     >
       <svg
         aria-hidden="true"
@@ -61,6 +64,6 @@ export function WorkspaceDiff({
           {compact.format(value).toLowerCase()}
         </span>
       ))}
-    </span>
+    </button>
   );
 }

@@ -75,6 +75,8 @@ import type {
 import { SavedDetails, WindowList } from "./windowing";
 import { focusableControls } from "./focus";
 
+const diffTab = { id: "workspace-diff", name: "分支差异" };
+const WorkspaceDiffViewer = lazy(() => import("./WorkspaceDiffViewer"));
 const FileViewer = lazy(() => import("./FileViewer"));
 const recordedAgent = (agent: CodingAgent | null) =>
   agent ? agentLabels[agent] : "未记录";
@@ -151,7 +153,7 @@ const route = () => {
   const base = flowTabs.find(
     ({ value }) => value === (m?.[2] ?? "conversation"),
   );
-  const fileId = m?.[2]?.match(/^file-([0-9a-f]{32})$/)?.[1];
+  const fileId = m?.[2]?.match(/^file-([0-9a-f]{32}|workspace-diff)$/)?.[1];
   const tab: Tab = fileId ? `file-${fileId}` : (base?.value ?? "conversation");
   return {
     settings: location.hash === "#settings",
@@ -1021,7 +1023,10 @@ function DetailPanel({
                   </a>
                 )}
                 {freshFlow?.workspace_diff && (
-                  <WorkspaceDiff counts={freshFlow.workspace_diff} />
+                  <WorkspaceDiff
+                    counts={freshFlow.workspace_diff}
+                    onOpen={() => openFile(diffTab)}
+                  />
                 )}
               </span>
             </div>
@@ -1359,7 +1364,10 @@ function DetailPanel({
                 : index !== -1
                   ? "inline"
                   : null;
-            const loading = <p role="status">正在加载文件查看器…</p>;
+            const inPane = (content: ReactNode) =>
+              target && target !== "inline"
+                ? createPortal(content, target)
+                : content;
             return (
               <section
                 key={file.id}
@@ -1373,17 +1381,24 @@ function DetailPanel({
                 tabIndex={0}
               >
                 <Suspense
-                  fallback={
-                    target && target !== "inline"
-                      ? createPortal(loading, target)
-                      : loading
-                  }
+                  fallback={inPane(<p role="status">正在加载文件查看器…</p>)}
                 >
-                  <FileViewer
-                    linkId={file.id}
-                    filename={file.name}
-                    target={target}
-                  />
+                  {file.id === diffTab.id ? (
+                    target &&
+                    inPane(
+                      <WorkspaceDiffViewer
+                        key={freshFlow?.workspace_diff?.snapshot_id}
+                        flowId={id}
+                        snapshotId={freshFlow?.workspace_diff?.snapshot_id}
+                      />,
+                    )
+                  ) : (
+                    <FileViewer
+                      linkId={file.id}
+                      filename={file.name}
+                      target={target}
+                    />
+                  )}
                 </Suspense>
               </section>
             );

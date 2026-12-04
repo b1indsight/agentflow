@@ -17,7 +17,7 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from app.contracts.protocol import ProvisionError
-from app.domain.models import GitHubCapability, WorkspaceDiff, WorkspaceInventory
+from app.domain.models import GitHubCapability, WorkspaceDiffSnapshot, WorkspaceInventory
 from app.worker.execution.git_identity import configure_git_identity
 from app.worker.execution.skills import SkillSnapshots, clear_skill_links
 from app.worker.execution.vcs import (
@@ -339,7 +339,7 @@ class RepositoryWorkspaces:
     def _repository_lock(self, repository: str) -> asyncio.Lock:
         return self._repository_locks.setdefault(repository, asyncio.Lock())
 
-    async def diff(self, binding: WorkspaceBinding) -> WorkspaceDiff | None:
+    async def diff(self, binding: WorkspaceBinding) -> WorkspaceDiffSnapshot | None:
         """Snapshot the bound directory before the executor hands back its result."""
         slot = self._owned(self._load(), binding)
         if slot.baseline is None or slot.release_job_id is not None:

@@ -268,7 +268,9 @@ class ConsoleStore(Repository):
                 "SELECT c.flow_id,c.facts-'delivery_body'-'delivery_title' AS facts,"
                 "coalesce(c.facts->>'task_title',c.title,c.facts->>'delivery_title') AS title,"
                 "c.state_version,f.task_content,a.coding_agent,"
-                " (SELECT j.result_payload#>'{terminal,result,workspace_diff}' FROM jobs j"
+                " (SELECT (diff - 'patch_base64') || CASE WHEN diff ? 'patch_base64'"
+                " THEN jsonb_build_object('snapshot_id', j.id) ELSE '{}'::jsonb END FROM jobs j"
+                " CROSS JOIN LATERAL (SELECT NULLIF(j.result_payload#>'{terminal,result,workspace_diff}', 'null'::jsonb) AS diff) d"
                 " JOIN flow_executions x ON x.flow_id=j.flow_id AND x.released_at IS NULL"
                 " AND (x.worker_id,x.workspace,x.generation)=(j.assigned_worker_id,j.workspace,j.generation)"
                 " WHERE j.attempt_id=f.current_attempt_id AND j.kind IN ('initial','revision')"
@@ -294,6 +296,18 @@ class ConsoleStore(Repository):
             next_condition=condition,
             sources=self.sources(flow_id),
         )
+
+    def workspace_patch(self, flow_id: int, snapshot_id: int) -> str:
+        """Resolve the displayed job snapshot in the requested Flow, including after a refresh."""
+        with self._db.connection() as connection:
+            row = connection.execute(
+                "SELECT result_payload#>>'{terminal,result,workspace_diff,patch_base64}' AS patch"
+                " FROM jobs WHERE id=%s AND flow_id=%s AND result_payload->>'source'='worker'",
+                (snapshot_id, flow_id),
+            ).fetchone()
+        if row is None or row["patch"] is None:
+            raise ConsoleFailure("workspace_diff_not_found", 404)
+        return str(row["patch"])
 
     def sources(self, flow_id: int) -> list[SourceStatus]:
         """Summarize all child connections without hiding coverage behind a row limit."""

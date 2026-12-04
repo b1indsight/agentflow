@@ -570,7 +570,7 @@ async def test_revision_verifies_real_git_delivery(revision_workspace, monkeypat
     assert ExecutionState(root, 1).load().workspace == binding
     if behavior in {"dirty", "push"}:
         # Count the initial delivery and this revision's new line, even when it was not committed.
-        assert result.workspace_diff.model_dump() == {"added": 2, "deleted": 0, "modified": 0}
+        assert result.workspace_diff.model_dump(exclude={"patch_base64"}) == {"added": 2, "deleted": 0, "modified": 0}
     assert agent.calls[0][1].github.repository == task.repo
     assert agent.calls[0][1].github.token == secret.push.token
     assert "flow.open_pr" not in agent.calls[0][2]

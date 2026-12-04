@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import base64
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -324,6 +325,20 @@ class WorkspaceDiff(BaseModel):
     added: int = Field(ge=0, strict=True)
     deleted: int = Field(ge=0, strict=True)
     modified: int = Field(ge=0, strict=True)
+
+
+class WorkspaceDiffSnapshot(WorkspaceDiff):
+    """Base64 preserves arbitrary Git output across JSON and PostgreSQL boundaries."""
+
+    patch_base64: str | None = Field(default=None, max_length=4 * ((8 * 1024 * 1024 + 2) // 3),
+                                     exclude_if=lambda value: value is None)
+
+    @field_validator("patch_base64")
+    @classmethod
+    def _valid_patch(cls, value: str | None) -> str | None:
+        if value is not None:
+            base64.b64decode(value, validate=True)
+        return value
 
 
 class WorkspaceInventory(BaseModel):

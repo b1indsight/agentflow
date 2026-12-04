@@ -1244,6 +1244,31 @@ svg {
   font: var(--text-small) / 1.5 var(--mono);
   color: var(--muted);
 }
+.workspace-diff:hover {
+  background: var(--wash);
+  cursor: pointer;
+}
+.workspace-diff-cards {
+  padding: 12px;
+  min-width: 0;
+}
+.workspace-diff-card {
+  margin-bottom: 12px;
+  border: 1px solid var(--line);
+  content-visibility: auto;
+}
+.workspace-diff-card .diff-window {
+  border: 0;
+  margin: 0;
+}
+.workspace-diff-card h3 {
+  margin: 0;
+  font-size: var(--text-control);
+}
+.workspace-diff-card pre {
+  padding: 8px;
+  overflow-x: auto;
+}
 .workspace-diff .added {
   color: var(--diff-added);
 }
