@@ -157,7 +157,7 @@ Amp 未指定模型、未知模型或没有可选强度时，禁用空强度框�
 草稿只保存在本页内存，刷新页面会丢失；不要在核对前重复创建。
 无 Issue Flow 的概览使用现有安全 Markdown 渲染完整任务字符串，不生成 Issue 链接。
 
-点击搜索按钮后，查询框在屏幕中央展开并自动获得焦点，支持普通关键词、双引号短语、`repo:`、`is:active|archived`、
+看板顶栏可直接输入查询。任务详情的搜索按钮会在屏幕上方约四分之一处打开查询框并自动聚焦，支持普通关键词、双引号短语、`repo:`、`is:active|archived`、
 `status:queued|running|review|blocked|archived`、`issue:`、`pr:`；词和条件之间为 AND。
 五列依次为待处理、进行中、待审核、受阻、已归档。Flow 生命周期为
 `queued/running/review/blocked/finalizing/archived`，其中 `finalizing` 映射到 `running` 列，

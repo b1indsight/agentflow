@@ -174,7 +174,6 @@ const ref = (f: FlowSummary) =>
       : `Flow #${f.id}`;
 
 function Board({
-  actions,
   columns,
   counts,
   load,
@@ -182,7 +181,6 @@ function Board({
   mobile,
   onMobile,
 }: {
-  actions: ReactNode;
   columns: ReturnType<typeof blank>;
   counts: Record<Phase, number>;
   load: (p?: Phase) => void;
@@ -203,7 +201,6 @@ function Board({
   }, []);
   return (
     <main ref={host} className="board-page" aria-label="工作看板">
-      {actions}
       <div className="mobile-stages">
         {phases.map(([p, l]) => (
           <button
@@ -1980,18 +1977,38 @@ export default function App() {
     setQuery(value);
   };
   const createDialog = useRef<HTMLDialogElement>(null);
-  const actions = (
-    <div className="workspace-actions" role="group" aria-label="工作空间操作">
-      <button
-        type="button"
-        className="btn ghost"
-        aria-label="新建 Flow"
-        title="新建 Flow"
-        onClick={() => createDialog.current?.showModal()}
+  const board = !current.id && !current.settings;
+  const createAction = (
+    <button
+      type="button"
+      className="btn ghost"
+      aria-label="新建 Flow"
+      title="新建 Flow"
+      onClick={() => createDialog.current?.showModal()}
+    >
+      <Plus />
+    </button>
+  );
+  const settingsAction = (
+    <Button asChild className="btn ghost">
+      <a
+        href="#settings"
+        aria-current={current.settings ? "page" : undefined}
+        aria-label="设置"
+        title="设置"
       >
-        <Plus />
-      </button>
-      {!current.settings && (
+        <Settings aria-hidden="true" />
+      </a>
+    </Button>
+  );
+  const actions = (
+    <div
+      className={board ? "bar-status" : "workspace-actions"}
+      role="group"
+      aria-label="工作空间操作"
+    >
+      {board ? settingsAction : createAction}
+      {Boolean(current.id) && !current.settings && (
         <button
           className="btn ghost"
           popoverTarget="workspace-search"
@@ -2002,16 +2019,7 @@ export default function App() {
           <Search />
         </button>
       )}
-      <Button asChild className="btn ghost">
-        <a
-          href="#settings"
-          aria-current={current.settings ? "page" : undefined}
-          aria-label="设置"
-          title="设置"
-        >
-          <Settings aria-hidden="true" />
-        </a>
-      </Button>
+      {board ? createAction : settingsAction}
       <button
         className="btn ghost"
         aria-label="刷新当前视图"
@@ -2043,6 +2051,53 @@ export default function App() {
           location.hash = "board";
         }}
       />
+      <header
+        className={board ? "workspace-bar" : "detail-search-host"}
+        hidden={current.settings}
+      >
+        {board && (
+          <nav className="bar-path" aria-label="当前位置">
+            <span>工作空间</span>
+            <span>/</span>
+            <strong>看板</strong>
+          </nav>
+        )}
+        <div
+          id="workspace-search"
+          popover={board ? undefined : "auto"}
+          className={board ? "bar-filters" : "search-popover"}
+          onToggle={(event) => {
+            if (event.newState === "open")
+              event.currentTarget.querySelector("input")?.focus();
+          }}
+        >
+          <SearchBox query={query} repos={repos} onQuery={changeQuery} />
+          {(repoNext || repoError) && (
+            <button
+              className="btn"
+              onClick={() => {
+                setRepoError("");
+                void getRepos(repoNext)
+                  .then((p) => {
+                    setRepos((x) => (repoNext ? [...x, ...p.items] : p.items));
+                    setRepoNext(p.next_cursor);
+                  })
+                  .catch((e) => setRepoError(e.message));
+              }}
+            >
+              {repoError ? (
+                <RefreshCw aria-hidden="true" />
+              ) : (
+                <ArrowDown aria-hidden="true" />
+              )}
+              <span>
+                {repoError ? `仓库读取失败：${repoError}（重试）` : "更多仓库"}
+              </span>
+            </button>
+          )}
+        </div>
+        {board && actions}
+      </header>
       <SettingsPage
         actions={actions}
         active={current.settings}
@@ -2072,7 +2127,6 @@ export default function App() {
         />
       ) : (
         <Board
-          actions={actions}
           columns={columns}
           counts={counts}
           load={load}
@@ -2081,40 +2135,6 @@ export default function App() {
           onMobile={setMobilePhase}
         />
       )}
-      <div
-        id="workspace-search"
-        popover="auto"
-        className="search-popover"
-        onToggle={(event) => {
-          if (event.newState === "open")
-            event.currentTarget.querySelector("input")?.focus();
-        }}
-      >
-        <SearchBox query={query} repos={repos} onQuery={changeQuery} />
-        {(repoNext || repoError) && (
-          <button
-            className="btn"
-            onClick={() => {
-              setRepoError("");
-              void getRepos(repoNext)
-                .then((p) => {
-                  setRepos((x) => (repoNext ? [...x, ...p.items] : p.items));
-                  setRepoNext(p.next_cursor);
-                })
-                .catch((e) => setRepoError(e.message));
-            }}
-          >
-            {repoError ? (
-              <RefreshCw aria-hidden="true" />
-            ) : (
-              <ArrowDown aria-hidden="true" />
-            )}
-            <span>
-              {repoError ? `仓库读取失败：${repoError}（重试）` : "更多仓库"}
-            </span>
-          </button>
-        )}
-      </div>
     </>
   );
 }

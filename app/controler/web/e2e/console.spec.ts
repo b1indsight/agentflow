@@ -1600,16 +1600,10 @@ for (const width of [1440, 390]) {
     await page.screenshot({
       path: `../../../.amp/in/artifacts/flow-default-${width}.png`,
     });
-    await page.getByRole("button", { name: "搜索任务" }).click();
-    const search = page.getByRole("combobox", { name: "搜索任务与筛选条件" });
-    await expect(search).toBeFocused();
-    const bounds = (await search.boundingBox())!;
-    const viewport = page.viewportSize()!;
-    expect(bounds.x + bounds.width / 2).toBeCloseTo(viewport.width / 2);
-    expect(bounds.y + bounds.height / 2).toBeCloseTo(viewport.height / 2);
-    await page.screenshot({
-      path: `${artifactRoot}/centered-search-${width}.png`,
-    });
+    const search = page
+      .locator(".workspace-bar")
+      .getByRole("combobox", { name: "搜索任务与筛选条件" });
+    await expect(search).toBeVisible();
     await search.fill("status:arch");
     await expect(page.getByRole("option", { name: /已归档/ })).toContainText(
       "status:archived",
@@ -6433,6 +6427,16 @@ test("detail Inbox combines manual work with pagination, navigation, filtering a
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.getByRole("button", { name: "搜索任务" }).click();
   const search = page.getByRole("combobox", { name: "搜索任务与筛选条件" });
+  await expect(search).toBeFocused();
+  for (const width of [390, 1440]) {
+    await page.setViewportSize({ width, height: 900 });
+    const bounds = (await search.boundingBox())!;
+    expect(bounds.x + bounds.width / 2).toBeCloseTo(width / 2);
+    expect(bounds.y + bounds.height / 2).toBeCloseTo(900 / 4);
+    await page.screenshot({
+      path: `${artifactRoot}/detail-search-quarter-${width}.png`,
+    });
+  }
   await search.fill("status:running");
   await search.press("Enter");
   await expect(inbox.locator("summary")).toHaveText("Inbox0");

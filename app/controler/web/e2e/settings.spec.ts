@@ -1264,7 +1264,6 @@ for (const width of [1440, 390]) {
     await expect(
       page.getByRole("button", { name: /模型设置导航回归/ }),
     ).toBeVisible();
-    await page.getByRole("button", { name: "搜索任务" }).click();
     await expect(
       page.getByRole("combobox", { name: "搜索任务与筛选条件" }),
     ).toHaveValue("repo:agentflow");
@@ -1303,10 +1302,8 @@ for (const width of [1440, 390]) {
     expect(state.reads.filter((path) => path === "/api/flows")).toHaveLength(
       boardReads,
     );
-    await page.getByRole("button", { name: "搜索任务" }).click();
     const search = page.getByRole("combobox", { name: "搜索任务与筛选条件" });
     await search.fill("unsubmitted search draft");
-    await page.getByRole("button", { name: "搜索任务" }).click();
     if (width === 390)
       await page
         .locator(".mobile-stages")
@@ -1314,7 +1311,6 @@ for (const width of [1440, 390]) {
         .click();
     await page.getByRole("link", { name: "设置", exact: true }).click();
     await page.getByRole("button", { name: "返回看板" }).click();
-    await page.getByRole("button", { name: "搜索任务" }).click();
     await expect(search).toHaveValue("unsubmitted search draft");
     if (width === 390)
       await expect(page.locator(".mobile-stages button.active")).toContainText(
