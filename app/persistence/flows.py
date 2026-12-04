@@ -37,6 +37,8 @@ from app.persistence.records import required
 from app.persistence.repository import Repository
 from app.persistence.results import RESOURCE_JOB_SQL, UNCONFIRMED_EFFECT_SQL
 
+_EXECUTION_FIELDS = "flow_id,worker_id,workspace,generation,bound_at,recovery_deadline,released_at"
+
 
 @dataclass(frozen=True)
 class LockedFlow:
@@ -283,7 +285,7 @@ class FlowStore(Repository):
             connection.cursor(row_factory=class_row(FlowExecution)) as cursor,
         ):
             return cursor.execute(
-                "SELECT * FROM flow_executions WHERE flow_id=%s", (flow_id,)
+                f"SELECT {_EXECUTION_FIELDS} FROM flow_executions WHERE flow_id=%s", (flow_id,)
             ).fetchone()
 
     def get_worker_executions(self, worker_id: str) -> list[FlowExecution]:
@@ -292,7 +294,7 @@ class FlowStore(Repository):
             connection.cursor(row_factory=class_row(FlowExecution)) as cursor,
         ):
             return cursor.execute(
-                "SELECT * FROM flow_executions WHERE worker_id=%s AND released_at IS NULL ORDER BY workspace",
+                f"SELECT {_EXECUTION_FIELDS} FROM flow_executions WHERE worker_id=%s AND released_at IS NULL ORDER BY workspace",
                 (worker_id,),
             ).fetchall()
 

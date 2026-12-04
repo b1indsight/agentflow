@@ -50,23 +50,35 @@ def test_startup_does_not_repair_an_incomplete_current_schema(store):
         assert connection.execute("SELECT to_regclass('reconcile_checks') AS name").fetchone() == {"name": None}
 
 
-def test_startup_removes_derived_repo_identity_from_bindings_and_frozen_tasks(store):
+def test_startup_preserves_legacy_binding_identity_and_updates_frozen_tasks(store):
     flow = store.flows.create_flow("owner/repo", 18, installation_id=42)
     task = {"flow_id": flow.id, "repo": flow.repo}
     job = enqueue_job(store, flow.id, JobKind.CODING, {"coding": {**task, "repo_identity": "w:owner/repo"}})
     with store.connection() as connection:
-        connection.execute("ALTER TABLE flow_executions ADD COLUMN repo_identity TEXT NOT NULL")
+        connection.execute("ALTER TABLE flow_executions ALTER COLUMN repo_identity SET NOT NULL")
+        connection.execute(
+            "INSERT INTO flow_executions(flow_id,worker_id,workspace,generation,bound_at,repo_identity)"
+            " VALUES (%s,'w','slot',1,now(),'historical value')", (flow.id,),
+        )
 
     store.init_db()
     store.init_db()
 
     assert store.jobs.get_job(job.id).payload == {"coding": task}
     with store.connection() as connection:
-        columns = connection.execute(
-            "SELECT column_name FROM information_schema.columns WHERE table_schema=current_schema()"
-            " AND table_name='flow_executions' AND column_name='repo_identity'"
-        ).fetchall()
-        assert not columns
+        assert connection.execute(
+            "SELECT repo_identity FROM flow_executions WHERE flow_id=%s", (flow.id,),
+        ).fetchone() == {"repo_identity": "historical value"}
+
+    register_worker(store, "worker-a", repo=flow.repo, epoch="epoch")
+    other = store.flows.create_flow(flow.repo, 19, installation_id=42)
+    initial = enqueue_job(store, other.id, JobKind.INITIAL)
+    assert store.assignments.assign_job("worker-a", "token", "epoch").id == initial.id
+    with store.connection() as connection:
+        assert connection.execute(
+            "SELECT repo_identity FROM flow_executions WHERE flow_id=%s", (other.id,),
+        ).fetchone() == {"repo_identity": None}
+
 
 
 def test_startup_adds_missing_columns_to_existing_v3_settings(store):
