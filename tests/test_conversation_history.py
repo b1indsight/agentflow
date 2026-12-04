@@ -120,6 +120,35 @@ def test_history_ignores_non_display_metadata(tmp_path: Path, monkeypatch) -> No
     ]
 
 
+def test_large_codex_compaction_is_one_public_message(tmp_path: Path, monkeypatch) -> None:
+    # A checkpoint can contain a private copy of the thread larger than an ordinary line.
+    checkpoint = {"payload": {
+        # A uint64 in discarded history must not interrupt pagination.
+        "replacement_history": [{"type": "response_item", "id": 2**63, "private": "x" * 300000}],
+        "compaction_response_id": "r1",
+        "latest_token_usage_record": {"response_id": "r1", "usage": {"input_tokens": 1200, "output_tokens": 42, "total_tokens": 1242},
+                                      "turn_token_usage": {"total_tokens": 9999}},
+    }, "type": "compacted"}
+    def counter(tokens: int) -> dict:
+        return {"type": "event_msg", "payload": {"type": "token_count", "info": {
+            "last_token_usage": {"total_tokens": tokens}, "total_token_usage": {"total_tokens": 99000},
+        }}}
+
+    rollout(tmp_path, [message("assistant", "before"), counter(1600), {"type": "token_usage_record"}, checkpoint,
+                       {"type": "turn_context"}, counter(400), message("assistant", "after checkpoint"),
+                       {"type": "compacted", "payload": {}}, counter(0)])
+    reader = codex_agent(tmp_path, monkeypatch)
+    leading = reader.read_history(HistoryQuery(session_id=SESSION, limit=1))
+    first = reader.read_history(HistoryQuery(session_id=SESSION, cursor=leading.next_cursor, limit=1))
+    assert first.has_more and first.status == "available"
+    assert [(item.role, item.kind, item.content.text) for item in first.items] == [
+        ("system", "message", ("Codex 已压缩上下文。上下文估算：1,600 → 400 tokens（减少 75.0%）。"
+         "本次压缩调用：输入 1,200 · 输出 42 · 合计 1,242 tokens。")),
+    ]
+    rest = reader.read_history(HistoryQuery(session_id=SESSION, cursor=first.next_cursor))
+    assert [item.content.text for item in rest.items] == ["after checkpoint", "Codex 已压缩上下文。上下文估算：未知 → 0 tokens。"]
+
+
 def test_history_converts_structured_tools_and_non_text_placeholders(tmp_path: Path, monkeypatch) -> None:
     rollout(tmp_path, [
         {
@@ -358,6 +387,13 @@ def test_history_malformed_limits_and_secret_filter(tmp_path: Path, monkeypatch)
     rollout(tmp_path, [message("user", "x" * 300000)])
     with pytest.raises(ConversationFailure, match="history_limit"):
         reader.read_history(HistoryQuery(session_id=SESSION, cursor=None, limit=100))
+    # A private nested discriminator must not exempt an oversized ordinary row, even
+    # when its tail is malformed: reject it as soon as the top-level type is known.
+    path = rollout(tmp_path, [])
+    with path.open("ab") as file:
+        file.write(b'{"private":{"type":"compacted"},"type":"response_item","body":"' + b'x' * 300000 + b'\n')
+    with pytest.raises(ConversationFailure, match="history_limit"):
+        reader.read_history(HistoryQuery(session_id=SESSION))
 
 
 def test_history_scan_budget_returns_continuation(tmp_path: Path, monkeypatch) -> None:

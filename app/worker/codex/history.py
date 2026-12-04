@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import threading
 from pathlib import Path
 from typing import BinaryIO
+
+import ijson
 
 from app.contracts.conversation import (
     ConversationContent,
@@ -41,6 +44,83 @@ _NON_TEXT_BLOCK_PLACEHOLDERS = {
     "input_audio": "[audio]",
     "encrypted_content": "[encrypted_content]",
 }
+
+
+def _large_checkpoint(raw: bytes) -> dict:
+    """Project only display fields from an oversized row, regardless of key order."""
+    fields = {"type": None, "timestamp": None, "payload": {
+        "compaction_response_id": None, "latest_token_usage_record": {
+            "response_id": None, "usage": {"input_tokens": None, "output_tokens": None, "total_tokens": None},
+        },
+    }}
+    events = ijson.basic_parse(io.BytesIO(raw))
+    row: dict = {}
+
+    def read_fields(allowed: dict, result: dict) -> None:
+        for event, key in events:
+            if event == "end_map":
+                return
+            kind, value = next(events)
+            if result is row and key == "type" and (kind != "string" or value != "compacted"):
+                raise ConversationFailure("history_limit")
+            if key in allowed:
+                if kind == "start_map" and isinstance(allowed[key], dict):
+                    child: dict = {}
+                    result[key] = child
+                    read_fields(allowed[key], child)
+                    continue
+                if allowed[key] is None and kind in ("string", "number"):
+                    result[key] = value
+            if kind in ("start_map", "start_array"):
+                # Consume private subtrees as events, without constructing their arrays or objects.
+                depth = 1
+                while depth:
+                    token, _ = next(events)
+                    depth += (token in ("start_map", "start_array")) - (token in ("end_map", "end_array"))
+
+    try:
+        if next(events)[0] != "start_map":
+            raise ConversationFailure("history_limit")
+        read_fields(fields, row)
+        if next(events, None) is not None:
+            raise ValueError("trailing checkpoint data")
+    except (ijson.JSONError, StopIteration, ValueError):
+        raise ConversationFailure("history_unreadable" if row.get("type") == "compacted" else "history_limit") from None
+    if row.get("type") != "compacted":
+        raise ConversationFailure("history_limit")
+    return row
+
+
+def _adjacent_context_tokens(file: BinaryIO, boundary: int, *, before: bool) -> int | None:
+    """Read the nearest context counter across checkpoint bookkeeping, never across another activity.
+
+    Positional reads leave pagination unchanged even when a page starts at the checkpoint.
+    Discard partial edge records and omit the estimate if the bounded window is insufficient.
+    """
+    size = min(MAX_LINE, boundary) if before else MAX_LINE
+    start = boundary - size if before else boundary
+    lines = os.pread(file.fileno(), size, start).split(b"\n")[:-1]
+    if before:
+        if start:
+            lines = lines[1:]
+        lines.reverse()
+    for raw in lines:
+        try:
+            row = json.loads(raw)
+            kind = row.get("type")
+            payload = row.get("payload", {})
+            if kind == "event_msg" and payload.get("type") == "token_count":
+                value = payload["info"]["last_token_usage"]["total_tokens"]
+                return value if type(value) is int and value >= 0 else None
+            if before and kind == "token_usage_record":
+                continue
+            if not before and (kind in ("world_state", "turn_context") or
+                               (kind == "event_msg" and payload.get("type") == "thread_settings_applied")):
+                continue
+        except (ValueError, KeyError, AttributeError, TypeError):
+            pass
+        break
+    return None
 
 
 def _call_id(payload: dict) -> str | None:
@@ -220,14 +300,19 @@ class CodexHistory:
         offset = file.tell()
         scanned = size = 0
         while True:
-            raw = file.readline(MAX_LINE + 1)
-            if len(raw) > MAX_LINE:
+            budget = max(MAX_LINE, MAX_SCAN - scanned)
+            raw = file.readline(budget + 1)
+            if len(raw) > budget:
+                if scanned:
+                    page.has_more = True
+                    break
                 raise ConversationFailure("history_limit")
             if not raw.endswith(b"\n"):
                 # Leave a partially written final record for the next poll.
                 break
+            row = _large_checkpoint(raw) if len(raw) > MAX_LINE else json.loads(raw)
             scanned += len(raw)
-            item, unsupported = self._item(json.loads(raw), query.session_id, offset)
+            item, unsupported = self._item(row, query.session_id, offset, file)
             if item is not None:
                 item_size = fit_history_item(item)
                 if len(page.items) >= query.limit or size + item_size > MAX_PAGE:
@@ -247,10 +332,37 @@ class CodexHistory:
 
     @staticmethod
     def _has_complete_line(file: BinaryIO) -> bool:
-        return file.readline(MAX_LINE + 1).endswith(b"\n")
+        limit = max(MAX_LINE, MAX_SCAN)
+        preview = file.readline(limit + 1)
+        return len(preview) > limit or preview.endswith(b"\n")
 
     @staticmethod
-    def _item(row: dict, session_id: str, offset: int) -> tuple[HistoryItem | None, bool]:
+    def _item(row: dict, session_id: str, offset: int, file: BinaryIO) -> tuple[HistoryItem | None, bool]:
+        if row.get("type") == "compacted":
+            # Only counters are public; a checkpoint may contain the entire private context.
+            payload = row.get("payload", {})
+            record = payload.get("latest_token_usage_record")
+            usage = record.get("usage") if isinstance(record, dict) else None
+            body = "Codex 已压缩上下文。"
+            before = _adjacent_context_tokens(file, offset, before=True)
+            after = _adjacent_context_tokens(file, file.tell(), before=False)
+            if before is not None or after is not None:
+                left = f"{before:,}" if before is not None else "未知"
+                right = f"{after:,}" if after is not None else "未知"
+                body += f"上下文估算：{left} → {right} tokens"
+                if before and after is not None and after != before:
+                    direction = "减少" if after < before else "增加"
+                    body += f"（{direction} {abs(after - before) / before:.1%}）"
+                body += "。"
+            if isinstance(usage, dict):
+                counts = [f"{label} {value:,}" for key, label in (
+                    ("input_tokens", "输入"), ("output_tokens", "输出"), ("total_tokens", "合计"),
+                ) if type(value := usage.get(key)) is int and value >= 0]
+                if counts:
+                    matched = payload.get("compaction_response_id") and payload["compaction_response_id"] == record.get("response_id")
+                    body += ("本次压缩调用：" if matched else "最近一次用量：") + " · ".join(counts) + " tokens。"
+            return HistoryItem(id=f"{session_id}:{offset}", timestamp=row.get("timestamp"), role="system",
+                               kind="message", content=ConversationContent(text=body)), False
         if row.get("type") != "response_item":
             return None, False
         payload = row.get("payload", {})
