@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import threading
 from pathlib import Path
 from typing import BinaryIO
+
+import ijson
 
 from app.contracts.conversation import (
     ConversationContent,
@@ -41,6 +44,51 @@ _NON_TEXT_BLOCK_PLACEHOLDERS = {
     "input_audio": "[audio]",
     "encrypted_content": "[encrypted_content]",
 }
+
+
+def _large_checkpoint(raw: bytes) -> dict:
+    """Project only display fields from an oversized row, regardless of key order."""
+    fields = {"type": None, "timestamp": None, "payload": {
+        "compaction_response_id": None, "latest_token_usage_record": {
+            "response_id": None, "usage": {"input_tokens": None, "output_tokens": None, "total_tokens": None},
+        },
+    }}
+    events = ijson.basic_parse(io.BytesIO(raw), use_float=True)
+    row: dict = {}
+
+    def read_fields(allowed: dict, result: dict) -> None:
+        for event, key in events:
+            if event == "end_map":
+                return
+            kind, value = next(events)
+            if result is row and key == "type" and (kind != "string" or value != "compacted"):
+                raise ConversationFailure("history_limit")
+            if key in allowed:
+                if kind == "start_map" and isinstance(allowed[key], dict):
+                    child: dict = {}
+                    result[key] = child
+                    read_fields(allowed[key], child)
+                    continue
+                if allowed[key] is None and kind in ("string", "number"):
+                    result[key] = value
+            if kind in ("start_map", "start_array"):
+                # Consume private subtrees as events, without constructing their arrays or objects.
+                depth = 1
+                while depth:
+                    token, _ = next(events)
+                    depth += (token in ("start_map", "start_array")) - (token in ("end_map", "end_array"))
+
+    try:
+        if next(events)[0] != "start_map":
+            raise ConversationFailure("history_limit")
+        read_fields(fields, row)
+        if next(events, None) is not None:
+            raise ValueError("trailing checkpoint data")
+    except (ijson.JSONError, StopIteration, ValueError):
+        raise ConversationFailure("history_unreadable" if row.get("type") == "compacted" else "history_limit") from None
+    if row.get("type") != "compacted":
+        raise ConversationFailure("history_limit")
+    return row
 
 
 def _adjacent_context_tokens(file: BinaryIO, boundary: int, *, before: bool) -> int | None:
@@ -262,9 +310,7 @@ class CodexHistory:
             if not raw.endswith(b"\n"):
                 # Leave a partially written final record for the next poll.
                 break
-            row = json.loads(raw)
-            if len(raw) > MAX_LINE and row.get("type") != "compacted":
-                raise ConversationFailure("history_limit")
+            row = _large_checkpoint(raw) if len(raw) > MAX_LINE else json.loads(raw)
             scanned += len(raw)
             item, unsupported = self._item(row, query.session_id, offset, file)
             if item is not None:
