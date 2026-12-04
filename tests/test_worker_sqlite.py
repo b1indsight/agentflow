@@ -79,7 +79,7 @@ def test_migrate_finished_archive_preserves_its_original_receipt(tmp_path: Path)
     archive = {"flow_id": 3, "attempt_id": 1, "repo": "org/code", "worker_id": "w",
                "delivery_version": 1, "repo_identity": "w:org/code"}
     terminal = Succeeded(job_id=5, assignment_token="token",
-                         result=HistoricalArchiveResult(**archive, cleanup="released"))
+                         result=HistoricalArchiveResult.model_validate({**archive, "cleanup": "released"}))
     stat = tmp_path.stat()
     directory = tmp_path / "journals"
     directory.mkdir()
