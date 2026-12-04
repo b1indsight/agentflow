@@ -30,7 +30,6 @@ async def pending_results(store, count):
         worker = f"worker-{flow.id}"
         register_worker(store, worker, repo=flow.repo, epoch="epoch")
         job = required(store.assignments.assign_job(worker, f"token-{flow.id}", "epoch"))
-        await subject.prepare(job)
         task = await subject.prepare_for_assignment(job, worker, job.assignment_token, "epoch")
         assert isinstance(task, AssignmentArguments)
         assert store.assignments.start_assignment(job.id, task.task.attempt_id, worker,

@@ -93,7 +93,7 @@ async def finish_initial(store, subject, *, worker="worker-a", epoch="epoch"):
     from tests.workspace_fixtures import report_settled
 
     initial = store.assignments.assign_job(worker, "init-token", epoch)
-    task = await subject.prepare(initial)
+    task = WorkspaceInitTask.model_validate(initial.payload["workspace_init"])
     assert isinstance(task, WorkspaceInitTask)
     assert store.assignments.start_assignment(initial.id, task.attempt_id, worker, "init-token", epoch)
     assert await apply_result(subject, initial, WorkspaceInitResult()) is JobState.DONE
@@ -245,7 +245,7 @@ async def test_initial_waits_for_title_and_branch_from_one_inference(store, task
     coding = store.assignments.assign_job("worker-a", "token", "epoch")
     task = subject.load_coding_task(coding)
     assert isinstance(task, CodingTask) and task.branch == branch_slug
-    assert task.base_branch == "trunk"
+    assert task.base_branch == "main"
     assert all(c["operation"] not in {"fetch_repository", "fetch_issue"} for c in github.resource_calls)
     await asyncio.to_thread(subprocess.run, ["git", "check-ref-format", "--branch", task.branch],
                             check=True, capture_output=True)
@@ -423,10 +423,10 @@ async def test_title_enqueue_failure_blocks_coding_without_an_id_fallback(store,
     flow = ControlService(database=store.database).create_flow("owner/repo", None, 42, task_content="\n原文 α\r\n")
     register_worker(store, "worker-a", repo=flow.repo, epoch="epoch")
     subject = coordinator(store, RecordingGitHub())
-    from app.contracts.protocol import WorkspaceInitResult
+    from app.contracts.protocol import WorkspaceInitResult, WorkspaceInitTask
 
     initial = store.assignments.assign_job("worker-a", "init-token", "epoch")
-    task = await subject.prepare(initial)
+    task = WorkspaceInitTask.model_validate(initial.payload["workspace_init"])
     assert store.assignments.start_assignment(initial.id, task.attempt_id, "worker-a", "init-token", "epoch")
     assert await apply_result(subject, initial, WorkspaceInitResult()) is JobState.FAILED
     assert all(j.kind is not JobKind.CODING for j in store.jobs.list_jobs(flow.id))

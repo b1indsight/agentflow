@@ -104,7 +104,7 @@ class JobCoordinator:
                             or prepared.repo != flow.repo or prepared.base_branch != job.payload.get("base_branch")):
                         raise AttemptTaskUnavailable("Workspace initialization task no longer matches its Flow")
                 else:
-                    prepared = await self._prepare_task(job, worker, token, epoch)
+                    raise AttemptTaskUnavailable("Workspace initialization task is missing")
             except AttemptTaskUnavailable as exc:
                 await self.fail(job, str(exc))
                 return JobState.FAILED
@@ -193,7 +193,6 @@ class JobCoordinator:
 
         Remote dispatch callers should use ``prepare_for_assignment`` after claiming
         the job; that boundary also handles read retries, signing, and final fences.
-        An INITIAL without a saved checkout base uses the legacy discovery path.
         GitHub reads run outside transactions, with state rechecked before freezing.
 
         Return an execution task when ready, DONE when the work is retired, FAILED
@@ -205,13 +204,6 @@ class JobCoordinator:
         flow = self._active_flow(job)
         if isinstance(flow, JobState):
             return flow
-
-        if job.kind is JobKind.INITIAL:
-            try:
-                return await self.attempt_service.resolve_missing_workspace_base(job, flow, github=self.github, reads=self.reads)
-            except AttemptTaskUnavailable as exc:
-                await self.fail(job, str(exc))
-                return JobState.FAILED
 
         if job.kind is JobKind.REVISION:
             attempt = self.attempts.get_current_attempt(flow)

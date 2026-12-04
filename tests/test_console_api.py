@@ -282,6 +282,7 @@ def test_manual_creation_without_issue_is_atomic_visible_and_owner_only(console_
         assert client.get(f"/api/flows/{detail['id']}", headers=headers).json()["task_content"] == payload["task_content"]
         assert client.get("/api/flows", headers=headers).json()["items"][0]["id"] == detail["id"]
     flow = store.flows.get_flow(detail["id"])
+    assert flow.base_branch == "main"
     assert flow.repo == payload["repo"] and flow.installation_id == 42
     assert [job.kind for job in store.jobs.list_jobs(flow.id)] == [JobKind.INITIAL]
     assert console_runtime.gateway.wake_all.called

@@ -196,7 +196,7 @@ async def test_failed_initial_attempt_stops_workspace_before_resume(
     _git("branch", "trunk", cwd=seed)
     _git("push", "origin", "trunk", cwd=seed)
     service = ControlService(database=store.database)
-    flow = service.create_flow("owner/repo", 8, 42)
+    flow = service.create_flow("owner/repo", 8, 42, base_branch="trunk")
     pool = RepositoryWorkspaces(root, "worker-a", limit=1)
     default = pool.initialize()
     store.workers.worker_connected("worker-a", PROTOCOL_VERSION, "epoch",
@@ -283,7 +283,7 @@ async def test_failed_initial_attempt_stops_workspace_before_resume(
     from app.contracts.protocol import WorkspaceInitTask
 
     next_job = store.assignments.assign_job("worker-a", "second", "epoch")
-    next_task = await subject.prepare(next_job)
+    next_task = WorkspaceInitTask.model_validate(next_job.payload["workspace_init"])
     assert isinstance(next_task, WorkspaceInitTask)
     next_branch = store.attempts.get_delivery(flow.id).branch
     assert next_branch == f"{task.branch}-attempt-{resumed.current_attempt_id}"

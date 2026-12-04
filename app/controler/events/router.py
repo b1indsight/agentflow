@@ -88,7 +88,7 @@ class EventRouter:
                 logger.warning("trigger by non-allowlisted user {} ignored", actor)
                 return
             self.service.create_flow(
-                repo, issue_number, installation_id, base_branch=payload["repository"].get("default_branch"),
+                repo, issue_number, installation_id,
                 issue_title=payload["issue"].get("title"),
             )
         elif action == "unlabeled" and trigger:

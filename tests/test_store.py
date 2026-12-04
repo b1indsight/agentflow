@@ -81,6 +81,19 @@ def test_startup_preserves_legacy_binding_identity_and_updates_frozen_tasks(stor
 
 
 
+def test_upgrade_fills_missing_flow_base_and_preserves_frozen_initial_base(store):
+    flow = ControlService(database=store.database).create_flow("owner/repo", 7, 42)
+    job, = store.jobs.list_jobs(flow.id)
+    with store.connection() as conn:
+        conn.execute("ALTER TABLE flows ALTER COLUMN base_branch DROP NOT NULL, ALTER COLUMN base_branch DROP DEFAULT")
+        conn.execute("UPDATE flows SET base_branch=NULL WHERE id=%s", (flow.id,))
+        conn.execute("UPDATE jobs SET payload=%s WHERE id=%s", (Jsonb({"base_branch": "stable"}), job.id))
+
+    store.init_db()
+    assert store.flows.get_flow(flow.id).base_branch == "main"
+    assert store.jobs.get_job(job.id).payload["workspace_init"]["base_branch"] == "stable"
+
+
 def test_startup_adds_missing_columns_to_existing_v3_settings(store):
     from app.domain.models import AgentModelSettings
     from app.persistence.settings import SettingsStore
@@ -357,7 +370,9 @@ def test_attempt_and_job_lifecycle_round_trip(store: Store) -> None:
     assert claimed.id == job.id
     assert claimed.state is JobState.RUNNING
     assert claimed.attempt == 1
-    assert claimed.payload == {"issue_number": 8}
+    assert claimed.payload is not None and claimed.payload == job.payload
+    assert claimed.payload["issue_number"] == 8
+    assert claimed.payload["workspace_init"]["base_branch"] == "main"
     assert claimed.assigned_worker_id == "worker-1"
     assert claimed.assignment_token == "assignment-1"
 

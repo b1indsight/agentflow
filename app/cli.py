@@ -152,6 +152,7 @@ def flows(active: bool = typer.Option(False, help="只看未终结的")) -> None
 @flow_app.command("create")
 def flow_create(
     repo: str,
+    base_branch: str | None = typer.Option(None, help="工作分支的来源，默认 main"),
     installation_id: int = typer.Option(..., min=1),
     issue_number: int | None = typer.Option(None, min=1),
     content: str | None = typer.Option(None),
@@ -172,7 +173,7 @@ def flow_create(
                 with content_file.open(encoding="utf-8", newline="") as stream:
                     content = stream.read(32769)
         request = CreateFlowRequest(
-            repo=repo, installation_id=installation_id, issue_number=issue_number,
+            repo=repo, installation_id=installation_id, issue_number=issue_number, base_branch=base_branch,
             task_content=content,
         )
     except (OSError, UnicodeError) as error:
@@ -198,7 +199,7 @@ def flow_create(
     with _store() as store:
         flow = FlowService(store.database).create_flow(
             repository.full_name, request.issue_number, request.installation_id,
-            base_branch=repository.default_branch, issue_title=issue_title, task_content=request.task_content,
+            base_branch=request.base_branch, issue_title=issue_title, task_content=request.task_content,
         )
         if flow is None:
             typer.echo("an active Flow already exists for this Issue", err=True)

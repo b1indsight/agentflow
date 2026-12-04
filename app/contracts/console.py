@@ -93,6 +93,7 @@ class UpdateWorkerAgentRequest(ConsoleModel):
 class CreateFlowRequest(FlowTarget):
     """Manual intake accepts exactly one live Issue or bounded direct task."""
 
+    base_branch: str | None = None
     coding_agent: CodingBackend | None = None
     issue_number: int | None = Field(default=None, strict=True, gt=0)
     task_content: str | None = None

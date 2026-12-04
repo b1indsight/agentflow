@@ -67,16 +67,6 @@ class PreparationReads:
             raise AttemptTaskUnavailable("Flow 缺少 GitHub installation。")
         return Repository(github.installation(flow.installation_id), flow.repo)
 
-    async def default_branch(self, job: Job, repository: Repository) -> str:
-        """Discover the checkout base when initialization has no persisted selection."""
-        try:
-            observed = await self.read(job, lambda: repo_api.fetch_repository(repository.installation, repository.full_name))
-        except GitHubError as exc:
-            raise PreparationReadFailure(exc) from exc
-        if observed.full_name != repository.full_name:
-            raise AttemptTaskUnavailable("GitHub repository identity 不匹配。")
-        return observed.default_branch
-
     async def require_available_branch(self, job: Job, repository: Repository, branch: str) -> None:
         try:
             await self.read(job, lambda: repo_api.fetch_ref(repository.installation, repository.full_name, branch))

@@ -93,7 +93,7 @@ class QueueConnection:
 @pytest.fixture
 def remote_flow(store, tmp_path, monkeypatch, recording_resources, server_runtime, request):
     """Use the normal coordinator/executor; only GitHub and the coding agent are scripted."""
-    flow = required(ControlService(database=store.database).create_flow("owner/repo", 8, 42))
+    flow = required(ControlService(database=store.database).create_flow("owner/repo", 8, 42, base_branch="trunk"))
     github = RecordingGitHub()
     server = server_runtime(github=github)
     root, remote = managed_seed(tmp_path)
@@ -253,7 +253,7 @@ async def test_cancel_unreceived_dispatch_after_worker_restart(store, remote_flo
         await wait_until(lambda: store.stops.pending("worker-1") is None)
         assert required(store.jobs.get_job(intent.job_id)).started_at is None
         assert required(store.flows.get_flow_execution(flow.id)).released_at is not None
-        other = required(control.create_flow("owner/repo", 9, 42))
+        other = required(control.create_flow("owner/repo", 9, 42, base_branch="trunk"))
         await wait_until(lambda: any(j.kind.value == "initial" and j.started_at for j in store.jobs.list_jobs(other.id)))
         assert stops == [intent.fence()]
 

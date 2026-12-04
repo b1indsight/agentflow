@@ -220,17 +220,6 @@ class JobStore(Repository):
                 "SELECT * FROM jobs WHERE flow_id=%s ORDER BY id", (flow_id,)
             ).fetchall()
 
-    def freeze_workspace_base(self, job: Job, base_branch: str) -> str | None:
-        """Keep checkout and delivery on the same controller-selected branch across dispatch retries."""
-        with self._db.connection() as connection:
-            row = connection.execute(
-                "UPDATE jobs SET payload=jsonb_set(COALESCE(payload,'{}'::jsonb),'{base_branch}',"
-                " to_jsonb(COALESCE(payload->>'base_branch',%s::text)))"
-                " WHERE id=%s AND state='running' AND assignment_token=%s RETURNING payload->>'base_branch' AS branch",
-                (base_branch, job.id, job.assignment_token),
-            ).fetchone()
-        return row["branch"] if row else None
-
     def coding_issue_content(self, initial_id: int) -> str | None:
         """Reuse the first coding job's unmodified Issue input when the owner continues."""
         with self._db.connection() as connection:

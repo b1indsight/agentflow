@@ -179,7 +179,7 @@ async def prepared_initial(store: Store, recording_resources: None, request):
 
     content = getattr(request, "param", None)
     flow = ControlService(database=store.database).create_flow(
-        "owner/repo", None if content is not None else 8, 42, task_content=content,
+        "owner/repo", None if content is not None else 8, 42, task_content=content, base_branch="trunk",
     )
     assert flow is not None
     register_worker(store, "worker-a", repo=flow.repo, epoch="epoch")

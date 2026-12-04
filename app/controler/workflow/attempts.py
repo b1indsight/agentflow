@@ -5,11 +5,7 @@ from __future__ import annotations
 from uuid import uuid4
 
 from app.contracts.protocol import CodingTask, WorkspaceInitTask
-from app.controler.workflow.preparation import (
-    AttemptTaskUnavailable,
-    PreparationReads,
-    PreparationStale,
-)
+from app.controler.workflow.preparation import AttemptTaskUnavailable
 from app.domain.inference_models import InferenceMessage, InferenceTask
 from app.domain.models import (
     Attempt,
@@ -20,7 +16,6 @@ from app.domain.models import (
     JobKind,
     JobState,
 )
-from app.github import GitHubApp
 from app.persistence.agent_inputs import AgentInputStore
 from app.persistence.attempts import AttemptStore
 from app.persistence.database import Database
@@ -64,9 +59,8 @@ class AttemptService:
     def enqueue_initial(self, flow: Flow, payload: dict | None = None) -> Job:
         details = dict(payload or {})
         base = details.get("base_branch") or flow.base_branch
-        if base:
-            task = self.build_workspace_task(flow, base)
-            details.update(base_branch=base, workspace_init=task.model_dump(mode="json"))
+        task = self.build_workspace_task(flow, base)
+        details.update(base_branch=base, workspace_init=task.model_dump(mode="json"))
         return self._jobs.enqueue_job(flow, JobKind.INITIAL, details)
 
     @staticmethod
@@ -82,20 +76,6 @@ class AttemptService:
             job.assigned_worker_id, job.workspace, job.generation
         ):
             raise AttemptTaskUnavailable("Flow execution binding 与 assignment 不匹配。")
-
-    async def resolve_missing_workspace_base(
-        self, job: Job, flow: Flow, *, github: GitHubApp, reads: PreparationReads,
-    ) -> WorkspaceInitTask:
-        """Resolve a checkout for an older Flow or repository event without a recorded base."""
-        repository = reads.repository(flow, github)
-        delivery = self._attempts.get_delivery(flow.id)
-        base_branch = (job.payload or {}).get("base_branch") or flow.base_branch or (delivery.base_branch if delivery else None)
-        if base_branch is None:
-            base_branch = await reads.default_branch(job, repository)
-        frozen_base = self._jobs.freeze_workspace_base(job, base_branch)
-        if frozen_base is None:
-            raise PreparationStale("workspace assignment changed during preparation")
-        return self.build_workspace_task(flow, frozen_base)
 
     def load_coding_task(self, job: Job, flow: Flow) -> CodingTask:
         """Load the queued task and verify its identity against the assigned workspace."""

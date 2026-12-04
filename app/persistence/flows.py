@@ -88,7 +88,7 @@ class FlowStore(Repository):
             return required(cursor.execute(
                 "INSERT INTO flows(repo, issue_number, installation_id, task_content, base_branch, state,"
                 " created_at, updated_at) VALUES (%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *",
-                (repo, issue_number, installation_id, task_content, base_branch,
+                (repo, issue_number, installation_id, task_content, (base_branch or "").strip() or "main",
                  decide_flow_state(None, FlowEvent.CREATED, archive_reason=None), now, now),
             ).fetchone())
 

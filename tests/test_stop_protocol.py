@@ -376,7 +376,7 @@ async def test_gateway_and_worker_cancel_over_duplex_protocol(
     try:
         async with asyncio.timeout(10):
             for issue_number in (1, 2):
-                flow = ControlService(database=store.database).create_flow("owner/repo", issue_number, 1)
+                flow = ControlService(database=store.database).create_flow("owner/repo", issue_number, 1, base_branch="trunk")
                 attempt = store.attempts.get_current_attempt(flow)
                 assert attempt is not None
                 session = ExecutionState(root, flow.id)
@@ -597,7 +597,7 @@ async def test_stop_without_ack_reuses_workspace_and_reconnect_ack_preserves_new
     _git("push", "origin", "trunk", cwd=root / "repos/owner/repo")
     flows = []
     for issue in (1, 2):
-        flow = ControlService(database=store.database).create_flow("owner/repo", issue, 1)
+        flow = ControlService(database=store.database).create_flow("owner/repo", issue, 1, base_branch="trunk")
         flows.append(flow)
     started, successor_dispatched = asyncio.Event(), asyncio.Event()
     executed = []

@@ -15,7 +15,7 @@ from psycopg_pool import ConnectionPool
 from app.domain.models import Flow, Job, utcnow
 from app.persistence.console_schema import CONSOLE_FACTS_VIEW, CONSOLE_NOTIFY, CONSOLE_REFRESH
 from app.persistence.records import Row
-from app.persistence.schema import COLUMN_ADDITIONS, SCHEMAS
+from app.persistence.schema import BASE_BRANCH_UPGRADE, COLUMN_ADDITIONS, SCHEMAS
 
 FLOW_TABLES = frozenset(
     [
@@ -94,6 +94,11 @@ def _pending_schema_updates(connection: Connection[Row], relations: dict[str, st
         ).fetchall() == [{"version": 3}]:
             require_worker_key(connection)
             updates = [ddl for column, ddl in COLUMN_ADDITIONS.items() if column not in columns]
+            if ("flows", "base_branch") not in columns or connection.execute(
+                "SELECT 1 FROM pg_attribute WHERE attrelid='flows'::regclass AND attname='base_branch'"
+                " AND NOT attisdropped AND NOT attnotnull"
+            ).fetchone():
+                updates.extend(BASE_BRANCH_UPGRADE)
             if connection.execute(
                 "SELECT 1 FROM pg_attribute WHERE attrelid='flow_executions'::regclass"
                 " AND attname='repo_identity' AND NOT attisdropped AND attnotnull"

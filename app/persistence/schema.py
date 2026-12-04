@@ -348,9 +348,22 @@ CREATE TABLE IF NOT EXISTS project_projections (
 CREATE INDEX IF NOT EXISTS ix_projects_due ON project_projections(next_at,id) WHERE NOT blocked;
 """
 
+BASE_BRANCH_UPGRADE = (
+    "UPDATE flows SET base_branch='main' WHERE base_branch IS NULL",
+    "ALTER TABLE flows ALTER COLUMN base_branch SET DEFAULT 'main', ALTER COLUMN base_branch SET NOT NULL",
+    """UPDATE jobs j SET payload=COALESCE(j.payload,'{}') || jsonb_build_object(
+        'base_branch', COALESCE(j.payload->>'base_branch',a.delivery_base_branch,f.base_branch),
+        'workspace_init', jsonb_build_object('kind','workspace_init','flow_id',f.id,
+            'attempt_id',a.id,'repo',f.repo,'base_branch',
+            COALESCE(j.payload->>'base_branch',a.delivery_base_branch,f.base_branch)))
+        FROM flows f, attempts a WHERE j.flow_id=f.id AND j.attempt_id=a.id
+        AND j.kind='initial' AND j.state IN ('queued','running') AND j.payload->'workspace_init' IS NULL""",
+)
+
+
 # These declarations also apply to existing v3 databases when the column is absent.
 COLUMN_ADDITIONS = {
-    ("flows", "base_branch"): "ALTER TABLE flows ADD COLUMN IF NOT EXISTS base_branch TEXT",
+    ("flows", "base_branch"): "ALTER TABLE flows ADD COLUMN IF NOT EXISTS base_branch TEXT NOT NULL DEFAULT 'main'",
     ("flow_executions", "repo_identity"): "ALTER TABLE flow_executions ADD COLUMN IF NOT EXISTS repo_identity TEXT",
     ("attempts", "coding_agent"): "ALTER TABLE attempts ADD COLUMN IF NOT EXISTS coding_agent TEXT"
         " CHECK (coding_agent IN ('codex','amp','agy'))",

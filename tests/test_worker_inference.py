@@ -462,12 +462,12 @@ async def test_slow_coding_dispatch_keeps_inference_live(store, remote_flow, mon
         assert not prepare_release.is_set()
         assert store.jobs.get_job(coding.id).dispatch_authorized_at is None
         assert store.jobs.get_job(coding.id).started_at is None
-        assert [call.args[0].kind for call in prepare.await_args_list] == [JobKind.INITIAL]
+        prepare.assert_not_awaited()
         assert not working.done() and not serving.done()
 
         prepare_release.set()
         await wait_until(lambda: store.jobs.get_job(coding.id).state is JobState.DONE)
-        assert [call.args[0].kind for call in prepare.await_args_list] == [JobKind.INITIAL]
+        prepare.assert_not_awaited()
 
 
 async def test_utility_model_settings_apply_to_worker_inference_independently_of_coding_models(
