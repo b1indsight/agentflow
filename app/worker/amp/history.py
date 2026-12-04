@@ -35,9 +35,9 @@ Export = Callable[[str, Callable[[bytes], None]], bool]
 
 
 def record_key(item: HistoryItem) -> str:
-    """Tool identity is shared across formats; only visible text participates in text alignment."""
+    """Only tool calls and results start a new positional segment."""
     if item.call_id is None:
-        return f"{item.role}:{item.content.text}"
+        return "text"
     call = item.call_id
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,38}", call):
         # Keep unusual call IDs inside the wire ID length/alphabet without truncating them.
@@ -96,26 +96,6 @@ class Checkpoint:
     def stamp(self, path: Path) -> None:
         info = path.stat()
         self.size, self.modified = info.st_size, info.st_mtime_ns
-
-
-def align_text(known: list[tuple[str, str]], segment: list[tuple[str, HistoryItem]]) -> dict[int, str]:
-    """A subsequence is unique iff its leftmost and rightmost placements are identical."""
-    def locate(indices: range, reverse: bool) -> dict[int, str]:
-        matches = {}
-        cursor = iter(indices)
-        for key, published in reversed(known) if reverse else known:
-            for i in cursor:
-                if key in (segment[i][0], segment[i][1].id):
-                    matches[i] = published
-                    break
-            else:
-                raise ConversationFailure("history_unreadable")
-        return matches
-
-    first = locate(range(len(segment)), False)
-    if first != locate(range(len(segment) - 1, -1, -1), True):
-        raise ConversationFailure("history_unreadable")
-    return first
 
 
 class AmpTranscript:
@@ -182,38 +162,33 @@ class AmpTranscript:
                 ids = RecordIds(sid, state.anchors, resume=False)
                 known_tools = {k for k, _ in state.anchors if k.startswith(("c-", "r-"))}
                 seen_tools: set[str] = set()
-                position = byte_count = 0
-                segment: list[tuple[str, HistoryItem]] = []
+                pending = iter(state.anchors)
+                expected = next(pending, None)
+                in_known_segment = True  # Text before the first tool belongs to the start segment.
+                byte_count = 0
 
-                def save_item(key: str, item: HistoryItem, published: str | None) -> None:
+                def save_item(key: str, item: HistoryItem, match: tuple[str, str] | None) -> None:
                     native = item.id
                     # Export-only legacy sessions may already have native IDs in Control.
-                    ids.assign(item, key, published or (native if not state.anchors else None))
+                    ids.assign(item, key, match[1] if match else (native if not state.anchors else None))
                     if protected := state.protected.get(item.id):
-                        item = HistoryItem.model_validate_json(protected)
+                        saved = HistoryItem.model_validate_json(protected)
+                        # Never move a saved redaction onto unrelated text at the same position.
+                        if item.call_id is None and match and match[0] != native:
+                            same_preview = saved.content == item.content or (
+                                saved.truncated and item.content.text.startswith(saved.content.text)
+                            )
+                            if saved.role != item.role or not same_preview:
+                                raise ConversationFailure("history_unreadable")
+                        item = saved
                     fit_history_item(item, MAX_PAGE - 1)  # The stored JSONL row includes a newline.
                     replacement.remember(native if item.call_id is None else key, item)
                     candidate.write(item.model_dump_json().encode() + b"\n")
                     if candidate.tell() > MAX_RECOVERY:
                         raise ConversationFailure("history_limit")
 
-                def flush(boundary: str | None) -> None:
-                    """Between common tool anchors, earliest and latest ordered matches must agree."""
-                    nonlocal position
-                    end = position
-                    while end < len(state.anchors) and state.anchors[end][0] not in known_tools:
-                        end += 1
-                    expected = state.anchors[end][0] if end < len(state.anchors) else None
-                    if boundary != expected:
-                        raise ConversationFailure("history_unreadable")
-                    first = align_text(state.anchors[position:end], segment)
-                    for i, (key, item) in enumerate(segment):
-                        save_item(key, item, first.get(i))
-                    segment.clear()
-                    position = end
-
                 def message(row: dict) -> None:
-                    nonlocal position, byte_count
+                    nonlocal expected, in_known_segment, byte_count
                     public, unknown = self.project(row, sid, ())
                     replacement.unsupported |= unknown
                     for item in public:
@@ -225,14 +200,15 @@ class AmpTranscript:
                             if key in seen_tools:
                                 raise ConversationFailure("history_unreadable")
                             seen_tools.add(key)
-                        if key in known_tools:
-                            flush(key)
-                            save_item(key, item, state.anchors[position][1])
-                            position += 1
-                        elif position == len(state.anchors):
-                            save_item(key, item, None)
+                            in_known_segment = key in known_tools
+                            if in_known_segment and (expected is None or expected[0] != key):
+                                raise ConversationFailure("history_unreadable")
+                            matches = in_known_segment
                         else:
-                            segment.append((key, item))
+                            matches = in_known_segment and expected is not None and expected[0] not in known_tools
+                        save_item(key, item, expected if matches else None)
+                        if matches:
+                            expected = next(pending, None)
 
                 if not read_export(sid, self.export, message):
                     if stamp is not None or path.exists():
@@ -240,7 +216,8 @@ class AmpTranscript:
                     if query.cursor:
                         raise ConversationFailure("cursor_invalid")
                     return HistoryPage(session_id=sid, status="not_found")
-                flush(None)
+                if expected is not None:
+                    raise ConversationFailure("history_unreadable")
                 candidate.flush()
                 os.fsync(candidate.fileno())
                 candidate.close()

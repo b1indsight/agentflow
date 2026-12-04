@@ -114,16 +114,14 @@ async def test_amp_backfill_matches_call_and_result_before_assigning_text_offset
     call = rows.pop(1)  # A result alone cannot cover the missing call with the same TU ID.
     with pytest.raises(ConversationFailure, match='history_unreadable'):
         await asyncio.to_thread(agent.read_history, query)
-    rows.insert(1, call)
-    rows.insert(-1, dict(rows[-1], protocolMessageID='extra'))  # two equally plausible C's
-    with pytest.raises(ConversationFailure, match='history_unreadable'):
-        await asyncio.to_thread(agent.read_history, query)
     assert path.read_bytes() == b''.join(damaged[:-1])
-    rows[-2]['content'] = [{'type': 'text', 'text': 'B'}]
+    rows.insert(1, call)
+    # The second text slot keeps its ID even when its body changes to a duplicate of the first.
+    rows.insert(-1, dict(rows[-2], protocolMessageID='extra'))
     repaired = (await asyncio.to_thread(agent.read_history, query)).items
-    assert [i.id for i in repaired[:4] + repaired[-1:]] == [i.id for i in original]
-    assert [i.content.text for i in repaired[3:]] == ['A', 'B', 'C']
-    assert [i.id for i in repaired[3:]] == [f'{THREAD}:r-TU-X/{n}' for n in (0, 2, 1)]
+    assert [i.id for i in repaired[:-1]] == [i.id for i in original]
+    assert [i.content.text for i in repaired[3:]] == ['A', 'A', 'C']
+    assert [i.id for i in repaired[3:]] == [f'{THREAD}:r-TU-X/{n}' for n in range(3)]
     assert repaired[1].id == f'{THREAD}:c-TU-X' and repaired[2].id == f'{THREAD}:r-TU-X'
     assert secret.encode() not in path.read_bytes()
     assert repaired[2].content == original[2].content
