@@ -582,15 +582,15 @@ async def test_revision_preparation_failure_is_persisted_and_explicitly_retryabl
 ):
     flow, job, task, _github, subject = pending_revision
 
-    async def unavailable(resource, *args, **kwargs):
-        raise GitHubError(GitHubErrorKind.NOT_FOUND, "fetch_ref", status_code=404)
+    async def unavailable(pr):
+        raise GitHubError(GitHubErrorKind.NOT_FOUND, "get_pull_request", status_code=404)
 
     with monkeypatch.context() as patch:
-        patch.setattr(repo_api, "fetch_ref", unavailable)
+        patch.setattr(PullRequest, "refetch", unavailable)
         assert await subject.prepare_for_assignment(job, "worker-a", "token", "epoch") is JobState.FAILED
     failed = store.jobs.get_job(job.id)
     assert failed.state is JobState.FAILED and failed.result_applied_at is not None
-    assert "fetch_ref" in failed.last_error
+    assert "get_pull_request" in failed.last_error
     assert store.flows.get_flow(flow.id).state is FlowState.BLOCKED
     assert store.flows.get_attempt(task.attempt_id).revision_cycles == 0
     ControlService(

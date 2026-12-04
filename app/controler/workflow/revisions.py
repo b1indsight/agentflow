@@ -100,9 +100,6 @@ async def prepare_revision(
             or remote.repo != flow.repo or remote.number != delivery.pr_number
             or remote.state != "open" or remote.merged
             or remote.head_repository != flow.repo or remote.head_branch != delivery.branch)
-        if not mismatch and purpose == "revise":
-            ref = await reads.read(job, lambda: repo_api.fetch_ref(installation, flow.repo, delivery.branch))
-            mismatch = ref.branch != delivery.branch
         if not mismatch:
             task_content = "" if retry_status is not None else await reads.task_content(job, flow, repository)
     except GitHubError as exc:
