@@ -284,14 +284,20 @@ test("workspace diff shares the PR row and links the repository", async ({
     { ...blockedFlow, ...flow, workspace_diff: snapshot },
   ]);
   const firstHeader =
-    "diff --git a/first.ts b/first.ts\n--- a/first.ts\n+++ b/first.ts\n";
+    "diff --git a/app/controler/workflow/effects.py b/app/controler/workflow/effects.py\n--- a/app/controler/workflow/effects.py\n+++ b/app/controler/workflow/effects.py\n";
   const secondHeader =
     "diff --git a/second.py b/second.py\n--- a/second.py\n+++ b/second.py\n";
   const modeChange =
     "diff --git a/file with spaces b/file with spaces\nold mode 100644\nnew mode 100755\n";
   const replacement = "@@ -1 +1 @@\n-old\n+new\n";
   const initialPatch =
-    firstHeader + replacement + secondHeader + replacement + modeChange;
+    firstHeader +
+    "@@ -1,12 +1,12 @@\n" +
+    "-old\n".repeat(12) +
+    "+new\n".repeat(12) +
+    secondHeader +
+    replacement +
+    modeChange;
   const longHunk =
     "@@ -0,0 +1,2100 @@\n" +
     Array.from({ length: 2100 }, (_, i) => `+line ${i + 1}\n`).join("");
@@ -330,15 +336,38 @@ test("workspace diff shares the PR row and links the repository", async ({
     patch = initialPatch;
     await badge.click();
     const cards = page.locator(".workspace-diff-card");
+    await expect(badge).toHaveText("+0−0~2");
+    await expect(cards.locator(".diff-window")).toHaveCount(2);
+    await expect(cards.nth(1).locator(".diff-code-insert")).toHaveText("new");
+    // A collapsed file keeps its own counts and leaves the adjacent diff readable.
+    const first = cards.first();
+    const toggle = first.getByRole("button");
+    await toggle.focus();
+    await toggle.press("Space");
+    await expect(toggle).toHaveAttribute("aria-expanded", "false");
+    await expect(first.locator(".diff-window")).toHaveCount(0);
+    await expect(first.locator(".added")).toHaveText("+12");
+    await expect(first.locator(".deleted")).toHaveText("−12");
     await expect(cards.getByRole("heading")).toHaveText([
-      "first.ts",
+      "app/controler/workflow/effects.py",
       "second.py",
       "file with spaces",
     ]);
-    await expect(badge).toHaveText("+0−0~2");
-    await expect(cards.locator(".diff-window")).toHaveCount(2);
     await expect(cards.nth(2)).toContainText("new mode 100755");
-    await expect(cards.nth(1).locator(".diff-code-insert")).toHaveText("new");
+    const blocks = first.locator(".diffstat-blocks");
+    await expect(blocks).toBeVisible();
+    await expect(blocks.locator("span")).toHaveCount(5);
+    await expect(blocks.locator(".diffstat-add")).toHaveCount(2);
+    await expect(blocks.locator(".diffstat-delete")).toHaveCount(2);
+    await first.locator("header").screenshot({
+      path: `../../../.amp/in/artifacts/workspace-diff-collapsed-header-${width}.png`,
+    });
+    await expect(cards.nth(1).locator(".diff-window")).toBeVisible();
+    await toggle.press("Enter");
+    await expect(first.locator(".diff-window")).toBeVisible();
+    await first.locator("header").screenshot({
+      path: `../../../.amp/in/artifacts/workspace-diff-expanded-file-${width}.png`,
+    });
     patch = refreshedPatch;
     await badge.click();
     await expect(cards.nth(1).locator(".diff-code-insert")).toHaveCount(0);
@@ -3722,11 +3751,11 @@ test("thread comments show archived code context automatically with optional lin
   await expect(diff.locator(".diff-gutter-insert").last()).toHaveText("96");
   await expect(diff.locator(".diff-code-delete")).toHaveCSS(
     "background-color",
-    "rgb(255, 235, 233)",
+    "rgba(255, 82, 102, 0.15)",
   );
   await expect(diff.locator(".diff-code-insert")).toHaveCSS(
     "background-color",
-    "rgb(218, 251, 225)",
+    "rgba(26, 255, 91, 0.15)",
   );
   // One inline edit can span several syntax tokens.
   expect(
