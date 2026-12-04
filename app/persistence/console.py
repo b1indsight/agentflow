@@ -17,7 +17,6 @@ from app.contracts.console import (
     RepositoryPage,
     SourceStatus,
 )
-from app.domain.models import WorkspaceBinding
 from app.persistence.cursor import Cursor
 from app.persistence.records import Row
 from app.persistence.repository import Repository
@@ -297,19 +296,6 @@ class ConsoleStore(Repository):
             next_condition=condition,
             sources=self.sources(flow_id),
         )
-
-    def diff_binding(self, flow_id: int) -> tuple[str, WorkspaceBinding]:
-        """Resolve the current worker and allocation in one database read."""
-        with self._db.connection() as connection:
-            row = connection.execute(
-                "SELECT f.repo,x.worker_id,x.workspace,x.generation FROM flows f"
-                " JOIN flow_executions x ON x.flow_id=f.id WHERE f.id=%s"
-                " AND NOT f.history_only AND x.released_at IS NULL", (flow_id,),
-            ).fetchone()
-        if row is None:
-            raise ConsoleFailure("workspace_unavailable", 410)
-        return row["worker_id"], WorkspaceBinding(repository=row["repo"], slot_id=row["workspace"],
-                                                  flow_id=flow_id, generation=row["generation"])
 
     def sources(self, flow_id: int) -> list[SourceStatus]:
         """Summarize all child connections without hiding coverage behind a row limit."""

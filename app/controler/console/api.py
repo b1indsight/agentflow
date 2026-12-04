@@ -45,7 +45,12 @@ from app.contracts.protocol import (
 from app.controler.runtime import ServerRuntime
 from app.controler.workers.catalog import read_catalog
 from app.controler.workflow.service import AgentTaskRejected, ControlService, RetryRejected
-from app.domain.models import MAX_WORKSPACE_DIFF_BYTES, CodingModelSettings, WorkspacePatch
+from app.domain.models import (
+    MAX_WORKSPACE_DIFF_BYTES,
+    CodingModelSettings,
+    WorkspaceBinding,
+    WorkspacePatch,
+)
 from app.github import GitHubError, GitHubErrorKind, Issue, Repository
 from app.github import repositories as repo_api
 from app.persistence.activity import ActivityStore
@@ -165,7 +170,19 @@ async def detail(request: Request, flow_id: FlowId, sync: bool = True) -> FlowDe
 async def workspace_patch(request: Request, flow_id: FlowId) -> WorkspacePatch:
     """Read the live allocation at click time. Only the controller supplies the ownership fence."""
     runtime: ServerRuntime = request.app.state.runtime
-    worker_id, binding = await runtime.console.db(partial(ConsoleStore(runtime.database).diff_binding, flow_id))
+
+    def destination() -> tuple[str, WorkspaceBinding]:
+        with runtime.database.read_snapshot() as tx:
+            flows = FlowStore(tx)
+            flow = flows.get_flow(flow_id)
+            execution = flows.get_flow_execution(flow_id)
+            if flow is None or flow.history_only or execution is None or execution.released_at is not None:
+                raise ConsoleFailure("workspace_unavailable", 410)
+            return execution.worker_id, WorkspaceBinding(
+                repository=flow.repo, flow_id=flow_id, slot_id=execution.workspace, generation=execution.generation,
+            )
+
+    worker_id, binding = await runtime.console.db(destination)
     peer = runtime.gateway.get(worker_id)
     if peer is None or peer.session.epoch is None:
         raise ConsoleFailure("worker_unavailable", 503)
