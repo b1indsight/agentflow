@@ -113,7 +113,7 @@ _CODING_BACKENDS = {"app.worker.agy", "app.worker.amp", "app.worker.bub", "app.w
     ("worker/codex", {"fastapi"} | (_CODING_BACKENDS - {"app.worker.codex"})),
     ("controler/workflow/lifecycle.py", {"app.controler.workflow.results", "app.controler.workflow.effects",
                                         "app.controler.workflow.service", "app.controler.workflow.tools"}),
-    ("controler/workflow/initial_task_service.py", {"app.controler"}),
+    ("controler/workflow/attempts.py", {"app.controler"}),
     ("controler/workflow/initial.py", {"app.controler"}),
     ("controler/workflow/preparation.py", {"app.controler"}),
     ("controler/workflow/plans.py", {"app.controler"}),
@@ -139,7 +139,7 @@ def test_packages_keep_responsibility_boundaries(package: str, forbidden: set[st
     if github_layer:
         # The public facade also re-exports the higher-level resources.
         assert "app.github" not in modules
-    if package in {"controler/workflow/initial.py", "controler/workflow/initial_task_service.py"}:
+    if package in {"controler/workflow/initial.py", "controler/workflow/attempts.py"}:
         # Task preparation and result planning must stay independent of the job coordinator.
         leaves = {"app.controler.workflow.preparation", "app.controler.workflow.plans"}
         modules = {module for module in modules if not contains_forbidden({module}, leaves)}

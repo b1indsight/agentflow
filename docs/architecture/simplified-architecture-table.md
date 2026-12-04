@@ -14,7 +14,7 @@ flowchart TD
     create["FlowService.create_flow<br/>查重并写入 Flow"]
     attempt["AttemptService.create_attempt<br/>创建并选定本轮 Attempt"]
     initial["JobStore.enqueue_job<br/>为当前 Attempt 写入 INITIAL Job"]
-    dispatch["ServerCallbacks 通过 AssignmentStore 领取 Job<br/>JobCoordinator 调用对应的准备逻辑<br/>首轮由 InitialTaskService 组装任务，控制端发送 Assignment"]
+    dispatch["ServerCallbacks 通过 AssignmentStore 领取 Job<br/>JobCoordinator 调用对应的准备逻辑<br/>首轮由 AttemptService 组装任务，控制端发送 Assignment"]
     run["WorkerStateCallbacks 接收分配<br/>WorkerExecutor 在绑定工作区调用 CodingAgent"]
     apply["控制端保存 Job 终态<br/>ResultApplication.apply 核验并应用结果"]
     waiting["Flow 进入 review<br/>FlowDelivery 为 waiting，等待用户输入"]
@@ -61,7 +61,7 @@ flowchart TD
 | 顺序 | 调用方 | 在本次事务里做什么 |
 |---|---|---|
 | 1 | [FlowService.create_flow](../../app/controler/workflow/creation.py#L21) | FlowService 打开事务，按 `(repo, issue_number)` 加锁并查重。已有活跃 Flow 时返回 `None`。 |
-| 2 | FlowService → [AttemptService.create_attempt](../../app/controler/workflow/creation.py#L53) | FlowService 写入 Flow 和随任务提交的图片，再把新 Flow 交给同一事务中的 AttemptService。 |
+| 2 | FlowService → [AttemptService.create_attempt](../../app/controler/workflow/attempts.py#L62) | FlowService 写入 Flow 和随任务提交的图片，再把新 Flow 交给同一事务中的 AttemptService。 |
 | 3 | AttemptService → [AttemptStore.create](../../app/persistence/attempts.py#L13) → [FlowStore.select_attempt](../../app/persistence/flows.py#L93) | AttemptStore 插入本轮记录，并负责轮次查询、编码会话和修订信息。FlowStore 写入 `Flow.current_attempt_id`、创建事实和 Issue 的展示归属。 |
 | 4 | AttemptService → [JobStore.enqueue_job](../../app/persistence/jobs.py#L112) | AttemptService 在创建方法内安排 INITIAL Job。JobStore 核对当前 Attempt 并写入作业。FlowService 完成创建事务后调用入口提供的通知。webhook 将唤醒延后到事件事务提交后，CLI 依靠轮询。 |
 
@@ -77,7 +77,7 @@ flowchart TD
 |---|---|---|---|
 | **文件 RPC · 跨端内部设计**。[控制端会话](../../app/controler/runtime.py#L165)绑定[文件登记](../../app/controler/workers/files.py#L83)，[工作端会话](../../app/worker/runtime.py#L571)绑定[文件读取](../../app/worker/transport/files.py#L25)。 | 两端各维护一个任务集合。第四个任务占满容量，后续请求返回 `query_busy`。任务完成会唤醒会话，由串行驱动发送结果；断线还要取消并等待全部任务。改动其中一个时，需要在另一端逐项核对。 | 将任务集合、唤醒、取出已完成结果和关闭操作交给通信层的同一个对象，每个会话独立持有实例。登记鉴权、读取文件、消息封装和错误码仍由各端负责。继续在驱动中发回复，保留容量限制和会话关闭时的清理顺序。 | 对两端分别挂起四项操作，验证第五项被拒、完成后容量恢复。关闭连接时验证旧结果不能发到新连接，慢文件操作期间作业仍能推进。[慢 I/O 与断连](../../tests/test_file_links.py#L151) · [代理背压](../../tests/test_file_proxy.py#L119) |
 | **原生编码器 · 分步收拢进程 I/O**。[Codex 执行](../../app/worker/codex/__init__.py#L223)自行读管道；[Amp](../../app/worker/amp/__init__.py#L257) 和 [Agy](../../app/worker/agy/__init__.py#L207) 使用[共用执行器](../../app/worker/execution/cli_process.py#L44)。 | 双管道并发读取、空闲计时、输出超限后的排空，以及取消期间等待清理，在两条路径上分别维护。Codex 立即发 KILL；共用执行器先给进程 TERM 宽限期。直接替换会改变取消时序。 | 先共用有界读取和排空操作，再分别验证两种终止顺序。Codex 继续从已捕获的 stdout 恢复线程 ID，从最后消息文件读取答案；Amp 可流式消费 stdout。进程组和临时凭据的生命周期应覆盖清理完成的时刻。 | 分别让 stdout、stderr 超限，核对已有会话 ID 和失败类型；取消后检查子进程已结束，再检查凭据目录被删除。对 Amp 再测流式输出与超时。[Codex 回归](../../tests/test_codex_driver.py#L231) · [Amp 管道测试](../../tests/test_amp_driver.py#L381) |
-| **GitHub 资源 · 模型内部约束**。[首轮准备](../../app/controler/workflow/initial_task_service.py#L91)读取仓库，[修订准备](../../app/controler/workflow/revisions.py#L83)读取评审线程。 | [Repository](../../app/github/repositories.py#L67)、[Issue](../../app/github/issues.py#L168)、[PullRequest](../../app/github/pull_requests.py#L114)、[ProjectItem](../../app/github/projects.py#L213) 和 [ReviewThread](../../app/github/review_threads.py#L94) 各自检查 Pydantic 的已赋值字段集合，防止把未加载的远端事实当成默认值。 | 在已有的[未观测字段定义](../../app/github/_fields.py)旁集中属性访问判断。保持各资源的错误提示、绑定对象与校验规则，尤其要区分显式读到的 `null` 和未返回的字段。 | 同一字段分别用缺省、显式空值和实际值构造，核对读取结果与异常，再比对持久化 JSON 的字段顺序。[部分 PR 与序列化回归](../../tests/test_github_client.py#L368) |
+| **GitHub 资源 · 模型内部约束**。[首轮准备](../../app/controler/workflow/attempts.py#L99)读取仓库，[修订准备](../../app/controler/workflow/revisions.py#L83)读取评审线程。 | [Repository](../../app/github/repositories.py#L67)、[Issue](../../app/github/issues.py#L168)、[PullRequest](../../app/github/pull_requests.py#L114)、[ProjectItem](../../app/github/projects.py#L213) 和 [ReviewThread](../../app/github/review_threads.py#L94) 各自检查 Pydantic 的已赋值字段集合，防止把未加载的远端事实当成默认值。 | 在已有的[未观测字段定义](../../app/github/_fields.py)旁集中属性访问判断。保持各资源的错误提示、绑定对象与校验规则，尤其要区分显式读到的 `null` 和未返回的字段。 | 同一字段分别用缺省、显式空值和实际值构造，核对读取结果与异常，再比对持久化 JSON 的字段顺序。[部分 PR 与序列化回归](../../tests/test_github_client.py#L368) |
 | **新建 Flow · 局部界面状态**。[创建对话框](../../app/controler/web/CreateFlow.tsx#L54)通过 [getFlowTargets](../../app/controler/web/api.ts#L248)读取目标仓库。 | 每次成功读取后，组件分别更新 `next`、`more`、`loaded`。[服务端](../../app/controler/console/api.py#L111)从同一个后续游标生成 `next_cursor` 和 `has_more`。数量为零的中间页也可能有下一页。 | 用一个可区分“尚未加载／已加载到末页／有后续游标”的分页值驱动按钮与提示。保留在途请求和错误状态，使重新加载失败时仍能显示旧清单、保留选择并用原方式重试。HTTP 响应字段可保持兼容。 | 走过空首页、空中间页和空末页，检查发出的游标、重试按钮和已选仓库。现有[浏览器用例](../../app/controler/web/e2e/console.spec.ts#L6731)已构造这些路径。 |
 | **控制台 HTTP 错误 · 局部实现**。[通用 JSON 请求](../../app/controler/web/api.ts#L29)与[文件预览读取](../../app/controler/web/files.ts#L86)都向调用方抛出 `ApiError`。 | 两处分别解析失败响应的 `detail`，代理返回空响应或非 JSON 时用 HTTP 状态回退。错误格式变动要同步两处。 | 共用失败响应到 `ApiError` 的转换。成功分支各自保留 JSON 解码或文件字节流读取；文件分支先处理 ETag 命中的 304，再进入通用失败处理。 | 两条路径分别返回带 `detail` 的错误和无正文的 503，核对提示与状态码；文件路径另测 304、取消与 512 KiB 上限。[文件读取测试](../../app/controler/web/files.test.tsx#L41) · [API 测试](../../app/controler/web/api.test.tsx) |
 

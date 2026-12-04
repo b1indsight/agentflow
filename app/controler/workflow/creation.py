@@ -5,12 +5,11 @@ from collections.abc import Callable
 from loguru import logger
 
 from app.contracts.input_images import attach_refs
-from app.domain.models import CodingBackend, Flow, JobKind
+from app.controler.workflow.attempts import AttemptService
+from app.domain.models import CodingBackend, Flow
 from app.persistence.agent_inputs import AgentInputStore
-from app.persistence.attempts import AttemptStore
 from app.persistence.database import Database
 from app.persistence.flows import FlowStore
-from app.persistence.jobs import JobStore
 
 
 class FlowService:
@@ -40,21 +39,4 @@ class FlowService:
         if self.jobs_available is not None:
             self.jobs_available()
         logger.info("flow {} created (queued) for {}", flow.id, repo)
-        return flow
-
-
-class AttemptService:
-    def __init__(self, tx: Database) -> None:
-        self.tx = tx
-        self.attempts = AttemptStore(tx)
-        self.flows = FlowStore(tx)
-        self.jobs = JobStore(tx)
-
-    def create_attempt(self, flow: Flow, *, coding_agent: CodingBackend | None = None) -> Flow:
-        """Select a new Attempt, enqueue its INITIAL job and return the updated Flow."""
-        started_at = flow.created_at if flow.current_attempt_id is None else self.tx.now()
-        attempt = self.attempts.create(flow.id, coding_agent=coding_agent, created_at=started_at)
-        flow = self.flows.select_attempt(flow, attempt)
-        payload = {"issue_number": flow.issue_number} if flow.issue_number is not None else None
-        self.jobs.enqueue_job(flow, JobKind.INITIAL, payload)
         return flow

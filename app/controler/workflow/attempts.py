@@ -1,4 +1,4 @@
-"""Workflow service for resolving the initial coding task of an Attempt."""
+"""Create workflow Attempts and prepare their initial coding tasks."""
 
 from __future__ import annotations
 
@@ -15,9 +15,11 @@ from app.controler.workflow.preparation import (
 from app.domain.inference_models import InferenceMessage, InferenceTask
 from app.domain.json import strict_json
 from app.domain.models import (
+    CodingBackend,
     DeliveryState,
     Flow,
     Job,
+    JobKind,
     JobState,
 )
 from app.github import GitHubApp, GitHubError, GitHubErrorKind
@@ -47,23 +49,29 @@ class InitialTaskUnavailable(Exception):
     """A required workflow input is invalid and this initial task cannot run."""
 
 
-class InitialTaskService:
-    """Prepare an INITIAL task and its shared title/branch inference without holding I/O locks."""
+class AttemptService:
+    """Start Attempts atomically and resolve their initial task at dispatch time."""
 
-    def __init__(
-        self, github: GitHubApp, *, database: Database, reads: PreparationReads,
-        apply_result: Callable[[int], Awaitable[JobState]],
-    ) -> None:
-        self._github = github
+    def __init__(self, database: Database) -> None:
         self._database = database
-        self._reads = reads
-        self._apply_result = apply_result
         self._flows = FlowStore(database)
         self._deliveries = DeliveryStore(database)
         self._jobs = JobStore(database)
         self._inference = InferenceStore(database)
 
-    async def build_task(self, job: Job, flow: Flow) -> InitialTask | None:
+    def create_attempt(self, flow: Flow, *, coding_agent: CodingBackend | None = None) -> Flow:
+        """Select a new Attempt, enqueue its INITIAL job and return the updated Flow."""
+        started_at = flow.created_at if flow.current_attempt_id is None else self._database.now()
+        attempt = AttemptStore(self._database).create(flow.id, coding_agent=coding_agent, created_at=started_at)
+        flow = self._flows.select_attempt(flow, attempt)
+        payload = {"issue_number": flow.issue_number} if flow.issue_number is not None else None
+        self._jobs.enqueue_job(flow, JobKind.INITIAL, payload)
+        return flow
+
+    async def build_initial_task(
+        self, job: Job, flow: Flow, *, github: GitHubApp, reads: PreparationReads,
+        apply_result: Callable[[int], Awaitable[JobState]],
+    ) -> InitialTask | None:
         """Build the task, returning None if the Attempt retired during preparation."""
         if flow.installation_id is None:
             raise InitialTaskUnavailable("Flow 缺少 GitHub installation。")
@@ -87,9 +95,9 @@ class InitialTaskService:
             delivery = deliveries_tx.get_delivery(fresh.id)
             flow = fresh
         try:
-            installation = self._github.installation(installation_id)
-            repository = await self._reads.read(job, lambda: repo_api.fetch_repository(installation, flow.repo))
-            task_content = await self._reads.task_content(job, flow, repository)
+            installation = github.installation(installation_id)
+            repository = await reads.read(job, lambda: repo_api.fetch_repository(installation, flow.repo))
+            task_content = await reads.task_content(job, flow, repository)
         except GitHubError as exc:
             raise PreparationReadFailure(exc) from exc
         if repository.full_name != flow.repo:
@@ -99,14 +107,14 @@ class InitialTaskService:
                 naming_job_id = self._ensure_naming(flow, job, task_content)
             except ValueError as exc:
                 raise InitialTaskUnavailable("Flow title/branch naming could not be queued") from exc
-            branch = await self._await_naming(job, flow, naming_job_id)
+            branch = await self._await_naming(job, flow, naming_job_id, apply_result)
             if branch is None:
                 return None
         else:
             branch = delivery.branch
         if delivery is None or delivery.base_branch is None:
             try:
-                await self._reads.read(job, lambda: repo_api.fetch_ref(installation, flow.repo, branch))
+                await reads.read(job, lambda: repo_api.fetch_ref(installation, flow.repo, branch))
             except GitHubError as error:
                 if error.kind is not GitHubErrorKind.NOT_FOUND:
                     raise PreparationReadFailure(error) from error
@@ -195,7 +203,9 @@ class InitialTaskService:
             self._flows.using(tx).set_title_job(flow.id, naming.id)
             return naming.id
 
-    async def _await_naming(self, job: Job, flow: Flow, naming_job_id: int) -> str | None:
+    async def _await_naming(
+        self, job: Job, flow: Flow, naming_job_id: int, apply_result: Callable[[int], Awaitable[JobState]],
+    ) -> str | None:
         """Wait without holding workflow locks or the connection's inference lane."""
         while True:
             fresh = self._flows.get_flow(flow.id)
@@ -205,7 +215,7 @@ class InitialTaskService:
             naming = self._jobs.get_job(naming_job_id)
             assert naming is not None and naming.inference is not None
             if naming.result_received_at is not None and naming.result_applied_at is None:
-                await self._apply_result(naming.id)
+                await apply_result(naming.id)
                 continue
             if naming.state is JobState.DONE:
                 result = InferenceResult.model_validate(naming.result_payload)

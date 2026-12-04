@@ -18,7 +18,7 @@ from app.contracts.protocol import (
 from app.controler.config import ServerSettings
 from app.controler.review.context import build_review_context
 from app.controler.workflow.archive import prepare_archive
-from app.controler.workflow.initial_task_service import InitialTaskService, InitialTaskUnavailable
+from app.controler.workflow.attempts import AttemptService, InitialTaskUnavailable
 from app.controler.workflow.preparation import (
     PreparationReadFailure,
     PreparationReads,
@@ -77,9 +77,7 @@ class JobCoordinator:
         self.settings = settings
         self.plugins = plugins or get_plugin_manager()
         self.results = results
-        self.initial_tasks = InitialTaskService(
-            github, database=database, reads=self.reads, apply_result=results.apply,
-        )
+        self.attempt_service = AttemptService(database)
 
     async def triage(self, batch: ReviewBatch, judge: Judge) -> None:
         """Resolve feedback into an answer/revise worker task or a wait/ignore decision."""
@@ -239,7 +237,9 @@ class JobCoordinator:
 
         if job.kind is JobKind.INITIAL:
             try:
-                task = await self.initial_tasks.build_task(job, flow)
+                task = await self.attempt_service.build_initial_task(
+                    job, flow, github=self.github, reads=self.reads, apply_result=self.results.apply,
+                )
             except InitialTaskUnavailable as exc:
                 await self.fail(job, str(exc))
                 return JobState.FAILED

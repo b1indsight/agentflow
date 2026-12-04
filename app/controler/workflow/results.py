@@ -27,9 +27,9 @@ from app.contracts.result_models import (
 )
 from app.controler.config import ServerSettings
 from app.controler.workflow.archive import archive_plan, merge_notice_plan, verify_archive
+from app.controler.workflow.attempts import BRANCH_SLUG_PATTERN
 from app.controler.workflow.effects import ResultEffects
 from app.controler.workflow.initial import initial_plan
-from app.controler.workflow.initial_task_service import BRANCH_SLUG_PATTERN
 from app.controler.workflow.plans import coding_failure_status, delivered_pr_number, failed_plan
 from app.controler.workflow.revisions import frozen_revision, revision_plan, verify_revision_result
 from app.domain.flow_policy import FlowEvent

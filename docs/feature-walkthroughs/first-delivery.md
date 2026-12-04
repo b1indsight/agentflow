@@ -43,7 +43,7 @@ await inspectDelivery();
 
 [Issue 的处理方法 `_on_issues`](../../app/controler/events/router.py#L60-L76) 从标签事件取仓库名、Issue 号和安装 ID，核对标签和操作者；不在允许名单内，方法就返回，不创建 Flow。控制台走[另一个入口 `create_flow`](../../app/controler/console/api.py#L225-L253)：先异步向 GitHub 核对仓库、按需读取 Issue，再把正文和附件一起交给 `ControlService.create_flow`。两条路在[同一段事务](../../app/controler/workflow/service.py#L106-L130)汇合：写入 Flow、保存附件、排入首个 `INITIAL` 作业，成功才通知调度。若同一 Issue 已有活跃 Flow，服务返回 `None`，控制台报 `flow_conflict`；没有 Issue 号的两次独立创建不按正文去重。
 
-有 worker 可用时，[连接上的 `poll`](../../app/controler/workers/callbacks.py#L325-L335)用 worker ID、分配令牌和当前连接向 `assign_job` 领取作业，取不到就结束本次查找，取到才异步准备。[`InitialTaskService.build_task(job, flow)`](../../app/controler/workflow/initial_task_service.py#L66)先确认作业属于本轮、工作区仍归这台 worker，再读任务正文和远端仓库；首次开工还要等分支命名结果。[返回 `InitialTask` 前](../../app/controler/workflow/initial_task_service.py#L110)，它查询远端同名分支，并在锁内再次确认 Attempt、记下目标分支、合入已登记的要求。
+有 worker 可用时，[连接上的 `poll`](../../app/controler/workers/callbacks.py#L325-L335)用 worker ID、分配令牌和当前连接向 `assign_job` 领取作业，取不到就结束本次查找，取到才异步准备。[`AttemptService.build_initial_task`](../../app/controler/workflow/attempts.py#L71)先确认作业属于本轮、工作区仍归这台 worker，再读任务正文和远端仓库；首次开工还要等分支命名结果。[返回 `InitialTask` 前](../../app/controler/workflow/attempts.py#L117)，它查询远端同名分支，并在锁内再次确认 Attempt、记下目标分支、合入已登记的要求。
 
 准备好后，[`_on_prepared`](../../app/controler/workers/callbacks.py#L818-L840)检查是否仍允许派发，才发出带任务及工作区身份的 `worker.execute`。工作端的 [`on_execute`](../../app/worker/transport/state.py#L324-L345)读取本地执行记录；若已开始过，重收同一指令不会再启一个 Agent。
 
