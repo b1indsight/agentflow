@@ -37,7 +37,7 @@ def archive(store: Store, flow: Flow) -> Flow:
 def test_foreign_worker_attempt_cannot_publish_or_advance_checkpoint(store):
     flow = store.flows.create_flow("owner/repo", 7, 42)
     foreign = store.flows.create_flow("owner/repo", 8, 42)
-    attempt = store.flows.get_current_attempt(foreign)
+    attempt = store.attempts.get_current_attempt(foreign)
     assert attempt is not None
     with store.connection() as connection:
         connection.execute("UPDATE console_sync SET pending=(source='worker' AND flow_id=%s)", (flow.id,))

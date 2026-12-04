@@ -162,7 +162,7 @@ async def test_core_pass_requires_three_verified_heads_and_matching_merge(
     gh = FakeGitHub()
     gh.issue = 7
     flow = store.flows.create_flow("owner/smoke", 7, 42)
-    attempt = store.flows.get_current_attempt(flow)
+    attempt = store.attempts.get_current_attempt(flow)
     assert attempt is not None
     delivery = store.deliveries.get_or_create_delivery(flow.required_attempt_id, "flow/7")
     delivery.state, delivery.pr_number = DeliveryState.OPEN, 8
@@ -182,7 +182,7 @@ async def test_core_pass_requires_three_verified_heads_and_matching_merge(
         smoke.ensure_issue()
         for revisions, letter in enumerate(["a", "b", "c"]):
             attempt.revision_cycles = revisions
-            store.flows.update_attempt(attempt)
+            store.attempts.update_attempt(attempt)
             delivery.head_sha = remote.head.sha = letter*40
             if letter == "c":
                 delivery.state = DeliveryState.MERGED

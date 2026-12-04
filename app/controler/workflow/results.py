@@ -49,6 +49,7 @@ from app.domain.review_models import BatchState
 from app.github import GitHubApp
 from app.github.console import Observation
 from app.persistence.activity import ActivityStore
+from app.persistence.attempts import AttemptStore
 from app.persistence.database import Database
 from app.persistence.deliveries import DeliveryStore
 from app.persistence.flows import FlowStore
@@ -327,7 +328,7 @@ class ResultApplication:
             result_digest=job.result_digest,
         ).terminal
         assert job.attempt_id is not None  # Non-inference jobs always belong to an Attempt.
-        attempt = flows_tx.get_attempt(job.attempt_id)
+        attempt = AttemptStore(tx).get_attempt(job.attempt_id)
         base = ResultPlan(
             job_id=job.id,
             flow_id=flow.id,
@@ -427,7 +428,8 @@ class ResultApplication:
         delivery = deliveries_tx.get_delivery(flow.id)
         retired = delivery is not None and delivery.supersedes(job.kind)
         if plan.run is not None and plan.attempt_id is not None:
-            attempt = flows_tx.get_attempt(plan.attempt_id)
+            attempts = AttemptStore(tx)
+            attempt = attempts.get_attempt(plan.attempt_id)
             if attempt is None:
                 raise ValueError("result attempt disappeared")
             if not retired and (plan.run.kind == "initial" or (
@@ -438,7 +440,7 @@ class ResultApplication:
                     attempt.session_generation = plan.revision.session_generation
                     assert plan.revision.output is not None
                     attempt.last_revision_summary = plan.revision.output.summary
-                flows_tx.update_attempt(attempt)
+                attempts.update_attempt(attempt)
         if retired:
             return
         if job.kind is JobKind.ARCHIVE:

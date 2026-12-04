@@ -26,6 +26,7 @@ from app.github import (
     retry_delay,
 )
 from app.persistence.assignments import AssignmentStore
+from app.persistence.attempts import AttemptStore
 from app.persistence.database import Database
 from app.persistence.deliveries import DeliveryStore
 from app.persistence.flows import FlowStore
@@ -49,6 +50,7 @@ class Reconciler:
     ) -> None:
         self.database = database
         self.deliveries = DeliveryStore(database)
+        self.attempts = AttemptStore(database)
         self.flows = FlowStore(database)
         self.jobs = JobStore(database)
         self.reconcile_store = ReconcileStore(database)
@@ -156,7 +158,7 @@ class Reconciler:
                         remote,
                         coding,
                         deliveries=self.deliveries,
-                        flows=self.flows,
+                        attempts=self.attempts,
                     )
             merged = False
             with self.flows.locked(flow.id) as context:
@@ -222,7 +224,7 @@ class Reconciler:
                                 current,
                                 proof,
                                 deliveries=deliveries_tx,
-                                flows=flows_tx,
+                                attempts=self.attempts.using(tx),
                             )
                         elif diagnostic is None:
                             diagnostic = "old executor or result changed during reopen verification"

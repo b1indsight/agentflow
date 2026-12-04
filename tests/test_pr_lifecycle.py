@@ -510,7 +510,7 @@ async def test_initial_close_before_final_commit_keeps_identity_without_authoriz
     ).create_flow("owner/repo", 8, 42)
     register_worker(store, "worker", repo=flow.repo, epoch="epoch")
     job = store.assignments.assign_job("worker", "token", "epoch")
-    attempt = store.flows.get_current_attempt(flow)
+    attempt = store.attempts.get_current_attempt(flow)
     delivery = store.deliveries.get_or_create_delivery(attempt.id, f"flow/{flow.id}")
     delivery.state, delivery.head_sha, delivery.base_branch = DeliveryState.OPENING, "abc123", "trunk"
     delivery.title, delivery.body = "Title", "Body\n\nCloses #8"
@@ -542,7 +542,7 @@ async def test_initial_close_before_final_commit_keeps_identity_without_authoriz
     await check(store, flow, github)
     assert store.deliveries.get_delivery(flow.id).state is DeliveryState.CLOSED
     assert store.flows.get_flow(flow.id).archive_reason is ArchiveReason.ABANDONED
-    assert store.flows.get_current_attempt(flow).codex_session_id is None
+    assert store.attempts.get_current_attempt(flow).codex_session_id is None
 
 
 def test_close_and_queued_retirement_roll_back_together(store, lifecycle_flow, monkeypatch):

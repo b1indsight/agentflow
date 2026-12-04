@@ -8,6 +8,7 @@ from threading import Barrier, Event
 import pytest
 
 from app.contracts.protocol import RevisionTask, Succeeded
+from app.controler.workflow.creation import FlowService
 from app.controler.workflow.service import ControlService
 from app.domain.flow_policy import FlowEvent
 from app.domain.models import (
@@ -281,10 +282,10 @@ def bound_review_flow(store: Store):
     """Bind a review-ready fixture without inventing evidence of remote execution."""
     register_worker(store, "worker-a", repo="owner/repo", epoch="epoch-a")
     flow = store.flows.create_flow("owner/repo", 703, 42)
-    attempt = store.flows.get_current_attempt(flow)
+    attempt = store.attempts.get_current_attempt(flow)
     assert attempt is not None
     attempt.codex_session_id = "session"
-    store.flows.update_attempt(attempt)
+    store.attempts.update_attempt(attempt)
     delivery = store.deliveries.get_or_create_delivery(flow.required_attempt_id, f"flow/{flow.id}")
     delivery.state, delivery.base_branch, delivery.pr_number = DeliveryState.OPEN, "trunk", 17
     delivery.head_sha = "abc123"
@@ -381,3 +382,20 @@ async def test_accepted_result_survives_expired_worker_recovery(
     assert finished is not None and finished.state is JobState.DONE
     execution = store.flows.get_flow_execution(job.flow_id)
     assert execution is not None and execution.released_at is None
+
+
+def test_direct_and_delegated_creation_share_committed_job_notification(store):
+    # A console request and a webhook for the same Issue can arrive in either order.
+    notifications = []
+
+    def notify():
+        flow = store.flows.get_active_flow("owner/repo", 17)
+        assert flow is not None
+        job, = store.jobs.list_jobs(flow.id)
+        assert job.kind is JobKind.INITIAL and job.attempt_id == flow.required_attempt_id
+        notifications.append(job.id)
+
+    flow = FlowService(store.database, jobs_available=notify).create_flow("owner/repo", 17, 42)
+    assert flow is not None
+    assert ControlService(database=store.database, jobs_available=notify).create_flow("owner/repo", 17, 42) is None
+    assert len(notifications) == 1

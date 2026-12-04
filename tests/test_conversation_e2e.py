@@ -60,10 +60,10 @@ async def test_http_history_queues_behind_callbacks_but_not_execution(
             log.write_text("".join(json.dumps({"type": kind, "content": text}) + "\n" for kind, text in steps))
     # Real persisted metadata keeps the history cursor stable while execution moves
     # through preparation, tool dispatch and terminal application.
-    attempt = store.flows.get_current_attempt(flow)
+    attempt = store.attempts.get_current_attempt(flow)
     assert attempt is not None
     attempt.codex_session_id = session
-    store.flows.update_attempt(attempt)
+    store.attempts.update_attempt(attempt)
     await worker.workspaces.provision(flow.repo)
     slots = worker.workspaces.inventory()
     store.workers.worker_connected("worker-1", PROTOCOL_VERSION, "prior", workspace=slots[0].workspace,
@@ -75,9 +75,9 @@ async def test_http_history_queues_behind_callbacks_but_not_execution(
     control.cancel(flow)
     flow = control.resume(flow, expected_attempt_id=attempt.id)
     job, = (job for job in store.jobs.list_jobs(flow.id) if job.attempt_id == flow.current_attempt_id)
-    continuation = required(store.flows.get_current_attempt(flow))
+    continuation = required(store.attempts.get_current_attempt(flow))
     continuation.codex_session_id, continuation.session_generation = other_session, 1
-    store.flows.update_attempt(continuation)
+    store.attempts.update_attempt(continuation)
     finish = agent.finish
 
     async def finish_session(context):

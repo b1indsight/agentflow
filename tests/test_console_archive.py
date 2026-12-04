@@ -336,10 +336,10 @@ def test_resume_starts_new_attempt_without_overwriting_archive_or_conversation(s
 def test_archive_is_visible_before_stop_receipt_and_only_original_worker_gets_thread(store):
     # Cancelling an in-flight executor retains its slot until a real stop receipt arrives.
     flow, job = running(store)
-    attempt = store.flows.get_current_attempt(flow)
+    attempt = store.attempts.get_current_attempt(flow)
     thread = "T-01a15d70-eb3d-722c-9f6d-563dd65eb0a8"
     attempt.codex_session_id = thread
-    store.flows.update_attempt(attempt)
+    store.attempts.update_attempt(attempt)
     control = ControlService(database=store.database)
     control.cancel(flow)
     stop = store.stops.pending("w")

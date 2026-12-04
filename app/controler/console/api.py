@@ -35,6 +35,7 @@ from app.contracts.console import (
 )
 from app.controler.runtime import ServerRuntime
 from app.controler.workers.catalog import read_catalog
+from app.controler.workflow.creation import FlowService
 from app.controler.workflow.service import AgentTaskRejected, ControlService, RetryRejected
 from app.domain.models import CodingModelSettings
 from app.github import GitHubError, GitHubErrorKind, Issue, Repository
@@ -304,7 +305,7 @@ async def create_flow(request: Request, body: CreateFlowRequest) -> FlowDetail:
         loop.call_soon_threadsafe(runtime.gateway.wake_all)
 
     def command() -> FlowDetail:
-        flow = ControlService(
+        flow = FlowService(
             database=runtime.database,
             jobs_available=notify_jobs,
         ).create_flow(repository.full_name, body.issue_number, body.installation_id,

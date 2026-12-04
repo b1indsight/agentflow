@@ -39,7 +39,7 @@ async def test_direct_open_pr_preserves_body_without_closing_a_fake_issue(store,
     flow = ControlService(database=store.database).create_flow(
         "owner/repo", None, 42, task_content="Direct",
     )
-    attempt = store.flows.get_current_attempt(flow)
+    attempt = store.attempts.get_current_attempt(flow)
     assert attempt is not None
     register_worker(store, "worker-a", repo=flow.repo, epoch="epoch")
     job = store.assignments.assign_job("worker-a", "token", "epoch")

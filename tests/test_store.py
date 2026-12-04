@@ -153,12 +153,12 @@ def test_persisted_timestamps_follow_the_injected_clock(postgresql_url):
     with closing(Store(postgresql_url, clock=lambda: now)) as store:
         store.init_db()
         flow = store.flows.create_flow("owner/clock", 1, None)
-        attempt = store.flows.get_current_attempt(flow)
+        attempt = store.attempts.get_current_attempt(flow)
         job = enqueue_job(store, flow.id, JobKind.INITIAL)
         assert flow.created_at == attempt.created_at == job.created_at == now
 
         now += timedelta(seconds=10)
-        store.flows.update_attempt(attempt)
+        store.attempts.update_attempt(attempt)
         store.webhooks.record_event("clock-event", "issues", flow.id, {})
         with store.connection() as connection:
             event = connection.execute(
@@ -240,7 +240,7 @@ def test_stale_reopen_after_second_archive_cannot_start_a_third_attempt(store: S
         service.resume(stale, expected_attempt_id=stale.required_attempt_id)
     owners = [stale.current_attempt_id, flow.current_attempt_id]
     assert owners[0] != owners[1]
-    assert [a.id for a in store.flows.list_attempts(flow.id)] == owners
+    assert [a.id for a in store.attempts.list_attempts(flow.id)] == owners
     assert [j.attempt_id for j in store.jobs.list_jobs(flow.id)] == owners
 
 
@@ -281,7 +281,7 @@ def test_concurrent_reopen_selects_one_attempt_and_initial(store):
     assert results.count(None) == 1
     winner = next(result for result in results if result is not None)
     assert store.flows.get_flow(flow.id) == winner
-    assert [a.id for a in store.flows.list_attempts(flow.id)] == [flow.current_attempt_id, winner.current_attempt_id]
+    assert [a.id for a in store.attempts.list_attempts(flow.id)] == [flow.current_attempt_id, winner.current_attempt_id]
     assert [j.attempt_id for j in store.jobs.list_jobs(flow.id)] == [flow.current_attempt_id, winner.current_attempt_id]
 
 
@@ -310,14 +310,14 @@ def test_superseded_job_cannot_be_reowned_or_enqueue_work_for_new_attempt(store)
 
 def test_attempt_and_job_lifecycle_round_trip(store: Store) -> None:
     flow = store.flows.create_flow("owner/repo", 8, installation_id=12, coding_agent="codex")
-    attempt = store.flows.get_current_attempt(flow)
+    attempt = store.attempts.get_current_attempt(flow)
     delivery = store.deliveries.get_or_create_delivery(flow.required_attempt_id, f"flow/{flow.id}")
     register_worker(store, "worker-1", repo=flow.repo)
 
     job = enqueue_job(store, flow.id, JobKind.INITIAL, payload={"issue_number": 8})
     claimed = store.assignments.assign_job("worker-1", "assignment-1")
 
-    assert store.flows.get_current_attempt(flow) == attempt
+    assert store.attempts.get_current_attempt(flow) == attempt
     assert delivery.branch == f"flow/{flow.id}"
     assert claimed is not None
     assert claimed.id == job.id
@@ -344,7 +344,7 @@ def test_attempt_and_job_lifecycle_round_trip(store: Store) -> None:
     assert current is not None and current.state is FlowState.RUNNING
     store.init_db()
     assert store.flows.get_flow(flow.id) == current
-    assert store.flows.get_current_attempt(flow) == attempt
+    assert store.attempts.get_current_attempt(flow) == attempt
     assert store.jobs.get_job(claimed.id) == finished
     assert store.deliveries.get_delivery(flow.id) == delivery
 
@@ -352,7 +352,7 @@ def test_attempt_and_job_lifecycle_round_trip(store: Store) -> None:
 def test_flow_binding_delivery_and_tool_ledger_round_trip(store: Store) -> None:
     register_worker(store, "worker-a", repo="owner/repo", epoch="epoch-a")
     flow = store.flows.create_flow("owner/repo", 18, installation_id=42)
-    attempt = store.flows.get_current_attempt(flow)
+    attempt = store.attempts.get_current_attempt(flow)
 
     job = enqueue_job(store, flow.id, JobKind.INITIAL)
 
@@ -408,7 +408,7 @@ def test_pr_numbers_are_scoped_by_repository(store: Store) -> None:
 
 def test_only_unstarted_remote_assignments_can_be_requeued(store: Store) -> None:
     flow = store.flows.create_flow("owner/repo", 9, installation_id=None)
-    attempt = store.flows.get_current_attempt(flow)
+    attempt = store.attempts.get_current_attempt(flow)
 
     register_worker(store, "worker-1", repo=flow.repo)
     first = enqueue_job(store, flow.id, JobKind.INITIAL)
@@ -432,7 +432,7 @@ def test_only_unstarted_remote_assignments_can_be_requeued(store: Store) -> None
 
 def test_result_inbox_deduplicates_and_rejects_conflicting_payloads(store: Store) -> None:
     flow = store.flows.create_flow("owner/results", 33, installation_id=None)
-    attempt = store.flows.get_current_attempt(flow)
+    attempt = store.attempts.get_current_attempt(flow)
 
     register_worker(store, "worker-1", repo=flow.repo, epoch="epoch-1")
     job = enqueue_job(store, flow.id, JobKind.INITIAL)
@@ -500,7 +500,7 @@ def test_startup_preserves_assignments_for_lease_recovery(store: Store) -> None:
     assert store.assignments.assign_job("worker-1", "unstarted-token") is not None
 
     started_flow = store.flows.create_flow("owner/started", 2, installation_id=None)
-    started_attempt = store.flows.get_current_attempt(started_flow)
+    started_attempt = store.attempts.get_current_attempt(started_flow)
 
     started_job = enqueue_job(store, started_flow.id, JobKind.INITIAL)
     assert store.assignments.assign_job("worker-2", "started-token") is not None
@@ -537,7 +537,7 @@ def test_epoch_fencing_and_started_recovery_grace(postgresql_url: str) -> None:
     store.init_db()
     try:
         flow = store.flows.create_flow("owner/recovery", 31, installation_id=None)
-        attempt = store.flows.get_current_attempt(flow)
+        attempt = store.attempts.get_current_attempt(flow)
 
         register_worker(store, "worker-1", repo=flow.repo, epoch="epoch-1")
         queued = enqueue_job(store, flow.id, JobKind.INITIAL)
@@ -709,7 +709,7 @@ def test_registered_slot_and_attempt_affinity_is_enforced(store: Store) -> None:
     register_worker(store, "worker-b", repo="owner/second")
     first_flow = store.flows.create_flow("owner/first", 21, installation_id=None)
     second_flow = store.flows.create_flow("owner/second", 22, installation_id=None)
-    first_attempt = store.flows.get_current_attempt(first_flow)
+    first_attempt = store.attempts.get_current_attempt(first_flow)
 
     first = enqueue_job(store, first_flow.id, JobKind.INITIAL)
     second = enqueue_job(store, second_flow.id, JobKind.INITIAL)
@@ -876,7 +876,7 @@ def test_stop_confirmation_replays_real_receipt_without_rewriting_known_digest(
 ):
     # Reconnect changes the transport fence, never the already persisted cleanup evidence.
     flow = store.flows.create_flow("owner/stop", 1, None)
-    attempt = store.flows.get_current_attempt(flow)
+    attempt = store.attempts.get_current_attempt(flow)
     enqueue_job(store, flow.id, JobKind.INITIAL)
     register_worker(store, "worker", repo=flow.repo, epoch="epoch-1")
     job = store.assignments.assign_job("worker", "token", "epoch-1")

@@ -140,7 +140,7 @@ def flows(active: bool = typer.Option(False, help="只看未终结的")) -> None
     """列出 flows。"""
     with _store() as store:
         for f in store.flows.list_flows(active_only=active):
-            att = store.flows.get_current_attempt(f)
+            att = store.attempts.get_current_attempt(f)
             delivery = store.deliveries.get_delivery(f.id)
             pr = f"PR#{delivery.pr_number}" if delivery and delivery.pr_number else "-"
             cycles = att.revision_cycles if att else 0
@@ -160,7 +160,7 @@ def flow_create(
     """从 Issue 或直接任务内容创建 Flow；不要求 webhook。"""
     from app.contracts.console import CreateFlowRequest
     from app.controler.config import ServerSettings
-    from app.controler.workflow.service import ControlService
+    from app.controler.workflow.creation import FlowService
 
     try:
         if content_file is not None:
@@ -197,7 +197,7 @@ def flow_create(
         typer.echo(str(error), err=True)
         raise typer.Exit(1) from None
     with _store() as store:
-        flow = ControlService(database=store.database).create_flow(
+        flow = FlowService(store.database).create_flow(
             repository.full_name, request.issue_number, request.installation_id,
             task_content=request.task_content,
         )
@@ -302,7 +302,7 @@ def flow_show(flow_id: int) -> None:
                 typer.echo(f"  feedback {source}: cursor={observation.cursor or '-'}"
                            f" last={observation.last_success_at or '-'} next={observation.next_at}"
                            f" failures={observation.failures} reason={observation.last_error or '-'}")
-        for att in store.flows.list_attempts(f.id):
+        for att in store.attempts.list_attempts(f.id):
             cur = " (current)" if att.id == f.current_attempt_id else ""
             typer.echo(
                 f"  session={att.codex_session_id or '-'}{cur}: started={att.created_at}"

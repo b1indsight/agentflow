@@ -28,6 +28,7 @@ from app.domain.models import (
 from app.github import Installation, PullRequest, PullRequestMerge, Repository
 from app.github import repositories as repo_api
 from app.persistence.assignments import AssignmentStore
+from app.persistence.attempts import AttemptStore
 from app.persistence.database import Database
 from app.persistence.deliveries import DeliveryStore
 from app.persistence.flows import FlowStore
@@ -187,7 +188,7 @@ async def prove_reopen(
     job: Job | None,
     *,
     deliveries: DeliveryStore,
-    flows: FlowStore,
+    attempts: AttemptStore,
 ) -> tuple[ReopenProof | None, str | None]:
     """Retain settled delivery evidence while accepting external updates to the same source branch."""
     if (not delivery.head_sha or not delivery.base_branch or flow.installation_id is None
@@ -213,7 +214,7 @@ async def prove_reopen(
             return None, "old coding execution failed; repository requires manual reconciliation"
         result = message.result
         if isinstance(result, InitialTaskResult):
-            attempt = flows.get_current_attempt(flow)
+            attempt = attempts.get_current_attempt(flow)
             call = deliveries.get_tool_call(result.open_pr_call_id) if result.open_pr_call_id else None
             if (attempt is None or result.exit_code != 0 or not result.session_id
                     or initial_delivery_mismatch(job, attempt, result,
@@ -250,7 +251,7 @@ def record_reopen(
     proof: ReopenProof,
     *,
     deliveries: DeliveryStore,
-    flows: FlowStore,
+    attempts: AttemptStore,
 ) -> None:
     """Record verified baseline facts only; reopen never resumes business work."""
     if flow.current_attempt_id != delivery.attempt_id:
@@ -259,13 +260,13 @@ def record_reopen(
     delivery.version += 1
     deliveries.update_delivery(delivery)
     if proof.session_id is not None:
-        attempt = flows.get_current_attempt(flow)
+        attempt = attempts.get_current_attempt(flow)
         if attempt is None:
             raise ValueError("reopen attempt disappeared")
         attempt.codex_session_id = proof.session_id
         if proof.session_generation is not None:
             attempt.session_generation = proof.session_generation
-        flows.update_attempt(attempt)
+        attempts.update_attempt(attempt)
 
 
 def record_merge(

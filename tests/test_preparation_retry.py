@@ -108,7 +108,7 @@ async def test_transient_read_requeues_and_recovers_without_a_revision_cycle(sto
     pending = store.jobs.get_job(job.id)
     assert pending.prepare_failures == 1 and pending.prepare_next_at > store.now()
     assert pending.state is JobState.QUEUED and pending.result_received_at is None
-    assert store.flows.get_attempt(task.attempt_id).revision_cycles == 0
+    assert store.attempts.get_attempt(task.attempt_id).revision_cycles == 0
     assert store.flows.get_flow_execution(flow.id).released_at is None
     assert store.assignments.assign_job("worker-a", "too-early", "epoch") is None
     future = pending.prepare_next_at + timedelta(seconds=1)

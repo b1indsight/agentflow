@@ -111,10 +111,10 @@ def thread_resources(revision_resources, monkeypatch):
 async def thread_revision(store, request, thread_resources):
     mode = getattr(request, "param", "one")
     flow = store.flows.create_flow("owner/repo", 8, 42)
-    attempt = store.flows.get_current_attempt(flow)
+    attempt = store.attempts.get_current_attempt(flow)
     assert attempt is not None
     attempt.codex_session_id = "old-session"
-    store.flows.update_attempt(attempt)
+    store.attempts.update_attempt(attempt)
     register_worker(store, "worker-a", repo=flow.repo, epoch="epoch")
     initial = enqueue_job(store, flow.id, JobKind.INITIAL)
     assert store.assignments.assign_job("worker-a", "initial", "epoch") is not None
@@ -472,4 +472,4 @@ async def test_next_revision_combines_valid_historical_coverage_on_the_same_pr(
     assert len(github.replies) == 2 and github.resolves == ["T1"]
     assert github.opened == [] and store.deliveries.get_delivery(flow.id).pr_number == 17
     assert store.reviews.pending(flow.id) == []
-    assert store.flows.get_current_attempt(store.flows.get_flow(flow.id)).revision_cycles == 2
+    assert store.attempts.get_current_attempt(store.flows.get_flow(flow.id)).revision_cycles == 2

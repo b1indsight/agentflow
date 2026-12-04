@@ -30,6 +30,7 @@ from app.github import GitHubApp, GitHubError, GitHubErrorKind
 from app.github import repositories as repo_api
 from app.persistence.activity import ActivityStore
 from app.persistence.agent_inputs import AgentInputStore
+from app.persistence.attempts import AttemptStore
 from app.persistence.database import Database
 from app.persistence.deliveries import DeliveryStore
 from app.persistence.flows import FlowStore
@@ -81,13 +82,12 @@ class InitialPreparation:
         with self._flows.locked(flow.id) as locked:
             tx = locked.database
             deliveries_tx = self._deliveries.using(tx)
-            flows_tx = self._flows.using(tx)
             fresh = locked.flow
             if fresh is None or preparation_retired(fresh, job, deliveries=deliveries_tx):
                 return JobState.DONE
             if job.attempt_id is None or job.attempt_id != fresh.current_attempt_id:
                 return JobState.DONE
-            attempt = flows_tx.get_attempt(job.attempt_id)
+            attempt = AttemptStore(tx).get_attempt(job.attempt_id)
             if attempt is None or attempt.flow_id != fresh.id:
                 raise ValueError("initial Job has no matching Attempt")
             delivery = deliveries_tx.get_delivery(fresh.id)

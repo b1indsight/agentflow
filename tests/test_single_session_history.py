@@ -51,10 +51,10 @@ async def test_control_owns_session_order_attribution_and_tail(store, completed_
     reopened = service.resume(flow, expected_attempt_id=flow.required_attempt_id)
     register_worker(store, "worker-b", repo=flow.repo, epoch="next")
     assert store.assignments.assign_job("worker-b", "new-assignment", "next")
-    attempts = [store.flows.get_current_attempt(f) for f in (flow, reopened)]
+    attempts = [store.attempts.get_current_attempt(f) for f in (flow, reopened)]
     for attempt, session, generation in zip(attempts, (SESSION, OTHER), (0, 1), strict=True):
         attempt.codex_session_id, attempt.session_generation = session, generation
-        store.flows.update_attempt(attempt)
+        store.attempts.update_attempt(attempt)
     calls = []
     offline = set()
     reader = codex_agent(tmp_path, monkeypatch)
@@ -83,7 +83,7 @@ async def test_control_owns_session_order_attribution_and_tail(store, completed_
     with pytest.raises(ConversationFailure, match="cursor_invalid"):
         await service.read(other_flow.id, tail.next_cursor, 100)
     attempts[1].session_generation += 1
-    store.flows.update_attempt(attempts[1])
+    store.attempts.update_attempt(attempts[1])
     with pytest.raises(ConversationFailure, match="cursor_invalid"):
         await service.read(flow.id, tail.next_cursor, 100)
     # A disconnected former owner leaves a coverage gap, not a barrier to the live tail.

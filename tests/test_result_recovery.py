@@ -140,7 +140,7 @@ async def test_merged_initial_retry_keeps_execution_facts_without_reopening(
     report_settled(store, job.id, epoch="epoch-b")
     assert store.flows.get_flow_execution(flow.id).released_at is None
     assert store.assignments.assign_job("worker-b", "late-coding", "epoch-b") is None
-    assert store.flows.get_attempt(task.attempt_id).codex_session_id == "initial-session"
+    assert store.attempts.get_attempt(task.attempt_id).codex_session_id == "initial-session"
     accepted = store.jobs.get_job(job.id)
     assert accepted.result_digest == digest and accepted.result_applied_at is not None
     assert accepted.result_payload == ResultInbox(source="worker", terminal=terminal).model_dump(

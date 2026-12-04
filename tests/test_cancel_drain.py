@@ -19,7 +19,7 @@ from tests.workspace_fixtures import register_worker
 
 def running(store):
     flow = store.flows.create_flow("owner/repo", 1, 1)
-    attempt = store.flows.get_current_attempt(flow)
+    attempt = store.attempts.get_current_attempt(flow)
     assert attempt is not None
     register_worker(store, "w", repo=flow.repo, epoch="epoch")
     job = enqueue_job(store, flow.id, JobKind.INITIAL)

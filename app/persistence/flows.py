@@ -1,4 +1,4 @@
-"""Flow, Attempt and execution-binding facts using the current database transaction."""
+"""Flow lifecycle and execution-binding facts using the current database transaction."""
 
 from __future__ import annotations
 
@@ -31,6 +31,7 @@ from app.domain.models import (
 )
 from app.github import PullRequestMerge
 from app.persistence.activity import ActivityStore
+from app.persistence.attempts import AttemptStore
 from app.persistence.database import Database
 from app.persistence.deliveries import DeliveryStore
 from app.persistence.records import required
@@ -52,7 +53,7 @@ class LockedFlow:
 
 
 class FlowStore(Repository):
-    """Flow, Attempt and execution-binding facts using the current database transaction."""
+    """Flow lifecycle and execution-binding facts using the current database transaction."""
 
     @contextmanager
     def locked(self, flow_id: int) -> Iterator[LockedFlow]:
@@ -69,8 +70,8 @@ class FlowStore(Repository):
             tx.serialize_issue(repo, issue_number)
             flows = self.using(tx)
             flow = flows.insert_flow(repo, issue_number, installation_id, task_content=task_content)
-            flows.create_first_attempt(flow, coding_agent=coding_agent)
-        return flow
+            attempt = AttemptStore(tx).create(flow.id, coding_agent=coding_agent, created_at=flow.created_at)
+            return flows.select_attempt(flow, attempt)
 
     def insert_flow(
         self, repo: str, issue_number: int | None, installation_id: int | None, *, task_content: str | None,
@@ -89,16 +90,34 @@ class FlowStore(Repository):
                  decide_flow_state(None, FlowEvent.CREATED, archive_reason=None), now, now),
             ).fetchone())
 
-    def create_first_attempt(self, flow: Flow, *, coding_agent: CodingBackend | None = None) -> Attempt:
-        """Select the first Attempt and record the creation fact that identifies it."""
-        attempt = self.create_current_attempt(flow, coding_agent=coding_agent)
-        ActivityStore(self._db).append_flow(
-            flow.id, attempt.id, fact_kind(FlowEvent.CREATED), occurred_at=flow.created_at,
-            metadata={"repo": flow.repo, "issue_number": flow.issue_number,
-                      "installation_id": flow.installation_id, "task_digest": task_digest(flow.task_content)},
-        )
-        self.select_owner(flow)
-        return attempt
+    def select_attempt(self, flow: Flow, attempt: Attempt) -> Flow:
+        """Select the new Attempt and append its creation or reopen fact under the same lock."""
+        if self._db._bound_connection is None:
+            raise RuntimeError("Attempt selection requires a workflow transaction")
+        if flow.history_only or attempt.flow_id != flow.id:
+            raise ValueError("Attempt does not belong to a writable Flow")
+        first = flow.current_attempt_id is None
+        event = FlowEvent.CREATED if first else FlowEvent.ATTEMPT_STARTED
+        state = decide_flow_state(None if first else flow.state, event, archive_reason=flow.archive_reason)
+        with self._db.connection() as connection, connection.cursor(row_factory=class_row(Flow)) as cursor:
+            selected = cursor.execute(
+                "UPDATE flows SET current_attempt_id=%s,state=%s,archive_reason=NULL,archive_summary=NULL,"
+                " archived_at=NULL,updated_at=%s WHERE id=%s AND state=%s"
+                " AND current_attempt_id IS NOT DISTINCT FROM %s RETURNING *",
+                (attempt.id, state, attempt.created_at, flow.id, flow.state, flow.current_attempt_id),
+            ).fetchone()
+        if selected is None:
+            raise ValueError("Flow state or Attempt is no longer current")
+        if first:
+            ActivityStore(self._db).append_flow(
+                flow.id, attempt.id, fact_kind(event), occurred_at=flow.created_at,
+                metadata={"repo": flow.repo, "issue_number": flow.issue_number,
+                          "installation_id": flow.installation_id, "task_digest": task_digest(flow.task_content)},
+            )
+        else:
+            self._record(selected, event)
+        self.select_owner(selected)
+        return selected
 
     def get_flow(self, flow_id: int) -> Flow | None:
         with (
@@ -133,7 +152,6 @@ class FlowStore(Repository):
 
     def transition(
         self, flow: Flow, event: FlowEvent, *, now: datetime | None = None,
-        coding_agent: CodingBackend | None = None,
     ) -> Flow:
         """Apply an event to fresh, prelocked facts without acquiring locks out of order.
 
@@ -146,25 +164,13 @@ class FlowStore(Repository):
             raise RuntimeError("Flow transition requires a workflow transaction")
         if flow.history_only:
             raise ValueError("flow_read_only")
-        if coding_agent is not None and event is not FlowEvent.ATTEMPT_STARTED:
-            raise ValueError("only a new Attempt can select a coding agent")
+        if event is FlowEvent.ATTEMPT_STARTED:
+            raise ValueError("starting an Attempt requires selecting the new Attempt")
         state = decide_flow_state(flow.state, event, archive_reason=flow.archive_reason)
         if state is None:
             return flow
         now = now if now is not None else self._db.now()
         with self._db.connection() as connection:
-            if event is FlowEvent.ATTEMPT_STARTED:
-                row = connection.cursor(row_factory=class_row(Flow)).execute(
-                    "UPDATE flows SET state=%s,current_attempt_id=NULL,archive_reason=NULL,archive_summary=NULL,"
-                    " archived_at=NULL,updated_at=%s"
-                    " WHERE id=%s AND state=%s AND current_attempt_id=%s RETURNING *",
-                    (state, now, flow.id, flow.state, flow.current_attempt_id),
-                ).fetchone()
-                if row is None:
-                    raise ValueError("archived Attempt is no longer current")
-                self.create_current_attempt(row, coding_agent=coding_agent)
-                self._record(row, event)
-                return row
             if (
                 state is FlowState.ARCHIVED
                 and ActivityStore(self._db).archived(flow.id, flow.required_attempt_id) is None
@@ -251,69 +257,6 @@ class FlowStore(Repository):
             connection.cursor(row_factory=class_row(Flow)) as cursor,
         ):
             return cursor.execute(query).fetchall()
-
-    def create_current_attempt(self, flow: Flow, *, coding_agent: CodingBackend | None = None) -> Attempt:
-        """Select the first Attempt for a new or reopening Flow in its transaction."""
-        if self._db._bound_connection is None or flow.current_attempt_id is not None:
-            raise ValueError("Attempt selection requires a new or reopening Flow in its transaction")
-        with (
-            self._db.connection() as connection,
-            connection.cursor(row_factory=class_row(Attempt)) as cursor,
-        ):
-            attempt = required(cursor.execute(
-                "INSERT INTO attempts(flow_id,coding_agent,created_at,updated_at)"
-                " SELECT id,%s,updated_at,updated_at FROM flows"
-                " WHERE id=%s AND current_attempt_id IS NULL RETURNING *", (coding_agent, flow.id),
-            ).fetchone())
-            connection.execute("UPDATE flows SET current_attempt_id=%s WHERE id=%s", (attempt.id, flow.id))
-        flow.current_attempt_id = attempt.id
-        return attempt
-
-    def get_attempt(self, attempt_id: int) -> Attempt | None:
-        with (
-            self._db.connection() as connection,
-            connection.cursor(row_factory=class_row(Attempt)) as cursor,
-        ):
-            return cursor.execute("SELECT * FROM attempts WHERE id=%s", (attempt_id,)).fetchone()
-
-    def get_current_attempt(self, flow: Flow) -> Attempt:
-        """Load the Attempt selected by this Flow snapshot, not a later replacement."""
-        return required(self.get_attempt(flow.required_attempt_id))
-
-    def list_attempts(self, flow_id: int) -> list[Attempt]:
-        with (
-            self._db.connection() as connection,
-            connection.cursor(row_factory=class_row(Attempt)) as cursor,
-        ):
-            return cursor.execute(
-                "SELECT * FROM attempts WHERE flow_id=%s ORDER BY created_at,id", (flow_id,)
-            ).fetchall()
-
-    def session_worker(self, attempt_id: int) -> str | None:
-        """Read the coding assignment that owned this Attempt, even after the Flow rebinds."""
-        with self._db.connection() as connection:
-            row = connection.execute(
-                "SELECT assigned_worker_id FROM jobs WHERE attempt_id=%s AND kind IN ('initial','revision')"
-                " AND assigned_worker_id IS NOT NULL ORDER BY id DESC LIMIT 1", (attempt_id,),
-            ).fetchone()
-        return row["assigned_worker_id"] if row else None
-
-    def update_attempt(self, attempt: Attempt) -> None:
-        attempt.updated_at = self._db.now()
-        with self._db.connection() as connection:
-            connection.execute(
-                "UPDATE attempts SET codex_session_id=%s, revision_cycles=%s,"
-                " session_generation=%s,last_revision_summary=%s,"
-                " updated_at=%s WHERE id=%s",
-                (
-                    attempt.codex_session_id,
-                    attempt.revision_cycles,
-                    attempt.session_generation,
-                    attempt.last_revision_summary,
-                    attempt.updated_at,
-                    attempt.id,
-                ),
-            )
 
     def is_issue_owner(self, flow: Flow) -> bool:
         """Only the selected Flow may change the Issue's status labels."""
@@ -468,8 +411,9 @@ class FlowStore(Repository):
             },
         )
         self.transition(flow, FlowEvent.ATTEMPT_ARCHIVED, now=flow.archived_at)
-        attempt = self.get_current_attempt(flow)
-        self.queue_thread_archive(self.session_worker(attempt.id), attempt.codex_session_id)
+        attempts = AttemptStore(self._db)
+        attempt = attempts.get_current_attempt(flow)
+        self.queue_thread_archive(attempts.session_worker(attempt.id), attempt.codex_session_id)
         self.release_flow_execution(flow.id)
 
     def queue_thread_archive(self, worker: str | None, session: str | None) -> None:

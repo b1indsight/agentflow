@@ -86,7 +86,7 @@ class ControlService:
         database: Database,
     ) -> None:
         self.database = database
-        self.flow_service = FlowService(database)
+        self.flow_service = FlowService(database, jobs_available=jobs_available)
         self.deliveries = DeliveryStore(database)
         self.flows = FlowStore(database)
         self.jobs = JobStore(database)
@@ -112,14 +112,9 @@ class ControlService:
         coding_agent: CodingBackend | None = None,
     ) -> Flow | None:
         """Atomically queue a task; only Issue identities deduplicate active Flows."""
-        flow = self.flow_service.create_flow(
+        return self.flow_service.create_flow(
             repo, issue_number, installation_id, task_content=task_content, images=images, coding_agent=coding_agent,
         )
-        if flow is None:
-            return None
-        self._jobs_available()
-        logger.info("flow {} created (queued) for {}", flow.id, repo)
-        return flow
 
     def cancel(self, flow: Flow) -> None:
         """Request abandonment, retaining execution ownership until finalization settles."""

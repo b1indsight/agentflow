@@ -697,10 +697,10 @@ def test_console_and_every_public_read_require_owner_before_io(console_runtime, 
 @pytest.fixture
 def flow_ready_for_agent_task(store):
     flow = store.flows.create_flow("owner/repo", 7, 42)
-    attempt = store.flows.get_current_attempt(flow)
+    attempt = store.attempts.get_current_attempt(flow)
     assert attempt is not None
     attempt.codex_session_id = "original-session"
-    store.flows.update_attempt(attempt)
+    store.attempts.update_attempt(attempt)
     register_worker(store, "worker-1", repo=flow.repo, epoch="epoch")
     initial = enqueue_job(store, flow.id, JobKind.INITIAL)
     assert store.assignments.assign_job("worker-1", "token", "epoch") is not None
@@ -775,12 +775,12 @@ async def test_append_agent_task_uses_revision_pipeline_and_records_input_once(
     result = verified_result(task, commit_sha="new", remote_sha="new", output=output)
     assert await apply_result(subject, assigned, result) is JobState.DONE
     assert github.comments == github.thread_replies == github.review_requests == github.labels == []
-    assert store.flows.get_current_attempt(flow).last_revision_summary == output.summary
+    assert store.attempts.get_current_attempt(flow).last_revision_summary == output.summary
     assert store.deliveries.get_delivery(flow.id).head_sha == "new"
     batch = store.reviews.for_job(job)
     assert batch.state is (BatchState.WAITING if questions else BatchState.COMPLETED)
     assert store.flows.get_flow(flow.id).state is FlowState.REVIEW
-    assert store.flows.get_current_attempt(flow).codex_session_id == "original-session"
+    assert store.attempts.get_current_attempt(flow).codex_session_id == "original-session"
     if request_key == "console_request_id":
         # Jobs accepted before the rename must still deduplicate after an upgrade.
         with store.connection() as connection:
@@ -1624,10 +1624,10 @@ async def test_additional_tools_preserves_eof_cursor_and_surfaces_appended_messa
     register_worker(store, "worker-a", repo=flow.repo, epoch="epoch-1")
     enqueue_job(store, flow.id, JobKind.INITIAL)
     assert store.assignments.assign_job("worker-a", "assignment-1", "epoch-1")
-    attempt = store.flows.get_current_attempt(flow)
+    attempt = store.attempts.get_current_attempt(flow)
     assert attempt is not None
     attempt.codex_session_id = SESSION
-    store.flows.update_attempt(attempt)
+    store.attempts.update_attempt(attempt)
 
     def stamped(role: str, text: str, seconds: int) -> dict:
         row = message(role, text)

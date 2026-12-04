@@ -11,6 +11,7 @@ from psycopg import Connection
 
 from app.domain.models import Flow, Job, utcnow
 from app.persistence.assignments import AssignmentStore
+from app.persistence.attempts import AttemptStore
 from app.persistence.database import Database
 from app.persistence.deliveries import DeliveryStore
 from app.persistence.flows import FlowStore
@@ -47,6 +48,7 @@ class Store:
 
     def _bind_repositories(self, db: Database) -> None:
         self._db = db
+        self.attempts = AttemptStore(db)
         self.flows = FlowStore(db)
         self.deliveries = DeliveryStore(db)
         self.jobs = JobStore(db)

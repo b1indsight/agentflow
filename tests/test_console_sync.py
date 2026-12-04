@@ -105,7 +105,7 @@ async def test_worker_is_actively_queried_and_eof_checkpoint_survives_refresh(
     store, resume_during_read, monkeypatch
 ):
     flow = store.flows.create_flow("owner/repo", 7, 42)
-    attempt = store.flows.get_current_attempt(flow)
+    attempt = store.attempts.get_current_attempt(flow)
     assert attempt is not None
     only_worker(store._db)
     conversations = Mock(spec=ConversationService)

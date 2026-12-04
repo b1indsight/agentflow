@@ -25,6 +25,7 @@ from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
 from app.contracts.protocol import PROTOCOL_VERSION
 from app.domain.models import FlowState, JobKind, JobState
+from app.persistence.attempts import AttemptStore
 from app.persistence.database import Database
 from app.persistence.deliveries import DeliveryStore
 from app.persistence.flows import FlowStore
@@ -238,7 +239,7 @@ class SmokeSession:
                 if flow.state is FlowState.BLOCKED or flow.archive_reason == "abandoned":
                     raise SmokeError("Flow blocked or was abandoned; inspect flow show privately")
                 delivery = deliveries_tx.get_delivery(flow.id)
-                attempts = flows_tx.list_attempts(flow.id)
+                attempts = AttemptStore(tx).list_attempts(flow.id)
                 evidence.revisions = sum(attempt.revision_cycles for attempt in attempts)
                 binding = flows_tx.get_flow_execution(flow.id)
                 job_records = jobs_tx.list_jobs(flow.id)

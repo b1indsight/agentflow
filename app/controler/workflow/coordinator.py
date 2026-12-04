@@ -41,6 +41,7 @@ from app.domain.ports import Judge
 from app.domain.review_models import BatchState, ReviewBatch
 from app.github import GitHubApp, PullRequest, Repository
 from app.persistence.assignments import AssignmentStore
+from app.persistence.attempts import AttemptStore
 from app.persistence.database import Database
 from app.persistence.deliveries import DeliveryStore
 from app.persistence.flows import FlowStore
@@ -65,6 +66,7 @@ class JobCoordinator:
     ) -> None:
         self.database = database
         self.deliveries = DeliveryStore(database)
+        self.attempts = AttemptStore(database)
         self.flows = FlowStore(database)
         self.jobs = JobStore(database)
         self.reviews = ReviewStore(database)
@@ -149,7 +151,7 @@ class JobCoordinator:
         if isinstance(prepared, (InitialTask, RevisionTask)):
             owner = next((item for item in self.workers.list_workspaces(worker)
                           if item.repository is None and item.connection_epoch == epoch), None)
-            attempt = self.flows.get_attempt(prepared.attempt_id)
+            attempt = self.attempts.get_attempt(prepared.attempt_id)
             if (owner is None or owner.coding_agent is None or attempt is None or attempt.coding_agent is None
                     or attempt.coding_agent not in (owner.allowed_coding_agents or [owner.coding_agent])):
                 raise PreparationStale("coding worker identity changed during preparation")
@@ -238,7 +240,7 @@ class JobCoordinator:
                 apply_result=self.results.apply,
             ).prepare(job, flow)
 
-        attempt = self.flows.get_current_attempt(flow)
+        attempt = self.attempts.get_current_attempt(flow)
         if attempt is None:
             await self.fail(job, f"{job.kind} job has no current attempt")
             return JobState.FAILED
@@ -275,7 +277,7 @@ class JobCoordinator:
             raise ValueError(f"flow {job.flow_id} disappeared")
         if preparation_retired(flow, job, deliveries=self.deliveries):
             return
-        attempt = self.flows.get_attempt(task.attempt_id)
+        attempt = self.attempts.get_attempt(task.attempt_id)
         if attempt is None:
             raise ValueError(f"attempt {task.attempt_id} disappeared")
         execution = self.flows.get_flow_execution(flow.id)

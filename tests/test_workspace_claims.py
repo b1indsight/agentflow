@@ -110,7 +110,7 @@ def test_agent_capability_filters_provisioning_and_claims(store: Store) -> None:
     assert store.assignments.assign_job("a", "revoked-default", "new") is None
     assert store.assignments.workspace_demand("legacy", "epoch") == ["owner/repo"]
     ordinary = claim(store, "legacy")
-    assert required(store.flows.get_attempt(required(ordinary.attempt_id))).coding_agent == "codex"
+    assert required(store.attempts.get_attempt(required(ordinary.attempt_id))).coding_agent == "codex"
     connect(store, "a", epoch="restored", allowed=["codex", "amp"])
     provision(store, "a", epoch="restored")
     assert claim(store, epoch="restored").attempt_id == explicit.required_attempt_id
@@ -122,20 +122,20 @@ def test_default_is_pinned_across_retry_and_reopen_can_select_again(store: Store
     store.workers.set_default_coding_agent("a", "amp", expected=None)
     service = ControlService(database=store.database)
     flow = required(service.create_flow("owner/repo", 1, None))
-    assert store.flows.get_current_attempt(flow).coding_agent is None
+    assert store.attempts.get_current_attempt(flow).coding_agent is None
     initial = claim(store)
-    attempt = store.flows.get_current_attempt(flow)
+    attempt = store.attempts.get_current_attempt(flow)
     assert attempt.coding_agent == "amp"
     finish(store, initial)
     apply_flow_event(store, flow, FlowEvent.RESULT_FAILED)
     store.workers.set_default_coding_agent("a", None, expected="amp")
     assert service.retry(flow)
     retry = claim(store, token="retry")
-    assert retry.attempt_id == attempt.id and store.flows.get_current_attempt(flow).coding_agent == "amp"
+    assert retry.attempt_id == attempt.id and store.attempts.get_current_attempt(flow).coding_agent == "amp"
     finish(store, retry)
     service.cancel(flow)
     reopened = service.resume(flow, expected_attempt_id=attempt.id, coding_agent="agy")
-    assert [(a.coding_agent, a.codex_session_id) for a in store.flows.list_attempts(flow.id)] == [
+    assert [(a.coding_agent, a.codex_session_id) for a in store.attempts.list_attempts(flow.id)] == [
         ("amp", None), ("agy", None),
     ]
     assert claim(store, token="reopen").attempt_id == reopened.required_attempt_id != attempt.id
