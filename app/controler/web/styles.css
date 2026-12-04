@@ -1266,8 +1266,13 @@ svg {
   font-size: var(--file-preview-font-size);
 }
 .workspace-diff-card .diff-window {
+  max-height: none;
+  overflow: visible;
   border: 0;
   margin: 0;
+}
+.workspace-diff-card .diff-window .diff {
+  table-layout: fixed;
 }
 .workspace-diff-card h3 {
   margin: 0;

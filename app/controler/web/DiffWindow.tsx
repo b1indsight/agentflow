@@ -13,7 +13,12 @@ import {
   type TokenPath,
 } from "react-diff-view";
 import { parserForFile, syntaxColors } from "./fileSyntax";
-import { CODE_CHARS, CODE_LINES, useReadingState } from "./windowing";
+import {
+  CODE_CHARS,
+  CODE_LINES,
+  useReadingState,
+  WindowList,
+} from "./windowing";
 
 // The tokenizer allocates space up to the absolute line number, even for a one-line patch.
 const MAX_TOKEN_LINE = 65536;
@@ -72,11 +77,7 @@ export default function DiffWindow({
         <article className="workspace-diff-card" key={index}>
           <h3 className="diff-file-path">{title}</h3>
           {file.hunks.length ? (
-            <FileDiffWindow
-              file={file}
-              stateKey={`${stateKey}-${index}`}
-              showPath={false}
-            />
+            <ContinuousFileDiff file={file} />
           ) : (
             <pre>{patch}</pre>
           )}
@@ -137,16 +138,8 @@ function highlightHunks(file: FileData): TokenizeEnhancer {
   };
 }
 
-function FileDiffWindow({
-  file,
-  stateKey,
-  showPath,
-}: {
-  file: FileData;
-  stateKey: string;
-  showPath: boolean;
-}) {
-  const tokens = useMemo(
+function useDiffTokens(file: FileData) {
+  return useMemo(
     () =>
       file.hunks.some(
         (hunk) =>
@@ -159,6 +152,69 @@ function FileDiffWindow({
           }),
     [file],
   );
+}
+
+/** Render consecutive groups in the file pane, with a header only at each real hunk boundary. */
+function ContinuousFileDiff({ file }: { file: FileData }) {
+  const linesPerGroup = 32;
+  const tokens = useDiffTokens(file);
+  const groups = useMemo(() => {
+    const groups = [];
+    for (const hunk of file.hunks) {
+      for (let start = 0; start < hunk.changes.length; start += linesPerGroup) {
+        groups.push({
+          header: start === 0,
+          hunk: {
+            ...hunk,
+            changes: hunk.changes.slice(start, start + linesPerGroup),
+          },
+        });
+      }
+    }
+    return groups;
+  }, [file]);
+
+  return (
+    <div className="diff-window" aria-label="版本差异">
+      <WindowList
+        count={groups.length}
+        itemKey={(i) => i}
+        label="差异行组"
+        estimate={linesPerGroup * 20}
+      >
+        {(i) => {
+          const { header, hunk } = groups[i];
+          return (
+            <Diff
+              viewType="unified"
+              diffType={file.type}
+              hunks={[hunk]}
+              tokens={tokens}
+            >
+              {() => (
+                <>
+                  {header && <Decoration>{hunk.content}</Decoration>}
+                  <Hunk hunk={hunk} />
+                </>
+              )}
+            </Diff>
+          );
+        }}
+      </WindowList>
+    </div>
+  );
+}
+
+function FileDiffWindow({
+  file,
+  stateKey,
+  showPath,
+}: {
+  file: FileData;
+  stateKey: string;
+  showPath: boolean;
+}) {
+  const tokens = useDiffTokens(file);
   const [saved, setStart] = useReadingState(stateKey, 0);
   const total = file.hunks.reduce((n, hunk) => n + hunk.changes.length, 0);
   const start = saved < total ? saved : 0;

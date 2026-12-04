@@ -290,10 +290,17 @@ test("workspace diff shares the PR row and links the repository", async ({
         counts: { added: 0, deleted: 0, modified: 2 },
         patch:
           ["first.ts", "second.py"]
-            .map(
-              (path) =>
-                `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -1 +1 @@\n-old\n+${changedLine}\n`,
-            )
+            .map((path) => {
+              const header = `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n`;
+              if (path === "first.ts" && changedLine === "edited again") {
+                const additions = Array.from(
+                  { length: 2100 },
+                  (_, i) => `+line ${i + 1}\n`,
+                ).join("");
+                return header + "@@ -0,0 +1,2100 @@\n" + additions;
+              }
+              return header + `@@ -1 +1 @@\n-old\n+${changedLine}\n`;
+            })
             .join("") +
           "diff --git a/file with spaces b/file with spaces\nold mode 100644\nnew mode 100755\n",
       },
@@ -339,6 +346,27 @@ test("workspace diff shares the PR row and links the repository", async ({
     await page.screenshot({
       path: `../../../.amp/in/artifacts/workspace-diff-cards-${width}.png`,
     });
+    const longDiff = cards.first();
+    await expect(longDiff.getByRole("button", { name: /段差异/ })).toHaveCount(
+      0,
+    );
+    const pane = longDiff.locator("xpath=ancestor::*[@data-scroll-root][1]");
+    await expect(
+      longDiff.getByText("line 1", { exact: true }),
+    ).toBeInViewport();
+    await pane.evaluate((node) => {
+      node.scrollTop = node.scrollHeight;
+    });
+    await expect(
+      longDiff.getByText("line 2100", { exact: true }),
+    ).toBeInViewport();
+    await expect(cards.nth(2).getByRole("heading")).toBeInViewport();
+    await pane.evaluate((node) => {
+      node.scrollTop = 0;
+    });
+    await expect(
+      longDiff.getByText("line 1", { exact: true }),
+    ).toBeInViewport();
     await page.getByRole("button", { name: "关闭 分支差异" }).click();
   }
   // Each completed execution replaces the snapshot served with ordinary Flow detail.
