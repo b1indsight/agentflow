@@ -5,8 +5,9 @@ from unittest.mock import AsyncMock
 import pytest
 
 from app.domain.models import CodingExecutionResult
-from app.worker.execution.skills import clear_skill_links, link_skills, skill_link_dirs
+from app.worker.execution.skill import SkillLinks, clear_skill_links, link_skills, skill_link_dirs
 from app.worker.execution.vcs import VcsVerificationError, _required_stdout
+from app.worker.state.database import KeyValue
 from tests.test_vcs import _git_fixture
 
 
@@ -31,7 +32,7 @@ async def test_flow_links_only_always_on_and_selected_skills(tmp_path: Path):
 
     agent = AsyncMock()
     agent.start.side_effect = choose
-    receipt = tmp_path / "receipt"
+    receipt = SkillLinks(tmp_path, "test-slot")
     assert skill_link_dirs(workspace, receipt) == ()
     await link_skills(checkout, workspace, "Change the schema", agent, None, None, receipt)
     assert (links / "database").resolve() == checkout / "database"
@@ -52,10 +53,10 @@ async def test_flow_links_only_always_on_and_selected_skills(tmp_path: Path):
     assert not list(links.iterdir())
     assert skill_link_dirs(workspace, receipt) == ()
 
-    receipt.write_text("{")
+    KeyValue(tmp_path, receipt.prefix + "../invalid").set("target")
     with pytest.raises(VcsVerificationError):
         skill_link_dirs(workspace, receipt)
-    receipt.unlink()
+    receipt.delete()
 
     # A model response is data, not a filesystem path supplied to symlink().
     agent.start.side_effect = None

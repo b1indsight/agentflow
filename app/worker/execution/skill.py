@@ -1,7 +1,6 @@
 """Worker-owned skill snapshots and the links installed for one Flow."""
 
 import asyncio
-import json
 import re
 import shutil
 import tempfile
@@ -26,12 +25,48 @@ from app.worker.execution.vcs import (
     _vcs_environment,
     filesystem_operation,
 )
+from app.worker.state.database import KeyValue, transaction
 from app.worker.state.files import write_private_record
 
 SkillName = Annotated[str, Field(pattern=r"^[a-z0-9]+(-[a-z0-9]+)*$")]
-_LINKS = TypeAdapter(dict[SkillName, str])
-_COMMIT = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
-_VERSIONS = TypeAdapter(dict[str, Annotated[str, Field(pattern=rf"^{_COMMIT.pattern}$")]])
+SKILL_LINKS = TypeAdapter(dict[SkillName, str])
+SKILL_COMMIT = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+
+
+def version_key(slot: str, repository: str) -> str:
+    return f"skill/version/{slot}/{repository}"
+
+
+def latest_key(slot: str) -> str:
+    return f"skill/latest/{slot}"
+
+
+def link_prefix(slot: str) -> str:
+    return f"skill/link/{slot}/"
+
+
+class SkillLinks:
+    """Installed link targets for one workspace. Persist only newly installed names."""
+
+    def __init__(self, root: Path, slot: str) -> None:
+        self.root = root
+        self.prefix = link_prefix(slot)
+        # Bound the indexed prefix literally, even for names containing SQL wildcards.
+        self.bounds = (self.prefix, self.prefix[:-1] + "0")
+
+    def entries(self) -> dict[str, str]:
+        with transaction(self.root) as db:
+            rows = db.execute("SELECT key,value FROM kv WHERE key>=? AND key<? ORDER BY rowid",
+                              self.bounds)
+            return SKILL_LINKS.validate_python({key[len(self.prefix):]: value for key, value in rows})
+
+    def update(self, entries: dict[str, str]) -> None:
+        with transaction(self.root, write=True) as db:
+            KeyValue.set_many(db, {self.prefix + name: target for name, target in entries.items()})
+
+    def delete(self) -> None:
+        with transaction(self.root, write=True) as db:
+            db.execute("DELETE FROM kv WHERE key>=? AND key<?", self.bounds)
 
 
 class _Skill(BaseModel):
@@ -96,7 +131,7 @@ async def clone_skills(inference: Path, source: SkillRepositorySource) -> Path:
 
 def _published_snapshot(path: Path) -> bool:
     """Recognize our depth-one clones, including those created before the latest record existed."""
-    if not _COMMIT.fullmatch(path.name):
+    if not SKILL_COMMIT.fullmatch(path.name):
         return False
     shallow = path / ".git/shallow"
     if any(p.is_symlink() for p in (path.parent, path, shallow.parent, shallow)) or not shallow.is_file():
@@ -108,12 +143,23 @@ def _published_snapshot(path: Path) -> bool:
 class SkillSnapshots:
     """Publish local versions and pin one for each installation on the worker's event loop."""
 
-    def __init__(self, inference: Callable[[], Path], workspaces: Callable[[], Iterable[Path]]):
+    def __init__(self, root: Path, inference: Callable[[], Path], workspaces: Callable[[], Iterable[Path]]):
+        self.root = root
         self._inference = inference
         self._workspaces = workspaces
         self._pins: Counter[Path] = Counter()
         self.repository: str | None = None
         self.pending: asyncio.Task[None] | None = None
+
+    async def install(
+        self, workspace: Path, task: str, agent: CodingAgent, model: str | None,
+        effort: str | None, receipt: SkillLinks,
+    ) -> None:
+        """Replace this workspace's installed links using one pinned snapshot."""
+        clear_skill_links(workspace, receipt)
+        async with self.acquire() as checkout:
+            if checkout is not None:
+                await link_skills(checkout, workspace, task, agent, model, effort, receipt)
 
     def reset(self) -> None:
         """Disable shared skills for new work without discarding local snapshots or live pins."""
@@ -125,27 +171,30 @@ class SkillSnapshots:
         self.pending = asyncio.create_task(self._refresh(source))
         return self.pending
 
-    def _versions(self, inference: Path) -> dict[str, str]:
-        record = inference / "skill-versions.json"
-        if record.is_symlink() or (record.exists() and not record.is_file()):
+    def _slot_id(self, inference: Path) -> str:
+        path = inference.resolve()
+        path.relative_to(self.root.resolve())
+        return path.name
+
+    def _version(self, inference: Path, repository: str | None) -> str | None:
+        slot = self._slot_id(inference)
+        key = latest_key(slot) if repository is None else version_key(slot, repository)
+        sha = KeyValue(self.root, key).get()
+        if sha is not None and not SKILL_COMMIT.fullmatch(sha):
             raise VcsVerificationError("bootstrap", "invalid skill snapshot record")
-        try:
-            return _VERSIONS.validate_json(record.read_bytes())
-        except FileNotFoundError:
-            return {}
-        except ValueError as error:
-            raise VcsVerificationError("bootstrap", "invalid skill snapshot record") from error
+        return sha
 
     async def _refresh(self, source: SkillRepositorySource | None) -> None:
         inference = self._inference()
         if source is not None:
             path = await clone_skills(inference, source)
             if self.pending is asyncio.current_task():  # Late completions may prune, but never retarget installs.
-                versions = self._versions(inference)
-                repository = source.repository.casefold()
-                versions.pop(repository, None)
-                versions[repository] = path.name  # Last entry is the floor even after clearing the source.
-                write_private_record(inference / "skill-versions.json", json.dumps(versions))
+                slot = self._slot_id(inference)
+                with transaction(self.root, write=True) as db:
+                    KeyValue.set_many(db, {
+                        version_key(slot, source.repository.casefold()): path.name,
+                        latest_key(slot): path.name,
+                    })
         try:
             await self._prune(inference)
         except (OSError, RuntimeError) as error:
@@ -157,7 +206,7 @@ class SkillSnapshots:
         path = None
         while self.repository is not None:
             inference = self._inference()
-            sha = self._versions(inference).get(self.repository)
+            sha = self._version(inference, self.repository)
             if sha is not None:
                 candidate = inference / "skill-repositories" / sha
                 if _published_snapshot(candidate):
@@ -189,12 +238,11 @@ class SkillSnapshots:
         snapshots = {p for p in root.iterdir() if _published_snapshot(p)}
         if len(snapshots) < 2:
             return
-        versions = self._versions(inference)
-        last = root / next(reversed(versions.values()), "")
+        last = root / (self._version(inference, None) or "")
         # On upgrade with no publication record, keep one even if all links are gone.
         keep = set(self._pins) | {last if last in snapshots else min(snapshots)}
-        if self.repository in versions:
-            keep.add(root / versions[self.repository])
+        if self.repository is not None and (sha := self._version(inference, self.repository)):
+            keep.add(root / sha)
         for workspace in self._workspaces():
             links = workspace / ".agents/skills"
             if links.is_symlink() or links.parent.is_symlink():
@@ -246,12 +294,12 @@ def _ignore_text(names: list[str]) -> str:
     return "# FlowTool workspace links\n/.gitignore\n" + "".join(f"/{name}\n" for name in names)
 
 
-def clear_skill_links(workspace: Path, receipt: Path) -> None:
+def clear_skill_links(workspace: Path, receipt: SkillLinks) -> None:
     """Before slot reuse, remove only entries still matching the worker's installation."""
-    if not receipt.exists():
+    entries = receipt.entries()
+    if not entries:
         return
     links = workspace / ".agents/skills"
-    entries = _LINKS.validate_json(receipt.read_bytes())
     if not (workspace / ".agents").is_symlink() and not links.is_symlink():
         for name, target in entries.items():
             path = links / name
@@ -264,17 +312,13 @@ def clear_skill_links(workspace: Path, receipt: Path) -> None:
             names = [line.removeprefix("/") for line in text.splitlines()[2:]]
             if set(names) <= entries.keys() and text == _ignore_text(names):
                 ignore.unlink()
-    receipt.unlink()
+    receipt.delete()
 
 
-def skill_link_dirs(workspace: Path, receipt: Path) -> tuple[Path, ...]:
+def skill_link_dirs(workspace: Path, receipt: SkillLinks) -> tuple[Path, ...]:
     """Return verified real target directories for worker-installed skill links."""
-    if receipt.is_symlink() or (receipt.exists() and not receipt.is_file()):
-        raise VcsVerificationError("bootstrap", "invalid skill link receipt")
     try:
-        entries = _LINKS.validate_json(receipt.read_bytes())
-    except FileNotFoundError:
-        return ()
+        entries = receipt.entries()
     except ValueError as error:
         raise VcsVerificationError("bootstrap", "invalid skill link receipt") from error
     links = workspace / ".agents/skills"
@@ -297,7 +341,7 @@ async def link_skills(
     agent: CodingAgent,
     model: str | None,
     effort: str | None,
-    receipt: Path,
+    receipt: SkillLinks,
 ) -> None:
     """Link always-on skills before selection, and expose only candidate metadata to the selector."""
     catalog = _catalog(checkout)
@@ -322,7 +366,7 @@ async def link_skills(
         ):
             raise VcsVerificationError("bootstrap", "project owns the skill ignore file")
         installed.update((name, str(catalog[name][0])) for name in names)
-        write_private_record(receipt, json.dumps(installed))
+        receipt.update({name: installed[name] for name in names})
         write_private_record(ignore, _ignore_text(list(installed)))
         for name in names:
             (links / name).symlink_to(installed[name], target_is_directory=True)

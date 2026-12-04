@@ -25,14 +25,16 @@ test "$("${k[@]}" get "pvc/$pvc" -o jsonpath='{.status.phase}')" = Bound
 "${k[@]}" exec agentflow-worker-1-0 -- python -c \
   "import os; from pathlib import Path; assert os.getuid()==10001; assert not os.getenv('AGENTFLOW_DATABASE_URL'); assert not Path('/run/secrets/github/app.pem').exists(); assert not Path('/var/run/secrets/kubernetes.io/serviceaccount/token').exists()"
 "${k[@]}" exec -i agentflow-worker-1-0 -- python - <<'PY'
+import sqlite3
+from contextlib import closing
 from pathlib import Path
-from app.worker.state.execution import ExecutionState
+from app.worker.state.database import read_execution
 
 root = Path('/var/lib/agentflow')
-# The running worker owns the root lock; inspection must not scan/migrate its journals.
-records = [ExecutionState(root, int(path.stem.removeprefix('flow-'))).load()
-           for path in sorted((root / 'journals').glob('flow-*.json'))]
-print(f'{sum(record is not None for record in records)} Flow journals validated; active recovery not tested')
+with closing(sqlite3.connect((root / 'worker.sqlite3').as_uri() + '?mode=ro', uri=True)) as db:
+    db.row_factory = sqlite3.Row
+    count = sum(1 for row in db.execute('SELECT * FROM executions WHERE deleted=0') if read_execution(row, root))
+print(f'{count} Flow journals validated; active recovery not tested')
 PY
 if [ "${AGENTFLOW_K8S_RECREATE_IDLE_WORKER:-no}" = yes ]; then
   "${k[@]}" exec agentflow-serve-0 -c serve -- agentflow worker-drain worker-1

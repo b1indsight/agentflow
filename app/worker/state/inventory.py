@@ -1,0 +1,80 @@
+"""Durable inventory schema shared by workspace allocation and database migration."""
+
+import re
+from pathlib import Path
+from typing import Literal, Self
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from app.domain.models import WorkspaceBinding
+from app.worker.execution.vcs import VcsVerificationError
+
+
+class WorkspaceSlot(BaseModel):
+    """A concrete inventory location, optionally reserved by a real Flow."""
+
+    model_config = ConfigDict(extra="forbid")
+    slot_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    repository: str
+    generation: int = Field(gt=0)
+    binding: WorkspaceBinding | None = None
+    baseline: str | None = Field(default=None, pattern=r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+    relative_path: str
+    kind: Literal["copy", "worktree"]
+    directory_identity: tuple[int, int] | None = None
+    # Exact destructive-operation intent, persisted only after physical ownership checks.
+    release_job_id: int | None = None
+    release_assignment_token: str | None = None
+
+    @model_validator(mode="after")
+    def _fences(self) -> Self:
+        if self.binding is not None and (
+            self.binding.slot_id, self.binding.repository, self.binding.generation
+        ) != (self.slot_id, self.repository, self.generation):
+            raise ValueError("workspace binding does not match inventory")
+        if (self.release_job_id is None) != (self.release_assignment_token is None):
+            raise ValueError("incomplete release receipt fence")
+        return self
+
+
+class InferenceWorkspace(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    slot_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    directory_identity: tuple[int, int] | None = None
+
+
+class WorkspaceManifest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    version: Literal[3] = 3
+    worker_id: str
+    root_identity: tuple[str, int, int]
+    inference: InferenceWorkspace | None = None
+    slots: list[WorkspaceSlot] = Field(default_factory=list)
+
+    def validate_owner(self, identity: tuple[str, int, int], worker_id: str | None) -> Self:
+        if self.root_identity != identity or (worker_id is not None and self.worker_id != worker_id):
+            raise VcsVerificationError("workspace", "workspace manifest belongs to another worker/root")
+        ids = [slot.slot_id for slot in self.slots]
+        if self.inference is not None:
+            ids.append(self.inference.slot_id)
+        if len(ids) != len(set(ids)):
+            raise VcsVerificationError("workspace", "duplicate workspace manifest locations")
+        flows = [slot.binding.flow_id for slot in self.slots if slot.binding is not None]
+        if len(flows) != len(set(flows)):
+            raise VcsVerificationError("workspace", "Flow has multiple workspace bindings")
+        for slot in self.slots:
+            expected = Path("workspaces", *validate_repository(slot.repository), slot.slot_id)
+            if slot.relative_path != str(expected):
+                raise VcsVerificationError("workspace", "invalid workspace manifest path")
+        return self
+
+
+def validate_repository(repository: str) -> tuple[str, str]:
+    """Accept only an unambiguous GitHub owner/repository, never a path or URL."""
+    parts = repository.split("/")
+    if (len(parts) != 2 or any(
+        not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", part)
+        or part in {".", ".."} or "--flow-" in part for part in parts
+    )):
+        raise VcsVerificationError("binding", "invalid repository identity")
+    return parts[0], parts[1]

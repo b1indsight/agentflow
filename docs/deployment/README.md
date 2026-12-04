@@ -144,6 +144,10 @@ AGENTFLOW_AMP_RUN_TIMEOUT_SECONDS=1200
 AGENTFLOW_CODEX_RUN_TIMEOUT_SECONDS=1200
 ```
 
+独立 worker 首次启动时，用控制端为该 token 配置的 `AGENTFLOW_WORKER_ID` 初始化身份。以后使用同一 `AGENTFLOW_WORKER_ROOT` 启动，省略 ID 即从 `worker.sqlite3` 的 `worker/id` 读取；显式提供 ID 时须与保存值一致。token 和服务地址仍由启动配置提供。
+
+同机运行多个 worker 时，为每个实例指定独立的 `AGENTFLOW_WORKER_ROOT`，并在首次启动时提供各自的 ID 和 token。省略 `AGENTFLOW_WORKER_ROOT` 时，每次启动都会生成新的 `~/.agentflow/workers/<UUID>` 目录。重启时要复用原有身份、库存和执行记录，请将 `AGENTFLOW_WORKER_ROOT` 设为原目录。
+
 首次升级到按 Attempt 选择编码 Agent 的版本前，先结清并归档所有 Flow，停止旧控制端写入，再更新控制端和 Worker。旧 Attempt 不回填编码 Agent，历史显示「未记录」；重新开工会创建新 Attempt。
 
 在 Worker 账号下安装并认证所允许的 CLI。授权列表不能为空或包含重复项；增减后端后需要重启 Worker，仅调整填写顺序没有影响。在这个范围内更改控制台默认值或创建 Attempt 时选择 Agent，均不需要重启。清除控制台覆盖恢复启动默认值。
@@ -276,10 +280,9 @@ INITIAL 使用当前 endpoint 和 token 引用；无当前 broker 的 REVISION/f
   空远端、缺分支、非空非仓库目录、symlink、缺 gh 或无法取得有效凭据均在编码前失败。SSH remote
   不在当前核验范围内，使用不含凭据的 HTTPS URL。项目依赖、LFS/submodule 另行准备。
 - 执行目录位于 `<worker_root>/workspaces/<owner>/<repo>/<slot_id>`；
-  `workspace-pool.json` 与 `journals/flow-<flow_id>.json` 一起保存所有权、分配代次和恢复证据，
-  runtime 管理多个 Flow，扫描全部 journal，不再用 `current.json` 选择唯一执行。
-  旧 `assignment-journal.json` 和选择指针在启动持有 worker root 锁时核对并迁移；
-  root 身份、结果和停止证据不因目录层级改变。迁移后不能直接降级到只识别旧路径的程序。
+  `worker.sqlite3` 的 KV 表保存工作区库存，执行表按 Flow 保存分配代次、终态和停止证据。
+  旧文件须在启动前[离线迁移](../architecture/worker-storage.md#迁移与验证)。启动时 worker 持有 root 锁，从 SQLite 恢复。
+  旧文件保留升级时的内容，回退前需核对升级后的执行和外部操作。[迁移与存储清单](../architecture/worker-storage.md)
   不要编辑、删除清单后让程序重新接管现有目录。准备中断、未知内容和损坏清单需要人工核查；
   没有实际 checkout 的失败 clone 可安全重试，已执行或未知状态不会自动重放。
 - `AGENTFLOW_WORKER_REPO_WORKSPACE_LIMIT` 默认 2、最小 1，启动时读取；完整副本、临时

@@ -47,6 +47,7 @@ from tests.test_conversation_history import SESSION
 from tests.test_remote_e2e import QueueConnection
 from tests.test_worker_session import _assignment
 from tests.worker_fixtures import run_worker, worker_runtime
+from tests.worker_storage import journal_json
 
 
 def assignment_message(work: AssignmentArguments, epoch: str = "epoch-1") -> ServerMessage:
@@ -313,12 +314,12 @@ async def test_completion_between_register_and_resume_is_persisted_without_reexe
 
         async def recv(self):
             if self.messages:
-                before = state.path.read_bytes()
+                before = journal_json(state)
                 with pytest.raises(ExecutionStateError, match="does not match"):
                     owner.resume(RecoveryDecision(
                         action="resume", job_id=5, assignment_token="other",
                     ))
-                assert state.path.read_bytes() == before
+                assert journal_json(state) == before
             return await super().recv()
 
     state, executor = Journal(tmp_path, 3), Executor()
@@ -366,7 +367,7 @@ async def test_completion_between_register_and_resume_is_persisted_without_reexe
         recovery = owner.recovery()
         assert recovery is not None and recovery.state == "succeeded" and not recovery.executor_active
         assert recovery.result_digest == state.load().result_digest
-        assert "push-secret" not in state.path.read_text()
+        assert "push-secret" not in journal_json(state)
     finally:
         finish.set()
         state.blocked = False
@@ -838,8 +839,8 @@ async def test_completed_disconnected_executor_is_journaled_before_recovery(tmp_
     assert recovery.state == ("failed" if fails else "succeeded")
     assert recovery.result_digest == journal.load().result_digest
     assert journal.load().terminal is not None
-    assert "push-secret" not in journal.path.read_text()
-    assert "[REDACTED]" in journal.path.read_text()
+    assert "push-secret" not in journal_json(journal)
+    assert "[REDACTED]" in journal_json(journal)
 
 
 @pytest.mark.parametrize("subsequent_call", [False, True])

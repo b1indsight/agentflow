@@ -2,8 +2,6 @@
 
 import asyncio
 import json
-import shutil
-from pathlib import Path
 
 import pytest
 from psycopg.types.json import Jsonb
@@ -30,13 +28,14 @@ from app.worker.execution.executor import WorkerExecutor
 from app.worker.execution.vcs import VcsVerificationError
 from app.worker.execution.workspaces import RepositoryWorkspaces, WorkspaceBinding
 from app.worker.runtime import WorkerRuntime
+from app.worker.state.database import KeyValue
 from app.worker.state.execution import ExecutionState, ExecutionStateError
 from tests.flow_fixtures import enqueue_job
 from tests.test_worker_executor import RecordingAgent, RecordingToolCaller, assignment_secret
-from tests.test_worker_session import _previous_journal
 from tests.test_worker_workspaces import managed_seed
 from tests.test_workspace_claims import claim as claim_job
 from tests.test_workspace_claims import connect, finish, provision, queued
+from tests.worker_storage import journal_json, manifest_json
 
 
 def assignment(flow: int, workspace: str, generation: int = 1) -> AssignmentArguments:
@@ -131,12 +130,12 @@ async def test_cleanup_retains_fence_until_newer_claim_without_ack(tmp_path, ove
                 if i.workspace == target.workspace) == reported
     fresh = reported.model_copy(update={"generation": binding.generation + 1})
     newer = await claim(restarted, 2, fresh)
-    before = restarted.manifest_path.read_bytes()
+    before = manifest_json(restarted)
     with pytest.raises(VcsVerificationError, match="ownership"):
         await restarted.release(binding, job_id=2, token="archive")
     with pytest.raises(VcsVerificationError, match="identity or generation"):
         await claim(restarted, 1, target)
-    assert restarted.manifest_path.read_bytes() == before
+    assert manifest_json(restarted) == before
     assert restarted.lookup("owner/repo", 2) == newer
     # A queued job can be older than the previous Flow's archive: order is generation-local.
     await restarted.release(newer, job_id=1, token="queued-before-archive")
@@ -228,13 +227,13 @@ async def test_flow_journals_isolate_unacknowledged_received_and_archive_resume(
     initial = first.record_received(received)
     assert first.record_received(received).execution_nonce == initial.execution_nonce
     second.record_received(assignment(2, targets[1].workspace))
-    before = first.path.read_bytes()
+    before = journal_json(first)
     with pytest.raises(ExecutionStateError, match="unacknowledged"):
         first.record_received(received.model_copy(update={"assignment_token": "different"}))
-    assert first.path.read_bytes() == before
+    assert journal_json(first) == before
     second.record_started()
     second.complete(RuntimeError("finished"))
-    assert first.path.read_bytes() == before and ExecutionState.scan(tmp_path) == [1, 2]
+    assert journal_json(first) == before and ExecutionState.scan(tmp_path) == [1, 2]
     first.record_started()
     first.complete(RuntimeError("never bound"))
     first.acknowledge(1, JobState.FAILED)
@@ -249,23 +248,6 @@ async def test_flow_journals_isolate_unacknowledged_received_and_archive_resume(
     first.record_received(archive)
     first.record_started()
     assert ExecutionState(tmp_path, 1).resume(executor_active=False) == archive
-    assert not (tmp_path / "journals/current.json").exists()
-
-
-@pytest.mark.parametrize("damage", ["symlink", "root", "record"])
-def test_scan_preserves_all_evidence_on_invalid_inventory(tmp_path, damage):
-    state = ExecutionState(tmp_path, 1)
-    state.record_received(assignment(1, "a" * 32))
-    if damage == "symlink":
-        (state.directory / "flow-2.json").symlink_to(state.path)
-    else:
-        data = json.loads(state.path.read_text())
-        data["root_identity" if damage == "root" else "flow_id"] = ["other", 1, 2] if damage == "root" else 2
-        state.path.write_text(json.dumps(data))
-    before = {path: path.read_bytes() for path in state.directory.iterdir()}
-    with pytest.raises(ExecutionStateError):
-        ExecutionState.scan(tmp_path)
-    assert {path: path.read_bytes() for path in state.directory.iterdir()} == before
 
 
 def test_binding_must_match_assignment_target(tmp_path):
@@ -275,67 +257,6 @@ def test_binding_must_match_assignment_target(tmp_path):
     with pytest.raises(ExecutionStateError, match="allocation"):
         state.bind_workspace(WorkspaceBinding(repository="owner/repo", slot_id="b" * 32,
                                                flow_id=1, generation=1))
-
-
-@pytest.mark.parametrize("version", [4, 5])
-def test_scan_migrates_legacy_selection_without_losing_unselected_records(tmp_path, monkeypatch, version):
-    other = ExecutionState(tmp_path, 4)
-    other.record_received(assignment(4, "b" * 32))
-    other_bytes = other.path.read_bytes()
-    legacy = tmp_path / "assignment-journal.json"
-    if version == 4:
-        legacy.write_text(json.dumps(_previous_journal(tmp_path)))
-    else:
-        state = ExecutionState(tmp_path, 3)
-        state.record_received(assignment(3, "a" * 32))
-        state.path.rename(legacy)
-    original = legacy.read_bytes()
-    selection = other.directory / "current.json"
-    selection.write_text('{"flow_id": 3}')
-    unlink = Path.unlink
-
-    def interrupted(path, *args, **kwargs):
-        if path == selection:
-            raise OSError("pointer retirement interrupted")
-        return unlink(path, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "unlink", interrupted)
-    with pytest.raises(OSError, match="retirement interrupted"):
-        ExecutionState.scan(tmp_path)
-    migrated = other.directory / "flow-3.json"
-    assert migrated.read_bytes() == original and not legacy.exists()
-    assert other.path.read_bytes() == other_bytes
-    monkeypatch.setattr(Path, "unlink", unlink)
-    assert ExecutionState.scan(tmp_path) == [3, 4]
-    assert not selection.exists() and migrated.read_bytes() == original
-    assert not ExecutionState(tmp_path, 3).load().acknowledged
-    assert not other.load().acknowledged
-
-
-@pytest.mark.parametrize("state", ["occupied", "idle"])
-async def test_legacy_pool_is_rejected_without_changing_files(tmp_path, state):
-    root, _ = managed_seed(tmp_path)
-    binding = WorkspaceBinding(repository="owner/repo", slot_id="a" * 32, flow_id=1, generation=7)
-    relative = "workspaces/owner/repo/" + binding.slot_id
-    shutil.copytree(root / "repos/owner/repo", root / relative)
-    stat = root.stat()
-    manifest_path = root / "workspace-pool.json"
-    manifest_path.write_text(json.dumps({
-        "version": 1, "worker_id": "worker-a",
-        "root_identity": [str(root.resolve()), stat.st_dev, stat.st_ino],
-        "slots": [{"binding": binding.model_dump(), "relative_path": relative,
-                   "kind": "copy", "state": state}],
-    }))
-    original = manifest_path.read_bytes()
-    modified = manifest_path.stat().st_mtime_ns
-    contents = sorted(path.relative_to(root) for path in root.rglob("*"))
-    pool = RepositoryWorkspaces(root, "worker-a", limit=1)
-    with pytest.raises(VcsVerificationError, match="invalid workspace manifest"):
-        pool.initialize()
-    assert manifest_path.read_bytes() == original
-    assert manifest_path.stat().st_mtime_ns == modified
-    assert sorted(path.relative_to(root) for path in root.rglob("*")) == contents
-    assert (root / relative / "README.md").read_text() == "base\n"
 
 
 async def test_cleanup_completion_cannot_rewrite_a_changed_allocation(tmp_path, monkeypatch):
@@ -353,17 +274,17 @@ async def test_cleanup_completion_cannot_rewrite_a_changed_allocation(tmp_path, 
     pending = asyncio.create_task(pool.release(binding, job_id=1, token="archive"))
     await asyncio.wait_for(entered.wait(), 2)
     # Simulate external reconciliation while the stale cleanup is suspended at an await.
-    data = json.loads(pool.manifest_path.read_text())
+    data = json.loads(manifest_json(pool))
     slot = data["slots"][0]
     slot["generation"] += 1
     slot["binding"]["generation"] += 1
     slot["binding"]["flow_id"] = 2
-    pool.manifest_path.write_text(json.dumps(data))
-    before = pool.manifest_path.read_bytes()
+    KeyValue(root, "workspace/slot/" + slot["slot_id"]).set(json.dumps(slot))
+    before = manifest_json(pool)
     finish.set()
     with pytest.raises(VcsVerificationError, match="ownership"):
         await pending
-    assert pool.manifest_path.read_bytes() == before
+    assert manifest_json(pool) == before
 
 
 @pytest.mark.parametrize("during_claim", [False, True])
@@ -391,17 +312,16 @@ async def test_failed_preparation_ack_does_not_mutate_selected_target(
     assert result.exit_code != 0 and state.load().workspace is None
     assert not agent.started
     state.complete(result)
-    before = pool.manifest_path.read_bytes()
+    before = manifest_json(pool)
     state.acknowledge(1, JobState.FAILED)
     restarted = ExecutionState(root, 1)
     restarted.reconcile_acknowledgement()
-    assert pool.manifest_path.read_bytes() == before
+    assert manifest_json(pool) == before
     item = next(i for i in pool.inventory() if i.workspace == target.workspace)
     assert item.generation == target.generation
     # Seed refresh now fails before the local binding, so ACK has no allocation to settle.
     assert item.flow_id is None
     assert restarted.load().acknowledged
-    assert "pool_acknowledged" not in json.loads(restarted.path.read_text())
     restarted.record_received(received.model_copy(update={"job_id": 2, "assignment_token": "next"}))
     assert restarted.load().job_id == 2
 
@@ -417,10 +337,10 @@ async def test_late_result_ack_never_mutates_newer_binding(tmp_path):
     state.bind_workspace(binding)
     state.complete(RuntimeError("finished before the next allocation"))
     newer = await claim(pool, 2, target.model_copy(update={"generation": target.generation + 1}))
-    before = pool.manifest_path.read_bytes()
+    before = manifest_json(pool)
     state.acknowledge(1, JobState.FAILED)
     state.reconcile_acknowledgement()
-    assert pool.manifest_path.read_bytes() == before
+    assert manifest_json(pool) == before
     assert pool.lookup("owner/repo", 2) == newer
     assert state.load().workspace == binding
 

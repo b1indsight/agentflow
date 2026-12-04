@@ -32,7 +32,7 @@
 
 ### 5. 每次安装核对来源默认分支（提案，待批准）
 
-**版本从哪里来。** `<SHA>` 是整个来源仓库的 Git 提交 ID。[现有同步](../../app/worker/execution/skills.py#L44-L78)浅克隆默认分支，用 `git rev-parse --verify 'HEAD^{commit}'` 读取 ID，再用它给快照目录命名。快照仍然有用：两个 Flow 可以使用不同版本而互不影响。要改的是[首次安装](../../app/worker/execution/executor.py#L127-L174)采用哪份快照。
+**版本从哪里来。** `<SHA>` 是整个来源仓库的 Git 提交 ID。[现有同步](../../app/worker/execution/skill.py#L93)浅克隆默认分支，用 `git rev-parse --verify 'HEAD^{commit}'` 读取 ID，再用它给快照目录命名。快照仍然有用：两个 Flow 可以使用不同版本而互不影响。要改的是[首次安装](../../app/worker/execution/executor.py#L127-L174)采用哪份快照。
 
 **同步和安装各做什么。** 保留[默认分支推送后的广播](../../app/controler/events/webhooks.py#L88-L89)与[执行端重连时的同步](../../app/controler/workers/callbacks.py#L287-L312)，让在线执行端提前下载、离线执行端重连后补齐。后台同步临时失败时应退避重试，换仓或清空配置后停止重试旧来源。通知只用来预取；漏收通知也不能让下一次安装使用过时的 skill。
 

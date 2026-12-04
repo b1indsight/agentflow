@@ -69,6 +69,7 @@ from app.worker.execution.vcs import VcsVerificationError
 from app.worker.execution.workspaces import RepositoryWorkspaces
 from app.worker.health import HealthFile
 from app.worker.model_catalog import CatalogUnavailable
+from app.worker.state.database import WORKER_ID, KeyValue
 from app.worker.state.execution import ExecutionState, ExecutionStateError
 from app.worker.state.file_links import FileLinks
 from app.worker.state.history_links import link_history
@@ -133,9 +134,10 @@ def validate_worker_environment(
 class WorkerRootLock:
     """Prevent two worker processes from mutating the same workspace root."""
 
-    def __init__(self, worker_root: Path, worker_id: str | None = None) -> None:
+    def __init__(self, worker_root: Path, worker_id: str | None = None, *, require_identity: bool = False) -> None:
         self.worker_root = worker_root
         self.worker_id = worker_id
+        self._require_identity = require_identity
         self._handle: IO[str] | None = None
 
     def acquire(self) -> None:
@@ -148,19 +150,25 @@ class WorkerRootLock:
         except BlockingIOError as exc:
             handle.close()
             raise RuntimeError(f"worker root already in use: {self.worker_root}") from exc
-        if self.worker_id is not None:
-            identity_path = self.worker_root / ".worker-id"
-            if identity_path.exists():
-                recorded = identity_path.read_text().strip()
-                if recorded != self.worker_id:
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-                    handle.close()
+        try:
+            if self._require_identity or self.worker_id is not None:
+                identity = KeyValue(self.worker_root, WORKER_ID)
+                recorded = identity.get()
+                if recorded is None:
+                    if self.worker_id is None:
+                        raise RuntimeError(f"set AGENTFLOW_WORKER_ID on first startup for {self.worker_root}")
+                    identity.set(self.worker_id)
+                elif not recorded.strip():
+                    raise RuntimeError(f"empty worker identity in {self.worker_root}")
+                elif self.worker_id is None:
+                    self.worker_id = recorded.strip()
+                elif recorded.strip() != self.worker_id:
                     raise RuntimeError(
-                        f"worker root belongs to {recorded}, not {self.worker_id}: "
-                        f"{self.worker_root}"
+                        f"worker root belongs to {recorded.strip()}, not {self.worker_id}: {self.worker_root}"
                     )
-            else:
-                identity_path.write_text(f"{self.worker_id}\n")
+        except BaseException:
+            handle.close()
+            raise
         self._handle = handle
 
     def release(self) -> None:
@@ -195,12 +203,19 @@ class WorkerRuntime:
 
     @cached_property
     def root_lock(self) -> WorkerRootLock:
-        return WorkerRootLock(self.settings.worker_root, self.settings.worker_id)
+        return WorkerRootLock(self.settings.worker_root, self.settings.worker_id, require_identity=True)
+
+    @property
+    def worker_id(self) -> str:
+        identity = self.root_lock.worker_id
+        if identity is None:
+            raise RuntimeError("worker identity has not been loaded from its root")
+        return identity
 
     @cached_property
     def workspaces(self) -> RepositoryWorkspaces:
         return RepositoryWorkspaces(
-            self.settings.worker_root, self.settings.worker_id,
+            self.settings.worker_root, self.worker_id,
             limit=self.settings.worker_repo_workspace_limit,
         )
 
@@ -256,12 +271,12 @@ class WorkerRuntime:
         executor = WorkerExecutor(
             self.settings.worker_root,
             self.coding_agent,
-            worker_id=self.settings.worker_id, state=state, workspaces=self.workspaces,
+            worker_id=self.worker_id, state=state, workspaces=self.workspaces,
             allowed_agents={name: self._agents[name] for name in self.settings.allowed_coding_agents},
             renew=self._renew_push_credential,
         )
         return WorkerExecution(
-            worker_id=self.settings.worker_id, executor=executor, state=state,
+            worker_id=self.worker_id, executor=executor, state=state,
             on_change=self.notify, search=self._search_flows,
         )
 
@@ -391,9 +406,6 @@ class WorkerRuntime:
         if not self.settings.execute:
             raise FileFailure("worker_unavailable")
         backend, source = await asyncio.to_thread(self.files.lookup, file_id)
-        if backend is None:
-            # Pre-ownership records used only local identities and Amp attachment URLs.
-            backend = "amp" if "url" in source else self.settings.coding_agent
         agent = self._agents.get(backend)
         if agent is None:
             raise FileFailure("file_unreadable")
@@ -518,7 +530,7 @@ class WorkerRuntime:
                         max_size=16 * 1024 * 1024,
                         additional_headers={
                             "Authorization": f"Bearer {settings.worker_token.get_secret_value()}",
-                            "X-FlowTool-Worker-ID": settings.worker_id,
+                            "X-FlowTool-Worker-ID": self.worker_id,
                         },
                     ) as connection:
                         if self._shutdown_requested.is_set():
@@ -559,7 +571,7 @@ class WorkerRuntime:
                     session=session, inference=self, ready=lambda: state.ready,
                 )
                 state = WorkerStateCallbacks(
-                    worker_id=self.settings.worker_id, session=session, runtime=self,
+                    worker_id=self.worker_id, session=session, runtime=self,
                     on_ready=self._set_connected, inference=self.inference_capability(),
                     inference_callbacks=inference,
                 )
@@ -591,7 +603,8 @@ class WorkerRuntime:
         """Serve one supplied connection, or reconnect over the configured WebSocket until stopped."""
         validate_worker_environment(self.settings)
         health_task = None
-        if self.settings.execute:
+        use_root = transport is None or self.settings.execute or self.settings.worker_id is None
+        if use_root:
             self.root_lock.acquire()
             try:
                 self.initialize()
@@ -646,7 +659,7 @@ class WorkerRuntime:
                             health_task.cancel()
                             await asyncio.gather(health_task, return_exceptions=True)
                     finally:
-                        if self.settings.execute:
+                        if use_root:
                             self.root_lock.release()
         if cancelled and not self._shutdown_requested.is_set():
             raise asyncio.CancelledError
