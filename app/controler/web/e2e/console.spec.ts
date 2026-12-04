@@ -4340,7 +4340,32 @@ test("multi-file diff labels files and keeps oversized lines local to their rows
   }
 });
 
-test("paged revision context folds without hiding the current request", async ({
+test("Codex environment status expands into fields", async ({ page }) => {
+  // Codex stores the status as a user message with nested XML permission attributes.
+  const body =
+    '<environment_context><timezone>Asia/Singapore</timezone><filesystem><workspace_roots><root>/work</root></workspace_roots><permission_profile type="disabled"><file_system type="unrestricted" /></permission_profile></filesystem></environment_context>';
+  const item = {
+    ...activity,
+    key: "environment",
+    source: "worker",
+    author: "user",
+    kind: "message",
+    body,
+    body_length: body.length,
+  };
+  await page.route("**/api/flows/42/activity?**", (route) =>
+    route.fulfill({ json: activityPage([item], 0, 1) }),
+  );
+  await page.goto("/#flow/42/conversation");
+  const row = page.locator("article[data-entry='environment']");
+  const toggle = row.getByRole("button", { name: "运行环境" });
+  await expect(toggle).toHaveAttribute("aria-expanded", "false");
+  await toggle.click();
+  await expect(row.getByText("Asia/Singapore")).toBeVisible();
+  await expect(row.getByText("unrestricted")).toBeVisible();
+});
+
+test("paged revision context folds the current request with its history", async ({
   page,
 }) => {
   const file = `/api/files/${"a".repeat(32)}`;
@@ -4389,7 +4414,10 @@ test("paged revision context folds without hiding the current request", async ({
   const row = page.locator("article[data-entry='revision-prompt']");
   const request = row.getByText("请将本轮要求放在最后。");
   const context = row.getByText("说明评论路由。");
-  await expect(request).toBeVisible();
+  await expect(request).toBeHidden();
+  await expect(
+    row.getByRole("heading", { name: "Current request" }),
+  ).toBeHidden();
   await expect(context).toBeHidden();
   await row.getByRole("button", { name: "修订上下文" }).focus();
   await page.keyboard.press("Enter");

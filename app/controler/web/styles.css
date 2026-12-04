@@ -1804,6 +1804,23 @@ svg {
   text-align: left;
   cursor: pointer;
 }
+.environment-fields {
+  margin: 4px 0;
+  font-size: var(--text-meta);
+}
+.environment-fields > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 12px;
+  overflow-wrap: anywhere;
+}
+.environment-fields dt {
+  color: var(--muted);
+}
+.environment-fields dd {
+  margin: 0;
+  font-family: var(--mono);
+}
 .activity-toggle:hover {
   color: var(--ink);
 }
