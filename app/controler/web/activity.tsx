@@ -401,6 +401,31 @@ function ActivityToggle({
   );
 }
 
+/** Read a standalone Codex environment record, including nested permission attributes. */
+function environmentFields(text: string) {
+  const xml = text.trim();
+  if (
+    !xml.startsWith("<environment_context>") ||
+    !xml.endsWith("</environment_context>")
+  )
+    return null;
+  const root = new DOMParser().parseFromString(
+    xml,
+    "application/xml",
+  ).documentElement;
+  if (root.tagName !== "environment_context") return null;
+  const fields = Array.from(root.querySelectorAll("*")).flatMap((element) => {
+    const values = Array.from(element.attributes, ({ name, value }) => ({
+      name: element.tagName + "." + name,
+      value,
+    }));
+    if (!element.children.length && element.textContent.trim())
+      values.push({ name: element.tagName, value: element.textContent.trim() });
+    return values;
+  });
+  return fields.length ? fields : null;
+}
+
 /** Keep one Markdown document per mounted message; transport offsets count Unicode code points. */
 function MessageBody({
   entry,
@@ -462,11 +487,16 @@ function MessageBody({
   const end = "\n]]>\n</agentflow_context>";
   let context: string | null = null;
   let body = page.text;
-  if (
+  const workerPrompt =
     entry.source === "worker" &&
     entry.author === "user" &&
-    entry.kind === "message"
-  ) {
+    entry.kind === "message";
+  const fields = useMemo(
+    () =>
+      workerPrompt && page.next === null ? environmentFields(page.text) : null,
+    [workerPrompt, page],
+  );
+  if (workerPrompt) {
     const opening = start.exec(body);
     if (opening) {
       const offset = opening[0].length;
@@ -490,17 +520,31 @@ function MessageBody({
     `${flowId}-${entry.key}-${entry.version}-context`,
     0,
   );
+  const foldedRequest =
+    context !== null &&
+    (/^\s*# Current request(?:\r?\n|$)/.test(body) ||
+      (page.next !== null && "# Current request".startsWith(body.trimStart())));
   return (
     <div ref={root}>
-      {context !== null && (
+      {(fields || context !== null) && (
         <>
           <ActivityToggle
             expanded={Boolean(expanded)}
             onToggle={() => setExpanded(expanded ? 0 : 1)}
           >
-            修订上下文
+            {fields ? "运行环境" : "修订上下文"}
           </ActivityToggle>
-          {Boolean(expanded) && (
+          {Boolean(expanded) && fields && (
+            <dl className="environment-fields">
+              {fields.map(({ name, value }, index) => (
+                <div key={index}>
+                  <dt>{name}</dt>
+                  <dd>{value}</dd>
+                </div>
+              ))}
+            </dl>
+          )}
+          {Boolean(expanded) && context !== null && (
             <ActivityMarkdown
               text={context}
               url={entry.url}
@@ -509,15 +553,21 @@ function MessageBody({
           )}
         </>
       )}
-      <MessageDiff
-        value={{
-          key: `${flowId}-${entry.key}-${entry.version}`,
-          partialEnd: partial ? body.length : undefined,
-          tail: partial ? body.slice(body.lastIndexOf("\n") + 1) : "",
-        }}
-      >
-        <ActivityMarkdown text={body} url={entry.url} onFileOpen={onFileOpen} />
-      </MessageDiff>
+      {!fields && (!foldedRequest || Boolean(expanded)) && (
+        <MessageDiff
+          value={{
+            key: `${flowId}-${entry.key}-${entry.version}`,
+            partialEnd: partial ? body.length : undefined,
+            tail: partial ? body.slice(body.lastIndexOf("\n") + 1) : "",
+          }}
+        >
+          <ActivityMarkdown
+            text={body}
+            url={entry.url}
+            onFileOpen={onFileOpen}
+          />
+        </MessageDiff>
+      )}
       {error && <BodyReadError error={error} retry={() => setError("")} />}
     </div>
   );
