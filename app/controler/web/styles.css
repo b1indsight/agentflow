@@ -41,6 +41,7 @@
   --text-body: 1rem;
   --text-nav: 0.9375rem;
   --text-control: 0.875rem;
+  --file-preview-font-size: calc(var(--text-control) / 1.1);
   --file-preview-line-height: calc(var(--text-control) * 1.6);
   --text-meta: 0.8125rem;
   --text-small: 0.75rem;
@@ -1255,14 +1256,22 @@ svg {
 }
 .workspace-diff-card {
   border-block: 1px solid var(--line);
-  content-visibility: auto;
 }
 .workspace-diff-card + .workspace-diff-card {
   margin-block-start: var(--file-preview-line-height);
 }
+.workspace-diff-card .diff-window,
+.workspace-diff-card pre {
+  font-size: var(--file-preview-font-size);
+}
 .workspace-diff-card .diff-window {
+  max-height: none;
+  overflow: visible;
   border: 0;
   margin: 0;
+}
+.workspace-diff-card .diff-window .diff {
+  table-layout: fixed;
 }
 .workspace-diff-card h3 {
   margin: 0;
@@ -2420,7 +2429,7 @@ pre code {
 .file-viewer pre {
   margin: 0;
   font-family: var(--mono);
-  font-size: var(--text-control);
+  font-size: var(--file-preview-font-size);
   line-height: var(--file-preview-line-height);
   white-space: pre-wrap;
   overflow-wrap: anywhere;

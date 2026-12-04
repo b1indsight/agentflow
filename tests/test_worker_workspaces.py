@@ -12,6 +12,7 @@ import pytest
 
 from app.domain.models import WorkspaceInventory
 from app.worker.execution.vcs import VcsVerificationError
+from app.worker.execution.workspace_diff import workspace_diff
 from app.worker.execution.workspaces import RepositoryWorkspaces, WorkspaceBinding
 from app.worker.state.database import KeyValue
 from tests.test_vcs import _git, _git_fixture, _jj
@@ -30,6 +31,27 @@ def managed_seed(tmp_path: Path) -> tuple[Path, Path]:
     _git("commit", "-m", "ignore caches", cwd=target)
     _git("push", "origin", "main", cwd=target)
     return root, remote
+
+
+async def test_workspace_diff_includes_context_without_pairing_separate_edits(tmp_path):
+    # Nearby insertions and deletions now share a display hunk but count independently.
+    repo, _ = _git_fixture(tmp_path)
+    path = repo / "numbers"
+    lines = [f"{number}\n" for number in range(100)]
+    path.write_text("".join(lines))
+    _git("add", "numbers", cwd=repo)
+    _git("commit", "-m", "add numbers", cwd=repo)
+    baseline = await asyncio.to_thread(subprocess.check_output, ["git", "rev-parse", "HEAD"], cwd=repo, text=True)
+    lines[75] = "replacement\n"
+    del lines[30]
+    lines.insert(20, "inserted\n")
+    path.write_text("".join(lines))
+
+    counts, patch = await workspace_diff(repo, baseline.strip())
+
+    assert counts.model_dump() == {"added": 1, "deleted": 1, "modified": 1}
+    headers = [line.split(b" @@")[0] for line in patch.splitlines() if line.startswith(b"@@ ")]
+    assert headers == [b"@@ -11,31 +11,31", b"@@ -66,21 +66,21"]
 
 
 async def acquire(

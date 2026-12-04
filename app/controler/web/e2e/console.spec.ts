@@ -283,20 +283,28 @@ test("workspace diff shares the PR row and links the repository", async ({
   await mockFlows(page, () => [
     { ...blockedFlow, ...flow, workspace_diff: snapshot },
   ]);
-  let changedLine = "new";
+  const firstHeader =
+    "diff --git a/first.ts b/first.ts\n--- a/first.ts\n+++ b/first.ts\n";
+  const secondHeader =
+    "diff --git a/second.py b/second.py\n--- a/second.py\n+++ b/second.py\n";
+  const modeChange =
+    "diff --git a/file with spaces b/file with spaces\nold mode 100644\nnew mode 100755\n";
+  const replacement = "@@ -1 +1 @@\n-old\n+new\n";
+  const initialPatch =
+    firstHeader + replacement + secondHeader + replacement + modeChange;
+  const longHunk =
+    "@@ -0,0 +1,2100 @@\n" +
+    Array.from({ length: 2100 }, (_, i) => `+line ${i + 1}\n`).join("");
+  const refreshedPatch =
+    firstHeader +
+    longHunk +
+    secondHeader +
+    "@@ -1 +1 @@\n-old\n+edited again\n" +
+    modeChange;
+  let patch = initialPatch;
   await page.route("**/api/flows/42/workspace-diff", (route) =>
     route.fulfill({
-      json: {
-        counts: { added: 0, deleted: 0, modified: 2 },
-        patch:
-          ["first.ts", "second.py"]
-            .map(
-              (path) =>
-                `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -1 +1 @@\n-old\n+${changedLine}\n`,
-            )
-            .join("") +
-          "diff --git a/file with spaces b/file with spaces\nold mode 100644\nnew mode 100755\n",
-      },
+      json: { counts: { added: 0, deleted: 0, modified: 2 }, patch },
     }),
   );
   await page.goto("/#flow/42/conversation");
@@ -319,7 +327,7 @@ test("workspace diff shares the PR row and links the repository", async ({
     await header.screenshot({
       path: `../../../.amp/in/artifacts/workspace-diff-${width}.png`,
     });
-    changedLine = "new";
+    patch = initialPatch;
     await badge.click();
     const cards = page.locator(".workspace-diff-card");
     await expect(cards.getByRole("heading")).toHaveText([
@@ -328,17 +336,41 @@ test("workspace diff shares the PR row and links the repository", async ({
       "file with spaces",
     ]);
     await expect(badge).toHaveText("+0−0~2");
+    await expect(cards.locator(".diff-window")).toHaveCount(2);
     await expect(cards.nth(2)).toContainText("new mode 100755");
     await expect(cards.nth(1).locator(".diff-code-insert")).toHaveText("new");
-    changedLine = "edited again";
+    patch = refreshedPatch;
     await badge.click();
-    await expect(cards.nth(1).locator(".diff-code-insert")).toHaveText(
-      changedLine,
-    );
+    await expect(cards.nth(1).locator(".diff-code-insert")).toHaveCount(0);
     await expect(page.getByRole("tab", { name: "分支差异" })).toHaveCount(1);
+    const longDiff = cards.first();
+    await expect(longDiff.getByRole("button", { name: /段差异/ })).toHaveCount(
+      0,
+    );
+    const pane = longDiff.locator("xpath=ancestor::*[@data-scroll-root][1]");
+    await expect(
+      longDiff.getByText("line 1", { exact: true }),
+    ).toBeInViewport();
     await page.screenshot({
       path: `../../../.amp/in/artifacts/workspace-diff-cards-${width}.png`,
     });
+    await pane.evaluate((node) => {
+      node.scrollTop = node.scrollHeight;
+    });
+    await expect(
+      longDiff.getByText("line 2100", { exact: true }),
+    ).toBeInViewport();
+    await expect(cards.nth(1).locator(".diff-code-insert")).toHaveText(
+      "edited again",
+    );
+    await expect(cards.nth(2).getByRole("heading")).toBeInViewport();
+    await pane.evaluate((node) => {
+      node.scrollTop = 0;
+    });
+    await expect(
+      longDiff.getByText("line 1", { exact: true }),
+    ).toBeInViewport();
+    await expect(cards.nth(1).locator(".diff-window")).toHaveCount(0);
     await page.getByRole("button", { name: "关闭 分支差异" }).click();
   }
   // Each completed execution replaces the snapshot served with ordinary Flow detail.
@@ -359,6 +391,39 @@ test("workspace diff shares the PR row and links the repository", async ({
   snapshot = null;
   await refresh.click();
   await expect(indicator).toHaveCount(0);
+});
+
+test("workspace diff mounts nearby files as the pane scrolls in either direction", async ({
+  page,
+}) => {
+  const counts = { added: 100, deleted: 0, modified: 0 };
+  await mockFlows(page, () => [
+    { ...blockedFlow, ...flow, workspace_diff: counts },
+  ]);
+  const patch = Array.from(
+    { length: 100 },
+    (_, i) =>
+      `diff --git a/f${i}.ts b/f${i}.ts\n--- a/f${i}.ts\n+++ b/f${i}.ts\n@@ -0,0 +1 @@\n+const n = ${i};\n`,
+  ).join("");
+  await page.route("**/api/flows/42/workspace-diff", (route) =>
+    route.fulfill({ json: { counts, patch } }),
+  );
+  await page.goto("/#flow/42/conversation");
+  await page.getByRole("button", { name: /工作区差异/ }).click();
+  const cards = page.locator(".workspace-diff-card");
+  const bodies = cards.locator(".diff-window");
+  // Scrolling through many short files must release distant diffs while adjacent files coexist.
+  for (const index of [0, 49, 98, 0]) {
+    await cards.nth(index).scrollIntoViewIfNeeded();
+    await expect(cards.nth(index).locator(".diff-code-insert")).toHaveText(
+      `const n = ${index};`,
+    );
+    await expect(cards.nth(index + 1).locator(".diff-window")).toHaveCount(1);
+    await expect(
+      cards.nth(index === 0 ? 99 : 0).locator(".diff-window"),
+    ).toHaveCount(0);
+    await expect.poll(() => bodies.count()).toBeLessThan(30);
+  }
 });
 
 test("switching flows keeps navigation stable while only the detail panel loads or fails", async ({
