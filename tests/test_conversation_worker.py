@@ -11,11 +11,11 @@ from app.contracts.protocol import (
     AcceptResultRequest,
     AcceptResultResponse,
     AcceptStop,
+    CodingResult,
     ConversationQuery,
     ConversationResult,
     ExecuteResult,
     HistoryArguments,
-    InitialTaskResult,
     RecoveryDecision,
     RecoveryRejected,
     RecoveryRejectedArguments,
@@ -350,7 +350,7 @@ async def test_recovery_decision_precedes_terminal_replay_and_fences_ack_epoch(t
     state = ExecutionState(tmp_path, 3)
     state.record_received(work)
     state.record_started()
-    state.complete(InitialTaskResult(session_id=SESSION, last_message="done", exit_code=0))
+    state.complete(CodingResult(session_id=SESSION, last_message="done", exit_code=0))
     owner = WorkerExecution(worker_id="worker", executor=SimpleNamespace(), state=state)
     client = await worker_runtime(
         worker_token="test",

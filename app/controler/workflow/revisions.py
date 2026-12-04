@@ -174,17 +174,6 @@ async def prepare_revision(
         if threads is not None:
             reviews_tx.freeze_threads(current, threads)
         current_payload = current.payload or {}
-        if "ci_head_sha" in current_payload:
-            # Older queued and frozen jobs included provider output in their instruction.
-            instructions = list(current_payload.get("owner_messages", []))
-            if retry_status is None:
-                instructions.insert(
-                    0, "CI failed on this pull request. Run the repository's CI checks locally, "
-                    "fix the failures, rerun the checks and push the fix.",
-                )
-            task.instruction = "\n\n".join(instructions)
-            if current_payload.get("revision") is not None:
-                return reviews_tx.replace_frozen_instruction(current, task.instruction)
         if (purpose == "revise" and current_payload.get("revision") is None
                 and (messages := AgentInputStore(tx).take(fresh))):
             task.instruction = "\n\n".join(filter(None, [task.instruction, *messages]))

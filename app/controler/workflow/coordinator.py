@@ -101,7 +101,7 @@ class JobCoordinator:
                 elif job.payload and "workspace_init" in job.payload:
                     prepared = WorkspaceInitTask.model_validate(job.payload["workspace_init"])
                     if (prepared.flow_id != flow.id or prepared.attempt_id != job.attempt_id
-                            or prepared.repo != flow.repo or prepared.base_branch != job.payload.get("base_branch")):
+                            or prepared.repo != flow.repo or prepared.base_branch != flow.base_branch):
                         raise AttemptTaskUnavailable("Workspace initialization task no longer matches its Flow")
                 else:
                     raise AttemptTaskUnavailable("Workspace initialization task is missing")

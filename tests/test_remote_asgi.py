@@ -138,6 +138,7 @@ def test_real_asgi_websocket_completes_a_postgresql_job(
                 open_pr_call_id=tool.arguments.call_id, delivery_receipt=receipt.result,
             ),
         )
+        assert isinstance(terminal.result, CodingResult)
         outcome = ExecuteResult(
             **result_header(assignment.message_id, terminal_id(terminal)),
             method="worker.execute",

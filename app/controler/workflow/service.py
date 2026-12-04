@@ -381,10 +381,7 @@ class ControlService:
                     uncalled = not result.invocations and not result.last_message
             if uncalled:
                 # A preflight failure never delivered these instructions to the conversation.
-                prior = payload.get("owner_messages")
-                if prior is None and (payload.get("agent_task_request_id") or payload.get("console_request_id")):
-                    prior = [payload["instruction"]]
-                notes = [*(prior or []), *notes]
+                notes = [*payload.get("owner_messages", []), *notes]
             payload.update(retry_status=status, instruction="\n\n".join(notes), owner_messages=notes)
         job = self.jobs.using(tx).enqueue_job(flow, JobKind.REVISION, payload)
         self.reviews.using(tx).retry(failed, job)

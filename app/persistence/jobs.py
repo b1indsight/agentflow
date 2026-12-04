@@ -17,7 +17,6 @@ from app.domain.models import (
     WorkerStatus,
 )
 from app.persistence.flows import FlowStore
-from app.persistence.job_dependencies import prerequisite_satisfied
 from app.persistence.records import required
 from app.persistence.repository import Repository
 from app.persistence.results import RESOURCE_JOB_SQL
@@ -220,12 +219,12 @@ class JobStore(Repository):
                 "SELECT * FROM jobs WHERE flow_id=%s ORDER BY id", (flow_id,)
             ).fetchall()
 
-    def coding_issue_content(self, initial_id: int) -> str | None:
+    def coding_issue_content(self, attempt_id: int) -> str | None:
         """Reuse the first coding job's unmodified Issue input when the owner continues."""
         with self._db.connection() as connection:
             row = connection.execute(
-                "SELECT payload->>'issue_content' AS content FROM jobs WHERE source_job_id=%s AND source_key='coding'",
-                (initial_id,),
+                "SELECT payload->>'issue_content' AS content FROM jobs WHERE attempt_id=%s AND source_key='coding'"
+                " ORDER BY id DESC LIMIT 1", (attempt_id,),
             ).fetchone()
         return row["content"] if row else None
 
@@ -250,7 +249,6 @@ class JobStore(Repository):
         ):
             return cursor.execute(
                 "SELECT * FROM (SELECT * FROM jobs WHERE flow_id=%s AND kind<>'inference'"
-                f" AND {prerequisite_satisfied('jobs')}"
                 " AND attempt_id=(SELECT current_attempt_id FROM flows WHERE id=jobs.flow_id) ORDER BY id DESC LIMIT 1)"
                 " latest WHERE state=%s",
                 (flow_id, JobState.FAILED),
@@ -310,11 +308,6 @@ class JobStore(Repository):
                 (state, now, now, job_id, JobState.RUNNING),
             ).fetchone()
             if completed is not None:
-                if candidate.kind is JobKind.INITIAL and state is JobState.FAILED:
-                    connection.execute(
-                        "UPDATE jobs SET state='failed',last_error='workspace initialization failed',updated_at=%s"
-                        " WHERE source_job_id=%s AND source_key='coding' AND state='queued'", (now, job_id),
-                    )
                 # Unstarted control outcomes are preparation failures or explicit
                 # request-validation refusals, neither of which has a worker journal.
                 # A worker terminal proves exit; a started control failure does not.

@@ -19,6 +19,7 @@ from app.contracts.protocol import (
     ExecutionIdentity,
     Failed,
     Heartbeat,
+    InitialTaskResult,
     ProtocolError,
     RecoveryDescriptor,
     RecoveryRejected,
@@ -110,10 +111,12 @@ def recovery_registration(store, job, recovery):
 
 def terminal_items(terminal: TerminalPayload) -> tuple[ExecuteResult, AcceptResultRequest]:
     identity = terminal_id(terminal)
+    payload = terminal.result if isinstance(terminal, Succeeded) else None
+    assert not isinstance(payload, InitialTaskResult)
     result = ExecuteResult(
         **result_header(execution_call_id(terminal.job_id, terminal.assignment_token), identity),
         method="worker.execute", job_id=terminal.job_id, assignment_token=terminal.assignment_token,
-        result=terminal.result if isinstance(terminal, Succeeded) else None,
+        result=payload,
         error=terminal.error if isinstance(terminal, Failed) else None,
     )
     accept = AcceptResultRequest(

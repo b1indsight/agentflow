@@ -50,21 +50,23 @@ def test_startup_does_not_repair_an_incomplete_current_schema(store):
         assert connection.execute("SELECT to_regclass('reconcile_checks') AS name").fetchone() == {"name": None}
 
 
-def test_startup_preserves_legacy_binding_identity_and_updates_frozen_tasks(store):
+def test_startup_preserves_legacy_binding_identity(store):
     flow = store.flows.create_flow("owner/repo", 18, installation_id=42)
-    task = {"flow_id": flow.id, "repo": flow.repo}
-    job = enqueue_job(store, flow.id, JobKind.CODING, {"coding": {**task, "repo_identity": "w:owner/repo"}})
+    snapshot = {"coding": {"repo_identity": "w:owner/repo"}}
+    job = enqueue_job(store, flow.id, JobKind.CODING, snapshot)
+    ControlService(database=store.database).cancel(flow)
+    assert store.flows.get_flow(flow.id).state is FlowState.ARCHIVED
     with store.connection() as connection:
         connection.execute("ALTER TABLE flow_executions ALTER COLUMN repo_identity SET NOT NULL")
         connection.execute(
-            "INSERT INTO flow_executions(flow_id,worker_id,workspace,generation,bound_at,repo_identity)"
-            " VALUES (%s,'w','slot',1,now(),'historical value')", (flow.id,),
+            "INSERT INTO flow_executions(flow_id,worker_id,workspace,generation,bound_at,released_at,repo_identity)"
+            " VALUES (%s,'w','slot',1,now(),now(),'historical value')", (flow.id,),
         )
 
     store.init_db()
     store.init_db()
 
-    assert store.jobs.get_job(job.id).payload == {"coding": task}
+    assert store.jobs.get_job(job.id).payload == snapshot
     with store.connection() as connection:
         assert connection.execute(
             "SELECT repo_identity FROM flow_executions WHERE flow_id=%s", (flow.id,),
@@ -80,18 +82,14 @@ def test_startup_preserves_legacy_binding_identity_and_updates_frozen_tasks(stor
         ).fetchone() == {"repo_identity": None}
 
 
-
-def test_upgrade_fills_missing_flow_base_and_preserves_frozen_initial_base(store):
+def test_upgrade_fills_missing_flow_base(store):
     flow = ControlService(database=store.database).create_flow("owner/repo", 7, 42)
-    job, = store.jobs.list_jobs(flow.id)
     with store.connection() as conn:
         conn.execute("ALTER TABLE flows ALTER COLUMN base_branch DROP NOT NULL, ALTER COLUMN base_branch DROP DEFAULT")
         conn.execute("UPDATE flows SET base_branch=NULL WHERE id=%s", (flow.id,))
-        conn.execute("UPDATE jobs SET payload=%s WHERE id=%s", (Jsonb({"base_branch": "stable"}), job.id))
 
     store.init_db()
     assert store.flows.get_flow(flow.id).base_branch == "main"
-    assert store.jobs.get_job(job.id).payload["workspace_init"]["base_branch"] == "stable"
 
 
 def test_startup_adds_missing_columns_to_existing_v3_settings(store):

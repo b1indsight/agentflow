@@ -10,6 +10,7 @@ from pydantic import JsonValue
 
 from app.contracts.protocol import (
     ArchiveResult,
+    ExecuteResult,
     ExecutionStopped,
     Failed,
     InitialTaskResult,
@@ -17,6 +18,7 @@ from app.contracts.protocol import (
     Succeeded,
     accept_stop_id,
     parse_worker_message,
+    result_header,
     stop_call_id,
     stop_receipt_id,
     terminal_digest,
@@ -218,6 +220,12 @@ def test_legacy_success_decoders_preserve_baseline_outcomes(
     result_type: type[InitialTaskResult] | type[RevisionTaskResult] | type[ArchiveResult],
     digest: str,
 ) -> None:
+    if result_type in (InitialTaskResult, ArchiveResult):
+        with pytest.raises(ValueError):
+            ExecuteResult.model_validate({
+                **result_header("a" * 32, "b" * 32), "method": "worker.execute",
+                "job_id": 5, "assignment_token": "assignment-1", "result": result,
+            })
     terminal: dict[str, JsonValue] = {
         "protocol_version": version,
         "type": "succeeded",

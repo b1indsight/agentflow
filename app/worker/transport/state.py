@@ -26,6 +26,8 @@ from app.contracts.protocol import (
     ExecutionStopped,
     FlowToolResponse,
     Heartbeat,
+    HistoricalArchiveResult,
+    InitialTaskResult,
     Inventory,
     InventoryPage,
     PayloadValidationError,
@@ -536,6 +538,9 @@ class WorkerStateCallbacks:
         await asyncio.gather(*self._archives, return_exceptions=True)
 
     async def send_terminal(self, terminal: TerminalPayload) -> None:
+        result_payload = terminal.result if isinstance(terminal, Succeeded) else None
+        if isinstance(result_payload, (InitialTaskResult, HistoricalArchiveResult)):
+            raise WorkerProtocolError("Historical execution receipts cannot be dispatched")
         previous = self.expected_result.get(terminal.job_id)
         if previous is not None:
             self.routes.forget_reply(previous.message_id)
@@ -549,7 +554,7 @@ class WorkerStateCallbacks:
             method="worker.execute",
             job_id=terminal.job_id,
             assignment_token=terminal.assignment_token,
-            result=terminal.result if isinstance(terminal, Succeeded) else None,
+            result=result_payload,
             error=None if isinstance(terminal, Succeeded) else terminal.error,
         )
         self._terminal[terminal.job_id] = result

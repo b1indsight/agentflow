@@ -60,15 +60,10 @@ class AttemptService:
 
     def enqueue_initial(self, flow: Flow, payload: dict | None = None) -> Job:
         details = dict(payload or {})
-        base = details.get("base_branch") or flow.base_branch
-        task = self.build_workspace_task(flow, base)
-        details.update(base_branch=base, workspace_init=task.model_dump(mode="json"))
+        task = WorkspaceInitTask(flow_id=flow.id, attempt_id=flow.required_attempt_id,
+                                 repo=flow.repo, base_branch=flow.base_branch)
+        details["workspace_init"] = task.model_dump(mode="json")
         return self._jobs.enqueue_job(flow, JobKind.INITIAL, details)
-
-    @staticmethod
-    def build_workspace_task(flow: Flow, base_branch: str) -> WorkspaceInitTask:
-        return WorkspaceInitTask(flow_id=flow.id, attempt_id=flow.required_attempt_id,
-                                 repo=flow.repo, base_branch=base_branch)
 
     async def read_initialized_workspace_inputs(
         self, flow: Flow, initial: Job, *, github: GitHubApp, reads: PreparationReads,
@@ -123,17 +118,12 @@ class AttemptService:
         """Build a complete coding assignment and consume its inputs under the caller's Flow lock."""
         self.check_execution_binding(flow)
         attempt = self._attempts.get_current_attempt(flow)
-        workspace_job = initial or self._jobs.latest_initial(attempt.id)
-        setup = (workspace_job.payload or {}) if workspace_job else {}
-        base = attempt.delivery.base_branch if attempt.delivery else None
-        base = base or setup.get("base_branch")
-        if not base:
-            raise AttemptTaskUnavailable("Coding requires the initialized base branch")
         if attempt.delivery is None or attempt.delivery.base_branch is None:
-            attempt.delivery = self._attempts.bind_delivery(attempt.id, branch, base_branch=base)
+            attempt.delivery = self._attempts.bind_delivery(attempt.id, branch, base_branch=flow.base_branch)
         inputs = AgentInputStore(self._database)
         details = dict(payload or {})
         if initial is not None:
+            setup = initial.payload or {}
             details.update({k: setup[k] for k in ("owner_messages", "agent_task_request_id") if k in setup})
         notes = details.get("owner_messages", [])
         pending = inputs.take(flow)
@@ -144,11 +134,11 @@ class AttemptService:
         else:
             content = flow.task_content
             if flow.issue_number is not None:
-                content = issue_content
-                if content is None and workspace_job is not None:
-                    content = self._jobs.coding_issue_content(workspace_job.id) or setup.get("issue_content")
                 if initial is not None:
+                    content = issue_content
                     details["issue_content"] = content
+                else:
+                    content = self._jobs.coding_issue_content(attempt.id)
             if content is None:
                 raise AttemptTaskUnavailable("Coding requires the saved Issue content")
             text = "\n\n".join([content, *notes, *pending])

@@ -351,13 +351,6 @@ CREATE INDEX IF NOT EXISTS ix_projects_due ON project_projections(next_at,id) WH
 BASE_BRANCH_UPGRADE = (
     "UPDATE flows SET base_branch='main' WHERE base_branch IS NULL",
     "ALTER TABLE flows ALTER COLUMN base_branch SET DEFAULT 'main', ALTER COLUMN base_branch SET NOT NULL",
-    """UPDATE jobs j SET payload=COALESCE(j.payload,'{}') || jsonb_build_object(
-        'base_branch', COALESCE(j.payload->>'base_branch',a.delivery_base_branch,f.base_branch),
-        'workspace_init', jsonb_build_object('kind','workspace_init','flow_id',f.id,
-            'attempt_id',a.id,'repo',f.repo,'base_branch',
-            COALESCE(j.payload->>'base_branch',a.delivery_base_branch,f.base_branch)))
-        FROM flows f, attempts a WHERE j.flow_id=f.id AND j.attempt_id=a.id
-        AND j.kind='initial' AND j.state IN ('queued','running') AND j.payload->'workspace_init' IS NULL""",
 )
 
 

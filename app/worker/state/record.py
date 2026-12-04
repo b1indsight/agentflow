@@ -163,7 +163,7 @@ def decode_journal(raw: str, *, root_identity: tuple[str, int, int]) -> Executio
     """Validate an existing v4/v5 record without changing its bytes or retirement state."""
     data = _JSON.validate_json(raw)
     archive = data.get("archive_task")
-    if isinstance(archive, dict):
+    if isinstance(archive, dict) and (data.get("acknowledged") or data.get("state") in ("succeeded", "failed")):
         archive.pop("repo_identity", None)
     version = data.get("version")
     if type(version) is not int:

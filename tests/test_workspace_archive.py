@@ -10,8 +10,8 @@ from app.contracts.protocol import (
     ArchiveResult,
     ArchiveTask,
     AssignmentArguments,
+    CodingResult,
     Failed,
-    InitialTaskResult,
     StopFence,
     Succeeded,
 )
@@ -63,7 +63,7 @@ async def workspace(tmp_path: Path, *, start=True, overflow=False, archive=True)
     journal.bind_workspace(binding)
     journal.record_terminal(Succeeded(
         job_id=5, assignment_token="assignment-1",
-        result=InitialTaskResult(session_id="session", last_message="done", exit_code=0),
+        result=CodingResult(session_id="session", last_message="done", exit_code=0),
     ))
     journal.acknowledge(5, JobState.DONE)
     journal.reconcile_acknowledgement()

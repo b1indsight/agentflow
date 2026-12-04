@@ -343,7 +343,7 @@ class ResultApplication:
                 # Preserve the frozen plan/receipts as history; only execution facts survive merge.
                 if plan.archive_notice is None:
                     plan = self._retired_plan(current, plan.attempt_id)
-                # An INITIAL can first report its thread after the Attempt already ended.
+                # A coding job can first report its thread after the Attempt already ended.
                 if plan.run is not None and (flow.state is FlowState.ARCHIVED or current.attempt_id != flow.current_attempt_id):
                     self.flows.using(tx).queue_thread_archive(current.assigned_worker_id, plan.run.session_id)
                 failure = None
@@ -411,7 +411,7 @@ class ResultApplication:
         if flow.state in TERMINAL_STATES or job.attempt_id != flow.current_attempt_id:
             return self._retired_plan(job, base.attempt_id)
         # Bind failed results to their review batch too, before handling the terminal kind.
-        batch = reviews_tx.for_job(job) if job.kind in {JobKind.REVISION} else None
+        batch = reviews_tx.for_job(job) if job.kind is JobKind.REVISION else None
         if batch is not None:
             base = base.model_copy(update={"batch_id": batch.id})
         delivery = attempt.delivery if attempt else None
@@ -430,7 +430,7 @@ class ResultApplication:
         if attempt is None:
             return failed_plan(base, "result has no current attempt")
         if isinstance(result, WorkspaceInitResult):
-            return base if (job.payload or {}).get("base_branch") else failed_plan(base, "Workspace base branch missing")
+            return base
         if isinstance(result, CodingResult):
             return initial_plan(
                 base, flow, job, attempt, result, tool_calls=ToolCallStore(tx),
@@ -500,7 +500,7 @@ class ResultApplication:
             attempt = attempts_tx.get_attempt(plan.attempt_id)
             if attempt is None:
                 raise ValueError("result attempt disappeared")
-            if not retired and (plan.run.kind in {"coding", "initial"} or (
+            if not retired and (plan.run.kind == "coding" or (
                 plan.run.session_id is not None and not failure and plan.state is JobState.DONE
             )):
                 attempt.codex_session_id = plan.run.session_id

@@ -4,9 +4,7 @@ Triggers cover canonical writers (including recovery), rather than relying on ev
 service remembering an outbox call. Only explicit display facts enter this archive.
 """
 
-from app.persistence.job_dependencies import prerequisite_satisfied
-
-CONSOLE_FACTS_VIEW = f"""
+CONSOLE_FACTS_VIEW = """
 CREATE OR REPLACE VIEW console_facts AS
 SELECT f.id, f.repo, f.issue_number, f.state AS lifecycle, f.created_at,
  GREATEST(f.updated_at,COALESCE(a.delivery_updated_at,f.updated_at),
@@ -43,7 +41,7 @@ LEFT JOIN flow_executions x ON x.flow_id=f.id
 LEFT JOIN attempts a ON a.id=f.current_attempt_id
 LEFT JOIN LATERAL (SELECT candidate.*
  FROM jobs candidate WHERE flow_id=f.id AND attempt_id=f.current_attempt_id
- AND kind<>'inference' AND {prerequisite_satisfied("candidate")} ORDER BY id DESC LIMIT 1) j ON TRUE
+ AND kind<>'inference' ORDER BY id DESC LIMIT 1) j ON TRUE
 LEFT JOIN LATERAL (
  SELECT d.id AS diagnostic_job_id,d.kind AS diagnostic_kind,d.state AS diagnostic_state,
  d.started_at IS NOT NULL AS execution_started,d.recovery_deadline IS NOT NULL AS recovering,
@@ -52,7 +50,6 @@ LEFT JOIN LATERAL (
  EXISTS (SELECT 1 FROM result_effects e WHERE e.job_id=d.id AND d.result_applied_at IS NULL
          AND e.state='failed') AS effect_failed
  FROM jobs d WHERE d.flow_id=f.id AND d.attempt_id=f.current_attempt_id AND d.kind<>'inference'
- AND {prerequisite_satisfied("d")}
  ORDER BY effect_failed DESC,result_pending DESC,(d.state='running') DESC,(d.state='queued') DESC,d.id DESC
  LIMIT 1) diagnostic ON TRUE;
 """
@@ -133,6 +130,25 @@ END;
 $$ LANGUAGE plpgsql;
 CREATE OR REPLACE TRIGGER console_notify_detail AFTER UPDATE OF state_version ON console_flows
  FOR EACH ROW WHEN (NEW.state_version > OLD.state_version) EXECUTE FUNCTION console_notify_detail();
+"""
+
+CONSOLE_WORKER_CHANGED = """
+CREATE OR REPLACE FUNCTION console_worker_changed() RETURNS TRIGGER AS $$
+BEGIN
+ IF TG_OP='INSERT' OR NEW.connection_epoch IS DISTINCT FROM OLD.connection_epoch THEN
+ PERFORM console_enqueue(flow_id) FROM (
+   SELECT flow_id FROM flow_executions WHERE worker_id=NEW.worker_id
+   UNION
+   -- Include outstanding historical gaps and in-flight scans racing this reconnect.
+   SELECT j.flow_id FROM jobs j JOIN console_sync s ON s.flow_id=j.flow_id
+   WHERE j.assigned_worker_id=NEW.worker_id AND j.kind IN ('initial','coding','revision')
+   AND ((s.pending AND s.source='worker') OR
+        (s.reason='worker_unavailable' AND s.source LIKE 'worker:'||j.attempt_id||':%'))
+ ) affected ORDER BY flow_id;
+ END IF;
+ RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
 """
 
 CONSOLE_SCHEMA = CONSOLE_FACTS_VIEW + """
@@ -218,23 +234,7 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
-""" + CONSOLE_REFRESH + CONSOLE_NOTIFY + """
-CREATE OR REPLACE FUNCTION console_worker_changed() RETURNS TRIGGER AS $$
-BEGIN
- IF TG_OP='INSERT' OR NEW.connection_epoch IS DISTINCT FROM OLD.connection_epoch THEN
- PERFORM console_enqueue(flow_id) FROM (
-   SELECT flow_id FROM flow_executions WHERE worker_id=NEW.worker_id
-   UNION
-   -- Include outstanding historical gaps and in-flight scans racing this reconnect.
-   SELECT j.flow_id FROM jobs j JOIN console_sync s ON s.flow_id=j.flow_id
-   WHERE j.assigned_worker_id=NEW.worker_id AND j.kind IN ('initial','coding','revision')
-   AND ((s.pending AND s.source='worker') OR
-        (s.reason='worker_unavailable' AND s.source LIKE 'worker:'||j.attempt_id||':%'))
- ) affected ORDER BY flow_id;
- END IF;
- RETURN NEW;
-END;
-$$ LANGUAGE plpgsql;
+""" + CONSOLE_REFRESH + CONSOLE_NOTIFY + CONSOLE_WORKER_CHANGED + """
 CREATE OR REPLACE TRIGGER console_worker_changed AFTER INSERT OR UPDATE ON workers
  FOR EACH ROW EXECUTE FUNCTION console_worker_changed();
 """

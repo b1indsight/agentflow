@@ -230,7 +230,7 @@ class ArchiveResult(ArchiveIdentity):
 
 
 ExecutionResult = Annotated[
-    WorkspaceInitResult | CodingResult | InitialTaskResult | RevisionTaskResult | ArchiveResult,
+    WorkspaceInitResult | CodingResult | RevisionTaskResult | ArchiveResult,
     Field(discriminator="kind"),
 ]
 
@@ -266,7 +266,7 @@ class Succeeded(ExecutionIdentity):
     """Durable terminal data; never a standalone wire message."""
 
     type: Literal["succeeded"] = "succeeded"
-    result: ExecutionResult | HistoricalArchiveResult
+    result: ExecutionResult | InitialTaskResult | HistoricalArchiveResult
 
 
 class Failed(ExecutionIdentity):
@@ -631,7 +631,7 @@ class ExecuteResult(ToolResult):
     method: Literal["worker.execute"]
     job_id: int
     assignment_token: str
-    result: ExecutionResult | HistoricalArchiveResult | None = None
+    result: ExecutionResult | None = None
     error: str | None = None
 
     @model_validator(mode="after")
