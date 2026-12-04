@@ -5,17 +5,19 @@ from __future__ import annotations
 from uuid import uuid4
 
 from app.contracts.protocol import CodingTask, WorkspaceInitTask
-from app.controler.workflow.preparation import AttemptTaskUnavailable
+from app.controler.workflow.preparation import AttemptTaskUnavailable, PreparationReads
 from app.domain.inference_models import InferenceMessage, InferenceTask
 from app.domain.models import (
     Attempt,
     CodingBackend,
     DeliveryState,
     Flow,
+    FlowDelivery,
     Job,
     JobKind,
     JobState,
 )
+from app.github import GitHubApp
 from app.persistence.agent_inputs import AgentInputStore
 from app.persistence.attempts import AttemptStore
 from app.persistence.database import Database
@@ -67,6 +69,33 @@ class AttemptService:
     def build_workspace_task(flow: Flow, base_branch: str) -> WorkspaceInitTask:
         return WorkspaceInitTask(flow_id=flow.id, attempt_id=flow.required_attempt_id,
                                  repo=flow.repo, base_branch=base_branch)
+
+    async def read_initialized_workspace_inputs(
+        self, flow: Flow, initial: Job, *, github: GitHubApp, reads: PreparationReads,
+    ) -> str | None:
+        """Resolve remote inputs before taking the Flow lock to advance this Attempt."""
+        delivery = self._attempts.get_delivery(flow.id)
+        if delivery and delivery.base_branch is None:
+            await reads.require_available_branch(initial, reads.repository(flow, github), delivery.branch)
+        if flow.issue_number is None:
+            return flow.task_content
+        if delivery is None:
+            title = (initial.payload or {}).get("issue_title")
+            if isinstance(title, str):
+                return title
+        return await reads.task_content(initial, flow, reads.repository(flow, github))
+
+    def on_workspace_initialized(
+        self, flow: Flow, initial: Job, delivery: FlowDelivery | None, content: str | None,
+    ) -> None:
+        """Queue the next job as part of committing the INITIAL receipt."""
+        if content is None:
+            raise ValueError("missing task content for branch naming")
+        if delivery is None:
+            self.enqueue_naming(flow, content)
+        else:
+            self.enqueue_coding(flow, branch=delivery.branch, initial=initial,
+                                issue_content=content if flow.issue_number is not None else None)
 
     def check_execution_binding(self, flow: Flow, job: Job | None = None) -> None:
         execution = self._flows.get_flow_execution(flow.id)

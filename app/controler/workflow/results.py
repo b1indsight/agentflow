@@ -278,18 +278,13 @@ class ResultApplication:
             if plan.digest != current.result_digest:
                 raise ValueError("result plan digest conflicts with inbox")
         failure = await self.effects.run(plan)
-        content = flow.task_content
+        content = None
         if (job.kind is JobKind.INITIAL and plan.state is JobState.DONE and failure is None
                 and flow.accepts(JobKind.CODING) and flow.current_attempt_id == job.attempt_id):
-            reads = PreparationReads(self.database, self.settings)
             try:
-                delivery = self.attempts.get_delivery(flow.id)
-                if delivery and delivery.base_branch is None:
-                    await reads.require_available_branch(job, reads.repository(flow, self.github), delivery.branch)
-                if flow.issue_number is not None:
-                    content = (job.payload or {}).get("issue_title") if delivery is None else None
-                    if content is None:
-                        content = await reads.task_content(job, flow, reads.repository(flow, self.github))
+                content = await AttemptService(self.database).read_initialized_workspace_inputs(
+                    flow, job, github=self.github, reads=PreparationReads(self.database, self.settings),
+                )
             except PreparationReadFailure as exc:
                 if (exc.error.retryable and job.result_received_at is not None
                         and self.database.now() < job.result_received_at + timedelta(
@@ -360,17 +355,10 @@ class ResultApplication:
                 else:
                     if current.kind is JobKind.INITIAL and state is JobState.DONE:
                         try:
-                            if content is None:
-                                raise ValueError("missing task content for branch naming")
-                            with tx.transaction() as naming_tx:
-                                attempt_service = AttemptService(naming_tx)
-                                if delivery is None:
-                                    attempt_service.enqueue_naming(flow, content)
-                                else:
-                                    attempt_service.enqueue_coding(flow, branch=delivery.branch, initial=current,
-                                                                  issue_content=content if flow.issue_number else None)
-                        except ValueError as error:
-                            failure = f"Could not queue branch naming: {error}"
+                            with tx.transaction() as followup_tx:
+                                AttemptService(followup_tx).on_workspace_initialized(flow, current, delivery, content)
+                        except (ValueError, AttemptTaskUnavailable) as error:
+                            failure = f"Could not queue work after workspace initialization: {error}"
                             state = JobState.FAILED
                     self._commit(tx, flow, current, plan, failure)
             if failure or plan.error:
