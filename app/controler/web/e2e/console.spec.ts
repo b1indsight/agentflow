@@ -6355,6 +6355,24 @@ test("detail Inbox combines manual work with pagination, navigation, filtering a
   await expect(page.locator(".phase-archived.rail-group")).not.toHaveAttribute(
     "open",
   );
+  const railHead = page.locator(".rail-head");
+  const statusLine = page.locator(".status-line");
+  for (const width of [1024, 1440]) {
+    await page.setViewportSize({ width, height: 900 });
+    const left = (await railHead.boundingBox())!;
+    const right = (await statusLine.boundingBox())!;
+    expect(left.y + left.height).toBe(right.y + right.height);
+    expect(right.x - (left.x + left.width)).toBe(1); // The sidebar's vertical border.
+    const controls = railHead.locator("button, a");
+    await expect(controls).toHaveCount(6);
+    for (const control of await controls.all()) {
+      const box = (await control.boundingBox())!;
+      expect(box.y + box.height / 2).toBeCloseTo(
+        left.y + (left.height - 1) / 2,
+      );
+      expect(box.x + box.width).toBeLessThanOrEqual(left.x + left.width);
+    }
+  }
   await page.locator(".status-line").hover();
   await page.screenshot({
     path: "../../../.amp/in/artifacts/inbox-revision-desktop.png",

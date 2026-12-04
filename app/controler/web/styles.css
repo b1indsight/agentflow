@@ -277,8 +277,12 @@ svg {
   overflow: visible;
   background: var(--paper);
 }
-.rail .workspace-actions {
-  border-bottom: 1px solid var(--line);
+.rail-head .workspace-actions {
+  padding: 0;
+  gap: 0;
+}
+.rail-head .workspace-actions .btn {
+  padding-inline: 7px;
 }
 .create-flow-dialog {
   position: fixed;
@@ -864,6 +868,7 @@ svg {
   font-size: var(--text-small);
 }
 .detail-shell {
+  --status-height: 38px;
   display: flex;
   flex: 1;
   min-height: 0;
@@ -878,12 +883,13 @@ svg {
   flex-direction: column;
 }
 .rail-head {
-  padding: 14px 12px;
+  height: var(--status-height);
+  flex-shrink: 0;
+  padding-inline: 6px;
   border-bottom: 1px solid var(--line);
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
 }
 .back {
   font-size: var(--text-control);
@@ -906,8 +912,7 @@ svg {
     width: 48px;
   }
   .rail-collapsed .rail-head {
-    padding: 14px 8px;
-    border-bottom: 0;
+    justify-content: center;
   }
   .rail-collapsed .workspace-actions,
   .rail-collapsed .back,
@@ -1177,7 +1182,10 @@ svg {
 }
 .status-line {
   overflow-x: auto;
-  min-height: 36px;
+  height: var(--status-height);
+  margin-inline: calc(-1 * var(--head-inset));
+  padding-inline: var(--head-inset);
+  border-bottom: 1px solid var(--line);
   font-size: var(--text-meta);
 }
 .status-line > * {
@@ -2660,7 +2668,7 @@ pre code {
     display: none;
   }
   .detail-head {
-    padding: 0 12px;
+    --head-inset: 12px;
   }
   .detail-activity {
     padding: 5px 8px;

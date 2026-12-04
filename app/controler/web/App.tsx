@@ -395,6 +395,7 @@ function Detail({
           >
             <ArrowLeft aria-hidden="true" />
           </button>
+          {actions}
           <button
             className="btn rail-toggle"
             aria-label={collapsed ? "展开任务侧栏" : "折叠任务侧栏"}
@@ -409,7 +410,6 @@ function Detail({
             {collapsed ? <PanelLeftOpen /> : <PanelLeftClose />}
           </button>
         </div>
-        {actions}
         <nav className="rail-scroll" data-scroll-root>
           {sidebarGroups.map(({ key, label, members }) => {
             const group = members.flatMap(([p]) => columns[p].items);
@@ -892,12 +892,6 @@ function DetailPanel({
     >
       <main className="detail">
         <header ref={head} className="detail-head">
-          {error && (
-            <p role="alert" className="my-2 wrap-anywhere text-destructive">
-              刷新 Flow 失败：{error}
-            </p>
-          )}
-
           <h1 className="sr-only">{name(flow)}</h1>
           <div className="status-line">
             <button
@@ -948,6 +942,11 @@ function DetailPanel({
               </span>
             </div>
           </div>
+          {error && (
+            <p role="alert" className="my-2 wrap-anywhere text-destructive">
+              刷新 Flow 失败：{error}
+            </p>
+          )}
           <FileTabRow split={visiblePanes.length > 1} move={placeFile}>
             {visiblePanes.map((pane, column) => {
               const list = (
