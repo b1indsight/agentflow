@@ -1274,6 +1274,7 @@ svg {
   table-layout: fixed;
 }
 .workspace-diff-header {
+  font-size: var(--text-control);
   display: flex;
   align-items: center;
   gap: 6px;
@@ -1292,8 +1293,7 @@ svg {
 .workspace-diff-header button[aria-expanded="true"] svg {
   rotate: 90deg;
 }
-.workspace-diff-header span {
-  font-size: var(--text-small);
+.workspace-diff-header > span {
   white-space: nowrap;
 }
 .diffstat-blocks {
@@ -1302,8 +1302,8 @@ svg {
   gap: 1px;
 }
 .diffstat-blocks > span {
-  width: 8px;
-  height: 8px;
+  width: 1em;
+  height: 1em;
   background: var(--surface-soft);
   border: 1px solid var(--line);
 }
@@ -1323,7 +1323,7 @@ svg {
   flex: 1;
   min-width: 0;
   margin: 0;
-  font-size: var(--text-control);
+  font-size: inherit;
 }
 .workspace-diff-card pre {
   padding: 8px;

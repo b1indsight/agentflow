@@ -284,7 +284,7 @@ test("workspace diff shares the PR row and links the repository", async ({
     { ...blockedFlow, ...flow, workspace_diff: snapshot },
   ]);
   const firstHeader =
-    "diff --git a/first.ts b/first.ts\n--- a/first.ts\n+++ b/first.ts\n";
+    "diff --git a/app/controler/workflow/effects.py b/app/controler/workflow/effects.py\n--- a/app/controler/workflow/effects.py\n+++ b/app/controler/workflow/effects.py\n";
   const secondHeader =
     "diff --git a/second.py b/second.py\n--- a/second.py\n+++ b/second.py\n";
   const modeChange =
@@ -349,7 +349,7 @@ test("workspace diff shares the PR row and links the repository", async ({
     await expect(first.locator(".added")).toHaveText("+12");
     await expect(first.locator(".deleted")).toHaveText("−12");
     await expect(cards.getByRole("heading")).toHaveText([
-      "first.ts",
+      "app/controler/workflow/effects.py",
       "second.py",
       "file with spaces",
     ]);
