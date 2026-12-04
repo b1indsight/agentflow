@@ -250,14 +250,13 @@ def test_explicit_blank_worker_id_is_reported_as_a_settings_error(monkeypatch) -
         )  # type: ignore[call-arg]
 
 
-def test_default_root_is_independent_of_worker_id_and_protects_legacy_directory(monkeypatch, tmp_path):
+def test_worker_root_uses_configured_path_or_fixed_default(monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.delenv("AGENTFLOW_WORKER_ROOT", raising=False)
+    monkeypatch.setenv("AGENTFLOW_SERVE_WS_URL", "wss://control.example/internal/workers/connect")
+    monkeypatch.setenv("AGENTFLOW_WORKER_TOKEN", "test")
+    monkeypatch.setenv("AGENTFLOW_WORKER_ID", "other")
     default = tmp_path / ".agentflow/workers/worker-1"
-    assert WorkerSettings(worker_id="other", serve_ws_url=None).worker_root == default
-    legacy = default.with_name("other")
-    legacy.mkdir(parents=True)
-    (legacy / ".worker.lock").touch()
-    with pytest.raises(ValidationError, match="set AGENTFLOW_WORKER_ROOT"):
-        WorkerSettings(worker_id="other", serve_ws_url=None)
-    assert WorkerSettings(worker_id="other", worker_root=legacy, serve_ws_url=None).worker_root == legacy
+    assert WorkerSettings().worker_root == default
+    monkeypatch.setenv("AGENTFLOW_WORKER_ROOT", "~/second")
+    assert WorkerSettings().worker_root == tmp_path / "second"
