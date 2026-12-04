@@ -24,7 +24,6 @@ from app.persistence.schema import (
     BASE_BRANCH_UPGRADE,
     COLUMN_ADDITIONS,
     DISPATCH_NOTIFY,
-    RELEASE_REPO_IDENTITY_CONSTRAINT,
     SCHEMAS,
 )
 
@@ -110,11 +109,6 @@ def _pending_schema_updates(connection: Connection[Row], relations: dict[str, st
                 " AND NOT attisdropped AND NOT attnotnull"
             ).fetchone():
                 updates.extend(BASE_BRANCH_UPGRADE)
-            if connection.execute(
-                "SELECT 1 FROM pg_attribute WHERE attrelid='flow_executions'::regclass"
-                " AND attname='repo_identity' AND NOT attisdropped AND attnotnull"
-            ).fetchone():
-                updates.append(RELEASE_REPO_IDENTITY_CONSTRAINT)
             if connection.execute(
                 "SELECT 1 FROM pg_constraint WHERE conrelid='workers'::regclass"
                 " AND conname='workers_coding_agent_check' AND strpos(pg_get_constraintdef(oid), quote_literal('agy'))=0"

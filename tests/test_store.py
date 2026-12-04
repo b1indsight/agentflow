@@ -79,7 +79,10 @@ def test_startup_preserves_legacy_binding_identity(store):
     with store.connection() as connection:
         assert connection.execute(
             "SELECT repo_identity FROM flow_executions WHERE flow_id=%s", (other.id,),
-        ).fetchone() == {"repo_identity": None}
+        ).fetchone() == {"repo_identity": ""}
+        assert connection.execute(
+            "SELECT attnotnull FROM pg_attribute WHERE attrelid='flow_executions'::regclass AND attname='repo_identity'"
+        ).fetchone()["attnotnull"]
 
 
 def test_upgrade_fills_missing_flow_base(store):

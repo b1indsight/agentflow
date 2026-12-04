@@ -205,9 +205,10 @@ class AssignmentStore(Repository):
                     continue
                 self._db.lock_job(row["id"])
                 if row["bound_flow"] is None:
+                    # Older databases require a value for the unused repo_identity column.
                     bound = connection.execute(
-                        "INSERT INTO flow_executions(flow_id,worker_id,workspace,generation,bound_at)"
-                        " VALUES (%s,%s,%s,%s,%s) ON CONFLICT(flow_id) DO UPDATE SET"
+                        "INSERT INTO flow_executions(flow_id,worker_id,workspace,generation,bound_at,repo_identity)"
+                        " VALUES (%s,%s,%s,%s,%s,'') ON CONFLICT(flow_id) DO UPDATE SET"
                         " worker_id=EXCLUDED.worker_id,workspace=EXCLUDED.workspace,generation=EXCLUDED.generation,"
                         " bound_at=EXCLUDED.bound_at,"
                         " recovery_deadline=NULL,released_at=NULL WHERE flow_executions.released_at IS NOT NULL"
