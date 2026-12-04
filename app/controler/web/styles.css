@@ -1077,7 +1077,12 @@ svg {
   min-height: 0;
 }
 .primary-pane {
-  /* Anchor tab actions outside the scrolling body, within this grid column. */
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) auto;
+  min-height: 0;
+}
+.detail-viewport {
+  /* Anchor the jump button above the composer, outside the scrolling body. */
   position: relative;
   display: grid;
   min-height: 0;
@@ -1093,8 +1098,7 @@ svg {
 }
 .flow-input {
   flex-shrink: 0;
-  padding: 14px clamp(16px, 3vw, 42px);
-  padding-bottom: max(14px, env(safe-area-inset-bottom));
+  position: relative;
   border-top: 1px solid var(--line);
   background: var(--paper);
 }
@@ -1102,9 +1106,10 @@ svg {
   display: block;
   width: 100%;
   max-height: 55dvh;
-  min-height: 64px;
-  padding: 10px 12px;
-  border: 1px solid var(--line);
+  field-sizing: content;
+  padding: 8px clamp(16px, 3vw, 42px);
+  min-height: calc(2lh + 16px);
+  border: 0;
   border-radius: 0;
   background: var(--paper);
   color: var(--ink);
@@ -1186,14 +1191,29 @@ svg {
   padding: 0;
   background: var(--paper);
 }
+.flow-input .input-grip {
+  position: absolute;
+  inset: -7px 0 auto;
+  padding: 0;
+}
+.flow-input .input-grip::before {
+  width: 100%;
+  height: 1px;
+  background: transparent;
+}
+.flow-input .input-grip:hover::before,
+.flow-input .input-grip:focus-visible::before,
+.flow-input:has(textarea:focus-visible) .input-grip::before {
+  background: var(--accent);
+}
 .flow-input textarea:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 1px;
+  outline: none;
+}
+.flow-input .input-images {
+  margin: 0;
+  padding: 0 clamp(16px, 3vw, 42px) max(8px, env(safe-area-inset-bottom));
 }
 .flow-input .input-images > small {
-  flex: none;
-}
-.flow-input .input-images > button[type="submit"] {
   margin-left: auto;
 }
 .flow-input small {

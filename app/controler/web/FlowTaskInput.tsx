@@ -26,11 +26,13 @@ export function FlowTaskInput({
   onFilesChange,
   onValueChange,
   onSubmitShortcut,
+  conversation = false,
   ...props
 }: Omit<
   ComponentProps<"textarea">,
   "value" | "onChange" | "onPaste" | "onKeyDown"
 > & {
+  conversation?: boolean;
   value: string;
   files: File[];
   onFilesChange: (files: File[]) => void;
@@ -60,6 +62,10 @@ export function FlowTaskInput({
   }
   function resize(height: number) {
     const el = textarea.current!;
+    if (conversation) {
+      el.style.height = `${Math.max(0, height)}px`;
+      return;
+    }
     const min = parseFloat(getComputedStyle(el).minHeight);
     const dialog = el.closest("dialog");
     if (dialog && !dialog.style.marginBottom) {
@@ -69,6 +75,8 @@ export function FlowTaskInput({
   }
   const pastedCursor = useRef<number | null>(null);
   useLayoutEffect(() => {
+    // Resume sizing to the text after the user edits a manually resized draft.
+    if (conversation) textarea.current!.style.removeProperty("height");
     if (pastedCursor.current !== null) {
       textarea.current?.setSelectionRange(
         pastedCursor.current,
@@ -76,7 +84,7 @@ export function FlowTaskInput({
       );
       pastedCursor.current = null;
     }
-  }, [value]);
+  }, [value, conversation]);
 
   return (
     <div
@@ -184,7 +192,13 @@ export function FlowTaskInput({
           }
         }}
       />
-      <div className="input-images">
+      <div
+        className="input-images"
+        onClick={(event) => {
+          if (conversation && event.target === event.currentTarget)
+            textarea.current?.focus();
+        }}
+      >
         <input
           type="file"
           hidden
