@@ -2853,12 +2853,14 @@ pre code {
 .diff-window {
   --diff-font-family: var(--mono);
   --diff-text-color: var(--code-ink);
-  --diff-code-insert-background-color: #eaf4e8;
-  --diff-code-delete-background-color: #fcece9;
-  --diff-code-insert-edit-background-color: #c6e3c1;
-  --diff-code-delete-edit-background-color: #f6c7c0;
-  --diff-gutter-insert-background-color: #dcefd8;
-  --diff-gutter-delete-background-color: #f8dcd7;
+  /* Atom One Light editor canvas with atom/github's translucent patch colors. */
+  --diff-background-color: hsl(230 1% 98%);
+  --diff-code-insert-background-color: hsl(137 100% 55% / 15%);
+  --diff-code-delete-background-color: hsl(353 100% 66% / 15%);
+  --diff-code-insert-edit-background-color: hsl(135 73% 55% / 25%);
+  --diff-code-delete-edit-background-color: hsl(353 95% 66% / 25%);
+  --diff-gutter-insert-background-color: hsl(137 100% 55% / 25%);
+  --diff-gutter-delete-background-color: hsl(353 100% 66% / 25%);
   margin: 8px 0;
   max-height: 480px;
   border: 1px solid var(--line);
