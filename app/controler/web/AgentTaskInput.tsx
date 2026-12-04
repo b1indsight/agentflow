@@ -22,6 +22,7 @@ export function AgentTaskInput({
   onSubmit,
   mode,
   busy,
+  hidden,
   children,
 }: {
   children?: ReactNode;
@@ -32,6 +33,7 @@ export function AgentTaskInput({
   ) => Promise<void>;
   mode: keyof typeof composerCopy;
   busy: boolean;
+  hidden: boolean;
 }) {
   const id = useId();
   const [instruction, setInstruction] = useState("");
@@ -94,6 +96,7 @@ export function AgentTaskInput({
   };
   return (
     <form
+      hidden={hidden}
       className="flow-input"
       aria-label="与 Agent 交流"
       onSubmit={(event) => {
@@ -112,6 +115,7 @@ export function AgentTaskInput({
         aria-label={label}
         aria-describedby={`${id}-hint`}
         placeholder={placeholder}
+        conversation
         rows={2}
         maxLength={16000}
         value={instruction}
