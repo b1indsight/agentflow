@@ -46,7 +46,7 @@ from app.domain.models import (
 )
 from app.domain.review_models import ReviewFeedback
 
-PROTOCOL_VERSION: Literal[38] = 38
+PROTOCOL_VERSION: Literal[39] = 39
 MAX_PAYLOAD_ITEMS = 32
 MessageId = Annotated[str, Field(strict=True, pattern=r"^[0-9a-f]{32}$")]
 ConnectionEpoch = Annotated[str, Field(strict=True, min_length=1, max_length=64)]
@@ -59,8 +59,20 @@ class ProtocolModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
-class InitialTask(ProtocolModel):
-    kind: Literal["initial"] = "initial"
+class WorkspaceInitTask(ProtocolModel):
+    kind: Literal["workspace_init"] = "workspace_init"
+    flow_id: int = Field(gt=0)
+    attempt_id: int
+    repo: str
+    repo_identity: str
+    base_branch: str
+
+
+class WorkspaceInitResult(ProtocolModel):
+    kind: Literal["workspace_init"] = "workspace_init"
+
+
+class _CodingInputs(ProtocolModel):
     coding_agent: CodingBackend | None = Field(default=None, exclude_if=lambda value: value is None)
     flow_id: int = Field(gt=0)
     attempt_id: int
@@ -74,6 +86,16 @@ class InitialTask(ProtocolModel):
     repo_identity: str = ""
     resume_session_id: str | None = Field(default=None, exclude_if=lambda v: v is None)
     previous_head_sha: str | None = Field(default=None, exclude_if=lambda v: v is None)
+
+
+class CodingTask(_CodingInputs):
+    kind: Literal["coding"] = "coding"
+
+
+class InitialTask(_CodingInputs):
+    """Pre-split assignment retained for persisted executions and combined INITIAL jobs."""
+
+    kind: Literal["initial"] = "initial"
 
 
 class PushSecret(ProtocolModel):
@@ -152,7 +174,7 @@ class ArchiveTask(ArchiveIdentity):
 
 
 ExecutionTask = Annotated[
-    InitialTask | RevisionTask | ArchiveTask,
+    WorkspaceInitTask | CodingTask | InitialTask | RevisionTask | ArchiveTask,
     Field(discriminator="kind"),
 ]
 
@@ -162,8 +184,7 @@ class CodingTaskResult(ProtocolModel):
     workspace_diff: WorkspaceDiff | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
-class InitialTaskResult(CodingTaskResult):
-    kind: Literal["initial"] = "initial"
+class _DeliveryResult(CodingTaskResult):
     session_id: str | None
     last_message: str
     exit_code: int
@@ -177,6 +198,16 @@ class InitialTaskResult(CodingTaskResult):
     open_pr_call_id: str | None = None
     delivery_receipt: DeliveryReceipt | None = None
     input_request: str | None = Field(default=None, min_length=1, max_length=4000, exclude_if=lambda v: v is None)
+
+
+class CodingResult(_DeliveryResult):
+    kind: Literal["coding"] = "coding"
+
+
+class InitialTaskResult(_DeliveryResult):
+    """Original combined-job receipt, including its historical digest."""
+
+    kind: Literal["initial"] = "initial"
 
 
 class RevisionTaskResult(CodingTaskResult):
@@ -212,7 +243,7 @@ class ArchiveResult(ArchiveIdentity):
 
 
 ExecutionResult = Annotated[
-    InitialTaskResult | RevisionTaskResult | ArchiveResult,
+    WorkspaceInitResult | CodingResult | InitialTaskResult | RevisionTaskResult | ArchiveResult,
     Field(discriminator="kind"),
 ]
 
@@ -793,7 +824,7 @@ class Message[Payload: ToolCall | ToolResult](ProtocolModel):
     performs static checks only; receipt ACKs confer no business completion or authority.
     """
 
-    protocol_version: Literal[38]
+    protocol_version: Literal[39]
     message_id: MessageId
     connection_epoch: ConnectionEpoch | None
     ack: StrictBool
@@ -1011,7 +1042,7 @@ def accept_stop_id(receipt_id: MessageId) -> MessageId:
 
 
 class MessageHeader(TypedDict):
-    protocol_version: Literal[38]
+    protocol_version: Literal[39]
     message_id: MessageId
     connection_epoch: str | None
     ack: bool

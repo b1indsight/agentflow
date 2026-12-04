@@ -350,7 +350,7 @@ class ControlService:
             self.flows.using(tx).transition(flow, FlowEvent.RETRY_REQUESTED)
             self._retry_revision(tx, flow, failed, notes)
         elif delivery.state is DeliveryState.WAITING:
-            jobs.enqueue_job(flow, JobKind.INITIAL, payload={
+            jobs.enqueue_job(flow, JobKind.CODING, payload={
                 "owner_messages": notes, "agent_task_request_id": request_id,
             })
         else:
@@ -488,8 +488,11 @@ class ControlService:
                                  if (failed_job.payload or {}).get("purpose") != "answer" else [])
                         self._retry_revision(tx, fresh, failed_job, notes)
                     else:
-                        jobs_tx.enqueue_job(fresh, kind, payload=failed_job.payload if failed_job else (
-                            {"issue_number": fresh.issue_number} if fresh.issue_number is not None else {}))
+                        if kind is JobKind.CODING:
+                            execution = flows_tx.get_flow_execution(fresh.id)
+                            if execution is None or execution.released_at is not None:
+                                kind = JobKind.INITIAL
+                        jobs_tx.enqueue_job(fresh, kind, payload=failed_job.payload if failed_job else None)
         if fresh.state is FlowState.ARCHIVED and delivery is not None and delivery.state is DeliveryState.MERGED:
             self.notify_merge(fresh)
         else:

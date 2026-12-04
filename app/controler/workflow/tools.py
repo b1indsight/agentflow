@@ -53,18 +53,18 @@ class FlowToolService:
         self._locks: dict[int, asyncio.Lock] = {}
 
     def search(self, request: FlowSearchCall, *, worker_id: str, connection_epoch: str) -> FlowSearchResult:
-        """Resolve scope from the live, started initial job in the same snapshot as its page."""
+        """Resolve scope from the live, started delivery coding job in the same snapshot as its page."""
         args = request.arguments
         header = result_header(request.message_id)
         with self.database.read_snapshot() as tx:
             job = JobStore(tx).get_job(args.job_id)
             flow = (
                 FlowStore(tx).get_flow(job.required_flow_id)
-                if job is not None and job.kind is JobKind.INITIAL else None
+                if job is not None and job.codes_delivery else None
             )
             if (
                 job is None or job.started_at is None or job.result_received_at is not None
-                or flow is None or not flow.accepts(JobKind.INITIAL) or flow.current_attempt_id != job.attempt_id
+                or flow is None or not flow.accepts(JobKind.CODING) or flow.current_attempt_id != job.attempt_id
                 or not AssignmentStore(tx).assignment_active(job.id, worker_id, args.assignment_token, connection_epoch)
                 or StopStore(tx).has_pending(flow.id)
             ):
@@ -128,11 +128,11 @@ class FlowToolService:
         job = JobStore(self.database).get_job(arguments.job_id)
         execution = self.flows.get_flow_execution(arguments.flow_id)
         delivery = self.deliveries.get_attempt_delivery(arguments.attempt_id)
-        if flow is None or not flow.accepts(JobKind.INITIAL):
+        if flow is None or not flow.accepts(JobKind.CODING):
             raise FlowToolRejected(FlowToolErrorKind.CONFLICT, "Flow is not active")
         if (
             job is None
-            or job.kind is not JobKind.INITIAL
+            or not job.codes_delivery
             or job.flow_id != flow.id
             or job.attempt_id != arguments.attempt_id
             or flow.current_attempt_id != arguments.attempt_id
@@ -219,7 +219,7 @@ class FlowToolService:
             current_flow = tx.lock_workflow(flow.id)
             if (
                 current_flow is None
-                or not current_flow.accepts(JobKind.INITIAL)
+                or not current_flow.accepts(JobKind.CODING)
                 or current_flow.current_attempt_id != arguments.attempt_id
                 or not assignments_tx.assignment_active(
                     arguments.job_id,

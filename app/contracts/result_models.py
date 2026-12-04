@@ -88,7 +88,7 @@ Effect = Annotated[
 
 
 class RunUpdate(FrozenModel):
-    kind: Literal["initial", "revision"]
+    kind: Literal["initial", "coding", "revision"]
     session_id: str | None
     exit_code: int
 

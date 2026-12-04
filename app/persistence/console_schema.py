@@ -43,7 +43,8 @@ LEFT JOIN LATERAL (SELECT candidate.*
  FROM jobs candidate WHERE flow_id=f.id AND attempt_id=f.current_attempt_id
  AND kind<>'inference' ORDER BY id DESC LIMIT 1) j ON TRUE
 LEFT JOIN LATERAL (
- SELECT d.id AS diagnostic_job_id,d.kind AS diagnostic_kind,d.state AS diagnostic_state,
+ SELECT d.id AS diagnostic_job_id,CASE WHEN d.kind='initial' AND d.payload->>'workspace_only'='true'
+ THEN 'workspace_init' ELSE d.kind END AS diagnostic_kind,d.state AS diagnostic_state,
  d.started_at IS NOT NULL AS execution_started,d.recovery_deadline IS NOT NULL AS recovering,
  d.prepare_next_at IS NOT NULL AS preparation_retry,d.verify_next_at IS NOT NULL AS verification_retry,
  (d.result_received_at IS NOT NULL AND d.result_applied_at IS NULL) AS result_pending,
@@ -224,7 +225,7 @@ BEGIN
    UNION
    -- Include outstanding historical gaps and in-flight scans racing this reconnect.
    SELECT j.flow_id FROM jobs j JOIN console_sync s ON s.flow_id=j.flow_id
-   WHERE j.assigned_worker_id=NEW.worker_id AND j.kind IN ('initial','revision')
+   WHERE j.assigned_worker_id=NEW.worker_id AND j.kind IN ('initial','coding','revision')
    AND ((s.pending AND s.source='worker') OR
         (s.reason='worker_unavailable' AND s.source LIKE 'worker:'||j.attempt_id||':%'))
  ) affected ORDER BY flow_id;

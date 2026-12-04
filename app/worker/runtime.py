@@ -34,7 +34,6 @@ from app.contracts.protocol import (
     FlowSearchPage,
     FlowSearchQuery,
     FlowSearchResult,
-    InitialTask,
     MissingExecution,
     PushSecret,
     RenewPushCredential,
@@ -43,6 +42,7 @@ from app.contracts.protocol import (
     StopFence,
     WorkerMessage,
     WorkerMessageUnion,
+    WorkspaceInitTask,
     call_header,
     message_header,
 )
@@ -297,7 +297,7 @@ class WorkerRuntime:
             if record is not None and (record.job_id, record.assignment_token) == (
                 assignment.job_id, assignment.assignment_token,
             ):
-                agent = None if isinstance(assignment.task, ArchiveTask) else assignment.task.coding_agent
+                agent = None if isinstance(assignment.task, (ArchiveTask, WorkspaceInitTask)) else assignment.task.coding_agent
                 target = (record.selected_workspace, record.selected_generation, record.selected_repository,
                           record.coding_agent)
                 if target != (assignment.workspace, assignment.generation, assignment.task.repo, agent) or (
@@ -308,7 +308,7 @@ class WorkerRuntime:
         slot = next((item for item in self.workspaces.inventory()
                      if item.workspace == assignment.workspace), None)
         superseding = (slot is not None and assignment.generation > slot.generation
-                       and isinstance(assignment.task, InitialTask))
+                       and assignment.task.kind in {"workspace_init", "initial"})
         if (slot is None or slot.repository != assignment.task.repo
                 or (not superseding and (slot.generation != assignment.generation
                                         or slot.flow_id not in {None, assignment.flow_id}))):

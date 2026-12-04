@@ -14,6 +14,8 @@ flowchart TD
     create["FlowService.create_flow<br/>查重并写入 Flow"]
     attempt["AttemptService.create_attempt<br/>创建并选定本轮 Attempt"]
     initial["JobStore.enqueue_job<br/>为当前 Attempt 写入 INITIAL Job"]
+    bootstrap["WorkerExecutor 准备工作区并返回结果"]
+    coding["ResultApplication 提交初始化结果并排入 CODING"]
     dispatch["ServerCallbacks 通过 AssignmentStore 领取 Job<br/>JobCoordinator 调用对应的准备逻辑<br/>首轮由 AttemptService 组装任务，控制端发送 Assignment"]
     run["WorkerStateCallbacks 接收分配<br/>WorkerExecutor 在绑定工作区调用 CodingAgent"]
     apply["控制端保存 Job 终态<br/>ResultApplication.apply 核验并应用结果"]
@@ -29,9 +31,9 @@ flowchart TD
     released["FlowStore.release_flow_execution<br/>释放原 worker 的工作区绑定"]
 
     issue --> control --> create
-    source --> create --> attempt --> initial --> dispatch --> run --> apply
+    source --> create --> attempt --> initial --> bootstrap --> coding --> dispatch --> run --> apply
     apply -->|首轮请求输入| waiting
-    waiting -->|用户补充指令，排入 INITIAL| dispatch
+    waiting -->|用户补充指令，排入 CODING| dispatch
     apply -->|首轮确认 PR 或修订成功返回评审| review
     review -->|收到评审意见| feedback
     feedback -->|答复或修订，排入 REVISION| dispatch
@@ -51,7 +53,7 @@ flowchart TD
 |---|---|
 | `Flow`、`Attempt`、`Job` | `Flow` 标识整项任务，`current_attempt_id` 选中本次开工。一个 Attempt 可以先后运行多个 Job；等待输入后继续首轮、按意见修订都沿用本轮。创建事务提交后，控制端才唤醒派工。[创建入口](../../app/controler/console/api.py#L288) · [Issue 入口](../../app/controler/events/router.py#L90) · [创建事务](../../app/controler/workflow/creation.py#L27) |
 | `FlowExecution`、`Assignment` | `FlowExecution` 保存 Flow 占用的 worker、工作区和代次。`Assignment` 是发给 worker 的一次作业分配；控制端按作业及分配凭据接收终态，再交给 `ResultApplication`。[绑定对象](../../app/domain/models.py#L215) · [准备派工](../../app/controler/workflow/coordinator.py#L136) · [接收分配](../../app/worker/transport/state.py#L339) · [接收终态](../../app/controler/workers/callbacks.py#L626) |
-| `FlowDelivery`、`ReviewBatch` | `FlowDelivery` 保存本轮分支、提交和 PR。首轮调用 `FlowToolService` 可先得到已准备的回执；结果处理再确认交付。等待输入时补充指令会排入 INITIAL；已有 PR 时，用户指令、符合条件的 CI 失败也能触发 REVISION。评审分支按批次记录判定。[首轮交付](../../app/controler/workflow/initial.py#L42) · [工具回执](../../app/controler/workflow/tools.py#L257) · [补充指令](../../app/controler/workflow/service.py#L350) · [评审判定](../../app/controler/workflow/coordinator.py#L79) · [CI 修订](../../app/controler/reconciliation/ci.py#L10) |
+| `FlowDelivery`、`ReviewBatch` | `FlowDelivery` 保存本轮分支、提交和 PR。首轮调用 `FlowToolService` 可先得到已准备的回执；结果处理再确认交付。等待输入时补充指令会排入 CODING；已有 PR 时，用户指令、符合条件的 CI 失败也能触发 REVISION。评审分支按批次记录判定。[首轮交付](../../app/controler/workflow/initial.py#L42) · [工具回执](../../app/controler/workflow/tools.py#L257) · [补充指令](../../app/controler/workflow/service.py#L350) · [评审判定](../../app/controler/workflow/coordinator.py#L79) · [CI 修订](../../app/controler/reconciliation/ci.py#L10) |
 | 归档事实、执行绑定 | 手动归档可以在本轮尚未交付 PR 时发起。未确认的建 PR 操作可能使 Flow 暂留 `finalizing`；已核实的合并则可在同一事务中直接走完收尾并归档。归档事实保存 Attempt、原因和已知的 PR 证据。原 worker 的停止或结果回执另行驱动工作区释放，查看 `FlowExecution.released_at` 可确认释放时间。[手动归档](../../app/controler/workflow/service.py#L144) · [未合并关闭](../../app/controler/workflow/lifecycle.py#L159) · [合并归档](../../app/controler/workflow/lifecycle.py#L270) · [归档与释放条件](../../app/persistence/flows.py#L347) |
 
 ### 放大创建这一步：哪一层拿锁，哪一层开工？
@@ -67,7 +69,7 @@ flowchart TD
 
 在服务入口，Issue 锁覆盖查重、创建 Flow、选定 Attempt 和首次入队。直接调用 [FlowStore.create_flow](../../app/persistence/flows.py#L64) 的测试夹具自行取得同一把锁，只创建 Flow 和首个 Attempt。[恢复演练](../../scripts/smoke/recovery.py#L149)需要可领取的作业，也通过 FlowService 创建。服务入口遇到重复 Issue 返回 `None`，仓储直接插入重复活跃 Flow 会触发唯一约束。[重复创建测试](../../tests/test_store.py#L197) · [创建与重新开工并发测试](../../tests/test_workflow_transactions.py#L242)
 
-首次入队失败，Flow、Attempt 和创建事实一起回滚。归档后重新开工也由 AttemptService 选定新 Attempt 并入队。等待输入时收到补充指令，则直接为已有 Attempt 入队。[回滚测试](../../tests/test_workflow_transactions.py#L85) · [重新开工](../../app/controler/workflow/service.py#L177) · [补充输入](../../app/controler/workflow/service.py#L328)
+首次入队失败，Flow、Attempt 和创建事实一起回滚。归档后重新开工也由 AttemptService 选定新 Attempt 并入队。等待输入时收到补充指令，则为已有 Attempt 排入 CODING，复用已初始化的工作区。[回滚测试](../../tests/test_workflow_transactions.py#L85) · [重新开工](../../app/controler/workflow/service.py#L177) · [补充输入](../../app/controler/workflow/service.py#L328)
 
 ## 哪些职责可以收拢
 

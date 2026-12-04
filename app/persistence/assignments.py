@@ -11,7 +11,13 @@ from uuid import uuid4
 from psycopg.rows import class_row
 from psycopg.types.json import Jsonb
 
-from app.contracts.protocol import Failed, InferenceResult, TerminalPayload, terminal_digest
+from app.contracts.protocol import (
+    Failed,
+    InferenceResult,
+    Succeeded,
+    TerminalPayload,
+    terminal_digest,
+)
 from app.contracts.receipts import ResultInbox
 from app.domain.flow_policy import FlowEvent
 from app.domain.inference_models import InferenceFailure, InferenceTask
@@ -458,7 +464,7 @@ class AssignmentStore(Repository):
                 "SELECT f.installation_id,f.repo,jobs.workspace,jobs.generation FROM jobs"
                 " JOIN flows f ON f.id=jobs.flow_id AND f.current_attempt_id=jobs.attempt_id"
                 f" WHERE {_ACTIVE_ASSIGNMENT} AND f.installation_id IS NOT NULL"
-                " AND jobs.kind IN ('initial','revision') AND jobs.started_at IS NOT NULL"
+                " AND jobs.kind IN ('initial','coding','revision') AND jobs.started_at IS NOT NULL"
                 " AND jobs.result_received_at IS NULL AND jobs.lease_expires_at>%s"
                 " AND NOT EXISTS (SELECT 1 FROM execution_stops s WHERE s.flow_id=f.id"
                 " AND (s.state<>'confirmed' OR (s.job_id=jobs.id AND s.assignment_token=jobs.assignment_token)))",
@@ -510,6 +516,8 @@ class AssignmentStore(Repository):
                 if row.result_digest != digest:
                     return "conflict"
                 return "applied" if row.result_applied_at is not None else "pending"
+            if isinstance(terminal, Succeeded) and terminal.result.kind != row.execution_kind:
+                return "rejected"
             if not self.assignment_active(job_id, worker_id, token, connection_epoch):
                 return "rejected"
             stored = connection.execute(

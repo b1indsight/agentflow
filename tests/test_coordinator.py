@@ -11,11 +11,11 @@ from pydantic import SecretStr
 from pydantic_core import SchemaValidator, core_schema
 
 from app.contracts.protocol import (
+    CodingResult,
+    CodingTask,
     ExecutionResult,
     Failed,
     InferenceResult,
-    InitialTask,
-    InitialTaskResult,
     Succeeded,
     result_header,
     terminal_digest,
@@ -82,6 +82,23 @@ def coordinator(store: Store, github: GitHubApp) -> CoordinatorFixture:
     return subject
 
 
+async def claim_coding(store, subject, *, worker="worker-a", token="token", epoch="epoch"):
+    """Finish worker initialization before claiming the derived coding assignment."""
+    from app.contracts.protocol import WorkspaceInitResult, WorkspaceInitTask
+    from tests.workspace_fixtures import report_settled
+
+    initial = store.assignments.assign_job(worker, "init-token", epoch)
+    task = await subject.prepare(initial)
+    assert isinstance(task, WorkspaceInitTask)
+    assert store.assignments.start_assignment(initial.id, task.attempt_id, worker, "init-token", epoch)
+    assert await apply_result(subject, initial, WorkspaceInitResult()) is JobState.DONE
+    assert await subject.results.apply(initial.id) is JobState.DONE
+    report_settled(store, initial.id, epoch=epoch)
+    coding = store.assignments.assign_job(worker, token, epoch)
+    assert coding.kind is JobKind.CODING and coding.source_job_id == initial.id
+    return coding
+
+
 async def prepare_initial(subject, coding):
     """Complete the real title/branch inference before a scripted coding assignment."""
     preparing = asyncio.create_task(subject.prepare(coding))
@@ -127,10 +144,10 @@ async def test_assignment_selects_coding_default_without_inference_capability(st
     flow = ControlService(database=store.database).create_flow("owner/repo", 8, 42, coding_agent=agent_type)
     allowed = None if agent_type == "codex" else ["codex", agent_type]
     register_worker(store, "worker-a", repo=flow.repo, epoch="epoch", allowed_coding_agents=allowed)
-    job = store.assignments.assign_job("worker-a", "token", "epoch")
     github = RecordingGitHub()
     github.refs = {}
     subject = coordinator(store, github)
+    job = await claim_coding(store, subject)
     await prepare_initial(subject, job)
     store.workers.worker_ready("worker-a", "epoch", None)
     assert store.workers.list_workers()[0].inference is None
@@ -169,7 +186,7 @@ async def test_initial_waits_for_title_and_branch_from_one_inference(store, task
     github = RecordingGitHub()
     github.refs = {}
     subject = coordinator(store, github)
-    coding = store.assignments.assign_job("worker-a", "token", "epoch")
+    coding = await claim_coding(store, subject)
     preparing = asyncio.create_task(subject.prepare(coding))
     try:
         async with asyncio.timeout(2):
@@ -203,12 +220,12 @@ async def test_initial_waits_for_title_and_branch_from_one_inference(store, task
         assert store.assignments.record_assignment_result(naming.id, "worker-a", "naming", "epoch", result) == "pending"
         await subject.results.apply(naming.id)
         task = await asyncio.wait_for(preparing, 2)
-        assert isinstance(task, InitialTask) and task.branch == branch_slug
+        assert isinstance(task, CodingTask) and task.branch == branch_slug
         await asyncio.to_thread(subprocess.run, ["git", "check-ref-format", "--branch", task.branch],
                                 check=True, capture_output=True)
         assert store.flows.get_flow(flow.id).title == "移除登录功能"
         assert (await subject.prepare(coding)).branch == task.branch
-        assert [job.kind for job in store.jobs.list_jobs(flow.id)] == [JobKind.INITIAL, JobKind.INFERENCE]
+        assert [job.kind for job in store.jobs.list_jobs(flow.id)] == [JobKind.INITIAL, JobKind.CODING, JobKind.INFERENCE]
     finally:
         preparing.cancel()
         await asyncio.gather(preparing, return_exceptions=True)
@@ -219,7 +236,7 @@ async def test_initial_job_crosses_worker_boundary_and_opens_pr(store, prepared_
     flow, subject, github, request, result = prepared_initial
     job = store.jobs.get_job(request.arguments.job_id)
     task = await subject.prepare(job)
-    assert isinstance(task, InitialTask)
+    assert isinstance(task, CodingTask)
     assert task.flow_id == flow.id
     assert task.task_content == (flow.task_content or "Real issue\n\nReal body")
     title_job = store.jobs.get_job(store.flows.get_flow(flow.id).title_job_id)
@@ -240,7 +257,7 @@ async def test_initial_job_crosses_worker_boundary_and_opens_pr(store, prepared_
     assert github.opened == [task.branch]
     assert github.review_requests == [["carol"]]
     assert github.labels == [["flow:in-review"]]
-    assert [j.kind for j in store.jobs.list_jobs(flow.id) if j.kind is not JobKind.INFERENCE] == [JobKind.INITIAL]
+    assert [j.kind for j in store.jobs.list_jobs(flow.id) if j.kind is not JobKind.INFERENCE] == [JobKind.INITIAL, JobKind.CODING]
     assert store.flows.get_flow_execution(flow.id).released_at is None
 
 
@@ -261,7 +278,7 @@ async def test_issue_edits_change_prepared_text_without_resubmitting_title(store
         assert store.flows.get_flow(flow.id).task_content is None
         assert store.flows.get_flow(flow.id).title_job_id == title_job.id
         assert store.jobs.get_job(title_job.id).inference.task == title_job.inference.task
-    assert [job.id for job in store.jobs.list_jobs(flow.id)] == [coding.id, title_job.id]
+    assert [job.id for job in store.jobs.list_jobs(flow.id)] == [coding.source_job_id, coding.id, title_job.id]
 
 
 @pytest.fixture
@@ -271,7 +288,7 @@ async def pending_naming(store):
     github = RecordingGitHub()
     github.refs = {}
     subject = coordinator(store, github)
-    coding = store.assignments.assign_job("worker-a", "token", "epoch")
+    coding = await claim_coding(store, subject)
     preparing = asyncio.create_task(subject.prepare(coding))
     try:
         async with asyncio.timeout(2):
@@ -370,7 +387,7 @@ async def test_title_is_inferred_once_and_replayed_atomically(store, pending_nam
         await asyncio.gather(preparing, return_exceptions=True)
         assert store.deliveries.get_delivery(flow.id) is None
         task = await asyncio.wait_for(coordinator(store, subject.github).prepare(_coding), 2)
-        assert isinstance(task, InitialTask) and task.branch == reply["branch_slug"]
+        assert isinstance(task, CodingTask) and task.branch == reply["branch_slug"]
         assert store.deliveries.get_delivery(flow.id).branch == task.branch
         assert len([j for j in store.jobs.list_jobs(flow.id) if j.kind is JobKind.INFERENCE]) == 1
     else:
@@ -390,8 +407,9 @@ async def test_title_enqueue_failure_blocks_coding_without_an_id_fallback(store,
     monkeypatch.setattr(InferenceStore, "enqueue_inference", unavailable)
     flow = ControlService(database=store.database).create_flow("owner/repo", None, 42, task_content="\n原文 α\r\n")
     register_worker(store, "worker-a", repo=flow.repo, epoch="epoch")
-    job = store.assignments.assign_job("worker-a", "token", "epoch")
-    task = await coordinator(store, RecordingGitHub()).prepare(job)
+    subject = coordinator(store, RecordingGitHub())
+    job = await claim_coding(store, subject)
+    task = await subject.prepare(job)
     assert task is JobState.FAILED
     assert store.deliveries.get_delivery(flow.id) is None
     assert store.flows.get_flow(flow.id).title_job_id is None
@@ -416,7 +434,7 @@ async def test_naming_deadline_without_an_inference_worker_blocks_initial(store,
     assert ControlService(database=store.database).retry(store.flows.get_flow(flow.id))
     retry = store.assignments.assign_job("worker-a", "retry", "epoch")
     task = await prepare_initial(subject, retry)
-    assert isinstance(task, InitialTask) and task.branch == "feat/implement-task"
+    assert isinstance(task, CodingTask) and task.branch == "feat/implement-task"
     named = store.flows.get_flow(flow.id)
     assert named.current_attempt_id == flow.current_attempt_id and named.title_job_id != naming.id
 
@@ -425,7 +443,7 @@ async def test_initial_failure_after_open_pr_request_has_no_github_pr_side_effec
     # An agent can call the tool and then fail; its prepared receipt must not open a PR.
     flow, subject, github, request, _ = prepared_initial
     job = store.jobs.get_job(request.arguments.job_id)
-    result = InitialTaskResult(session_id="session-1", last_message="failed", exit_code=1)
+    result = CodingResult(session_id="session-1", last_message="failed", exit_code=1)
     assert await apply_result(subject, job, result) is JobState.FAILED
     assert github.opened == []
     assert store.deliveries.get_delivery(flow.id).state is DeliveryState.OPENING
@@ -456,7 +474,7 @@ async def test_initial_failure_keeps_diagnostics_local(store, prepared_initial, 
         delivery = store.deliveries.get_delivery(flow.id)
         delivery.pr_number, delivery.state = pr_number, DeliveryState.OPEN
         store.deliveries.update_delivery(delivery)
-    result = InitialTaskResult(
+    result = CodingResult(
         session_id=None if stage == "workspace" else "session-1",
         last_message="ignored raw message", exit_code=65, failure_stage=stage, failure_detail=detail,
     )

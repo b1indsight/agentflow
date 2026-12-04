@@ -44,8 +44,9 @@ class AttemptStore(Repository):
         """Read the coding assignment that owned this Attempt, even after the Flow rebinds."""
         with self._db.connection() as connection:
             row = connection.execute(
-                "SELECT assigned_worker_id FROM jobs WHERE attempt_id=%s AND kind IN ('initial','revision')"
-                " AND assigned_worker_id IS NOT NULL ORDER BY id DESC LIMIT 1", (attempt_id,),
+                "SELECT assigned_worker_id FROM jobs WHERE attempt_id=%s AND kind IN ('initial','coding','revision')"
+                " AND assigned_worker_id IS NOT NULL ORDER BY"
+                " (payload->>'workspace_only' IS DISTINCT FROM 'true') DESC, id DESC LIMIT 1", (attempt_id,),
             ).fetchone()
         return row["assigned_worker_id"] if row else None
 

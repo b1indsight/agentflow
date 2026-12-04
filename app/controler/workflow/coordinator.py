@@ -9,16 +9,18 @@ from pluggy import PluginManager
 from app.contracts.protocol import (
     AssignmentArguments,
     AssignmentSecret,
+    CodingTask,
     ExecutionTask,
     Failed,
     InitialTask,
     PushSecret,
     RevisionTask,
+    WorkspaceInitTask,
 )
 from app.controler.config import ServerSettings
 from app.controler.review.context import build_review_context
 from app.controler.workflow.archive import prepare_archive
-from app.controler.workflow.attempts import AttemptService, InitialTaskUnavailable
+from app.controler.workflow.attempts import AttemptService, AttemptTaskUnavailable
 from app.controler.workflow.preparation import (
     PreparationReadFailure,
     PreparationReads,
@@ -149,7 +151,7 @@ class JobCoordinator:
             return prepared
         model = None
         effort = None
-        if isinstance(prepared, (InitialTask, RevisionTask)):
+        if isinstance(prepared, (InitialTask, CodingTask, RevisionTask)):
             owner = next((item for item in self.workers.list_workspaces(worker)
                           if item.repository is None and item.connection_epoch == epoch), None)
             attempt = self.attempts.get_attempt(prepared.attempt_id)
@@ -220,7 +222,7 @@ class JobCoordinator:
 
         Remote dispatch callers should use ``prepare_for_assignment`` after claiming
         the job; that boundary also handles read retries, signing, and final fences.
-        This method may create INITIAL intent or freeze REVISION/ARCHIVE inputs.
+        This method may freeze the workspace base, create delivery intent or freeze REVISION/ARCHIVE inputs.
         GitHub reads run outside transactions, with state rechecked before freezing.
 
         Return an execution task when ready, DONE when the work is retired, FAILED
@@ -235,12 +237,14 @@ class JobCoordinator:
         if preparation_retired(flow, job, deliveries=self.deliveries):
             return JobState.DONE
 
-        if job.kind is JobKind.INITIAL:
+        if job.kind in {JobKind.INITIAL, JobKind.CODING}:
             try:
-                task = await self.attempt_service.build_initial_task(
+                if job.initializes_workspace:
+                    return await self.attempt_service.build_workspace_task(job, flow, github=self.github, reads=self.reads)
+                task = await self.attempt_service.build_coding_task(
                     job, flow, github=self.github, reads=self.reads, apply_result=self.results.apply,
                 )
-            except InitialTaskUnavailable as exc:
+            except AttemptTaskUnavailable as exc:
                 await self.fail(job, str(exc))
                 return JobState.FAILED
             return task if task is not None else JobState.DONE
@@ -264,7 +268,7 @@ class JobCoordinator:
         raise ValueError(f"unsupported job kind: {job.kind}")
 
     async def _assignment_secret(self, job: Job, task: ExecutionTask) -> AssignmentSecret | None:
-        if not isinstance(task, (InitialTask, RevisionTask)):
+        if not isinstance(task, (WorkspaceInitTask, InitialTask, CodingTask, RevisionTask)):
             return None
         flow = self.flows.get_flow(job.required_flow_id)
         if flow is None or flow.installation_id is None:

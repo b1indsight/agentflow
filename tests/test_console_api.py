@@ -851,10 +851,12 @@ async def test_queued_messages_reach_first_session_in_order_after_restart(store,
     service.append_agent_task(flow.id, "First note", str(uuid4()))
     service.append_agent_task(flow.id, "Second note", str(uuid4()))
     register_worker(store, "worker-1", repo=flow.repo, epoch="epoch")
-    job = store.assignments.assign_job("worker-1", "token", "epoch")
+    from tests.test_coordinator import claim_coding
+
     github = RecordingGitHub()
     github.refs = {}
     subject = coordinator(store, github)
+    job = await claim_coding(store, subject, worker="worker-1")
     first = await prepare_initial(subject, job)
     replay = await subject.prepare(job)
     assert first.images == replay.images == [PNG_IMAGE]
@@ -1311,9 +1313,9 @@ def test_browser_retry_reports_business_refusal_without_changes(console_runtime,
         ("queued", FlowState.QUEUED, "等待分配 Worker", "可用 Worker"),
         ("preparing", FlowState.RUNNING, "准备失败", "自动重试"),
         ("dispatching", FlowState.RUNNING, "等待 Worker 确认开始", "确认执行"),
-        ("running", FlowState.RUNNING, "初始编码正在执行", "执行结果"),
+        ("running", FlowState.RUNNING, "初始化正在执行", "执行结果"),
         ("revision", FlowState.RUNNING, "修订正在执行", "执行结果"),
-        ("execution_failed", FlowState.BLOCKED, "初始编码失败", "执行记录"),
+        ("execution_failed", FlowState.BLOCKED, "初始化失败", "执行记录"),
         ("recovering", FlowState.RUNNING, "执行状态待确认", "原 Worker"),
         ("verifying", FlowState.RUNNING, "结果校验暂时失败", "自动重试"),
         ("applying", FlowState.RUNNING, "结果已收到", "校验与应用"),

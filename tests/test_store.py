@@ -15,6 +15,7 @@ from app.contracts.protocol import (
     Failed,
     InitialTaskResult,
     Succeeded,
+    WorkspaceInitResult,
     terminal_digest,
 )
 from app.contracts.receipts import ResultInbox, decode_result_inbox, stop_receipt_digest
@@ -323,7 +324,7 @@ def test_attempt_and_job_lifecycle_round_trip(store: Store) -> None:
     assert claimed.id == job.id
     assert claimed.state is JobState.RUNNING
     assert claimed.attempt == 1
-    assert claimed.payload == {"issue_number": 8}
+    assert claimed.payload == {"issue_number": 8, "workspace_only": True}
     assert claimed.assigned_worker_id == "worker-1"
     assert claimed.assignment_token == "assignment-1"
 
@@ -443,9 +444,12 @@ def test_result_inbox_deduplicates_and_rejects_conflicting_payloads(store: Store
     terminal = Succeeded(
         job_id=job.id,
         assignment_token="token-1",
-        result=InitialTaskResult(session_id=None, last_message="completed", exit_code=0),
+        result=WorkspaceInitResult(),
     )
 
+    # A coding receipt cannot complete the workspace job or enqueue its successor.
+    wrong = terminal.model_copy(update={"result": InitialTaskResult(session_id=None, last_message="", exit_code=0)})
+    assert store.assignments.record_assignment_result(job.id, "worker-1", "token-1", "epoch-1", wrong) == "rejected"
     assert (
         store.assignments.record_assignment_result(job.id, "worker-1", "token-1", "epoch-1", terminal)
         == "pending"

@@ -327,11 +327,6 @@ async def test_completed_inference_heartbeat_skips_renewal_but_dispatches_payloa
 
         coding = enqueue_job(store, flow.id, JobKind.INITIAL)
         server.gateway.wake_all()
-        title_call = await next_call(InferenceRequest)
-        assert title_call.job_id == store.flows.get_flow(flow.id).title_job_id
-        await outgoing.put(WorkerMessage(**message_header(epoch), control=None,
-                                         payload=[answer(title_call)]).model_dump_json())
-        await settled(store, store.jobs.get_job(title_call.job_id), JobState.DONE)
         call = await next_call(Assignment)
         await outgoing.put(WorkerMessage(**message_header(epoch), control=None, payload=[
             Started(**call_header(), method="server.execution_started",

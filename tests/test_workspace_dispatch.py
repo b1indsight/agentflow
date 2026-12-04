@@ -156,11 +156,10 @@ async def test_demand_concurrent_dispatch_stop_and_result_isolate_workspaces(
         # Stopping one Flow must not stop its siblings; writer exit permits higher-generation reuse.
         stopped_job = required(store.jobs.get_job(stopped))
         flow = required(store.flows.get_flow(stopped_job.required_flow_id))
-        # Completed naming is retained when a running coding task is stopped.
+        # Stopping initialization releases the slot before coding or naming begins.
         control.finish(flow, reason=ArchiveReason.ABANDONED, summary="",
                        expected_attempt_id=flow.required_attempt_id)
-        title_job = required(store.jobs.get_job(required(store.flows.get_flow(flow.id)).title_job_id))
-        assert title_job.state is JobState.DONE
+        assert required(store.flows.get_flow(flow.id)).title_job_id is None
         peers.wake_all()
         await wait_until(lambda: bool(set(worker.running) - initial))
         assert set(siblings) <= set(worker.running)

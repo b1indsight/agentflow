@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.contracts.protocol import ExecutionStopped, InitialTaskResult, Succeeded
+from app.contracts.protocol import CodingResult, ExecutionStopped, Succeeded
 from app.contracts.result_models import ResultPending
 from app.controler.events.router import EventRouter
 from app.controler.reconciliation.pull_requests import Reconciler
@@ -509,7 +509,9 @@ async def test_initial_close_before_final_commit_keeps_identity_without_authoriz
         database=store.database,
     ).create_flow("owner/repo", 8, 42)
     register_worker(store, "worker", repo=flow.repo, epoch="epoch")
-    job = store.assignments.assign_job("worker", "token", "epoch")
+    from tests.test_coordinator import claim_coding
+
+    job = await claim_coding(store, coordinator(store, RecordingGitHub()), worker="worker")
     attempt = store.attempts.get_current_attempt(flow)
     delivery = store.deliveries.get_or_create_delivery(attempt.id, f"flow/{flow.id}")
     delivery.state, delivery.head_sha, delivery.base_branch = DeliveryState.OPENING, "abc123", "trunk"
@@ -520,7 +522,7 @@ async def test_initial_close_before_final_commit_keeps_identity_without_authoriz
                            job_id=job.id, name="flow.open_pr", arguments={"title": "Title", "body": "Body"})
     store.deliveries.complete_tool_call("initial", prepared)
     assert store.assignments.start_assignment(job.id, attempt.id, "worker", "token", "epoch")
-    result = InitialTaskResult(session_id="session-1", last_message="done", exit_code=0,
+    result = CodingResult(session_id="session-1", last_message="done", exit_code=0,
         vcs_backend=VcsKind.GIT, branch=delivery.branch, commit_sha="abc123", remote_sha="abc123",
         pushed=True, open_pr_call_id="initial", delivery_receipt=prepared)
     terminal = Succeeded(job_id=job.id, assignment_token="token", result=result)

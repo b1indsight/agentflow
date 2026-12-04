@@ -33,7 +33,8 @@ async def test_http_history_queues_behind_callbacks_but_not_execution(
         original = getattr(target, method)
 
         async def invoke(*args, **kwargs):
-            if blocked_phase == selected:
+            coding_phase = (selected != "result" or store.jobs.get_job(args[0]).kind.value == "coding")
+            if blocked_phase == selected and coding_phase:
                 started.set()
                 await release.wait()
             return await original(*args, **kwargs)
@@ -74,7 +75,6 @@ async def test_http_history_queues_behind_callbacks_but_not_execution(
     control = ControlService(database=store.database)
     control.cancel(flow)
     flow = control.resume(flow, expected_attempt_id=attempt.id)
-    job, = (job for job in store.jobs.list_jobs(flow.id) if job.attempt_id == flow.current_attempt_id)
     continuation = required(store.attempts.get_current_attempt(flow))
     continuation.codex_session_id, continuation.session_generation = other_session, 1
     store.attempts.update_attempt(continuation)
@@ -120,7 +120,7 @@ async def test_http_history_queues_behind_callbacks_but_not_execution(
                 assert blocked.status_code == 504, blocked.text
                 assert not release.is_set()
                 release.set()
-                await wait_until(lambda: required(store.jobs.get_job(job.id)).result_applied_at is not None)
+                await wait_until(lambda: store.flows.get_flow(flow.id).state.value == "review")
                 broker.timeout = 1
             first = await http.get(endpoint, params={"limit": 1})
             assert first.status_code == 200, first.text
@@ -130,7 +130,7 @@ async def test_http_history_queues_behind_callbacks_but_not_execution(
             assert first.json()["sessions"][0]["starts_at_beginning"]
             assert not first.json()["sessions"][0]["reached_end"]
             release.set()
-            await wait_until(lambda: required(store.jobs.get_job(job.id)).result_applied_at is not None)
+            await wait_until(lambda: store.flows.get_flow(flow.id).state.value == "review")
             second = await http.get(endpoint, params={"cursor": first.json()["next_cursor"]})
             assert second.status_code == 200, second.text
             assert second.json()["items"][0]["content"]["text"] == "Fixed"
