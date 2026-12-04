@@ -25,7 +25,7 @@ from app.domain.flow_policy import FlowEvent
 from app.domain.models import ArchiveReason, DeliveryState, FlowState, JobKind, JobState
 from app.persistence.console import ConsoleStore
 from app.persistence.store import Store
-from tests.flow_fixtures import apply_flow_event, enqueue_job
+from tests.flow_fixtures import apply_flow_event, enqueue_job, enqueue_legacy_initial
 from tests.workspace_fixtures import register_worker, report_settled
 
 
@@ -858,7 +858,7 @@ def test_lifecycle_source_filter_requires_known_versions_and_preserves_nulls(
 ):
     # SQL only classifies known origins; unknown/corrupt payloads must reach the durable decoder.
     flow = store.flows.create_flow("owner/lifecycle", 1, None)
-    job = enqueue_job(store, flow.id, JobKind.INITIAL)
+    job = enqueue_legacy_initial(store, flow.id)
     with store.connection() as connection:
         connection.execute(
             "UPDATE jobs SET state='running',started_at=%s,result_payload=%s WHERE id=%s",
