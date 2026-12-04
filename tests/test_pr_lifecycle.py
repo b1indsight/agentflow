@@ -511,9 +511,11 @@ async def test_initial_close_before_final_commit_keeps_identity_without_authoriz
     register_worker(store, "worker", repo=flow.repo, epoch="epoch")
     from tests.test_coordinator import claim_coding
 
-    job = await claim_coding(store, coordinator(store, RecordingGitHub()), worker="worker")
+    github = RecordingGitHub()
+    github.refs = {}
+    job = await claim_coding(store, coordinator(store, github), worker="worker")
     attempt = store.attempts.get_current_attempt(flow)
-    delivery = store.attempts.bind_delivery(attempt.id, f"flow/{flow.id}")
+    delivery = store.attempts.get_delivery(flow.id)
     delivery.state, delivery.head_sha, delivery.base_branch = DeliveryState.OPENING, "abc123", "trunk"
     delivery.title, delivery.body = "Title", "Body\n\nCloses #8"
     store.attempts.update_delivery(delivery)

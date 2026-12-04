@@ -239,7 +239,7 @@ async def test_late_query_cannot_overwrite_a_changed_workflow(store, merge_flow,
     await subject(store, github)._sweep()
     jobs = store.jobs.list_jobs(merge_flow.id)
     if change == "attempt":
-        assert [j.kind for j in jobs] == [JobKind.INITIAL, JobKind.CODING]
+        assert [j.kind for j in jobs] == [JobKind.INITIAL]
         assert store.attempts.get_delivery(merge_flow.id).pr_number is None
         return
     assert [j.kind for j in jobs] == ([JobKind.ARCHIVE] if change == "merged" else [])

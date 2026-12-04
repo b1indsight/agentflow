@@ -122,7 +122,7 @@ def test_direct_tasks_keep_independent_inputs_through_retry_and_resume(store: St
     with store.connection() as connection:
         owners = connection.execute("SELECT count(*) AS n FROM flows WHERE is_issue_owner").fetchone()
         assert owners is not None and owners["n"] == 0
-    assert [job.kind for job in store.jobs.list_jobs(first.id)[-2:]] == [JobKind.INITIAL, JobKind.CODING]
+    assert [job.kind for job in store.jobs.list_jobs(first.id)[-1:]] == [JobKind.INITIAL]
 
 
 def test_coding_waits_while_workspace_initialization_is_requeued(store):
@@ -137,15 +137,14 @@ def test_coding_waits_while_workspace_initialization_is_requeued(store):
     )
     assert state is JobState.QUEUED
     assert store.assignments.assign_job("worker-1", "early", "epoch") is None
-    _, coding = store.jobs.list_jobs(flow.id)
-    assert coding.state is JobState.QUEUED and coding.source_job_id == initial.id
+    assert [j.kind for j in store.jobs.list_jobs(flow.id)] == [JobKind.INITIAL]
 
 
 def test_direct_task_creation_rolls_back_input_and_initial_job(store: Store, monkeypatch):
     enqueue = JobStore.enqueue_job
 
     def fail_enqueue(self, flow, kind, *args, **kwargs):
-        if kind is JobKind.CODING:
+        if kind is JobKind.INITIAL:
             raise RuntimeError("enqueue interrupted")
         return enqueue(self, flow, kind, *args, **kwargs)
 
@@ -297,7 +296,7 @@ def test_trigger_and_operator_resume_share_issue_reservation(store: Store, postg
     assert active is not None and active.id == (created.id if created else flow.id)
     assert resume_won is (created is None)
     assert [job.kind for job in store.jobs.list_jobs(active.id) if job.state is JobState.QUEUED] == [
-        JobKind.INITIAL, JobKind.CODING,
+        JobKind.INITIAL,
     ]
 
 
@@ -414,9 +413,7 @@ def test_direct_and_delegated_creation_share_committed_job_notification(store):
     def notify():
         flow = store.flows.get_active_flow("owner/repo", 17)
         assert flow is not None
-        job, coding = store.jobs.list_jobs(flow.id)
-        assert coding.kind is JobKind.CODING and coding.source_job_id == job.id
-        assert coding.attempt_id == flow.required_attempt_id
+        job, = store.jobs.list_jobs(flow.id)
         assert job.kind is JobKind.INITIAL and job.attempt_id == flow.required_attempt_id
         notifications.append(job.id)
 

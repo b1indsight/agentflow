@@ -49,7 +49,7 @@ from tests.flow_fixtures import PNG_IMAGE, apply_flow_event, enqueue_job
 from tests.github import RecordingGitHub
 from tests.test_cancel_drain import running
 from tests.test_conversation_history import SESSION, codex_agent, message, rollout
-from tests.test_coordinator import apply_result, coordinator, prepare_initial
+from tests.test_coordinator import apply_result, coordinator
 from tests.test_merge import route_merge
 from tests.test_revision_delivery import revision_output, verified_result
 from tests.test_workflow_transactions import accepted_coding
@@ -283,7 +283,7 @@ def test_manual_creation_without_issue_is_atomic_visible_and_owner_only(console_
         assert client.get("/api/flows", headers=headers).json()["items"][0]["id"] == detail["id"]
     flow = store.flows.get_flow(detail["id"])
     assert flow.repo == payload["repo"] and flow.installation_id == 42
-    assert [job.kind for job in store.jobs.list_jobs(flow.id)] == [JobKind.INITIAL, JobKind.CODING]
+    assert [job.kind for job in store.jobs.list_jobs(flow.id)] == [JobKind.INITIAL]
     assert console_runtime.gateway.wake_all.called
 
 
@@ -857,7 +857,7 @@ async def test_queued_messages_reach_first_session_in_order_after_restart(store,
     github.refs = {}
     subject = coordinator(store, github)
     job = await claim_coding(store, subject, worker="worker-1")
-    first = await prepare_initial(subject, job)
+    first = await subject.prepare(job)
     replay = await subject.prepare(job)
     assert first.images == replay.images == [PNG_IMAGE]
     assert first.task_content == replay.task_content == flow.task_content + "\n\nFirst note\n\nSecond note"
@@ -1141,7 +1141,7 @@ def test_archive_is_idempotent_and_resume_starts_a_new_attempt(console_runtime, 
         assert activity.archived(flow.id, flow.required_attempt_id) == first_archive
         assert activity.archived(flow.id, body["current_attempt_id"]) is None
         jobs = store.jobs.list_jobs(flow.id)
-        assert [j.kind for j in jobs] == [JobKind.INITIAL, JobKind.CODING]
+        assert [j.kind for j in jobs] == [JobKind.INITIAL]
         assert all(j.attempt_id == body["current_attempt_id"] for j in jobs)
 
         # Once the replacement also archives, state alone would allow the old tab to start C.
@@ -1254,10 +1254,9 @@ def test_retry_commits_before_waking_workers_on_the_event_loop(console_runtime, 
     assert response.json()["phase"] == "queued"
     assert response.json()["current_attempt_id"] == flow.current_attempt_id
     jobs = store.jobs.list_jobs(flow.id)
-    assert len(jobs) == 3
+    assert len(jobs) == 2
     assert jobs[1].kind == original.kind and jobs[1].payload == original.payload
-    assert jobs[2].kind is JobKind.CODING and jobs[2].source_job_id == jobs[1].id
-    assert notifications == [(loop_thread, FlowState.QUEUED, 3)]
+    assert notifications == [(loop_thread, FlowState.QUEUED, 2)]
 
 
 @pytest.mark.parametrize("command", ["retry", "resume"])
@@ -1284,7 +1283,7 @@ def test_concurrent_browser_commands_enqueue_only_once(console_runtime, store, c
     assert rejected.json() == {
         "detail": "resume_rejected" if command == "resume" else "retry_no_change"
     }
-    assert [j.kind for j in store.jobs.list_jobs(flow.id)] == [JobKind.INITIAL, JobKind.CODING]
+    assert [j.kind for j in store.jobs.list_jobs(flow.id)] == [JobKind.INITIAL]
     assert (store.flows.get_flow(flow.id).current_attempt_id != flow.current_attempt_id) == (command == "resume")
     console_runtime.gateway.wake_all.assert_called_once_with()
 

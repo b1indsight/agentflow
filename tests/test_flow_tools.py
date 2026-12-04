@@ -44,9 +44,11 @@ async def test_direct_open_pr_preserves_body_without_closing_a_fake_issue(store,
     register_worker(store, "worker-a", repo=flow.repo, epoch="epoch")
     from tests.test_coordinator import claim_coding, coordinator
 
-    job = await claim_coding(store, coordinator(store, RecordingGitHub()))
+    github = RecordingGitHub()
+    github.refs = {}
+    job = await claim_coding(store, coordinator(store, github))
     assert store.assignments.start_assignment(job.id, attempt.id, "worker-a", "token", "epoch")
-    delivery = store.attempts.bind_delivery(flow.required_attempt_id, flow.initial_branch)
+    delivery = store.attempts.get_delivery(flow.id)
     delivery.base_branch = "trunk"
     store.attempts.update_delivery(delivery)
     body = "\n## Direct result\n\nPreserve trailing whitespace.  \n"

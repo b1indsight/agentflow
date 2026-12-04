@@ -174,7 +174,7 @@ async def prepared_initial(store: Store, recording_resources: None, request):
     from app.controler.workflow.service import ControlService
     from app.domain.models import VcsKind
     from tests.github import RecordingGitHub
-    from tests.test_coordinator import claim_coding, coordinator, prepare_initial
+    from tests.test_coordinator import claim_coding, coordinator
     from tests.workspace_fixtures import register_worker
 
     content = getattr(request, "param", None)
@@ -187,7 +187,7 @@ async def prepared_initial(store: Store, recording_resources: None, request):
     github.refs = {}
     subject = coordinator(store, github)
     job = await claim_coding(store, subject)
-    task = await prepare_initial(subject, job)
+    task = await subject.prepare(job)
     assert isinstance(task, CodingTask)
     github.refs[task.branch] = "abc123"
     assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "token", "epoch")

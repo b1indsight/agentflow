@@ -82,7 +82,7 @@ def coordinator(store: Store, github: GitHubApp) -> CoordinatorFixture:
     return subject
 
 
-async def claim_coding(store, subject, *, worker="worker-a", token="token", epoch="epoch"):
+async def finish_initial(store, subject, *, worker="worker-a", epoch="epoch"):
     """Finish worker initialization before claiming the derived coding assignment."""
     from app.contracts.protocol import WorkspaceInitResult, WorkspaceInitTask
     from tests.workspace_fixtures import report_settled
@@ -94,44 +94,33 @@ async def claim_coding(store, subject, *, worker="worker-a", token="token", epoc
     assert await apply_result(subject, initial, WorkspaceInitResult()) is JobState.DONE
     assert await subject.results.apply(initial.id) is JobState.DONE
     report_settled(store, initial.id, epoch=epoch)
+    return initial
+
+
+async def claim_coding(store, subject, *, worker="worker-a", token="token", epoch="epoch"):
+    initial = await finish_initial(store, subject, worker=worker, epoch=epoch)
+    return await finish_naming_and_claim(store, subject, initial, worker, token, epoch)
+
+
+async def finish_naming_and_claim(store, subject, initial, worker, token, epoch):
+    flow = subject.flows.get_flow(initial.flow_id)
+    if subject.attempts.get_delivery(flow.id) is None:
+        subject.workers.worker_ready(worker, epoch, InferenceCapability(adapter_version="codex/v1"))
+        naming = subject.assignments.assign_job(worker, "naming", epoch, slot="infer")
+        assert naming is not None and naming.id == flow.title_job_id
+        call = naming.inference.current_task
+        response = InferenceResult(
+            **result_header(call.request_id), method="worker.infer", job_id=naming.id,
+            assignment_token="naming", output=InferenceOutput(
+                request_id=call.request_id, request_digest=call.digest, adapter_version="codex/v1",
+                text=json.dumps({"title": "Task title", "branch_slug": "feat/implement-task"}),
+            ),
+        )
+        assert subject.assignments.record_assignment_result(naming.id, worker, "naming", epoch, response) == "pending"
+        await subject.results.apply(naming.id)
     coding = store.assignments.assign_job(worker, token, epoch)
     assert coding.kind is JobKind.CODING and coding.source_job_id == initial.id
     return coding
-
-
-async def prepare_initial(subject, coding):
-    """Complete the real title/branch inference before a scripted coding assignment."""
-    preparing = asyncio.create_task(subject.prepare(coding))
-    try:
-        async with asyncio.timeout(3):
-            while not preparing.done():
-                flow = subject.flows.get_flow(coding.flow_id)
-                naming = subject.jobs.get_job(flow.title_job_id) if flow.title_job_id is not None else None
-                if naming is not None and naming.state in {JobState.QUEUED, JobState.RUNNING}:
-                    break
-                await asyncio.sleep(.01)
-            if preparing.done():
-                return preparing.result()
-            worker_id = coding.assigned_worker_id
-            worker = next(w for w in subject.workers.list_workers() if w.worker_id == worker_id)
-            epoch = worker.connection_epoch
-            subject.workers.worker_ready(worker_id, epoch, InferenceCapability(adapter_version="codex/v1"))
-            naming = subject.assignments.assign_job(worker_id, "naming", epoch, slot="infer")
-            assert naming is not None and naming.id == flow.title_job_id
-            call = naming.inference.current_task
-            response = InferenceResult(
-                **result_header(call.request_id), method="worker.infer", job_id=naming.id,
-                assignment_token="naming", output=InferenceOutput(
-                    request_id=call.request_id, request_digest=call.digest, adapter_version="codex/v1",
-                    text=json.dumps({"title": "Task title", "branch_slug": "feat/implement-task"}),
-                ),
-            )
-            assert subject.assignments.record_assignment_result(naming.id, worker_id, "naming", epoch, response) == "pending"
-            await subject.results.apply(naming.id)
-            return await preparing
-    finally:
-        preparing.cancel()
-        await asyncio.gather(preparing, return_exceptions=True)
 
 
 @pytest.mark.parametrize("agent_type,expected,effort", [
@@ -148,7 +137,7 @@ async def test_assignment_selects_coding_default_without_inference_capability(st
     github.refs = {}
     subject = coordinator(store, github)
     job = await claim_coding(store, subject)
-    await prepare_initial(subject, job)
+    await subject.prepare(job)
     store.workers.worker_ready("worker-a", "epoch", None)
     assert store.workers.list_workers()[0].inference is None
     SettingsStore(store.database).update(
@@ -186,51 +175,46 @@ async def test_initial_waits_for_title_and_branch_from_one_inference(store, task
     github = RecordingGitHub()
     github.refs = {}
     subject = coordinator(store, github)
-    coding = await claim_coding(store, subject)
-    # Initialization already committed naming before coding preparation runs.
-    assert store.flows.get_flow(flow.id).title_job_id is not None
+    await finish_initial(store, subject)
+    assert store.assignments.assign_job("worker-a", "too-early", "epoch") is None
+    assert all(j.kind is not JobKind.CODING for j in store.jobs.list_jobs(flow.id))
     github.resource_calls.clear()
-    preparing = asyncio.create_task(subject.prepare(coding))
-    try:
-        assert not preparing.done()
-        assert store.attempts.get_delivery(flow.id) is None
-        store.workers.worker_ready("worker-a", "epoch", InferenceCapability(adapter_version="codex/v1"))
-        naming = store.assignments.assign_job("worker-a", "naming", "epoch", slot="infer")
-        assert naming.id == store.flows.get_flow(flow.id).title_job_id
-        call = naming.inference.current_task
-        # The naming inference, not the later coding prompt, must choose a typed branch slug.
-        naming_prompt = call.messages[0].content
-        assert "Conventional Commits" in naming_prompt
-        assert "<type>[optional scope][!]: <description>" in naming_prompt
-        assert "<type>/<description>" in naming_prompt
-        assert "feat(auth)!: remove login -> feat/remove-login" in naming_prompt
-        assert "fix/pagination-cursor" in naming_prompt
-        assert "flow/ and heads/ prefixes are reserved" in naming_prompt
-        assert call.messages[1].content == task_content
-        # Like Codex structured output, the Rust regex engine rejects lookaround at compile time.
-        pattern = call.output_schema["properties"]["branch_slug"]["pattern"]
-        assert SchemaValidator(core_schema.str_schema(pattern=pattern)).validate_python(branch_slug) == branch_slug
-        result = InferenceResult(
-            **result_header(call.request_id), method="worker.infer", job_id=naming.id,
-            assignment_token="naming", output=InferenceOutput(
-                request_id=call.request_id, request_digest=call.digest, adapter_version="codex/v1",
-                text=json.dumps({"title": "移除登录功能", "branch_slug": branch_slug}),
-            ),
-        )
-        assert store.assignments.record_assignment_result(naming.id, "worker-a", "naming", "epoch", result) == "pending"
-        await subject.results.apply(naming.id)
-        task = await asyncio.wait_for(preparing, 2)
-        assert isinstance(task, CodingTask) and task.branch == branch_slug
-        assert task.base_branch == coding.payload["base_branch"]
-        assert all(c["operation"] not in {"fetch_repository", "fetch_issue"} for c in github.resource_calls)
-        await asyncio.to_thread(subprocess.run, ["git", "check-ref-format", "--branch", task.branch],
-                                check=True, capture_output=True)
-        assert store.flows.get_flow(flow.id).title == "移除登录功能"
-        assert (await subject.prepare(coding)).branch == task.branch
-        assert [job.kind for job in store.jobs.list_jobs(flow.id)] == [JobKind.INITIAL, JobKind.CODING, JobKind.INFERENCE]
-    finally:
-        preparing.cancel()
-        await asyncio.gather(preparing, return_exceptions=True)
+    assert store.attempts.get_delivery(flow.id) is None
+    store.workers.worker_ready("worker-a", "epoch", InferenceCapability(adapter_version="codex/v1"))
+    naming = store.assignments.assign_job("worker-a", "naming", "epoch", slot="infer")
+    assert naming.id == store.flows.get_flow(flow.id).title_job_id
+    call = naming.inference.current_task
+    # The naming inference, not the later coding prompt, must choose a typed branch slug.
+    naming_prompt = call.messages[0].content
+    assert "Conventional Commits" in naming_prompt
+    assert "<type>[optional scope][!]: <description>" in naming_prompt
+    assert "<type>/<description>" in naming_prompt
+    assert "feat(auth)!: remove login -> feat/remove-login" in naming_prompt
+    assert "fix/pagination-cursor" in naming_prompt
+    assert "flow/ and heads/ prefixes are reserved" in naming_prompt
+    assert call.messages[1].content == task_content
+    # Like Codex structured output, the Rust regex engine rejects lookaround at compile time.
+    pattern = call.output_schema["properties"]["branch_slug"]["pattern"]
+    assert SchemaValidator(core_schema.str_schema(pattern=pattern)).validate_python(branch_slug) == branch_slug
+    result = InferenceResult(
+        **result_header(call.request_id), method="worker.infer", job_id=naming.id,
+        assignment_token="naming", output=InferenceOutput(
+            request_id=call.request_id, request_digest=call.digest, adapter_version="codex/v1",
+            text=json.dumps({"title": "移除登录功能", "branch_slug": branch_slug}),
+        ),
+    )
+    assert store.assignments.record_assignment_result(naming.id, "worker-a", "naming", "epoch", result) == "pending"
+    await subject.results.apply(naming.id)
+    coding = store.assignments.assign_job("worker-a", "token", "epoch")
+    task = await subject.prepare(coding)
+    assert isinstance(task, CodingTask) and task.branch == branch_slug
+    assert task.base_branch == "trunk"
+    assert all(c["operation"] not in {"fetch_repository", "fetch_issue"} for c in github.resource_calls)
+    await asyncio.to_thread(subprocess.run, ["git", "check-ref-format", "--branch", task.branch],
+                            check=True, capture_output=True)
+    assert store.flows.get_flow(flow.id).title == "移除登录功能"
+    assert (await subject.prepare(coding)).branch == task.branch
+    assert [job.kind for job in store.jobs.list_jobs(flow.id)] == [JobKind.INITIAL, JobKind.INFERENCE, JobKind.CODING]
 
 
 @pytest.mark.parametrize("prepared_initial", [None, "\n直接任务 α\r\n完整需求 β\n"], indirect=True)
@@ -265,7 +249,7 @@ async def test_initial_job_crosses_worker_boundary_and_opens_pr(store, prepared_
     assert store.flows.get_flow_execution(flow.id).released_at is None
 
 
-async def test_issue_edits_change_prepared_text_without_resubmitting_title(store, prepared_initial, monkeypatch):
+async def test_issue_edits_do_not_change_queued_coding_input(store, prepared_initial, monkeypatch):
     # Edits are observed on preparation, not a new session trigger or persisted direct input.
     from app.github import Issue
 
@@ -278,11 +262,11 @@ async def test_issue_edits_change_prepared_text_without_resubmitting_title(store
 
         monkeypatch.setattr(Issue, "refetch", refetch)
         task = await subject.prepare(coding)
-        assert task.task_content == ("改名 α\n\n\n更新正文 β\r\n" if body else "改名 α")
+        assert task.task_content == coding.payload["coding"]["task_content"] == "Real issue\n\nReal body"
         assert store.flows.get_flow(flow.id).task_content is None
         assert store.flows.get_flow(flow.id).title_job_id == title_job.id
         assert store.jobs.get_job(title_job.id).inference.task == title_job.inference.task
-    assert [job.id for job in store.jobs.list_jobs(flow.id)] == [coding.source_job_id, coding.id, title_job.id]
+    assert [job.id for job in store.jobs.list_jobs(flow.id)] == [coding.source_job_id, title_job.id, coding.id]
 
 
 @pytest.fixture
@@ -292,16 +276,9 @@ async def pending_naming(store):
     github = RecordingGitHub()
     github.refs = {}
     subject = coordinator(store, github)
-    coding = await claim_coding(store, subject)
-    preparing = asyncio.create_task(subject.prepare(coding))
-    try:
-        async with asyncio.timeout(2):
-            while (flow := store.flows.get_flow(flow.id)).title_job_id is None:
-                await asyncio.sleep(.01)
-        yield flow, subject, coding, preparing, store.jobs.get_job(flow.title_job_id)
-    finally:
-        preparing.cancel()
-        await asyncio.gather(preparing, return_exceptions=True)
+    await finish_initial(store, subject)
+    flow = store.flows.get_flow(flow.id)
+    return flow, subject, store.jobs.get_job(flow.title_job_id)
 
 
 @pytest.mark.parametrize("reply,cancelled,expected", [
@@ -345,7 +322,7 @@ async def pending_naming(store):
 ])
 async def test_title_is_inferred_once_and_replayed_atomically(store, pending_naming, monkeypatch, reply, cancelled, expected):
     # Recover the branch from the same inference after title application, before delivery exists.
-    flow, subject, _coding, preparing, title_job = pending_naming
+    flow, subject, title_job = pending_naming
     assert title_job is not None and title_job.inference.source_attempt_id == flow.current_attempt_id
     assert title_job.inference.task.messages[-1].content == "Real issue\n\nReal body"
     assert store.flows.get_flow(flow.id).title_job_id == title_job.id
@@ -387,16 +364,13 @@ async def test_title_is_inferred_once_and_replayed_atomically(store, pending_nam
     await coordinator(store, subject.github).results.apply(assigned.id)
     assert store.flows.get_flow(flow.id).title == expected
     if expected is not None:
-        preparing.cancel()
-        await asyncio.gather(preparing, return_exceptions=True)
-        assert store.attempts.get_delivery(flow.id) is None
-        task = await asyncio.wait_for(coordinator(store, subject.github).prepare(_coding), 2)
+        coding = store.assignments.assign_job("worker-a", "token", "epoch")
+        task = await coordinator(store, subject.github).prepare(coding)
         assert isinstance(task, CodingTask) and task.branch == reply["branch_slug"]
         assert store.attempts.get_delivery(flow.id).branch == task.branch
         assert len([j for j in store.jobs.list_jobs(flow.id) if j.kind is JobKind.INFERENCE]) == 1
     else:
-        task = await asyncio.wait_for(preparing, 2)
-        assert task is (JobState.DONE if cancelled else JobState.FAILED)
+        assert all(j.kind is not JobKind.CODING for j in store.jobs.list_jobs(flow.id))
         assert store.attempts.get_delivery(flow.id) is None
     assert store.jobs.get_job(assigned.id).result_applied_at is not None
 
@@ -418,31 +392,27 @@ async def test_title_enqueue_failure_blocks_coding_without_an_id_fallback(store,
     task = await subject.prepare(initial)
     assert store.assignments.start_assignment(initial.id, task.attempt_id, "worker-a", "init-token", "epoch")
     assert await apply_result(subject, initial, WorkspaceInitResult()) is JobState.FAILED
-    coding = next(job for job in store.jobs.list_jobs(flow.id) if job.kind is JobKind.CODING)
-    assert coding.state is JobState.FAILED and coding.started_at is None
+    assert all(j.kind is not JobKind.CODING for j in store.jobs.list_jobs(flow.id))
     assert store.attempts.get_delivery(flow.id) is None
     assert store.flows.get_flow(flow.id).title_job_id is None
 
 
 async def test_naming_deadline_without_an_inference_worker_blocks_initial(store, pending_naming, monkeypatch):
     # A coding-only worker cannot leave preparation waiting forever for inference.
-    flow, subject, coding, preparing, naming = pending_naming
+    flow, subject, naming = pending_naming
     deadline = naming.created_at + timedelta(seconds=60)
     assert naming.inference.deadline_at == deadline
     monkeypatch.setattr(store.database, "_clock", lambda: deadline + timedelta(seconds=1))
-    assert await asyncio.wait_for(preparing, 2) is JobState.FAILED
+    assert store.inference.inference_needs_cancel(naming.id)
     assert store.flows.get_flow(flow.id).state is FlowState.BLOCKED
     assert store.attempts.get_delivery(flow.id) is None
-    assert store.jobs.get_job(coding.id).started_at is None
-    assert "execution_timeout" in store.jobs.get_job(coding.id).last_error
+    assert all(job.kind is not JobKind.CODING for job in store.jobs.list_jobs(flow.id))
 
     # Explicit retry retains the attempt but starts one new logical naming call.
-    from tests.workspace_fixtures import report_settled
-
-    report_settled(store, coding.id, epoch="epoch")
     assert ControlService(database=store.database).retry(store.flows.get_flow(flow.id))
-    retry = store.assignments.assign_job("worker-a", "retry", "epoch")
-    task = await prepare_initial(subject, retry)
+    initial = store.jobs.latest_initial(flow.required_attempt_id)
+    retry = await finish_naming_and_claim(store, subject, initial, "worker-a", "retry", "epoch")
+    task = await subject.prepare(retry)
     assert isinstance(task, CodingTask) and task.branch == "feat/implement-task"
     named = store.flows.get_flow(flow.id)
     assert named.current_attempt_id == flow.current_attempt_id and named.title_job_id != naming.id

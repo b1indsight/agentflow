@@ -418,16 +418,16 @@ async def test_slow_coding_preparation_keeps_inference_live(store, remote_flow, 
     inferring, infer_release = asyncio.Event(), asyncio.Event()
     flow, server, _github, worker, _agent = remote_flow
     server.settings.worker_heartbeat_interval = .02
-    attempts = server.coordinator.attempt_service
-    prepare = attempts.prepare_coding
+    prepare = server.coordinator.prepare
 
     async def delayed_prepare(*args, **kwargs):
-        preparing.set()
-        await prepare_release.wait()
+        if args[0].kind is JobKind.CODING:
+            preparing.set()
+            await prepare_release.wait()
         return await prepare(*args, **kwargs)
 
     prepare_call = AsyncMock(side_effect=delayed_prepare)
-    monkeypatch.setattr(attempts, "prepare_coding", prepare_call)
+    monkeypatch.setattr(server.coordinator, "prepare", prepare_call)
 
     class Inference:
         def inference_capability(self):
@@ -461,12 +461,12 @@ async def test_slow_coding_preparation_keeps_inference_live(store, remote_flow, 
         assert not prepare_release.is_set()
         assert store.jobs.get_job(coding.id).dispatch_authorized_at is None
         assert store.jobs.get_job(coding.id).started_at is None
-        prepare_call.assert_awaited_once()
+        assert prepare_call.await_count == 2
         assert not working.done() and not serving.done()
 
         prepare_release.set()
         await wait_until(lambda: store.jobs.get_job(coding.id).state is JobState.DONE)
-        prepare_call.assert_awaited_once()
+        assert prepare_call.await_count == 2
 
 
 async def test_utility_model_settings_apply_to_worker_inference_independently_of_coding_models(

@@ -149,7 +149,7 @@ async def test_resume_before_first_delivery_still_requires_worker_naming(store, 
     # A task abandoned before preparation has no branch for resume to reset.
     from app.contracts.protocol import CodingTask
     from tests.github import RecordingGitHub
-    from tests.test_coordinator import claim_coding, coordinator, prepare_initial
+    from tests.test_coordinator import claim_coding, coordinator
     from tests.workspace_fixtures import register_worker
 
     service = ControlService(database=store.database)
@@ -162,7 +162,7 @@ async def test_resume_before_first_delivery_still_requires_worker_naming(store, 
     github.refs = {}
     subject = coordinator(store, github)
     coding = await claim_coding(store, subject)
-    task = await prepare_initial(subject, coding)
+    task = await subject.prepare(coding)
     assert isinstance(task, CodingTask) and task.branch == f"feat/implement-task-attempt-{resumed.current_attempt_id}"
 
 
@@ -186,7 +186,7 @@ async def test_failed_initial_attempt_stops_workspace_before_resume(
     from app.worker.execution.workspaces import RepositoryWorkspaces
     from app.worker.state.execution import ExecutionState
     from tests.github import RecordingGitHub
-    from tests.test_coordinator import claim_coding, coordinator, prepare_initial
+    from tests.test_coordinator import claim_coding, coordinator
     from tests.test_vcs import _git
     from tests.test_worker_executor import RecordingAgent
     from tests.test_worker_workspaces import managed_seed
@@ -207,7 +207,7 @@ async def test_failed_initial_attempt_stops_workspace_before_resume(
     github.refs = {}
     subject = coordinator(store, github)
     job = await claim_coding(store, subject, token="first")
-    task = await prepare_initial(subject, job)
+    task = await subject.prepare(job)
     assert isinstance(task, CodingTask)
     assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "first", "epoch")
     state = ExecutionState(root, flow.id)

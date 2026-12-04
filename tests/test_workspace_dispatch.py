@@ -190,8 +190,8 @@ async def test_provision_failure_does_not_disconnect_other_workspaces(
     control = ControlService(database=store.database)
     bad_flow = required(control.create_flow(bad_repo, 1, 42))
     good_flow = required(control.create_flow("owner/repo", 2, 42))
-    bad_job, _ = store.jobs.list_jobs(bad_flow.id)
-    good_job, _ = store.jobs.list_jobs(good_flow.id)
+    bad_job, = store.jobs.list_jobs(bad_flow.id)
+    good_job, = store.jobs.list_jobs(good_flow.id)
     if failure == "filesystem_error":
         mkdir = Path.mkdir
         attempts = 0

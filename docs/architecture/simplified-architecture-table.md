@@ -13,10 +13,10 @@ flowchart TD
     control["ControlService.create_flow"]
     create["FlowService.create_flow<br/>查重并写入 Flow"]
     attempt["AttemptService.create_attempt<br/>创建并选定本轮 Attempt"]
-    initial["JobStore.enqueue_job<br/>为当前 Attempt 写入 INITIAL 和 CODING<br/>CODING 依赖 INITIAL"]
+    initial["JobStore.enqueue_job<br/>为当前 Attempt 写入 INITIAL"]
     bootstrap["WorkerExecutor 准备工作区并返回结果"]
-    coding["初始化成功时按需排入分支命名推理<br/>回执提交后 CODING 可领取，分支就绪后派发"]
-    dispatch["ServerCallbacks 通过 AssignmentStore 领取 Job<br/>JobCoordinator 调用对应的准备逻辑<br/>首轮由 AttemptService 组装任务，控制端发送 Assignment"]
+    coding["初始化成功时按需排入分支命名推理<br/>分支就绪后组装 CodingTask 并创建 CODING"]
+    dispatch["ServerCallbacks 通过 AssignmentStore 领取 Job<br/>JobCoordinator 调用对应的准备逻辑<br/>控制端读取已保存的编码任务并发送 Assignment"]
     run["WorkerStateCallbacks 接收分配<br/>WorkerExecutor 在绑定工作区调用 CodingAgent"]
     apply["控制端保存 Job 终态<br/>ResultApplication.apply 核验并应用结果"]
     waiting["Flow 进入 review<br/>FlowDelivery 为 waiting，等待用户输入"]
@@ -58,14 +58,14 @@ flowchart TD
 
 ### 放大创建这一步：哪一层拿锁，哪一层开工？
 
-控制台和 CLI 直接调用 `FlowService.create_flow`，Issue 事件通过 `ControlService` 委托给同一方法。**Flow、首个 Attempt、INITIAL 和 CODING 一起提交**。下面按一次新 Issue 创建成功时的调用顺序展开。
+控制台和 CLI 直接调用 `FlowService.create_flow`，Issue 事件通过 `ControlService` 委托给同一方法。**Flow、首个 Attempt 和 INITIAL 一起提交**。下面按一次新 Issue 创建成功时的调用顺序展开。
 
 | 顺序 | 调用方 | 在本次事务里做什么 |
 |---|---|---|
 | 1 | [FlowService.create_flow](../../app/controler/workflow/creation.py#L21) | FlowService 打开事务，按 `(repo, issue_number)` 加锁并查重。已有活跃 Flow 时返回 `None`。 |
 | 2 | FlowService → [AttemptService.create_attempt](../../app/controler/workflow/attempts.py#L62) | FlowService 写入 Flow 和随任务提交的图片，再把新 Flow 交给同一事务中的 AttemptService。 |
 | 3 | AttemptService → [AttemptStore.create](../../app/persistence/attempts.py#L30) → [FlowStore.select_attempt](../../app/persistence/flows.py#L93) | AttemptStore 插入本轮记录，并负责轮次查询、交付信息、编码会话和修订信息。FlowStore 写入 `Flow.current_attempt_id`、创建事实和 Issue 的展示归属。 |
-| 4 | AttemptService → [JobStore.enqueue_job](../../app/persistence/jobs.py#L112) | AttemptService 先创建 INITIAL，再创建 CODING 并将其 source_job_id 指向 INITIAL。JobStore 核对当前 Attempt 并写入作业。FlowService 完成创建事务后调用入口提供的通知。webhook 将唤醒延后到事件事务提交后，CLI 依靠轮询。 |
+| 4 | AttemptService → [JobStore.enqueue_job](../../app/persistence/jobs.py#L112) | AttemptService 创建 INITIAL。初始化完成且分支就绪后，AttemptService 在同一事务内领取指令、组装 CodingTask 并创建 CODING，首次编码的 source_job_id 指向 INITIAL。JobStore 核对当前 Attempt 并写入作业。FlowService 完成创建事务后调用入口提供的通知。webhook 将唤醒延后到事件事务提交后，CLI 依靠轮询。 |
 
 在服务入口，Issue 锁覆盖查重、创建 Flow、选定 Attempt 和首次入队。直接调用 [FlowStore.create_flow](../../app/persistence/flows.py#L64) 的测试夹具自行取得同一把锁，只创建 Flow 和首个 Attempt。[恢复演练](../../scripts/smoke/recovery.py#L149)需要可领取的作业，也通过 FlowService 创建。服务入口遇到重复 Issue 返回 `None`，仓储直接插入重复活跃 Flow 会触发唯一约束。[重复创建测试](../../tests/test_store.py#L197) · [创建与重新开工并发测试](../../tests/test_workflow_transactions.py#L242)
 

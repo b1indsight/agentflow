@@ -183,13 +183,18 @@ class JobCoordinator:
             try:
                 if job.kind is JobKind.INITIAL:
                     return await self.attempt_service.build_workspace_task(job, flow, github=self.github, reads=self.reads)
-                task = await self.attempt_service.prepare_coding(
-                    job, flow, github=self.github, reads=self.reads, apply_result=self.results.apply,
-                )
+                execution = self.attempt_service.execution_for_worker(flow, job.assigned_worker_id)
+                frozen = (job.payload or {}).get("coding")
+                if frozen is None:
+                    raise AttemptTaskUnavailable("Coding job has no prepared task")
+                task = CodingTask.model_validate(frozen)
+                if (task.flow_id != flow.id or task.attempt_id != job.attempt_id or task.repo != flow.repo
+                        or task.repo_identity != execution.repo_identity):
+                    raise AttemptTaskUnavailable("Coding task no longer matches its workspace")
+                return task
             except AttemptTaskUnavailable as exc:
                 await self.fail(job, str(exc))
                 return JobState.FAILED
-            return task if task is not None else JobState.DONE
 
         attempt = self.attempts.get_current_attempt(flow)
         if attempt is None:

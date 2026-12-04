@@ -350,7 +350,7 @@ class ControlService:
             self.flows.using(tx).transition(flow, FlowEvent.RETRY_REQUESTED)
             self._retry_revision(tx, flow, failed, notes)
         elif delivery.state is DeliveryState.WAITING:
-            jobs.enqueue_job(flow, JobKind.CODING, payload={
+            AttemptService(tx).enqueue_coding(flow, branch=delivery.branch, payload={
                 "owner_messages": notes, "agent_task_request_id": request_id,
             })
         else:
@@ -491,17 +491,15 @@ class ControlService:
                         if kind is JobKind.CODING:
                             execution = flows_tx.get_flow_execution(fresh.id)
                             if (execution is None or execution.released_at is not None
-                                    or (delivery is None and fresh.title_job_id is None)):
+                                    or delivery is None):
                                 kind = JobKind.INITIAL
                         payload = failed_job.payload if failed_job else None
                         if kind is JobKind.INITIAL:
-                            AttemptService(tx).enqueue_initial_jobs(fresh, payload)
+                            if failed_job is not None or not AttemptService(tx).retry_failed_naming(fresh):
+                                jobs_tx.enqueue_job(fresh, JobKind.INITIAL, payload=payload)
+                        elif kind is JobKind.CODING and delivery is not None:
+                            AttemptService(tx).enqueue_coding(fresh, branch=delivery.branch, payload=payload)
                         else:
-                            if kind is JobKind.CODING and delivery is None and fresh.title_job_id is not None:
-                                naming = jobs_tx.get_job(fresh.title_job_id)
-                                if naming and naming.attempt_id == fresh.current_attempt_id and naming.state is JobState.FAILED:
-                                    assert naming.inference is not None
-                                    AttemptService(tx).enqueue_naming(fresh, naming.inference.task.messages[-1].content)
                             jobs_tx.enqueue_job(fresh, kind, payload=payload)
         if fresh.state is FlowState.ARCHIVED and delivery is not None and delivery.state is DeliveryState.MERGED:
             self.notify_merge(fresh)

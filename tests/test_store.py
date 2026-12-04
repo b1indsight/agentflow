@@ -242,7 +242,7 @@ def test_stale_reopen_after_second_archive_cannot_start_a_third_attempt(store: S
     owners = [stale.current_attempt_id, flow.current_attempt_id]
     assert owners[0] != owners[1]
     assert [a.id for a in store.attempts.list_attempts(flow.id)] == owners
-    assert [j.attempt_id for j in store.jobs.list_jobs(flow.id)] == [owner for owner in owners for _ in range(2)]
+    assert [j.attempt_id for j in store.jobs.list_jobs(flow.id)] == owners
 
 
 def test_first_job_failure_rolls_back_flow_and_attempt(store, monkeypatch):
@@ -283,15 +283,14 @@ def test_concurrent_reopen_selects_one_attempt_and_initial(store):
     winner = next(result for result in results if result is not None)
     assert store.flows.get_flow(flow.id) == winner
     assert [a.id for a in store.attempts.list_attempts(flow.id)] == [flow.current_attempt_id, winner.current_attempt_id]
-    assert [j.attempt_id for j in store.jobs.list_jobs(flow.id)] == [flow.current_attempt_id] * 2 + [winner.current_attempt_id] * 2
+    assert [j.attempt_id for j in store.jobs.list_jobs(flow.id)] == [flow.current_attempt_id] + [winner.current_attempt_id]
 
 
 def test_superseded_job_cannot_be_reowned_or_enqueue_work_for_new_attempt(store):
     # A delayed derived job must not adopt the pointer it finds on the Flow after reopen.
     service = ControlService(database=store.database)
     old = service.create_flow("owner/repo", 4, 42)
-    original, coding = store.jobs.list_jobs(old.id)
-    assert coding.source_job_id == original.id
+    original, = store.jobs.list_jobs(old.id)
     service.cancel(old)
     new = service.resume(old, expected_attempt_id=old.required_attempt_id)
     with pytest.raises(ValueError, match="current Attempt"), store.flows.locked(new.id) as context:
@@ -307,7 +306,7 @@ def test_superseded_job_cannot_be_reowned_or_enqueue_work_for_new_attempt(store)
         connection.execute("UPDATE flows SET current_attempt_id=%s WHERE id=%s", (other.current_attempt_id, new.id))
     with pytest.raises(CheckViolation, match="selected Attempt"), store.connection() as connection:
         connection.execute("UPDATE flows SET current_attempt_id=NULL WHERE id=%s", (new.id,))
-    assert [j.attempt_id for j in store.jobs.list_jobs(old.id)] == [old.current_attempt_id] * 2 + [new.current_attempt_id] * 2
+    assert [j.attempt_id for j in store.jobs.list_jobs(old.id)] == [old.current_attempt_id] + [new.current_attempt_id]
 
 
 def test_attempt_and_job_lifecycle_round_trip(store: Store) -> None:

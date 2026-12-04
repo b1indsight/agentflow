@@ -321,7 +321,6 @@ def test_resume_starts_new_attempt_without_overwriting_archive_or_conversation(s
     assert [(job.attempt_id, job.state) for job in jobs] == [
         (flow.current_attempt_id, JobState.FAILED),
         (resumed.current_attempt_id, JobState.QUEUED),
-        (resumed.current_attempt_id, JobState.QUEUED),
     ]
     assert store.jobs.get_job(original_job.id) == retired_job
     assert {job.id for job in console.jobs(flow.id).items} == {job.id for job in jobs}

@@ -595,12 +595,10 @@ async def test_stop_without_ack_reuses_workspace_and_reconnect_ack_preserves_new
     root, _ = managed_seed(tmp_path)
     _git("branch", "trunk", cwd=root / "repos/owner/repo")
     _git("push", "origin", "trunk", cwd=root / "repos/owner/repo")
-    flows, jobs = [], []
+    flows = []
     for issue in (1, 2):
         flow = ControlService(database=store.database).create_flow("owner/repo", issue, 1)
         flows.append(flow)
-        _, coding = store.jobs.list_jobs(flow.id)
-        jobs.append(coding)
     started, successor_dispatched = asyncio.Event(), asyncio.Event()
     executed = []
 
@@ -696,7 +694,8 @@ async def test_stop_without_ack_reuses_workspace_and_reconnect_ack_preserves_new
                     worker.result()
                 await asyncio.sleep(0.01)
         assert not session.load().acknowledged
-        assert store.jobs.get_job(jobs[1].id).started_at is not None
+        successor_id = next(j.id for j in store.jobs.list_jobs(flows[1].id) if j.kind is JobKind.CODING)
+        assert store.jobs.get_job(successor_id).started_at is not None
         assert successor_dispatched.is_set()
         assert store.stops.pending_for_worker("worker-1") == []
         manifest = pool.manifest_path.read_bytes()
@@ -716,7 +715,7 @@ async def test_stop_without_ack_reuses_workspace_and_reconnect_ack_preserves_new
                 if worker.done():
                     worker.result()
                 await asyncio.sleep(0.01)
-        successor = store.jobs.get_job(jobs[1].id)
+        successor = store.jobs.get_job(successor_id)
         assert successor.started_at is not None and executed == [f.id for f in flows]
         assert session.load().acknowledged and successor_dispatched.is_set()
         assert next_state.load().selected_workspace == session.load().selected_workspace

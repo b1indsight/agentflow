@@ -129,7 +129,7 @@ def test_delayed_old_attempt_merge_does_not_change_resumed_flow(store, archived)
     assert len([item for item in history if item.kind == "archive_correction"]) == 1
     assert activity.archived(resumed.id, resumed.required_attempt_id) is None
     assert not any(e.kind == "archive_correction" for e in activity.history(resumed.id, resumed.required_attempt_id))
-    assert [job.kind for job in store.jobs.list_jobs(resumed.id)] == [JobKind.INITIAL, JobKind.CODING] * 2
+    assert [job.kind for job in store.jobs.list_jobs(resumed.id)] == [JobKind.INITIAL] * 2
     assert store.attempts.get_current_attempt(archived).delivery.state is DeliveryState.MERGED
     assert store.attempts.get_delivery(resumed.id) == current_delivery
 

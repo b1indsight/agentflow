@@ -26,6 +26,7 @@ from app.domain.models import (
     CodingExecutionResult,
     DeliveryState,
     FlowState,
+    JobKind,
     JobState,
 )
 from app.github import GitHubError, GitHubErrorKind, Installation, RemoteRef
@@ -309,10 +310,11 @@ async def test_control_gateway_and_worker_client_complete_one_remote_job(store, 
         return await start(task, cwd, context=context, **kwargs)
 
     monkeypatch.setattr(agent, "start", search_then_start)
-    initial, job = store.jobs.list_jobs(flow.id)
-    assert job.source_job_id == initial.id
+    initial, = store.jobs.list_jobs(flow.id)
     async with remote_connection(subject, worker):
         await wait_until(lambda: store.flows.get_flow(flow.id).state is FlowState.REVIEW)
+        job = next(j for j in store.jobs.list_jobs(flow.id) if j.kind is JobKind.CODING)
+        assert job.source_job_id == initial.id
         # A server commit alone is not completion: the correlated business ACK must
         # reach the worker and retire its durable journal, independently of inventory.
         await wait_until(lambda: worker.executions[flow.id].state.load().acknowledged)
@@ -417,11 +419,12 @@ async def test_initial_yields_until_input_or_archive(store, remote_flow, monkeyp
 
     monkeypatch.setattr(agent, "finish", pause)
     monkeypatch.setattr(agent, "resume", resume)
-    initial, job = store.jobs.list_jobs(flow.id)
-    assert job.source_job_id == initial.id
+    initial, = store.jobs.list_jobs(flow.id)
     async with (httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://test") as console,
                 remote_connection(server, worker)):
         await wait_until(lambda: store.flows.get_flow(flow.id).state is FlowState.REVIEW)
+        job = next(j for j in store.jobs.list_jobs(flow.id) if j.kind is JobKind.CODING)
+        assert job.source_job_id == initial.id
         assert store.jobs.get_job(job.id).state is JobState.DONE
         assert store.flows.get_flow(flow.id).state is FlowState.REVIEW and not github.opened
         assert ConsoleStore(store.database).detail(flow.id).action == "awaiting_input"
@@ -462,8 +465,9 @@ async def test_existing_remote_branch_is_not_taken_over(store, remote_flow):
     before = _git("ls-remote", "origin", f"refs/heads/{branch}", cwd=seed)
     async with remote_connection(server, worker):
         await wait_until(lambda: store.flows.get_flow(flow.id).state is FlowState.BLOCKED)
-    [failed] = [j for j in store.jobs.list_jobs(flow.id) if j.kind.value == "coding"]
-    assert failed.state is JobState.FAILED and failed.started_at is None
+    assert not any(j.kind is JobKind.CODING for j in store.jobs.list_jobs(flow.id))
+    failed = store.jobs.get_job(store.flows.get_flow(flow.id).title_job_id)
+    assert failed.state is JobState.FAILED
     assert "already exists" in failed.last_error
     assert store.attempts.get_delivery(flow.id) is None
     assert github.opened == agent.started == []
@@ -567,14 +571,13 @@ async def test_workspace_failure_retries_initialization_before_coding(store, rem
         patch.setattr(worker.workspaces, "claim", AsyncMock(side_effect=OSError("checkout failed")))
         async with remote_connection(server, worker):
             await wait_until(lambda: store.flows.get_flow(flow.id).state is FlowState.BLOCKED)
-            initial, coding = store.jobs.list_jobs(flow.id)
-            assert coding.source_job_id == initial.id and coding.state is JobState.FAILED
-            assert coding.started_at is None
+            initial, = store.jobs.list_jobs(flow.id)
+            assert initial.state is JobState.FAILED
             assert not agent.started
             await wait_until(lambda: worker.executions[flow.id].state.load().acknowledged)
             patch.setattr(worker.workspaces, "claim", claim)
             assert server.service.retry(store.flows.get_flow(flow.id))
             await wait_until(lambda: store.flows.get_flow(flow.id).state is FlowState.REVIEW)
             jobs = store.jobs.list_jobs(flow.id)
-            assert [job.kind.value for job in jobs] == ["initial", "coding", "initial", "coding", "inference"]
-            assert jobs[3].source_job_id == jobs[2].id and len(agent.started) == 1
+            assert [job.kind.value for job in jobs] == ["initial", "initial", "inference", "coding"]
+            assert jobs[3].source_job_id == jobs[1].id and len(agent.started) == 1

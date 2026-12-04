@@ -69,7 +69,11 @@ def queued_coding(store):
     with store.connection() as conn:
         conn.execute("INSERT INTO flow_executions(flow_id,worker_id,workspace,generation,repo_identity,bound_at)"
                      " VALUES(%s,'worker-1',%s,1,'worker-1:owner/repo',now())", (flow.id, "a" * 32))
-    enqueue_job(store, flow.id, JobKind.CODING)
+    from app.contracts.protocol import CodingTask
+    task = CodingTask(flow_id=flow.id, attempt_id=flow.required_attempt_id, repo=flow.repo,
+                      issue_number=8, task_content="Real issue", branch="flow/implement-task",
+                      base_branch="trunk", repo_identity="worker-1:owner/repo")
+    enqueue_job(store, flow.id, JobKind.CODING, {"coding": task.model_dump(mode="json")})
     delivery = store.attempts.bind_delivery(flow.required_attempt_id, "flow/implement-task")
     delivery.base_branch = "trunk"
     store.attempts.update_delivery(delivery)
