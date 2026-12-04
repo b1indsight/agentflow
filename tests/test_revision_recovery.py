@@ -677,6 +677,7 @@ async def test_durable_revision_recovery_and_reopen_keep_original_inbox(
         remote,
         persisted,
         attempts=store.attempts,
+        tool_calls=store.tool_calls,
     )
     assert error is None and proof is not None and proof.head_sha == result.commit_sha
     assert persisted.result_payload == accepted.result_payload
@@ -735,6 +736,7 @@ async def test_durable_result_readers_reject_corrupt_evidence_without_rewriting(
                 remote,
                 persisted.model_copy(update={"result_applied_at": store.now()}),
                 attempts=store.attempts,
+                tool_calls=store.tool_calls,
             )
     after = store.jobs.get_job(job.id)
     assert after.result_payload == payload and after.result_digest == digest

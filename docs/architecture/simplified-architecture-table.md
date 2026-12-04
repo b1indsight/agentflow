@@ -64,7 +64,7 @@ flowchart TD
 |---|---|---|
 | 1 | [FlowService.create_flow](../../app/controler/workflow/creation.py#L21) | FlowService 打开事务，按 `(repo, issue_number)` 加锁并查重。已有活跃 Flow 时返回 `None`。 |
 | 2 | FlowService → [AttemptService.create_attempt](../../app/controler/workflow/attempts.py#L62) | FlowService 写入 Flow 和随任务提交的图片，再把新 Flow 交给同一事务中的 AttemptService。 |
-| 3 | AttemptService → [AttemptStore.create](../../app/persistence/attempts.py#L33) → [FlowStore.select_attempt](../../app/persistence/flows.py#L93) | AttemptStore 插入本轮记录，并负责轮次查询、交付信息、编码会话和修订信息。FlowStore 写入 `Flow.current_attempt_id`、创建事实和 Issue 的展示归属。 |
+| 3 | AttemptService → [AttemptStore.create](../../app/persistence/attempts.py#L30) → [FlowStore.select_attempt](../../app/persistence/flows.py#L93) | AttemptStore 插入本轮记录，并负责轮次查询、交付信息、编码会话和修订信息。FlowStore 写入 `Flow.current_attempt_id`、创建事实和 Issue 的展示归属。 |
 | 4 | AttemptService → [JobStore.enqueue_job](../../app/persistence/jobs.py#L112) | AttemptService 先创建 INITIAL，再创建 CODING 并将其 source_job_id 指向 INITIAL。JobStore 核对当前 Attempt 并写入作业。FlowService 完成创建事务后调用入口提供的通知。webhook 将唤醒延后到事件事务提交后，CLI 依靠轮询。 |
 
 在服务入口，Issue 锁覆盖查重、创建 Flow、选定 Attempt 和首次入队。直接调用 [FlowStore.create_flow](../../app/persistence/flows.py#L64) 的测试夹具自行取得同一把锁，只创建 Flow 和首个 Attempt。[恢复演练](../../scripts/smoke/recovery.py#L149)需要可领取的作业，也通过 FlowService 创建。服务入口遇到重复 Issue 返回 `None`，仓储直接插入重复活跃 Flow 会触发唯一约束。[重复创建测试](../../tests/test_store.py#L197) · [创建与重新开工并发测试](../../tests/test_workflow_transactions.py#L242)
@@ -80,8 +80,10 @@ flowchart TD
 | 创建与定位轮次 | `create`、`get_attempt`、`get_current_attempt`、`list_attempts` | 已知 Attempt ID 时直接读取。持有 Flow 快照时按快照选中的 ID 读取，即使后来重新开工，也能定位原轮次。 |
 | 编码会话 | `session_worker`、`update_attempt` | 查找会话所在的 worker，或更新会话与修订进度。写入范围限于会话字段和更新时间。 |
 | 准备与更新交付 | `bind_delivery`、`update_delivery` | 重新开工可以先绑定工作分支，编码准备再补基线分支。后续 PR 状态和提交 SHA 通过 `update_delivery` 保存。 |
-| 定位交付 | `get_delivery`、`required_delivery`、`delivery_by_pr` | 按 Flow ID 读取数据库当前选中的交付，或按仓库和 PR 号定位原轮次。已加载的轮次直接使用 `attempt.delivery`。 |
-| 工具调用回执 | `reserve_tool_call`、`complete_tool_call`、`get_tool_call` | 按调用 ID 登记请求并核对重试参数，执行完成后保存回执，结果校验时再读取。 |
+| 定位交付 | `get_delivery`、`get_delivery_by_pr` | 按 Flow ID 读取数据库当前选中的交付，或按仓库和 PR 号定位原轮次。已加载的轮次直接使用 `attempt.delivery`。 |
+
+工具调用由 [ToolCallStore](../../app/persistence/tool_calls.py) 按调用 ID 登记（`reserve`）、保存回执（`complete`）和读取（`get`）。交付状态与工具回执在同一事务中提交。
+
 
 ## 哪些职责可以收拢
 

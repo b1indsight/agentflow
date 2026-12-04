@@ -263,7 +263,7 @@ class ControlService:
             ):
                 logger.warning("merge identity does not match flow {}", flow.id)
                 return
-            delivery = attempts_tx.delivery_by_pr(fresh.repo, merge.number)
+            delivery = attempts_tx.get_delivery_by_pr(fresh.repo, merge.number)
             if delivery is None or delivery.flow_id != fresh.id:
                 return
             if not webhook_store_tx.record_event(delivery_id, "pull_request", fresh.id, payload):

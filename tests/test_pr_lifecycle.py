@@ -518,9 +518,9 @@ async def test_initial_close_before_final_commit_keeps_identity_without_authoriz
     delivery.title, delivery.body = "Title", "Body\n\nCloses #8"
     store.attempts.update_delivery(delivery)
     prepared = PreparedDelivery(status="prepared", head_sha="abc123", delivery_version=delivery.version)
-    store.attempts.reserve_tool_call(call_id="initial", flow_id=flow.id, attempt_id=attempt.id,
+    store.tool_calls.reserve(call_id="initial", flow_id=flow.id, attempt_id=attempt.id,
                            job_id=job.id, name="flow.open_pr", arguments={"title": "Title", "body": "Body"})
-    store.attempts.complete_tool_call("initial", prepared)
+    store.tool_calls.complete("initial", prepared)
     assert store.assignments.start_assignment(job.id, attempt.id, "worker", "token", "epoch")
     result = CodingResult(session_id="session-1", last_message="done", exit_code=0,
         vcs_backend=VcsKind.GIT, branch=delivery.branch, commit_sha="abc123", remote_sha="abc123",

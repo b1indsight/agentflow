@@ -65,7 +65,9 @@ async def prepare_revision(
     }:
         raise ValueError("review batch is no longer current")
 
-    delivery = attempts.required_delivery(flow.id)
+    delivery = attempts.get_delivery(flow.id)
+    if delivery is None:
+        raise ValueError(f"flow {flow.id} has no delivery")
     if delivery.attempt_id != job.attempt_id:
         return JobState.DONE
     number = delivery.required_pr_number

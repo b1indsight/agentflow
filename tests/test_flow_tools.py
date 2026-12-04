@@ -16,7 +16,7 @@ from app.domain.delivery_models import PreparedDelivery
 from app.domain.models import ArchiveReason, DeliveryState, FlowState, JobKind, VcsKind
 from app.github import GitHubError, GitHubErrorKind, RemoteRef
 from app.github import repositories as repo_api
-from app.persistence.attempts import AttemptStore
+from app.persistence.tool_calls import ToolCallStore
 from tests.flow_fixtures import enqueue_job
 from tests.github import RecordingGitHub
 from tests.test_merge import route_merge
@@ -86,7 +86,7 @@ async def test_open_pr_prepares_and_replays_without_remote_delivery(
     assert delivery.head_sha == "abc123"
     assert delivery.base_branch == "trunk"
     assert delivery.body == f"Closes #{flow.issue_number}\n\n{invocation.arguments.arguments['body']}"
-    assert store.attempts.get_tool_call(invocation.arguments.call_id).response == first.result
+    assert store.tool_calls.get(invocation.arguments.call_id).response == first.result
     assert [call["operation"] for call in github.resource_calls[before:]] == ["fetch_ref"]
     assert github.opened == github.labels == github.review_requests == []
 
@@ -113,7 +113,7 @@ async def test_open_pr_after_merge_cannot_restore_opening_delivery(store, comple
 
     assert response.error_kind is FlowToolErrorKind.CONFLICT
     assert store.attempts.get_delivery(flow.id) == delivery
-    assert store.attempts.get_tool_call(invocation.arguments.call_id) is None
+    assert store.tool_calls.get(invocation.arguments.call_id) is None
     assert github.opened == [request.arguments.branch]
 
 
@@ -134,7 +134,7 @@ async def test_prepared_delivery_and_tool_receipt_roll_back_together(
     async def next_ref(installation, full_name, branch, *, retry_transient=False):
         return RemoteRef(branch=branch, sha=next_sha)
 
-    complete = AttemptStore.complete_tool_call
+    complete = ToolCallStore.complete
 
     def crash(self, call_id, response):
         assert response.head_sha == next_sha
@@ -142,12 +142,12 @@ async def test_prepared_delivery_and_tool_receipt_roll_back_together(
         raise RuntimeError("receipt commit interrupted")
 
     monkeypatch.setattr(repo_api, "fetch_ref", next_ref)
-    monkeypatch.setattr(AttemptStore, "complete_tool_call", crash)
+    monkeypatch.setattr(ToolCallStore, "complete", crash)
     with pytest.raises(RuntimeError, match="receipt commit interrupted"):
         await subject.tools.execute(invocation, worker_id="worker-a", connection_epoch="epoch")
     assert store.attempts.get_delivery(flow.id) == before
-    assert store.attempts.get_tool_call(invocation.arguments.call_id).response is None
-    assert store.attempts.get_tool_call(original.arguments.call_id).response == result.delivery_receipt
+    assert store.tool_calls.get(invocation.arguments.call_id).response is None
+    assert store.tool_calls.get(original.arguments.call_id).response == result.delivery_receipt
 
 
 async def test_cancel_during_remote_verification_cannot_prepare_delivery(
@@ -169,7 +169,7 @@ async def test_cancel_during_remote_verification_cannot_prepare_delivery(
     current = store.flows.get_flow(flow.id)
     assert current.state is FlowState.ARCHIVED and current.archive_reason is ArchiveReason.ABANDONED
     assert store.attempts.get_delivery(flow.id) == before
-    assert store.attempts.get_tool_call(fresh_tool_request.arguments.call_id).response is None
+    assert store.tool_calls.get(fresh_tool_request.arguments.call_id).response is None
 
 
 @pytest.mark.parametrize("token,epoch", [("stale-token", "epoch"), ("token", "stale-epoch")])
@@ -184,7 +184,7 @@ async def test_stale_assignment_is_not_retryable(
     response = await subject.tools.execute(invocation, worker_id="worker-a", connection_epoch=epoch)
     assert response.error_kind is FlowToolErrorKind.STALE_ASSIGNMENT
     assert response.retryable is False
-    assert store.attempts.get_tool_call(invocation.arguments.call_id) is None
+    assert store.tool_calls.get(invocation.arguments.call_id) is None
     assert github.resource_calls == before
 
 
@@ -199,7 +199,7 @@ async def test_invalid_arguments_are_distinct_from_stale_assignment(
     response = await subject.tools.execute(invocation, worker_id="worker-a", connection_epoch="epoch")
     assert response.error_kind is FlowToolErrorKind.INVALID_REQUEST
     assert response.retryable is False
-    assert store.attempts.get_tool_call(invocation.arguments.call_id) is None
+    assert store.tool_calls.get(invocation.arguments.call_id) is None
 
 
 async def test_github_rate_limit_is_returned_as_retryable(
@@ -218,7 +218,7 @@ async def test_github_rate_limit_is_returned_as_retryable(
     assert response.error_kind is FlowToolErrorKind.RATE_LIMITED
     assert response.retryable is True and response.retry_after == "30"
     assert store.attempts.get_delivery(flow.id) == before
-    assert store.attempts.get_tool_call(fresh_tool_request.arguments.call_id).response is None
+    assert store.tool_calls.get(fresh_tool_request.arguments.call_id).response is None
 
 
 @pytest.mark.parametrize("bound", [False, True])
@@ -241,7 +241,7 @@ async def test_open_pr_retry_reuses_prepared_or_bound_delivery(store, prepared_i
     else:
         assert response.result.status == "prepared"
     assert store.attempts.get_delivery(flow.id) == before
-    assert store.attempts.get_tool_call(conflicting.arguments.call_id).response == response.result
+    assert store.tool_calls.get(conflicting.arguments.call_id).response == response.result
     assert github.opened == []
 
 
@@ -257,7 +257,7 @@ async def test_remote_sha_mismatch_fails_before_opening_pr(store, prepared_initi
     assert response.result is None and response.error_kind is FlowToolErrorKind.CONFLICT
     assert response.error == "remote branch SHA does not match the worker-verified commit"
     assert store.attempts.get_delivery(flow.id) == before
-    assert store.attempts.get_tool_call(mismatched.arguments.call_id).response is None
+    assert store.tool_calls.get(mismatched.arguments.call_id).response is None
     assert github.opened == []
 
 
@@ -284,7 +284,7 @@ async def test_reconnect_during_tool_read_keeps_original_epoch(
     assert response.method == fresh_tool_request.method
     assert response.call_id == fresh_tool_request.arguments.call_id
     assert store.attempts.get_delivery(flow.id) == before
-    assert store.attempts.get_tool_call(fresh_tool_request.arguments.call_id).response is None
+    assert store.tool_calls.get(fresh_tool_request.arguments.call_id).response is None
     assert store.assignments.assignment_active(fresh_tool_request.arguments.job_id, "worker-a", "token", "epoch-b")
     assert not store.assignments.assignment_active(fresh_tool_request.arguments.job_id, "worker-a", "token", "epoch")
 
@@ -297,7 +297,7 @@ async def test_unknown_tool_returns_correlated_domain_error(store, prepared_init
     assert response.error_kind is FlowToolErrorKind.INVALID_REQUEST
     assert response.reply_to == invocation.message_id and response.method == invocation.method
     assert response.call_id == invocation.arguments.call_id
-    assert store.attempts.get_tool_call(invocation.arguments.call_id) is None
+    assert store.tool_calls.get(invocation.arguments.call_id) is None
     assert github.resource_calls == before
 
 
@@ -305,7 +305,7 @@ async def test_tool_ledger_keeps_business_arguments_and_rejects_call_id_reuse_by
     store, completed_open_initial,
 ):
     flow, subject, _, invocation, result = completed_open_initial
-    call = store.attempts.get_tool_call(invocation.arguments.call_id)
+    call = store.tool_calls.get(invocation.arguments.call_id)
     assert (call.flow_id, call.attempt_id, call.job_id, call.name) == (
         flow.id, invocation.arguments.attempt_id, invocation.arguments.job_id, invocation.method,
     )
@@ -325,4 +325,4 @@ async def test_tool_ledger_keeps_business_arguments_and_rejects_call_id_reuse_by
     assert rejected.error_kind is FlowToolErrorKind.CONFLICT
     assert rejected.error == f"tool call {invocation.arguments.call_id} conflicts with its persisted request"
     assert rejected.reply_to == conflicting.message_id
-    assert store.attempts.get_tool_call(invocation.arguments.call_id) == call
+    assert store.tool_calls.get(invocation.arguments.call_id) == call

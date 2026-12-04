@@ -22,6 +22,7 @@ from app.persistence.records import Row
 from app.persistence.results import ResultStore
 from app.persistence.reviews import ReviewStore
 from app.persistence.stops import StopStore
+from app.persistence.tool_calls import ToolCallStore
 from app.persistence.webhooks import WebhookStore
 from app.persistence.workers import WorkerStore
 
@@ -48,6 +49,7 @@ class Store:
     def _bind_repositories(self, db: Database) -> None:
         self._db = db
         self.attempts = AttemptStore(db)
+        self.tool_calls = ToolCallStore(db)
         self.flows = FlowStore(db)
         self.jobs = JobStore(db)
         self.workers = WorkerStore(db)

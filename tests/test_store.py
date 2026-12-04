@@ -388,7 +388,7 @@ def test_flow_binding_delivery_and_tool_ledger_round_trip(store: Store) -> None:
     store.attempts.update_delivery(delivery)
     assert store.attempts.get_delivery(flow.id).state is DeliveryState.NONE  # type: ignore[union-attr]
 
-    call, created = store.attempts.reserve_tool_call(
+    call, created = store.tool_calls.reserve(
         call_id="call-a",
         flow_id=flow.id,
         attempt_id=attempt.id,
@@ -398,8 +398,8 @@ def test_flow_binding_delivery_and_tool_ledger_round_trip(store: Store) -> None:
     )
     assert created is True
     assert call.response is None
-    store.attempts.complete_tool_call("call-a", OpenedDelivery(pr_number=7, url="https://github.com/owner/repo/pull/17", head_sha="abc", delivery_version=1))
-    replay, created = store.attempts.reserve_tool_call(
+    store.tool_calls.complete("call-a", OpenedDelivery(pr_number=7, url="https://github.com/owner/repo/pull/17", head_sha="abc", delivery_version=1))
+    replay, created = store.tool_calls.reserve(
         call_id="call-a",
         flow_id=flow.id,
         attempt_id=attempt.id,

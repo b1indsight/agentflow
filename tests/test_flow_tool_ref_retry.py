@@ -54,7 +54,7 @@ async def test_open_pr_ref_recovers_within_the_same_tool_call(
     assert response.error_kind is None and response.result is not None
     assert len(calls) == 2 and len(sleeps) == 1
     assert store.attempts.get_delivery(flow.id).head_sha == "a" * 40
-    assert store.attempts.get_tool_call(invocation.arguments.call_id).response == response.result
+    assert store.tool_calls.get(invocation.arguments.call_id).response == response.result
     # Retrying the tool delivery after recovery uses its existing receipt, with no new network read.
     replay = await service.execute(invocation, worker_id="worker-a", connection_epoch="epoch")
     assert replay.result == response.result

@@ -249,11 +249,11 @@ async def test_bad_heartbeat_tool_batch_has_no_ack_lease_or_tool_effect_then_con
         assert response.payload[0].reply_to == tool.message_id
         assert required(store.jobs.get_job(identity.job_id)).heartbeat_at == before.heartbeat_at
         assert required(store.jobs.get_job(identity.job_id)).lease_expires_at == before.lease_expires_at
-        assert store.attempts.get_tool_call("open") is None
+        assert store.tool_calls.get("open") is None
         await socket.incoming.put(worker_message(tool, epoch="epoch").model_dump_json())
         reply = (await receive(socket)).payload[0]
         assert reply.call_id == "open" and reply.error is None
-        assert required(store.attempts.get_tool_call("open")).response == reply.result
+        assert required(store.tool_calls.get("open")).response == reply.result
         assert not serving.done()
 
 

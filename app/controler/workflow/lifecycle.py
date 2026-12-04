@@ -33,6 +33,7 @@ from app.persistence.database import Database
 from app.persistence.flows import FlowStore
 from app.persistence.jobs import JobStore
 from app.persistence.stops import StopStore
+from app.persistence.tool_calls import ToolCallStore
 from app.plugins import emit_hook
 
 
@@ -187,6 +188,7 @@ async def prove_reopen(
     job: Job | None,
     *,
     attempts: AttemptStore,
+    tool_calls: ToolCallStore,
 ) -> tuple[ReopenProof | None, str | None]:
     """Retain settled delivery evidence while accepting external updates to the same source branch."""
     if (not delivery.head_sha or not delivery.base_branch or flow.installation_id is None
@@ -213,7 +215,7 @@ async def prove_reopen(
         result = message.result
         if isinstance(result, CodingResult):
             attempt = attempts.get_current_attempt(flow)
-            call = attempts.get_tool_call(result.open_pr_call_id) if result.open_pr_call_id else None
+            call = tool_calls.get(result.open_pr_call_id) if result.open_pr_call_id else None
             if (attempt is None or result.exit_code != 0 or not result.session_id
                     or initial_delivery_mismatch(job, attempt, result,
                                                 delivery.model_copy(update={"state": DeliveryState.OPEN}), call)):

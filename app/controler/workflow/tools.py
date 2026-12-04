@@ -26,6 +26,7 @@ from app.persistence.database import Database
 from app.persistence.flows import FlowStore
 from app.persistence.jobs import JobStore
 from app.persistence.stops import StopStore
+from app.persistence.tool_calls import ToolCallStore
 
 
 class FlowToolRejected(RuntimeError):
@@ -47,6 +48,7 @@ class FlowToolService:
     ) -> None:
         self.database = database
         self.attempts = AttemptStore(database)
+        self.tool_calls = ToolCallStore(database)
         self.flows = FlowStore(database)
         self.assignments = AssignmentStore(database)
         self.github = github
@@ -180,7 +182,7 @@ class FlowToolService:
                 "flow.open_pr body must be a string",
             )
         try:
-            call, _ = self.attempts.reserve_tool_call(
+            call, _ = self.tool_calls.reserve(
                 call_id=arguments.call_id,
                 flow_id=flow.id,
                 attempt_id=arguments.attempt_id,
@@ -257,7 +259,7 @@ class FlowToolService:
                 prepared_response = PreparedDelivery(
                     status="prepared", head_sha=remote.sha, delivery_version=delivery.version,
                 )
-            attempts_tx.complete_tool_call(arguments.call_id, prepared_response)
+            self.tool_calls.using(tx).complete(arguments.call_id, prepared_response)
         return prepared_response
 
     @staticmethod

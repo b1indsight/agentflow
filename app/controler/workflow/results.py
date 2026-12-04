@@ -58,6 +58,7 @@ from app.persistence.inference import InferenceStore
 from app.persistence.jobs import JobStore
 from app.persistence.results import ResultStore
 from app.persistence.reviews import ReviewStore
+from app.persistence.tool_calls import ToolCallStore
 from app.plugins import emit_hook
 
 
@@ -368,7 +369,7 @@ class ResultApplication:
             return base if (job.payload or {}).get("base_branch") else failed_plan(base, "Workspace base branch missing")
         if isinstance(result, CodingResult):
             return initial_plan(
-                base, flow, job, attempt, result, attempts=attempts_tx,
+                base, flow, job, attempt, result, tool_calls=ToolCallStore(tx),
                 in_review_label=self.settings.in_review_label, reviewers=self.settings.reviewers,
             )
         if isinstance(result, RevisionTaskResult):
@@ -542,9 +543,12 @@ class ResultApplication:
         if flow.state is FlowState.ARCHIVED and job.kind is not JobKind.ARCHIVE:
             return
         if job.kind is JobKind.CODING and plan.delivery is not None and plan.input_request is None:
+            delivery = self.attempts.get_delivery(flow.id)
+            if delivery is None:
+                raise ValueError(f"flow {flow.id} has no delivery")
             emit_hook(
                 self.plugins,
                 "on_pr_opened",
                 flow=flow,
-                pr_number=self.attempts.required_delivery(flow.id).required_pr_number,
+                pr_number=delivery.required_pr_number,
             )

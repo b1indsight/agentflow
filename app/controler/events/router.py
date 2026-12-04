@@ -176,7 +176,7 @@ class EventRouter:
         if action not in {"closed", "reopened", "synchronize"}:
             return
         repo = payload["repository"]["full_name"]
-        delivery = AttemptStore(self.database).delivery_by_pr(repo, pull_request["number"])
+        delivery = AttemptStore(self.database).get_delivery_by_pr(repo, pull_request["number"])
         if delivery is None:
             return
         flow_id = delivery.flow_id

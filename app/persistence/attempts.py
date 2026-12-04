@@ -1,15 +1,12 @@
 """Persist coding Attempts and the session facts associated with each one."""
 
-from collections.abc import Mapping
 from datetime import datetime
 from typing import Any
 
-from psycopg.rows import class_row, kwargs_row
-from psycopg.types.json import Jsonb
+from psycopg.rows import kwargs_row
 
 from app.domain.attempts import Attempt, CodingBackend, DeliveryState, FlowDelivery
-from app.domain.delivery_models import DeliveryReceipt
-from app.domain.models import Flow, FlowToolCall
+from app.domain.models import Flow
 from app.persistence.records import required
 from app.persistence.repository import Repository
 
@@ -28,7 +25,7 @@ def _attempt_row(**row: Any) -> Attempt:
 
 
 class AttemptStore(Repository):
-    """Persist attempts, including their delivery state and delivery tool receipts."""
+    """Persist attempts, session progress, and delivery state."""
 
     def create(self, flow_id: int, *, coding_agent: CodingBackend | None, created_at: datetime) -> Attempt:
         """Insert the Attempt in the transaction that selects it on the Flow."""
@@ -119,14 +116,7 @@ class AttemptStore(Repository):
                 " AND id=(SELECT current_attempt_id FROM flows WHERE id=%s)", (flow_id,),
             ).fetchone()
 
-    def required_delivery(self, flow_id: int) -> FlowDelivery:
-        """Read the delivery required by review preparation."""
-        delivery = self.get_delivery(flow_id)
-        if delivery is None:
-            raise ValueError(f"flow {flow_id} has no delivery")
-        return delivery
-
-    def delivery_by_pr(self, repo: str, pr_number: int) -> FlowDelivery | None:
+    def get_delivery_by_pr(self, repo: str, pr_number: int) -> FlowDelivery | None:
         """Find the original delivery even if the flow has since selected a new attempt."""
         with self._db.connection() as connection:
             rows = connection.cursor(row_factory=kwargs_row(_delivery_row)).execute(
@@ -165,63 +155,3 @@ class AttemptStore(Repository):
             )
             if result.rowcount != 1:
                 raise ValueError("delivery does not belong to this attempt")
-
-    def reserve_tool_call(
-        self,
-        *,
-        call_id: str,
-        flow_id: int,
-        attempt_id: int,
-        job_id: int,
-        name: str,
-        arguments: Mapping[str, object],
-    ) -> tuple[FlowToolCall, bool]:
-        """Create an idempotency record or return an exactly matching prior call."""
-
-        now = self._db.now()
-        with (
-            self._db.connection() as connection,
-            connection.cursor(row_factory=class_row(FlowToolCall)) as cursor,
-        ):
-            row = cursor.execute(
-                "INSERT INTO flow_tool_calls(call_id, flow_id, attempt_id, job_id, name,"
-                " arguments, created_at, updated_at) VALUES (%s,%s,%s,%s,%s,%s,%s,%s)"
-                " ON CONFLICT(call_id) DO NOTHING RETURNING *",
-                (call_id, flow_id, attempt_id, job_id, name, Jsonb(dict(arguments)), now, now),
-            ).fetchone()
-            created = row is not None
-            if row is None:
-                row = cursor.execute(
-                    "SELECT * FROM flow_tool_calls WHERE call_id=%s", (call_id,)
-                ).fetchone()
-        call = required(row)
-        if (
-            call.flow_id != flow_id
-            or call.attempt_id != attempt_id
-            or call.job_id != job_id
-            or call.name != name
-            or call.arguments != dict(arguments)
-        ):
-            raise ValueError(f"tool call {call_id} conflicts with its persisted request")
-        return call, created
-
-    def complete_tool_call(
-        self, call_id: str, response: DeliveryReceipt
-    ) -> None:
-        now = self._db.now()
-        with self._db.connection() as connection:
-            result = connection.execute(
-                "UPDATE flow_tool_calls SET response=%s, updated_at=%s WHERE call_id=%s",
-                (Jsonb(response.model_dump(mode="json")), now, call_id),
-            )
-        if result.rowcount != 1:
-            raise ValueError(f"tool call {call_id} does not exist")
-
-    def get_tool_call(self, call_id: str) -> FlowToolCall | None:
-        with (
-            self._db.connection() as connection,
-            connection.cursor(row_factory=class_row(FlowToolCall)) as cursor,
-        ):
-            return cursor.execute(
-                "SELECT * FROM flow_tool_calls WHERE call_id=%s", (call_id,)
-            ).fetchone()

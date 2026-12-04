@@ -32,6 +32,7 @@ from app.persistence.flows import FlowStore
 from app.persistence.jobs import JobStore
 from app.persistence.reconciliation import ReconcileState, ReconcileStore
 from app.persistence.stops import StopStore
+from app.persistence.tool_calls import ToolCallStore
 
 
 class Reconciler:
@@ -156,6 +157,7 @@ class Reconciler:
                         remote,
                         coding,
                         attempts=self.attempts,
+                        tool_calls=ToolCallStore(self.database),
                     )
             merged = False
             with self.flows.locked(flow.id) as context:

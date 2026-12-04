@@ -103,7 +103,7 @@ async def test_merged_initial_retry_keeps_execution_facts_without_reopening(
     )
     tool = await subject.tools.execute(retry, worker_id="worker-b", connection_epoch="epoch-b")
     assert isinstance(tool.result, OpenedDelivery)
-    call = store.attempts.get_tool_call("retry-open")
+    call = store.tool_calls.get("retry-open")
     assert call is not None and call.job_id == job.id and call.response == tool.result
     await route_merge(store, flow)
     merged = store.attempts.get_delivery(flow.id)
