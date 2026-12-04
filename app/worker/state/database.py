@@ -99,7 +99,14 @@ def _import_journals(db: sqlite3.Connection, root: Path) -> None:
 
 def _initialize(db: sqlite3.Connection, root: Path) -> None:
     version = db.execute("PRAGMA user_version").fetchone()[0]
+    if version == 2:
+        return
     if version == 1:
+        old = dict(db.execute("SELECT key,value FROM kv"))
+        values = _split_legacy_keys(root, old)
+        db.execute("DELETE FROM kv")
+        save_values(db, values)
+        db.execute("PRAGMA user_version=2")
         return
     if version != 0:
         raise RuntimeError("unsupported worker database version")
@@ -108,12 +115,12 @@ def _initialize(db: sqlite3.Connection, root: Path) -> None:
     db.execute("CREATE TABLE file_links (handle TEXT PRIMARY KEY, backend TEXT, source TEXT NOT NULL)")
     db.execute("CREATE INDEX file_links_source ON file_links(source)")
     _import_journals(db, root)
-    _import_kv(db, root)
+    save_values(db, _split_legacy_keys(root, _read_legacy_kv(root)))
     _import_file_links(db, root)
-    db.execute("PRAGMA user_version=1")
+    db.execute("PRAGMA user_version=2")
 
 
-def _import_kv(db: sqlite3.Connection, root: Path) -> None:
+def _read_legacy_kv(root: Path) -> dict[str, str]:
     inference = root / "inference"
     if inference.is_symlink():
         raise ValueError("invalid inference directory")
@@ -123,22 +130,69 @@ def _import_kv(db: sqlite3.Connection, root: Path) -> None:
             if slot.is_symlink():
                 raise ValueError("invalid inference workspace")
             paths.append(slot / "skill-versions.json")
-    worker_id = None
+    records = {}
     for path in paths:
         if path.is_symlink() or (path.exists() and not path.is_file()):
             raise ValueError(f"invalid worker record at {path}")
         if path.exists():
-            raw = path.read_text()
-            if path.name == ".worker-id":
-                worker_id = raw.strip()
-            elif path.name == "workspace-pool.json":
-                stat = root.stat()
-                WorkspaceManifest.decode(raw, (str(root.resolve()), stat.st_dev, stat.st_ino), worker_id)
-            elif path.name == "skill-versions.json":
-                SKILL_VERSIONS.validate_json(raw)
-            else:
-                SKILL_LINKS.validate_json(raw)
-            db.execute("INSERT INTO kv VALUES (?, ?)", (str(path.relative_to(root)), raw))
+            records[str(path.relative_to(root))] = path.read_text()
+    return records
+
+
+WORKER_ID = "worker/id"
+POOL_ROOT = "workspace/root"
+INFERENCE = "workspace/inference"
+SLOTS = "workspace/slot/"
+# Preserve allocation order on updates. Replacing the row changes its rowid.
+_PUT = ("INSERT INTO kv(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE "
+        "SET value=excluded.value WHERE kv.value<>excluded.value")
+
+
+def save_values(db: sqlite3.Connection, values: dict[str, str]) -> None:
+    db.executemany(_PUT, values.items())
+
+
+def version_key(slot: str, repository: str) -> str:
+    return f"skill/version/{slot}/{repository}"
+
+
+def latest_key(slot: str) -> str:
+    return f"skill/latest/{slot}"
+
+
+def link_prefix(slot: str) -> str:
+    return f"skill/link/{slot}/"
+
+
+def _split_legacy_keys(root: Path, old: dict[str, str]) -> dict[str, str]:
+    """Upgrade the authoritative v1 rows, including the implicit last-published skill pin."""
+    values: dict[str, str] = {}
+    if ".worker-id" in old:
+        values[WORKER_ID] = old[".worker-id"].strip()
+    for key, raw in old.items():
+        if key == ".worker-id":
+            continue
+        if key == "workspace-pool.json":
+            stat = root.stat()
+            manifest = WorkspaceManifest.decode(
+                raw, (str(root.resolve()), stat.st_dev, stat.st_ino), values.get(WORKER_ID)
+            )
+            values[WORKER_ID] = manifest.worker_id
+            values[POOL_ROOT] = json.dumps(manifest.root_identity)
+            if manifest.inference is not None:
+                values[INFERENCE] = manifest.inference.model_dump_json()
+            for slot in manifest.slots:
+                values[SLOTS + slot.slot_id] = slot.model_dump_json()
+        elif match := re.fullmatch(r"inference/([^/]+)/skill-versions\.json", key):
+            for repo, sha in SKILL_VERSIONS.validate_json(raw).items():
+                values[version_key(match[1], repo)] = sha
+                values[latest_key(match[1])] = sha
+        elif match := re.fullmatch(r"skill-links-([^/]+)\.json", key):
+            for name, target in SKILL_LINKS.validate_json(raw).items():
+                values[link_prefix(match[1]) + name] = target
+        else:
+            raise ValueError(f"unrecognized v1 worker key: {key}")
+    return values
 
 
 def _import_file_links(db: sqlite3.Connection, root: Path) -> None:
@@ -170,7 +224,7 @@ def transaction(root: Path, *, write: bool = False) -> Iterator[sqlite3.Connecti
         os.close(fd)
     with closing(sqlite3.connect(path)) as db, db:
         db.row_factory = sqlite3.Row
-        initialize = db.execute("PRAGMA user_version").fetchone()[0] != 1
+        initialize = db.execute("PRAGMA user_version").fetchone()[0] != 2
         db.execute("BEGIN IMMEDIATE" if initialize or write else "BEGIN")
         if initialize:
             _initialize(db, root)
@@ -178,7 +232,7 @@ def transaction(root: Path, *, write: bool = False) -> Iterator[sqlite3.Connecti
 
 
 class KeyValue:
-    """One independently replaceable worker record addressed by its legacy relative path."""
+    """One independently replaceable worker record addressed by a semantic key."""
 
     def __init__(self, root: Path, key: str) -> None:
         self.root, self.key = root, key
@@ -190,8 +244,31 @@ class KeyValue:
 
     def set(self, value: str) -> None:
         with transaction(self.root, write=True) as db:
-            db.execute("INSERT OR REPLACE INTO kv VALUES (?, ?)", (self.key, value))
+            db.execute(_PUT, (self.key, value))
 
     def delete(self) -> None:
         with transaction(self.root, write=True) as db:
             db.execute("DELETE FROM kv WHERE key=?", (self.key,))
+
+class SkillLinks:
+    """Installed link targets for one workspace. Persist only newly installed names."""
+
+    def __init__(self, root: Path, slot: str) -> None:
+        self.root = root
+        self.prefix = link_prefix(slot)
+        # Bound the indexed prefix literally, even for names containing SQL wildcards.
+        self.bounds = (self.prefix, self.prefix[:-1] + "0")
+
+    def entries(self) -> dict[str, str]:
+        with transaction(self.root) as db:
+            rows = db.execute("SELECT key,value FROM kv WHERE key>=? AND key<? ORDER BY rowid",
+                              self.bounds)
+            return SKILL_LINKS.validate_python({key[len(self.prefix):]: value for key, value in rows})
+
+    def update(self, entries: dict[str, str]) -> None:
+        with transaction(self.root, write=True) as db:
+            save_values(db, {self.prefix + name: target for name, target in entries.items()})
+
+    def delete(self) -> None:
+        with transaction(self.root, write=True) as db:
+            db.execute("DELETE FROM kv WHERE key>=? AND key<?", self.bounds)

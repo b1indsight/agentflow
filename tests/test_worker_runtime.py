@@ -60,7 +60,7 @@ async def test_embedded_worker_leaves_process_setup_to_the_host(tmp_path, caplog
         await runtime.run()
 
     await asyncio.to_thread(lambda: asyncio.run(serve()))
-    assert kv_text(KeyValue(tmp_path, ".worker-id")).strip() == "embedded"
+    assert kv_text(KeyValue(tmp_path, "worker/id")).strip() == "embedded"
     logging.getLogger("host").warning("worker stopped")
     assert "worker stopped" in caplog.messages
 
@@ -89,8 +89,8 @@ def test_distinct_worker_roots_record_identity_and_lock_independently(tmp_path: 
     first.acquire()
     second.acquire()
     try:
-        assert kv_text(KeyValue(first_root, ".worker-id")) == "worker-a"
-        assert kv_text(KeyValue(second_root, ".worker-id")) == "worker-b"
+        assert kv_text(KeyValue(first_root, "worker/id")) == "worker-a"
+        assert kv_text(KeyValue(second_root, "worker/id")) == "worker-b"
     finally:
         first.release()
         second.release()

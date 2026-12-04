@@ -29,6 +29,7 @@ from app.worker.execution.executor import WorkerExecutor
 from app.worker.execution.vcs import VcsVerificationError
 from app.worker.execution.workspaces import RepositoryWorkspaces, WorkspaceBinding
 from app.worker.runtime import WorkerRuntime
+from app.worker.state.database import KeyValue
 from app.worker.state.execution import ExecutionState, ExecutionStateError
 from tests.flow_fixtures import enqueue_job
 from tests.test_worker_executor import RecordingAgent, RecordingToolCaller, assignment_secret
@@ -36,7 +37,7 @@ from tests.test_worker_session import _previous_journal
 from tests.test_worker_workspaces import managed_seed
 from tests.test_workspace_claims import claim as claim_job
 from tests.test_workspace_claims import connect, finish, provision, queued
-from tests.worker_storage import journal_json, kv_text
+from tests.worker_storage import journal_json, manifest_json
 
 
 def assignment(flow: int, workspace: str, generation: int = 1) -> AssignmentArguments:
@@ -131,12 +132,12 @@ async def test_cleanup_retains_fence_until_newer_claim_without_ack(tmp_path, ove
                 if i.workspace == target.workspace) == reported
     fresh = reported.model_copy(update={"generation": binding.generation + 1})
     newer = await claim(restarted, 2, fresh)
-    before = kv_text(restarted.manifest)
+    before = manifest_json(restarted)
     with pytest.raises(VcsVerificationError, match="ownership"):
         await restarted.release(binding, job_id=2, token="archive")
     with pytest.raises(VcsVerificationError, match="identity or generation"):
         await claim(restarted, 1, target)
-    assert kv_text(restarted.manifest) == before
+    assert manifest_json(restarted) == before
     assert restarted.lookup("owner/repo", 2) == newer
     # A queued job can be older than the previous Flow's archive: order is generation-local.
     await restarted.release(newer, job_id=1, token="queued-before-archive")
@@ -341,17 +342,17 @@ async def test_cleanup_completion_cannot_rewrite_a_changed_allocation(tmp_path, 
     pending = asyncio.create_task(pool.release(binding, job_id=1, token="archive"))
     await asyncio.wait_for(entered.wait(), 2)
     # Simulate external reconciliation while the stale cleanup is suspended at an await.
-    data = json.loads(kv_text(pool.manifest))
+    data = json.loads(manifest_json(pool))
     slot = data["slots"][0]
     slot["generation"] += 1
     slot["binding"]["generation"] += 1
     slot["binding"]["flow_id"] = 2
-    pool.manifest.set(json.dumps(data))
-    before = kv_text(pool.manifest)
+    KeyValue(root, "workspace/slot/" + slot["slot_id"]).set(json.dumps(slot))
+    before = manifest_json(pool)
     finish.set()
     with pytest.raises(VcsVerificationError, match="ownership"):
         await pending
-    assert kv_text(pool.manifest) == before
+    assert manifest_json(pool) == before
 
 
 @pytest.mark.parametrize("during_claim", [False, True])
@@ -379,11 +380,11 @@ async def test_failed_preparation_ack_does_not_mutate_selected_target(
     assert result.exit_code != 0 and state.load().workspace is None
     assert not agent.started
     state.complete(result)
-    before = kv_text(pool.manifest)
+    before = manifest_json(pool)
     state.acknowledge(1, JobState.FAILED)
     restarted = ExecutionState(root, 1)
     restarted.reconcile_acknowledgement()
-    assert kv_text(pool.manifest) == before
+    assert manifest_json(pool) == before
     item = next(i for i in pool.inventory() if i.workspace == target.workspace)
     assert item.generation == target.generation
     # Seed refresh now fails before the local binding, so ACK has no allocation to settle.
@@ -405,10 +406,10 @@ async def test_late_result_ack_never_mutates_newer_binding(tmp_path):
     state.bind_workspace(binding)
     state.complete(RuntimeError("finished before the next allocation"))
     newer = await claim(pool, 2, target.model_copy(update={"generation": target.generation + 1}))
-    before = kv_text(pool.manifest)
+    before = manifest_json(pool)
     state.acknowledge(1, JobState.FAILED)
     state.reconcile_acknowledgement()
-    assert kv_text(pool.manifest) == before
+    assert manifest_json(pool) == before
     assert pool.lookup("owner/repo", 2) == newer
     assert state.load().workspace == binding
 

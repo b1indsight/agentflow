@@ -1,7 +1,6 @@
 """Worker-owned skill snapshots and the links installed for one Flow."""
 
 import asyncio
-import json
 import re
 import shutil
 import tempfile
@@ -25,9 +24,16 @@ from app.worker.execution.vcs import (
     _vcs_environment,
     filesystem_operation,
 )
-from app.worker.state.database import KeyValue
+from app.worker.state.database import (
+    KeyValue,
+    SkillLinks,
+    latest_key,
+    save_values,
+    transaction,
+    version_key,
+)
 from app.worker.state.files import write_private_record
-from app.worker.state.inventory import SKILL_COMMIT, SKILL_LINKS, SKILL_VERSIONS, SkillName
+from app.worker.state.inventory import SKILL_COMMIT, SkillName
 
 
 class _Skill(BaseModel):
@@ -122,27 +128,28 @@ class SkillSnapshots:
         self.pending = asyncio.create_task(self._refresh(source))
         return self.pending
 
-    def _versions(self, inference: Path) -> dict[str, str]:
-        raw = self._version_record(inference).get()
-        try:
-            return SKILL_VERSIONS.validate_json(raw) if raw is not None else {}
-        except ValueError as error:
-            raise VcsVerificationError("bootstrap", "invalid skill snapshot record") from error
+    def _slot_id(self, inference: Path) -> str:
+        path = inference.resolve()
+        path.relative_to(self.root.resolve())
+        return path.name
 
-    def _version_record(self, inference: Path) -> KeyValue:
-        key = (inference.resolve() / "skill-versions.json").relative_to(self.root.resolve())
-        return KeyValue(self.root, str(key))
+    def _version(self, inference: Path, repository: str | None) -> str | None:
+        slot = self._slot_id(inference)
+        key = latest_key(slot) if repository is None else version_key(slot, repository)
+        sha = KeyValue(self.root, key).get()
+        if sha is not None and not SKILL_COMMIT.fullmatch(sha):
+            raise VcsVerificationError("bootstrap", "invalid skill snapshot record")
+        return sha
 
     async def _refresh(self, source: SkillRepositorySource | None) -> None:
         inference = self._inference()
         if source is not None:
             path = await clone_skills(inference, source)
             if self.pending is asyncio.current_task():  # Late completions may prune, but never retarget installs.
-                versions = self._versions(inference)
-                repository = source.repository.casefold()
-                versions.pop(repository, None)
-                versions[repository] = path.name  # Last entry is the floor even after clearing the source.
-                self._version_record(inference).set(json.dumps(versions))
+                slot = self._slot_id(inference)
+                with transaction(self.root, write=True) as db:
+                    save_values(db, {version_key(slot, source.repository.casefold()): path.name,
+                                     latest_key(slot): path.name})
         try:
             await self._prune(inference)
         except (OSError, RuntimeError) as error:
@@ -154,7 +161,7 @@ class SkillSnapshots:
         path = None
         while self.repository is not None:
             inference = self._inference()
-            sha = self._versions(inference).get(self.repository)
+            sha = self._version(inference, self.repository)
             if sha is not None:
                 candidate = inference / "skill-repositories" / sha
                 if _published_snapshot(candidate):
@@ -186,12 +193,11 @@ class SkillSnapshots:
         snapshots = {p for p in root.iterdir() if _published_snapshot(p)}
         if len(snapshots) < 2:
             return
-        versions = self._versions(inference)
-        last = root / next(reversed(versions.values()), "")
+        last = root / (self._version(inference, None) or "")
         # On upgrade with no publication record, keep one even if all links are gone.
         keep = set(self._pins) | {last if last in snapshots else min(snapshots)}
-        if self.repository in versions:
-            keep.add(root / versions[self.repository])
+        if self.repository is not None and (sha := self._version(inference, self.repository)):
+            keep.add(root / sha)
         for workspace in self._workspaces():
             links = workspace / ".agents/skills"
             if links.is_symlink() or links.parent.is_symlink():
@@ -243,13 +249,12 @@ def _ignore_text(names: list[str]) -> str:
     return "# FlowTool workspace links\n/.gitignore\n" + "".join(f"/{name}\n" for name in names)
 
 
-def clear_skill_links(workspace: Path, receipt: KeyValue) -> None:
+def clear_skill_links(workspace: Path, receipt: SkillLinks) -> None:
     """Before slot reuse, remove only entries still matching the worker's installation."""
-    raw = receipt.get()
-    if raw is None:
+    entries = receipt.entries()
+    if not entries:
         return
     links = workspace / ".agents/skills"
-    entries = SKILL_LINKS.validate_json(raw)
     if not (workspace / ".agents").is_symlink() and not links.is_symlink():
         for name, target in entries.items():
             path = links / name
@@ -265,13 +270,10 @@ def clear_skill_links(workspace: Path, receipt: KeyValue) -> None:
     receipt.delete()
 
 
-def skill_link_dirs(workspace: Path, receipt: KeyValue) -> tuple[Path, ...]:
+def skill_link_dirs(workspace: Path, receipt: SkillLinks) -> tuple[Path, ...]:
     """Return verified real target directories for worker-installed skill links."""
-    raw = receipt.get()
-    if raw is None:
-        return ()
     try:
-        entries = SKILL_LINKS.validate_json(raw)
+        entries = receipt.entries()
     except ValueError as error:
         raise VcsVerificationError("bootstrap", "invalid skill link receipt") from error
     links = workspace / ".agents/skills"
@@ -294,7 +296,7 @@ async def link_skills(
     agent: CodingAgent,
     model: str | None,
     effort: str | None,
-    receipt: KeyValue,
+    receipt: SkillLinks,
 ) -> None:
     """Link always-on skills before selection, and expose only candidate metadata to the selector."""
     catalog = _catalog(checkout)
@@ -319,7 +321,7 @@ async def link_skills(
         ):
             raise VcsVerificationError("bootstrap", "project owns the skill ignore file")
         installed.update((name, str(catalog[name][0])) for name in names)
-        receipt.set(json.dumps(installed))
+        receipt.update({name: installed[name] for name in names})
         write_private_record(ignore, _ignore_text(list(installed)))
         for name in names:
             (links / name).symlink_to(installed[name], target_is_directory=True)

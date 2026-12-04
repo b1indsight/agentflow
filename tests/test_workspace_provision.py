@@ -26,10 +26,11 @@ from app.controler.workflow.service import ControlService
 from app.telemetry.logging import configure_logging
 from app.worker.execution.vcs import VcsVerificationError
 from app.worker.execution.workspaces import RepositoryProvisionError, RepositoryWorkspaces
+from app.worker.state.database import KeyValue
 from tests.test_workspace_claims import provision
 from tests.wire import worker_message
 from tests.worker_fixtures import server_callbacks
-from tests.worker_storage import kv_text
+from tests.worker_storage import manifest_json
 
 
 @pytest.fixture
@@ -184,7 +185,7 @@ async def test_failed_directory_creation_retries_only_proven_absent_slots(
         with pytest.raises(RepositoryProvisionError) as raised:
             await pool.provision("owner/repo")
         assert raised.value.code is ProvisionError.FILESYSTEM_ERROR
-    slot = json.loads(kv_text(pool.manifest))["slots"][0]
+    slot = json.loads(manifest_json(pool))["slots"][0]
     assert len(pool.inventory()) == 1  # No proven directory is advertised as capacity.
     if created:
         with pytest.raises(RepositoryProvisionError) as raised:
@@ -202,13 +203,11 @@ async def test_global_state_failures_are_not_repository_results(tmp_path, monkey
     pool = RepositoryWorkspaces(tmp_path, "worker")
     pool.initialize()
     if failure == "identity":
-        raw = json.loads(kv_text(pool.manifest))
-        raw["worker_id"] = "other"
-        pool.manifest.set(json.dumps(raw))
+        KeyValue(tmp_path, "worker/id").set("other")
         expected = VcsVerificationError
     else:
         expected = OSError if failure == "write" else TypeError
-        monkeypatch.setattr(pool, "_write", Mock(side_effect=expected("global failure")))
+        monkeypatch.setattr(pool, "_write_slots", Mock(side_effect=expected("global failure")))
     with pytest.raises(expected) as raised:
         await pool.provision("owner/repo")
     assert not isinstance(raised.value, RepositoryProvisionError)

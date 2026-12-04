@@ -69,7 +69,7 @@ from app.worker.execution.vcs import VcsVerificationError
 from app.worker.execution.workspaces import RepositoryWorkspaces
 from app.worker.health import HealthFile
 from app.worker.model_catalog import CatalogUnavailable
-from app.worker.state.database import KeyValue
+from app.worker.state.database import WORKER_ID, KeyValue
 from app.worker.state.execution import ExecutionState, ExecutionStateError
 from app.worker.state.file_links import FileLinks
 from app.worker.state.history_links import link_history
@@ -151,7 +151,7 @@ class WorkerRootLock:
             raise RuntimeError(f"worker root already in use: {self.worker_root}") from exc
         try:
             if self.worker_id is not None:
-                identity = KeyValue(self.worker_root, ".worker-id")
+                identity = KeyValue(self.worker_root, WORKER_ID)
                 recorded = identity.get()
                 if recorded is None:
                     identity.set(self.worker_id)

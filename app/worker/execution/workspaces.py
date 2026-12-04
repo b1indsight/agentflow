@@ -7,6 +7,7 @@ a newer allocation. Filesystem failures are operation results, never persistent 
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import shutil
 from collections.abc import Iterator
@@ -30,7 +31,15 @@ from app.worker.execution.vcs import (
     worktree_registered,
 )
 from app.worker.execution.workspace_diff import workspace_diff
-from app.worker.state.database import KeyValue
+from app.worker.state.database import (
+    INFERENCE,
+    POOL_ROOT,
+    SLOTS,
+    WORKER_ID,
+    SkillLinks,
+    save_values,
+    transaction,
+)
 from app.worker.state.files import sync_directory
 from app.worker.state.inventory import (
     InferenceWorkspace,
@@ -65,7 +74,6 @@ class RepositoryWorkspaces:
         self.worker_id = worker_id
         self.limit = limit
         self.skills = SkillSnapshots(self.root, lambda: self.inference_path, self._skill_workspaces)
-        self.manifest = KeyValue(self.root, "workspace-pool.json")
         self._repository_locks: dict[str, asyncio.Lock] = {}
         self._release_locks: dict[str, asyncio.Lock] = {}
 
@@ -87,17 +95,39 @@ class RepositoryWorkspaces:
 
     def _load(self) -> WorkspaceManifest:
         identity = self._identity()
-        raw = self.manifest.get()
-        if raw is None:
+        with transaction(self.root) as db:
+            rows = dict(db.execute("SELECT key,value FROM kv WHERE key GLOB 'workspace/*' ORDER BY rowid"))
+            owner = db.execute("SELECT value FROM kv WHERE key=?", (WORKER_ID,)).fetchone()
+        if owner and owner[0] != self.worker_id:
+            raise VcsVerificationError("workspace", "workspace manifest belongs to another worker/root")
+        if not rows:
             for relative in ("workspaces", "inference"):
                 locations = self._managed(Path(relative))
                 if locations.exists() and any(locations.iterdir()):
                     raise VcsVerificationError("workspace", "workspace manifest missing; refusing adoption")
             return WorkspaceManifest(worker_id=self.worker_id, root_identity=identity)
-        return WorkspaceManifest.decode(raw, identity, self.worker_id)
+        try:
+            root_identity = json.loads(rows.pop(POOL_ROOT))
+            inference = rows.pop(INFERENCE, None)
+            slots = []
+            for key, raw in rows.items():
+                slot = WorkspaceSlot.model_validate_json(raw)
+                if key != SLOTS + slot.slot_id:
+                    raise ValueError("slot identity differs from its key")
+                slots.append(slot)
+            if owner is None:
+                raise ValueError("missing worker identity")
+            manifest = WorkspaceManifest(
+                worker_id=owner[0], root_identity=root_identity, slots=slots,
+                inference=InferenceWorkspace.model_validate_json(inference) if inference is not None else None,
+            )
+        except (KeyError, ValueError) as error:
+            raise VcsVerificationError("workspace", "invalid workspace manifest") from error
+        return manifest.validate_owner(identity, self.worker_id)
 
-    def _write(self, manifest: WorkspaceManifest) -> None:
-        self.manifest.set(manifest.model_dump_json())
+    def _write_slots(self, *slots: WorkspaceSlot) -> None:
+        with transaction(self.root, write=True) as db:
+            save_values(db, {SLOTS + slot.slot_id: slot.model_dump_json() for slot in slots})
 
     @staticmethod
     def _directory_identity(path: Path) -> tuple[int, int]:
@@ -112,7 +142,9 @@ class RepositoryWorkspaces:
             if directory.exists() and any(directory.iterdir()):
                 raise VcsVerificationError("workspace", "unregistered inference workspace")
             manifest.inference = InferenceWorkspace(slot_id=uuid4().hex)
-            self._write(manifest)
+            with transaction(self.root, write=True) as db:
+                save_values(db, {WORKER_ID: self.worker_id, POOL_ROOT: json.dumps(manifest.root_identity),
+                                 INFERENCE: manifest.inference.model_dump_json()})
         inference = manifest.inference
         path = self._managed(Path("inference", inference.slot_id))
         if inference.directory_identity is None:
@@ -122,7 +154,8 @@ class RepositoryWorkspaces:
             path.mkdir(parents=True, mode=0o700)
             sync_directory(path.parent)
             inference.directory_identity = self._directory_identity(path)
-            self._write(manifest)
+            with transaction(self.root, write=True) as db:
+                save_values(db, {INFERENCE: inference.model_dump_json()})
         self._verify_inference(manifest)
         return WorkspaceInventory(workspace=inference.slot_id, repository=None,
                                   generation=1, flow_id=None)
@@ -213,8 +246,7 @@ class RepositoryWorkspaces:
                     kind="worktree" if any(s.kind == "copy" for s in slots) else "copy",
                 )
                 slots.append(slot)
-                manifest.slots.append(slot)
-                self._write(manifest)
+                self._write_slots(slot)
             else:
                 slot = slots[index]
             if slot.binding is not None:
@@ -225,15 +257,15 @@ class RepositoryWorkspaces:
                 raise RepositoryProvisionError(ProvisionError.WORKSPACE_CONFLICT, str(error)) from error
             except OSError as error:
                 raise RepositoryProvisionError(ProvisionError.FILESYSTEM_ERROR, "workspace creation failed") from error
-            self._write(manifest)
+            self._write_slots(slot)
         return self.inventory()
 
     def path(self, binding: WorkspaceBinding) -> Path:
         return self._managed(Path("workspaces", *validate_repository(binding.repository),
                                   binding.slot_id))
 
-    def skill_receipt(self, binding: WorkspaceBinding) -> KeyValue:
-        return KeyValue(self.root, f"skill-links-{binding.slot_id}.json")
+    def skill_receipt(self, binding: WorkspaceBinding) -> SkillLinks:
+        return SkillLinks(self.root, binding.slot_id)
 
     def _skill_workspaces(self) -> Iterator[Path]:
         manifest = self._load()
@@ -316,23 +348,25 @@ class RepositoryWorkspaces:
             slot = next(s for s in manifest.slots if s.slot_id == workspace)
             # A failed bootstrap can leave an owned empty directory or a removed partial copy.
             # Retry preparation in place; a populated existing repository keeps its Flow's edits.
+            changed = [slot]
             for previous in manifest.slots:
                 if previous.slot_id != workspace and previous.binding is not None and previous.binding.flow_id == flow_id:
                     # Runtime has joined/validated this Flow before accepting its new INITIAL.
                     previous.binding = None
+                    changed.append(previous)
             if generation > slot.generation:
                 slot.release_job_id = slot.release_assignment_token = None
             slot.binding, slot.generation, slot.baseline = binding, generation, None
-            self._write(manifest)
+            self._write_slots(*changed)
             path = self._materialize(slot)
-            self._write(manifest)
+            self._write_slots(slot)
             clear_skill_links(path, self.skill_receipt(binding))
             await self._prepare(binding, slot.kind, path, seed, revision)
             manifest = self._load()
             slot = self._owned(manifest, binding)
             self._verify_slot(slot)
             slot.baseline = revision
-            self._write(manifest)
+            self._write_slots(slot)
             return binding
 
     async def _prepare(
@@ -362,8 +396,9 @@ class RepositoryWorkspaces:
                     self._verify_slot(self._owned(self._load(), binding))
                     await filesystem_operation(shutil.rmtree, path)
                     manifest = self._load()
-                    self._owned(manifest, binding).directory_identity = None
-                    self._write(manifest)
+                    slot = self._owned(manifest, binding)
+                    slot.directory_identity = None
+                    self._write_slots(slot)
                 raise
         else:
             if not (seed / ".git").is_dir():
@@ -424,7 +459,7 @@ class RepositoryWorkspaces:
             slot = self._owned(manifest, binding)
             self._verify_slot(slot)
             slot.release_job_id, slot.release_assignment_token = job_id, token
-            self._write(manifest)
+            self._write_slots(slot)
             if slot.kind == "copy":
                 cleanup = "released"
             else:
@@ -437,5 +472,5 @@ class RepositoryWorkspaces:
         slot.release_job_id, slot.release_assignment_token = job_id, token
         if cleanup != "released":
             slot.directory_identity = None
-        self._write(manifest)
+        self._write_slots(slot)
         return cleanup

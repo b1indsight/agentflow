@@ -13,9 +13,10 @@ import pytest
 from app.domain.models import WorkspaceInventory
 from app.worker.execution.vcs import VcsVerificationError
 from app.worker.execution.workspaces import RepositoryWorkspaces, WorkspaceBinding
+from app.worker.state.database import KeyValue
 from tests.test_vcs import _git, _git_fixture, _jj
 from tests.test_worker_github_environment import capability
-from tests.worker_storage import kv_text
+from tests.worker_storage import kv_text, manifest_json
 
 
 def managed_seed(tmp_path: Path) -> tuple[Path, Path]:
@@ -265,7 +266,7 @@ async def test_refresh_failure_does_not_reuse_stale_code_or_change_allocation(tm
     pool = RepositoryWorkspaces(root, "worker-a", limit=1)
     binding = await acquire(pool, 1)
     await release(pool, binding)
-    before = kv_text(pool.manifest)
+    before = manifest_json(pool)
     if failure == "missing-branch":
         _git("update-ref", "-d", "refs/heads/main", cwd=remote)
     else:
@@ -273,7 +274,7 @@ async def test_refresh_failure_does_not_reuse_stale_code_or_change_allocation(tm
     with pytest.raises(VcsVerificationError) as error:
         await acquire(pool, 2, previous=binding)
     assert error.value.stage == "bootstrap"
-    assert kv_text(pool.manifest) == before
+    assert manifest_json(pool) == before
     assert (pool.path(binding) / "README.md").read_text() == "base\n"
     if failure == "unreachable":
         (tmp_path / "offline.git").rename(remote)
@@ -297,10 +298,10 @@ async def test_duplicate_claim_preserves_ongoing_flow_content_after_restart(tmp_
     _git("checkout", "-b", "flow/1", cwd=repo)
     (repo / "README.md").write_text("ongoing tracked edit")
     (repo / "new-file").write_text("ongoing untracked edit")
-    before = kv_text(pool.manifest)
+    before = manifest_json(pool)
     restarted = RepositoryWorkspaces(root, "worker-a", limit=2)
     assert await acquire(restarted, 1) == binding
-    assert kv_text(restarted.manifest) == before
+    assert manifest_json(restarted) == before
     assert (repo / "README.md").read_text() == "ongoing tracked edit"
     assert (repo / "new-file").read_text() == "ongoing untracked edit"
     assert (await asyncio.to_thread(subprocess.check_output,
@@ -343,7 +344,7 @@ async def test_unsafe_release_preserves_contents_and_can_retry_after_repair(tmp_
     pool = RepositoryWorkspaces(root, "worker-a", limit=1)
     binding = await acquire(pool, 1)
     repo = pool.path(binding)
-    before = kv_text(pool.manifest)
+    before = manifest_json(pool)
     if problem == "tracked":
         (repo / "README.md").write_text("preserve changes")
     elif problem == "unknown":
@@ -356,7 +357,7 @@ async def test_unsafe_release_preserves_contents_and_can_retry_after_repair(tmp_
         repo.symlink_to(saved, target_is_directory=True)
     with pytest.raises(VcsVerificationError):
         await release(pool, binding)
-    assert kv_text(pool.manifest) == before
+    assert manifest_json(pool) == before
     assert repo.exists()
     if problem == "tracked":
         assert (repo / "README.md").read_text() == "preserve changes"
@@ -381,7 +382,7 @@ async def test_pool_rejects_corrupt_manifest_and_unproven_missing_workspace(tmp_
     shutil.rmtree(pool.path(binding))
     with pytest.raises(VcsVerificationError, match="missing"):
         await release(pool, binding)
-    manifest = pool.manifest
+    manifest = KeyValue(root, "workspace/slot/" + binding.slot_id)
     manifest.set("corrupt")
     with pytest.raises(VcsVerificationError, match="manifest"):
         await acquire(pool, 2)
@@ -462,7 +463,7 @@ async def test_bootstrap_clones_atomically_with_current_token_and_task_baseline(
     assert len(refreshes) == 1 and len(clones) == 1
     assert "push-token" not in (target / ".git/config").read_text()
     assert not list(target.parent.glob("repo.clone-*"))
-    assert "push-token" not in kv_text(pool.manifest)
+    assert "push-token" not in manifest_json(pool)
 
 
 @pytest.mark.parametrize("failure", ["exit", "cancel"])
@@ -493,14 +494,13 @@ async def test_repository_identity_cannot_escape_managed_paths(tmp_path, reposit
     assert not (tmp_path / "workspace-pool.json").exists()
 
 
-async def test_unreleased_v2_manifest_is_rejected_without_adopting_contents(tmp_path):
+async def test_unsupported_slot_fields_are_rejected_without_adopting_contents(tmp_path):
     root, _ = managed_seed(tmp_path)
     pool = RepositoryWorkspaces(root, "worker-a", limit=1)
     binding = await acquire(pool, 1)
-    manifest = pool.manifest
+    manifest = KeyValue(root, "workspace/slot/" + binding.slot_id)
     payload = json.loads(kv_text(manifest))
-    payload["version"] = 2
-    payload["slots"][0]["state"] = "preparing"
+    payload["state"] = "preparing"
     manifest.set(json.dumps(payload))
     before = kv_text(manifest)
     with pytest.raises(VcsVerificationError, match="manifest"):
@@ -656,7 +656,7 @@ async def test_cancelled_copy_waits_for_thread_and_cleans_only_owned_partial(
         release.set()
         with pytest.raises(asyncio.CancelledError):
             await task
-    manifest = json.loads(kv_text(pool.manifest))
+    manifest = json.loads(manifest_json(pool))
     slot = manifest["slots"][0]
     assert "state" not in slot and slot["directory_identity"] is None
     assert slot["binding"]["flow_id"] == 1

@@ -62,21 +62,24 @@ class WorkspaceManifest(BaseModel):
             manifest = cls.model_validate_json(raw)
         except ValueError as error:
             raise VcsVerificationError("workspace", "invalid workspace manifest") from error
-        if manifest.root_identity != identity or (worker_id is not None and manifest.worker_id != worker_id):
+        return manifest.validate_owner(identity, worker_id)
+
+    def validate_owner(self, identity: tuple[str, int, int], worker_id: str | None) -> Self:
+        if self.root_identity != identity or (worker_id is not None and self.worker_id != worker_id):
             raise VcsVerificationError("workspace", "workspace manifest belongs to another worker/root")
-        ids = [slot.slot_id for slot in manifest.slots]
-        if manifest.inference is not None:
-            ids.append(manifest.inference.slot_id)
+        ids = [slot.slot_id for slot in self.slots]
+        if self.inference is not None:
+            ids.append(self.inference.slot_id)
         if len(ids) != len(set(ids)):
             raise VcsVerificationError("workspace", "duplicate workspace manifest locations")
-        flows = [slot.binding.flow_id for slot in manifest.slots if slot.binding is not None]
+        flows = [slot.binding.flow_id for slot in self.slots if slot.binding is not None]
         if len(flows) != len(set(flows)):
             raise VcsVerificationError("workspace", "Flow has multiple workspace bindings")
-        for slot in manifest.slots:
+        for slot in self.slots:
             expected = Path("workspaces", *validate_repository(slot.repository), slot.slot_id)
             if slot.relative_path != str(expected):
                 raise VcsVerificationError("workspace", "invalid workspace manifest path")
-        return manifest
+        return self
 
 
 def validate_repository(repository: str) -> tuple[str, str]:

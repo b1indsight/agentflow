@@ -31,7 +31,7 @@ from app.worker.execution.workspaces import RepositoryWorkspaces
 from app.worker.state.execution import ExecutionState
 from tests.test_vcs import _git, _git_fixture
 from tests.test_worker_session import _assignment
-from tests.worker_storage import journal_json, kv_text
+from tests.worker_storage import journal_json, manifest_json
 
 
 class RecordingAgent(CodingAgent):
@@ -525,7 +525,7 @@ async def test_stop_preserves_edits_until_next_initial_prepares_new_generation(
     journal.complete(result)
     binding = journal.load().workspace
     repo = pool.path(binding)
-    before = kv_text(pool.manifest)
+    before = manifest_json(pool)
     owner = WorkerExecution(worker_id="worker-1", executor=executor, state=journal)
     fence = StopFence(request_id="stop", flow_id=received.flow_id, job_id=received.job_id,
                      assignment_token=received.assignment_token)
@@ -533,7 +533,7 @@ async def test_stop_preserves_edits_until_next_initial_prepares_new_generation(
     assert journal.load().stopped == receipt
     owner.on_stop_accepted(fence)
     journal.reconcile_acknowledgement()
-    assert kv_text(pool.manifest) == before
+    assert manifest_json(pool) == before
     assert pool.lookup("owner/repo", received.flow_id) == binding
     assert (repo / "README.md").read_text() == "stopped tracked edit"
     assert (repo / "untracked").read_text() == "stopped untracked edit"

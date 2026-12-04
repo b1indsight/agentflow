@@ -11,7 +11,7 @@ from app.worker.config import WorkerSettings
 from app.worker.execution.lifecycle import WorkerProtocolError
 from app.worker.runtime import WorkerRuntime
 from tests.test_workspace_inventory import assignment
-from tests.worker_storage import journal_json, kv_text
+from tests.worker_storage import journal_json, manifest_json
 
 
 async def runtime_at(root):
@@ -85,7 +85,7 @@ async def test_cancelled_executor_must_finish_its_writes_before_handoff(tmp_path
 async def test_inventory_io_failure_does_not_persist_workspace_faults(tmp_path, monkeypatch):
     runtime, _ = await runtime_at(tmp_path)
     pool = runtime.workspaces
-    before = kv_text(pool.manifest)
+    before = manifest_json(pool)
     managed = pool._managed
 
     def fail_shared_parent(relative):
@@ -98,6 +98,6 @@ async def test_inventory_io_failure_does_not_persist_workspace_faults(tmp_path, 
         assert len(pool.inventory()) == 2
         with pytest.raises(OSError):
             await pool.provision("owner/repo")
-    assert kv_text(pool.manifest) == before
+    assert manifest_json(pool) == before
     assert len(await pool.provision("owner/repo")) == 2
-    assert "state" not in json.loads(kv_text(pool.manifest))["slots"][0]
+    assert "state" not in json.loads(manifest_json(pool))["slots"][0]
