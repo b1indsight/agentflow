@@ -679,12 +679,38 @@ for (const width of [1440, 390]) {
       submit.y + submit.height / 2,
       0,
     );
+    expect(submit.x - hint.x - hint.width).toBeCloseTo(6, 0);
+    // Compare the editable content box to the painted 14px icons inside their click targets.
+    const textEdges = await input.evaluate((el) => {
+      const rect = el.getBoundingClientRect();
+      const style = getComputedStyle(el);
+      return {
+        left: rect.left + parseFloat(style.paddingLeft),
+        right: rect.right - parseFloat(style.paddingRight),
+      };
+    });
+    expect(textEdges.left).toBeCloseTo(picker.x + (picker.width - 14) / 2, 0);
+    expect(textEdges.right).toBeCloseTo(submit.x + (submit.width + 14) / 2, 0);
+    const initial = (await input.boundingBox())!;
+    await input.fill("一\n二\n三");
+    const expanded = (await input.boundingBox())!;
+    expect(expanded.y).toBeLessThan(initial.y);
+    expect(expanded.y + expanded.height).toBeCloseTo(
+      initial.y + initial.height,
+      0,
+    );
+    // A long draft can still be shortened manually before editing resumes.
+    await composer
+      .getByRole("button", { name: "调整输入框高度" })
+      .press("ArrowDown");
+    expect((await input.boundingBox())!.height).toBeLessThan(expanded.height);
     await input.fill("   ");
     await expect(send).toBeDisabled();
     await input.fill("补充键盘导航\n保留原有行为");
     await page.getByRole("tab", { name: "执行记录", exact: true }).click();
-    await expect(input).toHaveValue("补充键盘导航\n保留原有行为");
+    await expect(composer).toBeHidden();
     await page.getByRole("tab", { name: "会话", exact: true }).click();
+    await expect(input).toHaveValue("补充键盘导航\n保留原有行为");
     await expect(page.getByText("真实活动正文", { exact: true })).toBeVisible();
     await input.dispatchEvent("keydown", {
       key: "Enter",
@@ -800,12 +826,12 @@ for (const width of [1440, 390]) {
       );
     });
     finish();
+    if (width === 390)
+      await page.getByRole("tab", { name: "会话", exact: true }).click();
     await expect(send).toHaveAccessibleName("消息已记录");
     await expect(composer.getByRole("img")).toHaveCount(0);
     await expect(input).toHaveValue("");
     await expect(send).toBeDisabled();
-    if (width === 390)
-      await page.getByRole("tab", { name: "会话", exact: true }).click();
     await expect(
       page.locator(`[data-entry="agent_task:${requests[1].request_id}"]`),
     ).toContainText("保留原有行为");
@@ -1789,7 +1815,9 @@ test("open Flow overview follows its SSE events and resynchronizes on ready", as
     delayed.fulfill({ json: original }),
   ]);
   expect(openingRequest.failure()).toBeNull();
+  await page.getByRole("tab", { name: "会话", exact: true }).click();
   await draft.fill("保留这段草稿");
+  await page.getByRole("tab", { name: "概览", exact: true }).click();
   await send("flow.status.v1", {
     flow_id: sibling.id,
     payload: {
@@ -1883,17 +1911,22 @@ for (const command of ["retry", "agent-tasks"]) {
     if (command === "retry") {
       await card.getByRole("button", { name: "重试" }).click();
     } else {
+      await page.getByRole("tab", { name: "会话", exact: true }).click();
       await page.locator(".flow-input textarea").fill("继续执行");
       await page.getByRole("button", { name: "发送", exact: true }).click();
+      await page.getByRole("tab", { name: "概览", exact: true }).click();
     }
     await expect(card).toContainText("校验退避已结束");
     release();
     if (command === "retry")
       await expect(card.getByRole("status")).toContainText("重试请求已受理");
-    else
+    else {
+      await page.getByRole("tab", { name: "会话", exact: true }).click();
       await expect(
         page.getByRole("button", { name: "消息已记录" }),
       ).toBeVisible();
+      await page.getByRole("tab", { name: "概览", exact: true }).click();
+    }
     await expect(card).toContainText(selected.reason);
     await expect(card).toContainText(selected.next_condition);
   });
@@ -2301,7 +2334,7 @@ for (const width of [1440, 390]) {
     );
     let resumeRequests = 0;
     const reopenAgent = page
-      .locator(".flow-input .input-images")
+      .locator(".round-actions")
       .getByLabel("新一轮编码 Agent");
     await expect(reopenAgent).toHaveValue("");
     await reopenAgent.click();
@@ -2360,7 +2393,9 @@ for (const width of [1440, 390]) {
       page.locator(".execution-summary").getByRole("status"),
     ).toContainText("重新开工请求已受理");
     await expect(page.locator(".detail-head .badge")).toHaveText("待处理");
+    await page.getByRole("tab", { name: "会话", exact: true }).click();
     await expect(page.locator(".flow-input .composer-agent")).toHaveText("Amp");
+    await page.getByRole("tab", { name: "概览", exact: true }).click();
     await expect(reopenAgent).toHaveCount(0);
     await expect(page.locator(".task-facts")).not.toContainText("Attempt");
     const startLabel = page.getByText("开工时间", { exact: true });
@@ -7434,7 +7469,7 @@ for (const width of [1440, 390]) {
       path: `../../../.amp/in/artifacts/numbered-file-long-${width}.png`,
     });
     const readsBeforeScroll = reads.length;
-    await panel.evaluate((node) => {
+    await panel.getByLabel("文件源码", { exact: true }).evaluate((node) => {
       const root = node.closest("[data-scroll-root]")!;
       root.scrollTop = root.scrollHeight;
     });

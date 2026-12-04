@@ -995,278 +995,337 @@ function DetailPanel({
           </FileTabRow>
         </header>
         <div className="detail-panes">
-          <div className="primary-pane">
-            <TabsContent
-              value={selectedTab}
-              className="detail-body"
-              data-scroll-root
-              ref={detail}
-            >
-              <section
-                className={activeFile ? "content file-content" : "content"}
-                ref={setMainFileHost}
-              >
-                {!activeFile &&
-                  (
-                    {
-                      overview: freshFlow && (
-                        <>
-                          {!flow.history_only && (
-                            <section
-                              className={`execution-summary phase-${flow.phase}`}
-                            >
-                              <span className="eyebrow">当前动作</span>
-                              <h2>{actionLabel(flow)}</h2>
-                              <p>{freshFlow.reason}</p>
-                              <div className="next-step">
-                                <span>下一步条件</span>
-                                <p>{freshFlow.next_condition}</p>
-                              </div>
-                              <div className="round-actions">
-                                {flow.lifecycle === "blocked" && (
-                                  <Button
-                                    className="btn"
-                                    aria-label={
-                                      pending === "retry"
-                                        ? "正在提交重试…"
-                                        : "重试"
-                                    }
-                                    title={
-                                      pending === "retry"
-                                        ? "正在提交重试…"
-                                        : "重试"
-                                    }
-                                    disabled={pending !== null}
-                                    onClick={() => void submit("retry")}
-                                  >
-                                    <RefreshCw />
-                                    {pending === "retry" && "正在提交重试…"}
-                                  </Button>
-                                )}
-                                {flow.lifecycle === "archived" ? (
-                                  <>
-                                    <p id="resume-hint">
-                                      重新开工将在同一 Flow
-                                      开始新的执行，从待处理开始并使用新
-                                      PR，保留历史记录；不会重试已结束的执行。
-                                    </p>
+          <TabsContent className="primary-pane" value={selectedTab}>
+            <div className="detail-viewport">
+              <div className="detail-body" data-scroll-root ref={detail}>
+                <section
+                  className={activeFile ? "content file-content" : "content"}
+                  ref={setMainFileHost}
+                >
+                  {!activeFile &&
+                    (
+                      {
+                        overview: freshFlow && (
+                          <>
+                            {!flow.history_only && (
+                              <section
+                                className={`execution-summary phase-${flow.phase}`}
+                              >
+                                <span className="eyebrow">当前动作</span>
+                                <h2>{actionLabel(flow)}</h2>
+                                <p>{freshFlow.reason}</p>
+                                <div className="next-step">
+                                  <span>下一步条件</span>
+                                  <p>{freshFlow.next_condition}</p>
+                                </div>
+                                <div className="round-actions">
+                                  {flow.lifecycle === "blocked" && (
                                     <Button
                                       className="btn"
-                                      aria-describedby="resume-hint"
+                                      aria-label={
+                                        pending === "retry"
+                                          ? "正在提交重试…"
+                                          : "重试"
+                                      }
+                                      title={
+                                        pending === "retry"
+                                          ? "正在提交重试…"
+                                          : "重试"
+                                      }
                                       disabled={pending !== null}
-                                      onClick={() => void submit("resume")}
+                                      onClick={() => void submit("retry")}
                                     >
                                       <RefreshCw />
-                                      {pending === "resume"
-                                        ? "正在重新开工…"
-                                        : "重新开工"}
+                                      {pending === "retry" && "正在提交重试…"}
                                     </Button>
-                                  </>
-                                ) : flow.lifecycle === "finalizing" ? (
-                                  <p>
-                                    正在结束本次执行。停止确认、结果对账及收尾完成后才会归档。
-                                  </p>
-                                ) : (
-                                  <Button
-                                    className="btn"
-                                    disabled={pending !== null}
-                                    onClick={() => void submit("archive")}
-                                  >
-                                    <Archive />
-                                    {pending === "archive"
-                                      ? "正在请求归档…"
-                                      : "归档"}
-                                  </Button>
-                                )}
-                              </div>
-                              {writeError && <p role="alert">{writeError}</p>}
-                              {writeNotice && (
-                                <p role="status">{writeNotice}</p>
-                              )}
-                            </section>
-                          )}
-                          {freshFlow.task_content && (
-                            <section
-                              className="task-content"
-                              aria-label="原始任务内容"
-                            >
-                              <h2 className="panel-title">原始任务内容</h2>
-                              <OpenWorkerFile
-                                value={
-                                  flow.history_only ? "history-only" : null
-                                }
-                              >
-                                <ActivityMarkdown
-                                  text={freshFlow.task_content}
-                                  url={null}
-                                />
-                              </OpenWorkerFile>
-                            </section>
-                          )}
-                          <h2 className="panel-title">任务信息</h2>
-                          <dl className="task-facts">
-                            <dt>生命周期 / 阶段</dt>
-                            <dd>
-                              {flow.lifecycle} /{" "}
-                              {phases.find(([p]) => p === flow.phase)?.[1]}
-                            </dd>
-                            <dt>开工时间</dt>
-                            <dd>
-                              {new Date(
-                                flow.attempt_started_at,
-                              ).toLocaleString()}
-                            </dd>
-                            {flow.history_only && (
-                              <>
-                                <dt>本轮编码 Agent</dt>
-                                <dd>
-                                  {recordedAgent(
-                                    freshFlow.current_attempt_coding_agent,
                                   )}
-                                </dd>
-                              </>
-                            )}
-                            {flow.archive_reason && (
-                              <>
-                                <dt>
-                                  {flow.lifecycle === "archived"
-                                    ? "归档结果"
-                                    : "结束目标"}
-                                </dt>
-                                <dd>
-                                  {archiveReasonLabels[flow.archive_reason]}
-                                </dd>
-                              </>
-                            )}
-                            {flow.archive_summary && (
-                              <>
-                                <dt>本次执行结论</dt>
-                                <dd className="round-summary">
-                                  {flow.archive_summary}
-                                </dd>
-                              </>
-                            )}
-                            <dt>Worker</dt>
-                            <dd>
-                              {flow.worker_id ?? "尚未绑定"}
-                              {flow.worker_historical ? "（历史归属）" : ""}
-                            </dd>
-                            <dt>分支</dt>
-                            <dd>{flow.branch ?? "尚未创建"}</dd>
-                            <dt>修订轮数</dt>
-                            <dd>{flow.revision_cycles}</dd>
-                            <dt>创建</dt>
-                            <dd>
-                              {new Date(flow.created_at).toLocaleString()}
-                            </dd>
-                            <dt>更新</dt>
-                            <dd>
-                              {new Date(flow.updated_at).toLocaleString()}
-                            </dd>
-                            {flow.archived_at && (
-                              <>
-                                <dt>归档时间</dt>
-                                <dd>
-                                  {new Date(flow.archived_at).toLocaleString()}
-                                </dd>
-                              </>
-                            )}
-                            <dt>当前状态版本</dt>
-                            <dd>{flow.state_version}（与阅读快照独立）</dd>
-                          </dl>
-                          <h2 className="panel-title">数据来源</h2>
-                          <SourceList sources={freshFlow.sources} />
-                        </>
-                      ),
-                      conversation: (
-                        <OpenWorkerFile
-                          value={flow.history_only ? "history-only" : openFile}
-                        >
-                          <Conversation
-                            key={id}
-                            id={id}
-                            root={detail}
-                            refresh={
-                              flow.history_only
-                                ? null
-                                : { toolbar: refresh, inputs: acceptedInputs }
-                            }
-                            lastRefresh={lastActivityRefresh}
-                          />
-                        </OpenWorkerFile>
-                      ),
-                      jobs: (
-                        <>
-                          <InferenceNotices key={`${id}:${refresh}`} id={id} />
-                          <h2 className="panel-title">任务执行</h2>
-                          <div className="timeline">
-                            <WindowList
-                              count={jobs.length}
-                              label="执行记录"
-                              itemKey={(i) => jobs[i].id}
-                            >
-                              {(i) => (
-                                <article
-                                  className="timeline-item"
-                                  data-state={jobs[i].state}
-                                >
-                                  <div className="job-top">
-                                    <strong>
-                                      {jobs[i].kind === "inference"
-                                        ? `推理 · 派发次数 ${jobs[i].attempt}`
-                                        : `${jobs[i].kind} #${jobs[i].attempt}`}
-                                    </strong>
-                                    <span className="badge">
-                                      {jobs[i].state}
-                                    </span>
-                                  </div>
-                                  <time dateTime={jobs[i].created_at}>
-                                    创建于{" "}
-                                    {new Date(
-                                      jobs[i].created_at,
-                                    ).toLocaleString()}
-                                  </time>
-                                  <p>
-                                    {jobs[i].worker_id ?? "无 Worker"}
-                                    {jobs[i].error_code
-                                      ? ` · ${jobs[i].error_code}`
-                                      : ""}
-                                  </p>
-                                  {(jobs[i].kind === "initial" ||
-                                    jobs[i].kind === "revision") && (
+                                  {flow.lifecycle === "archived" ? (
+                                    <>
+                                      <p id="resume-hint">
+                                        重新开工将在同一 Flow
+                                        开始新的执行，从待处理开始并使用新
+                                        PR，保留历史记录；不会重试已结束的执行。
+                                      </p>
+                                      <AttemptAgentSelect
+                                        value={reopenAgent}
+                                        disabled={pending !== null}
+                                        onChange={(agent) =>
+                                          setReopenChoice({
+                                            attempt: flow.current_attempt_id,
+                                            agent,
+                                          })
+                                        }
+                                      />
+                                      <Button
+                                        className="btn"
+                                        aria-describedby="resume-hint"
+                                        disabled={pending !== null}
+                                        onClick={() => void submit("resume")}
+                                      >
+                                        <RefreshCw />
+                                        {pending === "resume"
+                                          ? "正在重新开工…"
+                                          : "重新开工"}
+                                      </Button>
+                                    </>
+                                  ) : flow.lifecycle === "finalizing" ? (
                                     <p>
-                                      Attempt #{jobs[i].attempt_id} · 编码
-                                      Agent：
-                                      {recordedAgent(jobs[i].coding_agent)}
+                                      正在结束本次执行。停止确认、结果对账及收尾完成后才会归档。
                                     </p>
+                                  ) : (
+                                    <Button
+                                      className="btn"
+                                      disabled={pending !== null}
+                                      onClick={() => void submit("archive")}
+                                    >
+                                      <Archive />
+                                      {pending === "archive"
+                                        ? "正在请求归档…"
+                                        : "归档"}
+                                    </Button>
                                   )}
-                                </article>
+                                </div>
+                                {writeError && <p role="alert">{writeError}</p>}
+                                {writeNotice && (
+                                  <p role="status">{writeNotice}</p>
+                                )}
+                              </section>
+                            )}
+                            {freshFlow.task_content && (
+                              <section
+                                className="task-content"
+                                aria-label="原始任务内容"
+                              >
+                                <h2 className="panel-title">原始任务内容</h2>
+                                <OpenWorkerFile
+                                  value={
+                                    flow.history_only ? "history-only" : null
+                                  }
+                                >
+                                  <ActivityMarkdown
+                                    text={freshFlow.task_content}
+                                    url={null}
+                                  />
+                                </OpenWorkerFile>
+                              </section>
+                            )}
+                            <h2 className="panel-title">任务信息</h2>
+                            <dl className="task-facts">
+                              <dt>生命周期 / 阶段</dt>
+                              <dd>
+                                {flow.lifecycle} /{" "}
+                                {phases.find(([p]) => p === flow.phase)?.[1]}
+                              </dd>
+                              <dt>开工时间</dt>
+                              <dd>
+                                {new Date(
+                                  flow.attempt_started_at,
+                                ).toLocaleString()}
+                              </dd>
+                              {flow.history_only && (
+                                <>
+                                  <dt>本轮编码 Agent</dt>
+                                  <dd>
+                                    {recordedAgent(
+                                      freshFlow.current_attempt_coding_agent,
+                                    )}
+                                  </dd>
+                                </>
                               )}
-                            </WindowList>
-                          </div>
-                          {jobError && (
-                            <button className="btn" onClick={() => moreJobs()}>
-                              <RefreshCw aria-hidden="true" />
-                              <span>读取失败：{jobError}（重试）</span>
-                            </button>
-                          )}
-                          {jobMore && (
-                            <button
-                              className="btn"
-                              aria-label="读取更多执行记录"
-                              title="读取更多执行记录"
-                              onClick={() => moreJobs()}
-                            >
-                              <ArrowDown aria-hidden="true" />
-                            </button>
-                          )}
-                        </>
-                      ),
-                    } satisfies Record<typeof baseTab, ReactNode>
-                  )[baseTab]}
-              </section>
-            </TabsContent>
-          </div>
+                              {flow.archive_reason && (
+                                <>
+                                  <dt>
+                                    {flow.lifecycle === "archived"
+                                      ? "归档结果"
+                                      : "结束目标"}
+                                  </dt>
+                                  <dd>
+                                    {archiveReasonLabels[flow.archive_reason]}
+                                  </dd>
+                                </>
+                              )}
+                              {flow.archive_summary && (
+                                <>
+                                  <dt>本次执行结论</dt>
+                                  <dd className="round-summary">
+                                    {flow.archive_summary}
+                                  </dd>
+                                </>
+                              )}
+                              <dt>Worker</dt>
+                              <dd>
+                                {flow.worker_id ?? "尚未绑定"}
+                                {flow.worker_historical ? "（历史归属）" : ""}
+                              </dd>
+                              <dt>分支</dt>
+                              <dd>{flow.branch ?? "尚未创建"}</dd>
+                              <dt>修订轮数</dt>
+                              <dd>{flow.revision_cycles}</dd>
+                              <dt>创建</dt>
+                              <dd>
+                                {new Date(flow.created_at).toLocaleString()}
+                              </dd>
+                              <dt>更新</dt>
+                              <dd>
+                                {new Date(flow.updated_at).toLocaleString()}
+                              </dd>
+                              {flow.archived_at && (
+                                <>
+                                  <dt>归档时间</dt>
+                                  <dd>
+                                    {new Date(
+                                      flow.archived_at,
+                                    ).toLocaleString()}
+                                  </dd>
+                                </>
+                              )}
+                              <dt>当前状态版本</dt>
+                              <dd>{flow.state_version}（与阅读快照独立）</dd>
+                            </dl>
+                            <h2 className="panel-title">数据来源</h2>
+                            <SourceList sources={freshFlow.sources} />
+                          </>
+                        ),
+                        conversation: (
+                          <OpenWorkerFile
+                            value={
+                              flow.history_only ? "history-only" : openFile
+                            }
+                          >
+                            <Conversation
+                              key={id}
+                              id={id}
+                              root={detail}
+                              refresh={
+                                flow.history_only
+                                  ? null
+                                  : { toolbar: refresh, inputs: acceptedInputs }
+                              }
+                              lastRefresh={lastActivityRefresh}
+                            />
+                          </OpenWorkerFile>
+                        ),
+                        jobs: (
+                          <>
+                            <InferenceNotices
+                              key={`${id}:${refresh}`}
+                              id={id}
+                            />
+                            <h2 className="panel-title">任务执行</h2>
+                            <div className="timeline">
+                              <WindowList
+                                count={jobs.length}
+                                label="执行记录"
+                                itemKey={(i) => jobs[i].id}
+                              >
+                                {(i) => (
+                                  <article
+                                    className="timeline-item"
+                                    data-state={jobs[i].state}
+                                  >
+                                    <div className="job-top">
+                                      <strong>
+                                        {jobs[i].kind === "inference"
+                                          ? `推理 · 派发次数 ${jobs[i].attempt}`
+                                          : `${jobs[i].kind} #${jobs[i].attempt}`}
+                                      </strong>
+                                      <span className="badge">
+                                        {jobs[i].state}
+                                      </span>
+                                    </div>
+                                    <time dateTime={jobs[i].created_at}>
+                                      创建于{" "}
+                                      {new Date(
+                                        jobs[i].created_at,
+                                      ).toLocaleString()}
+                                    </time>
+                                    <p>
+                                      {jobs[i].worker_id ?? "无 Worker"}
+                                      {jobs[i].error_code
+                                        ? ` · ${jobs[i].error_code}`
+                                        : ""}
+                                    </p>
+                                    {(jobs[i].kind === "initial" ||
+                                      jobs[i].kind === "revision") && (
+                                      <p>
+                                        Attempt #{jobs[i].attempt_id} · 编码
+                                        Agent：
+                                        {recordedAgent(jobs[i].coding_agent)}
+                                      </p>
+                                    )}
+                                  </article>
+                                )}
+                              </WindowList>
+                            </div>
+                            {jobError && (
+                              <button
+                                className="btn"
+                                onClick={() => moreJobs()}
+                              >
+                                <RefreshCw aria-hidden="true" />
+                                <span>读取失败：{jobError}（重试）</span>
+                              </button>
+                            )}
+                            {jobMore && (
+                              <button
+                                className="btn"
+                                aria-label="读取更多执行记录"
+                                title="读取更多执行记录"
+                                onClick={() => moreJobs()}
+                              >
+                                <ArrowDown aria-hidden="true" />
+                              </button>
+                            )}
+                          </>
+                        ),
+                      } satisfies Record<typeof baseTab, ReactNode>
+                    )[baseTab]}
+                </section>
+              </div>
+            </div>
+            {freshFlow && !flow.history_only && (
+              <AgentTaskInput
+                hidden={selectedTab !== "conversation"}
+                busy={pending !== null}
+                mode={
+                  flow.lifecycle === "archived"
+                    ? "archived"
+                    : flow.lifecycle === "finalizing" ||
+                        flow.archive_reason !== null
+                      ? "note"
+                      : "active"
+                }
+                onSubmit={async (instruction, requestId, files) => {
+                  if (writing.current)
+                    throw new Error("正在提交其他操作，请稍候。");
+                  writing.current = true;
+                  setPending("agent-task");
+                  try {
+                    const value = await appendAgentTask(
+                      id,
+                      instruction,
+                      requestId,
+                      files,
+                    );
+                    acceptDetail(value);
+                    if (mounted.current)
+                      setAcceptedInputs((count) => count + 1);
+                  } finally {
+                    writing.current = false;
+                    if (mounted.current) setPending(null);
+                  }
+                }}
+              >
+                <span className="composer-agent" title="本轮编码后端（只读）">
+                  {freshFlow.current_attempt_coding_agent
+                    ? agentLabels[freshFlow.current_attempt_coding_agent]
+                    : flow.lifecycle === "queued"
+                      ? "待分配"
+                      : "未记录"}
+                </span>
+              </AgentTaskInput>
+            )}
+          </TabsContent>
           {files.map((file) => {
             const index = visiblePanes.findIndex(
               (pane) => pane.active === file.id,
@@ -1317,56 +1376,6 @@ function DetailPanel({
             );
           })}
         </div>
-        {freshFlow && !flow.history_only && (
-          <AgentTaskInput
-            busy={pending !== null}
-            mode={
-              flow.lifecycle === "archived"
-                ? "archived"
-                : flow.lifecycle === "finalizing" ||
-                    flow.archive_reason !== null
-                  ? "note"
-                  : "active"
-            }
-            onSubmit={async (instruction, requestId, files) => {
-              if (writing.current)
-                throw new Error("正在提交其他操作，请稍候。");
-              writing.current = true;
-              setPending("agent-task");
-              try {
-                const value = await appendAgentTask(
-                  id,
-                  instruction,
-                  requestId,
-                  files,
-                );
-                acceptDetail(value);
-                if (mounted.current) setAcceptedInputs((count) => count + 1);
-              } finally {
-                writing.current = false;
-                if (mounted.current) setPending(null);
-              }
-            }}
-          >
-            {tab === "overview" && flow.lifecycle === "archived" ? (
-              <AttemptAgentSelect
-                value={reopenAgent}
-                disabled={pending !== null}
-                onChange={(agent) =>
-                  setReopenChoice({ attempt: flow.current_attempt_id, agent })
-                }
-              />
-            ) : (
-              <span className="composer-agent" title="本轮编码后端（只读）">
-                {freshFlow.current_attempt_coding_agent
-                  ? agentLabels[freshFlow.current_attempt_coding_agent]
-                  : flow.lifecycle === "queued"
-                    ? "待分配"
-                    : "未记录"}
-              </span>
-            )}
-          </AgentTaskInput>
-        )}
       </main>
     </Tabs>
   );
