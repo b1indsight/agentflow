@@ -1315,7 +1315,7 @@ function DetailPanel({
                                       : ""}
                                   </p>
                                   {((jobs[i].kind === "initial" &&
-                                    jobs[i].coding_agent) ||
+                                    !jobs[i].workspace_only) ||
                                     jobs[i].kind === "coding" ||
                                     jobs[i].kind === "revision") && (
                                     <p>

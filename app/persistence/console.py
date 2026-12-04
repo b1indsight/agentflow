@@ -360,6 +360,7 @@ class ConsoleStore(Repository):
             )
             rows = connection.execute(
                 "SELECT id,flow_id,attempt_id,attempt,kind,state,assigned_worker_id AS worker_id,"
+                " (kind='initial' AND payload->>'workspace_only' IS NOT DISTINCT FROM 'true') AS workspace_only,"
                 " (SELECT coding_agent FROM attempts a WHERE a.id=jobs.attempt_id"
                 " AND jobs.kind IN ('initial','coding','revision') AND (jobs.payload->>'workspace_only') IS DISTINCT FROM 'true') AS coding_agent,"
                 "started_at,updated_at,created_at,CASE WHEN state IN ('succeeded','failed')"
