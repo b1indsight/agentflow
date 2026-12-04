@@ -37,7 +37,8 @@ from app.domain.inference_models import (
     InferenceTask,
 )
 from app.domain.models import CodingExecutionResult, JobKind, JobState, utcnow
-from app.github import Batch
+from app.github import Batch, GitHubError, GitHubErrorKind
+from app.github import repositories as repo_api
 from app.persistence.records import required
 from app.worker.bub import BubCodingAgent
 from app.worker.codex import CodexAgent
@@ -79,6 +80,24 @@ async def connected(server, worker):
         serving.cancel()
         await asyncio.gather(working, serving, return_exceptions=True)
         await asyncio.gather(*(execution.shutdown() for execution in worker.executions.values()))
+
+
+async def test_pending_naming_result_keeps_worker_connected(store, remote_flow, monkeypatch):
+    flow, server, _github, worker, _agent = remote_flow
+    fetch_ref = repo_api.fetch_ref
+    monkeypatch.setattr(repo_api, "fetch_ref", AsyncMock(
+        side_effect=GitHubError(GitHubErrorKind.TRANSIENT, "get_ref", status_code=503),
+    ))
+    async with connected(server, worker) as (working, serving):
+        await wait_until(lambda: any(job.kind is JobKind.INFERENCE and job.result_payload is not None
+                                     for job in store.jobs.list_jobs(flow.id)))
+        naming = required(store.jobs.get_job(store.flows.get_flow(flow.id).title_job_id))
+        assert naming.result_applied_at is None
+        monkeypatch.setattr(repo_api, "fetch_ref", fetch_ref)
+        await server.results.recover_pending_results()
+        await wait_until(lambda: any(job.kind is JobKind.CODING and job.started_at is not None
+                                     for job in store.jobs.list_jobs(flow.id)))
+        assert not working.done() and not serving.done()
 
 
 async def test_inference_cleanup_keeps_its_slot_without_blocking_coding(store, remote_flow, monkeypatch):

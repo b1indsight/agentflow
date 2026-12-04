@@ -643,7 +643,11 @@ class ServerCallbacks:
         )
         if receipt in {"conflict", "rejected"}:
             return
-        await self.results.apply(item.job_id)
+        try:
+            await self.results.apply(item.job_id)
+        except ResultPending:
+            # The recovery sweep will retry this persisted inference result.
+            pass
         self.routes.forget_reply(item.reply_to)
         self.inference_current, self.inference_cancelling = None, False
         self.notify_jobs()
