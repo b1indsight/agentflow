@@ -61,8 +61,15 @@ export default function DiffWindow({
       return [];
     }
   }, [text, path]);
-  if (cards && files.length)
-    return <WorkspaceDiffCards files={files} text={text} />;
+  const patches = useMemo(
+    () => (cards ? text.split(/^(?=diff --git )/m) : []),
+    [cards, text],
+  );
+  if (cards && files.length) {
+    return files.map((file, index) => (
+      <ViewportFileCard key={index} file={file} patch={patches[index]} />
+    ));
+  }
   if (
     !files.length ||
     files.some((file) => !file.hunks.some((hunk) => hunk.changes.length))
@@ -78,40 +85,20 @@ export default function DiffWindow({
   ));
 }
 
-function WorkspaceDiffCards({
-  files,
-  text,
-}: {
-  files: FileData[];
-  text: string;
-}) {
-  const patches = useMemo(() => text.split(/^(?=diff --git )/m), [text]);
-  return files.map((file, index) => {
-    const patch = patches[index];
-    const rename = /^rename from (.+)\nrename to (.+)$/m.exec(patch);
-    // Metadata-only patches lack ---/+++ headers. Match both copies of the
-    // path because Git leaves ordinary spaces unquoted in its diff header.
-    const samePath = /^diff --git a\/(.+) b\/\1\n/.exec(patch);
-    const title = rename
-      ? `${rename[1]} → ${rename[2]}`
-      : (samePath?.[1] ??
-        (file.newPath === "/dev/null" ? file.oldPath : file.newPath));
-    return (
-      <ViewportFileCard key={index} file={file} patch={patch} title={title} />
-    );
-  });
+function fileTitle(file: FileData, patch: string) {
+  const rename = /^rename from (.+)\nrename to (.+)$/m.exec(patch);
+  if (rename) return `${rename[1]} → ${rename[2]}`;
+  // Metadata-only patches lack ---/+++ headers. Match both copies of the
+  // path because Git leaves ordinary spaces unquoted in its diff header.
+  const samePath = /^diff --git a\/(.+) b\/\1\n/.exec(patch);
+  return (
+    samePath?.[1] ??
+    (file.newPath === "/dev/null" ? file.oldPath : file.newPath)
+  );
 }
 
 /** Keep each file's place in the pane while its diff and syntax tokens are unmounted. */
-function ViewportFileCard({
-  file,
-  patch,
-  title,
-}: {
-  file: FileData;
-  patch: string;
-  title: string;
-}) {
+function ViewportFileCard({ file, patch }: { file: FileData; patch: string }) {
   const card = useRef<HTMLElement>(null);
   const measuredHeight = useRef<number>(undefined);
   const [visible, setVisible] = useState(false);
@@ -150,7 +137,7 @@ function ViewportFileCard({
     >
       {visible && (
         <>
-          <h3 className="diff-file-path">{title}</h3>
+          <h3 className="diff-file-path">{fileTitle(file, patch)}</h3>
           {file.hunks.length ? (
             <ContinuousFileDiff file={file} />
           ) : (
@@ -224,13 +211,7 @@ function ContinuousFileDiff({ file }: { file: FileData }) {
     const groups = [];
     for (const hunk of file.hunks) {
       for (let start = 0; start < hunk.changes.length; start += linesPerGroup) {
-        groups.push({
-          header: start === 0,
-          hunk: {
-            ...hunk,
-            changes: hunk.changes.slice(start, start + linesPerGroup),
-          },
-        });
+        groups.push({ hunk, start });
       }
     }
     return groups;
@@ -245,18 +226,22 @@ function ContinuousFileDiff({ file }: { file: FileData }) {
         estimate={linesPerGroup * 20}
       >
         {(i) => {
-          const { header, hunk } = groups[i];
+          const { hunk, start } = groups[i];
+          const group = {
+            ...hunk,
+            changes: hunk.changes.slice(start, start + linesPerGroup),
+          };
           return (
             <Diff
               viewType="unified"
               diffType={file.type}
-              hunks={[hunk]}
+              hunks={[group]}
               tokens={tokens}
             >
               {() => (
                 <>
-                  {header && <Decoration>{hunk.content}</Decoration>}
-                  <Hunk hunk={hunk} />
+                  {start === 0 && <Decoration>{hunk.content}</Decoration>}
+                  <Hunk hunk={group} />
                 </>
               )}
             </Diff>

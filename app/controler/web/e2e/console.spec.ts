@@ -283,27 +283,28 @@ test("workspace diff shares the PR row and links the repository", async ({
   await mockFlows(page, () => [
     { ...blockedFlow, ...flow, workspace_diff: snapshot },
   ]);
-  let changedLine = "new";
+  const firstHeader =
+    "diff --git a/first.ts b/first.ts\n--- a/first.ts\n+++ b/first.ts\n";
+  const secondHeader =
+    "diff --git a/second.py b/second.py\n--- a/second.py\n+++ b/second.py\n";
+  const modeChange =
+    "diff --git a/file with spaces b/file with spaces\nold mode 100644\nnew mode 100755\n";
+  const replacement = "@@ -1 +1 @@\n-old\n+new\n";
+  const initialPatch =
+    firstHeader + replacement + secondHeader + replacement + modeChange;
+  const longHunk =
+    "@@ -0,0 +1,2100 @@\n" +
+    Array.from({ length: 2100 }, (_, i) => `+line ${i + 1}\n`).join("");
+  const refreshedPatch =
+    firstHeader +
+    longHunk +
+    secondHeader +
+    "@@ -1 +1 @@\n-old\n+edited again\n" +
+    modeChange;
+  let patch = initialPatch;
   await page.route("**/api/flows/42/workspace-diff", (route) =>
     route.fulfill({
-      json: {
-        counts: { added: 0, deleted: 0, modified: 2 },
-        patch:
-          ["first.ts", "second.py"]
-            .map((path) => {
-              const header = `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n`;
-              if (path === "first.ts" && changedLine === "edited again") {
-                const additions = Array.from(
-                  { length: 2100 },
-                  (_, i) => `+line ${i + 1}\n`,
-                ).join("");
-                return header + "@@ -0,0 +1,2100 @@\n" + additions;
-              }
-              return header + `@@ -1 +1 @@\n-old\n+${changedLine}\n`;
-            })
-            .join("") +
-          "diff --git a/file with spaces b/file with spaces\nold mode 100644\nnew mode 100755\n",
-      },
+      json: { counts: { added: 0, deleted: 0, modified: 2 }, patch },
     }),
   );
   await page.goto("/#flow/42/conversation");
@@ -326,7 +327,7 @@ test("workspace diff shares the PR row and links the repository", async ({
     await header.screenshot({
       path: `../../../.amp/in/artifacts/workspace-diff-${width}.png`,
     });
-    changedLine = "new";
+    patch = initialPatch;
     await badge.click();
     const cards = page.locator(".workspace-diff-card");
     await expect(cards.getByRole("heading")).toHaveText([
@@ -338,7 +339,7 @@ test("workspace diff shares the PR row and links the repository", async ({
     await expect(cards.locator(".diff-window")).toHaveCount(2);
     await expect(cards.nth(2)).toContainText("new mode 100755");
     await expect(cards.nth(1).locator(".diff-code-insert")).toHaveText("new");
-    changedLine = "edited again";
+    patch = refreshedPatch;
     await badge.click();
     await expect(cards.nth(1).locator(".diff-code-insert")).toHaveCount(0);
     await expect(page.getByRole("tab", { name: "分支差异" })).toHaveCount(1);
@@ -360,7 +361,7 @@ test("workspace diff shares the PR row and links the repository", async ({
       longDiff.getByText("line 2100", { exact: true }),
     ).toBeInViewport();
     await expect(cards.nth(1).locator(".diff-code-insert")).toHaveText(
-      changedLine,
+      "edited again",
     );
     await expect(cards.nth(2).getByRole("heading")).toBeInViewport();
     await pane.evaluate((node) => {
