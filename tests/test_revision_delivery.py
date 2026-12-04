@@ -101,7 +101,7 @@ async def revision_workspace(tmp_path):
         subprocess.check_output, ["git", "rev-parse", "HEAD"], cwd=target, text=True,
     )).strip()
     task = RevisionTask(
-        flow_id=1, attempt_id=1, batch_id=1, repo="owner/repo", repo_identity="w:owner/repo",
+        flow_id=1, attempt_id=1, batch_id=1, repo="owner/repo",
         branch="flow/1", base_branch="main", pr_number=17, expected_head_sha=sha, previous_head_sha=sha,
         session_id="session-1", session_generation=0, instruction="Fix the feedback", feedback=[],
         task_content="Original task\n\nOriginal requirements",

@@ -170,7 +170,7 @@ class AssignmentStore(Repository):
         """Claim the oldest eligible job for a workspace this worker holds or may bind."""
         with self._db.connection() as connection:
             selection = (
-                "SELECT j.id,j.flow_id,f.repo,slot.workspace,slot.generation,bound.flow_id AS bound_flow"
+                "SELECT j.id,j.flow_id,slot.workspace,slot.generation,bound.flow_id AS bound_flow"
                 f", CASE WHEN j.kind<>'archive' AND a.coding_agent IS NULL THEN {_SELECTED_AGENT} END AS pin_agent"
                 " FROM jobs j JOIN flows f ON f.id=j.flow_id JOIN attempts a ON a.id=j.attempt_id"
                 " JOIN workers owner ON owner.worker_id=%s AND owner.repository IS NULL"
@@ -208,14 +208,13 @@ class AssignmentStore(Repository):
                 self._db.lock_job(row["id"])
                 if row["bound_flow"] is None:
                     bound = connection.execute(
-                        "INSERT INTO flow_executions(flow_id,worker_id,workspace,generation,repo_identity,bound_at)"
-                        " VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT(flow_id) DO UPDATE SET"
+                        "INSERT INTO flow_executions(flow_id,worker_id,workspace,generation,bound_at)"
+                        " VALUES (%s,%s,%s,%s,%s) ON CONFLICT(flow_id) DO UPDATE SET"
                         " worker_id=EXCLUDED.worker_id,workspace=EXCLUDED.workspace,generation=EXCLUDED.generation,"
-                        " repo_identity=EXCLUDED.repo_identity,bound_at=EXCLUDED.bound_at,"
+                        " bound_at=EXCLUDED.bound_at,"
                         " recovery_deadline=NULL,released_at=NULL WHERE flow_executions.released_at IS NOT NULL"
                         " RETURNING flow_id",
-                        (row["flow_id"], worker_id, row["workspace"], row["generation"],
-                         f"{worker_id}:{row['repo']}", now),
+                        (row["flow_id"], worker_id, row["workspace"], row["generation"], now),
                     ).fetchone()
                     if bound is None:
                         continue
@@ -411,7 +410,7 @@ class AssignmentStore(Repository):
                 " AND f.state IN ('finalizing','blocked') AND a.delivery_state='merged' AND e.released_at IS NULL"
                 " AND e.worker_id=jobs.assigned_worker_id AND jobs.payload->'archive'=jsonb_build_object("
                 " 'kind','archive','flow_id',f.id,'attempt_id',f.current_attempt_id,'repo',f.repo,"
-                " 'worker_id',e.worker_id,'repo_identity',e.repo_identity,'delivery_version',a.delivery_version))))"
+                " 'worker_id',e.worker_id,'delivery_version',a.delivery_version))))"
                 " AND assigned_worker_id=%s"
                 " AND assignment_token=%s AND (recovery_deadline IS NULL"
                 " OR recovery_deadline>%s OR EXISTS (SELECT 1 FROM flows f JOIN flow_executions e ON e.flow_id=f.id JOIN attempts a ON a.id=f.current_attempt_id"

@@ -278,7 +278,7 @@ def flow_show(flow_id: int) -> None:
         delivery = store.attempts.get_delivery(f.id)
         if execution is not None:
             typer.echo(
-                f"  execution: worker={execution.worker_id} repo={execution.repo_identity}"
+                f"  execution: worker={execution.worker_id} repo={f.repo}"
                 f" workspace={execution.workspace} generation={execution.generation}"
                 f" active={execution.released_at is None}"
             )

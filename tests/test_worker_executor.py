@@ -119,7 +119,7 @@ async def assigned_workspace(root: Path) -> tuple[ExecutionState, RepositoryWork
     target = (await pool.provision("owner/repo"))[1]
     received = _assignment(workspace=target.workspace, generation=target.generation)
     received.task = received.task.model_copy(update={
-        "repo_identity": "worker-1:owner/repo", "attempt_id": 1,
+        "attempt_id": 1,
     })
     journal = ExecutionState(root, received.flow_id)
     journal.record_received(received)
@@ -156,7 +156,7 @@ async def test_initial_exit_zero_without_a_declared_backend_is_a_failure(
         CodingTask(
             flow_id=3,
             attempt_id=1,
-            repo="owner/repo", repo_identity="worker-1:owner/repo",
+            repo="owner/repo",
             issue_number=8,
             task_content="Issue\n\nBody",
             branch="flow/issue-8",
@@ -390,7 +390,7 @@ async def test_initial_preparation_failure_does_not_start_agent_or_expose_token(
     agent = RecordingAgent()
     journal, pool = await assigned_workspace(tmp_path)
     journal.assignment.task = WorkspaceInitTask(flow_id=journal.flow_id, attempt_id=1, repo="owner/repo",
-                                                repo_identity="worker-1:owner/repo", base_branch="main")
+                                                base_branch="main")
     with pytest.raises(VcsVerificationError) as failure:
         await WorkerExecutor(tmp_path, agent, worker_id="worker-1", state=journal, workspaces=pool).execute(
             journal.assignment.task, secret, tool_caller=RecordingToolCaller(),
@@ -475,7 +475,7 @@ async def test_initial_resumes_unfinished_work_with_new_credentials_after_25_hou
     monkeypatch.setattr(vcs, "_run", offline)
     journal, pool = await assigned_workspace(root)
     init = WorkspaceInitTask(flow_id=journal.flow_id, attempt_id=1, repo="owner/repo",
-                             repo_identity="worker-1:owner/repo", base_branch="main")
+                             base_branch="main")
     coding = journal.assignment.task
     journal.assignment.task = init
     await WorkerExecutor(root, RecordingAgent(), worker_id="worker-1", state=journal, workspaces=pool).execute(

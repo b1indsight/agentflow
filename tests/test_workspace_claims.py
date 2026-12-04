@@ -446,8 +446,8 @@ def test_claim_eligibility_matches_the_domain_dispatch_rules(store: Store) -> No
         with store.connection() as connection:
             # Bind every Flow so that affinity, not the initial-only rule, admits each kind.
             connection.execute(
-                "INSERT INTO flow_executions(flow_id,worker_id,workspace,generation,repo_identity,bound_at)"
-                " VALUES (%s,'a',%s,1,%s,%s)", (flow.id, slot.workspace, f"a:{repo}", store.now()),
+                "INSERT INTO flow_executions(flow_id,worker_id,workspace,generation,bound_at)"
+                " VALUES (%s,'a',%s,1,%s)", (flow.id, slot.workspace, store.now()),
             )
         flow = required(store.flows.get_flow(flow.id))
         if (flow.accepts(kind) and delivery.state is not DeliveryState.CLOSED and not delivery.supersedes(kind)

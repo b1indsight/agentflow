@@ -176,7 +176,6 @@ CREATE TABLE IF NOT EXISTS flow_executions (
   worker_id TEXT NOT NULL,
   workspace TEXT NOT NULL,
   generation BIGINT NOT NULL CHECK (generation>0),
-  repo_identity TEXT NOT NULL,
   bound_at TIMESTAMPTZ NOT NULL,
   recovery_deadline TIMESTAMPTZ,
   released_at TIMESTAMPTZ

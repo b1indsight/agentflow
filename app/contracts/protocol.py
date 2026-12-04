@@ -46,7 +46,7 @@ from app.domain.models import (
 )
 from app.domain.review_models import ReviewFeedback
 
-PROTOCOL_VERSION: Literal[40] = 40
+PROTOCOL_VERSION: Literal[41] = 41
 MAX_PAYLOAD_ITEMS = 32
 MessageId = Annotated[str, Field(strict=True, pattern=r"^[0-9a-f]{32}$")]
 ConnectionEpoch = Annotated[str, Field(strict=True, min_length=1, max_length=64)]
@@ -64,7 +64,6 @@ class WorkspaceInitTask(ProtocolModel):
     flow_id: int = Field(gt=0)
     attempt_id: int
     repo: str
-    repo_identity: str
     base_branch: str
 
 
@@ -84,7 +83,6 @@ class CodingTask(ProtocolModel):
     branch: str
     base_branch: str = "main"
     remote: str = "origin"
-    repo_identity: str = ""
     resume_session_id: str | None = Field(default=None, exclude_if=lambda v: v is None)
     previous_head_sha: str | None = Field(default=None, exclude_if=lambda v: v is None)
 
@@ -117,7 +115,6 @@ class RevisionTask(ProtocolModel):
     flow_id: int = Field(gt=0)
     repo: str
     branch: str
-    repo_identity: str
     pr_number: int = Field(gt=0)
     base_branch: str
     expected_head_sha: str = Field(min_length=1)
@@ -156,7 +153,6 @@ class ArchiveIdentity(ProtocolModel):
     attempt_id: int = Field(gt=0)
     repo: str
     worker_id: str
-    repo_identity: str
     delivery_version: int = Field(ge=0)
 
 
@@ -239,6 +235,12 @@ ExecutionResult = Annotated[
 ]
 
 
+class HistoricalArchiveResult(ArchiveResult):
+    """Preserve the original digest when replaying archive receipts written before v41."""
+
+    repo_identity: str
+
+
 class RecoveryDescriptor(ProtocolModel):
     job_id: int
     assignment_token: str
@@ -264,7 +266,7 @@ class Succeeded(ExecutionIdentity):
     """Durable terminal data; never a standalone wire message."""
 
     type: Literal["succeeded"] = "succeeded"
-    result: ExecutionResult
+    result: ExecutionResult | HistoricalArchiveResult
 
 
 class Failed(ExecutionIdentity):
@@ -629,7 +631,7 @@ class ExecuteResult(ToolResult):
     method: Literal["worker.execute"]
     job_id: int
     assignment_token: str
-    result: ExecutionResult | None = None
+    result: ExecutionResult | HistoricalArchiveResult | None = None
     error: str | None = None
 
     @model_validator(mode="after")
@@ -815,7 +817,7 @@ class Message[Payload: ToolCall | ToolResult](ProtocolModel):
     performs static checks only; receipt ACKs confer no business completion or authority.
     """
 
-    protocol_version: Literal[40]
+    protocol_version: Literal[41]
     message_id: MessageId
     connection_epoch: ConnectionEpoch | None
     ack: StrictBool
@@ -1033,7 +1035,7 @@ def accept_stop_id(receipt_id: MessageId) -> MessageId:
 
 
 class MessageHeader(TypedDict):
-    protocol_version: Literal[40]
+    protocol_version: Literal[41]
     message_id: MessageId
     connection_epoch: str | None
     ack: bool

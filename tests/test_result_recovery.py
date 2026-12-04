@@ -86,7 +86,6 @@ async def test_merged_initial_retry_keeps_execution_facts_without_reopening(
     task = await subject.load_coding_task(job)
     assert isinstance(task, CodingTask) and task.attempt_id == flow.current_attempt_id
     assert task.branch == initial_request.arguments.branch
-    assert task.repo_identity == "worker-b:owner/repo"
     assert store.assignments.start_assignment(
         job.id, task.attempt_id, "worker-b", "retry-token", "epoch-b"
     )

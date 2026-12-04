@@ -89,7 +89,7 @@ async def test_agy_delivers_and_revises_with_real_cli(tmp_path: Path, initial_wo
                               path="counter.py", updated_at=utcnow(),
                               body="Support increment(value, amount=1). Run a check for increment(4, 3) == 7.")
     revision = RevisionTask(flow_id=task.flow_id, attempt_id=task.attempt_id, batch_id=1, repo=task.repo,
-                            branch=task.branch, repo_identity=task.repo_identity, base_branch=task.base_branch,
+                            branch=task.branch, base_branch=task.base_branch,
                             pr_number=1, expected_head_sha=first.commit_sha, previous_head_sha=first.commit_sha,
                             session_id=first.session_id, session_generation=0, task_content=task.task_content,
                             previous_summary=InitialCodingOutput.model_validate_json(first.last_message).summary,

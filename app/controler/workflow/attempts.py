@@ -14,7 +14,6 @@ from app.domain.models import (
     CodingBackend,
     DeliveryState,
     Flow,
-    FlowExecution,
     Job,
     JobKind,
     JobState,
@@ -58,19 +57,18 @@ class AttemptService:
         self._jobs.enqueue_job(flow, JobKind.INITIAL)
         return flow
 
-    def execution_for_worker(self, flow: Flow, worker_id: str | None) -> FlowExecution:
+    def check_execution_binding(self, flow: Flow, worker_id: str | None) -> None:
         execution = self._flows.get_flow_execution(flow.id)
         if execution is None or execution.released_at is not None:
             raise AttemptTaskUnavailable("Flow 缺少 active execution binding。")
         if worker_id and execution.worker_id != worker_id:
             raise AttemptTaskUnavailable("Flow execution binding 与 assignment 不匹配。")
-        return execution
 
     async def build_workspace_task(
         self, job: Job, flow: Flow, *, github: GitHubApp, reads: PreparationReads,
     ) -> WorkspaceInitTask:
         """Resolve only the worker binding and checkout base; task input belongs to coding."""
-        execution = self.execution_for_worker(flow, job.assigned_worker_id)
+        self.check_execution_binding(flow, job.assigned_worker_id)
         repository = reads.repository(flow, github)
         delivery = self._attempts.get_delivery(flow.id)
         base_branch = (job.payload or {}).get("base_branch") or (delivery.base_branch if delivery else None)
@@ -83,17 +81,16 @@ class AttemptService:
         if frozen_base is None:
             raise PreparationStale("workspace assignment changed during preparation")
         return WorkspaceInitTask(flow_id=flow.id, attempt_id=flow.required_attempt_id, repo=flow.repo,
-                                 repo_identity=execution.repo_identity, base_branch=frozen_base)
+                                 base_branch=frozen_base)
 
     def load_coding_task(self, job: Job, flow: Flow) -> CodingTask:
         """Load the queued task and verify its identity against the assigned workspace."""
-        execution = self.execution_for_worker(flow, job.assigned_worker_id)
+        self.check_execution_binding(flow, job.assigned_worker_id)
         frozen = (job.payload or {}).get("coding")
         if frozen is None:
             raise AttemptTaskUnavailable("Coding job has no prepared task")
         task = CodingTask.model_validate(frozen)
-        if (task.flow_id != flow.id or task.attempt_id != job.attempt_id or task.repo != flow.repo
-                or task.repo_identity != execution.repo_identity):
+        if task.flow_id != flow.id or task.attempt_id != job.attempt_id or task.repo != flow.repo:
             raise AttemptTaskUnavailable("Coding task no longer matches its workspace")
         return task
 
@@ -101,7 +98,7 @@ class AttemptService:
         self, flow: Flow, *, branch: str, initial: Job | None = None, payload: dict | None = None,
     ) -> Job:
         """Build a complete coding assignment and consume its inputs under the caller's Flow lock."""
-        execution = self.execution_for_worker(flow, None)
+        self.check_execution_binding(flow, None)
         attempt = self._attempts.get_current_attempt(flow)
         workspace_job = initial or self._jobs.latest_initial(attempt.id)
         setup = (workspace_job.payload or {}) if workspace_job else {}
@@ -127,7 +124,7 @@ class AttemptService:
                 raise AttemptTaskUnavailable("Coding requires the saved Issue content")
             text = "\n\n".join([content, *notes, *pending])
         task = self.prepare_coding(
-            flow, attempt, task_content=text, images=inputs.images_for(flow.id, text), repo_identity=execution.repo_identity,
+            flow, attempt, task_content=text, images=inputs.images_for(flow.id, text),
         )
         details.update(coding=task.model_dump(mode="json"), owner_messages=[*notes, *pending])
         return self._jobs.enqueue_job(flow, JobKind.CODING, details, source_job_id=initial.id if initial else None,
@@ -135,7 +132,7 @@ class AttemptService:
 
     @staticmethod
     def prepare_coding(
-        flow: Flow, attempt: Attempt, *, task_content: str, images: list[str], repo_identity: str,
+        flow: Flow, attempt: Attempt, *, task_content: str, images: list[str],
     ) -> CodingTask:
         """Build the worker input from the prepared Attempt and this dispatch's user content."""
         delivery = attempt.delivery
@@ -152,7 +149,6 @@ class AttemptService:
             branch=delivery.branch,
             base_branch=delivery.base_branch,
             remote="origin",
-            repo_identity=repo_identity,
         )
 
     def retry_failed_naming(self, flow: Flow) -> bool:

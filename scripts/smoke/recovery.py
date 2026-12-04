@@ -179,7 +179,7 @@ def drill(work: Path, postgres_bin: Path, revision: str) -> dict:
                 token=SecretStr('fixture-not-a-credential'), repository=flow.repo,
                 expires_at=datetime.now(UTC), bot_login='fixture[bot]', bot_user_id=1)),
             task=WorkspaceInitTask(flow_id=flow.id, attempt_id=attempt_id, repo=flow.repo,
-                             repo_identity=expected_binding.repo_identity, base_branch='main'),
+                             base_branch='main'),
         ))
         original = journal.record_started()
     finally:

@@ -45,7 +45,7 @@ def assignment(flow: int, workspace: str, generation: int = 1) -> AssignmentArgu
         job_id=flow, flow_id=flow, assignment_token=f"token-{flow}",
         workspace=workspace, generation=generation,
         task=CodingTask(flow_id=flow, attempt_id=flow, repo="owner/repo",
-                         repo_identity="worker-a:owner/repo", issue_number=flow,
+                         issue_number=flow,
                          task_content="Issue\n\nBody", branch=f"flow/{flow}"),
     )
 
@@ -54,7 +54,7 @@ def init_assignment(flow: int, workspace: str, generation: int = 1) -> Assignmen
     return AssignmentArguments(
         job_id=flow, flow_id=flow, assignment_token=f"token-{flow}", workspace=workspace, generation=generation,
         task=WorkspaceInitTask(flow_id=flow, attempt_id=flow, repo="owner/repo",
-                               repo_identity="worker-a:owner/repo", base_branch="main"),
+                               base_branch="main"),
     )
 
 
@@ -254,7 +254,7 @@ async def test_flow_journals_isolate_unacknowledged_received_and_archive_resume(
     archive = received.model_copy(update={
         "job_id": 3, "assignment_token": "archive",
         "task": ArchiveTask(flow_id=1, attempt_id=1, repo="owner/repo", worker_id="worker-a",
-                            repo_identity="worker-a:owner/repo", delivery_version=1),
+                            delivery_version=1),
     })
     first.record_received(archive)
     first.record_started()

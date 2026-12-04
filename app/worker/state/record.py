@@ -162,6 +162,9 @@ class _LegacyRecord(_RecordFields):
 def decode_journal(raw: str, *, root_identity: tuple[str, int, int]) -> ExecutionRecord:
     """Validate an existing v4/v5 record without changing its bytes or retirement state."""
     data = _JSON.validate_json(raw)
+    archive = data.get("archive_task")
+    if isinstance(archive, dict):
+        archive.pop("repo_identity", None)
     version = data.get("version")
     if type(version) is not int:
         raise ValueError("journal version must be an explicit integer")

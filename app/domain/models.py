@@ -182,7 +182,6 @@ class FlowExecution(BaseModel):
     worker_id: str
     workspace: str
     generation: int = Field(gt=0)
-    repo_identity: str
     bound_at: datetime = Field(default_factory=utcnow)
     recovery_deadline: datetime | None = None
     released_at: datetime | None = None

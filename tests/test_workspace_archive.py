@@ -41,7 +41,6 @@ def archive_assignment(
             attempt_id=7,
             repo="owner/repo",
             worker_id="worker-a",
-            repo_identity="worker-a:owner/repo",
             delivery_version=2,
         ),
     )
@@ -84,8 +83,8 @@ async def test_archive_releases_copy_retains_directory_and_replays_same_fence(tm
     binding = journal.load().workspace
     result = await executor.execute(assignment.task, tool_caller=RecordingToolCaller())
     assert isinstance(result, ArchiveResult) and result.cleanup == "released"
-    assert (result.flow_id, result.attempt_id, result.repo_identity, result.delivery_version) == (
-        3, 7, "worker-a:owner/repo", 2,
+    assert (result.flow_id, result.attempt_id, result.delivery_version) == (
+        3, 7, 2,
     )
     assert repo.is_dir() and seed.is_dir() and executor.workspaces.path(other).is_dir()
     assert journal.path.exists()

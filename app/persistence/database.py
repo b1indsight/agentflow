@@ -94,6 +94,12 @@ def _pending_schema_updates(connection: Connection[Row], relations: dict[str, st
         ).fetchall() == [{"version": 3}]:
             require_worker_key(connection)
             updates = [ddl for column, ddl in COLUMN_ADDITIONS.items() if column not in columns]
+            if ("flow_executions", "repo_identity") in columns:
+                updates.extend((
+                    ("UPDATE jobs SET payload = payload #- ARRAY[kind, 'repo_identity']"
+                    " WHERE kind IN ('coding','revision','archive') AND (payload->kind) ? 'repo_identity'"),
+                    "ALTER TABLE flow_executions DROP COLUMN repo_identity",
+                ))
             if connection.execute(
                 "SELECT 1 FROM pg_constraint WHERE conrelid='workers'::regclass"
                 " AND conname='workers_coding_agent_check' AND strpos(pg_get_constraintdef(oid), quote_literal('agy'))=0"

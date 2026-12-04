@@ -217,7 +217,8 @@ def test_preflight_rechecks_unsafe_work_under_lock(legacy):
             UPDATE jobs SET state='queued' WHERE id=11;
             ALTER TABLE jobs ENABLE TRIGGER console_fact_changed;
             ALTER TABLE flow_executions DISABLE TRIGGER console_fact_changed;
-            INSERT INTO flow_executions VALUES(7,'w',repeat('a',32),1,'o/r',now(),NULL,NULL);
+            INSERT INTO flow_executions(flow_id,worker_id,workspace,generation,bound_at)
+              VALUES(7,'w',repeat('a',32),1,now());
             ALTER TABLE flow_executions ENABLE TRIGGER console_fact_changed;
             INSERT INTO execution_stops(request_id,flow_id,job_id,worker_id,workspace,generation,
                 assignment_token,binding_at,requested_at) VALUES('stop',7,11,'w',repeat('a',32),1,'t',now(),now());

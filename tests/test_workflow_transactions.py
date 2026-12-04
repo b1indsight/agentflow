@@ -338,7 +338,7 @@ def accepted_coding(store: Store, *, receive: bool = True, started: bool = True)
     assert flow.current_attempt_id is not None and binding is not None
     task = RevisionTask(
         batch_id=batch.id, attempt_id=flow.current_attempt_id, feedback=batch.feedback,
-        flow_id=flow.id, repo=flow.repo, branch=f"flow/{flow.id}", repo_identity=binding.repo_identity,
+        flow_id=flow.id, repo=flow.repo, branch=f"flow/{flow.id}",
         pr_number=17, base_branch="trunk", expected_head_sha="abc123", session_id="session",
         session_generation=0, instruction=job.payload["instruction"], task_content="Issue",
         previous_summary="",

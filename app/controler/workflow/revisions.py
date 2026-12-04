@@ -117,7 +117,6 @@ async def prepare_revision(
         attempt_id=attempt.id,
         repo=flow.repo,
         branch=delivery.branch,
-        repo_identity=execution.repo_identity,
         pr_number=number,
         base_branch=remote.base_branch,
         expected_head_sha=remote.head_sha,
@@ -291,7 +290,7 @@ def revision_plan(
             or attempt.codex_session_id != task.session_id
             or attempt.session_generation != task.session_generation
             or execution is None or execution.released_at is not None
-            or execution.repo_identity != task.repo_identity):
+            or execution.worker_id != job.assigned_worker_id):
         return failed_plan(base, "revision assignment is no longer current")
     assert result.output is not None
     number = task.pr_number

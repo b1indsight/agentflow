@@ -50,6 +50,25 @@ def test_startup_does_not_repair_an_incomplete_current_schema(store):
         assert connection.execute("SELECT to_regclass('reconcile_checks') AS name").fetchone() == {"name": None}
 
 
+def test_startup_removes_derived_repo_identity_from_bindings_and_frozen_tasks(store):
+    flow = store.flows.create_flow("owner/repo", 18, installation_id=42)
+    task = {"flow_id": flow.id, "repo": flow.repo}
+    job = enqueue_job(store, flow.id, JobKind.CODING, {"coding": {**task, "repo_identity": "w:owner/repo"}})
+    with store.connection() as connection:
+        connection.execute("ALTER TABLE flow_executions ADD COLUMN repo_identity TEXT NOT NULL")
+
+    store.init_db()
+    store.init_db()
+
+    assert store.jobs.get_job(job.id).payload == {"coding": task}
+    with store.connection() as connection:
+        columns = connection.execute(
+            "SELECT column_name FROM information_schema.columns WHERE table_schema=current_schema()"
+            " AND table_name='flow_executions' AND column_name='repo_identity'"
+        ).fetchall()
+        assert not columns
+
+
 def test_startup_adds_missing_columns_to_existing_v3_settings(store):
     from app.domain.models import AgentModelSettings
     from app.persistence.settings import SettingsStore
@@ -380,7 +399,6 @@ def test_flow_binding_delivery_and_tool_ledger_round_trip(store: Store) -> None:
     execution = store.flows.get_flow_execution(flow.id)
     assert execution is not None
     assert execution.worker_id == "worker-a"
-    assert execution.repo_identity == "worker-a:owner/repo"
 
     delivery = store.attempts.bind_delivery(flow.required_attempt_id, "flow/1")
     delivery.base_branch = "trunk"

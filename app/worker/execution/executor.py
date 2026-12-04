@@ -111,9 +111,8 @@ class WorkerExecutor:
     ) -> ExecutionResult:
         """Use the execution owner's tool caller, independent of the current connection."""
         if isinstance(task, ArchiveTask):
-            if (self.worker_id != task.worker_id
-                    or task.repo_identity != f"{self.worker_id}:{task.repo}"):
-                raise ValueError("archive repository identity does not match worker")
+            if self.worker_id != task.worker_id:
+                raise ValueError("archive task belongs to another worker")
             binding = self.state.verify_cleanup(task)
             record = self.state.load()
             assert record is not None
@@ -150,8 +149,7 @@ class WorkerExecutor:
 
     async def _initialize_workspace(self, task: WorkspaceInitTask, secret: AssignmentSecret | None) -> WorkspaceInitResult:
         assignment = self.state.assignment
-        if (assignment is None or assignment.task != task
-                or task.repo_identity != f"{self.worker_id}:{task.repo}"):
+        if assignment is None or assignment.task != task:
             raise VcsVerificationError("binding", "workspace initialization target changed")
         capability = await self._credentials(secret, task.repo, assignment)
         binding = await self.workspaces.claim(
@@ -189,8 +187,6 @@ class WorkerExecutor:
     async def _code(
         self, task: CodingTask, secret: AssignmentSecret | None, tool_caller: FlowToolCaller, agent: CodingAgent,
     ) -> CodingResult:
-        if task.repo_identity != f"{self.worker_id}:{task.repo}":
-            return _vcs_failure(None, "", "binding", "repo identity does not match worker")
         try:
             assignment = self.state.assignment
             if assignment is None or assignment.task != task:
@@ -373,8 +369,6 @@ class WorkerExecutor:
         model = assignment.model if assignment is not None else None
         effort = assignment.effort if assignment is not None else None
         try:
-            if task.repo_identity != f"{self.worker_id}:{task.repo}":
-                raise VcsVerificationError("binding", "repo identity does not match worker")
             capability = await self._credentials(secret, task.repo, assignment)
             binding = self.workspaces.lookup(task.repo, task.flow_id)
             self.state.bind_workspace(binding)

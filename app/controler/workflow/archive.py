@@ -94,14 +94,13 @@ def archive_task(
     ):
         raise ValueError("archive requires an active Flow with a merged delivery")
     if (execution is None or execution.released_at is not None
-            or execution.worker_id != job.assigned_worker_id
-            or execution.repo_identity != f"{execution.worker_id}:{flow.repo}"):
+            or execution.worker_id != job.assigned_worker_id):
         raise ValueError("archive requires the original worker and repository binding")
     if jobs.has_unsettled_jobs(flow.id, excluding_job_id=job.id):
         raise ValueError("archive is blocked by an executor or unapplied result")
     task = ArchiveTask(
         flow_id=flow.id, attempt_id=flow.current_attempt_id, repo=flow.repo,
-        worker_id=execution.worker_id, repo_identity=execution.repo_identity,
+        worker_id=execution.worker_id,
         delivery_version=delivery.version,
     )
     frozen = (job.payload or {}).get("archive")
@@ -122,7 +121,7 @@ def verify_archive(
     """Accept cleanup only against both the dispatched command and current binding."""
     expected = archive_task(flow, job, attempts=attempts, flows=flows, jobs=jobs)
     if (job.started_at is None or "archive" not in (job.payload or {})
-            or ArchiveTask.model_validate(result.model_dump(exclude={"cleanup"})) != expected):
+            or ArchiveTask.model_validate(result.model_dump(include=set(ArchiveTask.model_fields))) != expected):
         raise ValueError("archive receipt does not match its frozen command")
 
 

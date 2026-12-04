@@ -412,7 +412,6 @@ async def test_failed_revision_retry_retains_repo_and_consumes_a_new_cycle(store
     replacement = store.assignments.assign_job("worker-a", "new-token", "epoch")
     assert replacement.id != job.id
     prepared = await subject.prepare(replacement)
-    assert prepared.repo_identity == task.repo_identity
     assert prepared.expected_head_sha == task.expected_head_sha
     assert store.assignments.start_assignment(replacement.id, task.attempt_id, "worker-a", "new-token", "epoch")
     assert store.attempts.get_attempt(task.attempt_id).revision_cycles == 2
