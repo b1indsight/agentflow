@@ -277,7 +277,15 @@ svg {
   overflow: visible;
   background: var(--paper);
 }
+.rail-head,
 .rail-head .workspace-actions {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  align-items: center;
+}
+.rail-head .workspace-actions {
+  grid-column: span 4;
   padding: 0;
   gap: 0;
 }
@@ -887,9 +895,6 @@ svg {
   flex-shrink: 0;
   padding-inline: 6px;
   border-bottom: 1px solid var(--line);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
 }
 .back {
   font-size: var(--text-control);
@@ -910,9 +915,6 @@ svg {
 @media (min-width: 761px) {
   .detail-shell.rail-collapsed .rail {
     width: 48px;
-  }
-  .rail-collapsed .rail-head {
-    justify-content: center;
   }
   .rail-collapsed .workspace-actions,
   .rail-collapsed .back,
@@ -1159,7 +1161,6 @@ svg {
   --head-inset: 42px;
   position: relative;
   flex-shrink: 0;
-  padding: 0 var(--head-inset);
   background: var(--bg);
 }
 /* The active tab covers the shared seam to join its content surface. */
@@ -1183,7 +1184,6 @@ svg {
 .status-line {
   overflow-x: auto;
   height: var(--status-height);
-  margin-inline: calc(-1 * var(--head-inset));
   padding-inline: var(--head-inset);
   border-bottom: 1px solid var(--line);
   font-size: var(--text-meta);
@@ -1303,21 +1303,14 @@ svg {
   flex-shrink: 0;
 }
 .detail-head .tabs-list {
-  margin-top: 0;
+  margin: 0;
+  padding: 0;
+  max-width: 100%;
 }
 .split-tab-row {
   display: grid;
   grid-auto-flow: column;
   grid-auto-columns: minmax(0, 1fr);
-  margin-inline: calc(-1 * var(--head-inset));
-}
-.split-tab-row .tabs-list {
-  max-width: 100%;
-  margin-inline: 0;
-  padding-inline: 8px;
-}
-.split-tab-row > .tabs-list {
-  padding-left: var(--head-inset);
 }
 .tabs-list {
   display: flex;

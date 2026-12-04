@@ -429,7 +429,9 @@ test("workspace diff shares the PR row and links the repository", async ({
   });
   snapshot = null;
   await refreshWorkspace(page);
-  await expect(indicator).toHaveCount(0);
+  await expect(indicator).toHaveText("分支差异");
+  await indicator.click();
+  await expect(indicator).toHaveText("+0−0~2");
 });
 
 test("workspace diff mounts nearby files as the pane scrolls in either direction", async ({
@@ -6269,7 +6271,11 @@ test("detail Inbox combines manual work with pagination, navigation, filtering a
       lifecycle: "review",
       action: "awaiting_review",
     },
-    { ...blockedFlow, title: "等待修复与重试" },
+    {
+      ...blockedFlow,
+      title: "等待修复与重试",
+      workspace_diff: { added: 36, deleted: 8, modified: 12 },
+    },
     { ...blockedFlow, id: 40, title: "等待归档处理" },
     {
       ...blockedFlow,
@@ -6365,8 +6371,18 @@ test("detail Inbox combines manual work with pagination, navigation, filtering a
     expect(right.x - (left.x + left.width)).toBe(1); // The sidebar's vertical border.
     const controls = railHead.locator("button, a");
     await expect(controls).toHaveCount(6);
+    const spacing = (left.width - 12) / 6;
+    let index = 0;
+    expect(
+      (await page.getByRole("tab", { name: "概览" }).boundingBox())!.x,
+    ).toBe(right.x);
     for (const control of await controls.all()) {
       const box = (await control.boundingBox())!;
+      expect(
+        Math.abs(
+          box.x + box.width / 2 - left.x - 6 - spacing * (index++ + 0.5),
+        ),
+      ).toBeLessThan(1);
       expect(box.y + box.height / 2).toBeCloseTo(
         left.y + (left.height - 1) / 2,
       );
