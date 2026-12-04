@@ -53,7 +53,7 @@ def _large_checkpoint(raw: bytes) -> dict:
             "response_id": None, "usage": {"input_tokens": None, "output_tokens": None, "total_tokens": None},
         },
     }}
-    events = ijson.basic_parse(io.BytesIO(raw), use_float=True)
+    events = ijson.basic_parse(io.BytesIO(raw))
     row: dict = {}
 
     def read_fields(allowed: dict, result: dict) -> None:

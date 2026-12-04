@@ -123,7 +123,8 @@ def test_history_ignores_non_display_metadata(tmp_path: Path, monkeypatch) -> No
 def test_large_codex_compaction_is_one_public_message(tmp_path: Path, monkeypatch) -> None:
     # A checkpoint can contain a private copy of the thread larger than an ordinary line.
     checkpoint = {"payload": {
-        "replacement_history": [{"type": "response_item", "private": "x" * 300000}],
+        # A uint64 in discarded history must not interrupt pagination.
+        "replacement_history": [{"type": "response_item", "id": 2**63, "private": "x" * 300000}],
         "compaction_response_id": "r1",
         "latest_token_usage_record": {"response_id": "r1", "usage": {"input_tokens": 1200, "output_tokens": 42, "total_tokens": 1242},
                                       "turn_token_usage": {"total_tokens": 9999}},
