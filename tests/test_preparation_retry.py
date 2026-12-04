@@ -95,13 +95,8 @@ async def test_cancelling_preparation_joins_capability_io(store, pending_revisio
 
 
 async def test_transient_read_requeues_and_recovers_without_a_revision_cycle(store, pending_revision, monkeypatch, preparation):
-    flow, job, task, _github, _subject = pending_revision
-    original = PullRequest.refetch
-
-    async def unavailable(pr):
-        raise GitHubError(GitHubErrorKind.TRANSIENT, "get_pull_request", status_code=503)
-
-    monkeypatch.setattr(PullRequest, "refetch", unavailable)
+    flow, job, task, github, _subject = pending_revision
+    github.fail_next_read(GitHubErrorKind.TRANSIENT, status_code=503)
     prepared = await preparation._prepare_assignment(job, "token")
     assert prepared is JobState.QUEUED
     pending = store.jobs.get_job(job.id)
@@ -112,7 +107,6 @@ async def test_transient_read_requeues_and_recovers_without_a_revision_cycle(sto
     assert store.assignments.assign_job("worker-a", "too-early", "epoch") is None
     future = pending.prepare_next_at + timedelta(seconds=1)
     monkeypatch.setattr(store._db, "_clock", lambda: future)
-    monkeypatch.setattr(PullRequest, "refetch", original)
     retry = store.assignments.assign_job("worker-a", "retry", "epoch")
     prepared = await preparation._prepare_assignment(retry, "retry")
     assert (
@@ -126,13 +120,9 @@ async def test_transient_read_requeues_and_recovers_without_a_revision_cycle(sto
     assert store.jobs.get_job(job.id).prepare_first_failed_at is None
 
 
-async def test_retry_after_and_count_survive_restart(store, pending_revision, monkeypatch, preparation, server_runtime):
+async def test_retry_after_and_count_survive_restart(store, pending_revision, preparation, server_runtime):
     _, job, _, github, _subject = pending_revision
-
-    async def limited(pr):
-        raise GitHubError(GitHubErrorKind.RATE_LIMITED, "get_pull_request", retry_after="120")
-
-    monkeypatch.setattr(PullRequest, "refetch", limited)
+    github.fail_next_read(GitHubErrorKind.RATE_LIMITED, retry_after="120")
     await preparation._prepare_assignment(job, "token")
     pending = store.jobs.get_job(job.id)
     assert pending.prepare_next_at >= pending.prepare_first_failed_at + timedelta(seconds=120)
@@ -140,6 +130,7 @@ async def test_retry_after_and_count_survive_restart(store, pending_revision, mo
         github=github, clock=lambda: pending.prepare_next_at + timedelta(seconds=1),
     )
     retry = restarted.assignments.assign_job("worker-a", "retry", "epoch")
+    github.fail_next_read(GitHubErrorKind.RATE_LIMITED, retry_after="120")
     await server_callbacks(restarted, "worker-a", "epoch")._prepare_assignment(retry, "retry")
     again = store.jobs.get_job(job.id)
     assert again.prepare_failures == 2
@@ -149,14 +140,10 @@ async def test_retry_after_and_count_survive_restart(store, pending_revision, mo
 
 
 @pytest.mark.parametrize("maximum,header", [(1, None), (5, "901")])
-async def test_failure_or_time_budget_stops_without_early_retry(store, pending_revision, monkeypatch, maximum, header, preparation):
-    _, job, _, _github, _subject = pending_revision
+async def test_failure_or_time_budget_stops_without_early_retry(store, pending_revision, maximum, header, preparation):
+    _, job, _, github, _subject = pending_revision
     preparation.coordinator.settings.prepare_max_failures = maximum
-
-    async def unavailable(pr):
-        raise GitHubError(GitHubErrorKind.RATE_LIMITED, "get_pull_request", retry_after=header)
-
-    monkeypatch.setattr(PullRequest, "refetch", unavailable)
+    github.fail_next_read(GitHubErrorKind.RATE_LIMITED, retry_after=header)
     prepared = await preparation._prepare_assignment(job, "token")
     assert prepared is JobState.FAILED
     failed = store.jobs.get_job(job.id)
@@ -221,20 +208,15 @@ async def test_capability_signing_failure_never_enters_the_read_retry_budget(sto
 
 
 async def test_expired_window_stops_before_another_github_request(store, pending_revision, monkeypatch, preparation):
-    _, job, _, _github, _subject = pending_revision
-    calls = []
-
-    async def unavailable(pr):
-        calls.append(pr.number)
-        raise GitHubError(GitHubErrorKind.TRANSIENT, "get_pull_request")
-
-    monkeypatch.setattr(PullRequest, "refetch", unavailable)
+    _, job, _, github, _subject = pending_revision
+    reads = github.reads
+    github.fail_next_read(GitHubErrorKind.TRANSIENT)
     await preparation._prepare_assignment(job, "token")
     first = store.jobs.get_job(job.id).prepare_first_failed_at
     monkeypatch.setattr(store._db, "_clock", lambda: first + timedelta(seconds=901))
     retry = store.assignments.assign_job("worker-a", "expired", "epoch")
     prepared = await preparation._prepare_assignment(retry, "expired")
-    assert prepared is JobState.FAILED and len(calls) == 1
+    assert prepared is JobState.FAILED and github.reads == reads + 1
     assert store.jobs.get_job(job.id).prepare_failures == 1
     assert "get_pull_request" in store.jobs.get_job(job.id).prepare_last_error
 

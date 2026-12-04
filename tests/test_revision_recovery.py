@@ -60,12 +60,20 @@ class RevisionGitHub(RecordingGitHub):
         self.sha = "baseline"
         self.base_branch = "main"
         self.reads = 0
+        self.next_read_error = None
+
+    def fail_next_read(self, kind: GitHubErrorKind, *, status_code: int | None = None,
+                       retry_after: str | None = None) -> None:
+        self.next_read_error = GitHubError(kind, "get_pull_request", status_code=status_code, retry_after=retry_after)
 
 @pytest.fixture
 def revision_resources(recording_resources, monkeypatch):
     async def refetch(pr):
         state = record_call(pr.repository, "fetch_pull_request", number=pr.number)
         state.reads += 1
+        if state.next_read_error is not None:
+            error, state.next_read_error = state.next_read_error, None
+            raise error
         return PullRequest(pr.repository, pr.number, merged=False, state="open",
                            head_branch="flow/1", head_sha=state.sha,
                            head_repository=pr.repository.full_name, base_branch=state.base_branch,
@@ -578,16 +586,12 @@ async def test_merge_during_revision_application_preserves_delivery_and_session(
 
 
 async def test_revision_preparation_failure_is_persisted_and_explicitly_retryable(
-    store, pending_revision, monkeypatch,
+    store, pending_revision,
 ):
-    flow, job, task, _github, subject = pending_revision
+    flow, job, task, github, subject = pending_revision
+    github.fail_next_read(GitHubErrorKind.NOT_FOUND, status_code=404)
 
-    async def unavailable(pr):
-        raise GitHubError(GitHubErrorKind.NOT_FOUND, "get_pull_request", status_code=404)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(PullRequest, "refetch", unavailable)
-        assert await subject.prepare_for_assignment(job, "worker-a", "token", "epoch") is JobState.FAILED
+    assert await subject.prepare_for_assignment(job, "worker-a", "token", "epoch") is JobState.FAILED
     failed = store.jobs.get_job(job.id)
     assert failed.state is JobState.FAILED and failed.result_applied_at is not None
     assert "get_pull_request" in failed.last_error
