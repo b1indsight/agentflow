@@ -1250,7 +1250,7 @@ svg {
   cursor: pointer;
 }
 .workspace-diff-cards {
-  padding-block: 12px;
+  padding-block-end: 12px;
   min-width: 0;
 }
 .workspace-diff-card {
