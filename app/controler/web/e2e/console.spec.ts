@@ -3751,11 +3751,11 @@ test("thread comments show archived code context automatically with optional lin
   await expect(diff.locator(".diff-gutter-insert").last()).toHaveText("96");
   await expect(diff.locator(".diff-code-delete")).toHaveCSS(
     "background-color",
-    "rgb(244, 235, 237)",
+    "rgb(252, 236, 233)",
   );
   await expect(diff.locator(".diff-code-insert")).toHaveCSS(
     "background-color",
-    "rgb(232, 239, 233)",
+    "rgb(234, 244, 232)",
   );
   // One inline edit can span several syntax tokens.
   expect(

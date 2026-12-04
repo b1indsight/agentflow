@@ -27,9 +27,12 @@
   --surface: #f1f4f7;
   --surface-soft: #fafbfd;
   --destructive: #b42318;
-  --diff-added: #526e5e;
-  --diff-deleted: #865f65;
-  --diff-modified: #786a4e;
+  --diff-added: #387638;
+  --diff-added-fill: #50a14f;
+  --diff-deleted: #ba4238;
+  --diff-deleted-fill: #e45649;
+  --diff-modified: #886000;
+  --diff-neutral-fill: #caccd1;
   --status-gray: #8e8e93;
   --status-blue: #0a84ff;
   --status-yellow: #febc2e;
@@ -1305,20 +1308,13 @@ svg {
   width: 0.55em;
   height: 0.8em;
   border-radius: 2px;
-  background: var(--surface-soft);
-  border: 1px solid var(--line);
+  background: var(--diff-neutral-fill);
 }
 .diffstat-blocks > .diffstat-add {
-  background: var(--diff-added);
-  border-color: var(--diff-added);
+  background: var(--diff-added-fill);
 }
 .diffstat-blocks > .diffstat-delete {
-  background: repeating-linear-gradient(
-    135deg,
-    var(--diff-deleted) 0 2px,
-    var(--paper) 2px 3px
-  );
-  border-color: var(--diff-deleted);
+  background: var(--diff-deleted-fill);
 }
 .workspace-diff-header h3 {
   flex: 1;
@@ -2857,12 +2853,12 @@ pre code {
 .diff-window {
   --diff-font-family: var(--mono);
   --diff-text-color: var(--code-ink);
-  --diff-code-insert-background-color: #e8efe9;
-  --diff-code-delete-background-color: #f4ebed;
-  --diff-code-insert-edit-background-color: #c5d8ca;
-  --diff-code-delete-edit-background-color: #dfc8cd;
-  --diff-gutter-insert-background-color: #dce7df;
-  --diff-gutter-delete-background-color: #ebdce0;
+  --diff-code-insert-background-color: #eaf4e8;
+  --diff-code-delete-background-color: #fcece9;
+  --diff-code-insert-edit-background-color: #c6e3c1;
+  --diff-code-delete-edit-background-color: #f6c7c0;
+  --diff-gutter-insert-background-color: #dcefd8;
+  --diff-gutter-delete-background-color: #f8dcd7;
   margin: 8px 0;
   max-height: 480px;
   border: 1px solid var(--line);
