@@ -14,7 +14,6 @@ from app.contracts.protocol import (
     CodingResult,
     Failed,
     InferenceResult,
-    InitialTaskResult,
     RevisionTaskResult,
     Succeeded,
     WorkspaceInitResult,
@@ -76,7 +75,7 @@ def _coding_failure(job: Job, now: datetime) -> Observation:
         result = inbox.terminal.result
         if isinstance(result, WorkspaceInitResult):
             body = "Worker 已返回初始化结果，控制端无法确认工作区基线。"
-        elif isinstance(result, (InitialTaskResult, CodingResult, RevisionTaskResult)) and result.exit_code:
+        elif isinstance(result, (CodingResult, RevisionTaskResult)) and result.exit_code:
             author, body = "Worker", coding_failure_status(result)
         else:
             body = "Worker 返回退出码 0，但控制端处理任务结果失败。"
@@ -368,7 +367,7 @@ class ResultApplication:
             return failed_plan(base, "result has no current attempt")
         if isinstance(result, WorkspaceInitResult):
             return base if (job.payload or {}).get("base_branch") else failed_plan(base, "Workspace base branch missing")
-        if isinstance(result, (InitialTaskResult, CodingResult)):
+        if isinstance(result, CodingResult):
             return initial_plan(
                 base, flow, job, attempt, result, deliveries=deliveries_tx,
                 in_review_label=self.settings.in_review_label, reviewers=self.settings.reviewers,
@@ -407,7 +406,7 @@ class ResultApplication:
             result = message.result
             if result.kind != job.execution_kind:
                 raise ValueError("result kind does not match persisted job")
-            if isinstance(result, (InitialTaskResult, CodingResult, RevisionTaskResult)):
+            if isinstance(result, (CodingResult, RevisionTaskResult)):
                 run = RunUpdate(kind=result.kind, session_id=result.session_id,
                                 exit_code=result.exit_code)
                 if result.exit_code != 0:
@@ -476,10 +475,9 @@ class ResultApplication:
             raise ValueError(f"unsupported result Flow outcome: {state}")
         if failure or plan.state is JobState.FAILED:
             return
-        if job.initializes_workspace:
+        if job.kind is JobKind.INITIAL:
             # A retry on a replacement workspace carries the failed coding job's frozen inputs.
             payload = dict(job.payload or {})
-            payload.pop("workspace_only", None)
             jobs_tx.enqueue_job(flow, JobKind.CODING, payload, source_job_id=job.id, source_key="coding")
         if plan.delivery is not None:
             current = deliveries_tx.get_delivery(flow.id)
@@ -549,7 +547,7 @@ class ResultApplication:
             return
         if flow.state is FlowState.ARCHIVED and job.kind is not JobKind.ARCHIVE:
             return
-        if job.codes_delivery and plan.delivery is not None and plan.input_request is None:
+        if job.kind is JobKind.CODING and plan.delivery is not None and plan.input_request is None:
             emit_hook(
                 self.plugins,
                 "on_pr_opened",

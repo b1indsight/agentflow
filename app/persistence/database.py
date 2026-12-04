@@ -105,6 +105,7 @@ def _pending_schema_updates(connection: Connection[Row], relations: dict[str, st
             if connection.execute(
                 "SELECT 1 WHERE strpos(pg_get_viewdef('console_facts'::regclass), quote_literal('awaiting_input')) = 0"
                 " OR strpos(pg_get_viewdef('console_facts'::regclass), 'effect_failed') = 0"
+                " OR strpos(pg_get_viewdef('console_facts'::regclass), quote_literal('workspace_init')) > 0"
                 " OR NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid='console_flows'::regclass"
                 " AND tgname='console_notify_detail' AND tgenabled IN ('O','A'))"
             ).fetchone():
@@ -114,6 +115,7 @@ def _pending_schema_updates(connection: Connection[Row], relations: dict[str, st
                     CONSOLE_NOTIFY,
                     (
                         "SELECT console_refresh(flow_id) FROM console_flows WHERE NOT (facts ? 'effect_failed')"
+                        " OR facts->>'diagnostic_kind'='workspace_init'"
                         " OR (facts->>'action'='unknown' AND facts->>'delivery_state'='waiting'"
                         " AND NOT (facts->>'history_only')::boolean) ORDER BY flow_id"
                     ),

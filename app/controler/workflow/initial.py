@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from app.contracts.protocol import CodingResult, InitialTaskResult
+from app.contracts.protocol import CodingResult
 from app.contracts.result_models import Effect, PullRequestEffect, ResultPlan, RunUpdate
 from app.controler.workflow.plans import failed_plan, installation_id, review_effects
 from app.domain.models import (
@@ -19,7 +19,7 @@ from app.persistence.deliveries import DeliveryStore
 
 
 def initial_plan(
-    base: ResultPlan, flow: Flow, job: Job, attempt: Attempt, result: InitialTaskResult | CodingResult, *,
+    base: ResultPlan, flow: Flow, job: Job, attempt: Attempt, result: CodingResult, *,
     deliveries: DeliveryStore, in_review_label: str, reviewers: Sequence[str],
 ) -> ResultPlan:
     """Freeze PR creation only after matching the worker result to its persisted tool intent."""
@@ -77,7 +77,7 @@ def initial_plan(
 def initial_delivery_mismatch(
     job: Job,
     attempt: Attempt,
-    result: InitialTaskResult | CodingResult,
+    result: CodingResult,
     delivery: FlowDelivery | None,
     tool_call: FlowToolCall | None,
 ) -> str | None:

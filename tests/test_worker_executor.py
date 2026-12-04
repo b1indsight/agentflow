@@ -12,10 +12,11 @@ from pydantic import SecretStr
 from app.contracts.conversation import HistoryPage, HistoryQuery
 from app.contracts.protocol import (
     AssignmentSecret,
-    InitialTask,
-    InitialTaskResult,
+    CodingResult,
+    CodingTask,
     PushSecret,
     StopFence,
+    WorkspaceInitTask,
 )
 from app.domain.delivery_models import PreparedDelivery
 from app.domain.models import (
@@ -26,7 +27,7 @@ from app.domain.models import (
 from app.worker.coding_agent import AgentPrompt, CodingAgent, cli_prompt
 from app.worker.execution.executor import InitialCodingOutput, WorkerExecutor
 from app.worker.execution.lifecycle import WorkerExecution
-from app.worker.execution.vcs import VcsOutcome
+from app.worker.execution.vcs import VcsOutcome, VcsVerificationError
 from app.worker.execution.workspaces import RepositoryWorkspaces
 from app.worker.state.execution import ExecutionState
 from tests.test_vcs import _git, _git_fixture
@@ -136,7 +137,11 @@ async def initial_workspace(tmp_path):
     _git("add", "AGENTS.md", cwd=target)
     _git("commit", "-m", "conventions", cwd=target)
     _git("push", "origin", "main", cwd=target)
-    return await assigned_workspace(tmp_path)
+    journal, pool = await assigned_workspace(tmp_path)
+    assignment = journal.assignment
+    await pool.claim("owner/repo", assignment.flow_id, assignment.workspace, assignment.generation,
+                     base_branch="main", remote="origin", push_token=None)
+    return journal, pool
 
 
 @pytest.mark.asyncio
@@ -148,7 +153,7 @@ async def test_initial_exit_zero_without_a_declared_backend_is_a_failure(
                               workspaces=pool)
 
     result = await executor.execute(
-        InitialTask(
+        CodingTask(
             flow_id=3,
             attempt_id=1,
             repo="owner/repo", repo_identity="worker-1:owner/repo",
@@ -158,7 +163,7 @@ async def test_initial_exit_zero_without_a_declared_backend_is_a_failure(
         ), assignment_secret(), tool_caller=RecordingToolCaller()
     )
 
-    assert isinstance(result, InitialTaskResult)
+    assert isinstance(result, CodingResult)
     assert result.exit_code == 65
     assert result.failure_stage == "result"
     assert result.failure_detail == "missing VCS backend"
@@ -320,7 +325,6 @@ async def test_initial_correction_does_not_cross_execution_authority(
     monkeypatch.setattr("app.worker.execution.executor.utcnow", clock)
     if boundary == "lost-during-verification":
         async def lost_assignment(context, backend):
-            from app.worker.execution.vcs import VcsVerificationError
             journal.assignment = None
             raise VcsVerificationError("push", "verification failed after assignment loss")
 
@@ -380,18 +384,19 @@ async def test_initial_preparation_failure_does_not_start_agent_or_expose_token(
         monkeypatch.setattr("app.worker.execution.gh.shutil.which", lambda *_args, **_kwargs: None)
     else:
         async def failed_prepare(*args, **kwargs):
-            from app.worker.execution.vcs import VcsVerificationError
             raise VcsVerificationError("bootstrap", problem)
 
         monkeypatch.setattr("app.worker.execution.executor.RepositoryWorkspaces.claim", failed_prepare)
     agent = RecordingAgent()
     journal, pool = await assigned_workspace(tmp_path)
-    result = await WorkerExecutor(tmp_path, agent, worker_id="worker-1", state=journal,
-                                   workspaces=pool).execute(
-        journal.assignment.task, secret, tool_caller=RecordingToolCaller(),
-    )
-    assert result.exit_code != 0 and not agent.started
-    assert "push-token" not in result.model_dump_json()
+    journal.assignment.task = WorkspaceInitTask(flow_id=journal.flow_id, attempt_id=1, repo="owner/repo",
+                                                repo_identity="worker-1:owner/repo", base_branch="main")
+    with pytest.raises(VcsVerificationError) as failure:
+        await WorkerExecutor(tmp_path, agent, worker_id="worker-1", state=journal, workspaces=pool).execute(
+            journal.assignment.task, secret, tool_caller=RecordingToolCaller(),
+        )
+    assert not agent.started
+    assert "push-token" not in str(failure.value)
 
 
 async def test_initial_resumes_unfinished_work_with_new_credentials_after_25_hours(
@@ -469,6 +474,14 @@ async def test_initial_resumes_unfinished_work_with_new_credentials_after_25_hou
 
     monkeypatch.setattr(vcs, "_run", offline)
     journal, pool = await assigned_workspace(root)
+    init = WorkspaceInitTask(flow_id=journal.flow_id, attempt_id=1, repo="owner/repo",
+                             repo_identity="worker-1:owner/repo", base_branch="main")
+    coding = journal.assignment.task
+    journal.assignment.task = init
+    await WorkerExecutor(root, RecordingAgent(), worker_id="worker-1", state=journal, workspaces=pool).execute(
+        init, secret, tool_caller=RecordingToolCaller(),
+    )
+    journal.assignment.task = coding
     task_content = " \nDirect requirements.\n\nPreserve all input.\t\n "
     journal.assignment.task = journal.assignment.task.model_copy(update={
         "issue_number": None,
@@ -479,7 +492,7 @@ async def test_initial_resumes_unfinished_work_with_new_credentials_after_25_hou
                                   workspaces=pool, renew=AsyncMock(return_value=renewed)).execute(
         journal.assignment.task, secret, tool_caller=Caller(),
     )
-    assert isinstance(result, InitialTaskResult)
+    assert isinstance(result, CodingResult)
     assert len(agent.started) == len(agent.resumed) == 1
     assert agent.started[0][1] == pool.path(pool.lookup("owner/repo", journal.flow_id))
     assert task_content in agent.started[0][0]

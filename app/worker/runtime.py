@@ -308,7 +308,7 @@ class WorkerRuntime:
         slot = next((item for item in self.workspaces.inventory()
                      if item.workspace == assignment.workspace), None)
         superseding = (slot is not None and assignment.generation > slot.generation
-                       and assignment.task.kind in {"workspace_init", "initial"})
+                       and isinstance(assignment.task, WorkspaceInitTask))
         if (slot is None or slot.repository != assignment.task.repo
                 or (not superseding and (slot.generation != assignment.generation
                                         or slot.flow_id not in {None, assignment.flow_id}))):

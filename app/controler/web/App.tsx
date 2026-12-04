@@ -1314,9 +1314,7 @@ function DetailPanel({
                                       ? ` · ${jobs[i].error_code}`
                                       : ""}
                                   </p>
-                                  {((jobs[i].kind === "initial" &&
-                                    !jobs[i].workspace_only) ||
-                                    jobs[i].kind === "coding" ||
+                                  {(jobs[i].kind === "coding" ||
                                     jobs[i].kind === "revision") && (
                                     <p>
                                       Attempt #{jobs[i].attempt_id} · 编码

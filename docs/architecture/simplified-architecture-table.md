@@ -69,6 +69,8 @@ flowchart TD
 
 在服务入口，Issue 锁覆盖查重、创建 Flow、选定 Attempt 和首次入队。直接调用 [FlowStore.create_flow](../../app/persistence/flows.py#L64) 的测试夹具自行取得同一把锁，只创建 Flow 和首个 Attempt。[恢复演练](../../scripts/smoke/recovery.py#L149)需要可领取的作业，也通过 FlowService 创建。服务入口遇到重复 Issue 返回 `None`，仓储直接插入重复活跃 Flow 会触发唯一约束。[重复创建测试](../../tests/test_store.py#L197) · [创建与重新开工并发测试](../../tests/test_workflow_transactions.py#L242)
 
+升级前应先让旧版合并式 INITIAL 作业结束或取消，再一起更新控制端和 worker。新版按作业类型派发，INITIAL 只初始化工作区，CODING 执行编码。
+
 首次入队失败，Flow、Attempt 和创建事实一起回滚。归档后重新开工也由 AttemptService 选定新 Attempt 并入队。等待输入时收到补充指令，则为已有 Attempt 排入 CODING，复用已初始化的工作区。[回滚测试](../../tests/test_workflow_transactions.py#L85) · [重新开工](../../app/controler/workflow/service.py#L177) · [补充输入](../../app/controler/workflow/service.py#L328)
 
 ## 哪些职责可以收拢

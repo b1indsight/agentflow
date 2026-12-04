@@ -22,7 +22,6 @@ from app.contracts.protocol import (
     FlowToolErrorKind,
     FlowToolRequest,
     FlowToolResponse,
-    InitialTask,
     RecoveryDecision,
     RecoveryDescriptor,
     ResultAcceptance,
@@ -280,7 +279,7 @@ class WorkerExecution:
     async def search_flows(self, query: FlowSearchQuery) -> FlowSearchPage:
         """Read through the live initial assignment, without queuing work for recovery."""
         assignment = self.lease()
-        if assignment is None or not isinstance(assignment.task, (InitialTask, CodingTask)):
+        if assignment is None or not isinstance(assignment.task, CodingTask):
             raise WorkerProtocolError("Flow search requires an active initial assignment")
         if self._search is None:
             raise WorkerProtocolError("Flow search unavailable")

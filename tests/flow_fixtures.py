@@ -19,13 +19,3 @@ def enqueue_job(store: Store, flow_id: int, kind: JobKind, payload: dict | None 
     """Queue fixture work using fresh facts and the same lock context as runtime callers."""
     with store.flows.locked(flow_id) as context:
         return store.jobs.using(context.database).enqueue_job(required(context.flow), kind, payload)
-
-
-def enqueue_legacy_initial(store: Store, flow_id: int) -> Job:
-    """Seed the unversioned combined INITIAL shape persisted before workspace-only jobs."""
-    with store.flows.locked(flow_id) as context:
-        jobs = store.jobs.using(context.database)
-        job = jobs.enqueue_job(required(context.flow), JobKind.INITIAL)
-        with context.database.connection() as conn:
-            conn.execute("UPDATE jobs SET payload=NULL WHERE id=%s", (job.id,))
-        return required(jobs.get_job(job.id))

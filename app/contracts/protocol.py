@@ -46,7 +46,7 @@ from app.domain.models import (
 )
 from app.domain.review_models import ReviewFeedback
 
-PROTOCOL_VERSION: Literal[39] = 39
+PROTOCOL_VERSION: Literal[40] = 40
 MAX_PAYLOAD_ITEMS = 32
 MessageId = Annotated[str, Field(strict=True, pattern=r"^[0-9a-f]{32}$")]
 ConnectionEpoch = Annotated[str, Field(strict=True, min_length=1, max_length=64)]
@@ -72,7 +72,8 @@ class WorkspaceInitResult(ProtocolModel):
     kind: Literal["workspace_init"] = "workspace_init"
 
 
-class _CodingInputs(ProtocolModel):
+class CodingTask(ProtocolModel):
+    kind: Literal["coding"] = "coding"
     coding_agent: CodingBackend | None = Field(default=None, exclude_if=lambda value: value is None)
     flow_id: int = Field(gt=0)
     attempt_id: int
@@ -86,16 +87,6 @@ class _CodingInputs(ProtocolModel):
     repo_identity: str = ""
     resume_session_id: str | None = Field(default=None, exclude_if=lambda v: v is None)
     previous_head_sha: str | None = Field(default=None, exclude_if=lambda v: v is None)
-
-
-class CodingTask(_CodingInputs):
-    kind: Literal["coding"] = "coding"
-
-
-class InitialTask(_CodingInputs):
-    """Pre-split assignment retained for persisted executions and combined INITIAL jobs."""
-
-    kind: Literal["initial"] = "initial"
 
 
 class PushSecret(ProtocolModel):
@@ -174,7 +165,7 @@ class ArchiveTask(ArchiveIdentity):
 
 
 ExecutionTask = Annotated[
-    WorkspaceInitTask | CodingTask | InitialTask | RevisionTask | ArchiveTask,
+    WorkspaceInitTask | CodingTask | RevisionTask | ArchiveTask,
     Field(discriminator="kind"),
 ]
 
@@ -824,7 +815,7 @@ class Message[Payload: ToolCall | ToolResult](ProtocolModel):
     performs static checks only; receipt ACKs confer no business completion or authority.
     """
 
-    protocol_version: Literal[39]
+    protocol_version: Literal[40]
     message_id: MessageId
     connection_epoch: ConnectionEpoch | None
     ack: StrictBool
@@ -1042,7 +1033,7 @@ def accept_stop_id(receipt_id: MessageId) -> MessageId:
 
 
 class MessageHeader(TypedDict):
-    protocol_version: Literal[39]
+    protocol_version: Literal[40]
     message_id: MessageId
     connection_epoch: str | None
     ack: bool

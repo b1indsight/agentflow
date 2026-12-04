@@ -10,9 +10,9 @@ import pytest
 
 from app.contracts.conversation import HistoryQuery
 from app.contracts.protocol import (
+    CodingResult,
     FlowSearchPage,
     FlowSearchQuery,
-    InitialTaskResult,
     RevisionTask,
     RevisionTaskResult,
     Succeeded,
@@ -69,7 +69,7 @@ async def test_agy_delivers_and_revises_with_real_cli(tmp_path: Path, initial_wo
 
     async with asyncio.timeout(300):
         first = await executor.execute(task, assignment_secret(), tool_caller=delivery)
-    assert isinstance(first, InitialTaskResult)
+    assert isinstance(first, CodingResult)
     assert first.exit_code == 0, (first.failure_stage, first.failure_detail)
     assert first.session_id and first.session_id.startswith("agy-")
     assert first.vcs_backend == VcsKind.GIT

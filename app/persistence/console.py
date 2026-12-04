@@ -138,7 +138,7 @@ def _explanation(facts: Row) -> tuple[str, str]:
         return f"本次执行已归档 · {outcome}", "如需继续，请重新开工；不会重开历史 PR"
     if facts["lifecycle"] == "finalizing":
         return "正在结束本次执行，尚未归档", "等待停止确认、结果对账和工作区处置完成；不会继续编码"
-    label = {"workspace_init": "初始化", "initial": "初始编码", "coding": "编码", "revision": "修订", "archive": "归档"}.get(
+    label = {"initial": "初始化", "coding": "编码", "revision": "修订", "archive": "归档"}.get(
         facts["diagnostic_kind"], "任务"
     )
     job = f"任务 #{facts['diagnostic_job_id']}（{label}）"
@@ -271,7 +271,7 @@ class ConsoleStore(Repository):
                 " (SELECT j.result_payload#>'{terminal,result,workspace_diff}' FROM jobs j"
                 " JOIN flow_executions x ON x.flow_id=j.flow_id AND x.released_at IS NULL"
                 " AND (x.worker_id,x.workspace,x.generation)=(j.assigned_worker_id,j.workspace,j.generation)"
-                " WHERE j.attempt_id=f.current_attempt_id AND j.kind IN ('initial','coding','revision')"
+                " WHERE j.attempt_id=f.current_attempt_id AND j.kind IN ('coding','revision')"
                 " AND j.result_payload->>'source'='worker' ORDER BY j.id DESC LIMIT 1) AS workspace_diff"
                 " FROM console_flows c JOIN flows f ON f.id=c.flow_id"
                 " JOIN attempts a ON a.id=f.current_attempt_id WHERE c.flow_id=%s",
@@ -360,9 +360,8 @@ class ConsoleStore(Repository):
             )
             rows = connection.execute(
                 "SELECT id,flow_id,attempt_id,attempt,kind,state,assigned_worker_id AS worker_id,"
-                " (kind='initial' AND payload->>'workspace_only' IS NOT DISTINCT FROM 'true') AS workspace_only,"
                 " (SELECT coding_agent FROM attempts a WHERE a.id=jobs.attempt_id"
-                " AND jobs.kind IN ('initial','coding','revision') AND (jobs.payload->>'workspace_only') IS DISTINCT FROM 'true') AS coding_agent,"
+                " AND jobs.kind IN ('coding','revision')) AS coding_agent,"
                 "started_at,updated_at,created_at,CASE WHEN state IN ('succeeded','failed')"
                 " THEN updated_at ELSE NULL END AS finished_at,CASE WHEN last_error IS NOT NULL"
                 " OR prepare_last_error IS NOT NULL OR verify_last_error IS NOT NULL"

@@ -6,7 +6,6 @@ from pluggy import PluginManager
 
 from app.contracts.protocol import (
     CodingResult,
-    InitialTaskResult,
     RevisionTaskResult,
     Succeeded,
 )
@@ -214,7 +213,7 @@ async def prove_reopen(
         if not isinstance(message, Succeeded):
             return None, "old coding execution failed; repository requires manual reconciliation"
         result = message.result
-        if isinstance(result, (InitialTaskResult, CodingResult)):
+        if isinstance(result, CodingResult):
             attempt = attempts.get_current_attempt(flow)
             call = deliveries.get_tool_call(result.open_pr_call_id) if result.open_pr_call_id else None
             if (attempt is None or result.exit_code != 0 or not result.session_id

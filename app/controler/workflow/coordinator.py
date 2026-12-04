@@ -12,7 +12,6 @@ from app.contracts.protocol import (
     CodingTask,
     ExecutionTask,
     Failed,
-    InitialTask,
     PushSecret,
     RevisionTask,
     WorkspaceInitTask,
@@ -151,7 +150,7 @@ class JobCoordinator:
             return prepared
         model = None
         effort = None
-        if isinstance(prepared, (InitialTask, CodingTask, RevisionTask)):
+        if isinstance(prepared, (CodingTask, RevisionTask)):
             owner = next((item for item in self.workers.list_workspaces(worker)
                           if item.repository is None and item.connection_epoch == epoch), None)
             attempt = self.attempts.get_attempt(prepared.attempt_id)
@@ -239,7 +238,7 @@ class JobCoordinator:
 
         if job.kind in {JobKind.INITIAL, JobKind.CODING}:
             try:
-                if job.initializes_workspace:
+                if job.kind is JobKind.INITIAL:
                     return await self.attempt_service.build_workspace_task(job, flow, github=self.github, reads=self.reads)
                 task = await self.attempt_service.build_coding_task(
                     job, flow, github=self.github, reads=self.reads, apply_result=self.results.apply,
@@ -268,7 +267,7 @@ class JobCoordinator:
         raise ValueError(f"unsupported job kind: {job.kind}")
 
     async def _assignment_secret(self, job: Job, task: ExecutionTask) -> AssignmentSecret | None:
-        if not isinstance(task, (WorkspaceInitTask, InitialTask, CodingTask, RevisionTask)):
+        if not isinstance(task, (WorkspaceInitTask, CodingTask, RevisionTask)):
             return None
         flow = self.flows.get_flow(job.required_flow_id)
         if flow is None or flow.installation_id is None:

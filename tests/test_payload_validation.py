@@ -41,7 +41,7 @@ from tests.test_communication_session import Socket
 from tests.test_conversation_history import SESSION
 from tests.test_conversation_worker import Connection
 from tests.test_worker_client import RecordingExecutor, assignment_message, registered_message
-from tests.test_worker_handler import queued_initial as queued_initial  # noqa: PLC0414
+from tests.test_worker_handler import queued_coding as queued_coding  # noqa: PLC0414
 from tests.test_worker_handler import register_message
 from tests.test_worker_session import _assignment
 from tests.test_workspace_dispatch import wait_until
@@ -200,7 +200,7 @@ async def test_tool_failure_retires_original_waiter_before_critical_recovery(tmp
         await execution.shutdown()
 
 
-async def test_bad_heartbeat_tool_batch_has_no_ack_lease_or_tool_effect_then_continues(store, queued_initial, monkeypatch, server_runtime):
+async def test_bad_heartbeat_tool_batch_has_no_ack_lease_or_tool_effect_then_continues(store, queued_coding, monkeypatch, server_runtime):
     async with server_connection(store, server_runtime()) as (_runtime, _store, socket, serving):
         assignment = (await receive(socket)).payload[0]
         identity = ExecutionIdentity(
@@ -258,7 +258,7 @@ async def test_bad_heartbeat_tool_batch_has_no_ack_lease_or_tool_effect_then_con
 
 
 @pytest.mark.parametrize("kind", ["malformed", "repeated_reply", "rejection", "eof"])
-async def test_history_invalid_response_finishes_original_query_and_allows_next(store, queued_initial, kind, server_runtime):
+async def test_history_invalid_response_finishes_original_query_and_allows_next(store, queued_coding, kind, server_runtime):
     async with server_connection(store, server_runtime()) as (runtime, _store, socket, serving):
         await receive(socket)  # Read-only replies do not need the execution's Started.
         broker = ConversationBroker(runtime.gateway)

@@ -95,7 +95,6 @@ export interface RepositoryPage {
   has_more: boolean;
 }
 export interface JobSummary {
-  workspace_only?: boolean;
   id: number;
   flow_id: number;
   attempt_id: number;

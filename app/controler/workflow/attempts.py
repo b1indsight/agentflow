@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable
 
-from app.contracts.protocol import CodingTask, InferenceResult, InitialTask, WorkspaceInitTask
+from app.contracts.protocol import CodingTask, InferenceResult, WorkspaceInitTask
 from app.controler.workflow.preparation import (
     PreparationReadFailure,
     PreparationReads,
@@ -106,7 +106,7 @@ class AttemptService:
     async def build_coding_task(
         self, job: Job, flow: Flow, *, github: GitHubApp, reads: PreparationReads,
         apply_result: Callable[[int], Awaitable[JobState]],
-    ) -> CodingTask | InitialTask | None:
+    ) -> CodingTask | None:
         """Build the task, returning None if the Attempt retired during preparation."""
         execution = self._execution(flow, job)
         with self._flows.locked(flow.id) as locked:
@@ -163,8 +163,7 @@ class AttemptService:
             inputs = AgentInputStore(tx)
             task_content = inputs.initial_content(fresh, job, task_content)
             images = inputs.images_for(flow.id, task_content)
-        task_type = CodingTask if job.kind is JobKind.CODING else InitialTask
-        return task_type(
+        return CodingTask(
             flow_id=flow.id,
             attempt_id=attempt.id,
             repo=flow.repo,

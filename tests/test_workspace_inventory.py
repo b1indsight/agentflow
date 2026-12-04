@@ -11,8 +11,8 @@ from psycopg.types.json import Jsonb
 from app.contracts.protocol import (
     ArchiveTask,
     AssignmentArguments,
+    CodingTask,
     ExecutionStopped,
-    InitialTask,
 )
 from app.domain.flow_policy import FlowEvent
 from app.domain.models import (
@@ -43,7 +43,7 @@ def assignment(flow: int, workspace: str, generation: int = 1) -> AssignmentArgu
     return AssignmentArguments(
         job_id=flow, flow_id=flow, assignment_token=f"token-{flow}",
         workspace=workspace, generation=generation,
-        task=InitialTask(flow_id=flow, attempt_id=flow, repo="owner/repo",
+        task=CodingTask(flow_id=flow, attempt_id=flow, repo="owner/repo",
                          repo_identity="worker-a:owner/repo", issue_number=flow,
                          task_content="Issue\n\nBody", branch=f"flow/{flow}"),
     )

@@ -281,7 +281,7 @@ class ExecutionState:
         ):
             raise ExecutionStateError("cannot replace unacknowledged archive cleanup evidence")
         binding = (previous.workspace if previous is not None
-                   and assignment.task.kind not in {"workspace_init", "initial"} else None)
+                   and not isinstance(assignment.task, WorkspaceInitTask) else None)
         if binding is not None and (binding.slot_id, binding.generation) != (
             assignment.workspace, assignment.generation
         ):

@@ -311,18 +311,9 @@ class Job(BaseModel):
         return self
 
     @property
-    def initializes_workspace(self) -> bool:
-        # Old INITIAL rows and their immutable receipts describe a combined coding run.
-        return self.kind is JobKind.INITIAL and (self.payload or {}).get("workspace_only") is True
-
-    @property
     def execution_kind(self) -> str:
-        """Wire discriminator for this persisted job, including pre-split INITIAL rows."""
-        return "workspace_init" if self.initializes_workspace else self.kind.value
-
-    @property
-    def codes_delivery(self) -> bool:
-        return self.kind is JobKind.CODING or (self.kind is JobKind.INITIAL and not self.initializes_workspace)
+        """Discriminator used in worker execution receipts."""
+        return "workspace_init" if self.kind is JobKind.INITIAL else self.kind.value
 
     @property
     def required_flow_id(self) -> int:

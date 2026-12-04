@@ -12,6 +12,8 @@ from app.contracts.protocol import (
     AcceptResultResponse,
     Assignment,
     AssignmentArguments,
+    CodingResult,
+    CodingTask,
     ConversationQuery,
     ConversationResult,
     ExecuteResult,
@@ -21,8 +23,6 @@ from app.contracts.protocol import (
     FlowToolResponse,
     Heartbeat,
     HistoryArguments,
-    InitialTask,
-    InitialTaskResult,
     RecoveryDecision,
     Register,
     Registered,
@@ -105,9 +105,9 @@ class RecordingExecutor:
     async def execute(
         self, task: ExecutionTask, secret=None, *, tool_caller=None
     ) -> ExecutionResult:
-        assert isinstance(task, InitialTask)
+        assert isinstance(task, CodingTask)
         assert task.repo == "owner/repo"
-        return InitialTaskResult(session_id="session-1", last_message="done", exit_code=0)
+        return CodingResult(session_id="session-1", last_message="done", exit_code=0)
 
 
 class ScriptedConnection:
@@ -155,7 +155,7 @@ async def test_stop_during_dial_never_registers_or_borrows_execution(tmp_path, m
     owner = WorkerExecution(worker_id="w", executor=RecordingExecutor(), state=ExecutionState(tmp_path, 3))
     owner.state.record_received(_assignment())
     owner.state.record_started()
-    owner.state.complete(InitialTaskResult(session_id="session", last_message="done", exit_code=0))
+    owner.state.complete(CodingResult(session_id="session", last_message="done", exit_code=0))
     owner.state.acknowledge(5, JobState.DONE)
     recovery = Mock(wraps=owner.recovery)
     result = Mock(wraps=owner.result_for_registration)
@@ -197,7 +197,7 @@ async def test_overlapping_connection_cannot_borrow_owner_or_change_online_state
     owner = WorkerExecution(worker_id="w", executor=RecordingExecutor(), state=ExecutionState(tmp_path, 3))
     owner.state.record_received(_assignment())
     owner.state.record_started()
-    owner.state.complete(InitialTaskResult(session_id="session", last_message="done", exit_code=0))
+    owner.state.complete(CodingResult(session_id="session", last_message="done", exit_code=0))
     owner.state.acknowledge(5, JobState.DONE)
     recovery = Mock(side_effect=[None, AssertionError("second connection borrowed owner")])
     monkeypatch.setattr(owner, "recovery", recovery)
@@ -288,7 +288,7 @@ async def test_completion_between_register_and_resume_is_persisted_without_reexe
             self.invocations += 1
             await finish.wait()
             result = await super().execute(*args, **kwargs)
-            assert isinstance(result, InitialTaskResult)
+            assert isinstance(result, CodingResult)
             result.last_message = "push-secret"
             return result
 
@@ -303,7 +303,7 @@ async def test_completion_between_register_and_resume_is_persisted_without_reexe
             for item in message.payload:
                 if isinstance(item, ExecuteResult):
                     terminal = item.terminal()
-                    assert isinstance(item.result, InitialTaskResult)
+                    assert isinstance(item.result, CodingResult)
                     assert item.result.last_message == "[REDACTED]"
                     assert state.load().terminal == terminal == await owner.wait_terminal()
                     assert owner.result_for_registration() == terminal
@@ -381,7 +381,7 @@ async def test_worker_redacts_echoed_push_capability_before_journal_and_wire(tmp
             message = "command echoed push-secret and rotated-secret"
             if fails:
                 raise RuntimeError(message)
-            return InitialTaskResult(session_id="session", last_message=message, exit_code=0)
+            return CodingResult(session_id="session", last_message=message, exit_code=0)
 
     class InspectJournal(ExecutionState):
         def record_terminal(self, terminal):
@@ -422,7 +422,7 @@ class ToolCallingExecutor:
             ),
         )
         assert result == PreparedDelivery(head_sha="abc", delivery_version=1)
-        return InitialTaskResult(session_id="session-1", last_message="done", exit_code=0)
+        return CodingResult(session_id="session-1", last_message="done", exit_code=0)
 
 
 class ToolConnection(ScriptedConnection):
@@ -635,7 +635,7 @@ async def test_cancelled_disconnected_tool_does_not_leak_into_resumed_or_next_as
                     await asyncio.gather(call, return_exceptions=True)
                     cancelled.set()
                 if finish_before_reconnect:
-                    return InitialTaskResult(
+                    return CodingResult(
                         session_id="session-1", last_message="timed out", exit_code=124
                     )
             return await ToolCallingExecutor().execute(task, secret, tool_caller=tool_caller)
@@ -816,7 +816,7 @@ async def test_completed_disconnected_executor_is_journaled_before_recovery(tmp_
         async def execute(self, task, secret=None, *, tool_caller=None):
             if fails:
                 raise RuntimeError("push-secret was echoed")
-            return InitialTaskResult(session_id="session", last_message="push-secret", exit_code=0)
+            return CodingResult(session_id="session", last_message="push-secret", exit_code=0)
 
     written = asyncio.Event()
 
@@ -1052,7 +1052,7 @@ async def test_mcp_shutdown_consumes_late_tool_response_before_delivering_result
                     await connection.tool_ready.wait()
                 await asyncio.gather(request, return_exceptions=True)
             closed.set()
-            return InitialTaskResult(
+            return CodingResult(
                 session_id="session-1", last_message="Codex timed out", exit_code=124
             )
 
@@ -1069,6 +1069,6 @@ async def test_mcp_shutdown_consumes_late_tool_response_before_delivering_result
     messages = sent_items(connection.sent)
     assert sum(isinstance(message, FlowToolRequest) for message in messages) == 1
     terminals = [message for message in messages if isinstance(message, ExecuteResult)]
-    assert len(terminals) == 1 and isinstance(terminals[0].result, InitialTaskResult)
+    assert len(terminals) == 1 and isinstance(terminals[0].result, CodingResult)
     assert terminals[0].result.exit_code == 124
     assert session.load().acknowledged

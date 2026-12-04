@@ -15,13 +15,13 @@ from app.contracts.protocol import (
     AcceptStopArguments,
     Assignment,
     AssignmentArguments,
+    CodingResult,
+    CodingTask,
     ExecutionStopped,
     Failed,
     FlowToolArguments,
     FlowToolRequest,
     Heartbeat,
-    InitialTask,
-    InitialTaskResult,
     RecoveryDescriptor,
     Registered,
     ServerMessage,
@@ -64,7 +64,7 @@ from tests.test_worker_handler import (
     sent_items,
     terminal_items,
 )
-from tests.test_worker_handler import queued_initial as queued_initial  # noqa: PLC0414
+from tests.test_worker_handler import queued_coding as queued_coding  # noqa: PLC0414
 from tests.test_worker_workspaces import managed_seed
 from tests.test_workspace_inventory import merged_business
 from tests.wire import worker_message
@@ -78,7 +78,7 @@ def assignment():
         assignment_token="token",
         workspace="a" * 32,
         generation=1,
-        task=InitialTask(
+        task=CodingTask(
             flow_id=1,
             attempt_id=1,
             repo="owner/repo",
@@ -214,7 +214,7 @@ async def test_reconnection_during_stop_joins_executor_and_preserves_original_re
                 cleaning.set()
                 await release.wait()
             # Returning during cancellation cleanup is not a successful job result.
-            return InitialTaskResult(session_id="session", last_message="cancelled", exit_code=0)
+            return CodingResult(session_id="session", last_message="cancelled", exit_code=0)
 
     state, executor = ExecutionState(tmp_path, 1), Executor()
     owner = WorkerExecution(worker_id="w", executor=executor, state=state)
@@ -734,9 +734,9 @@ async def test_stop_without_ack_reuses_workspace_and_reconnect_ack_preserves_new
 
 
 async def test_stop_wakes_assignment_waiting_for_missing_a(
-    store, queued_initial, monkeypatch, recording_resources, server_runtime,
+    store, queued_coding, monkeypatch, recording_resources, server_runtime,
 ):
-    flow, job = queued_initial
+    flow, job = queued_coding
     waiting, command = asyncio.Event(), asyncio.Event()
 
     class MissingAcceptSocket(ScriptedSocket):

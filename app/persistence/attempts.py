@@ -41,12 +41,11 @@ class AttemptStore(Repository):
             ).fetchall()
 
     def session_worker(self, attempt_id: int) -> str | None:
-        """Read the coding assignment that owned this Attempt, even after the Flow rebinds."""
+        """Resolve the session owner, falling back to the worker that initialized its workspace."""
         with self._db.connection() as connection:
             row = connection.execute(
                 "SELECT assigned_worker_id FROM jobs WHERE attempt_id=%s AND kind IN ('initial','coding','revision')"
-                " AND assigned_worker_id IS NOT NULL ORDER BY"
-                " (payload->>'workspace_only' IS DISTINCT FROM 'true') DESC, id DESC LIMIT 1", (attempt_id,),
+                " AND assigned_worker_id IS NOT NULL ORDER BY (kind='initial'), id DESC LIMIT 1", (attempt_id,),
             ).fetchone()
         return row["assigned_worker_id"] if row else None
 

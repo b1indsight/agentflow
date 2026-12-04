@@ -207,7 +207,6 @@ class RepositoryPage(ConsoleModel):
 
 
 class JobSummary(ConsoleModel):
-    workspace_only: bool = Field(default=False, exclude_if=lambda value: not value)
     id: int
     flow_id: int
     attempt_id: int

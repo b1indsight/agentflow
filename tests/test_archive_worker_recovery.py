@@ -6,8 +6,8 @@ from uuid import UUID, uuid4
 
 from app.contracts.protocol import (
     AssignmentArguments,
-    InitialTask,
-    InitialTaskResult,
+    CodingResult,
+    CodingTask,
     Registered,
     RevisionTask,
     StopAccepted,
@@ -93,7 +93,7 @@ async def test_modern_merge_stops_original_worker_before_reusing_only_its_genera
         sibling.record_received(AssignmentArguments(
             job_id=sibling_job.id, flow_id=other.flow_id, assignment_token="other-token",
             workspace=other.slot_id, generation=other.generation,
-            task=InitialTask(
+            task=CodingTask(
                 flow_id=other.flow_id, attempt_id=1, repo=flow.repo, issue_number=9000,
                 task_content="Sibling", branch="flow/sibling",
             ),
@@ -102,7 +102,7 @@ async def test_modern_merge_stops_original_worker_before_reusing_only_its_genera
         sibling.bind_workspace(other)
         sibling.record_terminal(Succeeded(
             job_id=sibling_job.id, assignment_token="other-token",
-            result=InitialTaskResult(session_id="sibling-session", last_message="", exit_code=0),
+            result=CodingResult(session_id="sibling-session", last_message="", exit_code=0),
         ))
         sibling.acknowledge(sibling_job.id, JobState.DONE)
         sibling.reconcile_acknowledgement()

@@ -21,8 +21,6 @@ from app.contracts.protocol import (
     CodingTask,
     ExecutionResult,
     ExecutionTask,
-    InitialTask,
-    InitialTaskResult,
     PushSecret,
     RevisionExecutionRecord,
     RevisionTask,
@@ -134,11 +132,9 @@ class WorkerExecutor:
                 agent = self.allowed_agents.get(task.coding_agent)
             if agent is None:
                 raise ValueError(f"coding agent {task.coding_agent} is not authorized on this worker")
-            if isinstance(task, (InitialTask, CodingTask)):
-                result: CodingResult | InitialTaskResult | RevisionTaskResult
+            if isinstance(task, CodingTask):
+                result: CodingResult | RevisionTaskResult
                 result = await self._code(task, secret, tool_caller, agent)
-                if isinstance(task, InitialTask):
-                    result = InitialTaskResult.model_validate(result.model_dump(exclude={"kind"}))
             else:
                 result = await self._revision(task, secret, agent)
         finally:
@@ -191,26 +187,20 @@ class WorkerExecutor:
         return capability
 
     async def _code(
-        self, task: CodingTask | InitialTask, secret: AssignmentSecret | None, tool_caller: FlowToolCaller, agent: CodingAgent,
+        self, task: CodingTask, secret: AssignmentSecret | None, tool_caller: FlowToolCaller, agent: CodingAgent,
     ) -> CodingResult:
         if task.repo_identity != f"{self.worker_id}:{task.repo}":
             return _vcs_failure(None, "", "binding", "repo identity does not match worker")
         try:
             assignment = self.state.assignment
             if assignment is None or assignment.task != task:
-                raise VcsVerificationError("binding", "initial assignment target is missing")
+                raise VcsVerificationError("binding", "coding assignment target is missing")
             model = assignment.model
             effort = assignment.effort
             capability = await self._credentials(secret, task.repo, assignment)
-            if task.kind == "coding" or task.previous_head_sha:
-                binding = self.workspaces.lookup(task.repo, task.flow_id)
-                if (binding.slot_id, binding.generation) != (assignment.workspace, assignment.generation):
-                    raise VcsVerificationError("binding", "continuation workspace changed")
-            else:
-                binding = await self.workspaces.claim(
-                    task.repo, task.flow_id, assignment.workspace, assignment.generation,
-                    base_branch=task.base_branch, remote=task.remote, push_token=capability,
-                )
+            binding = self.workspaces.lookup(task.repo, task.flow_id)
+            if (binding.slot_id, binding.generation) != (assignment.workspace, assignment.generation):
+                raise VcsVerificationError("binding", "coding workspace changed")
             self.state.bind_workspace(binding)
             workspace = self.workspaces.path(binding)
             pending_work = ""

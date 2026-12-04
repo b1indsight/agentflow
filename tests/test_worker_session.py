@@ -12,11 +12,11 @@ from pydantic import JsonValue, SecretStr, ValidationError
 from app.contracts.protocol import (
     AssignmentArguments,
     AssignmentSecret,
+    CodingResult,
+    CodingTask,
     ExecutionResult,
     ExecutionStopped,
     FlowToolResponse,
-    InitialTask,
-    InitialTaskResult,
     PushSecret,
     RecoveryDecision,
     ResultAcceptance,
@@ -42,7 +42,7 @@ def _assignment(
         assignment_token="assignment-1",
         workspace=workspace,
         generation=generation,
-        task=InitialTask(
+        task=CodingTask(
             flow_id=flow_id,
             attempt_id=7,
             repo="owner/repo",
@@ -70,7 +70,7 @@ def test_journal_persists_terminal_result_until_ack(tmp_path: Path) -> None:
     terminal = Succeeded(
         job_id=assignment.job_id,
         assignment_token=assignment.assignment_token,
-        result=InitialTaskResult(session_id="session-1", last_message="done", exit_code=0),
+        result=CodingResult(session_id="session-1", last_message="done", exit_code=0),
     )
     journal.record_terminal(terminal)
 
@@ -217,7 +217,7 @@ def _previous_journal(
         content = {
             "type": "succeeded",
             "result": {
-                "kind": "initial",
+                "kind": "coding",
                 "session_id": "session-1",
                 "last_message": "done",
                 "exit_code": 0,
@@ -440,7 +440,7 @@ async def test_owner_reuses_tool_future_and_matches_original_item(tmp_path: Path
 
     async def execute(*args: object, **kwargs: object) -> ExecutionResult:
         await blocked.wait()
-        return InitialTaskResult(session_id="s", last_message="done", exit_code=0)
+        return CodingResult(session_id="s", last_message="done", exit_code=0)
 
     executor.execute.side_effect = execute
     owner = WorkerExecution(worker_id="worker", executor=executor, state=state)

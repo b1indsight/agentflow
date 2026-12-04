@@ -57,8 +57,7 @@ class JobStore(Repository):
             return (
                 connection.cursor(row_factory=class_row(Job))
                 .execute(
-                    "SELECT * FROM jobs WHERE flow_id=%s AND kind IN ('initial','coding','revision')"
-                    " AND payload->>'workspace_only' IS DISTINCT FROM 'true'"
+                    "SELECT * FROM jobs WHERE flow_id=%s AND kind IN ('coding','revision')"
                     " AND attempt_id=(SELECT current_attempt_id FROM flows WHERE id=jobs.flow_id)"
                     " AND (state='running' OR started_at IS NOT NULL OR result_received_at IS NOT NULL)"
                     " AND NOT (started_at IS NULL AND COALESCE("
@@ -124,8 +123,6 @@ class JobStore(Repository):
         The caller locks the workflow before any job writes, or supplies a Flow
         created in the same transaction. This method never reacquires those locks.
         """
-        if kind is JobKind.INITIAL:
-            payload = {**(payload or {}), "workspace_only": True}
         if kind is JobKind.INFERENCE:
             raise ValueError("use enqueue_inference to freeze an inference call")
         if (source_job_id is None) != (source_key is None):
@@ -226,7 +223,7 @@ class JobStore(Repository):
         """Keep checkout and delivery on the same controller-selected branch across dispatch retries."""
         with self._db.connection() as connection:
             row = connection.execute(
-                "UPDATE jobs SET payload=jsonb_set(payload,'{base_branch}',"
+                "UPDATE jobs SET payload=jsonb_set(COALESCE(payload,'{}'::jsonb),'{base_branch}',"
                 " to_jsonb(COALESCE(payload->>'base_branch',%s::text)))"
                 " WHERE id=%s AND state='running' AND assignment_token=%s"
                 " RETURNING payload->>'base_branch' AS branch",
