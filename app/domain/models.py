@@ -317,6 +317,16 @@ class Job(BaseModel):
         return self.flow_id
 
 
+class WorkspaceBinding(BaseModel):
+    """Non-secret allocation fence carried by the assignment journal."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    repository: str
+    slot_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    flow_id: int = Field(gt=0)
+    generation: int = Field(gt=0)
+
+
 class WorkspaceDiff(BaseModel):
     """Disjoint text-line counts relative to the workspace's allocation baseline."""
 
@@ -324,6 +334,14 @@ class WorkspaceDiff(BaseModel):
     added: int = Field(ge=0, strict=True)
     deleted: int = Field(ge=0, strict=True)
     modified: int = Field(ge=0, strict=True)
+
+
+MAX_WORKSPACE_DIFF_BYTES = 8 * 1024 * 1024
+
+
+class WorkspacePatch(BaseModel):
+    counts: WorkspaceDiff
+    patch: str = Field(max_length=MAX_WORKSPACE_DIFF_BYTES)
 
 
 class WorkspaceInventory(BaseModel):

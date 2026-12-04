@@ -22,12 +22,14 @@ const MAX_TOKEN_LINE = 65536;
 export default function DiffWindow({
   text,
   stateKey,
+  cards = false,
   path,
   fallback = <p>没有文本差异。</p>,
 }: {
   text: string;
   stateKey: string;
   path?: string;
+  cards?: boolean;
   fallback?: ReactNode;
 }) {
   const files = useMemo(() => {
@@ -54,6 +56,34 @@ export default function DiffWindow({
       return [];
     }
   }, [text, path]);
+  if (cards && files.length) {
+    const patches = text.split(/^(?=diff --git )/m);
+    return files.map((file, index) => {
+      const patch = patches[index];
+      const rename = /^rename from (.+)\nrename to (.+)$/m.exec(patch);
+      // Metadata-only patches lack ---/+++ headers. Match both copies of the
+      // path because Git leaves ordinary spaces unquoted in its diff header.
+      const samePath = /^diff --git a\/(.+) b\/\1\n/.exec(patch);
+      const title = rename
+        ? `${rename[1]} → ${rename[2]}`
+        : (samePath?.[1] ??
+          (file.newPath === "/dev/null" ? file.oldPath : file.newPath));
+      return (
+        <article className="workspace-diff-card" key={index}>
+          <h3 className="diff-file-path">{title}</h3>
+          {file.hunks.length ? (
+            <FileDiffWindow
+              file={file}
+              stateKey={`${stateKey}-${index}`}
+              showPath={false}
+            />
+          ) : (
+            <pre>{patch}</pre>
+          )}
+        </article>
+      );
+    });
+  }
   if (
     !files.length ||
     files.some((file) => !file.hunks.some((hunk) => hunk.changes.length))

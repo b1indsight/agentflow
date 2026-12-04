@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import subprocess
 from collections.abc import Callable
 from functools import partial
 from typing import TYPE_CHECKING
@@ -19,10 +20,13 @@ from app.contracts.protocol import (
     ServerMessageUnion,
     WorkerMessage,
     WorkerMessageUnion,
+    WorkspaceDiffQuery,
+    WorkspaceDiffResult,
     message_header,
     result_header,
 )
 from app.worker.execution.lifecycle import PendingToolCall, WorkerExecution, WorkerProtocolError
+from app.worker.execution.vcs import VcsVerificationError
 
 if TYPE_CHECKING:
     from app.worker.runtime import WorkerRuntime
@@ -41,12 +45,13 @@ class WorkerBusinessCallbacks:
         self.session, self.runtime = session, runtime
         self.ready = ready
         self.pending: dict[int, PendingToolCall] = {}
-        self._queries: dict[asyncio.Task[ConversationResult | CatalogResult], str | None] = {}
+        self._queries: dict[asyncio.Task[ConversationResult | CatalogResult | WorkspaceDiffResult], str | None] = {}
 
     def bind(self, routes: Dispatcher[ServerMessageUnion]) -> None:
         self.routes = routes
         routes.register("worker.history", ConversationQuery, self.on_history)
         routes.register("worker.model_catalog", CatalogQuery, self.on_catalog)
+        routes.register("worker.workspace_diff", WorkspaceDiffQuery, self.on_workspace_diff)
         routes.before_wait(self.prepare)
 
     async def on_history(self, call: ConversationQuery, message: ServerMessageUnion) -> None:
@@ -59,6 +64,27 @@ class WorkerBusinessCallbacks:
         task = asyncio.create_task(self._read_history(call))
         self._queries[task] = message.connection_epoch
         task.add_done_callback(self._query_completed)
+
+    async def on_workspace_diff(self, call: WorkspaceDiffQuery, message: ServerMessageUnion) -> None:
+        if not self.ready() or len(self._queries) >= 2:
+            await self._send_query(WorkspaceDiffResult(**result_header(call.message_id), method=call.method,
+                                                       error="query_busy"), message.connection_epoch)
+            return
+        task = asyncio.create_task(self._read_workspace_diff(call))
+        self._queries[task] = message.connection_epoch
+        task.add_done_callback(self._query_completed)
+
+    async def _read_workspace_diff(self, call: WorkspaceDiffQuery) -> WorkspaceDiffResult:
+        try:
+            result = await self.runtime.workspaces.diff(call.binding)
+            if result is not None:
+                counts, patch = result
+                return WorkspaceDiffResult(**result_header(call.message_id), method=call.method,
+                                           counts=counts, patch=bytes(patch))
+        except (OSError, VcsVerificationError, subprocess.CalledProcessError):
+            # Ownership and filesystem failures are local to this read.
+            pass
+        return WorkspaceDiffResult(**result_header(call.message_id), method=call.method, error="workspace_unavailable")
 
     async def on_catalog(self, call: CatalogQuery, message: ServerMessageUnion) -> None:
         if not self.ready() or len(self._queries) >= 2:
@@ -73,7 +99,7 @@ class WorkerBusinessCallbacks:
         return CatalogResult(**result_header(call.message_id), method=call.method,
                              catalogs=await self.runtime.discover_catalogs())
 
-    def _query_completed(self, task: asyncio.Task[ConversationResult | CatalogResult]) -> None:
+    def _query_completed(self, task: asyncio.Task[ConversationResult | CatalogResult | WorkspaceDiffResult]) -> None:
         if not task.cancelled():
             task.exception()
         self.session.wake()
@@ -90,7 +116,7 @@ class WorkerBusinessCallbacks:
                 **result_header(call.message_id), method="worker.history", error=error.code
             )
 
-    async def _send_query(self, result: ConversationResult | CatalogResult, epoch: str | None) -> None:
+    async def _send_query(self, result: ConversationResult | CatalogResult | WorkspaceDiffResult, epoch: str | None) -> None:
         await self.session.send(
             WorkerMessage(
                 **message_header(epoch), control=None, payload=[result]

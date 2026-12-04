@@ -37,16 +37,18 @@ from app.domain.inference_models import (
     InferenceTask,
 )
 from app.domain.models import (
+    MAX_WORKSPACE_DIFF_BYTES,
     CodingBackend,
     FeedbackRef,
     RevisionCodingOutput,
     VcsKind,
+    WorkspaceBinding,
     WorkspaceDiff,
     WorkspaceInventory,
 )
 from app.domain.review_models import ReviewFeedback
 
-PROTOCOL_VERSION: Literal[38] = 38
+PROTOCOL_VERSION: Literal[40] = 40
 MAX_PAYLOAD_ITEMS = 32
 MessageId = Annotated[str, Field(strict=True, pattern=r"^[0-9a-f]{32}$")]
 ConnectionEpoch = Annotated[str, Field(strict=True, min_length=1, max_length=64)]
@@ -158,7 +160,7 @@ ExecutionTask = Annotated[
 
 
 class CodingTaskResult(ProtocolModel):
-    # Omitting absent snapshots keeps historical result receipts and their digests unchanged.
+    # Omit absent counts to preserve the digest of historical receipts.
     workspace_diff: WorkspaceDiff | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
@@ -478,6 +480,31 @@ class RenewPushCredentialResult(ToolResult):
         return self
 
 
+class WorkspaceDiffQuery(ToolCall):
+    method: Literal["worker.workspace_diff"]
+    binding: WorkspaceBinding
+
+
+class WorkspaceDiffResult(ToolResult):
+    """Return the existing line counts and bounded Git bytes for a live read."""
+
+    model_config = ConfigDict(ser_json_bytes="base64", val_json_bytes="base64")
+
+    method: Literal["worker.workspace_diff"]
+    counts: WorkspaceDiff | None = None
+    patch: bytes | None = Field(default=None, max_length=MAX_WORKSPACE_DIFF_BYTES)
+    error: Literal["workspace_unavailable", "query_busy"] | None = None
+
+    @model_validator(mode="after")
+    def _one_outcome(self) -> Self:
+        if self.error is None:
+            if self.counts is None or self.patch is None:
+                raise ValueError("workspace diff requires counts and patch")
+        elif self.counts is not None or self.patch is not None:
+            raise ValueError("failed workspace diff cannot contain counts or patch")
+        return self
+
+
 class FileQuery(ToolCall):
     method: Literal["worker.file_read"]
     file_id: FileId
@@ -718,11 +745,11 @@ class FlowToolResponse(ToolResult):
 # The two fixed packages, grouped by receiving endpoint. Each alias is
 # the only list of its members; directional parsing and _FIXED_METHODS derive from them.
 type WorkerCalls = (
-    Assignment | StopExecution | ConversationQuery | FileQuery | InferenceRequest
+    Assignment | StopExecution | ConversationQuery | WorkspaceDiffQuery | FileQuery | InferenceRequest
     | RecoveryRejected | RepositoryDemand | CatalogQuery | SyncSkills | ArchiveAmpThread
 )
 type WorkerResults = (
-    ExecuteResult | StopResult | ConversationResult | FileResult | InferenceResult | ProvisionResult
+    ExecuteResult | StopResult | ConversationResult | WorkspaceDiffResult | FileResult | InferenceResult | ProvisionResult
     | CatalogResult
 )
 type ServerCalls = Started | AcceptResultRequest | AcceptStop | FileRegister | FlowSearchCall | RenewPushCredential
@@ -804,7 +831,7 @@ class Message[Payload: ToolCall | ToolResult](ProtocolModel):
     performs static checks only; receipt ACKs confer no business completion or authority.
     """
 
-    protocol_version: Literal[38]
+    protocol_version: Literal[40]
     message_id: MessageId
     connection_epoch: ConnectionEpoch | None
     ack: StrictBool
@@ -1022,7 +1049,7 @@ def accept_stop_id(receipt_id: MessageId) -> MessageId:
 
 
 class MessageHeader(TypedDict):
-    protocol_version: Literal[38]
+    protocol_version: Literal[40]
     message_id: MessageId
     connection_epoch: str | None
     ack: bool

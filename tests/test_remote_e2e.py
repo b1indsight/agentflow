@@ -257,7 +257,7 @@ async def test_cancel_unreceived_dispatch_after_worker_restart(store, remote_flo
         assert stops == [intent.fence()]
 
 
-async def test_console_detail_keeps_the_completed_workspace_snapshot(store, remote_flow):
+async def test_console_reads_live_diff_and_keeps_only_completed_counts(store, remote_flow):
     # Later local edits and disconnects must not change the last completed execution's counts.
     flow, server, _, worker, agent = remote_flow
     issuer = AccessIssuer()
@@ -273,7 +273,16 @@ async def test_console_detail_keeps_the_completed_workspace_snapshot(store, remo
             await wait_until(lambda: store.flows.get_flow(flow.id).state is FlowState.REVIEW)
             (_, repo), = agent.started
             (repo / "draft").write_text("one\ntwo\n")
+            response = await http.get(f"{endpoint}/workspace-diff")
+            assert response.status_code == 200, response.text
+            live = response.json()
+            assert live["counts"] == {"added": 2, "deleted": 0, "modified": 1}
+            assert "diff --git a/draft b/draft" in live["patch"] and "+two\n" in live["patch"]
+        assert (await http.get(f"{endpoint}/workspace-diff")).status_code == 503
         assert (await http.get(endpoint)).json()["workspace_diff"] == {"added": 0, "deleted": 0, "modified": 1}
+        assert store.flows.release_flow_execution(flow.id)
+        assert (await http.get(f"{endpoint}/workspace-diff")).status_code == 410
+        assert (await http.get(endpoint)).json()["workspace_diff"]["modified"] == 1
 
 
 @pytest.mark.parametrize("remote_flow", ["codex", "amp"], indirect=True)

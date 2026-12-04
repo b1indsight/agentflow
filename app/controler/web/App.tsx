@@ -75,6 +75,8 @@ import type {
 import { SavedDetails, WindowList } from "./windowing";
 import { focusableControls } from "./focus";
 
+const diffTab = { id: "workspace-diff", name: "分支差异" };
+const WorkspaceDiffViewer = lazy(() => import("./WorkspaceDiffViewer"));
 const FileViewer = lazy(() => import("./FileViewer"));
 const recordedAgent = (agent: CodingAgent | null) =>
   agent ? agentLabels[agent] : "未记录";
@@ -151,7 +153,7 @@ const route = () => {
   const base = flowTabs.find(
     ({ value }) => value === (m?.[2] ?? "conversation"),
   );
-  const fileId = m?.[2]?.match(/^file-([0-9a-f]{32})$/)?.[1];
+  const fileId = m?.[2]?.match(/^file-([0-9a-f]{32}|workspace-diff)$/)?.[1];
   const tab: Tab = fileId ? `file-${fileId}` : (base?.value ?? "conversation");
   return {
     settings: location.hash === "#settings",
@@ -562,10 +564,22 @@ function DetailPanel({
     };
   }, []);
   const acceptedVersion = useRef(-1);
+  const [liveCounts, setLiveCounts] =
+    useState<FlowDetail["workspace_diff"]>(null);
+  const [diffRead, setDiffRead] = useState(0);
   const acceptDetail = (value: FlowDetail) => {
     if (value.state_version < acceptedVersion.current) return;
     acceptedVersion.current = value.state_version;
-    if (mounted.current) setFlow(value);
+    if (mounted.current) {
+      setFlow(value);
+      if (
+        value.state_version !== freshFlow?.state_version ||
+        value.workspace_diff?.added !== freshFlow?.workspace_diff?.added ||
+        value.workspace_diff?.deleted !== freshFlow?.workspace_diff?.deleted ||
+        value.workspace_diff?.modified !== freshFlow?.workspace_diff?.modified
+      )
+        setLiveCounts(null);
+    }
     onChanged(value);
   };
   const submit = async (action: "archive" | "resume" | "retry") => {
@@ -1021,7 +1035,13 @@ function DetailPanel({
                   </a>
                 )}
                 {freshFlow?.workspace_diff && (
-                  <WorkspaceDiff counts={freshFlow.workspace_diff} />
+                  <WorkspaceDiff
+                    counts={liveCounts ?? freshFlow.workspace_diff}
+                    onOpen={() => {
+                      setDiffRead((n) => n + 1);
+                      openFile(diffTab);
+                    }}
+                  />
                 )}
               </span>
             </div>
@@ -1359,7 +1379,10 @@ function DetailPanel({
                 : index !== -1
                   ? "inline"
                   : null;
-            const loading = <p role="status">正在加载文件查看器…</p>;
+            const inPane = (content: ReactNode) =>
+              target && target !== "inline"
+                ? createPortal(content, target)
+                : content;
             return (
               <section
                 key={file.id}
@@ -1373,17 +1396,24 @@ function DetailPanel({
                 tabIndex={0}
               >
                 <Suspense
-                  fallback={
-                    target && target !== "inline"
-                      ? createPortal(loading, target)
-                      : loading
-                  }
+                  fallback={inPane(<p role="status">正在加载文件查看器…</p>)}
                 >
-                  <FileViewer
-                    linkId={file.id}
-                    filename={file.name}
-                    target={target}
-                  />
+                  {file.id === diffTab.id ? (
+                    target &&
+                    inPane(
+                      <WorkspaceDiffViewer
+                        key={`${diffRead}-${freshFlow?.state_version}`}
+                        flowId={id}
+                        onCounts={setLiveCounts}
+                      />,
+                    )
+                  ) : (
+                    <FileViewer
+                      linkId={file.id}
+                      filename={file.name}
+                      target={target}
+                    />
+                  )}
                 </Suspense>
               </section>
             );
