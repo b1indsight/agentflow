@@ -35,7 +35,7 @@ from app.github import repositories as repo_api
 from app.persistence.records import required
 from app.persistence.settings import SettingsStore, TextSetting
 from app.worker.config import WorkerSettings
-from app.worker.execution import skills
+from app.worker.execution import skill
 from app.worker.execution.credentials import git_credential_environment
 from app.worker.execution.vcs import VcsVerificationError, _required_stdout
 from app.worker.runtime import WorkerRuntime
@@ -258,7 +258,7 @@ async def test_cancel_unreceived_dispatch_after_worker_restart(store, remote_flo
         assert stops == [intent.fence()]
 
 
-async def test_console_detail_keeps_the_completed_workspace_snapshot(store, remote_flow):
+async def test_console_reads_live_diff_and_keeps_only_completed_counts(store, remote_flow):
     # Later local edits and disconnects must not change the last completed execution's counts.
     flow, server, _, worker, agent = remote_flow
     issuer = AccessIssuer()
@@ -274,7 +274,16 @@ async def test_console_detail_keeps_the_completed_workspace_snapshot(store, remo
             await wait_until(lambda: store.flows.get_flow(flow.id).state is FlowState.REVIEW)
             (_, repo), = agent.started
             (repo / "draft").write_text("one\ntwo\n")
+            response = await http.get(f"{endpoint}/workspace-diff")
+            assert response.status_code == 200, response.text
+            live = response.json()
+            assert live["counts"] == {"added": 2, "deleted": 0, "modified": 1}
+            assert "diff --git a/draft b/draft" in live["patch"] and "+two\n" in live["patch"]
+        assert (await http.get(f"{endpoint}/workspace-diff")).status_code == 503
         assert (await http.get(endpoint)).json()["workspace_diff"] == {"added": 0, "deleted": 0, "modified": 1}
+        assert store.flows.release_flow_execution(flow.id)
+        assert (await http.get(f"{endpoint}/workspace-diff")).status_code == 410
+        assert (await http.get(endpoint)).json()["workspace_diff"]["modified"] == 1
 
 
 @pytest.mark.parametrize("remote_flow", ["codex", "amp"], indirect=True)
@@ -319,7 +328,7 @@ async def test_control_gateway_and_worker_client_complete_one_remote_job(store, 
         # reach the worker and retire its durable journal, independently of inventory.
         await wait_until(lambda: worker.executions[flow.id].state.load().acknowledged)
         state = worker.executions[flow.id].state
-        assert state.assignment is None and state.path.is_file()
+        assert state.assignment is None and state.load() is not None
         journal = state.load()
         assert journal.terminal.result.delivery_receipt.status == "prepared"
 
@@ -489,7 +498,7 @@ def skill_repository(tmp_path, monkeypatch):
     _git("commit", "-m", "publish skill", cwd=publisher)
     config = source / "gitconfig"
     config.write_text(f'[url "{publisher.as_uri()}"]\n insteadOf = https://github.com/owner/skills.git\n')
-    monkeypatch.setattr("app.worker.execution.skills._vcs_environment",
+    monkeypatch.setattr("app.worker.execution.skill._vcs_environment",
                         lambda: _vcs_environment() | {"GIT_CONFIG_GLOBAL": str(config)})
     monkeypatch.setattr(RecordingGitHub, "repository_read_token", AsyncMock(return_value=SecretStr("read")))
     return publisher
@@ -499,7 +508,7 @@ async def test_install_uses_local_skills_and_sync_retains_the_last_snapshot(tmp_
     workspace = tmp_path / "project"
     links = workspace / ".agents/skills"
     links.mkdir(parents=True)
-    cache = skills.SkillSnapshots(lambda: tmp_path, lambda: [workspace])
+    cache = skill.SkillSnapshots(tmp_path, lambda: tmp_path, lambda: [workspace])
     source = SkillRepositorySource(repository="owner/skills", token=SecretStr("read"))
     await cache.sync(source)
     unrelated = tmp_path / "skill-repositories" / ("0" * 40)
@@ -509,15 +518,15 @@ async def test_install_uses_local_skills_and_sync_retains_the_last_snapshot(tmp_
     _git("commit", "-am", "B", cwd=skill_repository)
 
     # A cold worker with a warm disk can start selection while the publisher is unreachable.
-    cache = skills.SkillSnapshots(lambda: tmp_path, lambda: [workspace])
+    cache = skill.SkillSnapshots(tmp_path, lambda: tmp_path, lambda: [workspace])
     resume = asyncio.Event()
-    clone = skills.clone_skills
+    clone = skill.clone_skills
 
     async def blocked(*args):
         await resume.wait()
         return await clone(*args)
 
-    monkeypatch.setattr(skills, "clone_skills", blocked)
+    monkeypatch.setattr(skill, "clone_skills", blocked)
     refresh = cache.sync(source)
     async with asyncio.timeout(5), cache.acquire() as a:
         assert (a / "style/SKILL.md").read_text() == original
@@ -529,7 +538,7 @@ async def test_install_uses_local_skills_and_sync_retains_the_last_snapshot(tmp_
     # Restart through an alias of the parent (e.g. /var vs /private/var on macOS).
     alias = tmp_path / "worker-path-alias"
     alias.symlink_to(tmp_path, target_is_directory=True)
-    cache = skills.SkillSnapshots(lambda: alias, lambda: [alias / workspace.name])
+    cache = skill.SkillSnapshots(tmp_path, lambda: alias, lambda: [alias / workspace.name])
     await cache.sync(source)
     with pytest.raises(VcsVerificationError, match="read credential unavailable"):
         await cache.sync(source.model_copy(update={"token": None}))

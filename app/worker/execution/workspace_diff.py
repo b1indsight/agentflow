@@ -1,22 +1,40 @@
 """Count changes in the live worktree without staging files or snapshotting jj's @."""
 
 import asyncio
-import re
 import shutil
 import subprocess
 import tempfile
+from io import BytesIO
 from pathlib import Path
 
 import anyio
 
-from app.domain.models import WorkspaceDiff
+from app.domain.models import MAX_WORKSPACE_DIFF_BYTES, WorkspaceDiff
 from app.worker.execution.vcs import VcsVerificationError, _required_stdout, _vcs_environment
 
-_HUNK = re.compile(rb"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@", re.MULTILINE)
+
+def _change_counts(patch: bytearray) -> WorkspaceDiff:
+    """Pair additions and deletions only within uninterrupted edits in a hunk."""
+    added = deleted = modified = 0
+    run_added = run_deleted = 0
+    in_hunk = False
+    for line in BytesIO(patch):
+        if in_hunk and line.startswith(b"+"):
+            added += 1
+            run_added += 1
+        elif in_hunk and line.startswith(b"-"):
+            deleted += 1
+            run_deleted += 1
+        elif not line.startswith(b"\\"):
+            modified += min(run_added, run_deleted)
+            run_added = run_deleted = 0
+            in_hunk = line.startswith(b"@@ ") or (in_hunk and line.startswith(b" "))
+    modified += min(run_added, run_deleted)
+    return WorkspaceDiff(added=added - modified, deleted=deleted - modified, modified=modified)
 
 
-async def workspace_diff(repo: Path, baseline: str) -> WorkspaceDiff:
-    """Compare the allocation commit to disk, pairing replaced lines per zero-context hunk."""
+async def workspace_diff(repo: Path, baseline: str) -> tuple[WorkspaceDiff, bytearray]:
+    """Compare the allocation commit to disk and return counts and a contextual patch."""
     async with asyncio.timeout(8):
         if (repo / ".git").exists():
             git_dir = await _required_stdout("workspace", "git", "rev-parse", "--absolute-git-dir", cwd=repo)
@@ -32,7 +50,7 @@ async def workspace_diff(repo: Path, baseline: str) -> WorkspaceDiff:
                                    str(private), cwd=repo)
             env = {**_vcs_environment(), "GIT_DIR": str(private), "GIT_WORK_TREE": str(repo),
                    "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(common / "objects")}
-            git = ["git", "-c", f"core.excludesFile={common / 'info/exclude'}"]
+            git = ["git", "-c", "core.quotePath=false", "-c", f"core.excludesFile={common / 'info/exclude'}"]
             index = Path(git_dir) / "index"
             if (repo / ".git").exists() and index.is_file():
                 await anyio.to_thread.run_sync(shutil.copyfile, index, private / "index")
@@ -42,13 +60,13 @@ async def workspace_diff(repo: Path, baseline: str) -> WorkspaceDiff:
                                     env=env, cwd=repo, stderr=subprocess.DEVNULL)
             async with await anyio.open_process(
                 [*git, "diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "--find-renames",
-                 "--no-color", "--unified=0", baseline, "--"], cwd=repo, env=env, stderr=subprocess.DEVNULL
+                 "--no-color", "--unified=10", baseline, "--"], cwd=repo, env=env, stderr=subprocess.DEVNULL
             ) as proc:
                 assert proc.stdout is not None
                 patch = bytearray()
                 try:
                     async for chunk in proc.stdout:
-                        if len(patch) + len(chunk) > 8 * 1024 * 1024:
+                        if len(patch) + len(chunk) > MAX_WORKSPACE_DIFF_BYTES:
                             raise VcsVerificationError("workspace", "diff exceeds preview limit")
                         patch.extend(chunk)
                     if await proc.wait():
@@ -56,11 +74,4 @@ async def workspace_diff(repo: Path, baseline: str) -> WorkspaceDiff:
                 finally:
                     if proc.returncode is None:
                         proc.kill()
-    added = deleted = modified = 0
-    for hunk in _HUNK.finditer(patch):
-        old, new = (int(size or b"1") for size in hunk.groups())
-        paired = min(old, new)
-        added += new - paired
-        deleted += old - paired
-        modified += paired
-    return WorkspaceDiff(added=added, deleted=deleted, modified=modified)
+    return _change_counts(patch), patch

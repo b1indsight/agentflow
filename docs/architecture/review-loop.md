@@ -75,7 +75,7 @@ worker 在绑定的工作区里调用 [`build_revision_prompt`](../../app/worker
 | `Previous summary` → `Coding start` | 上次修订摘要（可能为空）和 worker 实际同步到的编码基线。普通 `revise` 必须有编码基线，不能拿较早观察到的 PR head 代替；`answer` 只查本地提交，没有 `Coding start`。 |
 | `Review feedback` | 本轮认领的反馈版本。每项带 `item_id`、`version`、`comment_id`、作者和正文；有 diff 片段的行内意见还带文件、原提交和片段。网页单独追加任务时，此段显示 `(no inline items)`。 |
 | `Rules` → 输出要求 → 可选的 `Frozen PR context` | `answer` 只查证，不改码、不推送；`revise` 在原分支交付，并要求在编码里程碑报告进展。两者都要求返回 `summary`、`vcs_backend_used`、`addressed`、`deferred`、`needs_clarification`。只有任务带评审快照时才追加其 JSON。 |
-| `Current request` | 本轮要做什么，取 `RevisionTask.instruction`。这段在上下文标记外，始终可见。 |
+| `Current request` | 本轮要做什么，取 `RevisionTask.instruction`。这段在提示词的上下文标记外，会话界面将标题和正文一起收入「修订上下文」，展开后可见。 |
 
 [执行器](../../app/worker/execution/executor.py#L321-L371)把 prompt、工作目录和 `RevisionCodingOutput` 的 JSON Schema 一起交给编码后端；图片通过执行上下文传入。[Codex](../../app/worker/codex/__init__.py#L204-L208)用 `--output-schema` 传文件，[Amp](../../app/worker/amp/__init__.py)把 schema 和附件说明放进折叠的上下文。普通修订优先 `resume` 原会话；没有会话 ID，或后端明确报告会话不可用且工作区复核通过时，才用同一 prompt `start` 新会话。
 

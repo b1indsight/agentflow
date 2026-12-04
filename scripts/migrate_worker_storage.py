@@ -1,0 +1,158 @@
+"""Offline import of a stopped worker's file-backed state into worker.sqlite3."""
+
+import argparse
+import json
+import os
+import re
+import sqlite3
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Annotated
+
+from pydantic import BaseModel, Field, JsonValue, TypeAdapter
+
+from app.contracts.files import FileId
+from app.worker.execution.skill import (
+    SKILL_COMMIT,
+    SKILL_LINKS,
+    latest_key,
+    link_prefix,
+    version_key,
+)
+from app.worker.execution.vcs import VcsVerificationError
+from app.worker.runtime import WorkerRootLock
+from app.worker.state.database import (
+    INFERENCE,
+    POOL_ROOT,
+    SLOTS,
+    WORKER_ID,
+    ExecutionStateError,
+    KeyValue,
+    save_execution,
+    transaction,
+)
+from app.worker.state.inventory import WorkspaceManifest
+from app.worker.state.record import ExecutionRecord
+
+
+class FileRegistration(BaseModel, extra="forbid"):
+    backend: str
+    source: dict[str, JsonValue]
+
+
+_LINKS = TypeAdapter(dict[FileId, FileRegistration])
+_SKILL_VERSIONS = TypeAdapter(dict[str, Annotated[str, Field(pattern=rf"^{SKILL_COMMIT.pattern}$")]])
+
+
+def _import_journals(db: sqlite3.Connection, root: Path) -> None:
+    directory = root / "journals"
+    legacy = root / "assignment-journal.json"
+    if directory.is_symlink() or (directory.exists() and not directory.is_dir()):
+        raise ExecutionStateError("invalid worker journal directory")
+    stat = root.stat()
+    identity = str(root.resolve()), stat.st_dev, stat.st_ino
+    paths = sorted(directory.iterdir()) if directory.exists() else []
+    if legacy.exists() or legacy.is_symlink():
+        raise ExecutionStateError(f"unsupported single-file worker journal at {legacy}")
+    for path in paths:
+        try:
+            if path.is_symlink() or not path.is_file():
+                raise ValueError("invalid journal file")
+            if re.fullmatch(r"\.flow-[1-9][0-9]*\.json\.[a-z0-9_]{8}", path.name):
+                continue
+            record = ExecutionRecord.model_validate_json(path.read_bytes())
+            if "version" not in record.model_fields_set or record.root_identity != identity:
+                raise ValueError("missing journal version or incorrect root identity")
+            if path.name != f"flow-{record.flow_id}.json":
+                raise ValueError("invalid journal filename")
+            save_execution(db, record)
+        except (OSError, ValueError) as error:
+            raise ExecutionStateError(f"invalid worker journal at {path}") from error
+
+
+def _read_file(path: Path) -> str | None:
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise ValueError(f"invalid worker record at {path}")
+    return path.read_text() if path.exists() else None
+
+
+def _import_kv(db: sqlite3.Connection, root: Path) -> None:
+    values: dict[str, str] = {}
+    worker_id = _read_file(root / ".worker-id")
+    if worker_id is not None:
+        values[WORKER_ID] = worker_id.strip()
+    raw = _read_file(root / "workspace-pool.json")
+    if raw is not None:
+        stat = root.stat()
+        try:
+            manifest = WorkspaceManifest.model_validate_json(raw)
+        except ValueError as error:
+            raise VcsVerificationError("workspace", "invalid workspace manifest") from error
+        manifest.validate_owner((str(root.resolve()), stat.st_dev, stat.st_ino), values.get(WORKER_ID))
+        values[WORKER_ID] = manifest.worker_id
+        values[POOL_ROOT] = json.dumps(manifest.root_identity)
+        if manifest.inference is not None:
+            values[INFERENCE] = manifest.inference.model_dump_json()
+        for slot in manifest.slots:
+            values[SLOTS + slot.slot_id] = slot.model_dump_json()
+
+    inference = root / "inference"
+    if inference.is_symlink() or (inference.exists() and not inference.is_dir()):
+        raise ValueError("invalid inference directory")
+    if inference.is_dir():
+        for directory in inference.iterdir():
+            if directory.is_symlink():
+                raise ValueError("invalid inference workspace")
+            versions = _read_file(directory / "skill-versions.json")
+            if versions is not None:
+                for repo, sha in _SKILL_VERSIONS.validate_json(versions).items():
+                    values[version_key(directory.name, repo)] = sha
+                    values[latest_key(directory.name)] = sha
+
+    for path in root.glob("skill-links-*.json"):
+        links = _read_file(path)
+        slot_id = path.stem.removeprefix("skill-links-")
+        if links is not None:
+            for name, target in SKILL_LINKS.validate_json(links).items():
+                values[link_prefix(slot_id) + name] = target
+    KeyValue.set_many(db, values)
+
+
+def _import_file_links(db: sqlite3.Connection, root: Path) -> None:
+    links = root / "file-links.json"
+    if links.is_symlink() or (links.exists() and not links.is_file()):
+        raise ValueError("invalid file links")
+    if links.exists():
+        for handle, item in _LINKS.validate_json(links.read_bytes()).items():
+            db.execute("INSERT INTO file_links VALUES (?, ?, ?)",
+                       (handle, item.backend, json.dumps(item.source, sort_keys=True)))
+
+
+def migrate(root: Path) -> None:
+    """Import the original root in place and publish the complete database exactly once."""
+    if root.is_symlink() or not root.is_dir():
+        raise ValueError("expected an existing worker root directory")
+    lock = WorkerRootLock(root)
+    lock.acquire()
+    try:
+        target = root / "worker.sqlite3"
+        if target.exists() or target.is_symlink():
+            raise FileExistsError(f"database already exists: {target}")
+        with TemporaryDirectory(dir=root) as staging:
+            with transaction(Path(staging), write=True) as db:
+                _import_journals(db, root)
+                _import_kv(db, root)
+                _import_file_links(db, root)
+            # Publish only after commit. A concurrent creator can never be overwritten.
+            os.link(Path(staging) / target.name, target)
+    finally:
+        lock.release()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("worker_root", type=Path, help="original directory used by the stopped worker")
+    try:
+        migrate(parser.parse_args().worker_root)
+    except (OSError, RuntimeError, ValueError, sqlite3.Error) as error:
+        parser.exit(1, f"{error}\n")

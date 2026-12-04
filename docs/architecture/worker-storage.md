@@ -1,0 +1,173 @@
+# Worker 需要持久化哪些数据？SQLite 适合存什么？
+
+每个 worker 在自己的根目录使用一份私有数据库 `worker.sqlite3`。数据库有三张表。
+
+| 表 | 保存内容 | 读写单位 |
+|---|---|---|
+| `kv` | worker ID、工作区库存、技能版本和安装记录 | 仓库槽位、各仓库的技能版本和每个已安装技能分别有自己的键。 |
+| `executions` | 原 Flow journal 的全部字段 | 以 `flow_id` 为主键。Job ID、状态、ACK、摘要、代次等各占一列，终态、停止回执、修订调用列表和工作区绑定等复合值各自存为 JSON。 |
+| `file_links` | 文件句柄、注册后端和来源身份 | 以句柄为主键，按来源索引查重。旧链接继续使用原句柄。 |
+
+数据库的事务范围是单次本地状态更新，进程锁仍覆盖整个 worker root。[数据库实现](../../app/worker/state/database.py)
+
+## 表结构和样本行
+
+以下 DDL 取自 `worker.sqlite3` 的 `sqlite_schema`。样本来自测试分配，路径和设备身份使用示例值。
+
+```sql
+CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+
+CREATE TABLE executions (
+    flow_id INTEGER PRIMARY KEY, job_id INTEGER NOT NULL, assignment_token TEXT NOT NULL,
+    state TEXT NOT NULL, result_digest TEXT, terminal TEXT, revision_phase TEXT,
+    fallback_consumed INTEGER NOT NULL, invocations TEXT NOT NULL, archive_task TEXT,
+    root_identity TEXT NOT NULL, acknowledged INTEGER NOT NULL, retire_after_ack INTEGER NOT NULL,
+    cleanup_verified INTEGER NOT NULL, workspace TEXT, selected_repository TEXT,
+    selected_workspace TEXT, selected_generation INTEGER, execution_nonce TEXT, stopped TEXT,
+    version INTEGER NOT NULL, coding_agent TEXT, deleted INTEGER NOT NULL DEFAULT 0 CHECK (deleted IN (0, 1))
+);
+
+CREATE INDEX executions_active ON executions(flow_id) WHERE deleted=0;
+
+CREATE TABLE file_links (handle TEXT PRIMARY KEY, backend TEXT NOT NULL, source TEXT NOT NULL);
+
+CREATE INDEX file_links_source ON file_links(source);
+```
+
+### kv · 键名与更新范围
+
+下表用 A 代表仓库槽位 ID，用 B 代表推理槽位 ID。实际键中的槽位 ID 是 32 位十六进制字符串。
+
+| key 示例 | value 示例（TEXT） | 更新时机 |
+|---|---|---|
+| `worker/id` | `worker-1` | 首次启动由配置写入；之后从同一 root 读取，用于连接认证与注册 |
+| `workspace/root` | `["/srv/worker",1,100]` | 库存初始化时记录路径、设备号和 inode |
+| `workspace/inference` | `{"slot_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","directory_identity":[1,101]}` | 登记推理槽位和实际目录身份 |
+| `workspace/slot/A` | 下方的槽位 JSON | 该槽位的分配代次、绑定、基线或释放证据变化 |
+| `skill/version/B/owner/skills` | `cccccccccccccccccccccccccccccccccccccccc` | 该技能仓库发布快照 |
+| `skill/latest/B` | `cccccccccccccccccccccccccccccccccccccccc` | 与该仓库版本一起提交，供清理时保留最近发布的快照 |
+| `skill/link/A/review` | `/srv/worker/inference/B/skill-repositories/<sha>/review` | 在槽位 A 安装或移除 review 技能 |
+
+`workspace/slot/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` 的完整值如下。同一槽位的绑定、代次和释放凭据一起提交。即使有 100 个槽位，更新其中一个的基线只写该槽位的一行；Flow 从一个槽位改绑到另一个时，同一事务更新这两个槽位。上报库存、核对目录和检查 Flow 唯一归属时仍会读取库存记录。
+
+```json
+{
+  "slot_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "repository": "owner/repo",
+  "generation": 1,
+  "binding": {
+    "repository": "owner/repo",
+    "slot_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "flow_id": 3,
+    "generation": 1
+  },
+  "baseline": null,
+  "relative_path": "workspaces/owner/repo/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "kind": "copy",
+  "directory_identity": [1, 102],
+  "release_job_id": null,
+  "release_assignment_token": null
+}
+```
+
+### executions · 一个 Flow 的完整行
+
+Flow 3 的 Job 5 已开始，结果尚未产生，ACK 标记为 0。下面按列名展示 SQLite 原始值。带引号的数组或对象是存入 TEXT 列的 JSON 字符串，裸 `null` 表示 SQL NULL。
+
+```json
+{
+  "flow_id": 3,
+  "job_id": 5,
+  "assignment_token": "assignment-1",
+  "state": "started",
+  "result_digest": null,
+  "terminal": null,
+  "revision_phase": null,
+  "fallback_consumed": 0,
+  "invocations": "[]",
+  "archive_task": null,
+  "root_identity": "[\"/srv/worker\", 1, 100]",
+  "acknowledged": 0,
+  "retire_after_ack": 0,
+  "cleanup_verified": 0,
+  "workspace": "{\"repository\": \"owner/repo\", \"slot_id\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"flow_id\": 3, \"generation\": 1}",
+  "selected_repository": "owner/repo",
+  "selected_workspace": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "selected_generation": 1,
+  "execution_nonce": "27679d5aa01d4a78b49943a51ed06ec0",
+  "stopped": null,
+  "version": 5,
+  "coding_agent": null,
+  "deleted": 0
+}
+```
+
+### file_links · 一个已注册文件
+
+同一来源再次注册可取回这个 handle。`source` 是 JSON 文本，记录文件路径、设备号和 inode。每个句柄都有登记的后端。
+
+```json
+{
+  "handle": "678d61588f54435db906606052333364",
+  "backend": "codex",
+  "source": "{\"device\": 1, \"inode\": 103, \"path\": \"/srv/worker/workspaces/owner/repo/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/README.md\"}"
+}
+```
+
+## 单个 worker 的持久化清单
+
+| 数据及数量口径 | 当前载体 | 重启后谁还需要它 |
+|---|---|---|
+| 根目录归属，每个 worker root 一份 | `worker/id` | 启动时核对配置的 worker ID，防止另一个身份接管同一目录。旁边的 `.worker.lock` 用进程持有的文件锁互斥，文件存在本身不能证明 worker 在线。[根目录锁](../../app/worker/runtime.py) |
+| 执行证据，每个保留的 Flow 一份当前记录 | `executions` 的一行 | 重连时按 Job ID、assignment token、状态、结果摘要和停止回执核对或重放。记录还保存执行 nonce、修订调用与 fallback 消耗情况、目标槽位和代次、根目录身份、归档任务及清理证据。普通结果 ACK 后仍要为下一轮保留绑定，成功归档并收到 ACK 后标记为已删除，整行证据保留。进程丢失后只有符合条件的归档清理能据此续跑。[记录模型](../../app/worker/state/record.py) · [恢复与回收](../../app/worker/state/execution.py) |
+| 工作区库存，每个仓库槽位一条，另有一个可选推理槽位 | `workspace/slot/<id>`、`workspace/inference` | 上报库存、复用和释放时要核对仓库、路径、槽位 ID、代次、Flow 绑定、基线、目录设备号和 inode。释放操作另有 Job ID 和 token，防止重试误删已复用的目录。[槽位与释放逻辑](../../app/worker/execution/workspaces.py) |
+| 文件句柄，每个已注册的不同来源一个条目 | `file_links` 的一行 | 客户端用原句柄重新打开文件。worker 保存后端及其验证过的来源身份，跨 Job 保留，在原位置替换文件也不能让旧链接指向新文件。[注册与查询](../../app/worker/state/file_links.py) |
+| 技能版本和安装记录，每个推理槽位按仓库记录版本，每个仓库槽位按技能记录链接 | `kv` 中的版本和链接记录，磁盘上的技能快照和实际链接 | 复用固定版本、识别 worker 安装的链接、回收已无引用的快照。恢复时需要核对真实链接目标。[技能安装与回收](../../app/worker/execution/skill.py) |
+| 会话历史，按后端和会话增长 | Amp 在 `amp-history/` 按会话保存 JSONL 和检查点；Codex 和 agy 读取原生会话文件 | 用于续读对话、分页和识别记录缺口。Amp 的检查点含大小、代次和完整性。agy 还只读其 CLI 的 SQLite 库定位工作目录，该库由 CLI 管理。Bub 当前不支持历史查询。[Amp](../../app/worker/amp/history.py) · [Codex](../../app/worker/codex/history.py) · [agy](../../app/worker/agy/history.py) · [Bub](../../app/worker/bub/__init__.py) |
+| 仓库和执行现场，按仓库和槽位占用磁盘 | `repos/` 种子仓库、`workspaces/` 检出目录、`inference/` 推理目录 | 种子可从远端重新取得；活动工作区可能含未提交修改和本地 VCS 状态。修订与归档依赖原目录及其身份，单独恢复库存记录无法恢复这些内容。[目录管理](../../app/worker/execution/workspaces.py) |
+
+控制端 PostgreSQL 持有 Flow、分配和交付的业务事实。worker 本地只保存执行和恢复所需的证据。连接上的消息身份、活跃进程、短期推送凭据以及健康探针的 PID 和时间戳都无需导入恢复库；其中 assignment token 用于匹配分配，需要随执行记录持久化。[控制端与工作端分工](overview.md) · [执行状态](../../app/worker/state/execution.py) · [健康探针](../../app/worker/health.py)
+
+## SQLite 带来的变化
+
+文件句柄查询只读一个条目。注册时在写事务内按来源查询，有匹配就返回原句柄，有新来源才插入行。并发注册沿用同一套去重规则，也保留了旧数据中指向相同来源的多个有效句柄。[读写实现](../../app/worker/state/file_links.py)
+
+每个 Flow 可以独立读写、按状态查询或在成功归档并收到 ACK 后将 `deleted` 置为 1。按 Flow 读取和启动恢复扫描只读取 `deleted=0` 的记录。工作区库存保留原有分配与释放顺序，文件系统操作完成后再提交相应证据。这样，若删除目录后进程退出，重启仍有释放意图可供核对。SQLite 的单写者限制要求事务保持简短。[恢复](../../app/worker/state/execution.py) · [工作区释放](../../app/worker/execution/workspaces.py) · [SQLite 事务](https://www.sqlite.org/transactional.html)
+
+## JSON 与 SQLite 初版的本地实测
+
+以下库存数据测于 SQLite 格式 v1，当时整份库存保存在一个键中。格式 v2 按槽位写入，表中库存延迟仅作为历史对照。
+
+一万条文件映射时，按句柄查询的 P95 从 4.895 毫秒降到 0.148 毫秒，新增从 8.463 毫秒降到 0.503 毫秒。100 条映射时 JSON 更快。单个 Flow 的读写和小库存操作也略慢，SQLite 版本每次操作都要打开连接。一次扫描 100 个 Flow 时，SQLite 能用一条查询取出所有记录，校验耗时也计入下表。[连接和事务](../../app/worker/state/database.py) · [Flow 扫描](../../app/worker/state/execution.py)
+
+| 操作（映射数为初始值） | JSON P95（毫秒） | SQLite P95（毫秒） |
+|---|---:|---:|
+| 100 条映射，按句柄查询 | 0.084 | 0.111 |
+| 100 条映射，重复注册 | 0.088 | 0.114 |
+| 100 条映射，新增 | 0.416 | 0.532 |
+| 10,000 条映射，按句柄查询 | 4.895 | 0.148 |
+| 10,000 条映射，重复注册 | 5.098 | 0.134 |
+| 10,000 条映射，新增 | 8.463 | 0.503 |
+| 按 ID 读取一个 Flow | 0.089 | 0.124 |
+| 将一个 Flow 从 received 更新为 started | 0.381 | 0.462 |
+| 扫描并校验全部 100 个 Flow | 7.223 | 2.853 |
+| 读取库存并生成上报结果（3 个槽位） | 0.115 | 0.164 |
+| 保存同一份库存清单（3 个槽位） | 0.182 | 0.252 |
+
+**首次导入另计。** 对只有一万条旧映射的新测试目录，当时的 SQLite 原型首次查询含建表、校验并导入，在三轮中的中位数为 28.8 毫秒；JSON 首次查询为 5.8 毫秒。表中查询和注册从第二次访问开始计时。
+
+**测量条件。** 在同一台 Apple M5 的本地磁盘上，用 Python 3.12.13、SQLite 3.50.4 对比 JSON 版 `13c3829` 和 SQLite 版 `543534c`。两版运行同一组串行调用，三轮各用新目录，轮换版本运行顺序。每轮查询已有句柄、重复注册同一来源，再新增一个来源，共 100 次循环；合成来源包含路径、设备号和 inode。Flow 测试通过执行状态接口创建 100 个不同的 Flow，每个启动、读取各一次，再扫描全表 30 次。库存包含一个推理槽位和两个仓库槽位。P95 取三轮合并样本的第 95 百分位，包含正常的连接、序列化及提交开销。结果反映本机热缓存下的存储延迟；生产磁盘、并发写入和整项任务耗时需要分别测量。
+
+## 迁移与验证
+
+脚本接受文件存储版写出的 `journals/flow-<id>.json`（v5）以及带有 `backend` 和 `source` 的文件映射。更早的单文件 journal、v4 记录或缺少后端的映射会使导入失败，原文件保留。
+
+使用旧文件的 worker 升级前，先停止该实例，备份原根目录，在本仓库运行以下命令，然后用同一根目录启动新版 worker。
+
+```sh
+uv run python -m scripts.migrate_worker_storage /path/to/worker-root
+```
+
+脚本持有 worker 根目录锁，在临时库中导入身份、库存、技能记录、Flow 执行证据和文件映射。校验和提交成功后发布权限为 0600 的 `worker.sqlite3`。旧文件保留，失败后可以修正输入再运行。已有数据库时脚本会退出，避免覆盖执行证据。新 worker 首次使用空目录时会直接创建当前结构。[迁移脚本](../../scripts/migrate_worker_storage.py)
+
+备份时可停 worker 后保存整个根目录，包含数据库、仓库和实际工作区。降级到只懂 JSON 的版本前需要恢复配套的升级前备份；升级后收到的执行和确认只存在于新库。[恢复与回收](../../app/worker/state/execution.py)

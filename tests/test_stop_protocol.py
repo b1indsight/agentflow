@@ -69,6 +69,7 @@ from tests.test_worker_workspaces import managed_seed
 from tests.test_workspace_inventory import merged_business
 from tests.wire import worker_message
 from tests.worker_fixtures import NamingInference, run_worker, server_callbacks, worker_runtime
+from tests.worker_storage import manifest_json
 
 
 def assignment():
@@ -698,7 +699,7 @@ async def test_stop_without_ack_reuses_workspace_and_reconnect_ack_preserves_new
         assert store.jobs.get_job(successor_id).started_at is not None
         assert successor_dispatched.is_set()
         assert store.stops.pending_for_worker("worker-1") == []
-        manifest = pool.manifest_path.read_bytes()
+        manifest = manifest_json(pool)
         writer = pool.path(next_state.load().workspace) / "writer"
         assert writer.read_text() == str(flows[1].id)
         assert store.flows.get_flow(flows[0].id).state is FlowState.ARCHIVED
@@ -720,7 +721,7 @@ async def test_stop_without_ack_reuses_workspace_and_reconnect_ack_preserves_new
         assert session.load().acknowledged and successor_dispatched.is_set()
         assert next_state.load().selected_workspace == session.load().selected_workspace
         assert next_state.load().selected_generation > session.load().selected_generation
-        assert pool.manifest_path.read_bytes() == manifest
+        assert manifest_json(pool) == manifest
         assert writer.read_text() == str(flows[1].id)
         assert store.flows.get_flow(flows[0].id).state is FlowState.ARCHIVED
     finally:

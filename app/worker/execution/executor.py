@@ -46,7 +46,7 @@ from app.worker.execution.prompts import (
     build_revision_prompt,
     build_revision_retry_prompt,
 )
-from app.worker.execution.skills import clear_skill_links, link_skills, skill_link_dirs
+from app.worker.execution.skill import skill_link_dirs
 from app.worker.execution.vcs import (
     PendingLocalWork,
     VcsExecutionContext,
@@ -141,7 +141,9 @@ class WorkerExecutor:
         try:
             record = self.state.load()
             if record is not None and record.workspace is not None:
-                result.workspace_diff = await self.workspaces.diff(record.workspace)
+                diff = await self.workspaces.diff(record.workspace)
+                if diff is not None:
+                    result.workspace_diff, _ = diff
         except (OSError, ExecutionStateError, VcsVerificationError, subprocess.CalledProcessError) as error:
             # Display metadata must not turn a completed coding task into a failure.
             logger.debug("workspace diff unavailable after execution: {}", type(error).__name__)
@@ -219,10 +221,7 @@ class WorkerExecutor:
             )
             receipt = self.workspaces.skill_receipt(binding)
             if not task.previous_head_sha:
-                clear_skill_links(workspace, receipt)
-                async with self.workspaces.skills.acquire() as checkout:
-                    if checkout is not None:
-                        await link_skills(checkout, workspace, task.task_content, agent, model, effort, receipt)
+                await self.workspaces.skills.install(workspace, task.task_content, agent, model, effort, receipt)
             skill_dirs = skill_link_dirs(workspace, receipt)
         except VcsVerificationError as error:
             return _vcs_failure(task.resume_session_id, "", error.stage, str(error))

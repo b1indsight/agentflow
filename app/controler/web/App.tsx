@@ -16,12 +16,13 @@ import {
   ArrowDown,
   ArrowDownToLine,
   ArrowLeft,
-  ChevronDown,
+  Search,
   Inbox,
   LoaderCircle,
   Menu,
   PanelLeftClose,
   PanelLeftOpen,
+  Plus,
   RefreshCw,
   Settings,
 } from "lucide-react";
@@ -75,6 +76,8 @@ import type {
 import { SavedDetails, WindowList } from "./windowing";
 import { focusableControls } from "./focus";
 
+const diffTab = { id: "workspace-diff", name: "分支差异" };
+const WorkspaceDiffViewer = lazy(() => import("./WorkspaceDiffViewer"));
 const FileViewer = lazy(() => import("./FileViewer"));
 const recordedAgent = (agent: CodingAgent | null) =>
   agent ? agentLabels[agent] : "未记录";
@@ -151,7 +154,7 @@ const route = () => {
   const base = flowTabs.find(
     ({ value }) => value === (m?.[2] ?? "conversation"),
   );
-  const fileId = m?.[2]?.match(/^file-([0-9a-f]{32})$/)?.[1];
+  const fileId = m?.[2]?.match(/^file-([0-9a-f]{32}|workspace-diff)$/)?.[1];
   const tab: Tab = fileId ? `file-${fileId}` : (base?.value ?? "conversation");
   return {
     settings: location.hash === "#settings",
@@ -308,6 +311,7 @@ function Board({
 }
 
 function Detail({
+  actions,
   id,
   summary,
   tab,
@@ -319,6 +323,7 @@ function Detail({
   onChanged,
   onBack,
 }: {
+  actions: ReactNode;
   id: number;
   summary?: FlowSummary;
   tab: Tab;
@@ -335,11 +340,19 @@ function Detail({
     ),
     [nav, setNav] = useState(false);
   const rail = useRef<HTMLElement>(null);
+  useEffect(() => setNav(false), [id, refresh]);
   useEffect(() => {
     if (!nav) return;
     const before = document.activeElement;
     focusableControls(rail.current)[0]?.focus();
     const key = (e: globalThis.KeyboardEvent) => {
+      if (
+        e.defaultPrevented ||
+        document.querySelector("dialog:modal") ||
+        (e.key === "Escape" && document.querySelector(":popover-open")) ||
+        (e.target instanceof Element && e.target.closest(":popover-open"))
+      )
+        return;
       if (e.key === "Escape") setNav(false);
       if (e.key === "Tab") {
         const controls = focusableControls(rail.current),
@@ -379,6 +392,7 @@ function Detail({
           >
             <ArrowLeft aria-hidden="true" />
           </button>
+          {actions}
           <button
             className="btn rail-toggle"
             aria-label={collapsed ? "展开任务侧栏" : "折叠任务侧栏"}
@@ -397,9 +411,11 @@ function Detail({
           {sidebarGroups.map(({ key, label, members }) => {
             const group = members.flatMap(([p]) => columns[p].items);
             const inbox = key === "inbox";
+            const count = members.reduce((total, [p]) => total + counts[p], 0);
             return (
               <SavedDetails
-                open
+                open={key !== "archived"}
+                data-empty={count === 0 || undefined}
                 key={key}
                 stateKey={`rail-group-${key}`}
                 className={`rail-group${inbox ? " rail-inbox" : ` phase-${key}`}`}
@@ -407,9 +423,7 @@ function Detail({
                 <summary>
                   {inbox && <Inbox aria-hidden="true" />}
                   {label}
-                  <span className="count">
-                    {members.reduce((total, [p]) => total + counts[p], 0)}
-                  </span>
+                  <span className="count">{count}</span>
                 </summary>
                 <WindowList
                   count={group.length}
@@ -562,10 +576,22 @@ function DetailPanel({
     };
   }, []);
   const acceptedVersion = useRef(-1);
+  const [liveCounts, setLiveCounts] =
+    useState<FlowDetail["workspace_diff"]>(null);
+  const [diffRead, setDiffRead] = useState(0);
   const acceptDetail = (value: FlowDetail) => {
     if (value.state_version < acceptedVersion.current) return;
     acceptedVersion.current = value.state_version;
-    if (mounted.current) setFlow(value);
+    if (mounted.current) {
+      setFlow(value);
+      if (
+        value.state_version !== freshFlow?.state_version ||
+        value.workspace_diff?.added !== freshFlow?.workspace_diff?.added ||
+        value.workspace_diff?.deleted !== freshFlow?.workspace_diff?.deleted ||
+        value.workspace_diff?.modified !== freshFlow?.workspace_diff?.modified
+      )
+        setLiveCounts(null);
+    }
     onChanged(value);
   };
   const submit = async (action: "archive" | "resume" | "retry") => {
@@ -605,7 +631,7 @@ function DetailPanel({
       if (mounted.current) setPending(null);
     }
   };
-  const [compactHead, setCompactHead] = useState(false);
+
   const [panes, setPanes] = useState<FilePane[]>([{ files: [], active: null }]);
   const visiblePanes = flow?.history_only
     ? [{ files: [], active: null }]
@@ -643,7 +669,7 @@ function DetailPanel({
     return () => observer.disconnect();
   }, [showDetail]);
   const focusTab = useRef<string | null>(null);
-  const compactOnFileOpen = useRef(false);
+
   const openFile = useCallback(
     (file: WorkerFile) => {
       const existing = panes.findIndex((pane) =>
@@ -662,8 +688,6 @@ function DetailPanel({
       focusTab.current = `file-${file.id}`;
       setPanes(next);
       if (column === 0) {
-        compactOnFileOpen.current =
-          head.current?.classList.contains("compact") ?? false;
         location.hash = `flow/${id}/file-${file.id}`;
       }
     },
@@ -728,11 +752,6 @@ function DetailPanel({
     )
       location.replace(`#flow/${id}/conversation`);
   });
-  const expandedHeight = useRef(0);
-  const headTransition = useRef<{ height: number; scroll: number } | null>(
-    null,
-  );
-  const expandedAt = useRef<number | null>(null);
   const [jobs, setJobs] = useState<JobSummary[]>([]),
     [jobNext, setJobNext] = useState<string | null>(null),
     [jobMore, setJobMore] = useState(true),
@@ -742,14 +761,14 @@ function DetailPanel({
   const jobsBusy = useRef(false);
   const [mainFileHost, setMainFileHost] = useState<HTMLElement | null>(null);
   useLayoutEffect(() => {
-    if (compactHead || !focusTab.current) return;
+    if (!focusTab.current) return;
     const trigger = head.current?.querySelector<HTMLButtonElement>(
       `[data-tab="${focusTab.current}"][data-state="active"]`,
     );
     if (!trigger) return;
     focusTab.current = null;
     trigger.focus({ preventScroll: true });
-  }, [selectedTab, panes, Boolean(flow), compactHead]);
+  }, [selectedTab, panes, Boolean(flow)]);
   useLayoutEffect(() => {
     const node = detail.current;
     if (!node) return;
@@ -762,78 +781,6 @@ function DetailPanel({
     node.scrollTop = positions.get(key) ?? 0;
     return () => {
       positions.set(key, node.scrollTop);
-    };
-  }, [id, tab, Boolean(flow)]);
-  useLayoutEffect(() => {
-    const node = detail.current;
-    const header = head.current;
-    const before = headTransition.current;
-    if (node && header && before && before.scroll > before.height) {
-      node.scrollTop = Math.max(
-        0,
-        before.scroll + header.offsetHeight - before.height,
-      );
-      node.dispatchEvent(new Event("window-list-navigation"));
-      if (expandedAt.current !== null) expandedAt.current = node.scrollTop;
-    }
-    if (
-      compactHead &&
-      header
-        ?.querySelector(".detail-head-full")
-        ?.contains(document.activeElement)
-    ) {
-      header
-        .querySelector<HTMLButtonElement>(
-          ".compact-detail-bar button:last-child",
-        )
-        ?.focus({ preventScroll: true });
-    }
-    headTransition.current = null;
-  }, [compactHead]);
-  useEffect(() => {
-    const node = detail.current;
-    if (!node) return;
-    expandedAt.current = null;
-    const mobile = matchMedia("(max-width: 760px)");
-    let restoreCompact = tab === "conversation" && compactOnFileOpen.current;
-    if (tab === "conversation") compactOnFileOpen.current = false;
-    const update = () => {
-      const header = head.current;
-      if (!header) return;
-      if (!header.classList.contains("compact"))
-        expandedHeight.current = header.offsetHeight;
-      if (
-        expandedAt.current !== null &&
-        Math.abs(node.scrollTop - expandedAt.current) > 48
-      )
-        expandedAt.current = null;
-      const shrink =
-        mobile.matches &&
-        expandedAt.current === null &&
-        (header.classList.contains("compact")
-          ? node.scrollTop > 8
-          : node.scrollTop > expandedHeight.current + 96);
-      if (shrink !== header.classList.contains("compact")) {
-        // The saved conversation offset already accounts for its original compact header.
-        headTransition.current =
-          restoreCompact && shrink
-            ? null
-            : {
-                height: header.offsetHeight,
-                scroll: node.scrollTop,
-              };
-        setCompactHead(shrink);
-      }
-      if (shrink) restoreCompact = false;
-    };
-    node.addEventListener("scroll", update, { passive: true });
-    mobile.addEventListener("change", update);
-    window.addEventListener("resize", update);
-    update();
-    return () => {
-      node.removeEventListener("scroll", update);
-      mobile.removeEventListener("change", update);
-      window.removeEventListener("resize", update);
     };
   }, [id, tab, Boolean(flow)]);
   const latestRead = useRef<AbortSignal | null>(null);
@@ -941,47 +888,9 @@ function DetailPanel({
       asChild
     >
       <main className="detail">
-        <header
-          ref={head}
-          className={`detail-head${compactHead ? " compact" : ""}`}
-        >
-          {compactHead && (
-            <div className="compact-detail-bar">
-              <button
-                type="button"
-                className="btn ghost"
-                aria-label="返回看板"
-                title="返回看板"
-                onClick={onBack}
-              >
-                <ArrowLeft />
-              </button>
-              <span className="compact-detail-ref">{ref(flow)}</span>
-              <span className="compact-detail-title">{name(flow)}</span>
-              <button
-                type="button"
-                className="btn ghost"
-                aria-label="展开详情标题"
-                title="展开详情标题"
-                onClick={() => {
-                  expandedAt.current = detail.current?.scrollTop ?? 0;
-                  headTransition.current = {
-                    height: head.current?.offsetHeight ?? 0,
-                    scroll: detail.current?.scrollTop ?? 0,
-                  };
-                  setCompactHead(false);
-                }}
-              >
-                <ChevronDown />
-              </button>
-            </div>
-          )}
-          {error && (
-            <p role="alert" className="my-2 wrap-anywhere text-destructive">
-              刷新 Flow 失败：{error}
-            </p>
-          )}
-          <div className="detail-head-full" hidden={compactHead}>
+        <header ref={head} className="detail-head">
+          <h1 className="sr-only">{name(flow)}</h1>
+          <div className="status-line">
             <button
               className="btn mobile-nav"
               aria-label="切换任务"
@@ -991,13 +900,11 @@ function DetailPanel({
             >
               <Menu />
             </button>
-            <div className="detail-title-row">
-              <h1 id="detail-heading">{name(flow)}</h1>
-              <span className={`badge phase-${flow.phase}`}>
-                <i className="dot" />
-                {flowLabel(flow)}
-              </span>
-            </div>
+
+            <span className={`badge phase-${flow.phase}`}>
+              <i className="dot" />
+              {flowLabel(flow)}
+            </span>
             <div className="links">
               <a
                 href={`https://github.com/${flow.repo}`}
@@ -1020,61 +927,72 @@ function DetailPanel({
                     PR #{flow.pr_number} ↗
                   </a>
                 )}
-                {freshFlow?.workspace_diff && (
-                  <WorkspaceDiff counts={freshFlow.workspace_diff} />
+                {!flow.history_only && (
+                  <WorkspaceDiff
+                    counts={liveCounts ?? freshFlow?.workspace_diff ?? null}
+                    onOpen={() => {
+                      setDiffRead((n) => n + 1);
+                      openFile(diffTab);
+                    }}
+                  />
                 )}
               </span>
             </div>
-            <FileTabRow split={visiblePanes.length > 1} move={placeFile}>
-              {visiblePanes.map((pane, column) => {
-                const list = (
-                  <TabsList
-                    key="primary"
-                    data-file-column={column}
-                    aria-label={column ? `文件栏 ${column}` : "Flow 详情"}
-                  >
-                    {!column &&
-                      flowTabs.map(({ value, label }) => (
-                        <TabsTrigger value={value} data-tab={value} key={value}>
-                          {label}
-                        </TabsTrigger>
-                      ))}
-                    {pane.files.map((file) => (
-                      <FileTab
-                        key={file.id}
-                        file={file}
-                        side={column !== 0}
-                        duplicate={
-                          file.name !== null &&
-                          files.some(
-                            (other) =>
-                              other.id !== file.id && other.name === file.name,
-                          )
-                        }
-                        select={() => openFile(file)}
-                        close={() => placeFile(file.id)}
-                      />
-                    ))}
-                  </TabsList>
-                );
-                return column ? (
-                  <Tabs
-                    key={column}
-                    value={`file-${pane.active}`}
-                    onValueChange={(value) =>
-                      openFile(
-                        pane.files.find((file) => `file-${file.id}` === value)!,
-                      )
-                    }
-                  >
-                    {list}
-                  </Tabs>
-                ) : (
-                  list
-                );
-              })}
-            </FileTabRow>
           </div>
+          {error && (
+            <p role="alert" className="my-2 wrap-anywhere text-destructive">
+              刷新 Flow 失败：{error}
+            </p>
+          )}
+          <FileTabRow split={visiblePanes.length > 1} move={placeFile}>
+            {visiblePanes.map((pane, column) => {
+              const list = (
+                <TabsList
+                  key="primary"
+                  data-file-column={column}
+                  aria-label={column ? `文件栏 ${column}` : "Flow 详情"}
+                >
+                  {!column &&
+                    flowTabs.map(({ value, label }) => (
+                      <TabsTrigger value={value} data-tab={value} key={value}>
+                        {label}
+                      </TabsTrigger>
+                    ))}
+                  {pane.files.map((file) => (
+                    <FileTab
+                      key={file.id}
+                      file={file}
+                      side={column !== 0}
+                      duplicate={
+                        file.name !== null &&
+                        files.some(
+                          (other) =>
+                            other.id !== file.id && other.name === file.name,
+                        )
+                      }
+                      select={() => openFile(file)}
+                      close={() => placeFile(file.id)}
+                    />
+                  ))}
+                </TabsList>
+              );
+              return column ? (
+                <Tabs
+                  key={column}
+                  value={`file-${pane.active}`}
+                  onValueChange={(value) =>
+                    openFile(
+                      pane.files.find((file) => `file-${file.id}` === value)!,
+                    )
+                  }
+                >
+                  {list}
+                </Tabs>
+              ) : (
+                list
+              );
+            })}
+          </FileTabRow>
         </header>
         <div className="detail-panes">
           <div className="primary-pane">
@@ -1359,7 +1277,10 @@ function DetailPanel({
                 : index !== -1
                   ? "inline"
                   : null;
-            const loading = <p role="status">正在加载文件查看器…</p>;
+            const inPane = (content: ReactNode) =>
+              target && target !== "inline"
+                ? createPortal(content, target)
+                : content;
             return (
               <section
                 key={file.id}
@@ -1373,17 +1294,24 @@ function DetailPanel({
                 tabIndex={0}
               >
                 <Suspense
-                  fallback={
-                    target && target !== "inline"
-                      ? createPortal(loading, target)
-                      : loading
-                  }
+                  fallback={inPane(<p role="status">正在加载文件查看器…</p>)}
                 >
-                  <FileViewer
-                    linkId={file.id}
-                    filename={file.name}
-                    target={target}
-                  />
+                  {file.id === diffTab.id ? (
+                    target &&
+                    inPane(
+                      <WorkspaceDiffViewer
+                        key={`${diffRead}-${freshFlow?.state_version}`}
+                        flowId={id}
+                        onCounts={setLiveCounts}
+                      />,
+                    )
+                  ) : (
+                    <FileViewer
+                      linkId={file.id}
+                      filename={file.name}
+                      target={target}
+                    />
+                  )}
                 </Suspense>
               </section>
             );
@@ -1637,7 +1565,7 @@ function Conversation({
     const boundary = `${state.snapshot}:${state.next_cursor}`;
     if (automaticBoundary.current === boundary) return;
     let observer: IntersectionObserver | undefined;
-    // Recalculate the reading runway when the mobile header changes the viewport.
+    // Recalculate the reading runway when the reading viewport changes size.
     const resize = new ResizeObserver(() => {
       observer?.disconnect();
       observer = new IntersectionObserver(
@@ -2048,17 +1976,101 @@ export default function App() {
     history.replaceState(null, "", url);
     setQuery(value);
   };
+  const createDialog = useRef<HTMLDialogElement>(null);
+  const board = !current.id && !current.settings;
+  const createAction = (
+    <button
+      type="button"
+      className="btn ghost"
+      aria-label="新建 Flow"
+      title="新建 Flow"
+      onClick={() => createDialog.current?.showModal()}
+    >
+      <Plus />
+    </button>
+  );
+  const settingsAction = (
+    <Button asChild className="btn ghost">
+      <a
+        href="#settings"
+        aria-current={current.settings ? "page" : undefined}
+        aria-label="设置"
+        title="设置"
+      >
+        <Settings aria-hidden="true" />
+      </a>
+    </Button>
+  );
+  const actions = (
+    <div
+      className={board ? "bar-status" : "workspace-actions"}
+      role="group"
+      aria-label="工作空间操作"
+    >
+      {board ? settingsAction : createAction}
+      {Boolean(current.id) && !current.settings && (
+        <button
+          className="btn ghost"
+          popoverTarget="workspace-search"
+          aria-label="搜索任务"
+          title={query ? `搜索任务 · ${query}` : "搜索任务"}
+          data-filtered={Boolean(query) || undefined}
+        >
+          <Search />
+        </button>
+      )}
+      {board ? createAction : settingsAction}
+      <button
+        className="btn ghost"
+        aria-label="刷新当前视图"
+        title="刷新当前视图"
+        onClick={() => {
+          if (current.settings) setSettingsRefresh((x) => x + 1);
+          else {
+            if (current.id) setRefresh((x) => x + 1);
+            setUpdates(new Map());
+            load();
+          }
+        }}
+      >
+        <RefreshCw />
+      </button>
+    </div>
+  );
   return (
     <>
-      <header className="workspace-bar">
-        <nav className="bar-path">
-          <span>工作空间</span>
-          <span>/</span>
-          <strong>
-            {current.settings ? "设置" : current.id ? "任务详情" : "看板"}
-          </strong>
-        </nav>
-        <div className="bar-filters" hidden={current.settings}>
+      <CreateFlow
+        dialog={createDialog}
+        onCreated={(id) => {
+          setBoardRevision((x) => x + 1);
+          openFlow(id);
+        }}
+        onVerify={() => {
+          changeQuery("");
+          setBoardRevision((x) => x + 1);
+          location.hash = "board";
+        }}
+      />
+      <header
+        className={board ? "workspace-bar" : "detail-search-host"}
+        hidden={current.settings}
+      >
+        {board && (
+          <nav className="bar-path" aria-label="当前位置">
+            <span>工作空间</span>
+            <span>/</span>
+            <strong>看板</strong>
+          </nav>
+        )}
+        <div
+          id="workspace-search"
+          popover={board ? undefined : "auto"}
+          className={board ? "bar-filters" : "search-popover"}
+          onToggle={(event) => {
+            if (event.newState === "open")
+              event.currentTarget.querySelector("input")?.focus();
+          }}
+        >
           <SearchBox query={query} repos={repos} onQuery={changeQuery} />
           {(repoNext || repoError) && (
             <button
@@ -2084,52 +2096,17 @@ export default function App() {
             </button>
           )}
         </div>
-        <div className="bar-status">
-          <Button asChild className="btn ghost">
-            <a
-              href="#settings"
-              aria-current={current.settings ? "page" : undefined}
-              aria-label="设置"
-              title="设置"
-            >
-              <Settings aria-hidden="true" />
-            </a>
-          </Button>
-          <CreateFlow
-            onCreated={(id) => {
-              setBoardRevision((x) => x + 1);
-              openFlow(id);
-            }}
-            onVerify={() => {
-              changeQuery("");
-              setBoardRevision((x) => x + 1);
-              location.hash = "board";
-            }}
-          />
-          <button
-            className="btn ghost"
-            aria-label="刷新当前视图"
-            title="刷新当前视图"
-            onClick={() => {
-              if (current.settings) setSettingsRefresh((x) => x + 1);
-              else {
-                if (current.id) setRefresh((x) => x + 1);
-                setUpdates(new Map());
-                load();
-              }
-            }}
-          >
-            <RefreshCw />
-          </button>
-        </div>
+        {board && actions}
       </header>
       <SettingsPage
+        actions={actions}
         active={current.settings}
         refresh={settingsRefresh}
         onBack={() => (location.hash = "board")}
       />
       {current.settings ? null : current.id ? (
         <Detail
+          actions={actions}
           id={current.id}
           summary={updates.get(current.id)}
           tab={current.tab}

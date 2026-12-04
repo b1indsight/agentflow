@@ -69,7 +69,7 @@ Content-Type: application/json
 
 ## 三、网页缺一段时，按原会话核对
 
-以下是直接查询 [Worker 会话 API](../architecture/conversation-api.md) 的步骤。它读取编码记录，不合并 GitHub 活动。一个覆盖两轮执行的[端到端测试](../../tests/test_conversation_e2e.py#L104-L145)给出了可观察的例子：
+以下是直接查询 [Worker 会话 API](../architecture/conversation-api.md) 的步骤。它读取编码记录，不合并 GitHub 活动。只要已有会话 ID 和可读记录，就可以在编码仍在进行时翻阅。覆盖两轮执行的[端到端测试](../../tests/test_conversation_e2e.py)也验证了工具调用或执行结果处理暂停时，历史页仍能返回。
 
 | 动作 | 测试中的结果 | 下一步 |
 |---|---|---|

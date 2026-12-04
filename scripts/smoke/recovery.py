@@ -37,7 +37,8 @@ from app.persistence.records import required
 from app.persistence.store import Store
 from app.worker.execution.workspaces import RepositoryWorkspaces
 from app.worker.runtime import WorkerRootLock
-from app.worker.state.execution import ExecutionState, ExecutionStateError
+from app.worker.state.database import WorkerRootMismatch
+from app.worker.state.execution import ExecutionState
 
 FILES = {'database.dump', 'worker.tar.gz'}
 
@@ -236,9 +237,8 @@ def drill(work: Path, postgres_bin: Path, revision: str) -> dict:
         raise RuntimeError('original journal changed')
     try:
         ExecutionState(destination / 'root', flow.id).load()
-    except ExecutionStateError as exc:
-        if str(exc.__cause__) != "worker journal belongs to another worker root":
-            raise
+    except WorkerRootMismatch:
+        pass
     else:
         raise RuntimeError('copied root incorrectly accepted execution identity')
     report = {'scope': 'isolated-fixture', 'schema': schema, 'revision': revision,

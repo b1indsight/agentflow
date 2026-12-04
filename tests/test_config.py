@@ -1,4 +1,5 @@
 from pathlib import Path
+from uuid import UUID
 
 import pytest
 from pydantic import SecretStr, ValidationError
@@ -124,7 +125,6 @@ def test_worker_settings_do_not_require_control_plane_secrets(monkeypatch, tmp_p
         serve_ws_url="wss://control.example/internal/workers/connect",
     )
 
-    assert settings.worker_root == Path("~/.agentflow/workers/worker-1").expanduser()
     assert settings.worker_repo_workspace_limit == 2
     assert settings.trusted_host_execution is False
     assert not hasattr(settings, "database_url")
@@ -240,11 +240,25 @@ def test_worker_reconnect_backoff_requires_a_valid_range() -> None:
         )
 
 
-def test_missing_worker_id_is_reported_as_a_settings_error(monkeypatch) -> None:
-    monkeypatch.delenv("AGENTFLOW_WORKER_ID", raising=False)
+def test_explicit_blank_worker_id_is_reported_as_a_settings_error(monkeypatch) -> None:
+    monkeypatch.setenv("AGENTFLOW_WORKER_ID", "   ")
 
     with pytest.raises(ValidationError):
         WorkerSettings(
             worker_token=SecretStr("secret"),
             serve_ws_url="wss://control.example/internal/workers/connect",
         )  # type: ignore[call-arg]
+
+
+def test_worker_root_is_unique_unless_configured(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("AGENTFLOW_WORKER_ROOT", raising=False)
+    monkeypatch.setenv("AGENTFLOW_SERVE_WS_URL", "wss://control.example/internal/workers/connect")
+    monkeypatch.setenv("AGENTFLOW_WORKER_TOKEN", "test")
+    monkeypatch.setenv("AGENTFLOW_WORKER_ID", "other")
+    first, second = WorkerSettings().worker_root, WorkerSettings().worker_root
+    assert first.parent == second.parent == tmp_path / ".agentflow/workers"
+    assert UUID(first.name).version == UUID(second.name).version == 4
+    assert first != second
+    monkeypatch.setenv("AGENTFLOW_WORKER_ROOT", "~/second")
+    assert WorkerSettings().worker_root == tmp_path / "second"

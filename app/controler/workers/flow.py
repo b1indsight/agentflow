@@ -74,7 +74,8 @@ class ServerFlowCallbacks:
             item, worker_id=self.worker_id, connection_epoch=self.epoch
         )
         await self.session.send(
-            ServerMessage(**message_header(self.epoch), control=None, payload=[result])
+            ServerMessage(**message_header(self.epoch), control=None, payload=[result]),
+            is_current=lambda: not self.is_stopping(item.arguments.job_id),
         )
 
     async def on_unrouted(self, item: ToolCall, message: WorkerMessageUnion) -> None:
@@ -91,5 +92,6 @@ class ServerFlowCallbacks:
             error_kind=FlowToolErrorKind.INVALID_REQUEST,
         )
         await self.session.send(
-            ServerMessage(**message_header(self.epoch), control=None, payload=[result])
+            ServerMessage(**message_header(self.epoch), control=None, payload=[result]),
+            is_current=lambda: not self.is_stopping(item.arguments.job_id),
         )

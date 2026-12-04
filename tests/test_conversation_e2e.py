@@ -22,7 +22,7 @@ OTHER_SESSION = "019eac3b-a60c-7a93-a442-3718f660fc8d"
     (backend, phase) for backend in ("codex", "amp")
     for phase in ("worker", "preparation", "tool", "result")
 ] + [("amp", "slow_export"), ("agy", "worker")])
-async def test_http_history_queues_behind_callbacks_but_not_execution(
+async def test_http_history_finishes_while_execution_is_paused(
     store, remote_flow, tmp_path, phase, monkeypatch, backend,
 ) -> None:
     flow, runtime, _github, worker, agent = remote_flow
@@ -45,7 +45,12 @@ async def test_http_history_queues_behind_callbacks_but_not_execution(
     pause(runtime.tools, "execute", "tool")
     pause(runtime.results, "_apply", "result")
     pause(agent, "start", "worker")
-    path = rollout(tmp_path / "codex", [message("user", "PR feedback"), message("assistant", "Fixed")])
+    # Resolving the Markdown link requires another round trip over the same connection.
+    attachment = tmp_path / "feedback.md"
+    attachment.write_text("PR feedback")
+    path = rollout(tmp_path / "codex", [
+        message("user", f"[PR feedback]({attachment})"), message("assistant", "Fixed"),
+    ])
     path.with_name(path.name.replace(SESSION, OTHER_SESSION)).write_text(
         json.dumps({"type": "session_meta", "payload": {"id": OTHER_SESSION}}) + "\n"
         + json.dumps(message("assistant", "Follow-up")) + "\n"
@@ -113,20 +118,12 @@ async def test_http_history_queues_behind_callbacks_but_not_execution(
             transport=httpx.ASGITransport(app=app), base_url="http://test", headers=issuer.headers(),
         ) as http:
             await asyncio.wait_for(started.wait(), 10)
-            # Execution and preparation run independently; serial callbacks still hold replies.
-            if phase in {"tool", "result"}:
-                broker.timeout = 0.02
-                blocked = await http.get(endpoint, params={"limit": 1})
-                assert blocked.status_code == 504, blocked.text
-                assert not release.is_set()
-                release.set()
-                await wait_until(lambda: store.flows.get_flow(flow.id).state.value == "review")
-                broker.timeout = 1
             first = await http.get(endpoint, params={"limit": 1})
             assert first.status_code == 200, first.text
-            if phase == "preparation":
-                assert not release.is_set()
+            assert not release.is_set()
             assert first.json()["items"][0]["role"] == "user"
+            if backend == "codex":
+                assert "[PR feedback](/api/files/" in first.json()["items"][0]["content"]["text"]
             assert first.json()["sessions"][0]["starts_at_beginning"]
             assert not first.json()["sessions"][0]["reached_end"]
             release.set()

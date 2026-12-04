@@ -38,7 +38,7 @@ from app.persistence.flows import FlowStore
 
 
 class ConversationBroker:
-    """Own bounded HTTP query waiters; Dispatcher correlates replies on the serial driver."""
+    """Own bounded HTTP query waiters; Dispatcher correlates replies on their originating connection."""
 
     def __init__(self, peers: Gateway[WorkerMessageUnion, ServerMessageUnion]) -> None:
         # Amp export allows 20s, followed by up to 9s of descendant/process cleanup.

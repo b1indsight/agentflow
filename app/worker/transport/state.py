@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING
 
 from loguru import logger
 
 from app.communication.dispatch import Dispatcher
-from app.communication.session import Ready, Session
+from app.communication.reactions import Ready
+from app.communication.session import Session
 from app.contracts.protocol import (
     MAX_PAYLOAD_ITEMS,
     AcceptResultArguments,
@@ -141,11 +143,10 @@ class WorkerStateCallbacks:
             routes.register("worker.archive_amp_thread", ArchiveAmpThread, self.on_archive_thread)
         routes.configure(
             opened=self.on_opened,
-            message=self.on_message,
+            message_scope=self.message_scope,
             unmatched_reply=self.on_unmatched_reply,
             validation_error=self.on_error,
             before_item=self.before_item,
-            message_done=self.on_message_done,
             closed=self.on_closed,
             unrouted=self.on_unrouted,
             rejected=self.on_rejected,
@@ -170,7 +171,10 @@ class WorkerStateCallbacks:
         if self._recovery_required and not isinstance(item, ValidationErrorResult):
             raise WorkerProtocolError("critical protocol payload rejected; recovery required")
 
-    def on_message_done(self) -> None:
+    @asynccontextmanager
+    async def message_scope(self, message: ServerMessageUnion) -> AsyncIterator[None]:
+        await self.on_message(message)
+        yield
         if self._recovery_required:
             raise WorkerProtocolError("critical protocol payload rejected; recovery required")
 
@@ -317,7 +321,7 @@ class WorkerStateCallbacks:
                 await self.session.send(WorkerMessage(
                     **message_header(self.session.epoch), control=None, payload=[stopped, expected],
                 ))
-        for execution in self.runtime.executions.values():
+        for execution in list(self.runtime.executions.values()):
             terminal = execution.result_for_registration()
             if (terminal is not None and terminal.job_id in self._authorized
                     and terminal.job_id not in self.expected_result
@@ -508,26 +512,28 @@ class WorkerStateCallbacks:
             error = failure.code
         # Publish partial progress before completing the request. The result grants no
         # capacity, and must not trigger another demand before inventory is applied.
-        await self.report_inventory()
-        await self.session.send(WorkerMessage(
-            **message_header(self.session.epoch), control=None,
-            payload=[ProvisionResult(
-                **result_header(call.message_id), method=call.method,
-                repository=call.repository, error=error,
-            )],
+        await self.report_inventory(ProvisionResult(
+            **result_header(call.message_id), method=call.method,
+            repository=call.repository, error=error,
         ))
 
-    async def report_inventory(self) -> None:
+    async def report_inventory(self, result: ProvisionResult | None = None) -> None:
         if not self.ready:
             self._inventory_dirty = True
             return
         self._inventory_dirty = False
         inventory = self.runtime.workspaces.inventory()
-        for start in range(0, len(inventory), MAX_PAYLOAD_ITEMS):
-            await self.session.send(Inventory(
+        messages: list[WorkerMessageUnion] = [
+            Inventory(
                 **message_header(self.session.epoch), control="inventory", payload=[],
                 inventory=inventory[start:start + MAX_PAYLOAD_ITEMS], recoveries=[], inventory_complete=True,
-            ))
+            )
+            for start in range(0, len(inventory), MAX_PAYLOAD_ITEMS)
+        ]
+        if result is not None:
+            messages.append(WorkerMessage(**message_header(self.session.epoch), control=None, payload=[result]))
+        if messages:
+            await self.session.send(*messages)
 
     async def aclose(self) -> None:
         observers = [task for _, task in self._stops.values()]

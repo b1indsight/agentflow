@@ -1,6 +1,6 @@
-import { type ReactNode, useMemo } from "react";
+import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { highlightCode } from "@lezer/highlight";
-import { ArrowLeft, ArrowRight } from "lucide-react";
+import { ArrowLeft, ArrowRight, ChevronRight } from "lucide-react";
 import {
   Decoration,
   Diff,
@@ -13,7 +13,12 @@ import {
   type TokenPath,
 } from "react-diff-view";
 import { parserForFile, syntaxColors } from "./fileSyntax";
-import { CODE_CHARS, CODE_LINES, useReadingState } from "./windowing";
+import {
+  CODE_CHARS,
+  CODE_LINES,
+  useReadingState,
+  WindowList,
+} from "./windowing";
 
 // The tokenizer allocates space up to the absolute line number, even for a one-line patch.
 const MAX_TOKEN_LINE = 65536;
@@ -22,12 +27,14 @@ const MAX_TOKEN_LINE = 65536;
 export default function DiffWindow({
   text,
   stateKey,
+  cards = false,
   path,
   fallback = <p>没有文本差异。</p>,
 }: {
   text: string;
   stateKey: string;
   path?: string;
+  cards?: boolean;
   fallback?: ReactNode;
 }) {
   const files = useMemo(() => {
@@ -54,6 +61,15 @@ export default function DiffWindow({
       return [];
     }
   }, [text, path]);
+  const patches = useMemo(
+    () => (cards ? text.split(/^(?=diff --git )/m) : []),
+    [cards, text],
+  );
+  if (cards && files.length) {
+    return files.map((file, index) => (
+      <ViewportFileCard key={index} file={file} patch={patches[index]} />
+    ));
+  }
   if (
     !files.length ||
     files.some((file) => !file.hunks.some((hunk) => hunk.changes.length))
@@ -67,6 +83,120 @@ export default function DiffWindow({
       showPath={files.length > 1}
     />
   ));
+}
+
+function fileTitle(file: FileData, patch: string) {
+  const rename = /^rename from (.+)\nrename to (.+)$/m.exec(patch);
+  if (rename) return `${rename[1]} → ${rename[2]}`;
+  // Metadata-only patches lack ---/+++ headers. Match both copies of the
+  // path because Git leaves ordinary spaces unquoted in its diff header.
+  const samePath = /^diff --git a\/(.+) b\/\1\n/.exec(patch);
+  return (
+    samePath?.[1] ??
+    (file.newPath === "/dev/null" ? file.oldPath : file.newPath)
+  );
+}
+
+/** Keep each file's place in the pane while its diff and syntax tokens are unmounted. */
+function ViewportFileCard({ file, patch }: { file: FileData; patch: string }) {
+  const card = useRef<HTMLElement>(null);
+  const measuredHeight = useRef<number>(undefined);
+  const [visible, setVisible] = useState(false);
+  const [expanded, setExpanded] = useState(true);
+  const title = fileTitle(file, patch);
+  const { added, deleted } = useMemo(() => {
+    let added = 0;
+    let deleted = 0;
+    for (const hunk of file.hunks) {
+      for (const change of hunk.changes) {
+        if (change.type === "insert") added++;
+        if (change.type === "delete") deleted++;
+      }
+    }
+    return { added, deleted };
+  }, [file]);
+  const total = added + deleted;
+  // Keep both kinds visible in a mixed diff and leave fractional blocks neutral.
+  const blocksFor = (count: number) =>
+    count ? Math.max(1, Math.floor((count * Math.min(total, 5)) / total)) : 0;
+  const addedBlocks = blocksFor(added);
+  const deletedBlocks = blocksFor(deleted);
+  const estimatedHeight = useMemo(() => {
+    const rows = file.hunks.length
+      ? file.hunks.reduce((sum, hunk) => sum + 1 + hunk.changes.length, 0)
+      : patch.trimEnd().split("\n").length;
+    return 28 + rows * 20;
+  }, [file, patch]);
+
+  useEffect(() => {
+    const node = card.current;
+    if (!node) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const entry = entries[entries.length - 1];
+        if (
+          expanded &&
+          !entry.isIntersecting &&
+          entry.boundingClientRect.height > 0
+        )
+          measuredHeight.current = entry.boundingClientRect.height;
+        setVisible(entry.isIntersecting);
+      },
+      { root: node.closest("[data-scroll-root]"), rootMargin: "160px 0px" },
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [expanded]);
+
+  return (
+    <article
+      ref={card}
+      className="workspace-diff-card"
+      style={
+        visible || !expanded
+          ? undefined
+          : { height: measuredHeight.current ?? estimatedHeight }
+      }
+    >
+      {(visible || !expanded) && (
+        <header className="diff-file-path workspace-diff-header">
+          <button
+            type="button"
+            aria-expanded={expanded}
+            aria-label={`${expanded ? "折叠" : "展开"} ${title}`}
+            title={expanded ? "折叠文件差异" : "展开文件差异"}
+            onClick={() => setExpanded(!expanded)}
+          >
+            <ChevronRight aria-hidden="true" />
+          </button>
+          <h3>{title}</h3>
+          <span className="added">+{added}</span>
+          <span className="deleted">−{deleted}</span>
+          <span className="diffstat-blocks" aria-hidden="true">
+            {Array.from({ length: 5 }, (_, i) => (
+              <span
+                key={i}
+                className={
+                  i < addedBlocks
+                    ? "diffstat-add"
+                    : i < addedBlocks + deletedBlocks
+                      ? "diffstat-delete"
+                      : undefined
+                }
+              />
+            ))}
+          </span>
+        </header>
+      )}
+      {visible &&
+        expanded &&
+        (file.hunks.length ? (
+          <ContinuousFileDiff file={file} />
+        ) : (
+          <pre>{patch}</pre>
+        ))}
+    </article>
+  );
 }
 
 /** Parse each side of a hunk separately: missing lines between hunks are not source context. */
@@ -107,16 +237,8 @@ function highlightHunks(file: FileData): TokenizeEnhancer {
   };
 }
 
-function FileDiffWindow({
-  file,
-  stateKey,
-  showPath,
-}: {
-  file: FileData;
-  stateKey: string;
-  showPath: boolean;
-}) {
-  const tokens = useMemo(
+function useDiffTokens(file: FileData) {
+  return useMemo(
     () =>
       file.hunks.some(
         (hunk) =>
@@ -129,6 +251,67 @@ function FileDiffWindow({
           }),
     [file],
   );
+}
+
+/** Render consecutive groups in the file pane, with a header only at each real hunk boundary. */
+function ContinuousFileDiff({ file }: { file: FileData }) {
+  const linesPerGroup = 32;
+  const tokens = useDiffTokens(file);
+  const groups = useMemo(() => {
+    const groups = [];
+    for (const hunk of file.hunks) {
+      for (let start = 0; start < hunk.changes.length; start += linesPerGroup) {
+        groups.push({ hunk, start });
+      }
+    }
+    return groups;
+  }, [file]);
+
+  return (
+    <div className="diff-window" aria-label="版本差异">
+      <WindowList
+        count={groups.length}
+        itemKey={(i) => i}
+        label="差异行组"
+        estimate={linesPerGroup * 20}
+      >
+        {(i) => {
+          const { hunk, start } = groups[i];
+          const group = {
+            ...hunk,
+            changes: hunk.changes.slice(start, start + linesPerGroup),
+          };
+          return (
+            <Diff
+              viewType="unified"
+              diffType={file.type}
+              hunks={[group]}
+              tokens={tokens}
+            >
+              {() => (
+                <>
+                  {start === 0 && <Decoration>{hunk.content}</Decoration>}
+                  <Hunk hunk={group} />
+                </>
+              )}
+            </Diff>
+          );
+        }}
+      </WindowList>
+    </div>
+  );
+}
+
+function FileDiffWindow({
+  file,
+  stateKey,
+  showPath,
+}: {
+  file: FileData;
+  stateKey: string;
+  showPath: boolean;
+}) {
+  const tokens = useDiffTokens(file);
   const [saved, setStart] = useReadingState(stateKey, 0);
   const total = file.hunks.reduce((n, hunk) => n + hunk.changes.length, 0);
   const start = saved < total ? saved : 0;

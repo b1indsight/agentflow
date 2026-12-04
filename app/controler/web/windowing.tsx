@@ -233,6 +233,7 @@ export function WindowList({
   // Wait for a snapshot before mounting: an empty settle would consume and overwrite the bookmark.
   const layout = useRef({
     anchor: null as ReadingAnchor | null,
+    restoredKey: null as RowKey | null,
     restore: reading ? memory.bookmarks.get(reading.key) : undefined,
     geometry: new Map<RowKey, RowGeometry>(),
     keys: [] as RowKey[],
@@ -362,16 +363,21 @@ export function WindowList({
           offset + row.height > visibleTop
         );
       });
-    const pickAnchor = (positions: ReadonlyMap<RowKey, RowGeometry>) => {
+    const pickAnchor = (
+      positions: ReadonlyMap<RowKey, RowGeometry>,
+      preferred?: RowKey | null,
+    ) => {
       const visible = visibleRows(positions);
       const first =
+        visible.find(([key]) => key === preferred) ??
         visible.find(([, row]) => {
           const offset = row.top - root.scrollTop;
           return (
             offset >= visibleTop - 0.5 &&
             offset + row.height <= visibleBottom + 0.5
           );
-        }) ?? visible[0];
+        }) ??
+        visible[0];
       return first
         ? {
             key: first[0],
@@ -402,6 +408,7 @@ export function WindowList({
       const externalPosition =
         scrollMoved && (!clamped || Math.abs(rootTop - anchor.rootTop) > 0.5);
       if (anchor.inputVersion !== before.inputVersion || externalPosition) {
+        before.restoredKey = null;
         // Read the latest input against the previous layout, not a request-start scroll position.
         anchor = pickAnchor(before.geometry);
       }
@@ -416,6 +423,7 @@ export function WindowList({
               ? anchor.offset
               : Math.max(visibleTop, anchor.offset),
         };
+        if (before.restore) before.restoredKey = key;
         const row = geometry.get(key);
         if (!row) {
           before.anchor = anchor;
@@ -429,7 +437,8 @@ export function WindowList({
     }
     before.restore = undefined;
     if (recovery !== null) setRecovery(null);
-    before.anchor = pickAnchor(geometry);
+    // Images may regain their height after remount. Keep the restored row anchored during those measurements.
+    before.anchor = pickAnchor(geometry, before.restoredKey);
     before.geometry = geometry;
     before.keys = keys;
     const visible = visibleRows(geometry).map(([key]) => key);
@@ -469,23 +478,17 @@ export function WindowList({
     const input = () => {
       layout.current.inputVersion++;
       layout.current.restore = undefined;
-    };
-    const navigation = () => {
-      // Header positioning can finish before the initial bookmark restoration.
-      layout.current.inputVersion++;
-      settleLayout();
+      layout.current.restoredKey = null;
     };
     root.addEventListener("wheel", input, { passive: true });
     root.addEventListener("pointerdown", input, { passive: true });
     root.addEventListener("keydown", input);
-    root.addEventListener("window-list-navigation", navigation);
     root.addEventListener("scroll", settleLayout, { passive: true });
     window.addEventListener("resize", settleLayout);
     return () => {
       root.removeEventListener("wheel", input);
       root.removeEventListener("pointerdown", input);
       root.removeEventListener("keydown", input);
-      root.removeEventListener("window-list-navigation", navigation);
       root.removeEventListener("scroll", settleLayout);
       window.removeEventListener("resize", settleLayout);
     };

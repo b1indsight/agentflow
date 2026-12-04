@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
+from uuid import uuid4
 
-from pydantic import Field, SecretStr, ValidationInfo, field_validator, model_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.domain.models import CodingBackend
@@ -23,12 +24,12 @@ class WorkerSettings(BaseSettings):
         extra="ignore",
     )
 
-    worker_id: str
+    worker_id: str | None = None
     execute: bool = Field(default=True, frozen=True)
     worker_token: SecretStr | None = None
     serve_ws_url: str | None  # Explicit None selects a caller-supplied transport.
     worker_status_path: Path | None = None
-    worker_root: Path = Path("~/.agentflow/workers/{worker_id}")
+    worker_root: Path = Field(default_factory=lambda: Path("~/.agentflow/workers") / str(uuid4()))
     worker_repo_workspace_limit: int = Field(default=2, ge=1)
     allowed_coding_agents: tuple[CodingBackend, ...] = Field(default=("codex",), min_length=1)
     codex_run_timeout_seconds: float = Field(default=1200.0, gt=0, allow_inf_nan=False)
@@ -71,19 +72,14 @@ class WorkerSettings(BaseSettings):
 
     @field_validator("worker_id")
     @classmethod
-    def _require_worker_id(cls, value: str) -> str:
-        if not value.strip():
-            raise ValueError("AGENTFLOW_WORKER_ID is required")
+    def _require_worker_id(cls, value: str | None) -> str | None:
+        if value is not None and not value.strip():
+            raise ValueError("AGENTFLOW_WORKER_ID must not be blank")
         return value
 
     @field_validator("worker_root", mode="after")
     @classmethod
-    def _expand_worker_root(cls, value: Path, info: ValidationInfo) -> Path:
-        if value == Path("~/.agentflow/workers/{worker_id}"):
-            worker_id = info.data.get("worker_id")
-            if worker_id is None:
-                return value
-            value = Path(f"~/.agentflow/workers/{worker_id}")
+    def _expand_worker_root(cls, value: Path) -> Path:
         return value.expanduser()
 
     @model_validator(mode="after")

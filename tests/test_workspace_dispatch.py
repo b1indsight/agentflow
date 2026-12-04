@@ -36,6 +36,7 @@ from tests.github import RecordingGitHub
 from tests.test_coordinator import coordinator
 from tests.test_worker_workspaces import managed_seed
 from tests.worker_fixtures import NamingInference
+from tests.worker_storage import journal_json
 
 
 class ControlledWorker(NamingInference, WorkerRuntime):
@@ -133,7 +134,7 @@ async def test_demand_concurrent_dispatch_stop_and_result_isolate_workspaces(
         assert len(worker.workspaces.inventory()) == 1 + 2 * limit
         assert sum(required(store.jobs.get_job(j.id)).state is JobState.QUEUED for j in jobs) == 2
         initial = set(worker.running)
-        before = {flow: execution.state.path.read_bytes() for flow, execution in worker.executions.items()}
+        before = {flow: journal_json(execution.state) for flow, execution in worker.executions.items()}
         await host_transport.close()
         await asyncio.gather(host_task, worker_task, return_exceptions=True)
         assert set(worker.running) == initial  # Connection cleanup does not own agents.
@@ -142,7 +143,7 @@ async def test_demand_concurrent_dispatch_stop_and_result_isolate_workspaces(
         worker_task = asyncio.create_task(worker._serve_connection(worker_transport))
         await wait_until(lambda: worker._connected)
         assert callbacks is not None and set(callbacks.current) == initial
-        assert all(worker.executions[flow].state.path.read_bytes() == raw for flow, raw in before.items())
+        assert all(journal_json(worker.executions[flow].state) == raw for flow, raw in before.items())
         for execution in worker.executions.values():
             assert worker.receive(execution.state.assignment) is execution
         finished, stopped, *siblings = sorted(initial)

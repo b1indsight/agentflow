@@ -43,7 +43,7 @@ class Gateway[Incoming: Message, Outgoing: Message]:
         *callbacks: SessionCallbacks[Incoming],
         replace: bool,
     ) -> None:
-        """Mount peer callbacks on one serial driver; exactly one configures the connection."""
+        """Mount the dispatcher and drive admission independently of connection-owned reactions."""
         registration = None
         code = 1000
         routes = Dispatcher[Incoming]()
@@ -64,24 +64,15 @@ class Gateway[Incoming: Message, Outgoing: Message]:
             async with session.driving():
                 with session.handling():
                     await routes.opened()
+                session.route_with(routes.route)
                 while True:
                     with session.handling():
                         await routes.prepare()
                         until = await routes.poll() if routes.poll is not None else None
                     event = await session.next_event(until=until)
-                    if event is None:
-                        continue
-                    with session.handling():
-                        if callable(event):
+                    if callable(event):
+                        with session.handling():
                             await event()
-                            continue
-                        await routes.message(event)
-                        for item in event.payload:
-                            if routes.before_item is not None:
-                                await routes.before_item(item, event)
-                            await routes.dispatch(item, event)
-                        if routes.message_done is not None:
-                            routes.message_done()
         except Exception as error:
             code = 1011
             if failed is None:

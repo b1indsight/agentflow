@@ -1,3 +1,4 @@
+import { GitCompareArrows } from "lucide-react";
 import type { FlowDetail } from "./types";
 
 const compact = new Intl.NumberFormat("en", {
@@ -7,12 +8,25 @@ const compact = new Intl.NumberFormat("en", {
 
 export function WorkspaceDiff({
   counts,
+  onOpen,
 }: {
-  counts: NonNullable<FlowDetail["workspace_diff"]>;
+  onOpen: () => void;
+  counts: FlowDetail["workspace_diff"];
 }) {
+  if (!counts)
+    return (
+      <button
+        type="button"
+        className="workspace-diff"
+        onClick={onOpen}
+        aria-label="查看工作区差异"
+        title="读取当前工作区的分支差异"
+      >
+        <GitCompareArrows aria-hidden="true" /> 分支差异
+      </button>
+    );
   const total = counts.added + counts.deleted + counts.modified;
-  if (total === 0) return null;
-  const label = `最近一次执行结束时的工作区差异：新增 ${counts.added} 行，删除 ${counts.deleted} 行，修改 ${counts.modified} 行`;
+  const label = `工作区差异：新增 ${counts.added} 行，删除 ${counts.deleted} 行，修改 ${counts.modified} 行`;
   const values = [counts.added, counts.deleted, counts.modified];
   const colors = ["added", "deleted", "modified"];
   const segments = values.filter((value) => value > 0).length;
@@ -20,11 +34,12 @@ export function WorkspaceDiff({
   const coloredLength = 100 - segments * gap;
   let offset = gap / 2;
   return (
-    <span
+    <button
+      type="button"
+      onClick={onOpen}
       className="workspace-diff"
-      role="img"
       aria-label={label}
-      title={label}
+      title={`查看分支差异。${label}`}
     >
       <svg
         aria-hidden="true"
@@ -34,6 +49,7 @@ export function WorkspaceDiff({
         fill="none"
         strokeWidth="3"
       >
+        {!total && <circle cx="10" cy="10" r="7.5" stroke="currentColor" />}
         {values.map((value, i) => {
           if (!value) return null;
           const start = offset;
@@ -61,6 +77,6 @@ export function WorkspaceDiff({
           {compact.format(value).toLowerCase()}
         </span>
       ))}
-    </span>
+    </button>
   );
 }

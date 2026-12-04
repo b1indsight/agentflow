@@ -36,6 +36,7 @@ from app.worker.execution.lifecycle import WorkerProtocolError
 from app.worker.execution.permissions import FULL_ACCESS
 from app.worker.execution.vcs import _run
 from app.worker.runtime import _CONTROL_ENVIRONMENT_KEYS, WorkerRootLock, WorkerRuntime
+from app.worker.state.database import KeyValue
 from tests.test_remote_e2e import QueueConnection
 from tests.test_worker_client import (
     CancellableExecutor,
@@ -45,6 +46,7 @@ from tests.test_worker_client import (
 )
 from tests.test_worker_session import _assignment
 from tests.worker_fixtures import run_worker
+from tests.worker_storage import kv_text
 
 
 async def test_embedded_worker_leaves_process_setup_to_the_host(tmp_path, caplog):
@@ -58,7 +60,7 @@ async def test_embedded_worker_leaves_process_setup_to_the_host(tmp_path, caplog
         await runtime.run()
 
     await asyncio.to_thread(lambda: asyncio.run(serve()))
-    assert (tmp_path / ".worker-id").read_text().strip() == "embedded"
+    assert kv_text(KeyValue(tmp_path, "worker/id")).strip() == "embedded"
     logging.getLogger("host").warning("worker stopped")
     assert "worker stopped" in caplog.messages
 
@@ -87,8 +89,8 @@ def test_distinct_worker_roots_record_identity_and_lock_independently(tmp_path: 
     first.acquire()
     second.acquire()
     try:
-        assert (first_root / ".worker-id").read_text() == "worker-a\n"
-        assert (second_root / ".worker-id").read_text() == "worker-b\n"
+        assert kv_text(KeyValue(first_root, "worker/id")) == "worker-a"
+        assert kv_text(KeyValue(second_root, "worker/id")) == "worker-b"
     finally:
         first.release()
         second.release()
@@ -464,3 +466,46 @@ async def test_runtime_keeps_root_locked_until_owned_process_cleanup_finishes(tm
         release.set()
         runtime.stop()
         await asyncio.gather(running, return_exceptions=True)
+
+
+@pytest.mark.parametrize("execute", [True, False])
+async def test_standalone_restart_uses_stored_id_for_connection_and_registration(tmp_path, monkeypatch, execute):
+    # Only the initial start has an ID in its environment. Both network identities must survive restart.
+    root = tmp_path / "named-root"
+    monkeypatch.setenv("AGENTFLOW_WORKER_ROOT", str(root))
+    monkeypatch.setenv("AGENTFLOW_WORKER_TOKEN", "example")
+    monkeypatch.setenv("AGENTFLOW_SERVE_WS_URL", "wss://control.example/connect")
+    monkeypatch.setenv("AGENTFLOW_EXECUTE", str(execute))
+    monkeypatch.setenv("AGENTFLOW_WORKER_ID", "stored-worker")
+
+    @asynccontextmanager
+    async def connect(url, *, additional_headers, **kwargs):
+        assert additional_headers["X-FlowTool-Worker-ID"] == "stored-worker"
+        yield connection
+
+    monkeypatch.setattr("app.worker.runtime.connect", connect)
+    for _ in range(2):
+        worker = WorkerRuntime(WorkerSettings())
+        connection = ScriptedConnection()
+        connection.messages = [registered_message().model_dump_json()]
+        async with asyncio.timeout(3):
+            running = asyncio.create_task(worker.run())
+            try:
+                while not connection.sent:
+                    await asyncio.sleep(0.01)
+                assert Register.model_validate_json(connection.sent[0]).worker_id == "stored-worker"
+            finally:
+                worker.stop()
+                await running
+        monkeypatch.delenv("AGENTFLOW_WORKER_ID", raising=False)
+    assert KeyValue(root, "worker/id").get() == "stored-worker"
+
+
+async def test_empty_root_needs_bootstrap_identity_and_unlocks_on_failure(tmp_path, monkeypatch):
+    monkeypatch.delenv("AGENTFLOW_WORKER_ID", raising=False)
+    worker = WorkerRuntime(WorkerSettings(worker_root=tmp_path, serve_ws_url=None))
+    with pytest.raises(RuntimeError, match="AGENTFLOW_WORKER_ID on first startup"):
+        await worker.run()
+    lock = WorkerRootLock(tmp_path, "new-worker")
+    lock.acquire()
+    lock.release()

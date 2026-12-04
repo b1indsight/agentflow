@@ -1281,6 +1281,8 @@ for (const width of [1440, 390]) {
     const activityReads = state.reads.filter((path) =>
       path.endsWith("/activity"),
     ).length;
+    if (width === 390)
+      await page.getByRole("button", { name: "切换任务" }).click();
     await page.getByRole("link", { name: "设置", exact: true }).click();
     await expect(codex(page)).toBeVisible();
     await page.goBack();
