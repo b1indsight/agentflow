@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock
 
 import pytest
@@ -59,7 +60,7 @@ async def history_connection():
                 self.routes = routes
                 routes.configure(
                     opened=self.opened,
-                    message=self.message,
+                    message_scope=self.message_scope,
                     unmatched_reply=self.unmatched,
                     validation_error=self.error,
                 )
@@ -67,11 +68,13 @@ async def history_connection():
             async def opened(self):
                 opened.set()
 
-            async def message(self, message):
+            @asynccontextmanager
+            async def message_scope(self, message):
                 if message.connection_epoch != epoch:
                     raise ConnectionError("wrong epoch")
                 if before_message is not None:
                     await before_message(message)
+                yield
 
             async def unmatched(self, item, message):
                 if not isinstance(item, ConversationResult):

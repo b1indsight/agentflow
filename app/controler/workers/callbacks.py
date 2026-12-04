@@ -2,7 +2,8 @@
 
 import asyncio
 import hmac
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from functools import partial
 from uuid import uuid4
 
@@ -11,7 +12,8 @@ from loguru import logger
 from pydantic import ValidationError
 
 from app.communication.dispatch import Dispatcher
-from app.communication.session import Ready, Session, SessionOverflow
+from app.communication.reactions import Ready
+from app.communication.session import Session, SessionOverflow
 from app.contracts.protocol import (
     MAX_PAYLOAD_ITEMS,
     AcceptResultRequest,
@@ -125,6 +127,7 @@ class ServerCallbacks:
         self.coordinator, self.results = coordinator, results
         self.notify_jobs, self.metrics = notify_jobs, metrics
         self.heartbeat_interval, self.heartbeat_timeout = heartbeat_interval, heartbeat_timeout
+        self.session.drain_timeout = heartbeat_timeout
         self.poll_interval = poll_interval
         self.worker: WorkerRecord | None = None
         self.current: dict[int, tuple[Job, str, ExecutionTask | None]] = {}
@@ -146,7 +149,6 @@ class ServerCallbacks:
         self._sent: dict[str, AcceptResultResponse | StopAccepted | RecoveryRejected] = {}
         self._unmatched_error_logged = False
         self._recovery_required = False
-        self._refresh_receive = False
         self.flow = ServerFlowCallbacks(
             worker_id=worker_id,
             session=session,
@@ -173,13 +175,12 @@ class ServerCallbacks:
         routes.register("server.accept_stop", AcceptStop, self.on_accept_stop)
         routes.configure(
             opened=self.on_opened,
-            message=self.on_message,
+            message_scope=self.message_scope,
             unmatched_reply=self.on_unmatched_reply,
             validation_error=self.on_error,
             published=self.on_published,
             poll=self.poll,
             before_item=self.before_item,
-            message_done=self.on_message_done,
             failed=self.on_failed,
             closed=self.on_closed,
             unrouted=self.flow.on_unrouted,
@@ -424,11 +425,11 @@ class ServerCallbacks:
                 self.inference_current, self.inference_cancelling = None, False
             elif not self.inference_cancelling and self.inference.inference_needs_cancel(current.id):
                 assert current.assignment_token is not None
+                self.inference_cancelling = True
                 await self.session.send(CancelJob(
                     **message_header(self.epoch), control="cancel_job", payload=[],
                     job_id=current.id, assignment_token=current.assignment_token,
                 ))
-                self.inference_cancelling = True
         if self.inference_current is None and self.register.inference is not None:
             token = uuid4().hex
             job = self.assignments.assign_job(self.worker_id, token, self.epoch, slot="infer")
@@ -485,32 +486,43 @@ class ServerCallbacks:
             self._validate_active(message.job_id, message.assignment_token)
         return False
 
-    async def on_message(self, message: WorkerMessageUnion) -> None:
-        # Independent queries, capacity results and validation errors do not prove coding progress.
-        liveness = not self._inference_heartbeat(message) or (not self.current and not self.stopping)
-        self._refresh_receive = liveness and message.connection_epoch == self.epoch and (
-            message.control is not None
-            or any(item.execution() is not None and not isinstance(item, RenewPushCredential)
-                   for item in message.payload)
+    def should_refresh_deadline(self, message: WorkerMessageUnion) -> bool:
+        """Decide liveness for an authorized, current message before handling its payload."""
+        if self._inference_heartbeat(message) and (self.current or self.stopping):
+            return False
+        return message.control is not None or any(
+            item.execution() is not None and not isinstance(item, RenewPushCredential)
+            for item in message.payload
         )
-        if (
+
+    @asynccontextmanager
+    async def message_scope(self, message: WorkerMessageUnion) -> AsyncIterator[None]:
+        """Capture liveness at entry and renew only after the whole envelope succeeds."""
+        # Late validation errors still go to their correlation handler. A completed
+        # assignment's heartbeat also keeps its payload, but has no control effects.
+        stale_errors = (
             message.control is None
             and message.connection_epoch != self.epoch
             and all(isinstance(item, ValidationErrorResult) for item in message.payload)
-        ):
-            return
-        if self._validate_control(message):
-            self._refresh_receive = False  # Old work cannot keep another assignment alive.
-            return  # Gateway still validates and dispatches every payload item.
+        )
+        refresh = False
+        if not stale_errors and not self._validate_control(message):
+            refresh = self.should_refresh_deadline(message)
+            await self.on_message(message)
+        yield
+        if self._recovery_required:
+            raise ProtocolViolation("critical protocol payload rejected; recovery required")
+        if refresh:
+            self.receive_deadline = asyncio.get_running_loop().time() + self.heartbeat_timeout
+
+    async def on_message(self, message: WorkerMessageUnion) -> None:
         if isinstance(message, Inventory):
             await self._inventory(message)
-            return
-        if isinstance(message, Heartbeat) and self._inference_heartbeat(message):
+        elif isinstance(message, Heartbeat) and self._inference_heartbeat(message):
             self.assignments.heartbeat_assignment(
                 message.job_id, self.worker_id, message.assignment_token, self.epoch,
             )
-            return
-        if (
+        elif (
             isinstance(message, Heartbeat)
             and message.job_id not in self.stopping
             and not self.assignments.heartbeat_assignment(
@@ -540,12 +552,6 @@ class ServerCallbacks:
         for stop in self.stops.pending_for_worker(self.worker_id):
             if stop.job_id not in self.starting:
                 await self._begin_stop(stop)
-
-    def on_message_done(self) -> None:
-        if self._recovery_required:
-            raise ProtocolViolation("critical protocol payload rejected; recovery required")
-        if self._refresh_receive:
-            self.receive_deadline = asyncio.get_running_loop().time() + self.heartbeat_timeout
 
     async def on_renew_push_credential(self, item: RenewPushCredential, message: WorkerMessageUnion) -> None:
         """Admit bounded signing work without holding up this worker's heartbeats and stops."""
@@ -628,7 +634,8 @@ class ServerCallbacks:
         )
         if receipt in {"conflict", "rejected"}:
             raise ProtocolViolation("result conflicts with persisted assignment facts")
-        await self.results.apply(job.id)
+        if receipt != "applied":
+            await self.results.apply(job.id)
 
     async def on_inference_result(
         self, item: InferenceResult, message: WorkerMessageUnion | None = None
@@ -646,7 +653,8 @@ class ServerCallbacks:
             return
         await self.results.apply(item.job_id)
         self.routes.forget_reply(item.reply_to)
-        self.inference_current, self.inference_cancelling = None, False
+        if self.inference_current is current:
+            self.inference_current, self.inference_cancelling = None, False
         self.notify_jobs()
 
     async def _inference_rejected(self, request: InferenceRequest, reason: str) -> None:
@@ -658,15 +666,16 @@ class ServerCallbacks:
         ))
 
     async def on_accept_result(self, item: AcceptResultRequest, message: WorkerMessageUnion) -> None:
-        if item.arguments.job_id in self.stopping:
-            self._validate_active(item.arguments.job_id, item.arguments.assignment_token)
         job = self._validate_result_call(item)
         if job.id in self.stopping:
+            self._validate_active(job.id, item.arguments.assignment_token)
             return
         if job.result_applied_at is None:
             if not self._matches_current(job.id, item.arguments.assignment_token):
                 raise ProtocolViolation("unapplied result is not the current assignment")
             await self.results.apply(job.id)
+            if job.id in self.stopping:
+                return
         if await self._accept_result(item):
             if self._matches_current(job.id, item.arguments.assignment_token):
                 self.routes.forget_reply(execution_call_id(job.id, item.arguments.assignment_token))

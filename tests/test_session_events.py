@@ -1,11 +1,22 @@
-"""The shared driver serializes business while owning only communication observers."""
+"""Connection dispatch, reaction lifetimes and local observer delivery."""
 
 import asyncio
+from contextlib import asynccontextmanager, nullcontext
 
 import pytest
 
 from app.communication.dispatch import Dispatcher
 from app.communication.gateway import Gateway
+from app.communication.requests import request_reply
+from app.communication.session import Session
+from app.contracts.protocol import (
+    MAX_PAYLOAD_ITEMS,
+    ExecutionIdentity,
+    Started,
+    call_header,
+    parse_worker_message,
+)
+from app.controler.workers.transport import control_ack
 from tests.test_communication_session import (
     Call,
     Packet,
@@ -17,6 +28,7 @@ from tests.test_communication_session import (
     query,
     reply,
 )
+from tests.wire import worker_message
 
 
 async def test_ready_fairness_rearm_and_read_failure_drain():
@@ -114,7 +126,7 @@ async def test_gateway_deadline_covers_callback_and_cleanup(reverse):
         def bind(self, routes):
             routes.configure(
                 opened=self.opened,
-                message=self.message,
+                message_scope=self.message_scope,
                 unmatched_reply=self.on_error,
                 validation_error=self.on_error,
                 closed=self.closed,
@@ -123,8 +135,10 @@ async def test_gateway_deadline_covers_callback_and_cleanup(reverse):
         async def opened(self):
             seen.append("opened")
 
-        async def message(self, message):
+        @asynccontextmanager
+        async def message_scope(self, message):
             seen.append("message")
+            yield
 
         async def on_error(self, error, message):
             pytest.fail("unexpected validation error")
@@ -164,6 +178,96 @@ async def test_gateway_deadline_covers_callback_and_cleanup(reverse):
     assert session.closed and gateway.get("peer") is None
 
 
+@pytest.mark.parametrize("close_while_blocked", [False, True])
+async def test_dispatch_runs_sibling_job_while_preserving_job_and_envelope_order(close_while_blocked):
+    socket = Socket()
+    session = Session(socket, parse=parse_worker_message, make_ack=control_ack, epoch="epoch")
+    session.start()
+    entered, release, sibling, ordered, finished = (asyncio.Event() for _ in range(5))
+    seen = []
+
+    def started(job_id):
+        return Started(**call_header(), method="server.execution_started",
+                       arguments=ExecutionIdentity(job_id=job_id, assignment_token="token"))
+
+    first, same_job, other_job = (started(job) for job in (1, 1, 2))
+    # A single full envelope still leaves room to dispatch an independent job.
+    same_envelope = [started(1) for _ in range(MAX_PAYLOAD_ITEMS - 1)]
+
+    async def ignore(*args):
+        pass
+
+    async def handle(item, message):
+        seen.append(item)
+        if item == first:
+            entered.set()
+            try:
+                await release.wait()
+            finally:
+                finished.set()
+        elif item == other_job:
+            sibling.set()
+        elif item == same_job:
+            ordered.set()
+
+    class Callbacks:
+        def bind(self, routes):
+            routes.configure(opened=ignore, message_scope=lambda _: nullcontext(), unmatched_reply=ignore, validation_error=ignore)
+            routes.register(first.method, Started, handle)
+
+    gateway = Gateway()
+    server = asyncio.create_task(gateway.serve("peer", session, Callbacks(), replace=False))
+    try:
+        await socket.incoming.put(worker_message(first, *same_envelope, epoch="epoch").model_dump_json())
+        await asyncio.wait_for(entered.wait(), 1)
+        for item in (same_job, other_job):
+            await socket.incoming.put(worker_message(item, epoch="epoch").model_dump_json())
+        await asyncio.wait_for(sibling.wait(), 1)
+        assert seen == [first, other_job]
+        if not close_while_blocked:
+            release.set()
+            await asyncio.wait_for(ordered.wait(), 1)
+            assert seen == [first, other_job, *same_envelope, same_job]
+    finally:
+        await gateway.close()
+        await asyncio.gather(server, return_exceptions=True)
+    assert finished.is_set()
+    assert ordered.is_set() != close_while_blocked
+
+
+async def test_handler_can_await_round_trip_on_its_own_connection():
+    socket = Socket()
+    session = make_session(socket)
+    gateway = Gateway[Packet, Packet]()
+    received = asyncio.get_running_loop().create_future()
+
+    async def ignore(*args):
+        pass
+
+    async def handle(item, message):
+        call = query(item.value)
+        registration = gateway.get("peer")
+        assert registration is not None
+        result, _ = await request_reply(registration, call, Reply, packet(call), timeout=1)
+        received.set_result(result.value)
+
+    class Callbacks:
+        def bind(self, routes):
+            routes.configure(opened=ignore, message_scope=lambda _: nullcontext(), unmatched_reply=ignore, validation_error=ignore)
+            routes.register("test.event", Call, handle)
+
+    server = asyncio.create_task(gateway.serve("peer", session, Callbacks(), replace=False))
+    try:
+        socket.incoming.put_nowait(packet(event("question")).model_dump_json())
+        outgoing = Packet.model_validate_json(await asyncio.wait_for(socket.sent.get(), 1))
+        call, = outgoing.payload
+        socket.incoming.put_nowait(packet(reply(call, "answer")).model_dump_json())
+        assert await asyncio.wait_for(received, 1) == "answer"
+    finally:
+        await gateway.close()
+        await asyncio.gather(server, return_exceptions=True)
+
+
 def test_registration_is_exact_frozen_and_direction_local():
     async def callback(item, message):
         pass
@@ -179,7 +283,7 @@ def test_registration_is_exact_frozen_and_direction_local():
         routes.register("test.query", Reply, callback)
     routes.configure(
         opened=lambda: callback(None, None),
-        message=lambda message: callback(None, message),
+        message_scope=lambda _: nullcontext(),
         unmatched_reply=callback,
         validation_error=callback,
     )
@@ -220,7 +324,7 @@ async def test_reply_hook_runs_after_correlation_before_original_caller(register
         routes.register(first.method, Call, unexpected)
     routes.configure(
         opened=unexpected,
-        message=unexpected,
+        message_scope=lambda _: nullcontext(),
         unmatched_reply=unmatched,
         validation_error=unexpected,
         unrouted=unexpected,
@@ -229,15 +333,22 @@ async def test_reply_hook_runs_after_correlation_before_original_caller(register
     routes.expect_reply(first, Reply, deliver_first, on_reply=hook)
     routes.expect_reply(second, Reply, deliver_second, on_reply=hook)
 
+    # A queued reply cannot be delivered to a new owner that reused the invocation ID.
+    previous = routes.route(packet(reply(first)))
+    routes.forget_reply(first.message_id)
+    routes.expect_reply(first, Reply, deliver_first, on_reply=hook)
+    await previous.run()
+
     unrelated = reply(query())
-    await routes.dispatch(unrelated, packet(unrelated))
+    await routes.route(packet(unrelated)).run()
     invalid = reply(first, "invalid")
     with pytest.raises(ValueError, match="invalid reply"):
-        await routes.dispatch(invalid, packet(invalid))
+        await routes.route(packet(invalid)).run()
     for request in (second, first, first):
         response = reply(request)
-        await routes.dispatch(response, packet(response))
+        await routes.route(packet(response)).run()
     assert seen == [
+        "unmatched",
         "unmatched",
         "hook:invalid",
         "hook:second",

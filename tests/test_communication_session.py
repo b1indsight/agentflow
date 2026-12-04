@@ -154,6 +154,24 @@ async def test_single_oversized_message_is_rejected_without_delivery():
         await session.close()
 
 
+async def test_consecutive_writes_stay_together_while_another_handler_sends():
+    socket = Socket()
+    socket.release_write.clear()
+    session = make_session(socket)
+    first, second, other = (packet(event(value)) for value in ("inventory", "result", "other"))
+    try:
+        group = asyncio.create_task(session.send(first, second))
+        await asyncio.wait_for(socket.write_started.wait(), 1)
+        sibling = asyncio.create_task(session.send(other))
+        socket.release_write.set()
+        assert all(await asyncio.gather(group, sibling))
+        assert [Packet.model_validate_json(socket.sent.get_nowait()) for _ in range(3)] == [
+            first, second, other,
+        ]
+    finally:
+        await session.close()
+
+
 async def test_serialized_send_checks_guard_at_actual_write_and_close_joins_without_canceling_caller():
     socket = Socket()
     socket.release_write.clear()

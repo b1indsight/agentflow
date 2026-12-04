@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import nullcontext
 from unittest.mock import AsyncMock
 
 import pytest
@@ -161,7 +162,7 @@ async def test_unhandled_driver_failure_closes_as_internal_error(handling):
         def bind(self, routes):
             routes.configure(
                 opened=self.opened,
-                message=AsyncMock(),
+                message_scope=lambda _: nullcontext(),
                 unmatched_reply=AsyncMock(),
                 validation_error=AsyncMock(),
                 failed=None if handling == 'missing' else self.failed,
