@@ -30,7 +30,7 @@ from app.contracts.receipts import (
     merge_notice_digest,
     stop_receipt_digest,
 )
-from app.worker.state.record import decode_journal
+from scripts.migrate_worker_storage import decode_journal
 
 ROOT = ("/worker-root", 1, 2)
 DIGEST = "7d5ffce4a80c24063e4b20afae27f1eb2b9b2ff35c2e4457ce28ba5371199e8e"

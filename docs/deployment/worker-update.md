@@ -70,7 +70,7 @@ Server 与 Worker 的更新互不等待；Server 流程见 [Server 更新](serve
 保留原 ID、root 和文件，按上述流程正常更新、重启即可，无需手动删除、移动或编辑 journal。
 源码和容器按各自方式更新后也使用相同的读取逻辑，安装器本身不迁移运行状态。
 
-首次启动时，worker 在根目录创建私有的 `worker.sqlite3`，将执行证据、键值记录和文件映射在同一事务中导入。旧文件保留升级时的内容。后续的状态推进和 ACK 写入数据库，已完成的结果仍按原恢复协议重放。回退到读取 JSON 的版本需要恢复配套的升级前备份。[Worker 本地存储与升级](../architecture/worker-storage.md)
+升级文件存储版前，停止 worker，从本仓库运行 `uv run python -m scripts.migrate_worker_storage /path/to/worker-root`，将执行证据、键值记录和文件映射导入原根目录的 `worker.sqlite3`。旧文件保留升级时的内容。后续的状态推进和 ACK 写入数据库，已完成的结果仍按原恢复协议重放。回退到读取 JSON 的版本需要恢复配套的升级前备份。[Worker 本地存储与升级](../architecture/worker-storage.md)
 
 Server 与 Worker 的网络协议必须匹配 v17；不混跑 v16，但两版均使用 journal v5 / inbox v1。
 v3 / 协议 v13、未知或混合消息版本、损坏记录，

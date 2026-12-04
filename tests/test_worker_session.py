@@ -31,6 +31,7 @@ from app.worker.execution.executor import WorkerExecutor
 from app.worker.execution.lifecycle import WorkerExecution, WorkerProtocolError
 from app.worker.execution.vcs import VcsOutcome
 from app.worker.state.execution import ExecutionState, ExecutionStateError
+from scripts.migrate_worker_storage import migrate
 from tests.worker_storage import journal_json
 
 
@@ -184,7 +185,7 @@ def test_recovery_preserves_conflicting_journal_files(tmp_path: Path, damage: st
         (tmp_path / "journals/current.json").write_text('{"flow_id": true}')
     before = {p: p.read_bytes() for p in tmp_path.rglob("*.json")}
     with pytest.raises(ExecutionStateError):
-        ExecutionState.scan(tmp_path)
+        migrate(tmp_path)
     assert {p: p.read_bytes() for p in tmp_path.rglob("*.json")} == before
 
 
@@ -193,7 +194,7 @@ def test_corrupt_journal_is_preserved_for_diagnosis(tmp_path: Path) -> None:
     path.write_text("not-json")
 
     with pytest.raises(ExecutionStateError, match="invalid worker journal"):
-        ExecutionState(tmp_path, 3).load()
+        migrate(tmp_path)
 
     assert path.read_text() == "not-json"
 
@@ -270,6 +271,7 @@ def test_legacy_layout_migration_preserves_previous_flow_bytes(tmp_path: Path) -
     original = json.dumps(data)
     legacy = tmp_path / "assignment-journal.json"
     legacy.write_text(original)
+    migrate(tmp_path)
     journal = ExecutionState(tmp_path, 3)
     assert journal.load() is not None
     assert legacy.read_text() == original and not (tmp_path / "journals").exists()
@@ -286,29 +288,30 @@ def test_legacy_layout_migration_preserves_previous_flow_bytes(tmp_path: Path) -
 def test_interrupted_legacy_import_can_resume_without_overwriting_evidence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, conflict: bool,
 ) -> None:
-    from app.worker.state import database
+    from scripts import migrate_worker_storage
 
     original = json.dumps(_previous_journal(tmp_path))
     legacy = tmp_path / "assignment-journal.json"
     legacy.write_text(original)
-    save = database.save_execution
+    save = migrate_worker_storage.save_execution
 
     def interrupt(db, record):
         save(db, record)
         raise OSError("migration interrupted")
 
-    monkeypatch.setattr(database, "save_execution", interrupt)
+    monkeypatch.setattr(migrate_worker_storage, "save_execution", interrupt)
     with pytest.raises(ExecutionStateError, match="invalid worker journal"):
-        ExecutionState.scan(tmp_path)
+        migrate(tmp_path)
     assert legacy.read_text() == original
-    monkeypatch.setattr(database, "save_execution", save)
+    monkeypatch.setattr(migrate_worker_storage, "save_execution", save)
     if conflict:
         directory = tmp_path / "journals"
         directory.mkdir()
         (directory / "flow-3.json").write_text(original)
         with pytest.raises(ExecutionStateError, match="conflicts"):
-            ExecutionState.scan(tmp_path)
+            migrate(tmp_path)
     else:
+        migrate(tmp_path)
         resumed = ExecutionState(tmp_path, 3)
         resumed.acknowledge(5, JobState.FAILED)
         saved = resumed.load()
@@ -329,6 +332,7 @@ def test_predecessor_journal_recovers_and_upgrades_on_ack(
     session = ExecutionState(tmp_path, 3)
     legacy = tmp_path / "assignment-journal.json"
     legacy.write_text(original)
+    migrate(tmp_path)
 
     recovery = session.recovery(executor_active=False)
     assert recovery is not None
@@ -413,12 +417,11 @@ def test_invalid_predecessor_journal_is_preserved(
         target = child
     target[key] = value
     original = json.dumps(data)
-    session = ExecutionState(tmp_path, 3)
     legacy = tmp_path / "assignment-journal.json"
     legacy.write_text(original)
 
     with pytest.raises(ExecutionStateError):
-        session.load()
+        migrate(tmp_path)
 
     assert legacy.read_text() == original
 

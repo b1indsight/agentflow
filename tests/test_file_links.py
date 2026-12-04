@@ -23,6 +23,7 @@ from app.worker.execution.lifecycle import WorkerProtocolError
 from app.worker.runtime import WorkerRuntime
 from app.worker.state.file_links import FileLinks
 from app.worker.transport.state import WorkerStateCallbacks
+from scripts.migrate_worker_storage import migrate
 from tests.access import AccessIssuer
 from tests.test_remote_e2e import QueueConnection, QueueSocket, remote_connection
 from tests.test_remote_e2e import remote_flow as remote_flow  # noqa: PLC0414
@@ -318,6 +319,7 @@ async def test_amp_download_is_lazy_private_ephemeral_and_restartable(server_run
             "a" * 32: {"path": str(local), "device": metadata.st_dev, "inode": metadata.st_ino},
             "c" * 32: {"url": AMP_ATTACHMENT},
         }))
+        migrate(root)
     content = b"\x89PNG\r\n\x1a\n" + b"x" * (MAX_FILE_BYTES - 8)
     downloads = []
 

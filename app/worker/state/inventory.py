@@ -12,7 +12,6 @@ from app.worker.execution.vcs import VcsVerificationError
 SkillName = Annotated[str, Field(pattern=r"^[a-z0-9]+(-[a-z0-9]+)*$")]
 SKILL_LINKS = TypeAdapter(dict[SkillName, str])
 SKILL_COMMIT = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
-SKILL_VERSIONS = TypeAdapter(dict[str, Annotated[str, Field(pattern=rf"^{SKILL_COMMIT.pattern}$")]])
 
 
 class WorkspaceSlot(BaseModel):
@@ -55,14 +54,6 @@ class WorkspaceManifest(BaseModel):
     root_identity: tuple[str, int, int]
     inference: InferenceWorkspace | None = None
     slots: list[WorkspaceSlot] = Field(default_factory=list)
-
-    @classmethod
-    def decode(cls, raw: str, identity: tuple[str, int, int], worker_id: str | None) -> Self:
-        try:
-            manifest = cls.model_validate_json(raw)
-        except ValueError as error:
-            raise VcsVerificationError("workspace", "invalid workspace manifest") from error
-        return manifest.validate_owner(identity, worker_id)
 
     def validate_owner(self, identity: tuple[str, int, int], worker_id: str | None) -> Self:
         if self.root_identity != identity or (worker_id is not None and self.worker_id != worker_id):

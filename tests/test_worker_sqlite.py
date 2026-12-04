@@ -8,6 +8,7 @@ from app.worker.runtime import WorkerRootLock
 from app.worker.state.database import KeyValue, transaction
 from app.worker.state.execution import ExecutionState
 from app.worker.state.file_links import FileLinks
+from scripts.migrate_worker_storage import migrate
 from tests.test_worker_session import _previous_journal
 
 
@@ -23,16 +24,29 @@ def test_mixed_worker_directory_imports_atomically_and_only_once(tmp_path: Path)
     (inference / "skill-versions.json").write_text(versions)
     journal = _previous_journal(tmp_path, stopped=True)
     (tmp_path / "assignment-journal.json").write_text(json.dumps(journal))
-    manifest = {"version": 3, "worker_id": "old-worker", "root_identity": journal["root_identity"]}
+    repository_slot = "c" * 32
+    binding = {"slot_id": repository_slot, "repository": "org/code", "flow_id": 3, "generation": 2}
+    manifest = {
+        "version": 3, "worker_id": "old-worker", "root_identity": journal["root_identity"],
+        "inference": {"slot_id": slot},
+        "slots": [{"slot_id": repository_slot, "repository": "org/code", "generation": 2, "binding": binding,
+                   "relative_path": f"workspaces/org/code/{repository_slot}", "kind": "copy"}],
+    }
     (tmp_path / "workspace-pool.json").write_text(json.dumps(manifest))
     links = tmp_path / "file-links.json"
     links.write_text("{")
     lock = WorkerRootLock(tmp_path, "old-worker")
     with pytest.raises(ValueError):
-        lock.acquire()
+        migrate(tmp_path)
+    assert not (tmp_path / "worker.sqlite3").exists()
     links.write_text(json.dumps({slot: {"path": "/old"}}))
+    migrate(tmp_path)
     lock.acquire()
     try:
+        with pytest.raises(RuntimeError, match="already in use"):
+            migrate(tmp_path)
+        assert json.loads(KeyValue(tmp_path, f"workspace/slot/{repository_slot}").get() or "{}")["binding"] == binding
+        assert json.loads(KeyValue(tmp_path, "workspace/inference").get() or "{}")["slot_id"] == slot
         assert json.loads(KeyValue(tmp_path, "workspace/root").get() or "null") == manifest["root_identity"]
         assert KeyValue(tmp_path, f"skill/version/{slot}/org/skills").get() == "b" * 40
         assert KeyValue(tmp_path, f"skill/link/{slot}/review").get() == "/skills/review"
@@ -47,6 +61,8 @@ def test_mixed_worker_directory_imports_atomically_and_only_once(tmp_path: Path)
         links.write_text("{}")
     finally:
         lock.release()
+    with pytest.raises(FileExistsError):
+        migrate(tmp_path)
     assert KeyValue(tmp_path, f"skill/link/{slot}/review").get() is None
     assert FileLinks(tmp_path).lookup(slot) == (None, {"path": "/old"})
 
@@ -61,55 +77,11 @@ def test_concurrent_first_registrations_share_a_handle(tmp_path: Path) -> None:
     assert not (tmp_path / "file-links.json").exists()
 
 
-def test_v1_upgrade_rolls_back_and_keeps_authoritative_rows(tmp_path: Path) -> None:
-    # A v1 worker can have newer pins than its legacy files. Interrupt the actual
-    # rewrite after deletion, then retry from the same authoritative SQLite rows.
-    import sqlite3
-    from contextlib import closing
-
-    from app.worker.state.database import SkillLinks
-
-    handle = FileLinks(tmp_path).register("codex", {"path": "/kept"})
-    slot = "a" * 32
-    versions = {"org/z": "e" * 40, "org/a": "f" * 40}
-    repository_slot = "b" * 32
-    binding = {"slot_id": repository_slot, "repository": "org/code", "flow_id": 9, "generation": 2}
-    repo = {"slot_id": repository_slot, "repository": "org/code", "generation": 2, "binding": binding,
-            "relative_path": "workspaces/org/code/" + repository_slot, "kind": "copy",
-            "release_job_id": 7, "release_assignment_token": "release-token"}
-    stat = tmp_path.stat()
-    pool = {"version": 3, "worker_id": "live-worker", "root_identity": [str(tmp_path.resolve()), stat.st_dev, stat.st_ino],
-            "inference": {"slot_id": slot}, "slots": [repo]}
-    old = {
-        "workspace-pool.json": json.dumps(pool),
-        ".worker-id": "live-worker\n",
-        f"inference/{slot}/skill-versions.json": json.dumps(versions),
-        f"skill-links-{slot}.json": '{"lint":"/lint","review":"/review"}',
-    }
-    (tmp_path / ".worker-id").write_text("obsolete-worker")
-    with closing(sqlite3.connect(tmp_path / "worker.sqlite3")) as db, db:
-        db.executemany("INSERT INTO kv VALUES (?,?)", old.items())
-        db.execute("PRAGMA user_version=1")
-        db.execute("""CREATE TRIGGER interrupt BEFORE INSERT ON kv WHEN new.key='worker/id'
-                      BEGIN SELECT RAISE(ABORT,'interrupted'); END""")
-    with pytest.raises(sqlite3.IntegrityError, match="interrupted"):
-        KeyValue(tmp_path, "worker/id").get()
-    with closing(sqlite3.connect(tmp_path / "worker.sqlite3")) as db, db:
-        assert dict(db.execute("SELECT key,value FROM kv")) == old
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 1
-        db.execute("DROP TRIGGER interrupt")
-    assert KeyValue(tmp_path, "worker/id").get() == "live-worker"
-    saved = json.loads(KeyValue(tmp_path, f"workspace/slot/{repository_slot}").get() or "{}")
-    assert saved["binding"] == binding and saved["release_assignment_token"] == "release-token"
-    assert json.loads(KeyValue(tmp_path, "workspace/inference").get() or "{}")["slot_id"] == slot
-    assert KeyValue(tmp_path, f"skill/latest/{slot}").get() == versions["org/a"]
-    assert KeyValue(tmp_path, f"skill/version/{slot}/org/z").get() == versions["org/z"]
-    links = SkillLinks(tmp_path, slot)
-    links.update({"lint": "/new-lint"})
-    assert links.entries() == {"lint": "/new-lint", "review": "/review"}
-    assert FileLinks(tmp_path).lookup(handle) == ("codex", {"path": "/kept"})
-    with transaction(tmp_path) as db:
-        assert not (old.keys() & dict(db.execute("SELECT key,value FROM kv")).keys())
+def test_worker_creates_current_schema_without_reading_old_files(tmp_path: Path) -> None:
+    (tmp_path / "workspace-pool.json").write_text("invalid old file")
+    (tmp_path / ".worker-id").write_text("old-worker")
+    assert KeyValue(tmp_path, "worker/id").get() is None
+    assert ExecutionState.scan(tmp_path) == []
 
 
 async def test_claim_writes_only_the_selected_slot(tmp_path: Path) -> None:

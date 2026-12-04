@@ -2,17 +2,13 @@
 
 import json
 import os
-import re
 import sqlite3
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
 
-from pydantic import JsonValue, TypeAdapter
-
-from app.contracts.files import FileId
-from app.worker.state.inventory import SKILL_LINKS, SKILL_VERSIONS, WorkspaceManifest
-from app.worker.state.record import ExecutionRecord, JournalSelection, decode_journal
+from app.worker.state.inventory import SKILL_LINKS
+from app.worker.state.record import ExecutionRecord
 
 
 class ExecutionStateError(RuntimeError):
@@ -35,7 +31,6 @@ _COLUMNS = """
     selected_workspace TEXT, selected_generation INTEGER, execution_nonce TEXT, stopped TEXT,
     version INTEGER NOT NULL, coding_agent TEXT
 """
-_LINKS = TypeAdapter(dict[FileId, dict[str, JsonValue]])
 
 
 def save_execution(db: sqlite3.Connection, record: ExecutionRecord) -> None:
@@ -64,49 +59,9 @@ def read_execution(row: sqlite3.Row, root: Path) -> ExecutionRecord:
     return record
 
 
-def _import_journals(db: sqlite3.Connection, root: Path) -> None:
-    directory = root / "journals"
-    legacy = root / "assignment-journal.json"
-    if directory.is_symlink() or (directory.exists() and not directory.is_dir()):
-        raise ExecutionStateError("invalid worker journal directory")
-    stat = root.stat()
-    identity = str(root.resolve()), stat.st_dev, stat.st_ino
-    selected = None
-    paths = sorted(directory.iterdir()) if directory.exists() else []
-    if legacy.exists() or legacy.is_symlink():
-        paths.append(legacy)
-    for path in paths:
-        try:
-            if path.is_symlink() or not path.is_file():
-                raise ValueError("invalid journal file")
-            if path.name == "current.json":
-                selected = JournalSelection.model_validate_json(path.read_bytes()).flow_id
-                continue
-            if re.fullmatch(r"\.(?:flow-[1-9][0-9]*|current)\.json\.[a-z0-9_]{8}", path.name):
-                continue
-            record = decode_journal(path.read_text(), root_identity=identity)
-            if path == legacy:
-                if (selected is not None and selected != record.flow_id) or db.execute(
-                    "SELECT 1 FROM executions WHERE flow_id=?", (record.flow_id,)
-                ).fetchone():
-                    raise ExecutionStateError("legacy worker journal conflicts with journals directory")
-            elif path.name != f"flow-{record.flow_id}.json":
-                raise ValueError("invalid journal filename")
-            save_execution(db, record)
-        except (OSError, ValueError) as error:
-            raise ExecutionStateError(f"invalid worker journal at {path}") from error
-
-
-def _initialize(db: sqlite3.Connection, root: Path) -> None:
+def _initialize(db: sqlite3.Connection) -> None:
     version = db.execute("PRAGMA user_version").fetchone()[0]
     if version == 2:
-        return
-    if version == 1:
-        old = dict(db.execute("SELECT key,value FROM kv"))
-        values = _split_legacy_keys(root, old)
-        db.execute("DELETE FROM kv")
-        save_values(db, values)
-        db.execute("PRAGMA user_version=2")
         return
     if version != 0:
         raise RuntimeError("unsupported worker database version")
@@ -114,29 +69,7 @@ def _initialize(db: sqlite3.Connection, root: Path) -> None:
     db.execute(f"CREATE TABLE executions ({_COLUMNS})")
     db.execute("CREATE TABLE file_links (handle TEXT PRIMARY KEY, backend TEXT, source TEXT NOT NULL)")
     db.execute("CREATE INDEX file_links_source ON file_links(source)")
-    _import_journals(db, root)
-    save_values(db, _split_legacy_keys(root, _read_legacy_kv(root)))
-    _import_file_links(db, root)
     db.execute("PRAGMA user_version=2")
-
-
-def _read_legacy_kv(root: Path) -> dict[str, str]:
-    inference = root / "inference"
-    if inference.is_symlink():
-        raise ValueError("invalid inference directory")
-    paths = [root / ".worker-id", root / "workspace-pool.json", *root.glob("skill-links-*.json")]
-    if inference.is_dir():
-        for slot in inference.iterdir():
-            if slot.is_symlink():
-                raise ValueError("invalid inference workspace")
-            paths.append(slot / "skill-versions.json")
-    records = {}
-    for path in paths:
-        if path.is_symlink() or (path.exists() and not path.is_file()):
-            raise ValueError(f"invalid worker record at {path}")
-        if path.exists():
-            records[str(path.relative_to(root))] = path.read_text()
-    return records
 
 
 WORKER_ID = "worker/id"
@@ -164,53 +97,9 @@ def link_prefix(slot: str) -> str:
     return f"skill/link/{slot}/"
 
 
-def _split_legacy_keys(root: Path, old: dict[str, str]) -> dict[str, str]:
-    """Upgrade the authoritative v1 rows, including the implicit last-published skill pin."""
-    values: dict[str, str] = {}
-    if ".worker-id" in old:
-        values[WORKER_ID] = old[".worker-id"].strip()
-    for key, raw in old.items():
-        if key == ".worker-id":
-            continue
-        if key == "workspace-pool.json":
-            stat = root.stat()
-            manifest = WorkspaceManifest.decode(
-                raw, (str(root.resolve()), stat.st_dev, stat.st_ino), values.get(WORKER_ID)
-            )
-            values[WORKER_ID] = manifest.worker_id
-            values[POOL_ROOT] = json.dumps(manifest.root_identity)
-            if manifest.inference is not None:
-                values[INFERENCE] = manifest.inference.model_dump_json()
-            for slot in manifest.slots:
-                values[SLOTS + slot.slot_id] = slot.model_dump_json()
-        elif match := re.fullmatch(r"inference/([^/]+)/skill-versions\.json", key):
-            for repo, sha in SKILL_VERSIONS.validate_json(raw).items():
-                values[version_key(match[1], repo)] = sha
-                values[latest_key(match[1])] = sha
-        elif match := re.fullmatch(r"skill-links-([^/]+)\.json", key):
-            for name, target in SKILL_LINKS.validate_json(raw).items():
-                values[link_prefix(match[1]) + name] = target
-        else:
-            raise ValueError(f"unrecognized v1 worker key: {key}")
-    return values
-
-
-def _import_file_links(db: sqlite3.Connection, root: Path) -> None:
-    links = root / "file-links.json"
-    if links.is_symlink() or (links.exists() and not links.is_file()):
-        raise ValueError("invalid file links")
-    if links.exists():
-        for handle, item in _LINKS.validate_json(links.read_bytes()).items():
-            source = item.get("source", item)
-            backend = item.get("backend") if "source" in item else None
-            if not isinstance(source, dict) or ("source" in item and not isinstance(backend, str)):
-                raise ValueError("invalid file registration")
-            db.execute("INSERT INTO file_links VALUES (?, ?, ?)", (handle, backend, json.dumps(source, sort_keys=True)))
-
-
 @contextmanager
 def transaction(root: Path, *, write: bool = False) -> Iterator[sqlite3.Connection]:
-    """Open one short transaction. A failed initial import is retried from preserved sources."""
+    """Open one short transaction. Create the current schema on first use."""
     if root.is_symlink():
         raise ExecutionStateError("worker journal root is a symlink")
     root.mkdir(parents=True, exist_ok=True)
@@ -227,7 +116,7 @@ def transaction(root: Path, *, write: bool = False) -> Iterator[sqlite3.Connecti
         initialize = db.execute("PRAGMA user_version").fetchone()[0] != 2
         db.execute("BEGIN IMMEDIATE" if initialize or write else "BEGIN")
         if initialize:
-            _initialize(db, root)
+            _initialize(db)
         yield db
 
 

@@ -31,6 +31,7 @@ from app.worker.execution.workspaces import RepositoryWorkspaces, WorkspaceBindi
 from app.worker.runtime import WorkerRuntime
 from app.worker.state.database import KeyValue
 from app.worker.state.execution import ExecutionState, ExecutionStateError
+from scripts.migrate_worker_storage import migrate
 from tests.flow_fixtures import enqueue_job
 from tests.test_worker_executor import RecordingAgent, RecordingToolCaller, assignment_secret
 from tests.test_worker_session import _previous_journal
@@ -266,7 +267,7 @@ def test_scan_preserves_all_evidence_on_invalid_inventory(tmp_path, damage):
     path.write_text(json.dumps(data))
     original = path.read_bytes()
     with pytest.raises(ExecutionStateError):
-        ExecutionState.scan(tmp_path)
+        migrate(tmp_path)
     assert path.read_bytes() == original
 
 
@@ -290,10 +291,11 @@ def test_scan_migrates_legacy_selection_without_losing_unselected_records(tmp_pa
     legacy = tmp_path / "assignment-journal.json"
     record = _previous_journal(tmp_path)
     if version == 5:
-        from app.worker.state.record import decode_journal
+        from scripts.migrate_worker_storage import decode_journal
         record = decode_journal(json.dumps(record), root_identity=tuple(record["root_identity"])).model_dump(mode="json")
     legacy.write_text(json.dumps(record))
     (directory / "current.json").write_text('{"flow_id": 3}')
+    migrate(tmp_path)
     assert ExecutionState.scan(tmp_path) == [3, 4]
     legacy.write_text("obsolete backup")
     assert ExecutionState.scan(tmp_path) == [3, 4]
@@ -318,12 +320,11 @@ async def test_legacy_pool_is_rejected_without_changing_files(tmp_path, state):
     original = manifest_path.read_bytes()
     modified = manifest_path.stat().st_mtime_ns
     contents = sorted(path.relative_to(root) for path in root.rglob("*"))
-    pool = RepositoryWorkspaces(root, "worker-a", limit=1)
     with pytest.raises(VcsVerificationError, match="invalid workspace manifest"):
-        pool.initialize()
+        migrate(root)
     assert manifest_path.read_bytes() == original
     assert manifest_path.stat().st_mtime_ns == modified
-    assert sorted(path.relative_to(root) for path in root.rglob("*") if path.name != "worker.sqlite3") == contents
+    assert sorted(path.relative_to(root) for path in root.rglob("*") if path.name != ".worker.lock") == contents
     assert (root / relative / "README.md").read_text() == "base\n"
 
 
