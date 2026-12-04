@@ -85,6 +85,18 @@ class AttemptService:
         return WorkspaceInitTask(flow_id=flow.id, attempt_id=flow.required_attempt_id, repo=flow.repo,
                                  repo_identity=execution.repo_identity, base_branch=frozen_base)
 
+    def load_coding_task(self, job: Job, flow: Flow) -> CodingTask:
+        """Load the queued task and verify its identity against the assigned workspace."""
+        execution = self.execution_for_worker(flow, job.assigned_worker_id)
+        frozen = (job.payload or {}).get("coding")
+        if frozen is None:
+            raise AttemptTaskUnavailable("Coding job has no prepared task")
+        task = CodingTask.model_validate(frozen)
+        if (task.flow_id != flow.id or task.attempt_id != job.attempt_id or task.repo != flow.repo
+                or task.repo_identity != execution.repo_identity):
+            raise AttemptTaskUnavailable("Coding task no longer matches its workspace")
+        return task
+
     def enqueue_coding(
         self, flow: Flow, *, branch: str, initial: Job | None = None, payload: dict | None = None,
     ) -> Job:
@@ -107,8 +119,8 @@ class AttemptService:
         pending = inputs.take(flow)
         if "coding" in details:
             # Retry the original instructions, including notes already captured by that job.
-            content = CodingTask.model_validate(details["coding"]).task_content
-            text = "\n\n".join([content, *pending])
+            original = CodingTask.model_validate(details["coding"])
+            text = "\n\n".join([original.task_content, *pending])
         else:
             content = flow.task_content if flow.issue_number is None else setup.get("issue_content")
             if content is None:

@@ -164,7 +164,7 @@ class JobCoordinator:
 
         Remote dispatch callers should use ``prepare_for_assignment`` after claiming
         the job; that boundary also handles read retries, signing, and final fences.
-        This method may freeze the workspace base, create delivery intent or freeze REVISION/ARCHIVE inputs.
+        INITIAL prepares a workspace task. CODING loads the task saved at enqueue time.
         GitHub reads run outside transactions, with state rechecked before freezing.
 
         Return an execution task when ready, DONE when the work is retired, FAILED
@@ -179,29 +179,17 @@ class JobCoordinator:
         if preparation_retired(flow, job.kind, job.attempt_id, attempts=self.attempts):
             return JobState.DONE
 
-        if job.kind in {JobKind.INITIAL, JobKind.CODING}:
-            try:
-                if job.kind is JobKind.INITIAL:
-                    return await self.attempt_service.build_workspace_task(job, flow, github=self.github, reads=self.reads)
-                execution = self.attempt_service.execution_for_worker(flow, job.assigned_worker_id)
-                frozen = (job.payload or {}).get("coding")
-                if frozen is None:
-                    raise AttemptTaskUnavailable("Coding job has no prepared task")
-                task = CodingTask.model_validate(frozen)
-                if (task.flow_id != flow.id or task.attempt_id != job.attempt_id or task.repo != flow.repo
-                        or task.repo_identity != execution.repo_identity):
-                    raise AttemptTaskUnavailable("Coding task no longer matches its workspace")
-                return task
-            except AttemptTaskUnavailable as exc:
-                await self.fail(job, str(exc))
-                return JobState.FAILED
-
-        attempt = self.attempts.get_current_attempt(flow)
-        if attempt is None:
-            await self.fail(job, f"{job.kind} job has no current attempt")
+        try:
+            if job.kind is JobKind.INITIAL:
+                return await self.attempt_service.build_workspace_task(job, flow, github=self.github, reads=self.reads)
+            if job.kind is JobKind.CODING:
+                return self.attempt_service.load_coding_task(job, flow)
+        except AttemptTaskUnavailable as exc:
+            await self.fail(job, str(exc))
             return JobState.FAILED
 
         if job.kind is JobKind.REVISION:
+            attempt = self.attempts.get_current_attempt(flow)
             return await prepare_revision(
                 job, flow, attempt, github=self.github, reads=self.reads,
                 flows=self.flows, attempts=self.attempts, reviews=self.reviews,
