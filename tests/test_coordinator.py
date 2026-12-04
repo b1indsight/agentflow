@@ -187,11 +187,11 @@ async def test_initial_waits_for_title_and_branch_from_one_inference(store, task
     github.refs = {}
     subject = coordinator(store, github)
     coding = await claim_coding(store, subject)
+    # Initialization already committed naming before coding preparation runs.
+    assert store.flows.get_flow(flow.id).title_job_id is not None
+    github.resource_calls.clear()
     preparing = asyncio.create_task(subject.prepare(coding))
     try:
-        async with asyncio.timeout(2):
-            while store.flows.get_flow(flow.id).title_job_id is None:
-                await asyncio.sleep(.01)
         assert not preparing.done()
         assert store.attempts.get_delivery(flow.id) is None
         store.workers.worker_ready("worker-a", "epoch", InferenceCapability(adapter_version="codex/v1"))
@@ -221,6 +221,8 @@ async def test_initial_waits_for_title_and_branch_from_one_inference(store, task
         await subject.results.apply(naming.id)
         task = await asyncio.wait_for(preparing, 2)
         assert isinstance(task, CodingTask) and task.branch == branch_slug
+        assert task.base_branch == coding.payload["base_branch"]
+        assert all(c["operation"] not in {"fetch_repository", "fetch_issue"} for c in github.resource_calls)
         await asyncio.to_thread(subprocess.run, ["git", "check-ref-format", "--branch", task.branch],
                                 check=True, capture_output=True)
         assert store.flows.get_flow(flow.id).title == "移除登录功能"
@@ -235,7 +237,9 @@ async def test_initial_waits_for_title_and_branch_from_one_inference(store, task
 async def test_initial_job_crosses_worker_boundary_and_opens_pr(store, prepared_initial):
     flow, subject, github, request, result = prepared_initial
     job = store.jobs.get_job(request.arguments.job_id)
+    github.resource_calls.clear()
     task = await subject.prepare(job)
+    assert not any(call["operation"] == "fetch_repository" for call in github.resource_calls)
     assert isinstance(task, CodingTask)
     assert task.flow_id == flow.id
     assert task.task_content == (flow.task_content or "Real issue\n\nReal body")
@@ -408,9 +412,14 @@ async def test_title_enqueue_failure_blocks_coding_without_an_id_fallback(store,
     flow = ControlService(database=store.database).create_flow("owner/repo", None, 42, task_content="\n原文 α\r\n")
     register_worker(store, "worker-a", repo=flow.repo, epoch="epoch")
     subject = coordinator(store, RecordingGitHub())
-    job = await claim_coding(store, subject)
-    task = await subject.prepare(job)
-    assert task is JobState.FAILED
+    from app.contracts.protocol import WorkspaceInitResult
+
+    initial = store.assignments.assign_job("worker-a", "init-token", "epoch")
+    task = await subject.prepare(initial)
+    assert store.assignments.start_assignment(initial.id, task.attempt_id, "worker-a", "init-token", "epoch")
+    assert await apply_result(subject, initial, WorkspaceInitResult()) is JobState.FAILED
+    coding = next(job for job in store.jobs.list_jobs(flow.id) if job.kind is JobKind.CODING)
+    assert coding.state is JobState.FAILED and coding.started_at is None
     assert store.attempts.get_delivery(flow.id) is None
     assert store.flows.get_flow(flow.id).title_job_id is None
 

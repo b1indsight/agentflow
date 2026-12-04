@@ -15,7 +15,7 @@ flowchart TD
     attempt["AttemptService.create_attempt<br/>创建并选定本轮 Attempt"]
     initial["JobStore.enqueue_job<br/>为当前 Attempt 写入 INITIAL 和 CODING<br/>CODING 依赖 INITIAL"]
     bootstrap["WorkerExecutor 准备工作区并返回结果"]
-    coding["初始化成功回执提交后 CODING 可领取"]
+    coding["初始化成功时按需排入分支命名推理<br/>回执提交后 CODING 可领取，分支就绪后派发"]
     dispatch["ServerCallbacks 通过 AssignmentStore 领取 Job<br/>JobCoordinator 调用对应的准备逻辑<br/>首轮由 AttemptService 组装任务，控制端发送 Assignment"]
     run["WorkerStateCallbacks 接收分配<br/>WorkerExecutor 在绑定工作区调用 CodingAgent"]
     apply["控制端保存 Job 终态<br/>ResultApplication.apply 核验并应用结果"]

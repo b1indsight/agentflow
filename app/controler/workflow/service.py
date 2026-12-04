@@ -490,12 +490,18 @@ class ControlService:
                     else:
                         if kind is JobKind.CODING:
                             execution = flows_tx.get_flow_execution(fresh.id)
-                            if execution is None or execution.released_at is not None:
+                            if (execution is None or execution.released_at is not None
+                                    or (delivery is None and fresh.title_job_id is None)):
                                 kind = JobKind.INITIAL
                         payload = failed_job.payload if failed_job else None
                         if kind is JobKind.INITIAL:
                             AttemptService(tx).enqueue_initial_jobs(fresh, payload)
                         else:
+                            if kind is JobKind.CODING and delivery is None and fresh.title_job_id is not None:
+                                naming = jobs_tx.get_job(fresh.title_job_id)
+                                if naming and naming.attempt_id == fresh.current_attempt_id and naming.state is JobState.FAILED:
+                                    assert naming.inference is not None
+                                    AttemptService(tx).enqueue_naming(fresh, naming.inference.task.messages[-1].content)
                             jobs_tx.enqueue_job(fresh, kind, payload=payload)
         if fresh.state is FlowState.ARCHIVED and delivery is not None and delivery.state is DeliveryState.MERGED:
             self.notify_merge(fresh)

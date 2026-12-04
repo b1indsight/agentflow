@@ -28,7 +28,7 @@ from app.contracts.result_models import (
 )
 from app.controler.config import ServerSettings
 from app.controler.workflow.archive import archive_plan, merge_notice_plan, verify_archive
-from app.controler.workflow.attempts import BRANCH_SLUG_PATTERN
+from app.controler.workflow.attempts import BRANCH_SLUG_PATTERN, AttemptService
 from app.controler.workflow.effects import ResultEffects
 from app.controler.workflow.initial import initial_plan
 from app.controler.workflow.plans import coding_failure_status, failed_plan
@@ -153,7 +153,7 @@ class ResultApplication:
                     if not isinstance(output, dict) or set(output) != {"title", "branch_slug"}:
                         raise ValueError("expected title and branch_slug")
                     title, branch_slug = output["title"], output["branch_slug"]
-                    # Keep these bounds aligned with the schema in _ensure_naming.
+                    # Keep these bounds aligned with the schema in enqueue_naming.
                     if (not isinstance(title, str) or not title.strip() or len(title) > 256
                             or not title.isprintable() or not isinstance(branch_slug, str)
                             or not 3 <= len(branch_slug) <= 48
@@ -296,6 +296,16 @@ class ResultApplication:
                     failure = "result attempt is no longer current"
                     state = JobState.FAILED
                 else:
+                    if current.kind is JobKind.INITIAL and state is JobState.DONE and delivery is None:
+                        content = flow.task_content if flow.issue_number is None else (current.payload or {}).get("naming_input")
+                        try:
+                            if content is None:
+                                raise ValueError("missing task content for branch naming")
+                            with tx.transaction() as naming_tx:
+                                AttemptService(naming_tx).enqueue_naming(flow, content)
+                        except ValueError as error:
+                            failure = f"Could not queue branch naming: {error}"
+                            state = JobState.FAILED
                     self._commit(tx, flow, current, plan, failure)
             if failure or plan.error:
                 jobs_tx.set_job_error(job_id, failure or plan.error or "result failed")

@@ -220,17 +220,17 @@ class JobStore(Repository):
                 "SELECT * FROM jobs WHERE flow_id=%s ORDER BY id", (flow_id,)
             ).fetchall()
 
-    def freeze_workspace_base(self, job: Job, base_branch: str) -> str | None:
+    def freeze_workspace_base(self, job: Job, base_branch: str, *, naming_input: str | None = None) -> str | None:
         """Keep checkout and delivery on the same controller-selected branch across dispatch retries."""
         with self._db.connection() as connection:
             row = connection.execute(
                 "WITH frozen AS (UPDATE jobs SET payload=jsonb_set(COALESCE(payload,'{}'::jsonb),'{base_branch}',"
-                " to_jsonb(COALESCE(payload->>'base_branch',%s::text)))"
+                " to_jsonb(COALESCE(payload->>'base_branch',%s::text))) || %s"
                 " WHERE id=%s AND state='running' AND assignment_token=%s RETURNING id,payload->'base_branch' AS base),"
                 " inherited AS (UPDATE jobs child SET payload=jsonb_set(COALESCE(child.payload,'{}'::jsonb),"
                 " '{base_branch}',frozen.base) FROM frozen WHERE child.source_job_id=frozen.id"
                 " AND child.source_key='coding' AND child.state='queued') SELECT base AS branch FROM frozen",
-                (base_branch, job.id, job.assignment_token),
+                (base_branch, Jsonb({"naming_input": naming_input} if naming_input is not None else {}), job.id, job.assignment_token),
             ).fetchone()
         return row["branch"] if row else None
 
