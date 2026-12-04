@@ -412,22 +412,23 @@ async def test_invalid_inference_exchange_fails_its_slot_and_keeps_the_connectio
         await asyncio.gather(serving, return_exceptions=True)
 
 
-async def test_slow_coding_preparation_keeps_inference_live(store, remote_flow, monkeypatch):
-    # GitHub preparation must not hold an idle inference slot or its incoming results.
+async def test_slow_coding_dispatch_keeps_inference_live(store, remote_flow, monkeypatch):
+    # Signing a coding assignment must leave inference and heartbeats live.
     preparing, prepare_release = asyncio.Event(), asyncio.Event()
     inferring, infer_release = asyncio.Event(), asyncio.Event()
     flow, server, _github, worker, _agent = remote_flow
     server.settings.worker_heartbeat_interval = .02
-    prepare = server.coordinator.prepare
+    prepare = AsyncMock(wraps=server.coordinator.prepare)
+    monkeypatch.setattr(server.coordinator, "prepare", prepare)
+    sign = server.coordinator._assignment_secret
 
-    async def delayed_prepare(*args, **kwargs):
+    async def delayed_sign(*args, **kwargs):
         if args[0].kind is JobKind.CODING:
             preparing.set()
             await prepare_release.wait()
-        return await prepare(*args, **kwargs)
+        return await sign(*args, **kwargs)
 
-    prepare_call = AsyncMock(side_effect=delayed_prepare)
-    monkeypatch.setattr(server.coordinator, "prepare", prepare_call)
+    monkeypatch.setattr(server.coordinator, "_assignment_secret", delayed_sign)
 
     class Inference:
         def inference_capability(self):
@@ -461,12 +462,12 @@ async def test_slow_coding_preparation_keeps_inference_live(store, remote_flow, 
         assert not prepare_release.is_set()
         assert store.jobs.get_job(coding.id).dispatch_authorized_at is None
         assert store.jobs.get_job(coding.id).started_at is None
-        assert prepare_call.await_count == 2
+        assert [call.args[0].kind for call in prepare.await_args_list] == [JobKind.INITIAL]
         assert not working.done() and not serving.done()
 
         prepare_release.set()
         await wait_until(lambda: store.jobs.get_job(coding.id).state is JobState.DONE)
-        assert prepare_call.await_count == 2
+        assert [call.args[0].kind for call in prepare.await_args_list] == [JobKind.INITIAL]
 
 
 async def test_utility_model_settings_apply_to_worker_inference_independently_of_coding_models(

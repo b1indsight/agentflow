@@ -162,7 +162,7 @@ async def test_resume_before_first_delivery_still_requires_worker_naming(store, 
     github.refs = {}
     subject = coordinator(store, github)
     coding = await claim_coding(store, subject)
-    task = await subject.prepare(coding)
+    task = await subject.load_coding_task(coding)
     assert isinstance(task, CodingTask) and task.branch == f"feat/implement-task-attempt-{resumed.current_attempt_id}"
 
 
@@ -207,7 +207,7 @@ async def test_failed_initial_attempt_stops_workspace_before_resume(
     github.refs = {}
     subject = coordinator(store, github)
     job = await claim_coding(store, subject, token="first")
-    task = await subject.prepare(job)
+    task = await subject.load_coding_task(job)
     assert isinstance(task, CodingTask)
     assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "first", "epoch")
     state = ExecutionState(root, flow.id)

@@ -187,7 +187,7 @@ async def prepared_initial(store: Store, recording_resources: None, request):
     github.refs = {}
     subject = coordinator(store, github)
     job = await claim_coding(store, subject)
-    task = await subject.prepare(job)
+    task = await subject.load_coding_task(job)
     assert isinstance(task, CodingTask)
     github.refs[task.branch] = "abc123"
     assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "token", "epoch")

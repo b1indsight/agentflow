@@ -32,6 +32,7 @@ from app.controler.workflow.results import ResultApplication
 from app.controler.workflow.revisions import prepare_revision
 from app.domain.models import (
     DeliveryState,
+    Flow,
     Job,
     JobKind,
     JobState,
@@ -88,9 +89,15 @@ class JobCoordinator:
         epoch: str,
     ) -> AssignmentArguments | PreparationState:
         """Build an unstarted assignment, keeping read retries separate from signing failures."""
-        prepared = await self._prepare_task(job, worker, token, epoch)
+        prepared: ExecutionTask | PreparationState
+        if job.kind is JobKind.CODING:
+            prepared = await self.load_coding_task(job)
+        else:
+            prepared = await self._prepare_task(job, worker, token, epoch)
         if isinstance(prepared, JobState):
             return prepared
+        if not self.assignments.clear_preparation(job.id, worker, token, epoch):
+            raise PreparationStale("preparation changed before dispatch")
         model = None
         effort = None
         if isinstance(prepared, (CodingTask, RevisionTask)):
@@ -145,8 +152,6 @@ class JobCoordinator:
             else:
                 if isinstance(prepared, JobState):
                     assert prepared in (JobState.QUEUED, JobState.DONE, JobState.FAILED)
-                if not isinstance(prepared, JobState) and not self.assignments.clear_preparation(job.id, worker, token, epoch):
-                    raise PreparationStale("preparation changed before dispatch")
                 return prepared
         state = self.assignments.defer_preparation(
             job.id, worker, token, epoch, error, max_failures=self.settings.prepare_max_failures,
@@ -159,12 +164,30 @@ class JobCoordinator:
             await self.results.apply(job.id)
         return state
 
+    def _active_flow(self, job: Job) -> Flow | PreparationState:
+        flow = self.flows.get_flow(job.required_flow_id)
+        if flow is None:
+            return JobState.FAILED
+        if preparation_retired(flow, job.kind, job.attempt_id, attempts=self.attempts):
+            return JobState.DONE
+        return flow
+
+    async def load_coding_task(self, job: Job) -> CodingTask | PreparationState:
+        flow = self._active_flow(job)
+        if isinstance(flow, JobState):
+            return flow
+        try:
+            return self.attempt_service.load_coding_task(job, flow)
+        except AttemptTaskUnavailable as exc:
+            await self.fail(job, str(exc))
+            return JobState.FAILED
+
     async def prepare(self, job: Job) -> ExecutionTask | JobState:
         """Build a task from a persisted job and its current workflow state.
 
         Remote dispatch callers should use ``prepare_for_assignment`` after claiming
         the job; that boundary also handles read retries, signing, and final fences.
-        INITIAL prepares a workspace task. CODING loads the task saved at enqueue time.
+        INITIAL prepares a workspace task.
         GitHub reads run outside transactions, with state rechecked before freezing.
 
         Return an execution task when ready, DONE when the work is retired, FAILED
@@ -173,20 +196,16 @@ class JobCoordinator:
         invalid internal state raises ValueError. Failure handling may itself raise
         ResultPending while durable failure effects await recovery.
         """
-        flow = self.flows.get_flow(job.required_flow_id)
-        if flow is None:
-            return JobState.FAILED
-        if preparation_retired(flow, job.kind, job.attempt_id, attempts=self.attempts):
-            return JobState.DONE
+        flow = self._active_flow(job)
+        if isinstance(flow, JobState):
+            return flow
 
-        try:
-            if job.kind is JobKind.INITIAL:
+        if job.kind is JobKind.INITIAL:
+            try:
                 return await self.attempt_service.build_workspace_task(job, flow, github=self.github, reads=self.reads)
-            if job.kind is JobKind.CODING:
-                return self.attempt_service.load_coding_task(job, flow)
-        except AttemptTaskUnavailable as exc:
-            await self.fail(job, str(exc))
-            return JobState.FAILED
+            except AttemptTaskUnavailable as exc:
+                await self.fail(job, str(exc))
+                return JobState.FAILED
 
         if job.kind is JobKind.REVISION:
             attempt = self.attempts.get_current_attempt(flow)

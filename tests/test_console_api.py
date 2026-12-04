@@ -857,8 +857,8 @@ async def test_queued_messages_reach_first_session_in_order_after_restart(store,
     github.refs = {}
     subject = coordinator(store, github)
     job = await claim_coding(store, subject, worker="worker-1")
-    first = await subject.prepare(job)
-    replay = await subject.prepare(job)
+    first = await subject.load_coding_task(job)
+    replay = await subject.load_coding_task(job)
     assert first.images == replay.images == [PNG_IMAGE]
     assert first.task_content == replay.task_content == flow.task_content + "\n\nFirst note\n\nSecond note"
 
