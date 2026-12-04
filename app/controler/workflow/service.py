@@ -13,6 +13,7 @@ from app.contracts.input_images import attach_refs
 from app.contracts.protocol import RevisionTaskResult, Succeeded
 from app.contracts.receipts import decode_result_inbox
 from app.controler.workflow.archive import verify_archive, verify_merge_notice
+from app.controler.workflow.creation import AttemptService, FlowService
 from app.controler.workflow.initial import reopened_branch
 from app.controler.workflow.lifecycle import close_delivery, record_merge
 from app.controler.workflow.plans import coding_failure_status
@@ -85,6 +86,7 @@ class ControlService:
         database: Database,
     ) -> None:
         self.database = database
+        self.flow_service = FlowService(database)
         self.deliveries = DeliveryStore(database)
         self.flows = FlowStore(database)
         self.jobs = JobStore(database)
@@ -110,21 +112,11 @@ class ControlService:
         coding_agent: CodingBackend | None = None,
     ) -> Flow | None:
         """Atomically queue a task; only Issue identities deduplicate active Flows."""
-        with self.database.transaction() as tx:
-            flows_tx = self.flows.using(tx)
-            jobs_tx = self.jobs.using(tx)
-            tx.serialize_issue(repo, issue_number)
-            if flows_tx.get_active_flow(repo, issue_number):
-                logger.info("flow already active for {}#{}", repo, issue_number)
-                return None
-            if images:
-                assert task_content is not None
-                task_content = attach_refs(task_content, images)
-            flow = flows_tx.insert_flow(repo, issue_number, installation_id, task_content=task_content)
-            attempt = flows_tx.create_first_attempt(flow, coding_agent=coding_agent)
-            if images:
-                AgentInputStore(tx).save_images(flow.id, images)
-            attempt.create_initial_job(flow, jobs_tx.enqueue_job)
+        flow = self.flow_service.create_flow(
+            repo, issue_number, installation_id, task_content=task_content, images=images, coding_agent=coding_agent,
+        )
+        if flow is None:
+            return None
         self._jobs_available()
         logger.info("flow {} created (queued) for {}", flow.id, repo)
         return flow
@@ -210,7 +202,7 @@ class ControlService:
                 raise ValueError("archived execution is not released")
             ConsoleSyncStore(tx).reset_attempt(fresh.id)
             ReconcileStore(tx).reset_attempt(fresh.id)
-            resumed = flows.transition(fresh, FlowEvent.ATTEMPT_STARTED, coding_agent=coding_agent)
+            resumed = AttemptService(tx).create_attempt(fresh, coding_agent=coding_agent)
             deliveries = self.deliveries.using(tx)
             delivery = deliveries.get_attempt_delivery(expected_attempt_id)
             if delivery is not None:
@@ -218,9 +210,6 @@ class ControlService:
                 deliveries.get_or_create_delivery(
                     resumed.required_attempt_id, reopened_branch(stem, resumed.required_attempt_id),
                 )
-            flows.select_owner(resumed)
-            attempt = flows.get_current_attempt(resumed)
-            attempt.create_initial_job(resumed, self.jobs.using(tx).enqueue_job)
         self._jobs_available()
         return resumed
 
@@ -366,8 +355,7 @@ class ControlService:
             self.flows.using(tx).transition(flow, FlowEvent.RETRY_REQUESTED)
             self._retry_revision(tx, flow, failed, notes)
         elif delivery.state is DeliveryState.WAITING:
-            attempt = self.flows.using(tx).get_current_attempt(flow)
-            attempt.create_initial_job(flow, jobs.enqueue_job, payload={
+            jobs.enqueue_job(flow, JobKind.INITIAL, payload={
                 "owner_messages": notes, "agent_task_request_id": request_id,
             })
         else:

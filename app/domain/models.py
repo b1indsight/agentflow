@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -211,16 +210,6 @@ class Attempt(BaseModel):
     revision_cycles: int = 0
     created_at: datetime = Field(default_factory=utcnow)
     updated_at: datetime = Field(default_factory=utcnow)
-
-    def create_initial_job(
-        self, flow: Flow, enqueue: Callable[[Flow, JobKind, dict | None], Job], *, payload: dict | None = None,
-    ) -> Job:
-        """Queue initial work for this Attempt through the caller's transaction."""
-        if self.flow_id != flow.id or self.id != flow.current_attempt_id:
-            raise ValueError("cannot enqueue initial work for another Attempt")
-        if payload is None and flow.issue_number is not None:
-            payload = {"issue_number": flow.issue_number}
-        return enqueue(flow, JobKind.INITIAL, payload)
 
 
 class FlowExecution(BaseModel):
