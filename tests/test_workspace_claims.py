@@ -433,7 +433,7 @@ def test_claim_eligibility_matches_the_domain_dispatch_rules(store: Store) -> No
         # Cleanup never launches a coding backend, even if this worker lost its authorization.
         flow = store.flows.create_flow(repo, 1, None, coding_agent="agy" if kind is JobKind.ARCHIVE else None)
         job = enqueue_job(store, flow.id, kind)
-        delivery = store.attempts.get_or_create_delivery(flow.required_attempt_id, "branch")
+        delivery = store.attempts.bind_delivery(flow.required_attempt_id, "branch")
         delivery.state = delivery_state
         store.attempts.update_delivery(delivery)
         with store.flows.locked(flow.id) as context:

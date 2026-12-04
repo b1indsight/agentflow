@@ -87,7 +87,7 @@ async def test_direct_task_registers_only_real_remote_sources_and_still_reads_wo
         names = {row["source"] for row in connection.execute("SELECT source FROM console_sync").fetchall()}
     assert names == {"github", "worker"}
 
-    delivery = store.attempts.get_or_create_delivery(flow.required_attempt_id, flow.initial_branch)
+    delivery = store.attempts.bind_delivery(flow.required_attempt_id, flow.initial_branch)
     delivery.pr_number, delivery.state = 17, DeliveryState.OPEN
     store.attempts.update_delivery(delivery)
     remote = sync.store.claim()

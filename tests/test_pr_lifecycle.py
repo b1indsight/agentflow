@@ -394,7 +394,7 @@ def test_late_pr_merge_records_only_its_original_attempt(store, lifecycle_flow):
     service = ControlService(database=store.database)
     service.cancel(flow)
     resumed = service.resume(flow, expected_attempt_id=flow.required_attempt_id)
-    current = store.attempts.get_attempt_delivery(resumed.required_attempt_id)
+    current = store.attempts.get_current_attempt(resumed).delivery
     assert current is not None and current.pr_number is None
     current.pr_number, current.state = 29, DeliveryState.OPEN
     store.attempts.update_delivery(current)
@@ -408,7 +408,7 @@ def test_late_pr_merge_records_only_its_original_attempt(store, lifecycle_flow):
     jobs = store.jobs.list_jobs(flow.id)
     for receipt in ("merge", "redelivered"):
         router.dispatch("pull_request", receipt, payload)
-    original = store.attempts.get_attempt_delivery(flow.required_attempt_id)
+    original = store.attempts.get_current_attempt(flow).delivery
     assert original.state is DeliveryState.MERGED and original.pr_number == 17
     facts = [item.kind for item in ActivityStore(store.database).history(flow.id, flow.required_attempt_id)]
     assert facts.count("merge") == facts.count("archive_correction") == 1
@@ -513,7 +513,7 @@ async def test_initial_close_before_final_commit_keeps_identity_without_authoriz
 
     job = await claim_coding(store, coordinator(store, RecordingGitHub()), worker="worker")
     attempt = store.attempts.get_current_attempt(flow)
-    delivery = store.attempts.get_or_create_delivery(attempt.id, f"flow/{flow.id}")
+    delivery = store.attempts.bind_delivery(attempt.id, f"flow/{flow.id}")
     delivery.state, delivery.head_sha, delivery.base_branch = DeliveryState.OPENING, "abc123", "trunk"
     delivery.title, delivery.body = "Title", "Body\n\nCloses #8"
     store.attempts.update_delivery(delivery)

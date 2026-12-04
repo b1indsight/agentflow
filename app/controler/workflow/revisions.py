@@ -68,9 +68,7 @@ async def prepare_revision(
     delivery = attempts.required_delivery(flow.id)
     if delivery.attempt_id != job.attempt_id:
         return JobState.DONE
-    number = delivery.pr_number
-    if number is None:
-        raise ValueError(f"flow {flow.id} has no pull request")
+    number = delivery.required_pr_number
     assert flow.installation_id is not None
     installation = github.installation(flow.installation_id)
     repository = Repository(installation, flow.repo)
@@ -208,7 +206,7 @@ async def verify_revision_result(
     if (flow is None or flow.state in TERMINAL_STATES or job.attempt_id is None
             or flow.current_attempt_id != job.attempt_id):
         return None
-    delivery = attempts.get_attempt_delivery(job.attempt_id)
+    delivery = attempts.get_current_attempt(flow).delivery
     if flow.retires(job.kind, job.attempt_id, delivery):
         return None
     if job.result_digest is None:
@@ -249,7 +247,7 @@ async def verify_revision_result(
 def revision_plan(
     base: ResultPlan, flow: Flow, job: Job, attempt: Attempt, batch: ReviewBatch,
     result: RevisionTaskResult, revision_error: str | None, *,
-    attempts: AttemptStore, flows: FlowStore, reviews: ReviewStore,
+    flows: FlowStore, reviews: ReviewStore,
     in_review_label: str, reviewers: Sequence[str],
 ) -> ResultPlan:
     """Freeze accepted revision facts, exact feedback consumption, and ordered effects."""
@@ -279,7 +277,7 @@ def revision_plan(
             f"{result.failure_detail or '执行结果不确定'}。反馈保留，需核对工作区和远端。",
         )
     task = frozen_revision(job)
-    delivery = attempts.get_attempt_delivery(attempt.id)
+    delivery = attempt.delivery
     execution = flows.get_flow_execution(flow.id)
     mismatch = revision_error or revision_mismatch(task, result)
     if mismatch:

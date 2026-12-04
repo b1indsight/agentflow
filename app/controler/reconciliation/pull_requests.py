@@ -171,7 +171,8 @@ class Reconciler:
                 historical = fresh.current_attempt_id != check.attempt_id
                 if historical and not remote.merged:
                     return
-                current = attempts_tx.get_attempt_delivery(check.attempt_id)
+                attempt = attempts_tx.get_attempt(check.attempt_id)
+                current = attempt.delivery if attempt else None
                 if (current is None
                     or fresh.installation_id != flow.installation_id
                     or current.pr_number != delivery.pr_number

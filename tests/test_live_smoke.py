@@ -107,7 +107,7 @@ def test_observe_reads_without_creating_work_and_does_not_claim_partial_success(
     gh = FakeGitHub()
     gh.issue = 7
     flow = store.flows.create_flow("owner/smoke", 7, 42)
-    delivery = store.attempts.get_or_create_delivery(flow.required_attempt_id, "flow/7")
+    delivery = store.attempts.bind_delivery(flow.required_attempt_id, "flow/7")
     delivery.state, delivery.pr_number, delivery.head_sha = DeliveryState.OPEN, 8, "a"*40
     store.attempts.update_delivery(delivery)
     probe = GitHubProbe()
@@ -164,7 +164,7 @@ async def test_core_pass_requires_three_verified_heads_and_matching_merge(
     flow = store.flows.create_flow("owner/smoke", 7, 42)
     attempt = store.attempts.get_current_attempt(flow)
     assert attempt is not None
-    delivery = store.attempts.get_or_create_delivery(flow.required_attempt_id, "flow/7")
+    delivery = store.attempts.bind_delivery(flow.required_attempt_id, "flow/7")
     delivery.state, delivery.pr_number = DeliveryState.OPEN, 8
     store.attempts.update_delivery(delivery)
     register_worker(store, "worker-1", repo=flow.repo)

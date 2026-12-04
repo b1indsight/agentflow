@@ -93,7 +93,7 @@ def test_startup_repairs_waiting_actions_on_existing_v3(store):
         definition = connection.execute("SELECT pg_get_viewdef('console_facts'::regclass) AS sql").fetchone()["sql"]
         connection.execute("CREATE OR REPLACE VIEW console_facts AS " + definition.replace("'awaiting_input'", "'unknown'"))
     flow = store.flows.create_flow("owner/paused", 1, None)
-    store.attempts.get_or_create_delivery(flow.current_attempt_id, "fix/paused")
+    store.attempts.bind_delivery(flow.current_attempt_id, "fix/paused")
     with store.connection() as connection:
         connection.execute("UPDATE attempts SET delivery_state='waiting' WHERE id=%s", (flow.current_attempt_id,))
     console = ConsoleStore(store.database)
@@ -314,7 +314,7 @@ def test_attempt_and_job_lifecycle_round_trip(store: Store) -> None:
     flow = store.flows.create_flow("owner/repo", 8, installation_id=12, coding_agent="codex")
     attempt = store.attempts.get_current_attempt(flow)
     assert attempt.delivery is None
-    delivery = store.attempts.get_or_create_delivery(flow.required_attempt_id, f"flow/{flow.id}")
+    delivery = store.attempts.bind_delivery(flow.required_attempt_id, f"flow/{flow.id}")
     attempt = attempt.model_copy(update={"delivery": delivery})
     register_worker(store, "worker-1", repo=flow.repo)
 
@@ -354,6 +354,21 @@ def test_attempt_and_job_lifecycle_round_trip(store: Store) -> None:
     assert store.attempts.get_delivery(flow.id) == delivery
 
 
+def test_bind_delivery_fills_base_once_and_preserves_existing_delivery(store: Store) -> None:
+    # Reopened attempts reserve a branch before coding learns the default branch.
+    flow = store.flows.create_flow("owner/repo", 18, installation_id=42)
+    attempt_id = flow.required_attempt_id
+    reserved = store.attempts.bind_delivery(attempt_id, "topic")
+    reserved.head_sha = "abc"
+    store.attempts.update_delivery(reserved)
+    bound = store.attempts.bind_delivery(attempt_id, "topic", base_branch="trunk")
+    assert bound.base_branch == "trunk" and bound.head_sha == "abc"
+    assert store.attempts.bind_delivery(attempt_id, "topic", base_branch="new-default") == bound
+    with pytest.raises(ValueError, match="already bound to branch topic"):
+        store.attempts.bind_delivery(attempt_id, "another")
+    assert store.attempts.get_current_attempt(flow).delivery == bound
+
+
 def test_flow_binding_delivery_and_tool_ledger_round_trip(store: Store) -> None:
     register_worker(store, "worker-a", repo="owner/repo", epoch="epoch-a")
     flow = store.flows.create_flow("owner/repo", 18, installation_id=42)
@@ -368,7 +383,7 @@ def test_flow_binding_delivery_and_tool_ledger_round_trip(store: Store) -> None:
     assert execution.worker_id == "worker-a"
     assert execution.repo_identity == "worker-a:owner/repo"
 
-    delivery = store.attempts.get_or_create_delivery(flow.required_attempt_id, "flow/1")
+    delivery = store.attempts.bind_delivery(flow.required_attempt_id, "flow/1")
     delivery.base_branch = "trunk"
     store.attempts.update_delivery(delivery)
     assert store.attempts.get_delivery(flow.id).state is DeliveryState.NONE  # type: ignore[union-attr]
@@ -399,8 +414,8 @@ def test_flow_binding_delivery_and_tool_ledger_round_trip(store: Store) -> None:
 def test_pr_numbers_are_scoped_by_repository(store: Store) -> None:
     first = store.flows.create_flow("owner/first", 1, installation_id=42)
     second = store.flows.create_flow("owner/second", 1, installation_id=42)
-    first_delivery = store.attempts.get_or_create_delivery(first.required_attempt_id, f"flow/{first.id}")
-    second_delivery = store.attempts.get_or_create_delivery(second.required_attempt_id, f"flow/{second.id}")
+    first_delivery = store.attempts.bind_delivery(first.required_attempt_id, f"flow/{first.id}")
+    second_delivery = store.attempts.bind_delivery(second.required_attempt_id, f"flow/{second.id}")
     first_delivery.pr_number = 7
     second_delivery.pr_number = 7
 

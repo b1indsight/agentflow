@@ -127,7 +127,6 @@ class FlowToolService:
         flow = self.flows.get_flow(arguments.flow_id)
         job = JobStore(self.database).get_job(arguments.job_id)
         execution = self.flows.get_flow_execution(arguments.flow_id)
-        delivery = self.attempts.get_attempt_delivery(arguments.attempt_id)
         if flow is None or not flow.accepts(JobKind.CODING):
             raise FlowToolRejected(FlowToolErrorKind.CONFLICT, "Flow is not active")
         if (
@@ -150,6 +149,7 @@ class FlowToolService:
                 FlowToolErrorKind.STALE_ASSIGNMENT,
                 "Flow execution binding does not match worker",
             )
+        delivery = self.attempts.get_current_attempt(flow).delivery
         if delivery is None or delivery.base_branch is None:
             raise FlowToolRejected(
                 FlowToolErrorKind.CONFLICT,

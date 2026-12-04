@@ -17,9 +17,9 @@ from tests.test_review_batches import review_flow as review_flow  # noqa: PLC041
 
 
 def attach_pr(store: Store, flow: Flow, number: int) -> None:
-    delivery = store.attempts.get_attempt_delivery(flow.required_attempt_id)
+    delivery = store.attempts.get_current_attempt(flow).delivery
     if delivery is None:
-        delivery = store.attempts.get_or_create_delivery(flow.required_attempt_id, flow.initial_branch)
+        delivery = store.attempts.bind_delivery(flow.required_attempt_id, flow.initial_branch)
     delivery.pr_number, delivery.state, delivery.head_sha = number, DeliveryState.OPEN, "a" * 40
     store.attempts.update_delivery(delivery)
 

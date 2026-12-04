@@ -120,7 +120,11 @@ class AttemptService:
             attempt = attempts.get_current_attempt(fresh)
             if attempt.flow_id != fresh.id:
                 raise ValueError("coding job has no matching Attempt")
-            attempts.prepare_delivery(attempt, branch, (job.payload or {}).get("base_branch") or repository.default_branch)
+            if attempt.delivery is None or attempt.delivery.base_branch is None:
+                attempt.delivery = attempts.bind_delivery(
+                    attempt.id, attempt.delivery.branch if attempt.delivery else branch,
+                    base_branch=(job.payload or {}).get("base_branch") or repository.default_branch,
+                )
             inputs = AgentInputStore(tx)
             task_content = inputs.initial_content(fresh, job, content)
             return self.build_coding_task(

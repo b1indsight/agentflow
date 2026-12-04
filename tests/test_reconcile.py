@@ -120,7 +120,7 @@ async def test_persisted_merged_backlog_archives_without_new_webhook_or_binding(
             flow = context.flow
             flow.archive_reason = ArchiveReason.SUCCEEDED
             store.flows.using(context.database).transition(flow, FlowEvent.RESULT_FAILED)
-        delivery = store.attempts.get_or_create_delivery(flow.required_attempt_id, flow.initial_branch)
+        delivery = store.attempts.bind_delivery(flow.required_attempt_id, flow.initial_branch)
         delivery.pr_number, delivery.state = flow.issue_number, DeliveryState.MERGED
         delivery.merged_at = datetime(2026, 9, 8, 8, tzinfo=UTC)
         delivery.merge_commit_sha = "a" * 40 if flow.id == missing.id else None
@@ -259,7 +259,7 @@ async def test_historical_archived_flow_corrects_prearchive_merge_without_reacti
     await subject(store, GitHub(remote))._sweep()
     assert store.flows.get_flow(merge_flow.id).state is FlowState.ARCHIVED
     assert store.flows.get_flow(merge_flow.id).archive_reason is ArchiveReason.SUCCEEDED
-    corrected = store.attempts.get_attempt_delivery(delivery.attempt_id)
+    corrected = store.attempts.get_attempt(delivery.attempt_id).delivery
     assert corrected.state is DeliveryState.MERGED and corrected.pr_number == delivery.pr_number
     assert activity.archived(merge_flow.id, merge_flow.required_attempt_id) == archived
     history = activity.history(merge_flow.id, merge_flow.required_attempt_id)
@@ -273,7 +273,7 @@ async def test_historical_archived_flow_corrects_prearchive_merge_without_reacti
 async def test_polling_is_bounded_and_one_error_does_not_starve_later_flows(store, merge_flow, polling_resources):
     for i in range(3):
         flow = store.flows.create_flow(f"owner/repo-{i}", 100 + i, 43 + i)
-        delivery = store.attempts.get_or_create_delivery(flow.required_attempt_id, f"flow/{flow.id}")
+        delivery = store.attempts.bind_delivery(flow.required_attempt_id, f"flow/{flow.id}")
         delivery.pr_number, delivery.state = 20 + i, DeliveryState.OPEN
         store.attempts.update_delivery(delivery)
     github = GitHub(GitHubError(GitHubErrorKind.TRANSIENT, "status"))
@@ -316,7 +316,7 @@ async def test_status_adapter_reads_by_number_and_keeps_merge_sha(tmp_path, monk
 async def test_reconcile_concurrency_and_shutdown_are_bounded(store, merge_flow, polling_resources, monkeypatch):
     for i in range(2):
         flow = store.flows.create_flow("owner/repo", 100 + i, 42)
-        delivery = store.attempts.get_or_create_delivery(flow.required_attempt_id, f"flow/{flow.id}")
+        delivery = store.attempts.bind_delivery(flow.required_attempt_id, f"flow/{flow.id}")
         delivery.pr_number, delivery.state = 20 + i, DeliveryState.OPEN
         store.attempts.update_delivery(delivery)
     started, release = asyncio.Event(), asyncio.Event()

@@ -114,7 +114,7 @@ def test_never_dispatched_cancel_needs_no_stop(store):
 @pytest.mark.parametrize("reconnect", [False, True])
 async def test_merge_during_cancel_retains_binding_until_original_stop_settles(store, reconnect):
     flow, job = running(store)
-    delivery = store.attempts.get_or_create_delivery(flow.required_attempt_id, "flow/1")
+    delivery = store.attempts.bind_delivery(flow.required_attempt_id, "flow/1")
     delivery.state, delivery.pr_number, delivery.head_sha = DeliveryState.OPEN, 17, "b" * 40
     store.attempts.update_delivery(delivery)
     ControlService(
@@ -197,7 +197,7 @@ def test_stopped_writer_does_not_block_its_pending_terminal_application(store):
 
 async def test_finished_flow_releases_issue_while_workspace_waits_for_stop(store):
     flow, _job = running(store)
-    delivery = store.attempts.get_or_create_delivery(flow.required_attempt_id, "flow/1")
+    delivery = store.attempts.bind_delivery(flow.required_attempt_id, "flow/1")
     delivery.state, delivery.pr_number = DeliveryState.OPEN, 17
     store.attempts.update_delivery(delivery)
     ControlService(
@@ -283,7 +283,7 @@ async def test_cancelled_creation_persists_pr_identity_and_merge_before_stop(
     recording_resources,
 ):
     flow, job = running(store)
-    delivery = store.attempts.get_or_create_delivery(flow.required_attempt_id, "flow/1")
+    delivery = store.attempts.bind_delivery(flow.required_attempt_id, "flow/1")
     delivery.state, delivery.base_branch, delivery.head_sha = (
         DeliveryState.OPENING,
         "main",

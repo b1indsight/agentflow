@@ -150,7 +150,7 @@ async def test_late_page_neither_advances_nor_delays_new_attempt(store, review_f
     def start_new_attempt():
         service.cancel(flow)
         resumed = service.resume(flow, expected_attempt_id=flow.required_attempt_id)
-        delivery = store.attempts.get_attempt_delivery(resumed.required_attempt_id)
+        delivery = store.attempts.get_current_attempt(resumed).delivery
         assert delivery is not None
         delivery.pr_number, delivery.state = 29, DeliveryState.OPEN
         store.attempts.update_delivery(delivery)

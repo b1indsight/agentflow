@@ -106,7 +106,7 @@ def test_late_pr_events_cannot_reach_history_or_replacement(router, store):
     # PR conversation commands arrive as issue_comment. A missed PR lookup must
     # not be retried against an active Issue, even if its number would match.
     old = store.flows.create_flow("owner/repo", 7, 42)
-    delivery = store.attempts.get_or_create_delivery(old.required_attempt_id, old.initial_branch)
+    delivery = store.attempts.bind_delivery(old.required_attempt_id, old.initial_branch)
     delivery.pr_number, delivery.state = 17, DeliveryState.OPEN
     store.attempts.update_delivery(delivery)
     ControlService(database=store.database).cancel(old)
@@ -142,7 +142,7 @@ async def test_review_comment_is_stored_for_current_attempt(
     router: EventRouter, store: Store, monkeypatch, author: str,
 ) -> None:
     flow = store.flows.create_flow("owner/repo", 7, installation_id=42)
-    delivery = store.attempts.get_or_create_delivery(flow.required_attempt_id, f"flow/{flow.id}")
+    delivery = store.attempts.bind_delivery(flow.required_attempt_id, f"flow/{flow.id}")
     delivery.pr_number = 17
     delivery.state = DeliveryState.OPEN
     store.attempts.update_delivery(delivery)

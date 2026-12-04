@@ -38,7 +38,7 @@ def initial_plan(
         if result.failure_detail:
             reason += f"：{result.failure_detail}"
         return failed_plan(base, f"{reason}。未开 PR。")
-    delivery = attempts.get_delivery(flow.id)
+    delivery = attempt.delivery
     call = attempts.get_tool_call(result.open_pr_call_id) if result.open_pr_call_id else None
     mismatch = initial_delivery_mismatch(job, attempt, result, delivery, call)
     if mismatch is not None:

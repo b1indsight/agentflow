@@ -120,7 +120,7 @@ async def thread_revision(store, request, thread_resources):
     assert store.assignments.assign_job("worker-a", "initial", "epoch") is not None
     assert store.assignments.finish_assignment(initial.id, "worker-a", "initial", JobState.DONE, "epoch")
     report_settled(store, initial.id, epoch="epoch")
-    delivery = store.attempts.get_or_create_delivery(flow.required_attempt_id, "flow/1")
+    delivery = store.attempts.bind_delivery(flow.required_attempt_id, "flow/1")
     delivery.pr_number, delivery.state = 17, DeliveryState.OPEN
     delivery.head_sha, delivery.base_branch = "baseline", "main"
     store.attempts.update_delivery(delivery)

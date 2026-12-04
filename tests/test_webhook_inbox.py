@@ -421,7 +421,7 @@ def test_distinct_receipt_waits_for_older_repository_transaction(store: Store) -
 ])
 def test_all_business_routes_rollback_with_receipt(store, monkeypatch, event, action):
     flow = store.flows.create_flow("owner/repo", 7, 42)
-    delivery = store.attempts.get_or_create_delivery(flow.required_attempt_id, "flow/7")
+    delivery = store.attempts.bind_delivery(flow.required_attempt_id, "flow/7")
     delivery.state, delivery.pr_number = DeliveryState.OPEN, 17
     delivery.head_sha = "b" * 40
     store.attempts.update_delivery(delivery)

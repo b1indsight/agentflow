@@ -52,7 +52,7 @@ flowchart TD
 | 读图时要区分的对象 | 谁写入，下一步怎样使用 |
 |---|---|
 | `Flow`、`Attempt`、`Job` | `Flow` 标识整项任务，`current_attempt_id` 选中本次开工。一个 Attempt 可以先后运行多个 Job；等待输入后继续首轮、按意见修订都沿用本轮。创建事务提交后，控制端才唤醒派工。[创建入口](../../app/controler/console/api.py#L288) · [Issue 入口](../../app/controler/events/router.py#L90) · [创建事务](../../app/controler/workflow/creation.py#L27) |
-| `FlowExecution`、`Assignment` | `FlowExecution` 保存 Flow 占用的 worker、工作区和代次。`Assignment` 是发给 worker 的一次作业分配；控制端按作业及分配凭据接收终态，再交给 `ResultApplication`。[绑定对象](../../app/domain/models.py#L215) · [准备派工](../../app/controler/workflow/coordinator.py#L136) · [接收分配](../../app/worker/transport/state.py#L339) · [接收终态](../../app/controler/workers/callbacks.py#L626) |
+| `FlowExecution`、`Assignment` | `FlowExecution` 保存 Flow 占用的 worker、工作区和代次。`Assignment` 是发给 worker 的一次作业分配；控制端按作业及分配凭据接收终态，再交给 `ResultApplication`。[绑定对象](../../app/domain/models.py#L178) · [准备派工](../../app/controler/workflow/coordinator.py#L136) · [接收分配](../../app/worker/transport/state.py#L339) · [接收终态](../../app/controler/workers/callbacks.py#L626) |
 | `Attempt.delivery`、`ReviewBatch` | [Attempt](../../app/domain/attempts.py) 的可选属性 `delivery` 保存本轮分支、提交和 PR。[AttemptStore](../../app/persistence/attempts.py) 在同一条 Attempt 记录上读写这些字段。首轮调用 `FlowToolService` 可先得到已准备的回执；结果处理再确认交付。等待输入时补充指令会排入 CODING；已有 PR 时，用户指令、符合条件的 CI 失败也能触发 REVISION。评审分支按批次记录判定。[首轮交付](../../app/controler/workflow/initial.py#L42) · [工具回执](../../app/controler/workflow/tools.py#L257) · [补充指令](../../app/controler/workflow/service.py#L350) · [评审判定](../../app/controler/review/triage.py#L19) · [CI 修订](../../app/controler/reconciliation/ci.py#L10) |
 | 归档事实、执行绑定 | 手动归档可以在本轮尚未交付 PR 时发起。未确认的建 PR 操作可能使 Flow 暂留 `finalizing`；已核实的合并则可在同一事务中直接走完收尾并归档。归档事实保存 Attempt、原因和已知的 PR 证据。原 worker 的停止或结果回执另行驱动工作区释放，查看 `FlowExecution.released_at` 可确认释放时间。[手动归档](../../app/controler/workflow/service.py#L144) · [未合并关闭](../../app/controler/workflow/lifecycle.py#L159) · [合并归档](../../app/controler/workflow/lifecycle.py#L270) · [归档与释放条件](../../app/persistence/flows.py#L347) |
 
@@ -64,7 +64,7 @@ flowchart TD
 |---|---|---|
 | 1 | [FlowService.create_flow](../../app/controler/workflow/creation.py#L21) | FlowService 打开事务，按 `(repo, issue_number)` 加锁并查重。已有活跃 Flow 时返回 `None`。 |
 | 2 | FlowService → [AttemptService.create_attempt](../../app/controler/workflow/attempts.py#L62) | FlowService 写入 Flow 和随任务提交的图片，再把新 Flow 交给同一事务中的 AttemptService。 |
-| 3 | AttemptService → [AttemptStore.create](../../app/persistence/attempts.py#L13) → [FlowStore.select_attempt](../../app/persistence/flows.py#L93) | AttemptStore 插入本轮记录，并负责轮次查询、交付信息、编码会话和修订信息。FlowStore 写入 `Flow.current_attempt_id`、创建事实和 Issue 的展示归属。 |
+| 3 | AttemptService → [AttemptStore.create](../../app/persistence/attempts.py#L33) → [FlowStore.select_attempt](../../app/persistence/flows.py#L93) | AttemptStore 插入本轮记录，并负责轮次查询、交付信息、编码会话和修订信息。FlowStore 写入 `Flow.current_attempt_id`、创建事实和 Issue 的展示归属。 |
 | 4 | AttemptService → [JobStore.enqueue_job](../../app/persistence/jobs.py#L112) | AttemptService 先创建 INITIAL，再创建 CODING 并将其 source_job_id 指向 INITIAL。JobStore 核对当前 Attempt 并写入作业。FlowService 完成创建事务后调用入口提供的通知。webhook 将唤醒延后到事件事务提交后，CLI 依靠轮询。 |
 
 在服务入口，Issue 锁覆盖查重、创建 Flow、选定 Attempt 和首次入队。直接调用 [FlowStore.create_flow](../../app/persistence/flows.py#L64) 的测试夹具自行取得同一把锁，只创建 Flow 和首个 Attempt。[恢复演练](../../scripts/smoke/recovery.py#L149)需要可领取的作业，也通过 FlowService 创建。服务入口遇到重复 Issue 返回 `None`，仓储直接插入重复活跃 Flow 会触发唯一约束。[重复创建测试](../../tests/test_store.py#L197) · [创建与重新开工并发测试](../../tests/test_workflow_transactions.py#L242)
@@ -72,6 +72,16 @@ flowchart TD
 升级前应先让旧版尚未结清的 INITIAL 作业结束或取消，再一起更新控制端和 worker。新版按作业类型派发，INITIAL 只初始化工作区，CODING 执行编码。
 
 首次入队失败，Flow、Attempt 和创建事实一起回滚。归档后重新开工也由 AttemptService 选定新 Attempt 并入队。等待输入时收到补充指令，则为已有 Attempt 排入 CODING，复用已初始化的工作区。[回滚测试](../../tests/test_workflow_transactions.py#L85) · [重新开工](../../app/controler/workflow/service.py#L177) · [补充输入](../../app/controler/workflow/service.py#L328)
+
+### AttemptStore 的方法按职责划分
+
+| 职责 | 方法 | 使用时机 |
+|---|---|---|
+| 创建与定位轮次 | `create`、`get_attempt`、`get_current_attempt`、`list_attempts` | 已知 Attempt ID 时直接读取。持有 Flow 快照时按快照选中的 ID 读取，即使后来重新开工，也能定位原轮次。 |
+| 编码会话 | `session_worker`、`update_attempt` | 查找会话所在的 worker，或更新会话与修订进度。写入范围限于会话字段和更新时间。 |
+| 准备与更新交付 | `bind_delivery`、`update_delivery` | 重新开工可以先绑定工作分支，编码准备再补基线分支。后续 PR 状态和提交 SHA 通过 `update_delivery` 保存。 |
+| 定位交付 | `get_delivery`、`required_delivery`、`delivery_by_pr` | 按 Flow ID 读取数据库当前选中的交付，或按仓库和 PR 号定位原轮次。已加载的轮次直接使用 `attempt.delivery`。 |
+| 工具调用回执 | `reserve_tool_call`、`complete_tool_call`、`get_tool_call` | 按调用 ID 登记请求并核对重试参数，执行完成后保存回执，结果校验时再读取。 |
 
 ## 哪些职责可以收拢
 

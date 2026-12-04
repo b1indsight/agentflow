@@ -30,7 +30,7 @@ async def triage_review(
     assert flow is not None and flow.installation_id is not None
     repo = Repository(github.installation(flow.installation_id), flow.repo)
     context = batch.context or await build_review_context(
-        repo, flow, batch, AttemptStore(database).required_pr_number(flow.id),
+        repo, flow, batch, AttemptStore(database).required_delivery(flow.id).required_pr_number,
     )
     with flows.locked(flow.id) as locked:
         tx = locked.database

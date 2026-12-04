@@ -36,7 +36,7 @@ def store(postgresql_url):
 def archived(store):
     service = ControlService(database=store.database)
     flow = service.create_flow("owner/repo", 7, 42)
-    delivery = store.attempts.get_or_create_delivery(flow.required_attempt_id, flow.initial_branch)
+    delivery = store.attempts.bind_delivery(flow.required_attempt_id, flow.initial_branch)
     delivery.pr_number, delivery.state = MERGE.number, DeliveryState.OPEN
     store.attempts.update_delivery(delivery)
     service.cancel(flow)
@@ -77,7 +77,7 @@ def test_delayed_merge_automatically_corrects_without_resuming(store, archived, 
     current = store.flows.get_flow(archived.id)
     assert current == archived.model_copy(update={"archive_reason": ArchiveReason.SUCCEEDED})
     assert authority(store, archived.id, corrected_attempt_id=archived.required_attempt_id) == before
-    delivery = store.attempts.get_attempt_delivery(archived.required_attempt_id)
+    delivery = store.attempts.get_current_attempt(archived).delivery
     assert delivery.state is DeliveryState.MERGED and delivery.merge_commit_sha == MERGE.merge_commit_sha
     assert activity.archived(archived.id, archived.required_attempt_id) == original
     assert original.metadata["archive_reason"] == "abandoned"
@@ -130,7 +130,7 @@ def test_delayed_old_attempt_merge_does_not_change_resumed_flow(store, archived)
     assert activity.archived(resumed.id, resumed.required_attempt_id) is None
     assert not any(e.kind == "archive_correction" for e in activity.history(resumed.id, resumed.required_attempt_id))
     assert [job.kind for job in store.jobs.list_jobs(resumed.id)] == [JobKind.INITIAL, JobKind.CODING] * 2
-    assert store.attempts.get_attempt_delivery(archived.required_attempt_id).state is DeliveryState.MERGED
+    assert store.attempts.get_current_attempt(archived).delivery.state is DeliveryState.MERGED
     assert store.attempts.get_delivery(resumed.id) == current_delivery
 
 

@@ -706,7 +706,7 @@ def flow_ready_for_agent_task(store):
     assert store.assignments.assign_job("worker-1", "token", "epoch") is not None
     assert store.assignments.finish_assignment(initial.id, "worker-1", "token", JobState.DONE, "epoch")
     report_settled(store, initial.id, epoch="epoch")
-    delivery = store.attempts.get_or_create_delivery(flow.required_attempt_id, "flow/7")
+    delivery = store.attempts.bind_delivery(flow.required_attempt_id, "flow/7")
     delivery.pr_number, delivery.state = 17, DeliveryState.OPEN
     delivery.head_sha, delivery.base_branch = "abc123", "main"
     store.attempts.update_delivery(delivery)
@@ -1189,7 +1189,7 @@ def test_archive_refuses_empty_success_or_unmerged_pr_without_changes(console_ru
     with TestClient(create_app(console_runtime)) as client:
         for summary in ("", "   ", "PR has not merged"):
             if summary.strip():
-                delivery = store.attempts.get_or_create_delivery(flow.required_attempt_id, "flow/7")
+                delivery = store.attempts.bind_delivery(flow.required_attempt_id, "flow/7")
                 delivery.state, delivery.pr_number = DeliveryState.OPEN, 17
                 store.attempts.update_delivery(delivery)
             before = console.detail(flow.id)
@@ -1293,7 +1293,7 @@ def test_browser_retry_reports_business_refusal_without_changes(console_runtime,
     # The API translates canonical refusals; individual safety rules have service-level coverage.
     flow = store.flows.create_flow("owner/repo", 7, 42)
     flow = apply_flow_event(store, flow, FlowEvent.RESULT_FAILED)
-    delivery = store.attempts.get_or_create_delivery(flow.required_attempt_id, "flow/7")
+    delivery = store.attempts.bind_delivery(flow.required_attempt_id, "flow/7")
     delivery.state = DeliveryState.CLOSED
     store.attempts.update_delivery(delivery)
     console = ConsoleStore(store.database)
@@ -1345,7 +1345,7 @@ def test_detail_explains_execution_facts_without_exposing_internal_errors(
     if scenario != "queued":
         register_worker(store, "worker-safe", repo=flow.repo, epoch="epoch-safe")
         assert store.assignments.assign_job("worker-safe", "private-assignment", "epoch-safe")
-    delivery = store.attempts.get_or_create_delivery(flow.required_attempt_id, "flow/7")
+    delivery = store.attempts.bind_delivery(flow.required_attempt_id, "flow/7")
     delivery.pr_number = 17
     delivery.state = DeliveryState.MERGED if kind is JobKind.ARCHIVE else DeliveryState.OPEN
     if scenario == "closed":

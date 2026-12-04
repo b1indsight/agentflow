@@ -438,7 +438,7 @@ def merged_business(store, flow_id):
     flow = store.flows.get_flow(flow_id)
     delivery = store.attempts.get_delivery(flow.id)
     if delivery is None:
-        delivery = store.attempts.get_or_create_delivery(flow.required_attempt_id, flow.initial_branch)
+        delivery = store.attempts.bind_delivery(flow.required_attempt_id, flow.initial_branch)
     delivery.state, delivery.pr_number = DeliveryState.MERGED, 17
     delivery.merged_at, delivery.merge_commit_sha = store.now(), "a" * 40
     store.attempts.update_delivery(delivery)

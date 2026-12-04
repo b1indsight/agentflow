@@ -38,6 +38,12 @@ class FlowDelivery(BaseModel):
     created_at: datetime = Field(default_factory=utcnow)
     updated_at: datetime = Field(default_factory=utcnow)
 
+    @property
+    def required_pr_number(self) -> int:
+        if self.pr_number is None:
+            raise ValueError(f"flow {self.flow_id} has no pull request")
+        return self.pr_number
+
     def supersedes(self, kind: JobKind) -> bool:
         """Closed PRs retire coding/review intent; merged deliveries still require archive."""
         return self.state in {DeliveryState.CLOSED, DeliveryState.MERGED} and kind is not JobKind.ARCHIVE

@@ -35,7 +35,7 @@ from tests.test_coordinator import coordinator
 def open_flow(store, issue_number=7, pr_number=17):
     flow = store.flows.create_flow("owner/repo", issue_number, 42)
     flow = apply_flow_event(store, flow, FlowEvent.DELIVERY_APPLIED)
-    delivery = store.attempts.get_or_create_delivery(flow.required_attempt_id, f"flow/{flow.id}")
+    delivery = store.attempts.bind_delivery(flow.required_attempt_id, f"flow/{flow.id}")
     delivery.pr_number, delivery.state = pr_number, DeliveryState.OPEN
     store.attempts.update_delivery(delivery)
     return flow

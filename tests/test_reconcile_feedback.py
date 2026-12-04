@@ -107,7 +107,7 @@ async def test_direct_feedback_skips_issue_seed_and_stale_issue_check_but_keeps_
     # A stale or manually inserted Issue scan must also be inert, not just absent from new seeds.
     flow = store.flows.create_flow("owner/repo", None, 42, task_content="Direct")
     flow = apply_flow_event(store, flow, FlowEvent.DELIVERY_APPLIED)
-    delivery = store.attempts.get_or_create_delivery(flow.current_attempt_id, flow.initial_branch)
+    delivery = store.attempts.bind_delivery(flow.current_attempt_id, flow.initial_branch)
     delivery.pr_number, delivery.state = 17, DeliveryState.OPEN
     store.attempts.update_delivery(delivery)
     clock = SimpleNamespace(now=store.now())
@@ -426,7 +426,7 @@ async def test_resumed_attempt_rejects_old_issue_comments_even_if_first_seen_or_
     clock.now += timedelta(seconds=10)
     store.assignments.retire_queued_work(flow.id)
     resumed = apply_flow_event(store, resumed, FlowEvent.DELIVERY_APPLIED)
-    delivery = store.attempts.get_attempt_delivery(resumed.required_attempt_id)
+    delivery = store.attempts.get_current_attempt(resumed).delivery
     assert delivery is not None
     delivery.state, delivery.pr_number = DeliveryState.OPEN, 18
     store.attempts.update_delivery(delivery)

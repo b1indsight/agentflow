@@ -58,7 +58,7 @@ async def route_merge(store: Store, flow: Flow, event: str = "merge-1", payload=
 @pytest.fixture
 def merge_flow(store: Store) -> Flow:
     flow = store.flows.create_flow("owner/repo", 7, 42)
-    delivery = store.attempts.get_or_create_delivery(flow.required_attempt_id, f"flow/{flow.id}")
+    delivery = store.attempts.bind_delivery(flow.required_attempt_id, f"flow/{flow.id}")
     delivery.state, delivery.pr_number = DeliveryState.OPEN, 17
     delivery.head_sha = "b" * 40  # A squash/rebase merge need not equal the PR head.
     store.attempts.update_delivery(delivery)

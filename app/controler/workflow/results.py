@@ -31,7 +31,7 @@ from app.controler.workflow.archive import archive_plan, merge_notice_plan, veri
 from app.controler.workflow.attempts import BRANCH_SLUG_PATTERN
 from app.controler.workflow.effects import ResultEffects
 from app.controler.workflow.initial import initial_plan
-from app.controler.workflow.plans import coding_failure_status, delivered_pr_number, failed_plan
+from app.controler.workflow.plans import coding_failure_status, failed_plan
 from app.controler.workflow.revisions import frozen_revision, revision_plan, verify_revision_result
 from app.domain.flow_policy import FlowEvent
 from app.domain.inference_models import InferenceError, InferenceFailure
@@ -349,7 +349,7 @@ class ResultApplication:
         batch = reviews_tx.for_job(job) if job.kind in {JobKind.REVISION} else None
         if batch is not None:
             base = base.model_copy(update={"batch_id": batch.id})
-        delivery = attempts_tx.get_delivery(flow.id)
+        delivery = attempt.delivery if attempt else None
         if flow.retires(job.kind, job.attempt_id, delivery):
             return self._retired_plan(job, base.attempt_id)
         if batch is not None and (batch.attempt_id != flow.current_attempt_id
@@ -375,7 +375,7 @@ class ResultApplication:
             assert batch is not None
             return revision_plan(
                 base, flow, job, attempt, batch, result, revision_error,
-                attempts=attempts_tx, flows=flows_tx, reviews=reviews_tx,
+                flows=flows_tx, reviews=reviews_tx,
                 in_review_label=self.settings.in_review_label, reviewers=self.settings.reviewers,
             )
         if isinstance(result, ArchiveResult):
@@ -546,5 +546,5 @@ class ResultApplication:
                 self.plugins,
                 "on_pr_opened",
                 flow=flow,
-                pr_number=delivered_pr_number(flow, attempts=self.attempts),
+                pr_number=self.attempts.required_delivery(flow.id).required_pr_number,
             )

@@ -213,7 +213,7 @@ def test_delivery_facts_cannot_override_flow_phase_or_issue_ownership(
             }[state])
     console = ConsoleStore(store._db)
     before = console.detail(flow.id)
-    delivery = store.attempts.get_or_create_delivery(flow.required_attempt_id, "flow/7")
+    delivery = store.attempts.bind_delivery(flow.required_attempt_id, "flow/7")
     delivery.pr_number, delivery.state = 17, delivery_state
     store.attempts.update_delivery(delivery)
     detail = console.detail(flow.id)
@@ -282,7 +282,7 @@ def test_cli_flow_history_spans_restarts_without_internal_ids(store, monkeypatch
 def test_resume_starts_new_attempt_without_overwriting_archive_or_conversation(store):
     flow = store.flows.create_flow("octo/repo", 7, 1)
     original_job = enqueue_job(store, flow.id, JobKind.INITIAL)
-    delivery = store.attempts.get_or_create_delivery(flow.required_attempt_id, "flow/7")
+    delivery = store.attempts.bind_delivery(flow.required_attempt_id, "flow/7")
     delivery.pr_number, delivery.state = 17, DeliveryState.CLOSED
     store.attempts.update_delivery(delivery)
     control = ControlService(database=store.database)

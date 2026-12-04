@@ -109,7 +109,7 @@ def test_resume_does_not_replay_prior_feedback_or_cursors(store):
     flow = service.create_flow("owner/repo", 7, 42)
     # Attempt identities are globally allocated, not contiguous execution numbers.
     store.flows.create_flow("owner/other", 7, 42)
-    delivery = store.attempts.get_or_create_delivery(flow.required_attempt_id, "feat/remove-login")
+    delivery = store.attempts.bind_delivery(flow.required_attempt_id, "feat/remove-login")
     delivery.state, delivery.pr_number = DeliveryState.OPEN, 17
     store.attempts.update_delivery(delivery)
     store.reviews.ingest(
@@ -136,7 +136,7 @@ def test_resume_does_not_replay_prior_feedback_or_cursors(store):
     service.cancel(flow)
     resumed = service.resume(flow, expected_attempt_id=flow.required_attempt_id)
     assert store.attempts.get_delivery(flow.id).branch == f"feat/remove-login-attempt-{resumed.current_attempt_id}"
-    assert store.attempts.get_attempt_delivery(flow.required_attempt_id) == delivery
+    assert store.attempts.get_current_attempt(flow).delivery == delivery
     assert store.reviews.pending(flow.id) == []
     assert store.reviews.claim_due() == []
     assert store.reconcile.feedback_get(flow.id, "reviews") is None

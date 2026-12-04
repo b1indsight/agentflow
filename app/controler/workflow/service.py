@@ -199,10 +199,10 @@ class ControlService:
             ReconcileStore(tx).reset_attempt(fresh.id)
             resumed = AttemptService(tx).create_attempt(fresh, coding_agent=coding_agent)
             attempts = self.attempts.using(tx)
-            delivery = attempts.get_attempt_delivery(expected_attempt_id)
+            delivery = attempts.get_current_attempt(fresh).delivery
             if delivery is not None:
                 stem = delivery.branch.removesuffix(f"-attempt-{expected_attempt_id}")
-                attempts.get_or_create_delivery(
+                attempts.bind_delivery(
                     resumed.required_attempt_id, reopened_branch(stem, resumed.required_attempt_id),
                 )
         self._jobs_available()
