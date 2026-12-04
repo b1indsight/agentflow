@@ -38,7 +38,7 @@ CREATE INDEX file_links_source ON file_links(source);
 
 | key 示例 | value 示例（TEXT） | 更新时机 |
 |---|---|---|
-| `worker/id` | `worker-1` | 首次确认 worker 身份 |
+| `worker/id` | `worker-1` | 首次启动由配置写入；之后从同一 root 读取，用于连接认证与注册 |
 | `workspace/root` | `["/srv/worker",1,100]` | 库存初始化时记录路径、设备号和 inode |
 | `workspace/inference` | `{"slot_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","directory_identity":[1,101]}` | 登记推理槽位和实际目录身份 |
 | `workspace/slot/A` | 下方的槽位 JSON | 该槽位的分配代次、绑定、基线或释放证据变化 |

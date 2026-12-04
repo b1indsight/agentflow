@@ -144,6 +144,10 @@ AGENTFLOW_AMP_RUN_TIMEOUT_SECONDS=1200
 AGENTFLOW_CODEX_RUN_TIMEOUT_SECONDS=1200
 ```
 
+独立 worker 首次启动时，用控制端为该 token 配置的 `AGENTFLOW_WORKER_ID` 初始化身份。以后使用同一 `AGENTFLOW_WORKER_ROOT` 启动，省略 ID 即从 `worker.sqlite3` 的 `worker/id` 读取；显式提供 ID 时须与保存值一致。token 和服务地址仍由启动配置提供。
+
+同机运行多个 worker 时，为每个实例指定独立的 `AGENTFLOW_WORKER_ROOT`，并在首次启动时提供各自的 ID 和 token。省略 root 时统一使用 `~/.agentflow/workers/worker-1`。旧部署如果使用了按其他 ID 推导的默认目录，升级时请将原路径显式设为 root，以复用原有库存和 journal。
+
 首次升级到按 Attempt 选择编码 Agent 的版本前，先结清并归档所有 Flow，停止旧控制端写入，再更新控制端和 Worker。旧 Attempt 不回填编码 Agent，历史显示「未记录」；重新开工会创建新 Attempt。
 
 在 Worker 账号下安装并认证所允许的 CLI。授权列表不能为空或包含重复项；增减后端后需要重启 Worker，仅调整填写顺序没有影响。在这个范围内更改控制台默认值或创建 Attempt 时选择 Agent，均不需要重启。清除控制台覆盖恢复启动默认值。
