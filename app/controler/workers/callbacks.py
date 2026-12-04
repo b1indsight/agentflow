@@ -83,8 +83,8 @@ from app.domain.inference_models import InferenceFailure
 from app.domain.models import Job, JobKind, JobState, WorkerRecord
 from app.github import GitHubError
 from app.persistence.assignments import AssignmentStore, PushCredentialScope
+from app.persistence.attempts import AttemptStore
 from app.persistence.database import Database
-from app.persistence.deliveries import DeliveryStore
 from app.persistence.inference import InferenceStore
 from app.persistence.jobs import JobStore
 from app.persistence.settings import SettingsStore, TextSetting
@@ -116,7 +116,7 @@ class ServerCallbacks:
         metrics: Metrics | None = None,
     ) -> None:
         self.worker_id, self.register, self.session = worker_id, register, session
-        self.deliveries, self.jobs = DeliveryStore(database), JobStore(database)
+        self.attempts, self.jobs = AttemptStore(database), JobStore(database)
         self.stops, self.workers = StopStore(database), WorkerStore(database)
         self.assignments, self.inference = AssignmentStore(database), InferenceStore(database)
         self.settings = SettingsStore(database)

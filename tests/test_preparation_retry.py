@@ -44,7 +44,7 @@ async def test_coordinator_rechecks_after_capability_io(store, pending_revision,
             with store.transaction() as tx:
                 tx.lock_workflow(flow.id)
                 pause_delivery(
-                    tx.deliveries.get_delivery(flow.id), deliveries=tx.deliveries, assignments=tx.assignments
+                    tx.attempts.get_delivery(flow.id), attempts=tx.attempts, assignments=tx.assignments
                 )
         elif change == "merged":
             with store.connection() as connection:
@@ -197,7 +197,7 @@ async def test_close_wins_over_a_read_failure(store, pending_revision, monkeypat
         with store.transaction() as tx:
             tx.lock_workflow(flow.id)
             pause_delivery(
-                tx.deliveries.get_delivery(flow.id), deliveries=tx.deliveries, assignments=tx.assignments
+                tx.attempts.get_delivery(flow.id), attempts=tx.attempts, assignments=tx.assignments
             )
         raise GitHubError(GitHubErrorKind.TRANSIENT, "get_ref")
 

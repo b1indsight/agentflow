@@ -15,12 +15,12 @@ from app.domain.models import (
     FlowToolCall,
     Job,
 )
-from app.persistence.deliveries import DeliveryStore
+from app.persistence.attempts import AttemptStore
 
 
 def initial_plan(
     base: ResultPlan, flow: Flow, job: Job, attempt: Attempt, result: CodingResult, *,
-    deliveries: DeliveryStore, in_review_label: str, reviewers: Sequence[str],
+    attempts: AttemptStore, in_review_label: str, reviewers: Sequence[str],
 ) -> ResultPlan:
     """Freeze PR creation only after matching the worker result to its persisted tool intent."""
     base = base.model_copy(
@@ -38,8 +38,8 @@ def initial_plan(
         if result.failure_detail:
             reason += f"：{result.failure_detail}"
         return failed_plan(base, f"{reason}。未开 PR。")
-    delivery = deliveries.get_delivery(flow.id)
-    call = deliveries.get_tool_call(result.open_pr_call_id) if result.open_pr_call_id else None
+    delivery = attempts.get_delivery(flow.id)
+    call = attempts.get_tool_call(result.open_pr_call_id) if result.open_pr_call_id else None
     mismatch = initial_delivery_mismatch(job, attempt, result, delivery, call)
     if mismatch is not None:
         return failed_plan(

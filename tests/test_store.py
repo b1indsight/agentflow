@@ -93,7 +93,7 @@ def test_startup_repairs_waiting_actions_on_existing_v3(store):
         definition = connection.execute("SELECT pg_get_viewdef('console_facts'::regclass) AS sql").fetchone()["sql"]
         connection.execute("CREATE OR REPLACE VIEW console_facts AS " + definition.replace("'awaiting_input'", "'unknown'"))
     flow = store.flows.create_flow("owner/paused", 1, None)
-    store.deliveries.get_or_create_delivery(flow.current_attempt_id, "fix/paused")
+    store.attempts.get_or_create_delivery(flow.current_attempt_id, "fix/paused")
     with store.connection() as connection:
         connection.execute("UPDATE attempts SET delivery_state='waiting' WHERE id=%s", (flow.current_attempt_id,))
     console = ConsoleStore(store.database)
@@ -313,7 +313,9 @@ def test_superseded_job_cannot_be_reowned_or_enqueue_work_for_new_attempt(store)
 def test_attempt_and_job_lifecycle_round_trip(store: Store) -> None:
     flow = store.flows.create_flow("owner/repo", 8, installation_id=12, coding_agent="codex")
     attempt = store.attempts.get_current_attempt(flow)
-    delivery = store.deliveries.get_or_create_delivery(flow.required_attempt_id, f"flow/{flow.id}")
+    assert attempt.delivery is None
+    delivery = store.attempts.get_or_create_delivery(flow.required_attempt_id, f"flow/{flow.id}")
+    attempt = attempt.model_copy(update={"delivery": delivery})
     register_worker(store, "worker-1", repo=flow.repo)
 
     job = enqueue_job(store, flow.id, JobKind.INITIAL, payload={"issue_number": 8})
@@ -348,7 +350,8 @@ def test_attempt_and_job_lifecycle_round_trip(store: Store) -> None:
     assert store.flows.get_flow(flow.id) == current
     assert store.attempts.get_current_attempt(flow) == attempt
     assert store.jobs.get_job(claimed.id) == finished
-    assert store.deliveries.get_delivery(flow.id) == delivery
+    assert store.attempts.get_current_attempt(flow).delivery == delivery
+    assert store.attempts.get_delivery(flow.id) == delivery
 
 
 def test_flow_binding_delivery_and_tool_ledger_round_trip(store: Store) -> None:
@@ -365,12 +368,12 @@ def test_flow_binding_delivery_and_tool_ledger_round_trip(store: Store) -> None:
     assert execution.worker_id == "worker-a"
     assert execution.repo_identity == "worker-a:owner/repo"
 
-    delivery = store.deliveries.get_or_create_delivery(flow.required_attempt_id, "flow/1")
+    delivery = store.attempts.get_or_create_delivery(flow.required_attempt_id, "flow/1")
     delivery.base_branch = "trunk"
-    store.deliveries.update_delivery(delivery)
-    assert store.deliveries.get_delivery(flow.id).state is DeliveryState.NONE  # type: ignore[union-attr]
+    store.attempts.update_delivery(delivery)
+    assert store.attempts.get_delivery(flow.id).state is DeliveryState.NONE  # type: ignore[union-attr]
 
-    call, created = store.deliveries.reserve_tool_call(
+    call, created = store.attempts.reserve_tool_call(
         call_id="call-a",
         flow_id=flow.id,
         attempt_id=attempt.id,
@@ -380,8 +383,8 @@ def test_flow_binding_delivery_and_tool_ledger_round_trip(store: Store) -> None:
     )
     assert created is True
     assert call.response is None
-    store.deliveries.complete_tool_call("call-a", OpenedDelivery(pr_number=7, url="https://github.com/owner/repo/pull/17", head_sha="abc", delivery_version=1))
-    replay, created = store.deliveries.reserve_tool_call(
+    store.attempts.complete_tool_call("call-a", OpenedDelivery(pr_number=7, url="https://github.com/owner/repo/pull/17", head_sha="abc", delivery_version=1))
+    replay, created = store.attempts.reserve_tool_call(
         call_id="call-a",
         flow_id=flow.id,
         attempt_id=attempt.id,
@@ -396,13 +399,13 @@ def test_flow_binding_delivery_and_tool_ledger_round_trip(store: Store) -> None:
 def test_pr_numbers_are_scoped_by_repository(store: Store) -> None:
     first = store.flows.create_flow("owner/first", 1, installation_id=42)
     second = store.flows.create_flow("owner/second", 1, installation_id=42)
-    first_delivery = store.deliveries.get_or_create_delivery(first.required_attempt_id, f"flow/{first.id}")
-    second_delivery = store.deliveries.get_or_create_delivery(second.required_attempt_id, f"flow/{second.id}")
+    first_delivery = store.attempts.get_or_create_delivery(first.required_attempt_id, f"flow/{first.id}")
+    second_delivery = store.attempts.get_or_create_delivery(second.required_attempt_id, f"flow/{second.id}")
     first_delivery.pr_number = 7
     second_delivery.pr_number = 7
 
-    store.deliveries.update_delivery(first_delivery)
-    store.deliveries.update_delivery(second_delivery)
+    store.attempts.update_delivery(first_delivery)
+    store.attempts.update_delivery(second_delivery)
 
     assert store.flows.get_flow_by_pr("owner/first", 7) == first
     assert store.flows.get_flow_by_pr("owner/second", 7) == second

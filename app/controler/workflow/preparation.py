@@ -7,11 +7,11 @@ from collections.abc import Awaitable, Callable
 from datetime import timedelta
 from typing import TYPE_CHECKING, Literal
 
-from app.domain.models import Flow, FlowDelivery, Job, JobKind, JobState
+from app.domain.models import Flow, Job, JobKind, JobState
 from app.github import GitHubApp, GitHubError, GitHubErrorKind, Issue, Repository
 from app.github import repositories as repo_api
+from app.persistence.attempts import AttemptStore
 from app.persistence.database import Database
-from app.persistence.deliveries import DeliveryStore
 
 if TYPE_CHECKING:
     from app.controler.config import ServerSettings
@@ -34,26 +34,10 @@ class PreparationStale(Exception):
     """The original unstarted token/epoch no longer authorizes preparation changes."""
 
 
-def preparation_retired(flow: Flow, kind: JobKind, attempt_id: int | None, *, deliveries: DeliveryStore) -> bool:
+def preparation_retired(flow: Flow, kind: JobKind, attempt_id: int | None, *, attempts: AttemptStore) -> bool:
     """Retire work no longer accepted by the Flow or its current delivery."""
-    delivery = deliveries.get_delivery(flow.id)
+    delivery = attempts.get_delivery(flow.id)
     return not flow.accepts(kind) or flow.retires(kind, attempt_id, delivery)
-
-
-def required_delivery(flow: Flow, *, deliveries: DeliveryStore) -> FlowDelivery:
-    """Read the delivery required by review preparation."""
-    delivery = deliveries.get_delivery(flow.id)
-    if delivery is None:
-        raise ValueError(f"flow {flow.id} has no delivery")
-    return delivery
-
-
-def required_pr_number(flow: Flow, *, deliveries: DeliveryStore) -> int:
-    """Read the PR identity required by triage and revision preparation."""
-    number = required_delivery(flow, deliveries=deliveries).pr_number
-    if number is None:
-        raise ValueError(f"flow {flow.id} has no pull request")
-    return number
 
 
 class PreparationReads:

@@ -124,12 +124,12 @@ async def test_retired_or_changed_delivery_rejects_inflight_page(store, review_f
     github = GitHub(clock)
 
     def changed():
-        delivery = store.deliveries.get_delivery(flow.id)
+        delivery = store.attempts.get_delivery(flow.id)
         if change == "merged":
             delivery.state = DeliveryState.MERGED
         else:
             delivery.head_sha = "c" * 40
-        store.deliveries.update_delivery(delivery)
+        store.attempts.update_delivery(delivery)
 
     github.before_return = changed
     await sweep(store, github)
@@ -150,10 +150,10 @@ async def test_late_page_neither_advances_nor_delays_new_attempt(store, review_f
     def start_new_attempt():
         service.cancel(flow)
         resumed = service.resume(flow, expected_attempt_id=flow.required_attempt_id)
-        delivery = store.deliveries.get_attempt_delivery(resumed.required_attempt_id)
+        delivery = store.attempts.get_attempt_delivery(resumed.required_attempt_id)
         assert delivery is not None
         delivery.pr_number, delivery.state = 29, DeliveryState.OPEN
-        store.deliveries.update_delivery(delivery)
+        store.attempts.update_delivery(delivery)
         store.reconcile.feedback_seed(64)
 
     github.before_return = start_new_attempt

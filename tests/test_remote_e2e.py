@@ -130,7 +130,7 @@ def remote_flow(store, tmp_path, monkeypatch, recording_resources, server_runtim
             self.models.append(model)
             self.efforts.append(effort)
             self.started.append((task, cwd))
-            branch = store.deliveries.get_delivery(flow.id).branch
+            branch = store.attempts.get_delivery(flow.id).branch
             _git("checkout", "-b", branch, cwd=cwd)
             (cwd / "README.md").write_text("implemented\n")
             _git("add", "README.md", cwd=cwd)
@@ -197,7 +197,7 @@ async def test_running_worker_obtains_replacement_over_current_connection(store,
     async def delayed_push(task, cwd, *, context, **kwargs):
         nonlocal clock
         agent.started.append((task, cwd))
-        branch = store.deliveries.get_delivery(flow.id).branch
+        branch = store.attempts.get_delivery(flow.id).branch
         _git("checkout", "-b", branch, cwd=cwd)
         _git("commit", "--allow-empty", "-m", "original", cwd=cwd)
         clock += timedelta(hours=25)
@@ -210,7 +210,7 @@ async def test_running_worker_obtains_replacement_over_current_connection(store,
             input="url=https://github.com/owner/repo.git\n\n", capture_output=True, text=True, check=True,
         )
         assert f"password=test-token-{clock.date()}\n" in filled.stdout
-        _git("push", "origin", store.deliveries.get_delivery(flow.id).branch, cwd=cwd)
+        _git("push", "origin", store.attempts.get_delivery(flow.id).branch, cwd=cwd)
         return await agent.finish(context)
 
     monkeypatch.setattr(Installation, "create_push_capability", mint)
@@ -357,10 +357,10 @@ async def test_control_gateway_and_worker_client_complete_one_remote_job(store, 
     ).terminal
     assert terminal == journal.terminal and terminal.result.session_id == "session-1"
     assert required(store.flows.get_flow(flow.id)).state is FlowState.REVIEW
-    delivery = required(store.deliveries.get_delivery(flow.id))
+    delivery = required(store.attempts.get_delivery(flow.id))
     assert delivery.state is DeliveryState.OPEN and delivery.pr_number == 17
     assert delivery.head_sha == terminal.result.commit_sha
-    call = required(store.deliveries.get_tool_call(terminal.result.open_pr_call_id))
+    call = required(store.attempts.get_tool_call(terminal.result.open_pr_call_id))
     assert call.response == terminal.result.delivery_receipt
     assert github.opened == ["feat/implement-task"] and len(agent.started) == 1
     assert agent.models == ["codex-wire-model" if worker.settings.coding_agent == "codex"
@@ -438,7 +438,7 @@ async def test_initial_yields_until_input_or_archive(store, remote_flow, monkeyp
                     await submit_input()
             else:
                 server.service.dispatch_pending_inputs()
-            await wait_until(lambda: store.deliveries.get_delivery(flow.id).pr_number is not None)
+            await wait_until(lambda: store.attempts.get_delivery(flow.id).pr_number is not None)
             assert len([j for j in store.jobs.list_jobs(flow.id) if j.kind.value == "initial"]) == 1
             assert len([j for j in store.jobs.list_jobs(flow.id) if j.kind.value == "coding"]) == 2
             assert len(agent.started) == 1 and len(github.opened) == 1
@@ -465,7 +465,7 @@ async def test_existing_remote_branch_is_not_taken_over(store, remote_flow):
     [failed] = [j for j in store.jobs.list_jobs(flow.id) if j.kind.value == "coding"]
     assert failed.state is JobState.FAILED and failed.started_at is None
     assert "already exists" in failed.last_error
-    assert store.deliveries.get_delivery(flow.id) is None
+    assert store.attempts.get_delivery(flow.id) is None
     assert github.opened == agent.started == []
     assert sum(call["operation"] == "create_push_capability" for call in github.resource_calls) == 1
     assert _git("ls-remote", "origin", f"refs/heads/{branch}", cwd=seed) == before

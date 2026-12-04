@@ -34,7 +34,7 @@ from app.domain.recovery_policy import (
     decide_job_recovery,
     decide_preparation_retry,
 )
-from app.persistence.deliveries import DeliveryStore
+from app.persistence.attempts import AttemptStore
 from app.persistence.flows import FlowStore
 from app.persistence.inference import InferenceStore
 from app.persistence.job_dependencies import prerequisite_satisfied
@@ -601,7 +601,7 @@ class AssignmentStore(Repository):
             flows = FlowStore(tx)
             flow = flows.get_flow(current.required_flow_id)
             binding = flows.get_flow_execution(current.required_flow_id)
-            delivery = DeliveryStore(tx).get_delivery(current.required_flow_id)
+            delivery = AttemptStore(tx).get_delivery(current.required_flow_id)
             if (
                 flow is None
                 or not flow.accepts(current.kind)
@@ -666,7 +666,7 @@ class AssignmentStore(Repository):
             if current is None:
                 return None
             flow = FlowStore(tx).get_flow(current.required_flow_id)
-            delivery = DeliveryStore(tx).get_delivery(current.required_flow_id)
+            delivery = AttemptStore(tx).get_delivery(current.required_flow_id)
             if (
                 flow is None
                 or not flow.accepts(current.kind)

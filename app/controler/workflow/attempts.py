@@ -31,7 +31,6 @@ from app.persistence.activity import ActivityStore
 from app.persistence.agent_inputs import AgentInputStore
 from app.persistence.attempts import AttemptStore
 from app.persistence.database import Database
-from app.persistence.deliveries import DeliveryStore
 from app.persistence.flows import FlowStore
 from app.persistence.inference import InferenceStore
 from app.persistence.jobs import JobStore
@@ -54,14 +53,14 @@ class AttemptService:
     def __init__(self, database: Database) -> None:
         self._database = database
         self._flows = FlowStore(database)
-        self._deliveries = DeliveryStore(database)
+        self._attempts = AttemptStore(database)
         self._jobs = JobStore(database)
         self._inference = InferenceStore(database)
 
     def create_attempt(self, flow: Flow, *, coding_agent: CodingBackend | None = None) -> Flow:
         """Select a new Attempt, enqueue its workspace and coding jobs and return the updated Flow."""
         started_at = flow.created_at if flow.current_attempt_id is None else self._database.now()
-        attempt = AttemptStore(self._database).create(flow.id, coding_agent=coding_agent, created_at=started_at)
+        attempt = self._attempts.create(flow.id, coding_agent=coding_agent, created_at=started_at)
         flow = self._flows.select_attempt(flow, attempt)
         self.enqueue_initial_jobs(flow)
         return flow
@@ -85,7 +84,7 @@ class AttemptService:
         """Resolve only the worker binding and checkout base; task input belongs to coding."""
         execution = self.execution_for_worker(flow, job.assigned_worker_id)
         repository = await reads.repository(job, flow, github)
-        delivery = self._deliveries.get_delivery(flow.id)
+        delivery = self._attempts.get_delivery(flow.id)
         base_branch = delivery.base_branch if delivery and delivery.base_branch else repository.default_branch
         frozen_base = self._jobs.freeze_workspace_base(job, base_branch)
         if frozen_base is None:
@@ -113,36 +112,36 @@ class AttemptService:
             return None
         with self._flows.locked(flow.id) as locked:
             tx, fresh = locked.database, locked.flow
+            attempts = self._attempts.using(tx)
             if fresh is None or preparation_retired(
-                fresh, job.kind, job.attempt_id, deliveries=self._deliveries.using(tx),
+                fresh, job.kind, job.attempt_id, attempts=attempts,
             ):
                 return None
-            attempt = AttemptStore(tx).get_current_attempt(fresh)
+            attempt = attempts.get_current_attempt(fresh)
             if attempt.flow_id != fresh.id:
                 raise ValueError("coding job has no matching Attempt")
-            return AttemptService(tx).build_coding_task(
-                fresh, attempt, branch=branch, repo_identity=execution.repo_identity,
-                base_branch=(job.payload or {}).get("base_branch") or repository.default_branch,
-                task_content=AgentInputStore(tx).initial_content(fresh, job, content),
+            attempts.prepare_delivery(attempt, branch, (job.payload or {}).get("base_branch") or repository.default_branch)
+            inputs = AgentInputStore(tx)
+            task_content = inputs.initial_content(fresh, job, content)
+            return self.build_coding_task(
+                fresh, attempt, task_content=task_content, images=inputs.images_for(fresh.id, task_content),
+                repo_identity=execution.repo_identity,
             )
 
+    @staticmethod
     def build_coding_task(
-        self, flow: Flow, attempt: Attempt, *, branch: str, base_branch: str,
-        task_content: str, repo_identity: str,
+        flow: Flow, attempt: Attempt, *, task_content: str, images: list[str], repo_identity: str,
     ) -> CodingTask:
-        """Record the delivery and build its worker task inside the caller's locked transaction."""
-        delivery = self._deliveries.get_delivery(flow.id)
-        if delivery is None:
-            delivery = self._deliveries.get_or_create_delivery(attempt.id, branch)
-        delivery.base_branch = delivery.base_branch or base_branch
-        self._deliveries.update_delivery(delivery)
+        """Build the worker input from the prepared Attempt and this dispatch's user content."""
+        delivery = attempt.delivery
+        assert delivery is not None and delivery.base_branch is not None
         return CodingTask(
             flow_id=flow.id,
             attempt_id=attempt.id,
             repo=flow.repo,
             issue_number=flow.issue_number,
             task_content=task_content,
-            images=AgentInputStore(self._database).images_for(flow.id, task_content),
+            images=images,
             resume_session_id=attempt.codex_session_id if delivery.state is DeliveryState.WAITING else None,
             previous_head_sha=delivery.head_sha if delivery.state is DeliveryState.WAITING else None,
             branch=delivery.branch,
@@ -156,7 +155,7 @@ class AttemptService:
         apply_result: Callable[[int], Awaitable[JobState]], check_new_branch: Callable[[str], Awaitable[None]],
     ) -> str | None:
         """Reuse the delivery branch or name a new one before checking for a remote collision."""
-        delivery = self._deliveries.get_delivery(flow.id)
+        delivery = self._attempts.get_delivery(flow.id)
         if delivery is None:
             try:
                 naming_id = self._ensure_naming(flow, coding_job_id, task_content)
@@ -176,7 +175,7 @@ class AttemptService:
         with self._flows.locked(flow.id) as locked:
             tx, fresh = locked.database, locked.flow
             if fresh is None or preparation_retired(
-                fresh, JobKind.CODING, flow.current_attempt_id, deliveries=self._deliveries.using(tx),
+                fresh, JobKind.CODING, flow.current_attempt_id, attempts=self._attempts.using(tx),
             ):
                 raise PreparationStale("Flow changed before naming")
             previous = self._jobs.using(tx).get_job(fresh.title_job_id) if fresh.title_job_id else None
@@ -231,7 +230,7 @@ class AttemptService:
         while True:
             fresh = self._flows.get_flow(flow.id)
             if fresh is None or preparation_retired(
-                fresh, JobKind.CODING, flow.current_attempt_id, deliveries=self._deliveries,
+                fresh, JobKind.CODING, flow.current_attempt_id, attempts=self._attempts,
             ):
                 return None
             naming = self._jobs.get_job(naming_job_id)

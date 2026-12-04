@@ -30,7 +30,7 @@ from app.domain.review_models import (
 from app.domain.review_policy import decide_review_batch
 from app.github import ReviewThreads
 from app.persistence.agent_inputs import AgentInputStore
-from app.persistence.deliveries import DeliveryStore
+from app.persistence.attempts import AttemptStore
 from app.persistence.flows import FlowStore
 from app.persistence.jobs import JobStore
 from app.persistence.repository import Repository
@@ -62,7 +62,7 @@ class ReviewStore(Repository):
             flow = tx.lock_workflow(flow_id)
             if not WebhookStore(tx).record_event(delivery_id, event_type, flow_id, payload):
                 return False
-            delivery = DeliveryStore(tx).get_delivery(flow_id)
+            delivery = AttemptStore(tx).get_delivery(flow_id)
             if (
                 flow is None
                 or flow.history_only
@@ -293,7 +293,7 @@ class ReviewStore(Repository):
 
     def _claim(self, flow: Flow) -> ReviewBatch | None:
         flow_id, attempt_id = flow.id, flow.current_attempt_id
-        delivery = DeliveryStore(self._db).get_delivery(flow_id)
+        delivery = AttemptStore(self._db).get_delivery(flow_id)
         if attempt_id is None or delivery is None or delivery.state is not DeliveryState.OPEN:
             return None
         with self._db.connection() as connection:
@@ -373,7 +373,7 @@ class ReviewStore(Repository):
     def current(self, batch: ReviewBatch) -> bool:
         """Check under the workflow lock before accepting a batch prerequisite."""
         flow = FlowStore(self._db).get_flow(batch.flow_id)
-        delivery = DeliveryStore(self._db).get_delivery(batch.flow_id)
+        delivery = AttemptStore(self._db).get_delivery(batch.flow_id)
         fresh = self.get_batch(batch.id)
         return (
             flow is not None
@@ -441,7 +441,7 @@ class ReviewStore(Repository):
         Observations never manufacture an addressed or remote-resolution receipt from observed flags.
         """
         flow = FlowStore(self._db).get_flow(flow_id)
-        delivery = DeliveryStore(self._db).get_delivery(flow_id)
+        delivery = AttemptStore(self._db).get_delivery(flow_id)
         if (flow is None or flow.current_attempt_id is None or delivery is None
                 or snapshot.repo != flow.repo or snapshot.pr_number != delivery.pr_number):
             raise ValueError("thread observation does not belong to active PR")

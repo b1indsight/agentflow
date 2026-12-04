@@ -3,13 +3,12 @@
 from pluggy import PluginManager
 
 from app.controler.review.context import build_review_context
-from app.controler.workflow.preparation import required_pr_number
 from app.domain.models import JobKind, TriageVerdict, Verdict
 from app.domain.ports import Judge
 from app.domain.review_models import BatchState, ReviewBatch
 from app.github import GitHubApp, PullRequest, Repository
+from app.persistence.attempts import AttemptStore
 from app.persistence.database import Database
-from app.persistence.deliveries import DeliveryStore
 from app.persistence.flows import FlowStore
 from app.persistence.jobs import JobStore
 from app.persistence.reviews import ReviewStore
@@ -31,7 +30,7 @@ async def triage_review(
     assert flow is not None and flow.installation_id is not None
     repo = Repository(github.installation(flow.installation_id), flow.repo)
     context = batch.context or await build_review_context(
-        repo, flow, batch, required_pr_number(flow, deliveries=DeliveryStore(database)),
+        repo, flow, batch, AttemptStore(database).required_pr_number(flow.id),
     )
     with flows.locked(flow.id) as locked:
         tx = locked.database

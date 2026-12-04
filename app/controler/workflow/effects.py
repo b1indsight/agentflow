@@ -49,8 +49,8 @@ from app.github import (
 from app.github import pull_requests as pr_api
 from app.persistence.activity import ActivityStore
 from app.persistence.assignments import AssignmentStore
+from app.persistence.attempts import AttemptStore
 from app.persistence.database import Database
-from app.persistence.deliveries import DeliveryStore
 from app.persistence.flows import FlowStore, LockedFlow
 from app.persistence.jobs import JobStore
 from app.persistence.results import ResultStore
@@ -91,7 +91,7 @@ class ResultEffects:
     ) -> None:
         self.database = database
         self.plugins = plugins
-        self.deliveries = DeliveryStore(database)
+        self.attempts = AttemptStore(database)
         self.flows = FlowStore(database)
         self.jobs = JobStore(database)
         self.result_store = ResultStore(database)
@@ -105,7 +105,7 @@ class ResultEffects:
         while True:
             with self.flows.locked(plan.flow_id) as context:
                 tx = context.database
-                deliveries_tx = self.deliveries.using(tx)
+                attempts_tx = self.attempts.using(tx)
                 jobs_tx = self.jobs.using(tx)
                 result_store_tx = self.result_store.using(tx)
                 flows_tx = self.flows.using(tx)
@@ -116,7 +116,7 @@ class ResultEffects:
                 job = jobs_tx.get_job(plan.job_id)
                 if job is None:
                     raise ValueError("result job disappeared")
-                delivery = deliveries_tx.get_delivery(plan.flow_id)
+                delivery = attempts_tx.get_delivery(plan.flow_id)
                 retired = (
                     _plan_stale(context, job, plan)
                     or (delivery is not None and delivery.supersedes(job.kind))
@@ -129,7 +129,7 @@ class ResultEffects:
                             flow,
                             job,
                             plan.archive,
-                            deliveries=deliveries_tx,
+                            attempts=attempts_tx,
                             jobs=jobs_tx,
                             flows=flows_tx,
                         )
@@ -227,7 +227,7 @@ class ResultEffects:
         # Check cancellation again after remote reads, immediately before authorizing the write.
         with self.flows.locked(plan.flow_id) as context:
             tx = context.database
-            deliveries_tx = self.deliveries.using(tx)
+            attempts_tx = self.attempts.using(tx)
             jobs_tx = self.jobs.using(tx)
             result_store_tx = self.result_store.using(tx)
             reviews_tx = self.reviews.using(tx)
@@ -242,7 +242,7 @@ class ResultEffects:
                 or _plan_stale(context, job, plan)
             ):
                 raise ResultPending("Flow changed before GitHub dispatch")
-            delivery = deliveries_tx.get_delivery(flow.id)
+            delivery = attempts_tx.get_delivery(flow.id)
             if plan.archive_notice is not None:
                 verify_merge_notice(flow, job, plan.archive_notice, activity=ActivityStore(tx))
                 if (isinstance(record.payload, LabelEffect)
@@ -255,7 +255,7 @@ class ResultEffects:
                         flow,
                         job,
                         plan.archive,
-                        deliveries=deliveries_tx,
+                        attempts=attempts_tx,
                         jobs=jobs_tx,
                         flows=flows_tx,
                     )
@@ -265,7 +265,7 @@ class ResultEffects:
                 raise DeliveryConflict("PR closed or merged before GitHub dispatch")
             if plan.batch_id is not None:
                 batch = reviews_tx.for_job(job)
-                delivery = deliveries_tx.get_delivery(flow.id)
+                delivery = attempts_tx.get_delivery(flow.id)
                 if (batch.id != plan.batch_id
                         or batch.state not in {BatchState.READY, BatchState.PROCESSING}
                         or delivery is None or delivery.state is not DeliveryState.OPEN):
@@ -303,7 +303,7 @@ class ResultEffects:
             return await self._execute(plan, record, records)
         if isinstance(effect, PullRequestEffect):
             found = await pr_api.find_pull_request_by_head(repository, effect.branch)
-            delivery = self.deliveries.get_delivery(plan.flow_id)
+            delivery = self.attempts.get_delivery(plan.flow_id)
             flow = self.flows.get_flow(plan.flow_id)
             cancelled_opening = (
                 flow is not None
@@ -328,7 +328,7 @@ class ResultEffects:
                     plan.delivery,
                     remote,
                     database=self.database,
-                    deliveries=self.deliveries,
+                    attempts=self.attempts,
                     flows=self.flows,
                     jobs=self.jobs,
                     stops=self.stops,
@@ -420,7 +420,7 @@ class ResultEffects:
                         plan.delivery,
                         remote,
                         database=self.database,
-                        deliveries=self.deliveries,
+                        attempts=self.attempts,
                         flows=self.flows,
                         jobs=self.jobs,
                         stops=self.stops,

@@ -7,7 +7,7 @@ from typing import Literal
 from app.contracts.protocol import CodingResult, RevisionTaskResult
 from app.contracts.result_models import Effect, LabelEffect, ResultPlan, ReviewersEffect
 from app.domain.models import Flow, FlowState, JobState
-from app.persistence.deliveries import DeliveryStore
+from app.persistence.attempts import AttemptStore
 
 _PUBLIC_STAGES = {
     "baseline", "binding", "bootstrap", "branch", "commit", "delivery", "discovery",
@@ -84,9 +84,9 @@ def installation_id(flow: Flow) -> int:
     return flow.installation_id
 
 
-def delivered_pr_number(flow: Flow, *, deliveries: DeliveryStore) -> int:
+def delivered_pr_number(flow: Flow, *, attempts: AttemptStore) -> int:
     """Read the PR identity required by result plans and post-commit notifications."""
-    delivery = deliveries.get_delivery(flow.id)
+    delivery = attempts.get_delivery(flow.id)
     if delivery is None or delivery.pr_number is None:
         raise ValueError("Flow has no delivered PR")
     return delivery.pr_number

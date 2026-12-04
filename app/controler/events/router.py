@@ -12,8 +12,8 @@ from app.controler.workflow.service import ControlService
 from app.domain.models import ReviewItemKind
 from app.domain.review_models import FeedbackUpdate
 from app.github.checks import FAILED_CONCLUSIONS, FAILED_STATUSES
+from app.persistence.attempts import AttemptStore
 from app.persistence.database import Database
-from app.persistence.deliveries import DeliveryStore
 from app.persistence.flows import FlowStore
 from app.persistence.reconciliation import ReconcileStore
 from app.persistence.reviews import ReviewStore
@@ -176,7 +176,7 @@ class EventRouter:
         if action not in {"closed", "reopened", "synchronize"}:
             return
         repo = payload["repository"]["full_name"]
-        delivery = DeliveryStore(self.database).delivery_by_pr(repo, pull_request["number"])
+        delivery = AttemptStore(self.database).delivery_by_pr(repo, pull_request["number"])
         if delivery is None:
             return
         flow_id = delivery.flow_id

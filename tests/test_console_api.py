@@ -706,10 +706,10 @@ def flow_ready_for_agent_task(store):
     assert store.assignments.assign_job("worker-1", "token", "epoch") is not None
     assert store.assignments.finish_assignment(initial.id, "worker-1", "token", JobState.DONE, "epoch")
     report_settled(store, initial.id, epoch="epoch")
-    delivery = store.deliveries.get_or_create_delivery(flow.required_attempt_id, "flow/7")
+    delivery = store.attempts.get_or_create_delivery(flow.required_attempt_id, "flow/7")
     delivery.pr_number, delivery.state = 17, DeliveryState.OPEN
     delivery.head_sha, delivery.base_branch = "abc123", "main"
-    store.deliveries.update_delivery(delivery)
+    store.attempts.update_delivery(delivery)
     return apply_flow_event(store, flow, FlowEvent.DELIVERY_APPLIED)
 
 
@@ -776,7 +776,7 @@ async def test_append_agent_task_uses_revision_pipeline_and_records_input_once(
     assert await apply_result(subject, assigned, result) is JobState.DONE
     assert github.comments == github.thread_replies == github.review_requests == github.labels == []
     assert store.attempts.get_current_attempt(flow).last_revision_summary == output.summary
-    assert store.deliveries.get_delivery(flow.id).head_sha == "new"
+    assert store.attempts.get_delivery(flow.id).head_sha == "new"
     batch = store.reviews.for_job(job)
     assert batch.state is (BatchState.WAITING if questions else BatchState.COMPLETED)
     assert store.flows.get_flow(flow.id).state is FlowState.REVIEW
@@ -1116,7 +1116,7 @@ def test_archive_is_idempotent_and_resume_starts_a_new_attempt(console_runtime, 
         assert first_archive is not None and first_archive.metadata["archive_reason"] == reason
         assert first_archive.metadata["archive_summary"] == payload["summary"]
         assert first_archive.occurred_at == store.flows.get_flow(flow.id).archived_at
-        assert store.deliveries.get_delivery(flow.id) is None
+        assert store.attempts.get_delivery(flow.id) is None
         refused = client.post(f"/api/flows/{flow.id}/retry", json={}, headers=headers)
         assert refused.status_code == 409 and refused.json() == {"detail": "retry_archived"}
         assert ConsoleStore(store.database).detail(flow.id).current_attempt_id == flow.current_attempt_id
@@ -1189,9 +1189,9 @@ def test_archive_refuses_empty_success_or_unmerged_pr_without_changes(console_ru
     with TestClient(create_app(console_runtime)) as client:
         for summary in ("", "   ", "PR has not merged"):
             if summary.strip():
-                delivery = store.deliveries.get_or_create_delivery(flow.required_attempt_id, "flow/7")
+                delivery = store.attempts.get_or_create_delivery(flow.required_attempt_id, "flow/7")
                 delivery.state, delivery.pr_number = DeliveryState.OPEN, 17
-                store.deliveries.update_delivery(delivery)
+                store.attempts.update_delivery(delivery)
             before = console.detail(flow.id)
             response = client.post(
                 f"/api/flows/{flow.id}/archive",
@@ -1293,9 +1293,9 @@ def test_browser_retry_reports_business_refusal_without_changes(console_runtime,
     # The API translates canonical refusals; individual safety rules have service-level coverage.
     flow = store.flows.create_flow("owner/repo", 7, 42)
     flow = apply_flow_event(store, flow, FlowEvent.RESULT_FAILED)
-    delivery = store.deliveries.get_or_create_delivery(flow.required_attempt_id, "flow/7")
+    delivery = store.attempts.get_or_create_delivery(flow.required_attempt_id, "flow/7")
     delivery.state = DeliveryState.CLOSED
-    store.deliveries.update_delivery(delivery)
+    store.attempts.update_delivery(delivery)
     console = ConsoleStore(store.database)
     before = console.detail(flow.id)
     with TestClient(create_app(console_runtime)) as client:
@@ -1345,12 +1345,12 @@ def test_detail_explains_execution_facts_without_exposing_internal_errors(
     if scenario != "queued":
         register_worker(store, "worker-safe", repo=flow.repo, epoch="epoch-safe")
         assert store.assignments.assign_job("worker-safe", "private-assignment", "epoch-safe")
-    delivery = store.deliveries.get_or_create_delivery(flow.required_attempt_id, "flow/7")
+    delivery = store.attempts.get_or_create_delivery(flow.required_attempt_id, "flow/7")
     delivery.pr_number = 17
     delivery.state = DeliveryState.MERGED if kind is JobKind.ARCHIVE else DeliveryState.OPEN
     if scenario == "closed":
         delivery.state = DeliveryState.CLOSED
-    store.deliveries.update_delivery(delivery)
+    store.attempts.update_delivery(delivery)
     now = flow.created_at
     result_pending = scenario in {
         "verifying",

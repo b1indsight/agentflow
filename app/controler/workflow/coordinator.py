@@ -42,7 +42,6 @@ from app.github import GitHubApp
 from app.persistence.assignments import AssignmentStore
 from app.persistence.attempts import AttemptStore
 from app.persistence.database import Database
-from app.persistence.deliveries import DeliveryStore
 from app.persistence.flows import FlowStore
 from app.persistence.jobs import JobStore
 from app.persistence.reviews import ReviewStore
@@ -64,7 +63,6 @@ class JobCoordinator:
         results: ResultApplication,
     ) -> None:
         self.database = database
-        self.deliveries = DeliveryStore(database)
         self.attempts = AttemptStore(database)
         self.flows = FlowStore(database)
         self.jobs = JobStore(database)
@@ -118,7 +116,7 @@ class JobCoordinator:
         # Signing may outlive the lease or race a webhook; validate even without a gateway.
         if not self.assignments.clear_preparation(job.id, worker, token, epoch):
             raise PreparationStale("assignment changed before dispatch")
-        delivery = self.deliveries.get_delivery(job.required_flow_id)
+        delivery = self.attempts.get_delivery(job.required_flow_id)
         if delivery is not None and delivery.supersedes(job.kind):
             if delivery.state is DeliveryState.CLOSED:
                 return JobState.DONE
@@ -178,7 +176,7 @@ class JobCoordinator:
         flow = self.flows.get_flow(job.required_flow_id)
         if flow is None:
             return JobState.FAILED
-        if preparation_retired(flow, job.kind, job.attempt_id, deliveries=self.deliveries):
+        if preparation_retired(flow, job.kind, job.attempt_id, attempts=self.attempts):
             return JobState.DONE
 
         if job.kind in {JobKind.INITIAL, JobKind.CODING}:
@@ -201,12 +199,12 @@ class JobCoordinator:
         if job.kind is JobKind.REVISION:
             return await prepare_revision(
                 job, flow, attempt, github=self.github, reads=self.reads,
-                flows=self.flows, deliveries=self.deliveries, reviews=self.reviews,
+                flows=self.flows, attempts=self.attempts, reviews=self.reviews,
                 settings=self.settings, fail=self.fail,
             )
         if job.kind is JobKind.ARCHIVE:
             return await prepare_archive(
-                job, flow, flows=self.flows, deliveries=self.deliveries,
+                job, flow, flows=self.flows, attempts=self.attempts,
                 jobs=self.jobs, fail=self.fail,
             )
         raise ValueError(f"unsupported job kind: {job.kind}")
@@ -228,7 +226,7 @@ class JobCoordinator:
         flow = self.flows.get_flow(job.required_flow_id)
         if flow is None:
             raise ValueError(f"flow {job.flow_id} disappeared")
-        if preparation_retired(flow, job.kind, job.attempt_id, deliveries=self.deliveries):
+        if preparation_retired(flow, job.kind, job.attempt_id, attempts=self.attempts):
             return
         attempt = self.attempts.get_attempt(task.attempt_id)
         if attempt is None:
@@ -239,14 +237,14 @@ class JobCoordinator:
         if job.kind is JobKind.REVISION:
             with self.flows.locked(flow.id) as locked:
                 tx = locked.database
-                deliveries_tx = self.deliveries.using(tx)
+                attempts_tx = self.attempts.using(tx)
                 reviews_tx = self.reviews.using(tx)
                 fresh = locked.flow
                 current = tx.lock_job(job.id)
                 if (
                     fresh is None
                     or current is None
-                    or preparation_retired(fresh, job.kind, job.attempt_id, deliveries=deliveries_tx)
+                    or preparation_retired(fresh, job.kind, job.attempt_id, attempts=attempts_tx)
                 ):
                     return
                 reviews_tx.started(current)

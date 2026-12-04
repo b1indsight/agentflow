@@ -193,7 +193,7 @@ async def test_initial_waits_for_title_and_branch_from_one_inference(store, task
             while store.flows.get_flow(flow.id).title_job_id is None:
                 await asyncio.sleep(.01)
         assert not preparing.done()
-        assert store.deliveries.get_delivery(flow.id) is None
+        assert store.attempts.get_delivery(flow.id) is None
         store.workers.worker_ready("worker-a", "epoch", InferenceCapability(adapter_version="codex/v1"))
         naming = store.assignments.assign_job("worker-a", "naming", "epoch", slot="infer")
         assert naming.id == store.flows.get_flow(flow.id).title_job_id
@@ -250,7 +250,7 @@ async def test_initial_job_crosses_worker_boundary_and_opens_pr(store, prepared_
     assert await apply_result(subject, job, result) is JobState.DONE
     assert store.flows.get_flow(flow.id).state is FlowState.REVIEW
     assert store.attempts.get_current_attempt(store.flows.get_flow(flow.id)).codex_session_id == result.session_id
-    delivery = store.deliveries.get_delivery(flow.id)
+    delivery = store.attempts.get_delivery(flow.id)
     assert delivery.state is DeliveryState.OPEN and delivery.pr_number == 17
     if flow.issue_number is None:
         assert delivery.body == "Body"
@@ -377,7 +377,7 @@ async def test_title_is_inferred_once_and_replayed_atomically(store, pending_nam
             with pytest.raises(RuntimeError, match="title write interrupted"):
                 await recovered.results.apply(assigned.id)
         assert store.jobs.get_job(assigned.id).result_applied_at is None
-        assert store.deliveries.get_delivery(flow.id) is None
+        assert store.attempts.get_delivery(flow.id) is None
         assert store.flows.get_flow(flow.id).title is None
     await recovered.results.apply(assigned.id)
     await coordinator(store, subject.github).results.apply(assigned.id)
@@ -385,15 +385,15 @@ async def test_title_is_inferred_once_and_replayed_atomically(store, pending_nam
     if expected is not None:
         preparing.cancel()
         await asyncio.gather(preparing, return_exceptions=True)
-        assert store.deliveries.get_delivery(flow.id) is None
+        assert store.attempts.get_delivery(flow.id) is None
         task = await asyncio.wait_for(coordinator(store, subject.github).prepare(_coding), 2)
         assert isinstance(task, CodingTask) and task.branch == reply["branch_slug"]
-        assert store.deliveries.get_delivery(flow.id).branch == task.branch
+        assert store.attempts.get_delivery(flow.id).branch == task.branch
         assert len([j for j in store.jobs.list_jobs(flow.id) if j.kind is JobKind.INFERENCE]) == 1
     else:
         task = await asyncio.wait_for(preparing, 2)
         assert task is (JobState.DONE if cancelled else JobState.FAILED)
-        assert store.deliveries.get_delivery(flow.id) is None
+        assert store.attempts.get_delivery(flow.id) is None
     assert store.jobs.get_job(assigned.id).result_applied_at is not None
 
 
@@ -411,7 +411,7 @@ async def test_title_enqueue_failure_blocks_coding_without_an_id_fallback(store,
     job = await claim_coding(store, subject)
     task = await subject.prepare(job)
     assert task is JobState.FAILED
-    assert store.deliveries.get_delivery(flow.id) is None
+    assert store.attempts.get_delivery(flow.id) is None
     assert store.flows.get_flow(flow.id).title_job_id is None
 
 
@@ -423,7 +423,7 @@ async def test_naming_deadline_without_an_inference_worker_blocks_initial(store,
     monkeypatch.setattr(store.database, "_clock", lambda: deadline + timedelta(seconds=1))
     assert await asyncio.wait_for(preparing, 2) is JobState.FAILED
     assert store.flows.get_flow(flow.id).state is FlowState.BLOCKED
-    assert store.deliveries.get_delivery(flow.id) is None
+    assert store.attempts.get_delivery(flow.id) is None
     assert store.jobs.get_job(coding.id).started_at is None
     assert "execution_timeout" in store.jobs.get_job(coding.id).last_error
 
@@ -446,7 +446,7 @@ async def test_initial_failure_after_open_pr_request_has_no_github_pr_side_effec
     result = CodingResult(session_id="session-1", last_message="failed", exit_code=1)
     assert await apply_result(subject, job, result) is JobState.FAILED
     assert github.opened == []
-    assert store.deliveries.get_delivery(flow.id).state is DeliveryState.OPENING
+    assert store.attempts.get_delivery(flow.id).state is DeliveryState.OPENING
     # A persisted result may be all we have when the Worker transcript is unavailable.
     assert await subject.results.apply(job.id) is JobState.FAILED
     [failure] = ActivityStore(store.database).page(flow.id).items
@@ -471,9 +471,9 @@ async def test_initial_failure_keeps_diagnostics_local(store, prepared_initial, 
     flow, subject, github, request, _ = prepared_initial
     job = store.jobs.get_job(request.arguments.job_id)
     if pr_number is not None:
-        delivery = store.deliveries.get_delivery(flow.id)
+        delivery = store.attempts.get_delivery(flow.id)
         delivery.pr_number, delivery.state = pr_number, DeliveryState.OPEN
-        store.deliveries.update_delivery(delivery)
+        store.attempts.update_delivery(delivery)
     result = CodingResult(
         session_id=None if stage == "workspace" else "session-1",
         last_message="ignored raw message", exit_code=65, failure_stage=stage, failure_detail=detail,

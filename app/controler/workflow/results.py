@@ -53,7 +53,6 @@ from app.github.console import Observation
 from app.persistence.activity import ActivityStore
 from app.persistence.attempts import AttemptStore
 from app.persistence.database import Database
-from app.persistence.deliveries import DeliveryStore
 from app.persistence.flows import FlowStore
 from app.persistence.inference import InferenceStore
 from app.persistence.jobs import JobStore
@@ -99,7 +98,7 @@ class ResultApplication:
         effects: ResultEffects,
     ) -> None:
         self.database = database
-        self.deliveries = DeliveryStore(database)
+        self.attempts = AttemptStore(database)
         self.flows = FlowStore(database)
         self.jobs = JobStore(database)
         self.result_store = ResultStore(database)
@@ -216,7 +215,7 @@ class ResultApplication:
             raise ValueError(f"job {job_id} disappeared")
         revision_error = await verify_revision_result(
             job, github=self.github, database=self.database, flows=self.flows,
-            deliveries=self.deliveries, result_store=self.result_store,
+            attempts=self.attempts, result_store=self.result_store,
         )
         with self.flows.locked(job.required_flow_id) as context:
             tx = context.database
@@ -246,7 +245,7 @@ class ResultApplication:
             # explicit retry repairs only GitHub without another worker run.
             with self.flows.locked(plan.flow_id) as context:
                 tx = context.database
-                deliveries_tx = self.deliveries.using(tx)
+                attempts_tx = self.attempts.using(tx)
                 jobs_tx = self.jobs.using(tx)
                 flow = context.flow
                 current = tx.lock_job(job_id)
@@ -256,7 +255,7 @@ class ResultApplication:
                     and flow.current_attempt_id == plan.attempt_id
                     and current.result_applied_at is None
                     and not (
-                        (delivery := deliveries_tx.get_delivery(plan.flow_id)) is not None
+                        (delivery := attempts_tx.get_delivery(plan.flow_id)) is not None
                         and delivery.supersedes(current.kind)
                     )
                 )
@@ -269,7 +268,7 @@ class ResultApplication:
                 raise ResultPending(failure)
         with self.flows.locked(plan.flow_id) as context:
             tx = context.database
-            deliveries_tx = self.deliveries.using(tx)
+            attempts_tx = self.attempts.using(tx)
             jobs_tx = self.jobs.using(tx)
             result_store_tx = self.result_store.using(tx)
             flow = context.flow
@@ -280,7 +279,7 @@ class ResultApplication:
                 return current.state
             if current.result_digest != plan.digest:
                 raise ValueError("result digest changed before commit")
-            delivery = deliveries_tx.get_delivery(flow.id)
+            delivery = attempts_tx.get_delivery(flow.id)
             retired = flow.retires(current.kind, current.attempt_id, delivery)
             if retired:
                 # Preserve the frozen plan/receipts as history; only execution facts survive merge.
@@ -318,7 +317,7 @@ class ResultApplication:
         self, tx: Database, flow: Flow, job: Job, revision_error: str | None = None,
     ) -> ResultPlan:
         """Freeze state-dependent inputs once; later attempts use this same plan and effect order."""
-        deliveries_tx = self.deliveries.using(tx)
+        attempts_tx = self.attempts.using(tx)
         flows_tx = self.flows.using(tx)
         jobs_tx = self.jobs.using(tx)
         reviews_tx = self.reviews.using(tx)
@@ -331,7 +330,7 @@ class ResultApplication:
             result_digest=job.result_digest,
         ).terminal
         assert job.attempt_id is not None  # Non-inference jobs always belong to an Attempt.
-        attempt = AttemptStore(tx).get_attempt(job.attempt_id)
+        attempt = attempts_tx.get_attempt(job.attempt_id)
         base = ResultPlan(
             job_id=job.id,
             flow_id=flow.id,
@@ -350,7 +349,7 @@ class ResultApplication:
         batch = reviews_tx.for_job(job) if job.kind in {JobKind.REVISION} else None
         if batch is not None:
             base = base.model_copy(update={"batch_id": batch.id})
-        delivery = deliveries_tx.get_delivery(flow.id)
+        delivery = attempts_tx.get_delivery(flow.id)
         if flow.retires(job.kind, job.attempt_id, delivery):
             return self._retired_plan(job, base.attempt_id)
         if batch is not None and (batch.attempt_id != flow.current_attempt_id
@@ -369,19 +368,19 @@ class ResultApplication:
             return base if (job.payload or {}).get("base_branch") else failed_plan(base, "Workspace base branch missing")
         if isinstance(result, CodingResult):
             return initial_plan(
-                base, flow, job, attempt, result, deliveries=deliveries_tx,
+                base, flow, job, attempt, result, attempts=attempts_tx,
                 in_review_label=self.settings.in_review_label, reviewers=self.settings.reviewers,
             )
         if isinstance(result, RevisionTaskResult):
             assert batch is not None
             return revision_plan(
                 base, flow, job, attempt, batch, result, revision_error,
-                deliveries=deliveries_tx, flows=flows_tx, reviews=reviews_tx,
+                attempts=attempts_tx, flows=flows_tx, reviews=reviews_tx,
                 in_review_label=self.settings.in_review_label, reviewers=self.settings.reviewers,
             )
         if isinstance(result, ArchiveResult):
             return archive_plan(
-                base, flow, job, result, deliveries=deliveries_tx, flows=flows_tx, jobs=jobs_tx,
+                base, flow, job, result, attempts=attempts_tx, flows=flows_tx, jobs=jobs_tx,
                 done_label=self.settings.done_label, in_review_label=self.settings.in_review_label,
             )
         raise TypeError(f"unsupported result: {type(result).__name__}")
@@ -425,16 +424,15 @@ class ResultApplication:
         failure: str | None,
     ) -> None:
         """Commit local consequences under the same connection as the final result marker."""
-        deliveries_tx = self.deliveries.using(tx)
+        attempts_tx = self.attempts.using(tx)
         flows_tx = self.flows.using(tx)
         jobs_tx = self.jobs.using(tx)
         result_store_tx = self.result_store.using(tx)
         reviews_tx = self.reviews.using(tx)
-        delivery = deliveries_tx.get_delivery(flow.id)
+        delivery = attempts_tx.get_delivery(flow.id)
         retired = delivery is not None and delivery.supersedes(job.kind)
         if plan.run is not None and plan.attempt_id is not None:
-            attempts = AttemptStore(tx)
-            attempt = attempts.get_attempt(plan.attempt_id)
+            attempt = attempts_tx.get_attempt(plan.attempt_id)
             if attempt is None:
                 raise ValueError("result attempt disappeared")
             if not retired and (plan.run.kind in {"coding", "initial"} or (
@@ -445,7 +443,7 @@ class ResultApplication:
                     attempt.session_generation = plan.revision.session_generation
                     assert plan.revision.output is not None
                     attempt.last_revision_summary = plan.revision.output.summary
-                attempts.update_attempt(attempt)
+                attempts_tx.update_attempt(attempt)
         if retired:
             return
         if job.kind is JobKind.ARCHIVE:
@@ -458,7 +456,7 @@ class ResultApplication:
                     flow,
                     job,
                     plan.archive,
-                    deliveries=deliveries_tx,
+                    attempts=attempts_tx,
                     jobs=jobs_tx,
                     flows=flows_tx,
                 )
@@ -476,13 +474,13 @@ class ResultApplication:
         if failure or plan.state is JobState.FAILED:
             return
         if plan.delivery is not None:
-            current = deliveries_tx.get_delivery(flow.id)
+            current = attempts_tx.get_delivery(flow.id)
             if current is None or current.version != plan.delivery.version:
                 raise ResultPending("delivery version changed before result commit")
             if plan.input_request is not None:
                 current.state, current.head_sha = plan.delivery.state, plan.delivery.head_sha
                 current.version += 1
-                deliveries_tx.update_delivery(current)
+                attempts_tx.update_delivery(current)
                 now = tx.now()
                 ActivityStore(tx).append(flow.id, Observation(
                     key=f"workflow_result:{job.id}", source="workflow_result", kind="message",
@@ -494,10 +492,10 @@ class ResultApplication:
                     current.head_sha = plan.revision.commit_sha
                     current.base_branch = frozen_revision(job).base_branch
                     current.version += 1
-                    deliveries_tx.update_delivery(current)
+                    attempts_tx.update_delivery(current)
             else:
                 self._commit_initial_delivery(
-                    job, current, flow, deliveries=deliveries_tx, result_store=result_store_tx
+                    job, current, flow, attempts=attempts_tx, result_store=result_store_tx
                 )
             flows_tx.transition(flow, FlowEvent.DELIVERY_APPLIED)
         if plan.batch_id is not None and plan.batch_state is not None:
@@ -528,7 +526,7 @@ class ResultApplication:
         current: FlowDelivery,
         flow: Flow,
         *,
-        deliveries: DeliveryStore,
+        attempts: AttemptStore,
         result_store: ResultStore,
     ) -> None:
         pull_request = unique_pull_request_receipt(result_store.list_effects(job.id))
@@ -536,7 +534,7 @@ class ResultApplication:
         current.pr_number = pull_request.number
         current.url = f"https://github.com/{flow.repo}/pull/{pull_request.number}"
         current.version += 1
-        deliveries.update_delivery(current)
+        attempts.update_delivery(current)
 
     def _after_commit(self, flow: Flow, job: Job, plan: ResultPlan, state: JobState) -> None:
         if state is not JobState.DONE or flow.state is FlowState.BLOCKED:
@@ -548,5 +546,5 @@ class ResultApplication:
                 self.plugins,
                 "on_pr_opened",
                 flow=flow,
-                pr_number=delivered_pr_number(flow, deliveries=self.deliveries),
+                pr_number=delivered_pr_number(flow, attempts=self.attempts),
             )

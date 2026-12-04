@@ -1,0 +1,61 @@
+"""A Flow attempt, its coding session, and its optional delivery."""
+
+from datetime import datetime
+from enum import StrEnum
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+from app.domain import utcnow
+from app.domain.jobs import JobKind
+
+
+class DeliveryState(StrEnum):
+    NONE = "none"
+    WAITING = "waiting"
+    OPENING = "opening"
+    OPEN = "open"
+    CLOSED = "closed"
+    MERGED = "merged"
+
+
+class FlowDelivery(BaseModel):
+    """The branch and pull request belonging to a specific Attempt."""
+
+    flow_id: int
+    attempt_id: int
+    branch: str
+    base_branch: str | None = None
+    state: DeliveryState = DeliveryState.NONE
+    pr_number: int | None = None
+    url: str | None = None
+    head_sha: str | None = None
+    merged_at: datetime | None = None
+    merge_commit_sha: str | None = None
+    title: str | None = None
+    body: str | None = None
+    version: int = 0
+    created_at: datetime = Field(default_factory=utcnow)
+    updated_at: datetime = Field(default_factory=utcnow)
+
+    def supersedes(self, kind: JobKind) -> bool:
+        """Closed PRs retire coding/review intent; merged deliveries still require archive."""
+        return self.state in {DeliveryState.CLOSED, DeliveryState.MERGED} and kind is not JobKind.ARCHIVE
+
+
+type CodingBackend = Literal["codex", "amp", "agy"]
+
+
+class Attempt(BaseModel):
+    """One start of a Flow; recovery and retry keep this identity."""
+
+    id: int
+    flow_id: int
+    coding_agent: CodingBackend | None = None
+    delivery: FlowDelivery | None = None
+    codex_session_id: str | None = None
+    session_generation: int = 0
+    last_revision_summary: str = ""
+    revision_cycles: int = 0
+    created_at: datetime = Field(default_factory=utcnow)
+    updated_at: datetime = Field(default_factory=utcnow)

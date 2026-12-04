@@ -103,10 +103,10 @@ async def test_merged_initial_retry_keeps_execution_facts_without_reopening(
     )
     tool = await subject.tools.execute(retry, worker_id="worker-b", connection_epoch="epoch-b")
     assert isinstance(tool.result, OpenedDelivery)
-    call = store.deliveries.get_tool_call("retry-open")
+    call = store.attempts.get_tool_call("retry-open")
     assert call is not None and call.job_id == job.id and call.response == tool.result
     await route_merge(store, flow)
-    merged = store.deliveries.get_delivery(flow.id)
+    merged = store.attempts.get_delivery(flow.id)
     assert merged is not None and merged.state is DeliveryState.MERGED
     archived = store.flows.get_flow(flow.id)
     assert (archived.state, archived.archive_reason) == (FlowState.ARCHIVED, ArchiveReason.SUCCEEDED)
@@ -134,7 +134,7 @@ async def test_merged_initial_retry_keeps_execution_facts_without_reopening(
     )
     expected = JobState.DONE if exit_code == 0 else JobState.FAILED
     assert await subject.results.apply(job.id) is expected
-    assert store.deliveries.get_delivery(flow.id) == merged
+    assert store.attempts.get_delivery(flow.id) == merged
     assert store.flows.get_flow(flow.id) == archived
     assert store.stops.pending("worker-b") == stop and stop.job_id == job.id
     assert store.flows.get_flow_execution(flow.id) == binding
@@ -205,13 +205,13 @@ async def test_initial_delivery_commits_only_after_all_required_effects(
     monkeypatch.setattr(PullRequest, "request_reviewers", request_reviewers)
     with pytest.raises(ResultPending):
         await apply_result(coordinator(store, github), job, result)
-    assert store.deliveries.get_delivery(job.flow_id).state is DeliveryState.OPENING
+    assert store.attempts.get_delivery(job.flow_id).state is DeliveryState.OPENING
     assert store.jobs.get_job(job.id).result_applied_at is None
     accepted = store.jobs.get_job(job.id)
     result_clock.now += timedelta(seconds=10)
     await apply_result(coordinator(store, github), job, result)
     await apply_result(coordinator(store, github), job, result)
-    assert store.deliveries.get_delivery(job.flow_id).state is DeliveryState.OPEN
+    assert store.attempts.get_delivery(job.flow_id).state is DeliveryState.OPEN
     assert len(github.opened) == 1
     persisted = store.jobs.get_job(job.id)
     assert persisted.result_payload == accepted.result_payload
@@ -247,7 +247,7 @@ async def test_status_label_failure_does_not_block_initial_delivery(
     monkeypatch.setattr(Issue, operation, unavailable)
     assert await apply_result(coordinator(store, github), job, result) is JobState.DONE
     assert store.flows.get_flow(job.flow_id).state is FlowState.REVIEW
-    delivery = store.deliveries.get_delivery(job.flow_id)
+    delivery = store.attempts.get_delivery(job.flow_id)
     assert delivery.state is DeliveryState.OPEN and delivery.pr_number == 17
     assert store.jobs.get_job(job.id).result_applied_at is not None
     record = next(
@@ -282,7 +282,7 @@ async def test_closed_pr_after_lost_creation_response_finishes_without_new_write
     github.pull_request = github.pull_request.model_copy(update={"state": "closed"})
     result_clock.now += timedelta(seconds=10)
     assert await apply_result(subject, job, result) is JobState.DONE
-    assert store.deliveries.get_delivery(job.flow_id).state is DeliveryState.CLOSED
+    assert store.attempts.get_delivery(job.flow_id).state is DeliveryState.CLOSED
     assert store.jobs.get_job(job.id).result_applied_at is not None
     assert store.flows.get_flow(job.flow_id).state is FlowState.ARCHIVED
     assert store.stops.has_pending(job.flow_id)

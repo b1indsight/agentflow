@@ -565,7 +565,7 @@ async def test_stopping_consumes_a_and_requires_real_r_before_b(
     )
     assert not any(isinstance(message, Registered) for message in messages[:stop_index])
     assert not any(isinstance(item, AcceptResultResponse) for item in sent_items(socket.sent))
-    assert store.deliveries.get_tool_call("call") is None
+    assert store.attempts.get_tool_call("call") is None
     accepted = [item for item in sent_items(socket.sent) if isinstance(item, StopAccepted)]
     persisted = required(store.stops.receipt_request("worker-a", intent.request_id))
     if delivery in {"combined", "split", "duplicate_B", "duplicate_RB"}:

@@ -816,7 +816,7 @@ def verified_result(task, **updates):
 @pytest.mark.parametrize("change", ["metadata", "head", "closed", "late-head"])
 async def test_answer_publication_checks_pr_head_not_worker_delivery(revision_control, monkeypatch, change):
     store, github, job, subject, task = revision_control
-    before = store.deliveries.get_delivery(job.flow_id)
+    before = store.attempts.get_delivery(job.flow_id)
     original = PullRequest.refetch
     reads = 0
 
@@ -840,7 +840,7 @@ async def test_answer_publication_checks_pr_head_not_worker_delivery(revision_co
     ]))
     state = await apply_result(subject, job, result)
     await subject.results.apply(job.id)
-    assert store.deliveries.get_delivery(job.flow_id) == before
+    assert store.attempts.get_delivery(job.flow_id) == before
     assert github.review_requests == []
     if change == "metadata":
         assert state is JobState.DONE
@@ -975,7 +975,7 @@ async def test_control_checks_actual_pr_and_lineage(revision_control, monkeypatc
         monkeypatch.setattr(PullRequest, "refetch", changed_pr)
     result = verified_result(task)
     assert (await apply_result(subject, job, result)).value == "failed"
-    assert store.deliveries.get_delivery(job.flow_id).head_sha == task.expected_head_sha
+    assert store.attempts.get_delivery(job.flow_id).head_sha == task.expected_head_sha
     assert [(f.item_id, f.version) for f in store.reviews.pending(job.flow_id)] == [
         (f.item_id, f.version) for f in task.feedback
     ]
@@ -1012,7 +1012,7 @@ async def test_verified_partial_delivery_waits_without_rereview(revision_control
     result = verified_result(task, commit_sha="new", remote_sha="new", output=output)
     await apply_result(subject, job, result)
     await subject.results.apply(job.id)
-    assert store.deliveries.get_delivery(job.flow_id).head_sha == "new"
+    assert store.attempts.get_delivery(job.flow_id).head_sha == "new"
     assert bool(github.review_requests) is (pending == "none")
     assert store.reviews.for_job(job).state.value == ("completed" if pending == "none" else "waiting")
     assert [(f.item_id, f.version) for f in store.reviews.pending(job.flow_id)] == (

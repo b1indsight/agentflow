@@ -33,7 +33,6 @@ from app.github import PullRequestMerge
 from app.persistence.activity import ActivityStore
 from app.persistence.attempts import AttemptStore
 from app.persistence.database import Database
-from app.persistence.deliveries import DeliveryStore
 from app.persistence.records import required
 from app.persistence.repository import Repository
 from app.persistence.results import RESOURCE_JOB_SQL, UNCONFIRMED_EFFECT_SQL
@@ -362,7 +361,7 @@ class FlowStore(Repository):
                 or flow.archive_reason is None
             ):
                 return None
-            delivery = DeliveryStore(tx).get_delivery(flow_id)
+            delivery = AttemptStore(tx).get_delivery(flow_id)
             # A server-side PR creation may already have succeeded without a receipt.
             # Settle that business outcome before freezing its PR identity in the ledger.
             if delivery is not None and delivery.state is DeliveryState.OPENING and delivery.pr_number is None:

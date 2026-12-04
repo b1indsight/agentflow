@@ -96,10 +96,10 @@ async def pending_revision(store, revision_resources, request):
     assert store.assignments.assign_job("worker-a", "initial", "epoch") is not None
     assert store.assignments.finish_assignment(initial.id, "worker-a", "initial", JobState.DONE, "epoch")
     report_settled(store, initial.id, epoch="epoch")
-    delivery = store.deliveries.get_or_create_delivery(flow.required_attempt_id, "flow/1")
+    delivery = store.attempts.get_or_create_delivery(flow.required_attempt_id, "flow/1")
     delivery.pr_number, delivery.state = 17, DeliveryState.OPEN
     delivery.head_sha, delivery.base_branch = "baseline", "main"
-    store.deliveries.update_delivery(delivery)
+    store.attempts.update_delivery(delivery)
     update = FeedbackUpdate(kind=ReviewItemKind.REVIEW_BODY, github_id=101, author="alice",
                             body="Fix the bound", updated_at=datetime.now(UTC),
                             signal="request_changes", submitted=True)
@@ -136,7 +136,7 @@ async def test_external_updates_use_fetched_baseline_without_claiming_external_w
     flow, job, task, github, subject = pending_revision
     assert task.previous_head_sha == "baseline"
     assert task.expected_head_sha == "external" and task.base_branch == "release"
-    assert store.deliveries.get_delivery(flow.id).head_sha == "baseline"
+    assert store.attempts.get_delivery(flow.id).head_sha == "baseline"
     assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "token", "epoch")
     subject.mark_started(job, task, "worker-a")
 
@@ -154,7 +154,7 @@ async def test_external_updates_use_fetched_baseline_without_claiming_external_w
     assert accept(store, job, result) == "pending"
     assert await subject.results.apply(job.id) is JobState.DONE
     assert await subject.results.apply(job.id) is JobState.DONE
-    delivery = store.deliveries.get_delivery(flow.id)
+    delivery = store.attempts.get_delivery(flow.id)
     assert delivery.head_sha == github.sha and delivery.base_branch == "release"
     assert not store.reviews.pending(flow.id)
     assert bool(github.review_requests) is new_commit
@@ -166,7 +166,7 @@ async def test_external_updates_use_fetched_baseline_without_claiming_external_w
 ], indirect=True)
 async def test_answer_uses_fresh_pr_without_adopting_external_delivery(store, pending_revision):
     flow, job, task, github, subject = pending_revision
-    before = store.deliveries.get_delivery(flow.id)
+    before = store.attempts.get_delivery(flow.id)
     assert task.purpose == "answer" and task.expected_head_sha == "external"
     assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "token", "epoch")
     subject.mark_started(job, task, "worker-a")
@@ -178,7 +178,7 @@ async def test_answer_uses_fresh_pr_without_adopting_external_delivery(store, pe
         )]))
     assert accept(store, job, result) == "pending"
     assert await subject.results.apply(job.id) is JobState.DONE
-    assert store.deliveries.get_delivery(flow.id) == before
+    assert store.attempts.get_delivery(flow.id) == before
     assert not store.reviews.pending(flow.id) and not github.review_requests
     assert any(body.startswith("问题答复：") for body in github.comments)
 
@@ -275,7 +275,7 @@ async def test_current_revision_requires_actual_baseline_evidence(store, pending
     result = verified_result(task, baseline_sha=baseline, commit_sha=github.sha, remote_sha=github.sha)
     assert accept(store, job, result) == "pending"
     assert await subject.results.apply(job.id) is JobState.FAILED
-    assert store.deliveries.get_delivery(flow.id).head_sha == "baseline"
+    assert store.attempts.get_delivery(flow.id).head_sha == "baseline"
     assert store.reviews.pending(flow.id)
     assert not github.comments and not github.review_requests
 
@@ -325,7 +325,7 @@ async def test_result_commit_failure_replays_facts_without_new_execution(store, 
         patch.setattr(JobStore, "complete_persisted_result", crash)
         with pytest.raises(RuntimeError, match="final SQL"):
             await subject.results.apply(job.id)
-    assert store.deliveries.get_delivery(flow.id).head_sha == "baseline"
+    assert store.attempts.get_delivery(flow.id).head_sha == "baseline"
     assert store.attempts.get_attempt(task.attempt_id).codex_session_id == "old-session"
     assert len(store.reviews.pending(flow.id)) == 2
     assert store.jobs.get_job(job.id).result_applied_at is None
@@ -335,7 +335,7 @@ async def test_result_commit_failure_replays_facts_without_new_execution(store, 
     assert accept(store, job, result) == "applied"
     assert await subject.results.apply(job.id) is JobState.DONE
     assert github.reads == reads and github.comments == comments
-    assert store.deliveries.get_delivery(flow.id).head_sha == "revision"
+    assert store.attempts.get_delivery(flow.id).head_sha == "revision"
     attempt = store.attempts.get_attempt(task.attempt_id)
     assert (attempt.codex_session_id, attempt.session_generation, attempt.revision_cycles) == (
         "new-session", 1, 1,
@@ -376,7 +376,7 @@ async def test_cancel_during_remote_verification_prevents_effects_and_commit(
     await subject.results.apply(job.id)
     assert store.flows.get_flow(flow.id).state is FlowState.ARCHIVED
     assert github.comments == [] and github.review_requests == []
-    assert store.deliveries.get_delivery(flow.id).head_sha == "baseline"
+    assert store.attempts.get_delivery(flow.id).head_sha == "baseline"
 
 
 @pytest.mark.parametrize("limit", [500, 20])
@@ -430,7 +430,7 @@ async def test_failed_revision_cannot_retry_coding_after_merge(store, pending_re
     await route_merge(store, flow)
     jobs = store.jobs.list_jobs(flow.id)
     binding = store.flows.get_flow_execution(flow.id)
-    delivery = store.deliveries.get_delivery(flow.id)
+    delivery = store.attempts.get_delivery(flow.id)
     assert delivery.state is DeliveryState.MERGED
 
     archived = store.flows.get_flow(flow.id)
@@ -449,7 +449,7 @@ async def test_failed_revision_cannot_retry_coding_after_merge(store, pending_re
     assert store.flows.get_flow_execution(flow.id) == binding
     assert store.stops.pending("worker-a") == stop
     assert store.assignments.assign_job("worker-a", "after-merge", "epoch") is None
-    assert store.deliveries.get_delivery(flow.id) == delivery
+    assert store.attempts.get_delivery(flow.id) == delivery
 
 
 @pytest.mark.parametrize("transition", ["retry", "cancel", "merge"])
@@ -501,8 +501,8 @@ async def test_rejected_revision_notification_keeps_verified_result_recoverable(
         assert await restarted.results.apply(job.id) is JobState.DONE
         report_settled(store, job.id, epoch="epoch")
         assert github.comments == comments and github.review_requests == []
-        assert store.deliveries.get_delivery(flow.id).state is DeliveryState.MERGED
-        assert store.deliveries.get_delivery(flow.id).head_sha == "baseline"
+        assert store.attempts.get_delivery(flow.id).state is DeliveryState.MERGED
+        assert store.attempts.get_delivery(flow.id).head_sha == "baseline"
         archived = store.flows.get_flow(flow.id)
         assert (archived.state, archived.archive_reason) == (
             FlowState.ARCHIVED, ArchiveReason.SUCCEEDED,
@@ -523,7 +523,7 @@ async def test_rejected_revision_notification_keeps_verified_result_recoverable(
             service.retry(flow)
         await restarted.results.apply(job.id)
         assert github.review_requests == []
-        assert store.deliveries.get_delivery(flow.id).head_sha == "baseline"
+        assert store.attempts.get_delivery(flow.id).head_sha == "baseline"
         return
     service.retry(flow)
     assert await restarted.results.apply(job.id) is JobState.DONE
@@ -532,7 +532,7 @@ async def test_rejected_revision_notification_keeps_verified_result_recoverable(
     # A resumed reviewer request checks the current head before publishing.
     assert github.reads == reads + 1
     assert github.review_requests == [["carol"]]
-    assert store.deliveries.get_delivery(flow.id).head_sha == "revision"
+    assert store.attempts.get_delivery(flow.id).head_sha == "revision"
     assert store.attempts.get_attempt(task.attempt_id).revision_cycles == 1
     assert store.attempts.get_attempt(task.attempt_id).codex_session_id == "new-session"
     assert store.attempts.get_attempt(task.attempt_id).session_generation == 1
@@ -563,8 +563,8 @@ async def test_merge_during_revision_application_preserves_delivery_and_session(
     monkeypatch.setattr(owner, method, merge_after_read)
     assert await subject.results.apply(job.id) is JobState.DONE
     assert await subject.results.apply(job.id) is JobState.DONE
-    assert store.deliveries.get_delivery(flow.id).state is DeliveryState.MERGED
-    assert store.deliveries.get_delivery(flow.id).head_sha == "baseline"
+    assert store.attempts.get_delivery(flow.id).state is DeliveryState.MERGED
+    assert store.attempts.get_delivery(flow.id).head_sha == "baseline"
     archived = store.flows.get_flow(flow.id)
     assert (archived.state, archived.archive_reason) == (FlowState.ARCHIVED, ArchiveReason.SUCCEEDED)
     assert store.attempts.get_attempt(task.attempt_id).codex_session_id == "old-session"
@@ -659,9 +659,9 @@ async def test_durable_revision_recovery_and_reopen_keep_original_inbox(
                 "UPDATE jobs SET result_payload=%s WHERE id=%s", (Jsonb(payload), job.id)
             )
     if retired:
-        delivery = store.deliveries.get_delivery(flow.id)
+        delivery = store.attempts.get_delivery(flow.id)
         delivery.state = DeliveryState.CLOSED
-        store.deliveries.update_delivery(delivery)
+        store.attempts.update_delivery(delivery)
     accepted = store.jobs.get_job(job.id)
     await subject.results.recover_pending_results()
     persisted = store.jobs.get_job(job.id)
@@ -673,10 +673,9 @@ async def test_durable_revision_recovery_and_reopen_keep_original_inbox(
     proof, error = await prove_reopen(
         installation,
         flow,
-        store.deliveries.get_delivery(flow.id),
+        store.attempts.get_delivery(flow.id),
         remote,
         persisted,
-        deliveries=store.deliveries,
         attempts=store.attempts,
     )
     assert error is None and proof is not None and proof.head_sha == result.commit_sha
@@ -717,7 +716,7 @@ async def test_durable_result_readers_reject_corrupt_evidence_without_rewriting(
         if reader == "revision":
             await verify_revision_result(
                 persisted, github=github, database=subject.results.database,
-                flows=subject.results.flows, deliveries=subject.results.deliveries,
+                flows=subject.results.flows, attempts=subject.results.attempts,
                 result_store=subject.results.result_store,
             )
         elif reader == "prepare":
@@ -732,10 +731,9 @@ async def test_durable_result_readers_reject_corrupt_evidence_without_rewriting(
             await prove_reopen(
                 installation,
                 flow,
-                store.deliveries.get_delivery(flow.id),
+                store.attempts.get_delivery(flow.id),
                 remote,
                 persisted.model_copy(update={"result_applied_at": store.now()}),
-                deliveries=store.deliveries,
                 attempts=store.attempts,
             )
     after = store.jobs.get_job(job.id)

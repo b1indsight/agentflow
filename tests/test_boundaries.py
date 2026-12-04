@@ -156,20 +156,13 @@ def test_only_isolated_bub_entrypoint_imports_the_sdk():
 
 
 def test_flow_lifecycle_sql_writes_have_one_runtime_owner():
-    # The delivery store shares the row but must never bypass the lifecycle ledger.
     writers = set()
     for path in Path("app").rglob("*.py"):
         for node in ast.walk(ast.parse(path.read_text())):
             if (isinstance(node, ast.Constant) and isinstance(node.value, str)
                     and re.search(r"\b(?:UPDATE|INSERT\s+INTO)\s+flows\b", node.value,
                                   re.IGNORECASE)):
-                if path == Path("app/persistence/deliveries.py"):
-                    assignments = re.search(r"UPDATE flows SET (.+?) WHERE", node.value, re.IGNORECASE | re.DOTALL)
-                    assert assignments and all(
-                        part.strip().startswith("delivery_") for part in assignments[1].split(",")
-                    ), node.value
-                else:
-                    writers.add(path.as_posix())
+                writers.add(path.as_posix())
     assert writers == {"app/persistence/flows.py"}
 
 

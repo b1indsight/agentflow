@@ -436,12 +436,12 @@ async def test_late_result_ack_never_mutates_newer_binding(tmp_path):
 def merged_business(store, flow_id):
     """Model the business commit independently of the resource settlement under test."""
     flow = store.flows.get_flow(flow_id)
-    delivery = store.deliveries.get_delivery(flow.id)
+    delivery = store.attempts.get_delivery(flow.id)
     if delivery is None:
-        delivery = store.deliveries.get_or_create_delivery(flow.required_attempt_id, flow.initial_branch)
+        delivery = store.attempts.get_or_create_delivery(flow.required_attempt_id, flow.initial_branch)
     delivery.state, delivery.pr_number = DeliveryState.MERGED, 17
     delivery.merged_at, delivery.merge_commit_sha = store.now(), "a" * 40
-    store.deliveries.update_delivery(delivery)
+    store.attempts.update_delivery(delivery)
     with store.flows.locked(flow.id) as context:
         flow = context.flow
         flow.archive_reason = ArchiveReason.SUCCEEDED

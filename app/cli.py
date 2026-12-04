@@ -141,7 +141,7 @@ def flows(active: bool = typer.Option(False, help="只看未终结的")) -> None
     with _store() as store:
         for f in store.flows.list_flows(active_only=active):
             att = store.attempts.get_current_attempt(f)
-            delivery = store.deliveries.get_delivery(f.id)
+            delivery = store.attempts.get_delivery(f.id)
             pr = f"PR#{delivery.pr_number}" if delivery and delivery.pr_number else "-"
             cycles = att.revision_cycles if att else 0
             target = f"{f.repo}#{f.issue_number}" if f.issue_number is not None else f.repo
@@ -275,7 +275,7 @@ def flow_show(flow_id: int) -> None:
         if f.task_content is not None:
             typer.echo(f"  task:\n{f.task_content}")
         execution = store.flows.get_flow_execution(f.id)
-        delivery = store.deliveries.get_delivery(f.id)
+        delivery = store.attempts.get_delivery(f.id)
         if execution is not None:
             typer.echo(
                 f"  execution: worker={execution.worker_id} repo={execution.repo_identity}"

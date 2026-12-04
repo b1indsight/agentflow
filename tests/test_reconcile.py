@@ -79,8 +79,8 @@ async def test_missing_merge_webhook_enters_the_existing_archive_path(store, mer
     poller = subject(store, github)
     await poller._sweep()
     await poller._sweep()
-    assert store.deliveries.get_delivery(merge_flow.id).state is DeliveryState.MERGED
-    assert store.deliveries.get_delivery(merge_flow.id).merge_commit_sha == "a" * 40
+    assert store.attempts.get_delivery(merge_flow.id).state is DeliveryState.MERGED
+    assert store.attempts.get_delivery(merge_flow.id).merge_commit_sha == "a" * 40
     assert [j.kind for j in store.jobs.list_jobs(merge_flow.id)] == [JobKind.ARCHIVE]
     assert github.resource_calls == [{
         "operation": "fetch_pull_request", "installation_id": merge_flow.installation_id,
@@ -106,12 +106,12 @@ async def test_persisted_merged_backlog_archives_without_new_webhook_or_binding(
         released = context.flow
         released.archive_reason = ArchiveReason.SUCCEEDED
         store.flows.using(context.database).transition(released, FlowEvent.FINALIZATION_REQUESTED)
-    delivery = store.deliveries.get_delivery(released.id)
+    delivery = store.attempts.get_delivery(released.id)
     delivery.state = DeliveryState.MERGED
     delivery.merged_at = datetime(2026, 9, 8, 8, tzinfo=UTC)
     delivery.merge_commit_sha = "a" * 40
     delivery.version += 1
-    store.deliveries.update_delivery(delivery)
+    store.attempts.update_delivery(delivery)
     binding = store.flows.get_flow_execution(released.id)
     missing = store.flows.create_flow("owner/repo", 501, 42)
     incomplete = store.flows.create_flow("owner/repo", 502, 42)
@@ -120,11 +120,11 @@ async def test_persisted_merged_backlog_archives_without_new_webhook_or_binding(
             flow = context.flow
             flow.archive_reason = ArchiveReason.SUCCEEDED
             store.flows.using(context.database).transition(flow, FlowEvent.RESULT_FAILED)
-        delivery = store.deliveries.get_or_create_delivery(flow.required_attempt_id, flow.initial_branch)
+        delivery = store.attempts.get_or_create_delivery(flow.required_attempt_id, flow.initial_branch)
         delivery.pr_number, delivery.state = flow.issue_number, DeliveryState.MERGED
         delivery.merged_at = datetime(2026, 9, 8, 8, tzinfo=UTC)
         delivery.merge_commit_sha = "a" * 40 if flow.id == missing.id else None
-        store.deliveries.update_delivery(delivery)
+        store.attempts.update_delivery(delivery)
     incomplete = store.flows.get_flow(incomplete.id)
     github = GitHub(status(merge_flow, state="open", merged=False))
     poller = subject(store, github, batch_size=1)
@@ -160,7 +160,7 @@ async def test_merge_and_archive_roll_back_before_a_later_poll_can_retry(
     with monkeypatch.context() as patch:
         patch.setattr(JobStore, "enqueue_job", interrupted)
         await poller._sweep()
-    assert store.deliveries.get_delivery(merge_flow.id).state is DeliveryState.OPEN
+    assert store.attempts.get_delivery(merge_flow.id).state is DeliveryState.OPEN
     failed = store.reconcile.get(merge_flow.id)
     assert failed.last_success_at is None and failed.failures == 1
     assert "private operational details" not in failed.last_error
@@ -204,7 +204,7 @@ async def test_open_polling_resumes_its_success_and_retry_deadlines_after_restar
         recovered = restarted.reconcile.get(merge_flow.id)
         assert recovered.failures == 0 and recovered.last_error is None
         assert recovered.next_at == clock.now + timedelta(seconds=300)
-        assert restarted.deliveries.get_delivery(merge_flow.id).state is DeliveryState.OPEN
+        assert restarted.attempts.get_delivery(merge_flow.id).state is DeliveryState.OPEN
         assert restarted.jobs.list_jobs(merge_flow.id) == []
     finally:
         restarted.close()
@@ -212,7 +212,7 @@ async def test_open_polling_resumes_its_success_and_retry_deadlines_after_restar
 
 async def test_read_errors_do_not_invent_pr_lifecycle_facts(store, merge_flow, polling_resources):
     await subject(store, GitHub(GitHubError(GitHubErrorKind.NOT_FOUND, "status")))._sweep()
-    assert store.deliveries.get_delivery(merge_flow.id).state is DeliveryState.OPEN
+    assert store.attempts.get_delivery(merge_flow.id).state is DeliveryState.OPEN
     assert store.jobs.list_jobs(merge_flow.id) == []
     assert GitHubErrorKind.NOT_FOUND.value in store.reconcile.get(merge_flow.id).last_error
 
@@ -227,9 +227,9 @@ async def test_late_query_cannot_overwrite_a_changed_workflow(store, merge_flow,
                 database=store.database,
             ).on_merged(merge_flow, "real-merge", merge_payload(merge_flow))
         elif change == "version":
-            delivery = store.deliveries.get_delivery(merge_flow.id)
+            delivery = store.attempts.get_delivery(merge_flow.id)
             delivery.version += 1
-            store.deliveries.update_delivery(delivery)
+            store.attempts.update_delivery(delivery)
         elif change == "attempt":
             service = ControlService(database=store.database)
             service.cancel(merge_flow)
@@ -240,11 +240,11 @@ async def test_late_query_cannot_overwrite_a_changed_workflow(store, merge_flow,
     jobs = store.jobs.list_jobs(merge_flow.id)
     if change == "attempt":
         assert [j.kind for j in jobs] == [JobKind.INITIAL, JobKind.CODING]
-        assert store.deliveries.get_delivery(merge_flow.id).pr_number is None
+        assert store.attempts.get_delivery(merge_flow.id).pr_number is None
         return
     assert [j.kind for j in jobs] == ([JobKind.ARCHIVE] if change == "merged" else [])
     expected = DeliveryState.MERGED if change == "merged" else DeliveryState.OPEN
-    assert store.deliveries.get_delivery(merge_flow.id).state is expected
+    assert store.attempts.get_delivery(merge_flow.id).state is expected
 
 
 async def test_historical_archived_flow_corrects_prearchive_merge_without_reactivation(
@@ -254,12 +254,12 @@ async def test_historical_archived_flow_corrects_prearchive_merge_without_reacti
     activity = ActivityStore(store.database)
     archived = activity.archived(merge_flow.id, merge_flow.required_attempt_id)
     assert archived is not None and archived.metadata["archive_reason"] == "abandoned"
-    delivery = store.deliveries.get_delivery(merge_flow.id)
+    delivery = store.attempts.get_delivery(merge_flow.id)
     remote = status(merge_flow, merged_at=archived.occurred_at - timedelta(seconds=5))
     await subject(store, GitHub(remote))._sweep()
     assert store.flows.get_flow(merge_flow.id).state is FlowState.ARCHIVED
     assert store.flows.get_flow(merge_flow.id).archive_reason is ArchiveReason.SUCCEEDED
-    corrected = store.deliveries.get_attempt_delivery(delivery.attempt_id)
+    corrected = store.attempts.get_attempt_delivery(delivery.attempt_id)
     assert corrected.state is DeliveryState.MERGED and corrected.pr_number == delivery.pr_number
     assert activity.archived(merge_flow.id, merge_flow.required_attempt_id) == archived
     history = activity.history(merge_flow.id, merge_flow.required_attempt_id)
@@ -273,9 +273,9 @@ async def test_historical_archived_flow_corrects_prearchive_merge_without_reacti
 async def test_polling_is_bounded_and_one_error_does_not_starve_later_flows(store, merge_flow, polling_resources):
     for i in range(3):
         flow = store.flows.create_flow(f"owner/repo-{i}", 100 + i, 43 + i)
-        delivery = store.deliveries.get_or_create_delivery(flow.required_attempt_id, f"flow/{flow.id}")
+        delivery = store.attempts.get_or_create_delivery(flow.required_attempt_id, f"flow/{flow.id}")
         delivery.pr_number, delivery.state = 20 + i, DeliveryState.OPEN
-        store.deliveries.update_delivery(delivery)
+        store.attempts.update_delivery(delivery)
     github = GitHub(GitHubError(GitHubErrorKind.TRANSIENT, "status"))
     poller = subject(store, github, batch_size=2)
     await poller._sweep()
@@ -316,9 +316,9 @@ async def test_status_adapter_reads_by_number_and_keeps_merge_sha(tmp_path, monk
 async def test_reconcile_concurrency_and_shutdown_are_bounded(store, merge_flow, polling_resources, monkeypatch):
     for i in range(2):
         flow = store.flows.create_flow("owner/repo", 100 + i, 42)
-        delivery = store.deliveries.get_or_create_delivery(flow.required_attempt_id, f"flow/{flow.id}")
+        delivery = store.attempts.get_or_create_delivery(flow.required_attempt_id, f"flow/{flow.id}")
         delivery.pr_number, delivery.state = 20 + i, DeliveryState.OPEN
-        store.deliveries.update_delivery(delivery)
+        store.attempts.update_delivery(delivery)
     started, release = asyncio.Event(), asyncio.Event()
     active = set()
 

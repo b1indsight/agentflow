@@ -34,9 +34,9 @@ from app.github import PullRequestMerge
 from app.persistence.activity import ActivityStore
 from app.persistence.agent_inputs import AgentInputStore
 from app.persistence.assignments import AssignmentStore
+from app.persistence.attempts import AttemptStore
 from app.persistence.console_sync import ConsoleSyncStore
 from app.persistence.database import Database
-from app.persistence.deliveries import DeliveryStore
 from app.persistence.flows import FlowStore
 from app.persistence.jobs import JobStore
 from app.persistence.reconciliation import ReconcileStore
@@ -87,7 +87,7 @@ class ControlService:
     ) -> None:
         self.database = database
         self.flow_service = FlowService(database, jobs_available=jobs_available)
-        self.deliveries = DeliveryStore(database)
+        self.attempts = AttemptStore(database)
         self.flows = FlowStore(database)
         self.jobs = JobStore(database)
         self.result_store = ResultStore(database)
@@ -131,7 +131,7 @@ class ControlService:
         """End the selected Attempt; a conclusion without a PR can succeed independently."""
         with self.flows.locked(flow.id) as context:
             tx = context.database
-            deliveries_tx = self.deliveries.using(tx)
+            attempts_tx = self.attempts.using(tx)
             flows_tx = self.flows.using(tx)
             jobs_tx = self.jobs.using(tx)
             stops_tx = self.stops.using(tx)
@@ -142,7 +142,7 @@ class ControlService:
                 raise ValueError("Flow execution is no longer current")
             if fresh.state is FlowState.ARCHIVED:
                 return
-            delivery = deliveries_tx.get_delivery(fresh.id)
+            delivery = attempts_tx.get_delivery(fresh.id)
             merged = delivery is not None and delivery.state is DeliveryState.MERGED
             if merged:
                 assert delivery is not None
@@ -150,7 +150,7 @@ class ControlService:
                     fresh, delivery, PullRequestMerge.model_validate({
                         "number": delivery.pr_number, "merged": True,
                         "merged_at": delivery.merged_at, "merge_commit_sha": delivery.merge_commit_sha,
-                    }), deliveries=deliveries_tx, flows=flows_tx, jobs=jobs_tx,
+                    }), attempts=attempts_tx, flows=flows_tx, jobs=jobs_tx,
                     stops=stops_tx, assignments=self.assignments.using(tx), origin="finish",
                 )
             else:
@@ -198,11 +198,11 @@ class ControlService:
             ConsoleSyncStore(tx).reset_attempt(fresh.id)
             ReconcileStore(tx).reset_attempt(fresh.id)
             resumed = AttemptService(tx).create_attempt(fresh, coding_agent=coding_agent)
-            deliveries = self.deliveries.using(tx)
-            delivery = deliveries.get_attempt_delivery(expected_attempt_id)
+            attempts = self.attempts.using(tx)
+            delivery = attempts.get_attempt_delivery(expected_attempt_id)
             if delivery is not None:
                 stem = delivery.branch.removesuffix(f"-attempt-{expected_attempt_id}")
-                deliveries.get_or_create_delivery(
+                attempts.get_or_create_delivery(
                     resumed.required_attempt_id, reopened_branch(stem, resumed.required_attempt_id),
                 )
         self._jobs_available()
@@ -212,8 +212,8 @@ class ControlService:
         """An authenticated unmerged close retires current work in the event transaction."""
         with self.flows.locked(flow.id) as context:
             tx, fresh = context.database, context.flow
-            deliveries = self.deliveries.using(tx)
-            delivery = deliveries.get_delivery(flow.id)
+            attempts = self.attempts.using(tx)
+            delivery = attempts.get_delivery(flow.id)
             remote = payload.get("pull_request") or {}
             if (
                 fresh is None
@@ -235,7 +235,7 @@ class ControlService:
             fresh = close_delivery(
                 fresh,
                 delivery,
-                deliveries=deliveries,
+                attempts=attempts,
                 flows=self.flows.using(tx),
                 stops=self.stops.using(tx),
                 assignments=self.assignments.using(tx),
@@ -248,7 +248,7 @@ class ControlService:
         merge = PullRequestMerge.model_validate(payload["pull_request"])
         with self.flows.locked(flow.id) as context:
             tx = context.database
-            deliveries_tx = self.deliveries.using(tx)
+            attempts_tx = self.attempts.using(tx)
             flows_tx = self.flows.using(tx)
             jobs_tx = self.jobs.using(tx)
             webhook_store_tx = self.webhook_store.using(tx)
@@ -263,7 +263,7 @@ class ControlService:
             ):
                 logger.warning("merge identity does not match flow {}", flow.id)
                 return
-            delivery = deliveries_tx.delivery_by_pr(fresh.repo, merge.number)
+            delivery = attempts_tx.delivery_by_pr(fresh.repo, merge.number)
             if delivery is None or delivery.flow_id != fresh.id:
                 return
             if not webhook_store_tx.record_event(delivery_id, "pull_request", fresh.id, payload):
@@ -272,7 +272,7 @@ class ControlService:
                 fresh,
                 delivery,
                 merge,
-                deliveries=deliveries_tx,
+                attempts=attempts_tx,
                 flows=flows_tx,
                 jobs=jobs_tx,
                 stops=self.stops.using(tx),
@@ -329,7 +329,7 @@ class ControlService:
         if flow.archive_reason or flow.state not in {FlowState.REVIEW, FlowState.BLOCKED}:
             return False
         jobs, reviews = self.jobs.using(tx), self.reviews.using(tx)
-        delivery = self.deliveries.using(tx).get_delivery(flow.id)
+        delivery = self.attempts.using(tx).get_delivery(flow.id)
         execution = self.flows.using(tx).get_flow_execution(flow.id)
         if (flow.installation_id is None or not delivery
                 or delivery.state not in {DeliveryState.OPEN, DeliveryState.WAITING} or not execution or execution.released_at
@@ -390,7 +390,7 @@ class ControlService:
     def retry(self, flow: Flow) -> bool:
         """Requeue eligible work, returning False when an active Flow needs no retry."""
         with self.database.transaction() as tx:
-            deliveries_tx = self.deliveries.using(tx)
+            attempts_tx = self.attempts.using(tx)
             flows_tx = self.flows.using(tx)
             jobs_tx = self.jobs.using(tx)
             result_store_tx = self.result_store.using(tx)
@@ -417,7 +417,7 @@ class ControlService:
                 if result_store_tx.retry_failed_effects(job.id):
                     return True
                 raise RetryRejected("retry_result_pending", "archive notification is awaiting reconciliation")
-            delivery = deliveries_tx.get_delivery(fresh.id)
+            delivery = attempts_tx.get_delivery(fresh.id)
             if (stops_tx.has_pending(fresh.id)
                     and (delivery is None or delivery.state is not DeliveryState.MERGED)):
                 raise RetryRejected(
@@ -439,14 +439,14 @@ class ControlService:
                         "number": delivery.pr_number, "merged": True,
                         "merged_at": delivery.merged_at,
                         "merge_commit_sha": delivery.merge_commit_sha,
-                    }), deliveries=deliveries_tx, flows=flows_tx, jobs=jobs_tx,
+                    }), attempts=attempts_tx, flows=flows_tx, jobs=jobs_tx,
                     stops=stops_tx, assignments=assignments_tx, origin="retry",
                 )
             elif jobs_tx.has_pending_result(flow.id):
                 if not self._retry_delivery_effects(
                     fresh,
                     database=tx,
-                    deliveries=deliveries_tx,
+                    attempts=attempts_tx,
                     flows=flows_tx,
                     jobs=jobs_tx,
                     result_store=result_store_tx,
@@ -477,7 +477,7 @@ class ControlService:
                     assignments_tx.retire_queued_work(fresh.id)
                     failed_job = jobs_tx.latest_failed_job(fresh.id)
                     kind = failed_job.kind if failed_job is not None else JobKind.INITIAL
-                    delivery = deliveries_tx.get_delivery(fresh.id)
+                    delivery = attempts_tx.get_delivery(fresh.id)
                     if delivery is not None and delivery.supersedes(kind):
                         raise RetryRejected(
                             "retry_delivery_merged", "a merged PR cannot retry coding or review jobs"
@@ -509,7 +509,7 @@ class ControlService:
         flow: Flow,
         *,
         database: Database,
-        deliveries: DeliveryStore,
+        attempts: AttemptStore,
         flows: FlowStore,
         jobs: JobStore,
         result_store: ResultStore,
@@ -529,7 +529,7 @@ class ControlService:
                 return False
             try:
                 verify_archive(
-                    flow, job, plan.archive, deliveries=deliveries, flows=flows, jobs=jobs
+                    flow, job, plan.archive, attempts=attempts, flows=flows, jobs=jobs
                 )
             except ValueError:
                 return False

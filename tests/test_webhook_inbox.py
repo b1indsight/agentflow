@@ -421,10 +421,10 @@ def test_distinct_receipt_waits_for_older_repository_transaction(store: Store) -
 ])
 def test_all_business_routes_rollback_with_receipt(store, monkeypatch, event, action):
     flow = store.flows.create_flow("owner/repo", 7, 42)
-    delivery = store.deliveries.get_or_create_delivery(flow.required_attempt_id, "flow/7")
+    delivery = store.attempts.get_or_create_delivery(flow.required_attempt_id, "flow/7")
     delivery.state, delivery.pr_number = DeliveryState.OPEN, 17
     delivery.head_sha = "b" * 40
-    store.deliveries.update_delivery(delivery)
+    store.attempts.update_delivery(delivery)
     body = payload()
     body.update(action=action, pull_request={"number": 17, "merged": True,
                 "merged_at": "2026-09-18T01:00:00Z", "merge_commit_sha": "a" * 40})
@@ -467,7 +467,7 @@ def test_all_business_routes_rollback_with_receipt(store, monkeypatch, event, ac
         worker.sweep()
     assert not store.webhooks.event_seen("route")
     assert store.flows.get_flow(flow.id).state == FlowState.QUEUED
-    assert store.deliveries.get_delivery(flow.id).state == DeliveryState.OPEN
+    assert store.attempts.get_delivery(flow.id).state == DeliveryState.OPEN
     assert not store.reviews.pending(flow.id)
     assert observed == []
     assert statuses == []

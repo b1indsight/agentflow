@@ -109,9 +109,9 @@ def test_resume_does_not_replay_prior_feedback_or_cursors(store):
     flow = service.create_flow("owner/repo", 7, 42)
     # Attempt identities are globally allocated, not contiguous execution numbers.
     store.flows.create_flow("owner/other", 7, 42)
-    delivery = store.deliveries.get_or_create_delivery(flow.required_attempt_id, "feat/remove-login")
+    delivery = store.attempts.get_or_create_delivery(flow.required_attempt_id, "feat/remove-login")
     delivery.state, delivery.pr_number = DeliveryState.OPEN, 17
-    store.deliveries.update_delivery(delivery)
+    store.attempts.update_delivery(delivery)
     store.reviews.ingest(
         flow.id,
         "old-feedback",
@@ -135,8 +135,8 @@ def test_resume_does_not_replay_prior_feedback_or_cursors(store):
     assert store.reconcile.feedback_get(flow.id, "reviews") is not None
     service.cancel(flow)
     resumed = service.resume(flow, expected_attempt_id=flow.required_attempt_id)
-    assert store.deliveries.get_delivery(flow.id).branch == f"feat/remove-login-attempt-{resumed.current_attempt_id}"
-    assert store.deliveries.get_attempt_delivery(flow.required_attempt_id) == delivery
+    assert store.attempts.get_delivery(flow.id).branch == f"feat/remove-login-attempt-{resumed.current_attempt_id}"
+    assert store.attempts.get_attempt_delivery(flow.required_attempt_id) == delivery
     assert store.reviews.pending(flow.id) == []
     assert store.reviews.claim_due() == []
     assert store.reconcile.feedback_get(flow.id, "reviews") is None
@@ -156,7 +156,7 @@ async def test_resume_before_first_delivery_still_requires_worker_naming(store, 
     flow = service.create_flow("owner/repo", 8, 42)
     service.cancel(flow)
     resumed = service.resume(flow, expected_attempt_id=flow.required_attempt_id)
-    assert resumed.current_attempt_id != flow.current_attempt_id and store.deliveries.get_delivery(flow.id) is None
+    assert resumed.current_attempt_id != flow.current_attempt_id and store.attempts.get_delivery(flow.id) is None
     register_worker(store, "worker-a", repo=flow.repo, epoch="epoch")
     github = RecordingGitHub()
     github.refs = {}
@@ -285,7 +285,7 @@ async def test_failed_initial_attempt_stops_workspace_before_resume(
     next_job = store.assignments.assign_job("worker-a", "second", "epoch")
     next_task = await subject.prepare(next_job)
     assert isinstance(next_task, WorkspaceInitTask)
-    next_branch = store.deliveries.get_delivery(flow.id).branch
+    next_branch = store.attempts.get_delivery(flow.id).branch
     assert next_branch == f"{task.branch}-attempt-{resumed.current_attempt_id}"
     assert store.flows.get_flow(flow.id).title_job_id == next(j.id for j in store.jobs.list_jobs(flow.id) if j.kind.value == "inference")
     state.record_received(

@@ -70,9 +70,9 @@ def queued_coding(store):
         conn.execute("INSERT INTO flow_executions(flow_id,worker_id,workspace,generation,repo_identity,bound_at)"
                      " VALUES(%s,'worker-1',%s,1,'worker-1:owner/repo',now())", (flow.id, "a" * 32))
     enqueue_job(store, flow.id, JobKind.CODING)
-    delivery = store.deliveries.get_or_create_delivery(flow.required_attempt_id, "flow/implement-task")
+    delivery = store.attempts.get_or_create_delivery(flow.required_attempt_id, "flow/implement-task")
     delivery.base_branch = "trunk"
-    store.deliveries.update_delivery(delivery)
+    store.attempts.update_delivery(delivery)
     job, = store.jobs.list_jobs(flow.id)
     return flow, job
 

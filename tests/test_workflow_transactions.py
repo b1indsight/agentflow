@@ -221,9 +221,9 @@ def test_retry_rolls_back_with_real_database(store: Store, monkeypatch, command)
     service = ControlService(database=store.database)
     if command == "resume":
         enqueue_job(store, flow.id, JobKind.INITIAL)
-        delivery = store.deliveries.get_or_create_delivery(flow.required_attempt_id, flow.initial_branch)
+        delivery = store.attempts.get_or_create_delivery(flow.required_attempt_id, flow.initial_branch)
         delivery.state, delivery.pr_number = DeliveryState.OPEN, 17
-        store.deliveries.update_delivery(delivery)
+        store.attempts.update_delivery(delivery)
         store.reconcile.feedback_seed(10)
         store.reconcile.hint(flow.id)
         service.cancel(flow)
@@ -309,10 +309,10 @@ def bound_review_flow(store: Store):
     assert attempt is not None
     attempt.codex_session_id = "session"
     store.attempts.update_attempt(attempt)
-    delivery = store.deliveries.get_or_create_delivery(flow.required_attempt_id, f"flow/{flow.id}")
+    delivery = store.attempts.get_or_create_delivery(flow.required_attempt_id, f"flow/{flow.id}")
     delivery.state, delivery.base_branch, delivery.pr_number = DeliveryState.OPEN, "trunk", 17
     delivery.head_sha = "abc123"
-    store.deliveries.update_delivery(delivery)
+    store.attempts.update_delivery(delivery)
     initial = enqueue_job(store, flow.id, JobKind.INITIAL)
     assert store.assignments.assign_job("worker-a", "initial-token", "epoch-a") is not None
     # The fixture supplies the delivery directly; no INITIAL process was dispatched.

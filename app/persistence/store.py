@@ -13,7 +13,6 @@ from app.domain.models import Flow, Job, utcnow
 from app.persistence.assignments import AssignmentStore
 from app.persistence.attempts import AttemptStore
 from app.persistence.database import Database
-from app.persistence.deliveries import DeliveryStore
 from app.persistence.flows import FlowStore
 from app.persistence.inference import InferenceStore
 from app.persistence.jobs import JobStore
@@ -50,7 +49,6 @@ class Store:
         self._db = db
         self.attempts = AttemptStore(db)
         self.flows = FlowStore(db)
-        self.deliveries = DeliveryStore(db)
         self.jobs = JobStore(db)
         self.workers = WorkerStore(db)
         self.assignments = AssignmentStore(db)
