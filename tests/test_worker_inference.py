@@ -49,6 +49,7 @@ from tests.test_remote_e2e import QueueConnection, QueueSocket
 from tests.test_remote_e2e import remote_flow as remote_flow  # noqa: PLC0414
 from tests.test_worker_client import assignment_message, registered_message
 from tests.test_worker_session import _assignment
+from tests.test_workspace_dispatch import wait_until
 from tests.worker_fixtures import NamingInference, inventory, run_worker
 
 pytestmark = pytest.mark.usefixtures("recording_resources")
@@ -86,7 +87,6 @@ async def test_inference_cleanup_keeps_its_slot_without_blocking_coding(store, r
     infer_cleaning, cleanup_release = asyncio.Event(), asyncio.Event()
 
     flow, server, _github, worker, agent = remote_flow
-    coding, = store.jobs.list_jobs(flow.id)
     start = agent.start
 
     async def delayed_coding(*args, **kwargs):
@@ -119,6 +119,7 @@ async def test_inference_cleanup_keeps_its_slot_without_blocking_coding(store, r
     async with connected(server, worker) as (working, serving):
         try:
             await asyncio.wait_for(coding_entered.wait(), 3)
+            coding, = [j for j in store.jobs.list_jobs(flow.id) if j.kind is JobKind.CODING]
             inference = store.inference.enqueue_inference(request())
             server.gateway.wake_all()
             await asyncio.wait_for(infer_entered.wait(), 3)
@@ -129,7 +130,7 @@ async def test_inference_cleanup_keeps_its_slot_without_blocking_coding(store, r
             await asyncio.wait_for(infer_cleaning.wait(), 3)
             # Slow provider cleanup must not block coding results on the same session.
             coding_release.set()
-            await settled(store, coding, JobState.DONE)
+            await wait_until(lambda: store.jobs.get_job(coding.id).state is JobState.DONE)
             assert store.jobs.get_job(inference.id).state is JobState.RUNNING
             assert store.workers.list_workers()[0].current_inference_job_id == inference.id
             assert not infer_closed.is_set()
@@ -416,17 +417,17 @@ async def test_slow_coding_preparation_keeps_inference_live(store, remote_flow, 
     preparing, prepare_release = asyncio.Event(), asyncio.Event()
     inferring, infer_release = asyncio.Event(), asyncio.Event()
     flow, server, _github, worker, _agent = remote_flow
-    coding, = store.jobs.list_jobs(flow.id)
     server.settings.worker_heartbeat_interval = .02
-    prepare = server.coordinator.prepare_for_assignment
+    attempts = server.coordinator.attempt_service
+    prepare = attempts.build_coding_task
 
-    async def delayed_prepare(*args):
+    async def delayed_prepare(*args, **kwargs):
         preparing.set()
         await prepare_release.wait()
-        return await prepare(*args)
+        return await prepare(*args, **kwargs)
 
     prepare_call = AsyncMock(side_effect=delayed_prepare)
-    monkeypatch.setattr(server.coordinator, "prepare_for_assignment", prepare_call)
+    monkeypatch.setattr(attempts, "build_coding_task", prepare_call)
 
     class Inference:
         def inference_capability(self):
@@ -445,6 +446,7 @@ async def test_slow_coding_preparation_keeps_inference_live(store, remote_flow, 
     monkeypatch.setattr(worker, "inference_capability", inference.inference_capability)
     async with connected(server, worker) as (working, serving):
         await asyncio.wait_for(preparing.wait(), 3)
+        coding, = [j for j in store.jobs.list_jobs(flow.id) if j.kind is JobKind.CODING]
         first_coding_heartbeat = store.jobs.get_job(coding.id).heartbeat_at
         inference = store.inference.enqueue_inference(request())
         server.gateway.wake_all()
@@ -463,7 +465,7 @@ async def test_slow_coding_preparation_keeps_inference_live(store, remote_flow, 
         assert not working.done() and not serving.done()
 
         prepare_release.set()
-        await settled(store, coding, JobState.DONE)
+        await wait_until(lambda: store.jobs.get_job(coding.id).state is JobState.DONE)
         prepare_call.assert_awaited_once()
 
 
