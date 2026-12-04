@@ -19,6 +19,10 @@ class ExecutionStateError(RuntimeError):
     """The persisted execution evidence cannot be interpreted safely."""
 
 
+class WorkerRootMismatch(ExecutionStateError):
+    """An execution record belongs to a different worker root."""
+
+
 # Compound protocol values retain their typed JSON representation. Scalar fields
 # are ordinary SQL values so recovery queries can filter without decoding a journal.
 _COMPOUND = {"terminal", "invocations", "archive_task", "root_identity", "workspace", "stopped"}
@@ -56,7 +60,7 @@ def read_execution(row: sqlite3.Row, root: Path) -> ExecutionRecord:
         raise ExecutionStateError("invalid worker journal in SQLite") from error
     stat = root.stat()
     if record.root_identity != (str(root.resolve()), stat.st_dev, stat.st_ino):
-        raise ExecutionStateError("worker journal belongs to another worker root")
+        raise WorkerRootMismatch("worker journal belongs to another worker root")
     return record
 
 
