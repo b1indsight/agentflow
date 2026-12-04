@@ -391,7 +391,7 @@ async def test_gateway_and_worker_cancel_over_duplex_protocol(
                 binding = session.load().workspace
                 path = pool.path(binding)
                 allocations.append((binding, path.stat().st_ino))
-                ControlService(jobs_available=handler.gateway.wake_all, database=store.database).cancel(
+                ControlService(database=store.database).cancel(
                     flow
                 )
                 while not session.load().acknowledged:
@@ -684,7 +684,7 @@ async def test_stop_without_ack_reuses_workspace_and_reconnect_ack_preserves_new
                 merged_business(store, flows[0].id)
                 handler.gateway.wake_all()
             else:
-                ControlService(database=store.database, jobs_available=handler.gateway.wake_all).cancel(
+                ControlService(database=store.database).cancel(
                     flows[0]
                 )
             while len(executed) < 2:
@@ -752,7 +752,7 @@ async def test_stop_wakes_assignment_waiting_for_missing_a(
                 )
                 return worker_message(result, epoch=epoch).model_dump_json()
             await waiting.wait()
-            ControlService(database=store.database, jobs_available=handler.gateway.wake_all).cancel(flow)
+            ControlService(database=store.database).cancel(flow)
             await asyncio.wait_for(command.wait(), 1)
             raise ConnectionError("stop delivered while A was absent")
 

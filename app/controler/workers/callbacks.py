@@ -286,7 +286,6 @@ class ServerCallbacks:
                 await asyncio.gather(task, return_exceptions=True)
                 self.preparing.pop(job_id)
                 self.assignments.requeue_assignment(job.id, self.worker_id, token, self.epoch)
-                self.notify_jobs()
         fence = intent.fence()
         stop = StopExecution(**call_header(stop_call_id(fence)), method="worker.stop", arguments=fence)
         self.routes.expect_reply(stop, StopResult, self.on_stopped)
@@ -1083,6 +1082,5 @@ class ServerCallbacks:
         if job.started_at is None and self.assignments.requeue_assignment(
             job.id, self.worker_id, job.assignment_token, self.epoch
         ):
-            self.notify_jobs()
             return
         logger.warning("retaining workspace for job {}: original journal is missing", job.id)

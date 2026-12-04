@@ -1,6 +1,5 @@
 """Create a Flow and start its first unit of work in one transaction."""
 
-from collections.abc import Callable
 
 from loguru import logger
 
@@ -13,9 +12,8 @@ from app.persistence.flows import FlowStore
 
 
 class FlowService:
-    def __init__(self, database: Database, *, jobs_available: Callable[[], None] | None = None) -> None:
+    def __init__(self, database: Database) -> None:
         self.database = database
-        self.jobs_available = jobs_available
 
     def create_flow(
         self, repo: str, issue_number: int | None, installation_id: int | None,
@@ -37,7 +35,5 @@ class FlowService:
             if images:
                 AgentInputStore(tx).save_images(flow.id, images)
             flow = AttemptService(tx).create_attempt(flow, coding_agent=coding_agent, issue_title=issue_title)
-        if self.jobs_available is not None:
-            self.jobs_available()
         logger.info("flow {} created (queued) for {}", flow.id, repo)
         return flow

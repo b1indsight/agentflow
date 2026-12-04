@@ -406,18 +406,40 @@ async def test_accepted_result_survives_expired_worker_recovery(
     assert execution is not None and execution.released_at is None
 
 
-def test_direct_and_delegated_creation_share_committed_job_notification(store):
-    # A console request and a webhook for the same Issue can arrive in either order.
-    notifications = []
+async def test_dispatch_notifications_follow_committed_queue_and_stop_transitions(store):
+    import asyncio
 
-    def notify():
-        flow = store.flows.get_active_flow("owner/repo", 17)
-        assert flow is not None
-        job, = store.jobs.list_jobs(flow.id)
-        assert job.kind is JobKind.INITIAL and job.attempt_id == flow.required_attempt_id
-        notifications.append(job.id)
+    from app.persistence.controller_listener import ControllerListener
 
-    flow = FlowService(store.database, jobs_available=notify).create_flow("owner/repo", 17, 42)
-    assert flow is not None
-    assert ControlService(database=store.database, jobs_available=notify).create_flow("owner/repo", 17, 42) is None
-    assert len(notifications) == 1
+    wakes: asyncio.Queue[None] = asyncio.Queue()
+    listener = ControllerListener(store.database.database_url)
+    task = asyncio.create_task(listener.run(lambda _: None, lambda: None, lambda: wakes.put_nowait(None)))
+    try:
+        async with asyncio.timeout(5):
+            await wakes.get()  # Listener is subscribed and schedules its initial sweep.
+            with pytest.raises(RuntimeError), store.database.transaction() as tx:
+                FlowService(tx).create_flow("owner/repo", 16, 42)
+                raise RuntimeError("rollback")
+            with store.database.transaction() as tx:
+                flow = FlowService(tx).create_flow("owner/repo", 17, 42)
+                assert flow is not None
+                FlowService(tx).create_flow("owner/repo", 18, 42)
+            await wakes.get()
+            assert ControlService(database=store.database).create_flow("owner/repo", 17, 42) is None
+            job, = store.jobs.list_jobs(flow.id)
+            with store.connection() as conn:
+                conn.execute("UPDATE jobs SET state='failed' WHERE id=%s", (job.id,))
+                conn.execute("UPDATE jobs SET state='queued' WHERE id=%s", (job.id,))
+            await wakes.get()
+            register_worker(store, "w", repo=flow.repo, epoch="epoch")
+            assigned = store.assignments.assign_job("w", "token", "epoch")
+            assert assigned.id == job.id
+            assert store.stops.authorize_dispatch(job.id, "w", "token", "epoch")
+            ControlService(database=store.database).cancel(flow)
+            await wakes.get()
+            assert store.stops.pending("w").job_id == job.id
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(wakes.get(), 0.1)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)

@@ -6,7 +6,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import aclosing
 from datetime import timedelta
-from threading import Barrier, get_ident
+from threading import Barrier
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
@@ -40,9 +40,9 @@ from app.github import repositories as repo_api
 from app.github.console import Observation
 from app.persistence.activity import ActivityStore
 from app.persistence.console import ConsoleStore
-from app.persistence.console_listener import ConsoleListener
 from app.persistence.console_schema import CONSOLE_NOTIFY
 from app.persistence.console_sync import ConsoleSyncStore
+from app.persistence.controller_listener import ControllerListener
 from app.telemetry.metrics import Metrics
 from tests.access import AccessIssuer
 from tests.flow_fixtures import PNG_IMAGE, apply_flow_event, enqueue_job
@@ -285,7 +285,6 @@ def test_manual_creation_without_issue_is_atomic_visible_and_owner_only(console_
     assert flow.base_branch == "main"
     assert flow.repo == payload["repo"] and flow.installation_id == 42
     assert [job.kind for job in store.jobs.list_jobs(flow.id)] == [JobKind.INITIAL]
-    assert console_runtime.gateway.wake_all.called
 
 
 def test_history_link_stays_readable_and_rejects_writes(console_runtime, store):
@@ -490,20 +489,20 @@ async def test_console_listener_shutdown_closes_idle_autocommit_session(monkeypa
     # Shutdown must interrupt a quiet LISTEN session without waiting for another database write.
     connection = AsyncMock()
     connection.__aenter__.return_value = connection
-    connection.execute.return_value.fetchone.return_value = ("console_flow_test",)
+    connection.execute.return_value.fetchone.return_value = ("test",)
 
     async def notices():
-        yield SimpleNamespace(payload="17")
+        yield SimpleNamespace(channel="console_flow_test", payload="17")
         await asyncio.Event().wait()
 
     connection.notifies = notices
     connect = AsyncMock(return_value=connection)
     monkeypatch.setattr(psycopg.AsyncConnection, "connect", connect)
-    listener = ConsoleListener("scoped database")
+    listener = ControllerListener("scoped database")
     received: asyncio.Queue[int] = asyncio.Queue()
     resync = Mock()
     async with asyncio.timeout(2), asyncio.TaskGroup() as tasks:
-        task = tasks.create_task(listener.run(received.put_nowait, resync))
+        task = tasks.create_task(listener.run(received.put_nowait, resync, Mock()))
         assert await received.get() == 17 and listener.first_listen.is_set()
         task.cancel()
     connect.assert_awaited_once_with("scoped database", autocommit=True)
@@ -517,15 +516,15 @@ async def test_console_listener_resyncs_and_delivers_after_reconnect(monkeypatch
     first, second = AsyncMock(), AsyncMock()
     for connection in (first, second):
         connection.__aenter__.return_value = connection
-        connection.execute.return_value.fetchone.return_value = ("console_flow_test",)
+        connection.execute.return_value.fetchone.return_value = ("test",)
 
     async def before_disconnect():
-        yield SimpleNamespace(payload="17")
+        yield SimpleNamespace(channel="console_flow_test", payload="17")
         if failure is not None:
             raise failure
 
     async def after_reconnect():
-        yield SimpleNamespace(payload="23")
+        yield SimpleNamespace(channel="console_flow_test", payload="23")
         await asyncio.Event().wait()
 
     first.notifies, second.notifies = before_disconnect, after_reconnect
@@ -534,10 +533,10 @@ async def test_console_listener_resyncs_and_delivers_after_reconnect(monkeypatch
     monkeypatch.setattr(asyncio, "sleep", backoff)
     received: asyncio.Queue[int | str] = asyncio.Queue()
     async with asyncio.timeout(2), asyncio.TaskGroup() as tasks:
-        task = tasks.create_task(ConsoleListener("scoped database").run(
-            received.put_nowait, lambda: received.put_nowait("ready"),
+        task = tasks.create_task(ControllerListener("scoped database").run(
+            received.put_nowait, lambda: received.put_nowait("ready"), lambda: received.put_nowait("wake"),
         ))
-        assert [await received.get() for _ in range(3)] == [17, "ready", 23]
+        assert [await received.get() for _ in range(5)] == ["wake", 17, "wake", "ready", 23]
         task.cancel()
     assert task.cancelled()
     backoff.assert_awaited_once_with(1)
@@ -725,13 +724,8 @@ async def test_append_agent_task_uses_revision_pipeline_and_records_input_once(
     body = {"instruction": "  添加键盘导航\n保留现有行为  ", "request_id": str(uuid4())}
     if request_key == "agent_task_request_id":
         body["images"] = [PNG_IMAGE]
-    notifications = []
-    console_runtime.gateway.wake_all = lambda: notifications.append(
-        (get_ident(), len(store.jobs.list_jobs(flow.id)))
-    )
     with TestClient(create_app(console_runtime)) as client:
         headers = console_runtime.issuer.headers()
-        loop_thread = client.portal.call(get_ident)
         response = client.post(path, json=body, headers=headers)
         assert response.status_code == 200
         assert response.json()["phase"] == "queued"
@@ -742,7 +736,6 @@ async def test_append_agent_task_uses_revision_pipeline_and_records_input_once(
         assert conflict.json()["detail"] == "agent_task_request_conflict"
         client.portal.call(lambda: None)
         page = client.get(f"/api/flows/{flow.id}/activity", headers=headers).json()
-    assert notifications == [(loop_thread, 2)]
     messages = [item for item in page["items"] if item["source"] == "agent_task"]
     assert len(messages) == 1
     assert messages[0]["body"].startswith("添加键盘导航\n保留现有行为")
@@ -842,7 +835,6 @@ def test_append_agent_task_accepts_without_starting_unsafe_work(console_runtime,
         messages = [item["body"] for item in page["items"] if item["source"] == "agent_task"]
         assert messages == ([] if scenario == "archived" else ["继续"])
     assert len(store.jobs.list_jobs(flow.id)) == 1
-    console_runtime.gateway.wake_all.assert_not_called()
 
 
 async def test_queued_messages_reach_first_session_in_order_after_restart(store, recording_resources):
@@ -988,7 +980,6 @@ def test_append_agent_task_rolls_back_when_input_cannot_be_recorded(console_runt
             with pytest.raises(RuntimeError, match="archive unavailable"):
                 client.post(path, json=body, headers=headers)
         assert len(store.jobs.list_jobs(flow_ready_for_agent_task.id)) == 1
-        console_runtime.gateway.wake_all.assert_not_called()
         assert client.post(path, json=body, headers=headers).status_code == 200
 
 
@@ -1063,7 +1054,6 @@ def test_console_commands_require_owner_json_and_same_origin(
         assert client.post(path, json=payload | {"force": True}, headers=headers).status_code == 422
         assert console.detail(flow.id) == before
         assert store.jobs.list_jobs(flow.id) == []
-        console_runtime.gateway.wake_all.assert_not_called()
         response = client.post(path, json=payload, headers=headers | origin_headers)
         assert response.status_code == 200
         assert response.headers["cache-control"] == "no-store"
@@ -1201,7 +1191,6 @@ def test_archive_refuses_empty_success_or_unmerged_pr_without_changes(console_ru
             )
             assert response.status_code == 409 and response.json() == {"detail": "archive_rejected"}
             assert console.detail(flow.id) == before
-    console_runtime.gateway.wake_all.assert_not_called()
 
 
 def test_archive_request_reports_server_outcome_while_stop_is_pending(console_runtime, store):
@@ -1220,27 +1209,16 @@ def test_archive_request_reports_server_outcome_while_stop_is_pending(console_ru
     assert body["archived_at"] is not None and body["current_attempt_id"] == flow.current_attempt_id
     assert store.stops.pending("w").job_id == job.id
     assert store.flows.get_flow_execution(flow.id).released_at is None
-    console_runtime.gateway.wake_all.assert_called_once_with()
 
 
-def test_retry_commits_before_waking_workers_on_the_event_loop(console_runtime, store):
+def test_retry_commits_one_replacement_job(console_runtime, store):
     # A blocked retry requeues work within this round and notifies only after commit.
     flow = store.flows.create_flow("owner/repo", 7, 42)
     original = enqueue_job(store, flow.id, JobKind.INITIAL, payload={"issue_number": 7})
     with store.connection() as connection:
         connection.execute("UPDATE jobs SET state='failed' WHERE id=%s", (original.id,))
     flow = apply_flow_event(store, flow, FlowEvent.RESULT_FAILED)
-    notifications = []
-
-    def notified():
-        # A separate pooled read sees the commit, and the callback runs on the ASGI loop.
-        notifications.append(
-            (get_ident(), store.flows.get_flow(flow.id).state, len(store.jobs.list_jobs(flow.id)))
-        )
-
-    console_runtime.gateway.wake_all = notified
     with TestClient(create_app(console_runtime)) as client:
-        loop_thread = client.portal.call(get_ident)
         response = client.post(
             f"/api/flows/{flow.id}/retry", json={}, headers=console_runtime.issuer.headers()
         )
@@ -1257,7 +1235,6 @@ def test_retry_commits_before_waking_workers_on_the_event_loop(console_runtime, 
     jobs = store.jobs.list_jobs(flow.id)
     assert len(jobs) == 2
     assert jobs[1].kind == original.kind and jobs[1].payload == original.payload
-    assert notifications == [(loop_thread, FlowState.QUEUED, 2)]
 
 
 @pytest.mark.parametrize("command", ["retry", "resume"])
@@ -1286,7 +1263,6 @@ def test_concurrent_browser_commands_enqueue_only_once(console_runtime, store, c
     }
     assert [j.kind for j in store.jobs.list_jobs(flow.id)] == [JobKind.INITIAL]
     assert (store.flows.get_flow(flow.id).current_attempt_id != flow.current_attempt_id) == (command == "resume")
-    console_runtime.gateway.wake_all.assert_called_once_with()
 
 
 def test_browser_retry_reports_business_refusal_without_changes(console_runtime, store):
@@ -1306,7 +1282,6 @@ def test_browser_retry_reports_business_refusal_without_changes(console_runtime,
     assert response.json() == {"detail": "retry_delivery_closed"}
     assert console.detail(flow.id) == before
     assert store.jobs.list_jobs(flow.id) == []
-    console_runtime.gateway.wake_all.assert_not_called()
 
 
 @pytest.mark.parametrize(

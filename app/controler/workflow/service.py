@@ -80,13 +80,12 @@ class ControlService:
     def __init__(
         self,
         plugins: PluginManager | None = None,
-        jobs_available: Callable[[], None] | None = None,
         *,
         after_commit: list[Callable[[], None]] | None = None,
         database: Database,
     ) -> None:
         self.database = database
-        self.flow_service = FlowService(database, jobs_available=jobs_available)
+        self.flow_service = FlowService(database)
         self.attempts = AttemptStore(database)
         self.flows = FlowStore(database)
         self.jobs = JobStore(database)
@@ -98,7 +97,6 @@ class ControlService:
         self.assignments = AssignmentStore(database)
         self._after_commit = after_commit
         self.plugins = plugins or get_plugin_manager()
-        self._jobs_available = jobs_available or (lambda: None)
 
     def _fire(self, hook: str, **kwargs: object) -> None:
         if self._after_commit is not None:
@@ -173,7 +171,6 @@ class ControlService:
             self.notify_merge(fresh)
         else:
             self.notify_flow_state(fresh)
-            self._jobs_available()
         logger.info("flow {} finalization requested", flow.id)
 
     def resume(self, flow: Flow, *, expected_attempt_id: int, coding_agent: CodingBackend | None = None) -> Flow:
@@ -207,7 +204,6 @@ class ControlService:
                 attempts.bind_delivery(
                     resumed.required_attempt_id, reopened_branch(stem, resumed.required_attempt_id),
                 )
-        self._jobs_available()
         return resumed
 
     def on_closed(self, flow: Flow, delivery_id: str, payload: dict) -> None:
@@ -243,7 +239,6 @@ class ControlService:
                 assignments=self.assignments.using(tx),
             )
         self.notify_flow_state(fresh)
-        self._jobs_available()
 
     def on_merged(self, flow: Flow, delivery_id: str, payload: dict) -> None:
         """Commit the webhook reservation, merge fact and retirement of old work together."""
@@ -285,12 +280,11 @@ class ControlService:
             self.notify_merge(fresh)
 
     def notify_merge(self, flow: Flow) -> None:
-        """Notify plugins and workers only after merge facts and archive work have committed."""
+        """Notify plugins only after merge facts and archive work have committed."""
         self.notify_flow_state(flow)
         self._fire("on_merged", flow=flow)
         if flow.state is FlowState.ARCHIVED:
             self._fire("on_archived", flow=flow)
-        self._jobs_available()
 
     def append_agent_task(self, flow_id: int, instruction: str, request_id: str, images: list[str] | None = None) -> None:
         """Accept messages independently of whether this Attempt can dispatch work now."""
@@ -315,21 +309,18 @@ class ControlService:
                 if inputs.image_budget_exceeded(flow_id):
                     raise AgentTaskRejected("image_budget_exceeded")
             inputs.record(fresh, request_id, instruction)
-            queued = self._queue_agent_inputs(tx, fresh, request_id)
-        if queued:
-            self._jobs_available()
+            self._queue_agent_inputs(tx, fresh, request_id)
 
     def dispatch_pending_inputs(self) -> None:
         """Recover queued messages after a busy execution settles or the controller restarts."""
         for flow_id in AgentInputStore(self.database).ready_flows():
             with self.flows.locked(flow_id) as context:
-                queued = context.flow and self._queue_agent_inputs(context.database, context.flow)
-            if queued:
-                self._jobs_available()
+                if context.flow is not None:
+                    self._queue_agent_inputs(context.database, context.flow)
 
-    def _queue_agent_inputs(self, tx: Database, flow: Flow, request_id: str | None = None) -> bool:
+    def _queue_agent_inputs(self, tx: Database, flow: Flow, request_id: str | None = None) -> None:
         if flow.archive_reason or flow.state not in {FlowState.REVIEW, FlowState.BLOCKED}:
-            return False
+            return
         jobs, reviews = self.jobs.using(tx), self.reviews.using(tx)
         delivery = self.attempts.using(tx).get_delivery(flow.id)
         execution = self.flows.using(tx).get_flow_execution(flow.id)
@@ -338,16 +329,16 @@ class ControlService:
                 or self.stops.using(tx).has_pending(flow.id) or jobs.reopen_blocked(flow.id)
                 or any(job.attempt_id == flow.current_attempt_id and job.state in {JobState.QUEUED, JobState.RUNNING}
                        for job in jobs.list_jobs(flow.id))):
-            return False
+            return
         failed = jobs.latest_failed_job(flow.id) if flow.state is FlowState.BLOCKED else None
         if flow.state is FlowState.BLOCKED and (not failed or failed.kind is not JobKind.REVISION
                                                  or (failed.payload or {}).get("purpose") == "answer"):
-            return False
+            return
         if not failed and reviews.has_active_batch(flow.id):
-            return False
+            return
         notes = AgentInputStore(tx).take(flow)
         if not notes:
-            return False
+            return
         if failed:
             self.flows.using(tx).transition(flow, FlowEvent.RETRY_REQUESTED)
             self._retry_revision(tx, flow, failed, notes)
@@ -362,7 +353,6 @@ class ControlService:
                 "purpose": "revise", "agent_task_request_id": request_id, "owner_messages": notes,
             })
             reviews.advance(batch.id, job)
-        return True
 
     def _retry_revision(self, tx: Database, flow: Flow, failed: Job, notes: list[str]) -> None:
         payload = dict(failed.payload or {})
@@ -504,7 +494,6 @@ class ControlService:
             self.notify_merge(fresh)
         else:
             self.notify_flow_state(fresh)
-            self._jobs_available()
         return True
 
     @staticmethod
@@ -537,9 +526,6 @@ class ControlService:
             except ValueError:
                 return False
         return result_store.retry_failed_effects(plan.job_id)
-
-    def notify_jobs(self) -> None:
-        self._jobs_available()
 
     def notify_flow_state(self, flow: Flow) -> None:
         self._fire("on_flow_state", flow=flow)

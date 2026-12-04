@@ -176,7 +176,7 @@ async def test_local_mini_and_repo_free_worker_share_dispatch_and_results(
     server.startup()
     flow = store.flows.create_flow("owner/repo", 7, 42) if flow_bound else None
     flow_id = flow.id if flow is not None else None
-    caller = JobInference(store.database, server.gateway.wake_all, flow_id=flow_id)
+    caller = JobInference(store.database, flow_id=flow_id)
     local_task, remote_task = request(), request()
     try:
         async with connected(server, worker):
@@ -209,7 +209,7 @@ async def test_local_mini_and_repo_free_worker_share_dispatch_and_results(
     finally:
         await server.shutdown()
     # A recreated caller reads saved answers with both workers gone, without a new attempt.
-    recovered = JobInference(store.database, server.gateway.wake_all, flow_id=flow_id)
+    recovered = JobInference(store.database, flow_id=flow_id)
     answer = await recovered.infer(local_task)
     assert (answer.text, answer.model, answer.adapter_version) == ("Local answer", "openai:test", "bub-0.4.1/v1")
     assert (await recovered.infer(remote_task)).text == "Remote answer"

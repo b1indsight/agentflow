@@ -162,7 +162,7 @@ class EventRouter:
             original_commit_id=item.get("original_commit_id"),
             diff_hunk=item.get("diff_hunk"),
         )
-        if self.reviews.ingest(
+        self.reviews.ingest(
             flow.id,
             delivery_id,
             event_type,
@@ -170,8 +170,7 @@ class EventRouter:
             update,
             settle_seconds=self.settings.settle_seconds,
             submit_grace_seconds=self.settings.submit_grace_seconds,
-        ):
-            self.service.notify_jobs()
+        )
 
     def _on_pull_request(self, delivery_id: str, payload: dict) -> None:
         pull_request = payload.get("pull_request") or {}

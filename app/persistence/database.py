@@ -20,7 +20,7 @@ from app.persistence.console_schema import (
     CONSOLE_WORKER_CHANGED,
 )
 from app.persistence.records import Row
-from app.persistence.schema import BASE_BRANCH_UPGRADE, COLUMN_ADDITIONS, SCHEMAS
+from app.persistence.schema import BASE_BRANCH_UPGRADE, COLUMN_ADDITIONS, DISPATCH_NOTIFY, SCHEMAS
 
 FLOW_TABLES = frozenset(
     [
@@ -139,6 +139,12 @@ def _pending_schema_updates(connection: Connection[Row], relations: dict[str, st
                 " quote_literal('coding')) = 0"
             ).fetchone():
                 updates.append(CONSOLE_WORKER_CHANGED)
+            if connection.execute(
+                "SELECT 1 FROM pg_trigger WHERE tgenabled IN ('O','A') AND"
+                " ((tgrelid='jobs'::regclass AND tgname IN ('dispatch_enqueue','dispatch_requeue'))"
+                " OR (tgrelid='execution_stops'::regclass AND tgname='dispatch_stop')) HAVING count(*) <> 3"
+            ).fetchone():
+                updates.append(DISPATCH_NOTIFY)
             return updates
     raise ValueError(
         "expected Flow schema v3; inspect the database offline with scripts.migrate_flow_attempts"

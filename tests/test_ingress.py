@@ -50,7 +50,6 @@ class WebhookRuntime(ServerRuntime):
                 RecordingGitHub(),
                 database=store.database,
                 plugins=get_plugin_manager(),
-                jobs_available=lambda: None,
                 request_skill_sync=lambda: None,
             )
 

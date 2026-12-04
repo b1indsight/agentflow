@@ -1,6 +1,5 @@
 """Owner-only console HTTP; all blocking database units run outside the event loop."""
 
-import asyncio
 import base64
 from functools import partial
 from typing import Annotated
@@ -36,7 +35,7 @@ from app.contracts.console import (
 from app.controler.runtime import ServerRuntime
 from app.controler.workers.catalog import read_catalog
 from app.controler.workflow.creation import FlowService
-from app.controler.workflow.service import AgentTaskRejected, ControlService, RetryRejected
+from app.controler.workflow.service import AgentTaskRejected, RetryRejected
 from app.domain.models import CodingModelSettings
 from app.github import GitHubError, GitHubErrorKind, Issue, Repository
 from app.github import repositories as repo_api
@@ -298,18 +297,13 @@ async def create_flow(request: Request, body: CreateFlowRequest) -> FlowDetail:
         issue = await Issue(repository, body.issue_number).refetch() if body.issue_number is not None else None
     except GitHubError as error:
         raise _github_failure(error) from error
-    loop = asyncio.get_running_loop()
-
-    def notify_jobs() -> None:
-        loop.call_soon_threadsafe(runtime.gateway.wake_all)
 
     def command() -> FlowDetail:
-        flow = FlowService(
-            database=runtime.database,
-            jobs_available=notify_jobs,
-        ).create_flow(repository.full_name, body.issue_number, body.installation_id,
-                      base_branch=body.base_branch, issue_title=issue.title if issue else None,
-                      task_content=body.task_content, images=body.images, coding_agent=body.coding_agent)
+        flow = FlowService(runtime.database).create_flow(
+            repository.full_name, body.issue_number, body.installation_id,
+            base_branch=body.base_branch, issue_title=issue.title if issue else None,
+            task_content=body.task_content, images=body.images, coding_agent=body.coding_agent,
+        )
         if flow is None:
             raise ConsoleFailure("flow_conflict")
         return ConsoleStore(runtime.database).detail(flow.id)
@@ -322,17 +316,13 @@ async def archive(request: Request, flow_id: FlowId, body: ArchiveRequest) -> Fl
     """Request business finalization; a card cannot bypass stop or cleanup guards."""
     _require_same_origin_json(request)
     runtime: ServerRuntime = request.app.state.runtime
-    loop = asyncio.get_running_loop()
-
-    def notify_jobs() -> None:
-        loop.call_soon_threadsafe(runtime.gateway.wake_all)
 
     def command() -> FlowDetail:
         flow = FlowStore(runtime.database).get_flow(flow_id)
         if flow is None:
             raise ConsoleFailure("flow_not_found", 404)
         try:
-            ControlService(runtime.service.plugins, notify_jobs, database=runtime.database).finish(
+            runtime.service.finish(
                 flow,
                 reason=body.reason,
                 summary=body.summary,
@@ -350,17 +340,13 @@ async def resume(request: Request, flow_id: FlowId, body: ResumeRequest) -> Flow
     """Explicit restoration is separate from retry and historical correction."""
     _require_same_origin_json(request)
     runtime: ServerRuntime = request.app.state.runtime
-    loop = asyncio.get_running_loop()
-
-    def notify_jobs() -> None:
-        loop.call_soon_threadsafe(runtime.gateway.wake_all)
 
     def command() -> FlowDetail:
         flow = FlowStore(runtime.database).get_flow(flow_id)
         if flow is None:
             raise ConsoleFailure("flow_not_found", 404)
         try:
-            ControlService(database=runtime.database, jobs_available=notify_jobs).resume(
+            runtime.service.resume(
                 flow, expected_attempt_id=body.expected_attempt_id, coding_agent=body.coding_agent
             )
         except ValueError as error:
@@ -375,23 +361,13 @@ async def retry(request: Request, flow_id: FlowId, body: RetryRequest) -> FlowDe
     """Request canonical retry, reporting refusal or no change without claiming execution."""
     _require_same_origin_json(request)
     runtime: ServerRuntime = request.app.state.runtime
-    loop = asyncio.get_running_loop()
-
-    def notify_jobs() -> None:
-        # Schedule on the ASGI loop after commit, including after client disconnect.
-        loop.call_soon_threadsafe(runtime.gateway.wake_all)
 
     def command() -> FlowDetail:
         flow = FlowStore(runtime.database).get_flow(flow_id)
         if flow is None:
             raise ConsoleFailure("flow_not_found", 404)
-        service = ControlService(
-            plugins=runtime.service.plugins,
-            database=runtime.database,
-            jobs_available=notify_jobs,
-        )
         try:
-            accepted = service.retry(flow)
+            accepted = runtime.service.retry(flow)
         except RetryRejected as error:
             raise ConsoleFailure(
                 error.code, 404 if error.code == "flow_not_found" else 409
@@ -408,18 +384,10 @@ async def append_agent_task(request: Request, flow_id: FlowId, body: AppendAgent
     """Append one Agent task without creating a new Flow, branch, or PR."""
     _require_same_origin_json(request)
     runtime: ServerRuntime = request.app.state.runtime
-    loop = asyncio.get_running_loop()
-
-    def notify_jobs() -> None:
-        loop.call_soon_threadsafe(runtime.gateway.wake_all)
 
     def command() -> FlowDetail:
-        service = ControlService(
-            database=runtime.database,
-            jobs_available=notify_jobs,
-        )
         try:
-            service.append_agent_task(flow_id, body.instruction, str(body.request_id), body.images)
+            runtime.service.append_agent_task(flow_id, body.instruction, str(body.request_id), body.images)
         except AgentTaskRejected as error:
             code = str(error)
             raise ConsoleFailure(code, 404 if code == "flow_not_found" else 409) from error
