@@ -29,6 +29,7 @@ from tests.test_vcs import _git_fixture
 from tests.test_worker_executor import RecordingAgent
 from tests.test_workflow_transactions import accepted_coding
 from tests.worker_fixtures import run_worker, worker_runtime
+from tests.worker_storage import journal_json
 
 
 async def matching_pool(store, root, flow, monkeypatch):
@@ -108,7 +109,7 @@ async def test_modern_merge_stops_original_worker_before_reusing_only_its_genera
         sibling.reconcile_acknowledgement()
         for item in pool.inventory():
             assert store.workers.report_workspace("worker-a", "epoch-a", item)
-        sibling_bytes = sibling.path.read_bytes()
+        sibling_bytes = journal_json(sibling)
         sibling_inventory = next(item for item in pool.inventory() if item.workspace == other.slot_id)
         sibling_binding = store.flows.get_flow_execution(other.flow_id)
         journal = ExecutionState(root, flow.id)
@@ -211,7 +212,7 @@ async def test_modern_merge_stops_original_worker_before_reusing_only_its_genera
         assert pool.path(reused) == repo and reused.generation == binding.generation + 1
         assert repo.exists() and not dirty.exists()
         assert (repo / "README.md").read_bytes() == baseline
-        assert sibling_file.read_text() == "keep this work" and sibling.path.read_bytes() == sibling_bytes
+        assert sibling_file.read_text() == "keep this work" and journal_json(sibling) == sibling_bytes
         assert next(item for item in pool.inventory() if item.workspace == other.slot_id) == sibling_inventory
         assert pool.lookup(flow.repo, other.flow_id) == other
         assert store.flows.get_flow_execution(other.flow_id) == sibling_binding

@@ -36,6 +36,7 @@ from app.worker.execution.lifecycle import WorkerProtocolError
 from app.worker.execution.permissions import FULL_ACCESS
 from app.worker.execution.vcs import _run
 from app.worker.runtime import _CONTROL_ENVIRONMENT_KEYS, WorkerRootLock, WorkerRuntime
+from app.worker.state.database import KeyValue
 from tests.test_remote_e2e import QueueConnection
 from tests.test_worker_client import (
     CancellableExecutor,
@@ -45,6 +46,7 @@ from tests.test_worker_client import (
 )
 from tests.test_worker_session import _assignment
 from tests.worker_fixtures import run_worker
+from tests.worker_storage import kv_text
 
 
 async def test_embedded_worker_leaves_process_setup_to_the_host(tmp_path, caplog):
@@ -58,7 +60,7 @@ async def test_embedded_worker_leaves_process_setup_to_the_host(tmp_path, caplog
         await runtime.run()
 
     await asyncio.to_thread(lambda: asyncio.run(serve()))
-    assert (tmp_path / ".worker-id").read_text().strip() == "embedded"
+    assert kv_text(KeyValue(tmp_path, ".worker-id")).strip() == "embedded"
     logging.getLogger("host").warning("worker stopped")
     assert "worker stopped" in caplog.messages
 
@@ -87,8 +89,8 @@ def test_distinct_worker_roots_record_identity_and_lock_independently(tmp_path: 
     first.acquire()
     second.acquire()
     try:
-        assert (first_root / ".worker-id").read_text() == "worker-a\n"
-        assert (second_root / ".worker-id").read_text() == "worker-b\n"
+        assert kv_text(KeyValue(first_root, ".worker-id")) == "worker-a"
+        assert kv_text(KeyValue(second_root, ".worker-id")) == "worker-b"
     finally:
         first.release()
         second.release()

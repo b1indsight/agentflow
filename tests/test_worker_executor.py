@@ -31,6 +31,7 @@ from app.worker.execution.workspaces import RepositoryWorkspaces
 from app.worker.state.execution import ExecutionState
 from tests.test_vcs import _git, _git_fixture
 from tests.test_worker_session import _assignment
+from tests.worker_storage import journal_json, kv_text
 
 
 class RecordingAgent(CodingAgent):
@@ -495,7 +496,7 @@ async def test_initial_resumes_unfinished_work_with_new_credentials_after_25_hou
     # A late tool message can echo either turn's credential.
     terminal = journal.complete(result.model_copy(update={"last_message": "push-token then renewed-token"}))
     assert "[REDACTED] then [REDACTED]" in terminal.model_dump_json()
-    assert "renewed-token" not in journal.path.read_text()
+    assert "renewed-token" not in journal_json(journal)
     repo = agent.started[0][1]
     identities = await asyncio.to_thread(subprocess.check_output,
         ["git", "log", "-1", "--format=%an <%ae>%n%cn <%ce>"], cwd=repo, text=True,
@@ -524,7 +525,7 @@ async def test_stop_preserves_edits_until_next_initial_prepares_new_generation(
     journal.complete(result)
     binding = journal.load().workspace
     repo = pool.path(binding)
-    before = pool.manifest_path.read_bytes()
+    before = kv_text(pool.manifest)
     owner = WorkerExecution(worker_id="worker-1", executor=executor, state=journal)
     fence = StopFence(request_id="stop", flow_id=received.flow_id, job_id=received.job_id,
                      assignment_token=received.assignment_token)
@@ -532,7 +533,7 @@ async def test_stop_preserves_edits_until_next_initial_prepares_new_generation(
     assert journal.load().stopped == receipt
     owner.on_stop_accepted(fence)
     journal.reconcile_acknowledgement()
-    assert pool.manifest_path.read_bytes() == before
+    assert kv_text(pool.manifest) == before
     assert pool.lookup("owner/repo", received.flow_id) == binding
     assert (repo / "README.md").read_text() == "stopped tracked edit"
     assert (repo / "untracked").read_text() == "stopped untracked edit"

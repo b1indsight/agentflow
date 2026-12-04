@@ -1,8 +1,10 @@
 # 当前版本部署与重启
 
-当前格式为 [wire protocol v35](../../app/contracts/protocol.py)、worker journal v5、执行 ResultInbox v1、Control 合并通知 inbox v3、workspace manifest v3。v35 的修订任务不再携带批次遗留问句，不能与 v34 混用。升级前停止新分配，在旧版本上结清需要重放的冻结评审判定、修订任务及未应用的结果计划，再协调更新 serve 和 worker。无需数据库迁移，不清理历史列值。工作区差异统计从新分配的工作区开始；没有记录起点的旧分配不显示计数。
+当前格式为 [wire protocol v35](../../app/contracts/protocol.py)、worker journal v5、执行 ResultInbox v1、Control 合并通知 inbox v3、workspace manifest v3。v35 的修订任务不再携带批次遗留问句，不能与 v34 混用。升级前停止新分配，在旧版本上结清需要重放的冻结评审判定、修订任务及未应用的结果计划，再协调更新 serve 和 worker。此协议变更无需迁移控制端数据库。工作区差异统计从新分配的工作区开始；没有记录起点的旧分配不显示计数。
 首次部署选择新数据库/schema 与新 worker root，serve/worker 固定到同一 commit/镜像 digest；
 空 schema 初始化为 v3；已有 v3 库启动时校验结构、应用[声明的增量](../../app/persistence/schema.py)，并在更新控制台视图时刷新旧的 `unknown` 操作投影，不补写历史账本。应用账号需具备相应 DDL 权限。未标记旧库须离线迁移；不要手工补版本标记。前置的[多工作区并发版本](../plan/worker-workspace-concurrency.md)仍须独立核验 workers 结构及物理位置迁移。
+
+worker 启动时将原 root 中的 JSON 状态导入 `worker.sqlite3`。升级前应停 worker 并备份根目录。后续 ACK、执行证据、库存和文件映射只写入新库，回退前须核对升级后的外部操作。[本地存储迁移](../architecture/worker-storage.md)
 
 ## 将旧 Flow 保留为只读历史（数据库 schema v3）
 
@@ -71,7 +73,7 @@ serve 与 worker 协调升级并考虑现有 recovery grace。回退 v16 也须�
 
 新版本严格读取 v4 journal 中已知
 v14/v15 回执及已知历史 worker/control inbox，保留原摘要、停止证据和 tool ledger。
-读取只在内存转换；下一次正常状态/确认写入才写 journal v5，新结果写 inbox v1。
+worker 在首次导入 SQLite 时保存转换后的 journal v5，新结果写 inbox v1。
 终态和停止凭据可重放；未知、混合或损坏记录拒绝并保留，不据此假定真实部署已有哪些格式。
 
 **不能直接降级到旧持久格式：** 写入 v5/v1 后，早于 v16 的二进制与旧来源 SQL 不理解新格式。默认向前修复；

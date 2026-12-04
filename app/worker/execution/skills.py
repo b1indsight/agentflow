@@ -9,12 +9,11 @@ from collections import Counter
 from collections.abc import AsyncIterator, Callable, Iterable
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Annotated
 from xml.sax.saxutils import escape
 
 import yaml
 from loguru import logger
-from pydantic import AliasChoices, AliasPath, BaseModel, ConfigDict, Field, TypeAdapter
+from pydantic import AliasChoices, AliasPath, BaseModel, ConfigDict, Field
 
 from app.contracts.protocol import SkillRepositorySource
 from app.worker.coding_agent import CodingAgent
@@ -26,12 +25,9 @@ from app.worker.execution.vcs import (
     _vcs_environment,
     filesystem_operation,
 )
+from app.worker.state.database import KeyValue
 from app.worker.state.files import write_private_record
-
-SkillName = Annotated[str, Field(pattern=r"^[a-z0-9]+(-[a-z0-9]+)*$")]
-_LINKS = TypeAdapter(dict[SkillName, str])
-_COMMIT = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
-_VERSIONS = TypeAdapter(dict[str, Annotated[str, Field(pattern=rf"^{_COMMIT.pattern}$")]])
+from app.worker.state.inventory import SKILL_COMMIT, SKILL_LINKS, SKILL_VERSIONS, SkillName
 
 
 class _Skill(BaseModel):
@@ -96,7 +92,7 @@ async def clone_skills(inference: Path, source: SkillRepositorySource) -> Path:
 
 def _published_snapshot(path: Path) -> bool:
     """Recognize our depth-one clones, including those created before the latest record existed."""
-    if not _COMMIT.fullmatch(path.name):
+    if not SKILL_COMMIT.fullmatch(path.name):
         return False
     shallow = path / ".git/shallow"
     if any(p.is_symlink() for p in (path.parent, path, shallow.parent, shallow)) or not shallow.is_file():
@@ -108,7 +104,8 @@ def _published_snapshot(path: Path) -> bool:
 class SkillSnapshots:
     """Publish local versions and pin one for each installation on the worker's event loop."""
 
-    def __init__(self, inference: Callable[[], Path], workspaces: Callable[[], Iterable[Path]]):
+    def __init__(self, root: Path, inference: Callable[[], Path], workspaces: Callable[[], Iterable[Path]]):
+        self.root = root
         self._inference = inference
         self._workspaces = workspaces
         self._pins: Counter[Path] = Counter()
@@ -126,15 +123,15 @@ class SkillSnapshots:
         return self.pending
 
     def _versions(self, inference: Path) -> dict[str, str]:
-        record = inference / "skill-versions.json"
-        if record.is_symlink() or (record.exists() and not record.is_file()):
-            raise VcsVerificationError("bootstrap", "invalid skill snapshot record")
+        raw = self._version_record(inference).get()
         try:
-            return _VERSIONS.validate_json(record.read_bytes())
-        except FileNotFoundError:
-            return {}
+            return SKILL_VERSIONS.validate_json(raw) if raw is not None else {}
         except ValueError as error:
             raise VcsVerificationError("bootstrap", "invalid skill snapshot record") from error
+
+    def _version_record(self, inference: Path) -> KeyValue:
+        key = (inference.resolve() / "skill-versions.json").relative_to(self.root.resolve())
+        return KeyValue(self.root, str(key))
 
     async def _refresh(self, source: SkillRepositorySource | None) -> None:
         inference = self._inference()
@@ -145,7 +142,7 @@ class SkillSnapshots:
                 repository = source.repository.casefold()
                 versions.pop(repository, None)
                 versions[repository] = path.name  # Last entry is the floor even after clearing the source.
-                write_private_record(inference / "skill-versions.json", json.dumps(versions))
+                self._version_record(inference).set(json.dumps(versions))
         try:
             await self._prune(inference)
         except (OSError, RuntimeError) as error:
@@ -246,12 +243,13 @@ def _ignore_text(names: list[str]) -> str:
     return "# FlowTool workspace links\n/.gitignore\n" + "".join(f"/{name}\n" for name in names)
 
 
-def clear_skill_links(workspace: Path, receipt: Path) -> None:
+def clear_skill_links(workspace: Path, receipt: KeyValue) -> None:
     """Before slot reuse, remove only entries still matching the worker's installation."""
-    if not receipt.exists():
+    raw = receipt.get()
+    if raw is None:
         return
     links = workspace / ".agents/skills"
-    entries = _LINKS.validate_json(receipt.read_bytes())
+    entries = SKILL_LINKS.validate_json(raw)
     if not (workspace / ".agents").is_symlink() and not links.is_symlink():
         for name, target in entries.items():
             path = links / name
@@ -264,17 +262,16 @@ def clear_skill_links(workspace: Path, receipt: Path) -> None:
             names = [line.removeprefix("/") for line in text.splitlines()[2:]]
             if set(names) <= entries.keys() and text == _ignore_text(names):
                 ignore.unlink()
-    receipt.unlink()
+    receipt.delete()
 
 
-def skill_link_dirs(workspace: Path, receipt: Path) -> tuple[Path, ...]:
+def skill_link_dirs(workspace: Path, receipt: KeyValue) -> tuple[Path, ...]:
     """Return verified real target directories for worker-installed skill links."""
-    if receipt.is_symlink() or (receipt.exists() and not receipt.is_file()):
-        raise VcsVerificationError("bootstrap", "invalid skill link receipt")
-    try:
-        entries = _LINKS.validate_json(receipt.read_bytes())
-    except FileNotFoundError:
+    raw = receipt.get()
+    if raw is None:
         return ()
+    try:
+        entries = SKILL_LINKS.validate_json(raw)
     except ValueError as error:
         raise VcsVerificationError("bootstrap", "invalid skill link receipt") from error
     links = workspace / ".agents/skills"
@@ -297,7 +294,7 @@ async def link_skills(
     agent: CodingAgent,
     model: str | None,
     effort: str | None,
-    receipt: Path,
+    receipt: KeyValue,
 ) -> None:
     """Link always-on skills before selection, and expose only candidate metadata to the selector."""
     catalog = _catalog(checkout)
@@ -322,7 +319,7 @@ async def link_skills(
         ):
             raise VcsVerificationError("bootstrap", "project owns the skill ignore file")
         installed.update((name, str(catalog[name][0])) for name in names)
-        write_private_record(receipt, json.dumps(installed))
+        receipt.set(json.dumps(installed))
         write_private_record(ignore, _ignore_text(list(installed)))
         for name in names:
             (links / name).symlink_to(installed[name], target_is_directory=True)

@@ -325,7 +325,7 @@ async def test_control_gateway_and_worker_client_complete_one_remote_job(store, 
         # reach the worker and retire its durable journal, independently of inventory.
         await wait_until(lambda: worker.executions[flow.id].state.load().acknowledged)
         state = worker.executions[flow.id].state
-        assert state.assignment is None and state.path.is_file()
+        assert state.assignment is None and state.load() is not None
         journal = state.load()
         assert journal.terminal.result.delivery_receipt.status == "prepared"
 
@@ -502,7 +502,7 @@ async def test_install_uses_local_skills_and_sync_retains_the_last_snapshot(tmp_
     workspace = tmp_path / "project"
     links = workspace / ".agents/skills"
     links.mkdir(parents=True)
-    cache = skills.SkillSnapshots(lambda: tmp_path, lambda: [workspace])
+    cache = skills.SkillSnapshots(tmp_path, lambda: tmp_path, lambda: [workspace])
     source = SkillRepositorySource(repository="owner/skills", token=SecretStr("read"))
     await cache.sync(source)
     unrelated = tmp_path / "skill-repositories" / ("0" * 40)
@@ -512,7 +512,7 @@ async def test_install_uses_local_skills_and_sync_retains_the_last_snapshot(tmp_
     _git("commit", "-am", "B", cwd=skill_repository)
 
     # A cold worker with a warm disk can start selection while the publisher is unreachable.
-    cache = skills.SkillSnapshots(lambda: tmp_path, lambda: [workspace])
+    cache = skills.SkillSnapshots(tmp_path, lambda: tmp_path, lambda: [workspace])
     resume = asyncio.Event()
     clone = skills.clone_skills
 
@@ -532,7 +532,7 @@ async def test_install_uses_local_skills_and_sync_retains_the_last_snapshot(tmp_
     # Restart through an alias of the parent (e.g. /var vs /private/var on macOS).
     alias = tmp_path / "worker-path-alias"
     alias.symlink_to(tmp_path, target_is_directory=True)
-    cache = skills.SkillSnapshots(lambda: alias, lambda: [alias / workspace.name])
+    cache = skills.SkillSnapshots(tmp_path, lambda: alias, lambda: [alias / workspace.name])
     await cache.sync(source)
     with pytest.raises(VcsVerificationError, match="read credential unavailable"):
         await cache.sync(source.model_copy(update={"token": None}))

@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-import re
 from pathlib import Path
 from typing import Literal
 from uuid import uuid4
 
-from pydantic import SecretStr, TypeAdapter, ValidationError
+from pydantic import SecretStr, TypeAdapter
 
 from app.contracts.protocol import (
     ArchiveTask,
@@ -25,22 +24,21 @@ from app.contracts.protocol import (
 )
 from app.domain.models import JobState
 from app.worker.execution.workspaces import WorkspaceBinding
-from app.worker.state.files import sync_directory, write_private_record
-from app.worker.state.record import ExecutionRecord, JournalSelection, decode_journal
+from app.worker.state.database import (
+    ExecutionStateError,
+    read_execution,
+    save_execution,
+    transaction,
+)
+from app.worker.state.record import ExecutionRecord
 
 _TERMINAL: TypeAdapter[TerminalPayload] = TypeAdapter(TerminalPayload)
-
-
-class ExecutionStateError(RuntimeError):
-    """The persisted assignment journal cannot be safely interpreted."""
 
 
 class ExecutionState:
     """Own exactly one Flow's durable evidence, independent of other concurrent executions.
 
-    Construction and reads never migrate. Call scan under the process-lifetime worker-root
-    lock before accepting work; it validates every record and migrates the legacy layout.
-    All mutations likewise require that caller-held lock.
+    The runtime holds the worker-root lock across recovery and execution.
     """
 
     def __init__(self, worker_root: Path, flow_id: int) -> None:
@@ -48,85 +46,16 @@ class ExecutionState:
             raise ValueError("journal Flow must be a positive integer")
         self.worker_root = worker_root
         self.flow_id = flow_id
-        self.directory = worker_root / "journals"
-        self._legacy = worker_root / "assignment-journal.json"
-        self._selection_path = self.directory / "current.json"
         self.assignment: AssignmentArguments | None = None
         # Any issued token may be echoed much later in the agent's terminal output.
         self.push_tokens: set[SecretStr] = set()
 
-    @property
-    def path(self) -> Path:
-        """The explicit Flow path; current.json is never an execution router."""
-        return self._flow_path(self.flow_id)
-
     @classmethod
     def scan(cls, root: Path) -> list[int]:
-        """Validate all journal evidence and migrate old selection under the caller's root lock.
-
-        A failed rename or pointer removal is retryable. No journal is overwritten, dropped,
-        or treated as acknowledged merely because it was not selected by the old runtime.
-        """
-        directory = root / "journals"
-        if root.is_symlink() or directory.is_symlink() or (
-            directory.exists() and not directory.is_dir()
-        ):
-            raise ExecutionStateError("worker journal root/directory is not a real directory")
-        legacy = root / "assignment-journal.json"
-        selection_path = directory / "current.json"
-        records: dict[int, ExecutionRecord] = {}
-        paths = sorted(directory.iterdir()) if directory.exists() else []
-        selection: JournalSelection | None = None
-        for path in paths:
-            if path.is_symlink() or not path.is_file():
-                raise ExecutionStateError(f"invalid worker journal at {path}")
-            if re.fullmatch(r"\.(?:flow-[1-9][0-9]*|current)\.json\.[a-z0-9_]{8}", path.name):
-                continue  # Only known unpublished private-record temporary names are ignored.
-            if path == selection_path:
-                try:
-                    selection = JournalSelection.model_validate_json(path.read_text())
-                except (OSError, ValueError) as exc:
-                    raise ExecutionStateError(f"invalid journal selection at {path}") from exc
-                continue
-            match = re.fullmatch(r"flow-([1-9][0-9]*)\.json", path.name)
-            if match is None:
-                raise ExecutionStateError(f"invalid worker journal filename at {path}")
-            state = cls(root, int(match[1]))
-            record = state._read_path(path)
-            assert record is not None
-            records[record.flow_id] = record
-        if legacy.is_symlink():
-            raise ExecutionStateError(f"invalid worker journal at {legacy}")
-        legacy_record: ExecutionRecord | None = None
-        if legacy.exists():
-            # Decode without selecting a Flow; migration must preserve the original bytes.
-            identity = root.stat()
-            try:
-                legacy_record = decode_journal(
-                    legacy.read_text(),
-                    root_identity=(str(root.resolve()), identity.st_dev, identity.st_ino),
-                )
-            except (OSError, ValueError) as exc:
-                raise ExecutionStateError(f"invalid worker journal at {legacy}") from exc
-            if legacy_record.flow_id in records or (
-                selection is not None and selection.flow_id != legacy_record.flow_id
-            ):
-                raise ExecutionStateError("legacy worker journal conflicts with journals directory")
-            if legacy_record.flow_id <= 0:
-                raise ExecutionStateError("invalid legacy journal Flow")
-            records[legacy_record.flow_id] = legacy_record
-        # A dangling old pointer is legitimate after archive ACK removed the selected file.
-        if legacy_record is not None:
-            if not directory.exists():
-                directory.mkdir(mode=0o700, parents=True)
-                sync_directory(root)
-            legacy.rename(directory / f"flow-{legacy_record.flow_id}.json")
-            sync_directory(directory)
-            sync_directory(root)
-        if selection is not None:
-            selection_path.unlink()
-            sync_directory(directory)
-        return sorted(records)
+        with transaction(root) as db:
+            return [read_execution(row, root).flow_id for row in db.execute(
+                "SELECT * FROM executions ORDER BY flow_id"
+            )]
 
     def recovery(self, *, executor_active: bool) -> RecoveryDescriptor | None:
         record = self.load()
@@ -222,32 +151,9 @@ class ExecutionState:
         return terminal
 
     def load(self) -> ExecutionRecord | None:
-        """Read this Flow only; legacy evidence remains readable before locked scan/migration."""
-        if self.worker_root.is_symlink() or self.directory.is_symlink():
-            raise ExecutionStateError("worker journal root/directory is a symlink")
-        record = self._read_path(self.path)
-        legacy = self._read_path(self._legacy)
-        if legacy is not None and legacy.flow_id == self.flow_id:
-            if record is not None:
-                raise ExecutionStateError("legacy worker journal conflicts with journals directory")
-            return legacy
-        return record
-
-    def _flow_path(self, flow_id: int) -> Path:
-        return self.directory / f"flow-{flow_id}.json"
-
-    def _read_path(self, path: Path) -> ExecutionRecord | None:
-        if path.is_symlink():
-            raise ExecutionStateError(f"invalid worker journal at {path}")
-        if not path.exists():
-            return None
-        try:
-            record = decode_journal(path.read_text(), root_identity=self._root_identity())
-            if path != self._legacy and path != self._flow_path(record.flow_id):
-                raise ValueError("worker journal filename does not match its Flow")
-            return record
-        except (OSError, ValidationError, ValueError) as exc:
-            raise ExecutionStateError(f"invalid worker journal at {path}") from exc
+        with transaction(self.worker_root) as db:
+            row = db.execute("SELECT * FROM executions WHERE flow_id=?", (self.flow_id,)).fetchone()
+            return read_execution(row, self.worker_root) if row else None
 
     def record_received(self, assignment: AssignmentArguments) -> ExecutionRecord:
         if assignment.flow_id != self.flow_id:
@@ -444,8 +350,8 @@ class ExecutionState:
         if record is None or not record.acknowledged:
             return
         if record.retire_after_ack:
-            self.path.unlink()
-            sync_directory(self.directory)
+            with transaction(self.worker_root, write=True) as db:
+                db.execute("DELETE FROM executions WHERE flow_id=?", (self.flow_id,))
 
     def clear_rejected(self, job_id: int) -> None:
         record = self._required()
@@ -468,10 +374,5 @@ class ExecutionState:
     def _write(self, record: ExecutionRecord) -> None:
         if record.flow_id != self.flow_id:
             raise ExecutionStateError("cannot write another Flow's journal")
-        if self._legacy.exists() or self._selection_path.exists():
-            self.scan(self.worker_root)
-        self.load()  # Reject symlinks and changed root identity before replacing any evidence.
-        if not self.directory.exists():
-            self.directory.mkdir(mode=0o700, parents=True)
-            sync_directory(self.worker_root)
-        write_private_record(self._flow_path(record.flow_id), record.model_dump_json())
+        with transaction(self.worker_root, write=True) as db:
+            save_execution(db, record)

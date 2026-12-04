@@ -69,6 +69,7 @@ from app.worker.execution.vcs import VcsVerificationError
 from app.worker.execution.workspaces import RepositoryWorkspaces
 from app.worker.health import HealthFile
 from app.worker.model_catalog import CatalogUnavailable
+from app.worker.state.database import KeyValue
 from app.worker.state.execution import ExecutionState, ExecutionStateError
 from app.worker.state.file_links import FileLinks
 from app.worker.state.history_links import link_history
@@ -148,19 +149,19 @@ class WorkerRootLock:
         except BlockingIOError as exc:
             handle.close()
             raise RuntimeError(f"worker root already in use: {self.worker_root}") from exc
-        if self.worker_id is not None:
-            identity_path = self.worker_root / ".worker-id"
-            if identity_path.exists():
-                recorded = identity_path.read_text().strip()
-                if recorded != self.worker_id:
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-                    handle.close()
+        try:
+            if self.worker_id is not None:
+                identity = KeyValue(self.worker_root, ".worker-id")
+                recorded = identity.get()
+                if recorded is None:
+                    identity.set(self.worker_id)
+                elif recorded.strip() != self.worker_id:
                     raise RuntimeError(
-                        f"worker root belongs to {recorded}, not {self.worker_id}: "
-                        f"{self.worker_root}"
+                        f"worker root belongs to {recorded.strip()}, not {self.worker_id}: {self.worker_root}"
                     )
-            else:
-                identity_path.write_text(f"{self.worker_id}\n")
+        except BaseException:
+            handle.close()
+            raise
         self._handle = handle
 
     def release(self) -> None:

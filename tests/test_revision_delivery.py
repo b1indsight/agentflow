@@ -71,6 +71,7 @@ from tests.test_review_context import pr_data
 from tests.test_review_resolution import feedback, human, snapshot
 from tests.test_vcs import _git, _git_fixture, _jj
 from tests.test_worker_executor import RecordingAgent, RecordingToolCaller
+from tests.worker_storage import kv_text
 
 
 def revision_output(**updates):
@@ -547,7 +548,7 @@ async def test_revision_verifies_real_git_delivery(revision_workspace, monkeypat
     # A successful process can leave unpushed or dirty work; neither closes review feedback.
     root, repo, task, secret, pool = revision_workspace
     binding = pool.lookup(task.repo, task.flow_id)
-    before = pool.manifest_path.read_bytes()
+    before = kv_text(pool.manifest)
     agent = RevisionAgent(repo, behavior)
     if behavior == "noop":
         resume = agent.resume
@@ -566,7 +567,7 @@ async def test_revision_verifies_real_git_delivery(revision_workspace, monkeypat
     result = await WorkerExecutor(root, agent, state=ExecutionState(root, 1), worker_id="w",
                                    workspaces=pool).execute(task, secret, tool_caller=RecordingToolCaller())
     assert (result.exit_code == 0) is success
-    assert pool.manifest_path.read_bytes() == before
+    assert kv_text(pool.manifest) == before
     assert ExecutionState(root, 1).load().workspace == binding
     if behavior in {"dirty", "push"}:
         # Count the initial delivery and this revision's new line, even when it was not committed.
@@ -619,7 +620,7 @@ async def test_historical_revision_uses_expected_head_as_publication_proof(revis
     (repo / ".agents/skills").mkdir(parents=True)
     (repo / ".agents/skills/.gitignore").write_text("/.gitignore\n/style\n")
     (repo / ".agents/skills/style").symlink_to(skill, target_is_directory=True)
-    pool.skill_receipt(pool.lookup(task.repo, task.flow_id)).write_text(json.dumps({"style": str(skill)}))
+    pool.skill_receipt(pool.lookup(task.repo, task.flow_id)).set(json.dumps({"style": str(skill)}))
     task = task.model_copy(update={"previous_head_sha": None})
     agent = RevisionAgent(repo)
     result = await WorkerExecutor(root, agent, state=ExecutionState(root, 1),

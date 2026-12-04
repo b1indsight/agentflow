@@ -276,10 +276,9 @@ INITIAL 使用当前 endpoint 和 token 引用；无当前 broker 的 REVISION/f
   空远端、缺分支、非空非仓库目录、symlink、缺 gh 或无法取得有效凭据均在编码前失败。SSH remote
   不在当前核验范围内，使用不含凭据的 HTTPS URL。项目依赖、LFS/submodule 另行准备。
 - 执行目录位于 `<worker_root>/workspaces/<owner>/<repo>/<slot_id>`；
-  `workspace-pool.json` 与 `journals/flow-<flow_id>.json` 一起保存所有权、分配代次和恢复证据，
-  runtime 管理多个 Flow，扫描全部 journal，不再用 `current.json` 选择唯一执行。
-  旧 `assignment-journal.json` 和选择指针在启动持有 worker root 锁时核对并迁移；
-  root 身份、结果和停止证据不因目录层级改变。迁移后不能直接降级到只识别旧路径的程序。
+  `worker.sqlite3` 的 KV 表保存工作区库存，执行表按 Flow 保存分配代次、终态和停止证据。
+  启动时 worker 持有 root 锁，首次导入旧清单、journal 和文件映射，此后直接从数据库恢复。
+  旧文件保留升级时的内容，回退前需核对升级后的执行和外部操作。[迁移与存储清单](../architecture/worker-storage.md)
   不要编辑、删除清单后让程序重新接管现有目录。准备中断、未知内容和损坏清单需要人工核查；
   没有实际 checkout 的失败 clone 可安全重试，已执行或未知状态不会自动重放。
 - `AGENTFLOW_WORKER_REPO_WORKSPACE_LIMIT` 默认 2、最小 1，启动时读取；完整副本、临时

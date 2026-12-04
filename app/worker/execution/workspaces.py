@@ -11,10 +11,8 @@ import re
 import shutil
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Literal, Self
+from typing import Literal
 from uuid import uuid4
-
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from app.contracts.protocol import ProvisionError
 from app.domain.models import GitHubCapability, WorkspaceBinding, WorkspaceDiff, WorkspaceInventory
@@ -32,7 +30,14 @@ from app.worker.execution.vcs import (
     worktree_registered,
 )
 from app.worker.execution.workspace_diff import workspace_diff
-from app.worker.state.files import sync_directory, write_private_record
+from app.worker.state.database import KeyValue
+from app.worker.state.files import sync_directory
+from app.worker.state.inventory import (
+    InferenceWorkspace,
+    WorkspaceManifest,
+    WorkspaceSlot,
+    validate_repository,
+)
 
 Cleanup = Literal["released", "removed", "already_absent"]
 
@@ -43,59 +48,6 @@ class RepositoryProvisionError(VcsVerificationError):
     def __init__(self, code: ProvisionError, message: str) -> None:
         super().__init__("workspace", message)
         self.code = code
-
-
-class WorkspaceSlot(BaseModel):
-    """A concrete inventory location, optionally reserved by a real Flow."""
-
-    model_config = ConfigDict(extra="forbid")
-    slot_id: str = Field(pattern=r"^[0-9a-f]{32}$")
-    repository: str
-    generation: int = Field(gt=0)
-    binding: WorkspaceBinding | None = None
-    baseline: str | None = Field(default=None, pattern=r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
-    relative_path: str
-    kind: Literal["copy", "worktree"]
-    directory_identity: tuple[int, int] | None = None
-    # Exact destructive-operation intent, persisted only after physical ownership checks.
-    release_job_id: int | None = None
-    release_assignment_token: str | None = None
-
-    @model_validator(mode="after")
-    def _fences(self) -> Self:
-        if self.binding is not None and (
-            self.binding.slot_id, self.binding.repository, self.binding.generation
-        ) != (self.slot_id, self.repository, self.generation):
-            raise ValueError("workspace binding does not match inventory")
-        if (self.release_job_id is None) != (self.release_assignment_token is None):
-            raise ValueError("incomplete release receipt fence")
-        return self
-
-
-class InferenceWorkspace(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    slot_id: str = Field(pattern=r"^[0-9a-f]{32}$")
-    directory_identity: tuple[int, int] | None = None
-
-
-class WorkspaceManifest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    version: Literal[3] = 3
-    worker_id: str
-    root_identity: tuple[str, int, int]
-    inference: InferenceWorkspace | None = None
-    slots: list[WorkspaceSlot] = Field(default_factory=list)
-
-
-def validate_repository(repository: str) -> tuple[str, str]:
-    """Accept only an unambiguous GitHub owner/repository, never a path or URL."""
-    parts = repository.split("/")
-    if (len(parts) != 2 or any(
-        not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", part)
-        or part in {".", ".."} or "--flow-" in part for part in parts
-    )):
-        raise VcsVerificationError("binding", "invalid repository identity")
-    return parts[0], parts[1]
 
 
 class RepositoryWorkspaces:
@@ -112,8 +64,8 @@ class RepositoryWorkspaces:
         self.root = root.absolute()
         self.worker_id = worker_id
         self.limit = limit
-        self.skills = SkillSnapshots(lambda: self.inference_path, self._skill_workspaces)
-        self.manifest_path = self.root / "workspace-pool.json"
+        self.skills = SkillSnapshots(self.root, lambda: self.inference_path, self._skill_workspaces)
+        self.manifest = KeyValue(self.root, "workspace-pool.json")
         self._repository_locks: dict[str, asyncio.Lock] = {}
         self._release_locks: dict[str, asyncio.Lock] = {}
 
@@ -135,36 +87,17 @@ class RepositoryWorkspaces:
 
     def _load(self) -> WorkspaceManifest:
         identity = self._identity()
-        if self.manifest_path.is_symlink():
-            raise VcsVerificationError("workspace", "workspace manifest is a symlink")
-        if not self.manifest_path.exists():
+        raw = self.manifest.get()
+        if raw is None:
             for relative in ("workspaces", "inference"):
                 locations = self._managed(Path(relative))
                 if locations.exists() and any(locations.iterdir()):
                     raise VcsVerificationError("workspace", "workspace manifest missing; refusing adoption")
             return WorkspaceManifest(worker_id=self.worker_id, root_identity=identity)
-        try:
-            manifest = WorkspaceManifest.model_validate_json(self.manifest_path.read_text())
-        except (OSError, ValueError, ValidationError) as error:
-            raise VcsVerificationError("workspace", "invalid workspace manifest") from error
-        if (manifest.worker_id, manifest.root_identity) != (self.worker_id, identity):
-            raise VcsVerificationError("workspace", "workspace manifest belongs to another worker/root")
-        ids = [slot.slot_id for slot in manifest.slots]
-        if manifest.inference is not None:
-            ids.append(manifest.inference.slot_id)
-        if len(ids) != len(set(ids)):
-            raise VcsVerificationError("workspace", "duplicate workspace manifest locations")
-        flows = [slot.binding.flow_id for slot in manifest.slots if slot.binding is not None]
-        if len(flows) != len(set(flows)):
-            raise VcsVerificationError("workspace", "Flow has multiple workspace bindings")
-        for slot in manifest.slots:
-            expected = Path("workspaces", *validate_repository(slot.repository), slot.slot_id)
-            if slot.relative_path != str(expected):
-                raise VcsVerificationError("workspace", "invalid workspace manifest path")
-        return manifest
+        return WorkspaceManifest.decode(raw, identity, self.worker_id)
 
     def _write(self, manifest: WorkspaceManifest) -> None:
-        write_private_record(self.manifest_path, manifest.model_dump_json())
+        self.manifest.set(manifest.model_dump_json())
 
     @staticmethod
     def _directory_identity(path: Path) -> tuple[int, int]:
@@ -299,8 +232,8 @@ class RepositoryWorkspaces:
         return self._managed(Path("workspaces", *validate_repository(binding.repository),
                                   binding.slot_id))
 
-    def skill_receipt(self, binding: WorkspaceBinding) -> Path:
-        return self.root / f"skill-links-{binding.slot_id}.json"
+    def skill_receipt(self, binding: WorkspaceBinding) -> KeyValue:
+        return KeyValue(self.root, f"skill-links-{binding.slot_id}.json")
 
     def _skill_workspaces(self) -> Iterator[Path]:
         manifest = self._load()

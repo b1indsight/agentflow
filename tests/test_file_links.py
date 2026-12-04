@@ -84,7 +84,7 @@ async def test_register_read_restart_and_path_privacy(server_runtime, tmp_path, 
         link = links[0]
         assert links == [link, link]
         assert link.startswith("/api/files/")
-        assert worker.files.path.stat().st_mode & 0o777 == 0o600
+        assert (root / "worker.sqlite3").stat().st_mode & 0o777 == 0o600
         result = await http.get(link)
         assert result.status_code == 200
         assert result.content == content

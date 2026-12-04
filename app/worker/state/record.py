@@ -20,8 +20,7 @@ from app.contracts.protocol import (
     terminal_digest,
 )
 from app.contracts.receipts import LegacyTerminal, _LegacyHeader
-from app.domain.models import CodingBackend
-from app.worker.execution.workspaces import WorkspaceBinding
+from app.domain.models import CodingBackend, WorkspaceBinding
 
 _JSON = TypeAdapter(dict[str, JsonValue])
 _INTEGER = TypeAdapter(StrictInt)
