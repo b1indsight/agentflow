@@ -1634,8 +1634,6 @@ svg {
 .message {
   --avatar-size: 28px;
   display: flex;
-  align-items: flex-start;
-  gap: 13px;
   margin-bottom: 27px;
 }
 .message-avatar {
@@ -1662,7 +1660,7 @@ svg {
 }
 .message-label {
   display: flex;
-  gap: 9px;
+  gap: 4px;
   align-items: center;
   min-height: var(--avatar-size);
   font-size: var(--text-meta);
@@ -1685,11 +1683,13 @@ svg {
   font-size: var(--text-small);
   font-weight: 400;
 }
-.message-label time,
-.operation-action time {
+.message-label time {
+  white-space: nowrap;
   font-weight: 400;
   font-size: var(--text-small);
   color: var(--muted);
+}
+.message-label > time {
   margin-left: auto;
 }
 .message-title {
@@ -1741,6 +1741,16 @@ svg {
 .markdown-body ol {
   list-style: decimal;
 }
+.markdown-body li,
+.markdown-body li p {
+  line-height: 1.1;
+}
+.markdown-body li + li {
+  margin-top: 0.4em;
+}
+.markdown-body ol > li::marker {
+  color: var(--muted);
+}
 .markdown-body .contains-task-list {
   list-style: none;
 }
@@ -1769,8 +1779,11 @@ svg {
 .markdown-body code {
   font-family: var(--mono);
   font-size: var(--text-control);
-  background: var(--bg);
-  padding: 2px 5px;
+}
+.markdown-body :not(pre) > code {
+  background: var(--surface-soft);
+  border: 1px solid var(--line);
+  padding: 0 4px;
   border-radius: 0;
 }
 .markdown-body pre {
@@ -1810,30 +1823,29 @@ svg {
   border-top: 1px solid var(--line);
   margin: 16px 0;
 }
-.message-footer {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  margin-top: 12px;
-  font-size: var(--text-meta);
-  line-height: 1.5;
-  color: var(--muted);
-}
-.message-footer .edit-history:has(.activity-diff) {
-  flex-basis: 100%;
-  min-width: 0;
-  order: 1;
-}
 .message-actions {
   display: flex;
   align-items: center;
+  justify-content: flex-end;
   gap: 4px;
   margin-left: auto;
 }
-.message-provenance {
+.message-actions .edit-history {
+  display: contents;
+}
+.message-actions:has(.activity-diff) {
   flex-basis: 100%;
-  min-width: 0;
+  flex-wrap: wrap;
+}
+.message-actions .activity-diff {
+  flex-basis: 100%;
+  order: 1;
+  font-weight: 400;
+}
+.message-provenance {
+  margin-top: 8px;
+  color: var(--muted);
+  font-size: var(--text-meta);
 }
 .message-icon {
   display: inline-flex;
@@ -1844,7 +1856,7 @@ svg {
   padding: 0;
   border: 0;
   background: transparent;
-  color: inherit;
+  color: var(--muted);
   cursor: pointer;
 }
 .message-icon .github-mark {
@@ -1873,23 +1885,21 @@ svg {
   color: var(--ink);
 }
 .compact-event .source-tag,
-.continuation .message-label {
+.continuation
+  > .message-main
+  > .message-label
+  > :is(.message-avatar, .message-identity, .message-context),
+.continuation
+  > .message-main
+  > .message-label:not(:has(.event-action, .message-icon, .edited-link)) {
   display: none;
 }
 .compact-event .message-label {
   margin-bottom: 0;
 }
-.compact-event .message-footer,
-.continuation .message-footer {
-  margin-top: 5px;
-  gap: 4px;
-}
 .event-action {
   font-weight: 400;
   color: var(--muted);
-}
-.continuation .message-avatar {
-  visibility: hidden;
 }
 .continuation {
   margin-bottom: 12px;
@@ -1943,14 +1953,6 @@ svg {
 .tool[open] .tool-chevron {
   transform: rotate(90deg);
 }
-.operation-action {
-  display: flex;
-  align-items: baseline;
-  flex-wrap: wrap;
-  gap: 6px 9px;
-  margin-top: 4px;
-  font-size: var(--text-meta);
-}
 .tool-activity-body {
   padding: 4px 0;
 }
@@ -1982,6 +1984,10 @@ svg {
   margin: 0 0 8px;
 }
 .source-tag {
+  padding: 1px 5px;
+  background: var(--surface-soft);
+  border: 1px solid var(--line);
+  line-height: 1.2;
   font-size: var(--text-small);
   font-weight: 400;
   color: var(--muted);
@@ -2023,7 +2029,7 @@ svg {
   --avatar-size: 22px;
   margin: 12px 0;
 }
-.thread-reply > .message-avatar {
+.thread-reply .message-avatar {
   font-size: var(--text-small);
 }
 .thread-comment {
@@ -2793,7 +2799,6 @@ pre code {
   }
   .message {
     --avatar-size: 25px;
-    gap: 9px;
     margin-bottom: 22px;
   }
   .github-bubble {

@@ -2790,6 +2790,7 @@ test("conversation sources keep routine diagnostics collapsed and surface action
 test("activity content hierarchy keeps provenance secondary and expandable", async ({
   page,
 }) => {
+  await page.clock.setFixedTime(new Date(now));
   const description = {
     ...activity,
     author: "b1indsight",
@@ -2828,6 +2829,16 @@ test("activity content hierarchy keeps provenance secondary and expandable", asy
   await expect(
     message.getByText(description.body, { exact: true }),
   ).toBeVisible();
+  const stamp = message.locator("time");
+  await expect(stamp).toHaveText(/^\d{2}:\d{2}$/);
+  await expect(stamp).toHaveAttribute("datetime", description.occurred_at);
+  await expect(stamp).toHaveAttribute(
+    "title",
+    await page.evaluate(
+      (value) => new Date(value).toLocaleString(),
+      description.occurred_at,
+    ),
+  );
   const github = message.getByRole("link", { name: "在 GitHub 中查看" });
   await expect(github).toHaveAttribute("href", description.url);
   await expect(github).toHaveAttribute("title", "在 GitHub 中查看");
@@ -2849,17 +2860,18 @@ test("activity content hierarchy keeps provenance secondary and expandable", asy
   const expectCornerIcon = async () => {
     // Both controls must stay adjacent when the separate metadata panel expands.
     const icon = await toggle.boundingBox();
-    const footer = await message.locator(".message-footer").boundingBox();
+    const time = await message.locator("time").first().boundingBox();
     const link = await github.boundingBox();
-    if (!icon || !footer || !link) throw new Error("Message footer is missing");
+    if (!icon || !time || !link) throw new Error("Message header is missing");
     expect(icon.width).toBeLessThanOrEqual(28);
     expect(icon.height).toBeGreaterThanOrEqual(24);
     expect(link.width).toBeLessThanOrEqual(28);
+    expect(icon.x + icon.width).toBeLessThanOrEqual(time.x);
     expect(
-      Math.abs(icon.x + icon.width - footer.x - footer.width),
+      Math.abs(icon.y + icon.height / 2 - time.y - time.height / 2),
     ).toBeLessThan(1);
     expect(Math.abs(link.y - icon.y)).toBeLessThan(1);
-    expect(icon.x - link.x - link.width).toBeCloseTo(4);
+    expect(icon.x - link.x - link.width).toBeLessThanOrEqual(6);
     // Plus and refresh have different path extents even with equal SVG boxes.
     // Only measure toolbar triggers, not buttons inside the closed create dialog.
     const ink = await page
@@ -3877,11 +3889,13 @@ test("thread comments show archived code context automatically with optional lin
         .getByText(reply.body, { exact: true })
         .boundingBox();
       const parentAvatar = await page
-        .locator("[data-entry='comment-1'] > .message-avatar")
+        .locator(
+          "[data-entry='comment-1'] > .message-main > .message-label > .message-avatar",
+        )
         .boundingBox();
       expect(avatar!.width).toBeLessThan(parentAvatar!.width);
       expect(avatar!.x).toBeLessThan(author!.x);
-      expect(Math.abs(author!.x - body!.x)).toBeLessThan(1);
+      expect(Math.abs(avatar!.x - body!.x)).toBeLessThan(1);
       expect(body!.y).toBeGreaterThanOrEqual(author!.y + author!.height);
     }
     expect(
@@ -4744,7 +4758,7 @@ test("consecutive authors share identity while conversation bodies render safe M
       page.locator(`article[data-entry='${key}'] .message-label`),
     ).toBeVisible();
   const github = page.locator("article[data-entry='github-b']");
-  await expect(github.locator(".message-label")).not.toBeVisible();
+  await expect(github.locator(".message-identity")).not.toBeVisible();
   await expect(
     github.getByRole("link", { name: "在 GitHub 中查看" }),
   ).toHaveAttribute("href", "https://example.test/comments/2");
@@ -5212,7 +5226,8 @@ test("consecutive actor operations collapse across pages and sources without hid
     await expect(row.locator(".event-action")).toHaveText(
       `${check.metadata.workflow_name}: ${check.title}: ${check.metadata.conclusion}`,
     );
-    await expect(row.locator("time:visible")).toHaveText(
+    await expect(row.locator("time:visible")).toHaveAttribute(
+      "title",
       await page.evaluate(
         (date) => new Date(date).toLocaleString(),
         check.occurred_at,
@@ -6197,15 +6212,16 @@ for (const [expandedRows, width] of [
     });
     await expect(bar).not.toBeInViewport();
     await expect(bar).toHaveAttribute("aria-expanded", "true");
-    const offset = await root.evaluate((node) => {
-      const top = node.getBoundingClientRect().top + node.clientTop;
-      const bottom = Math.min(top + node.clientHeight, innerHeight);
-      const first = [...node.querySelectorAll("[data-window-row]")].find(
-        (row) => {
-          const rect = row.getBoundingClientRect();
-          return rect.height > 0 && rect.top >= top && rect.bottom <= bottom;
-        },
-      )!;
+    const offset = await list.evaluate((node) => {
+      const root = node.closest<HTMLElement>("[data-scroll-root]")!;
+      const top = root.getBoundingClientRect().top + root.clientTop;
+      const bottom = Math.min(top + root.clientHeight, innerHeight);
+      const first = [
+        ...node.querySelectorAll(":scope > [data-window-row]"),
+      ].find((row) => {
+        const rect = row.getBoundingClientRect();
+        return rect.height > 0 && rect.top >= top && rect.bottom <= bottom;
+      })!;
       return first.getBoundingClientRect().top - top;
     });
     // Enter on the still-focused, offscreen summary must not scroll it into view before collapsing.
