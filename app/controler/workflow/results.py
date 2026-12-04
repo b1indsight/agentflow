@@ -475,10 +475,6 @@ class ResultApplication:
             raise ValueError(f"unsupported result Flow outcome: {state}")
         if failure or plan.state is JobState.FAILED:
             return
-        if job.kind is JobKind.INITIAL:
-            # A retry on a replacement workspace carries the failed coding job's frozen inputs.
-            payload = dict(job.payload or {})
-            jobs_tx.enqueue_job(flow, JobKind.CODING, payload, source_job_id=job.id, source_key="coding")
         if plan.delivery is not None:
             current = deliveries_tx.get_delivery(flow.id)
             if current is None or current.version != plan.delivery.version:

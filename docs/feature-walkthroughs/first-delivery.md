@@ -41,9 +41,9 @@ await inspectDelivery();
 
 打开这一次创建的详情，抄下 Flow ID 和当前 Attempt ID。交班时前者让同事找到需求，后者让同事确认你们在看同一轮执行。走 Issue 入口后如果连活跃任务都找不到，先核对标签名和**加标签的人**；Issue 作者有权限并不代表代为加标签的人也有权限。走直接入口时如果浏览器在提交途中断线，先在任务列表按仓库和时间核对；服务没有为直接创建提供按正文重放的保证。
 
-[Issue 的处理方法 `_on_issues`](../../app/controler/events/router.py#L60-L76) 从标签事件取仓库名、Issue 号和安装 ID，核对标签和操作者；不在允许名单内，方法就返回，不创建 Flow。控制台走[另一个入口 `create_flow`](../../app/controler/console/api.py#L225-L253)：先异步向 GitHub 核对仓库、按需读取 Issue，再把正文和附件一起交给 `ControlService.create_flow`。两条路在[同一段事务](../../app/controler/workflow/service.py#L106-L130)汇合：写入 Flow、保存附件、排入首个 `INITIAL` 作业，成功才通知调度。若同一 Issue 已有活跃 Flow，服务返回 `None`，控制台报 `flow_conflict`；没有 Issue 号的两次独立创建不按正文去重。
+[Issue 的处理方法 `_on_issues`](../../app/controler/events/router.py#L60-L76) 从标签事件取仓库名、Issue 号和安装 ID，核对标签和操作者；不在允许名单内，方法就返回，不创建 Flow。控制台走[另一个入口 `create_flow`](../../app/controler/console/api.py#L225-L253)：先异步向 GitHub 核对仓库、按需读取 Issue，再把正文和附件一起交给 `ControlService.create_flow`。两条路在[同一段事务](../../app/controler/workflow/service.py#L106-L130)汇合：写入 Flow、保存附件、为首个 Attempt 写入 `INITIAL` 和依赖它的 `CODING`，成功才通知调度。若同一 Issue 已有活跃 Flow，服务返回 `None`，控制台报 `flow_conflict`；没有 Issue 号的两次独立创建不按正文去重。
 
-有 worker 可用时，[连接上的 `poll`](../../app/controler/workers/callbacks.py#L325-L335)用 worker ID、分配令牌和当前连接向 `assign_job` 领取作业，取不到就结束本次查找，取到才异步准备。worker 执行 `INITIAL`，准备仓库工作区。控制端确认成功后，为同一 Attempt 排入 `CODING`。派发 CODING 时，[JobCoordinator](../../app/controler/workflow/coordinator.py#L270) 核对工作区绑定，读取任务正文，并在首次交付时等待分支命名、检查远端分支冲突。随后它锁住 Flow，核对本轮 Attempt，将本次作业领取的用户指令合入正文。[AttemptService.build_coding_task](../../app/controler/workflow/attempts.py#L89) 在同一事务中保存交付分支，组装正文、图片和恢复会话所需的信息。
+有 worker 可用时，[连接上的 `poll`](../../app/controler/workers/callbacks.py#L325-L335)用 worker ID、分配令牌和当前连接向 `assign_job` 领取作业，取不到就结束本次查找，取到才异步准备。worker 执行 `INITIAL`，准备仓库工作区。控制端提交初始化成功回执后，worker 才能领取已排队的 `CODING`。JobCoordinator 将准备工作委托给 [AttemptService](../../app/controler/workflow/attempts.py#L96)，由它核对工作区绑定，读取任务正文，并在首次交付时等待分支命名、检查远端分支冲突。随后它锁住 Flow，核对本轮 Attempt，将本次作业领取的用户指令合入正文。[AttemptService.build_coding_task](../../app/controler/workflow/attempts.py#L129) 在同一事务中保存交付分支，组装正文、图片和恢复会话所需的信息。
 
 准备好后，[`_on_prepared`](../../app/controler/workers/callbacks.py#L818-L840)检查是否仍允许派发，才发出带任务及工作区身份的 `worker.execute`。工作端的 [`on_execute`](../../app/worker/transport/state.py#L324-L345)读取本地执行记录；若已开始过，重收同一指令不会再启一个 Agent。
 

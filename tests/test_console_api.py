@@ -283,7 +283,7 @@ def test_manual_creation_without_issue_is_atomic_visible_and_owner_only(console_
         assert client.get("/api/flows", headers=headers).json()["items"][0]["id"] == detail["id"]
     flow = store.flows.get_flow(detail["id"])
     assert flow.repo == payload["repo"] and flow.installation_id == 42
-    assert [job.kind for job in store.jobs.list_jobs(flow.id)] == [JobKind.INITIAL]
+    assert [job.kind for job in store.jobs.list_jobs(flow.id)] == [JobKind.INITIAL, JobKind.CODING]
     assert console_runtime.gateway.wake_all.called
 
 
@@ -1141,7 +1141,8 @@ def test_archive_is_idempotent_and_resume_starts_a_new_attempt(console_runtime, 
         assert activity.archived(flow.id, flow.required_attempt_id) == first_archive
         assert activity.archived(flow.id, body["current_attempt_id"]) is None
         jobs = store.jobs.list_jobs(flow.id)
-        assert len(jobs) == 1 and jobs[0].attempt_id == body["current_attempt_id"]
+        assert [j.kind for j in jobs] == [JobKind.INITIAL, JobKind.CODING]
+        assert all(j.attempt_id == body["current_attempt_id"] for j in jobs)
 
         # Once the replacement also archives, state alone would allow the old tab to start C.
         latest = client.post(path, json=payload | {"expected_attempt_id": body["current_attempt_id"]},
@@ -1253,9 +1254,10 @@ def test_retry_commits_before_waking_workers_on_the_event_loop(console_runtime, 
     assert response.json()["phase"] == "queued"
     assert response.json()["current_attempt_id"] == flow.current_attempt_id
     jobs = store.jobs.list_jobs(flow.id)
-    assert len(jobs) == 2
-    assert jobs[-1].kind == original.kind and jobs[-1].payload == original.payload
-    assert notifications == [(loop_thread, FlowState.QUEUED, 2)]
+    assert len(jobs) == 3
+    assert jobs[1].kind == original.kind and jobs[1].payload == original.payload
+    assert jobs[2].kind is JobKind.CODING and jobs[2].source_job_id == jobs[1].id
+    assert notifications == [(loop_thread, FlowState.QUEUED, 3)]
 
 
 @pytest.mark.parametrize("command", ["retry", "resume"])
@@ -1282,7 +1284,7 @@ def test_concurrent_browser_commands_enqueue_only_once(console_runtime, store, c
     assert rejected.json() == {
         "detail": "resume_rejected" if command == "resume" else "retry_no_change"
     }
-    assert len(store.jobs.list_jobs(flow.id)) == 1
+    assert [j.kind for j in store.jobs.list_jobs(flow.id)] == [JobKind.INITIAL, JobKind.CODING]
     assert (store.flows.get_flow(flow.id).current_attempt_id != flow.current_attempt_id) == (command == "resume")
     console_runtime.gateway.wake_all.assert_called_once_with()
 

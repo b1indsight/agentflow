@@ -492,7 +492,11 @@ class ControlService:
                             execution = flows_tx.get_flow_execution(fresh.id)
                             if execution is None or execution.released_at is not None:
                                 kind = JobKind.INITIAL
-                        jobs_tx.enqueue_job(fresh, kind, payload=failed_job.payload if failed_job else None)
+                        payload = failed_job.payload if failed_job else None
+                        if kind is JobKind.INITIAL:
+                            AttemptService(tx).enqueue_initial_jobs(fresh, payload)
+                        else:
+                            jobs_tx.enqueue_job(fresh, kind, payload=payload)
         if fresh.state is FlowState.ARCHIVED and delivery is not None and delivery.state is DeliveryState.MERGED:
             self.notify_merge(fresh)
         else:

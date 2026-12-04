@@ -4,7 +4,9 @@ Triggers cover canonical writers (including recovery), rather than relying on ev
 service remembering an outbox call. Only explicit display facts enter this archive.
 """
 
-CONSOLE_FACTS_VIEW = """
+from app.persistence.job_dependencies import prerequisite_satisfied
+
+CONSOLE_FACTS_VIEW = f"""
 CREATE OR REPLACE VIEW console_facts AS
 SELECT f.id, f.repo, f.issue_number, f.state AS lifecycle, f.created_at,
  GREATEST(f.updated_at,COALESCE(a.delivery_updated_at,f.updated_at),
@@ -41,7 +43,7 @@ LEFT JOIN flow_executions x ON x.flow_id=f.id
 LEFT JOIN attempts a ON a.id=f.current_attempt_id
 LEFT JOIN LATERAL (SELECT candidate.*
  FROM jobs candidate WHERE flow_id=f.id AND attempt_id=f.current_attempt_id
- AND kind<>'inference' ORDER BY id DESC LIMIT 1) j ON TRUE
+ AND kind<>'inference' AND {prerequisite_satisfied("candidate")} ORDER BY id DESC LIMIT 1) j ON TRUE
 LEFT JOIN LATERAL (
  SELECT d.id AS diagnostic_job_id,d.kind AS diagnostic_kind,d.state AS diagnostic_state,
  d.started_at IS NOT NULL AS execution_started,d.recovery_deadline IS NOT NULL AS recovering,
@@ -50,6 +52,7 @@ LEFT JOIN LATERAL (
  EXISTS (SELECT 1 FROM result_effects e WHERE e.job_id=d.id AND d.result_applied_at IS NULL
          AND e.state='failed') AS effect_failed
  FROM jobs d WHERE d.flow_id=f.id AND d.attempt_id=f.current_attempt_id AND d.kind<>'inference'
+ AND {prerequisite_satisfied("d")}
  ORDER BY effect_failed DESC,result_pending DESC,(d.state='running') DESC,(d.state='queued') DESC,d.id DESC
  LIMIT 1) diagnostic ON TRUE;
 """

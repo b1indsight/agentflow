@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from functools import partial
 
 from app.contracts.protocol import CodingTask, InferenceResult, WorkspaceInitTask
 from app.controler.workflow.preparation import (
     AttemptTaskUnavailable,
+    PreparationReadFailure,
     PreparationReads,
     PreparationStale,
     preparation_retired,
@@ -24,7 +26,7 @@ from app.domain.models import (
     JobKind,
     JobState,
 )
-from app.github import GitHubApp
+from app.github import GitHubApp, GitHubError
 from app.persistence.activity import ActivityStore
 from app.persistence.agent_inputs import AgentInputStore
 from app.persistence.attempts import AttemptStore
@@ -57,12 +59,17 @@ class AttemptService:
         self._inference = InferenceStore(database)
 
     def create_attempt(self, flow: Flow, *, coding_agent: CodingBackend | None = None) -> Flow:
-        """Select a new Attempt, enqueue its INITIAL job and return the updated Flow."""
+        """Select a new Attempt, enqueue its workspace and coding jobs and return the updated Flow."""
         started_at = flow.created_at if flow.current_attempt_id is None else self._database.now()
         attempt = AttemptStore(self._database).create(flow.id, coding_agent=coding_agent, created_at=started_at)
         flow = self._flows.select_attempt(flow, attempt)
-        self._jobs.enqueue_job(flow, JobKind.INITIAL)
+        self.enqueue_initial_jobs(flow)
         return flow
+
+    def enqueue_initial_jobs(self, flow: Flow, payload: dict | None = None) -> None:
+        """Schedule setup and its dependent coding job in the same workflow transaction."""
+        initial = self._jobs.enqueue_job(flow, JobKind.INITIAL, payload)
+        self._jobs.enqueue_job(flow, JobKind.CODING, payload, source_job_id=initial.id, source_key="coding")
 
     def execution_for_worker(self, flow: Flow, worker_id: str | None) -> FlowExecution:
         execution = self._flows.get_flow_execution(flow.id)
@@ -85,6 +92,39 @@ class AttemptService:
             raise PreparationStale("workspace assignment changed during preparation")
         return WorkspaceInitTask(flow_id=flow.id, attempt_id=flow.required_attempt_id, repo=flow.repo,
                                  repo_identity=execution.repo_identity, base_branch=frozen_base)
+
+    async def prepare_coding(
+        self, job: Job, flow: Flow, *, github: GitHubApp, reads: PreparationReads,
+        apply_result: Callable[[int], Awaitable[JobState]],
+    ) -> CodingTask | None:
+        """Resolve dispatch inputs, then freeze this job's messages with the Attempt's delivery."""
+        execution = self.execution_for_worker(flow, job.assigned_worker_id)
+        repository = await reads.repository(job, flow, github)
+        try:
+            content = await reads.task_content(job, flow, repository)
+        except GitHubError as exc:
+            raise PreparationReadFailure(exc) from exc
+        # A new coding job can retry a failed naming call from an earlier dispatch.
+        branch = await self.resolve_coding_branch(
+            flow, content, coding_job_id=job.id, apply_result=apply_result,
+            check_new_branch=partial(reads.require_available_branch, job, repository),
+        )
+        if branch is None:
+            return None
+        with self._flows.locked(flow.id) as locked:
+            tx, fresh = locked.database, locked.flow
+            if fresh is None or preparation_retired(
+                fresh, job.kind, job.attempt_id, deliveries=self._deliveries.using(tx),
+            ):
+                return None
+            attempt = AttemptStore(tx).get_current_attempt(fresh)
+            if attempt.flow_id != fresh.id:
+                raise ValueError("coding job has no matching Attempt")
+            return AttemptService(tx).build_coding_task(
+                fresh, attempt, branch=branch, repo_identity=execution.repo_identity,
+                base_branch=(job.payload or {}).get("base_branch") or repository.default_branch,
+                task_content=AgentInputStore(tx).initial_content(fresh, job, content),
+            )
 
     def build_coding_task(
         self, flow: Flow, attempt: Attempt, *, branch: str, base_branch: str,
@@ -112,14 +152,14 @@ class AttemptService:
         )
 
     async def resolve_coding_branch(
-        self, flow: Flow, task_content: str, *, retry_naming_id: int | None,
+        self, flow: Flow, task_content: str, *, coding_job_id: int,
         apply_result: Callable[[int], Awaitable[JobState]], check_new_branch: Callable[[str], Awaitable[None]],
     ) -> str | None:
         """Reuse the delivery branch or name a new one before checking for a remote collision."""
         delivery = self._deliveries.get_delivery(flow.id)
         if delivery is None:
             try:
-                naming_id = self._ensure_naming(flow, retry_naming_id, task_content)
+                naming_id = self._ensure_naming(flow, coding_job_id, task_content)
             except ValueError as exc:
                 raise AttemptTaskUnavailable("Flow title/branch naming could not be queued") from exc
             branch = await self._await_naming(flow, naming_id, apply_result)
@@ -131,7 +171,7 @@ class AttemptService:
             await check_new_branch(branch)
         return branch
 
-    def _ensure_naming(self, flow: Flow, retry_naming_id: int | None, task_content: str) -> int:
+    def _ensure_naming(self, flow: Flow, coding_job_id: int, task_content: str) -> int:
         """Extend the existing title call to name its branch in the same inference."""
         with self._flows.locked(flow.id) as locked:
             tx, fresh = locked.database, locked.flow
@@ -143,7 +183,7 @@ class AttemptService:
             if previous is not None:
                 assert previous.inference is not None
                 if (previous.attempt_id == fresh.current_attempt_id
-                        and not (previous.state is JobState.FAILED and previous.id == retry_naming_id)):
+                        and not (previous.state is JobState.FAILED and previous.id < coding_job_id)):
                     return previous.id
             naming = self._inference.using(tx).enqueue_inference(InferenceTask(
                 messages=[

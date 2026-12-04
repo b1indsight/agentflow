@@ -105,7 +105,7 @@ def _pending_schema_updates(connection: Connection[Row], relations: dict[str, st
             if connection.execute(
                 "SELECT 1 WHERE strpos(pg_get_viewdef('console_facts'::regclass), quote_literal('awaiting_input')) = 0"
                 " OR strpos(pg_get_viewdef('console_facts'::regclass), 'effect_failed') = 0"
-                " OR strpos(pg_get_viewdef('console_facts'::regclass), quote_literal('workspace_init')) > 0"
+                " OR strpos(pg_get_viewdef('console_facts'::regclass), 'prerequisite') = 0"
                 " OR NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid='console_flows'::regclass"
                 " AND tgname='console_notify_detail' AND tgenabled IN ('O','A'))"
             ).fetchone():

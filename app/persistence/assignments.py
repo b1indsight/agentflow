@@ -37,6 +37,7 @@ from app.domain.recovery_policy import (
 from app.persistence.deliveries import DeliveryStore
 from app.persistence.flows import FlowStore
 from app.persistence.inference import InferenceStore
+from app.persistence.job_dependencies import prerequisite_satisfied
 from app.persistence.jobs import CURRENT_WORKSPACE_SQL, WRITABLE_JOB_SQL, JobStore
 from app.persistence.records import required
 from app.persistence.repository import Repository
@@ -68,6 +69,7 @@ _ELIGIBLE_JOB = (
     f" AND {_SELECTED_AGENT}"
     " = ANY(COALESCE(owner.allowed_coding_agents,ARRAY[owner.coding_agent]))"
     " AND f.state IN ('queued','running','review') AND f.archive_reason IS NULL))"
+    f" AND {prerequisite_satisfied('j')}"
     " AND (j.prepare_next_at IS NULL OR j.prepare_next_at<=%s)"
     " AND NOT EXISTS (SELECT 1 FROM execution_stops s WHERE s.flow_id=f.id AND s.state<>'confirmed')"
     " AND a.delivery_state IS DISTINCT FROM 'closed'"

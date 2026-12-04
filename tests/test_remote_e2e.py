@@ -309,10 +309,10 @@ async def test_control_gateway_and_worker_client_complete_one_remote_job(store, 
         return await start(task, cwd, context=context, **kwargs)
 
     monkeypatch.setattr(agent, "start", search_then_start)
-    job, = store.jobs.list_jobs(flow.id)
+    initial, job = store.jobs.list_jobs(flow.id)
+    assert job.source_job_id == initial.id
     async with remote_connection(subject, worker):
         await wait_until(lambda: store.flows.get_flow(flow.id).state is FlowState.REVIEW)
-        [job] = [j for j in store.jobs.list_jobs(flow.id) if j.source_job_id == job.id and j.kind.value == "coding"]
         # A server commit alone is not completion: the correlated business ACK must
         # reach the worker and retire its durable journal, independently of inventory.
         await wait_until(lambda: worker.executions[flow.id].state.load().acknowledged)
@@ -417,7 +417,8 @@ async def test_initial_yields_until_input_or_archive(store, remote_flow, monkeyp
 
     monkeypatch.setattr(agent, "finish", pause)
     monkeypatch.setattr(agent, "resume", resume)
-    job, = store.jobs.list_jobs(flow.id)
+    initial, job = store.jobs.list_jobs(flow.id)
+    assert job.source_job_id == initial.id
     async with (httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://test") as console,
                 remote_connection(server, worker)):
         await wait_until(lambda: store.flows.get_flow(flow.id).state is FlowState.REVIEW)
@@ -566,12 +567,14 @@ async def test_workspace_failure_retries_initialization_before_coding(store, rem
         patch.setattr(worker.workspaces, "claim", AsyncMock(side_effect=OSError("checkout failed")))
         async with remote_connection(server, worker):
             await wait_until(lambda: store.flows.get_flow(flow.id).state is FlowState.BLOCKED)
-            assert [job.kind.value for job in store.jobs.list_jobs(flow.id)] == ["initial"]
+            initial, coding = store.jobs.list_jobs(flow.id)
+            assert coding.source_job_id == initial.id and coding.state is JobState.FAILED
+            assert coding.started_at is None
             assert not agent.started
             await wait_until(lambda: worker.executions[flow.id].state.load().acknowledged)
             patch.setattr(worker.workspaces, "claim", claim)
             assert server.service.retry(store.flows.get_flow(flow.id))
             await wait_until(lambda: store.flows.get_flow(flow.id).state is FlowState.REVIEW)
             jobs = store.jobs.list_jobs(flow.id)
-            assert [job.kind.value for job in jobs] == ["initial", "initial", "coding", "inference"]
-            assert jobs[2].source_job_id == jobs[1].id and len(agent.started) == 1
+            assert [job.kind.value for job in jobs] == ["initial", "coding", "initial", "coding", "inference"]
+            assert jobs[3].source_job_id == jobs[2].id and len(agent.started) == 1

@@ -17,6 +17,7 @@ from app.domain.models import (
     WorkerStatus,
 )
 from app.persistence.flows import FlowStore
+from app.persistence.job_dependencies import prerequisite_satisfied
 from app.persistence.records import required
 from app.persistence.repository import Repository
 from app.persistence.results import RESOURCE_JOB_SQL
@@ -223,10 +224,12 @@ class JobStore(Repository):
         """Keep checkout and delivery on the same controller-selected branch across dispatch retries."""
         with self._db.connection() as connection:
             row = connection.execute(
-                "UPDATE jobs SET payload=jsonb_set(COALESCE(payload,'{}'::jsonb),'{base_branch}',"
+                "WITH frozen AS (UPDATE jobs SET payload=jsonb_set(COALESCE(payload,'{}'::jsonb),'{base_branch}',"
                 " to_jsonb(COALESCE(payload->>'base_branch',%s::text)))"
-                " WHERE id=%s AND state='running' AND assignment_token=%s"
-                " RETURNING payload->>'base_branch' AS branch",
+                " WHERE id=%s AND state='running' AND assignment_token=%s RETURNING id,payload->'base_branch' AS base),"
+                " inherited AS (UPDATE jobs child SET payload=jsonb_set(COALESCE(child.payload,'{}'::jsonb),"
+                " '{base_branch}',frozen.base) FROM frozen WHERE child.source_job_id=frozen.id"
+                " AND child.source_key='coding' AND child.state='queued') SELECT base AS branch FROM frozen",
                 (base_branch, job.id, job.assignment_token),
             ).fetchone()
         return row["branch"] if row else None
@@ -247,6 +250,7 @@ class JobStore(Repository):
         ):
             return cursor.execute(
                 "SELECT * FROM (SELECT * FROM jobs WHERE flow_id=%s AND kind<>'inference'"
+                f" AND {prerequisite_satisfied('jobs')}"
                 " AND attempt_id=(SELECT current_attempt_id FROM flows WHERE id=jobs.flow_id) ORDER BY id DESC LIMIT 1)"
                 " latest WHERE state=%s",
                 (flow_id, JobState.FAILED),
@@ -306,6 +310,11 @@ class JobStore(Repository):
                 (state, now, now, job_id, JobState.RUNNING),
             ).fetchone()
             if completed is not None:
+                if candidate.kind is JobKind.INITIAL and state is JobState.FAILED:
+                    connection.execute(
+                        "UPDATE jobs SET state='failed',last_error='workspace initialization failed',updated_at=%s"
+                        " WHERE source_job_id=%s AND source_key='coding' AND state='queued'", (now, job_id),
+                    )
                 # Unstarted control outcomes are preparation failures or explicit
                 # request-validation refusals, neither of which has a worker journal.
                 # A worker terminal proves exit; a started control failure does not.

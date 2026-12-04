@@ -25,7 +25,7 @@ from app.contracts.validation import parse_worker_input
 from app.controler.workers.callbacks import ServerCallbacks
 from app.controler.workers.transport import control_ack
 from app.controler.workflow.service import ControlService
-from app.domain.models import ArchiveReason, JobState
+from app.domain.models import ArchiveReason, JobKind, JobState
 from app.persistence.records import required
 from app.worker.config import WorkerSettings
 from app.worker.execution.executor import WorkerExecutor
@@ -90,7 +90,7 @@ async def test_demand_concurrent_dispatch_stop_and_result_isolate_workspaces(
     control = ControlService(database=store.database)
     flows = [required(control.create_flow(repo, issue, 42)) for repo in ("owner/repo", "owner/other")
              for issue in range(1, limit + 2)]
-    jobs = [job for flow in flows for job in store.jobs.list_jobs(flow.id)]
+    jobs = [job for flow in flows for job in store.jobs.list_jobs(flow.id) if job.kind is JobKind.INITIAL]
     worker = ControlledWorker(root, limit)
     worker.root_lock.acquire()
     worker.initialize()
@@ -190,8 +190,8 @@ async def test_provision_failure_does_not_disconnect_other_workspaces(
     control = ControlService(database=store.database)
     bad_flow = required(control.create_flow(bad_repo, 1, 42))
     good_flow = required(control.create_flow("owner/repo", 2, 42))
-    bad_job, = store.jobs.list_jobs(bad_flow.id)
-    good_job, = store.jobs.list_jobs(good_flow.id)
+    bad_job, _ = store.jobs.list_jobs(bad_flow.id)
+    good_job, _ = store.jobs.list_jobs(good_flow.id)
     if failure == "filesystem_error":
         mkdir = Path.mkdir
         attempts = 0

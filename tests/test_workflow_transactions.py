@@ -22,6 +22,7 @@ from app.domain.models import (
     ReviewItemKind,
 )
 from app.domain.review_models import FeedbackUpdate
+from app.github import GitHubError, GitHubErrorKind
 from app.persistence.database import Database
 from app.persistence.jobs import JobStore
 from app.persistence.store import Store
@@ -121,12 +122,32 @@ def test_direct_tasks_keep_independent_inputs_through_retry_and_resume(store: St
     with store.connection() as connection:
         owners = connection.execute("SELECT count(*) AS n FROM flows WHERE is_issue_owner").fetchone()
         assert owners is not None and owners["n"] == 0
-    assert store.jobs.list_jobs(first.id)[-1].kind is JobKind.INITIAL
+    assert [job.kind for job in store.jobs.list_jobs(first.id)[-2:]] == [JobKind.INITIAL, JobKind.CODING]
+
+
+def test_coding_waits_while_workspace_initialization_is_requeued(store):
+    # A retrying checkout has a worker binding and no running job, but still cannot host coding.
+    flow = ControlService(database=store.database).create_flow("owner/repo", 8, 42)
+    register_worker(store, "worker-1", repo=flow.repo, epoch="epoch")
+    initial = store.assignments.assign_job("worker-1", "init", "epoch")
+    assert initial.kind is JobKind.INITIAL
+    state = store.assignments.defer_preparation(
+        initial.id, "worker-1", "init", "epoch", GitHubError(GitHubErrorKind.TRANSIENT, "read", status_code=503),
+        max_failures=3, window_seconds=900,
+    )
+    assert state is JobState.QUEUED
+    assert store.assignments.assign_job("worker-1", "early", "epoch") is None
+    _, coding = store.jobs.list_jobs(flow.id)
+    assert coding.state is JobState.QUEUED and coding.source_job_id == initial.id
 
 
 def test_direct_task_creation_rolls_back_input_and_initial_job(store: Store, monkeypatch):
-    def fail_enqueue(*args, **kwargs):
-        raise RuntimeError("enqueue interrupted")
+    enqueue = JobStore.enqueue_job
+
+    def fail_enqueue(self, flow, kind, *args, **kwargs):
+        if kind is JobKind.CODING:
+            raise RuntimeError("enqueue interrupted")
+        return enqueue(self, flow, kind, *args, **kwargs)
 
     monkeypatch.setattr(JobStore, "enqueue_job", fail_enqueue)
     with pytest.raises(RuntimeError, match="enqueue interrupted"):
@@ -275,7 +296,9 @@ def test_trigger_and_operator_resume_share_issue_reservation(store: Store, postg
     active = store.flows.get_active_flow(flow.repo, flow.issue_number)
     assert active is not None and active.id == (created.id if created else flow.id)
     assert resume_won is (created is None)
-    assert len([job for job in store.jobs.list_jobs(active.id) if job.state is JobState.QUEUED]) == 1
+    assert [job.kind for job in store.jobs.list_jobs(active.id) if job.state is JobState.QUEUED] == [
+        JobKind.INITIAL, JobKind.CODING,
+    ]
 
 
 def bound_review_flow(store: Store):
@@ -391,7 +414,9 @@ def test_direct_and_delegated_creation_share_committed_job_notification(store):
     def notify():
         flow = store.flows.get_active_flow("owner/repo", 17)
         assert flow is not None
-        job, = store.jobs.list_jobs(flow.id)
+        job, coding = store.jobs.list_jobs(flow.id)
+        assert coding.kind is JobKind.CODING and coding.source_job_id == job.id
+        assert coding.attempt_id == flow.required_attempt_id
         assert job.kind is JobKind.INITIAL and job.attempt_id == flow.required_attempt_id
         notifications.append(job.id)
 

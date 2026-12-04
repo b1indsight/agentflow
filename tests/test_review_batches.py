@@ -551,7 +551,7 @@ def test_retry_after_successful_replacement_does_not_select_historical_failure(
         service.retry(flow)
     resumed = service.resume(flow, expected_attempt_id=flow.required_attempt_id)
     assert store.jobs.get_job(original.id).state is JobState.FAILED
-    assert store.jobs.list_jobs(flow.id)[-1].kind is JobKind.INITIAL
+    assert [j.kind for j in store.jobs.list_jobs(flow.id)[-2:]] == [JobKind.INITIAL, JobKind.CODING]
     assert resumed.state is FlowState.QUEUED
     assert resumed.current_attempt_id != flow.current_attempt_id
 
