@@ -55,3 +55,18 @@ control 决定本轮允许的动作，并在涉及已有 PR 或评审时附上�
 ## 2. PR change timeline
 
 <!-- 后续实质性设计修订按时间顺序追加。 -->
+
+### 001 · 收敛 CodingTask 的字段与会话边界
+
+本次修订细化初版的跨模块接口。轮次标识、正文类型和会话边界已确认；答复遇到 PR 新提交时的处理见下方建议。
+
+| 归属 | 派发约定 |
+|---|---|
+| 作业信封 | 一轮使用现有 `job_id`，界面无需显示轮次序号。控制器可用 job 关联评审批次及冻结的反馈版本。 |
+| `CodingTask` | 沿用现有编码输入，包括 `previous_head_sha`。增加 `purpose: code \| answer` 和可空的 `pr_number`。原 revise 映射为 code 并指定已有 PR；原 answer 映射为 answer 并指定所答 PR。 |
+| `task_content: str` | 控制器在载荷外组织原任务、本轮请求、反馈正文、PR 上下文、上轮摘要和重试说明，然后一次性渲染或序列化为字符串。worker 直接消费该文本。协议中省去独立的 `feedback`、`context`、`previous_summary`、`retry_status` 和本轮指令字段。结果中的反馈引用仍按控制器冻结的版本核验。 |
+| attempt | 同一 attempt 绑定同一 agent 会话。成功续接仍属原 attempt；已绑定的会话必须被替换时，另开 attempt。新协议的任务和回执均省去 `session_generation`。原 attempt 的迟到结果按原作业及派发绑定处理。 |
+
+**恢复行为。** 旧 worker 用 `retry_status` 的存在同时选择恢复策略。迁移时须把文字说明与执行行为解耦：控制器根据失败作业和 attempt 的绑定发起恢复，worker 从明确的恢复派发状态获知应保留未完成的工作并续接原会话。具体如何传递该状态留待接口设计；worker 无需解析正文来决定是否同步工作区。[原有执行分支](../../app/worker/execution/executor.py)
+
+**关于答复的提交版本（建议）。** `expected_head_sha` 表示派发时控制器观察到的 PR head。比较它只能说明期间 PR 指向的提交是否改变。建议从 worker 载荷移除此字段；控制器保留观察值，以便将针对特定代码版本的答复关联到该版本。对普通答复，单凭 head 变化就暂停会误拦无关提交；涉及自动解决评审线程时仍需核对反馈版本及答复适用的代码。改码结果以 worker 实际获取的基线和最终远端提交核验，`previous_head_sha` 继续用于识别上次交付及保护本地工作。[现有答复与改码核验](../../app/controler/workflow/revisions.py)
