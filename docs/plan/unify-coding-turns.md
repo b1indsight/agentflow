@@ -130,3 +130,7 @@ worker → control  envelope: job_id, assignment_token
 每轮结束都审核结果，包括无新提交的轮次。旧修订流程中的“请求复审”特指给 GitHub PR 加评审标签，并向已配置的 reviewer 发出评审请求；这项外部通知和本轮结果的审核是两件事。[通知条件](../../app/controler/workflow/revisions.py#L302) · [通知执行](../../app/controler/workflow/effects.py#L439)
 
 现有 `baseline_sha` 由 worker 在启动改码 agent 前记录，值取自当时远端目标分支的提交。普通修订取本次 fetch 的提交，显式重试直接读取远端分支指向；只读答复跳过这一步。在统一方案中，每轮审核均可启动，独立核验交付是否保留轮首远端历史时才需要这个参照值。[读取远端](../../app/worker/execution/vcs.py#L441) · [写入回执](../../app/worker/execution/executor.py#L382)
+
+### 008 · 暂时沿用现有 PR 评审通知
+
+合并任务后，control 仍审核每一轮的结果。对于已有 PR 的评审修订，暂时沿用现有通知条件：本轮有评审反馈、反馈均已处理、没有待澄清问题，且已核验有新提交时，给 PR 加评审标签；配置了 reviewer 时，向其请求评审。判断是否有新提交时继续使用本轮开始时观察到的远端提交作为参照。通知策略的重新设计留待后续讨论。[通知条件](../../app/controler/workflow/revisions.py#L302) · [标签和 reviewer](../../app/controler/workflow/plans.py#L51)
