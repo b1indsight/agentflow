@@ -134,3 +134,20 @@ worker → control  envelope: job_id, assignment_token
 ### 008 · 暂时沿用现有 PR 评审通知
 
 合并任务后，control 仍审核每一轮的结果。对于已有 PR 的评审修订，暂时沿用现有通知条件：本轮有评审反馈、反馈均已处理、没有待澄清问题，且已核验有新提交时，给 PR 加评审标签；配置了 reviewer 时，向其请求评审。判断是否有新提交时继续使用本轮开始时观察到的远端提交作为参照。通知策略的重新设计留待后续讨论。[通知条件](../../app/controler/workflow/revisions.py#L302) · [标签和 reviewer](../../app/controler/workflow/plans.py#L51)
+
+### 009 · 确认返回字段，对照现有执行流程
+
+**统一回执。** 信封携带 `job_id`、`assignment_token`。结果保留 `session_id`、`exit_code`、失败阶段与原因、可选的工作区变更统计，以及适用于本轮交付的 `branch`、`commit_sha`、`remote_sha`。更新已有分支时，worker 记录当时的远端 `baseline_sha` 供 control 核验；若 control 已按 job 持有同一次观察值，回执可省去重复字段。首次交付的 `delivery_receipt` 按 job 和派发绑定匹配唯一的成功工具调用，正常收件和重新打开交付均采用该查法。工具账本内部保留调用 ID。
+
+agent 的业务输出保留 `summary`、`addressed`、`deferred`；可选的 `input_request` 统一承载用户问题。control 对照 job 冻结的反馈版本校验逐项结果，通过本轮实际完成的等待输入动作决定是否进入等待。原始 `last_message` 留作诊断，成功收件读取解析后的 `output`。结果省去 `kind`、`flow_id`、`attempt_id`、`batch_id`、`feedback_refs`、`vcs_backend`、`pushed`、`open_pr_call_id`、`needs_clarification`、`previous_session_id`、`session_generation`、`mode`、`invocations` 和 `clean_worktree`。修订 006 中关于额外数据库读取的例外继续适用。
+
+| 阶段 | 现有 coding | 现有 revision | 统一轮次的处理 |
+|---|---|---|---|
+| 入队与派发 | 初始化成功或用户回复等待中的任务后入队，加载 attempt 的编码任务。 | 已有 PR 上的评审、网页追加或 CI 可触发。control 绑定 PR、冻结批次与指令；网页追加也会建空批次。 | 来源各自准备输入，共用编码入队和派发。只在有反馈时关联冻结版本；模型授权与凭据派发已共用。 |
+| 准备工作区 | 首次准备 VCS、安装 skills；已有交付时准备续跑基线，遇到未发布提交且有原会话时可交由 agent 处理。 | 复用已安装的 skills。answer 记录本地提交；普通 revise 对齐远端，显式重试保留现场。 | attempt 准备一次，后续沿用工作区。control 把任务和重试背景放入正文，agent 决定如何同步。 |
+| 启动会话 | 首轮 start，续跑 resume；指定的会话不可用则失败。 | 普通修订可在确认原会话未执行并复核现场后 fallback；显式重试要求原会话。 | 已绑定的会话只做 resume；需要换会话时另开 attempt。 |
+| agent 完成一轮 | 通过 Flow 工具登记创建 PR 或等待输入，返回摘要与 VCS 选择。 | 直接返回结构化结果。answer 给答复；revise 在已有 PR 分支交付，可无新提交。 | 共用业务输出。根据本轮目的和交付目标配置可用动作，创建 PR、等待、更新 PR、只读答复各自验收。 |
+| 校验失败与恢复 | worker 在同一会话内有限次反馈执行、输出、VCS 或完成工具错误，重新验收。 | 没有同样的通用纠正循环；改码遇凭据过期可续签，核验仍未成功时续接会话再试。显式重派则是另一个 job。 | 内部纠正归当前 job，调用日志留 worker。两条旧路径的纠正范围不同，统一重试策略待执行流程讨论。 |
+| control 收件及副作用 | 核验推送和工具回执；进入等待或登记 PR 创建及首次评审通知。 | 核验已有 PR、答复或提交及反馈版本；网页追加回到 Flow，评审反馈逐项回复，满足条件再请求复审。 | 统一收件，每轮审核。依据交付动作和反馈来源执行相应副作用，保留修订 008 的通知条件。 |
+
+现有分支可从[入队与派发](../../app/controler/workflow/coordinator.py)、[worker 两个执行入口](../../app/worker/execution/executor.py)、[首次交付收件](../../app/controler/workflow/initial.py)及[评审修订收件](../../app/controler/workflow/revisions.py)核对。
