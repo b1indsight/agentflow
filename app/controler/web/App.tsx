@@ -577,15 +577,26 @@ function DetailPanel({
       mounted.current = false;
     };
   }, []);
-  const acceptedVersion = useRef(-1);
+  const acceptedDetail = useRef<FlowDetail | null>(null);
   const [liveCounts, setLiveCounts] =
     useState<FlowDetail["workspace_diff"]>(null);
   const [diffRead, setDiffRead] = useState(0);
+  const [reviewEntry, setReviewEntry] = useState(0);
   const acceptDetail = (value: FlowDetail) => {
-    if (value.state_version < acceptedVersion.current) return;
-    acceptedVersion.current = value.state_version;
+    const prior = acceptedDetail.current;
+    if (prior && value.state_version < prior.state_version) return;
+    acceptedDetail.current = value;
     if (mounted.current) {
       setFlow(value);
+      // Detail notifications may coalesce a whole revision between two review snapshots.
+      if (
+        prior &&
+        value.phase === "review" &&
+        (prior.phase !== "review" ||
+          value.current_attempt_id !== prior.current_attempt_id ||
+          value.revision_cycles > prior.revision_cycles)
+      )
+        setReviewEntry((n) => n + 1);
       if (
         value.state_version !== freshFlow?.state_version ||
         value.workspace_diff?.added !== freshFlow?.workspace_diff?.added ||
@@ -1363,7 +1374,8 @@ function DetailPanel({
                     target &&
                     inPane(
                       <WorkspaceDiffViewer
-                        key={`${diffRead}-${freshFlow?.state_version}`}
+                        key={diffRead}
+                        reviewEntry={reviewEntry}
                         flowId={id}
                         reviewedPatches={reviewedPatches.current}
                         onCounts={setLiveCounts}

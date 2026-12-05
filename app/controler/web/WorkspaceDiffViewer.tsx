@@ -16,11 +16,13 @@ const errors: Record<string, string> = {
 /** Fetch a fresh comparison each time the diff tab is opened. */
 export default function WorkspaceDiffViewer({
   flowId,
+  reviewEntry,
   onCounts,
   onQuote,
   reviewedPatches,
 }: {
   flowId: number;
+  reviewEntry: number;
   reviewedPatches: Map<string, string>;
   onQuote?: (quote: string) => string | undefined;
   onCounts: (counts: Counts) => void;
@@ -30,6 +32,9 @@ export default function WorkspaceDiffViewer({
   const [patch, setPatch] = useState<string>();
   const [error, setError] = useState("");
   useEffect(() => {
+    setQuoteError("");
+    setPatch(undefined);
+    setError("");
     const request = new AbortController();
     api<{ counts: Counts; patch: string }>(
       `/api/flows/${flowId}/workspace-diff${previous ? "?previous=true" : ""}`,
@@ -48,18 +53,13 @@ export default function WorkspaceDiffViewer({
         setError(errors[message] ?? message);
       });
     return () => request.abort();
-  }, [flowId, onCounts, previous]);
+  }, [flowId, onCounts, previous, reviewEntry]);
   const comparison = (
     <Button
       variant="ghost"
       aria-pressed={previous}
       title="切换比较基准"
-      onClick={() => {
-        setQuoteError("");
-        setPatch(undefined);
-        setError("");
-        setPrevious(!previous);
-      }}
+      onClick={() => setPrevious(!previous)}
     >
       <GitCompareArrows />
       {previous ? "相对上一提交" : "相对 base"}

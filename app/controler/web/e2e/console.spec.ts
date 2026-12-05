@@ -447,6 +447,66 @@ test("workspace diff shares the PR row and links the repository", async ({
   await expect(indicator).toHaveText("+0−0~2");
 });
 
+test("an open diff refreshes only on confirmed review entry", async ({
+  page,
+}) => {
+  let current: FlowDetail = {
+    ...blockedFlow,
+    ...flow,
+    phase: "review",
+    lifecycle: "review",
+  };
+  await mockFlows(page, () => [current]);
+  const reads: string[] = [];
+  const counts = { added: 1, deleted: 0, modified: 0 };
+  await page.route("**/workspace-diff*", (route) => {
+    reads.push(new URL(route.request().url()).search);
+    return route.fulfill({
+      json: {
+        counts,
+        patch: `diff --git a/f.ts b/f.ts\n--- a/f.ts\n+++ b/f.ts\n@@ -0,0 +1 @@\n+${reads.at(-1) ? "previous" : "base"}\n`,
+      },
+    });
+  });
+  async function update(detail: Partial<FlowDetail>) {
+    const version = current.state_version + 1;
+    current = {
+      ...current,
+      ...detail,
+      state_version: version,
+      title: `version ${version}`,
+    };
+    await refreshWorkspace(page);
+    await expect(page.locator(".detail-head h1")).toHaveText(current.title!);
+  }
+  await page.goto("/#flow/42/conversation");
+  await page.getByRole("button", { name: /工作区差异|分支差异/ }).click();
+  await page.getByRole("button", { name: "相对 base" }).click();
+  const search = page.getByRole("searchbox", { name: "搜索文件名" });
+  await expect(page.locator(".workspace-diff-card .diff-code")).toHaveText(
+    "previous",
+  );
+  await search.fill("f");
+  const initialReads = reads.length;
+  await update({});
+  await update({ phase: "running", lifecycle: "running" });
+  await expect(search).toHaveValue("f");
+  await expect(
+    page.getByRole("button", { name: "相对上一提交" }),
+  ).toBeVisible();
+  expect(reads).toHaveLength(initialReads);
+  await update({ phase: "review", lifecycle: "review" });
+  await expect.poll(() => reads.length).toBe(initialReads + 1);
+  await update({});
+  // A coalesced detail update can skip the intermediate running phase.
+  await update({ revision_cycles: current.revision_cycles + 1 });
+  await expect.poll(() => reads.length).toBe(initialReads + 2);
+  expect(reads.slice(initialReads)).toEqual([
+    "?previous=true",
+    "?previous=true",
+  ]);
+});
+
 test("reviews files and quotes selected diff lines into the existing draft", async ({
   page,
 }) => {
