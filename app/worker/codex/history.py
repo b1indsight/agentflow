@@ -24,6 +24,7 @@ from app.contracts.conversation import (
 from app.contracts.files import MAX_FILE_BASE64, MAX_FILE_BYTES, FileFailure
 from app.contracts.input_images import decode_image
 from app.domain.models import AgentModelSettings
+from app.worker.coding_agent import ViewImageResult
 from app.worker.execution.credentials import credential_values, redact_agent_text
 from app.worker.execution.history_file import (
     MAX_LINE,
@@ -61,12 +62,6 @@ class CodexHistoryImage(BaseModel):
     block: int = Field(ge=0)
     name: str
     digest: str
-
-
-class ViewImageResult(HistoryItem):
-    """Internal references are available to file registration, never to the history wire."""
-
-    images: tuple[CodexHistoryImage, ...] = Field(exclude=True)
 
 
 def _image_url(block: object) -> str | None:
@@ -511,7 +506,7 @@ class CodexHistory:
             unsupported = False
             output = payload["output"]
             if isinstance(output, list):
-                images: list[CodexHistoryImage] = []
+                images: dict[str, str] = {}
                 blocks = []
                 for index, block in enumerate(output):
                     url = _image_url(block)
@@ -521,18 +516,18 @@ class CodexHistory:
                         except ValueError:
                             pass  # Leave the existing placeholder for unreadable images.
                         else:
-                            images.append(CodexHistoryImage(
-                                session_id=session_id, offset=offset, block=index,
-                                name=f"image-{len(images) + 1}.{extension}",
+                            image_name = f"image-{len(images) + 1}.{extension}"
+                            images[image_name] = CodexHistoryImage(
+                                session_id=session_id, offset=offset, block=index, name=image_name,
                                 digest=hashlib.sha256(image).hexdigest(),
-                            ))
+                            ).model_dump_json()
                             continue
                     blocks.append(block)
                 output, unsupported = _content_blocks(blocks)
                 if images:
                     return ViewImageResult.model_validate({
                         **data, "role": "tool", "kind": "tool_result", "call_id": _call_id(payload),
-                        "content": ConversationContent(name="view_image", text=text(output)), "images": tuple(images),
+                        "content": ConversationContent(name="view_image", text=text(output)), "images": images,
                     }), unsupported
             data.update(role="tool", kind="tool_result", call_id=_call_id(payload),
                         content=ConversationContent(text=text(output)))

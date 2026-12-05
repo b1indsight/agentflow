@@ -35,3 +35,7 @@ GET /api/flows/<id>/conversation?limit=50  # 沿 next_cursor 读到底
 用户将范围缩到转换这类工具回包：保留原调用配对，不随历史发送图片字节。沿用初始方案的本机原图、单图摘要和文件登记；不增加 `content.images`、不改控制台，不引入协议版本升级。
 
 验收仍用跨越 256 KiB 的工具输出和后续 `after screenshots`。按 `limit=1` 先读原 `exec`，下一页应为同一 `call_id` 的 `tool_result`，`content.name` 为 `view_image`。正文是 `{"text":"…","files":[{"name":"image-1.png","url":"/api/files/…"}]}`。历史响应不含 Base64；用现有文件服务单独读取链接时才返回并校验原图。重复读取链接不变，后续消息可继续分页。无效图片保留占位，登记失败的 URL 为空；不从任意日志路径读图。见[验收测试](../../tests/test_history_file_links.py)和[会话架构](../architecture/conversation-api.md)。
+
+### 已采用：截图引用由 Codex 驱动登记
+
+审查后将截图引用的解释和登记移回 Codex 驱动。公共历史链接层继续使用现有文件登记入口和页预算，对截图只处理文件名和后端引用。沿用上面的验收示例；已有文件链接、回包和分页行为不变。见[会话架构](../architecture/conversation-api.md)。

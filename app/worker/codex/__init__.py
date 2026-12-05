@@ -155,8 +155,14 @@ class CodexAgent(CodingAgent):
         return self._history.query(query)
 
     def register_file(self, source: Path | str, files: FileLinks, *, session_id: str | None = None) -> str:
-        """Resolve relative links against the Codex session before registering the file identity."""
-        if session_id is not None and isinstance(source, Path) and not source.is_absolute():
+        """Register native rollout image references or resolve paths against the Codex session."""
+        if isinstance(source, str):
+            try:
+                image = CodexHistoryImage.model_validate_json(source)
+            except ValidationError:
+                raise FileFailure("file_unreadable") from None
+            return files.register(self.backend, image.model_dump(mode="json"))
+        if session_id is not None and not source.is_absolute():
             try:
                 root = self._history.working_directory(session_id)
             except FileNotFoundError:

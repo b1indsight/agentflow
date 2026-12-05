@@ -282,8 +282,10 @@ async def test_codex_view_image_result_transfers_only_registered_links(store, re
         result.session_id = SESSION
         return result
 
+    codex = CodexAgent()
     monkeypatch.setattr(agent, "finish", finish_session)
-    monkeypatch.setattr(agent, "read_file", CodexAgent().read_file)
+    monkeypatch.setattr(agent, "register_file", codex.register_file)
+    monkeypatch.setattr(agent, "read_file", codex.read_file)
     async with remote_connection(runtime, worker):
         await wait_until(lambda: store.attempts.get_current_attempt(flow).codex_session_id == SESSION)
         first = await runtime.conversations.read(flow.id, None, 1)

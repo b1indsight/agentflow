@@ -15,7 +15,7 @@ from mdit_py_plugins.footnote import footnote_plugin
 from app.contracts.conversation import HistoryItem, HistoryPage
 from app.contracts.files import FileFailure
 from app.worker.amp import AmpAttachment
-from app.worker.codex.history import CodexHistoryImage, ViewImageResult
+from app.worker.coding_agent import ViewImageResult
 from app.worker.execution.prompts import revision_markdown_parts
 
 MAX_LOCAL_FILES = 16
@@ -177,7 +177,7 @@ def _destinations(text: str) -> dict[tuple[int, int], Path | AmpAttachment]:
 
 
 async def link_history(
-    page: HistoryPage, register: Callable[[Path | str | CodexHistoryImage, str], Awaitable[str]], *,
+    page: HistoryPage, register: Callable[[Path | str, str], Awaitable[str]], *,
     backend: str, deadline: float,
 ) -> HistoryPage:
     """Best-effort registration within the history request's remaining time and size budgets."""
@@ -192,31 +192,27 @@ async def link_history(
                                  for (start, end), path in _destinations(part).items()})
         else:
             destinations.append(_destinations(text) if item.kind == "message" and item.role == "assistant" else {})
-    paths: dict[Path | AmpAttachment | CodexHistoryImage, None] = dict.fromkeys(
+    paths: dict[Path | AmpAttachment | str, None] = dict.fromkeys(
         path for spans in destinations for path in spans.values()
     )
     for item in page.items:
         if isinstance(item, ViewImageResult):
-            paths.update(dict.fromkeys(item.images))
+            paths.update(dict.fromkeys(item.images.values()))
     # Relative candidates must not exhaust the existing budget for explicit files.
     selected = sorted(paths, key=lambda path: isinstance(path, Path) and not path.is_absolute())[:MAX_LOCAL_FILES]
-    links: dict[Path | AmpAttachment | CodexHistoryImage, str] = {}
+    links: dict[Path | AmpAttachment | str, str] = {}
     slots = asyncio.Semaphore(4)
 
-    async def register_one(path: Path | AmpAttachment | CodexHistoryImage) -> None:
+    async def register_one(path: Path | AmpAttachment | str) -> None:
         async with slots:
             try:
-                if isinstance(path, CodexHistoryImage):
-                    links[path] = await register(path, "codex")
-                    return
                 source: Path | str
                 if isinstance(path, AmpAttachment):
                     # Copied Amp URLs retain their native owner.
                     source, owner = path.url, "amp"
                 else:
                     source, owner = path, backend
-                # Basename is display-only; fragments never reach the opaque attachment endpoint.
-                links[path] = f"{await register(source, owner)}#name={quote(path.name, safe='')}"
+                links[path] = await register(source, owner)
             except FileFailure:
                 pass  # Optional attachments must not discard readable conversation text.
 
@@ -245,10 +241,12 @@ async def link_history(
         if isinstance(item, ViewImageResult):
             replace_text(item, json.dumps({
                 "text": item.content.text,
-                "files": [{"name": image.name, "url": links.get(image)} for image in item.images],
+                "files": [{"name": name, "url": links.get(source)} for name, source in item.images.items()],
             }, ensure_ascii=False))
         for (start, end), path in sorted(spans.items(), reverse=True):
             if path in links:
                 body = item.content.text
-                replace_text(item, body[:start] + links[path] + body[end:])
+                # Markdown carries the display name in a fragment; structured images carry it separately.
+                url = f"{links[path]}#name={quote(path.name, safe='')}"
+                replace_text(item, body[:start] + url + body[end:])
     return HistoryPage.model_validate(page.model_dump())

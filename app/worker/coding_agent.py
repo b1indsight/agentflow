@@ -10,10 +10,10 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Protocol
 
-from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError
 
 from app.contracts.catalog import CatalogModel
-from app.contracts.conversation import HistoryPage, HistoryQuery
+from app.contracts.conversation import HistoryItem, HistoryPage, HistoryQuery
 from app.contracts.files import MAX_FILE_BYTES, FileFailure
 from app.domain.inference_models import InferenceMessage
 from app.domain.json import strict_json
@@ -56,6 +56,12 @@ class LocalFile(BaseModel):
     path: Path
     device: int
     inode: int
+
+
+class ViewImageResult(HistoryItem):
+    """Map display names to backend-owned file sources, excluded from the history wire."""
+
+    images: dict[str, str] = Field(exclude=True)
 
 
 def _read(path: Path, expected: LocalFile | None = None) -> tuple[LocalFile, bytes]:
@@ -204,7 +210,7 @@ class CodingAgent(Protocol):
     def read_history(self, query: HistoryQuery) -> HistoryPage: ...
 
     def register_file(self, source: Path | str, files: FileLinks, *, session_id: str | None = None) -> str:
-        """Register a local path. Only the backend can interpret its session-relative paths."""
+        """Register a local path by default; backends interpret their relative paths and string sources."""
         if not isinstance(source, Path) or (session_id is not None and not source.is_absolute()):
             raise FileFailure("file_unreadable")
         try:
