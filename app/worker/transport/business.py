@@ -76,7 +76,7 @@ class WorkerBusinessCallbacks:
 
     async def _read_workspace_diff(self, call: WorkspaceDiffQuery) -> WorkspaceDiffResult:
         try:
-            result = await self.runtime.workspaces.diff(call.binding)
+            result = await self.runtime.workspaces.diff(call.binding, previous=call.previous)
             if result is not None:
                 counts, patch = result
                 return WorkspaceDiffResult(**result_header(call.message_id), method=call.method,
