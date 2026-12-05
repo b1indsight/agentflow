@@ -42,6 +42,16 @@
 
 例如，含默认槽位在内共有 33 个工作区、2 条恢复记录。首包 `Register` 带 32 个工作区、0 条恢复记录，末页标记为假。控制端回 `Registered(ready=False)`，worker 随即发一条 `Inventory`，带剩余 1 个工作区和 2 条恢复记录，标记 `inventory_complete=True`。控制端处理完这一页，才用全程累计的 Job ID 检查是否有已占槽却未上报执行日志的 Job，并在核对完成后回复 `Registered(ready=True)`。如果两份列表各自都能放进第一页，这次握手只需一来一回。[下一页触发条件](../../app/worker/transport/state.py#L274) · [末页核对](../../app/controler/workers/callbacks.py#L253)
 
+### _inventory 的三个边界问题
+
+**1. 握手后的库存有什么用？** 首包由 `on_opened` 交给 `_inventory`，后续所有 `Inventory` 经 `on_message` 进入同一方法。已就绪的 worker 收到 `worker.provision` 后，会先上报最新库存（可能只成功增配了一部分），再返回 `ProvisionResult`。控制端靠 `report_workspace` 将新目录登记到当前连接代次，领取事务才有对应的槽位可选。增配回复本身不登记槽位。[运行中上报](../../app/worker/transport/state.py#L505) · [接收入口](../../app/controler/workers/callbacks.py#L517) · [库存写入](../../app/persistence/workers.py#L94)
+
+三个阶段判断分别保护不同动作：第 226 行拒绝运行中夹带恢复记录的消息，发生在任何库存写入之前；第 229 行只在握手期间跨页查重，运行中的全量上报允许已有目录再次出现；第 235 行在运行中库存写入后唤醒调度并返回，跳过恢复、末页核对和 Registered 回复。重构可以在入口区分“注册页”和“运行中库存更新”，共用逐项登记；两条路径的校验顺序仍须保留。[三个分支](../../app/controler/workers/callbacks.py#L223-L237)
+
+**2. 为什么调用 notify_jobs？** Runtime 将它绑定为本进程的 `Gateway.wake_all`。运行中每处理一页库存（第 236 行），以及握手末页置为就绪并发布推理能力后（第 262 行），都提醒当前已发布的会话提前轮询。前者可能新增可用目录，后者可能新增可用执行者；中间注册页不会触发这里的通知。周期轮询仍可发现这些变化，增配回复的处理也会唤醒本连接。这里广播的作用是降低发现延迟；现有代码没有比较库存是否实际改变。是否需要每页唤醒所有连接，是与库存写入正确性分开的调度问题。[接线](../../app/controler/runtime.py#L157) · [广播](../../app/communication/gateway.py#L90) · [定时轮询](../../app/controler/workers/callbacks.py#L347) · [增配完成](../../app/controler/workers/callbacks.py#L378)
+
+**3. receipt_request 查的是什么？** 它按 worker ID 和停止请求 ID 从 `execution_stops` 读取原始 `StopIntent`，返回一条记录或 None；查询本身不写状态。`_inventory` 先按 Job ID 查这个 worker 未确认的停止请求，未命中且恢复记录带有 `stop_request_id` 时才做第二次查询。第二次查询没有状态过滤，所以能取回已确认的请求。例如控制端已确认停止，但断线时 worker 还留有未获最终确认的停止回执；重连可以沿用原请求和凭据，经 `_begin_stop` 对账。两次都没找到则走普通的 `_recover`。[两个查询的 SQL](../../app/persistence/stops.py#L103-L117) · [调用分支](../../app/controler/workers/callbacks.py#L239-L252) · [回执丢失的重连场景](../../tests/test_stop_protocol.py#L591)
+
 ## 讨论的起点
 
 当前实例同时掌握两件事：**这条连接下一条业务消息是否有效**，以及**何时调用存储和工作流服务推进 Job**。例如收到 Started 时，前者要看本连接的 starting 和 token，后者要核对数据库中的分配后写 started_at。梳理重构边界时可以逐条问：谁需要读这份状态，谁有权写它，断线后由谁恢复？这比先按方法名拆类更容易发现真正重复的判断。[连接内检查与持久化调用](../../app/controler/workers/callbacks.py#L597)
