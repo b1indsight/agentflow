@@ -14,6 +14,8 @@
 
 ## 进入条件
 
+核对 Codex 工具结果中的内嵌截图时，可从实时会话结果取出 `/api/files/…`，用 owner 身份读取原图，再用同一页的 `next_cursor` 继续。单张图超过 512 KiB、损坏或未能登记时保留 `[image]`；不影响同一结果的其余图片和后续消息。
+
 用配置好的 [Access owner 账号](../deployment/access.md) 登录，选中已有 Flow。读先前保存的内容不要求 Worker 此刻在线，也不要求任务已有 PR。要查 Worker 的最新原始记录，则需要该轮已有会话 ID、能定位到负责的 Worker，且源文件或 thread 仍可读。已经归档的任务可以阅读；收尾中的任务可以留言，归档后不能再追加。[无 PR 时的采集测试](../../tests/test_console_sync.py#L70-L85) · [收尾与归档的界面测试](../../app/controler/web/e2e/console.spec.ts#L586-L655)
 
 ## 一、在「会话」里还原当时发生了什么

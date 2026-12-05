@@ -396,3 +396,22 @@ await expect(page).toHaveURL(/#flow\/42\/conversation$/);
 ### 019 — 实施宽屏默认并排预览
 
 按 018 实现：每个可见栏有自己的页签选择、正文和滚动位置，文件读取仍归已打开的页签所有。详情区实际宽度决定下次打开文件时能否并排，以及缩窄时收起哪些栏。宽屏侧开保留主区路由，单栏沿用文件 URL；没有新增按钮、浏览器设置或服务端接口。操作示例见[会话走查](../feature-walkthroughs/conversation.md)。
+
+### 020 — Codex 工具结果中的内嵌截图
+
+**验收示例（预期）：** Flow 91 的一条 280,418 字节的工具结果包含文字和三张内嵌 PNG。用停在这条记录之前的旧游标读取：
+
+```python
+page = await worker.read_history(HistoryQuery(session_id=session_id, cursor=cursor, limit=1))
+following = await worker.read_history(HistoryQuery(session_id=session_id, cursor=page.next_cursor))
+```
+
+第一页应保留工具结果和文字，三张图按原顺序各有一个 `/api/files/` 链接。用文件接口读回的字节应与原图逐张一致；下一页应读到后续消息。重读同一游标应复用文件和链接，原 rollout 字节不变。不把真实截图或对话加入测试夹具。
+
+**跨模块行为：** Codex 读取器在已有扫描预算内识别 `function_call_output` 和 `custom_tool_call_output` 的结构化 `input_image`，仅将有效且符合文件大小限制的内嵌 PNG 解码到 worker 私有目录。出站历史只将这些派生文件交给 `WorkerRuntime.register_file`；不从工具文本、URL 或文件名取得本机路径。注册失败或图片无效时保留占位和后续消息，不回传 base64 或私有路径。保留文件登记数、历史页大小、普通超长行限制和已有压缩记录处理。无需改动[文件协议或历史游标](../architecture/conversation-api.md)。
+
+**取舍：** 直接提高所有行的上限仍只会得到 `[image]`；原地改写 JSONL 会改变后续记录的字节位置。采用读取时按内容复用本地文件，代价是截图随 worker 文件状态占用磁盘。
+
+### 021 — 在原图片位置返回普通文件链接
+
+Codex 读取器生成带有私有文件位置的工具结果，出站链接层仅在这些位置替换 `[image]`，不解析工具输出中的 Markdown。原工具结果保持类型和调用 ID，其他驱动接口、历史协议和文件读取接口均未改变。见[回归测试](../../tests/test_history_file_links.py)及[会话读取说明](../feature-walkthroughs/conversation.md)。

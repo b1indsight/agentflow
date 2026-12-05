@@ -128,13 +128,14 @@ class CodexAgent(CodingAgent):
     backend = "codex"
 
     def __init__(self, *, trusted_host: bool = False, timeout: float = 1200.0,
-                 max_output_bytes: int = 8 * 1024 * 1024, permissions: PermissionProfile = FULL_ACCESS):
+                 max_output_bytes: int = 8 * 1024 * 1024, permissions: PermissionProfile = FULL_ACCESS,
+                 history_files: Path | None = None):
         require_supported_permissions(permissions, agent="Codex")
         self.permissions = permissions
         self.trusted_host = trusted_host
         self.timeout = timeout
         self.max_output_bytes = max_output_bytes
-        self._history = CodexHistory()
+        self._history = CodexHistory(history_files=history_files)
 
     async def discover_models(self) -> list[CatalogModel]:
         def parse(row: dict) -> CatalogModel | None:
