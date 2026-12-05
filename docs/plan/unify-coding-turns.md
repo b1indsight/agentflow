@@ -157,3 +157,9 @@ agent 的业务输出保留 `summary`、`addressed`、`deferred`；可选的 `in
 统一轮次首次验收失败且 agent 可以补正时，worker 将具体失败原因反馈给原会话，在同一个 job 内最多再调用一次 agent。例如，提交已推送但返回 JSON 缺少摘要，worker 提示补齐摘要，并沿用已有交付证据重新验收。原会话不可用，或补正后仍未通过验收，worker 就返回本轮失败原因。
 
 补正次数由 worker 管理，调用明细记在 worker 数据库。control 接收本轮最终回执；整个补正过程沿用原 job、attempt 和会话。
+
+### 011 · 已有开放 PR 时允许等待用户输入
+
+已有开放 PR 的轮次也可调用 `flow.request_user_input`。control 核验工具调用后结束当前 job，在 Flow 中展示问题并等待回复，同时保留开放 PR 及其分支绑定。用户回复后创建新的 `CODING` job，沿用同一 attempt、agent 会话和工作区，继续处理原 PR。随正常交付附带的 `input_request` 只展示问题；进入等待仍以工具调用为准。
+
+验收场景：用户在已有 PR 上要求调整超时，agent 询问具体时长。用户回复“30 秒”后，下一轮收到该答案并更新同一 PR；两轮具有不同的 job ID。
