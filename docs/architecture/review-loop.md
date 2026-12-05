@@ -15,22 +15,36 @@
 
 本文讨论已交付 PR 的评审；从 GitHub 观察一次问答和改码的完整步骤，见[在同一张 PR 上提问，再要求改代码](../feature-walkthroughs/review.md)。
 
-## coding 和 revision 适合合并到哪一层？
+## 调查建议：一个 coding 任务代表 agent 的一轮动作
 
-建议共用编码输入，保留两个任务类型。两者都需要定位同一个 Flow、attempt、仓库和分支，把任务原文、图片交给选定的编码后端。这些字段由同一个[协议基类](../../app/contracts/protocol.py)定义。派发时仍需区分两种交付约定。
+建议把 `CODING` 和 `REVISION` 完全合并：调度器只创建一种编码作业，协议只派发一种 `CodingTask`，worker 通过同一入口交回一种轮次结果。这里的「一轮」从 control 派发一组指令开始，到本次作业产生终态回执为止。下一条用户消息或下一批评审反馈可以在同一 attempt、工作区和 agent 会话中开始新一轮。worker 为纠正输出格式或处理会话恢复而进行的内部调用，归入原轮的执行记录。工作区初始化仍有独立生命周期。[任务派发](../../app/controler/workflow/coordinator.py) · [worker 执行](../../app/worker/execution/executor.py)
 
-| 任务 | 何时派发 | 如何确认完成 |
+### 哪些信息决定一轮该做什么？
+
+目前，同一条网页追加指令在交付状态为 `WAITING` 时进入 coding，在已有开放 PR 时进入 revision。后者即使没有 GitHub 反馈，也会创建空反馈批次。由此可以把本轮指令、交付目标、会话续接信息和待处理反馈分别建模。下表是拟议的同一任务在四种情况下的取值。[网页指令入队](../../app/controler/workflow/service.py)
+
+| 触发 | 本轮携带的上下文 | 可接受的完成证据 |
 |---|---|---|
-| `coding` | 首次编码，或等待用户输入后继续。续跑可以已有分支和会话。 | worker 核验 VCS 结果以及创建 PR 或等待输入的 Flow 工具回执。 |
-| `revision` | 已有 PR 上的评审反馈或网页追加指令。任务携带 PR、批次和预期提交。 | 回答问题时核对工作区；改码时允许核验通过的无变更结果。control 根据批次中的反馈版本处理答复和后续动作。 |
+| 首次编码 | 用户指令、工作区、目标分支 | 经核验的交付及创建 PR 或等待输入的工具回执 |
+| 用户回复等待中的任务 | 新指令、已有分支、先前提交和可用会话 | 在已有分支继续，交付或再次等待输入 |
+| 开放 PR 上追加改动 | PR、分支基线、追加指令；来自评审时附冻结的反馈版本 | 核验新提交或确认无变更；逐项记录反馈处理结果 |
+| 回答 PR 上的问题 | PR、问题和对应反馈版本、只读要求 | 答复内容和工作区核验结果 |
 
-会话是否续跑不能决定任务类型。若将两者压成单一任务，仍需表达 PR、批次和完成回执各自在什么条件下必填，并兼容已有派发记录。保留 `kind` 可以让协议在解析时校验这些条件。[worker 执行与核验](../../app/worker/execution/executor.py) · [修订结果处理](../../app/controler/workflow/revisions.py)
+### 一套派发、执行和回执怎样覆盖这些情况？
+
+- **派发。** control 在入队时确定本轮指令和允许的交付动作。需要更新 PR 的动作必须绑定目标 PR 和分支，涉及评审回复的动作还必须绑定批次与反馈版本。会话标识只用于决定如何续接。网页追加可以仅携带用户消息；若移除现有的空反馈批次，须先把批次承担的在途互斥与恢复职责落到轮次作业上。[派发准备](../../app/controler/workflow/coordinator.py) · [批次启动记录](../../app/persistence/assignments.py)
+- **执行。** worker 统一绑定工作区、选择后端、组装本轮指令并记录调用。根据本轮允许的动作配置工具和核验方式。创建 PR 需要工具回执，更新已有 PR 需要检查分支基线和远端结果，只读答复需要检查工作区。会话丢失时仍需区分已执行、确认未执行和无法确认，避免恢复时重复交付。[现有执行与恢复逻辑](../../app/worker/execution/executor.py)
+- **收件。** 统一结果记录本轮摘要、会话、调用记录和实际完成的动作。control 对照原派发校验该动作的证据，再决定进入等待、登记 PR、更新提交或发布反馈答复。逐项反馈仍按冻结版本确认；只有网页消息的一轮，其摘要留在 Flow 内。[现有结果协议](../../app/contracts/protocol.py) · [结果处理](../../app/controler/workflow/results.py) · [反馈处理](../../app/controler/workflow/revisions.py)
+
+### 如何切换已有任务？
+
+建议先让接收端能读取新旧协议，再切换所有入队入口。历史和在途的 coding、revision 作业可在读取时映射到统一轮次，重放终态回执时仍用原协议验证摘要，保留反馈批次、会话代次和已经完成的外部动作。派发新格式前需要确认 worker 支持相应协议版本。待旧作业清空，再移除旧派发路径，历史回执解码继续保留。本文记录目标设计，具体协议与数据库迁移留到实施阶段。[版本与回执摘要](../../app/contracts/protocol.py) · [作业结果持久化](../../app/persistence/results.py)
 
 ## 在 Flow 网页追加一句话，结果会发到哪里？
 
 `REVISION` 是接着当前 PR 执行的一轮作业。GitHub 评审和 Flow 网页的「追加任务」都能使用原工作区、分支和会话。单独从网页追加时，摘要和待澄清问题只显示在 [Flow 的结果消息](../../app/persistence/activity.py#L53-L72)中；即使交付了新提交，也不在 PR 发评论、加评审标签或请求复审。
 
-例如，在已有开放 PR 的 Flow 里输入「请说明为什么重试三次」：[网页提交](../../app/controler/web/api.ts)调用 `POST /api/flows/{id}/agent-tasks`，control 先把原文记为当前 Attempt 的用户消息。可以派发新作业时，[`_queue_agent_inputs`](../../app/controler/workflow/service.py#L344-L378)创建 `trigger="strong"`、`feedback=[]` 的批次，把原文放进 `instruction`，直接派 `purpose=revise`，不经 Judge。即使是问句也走这条路径。作业忙时消息先保留；交付状态为 `WAITING` 时则续派 `INITIAL`。[控制台集成测试](../../tests/test_console_api.py#L396-L455)分别检查了活动里的用户原文、worker 收到的指令和空反馈清单。
+例如，在已有开放 PR 的 Flow 里输入「请说明为什么重试三次」：[网页提交](../../app/controler/web/api.ts)调用 `POST /api/flows/{id}/agent-tasks`，control 先把原文记为当前 Attempt 的用户消息。可以派发新作业时，[`_queue_agent_inputs`](../../app/controler/workflow/service.py#L344-L378)创建 `trigger="strong"`、`feedback=[]` 的批次，把原文放进 `instruction`，直接派 `purpose=revise`，不经 Judge。即使是问句也走这条路径。作业忙时消息先保留；交付状态为 `WAITING` 时则续派 `CODING`。[控制台集成测试](../../tests/test_console_api.py#L396-L455)分别检查了活动里的用户原文、worker 收到的指令和空反馈清单。
 
 [worker 提示词](../../app/worker/execution/prompts.py)在两种入口下都把本轮指令放在末尾的 `Current request`。原任务、评审反馈和执行规则用 `<agentflow_context>` 标记，在会话里默认折叠为「修订上下文」。展开可以查阅模型收到的背景；未标记的历史消息按原样显示。
 
