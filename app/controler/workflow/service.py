@@ -329,7 +329,7 @@ class ControlService:
         if (flow.installation_id is None or not delivery
                 or delivery.state not in {DeliveryState.OPEN, DeliveryState.WAITING} or not execution or execution.released_at
                 or self.stops.using(tx).has_pending(flow.id) or jobs.reopen_blocked(flow.id)
-                or jobs.has_active_coding(flow.id)):
+                or jobs.has_active_job(flow.id)):
             return
         failed = jobs.latest_failed_job(flow.id) if flow.state is FlowState.BLOCKED else None
         if flow.state is FlowState.BLOCKED and (not failed or not failed.continues_pr

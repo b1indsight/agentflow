@@ -279,7 +279,7 @@ class ReviewStore(Repository):
                 tx, flow = context.database, context.flow
                 if flow is None:
                     continue
-                if flow.state in {FlowState.RUNNING, FlowState.QUEUED} and JobStore(tx).has_active_coding(flow.id):
+                if flow.state in {FlowState.RUNNING, FlowState.QUEUED} and JobStore(tx).has_active_job(flow.id):
                     continue
                 if not flow.accepts(JobKind.CODING):
                     # A blocked result may still need its frozen review batch to repair
