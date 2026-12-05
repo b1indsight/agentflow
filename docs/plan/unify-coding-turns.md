@@ -151,3 +151,9 @@ agent 的业务输出保留 `summary`、`addressed`、`deferred`；可选的 `in
 | control 收件及副作用 | 核验推送和工具回执；进入等待或登记 PR 创建及首次评审通知。 | 核验已有 PR、答复或提交及反馈版本；网页追加回到 Flow，评审反馈逐项回复，满足条件再请求复审。 | 统一收件，每轮审核。依据交付动作和反馈来源执行相应副作用，保留修订 008 的通知条件。 |
 
 现有分支可从[入队与派发](../../app/controler/workflow/coordinator.py)、[worker 两个执行入口](../../app/worker/execution/executor.py)、[首次交付收件](../../app/controler/workflow/initial.py)及[评审修订收件](../../app/controler/workflow/revisions.py)核对。
+
+### 010 · worker 可以在原会话中补正一次
+
+统一轮次首次验收失败且 agent 可以补正时，worker 将具体失败原因反馈给原会话，在同一个 job 内最多再调用一次 agent。例如，提交已推送但返回 JSON 缺少摘要，worker 提示补齐摘要，并沿用已有交付证据重新验收。原会话不可用，或补正后仍未通过验收，worker 就返回本轮失败原因。
+
+补正次数由 worker 管理，调用明细记在 worker 数据库。control 接收本轮最终回执；整个补正过程沿用原 job、attempt 和会话。
