@@ -48,6 +48,10 @@
 
 三个阶段判断分别保护不同动作：第 226 行拒绝运行中夹带恢复记录的消息，发生在任何库存写入之前；第 229 行只在握手期间跨页查重，运行中的全量上报允许已有目录再次出现；第 235 行在运行中库存写入后唤醒调度并返回，跳过恢复、末页核对和 Registered 回复。重构可以在入口区分“注册页”和“运行中库存更新”，共用逐项登记；两条路径的校验顺序仍须保留。[三个分支](../../app/controler/workers/callbacks.py#L223-L237)
 
+**同一注册过程中，重复一项库存能否直接去重？** 目前按 `workspace`（槽位 ID）判重，同页和跨页都适用。只要 ID 再出现就拒绝握手，即使两个条目完全相同。从容量计算看，接受完全相同的条目是可行的：对同一个 worker 和槽位，存储层按 `(worker_id, workspace)` 更新已有行的 `inventory_epoch`，不会产生第二个可领取的目录。当前规则额外约束了 worker 发来的清单：同一次快照中一个槽位只能出现一次。[握手查重](../../app/controler/workers/callbacks.py#L228) · [存储层校验和写入](../../app/persistence/workers.py#L94)
+
+讨论中的选择是允许相同条目重复，同时拒绝同一 ID 的矛盾描述。例如两个条目把槽位 X 分别归到仓库 A 和 B，若只凭 ID 跳过第二项，就会掩盖冲突。若要区分两种情况，可以在这次握手中按 ID 保存首项再比较完整条目。现有集合只保存 ID，同时承担末页核对默认槽位的用途。此建议仅针对库存条目；一页还可能携带独立的恢复记录和末页标记，应继续处理。[末页检查](../../app/controler/workers/callbacks.py#L238)
+
 **2. 为什么调用 notify_jobs？** Runtime 将它绑定为本进程的 `Gateway.wake_all`。运行中每处理一页库存（第 236 行），以及握手末页置为就绪并发布推理能力后（第 262 行），都提醒当前已发布的会话提前轮询。前者可能新增可用目录，后者可能新增可用执行者；中间注册页不会触发这里的通知。周期轮询仍可发现这些变化，增配回复的处理也会唤醒本连接。这里广播的作用是降低发现延迟；现有代码没有比较库存是否实际改变。是否需要每页唤醒所有连接，是与库存写入正确性分开的调度问题。[接线](../../app/controler/runtime.py#L157) · [广播](../../app/communication/gateway.py#L90) · [定时轮询](../../app/controler/workers/callbacks.py#L347) · [增配完成](../../app/controler/workers/callbacks.py#L378)
 
 **3. receipt_request 查的是什么？** 它按 worker ID 和停止请求 ID 从 `execution_stops` 读取原始 `StopIntent`，返回一条记录或 None；查询本身不写状态。`_inventory` 先按 Job ID 查这个 worker 未确认的停止请求，未命中且恢复记录带有 `stop_request_id` 时才做第二次查询。第二次查询没有状态过滤，所以能取回已确认的请求。例如控制端已确认停止，但断线时 worker 还留有未获最终确认的停止回执；重连可以沿用原请求和凭据，经 `_begin_stop` 对账。两次都没找到则走普通的 `_recover`。[两个查询的 SQL](../../app/persistence/stops.py#L103-L117) · [调用分支](../../app/controler/workers/callbacks.py#L239-L252) · [回执丢失的重连场景](../../tests/test_stop_protocol.py#L591)
