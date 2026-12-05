@@ -6,7 +6,7 @@
 
 | 调用方 | 入口 | 这次交互做什么 |
 |---|---|---|
-| ServerRuntime | 构造、request_skill_sync()、aclose() | 为连接注入身份、Session、数据库和业务服务，把回调交给 Gateway。设置变更时要求该连接在下轮同步 skill；连接结束时移出集合并回收后台准备和凭据续签任务。[Runtime](../../app/controler/runtime.py#L136) · [任务清理](../../app/controler/workers/callbacks.py#L408) |
+| ServerRuntime | 构造、enqueue_message_job()、aclose() | 为连接注入身份、Session、数据库和业务服务，把回调交给 Gateway。连接建立和设置变更时通过 WorkerSkillSync 排入消息准备任务；连接结束时移出集合并回收后台准备和凭据续签任务。[Runtime](../../app/controler/runtime.py#L136) · [任务清理](../../app/controler/workers/callbacks.py#L408) |
 | Gateway / Dispatcher | bind()，以及绑定的 published、opened、poll、closed、failed 等 hook | Gateway 管连接发布、替换和事件循环。ServerCallbacks 在这些时点登记 worker、处理首包、推进派工、记录断开原因。poll 返回下次检查的期限。Dispatcher 还在处理消息时调用 message_scope、before_item，并把校验失败和未匹配回复交给对应回调。[挂载入口](../../app/controler/workers/callbacks.py#L168) · [驱动顺序](../../app/communication/gateway.py#L49) |
 | worker，经 Dispatcher | 控制消息、具名调用、对先前请求的回复 | 工作区上报、心跳、Started、结果和停止回执分别走不同入口。回复通过先前登记的调用编号关联到 handler。[控制消息](../../app/controler/workers/callbacks.py#L537) · [Started 与执行结果](../../app/controler/workers/callbacks.py#L597) |
 | ServerFlowCallbacks | 注入的 validate_active(job_id, token)、is_stopping(job_id) | Flow 工具在请求到达时读取父对象当前分配和停止状态。Flow 子回调自己处理 flow.open_pr、server.search_flows 及未注册 Flow 工具的回复。[父对象注入](../../app/controler/workers/callbacks.py#L152) · [子对象调用](../../app/controler/workers/flow.py#L50) |
@@ -27,7 +27,7 @@
 3. **接收执行进度。** worker 发 server.execution_started，回调核对 Job 和 token，调用 AssignmentStore 写启动记录，移除 starting。心跳走续租路径。执行中的 Flow 工具请求由 Dispatcher 直接交给 Flow 子回调；文件登记由 Runtime 同时挂载的 ServerFileCallbacks 处理。[启动](../../app/controler/workers/callbacks.py#L597) · [心跳](../../app/controler/workers/callbacks.py#L537) · [同连接的文件回调](../../app/controler/runtime.py#L163)
 4. **保存结果并确认。** worker.execute 的终态回复进入 on_result，先持久化，再调用 ResultApplication.apply。worker 随后的 server.accept_result 进入 on_accept_result；接受完成后移除匹配的 current 条目并唤醒调度。业务回执和 Session 的传输 ACK 各自有独立的处理点。[终态处理](../../app/controler/workers/callbacks.py#L611) · [结果确认](../../app/controler/workers/callbacks.py#L671)
 
-另外几条路径与普通执行共享同一连接：停止通过 worker.stop、StopResult、server.accept_stop 完成；重连按数据库和 worker journal 决定恢复、重放或拒绝；推理槽单独收发 worker.infer 和取消消息。poll 还负责协调工作区增配、skill 配置同步和 Amp thread 归档。这些都是讨论职责范围时需要算入的实际交互。[停止](../../app/controler/workers/callbacks.py#L280) · [重连](../../app/controler/workers/callbacks.py#L1008) · [推理](../../app/controler/workers/callbacks.py#L416) · [连接维护](../../app/controler/workers/callbacks.py#L301)
+另外几条路径与普通执行共享同一连接：停止通过 worker.stop、StopResult、server.accept_stop 完成；重连按数据库和 worker journal 决定恢复、重放或拒绝；推理槽单独收发 worker.infer 和取消消息。poll 还负责发送连接队列里的消息、协调工作区增配和 Amp thread 归档。skills 消息的生成归 [WorkerSkillSync](../../app/controler/workers/skills.py) 管理。这些都是讨论职责范围时需要算入的实际交互。[停止](../../app/controler/workers/callbacks.py#L280) · [重连](../../app/controler/workers/callbacks.py#L1008) · [推理](../../app/controler/workers/callbacks.py#L416) · [连接维护](../../app/controler/workers/callbacks.py#L301)
 
 ## 第一步展开：worker 在注册时上报什么？
 

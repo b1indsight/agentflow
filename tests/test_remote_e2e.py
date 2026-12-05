@@ -286,6 +286,36 @@ async def test_console_reads_live_diff_and_keeps_only_completed_counts(store, re
         assert (await http.get(endpoint)).json()["workspace_diff"]["modified"] == 1
 
 
+async def test_clearing_skills_during_token_issuance_discards_the_queued_source(store, remote_flow, monkeypatch):
+    # A console update can supersede the first connection refresh before its token arrives.
+    _, server, github, worker, agent = remote_flow
+    settings = SettingsStore(store.database)
+    settings.set_value(TextSetting.SKILL_REPOSITORY, "owner/skills", expected=None)
+    issuing, release = asyncio.Event(), asyncio.Event()
+
+    async def read_token(repository):
+        issuing.set()
+        await release.wait()
+        return SecretStr("superseded")
+
+    monkeypatch.setattr(github, "repository_read_token", read_token)
+    received = []
+    sync = worker.workspaces.skills.sync
+
+    def record_sync(source):
+        received.append(source)
+        return sync(source)
+
+    monkeypatch.setattr(worker.workspaces.skills, "sync", record_sync)
+    async with remote_connection(server, worker):
+        await asyncio.wait_for(issuing.wait(), 5)
+        settings.set_value(TextSetting.SKILL_REPOSITORY, None, expected="owner/skills")
+        server.request_skill_sync()
+        release.set()
+        await wait_until(lambda: bool(agent.started))
+        assert received == []
+
+
 @pytest.mark.parametrize("remote_flow", ["codex", "amp"], indirect=True)
 async def test_control_gateway_and_worker_client_complete_one_remote_job(store, remote_flow, skill_repository, monkeypatch):
     settings = SettingsStore(store.database)

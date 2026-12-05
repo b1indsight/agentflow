@@ -2,7 +2,8 @@
 
 import asyncio
 import hmac
-from collections.abc import AsyncIterator, Callable
+from collections import deque
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from functools import partial
 from uuid import uuid4
@@ -50,13 +51,11 @@ from app.contracts.protocol import (
     ServerMessage,
     ServerMessageUnion,
     ServerPayload,
-    SkillRepositorySource,
     Started,
     StopAccepted,
     StopExecution,
     StopResult,
     Succeeded,
-    SyncSkills,
     TerminalPayload,
     ToolCall,
     ToolResult,
@@ -89,7 +88,7 @@ from app.persistence.attempts import AttemptStore
 from app.persistence.database import Database
 from app.persistence.inference import InferenceStore
 from app.persistence.jobs import JobStore
-from app.persistence.settings import SettingsStore, TextSetting
+from app.persistence.settings import SettingsStore
 from app.persistence.stops import StopIntent, StopStore
 from app.persistence.workers import WorkerStore
 from app.plugins import emit_hook
@@ -122,8 +121,8 @@ class ServerCallbacks:
         self.stops, self.workers = StopStore(database), WorkerStore(database)
         self.assignments, self.inference = AssignmentStore(database), InferenceStore(database)
         self.settings = SettingsStore(database)
-        self._skill_sync_pending = True
-        self._sent_skills = False
+        self._message_jobs: dict[Callable[[], Awaitable[ServerPayload | None]], None] = {}
+        self._outbox: deque[ServerPayload] = deque()
         self.coordinator, self.results = coordinator, results
         self.notify_jobs, self.metrics = notify_jobs, metrics
         self.heartbeat_interval, self.heartbeat_timeout = heartbeat_interval, heartbeat_timeout
@@ -170,6 +169,7 @@ class ServerCallbacks:
         routes.register("server.execution_started", Started, self.on_started)
         routes.register("worker.renew_push_credential", RenewPushCredential, self.on_renew_push_credential)
         routes.before_wait(self._deliver_renewals)
+        routes.before_wait(self._prepare_messages)
         self.flow.bind(routes)
         routes.register("server.accept_result", AcceptResultRequest, self.on_accept_result)
         routes.register("server.accept_stop", AcceptStop, self.on_accept_stop)
@@ -313,32 +313,30 @@ class ServerCallbacks:
         await self._send(stop)
         self.receive_deadline = asyncio.get_running_loop().time() + self.heartbeat_timeout
 
-    def request_skill_sync(self) -> None:
-        """Have this session's next poll send the latest committed skill repository setting."""
-        self._skill_sync_pending = True
+    def enqueue_message_job(self, prepare: Callable[[], Awaitable[ServerPayload | None]]) -> None:
+        """Queue a message producer once for this connection, coalescing repeated requests."""
+        self._message_jobs[prepare] = None
         self.session.wake()
+
+    async def _prepare_messages(self) -> None:
+        """Resolve queued messages after registration and before poll can dispatch new work."""
+        if not self.registered:
+            return
+        while self._message_jobs:
+            prepare = next(iter(self._message_jobs))
+            del self._message_jobs[prepare]
+            message = await prepare()
+            if message is not None:
+                self._outbox.append(message)
 
     async def poll(self) -> float | None:
         """Advance scheduling once; return an absolute receive/idle deadline to Session."""
         assert self.worker is not None
         if not self.registered:
             return self.receive_deadline
-        if self.register.execute and self._skill_sync_pending:
-            self._skill_sync_pending = False
-            repository = self.settings.get_value(TextSetting.SKILL_REPOSITORY)
-            if repository or self._sent_skills:
-                source = None
-                if repository:
-                    try:
-                        read_token = await self.coordinator.github.repository_read_token(repository)
-                    except GitHubError as error:
-                        logger.warning("skill repository read credential unavailable: {}", error.kind)
-                        read_token = None
-                    if self._skill_sync_pending:  # A newer setting committed during token issuance.
-                        return asyncio.get_running_loop().time()
-                    source = SkillRepositorySource(repository=repository, token=read_token)
-                await self._send(SyncSkills(**call_header(), method="worker.sync_skills", source=source))
-                self._sent_skills = source is not None
+        while self._outbox:
+            await self._send(self._outbox.popleft())
+
         for stop in self.stops.pending_for_worker(self.worker_id):
             if stop.job_id not in self.starting:
                 await self._begin_stop(stop)
