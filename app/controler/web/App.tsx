@@ -552,6 +552,8 @@ function DetailPanel({
   const [pending, setPending] = useState<
     "archive" | "resume" | "retry" | "agent-task" | null
   >(null);
+  const reviewedPatches = useRef(new Map<string, string>());
+  const [instruction, setInstruction] = useState("");
   const [acceptedInputs, setAcceptedInputs] = useState(0);
   const [reopenChoice, setReopenChoice] = useState<{
     attempt: number;
@@ -575,15 +577,26 @@ function DetailPanel({
       mounted.current = false;
     };
   }, []);
-  const acceptedVersion = useRef(-1);
+  const acceptedDetail = useRef<FlowDetail | null>(null);
   const [liveCounts, setLiveCounts] =
     useState<FlowDetail["workspace_diff"]>(null);
   const [diffRead, setDiffRead] = useState(0);
+  const [reviewEntry, setReviewEntry] = useState(0);
   const acceptDetail = (value: FlowDetail) => {
-    if (value.state_version < acceptedVersion.current) return;
-    acceptedVersion.current = value.state_version;
+    const prior = acceptedDetail.current;
+    if (prior && value.state_version < prior.state_version) return;
+    acceptedDetail.current = value;
     if (mounted.current) {
       setFlow(value);
+      // Detail notifications may coalesce a whole revision between two review snapshots.
+      if (
+        prior &&
+        value.phase === "review" &&
+        (prior.phase !== "review" ||
+          value.current_attempt_id !== prior.current_attempt_id ||
+          value.revision_cycles > prior.revision_cycles)
+      )
+        setReviewEntry((n) => n + 1);
       if (
         value.state_version !== freshFlow?.state_version ||
         value.workspace_diff?.added !== freshFlow?.workspace_diff?.added ||
@@ -1285,6 +1298,8 @@ function DetailPanel({
             </div>
             {freshFlow && !flow.history_only && (
               <AgentTaskInput
+                instruction={instruction}
+                setInstruction={setInstruction}
                 hidden={selectedTab !== "conversation"}
                 busy={pending !== null}
                 mode={
@@ -1359,9 +1374,27 @@ function DetailPanel({
                     target &&
                     inPane(
                       <WorkspaceDiffViewer
-                        key={`${diffRead}-${freshFlow?.state_version}`}
+                        key={diffRead}
+                        reviewEntry={reviewEntry}
                         flowId={id}
+                        reviewedPatches={reviewedPatches.current}
                         onCounts={setLiveCounts}
+                        onQuote={
+                          freshFlow &&
+                          !flow.history_only &&
+                          flow.lifecycle !== "archived" &&
+                          pending === null
+                            ? (quote) => {
+                                const next = instruction
+                                  ? instruction + "\n\n" + quote
+                                  : quote;
+                                if (next.length > 16000)
+                                  return "引用后超出输入框的 16000 字符上限，请缩短选区或草稿。";
+                                setInstruction(next);
+                                location.hash = `flow/${id}/conversation`;
+                              }
+                            : undefined
+                        }
                       />,
                     )
                   ) : (

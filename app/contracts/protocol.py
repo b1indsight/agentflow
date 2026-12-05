@@ -507,6 +507,7 @@ class RenewPushCredentialResult(ToolResult):
 class WorkspaceDiffQuery(ToolCall):
     method: Literal["worker.workspace_diff"]
     binding: WorkspaceBinding
+    previous: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class WorkspaceDiffResult(ToolResult):
