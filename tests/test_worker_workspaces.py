@@ -55,7 +55,10 @@ async def test_workspace_diff_includes_context_without_pairing_separate_edits(tm
     assert headers == [b"@@ -11,31 +11,31", b"@@ -66,21 +66,21"]
 
 
-@pytest.mark.parametrize("backend", ["git", "jj"])
+@pytest.mark.parametrize("backend", [
+    "git",
+    pytest.param("jj", marks=pytest.mark.skipif(shutil.which("jj") is None, reason="jj is not installed")),
+])
 async def test_previous_diff_excludes_earlier_commits_and_reads_live_edits(tmp_path, backend):
     # jj commit leaves an empty working change above the latest committed edit.
     repo, _ = _git_fixture(tmp_path)
