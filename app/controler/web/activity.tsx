@@ -1,6 +1,7 @@
 import {
   createContext,
   type ComponentProps,
+  type ReactNode,
   lazy,
   Suspense,
   useContext,
@@ -732,13 +733,49 @@ function ActivityBody(props: {
   );
 }
 
-/** Fetch the complete immutable comparison on demand; only its visible rows are mounted. */
-function EditedDiff({
+const hourMinute = new Intl.DateTimeFormat(undefined, {
+  hour: "2-digit",
+  minute: "2-digit",
+  hourCycle: "h23",
+});
+const datedMinute = new Intl.DateTimeFormat(undefined, {
+  year: "numeric",
+  month: "numeric",
+  day: "numeric",
+  hour: "2-digit",
+  minute: "2-digit",
+  hourCycle: "h23",
+});
+
+function MessageTime({ value }: { value: string }) {
+  const date = new Date(value);
+  const format =
+    date.toDateString() === new Date().toDateString()
+      ? hourMinute
+      : datedMinute;
+  return (
+    <time dateTime={value} title={date.toLocaleString()}>
+      {format.format(date)}
+    </time>
+  );
+}
+
+/** Keep the per-record controls together and fetch the immutable diff only on demand. */
+function MessageHeader({
   entry,
   flowId,
+  action,
+  actions,
+  identity = true,
+  reply = false,
 }: {
-  entry: ActivityItem;
-  flowId: number;
+  entry: ActivityIdentity &
+    Partial<Pick<ActivityItem, "previous_version" | "url">>;
+  flowId?: number;
+  action?: string;
+  actions?: ReactNode;
+  reply?: boolean;
+  identity?: boolean;
 }) {
   const id = useId();
   const [open, setOpen] = useState(false);
@@ -748,6 +785,7 @@ function EditedDiff({
   const request = useRef<AbortController | null>(null);
   useEffect(() => () => request.current?.abort(), []);
   const read = async () => {
+    if (flowId === undefined) return;
     request.current?.abort();
     const c = new AbortController();
     request.current = c;
@@ -769,26 +807,62 @@ function EditedDiff({
       if (!c.signal.aborted) setBusy(false);
     }
   };
-  if (entry.previous_version === null || entry.deleted) return null;
+  const edited =
+    flowId !== undefined && entry.previous_version != null && !entry.deleted;
+
+  if (!identity && !action && !actions && !edited) return null;
   return (
-    <div className="edit-history">
-      <button
-        type="button"
-        className="edited-link"
-        aria-label="已编辑"
-        title="已编辑：查看与上一版的差异"
-        aria-expanded={open}
-        aria-controls={id}
-        onClick={() => {
-          if (open) {
-            request.current?.abort();
-            setBusy(false);
-          } else if (!page) void read();
-          setOpen(!open);
-        }}
-      >
-        <FileDiff aria-hidden="true" />
-      </button>
+    <>
+      <div className="message-label">
+        {identity && (
+          <div className="message-avatar" aria-hidden="true">
+            {entry.author.slice(0, 1).toUpperCase()}
+          </div>
+        )}
+        {identity && (
+          <span className="message-identity">
+            <span>{entry.author}</span>
+            {!reply && <span className="source-tag">{entry.source}</span>}
+          </span>
+        )}
+        {action && <span className="event-action">{action}</span>}
+        {identity && !reply && entry.prior && (
+          <span
+            className="message-context"
+            title="发生于此 Flow 创建之前的历史内容"
+          >
+            此前交互
+          </span>
+        )}
+        {identity && entry.deleted && (
+          <span className="message-context">
+            {reply ? "已删除" : "已删除（保留历史版本）"}
+          </span>
+        )}
+        <div className="message-actions">
+          {edited && (
+            <button
+              type="button"
+              className="edited-link"
+              aria-label="已编辑"
+              title="已编辑：查看与上一版的差异"
+              aria-expanded={open}
+              aria-controls={id}
+              onClick={() => {
+                if (open) {
+                  request.current?.abort();
+                  setBusy(false);
+                } else if (!page) void read();
+                setOpen(!open);
+              }}
+            >
+              <FileDiff aria-hidden="true" />
+            </button>
+          )}
+          {actions}
+          <MessageTime value={entry.occurred_at} />
+        </div>
+      </div>
       {open && (
         <section
           id={id}
@@ -820,7 +894,7 @@ function EditedDiff({
           )}
         </section>
       )}
-    </div>
+    </>
   );
 }
 
@@ -923,23 +997,15 @@ function ThreadReplies({
               className="message thread-reply"
               aria-label={`${item.author} 的线程回复`}
             >
-              <div className="message-avatar" aria-hidden="true">
-                {item.author.slice(0, 1).toUpperCase()}
-              </div>
               <div className="message-main">
-                <div className="message-label">
-                  <span>{item.author}</span>
-                  {item.deleted && (
-                    <span className="message-context">已删除</span>
-                  )}
-                </div>
-                <ActivityBody
-                  key={`${item.key}-${item.version}`}
+                <MessageHeader
+                  key={`header-${item.key}-${item.version}`}
                   entry={item}
                   flowId={flowId}
+                  reply
                 />
-                <EditedDiff
-                  key={`diff-${item.key}-${item.version}`}
+                <ActivityBody
+                  key={`${item.key}-${item.version}`}
                   entry={item}
                   flowId={flowId}
                 />
@@ -1191,29 +1257,8 @@ export function ActivitySummary({
       data-activity-summary={group.key}
       data-activity-group={group.key}
     >
-      <div className="message-avatar" aria-hidden="true">
-        {entry.author.slice(0, 1).toUpperCase()}
-      </div>
       <div className="message-main">
-        {/* Keep these identity labels aligned with standalone ActivityView records. */}
-        <div className="message-label">
-          <span className="message-identity">
-            <span>{entry.author}</span>
-            <span className="source-tag">{entry.source}</span>
-          </span>
-          {entry.prior && (
-            <span
-              className="message-context"
-              title="发生于此 Flow 创建之前的历史内容"
-            >
-              此前交互
-            </span>
-          )}
-          {entry.deleted && (
-            <span className="message-context">已删除（保留历史版本）</span>
-          )}
-          <time>{new Date(entry.occurred_at).toLocaleString()}</time>
-        </div>
+        {!continuation && <MessageHeader entry={entry} />}
         <ActivityToggle expanded={expanded} onToggle={onToggle}>
           {group.kind === "tool"
             ? `工具活动 · ${group.calls} 次调用 · ${group.results} 条结果`
@@ -1409,38 +1454,53 @@ export function ActivityView({
           : undefined
       }
     >
-      <div className="message-avatar" aria-hidden="true">
-        {entry.author.slice(0, 1).toUpperCase()}
-      </div>
       <div className="message-main">
-        <div className="message-label">
-          <span className="message-identity">
-            <span>{entry.author}</span>
-            <span className="source-tag">{entry.source}</span>
-          </span>
-          {compact && !grouped && (
-            <span className="event-action">{action}</span>
-          )}
-          {entry.prior && (
-            <span
-              className="message-context"
-              title="发生于此 Flow 创建之前的历史内容"
-            >
-              此前交互
-            </span>
-          )}
-          {entry.deleted && (
-            <span className="message-context">已删除（保留历史版本）</span>
-          )}
-          <time>{new Date(entry.occurred_at).toLocaleString()}</time>
-        </div>
+        <MessageHeader
+          key={`header-${entry.key}-${entry.version}`}
+          entry={entry}
+          flowId={flowId}
+          identity={!continuing}
+          action={compact && (grouped || !continuing) ? action : undefined}
+          actions={
+            (entry.url || metadata) && (
+              <>
+                {entry.url && (
+                  <a
+                    className="message-icon"
+                    href={entry.url}
+                    target="_blank"
+                    rel="noreferrer"
+                    aria-label="在 GitHub 中查看"
+                    title="在 GitHub 中查看"
+                  >
+                    {/* Primer Octicons mark-github-16, padded to a 14px visible width. */}
+                    <svg
+                      className="github-mark"
+                      viewBox="-2.285714 -2.535714 20.571428 20.571428"
+                      aria-hidden="true"
+                    >
+                      <path d="M6.766 11.328c-2.063-.25-3.516-1.734-3.516-3.656 0-.781.281-1.625.75-2.188-.203-.515-.172-1.609.063-2.062.625-.078 1.468.25 1.968.703.594-.187 1.219-.281 1.985-.281.765 0 1.39.094 1.953.265.484-.437 1.344-.765 1.969-.687.218.422.25 1.515.046 2.047.5.593.766 1.39.766 2.203 0 1.922-1.453 3.375-3.547 3.64.531.344.89 1.094.89 1.954v1.625c0 .468.391.734.86.547C13.781 14.359 16 11.53 16 8.03 16 3.61 12.406 0 7.984 0 3.563 0 0 3.61 0 8.031a7.88 7.88 0 0 0 5.172 7.422c.422.156.828-.125.828-.547v-1.25c-.219.094-.5.156-.75.156-1.031 0-1.64-.562-2.078-1.609-.172-.422-.36-.672-.719-.719-.187-.015-.25-.093-.25-.187 0-.188.313-.328.625-.328.453 0 .844.281 1.25.86.313.452.64.655 1.031.655s.641-.14 1-.5c.266-.265.47-.5.657-.656" />
+                    </svg>
+                  </a>
+                )}
+                {metadata && (
+                  <button
+                    type="button"
+                    className="message-icon"
+                    aria-label={provenanceLabel}
+                    title={provenanceLabel}
+                    aria-expanded={Boolean(metadataOpen)}
+                    aria-controls={metadataId}
+                    onClick={() => setMetadataOpen(metadataOpen ? 0 : 1)}
+                  >
+                    <Info aria-hidden="true" />
+                  </button>
+                )}
+              </>
+            )
+          }
+        />
         {title && <h3 className="message-title">{title}</h3>}
-        {compact && grouped && (
-          <div className="operation-action">
-            <span className="event-action">{action}</span>
-            <time>{new Date(entry.occurred_at).toLocaleString()}</time>
-          </div>
-        )}
         {tool && grouped ? (
           <section className="tool-activity-body" aria-label="工具活动详情">
             {entry.kind === "tool_result" ? (
@@ -1474,73 +1534,26 @@ export function ActivityView({
             flowId={flowId}
           />
         ) : null}
-        {(metadata ||
-          entry.url ||
-          (entry.previous_version !== null && !entry.deleted)) && (
-          <div className="message-footer">
-            <EditedDiff
-              key={`diff-${entry.key}-${entry.version}`}
-              entry={entry}
-              flowId={flowId}
-            />
-            {(entry.url || metadata) && (
-              <div className="message-actions">
-                {entry.url && (
-                  <a
-                    className="message-icon"
-                    href={entry.url}
-                    target="_blank"
-                    rel="noreferrer"
-                    aria-label="在 GitHub 中查看"
-                    title="在 GitHub 中查看"
-                  >
-                    {/* Primer Octicons mark-github-16, padded to a 14px visible width. */}
-                    <svg
-                      className="github-mark"
-                      viewBox="-2.285714 -2.535714 20.571428 20.571428"
-                      aria-hidden="true"
-                    >
-                      <path d="M6.766 11.328c-2.063-.25-3.516-1.734-3.516-3.656 0-.781.281-1.625.75-2.188-.203-.515-.172-1.609.063-2.062.625-.078 1.468.25 1.968.703.594-.187 1.219-.281 1.985-.281.765 0 1.39.094 1.953.265.484-.437 1.344-.765 1.969-.687.218.422.25 1.515.046 2.047.5.593.766 1.39.766 2.203 0 1.922-1.453 3.375-3.547 3.64.531.344.89 1.094.89 1.954v1.625c0 .468.391.734.86.547C13.781 14.359 16 11.53 16 8.03 16 3.61 12.406 0 7.984 0 3.563 0 0 3.61 0 8.031a7.88 7.88 0 0 0 5.172 7.422c.422.156.828-.125.828-.547v-1.25c-.219.094-.5.156-.75.156-1.031 0-1.64-.562-2.078-1.609-.172-.422-.36-.672-.719-.719-.187-.015-.25-.093-.25-.187 0-.188.313-.328.625-.328.453 0 .844.281 1.25.86.313.452.64.655 1.031.655s.641-.14 1-.5c.266-.265.47-.5.657-.656" />
-                    </svg>
-                  </a>
-                )}
-                {metadata && (
-                  <button
-                    type="button"
-                    className="message-icon"
-                    aria-label={provenanceLabel}
-                    title={provenanceLabel}
-                    aria-expanded={Boolean(metadataOpen)}
-                    aria-controls={metadataId}
-                    onClick={() => setMetadataOpen(metadataOpen ? 0 : 1)}
-                  >
-                    <Info aria-hidden="true" />
-                  </button>
-                )}
-              </div>
-            )}
-            {metadata && (
-              <div
-                className="message-provenance"
-                id={metadataId}
-                hidden={!metadataOpen}
-              >
-                {provenance && provenanceCount > 1 ? (
-                  Boolean(metadataOpen) && (
-                    <ProvenancePage
-                      key={snapshot}
-                      source={provenance}
-                      stateKey={`${entry.key}-${entry.version}-metadata`}
-                    />
-                  )
-                ) : (
-                  <TextWindow
-                    code
-                    text={displayMetadata(entry.metadata)}
-                    stateKey={`${entry.key}-${entry.version}-metadata-text`}
-                  />
-                )}
-              </div>
+        {metadata && (
+          <div
+            className="message-provenance"
+            id={metadataId}
+            hidden={!metadataOpen}
+          >
+            {provenance && provenanceCount > 1 ? (
+              Boolean(metadataOpen) && (
+                <ProvenancePage
+                  key={snapshot}
+                  source={provenance}
+                  stateKey={`${entry.key}-${entry.version}-metadata`}
+                />
+              )
+            ) : (
+              <TextWindow
+                code
+                text={displayMetadata(entry.metadata)}
+                stateKey={`${entry.key}-${entry.version}-metadata-text`}
+              />
             )}
           </div>
         )}

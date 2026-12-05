@@ -1634,8 +1634,6 @@ svg {
 .message {
   --avatar-size: 28px;
   display: flex;
-  align-items: flex-start;
-  gap: 13px;
   margin-bottom: 27px;
 }
 .message-avatar {
@@ -1656,8 +1654,8 @@ svg {
   color: var(--accent);
 }
 .message-main {
-  min-width: 0;
   flex: 1;
+  min-width: 0;
   overflow-wrap: anywhere;
 }
 .message-label {
@@ -1685,12 +1683,11 @@ svg {
   font-size: var(--text-small);
   font-weight: 400;
 }
-.message-label time,
-.operation-action time {
+.message-label time {
   font-weight: 400;
   font-size: var(--text-small);
   color: var(--muted);
-  margin-left: auto;
+  white-space: nowrap;
 }
 .message-title {
   font-size: var(--text-body);
@@ -1741,6 +1738,16 @@ svg {
 .markdown-body ol {
   list-style: decimal;
 }
+.markdown-body li,
+.markdown-body li > p {
+  line-height: 1.1;
+}
+.markdown-body li + li {
+  margin-top: 6px;
+}
+.markdown-body ol > li::marker {
+  color: var(--muted);
+}
 .markdown-body .contains-task-list {
   list-style: none;
 }
@@ -1769,9 +1776,12 @@ svg {
 .markdown-body code {
   font-family: var(--mono);
   font-size: var(--text-control);
-  background: var(--bg);
-  padding: 2px 5px;
-  border-radius: 0;
+}
+.markdown-body :not(pre) > code {
+  background: var(--surface-soft);
+  border: 1px solid var(--line);
+  padding: 0 4px;
+  box-decoration-break: clone;
 }
 .markdown-body pre {
   max-width: 100%;
@@ -1810,29 +1820,15 @@ svg {
   border-top: 1px solid var(--line);
   margin: 16px 0;
 }
-.message-footer {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  margin-top: 12px;
-  font-size: var(--text-meta);
-  line-height: 1.5;
-  color: var(--muted);
-}
-.message-footer .edit-history:has(.activity-diff) {
-  flex-basis: 100%;
-  min-width: 0;
-  order: 1;
-}
 .message-actions {
   display: flex;
   align-items: center;
   gap: 4px;
   margin-left: auto;
+  color: var(--muted);
 }
 .message-provenance {
-  flex-basis: 100%;
+  margin-top: 8px;
   min-width: 0;
 }
 .message-icon {
@@ -1872,24 +1868,15 @@ svg {
   font-size: var(--text-small);
   color: var(--ink);
 }
-.compact-event .source-tag,
-.continuation .message-label {
+.compact-event .source-tag {
   display: none;
 }
 .compact-event .message-label {
   margin-bottom: 0;
 }
-.compact-event .message-footer,
-.continuation .message-footer {
-  margin-top: 5px;
-  gap: 4px;
-}
 .event-action {
   font-weight: 400;
   color: var(--muted);
-}
-.continuation .message-avatar {
-  visibility: hidden;
 }
 .continuation {
   margin-bottom: 12px;
@@ -1943,14 +1930,6 @@ svg {
 .tool[open] .tool-chevron {
   transform: rotate(90deg);
 }
-.operation-action {
-  display: flex;
-  align-items: baseline;
-  flex-wrap: wrap;
-  gap: 6px 9px;
-  margin-top: 4px;
-  font-size: var(--text-meta);
-}
 .tool-activity-body {
   padding: 4px 0;
 }
@@ -1982,6 +1961,10 @@ svg {
   margin: 0 0 8px;
 }
 .source-tag {
+  padding: 1px 5px;
+  background: var(--surface-soft);
+  border: 1px solid var(--line);
+  line-height: 1.2;
   font-size: var(--text-small);
   font-weight: 400;
   color: var(--muted);
@@ -2023,7 +2006,7 @@ svg {
   --avatar-size: 22px;
   margin: 12px 0;
 }
-.thread-reply > .message-avatar {
+.thread-reply .message-avatar {
   font-size: var(--text-small);
 }
 .thread-comment {
@@ -2793,7 +2776,6 @@ pre code {
   }
   .message {
     --avatar-size: 25px;
-    gap: 9px;
     margin-bottom: 22px;
   }
   .github-bubble {
@@ -2854,9 +2836,6 @@ pre code {
 }
 .edited-link:hover {
   color: var(--accent);
-}
-.edit-history {
-  min-width: 0;
 }
 .activity-diff {
   margin-top: 12px;
