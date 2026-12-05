@@ -73,16 +73,22 @@ class WorkspaceInitResult(ProtocolModel):
     kind: Literal["workspace_init"] = "workspace_init"
 
 
-class CodingTask(ProtocolModel):
-    kind: Literal["coding"] = "coding"
+class _CodingTaskInputs(ProtocolModel):
+    """Execution inputs shared by coding and PR revision assignments."""
+
     coding_agent: CodingBackend | None = Field(default=None, exclude_if=lambda value: value is None)
     flow_id: int = Field(gt=0)
     attempt_id: int
     repo: str
-    issue_number: int | None
     task_content: str
     images: list[InputImage] = Field(default_factory=list, exclude_if=lambda value: not value)
     branch: str
+    base_branch: str
+
+
+class CodingTask(_CodingTaskInputs):
+    kind: Literal["coding"] = "coding"
+    issue_number: int | None
     base_branch: str = "main"
     remote: str = "origin"
     resume_session_id: str | None = Field(default=None, exclude_if=lambda v: v is None)
@@ -107,18 +113,12 @@ class AssignmentSecret(ProtocolModel):
     push: PushSecret
 
 
-class RevisionTask(ProtocolModel):
+class RevisionTask(_CodingTaskInputs):
     batch_id: int = Field(gt=0)
-    attempt_id: int
     feedback: list[ReviewFeedback]
     kind: Literal["revision"] = "revision"
-    coding_agent: CodingBackend | None = Field(default=None, exclude_if=lambda value: value is None)
     purpose: Literal["answer", "revise"] = "revise"
-    flow_id: int = Field(gt=0)
-    repo: str
-    branch: str
     pr_number: int = Field(gt=0)
-    base_branch: str
     expected_head_sha: str = Field(min_length=1)
     # Absent only in historical assignments whose expected head was also the delivery head.
     previous_head_sha: str | None = Field(
@@ -128,8 +128,6 @@ class RevisionTask(ProtocolModel):
     session_generation: int = Field(ge=0)
     retry_status: str | None = Field(default=None, exclude_if=lambda value: value is None)
     instruction: str
-    task_content: str
-    images: list[InputImage] = Field(default_factory=list, exclude_if=lambda value: not value)
     previous_summary: str
     context: ReviewContext | None = None
 
