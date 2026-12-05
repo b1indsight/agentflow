@@ -81,6 +81,28 @@ flowchart TD
 
 **职责判断。** 数据库决定“Job 42 现在归谁，可以派发吗”；调用 E 决定“这次分配要执行什么，结果回给哪次调用”；信封 M 决定“这条连接收到了哪条消息”。三者分别支撑排队恢复、执行关联和传输确认。两端都检查工作区也各有依据：控制端检查数据库里的授权，worker 检查即将写入的本地目录。能合并的是第 2 步中同一事务对同一批留言的重复领取。[分配归属](../../app/persistence/stops.py#L74) · [执行回复关联](../../app/controler/workers/callbacks.py#L612) · [协议收件语义](../../app/contracts/protocol.py#L851)
 
+### 谁为 Job 42 选择 worker？
+
+假设 Job 42 是上例的 `CODING` 续跑。数据库里，Flow 已绑定到 worker A 的目录 X、代次 3。A 和 B 都在线，都能访问这个仓库，B 甚至有空目录。**结果只可能是 A 的 X 或继续等待。** 每条连接带着自己的 worker ID 到数据库找可领取的工作；这条路径没有跨 worker 的负载排名。首次 `INITIAL` 才能建立新绑定。推理 Job 另走 `_assign_inference`，有自己的候选 worker 比较规则。[两个领取分支](../../app/persistence/assignments.py#L115) · [已有绑定与首次绑定条件](../../app/persistence/assignments.py#L167)
+
+| 在哪一步 | 项目内参与的类 | 输入、判断与输出 |
+|---|---|---|
+| 建立候选库存 | `ServerCallbacks`、`WorkerStore`、`WorkerRecord`；协议类 `Register`、`Inventory` 共用 `InventoryPage`，条目为 `WorkspaceInventory` | 注册时保存 worker 身份、连接代次和执行能力；逐个登记仓库、目录及其代次。后面 SQL 中的 `owner` 是 worker 的主记录，`slot` 是同一张 workers 表中该机的仓库目录记录。[注册与库存处理](../../app/controler/workers/callbacks.py#L212) · [协议字段](../../app/contracts/protocol.py#L903) |
+| 接到入队通知 | `ServerRuntime`、`ControllerListener`、`Gateway`、`Registration`、`Session` | Runtime 把 listener 的派工通知接到 Gateway。数据库通知载荷为空；Gateway 遍历仍有效的 Registration，调用每个 Session 的 wake，使控制端连接循环提前醒来。定时轮询也能触发选取。[通知接线](../../app/controler/runtime.py#L179) · [监听](../../app/persistence/controller_listener.py#L18) · [唤醒](../../app/communication/gateway.py#L90) |
+| 发起一次领取 | `Gateway`、`Dispatcher`、`ServerCallbacks` | Gateway 的连接循环调用 Dispatcher 上登记的 poll，即这条连接的 ServerCallbacks.poll。注册已完成且支持 execute 时，它为每次尝试新建 token，传入本连接的 worker ID 和 epoch。领到一个 Job 后可继续领其他目录的工作；返回 None 就结束本轮执行槽领取。[连接循环](../../app/communication/gateway.py#L64) · [注册回调](../../app/controler/workers/callbacks.py#L176) · [领取循环](../../app/controler/workers/callbacks.py#L335) |
+| 查询与锁定 | `AssignmentStore`、`Database`、`Flow`、`Job` | AssignmentStore 拥有匹配 SQL。Database 提供事务及行锁。查询直接联结 workers、jobs、flows、attempts、flow_executions 并检查 execution_stops；这里直接读取 Attempt 字段。先锁 worker 记录，再锁候选 Flow、复查条件、锁 Job。详细筛选条件见下文。[事务入口](../../app/persistence/assignments.py#L115) · [加锁顺序](../../app/persistence/database.py#L292) · [候选复查](../../app/persistence/assignments.py#L193) |
+| 提交归属 | `AssignmentStore`、`JobStore`、`FlowStore`、`FlowExecution`、`Job`、`Flow`、`FlowEvent`、`FlowState`、`ActivityStore` | JobStore 读取 Job，FlowStore 读取 FlowExecution。AssignmentStore 同时写 Job 和槽位，FlowStore 应用 JOB_CLAIMED；若触发状态写入，由 ActivityStore 记入 Flow 活动。返回的 Job 已含目录、代次及 token。上述存储类共用持久层基类 `Repository`。[落库](../../app/persistence/assignments.py#L228) · [状态规则](../../app/domain/flow_policy.py#L54) · [活动记录](../../app/persistence/flows.py#L195) |
+| 首次需要增配目录时 | `ServerCallbacks`、`AssignmentStore`、`RepositoryDemand`、`ProvisionResult`、`WorkerStateCallbacks`、`WorkerRuntime`、`RepositoryWorkspaces`、`Inventory` | 领取循环前先查是否存在可为未绑定 INITIAL 增配目录的仓库需求。worker 收到 worker.provision 后准备目录、上报库存再回执。请求只指定仓库，未占用任何 Job；新目录仍需通过正常领取事务。已有绑定的 Job 42 继续等 X。[容量需求](../../app/persistence/assignments.py#L102) · [请求](../../app/controler/workers/callbacks.py#L355) · [上报顺序](../../app/worker/transport/state.py#L505) |
+
+**Job 42 怎样通过 SQL 筛选？**
+
+1. B 的连接先醒。查询限定 `owner.worker_id=B` 和当前连接 epoch；owner 须允许执行且状态为 online 或 busy，slot 须属于任务仓库、库存来自当前连接、`current_job_id` 为空。即使这些都满足，绑定中的 A/X/3 仍与 B 不符。B 可以领自己的其他 Job。
+2. A 的连接醒来。只有 X 仍上报代次 3 且空闲才匹配。Job 自身须为 queued，属于 Flow 的当前 Attempt，准备退避时间已到。普通编码还要求 Flow 可写、处于 queued/running/review、没有归档原因，所选编码后端受 A 支持，交付未关闭或合并，没有未确认的停止请求，也没有同 Flow 的其他资源作业仍在运行、占槽或等待应用结果。若是首次 INITIAL，可选未占用的目录，且要求 worker 未排空、该仓库绑定数低于上限。[共同条件](../../app/persistence/assignments.py#L65) · [槽位条件](../../app/persistence/assignments.py#L170)
+3. A 若有多个可领组合，按 Job 创建时间、Job ID、目录标识排序。事务按 worker ID、目录顺序锁定 workers 表中的行；对候选 Flow 使用 SKIP LOCKED，再以同一 Job 和目录重查。取得 Job 行锁后，首次 INITIAL 在此建立绑定；已有绑定的续跑沿用 A/X/3。需要时还把选定的编码后端写入 Attempt。[锁序](../../app/persistence/database.py#L292) · [排序、复查和绑定](../../app/persistence/assignments.py#L193)
+4. 事务将 Job 42 改为 running，写 A、token、X、3，更新租约并增加领取次数，同时写入槽位的 `current_job_id=42`。若无法恰好占用一个对应代次的空槽，事务报错回滚。成功返回后，ServerCallbacks 才启动准备任务；此刻尚未发送 worker.execute，执行类 Job 的 `dispatch_authorized_at` 和 `started_at` 仍为空。[提交归属](../../app/persistence/assignments.py#L257) · [领取后准备](../../app/controler/workers/callbacks.py#L339)
+
+**哪里有重复？** 唤醒会话、核对候选资格、提交占槽分别解决等待、匹配和并发归属。值得单独检查的是执行分支对同一 Job 行的读取：`_assign_coding` 已调用 `Database.lock_job`，随后 `_claim_job` 又经 `JobStore.get_job` 读取一次，并再次调用 `Database.lock_job`。这些调用都在同一事务内。Flow 加锁后的候选复查另有作用，它会重新核对连接、目录、Flow 和 Job 的联合条件。进入下一阶段的 `JobCoordinator` 使用已选定的 worker 和目录准备执行参数。[首次锁 Job](../../app/persistence/assignments.py#L205) · [共享领取方法](../../app/persistence/assignments.py#L228) · [准备参数](../../app/controler/workflow/coordinator.py#L84)
+
 ### 放大创建这一步：哪一层拿锁，哪一层开工？
 
 控制台和 CLI 直接调用 `FlowService.create_flow`，Issue 事件通过 `ControlService` 委托给同一方法。**Flow、首个 Attempt 和 INITIAL 一起提交**。下面按一次新 Issue 创建成功时的调用顺序展开。
