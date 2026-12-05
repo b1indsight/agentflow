@@ -140,6 +140,10 @@ flowchart TD
 | `ServerFileCallbacks` | Runtime 同时传入。文件回调可以唤醒 Session，也可直接发送回复。[构造](../../app/controler/runtime.py#L163) · [发送](../../app/controler/workers/files.py#L121) |
 | `ServerFlowCallbacks` | ServerCallbacks 创建子回调时继续传入。子回调直接用 Session 回复 Flow 搜索、工具调用和未匹配的请求。[传入](../../app/controler/workers/callbacks.py#L152) · [保存和发送](../../app/controler/workers/flow.py#L39) |
 
+**为什么由 ServerCallbacks 创建 Flow 回调？** worker 执行 Job 期间可能反向调用控制端，例如请求 `flow.open_pr`。处理这类请求要知道该 Job 是否仍属于当前分配、是否正在停止。ServerCallbacks 持有本连接的 `current` 和 `stopping`，构造子对象时传入 `validate_active` 和 `is_stopping` 两个可调用对象，供它在请求到达时读取最新状态。每条连接建一次，供该连接上的多个 Job 使用。[注入依赖](../../app/controler/workers/callbacks.py#L152) · [分配凭据核验](../../app/controler/workers/callbacks.py#L268)
+
+挂载时，父对象让子对象把 `flow.open_pr` 和 `server.search_flows` 注册到同一个 Dispatcher，并将 `on_unrouted` 设为兜底。消息到达后 Dispatcher 直接调用子对象的方法。以 `flow.open_pr` 为例，子对象核对分配凭据及 Job 所属 Flow，检查停止状态，调用 FlowToolService，随后在原连接上回复；写出回复前还会复查停止状态。这解释了当前的构造位置：父对象能提供实时分配状态，通信层只要求回调绑定到 Dispatcher，对谁创建处理器没有要求。[挂载](../../app/controler/workers/callbacks.py#L168) · [路由选择](../../app/communication/dispatch.py#L236) · [工具处理](../../app/controler/workers/flow.py#L62)
+
 其中 3 个业务回调都能调用底层 `Session.send`，实际写入共用该 Session 的发送锁。只统计 Runtime 的直接构造参数会漏掉 Flow 子回调。另有 `ConversationBroker` 和 `FileService` 在有请求时临时用 Session 作为计数键，请求结束后移除；这种引用的数量随请求变化。[发送锁](../../app/communication/session.py#L335) · [会话查询计数](../../app/controler/workers/conversation.py#L65) · [文件查询计数](../../app/controler/workers/files.py#L54)
 
 每条 worker 连接有一个 ServerCallbacks 实例。它保存这条连接上业务协议走到了哪一步，并据此调用存储层和工作流服务。判断状态归谁，可以看它需要存活多久，以及谁有权更新它。
