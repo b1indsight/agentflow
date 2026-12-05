@@ -109,7 +109,7 @@ flowchart TD
 
 | 源码顺序 | 条件与动作 |
 |---|---|
-| 1. 检查注册 | 已有 worker 记录，但注册尚未完成时，直接返回现有 `receive_deadline`。本轮到此结束。[入口](../../app/controler/workers/callbacks.py#L301) |
+| 1. 等待本次连接完成库存和恢复信息上报 | `assert self.worker is not None` 表示这条连接已有 worker 记录。`self.registered` 表示控制端已处理完这次握手的最后一页。还有分页时，poll 直接返回 `receive_deadline`，由 Gateway 继续接收消息。[入口](../../app/controler/workers/callbacks.py#L301) |
 | 2. 同步 skill 配置 | 支持 execute 且有待同步设置时，读取最新仓库，必要时发送 `worker.sync_skills`。以前配置过、现在已清空，会发送空来源。获取读凭据失败会记录日志并使用空 token；取凭据期间设置再次变化，则返回当前时间，让下一轮处理新设置。[配置同步](../../app/controler/workers/callbacks.py#L306) |
 | 3. 处理停止和会话归档 | 枚举该 worker 的待停止 Job。处于 `starting` 的本轮跳过；其余交给 `_begin_stop`，已在停止中的直接返回。新停止请求会取消同一 Flow 的后台准备、尝试重新排队，并发出 `worker.stop`。随后最多取一条待归档的 Amp thread 并发出归档调用。[停止处理](../../app/controler/workers/callbacks.py#L280) · [本轮顺序](../../app/controler/workers/callbacks.py#L323) |
 | 4. 处理之前领取的执行 Job | 扫描本连接的 `preparing`。准备任务已完成，且同一 Flow 在 `current` 和 `stopping` 中都没有记录，才取出结果并调用 `_on_prepared`。结果为 JobState 时重新排队或结束这次分配；结果为执行参数时，复核派发授权与工作区代次，记入 `current` 和 `starting`，登记预期回复，再发 `worker.execute`。[准备结果检查](../../app/controler/workers/callbacks.py#L328) · [实际发送](../../app/controler/workers/callbacks.py#L901) |
@@ -118,6 +118,10 @@ flowchart TD
 | 7. 决定下次最晚何时检查 | 若 `current` 为空、`inference_current` 为空且 `stopping` 为空，返回 `now + poll_interval`。仅有后台准备任务时也走此分支，任务完成可提前唤醒。否则，已到接收期限就抛出心跳超时；尚未到期则返回接收期限和下次轮询时间中较早者。[返回条件](../../app/controler/workers/callbacks.py#L347) |
 
 以 Job 42 为例，**领取发生在第 5 步，发送发生在后续某一轮的第 4 步**。第 5 步运行时，本轮对 `preparing` 的扫描已经结束。即使准备立刻完成，也要等连接循环再次检查；若同一 Flow 仍有执行回执或停止操作待处理，还要等它们清掉。这样准备较慢的编码 Job 期间，同一连接仍能处理推理。[慢准备与推理并行的测试](../../tests/test_worker_inference.py#L439)
+
+**为什么握手还没完成就有 ServerCallbacks？** worker 发来的第一条 `Register` 同时携带身份和第一页库存。入口核对身份后，Runtime 就为这条连接创建 ServerCallbacks，用它处理接下来的握手消息。Gateway 发布连接时，`on_published` 保存 worker 记录；随后 `on_opened` 处理第一页，之后才第一次进入 poll。[首包校验](../../app/controler/workers/transport.py#L97) · [创建对象](../../app/controler/runtime.py#L141) · [回调顺序](../../app/communication/gateway.py#L57)
+
+如果第一页就是最后一页，控制端核对默认工作区及已有 Job 的恢复记录，置 `registered=True`、调用 `worker_ready`，回复 `Registered(ready=True)`。第一次 poll 就能继续调度。如果还有下一页，控制端先回复 `Registered(ready=False)`；此时对象和 worker 记录都已存在，poll 暂缓派发，让连接循环继续收取 `Inventory`。最后一页通过检查后，同一个对象即可派发工作。这样重连时，尚在后续页里的执行记录有机会先被核对。[分页与就绪条件](../../app/controler/workers/callbacks.py#L219) · [worker 构造分页](../../app/worker/transport/state.py#L200)
 
 ### 放大创建这一步：哪一层拿锁，哪一层开工？
 
