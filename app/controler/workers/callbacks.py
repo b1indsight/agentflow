@@ -82,7 +82,7 @@ from app.controler.workflow.preparation import PreparationStale, PreparationStat
 from app.controler.workflow.results import ResultApplication
 from app.controler.workflow.tools import FlowToolService
 from app.domain.inference_models import InferenceFailure
-from app.domain.models import Job, JobKind, JobState, WorkerRecord
+from app.domain.models import Job, JobKind, JobState, WorkerRecord, WorkspaceInventory
 from app.github import GitHubError
 from app.persistence.assignments import AssignmentStore, PushCredentialScope
 from app.persistence.attempts import AttemptStore
@@ -222,19 +222,18 @@ class ServerCallbacks:
 
     async def _inventory(self, page: InventoryPage) -> None:
         """Register bounded pages without treating a missing item as release evidence."""
-        registering = not self.registered
-        if not registering and page.recoveries:
-            raise ProtocolViolation("recovery is only allowed during registration")
-        for item in page.inventory:
-            if registering:
-                if item.workspace in self._seen_workspaces:
-                    raise ProtocolViolation("duplicate workspace in registration")
-                self._seen_workspaces.add(item.workspace)
-            if not self.workers.report_workspace(self.worker_id, self.epoch, item):
-                raise ProtocolViolation("inventory conflicts with workspace ownership")
-        if not registering:
-            self.notify_jobs()
+        if self.registered:
+            if page.recoveries:
+                raise ProtocolViolation("recovery is only allowed during registration")
+            for item in page.inventory:
+                self._report_workspace(item)
             return
+
+        for item in page.inventory:
+            if item.workspace in self._seen_workspaces:
+                raise ProtocolViolation("duplicate workspace in registration")
+            self._seen_workspaces.add(item.workspace)
+            self._report_workspace(item)
         decisions = []
         pending = {intent.job_id: intent for intent in self.stops.pending_for_worker(self.worker_id)}
         for recovery in page.recoveries:
@@ -259,11 +258,14 @@ class ServerCallbacks:
                     await self._reject_missing_journal(job_id)
             self.registered = True
             self.workers.worker_ready(self.worker_id, self.epoch, self.register.inference)
-            self.notify_jobs()
         await self.session.send(Registered(
             **message_header(self.epoch), control="registered", payload=[],
             recoveries=decisions, ready=self.registered, heartbeat_interval=self.heartbeat_interval,
         ))
+
+    def _report_workspace(self, item: WorkspaceInventory) -> None:
+        if not self.workers.report_workspace(self.worker_id, self.epoch, item):
+            raise ProtocolViolation("inventory conflicts with workspace ownership")
 
     def _matches_current(self, job_id: int, token: str) -> bool:
         current = self.current.get(job_id)

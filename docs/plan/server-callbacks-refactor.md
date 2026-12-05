@@ -16,7 +16,7 @@
 
 | 对方 | ServerCallbacks 发起的操作 | 由对方负责的部分 |
 |---|---|---|
-| Session、Dispatcher、Gateway | 组装消息，调用 send，登记或清除预期回复；准备完成时 wake 当前 Session，库存或占用变化时经 notify_jobs 唤醒调度。 | Session 串行写入和收件确认；Dispatcher 关联回复；Runtime 将 notify_jobs 接到 Gateway.wake_all。[发送与派工](../../app/controler/workers/callbacks.py#L875) · [唤醒接线](../../app/controler/runtime.py#L149) |
+| Session、Dispatcher、Gateway | 组装消息，调用 send，登记或清除预期回复；准备完成时 wake 当前 Session，作业完成确认后经 notify_jobs 唤醒调度。 | Session 串行写入和收件确认；Dispatcher 关联回复；Runtime 将 notify_jobs 接到 Gateway.wake_all。[发送与派工](../../app/controler/workers/callbacks.py#L875) · [唤醒接线](../../app/controler/runtime.py#L149) |
 | WorkerStore、JobStore、AssignmentStore、StopStore、InferenceStore、SettingsStore | 登记连接及库存，读取 Job，领取、续租、记录启动和结果，核对派发授权与停止回执，查询推理取消条件、读取设置。 | 对应存储类读写持久事实并实施事务检查。连接对象保存当前交流进度，数据库保留跨重连仍须成立的归属和回执。[库存](../../app/controler/workers/callbacks.py#L223) · [领取](../../app/controler/workers/callbacks.py#L335) · [停止确认](../../app/controler/workers/callbacks.py#L688) |
 | JobCoordinator、ResultApplication | 后台准备执行参数、请求签发推送凭据、记录启动，持久化终态后触发结果应用。准备结束时还可能通过 coordinator.plugins 发出完成通知。 | Coordinator 准备工作内容与凭据，ResultApplication 推进结果对应的工作流变化。[准备](../../app/controler/workers/callbacks.py#L901) · [续签](../../app/controler/workers/callbacks.py#L555) · [结果应用](../../app/controler/workers/callbacks.py#L611) |
 
@@ -46,13 +46,9 @@
 
 **1. 握手后的库存有什么用？** 首包由 `on_opened` 交给 `_inventory`，后续所有 `Inventory` 经 `on_message` 进入同一方法。已就绪的 worker 收到 `worker.provision` 后，会先上报最新库存（可能只成功增配了一部分），再返回 `ProvisionResult`。控制端靠 `report_workspace` 将新目录登记到当前连接代次，领取事务才有对应的槽位可选。增配回复本身不登记槽位。[运行中上报](../../app/worker/transport/state.py#L505) · [接收入口](../../app/controler/workers/callbacks.py#L517) · [库存写入](../../app/persistence/workers.py#L94)
 
-三个阶段判断分别保护不同动作：第 226 行拒绝运行中夹带恢复记录的消息，发生在任何库存写入之前；第 229 行只在握手期间跨页查重，运行中的全量上报允许已有目录再次出现；第 235 行在运行中库存写入后唤醒调度并返回，跳过恢复、末页核对和 Registered 回复。重构可以在入口区分“注册页”和“运行中库存更新”，共用逐项登记；两条路径的校验顺序仍须保留。[三个分支](../../app/controler/workers/callbacks.py#L223-L237)
+方法在入口按连接是否就绪分流。运行中的更新先拒绝夹带恢复记录的消息，再逐项登记库存并返回。注册页按槽位 ID 跨页查重，遇到重复条目即拒绝握手；通过检查的条目与运行中库存共用同一项归属校验。随后才处理恢复记录与末页核对。[阶段分支](../../app/controler/workers/callbacks.py#L223)
 
-**同一注册过程中，重复一项库存能否直接去重？** 目前按 `workspace`（槽位 ID）判重，同页和跨页都适用。只要 ID 再出现就拒绝握手，即使两个条目完全相同。从容量计算看，接受完全相同的条目是可行的：对同一个 worker 和槽位，存储层按 `(worker_id, workspace)` 更新已有行的 `inventory_epoch`，不会产生第二个可领取的目录。当前规则额外约束了 worker 发来的清单：同一次快照中一个槽位只能出现一次。[握手查重](../../app/controler/workers/callbacks.py#L228) · [存储层校验和写入](../../app/persistence/workers.py#L94)
-
-讨论中的选择是允许相同条目重复，同时拒绝同一 ID 的矛盾描述。例如两个条目把槽位 X 分别归到仓库 A 和 B，若只凭 ID 跳过第二项，就会掩盖冲突。若要区分两种情况，可以在这次握手中按 ID 保存首项再比较完整条目。现有集合只保存 ID，同时承担末页核对默认槽位的用途。此建议仅针对库存条目；一页还可能携带独立的恢复记录和末页标记，应继续处理。[末页检查](../../app/controler/workers/callbacks.py#L238)
-
-**2. 为什么调用 notify_jobs？** Runtime 将它绑定为本进程的 `Gateway.wake_all`。运行中每处理一页库存（第 236 行），以及握手末页置为就绪并发布推理能力后（第 262 行），都提醒当前已发布的会话提前轮询。前者可能新增可用目录，后者可能新增可用执行者；中间注册页不会触发这里的通知。周期轮询仍可发现这些变化，增配回复的处理也会唤醒本连接。这里广播的作用是降低发现延迟；现有代码没有比较库存是否实际改变。是否需要每页唤醒所有连接，是与库存写入正确性分开的调度问题。[接线](../../app/controler/runtime.py#L157) · [广播](../../app/communication/gateway.py#L90) · [定时轮询](../../app/controler/workers/callbacks.py#L347) · [增配完成](../../app/controler/workers/callbacks.py#L378)
+**2. 库存处理何时唤醒调度？** 库存更新和握手末页完成时均不调用 `notify_jobs()`。Gateway 在打开连接后进入轮询，增配回复的处理会唤醒本连接，定时轮询也会重新检查可领取的工作。其他会话发现变化的时间取决于它们下次被唤醒或轮询的时间。[连接循环](../../app/communication/gateway.py#L64) · [调度与增配](../../app/controler/workers/callbacks.py#L335)
 
 **3. receipt_request 查的是什么？** 它按 worker ID 和停止请求 ID 从 `execution_stops` 读取原始 `StopIntent`，返回一条记录或 None；查询本身不写状态。`_inventory` 先按 Job ID 查这个 worker 未确认的停止请求，未命中且恢复记录带有 `stop_request_id` 时才做第二次查询。第二次查询没有状态过滤，所以能取回已确认的请求。例如控制端已确认停止，但断线时 worker 还留有未获最终确认的停止回执；重连可以沿用原请求和凭据，经 `_begin_stop` 对账。两次都没找到则走普通的 `_recover`。[两个查询的 SQL](../../app/persistence/stops.py#L103-L117) · [调用分支](../../app/controler/workers/callbacks.py#L239-L252) · [回执丢失的重连场景](../../tests/test_stop_protocol.py#L591)
 
