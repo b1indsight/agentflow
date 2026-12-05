@@ -86,3 +86,25 @@ control 决定本轮允许的动作，并在涉及已有 PR 或评审时附上�
 同一 attempt 内重试时，control 将已知的失败阶段、原因和本轮请求写入 `task_content`。例如：「上次修改已提交，推送因远端分支有新提交被拒绝。请检查原工作区和远端分支，保留双方工作后完成交付。」若上次只知道执行中断，正文就只陈述中断，提交和推送状态由 agent 核实。
 
 worker 从绑定的工作区和会话启动本轮。agent 检查现场后决定是否拉取、何时整合远端提交；如果上次推送已经成功，可以直接核对现有交付。worker 按本轮目的核验结果，涉及代码交付时仍检查目标分支、远端提交和工作区状态。
+
+### 005 · 统一返回对象（字段取舍与待审草案）
+
+统一的编码结果移除 `kind`、`previous_session_id`、`session_generation`、顶层 `mode` 和 `clean_worktree`。同一 attempt 用派发绑定核对返回的 `session_id`。对于需要干净工作区的交付，worker 检查通过才返回成功。旧协议用 `kind` 解码编码、初始化和归档等结果；新收件端应按作业绑定选择结果类型，并保留旧回执解码与原摘要校验。[协议与回执](../../app/contracts/protocol.py)
+
+**拟议的两层接口。** agent 提供一份结构化输出，worker 解析后将其作为 `output` 随执行结果发送。以下是字段草图，方括号表示条件字段。
+
+```text
+agent → worker    output: summary, addressed[], deferred[], needs_clarification[]
+worker → control  envelope: job_id, assignment_token
+                  result: session_id, exit_code, output?, failure_stage?, failure_detail?,
+                          workspace_diff?, branch?, commit_sha?, remote_sha?, pushed,
+                          [baseline_sha], [delivery_receipt | input_request]
+```
+
+- 首次编码、网页追加、评审回答共用 `summary`。没有对应事项时三个列表为空。每项 `addressed` 带 item_id、version、comment_id、note，每项 `deferred` 带同样的身份字段和 reason。control 用 job 找到派发时冻结的反馈，校验归属、版本与重复项；建议省去回传的 `feedback_refs`。旧 coding 的成功输出只有摘要和后端，读取时可补空列表；旧 revision 的三个列表继续按原义读取。旧 `last_message` 留作原始执行记录，成功路径消费解析后的 `output`，解析失败记录失败原因。
+- `needs_clarification` 是随摘要交付的问题列表。`input_request` 是等待输入工具产生的请求文本，会触发 Flow 进入等待。例如已处理一条评审意见，同时询问另一条意见的适用范围，可以随正常答复返回问题列表；必须先取得用户决定才能继续时，使用等待输入工具。同一回执中等待输入与创建 PR 互斥。
+- `job_id` 已在信封内。control 从 job 取得 flow_id、attempt_id 及可选的反馈批次。若为诊断同时携带这些 ID，必须与派发快照一致。建议只回传一份 job_id，普通编码无需 batch_id。
+- `pushed` 仅作标志。交付仍以目标分支与经核验的提交为准；无新提交也可能完成一轮。建议 PR 交付只回传 `delivery_receipt`（prepared 或 opened），control 按 job 及有效派发绑定找到唯一匹配的已持久化 open_pr 调用，核对回执及交付版本。匹配缺失或有歧义时不能据此登记交付。工具账本内部继续用 call_id 处理重复调用。[现有回执核验](../../app/controler/workflow/initial.py)
+- **VCS 归属（建议）。** 现有协议由 agent 声明 git 或 jj，worker 据此核验。建议在 attempt 首次确定并验证所用后端后绑定它；首次确定前仍需传递选择，后续轮次可由派发绑定读取。草图中的通用输出省略后端字段以此为前提。旧记录没有绑定时仍需接受并验证旧输出中的后端。
+- **调用记录（待审）。** 旧 `invocations` 逐次记录 resume/fallback、会话、退出码、失败原因及凭据过期后的续接。旧控制器据此核验会话替换、恢复过程，并结合 last_message 判断上次指令是否曾交给 agent。建议将明细留在 worker 执行日志；若 control 仍需决定是否重送原指令，失败回执需能区分确认未执行、已经执行和状态未知。回执丢失或缺少日志时保留未知状态。[旧收件校验](../../app/controler/workflow/revisions.py) · [重试派发](../../app/controler/workflow/service.py)
+- **远端基线（待审）。** 若 control 要独立核验本次交付保留了本轮开始时的远端历史，需取得当时观察的 SHA。建议只在更新已有分支时携带 `baseline_sha`，或引用按 job 保存的同一次观察值；只读回答无需该字段。此前确认的 `previous_head_sha` 表示上次登记的交付，两轮之间可能有外部推送。[远端核验](../../app/controler/workflow/revisions.py)
