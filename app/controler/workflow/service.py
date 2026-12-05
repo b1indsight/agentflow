@@ -343,8 +343,8 @@ class ControlService:
             self.flows.using(tx).transition(flow, FlowEvent.RETRY_REQUESTED)
             self._retry_revision(tx, flow, failed, notes)
         elif delivery.state is DeliveryState.WAITING:
-            AttemptService(tx).enqueue_coding_job(
-                flow, branch=delivery.branch, claimed_messages=notes,
+            AttemptService(tx).enqueue_coding(
+                flow, branch=delivery.branch, pending_inputs=notes,
                 payload={"agent_task_request_id": request_id},
             )
         else:
@@ -488,7 +488,7 @@ class ControlService:
                             if failed_job is not None or not AttemptService(tx).retry_failed_naming(fresh):
                                 AttemptService(tx).enqueue_initial(fresh, payload)
                         elif kind is JobKind.CODING and delivery is not None:
-                            AttemptService(tx).enqueue_coding_job(fresh, branch=delivery.branch, payload=payload)
+                            AttemptService(tx).enqueue_coding(fresh, branch=delivery.branch, payload=payload)
                         else:
                             jobs_tx.enqueue_job(fresh, kind, payload=payload)
         if fresh.state is FlowState.ARCHIVED and delivery is not None and delivery.state is DeliveryState.MERGED:

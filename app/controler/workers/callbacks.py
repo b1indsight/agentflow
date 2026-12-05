@@ -218,10 +218,10 @@ class ServerCallbacks:
 
     async def on_opened(self) -> None:
         self.receive_deadline = asyncio.get_running_loop().time() + self.heartbeat_timeout
-        await self._inventory(self.register)
+        await self._handle_inventory_page(self.register)
 
-    async def _inventory(self, page: InventoryPage) -> None:
-        """Register bounded pages without treating a missing item as release evidence."""
+    async def _handle_inventory_page(self, page: InventoryPage) -> None:
+        """Apply a live workspace update or acknowledge a page of the registration handshake."""
         if self.registered:
             if page.recoveries:
                 raise ProtocolViolation("recovery is only allowed during registration")
@@ -234,34 +234,52 @@ class ServerCallbacks:
                 raise ProtocolViolation("duplicate workspace in registration")
             self._seen_workspaces.add(item.workspace)
             self._report_workspace(item)
-        decisions = []
+
+        decisions = await self._reconcile_reported_executions(page.recoveries)
+        if page.inventory_complete:
+            await self._finish_worker_registration()
+
+        await self.session.send(Registered(
+            **message_header(self.epoch), control="registered", payload=[],
+            recoveries=decisions, ready=self.registered, heartbeat_interval=self.heartbeat_interval,
+        ))
+
+    async def _reconcile_reported_executions(self, recoveries: list[RecoveryDescriptor]) -> list[RecoveryDecision]:
+        """Resume stop handshakes before considering a reported execution for recovery."""
+        if not recoveries:
+            return []
+
+        decisions: list[RecoveryDecision] = []
         pending = {intent.job_id: intent for intent in self.stops.pending_for_worker(self.worker_id)}
-        for recovery in page.recoveries:
+        for recovery in recoveries:
             if recovery.job_id in self._seen_recoveries:
                 raise ProtocolViolation("duplicate execution in registration")
             self._seen_recoveries.add(recovery.job_id)
+
             stop = pending.get(recovery.job_id)
             if stop is None and recovery.stop_request_id is not None:
                 stop = self.stops.receipt_request(self.worker_id, recovery.stop_request_id)
             if stop is not None:
                 await self._begin_stop(stop)
-            else:
-                decision = await self._recover(recovery)
-                if decision is not None:
-                    decisions.append(decision)
-        if page.inventory_complete:
-            if self.register.workspace not in self._seen_workspaces:
-                raise ProtocolViolation("default inference workspace was not reported")
-            for workspace in self.workers.list_workspaces(self.worker_id):
-                job_id = workspace.current_job_id
-                if job_id is not None and job_id not in self._seen_recoveries:
-                    await self._reject_missing_journal(job_id)
-            self.registered = True
-            self.workers.worker_ready(self.worker_id, self.epoch, self.register.inference)
-        await self.session.send(Registered(
-            **message_header(self.epoch), control="registered", payload=[],
-            recoveries=decisions, ready=self.registered, heartbeat_interval=self.heartbeat_interval,
-        ))
+                continue
+
+            decision = await self._recover(recovery)
+            if decision is not None:
+                decisions.append(decision)
+        return decisions
+
+    async def _finish_worker_registration(self) -> None:
+        """Check the complete inventory before marking this connection ready for work."""
+        if self.register.workspace not in self._seen_workspaces:
+            raise ProtocolViolation("default inference workspace was not reported")
+
+        for workspace in self.workers.list_workspaces(self.worker_id):
+            job_id = workspace.current_job_id
+            if job_id is not None and job_id not in self._seen_recoveries:
+                await self._reject_missing_journal(job_id)
+
+        self.registered = True
+        self.workers.worker_ready(self.worker_id, self.epoch, self.register.inference)
 
     def _report_workspace(self, item: WorkspaceInventory) -> None:
         if not self.workers.report_workspace(self.worker_id, self.epoch, item):
@@ -518,7 +536,7 @@ class ServerCallbacks:
 
     async def on_message(self, message: WorkerMessageUnion) -> None:
         if isinstance(message, Inventory):
-            await self._inventory(message)
+            await self._handle_inventory_page(message)
         elif isinstance(message, Heartbeat) and self._inference_heartbeat(message):
             self.assignments.heartbeat_assignment(
                 message.job_id, self.worker_id, message.assignment_token, self.epoch,

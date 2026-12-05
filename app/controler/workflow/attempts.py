@@ -89,10 +89,8 @@ class AttemptService:
         if delivery is None:
             self.enqueue_naming(flow, content)
         else:
-            self.enqueue_coding_job(
-                flow, branch=delivery.branch, initial=initial,
-                issue_content=content if flow.issue_number is not None else None,
-            )
+            self.enqueue_coding(flow, branch=delivery.branch, initial=initial,
+                                issue_content=content if flow.issue_number is not None else None)
 
     def check_execution_binding(self, flow: Flow, job: Job | None = None) -> None:
         execution = self._flows.get_flow_execution(flow.id)
@@ -113,64 +111,47 @@ class AttemptService:
             raise AttemptTaskUnavailable("Coding task no longer matches its workspace")
         return task
 
-    def enqueue_coding_job(
-        self,
-        flow: Flow,
-        *,
-        branch: str,
-        initial: Job | None = None,
-        payload: dict | None = None,
-        issue_content: str | None = None,
-        claimed_messages: list[str] | None = None,
+    def enqueue_coding(
+        self, flow: Flow, *, branch: str, initial: Job | None = None, payload: dict | None = None,
+        issue_content: str | None = None, pending_inputs: list[str] | None = None,
     ) -> Job:
-        """Freeze the coding task and queue it under the caller's Flow lock.
-
-        Pass claimed_messages when the caller already took this Attempt's pending input.
-        """
+        """Build a complete coding assignment and consume its inputs under the caller's Flow lock."""
         self.check_execution_binding(flow)
         attempt = self._attempts.get_current_attempt(flow)
         if attempt.delivery is None or attempt.delivery.base_branch is None:
             attempt.delivery = self._attempts.bind_delivery(attempt.id, branch, base_branch=flow.base_branch)
-
-        job_payload = dict(payload or {})
-        if initial is not None:
-            initial_payload = initial.payload or {}
-            for key in ("owner_messages", "agent_task_request_id"):
-                if key in initial_payload:
-                    job_payload[key] = initial_payload[key]
-
         inputs = AgentInputStore(self._database)
-        if claimed_messages is None:
-            claimed_messages = inputs.take(flow)
-        owner_messages = [*job_payload.get("owner_messages", []), *claimed_messages]
-
-        if "coding" in job_payload:
-            # The retry snapshot already includes the earlier owner messages.
-            original = CodingTask.model_validate(job_payload["coding"])
-            task_content = "\n\n".join([original.task_content, *claimed_messages])
+        details = dict(payload or {})
+        if initial is not None:
+            setup = initial.payload or {}
+            details.update({k: setup[k] for k in ("owner_messages", "agent_task_request_id") if k in setup})
+        notes = details.get("owner_messages", [])
+        # A continuation has already claimed its inputs under this same Flow lock.
+        pending = inputs.take(flow) if pending_inputs is None else pending_inputs
+        if "coding" in details:
+            # Retry the original instructions, including notes already captured by that job.
+            original = CodingTask.model_validate(details["coding"])
+            text = "\n\n".join([original.task_content, *pending])
         else:
-            if flow.issue_number is None:
-                content = flow.task_content
-            elif initial is not None:
-                content = issue_content
-                job_payload["issue_content"] = issue_content
-            else:
-                content = self._jobs.coding_issue_content(attempt.id)
+            content = flow.task_content
+            if flow.issue_number is not None:
+                if initial is not None:
+                    content = issue_content
+                    details["issue_content"] = content
+                else:
+                    content = self._jobs.coding_issue_content(attempt.id)
             if content is None:
                 raise AttemptTaskUnavailable("Coding requires the saved Issue content")
-            task_content = "\n\n".join([content, *owner_messages])
-
-        task = self._build_coding_task(
-            flow, attempt, task_content=task_content, images=inputs.images_for(flow.id, task_content),
+            text = "\n\n".join([content, *notes, *pending])
+        task = self.prepare_coding(
+            flow, attempt, task_content=text, images=inputs.images_for(flow.id, text),
         )
-        job_payload.update(coding=task.model_dump(mode="json"), owner_messages=owner_messages)
-        return self._jobs.enqueue_job(
-            flow, JobKind.CODING, job_payload,
-            source_job_id=initial.id if initial else None, source_key="coding" if initial else None,
-        )
+        details.update(coding=task.model_dump(mode="json"), owner_messages=[*notes, *pending])
+        return self._jobs.enqueue_job(flow, JobKind.CODING, details, source_job_id=initial.id if initial else None,
+                                      source_key="coding" if initial else None)
 
     @staticmethod
-    def _build_coding_task(
+    def prepare_coding(
         flow: Flow, attempt: Attempt, *, task_content: str, images: list[str],
     ) -> CodingTask:
         """Build the worker input from the prepared Attempt and this dispatch's user content."""

@@ -222,9 +222,8 @@ class ResultApplication:
                         initial = self.jobs.using(tx).latest_initial(flow.required_attempt_id)
                         if initial is None or initial.state is not JobState.DONE:
                             raise ValueError("Naming requires completed workspace initialization")
-                        AttemptService(tx).enqueue_coding_job(
-                            flow, branch=branch_slug, initial=initial, issue_content=issue_content,
-                        )
+                        AttemptService(tx).enqueue_coding(flow, branch=branch_slug, initial=initial,
+                                                         issue_content=issue_content)
         if applied and current.state in (JobState.DONE, JobState.FAILED):
             emit_hook(self.plugins, "on_job_finished", job=current, state=current.state, flow=None)
         return current.state
