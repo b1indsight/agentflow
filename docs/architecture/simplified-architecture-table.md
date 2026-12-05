@@ -119,7 +119,11 @@ flowchart TD
 
 以 Job 42 为例，**领取发生在第 5 步，发送发生在后续某一轮的第 4 步**。第 5 步运行时，本轮对 `preparing` 的扫描已经结束。即使准备立刻完成，也要等连接循环再次检查；若同一 Flow 仍有执行回执或停止操作待处理，还要等它们清掉。这样准备较慢的编码 Job 期间，同一连接仍能处理推理。[慢准备与推理并行的测试](../../tests/test_worker_inference.py#L439)
 
-**为什么握手还没完成就有 ServerCallbacks？** worker 发来的第一条 `Register` 同时携带身份和第一页库存。入口核对身份后，Runtime 就为这条连接创建 ServerCallbacks，用它处理接下来的握手消息。Gateway 发布连接时，`on_published` 保存 worker 记录；随后 `on_opened` 处理第一页，之后才第一次进入 poll。[首包校验](../../app/controler/workers/transport.py#L97) · [创建对象](../../app/controler/runtime.py#L141) · [回调顺序](../../app/communication/gateway.py#L57)
+**连接注册和 hook 由谁负责？** worker 首包 `Register` 携带身份和第一页库存。入口核对身份，Runtime 创建 ServerCallbacks，并以 worker ID 作为 `peer_id` 调用 `Gateway.serve`。从这里开始，连接注册和 hook 的调用顺序都由 `app/communication` 管理。[首包校验](../../app/controler/workers/transport.py#L97) · [接入 Gateway](../../app/controler/runtime.py#L141)
+
+1. **绑定 hook。** Gateway 创建 Dispatcher，依次调用传入对象的 `bind(routes)`。ServerCallbacks 通过 `routes.configure` 提供 `published`、`opened`、`poll` 等实现。Gateway 随后冻结路由；此时 hook 已装好，连接尚待发布。[绑定顺序](../../app/communication/gateway.py#L49) · [业务 hook](../../app/controler/workers/callbacks.py#L176)
+2. **发布连接。** `Gateway.register` 为 peer ID 保存本次 Session 和 Dispatcher，替换连接时先等待旧连接关闭，再设 `Registration._published=True`。从此 `Gateway.get(worker_id)` 可以返回本次连接及其路由。它的判断条件是网关开放、登记存在、已发布且 Session 未关闭。[发布](../../app/communication/gateway.py#L95) · [get 的完整条件](../../app/communication/gateway.py#L133)
+3. **驱动业务 hook。** 发布成功后，Gateway 调用 `published`，等待 `opened`，再进入 `prepare → poll → next_event` 循环。ServerCallbacks 在 `on_published` 写入 worker 连接记录，在 `on_opened` 处理第一页库存。Gateway 此时已能路由后续库存消息，所以连接可以处于“可路由、待完成库存核对”的状态。[调用顺序](../../app/communication/gateway.py#L57) · [两个 hook 的实现](../../app/controler/workers/callbacks.py#L211)
 
 如果第一页就是最后一页，控制端核对默认工作区及已有 Job 的恢复记录，置 `registered=True`、调用 `worker_ready`，回复 `Registered(ready=True)`。第一次 poll 就能继续调度。如果还有下一页，控制端先回复 `Registered(ready=False)`；此时对象和 worker 记录都已存在，poll 暂缓派发，让连接循环继续收取 `Inventory`。最后一页通过检查后，同一个对象即可派发工作。这样重连时，尚在后续页里的执行记录有机会先被核对。[分页与就绪条件](../../app/controler/workers/callbacks.py#L219) · [worker 构造分页](../../app/worker/transport/state.py#L200)
 
