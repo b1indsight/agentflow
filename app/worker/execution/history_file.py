@@ -5,12 +5,21 @@ import stat
 from pathlib import Path
 from typing import BinaryIO
 
+from pydantic import Field
+
 from app.contracts.conversation import ConversationFailure, HistoryItem
 from app.worker.execution.prompts import history_text
 
 MAX_LINE = 256 * 1024
 MAX_SCAN = 8 * 1024 * 1024
 MAX_PAGE = 256 * 1024
+MAX_LOCAL_FILES = 16
+
+
+class LocalFileItem(HistoryItem):
+    """Only worker-generated spans may register files from non-Markdown content."""
+
+    file_spans: dict[tuple[int, int], Path] = Field(exclude=True)
 
 
 def fit_history_item(item: HistoryItem, budget: int = MAX_PAGE) -> int:
