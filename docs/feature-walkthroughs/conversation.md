@@ -79,6 +79,6 @@ Content-Type: application/json
 
 这次 GET 会等待远端一页：[HTTP 入口](../../app/controler/api.py#L141-L160)调用 `ConversationService.read(flow_id, cursor, limit)`，由控制端拆开游标、确定本页属于哪个 Attempt，再把**单个** session ID、内部游标和条数发给[对应 worker 的 `ConversationBroker.query`](../../app/controler/workers/conversation.py#L48-L77)。worker [异步处理 `worker.history`](../../app/worker/transport/business.py#L53-L62)，[`read_history`](../../app/worker/runtime.py#L268-L278)在后台线程读取 Amp 或 Codex 的原始记录，返回 `HistoryPage`。控制端[给记录加回 Attempt、session 和代次并生成下一页游标](../../app/controler/workers/conversation.py#L183-L226)。因此「读完这个 session」与「读完这个 Flow」可以同时得到不同答案。
 
-如果 Codex 工具回包带内嵌截图，续页可以返回同一 `call_id` 的 `view_image` 结果。检查正文的 `files` 并按需请求 `/api/files/…`；历史页不下载截图，仍用同一个 `next_cursor` 向后读。文件已无法读取时，仍可继续看后面的会话。[文件与分页回归](../../tests/test_history_file_links.py)
+如果 Codex 工具回包带内嵌截图，续页可以返回同一 `call_id` 的 `view_image` 结果。检查正文的 `files` 并按需请求 `/api/files/…`；历史页不传截图字节，仍用同一个 `next_cursor` 向后读。链接读取的是 Worker 登记的本机缓存，原 rollout 改动不会改写已登记的图片。缓存清理后可刷新历史重新登记；读不到图片时，仍可继续看后面的会话。[文件与分页回归](../../tests/test_history_file_links.py)
 
 遇到 `409 cursor_invalid`（例如已读源被替换），清空这次分页结果，不带游标重新开始。遇到 503 `query_busy`、末尾 Worker 暂时离线或 504 `query_timeout`，等待后重试同一页即可；不必点击任务的「重试」或「重新开工」。如果离线的是历史 Worker 且后面还有会话，旧页会以 `worker_unavailable` 标出缺口，仍可继续读新会话。`flow_read_only` 则表示只能读已保存活动，重连 Worker 无法解除这项限制。[历史 Worker 离线与页尾轮询测试](../../tests/test_single_session_history.py#L63-L105) · [游标失效测试](../../tests/test_conversation_history.py#L95-L108) · [只读 Flow 的边界测试](../../tests/test_console_sync.py#L41-L67)

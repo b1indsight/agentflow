@@ -192,7 +192,7 @@ async def link_history(
                                  for (start, end), path in _destinations(part).items()})
         else:
             destinations.append(_destinations(text) if item.kind == "message" and item.role == "assistant" else {})
-    paths: dict[Path | AmpAttachment | str, None] = dict.fromkeys(
+    paths: dict[Path | AmpAttachment, None] = dict.fromkeys(
         path for spans in destinations for path in spans.values()
     )
     for item in page.items:
@@ -200,10 +200,10 @@ async def link_history(
             paths.update(dict.fromkeys(item.images.values()))
     # Relative candidates must not exhaust the existing budget for explicit files.
     selected = sorted(paths, key=lambda path: isinstance(path, Path) and not path.is_absolute())[:MAX_LOCAL_FILES]
-    links: dict[Path | AmpAttachment | str, str] = {}
+    links: dict[Path | AmpAttachment, str] = {}
     slots = asyncio.Semaphore(4)
 
-    async def register_one(path: Path | AmpAttachment | str) -> None:
+    async def register_one(path: Path | AmpAttachment) -> None:
         async with slots:
             try:
                 source: Path | str

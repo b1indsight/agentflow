@@ -282,21 +282,24 @@ async def test_codex_view_image_result_transfers_only_registered_links(store, re
         result.session_id = SESSION
         return result
 
-    codex = CodexAgent()
     monkeypatch.setattr(agent, "finish", finish_session)
-    monkeypatch.setattr(agent, "register_file", codex.register_file)
-    monkeypatch.setattr(agent, "read_file", codex.read_file)
     async with remote_connection(runtime, worker):
         await wait_until(lambda: store.attempts.get_current_attempt(flow).codex_session_id == SESSION)
         first = await runtime.conversations.read(flow.id, None, 1)
         assert first.items[0].content.name == "exec"
-        second = await runtime.conversations.read(flow.id, first.next_cursor, 1)
+        second, concurrent = await asyncio.gather(
+            runtime.conversations.read(flow.id, first.next_cursor, 1),
+            runtime.conversations.read(flow.id, first.next_cursor, 1),
+        )
+        assert concurrent == second
         viewed, = second.items
         assert (viewed.kind, viewed.call_id, viewed.content.name) == ("tool_result", "screens", "view_image")
-        assert len(second.model_dump_json().encode()) < 2048
-        assert "data:image" not in second.model_dump_json()
+        wire = second.model_dump_json()
+        assert len(wire.encode()) < 2048
+        assert "data:image" not in wire and str(worker.settings.worker_root) not in wire
         body = json.loads(viewed.content.text)
         assert body["text"] == "Script completed\n[image]"
+        assert [file["name"] for file in body["files"]] == ["image-1.png", "image-2.png"]
         for file, expected in zip(body["files"], images, strict=True):
             assert file["url"].startswith("/api/files/")
             assert await runtime.files.read(file["url"].removeprefix("/api/files/")) == expected
@@ -305,11 +308,13 @@ async def test_codex_view_image_result_transfers_only_registered_links(store, re
         assert tail.items[0].content.text == "after screenshots"
         assert not tail.has_more
         assert path.read_bytes() == original
-        # A different image at the same offset must not change what an old link can read.
+        # Cached links keep their original bytes even when the rollout no longer has that image.
         path.write_bytes(original.replace(inline[0].encode(), inline[1].encode(), 1))
         old_link = body["files"][0]["url"].removeprefix("/api/files/")
-        with pytest.raises(FileFailure, match="file_changed"):
-            await runtime.files.read(old_link)
+        assert await runtime.files.read(old_link) == images[0]
+        refreshed = await runtime.conversations.read(flow.id, first.next_cursor, 1)
+        files = json.loads(refreshed.items[0].content.text)["files"]
+        assert [file["url"] for file in files] == [body["files"][1]["url"]] * 2
 
 
 @pytest.mark.parametrize("relative", [False, True])

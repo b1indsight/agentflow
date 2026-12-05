@@ -8,10 +8,10 @@ import json
 import os
 import threading
 from pathlib import Path
-from typing import BinaryIO, Literal
+from tempfile import NamedTemporaryFile
+from typing import BinaryIO
 
 import ijson
-from pydantic import BaseModel, ConfigDict, Field
 
 from app.contracts.conversation import (
     ConversationContent,
@@ -19,7 +19,6 @@ from app.contracts.conversation import (
     HistoryItem,
     HistoryPage,
     HistoryQuery,
-    SessionId,
 )
 from app.contracts.files import MAX_FILE_BASE64, MAX_FILE_BYTES, FileFailure
 from app.contracts.input_images import decode_image
@@ -52,18 +51,6 @@ _TOOL_RESULTS = frozenset({"function_call_output", "custom_tool_call_output"})
 _MAX_VIEW_IMAGES = 16
 
 
-class CodexHistoryImage(BaseModel):
-    """A worker-private file identity for one raster block and its original digest."""
-
-    model_config = ConfigDict(frozen=True, extra="forbid")
-    kind: Literal["codex_history_image"] = "codex_history_image"
-    session_id: SessionId
-    offset: int = Field(ge=0)
-    block: int = Field(ge=0)
-    name: str
-    digest: str
-
-
 def _image_url(block: object) -> str | None:
     if isinstance(block, dict) and block.get("type") == "input_image":
         url = block.get("image_url")
@@ -79,6 +66,25 @@ def _decode_view_image(url: str) -> tuple[str, bytes]:
     if len(data) > MAX_FILE_BYTES:
         raise ValueError("image exceeds file limit")
     return kind, data
+
+
+def _cache_image(directory: Path, extension: str, data: bytes) -> Path:
+    """Publish the complete image without replacing an inode that a link already references."""
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if directory.is_symlink():
+        raise OSError("image cache directory is a symlink")
+    path = directory / f"{hashlib.sha256(data).hexdigest()}.{extension}"
+    if not path.exists():
+        with NamedTemporaryFile(dir=directory) as temporary:
+            temporary.write(data)
+            temporary.flush()
+            try:
+                os.link(temporary.name, path)
+            except FileExistsError:
+                pass  # Another history read may have published these same bytes.
+    if path.is_symlink() or not path.is_file():
+        raise OSError("cached image is not a regular file")
+    return path
 
 
 def _large_checkpoint(raw: bytes) -> dict:
@@ -229,8 +235,9 @@ class CodexHistory:
     explicit placeholders. Each page scans at most 8 MiB of complete lines.
     """
 
-    def __init__(self, root: Path | None = None) -> None:
+    def __init__(self, root: Path | None = None, *, image_cache: Path | None = None) -> None:
         self.root = (root or Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex")))).resolve()
+        self._image_cache = image_cache.absolute() if image_cache is not None else None
         self._reads = threading.BoundedSemaphore(2)
 
     def query(self, query: HistoryQuery) -> HistoryPage:
@@ -280,38 +287,6 @@ class CodexHistory:
         if not isinstance(cwd, str) or not Path(cwd).is_absolute():
             raise FileFailure("file_unreadable")
         return Path(cwd)
-
-    def read_image(self, image: CodexHistoryImage) -> bytes:
-        """Serve registered original bytes on demand, even if the workspace file changed."""
-        try:
-            path = self._path(image.session_id)
-            if path is None:
-                raise FileFailure("file_not_found")
-            with open_history_file(self.root, path) as file:
-                self._read_metadata(file, image.session_id)
-                if image.offset < file.tell():
-                    raise FileFailure("file_changed")
-                file.seek(image.offset - 1)
-                if file.read(1) != b"\n":
-                    raise FileFailure("file_changed")
-                raw = file.readline(MAX_SCAN + 1)
-            if len(raw) > MAX_SCAN or not raw.endswith(b"\n"):
-                raise FileFailure("file_changed")
-            row = json.loads(raw)
-            payload = row["payload"]
-            if row["type"] != "response_item" or payload["type"] not in _TOOL_RESULTS:
-                raise FileFailure("file_changed")
-            url = _image_url(payload["output"][image.block])
-            if url is None:
-                raise FileFailure("file_changed")
-            _, data = _decode_view_image(url)
-        except FileNotFoundError:
-            raise FileFailure("file_not_found") from None
-        except (ConversationFailure, OSError, ValueError, TypeError, IndexError, KeyError):
-            raise FileFailure("file_unreadable") from None
-        if hashlib.sha256(data).hexdigest() != image.digest:
-            raise FileFailure("file_changed")
-        return data
 
     def initial_model_settings(self, session_id: str) -> AgentModelSettings | None:
         """Read the actual first turn, including for sessions created before model pinning."""
@@ -422,8 +397,7 @@ class CodexHistory:
         preview = file.readline(limit + 1)
         return len(preview) > limit or preview.endswith(b"\n")
 
-    @staticmethod
-    def _item(row: dict, session_id: str, offset: int, file: BinaryIO) -> tuple[HistoryItem | None, bool]:
+    def _item(self, row: dict, session_id: str, offset: int, file: BinaryIO) -> tuple[HistoryItem | None, bool]:
         if row.get("type") == "compacted":
             # Only counters are public; a checkpoint may contain the entire private context.
             payload = row.get("payload", {})
@@ -506,21 +480,18 @@ class CodexHistory:
             unsupported = False
             output = payload["output"]
             if isinstance(output, list):
-                images: dict[str, str] = {}
+                images: dict[str, Path] = {}
                 blocks = []
-                for index, block in enumerate(output):
+                for block in output:
                     url = _image_url(block)
-                    if url is not None and len(images) < _MAX_VIEW_IMAGES:
+                    if url is not None and self._image_cache is not None and len(images) < _MAX_VIEW_IMAGES:
                         try:
                             extension, image = _decode_view_image(url)
-                        except ValueError:
-                            pass  # Leave the existing placeholder for unreadable images.
+                            cached = _cache_image(self._image_cache, extension, image)
+                        except (ValueError, OSError):
+                            pass  # Keep the tool output and placeholder if decoding or caching fails.
                         else:
-                            image_name = f"image-{len(images) + 1}.{extension}"
-                            images[image_name] = CodexHistoryImage(
-                                session_id=session_id, offset=offset, block=index, name=image_name,
-                                digest=hashlib.sha256(image).hexdigest(),
-                            ).model_dump_json()
+                            images[f"image-{len(images) + 1}.{extension}"] = cached
                             continue
                     blocks.append(block)
                 output, unsupported = _content_blocks(blocks)

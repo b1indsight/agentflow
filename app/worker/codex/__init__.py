@@ -12,7 +12,6 @@ from io import BytesIO
 from pathlib import Path
 
 from loguru import logger
-from pydantic import JsonValue, ValidationError
 
 from app.contracts.catalog import CatalogModel
 from app.contracts.conversation import ConversationFailure, HistoryPage, HistoryQuery
@@ -22,7 +21,7 @@ from app.domain.models import (
     CodingExecutionResult,
     SessionUnavailable,
 )
-from app.worker.codex.history import CodexHistory, CodexHistoryImage
+from app.worker.codex.history import CodexHistory
 from app.worker.coding_agent import AgentPrompt, CodingAgent, cli_prompt, resolve_session_file
 from app.worker.execution.credentials import (
     credential_values,
@@ -129,13 +128,14 @@ class CodexAgent(CodingAgent):
     backend = "codex"
 
     def __init__(self, *, trusted_host: bool = False, timeout: float = 1200.0,
-                 max_output_bytes: int = 8 * 1024 * 1024, permissions: PermissionProfile = FULL_ACCESS):
+                 max_output_bytes: int = 8 * 1024 * 1024, permissions: PermissionProfile = FULL_ACCESS,
+                 image_cache: Path | None = None):
         require_supported_permissions(permissions, agent="Codex")
         self.permissions = permissions
         self.trusted_host = trusted_host
         self.timeout = timeout
         self.max_output_bytes = max_output_bytes
-        self._history = CodexHistory()
+        self._history = CodexHistory(image_cache=image_cache)
 
     async def discover_models(self) -> list[CatalogModel]:
         def parse(row: dict) -> CatalogModel | None:
@@ -155,14 +155,8 @@ class CodexAgent(CodingAgent):
         return self._history.query(query)
 
     def register_file(self, source: Path | str, files: FileLinks, *, session_id: str | None = None) -> str:
-        """Register native rollout image references or resolve paths against the Codex session."""
-        if isinstance(source, str):
-            try:
-                image = CodexHistoryImage.model_validate_json(source)
-            except ValidationError:
-                raise FileFailure("file_unreadable") from None
-            return files.register(self.backend, image.model_dump(mode="json"))
-        if session_id is not None and not source.is_absolute():
+        """Resolve relative paths against the Codex session before ordinary file registration."""
+        if session_id is not None and isinstance(source, Path) and not source.is_absolute():
             try:
                 root = self._history.working_directory(session_id)
             except FileNotFoundError:
@@ -171,16 +165,6 @@ class CodexAgent(CodingAgent):
                 raise FileFailure("file_unreadable") from None
             source = resolve_session_file(root, source)
         return super().register_file(source, files)
-
-    async def read_file(self, source: dict[str, JsonValue], *, root: Path) -> bytes:
-        """Resolve rollout images on demand via the same file read operation as local paths."""
-        if source.get("kind") != "codex_history_image":
-            return await super().read_file(source, root=root)
-        try:
-            image = CodexHistoryImage.model_validate(source)
-        except ValidationError:
-            raise FileFailure("file_unreadable") from None
-        return await asyncio.to_thread(self._history.read_image, image)
 
     async def _run(
         self, prompt: AgentPrompt, cwd: Path, *, session_id: str | None = None,

@@ -59,9 +59,9 @@ class LocalFile(BaseModel):
 
 
 class ViewImageResult(HistoryItem):
-    """Map display names to backend-owned file sources, excluded from the history wire."""
+    """Map display names to local files, with paths excluded from the history wire."""
 
-    images: dict[str, str] = Field(exclude=True)
+    images: dict[str, Path] = Field(exclude=True)
 
 
 def _read(path: Path, expected: LocalFile | None = None) -> tuple[LocalFile, bytes]:
