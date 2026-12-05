@@ -1,6 +1,21 @@
 # 将 coding 和 revision 合并为一轮编码任务
 
-状态：待审阅。目标是让每次派给 coding agent 的指令对应一个 `CODING` 作业、一份 `CodingTask` 和一份终态结果。轮次沿用现有 job ID，同一 attempt 可以跨多轮复用工作区和会话。工作区初始化、Judge 判定和归档各有自己的作业边界。设计背景见[修订循环调查](../architecture/review-loop.md)。
+状态：设计取舍已确认，实施计划待审阅。目标是让每次派给 coding agent 的指令对应一个 `CODING` 作业、一份 `CodingTask` 和一份终态结果。轮次沿用现有 job ID，同一 attempt 可以跨多轮复用工作区和会话。工作区初始化、Judge 判定和归档各有自己的作业边界。设计背景见[修订循环调查](../architecture/review-loop.md)。
+
+## 当前实施计划
+
+首次编码、等待后的继续、网页追加、评审回答、CI 修复和失败重派均创建新的 `CODING` job。一次 job 可以在绑定的会话中补正一次，并只提交一份终态回执。以下按实施依赖排序；后文的初稿和修订记录保留设计演变。
+
+| 阶段 | 涉及范围与主要改动 | 完成条件 |
+|---|---|---|
+| 1. 定义契约，先支持读取 | 在 [protocol.py](../../app/contracts/protocol.py)、[结果模型](../../app/contracts/result_models.py)和[作业模型](../../app/domain/jobs.py)定义统一任务及结果。任务用 `purpose`、可空的 `pr_number` 和字符串 `task_content` 表达本轮要求。统一结果按信封的 job 与派发绑定解码；历史结果沿用原版本、原始摘要和旧解码器。 | 能区分旧 coding、旧 revision、新 coding 以及独立的初始化和归档结果；旧回执重放后仍匹配原摘要。 |
+| 2. 准备持久化与恢复 | 在 [attempt](../../app/domain/attempts.py)、[存储结构](../../app/persistence/schema.py)、[派发](../../app/persistence/assignments.py)、[结果收件箱](../../app/persistence/results.py)和[评审存储](../../app/persistence/reviews.py)落实 attempt 的会话与 VCS 绑定、job 与冻结反馈的关联。将等待用户回复的状态与 PR 交付状态分别记录。工具账本支持按有效 job/派发找到唯一匹配的成功回执。 | 已有开放 PR 等待期间仍可定位原 PR 和分支；重启后可恢复等待、查回工具回执和冻结的评论版本。迟到回执不能更新新的 attempt。 |
+| 3. 合并 worker 执行入口 | 在[执行器](../../app/worker/execution/executor.py)、[提示词](../../app/worker/execution/prompts.py)、[VCS 核验](../../app/worker/execution/vcs.py)、[完成工具](../../app/worker/transport/mcp.py)及 [worker 本地状态](../../app/worker/state/execution.py)收敛 start/resume、工具授权、结构化输出和验收。attempt 准备一次工作区，后续轮次沿用现场；更新已有分支时记录轮首远端基线。可补正的失败由原会话再处理一次。 | 只读回答、无变更交付、正常推送、已推送但输出缺字段均按对应证据验收；补正失败返回最终错误。换会话另开 attempt，调用明细留在 worker 数据库。 |
+| 4. 接通 control 收件与后续动作 | 合并[首次交付收件](../../app/controler/workflow/initial.py)、[修订收件](../../app/controler/workflow/revisions.py)在[结果处理](../../app/controler/workflow/results.py)中的入口；更新[工具授权](../../app/controler/workflow/tools.py)及[重新打开交付](../../app/controler/workflow/lifecycle.py)的核验。用 job 查工具账本和反馈版本；按回执动作登记 PR、等待、更新分支或回复意见。 | 每轮均审核；随交付附带问题只展示，调用等待工具才进入等待。对已有 PR 等待后继续使用原交付。回执重放不会重复建 PR、发回复或请求复审。 |
+| 5. 切换所有新作业的生产入口 | 在 [attempt 入队](../../app/controler/workflow/attempts.py)、[网页追加及重试](../../app/controler/workflow/service.py)、[派发协调](../../app/controler/workflow/coordinator.py)、[评审判定](../../app/controler/review/triage.py)和 [CI 对账](../../app/controler/reconciliation/ci.py)统一生成 `CodingTask`。同步调整反馈对账、作业状态准入和取消/重启时的识别条件。纯网页追加由 job 承担互斥和恢复，有评审意见的 job 继续冻结版本。 | 各入口只新增 `CODING`；忙时追加的消息最终只认领一次。用户答复后在原 attempt 和会话中产生新 job。两种协议同时存在期间，只向能解码新载荷的 worker 派发新格式。 |
+| 6. 清理旧派发，核对用户可见结果 | 在途旧任务结束后移除旧 revision 生产与派发分支。核对 [Flow 活动](../../app/persistence/activity.py)、控制台作业和会话来源、[指标](../../app/telemetry/metrics.py)以及依赖旧作业种类的查询。按需更新[评审架构](../architecture/review-loop.md)和[操作示例](../feature-walkthroughs/review.md)。 | 旧作业与新轮次均可查看，统计无漏计或重复；收件与恢复仍能读取历史回执。 |
+
+**实施验收。** 先用[协议用例](../../tests/test_protocol.py)和[回执恢复用例](../../tests/test_result_recovery.py)验证新旧格式，再用 [worker 用例](../../tests/test_worker_executor.py)覆盖工作区保留、会话绑定及一次补正。端到端串起「首次等待 → 回复后建 PR → 回答评审 → 已有 PR 再等待 → 回复后更新原 PR」。另覆盖三条容易回归的路径：编辑评论后旧答复只认领原版本，网页追加或 CI 修复不产生额外评论，重放已完成的工具调用不会重复产生外部动作。相关现有入口见[修订交付](../../tests/test_revision_delivery.py)、[CI 修复](../../tests/test_ci_revision.py)和[控制台 API](../../tests/test_console_api.py)。
 
 ## 1. Initial plan
 
