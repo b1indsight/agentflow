@@ -2790,6 +2790,7 @@ test("conversation sources keep routine diagnostics collapsed and surface action
 test("activity content hierarchy keeps provenance secondary and expandable", async ({
   page,
 }) => {
+  await page.clock.setFixedTime(new Date(now));
   const description = {
     ...activity,
     author: "b1indsight",
@@ -2817,6 +2818,12 @@ test("activity content hierarchy keeps provenance secondary and expandable", asy
   );
   await page.goto("/#flow/42/conversation");
   const message = page.locator("article[data-entry='comment-1']");
+  const time = message.locator("time");
+  await expect(time).toHaveText(/^\d{2}:\d{2}$/);
+  await expect(time).toHaveAttribute(
+    "title",
+    await page.evaluate((value) => new Date(value).toLocaleString(), now),
+  );
   await expect(message.getByText("此前交互", { exact: true })).toBeVisible();
   await expect(message.getByText("此前交互", { exact: true })).toHaveAttribute(
     "title",
@@ -2849,15 +2856,15 @@ test("activity content hierarchy keeps provenance secondary and expandable", asy
   const expectCornerIcon = async () => {
     // Both controls must stay adjacent when the separate metadata panel expands.
     const icon = await toggle.boundingBox();
-    const footer = await message.locator(".message-footer").boundingBox();
+    const time = await message.locator("time").boundingBox();
     const link = await github.boundingBox();
-    if (!icon || !footer || !link) throw new Error("Message footer is missing");
+    if (!icon || !time || !link)
+      throw new Error("Message controls are missing");
     expect(icon.width).toBeLessThanOrEqual(28);
     expect(icon.height).toBeGreaterThanOrEqual(24);
     expect(link.width).toBeLessThanOrEqual(28);
-    expect(
-      Math.abs(icon.x + icon.width - footer.x - footer.width),
-    ).toBeLessThan(1);
+    expect(time.x - icon.x - icon.width).toBeCloseTo(4);
+    expect(time.y).toBeGreaterThanOrEqual(icon.y);
     expect(Math.abs(link.y - icon.y)).toBeLessThan(1);
     expect(icon.x - link.x - link.width).toBeCloseTo(4);
     // Plus and refresh have different path extents even with equal SVG boxes.
@@ -3877,11 +3884,13 @@ test("thread comments show archived code context automatically with optional lin
         .getByText(reply.body, { exact: true })
         .boundingBox();
       const parentAvatar = await page
-        .locator("[data-entry='comment-1'] > .message-avatar")
+        .locator(
+          "[data-entry='comment-1'] > .message-main > .message-label > .message-avatar",
+        )
         .boundingBox();
       expect(avatar!.width).toBeLessThan(parentAvatar!.width);
       expect(avatar!.x).toBeLessThan(author!.x);
-      expect(Math.abs(author!.x - body!.x)).toBeLessThan(1);
+      expect(Math.abs(avatar!.x - body!.x)).toBeLessThan(1);
       expect(body!.y).toBeGreaterThanOrEqual(author!.y + author!.height);
     }
     expect(
@@ -4732,7 +4741,7 @@ test("consecutive authors share identity while conversation bodies render safe M
   );
   await expect(second.locator("pre code")).toContainText("npm run build");
   await expect(second.getByRole("cell", { name: "已启用" })).toBeVisible();
-  await expect(second.locator(".message-label")).not.toBeVisible();
+  await expect(second.locator(".message-identity")).not.toBeVisible();
   for (const key of [
     "system",
     "instructions-c",
@@ -4744,7 +4753,7 @@ test("consecutive authors share identity while conversation bodies render safe M
       page.locator(`article[data-entry='${key}'] .message-label`),
     ).toBeVisible();
   const github = page.locator("article[data-entry='github-b']");
-  await expect(github.locator(".message-label")).not.toBeVisible();
+  await expect(github.locator(".message-identity")).not.toBeVisible();
   await expect(
     github.getByRole("link", { name: "在 GitHub 中查看" }),
   ).toHaveAttribute("href", "https://example.test/comments/2");
@@ -4762,6 +4771,13 @@ test("consecutive authors share identity while conversation bodies render safe M
   await capture("desktop");
   await page.setViewportSize({ width: 390, height: 1200 });
   await capture("mobile");
+  await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+  await expect(second.locator(".markdown-code-toolbar")).toContainText("sh");
+  await second.getByRole("button", { name: "复制代码" }).click();
+  await expect(second.getByRole("status")).toHaveText("已复制");
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(
+    `${command}\n`,
+  );
   const code = second.locator(".message-body pre");
   // Narrow screens must show the full command, including unbroken tokens, without horizontal scrolling.
   await expect(code).toHaveText(`${command}\n`);
@@ -5212,7 +5228,8 @@ test("consecutive actor operations collapse across pages and sources without hid
     await expect(row.locator(".event-action")).toHaveText(
       `${check.metadata.workflow_name}: ${check.title}: ${check.metadata.conclusion}`,
     );
-    await expect(row.locator("time:visible")).toHaveText(
+    await expect(row.locator("time:visible")).toHaveAttribute(
+      "title",
       await page.evaluate(
         (date) => new Date(date).toLocaleString(),
         check.occurred_at,
@@ -6200,12 +6217,14 @@ for (const [expandedRows, width] of [
     const offset = await root.evaluate((node) => {
       const top = node.getBoundingClientRect().top + node.clientTop;
       const bottom = Math.min(top + node.clientHeight, innerHeight);
-      const first = [...node.querySelectorAll("[data-window-row]")].find(
-        (row) => {
-          const rect = row.getBoundingClientRect();
-          return rect.height > 0 && rect.top >= top && rect.bottom <= bottom;
-        },
-      )!;
+      const first = [
+        ...node.querySelectorAll(
+          ".conversation-stream > .window-list > [data-window-row]",
+        ),
+      ].find((row) => {
+        const rect = row.getBoundingClientRect();
+        return rect.height > 0 && rect.top >= top && rect.bottom <= bottom;
+      })!;
       return first.getBoundingClientRect().top - top;
     });
     // Enter on the still-focused, offscreen summary must not scroll it into view before collapsing.

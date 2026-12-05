@@ -1634,8 +1634,6 @@ svg {
 .message {
   --avatar-size: 28px;
   display: flex;
-  align-items: flex-start;
-  gap: 13px;
   margin-bottom: 27px;
 }
 .message-avatar {
@@ -1656,8 +1654,8 @@ svg {
   color: var(--accent);
 }
 .message-main {
-  min-width: 0;
   flex: 1;
+  min-width: 0;
   overflow-wrap: anywhere;
 }
 .message-label {
@@ -1685,12 +1683,11 @@ svg {
   font-size: var(--text-small);
   font-weight: 400;
 }
-.message-label time,
-.operation-action time {
+.message-label time {
   font-weight: 400;
   font-size: var(--text-small);
   color: var(--muted);
-  margin-left: auto;
+  white-space: nowrap;
 }
 .message-title {
   font-size: var(--text-body);
@@ -1708,8 +1705,19 @@ svg {
   margin: 0;
 }
 .markdown-body {
+  --markdown-border: #e5e7eb;
+  --markdown-surface: #f7f8fa;
+  color: #1f2328;
   font-size: var(--text-body);
-  line-height: 1.75;
+  line-height: 1.62;
+}
+.markdown-body p {
+  font: inherit;
+  color: inherit;
+  margin: 0;
+}
+.markdown-body p + p {
+  margin-top: 12px;
 }
 .markdown-body > :first-child {
   margin-top: 0;
@@ -1718,21 +1726,27 @@ svg {
   margin-bottom: 0;
 }
 .markdown-body :is(h1, h2, h3, h4, h5, h6) {
-  margin: 18px 0 8px;
+  margin: 16px 0 6px;
   font-weight: 600;
   line-height: 1.5;
 }
 .markdown-body h1 {
-  font-size: 1.5em;
+  font-size: 20px;
 }
 .markdown-body h2 {
-  font-size: 1.25em;
+  font-size: 18px;
 }
 .markdown-body h3 {
-  font-size: 1.125em;
+  font-size: 17px;
+}
+.markdown-body h4 {
+  font-size: 16px;
+}
+.markdown-body :is(h1, h2) {
+  border-bottom: 0;
 }
 .markdown-body :is(ul, ol) {
-  padding-left: 24px;
+  padding-left: 22px;
   margin: 8px 0;
 }
 .markdown-body ul {
@@ -1740,6 +1754,16 @@ svg {
 }
 .markdown-body ol {
   list-style: decimal;
+}
+.markdown-body li,
+.markdown-body li > p {
+  line-height: 1.1;
+}
+.markdown-body li + li {
+  margin-top: 8px;
+}
+.markdown-body li::marker {
+  color: #8c959f;
 }
 .markdown-body .contains-task-list {
   list-style: none;
@@ -1758,36 +1782,78 @@ svg {
   height: auto;
 }
 .markdown-body blockquote {
-  border-left: 3px solid var(--line);
-  padding-left: 14px;
+  border-left: 2px solid #d0d7de;
+  padding-left: 12px;
   margin: 12px 0;
-  color: var(--muted);
+  color: #57606a;
 }
 .markdown-body blockquote p {
   color: inherit;
 }
 .markdown-body code {
   font-family: var(--mono);
-  font-size: var(--text-control);
-  background: var(--bg);
-  padding: 2px 5px;
-  border-radius: 0;
+}
+.markdown-body :not(pre) > code {
+  font-size: 0.875em;
+  font-feature-settings:
+    "calt" 1,
+    "liga" 0;
+  background: #f2f4f7;
+  border: 1px solid var(--markdown-border);
+  border-radius: 3px;
+  padding: 1px 5px;
+  box-decoration-break: clone;
+}
+.markdown-code-block {
+  margin: 12px 0;
+  min-width: 0;
+  background: var(--markdown-surface);
+  border: 1px solid var(--markdown-border);
+  border-radius: 4px;
+}
+.markdown-code-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 28px;
+  padding-inline: 10px 4px;
+  border-bottom: 1px solid var(--markdown-border);
+  color: #57606a;
+  font-size: 12px;
+}
+.markdown-code-toolbar > span:first-child {
+  flex: 1;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.markdown-code-toolbar button {
+  display: inline-flex;
+  gap: 4px;
+  align-items: center;
+  height: 100%;
+  padding-inline: 6px;
+  cursor: pointer;
+}
+.markdown-code-toolbar button:hover {
+  background: var(--wash);
 }
 .markdown-body pre {
   max-width: 100%;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-  margin: 12px 0;
-  padding: 12px 14px;
-  background: var(--bg);
-  border: 1px solid var(--line);
-  border-radius: 0;
-  line-height: 1.6;
+  margin: 0;
+  padding: 10px 12px;
+  font-size: 13.5px;
+  line-height: 1.55;
 }
 .markdown-body pre code {
-  padding: 0;
-  background: none;
+  font-size: inherit;
   color: var(--code-ink);
+}
+.markdown-code-block > .diff-window {
+  margin: 0;
+  border: 0;
 }
 .markdown-table {
   max-width: 100%;
@@ -1795,44 +1861,31 @@ svg {
   margin: 12px 0;
 }
 .markdown-table table {
+  font-size: 14px;
   border-collapse: collapse;
 }
 .markdown-table :is(th, td) {
-  border: 1px solid var(--line);
-  padding: 6px 12px;
+  border: 1px solid var(--markdown-border);
+  padding: 7px 12px;
 }
 .markdown-table th {
   font-weight: 600;
-  background: var(--bg);
+  background: var(--markdown-surface);
 }
 .markdown-body hr {
   border: 0;
-  border-top: 1px solid var(--line);
-  margin: 16px 0;
-}
-.message-footer {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  margin-top: 12px;
-  font-size: var(--text-meta);
-  line-height: 1.5;
-  color: var(--muted);
-}
-.message-footer .edit-history:has(.activity-diff) {
-  flex-basis: 100%;
-  min-width: 0;
-  order: 1;
+  border-top: 1px solid #eceef2;
+  margin: 12px 0;
 }
 .message-actions {
   display: flex;
   align-items: center;
   gap: 4px;
   margin-left: auto;
+  color: var(--muted);
 }
 .message-provenance {
-  flex-basis: 100%;
+  margin-top: 8px;
   min-width: 0;
 }
 .message-icon {
@@ -1872,24 +1925,15 @@ svg {
   font-size: var(--text-small);
   color: var(--ink);
 }
-.compact-event .source-tag,
-.continuation .message-label {
+.compact-event .source-tag {
   display: none;
 }
 .compact-event .message-label {
   margin-bottom: 0;
 }
-.compact-event .message-footer,
-.continuation .message-footer {
-  margin-top: 5px;
-  gap: 4px;
-}
 .event-action {
   font-weight: 400;
   color: var(--muted);
-}
-.continuation .message-avatar {
-  visibility: hidden;
 }
 .continuation {
   margin-bottom: 12px;
@@ -1943,14 +1987,6 @@ svg {
 .tool[open] .tool-chevron {
   transform: rotate(90deg);
 }
-.operation-action {
-  display: flex;
-  align-items: baseline;
-  flex-wrap: wrap;
-  gap: 6px 9px;
-  margin-top: 4px;
-  font-size: var(--text-meta);
-}
 .tool-activity-body {
   padding: 4px 0;
 }
@@ -1982,6 +2018,11 @@ svg {
   margin: 0 0 8px;
 }
 .source-tag {
+  padding: 1px 5px;
+  background: var(--surface-soft);
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  line-height: 1.2;
   font-size: var(--text-small);
   font-weight: 400;
   color: var(--muted);
@@ -2023,7 +2064,7 @@ svg {
   --avatar-size: 22px;
   margin: 12px 0;
 }
-.thread-reply > .message-avatar {
+.thread-reply .message-avatar {
   font-size: var(--text-small);
 }
 .thread-comment {
@@ -2793,7 +2834,6 @@ pre code {
   }
   .message {
     --avatar-size: 25px;
-    gap: 9px;
     margin-bottom: 22px;
   }
   .github-bubble {
@@ -2854,9 +2894,6 @@ pre code {
 }
 .edited-link:hover {
   color: var(--accent);
-}
-.edit-history {
-  min-width: 0;
 }
 .activity-diff {
   margin-top: 12px;

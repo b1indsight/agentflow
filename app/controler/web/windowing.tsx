@@ -412,6 +412,16 @@ export function WindowList({
         // Read the latest input against the previous layout, not a request-start scroll position.
         anchor = pickAnchor(before.geometry);
       }
+      // Opening a partially visible disclosure inserts rows before the previous reading anchor.
+      // Keep the activated summary onscreen when the list switches to virtual rendering.
+      if (
+        keys.length > before.keys.length &&
+        focusedKey !== null &&
+        document.activeElement?.matches('button[aria-expanded="true"]')
+      ) {
+        const focusedAnchor = pickAnchor(before.geometry, focusedKey);
+        if (focusedAnchor?.key === focusedKey) anchor = focusedAnchor;
+      }
       const key = resolveKey(anchor?.key ?? null);
       if (anchor && key !== null) {
         anchor = {
