@@ -30,7 +30,7 @@ from app.contracts.conversation import (
 from app.contracts.files import MAX_FILE_BYTES, FileFailure
 from app.domain.models import CodingExecutionContext, CodingExecutionResult
 from app.worker.amp.history import MAX_RECOVERY, AmpTranscript, Capture
-from app.worker.coding_agent import AgentPrompt, CodingAgent, HistoryFiles, cli_prompt
+from app.worker.coding_agent import AgentPrompt, CodingAgent, cli_prompt
 from app.worker.execution.cli_process import ProcessResult as AmpProcessResult
 from app.worker.execution.cli_process import run_cli_process
 from app.worker.execution.credentials import (
@@ -183,7 +183,7 @@ class AmpCodingAgent(CodingAgent):
         command = [AMP_BIN, "plugins", "show-agent-options", "--json", "--log-file", os.devnull]
         return await read_model_catalog(command, amp_environment(), parse)
 
-    def read_history(self, query: HistoryQuery, *, attachments: HistoryFiles | None = None) -> HistoryPage:
+    def read_history(self, query: HistoryQuery) -> HistoryPage:
         """Read a native thread without granting permission to execute coding tasks."""
         return self._history.query(query)
 

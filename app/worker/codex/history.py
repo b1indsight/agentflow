@@ -23,7 +23,6 @@ from app.contracts.conversation import (
 from app.contracts.files import MAX_FILE_BASE64, MAX_FILE_BYTES, FileFailure
 from app.contracts.input_images import decode_image
 from app.domain.models import AgentModelSettings
-from app.worker.coding_agent import HistoryFiles
 from app.worker.execution.credentials import credential_values, redact_agent_text
 from app.worker.execution.history_file import (
     MAX_LINE,
@@ -49,6 +48,8 @@ _NON_TEXT_BLOCK_PLACEHOLDERS = {
 }
 _TOOL_RESULTS = frozenset({"function_call_output", "custom_tool_call_output"})
 _MAX_VIEW_IMAGES = 16
+
+type _PageImages = dict[str, dict[str, Path]]  # Item ID -> display name -> cached path.
 
 
 def _image_url(block: object) -> str | None:
@@ -240,13 +241,13 @@ class CodexHistory:
         self._image_cache = image_cache.absolute() if image_cache is not None else None
         self._reads = threading.BoundedSemaphore(2)
 
-    def query(self, query: HistoryQuery, *, attachments: HistoryFiles | None = None) -> HistoryPage:
-        """Read one validated session query, keeping cache paths out of the page."""
+    def query(self, query: HistoryQuery) -> tuple[HistoryPage, _PageImages]:
+        """Read one validated session query and return its cache paths separately."""
         # Hold the permit in the thread: cancelling to_thread cannot stop file I/O.
         if not self._reads.acquire(blocking=False):
             raise ConversationFailure("query_busy")
         try:
-            return self._read(query, attachments)
+            return self._read(query)
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
             raise ConversationFailure("history_unreadable") from exc
         finally:
@@ -324,16 +325,16 @@ class CodexHistory:
             raise ConversationFailure("history_unreadable")
         return raw, payload
 
-    def _read(self, query: HistoryQuery, attachments: HistoryFiles | None) -> HistoryPage:
+    def _read(self, query: HistoryQuery) -> tuple[HistoryPage, _PageImages]:
         """Locate the source, validate its position, and read one bounded page."""
         path = self._path(query.session_id)
         if path is None:
             if query.cursor is not None:
                 raise ConversationFailure("cursor_invalid")
-            return HistoryPage(session_id=query.session_id, status="not_found")
+            return HistoryPage(session_id=query.session_id, status="not_found"), {}
         with open_history_file(self.root, path) as file:
             identity = self._seek_history(file, query)
-            return self._read_page(file, query, identity, attachments)
+            return self._read_page(file, query, identity)
 
     @staticmethod
     def _seek_history(file: BinaryIO, query: HistoryQuery) -> str:
@@ -355,11 +356,10 @@ class CodexHistory:
             raise ConversationFailure("cursor_invalid")
         return identity
 
-    def _read_page(
-        self, file: BinaryIO, query: HistoryQuery, identity: str, attachments: HistoryFiles | None,
-    ) -> HistoryPage:
+    def _read_page(self, file: BinaryIO, query: HistoryQuery, identity: str) -> tuple[HistoryPage, _PageImages]:
         """Scan complete records, retaining the offset of any unconsumed record."""
         page = HistoryPage(session_id=query.session_id)
+        page_images: _PageImages = {}
         offset = file.tell()
         scanned = size = 0
         while True:
@@ -383,8 +383,8 @@ class CodexHistory:
                     page.has_more = True
                     break
                 page.items.append(item)
-                if images and attachments is not None:
-                    attachments[item.id] = images
+                if images:
+                    page_images[item.id] = images
                 size += item_size
             if unsupported:
                 page.status = "unsupported"
@@ -393,7 +393,7 @@ class CodexHistory:
                 page.has_more = self._has_complete_line(file)
                 break
         page.next_cursor = query.cursor_at(offset, identity)
-        return page
+        return page, page_images
 
     @staticmethod
     def _has_complete_line(file: BinaryIO) -> bool:

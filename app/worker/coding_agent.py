@@ -21,7 +21,6 @@ from app.domain.models import CodingExecutionContext, CodingExecutionResult
 from app.worker.state.file_links import FileLinks
 
 type AgentPrompt = str | list[InferenceMessage]
-type HistoryFiles = dict[str, dict[str, Path]]  # History item ID -> display name -> local path.
 
 
 def cli_prompt(prompt: AgentPrompt) -> str:
@@ -202,12 +201,10 @@ class CodingAgent(Protocol):
         """Return native candidates (possibly empty); raise CatalogUnavailable on failure."""
         ...
 
-    def read_history(self, query: HistoryQuery, *, attachments: HistoryFiles | None = None) -> HistoryPage:
-        """Return one history page; collect its local files separately if requested."""
-        ...
+    def read_history(self, query: HistoryQuery) -> HistoryPage: ...
 
     def register_file(self, source: Path | str, files: FileLinks, *, session_id: str | None = None) -> str:
-        """Register a local path by default; backends interpret their relative paths and string sources."""
+        """Register a local path. Only the backend can interpret its session-relative paths."""
         if not isinstance(source, Path) or (session_id is not None and not source.is_absolute()):
             raise FileFailure("file_unreadable")
         try:

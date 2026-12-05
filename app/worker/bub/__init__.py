@@ -20,7 +20,7 @@ from app.domain.inference_models import (
 )
 from app.domain.json import strict_json
 from app.domain.models import CodingExecutionContext, CodingExecutionResult, SessionUnavailable
-from app.worker.coding_agent import AgentPrompt, CodingAgent, HistoryFiles
+from app.worker.coding_agent import AgentPrompt, CodingAgent
 
 
 class Completion(BaseModel, extra="forbid"):
@@ -68,7 +68,7 @@ class BubCodingAgent(CodingAgent):
     async def discover_models(self) -> list[CatalogModel]:
         return []  # No model selection or discovery; the host pins the model at startup.
 
-    def read_history(self, query: HistoryQuery, *, attachments: HistoryFiles | None = None) -> HistoryPage:
+    def read_history(self, query: HistoryQuery) -> HistoryPage:
         return HistoryPage(session_id=query.session_id, status="unsupported")
 
     async def _run(

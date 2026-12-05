@@ -45,3 +45,7 @@ GET /api/flows/<id>/conversation?limit=50  # 沿 next_cursor 读到底
 用户选择把截图保存在 Worker 数据目录，登记真实的本机路径，去掉截图专用的登记与读取。缓存按图片内容复用，随该 Worker 数据目录保留，不按请求或进程退出删除；运维清理缓存后，原链接按普通文件缺失处理。保留已有 `view_image` 回包和文件权限，不把缓存路径或图片字节放入历史响应。
 
 沿用上面的超长工具回包验收，并发读同一页应拿到相同链接。若原 rollout 的一张图后来被替换，旧链接仍应打开缓存的原图；重新读取历史则返回新图的链接。不会为一份相同的图片重复保留副本。[会话架构](../architecture/conversation-api.md) · [会话走查](../feature-walkthroughs/conversation.md)
+
+### 已采用：截图转换留在 Codex，恢复通用历史接口
+
+用户要求把截图逻辑收回 Codex，去掉其他驱动不使用的 `attachments` 参数。Codex 内部保留条目与缓存文件的对应关系并组装 `view_image`；Worker 只提供原有登记入口，通用链接处理不解释截图格式。超长工具回包、共享的文件登记限额、分页和失败回退沿用前述验收。[会话架构](../architecture/conversation-api.md)

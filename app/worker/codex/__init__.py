@@ -7,14 +7,15 @@ import json
 import os
 import signal
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from io import BytesIO
+from itertools import chain
 from pathlib import Path
 
 from loguru import logger
 
 from app.contracts.catalog import CatalogModel
-from app.contracts.conversation import ConversationFailure, HistoryPage, HistoryQuery
+from app.contracts.conversation import ConversationFailure, HistoryItem, HistoryPage, HistoryQuery
 from app.contracts.files import FileFailure
 from app.domain.models import (
     CodingExecutionContext,
@@ -22,13 +23,7 @@ from app.domain.models import (
     SessionUnavailable,
 )
 from app.worker.codex.history import CodexHistory
-from app.worker.coding_agent import (
-    AgentPrompt,
-    CodingAgent,
-    HistoryFiles,
-    cli_prompt,
-    resolve_session_file,
-)
+from app.worker.coding_agent import AgentPrompt, CodingAgent, cli_prompt, resolve_session_file
 from app.worker.execution.credentials import (
     credential_values,
     git_credential_environment,
@@ -46,6 +41,13 @@ from app.worker.execution.permissions import (
 from app.worker.execution.process_groups import process_groups, signal_groups
 from app.worker.model_catalog import read_model_catalog
 from app.worker.state.file_links import FileLinks
+from app.worker.state.history_links import (
+    FileRegistrar,
+    apply_history_edits,
+    history_link_spans,
+    markdown_link_edits,
+    register_history_links,
+)
 
 CODEX_BIN = "codex"
 
@@ -156,12 +158,34 @@ class CodexAgent(CodingAgent):
         # Omit --bundled to use Codex's native refresh policy.
         return await read_model_catalog([CODEX_BIN, "debug", "models"], _codex_environment(), parse)
 
-    def read_history(self, query: HistoryQuery, *, attachments: HistoryFiles | None = None) -> HistoryPage:
+    def read_history(self, query: HistoryQuery) -> HistoryPage:
         """Read native rollout history independently of coding authorization."""
-        return self._history.query(query, attachments=attachments)
+        page, _ = self._history.query(query)
+        return page
+
+    async def read_linked_history(self, query: HistoryQuery, register: FileRegistrar, *, deadline: float) -> HistoryPage:
+        """Read a rollout page and render its screenshot results with registered file URLs."""
+        async with asyncio.timeout_at(deadline):
+            page, images = await asyncio.to_thread(self._history.query, query)
+        destinations = history_link_spans(page)
+        links = await register_history_links(chain(
+            (path for spans in destinations for path in spans.values()),
+            (path for files in images.values() for path in files.values()),
+        ), register, backend=self.backend, deadline=deadline)
+
+        def edits() -> Iterator[tuple[HistoryItem, str]]:
+            for item, spans in zip(page.items, destinations, strict=True):
+                if files := images.get(item.id):
+                    yield item, json.dumps({
+                        "text": item.content.text,
+                        "files": [{"name": name, "url": links.get(path)} for name, path in files.items()],
+                    }, ensure_ascii=False)
+                yield from markdown_link_edits(item, spans, links)
+
+        return apply_history_edits(page, edits())
 
     def register_file(self, source: Path | str, files: FileLinks, *, session_id: str | None = None) -> str:
-        """Resolve relative paths against the Codex session before ordinary file registration."""
+        """Resolve relative links against the Codex session before registering the file identity."""
         if session_id is not None and isinstance(source, Path) and not source.is_absolute():
             try:
                 root = self._history.working_directory(session_id)

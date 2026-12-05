@@ -1,8 +1,7 @@
 """Register history files in the outbound copy, never in native history."""
 
 import asyncio
-import json
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
 
@@ -15,11 +14,13 @@ from mdit_py_plugins.footnote import footnote_plugin
 from app.contracts.conversation import HistoryItem, HistoryPage
 from app.contracts.files import FileFailure
 from app.worker.amp import AmpAttachment
-from app.worker.coding_agent import HistoryFiles
 from app.worker.execution.prompts import revision_markdown_parts
 
 MAX_LOCAL_FILES = 16
 MAX_LINKED_PAGE_BYTES = 256 * 1024
+
+type FileRegistrar = Callable[[Path | str, str], Awaitable[str]]
+type _LinkSpans = dict[tuple[int, int], Path | AmpAttachment]
 
 
 def _local_path(destination: str) -> Path | None:
@@ -176,14 +177,9 @@ def _destinations(text: str) -> dict[tuple[int, int], Path | AmpAttachment]:
             for (start, end), path in sorted(spans.items())}
 
 
-async def link_history(
-    page: HistoryPage, register: Callable[[Path | str, str], Awaitable[str]], *,
-    attachments: HistoryFiles, backend: str, deadline: float,
-) -> HistoryPage:
-    """Best-effort registration within the history request's remaining time and size budgets."""
-    # Amp's page contains shared cache objects, and its cursor hashes their native text.
-    page = page.model_copy(deep=True)
-    destinations = []
+def history_link_spans(page: HistoryPage) -> list[_LinkSpans]:
+    """Find Markdown file destinations in each message, in page order."""
+    destinations: list[_LinkSpans] = []
     for item in page.items:
         text = item.content.text
         if item.kind == "message" and item.role == "user":
@@ -192,12 +188,15 @@ async def link_history(
                                  for (start, end), path in _destinations(part).items()})
         else:
             destinations.append(_destinations(text) if item.kind == "message" and item.role == "assistant" else {})
-    paths: dict[Path | AmpAttachment, None] = dict.fromkeys(
-        path for spans in destinations for path in spans.values()
-    )
-    paths.update(dict.fromkeys(path for files in attachments.values() for path in files.values()))
+    return destinations
+
+
+async def register_history_links(
+    paths: Iterable[Path | AmpAttachment], register: FileRegistrar, *, backend: str, deadline: float,
+) -> dict[Path | AmpAttachment, str]:
+    """Register a page's unique files within its count, concurrency, and time budgets."""
     # Relative candidates must not exhaust the existing budget for explicit files.
-    selected = sorted(paths, key=lambda path: isinstance(path, Path) and not path.is_absolute())[:MAX_LOCAL_FILES]
+    selected = sorted(dict.fromkeys(paths), key=lambda path: isinstance(path, Path) and not path.is_absolute())[:MAX_LOCAL_FILES]
     links: dict[Path | AmpAttachment, str] = {}
     slots = asyncio.Semaphore(4)
 
@@ -221,11 +220,25 @@ async def link_history(
                     group.create_task(register_one(path))
     except TimeoutError:
         pass  # Children have settled; retain already registered destinations.
+    return links
 
+
+def markdown_link_edits(
+    item: HistoryItem, spans: _LinkSpans, links: Mapping[Path | AmpAttachment, str],
+) -> Iterator[tuple[HistoryItem, str]]:
+    """Yield edits right to left; each can accept or reject independently of earlier edits."""
+    for (start, end), path in sorted(spans.items(), reverse=True):
+        if path in links:
+            body = item.content.text
+            # Basename is display-only; fragments never reach the opaque endpoint.
+            url = f"{links[path]}#name={quote(path.name, safe='')}"
+            yield item, body[:start] + url + body[end:]
+
+
+def apply_history_edits(page: HistoryPage, edits: Iterable[tuple[HistoryItem, str]]) -> HistoryPage:
+    """Apply text edits to an owned outbound page without exceeding its reply budget."""
     size = sum(len(item.model_dump_json().encode()) for item in page.items)
-
-    def replace_text(item: HistoryItem, text: str) -> None:
-        nonlocal size
+    for item, text in edits:
         previous = item.content.text
         before = len(item.model_dump_json().encode())
         item.content.text = text
@@ -234,17 +247,19 @@ async def link_history(
             item.content.text = previous
         else:
             size += after - before
-
-    for item, spans in zip(page.items, destinations, strict=True):
-        if files := attachments.get(item.id):
-            replace_text(item, json.dumps({
-                "text": item.content.text,
-                "files": [{"name": name, "url": links.get(source)} for name, source in files.items()],
-            }, ensure_ascii=False))
-        for (start, end), path in sorted(spans.items(), reverse=True):
-            if path in links:
-                body = item.content.text
-                # Markdown carries the display name in a fragment; structured images carry it separately.
-                url = f"{links[path]}#name={quote(path.name, safe='')}"
-                replace_text(item, body[:start] + url + body[end:])
     return page
+
+
+async def link_history(
+    page: HistoryPage, register: Callable[[Path | str, str], Awaitable[str]], *,
+    backend: str, deadline: float,
+) -> HistoryPage:
+    """Best-effort Markdown file registration without mutating native history."""
+    # Amp's page contains shared cache objects, and its cursor hashes their native text.
+    page = page.model_copy(deep=True)
+    destinations = history_link_spans(page)
+    links = await register_history_links(
+        (path for spans in destinations for path in spans.values()), register, backend=backend, deadline=deadline,
+    )
+    return apply_history_edits(page, (edit for item, spans in zip(page.items, destinations, strict=True)
+                                     for edit in markdown_link_edits(item, spans, links)))

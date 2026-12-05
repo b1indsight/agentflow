@@ -263,6 +263,10 @@ async def test_codex_view_image_result_transfers_only_registered_links(store, re
                       + struct.pack(">I", zlib.crc32(comment)) + pixel[-12:])
     inline = ["data:image/png;base64," + base64.b64encode(image).decode() for image in images]
     flow, runtime, _github, worker, agent = remote_flow
+    # Keep the real Codex history adapter; only the coding action is scripted.
+    codex = CodexAgent(image_cache=worker.settings.worker_root / "codex-history-images")
+    monkeypatch.setattr(codex, "start", agent.start)
+    monkeypatch.setitem(worker._agents, "codex", codex)
     call = {"type": "custom_tool_call", "name": "exec", "call_id": "screens", "input": "view images"}
     result = {"type": "custom_tool_call_output", "call_id": "screens", "output": [
         {"type": "input_text", "text": "Script completed"},
