@@ -1,7 +1,9 @@
 import { useEffect, useState } from "react";
+import { GitCompareArrows } from "lucide-react";
+import { Button } from "./components/ui/button";
 import { api } from "./api";
 import type { FlowDetail } from "./types";
-import DiffWindow from "./DiffWindow";
+import ReviewFiles from "./ReviewFiles";
 
 type Counts = NonNullable<FlowDetail["workspace_diff"]>;
 
@@ -15,23 +17,29 @@ const errors: Record<string, string> = {
 export default function WorkspaceDiffViewer({
   flowId,
   onCounts,
+  onQuote,
+  reviewedPatches,
 }: {
   flowId: number;
+  reviewedPatches: Map<string, string>;
+  onQuote?: (quote: string) => string | undefined;
   onCounts: (counts: Counts) => void;
 }) {
+  const [quoteError, setQuoteError] = useState("");
+  const [previous, setPrevious] = useState(false);
   const [patch, setPatch] = useState<string>();
   const [error, setError] = useState("");
   useEffect(() => {
     const request = new AbortController();
     api<{ counts: Counts; patch: string }>(
-      `/api/flows/${flowId}/workspace-diff`,
+      `/api/flows/${flowId}/workspace-diff${previous ? "?previous=true" : ""}`,
       {},
       request.signal,
     )
       .then(({ counts, patch }) => {
         if (request.signal.aborted) return;
         setPatch(patch);
-        onCounts(counts);
+        if (!previous) onCounts(counts);
       })
       .catch((reason: unknown) => {
         if (request.signal.aborted) return;
@@ -40,9 +48,29 @@ export default function WorkspaceDiffViewer({
         setError(errors[message] ?? message);
       });
     return () => request.abort();
-  }, [flowId, onCounts]);
+  }, [flowId, onCounts, previous]);
+  const comparison = (
+    <Button
+      variant="ghost"
+      aria-pressed={previous}
+      title="切换比较基准"
+      onClick={() => {
+        setQuoteError("");
+        setPatch(undefined);
+        setError("");
+        setPrevious(!previous);
+      }}
+    >
+      <GitCompareArrows />
+      {previous ? "相对上一提交" : "相对 base"}
+    </Button>
+  );
   return (
     <div className="workspace-diff-cards">
+      {(!patch || error) && (
+        <div className="diff-review-controls">{comparison}</div>
+      )}
+      {quoteError && <p role="alert">{quoteError}</p>}
       {error ? (
         <p role="alert">读取分支差异失败：{error}</p>
       ) : patch === undefined ? (
@@ -50,11 +78,11 @@ export default function WorkspaceDiffViewer({
       ) : !patch ? (
         <p>当前工作区没有差异。</p>
       ) : (
-        <DiffWindow
-          cards
+        <ReviewFiles
+          comparison={comparison}
+          reviewedPatches={reviewedPatches}
+          onQuote={onQuote && ((quote) => setQuoteError(onQuote(quote) ?? ""))}
           text={patch}
-          stateKey={`workspace-diff-${flowId}`}
-          fallback={<pre>{patch}</pre>}
         />
       )}
     </div>

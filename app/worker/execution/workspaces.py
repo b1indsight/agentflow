@@ -297,7 +297,7 @@ class RepositoryWorkspaces:
     def _repository_lock(self, repository: str) -> asyncio.Lock:
         return self._repository_locks.setdefault(repository, asyncio.Lock())
 
-    async def diff(self, binding: WorkspaceBinding) -> tuple[WorkspaceDiff, bytearray] | None:
+    async def diff(self, binding: WorkspaceBinding, *, previous: bool = False) -> tuple[WorkspaceDiff, bytearray] | None:
         """Compare one allocation while holding off workspace release and reassignment."""
         async with self._repository_lock(binding.repository):
             slot = self._owned(self._load(), binding)
@@ -305,7 +305,7 @@ class RepositoryWorkspaces:
                 return None
             path = self._verify_slot(slot)
             require_repository(path)
-            return await workspace_diff(path, slot.baseline)
+            return await workspace_diff(path, slot.baseline, previous=previous)
 
     async def configure_git_identity(
         self, binding: WorkspaceBinding, bot_login: str, bot_user_id: int,

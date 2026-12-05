@@ -552,6 +552,8 @@ function DetailPanel({
   const [pending, setPending] = useState<
     "archive" | "resume" | "retry" | "agent-task" | null
   >(null);
+  const reviewedPatches = useRef(new Map<string, string>());
+  const [instruction, setInstruction] = useState("");
   const [acceptedInputs, setAcceptedInputs] = useState(0);
   const [reopenChoice, setReopenChoice] = useState<{
     attempt: number;
@@ -1285,6 +1287,8 @@ function DetailPanel({
             </div>
             {freshFlow && !flow.history_only && (
               <AgentTaskInput
+                instruction={instruction}
+                setInstruction={setInstruction}
                 hidden={selectedTab !== "conversation"}
                 busy={pending !== null}
                 mode={
@@ -1361,7 +1365,24 @@ function DetailPanel({
                       <WorkspaceDiffViewer
                         key={`${diffRead}-${freshFlow?.state_version}`}
                         flowId={id}
+                        reviewedPatches={reviewedPatches.current}
                         onCounts={setLiveCounts}
+                        onQuote={
+                          freshFlow &&
+                          !flow.history_only &&
+                          flow.lifecycle !== "archived" &&
+                          pending === null
+                            ? (quote) => {
+                                const next = instruction
+                                  ? instruction + "\n\n" + quote
+                                  : quote;
+                                if (next.length > 16000)
+                                  return "引用后超出输入框的 16000 字符上限，请缩短选区或草稿。";
+                                setInstruction(next);
+                                location.hash = `flow/${id}/conversation`;
+                              }
+                            : undefined
+                        }
                       />,
                     )
                   ) : (

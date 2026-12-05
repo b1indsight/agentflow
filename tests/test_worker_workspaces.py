@@ -55,6 +55,28 @@ async def test_workspace_diff_includes_context_without_pairing_separate_edits(tm
     assert headers == [b"@@ -11,31 +11,31", b"@@ -66,21 +66,21"]
 
 
+@pytest.mark.parametrize("backend", ["git", "jj"])
+async def test_previous_diff_excludes_earlier_commits_and_reads_live_edits(tmp_path, backend):
+    # jj commit leaves an empty working change above the latest committed edit.
+    repo, _ = _git_fixture(tmp_path)
+    base = (await asyncio.to_thread(subprocess.check_output, ["git", "rev-parse", "HEAD"], cwd=repo, text=True)).strip()
+    (repo / "earlier").write_text("earlier\n")
+    _git("add", ".", cwd=repo)
+    _git("commit", "-m", "earlier edit", cwd=repo)
+    (repo / "latest").write_text("latest\n")
+    _git("add", ".", cwd=repo)
+    _git("commit", "-m", "latest edit", cwd=repo)
+    if backend == "jj":
+        await _jj("git", "init", "--colocate", cwd=repo, env={"PATH": os.environ["PATH"]})
+    _, patch = await workspace_diff(repo, base, previous=True)
+    assert b"+latest" in patch and b"+earlier" not in patch
+    (repo / "live").write_text("live\n")
+    _, patch = await workspace_diff(repo, base, previous=True)
+    assert b"+live" in patch and b"+earlier" not in patch
+    _, patch = await workspace_diff(repo, base)
+    assert b"+live" in patch and b"+earlier" in patch
+
+
 async def acquire(
     pool: RepositoryWorkspaces, flow_id: int, *, previous: WorkspaceBinding | None = None,
 ) -> WorkspaceBinding:

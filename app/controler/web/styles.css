@@ -2920,3 +2920,34 @@ pre code {
   background: var(--wash);
   color: var(--accent);
 }
+
+.diff-review-controls,
+.diff-review-controls form,
+.diff-reviewed {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.diff-review-controls {
+  flex-wrap: wrap;
+  padding: 6px 8px;
+  background: var(--surface-soft);
+}
+.diff-review-controls input {
+  width: min(14em, 100%);
+}
+.diff-reviewed {
+  white-space: nowrap;
+  font-size: var(--text-small);
+  cursor: pointer;
+}
+.diff-reviewed input {
+  accent-color: var(--accent);
+}
+.diff-quote {
+  display: inline-grid;
+  place-items: center;
+  background: var(--accent);
+  color: var(--paper);
+  vertical-align: middle;
+}

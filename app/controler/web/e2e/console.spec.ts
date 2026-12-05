@@ -447,6 +447,59 @@ test("workspace diff shares the PR row and links the repository", async ({
   await expect(indicator).toHaveText("+0−0~2");
 });
 
+test("reviews files and quotes selected diff lines into the existing draft", async ({
+  page,
+}) => {
+  const counts = { added: 2, deleted: 0, modified: 0 };
+  const file = (name: string) =>
+    `diff --git a/${name} b/${name}\n--- a/${name}\n+++ b/${name}\n@@ -0,0 +1,2 @@\n+first line\n+second line\n`;
+  await mockFlows(page, () => [
+    { ...blockedFlow, ...flow, workspace_diff: counts },
+  ]);
+  await page.route("**/workspace-diff*", (route) =>
+    route.fulfill({
+      json: {
+        counts,
+        patch: route.request().url().includes("previous=true")
+          ? file("latest.ts")
+          : file("older.ts") + file("latest.ts"),
+      },
+    }),
+  );
+  await page.goto("/#flow/42/conversation");
+  const draft = page.getByRole("textbox", { name: "补充要求" });
+  await draft.fill("已有草稿");
+  await page.getByRole("button", { name: /工作区差异/ }).click();
+  await page.getByRole("button", { name: "全部折叠" }).click();
+  const cards = page.locator(".workspace-diff-card");
+  await expect(cards.locator(".diff-window")).toHaveCount(0);
+  const search = page.getByRole("combobox", { name: "搜索文件名" });
+  await search.fill("latest");
+  await search.press("Enter");
+  const latest = cards.filter({
+    has: page.getByRole("heading", { name: "latest.ts" }),
+  });
+  await expect(latest.locator(".diff-code")).toHaveCount(2);
+  await latest.getByRole("checkbox").check();
+  await expect(latest.locator(".diff-window")).toHaveCount(0);
+  await page.getByRole("button", { name: "相对 base" }).click();
+  await expect(cards).toHaveCount(1);
+  await expect(latest.getByRole("checkbox")).toBeChecked();
+  await page.getByRole("button", { name: "全部展开" }).click();
+  await latest.locator(".diff-code").evaluateAll((cells) => {
+    const range = document.createRange();
+    range.setStart(cells[0], 0);
+    range.setEnd(cells[1], cells[1].childNodes.length);
+    document.getSelection()!.removeAllRanges();
+    document.getSelection()!.addRange(range);
+  });
+  await latest.getByRole("button", { name: "引用选中代码" }).click();
+  await expect(draft).toBeVisible();
+  await expect(draft).toHaveValue(
+    "已有草稿\n\nlatest.ts (新 L1–新 L2)\n```diff\n+first line\n+second line\n```",
+  );
+});
+
 test("workspace diff mounts nearby files as the pane scrolls in either direction", async ({
   page,
 }) => {
