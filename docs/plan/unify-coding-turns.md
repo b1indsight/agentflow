@@ -70,3 +70,7 @@ control 决定本轮允许的动作，并在涉及已有 PR 或评审时附上�
 **恢复行为。** 旧 worker 用 `retry_status` 的存在同时选择恢复策略。迁移时须把文字说明与执行行为解耦：控制器根据失败作业和 attempt 的绑定发起恢复，worker 从明确的恢复派发状态获知应保留未完成的工作并续接原会话。具体如何传递该状态留待接口设计；worker 无需解析正文来决定是否同步工作区。[原有执行分支](../../app/worker/execution/executor.py)
 
 **关于答复的提交版本（建议）。** `expected_head_sha` 表示派发时控制器观察到的 PR head。比较它只能说明期间 PR 指向的提交是否改变。建议从 worker 载荷移除此字段；控制器保留观察值，以便将针对特定代码版本的答复关联到该版本。对普通答复，单凭 head 变化就暂停会误拦无关提交；涉及自动解决评审线程时仍需核对反馈版本及答复适用的代码。改码结果以 worker 实际获取的基线和最终远端提交核验，`previous_head_sha` 继续用于识别上次交付及保护本地工作。[现有答复与改码核验](../../app/controler/workflow/revisions.py)
+
+### 002 · 确认移除 expected_head_sha
+
+统一协议移除 `expected_head_sha`，普通答复取消「PR head 必须与派发时相同」的验收条件。更新 PR 仍以 worker 本轮实际获取的基线和最终远端提交核验；`previous_head_sha` 继续表示上次登记的交付。旧协议回执按原有规则解码。
