@@ -1708,7 +1708,7 @@ svg {
   --markdown-border: #e5e7eb;
   --markdown-surface: #f7f8fa;
   color: #1f2328;
-  font-size: 13.5px;
+  font-size: var(--text-body);
   line-height: 1.65;
 }
 .markdown-body p {
