@@ -2950,11 +2950,11 @@ pre code {
 .diff-quote {
   display: inline-grid;
   place-items: center;
-  width: 16px;
-  height: 13px;
+  width: 14px;
+  height: 14px;
   padding: 0;
   border-radius: 3px;
-  background: color-mix(in srgb, var(--accent) 22%, transparent);
+  background: var(--diff-selection-background-color);
   color: var(--accent);
   vertical-align: middle;
 }
@@ -2963,5 +2963,5 @@ pre code {
   height: 12px;
 }
 .diff-quote:is(:hover, :focus-visible) {
-  background: color-mix(in srgb, var(--accent) 35%, transparent);
+  color: var(--ink);
 }
