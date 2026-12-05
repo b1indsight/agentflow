@@ -129,6 +129,10 @@ flowchart TD
 
 ### ServerCallbacks 维护哪一份状态？
 
+**只有 worker ID 时怎样发送消息？** 调用 `peer = runtime.gateway.get(worker_id)` 取得当前已发布的 Registration。若返回 None，当前没有可路由的连接。已有完整协议消息时用 `await peer.session.send(message)`；构造普通业务信封时，`ServerMessage` 的消息头取自该 Session 的 epoch。需要等待业务回复时，用 `request_reply(peer, call, reply_type, message, timeout=…)`，它在同一个 peer 上先登记回复再发送。控制台查询工作区差异就走这条路径。[路由查找](../../app/communication/gateway.py#L133) · [发送](../../app/communication/session.py#L327) · [实际查询](../../app/controler/console/api.py#L180)
+
+**谁持有 Session？** Gateway 的 Registration 保存 Session 和 Dispatcher。Runtime 也把同一个 Session 传给 ServerCallbacks 和 ServerFileCallbacks，文件回调可直接发送。ServerCallbacks 的私有 `_send` 为自身的业务载荷组装信封，并为部分关键回复处理重放；其他调用方直接使用通信层接口。[共享同一连接](../../app/controler/runtime.py#L149) · [文件回调发送](../../app/controler/workers/files.py#L121) · [业务发送封装](../../app/controler/workers/callbacks.py#L875)
+
 每条 worker 连接有一个 ServerCallbacks 实例。它保存这条连接上业务协议走到了哪一步，并据此调用存储层和工作流服务。判断状态归谁，可以看它需要存活多久，以及谁有权更新它。
 
 | 需要回答的问题 | 状态归属与更新方式 |
