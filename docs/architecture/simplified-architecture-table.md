@@ -144,6 +144,11 @@ flowchart TD
 
 挂载时，父对象让子对象把 `flow.open_pr` 和 `server.search_flows` 注册到同一个 Dispatcher，并将 `on_unrouted` 设为兜底。消息到达后 Dispatcher 直接调用子对象的方法。以 `flow.open_pr` 为例，子对象核对分配凭据及 Job 所属 Flow，检查停止状态，调用 FlowToolService，随后在原连接上回复；写出回复前还会复查停止状态。这解释了当前的构造位置：父对象能提供实时分配状态，通信层只要求回调绑定到 Dispatcher，对谁创建处理器没有要求。[挂载](../../app/controler/workers/callbacks.py#L168) · [路由选择](../../app/communication/dispatch.py#L236) · [工具处理](../../app/controler/workers/flow.py#L62)
 
+**为什么不能只查 `flow.state`？** 它描述整项工作的阶段。判断一次工具调用还有效，需要回答两个更具体的问题：
+
+- **发起调用的连接仍有权代表这个 Job 吗？** 重连测试里，worker A 用新 epoch 恢复同一个 Job，连 assignment token 都沿用原值。旧连接上尚未完成的 `flow.open_pr` 随后返回 `STALE_ASSIGNMENT`，交付记录保持原值。只查同一条 Flow 记录无法区分两次连接。本机回调先按 Job 和 token 检查当前连接所知的分配，服务层再用 worker、token 和 epoch 核对数据库。[连接内检查](../../app/controler/workers/callbacks.py#L268) · [重连时序与断言](../../tests/test_flow_tools.py#L266)
+- **这次执行的停止请求进展到哪里了？** `StopStore.request(flow_id)` 从工作区绑定找到具体 Job，将 Job、worker、目录代次和 token 写入 `execution_stops`。搜索测试先成功读取，再仅登记停止请求；同一调用随后被拒绝。服务层在读快照里同时检查 Flow 是否允许编码、分配是否有效和是否已有待处理停止请求。连接上的 `stopping[job_id]` 则在开始处理该停止请求时记录，用于阻止仍在途的工具回复写出。[停止记录](../../app/persistence/stops.py#L48) · [服务层判断](../../app/controler/workflow/tools.py#L57) · [前后两次搜索](../../tests/test_flow_search.py#L90) · [发送前复查](../../app/controler/workers/flow.py#L69)
+
 其中 3 个业务回调都能调用底层 `Session.send`，实际写入共用该 Session 的发送锁。只统计 Runtime 的直接构造参数会漏掉 Flow 子回调。另有 `ConversationBroker` 和 `FileService` 在有请求时临时用 Session 作为计数键，请求结束后移除；这种引用的数量随请求变化。[发送锁](../../app/communication/session.py#L335) · [会话查询计数](../../app/controler/workers/conversation.py#L65) · [文件查询计数](../../app/controler/workers/files.py#L54)
 
 每条 worker 连接有一个 ServerCallbacks 实例。它保存这条连接上业务协议走到了哪一步，并据此调用存储层和工作流服务。判断状态归谁，可以看它需要存活多久，以及谁有权更新它。
