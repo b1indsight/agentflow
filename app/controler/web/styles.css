@@ -2018,6 +2018,7 @@ svg {
   padding: 1px 5px;
   background: var(--surface-soft);
   border: 1px solid var(--line);
+  border-radius: 3px;
   line-height: 1.2;
   font-size: var(--text-small);
   font-weight: 400;
