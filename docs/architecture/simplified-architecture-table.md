@@ -142,6 +142,8 @@ flowchart TD
 
 **为什么由 ServerCallbacks 创建 Flow 回调？** worker 执行 Job 期间可能反向调用控制端，例如请求 `flow.open_pr`。处理这类请求要知道该 Job 是否仍属于当前分配、是否正在停止。ServerCallbacks 持有本连接的 `current` 和 `stopping`，构造子对象时传入 `validate_active` 和 `is_stopping` 两个可调用对象，供它在请求到达时读取最新状态。每条连接建一次，供该连接上的多个 Job 使用。[注入依赖](../../app/controler/workers/callbacks.py#L152) · [分配凭据核验](../../app/controler/workers/callbacks.py#L268)
 
+这两个函数引用在构造时绑定一次。以同一连接上的 Job 42 为例，`is_stopping(42)` 每次调用都计算 `42 in self.stopping`。父对象最初创建空字典；`_on_prepared` 在派发前写入 `current[42]`，`_begin_stop` 在发送停止请求前写入 `stopping[42]`，此时同一个函数的返回值就从 False 变成 True。正常停止的最终回复成功写出后，`on_accept_stop` 清除停止条目和匹配的当前分配。正常完成的 Job 则由 `on_accept_result` 清除匹配的分配。连接的 epoch 在整个过程中保持不变。[绑定时传入的表达式](../../app/controler/workers/callbacks.py#L157) · [记录分配](../../app/controler/workers/callbacks.py#L915) · [开始停止](../../app/controler/workers/callbacks.py#L283) · [停止清理](../../app/controler/workers/callbacks.py#L746) · [正常完成清理](../../app/controler/workers/callbacks.py#L682)
+
 挂载时，父对象让子对象把 `flow.open_pr` 和 `server.search_flows` 注册到同一个 Dispatcher，并将 `on_unrouted` 设为兜底。消息到达后 Dispatcher 直接调用子对象的方法。以 `flow.open_pr` 为例，子对象核对分配凭据及 Job 所属 Flow，检查停止状态，调用 FlowToolService，随后在原连接上回复；写出回复前还会复查停止状态。这解释了当前的构造位置：父对象能提供实时分配状态，通信层只要求回调绑定到 Dispatcher，对谁创建处理器没有要求。[挂载](../../app/controler/workers/callbacks.py#L168) · [路由选择](../../app/communication/dispatch.py#L236) · [工具处理](../../app/controler/workers/flow.py#L62)
 
 **为什么不能只查 `flow.state`？** 它描述整项工作的阶段。判断一次工具调用还有效，需要回答两个更具体的问题：
