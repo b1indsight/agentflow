@@ -127,6 +127,20 @@ flowchart TD
 
 如果第一页就是最后一页，控制端核对默认工作区及已有 Job 的恢复记录，置 `registered=True`、调用 `worker_ready`，回复 `Registered(ready=True)`。第一次 poll 就能继续调度。如果还有下一页，控制端先回复 `Registered(ready=False)`；此时对象和 worker 记录都已存在，poll 暂缓派发，让连接循环继续收取 `Inventory`。最后一页通过检查后，同一个对象即可派发工作。这样重连时，尚在后续页里的执行记录有机会先被核对。[分页与就绪条件](../../app/controler/workers/callbacks.py#L219) · [worker 构造分页](../../app/worker/transport/state.py#L200)
 
+### ServerCallbacks 维护哪一份状态？
+
+每条 worker 连接有一个 ServerCallbacks 实例。它保存这条连接上业务协议走到了哪一步，并据此调用存储层和工作流服务。判断状态归谁，可以看它需要存活多久，以及谁有权更新它。
+
+| 需要回答的问题 | 状态归属与更新方式 |
+|---|---|
+| 现在该向哪条连接发消息？ | Gateway 按 worker ID 选当前已发布的 Session，Session 负责收发。ServerCallbacks 使用传入的 Session。[连接路由](../../app/communication/gateway.py#L133) |
+| 这条连接下一步可以接受什么消息？ | ServerCallbacks 自己维护握手进度 `registered`、后台准备任务 `preparing`、已派发待启动通知的 `starting`、当前执行 `current` 和停止中的 `stopping` 等。重连会创建新实例，再按 worker 上报的执行记录与数据库核对。[实例字段](../../app/controler/workers/callbacks.py#L132) · [重连核对](../../app/controler/workers/callbacks.py#L1008) |
+| 控制端记录的 worker 和 Job 状态是什么？ | ServerCallbacks 在发布、库存更新和断开时调用 WorkerStore，后者持久化连接代次、库存、能力与断开状态。实例上的 `self.worker` 保存连接时返回的记录，类内随后只断言它存在。Job 的归属、启动和结果由 AssignmentStore 按分配凭据写入数据库。[worker 登记](../../app/controler/workers/callbacks.py#L211) · [库存与断开](../../app/persistence/workers.py#L94) · [启动与结果](../../app/controler/workers/callbacks.py#L597) |
+
+例如收到 `Started`，ServerCallbacks 先查本连接的 `starting/current/stopping` 和 token，确认当前确实在等这个通知；再调用 `AssignmentStore.start_assignment` 核对数据库中的 Job、worker、连接代次和工作区绑定。成功后通知 JobCoordinator，并从 `starting` 移除 Job。前者检查消息顺序，后者确保这次分配仍然有效。[回调](../../app/controler/workers/callbacks.py#L597) · [事务检查](../../app/persistence/assignments.py#L290)
+
+因此通信与业务的分工可以定位到具体调用点。ServerCallbacks 内部的职责较宽：除维护连接状态外，它还安排领取与准备、推进推理槽、协调停止与恢复，并在收到结果后触发 ResultApplication。运行时也保留一组业务回调对象，用于通知 skill 设置变更；查询模型目录要同时检查回调的业务就绪状态和 Gateway 的当前 Session，以排除已被替换的连接。这是调用方需要同时了解两层状态的一处边界。[轮询](../../app/controler/workers/callbacks.py#L301) · [结果处理](../../app/controler/workers/callbacks.py#L611) · [运行时通知](../../app/controler/runtime.py#L136) · [目录查询](../../app/controler/workers/catalog.py#L33)
+
 ### 放大创建这一步：哪一层拿锁，哪一层开工？
 
 控制台和 CLI 直接调用 `FlowService.create_flow`，Issue 事件通过 `ControlService` 委托给同一方法。**Flow、首个 Attempt 和 INITIAL 一起提交**。下面按一次新 Issue 创建成功时的调用顺序展开。
