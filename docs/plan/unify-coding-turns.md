@@ -122,3 +122,11 @@ worker → control  envelope: job_id, assignment_token
 `invocations` 是 worker 在一个 job 中调用 agent 的记录。例如续接 S 收到会话不可用，随后启动 T 成功，旧结果会记录两次调用。控制器据此核验回退是否合法，也识别推送凭据过期后的同会话恢复；失败重派时还结合最后消息判断是否应再次附上原指令。[执行回执校验](../../app/controler/workflow/revisions.py) · [重派](../../app/controler/workflow/service.py)
 
 `baseline_sha` 的例子：上次交付 A，另一位开发者已推到 B，本轮发现 B 已满足要求，交付仍为 B。与 A 对比会把同事的提交算作本轮新增；与轮首观察到的 B 对比才能正确报告无新提交。若交付变成 C，control 还用 B 核验 C 包含 B 的历史。只有需要这两种判断时才需保存这次观察；是否放在回执里取决于 control 能否从本轮记录取得同一观察值。[摘要与复审](../../app/controler/workflow/revisions.py) · [提交核验](../../app/controler/workflow/revisions.py#L413)
+
+### 007 · 调用日志留在 worker，每轮结束都审核结果
+
+统一回执移除 `invocations`。逐次调用的日志保存在 worker 本地数据库。control 根据 job 的派发绑定、终态回执及交付证据审核本轮结果；回执缺失时按执行情况未知处理。历史回执仍按原版本解码。
+
+每轮结束都审核结果，包括无新提交的轮次。旧修订流程中的“请求复审”特指给 GitHub PR 加评审标签，并向已配置的 reviewer 发出评审请求；这项外部通知和本轮结果的审核是两件事。[通知条件](../../app/controler/workflow/revisions.py#L302) · [通知执行](../../app/controler/workflow/effects.py#L439)
+
+现有 `baseline_sha` 由 worker 在启动改码 agent 前记录，值取自当时远端目标分支的提交。普通修订取本次 fetch 的提交，显式重试直接读取远端分支指向；只读答复跳过这一步。在统一方案中，每轮审核均可启动，独立核验交付是否保留轮首远端历史时才需要这个参照值。[读取远端](../../app/worker/execution/vcs.py#L441) · [写入回执](../../app/worker/execution/executor.py#L382)
