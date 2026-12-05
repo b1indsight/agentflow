@@ -62,24 +62,19 @@ def _png_url(block: object) -> str:
 def _large_record(raw: bytes) -> dict:
     """Discount only structured screenshot data when applying the ordinary record limit."""
     try:
-        return _large_checkpoint(raw)
+        return _project_large_record(raw, "compacted")
     except ConversationFailure as exc:
         if exc.code != "history_limit" or b"data:image/png;base64," not in raw:
             raise
-    try:
-        row = json.loads(raw)
-    except (ValueError, RecursionError):
-        raise ConversationFailure("history_limit") from None
-    if isinstance(row, dict) and row.get("type") == "response_item":
-        payload = row.get("payload")
-        if isinstance(payload, dict) and payload.get("type") in ("function_call_output", "custom_tool_call_output"):
-            blocks = payload.get("output")
-            if isinstance(blocks, list) and len(raw) - sum(len(_png_url(b)) for b in blocks) <= MAX_LINE:
-                return row
+    row = _project_large_record(raw, "response_item")
+    blocks = row.get("payload", {}).get("output")
+    if (row.get("payload", {}).get("type") in ("function_call_output", "custom_tool_call_output")
+            and isinstance(blocks, list) and len(raw) - sum(len(_png_url(b)) for b in blocks) <= MAX_LINE):
+        return row
     raise ConversationFailure("history_limit")
 
 
-def _save_png(directory: Path, url: str) -> Path | None:
+def _save_png(directory: Path, url: str, selected: set[Path]) -> Path | None:
     """Publish complete files once: repeated and concurrent reads must preserve the registered inode."""
     if len(url) > len("data:image/png;base64,") + MAX_FILE_BASE64:
         return None
@@ -87,8 +82,12 @@ def _save_png(directory: Path, url: str) -> Path | None:
         _, data = decode_image(url)
         if len(data) > MAX_FILE_BYTES:
             return None
-        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         path = directory / (hashlib.sha256(data).hexdigest() + ".png")
+        if path in selected:
+            return path
+        if len(selected) >= MAX_LOCAL_FILES:
+            return None
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         if directory.is_symlink() or path.is_symlink():
             return None
         if not path.exists():
@@ -104,24 +103,57 @@ def _save_png(directory: Path, url: str) -> Path | None:
         return None  # Preserve the image placeholder and the rest of the conversation.
 
 
-def _large_checkpoint(raw: bytes) -> dict:
+def _project_large_record(raw: bytes, expected: str) -> dict:
     """Project only display fields from an oversized row, regardless of key order."""
-    fields = {"type": None, "timestamp": None, "payload": {
+    payload_fields: dict = {
         "compaction_response_id": None, "latest_token_usage_record": {
             "response_id": None, "usage": {"input_tokens": None, "output_tokens": None, "total_tokens": None},
         },
-    }}
-    events = ijson.basic_parse(io.BytesIO(raw))
+    } if expected == "compacted" else dict.fromkeys(("type", "phase", "channel", "id", "call_id", "output"))
+    fields = {"type": None, "timestamp": None, "payload": payload_fields}
+    block_fields = dict.fromkeys(("type", "text", "image_url"))
+    stream = io.BytesIO(raw)
+    chunk = 64 * 1024
+    events = ijson.basic_parse(stream, buf_size=chunk)
     row: dict = {}
+
+    def skip(kind: str) -> None:
+        depth = int(kind in ("start_map", "start_array"))
+        while depth:
+            token, _ = next(events)
+            depth += (token in ("start_map", "start_array")) - (token in ("end_map", "end_array"))
+
+    def read_blocks() -> list:
+        blocks: list = []
+        image_chars = 0
+        for kind, _ in events:
+            if kind == "end_array":
+                break
+            if kind == "start_map":
+                block: dict = {}
+                read_fields(block_fields, block)
+                image_chars += len(_png_url(block))
+                blocks.append(block)
+            else:
+                skip(kind)
+                blocks.append(None)  # Keep the existing unsupported-block placeholder.
+            # The parser may have read ahead one chunk. Reject an ordinary oversized
+            # prefix before collecting an unbounded list of small block dictionaries.
+            if stream.tell() - chunk - image_chars > MAX_LINE:
+                raise ConversationFailure("history_limit")
+        return blocks
 
     def read_fields(allowed: dict, result: dict) -> None:
         for event, key in events:
             if event == "end_map":
                 return
             kind, value = next(events)
-            if result is row and key == "type" and (kind != "string" or value != "compacted"):
+            if result is row and key == "type" and (kind != "string" or value != expected):
                 raise ConversationFailure("history_limit")
             if key in allowed:
+                if allowed is payload_fields and key == "output" and kind == "start_array":
+                    result[key] = read_blocks()
+                    continue
                 if kind == "start_map" and isinstance(allowed[key], dict):
                     child: dict = {}
                     result[key] = child
@@ -129,12 +161,7 @@ def _large_checkpoint(raw: bytes) -> dict:
                     continue
                 if allowed[key] is None and kind in ("string", "number"):
                     result[key] = value
-            if kind in ("start_map", "start_array"):
-                # Consume private subtrees as events, without constructing their arrays or objects.
-                depth = 1
-                while depth:
-                    token, _ = next(events)
-                    depth += (token in ("start_map", "start_array")) - (token in ("end_map", "end_array"))
+            skip(kind)
 
     try:
         if next(events)[0] != "start_map":
@@ -144,7 +171,7 @@ def _large_checkpoint(raw: bytes) -> dict:
             raise ValueError("trailing checkpoint data")
     except (ijson.JSONError, StopIteration, ValueError):
         raise ConversationFailure("history_unreadable" if row.get("type") == "compacted" else "history_limit") from None
-    if row.get("type") != "compacted":
+    if row.get("type") != expected:
         raise ConversationFailure("history_limit")
     return row
 
@@ -399,12 +426,14 @@ class CodexHistory:
         """Render text between screenshots normally; record spans only for files we wrote."""
         parts: list[str] = []
         spans: dict[tuple[int, int], Path] = {}
+        selected: set[Path] = set()
         start = position = 0
         unsupported = False
         for i, block in enumerate(blocks):
-            if (self.history_files is None or len(spans) >= MAX_LOCAL_FILES or not (url := _png_url(block))
-                    or (path := _save_png(self.history_files, url)) is None):
+            if (self.history_files is None or not (url := _png_url(block))
+                    or (path := _save_png(self.history_files, url, selected)) is None):
                 continue
+            selected.add(path)
             if start < i:
                 body, unknown = _content_blocks(blocks[start:i])
                 parts.append(redact(body))

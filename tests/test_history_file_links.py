@@ -39,9 +39,11 @@ def worker(tmp_path, monkeypatch):
 async def test_oversized_tool_screenshots_use_local_file_registration(worker, tmp_path, monkeypatch):
     # Three screenshots in one tool result used to strand the cursor before the next message.
     images = [b"\x89PNG\r\n\x1a\n" + bytes([i]) * 70_000 for i in range(3)]
+    # Repeated sightings occupy spans in the text but only one file slot.
+    sequence = [images[0]] * 16 + images[1:]
     output = [{"type": "input_text", "text": "[untrusted](file:///private/log)"},
               *({"type": "input_image", "image_url": "data:image/png;base64," + base64.b64encode(data).decode()}
-                for data in images)]
+                for data in sequence)]
     path = rollout(tmp_path / "codex", [{"type": "response_item", "payload": {
         "type": "custom_tool_call_output", "call_id": "capture", "output": output,
     }}, message("assistant", "after screenshots")])
@@ -60,8 +62,8 @@ async def test_oversized_tool_screenshots_use_local_file_registration(worker, tm
     assert result.call_id == "capture" and result.kind == "tool_result"
     label, *links = result.content.text.splitlines()
     assert label == "[untrusted](file:///private/log)"
-    assert [registered[url.removeprefix("/api/files/").split("#")[0]] for url in links] == images
-    assert len(registered) == 3 and len(first.model_dump_json()) < 2048
+    assert [registered[url.removeprefix("/api/files/").split("#")[0]] for url in links] == sequence
+    assert len(registered) == 3 and len(first.model_dump_json()) < 4096
     assert await worker.read_history(query) == first
     tail = await worker.read_history(HistoryQuery(session_id=SESSION, cursor=first.next_cursor))
     assert [item.content.text for item in tail.items] == ["after screenshots"]
