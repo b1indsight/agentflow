@@ -59,7 +59,7 @@ from app.inference.transport import InferenceProtocolError, WorkerInferenceCallb
 from app.worker.agy import AgyAgent
 from app.worker.amp import AmpCodingAgent
 from app.worker.codex import CodexAgent
-from app.worker.coding_agent import CodingAgent
+from app.worker.coding_agent import CodingAgent, HistoryFiles
 from app.worker.config import WorkerSettings
 from app.worker.execution.credentials import push_redactions
 from app.worker.execution.executor import WorkerExecutor
@@ -354,9 +354,10 @@ class WorkerRuntime:
         # worker still holds without sharing mutable executor state with the reader thread.
         scope = push_redactions.set({token for execution in self.executions.values()
                                      for token in execution.state.push_tokens}) if backend == "codex" else None
+        attachments: HistoryFiles = {}
         try:
             async with asyncio.timeout_at(deadline):
-                page = await asyncio.to_thread(source.read_history, query)
+                page = await asyncio.to_thread(source.read_history, query, attachments=attachments)
         except TimeoutError:
             raise ConversationFailure("query_timeout") from None
         finally:
@@ -367,7 +368,7 @@ class WorkerRuntime:
                 return await self.register_file(path, owner, session_id=query.session_id)
             return await self.register_file(path, owner)
 
-        return await link_history(page, register, backend=backend, deadline=deadline)
+        return await link_history(page, register, attachments=attachments, backend=backend, deadline=deadline)
 
     def inference_capability(self) -> InferenceCapability | None:
         """Describe the authorized backend; actual execution checks native prerequisites."""

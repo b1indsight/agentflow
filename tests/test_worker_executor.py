@@ -24,7 +24,7 @@ from app.domain.models import (
     SessionUnavailable,
     VcsKind,
 )
-from app.worker.coding_agent import AgentPrompt, CodingAgent, cli_prompt
+from app.worker.coding_agent import AgentPrompt, CodingAgent, HistoryFiles, cli_prompt
 from app.worker.execution.executor import InitialCodingOutput, WorkerExecutor
 from app.worker.execution.lifecycle import WorkerExecution
 from app.worker.execution.vcs import VcsOutcome, VcsVerificationError
@@ -45,7 +45,7 @@ class RecordingAgent(CodingAgent):
     async def discover_models(self) -> list:
         return []
 
-    def read_history(self, query: HistoryQuery) -> HistoryPage:
+    def read_history(self, query: HistoryQuery, *, attachments: HistoryFiles | None = None) -> HistoryPage:
         """The scripted coding agent has no native history records."""
         return HistoryPage(session_id=query.session_id, status="not_found")
 

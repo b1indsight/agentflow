@@ -15,7 +15,7 @@ from mdit_py_plugins.footnote import footnote_plugin
 from app.contracts.conversation import HistoryItem, HistoryPage
 from app.contracts.files import FileFailure
 from app.worker.amp import AmpAttachment
-from app.worker.coding_agent import ViewImageResult
+from app.worker.coding_agent import HistoryFiles
 from app.worker.execution.prompts import revision_markdown_parts
 
 MAX_LOCAL_FILES = 16
@@ -178,7 +178,7 @@ def _destinations(text: str) -> dict[tuple[int, int], Path | AmpAttachment]:
 
 async def link_history(
     page: HistoryPage, register: Callable[[Path | str, str], Awaitable[str]], *,
-    backend: str, deadline: float,
+    attachments: HistoryFiles, backend: str, deadline: float,
 ) -> HistoryPage:
     """Best-effort registration within the history request's remaining time and size budgets."""
     # Amp's page contains shared cache objects, and its cursor hashes their native text.
@@ -195,9 +195,7 @@ async def link_history(
     paths: dict[Path | AmpAttachment, None] = dict.fromkeys(
         path for spans in destinations for path in spans.values()
     )
-    for item in page.items:
-        if isinstance(item, ViewImageResult):
-            paths.update(dict.fromkeys(item.images.values()))
+    paths.update(dict.fromkeys(path for files in attachments.values() for path in files.values()))
     # Relative candidates must not exhaust the existing budget for explicit files.
     selected = sorted(paths, key=lambda path: isinstance(path, Path) and not path.is_absolute())[:MAX_LOCAL_FILES]
     links: dict[Path | AmpAttachment, str] = {}
@@ -238,10 +236,10 @@ async def link_history(
             size += after - before
 
     for item, spans in zip(page.items, destinations, strict=True):
-        if isinstance(item, ViewImageResult):
+        if files := attachments.get(item.id):
             replace_text(item, json.dumps({
                 "text": item.content.text,
-                "files": [{"name": name, "url": links.get(source)} for name, source in item.images.items()],
+                "files": [{"name": name, "url": links.get(source)} for name, source in files.items()],
             }, ensure_ascii=False))
         for (start, end), path in sorted(spans.items(), reverse=True):
             if path in links:
@@ -249,4 +247,4 @@ async def link_history(
                 # Markdown carries the display name in a fragment; structured images carry it separately.
                 url = f"{links[path]}#name={quote(path.name, safe='')}"
                 replace_text(item, body[:start] + url + body[end:])
-    return HistoryPage.model_validate(page.model_dump())
+    return page

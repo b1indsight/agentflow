@@ -13,7 +13,13 @@ from app.contracts.conversation import HistoryPage, HistoryQuery
 from app.domain.json import strict_json
 from app.domain.models import CodingExecutionContext, CodingExecutionResult, SessionUnavailable
 from app.worker.agy.history import agy_working_directory, read_agy_history
-from app.worker.coding_agent import AgentPrompt, CodingAgent, cli_prompt, resolve_session_file
+from app.worker.coding_agent import (
+    AgentPrompt,
+    CodingAgent,
+    HistoryFiles,
+    cli_prompt,
+    resolve_session_file,
+)
 from app.worker.execution.cli_process import ProcessResult, run_cli_process
 from app.worker.execution.credentials import (
     credential_values,
@@ -116,7 +122,7 @@ class AgyAgent(CodingAgent):
         self.trusted_host = trusted_host
         self.timeout = timeout
 
-    def read_history(self, query: HistoryQuery) -> HistoryPage:
+    def read_history(self, query: HistoryQuery, *, attachments: HistoryFiles | None = None) -> HistoryPage:
         return read_agy_history(query)
 
     def register_file(self, source: Path | str, files: FileLinks, *, session_id: str | None = None) -> str:

@@ -136,10 +136,10 @@ async def test_runtime_shares_configured_agent_for_coding_and_history(
 
     session_id = ("T-" if backend == "amp" else "") + "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
     page = HistoryPage(session_id=session_id, status="unsupported")
-    monkeypatch.setattr(expected, "read_history", lambda self, query: HistoryPage(
+    monkeypatch.setattr(expected, "read_history", lambda self, query, *, attachments=None: HistoryPage(
         session_id=query.session_id, status="not_found",
     ))
-    monkeypatch.setattr(agent, "read_history", lambda query: page)
+    monkeypatch.setattr(agent, "read_history", lambda query, *, attachments=None: page)
     assert await runtime.read_history(HistoryQuery(session_id=session_id)) == page
     assert other.executor.code_agent is agent
 

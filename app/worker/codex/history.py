@@ -23,7 +23,7 @@ from app.contracts.conversation import (
 from app.contracts.files import MAX_FILE_BASE64, MAX_FILE_BYTES, FileFailure
 from app.contracts.input_images import decode_image
 from app.domain.models import AgentModelSettings
-from app.worker.coding_agent import ViewImageResult
+from app.worker.coding_agent import HistoryFiles
 from app.worker.execution.credentials import credential_values, redact_agent_text
 from app.worker.execution.history_file import (
     MAX_LINE,
@@ -240,13 +240,13 @@ class CodexHistory:
         self._image_cache = image_cache.absolute() if image_cache is not None else None
         self._reads = threading.BoundedSemaphore(2)
 
-    def query(self, query: HistoryQuery) -> HistoryPage:
-        """Read one validated session query without blocking the event loop's caller."""
+    def query(self, query: HistoryQuery, *, attachments: HistoryFiles | None = None) -> HistoryPage:
+        """Read one validated session query, keeping cache paths out of the page."""
         # Hold the permit in the thread: cancelling to_thread cannot stop file I/O.
         if not self._reads.acquire(blocking=False):
             raise ConversationFailure("query_busy")
         try:
-            return self._read(query)
+            return self._read(query, attachments)
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
             raise ConversationFailure("history_unreadable") from exc
         finally:
@@ -324,7 +324,7 @@ class CodexHistory:
             raise ConversationFailure("history_unreadable")
         return raw, payload
 
-    def _read(self, query: HistoryQuery) -> HistoryPage:
+    def _read(self, query: HistoryQuery, attachments: HistoryFiles | None) -> HistoryPage:
         """Locate the source, validate its position, and read one bounded page."""
         path = self._path(query.session_id)
         if path is None:
@@ -333,7 +333,7 @@ class CodexHistory:
             return HistoryPage(session_id=query.session_id, status="not_found")
         with open_history_file(self.root, path) as file:
             identity = self._seek_history(file, query)
-            return self._read_page(file, query, identity)
+            return self._read_page(file, query, identity, attachments)
 
     @staticmethod
     def _seek_history(file: BinaryIO, query: HistoryQuery) -> str:
@@ -355,7 +355,9 @@ class CodexHistory:
             raise ConversationFailure("cursor_invalid")
         return identity
 
-    def _read_page(self, file: BinaryIO, query: HistoryQuery, identity: str) -> HistoryPage:
+    def _read_page(
+        self, file: BinaryIO, query: HistoryQuery, identity: str, attachments: HistoryFiles | None,
+    ) -> HistoryPage:
         """Scan complete records, retaining the offset of any unconsumed record."""
         page = HistoryPage(session_id=query.session_id)
         offset = file.tell()
@@ -373,7 +375,7 @@ class CodexHistory:
                 break
             row = _large_record(raw) if len(raw) > MAX_LINE else json.loads(raw)
             scanned += len(raw)
-            item, unsupported = self._item(row, query.session_id, offset, file)
+            item, unsupported, images = self._item(row, query.session_id, offset, file)
             if item is not None:
                 item_size = fit_history_item(item)
                 if len(page.items) >= query.limit or size + item_size > MAX_PAGE:
@@ -381,6 +383,8 @@ class CodexHistory:
                     page.has_more = True
                     break
                 page.items.append(item)
+                if images and attachments is not None:
+                    attachments[item.id] = images
                 size += item_size
             if unsupported:
                 page.status = "unsupported"
@@ -397,7 +401,9 @@ class CodexHistory:
         preview = file.readline(limit + 1)
         return len(preview) > limit or preview.endswith(b"\n")
 
-    def _item(self, row: dict, session_id: str, offset: int, file: BinaryIO) -> tuple[HistoryItem | None, bool]:
+    def _item(
+        self, row: dict, session_id: str, offset: int, file: BinaryIO,
+    ) -> tuple[HistoryItem | None, bool, dict[str, Path] | None]:
         if row.get("type") == "compacted":
             # Only counters are public; a checkpoint may contain the entire private context.
             payload = row.get("payload", {})
@@ -422,9 +428,9 @@ class CodexHistory:
                     matched = payload.get("compaction_response_id") and payload["compaction_response_id"] == record.get("response_id")
                     body += ("本次压缩调用：" if matched else "最近一次用量：") + " · ".join(counts) + " tokens。"
             return HistoryItem(id=f"{session_id}:{offset}", timestamp=row.get("timestamp"), role="system",
-                               kind="message", content=ConversationContent(text=body)), False
+                               kind="message", content=ConversationContent(text=body)), False, None
         if row.get("type") != "response_item":
-            return None, False
+            return None, False, None
         payload = row.get("payload", {})
         kind = payload.get("type")
         if (
@@ -432,8 +438,9 @@ class CodexHistory:
             or payload.get("phase") == "analysis"
             or payload.get("channel") == "analysis"
         ):
-            return None, False
+            return None, False, None
         data = {"id": f"{session_id}:{offset}", "timestamp": row.get("timestamp")}
+        images: dict[str, Path] | None = None
 
         def text(value: str) -> str:
             if not isinstance(value, str):
@@ -480,7 +487,7 @@ class CodexHistory:
             unsupported = False
             output = payload["output"]
             if isinstance(output, list):
-                images: dict[str, Path] = {}
+                images = {}
                 blocks = []
                 for block in output:
                     url = _image_url(block)
@@ -495,13 +502,8 @@ class CodexHistory:
                             continue
                     blocks.append(block)
                 output, unsupported = _content_blocks(blocks)
-                if images:
-                    return ViewImageResult.model_validate({
-                        **data, "role": "tool", "kind": "tool_result", "call_id": _call_id(payload),
-                        "content": ConversationContent(name="view_image", text=text(output)), "images": images,
-                    }), unsupported
             data.update(role="tool", kind="tool_result", call_id=_call_id(payload),
-                        content=ConversationContent(text=text(output)))
+                        content=ConversationContent(name="view_image" if images else None, text=text(output)))
         elif kind == "local_shell_call":
             unsupported = False
             action = payload.get("action")
@@ -607,4 +609,4 @@ class CodexHistory:
                 content=ConversationContent(text=text(placeholder)),
             )
             unsupported = True
-        return HistoryItem.model_validate(data), unsupported
+        return HistoryItem.model_validate(data), unsupported, images

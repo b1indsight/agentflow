@@ -10,10 +10,10 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Protocol
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError
+from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError
 
 from app.contracts.catalog import CatalogModel
-from app.contracts.conversation import HistoryItem, HistoryPage, HistoryQuery
+from app.contracts.conversation import HistoryPage, HistoryQuery
 from app.contracts.files import MAX_FILE_BYTES, FileFailure
 from app.domain.inference_models import InferenceMessage
 from app.domain.json import strict_json
@@ -21,6 +21,7 @@ from app.domain.models import CodingExecutionContext, CodingExecutionResult
 from app.worker.state.file_links import FileLinks
 
 type AgentPrompt = str | list[InferenceMessage]
+type HistoryFiles = dict[str, dict[str, Path]]  # History item ID -> display name -> local path.
 
 
 def cli_prompt(prompt: AgentPrompt) -> str:
@@ -56,12 +57,6 @@ class LocalFile(BaseModel):
     path: Path
     device: int
     inode: int
-
-
-class ViewImageResult(HistoryItem):
-    """Map display names to local files, with paths excluded from the history wire."""
-
-    images: dict[str, Path] = Field(exclude=True)
 
 
 def _read(path: Path, expected: LocalFile | None = None) -> tuple[LocalFile, bytes]:
@@ -207,7 +202,9 @@ class CodingAgent(Protocol):
         """Return native candidates (possibly empty); raise CatalogUnavailable on failure."""
         ...
 
-    def read_history(self, query: HistoryQuery) -> HistoryPage: ...
+    def read_history(self, query: HistoryQuery, *, attachments: HistoryFiles | None = None) -> HistoryPage:
+        """Return one history page; collect its local files separately if requested."""
+        ...
 
     def register_file(self, source: Path | str, files: FileLinks, *, session_id: str | None = None) -> str:
         """Register a local path by default; backends interpret their relative paths and string sources."""

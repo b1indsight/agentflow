@@ -22,7 +22,13 @@ from app.domain.models import (
     SessionUnavailable,
 )
 from app.worker.codex.history import CodexHistory
-from app.worker.coding_agent import AgentPrompt, CodingAgent, cli_prompt, resolve_session_file
+from app.worker.coding_agent import (
+    AgentPrompt,
+    CodingAgent,
+    HistoryFiles,
+    cli_prompt,
+    resolve_session_file,
+)
 from app.worker.execution.credentials import (
     credential_values,
     git_credential_environment,
@@ -150,9 +156,9 @@ class CodexAgent(CodingAgent):
         # Omit --bundled to use Codex's native refresh policy.
         return await read_model_catalog([CODEX_BIN, "debug", "models"], _codex_environment(), parse)
 
-    def read_history(self, query: HistoryQuery) -> HistoryPage:
+    def read_history(self, query: HistoryQuery, *, attachments: HistoryFiles | None = None) -> HistoryPage:
         """Read native rollout history independently of coding authorization."""
-        return self._history.query(query)
+        return self._history.query(query, attachments=attachments)
 
     def register_file(self, source: Path | str, files: FileLinks, *, session_id: str | None = None) -> str:
         """Resolve relative paths against the Codex session before ordinary file registration."""
