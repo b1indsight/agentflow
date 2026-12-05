@@ -343,9 +343,10 @@ class ControlService:
             self.flows.using(tx).transition(flow, FlowEvent.RETRY_REQUESTED)
             self._retry_revision(tx, flow, failed, notes)
         elif delivery.state is DeliveryState.WAITING:
-            AttemptService(tx).enqueue_coding(flow, branch=delivery.branch, payload={
-                "owner_messages": notes, "agent_task_request_id": request_id,
-            })
+            AttemptService(tx).enqueue_coding(
+                flow, branch=delivery.branch, pending_inputs=notes,
+                payload={"agent_task_request_id": request_id},
+            )
         else:
             batch = reviews.create_batch(flow, trigger="strong", feedback=[])
             job = jobs.enqueue_job(flow, JobKind.REVISION, {
