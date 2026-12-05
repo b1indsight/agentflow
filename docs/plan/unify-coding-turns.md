@@ -1,6 +1,6 @@
 # 将 coding 和 revision 合并为一轮编码任务
 
-状态：设计取舍已确认，实施计划待审阅。目标是让每次派给 coding agent 的指令对应一个 `CODING` 作业、一份 `CodingTask` 和一份终态结果。轮次沿用现有 job ID，同一 attempt 可以跨多轮复用工作区和会话。工作区初始化、Judge 判定和归档各有自己的作业边界。设计背景见[修订循环调查](../architecture/review-loop.md)。
+状态：已按确认方案实现，待合并。目标是让每次派给 coding agent 的指令对应一个 `CODING` 作业、一份 `CodingTask` 和一份终态结果。轮次沿用现有 job ID，同一 attempt 可以跨多轮复用工作区和会话。工作区初始化、Judge 判定和归档各有自己的作业边界。设计背景见[修订循环调查](../architecture/review-loop.md)。
 
 ## 当前实施计划
 
@@ -184,3 +184,8 @@ agent 的业务输出保留 `summary`、`addressed`、`deferred`；可选的 `in
 ### 012 · 在所有 Flow 已归档后切换协议
 
 此决定取代初稿及早期修订中的过渡方案。升级时没有需要续跑的旧任务，control 和 worker 可一次切换协议并移除旧派发路径。归档记录按需读取；新任务仍支持运行中断恢复与回执幂等重放。
+
+
+### 013 · 实现统一编码轮次
+
+派发、worker 执行和收件均使用统一编码协议。网页追加与 CI 直接创建编码作业，评审作业按 job 关联反馈版本。等待工具结束当前 job，已有 PR 保持开放，用户回复后在原会话继续。worker 保留工作区，记录调用，在原会话最多补正一次。创建 PR、更新分支及答复评审分别核验对应证据。[协议](../../app/contracts/protocol.py) · [评审流程](../architecture/review-loop.md) · [升级说明](../operations/upgrade.md)

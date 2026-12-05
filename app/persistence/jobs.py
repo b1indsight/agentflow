@@ -83,6 +83,14 @@ class JobStore(Repository):
                 " OR (started_at IS NOT NULL AND result_received_at IS NULL)) LIMIT 1", (flow_id,),
             ).fetchone() is not None
 
+    def has_active_coding(self, flow_id: int) -> bool:
+        with self._db.connection() as connection:
+            return connection.execute(
+                "SELECT 1 FROM jobs j JOIN flows f ON f.current_attempt_id=j.attempt_id"
+                " WHERE f.id=%s AND j.kind='coding' AND j.state IN ('queued','running') LIMIT 1",
+                (flow_id,),
+            ).fetchone() is not None
+
     def has_pending_result(self, flow_id: int) -> bool:
         with self._db.connection() as connection:
             return (

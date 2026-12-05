@@ -294,6 +294,12 @@ class RepositoryWorkspaces:
         assert slots[0].binding is not None
         return slots[0].binding
 
+    def baseline(self, binding: WorkspaceBinding) -> str:
+        baseline = self._owned(self._load(), binding).baseline
+        if baseline is None:
+            raise VcsVerificationError("workspace", "workspace has no allocation baseline")
+        return baseline
+
     def _repository_lock(self, repository: str) -> asyncio.Lock:
         return self._repository_locks.setdefault(repository, asyncio.Lock())
 

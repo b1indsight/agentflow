@@ -371,7 +371,7 @@ async def test_control_gateway_and_worker_client_complete_one_remote_job(store, 
     delivery = required(store.attempts.get_delivery(flow.id))
     assert delivery.state is DeliveryState.OPEN and delivery.pr_number == 17
     assert delivery.head_sha == terminal.result.commit_sha
-    call = required(store.tool_calls.get(terminal.result.open_pr_call_id))
+    call = required(store.tool_calls.for_delivery(job.id, terminal.result.delivery_receipt))
     assert call.response == terminal.result.delivery_receipt
     assert github.opened == ["feat/implement-task"] and len(agent.started) == 1
     assert agent.models == ["codex-wire-model" if worker.settings.coding_agent == "codex"

@@ -249,6 +249,19 @@ class Job(BaseModel):
         return self
 
     @property
+    def has_review_batch(self) -> bool:
+        return self.kind is JobKind.CODING and (self.payload or {}).get("batch_id") is not None
+
+    @property
+    def needs_pr_context(self) -> bool:
+        return self.has_review_batch or (self.kind is JobKind.CODING and "ci_head_sha" in (self.payload or {}))
+
+    @property
+    def continues_pr(self) -> bool:
+        return self.needs_pr_context or (self.kind is JobKind.CODING and
+            (self.payload or {}).get("coding", {}).get("pr_number") is not None)
+
+    @property
     def execution_kind(self) -> str:
         """Discriminator used in worker execution receipts."""
         return "workspace_init" if self.kind is JobKind.INITIAL else self.kind.value
@@ -433,13 +446,12 @@ class DeferredComment(FeedbackRef):
     reason: str
 
 
-class RevisionCodingOutput(BaseModel):
-    """codex 修订 run 的结构化产出。见 docs/architecture/review-loop.md §B.4。"""
+class CodingOutput(BaseModel):
+    """Agent-authored outcome for one coding turn."""
 
     model_config = ConfigDict(extra="forbid")
 
     summary: str = Field(min_length=1)
-    vcs_backend_used: VcsKind
     addressed: list[AddressedComment]
     deferred: list[DeferredComment]
-    needs_clarification: list[str]
+    input_request: str | None = Field(default=None, min_length=1, max_length=4000)

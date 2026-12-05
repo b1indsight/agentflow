@@ -10,7 +10,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from loguru import logger
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import ValidationError
 
 from app.contracts.protocol import (
     ArchiveResult,
@@ -23,16 +23,14 @@ from app.contracts.protocol import (
     ExecutionTask,
     PushSecret,
     RevisionExecutionRecord,
-    RevisionTask,
-    RevisionTaskResult,
     WorkspaceInitResult,
     WorkspaceInitTask,
 )
 from app.domain.models import (
     CodingExecutionContext,
     CodingExecutionResult,
+    CodingOutput,
     GitHubCapability,
-    RevisionCodingOutput,
     SessionUnavailable,
     VcsKind,
     utcnow,
@@ -41,21 +39,18 @@ from app.worker.coding_agent import CodingAgent
 from app.worker.execution.credentials import push_redactions
 from app.worker.execution.gh import require_gh
 from app.worker.execution.prompts import (
+    add_backend_instructions,
     build_initial_correction_prompt,
     build_initial_prompt,
-    build_revision_prompt,
-    build_revision_retry_prompt,
 )
 from app.worker.execution.skill import skill_link_dirs
 from app.worker.execution.vcs import (
-    PendingLocalWork,
     VcsExecutionContext,
     VcsVerificationError,
     agent_guidance,
     local_commit,
-    prepare_revision_context,
+    prepare_pr_context,
     prepare_vcs_context,
-    revalidate_revision_context,
     verify_revision_outcome,
     verify_vcs_outcome,
 )
@@ -64,17 +59,8 @@ from app.worker.state.execution import ExecutionState, ExecutionStateError
 from app.worker.transport.mcp import FlowToolCaller, WorkerMCP
 
 VCS_VERIFICATION_EXIT_CODE = 65
-INITIAL_CORRECTION_LIMIT = 2
+CORRECTION_LIMIT = 1
 PUSH_RENEWED = "Your push credential was renewed. Continue the original task."
-
-
-class InitialCodingOutput(BaseModel):
-    """Strict structured result required from a delivery coding run."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    summary: str
-    vcs_backend_used: VcsKind
 
 
 class WorkerExecutor:
@@ -131,11 +117,7 @@ class WorkerExecutor:
                 agent = self.allowed_agents.get(task.coding_agent)
             if agent is None:
                 raise ValueError(f"coding agent {task.coding_agent} is not authorized on this worker")
-            if isinstance(task, CodingTask):
-                result: CodingResult | RevisionTaskResult
-                result = await self._code(task, secret, tool_caller, agent)
-            else:
-                result = await self._revision(task, secret, agent)
+            result = await self._code(task, secret, tool_caller, agent)
         finally:
             push_redactions.reset(scope)
         try:
@@ -193,6 +175,8 @@ class WorkerExecutor:
             assignment = self.state.assignment
             if assignment is None or assignment.task != task:
                 raise VcsVerificationError("binding", "coding assignment target is missing")
+            if task.pr_number is not None and not task.resume_session_id:
+                raise VcsVerificationError("session", "existing PR requires the original session")
             model = assignment.model
             effort = assignment.effort
             capability = await self._credentials(secret, task.repo, assignment)
@@ -201,42 +185,43 @@ class WorkerExecutor:
                 raise VcsVerificationError("binding", "coding workspace changed")
             self.state.bind_workspace(binding)
             workspace = self.workspaces.path(binding)
-            pending_work = ""
-            if task.previous_head_sha:
-                try:
-                    baseline = await prepare_revision_context(workspace, task.branch, task.previous_head_sha, capability)
-                except PendingLocalWork as error:
-                    if not task.resume_session_id:
-                        raise
-                    baseline = await prepare_revision_context(
-                        workspace, task.branch, task.previous_head_sha, capability, explicit_retry=True,
-                    )
-                    pending_work = f"Worker check: {error}. Reconcile the existing work with the remote tip. "
-                vcs_context = replace(baseline, require_new_commit=False)
+            answer_sha = await local_commit(workspace) if task.purpose == "answer" else None
+            if (task.pr_number or task.previous_head_sha) and answer_sha is None:
+                vcs_context = await prepare_pr_context(workspace, task.branch, capability, remote=task.remote)
             else:
                 vcs_context = replace(await prepare_vcs_context(workspace, task.branch, remote=task.remote),
                                       push_token=capability)
-            await self.workspaces.configure_git_identity(
-                binding, capability.bot_login, capability.bot_user_id,
-            )
+                if task.resume_session_id and task.pr_number is None:
+                    baseline = self.workspaces.baseline(binding)
+                    vcs_context = replace(vcs_context, git_base_sha=baseline, jj_ancestor_sha=baseline,
+                                          jj_base_sha=baseline if vcs_context.jj_base_sha else None)
+            if answer_sha is None:
+                await self.workspaces.configure_git_identity(binding, capability.bot_login, capability.bot_user_id)
             receipt = self.workspaces.skill_receipt(binding)
-            if not task.previous_head_sha:
+            if not task.resume_session_id:
                 await self.workspaces.skills.install(workspace, task.task_content, agent, model, effort, receipt)
             skill_dirs = skill_link_dirs(workspace, receipt)
         except VcsVerificationError as error:
             return _vcs_failure(task.resume_session_id, "", error.stage, str(error))
         except OSError:
             return _vcs_failure(task.resume_session_id, "", "bootstrap", "repository filesystem preparation failed")
-        prompt = build_initial_prompt(
-            task.task_content,
-            (f"{pending_work}Continue on the existing pushed branch {task.branch}. Push any new changes; "
-             "if no changes are needed, keep the current commit." if task.previous_head_sha
-             else agent_guidance(task.branch, remote=task.remote)),
-        )
-        schema_path = _write_output_schema(InitialCodingOutput)
+        if task.pr_number is not None:
+            rules = ("Answer only. Do not modify code, commit or push." if task.purpose == "answer" else
+                     "Continue in the existing checkout. Preserve local and remote changes. "
+                     "Ordinary push to the existing PR branch if needed; no change is acceptable.")
+            prompt = add_backend_instructions(
+                task.task_content, f"\n\n{rules} Target PR #{task.pr_number}, branch {task.branch}. "
+                "To pause this turn call flow.request_user_input. Return the requested JSON schema.",
+            )
+        else:
+            prompt = build_initial_prompt(task.task_content, (
+                f"Continue on branch {task.branch}; keep existing work." if task.resume_session_id
+                else agent_guidance(task.branch, remote=task.remote)
+            ))
+        schema_path = _write_output_schema(CodingOutput)
         run: CodingExecutionResult | None = None
         try:
-            async with WorkerMCP(tool_caller, vcs_context) as mcp:
+            async with WorkerMCP(tool_caller, vcs_context, allow_open_pr=task.pr_number is None) as mcp:
                 context = CodingExecutionContext(
                     github=capability, mcp_url=mcp.url, mcp_token=mcp.token, images=tuple(task.images),
                     skill_dirs=skill_dirs,
@@ -246,7 +231,7 @@ class WorkerExecutor:
                         run = await agent.resume(task.resume_session_id, prompt, cwd=workspace,
                                                  output_schema=schema_path, context=context)
                     except SessionUnavailable:
-                        return _vcs_failure(task.resume_session_id, "", "session", "original coding session is unavailable")
+                        return self._session_unavailable(task.resume_session_id)
                 else:
                     run = await agent.start(
                         prompt, workspace, output_schema=schema_path, context=context, model=model, effort=effort,
@@ -254,6 +239,10 @@ class WorkerExecutor:
                 session_id = task.resume_session_id or run.session_id
                 corrections = 0
                 while True:
+                    self.state.record_invocation(RevisionExecutionRecord(
+                        mode="resume" if corrections or task.resume_session_id else "start",
+                        session_id=run.session_id, exit_code=run.exit_code, failure=run.failure_kind,
+                    ))
                     if run.session_id != session_id:
                         return _vcs_failure(
                             session_id, run.last_message, "session", "resume returned a different session",
@@ -263,26 +252,29 @@ class WorkerExecutor:
                         capability = await self._credentials(secret, task.repo, assignment)
                         context = replace(context, github=capability)
                         mcp.vcs_context = vcs_context = replace(vcs_context, push_token=capability)
-                    result = await self._initial_result(run, vcs_context, mcp)
+                    result = await self._turn_result(task, run, vcs_context, mcp, answer_sha)
                     # Verification awaits subprocesses; check authority before accepting or resuming.
                     if self.state.assignment is not assignment or self.workspaces.lookup(task.repo, task.flow_id) != binding:
                         raise VcsVerificationError("binding", "assignment changed during completion checks")
                     if (result.exit_code == 0 or not session_id
-                            or corrections == INITIAL_CORRECTION_LIMIT):
+                            or corrections == CORRECTION_LIMIT):
                         if result.exit_code != 0 and corrections:
                             result.last_message += (
-                                f"\n\nCorrection attempts: {corrections}/{INITIAL_CORRECTION_LIMIT}"
+                                f"\n\nCorrection attempts: {corrections}/{CORRECTION_LIMIT}"
                             )
                         return result
                     if expired and mcp.last_result is None and mcp.input_request is None:
                         correction = PUSH_RENEWED
+                    elif task.pr_number is not None:
+                        correction = (f"Completion check failed: {result.failure_detail}. Continue in this session. "
+                                      "Preserve completed work and correct the result.")
                     else:
                         correction = build_initial_correction_prompt(
                             vcs_context, result.failure_stage or "execution",
                             result.failure_detail or "completion checks failed", mcp.last_result,
                         )
                     corrections += 1
-                    logger.info("feeding INITIAL failure back to CodingAgent: stage={} correction={}",
+                    logger.info("feeding turn failure back to CodingAgent: stage={} correction={}",
                                 result.failure_stage, corrections)
                     try:
                         run = await agent.resume(
@@ -290,9 +282,7 @@ class WorkerExecutor:
                             output_schema=schema_path, context=context,
                         )
                     except SessionUnavailable:
-                        return _vcs_failure(
-                            session_id, run.last_message, "session", "original coding session is unavailable",
-                        )
+                        return self._session_unavailable(session_id)
         except VcsVerificationError as error:
             return _vcs_failure(
                 run.session_id if run else None, run.last_message if run else "", error.stage, str(error),
@@ -300,207 +290,67 @@ class WorkerExecutor:
         finally:
             schema_path.unlink(missing_ok=True)
 
-    @staticmethod
-    async def _initial_result(
-        run: CodingExecutionResult, vcs_context: VcsExecutionContext, mcp: WorkerMCP,
+    def _session_unavailable(self, session_id: str) -> CodingResult:
+        self.state.record_invocation(RevisionExecutionRecord(
+            mode="resume", session_id=session_id, exit_code=VCS_VERIFICATION_EXIT_CODE, failure="session_unavailable",
+        ))
+        return _vcs_failure(session_id, "", "session", "original coding session is unavailable")
+
+    async def _turn_result(
+        self, task: CodingTask, run: CodingExecutionResult, vcs_context: VcsExecutionContext,
+        mcp: WorkerMCP, answer_sha: str | None,
     ) -> CodingResult:
-        """Verify the final push and return its outcome alongside the original tool receipt."""
-        tool_call_id, tool_result = mcp.last_call_id, mcp.last_result
-        if run.exit_code != 0:
-            return CodingResult(
-                session_id=run.session_id,
-                last_message=run.last_message,
-                exit_code=run.exit_code,
-                failure_stage="execution",
-                failure_detail=(run.failure_detail
-                                or "CodingAgent exited unsuccessfully; execution may have occurred"),
-            )
-        if not run.session_id:
-            return _vcs_failure(None, run.last_message, "session", "missing coding session")
+        """Verify only the action authorized for this turn before accepting its receipt."""
+        result = CodingResult(session_id=run.session_id, last_message=run.last_message, exit_code=run.exit_code)
+        if run.exit_code:
+            result.failure_stage = "execution"
+            result.failure_detail = run.failure_detail or "CodingAgent exited unsuccessfully; execution may have occurred"
+            return result
         try:
-            output = InitialCodingOutput.model_validate_json(run.last_message)
+            if not run.session_id:
+                raise VcsVerificationError("session", "missing coding session")
+            output = CodingOutput.model_validate_json(run.last_message)
+            if answer_sha is not None:
+                if await local_commit(vcs_context.repo_path) != answer_sha:
+                    raise VcsVerificationError("commit", "answer changed the local commit")
+                result.commit_sha = answer_sha
+            elif mcp.input_request is None:
+                backend = self.state.coding_vcs(task.attempt_id)
+                if backend is None:
+                    if mcp.last_vcs_outcome is not None:
+                        backend = mcp.last_vcs_outcome.backend
+                    else:
+                        backend = VcsKind.JJ if vcs_context.jj_base_sha else VcsKind.GIT
+                if task.pr_number or task.previous_head_sha:
+                    outcome = await verify_revision_outcome(vcs_context, backend)
+                    result.baseline_sha = vcs_context.git_base_sha
+                else:
+                    outcome = await verify_vcs_outcome(vcs_context, backend)
+                if mcp.last_result and outcome.commit_sha != mcp.last_result.head_sha:
+                    raise VcsVerificationError("delivery", "delivery head changed after flow.open_pr")
+                self.state.bind_coding_vcs(task.attempt_id, backend)
+                result.branch, result.commit_sha, result.remote_sha = outcome.branch, outcome.commit_sha, outcome.remote_sha
+            if task.pr_number is None and mcp.input_request is None and mcp.last_result is None:
+                raise VcsVerificationError("delivery", "completion tool required")
+            result.output = output
+            result.delivery_receipt = mcp.last_result
+            result.input_request = mcp.input_request
         except ValidationError:
-            # Validation errors include raw input, which may contain credentials.
-            return _vcs_failure(run.session_id, run.last_message, "result", "missing VCS backend")
-        try:
-            outcome = await verify_vcs_outcome(vcs_context, output.vcs_backend_used)
+            return _vcs_failure(run.session_id, run.last_message, "result", "invalid coding output")
         except VcsVerificationError as error:
             return _vcs_failure(run.session_id, run.last_message, error.stage, str(error))
-        if mcp.input_request is None and (tool_call_id is None or tool_result is None):
-            return _vcs_failure(
-                run.session_id,
-                run.last_message,
-                "delivery",
-                "CodingAgent did not complete flow.open_pr or flow.request_user_input",
-            )
-        logger.info(
-            "verified CodingAgent VCS outcome: backend={} branch={} commit={}",
-            outcome.backend,
-            outcome.branch,
-            outcome.commit_sha,
-        )
-        return CodingResult(
-            session_id=run.session_id,
-            last_message=run.last_message,
-            exit_code=run.exit_code,
-            vcs_backend=outcome.backend,
-            branch=outcome.branch,
-            commit_sha=outcome.commit_sha,
-            remote_sha=outcome.remote_sha,
-            pushed=True,
-            open_pr_call_id=tool_call_id,
-            delivery_receipt=tool_result,
-            input_request=mcp.input_request,
-        )
-
-    async def _revision(
-        self, task: RevisionTask, secret: AssignmentSecret | None, agent: CodingAgent,
-    ) -> RevisionTaskResult:
-        """Resume with fresh credentials, falling back once only after proven non-execution."""
-        result = RevisionTaskResult(
-            batch_id=task.batch_id, feedback_refs=list(task.feedback), flow_id=task.flow_id,
-            attempt_id=task.attempt_id, previous_session_id=task.session_id,
-            session_id=task.session_id, session_generation=task.session_generation,
-            mode="resume" if task.session_id else "fallback", last_message="", exit_code=65,
-        )
-        schema_path: Path | None = None
-        assignment = self.state.assignment
-        model = assignment.model if assignment is not None else None
-        effort = assignment.effort if assignment is not None else None
-        try:
-            capability = await self._credentials(secret, task.repo, assignment)
-            binding = self.workspaces.lookup(task.repo, task.flow_id)
-            self.state.bind_workspace(binding)
-            workspace = self.workspaces.path(binding)
-            skill_dirs = skill_link_dirs(workspace, self.workspaces.skill_receipt(binding))
-            context = CodingExecutionContext(
-                github=capability, images=tuple(task.images), skill_dirs=skill_dirs,
-            )
-            if task.retry_status is not None and not task.session_id:
-                raise VcsVerificationError("session", "original coding session is missing")
-            answer_sha = await local_commit(workspace) if task.purpose == "answer" else None
-            vcs_context = None if answer_sha is not None else await prepare_revision_context(
-                workspace, task.branch, task.previous_head_sha or task.expected_head_sha,
-                capability, explicit_retry=task.retry_status is not None,
-            )
-            if vcs_context is not None:
-                result.baseline_sha = vcs_context.jj_ancestor_sha or vcs_context.git_base_sha
-                await self.workspaces.configure_git_identity(
-                    binding, capability.bot_login, capability.bot_user_id,
-                )
-            if task.retry_status is not None:
-                prompt = build_revision_retry_prompt(task.retry_status, task.instruction)
-            else:
-                prompt = build_revision_prompt(task, baseline_sha=result.baseline_sha)
-            schema_path = _write_output_schema(RevisionCodingOutput)
-            run = None
-            if task.session_id:
-                self.state.begin_revision("resume")
-                try:
-                    run = await agent.resume(
-                        task.session_id, prompt, cwd=workspace, output_schema=schema_path, context=context,
-                    )
-                except SessionUnavailable:
-                    invocation = RevisionExecutionRecord(mode="resume", session_id=task.session_id,
-                                                    exit_code=1, failure="session_unavailable")
-                    result.invocations = self.state.finish_invocation(invocation)
-                    if task.retry_status is not None:
-                        raise VcsVerificationError("session", "original coding session is unavailable") from None
-                    # A rejection is insufficient if anything changed while resume was attempted.
-                    if answer_sha is not None:
-                        if await local_commit(workspace) != answer_sha:
-                            raise VcsVerificationError("commit", "local commit changed after session rejection")
-                    else:
-                        assert vcs_context is not None
-                        assert result.baseline_sha is not None
-                        await revalidate_revision_context(vcs_context, result.baseline_sha)
-            if run is None:
-                result.mode = "fallback"
-                result.session_generation += 1
-                self.state.begin_revision("fallback")
-                run = await agent.start(
-                    prompt, workspace, output_schema=schema_path, context=context, model=model, effort=effort,
-                )
-            invocation = RevisionExecutionRecord(mode=result.mode, session_id=run.session_id,
-                                            exit_code=run.exit_code)
-            result.invocations = self.state.finish_invocation(invocation)
-            result.session_id = run.session_id
-            result.last_message = run.last_message
-            outcome = None
-            if (vcs_context is not None and capability.expires_at <= utcnow() and run.session_id
-                    and (result.mode != "resume" or run.session_id == task.session_id)):
-                capability = await self._credentials(secret, task.repo, assignment)
-                vcs_context = replace(vcs_context, push_token=capability)
-                reason = "The previous agent run failed."
-                if run.exit_code == 0:
-                    try:
-                        output = RevisionCodingOutput.model_validate_json(run.last_message)
-                        outcome = await verify_revision_outcome(vcs_context, output.vcs_backend_used)
-                    except ValidationError:
-                        reason = "Agent output did not match the revision result schema."
-                    except VcsVerificationError:
-                        reason = "The worker could not verify the revision delivery."
-                if outcome is None:
-                    if self.state.assignment is not assignment or self.workspaces.lookup(task.repo, task.flow_id) != binding:
-                        raise VcsVerificationError("binding", "assignment changed during push recovery")
-                    session = run.session_id
-                    try:
-                        prompt = f"{PUSH_RENEWED}\n{reason}"
-                        run = await agent.resume(session, prompt, cwd=workspace, output_schema=schema_path,
-                                                 context=replace(context, github=capability))
-                    except SessionUnavailable:
-                        raise VcsVerificationError("session", "original coding session is unavailable") from None
-                    if run.session_id != session:
-                        raise VcsVerificationError("session", "resume returned a different session")
-                    result.invocations = self.state.finish_invocation(RevisionExecutionRecord(
-                        mode="resume", session_id=session, exit_code=run.exit_code, after_push_expiry=True,
-                    ))
-                    result.last_message = run.last_message
-            if run.exit_code != 0:
-                result.exit_code = run.exit_code
-                result.failure_stage = "execution"
-                result.failure_detail = (run.failure_detail
-                                         or "CodingAgent exited unsuccessfully; execution may have occurred")
-                return result
-            try:
-                output = RevisionCodingOutput.model_validate_json(run.last_message)
-            except ValidationError:
-                raise VcsVerificationError("result", "missing strict revision output or session") from None
-            if not run.session_id:
-                raise VcsVerificationError("result", "missing strict revision output or session")
-            if result.mode == "resume" and run.session_id != task.session_id:
-                raise VcsVerificationError("session", "resume returned a different session")
-            result.output = output
-            if answer_sha is not None:
-                if await local_commit(workspace) != answer_sha:
-                    raise VcsVerificationError("commit", "answer changed the local commit")
-                result.vcs_backend = output.vcs_backend_used
-                result.commit_sha = answer_sha
-            else:
-                assert vcs_context is not None
-                outcome = outcome or await verify_revision_outcome(vcs_context, output.vcs_backend_used)
-                result.vcs_backend = outcome.backend
-                result.branch = outcome.branch
-                result.commit_sha = outcome.commit_sha
-                result.remote_sha = outcome.remote_sha
-                result.clean_worktree = True
-            result.exit_code = 0
-        except VcsVerificationError as error:
-            result.failure_stage = error.stage
-            result.failure_detail = str(error)
-        finally:
-            if schema_path is not None:
-                schema_path.unlink(missing_ok=True)
         return result
 
 
-def _write_output_schema(model: type[RevisionCodingOutput | InitialCodingOutput]) -> Path:
+def _write_output_schema(model: type[CodingOutput]) -> Path:
     """Write the caller's schema to a private temporary file for its CodingAgent."""
 
     with tempfile.NamedTemporaryFile(
         mode="w", prefix="coding-schema-", suffix=".json", delete=False
     ) as output:
-        json.dump(model.model_json_schema(), output)
+        schema = model.model_json_schema()
+        schema["required"] = list(schema["properties"])
+        json.dump(schema, output)
         return Path(output.name)
 
 

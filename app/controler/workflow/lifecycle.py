@@ -6,7 +6,6 @@ from pluggy import PluginManager
 
 from app.contracts.protocol import (
     CodingResult,
-    RevisionTaskResult,
     Succeeded,
 )
 from app.contracts.receipts import decode_result_inbox
@@ -41,7 +40,6 @@ from app.plugins import emit_hook
 class ReopenProof:
     head_sha: str
     session_id: str | None = None
-    session_generation: int | None = None
 
 
 class DeliveryConflict(RuntimeError):
@@ -213,30 +211,30 @@ async def prove_reopen(
         if not isinstance(message, Succeeded):
             return None, "old coding execution failed; repository requires manual reconciliation"
         result = message.result
-        if isinstance(result, CodingResult):
+        if isinstance(result, CodingResult) and not job.continues_pr:
             attempt = attempts.get_current_attempt(flow)
-            call = tool_calls.get(result.open_pr_call_id) if result.open_pr_call_id else None
+            call = tool_calls.for_delivery(job.id, result.delivery_receipt)
             if (attempt is None or result.exit_code != 0 or not result.session_id
                     or initial_delivery_mismatch(job, attempt, result,
                                                 delivery.model_copy(update={"state": DeliveryState.OPEN}), call)):
                 return None, "INITIAL delivery incomplete; manual reconciliation required"
             proof = ReopenProof(delivery.head_sha, result.session_id)
-        elif isinstance(result, RevisionTaskResult):
+        elif isinstance(result, CodingResult):
             task = frozen_revision(job)
             if (revision_mismatch(task, result) or task.attempt_id != flow.current_attempt_id
                     or task.repo != flow.repo or task.pr_number != delivery.pr_number
                     or task.branch != delivery.branch
                     or delivery.head_sha not in {
-                        task.previous_head_sha or task.expected_head_sha, result.commit_sha,
+                        task.previous_head_sha, result.commit_sha,
                     }):
                 return None, "old revision does not prove the frozen delivery"
-            assert result.commit_sha is not None  # canonical mismatch validation requires this evidence
-            baseline = result.baseline_sha or task.expected_head_sha
-            if (task.purpose == "revise" and result.commit_sha != baseline
-                    and not await Repository(installation, flow.repo).compare_commits(baseline, result.commit_sha)):
+            commit = result.commit_sha or delivery.head_sha
+            baseline = result.baseline_sha
+            if (task.purpose == "code" and baseline and commit != baseline
+                    and not await Repository(installation, flow.repo).compare_commits(baseline, commit)):
                 return None, "old revision does not advance its coding baseline"
-            head = result.commit_sha if task.purpose == "revise" else delivery.head_sha
-            proof = ReopenProof(head, result.session_id, result.session_generation)
+            head = commit if task.purpose == "code" and not result.input_request else delivery.head_sha
+            proof = ReopenProof(head, result.session_id)
         else:
             return None, "unexpected coding result; manual reconciliation required"
     ref = await repo_api.fetch_ref(installation, flow.repo, delivery.branch)
@@ -263,8 +261,6 @@ def record_reopen(
         if attempt is None:
             raise ValueError("reopen attempt disappeared")
         attempt.codex_session_id = proof.session_id
-        if proof.session_generation is not None:
-            attempt.session_generation = proof.session_generation
         attempts.update_attempt(attempt)
 
 

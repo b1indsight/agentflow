@@ -473,7 +473,7 @@ def test_only_local_merge_notice_is_independent_of_resource_settlement(store, mi
             "UPDATE jobs SET state='running',result_payload=%s,result_digest='test',result_received_at=%s,"
             " assigned_worker_id=%s,kind=%s WHERE id=%s",
             (Jsonb(payload), store.now(), "a" if mismatch == "assigned" else None,
-             JobKind.REVISION if mismatch == "kind" else JobKind.ARCHIVE, notice.id),
+             JobKind.CODING if mismatch == "kind" else JobKind.ARCHIVE, notice.id),
         )
     uncertain_effect(store, notice.id)
     intent = store.stops.pending_for_worker("a")[0]

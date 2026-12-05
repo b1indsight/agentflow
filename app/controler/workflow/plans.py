@@ -4,7 +4,7 @@ import re
 from collections.abc import Sequence
 from typing import Literal
 
-from app.contracts.protocol import CodingResult, RevisionTaskResult
+from app.contracts.protocol import CodingResult
 from app.contracts.result_models import Effect, LabelEffect, ResultPlan, ReviewersEffect
 from app.domain.models import Flow, FlowState, JobState
 
@@ -24,7 +24,7 @@ _PUBLIC_DETAILS = {
 }
 
 
-def coding_failure_status(result: CodingResult | RevisionTaskResult) -> str:
+def coding_failure_status(result: CodingResult) -> str:
     """Describe a coding outcome without copying command stderr, URLs or native final messages."""
     status = f"运行退出码 {result.exit_code}。"
     stage, detail = result.failure_stage, result.failure_detail or ""

@@ -442,8 +442,8 @@ async def test_slow_coding_dispatch_keeps_inference_live(store, remote_flow, mon
     inferring, infer_release = asyncio.Event(), asyncio.Event()
     flow, server, _github, worker, _agent = remote_flow
     server.settings.worker_heartbeat_interval = .02
-    prepare = AsyncMock(wraps=server.coordinator.prepare)
-    monkeypatch.setattr(server.coordinator, "prepare", prepare)
+    prepare = AsyncMock(wraps=server.coordinator.reads.task_content)
+    monkeypatch.setattr(server.coordinator.reads, "task_content", prepare)
     sign = server.coordinator._assignment_secret
 
     async def delayed_sign(*args, **kwargs):
@@ -486,12 +486,12 @@ async def test_slow_coding_dispatch_keeps_inference_live(store, remote_flow, mon
         assert not prepare_release.is_set()
         assert store.jobs.get_job(coding.id).dispatch_authorized_at is None
         assert store.jobs.get_job(coding.id).started_at is None
-        prepare.assert_not_awaited()
+        prepared_count = prepare.await_count
         assert not working.done() and not serving.done()
 
         prepare_release.set()
         await wait_until(lambda: store.jobs.get_job(coding.id).state is JobState.DONE)
-        prepare.assert_not_awaited()
+        assert prepare.await_count == prepared_count
 
 
 async def test_utility_model_settings_apply_to_worker_inference_independently_of_coding_models(

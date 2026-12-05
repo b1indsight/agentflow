@@ -82,11 +82,7 @@ TASK: dict[str, JsonValue] = {
     "branch": "flow/3",
 }
 REVISION: dict[str, JsonValue] = {
-    "kind": "revision", "flow_id": 3, "attempt_id": 7, "batch_id": 1,
-    "repo": "owner/repo", "branch": "flow/3",
-    "base_branch": "main", "pr_number": 17, "expected_head_sha": "abc",
-    "session_id": None, "session_generation": 0, "instruction": "Fix feedback",
-    "task_content": "test\n\nOriginal requirements", "previous_summary": "", "feedback": [],
+    **TASK, "pr_number": 17, "purpose": "code", "previous_head_sha": "abc", "resume_session_id": "session",
 }
 FLOW: dict[str, JsonValue] = {
     **IDENTITY,
@@ -124,7 +120,7 @@ def test_coding_agent_round_trips_without_changing_legacy_assignment_wire_shape(
         ),
         ("server", call("worker.execute", {**IDENTITY, **LOCATION, "flow_id": 3, "task": REVISION}), True),
         ("server", call("worker.execute", {**IDENTITY, **LOCATION, "flow_id": 3,
-            "task": {**REVISION, "retry_status": "Interrupted"}}), True),
+            "task": {**REVISION, "retry_status": "Interrupted"}}), False),
         ("server", call("worker.execute", {**IDENTITY, **LOCATION, "flow_id": 3,
             "task": {**REVISION, "purpose": "answer", "retry_status": "Interrupted"}}), False),
         ("server", call("worker.stop", FENCE), True),
@@ -149,7 +145,6 @@ def test_coding_agent_round_trips_without_changing_legacy_assignment_wire_shape(
                 "worker.execute",
                 **IDENTITY,
                 result={
-                    "kind": "coding",
                     "session_id": None,
                     "last_message": "done",
                     "exit_code": 0,
@@ -317,7 +312,7 @@ def test_mixed_control_ack_and_business_have_independent_identities() -> None:
         [terminal_item, accept, history], control="heartbeat", **IDENTITY, ack=True, ack_id="c" * 32
     )
     parsed = parse_worker_message(json.dumps(data))
-    assert PROTOCOL_VERSION == 42
+    assert PROTOCOL_VERSION == 43
     assert isinstance(parsed.payload[0], ExecuteResult)
     assert parsed.payload[0].terminal() == terminal
     assert isinstance(parsed.payload[1], AcceptResultRequest)

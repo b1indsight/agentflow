@@ -21,11 +21,12 @@ from app.contracts.protocol import (
 from app.domain.delivery_models import PreparedDelivery
 from app.domain.models import (
     CodingExecutionResult,
+    CodingOutput,
     SessionUnavailable,
     VcsKind,
 )
 from app.worker.coding_agent import AgentPrompt, CodingAgent, cli_prompt
-from app.worker.execution.executor import InitialCodingOutput, WorkerExecutor
+from app.worker.execution.executor import WorkerExecutor
 from app.worker.execution.lifecycle import WorkerExecution
 from app.worker.execution.vcs import VcsOutcome, VcsVerificationError
 from app.worker.execution.workspaces import RepositoryWorkspaces
@@ -72,9 +73,9 @@ class RecordingAgent(CodingAgent):
                 assert response.json()["result"]["structuredContent"]["status"] == "prepared"
         return CodingExecutionResult(
             session_id="session-1",
-            last_message=InitialCodingOutput(
+            last_message=CodingOutput(
                 summary="initial done",
-                vcs_backend_used=VcsKind.GIT,
+                addressed=[], deferred=[],
             ).model_dump_json(),
             exit_code=0,
         )
@@ -146,7 +147,7 @@ async def initial_workspace(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_initial_exit_zero_without_a_declared_backend_is_a_failure(
+async def test_successful_exit_with_invalid_turn_output_fails_verification(
     monkeypatch, tmp_path: Path, initial_workspace,
 ) -> None:
     journal, pool = initial_workspace
@@ -167,8 +168,8 @@ async def test_initial_exit_zero_without_a_declared_backend_is_a_failure(
     assert isinstance(result, CodingResult)
     assert result.exit_code == 65
     assert result.failure_stage == "result"
-    assert result.failure_detail == "missing VCS backend"
-    assert "missing VCS backend" in result.last_message
+    assert result.failure_detail == "invalid coding output"
+    assert "invalid coding output" in result.last_message
 
 
 async def test_selected_cli_unavailable_does_not_fall_back_to_default(tmp_path, initial_workspace):
@@ -218,7 +219,7 @@ async def test_initial_corrects_completion_in_original_session(
     from app.worker.execution import executor as executor_module
     from app.worker.execution.vcs import VcsVerificationError
 
-    output = InitialCodingOutput(summary="implemented", vcs_backend_used=VcsKind.GIT).model_dump_json()
+    output = CodingOutput(summary="implemented", addressed=[], deferred=[]).model_dump_json()
     journal, pool = initial_workspace
 
     class Agent(RecordingAgent):
@@ -297,8 +298,11 @@ async def test_initial_corrects_completion_in_original_session(
     prompt, workspace = agent.started[0]
     assert (workspace / "AGENTS.md").read_text() not in prompt
     assert not agent.schema.exists()
-    if repair_base == "captured":
-        assert result.exit_code == 0 and result.pushed and result.open_pr_call_id
+    if problem == "changed-after-delivery":
+        assert result.exit_code != 0 and result.failure_stage == "delivery"
+        assert len(deliveries) == 1
+    elif repair_base == "captured":
+        assert result.exit_code == 0 and result.delivery_receipt is not None
         assert len(agent.resumed) == 1 and len(deliveries) == 1
         assert result.delivery_receipt.head_sha == deliveries[0].remote_sha
         assert result.commit_sha == result.remote_sha
@@ -309,9 +313,9 @@ async def test_initial_corrects_completion_in_original_session(
     else:
         assert result.exit_code == 65
         assert result.failure_stage == "commit"
-        assert len(agent.resumed) == 2
+        assert len(agent.resumed) == 1
         assert not deliveries
-        assert "2/2" in result.last_message
+        assert "1/1" in result.last_message
 
 
 @pytest.mark.parametrize("boundary", ["no-session", "session-changed", "session-rejected",
@@ -338,8 +342,8 @@ async def test_initial_correction_does_not_cross_execution_authority(
             if boundary == "no-session":
                 result.session_id = None
             elif boundary == "lost-during-verification":
-                result.last_message = InitialCodingOutput(
-                    summary="implemented", vcs_backend_used=VcsKind.GIT,
+                result.last_message = CodingOutput(
+                    summary="implemented", addressed=[], deferred=[],
                 ).model_dump_json()
             elif boundary == "assignment-lost":
                 journal.assignment = None
@@ -497,8 +501,8 @@ async def test_initial_resumes_unfinished_work_with_new_credentials_after_25_hou
     assert len(agent.started) == len(agent.resumed) == 1
     assert agent.started[0][1] == pool.path(pool.lookup("owner/repo", journal.flow_id))
     assert task_content in agent.started[0][0]
-    assert result.exit_code == 0 and result.pushed and result.open_pr_call_id
-    assert result.vcs_backend is VcsKind.GIT and result.branch == "flow/issue-8"
+    assert result.exit_code == 0 and result.delivery_receipt is not None
+    assert journal.coding_vcs(1) is VcsKind.GIT and result.branch == "flow/issue-8"
     assert result.delivery_receipt is not None and len(deliveries) == 1
     assert deliveries[0].backend is VcsKind.GIT and deliveries[0].branch == result.branch
     assert (result.commit_sha == result.remote_sha == result.delivery_receipt.head_sha

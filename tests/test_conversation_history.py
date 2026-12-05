@@ -6,11 +6,11 @@ from pathlib import Path
 import pytest
 
 from app.contracts.conversation import ConversationFailure, HistoryQuery
+from app.contracts.turn_content import build_revision_retry_prompt
 from app.worker.amp import AmpCodingAgent, AmpProcessResult
 from app.worker.codex import CodexAgent
 from app.worker.codex import history as codex_history
 from app.worker.coding_agent import CodingAgent
-from app.worker.execution.prompts import build_revision_retry_prompt
 
 SESSION = "019eac3b-a60c-7a93-a442-3718f660fc8c"
 AMP_SESSION = "T-019eac3b-a60c-7a93-a442-3718f660fc8c"

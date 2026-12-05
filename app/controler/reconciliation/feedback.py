@@ -114,7 +114,7 @@ class FeedbackReconciler:
                 delivery = attempts_tx.get_delivery(check.flow_id)
                 if (
                     flow is None
-                    or not flow.accepts(JobKind.REVISION)
+                    or not flow.accepts(JobKind.CODING)
                     or flow.current_attempt_id is None
                     or delivery is None
                     or delivery.attempt_id != check.attempt_id
@@ -170,7 +170,7 @@ class FeedbackReconciler:
                     return  # Resume also replaced the cursor: never advance or delay the new scan.
                 if (
                     current is None
-                    or not fresh.accepts(JobKind.REVISION)
+                    or not fresh.accepts(JobKind.CODING)
                     or fresh.installation_id != flow.installation_id
                     or current != delivery
                 ):

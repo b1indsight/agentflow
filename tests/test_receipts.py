@@ -12,8 +12,8 @@ from app.contracts.protocol import (
     ExecuteResult,
     ExecutionStopped,
     Failed,
+    HistoricalRevisionResult,
     InitialTaskResult,
-    RevisionTaskResult,
     Succeeded,
     accept_stop_id,
     parse_worker_message,
@@ -123,7 +123,7 @@ def test_merge_notice_is_local_evidence_not_a_worker_result() -> None:
                 "remote_sha": None,
                 "clean_worktree": False,
             },
-            RevisionTaskResult,
+            HistoricalRevisionResult,
             "ccbfef9988818c483dd61767c47ca6ad2cdac7a0b5fba03c5d3e5e88dcb82dc4",
             id="revision",
         ),
@@ -147,7 +147,7 @@ def test_merge_notice_is_local_evidence_not_a_worker_result() -> None:
 def test_legacy_inbox_preserves_baseline_outcomes(
     version: int,
     result: dict[str, JsonValue],
-    result_type: type[InitialTaskResult] | type[RevisionTaskResult] | type[ArchiveResult],
+    result_type: type[InitialTaskResult] | type[HistoricalRevisionResult] | type[ArchiveResult],
     digest: str,
 ) -> None:
     if result_type in (InitialTaskResult, ArchiveResult):

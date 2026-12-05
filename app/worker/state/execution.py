@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Literal
 from uuid import uuid4
 
 from pydantic import SecretStr, TypeAdapter
@@ -22,7 +21,7 @@ from app.contracts.protocol import (
     WorkspaceInitTask,
     terminal_digest,
 )
-from app.domain.models import JobState
+from app.domain.models import JobState, VcsKind
 from app.worker.execution.workspaces import WorkspaceBinding
 from app.worker.state.database import (
     ExecutionStateError,
@@ -49,6 +48,15 @@ class ExecutionState:
         self.assignment: AssignmentArguments | None = None
         # Any issued token may be echoed much later in the agent's terminal output.
         self.push_tokens: set[SecretStr] = set()
+
+    def coding_vcs(self, attempt_id: int) -> VcsKind | None:
+        with transaction(self.worker_root) as db:
+            row = db.execute("SELECT value FROM kv WHERE key=?", (f"attempt/{attempt_id}/vcs",)).fetchone()
+        return VcsKind(row[0]) if row else None
+
+    def bind_coding_vcs(self, attempt_id: int, backend: VcsKind) -> None:
+        with transaction(self.worker_root, write=True) as db:
+            db.execute("INSERT OR IGNORE INTO kv(key,value) VALUES(?,?)", (f"attempt/{attempt_id}/vcs", backend.value))
 
     @classmethod
     def scan(cls, root: Path) -> list[int]:
@@ -291,28 +299,16 @@ class ExecutionState:
         self._write(record)
         return record
 
-    def begin_revision(self, phase: Literal["resume", "fallback"]) -> None:
-        """Durably consume the single fallback before starting another process."""
+    def record_invocation(self, invocation: RevisionExecutionRecord) -> None:
+        """Keep invocation details on the owning worker for this job."""
         record = self._required()
-        if record.state != "started" or record.fallback_consumed:
-            raise ExecutionStateError("revision invocation cannot be safely restarted")
-        if phase == "resume" and record.revision_phase is not None:
-            raise ExecutionStateError("resume has already been attempted")
-        record.revision_phase = phase
-        record.fallback_consumed = phase == "fallback"
-        self._write(record)
-
-    def finish_invocation(
-        self, invocation: RevisionExecutionRecord
-    ) -> list[RevisionExecutionRecord]:
-        record = self._required()
-        continued = (invocation.after_push_expiry and record.invocations and invocation.mode == "resume"
-                     and invocation.session_id == record.invocations[-1].session_id)
-        if record.state != "started" or (record.revision_phase != invocation.mode and not continued):
-            raise ExecutionStateError("invocation does not match durable revision phase")
+        if record.state != "started":
+            raise ExecutionStateError("invocation requires a started execution")
         record.invocations.append(invocation)
-        self._write(record)
-        return record.invocations
+        with transaction(self.worker_root, write=True) as db:
+            save_execution(db, record)
+            db.execute("INSERT OR REPLACE INTO kv(key,value) VALUES(?,?)",
+                       (f"job/{record.job_id}/invocation/{len(record.invocations)}", invocation.model_dump_json()))
 
     def record_terminal(self, terminal: TerminalPayload) -> ExecutionRecord:
         record = self._required()

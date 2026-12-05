@@ -19,7 +19,7 @@ from app.worker.execution.vcs import (
     VcsVerificationError,
     _remote_sha,
     _run,
-    prepare_revision_context,
+    prepare_pr_context,
     prepare_vcs_context,
     verify_pushed_outcome,
     verify_vcs_outcome,
@@ -99,7 +99,7 @@ async def test_jj_outcome_is_verified_from_a_colocated_repository(tmp_path: Path
     assert outcome.backend is VcsKind.JJ
     assert outcome.commit_sha == outcome.remote_sha
     # Naming must work in the jj revsets used for both delivery and the next revision.
-    revision = await prepare_revision_context(repo, branch, outcome.commit_sha)
+    revision = await prepare_pr_context(repo, branch)
     assert revision.branch == branch and revision.jj_base_sha is not None
 
 

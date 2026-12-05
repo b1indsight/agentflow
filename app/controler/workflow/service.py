@@ -10,7 +10,7 @@ from loguru import logger
 from pluggy import PluginManager
 
 from app.contracts.input_images import attach_refs
-from app.contracts.protocol import RevisionTaskResult, Succeeded
+from app.contracts.protocol import CodingResult, CodingTask, Succeeded
 from app.contracts.receipts import decode_result_inbox
 from app.controler.workflow.archive import verify_archive, verify_merge_notice
 from app.controler.workflow.attempts import AttemptService, reopened_branch
@@ -322,16 +322,17 @@ class ControlService:
         if flow.archive_reason or flow.state not in {FlowState.REVIEW, FlowState.BLOCKED}:
             return
         jobs, reviews = self.jobs.using(tx), self.reviews.using(tx)
-        delivery = self.attempts.using(tx).get_delivery(flow.id)
+        attempts = self.attempts.using(tx)
+        attempt = attempts.get_current_attempt(flow)
+        delivery = attempt.delivery
         execution = self.flows.using(tx).get_flow_execution(flow.id)
         if (flow.installation_id is None or not delivery
                 or delivery.state not in {DeliveryState.OPEN, DeliveryState.WAITING} or not execution or execution.released_at
                 or self.stops.using(tx).has_pending(flow.id) or jobs.reopen_blocked(flow.id)
-                or any(job.attempt_id == flow.current_attempt_id and job.state in {JobState.QUEUED, JobState.RUNNING}
-                       for job in jobs.list_jobs(flow.id))):
+                or jobs.has_active_coding(flow.id)):
             return
         failed = jobs.latest_failed_job(flow.id) if flow.state is FlowState.BLOCKED else None
-        if flow.state is FlowState.BLOCKED and (not failed or failed.kind is not JobKind.REVISION
+        if flow.state is FlowState.BLOCKED and (not failed or not failed.continues_pr
                                                  or (failed.payload or {}).get("purpose") == "answer"):
             return
         if not failed and reviews.has_active_batch(flow.id):
@@ -339,42 +340,55 @@ class ControlService:
         notes = AgentInputStore(tx).take(flow)
         if not notes:
             return
+        paused = jobs.lifecycle_job(flow.id) if attempt.awaiting_input else None
+        if paused and paused.has_review_batch:
+            prior = reviews.for_job(paused)
+            batch = reviews.create_batch(flow, trigger=prior.trigger, feedback=prior.feedback)
+            instruction = "\n\n".join(filter(None, [(paused.payload or {}).get("instruction"), *notes]))
+            followup = jobs.enqueue_job(flow, JobKind.CODING, {
+                "batch_id": batch.id, "instruction": instruction, "owner_messages": notes,
+                "purpose": (paused.payload or {}).get("purpose", "revise"), "agent_task_request_id": request_id,
+            })
+            reviews.advance(batch.id, followup)
+            attempt.awaiting_input = False
+            attempts.update_attempt(attempt)
+            return
         if failed:
             self.flows.using(tx).transition(flow, FlowEvent.RETRY_REQUESTED)
-            self._retry_revision(tx, flow, failed, notes)
-        elif delivery.state is DeliveryState.WAITING:
+            if failed.needs_pr_context:
+                self._retry_revision(tx, flow, failed, notes)
+            else:
+                previous = CodingTask.model_validate((failed.payload or {})["coding"])
+                status = failed.last_error or "Previous turn failed. Inspect the existing workspace."
+                AttemptService(tx).enqueue_coding(flow, branch=delivery.branch, payload={
+                    "owner_messages": [previous.task_content, status, *notes], "agent_task_request_id": request_id,
+                })
+        else:
             AttemptService(tx).enqueue_coding(flow, branch=delivery.branch, payload={
                 "owner_messages": notes, "agent_task_request_id": request_id,
             })
-        else:
-            batch = reviews.create_batch(flow, trigger="strong", feedback=[])
-            job = jobs.enqueue_job(flow, JobKind.REVISION, {
-                "batch_id": batch.id, "instruction": "\n\n".join(notes),
-                "purpose": "revise", "agent_task_request_id": request_id, "owner_messages": notes,
-            })
-            reviews.advance(batch.id, job)
 
     def _retry_revision(self, tx: Database, flow: Flow, failed: Job, notes: list[str]) -> None:
         payload = dict(failed.payload or {})
         if payload.get("purpose", "revise") == "revise":
-            payload.pop("revision", None)  # Freeze a fresh retry assignment; keep the original receipt intact.
+            payload.pop("coding", None)  # Freeze a fresh retry assignment; keep the original receipt intact.
             status = "上次修订未完成，请从当前工作区继续。"
             uncalled = failed.dispatch_authorized_at is None and failed.started_at is None
             if failed.result_payload is not None and failed.result_digest is not None:
                 terminal = decode_result_inbox(failed.result_payload, job_id=failed.id,
                                                assignment_token=failed.assignment_token,
                                                result_digest=failed.result_digest).terminal
-                if isinstance(terminal, Succeeded) and isinstance(terminal.result, RevisionTaskResult):
+                if isinstance(terminal, Succeeded) and isinstance(terminal.result, CodingResult):
                     result = terminal.result
                     if result.exit_code:
                         status = coding_failure_status(result)
-                    uncalled = not result.invocations and not result.last_message
             if uncalled:
                 # A preflight failure never delivered these instructions to the conversation.
                 notes = [*payload.get("owner_messages", []), *notes]
             payload.update(retry_status=status, instruction="\n\n".join(notes), owner_messages=notes)
-        job = self.jobs.using(tx).enqueue_job(flow, JobKind.REVISION, payload)
-        self.reviews.using(tx).retry(failed, job)
+        job = self.jobs.using(tx).enqueue_job(flow, JobKind.CODING, payload)
+        if failed.has_review_batch:
+            self.reviews.using(tx).retry(failed, job)
 
     def retry(self, flow: Flow) -> bool:
         """Requeue eligible work, returning False when an active Flow needs no retry."""
@@ -472,7 +486,7 @@ class ControlService:
                             "retry_delivery_merged", "a merged PR cannot retry coding or review jobs"
                         )
                     flows_tx.transition(fresh, FlowEvent.RETRY_REQUESTED)
-                    if failed_job is not None and kind is JobKind.REVISION:
+                    if failed_job is not None and failed_job.needs_pr_context:
                         notes = (AgentInputStore(tx).take(fresh)
                                  if (failed_job.payload or {}).get("purpose") != "answer" else [])
                         self._retry_revision(tx, fresh, failed_job, notes)

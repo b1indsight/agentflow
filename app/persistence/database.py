@@ -118,7 +118,8 @@ def _pending_schema_updates(connection: Connection[Row], relations: dict[str, st
                     " ADD CONSTRAINT workers_coding_agent_check CHECK (coding_agent IN ('codex','amp','agy'))"
                 )
             if connection.execute(
-                "SELECT 1 WHERE strpos(pg_get_viewdef('console_facts'::regclass), quote_literal('awaiting_input')) = 0"
+                "SELECT 1 WHERE strpos(pg_get_viewdef('console_facts'::regclass), 'a.awaiting_input') = 0"
+                " OR strpos(pg_get_viewdef('console_facts'::regclass), quote_literal('awaiting_input')) = 0"
                 " OR strpos(pg_get_viewdef('console_facts'::regclass), 'effect_failed') = 0"
                 " OR strpos(pg_get_viewdef('console_facts'::regclass), 'prerequisite') > 0"
                 " OR NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid='console_flows'::regclass"

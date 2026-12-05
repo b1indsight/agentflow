@@ -29,6 +29,8 @@ from app.contracts.protocol import (
     FlowToolResponse,
     Heartbeat,
     HistoricalArchiveResult,
+    HistoricalCodingResult,
+    HistoricalRevisionResult,
     InitialTaskResult,
     Inventory,
     InventoryPage,
@@ -545,7 +547,7 @@ class WorkerStateCallbacks:
 
     async def send_terminal(self, terminal: TerminalPayload) -> None:
         result_payload = terminal.result if isinstance(terminal, Succeeded) else None
-        if isinstance(result_payload, (InitialTaskResult, HistoricalArchiveResult)):
+        if isinstance(result_payload, (InitialTaskResult, HistoricalArchiveResult, HistoricalCodingResult, HistoricalRevisionResult)):
             raise WorkerProtocolError("Historical execution receipts cannot be dispatched")
         previous = self.expected_result.get(terminal.job_id)
         if previous is not None:

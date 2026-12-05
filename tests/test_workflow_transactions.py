@@ -7,7 +7,7 @@ from threading import Barrier, Event
 
 import pytest
 
-from app.contracts.protocol import RevisionTask, Succeeded
+from app.contracts.protocol import CodingTask, Succeeded
 from app.controler.workflow.creation import FlowService
 from app.controler.workflow.service import ControlService
 from app.domain.flow_policy import FlowEvent
@@ -332,17 +332,14 @@ def accepted_coding(store: Store, *, receive: bool = True, started: bool = True)
         updated_at=store.now(), signal="request_changes", submitted=True,
     ), settle_seconds=0, submit_grace_seconds=0)
     batch, = store.reviews.claim_due()
+    assert batch.job_id is not None
     job = store.assignments.assign_job("worker-a", "triage-token", "epoch-a")
     assert job is not None and job.assignment_token is not None and job.payload is not None
     binding = store.flows.get_flow_execution(flow.id)
     assert flow.current_attempt_id is not None and binding is not None
-    task = RevisionTask(
-        batch_id=batch.id, attempt_id=flow.current_attempt_id, feedback=batch.feedback,
-        flow_id=flow.id, repo=flow.repo, branch=f"flow/{flow.id}",
-        pr_number=17, base_branch="trunk", expected_head_sha="abc123", session_id="session",
-        session_generation=0, instruction=job.payload["instruction"], task_content="Issue",
-        previous_summary="",
-    )
+    task = CodingTask(attempt_id=flow.required_attempt_id, flow_id=flow.id, issue_number=flow.issue_number,
+                      repo=flow.repo, branch=f"flow/{flow.id}", pr_number=17, base_branch="trunk",
+                      previous_head_sha="abc123", resume_session_id="session", task_content=job.payload["instruction"])
     with store.transaction() as tx:
         assert tx.lock_workflow(flow.id) is not None
         tx.reviews.freeze_revision(job, task)

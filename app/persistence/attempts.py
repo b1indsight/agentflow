@@ -72,11 +72,12 @@ class AttemptStore(Repository):
         with self._db.connection() as connection:
             connection.execute(
                 "UPDATE attempts SET codex_session_id=%s, revision_cycles=%s,"
-                " session_generation=%s,last_revision_summary=%s,"
+                " awaiting_input=%s,session_generation=%s,last_revision_summary=%s,"
                 " updated_at=%s WHERE id=%s",
                 (
                     attempt.codex_session_id,
                     attempt.revision_cycles,
+                    attempt.awaiting_input,
                     attempt.session_generation,
                     attempt.last_revision_summary,
                     attempt.updated_at,

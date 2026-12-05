@@ -43,9 +43,10 @@ async def revision_current(repo: Repository, plan: ResultPlan, number: int, *, j
     # Revision authorization retains the first frozen effect's identity, even on recovery.
     target = Repository(repo.installation.app.installation(effect.installation_id), effect.repo)
     current = await PullRequest(target, number).refetch()
-    head = task.expected_head_sha if plan.revision_purpose == "answer" else plan.revision.commit_sha
+    head = plan.revision.commit_sha
     return (current.repo == effect.repo and current.number == task.pr_number == number
-            and current.state == "open" and not current.merged and current.head_sha == head
+            and current.state == "open" and not current.merged
+            and (plan.revision_purpose == "answer" or current.head_sha == head)
             and current.head_branch == task.branch
             and current.base_branch == task.base_branch
             and current.head_repository == effect.repo)

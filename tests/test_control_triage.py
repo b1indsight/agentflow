@@ -51,7 +51,7 @@ async def test_feedback_tasks_enter_job_queue_once(store, triage_runtime, review
     await runtime._run_triage()
     await runtime._run_triage()
     jobs = store.jobs.list_jobs(batch.flow_id)
-    assert len(jobs) == 1 and jobs[0].kind is JobKind.REVISION
+    assert len(jobs) == 1 and jobs[0].kind is JobKind.CODING
     assert jobs[0].payload["purpose"] == purpose
     assert store.reviews.pending(flow.id)
     assert store.reviews.get_batch(batch.id).job_id == jobs[0].id
@@ -83,7 +83,7 @@ async def test_late_decision_cannot_dispatch_retired_batch(store, triage_runtime
 
     judge.triage.side_effect = intervening
     await runtime._run_triage()
-    assert not any(j.kind is JobKind.REVISION for j in store.jobs.list_jobs(batch.flow_id))
+    assert not any(j.kind is JobKind.CODING for j in store.jobs.list_jobs(batch.flow_id))
 
 
 async def test_interrupted_judge_retries_unfinished_batch(store, triage_runtime):
@@ -174,7 +174,7 @@ async def test_review_recomputes_after_pr_push_without_replaying_old_answer(
     await finish_inference(store, subject, '{"verdict":"answer","instruction":"Explain new snapshot"}')
     await subject.triage(store.reviews.get_batch(batch.id), judge)
     assert github.comments == []
-    coding, = [job for job in store.jobs.list_jobs(flow.id) if job.kind is JobKind.REVISION]
+    coding, = [job for job in store.jobs.list_jobs(flow.id) if job.kind is JobKind.CODING]
     assert coding.payload["purpose"] == "answer"
     assert coding.payload["instruction"] == "Explain new snapshot"
     assert store.jobs.get_job(first.value.job_id).state is JobState.DONE

@@ -70,7 +70,7 @@ def test_cancel_during_followup_preparation_stops_last_dispatched_job(store):
     assert store.assignments.finish_assignment(job.id, "w", "token", JobState.DONE, "epoch")
     with store.connection() as conn:
         conn.execute("UPDATE jobs SET result_received_at=now() WHERE id=%s", (job.id,))
-    followup = enqueue_job(store, flow.id, JobKind.REVISION)
+    followup = enqueue_job(store, flow.id, JobKind.CODING)
     assert store.assignments.assign_job("w", "preparing", "epoch").id == followup.id
     ControlService(database=store.database).cancel(flow)
     stop = store.stops.pending("w")
@@ -85,7 +85,7 @@ def test_drain_survives_reconnect_and_allows_bound_followup(store):
     assert store.workers.list_workers()[0].draining
     # The existing flow still owns the worker; only new Flow allocation is disabled.
     assert store.assignments.finish_assignment(job.id, "w", "token", JobState.DONE, "next")
-    next_job = enqueue_job(store, flow.id, JobKind.REVISION)
+    next_job = enqueue_job(store, flow.id, JobKind.CODING)
     assert store.assignments.assign_job("w", "revision", "next").id == next_job.id
     assert store.assignments.finish_assignment(next_job.id, "w", "revision", JobState.DONE, "next")
     ControlService(database=store.database).cancel(flow)

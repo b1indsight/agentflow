@@ -124,7 +124,7 @@ async def test_authorization_and_page_share_a_database_snapshot(store, prepared_
 
 async def test_active_revision_cannot_search(store, completed_open_initial, server_runtime):
     flow, _, _, _, _ = completed_open_initial
-    job = enqueue_job(store, flow.id, JobKind.REVISION)
+    job = enqueue_job(store, flow.id, JobKind.CODING, {"coding": {"pr_number": 17}})
     assert store.assignments.assign_job("worker-a", "revision", "epoch").id == job.id
     assert store.assignments.start_assignment(job.id, job.attempt_id, "worker-a", "revision", "epoch")
     denied = await search_route(store, server_runtime(), job.id, token="revision")()

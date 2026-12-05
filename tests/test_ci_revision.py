@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.contracts.protocol import RevisionTask
+from app.contracts.protocol import CodingTask
 from app.controler.reconciliation.ci import queue_ci_revision
 from app.controler.reconciliation.feedback import FeedbackReconciler
 from app.controler.workflow.service import ControlService
@@ -49,7 +49,7 @@ async def test_ci_failure_reaches_worker_only_for_current_head(
     }, "success-digest")
     assert consumer(store).sweep() == 1
     assert "ci" not in {c.source for c in store.reconcile.feedback_due(64)}
-    assert not any(j.kind is JobKind.REVISION for j in store.jobs.list_jobs(flow.id))
+    assert not any(j.continues_pr for j in store.jobs.list_jobs(flow.id))
 
     url = "https://github.com/owner/repo/runs/42"
     nodes.extend([
@@ -66,7 +66,7 @@ async def test_ci_failure_reaches_worker_only_for_current_head(
     assert len(due) == 1
     await scanner._check(due[0])
     job = store.assignments.assign_job("worker-a", "revision", "epoch")
-    assert job is not None and job.kind is JobKind.REVISION
+    assert job is not None and job.kind is JobKind.CODING
     if new_head:
         github.pull_request = pr.model_copy(update={"head_sha": "changed"})
         github.refs[pr.head_branch] = "changed"
@@ -75,19 +75,19 @@ async def test_ci_failure_reaches_worker_only_for_current_head(
         return
 
     task = await subject.prepare(job)
-    assert isinstance(task, RevisionTask) and task.expected_head_sha == pr.head_sha
-    assert task.purpose == "revise" and task.feedback == []
-    assert task.instruction == (
+    assert isinstance(task, CodingTask) and task.previous_head_sha == pr.head_sha
+    assert task.purpose == "code" and "no inline items" in task.task_content
+    assert (
         "CI failed on this pull request. Run the repository's CI checks locally, "
         "fix the failures, rerun the checks and push the fix."
-    )
+    ) in task.task_content
     assert job.payload["ci_failure_ids"] == ["mypy", "lint"]
 
     ControlService(database=store.database).append_agent_task(flow.id, "Later message", "late")
     replay = await subject.prepare(store.jobs.get_job(job.id))
-    assert isinstance(replay, RevisionTask)
+    assert isinstance(replay, CodingTask)
     assert replay == task
-    assert store.jobs.get_job(job.id).payload["revision"] == replay.model_dump(mode="json")
+    assert store.jobs.get_job(job.id).payload["coding"] == replay.model_dump(mode="json")
     assert await subject.prepare(store.jobs.get_job(job.id)) == replay
     with store.flows.locked(flow.id) as locked:
         assert AgentInputStore(locked.database).take(locked.flow) == ["Later message"]
@@ -96,7 +96,7 @@ async def test_ci_failure_reaches_worker_only_for_current_head(
     assert await apply_result(subject, job, verified_result(replay)) is JobState.DONE
     # A controller restart can observe the very same failed run after the agent finished.
     await scanner._check(check)
-    assert [j.id for j in store.jobs.list_jobs(flow.id) if j.kind is JobKind.REVISION] == [job.id]
+    assert [j.id for j in store.jobs.list_jobs(flow.id) if j.continues_pr] == [job.id]
 
 
 @pytest.mark.parametrize("note", ["", "Finish the push."])
@@ -108,7 +108,7 @@ async def test_manual_ci_retry_after_head_change_uses_only_owner_input(store, co
         queue_ci_revision(locked.database, locked.flow, pr.head_sha, ["mypy"])
     job = store.assignments.assign_job("worker-a", "revision", "epoch")
     task = await subject.prepare(job)
-    assert isinstance(task, RevisionTask)
+    assert isinstance(task, CodingTask)
     assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "revision", "epoch")
     subject.mark_started(job, task, "worker-a")
     service = ControlService(database=store.database)
@@ -121,6 +121,6 @@ async def test_manual_ci_retry_after_head_change_uses_only_owner_input(store, co
     github.refs[pr.head_branch] = "changed"
     assert service.retry(flow)
     retry = await subject.prepare(store.assignments.assign_job("worker-a", "retry", "epoch"))
-    assert isinstance(retry, RevisionTask) and retry.retry_status
-    assert retry.expected_head_sha == "changed" and retry.session_id == task.session_id
-    assert retry.instruction == note
+    assert isinstance(retry, CodingTask) and "Retry status" in retry.task_content
+    assert retry.resume_session_id == task.resume_session_id
+    assert note in retry.task_content

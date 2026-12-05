@@ -334,7 +334,7 @@ class AssignmentStore(Repository):
                     token,
                 ),
             )
-            if started.rowcount == 1 and job["kind"] == JobKind.REVISION:
+            if started.rowcount == 1 and candidate.continues_pr:
                 # Count in the same transaction as Started: a control crash before feedback
                 # relay bookkeeping must not leave a real invocation outside the revision cap.
                 connection.execute(

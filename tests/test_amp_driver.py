@@ -12,10 +12,10 @@ import pytest
 from pydantic import SecretStr
 
 from app.contracts.conversation import ConversationFailure, HistoryQuery
+from app.contracts.turn_content import build_revision_retry_prompt
 from app.domain.models import CodingExecutionContext, GitHubCapability
 from app.worker.amp import AmpCodingAgent, AmpProcessResult, amp_environment
 from app.worker.execution.git_identity import configure_git_identity
-from app.worker.execution.prompts import build_revision_retry_prompt
 from tests.flow_fixtures import PNG_IMAGE
 
 THREAD = "T-01a15d70-eb3d-722c-9f6d-563dd65eb0a8"

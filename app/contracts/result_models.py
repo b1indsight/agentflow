@@ -7,7 +7,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from app.contracts.protocol import ArchiveResult, RevisionTaskResult
+from app.contracts.protocol import ArchiveResult, CodingResult
 from app.contracts.receipts import MergeArchiveNotice
 from app.domain.models import FeedbackRef, FlowDelivery, FlowState, JobState
 from app.domain.review_models import BatchState, ReviewFeedback
@@ -106,7 +106,7 @@ class ResultPlan(FrozenModel):
     run: RunUpdate | None = None
     delivery: FlowDelivery | None = None
     input_request: str | None = None
-    revision: RevisionTaskResult | None = None
+    revision: CodingResult | None = None
     revision_purpose: Literal["answer", "revise"] = "revise"
     archive: ArchiveResult | None = None
     archive_notice: MergeArchiveNotice | None = None

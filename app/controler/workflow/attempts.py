@@ -10,7 +10,6 @@ from app.domain.inference_models import InferenceMessage, InferenceTask
 from app.domain.models import (
     Attempt,
     CodingBackend,
-    DeliveryState,
     Flow,
     FlowDelivery,
     Job,
@@ -120,6 +119,9 @@ class AttemptService:
         attempt = self._attempts.get_current_attempt(flow)
         if attempt.delivery is None or attempt.delivery.base_branch is None:
             attempt.delivery = self._attempts.bind_delivery(attempt.id, branch, base_branch=flow.base_branch)
+        if attempt.awaiting_input:
+            attempt.awaiting_input = False
+            self._attempts.update_attempt(attempt)
         inputs = AgentInputStore(self._database)
         details = dict(payload or {})
         if initial is not None:
@@ -139,6 +141,8 @@ class AttemptService:
                     details["issue_content"] = content
                 else:
                     content = self._jobs.coding_issue_content(attempt.id)
+            if content is None and attempt.delivery.pr_number is not None:
+                content = f"Continue work on {flow.repo} PR #{attempt.delivery.pr_number}."
             if content is None:
                 raise AttemptTaskUnavailable("Coding requires the saved Issue content")
             text = "\n\n".join([content, *notes, *pending])
@@ -163,8 +167,9 @@ class AttemptService:
             issue_number=flow.issue_number,
             task_content=task_content,
             images=images,
-            resume_session_id=attempt.codex_session_id if delivery.state is DeliveryState.WAITING else None,
-            previous_head_sha=delivery.head_sha if delivery.state is DeliveryState.WAITING else None,
+            pr_number=delivery.pr_number,
+            resume_session_id=attempt.codex_session_id,
+            previous_head_sha=delivery.head_sha,
             branch=delivery.branch,
             base_branch=delivery.base_branch,
             remote="origin",

@@ -3,7 +3,7 @@
 from dataclasses import dataclass, field
 from typing import Literal
 
-from app.contracts.protocol import RevisionTaskResult
+from app.contracts.protocol import CodingResult
 from app.contracts.result_models import CommentEffect, Effect, ResolveEffect, ThreadReplyEffect
 from app.domain.models import FeedbackRef, Flow, ReviewItemKind
 from app.domain.review_models import ReviewBatch, ReviewFeedback
@@ -40,7 +40,7 @@ class ResolutionNotes:
 
 
 def plan_resolution(
-    flow: Flow, number: int, batch: ReviewBatch, result: RevisionTaskResult,
+    flow: Flow, number: int, batch: ReviewBatch, result: CodingResult,
     historical: list[ReviewFeedback], *, purpose: Literal["answer", "revise"] = "revise",
 ) -> ResolutionNotes:
     """Freeze one reply and one resolution check per mapped thread; keep unmapped feedback pending."""
@@ -70,7 +70,7 @@ def plan_resolution(
         thread = candidates[0]
         mapped[thread.thread_id] = thread
         groups.setdefault(thread.thread_id, []).append(item)
-    questions = [f"❓ {q}" for q in result.output.needs_clarification]
+    questions = [f"❓ {result.output.input_request}"] if result.output.input_request else []
     associated = (len(groups) == 1 and not notes.blocked
                   and all(f.kind is ReviewItemKind.INLINE for f in batch.feedback))
     if not associated:

@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta
 import httpx
 import pytest
 
-from app.contracts.protocol import RevisionTask
+from app.contracts.protocol import CodingTask
 from app.contracts.result_models import EffectState, LabelEffect, ResolveEffect, ResultPending
 from app.controler.workflow.service import ControlService
 from app.domain.models import (
@@ -142,12 +142,12 @@ async def thread_revision(store, request, thread_resources):
     job = store.assignments.assign_job("worker-a", "token", "epoch")
     subject = coordinator(store, github)
     task = await subject.prepare(job)
-    assert isinstance(task, RevisionTask)
+    assert isinstance(task, CodingTask)
     assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "token", "epoch")
     subject.mark_started(job, task, "worker-a")
     github.sha = "baseline" if mode == "noop" else "revision"
     addressed, deferred = [], []
-    for item in task.feedback:
+    for item in store.reviews.for_job(job).feedback:
         identity = {"item_id": item.item_id, "version": item.version, "comment_id": item.github_id}
         if mode == "mixed" and item.github_id == 2:
             deferred.append(DeferredComment(**identity, reason="Needs a decision"))
@@ -453,9 +453,9 @@ async def test_next_revision_combines_valid_historical_coverage_on_the_same_pr(
     settle(store)
     job = store.assignments.assign_job("worker-a", "token", "epoch")
     task = await subject.prepare(job)
-    assert isinstance(task, RevisionTask)
-    assert task.expected_head_sha == "revision" and task.session_id == "old-session"
-    assert [f.github_id for f in task.feedback] == [2, 3]
+    assert isinstance(task, CodingTask)
+    assert task.previous_head_sha == "revision" and task.resume_session_id == "old-session"
+    assert [f.github_id for f in store.reviews.for_job(job).feedback] == [2, 3]
     assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "token", "epoch")
     subject.mark_started(job, task, "worker-a")
     github.sha = "revision2"
@@ -466,7 +466,7 @@ async def test_next_revision_combines_valid_historical_coverage_on_the_same_pr(
     monkeypatch.setattr(Repository, "compare_commits", lineage)
     result = verified_result(task, commit_sha="revision2", remote_sha="revision2",
         output=revision_output(addressed=[AddressedComment(item_id=f.item_id, version=f.version,
-            comment_id=f.github_id, note="Implemented the decision") for f in task.feedback]))
+            comment_id=f.github_id, note="Implemented the decision") for f in store.reviews.for_job(job).feedback]))
     assert accept(store, job, result)
     assert await subject.results.apply(job.id) is JobState.DONE
     assert len(github.replies) == 2 and github.resolves == ["T1"]
