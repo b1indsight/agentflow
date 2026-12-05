@@ -1755,9 +1755,8 @@ svg {
 .markdown-body ol {
   list-style: decimal;
 }
-.markdown-body li,
-.markdown-body li > p {
-  line-height: 1.1;
+.markdown-body li {
+  line-height: 1.3;
 }
 .markdown-body li + li {
   margin-top: 8px;
