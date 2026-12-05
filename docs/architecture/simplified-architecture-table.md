@@ -131,7 +131,16 @@ flowchart TD
 
 **只有 worker ID 时怎样发送消息？** 调用 `peer = runtime.gateway.get(worker_id)` 取得当前已发布的 Registration。若返回 None，当前没有可路由的连接。已有完整协议消息时用 `await peer.session.send(message)`；构造普通业务信封时，`ServerMessage` 的消息头取自该 Session 的 epoch。需要等待业务回复时，用 `request_reply(peer, call, reply_type, message, timeout=…)`，它在同一个 peer 上先登记回复再发送。控制台查询工作区差异就走这条路径。[路由查找](../../app/communication/gateway.py#L133) · [发送](../../app/communication/session.py#L327) · [实际查询](../../app/controler/console/api.py#L180)
 
-**谁持有 Session？** Gateway 的 Registration 保存 Session 和 Dispatcher。Runtime 也把同一个 Session 传给 ServerCallbacks 和 ServerFileCallbacks，文件回调可直接发送。ServerCallbacks 的私有 `_send` 为自身的业务载荷组装信封，并为部分关键回复处理重放；其他调用方直接使用通信层接口。[共享同一连接](../../app/controler/runtime.py#L149) · [文件回调发送](../../app/controler/workers/files.py#L121) · [业务发送封装](../../app/controler/workers/callbacks.py#L875)
+**谁持有 Session？** 每条已发布的控制端 worker 连接有 **4 个对象**把同一个 Session 直接保存为字段。
+
+| 持有对象 | 引用从哪里来、怎样使用 |
+|---|---|
+| `Registration` | `Gateway.register` 创建，保存 Session 和 Dispatcher，供调用方按 worker ID 找到连接。[登记连接](../../app/communication/gateway.py#L116) |
+| `ServerCallbacks` | Runtime 构造时传入。用于派工、停止、握手回复和唤醒等操作。[构造](../../app/controler/runtime.py#L149) · [发送封装](../../app/controler/workers/callbacks.py#L875) |
+| `ServerFileCallbacks` | Runtime 同时传入。文件回调可以唤醒 Session，也可直接发送回复。[构造](../../app/controler/runtime.py#L163) · [发送](../../app/controler/workers/files.py#L121) |
+| `ServerFlowCallbacks` | ServerCallbacks 创建子回调时继续传入。子回调直接用 Session 回复 Flow 搜索、工具调用和未匹配的请求。[传入](../../app/controler/workers/callbacks.py#L152) · [保存和发送](../../app/controler/workers/flow.py#L39) |
+
+其中 3 个业务回调都能调用底层 `Session.send`，实际写入共用该 Session 的发送锁。只统计 Runtime 的直接构造参数会漏掉 Flow 子回调。另有 `ConversationBroker` 和 `FileService` 在有请求时临时用 Session 作为计数键，请求结束后移除；这种引用的数量随请求变化。[发送锁](../../app/communication/session.py#L335) · [会话查询计数](../../app/controler/workers/conversation.py#L65) · [文件查询计数](../../app/controler/workers/files.py#L54)
 
 每条 worker 连接有一个 ServerCallbacks 实例。它保存这条连接上业务协议走到了哪一步，并据此调用存储层和工作流服务。判断状态归谁，可以看它需要存活多久，以及谁有权更新它。
 
