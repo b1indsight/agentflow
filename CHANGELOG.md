@@ -8,6 +8,8 @@
 
 ## Unreleased
 
+- Codex 会话历史将工具回包中的内嵌截图转换为 `view_image` 结果。只同步现有文件链接和工具文本，图片在打开链接时由原 Worker 从 rollout 读取；含截图的大行不再卡住后续历史。
+
 - 设置页的工具模型与编码模型使用相同布局，两个分组都可选择在线执行 Worker 允许的所有编码后端所报告的模型。控制端与 Worker 需一起升级到协议 v38，无需数据库迁移。
 
 - Worker 不再读取 `AGENTFLOW_CODING_AGENT`。升级前用 `AGENTFLOW_ALLOWED_CODING_AGENTS` 指定允许的后端。Worker 按后端 ID 的字符串升序取首项作为启动默认值，与填写顺序无关；未设置列表时只允许 Codex。

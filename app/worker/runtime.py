@@ -59,6 +59,7 @@ from app.inference.transport import InferenceProtocolError, WorkerInferenceCallb
 from app.worker.agy import AgyAgent
 from app.worker.amp import AmpCodingAgent
 from app.worker.codex import CodexAgent
+from app.worker.codex.history import CodexHistoryImage
 from app.worker.coding_agent import CodingAgent
 from app.worker.config import WorkerSettings
 from app.worker.execution.credentials import push_redactions
@@ -361,7 +362,7 @@ class WorkerRuntime:
         finally:
             if scope is not None:
                 push_redactions.reset(scope)
-        async def register(path: Path | str, owner: str) -> str:
+        async def register(path: Path | str | CodexHistoryImage, owner: str) -> str:
             if isinstance(path, Path) and not path.is_absolute():
                 return await self.register_file(path, owner, session_id=query.session_id)
             return await self.register_file(path, owner)
@@ -459,9 +460,9 @@ class WorkerRuntime:
         return response.page
 
     async def register_file(
-        self, source: Path | str, backend: str | None = None, *, session_id: str | None = None,
+        self, source: Path | str | CodexHistoryImage, backend: str | None = None, *, session_id: str | None = None,
     ) -> str:
-        """Return an owner-only URL for local bytes or a private Amp attachment (at most 512 KiB).
+        """Return an owner-only URL for a file, rollout image or private Amp attachment.
 
         Call on this runtime's loop, outside Session callbacks, after registration.
         A timed-out call may be retried: both local and server mappings are idempotent.
@@ -476,7 +477,9 @@ class WorkerRuntime:
             registration.session.check_request()
             async with asyncio.timeout(10):
                 agent = self._agents[backend or self.settings.coding_agent]
-                if session_id is None:
+                if isinstance(source, CodexHistoryImage):
+                    file_id = await asyncio.to_thread(self.files.register, "codex", source.model_dump(mode="json"))
+                elif session_id is None:
                     file_id = await asyncio.to_thread(agent.register_file, source, self.files)
                 else:
                     file_id = await asyncio.to_thread(agent.register_file, source, self.files, session_id=session_id)

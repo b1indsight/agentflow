@@ -8,9 +8,10 @@ import json
 import os
 import threading
 from pathlib import Path
-from typing import BinaryIO
+from typing import BinaryIO, Literal
 
 import ijson
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.contracts.conversation import (
     ConversationContent,
@@ -18,8 +19,10 @@ from app.contracts.conversation import (
     HistoryItem,
     HistoryPage,
     HistoryQuery,
+    SessionId,
 )
-from app.contracts.files import FileFailure
+from app.contracts.files import MAX_FILE_BASE64, MAX_FILE_BYTES, FileFailure
+from app.contracts.input_images import decode_image
 from app.domain.models import AgentModelSettings
 from app.worker.execution.credentials import credential_values, redact_agent_text
 from app.worker.execution.history_file import (
@@ -44,6 +47,43 @@ _NON_TEXT_BLOCK_PLACEHOLDERS = {
     "input_audio": "[audio]",
     "encrypted_content": "[encrypted_content]",
 }
+_TOOL_RESULTS = frozenset({"function_call_output", "custom_tool_call_output"})
+_MAX_VIEW_IMAGES = 16
+
+
+class CodexHistoryImage(BaseModel):
+    """A worker-private file identity for one raster block and its original digest."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    kind: Literal["codex_history_image"] = "codex_history_image"
+    session_id: SessionId
+    offset: int = Field(ge=0)
+    block: int = Field(ge=0)
+    name: str
+    digest: str
+
+
+class ViewImageResult(HistoryItem):
+    """Internal references are available to file registration, never to the history wire."""
+
+    images: tuple[CodexHistoryImage, ...] = Field(exclude=True)
+
+
+def _image_url(block: object) -> str | None:
+    if isinstance(block, dict) and block.get("type") == "input_image":
+        url = block.get("image_url")
+        if isinstance(url, str) and url.startswith("data:image/"):
+            return url
+    return None
+
+
+def _decode_view_image(url: str) -> tuple[str, bytes]:
+    if len(url.partition(",")[2]) > MAX_FILE_BASE64:
+        raise ValueError("image exceeds file limit")
+    kind, data = decode_image(url)
+    if len(data) > MAX_FILE_BYTES:
+        raise ValueError("image exceeds file limit")
+    return kind, data
 
 
 def _large_checkpoint(raw: bytes) -> dict:
@@ -89,6 +129,25 @@ def _large_checkpoint(raw: bytes) -> dict:
     if row.get("type") != "compacted":
         raise ConversationFailure("history_limit")
     return row
+
+
+def _large_record(raw: bytes) -> dict:
+    try:
+        return _large_checkpoint(raw)
+    except ConversationFailure as error:
+        if (error.code != "history_limit" or b'"input_image"' not in raw
+                or not any(f'"{tool}"'.encode() in raw for tool in _TOOL_RESULTS)):
+            raise
+        # Checkpoints never materialize private history. Only a bounded tool result with
+        # structured raster blocks may take the other path above the ordinary row limit.
+        row = json.loads(raw)
+        payload = row.get("payload", {}) if isinstance(row, dict) else {}
+        if (isinstance(payload, dict) and row.get("type") == "response_item"
+                and payload.get("type") in _TOOL_RESULTS
+                and isinstance(output := payload.get("output"), list)
+                and any(_image_url(block) for block in output)):
+            return row
+        raise
 
 
 def _adjacent_context_tokens(file: BinaryIO, boundary: int, *, before: bool) -> int | None:
@@ -227,6 +286,38 @@ class CodexHistory:
             raise FileFailure("file_unreadable")
         return Path(cwd)
 
+    def read_image(self, image: CodexHistoryImage) -> bytes:
+        """Serve registered original bytes on demand, even if the workspace file changed."""
+        try:
+            path = self._path(image.session_id)
+            if path is None:
+                raise FileFailure("file_not_found")
+            with open_history_file(self.root, path) as file:
+                self._read_metadata(file, image.session_id)
+                if image.offset < file.tell():
+                    raise FileFailure("file_changed")
+                file.seek(image.offset - 1)
+                if file.read(1) != b"\n":
+                    raise FileFailure("file_changed")
+                raw = file.readline(MAX_SCAN + 1)
+            if len(raw) > MAX_SCAN or not raw.endswith(b"\n"):
+                raise FileFailure("file_changed")
+            row = json.loads(raw)
+            payload = row["payload"]
+            if row["type"] != "response_item" or payload["type"] not in _TOOL_RESULTS:
+                raise FileFailure("file_changed")
+            url = _image_url(payload["output"][image.block])
+            if url is None:
+                raise FileFailure("file_changed")
+            _, data = _decode_view_image(url)
+        except FileNotFoundError:
+            raise FileFailure("file_not_found") from None
+        except (ConversationFailure, OSError, ValueError, TypeError, IndexError, KeyError):
+            raise FileFailure("file_unreadable") from None
+        if hashlib.sha256(data).hexdigest() != image.digest:
+            raise FileFailure("file_changed")
+        return data
+
     def initial_model_settings(self, session_id: str) -> AgentModelSettings | None:
         """Read the actual first turn, including for sessions created before model pinning."""
         path = self._path(session_id)
@@ -310,7 +401,7 @@ class CodexHistory:
             if not raw.endswith(b"\n"):
                 # Leave a partially written final record for the next poll.
                 break
-            row = _large_checkpoint(raw) if len(raw) > MAX_LINE else json.loads(raw)
+            row = _large_record(raw) if len(raw) > MAX_LINE else json.loads(raw)
             scanned += len(raw)
             item, unsupported = self._item(row, query.session_id, offset, file)
             if item is not None:
@@ -416,11 +507,33 @@ class CodexHistory:
                 payload["arguments"] if kind == "function_call" else payload["input"],
             ))
             data.update(role="assistant", kind="tool_call", call_id=payload["call_id"], content=content)
-        elif kind in {"function_call_output", "custom_tool_call_output"}:
+        elif kind in _TOOL_RESULTS:
             unsupported = False
             output = payload["output"]
             if isinstance(output, list):
-                output, unsupported = _content_blocks(output)
+                images: list[CodexHistoryImage] = []
+                blocks = []
+                for index, block in enumerate(output):
+                    url = _image_url(block)
+                    if url is not None and len(images) < _MAX_VIEW_IMAGES:
+                        try:
+                            extension, image = _decode_view_image(url)
+                        except ValueError:
+                            pass  # Leave the existing placeholder for unreadable images.
+                        else:
+                            images.append(CodexHistoryImage(
+                                session_id=session_id, offset=offset, block=index,
+                                name=f"image-{len(images) + 1}.{extension}",
+                                digest=hashlib.sha256(image).hexdigest(),
+                            ))
+                            continue
+                    blocks.append(block)
+                output, unsupported = _content_blocks(blocks)
+                if images:
+                    return ViewImageResult.model_validate({
+                        **data, "role": "tool", "kind": "tool_result", "call_id": _call_id(payload),
+                        "content": ConversationContent(name="view_image", text=text(output)), "images": tuple(images),
+                    }), unsupported
             data.update(role="tool", kind="tool_result", call_id=_call_id(payload),
                         content=ConversationContent(text=text(output)))
         elif kind == "local_shell_call":

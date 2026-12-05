@@ -29,3 +29,9 @@ GET /api/flows/<id>/conversation?limit=50  # 沿 next_cursor 读到底
 - **为每张图复制一份长期缓存，或只留 `[image]`。** 原始 rollout 已经保存了可验证的字节，额外副本需要新的回收规则；单纯留占位符则失去用户要看的截图。
 
 ## 2. PR 变更时间线
+
+### 已采用：只改 Worker，以 `view_image` 返回现有文件链接
+
+用户将范围缩到转换这类工具回包：保留原调用配对，不随历史发送图片字节。沿用初始方案的本机原图、单图摘要和文件登记；不增加 `content.images`、不改控制台，不引入协议版本升级。
+
+验收仍用跨越 256 KiB 的工具输出和后续 `after screenshots`。按 `limit=1` 先读原 `exec`，下一页应为同一 `call_id` 的 `tool_result`，`content.name` 为 `view_image`。正文是 `{"text":"…","files":[{"name":"image-1.png","url":"/api/files/…"}]}`。历史响应不含 Base64；用现有文件服务单独读取链接时才返回并校验原图。重复读取链接不变，后续消息可继续分页。无效图片保留占位，登记失败的 URL 为空；不从任意日志路径读图。见[验收测试](../../tests/test_history_file_links.py)和[会话架构](../architecture/conversation-api.md)。

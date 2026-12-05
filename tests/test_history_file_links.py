@@ -1,7 +1,10 @@
 """Outbound history rewrites destinations without changing native history or its cursors."""
 
 import asyncio
+import base64
 import json
+import struct
+import zlib
 from unittest.mock import AsyncMock
 from urllib.parse import quote
 
@@ -246,6 +249,65 @@ async def test_file_count_and_duplicate_targets_are_bounded(worker, tmp_path, mo
     assert page.items[0].content.text.count(LINK) == 17
     assert "[relative](./missing)" in page.items[0].content.text
     assert "[16](/tmp/file-16)" in page.items[0].content.text
+
+
+async def test_codex_view_image_result_transfers_only_registered_links(store, remote_flow, tmp_path, monkeypatch):
+    # Valid, distinct PNGs push one exec result over the raw-row limit, not the page limit.
+    pixel = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAAD0lEQVR4nGP4X+Uupe8AAAprAkohTMgDAAAAAElFTkSuQmCC",
+    )
+    images = []
+    for color in (b"a", b"b"):
+        comment = b"tEXtComment\0" + color * 105_000
+        images.append(pixel[:-12] + struct.pack(">I", len(comment) - 4) + comment
+                      + struct.pack(">I", zlib.crc32(comment)) + pixel[-12:])
+    inline = ["data:image/png;base64," + base64.b64encode(image).decode() for image in images]
+    flow, runtime, _github, worker, agent = remote_flow
+    call = {"type": "custom_tool_call", "name": "exec", "call_id": "screens", "input": "view images"}
+    result = {"type": "custom_tool_call_output", "call_id": "screens", "output": [
+        {"type": "input_text", "text": "Script completed"},
+        {"type": "input_image", "image_url": "data:image/png;base64,broken"},
+        *({"type": "input_image", "image_url": url} for url in inline),
+    ]}
+    path = rollout(tmp_path / "codex", [
+        {"type": "response_item", "payload": call},
+        {"type": "response_item", "payload": result},
+        message("assistant", "after screenshots"),
+    ])
+    original = path.read_bytes()
+    finish = agent.finish
+
+    async def finish_session(context):
+        result = await finish(context)
+        result.session_id = SESSION
+        return result
+
+    monkeypatch.setattr(agent, "finish", finish_session)
+    monkeypatch.setattr(agent, "read_file", CodexAgent().read_file)
+    async with remote_connection(runtime, worker):
+        await wait_until(lambda: store.attempts.get_current_attempt(flow).codex_session_id == SESSION)
+        first = await runtime.conversations.read(flow.id, None, 1)
+        assert first.items[0].content.name == "exec"
+        second = await runtime.conversations.read(flow.id, first.next_cursor, 1)
+        viewed, = second.items
+        assert (viewed.kind, viewed.call_id, viewed.content.name) == ("tool_result", "screens", "view_image")
+        assert len(second.model_dump_json().encode()) < 2048
+        assert "data:image" not in second.model_dump_json()
+        body = json.loads(viewed.content.text)
+        assert body["text"] == "Script completed\n[image]"
+        for file, expected in zip(body["files"], images, strict=True):
+            assert file["url"].startswith("/api/files/")
+            assert await runtime.files.read(file["url"].removeprefix("/api/files/")) == expected
+        assert await runtime.conversations.read(flow.id, first.next_cursor, 1) == second
+        tail = await runtime.conversations.read(flow.id, second.next_cursor, 1)
+        assert tail.items[0].content.text == "after screenshots"
+        assert not tail.has_more
+        assert path.read_bytes() == original
+        # A different image at the same offset must not change what an old link can read.
+        path.write_bytes(original.replace(inline[0].encode(), inline[1].encode(), 1))
+        old_link = body["files"][0]["url"].removeprefix("/api/files/")
+        with pytest.raises(FileFailure, match="file_changed"):
+            await runtime.files.read(old_link)
 
 
 @pytest.mark.parametrize("relative", [False, True])

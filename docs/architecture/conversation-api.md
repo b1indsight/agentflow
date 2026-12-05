@@ -74,6 +74,8 @@ Amp 的例子展示了另一个区别。一条原生消息可以含多个块：�
 
 Codex 登记会话内的相对 Markdown 文件链接时，从原始会话的 `session_meta.cwd` 把路径转为绝对路径。只有在该目录内实际存在的目标才会登记。链接处理不接收该目录，Worker 也不改写原始日志或游标。已经同步过的消息可通过控制台的会话刷新重新读取。agy 按会话 ID 只读查询本机 `conversation_summaries.db`，从 `workspace_uris` 的首项取得原始工作目录；后续附加目录用于本轮 MCP 和图片。两种后端都只登记解析后仍在原工作目录内的相对链接。Amp 和缺少可用工作目录的会话保留相对链接原文。
 
+Codex 工具结果中的结构化 `input_image` data URL 可以在现有 8 MiB 扫描预算内投影，包括超过 256 KiB 的工具结果行。Worker 保留原条目 ID 和 `call_id`，把可登记的结果标为 `view_image`。`content.text` 带原工具文本及 `files` 列表，仅含文件名和现有 `/api/files/…` 链接。图片字节不进入历史消息；owner 单独打开链接时，原 Worker 才按登记的行、块位置和摘要校验并读取 rollout 中的原图，不依赖工作目录里的同名文件。[文件传输回归](../../tests/test_history_file_links.py)
+
 Amp 新采集的条目用工具调用 ID 区分调用与结果，普通文本的 ID 取最近工具锚点及段内序号。回填在两个已知锚点间按顺序匹配，保留已发布的 ID；补入中段的记录不会改变后续文本的序号。若有多种匹配，返回 `history_unreadable`，不替换本地文件。仅从 export 读取的旧会话继续使用原生条目 ID。见[回填验收测试](../../tests/test_amp_driver.py)。
 
 各读取器的条目页预算为 256 KiB。文本和工具参数不按字符数截短；当前页放不下的条目留到下一页，仅当条目单独超过页预算时才截短并标记 `truncated`。已知凭据会脱敏，但不要把响应当作已排除所有秘密的公开日志。Broker 限全局 64 个、每连接 4 个待响应查询；回复条目加共享协议头上限 512 KiB，单次往返预算 30 秒。[Codex 测试](../../tests/test_conversation_history.py#L136-L160) · [Amp 测试](../../tests/test_conversation_history.py#L247-L275)

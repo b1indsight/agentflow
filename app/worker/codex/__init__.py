@@ -12,6 +12,7 @@ from io import BytesIO
 from pathlib import Path
 
 from loguru import logger
+from pydantic import JsonValue, ValidationError
 
 from app.contracts.catalog import CatalogModel
 from app.contracts.conversation import ConversationFailure, HistoryPage, HistoryQuery
@@ -21,7 +22,7 @@ from app.domain.models import (
     CodingExecutionResult,
     SessionUnavailable,
 )
-from app.worker.codex.history import CodexHistory
+from app.worker.codex.history import CodexHistory, CodexHistoryImage
 from app.worker.coding_agent import AgentPrompt, CodingAgent, cli_prompt, resolve_session_file
 from app.worker.execution.credentials import (
     credential_values,
@@ -164,6 +165,16 @@ class CodexAgent(CodingAgent):
                 raise FileFailure("file_unreadable") from None
             source = resolve_session_file(root, source)
         return super().register_file(source, files)
+
+    async def read_file(self, source: dict[str, JsonValue], *, root: Path) -> bytes:
+        """Resolve rollout images on demand via the same file read operation as local paths."""
+        if source.get("kind") != "codex_history_image":
+            return await super().read_file(source, root=root)
+        try:
+            image = CodexHistoryImage.model_validate(source)
+        except ValidationError:
+            raise FileFailure("file_unreadable") from None
+        return await asyncio.to_thread(self._history.read_image, image)
 
     async def _run(
         self, prompt: AgentPrompt, cwd: Path, *, session_id: str | None = None,

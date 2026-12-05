@@ -1,6 +1,7 @@
-"""Register actual Markdown destinations in an outbound copy, never in native history."""
+"""Register history files in the outbound copy, never in native history."""
 
 import asyncio
+import json
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
@@ -11,9 +12,10 @@ from markdown_it.rules_core import StateCore
 from markdown_it.rules_inline import StateInline, image, link
 from mdit_py_plugins.footnote import footnote_plugin
 
-from app.contracts.conversation import HistoryPage
+from app.contracts.conversation import HistoryItem, HistoryPage
 from app.contracts.files import FileFailure
 from app.worker.amp import AmpAttachment
+from app.worker.codex.history import CodexHistoryImage, ViewImageResult
 from app.worker.execution.prompts import revision_markdown_parts
 
 MAX_LOCAL_FILES = 16
@@ -175,7 +177,7 @@ def _destinations(text: str) -> dict[tuple[int, int], Path | AmpAttachment]:
 
 
 async def link_history(
-    page: HistoryPage, register: Callable[[Path | str, str], Awaitable[str]], *,
+    page: HistoryPage, register: Callable[[Path | str | CodexHistoryImage, str], Awaitable[str]], *,
     backend: str, deadline: float,
 ) -> HistoryPage:
     """Best-effort registration within the history request's remaining time and size budgets."""
@@ -190,15 +192,23 @@ async def link_history(
                                  for (start, end), path in _destinations(part).items()})
         else:
             destinations.append(_destinations(text) if item.kind == "message" and item.role == "assistant" else {})
-    paths = dict.fromkeys(path for spans in destinations for path in spans.values())
+    paths: dict[Path | AmpAttachment | CodexHistoryImage, None] = dict.fromkeys(
+        path for spans in destinations for path in spans.values()
+    )
+    for item in page.items:
+        if isinstance(item, ViewImageResult):
+            paths.update(dict.fromkeys(item.images))
     # Relative candidates must not exhaust the existing budget for explicit files.
     selected = sorted(paths, key=lambda path: isinstance(path, Path) and not path.is_absolute())[:MAX_LOCAL_FILES]
-    links: dict[Path | AmpAttachment, str] = {}
+    links: dict[Path | AmpAttachment | CodexHistoryImage, str] = {}
     slots = asyncio.Semaphore(4)
 
-    async def register_one(path: Path | AmpAttachment) -> None:
+    async def register_one(path: Path | AmpAttachment | CodexHistoryImage) -> None:
         async with slots:
             try:
+                if isinstance(path, CodexHistoryImage):
+                    links[path] = await register(path, "codex")
+                    return
                 source: Path | str
                 if isinstance(path, AmpAttachment):
                     # Copied Amp URLs retain their native owner.
@@ -219,17 +229,26 @@ async def link_history(
         pass  # Children have settled; retain already registered destinations.
 
     size = sum(len(item.model_dump_json().encode()) for item in page.items)
+
+    def replace_text(item: HistoryItem, text: str) -> None:
+        nonlocal size
+        previous = item.content.text
+        before = len(item.model_dump_json().encode())
+        item.content.text = text
+        after = len(item.model_dump_json().encode())
+        if size + after - before > MAX_LINKED_PAGE_BYTES or len(page.model_dump_json().encode()) > 512 * 1024:
+            item.content.text = previous
+        else:
+            size += after - before
+
     for item, spans in zip(page.items, destinations, strict=True):
+        if isinstance(item, ViewImageResult):
+            replace_text(item, json.dumps({
+                "text": item.content.text,
+                "files": [{"name": image.name, "url": links.get(image)} for image in item.images],
+            }, ensure_ascii=False))
         for (start, end), path in sorted(spans.items(), reverse=True):
-            if path not in links:
-                continue
-            previous = item.content.text
-            text = previous[:start] + links[path] + previous[end:]
-            before = len(item.model_dump_json().encode())
-            item.content.text = text
-            after = len(item.model_dump_json().encode())
-            if size + after - before > MAX_LINKED_PAGE_BYTES or len(page.model_dump_json().encode()) > 512 * 1024:
-                item.content.text = previous
-            else:
-                size += after - before
+            if path in links:
+                body = item.content.text
+                replace_text(item, body[:start] + links[path] + body[end:])
     return HistoryPage.model_validate(page.model_dump())
