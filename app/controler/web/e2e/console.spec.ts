@@ -4771,6 +4771,13 @@ test("consecutive authors share identity while conversation bodies render safe M
   await capture("desktop");
   await page.setViewportSize({ width: 390, height: 1200 });
   await capture("mobile");
+  await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+  await expect(second.locator(".markdown-code-toolbar")).toContainText("sh");
+  await second.getByRole("button", { name: "复制代码" }).click();
+  await expect(second.getByRole("status")).toHaveText("已复制");
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(
+    `${command}\n`,
+  );
   const code = second.locator(".message-body pre");
   // Narrow screens must show the full command, including unbroken tokens, without horizontal scrolling.
   await expect(code).toHaveText(`${command}\n`);

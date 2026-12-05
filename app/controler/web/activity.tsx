@@ -15,6 +15,7 @@ import {
   ArrowLeft,
   ArrowRight,
   ChevronRight,
+  Copy,
   FileDiff,
   Info,
   RefreshCw,
@@ -137,29 +138,78 @@ const MessageDiff = createContext<{
   tail: string;
 } | null>(null);
 
+function CodeBlock({
+  language,
+  text,
+  children,
+}: {
+  language: string;
+  text: string;
+  children: ReactNode;
+}) {
+  const [feedback, setFeedback] = useState("");
+  useEffect(() => {
+    if (!feedback) return;
+    const timeout = window.setTimeout(() => setFeedback(""), 2500);
+    return () => window.clearTimeout(timeout);
+  }, [feedback]);
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setFeedback("已复制");
+    } catch {
+      setFeedback("复制失败");
+    }
+  };
+  return (
+    <div className="markdown-code-block">
+      <div className="markdown-code-toolbar">
+        <span title={language}>{language}</span>
+        <span role="status">{feedback}</span>
+        <button type="button" aria-label="复制代码" onClick={copy}>
+          <Copy aria-hidden="true" />
+          复制
+        </button>
+      </div>
+      {children}
+    </div>
+  );
+}
+
 function MarkdownPre({ node, children }: ComponentProps<"pre"> & ExtraProps) {
   const message = useContext(MessageDiff);
   const id = useId();
   const code = node?.children[0];
-  const raw = <pre tabIndex={0}>{children}</pre>;
-  if (code?.type !== "element" || !Array.isArray(code.properties.className))
-    return raw;
-  const className = code.properties.className.find(
-    (name) => typeof name === "string" && name.startsWith("language-"),
-  );
-  const literal = code.children[0];
-  if (typeof className !== "string" || literal?.type !== "text") return raw;
-  const language = className.slice("language-".length).toLowerCase();
+  const literal = code?.type === "element" ? code.children[0] : undefined;
+  if (code?.type !== "element" || (literal && literal.type !== "text"))
+    return <pre tabIndex={0}>{children}</pre>;
+  const classes = code.properties.className;
+  const className =
+    Array.isArray(classes) &&
+    classes.find(
+      (name) => typeof name === "string" && name.startsWith("language-"),
+    );
+  const language =
+    typeof className === "string"
+      ? className.slice("language-".length).toLowerCase()
+      : "";
+  const text = literal?.value ?? "";
   if (language !== "diff")
     return (
-      <pre tabIndex={0}>
-        <Suspense fallback={children}>
-          <FencedCode language={language} text={literal.value} />
-        </Suspense>
-      </pre>
+      <CodeBlock language={language || "text"} text={text}>
+        <pre tabIndex={0}>
+          {language ? (
+            <Suspense fallback={children}>
+              <FencedCode language={language} text={text} />
+            </Suspense>
+          ) : (
+            children
+          )}
+        </pre>
+      </CodeBlock>
     );
   // Markdown adds a terminal newline even when the response ended halfway through a diff line.
-  let patch = literal.value;
+  let patch = text;
   if (
     message?.partialEnd !== undefined &&
     node?.position?.end.offset === message.partialEnd &&
@@ -167,15 +217,17 @@ function MarkdownPre({ node, children }: ComponentProps<"pre"> & ExtraProps) {
   )
     patch = patch.slice(0, -(message.tail.length + 1));
   return (
-    <DiffWindow
-      text={patch}
-      stateKey={`${message?.key ?? id}-diff-${node?.position?.start.offset}`}
-      fallback={
-        <pre tabIndex={0}>
-          <code>{patch}</code>
-        </pre>
-      }
-    />
+    <CodeBlock language={language} text={patch}>
+      <DiffWindow
+        text={patch}
+        stateKey={`${message?.key ?? id}-diff-${node?.position?.start.offset}`}
+        fallback={
+          <pre tabIndex={0}>
+            <code>{patch}</code>
+          </pre>
+        }
+      />
+    </CodeBlock>
   );
 }
 
