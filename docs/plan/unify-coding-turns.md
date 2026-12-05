@@ -108,3 +108,17 @@ worker → control  envelope: job_id, assignment_token
 - **VCS 归属（建议）。** 现有协议由 agent 声明 git 或 jj，worker 据此核验。建议在 attempt 首次确定并验证所用后端后绑定它；首次确定前仍需传递选择，后续轮次可由派发绑定读取。草图中的通用输出省略后端字段以此为前提。旧记录没有绑定时仍需接受并验证旧输出中的后端。
 - **调用记录（待审）。** 旧 `invocations` 逐次记录 resume/fallback、会话、退出码、失败原因及凭据过期后的续接。旧控制器据此核验会话替换、恢复过程，并结合 last_message 判断上次指令是否曾交给 agent。建议将明细留在 worker 执行日志；若 control 仍需决定是否重送原指令，失败回执需能区分确认未执行、已经执行和状态未知。回执丢失或缺少日志时保留未知状态。[旧收件校验](../../app/controler/workflow/revisions.py) · [重试派发](../../app/controler/workflow/service.py)
 - **远端基线（待审）。** 若 control 要独立核验本次交付保留了本轮开始时的远端历史，需取得当时观察的 SHA。建议只在更新已有分支时携带 `baseline_sha`，或引用按 job 保存的同一次观察值；只读回答无需该字段。此前确认的 `previous_head_sha` 表示上次登记的交付，两轮之间可能有外部推送。[远端核验](../../app/controler/workflow/revisions.py)
+
+### 006 · 精简轮次回执，统一用户问题
+
+本条更新修订 005 的结果字段。作业信封已有 `job_id` 和派发凭据。结果省去 `flow_id`、`attempt_id`、`batch_id`；实施时先用收件路径已加载的 job，若具体调用方确实要多查一次数据库，再考虑补回所需的 flow 或 attempt 标识。VCS 后端从 attempt 绑定读取，统一结果省去 `vcs_backend`。移除 `pushed`：需要判断交付是否已到远端时，核对目标分支以及非空的本地与远端 SHA。一轮开始前两者就可能相等，这些证据只说明最终状态。
+
+保留 `summary`；用户需要决定的问题统一放在 `input_request`，移除 `needs_clarification`。附带问题可以随交付展示，触发等待仍由本轮有效的等待输入工具动作决定；收件端不能继续用“问题文本非空”推断 Flow 进入等待。兼容读取时，旧 revision 的问题列表可合并为一段文本，旧 coding 的等待输入结果保留等待语义。
+
+**仍在讨论的证据。** 例如 job 认领评论 81 的第 2 版和评论 82 的第 1 版。control 已保存这份清单；旧结果用 `feedback_refs` 回传条目 ID 与版本。agent 在 `addressed` 说明已经如何处理 81，在 `deferred` 说明暂缓 82 的原因。二者用于按版本回复和决定哪些意见仍待处理。若省去 `feedback_refs`，仍需对照原派发清单核验逐项结果。
+
+`open_pr_call_id` 是工具调用账本的查询键。正常收件与重新打开交付时，control 都用它找到实际调用，再核对 job 归属和已保存的响应。若改为按 job 定位唯一匹配的成功调用，两处都需采用新查法。[正常收件](../../app/controler/workflow/initial.py) · [重新打开](../../app/controler/workflow/lifecycle.py)
+
+`invocations` 是 worker 在一个 job 中调用 agent 的记录。例如续接 S 收到会话不可用，随后启动 T 成功，旧结果会记录两次调用。控制器据此核验回退是否合法，也识别推送凭据过期后的同会话恢复；失败重派时还结合最后消息判断是否应再次附上原指令。[执行回执校验](../../app/controler/workflow/revisions.py) · [重派](../../app/controler/workflow/service.py)
+
+`baseline_sha` 的例子：上次交付 A，另一位开发者已推到 B，本轮发现 B 已满足要求，交付仍为 B。与 A 对比会把同事的提交算作本轮新增；与轮首观察到的 B 对比才能正确报告无新提交。若交付变成 C，control 还用 B 核验 C 包含 B 的历史。只有需要这两种判断时才需保存这次观察；是否放在回执里取决于 control 能否从本轮记录取得同一观察值。[摘要与复审](../../app/controler/workflow/revisions.py) · [提交核验](../../app/controler/workflow/revisions.py#L413)
