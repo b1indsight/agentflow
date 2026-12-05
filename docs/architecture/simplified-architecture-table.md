@@ -103,6 +103,22 @@ flowchart TD
 
 **哪里有重复？** 唤醒会话、核对候选资格、提交占槽分别解决等待、匹配和并发归属。值得单独检查的是执行分支对同一 Job 行的读取：`_assign_coding` 已调用 `Database.lock_job`，随后 `_claim_job` 又经 `JobStore.get_job` 读取一次，并再次调用 `Database.lock_job`。这些调用都在同一事务内。Flow 加锁后的候选复查另有作用，它会重新核对连接、目录、Flow 和 Job 的联合条件。进入下一阶段的 `JobCoordinator` 使用已选定的 worker 和目录准备执行参数。[首次锁 Job](../../app/persistence/assignments.py#L205) · [共享领取方法](../../app/persistence/assignments.py#L228) · [准备参数](../../app/controler/workflow/coordinator.py#L84)
 
+### 一条 worker 连接上的 ServerCallbacks.poll 怎样跑一轮？
+
+`Gateway.serve` 驱动每条连接。每轮先执行 `routes.prepare()`，再经 Dispatcher 调用这条连接的 `ServerCallbacks.poll()`。poll 返回事件循环时钟上的绝对时间，Gateway 将它传给 `Session.next_event(until=…)`；收到消息、本地唤醒或到达期限都可以推进循环。[连接循环](../../app/communication/gateway.py#L64) · [事件等待](../../app/communication/session.py#L269)
+
+| 源码顺序 | 条件与动作 |
+|---|---|
+| 1. 检查注册 | 已有 worker 记录，但注册尚未完成时，直接返回现有 `receive_deadline`。本轮到此结束。[入口](../../app/controler/workers/callbacks.py#L301) |
+| 2. 同步 skill 配置 | 支持 execute 且有待同步设置时，读取最新仓库，必要时发送 `worker.sync_skills`。以前配置过、现在已清空，会发送空来源。获取读凭据失败会记录日志并使用空 token；取凭据期间设置再次变化，则返回当前时间，让下一轮处理新设置。[配置同步](../../app/controler/workers/callbacks.py#L306) |
+| 3. 处理停止和会话归档 | 枚举该 worker 的待停止 Job。处于 `starting` 的本轮跳过；其余交给 `_begin_stop`，已在停止中的直接返回。新停止请求会取消同一 Flow 的后台准备、尝试重新排队，并发出 `worker.stop`。随后最多取一条待归档的 Amp thread 并发出归档调用。[停止处理](../../app/controler/workers/callbacks.py#L280) · [本轮顺序](../../app/controler/workers/callbacks.py#L323) |
+| 4. 处理之前领取的执行 Job | 扫描本连接的 `preparing`。准备任务已完成，且同一 Flow 在 `current` 和 `stopping` 中都没有记录，才取出结果并调用 `_on_prepared`。结果为 JobState 时重新排队或结束这次分配；结果为执行参数时，复核派发授权与工作区代次，记入 `current` 和 `starting`，登记预期回复，再发 `worker.execute`。[准备结果检查](../../app/controler/workers/callbacks.py#L328) · [实际发送](../../app/controler/workers/callbacks.py#L901) |
+| 5. 为本连接领取新的执行 Job | 支持 execute 时，先由 `_poll_provision` 处理过期的目录请求，按仓库需求和退避状态请求增配目录。然后循环生成 token，调用 `assign_job(worker_id, token, epoch)`。领不到便退出领取循环；领到则创建后台 `_prepare_assignment` 任务并存入 `preparing`。准备期间续租，完成回调唤醒 Session。一轮最多领取 32 个，领满会主动唤醒，以便下一轮继续。[领取循环](../../app/controler/workers/callbacks.py#L335) · [容量处理](../../app/controler/workers/callbacks.py#L355) · [准备时续租](../../app/controler/workers/callbacks.py#L926) · [上限](../../app/contracts/protocol.py#L52) |
+| 6. 推进独立的推理槽 | 正常走到这里都会调用 `_poll_inference`，包括仅支持推理的连接。先清理已结束的推理或发送取消；槽位空闲且 worker 声明推理能力时，用 `slot="infer"` 领取，登记预期回复并在本轮发送 `worker.infer`。[推理分支](../../app/controler/workers/callbacks.py#L416) |
+| 7. 决定下次最晚何时检查 | 若 `current` 为空、`inference_current` 为空且 `stopping` 为空，返回 `now + poll_interval`。仅有后台准备任务时也走此分支，任务完成可提前唤醒。否则，已到接收期限就抛出心跳超时；尚未到期则返回接收期限和下次轮询时间中较早者。[返回条件](../../app/controler/workers/callbacks.py#L347) |
+
+以 Job 42 为例，**领取发生在第 5 步，发送发生在后续某一轮的第 4 步**。第 5 步运行时，本轮对 `preparing` 的扫描已经结束。即使准备立刻完成，也要等连接循环再次检查；若同一 Flow 仍有执行回执或停止操作待处理，还要等它们清掉。这样准备较慢的编码 Job 期间，同一连接仍能处理推理。[慢准备与推理并行的测试](../../tests/test_worker_inference.py#L439)
+
 ### 放大创建这一步：哪一层拿锁，哪一层开工？
 
 控制台和 CLI 直接调用 `FlowService.create_flow`，Issue 事件通过 `ControlService` 委托给同一方法。**Flow、首个 Attempt 和 INITIAL 一起提交**。下面按一次新 Issue 创建成功时的调用顺序展开。
