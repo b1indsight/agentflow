@@ -56,6 +56,21 @@ flowchart TD
 | `Attempt.delivery`、`ReviewBatch` | [Attempt](../../app/domain/attempts.py) 的可选属性 `delivery` 保存本轮分支、提交和 PR。[AttemptStore](../../app/persistence/attempts.py) 在同一条 Attempt 记录上读写这些字段。首轮调用 `FlowToolService` 可先得到已准备的回执；结果处理再确认交付。等待输入时补充指令会排入 CODING；已有 PR 时，用户指令、符合条件的 CI 失败也能触发 REVISION。评审分支按批次记录判定。[首轮交付](../../app/controler/workflow/initial.py#L42) · [工具回执](../../app/controler/workflow/tools.py#L257) · [补充指令](../../app/controler/workflow/service.py#L350) · [评审判定](../../app/controler/review/triage.py#L19) · [CI 修订](../../app/controler/reconciliation/ci.py#L10) |
 | 归档事实、执行绑定 | 手动归档可以在本轮尚未交付 PR 时发起。未确认的建 PR 操作可能使 Flow 暂留 `finalizing`；已核实的合并则可在同一事务中直接走完收尾并归档。归档事实保存 Attempt、原因和已知的 PR 证据。原 worker 的停止或结果回执另行驱动工作区释放，查看 `FlowExecution.released_at` 可确认释放时间。[手动归档](../../app/controler/workflow/service.py#L144) · [未合并关闭](../../app/controler/workflow/lifecycle.py#L159) · [合并归档](../../app/controler/workflow/lifecycle.py#L270) · [归档与释放条件](../../app/persistence/flows.py#L347) |
 
+### 从 Job 到 Message，谁负责哪一步？
+
+以仓库工作区上的执行为例。一次 Attempt 先排入 `INITIAL` 准备目录，控制端应用初始化结果、确定分支后，再排入 `CODING`。下面以一个 `CODING` Job 为例跟到 worker 接单。[创建 Attempt](../../app/controler/workflow/attempts.py#L50) · [应用初始化结果](../../app/controler/workflow/attempts.py#L83)
+
+| 时点 | 谁负责，以及此刻能确认什么 |
+|---|---|
+| 入队 | `AttemptService.enqueue_coding` 将任务正文和本次补充指令冻结为 `CodingTask`。`JobStore.enqueue_job` 在同一事务内写入带 Flow、Attempt 和 payload 的 `queued` 行；控制端可以在 worker 离线时保存这项工作。[组装任务](../../app/controler/workflow/attempts.py#L114) · [写入队列](../../app/persistence/jobs.py#L112) |
+| 领取 | 控制端为已连接的 worker 选择符合条件的工作区，认领时写入 worker、分配 token、工作区和代次，Job 变为 `running`。此时仍在控制端准备阶段。[调度入口](../../app/controler/workers/callbacks.py#L339) · [认领事务](../../app/persistence/assignments.py#L228) |
+| 准备和派发 | `JobCoordinator` 核对冻结任务与绑定，加入本次执行所需的配置和临时凭据。连接处理器在发送前再次确认仍允许派发，登记预期回复，把 `worker.execute` 调用（`Assignment`）放进 `ServerMessage.payload` 后发送。[准备参数](../../app/controler/workflow/coordinator.py#L84) · [授权和发送](../../app/controler/workers/callbacks.py#L901) · [封装消息](../../app/controler/workers/callbacks.py#L875) |
+| worker 接单 | worker 核对调用编号、本地目录和代次，记录接单状态，发出 `server.execution_started` 后启动执行。控制端收到 Started 并核对分配后记录启动；普通消息 ACK 只确认传输接收。重复投递同一次分配时，worker 根据执行记录识别已有进度。[接收与启动](../../app/worker/transport/state.py#L345) · [本机核验](../../app/worker/runtime.py#L305) · [控制端记录启动](../../app/controler/workers/callbacks.py#L597) |
+
+**同一工作为什么有三个编号？** 查排队和结果用持久的 `job_id`。查一次分配的调用与回复用内层 `Assignment.message_id`，它由 `job_id` 和分配 token 推导，同一次分配跨连接仍可关联。查某个信封的投递与 ACK 用外层 `ServerMessage.message_id`，每次新建信封都会生成。一个 Job 会涉及执行、启动、结果等多条消息；连接心跳也可以没有业务载荷。[执行调用编号](../../app/contracts/protocol.py#L1028) · [信封与 ACK 字段](../../app/contracts/protocol.py#L851) · [信封编号生成](../../app/contracts/protocol.py#L1083)
+
+**用户留言和协议 Message 也有不同的生命周期。** 用户补充的指令按请求 ID 去重，繁忙时保存在活动记录中。条件允许后，控制端在 Flow 锁内按顺序领取留言，多条可以进入同一个 Job。等待用户回复的交付会继续排入 `CODING`；组装任务时直接使用已领取的留言，再随 Assignment 发给 worker。[登记和排队](../../app/controler/workflow/service.py#L288) · [领取时清除待处理标记](../../app/persistence/agent_inputs.py#L75)
+
 ### 放大创建这一步：哪一层拿锁，哪一层开工？
 
 控制台和 CLI 直接调用 `FlowService.create_flow`，Issue 事件通过 `ControlService` 委托给同一方法。**Flow、首个 Attempt 和 INITIAL 一起提交**。下面按一次新 Issue 创建成功时的调用顺序展开。
