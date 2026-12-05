@@ -58,18 +58,28 @@ flowchart TD
 
 ### 从 Job 到 Message，谁负责哪一步？
 
-以仓库工作区上的执行为例。一次 Attempt 先排入 `INITIAL` 准备目录，控制端应用初始化结果、确定分支后，再排入 `CODING`。下面以一个 `CODING` Job 为例跟到 worker 接单。[创建 Attempt](../../app/controler/workflow/attempts.py#L50) · [应用初始化结果](../../app/controler/workflow/attempts.py#L83)
+以一次续跑为例：用户先提交「导出订单」，首轮编码问「用什么格式？」，用户回复「用 CSV」。假设控制端为这次续跑生成 Job 42。**留言是输入，Job 42 是要执行的工作，`worker.execute` 是对指定 worker 的调用，Message 是装载调用的协议数据。** 下面的编号是示例，方法名和字段来自实现。
 
-| 时点 | 谁负责，以及此刻能确认什么 |
-|---|---|
-| 入队 | `AttemptService.enqueue_coding` 将任务正文和本次补充指令冻结为 `CodingTask`。`JobStore.enqueue_job` 在同一事务内写入带 Flow、Attempt 和 payload 的 `queued` 行；控制端可以在 worker 离线时保存这项工作。[组装任务](../../app/controler/workflow/attempts.py#L114) · [写入队列](../../app/persistence/jobs.py#L112) |
-| 领取 | 控制端为已连接的 worker 选择符合条件的工作区，认领时写入 worker、分配 token、工作区和代次，Job 变为 `running`。此时仍在控制端准备阶段。[调度入口](../../app/controler/workers/callbacks.py#L339) · [认领事务](../../app/persistence/assignments.py#L228) |
-| 准备和派发 | `JobCoordinator` 核对冻结任务与绑定，加入本次执行所需的配置和临时凭据。连接处理器在发送前再次确认仍允许派发，登记预期回复，把 `worker.execute` 调用（`Assignment`）放进 `ServerMessage.payload` 后发送。[准备参数](../../app/controler/workflow/coordinator.py#L84) · [授权和发送](../../app/controler/workers/callbacks.py#L901) · [封装消息](../../app/controler/workers/callbacks.py#L875) |
-| worker 接单 | worker 核对调用编号、本地目录和代次，记录接单状态，发出 `server.execution_started` 后启动执行。控制端收到 Started 并核对分配后记录启动；普通消息 ACK 只确认传输接收。重复投递同一次分配时，worker 根据执行记录识别已有进度。[接收与启动](../../app/worker/transport/state.py#L345) · [本机核验](../../app/worker/runtime.py#L305) · [控制端记录启动](../../app/controler/workers/callbacks.py#L597) |
+1. **先有 Flow 和工作区。** 首次提交时，控制端在一个事务内创建 Flow、选定 Attempt 并排入 `INITIAL` Job。worker 完成工作区初始化后，控制端应用结果；分支已知就排入首个 `CODING`，需要命名则先排推理 Job。首轮编码请求用户输入后，该 Attempt 的交付进入 `waiting`。接下来的回复沿用已经绑定的目录和编码会话。[创建事务](../../app/controler/workflow/creation.py#L25) · [初始化后的分流](../../app/controler/workflow/attempts.py#L83) · [续跑端到端测试](../../tests/test_remote_e2e.py#L386)
+2. **控制端把「用 CSV」收为输入。** `append_agent_task` 锁住 Flow，用请求 ID 去重，把正文记入活动记录并标记 `awaiting_agent`。若仍有活跃 Job，留言留待后台扫描。可以续跑时，`_queue_agent_inputs` 在同一把锁内取走本 Attempt 的待办留言，按活动版本排序并清除标记。此处就是本 PR 消除的重复：以前组装任务时又执行一次领取，第二次只会取到空集；现在把第一次领到的列表直接交给组装方。[登记与分流](../../app/controler/workflow/service.py#L288) · [领取 SQL](../../app/persistence/agent_inputs.py#L75)
+3. **把输入变成可恢复的 Job 42。** `enqueue_coding` 将原任务正文和「用 CSV」合成 `CodingTask.task_content`，带上仓库、分支、已有 session 和上次提交 SHA，把任务快照写入 `payload.coding`。`JobStore.enqueue_job` 为当前 Flow 和 Attempt 插入 `kind=coding, state=queued`。领取留言和写 Job 一起提交或回滚。此刻 worker 即使离线，数据库也已保存它将来要做的工作。[冻结执行输入](../../app/controler/workflow/attempts.py#L114) · [插入 Job](../../app/persistence/jobs.py#L112)
+4. **空通知唤醒控制端，控制端为连接选 Job。** 入队事务提交后，PostgreSQL 发出空载荷的 dispatch 通知，监听方唤醒 worker 会话。每个可执行会话的控制端 `poll` 生成本次分配 token，再调用 `assign_job(worker_id, token, epoch)`。即便被唤醒，只有上报了本 Flow 绑定目录、代次相同且该槽空闲的 worker 才能领取 Job 42；没有合格槽位就继续排队。周期轮询也会走同一入口。[通知触发器](../../app/persistence/schema.py#L379) · [唤醒会话](../../app/controler/runtime.py#L186) · [轮询领取](../../app/controler/workers/callbacks.py#L335) · [工作区选择](../../app/persistence/assignments.py#L167)
+5. **领取和允许发送分两次落库。** 领取事务把 Job 42 改为 `running`，写入 worker、token、目录、代次和租约；此时 `dispatch_authorized_at`、`started_at` 都为空。协调器加载任务快照，核对 Flow、Attempt 和工作区，加入本次模型设置和临时凭据，得到 `AssignmentArguments`。准备可能耗时，期间 Flow 可能已取消；发送前 `authorize_dispatch` 再检查当前 Attempt、交付和分配归属，成功才写 `dispatch_authorized_at`。这个时间表示从此必须考虑“可能已执行”：授权前租约到期且没有待处理停止请求可以重新排队，授权后缺少 Started 需要对账，直接重跑有重复执行风险。[领取写入](../../app/persistence/assignments.py#L257) · [准备参数](../../app/controler/workflow/coordinator.py#L84) · [发送授权](../../app/persistence/stops.py#L74) · [恢复判定](../../app/domain/recovery_policy.py#L70)
+6. **把一次分配装进一条消息。** 连接处理器创建内层 `Assignment(method="worker.execute", arguments=…)`，先登记预期回复，再发外层 `ServerMessage`。下图只列与派发有关的字段。内层调用编号由 Job 和 token 推导，因此同一次分配跨连接仍可关联；外层编号在新建信封时生成，供传输层确认收件。[创建调用](../../app/controler/workers/callbacks.py#L917) · [封装发送](../../app/controler/workers/callbacks.py#L875) · [调用编号](../../app/contracts/protocol.py#L1028) · [信封编号](../../app/contracts/protocol.py#L1083)
 
-**同一工作为什么有三个编号？** 查排队和结果用持久的 `job_id`。查一次分配的调用与回复用内层 `Assignment.message_id`，它由 `job_id` 和分配 token 推导，同一次分配跨连接仍可关联。查某个信封的投递与 ACK 用外层 `ServerMessage.message_id`，每次新建信封都会生成。一个 Job 会涉及执行、启动、结果等多条消息；连接心跳也可以没有业务载荷。[执行调用编号](../../app/contracts/protocol.py#L1028) · [信封与 ACK 字段](../../app/contracts/protocol.py#L851) · [信封编号生成](../../app/contracts/protocol.py#L1083)
+   ```text
+   ServerMessage   message_id=M，connection_epoch=本次连接
+   └─ payload[0]   Assignment，method=worker.execute，message_id=E
+      └─ arguments
+         ├─ job_id=42，assignment_token=T       E = execution_call_id(42, T)
+         ├─ workspace，generation               这次可以使用哪个目录及其代次
+         ├─ task                                任务正文、分支、要恢复的 session 等
+         └─ secret，model，effort                本次的可选执行参数
+   ```
 
-**用户留言和协议 Message 也有不同的生命周期。** 用户补充的指令按请求 ID 去重，繁忙时保存在活动记录中。条件允许后，控制端在 Flow 锁内按顺序领取留言，多条可以进入同一个 Job。等待用户回复的交付会继续排入 `CODING`；组装任务时直接使用已领取的留言，再随 Assignment 发给 worker。[登记和排队](../../app/controler/workflow/service.py#L288) · [领取时清除待处理标记](../../app/persistence/agent_inputs.py#L75)
+7. **worker 记录接单，再启动执行。** `on_execute` 用 42 和 T 核对 E，`runtime.receive` 再查本机目录、代次和已有执行记录。首次接单先在本机记录 `received`，成功发出 `server.execution_started(42, T)` 后记录 `started` 并调用执行器。控制端收到 Started，核对分配仍有效才更新 Job 的 `started_at`。因此，看到 M 的 ACK 只能确认传输收件；看到 Job 42 的 `started_at` 才知道控制端已处理 worker 的启动通知。重复收到已启动的同一次调用，worker 识别已有进度，不再启动第二个编码进程。[worker 接单](../../app/worker/transport/state.py#L345) · [目录与重复调用检查](../../app/worker/runtime.py#L305) · [本机持久化和启动顺序](../../app/worker/execution/lifecycle.py#L92) · [控制端处理 Started](../../app/controler/workers/callbacks.py#L597)
+
+**职责判断。** 数据库决定“Job 42 现在归谁，可以派发吗”；调用 E 决定“这次分配要执行什么，结果回给哪次调用”；信封 M 决定“这条连接收到了哪条消息”。三者分别支撑排队恢复、执行关联和传输确认。两端都检查工作区也各有依据：控制端检查数据库里的授权，worker 检查即将写入的本地目录。能合并的是第 2 步中同一事务对同一批留言的重复领取。[分配归属](../../app/persistence/stops.py#L74) · [执行回复关联](../../app/controler/workers/callbacks.py#L612) · [协议收件语义](../../app/contracts/protocol.py#L851)
 
 ### 放大创建这一步：哪一层拿锁，哪一层开工？
 
