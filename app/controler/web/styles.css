@@ -2922,7 +2922,6 @@ pre code {
 }
 
 .diff-review-controls,
-.diff-review-controls form,
 .diff-reviewed {
   display: flex;
   align-items: center;
@@ -2934,7 +2933,11 @@ pre code {
   background: var(--surface-soft);
 }
 .diff-review-controls input {
-  width: min(14em, 100%);
+  flex: 0 1 14em;
+  min-width: 8em;
+}
+.diff-review-toggle {
+  margin-inline-start: auto;
 }
 .diff-reviewed {
   white-space: nowrap;
@@ -2947,7 +2950,18 @@ pre code {
 .diff-quote {
   display: inline-grid;
   place-items: center;
-  background: var(--accent);
-  color: var(--paper);
+  width: 16px;
+  height: 13px;
+  padding: 0;
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+  color: var(--accent);
   vertical-align: middle;
+}
+.diff-quote svg {
+  width: 12px;
+  height: 12px;
+}
+.diff-quote:is(:hover, :focus-visible) {
+  background: color-mix(in srgb, var(--accent) 35%, transparent);
 }

@@ -11,7 +11,6 @@ import {
   ChevronsDownUp,
   ChevronsUpDown,
   Plus,
-  Search,
 } from "lucide-react";
 import {
   Decoration,
@@ -67,9 +66,17 @@ export default function ReviewFiles({
   );
   const [collapsed, setCollapsed] = useState(reviewed);
   const allCollapsed = collapsed.size === files.length;
-  const matches = titles.filter((title) =>
-    title.toLowerCase().includes(query.trim().toLowerCase()),
-  );
+  const matches = useMemo(() => {
+    try {
+      const pattern = new RegExp(query, "i");
+      return titles.flatMap((title, index) =>
+        pattern.test(title) ? [index] : [],
+      );
+    } catch (error) {
+      if (error instanceof SyntaxError) return null;
+      throw error;
+    }
+  }, [query, titles]);
   function expand(index: number, open: boolean) {
     setCollapsed((prior) => {
       const next = new Set(prior);
@@ -77,14 +84,6 @@ export default function ReviewFiles({
       else next.add(index);
       return next;
     });
-  }
-  function jump(title: string) {
-    const index = titles.indexOf(title);
-    if (index < 0) return;
-    expand(index, true);
-    document
-      .getElementById(`${id}-${index}`)
-      ?.scrollIntoView({ block: "start" });
   }
   if (!files.length)
     return (
@@ -97,42 +96,17 @@ export default function ReviewFiles({
     <>
       <div className="diff-review-controls">
         {comparison}
-        <form
-          onSubmit={(event) => {
-            event.preventDefault();
-            if (matches.length)
-              jump(titles.includes(query) ? query : matches[0]);
-          }}
-        >
-          <Input
-            type="search"
-            aria-label="搜索文件名"
-            placeholder="搜索文件名"
-            list={id}
-            value={query}
-            onChange={(event) => {
-              const value = event.target.value;
-              setQuery(value);
-              if (titles.includes(value)) jump(value);
-            }}
-          />
-          <datalist id={id}>
-            {matches.map((title) => (
-              <option key={title} value={title} />
-            ))}
-          </datalist>
-          <Button
-            variant="ghost"
-            type="submit"
-            disabled={!matches.length}
-            aria-label="跳转到文件"
-            title="跳转到文件"
-          >
-            <Search />
-          </Button>
-          {!matches.length && <small role="status">无匹配文件</small>}
-        </form>
+        <Input
+          type="search"
+          aria-label="搜索文件名"
+          placeholder="搜索文件名（支持正则）"
+          value={query}
+          aria-invalid={matches === null}
+          aria-describedby={!matches?.length ? id : undefined}
+          onChange={(event) => setQuery(event.target.value)}
+        />
         <Button
+          className="diff-review-toggle"
           variant="ghost"
           onClick={() =>
             setCollapsed(allCollapsed ? new Set() : new Set(files.keys()))
@@ -142,11 +116,16 @@ export default function ReviewFiles({
           {allCollapsed ? "全部展开" : "全部折叠"}
         </Button>
       </div>
-      {files.map((file, index) => (
+      {!matches?.length && (
+        <p id={id} role="status">
+          {matches === null ? "正则表达式无效" : "无匹配文件"}
+        </p>
+      )}
+      {matches?.map((index) => (
         <ViewportFileCard
           key={index}
-          id={`${id}-${index}`}
-          file={file}
+          title={titles[index]}
+          file={files[index]}
           patch={patches[index]}
           expanded={!collapsed.has(index)}
           setExpanded={(open) => expand(index, open)}
@@ -173,7 +152,7 @@ export default function ReviewFiles({
 function ViewportFileCard({
   file,
   patch,
-  id,
+  title,
   expanded,
   setExpanded,
   reviewed,
@@ -182,7 +161,7 @@ function ViewportFileCard({
 }: {
   file: FileData;
   patch: string;
-  id: string;
+  title: string;
   expanded: boolean;
   setExpanded: (open: boolean) => void;
   reviewed: boolean;
@@ -193,7 +172,6 @@ function ViewportFileCard({
   const measuredHeight = useRef<number>(undefined);
   const [visible, setVisible] = useState(false);
 
-  const title = fileTitle(file, patch);
   const { added, deleted } = useMemo(() => {
     let added = 0;
     let deleted = 0;
@@ -240,7 +218,6 @@ function ViewportFileCard({
 
   return (
     <article
-      id={id}
       ref={card}
       className="workspace-diff-card"
       style={
@@ -281,10 +258,10 @@ function ViewportFileCard({
             <input
               type="checkbox"
               checked={reviewed}
-              aria-label={`已审阅 ${title}`}
+              aria-label={`${reviewed ? "已审阅" : "未审阅"} ${title}`}
               onChange={(event) => onReview(event.target.checked)}
             />
-            {reviewed ? "已审阅" : "标为已审阅"}
+            {reviewed ? "已审阅" : "未审阅"}
           </label>
         </header>
       )}

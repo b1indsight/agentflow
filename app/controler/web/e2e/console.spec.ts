@@ -473,14 +473,24 @@ test("reviews files and quotes selected diff lines into the existing draft", asy
   await page.getByRole("button", { name: "全部折叠" }).click();
   const cards = page.locator(".workspace-diff-card");
   await expect(cards.locator(".diff-window")).toHaveCount(0);
-  const search = page.getByRole("combobox", { name: "搜索文件名" });
-  await search.fill("latest");
-  await search.press("Enter");
+  const search = page.getByRole("searchbox", { name: "搜索文件名" });
+  await search.fill("[");
+  await expect(page.getByText("正则表达式无效")).toBeVisible();
+  await search.fill("missing");
+  await expect(page.getByText("无匹配文件")).toBeVisible();
+  await search.fill("^LAT.*\\.ts$");
+  await expect(cards).toHaveCount(1);
+  await page.getByRole("button", { name: "全部展开" }).click();
   const latest = cards.filter({
     has: page.getByRole("heading", { name: "latest.ts" }),
   });
   await expect(latest.locator(".diff-code")).toHaveCount(2);
-  await latest.getByRole("checkbox").check();
+  await latest.getByRole("checkbox", { name: "未审阅 latest.ts" }).check();
+  await search.fill("");
+  await expect(cards).toHaveCount(2);
+  await expect(
+    latest.getByRole("checkbox", { name: "已审阅 latest.ts" }),
+  ).toBeChecked();
   await expect(latest.locator(".diff-window")).toHaveCount(0);
   await page.getByRole("button", { name: "相对 base" }).click();
   await expect(cards).toHaveCount(1);
