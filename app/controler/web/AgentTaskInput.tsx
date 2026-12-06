@@ -100,7 +100,7 @@ export function AgentTaskInput({
   return (
     <form
       hidden={hidden}
-      className="flow-input"
+      className="flow-input composer-panel"
       aria-label="与 Agent 交流"
       onSubmit={(event) => {
         event.preventDefault();

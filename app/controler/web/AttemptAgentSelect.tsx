@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { Code } from "lucide-react";
 import { workerAgentSettings } from "./api";
 import { Select } from "./components/ui/select";
 import { agentLabels, codingAgents, type CodingAgent } from "./types";
@@ -38,6 +39,7 @@ export function AttemptAgentSelect({
   return (
     <span className="composer-agent">
       <Select
+        leadingIcon={Code}
         aria-label="新一轮编码 Agent"
         title="选择新一轮编码后端"
         value={value === workerDefault ? "" : (value ?? "")}
@@ -47,9 +49,7 @@ export function AttemptAgentSelect({
         }
       >
         <option key={`default-${workerDefault ?? "worker"}`} value="">
-          {workerDefault
-            ? `${agentLabels[workerDefault]}（默认）`
-            : "Worker 默认"}
+          {workerDefault ? agentLabels[workerDefault] : "Worker 默认"}
         </option>
         {codingAgents
           .filter((agent) => agent !== workerDefault)
