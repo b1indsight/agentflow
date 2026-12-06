@@ -25,7 +25,7 @@ def running(store):
     job = enqueue_job(store, flow.id, JobKind.INITIAL)
     assert store.assignments.assign_job("w", "token", "epoch")
     assert store.assignments.start_assignment(job.id, attempt.id, "w", "token", "epoch")
-    return flow, job
+    return flow, store.jobs.get_job(job.id)
 
 
 def test_cancel_retains_slot_and_fence_past_recovery_timeout(store):
