@@ -1169,6 +1169,9 @@ svg {
   cursor: col-resize;
   user-select: none;
 }
+.detail-head:has([data-dragging-tab]) + .detail-panes .pane-divider {
+  pointer-events: none;
+}
 .pane-divider:is(:hover, :focus-visible, :active)::after {
   content: "";
   position: absolute;

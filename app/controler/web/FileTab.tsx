@@ -57,6 +57,7 @@ export function FileTabRow({
         )?.dataset.fileId;
         if (!file) return;
         dragged.current = file;
+        event.currentTarget.dataset.draggingTab = "";
         event.dataTransfer.effectAllowed = "move";
         event.dataTransfer.setData("application/x-flow-file-tab", file);
       }}
@@ -66,9 +67,10 @@ export function FileTabRow({
         if (!event.currentTarget.contains(event.relatedTarget as Node | null))
           clearMarker();
       }}
-      onDragEnd={() => {
+      onDragEnd={(event) => {
         clearMarker();
         dragged.current = undefined;
+        delete event.currentTarget.dataset.draggingTab;
       }}
       onDrop={(event) => {
         const file = dragged.current;
@@ -82,6 +84,7 @@ export function FileTabRow({
         event.preventDefault();
         clearMarker();
         dragged.current = undefined;
+        delete event.currentTarget.dataset.draggingTab;
         move(file, slot.column, slot.before);
       }}
     >
