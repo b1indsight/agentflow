@@ -288,7 +288,7 @@ async def test_console_reads_live_diff_and_keeps_only_completed_counts(store, re
 
 async def test_clearing_skills_during_token_issuance_discards_the_queued_source(store, remote_flow, monkeypatch):
     # A console update can supersede the first connection refresh before its token arrives.
-    _, server, github, worker, agent = remote_flow
+    flow, server, github, worker, _ = remote_flow
     settings = SettingsStore(store.database)
     settings.set_value(TextSetting.SKILL_REPOSITORY, "owner/skills", expected=None)
     issuing, release = asyncio.Event(), asyncio.Event()
@@ -312,7 +312,7 @@ async def test_clearing_skills_during_token_issuance_discards_the_queued_source(
         settings.set_value(TextSetting.SKILL_REPOSITORY, None, expected="owner/skills")
         server.request_skill_sync()
         release.set()
-        await wait_until(lambda: bool(agent.started))
+        await wait_until(lambda: store.flows.get_flow(flow.id).state is FlowState.REVIEW)
         assert received == []
 
 

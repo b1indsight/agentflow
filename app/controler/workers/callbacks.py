@@ -3,7 +3,7 @@
 import asyncio
 import hmac
 from collections import deque
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from functools import partial
 from uuid import uuid4
@@ -121,7 +121,6 @@ class ServerCallbacks:
         self.stops, self.workers = StopStore(database), WorkerStore(database)
         self.assignments, self.inference = AssignmentStore(database), InferenceStore(database)
         self.settings = SettingsStore(database)
-        self._message_jobs: dict[Callable[[], Awaitable[ServerPayload | None]], None] = {}
         self._outbox: deque[ServerPayload] = deque()
         self.coordinator, self.results = coordinator, results
         self.notify_jobs, self.metrics = notify_jobs, metrics
@@ -169,7 +168,6 @@ class ServerCallbacks:
         routes.register("server.execution_started", Started, self.on_started)
         routes.register("worker.renew_push_credential", RenewPushCredential, self.on_renew_push_credential)
         routes.before_wait(self._deliver_renewals)
-        routes.before_wait(self._prepare_messages)
         self.flow.bind(routes)
         routes.register("server.accept_result", AcceptResultRequest, self.on_accept_result)
         routes.register("server.accept_stop", AcceptStop, self.on_accept_stop)
@@ -313,21 +311,10 @@ class ServerCallbacks:
         await self._send(stop)
         self.receive_deadline = asyncio.get_running_loop().time() + self.heartbeat_timeout
 
-    def enqueue_message_job(self, prepare: Callable[[], Awaitable[ServerPayload | None]]) -> None:
-        """Queue a message producer once for this connection, coalescing repeated requests."""
-        self._message_jobs[prepare] = None
+    def enqueue_message(self, message: ServerPayload) -> None:
+        """Queue a completed payload for delivery on this connection."""
+        self._outbox.append(message)
         self.session.wake()
-
-    async def _prepare_messages(self) -> None:
-        """Resolve queued messages after registration and before poll can dispatch new work."""
-        if not self.registered:
-            return
-        while self._message_jobs:
-            prepare = next(iter(self._message_jobs))
-            del self._message_jobs[prepare]
-            message = await prepare()
-            if message is not None:
-                self._outbox.append(message)
 
     async def poll(self) -> float | None:
         """Advance scheduling once; return an absolute receive/idle deadline to Session."""

@@ -2,7 +2,13 @@
 
 from loguru import logger
 
-from app.contracts.protocol import SkillRepositorySource, SyncSkills, call_header
+from app.communication.dispatch import Dispatcher
+from app.contracts.protocol import (
+    SkillRepositorySource,
+    SyncSkills,
+    WorkerMessageUnion,
+    call_header,
+)
 from app.controler.workers.callbacks import ServerCallbacks
 from app.github import GitHubApp, GitHubError
 from app.persistence.settings import SettingsStore, TextSetting
@@ -11,34 +17,40 @@ from app.persistence.settings import SettingsStore, TextSetting
 class WorkerSkillSync:
     """Coalesce refresh requests and queue the latest source before job dispatch."""
 
-    def __init__(self, settings: SettingsStore, github: GitHubApp) -> None:
+    def __init__(self, worker: ServerCallbacks, settings: SettingsStore, github: GitHubApp) -> None:
+        self.worker = worker
         self.settings = settings
         self.github = github
-        self._revision = 0
+        self._pending = worker.register.execute
         self._source_configured = False
 
-    def request(self, worker: ServerCallbacks) -> None:
-        """Queue a refresh for an execution worker; a newer request supersedes an in-flight read."""
-        if worker.register.execute:
-            self._revision += 1
-            worker.enqueue_message_job(self.prepare)
+    def bind(self, routes: Dispatcher[WorkerMessageUnion]) -> None:
+        routes.before_wait(self.sync)
 
-    async def prepare(self) -> SyncSkills | None:
-        revision = self._revision
-        repository = self.settings.get_value(TextSetting.SKILL_REPOSITORY)
-        if not repository and not self._source_configured:
-            return None
+    def request(self) -> None:
+        """Refresh from the latest settings when this execution connection is ready."""
+        if self.worker.register.execute:
+            self._pending = True
+            self.worker.session.wake()
 
-        source = None
-        if repository:
-            try:
-                token = await self.github.repository_read_token(repository)
-            except GitHubError as error:
-                logger.warning("skill repository read credential unavailable: {}", error.kind)
-                token = None
-            if revision != self._revision:
-                return None
-            source = SkillRepositorySource(repository=repository, token=token)
+    async def sync(self) -> None:
+        """Queue the latest skills configuration before this connection dispatches work."""
+        while self.worker.registered and self._pending:
+            self._pending = False
+            repository = self.settings.get_value(TextSetting.SKILL_REPOSITORY)
+            if not repository and not self._source_configured:
+                return
 
-        self._source_configured = source is not None
-        return SyncSkills(**call_header(), method="worker.sync_skills", source=source)
+            source = None
+            if repository:
+                try:
+                    token = await self.github.repository_read_token(repository)
+                except GitHubError as error:
+                    logger.warning("skill repository read credential unavailable: {}", error.kind)
+                    token = None
+                if self._pending:
+                    continue  # A newer refresh arrived during token issuance.
+                source = SkillRepositorySource(repository=repository, token=token)
+
+            self.worker.enqueue_message(SyncSkills(**call_header(), method="worker.sync_skills", source=source))
+            self._source_configured = source is not None

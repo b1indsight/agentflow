@@ -6,7 +6,8 @@
 
 | 调用方 | 入口 | 这次交互做什么 |
 |---|---|---|
-| ServerRuntime | 构造、enqueue_message_job()、aclose() | 为连接注入身份、Session、数据库和业务服务，把回调交给 Gateway。连接建立和设置变更时通过 WorkerSkillSync 排入消息准备任务；连接结束时移出集合并回收后台准备和凭据续签任务。[Runtime](../../app/controler/runtime.py#L136) · [任务清理](../../app/controler/workers/callbacks.py#L408) |
+| ServerRuntime | 构造、aclose() | 为连接注入身份、Session、数据库和业务服务，把回调交给 Gateway。连接结束时移出集合并回收后台准备和凭据续签任务。[Runtime](../../app/controler/runtime.py#L136) · [任务清理](../../app/controler/workers/callbacks.py#L408) |
+| WorkerSkillSync | enqueue_message() | 在连接就绪后准备 skills 配置，把成品消息交给 ServerCallbacks 排队发送。[消息入队](../../app/controler/workers/skills.py#L36) |
 | Gateway / Dispatcher | bind()，以及绑定的 published、opened、poll、closed、failed 等 hook | Gateway 管连接发布、替换和事件循环。ServerCallbacks 在这些时点登记 worker、处理首包、推进派工、记录断开原因。poll 返回下次检查的期限。Dispatcher 还在处理消息时调用 message_scope、before_item，并把校验失败和未匹配回复交给对应回调。[挂载入口](../../app/controler/workers/callbacks.py#L168) · [驱动顺序](../../app/communication/gateway.py#L49) |
 | worker，经 Dispatcher | 控制消息、具名调用、对先前请求的回复 | 工作区上报、心跳、Started、结果和停止回执分别走不同入口。回复通过先前登记的调用编号关联到 handler。[控制消息](../../app/controler/workers/callbacks.py#L537) · [Started 与执行结果](../../app/controler/workers/callbacks.py#L597) |
 | ServerFlowCallbacks | 注入的 validate_active(job_id, token)、is_stopping(job_id) | Flow 工具在请求到达时读取父对象当前分配和停止状态。Flow 子回调自己处理 flow.open_pr、server.search_flows 及未注册 Flow 工具的回复。[父对象注入](../../app/controler/workers/callbacks.py#L152) · [子对象调用](../../app/controler/workers/flow.py#L50) |

@@ -137,8 +137,8 @@ class ServerRuntime:
 
     def request_skill_sync(self) -> None:
         """Wake connected sessions to refresh skills; new sessions sync on registration."""
-        for worker, skills in self.worker_sessions.items():
-            skills.request(worker)
+        for skills in self.worker_sessions.values():
+            skills.request()
 
     async def serve_worker_session(
         self,
@@ -162,15 +162,14 @@ class ServerRuntime:
                 poll_interval=self.settings.worker_poll_interval,
                 metrics=self.metrics,
             )
-            skills = WorkerSkillSync(SettingsStore(self.database), self.github)
+            skills = WorkerSkillSync(callbacks, SettingsStore(self.database), self.github)
             files = ServerFileCallbacks(worker_id=worker_id, session=session, store=self.files.store)
         except BaseException:
             await session.close()
             raise
         self.worker_sessions[callbacks] = skills
         try:
-            skills.request(callbacks)
-            await self.gateway.serve(worker_id, session, callbacks, files, replace=True)
+            await self.gateway.serve(worker_id, session, callbacks, files, skills, replace=True)
         finally:
             del self.worker_sessions[callbacks]
             try:
