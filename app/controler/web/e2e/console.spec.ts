@@ -8234,10 +8234,11 @@ for (const width of [1440, 390]) {
       await resize(1200);
       const divider = page.getByRole("separator", { name: "调整第 1 栏宽度" });
       await expect(divider).toHaveAttribute("aria-valuenow", "600");
-      const seam = (await divider.boundingBox())!;
-      await page.mouse.move(seam.x + seam.width / 2, seam.y + 4);
+      const leftPane = (await page.locator(".primary-pane").boundingBox())!;
+      const boundary = leftPane.x + leftPane.width;
+      await page.mouse.move(boundary, leftPane.y - 6);
       await page.mouse.down();
-      await page.mouse.move(seam.x + seam.width / 2 + 70, seam.y + 4);
+      await page.mouse.move(boundary + 70, leftPane.y - 6);
       await page.mouse.up();
       await expect(page.locator(".primary-pane")).toHaveCSS("width", "670px");
       await expect(page.locator('[data-file-column="0"]')).toHaveCSS(

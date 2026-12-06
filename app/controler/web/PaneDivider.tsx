@@ -26,7 +26,7 @@ export function PaneDivider({
   return (
     <div
       className="pane-divider"
-      style={{ gridColumn: index + 1 }}
+      style={{ gridColumn: `${index + 1} / span 1` }}
       role="separator"
       aria-orientation="vertical"
       aria-valuemin={minPaneWidth}
@@ -38,7 +38,7 @@ export function PaneDivider({
       tabIndex={0}
       aria-label={`调整第 ${index + 1} 栏宽度`}
       onPointerDown={(event) => {
-        if (!event.isPrimary || event.button !== 0) return;
+        if (!event.isPrimary || event.button !== 0 || drag.current) return;
         drag.current = {
           id: event.pointerId,
           x: event.clientX,
@@ -51,8 +51,8 @@ export function PaneDivider({
         if (start?.id === event.pointerId)
           resize(start.widths, event.clientX - start.x);
       }}
-      onLostPointerCapture={() => {
-        drag.current = null;
+      onLostPointerCapture={(event) => {
+        if (drag.current?.id === event.pointerId) drag.current = null;
       }}
       onKeyDown={(event) => {
         if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey)
