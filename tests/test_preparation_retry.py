@@ -23,9 +23,9 @@ from tests.worker_fixtures import server_callbacks
 from tests.workspace_fixtures import register_worker
 
 
-async def test_initialized_jobs_keep_flow_order_without_blocking_other_flows(server_runtime):
+async def test_initialization_does_not_block_other_flows(server_runtime):
     coordinator = server_runtime().coordinator
-    jobs = [Mock(id=i, flow_id=flow) for i, flow in ((1, 10), (2, 10), (3, 20))]
+    jobs = [Mock(id=i, flow_id=flow) for i, flow in ((1, 10), (2, 20))]
     coordinator.assignments.assign_job = Mock(side_effect=[*jobs, None])
     release = asyncio.Event()
 
@@ -38,12 +38,12 @@ async def test_initialized_jobs_keep_flow_order_without_blocking_other_flows(ser
     enqueue = Mock()
     coordinator.claim_executions("worker", "epoch", 15, lambda: (), enqueue, Mock(), Mock())
     pending = coordinator.claims["worker", "epoch"].pending
-    first, second, third = (task for _, task in pending.values())
-    await third
-    assert [call.args[0].id for call in enqueue.call_args_list] == [3]
+    first, second = (task for _, task in pending.values())
+    await second
+    assert [call.args[0].id for call in enqueue.call_args_list] == [2]
     release.set()
-    await asyncio.gather(first, second)
-    assert [call.args[0].id for call in enqueue.call_args_list] == [3, 1, 2]
+    await first
+    assert [call.args[0].id for call in enqueue.call_args_list] == [2, 1]
     await coordinator.close_claims("worker", "epoch")
 
 
@@ -172,22 +172,34 @@ async def test_cancelling_preparation_joins_capability_io(store, pending_revisio
             await release.wait()
             ended.set()
 
+    signer = Installation.create_push_capability
     monkeypatch.setattr(Installation, "create_push_capability", blocked)
     assert store.assignments.requeue_assignment(job.id, "worker-a", "token", "epoch")
     coordinator.claim_executions("worker-a", "epoch", 0.01, lambda: (), Mock(), Mock(), Mock())
-    await asyncio.wait_for(entered.wait(), 2)
-    if retire_claim:
-        claimed = store.jobs.get_job(job.id)
-        assert store.assignments.requeue_assignment(job.id, "worker-a", claimed.assignment_token, "epoch")
-        await asyncio.wait_for(cleaning.wait(), 2)
-    closing = asyncio.create_task(coordinator.close_claims("worker-a", "epoch"))
+    closing = None
     try:
-        await asyncio.wait_for(cleaning.wait(), 2)
-        await asyncio.sleep(0)
-        assert not closing.done()
+        await asyncio.wait_for(entered.wait(), 2)
+        if retire_claim:
+            claimed = store.jobs.get_job(job.id)
+            assert store.assignments.requeue_assignment(job.id, "worker-a", claimed.assignment_token, "epoch")
+            enqueued = asyncio.Event()
+            monkeypatch.setattr(Installation, "create_push_capability", signer)
+            coordinator.claim_executions("worker-a", "epoch", 0.01, lambda: (), lambda *_: enqueued.set(), Mock(), Mock())
+            await asyncio.wait_for(enqueued.wait(), 2)
+            await asyncio.wait_for(cleaning.wait(), 2)
+            release.set()
+            await asyncio.wait_for(ended.wait(), 2)
+            coordinator.claim_executions("worker-a", "epoch", 0.01, lambda: (), Mock(), Mock(), Mock())
+        else:
+            closing = asyncio.create_task(coordinator.close_claims("worker-a", "epoch"))
+            await asyncio.wait_for(cleaning.wait(), 2)
+            assert not closing.done()
     finally:
         release.set()
-        await closing
+        if closing is None:
+            await coordinator.close_claims("worker-a", "epoch")
+        else:
+            await closing
     assert ended.is_set()
     assert store.jobs.get_job(job.id).result_received_at is None
 

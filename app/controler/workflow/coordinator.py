@@ -110,16 +110,14 @@ class JobCoordinator:
             elif task.done():
                 task.result()  # Deliver an initializer failure on the owning connection.
 
-        tails = {job.flow_id: task for job, task in connection.pending.values() if not task.done() and not task.cancelling()}
         for _ in range(MAX_PAYLOAD_ITEMS):
             token = uuid4().hex
             claimed = self.assignments.assign_job(worker, token, epoch)
             if claimed is None:
                 break
             task = asyncio.create_task(self._initialize_and_enqueue(
-                connection, claimed, worker, token, epoch, tails.get(claimed.flow_id), enqueue, notify_jobs,
+                connection, claimed, worker, token, epoch, enqueue, notify_jobs,
             ))
-            tails[claimed.flow_id] = task
             connection.pending[token] = (claimed, task)
             task.add_done_callback(lambda _: wake())
         else:
@@ -158,11 +156,9 @@ class JobCoordinator:
 
     async def _initialize_and_enqueue(
         self, connection: ConnectionClaims, job: Job, worker: str, token: str, epoch: str,
-        earlier: asyncio.Task[None] | None, enqueue: Callable[[Job, ExecutionInputs], object],
+        enqueue: Callable[[Job, ExecutionInputs], object],
         notify_jobs: Callable[[], None],
     ) -> None:
-        if earlier is not None:
-            await asyncio.wait({earlier})
         try:
             inputs = await self.initialize_execution(job, worker, token, epoch)
         except PreparationStale:
