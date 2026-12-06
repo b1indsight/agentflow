@@ -86,7 +86,7 @@ async def prepare_revision(
         return JobState.FAILED
     try:
         remote = await reads.read(job, pr.refetch)
-        mismatch = (delivery.state is not DeliveryState.OPEN or not delivery.head_sha
+        mismatch = (payload.get("pr_number", number) != number or delivery.state is not DeliveryState.OPEN or not delivery.head_sha
             or remote.repo != flow.repo or remote.number != delivery.pr_number
             or remote.state != "open" or remote.merged
             or remote.head_repository != flow.repo or remote.head_branch != delivery.branch)
@@ -137,19 +137,15 @@ async def prepare_revision(
                 batch.context.pull_request.base_branch)
             != (remote.head_sha, remote.base_sha, remote.base_branch)
         ):
-            # A Judge instruction belongs to its exact context; let triage rebuild both.
-            reviews_tx.invalidate_context(batch, batch.context, job=current)
-            return JobState.DONE
+            if "agent_task_request_id" not in payload:
+                # An undispatched Judge decision can be replaced by fresh triage.
+                reviews_tx.invalidate_context(batch, batch.context, job=current)
+                return JobState.DONE
+            # The user is replying to a question about the earlier snapshot.
+            instruction = (f"The PR now points to {remote.head_sha}. Check the current changes "
+                           f"before applying the earlier review context.\n\n{instruction}")
         if threads is not None:
             reviews_tx.freeze_threads(current, threads)
-        current_payload = current.payload or {}
-        if (purpose == "code" and current_payload.get("coding") is None
-                and (messages := AgentInputStore(tx).take(fresh))):
-            instruction = "\n\n".join(filter(None, [instruction, *messages]))
-            current.payload = {
-                **current_payload, "instruction": instruction,
-                "owner_messages": [*current_payload.get("owner_messages", []), *messages],
-            }
         images = AgentInputStore(tx).images_for(flow.id, task_content + "\n" + instruction)
         if retry_status:
             content = build_revision_retry_prompt(retry_status, instruction, task_content)

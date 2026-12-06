@@ -595,7 +595,7 @@ async def test_answer_publication_checks_pr_head_not_worker_delivery(revision_co
     assert github.review_requests == []
     if change != "closed":
         assert state is JobState.DONE
-        assert store.reviews.pending(job.flow_id) == []
+        assert bool(store.reviews.pending(job.flow_id)) == (change in {"head", "late-head"})
         assert len(github.thread_replies) == 1
         assert "app.py:12" in github.thread_replies[0]
         assert github.comments == ["问题答复：Already satisfied"]

@@ -75,7 +75,7 @@ class JobStore(Repository):
                     " AND jsonb_typeof(result_payload->'protocol_version')='number'"
                     " AND result_payload->>'protocol_version' IN ('14','15')"
                     " AND result_payload->>'connection_epoch'='control'),false))"
-                    " ORDER BY id DESC LIMIT 1",
+                    " ORDER BY updated_at DESC,id DESC LIMIT 1",
                     (flow_id,),
                 )
                 .fetchone()
@@ -95,7 +95,7 @@ class JobStore(Repository):
         with self._db.connection() as connection:
             return connection.execute(
                 "SELECT 1 FROM jobs j JOIN flows f ON f.current_attempt_id=j.attempt_id"
-                " WHERE f.id=%s AND j.state IN ('queued','running') LIMIT 1",
+                " WHERE f.id=%s AND j.state IN ('queued','running') AND NOT COALESCE(j.payload ? 'awaiting_turn',FALSE) LIMIT 1",
                 (flow_id,),
             ).fetchone() is not None
 
@@ -175,7 +175,7 @@ class JobStore(Repository):
             ).fetchone()
             if row is None:
                 raise ValueError("job does not belong to the current Attempt or conflicts with its source")
-            if kind is not JobKind.ARCHIVE:
+            if kind is not JobKind.ARCHIVE and "awaiting_turn" not in (payload or {}):
                 FlowStore(self._db).transition(flow, FlowEvent.JOB_ENQUEUED, now=now)
         return row
 
@@ -244,6 +244,27 @@ class JobStore(Repository):
             ).fetchone()
         return row["content"] if row else None
 
+    def pending_turn_flows(self) -> list[int]:
+        with self._db.connection() as conn:
+            return [row["flow_id"] for row in conn.execute(
+                "SELECT DISTINCT j.flow_id FROM jobs j JOIN flows f ON f.current_attempt_id=j.attempt_id"
+                " WHERE j.state='queued' AND j.payload ? 'awaiting_turn' AND f.state IN ('review','blocked')"
+                " AND f.archive_reason IS NULL ORDER BY j.flow_id"
+            )]
+
+    def next_pending_turn(self, attempt_id: int) -> Job | None:
+        with self._db.connection() as conn:
+            return conn.cursor(row_factory=class_row(Job)).execute(
+                "SELECT * FROM jobs WHERE attempt_id=%s AND state='queued' AND payload ? 'awaiting_turn'"
+                " ORDER BY id LIMIT 1 FOR UPDATE", (attempt_id,),
+            ).fetchone()
+
+    def activate_turn(self, flow: Flow, job: Job, payload: dict) -> None:
+        """Bind the queued browser request once its predecessor has settled, under the Flow lock."""
+        with self._db.connection() as conn:
+            conn.execute("UPDATE jobs SET payload=%s,updated_at=%s WHERE id=%s", (Jsonb(payload), self._db.now(), job.id))
+        FlowStore(self._db).transition(flow, FlowEvent.JOB_ENQUEUED)
+
     def latest_initial(self, attempt_id: int) -> Job | None:
         with self._db.connection() as conn, conn.cursor(row_factory=class_row(Job)) as cursor:
             return cursor.execute("SELECT * FROM jobs WHERE attempt_id=%s AND kind='initial' ORDER BY id DESC LIMIT 1",
@@ -265,7 +286,9 @@ class JobStore(Repository):
         ):
             return cursor.execute(
                 "SELECT * FROM (SELECT * FROM jobs WHERE flow_id=%s AND kind<>'inference'"
-                " AND attempt_id=(SELECT current_attempt_id FROM flows WHERE id=jobs.flow_id) ORDER BY id DESC LIMIT 1)"
+                " AND NOT COALESCE(payload ? 'awaiting_turn',FALSE)"
+                " AND attempt_id=(SELECT current_attempt_id FROM flows WHERE id=jobs.flow_id)"
+                " ORDER BY updated_at DESC,id DESC LIMIT 1)"
                 " latest WHERE state=%s",
                 (flow_id, JobState.FAILED),
             ).fetchone()

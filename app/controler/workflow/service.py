@@ -302,23 +302,26 @@ class ControlService:
                 if previous != instruction:
                     raise AgentTaskRejected("agent_task_request_conflict")
                 return
-            if fresh.state is FlowState.ARCHIVED:
+            if fresh.archive_reason or fresh.state is FlowState.ARCHIVED:
                 raise AgentTaskRejected("agent_task_unavailable")
             if images:
                 inputs.save_images(flow_id, images)
                 if inputs.image_budget_exceeded(flow_id):
                     raise AgentTaskRejected("image_budget_exceeded")
             inputs.record(fresh, request_id, instruction)
-            self._queue_agent_inputs(tx, fresh, request_id)
+            self.jobs.using(tx).enqueue_job(fresh, JobKind.CODING, {
+                "awaiting_turn": True, "agent_task_request_id": request_id, "instruction": instruction,
+            })
+            self._activate_web_turn(tx, fresh)
 
     def dispatch_pending_inputs(self) -> None:
-        """Recover queued messages after a busy execution settles or the controller restarts."""
-        for flow_id in AgentInputStore(self.database).ready_flows():
+        """Activate the oldest queued browser request after its predecessor settles."""
+        for flow_id in self.jobs.pending_turn_flows():
             with self.flows.locked(flow_id) as context:
                 if context.flow is not None:
-                    self._queue_agent_inputs(context.database, context.flow)
+                    self._activate_web_turn(context.database, context.flow)
 
-    def _queue_agent_inputs(self, tx: Database, flow: Flow, request_id: str | None = None) -> None:
+    def _activate_web_turn(self, tx: Database, flow: Flow) -> None:
         if flow.archive_reason or flow.state not in {FlowState.REVIEW, FlowState.BLOCKED}:
             return
         jobs, reviews = self.jobs.using(tx), self.reviews.using(tx)
@@ -332,52 +335,49 @@ class ControlService:
                 or jobs.has_active_job(flow.id)):
             return
         failed = jobs.latest_failed_job(flow.id) if flow.state is FlowState.BLOCKED else None
-        if flow.state is FlowState.BLOCKED and (not failed or not failed.continues_pr
-                                                 or failed.coding_purpose == "answer"):
+        if flow.state is FlowState.BLOCKED and (not failed or failed.kind is not JobKind.CODING):
             return
         if not failed and reviews.has_active_batch(flow.id):
             return
-        notes = AgentInputStore(tx).take(flow)
-        if not notes:
+        job = jobs.next_pending_turn(attempt.id)
+        if job is None:
             return
+        payload = dict(job.payload or {})
+        del payload["awaiting_turn"]
         paused = jobs.lifecycle_job(flow.id) if attempt.awaiting_input else None
         if paused and paused.has_review_batch:
             prior = reviews.for_job(paused)
             batch = reviews.create_batch(flow, trigger=prior.trigger, feedback=prior.feedback)
-            instruction = "\n\n".join(filter(None, [(paused.payload or {}).get("instruction"), *notes]))
-            followup = jobs.enqueue_job(flow, JobKind.CODING, {
-                "batch_id": batch.id, "instruction": instruction, "owner_messages": notes,
-                "purpose": paused.coding_purpose, "agent_task_request_id": request_id,
-            })
-            reviews.advance(batch.id, followup)
+            if prior.context:
+                reviews.freeze_context(batch, prior.context.model_copy(update={"batch_id": batch.id}))
+            payload.update(batch_id=batch.id, purpose=paused.coding_purpose)
+            payload["instruction"] = "\n\n".join(filter(None, [
+                (paused.payload or {}).get("instruction"), payload["instruction"],
+            ]))
+            reviews.advance(batch.id, job)
+        elif delivery.pr_number is None:
+            text = payload["instruction"]
+            task = AttemptService.prepare_coding(flow, attempt, task_content=text,
+                                                 images=AgentInputStore(tx).images_for(flow.id, text))
+            payload["coding"] = task.model_dump(mode="json")
+        else:
+            payload["pr_number"] = delivery.pr_number
+        if attempt.awaiting_input:
             attempt.awaiting_input = False
             attempts.update_attempt(attempt)
-            return
         if failed:
             self.flows.using(tx).transition(flow, FlowEvent.RETRY_REQUESTED)
-            self._retry_pr_turn(tx, flow, failed, notes)
-        else:
-            AttemptService(tx).enqueue_coding(flow, branch=delivery.branch, payload={
-                "owner_messages": notes, "agent_task_request_id": request_id,
-            })
+        jobs.activate_turn(flow, job, payload)
 
-    def _retry_pr_turn(self, tx: Database, flow: Flow, failed: Job, notes: list[str]) -> None:
+    def _retry_pr_turn(self, tx: Database, flow: Flow, failed: Job) -> None:
         payload = dict(failed.payload or {})
         if failed.coding_purpose == "code":
             frozen = payload.pop("coding", None)
-            if frozen:
-                # Keep each dispatched instruction once as prior context, without nesting retry prompts.
-                if "retry_context" in payload:
-                    payload["retry_context"] = "\n\n".join(filter(None, [
-                        payload["retry_context"], payload.get("instruction"),
-                    ]))
-                else:
+            if frozen and (failed.dispatch_authorized_at or failed.started_at):
+                if "retry_context" not in payload:
                     payload["retry_context"] = CodingTask.model_validate(frozen).task_content
-                payload["instruction"] = ""
-            prior = payload.get("instruction", "")
-            payload["instruction"] = "\n\n".join(filter(None, [prior, *notes]))
-            payload["owner_messages"] = [*payload.get("owner_messages", []), *notes]
-            if "retry_context" in payload:
+                payload.pop("instruction", None)
+                payload.pop("owner_messages", None)
                 status = "Previous turn did not finish."
                 if failed.result_payload is not None and failed.result_digest is not None:
                     terminal = decode_result_inbox(
@@ -479,7 +479,7 @@ class ControlService:
                     fresh = flows_tx.try_archive(fresh.id) or fresh
                 else:
                     # Recovery may have failed the Flow before its queued work was swept.
-                    assignments_tx.retire_queued_work(fresh.id)
+                    assignments_tx.retire_queued_work(fresh.id, keep_pending_turns=True)
                     failed_job = jobs_tx.latest_failed_job(fresh.id)
                     kind = failed_job.kind if failed_job is not None else JobKind.INITIAL
                     delivery = attempts_tx.get_delivery(fresh.id)
@@ -493,9 +493,7 @@ class ControlService:
                         if execution is None or execution.released_at is not None or delivery is None:
                             kind = JobKind.INITIAL
                     if kind is JobKind.CODING and failed_job is not None and failed_job.continues_pr:
-                        notes = (AgentInputStore(tx).take(fresh)
-                                 if failed_job.coding_purpose != "answer" else [])
-                        self._retry_pr_turn(tx, fresh, failed_job, notes)
+                        self._retry_pr_turn(tx, fresh, failed_job)
                     else:
                         payload = failed_job.payload if failed_job else None
                         if kind is JobKind.INITIAL:

@@ -378,7 +378,7 @@ class ResultEffects:
                 if record.dispatched_at is not None:
                     raise ResultPending("comment outcome is unknown; waiting for its remote marker")
                 if (plan.pr_turn is not None and not await revision_current(
-                    repository, plan, effect.number, jobs=self.jobs,
+                    repository, plan, effect.number, jobs=self.jobs, posting_reply=True,
                 )):
                     return EffectReceipt(
                         thread_id=effect.thread_id if isinstance(effect, ThreadReplyEffect) else None,

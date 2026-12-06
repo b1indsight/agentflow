@@ -9,7 +9,6 @@ from app.controler.reconciliation.ci import queue_ci_revision
 from app.controler.reconciliation.feedback import FeedbackReconciler
 from app.controler.workflow.service import ControlService
 from app.domain.models import FlowState, JobKind, JobState
-from app.persistence.agent_inputs import AgentInputStore
 from tests.test_coordinator import apply_result
 from tests.test_github_client import AsyncEndpoint, install_client
 from tests.test_revision_delivery import verified_result
@@ -68,10 +67,18 @@ async def test_ci_failure_reaches_worker_only_for_current_head(
     job = store.assignments.assign_job("worker-a", "revision", "epoch")
     assert job is not None and job.kind is JobKind.CODING
     if new_head:
+        service = ControlService(database=store.database)
+        service.append_agent_task(flow.id, "Keep the timeout test", "separate-request")
+        followup = store.jobs.list_jobs(flow.id)[-1]
         github.pull_request = pr.model_copy(update={"head_sha": "changed"})
         github.refs[pr.head_branch] = "changed"
         assert await subject.prepare(job) is JobState.DONE
         assert store.flows.get_flow(flow.id).state is FlowState.REVIEW
+        service.dispatch_pending_inputs()
+        assigned = store.assignments.assign_job("worker-a", "followup", "epoch")
+        assert assigned.id == followup.id
+        prepared = await subject.prepare(assigned)
+        assert prepared.task_content.endswith("# Current request\nKeep the timeout test")
         return
 
     task = await subject.prepare(job)
@@ -89,8 +96,8 @@ async def test_ci_failure_reaches_worker_only_for_current_head(
     assert replay == task
     assert store.jobs.get_job(job.id).payload["coding"] == replay.model_dump(mode="json")
     assert await subject.prepare(store.jobs.get_job(job.id)) == replay
-    with store.flows.locked(flow.id) as locked:
-        assert AgentInputStore(locked.database).take(locked.flow) == ["Later message"]
+    queued = store.jobs.list_jobs(flow.id)[-1]
+    assert queued.payload["instruction"] == "Later message" and queued.id != job.id
     assert store.assignments.start_assignment(job.id, replay.attempt_id, "worker-a", "revision", "epoch")
     subject.mark_started(job, replay, "worker-a")
     assert await apply_result(subject, job, verified_result(replay)) is JobState.DONE
@@ -123,4 +130,7 @@ async def test_manual_ci_retry_after_head_change_uses_only_owner_input(store, co
     retry = await subject.prepare(store.assignments.assign_job("worker-a", "retry", "epoch"))
     assert isinstance(retry, CodingTask) and "Retry status" in retry.task_content
     assert retry.resume_session_id == task.resume_session_id
-    assert note in retry.task_content
+    if note:
+        assert note not in retry.task_content
+        assert any((j.payload or {}).get("instruction") == note and j.state is JobState.QUEUED
+                   for j in store.jobs.list_jobs(flow.id))

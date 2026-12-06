@@ -69,6 +69,7 @@ _ELIGIBLE_JOB = (
     f" AND {_SELECTED_AGENT}"
     " = ANY(COALESCE(owner.allowed_coding_agents,ARRAY[owner.coding_agent]))"
     " AND f.state IN ('queued','running','review') AND f.archive_reason IS NULL))"
+    " AND NOT COALESCE(j.payload ? 'awaiting_turn',FALSE)"
     " AND (j.prepare_next_at IS NULL OR j.prepare_next_at<=%s)"
     " AND NOT EXISTS (SELECT 1 FROM execution_stops s WHERE s.flow_id=f.id AND s.state<>'confirmed')"
     " AND a.delivery_state IS DISTINCT FROM 'closed'"
@@ -734,7 +735,7 @@ class AssignmentStore(Repository):
                 )
         return result.rowcount == 1
 
-    def retire_queued_work(self, flow_id: int, *, reason: str = "Flow cancelled") -> None:
+    def retire_queued_work(self, flow_id: int, *, reason: str = "Flow cancelled", keep_pending_turns: bool = False) -> None:
         """Retire a Flow's pending review, queued or never-dispatched jobs, and inference calls.
 
         Work that may have started is left alone: ending it requires stop proof.
@@ -744,7 +745,7 @@ class AssignmentStore(Repository):
             ReviewStore(tx).cancel(flow_id)
             connection.execute(
                 "WITH retired AS (UPDATE jobs SET state=%s, last_error=%s, updated_at=%s WHERE flow_id=%s"
-                " AND kind<>'inference'"
+                " AND kind<>'inference' AND (NOT %s OR NOT COALESCE(payload ? 'awaiting_turn',FALSE))"
                 " AND (state=%s OR (state='running' AND started_at IS NULL AND dispatch_authorized_at IS NULL"
                 " AND EXISTS (SELECT 1 FROM flows f WHERE f.id=jobs.flow_id AND f.archive_reason IS NOT NULL)))"
                 " AND result_received_at IS NULL RETURNING id)"
@@ -755,6 +756,7 @@ class AssignmentStore(Repository):
                     reason,
                     self._db.now(),
                     flow_id,
+                    keep_pending_turns,
                     JobState.QUEUED,
                 ),
             )

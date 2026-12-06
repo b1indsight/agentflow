@@ -66,15 +66,14 @@ class ToolCallStore(Repository):
             raise ValueError(f"tool call {call_id} does not exist")
 
     def for_delivery(self, job_id: int, receipt: DeliveryReceipt | None) -> FlowToolCall | None:
-        """A completion receipt must identify exactly one successful call in this job."""
+        """Repeated calls can confirm the same delivery; return the first matching success."""
         if receipt is None:
             return None
         with self._db.connection() as connection:
-            rows = connection.cursor(row_factory=class_row(FlowToolCall)).execute(
-                "SELECT * FROM flow_tool_calls WHERE job_id=%s AND name='flow.open_pr' AND response=%s LIMIT 2",
+            return connection.cursor(row_factory=class_row(FlowToolCall)).execute(
+                "SELECT * FROM flow_tool_calls WHERE job_id=%s AND name='flow.open_pr' AND response=%s ORDER BY created_at,call_id LIMIT 1",
                 (job_id, Jsonb(receipt.model_dump(mode="json"))),
-            ).fetchall()
-        return rows[0] if len(rows) == 1 else None
+            ).fetchone()
 
     def get(self, call_id: str) -> FlowToolCall | None:
         with (

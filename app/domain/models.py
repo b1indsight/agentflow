@@ -267,7 +267,7 @@ class Job(BaseModel):
     def needs_pr_context(self) -> bool:
         payload = self.payload or {}
         return self.kind is JobKind.CODING and (
-            self.has_review_batch or "ci_head_sha" in payload or "retry_context" in payload
+            self.has_review_batch or "pr_number" in payload or "ci_head_sha" in payload or "retry_context" in payload
         )
 
     @property

@@ -829,14 +829,16 @@ def test_append_agent_task_accepts_without_starting_unsafe_work(console_runtime,
     with TestClient(create_app(console_runtime)) as client:
         response = client.post(f"/api/flows/{flow.id}/agent-tasks", headers=console_runtime.issuer.headers(),
                                json={"instruction": "继续", "request_id": str(uuid4())})
-        assert response.status_code == (409 if scenario == "archived" else 200)
+        assert response.status_code == (409 if scenario in {"archived", "finalizing"} else 200)
         page = client.get(f"/api/flows/{flow.id}/activity", headers=console_runtime.issuer.headers()).json()
         messages = [item["body"] for item in page["items"] if item["source"] == "agent_task"]
-        assert messages == ([] if scenario == "archived" else ["继续"])
-    assert len(store.jobs.list_jobs(flow.id)) == 1
+        assert messages == ([] if scenario in {"archived", "finalizing"} else ["继续"])
+    queued = store.jobs.list_jobs(flow.id)[1:]
+    assert [j.payload["instruction"] for j in queued] == messages
+    assert all(j.state is JobState.QUEUED and j.payload["awaiting_turn"] for j in queued)
 
 
-async def test_queued_messages_reach_first_session_in_order_after_restart(store, recording_resources):
+async def test_early_messages_own_distinct_jobs_before_first_session(store, recording_resources):
     # No PR or worker exists when either message is received.
     service = ControlService(database=store.database)
     flow = service.create_flow("owner/repo", None, 42, task_content="Original task", images=[PNG_IMAGE])
@@ -852,17 +854,19 @@ async def test_queued_messages_reach_first_session_in_order_after_restart(store,
     first = subject.load_coding_task(job)
     replay = subject.load_coding_task(job)
     assert first.images == replay.images == [PNG_IMAGE]
-    assert first.task_content == replay.task_content == flow.task_content + "\n\nFirst note\n\nSecond note"
+    assert first.task_content == replay.task_content == flow.task_content
+    queued = [j for j in store.jobs.list_jobs(flow.id) if (j.payload or {}).get("awaiting_turn")]
+    assert [j.payload["instruction"] for j in queued] == ["First note", "Second note"]
 
 
 @pytest.mark.parametrize("when", ["during_execution", "after_failure"])
-async def test_message_resumes_failed_revision_once(store, recording_resources, when):
+async def test_new_message_survives_failed_revision_once(store, recording_resources, when):
     job, result = accepted_coding(store, receive=False)
     service = ControlService(database=store.database)
     request_id = str(uuid4())
     if when == "during_execution":
         service.append_agent_task(job.flow_id, "Continue the review", request_id)
-        assert store.jobs.list_jobs(job.flow_id)[-1].id == job.id
+        assert store.jobs.list_jobs(job.flow_id)[-1].id > job.id
     subject = coordinator(store, RecordingGitHub())
     result.exit_code, result.failure_stage = 124, "execution"
     result.failure_detail = "Codex: no new stdout/stderr for 600s; execution timed out"
@@ -876,9 +880,9 @@ async def test_message_resumes_failed_revision_once(store, recording_resources, 
     restarted.dispatch_pending_inputs()
     replacement, = [later for later in store.jobs.list_jobs(job.flow_id) if later.id > job.id]
     assert replacement.kind is JobKind.CODING
-    assert result.failure_detail in replacement.payload["retry_status"]
+    assert "retry_status" not in replacement.payload
     assert replacement.payload["instruction"] == "Continue the review"
-    assert replacement.payload["batch_id"] == job.payload["batch_id"]
+    assert not replacement.has_review_batch
 
 
 async def test_retry_delivers_owner_input_that_failed_before_agent_invocation(
@@ -900,11 +904,31 @@ async def test_retry_delivers_owner_input_that_failed_before_agent_invocation(
                              failure_stage="baseline", failure_detail="local branch has unpublished commits")
     assert await apply_result(subject, job, failed) is JobState.FAILED
     report_settled(store, job.id, epoch="epoch")
-    service.append_agent_task(flow.id, "Finish the review", str(uuid4()))
+    assert service.retry(flow)
     followup = await subject.prepare(store.assignments.assign_job("worker-1", "retry", "epoch"))
     assert followup.resume_session_id == task.resume_session_id
-    assert "Keep the existing tests" in followup.task_content and "Finish the review" in followup.task_content
+    assert "Keep the existing tests" in followup.task_content
     assert "local branch has unpublished commits" in followup.task_content
+
+
+async def test_retry_keeps_undispatched_instruction_current(store, flow_ready_for_agent_task, recording_resources):
+    # Signing can fail after the task is frozen but before the worker receives it.
+    flow = flow_ready_for_agent_task
+    service = ControlService(database=store.database)
+    service.append_agent_task(flow.id, "Increment exactly once", str(uuid4()))
+    github = RecordingGitHub()
+    github.pull_request = PullRequest(repo=flow.repo, number=17, state="open", head_branch="flow/7",
+                                      head_sha="abc123", head_repository=flow.repo, base_branch="main")
+    subject = coordinator(store, github)
+    original = store.assignments.assign_job("worker-1", "first", "epoch")
+    await subject.prepare(original)
+    await subject.fail(original, "assignment capability failed")
+    assert service.retry(flow)
+    replacement = store.assignments.assign_job("worker-1", "second", "epoch")
+    task = await subject.prepare(replacement)
+    assert replacement.id != original.id
+    assert task.task_content.endswith("# Current request\nIncrement exactly once")
+    assert "# Previous task" not in task.task_content
 
 
 async def test_console_retries_reconcile_previous_work_without_repeating_requests(
@@ -926,8 +950,10 @@ async def test_console_retries_reconcile_previous_work_without_repeating_request
         if index:
             assert task.task_content.count("Retry status:") == 1
             assert "do not repeat completed changes" in task.task_content
+            background, _, current = task.task_content.rpartition("]]>\n</agentflow_context>")
+            assert original in background and original not in current
         if index == 2:
-            assert task.task_content.count("Check the changelog too.") == 1
+            assert "owner_messages" not in job.payload
             break
         assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-1", str(index), "epoch")
         subject.mark_started(job, task, "worker-1")
@@ -935,10 +961,7 @@ async def test_console_retries_reconcile_previous_work_without_repeating_request
                                  failure_detail="/private/backend.stderr")
         assert await apply_result(subject, job, failed) is JobState.FAILED
         report_settled(store, job.id, epoch="epoch")
-        if index == 0:
-            service.append_agent_task(flow.id, "Check the changelog too.", str(uuid4()))
-        else:
-            assert service.retry(store.flows.get_flow(flow.id))
+        assert service.retry(store.flows.get_flow(flow.id))
 
 
 async def test_open_pr_wait_and_reply_keep_the_attempt_session_and_delivery(store, flow_ready_for_agent_task, recording_resources):

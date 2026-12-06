@@ -190,8 +190,10 @@ class WorkerExecutor:
             if (task.pr_number or task.previous_head_sha) and answer_sha is None:
                 vcs_context = await prepare_pr_context(workspace, task.branch, capability, remote=task.remote)
             else:
-                vcs_context = replace(await prepare_vcs_context(workspace, task.branch, remote=task.remote),
-                                      push_token=capability)
+                vcs_context = await prepare_vcs_context(
+                    workspace, task.branch, remote=task.remote, ignore_working_copy=answer_sha is not None,
+                )
+                vcs_context = replace(vcs_context, push_token=capability)
                 if task.resume_session_id and task.pr_number is None:
                     baseline = self.workspaces.baseline(binding)
                     vcs_context = replace(vcs_context, git_base_sha=baseline, jj_ancestor_sha=baseline,
@@ -248,7 +250,8 @@ class WorkerExecutor:
                         return _vcs_failure(
                             session_id, run.last_message, "session", "resume returned a different session",
                         )
-                    expired = bool(session_id) and capability.expires_at <= utcnow()
+                    expired = (bool(session_id) and answer_sha is None and mcp.input_request is None
+                               and capability.expires_at <= utcnow())
                     if expired:
                         capability = await self._credentials(secret, task.repo, assignment)
                         context = replace(context, github=capability)

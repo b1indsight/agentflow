@@ -32,7 +32,7 @@ def observe(
         reviews_tx.observe_threads(flow.id, snapshot, reviews_tx.get_batch(plan.batch_id).feedback)
 
 
-async def revision_current(repo: Repository, plan: ResultPlan, number: int, *, jobs: JobStore) -> bool:
+async def revision_current(repo: Repository, plan: ResultPlan, number: int, *, jobs: JobStore, posting_reply: bool = False) -> bool:
     if plan.pr_turn is None or plan.delivery is None:
         return False
     job = jobs.get_job(plan.job_id)
@@ -43,10 +43,10 @@ async def revision_current(repo: Repository, plan: ResultPlan, number: int, *, j
     # Revision authorization retains the first frozen effect's identity, even on recovery.
     target = Repository(repo.installation.app.installation(effect.installation_id), effect.repo)
     current = await PullRequest(target, number).refetch()
-    head = plan.pr_turn.commit_sha
+    head = task.previous_head_sha if task.purpose == "answer" else plan.pr_turn.commit_sha
     return (current.repo == effect.repo and current.number == task.pr_number == number
             and current.state == "open" and not current.merged
-            and (plan.purpose == "answer" or current.head_sha == head)
+            and ((posting_reply and task.purpose == "answer") or current.head_sha == head)
             and current.head_branch == task.branch
             and current.base_branch == task.base_branch
             and current.head_repository == effect.repo)

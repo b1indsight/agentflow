@@ -43,7 +43,6 @@ from app.github import (
     RemoteRef,
     Repository,
 )
-from app.persistence.agent_inputs import AgentInputStore
 from tests.flow_fixtures import enqueue_job
 from tests.github import RecordingGitHub, record_call
 from tests.review_memory import judge_decision
@@ -252,26 +251,16 @@ async def test_explicit_retry_freezes_pending_input_once_despite_stale_judge_con
     del payload["coding"]  # The service enqueues a new job, not the failed assignment.
     with store.connection() as connection:
         connection.execute("UPDATE jobs SET payload=%s WHERE id=%s", (Jsonb(payload), job.id))
-    with store.flows.locked(flow.id) as locked:
-        inputs = AgentInputStore(locked.database)
-        inputs.record(locked.flow, "first", "First queued request")
-        inputs.record(locked.flow, "second", "Second queued request")
+    service = ControlService(database=store.database)
+    service.append_agent_task(flow.id, "First queued request", "first")
+    service.append_agent_task(flow.id, "Second queued request", "second")
     prepared = await subject.prepare(store.jobs.get_job(job.id))
     assert isinstance(prepared, CodingTask) and payload["retry_status"] in prepared.task_content
-    assert "# Frozen PR context" not in prepared.task_content
-    assert prepared.task_content.endswith( "Preserve both changes\n\nFirst queued request\n\nSecond queued request")
-    assert prepared.previous_head_sha == task.previous_head_sha
-    assert prepared.resume_session_id == task.resume_session_id
-    frozen = store.jobs.get_job(job.id).payload
-    assert frozen["coding"] == prepared.model_dump(mode="json")
-    assert frozen["owner_messages"] == ["Preserve both changes", "First queued request", "Second queued request"]
-    with store.flows.locked(flow.id) as locked:
-        inputs = AgentInputStore(locked.database)
-        assert inputs.take(locked.flow) == []
-        inputs.record(locked.flow, "late", "For the next turn")
+    assert prepared.task_content.endswith("# Current request\nPreserve both changes")
+    assert "queued request" not in prepared.task_content
     assert await subject.prepare(store.jobs.get_job(job.id)) == prepared
-    with store.flows.locked(flow.id) as locked:
-        assert AgentInputStore(locked.database).take(locked.flow) == ["For the next turn"]
+    queued = [j for j in store.jobs.list_jobs(flow.id) if (j.payload or {}).get("awaiting_turn")]
+    assert [j.payload["instruction"] for j in queued] == ["First queued request", "Second queued request"]
 
 
 @pytest.mark.parametrize("baseline", [None, "unrelated"])

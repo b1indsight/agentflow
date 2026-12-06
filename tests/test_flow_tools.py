@@ -244,6 +244,7 @@ async def test_open_pr_retry_reuses_prepared_or_bound_delivery(store, prepared_i
         assert response.result.status == "prepared"
     assert store.attempts.get_delivery(flow.id) == before
     assert store.tool_calls.get(conflicting.arguments.call_id).response == response.result
+    assert store.tool_calls.for_delivery(conflicting.arguments.job_id, response.result).response == response.result
     assert github.opened == []
 
 

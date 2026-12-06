@@ -407,7 +407,6 @@ class ResultApplication:
             flow_id=flow.id,
             digest=job.result_digest,
             attempt_id=job.attempt_id,
-            purpose=job.coding_purpose,
             state=JobState.DONE,
         )
         if isinstance(message, MergeArchiveNotice):
@@ -484,7 +483,7 @@ class ResultApplication:
         else:
             raise TypeError("persisted inbox message is not terminal")
         return ResultPlan(job_id=job.id, flow_id=job.required_flow_id, digest=job.result_digest,
-                          attempt_id=attempt_id, purpose=job.coding_purpose, state=state, error=reason, run=run)
+                          attempt_id=attempt_id, state=state, error=reason, run=run)
 
     def _commit(
         self,
@@ -559,7 +558,7 @@ class ResultApplication:
                     occurred_at=now, updated_at=now, metadata={"job_id": job.id},
                 ))
             elif plan.pr_turn is not None:
-                if plan.purpose == "code":
+                if job.coding_purpose == "code":
                     current.head_sha = plan.pr_turn.commit_sha
                     current.base_branch = frozen_revision(job).base_branch
                     current.version += 1
@@ -581,12 +580,12 @@ class ResultApplication:
                            for f in r.payload.feedback_refs}
                 consumed = [f for f in consumed if (f.item_id, f.version) not in blocked]
                 if any(r.receipt is not None and r.receipt.pending_reason for r in records):
-                    if plan.purpose == "answer":
+                    if job.coding_purpose == "answer":
                         consumed = []
                     batch_state = BatchState.WAITING
                 assert plan.pr_turn.commit_sha is not None
                 assert plan.delivery is not None and plan.delivery.head_sha is not None
-                head = plan.pr_turn.commit_sha
+                head = plan.delivery.head_sha if job.coding_purpose == "answer" else plan.pr_turn.commit_sha
                 addressed_by = (head, job.id)
             reviews_tx.complete(plan.batch_id, batch_state, consumed, addressed_by=addressed_by)
 

@@ -114,7 +114,7 @@ class AttemptService:
         self, flow: Flow, *, branch: str, initial: Job | None = None, payload: dict | None = None,
         issue_content: str | None = None,
     ) -> Job:
-        """Build a complete coding assignment and consume its inputs under the caller's Flow lock."""
+        """Freeze the initial coding assignment, or reuse the failed job's original task."""
         self.check_execution_binding(flow)
         attempt = self._attempts.get_current_attempt(flow)
         if attempt.delivery is None or attempt.delivery.base_branch is None:
@@ -124,15 +124,9 @@ class AttemptService:
             self._attempts.update_attempt(attempt)
         inputs = AgentInputStore(self._database)
         details = dict(payload or {})
-        if initial is not None:
-            setup = initial.payload or {}
-            details.update({k: setup[k] for k in ("owner_messages", "agent_task_request_id") if k in setup})
-        notes = details.get("owner_messages", [])
-        pending = inputs.take(flow)
         if "coding" in details:
-            # Retry the original instructions, including notes already captured by that job.
             original = CodingTask.model_validate(details["coding"])
-            text = "\n\n".join([original.task_content, *pending])
+            text = original.task_content
         else:
             content = flow.task_content
             if flow.issue_number is not None:
@@ -145,11 +139,11 @@ class AttemptService:
                 content = f"Continue work on {flow.repo} PR #{attempt.delivery.pr_number}."
             if content is None:
                 raise AttemptTaskUnavailable("Coding requires the saved Issue content")
-            text = "\n\n".join([content, *notes, *pending])
+            text = content
         task = self.prepare_coding(
             flow, attempt, task_content=text, images=inputs.images_for(flow.id, text),
         )
-        details.update(coding=task.model_dump(mode="json"), owner_messages=[*notes, *pending])
+        details["coding"] = task.model_dump(mode="json")
         return self._jobs.enqueue_job(flow, JobKind.CODING, details, source_job_id=initial.id if initial else None,
                                       source_key="coding" if initial else None)
 
