@@ -383,7 +383,7 @@ svg {
   background: transparent;
   border: 0;
   font-family: var(--mono);
-  padding: 4px 28px 4px 0;
+  padding: 4px 40px 4px 0;
 }
 .create-flow-close,
 .create-flow-submit {
@@ -394,11 +394,6 @@ svg {
 }
 .create-flow-dialog .create-flow-input textarea {
   min-height: min(120px, 40dvh);
-}
-.create-flow-dialog .create-flow-input .input-images {
-  background: var(--bg);
-  padding: 6px 12px;
-  border-top: 1px solid var(--line);
 }
 .create-flow-dialog p:not(.sr-only) {
   padding-inline: 12px;
