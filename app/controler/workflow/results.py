@@ -64,6 +64,7 @@ from app.persistence.jobs import JobStore
 from app.persistence.results import ResultStore
 from app.persistence.reviews import ReviewStore
 from app.persistence.tool_calls import ToolCallStore
+from app.persistence.worker_jobs import WorkerJobStore
 from app.plugins import emit_hook
 
 
@@ -353,7 +354,7 @@ class ResultApplication:
                     flow.state is FlowState.ARCHIVED or current.attempt_id != flow.current_attempt_id
                 ):
                     assert current.attempt_id is not None
-                    self.flows.using(tx).queue_archive_notification(
+                    WorkerJobStore(tx).enqueue_session_archive(
                         current.assigned_worker_id, flow.id, current.attempt_id, plan.run.session_id,
                     )
                 failure = None

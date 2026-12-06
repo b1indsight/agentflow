@@ -383,6 +383,23 @@ COLUMN_ADDITIONS = {
         INSERT INTO worker_flow_archives(worker_id, session_id)
             SELECT worker_id, thread_id FROM pending ON CONFLICT DO NOTHING;
     """,
+    ("jobs", "target_worker_id"): """
+        ALTER TABLE jobs ADD COLUMN IF NOT EXISTS target_worker_id TEXT;
+        ALTER TABLE jobs DROP CONSTRAINT IF EXISTS ck_jobs_kind_fields,
+          ADD CONSTRAINT ck_jobs_kind_fields CHECK (
+            (kind='session_archive' AND target_worker_id IS NOT NULL AND flow_id IS NULL
+             AND inference IS NULL AND payload IS NOT NULL)
+            OR (target_worker_id IS NULL AND ((kind='inference' AND inference IS NOT NULL)
+            OR (kind NOT IN ('inference','session_archive') AND flow_id IS NOT NULL AND inference IS NULL))));
+        CREATE UNIQUE INDEX IF NOT EXISTS worker_archive_job_identity ON jobs
+          (target_worker_id, (payload->>'attempt_id'), (md5(payload->>'session_id')))
+          NULLS NOT DISTINCT WHERE kind='session_archive';
+        WITH pending AS (DELETE FROM worker_flow_archives RETURNING *)
+        INSERT INTO jobs(kind,state,target_worker_id,payload,created_at,updated_at)
+          SELECT 'session_archive','queued',worker_id,
+                 jsonb_build_object('flow_id',flow_id,'attempt_id',attempt_id,'session_id',session_id),now(),now()
+          FROM pending ORDER BY id ON CONFLICT DO NOTHING;
+    """,
     ("flows", "child_flow_id"): "ALTER TABLE flows ADD COLUMN IF NOT EXISTS child_flow_id BIGINT REFERENCES flows(id)",
     ("flow_input_images", "ref"): "CREATE TABLE IF NOT EXISTS flow_input_images ("
         "flow_id BIGINT NOT NULL REFERENCES flows(id) ON DELETE CASCADE, ref TEXT NOT NULL,"

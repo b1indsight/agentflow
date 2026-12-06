@@ -35,6 +35,7 @@ from app.persistence.database import Database
 from app.persistence.records import required
 from app.persistence.repository import Repository
 from app.persistence.results import RESOURCE_JOB_SQL, UNCONFIRMED_EFFECT_SQL
+from app.persistence.worker_jobs import WorkerJobStore
 
 _EXECUTION_FIELDS = "flow_id,worker_id,workspace,generation,bound_at,recovery_deadline,released_at"
 
@@ -414,30 +415,8 @@ class FlowStore(Repository):
         self.transition(flow, FlowEvent.ATTEMPT_ARCHIVED, now=flow.archived_at)
         attempts = AttemptStore(self._db)
         attempt = attempts.get_current_attempt(flow)
-        self.queue_archive_notification(attempts.session_worker(attempt.id), flow.id, attempt.id, attempt.codex_session_id)
+        WorkerJobStore(self._db).enqueue_session_archive(attempts.session_worker(attempt.id), flow.id, attempt.id, attempt.codex_session_id)
         self.release_flow_execution(flow.id)
-
-    def queue_archive_notification(
-        self, worker: str | None, flow_id: int, attempt_id: int, session_id: str | None,
-    ) -> None:
-        """Record the lifecycle event for its worker, including any known session."""
-        if worker is None:
-            return
-        with self._db.connection() as connection:
-            connection.execute(
-                "INSERT INTO worker_flow_archives(worker_id,flow_id,attempt_id,session_id)"
-                " VALUES(%s,%s,%s,%s) ON CONFLICT DO NOTHING", (worker, flow_id, attempt_id, session_id),
-            )
-
-    def take_archive_notification(self, worker: str) -> tuple[int | None, int | None, str | None] | None:
-        """Consume one best-effort event on dispatch, including pending pre-upgrade events."""
-        with self._db.connection() as connection:
-            row = connection.execute(
-                "DELETE FROM worker_flow_archives WHERE id=(SELECT id FROM worker_flow_archives"
-                " WHERE worker_id=%s ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED)"
-                " RETURNING flow_id,attempt_id,session_id", (worker,),
-            ).fetchone()
-        return (row["flow_id"], row["attempt_id"], row["session_id"]) if row else None
 
     def observe_archived_merge(
         self, flow_id: int, attempt_id: int, merge: PullRequestMerge, *, origin: str

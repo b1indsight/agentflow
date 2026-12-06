@@ -62,13 +62,13 @@ from app.contracts.result_models import ResultPending
 from app.contracts.validation import HeartbeatHeaders, RejectedMessage
 from app.controler.workers.assignment_source import AssignmentSource
 from app.controler.workers.credentials import PushCredentialRenewals
-from app.controler.workers.dispatch_queue import DispatchQueue, Execution
+from app.controler.workers.dispatch_queue import DispatchQueue, Execution, WorkerJobCall
 from app.controler.workers.errors import ProtocolViolation
 from app.controler.workers.flow import ServerFlowCallbacks
 from app.controler.workers.inference import WorkerInferenceSlot
 from app.controler.workers.provisioning import WorkspaceProvisioning
 from app.controler.workers.registration import WorkerRegistration
-from app.controler.workflow.archive import take_archive_notification
+from app.controler.workers.worker_jobs import WorkerJobSource
 from app.controler.workflow.coordinator import JobCoordinator
 from app.controler.workflow.results import ResultApplication
 from app.controler.workflow.tools import FlowToolService
@@ -77,6 +77,7 @@ from app.persistence.assignments import AssignmentStore
 from app.persistence.database import Database
 from app.persistence.jobs import JobStore
 from app.persistence.stops import StopIntent, StopStore
+from app.persistence.worker_jobs import WorkerJobStore
 from app.telemetry.metrics import Metrics
 
 
@@ -161,6 +162,10 @@ class ServerCallbacks:
         self.inference_slot = WorkerInferenceSlot(
             self.register, self.epoch, self.database, self.results, self.dispatch, routes, self._send,
             lambda call: self.session.send(call), self.notify_jobs, self.blocked_inference_flows,
+        )
+        self.worker_jobs = WorkerJobSource(
+            WorkerJobStore(self.database), self.worker_id, self.epoch, self.dispatch, routes,
+            lambda: self.registered and self.register.execute, self._send,
         )
         self.inference_slot.bind(lambda: self.registered)
         self.flow.bind(routes)
@@ -291,10 +296,6 @@ class ServerCallbacks:
         for stop in self.stops.pending_for_worker(self.worker_id):
             if not self._awaiting_start(stop.job_id, stop.assignment_token):
                 await self._begin_stop(stop)
-        if self.register.execute:
-            archive = take_archive_notification(self.coordinator.flows, self.worker_id)
-            if archive is not None:
-                await self._send(archive)
         if await self._dispatch_one():
             self.session.wake()
 
@@ -304,6 +305,8 @@ class ServerCallbacks:
         until = now + self.poll_interval
         if self.assignment_source.renew_waiting_at is not None:
             until = min(until, self.assignment_source.renew_waiting_at)
+        if self.worker_jobs.reply_deadline is not None:
+            until = min(until, self.worker_jobs.reply_deadline)
         active = self.inference_slot.current or any(e.request is None for e in self.dispatch.executions.values())
         self.session.set_receive_timeout(self.heartbeat_timeout if active else None)
         return until
@@ -313,6 +316,11 @@ class ServerCallbacks:
             self._last_dispatch_was_inference = True
             return True
         for flow_id, head in self.dispatch.heads():
+            if isinstance(head, WorkerJobCall):
+                if await self.worker_jobs.dispatch(head):
+                    self._last_dispatch_was_inference = False
+                    return True
+                continue
             if isinstance(head, InferenceRequest):
                 continue  # Its running slot handles replies and cancellation.
             if head.request is None or head.stop is not None:
@@ -785,6 +793,7 @@ class ServerCallbacks:
         job = self.jobs.get_job(recovery.job_id)
         if (
             job is None
+            or not job.uses_workspace
             or job.assigned_worker_id != self.worker_id
             or job.assignment_token != recovery.assignment_token
         ):

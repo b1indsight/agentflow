@@ -588,9 +588,8 @@ class WorkerRuntime:
                     files = WorkerFileCallbacks(
                         session=session, resolve_file=self.resolve_file, root=self.settings.worker_root,
                     )
-                    archives = AmpThreadArchives(ready=lambda: state.ready)
+                    archives = AmpThreadArchives(session, ready=lambda: state.ready)
                     callbacks.extend((business, files, archives))
-                    cleanup.push_async_callback(archives.aclose)
                     cleanup.push_async_callback(business.aclose)
                     cleanup.push_async_callback(files.aclose)
                 cleanup.push_async_callback(inference.aclose)

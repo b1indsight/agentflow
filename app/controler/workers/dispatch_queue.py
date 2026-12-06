@@ -4,7 +4,13 @@ from collections import deque
 from collections.abc import Iterator
 from dataclasses import dataclass
 
-from app.contracts.protocol import ExecuteRequest, InferenceRequest, StopResult, SyncSkills
+from app.contracts.protocol import (
+    ExecuteRequest,
+    FlowArchived,
+    InferenceRequest,
+    StopResult,
+    SyncSkills,
+)
 from app.domain.models import Job
 from app.persistence.stops import StopIntent
 
@@ -21,12 +27,18 @@ class Execution:
     receipt: StopResult | None = None
 
 
+@dataclass(eq=False)
+class WorkerJobCall:
+    job: Job
+    request: FlowArchived
+
+
 class DispatchQueue:
     """Index the same execution by claim for incoming receipts and by Flow for FIFO sends."""
 
     def __init__(self) -> None:
         # None groups worker-wide work; Flow-linked inference shares its Flow queue.
-        self.flows: dict[int | None, deque[Execution | InferenceRequest | SyncSkills]] = {}
+        self.flows: dict[int | None, deque[Execution | WorkerJobCall | InferenceRequest | SyncSkills]] = {}
         self.executions: dict[tuple[int, str], Execution] = {}
 
     def skills(self, message: SyncSkills) -> None:
@@ -44,7 +56,7 @@ class DispatchQueue:
                 del self.flows[None]
             yield message
 
-    def heads(self) -> Iterator[tuple[int | None, Execution | InferenceRequest]]:
+    def heads(self) -> Iterator[tuple[int | None, Execution | WorkerJobCall | InferenceRequest]]:
         """Re-read each head after any intervening receipt or control message."""
         for flow_id in list(self.flows):
             queue = self.flows.get(flow_id)
@@ -55,14 +67,17 @@ class DispatchQueue:
         """Start the next scan with other Flows while retaining this Flow's FIFO."""
         self.flows[flow_id] = self.flows.pop(flow_id)
 
+    def add_worker_job(self, entry: WorkerJobCall) -> None:
+        self.flows.setdefault(entry.request.flow_id, deque()).append(entry)
+
+    def remove_worker_job(self, entry: WorkerJobCall) -> None:
+        self._remove(entry.request.flow_id, entry)
+
     def inference(self, job: Job, request: InferenceRequest) -> None:
         self.flows.setdefault(job.flow_id, deque()).append(request)
 
     def finish_inference(self, job: Job, request: InferenceRequest) -> None:
-        queue = self.flows[job.flow_id]
-        queue.remove(request)
-        if not queue:
-            del self.flows[job.flow_id]
+        self._remove(job.flow_id, request)
 
     def add(self, job: Job, request: ExecuteRequest | None = None) -> Execution:
         assert job.assignment_token is not None
@@ -85,7 +100,10 @@ class DispatchQueue:
 
     def remove(self, entry: Execution) -> None:
         del self.executions[entry.job_id, entry.token]
-        queue = self.flows[entry.flow_id]
+        self._remove(entry.flow_id, entry)
+
+    def _remove(self, flow_id: int | None, entry: Execution | WorkerJobCall | InferenceRequest) -> None:
+        queue = self.flows[flow_id]
         queue.remove(entry)
         if not queue:
-            del self.flows[entry.flow_id]
+            del self.flows[flow_id]

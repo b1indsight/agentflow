@@ -18,6 +18,7 @@ from app.persistence.jobs import MAY_HAVE_EXECUTED_SQL
 from app.persistence.records import required
 from app.persistence.repository import Repository
 from app.persistence.settings import SettingsConflict
+from app.persistence.worker_jobs import WorkerJobStore
 
 
 class WorkerStore(Repository):
@@ -58,6 +59,7 @@ class WorkerStore(Repository):
             ).fetchone() is not None:
                 raise ValueError("default workspace conflicts with repository inventory")
             if previous is not None and previous.connection_epoch != connection_epoch:
+                WorkerJobStore(tx).requeue_disconnected(worker_id)
                 InferenceStore(tx).recover_inference(worker_id)
             row = cursor.execute(
                 "INSERT INTO workers(worker_id,workspace,repo_workspace_limit, protocol_version, status, connection_epoch,"
@@ -155,6 +157,7 @@ class WorkerStore(Repository):
             if connection.execute("SELECT 1 FROM workers WHERE repository IS NULL AND worker_id=%s AND connection_epoch=%s",
                                   (worker_id, connection_epoch)).fetchone() is None:
                 return
+            WorkerJobStore(tx).requeue_disconnected(worker_id)
             InferenceStore(tx).recover_inference(worker_id)
             connection.execute(
                 "UPDATE flow_executions SET recovery_deadline=COALESCE(recovery_deadline,%s)"
@@ -208,6 +211,7 @@ class WorkerStore(Repository):
                 "UPDATE workers SET status=%s,inference=NULL WHERE repository IS NULL",
                 (WorkerStatus.OFFLINE,),
             )
+            WorkerJobStore(tx).requeue_disconnected()
             InferenceStore(tx).recover_inference()
             connection.execute(
                 "UPDATE jobs SET recovery_deadline=COALESCE(recovery_deadline,%s),"

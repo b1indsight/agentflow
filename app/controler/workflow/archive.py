@@ -2,7 +2,7 @@
 
 from datetime import UTC
 
-from app.contracts.protocol import ArchiveResult, ArchiveTask, FlowArchived, call_header
+from app.contracts.protocol import ArchiveResult, ArchiveTask
 from app.contracts.receipts import MergeArchiveNotice
 from app.contracts.result_models import CommentEffect, Effect, EffectState, LabelEffect, ResultPlan
 from app.controler.workflow.plans import failed_plan
@@ -13,16 +13,6 @@ from app.persistence.attempts import AttemptStore
 from app.persistence.flows import FlowStore
 from app.persistence.jobs import JobStore
 from app.persistence.results import ResultStore
-
-
-def take_archive_notification(flows: FlowStore, worker_id: str) -> FlowArchived | None:
-    """Consume one best-effort notification for the worker that owns the session."""
-    event = flows.take_archive_notification(worker_id)
-    if event is None:
-        return None
-    flow_id, attempt_id, session_id = event
-    return FlowArchived(**call_header(), method="worker.flow_archived", flow_id=flow_id,
-                        attempt_id=attempt_id, session_id=session_id)
 
 
 async def prepare_archive(

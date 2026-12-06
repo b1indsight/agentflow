@@ -111,7 +111,7 @@ flowchart TD
 |---|---|
 | 1. 等待本次连接完成库存和恢复信息上报 | poll 通过只读属性 `registered` 检查 WorkerRegistration.ready。还有分页时，poll 返回，Session 在连接接收期限内等待下一页。[入口](../../app/controler/workers/callbacks.py#L283) |
 | 2. 发送当前连接的待发消息 | 连接就绪后，按入队顺序发出准备好的消息，再继续派工。以 skills 为例，连接建立、控制台设置更新和仓库推送都会触发刷新。WorkerSkillSync 在自己的 before_wait 回调中读取配置、获取凭据并将成品消息放入连接的发件队列。[消息入队和发送](../../app/controler/workers/callbacks.py#L314) · [skills 消息](../../app/controler/workers/skills.py) |
-| 3. 处理停止和会话归档 | 枚举该 worker 的待停止 Job。处于 `starting` 的本轮跳过；其余交给 `_begin_stop`，已在停止中的直接返回。新停止请求会取消同一 Flow 的后台准备、尝试重新排队，并发出 `worker.stop`。随后向执行 worker 转发至多一条 Flow 归档事件，由 worker 决定如何清理本地会话。[停止处理](../../app/controler/workers/callbacks.py#L280) · [本轮顺序](../../app/controler/workers/callbacks.py#L323) |
+| 3. 处理停止 | 枚举该 worker 的待停止 Job。处于 `starting` 的本轮跳过；其余交给 `_begin_stop`，已在停止中的直接返回。新停止请求会取消同一 Flow 的后台准备、尝试重新排队，并发出 `worker.stop`。会话归档 Job 和其他 Job 一起在下一步按 Flow 取队首。[停止处理](../../app/controler/workers/callbacks.py#L280) · [本轮顺序](../../app/controler/workers/callbacks.py#L323) |
 | 4. 发送一个就绪执行 | 逐个查看 Flow 队首，跳过已发且仍在等回执的执行。对可发送的队首核验授权，登记启动状态与预期回复，发送后唤醒下一轮。[队首调度](../../app/controler/workers/callbacks.py#L317) |
 | 5. 推进工作区增配 | 支持执行时调用 WorkspaceProvisioning.poll。执行 Job 的领取、后台准备及入队已由 AssignmentSource 的 before_wait 回调处理。[准备来源](../../app/controler/workers/assignment_source.py#L33) |
 | 6. 推理与编码共用派发预算 | 推理槽在 before_wait 检查取消和回收结果。派发时才领取可运行的推理，等待旧回执的 Flow 不占用推理槽。有 Flow 的推理排入对应队列，无 Flow 的推理排在连接级队列。第 4 步每轮最多新发一个推理或编码执行。 |

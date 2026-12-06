@@ -50,7 +50,7 @@ from app.domain.models import (
 )
 from app.domain.review_models import ReviewFeedback
 
-PROTOCOL_VERSION: Literal[43] = 43
+PROTOCOL_VERSION: Literal[44] = 44
 MAX_PAYLOAD_ITEMS = 32
 MessageId = Annotated[str, Field(strict=True, pattern=r"^[0-9a-f]{32}$")]
 ConnectionEpoch = Annotated[str, Field(strict=True, min_length=1, max_length=64)]
@@ -639,6 +639,11 @@ class FlowArchived(ToolCall):
         return self
 
 
+class SessionArchiveResult(ToolResult):
+    method: Literal["worker.flow_archived"]
+    error_message: str | None = None
+
+
 class RepositoryDemand(ToolCall):
     """Level-triggered capacity request; it grants no job or Flow ownership."""
 
@@ -813,7 +818,7 @@ type WorkerCalls = (
 )
 type WorkerResults = (
     ExecuteResult | StopResult | ConversationResult | WorkspaceDiffResult | FileResult | InferenceResult | ProvisionResult
-    | CatalogResult
+    | CatalogResult | SessionArchiveResult
 )
 type ServerCalls = Started | AcceptResultRequest | AcceptStop | FileRegister | FlowSearchCall | RenewPushCredential
 type ServerResults = AcceptResultResponse | StopAccepted | FileRegistered | FlowSearchResult | RenewPushCredentialResult
@@ -894,7 +899,7 @@ class Message[Payload: ToolCall | ToolResult](ProtocolModel):
     performs static checks only; receipt ACKs confer no business completion or authority.
     """
 
-    protocol_version: Literal[43]
+    protocol_version: Literal[44]
     message_id: MessageId
     connection_epoch: ConnectionEpoch | None
     ack: StrictBool
@@ -1112,7 +1117,7 @@ def accept_stop_id(receipt_id: MessageId) -> MessageId:
 
 
 class MessageHeader(TypedDict):
-    protocol_version: Literal[43]
+    protocol_version: Literal[44]
     message_id: MessageId
     connection_epoch: str | None
     ack: bool

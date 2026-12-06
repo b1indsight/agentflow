@@ -1,6 +1,6 @@
 # 当前版本部署与重启
 
-当前格式为 [wire protocol v43](../../app/contracts/protocol.py)、worker journal v5、执行 ResultInbox v1、Control 合并通知 inbox v3、workspace manifest v3。v43 使用通用 worker.flow_archived 事件，serve 与 worker 需一起升级。启动时会在事务内将原有待发的会话归档通知迁入 worker_flow_archives，保留其 worker 与会话 ID。v35 的修订任务不再携带批次遗留问句，不能与 v34 混用。升级前停止新分配，在旧版本上结清需要重放的冻结评审判定、修订任务及未应用的结果计划，再协调更新 serve 和 worker。工作区差异统计从新分配的工作区开始；没有记录起点的旧分配不显示计数。
+当前格式为 [wire protocol v44](../../app/contracts/protocol.py)、worker journal v5、执行 ResultInbox v1、Control 合并通知 inbox v3、workspace manifest v3。v44 为 worker.flow_archived 增加执行结果回执，serve 与 worker 需一起升级。启动时会在事务内将原有待发的会话归档通知迁入 jobs 表的 session_archive 作业，保留其 worker 与会话 ID。v35 的修订任务不再携带批次遗留问句，不能与 v34 混用。升级前停止新分配，在旧版本上结清需要重放的冻结评审判定、修订任务及未应用的结果计划，再协调更新 serve 和 worker。工作区差异统计从新分配的工作区开始；没有记录起点的旧分配不显示计数。
 首次部署选择新数据库/schema 与新 worker root，serve/worker 固定到同一 commit/镜像 digest；
 空 schema 初始化为 v3；已有 v3 库启动时校验结构、应用[声明的增量](../../app/persistence/schema.py)，并在更新控制台视图时刷新旧的 `unknown` 操作投影，不补写历史账本。应用账号需具备相应 DDL 权限。未标记旧库须离线迁移；不要手工补版本标记。前置的[多工作区并发版本](../plan/worker-workspace-concurrency.md)仍须独立核验 workers 结构及物理位置迁移。
 

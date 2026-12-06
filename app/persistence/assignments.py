@@ -300,7 +300,7 @@ class AssignmentStore(Repository):
     ) -> bool:
         now = self._db.now()
         candidate = JobStore(self._db).get_job(job_id)
-        if candidate is None or candidate.kind is JobKind.INFERENCE:
+        if candidate is None or not candidate.uses_workspace:
             return False
         with self._db.transaction() as tx, tx.connection() as connection:
             tx.lock_workflow(candidate.required_flow_id)
@@ -397,7 +397,7 @@ class AssignmentStore(Repository):
 
         now = self._db.now()
         candidate = JobStore(self._db).get_job(job_id)
-        if candidate is None or candidate.kind is JobKind.INFERENCE:
+        if candidate is None or not candidate.uses_workspace:
             return False
         with self._db.transaction() as tx, tx.connection() as connection:
             tx.lock_workflow(candidate.required_flow_id)
@@ -514,7 +514,7 @@ class AssignmentStore(Repository):
                         or row.inference.current_task is None
                         or terminal.reply_to != row.inference.current_task.request_id):
                     return "rejected"
-            elif row.kind is JobKind.INFERENCE:
+            elif not row.uses_workspace:
                 return "rejected"
             if row.result_digest is not None:
                 if row.result_digest != digest:
@@ -574,7 +574,7 @@ class AssignmentStore(Repository):
 
     def _lock_preparation(self, job_id: int, worker: str, token: str, epoch: str) -> Job | None:
         job = JobStore(self._db).get_job(job_id)
-        if job is None or job.kind is JobKind.INFERENCE:
+        if job is None or not job.uses_workspace:
             return None
         self._db.lock_workflow(job.required_flow_id)
         current = self._db.lock_job(job_id)
@@ -700,7 +700,7 @@ class AssignmentStore(Repository):
         connection_epoch: str = "",
     ) -> bool:
         candidate = JobStore(self._db).get_job(job_id)
-        if candidate is None:
+        if candidate is None or not candidate.uses_workspace:
             return False
         with (
             FlowStore(self._db).locked(candidate.required_flow_id) as context,

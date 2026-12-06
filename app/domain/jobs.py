@@ -8,6 +8,7 @@ class JobKind(StrEnum):
     CODING = "coding"
     REVISION = "revision"  # 修订
     ARCHIVE = "archive"  # 收尾归档
+    SESSION_ARCHIVE = "session_archive"  # worker-local cleanup after an Attempt ends
     INFERENCE = "inference"
 
 

@@ -1,22 +1,30 @@
-"""Handle best-effort thread archive notifications on an execution worker."""
+"""Handle worker-local session archive jobs without occupying a workspace."""
 
-import asyncio
 import re
 from collections.abc import Callable
+from functools import partial
+
+from loguru import logger
 
 from app.communication.dispatch import Dispatcher
+from app.communication.session import Session, SessionOverflow
 from app.contracts.conversation import AMP_THREAD_PATTERN
-from app.contracts.protocol import FlowArchived, ServerMessageUnion
+from app.contracts.protocol import (
+    FlowArchived,
+    ServerMessageUnion,
+    SessionArchiveResult,
+    WorkerMessage,
+    WorkerMessageUnion,
+    message_header,
+    result_header,
+)
 from app.worker.amp import AmpCodingAgent
 from app.worker.execution.lifecycle import WorkerProtocolError
 
 
 class AmpThreadArchives:
-    """Run Amp cleanup in the background and drain it when the connection closes."""
-
-    def __init__(self, ready: Callable[[], bool]) -> None:
-        self.ready = ready
-        self._archives: set[asyncio.Task[None]] = set()
+    def __init__(self, session: Session[ServerMessageUnion, WorkerMessageUnion], ready: Callable[[], bool]) -> None:
+        self.session, self.ready = session, ready
 
     def bind(self, routes: Dispatcher[ServerMessageUnion]) -> None:
         routes.register("worker.flow_archived", FlowArchived, self.on_flow_archived)
@@ -24,11 +32,24 @@ class AmpThreadArchives:
     async def on_flow_archived(self, call: FlowArchived, message: ServerMessageUnion) -> None:
         if not self.ready():
             raise WorkerProtocolError("thread archival requires completed registration")
-        if not call.session_id or not re.fullmatch(AMP_THREAD_PATTERN, call.session_id):
-            return
-        archive = asyncio.create_task(AmpCodingAgent.archive_thread(call.session_id))
-        self._archives.add(archive)
-        archive.add_done_callback(self._archives.discard)
+        if call.session_id and re.fullmatch(AMP_THREAD_PATTERN, call.session_id):
+            try:
+                self.session.watch(call.message_id, partial(self._archive, call.session_id),
+                                   partial(self._reply, call))
+            except SessionOverflow:
+                await self._reply(call, False)
+        else:
+            await self._reply(call, True)
 
-    async def aclose(self) -> None:
-        await asyncio.gather(*self._archives, return_exceptions=True)
+    async def _archive(self, session_id: str) -> bool:
+        # An independent cleanup failure must settle its job without closing the worker connection.
+        try:
+            return await AmpCodingAgent.archive_thread(session_id)
+        except Exception:  # noqa: BLE001
+            logger.exception("session archive failed")
+            return False
+
+    async def _reply(self, call: FlowArchived, ok: bool) -> None:
+        result = SessionArchiveResult(**result_header(call.message_id), method=call.method,
+                                      error_message=None if ok else "worker could not archive session")
+        await self.session.send(WorkerMessage(**message_header(self.session.epoch), control=None, payload=[result]))

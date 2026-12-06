@@ -211,6 +211,7 @@ class Job(BaseModel):
     inference: InferenceJob | None = None
     attempt: int = 0
     heartbeat_at: datetime | None = None
+    target_worker_id: str | None = None
     assigned_worker_id: str | None = None
     workspace: str | None = None
     generation: int | None = None
@@ -241,7 +242,10 @@ class Job(BaseModel):
     def _kind_fields(self) -> Job:
         if (self.flow_id is None) != (self.attempt_id is None):
             raise ValueError("Flow and Attempt provenance must be present together")
-        if self.kind is JobKind.INFERENCE:
+        if self.kind is JobKind.SESSION_ARCHIVE:
+            if self.target_worker_id is None or self.flow_id is not None or self.inference is not None:
+                raise ValueError("session archive jobs require a target worker and independent lifecycle")
+        elif self.kind is JobKind.INFERENCE:
             if self.inference is None:
                 raise ValueError("inference jobs require a frozen inference call")
         elif self.flow_id is None or self.inference is not None:
@@ -254,10 +258,14 @@ class Job(BaseModel):
         return "workspace_init" if self.kind is JobKind.INITIAL else self.kind.value
 
     @property
+    def uses_workspace(self) -> bool:
+        return self.kind not in (JobKind.INFERENCE, JobKind.SESSION_ARCHIVE)
+
+    @property
     def required_flow_id(self) -> int:
-        """Narrow the coding-only boundary; inference provenance grants no Flow authority."""
-        if self.kind is JobKind.INFERENCE or self.flow_id is None:
-            raise ValueError("inference jobs have no coding Flow authority")
+        """Narrow the workspace execution boundary."""
+        if not self.uses_workspace or self.flow_id is None:
+            raise ValueError(f"{self.kind.value} jobs have no coding Flow authority")
         return self.flow_id
 
 
