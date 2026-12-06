@@ -377,7 +377,6 @@ class ControlService:
                 if "retry_context" not in payload:
                     payload["retry_context"] = CodingTask.model_validate(frozen).task_content
                 payload.pop("instruction", None)
-                payload.pop("owner_messages", None)
                 status = "Previous turn did not finish."
                 if failed.result_payload is not None and failed.result_digest is not None:
                     terminal = decode_result_inbox(

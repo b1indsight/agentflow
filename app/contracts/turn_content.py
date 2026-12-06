@@ -12,12 +12,9 @@ _PUBLIC_STAGES = {
 }
 # Only fixed Worker diagnostics (or the strictly numeric timeout) belong in chat or retry prompts.
 _PUBLIC_DETAILS = {
-    "local branch has unpublished commits", "checkout does not match the fetched coding baseline",
-    "local VCS state changed after revision preparation", "remote changed after revision preparation",
     "unregistered workspace unexpectedly exists", "repository has uncommitted changes",
-    "remote branch is missing", "local commit does not match the remote branch",
-    "original coding session is missing", "original coding session is unavailable",
-    "invalid coding output", "missing strict revision output or session", "Amp execution output exceeded byte limit",
+    "local commit does not match the remote branch", "coding workspace changed",
+    "original coding session is unavailable", "invalid coding output", "Amp execution output exceeded byte limit",
     "Codex execution output exceeded byte limit", "Agy execution output exceeded byte limit",
 }
 
@@ -69,21 +66,21 @@ def _context_text(text: str) -> str:
     return text.replace("]]>", "]]]]><![CDATA[>")
 
 
-def _revision_message(context: str, instruction: str) -> str:
+def render_turn_message(context: str, instruction: str) -> str:
+    """Keep frozen context foldable and a new instruction visible in conversation history."""
     message = _CONTEXT_START + _context_text(context) + _CONTEXT_END
     return message + (f"\n\n# Current request\n{instruction}" if instruction else "")
 
 
-def build_revision_retry_prompt(status: str, instruction: str, previous_task: str = "") -> str:
-    """Distinguish previous instructions from new requests across repeated attempts to finish a turn."""
+def build_revision_retry_prompt(status: str, previous_task: str) -> str:
+    """Resume the previously dispatched task without consuming new browser requests."""
     parts = [
         f"Retry status: {status}",
         ("Inspect the existing checkout and remote PR first. The previous task may already be partly "
          "or fully delivered. Complete only outstanding work; do not repeat completed changes."),
+        f"# Previous task (check what has already been completed)\n{previous_task}",
     ]
-    if previous_task:
-        parts.append(f"# Previous task (check what has already been completed)\n{previous_task}")
-    return _revision_message("\n\n".join(parts), instruction)
+    return render_turn_message("\n\n".join(parts), "")
 
 
 def build_revision_prompt(
@@ -120,4 +117,4 @@ def build_revision_prompt(
     parts.append(_OUTPUT_INSTRUCTION)
     if context is not None:
         parts.append(f"# Frozen PR context\n{context.model_dump_json()}")
-    return _revision_message("\n".join(parts), instruction)
+    return render_turn_message("\n".join(parts), instruction)

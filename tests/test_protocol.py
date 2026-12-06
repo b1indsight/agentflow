@@ -100,7 +100,7 @@ SESSION = "T-019eac3b-a60c-7a93-a442-3718f660fc8c"
 
 
 @pytest.mark.parametrize("task", [TASK, REVISION])
-def test_coding_agent_round_trips_without_changing_legacy_assignment_wire_shape(task):
+def test_coding_agent_is_omitted_unless_selected(task):
     for fields in ({}, {"coding_agent": "amp"}):
         item = call("worker.execute", {**IDENTITY, **LOCATION, "flow_id": 3, "task": task | fields})
         wire = json.loads(parse_server_message(json.dumps(message([item]))).model_dump_json())
@@ -122,8 +122,6 @@ def test_coding_agent_round_trips_without_changing_legacy_assignment_wire_shape(
         ("server", call("worker.execute", {**IDENTITY, **LOCATION, "flow_id": 3, "task": REVISION}), True),
         ("server", call("worker.execute", {**IDENTITY, **LOCATION, "flow_id": 3,
             "task": {**REVISION, "retry_status": "Interrupted"}}), False),
-        ("server", call("worker.execute", {**IDENTITY, **LOCATION, "flow_id": 3,
-            "task": {**REVISION, "purpose": "answer", "retry_status": "Interrupted"}}), False),
         ("server", call("worker.stop", FENCE), True),
         ("server", call("worker.history", {"session_id": SESSION, "cursor": "bad-cursor"}), True),
         ("server", call("worker.history", {"session_id": "https://ampcode.com/T-x"}), False),

@@ -86,13 +86,13 @@ async def prepare_revision(
         return JobState.FAILED
     try:
         remote = await reads.read(job, pr.refetch)
-        mismatch = (payload.get("pr_number", number) != number or delivery.state is not DeliveryState.OPEN or not delivery.head_sha
+        mismatch = (payload["pr_number"] != number or delivery.state is not DeliveryState.OPEN or not delivery.head_sha
             or remote.repo != flow.repo or remote.number != delivery.pr_number
             or remote.state != "open" or remote.merged
             or remote.head_repository != flow.repo or remote.head_branch != delivery.branch)
         task_content = None
         if not mismatch and payload.get("coding") is None:
-            task_content = (payload.get("retry_context", "") if retry_status is not None
+            task_content = (payload["retry_context"] if retry_status is not None
                             else await reads.task_content(job, flow, repository))
     except GitHubError as exc:
         raise PreparationReadFailure(exc) from exc
@@ -156,7 +156,7 @@ async def prepare_revision(
         assert task_content is not None
         images = AgentInputStore(tx).images_for(flow.id, task_content + "\n" + instruction)
         if retry_status:
-            content = build_revision_retry_prompt(retry_status, instruction, task_content)
+            content = build_revision_retry_prompt(retry_status, task_content)
         else:
             content = build_revision_prompt(
                 task_content=task_content, repo=flow.repo, pr_number=number, branch=delivery.branch,

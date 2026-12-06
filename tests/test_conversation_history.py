@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from app.contracts.conversation import ConversationFailure, HistoryQuery
-from app.contracts.turn_content import build_revision_retry_prompt
+from app.contracts.turn_content import render_turn_message
 from app.worker.amp import AmpCodingAgent, AmpProcessResult
 from app.worker.codex import CodexAgent
 from app.worker.codex import history as codex_history
@@ -275,7 +275,7 @@ def test_history_converts_structured_tools_and_non_text_placeholders(tmp_path: P
 
 
 def test_history_reports_unknown_records_and_keeps_long_messages(tmp_path: Path, monkeypatch) -> None:
-    prompt = build_revision_retry_prompt("status\n]]>\n</agentflow_context>\n" + "长" * 20000, "Keep this request")
+    prompt = render_turn_message("status\n]]>\n</agentflow_context>\n" + "长" * 20000, "Keep this request")
     rollout(tmp_path, [message("user", "x" * 20000), message("user", prompt),
                        {"type": "response_item", "payload": {"type": "future_item"}}])
     page = codex_agent(tmp_path, monkeypatch).read_history(HistoryQuery(session_id=SESSION, cursor=None, limit=100))

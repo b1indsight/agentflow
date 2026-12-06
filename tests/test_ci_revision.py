@@ -106,8 +106,7 @@ async def test_ci_failure_reaches_worker_only_for_current_head(
     assert [j.id for j in store.jobs.list_jobs(flow.id) if j.continues_pr] == [job.id]
 
 
-@pytest.mark.parametrize("note", ["", "Finish the push."])
-async def test_manual_ci_retry_after_head_change_uses_only_owner_input(store, completed_open_initial, note):
+async def test_manual_ci_retry_after_head_change_preserves_separate_browser_job(store, completed_open_initial):
     # The agent already fixed CI, but delivery failed. A retry resumes at the new branch head.
     flow, subject, github, _, _ = completed_open_initial
     pr = github.pull_request
@@ -119,8 +118,8 @@ async def test_manual_ci_retry_after_head_change_uses_only_owner_input(store, co
     assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "revision", "epoch")
     subject.mark_started(job, task, "worker-a")
     service = ControlService(database=store.database)
-    if note:
-        service.append_agent_task(flow.id, note, "retry-note")
+    note = "Finish the push."
+    service.append_agent_task(flow.id, note, "retry-note")
     failed = verified_result(task, exit_code=1, failure_stage="push", failure_detail="Push interrupted")
     assert await apply_result(subject, job, failed) is JobState.FAILED
     report_settled(store, job.id, epoch="epoch")
@@ -130,7 +129,7 @@ async def test_manual_ci_retry_after_head_change_uses_only_owner_input(store, co
     retry = await subject.prepare(store.assignments.assign_job("worker-a", "retry", "epoch"))
     assert isinstance(retry, CodingTask) and "Retry status" in retry.task_content
     assert retry.resume_session_id == task.resume_session_id
-    if note:
-        assert note not in retry.task_content
-        assert any((j.payload or {}).get("instruction") == note and j.state is JobState.QUEUED
-                   for j in store.jobs.list_jobs(flow.id))
+    assert note not in retry.task_content
+    assert job.payload["instruction"] in retry.task_content
+    assert any((j.payload or {}).get("instruction") == note and j.state is JobState.QUEUED
+               for j in store.jobs.list_jobs(flow.id))

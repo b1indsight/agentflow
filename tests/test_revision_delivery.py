@@ -296,15 +296,14 @@ async def test_revision_accepts_local_work_published_only_in_new_history(
 
 
 @pytest.mark.skipif(shutil.which("jj") is None, reason="jj is not installed")
-@pytest.mark.parametrize("operation", ["revision", "align"])
 @pytest.mark.parametrize("target_kind,retained", [
     ("directory", None), ("file", None), ("file", "ignored-file"), ("file", "ignored-symlink"),
 ])
 async def test_jj_baseline_path_transitions_preserve_retained_leaves(
-    revision_workspace, revision_collaborator, operation, target_kind, retained,
+    revision_workspace, revision_collaborator, target_kind, retained,
 ):
     # A tracked file/directory may change shape, but an ignored leaf beside tracked content
-    # must still block directory replacement. Both revision sync and warm-copy reuse share this.
+    # must still block directory replacement. Warm-copy alignment must preserve those files.
     _, repo, task, _, _ = revision_workspace
     path = repo / "shape"
     if target_kind == "file":
@@ -343,12 +342,7 @@ async def test_jj_baseline_path_transitions_preserve_retained_leaves(
     baseline = (await asyncio.to_thread(
         subprocess.check_output, ["git", "rev-parse", "HEAD"], cwd=revision_collaborator, text=True,
     )).strip()
-    if operation == "align":
-        await _jj("git", "init", "--colocate", cwd=revision_collaborator, env=env)
-    if operation == "revision":
-        context = await prepare_pr_context(repo, task.branch)
-        assert context.git_base_sha == baseline and await local_commit(repo) == before
-        return
+    await _jj("git", "init", "--colocate", cwd=revision_collaborator, env=env)
     with (pytest.raises(VcsVerificationError, match="overwrite retained cache")
           if retained else nullcontext()):
         await vcs.align_repository(repo, revision_collaborator, baseline)
@@ -645,8 +639,8 @@ async def test_control_preserves_omitted_feedback_and_does_not_rereview_noop(rev
 
 @pytest.mark.parametrize("stage,detail,public", [
     ("workspace", "unregistered workspace unexpectedly exists", True),
-    ("baseline", "local branch has unpublished commits", True),
-    ("baseline", "local branch has unpublished commits: /private/token", False),
+    ("binding", "coding workspace changed", True),
+    ("binding", "coding workspace changed: /private/token", False),
 ])
 async def test_failed_revision_keeps_diagnostics_local(revision_control, stage, detail, public):
     # A failed execution must preserve feedback and binding without notifying PR participants.

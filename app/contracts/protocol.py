@@ -268,6 +268,8 @@ def terminal_digest(message: TerminalPayload | Mapping[str, object]) -> str:
 def matches_terminal_digest(message: TerminalPayload | Mapping[str, object], stored: str | None) -> bool:
     """Validate persisted receipts, including SHA-256 checksums from older releases."""
     if stored is not None and len(stored) == 64:
+        if isinstance(message, Succeeded) and isinstance(message.result, CodingResult):
+            return False  # Unified coding results first ship with the MD5 checksum.
         return hashlib.sha256(_terminal_content(message)).hexdigest() == stored
     return terminal_digest(message) == stored
 

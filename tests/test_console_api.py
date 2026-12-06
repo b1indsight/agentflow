@@ -713,17 +713,15 @@ def flow_ready_for_agent_task(store):
     return apply_flow_event(store, flow, FlowEvent.DELIVERY_APPLIED)
 
 
-@pytest.mark.parametrize("request_key", ["agent_task_request_id", "console_request_id"])
-@pytest.mark.parametrize("questions", [[], ["Which shortcut?"]])
-async def test_append_agent_task_uses_revision_pipeline_and_records_input_once(
-    console_runtime, store, flow_ready_for_agent_task, recording_resources, request_key, questions
+@pytest.mark.parametrize("images,questions", [([], []), ([PNG_IMAGE], ["Which shortcut?"])])
+async def test_append_agent_task_delivers_to_existing_pr_and_records_input_once(
+    console_runtime, store, flow_ready_for_agent_task, recording_resources, images, questions
 ):
     # A lost response must not duplicate work, including after the ordinary revision completes.
     flow = flow_ready_for_agent_task
     path = f"/api/flows/{flow.id}/agent-tasks"
     body = {"instruction": "  添加键盘导航\n保留现有行为  ", "request_id": str(uuid4())}
-    if request_key == "agent_task_request_id":
-        body["images"] = [PNG_IMAGE]
+    body["images"] = images
     with TestClient(create_app(console_runtime)) as client:
         headers = console_runtime.issuer.headers()
         response = client.post(path, json=body, headers=headers)
@@ -774,14 +772,6 @@ async def test_append_agent_task_uses_revision_pipeline_and_records_input_once(
     assert not store.attempts.get_current_attempt(flow).awaiting_input
     assert store.flows.get_flow(flow.id).state is FlowState.REVIEW
     assert store.attempts.get_current_attempt(flow).codex_session_id == "original-session"
-    if request_key == "console_request_id":
-        # Jobs accepted before the rename must still deduplicate after an upgrade.
-        with store.connection() as connection:
-            connection.execute(
-                "UPDATE jobs SET payload=(payload-'agent_task_request_id') || "
-                "jsonb_build_object('console_request_id',payload->'agent_task_request_id') WHERE id=%s",
-                (job.id,),
-            )
     with TestClient(create_app(console_runtime)) as client:
         assert client.post(path, json=body, headers=console_runtime.issuer.headers()).status_code == 200
         assert client.post(path, json=body | {"instruction": "不同要求"},

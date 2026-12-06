@@ -11,7 +11,7 @@ from pydantic import SecretStr
 
 from app.contracts.conversation import HistoryPage, HistoryQuery
 from app.contracts.files import FileFailure
-from app.contracts.turn_content import build_revision_retry_prompt
+from app.contracts.turn_content import render_turn_message
 from app.persistence.activity import ActivityStore
 from app.persistence.console import ConsoleStore
 from app.worker.amp import AmpCodingAgent, AmpProcessResult
@@ -219,7 +219,7 @@ async def test_revision_context_and_request_register_only_rendered_images(worker
     url = "https://ampcode.com/user-content/temporary-files/" + "b" * 64 + "-preview.png"
     # A literal CDATA terminator in a fenced example must not end the fold or register the example.
     background = f"Review the example:\n\n```md\n]]>\n![example](/private/example)\n```\n\n![previous]({url})"
-    prompt = build_revision_retry_prompt(background, f"![current]({url})")
+    prompt = render_turn_message(background, f"![current]({url})")
     rollout(tmp_path / "codex", [message("user", prompt)])
     register = AsyncMock(return_value=LINK)
     monkeypatch.setattr(worker, "register_file", register)
