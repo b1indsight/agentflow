@@ -18,6 +18,11 @@ from app.persistence.jobs import JobStore
 from app.persistence.repository import Repository
 from app.persistence.results import RESOURCE_JOB_SQL, UNCONFIRMED_EFFECT_SQL
 
+_PENDING_WORKER_STOPS = (
+    " FROM execution_stops s JOIN flows f ON f.id=s.flow_id"
+    " WHERE s.worker_id=%s AND s.state!='confirmed' AND NOT f.history_only"
+)
+
 
 class StopIntent(BaseModel):
     request_id: str
@@ -102,8 +107,7 @@ class StopStore(Repository):
     def has_pending_for_worker(self, worker_id: str, flow_id: int) -> bool:
         with self._db.connection() as conn:
             return conn.execute(
-                "SELECT 1 FROM execution_stops s JOIN flows f ON f.id=s.flow_id"
-                " WHERE s.worker_id=%s AND s.flow_id=%s AND s.state!='confirmed' AND NOT f.history_only LIMIT 1",
+                "SELECT 1" + _PENDING_WORKER_STOPS + " AND s.flow_id=%s LIMIT 1",
                 (worker_id, flow_id),
             ).fetchone() is not None
 
@@ -116,9 +120,7 @@ class StopStore(Repository):
         """Enumerate every independent stop; omission is never cleanup evidence."""
         with self._db.connection() as conn:
             return conn.cursor(row_factory=class_row(StopIntent)).execute(
-                "SELECT * FROM execution_stops WHERE worker_id=%s AND state!='confirmed'"
-                " AND EXISTS (SELECT 1 FROM flows WHERE id=execution_stops.flow_id AND NOT history_only)"
-                " ORDER BY requested_at,request_id", (worker_id,),
+                "SELECT s.*" + _PENDING_WORKER_STOPS + " ORDER BY s.requested_at,s.request_id", (worker_id,),
             ).fetchall()
 
     def receipt_request(self, worker_id: str, request_id: str) -> StopIntent | None:
