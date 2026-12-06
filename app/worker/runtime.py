@@ -58,6 +58,7 @@ from app.domain.models import CodingBackend
 from app.inference.transport import InferenceProtocolError, WorkerInferenceCallbacks
 from app.worker.agy import AgyAgent
 from app.worker.amp import AmpCodingAgent
+from app.worker.amp.archive import AmpThreadArchives
 from app.worker.codex import CodexAgent
 from app.worker.coding_agent import CodingAgent
 from app.worker.config import WorkerSettings
@@ -583,7 +584,9 @@ class WorkerRuntime:
                     files = WorkerFileCallbacks(
                         session=session, resolve_file=self.resolve_file, root=self.settings.worker_root,
                     )
-                    callbacks.extend((business, files))
+                    archives = AmpThreadArchives(ready=lambda: state.ready)
+                    callbacks.extend((business, files, archives))
+                    cleanup.push_async_callback(archives.aclose)
                     cleanup.push_async_callback(business.aclose)
                     cleanup.push_async_callback(files.aclose)
                 cleanup.push_async_callback(inference.aclose)

@@ -18,7 +18,6 @@ from app.contracts.protocol import (
     AcceptResultRequest,
     AcceptResultResponse,
     AcceptStop,
-    ArchiveAmpThread,
     ExecuteResult,
     ExecutionTask,
     Failed,
@@ -68,6 +67,7 @@ from app.controler.workers.errors import ProtocolViolation
 from app.controler.workers.flow import ServerFlowCallbacks
 from app.controler.workers.inference import WorkerInferenceSlot
 from app.controler.workers.provisioning import WorkspaceProvisioning
+from app.controler.workflow.archive import take_thread_archive_notification
 from app.controler.workflow.coordinator import JobCoordinator
 from app.controler.workflow.results import ResultApplication
 from app.controler.workflow.tools import FlowToolService
@@ -315,8 +315,9 @@ class ServerCallbacks:
         for stop in self.stops.pending_for_worker(self.worker_id):
             if stop.job_id not in self.starting:
                 await self._begin_stop(stop)
-        for thread in self.coordinator.flows.take_thread_archives(self.worker_id, 1):
-            await self._send(ArchiveAmpThread(**call_header(), method="worker.archive_amp_thread", thread_id=thread))
+        archive = take_thread_archive_notification(self.coordinator.flows, self.worker_id)
+        if archive is not None:
+            await self._send(archive)
         for job, assignment in self.assignment_source.ready(self._flow_awaits_ack):
             arguments = assignment.arguments
             self.current[job.id] = job, arguments.assignment_token, arguments.task
