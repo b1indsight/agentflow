@@ -817,7 +817,8 @@ def test_append_agent_task_accepts_without_starting_unsafe_work(console_runtime,
         elif scenario == "pending_result":
             connection.execute("UPDATE jobs SET result_received_at=now(),result_applied_at=NULL WHERE flow_id=%s", (flow.id,))
         elif scenario in ("unknown_execution", "stop"):
-            connection.execute("UPDATE jobs SET started_at=now() WHERE flow_id=%s", (flow.id,))
+            # The simulated start belongs to this binding, just as a real start uses the controller clock.
+            connection.execute("UPDATE jobs SET started_at=%s WHERE flow_id=%s", (store.database.now(), flow.id))
         elif scenario == "triage":
             with store.flows.locked(flow.id) as context:
                 store.reviews.using(context.database).create_batch(
