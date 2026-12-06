@@ -5,7 +5,7 @@ import asyncio
 import pytest
 from pydantic import ValidationError
 
-from app.contracts.protocol import AssignmentArguments, Failed
+from app.contracts.protocol import ExecuteRequest, Failed
 from app.contracts.result_models import ResultPending
 from app.controler.config import ServerSettings
 from app.controler.workflow.service import ControlService
@@ -30,11 +30,12 @@ async def pending_results(store, count):
         worker = f"worker-{flow.id}"
         register_worker(store, worker, repo=flow.repo, epoch="epoch")
         job = required(store.assignments.assign_job(worker, f"token-{flow.id}", "epoch"))
-        task = await subject.prepare_for_assignment(job, worker, job.assignment_token, "epoch")
-        assert isinstance(task, AssignmentArguments)
-        assert store.assignments.start_assignment(job.id, task.task.attempt_id, worker,
+        assignment = await subject.prepare_for_assignment(job, worker, job.assignment_token, "epoch")
+        assert isinstance(assignment, ExecuteRequest)
+        task = assignment.arguments.task
+        assert store.assignments.start_assignment(job.id, task.attempt_id, worker,
                                               job.assignment_token, "epoch")
-        subject.mark_started(job, task.task, worker)
+        subject.mark_started(job, worker)
         terminal = Failed(job_id=job.id, assignment_token=job.assignment_token, error="agent failed")
         assert store.assignments.record_assignment_result(
             job.id, worker, job.assignment_token, "epoch", terminal,

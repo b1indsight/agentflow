@@ -113,7 +113,7 @@ class AttemptService:
 
     def enqueue_coding(
         self, flow: Flow, *, branch: str, initial: Job | None = None, payload: dict | None = None,
-        issue_content: str | None = None,
+        issue_content: str | None = None, pending_inputs: list[str] | None = None,
     ) -> Job:
         """Build a complete coding assignment and consume its inputs under the caller's Flow lock."""
         self.check_execution_binding(flow)
@@ -126,7 +126,8 @@ class AttemptService:
             setup = initial.payload or {}
             details.update({k: setup[k] for k in ("owner_messages", "agent_task_request_id") if k in setup})
         notes = details.get("owner_messages", [])
-        pending = inputs.take(flow)
+        # A continuation has already claimed its inputs under this same Flow lock.
+        pending = inputs.take(flow) if pending_inputs is None else pending_inputs
         if "coding" in details:
             # Retry the original instructions, including notes already captured by that job.
             original = CodingTask.model_validate(details["coding"])

@@ -333,6 +333,17 @@ def test_resume_starts_new_attempt_without_overwriting_archive_or_conversation(s
     assert second_archive is not None and second_archive.metadata["archive_reason"] == "abandoned"
 
 
+def test_pending_archive_notifications_survive_queue_upgrade(store):
+    # Pre-upgrade queues only recorded the original worker and session.
+    with store.connection() as conn:
+        conn.execute("DROP TABLE worker_flow_archives")
+        conn.execute("INSERT INTO amp_thread_archives VALUES ('w', 'saved-session')")
+    store.database.init_db()
+    store.database.init_db()
+    assert store.flows.take_archive_notification("w") == (None, None, "saved-session")
+    assert store.flows.take_archive_notification("w") is None
+
+
 def test_archive_is_visible_before_stop_receipt_and_only_original_worker_gets_thread(store):
     # Cancelling an in-flight executor retains its slot until a real stop receipt arrives.
     flow, job = running(store)
@@ -351,10 +362,10 @@ def test_archive_is_visible_before_stop_receipt_and_only_original_worker_gets_th
     assert detail.archived_at is not None and binding.released_at is None
     assert store.flows.get_active_flow(flow.repo, flow.issue_number) is None
     assert console.flows(q="is:active").items == []
-    assert store.flows.take_thread_archives("another-worker", 1) == []
-    assert store.flows.take_thread_archives("w", 1) == [thread]
+    assert store.flows.take_archive_notification("another-worker") is None
+    assert store.flows.take_archive_notification("w") == (flow.id, attempt.id, thread)
     control.cancel(store.flows.get_flow(flow.id))
-    assert store.flows.take_thread_archives("w", 1) == []
+    assert store.flows.take_archive_notification("w") is None
     assert store.stops.pending("w") == stop
     assert store.flows.get_flow_execution(flow.id) == binding
     assert store.jobs.get_job(job.id) == job_before

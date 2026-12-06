@@ -92,7 +92,7 @@ async def test_ci_failure_reaches_worker_only_for_current_head(
     with store.flows.locked(flow.id) as locked:
         assert AgentInputStore(locked.database).take(locked.flow) == ["Later message"]
     assert store.assignments.start_assignment(job.id, replay.attempt_id, "worker-a", "revision", "epoch")
-    subject.mark_started(job, replay, "worker-a")
+    subject.mark_started(job, "worker-a")
     assert await apply_result(subject, job, verified_result(replay)) is JobState.DONE
     # A controller restart can observe the very same failed run after the agent finished.
     await scanner._check(check)
@@ -110,7 +110,7 @@ async def test_manual_ci_retry_after_head_change_uses_only_owner_input(store, co
     task = await subject.prepare(job)
     assert isinstance(task, RevisionTask)
     assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "revision", "epoch")
-    subject.mark_started(job, task, "worker-a")
+    subject.mark_started(job, "worker-a")
     service = ControlService(database=store.database)
     if note:
         service.append_agent_task(flow.id, note, "retry-note")

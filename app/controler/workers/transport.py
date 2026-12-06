@@ -11,7 +11,7 @@ from fastapi import WebSocketDisconnect
 from loguru import logger
 from pydantic import ValidationError
 
-from app.communication.session import Session, SessionOverflow, Transport
+from app.communication.session import Session, SessionClosed, SessionOverflow, Transport
 from app.contracts.protocol import (
     ProtocolError,
     Register,
@@ -43,7 +43,10 @@ class _SocketTransport:
         await self.socket.send_text(data)
 
     async def receive_text(self) -> str:
-        return await self.socket.receive_text()
+        try:
+            return await self.socket.receive_text()
+        except WebSocketDisconnect as error:
+            raise SessionClosed(str(error) or type(error).__name__) from error
 
     async def close(self, code: int = 1000) -> None:
         try:

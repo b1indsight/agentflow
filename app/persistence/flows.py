@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -10,7 +9,6 @@ from datetime import datetime, timedelta
 
 from psycopg.rows import class_row
 
-from app.contracts.conversation import AMP_THREAD_PATTERN
 from app.domain.branches import flow_base_branch
 from app.domain.flow_policy import (
     LEDGER_COLUMNS,
@@ -416,26 +414,30 @@ class FlowStore(Repository):
         self.transition(flow, FlowEvent.ATTEMPT_ARCHIVED, now=flow.archived_at)
         attempts = AttemptStore(self._db)
         attempt = attempts.get_current_attempt(flow)
-        self.queue_thread_archive(attempts.session_worker(attempt.id), attempt.codex_session_id)
+        self.queue_archive_notification(attempts.session_worker(attempt.id), flow.id, attempt.id, attempt.codex_session_id)
         self.release_flow_execution(flow.id)
 
-    def queue_thread_archive(self, worker: str | None, session: str | None) -> None:
-        if worker and session and re.fullmatch(AMP_THREAD_PATTERN, session):
-            with self._db.connection() as connection:
-                connection.execute(
-                    "INSERT INTO amp_thread_archives(worker_id,thread_id) VALUES(%s,%s) ON CONFLICT DO NOTHING",
-                    (worker, session),
-                )
-
-    def take_thread_archives(self, worker: str, limit: int) -> list[str]:
-        """Consume best-effort commands on dispatch; no worker ACK gates business state."""
+    def queue_archive_notification(
+        self, worker: str | None, flow_id: int, attempt_id: int, session_id: str | None,
+    ) -> None:
+        """Record the lifecycle event for its worker, including any known session."""
+        if worker is None:
+            return
         with self._db.connection() as connection:
-            rows = connection.execute(
-                "DELETE FROM amp_thread_archives WHERE worker_id=%s AND thread_id IN"
-                " (SELECT thread_id FROM amp_thread_archives WHERE worker_id=%s LIMIT %s FOR UPDATE SKIP LOCKED)"
-                " RETURNING thread_id", (worker, worker, limit),
-            ).fetchall()
-        return [row["thread_id"] for row in rows]
+            connection.execute(
+                "INSERT INTO worker_flow_archives(worker_id,flow_id,attempt_id,session_id)"
+                " VALUES(%s,%s,%s,%s) ON CONFLICT DO NOTHING", (worker, flow_id, attempt_id, session_id),
+            )
+
+    def take_archive_notification(self, worker: str) -> tuple[int | None, int | None, str | None] | None:
+        """Consume one best-effort event on dispatch, including pending pre-upgrade events."""
+        with self._db.connection() as connection:
+            row = connection.execute(
+                "DELETE FROM worker_flow_archives WHERE id=(SELECT id FROM worker_flow_archives"
+                " WHERE worker_id=%s ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED)"
+                " RETURNING flow_id,attempt_id,session_id", (worker,),
+            ).fetchone()
+        return (row["flow_id"], row["attempt_id"], row["session_id"]) if row else None
 
     def observe_archived_merge(
         self, flow_id: int, attempt_id: int, merge: PullRequestMerge, *, origin: str

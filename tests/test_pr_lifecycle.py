@@ -433,7 +433,7 @@ async def test_close_during_capability_preparation_never_dispatches(store, pendi
     monkeypatch.setattr(Installation, "create_push_capability", close_before_return)
     runtime = server_runtime(github=github, clock=store.now)
     handler = server_callbacks(runtime, "worker-a", "epoch")
-    prepared = await handler._prepare_assignment(job, "token")
+    prepared = await handler.assignment_source.prepare(job, "token")
     assert prepared is JobState.DONE
     assert store.jobs.get_job(job.id).started_at is None
     assert store.flows.get_flow_execution(flow.id).released_at is None
@@ -444,7 +444,7 @@ async def test_inflight_revision_is_acknowledged_without_reopening_closed_delive
 ):
     flow, job, task, github, subject = pending_revision
     assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "token", "epoch")
-    subject.mark_started(job, task, "worker-a")
+    subject.mark_started(job, "worker-a")
     github.sha = "revision"
     remote = GitHub(flow, head_sha="revision")
     async def observe_remote(pr):

@@ -16,6 +16,7 @@ from typing import IO, Protocol
 from loguru import logger
 from pydantic import JsonValue
 from websockets.asyncio.client import connect
+from websockets.exceptions import ConnectionClosed
 
 from app.communication.dispatch import SessionCallbacks
 from app.communication.gateway import Gateway
@@ -58,6 +59,7 @@ from app.domain.models import CodingBackend
 from app.inference.transport import InferenceProtocolError, WorkerInferenceCallbacks
 from app.worker.agy import AgyAgent
 from app.worker.amp import AmpCodingAgent
+from app.worker.amp.archive import AmpThreadArchives
 from app.worker.codex import CodexAgent
 from app.worker.coding_agent import CodingAgent
 from app.worker.config import WorkerSettings
@@ -108,7 +110,10 @@ class WebSocketTransport:
         await self.connection.send(data)
 
     async def receive_text(self) -> str:
-        raw = await self.connection.recv()
+        try:
+            raw = await self.connection.recv()
+        except ConnectionClosed as error:
+            raise SessionClosed(str(error)) from error
         return raw.decode() if isinstance(raw, bytes) else raw
 
     async def close(self, code: int = 1000) -> None:
@@ -584,7 +589,9 @@ class WorkerRuntime:
                     files = WorkerFileCallbacks(
                         session=session, resolve_file=self.resolve_file, root=self.settings.worker_root,
                     )
-                    callbacks.extend((business, files))
+                    archives = AmpThreadArchives(ready=lambda: state.ready)
+                    callbacks.extend((business, files, archives))
+                    cleanup.push_async_callback(archives.aclose)
                     cleanup.push_async_callback(business.aclose)
                     cleanup.push_async_callback(files.aclose)
                 cleanup.push_async_callback(inference.aclose)

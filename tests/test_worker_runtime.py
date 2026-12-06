@@ -26,6 +26,7 @@ from app.contracts.protocol import (
     parse_worker_message,
     result_header,
 )
+from app.controler.workflow.archive import take_archive_notification
 from app.domain.inference_models import InferenceError, InferenceMessage, InferenceTask
 from app.domain.models import CodingExecutionResult
 from app.worker.agy import AgyAgent
@@ -47,6 +48,44 @@ from tests.test_worker_client import (
 from tests.test_worker_session import _assignment
 from tests.worker_fixtures import run_worker
 from tests.worker_storage import kv_text
+
+
+async def test_amp_archive_notification_runs_without_workspace_assignment(store, tmp_path, monkeypatch):
+    # A late thread can arrive after the controller has already released the Flow.
+    thread = "T-01a15d70-eb3d-722c-9f6d-563dd65eb0a8"
+    # Both backends receive the same lifecycle fact. Only Amp has a thread to hide.
+    store.flows.queue_archive_notification("worker", 1, 2, "other-session")
+    other = take_archive_notification(store.flows, "worker")
+    assert other is not None and other.session_id == "other-session"
+    store.flows.queue_archive_notification("worker", 1, 2, thread)
+    notice = take_archive_notification(store.flows, "worker")
+    assert notice is not None
+    archived = asyncio.Event()
+
+    calls = []
+
+    async def archive(thread_id):
+        calls.append(thread_id)
+        archived.set()
+
+    monkeypatch.setattr(AmpCodingAgent, "archive_thread", archive)
+    runtime = WorkerRuntime(WorkerSettings(worker_id="worker", worker_token=SecretStr("secret"),
+                            worker_root=tmp_path, serve_ws_url="wss://unused"))
+    incoming = asyncio.Queue()
+    outgoing = asyncio.Queue()
+    driver = asyncio.create_task(run_worker(runtime, QueueConnection(outgoing, incoming)))
+    try:
+        async with asyncio.timeout(3):
+            assert isinstance(parse_worker_message(await outgoing.get()), Register)
+            await incoming.put(registered_message().model_dump_json())
+            await incoming.put(ServerMessage(
+                **message_header("epoch-1"), control=None, payload=[other, notice],
+            ).model_dump_json())
+            await archived.wait()
+            assert calls == [thread]
+    finally:
+        driver.cancel()
+        await asyncio.gather(driver, return_exceptions=True)
 
 
 async def test_embedded_worker_leaves_process_setup_to_the_host(tmp_path, caplog):

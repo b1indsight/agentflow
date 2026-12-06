@@ -191,7 +191,7 @@ async def prepared_initial(store: Store, recording_resources: None, request):
     assert isinstance(task, CodingTask)
     github.refs[task.branch] = "abc123"
     assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "token", "epoch")
-    subject.mark_started(job, task, "worker-a")
+    subject.mark_started(job, "worker-a")
     request = FlowToolRequest(
         **call_header(), method="flow.open_pr",
         arguments=FlowToolArguments(

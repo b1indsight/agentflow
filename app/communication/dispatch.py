@@ -58,6 +58,7 @@ class Dispatcher[Incoming: Message]:
         self.published: Callable[[], None] | None = None
         self.poll: Callable[[], Awaitable[float | None]] | None = None
         self.before_item: Callable[[ToolCall | ToolResult, Incoming], Awaitable[None]] | None = None
+        self.disconnected: Callable[[Exception], Awaitable[None]] | None = None
         self.failed: Callable[[Exception], Awaitable[int]] | None = None
         self.closed: Callable[[], None] | None = None
         self.unrouted: Callable[[ToolCall, Incoming], Awaitable[None]] | None = None
@@ -178,6 +179,7 @@ class Dispatcher[Incoming: Message]:
         poll: Callable[[], Awaitable[float | None]] | None = None,
         before_item: Callable[[ToolCall | ToolResult, Incoming], Awaitable[None]] | None = None,
         failed: Callable[[Exception], Awaitable[int]] | None = None,
+        disconnected: Callable[[Exception], Awaitable[None]] | None = None,
         closed: Callable[[], None] | None = None,
         unrouted: Callable[[ToolCall, Incoming], Awaitable[None]] | None = None,
         rejected: Callable[[RejectedMessage], Ready] | None = None,
@@ -191,6 +193,7 @@ class Dispatcher[Incoming: Message]:
         self.published, self.poll = published, poll
         self.before_item = before_item
         self.failed, self.closed = failed, closed
+        self.disconnected = disconnected
         self.unrouted, self.rejected = unrouted, rejected
         self._configured = True
 

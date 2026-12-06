@@ -144,7 +144,7 @@ async def thread_revision(store, request, thread_resources):
     task = await subject.prepare(job)
     assert isinstance(task, RevisionTask)
     assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "token", "epoch")
-    subject.mark_started(job, task, "worker-a")
+    subject.mark_started(job, "worker-a")
     github.sha = "baseline" if mode == "noop" else "revision"
     addressed, deferred = [], []
     for item in task.feedback:
@@ -457,7 +457,7 @@ async def test_next_revision_combines_valid_historical_coverage_on_the_same_pr(
     assert task.expected_head_sha == "revision" and task.session_id == "old-session"
     assert [f.github_id for f in task.feedback] == [2, 3]
     assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "token", "epoch")
-    subject.mark_started(job, task, "worker-a")
+    subject.mark_started(job, "worker-a")
     github.sha = "revision2"
 
     async def lineage(repo, base, head):

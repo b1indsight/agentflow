@@ -7,7 +7,7 @@ import pytest
 from app.communication.dispatch import Dispatcher
 from app.communication.gateway import Gateway
 from app.communication.session import SessionClosed
-from tests.test_communication_session import Packet, Socket, make_session
+from tests.test_communication_session import Packet, Socket, event, make_session, packet
 
 
 class ClosingSocket(Socket):
@@ -191,3 +191,37 @@ async def test_unhandled_driver_failure_closes_as_internal_error(handling):
         assert gateway.get('peer') is None
     finally:
         await gateway.close()
+
+@pytest.mark.parametrize("transport_lost", [True, False])
+async def test_transport_disconnect_and_application_io_error_reach_distinct_hooks(transport_lost):
+    # Both can originate as ConnectionError; a failing dependency is not a peer disconnect.
+    disconnected = AsyncMock()
+    failed = AsyncMock(return_value=1013)
+    socket = ClosingSocket()
+    session = make_session(socket)
+
+    class Callbacks:
+        def bind(self, routes):
+            routes.configure(opened=self.opened, message_scope=lambda _: nullcontext(),
+                             unmatched_reply=AsyncMock(), validation_error=AsyncMock(),
+                             disconnected=disconnected, failed=failed)
+
+        async def opened(self):
+            if transport_lost:
+                await socket.incoming.put(ConnectionError("peer lost"))
+                return
+
+            def verify_assignment():
+                raise ConnectionError("storage unavailable")
+
+            await session.send(packet(event()), is_current=verify_assignment)
+
+    await Gateway().serve("peer", session, Callbacks(), replace=False)
+    if transport_lost:
+        disconnected.assert_awaited_once()
+        failed.assert_not_awaited()
+        assert socket.codes == [1000]
+    else:
+        failed.assert_awaited_once()
+        disconnected.assert_not_awaited()
+        assert socket.codes == [1013]

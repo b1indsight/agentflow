@@ -11,10 +11,10 @@ from app.contracts.protocol import (
     AcceptResultArguments,
     AcceptResultRequest,
     AcceptResultResponse,
-    Assignment,
     AssignmentArguments,
     CodingResult,
     ConversationResult,
+    ExecuteRequest,
     ExecuteResult,
     ExecutionIdentity,
     Failed,
@@ -153,14 +153,14 @@ class ScriptedSocket:
 
     async def send_text(self, data):
         self.sent.append(data)
-        if any(isinstance(item, Assignment) for item in parse_server_message(data).payload):
+        if any(isinstance(item, ExecuteRequest) for item in parse_server_message(data).payload):
             self.assignment_sent.set()
 
     def assignment(self) -> tuple[AssignmentArguments, str]:
         for raw in self.sent:
             message = parse_server_message(raw)
             for item in message.payload:
-                if isinstance(item, Assignment):
+                if isinstance(item, ExecuteRequest):
                     assert message.connection_epoch is not None
                     return item.arguments, message.connection_epoch
         raise AssertionError("assignment not sent")
@@ -210,7 +210,7 @@ async def test_claim_and_start_advance_the_overview_version(store, queued_coding
     claimed = console.detail(flow.id)
     assert claimed.state_version > queued.state_version
     assert claimed.action == "coding:running" and "等待 Worker 确认开始" in claimed.reason
-    _, token, preparing = callbacks.preparing[job.id]
+    (token, (_, preparing)), = callbacks.assignment_source.pending.items()
     await preparing
     await callbacks.poll()
     started = Started(**call_header(), method="server.execution_started",
@@ -236,7 +236,7 @@ async def test_gateway_authorizes_dispatch_after_preparation(store, queued_codin
     monkeypatch.setattr(handler.coordinator, "prepare_for_assignment", reassigned)
     await serve_worker(socket, serve=handler.serve_worker_session,
                        worker_tokens={"worker-1": "worker-secret"})
-    assert not any(isinstance(item, Assignment) for item in sent_items(socket.sent))
+    assert not any(isinstance(item, ExecuteRequest) for item in sent_items(socket.sent))
     persisted = required(store.jobs.get_job(queued_coding[1].id))
     assert persisted.started_at is None and persisted.dispatch_authorized_at is None
     assert persisted.assignment_token == "reassigned-token"
@@ -543,9 +543,12 @@ async def test_only_successful_execution_message_refreshes_its_deadline(server_r
     routes = Dispatcher[WorkerMessageUnion]()
     history = ConversationResult(**result_header("1" * 32), method="worker.history", error="query_busy")
 
+    callbacks.session.set_receive_timeout(45)
+    deadline = callbacks.session.receive_deadline
+
     async def handle_started(item, message):
         await routes.route(worker_message(history, epoch="epoch")).run()
-        assert callbacks.receive_deadline == 0
+        assert callbacks.session.receive_deadline == deadline
         if fail:
             raise ValueError("handler failed")
 
@@ -558,10 +561,10 @@ async def test_only_successful_execution_message_refreshes_its_deadline(server_r
     if fail:
         with pytest.raises(ValueError, match="handler failed"):
             await reaction.run()
-        assert callbacks.receive_deadline == 0
+        assert callbacks.session.receive_deadline == deadline
     else:
         await reaction.run()
-        assert callbacks.receive_deadline > asyncio.get_running_loop().time()
+        assert callbacks.session.receive_deadline > deadline
 
 
 @pytest.mark.parametrize("batch", ["started", "heartbeat", "wrong_epoch", "ack", "reversed"])
@@ -812,32 +815,30 @@ async def test_split_result_acceptance_orders_same_flow_successor_after_ack(stor
     routes.freeze()
     callbacks.on_published()
     await callbacks.on_opened()
-    job = required(store.assignments.assign_job("worker-1", "token", "epoch"))
-    arguments = await callbacks.coordinator.prepare_for_assignment(job, "worker-1", "token", "epoch")
-    await callbacks._on_prepared(job, "token", arguments)
+    await callbacks.poll()
+    (token, (job, preparing)), = callbacks.assignment_source.pending.items()
+    await preparing
+    await callbacks.poll()
     started = Started(**call_header(), method="server.execution_started",
-                      arguments=ExecutionIdentity(job_id=job.id, assignment_token="token"))
+                      arguments=ExecutionIdentity(job_id=job.id, assignment_token=token))
     await callbacks.on_started(started, worker_message(started, epoch="epoch"))
-    terminal, accept = terminal_items(Failed(job_id=job.id, assignment_token="token", error="failed"))
+    terminal, accept = terminal_items(Failed(job_id=job.id, assignment_token=token, error="failed"))
     await callbacks.on_result(terminal, worker_message(terminal, epoch="epoch"))
     assert required(store.jobs.get_job(job.id)).result_applied_at is not None
     assert ControlService(database=store.database).retry(queued_coding[0])
     report_settled(store, job.id, epoch="epoch")
-    following = required(store.assignments.assign_job("worker-1", "next", "epoch"))
-    preparation = asyncio.create_task(callbacks.coordinator.prepare_for_assignment(
-        following, "worker-1", "next", "epoch",
-    ))
+    await callbacks.poll()
+    (following_token, (following, preparation)), = callbacks.assignment_source.pending.items()
     await preparation
-    callbacks.preparing[following.id] = following, "next", preparation
     try:
         await callbacks.poll()
-        assert following.id in callbacks.preparing and following.id not in callbacks.current
+        assert following_token in callbacks.assignment_source.pending and following.id not in callbacks.current
         assert required(store.jobs.get_job(following.id)).dispatch_authorized_at is None
         await callbacks.on_accept_result(accept, worker_message(accept, epoch="epoch"))
         await callbacks.poll()
         sent = [item for call in callbacks.session.send.call_args_list for item in call.args[0].payload]
-        assert [type(item) for item in sent] == [Assignment, AcceptResultResponse, Assignment]
-        assert set(callbacks.current) == {following.id} and not callbacks.preparing
+        assert [type(item) for item in sent] == [ExecuteRequest, AcceptResultResponse, ExecuteRequest]
+        assert set(callbacks.current) == {following.id} and not callbacks.assignment_source.pending
         assert required(store.jobs.get_job(following.id)).dispatch_authorized_at is not None
     finally:
         await callbacks.aclose()

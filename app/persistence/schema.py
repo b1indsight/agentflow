@@ -367,8 +367,22 @@ COLUMN_ADDITIONS = {
     ("runtime_settings", "models"): "ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS models JSONB NOT NULL DEFAULT '{}'::jsonb",
     ("runtime_settings", "agy_model"): "ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS agy_model TEXT",
     ("runtime_settings", "agy_effort"): "ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS agy_effort TEXT",
+    # Keep the v42 declaration for the updater's live-column preservation check.
     ("amp_thread_archives", "thread_id"): "CREATE TABLE IF NOT EXISTS amp_thread_archives ("
         "worker_id TEXT NOT NULL, thread_id TEXT NOT NULL, PRIMARY KEY(worker_id,thread_id))",
+    ("worker_flow_archives", "attempt_id"): """
+        CREATE TABLE IF NOT EXISTS worker_flow_archives (
+            id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+            worker_id TEXT NOT NULL, flow_id BIGINT, attempt_id BIGINT, session_id TEXT,
+            CHECK ((flow_id IS NULL) = (attempt_id IS NULL)),
+            CHECK (flow_id IS NOT NULL OR session_id IS NOT NULL)
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS worker_flow_archive_identity
+            ON worker_flow_archives(worker_id, COALESCE(attempt_id, 0), md5(COALESCE(session_id, '')));
+        WITH pending AS (DELETE FROM amp_thread_archives RETURNING worker_id, thread_id)
+        INSERT INTO worker_flow_archives(worker_id, session_id)
+            SELECT worker_id, thread_id FROM pending ON CONFLICT DO NOTHING;
+    """,
     ("flows", "child_flow_id"): "ALTER TABLE flows ADD COLUMN IF NOT EXISTS child_flow_id BIGINT REFERENCES flows(id)",
     ("flow_input_images", "ref"): "CREATE TABLE IF NOT EXISTS flow_input_images ("
         "flow_id BIGINT NOT NULL REFERENCES flows(id) ON DELETE CASCADE, ref TEXT NOT NULL,"

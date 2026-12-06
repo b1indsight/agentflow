@@ -11,11 +11,9 @@ from app.contracts.protocol import (
     FlowToolErrorKind,
     FlowToolRequest,
     FlowToolResponse,
-    ServerMessage,
     ServerMessageUnion,
     ToolCall,
     WorkerMessageUnion,
-    message_header,
     result_header,
 )
 from app.controler.workers.errors import ProtocolViolation
@@ -57,7 +55,7 @@ class ServerFlowCallbacks:
             result = FlowSearchResult(**result_header(item.message_id), method=item.method, error="assignment stopping")
         else:
             result = await asyncio.to_thread(self.tools.search, item, worker_id=self.worker_id, connection_epoch=self.epoch)
-        await self.session.send(ServerMessage(**message_header(self.epoch), control=None, payload=[result]))
+        await self.session.send_payload(result)
 
     def _validate_tool(self, item: FlowToolRequest) -> None:
         args = item.arguments
@@ -73,8 +71,8 @@ class ServerFlowCallbacks:
         result = await self.tools.execute(
             item, worker_id=self.worker_id, connection_epoch=self.epoch
         )
-        await self.session.send(
-            ServerMessage(**message_header(self.epoch), control=None, payload=[result]),
+        await self.session.send_payload(
+            result,
             is_current=lambda: not self.is_stopping(item.arguments.job_id),
         )
 
@@ -91,7 +89,7 @@ class ServerFlowCallbacks:
             error="unregistered Flow tool",
             error_kind=FlowToolErrorKind.INVALID_REQUEST,
         )
-        await self.session.send(
-            ServerMessage(**message_header(self.epoch), control=None, payload=[result]),
+        await self.session.send_payload(
+            result,
             is_current=lambda: not self.is_stopping(item.arguments.job_id),
         )

@@ -7,9 +7,9 @@ from app.contracts.protocol import (
     AcceptResultArguments,
     AcceptResultRequest,
     AcceptResultResponse,
-    Assignment,
     CodingResult,
     CodingTask,
+    ExecuteRequest,
     ExecuteResult,
     ExecutionIdentity,
     FlowToolArguments,
@@ -98,7 +98,7 @@ def test_real_asgi_websocket_completes_a_postgresql_job(
                         inventory=inventory(), recoveries=[], inventory_complete=True,
                     ).model_dump_json())
                     continue
-                assert isinstance(item, Assignment) and ready
+                assert isinstance(item, ExecuteRequest) and ready
                 assignment, epoch = item, message.connection_epoch
         assert epoch is not None
         work = assignment.arguments

@@ -13,10 +13,10 @@ from app.contracts.protocol import (
     AcceptResultResponse,
     AcceptStop,
     AcceptStopArguments,
-    Assignment,
     AssignmentArguments,
     CodingResult,
     CodingTask,
+    ExecuteRequest,
     ExecutionStopped,
     Failed,
     FlowToolArguments,
@@ -637,7 +637,7 @@ async def test_stop_without_ack_reuses_workspace_and_reconnect_ack_preserves_new
             if any(isinstance(item, StopAccepted) for item in message.payload):
                 await super().send_text(raw)  # Replayed ACKs must be journal-only and idempotent.
             if any(
-                isinstance(item, Assignment) and item.arguments.flow_id == flows[1].id
+                isinstance(item, ExecuteRequest) and item.arguments.flow_id == flows[1].id
                 for item in message.payload
             ):
                 successor_dispatched.set()
