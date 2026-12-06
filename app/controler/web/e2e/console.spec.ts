@@ -622,20 +622,90 @@ test("resizing the sidebar keeps long Inbox titles within two lines", async ({
   await divider.press("ArrowLeft");
   await expect(rail).toHaveCSS("width", "346px");
 
-  const title = rail.locator(".flow-tab-title").first();
-  const lines = await title.evaluate(
-    (el) => el.clientHeight / parseFloat(getComputedStyle(el).lineHeight),
+  const modifiedArrowHandled = await divider.evaluate(
+    (el) =>
+      !el.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "ArrowLeft",
+          altKey: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      ),
   );
-  expect(lines).toBeCloseTo(2, 1);
-  await expect(title).toHaveAttribute("title", item.title);
-  await expect(rail.locator(".meta").first()).toBeVisible();
-  await rail.screenshot({ path: `${artifactRoot}/sidebar-clamp-desktop.png` });
+  expect(modifiedArrowHandled).toBe(false);
+  await page.mouse.move(x + 84, 120);
+  await page.mouse.down();
+  await page.mouse.move(0, 120);
+  await page.mouse.up();
+  await expect(rail).toHaveCSS("width", "225px");
+  const scroll = (await rail.locator(".rail-scroll").boundingBox())!;
+  expect(scroll.x + scroll.width).toBeLessThanOrEqual(
+    (await divider.boundingBox())!.x,
+  );
 
-  await page.setViewportSize({ width: 390, height: 844 });
-  await page.locator(".mobile-nav").click();
-  await expect(rail).toHaveCSS("width", "280px");
-  await expect(divider).toBeHidden();
-  await rail.screenshot({ path: `${artifactRoot}/sidebar-clamp-mobile.png` });
+  for (const layout of ["desktop", "mobile"]) {
+    if (layout === "mobile") {
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.locator(".mobile-nav").click();
+      await expect(rail).toHaveCSS("width", "280px");
+      await expect(divider).toBeHidden();
+    }
+    const row = rail.locator(".rail-inbox .flow-tab").first();
+    const title = row.locator(".flow-tab-title");
+    const lines = await title.evaluate(
+      (el) => el.clientHeight / parseFloat(getComputedStyle(el).lineHeight),
+    );
+    expect(lines).toBeCloseTo(2, 1);
+    await expect(title).toHaveAttribute("title", item.title);
+    const bounds = (await row.boundingBox())!;
+    for (const part of [title, row.locator(".meta")]) {
+      const box = (await part.boundingBox())!;
+      expect(box.x).toBeGreaterThanOrEqual(bounds.x);
+      expect(box.x + box.width).toBeLessThanOrEqual(bounds.x + bounds.width);
+      expect(box.y + box.height).toBeLessThanOrEqual(bounds.y + bounds.height);
+    }
+    await rail.screenshot({
+      path: `${artifactRoot}/sidebar-clamp-${layout}.png`,
+    });
+  }
+});
+
+test("only the touch that starts a sidebar drag can resize it", async ({
+  page,
+}) => {
+  // A second finger on the divider gets implicit pointer capture in Chromium.
+  await mockFlows(page, () => [blockedFlow]);
+  await page.goto("/#flow/42/overview");
+  const divider = page.getByRole("separator", { name: "调整侧栏宽度" });
+  const box = (await divider.boundingBox())!;
+  const first = { id: 1, x: box.x + box.width / 2, y: 80 };
+  const second = { ...first, id: 2, y: 120 };
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send("Input.dispatchTouchEvent", {
+    type: "touchStart",
+    touchPoints: [first],
+  });
+  await cdp.send("Input.dispatchTouchEvent", {
+    type: "touchStart",
+    touchPoints: [first, second],
+  });
+  second.x += 70;
+  await cdp.send("Input.dispatchTouchEvent", {
+    type: "touchMove",
+    touchPoints: [first, second],
+  });
+  await expect(divider).toHaveAttribute("aria-valuenow", "262");
+  first.x += 40;
+  await cdp.send("Input.dispatchTouchEvent", {
+    type: "touchMove",
+    touchPoints: [first, second],
+  });
+  await expect(divider).toHaveAttribute("aria-valuenow", "302");
+  await cdp.send("Input.dispatchTouchEvent", {
+    type: "touchEnd",
+    touchPoints: [],
+  });
 });
 
 test("switching flows keeps navigation stable while only the detail panel loads or fails", async ({

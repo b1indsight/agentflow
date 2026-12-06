@@ -311,6 +311,96 @@ function Board({
   );
 }
 
+function ResizableRail({
+  rail,
+  nav,
+  collapsed,
+  children,
+}: {
+  rail: React.RefObject<HTMLElement | null>;
+  nav: boolean;
+  collapsed: boolean;
+  children: ReactNode;
+}) {
+  const [railWidth, setRailWidth] = useState(() => positions.get("rail-width"));
+  const [compact, setCompact] = useState(
+    () => matchMedia("(max-width: 1100px)").matches,
+  );
+  useEffect(() => {
+    const query = matchMedia("(max-width: 1100px)");
+    const update = () => setCompact(query.matches);
+    query.addEventListener("change", update);
+    return () => query.removeEventListener("change", update);
+  }, []);
+  const width = railWidth ?? (compact ? 225 : 262);
+  const minWidth = 225;
+  const maxWidth = 400;
+  const drag = useRef<{ pointerId: number; offset: number } | null>(null);
+  function resizeRail(value: number) {
+    const next = Math.min(maxWidth, Math.max(minWidth, Math.round(value)));
+    positions.set("rail-width", next);
+    setRailWidth(next);
+  }
+  useEffect(() => {
+    if (collapsed) drag.current = null;
+  }, [collapsed]);
+  return (
+    <aside
+      ref={rail}
+      id="flow-navigation"
+      style={{ "--rail-width": `${width}px` } as CSSProperties}
+      className="rail"
+      aria-label="Flow 导航"
+      role={nav ? "dialog" : undefined}
+      aria-modal={nav || undefined}
+    >
+      {children}
+      {!collapsed && (
+        <div
+          className="rail-divider"
+          role="separator"
+          tabIndex={0}
+          aria-label="调整侧栏宽度"
+          aria-controls="flow-navigation"
+          aria-orientation="vertical"
+          aria-valuemin={minWidth}
+          aria-valuemax={maxWidth}
+          aria-valuenow={width}
+          aria-valuetext={`${width} 像素`}
+          onPointerDown={(event) => {
+            if (!event.isPrimary || event.button !== 0 || drag.current) return;
+            drag.current = {
+              pointerId: event.pointerId,
+              offset: event.clientX - width,
+            };
+            event.currentTarget.setPointerCapture(event.pointerId);
+          }}
+          onPointerMove={(event) => {
+            if (drag.current?.pointerId === event.pointerId)
+              resizeRail(event.clientX - drag.current.offset);
+          }}
+          onLostPointerCapture={(event) => {
+            if (drag.current?.pointerId === event.pointerId)
+              drag.current = null;
+          }}
+          onKeyDown={(event) => {
+            if (
+              event.altKey ||
+              event.ctrlKey ||
+              event.metaKey ||
+              event.shiftKey ||
+              (event.key !== "ArrowLeft" && event.key !== "ArrowRight")
+            )
+              return;
+            event.preventDefault();
+            resizeRail(width + (event.key === "ArrowLeft" ? -16 : 16));
+          }}
+        />
+      )}
+    </aside>
+  );
+}
+
 function Detail({
   actions,
   id,
@@ -341,25 +431,6 @@ function Detail({
     ),
     [nav, setNav] = useState(false);
   const rail = useRef<HTMLElement>(null);
-  const [railWidth, setRailWidth] = useState(() => positions.get("rail-width"));
-  const [compact, setCompact] = useState(
-    () => matchMedia("(max-width: 1100px)").matches,
-  );
-  useEffect(() => {
-    const query = matchMedia("(max-width: 1100px)");
-    const update = () => setCompact(query.matches);
-    query.addEventListener("change", update);
-    return () => query.removeEventListener("change", update);
-  }, []);
-  const width = railWidth ?? (compact ? 225 : 262);
-  const minWidth = 225;
-  const maxWidth = 400;
-  const dragOffset = useRef(0);
-  function resizeRail(value: number) {
-    const next = Math.min(maxWidth, Math.max(minWidth, Math.round(value)));
-    positions.set("rail-width", next);
-    setRailWidth(next);
-  }
   useEffect(() => setNav(false), [id, refresh]);
   useEffect(() => {
     if (!nav) return;
@@ -396,15 +467,7 @@ function Detail({
     <div
       className={`detail-shell${collapsed ? " rail-collapsed" : ""}${nav ? " nav-open" : ""}`}
     >
-      <aside
-        ref={rail}
-        id="flow-navigation"
-        style={{ "--rail-width": `${width}px` } as CSSProperties}
-        className="rail"
-        aria-label="Flow 导航"
-        role={nav ? "dialog" : undefined}
-        aria-modal={nav || undefined}
-      >
+      <ResizableRail rail={rail} nav={nav} collapsed={collapsed}>
         <div className="rail-head">
           <button
             className="btn ghost back"
@@ -523,36 +586,7 @@ function Detail({
             );
           })}
         </nav>
-        {!collapsed && (
-          <div
-            className="rail-divider"
-            role="separator"
-            tabIndex={0}
-            aria-label="调整侧栏宽度"
-            aria-controls="flow-navigation"
-            aria-orientation="vertical"
-            aria-valuemin={minWidth}
-            aria-valuemax={maxWidth}
-            aria-valuenow={width}
-            aria-valuetext={`${width} 像素`}
-            onPointerDown={(event) => {
-              if (!event.isPrimary || event.button !== 0) return;
-              dragOffset.current = event.clientX - width;
-              event.currentTarget.setPointerCapture(event.pointerId);
-            }}
-            onPointerMove={(event) => {
-              if (event.currentTarget.hasPointerCapture(event.pointerId))
-                resizeRail(event.clientX - dragOffset.current);
-            }}
-            onKeyDown={(event) => {
-              if (event.key !== "ArrowLeft" && event.key !== "ArrowRight")
-                return;
-              event.preventDefault();
-              resizeRail(width + (event.key === "ArrowLeft" ? -16 : 16));
-            }}
-          />
-        )}
-      </aside>
+      </ResizableRail>
       <button
         className="mobile-shade"
         aria-label="关闭任务导航"

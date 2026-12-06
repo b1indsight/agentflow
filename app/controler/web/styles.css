@@ -966,6 +966,10 @@ svg {
   display: none;
 }
 @media (min-width: 761px) {
+  .rail-scroll {
+    /* Keep the scrollbar outside the divider's pointer target. */
+    margin-right: 4px;
+  }
   .rail-divider {
     display: block;
     position: absolute;
