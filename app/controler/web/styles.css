@@ -932,7 +932,8 @@ svg {
   position: relative;
 }
 .rail {
-  width: 262px;
+  position: relative;
+  width: var(--rail-width, 262px);
   flex-shrink: 0;
   background: var(--surface);
   border-right: 1px solid var(--line);
@@ -961,7 +962,33 @@ svg {
   border-radius: 0;
   box-shadow: none;
 }
+.rail-divider {
+  display: none;
+}
 @media (min-width: 761px) {
+  .rail-scroll {
+    /* Keep the scrollbar outside the divider's pointer target. */
+    margin-right: 4px;
+  }
+  .rail-divider {
+    display: block;
+    position: absolute;
+    inset-block: 0;
+    right: -4px;
+    width: 8px;
+    z-index: 2;
+    cursor: col-resize;
+    touch-action: none;
+    user-select: none;
+  }
+  .rail-divider:is(:hover, :focus-visible, :active)::after {
+    content: "";
+    display: block;
+    width: 2px;
+    height: 100%;
+    margin: auto;
+    background: var(--accent);
+  }
   .detail-shell.rail-collapsed .rail {
     width: 48px;
   }
@@ -1045,9 +1072,17 @@ svg {
   height: 6px;
 }
 .flow-tab .name {
+  min-width: 0;
+  overflow-wrap: anywhere;
   display: block;
   font-size: var(--text-nav);
   line-height: 1.45;
+}
+.flow-tab-title {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
 }
 .flow-tab .meta {
   display: block;
@@ -2665,15 +2700,15 @@ pre code {
   }
 }
 @media (max-width: 1100px) {
+  .rail {
+    width: var(--rail-width, 225px);
+  }
   .workspace-bar {
     gap: 12px;
     padding: 0 16px;
   }
   .card {
     padding: 16px 10px;
-  }
-  .rail {
-    width: 225px;
   }
   .detail-head {
     --head-inset: 25px;
