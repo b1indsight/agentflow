@@ -4,13 +4,22 @@ from __future__ import annotations
 
 from typing import Annotated, Literal, Self
 
-from pydantic import BaseModel, BeforeValidator, Field, StrictInt, TypeAdapter, model_validator
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    Field,
+    JsonValue,
+    StrictInt,
+    TypeAdapter,
+    model_validator,
+)
 
 from app.contracts.protocol import (
     ArchiveTask,
     ExecutionStopped,
     ProtocolModel,
     TerminalPayload,
+    terminal_content_digest,
     terminal_digest,
 )
 from app.domain.models import CodingBackend, WorkspaceBinding
@@ -37,6 +46,7 @@ class ExecutionRecord(ProtocolModel):
     state: Literal["received", "started", "succeeded", "failed"]
     result_digest: str | None = None
     terminal: TerminalPayload | None = None
+    acknowledged_terminal: dict[str, JsonValue] | None = None
     revision_phase: Literal["resume", "fallback"] | None = None
     fallback_consumed: bool = False
     invocations: list[AgentInvocationRecord] = Field(default_factory=list)
@@ -84,7 +94,14 @@ class ExecutionRecord(ProtocolModel):
             or self.terminal.type != self.state
         ):
             raise ValueError("journal result does not match its assignment, state or digest")
-        if self.terminal is None and (
+        if self.acknowledged_terminal is not None:
+            receipt = self.acknowledged_terminal
+            if ((not self.acknowledged and self.stopped is None) or self.terminal is not None or self.state != "succeeded"
+                    or receipt.get("type") != self.state or receipt.get("job_id") != self.job_id
+                    or receipt.get("assignment_token") != self.assignment_token
+                    or terminal_content_digest({"type": self.state, "result": receipt.get("result")}) != self.result_digest):
+                raise ValueError("acknowledged terminal does not match its settled execution")
+        elif self.terminal is None and (
             self.result_digest is not None or self.state in {"succeeded", "failed"}
         ):
             raise ValueError("terminal journal evidence is missing")

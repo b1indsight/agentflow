@@ -263,6 +263,11 @@ def terminal_digest(message: TerminalPayload) -> str:
         }
     else:
         payload = {"type": message.type, "error": message.error}
+    return terminal_content_digest(payload)
+
+
+def terminal_content_digest(payload: dict[str, object]) -> str:
+    """Hash serialized terminal content, independent of assignment or wire version."""
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode()).hexdigest()
 

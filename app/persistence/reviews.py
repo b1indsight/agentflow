@@ -294,9 +294,10 @@ class ReviewStore(Repository):
 
     def _claim(self, flow: Flow) -> ReviewBatch | None:
         flow_id, attempt_id = flow.id, flow.current_attempt_id
-        delivery = AttemptStore(self._db).get_delivery(flow_id)
-        if (attempt_id is None or delivery is None or delivery.state is not DeliveryState.OPEN
-                or AttemptStore(self._db).get_current_attempt(flow).awaiting_input):
+        if attempt_id is None:
+            return None
+        attempt = AttemptStore(self._db).get_current_attempt(flow)
+        if attempt.awaiting_input or attempt.delivery is None or attempt.delivery.state is not DeliveryState.OPEN:
             return None
         with self._db.connection() as connection:
             due = connection.execute(

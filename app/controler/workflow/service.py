@@ -12,11 +12,11 @@ from pluggy import PluginManager
 from app.contracts.input_images import attach_refs
 from app.contracts.protocol import CodingResult, CodingTask, Succeeded
 from app.contracts.receipts import decode_result_inbox
+from app.contracts.turn_content import coding_failure_status
 from app.controler.workflow.archive import verify_archive, verify_merge_notice
 from app.controler.workflow.attempts import AttemptService, reopened_branch
 from app.controler.workflow.creation import FlowService
 from app.controler.workflow.lifecycle import close_delivery, record_merge
-from app.controler.workflow.plans import coding_failure_status
 from app.domain.flow_policy import FlowEvent
 from app.domain.models import (
     WORKING_STATES,
@@ -355,37 +355,39 @@ class ControlService:
             return
         if failed:
             self.flows.using(tx).transition(flow, FlowEvent.RETRY_REQUESTED)
-            if failed.needs_pr_context:
-                self._retry_revision(tx, flow, failed, notes)
-            else:
-                previous = CodingTask.model_validate((failed.payload or {})["coding"])
-                status = failed.last_error or "Previous turn failed. Inspect the existing workspace."
-                AttemptService(tx).enqueue_coding(flow, branch=delivery.branch, payload={
-                    "owner_messages": [previous.task_content, status, *notes], "agent_task_request_id": request_id,
-                })
+            self._retry_pr_turn(tx, flow, failed, notes)
         else:
             AttemptService(tx).enqueue_coding(flow, branch=delivery.branch, payload={
                 "owner_messages": notes, "agent_task_request_id": request_id,
             })
 
-    def _retry_revision(self, tx: Database, flow: Flow, failed: Job, notes: list[str]) -> None:
+    def _retry_pr_turn(self, tx: Database, flow: Flow, failed: Job, notes: list[str]) -> None:
         payload = dict(failed.payload or {})
         if failed.coding_purpose == "code":
-            payload.pop("coding", None)  # Freeze a fresh retry assignment; keep the original receipt intact.
-            status = "上次修订未完成，请从当前工作区继续。"
-            uncalled = failed.dispatch_authorized_at is None and failed.started_at is None
-            if failed.result_payload is not None and failed.result_digest is not None:
-                terminal = decode_result_inbox(failed.result_payload, job_id=failed.id,
-                                               assignment_token=failed.assignment_token,
-                                               result_digest=failed.result_digest).terminal
-                if isinstance(terminal, Succeeded) and isinstance(terminal.result, CodingResult):
-                    result = terminal.result
-                    if result.exit_code:
-                        status = coding_failure_status(result)
-            if uncalled:
-                # A preflight failure never delivered these instructions to the conversation.
-                notes = [*payload.get("owner_messages", []), *notes]
-            payload.update(retry_status=status, instruction="\n\n".join(notes), owner_messages=notes)
+            frozen = payload.pop("coding", None)
+            if frozen:
+                # Keep each dispatched instruction once as prior context, without nesting retry prompts.
+                if "retry_context" in payload:
+                    payload["retry_context"] = "\n\n".join(filter(None, [
+                        payload["retry_context"], payload.get("instruction"),
+                    ]))
+                else:
+                    payload["retry_context"] = CodingTask.model_validate(frozen).task_content
+                payload["instruction"] = ""
+            prior = payload.get("instruction", "")
+            payload["instruction"] = "\n\n".join(filter(None, [prior, *notes]))
+            payload["owner_messages"] = [*payload.get("owner_messages", []), *notes]
+            if "retry_context" in payload:
+                status = "Previous turn did not finish."
+                if failed.result_payload is not None and failed.result_digest is not None:
+                    terminal = decode_result_inbox(
+                        failed.result_payload, job_id=failed.id,
+                        assignment_token=failed.assignment_token, result_digest=failed.result_digest,
+                    ).terminal
+                    if (isinstance(terminal, Succeeded) and isinstance(terminal.result, CodingResult)
+                            and terminal.result.exit_code):
+                        status = coding_failure_status(terminal.result)
+                payload["retry_status"] = status
         job = self.jobs.using(tx).enqueue_job(flow, JobKind.CODING, payload)
         if failed.has_review_batch:
             self.reviews.using(tx).retry(failed, job)
@@ -486,16 +488,15 @@ class ControlService:
                             "retry_delivery_merged", "a merged PR cannot retry coding or review jobs"
                         )
                     flows_tx.transition(fresh, FlowEvent.RETRY_REQUESTED)
-                    if failed_job is not None and failed_job.needs_pr_context:
+                    if kind is JobKind.CODING and failed_job is not None and not failed_job.needs_pr_context:
+                        execution = flows_tx.get_flow_execution(fresh.id)
+                        if execution is None or execution.released_at is not None or delivery is None:
+                            kind = JobKind.INITIAL
+                    if kind is JobKind.CODING and failed_job is not None and failed_job.continues_pr:
                         notes = (AgentInputStore(tx).take(fresh)
                                  if failed_job.coding_purpose != "answer" else [])
-                        self._retry_revision(tx, fresh, failed_job, notes)
+                        self._retry_pr_turn(tx, fresh, failed_job, notes)
                     else:
-                        if kind is JobKind.CODING:
-                            execution = flows_tx.get_flow_execution(fresh.id)
-                            if (execution is None or execution.released_at is not None
-                                    or delivery is None):
-                                kind = JobKind.INITIAL
                         payload = failed_job.payload if failed_job else None
                         if kind is JobKind.INITIAL:
                             if failed_job is not None or not AttemptService(tx).retry_failed_naming(fresh):

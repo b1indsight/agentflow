@@ -907,6 +907,40 @@ async def test_retry_delivers_owner_input_that_failed_before_agent_invocation(
     assert "local branch has unpublished commits" in followup.task_content
 
 
+async def test_console_retries_reconcile_previous_work_without_repeating_requests(
+    store, flow_ready_for_agent_task, recording_resources,
+):
+    flow = flow_ready_for_agent_task
+    service = ControlService(database=store.database)
+    github = RecordingGitHub()
+    github.pull_request = PullRequest(repo=flow.repo, number=17, state="open", head_branch="flow/7",
+                                      head_sha="abc123", head_repository=flow.repo, base_branch="main")
+    subject = coordinator(store, github)
+    original = "Increment the version once."
+    service.append_agent_task(flow.id, original, str(uuid4()))
+    for index in range(3):
+        job = store.assignments.assign_job("worker-1", str(index), "epoch")
+        task = await subject.prepare(job)
+        assert task.task_content.count(original) == 1
+        assert "/private/backend.stderr" not in task.task_content
+        if index:
+            assert task.task_content.count("Retry status:") == 1
+            assert "do not repeat completed changes" in task.task_content
+        if index == 2:
+            assert task.task_content.count("Check the changelog too.") == 1
+            break
+        assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-1", str(index), "epoch")
+        subject.mark_started(job, task, "worker-1")
+        failed = verified_result(task, exit_code=1, output=None, failure_stage="execution",
+                                 failure_detail="/private/backend.stderr")
+        assert await apply_result(subject, job, failed) is JobState.FAILED
+        report_settled(store, job.id, epoch="epoch")
+        if index == 0:
+            service.append_agent_task(flow.id, "Check the changelog too.", str(uuid4()))
+        else:
+            assert service.retry(store.flows.get_flow(flow.id))
+
+
 async def test_open_pr_wait_and_reply_keep_the_attempt_session_and_delivery(store, flow_ready_for_agent_task, recording_resources):
     flow = flow_ready_for_agent_task
     github = RecordingGitHub()

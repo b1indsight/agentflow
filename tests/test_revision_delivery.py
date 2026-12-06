@@ -173,7 +173,7 @@ class RevisionAgent:
         if self.behavior == "missing":
             raise SessionUnavailable("session not found before execution")
         if self.behavior == "timeout":
-            return CodingExecutionResult(session_id, "", 124)
+            return CodingExecutionResult(session_id, "", 124, failure_detail="/private/agent-diagnostic")
         if len(self.calls) == 1 and self.behavior in {"unpushed", "dirty", "push"}:
             (self.repo / "change.txt").write_text("revision\n")
             if self.behavior != "dirty":
@@ -191,6 +191,16 @@ class RevisionAgent:
         self.efforts.append(effort)
         self.calls.append(("start", context, prompt))
         return CodingExecutionResult("new-session", revision_output().model_dump_json(), 0)
+
+
+async def test_correction_keeps_backend_diagnostics_out_of_the_resumed_session(revision_workspace):
+    root, repo, task, secret, pool = revision_workspace
+    agent = RevisionAgent(repo, behavior="timeout")
+    result = await WorkerExecutor(root, agent, state=assigned_state(root, task, pool, secret),
+                                  worker_id="w", workspaces=pool).execute(task, secret, tool_caller=RecordingToolCaller())
+    assert result.failure_detail == "/private/agent-diagnostic"
+    _, _, correction = agent.calls[1]
+    assert "124" in correction and "execution" in correction and result.failure_detail not in correction
 
 
 @pytest.mark.parametrize("relationship", ["local-ahead", "remote-ahead", "diverged"])

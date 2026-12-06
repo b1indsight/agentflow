@@ -245,7 +245,7 @@ class WorkerExecution:
                for task in (self._execution, self._stop_task, self._shutdown_task)):
             return True
         record = self.state.load()
-        return bool(record is not None and record.terminal is None and record.stopped is None
+        return bool(record is not None and record.state in {"received", "started"} and record.stopped is None
                     and not (record.state == "received" and record.acknowledged))
 
     @property

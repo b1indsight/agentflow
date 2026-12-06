@@ -2,6 +2,8 @@
 
 当前 serve 与 worker 使用 wire protocol v43。所有 Flow 归档后，一起升级控制端与 worker，再接收新任务。新协议用一个编码 job 表示 agent 的一轮动作，归档作业及活动仍可查询。控制端启动时为 attempt 添加等待输入标志并更新控制台视图。[统一协议](../../app/contracts/protocol.py) · [实施记录](../plan/unify-coding-turns.md)
 
+worker 首次打开旧 SQLite 库时，在同一事务内把已确认的 v42 coding 和 revision 回执移到本地历史字段。原始回执、摘要和派发标识保留供核验；新任务仍使用 v43，未确认的旧回执应在升级前处理完。
+
 首次部署选择新数据库/schema 与新 worker root，serve/worker 固定到同一 commit/镜像 digest；
 空 schema 初始化为 v3；已有 v3 库启动时校验结构、应用[声明的增量](../../app/persistence/schema.py)，并在更新控制台视图时刷新旧的 `unknown` 操作投影，不补写历史账本。应用账号需具备相应 DDL 权限。未标记旧库须离线迁移；不要手工补版本标记。前置的[多工作区并发版本](../plan/worker-workspace-concurrency.md)仍须独立核验 workers 结构及物理位置迁移。
 

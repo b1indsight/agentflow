@@ -26,12 +26,13 @@ from app.contracts.result_models import (
     ThreadReplyEffect,
     unique_pull_request_receipt,
 )
+from app.contracts.turn_content import coding_failure_status
 from app.controler.config import ServerSettings
 from app.controler.workflow.archive import archive_plan, merge_notice_plan, verify_archive
 from app.controler.workflow.attempts import BRANCH_SLUG_PATTERN, AttemptService, reopened_branch
 from app.controler.workflow.effects import ResultEffects
 from app.controler.workflow.initial import initial_plan
-from app.controler.workflow.plans import coding_failure_status, failed_plan
+from app.controler.workflow.plans import failed_plan
 from app.controler.workflow.preparation import (
     AttemptTaskUnavailable,
     PreparationReadFailure,

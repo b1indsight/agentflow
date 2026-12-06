@@ -91,7 +91,8 @@ async def prepare_revision(
             or remote.state != "open" or remote.merged
             or remote.head_repository != flow.repo or remote.head_branch != delivery.branch)
         if not mismatch:
-            task_content = "" if retry_status is not None else await reads.task_content(job, flow, repository)
+            task_content = (payload.get("retry_context", "") if retry_status is not None
+                            else await reads.task_content(job, flow, repository))
     except GitHubError as exc:
         raise PreparationReadFailure(exc) from exc
     if mismatch:
@@ -146,11 +147,12 @@ async def prepare_revision(
                 and (messages := AgentInputStore(tx).take(fresh))):
             instruction = "\n\n".join(filter(None, [instruction, *messages]))
             current.payload = {
-                **current_payload, "owner_messages": [*current_payload.get("owner_messages", []), *messages],
+                **current_payload, "instruction": instruction,
+                "owner_messages": [*current_payload.get("owner_messages", []), *messages],
             }
         images = AgentInputStore(tx).images_for(flow.id, task_content + "\n" + instruction)
         if retry_status:
-            content = build_revision_retry_prompt(retry_status, instruction)
+            content = build_revision_retry_prompt(retry_status, instruction, task_content)
         else:
             content = build_revision_prompt(
                 task_content=task_content, repo=flow.repo, pr_number=number, branch=delivery.branch,

@@ -1,7 +1,39 @@
 """Render frozen review data as the text of one coding assignment."""
+import re
+
+from app.contracts.protocol import CodingResult
 from app.domain.context_models import ReviewContext
 from app.domain.jobs import CodingPurpose
 from app.domain.review_models import ReviewFeedback
+
+_PUBLIC_STAGES = {
+    "baseline", "binding", "bootstrap", "branch", "commit", "delivery", "discovery",
+    "execution", "push", "result", "session", "workspace",
+}
+# Only fixed Worker diagnostics (or the strictly numeric timeout) belong in chat or retry prompts.
+_PUBLIC_DETAILS = {
+    "local branch has unpublished commits", "checkout does not match the fetched coding baseline",
+    "local VCS state changed after revision preparation", "remote changed after revision preparation",
+    "unregistered workspace unexpectedly exists", "repository has uncommitted changes",
+    "remote branch is missing", "local commit does not match the remote branch",
+    "original coding session is missing", "original coding session is unavailable",
+    "invalid coding output", "missing strict revision output or session", "Amp execution output exceeded byte limit",
+    "Codex execution output exceeded byte limit", "Agy execution output exceeded byte limit",
+}
+
+
+def coding_failure_status(result: CodingResult) -> str:
+    """Describe a coding outcome without copying command stderr, URLs or native final messages."""
+    status = f"运行退出码 {result.exit_code}。"
+    stage, detail = result.failure_stage, result.failure_detail or ""
+    if stage is None or stage not in _PUBLIC_STAGES:
+        return status
+    if detail in _PUBLIC_DETAILS or re.fullmatch(
+        r"(?:Amp|Codex|Agy): no new stdout/stderr for [0-9]{1,6}(?:\.[0-9]{1,6})?s; execution timed out", detail,
+    ):
+        return f"{status}{stage}: {detail}"
+    return status + stage
+
 
 _PROGRESS_INSTRUCTION = (
     "At milestones during coding, briefly tell the user in the conversation what you found, "
@@ -42,13 +74,15 @@ def _revision_message(context: str, instruction: str) -> str:
     return message + (f"\n\n# Current request\n{instruction}" if instruction else "")
 
 
-def build_revision_retry_prompt(status: str, instruction: str) -> str:
-    """Continue the original conversation without replaying Judge or repository snapshots."""
+def build_revision_retry_prompt(status: str, instruction: str, previous_task: str = "") -> str:
+    """Distinguish previous instructions from new requests across repeated attempts to finish a turn."""
     parts = [
         f"Retry status: {status}",
-        ("Continue this revision in the existing checkout and PR. Preserve local and remote work "
-         "and reconcile any differences before an ordinary push. Do not force-push."),
+        ("Inspect the existing checkout and remote PR first. The previous task may already be partly "
+         "or fully delivered. Complete only outstanding work; do not repeat completed changes."),
     ]
+    if previous_task:
+        parts.append(f"# Previous task (check what has already been completed)\n{previous_task}")
     return _revision_message("\n\n".join(parts), instruction)
 
 

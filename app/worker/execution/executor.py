@@ -25,6 +25,7 @@ from app.contracts.protocol import (
     WorkspaceInitResult,
     WorkspaceInitTask,
 )
+from app.contracts.turn_content import coding_failure_status
 from app.domain.models import (
     CodingExecutionContext,
     CodingExecutionResult,
@@ -266,7 +267,7 @@ class WorkerExecutor:
                     if expired and mcp.last_result is None and mcp.input_request is None:
                         correction = PUSH_RENEWED
                     elif task.pr_number is not None:
-                        correction = (f"Completion check failed: {result.failure_detail}. Continue in this session. "
+                        correction = (f"Completion check failed: {coding_failure_status(result)}. Continue in this session. "
                                       "Preserve completed work and correct the result.")
                     else:
                         correction = build_initial_correction_prompt(

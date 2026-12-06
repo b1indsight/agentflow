@@ -20,10 +20,10 @@ class WorkerRootMismatch(ExecutionStateError):
 
 # Compound protocol values retain their typed JSON representation. Scalar fields
 # are ordinary SQL values so recovery queries can filter without decoding a journal.
-_COMPOUND = {"terminal", "invocations", "archive_task", "root_identity", "workspace", "stopped"}
+_COMPOUND = {"terminal", "acknowledged_terminal", "invocations", "archive_task", "root_identity", "workspace", "stopped"}
 _COLUMNS = """
     flow_id INTEGER PRIMARY KEY, job_id INTEGER NOT NULL, assignment_token TEXT NOT NULL,
-    state TEXT NOT NULL, result_digest TEXT, terminal TEXT, revision_phase TEXT,
+    state TEXT NOT NULL, result_digest TEXT, terminal TEXT, acknowledged_terminal TEXT, revision_phase TEXT,
     fallback_consumed INTEGER NOT NULL, invocations TEXT NOT NULL, archive_task TEXT,
     root_identity TEXT NOT NULL, acknowledged INTEGER NOT NULL, retire_after_ack INTEGER NOT NULL,
     cleanup_verified INTEGER NOT NULL, workspace TEXT, selected_repository TEXT,
@@ -61,7 +61,17 @@ def read_execution(row: sqlite3.Row, root: Path) -> ExecutionRecord:
 
 def _initialize(db: sqlite3.Connection) -> None:
     version = db.execute("PRAGMA user_version").fetchone()[0]
+    if version == 4:
+        return
     if version == 3:
+        # Retain settled evidence and the assignment fence outside the replayable terminal.
+        db.execute("ALTER TABLE executions ADD COLUMN acknowledged_terminal TEXT")
+        db.execute(
+            "UPDATE executions SET acknowledged_terminal=terminal, terminal=NULL"
+            " WHERE deleted=0 AND acknowledged=1 AND state='succeeded' AND archive_task IS NULL"
+            " AND json_extract(terminal,'$.result.kind') IN ('coding','revision')"
+        )
+        db.execute("PRAGMA user_version=4")
         return
     if version != 0:
         raise RuntimeError("unsupported worker database version")
@@ -70,7 +80,7 @@ def _initialize(db: sqlite3.Connection) -> None:
     db.execute("CREATE INDEX executions_active ON executions(flow_id) WHERE deleted=0")
     db.execute("CREATE TABLE file_links (handle TEXT PRIMARY KEY, backend TEXT NOT NULL, source TEXT NOT NULL)")
     db.execute("CREATE INDEX file_links_source ON file_links(source)")
-    db.execute("PRAGMA user_version=3")
+    db.execute("PRAGMA user_version=4")
 
 
 WORKER_ID = "worker/id"
@@ -95,7 +105,7 @@ def transaction(root: Path, *, write: bool = False) -> Iterator[sqlite3.Connecti
         os.close(fd)
     with closing(sqlite3.connect(path)) as db, db:
         db.row_factory = sqlite3.Row
-        initialize = db.execute("PRAGMA user_version").fetchone()[0] != 3
+        initialize = db.execute("PRAGMA user_version").fetchone()[0] != 4
         db.execute("BEGIN IMMEDIATE" if initialize or write else "BEGIN")
         if initialize:
             _initialize(db)
