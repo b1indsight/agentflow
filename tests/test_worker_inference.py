@@ -367,6 +367,18 @@ async def test_completed_inference_heartbeat_skips_renewal_but_dispatches_payloa
         second_call = await next_call(InferenceRequest)
         saved_first = store.jobs.get_job(first.id)
         saved_coding = store.jobs.get_job(coding.id)
+        session = server.gateway.get("worker-1").session
+        deadline = session.receive_deadline
+        saved_inference = store.jobs.get_job(second.id)
+        await outgoing.put(Heartbeat(**message_header(epoch), control="heartbeat", payload=[],
+            job_id=second.id, assignment_token=second_call.assignment_token).model_dump_json())
+        async with asyncio.timeout(3):
+            while session.receive_deadline == deadline:
+                await asyncio.sleep(.01)
+        assert session.receive_deadline > deadline
+        assert store.jobs.get_job(second.id).heartbeat_at > saved_inference.heartbeat_at
+        assert store.jobs.get_job(coding.id) == saved_coding
+
         heartbeat = Heartbeat(**message_header(epoch),
             control="heartbeat", job_id=first.id,
             assignment_token="wrong-token" if wrong_token else first_call.assignment_token,

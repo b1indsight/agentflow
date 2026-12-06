@@ -11,7 +11,7 @@ from pydantic import ValidationError
 
 from app.communication.dispatch import Dispatcher
 from app.communication.reactions import Ready
-from app.communication.session import Session, SessionOverflow, SessionTimeout
+from app.communication.session import Session, SessionOverflow
 from app.contracts.protocol import (
     MAX_PAYLOAD_ITEMS,
     AcceptResultRequest,
@@ -21,6 +21,7 @@ from app.contracts.protocol import (
     ExecutionTask,
     Failed,
     Heartbeat,
+    InferenceResult,
     Inventory,
     InventoryPage,
     MissingExecution,
@@ -121,7 +122,6 @@ class ServerCallbacks:
         self._seen_workspaces: set[str] = set()
         self._seen_recoveries: set[int] = set()
         self.registered = False
-        self.receive_deadline = 0.0
         self.disconnect_reason: str | None = None
         # Keep recent critical replies for retries and validation errors, not occupancy.
         self._sent: dict[str, AcceptResultResponse | StopAccepted | RecoveryRejected] = {}
@@ -208,7 +208,6 @@ class ServerCallbacks:
         )
 
     async def on_opened(self) -> None:
-        self.receive_deadline = asyncio.get_running_loop().time() + self.heartbeat_timeout
         await self._handle_inventory_page(self.register)
 
     async def _handle_inventory_page(self, page: InventoryPage) -> None:
@@ -270,6 +269,7 @@ class ServerCallbacks:
                 await self._reject_missing_journal(job_id)
 
         self.registered = True
+        self.session.set_receive_timeout(None)
         self.workers.worker_ready(self.worker_id, self.epoch, self.register.inference)
 
     def _report_workspace(self, item: WorkspaceInventory) -> None:
@@ -297,7 +297,6 @@ class ServerCallbacks:
         stop = StopExecution(**call_header(stop_call_id(fence)), method="worker.stop", arguments=fence)
         self.routes.expect_reply(stop, StopResult, self.on_stopped)
         await self._send(stop)
-        self.receive_deadline = asyncio.get_running_loop().time() + self.heartbeat_timeout
 
     def enqueue_message(self, message: ServerPayload) -> None:
         """Queue a completed payload for delivery on this connection."""
@@ -308,7 +307,8 @@ class ServerCallbacks:
         """Advance scheduling once; return an absolute receive/idle deadline to Session."""
         assert self.worker is not None
         if not self.registered:
-            return self.receive_deadline
+            self.session.set_receive_timeout(self.heartbeat_timeout)
+            return None
         while self._outbox:
             await self._send(self._outbox.popleft())
 
@@ -325,23 +325,18 @@ class ServerCallbacks:
             self.starting.add(job.id)
             self.routes.expect_reply(assignment, ExecuteResult, self.on_result)
             await self._send(assignment)
-            self.receive_deadline = asyncio.get_running_loop().time() + self.heartbeat_timeout
 
         if self.register.execute:
             await self.provisioning.poll()
             self.assignment_source.claim()
-        inference_started = await self.inference_slot.poll()
-        if inference_started and not self.current and not self.stopping:
-            self.receive_deadline = asyncio.get_running_loop().time() + self.heartbeat_timeout
+        await self.inference_slot.poll()
         now = asyncio.get_running_loop().time()
         until = now + self.poll_interval
         if self.assignment_source.renew_waiting_at is not None:
             until = min(until, self.assignment_source.renew_waiting_at)
-        if not self.current and self.inference_slot.current is None and not self.stopping:
-            return until
-        if now >= self.receive_deadline:
-            raise SessionTimeout("worker heartbeat timeout")
-        return min(self.receive_deadline, until)
+        active = self.current or self.inference_slot.current or self.stopping
+        self.session.set_receive_timeout(self.heartbeat_timeout if active else None)
+        return until
 
     def _flow_awaits_ack(self, flow_id: int | None) -> bool:
         return any(job.flow_id == flow_id for job, _, _ in self.current.values()) or any(
@@ -379,10 +374,9 @@ class ServerCallbacks:
 
     def should_refresh_deadline(self, message: WorkerMessageUnion) -> bool:
         """Decide liveness for an authorized, current message before handling its payload."""
-        if self.inference_slot.matches_heartbeat(message) and (self.current or self.stopping):
-            return False
         return message.control is not None or any(
-            item.execution() is not None and not isinstance(item, RenewPushCredential)
+            (item.execution() is not None and not isinstance(item, RenewPushCredential))
+            or (isinstance(item, InferenceResult) and self.inference_slot.matches_result(item))
             for item in message.payload
         )
 
@@ -404,7 +398,7 @@ class ServerCallbacks:
         if self._recovery_required:
             raise ProtocolViolation("critical protocol payload rejected; recovery required")
         if refresh:
-            self.receive_deadline = asyncio.get_running_loop().time() + self.heartbeat_timeout
+            self.session.record_peer_activity()
 
     async def on_message(self, message: WorkerMessageUnion) -> None:
         if isinstance(message, Inventory):

@@ -44,8 +44,8 @@ class WorkerInferenceSlot:
         self.current: Job | None = None
         self.cancelling = False
 
-    async def poll(self) -> bool:
-        """Advance this slot and report whether a new request was dispatched."""
+    async def poll(self) -> None:
+        """Advance the active inference or dispatch a new request to the idle slot."""
         current = self.current
         if current is not None:
             stored = self.jobs.get_job(current.id)
@@ -81,8 +81,6 @@ class WorkerInferenceSlot:
                     on_rejected=partial(self._inference_rejected, request),
                 )
                 await self.send(request)
-                return True
-        return False
 
     def matches_heartbeat(self, message: WorkerMessageUnion | RejectedMessage) -> bool:
         current = self.current
@@ -90,14 +88,18 @@ class WorkerInferenceSlot:
                 and message.job_id == current.id
                 and message.assignment_token == current.assignment_token)
 
+    def matches_result(self, item: InferenceResult) -> bool:
+        current = self.current
+        return (current is not None and current.id == item.job_id
+                and current.assignment_token == item.assignment_token
+                and current.inference is not None and current.inference.current_task is not None
+                and current.inference.current_task.request_id == item.reply_to)
+
     async def on_inference_result(
         self, item: InferenceResult, message: WorkerMessageUnion | None = None
     ) -> None:
         current = self.current
-        if (current is None or current.id != item.job_id
-                or current.assignment_token != item.assignment_token
-                or current.inference is None or current.inference.current_task is None
-                or current.inference.current_task.request_id != item.reply_to):
+        if not self.matches_result(item):
             return  # A late or foreign result cannot complete or release another slot.
         receipt = self.assignments.record_assignment_result(
             item.job_id, self.register.worker_id, item.assignment_token, self.epoch, item,

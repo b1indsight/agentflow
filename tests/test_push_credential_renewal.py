@@ -44,10 +44,11 @@ async def renew(runtime, job):
     session.start()
     try:
         # A renewal alone cannot extend liveness. Stop delivery has its own deadline.
-        deadline = callbacks.receive_deadline
+        session.set_receive_timeout(45)
+        deadline = session.receive_deadline
         async with callbacks.message_scope(message):
             await callbacks.renewals.on_request(call, message)
-        assert callbacks.receive_deadline == deadline
+        assert callbacks.session.receive_deadline == deadline
         if session._transport.sent.empty():
             assert await asyncio.wait_for(session.next_event(), 2) is None
             await routes.prepare()
@@ -182,7 +183,7 @@ async def test_slow_signer_does_not_block_sibling_heartbeat_renewal_or_stop(
     monkeypatch.setattr(callbacks, "on_opened", AsyncMock())
     callbacks.worker = store.workers.list_workers()[0]
     callbacks.registered = True
-    callbacks.receive_deadline = asyncio.get_running_loop().time() + 10
+    callbacks.session.set_receive_timeout(10)
     callbacks.current = {j.id: (j, j.assignment_token, None) for j in (first, second)}
     session = callbacks.session
     socket = session._transport

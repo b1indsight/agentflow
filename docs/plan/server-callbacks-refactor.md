@@ -17,10 +17,11 @@
 
 | 持有者 | 状态和职责 | 与 ServerCallbacks 的交接 |
 |---|---|---|
-| ServerCallbacks | 注册分页、库存和恢复核对，连接期限、出站队列、关键回复重放，以及普通执行的 current、starting、stopping、stopped。 | 驱动 poll 顺序，发送已授权的执行调用，接收启动、心跳、结果和停止确认。归档模块按 worker 提供通知，poll 负责发送。[连接驱动](../../app/controler/workers/callbacks.py#L307) |
+| ServerCallbacks | 注册分页、库存和恢复核对，出站队列、关键回复重放，以及普通执行的 current、starting、stopping、stopped。 | 驱动 poll 顺序，发送已授权的执行调用，接收启动、心跳、结果和停止确认。归档模块按 worker 提供通知，poll 负责发送。[连接驱动](../../app/controler/workers/callbacks.py#L307) |
+| Session | 接收期限和连接等待。 | ServerCallbacks 根据在途工作启停计时，并在接受有效消息后报告活动。 |
 | AssignmentSource | 已领取且正在准备的执行 Job、续租、准备结果和派发授权。 | 读取连接提供的同 Flow 确认状态，把可发送的 Job 和 Assignment 交给 poll。[领取与授权](../../app/controler/workers/assignment_source.py#L31) |
 | WorkspaceProvisioning | 查询目录需求，维护各仓库的在途请求、超时和重试时间，处理增配回复。 | poll 在领取执行 Job 前推进一次增配。worker 上报实际库存时仍由注册和库存入口处理。[工作区增配](../../app/controler/workers/provisioning.py) |
-| WorkerInferenceSlot | 独立推理槽的当前 Job、取消状态、请求和结果。 | poll 推进推理槽。派发了新推理时，由连接结合普通执行和停止状态维护心跳期限。[推理槽](../../app/controler/workers/inference.py) |
+| WorkerInferenceSlot | 独立推理槽的当前 Job、取消状态、请求和结果。 | poll 推进推理槽。向回调提供当前推理的身份匹配。[推理槽](../../app/controler/workers/inference.py) |
 | PushCredentialRenewals | 正在签发的凭据请求、签发结果，以及写出凭据时的归属复核。 | 自行绑定请求和 before_wait；读取本连接当前分配与停止状态。断开时取消并等待签发任务。[凭据续签](../../app/controler/workers/credentials.py) |
 
 Flow 工具请求由 ServerFlowCallbacks 处理，文件请求由 ServerFileCallbacks 处理，skills 配置由 WorkerSkillSync 准备后排入连接队列。上述处理器都使用当前连接的身份；需要跨重连保留的分配、结果和停止记录由存储层维护。[连接组装](../../app/controler/runtime.py#L149)
@@ -40,7 +41,7 @@ Flow 工具请求由 ServerFlowCallbacks 处理，文件请求由 ServerFileCall
 
 worker 默认每 15 秒为自己获准执行的各 Job 发送带 Job ID 和分配 token 的心跳。控制端用 worker、epoch、token 和工作区校验归属。普通运行中 Job 的有效心跳更新数据库 heartbeat_at 并延长租约（默认 60 秒）；推理 Job 只更新 heartbeat_at，绝对执行期限固定。准备阶段的续租由控制端自己完成。[心跳产生](../../app/worker/transport/state.py#L327) · [持久化](../../app/persistence/assignments.py#L346)
 
-连接另有一个共享的接收期限（默认 45 秒）。每次发出普通执行或开始停止都会重新计时。处理入站消息前判断其是否能续期，整条消息成功后才刷新。例如仅有推理在途时，其有效心跳可以续期；同一连接还有普通执行或正在停止的工作时，推理心跳只能更新推理自身。已结束 Job 的迟到心跳、纯传输 ACK 和单独的凭据续签都不能作为当前执行进展。活跃连接经 poll 检查超时；已就绪且空闲时按 poll_interval 等下一轮。这个期限不能区分同连接上的每一个编码 Job，逐 Job 的证据保存在各自的租约里。[续期规则](../../app/controler/workers/callbacks.py#L377) · [到期检查](../../app/controler/workers/callbacks.py#L333)
+每条 Session 维护自己的接收期限（默认 45 秒）。握手期间或有在途执行、推理、停止操作时启用，已就绪且空闲时关闭。ServerCallbacks 校验当前分配并处理整条消息后报告有效活动。编码和推理同时运行时，任一方的有效心跳都能刷新连接期限，但只更新该心跳所指 Job 的持久记录。已完成分配的迟到心跳、纯 ACK 和单独的凭据续签均不刷新期限。Session 等待下一事件时同时检查业务轮询时间和接收期限。连接仍在线时，已授权执行的普通 Job 即使租约到期，也可能继续占用工作区。同一 Flow 会等待它收尾，避免重复执行。
 
 连接读取或写入失败、连接自身的等待超时、缓冲区溢出进入 Gateway 的连接异常分支。控制端通过 disconnected hook 记录原因，溢出时还能回复协议错误；Gateway 按连接策略关闭。on_error 专门接收 worker 发回的 ValidationErrorResult，靠 reply_to 找原调用。普通执行失败走 ExecuteResult；本地异常没有对端调用身份，例如结果落库等待重试时抛出 ResultPending，由 on_failed 选择关闭码 1013。未分类的异常继续抛出。[连接收尾](../../app/communication/gateway.py#L76) · [错误消息路由](../../app/communication/dispatch.py#L243) · [本地异常](../../app/controler/workers/callbacks.py#L656)
 

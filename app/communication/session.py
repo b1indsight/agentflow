@@ -84,6 +84,8 @@ class Session[Incoming: Message, Outgoing: Message]:
         self._fault: BaseException | None = None
         self._driver: asyncio.Task[object] | None = None
         self._scope: asyncio.Timeout | None = None
+        self._receive_timeout: float | None = None
+        self.receive_deadline: float | None = None
         self._read_error: Exception | None = None
         self._send_lock = asyncio.Lock()
         self._write: asyncio.Task[bool] | None = None
@@ -280,6 +282,18 @@ class Session[Incoming: Message, Outgoing: Message]:
 
         self._periodic = asyncio.create_task(run())
 
+    def set_receive_timeout(self, timeout: float | None) -> None:
+        """Start or stop peer monitoring. Repeated polls leave the running timer alone."""
+        if timeout != self._receive_timeout:
+            self._receive_timeout = timeout
+            self.receive_deadline = None
+            self.record_peer_activity()
+            self._ready.set()
+
+    def record_peer_activity(self) -> None:
+        if self._receive_timeout is not None:
+            self.receive_deadline = asyncio.get_running_loop().time() + self._receive_timeout
+
     async def next_event(self, *, until: float | None = None) -> Incoming | Ready | None:
         """Deliver FIFO messages fairly with local readiness, or wake at an absolute deadline.
 
@@ -314,7 +328,13 @@ class Session[Incoming: Message, Outgoing: Message]:
                     if self._fault is not None:
                         raise self._fault
                     raise self._read_error
+                wait_until = until
                 if self._read_error is None:
+                    if self.receive_deadline is not None:
+                        if asyncio.get_running_loop().time() >= self.receive_deadline:
+                            raise SessionTimeout("worker heartbeat timeout")
+                        if wait_until is None or self.receive_deadline < wait_until:
+                            wait_until = self.receive_deadline
                     if until is not None and asyncio.get_running_loop().time() >= until:
                         return None
                     if self._done and (not self._inbox or self._last_was_message):
@@ -334,10 +354,10 @@ class Session[Incoming: Message, Outgoing: Message]:
                     return None
                 self._ready.clear()
                 try:
-                    async with asyncio.timeout_at(until):
+                    async with asyncio.timeout_at(wait_until):
                         await self._ready.wait()
                 except TimeoutError:
-                    return None
+                    continue
         finally:
             self._receiving = False
 

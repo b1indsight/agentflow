@@ -543,9 +543,12 @@ async def test_only_successful_execution_message_refreshes_its_deadline(server_r
     routes = Dispatcher[WorkerMessageUnion]()
     history = ConversationResult(**result_header("1" * 32), method="worker.history", error="query_busy")
 
+    callbacks.session.set_receive_timeout(45)
+    deadline = callbacks.session.receive_deadline
+
     async def handle_started(item, message):
         await routes.route(worker_message(history, epoch="epoch")).run()
-        assert callbacks.receive_deadline == 0
+        assert callbacks.session.receive_deadline == deadline
         if fail:
             raise ValueError("handler failed")
 
@@ -558,10 +561,10 @@ async def test_only_successful_execution_message_refreshes_its_deadline(server_r
     if fail:
         with pytest.raises(ValueError, match="handler failed"):
             await reaction.run()
-        assert callbacks.receive_deadline == 0
+        assert callbacks.session.receive_deadline == deadline
     else:
         await reaction.run()
-        assert callbacks.receive_deadline > asyncio.get_running_loop().time()
+        assert callbacks.session.receive_deadline > deadline
 
 
 @pytest.mark.parametrize("batch", ["started", "heartbeat", "wrong_epoch", "ack", "reversed"])
