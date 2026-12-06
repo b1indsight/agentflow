@@ -7002,22 +7002,22 @@ for (const width of [1440, 390]) {
     await trigger.click();
     const dialog = page.getByRole("dialog", { name: "新建 Flow", exact: true });
     const project = dialog.getByLabel("Project（代码仓库）");
-    await expect(project).toBeFocused();
+    await expect(dialog.getByLabel("任务内容", { exact: true })).toBeFocused();
     const cancel = dialog.getByRole("button", { name: "取消", exact: true });
     await expect(cancel).toHaveText("Esc");
     await expect(cancel).toHaveAttribute("title", "取消");
     const create = dialog.getByRole("button", {
-      name: "新建 Flow",
+      name: "创建 ⌘↵",
       exact: true,
     });
     await expect(create).toHaveCSS("border-top-width", "0px");
     await expect(create.locator("svg")).toHaveCount(1);
     // Escape from the project picker must return focus inside the creation dialog.
-    await project.press("Space");
+    await project.click();
     const target = project.getByRole("option", { name: created.repo });
     await expect(target).toBeVisible();
     await page.screenshot({
-      path: `../../../.amp/in/artifacts/flow-project-picker-${width}.png`,
+      path: `${artifactRoot}/flow-project-picker-${width}.png`,
     });
     await page.keyboard.press("Escape");
     await expect(project).toBeFocused();
@@ -7027,7 +7027,7 @@ for (const width of [1440, 390]) {
       .locator(".input-images")
       .getByLabel("新一轮编码 Agent");
     await expect(agent).toHaveValue("");
-    await expect(agent.locator("button")).toHaveText("Codex（默认）");
+    await expect(agent.locator("button")).toHaveText("Codex");
     await expect(
       dialog.getByRole("option", { name: "Antigravity" }),
     ).toBeHidden();
@@ -7036,7 +7036,7 @@ for (const width of [1440, 390]) {
     });
     await agent.click();
     await expect(agent.getByRole("option")).toHaveText([
-      "Codex（默认）",
+      "Codex",
       "Amp",
       "Antigravity",
     ]);
@@ -7123,7 +7123,7 @@ for (const width of [1440, 390]) {
     const readsBefore = boardReads;
     await content.press(width === 390 ? "Meta+Enter" : "Control+Enter");
     await expect(
-      dialog.getByRole("button", { name: "正在新建 Flow…" }),
+      dialog.getByRole("button", { name: "正在创建…" }),
     ).toBeDisabled();
     await expect(
       dialog.getByRole("button", { name: "取消", exact: true }),
@@ -7370,17 +7370,15 @@ for (const outcome of [
     const content = dialog.getByLabel("任务内容", { exact: true });
     await content.fill(" \n\t");
     await expect(
-      dialog.getByRole("button", { name: "新建 Flow", exact: true }),
+      dialog.getByRole("button", { name: "创建 ⌘↵", exact: true }),
     ).toBeDisabled();
     await content.fill("😀".repeat(8192) + "a");
     await expect(dialog.getByRole("alert")).toContainText("32768");
     await expect(
-      dialog.getByRole("button", { name: "新建 Flow", exact: true }),
+      dialog.getByRole("button", { name: "创建 ⌘↵", exact: true }),
     ).toBeDisabled();
     await content.fill("保留这份任务草稿");
-    await dialog
-      .getByRole("button", { name: "新建 Flow", exact: true })
-      .click();
+    await dialog.getByRole("button", { name: "创建 ⌘↵", exact: true }).click();
     await expect(dialog.getByRole("alert")).toContainText(
       outcome === "refused" ? "未受理" : "无法确认",
     );
@@ -7400,12 +7398,12 @@ for (const outcome of [
     }
     if (outcome === "refused") {
       await expect(
-        dialog.getByRole("button", { name: "新建 Flow", exact: true }),
+        dialog.getByRole("button", { name: "创建 ⌘↵", exact: true }),
       ).toBeEnabled();
       await page.keyboard.press("Escape");
     } else {
       await expect(
-        dialog.getByRole("button", { name: "新建 Flow", exact: true }),
+        dialog.getByRole("button", { name: "创建 ⌘↵", exact: true }),
       ).toBeDisabled();
       await dialog
         .getByRole("button", { name: "关闭并清空筛选、刷新看板核对" })
@@ -7415,7 +7413,7 @@ for (const outcome of [
       await trigger.click();
       await expect(content).toHaveValue("保留这份任务草稿");
       await expect(
-        dialog.getByRole("button", { name: "新建 Flow", exact: true }),
+        dialog.getByRole("button", { name: "创建 ⌘↵", exact: true }),
       ).toBeDisabled();
       expect(posts).toBe(1);
     }

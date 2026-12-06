@@ -136,8 +136,9 @@ export function CreateFlow({
         if (submitting.current) event.preventDefault();
       }}
       onToggle={(event) => {
-        if (event.newState === "open" && !loaded && !request.current)
-          void read();
+        if (event.newState !== "open") return;
+        event.currentTarget.querySelector("textarea")?.focus();
+        if (!loaded && !request.current) void read();
       }}
     >
       <form
@@ -155,7 +156,6 @@ export function CreateFlow({
             id={`${id}-project`}
             aria-label="Project（代码仓库）"
             required
-            autoFocus
             value={selected ? targetKey(selected) : ""}
             disabled={pending || uncertain}
             aria-describedby={`${id}-targets`}
@@ -302,7 +302,7 @@ export function CreateFlow({
               disabled={pending || uncertain || !selected || !content.ok}
             >
               <Plus aria-hidden="true" />
-              {pending ? "正在新建 Flow…" : "新建 Flow"}
+              {pending ? "正在创建…" : "创建 ⌘↵"}
             </Button>
           </FlowTaskInput>
         </div>

@@ -47,9 +47,7 @@ export function AttemptAgentSelect({
         }
       >
         <option key={`default-${workerDefault ?? "worker"}`} value="">
-          {workerDefault
-            ? `${agentLabels[workerDefault]}（默认）`
-            : "Worker 默认"}
+          {workerDefault ? agentLabels[workerDefault] : "Worker 默认"}
         </option>
         {codingAgents
           .filter((agent) => agent !== workerDefault)

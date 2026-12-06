@@ -387,11 +387,16 @@ svg {
 .create-flow-submit {
   margin-left: auto;
 }
+.create-flow-dialog .console-select select,
+.create-flow-dialog .console-select select::picker(select) {
+  border-radius: 5px;
+}
 .create-flow-dialog .create-flow-input {
   --toolbar-inset: 12px;
 }
 .create-flow-dialog .create-flow-input textarea {
   min-height: min(120px, 40dvh);
+  padding-inline-start: var(--toolbar-inset);
 }
 .create-flow-dialog p:not(.sr-only) {
   padding-inline: 12px;
