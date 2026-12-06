@@ -397,11 +397,17 @@ svg {
   margin-left: auto;
 }
 .create-flow-dialog .console-select select::picker(select) {
+  inline-size: calc(anchor-size(width) - 8px);
+  margin-block: 2px;
+  border-color: color-mix(in srgb, var(--line) 75%, var(--subtle));
   border-radius: 5px;
   padding: 6px;
 }
+.create-flow-dialog .composer-agent select::picker(select) {
+  min-width: 9.5rem;
+}
 .create-flow-header .console-select select::picker(select) {
-  margin-block: 16px;
+  margin-block: 11px;
 }
 .create-flow-dialog .console-select option {
   padding: 8px 12px;
