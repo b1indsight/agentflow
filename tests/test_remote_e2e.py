@@ -12,7 +12,7 @@ import pytest
 from pydantic import SecretStr
 
 from app.contracts.protocol import (
-    Assignment,
+    ExecuteRequest,
     SkillRepositorySource,
     StopExecution,
     parse_server_message,
@@ -231,7 +231,7 @@ async def test_cancel_unreceived_dispatch_after_worker_restart(store, remote_flo
 
     async def intercept(socket, raw):
         for item in parse_server_message(raw).payload:
-            if isinstance(item, Assignment) and item.arguments.flow_id == flow.id:
+            if isinstance(item, ExecuteRequest) and item.arguments.flow_id == flow.id:
                 lost.set()
                 return  # Drop the dispatch before the Worker receives it.
             if isinstance(item, StopExecution):
@@ -284,6 +284,36 @@ async def test_console_reads_live_diff_and_keeps_only_completed_counts(store, re
         assert store.flows.release_flow_execution(flow.id)
         assert (await http.get(f"{endpoint}/workspace-diff")).status_code == 410
         assert (await http.get(endpoint)).json()["workspace_diff"]["modified"] == 1
+
+
+async def test_clearing_skills_during_token_issuance_discards_the_queued_source(store, remote_flow, monkeypatch):
+    # A console update can supersede the first connection refresh before its token arrives.
+    flow, server, github, worker, _ = remote_flow
+    settings = SettingsStore(store.database)
+    settings.set_value(TextSetting.SKILL_REPOSITORY, "owner/skills", expected=None)
+    issuing, release = asyncio.Event(), asyncio.Event()
+
+    async def read_token(repository):
+        issuing.set()
+        await release.wait()
+        return SecretStr("superseded")
+
+    monkeypatch.setattr(github, "repository_read_token", read_token)
+    received = []
+    sync = worker.workspaces.skills.sync
+
+    def record_sync(source):
+        received.append(source)
+        return sync(source)
+
+    monkeypatch.setattr(worker.workspaces.skills, "sync", record_sync)
+    async with remote_connection(server, worker):
+        await asyncio.wait_for(issuing.wait(), 5)
+        settings.set_value(TextSetting.SKILL_REPOSITORY, None, expected="owner/skills")
+        server.request_skill_sync()
+        release.set()
+        await wait_until(lambda: store.flows.get_flow(flow.id).state is FlowState.REVIEW)
+        assert received == []
 
 
 @pytest.mark.parametrize("remote_flow", ["codex", "amp"], indirect=True)

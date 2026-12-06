@@ -34,8 +34,10 @@ def renewal_message(job_id, token):
 
 async def renew(runtime, job):
     callbacks = server_callbacks(runtime, "worker-a", "epoch")
-    callbacks.current[job.id] = job, job.assignment_token, None
-    routes = Dispatcher()
+    callbacks.dispatch.add(job)
+    flow = runtime.create_flow_callbacks(callbacks)
+    routes = Dispatcher(callbacks.session.record_peer_activity)
+    flow.bind(routes)
     callbacks.bind(routes)
     routes.freeze()
     message = parse_worker_message(json.dumps(renewal_message(job.id, job.assignment_token)))
@@ -44,20 +46,23 @@ async def renew(runtime, job):
     session.start()
     try:
         # A renewal alone cannot extend liveness. Stop delivery has its own deadline.
-        deadline = callbacks.receive_deadline
-        async with callbacks.message_scope(message):
-            await callbacks.on_renew_push_credential(call, message)
-        assert callbacks.receive_deadline == deadline
-        if session._transport.sent.empty():
-            assert await asyncio.wait_for(session.next_event(), 2) is None
-            await routes.prepare()
-        raw = session._transport.sent.get_nowait()
+        session.set_receive_timeout(45)
+        deadline = session.receive_deadline
+        await routes.route(message).run()
+        assert callbacks.session.receive_deadline == deadline
+        async with asyncio.timeout(2):
+            while True:
+                if session._transport.sent.empty():
+                    assert await session.next_event() is None
+                    await routes.prepare()
+                packet = parse_server_message(await session._transport.sent.get())
+                for reply in packet.payload:
+                    if reply.reply_to == call.message_id:
+                        assert reply.method == call.method
+                        return reply
     finally:
         await session.close()
-        await callbacks.aclose()
-    reply, = parse_server_message(raw).payload
-    assert reply.reply_to == call.message_id and reply.method == call.method
-    return reply
+        await asyncio.gather(callbacks.aclose(), flow.aclose())
 
 
 async def test_long_running_job_receives_usable_scoped_secret(store, prepared_initial, server_runtime, monkeypatch):
@@ -180,14 +185,15 @@ async def test_slow_signer_does_not_block_sibling_heartbeat_renewal_or_stop(
     # serial driver at that point; its inbox, poll, stop and write paths stay intact.
     monkeypatch.setattr(callbacks, "on_published", lambda: None)
     monkeypatch.setattr(callbacks, "on_opened", AsyncMock())
-    callbacks.worker = store.workers.list_workers()[0]
-    callbacks.registered = True
-    callbacks.receive_deadline = asyncio.get_running_loop().time() + 10
-    callbacks.current = {j.id: (j, j.assignment_token, None) for j in (first, second)}
+    callbacks.registration.ready = True
+    callbacks.session.set_receive_timeout(10)
+    for job in (first, second):
+        callbacks.dispatch.add(job)
     session = callbacks.session
     socket = session._transport
     session.start()
-    driver = asyncio.create_task(runtime.gateway.serve("worker-a", session, callbacks, replace=True))
+    flow_callbacks = runtime.create_flow_callbacks(callbacks)
+    driver = asyncio.create_task(runtime.gateway.serve("worker-a", session, flow_callbacks, callbacks, replace=True))
 
     async def receive_item():
         while True:
@@ -227,4 +233,4 @@ async def test_slow_signer_does_not_block_sibling_heartbeat_renewal_or_stop(
     finally:
         driver.cancel()
         await asyncio.gather(driver, return_exceptions=True)
-        await callbacks.aclose()
+        await asyncio.gather(callbacks.aclose(), flow_callbacks.aclose())

@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import Callable
 
 from app.communication.dispatch import Dispatcher
+from app.communication.server_protocol import ProtocolViolation
 from app.communication.session import Session
 from app.contracts.protocol import (
     FlowSearchCall,
@@ -11,14 +12,12 @@ from app.contracts.protocol import (
     FlowToolErrorKind,
     FlowToolRequest,
     FlowToolResponse,
-    ServerMessage,
     ServerMessageUnion,
     ToolCall,
     WorkerMessageUnion,
-    message_header,
     result_header,
 )
-from app.controler.workers.errors import ProtocolViolation
+from app.controler.workers.credentials import PushCredentialRenewals
 from app.controler.workflow.tools import FlowToolService
 from app.persistence.jobs import JobStore
 
@@ -33,11 +32,13 @@ class ServerFlowCallbacks:
         session: Session[WorkerMessageUnion, ServerMessageUnion],
         jobs: JobStore,
         tools: FlowToolService,
+        renewals: PushCredentialRenewals,
         validate_active: Callable[[int, str], None],
         is_stopping: Callable[[int], bool],
     ) -> None:
         self.worker_id, self.session = worker_id, session
         self.jobs, self.tools = jobs, tools
+        self.renewals = renewals
         self.validate_active, self.is_stopping = validate_active, is_stopping
 
     @property
@@ -48,8 +49,13 @@ class ServerFlowCallbacks:
         return epoch
 
     def bind(self, routes: Dispatcher[WorkerMessageUnion]) -> None:
+        self.renewals.bind(routes)
+        routes.register_unrouted(self.on_unrouted)
         routes.register("flow.open_pr", FlowToolRequest, self.on_tool)
         routes.register("server.search_flows", FlowSearchCall, self.on_search)
+
+    async def aclose(self) -> None:
+        await self.renewals.aclose()
 
     async def on_search(self, item: FlowSearchCall, message: WorkerMessageUnion) -> None:
         self.validate_active(item.arguments.job_id, item.arguments.assignment_token)
@@ -57,7 +63,7 @@ class ServerFlowCallbacks:
             result = FlowSearchResult(**result_header(item.message_id), method=item.method, error="assignment stopping")
         else:
             result = await asyncio.to_thread(self.tools.search, item, worker_id=self.worker_id, connection_epoch=self.epoch)
-        await self.session.send(ServerMessage(**message_header(self.epoch), control=None, payload=[result]))
+        await self.session.send_payload(result)
 
     def _validate_tool(self, item: FlowToolRequest) -> None:
         args = item.arguments
@@ -73,8 +79,8 @@ class ServerFlowCallbacks:
         result = await self.tools.execute(
             item, worker_id=self.worker_id, connection_epoch=self.epoch
         )
-        await self.session.send(
-            ServerMessage(**message_header(self.epoch), control=None, payload=[result]),
+        await self.session.send_payload(
+            result,
             is_current=lambda: not self.is_stopping(item.arguments.job_id),
         )
 
@@ -91,7 +97,7 @@ class ServerFlowCallbacks:
             error="unregistered Flow tool",
             error_kind=FlowToolErrorKind.INVALID_REQUEST,
         )
-        await self.session.send(
-            ServerMessage(**message_header(self.epoch), control=None, payload=[result]),
+        await self.session.send_payload(
+            result,
             is_current=lambda: not self.is_stopping(item.arguments.job_id),
         )

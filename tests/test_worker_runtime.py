@@ -28,6 +28,7 @@ from app.contracts.protocol import (
 )
 from app.domain.inference_models import InferenceError, InferenceMessage, InferenceTask
 from app.domain.models import CodingExecutionResult
+from app.persistence.worker_jobs import WorkerJobStore
 from app.worker.agy import AgyAgent
 from app.worker.amp import AmpCodingAgent
 from app.worker.codex import CodexAgent
@@ -37,7 +38,7 @@ from app.worker.execution.permissions import FULL_ACCESS
 from app.worker.execution.vcs import _run
 from app.worker.runtime import _CONTROL_ENVIRONMENT_KEYS, WorkerRootLock, WorkerRuntime
 from app.worker.state.database import KeyValue
-from tests.test_remote_e2e import QueueConnection
+from tests.test_remote_e2e import QueueConnection, remote_connection
 from tests.test_worker_client import (
     CancellableExecutor,
     ScriptedConnection,
@@ -45,8 +46,43 @@ from tests.test_worker_client import (
     registered_message,
 )
 from tests.test_worker_session import _assignment
+from tests.test_workspace_dispatch import wait_until
 from tests.worker_fixtures import run_worker
 from tests.worker_storage import kv_text
+
+
+@pytest.mark.parametrize("cleanup_ok", [True, False, "exception", "timeout"])
+async def test_session_archive_jobs_settle_without_a_workspace(store, server_runtime, tmp_path, monkeypatch, cleanup_ok):
+    # A late session can arrive after the original Attempt released its workspace.
+    thread = "T-01a15d70-eb3d-722c-9f6d-563dd65eb0a8"
+    jobs = WorkerJobStore(store.database)
+    jobs.enqueue_session_archive("worker", 1, 2, "other-session")
+    jobs.enqueue_session_archive("worker", 1, 2, thread)
+    other, amp = jobs.pending("worker")
+    calls = []
+
+    async def archive(thread_id):
+        calls.append(thread_id)
+        if cleanup_ok == "exception":
+            raise RuntimeError("backend failed")
+        if cleanup_ok == "timeout":
+            await asyncio.Event().wait()
+        return cleanup_ok
+
+    monkeypatch.setattr(AmpCodingAgent, "archive_thread", archive)
+    worker = WorkerRuntime(WorkerSettings(worker_id="worker", worker_token=SecretStr("worker-secret"),
+                           worker_root=tmp_path, serve_ws_url="wss://unused"))
+    server = server_runtime()
+    async with remote_connection(server, worker):
+        if cleanup_ok == "timeout":
+            await wait_until(lambda: bool(calls))
+            callbacks = next(iter(server.worker_sessions))
+            callbacks.worker_jobs.reply_deadline = asyncio.get_running_loop().time()
+            callbacks.session.wake()
+        await wait_until(lambda: store.jobs.get_job(amp.id).result_applied_at is not None)
+    assert store.jobs.get_job(other.id).state == "done"
+    assert store.jobs.get_job(amp.id).state == ("done" if cleanup_ok is True else "failed")
+    assert calls == [thread]
 
 
 async def test_embedded_worker_leaves_process_setup_to_the_host(tmp_path, caplog):

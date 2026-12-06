@@ -20,9 +20,8 @@ from app.contracts.protocol import (
     AcceptResultResponse,
     AcceptStop,
     AcceptStopArguments,
-    ArchiveAmpThread,
-    Assignment,
     CancelJob,
+    ExecuteRequest,
     ExecuteResult,
     ExecutionIdentity,
     ExecutionStopped,
@@ -32,7 +31,6 @@ from app.contracts.protocol import (
     InitialTaskResult,
     Inventory,
     InventoryPage,
-    PayloadValidationError,
     ProtocolError,
     ProvisionResult,
     RecoveryRejected,
@@ -66,7 +64,6 @@ from app.contracts.validation import RejectedMessage
 from app.domain.inference_models import InferenceCapability
 from app.domain.models import WorkspaceInventory
 from app.inference.transport import WorkerInferenceCallbacks
-from app.worker.amp import AmpCodingAgent
 from app.worker.execution.lifecycle import WorkerProtocolError
 from app.worker.execution.workspaces import RepositoryProvisionError
 
@@ -130,17 +127,15 @@ class WorkerStateCallbacks:
         self._recovery_required = False
         self._skills_known = False
         self._skill_clones: set[asyncio.Task[None]] = set()
-        self._archives: set[asyncio.Task[None]] = set()
 
     def bind(self, routes: Dispatcher[ServerMessageUnion]) -> None:
         self.routes = routes
         if self.runtime.settings.execute:
-            routes.register("worker.execute", Assignment, self.on_execute)
+            routes.register("worker.execute", ExecuteRequest, self.on_execute)
             routes.register("worker.stop", StopExecution, self.on_stop)
             routes.register("worker.reject_recovery", RecoveryRejected, self.on_reject)
             routes.register("worker.provision", RepositoryDemand, self.on_provision)
             routes.register("worker.sync_skills", SyncSkills, self.on_sync_skills)
-            routes.register("worker.archive_amp_thread", ArchiveAmpThread, self.on_archive_thread)
         routes.configure(
             opened=self.on_opened,
             message_scope=self.message_scope,
@@ -342,7 +337,7 @@ class WorkerStateCallbacks:
             messages.append(inference)
         return messages
 
-    async def on_execute(self, call: Assignment, message: ServerMessageUnion) -> None:
+    async def on_execute(self, call: ExecuteRequest, message: ServerMessageUnion) -> None:
         arguments = call.arguments
         if not self.ready or call.message_id != execution_call_id(
             arguments.job_id, arguments.assignment_token
@@ -482,13 +477,6 @@ class WorkerStateCallbacks:
         if len(self._accepted) > MAX_PAYLOAD_ITEMS * 2:
             self._accepted.pop(next(iter(self._accepted)))
 
-    async def on_archive_thread(self, call: ArchiveAmpThread, message: ServerMessageUnion) -> None:
-        if not self.ready:
-            raise WorkerProtocolError("thread archival requires completed registration")
-        archive = asyncio.create_task(AmpCodingAgent.archive_thread(call.thread_id))
-        self._archives.add(archive)
-        archive.add_done_callback(self._archives.discard)
-
     async def on_sync_skills(self, call: SyncSkills, message: ServerMessageUnion) -> None:
         if not self.ready:
             raise WorkerProtocolError("skill synchronization requires completed registration")
@@ -541,7 +529,6 @@ class WorkerStateCallbacks:
             task.cancel()
         await asyncio.gather(*observers, return_exceptions=True)
         await asyncio.gather(*self._skill_clones, return_exceptions=True)
-        await asyncio.gather(*self._archives, return_exceptions=True)
 
     async def send_terminal(self, terminal: TerminalPayload) -> None:
         result_payload = terminal.result if isinstance(terminal, Succeeded) else None
@@ -602,7 +589,7 @@ class WorkerStateCallbacks:
             self._unmatched_error_logged = True
 
     def on_rejected(self, message: RejectedMessage) -> Ready:
-        """Reject the whole message without recording Assignment or granting control effects."""
+        """Reject the whole message without recording ExecuteRequest or granting control effects."""
         if (
             not self.ready
             or message.connection_epoch != self.session.epoch
@@ -614,28 +601,8 @@ class WorkerStateCallbacks:
             raise WorkerProtocolError("invalid payload has no established connection authority")
 
         async def respond() -> None:
-            # A malformed reply fails its caller. Durable items need no decision here: the
-            # server sees the validation error and requires recovery for what it sent.
-            for item in message.payload:
-                if isinstance(item, ToolResult):
-                    await self.routes.reject_reply(
-                        item, "invalid tool response; remote effect outcome unknown"
-                    )
-            await self.session.send(
-                WorkerMessage(
-                    **message_header(self.session.epoch),
-                    control=None,
-                    payload=[
-                        ValidationErrorResult(
-                            **result_header(item.message_id),
-                            method=item.method,
-                            error=PayloadValidationError(
-                                code="validation_error", message="message payload failed validation"
-                            ),
-                        )
-                        for item in message.payload
-                    ],
-                )
-            )
+            await self.session.send(await self.routes.validation_reply(
+                message, WorkerMessage, reason="invalid tool response; remote effect outcome unknown",
+            ))
 
         return respond

@@ -15,8 +15,10 @@ from app.domain.models import ArchiveReason, DeliveryState, FlowState, JobKind, 
 from app.github.console import Observation
 from app.persistence.activity import ActivityStore
 from app.persistence.console import ConsoleStore
+from app.persistence.worker_jobs import WorkerJobStore
 from tests.flow_fixtures import apply_flow_event, enqueue_job
 from tests.test_cancel_drain import running
+from tests.workspace_fixtures import register_worker
 
 
 def test_archive_versions_snapshots_and_prior_interactions(store):
@@ -333,6 +335,37 @@ def test_resume_starts_new_attempt_without_overwriting_archive_or_conversation(s
     assert second_archive is not None and second_archive.metadata["archive_reason"] == "abandoned"
 
 
+def test_pending_archive_notifications_survive_queue_upgrade(store):
+    # Pre-upgrade queues only recorded the original worker and session.
+    with store.connection() as conn:
+        conn.execute("ALTER TABLE jobs RENAME COLUMN target_worker_id TO unused_target")
+        conn.execute("DROP INDEX worker_archive_job_identity")
+        conn.execute("DROP TABLE worker_flow_archives")
+        conn.execute("INSERT INTO amp_thread_archives VALUES ('w', 'saved-session')")
+    store.database.init_db()
+    store.database.init_db()
+    job, = WorkerJobStore(store.database).pending("w")
+    assert job.payload == {"flow_id": None, "attempt_id": None, "session_id": "saved-session"}
+
+
+def test_session_archive_requeues_on_reconnect_and_ignores_late_receipt(store):
+    jobs = WorkerJobStore(store.database)
+    jobs.enqueue_session_archive("worker", 1, 2, "session")
+    job, = jobs.pending("worker")
+    register_worker(store, "worker", epoch="first")
+    assert jobs.claim(job, "old-call", "first")
+
+    register_worker(store, "worker", epoch="second")
+    assert jobs.pending("worker")[0].id == job.id
+    assert jobs.claim(job, "new-call", "second")
+    jobs.finish(job.id, "worker", "old-call", "first", None)
+    assert store.jobs.get_job(job.id).state is JobState.RUNNING
+    jobs.finish(job.id, "worker", "new-call", "second", None)
+    jobs.enqueue_session_archive("worker", 1, 2, "session")
+    assert store.jobs.get_job(job.id).state is JobState.DONE
+    assert not jobs.pending("worker")
+
+
 def test_archive_is_visible_before_stop_receipt_and_only_original_worker_gets_thread(store):
     # Cancelling an in-flight executor retains its slot until a real stop receipt arrives.
     flow, job = running(store)
@@ -351,10 +384,12 @@ def test_archive_is_visible_before_stop_receipt_and_only_original_worker_gets_th
     assert detail.archived_at is not None and binding.released_at is None
     assert store.flows.get_active_flow(flow.repo, flow.issue_number) is None
     assert console.flows(q="is:active").items == []
-    assert store.flows.take_thread_archives("another-worker", 1) == []
-    assert store.flows.take_thread_archives("w", 1) == [thread]
+    worker_jobs = WorkerJobStore(store.database)
+    assert not worker_jobs.pending("another-worker")
+    cleanup, = worker_jobs.pending("w")
+    assert cleanup.payload == {"flow_id": flow.id, "attempt_id": attempt.id, "session_id": thread}
     control.cancel(store.flows.get_flow(flow.id))
-    assert store.flows.take_thread_archives("w", 1) == []
+    assert worker_jobs.pending("w") == [cleanup]
     assert store.stops.pending("w") == stop
     assert store.flows.get_flow_execution(flow.id) == binding
     assert store.jobs.get_job(job.id) == job_before

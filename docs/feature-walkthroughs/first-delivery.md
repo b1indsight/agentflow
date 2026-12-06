@@ -45,7 +45,7 @@ await inspectDelivery();
 
 有 worker 可用时，[连接上的 `poll`](../../app/controler/workers/callbacks.py#L325-L335)用 worker ID、分配令牌和当前连接向 `assign_job` 领取作业，取不到就结束本次查找，取到才异步准备。worker 执行 `INITIAL`，准备仓库工作区。提交初始化成功回执时，若本轮还没有工作分支，控制端在同一事务内排入命名推理。收到命名结果后，控制端在事务外检查远端分支重名，并在事务内重新核对 Attempt。如果初始化前就已选定分支，则初始化成功时直接进入任务准备。由 [AttemptService](../../app/controler/workflow/attempts.py) 合并任务正文、补充指令和图片，把分支、工作区标识和续跑会话写进完整的 CodingTask，随后创建 CODING。派发时控制端核对工作区绑定，读取已保存的任务。Issue 正文以初始化准备时读取的版本为准；直接任务使用创建 Flow 时保存的正文。
 
-准备好后，[`_on_prepared`](../../app/controler/workers/callbacks.py#L818-L840)检查是否仍允许派发，才发出带任务及工作区身份的 `worker.execute`。工作端的 [`on_execute`](../../app/worker/transport/state.py#L324-L345)读取本地执行记录；若已开始过，重收同一指令不会再启一个 Agent。
+准备好后，[队首派发逻辑](../../app/controler/workers/callbacks.py#L320)检查是否仍允许派发，通过后由连接发出带任务及工作区身份的 `worker.execute`。工作端的 [`on_execute`](../../app/worker/transport/state.py#L324-L345)读取本地执行记录；若已开始过，重收同一指令不会再启一个 Agent。
 
 ## 路径一：有明确改动，需要你审阅
 

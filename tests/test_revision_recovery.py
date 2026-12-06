@@ -145,7 +145,7 @@ async def test_external_updates_use_fetched_baseline_without_claiming_external_w
     assert task.base_branch == "release"
     assert store.attempts.get_delivery(flow.id).head_sha == "baseline"
     assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "token", "epoch")
-    subject.mark_started(job, task, "worker-a")
+    subject.mark_started(job, "worker-a")
 
     async def compare(repo, base, head):
         return (base, head) == ("fetched", "revision")
@@ -176,7 +176,7 @@ async def test_answer_uses_fresh_pr_without_adopting_external_delivery(store, pe
     before = store.attempts.get_delivery(flow.id)
     assert task.purpose == "answer" and task.previous_head_sha == "baseline"
     assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "token", "epoch")
-    subject.mark_started(job, task, "worker-a")
+    subject.mark_started(job, "worker-a")
     item, = store.reviews.for_job(job).feedback
     result = verified_result(task, commit_sha="local-working-copy", remote_sha=None, branch=None,
         output=revision_output(addressed=[AddressedComment(
@@ -226,14 +226,14 @@ async def test_changed_pr_rebuilds_judge_context_before_unstarted_revision(store
         # A missing Started message does not prove that a dispatched task has not executed.
         with store.connection() as connection:
             connection.execute("UPDATE jobs SET dispatch_authorized_at=created_at WHERE id=%s", (job.id,))
-        assert await subject.prepare_for_assignment(job, "worker-a", "token", "epoch") is JobState.QUEUED
+        assert await subject.initialize_execution(job, "worker-a", "token", "epoch") is JobState.QUEUED
         # Persistence must also roll back the batch reset if retirement cannot prove no dispatch.
         with pytest.raises(ValueError, match="cannot retire an executing preparation"):
             store.reviews.invalidate_context(batch, context, job=job)
         assert store.reviews.for_job(job).context.digest == context.digest
         assert store.jobs.get_job(job.id).state is JobState.RUNNING
         return
-    assert await subject.prepare_for_assignment(job, "worker-a", "token", "epoch") is JobState.DONE
+    assert await subject.initialize_execution(job, "worker-a", "token", "epoch") is JobState.DONE
     fresh = store.reviews.get_batch(batch.id)
     assert fresh.context is fresh.decision is fresh.inference_job_id is fresh.job_id is None
     assert fresh.feedback == batch.feedback and store.reviews.pending(flow.id)
@@ -260,7 +260,7 @@ async def test_changed_pr_rebuilds_judge_context_before_unstarted_revision(store
 async def test_current_revision_requires_actual_baseline_evidence(store, pending_revision, baseline):
     flow, job, task, github, subject = pending_revision
     assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "token", "epoch")
-    subject.mark_started(job, task, "worker-a")
+    subject.mark_started(job, "worker-a")
     github.sha = "revision"
     result = verified_result(task, baseline_sha=baseline, commit_sha=github.sha, remote_sha=github.sha)
     assert accept(store, job, result) == "pending"
@@ -286,7 +286,7 @@ def test_started_and_revision_budget_commit_atomically(store, pending_revision):
 async def test_result_commit_failure_replays_facts_without_new_execution(store, pending_revision, monkeypatch):
     flow, job, task, github, subject = pending_revision
     assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "token", "epoch")
-    subject.mark_started(job, task, "worker-a")
+    subject.mark_started(job, "worker-a")
     item = store.reviews.for_job(job).feedback[0]
     output = revision_output(addressed=[AddressedComment(item_id=item.item_id, version=item.version,
                                                          comment_id=item.github_id, note="Fixed")])
@@ -346,7 +346,7 @@ async def test_cancel_during_remote_verification_prevents_effects_and_commit(
 ):
     flow, job, task, github, subject = pending_revision
     assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "token", "epoch")
-    subject.mark_started(job, task, "worker-a")
+    subject.mark_started(job, "worker-a")
     assert accept(store, job, verified_result(task)) == "pending"
     original = repo_api.fetch_ref
 
@@ -374,7 +374,7 @@ async def test_revision_limit_applies_to_strong_signals(store, pending_revision,
     assert isinstance(await subject.prepare(job), CodingTask)
     attempt.revision_cycles = limit
     store.attempts.update_attempt(attempt)
-    assert await subject.prepare_for_assignment(job, "worker-a", "token", "epoch") is JobState.FAILED
+    assert await subject.initialize_execution(job, "worker-a", "token", "epoch") is JobState.FAILED
     assert store.attempts.get_attempt(task.attempt_id).revision_cycles == limit
     assert f"AGENTFLOW_MAX_REVISION_CYCLES={limit}" in store.jobs.get_job(job.id).last_error
     assert store.reviews.pending(job.flow_id)
@@ -386,7 +386,7 @@ async def test_failed_revision_retry_retains_repo_and_consumes_a_new_cycle(store
     repo = Repository(github.installation(flow.installation_id), flow.repo)
     store.reviews.freeze_context(batch, await build_review_context(repo, flow, batch, task.pr_number))
     assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "token", "epoch")
-    subject.mark_started(job, task, "worker-a")
+    subject.mark_started(job, "worker-a")
     failed = verified_result(task, exit_code=65, failure_stage="push", failure_detail="not pushed")
     assert accept(store, job, failed) == "pending"
     assert await subject.results.apply(job.id) is JobState.FAILED
@@ -410,7 +410,7 @@ async def test_failed_revision_retry_retains_repo_and_consumes_a_new_cycle(store
 async def test_failed_revision_cannot_retry_coding_after_merge(store, pending_revision):
     flow, job, task, _, subject = pending_revision
     assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "token", "epoch")
-    subject.mark_started(job, task, "worker-a")
+    subject.mark_started(job, "worker-a")
     failed = verified_result(task, exit_code=65, failure_stage="push", failure_detail="not pushed")
     assert accept(store, job, failed) == "pending"
     assert await subject.results.apply(job.id) is JobState.FAILED
@@ -446,7 +446,7 @@ async def test_rejected_revision_notification_keeps_verified_result_recoverable(
 ):
     flow, job, task, github, subject = pending_revision
     assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "token", "epoch")
-    subject.mark_started(job, task, "worker-a")
+    subject.mark_started(job, "worker-a")
     item = store.reviews.for_job(job).feedback[0]
     output = revision_output(addressed=[AddressedComment(item_id=item.item_id, version=item.version,
                                                          comment_id=item.github_id, note="Fixed")])
@@ -565,7 +565,7 @@ async def test_revision_preparation_failure_is_persisted_and_explicitly_retryabl
     flow, job, task, github, subject = pending_revision
     github.fail_next_read(GitHubErrorKind.NOT_FOUND, status_code=404)
 
-    assert await subject.prepare_for_assignment(job, "worker-a", "token", "epoch") is JobState.FAILED
+    assert await subject.initialize_execution(job, "worker-a", "token", "epoch") is JobState.FAILED
     failed = store.jobs.get_job(job.id)
     assert failed.state is JobState.FAILED and failed.result_applied_at is not None
     assert "get_pull_request" in failed.last_error
@@ -584,7 +584,7 @@ async def test_uncertain_revision_notification_cannot_be_explicitly_resent(
 ):
     flow, job, task, _github, subject = pending_revision
     assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "token", "epoch")
-    subject.mark_started(job, task, "worker-a")
+    subject.mark_started(job, "worker-a")
     assert accept(store, job, verified_result(task)) == "pending"
 
     async def unknown(*args, **kwargs):
@@ -611,7 +611,7 @@ async def test_durable_revision_recovery_and_reopen_keep_original_inbox(
     # while retaining the exact payload/digest that existing plans and effects reference.
     flow, job, task, github, subject = pending_revision
     assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "token", "epoch")
-    subject.mark_started(job, task, "worker-a")
+    subject.mark_started(job, "worker-a")
     github.sha = "revision" if retired else "baseline"
     result = verified_result(task, commit_sha=github.sha, remote_sha=github.sha)
     terminal = Succeeded(job_id=job.id, assignment_token="token", result=result)
@@ -730,7 +730,7 @@ async def test_retry_delivers_owner_input_that_failed_before_agent_invocation(
     job = store.assignments.assign_job("worker-a", "first", "epoch")
     task = await subject.prepare(job)
     assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "first", "epoch")
-    subject.mark_started(job, task, "worker-a")
+    subject.mark_started(job, "worker-a")
     failed = verified_result(task, exit_code=65, last_message="", output=None,
                              failure_stage="binding", failure_detail="coding workspace changed")
     assert await apply_result(subject, job, failed) is JobState.FAILED
@@ -778,7 +778,7 @@ async def test_console_retries_reconcile_previous_work_without_repeating_request
         if index == 2:
             break
         assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", str(index), "epoch")
-        subject.mark_started(job, task, "worker-a")
+        subject.mark_started(job, "worker-a")
         failed = verified_result(task, exit_code=1, output=None, failure_stage="execution",
                                  failure_detail="/private/backend.stderr")
         assert await apply_result(subject, job, failed) is JobState.FAILED
@@ -793,7 +793,7 @@ async def test_open_pr_wait_and_reply_keep_the_attempt_session_and_delivery(stor
     job = store.assignments.assign_job("worker-a", "question", "epoch")
     task = await subject.prepare(job)
     assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "question", "epoch")
-    subject.mark_started(job, task, "worker-a")
+    subject.mark_started(job, "worker-a")
     result = verified_result(task, input_request="Which limit?", commit_sha=None, remote_sha=None, baseline_sha=None)
     assert await apply_result(subject, job, result) is JobState.DONE
     report_settled(store, job.id, epoch="epoch")
@@ -806,7 +806,7 @@ async def test_open_pr_wait_and_reply_keep_the_attempt_session_and_delivery(stor
     assert next_task.pr_number == task.pr_number and next_task.resume_session_id == task.resume_session_id
     assert "Use five" in next_task.task_content
     assert store.assignments.start_assignment(next_job.id, next_task.attempt_id, "worker-a", "reply", "epoch")
-    subject.mark_started(next_job, next_task, "worker-a")
+    subject.mark_started(next_job, "worker-a")
     github.pull_request = github.pull_request.model_copy(update={"head_sha": "updated"})
     github.refs = {next_task.branch: "updated"}
     assert await apply_result(subject, next_job, verified_result(

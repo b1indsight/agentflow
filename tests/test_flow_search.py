@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from app.communication.dispatch import Dispatcher
+from app.communication.server_protocol import ProtocolViolation
 from app.contracts.console import ConsoleFailure
 from app.contracts.protocol import (
     ExecutionIdentity,
@@ -14,7 +15,6 @@ from app.contracts.protocol import (
     FlowSearchResult,
     call_header,
 )
-from app.controler.workers.errors import ProtocolViolation
 from app.domain.models import JobKind
 from app.persistence.console import ConsoleStore, PageCursor
 from tests.flow_fixtures import enqueue_job
@@ -51,8 +51,9 @@ def test_repository_scope_covers_rows_counts_watermark_and_cursor(store):
 
 def search_route(store, runtime, job_id, *, epoch="epoch", token="token"):
     callbacks = server_callbacks(runtime, "worker-a", epoch)
-    callbacks.current[job_id] = store.jobs.get_job(job_id), token, None
+    callbacks.dispatch.add(store.jobs.get_job(job_id))
     routes = Dispatcher()
+    runtime.create_flow_callbacks(callbacks).bind(routes)
     callbacks.bind(routes)
     routes.freeze()
     send = AsyncMock()

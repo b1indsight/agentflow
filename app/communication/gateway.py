@@ -13,7 +13,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass, field
 
 from app.communication.dispatch import Dispatcher, SessionCallbacks
-from app.communication.session import Session, SessionClosed
+from app.communication.session import Session, SessionClosed, SessionOverflow, SessionTimeout
 from app.contracts.protocol import Message
 
 
@@ -46,8 +46,9 @@ class Gateway[Incoming: Message, Outgoing: Message]:
         """Mount the dispatcher and drive admission independently of connection-owned reactions."""
         registration = None
         code = 1000
-        routes = Dispatcher[Incoming]()
+        routes = Dispatcher[Incoming](session.record_peer_activity)
         failed: Callable[[Exception], Awaitable[int]] | None = None
+        disconnected: Callable[[Exception], Awaitable[None]] | None = None
         cleanup = ExitStack()
         try:
             for callback in callbacks:
@@ -55,7 +56,7 @@ class Gateway[Incoming: Message, Outgoing: Message]:
             routes.freeze()
             session.reject_with(routes.rejected)
             # Configuration errors propagate without entering business failure handling.
-            failed = routes.failed
+            failed, disconnected = routes.failed, routes.disconnected
             registration = await self.register(peer_id, session, routes, replace=replace)
             if routes.published is not None:
                 routes.published()
@@ -73,6 +74,12 @@ class Gateway[Incoming: Message, Outgoing: Message]:
                     if callable(event):
                         with session.handling():
                             await event()
+        except (SessionClosed, SessionOverflow, SessionTimeout) as error:
+            # A server records a peer departure. A client propagates it to its reconnect loop.
+            code = 1008 if isinstance(error, SessionOverflow) else 1000
+            if disconnected is None:
+                raise
+            await disconnected(error)
         except Exception as error:
             code = 1011
             if failed is None:

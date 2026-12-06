@@ -10,7 +10,7 @@ import pytest
 
 from app.communication.inprocess import in_process_transport_pair
 from app.contracts.protocol import (
-    Assignment,
+    ExecuteRequest,
     ExecutionIdentity,
     Heartbeat,
     InferenceRequest,
@@ -276,6 +276,62 @@ async def test_inference_only_does_not_grant_full_host_access(monkeypatch):
         await worker.infer(request())
 
 
+async def test_blocked_flow_keeps_inference_queued_and_leaves_slot_available(store, server_runtime):
+    from app.communication.dispatch import Dispatcher
+    from tests.worker_fixtures import server_callbacks
+
+    runtime = server_runtime()
+    callbacks = server_callbacks(runtime, "worker-a", "epoch")
+    callbacks.register.inference = InferenceCapability(adapter_version="codex/v1")
+    callbacks._send = AsyncMock(return_value=True)
+    callbacks.session.send = AsyncMock(return_value=True)
+    routes = Dispatcher()
+    callbacks.bind(routes)
+    routes.freeze()
+    callbacks.on_published()
+    await callbacks.on_opened()
+
+    flow = store.flows.create_flow("owner/repo", 8, 42)
+    coding = enqueue_job(store, flow.id, JobKind.CODING)
+    # A recovered execution occupies the Flow while inference waits for final acceptance.
+    callbacks.dispatch.add(coding.model_copy(update={"assignment_token": "coding-token"}))
+    queued = store.inference.enqueue_inference(request(), flow_id=flow.id)
+    await routes.prepare()
+    await callbacks.poll()
+    assert callbacks.inference_slot.current is None
+    assert store.jobs.get_job(queued.id).state is JobState.QUEUED
+    assert not callbacks._send.await_args_list
+
+    # The blocked call can use another connected worker, even if A ranks first.
+    peer = server_callbacks(runtime, "worker-b", "peer")
+    peer.register.inference = callbacks.register.inference
+    peer._send = AsyncMock(return_value=True)
+    peer.session.send = AsyncMock(return_value=True)
+    peer.blocked_inference_flows = runtime.blocked_inference_flows
+    runtime.worker_sessions.update(dict.fromkeys((callbacks, peer)))
+    peer.bind(Dispatcher())
+    peer.on_published()
+    await peer.on_opened()
+    await peer.poll()
+    assert peer.inference_slot.current.id == queued.id
+
+    queued = store.inference.enqueue_inference(request(), flow_id=flow.id)
+    other = store.inference.enqueue_inference(request())
+    await routes.prepare()
+    await callbacks.poll()
+    assert callbacks.inference_slot.current.id == other.id
+    assert callbacks._send.await_args.args[0].job_id == other.id
+
+    store.inference.cancel_flow_inference(flow.id)
+    await routes.prepare()
+    await callbacks.poll()
+    assert callbacks.inference_slot.current.id == other.id
+    assert store.jobs.get_job(queued.id).state is JobState.FAILED
+    assert callbacks._send.await_count == 1
+    assert len(callbacks.dispatch.flows[flow.id]) == 1
+
+
+
 async def test_stopping_inference_only_worker_does_not_cancel_its_host():
     # An embedding application can await run() inline and keep serving after worker.stop().
     host, peer = in_process_transport_pair()
@@ -352,21 +408,29 @@ async def test_completed_inference_heartbeat_skips_renewal_but_dispatches_payloa
 
         coding = enqueue_job(store, flow.id, JobKind.INITIAL)
         server.gateway.wake_all()
-        call = await next_call(Assignment)
+        call = await next_call(ExecuteRequest)
         await outgoing.put(WorkerMessage(**message_header(epoch), control=None, payload=[
             Started(**call_header(), method="server.execution_started",
                     arguments=ExecutionIdentity(job_id=coding.id,
                         assignment_token=call.arguments.assignment_token)),
         ]).model_dump_json())
-        async with asyncio.timeout(3):
-            while store.jobs.get_job(coding.id).started_at is None:
-                await asyncio.sleep(.01)
+        await wait_until(lambda: store.jobs.get_job(coding.id).started_at is not None)
 
         second = store.inference.enqueue_inference(request())
         server.gateway.wake_all()
         second_call = await next_call(InferenceRequest)
         saved_first = store.jobs.get_job(first.id)
         saved_coding = store.jobs.get_job(coding.id)
+        session = server.gateway.get("worker-1").session
+        deadline = session.receive_deadline
+        saved_inference = store.jobs.get_job(second.id)
+        await outgoing.put(Heartbeat(**message_header(epoch), control="heartbeat", payload=[],
+            job_id=second.id, assignment_token=second_call.assignment_token).model_dump_json())
+        await wait_until(lambda: session.receive_deadline != deadline)
+        assert session.receive_deadline > deadline
+        assert store.jobs.get_job(second.id).heartbeat_at > saved_inference.heartbeat_at
+        assert store.jobs.get_job(coding.id) == saved_coding
+
         heartbeat = Heartbeat(**message_header(epoch),
             control="heartbeat", job_id=first.id,
             assignment_token="wrong-token" if wrong_token else first_call.assignment_token,

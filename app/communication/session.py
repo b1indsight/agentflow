@@ -14,7 +14,13 @@ from contextlib import asynccontextmanager, contextmanager
 from typing import Protocol
 
 from app.communication.reactions import Reaction, Reactions, Ready
-from app.contracts.protocol import Message
+from app.contracts.protocol import (
+    Message,
+    ServerMessage,
+    ServerMessageUnion,
+    ServerPayload,
+    message_header,
+)
 from app.contracts.validation import PayloadRejected, RejectedMessage
 
 _MAX_WATCHES = 4
@@ -34,6 +40,10 @@ class Transport(Protocol):
 
 class SessionClosed(ConnectionError):
     """The connection cannot serve this operation; retry belongs to its caller."""
+
+
+class SessionTimeout(TimeoutError):
+    """A deadline owned by this connection expired."""
 
 
 class SessionOverflow(RuntimeError):
@@ -74,6 +84,8 @@ class Session[Incoming: Message, Outgoing: Message]:
         self._fault: BaseException | None = None
         self._driver: asyncio.Task[object] | None = None
         self._scope: asyncio.Timeout | None = None
+        self._receive_timeout: float | None = None
+        self.receive_deadline: float | None = None
         self._read_error: Exception | None = None
         self._send_lock = asyncio.Lock()
         self._write: asyncio.Task[bool] | None = None
@@ -126,6 +138,10 @@ class Session[Incoming: Message, Outgoing: Message]:
             async with asyncio.timeout(None) as scope:
                 self._scope = scope
                 yield
+        except TimeoutError as error:
+            if scope.expired():
+                raise SessionTimeout("connection deadline expired") from error
+            raise
         finally:
             self._scope = None
             self._driver = None
@@ -266,6 +282,18 @@ class Session[Incoming: Message, Outgoing: Message]:
 
         self._periodic = asyncio.create_task(run())
 
+    def set_receive_timeout(self, timeout: float | None) -> None:
+        """Start or stop peer monitoring. Repeated polls leave the running timer alone."""
+        if timeout != self._receive_timeout:
+            self._receive_timeout = timeout
+            self.receive_deadline = None
+            self.record_peer_activity()
+            self._ready.set()
+
+    def record_peer_activity(self) -> None:
+        if self._receive_timeout is not None:
+            self.receive_deadline = asyncio.get_running_loop().time() + self._receive_timeout
+
     async def next_event(self, *, until: float | None = None) -> Incoming | Ready | None:
         """Deliver FIFO messages fairly with local readiness, or wake at an absolute deadline.
 
@@ -290,14 +318,23 @@ class Session[Incoming: Message, Outgoing: Message]:
                 if self._read_error is not None and not self._inbox:
                     # Half-close can immediately follow a terminal and its acceptance.
                     # Finish routed messages, but never wait indefinitely for missing input.
-                    async with asyncio.timeout(self.drain_timeout):
-                        while self._reactions.pending and not self._closed and self._fault is None:
-                            self._ready.clear()
-                            await self._ready.wait()
+                    try:
+                        async with asyncio.timeout(self.drain_timeout):
+                            while self._reactions.pending and not self._closed and self._fault is None:
+                                self._ready.clear()
+                                await self._ready.wait()
+                    except TimeoutError as error:
+                        raise SessionTimeout("connection drain timed out") from error
                     if self._fault is not None:
                         raise self._fault
                     raise self._read_error
+                wait_until = until
                 if self._read_error is None:
+                    if self.receive_deadline is not None:
+                        if asyncio.get_running_loop().time() >= self.receive_deadline:
+                            raise SessionTimeout("worker heartbeat timeout")
+                        if wait_until is None or self.receive_deadline < wait_until:
+                            wait_until = self.receive_deadline
                     if until is not None and asyncio.get_running_loop().time() >= until:
                         return None
                     if self._done and (not self._inbox or self._last_was_message):
@@ -317,12 +354,22 @@ class Session[Incoming: Message, Outgoing: Message]:
                     return None
                 self._ready.clear()
                 try:
-                    async with asyncio.timeout_at(until):
+                    async with asyncio.timeout_at(wait_until):
                         await self._ready.wait()
                 except TimeoutError:
-                    return None
+                    continue
         finally:
             self._receiving = False
+
+    async def send_payload(
+        self: Session[Incoming, ServerMessageUnion],
+        item: ServerPayload,
+        *,
+        is_current: Callable[[], bool] | None = None,
+    ) -> bool:
+        """Send one server call or reply on this connection, preserving the write-time guard."""
+        message = ServerMessage(**message_header(self.epoch), control=None, payload=[item])
+        return await self.send(message, is_current=is_current)
 
     async def send(
         self, message: Outgoing, *following: Outgoing, is_current: Callable[[], bool] | None = None
@@ -352,12 +399,10 @@ class Session[Incoming: Message, Outgoing: Message]:
                 if cancelled or not already_closed:
                     raise
                 raise SessionClosed("session closed during write") from None
-            except Exception as exc:
-                error = SessionClosed(f"session write failed: {exc}")
-                error.__cause__ = exc
+            except SessionClosed as error:
                 self._write_error = error
                 self._begin_close(1011)
-                raise error from exc
+                raise
             finally:
                 self._write = None
 
@@ -376,7 +421,13 @@ class Session[Incoming: Message, Outgoing: Message]:
             if self._acks and message.control != "register":
                 ack_id = self._acks[0]
                 message = message.model_copy(update={"ack": True, "ack_id": ack_id})
-            await self._transport.send_text(message.model_dump_json())
+            raw = message.model_dump_json()
+            try:
+                await self._transport.send_text(raw)
+            except SessionClosed:
+                raise
+            except Exception as error:
+                raise SessionClosed(f"session write failed: {error}") from error
             if ack_id is not None and not self._closed:
                 self._acks.popleft()
                 if not self._acks:
@@ -386,7 +437,12 @@ class Session[Incoming: Message, Outgoing: Message]:
     async def _read(self) -> None:
         try:
             while True:
-                raw = await self._transport.receive_text()
+                try:
+                    raw = await self._transport.receive_text()
+                except SessionClosed:
+                    raise
+                except (ConnectionError, TimeoutError) as error:
+                    raise SessionClosed(str(error) or type(error).__name__) from error
                 try:
                     message = self._parse(raw)
                 except PayloadRejected as rejection:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Literal
@@ -27,7 +28,7 @@ from app.domain.inference_policy import (
     choose_inference_worker,
     plan_inference_attempt,
 )
-from app.domain.models import DeliveryState, Flow, Job, JobKind, JobState, WorkerRecord
+from app.domain.models import DeliveryState, Flow, Job, JobState, WorkerRecord
 from app.domain.recovery_policy import (
     RECOVERY_BLOCKED,
     JobRecoveryFacts,
@@ -115,7 +116,7 @@ class AssignmentStore(Repository):
             ).fetchall()]
 
     def assign_job(self, worker_id: str, token: str, connection_epoch: str = "", *,
-                   slot: Literal["execute", "infer"] = "execute") -> Job | None:
+                   slot: Literal["execute", "infer"] = "execute", blocked_flows: AbstractSet[tuple[str, str, int]] = frozenset()) -> Job | None:
         """Claim a concrete workspace, retaining Flow affinity and the single inference lane.
 
         Execute retains Flow affinity; infer compares ready capabilities without claiming
@@ -131,10 +132,10 @@ class AssignmentStore(Repository):
             tx.lock_workers()
             assignments = AssignmentStore(tx)
             if slot == "infer":
-                return assignments._assign_inference(worker_id, token, connection_epoch)
+                return assignments._assign_inference(worker_id, token, connection_epoch, blocked_flows)
             return assignments._assign_coding(worker_id, token, connection_epoch, now)
 
-    def _assign_inference(self, worker_id: str, token: str, connection_epoch: str) -> Job | None:
+    def _assign_inference(self, worker_id: str, token: str, connection_epoch: str, blocked_flows: AbstractSet[tuple[str, str, int]]) -> Job | None:
         """Offer each due call to its preferred ready worker; claim when that is the caller."""
         with self._db.connection() as connection:
             available = connection.cursor(row_factory=class_row(WorkerRecord)).execute(
@@ -161,7 +162,10 @@ class AssignmentStore(Repository):
             if isinstance(attempt, InferenceFailure):
                 inference.settle_inference(job, attempt)
                 continue
-            chosen = choose_inference_worker(call, attempt, available)
+            candidates = available if job.flow_id is None else [
+                w for w in available if (w.worker_id, w.connection_epoch, job.flow_id) not in blocked_flows
+            ]
+            chosen = choose_inference_worker(call, attempt, candidates)
             if chosen is not None and chosen.worker_id == worker_id:
                 return self._claim_job(job.id, worker_id, token, connection_epoch, attempt)
         return None
@@ -298,7 +302,7 @@ class AssignmentStore(Repository):
     ) -> bool:
         now = self._db.now()
         candidate = JobStore(self._db).get_job(job_id)
-        if candidate is None or candidate.kind is JobKind.INFERENCE:
+        if candidate is None or not candidate.uses_workspace:
             return False
         with self._db.transaction() as tx, tx.connection() as connection:
             tx.lock_workflow(candidate.required_flow_id)
@@ -395,7 +399,7 @@ class AssignmentStore(Repository):
 
         now = self._db.now()
         candidate = JobStore(self._db).get_job(job_id)
-        if candidate is None or candidate.kind is JobKind.INFERENCE:
+        if candidate is None or not candidate.uses_workspace:
             return False
         with self._db.transaction() as tx, tx.connection() as connection:
             tx.lock_workflow(candidate.required_flow_id)
@@ -512,7 +516,7 @@ class AssignmentStore(Repository):
                         or row.inference.current_task is None
                         or terminal.reply_to != row.inference.current_task.request_id):
                     return "rejected"
-            elif row.kind is JobKind.INFERENCE:
+            elif not row.uses_workspace:
                 return "rejected"
             if row.result_digest is not None:
                 if row.result_digest != digest:
@@ -572,7 +576,7 @@ class AssignmentStore(Repository):
 
     def _lock_preparation(self, job_id: int, worker: str, token: str, epoch: str) -> Job | None:
         job = JobStore(self._db).get_job(job_id)
-        if job is None or job.kind is JobKind.INFERENCE:
+        if job is None or not job.uses_workspace:
             return None
         self._db.lock_workflow(job.required_flow_id)
         current = self._db.lock_job(job_id)
@@ -698,7 +702,7 @@ class AssignmentStore(Repository):
         connection_epoch: str = "",
     ) -> bool:
         candidate = JobStore(self._db).get_job(job_id)
-        if candidate is None:
+        if candidate is None or not candidate.uses_workspace:
             return False
         with (
             FlowStore(self._db).locked(candidate.required_flow_id) as context,

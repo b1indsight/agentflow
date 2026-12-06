@@ -162,6 +162,21 @@ def test_worker_specific_limits_and_cross_repository_capacity(store: Store) -> N
     assert len(store.flows.get_worker_executions("a")) == 4
 
 
+@pytest.mark.parametrize("expired", [False, True])
+def test_dispatch_starts_an_execution_lease_only_for_a_live_reservation(store: Store, monkeypatch, expired) -> None:
+    connect(store, "a")
+    provision(store, "a")
+    queued(store)
+    job = claim(store)
+    assert job.lease_expires_at is not None
+    now = job.lease_expires_at if expired else job.lease_expires_at - timedelta(seconds=1)
+    monkeypatch.setattr(store.database, "_clock", lambda: now)
+    assert store.stops.authorize_dispatch(job.id, "a", "token", "epoch") is not expired
+    updated = required(store.jobs.get_job(job.id))
+    assert updated.dispatch_authorized_at == (None if expired else now)
+    assert updated.lease_expires_at == (job.lease_expires_at if expired else now + store.database.lease_duration)
+
+
 def test_heartbeat_renews_only_its_job_not_sibling_workspaces(store: Store, monkeypatch) -> None:
     # One live agent must not mask a lost agent's lease on another workspace.
     connect(store, "a")

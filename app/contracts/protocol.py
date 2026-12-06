@@ -26,7 +26,7 @@ from pydantic import (
 
 from app.contracts.catalog import CatalogModel
 from app.contracts.console import Phase
-from app.contracts.conversation import AMP_THREAD_PATTERN, ConversationError, HistoryPage, SessionId
+from app.contracts.conversation import ConversationError, HistoryPage, SessionId
 from app.contracts.files import MAX_FILE_BASE64, FileError, FileId
 from app.contracts.input_images import InputImage
 from app.domain.delivery_models import DeliveryReceipt
@@ -41,13 +41,15 @@ from app.domain.models import (
     MAX_WORKSPACE_DIFF_BYTES,
     CodingBackend,
     CodingOutput,
+    Job,
+    JobState,
     VcsKind,
     WorkspaceBinding,
     WorkspaceDiff,
     WorkspaceInventory,
 )
 
-PROTOCOL_VERSION: Literal[43] = 43
+PROTOCOL_VERSION: Literal[45] = 45
 MAX_PAYLOAD_ITEMS = 32
 MessageId = Annotated[str, Field(strict=True, pattern=r"^[0-9a-f]{32}$")]
 ConnectionEpoch = Annotated[str, Field(strict=True, min_length=1, max_length=64)]
@@ -210,7 +212,7 @@ class RecoveryDescriptor(ProtocolModel):
 
 
 class ExecutionIdentity(ProtocolModel):
-    """Assignment authority, independent of a connection or message identity."""
+    """Identity of one Job claim across messages and reconnections."""
 
     job_id: int
     assignment_token: str
@@ -371,9 +373,34 @@ class ValidationErrorResult(ToolResult):
     error: PayloadValidationError
 
 
-class Assignment(ToolCall):
+class ExecuteRequest(ToolCall):
+    """Wire call to execute a claimed Job."""
+
     method: Literal["worker.execute"]
     arguments: AssignmentArguments
+
+    @classmethod
+    def from_job(
+        cls, job: Job, task: ExecutionTask, *, secret: AssignmentSecret | None = None,
+        model: str | None = None, effort: str | None = None,
+    ) -> Self:
+        """Build the wire call from a claimed Job and its prepared execution inputs."""
+        token = job.assignment_token
+        if (job.state is not JobState.RUNNING or job.assigned_worker_id is None or token is None
+                or job.workspace is None or job.generation is None):
+            raise ValueError("worker.execute requires a claimed job with a workspace")
+        if task.attempt_id != job.attempt_id:
+            raise ValueError("execution task belongs to a different Attempt")
+        arguments = AssignmentArguments(
+            job_id=job.id, flow_id=job.required_flow_id, assignment_token=token,
+            workspace=job.workspace, generation=job.generation, task=task, secret=secret,
+            model=model, effort=effort,
+        )
+        return cls(**call_header(execution_call_id(job.id, token)), method="worker.execute", arguments=arguments)
+
+
+# Keep the original Python import compatible with the existing wire contract.
+Assignment = ExecuteRequest
 
 
 class StopExecution(ToolCall):
@@ -558,9 +585,26 @@ class SyncSkills(ToolCall):
     source: SkillRepositorySource | None
 
 
-class ArchiveAmpThread(ToolCall):
-    method: Literal["worker.archive_amp_thread"]
-    thread_id: str = Field(pattern=AMP_THREAD_PATTERN)
+class FlowArchived(ToolCall):
+    """An attempt has been archived. Upgraded pending notices may only identify its session."""
+
+    method: Literal["worker.flow_archived"]
+    flow_id: int | None = Field(gt=0)
+    attempt_id: int | None = Field(gt=0)
+    session_id: str | None
+
+    @model_validator(mode="after")
+    def _identity(self) -> Self:
+        if (self.flow_id is None) != (self.attempt_id is None):
+            raise ValueError("flow and attempt IDs must appear together")
+        if self.flow_id is None and not self.session_id:
+            raise ValueError("a legacy archive notification must identify its session")
+        return self
+
+
+class SessionArchiveResult(ToolResult):
+    method: Literal["worker.flow_archived"]
+    error_message: str | None = None
 
 
 class RepositoryDemand(ToolCall):
@@ -732,12 +776,12 @@ class FlowToolResponse(ToolResult):
 # The two fixed packages, grouped by receiving endpoint. Each alias is
 # the only list of its members; directional parsing and _FIXED_METHODS derive from them.
 type WorkerCalls = (
-    Assignment | StopExecution | ConversationQuery | WorkspaceDiffQuery | FileQuery | InferenceRequest
-    | RecoveryRejected | RepositoryDemand | CatalogQuery | SyncSkills | ArchiveAmpThread
+    ExecuteRequest | StopExecution | ConversationQuery | WorkspaceDiffQuery | FileQuery | InferenceRequest
+    | RecoveryRejected | RepositoryDemand | CatalogQuery | SyncSkills | FlowArchived
 )
 type WorkerResults = (
     ExecuteResult | StopResult | ConversationResult | WorkspaceDiffResult | FileResult | InferenceResult | ProvisionResult
-    | CatalogResult
+    | CatalogResult | SessionArchiveResult
 )
 type ServerCalls = Started | AcceptResultRequest | AcceptStop | FileRegister | FlowSearchCall | RenewPushCredential
 type ServerResults = AcceptResultResponse | StopAccepted | FileRegistered | FlowSearchResult | RenewPushCredentialResult
@@ -804,7 +848,7 @@ def reaction_job(item: ToolCall | ToolResult) -> int | None:
     """Identify job-local ordering, including server commands that carry no worker liveness."""
     if identity := item.execution():
         return identity[0]
-    if isinstance(item, (Assignment, StopExecution, RecoveryRejected)):
+    if isinstance(item, (ExecuteRequest, StopExecution, RecoveryRejected)):
         return item.arguments.job_id
     if isinstance(item, (InferenceRequest, InferenceResult)):
         return item.job_id
@@ -818,7 +862,7 @@ class Message[Payload: ToolCall | ToolResult](ProtocolModel):
     performs static checks only; receipt ACKs confer no business completion or authority.
     """
 
-    protocol_version: Literal[43]
+    protocol_version: Literal[45]
     message_id: MessageId
     connection_epoch: ConnectionEpoch | None
     ack: StrictBool
@@ -1036,7 +1080,7 @@ def accept_stop_id(receipt_id: MessageId) -> MessageId:
 
 
 class MessageHeader(TypedDict):
-    protocol_version: Literal[43]
+    protocol_version: Literal[45]
     message_id: MessageId
     connection_epoch: str | None
     ack: bool

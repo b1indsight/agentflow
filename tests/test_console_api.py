@@ -759,7 +759,7 @@ async def test_append_agent_task_delivers_to_existing_pr_and_records_input_once(
     assert task.images == body.get("images", [])
     assert task.purpose == "code"
     assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-1", "next-token", "epoch")
-    subject.mark_started(assigned, task, "worker-1")
+    subject.mark_started(assigned, "worker-1")
     # A console result stays in the Flow even when it delivers code or asks a follow-up.
     github.pull_request = github.pull_request.model_copy(update={"head_sha": "new"})
     github.refs = {task.branch: "new"}
@@ -806,7 +806,8 @@ def test_append_agent_task_accepts_without_starting_unsafe_work(console_runtime,
         elif scenario == "pending_result":
             connection.execute("UPDATE jobs SET result_received_at=now(),result_applied_at=NULL WHERE flow_id=%s", (flow.id,))
         elif scenario in ("unknown_execution", "stop"):
-            connection.execute("UPDATE jobs SET started_at=now() WHERE flow_id=%s", (flow.id,))
+            # The simulated start belongs to this binding, just as a real start uses the controller clock.
+            connection.execute("UPDATE jobs SET started_at=%s WHERE flow_id=%s", (store.database.now(), flow.id))
         elif scenario == "triage":
             with store.flows.locked(flow.id) as context:
                 store.reviews.using(context.database).create_batch(

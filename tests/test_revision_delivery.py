@@ -538,7 +538,7 @@ async def revision_control(store, completed_open_initial, revision_feedback, req
     assert isinstance(task, CodingTask)
     assert task.purpose == purpose
     assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "revision-token", "epoch")
-    subject.mark_started(job, task, "worker-a")
+    subject.mark_started(job, "worker-a")
     github.comments.clear()
     github.comment_bodies.clear()
     github.review_requests.clear()

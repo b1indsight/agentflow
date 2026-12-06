@@ -10,6 +10,7 @@ class JobKind(StrEnum):
     INITIAL = "initial"  # workspace initialization
     CODING = "coding"
     ARCHIVE = "archive"  # 收尾归档
+    SESSION_ARCHIVE = "session_archive"  # worker-local cleanup after an Attempt ends
     INFERENCE = "inference"
 
 

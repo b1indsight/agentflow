@@ -9,6 +9,7 @@ import pytest
 from loguru import logger
 
 from app.communication.dispatch import Dispatcher
+from app.communication.server_protocol import ProtocolViolation
 from app.contracts.protocol import (
     MAX_PAYLOAD_ITEMS,
     PayloadValidationError,
@@ -20,8 +21,7 @@ from app.contracts.protocol import (
     parse_worker_message,
     result_header,
 )
-from app.controler.workers.callbacks import PROVISION_RETRY_SECONDS
-from app.controler.workers.errors import ProtocolViolation
+from app.controler.workers.provisioning import PROVISION_RETRY_SECONDS
 from app.controler.workflow.service import ControlService
 from app.telemetry.logging import configure_logging
 from app.worker.execution.vcs import VcsVerificationError

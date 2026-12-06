@@ -58,7 +58,7 @@ Worker 根据持久 journal 停止执行，或用 `not_received` 确认未接单
 ### 分到一个位置，不等于已经启动进程
 
 1. **领取。** 控制端轮询时调用 [`AssignmentStore.assign_job(worker_id, token, connection_epoch, slot=…)`](../../app/persistence/assignments.py#L89-L108)。三个身份参数分别表示哪台机器、哪次分配、哪条连接。`execute` 选一份可写工作区并沿用原 Flow 的绑定；`infer` 选推理位置，不占仓库。返回 `None` 表示本次没有领到匹配的工作；返回 `Job` 只意味着分配已记录。
-2. **准备与授权。** [`JobCoordinator.prepare_for_assignment`](../../app/controler/workflow/coordinator.py#L138-L181)用该 Job 和同一组身份准备任务、模型设置和临时授权。成功返回 `AssignmentArguments`，携带工作区和代次；也可能返回 `JobState`，此时连接处理器应重新排队或结束这次准备，不能把状态值发给编码器。即便准备成功，发送前仍须经过 [`StopStore.authorize_dispatch` 的调用点](../../app/controler/workers/callbacks.py#L818-L841)：准备期间收到的取消，不能因为参数已经组装好就被忽略。
+2. **准备与授权。** [`JobCoordinator.initialize_execution`](../../app/controler/workflow/coordinator.py)用该 Job 和同一组身份准备任务、模型设置和临时授权。成功返回 `ExecutionInputs`，与 Job 一起入队；也可能返回 `JobState`，此时连接处理器应重新排队或结束这次准备，不能把状态值发给编码器。即便准备成功，发送前仍须经过 [`StopStore.authorize_dispatch` 的调用点](../../app/controler/workers/callbacks.py#L320)：准备期间收到的取消，不能因为参数已经组装好就被忽略。
 3. **执行。** [`WorkerStateCallbacks.on_execute`](../../app/worker/transport/state.py#L324-L360)核对连接已就绪、调用编号与分配凭据匹配，再交给本机执行对象。重复送达且已越过接收阶段的分配不会再启动编码器。首次工作由 [`RepositoryWorkspaces.claim`](../../app/worker/execution/workspaces.py#L341-L366)按仓库、Flow、位置及代次取回 `WorkspaceBinding`；旧代次或同代次已被别人占用都不能写。后续修订使用原工作区，而非就近找一个空目录。
 4. **调用编码后端。** [`WorkerExecutor.execute`](../../app/worker/execution/executor.py#L96-L119)接收有类型的任务、可选临时授权和工具调用接口，返回对应的 `ExecutionResult`。首轮与修订分别走自己的核验路径；归档任务核验归属后执行目录清理，不调用模型。[`CodingAgent.start` 和 `resume`](../../app/worker/coding_agent.py#L64-L95)只在调用方指定的目录运行后端；后者还需要明确的会话 ID。它们返回编码进程的结果，解释最终 JSON 是否满足业务契约仍是执行器的责任。
 

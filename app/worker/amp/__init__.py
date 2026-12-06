@@ -208,17 +208,18 @@ class AmpCodingAgent(CodingAgent):
         return await attachment.read(root)
 
     @staticmethod
-    async def archive_thread(thread_id: str) -> None:
+    async def archive_thread(thread_id: str) -> bool:
         """Hide the specified Amp thread without changing an execution's result."""
         try:
             result = await AmpCodingAgent.run_process(
                 ["threads", "archive", thread_id, "--log-file", os.devnull], timeout=20,
             )
             if not (result.exit_code or result.timed_out or result.overflow):
-                return
+                return True
         except OSError:
             pass  # Missing CLI or unavailable host: cleanup remains best effort.
         logger.warning("Could not archive Amp thread {}", thread_id)
+        return False
 
     @staticmethod
     async def run_process(

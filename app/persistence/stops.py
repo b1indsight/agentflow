@@ -18,6 +18,11 @@ from app.persistence.jobs import JobStore
 from app.persistence.repository import Repository
 from app.persistence.results import RESOURCE_JOB_SQL, UNCONFIRMED_EFFECT_SQL
 
+_PENDING_WORKER_STOPS = (
+    " FROM execution_stops s JOIN flows f ON f.id=s.flow_id"
+    " WHERE s.worker_id=%s AND s.state!='confirmed' AND NOT f.history_only"
+)
+
 
 class StopIntent(BaseModel):
     request_id: str
@@ -86,14 +91,25 @@ class StopStore(Repository):
             if not AssignmentStore(tx).assignment_active(job_id, worker_id, token, epoch):
                 return False
             with tx.connection() as conn:
-                conn.execute("UPDATE jobs SET dispatch_authorized_at=COALESCE(dispatch_authorized_at,%s) WHERE id=%s",
-                             (tx.now(), job_id))
-            return True
+                now = tx.now()
+                return conn.execute(
+                    "UPDATE jobs SET dispatch_authorized_at=COALESCE(dispatch_authorized_at,%s),"
+                    " lease_expires_at=CASE WHEN dispatch_authorized_at IS NULL THEN %s ELSE lease_expires_at END"
+                    " WHERE id=%s AND assignment_token=%s AND lease_expires_at>%s",
+                    (now, now + tx.lease_duration, job_id, token, now),
+                ).rowcount == 1
 
     def has_pending(self, flow_id: int) -> bool:
         with self._db.connection() as conn:
             return conn.execute("SELECT 1 FROM execution_stops WHERE flow_id=%s AND state!='confirmed' LIMIT 1",
                                 (flow_id,)).fetchone() is not None
+
+    def has_pending_for_worker(self, worker_id: str, flow_id: int) -> bool:
+        with self._db.connection() as conn:
+            return conn.execute(
+                "SELECT 1" + _PENDING_WORKER_STOPS + " AND s.flow_id=%s LIMIT 1",
+                (worker_id, flow_id),
+            ).fetchone() is not None
 
     def pending(self, worker_id: str) -> StopIntent | None:
         """Return one intent for legacy single-message callers, never use for recovery scans."""
@@ -104,9 +120,7 @@ class StopStore(Repository):
         """Enumerate every independent stop; omission is never cleanup evidence."""
         with self._db.connection() as conn:
             return conn.cursor(row_factory=class_row(StopIntent)).execute(
-                "SELECT * FROM execution_stops WHERE worker_id=%s AND state!='confirmed'"
-                " AND EXISTS (SELECT 1 FROM flows WHERE id=execution_stops.flow_id AND NOT history_only)"
-                " ORDER BY requested_at,request_id", (worker_id,),
+                "SELECT s.*" + _PENDING_WORKER_STOPS + " ORDER BY s.requested_at,s.request_id", (worker_id,),
             ).fetchall()
 
     def receipt_request(self, worker_id: str, request_id: str) -> StopIntent | None:

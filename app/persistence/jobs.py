@@ -139,6 +139,8 @@ class JobStore(Repository):
         The caller locks the workflow before any job writes, or supplies a Flow
         created in the same transaction. This method never reacquires those locks.
         """
+        if kind is JobKind.SESSION_ARCHIVE:
+            raise ValueError("use enqueue_session_archive for worker-targeted jobs")
         if kind is JobKind.INFERENCE:
             raise ValueError("use enqueue_inference to freeze an inference call")
         if (source_job_id is None) != (source_key is None):
@@ -350,7 +352,7 @@ class JobStore(Repository):
             raise ValueError("persisted results can only complete terminal jobs")
         now = self._db.now()
         candidate = self.get_job(job_id)
-        if candidate is None or candidate.kind is JobKind.INFERENCE:
+        if candidate is None or not candidate.uses_workspace:
             return False
         with self._db.transaction() as tx, tx.connection() as connection:
             tx.lock_workflow(candidate.required_flow_id)

@@ -9,21 +9,40 @@ from pydantic import JsonValue, ValidationError
 from app.contracts.protocol import (
     PROTOCOL_VERSION,
     AcceptResultRequest,
-    Assignment,
     CancelJob,
     CodingTaskResult,
+    ExecuteRequest,
     ExecuteResult,
     Failed,
+    FlowArchived,
     FlowToolRequest,
     Register,
     Registered,
+    WorkspaceInitTask,
     accept_result_id,
+    call_header,
     execution_call_id,
     parse_server_message,
     parse_worker_message,
     terminal_digest,
     terminal_id,
 )
+from app.domain.models import Job, JobKind, JobState
+
+
+def test_execute_request_requires_a_claim_and_its_own_attempt() -> None:
+    job = Job(id=42, flow_id=1, attempt_id=2, kind=JobKind.INITIAL, state=JobState.QUEUED)
+    task = WorkspaceInitTask(flow_id=1, attempt_id=2, repo="owner/repo", base_branch="main")
+    with pytest.raises(ValueError, match="claimed job"):
+        ExecuteRequest.from_job(job, task)
+
+    # A reopened Flow may have a task from the previous Attempt in memory.
+    claimed = job.model_copy(update={
+        "state": JobState.RUNNING, "assigned_worker_id": "worker", "assignment_token": "token",
+        "workspace": "a" * 32, "generation": 1,
+    })
+    with pytest.raises(ValueError, match="different Attempt"):
+        ExecuteRequest.from_job(claimed, task.model_copy(update={"attempt_id": 1}))
 
 
 def test_coding_result_rejects_patch_content() -> None:
@@ -221,7 +240,7 @@ def test_assignment_secret_remains_wire_only_and_flow_identity_is_checked() -> N
     }
     parsed = parse_server_message(json.dumps(message([call("worker.execute", arguments)])))
     item = parsed.payload[0]
-    assert isinstance(item, Assignment) and item.arguments.secret is not None
+    assert isinstance(item, ExecuteRequest) and item.arguments.secret is not None
     assert item.arguments.secret.push.token.get_secret_value() == "push-token"
     assert "push-token" not in repr(parsed)
     assert "push-token" in parsed.model_dump_json()
@@ -314,7 +333,7 @@ def test_mixed_control_ack_and_business_have_independent_identities() -> None:
         [terminal_item, accept, history], control="heartbeat", **IDENTITY, ack=True, ack_id="c" * 32
     )
     parsed = parse_worker_message(json.dumps(data))
-    assert PROTOCOL_VERSION == 43
+    assert PROTOCOL_VERSION == 45
     assert isinstance(parsed.payload[0], ExecuteResult)
     assert parsed.payload[0].terminal() == terminal
     assert isinstance(parsed.payload[1], AcceptResultRequest)
@@ -446,3 +465,10 @@ def test_infer_only_registration_cannot_claim_coding_recovery() -> None:
                    {"payload": [call("server.execution_started", IDENTITY)]}):
         with pytest.raises(ValidationError):
             parse_worker_message(json.dumps({**data, "execute": False, **fields}))
+
+
+@pytest.mark.parametrize("flow,attempt", [(None, None), (1, None), (None, 2)])
+def test_archive_notification_requires_complete_identity(flow, attempt):
+    with pytest.raises(ValidationError):
+        FlowArchived(**call_header(), method="worker.flow_archived",
+                     flow_id=flow, attempt_id=attempt, session_id=None)

@@ -22,7 +22,10 @@ from app.controler.reconciliation.pull_requests import Reconciler
 from app.controler.review.judge import ReviewJudge
 from app.controler.workers.callbacks import ServerCallbacks
 from app.controler.workers.conversation import ConversationBroker, ConversationService
+from app.controler.workers.credentials import PushCredentialRenewals
 from app.controler.workers.files import FileService, ServerFileCallbacks
+from app.controler.workers.flow import ServerFlowCallbacks
+from app.controler.workers.skills import WorkerSkillSync
 from app.controler.workflow.coordinator import JobCoordinator
 from app.controler.workflow.effects import ResultEffects
 from app.controler.workflow.inference import InferencePending, JobInference
@@ -38,6 +41,7 @@ from app.persistence.database import Database
 from app.persistence.readiness import database_ready
 from app.persistence.results import ResultStore
 from app.persistence.reviews import ReviewStore
+from app.persistence.settings import SettingsStore
 from app.persistence.webhooks import WebhookStore
 from app.persistence.workers import WorkerStore
 from app.plugins import get_plugin_manager
@@ -72,7 +76,7 @@ class ServerRuntime:
         )
         self.tools = FlowToolService(github, database=database)
         self.gateway = Gateway[WorkerMessageUnion, ServerMessageUnion]()
-        self.worker_sessions: set[ServerCallbacks] = set()
+        self.worker_sessions: dict[ServerCallbacks, WorkerSkillSync] = {}
         conversations = ConversationBroker(self.gateway)
         self.worker_tokens = {
             worker_id: token.get_secret_value()
@@ -133,10 +137,27 @@ class ServerRuntime:
         self.webhook_store = WebhookStore(database)
         self._tasks: list[asyncio.Task[None]] = []
 
+    def blocked_inference_flows(self) -> set[tuple[str, str, int]]:
+        """Rank inference workers using the Flow heads on every live connection."""
+        return {key for connection in self.worker_sessions for key in connection.occupied_flows()}
+
     def request_skill_sync(self) -> None:
         """Wake connected sessions to refresh skills; new sessions sync on registration."""
-        for session in self.worker_sessions:
-            session.request_skill_sync()
+        for skills in self.worker_sessions.values():
+            skills.request()
+
+    def create_flow_callbacks(self, worker: ServerCallbacks) -> ServerFlowCallbacks:
+        session = worker.session
+        renewals = PushCredentialRenewals(
+            worker_id=worker.worker_id, epoch=worker.epoch, execute=worker.register.execute,
+            assignments=worker.assignments, sign=self.coordinator.issue_push_secret,
+            validate_active=worker.validate_active, matches_current=worker.matches_current,
+            is_stopping=worker.is_stopping, session=session,
+        )
+        return ServerFlowCallbacks(
+            worker_id=worker.worker_id, session=session, jobs=worker.jobs, tools=self.tools, renewals=renewals,
+            validate_active=worker.validate_active, is_stopping=worker.is_stopping,
+        )
 
     async def serve_worker_session(
         self,
@@ -152,25 +173,27 @@ class ServerRuntime:
                 register=register,
                 session=session,
                 database=self.database,
-                tools=self.tools,
                 results=self.results,
                 notify_jobs=self.gateway.wake_all,
                 heartbeat_interval=self.settings.worker_heartbeat_interval,
                 heartbeat_timeout=self.settings.worker_heartbeat_timeout,
                 poll_interval=self.settings.worker_poll_interval,
                 metrics=self.metrics,
+                blocked_inference_flows=self.blocked_inference_flows,
             )
+            flow = self.create_flow_callbacks(callbacks)
+            skills = WorkerSkillSync(callbacks, SettingsStore(self.database), self.github)
             files = ServerFileCallbacks(worker_id=worker_id, session=session, store=self.files.store)
         except BaseException:
             await session.close()
             raise
-        self.worker_sessions.add(callbacks)
+        self.worker_sessions[callbacks] = skills
         try:
-            await self.gateway.serve(worker_id, session, callbacks, files, replace=True)
+            await self.gateway.serve(worker_id, session, flow, callbacks, files, skills, replace=True)
         finally:
-            self.worker_sessions.remove(callbacks)
+            del self.worker_sessions[callbacks]
             try:
-                await callbacks.aclose()
+                await asyncio.gather(callbacks.aclose(), flow.aclose())
             finally:
                 await files.aclose()
 

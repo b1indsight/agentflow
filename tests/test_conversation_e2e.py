@@ -41,7 +41,7 @@ async def test_http_history_finishes_while_execution_is_paused(
 
         monkeypatch.setattr(target, method, invoke)
 
-    pause(runtime.coordinator, "prepare_for_assignment", "preparation")
+    pause(runtime.coordinator, "initialize_execution", "preparation")
     pause(runtime.tools, "execute", "tool")
     pause(runtime.results, "_apply", "result")
     async def work_in_session(session_id, prompt, *, cwd, **kwargs):
@@ -98,6 +98,8 @@ async def test_http_history_finishes_while_execution_is_paused(
     monkeypatch.setattr(agent, "finish", finish_session)
     if backend == "amp":
         async def export(args, **kwargs):
+            if args[:2] == ["threads", "archive"]:
+                return AmpProcessResult(b"", b"", 0)
             if phase == "slow_export" and args[2] == session:
                 # Scale time 1:10: a valid 15s export must outlast the old 10s broker budget.
                 await asyncio.sleep(1.5)

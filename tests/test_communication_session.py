@@ -3,7 +3,7 @@ from typing import Literal
 
 import pytest
 
-from app.communication.session import Session, SessionClosed, SessionOverflow
+from app.communication.session import Session, SessionClosed, SessionOverflow, SessionTimeout
 from app.contracts.protocol import (
     Message,
     ToolCall,
@@ -138,6 +138,20 @@ async def test_bounded_fifo_backpressures_bursts_then_drains_before_disconnect(c
             assert await session.next_event() == Packet.model_validate_json(raw)
         with pytest.raises(ConnectionError, match="lost"):
             await session.next_event()
+    finally:
+        await session.close()
+
+
+async def test_receive_deadline_expires_during_wait_and_can_be_disabled():
+    session = make_session(Socket())
+    try:
+        waiting = asyncio.create_task(session.next_event())
+        await asyncio.sleep(0)
+        session.set_receive_timeout(.01)
+        with pytest.raises(SessionTimeout):
+            await asyncio.wait_for(waiting, 1)
+        session.set_receive_timeout(None)
+        assert await session.next_event(until=asyncio.get_running_loop().time() + .01) is None
     finally:
         await session.close()
 

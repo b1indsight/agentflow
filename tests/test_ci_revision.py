@@ -99,7 +99,7 @@ async def test_ci_failure_reaches_worker_only_for_current_head(
     queued = store.jobs.list_jobs(flow.id)[-1]
     assert queued.payload["instruction"] == "Later message" and queued.id != job.id
     assert store.assignments.start_assignment(job.id, replay.attempt_id, "worker-a", "revision", "epoch")
-    subject.mark_started(job, replay, "worker-a")
+    subject.mark_started(job, "worker-a")
     assert await apply_result(subject, job, verified_result(replay)) is JobState.DONE
     # A controller restart can observe the very same failed run after the agent finished.
     await scanner._check(check)
@@ -116,7 +116,7 @@ async def test_manual_ci_retry_after_head_change_preserves_separate_browser_job(
     task = await subject.prepare(job)
     assert isinstance(task, CodingTask)
     assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "revision", "epoch")
-    subject.mark_started(job, task, "worker-a")
+    subject.mark_started(job, "worker-a")
     service = ControlService(database=store.database)
     note = "Finish the push."
     service.append_agent_task(flow.id, note, "retry-note")

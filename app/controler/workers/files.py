@@ -118,8 +118,7 @@ class ServerFileCallbacks:
                                   error="registration_unavailable")
 
     async def _send(self, result: FileRegistered) -> None:
-        await self.session.send(ServerMessage(**message_header(self.session.epoch),
-                                              control=None, payload=[result]))
+        await self.session.send_payload(result)
 
     async def prepare(self) -> None:
         # Like worker file reads, this bounded burst does not consume Session watch slots.

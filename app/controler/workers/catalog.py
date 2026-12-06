@@ -1,6 +1,7 @@
 """Discover model options from ready coding sessions, without scheduling a job."""
 
 import asyncio
+from collections.abc import Iterable
 from typing import get_args
 
 from app.communication.gateway import Gateway, Registration
@@ -31,7 +32,7 @@ async def _query(peer: Registration[WorkerMessageUnion, ServerMessageUnion]) -> 
 
 
 async def read_catalog(gateway: Gateway[WorkerMessageUnion, ServerMessageUnion],
-                       connections: set[ServerCallbacks]) -> dict[str, CatalogGroup]:
+                       connections: Iterable[ServerCallbacks]) -> dict[str, CatalogGroup]:
     """Take one live snapshot; do not count a superseded session as a second worker."""
     agents = []
     queries = []
