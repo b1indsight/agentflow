@@ -390,7 +390,7 @@ class JobCoordinator:
             tx = locked.database
             jobs_tx = self.jobs.using(tx)
             current = tx.lock_job(job.id)
-            if current is None or current.state is not JobState.RUNNING:
+            if current is None or current.state is not JobState.RUNNING or current.assignment_token != job.assignment_token:
                 return
             if current.result_received_at is None:
                 message = Failed(

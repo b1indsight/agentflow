@@ -157,6 +157,19 @@ async def test_coordinator_rechecks_after_capability_io(store, pending_revision,
     assert store.jobs.get_job(job.id).prepare_failures == 0
 
 
+async def test_retired_initializer_cannot_fail_replacement(store, pending_revision):
+    _, old_claim, _, _, coordinator = pending_revision
+    assert store.assignments.requeue_assignment(old_claim.id, "worker-a", "token", "epoch")
+    replacement = store.assignments.assign_job("worker-a", "replacement", "epoch")
+    assert replacement.id == old_claim.id
+
+    await coordinator.fail(old_claim, "obsolete revision snapshot")
+    stored = store.jobs.get_job(replacement.id)
+    assert stored.state is JobState.RUNNING
+    assert stored.assignment_token == "replacement"
+    assert stored.result_received_at is None
+
+
 @pytest.mark.parametrize("retire_claim", [False, True])
 async def test_cancelling_preparation_joins_capability_io(store, pending_revision, monkeypatch, retire_claim):
     # Disconnect cleanup must wait for the signer to stop before releasing the connection.
