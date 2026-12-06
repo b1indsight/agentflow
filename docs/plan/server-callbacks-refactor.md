@@ -26,6 +26,22 @@
 
 Flow 工具请求由 ServerFlowCallbacks 处理，文件请求由 ServerFileCallbacks 处理，skills 配置由 WorkerSkillSync 准备后排入连接队列。上述处理器都使用当前连接的身份；需要跨重连保留的分配、结果和停止记录由存储层维护。[连接组装](../../app/controler/runtime.py#L149)
 
+## current 和 _outbox 怎样统一管理？
+
+**现状。** `_outbox` 目前唯一的生产方是 WorkerSkillSync。poll 取出 SyncSkills 后立即发送。普通 Job 走另一条路：AssignmentSource.ready 交出已授权的 Job 和 ExecuteRequest，poll 在写入连接前登记 current、starting 和预期回复。重连时，已有执行还可以直接恢复到 current。这两处容器目前没有保存同一份待发执行请求。[skills 入队](../../app/controler/workers/skills.py#L55) · [两条发送路径](../../app/controler/workers/callbacks.py#L313)
+
+**建议的合并边界。** 让一个连接内对象维护待发顺序及在途执行。待发顺序用 FIFO，在途执行按 Job ID 查找并核对领取 token。在途表保存一份 Job 和本连接正在等待的回执阶段。FIFO 只表示发送顺序，出队仅代表开始处理这次发送。普通消息没有 Job ID，可以在发送后结束其生命周期。
+
+| 输入 | 建议的连接内状态变化 |
+|---|---|
+| 一条 skills 配置 | 待发 → 取出并发送。无需建立在途 Job 记录。 |
+| 一份准备好的执行 | 到它的发送位置，确认同一 Flow 的旧执行已收尾，取得派发授权，登记「等待 Started」和回复处理器，再写入连接。已准备的请求若还需排队，应在实际发送前授权。 |
+| 收到 Started、心跳、执行结果 | Started 核验成功后进入「执行中」；有效心跳只续对应 Job 的租约；结果持久化并应用后等待最终确认。等待确认期间继续阻止同一 Flow 的后继执行。 |
+| 结果或停止确认 | 正常路径在最终确认回复发出后移除匹配记录。停止请求与停止回执按具体请求及 token 关联；注册恢复时可能先拿到停止请求，因此停止记录必须能独立于已派发 Job 存在。 |
+| 已授权后发送失败或连接重建 | 保留数据库中的派发事实。新连接按 worker 日志恢复在途记录或重放回执，避免把旧执行当成新请求再次派发。 |
+
+第一步可以先把 current 和 starting 合成按 Job ID 查的执行记录，验证启动、停止与恢复路径。之后统一发送入口时，应保留 skills 消息、停止请求及普通执行原有的发送顺序，也要保留 AssignmentSource 的领取 FIFO。数据库负责跨连接的执行事实，连接内记录只跟踪该连接接下来等待什么。[结果确认](../../app/controler/workers/callbacks.py#L475) · [重连恢复](../../app/controler/workers/callbacks.py#L813)
+
 ## 用一次编码 Job 串起这些接口
 
 1. **连接就绪。** Runtime 创建实例；Gateway 发布连接并调用 opened。ServerCallbacks 处理 worker 的库存和恢复记录，最后一页核对完成后回复 Registered(ready=True)。[握手](../../app/controler/workers/callbacks.py#L210)
