@@ -14,7 +14,13 @@ from contextlib import asynccontextmanager, contextmanager
 from typing import Protocol
 
 from app.communication.reactions import Reaction, Reactions, Ready
-from app.contracts.protocol import Message
+from app.contracts.protocol import (
+    Message,
+    ServerMessage,
+    ServerMessageUnion,
+    ServerPayload,
+    message_header,
+)
 from app.contracts.validation import PayloadRejected, RejectedMessage
 
 _MAX_WATCHES = 4
@@ -323,6 +329,16 @@ class Session[Incoming: Message, Outgoing: Message]:
                     return None
         finally:
             self._receiving = False
+
+    async def send_payload(
+        self: Session[Incoming, ServerMessageUnion],
+        item: ServerPayload,
+        *,
+        is_current: Callable[[], bool] | None = None,
+    ) -> bool:
+        """Send one server call or reply on this connection, preserving the write-time guard."""
+        message = ServerMessage(**message_header(self.epoch), control=None, payload=[item])
+        return await self.send(message, is_current=is_current)
 
     async def send(
         self, message: Outgoing, *following: Outgoing, is_current: Callable[[], bool] | None = None

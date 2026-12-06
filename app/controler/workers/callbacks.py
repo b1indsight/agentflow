@@ -587,8 +587,8 @@ class ServerCallbacks:
             else:
                 token = item.arguments.assignment_token
                 reply = RenewPushCredentialResult(**header, method=item.method, secret=secret)
-                if await self.session.send(
-                    ServerMessage(**message_header(self.epoch), control=None, payload=[reply]),
+                if await self.session.send_payload(
+                    reply,
                     is_current=partial(self._renewal_current, job_id, token, scope),
                 ):
                     continue
@@ -890,9 +890,7 @@ class ServerCallbacks:
                 if len(self._sent) > MAX_PAYLOAD_ITEMS * 2:
                     self._sent.pop(next(iter(self._sent)))
         try:
-            return await self.session.send(
-                ServerMessage(**message_header(self.epoch), control=None, payload=[item])
-            )
+            return await self.session.send_payload(item)
         except BaseException:
             if isinstance(item, ToolCall):
                 self.routes.forget_reply(item.message_id)  # Callers bind replies before sending.

@@ -129,7 +129,7 @@ flowchart TD
 
 ### ServerCallbacks 维护哪一份状态？
 
-**只有 worker ID 时怎样发送消息？** 调用 `peer = runtime.gateway.get(worker_id)` 取得当前已发布的 Registration。若返回 None，当前没有可路由的连接。已有完整协议消息时用 `await peer.session.send(message)`；构造普通业务信封时，`ServerMessage` 的消息头取自该 Session 的 epoch。需要等待业务回复时，用 `request_reply(peer, call, reply_type, message, timeout=…)`，它在同一个 peer 上先登记回复再发送。控制台查询工作区差异就走这条路径。[路由查找](../../app/communication/gateway.py#L133) · [发送](../../app/communication/session.py#L327) · [实际查询](../../app/controler/console/api.py#L180)
+**只有 worker ID 时怎样发送消息？** 调用 `peer = runtime.gateway.get(worker_id)` 取得当前已发布的 Registration。若返回 None，当前没有可路由的连接。发送单个控制端业务调用或回复时用 `await peer.session.send_payload(item)`。例如传入 Assignment 后，Session 使用自己的 epoch 创建 ServerMessage，再通过发送锁写出。已有完整协议消息时可调用 `await peer.session.send(message)`。需要等待业务回复时，用 `request_reply(peer, call, reply_type, message, timeout=…)`，它在同一个 peer 上先登记回复再发送。控制台查询工作区差异就走这条路径。[路由查找](../../app/communication/gateway.py#L133) · [发送](../../app/communication/session.py#L333) · [实际查询](../../app/controler/console/api.py#L180)
 
 **谁持有 Session？** 每条已发布的控制端 worker 连接有 **4 个对象**把同一个 Session 直接保存为字段。
 
