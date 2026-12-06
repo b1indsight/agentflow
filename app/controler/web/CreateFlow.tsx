@@ -1,5 +1,5 @@
 import { type RefObject, useEffect, useId, useRef, useState } from "react";
-import { ArrowDown, Plus, RefreshCw, X } from "lucide-react";
+import { ArrowDown, Book, Plus, RefreshCw } from "lucide-react";
 import { createFailure, createFlow, getFlowTargets } from "./api";
 import { Button } from "./components/ui/button";
 import { Select } from "./components/ui/select";
@@ -10,6 +10,22 @@ import type { CodingAgent, FlowTarget } from "./types";
 
 const targetKey = (target: FlowTarget) =>
   `${target.installation_id}:${target.repo}`;
+
+const repositoryPreference = "agentflow.lastFlowRepository";
+
+function lastRepository(): FlowTarget | null {
+  try {
+    const target = JSON.parse(
+      localStorage.getItem(repositoryPreference) ?? "null",
+    );
+    return typeof target?.repo === "string" &&
+      Number.isSafeInteger(target.installation_id)
+      ? target
+      : null;
+  } catch {
+    return null;
+  }
+}
 
 /** Drafts and uncertain writes survive closing; only confirmed creation clears the form. */
 export function CreateFlow({
@@ -25,7 +41,7 @@ export function CreateFlow({
   const request = useRef<AbortController | null>(null);
   const submitting = useRef(false);
   const [targets, setTargets] = useState<FlowTarget[]>([]);
-  const [selected, setSelected] = useState<FlowTarget | null>(null);
+  const [selected, setSelected] = useState<FlowTarget | null>(lastRepository);
   const [agent, setAgent] = useState<CodingAgent>();
   const [body, setBody] = useState("");
   const [files, setFiles] = useState<File[]>([]);
@@ -100,7 +116,6 @@ export function CreateFlow({
       const flow = await createFlow(selected, content.task, files, agent);
       setBody("");
       setFiles([]);
-      setSelected(null);
       setAgent(undefined);
       dialog.current?.close();
       onCreated(flow.id);
@@ -121,8 +136,9 @@ export function CreateFlow({
         if (submitting.current) event.preventDefault();
       }}
       onToggle={(event) => {
-        if (event.newState === "open" && !loaded && !request.current)
-          void read();
+        if (event.newState !== "open") return;
+        event.currentTarget.querySelector("textarea")?.focus();
+        if (!loaded && !request.current) void read();
       }}
     >
       <form
@@ -132,34 +148,73 @@ export function CreateFlow({
         }}
         aria-busy={pending}
       >
-        <h2 id={`${id}-heading`}>新建 Flow</h2>
-        <label htmlFor={`${id}-project`}>Project（代码仓库）</label>
-        <Select
-          id={`${id}-project`}
-          required
-          autoFocus
-          value={selected ? targetKey(selected) : ""}
-          disabled={pending || uncertain}
-          aria-describedby={`${id}-targets`}
-          onChange={(event) => {
-            setSelected(
-              options.find(
-                (target) => targetKey(target) === event.target.value,
-              ) ?? null,
-            );
-            setFailure(null);
-          }}
-        >
-          <option value="" disabled>
-            请选择 owner/name
-          </option>
-          {options.map((target) => (
-            <option key={targetKey(target)} value={targetKey(target)}>
-              {target.repo}
+        <header className="create-flow-header">
+          <h2 id={`${id}-heading`}>新建 Flow</h2>
+          <span aria-hidden="true">/</span>
+          <Select
+            leadingIcon={Book}
+            id={`${id}-project`}
+            aria-label="Project（代码仓库）"
+            required
+            value={selected ? targetKey(selected) : ""}
+            disabled={pending || uncertain}
+            aria-describedby={`${id}-targets`}
+            onChange={(event) => {
+              const target = options.find(
+                (item) => targetKey(item) === event.target.value,
+              );
+              if (!target) return;
+              setSelected(target);
+              try {
+                localStorage.setItem(
+                  repositoryPreference,
+                  JSON.stringify(target),
+                );
+              } catch {
+                // This dialog still remembers the selection when storage is unavailable.
+              }
+              setFailure(null);
+            }}
+          >
+            <option value="" disabled hidden>
+              请选择 owner/name
             </option>
-          ))}
-        </Select>
-        <p id={`${id}-targets`} className="create-flow-hint" role="status">
+            {options.map((target) => (
+              <option key={targetKey(target)} value={targetKey(target)}>
+                {target.repo}
+              </option>
+            ))}
+          </Select>
+          <Button
+            type="button"
+            className="btn"
+            aria-label="重新读取项目"
+            title="重新读取项目"
+            disabled={loading || pending}
+            onClick={() => void read(true)}
+          >
+            <RefreshCw aria-hidden="true" />
+          </Button>
+          <Button
+            type="button"
+            className="btn create-flow-close"
+            aria-label={uncertain ? "安全关闭" : "取消"}
+            title={uncertain ? "安全关闭" : "取消"}
+            disabled={pending}
+            onClick={close}
+          >
+            <kbd>Esc</kbd>
+          </Button>
+        </header>
+        <p
+          id={`${id}-targets`}
+          className={
+            loaded && targets.length && !loading && !more
+              ? "sr-only"
+              : "create-flow-hint"
+          }
+          role="status"
+        >
           {loading
             ? "正在读取项目…"
             : !loaded
@@ -189,66 +244,68 @@ export function CreateFlow({
             。可重试读取，或重新读取项目清单。
           </p>
         )}
-        <div className="create-flow-read-actions">
-          {(more || readError) && (
-            <Button
-              type="button"
-              className="btn"
-              aria-label={readError ? "重试读取项目" : "读取更多项目"}
-              title={readError ? "重试读取项目" : "读取更多项目"}
-              disabled={loading || pending}
-              onClick={() => void read(readError?.reset ?? false)}
-            >
-              {readError ? (
-                <RefreshCw aria-hidden="true" />
-              ) : (
-                <ArrowDown aria-hidden="true" />
-              )}
-              {readError && "重试读取项目"}
-            </Button>
-          )}
+        {(more || readError) && (
           <Button
             type="button"
             className="btn"
-            aria-label="重新读取项目"
-            title="重新读取项目"
+            aria-label={readError ? "重试读取项目" : "读取更多项目"}
+            title={readError ? "重试读取项目" : "读取更多项目"}
             disabled={loading || pending}
-            onClick={() => void read(true)}
+            onClick={() => void read(readError?.reset ?? false)}
           >
-            <RefreshCw aria-hidden="true" />
+            {readError ? (
+              <RefreshCw aria-hidden="true" />
+            ) : (
+              <ArrowDown aria-hidden="true" />
+            )}
+            {readError && "重试读取项目"}
           </Button>
-        </div>
-        <label htmlFor={`${id}-body`}>任务内容</label>
-        <FlowTaskInput
-          files={files}
-          onFilesChange={(next) => {
-            setFiles(next);
-            setFailure(null);
-          }}
-          id={`${id}-body`}
-          required={!files.length}
-          rows={7}
-          value={body}
-          disabled={pending || uncertain}
-          aria-invalid={Boolean(body && !content.ok)}
-          aria-describedby={
-            body && !content.ok ? `${id}-validation` : undefined
-          }
-          placeholder="描述任务要求、背景和验收方式…"
-          onValueChange={(value) => {
-            setBody(value);
-            setFailure(null);
-          }}
-        >
-          <AttemptAgentSelect
-            value={agent}
-            disabled={pending || uncertain}
-            onChange={(next) => {
-              setAgent(next);
+        )}
+
+        <div className="composer-panel create-flow-input">
+          <FlowTaskInput
+            files={files}
+            onFilesChange={(next) => {
+              setFiles(next);
               setFailure(null);
             }}
-          />
-        </FlowTaskInput>
+            id={`${id}-body`}
+            required={!files.length}
+            aria-label="任务内容"
+            conversation
+            rows={4}
+            onSubmitShortcut={() => void submit()}
+            value={body}
+            disabled={pending || uncertain}
+            aria-invalid={Boolean(body && !content.ok)}
+            aria-describedby={
+              body && !content.ok ? `${id}-validation` : undefined
+            }
+            placeholder="描述任务要求、背景和验收方式…"
+            onValueChange={(value) => {
+              setBody(value);
+              setFailure(null);
+            }}
+          >
+            <AttemptAgentSelect
+              value={agent}
+              disabled={pending || uncertain}
+              onChange={(next) => {
+                setAgent(next);
+                setFailure(null);
+              }}
+            />
+            <Button
+              type="submit"
+              className="btn create-flow-submit"
+              title="Ctrl / ⌘ + Enter 新建 Flow"
+              disabled={pending || uncertain || !selected || !content.ok}
+            >
+              <Plus aria-hidden="true" />
+              {pending ? "正在创建…" : "创建 ⌘↵"}
+            </Button>
+          </FlowTaskInput>
+        </div>
         {body && !content.ok && (
           <p id={`${id}-validation`} className="create-flow-error" role="alert">
             {content.error}
@@ -264,39 +321,20 @@ export function CreateFlow({
             正在提交，请勿关闭；关闭表单不能撤销创建。
           </p>
         )}
-        <div className="create-flow-actions">
+
+        {uncertain && (
           <Button
             type="button"
-            className="btn"
-            aria-label={uncertain ? "安全关闭" : "取消"}
-            title={uncertain ? "安全关闭" : "取消"}
-            disabled={pending}
-            onClick={close}
+            className="btn create-flow-verify"
+            onClick={() => {
+              close();
+              onVerify();
+            }}
           >
-            <X aria-hidden="true" />
+            <RefreshCw aria-hidden="true" />
+            关闭并清空筛选、刷新看板核对
           </Button>
-          {uncertain && (
-            <Button
-              type="button"
-              className="btn create-flow-verify"
-              onClick={() => {
-                close();
-                onVerify();
-              }}
-            >
-              <RefreshCw aria-hidden="true" />
-              关闭并清空筛选、刷新看板核对
-            </Button>
-          )}
-          <Button
-            type="submit"
-            className="btn create-flow-submit"
-            disabled={pending || uncertain || !selected || !content.ok}
-          >
-            <Plus aria-hidden="true" />
-            {pending ? "正在开启 Flow…" : "开启 Flow"}
-          </Button>
-        </div>
+        )}
       </form>
     </dialog>
   );

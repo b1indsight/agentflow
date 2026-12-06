@@ -52,6 +52,7 @@ CREATE TABLE IF NOT EXISTS attempts (
         delivery_version,delivery_created_at,delivery_updated_at) IS NULL
     OR (delivery_branch IS NOT NULL AND delivery_state IS NOT NULL AND delivery_version IS NOT NULL
         AND delivery_created_at IS NOT NULL AND delivery_updated_at IS NOT NULL)),
+  awaiting_input BOOLEAN NOT NULL DEFAULT FALSE,
   codex_session_id TEXT,
   session_generation INTEGER NOT NULL DEFAULT 0,
   last_revision_summary TEXT NOT NULL DEFAULT '',
@@ -266,6 +267,8 @@ CREATE INDEX IF NOT EXISTS ix_result_effects_due ON result_effects(next_attempt_
   WHERE state NOT IN ('succeeded','failed','skipped');
 """
 
+REVIEW_BATCH_JOB_INDEX = "CREATE UNIQUE INDEX IF NOT EXISTS ux_review_batch_job ON review_batches(job_id) WHERE job_id IS NOT NULL;"
+
 REVIEW_SCHEMA = """
 -- One row per content version of a GitHub feedback object; objects are global, not per Flow.
 -- New objects encode item_id as github_id*4+kind code; upgraded objects keep their frozen IDs.
@@ -356,6 +359,7 @@ BASE_BRANCH_UPGRADE = (
 
 # These declarations also apply to existing v3 databases when the column is absent.
 COLUMN_ADDITIONS = {
+    ("attempts", "awaiting_input"): "ALTER TABLE attempts ADD COLUMN IF NOT EXISTS awaiting_input BOOLEAN NOT NULL DEFAULT FALSE",
     ("flows", "base_branch"): "ALTER TABLE flows ADD COLUMN IF NOT EXISTS base_branch TEXT NOT NULL DEFAULT 'main'",
     ("flow_executions", "repo_identity"): "ALTER TABLE flow_executions ADD COLUMN IF NOT EXISTS repo_identity TEXT",
     ("attempts", "coding_agent"): "ALTER TABLE attempts ADD COLUMN IF NOT EXISTS coding_agent TEXT"
@@ -429,6 +433,7 @@ SCHEMAS = (
     DISPATCH_NOTIFY,
     RESULT_SCHEMA,
     REVIEW_SCHEMA,
+    REVIEW_BATCH_JOB_INDEX,
     RECONCILE_SCHEMA,
     PROJECT_SCHEMA,
     CONSOLE_SCHEMA,

@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from app.contracts.protocol import ExecuteRequest, Failed, RevisionTask, SyncSkills, call_header
+from app.contracts.protocol import CodingTask, ExecuteRequest, Failed, SyncSkills, call_header
 from app.contracts.receipts import decode_result_inbox
 from app.controler.workflow.lifecycle import pause_delivery
 from app.controler.workflow.preparation import ExecutionInputs, PreparationStale
@@ -234,7 +234,7 @@ async def test_transient_read_requeues_and_recovers_without_a_revision_cycle(sto
     prepared = await preparation.initialize_execution(retry, "worker-a", "retry", "epoch")
     assert (
         isinstance(prepared, ExecutionInputs)
-        and isinstance(prepared.task, RevisionTask)
+        and isinstance(prepared.task, CodingTask)
         and prepared.secret is not None
     )
     assert prepared.secret.push.repository == prepared.task.repo

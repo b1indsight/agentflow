@@ -7,9 +7,9 @@ const composerCopy = {
     label: "补充要求",
     placeholder: "补充要求、回答问题，或告诉 Agent 下一步做什么…",
   },
-  note: {
-    label: "收尾留言",
-    placeholder: "记录本次执行的收尾事项…",
+  finalizing: {
+    label: "本次执行消息",
+    placeholder: "本次执行正在归档",
   },
   archived: {
     label: "本次执行消息",
@@ -19,12 +19,16 @@ const composerCopy = {
 
 /** Append an Agent task; task editing is shared with Flow creation. */
 export function AgentTaskInput({
+  instruction,
+  setInstruction,
   onSubmit,
   mode,
   busy,
   hidden,
   children,
 }: {
+  instruction: string;
+  setInstruction: (value: string) => void;
   children?: ReactNode;
   onSubmit: (
     instruction: string,
@@ -36,14 +40,13 @@ export function AgentTaskInput({
   hidden: boolean;
 }) {
   const id = useId();
-  const [instruction, setInstruction] = useState("");
   const [files, setFiles] = useState<File[]>([]);
   const [status, setStatus] = useState<"idle" | "pending" | "sent" | "error">(
     "idle",
   );
   const [error, setError] = useState("");
   const { label, placeholder } = composerCopy[mode];
-  const disabled = busy || status === "pending" || mode === "archived";
+  const disabled = busy || status === "pending" || mode !== "active";
   const icon = {
     idle: Send,
     pending: LoaderCircle,
@@ -97,7 +100,7 @@ export function AgentTaskInput({
   return (
     <form
       hidden={hidden}
-      className="flow-input"
+      className="flow-input composer-panel"
       aria-label="与 Agent 交流"
       onSubmit={(event) => {
         event.preventDefault();

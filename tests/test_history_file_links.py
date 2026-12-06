@@ -1,6 +1,7 @@
 """Outbound history rewrites destinations without changing native history or its cursors."""
 
 import asyncio
+import base64
 import json
 from unittest.mock import AsyncMock
 from urllib.parse import quote
@@ -10,12 +11,12 @@ from pydantic import SecretStr
 
 from app.contracts.conversation import HistoryPage, HistoryQuery
 from app.contracts.files import FileFailure
+from app.contracts.turn_content import render_turn_message
 from app.persistence.activity import ActivityStore
 from app.persistence.console import ConsoleStore
 from app.worker.amp import AmpCodingAgent, AmpProcessResult
 from app.worker.codex import CodexAgent
 from app.worker.config import WorkerSettings
-from app.worker.execution.prompts import build_revision_retry_prompt
 from app.worker.runtime import WorkerRuntime
 from tests.test_conversation_history import AMP_SESSION, SESSION, message, rollout
 from tests.test_remote_e2e import remote_connection
@@ -33,6 +34,40 @@ def worker(tmp_path, monkeypatch):
         serve_ws_url="wss://unused", worker_root=tmp_path / "worker",
         trusted_host_execution=False,
     ))
+
+
+async def test_oversized_tool_screenshots_use_local_file_registration(worker, tmp_path, monkeypatch):
+    # Three screenshots in one tool result used to strand the cursor before the next message.
+    images = [b"\x89PNG\r\n\x1a\n" + bytes([i]) * 70_000 for i in range(3)]
+    # Repeated sightings occupy spans in the text but only one file slot.
+    sequence = [images[0]] * 16 + images[1:]
+    output = [{"type": "input_text", "text": "[untrusted](file:///private/log)"},
+              *({"type": "input_image", "image_url": "data:image/png;base64," + base64.b64encode(data).decode()}
+                for data in sequence)]
+    path = rollout(tmp_path / "codex", [{"type": "response_item", "payload": {
+        "type": "custom_tool_call_output", "call_id": "capture", "output": output,
+    }}, message("assistant", "after screenshots")])
+    original = path.read_bytes()
+    registered = {}
+
+    async def register(path, owner):
+        handle = worker._agents[owner].register_file(path, worker.files)
+        registered[handle] = path.read_bytes()
+        return "/api/files/" + handle
+
+    monkeypatch.setattr(worker, "register_file", register)
+    query = HistoryQuery(session_id=SESSION, limit=1)
+    first = await worker.read_history(query)
+    result, = first.items
+    assert result.call_id == "capture" and result.kind == "tool_result"
+    label, *links = result.content.text.splitlines()
+    assert label == "[untrusted](file:///private/log)"
+    assert [registered[url.removeprefix("/api/files/").split("#")[0]] for url in links] == sequence
+    assert len(registered) == 3 and len(first.model_dump_json()) < 4096
+    assert await worker.read_history(query) == first
+    tail = await worker.read_history(HistoryQuery(session_id=SESSION, cursor=first.next_cursor))
+    assert [item.content.text for item in tail.items] == ["after screenshots"]
+    assert not tail.has_more and path.read_bytes() == original
 
 
 async def test_only_message_markdown_destinations_are_registered(worker, tmp_path, monkeypatch):
@@ -184,7 +219,7 @@ async def test_revision_context_and_request_register_only_rendered_images(worker
     url = "https://ampcode.com/user-content/temporary-files/" + "b" * 64 + "-preview.png"
     # A literal CDATA terminator in a fenced example must not end the fold or register the example.
     background = f"Review the example:\n\n```md\n]]>\n![example](/private/example)\n```\n\n![previous]({url})"
-    prompt = build_revision_retry_prompt(background, f"![current]({url})")
+    prompt = render_turn_message(background, f"![current]({url})")
     rollout(tmp_path / "codex", [message("user", prompt)])
     register = AsyncMock(return_value=LINK)
     monkeypatch.setattr(worker, "register_file", register)

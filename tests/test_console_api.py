@@ -425,7 +425,7 @@ async def test_flow_stream_replays_committed_job_ends_after_last_event_id(stream
 
     assert await streaming_console.results.apply(first.id) is JobState.FAILED
     enqueue_job(store, flow.id, JobKind.INITIAL)
-    enqueue_job(store, flow.id, JobKind.REVISION)
+    enqueue_job(store, flow.id, JobKind.CODING)
     store.inference.enqueue_inference(InferenceTask(messages=[InferenceMessage(role="user", content="name")]),
                                       flow_id=flow.id)
     await asyncio.to_thread(streaming_console.service.cancel, flow)
@@ -713,17 +713,15 @@ def flow_ready_for_agent_task(store):
     return apply_flow_event(store, flow, FlowEvent.DELIVERY_APPLIED)
 
 
-@pytest.mark.parametrize("request_key", ["agent_task_request_id", "console_request_id"])
-@pytest.mark.parametrize("questions", [[], ["Which shortcut?"]])
-async def test_append_agent_task_uses_revision_pipeline_and_records_input_once(
-    console_runtime, store, flow_ready_for_agent_task, recording_resources, request_key, questions
+@pytest.mark.parametrize("images,questions", [([], []), ([PNG_IMAGE], ["Which shortcut?"])])
+async def test_append_agent_task_delivers_to_existing_pr_and_records_input_once(
+    console_runtime, store, flow_ready_for_agent_task, recording_resources, images, questions
 ):
     # A lost response must not duplicate work, including after the ordinary revision completes.
     flow = flow_ready_for_agent_task
     path = f"/api/flows/{flow.id}/agent-tasks"
     body = {"instruction": "  添加键盘导航\n保留现有行为  ", "request_id": str(uuid4())}
-    if request_key == "agent_task_request_id":
-        body["images"] = [PNG_IMAGE]
+    body["images"] = images
     with TestClient(create_app(console_runtime)) as client:
         headers = console_runtime.issuer.headers()
         response = client.post(path, json=body, headers=headers)
@@ -743,9 +741,9 @@ async def test_append_agent_task_uses_revision_pipeline_and_records_input_once(
     assert messages[0]["attempt_id"] == flow.current_attempt_id
     assert messages[0]["author"] == "user"
     job = store.jobs.list_jobs(flow.id)[-1]
-    assert job.kind is JobKind.REVISION
+    assert job.kind is JobKind.CODING
     assert job.payload["agent_task_request_id"] == body["request_id"]
-    assert store.reviews.for_job(job).trigger == "strong"
+    assert store.reviews.batch_for_job(job) is None
     assigned = store.assignments.assign_job("worker-1", "next-token", "epoch")
     assert assigned.id == job.id
     github = RecordingGitHub()
@@ -756,33 +754,24 @@ async def test_append_agent_task_uses_revision_pipeline_and_records_input_once(
     subject = coordinator(store, github)
     task = await subject.prepare(assigned)
     assert task.flow_id == flow.id and task.attempt_id == flow.current_attempt_id
-    assert task.session_id == "original-session" and task.branch == "flow/7"
-    assert task.pr_number == 17 and task.instruction == messages[0]["body"]
+    assert task.resume_session_id == "original-session" and task.branch == "flow/7"
+    assert task.pr_number == 17 and messages[0]["body"] in task.task_content
     assert task.images == body.get("images", [])
-    assert task.feedback == [] and task.purpose == "revise"
+    assert task.purpose == "code"
     assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-1", "next-token", "epoch")
     subject.mark_started(assigned, "worker-1")
     # A console result stays in the Flow even when it delivers code or asks a follow-up.
     github.pull_request = github.pull_request.model_copy(update={"head_sha": "new"})
     github.refs = {task.branch: "new"}
-    output = revision_output(summary="Keyboard navigation added", needs_clarification=questions)
+    output = revision_output(summary="Keyboard navigation added", input_request="\n".join(questions) or None)
     result = verified_result(task, commit_sha="new", remote_sha="new", output=output)
     assert await apply_result(subject, assigned, result) is JobState.DONE
     assert github.comments == github.thread_replies == github.review_requests == github.labels == []
     assert store.attempts.get_current_attempt(flow).last_revision_summary == output.summary
     assert store.attempts.get_delivery(flow.id).head_sha == "new"
-    batch = store.reviews.for_job(job)
-    assert batch.state is (BatchState.WAITING if questions else BatchState.COMPLETED)
+    assert not store.attempts.get_current_attempt(flow).awaiting_input
     assert store.flows.get_flow(flow.id).state is FlowState.REVIEW
     assert store.attempts.get_current_attempt(flow).codex_session_id == "original-session"
-    if request_key == "console_request_id":
-        # Jobs accepted before the rename must still deduplicate after an upgrade.
-        with store.connection() as connection:
-            connection.execute(
-                "UPDATE jobs SET payload=(payload-'agent_task_request_id') || "
-                "jsonb_build_object('console_request_id',payload->'agent_task_request_id') WHERE id=%s",
-                (job.id,),
-            )
     with TestClient(create_app(console_runtime)) as client:
         assert client.post(path, json=body, headers=console_runtime.issuer.headers()).status_code == 200
         assert client.post(path, json=body | {"instruction": "不同要求"},
@@ -831,14 +820,16 @@ def test_append_agent_task_accepts_without_starting_unsafe_work(console_runtime,
     with TestClient(create_app(console_runtime)) as client:
         response = client.post(f"/api/flows/{flow.id}/agent-tasks", headers=console_runtime.issuer.headers(),
                                json={"instruction": "继续", "request_id": str(uuid4())})
-        assert response.status_code == (409 if scenario == "archived" else 200)
+        assert response.status_code == (409 if scenario in {"archived", "finalizing"} else 200)
         page = client.get(f"/api/flows/{flow.id}/activity", headers=console_runtime.issuer.headers()).json()
         messages = [item["body"] for item in page["items"] if item["source"] == "agent_task"]
-        assert messages == ([] if scenario == "archived" else ["继续"])
-    assert len(store.jobs.list_jobs(flow.id)) == 1
+        assert messages == ([] if scenario in {"archived", "finalizing"} else ["继续"])
+    queued = store.jobs.list_jobs(flow.id)[1:]
+    assert [j.payload["instruction"] for j in queued] == messages
+    assert all(j.state is JobState.QUEUED and j.payload["awaiting_turn"] for j in queued)
 
 
-async def test_queued_messages_reach_first_session_in_order_after_restart(store, recording_resources):
+async def test_early_messages_own_distinct_jobs_before_first_session(store, recording_resources):
     # No PR or worker exists when either message is received.
     service = ControlService(database=store.database)
     flow = service.create_flow("owner/repo", None, 42, task_content="Original task", images=[PNG_IMAGE])
@@ -854,17 +845,19 @@ async def test_queued_messages_reach_first_session_in_order_after_restart(store,
     first = subject.load_coding_task(job)
     replay = subject.load_coding_task(job)
     assert first.images == replay.images == [PNG_IMAGE]
-    assert first.task_content == replay.task_content == flow.task_content + "\n\nFirst note\n\nSecond note"
+    assert first.task_content == replay.task_content == flow.task_content
+    queued = [j for j in store.jobs.list_jobs(flow.id) if (j.payload or {}).get("awaiting_turn")]
+    assert [j.payload["instruction"] for j in queued] == ["First note", "Second note"]
 
 
 @pytest.mark.parametrize("when", ["during_execution", "after_failure"])
-async def test_message_resumes_failed_revision_once(store, recording_resources, when):
+async def test_new_message_survives_failed_revision_once(store, recording_resources, when):
     job, result = accepted_coding(store, receive=False)
     service = ControlService(database=store.database)
     request_id = str(uuid4())
     if when == "during_execution":
         service.append_agent_task(job.flow_id, "Continue the review", request_id)
-        assert store.jobs.list_jobs(job.flow_id)[-1].id == job.id
+        assert store.jobs.list_jobs(job.flow_id)[-1].id > job.id
     subject = coordinator(store, RecordingGitHub())
     result.exit_code, result.failure_stage = 124, "execution"
     result.failure_detail = "Codex: no new stdout/stderr for 600s; execution timed out"
@@ -877,36 +870,10 @@ async def test_message_resumes_failed_revision_once(store, recording_resources, 
     restarted.append_agent_task(job.flow_id, "Continue the review", request_id)
     restarted.dispatch_pending_inputs()
     replacement, = [later for later in store.jobs.list_jobs(job.flow_id) if later.id > job.id]
-    assert replacement.kind is JobKind.REVISION
-    assert result.failure_detail in replacement.payload["retry_status"]
+    assert replacement.kind is JobKind.CODING
+    assert "retry_status" not in replacement.payload
     assert replacement.payload["instruction"] == "Continue the review"
-    assert replacement.payload["batch_id"] == job.payload["batch_id"]
-
-
-async def test_retry_delivers_owner_input_that_failed_before_agent_invocation(
-    store, flow_ready_for_agent_task, recording_resources,
-):
-    # The failed job was Started by a worker, but the original conversation never saw the question.
-    flow = flow_ready_for_agent_task
-    service = ControlService(database=store.database)
-    service.append_agent_task(flow.id, "Keep the existing tests", str(uuid4()))
-    job = store.assignments.assign_job("worker-1", "first", "epoch")
-    github = RecordingGitHub()
-    github.pull_request = PullRequest(repo=flow.repo, number=17, state="open", head_branch="flow/7",
-                                      head_sha="abc123", head_repository=flow.repo, base_branch="main")
-    subject = coordinator(store, github)
-    task = await subject.prepare(job)
-    assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-1", "first", "epoch")
-    subject.mark_started(job, "worker-1")
-    failed = verified_result(task, exit_code=65, last_message="", invocations=[], output=None,
-                             failure_stage="baseline", failure_detail="local branch has unpublished commits")
-    assert await apply_result(subject, job, failed) is JobState.FAILED
-    report_settled(store, job.id, epoch="epoch")
-    service.append_agent_task(flow.id, "Finish the review", str(uuid4()))
-    followup = await subject.prepare(store.assignments.assign_job("worker-1", "retry", "epoch"))
-    assert followup.session_id == task.session_id
-    assert followup.instruction == "Keep the existing tests\n\nFinish the review"
-    assert "baseline: local branch has unpublished commits" in followup.retry_status
+    assert store.reviews.batch_for_job(replacement) is None
 
 
 def test_append_agent_task_requires_owner_same_origin_and_valid_input(console_runtime, store, flow_ready_for_agent_task):
@@ -961,13 +928,16 @@ def test_append_agent_task_preserves_due_feedback(console_runtime, store, flow_r
         response = client.post(f"/api/flows/{flow.id}/agent-tasks", headers=console_runtime.issuer.headers(),
                                json={"instruction": "Use 10", "request_id": str(uuid4())})
         assert response.status_code == 200
-    batch = store.reviews.for_job(store.jobs.list_jobs(flow.id)[-1])
+    job = store.jobs.list_jobs(flow.id)[-1]
+    assert store.reviews.batch_for_job(job) is None
     assert [item.body for item in store.reviews.pending(flow.id)] == ["Which limit?"]
     with store.connection() as connection:
         assert connection.execute("SELECT due_at FROM review_buffers WHERE flow_id=%s", (flow.id,)).fetchone() == before
-    store.reviews.complete(batch.id, BatchState.COMPLETED, [])
+    assert store.reviews.claim_due() == []
+    with store.connection() as connection:
+        connection.execute("UPDATE jobs SET state='done' WHERE id=%s", (job.id,))
     resumed = store.reviews.claim_due()[0]
-    assert resumed.id > batch.id > waiting.id
+    assert resumed.id > waiting.id
     assert [item.github_id for item in resumed.feedback] == [101]
 
 
@@ -1292,7 +1262,7 @@ def test_browser_retry_reports_business_refusal_without_changes(console_runtime,
         ("preparing", FlowState.RUNNING, "准备失败", "自动重试"),
         ("dispatching", FlowState.RUNNING, "等待 Worker 确认开始", "确认执行"),
         ("running", FlowState.RUNNING, "初始化正在执行", "执行结果"),
-        ("revision", FlowState.RUNNING, "修订正在执行", "执行结果"),
+        ("revision", FlowState.RUNNING, "编码正在执行", "执行结果"),
         ("execution_failed", FlowState.BLOCKED, "初始化失败", "执行记录"),
         ("recovering", FlowState.RUNNING, "执行状态待确认", "原 Worker"),
         ("verifying", FlowState.RUNNING, "结果校验暂时失败", "自动重试"),
@@ -1316,7 +1286,7 @@ def test_detail_explains_execution_facts_without_exposing_internal_errors(
     flow = store.flows.create_flow("owner/repo", 7, 42)
     kind = JobKind.ARCHIVE if scenario.startswith("archive_") else JobKind.INITIAL
     if scenario == "revision":
-        kind = JobKind.REVISION
+        kind = JobKind.CODING
     job = enqueue_job(store, flow.id, JobKind.INITIAL)
     if scenario != "queued":
         register_worker(store, "worker-safe", repo=flow.repo, epoch="epoch-safe")
@@ -1372,7 +1342,7 @@ def test_detail_explains_execution_facts_without_exposing_internal_errors(
                 (job.id, now),
             )
     if scenario == "older_result":
-        enqueue_job(store, flow.id, JobKind.REVISION)
+        enqueue_job(store, flow.id, JobKind.CODING)
     with store.flows.locked(flow.id) as context:
         flow = context.flow
         if kind is JobKind.ARCHIVE or state is FlowState.FINALIZING:

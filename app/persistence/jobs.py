@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-from psycopg.rows import class_row
+from typing import Any
+
+from psycopg.rows import class_row, kwargs_row
 from psycopg.types.json import Jsonb
 
-from app.contracts.protocol import ArchiveTask, Failed, terminal_digest
+from app.contracts.protocol import ArchiveTask, CodingTask, Failed, terminal_digest
 from app.contracts.receipts import MergeArchiveNotice, ResultInbox, merge_notice_digest
 from app.domain.flow_policy import FlowEvent
 from app.domain.models import (
@@ -17,7 +19,7 @@ from app.domain.models import (
     WorkerStatus,
 )
 from app.persistence.flows import FlowStore
-from app.persistence.records import required
+from app.persistence.records import required, stored_job_kind
 from app.persistence.repository import Repository
 from app.persistence.results import RESOURCE_JOB_SQL
 
@@ -36,6 +38,12 @@ CURRENT_WORKSPACE_SQL = (
     " AND ((jobs.kind='inference' AND slot.current_inference_job_id=jobs.id)"
     " OR (jobs.kind<>'inference' AND slot.current_job_id=jobs.id)))"
 )
+
+
+def _job_for_read(**row: Any) -> Job:
+    """Present archived pre-unification jobs without enabling their old dispatch kind."""
+    row["kind"] = stored_job_kind(row["kind"])
+    return Job(**row)
 
 
 class JobStore(Repository):
@@ -57,7 +65,7 @@ class JobStore(Repository):
             return (
                 connection.cursor(row_factory=class_row(Job))
                 .execute(
-                    "SELECT * FROM jobs WHERE flow_id=%s AND kind IN ('coding','revision')"
+                    "SELECT * FROM jobs WHERE flow_id=%s AND kind='coding'"
                     " AND attempt_id=(SELECT current_attempt_id FROM flows WHERE id=jobs.flow_id)"
                     " AND (state='running' OR started_at IS NOT NULL OR result_received_at IS NOT NULL)"
                     " AND NOT (started_at IS NULL AND COALESCE("
@@ -67,7 +75,7 @@ class JobStore(Repository):
                     " AND jsonb_typeof(result_payload->'protocol_version')='number'"
                     " AND result_payload->>'protocol_version' IN ('14','15')"
                     " AND result_payload->>'connection_epoch'='control'),false))"
-                    " ORDER BY id DESC LIMIT 1",
+                    " ORDER BY updated_at DESC,id DESC LIMIT 1",
                     (flow_id,),
                 )
                 .fetchone()
@@ -81,6 +89,14 @@ class JobStore(Repository):
                 " AND attempt_id=(SELECT current_attempt_id FROM flows WHERE id=jobs.flow_id) AND (state='running'"
                 " OR (result_received_at IS NOT NULL AND result_applied_at IS NULL)"
                 " OR (started_at IS NOT NULL AND result_received_at IS NULL)) LIMIT 1", (flow_id,),
+            ).fetchone() is not None
+
+    def has_active_job(self, flow_id: int) -> bool:
+        with self._db.connection() as connection:
+            return connection.execute(
+                "SELECT 1 FROM jobs j JOIN flows f ON f.current_attempt_id=j.attempt_id"
+                " WHERE f.id=%s AND j.state IN ('queued','running') AND NOT COALESCE(j.payload ? 'awaiting_turn',FALSE) LIMIT 1",
+                (flow_id,),
             ).fetchone() is not None
 
     def has_pending_result(self, flow_id: int) -> bool:
@@ -161,7 +177,7 @@ class JobStore(Repository):
             ).fetchone()
             if row is None:
                 raise ValueError("job does not belong to the current Attempt or conflicts with its source")
-            if kind is not JobKind.ARCHIVE:
+            if kind is not JobKind.ARCHIVE and "awaiting_turn" not in (payload or {}):
                 FlowStore(self._db).transition(flow, FlowEvent.JOB_ENQUEUED, now=now)
         return row
 
@@ -189,7 +205,7 @@ class JobStore(Repository):
     def get_job(self, job_id: int) -> Job | None:
         with (
             self._db.connection() as connection,
-            connection.cursor(row_factory=class_row(Job)) as cursor,
+            connection.cursor(row_factory=kwargs_row(_job_for_read)) as cursor,
         ):
             return cursor.execute("SELECT * FROM jobs WHERE id=%s", (job_id,)).fetchone()
 
@@ -215,7 +231,7 @@ class JobStore(Repository):
     def list_jobs(self, flow_id: int) -> list[Job]:
         with (
             self._db.connection() as connection,
-            connection.cursor(row_factory=class_row(Job)) as cursor,
+            connection.cursor(row_factory=kwargs_row(_job_for_read)) as cursor,
         ):
             return cursor.execute(
                 "SELECT * FROM jobs WHERE flow_id=%s ORDER BY id", (flow_id,)
@@ -230,10 +246,52 @@ class JobStore(Repository):
             ).fetchone()
         return row["content"] if row else None
 
+    def pending_turn_flows(self) -> list[int]:
+        with self._db.connection() as conn:
+            return [row["flow_id"] for row in conn.execute(
+                "SELECT DISTINCT j.flow_id FROM jobs j JOIN flows f ON f.current_attempt_id=j.attempt_id"
+                " WHERE j.state='queued' AND j.payload ? 'awaiting_turn' AND f.state IN ('review','blocked')"
+                " AND f.archive_reason IS NULL ORDER BY j.flow_id"
+            )]
+
+    def next_pending_turn(self, attempt_id: int) -> Job | None:
+        with self._db.connection() as conn:
+            return conn.cursor(row_factory=class_row(Job)).execute(
+                "SELECT * FROM jobs WHERE attempt_id=%s AND state='queued' AND payload ? 'awaiting_turn'"
+                " ORDER BY id LIMIT 1 FOR UPDATE", (attempt_id,),
+            ).fetchone()
+
+    def activate_turn(self, flow: Flow, job: Job, payload: dict) -> None:
+        """Bind the queued browser request once its predecessor has settled, under the Flow lock."""
+        with self._db.connection() as conn:
+            conn.execute("UPDATE jobs SET payload=%s,updated_at=%s WHERE id=%s", (Jsonb(payload), self._db.now(), job.id))
+        FlowStore(self._db).transition(flow, FlowEvent.JOB_ENQUEUED)
+
     def latest_initial(self, attempt_id: int) -> Job | None:
         with self._db.connection() as conn, conn.cursor(row_factory=class_row(Job)) as cursor:
             return cursor.execute("SELECT * FROM jobs WHERE attempt_id=%s AND kind='initial' ORDER BY id DESC LIMIT 1",
                                   (attempt_id,)).fetchone()
+
+    @staticmethod
+    def frozen_coding(job: Job) -> CodingTask:
+        """Read the coding turn captured for this assignment."""
+        return CodingTask.model_validate((job.payload or {}).get("coding"))
+
+    def freeze_coding(self, job: Job, task: CodingTask | None = None, *, review_head_sha: str | None = None) -> CodingTask:
+        """Persist the non-secret assignment before dispatch under the workflow lock."""
+        if job.payload is not None and job.payload.get("coding") is not None:
+            task = self.frozen_coding(job)
+            if review_head_sha is None or job.payload.get("review_head_sha") == review_head_sha:
+                return task
+        if task is None:
+            raise ValueError("coding task has not been frozen")
+        payload = {**(job.payload or {}), "coding": task.model_dump(mode="json")}
+        if review_head_sha is not None:
+            payload["review_head_sha"] = review_head_sha
+        with self._db.connection() as connection:
+            connection.execute("UPDATE jobs SET payload=%s WHERE id=%s", (Jsonb(payload), job.id))
+        job.payload = payload
+        return task
 
     def freeze_archive(self, job: Job, task: ArchiveTask) -> None:
         """Persist the command under the caller's workflow/job locks before dispatch."""
@@ -251,7 +309,9 @@ class JobStore(Repository):
         ):
             return cursor.execute(
                 "SELECT * FROM (SELECT * FROM jobs WHERE flow_id=%s AND kind<>'inference'"
-                " AND attempt_id=(SELECT current_attempt_id FROM flows WHERE id=jobs.flow_id) ORDER BY id DESC LIMIT 1)"
+                " AND NOT COALESCE(payload ? 'awaiting_turn',FALSE)"
+                " AND attempt_id=(SELECT current_attempt_id FROM flows WHERE id=jobs.flow_id)"
+                " ORDER BY updated_at DESC,id DESC LIMIT 1)"
                 " latest WHERE state=%s",
                 (flow_id, JobState.FAILED),
             ).fetchone()

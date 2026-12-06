@@ -1,15 +1,20 @@
+import hashlib
 import json
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 
-from app.contracts.protocol import HistoricalArchiveResult, Succeeded, terminal_digest
+from app.contracts.protocol import (
+    HistoricalArchiveResult,
+    Succeeded,
+)
 from app.worker.runtime import WorkerRootLock
-from app.worker.state.database import KeyValue, transaction
+from app.worker.state.database import ExecutionStateError, KeyValue, transaction
 from app.worker.state.execution import ExecutionState
 from app.worker.state.file_links import FileLinks
 from scripts.migrate_worker_storage import migrate
+from tests.test_worker_session import _assignment
 
 
 def test_mixed_worker_directory_imports_atomically_and_only_once(tmp_path: Path) -> None:
@@ -65,7 +70,7 @@ def test_mixed_worker_directory_imports_atomically_and_only_once(tmp_path: Path)
             row = db.execute("SELECT * FROM executions WHERE flow_id=3").fetchone()
             assert row["job_id"] == journal["job_id"]
             assert json.loads(row["stopped"])["request_id"] == "stop-1"
-            assert db.execute("PRAGMA user_version").fetchone()[0] == 3
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 4
         assert ExecutionState.scan(tmp_path) == [3]
         links.write_text("{}")
     finally:
@@ -75,23 +80,53 @@ def test_mixed_worker_directory_imports_atomically_and_only_once(tmp_path: Path)
     assert FileLinks(tmp_path).lookup(slot) == ("codex", {"path": "/old"})
 
 
+@pytest.mark.parametrize("kind", ["coding", "revision"])
+@pytest.mark.parametrize("acknowledged", [True, False])
+def test_upgrade_only_retires_acknowledged_v42_receipts(tmp_path, kind, acknowledged):
+    # The old worker retained its last result even after the controller archived the Flow.
+    state = ExecutionState(tmp_path, 3)
+    assignment = _assignment()
+    state.record_received(assignment)
+    receipt = {"type": "succeeded", "job_id": assignment.job_id, "assignment_token": assignment.assignment_token,
+               "result": {"kind": kind, "session_id": "s", "last_message": "done", "exit_code": 0}}
+    legacy_content = {"type": "succeeded", "result": receipt["result"]}
+    digest = hashlib.sha256(json.dumps(legacy_content, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    with transaction(tmp_path, write=True) as db:
+        db.execute("ALTER TABLE executions DROP COLUMN acknowledged_terminal")
+        db.execute("PRAGMA user_version=3")
+        db.execute("UPDATE executions SET state='succeeded',terminal=?,result_digest=?,acknowledged=?",
+                   (json.dumps(receipt), digest, acknowledged))
+    if not acknowledged:
+        with pytest.raises(ExecutionStateError, match="invalid worker journal"):
+            ExecutionState.scan(tmp_path)
+        return
+    assert ExecutionState.scan(tmp_path) == [3]
+    record = state.load()
+    assert record.terminal is None and record.acknowledged_terminal == receipt and record.result_digest == digest
+    with pytest.raises(ExecutionStateError, match="settled assignment"):
+        state.record_received(assignment)
+    assert state.record_received(_assignment(job_id=6)).job_id == 6
+
+
 def test_migrate_finished_archive_preserves_its_original_receipt(tmp_path: Path) -> None:
     archive = {"flow_id": 3, "attempt_id": 1, "repo": "org/code", "worker_id": "w",
                "delivery_version": 1, "repo_identity": "w:org/code"}
     terminal = Succeeded(job_id=5, assignment_token="token",
                          result=HistoricalArchiveResult.model_validate({**archive, "cleanup": "released"}))
+    # SHA-256 stored by the pre-v41 journal for this archive result.
+    digest = "0281e2e309adf751def7d0a519754be49b77eb98b04fe4ac89f2876f8175364a"
     stat = tmp_path.stat()
     directory = tmp_path / "journals"
     directory.mkdir()
     (directory / "flow-3.json").write_text(json.dumps({
         "version": 5, "flow_id": 3, "job_id": 5, "assignment_token": "token", "state": "succeeded",
         "root_identity": [str(tmp_path.resolve()), stat.st_dev, stat.st_ino], "archive_task": archive,
-        "terminal": terminal.model_dump(mode="json"), "result_digest": terminal_digest(terminal),
+        "terminal": terminal.model_dump(mode="json"), "result_digest": digest,
     }))
     migrate(tmp_path)
     record = ExecutionState(tmp_path, 3).load()
     assert record is not None and record.terminal == terminal
-    assert record.result_digest == terminal_digest(terminal)
+    assert record.result_digest == digest
 
 
 def test_concurrent_first_registrations_share_a_handle(tmp_path: Path) -> None:

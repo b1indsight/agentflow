@@ -13,15 +13,13 @@ from app.contracts.protocol import (
     CodingResult,
     FlowSearchPage,
     FlowSearchQuery,
-    RevisionTask,
-    RevisionTaskResult,
     Succeeded,
 )
 from app.domain.delivery_models import PreparedDelivery
 from app.domain.models import JobState, ReviewItemKind, VcsKind, utcnow
 from app.domain.review_models import ReviewFeedback
 from app.worker.agy import AgyAgent
-from app.worker.execution.executor import InitialCodingOutput, WorkerExecutor
+from app.worker.execution.executor import WorkerExecutor
 from app.worker.execution.vcs import VcsOutcome
 from tests.test_worker_executor import assignment_secret
 from tests.test_worker_executor import (
@@ -72,11 +70,11 @@ async def test_agy_delivers_and_revises_with_real_cli(tmp_path: Path, initial_wo
     assert isinstance(first, CodingResult)
     assert first.exit_code == 0, (first.failure_stage, first.failure_detail)
     assert first.session_id and first.session_id.startswith("agy-")
-    assert first.vcs_backend == VcsKind.GIT
-    assert first.pushed and first.branch == task.branch and first.open_pr_call_id
+    assert journal.coding_vcs(task.attempt_id) == VcsKind.GIT
+    assert first.branch == task.branch
     assert first.delivery_receipt is not None
     assert first.delivery_receipt.head_sha == first.commit_sha == first.remote_sha
-    assert calls == [(first.open_pr_call_id, first.commit_sha)]
+    assert len(calls) == 1 and calls[0][1] == first.commit_sha
     branch_ref = f"refs/heads/{task.branch}"
     assert await _run(remote, "git", "rev-parse", branch_ref) == first.commit_sha
     checkout = pool.path(pool.lookup(task.repo, task.flow_id))
@@ -88,31 +86,28 @@ async def test_agy_delivers_and_revises_with_real_cli(tmp_path: Path, initial_wo
     feedback = ReviewFeedback(item_id=1, version=2, github_id=17, kind=ReviewItemKind.INLINE, author="reviewer",
                               path="counter.py", updated_at=utcnow(),
                               body="Support increment(value, amount=1). Run a check for increment(4, 3) == 7.")
-    revision = RevisionTask(flow_id=task.flow_id, attempt_id=task.attempt_id, batch_id=1, repo=task.repo,
-                            branch=task.branch, base_branch=task.base_branch,
-                            pr_number=1, expected_head_sha=first.commit_sha, previous_head_sha=first.commit_sha,
-                            session_id=first.session_id, session_generation=0, task_content=task.task_content,
-                            previous_summary=InitialCodingOutput.model_validate_json(first.last_message).summary,
-                            feedback=[feedback], instruction="Apply the review.")
+    revision = task.model_copy(update={"pr_number": 1, "previous_head_sha": first.commit_sha,
+                                      "resume_session_id": first.session_id,
+                                      "task_content": f"Apply feedback {feedback.model_dump_json()}"})
     journal.record_received(assignment.model_copy(update={
         "job_id": assignment.job_id + 1, "assignment_token": "revision", "task": revision,
     }))
     journal.record_started()
     async with asyncio.timeout(300):
         second = await executor.execute(revision, assignment_secret(), tool_caller=delivery)
-    assert isinstance(second, RevisionTaskResult)
+    assert isinstance(second, CodingResult)
     assert second.exit_code == 0, (second.failure_stage, second.failure_detail)
-    assert second.mode == "resume" and second.session_id == first.session_id
+    assert second.session_id == first.session_id
     assert second.baseline_sha == first.commit_sha and second.commit_sha != first.commit_sha
-    assert second.clean_worktree and second.commit_sha == second.remote_sha
+    assert second.commit_sha == second.remote_sha
     assert await _run(remote, "git", "rev-parse", branch_ref) == second.commit_sha
     await _run(remote, "git", "merge-base", "--is-ancestor", first.commit_sha, second.commit_sha)
     await _run(checkout, sys.executable, "-B", "-c",
                "from counter import increment; assert increment(4) == 5 and increment(4, 3) == 7")
     assert second.output is not None
     assert [(i.item_id, i.version, i.comment_id) for i in second.output.addressed] == [(1, 2, 17)]
-    assert not second.output.deferred and not second.output.needs_clarification
-    assert calls == [(first.open_pr_call_id, first.commit_sha)]
+    assert not second.output.deferred and not second.output.input_request
+    assert len(calls) == 1 and calls[0][1] == first.commit_sha
     # Follow the same cursor chain the console uses, including the resumed user turn.
     cursor = None
     items = []

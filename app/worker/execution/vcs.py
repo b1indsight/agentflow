@@ -309,8 +309,7 @@ def agent_guidance(branch: str, *, remote: str = "origin") -> str:
         "Inspect the repository conventions and actual VCS metadata, then choose the repository's "
         "native Git or Jujutsu (jj) workflow yourself. Start from the current checkout, create the "
         f"exact branch or bookmark `{branch}`, make at least one new commit, and push it to "
-        f"`{remote}`. Leave no uncommitted changes. In the structured "
-        "result set `vcs_backend_used` to exactly `git` or `jj` for the backend you actually used."
+        f"`{remote}`. Leave no uncommitted changes."
     )
 
 
@@ -408,149 +407,20 @@ async def local_commit(repo_path: Path) -> str:
     return await _required_stdout("commit", "git", "rev-parse", "HEAD", cwd=repo_path)
 
 
-async def prepare_revision_context(
-    repo_path: Path, branch: str, previous_head_sha: str,
-    push_token: GitHubCapability | None = None, *, explicit_retry: bool = False,
+async def prepare_pr_context(
+    repo_path: Path, branch: str, push_token: GitHubCapability | None = None, *, remote: str = "origin",
 ) -> VcsExecutionContext:
-    """Capture the remote baseline; synchronize the checkout only on an ordinary revision.
-
-    The previous delivery proves local work was published; it does not constrain the new remote
-    history. Fetch objects without importing jj refs first, so an unsafe checkout cannot cause
-    jj to move bookmarks or automatically rebase unpublished changes during a fetch/import.
-    """
-    if not repo_path.is_dir():
-        raise VcsVerificationError("binding", "existing Flow repository is missing")
-    if explicit_retry:
-        require_repository(repo_path)
-    else:
-        await require_idle_repository(repo_path)
-    context = await prepare_vcs_context(repo_path, branch, ignore_working_copy=explicit_retry)
-    if context.git_base_sha is None or context.git_remote_url is None:
-        raise VcsVerificationError("binding", "revision requires Git or colocated jj metadata")
+    """Observe the remote delivery baseline without changing the agent's checkout."""
+    require_repository(repo_path)
+    context = await prepare_vcs_context(repo_path, branch, remote=remote, ignore_working_copy=True)
+    if context.git_remote_url is None:
+        raise VcsVerificationError("binding", "PR updates require Git or colocated jj metadata")
     await _required_stdout("branch", "git", "check-ref-format", f"refs/heads/{branch}", cwd=repo_path)
     if context.jj_base_sha is not None:
         _require_unchanged_remote(context.jj_remote_url or "", context.git_remote_url)
-        local = await _required_stdout(
-            "branch", "jj", "--ignore-working-copy", "log", "-r", branch,
-            "--no-graph", "-T", "commit_id", cwd=repo_path,
-        )
-        _require_jj_working_at(context.jj_base_sha, context.jj_ancestor_sha, local)
-    else:
-        local = context.git_base_sha
-        await _require_git_branch(context)
-    if explicit_retry:
-        # The original agent owns any unfinished reconciliation. Anchor delivery to the live
-        # remote tip without fetching, importing, or touching either side's refs.
-        baseline = await _remote_sha(context.git_remote_url, branch, push_token)
-        return replace(context, git_base_sha=baseline, push_token=push_token,
-                       jj_ancestor_sha=baseline if context.jj_base_sha else None)
-    fetched = await _fetch_revision(context, push_token)
-    unpublished = await _required_stdout(
-        "baseline", "git", "rev-list", local, "--not", previous_head_sha, fetched, "--",
-        cwd=repo_path,
-    )
-    if unpublished:
-        raise PendingLocalWork("baseline", "local branch has unpublished commits")
-    # Fetch is the snapshot linearization point. Check local facts again, not remote equality.
-    await revalidate_revision_context(context, local)
-    if context.jj_base_sha is not None:
-        current = set((await _required_stdout(
-            "workspace", "git", "ls-tree", "-r", "-z", "--format=%x00%(path)", local, cwd=repo_path,
-        )).split("\0"))
-        target = (await _required_stdout(
-            "workspace", "git", "ls-tree", "-r", "-z", "--format=%x00%(path)", fetched, cwd=repo_path,
-        )).split("\0")
-        _require_retained_paths(repo_path, current, target)
-        await _required_stdout(
-            "baseline", "git", "update-ref", f"refs/remotes/{context.remote}/{branch}", fetched,
-            cwd=repo_path,
-        )
-        # Do not abandon rewritten history or rebase other jj changes on import.
-        await _required_stdout(
-            "baseline", "jj", "--ignore-working-copy", "--config",
-            "git.abandon-unreachable-commits=false", "git", "import", cwd=repo_path,
-        )
-        await _required_stdout(
-            "baseline", "jj", "bookmark", "set", "--allow-backwards", branch, "-r", fetched,
-            cwd=repo_path,
-        )
-        await _required_stdout("baseline", "jj", "new", fetched, cwd=repo_path)
-    else:
-        # -B moves the branch only if checkout succeeds; unlike reset --hard, it preserves
-        # unknown files, and --no-overwrite-ignore also protects retained ignored caches.
-        await _required_stdout(
-            "baseline", "git", "checkout", "--no-overwrite-ignore", "-B", branch, fetched,
-            cwd=repo_path,
-        )
-    synchronized = await prepare_vcs_context(repo_path, branch)
-    if (synchronized.git_base_sha != fetched or (
-        synchronized.jj_base_sha is not None and synchronized.jj_ancestor_sha != fetched
-    )):
-        raise VcsVerificationError("baseline", "checkout does not match the fetched coding baseline")
-    return replace(synchronized, push_token=push_token)
-
-
-async def _fetch_revision(context: VcsExecutionContext, push_token: GitHubCapability | None) -> str:
-    """Fetch the fixed URL outside repo-controlled config, then import only the fetched objects."""
-    assert context.git_remote_url is not None
-    environment = _vcs_environment()
-    environment.update(git_credential_environment(push_token))
-    with tempfile.TemporaryDirectory(prefix="agentflow-revision-fetch-") as directory:
-        temporary = Path(directory)
-        # Borrow local objects and refs for negotiation without inheriting local Git config.
-        await _required_stdout(
-            "baseline", "git", "clone", "--bare", "--shared", "--", str(context.repo_path), ".",
-            cwd=temporary,
-        )
-        # Like ensure_seed, keep the assignment helper: this fresh repository has no
-        # agent-controlled config, so _git_args() would only erase our own credentials.
-        code, _, _ = await _run(
-            "git", "-c", f"core.hooksPath={os.devnull}", "-c", "core.fsmonitor=false",
-            "-c", "protocol.ext.allow=never", "fetch", "--no-tags", "--no-recurse-submodules",
-            "--", context.git_remote_url, f"refs/heads/{context.branch}",
-            cwd=temporary, stage="baseline", environment=environment,
-        )
-        if code:
-            raise VcsVerificationError("baseline", f"source branch fetch failed with exit {code}")
-        fetched = await _required_stdout(
-            "baseline", "git", "rev-parse", "--verify", "FETCH_HEAD^{commit}", cwd=temporary,
-        )
-        await _required_stdout(
-            "baseline", "git", "fetch", "--no-tags", "--no-recurse-submodules", "--refmap=",
-            "--", str(temporary), fetched, cwd=context.repo_path,
-        )
-    return fetched
-
-
-async def revalidate_revision_context(context: VcsExecutionContext, branch_sha: str) -> None:
-    """Check the captured local state and branch target without fetching or moving either."""
-    await require_idle_repository(context.repo_path)
-    current = await prepare_vcs_context(context.repo_path, context.branch, remote=context.remote)
-    if (current.git_remote_url, current.jj_remote_url) != (
-        context.git_remote_url, context.jj_remote_url,
-    ):
-        raise VcsVerificationError("push", "remote changed after revision preparation")
-    if (current.git_base_sha, current.jj_base_sha, current.jj_ancestor_sha) != (
-        context.git_base_sha, context.jj_base_sha, context.jj_ancestor_sha,
-    ):
-        raise VcsVerificationError("baseline", "local VCS state changed after revision preparation")
-    if context.jj_base_sha is not None:
-        bookmark = await _required_stdout(
-            "branch", "jj", "log", "-r", context.branch, "--no-graph", "-T", "commit_id",
-            cwd=context.repo_path,
-        )
-        if bookmark != branch_sha:
-            raise VcsVerificationError("branch", "jj bookmark changed after revision preparation")
-    else:
-        await _require_git_branch(context)
-
-
-async def _require_git_branch(context: VcsExecutionContext) -> None:
-    branch = await _required_stdout(
-        "branch", "git", "branch", "--show-current", cwd=context.repo_path,
-    )
-    if branch != context.branch:
-        raise VcsVerificationError("branch", "Git working copy is not on the revision branch")
+    baseline = await _remote_sha(context.git_remote_url, branch, push_token)
+    return replace(context, git_base_sha=baseline, push_token=push_token, require_new_commit=False,
+                   jj_ancestor_sha=baseline if context.jj_base_sha else None)
 
 
 def _require_jj_working_at(working: str, parents: str | None, bookmark: str) -> None:

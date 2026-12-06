@@ -1,4 +1,4 @@
-"""Queue owner messages on their existing, attempt-scoped conversation records."""
+"""Store browser messages, idempotency keys and image references."""
 
 import re
 
@@ -10,7 +10,7 @@ from app.persistence.repository import Repository
 
 
 class AgentInputStore(Repository):
-    """Writers hold the workflow lock; taking input and freezing a job share one transaction."""
+    """The caller records the activity and its job under the same workflow lock."""
 
     def save_images(self, flow_id: int, images: list[str]) -> None:
         with self._db.connection() as conn:
@@ -59,24 +59,3 @@ class AgentInputStore(Repository):
             author="user", body=instruction, occurred_at=now, updated_at=now,
             metadata={"attempt_id": flow.current_attempt_id},
         ))
-        if flow.archive_reason is None:
-            with self._db.connection() as conn:
-                conn.execute("UPDATE console_activity SET awaiting_agent=TRUE WHERE flow_id=%s AND key=%s",
-                             (flow.id, key))
-
-    def ready_flows(self) -> list[int]:
-        with self._db.connection() as conn:
-            return [row["flow_id"] for row in conn.execute(
-                "SELECT DISTINCT a.flow_id FROM console_activity a JOIN flows f ON f.id=a.flow_id"
-                " AND f.current_attempt_id=a.attempt_id WHERE a.awaiting_agent AND f.archive_reason IS NULL"
-                " AND f.state IN ('review','blocked') ORDER BY a.flow_id",
-            )]
-
-    def take(self, flow: Flow) -> list[str]:
-        with self._db.connection() as conn:
-            rows = conn.execute(
-                "WITH taken AS (UPDATE console_activity SET awaiting_agent=FALSE"
-                " WHERE flow_id=%s AND attempt_id=%s AND awaiting_agent RETURNING version,body)"
-                " SELECT body FROM taken ORDER BY version", (flow.id, flow.current_attempt_id),
-            )
-            return [row["body"] for row in rows]

@@ -18,7 +18,7 @@ from app.contracts.console import (
     SourceStatus,
 )
 from app.persistence.cursor import Cursor
-from app.persistence.records import Row
+from app.persistence.records import Row, stored_job_kind
 from app.persistence.repository import Repository
 
 PHASES: tuple[Phase, ...] = ("queued", "running", "review", "blocked", "archived")
@@ -138,7 +138,7 @@ def _explanation(facts: Row) -> tuple[str, str]:
         return f"本次执行已归档 · {outcome}", "如需继续，请重新开工；不会重开历史 PR"
     if facts["lifecycle"] == "finalizing":
         return "正在结束本次执行，尚未归档", "等待停止确认、结果对账和工作区处置完成；不会继续编码"
-    label = {"initial": "初始化", "coding": "编码", "revision": "修订", "archive": "归档"}.get(
+    label = {"initial": "初始化", "coding": "编码", "archive": "归档"}.get(
         facts["diagnostic_kind"], "任务"
     )
     job = f"任务 #{facts['diagnostic_job_id']}（{label}）"
@@ -378,7 +378,7 @@ class ConsoleStore(Repository):
             ).fetchall()
         more = len(rows) > limit
         return JobPage(
-            items=[JobSummary.model_validate(row) for row in rows[:limit]],
+            items=[JobSummary.model_validate({**row, "kind": stored_job_kind(row["kind"])}) for row in rows[:limit]],
             has_more=more,
             next_cursor=PageCursor(
                 scope=scope, after=rows[limit - 1]["id"], ceiling=position.ceiling

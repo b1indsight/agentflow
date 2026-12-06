@@ -7,7 +7,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from app.contracts.protocol import ArchiveResult, RevisionTaskResult
+from app.contracts.protocol import ArchiveResult, CodingResult
 from app.contracts.receipts import MergeArchiveNotice
 from app.domain.models import FeedbackRef, FlowDelivery, FlowState, JobState
 from app.domain.review_models import BatchState, ReviewFeedback
@@ -88,7 +88,6 @@ Effect = Annotated[
 
 
 class RunUpdate(FrozenModel):
-    kind: Literal["initial", "coding", "revision"]
     session_id: str | None
     exit_code: int
 
@@ -106,8 +105,8 @@ class ResultPlan(FrozenModel):
     run: RunUpdate | None = None
     delivery: FlowDelivery | None = None
     input_request: str | None = None
-    revision: RevisionTaskResult | None = None
-    revision_purpose: Literal["answer", "revise"] = "revise"
+    pr_turn: CodingResult | None = None
+    addressed_sha: str | None = None
     archive: ArchiveResult | None = None
     archive_notice: MergeArchiveNotice | None = None
     batch_id: int | None = None

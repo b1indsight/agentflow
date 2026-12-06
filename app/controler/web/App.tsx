@@ -1,6 +1,7 @@
 import {
   lazy,
   Suspense,
+  type CSSProperties,
   type ReactNode,
   useCallback,
   useEffect,
@@ -55,6 +56,7 @@ import { CreateFlow } from "./CreateFlow";
 import { AttemptAgentSelect } from "./AttemptAgentSelect";
 import { agentLabels, type CodingAgent } from "./types";
 import { AgentTaskInput } from "./AgentTaskInput";
+import { PaneDivider, minPaneWidth } from "./PaneDivider";
 import { FileTab, FileTabRow } from "./FileTab";
 import type { WorkerFile } from "./files";
 import { InferenceNotices } from "./InferenceNotices";
@@ -310,6 +312,100 @@ function Board({
   );
 }
 
+function ResizableRail({
+  rail,
+  nav,
+  collapsed,
+  children,
+}: {
+  rail: React.RefObject<HTMLElement | null>;
+  nav: boolean;
+  collapsed: boolean;
+  children: ReactNode;
+}) {
+  const [railWidth, setRailWidth] = useState(() => positions.get("rail-width"));
+  const [compact, setCompact] = useState(
+    () => matchMedia("(max-width: 1100px)").matches,
+  );
+  useEffect(() => {
+    const query = matchMedia("(max-width: 1100px)");
+    const update = () => setCompact(query.matches);
+    query.addEventListener("change", update);
+    return () => query.removeEventListener("change", update);
+  }, []);
+  const width = railWidth ?? (compact ? 225 : 262);
+  const minWidth = 225;
+  const maxWidth = 400;
+  const drag = useRef<{ pointerId: number; offset: number } | null>(null);
+  function resizeRail(value: number) {
+    const next = Math.min(maxWidth, Math.max(minWidth, Math.round(value)));
+    positions.set("rail-width", next);
+    setRailWidth(next);
+  }
+  useEffect(() => {
+    if (collapsed) drag.current = null;
+  }, [collapsed]);
+  return (
+    <aside
+      ref={rail}
+      id="flow-navigation"
+      style={
+        railWidth === undefined
+          ? undefined
+          : ({ "--rail-width": `${railWidth}px` } as CSSProperties)
+      }
+      className="rail"
+      aria-label="Flow 导航"
+      role={nav ? "dialog" : undefined}
+      aria-modal={nav || undefined}
+    >
+      {children}
+      {!collapsed && (
+        <div
+          className="rail-divider"
+          role="separator"
+          tabIndex={0}
+          aria-label="调整侧栏宽度"
+          aria-controls="flow-navigation"
+          aria-orientation="vertical"
+          aria-valuemin={minWidth}
+          aria-valuemax={maxWidth}
+          aria-valuenow={width}
+          aria-valuetext={`${width} 像素`}
+          onPointerDown={(event) => {
+            if (!event.isPrimary || event.button !== 0 || drag.current) return;
+            drag.current = {
+              pointerId: event.pointerId,
+              offset: event.clientX - width,
+            };
+            event.currentTarget.setPointerCapture(event.pointerId);
+          }}
+          onPointerMove={(event) => {
+            if (drag.current?.pointerId === event.pointerId)
+              resizeRail(event.clientX - drag.current.offset);
+          }}
+          onLostPointerCapture={(event) => {
+            if (drag.current?.pointerId === event.pointerId)
+              drag.current = null;
+          }}
+          onKeyDown={(event) => {
+            if (
+              event.altKey ||
+              event.ctrlKey ||
+              event.metaKey ||
+              event.shiftKey ||
+              (event.key !== "ArrowLeft" && event.key !== "ArrowRight")
+            )
+              return;
+            event.preventDefault();
+            resizeRail(width + (event.key === "ArrowLeft" ? -16 : 16));
+          }}
+        />
+      )}
+    </aside>
+  );
+}
+
 function Detail({
   actions,
   id,
@@ -376,13 +472,7 @@ function Detail({
     <div
       className={`detail-shell${collapsed ? " rail-collapsed" : ""}${nav ? " nav-open" : ""}`}
     >
-      <aside
-        ref={rail}
-        className="rail"
-        aria-label="Flow 导航"
-        role={nav ? "dialog" : undefined}
-        aria-modal={nav || undefined}
-      >
+      <ResizableRail rail={rail} nav={nav} collapsed={collapsed}>
         <div className="rail-head">
           <button
             className="btn ghost back"
@@ -442,7 +532,9 @@ function Detail({
                     >
                       <i className="dot" />
                       <span className="name">
-                        {name(group[i])}
+                        <span className="flow-tab-title" title={name(group[i])}>
+                          {name(group[i])}
+                        </span>
                         {inbox && (
                           <span className="meta">
                             {group[i].repo} · {ref(group[i])}
@@ -499,7 +591,7 @@ function Detail({
             );
           })}
         </nav>
-      </aside>
+      </ResizableRail>
       <button
         className="mobile-shade"
         aria-label="关闭任务导航"
@@ -552,6 +644,8 @@ function DetailPanel({
   const [pending, setPending] = useState<
     "archive" | "resume" | "retry" | "agent-task" | null
   >(null);
+  const reviewedPatches = useRef(new Map<string, string>());
+  const [instruction, setInstruction] = useState("");
   const [acceptedInputs, setAcceptedInputs] = useState(0);
   const [reopenChoice, setReopenChoice] = useState<{
     attempt: number;
@@ -575,15 +669,26 @@ function DetailPanel({
       mounted.current = false;
     };
   }, []);
-  const acceptedVersion = useRef(-1);
+  const acceptedDetail = useRef<FlowDetail | null>(null);
   const [liveCounts, setLiveCounts] =
     useState<FlowDetail["workspace_diff"]>(null);
   const [diffRead, setDiffRead] = useState(0);
+  const [reviewEntry, setReviewEntry] = useState(0);
   const acceptDetail = (value: FlowDetail) => {
-    if (value.state_version < acceptedVersion.current) return;
-    acceptedVersion.current = value.state_version;
+    const prior = acceptedDetail.current;
+    if (prior && value.state_version < prior.state_version) return;
+    acceptedDetail.current = value;
     if (mounted.current) {
       setFlow(value);
+      // Detail notifications may coalesce a whole revision between two review snapshots.
+      if (
+        prior &&
+        value.phase === "review" &&
+        (prior.phase !== "review" ||
+          value.current_attempt_id !== prior.current_attempt_id ||
+          value.revision_cycles > prior.revision_cycles)
+      )
+        setReviewEntry((n) => n + 1);
       if (
         value.state_version !== freshFlow?.state_version ||
         value.workspace_diff?.added !== freshFlow?.workspace_diff?.added ||
@@ -636,6 +741,19 @@ function DetailPanel({
   const visiblePanes = flow?.history_only
     ? [{ files: [], active: null }]
     : panes;
+  const [shares, setShares] = useState<number[]>([]);
+  const count = visiblePanes.length;
+  const [detailWidth, setDetailWidth] = useState(0);
+  const spareWidth = Math.max(0, detailWidth - count * minPaneWidth);
+  const widths = visiblePanes.map(
+    (_, index) =>
+      minPaneWidth +
+      spareWidth * (shares.length === count ? shares[index] : 1 / count),
+  );
+  const columns =
+    count === 1
+      ? "minmax(0, 1fr)"
+      : widths.map((width) => `${width}px`).join(" ");
   const files = visiblePanes.flatMap((pane) => pane.files);
   const activeFile = visiblePanes[0].files.find(
     (file) => `file-${file.id}` === tab,
@@ -647,11 +765,14 @@ function DetailPanel({
   const paneCapacity = () =>
     Math.max(
       1,
-      Math.floor((head.current?.getBoundingClientRect().width ?? 0) / 480),
+      Math.floor(
+        (head.current?.getBoundingClientRect().width ?? 0) / minPaneWidth,
+      ),
     );
   useLayoutEffect(() => {
     if (!head.current) return;
-    const observer = new ResizeObserver(() => {
+    const observer = new ResizeObserver(([entry]) => {
+      setDetailWidth(entry.contentRect.width);
       const count = paneCapacity();
       setPanes((prior) => {
         if (prior.length <= count) return prior;
@@ -887,7 +1008,10 @@ function DetailPanel({
       onValueChange={(value) => (location.hash = `flow/${id}/${value}`)}
       asChild
     >
-      <main className="detail">
+      <main
+        className="detail"
+        style={{ "--pane-columns": columns } as CSSProperties}
+      >
         <header ref={head} className="detail-head">
           <h1 className="sr-only">{name(flow)}</h1>
           <div className="status-line">
@@ -995,6 +1119,14 @@ function DetailPanel({
           </FileTabRow>
         </header>
         <div className="detail-panes">
+          {visiblePanes.slice(1).map((_, index) => (
+            <PaneDivider
+              key={index}
+              index={index}
+              widths={widths}
+              onResize={setShares}
+            />
+          ))}
           <TabsContent className="primary-pane" value={selectedTab}>
             <div className="detail-viewport">
               <div className="detail-body" data-scroll-root ref={detail}>
@@ -1245,8 +1377,7 @@ function DetailPanel({
                                         ? ` · ${jobs[i].error_code}`
                                         : ""}
                                     </p>
-                                    {(jobs[i].kind === "coding" ||
-                                      jobs[i].kind === "revision") && (
+                                    {jobs[i].kind === "coding" && (
                                       <p>
                                         Attempt #{jobs[i].attempt_id} · 编码
                                         Agent：
@@ -1285,6 +1416,8 @@ function DetailPanel({
             </div>
             {freshFlow && !flow.history_only && (
               <AgentTaskInput
+                instruction={instruction}
+                setInstruction={setInstruction}
                 hidden={selectedTab !== "conversation"}
                 busy={pending !== null}
                 mode={
@@ -1292,7 +1425,7 @@ function DetailPanel({
                     ? "archived"
                     : flow.lifecycle === "finalizing" ||
                         flow.archive_reason !== null
-                      ? "note"
+                      ? "finalizing"
                       : "active"
                 }
                 onSubmit={async (instruction, requestId, files) => {
@@ -1359,9 +1492,27 @@ function DetailPanel({
                     target &&
                     inPane(
                       <WorkspaceDiffViewer
-                        key={`${diffRead}-${freshFlow?.state_version}`}
+                        key={diffRead}
+                        reviewEntry={reviewEntry}
                         flowId={id}
+                        reviewedPatches={reviewedPatches.current}
                         onCounts={setLiveCounts}
+                        onQuote={
+                          freshFlow &&
+                          !flow.history_only &&
+                          flow.lifecycle !== "archived" &&
+                          pending === null
+                            ? (quote) => {
+                                const next = instruction
+                                  ? instruction + "\n\n" + quote
+                                  : quote;
+                                if (next.length > 16000)
+                                  return "引用后超出输入框的 16000 字符上限，请缩短选区或草稿。";
+                                setInstruction(next);
+                                location.hash = `flow/${id}/conversation`;
+                              }
+                            : undefined
+                        }
                       />,
                     )
                   ) : (

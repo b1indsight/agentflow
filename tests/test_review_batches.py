@@ -292,7 +292,7 @@ def test_empty_request_changes_waits_for_inline_then_bypasses_judge(store, revie
     ingest(store, flow, feedback(clock, 102), "inline")
     clock.now += timedelta(seconds=16)
     jobs = settle(store)
-    assert len(jobs) == 1 and jobs[0].kind is JobKind.REVISION
+    assert len(jobs) == 1 and jobs[0].kind is JobKind.CODING
     assert "Add a bound" in jobs[0].payload["instruction"]
 
 
@@ -363,7 +363,7 @@ async def test_bot_mentions_always_enter_triage(
 @pytest.mark.parametrize(
     "state,action,sender,expected",
     [
-        ("changes_requested", "submitted", "alice", JobKind.REVISION),
+        ("changes_requested", "submitted", "alice", JobKind.CODING),
         ("changes_requested", "submitted", "outsider", "discussion"),
         ("changes_requested", "edited", "alice", "discussion"),
         ("approved", "submitted", "alice", None),
@@ -452,7 +452,7 @@ async def run_triage(store, flow, batch, verdict, *, before_apply=None, github=N
 
 
 
-@pytest.mark.parametrize("confidence,expected", [(0.6, JobKind.REVISION), (0.599, None)])
+@pytest.mark.parametrize("confidence,expected", [(0.6, JobKind.CODING), (0.599, None)])
 async def test_revise_confidence_boundary(
     store, review_flow, confidence, expected, recording_resources,
 ):
@@ -581,7 +581,7 @@ async def test_new_question_does_not_inherit_historical_clarifications(store, re
     assert [row["open_points"] for row in rows] == [["Approve snapshot cleanup?"], []]
     assert batch.decision.verdict.instruction == "Explain the configured retry limit."
     task, = store.jobs.list_jobs(flow.id)
-    assert task.kind is JobKind.REVISION and task.payload["purpose"] == "answer"
+    assert task.kind is JobKind.CODING and task.payload["purpose"] == "answer"
     assert task.payload["instruction"] == "Explain the configured retry limit."
     assert batch.job_id == task.id and batch.state is BatchState.READY
     assert store.reviews.pending(flow.id)

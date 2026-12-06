@@ -116,7 +116,7 @@ def test_sweep_failure_rolls_back_prior_job_updates(store, monkeypatch):
 
 
 def preparation_retry(error, *, failures=0, first_failed=None, last_error=None):
-    job = Job(id=1, flow_id=1, attempt_id=7, kind=JobKind.REVISION, state=JobState.RUNNING, prepare_failures=failures,
+    job = Job(id=1, flow_id=1, attempt_id=7, kind=JobKind.CODING, state=JobState.RUNNING, prepare_failures=failures,
               prepare_first_failed_at=NOW - timedelta(seconds=first_failed) if first_failed is not None else None,
               prepare_last_error=last_error)
     return decide_preparation_retry(job, error, now=NOW, max_failures=3, window_seconds=600)

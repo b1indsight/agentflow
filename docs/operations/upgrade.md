@@ -1,6 +1,8 @@
 # 当前版本部署与重启
 
-当前格式为 [wire protocol v44](../../app/contracts/protocol.py)、worker journal v5、执行 ResultInbox v1、Control 合并通知 inbox v3、workspace manifest v3。v44 为 worker.flow_archived 增加执行结果回执，serve 与 worker 需一起升级。启动时会在事务内将原有待发的会话归档通知迁入 jobs 表的 session_archive 作业，保留其 worker 与会话 ID。v35 的修订任务不再携带批次遗留问句，不能与 v34 混用。升级前停止新分配，在旧版本上结清需要重放的冻结评审判定、修订任务及未应用的结果计划，再协调更新 serve 和 worker。工作区差异统计从新分配的工作区开始；没有记录起点的旧分配不显示计数。
+当前 serve 与 worker 使用 [wire protocol v45](../../app/contracts/protocol.py)。每轮 agent 操作统一为编码 Job，会话归档 Job 通过 `worker.flow_archived` 接收执行回执。升级前先结清旧回执并归档所有 Flow，再一起升级控制端与 worker。控制端启动时为 Attempt 添加等待输入标志、更新控制台视图，并把待发归档通知迁入 `session_archive` Job，保留目标 worker 和会话 ID。[统一编码轮次](../plan/unify-coding-turns.md)
+
+worker 首次打开旧 SQLite 库时，在同一事务内把已确认的 v42 coding 和 revision 回执移到本地历史字段，保留原始回执、摘要和派发标识供核验。
 首次部署选择新数据库/schema 与新 worker root，serve/worker 固定到同一 commit/镜像 digest；
 空 schema 初始化为 v3；已有 v3 库启动时校验结构、应用[声明的增量](../../app/persistence/schema.py)，并在更新控制台视图时刷新旧的 `unknown` 操作投影，不补写历史账本。应用账号需具备相应 DDL 权限。未标记旧库须离线迁移；不要手工补版本标记。前置的[多工作区并发版本](../plan/worker-workspace-concurrency.md)仍须独立核验 workers 结构及物理位置迁移。
 

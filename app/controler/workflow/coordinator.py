@@ -17,7 +17,6 @@ from app.contracts.protocol import (
     ExecutionTask,
     Failed,
     PushSecret,
-    RevisionTask,
     WorkspaceInitTask,
 )
 from app.controler.config import ServerSettings
@@ -213,34 +212,14 @@ class JobCoordinator:
         """Build an unstarted assignment, keeping read retries separate from signing failures."""
         if job.assignment_token != token or job.assigned_worker_id != worker:
             raise PreparationStale("job does not match the claim being prepared")
-        prepared: ExecutionTask | PreparationState
-        if job.kind in (JobKind.INITIAL, JobKind.CODING):
-            flow = self._active_flow(job)
-            if isinstance(flow, JobState):
-                return flow
-            try:
-                self.attempt_service.check_execution_binding(flow, job)
-                if job.kind is JobKind.CODING:
-                    prepared = self.attempt_service.load_coding_task(job, flow)
-                elif job.payload and "workspace_init" in job.payload:
-                    prepared = WorkspaceInitTask.model_validate(job.payload["workspace_init"])
-                    if (prepared.flow_id != flow.id or prepared.attempt_id != job.attempt_id
-                            or prepared.repo != flow.repo or prepared.base_branch != flow.base_branch):
-                        raise AttemptTaskUnavailable("Workspace initialization task no longer matches its Flow")
-                else:
-                    raise AttemptTaskUnavailable("Workspace initialization task is missing")
-            except AttemptTaskUnavailable as exc:
-                await self.fail(job, str(exc))
-                return JobState.FAILED
-        else:
-            prepared = await self._prepare_task(job, worker, token, epoch)
+        prepared = await self._prepare_task(job, worker, token, epoch)
         if isinstance(prepared, JobState):
             return prepared
         if not self.assignments.clear_preparation(job.id, worker, token, epoch):
             raise PreparationStale("preparation changed before dispatch")
         model = None
         effort = None
-        if isinstance(prepared, (CodingTask, RevisionTask)):
+        if isinstance(prepared, CodingTask):
             owner = next((item for item in self.workers.list_workspaces(worker)
                           if item.repository is None and item.connection_epoch == epoch), None)
             attempt = self.attempts.get_attempt(prepared.attempt_id)
@@ -327,13 +306,32 @@ class JobCoordinator:
         if isinstance(flow, JobState):
             return flow
 
-        if job.kind is JobKind.REVISION:
+        if job.continues_pr:
             attempt = self.attempts.get_current_attempt(flow)
+            if attempt.revision_cycles >= self.settings.max_revision_cycles:
+                await self.fail(job, f"本次尝试已达修订上限（AGENTFLOW_MAX_REVISION_CYCLES={self.settings.max_revision_cycles}），暂停。")
+                return JobState.FAILED
             return await prepare_revision(
                 job, flow, attempt, github=self.github, reads=self.reads,
                 flows=self.flows, attempts=self.attempts, reviews=self.reviews,
-                settings=self.settings, fail=self.fail,
+                fail=self.fail,
             )
+        if job.kind in (JobKind.INITIAL, JobKind.CODING):
+            try:
+                self.attempt_service.check_execution_binding(flow, job)
+                if job.kind is JobKind.CODING:
+                    return self.attempt_service.load_coding_task(job, flow)
+                elif job.payload and "workspace_init" in job.payload:
+                    prepared = WorkspaceInitTask.model_validate(job.payload["workspace_init"])
+                    if (prepared.flow_id != flow.id or prepared.attempt_id != job.attempt_id
+                            or prepared.repo != flow.repo or prepared.base_branch != flow.base_branch):
+                        raise AttemptTaskUnavailable("Workspace initialization task no longer matches its Flow")
+                    return prepared
+                else:
+                    raise AttemptTaskUnavailable("Workspace initialization task is missing")
+            except AttemptTaskUnavailable as exc:
+                await self.fail(job, str(exc))
+                return JobState.FAILED
         if job.kind is JobKind.ARCHIVE:
             return await prepare_archive(
                 job, flow, flows=self.flows, attempts=self.attempts,
@@ -342,7 +340,7 @@ class JobCoordinator:
         raise ValueError(f"unsupported job kind: {job.kind}")
 
     async def _assignment_secret(self, job: Job, task: ExecutionTask) -> AssignmentSecret | None:
-        if not isinstance(task, (WorkspaceInitTask, CodingTask, RevisionTask)):
+        if not isinstance(task, (WorkspaceInitTask, CodingTask)):
             return None
         flow = self.flows.get_flow(job.required_flow_id)
         if flow is None or flow.installation_id is None:
@@ -367,7 +365,7 @@ class JobCoordinator:
         execution = self.flows.get_flow_execution(flow.id)
         if execution is None or execution.worker_id != worker_id:
             raise ValueError(f"flow {flow.id} is not bound to worker {worker_id}")
-        if job.kind is JobKind.REVISION:
+        if job.continues_pr:
             with self.flows.locked(flow.id) as locked:
                 tx = locked.database
                 attempts_tx = self.attempts.using(tx)

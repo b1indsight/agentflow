@@ -8,13 +8,13 @@ from tests.test_review_batches import settle
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import pytest
 from psycopg.types.json import Jsonb
 
 from app.contracts.protocol import (
-    RevisionExecutionRecord,
-    RevisionTask,
+    CodingTask,
     Succeeded,
     terminal_digest,
 )
@@ -44,11 +44,10 @@ from app.github import (
     RemoteRef,
     Repository,
 )
-from app.persistence.agent_inputs import AgentInputStore
 from tests.flow_fixtures import enqueue_job
 from tests.github import RecordingGitHub, record_call
 from tests.review_memory import judge_decision
-from tests.test_coordinator import coordinator
+from tests.test_coordinator import apply_result, coordinator
 from tests.test_merge import route_merge
 from tests.test_revision_delivery import revision_output, verified_result
 from tests.workspace_fixtures import register_worker, report_settled
@@ -114,7 +113,7 @@ async def pending_revision(store, revision_resources, request):
     store.reviews.ingest(flow.id, "review", "pull_request_review", {}, update,
                          settle_seconds=0, submit_grace_seconds=0)
     queued = settle(store)[0]
-    assert queued.kind is JobKind.REVISION
+    assert queued.kind is JobKind.CODING
     job = store.assignments.assign_job("worker-a", "token", "epoch")
     github = RevisionGitHub()
     updates = getattr(request, "param", {})
@@ -126,7 +125,7 @@ async def pending_revision(store, revision_resources, request):
             connection.execute("UPDATE jobs SET payload=%s WHERE id=%s", (Jsonb(job.payload), job.id))
     subject = coordinator(store, github)
     task = await subject.prepare(job)
-    assert isinstance(task, RevisionTask)
+    assert isinstance(task, CodingTask)
     return flow, job, task, github, subject
 
 
@@ -143,7 +142,7 @@ async def test_external_updates_use_fetched_baseline_without_claiming_external_w
     # The collaborator rewrites history before preparation, then pushes again before fetch.
     flow, job, task, github, subject = pending_revision
     assert task.previous_head_sha == "baseline"
-    assert task.expected_head_sha == "external" and task.base_branch == "release"
+    assert task.base_branch == "release"
     assert store.attempts.get_delivery(flow.id).head_sha == "baseline"
     assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "token", "epoch")
     subject.mark_started(job, "worker-a")
@@ -153,7 +152,7 @@ async def test_external_updates_use_fetched_baseline_without_claiming_external_w
 
     monkeypatch.setattr(Repository, "compare_commits", compare)
     github.sha = "revision" if new_commit else "fetched"
-    item, = task.feedback
+    item, = store.reviews.for_job(job).feedback
     result = verified_result(task, baseline_sha="fetched", commit_sha=github.sha,
         remote_sha=github.sha, output=revision_output(addressed=[AddressedComment(
             item_id=item.item_id, version=item.version, comment_id=item.github_id,
@@ -175,20 +174,39 @@ async def test_external_updates_use_fetched_baseline_without_claiming_external_w
 async def test_answer_uses_fresh_pr_without_adopting_external_delivery(store, pending_revision):
     flow, job, task, github, subject = pending_revision
     before = store.attempts.get_delivery(flow.id)
-    assert task.purpose == "answer" and task.expected_head_sha == "external"
+    assert task.purpose == "answer" and task.previous_head_sha == "baseline"
     assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "token", "epoch")
     subject.mark_started(job, "worker-a")
-    item, = task.feedback
+    item, = store.reviews.for_job(job).feedback
     result = verified_result(task, commit_sha="local-working-copy", remote_sha=None, branch=None,
-        clean_worktree=False, output=revision_output(addressed=[AddressedComment(
+        output=revision_output(addressed=[AddressedComment(
             item_id=item.item_id, version=item.version, comment_id=item.github_id,
             note="The implementation already has the requested bound.",
         )]))
+    github.sha = "pushed-after-dispatch"
     assert accept(store, job, result) == "pending"
     assert await subject.results.apply(job.id) is JobState.DONE
     assert store.attempts.get_delivery(flow.id) == before
+    assert store.jobs.get_job(job.id).payload["review_head_sha"] == "external"
+    with store.connection() as connection:
+        assert connection.execute(
+            "SELECT addressed_sha FROM review_versions WHERE item_id=%s AND version=%s",
+            (item.item_id, item.version),
+        ).fetchone()["addressed_sha"] == "external"
     assert not store.reviews.pending(flow.id) and not github.review_requests
     assert any(body.startswith("问题答复：") for body in github.comments)
+
+
+@pytest.mark.parametrize("pending_revision", [{"purpose": "answer"}], indirect=True)
+async def test_prepare_frozen_answer_refreshes_head_without_reading_issue(store, pending_revision, monkeypatch):
+    _, job, task, github, subject = pending_revision
+    # A recovered assignment already has its prompt; GitHub can still receive another push.
+    github.sha = "new-head"
+    read_issue = AsyncMock(side_effect=AssertionError("unexpected Issue read"))
+    monkeypatch.setattr(subject.reads, "task_content", read_issue)
+    assert await subject.prepare(store.jobs.get_job(job.id)) == task
+    read_issue.assert_not_awaited()
+    assert store.jobs.get_job(job.id).payload["review_head_sha"] == "new-head"
 
 
 @pytest.mark.parametrize("dispatched", [False, True])
@@ -232,46 +250,10 @@ async def test_changed_pr_rebuilds_judge_context_before_unstarted_revision(store
     replacement = store.assignments.assign_job("worker-a", "replacement", "restarted")
     assert replacement is not None and replacement.id != job.id
     prepared = await subject.prepare(replacement)
-    assert isinstance(prepared, RevisionTask) and prepared.expected_head_sha == "external"
-    assert prepared.context.digest != context.digest
-    assert store.reviews.get_batch(batch.id).decision.context_digest == prepared.context.digest
-
-
-async def test_explicit_retry_freezes_pending_input_once_despite_stale_judge_context(
-    store, pending_revision,
-):
-    # A collaborator push invalidates the Judge snapshot, not the user's explicit continuation.
-    flow, job, task, github, subject = pending_revision
-    batch = store.reviews.for_job(job)
-    repo = Repository(github.installation(flow.installation_id), flow.repo)
-    context = await build_review_context(repo, flow, batch, task.pr_number)
-    store.reviews.freeze_context(batch, context)
-    github.sha = "collaborator"
-    payload = {**store.jobs.get_job(job.id).payload, "retry_status": "Previous delivery failed",
-               "instruction": "Preserve both changes", "owner_messages": ["Preserve both changes"]}
-    del payload["revision"]  # The service enqueues a new job, not the failed assignment.
-    with store.connection() as connection:
-        connection.execute("UPDATE jobs SET payload=%s WHERE id=%s", (Jsonb(payload), job.id))
-    with store.flows.locked(flow.id) as locked:
-        inputs = AgentInputStore(locked.database)
-        inputs.record(locked.flow, "first", "First queued request")
-        inputs.record(locked.flow, "second", "Second queued request")
-    prepared = await subject.prepare(store.jobs.get_job(job.id))
-    assert isinstance(prepared, RevisionTask) and prepared.retry_status == payload["retry_status"]
-    assert prepared.context is None
-    assert prepared.instruction == "Preserve both changes\n\nFirst queued request\n\nSecond queued request"
-    assert prepared.expected_head_sha == github.sha and prepared.previous_head_sha == task.previous_head_sha
-    assert prepared.feedback == task.feedback and prepared.session_id == task.session_id
-    frozen = store.jobs.get_job(job.id).payload
-    assert frozen["revision"] == prepared.model_dump(mode="json")
-    assert frozen["owner_messages"] == ["Preserve both changes", "First queued request", "Second queued request"]
-    with store.flows.locked(flow.id) as locked:
-        inputs = AgentInputStore(locked.database)
-        assert inputs.take(locked.flow) == []
-        inputs.record(locked.flow, "late", "For the next turn")
-    assert await subject.prepare(store.jobs.get_job(job.id)) == prepared
-    with store.flows.locked(flow.id) as locked:
-        assert AgentInputStore(locked.database).take(locked.flow) == ["For the next turn"]
+    assert isinstance(prepared, CodingTask) and prepared.previous_head_sha == "baseline"
+    updated = store.reviews.get_batch(batch.id).context
+    assert updated.digest != context.digest and updated.model_dump_json() in prepared.task_content
+    assert store.reviews.get_batch(batch.id).decision.context_digest == updated.digest
 
 
 @pytest.mark.parametrize("baseline", [None, "unrelated"])
@@ -305,16 +287,10 @@ async def test_result_commit_failure_replays_facts_without_new_execution(store, 
     flow, job, task, github, subject = pending_revision
     assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "token", "epoch")
     subject.mark_started(job, "worker-a")
-    item = task.feedback[0]
+    item = store.reviews.for_job(job).feedback[0]
     output = revision_output(addressed=[AddressedComment(item_id=item.item_id, version=item.version,
                                                          comment_id=item.github_id, note="Fixed")])
-    result = verified_result(task, mode="fallback", session_id="new-session", session_generation=1,
-                              commit_sha="revision", remote_sha="revision", output=output,
-                              invocations=[
-                                  RevisionExecutionRecord(mode="resume", session_id="old-session", exit_code=1,
-                                                     failure="session_unavailable"),
-                                  RevisionExecutionRecord(mode="fallback", session_id="new-session", exit_code=0),
-                              ])
+    result = verified_result(task, commit_sha="revision", remote_sha="revision", output=output)
     github.sha = "revision"
     # Feedback arriving while the worker runs must not be consumed by this frozen result.
     store.reviews.ingest(flow.id, "new-review", "pull_request_review_comment", {},
@@ -346,7 +322,7 @@ async def test_result_commit_failure_replays_facts_without_new_execution(store, 
     assert store.attempts.get_delivery(flow.id).head_sha == "revision"
     attempt = store.attempts.get_attempt(task.attempt_id)
     assert (attempt.codex_session_id, attempt.session_generation, attempt.revision_cycles) == (
-        "new-session", 1, 1,
+        "old-session", 0, 1,
     )
     assert [item.github_id for item in store.reviews.pending(flow.id)] == [102]
     persisted = store.jobs.get_job(job.id)
@@ -395,7 +371,7 @@ async def test_revision_limit_applies_to_strong_signals(store, pending_revision,
     subject.settings.max_revision_cycles = limit
     attempt.revision_cycles = limit - 1
     store.attempts.update_attempt(attempt)
-    assert isinstance(await subject.prepare(job), RevisionTask)
+    assert isinstance(await subject.prepare(job), CodingTask)
     attempt.revision_cycles = limit
     store.attempts.update_attempt(attempt)
     assert await subject.initialize_execution(job, "worker-a", "token", "epoch") is JobState.FAILED
@@ -405,7 +381,10 @@ async def test_revision_limit_applies_to_strong_signals(store, pending_revision,
 
 
 async def test_failed_revision_retry_retains_repo_and_consumes_a_new_cycle(store, pending_revision):
-    flow, job, task, _, subject = pending_revision
+    flow, job, task, github, subject = pending_revision
+    batch = store.reviews.for_job(job)
+    repo = Repository(github.installation(flow.installation_id), flow.repo)
+    store.reviews.freeze_context(batch, await build_review_context(repo, flow, batch, task.pr_number))
     assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "token", "epoch")
     subject.mark_started(job, "worker-a")
     failed = verified_result(task, exit_code=65, failure_stage="push", failure_detail="not pushed")
@@ -414,13 +393,15 @@ async def test_failed_revision_retry_retains_repo_and_consumes_a_new_cycle(store
     report_settled(store, job.id, epoch="epoch")
     binding = store.flows.get_flow_execution(flow.id)
     assert binding.released_at is None
+    github.sha = "collaborator"
     ControlService(
         database=store.database,
     ).retry(store.flows.get_flow(flow.id))
     replacement = store.assignments.assign_job("worker-a", "new-token", "epoch")
     assert replacement.id != job.id
     prepared = await subject.prepare(replacement)
-    assert prepared.expected_head_sha == task.expected_head_sha
+    assert "alice: Fix the bound" in prepared.task_content
+    assert prepared.previous_head_sha == task.previous_head_sha
     assert store.assignments.start_assignment(replacement.id, task.attempt_id, "worker-a", "new-token", "epoch")
     assert store.attempts.get_attempt(task.attempt_id).revision_cycles == 2
     assert store.flows.get_flow_execution(flow.id).worker_id == binding.worker_id
@@ -466,17 +447,11 @@ async def test_rejected_revision_notification_keeps_verified_result_recoverable(
     flow, job, task, github, subject = pending_revision
     assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "token", "epoch")
     subject.mark_started(job, "worker-a")
-    item = task.feedback[0]
+    item = store.reviews.for_job(job).feedback[0]
     output = revision_output(addressed=[AddressedComment(item_id=item.item_id, version=item.version,
                                                          comment_id=item.github_id, note="Fixed")])
     result = verified_result(
         task, commit_sha="revision", remote_sha="revision", output=output,
-        mode="fallback", session_id="new-session", session_generation=1,
-        invocations=[
-            RevisionExecutionRecord(mode="resume", session_id="old-session", exit_code=1,
-                               failure="session_unavailable"),
-            RevisionExecutionRecord(mode="fallback", session_id="new-session", exit_code=0),
-        ],
     )
     github.sha = "revision"
     assert accept(store, job, result) == "pending"
@@ -492,7 +467,7 @@ async def test_rejected_revision_notification_keeps_verified_result_recoverable(
     assert store.jobs.get_job(job.id).result_applied_at is None
     assert "422" in store.jobs.get_job(job.id).last_error
     assert store.flows.get_flow(flow.id).state is FlowState.BLOCKED
-    assert store.results.get_plan(job.id).revision.model_dump() == result.model_dump()
+    assert store.results.get_plan(job.id).pr_turn.model_dump() == result.model_dump()
     assert store.results.list_effects(job.id)[-1].state is EffectState.FAILED
     comments, reads = list(github.comments), github.reads
     # Recovery must wait for an explicit retry, including after control restarts.
@@ -541,8 +516,8 @@ async def test_rejected_revision_notification_keeps_verified_result_recoverable(
     assert github.review_requests == [["carol"]]
     assert store.attempts.get_delivery(flow.id).head_sha == "revision"
     assert store.attempts.get_attempt(task.attempt_id).revision_cycles == 1
-    assert store.attempts.get_attempt(task.attempt_id).codex_session_id == "new-session"
-    assert store.attempts.get_attempt(task.attempt_id).session_generation == 1
+    assert store.attempts.get_attempt(task.attempt_id).codex_session_id == "old-session"
+    assert store.attempts.get_attempt(task.attempt_id).session_generation == 0
     assert store.reviews.pending(flow.id) == []
     assert store.assignments.assign_job("worker-a", "next-token", "epoch") is None
 
@@ -600,7 +575,7 @@ async def test_revision_preparation_failure_is_persisted_and_explicitly_retryabl
         database=store.database,
     ).retry(flow)
     replacement = store.assignments.assign_job("worker-a", "retry-token", "epoch")
-    assert isinstance(await subject.prepare(replacement), RevisionTask)
+    assert isinstance(await subject.prepare(replacement), CodingTask)
     assert store.attempts.get_attempt(task.attempt_id).revision_cycles == 0
 
 
@@ -637,15 +612,8 @@ async def test_durable_revision_recovery_and_reopen_keep_original_inbox(
     flow, job, task, github, subject = pending_revision
     assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "token", "epoch")
     subject.mark_started(job, "worker-a")
-    # A real historical assignment/result has neither new field; its original digest must survive.
-    task = task.model_copy(update={"previous_head_sha": None})
-    payload = {**job.payload, "revision": task.model_dump(mode="json")}
-    with store.connection() as connection:
-        connection.execute("UPDATE jobs SET payload=%s WHERE id=%s", (Jsonb(payload), job.id))
-    assert "previous_head_sha" not in payload["revision"]
     github.sha = "revision" if retired else "baseline"
-    result = verified_result(task, baseline_sha=None, commit_sha=github.sha, remote_sha=github.sha)
-    assert "baseline_sha" not in result.model_dump(mode="json")
+    result = verified_result(task, commit_sha=github.sha, remote_sha=github.sha)
     terminal = Succeeded(job_id=job.id, assignment_token="token", result=result)
     assert (
         store.assignments.record_assignment_result(job.id, "worker-a", "token", "epoch", terminal)
@@ -744,3 +712,105 @@ async def test_durable_result_readers_reject_corrupt_evidence_without_rewriting(
     after = store.jobs.get_job(job.id)
     assert after.result_payload == payload and after.result_digest == digest
     assert after.result_applied_at is None and store.results.get_plan(job.id) is None
+
+
+@pytest.fixture
+def browser_recovery(completed_open_initial):
+    flow, subject, github, _, _ = completed_open_initial
+    return flow, subject, github
+
+
+async def test_retry_delivers_owner_input_that_failed_before_agent_invocation(
+    store, browser_recovery,
+):
+    # The failed job was Started by a worker, but the original conversation never saw the question.
+    flow, subject, _ = browser_recovery
+    service = ControlService(database=store.database)
+    service.append_agent_task(flow.id, "Keep the existing tests", str(uuid4()))
+    job = store.assignments.assign_job("worker-a", "first", "epoch")
+    task = await subject.prepare(job)
+    assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "first", "epoch")
+    subject.mark_started(job, "worker-a")
+    failed = verified_result(task, exit_code=65, last_message="", output=None,
+                             failure_stage="binding", failure_detail="coding workspace changed")
+    assert await apply_result(subject, job, failed) is JobState.FAILED
+    report_settled(store, job.id, epoch="epoch")
+    assert service.retry(flow)
+    followup = await subject.prepare(store.assignments.assign_job("worker-a", "retry", "epoch"))
+    assert followup.resume_session_id == task.resume_session_id
+    assert "Keep the existing tests" in followup.task_content
+    assert "coding workspace changed" in followup.task_content
+
+
+async def test_retry_keeps_undispatched_instruction_current(store, browser_recovery):
+    # Signing can fail after the task is frozen but before the worker receives it.
+    flow, subject, _ = browser_recovery
+    service = ControlService(database=store.database)
+    service.append_agent_task(flow.id, "Increment exactly once", str(uuid4()))
+    original = store.assignments.assign_job("worker-a", "first", "epoch")
+    await subject.prepare(original)
+    await subject.fail(original, "assignment capability failed")
+    assert service.retry(flow)
+    replacement = store.assignments.assign_job("worker-a", "second", "epoch")
+    task = await subject.prepare(replacement)
+    assert replacement.id != original.id
+    assert task.task_content.endswith("# Current request\nIncrement exactly once")
+    assert "# Previous task" not in task.task_content
+
+
+async def test_console_retries_reconcile_previous_work_without_repeating_requests(
+    store, browser_recovery,
+):
+    flow, subject, _ = browser_recovery
+    service = ControlService(database=store.database)
+    original = "Increment the version once."
+    service.append_agent_task(flow.id, original, str(uuid4()))
+    for index in range(3):
+        job = store.assignments.assign_job("worker-a", str(index), "epoch")
+        task = await subject.prepare(job)
+        assert task.task_content.count(original) == 1
+        assert "/private/backend.stderr" not in task.task_content
+        if index:
+            assert task.task_content.count("Retry status:") == 1
+            assert "do not repeat completed changes" in task.task_content
+            background, _, current = task.task_content.rpartition("]]>\n</agentflow_context>")
+            assert original in background and original not in current
+        if index == 2:
+            break
+        assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", str(index), "epoch")
+        subject.mark_started(job, "worker-a")
+        failed = verified_result(task, exit_code=1, output=None, failure_stage="execution",
+                                 failure_detail="/private/backend.stderr")
+        assert await apply_result(subject, job, failed) is JobState.FAILED
+        report_settled(store, job.id, epoch="epoch")
+        assert service.retry(store.flows.get_flow(flow.id))
+
+
+async def test_open_pr_wait_and_reply_keep_the_attempt_session_and_delivery(store, browser_recovery):
+    flow, subject, github = browser_recovery
+    service = ControlService(database=store.database)
+    service.append_agent_task(flow.id, "Change the retry limit", str(uuid4()))
+    job = store.assignments.assign_job("worker-a", "question", "epoch")
+    task = await subject.prepare(job)
+    assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "question", "epoch")
+    subject.mark_started(job, "worker-a")
+    result = verified_result(task, input_request="Which limit?", commit_sha=None, remote_sha=None, baseline_sha=None)
+    assert await apply_result(subject, job, result) is JobState.DONE
+    report_settled(store, job.id, epoch="epoch")
+    attempt = store.attempts.get_current_attempt(flow)
+    assert attempt.awaiting_input and attempt.delivery.pr_number == task.pr_number and attempt.delivery.head_sha == task.previous_head_sha
+    service.append_agent_task(flow.id, "Use five", str(uuid4()))
+    next_job = store.assignments.assign_job("worker-a", "reply", "epoch")
+    next_task = await subject.prepare(next_job)
+    assert next_job.id != job.id and next_task.attempt_id == task.attempt_id
+    assert next_task.pr_number == task.pr_number and next_task.resume_session_id == task.resume_session_id
+    assert "Use five" in next_task.task_content
+    assert store.assignments.start_assignment(next_job.id, next_task.attempt_id, "worker-a", "reply", "epoch")
+    subject.mark_started(next_job, "worker-a")
+    github.pull_request = github.pull_request.model_copy(update={"head_sha": "updated"})
+    github.refs = {next_task.branch: "updated"}
+    assert await apply_result(subject, next_job, verified_result(
+        next_task, commit_sha="updated", remote_sha="updated",
+    )) is JobState.DONE
+    delivery = store.attempts.get_delivery(flow.id)
+    assert delivery.pr_number == task.pr_number and delivery.head_sha == "updated"

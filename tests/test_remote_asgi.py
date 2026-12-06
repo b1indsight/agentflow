@@ -32,7 +32,7 @@ from app.contracts.protocol import (
 )
 from app.controler.api import create_app
 from app.controler.runtime import ServerRuntime
-from app.domain.models import DeliveryState, FlowState, JobState, VcsKind
+from app.domain.models import CodingOutput, DeliveryState, FlowState, JobState, VcsKind
 from app.github import Batch
 from app.persistence.records import required
 from app.persistence.store import Store
@@ -148,9 +148,9 @@ def test_real_asgi_websocket_completes_a_postgresql_job(
             assignment_token=work.assignment_token,
             result=CodingResult(
                 session_id="session-1", last_message="done", exit_code=0,
-                vcs_backend=VcsKind.GIT, branch=work.task.branch,
-                commit_sha="abc123", remote_sha="abc123", pushed=True,
-                open_pr_call_id=tool.arguments.call_id, delivery_receipt=receipt.result,
+                output=CodingOutput(summary="done", addressed=[], deferred=[]), branch=work.task.branch,
+                commit_sha="abc123", remote_sha="abc123",
+                delivery_receipt=receipt.result,
             ),
         )
         assert isinstance(terminal.result, CodingResult)

@@ -204,7 +204,7 @@ def test_lowered_limit_retains_bound_work_without_filling_old_idle_slots(store: 
         queued(store, issue)
     first = claim(store)
     finish(store, first)
-    revision = enqueue_job(store, first.required_flow_id, JobKind.REVISION)
+    revision = enqueue_job(store, first.required_flow_id, JobKind.CODING)
     connect(store, "a", 1, epoch="new")
     for item in items:
         if item.workspace == first.workspace:
@@ -219,7 +219,7 @@ def test_competing_claims_cannot_overlap_flow_or_workspace(store: Store) -> None
     for index in range(3):
         provision(store, "a", index)
     first = queued(store)
-    enqueue_job(store, first.required_flow_id, JobKind.REVISION)
+    enqueue_job(store, first.required_flow_id, JobKind.CODING)
     second = queued(store, 2)
     barrier = Barrier(4)
 
@@ -243,7 +243,7 @@ def test_late_inventory_and_reconnect_cannot_erase_claim(store: Store) -> None:
     assert current.current_job_id == job.id
     assert not store.workers.report_workspace("a", "epoch", item.model_copy(update={"generation": 2}))
     finish(store, job)
-    revision = enqueue_job(store, job.required_flow_id, JobKind.REVISION)
+    revision = enqueue_job(store, job.required_flow_id, JobKind.CODING)
     connect(store, "a", epoch="new")
     assert not store.workers.report_workspace("a", "epoch", item)
     assert store.assignments.assign_job("a", "new", "new") is None
@@ -277,7 +277,7 @@ def test_terminal_commit_reuses_binding_without_ack_and_preserves_drain(store: S
     item = provision(store, "a")
     queued(store)
     job = claim(store)
-    next_job = enqueue_job(store, job.required_flow_id, JobKind.REVISION)
+    next_job = enqueue_job(store, job.required_flow_id, JobKind.CODING)
     assert store.assignments.assign_job("a", "too-soon", "epoch") is None
     finish(store, job)
     queued(store, 2)
@@ -374,7 +374,7 @@ def test_started_control_failure_retains_unknown_writer_claim(store: Store) -> N
     assert store.assignments.start_assignment(job.id, attempt, "a", "token", "epoch")
     store.jobs.record_control_result(job.id, Failed(job_id=job.id, assignment_token="token", error="lost"), "lost")
     assert store.jobs.complete_persisted_result(job.id, JobState.FAILED)
-    enqueue_job(store, job.required_flow_id, JobKind.REVISION)
+    enqueue_job(store, job.required_flow_id, JobKind.CODING)
     assert not store.flows.release_flow_execution(job.required_flow_id)
     assert store.assignments.assign_job("a", "unsafe", "epoch") is None
     assert next(w for w in store.workers.list_workspaces("a") if w.workspace == job.workspace).current_job_id == job.id
@@ -440,7 +440,7 @@ def test_claim_eligibility_matches_the_domain_dispatch_rules(store: Store) -> No
         (ArchiveReason.ABANDONED, (FlowEvent.FINALIZATION_REQUESTED,), False),
         (ArchiveReason.ABANDONED, (FlowEvent.FINALIZATION_REQUESTED,), True),
     ]
-    kinds = (JobKind.INITIAL, JobKind.REVISION, JobKind.ARCHIVE)
+    kinds = (JobKind.INITIAL, JobKind.CODING, JobKind.ARCHIVE)
     expected: set[int] = set()
     for index, ((reason, events, archive), delivery_state, kind) in enumerate(product(stages, DeliveryState, kinds)):
         repo = f"owner/repo-{index}"

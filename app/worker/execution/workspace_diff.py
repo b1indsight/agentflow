@@ -33,8 +33,39 @@ def _change_counts(patch: bytearray) -> WorkspaceDiff:
     return WorkspaceDiff(added=added - modified, deleted=deleted - modified, modified=modified)
 
 
-async def workspace_diff(repo: Path, baseline: str) -> tuple[WorkspaceDiff, bytearray]:
-    """Compare the allocation commit to disk and return counts and a contextual patch."""
+async def _previous_base(repo: Path, allocation: str, git: list[str], env: dict[str, str]) -> str:
+    """Resolve the first parent using the private index, without snapshotting jj's working copy."""
+    if (repo / ".jj").exists():
+        tip = await _required_stdout(
+            "workspace", "jj", "--ignore-working-copy", "log", "-r", "@", "--no-graph",
+            "-T", "parents.first().commit_id()", cwd=repo,
+        )
+        if tip == allocation:
+            return tip
+        if tip.strip("0"):
+            # An empty @ after jj commit should show the commit just made. Include unsnapshotted edits otherwise.
+            check = await anyio.run_process(
+                [*git, "diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "--quiet", tip, "--"],
+                check=False, cwd=repo, env=env,
+            )
+            if check.returncode == 1:
+                return tip
+            if check.returncode:
+                raise VcsVerificationError("workspace", "diff unavailable")
+    else:
+        tip = await _required_stdout("workspace", "git", "rev-parse", "HEAD", cwd=repo)
+    if tip.strip("0"):
+        history = await anyio.run_process([*git, "rev-list", "--parents", "-1", tip], env=env, cwd=repo)
+        commits = history.stdout.decode().split()
+        if len(commits) > 1:
+            return commits[1]
+    # Both Git's initial commit and jj's synthetic root compare against an empty tree.
+    empty = await anyio.run_process([*git, "mktree"], input=b"", cwd=repo, env=env)
+    return empty.stdout.decode().strip()
+
+
+async def workspace_diff(repo: Path, baseline: str, *, previous: bool = False) -> tuple[WorkspaceDiff, bytearray]:
+    """Compare disk with the allocation base or the latest commit/change's first parent."""
     async with asyncio.timeout(8):
         if (repo / ".git").exists():
             git_dir = await _required_stdout("workspace", "git", "rev-parse", "--absolute-git-dir", cwd=repo)
@@ -58,6 +89,8 @@ async def workspace_diff(repo: Path, baseline: str) -> tuple[WorkspaceDiff, byte
                 await anyio.run_process([*git, "read-tree", baseline], env=env, cwd=repo)
             await anyio.run_process([*git, "add", "--intent-to-add", "--", ".", ":(exclude).jj"],
                                     env=env, cwd=repo, stderr=subprocess.DEVNULL)
+            if previous:
+                baseline = await _previous_base(repo, baseline, git, env)
             async with await anyio.open_process(
                 [*git, "diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "--find-renames",
                  "--no-color", "--unified=10", baseline, "--"], cwd=repo, env=env, stderr=subprocess.DEVNULL

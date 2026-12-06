@@ -19,7 +19,7 @@ SELECT f.id, f.repo, f.issue_number, f.state AS lifecycle, f.created_at,
  WHEN j.state IN ('queued','running') THEN j.kind || ':' || j.state
  WHEN j.state='failed' THEN 'execution_failed'
  WHEN a.delivery_state='merged' THEN 'awaiting_archive'
- WHEN a.delivery_state='waiting' THEN 'awaiting_input'
+ WHEN a.awaiting_input OR a.delivery_state='waiting' THEN 'awaiting_input'
  WHEN a.delivery_state='open' THEN 'awaiting_review'
  ELSE 'unknown' END AS action,
  COALESCE(x.worker_id,j.assigned_worker_id) AS worker_id,
@@ -41,7 +41,7 @@ LEFT JOIN flow_executions x ON x.flow_id=f.id
 LEFT JOIN attempts a ON a.id=f.current_attempt_id
 LEFT JOIN LATERAL (SELECT candidate.*
  FROM jobs candidate WHERE flow_id=f.id AND attempt_id=f.current_attempt_id
- AND kind<>'inference' ORDER BY id DESC LIMIT 1) j ON TRUE
+ AND kind<>'inference' AND NOT COALESCE(candidate.payload ? 'awaiting_turn',FALSE) ORDER BY updated_at DESC,id DESC LIMIT 1) j ON TRUE
 LEFT JOIN LATERAL (
  SELECT d.id AS diagnostic_job_id,d.kind AS diagnostic_kind,d.state AS diagnostic_state,
  d.started_at IS NOT NULL AS execution_started,d.recovery_deadline IS NOT NULL AS recovering,
@@ -50,6 +50,7 @@ LEFT JOIN LATERAL (
  EXISTS (SELECT 1 FROM result_effects e WHERE e.job_id=d.id AND d.result_applied_at IS NULL
          AND e.state='failed') AS effect_failed
  FROM jobs d WHERE d.flow_id=f.id AND d.attempt_id=f.current_attempt_id AND d.kind<>'inference'
+ AND NOT COALESCE(d.payload ? 'awaiting_turn',FALSE)
  ORDER BY effect_failed DESC,result_pending DESC,(d.state='running') DESC,(d.state='queued') DESC,d.id DESC
  LIMIT 1) diagnostic ON TRUE;
 """

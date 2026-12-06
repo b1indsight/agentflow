@@ -70,7 +70,7 @@ async def test_merge_transaction_failure_can_replay_same_delivery(store, monkeyp
     # Neither a persisted stop/notice nor its archive activity may survive a failed commit.
     running, _ = accepted_coding(store, receive=False)
     flow = store.flows.get_flow(running.flow_id)
-    queued = enqueue_job(store, flow.id, JobKind.REVISION)
+    queued = enqueue_job(store, flow.id, JobKind.CODING)
     owner, method = ((JobStore, "record_merge_notice") if boundary == "notice"
                      else (ActivityStore, "append_flow"))
     original = getattr(owner, method)
@@ -184,7 +184,7 @@ async def test_merge_retires_review_but_keeps_resources_until_stop_cleanup(store
     assert store.assignments.assign_job("worker-a", "before-ack", "epoch-a") is None
     report_settled(store, job.id, epoch="epoch-a")
     assert store.assignments.assign_job("worker-a", "after-coding-ack", "epoch-a") is None
-    assert [j.id for j in store.jobs.list_jobs(flow.id) if j.kind is JobKind.REVISION] == [job.id]
+    assert [j.id for j in store.jobs.list_jobs(flow.id) if j.kind is JobKind.CODING] == [job.id]
     assert store.flows.get_flow_execution(flow.id).released_at is None
     stop = store.stops.pending("worker-a")
     assert store.stops.confirm("worker-a", ExecutionStopped(

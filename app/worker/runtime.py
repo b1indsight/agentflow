@@ -236,6 +236,7 @@ class WorkerRuntime:
                             permissions=FULL_ACCESS, timeout=self.settings.agy_run_timeout_seconds),
             "codex": CodexAgent(trusted_host=self.settings.trusted_host_execution,
                                 permissions=FULL_ACCESS,
+                                history_files=self.settings.worker_root / "history-files",
                                 timeout=self.settings.codex_run_timeout_seconds),
             "amp": AmpCodingAgent(trusted_host=self.settings.trusted_host_execution,
                                   permissions=FULL_ACCESS,

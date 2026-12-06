@@ -447,6 +447,129 @@ test("workspace diff shares the PR row and links the repository", async ({
   await expect(indicator).toHaveText("+0−0~2");
 });
 
+test("an open diff refreshes only on confirmed review entry", async ({
+  page,
+}) => {
+  let current: FlowDetail = {
+    ...blockedFlow,
+    ...flow,
+    phase: "review",
+    lifecycle: "review",
+  };
+  await mockFlows(page, () => [current]);
+  const reads: string[] = [];
+  const counts = { added: 1, deleted: 0, modified: 0 };
+  await page.route("**/workspace-diff*", (route) => {
+    reads.push(new URL(route.request().url()).search);
+    return route.fulfill({
+      json: {
+        counts,
+        patch: `diff --git a/f.ts b/f.ts\n--- a/f.ts\n+++ b/f.ts\n@@ -0,0 +1 @@\n+${reads.at(-1) ? "previous" : "base"}\n`,
+      },
+    });
+  });
+  async function update(detail: Partial<FlowDetail>) {
+    const version = current.state_version + 1;
+    current = {
+      ...current,
+      ...detail,
+      state_version: version,
+      title: `version ${version}`,
+    };
+    await refreshWorkspace(page);
+    await expect(page.locator(".detail-head h1")).toHaveText(current.title!);
+  }
+  await page.goto("/#flow/42/conversation");
+  await page.getByRole("button", { name: /工作区差异|分支差异/ }).click();
+  await page.getByRole("button", { name: "相对 base" }).click();
+  const search = page.getByRole("searchbox", { name: "搜索文件名" });
+  await expect(page.locator(".workspace-diff-card .diff-code")).toHaveText(
+    "previous",
+  );
+  await search.fill("f");
+  const initialReads = reads.length;
+  await update({});
+  await update({ phase: "running", lifecycle: "running" });
+  await expect(search).toHaveValue("f");
+  await expect(
+    page.getByRole("button", { name: "相对上一提交" }),
+  ).toBeVisible();
+  expect(reads).toHaveLength(initialReads);
+  await update({ phase: "review", lifecycle: "review" });
+  await expect.poll(() => reads.length).toBe(initialReads + 1);
+  await update({});
+  // A coalesced detail update can skip the intermediate running phase.
+  await update({ revision_cycles: current.revision_cycles + 1 });
+  await expect.poll(() => reads.length).toBe(initialReads + 2);
+  expect(reads.slice(initialReads)).toEqual([
+    "?previous=true",
+    "?previous=true",
+  ]);
+});
+
+test("reviews files and quotes selected diff lines into the existing draft", async ({
+  page,
+}) => {
+  const counts = { added: 2, deleted: 0, modified: 0 };
+  const file = (name: string) =>
+    `diff --git a/${name} b/${name}\n--- a/${name}\n+++ b/${name}\n@@ -0,0 +1,2 @@\n+first line\n+second line\n`;
+  await mockFlows(page, () => [
+    { ...blockedFlow, ...flow, workspace_diff: counts },
+  ]);
+  await page.route("**/workspace-diff*", (route) =>
+    route.fulfill({
+      json: {
+        counts,
+        patch: route.request().url().includes("previous=true")
+          ? file("latest.ts")
+          : file("older.ts") + file("latest.ts"),
+      },
+    }),
+  );
+  await page.goto("/#flow/42/conversation");
+  const draft = page.getByRole("textbox", { name: "补充要求" });
+  await draft.fill("已有草稿");
+  await page.getByRole("button", { name: /工作区差异/ }).click();
+  await page.getByRole("button", { name: "全部折叠" }).click();
+  const cards = page.locator(".workspace-diff-card");
+  await expect(cards.locator(".diff-window")).toHaveCount(0);
+  const search = page.getByRole("searchbox", { name: "搜索文件名" });
+  await search.fill("[");
+  await expect(page.getByText("正则表达式无效")).toBeVisible();
+  await search.fill("missing");
+  await expect(page.getByText("无匹配文件")).toBeVisible();
+  await search.fill("^LAT.*\\.ts$");
+  await expect(cards).toHaveCount(1);
+  await page.getByRole("button", { name: "全部展开" }).click();
+  const latest = cards.filter({
+    has: page.getByRole("heading", { name: "latest.ts" }),
+  });
+  await expect(latest.locator(".diff-code")).toHaveCount(2);
+  await latest.getByRole("checkbox", { name: "未审阅 latest.ts" }).check();
+  await search.fill("");
+  await expect(cards).toHaveCount(2);
+  await expect(
+    latest.getByRole("checkbox", { name: "已审阅 latest.ts" }),
+  ).toBeChecked();
+  await expect(latest.locator(".diff-window")).toHaveCount(0);
+  await page.getByRole("button", { name: "相对 base" }).click();
+  await expect(cards).toHaveCount(1);
+  await expect(latest.getByRole("checkbox")).toBeChecked();
+  await page.getByRole("button", { name: "全部展开" }).click();
+  await latest.locator(".diff-code").evaluateAll((cells) => {
+    const range = document.createRange();
+    range.setStart(cells[0], 0);
+    range.setEnd(cells[1], cells[1].childNodes.length);
+    document.getSelection()!.removeAllRanges();
+    document.getSelection()!.addRange(range);
+  });
+  await latest.getByRole("button", { name: "引用选中代码" }).click();
+  await expect(draft).toBeVisible();
+  await expect(draft).toHaveValue(
+    "已有草稿\n\nlatest.ts (新 L1–新 L2)\n```diff\n+first line\n+second line\n```",
+  );
+});
+
 test("workspace diff mounts nearby files as the pane scrolls in either direction", async ({
   page,
 }) => {
@@ -478,6 +601,163 @@ test("workspace diff mounts nearby files as the pane scrolls in either direction
     ).toHaveCount(0);
     await expect.poll(() => bodies.count()).toBeLessThan(30);
   }
+});
+
+for (const width of [1440, 390]) {
+  test(`diff file headers hand off below the toolbar at ${width}px`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width, height: 850 });
+    const counts = { added: 2, deleted: 0, modified: 0 };
+    await mockFlows(page, () => [
+      { ...blockedFlow, ...flow, workspace_diff: counts },
+    ]);
+    const lines = Array.from({ length: 100 }, (_, i) => `+line ${i}\n`).join(
+      "",
+    );
+    const patch = ["one", "two"]
+      .map(
+        (name) =>
+          `diff --git a/${name} b/${name}\n--- a/${name}\n+++ b/${name}\n@@ -0,0 +1,100 @@\n${lines}`,
+      )
+      .join("");
+    await page.route("**/api/flows/42/workspace-diff", (route) =>
+      route.fulfill({ json: { counts, patch } }),
+    );
+    await page.goto("/#flow/42/conversation");
+    await page.getByRole("button", { name: /工作区差异/ }).click();
+    const headers = page.locator(".workspace-diff-header");
+    const toolbar = page.locator(".diff-review-controls");
+    // Scroll inside each file, including after the toolbar wraps on a narrow pane.
+    for (const name of ["one", "two"]) {
+      const card = page
+        .locator(".workspace-diff-card")
+        .nth(name === "one" ? 0 : 1);
+      await card.evaluate((node) => {
+        const root = node.closest("[data-scroll-root]")!;
+        root.scrollTop +=
+          node.getBoundingClientRect().top -
+          root.getBoundingClientRect().top +
+          200;
+      });
+      const header = headers.filter({
+        has: page.getByRole("heading", { name, exact: true }),
+      });
+      await expect
+        .poll(async () => {
+          const bar = (await toolbar.boundingBox())!;
+          const file = await header.boundingBox();
+          return file && Math.round(file.y - bar.y - bar.height);
+        })
+        .toBe(0);
+      await expect(toolbar).toBeInViewport({ ratio: 1 });
+    }
+  });
+}
+
+test("resizing the sidebar keeps long Inbox titles within two lines", async ({
+  page,
+}) => {
+  // Narrowing the rail must clamp only the title so the repository stays visible.
+  const item = { ...blockedFlow, title: "LongFlowTitle".repeat(18) };
+  await mockFlows(page, () => [item]);
+  await page.goto("/#flow/42/overview");
+  const rail = page.locator(".rail");
+  const divider = page.getByRole("separator", { name: "调整侧栏宽度" });
+  const box = (await divider.boundingBox())!;
+  const x = box.x + box.width / 2;
+  await page.mouse.move(x, 120);
+  await page.mouse.down();
+  await page.mouse.move(x + 100, 120);
+  await page.mouse.up();
+  await expect(rail).toHaveCSS("width", "362px");
+  await divider.press("ArrowLeft");
+  await expect(rail).toHaveCSS("width", "346px");
+
+  const modifiedArrowHandled = await divider.evaluate(
+    (el) =>
+      !el.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "ArrowLeft",
+          altKey: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      ),
+  );
+  expect(modifiedArrowHandled).toBe(false);
+  await page.mouse.move(x + 84, 120);
+  await page.mouse.down();
+  await page.mouse.move(0, 120);
+  await page.mouse.up();
+  await expect(rail).toHaveCSS("width", "225px");
+  const scroll = (await rail.locator(".rail-scroll").boundingBox())!;
+  expect(scroll.x + scroll.width).toBeLessThanOrEqual(
+    (await divider.boundingBox())!.x,
+  );
+
+  for (const layout of ["desktop", "mobile"]) {
+    if (layout === "mobile") {
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.locator(".mobile-nav").click();
+      await expect(rail).toHaveCSS("width", "280px");
+      await expect(divider).toBeHidden();
+    }
+    const row = rail.locator(".rail-inbox .flow-tab").first();
+    const title = row.locator(".flow-tab-title");
+    const lines = await title.evaluate(
+      (el) => el.clientHeight / parseFloat(getComputedStyle(el).lineHeight),
+    );
+    expect(lines).toBeCloseTo(2, 1);
+    await expect(title).toHaveAttribute("title", item.title);
+    const bounds = (await row.boundingBox())!;
+    for (const part of [title, row.locator(".meta")]) {
+      const box = (await part.boundingBox())!;
+      expect(box.x).toBeGreaterThanOrEqual(bounds.x);
+      expect(box.x + box.width).toBeLessThanOrEqual(bounds.x + bounds.width);
+      expect(box.y + box.height).toBeLessThanOrEqual(bounds.y + bounds.height);
+    }
+    await rail.screenshot({
+      path: `${artifactRoot}/sidebar-clamp-${layout}.png`,
+    });
+  }
+});
+
+test("only the touch that starts a sidebar drag can resize it", async ({
+  page,
+}) => {
+  // A second finger on the divider gets implicit pointer capture in Chromium.
+  await mockFlows(page, () => [blockedFlow]);
+  await page.goto("/#flow/42/overview");
+  const divider = page.getByRole("separator", { name: "调整侧栏宽度" });
+  const box = (await divider.boundingBox())!;
+  const first = { id: 1, x: box.x + box.width / 2, y: 80 };
+  const second = { ...first, id: 2, y: 120 };
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send("Input.dispatchTouchEvent", {
+    type: "touchStart",
+    touchPoints: [first],
+  });
+  await cdp.send("Input.dispatchTouchEvent", {
+    type: "touchStart",
+    touchPoints: [first, second],
+  });
+  second.x += 70;
+  await cdp.send("Input.dispatchTouchEvent", {
+    type: "touchMove",
+    touchPoints: [first, second],
+  });
+  await expect(divider).toHaveAttribute("aria-valuenow", "262");
+  first.x += 40;
+  await cdp.send("Input.dispatchTouchEvent", {
+    type: "touchMove",
+    touchPoints: [first, second],
+  });
+  await expect(divider).toHaveAttribute("aria-valuenow", "302");
+  await cdp.send("Input.dispatchTouchEvent", {
+    type: "touchEnd",
+    touchPoints: [],
+  });
 });
 
 test("switching flows keeps navigation stable while only the detail panel loads or fails", async ({
@@ -848,7 +1128,7 @@ for (const width of [1440, 390]) {
     ).toBe(true);
   });
 
-  test(`closing Flow accepts notes but archived Flow rejects input at ${width}px`, async ({
+  test(`closing and archived Flows disable input at ${width}px`, async ({
     page,
   }) => {
     await page.setViewportSize({ width, height: 900 });
@@ -895,20 +1175,17 @@ for (const width of [1440, 390]) {
     let writes = 0;
     await page.route("**/api/flows/42/agent-tasks", (route) => {
       writes++;
-      expect(route.request().postDataJSON().instruction).toBe("记录收尾事项");
       return route.fulfill({ json: current });
     });
     await page.goto("/#flow/42/conversation");
     const composer = page.getByRole("form", { name: "与 Agent 交流" });
     const input = composer.getByRole("textbox");
-    await expect(input).toHaveAccessibleName("收尾留言");
+    await expect(input).toBeDisabled();
     await expect(
       page.getByRole("listitem").filter({ hasText: "下一步使用哪个分支？" }),
     ).toBeVisible();
     await expect(page.getByText(failure)).toBeVisible();
-    await input.fill("记录收尾事项");
-    await input.press("Control+Enter");
-    await expect(composer.getByRole("status")).toContainText("已记录");
+    await expect(composer.locator('button[type="submit"]')).toBeDisabled();
     await composer.screenshot({
       path: `../../../.amp/in/artifacts/active-flow-input-${width}-finalizing.png`,
     });
@@ -916,7 +1193,7 @@ for (const width of [1440, 390]) {
     await page.reload();
     await expect(input).toBeDisabled();
     await expect(composer.locator('button[type="submit"]')).toBeDisabled();
-    expect(writes).toBe(1);
+    expect(writes).toBe(0);
     await composer.screenshot({
       path: `../../../.amp/in/artifacts/active-flow-input-${width}-archived.png`,
     });
@@ -6777,23 +7054,23 @@ for (const width of [1440, 390]) {
     await trigger.click();
     const dialog = page.getByRole("dialog", { name: "新建 Flow", exact: true });
     const project = dialog.getByLabel("Project（代码仓库）");
-    await expect(project).toBeFocused();
+    await expect(dialog.getByLabel("任务内容", { exact: true })).toBeFocused();
     const cancel = dialog.getByRole("button", { name: "取消", exact: true });
-    await expect(cancel).toHaveText("");
+    await expect(cancel).toHaveText("Esc");
     await expect(cancel).toHaveAttribute("title", "取消");
-    for (const button of [
-      cancel,
-      dialog.getByRole("button", { name: "开启 Flow", exact: true }),
-    ]) {
-      await expect(button).toHaveCSS("border-top-width", "0px");
-      await expect(button.locator("svg")).toHaveCount(1);
-    }
+    const create = dialog.getByRole("button", {
+      name: "创建 ⌘↵",
+      exact: true,
+    });
+    await expect(create).toHaveCSS("border-top-width", "0px");
+    await expect(create.locator("svg")).toHaveCount(1);
     // Escape from the project picker must return focus inside the creation dialog.
-    await project.press("Space");
+    await project.click();
     const target = project.getByRole("option", { name: created.repo });
     await expect(target).toBeVisible();
+    await expect(project.getByRole("option")).toHaveText([created.repo]);
     await page.screenshot({
-      path: `../../../.amp/in/artifacts/flow-project-picker-${width}.png`,
+      path: `${artifactRoot}/flow-project-picker-${width}.png`,
     });
     await page.keyboard.press("Escape");
     await expect(project).toBeFocused();
@@ -6803,7 +7080,7 @@ for (const width of [1440, 390]) {
       .locator(".input-images")
       .getByLabel("新一轮编码 Agent");
     await expect(agent).toHaveValue("");
-    await expect(agent.locator("button")).toHaveText("Codex（默认）");
+    await expect(agent.locator("button")).toHaveText("Codex");
     await expect(
       dialog.getByRole("option", { name: "Antigravity" }),
     ).toBeHidden();
@@ -6812,7 +7089,7 @@ for (const width of [1440, 390]) {
     });
     await agent.click();
     await expect(agent.getByRole("option")).toHaveText([
-      "Codex（默认）",
+      "Codex",
       "Amp",
       "Antigravity",
     ]);
@@ -6859,6 +7136,8 @@ for (const width of [1440, 390]) {
       dialog.getByRole("button", { name: "重新读取项目", exact: true }),
     ).toBeFocused();
     await page.keyboard.press("Tab");
+    await expect(cancel).toBeFocused();
+    await page.keyboard.press("Tab");
     const resize = dialog.getByRole("button", { name: "调整输入框高度" });
     await expect(resize).toBeFocused();
     await resize.press("ArrowUp");
@@ -6873,6 +7152,8 @@ for (const width of [1440, 390]) {
     await content.focus();
     await page.keyboard.press("Shift+Tab");
     await expect(resize).toBeFocused();
+    await page.keyboard.press("Shift+Tab");
+    await expect(cancel).toBeFocused();
     await page.keyboard.press("Shift+Tab");
     await expect(
       dialog.getByRole("button", { name: "重新读取项目", exact: true }),
@@ -6893,11 +7174,9 @@ for (const width of [1440, 390]) {
       animations: "disabled",
     });
     const readsBefore = boardReads;
-    await dialog
-      .getByRole("button", { name: "开启 Flow", exact: true })
-      .click();
+    await content.press(width === 390 ? "Meta+Enter" : "Control+Enter");
     await expect(
-      dialog.getByRole("button", { name: "正在开启 Flow…" }),
+      dialog.getByRole("button", { name: "正在创建…" }),
     ).toBeDisabled();
     await expect(
       dialog.getByRole("button", { name: "取消", exact: true }),
@@ -6975,7 +7254,10 @@ for (const width of [1440, 390]) {
     await expect(dialog.getByLabel("任务内容", { exact: true })).toHaveValue(
       "",
     );
-    await expect(project).toHaveValue("");
+    await expect(project.locator("option:checked")).toHaveText(created.repo);
+    await page.goto("/console/");
+    await trigger.click();
+    await expect(project.locator("option:checked")).toHaveText(created.repo);
     expect(posts).toBe(1);
   });
 
@@ -7073,8 +7355,8 @@ for (const width of [1440, 390]) {
       ).toBeEnabled();
     }
     await expect(
-      dialog.getByLabel("Project（代码仓库）").locator("option"),
-    ).toContainText(["请选择 owner/name", "fresh/repo", "other/installation"]);
+      dialog.getByLabel("Project（代码仓库）").locator("option:not([hidden])"),
+    ).toHaveText(["fresh/repo", "other/installation"]);
     exhausted = true;
     await dialog.getByRole("button", { name: "重新读取项目" }).click();
     await expect(dialog).toContainText("暂无可用项目");
@@ -7141,17 +7423,15 @@ for (const outcome of [
     const content = dialog.getByLabel("任务内容", { exact: true });
     await content.fill(" \n\t");
     await expect(
-      dialog.getByRole("button", { name: "开启 Flow", exact: true }),
+      dialog.getByRole("button", { name: "创建 ⌘↵", exact: true }),
     ).toBeDisabled();
     await content.fill("😀".repeat(8192) + "a");
     await expect(dialog.getByRole("alert")).toContainText("32768");
     await expect(
-      dialog.getByRole("button", { name: "开启 Flow", exact: true }),
+      dialog.getByRole("button", { name: "创建 ⌘↵", exact: true }),
     ).toBeDisabled();
     await content.fill("保留这份任务草稿");
-    await dialog
-      .getByRole("button", { name: "开启 Flow", exact: true })
-      .click();
+    await dialog.getByRole("button", { name: "创建 ⌘↵", exact: true }).click();
     await expect(dialog.getByRole("alert")).toContainText(
       outcome === "refused" ? "未受理" : "无法确认",
     );
@@ -7171,12 +7451,12 @@ for (const outcome of [
     }
     if (outcome === "refused") {
       await expect(
-        dialog.getByRole("button", { name: "开启 Flow", exact: true }),
+        dialog.getByRole("button", { name: "创建 ⌘↵", exact: true }),
       ).toBeEnabled();
       await page.keyboard.press("Escape");
     } else {
       await expect(
-        dialog.getByRole("button", { name: "开启 Flow", exact: true }),
+        dialog.getByRole("button", { name: "创建 ⌘↵", exact: true }),
       ).toBeDisabled();
       await dialog
         .getByRole("button", { name: "关闭并清空筛选、刷新看板核对" })
@@ -7186,7 +7466,7 @@ for (const outcome of [
       await trigger.click();
       await expect(content).toHaveValue("保留这份任务草稿");
       await expect(
-        dialog.getByRole("button", { name: "开启 Flow", exact: true }),
+        dialog.getByRole("button", { name: "创建 ⌘↵", exact: true }),
       ).toBeDisabled();
       expect(posts).toBe(1);
     }
@@ -7950,6 +8230,23 @@ for (const width of [1440, 390]) {
       await page.screenshot({
         path: "../../../.amp/in/artifacts/side-preview-two.png",
       });
+      // Dragging the seam in the tab strip moves both the tabs and their panels.
+      await resize(1200);
+      const divider = page.getByRole("separator", { name: "调整第 1 栏宽度" });
+      await expect(divider).toHaveAttribute("aria-valuenow", "600");
+      const leftPane = (await page.locator(".primary-pane").boundingBox())!;
+      const boundary = leftPane.x + leftPane.width;
+      await page.mouse.move(boundary, leftPane.y - 6);
+      await page.mouse.down();
+      await page.mouse.move(boundary + 70, leftPane.y - 6);
+      await page.mouse.up();
+      await expect(page.locator(".primary-pane")).toHaveCSS("width", "670px");
+      await expect(page.locator('[data-file-column="0"]')).toHaveCSS(
+        "width",
+        "670px",
+      );
+      await divider.press("ArrowLeft");
+      await expect(divider).toHaveAttribute("aria-valuenow", "654");
       await resize(1440);
       await link(1).click();
       await expect(conversation).toHaveAttribute("aria-selected", "true");

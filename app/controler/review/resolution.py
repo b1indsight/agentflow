@@ -1,10 +1,10 @@
 """Plan per-thread explanations and conservative whole-thread completion from frozen feedback."""
 
 from dataclasses import dataclass, field
-from typing import Literal
 
-from app.contracts.protocol import RevisionTaskResult
+from app.contracts.protocol import CodingResult
 from app.contracts.result_models import CommentEffect, Effect, ResolveEffect, ThreadReplyEffect
+from app.domain.jobs import CodingPurpose
 from app.domain.models import FeedbackRef, Flow, ReviewItemKind
 from app.domain.review_models import ReviewBatch, ReviewFeedback
 from app.github import ReviewComment, ReviewThread
@@ -40,8 +40,8 @@ class ResolutionNotes:
 
 
 def plan_resolution(
-    flow: Flow, number: int, batch: ReviewBatch, result: RevisionTaskResult,
-    historical: list[ReviewFeedback], *, purpose: Literal["answer", "revise"] = "revise",
+    flow: Flow, number: int, batch: ReviewBatch, result: CodingResult,
+    historical: list[ReviewFeedback], *, purpose: CodingPurpose = "code",
 ) -> ResolutionNotes:
     """Freeze one reply and one resolution check per mapped thread; keep unmapped feedback pending."""
     assert flow.installation_id is not None and result.output is not None
@@ -70,7 +70,7 @@ def plan_resolution(
         thread = candidates[0]
         mapped[thread.thread_id] = thread
         groups.setdefault(thread.thread_id, []).append(item)
-    questions = [f"❓ {q}" for q in result.output.needs_clarification]
+    questions = [f"❓ {result.output.input_request}"] if result.output.input_request else []
     associated = (len(groups) == 1 and not notes.blocked
                   and all(f.kind is ReviewItemKind.INLINE for f in batch.feedback))
     if not associated:

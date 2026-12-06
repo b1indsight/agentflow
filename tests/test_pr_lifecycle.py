@@ -13,7 +13,14 @@ from app.controler.workflow.lifecycle import pause_delivery
 from app.controler.workflow.service import ControlService
 from app.domain.delivery_models import PreparedDelivery
 from app.domain.flow_policy import FlowEvent
-from app.domain.models import ArchiveReason, DeliveryState, FlowState, JobKind, JobState, VcsKind
+from app.domain.models import (
+    ArchiveReason,
+    CodingOutput,
+    DeliveryState,
+    FlowState,
+    JobKind,
+    JobState,
+)
 from app.domain.review_models import BatchState
 from app.github import (
     GitHubError,
@@ -154,7 +161,7 @@ async def test_closed_missing_journal_preserves_late_result_and_reopen(store, pe
         == "pending"
     )
     assert await subject.results.apply(job.id) is JobState.DONE
-    remote = GitHub(flow, "open", head_branch=task.branch, head_sha=task.expected_head_sha)
+    remote = GitHub(flow, "open", head_branch=task.branch, head_sha=task.previous_head_sha)
     async def reopened(pr):
         record_call(pr.repository, "fetch_pull_request", number=pr.number)
         return PullRequest(pr.repository, **remote.remote.model_dump(exclude_unset=True))
@@ -226,7 +233,7 @@ async def test_close_retires_queued_work_and_keeps_running_executor_slot(store, 
     assert store.assignments.start_assignment(
         running.id, flow.current_attempt_id, "worker", "token", "epoch"
     )
-    queued = enqueue_job(store, flow.id, JobKind.REVISION)
+    queued = enqueue_job(store, flow.id, JobKind.CODING)
     github = GitHub(flow)
     await check(store, flow, github)
     version = store.attempts.get_delivery(flow.id).version
@@ -499,7 +506,7 @@ async def test_close_after_comment_dispatch_recovers_only_the_existing_marker(st
     assert len(github.comments) == 1
     assert "修订交付" in github.comments[0]
     assert store.reviews.pending(job.flow_id) == pending
-    assert [j.id for j in store.jobs.list_jobs(job.flow_id) if j.kind is JobKind.REVISION] == [job.id]
+    assert [j.id for j in store.jobs.list_jobs(job.flow_id) if j.kind is JobKind.CODING] == [job.id]
 
 
 async def test_initial_close_before_final_commit_keeps_identity_without_authorizing_reopen(
@@ -525,8 +532,8 @@ async def test_initial_close_before_final_commit_keeps_identity_without_authoriz
     store.tool_calls.complete("initial", prepared)
     assert store.assignments.start_assignment(job.id, attempt.id, "worker", "token", "epoch")
     result = CodingResult(session_id="session-1", last_message="done", exit_code=0,
-        vcs_backend=VcsKind.GIT, branch=delivery.branch, commit_sha="abc123", remote_sha="abc123",
-        pushed=True, open_pr_call_id="initial", delivery_receipt=prepared)
+        output=CodingOutput(summary="done", addressed=[], deferred=[]), branch=delivery.branch, commit_sha="abc123", remote_sha="abc123",
+        delivery_receipt=prepared)
     terminal = Succeeded(job_id=job.id, assignment_token="token", result=result)
     assert (
         store.assignments.record_assignment_result(job.id, "worker", "token", "epoch", terminal)

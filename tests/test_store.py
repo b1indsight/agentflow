@@ -224,7 +224,7 @@ def test_unsettled_jobs_distinguishes_executors_and_pending_results(
 ):
     flow = store.flows.create_flow("owner/repo", 17, installation_id=42)
     archive = enqueue_job(store, flow.id, JobKind.ARCHIVE)
-    prior = enqueue_job(store, flow.id, JobKind.REVISION)
+    prior = enqueue_job(store, flow.id, JobKind.CODING)
     other = store.flows.create_flow("owner/repo", 18, installation_id=42)
     unrelated = enqueue_job(store, other.id, JobKind.INITIAL)
     now = store.now()
@@ -342,7 +342,7 @@ def test_superseded_job_cannot_be_reowned_or_enqueue_work_for_new_attempt(store)
         store.jobs.using(context.database).enqueue_job(old, JobKind.INITIAL)
     with pytest.raises(ValueError, match="current Attempt"), store.flows.locked(new.id) as context:
         store.jobs.using(context.database).enqueue_job(
-            context.flow, JobKind.REVISION, source_job_id=original.id, source_key="delayed",
+            context.flow, JobKind.CODING, source_job_id=original.id, source_key="delayed",
         )
     with pytest.raises(CheckViolation, match="immutable"), store.connection() as connection:
         connection.execute("UPDATE jobs SET attempt_id=%s WHERE id=%s", (new.current_attempt_id, original.id))
@@ -719,7 +719,7 @@ def test_concurrent_stores_do_not_claim_the_same_job(
     # winning initial job, even when another worker has a suitable idle directory.
     flow = store.flows.create_flow("owner/queue", 12, installation_id=None)
     queued = enqueue_job(store, flow.id, JobKind.INITIAL)
-    following = enqueue_job(store, flow.id, JobKind.REVISION)
+    following = enqueue_job(store, flow.id, JobKind.CODING)
     other = Store(postgresql_url)
     register_worker(store, "worker-1", repo=flow.repo)
     register_worker(store, "worker-2", repo=flow.repo)
@@ -793,7 +793,7 @@ def test_registered_slot_and_attempt_affinity_is_enforced(store: Store) -> None:
     assert store.assignments.finish_assignment(first.id, "worker-a", "token-a", JobState.DONE)
     report_settled(store, first.id)
 
-    revision = enqueue_job(store, first_flow.id, JobKind.REVISION)
+    revision = enqueue_job(store, first_flow.id, JobKind.CODING)
     assert store.assignments.finish_assignment(second.id, "worker-b", "token-b", JobState.DONE)
     assert store.assignments.assign_job("worker-b", "wrong-worker") is None
     affinity_claim = store.assignments.assign_job("worker-a", "right-worker")
@@ -936,6 +936,17 @@ def test_lifecycle_source_filter_requires_known_versions_and_preserves_nulls(
     assert (found is not None) is selected
     if found is not None:
         assert found.id == job.id
+
+
+def test_retired_revision_kind_is_readable_in_job_history(store):
+    flow = store.flows.create_flow("owner/history", 1, None)
+    job = enqueue_job(store, flow.id, JobKind.CODING)
+    # A settled job from before the upgrade still appears in CLI and console history.
+    with store.connection() as conn:
+        conn.execute("UPDATE jobs SET kind='revision', state='done' WHERE id=%s", (job.id,))
+    assert store.jobs.get_job(job.id).kind is JobKind.CODING
+    assert store.jobs.list_jobs(flow.id)[0].kind is JobKind.CODING
+    assert ConsoleStore(store.database).jobs(flow.id).items[0].kind == "coding"
 
 
 @pytest.mark.parametrize("historical_version", [None, 14, 15])

@@ -44,7 +44,12 @@ async def test_http_history_finishes_while_execution_is_paused(
     pause(runtime.coordinator, "initialize_execution", "preparation")
     pause(runtime.tools, "execute", "tool")
     pause(runtime.results, "_apply", "result")
-    pause(agent, "start", "worker")
+    async def work_in_session(session_id, prompt, *, cwd, **kwargs):
+        assert session_id == other_session
+        return await agent.start(prompt, cwd, **kwargs)
+
+    monkeypatch.setattr(agent, "resume", work_in_session)
+    pause(agent, "resume", "worker")
     # Resolving the Markdown link requires another round trip over the same connection.
     attachment = tmp_path / "feedback.md"
     attachment.write_text("PR feedback")

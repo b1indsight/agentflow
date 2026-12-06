@@ -162,7 +162,7 @@ async def detail(request: Request, flow_id: FlowId, sync: bool = True) -> FlowDe
 
 
 @router.get("/flows/{flow_id}/workspace-diff")
-async def workspace_patch(request: Request, flow_id: FlowId) -> WorkspacePatch:
+async def workspace_patch(request: Request, flow_id: FlowId, previous: bool = False) -> WorkspacePatch:
     """Read the live allocation at click time. Only the controller supplies the ownership fence."""
     runtime: ServerRuntime = request.app.state.runtime
 
@@ -181,7 +181,7 @@ async def workspace_patch(request: Request, flow_id: FlowId) -> WorkspacePatch:
     peer = runtime.gateway.get(worker_id)
     if peer is None or peer.session.epoch is None:
         raise ConsoleFailure("worker_unavailable", 503)
-    call = WorkspaceDiffQuery(**call_header(), method="worker.workspace_diff", binding=binding)
+    call = WorkspaceDiffQuery(**call_header(), method="worker.workspace_diff", binding=binding, previous=previous)
     try:
         reply, _ = await request_reply(peer, call, WorkspaceDiffResult,
                                        ServerMessage(**message_header(peer.session.epoch), control=None, payload=[call]),

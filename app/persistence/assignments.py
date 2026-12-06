@@ -17,6 +17,7 @@ from app.contracts.protocol import (
     InferenceResult,
     Succeeded,
     TerminalPayload,
+    execution_result_kind,
     terminal_digest,
 )
 from app.contracts.receipts import ResultInbox
@@ -27,7 +28,7 @@ from app.domain.inference_policy import (
     choose_inference_worker,
     plan_inference_attempt,
 )
-from app.domain.models import DeliveryState, Flow, Job, JobKind, JobState, WorkerRecord
+from app.domain.models import DeliveryState, Flow, Job, JobState, WorkerRecord
 from app.domain.recovery_policy import (
     RECOVERY_BLOCKED,
     JobRecoveryFacts,
@@ -69,6 +70,7 @@ _ELIGIBLE_JOB = (
     f" AND {_SELECTED_AGENT}"
     " = ANY(COALESCE(owner.allowed_coding_agents,ARRAY[owner.coding_agent]))"
     " AND f.state IN ('queued','running','review') AND f.archive_reason IS NULL))"
+    " AND NOT COALESCE(j.payload ? 'awaiting_turn',FALSE)"
     " AND (j.prepare_next_at IS NULL OR j.prepare_next_at<=%s)"
     " AND NOT EXISTS (SELECT 1 FROM execution_stops s WHERE s.flow_id=f.id AND s.state<>'confirmed')"
     " AND a.delivery_state IS DISTINCT FROM 'closed'"
@@ -338,7 +340,7 @@ class AssignmentStore(Repository):
                     token,
                 ),
             )
-            if started.rowcount == 1 and job["kind"] == JobKind.REVISION:
+            if started.rowcount == 1 and candidate.continues_pr:
                 # Count in the same transaction as Started: a control crash before feedback
                 # relay bookkeeping must not leave a real invocation outside the revision cap.
                 connection.execute(
@@ -468,7 +470,7 @@ class AssignmentStore(Repository):
                 "SELECT f.installation_id,f.repo,jobs.workspace,jobs.generation FROM jobs"
                 " JOIN flows f ON f.id=jobs.flow_id AND f.current_attempt_id=jobs.attempt_id"
                 f" WHERE {_ACTIVE_ASSIGNMENT} AND f.installation_id IS NOT NULL"
-                " AND jobs.kind IN ('initial','coding','revision') AND jobs.started_at IS NOT NULL"
+                " AND jobs.kind IN ('initial','coding') AND jobs.started_at IS NOT NULL"
                 " AND jobs.result_received_at IS NULL AND jobs.lease_expires_at>%s"
                 " AND NOT EXISTS (SELECT 1 FROM execution_stops s WHERE s.flow_id=f.id"
                 " AND (s.state<>'confirmed' OR (s.job_id=jobs.id AND s.assignment_token=jobs.assignment_token)))",
@@ -520,7 +522,7 @@ class AssignmentStore(Repository):
                 if row.result_digest != digest:
                     return "conflict"
                 return "applied" if row.result_applied_at is not None else "pending"
-            if isinstance(terminal, Succeeded) and terminal.result.kind != row.execution_kind:
+            if isinstance(terminal, Succeeded) and execution_result_kind(terminal.result) != row.execution_kind:
                 return "rejected"
             if not self.assignment_active(job_id, worker_id, token, connection_epoch):
                 return "rejected"
@@ -737,7 +739,7 @@ class AssignmentStore(Repository):
                 )
         return result.rowcount == 1
 
-    def retire_queued_work(self, flow_id: int, *, reason: str = "Flow cancelled") -> None:
+    def retire_queued_work(self, flow_id: int, *, reason: str = "Flow cancelled", keep_pending_turns: bool = False) -> None:
         """Retire a Flow's pending review, queued or never-dispatched jobs, and inference calls.
 
         Work that may have started is left alone: ending it requires stop proof.
@@ -747,7 +749,7 @@ class AssignmentStore(Repository):
             ReviewStore(tx).cancel(flow_id)
             connection.execute(
                 "WITH retired AS (UPDATE jobs SET state=%s, last_error=%s, updated_at=%s WHERE flow_id=%s"
-                " AND kind<>'inference'"
+                " AND kind<>'inference' AND (NOT %s OR NOT COALESCE(payload ? 'awaiting_turn',FALSE))"
                 " AND (state=%s OR (state='running' AND started_at IS NULL AND dispatch_authorized_at IS NULL"
                 " AND EXISTS (SELECT 1 FROM flows f WHERE f.id=jobs.flow_id AND f.archive_reason IS NOT NULL)))"
                 " AND result_received_at IS NULL RETURNING id)"
@@ -758,6 +760,7 @@ class AssignmentStore(Repository):
                     reason,
                     self._db.now(),
                     flow_id,
+                    keep_pending_turns,
                     JobState.QUEUED,
                 ),
             )
