@@ -505,7 +505,7 @@ def revision_feedback():
 async def revision_control(store, completed_open_initial, revision_feedback, request):
     """Continue an actual delivered INITIAL through feedback ingestion and revision dispatch."""
     flow, subject, github, _, _ = completed_open_initial
-    purpose = getattr(request, "param", "revise")
+    purpose = getattr(request, "param", "code")
     for index, update in enumerate(revision_feedback):
         if purpose == "answer":
             update = update.model_copy(update={"signal": "discussion"})
@@ -532,7 +532,7 @@ async def revision_control(store, completed_open_initial, revision_feedback, req
     assert job is not None and job.id == batch.job_id and job.kind is JobKind.CODING
     task = await subject.prepare(job)
     assert isinstance(task, CodingTask)
-    assert task.purpose == ("code" if purpose == "revise" else purpose)
+    assert task.purpose == purpose
     assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "revision-token", "epoch")
     subject.mark_started(job, task, "worker-a")
     github.comments.clear()
@@ -894,6 +894,7 @@ async def test_empty_review_body_is_not_an_unresolved_obligation(revision_contro
     }
 
 
+@pytest.mark.parametrize("revision_control", ["code", "answer"], indirect=True)
 async def test_review_question_keeps_its_feedback_versions_after_user_reply(revision_control):
     from app.controler.workflow.service import ControlService
     from tests.workspace_fixtures import report_settled
@@ -902,10 +903,12 @@ async def test_review_question_keeps_its_feedback_versions_after_user_reply(revi
     feedback = store.reviews.for_job(job).feedback
     result = verified_result(task, input_request="Which limit?", commit_sha=None, remote_sha=None)
     assert await apply_result(subject, job, result) is JobState.DONE
+    assert store.results.get_plan(job.id).purpose == task.purpose
     report_settled(store, job.id, epoch="epoch")
     ControlService(database=store.database).append_agent_task(job.flow_id, "Use five", "reply")
     replacement = store.assignments.assign_job("worker-a", "reply-token", "epoch")
     assert replacement.id != job.id and store.reviews.for_job(replacement).feedback == feedback
     continued = await subject.prepare(replacement)
+    assert continued.purpose == task.purpose
     assert continued.resume_session_id == task.resume_session_id
     assert "Use five" in continued.task_content

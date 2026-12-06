@@ -77,8 +77,9 @@ async def prepare_revision(
             raise PreparationReadFailure(exc) from exc
 
     payload = job.payload or {}
-    purpose = payload.get("purpose", "revise")
-    retry_status = payload.get("retry_status") if purpose == "revise" else None
+    purpose = job.coding_purpose
+    assert purpose is not None
+    retry_status = payload.get("retry_status") if purpose == "code" else None
     execution = flows.get_flow_execution(flow.id)
     if execution is None or execution.released_at is not None:
         await fail(job, "修订任务缺少有效 worker binding。")
@@ -141,7 +142,7 @@ async def prepare_revision(
         if threads is not None:
             reviews_tx.freeze_threads(current, threads)
         current_payload = current.payload or {}
-        if (purpose == "revise" and current_payload.get("coding") is None
+        if (purpose == "code" and current_payload.get("coding") is None
                 and (messages := AgentInputStore(tx).take(fresh))):
             instruction = "\n\n".join(filter(None, [instruction, *messages]))
             current.payload = {
@@ -160,7 +161,7 @@ async def prepare_revision(
         turn = CodingTask(
             flow_id=flow.id, attempt_id=attempt.id, repo=flow.repo, issue_number=flow.issue_number,
             task_content=content, images=images, branch=delivery.branch, base_branch=remote.base_branch,
-            purpose="answer" if purpose == "answer" else "code", pr_number=number,
+            purpose=purpose, pr_number=number,
             previous_head_sha=delivery.head_sha, resume_session_id=attempt.codex_session_id,
         )
         return reviews_tx.freeze_revision(current, turn)
@@ -225,7 +226,6 @@ def revision_plan(
     base = base.model_copy(
         update={
             "run": RunUpdate(
-                kind="coding",
                 session_id=result.session_id,
                 exit_code=result.exit_code,
             )
@@ -282,7 +282,7 @@ def revision_plan(
     # Console requests and CI repairs have no review comments to reply to.
     if batch and batch.feedback:
         notes = plan_resolution(flow, number, batch, result,
-                                reviews.addressed(flow.id, attempt.id), purpose="answer" if task.purpose == "answer" else "revise")
+                                reviews.addressed(flow.id, attempt.id), purpose=task.purpose)
         blocked = {(f.item_id, f.version) for f in notes.blocked}
         consumed = [f for f in consumed if (f.item_id, f.version) not in blocked]
         unresolved |= bool(blocked)
@@ -303,9 +303,8 @@ def revision_plan(
         update={
             "effects": notes.effects,
             "delivery": delivery,
-            "revision": result,
+            "pr_turn": result,
             "input_request": result.input_request,
-            "revision_purpose": "answer" if task.purpose == "answer" else "revise",
             "batch_state": BatchState.WAITING if unresolved else BatchState.COMPLETED,
             "consumed": consumed,
         }

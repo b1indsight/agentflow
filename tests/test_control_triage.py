@@ -38,12 +38,12 @@ def triage_runtime(store, review_flow, recording_resources, monkeypatch, server_
     return runtime, batch, judge
 
 
-@pytest.mark.parametrize("purpose", ["answer", "revise"])
-async def test_feedback_tasks_enter_job_queue_once(store, triage_runtime, review_flow, purpose):
+@pytest.mark.parametrize("verdict, purpose", [(Verdict.ANSWER, "answer"), (Verdict.REVISE, "code")])
+async def test_feedback_tasks_enter_job_queue_once(store, triage_runtime, review_flow, verdict, purpose):
     runtime, batch, judge = triage_runtime
     flow, clock = review_flow
     judge.triage.side_effect = lambda context: judge_decision(
-        TriageVerdict(verdict=Verdict(purpose), confidence=1,
+        TriageVerdict(verdict=verdict, confidence=1,
                       instruction="Explain the bound" if purpose == "answer" else "Fix the bound"),
         context,
     )

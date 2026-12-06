@@ -1258,8 +1258,7 @@ function DetailPanel({
                                         ? ` · ${jobs[i].error_code}`
                                         : ""}
                                     </p>
-                                    {(jobs[i].kind === "coding" ||
-                                      jobs[i].kind === "revision") && (
+                                    {jobs[i].kind === "coding" && (
                                       <p>
                                         Attempt #{jobs[i].attempt_id} · 编码
                                         Agent：

@@ -12,9 +12,10 @@ from loguru import logger
 from prometheus_client import CollectorRegistry, Counter, generate_latest
 from prometheus_client.core import GaugeMetricFamily, Metric
 
+from app.domain.jobs import JobKind
 from app.persistence.metrics import Snapshot, read_snapshot
 
-KINDS = ('initial', 'coding', 'triage', 'revision', 'answer', 'archive', 'other')
+KINDS = (*JobKind, 'other')
 FAMILIES: dict[str, tuple[tuple[str, ...], tuple[tuple[str, ...], ...]]] = {
     'inbox': (('state',), (('pending', 'processing', 'done', 'blocked', 'other'),)),
     'jobs': (('kind', 'state'), (KINDS, ('queued', 'running', 'done', 'failed', 'other'))),

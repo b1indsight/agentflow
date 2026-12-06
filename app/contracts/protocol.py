@@ -35,6 +35,7 @@ from app.domain.inference_models import (
     InferenceOutput,
     InferenceTask,
 )
+from app.domain.jobs import CodingPurpose
 from app.domain.models import (
     MAX_WORKSPACE_DIFF_BYTES,
     CodingBackend,
@@ -71,7 +72,7 @@ class WorkspaceInitResult(ProtocolModel):
 
 
 class CodingTask(ProtocolModel):
-    purpose: Literal["code", "answer"] = "code"
+    purpose: CodingPurpose = "code"
     pr_number: int | None = Field(default=None, gt=0)
 
     kind: Literal["coding"] = "coding"
@@ -172,24 +173,22 @@ class CodingResult(CodingTaskResult):
     delivery_receipt: DeliveryReceipt | None = None
     input_request: str | None = Field(default=None, min_length=1, max_length=4000)
 
-    @property
-    def kind(self) -> Literal["coding"]:
-        return "coding"
-
 
 class ArchiveResult(ArchiveIdentity):
     kind: Literal["archive"] = "archive"
     cleanup: Literal["released", "removed", "already_absent"]
 
 
-def _execution_result_kind(value: object) -> str | None:
+def execution_result_kind(value: object) -> str | None:
+    if isinstance(value, CodingResult):
+        return "coding"
     return value.get("kind", "coding") if isinstance(value, dict) else getattr(value, "kind", None)
 
 
 ExecutionResult = Annotated[
     Annotated[WorkspaceInitResult, Tag("workspace_init")] | Annotated[CodingResult, Tag("coding")]
     | Annotated[ArchiveResult, Tag("archive")],
-    Discriminator(_execution_result_kind),
+    Discriminator(execution_result_kind),
 ]
 
 

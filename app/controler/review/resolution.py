@@ -1,10 +1,10 @@
 """Plan per-thread explanations and conservative whole-thread completion from frozen feedback."""
 
 from dataclasses import dataclass, field
-from typing import Literal
 
 from app.contracts.protocol import CodingResult
 from app.contracts.result_models import CommentEffect, Effect, ResolveEffect, ThreadReplyEffect
+from app.domain.jobs import CodingPurpose
 from app.domain.models import FeedbackRef, Flow, ReviewItemKind
 from app.domain.review_models import ReviewBatch, ReviewFeedback
 from app.github import ReviewComment, ReviewThread
@@ -41,7 +41,7 @@ class ResolutionNotes:
 
 def plan_resolution(
     flow: Flow, number: int, batch: ReviewBatch, result: CodingResult,
-    historical: list[ReviewFeedback], *, purpose: Literal["answer", "revise"] = "revise",
+    historical: list[ReviewFeedback], *, purpose: CodingPurpose = "code",
 ) -> ResolutionNotes:
     """Freeze one reply and one resolution check per mapped thread; keep unmapped feedback pending."""
     assert flow.installation_id is not None and result.output is not None

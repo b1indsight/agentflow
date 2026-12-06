@@ -32,7 +32,7 @@ from app.domain.attempts import (  # noqa: F401 -- public model imports
 )
 from app.domain.delivery_models import DeliveryReceipt
 from app.domain.inference_models import FailureCode, InferenceCapability, InferenceJob
-from app.domain.jobs import JobKind, JobState
+from app.domain.jobs import CodingPurpose, JobKind, JobState
 
 # --------------------------------------------------------------------------- 枚举
 
@@ -247,6 +247,17 @@ class Job(BaseModel):
         elif self.flow_id is None or self.inference is not None:
             raise ValueError("coding jobs require a Flow and cannot contain inference")
         return self
+
+    @property
+    def coding_purpose(self) -> CodingPurpose | None:
+        """Use the frozen assignment after dispatch and the queued intent before it."""
+        if self.kind is not JobKind.CODING:
+            return None
+        payload = self.payload or {}
+        purpose = payload.get("coding", payload).get("purpose", "code")
+        if purpose not in ("code", "answer"):
+            raise ValueError(f"invalid coding purpose: {purpose!r}")
+        return purpose
 
     @property
     def has_review_batch(self) -> bool:

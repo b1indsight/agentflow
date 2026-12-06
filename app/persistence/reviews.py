@@ -320,7 +320,7 @@ class ReviewStore(Repository):
             batch = self.create_batch(flow, trigger=decision.trigger, feedback=feedback)
             if decision.instruction is not None:
                 job = JobStore(self._db).enqueue_job(flow, JobKind.CODING,
-                    {"batch_id": batch.id, "instruction": decision.instruction, "purpose": "revise"})
+                    {"batch_id": batch.id, "instruction": decision.instruction, "purpose": "code"})
                 self.advance(batch.id, job)
             return self.get_batch(batch.id)
 

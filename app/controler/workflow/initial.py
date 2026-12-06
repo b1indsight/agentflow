@@ -26,7 +26,6 @@ def initial_plan(
     base = base.model_copy(
         update={
             "run": RunUpdate(
-                kind=result.kind,
                 session_id=result.session_id,
                 exit_code=result.exit_code,
             )

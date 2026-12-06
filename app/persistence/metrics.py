@@ -6,6 +6,7 @@ import psycopg
 from pydantic import BaseModel
 
 from app.persistence.reconciliation import PR_RECONCILE_ELIGIBLE, PR_SOURCE
+from app.persistence.records import stored_job_kind
 
 # One statement gives a consistent snapshot and one total SQL execution budget.
 SNAPSHOT_SQL = f"""
@@ -62,4 +63,9 @@ def read_snapshot(database_url: str) -> Snapshot:
         conn.read_only = True
         conn.execute("SET LOCAL statement_timeout = '2s'")
         rows = conn.execute(SNAPSHOT_SQL).fetchall()
-    return Snapshot(samples=[Sample(family=r[0], labels=[v for v in r[1:3] if v], value=r[3]) for r in rows])
+    samples = []
+    for family, first, second, value in rows:
+        if family in {"jobs", "execution_receipts", "execution_elapsed_seconds"}:
+            first = stored_job_kind(first)
+        samples.append(Sample(family=family, labels=[v for v in (first, second) if v], value=value))
+    return Snapshot(samples=samples)

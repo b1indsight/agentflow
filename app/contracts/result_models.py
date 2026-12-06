@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.contracts.protocol import ArchiveResult, CodingResult
 from app.contracts.receipts import MergeArchiveNotice
+from app.domain.jobs import CodingPurpose
 from app.domain.models import FeedbackRef, FlowDelivery, FlowState, JobState
 from app.domain.review_models import BatchState, ReviewFeedback
 from app.github import PullRequest, ReviewThread
@@ -88,7 +89,6 @@ Effect = Annotated[
 
 
 class RunUpdate(FrozenModel):
-    kind: Literal["initial", "coding", "revision"]
     session_id: str | None
     exit_code: int
 
@@ -106,8 +106,8 @@ class ResultPlan(FrozenModel):
     run: RunUpdate | None = None
     delivery: FlowDelivery | None = None
     input_request: str | None = None
-    revision: CodingResult | None = None
-    revision_purpose: Literal["answer", "revise"] = "revise"
+    pr_turn: CodingResult | None = None
+    purpose: CodingPurpose | None = None
     archive: ArchiveResult | None = None
     archive_notice: MergeArchiveNotice | None = None
     batch_id: int | None = None

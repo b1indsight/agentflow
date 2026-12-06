@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from psycopg.rows import class_row
+from typing import Any
+
+from psycopg.rows import class_row, kwargs_row
 from psycopg.types.json import Jsonb
 
 from app.contracts.protocol import ArchiveTask, Failed, terminal_digest
@@ -17,7 +19,7 @@ from app.domain.models import (
     WorkerStatus,
 )
 from app.persistence.flows import FlowStore
-from app.persistence.records import required
+from app.persistence.records import required, stored_job_kind
 from app.persistence.repository import Repository
 from app.persistence.results import RESOURCE_JOB_SQL
 
@@ -36,6 +38,12 @@ CURRENT_WORKSPACE_SQL = (
     " AND ((jobs.kind='inference' AND slot.current_inference_job_id=jobs.id)"
     " OR (jobs.kind<>'inference' AND slot.current_job_id=jobs.id)))"
 )
+
+
+def _job_for_read(**row: Any) -> Job:
+    """Present archived pre-unification jobs without enabling their old dispatch kind."""
+    row["kind"] = stored_job_kind(row["kind"])
+    return Job(**row)
 
 
 class JobStore(Repository):
@@ -57,7 +65,7 @@ class JobStore(Repository):
             return (
                 connection.cursor(row_factory=class_row(Job))
                 .execute(
-                    "SELECT * FROM jobs WHERE flow_id=%s AND kind IN ('coding','revision')"
+                    "SELECT * FROM jobs WHERE flow_id=%s AND kind='coding'"
                     " AND attempt_id=(SELECT current_attempt_id FROM flows WHERE id=jobs.flow_id)"
                     " AND (state='running' OR started_at IS NOT NULL OR result_received_at IS NOT NULL)"
                     " AND NOT (started_at IS NULL AND COALESCE("
@@ -195,7 +203,7 @@ class JobStore(Repository):
     def get_job(self, job_id: int) -> Job | None:
         with (
             self._db.connection() as connection,
-            connection.cursor(row_factory=class_row(Job)) as cursor,
+            connection.cursor(row_factory=kwargs_row(_job_for_read)) as cursor,
         ):
             return cursor.execute("SELECT * FROM jobs WHERE id=%s", (job_id,)).fetchone()
 
@@ -221,7 +229,7 @@ class JobStore(Repository):
     def list_jobs(self, flow_id: int) -> list[Job]:
         with (
             self._db.connection() as connection,
-            connection.cursor(row_factory=class_row(Job)) as cursor,
+            connection.cursor(row_factory=kwargs_row(_job_for_read)) as cursor,
         ):
             return cursor.execute(
                 "SELECT * FROM jobs WHERE flow_id=%s ORDER BY id", (flow_id,)

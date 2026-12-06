@@ -480,7 +480,7 @@ async def test_rejected_revision_notification_keeps_verified_result_recoverable(
     assert store.jobs.get_job(job.id).result_applied_at is None
     assert "422" in store.jobs.get_job(job.id).last_error
     assert store.flows.get_flow(flow.id).state is FlowState.BLOCKED
-    assert store.results.get_plan(job.id).revision.model_dump() == result.model_dump()
+    assert store.results.get_plan(job.id).pr_turn.model_dump() == result.model_dump()
     assert store.results.list_effects(job.id)[-1].state is EffectState.FAILED
     comments, reads = list(github.comments), github.reads
     # Recovery must wait for an explicit retry, including after control restarts.

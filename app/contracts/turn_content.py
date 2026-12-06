@@ -1,5 +1,6 @@
 """Render frozen review data as the text of one coding assignment."""
 from app.domain.context_models import ReviewContext
+from app.domain.jobs import CodingPurpose
 from app.domain.review_models import ReviewFeedback
 
 _PROGRESS_INSTRUCTION = (
@@ -53,7 +54,7 @@ def build_revision_retry_prompt(status: str, instruction: str) -> str:
 
 def build_revision_prompt(
     *, task_content: str, repo: str, pr_number: int, branch: str, base_branch: str, previous_summary: str,
-    feedback: list[ReviewFeedback], purpose: str, context: ReviewContext | None, instruction: str,
+    feedback: list[ReviewFeedback], purpose: CodingPurpose, context: ReviewContext | None, instruction: str,
 ) -> str:
     """Supply enough frozen context to resume or rebuild a session in the original repo."""
     feedback_text = "\n".join(_format_item(i) for i in feedback) or "(no inline items)"
@@ -80,7 +81,7 @@ def build_revision_prompt(
         "that baseline unchanged. Report exact item/version/comment identities. Preserve deferred work "
         "and ask concrete clarification questions. Prior conversation may be unavailable."),
     ]
-    if purpose == "revise":
+    if purpose == "code":
         parts.append(_PROGRESS_INSTRUCTION)
     parts.append(_OUTPUT_INSTRUCTION)
     if context is not None:

@@ -277,7 +277,7 @@ class ResultEffects:
                 ):
                     raise DeliveryConflict("new feedback arrived before resolve dispatch")
                 if (
-                    plan.revision is not None
+                    plan.pr_turn is not None
                     and isinstance(record.payload, (LabelEffect, ReviewersEffect))
                     and _pending_feedback(plan, reviews=reviews_tx)
                 ):
@@ -377,7 +377,7 @@ class ResultEffects:
                 # Batch answers follow this same marker-before-retry rule in JobCoordinator._answer.
                 if record.dispatched_at is not None:
                     raise ResultPending("comment outcome is unknown; waiting for its remote marker")
-                if (plan.revision is not None and not await revision_current(
+                if (plan.pr_turn is not None and not await revision_current(
                     repository, plan, effect.number, jobs=self.jobs,
                 )):
                     return EffectReceipt(
@@ -438,7 +438,7 @@ class ResultEffects:
             return EffectReceipt(pull_request=pull_request)
         if isinstance(effect, (LabelEffect, ReviewersEffect)):
             number = effect.number
-            if plan.revision is not None:
+            if plan.pr_turn is not None:
                 assert isinstance(number, int)
                 if (
                     any(r.receipt and r.receipt.pending_reason for r in records)

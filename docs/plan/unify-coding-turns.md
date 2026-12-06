@@ -189,3 +189,7 @@ agent 的业务输出保留 `summary`、`addressed`、`deferred`；可选的 `in
 ### 013 · 实现统一编码轮次
 
 派发、worker 执行和收件均使用统一编码协议。网页追加与 CI 直接创建编码作业，评审作业按 job 关联反馈版本。等待工具结束当前 job，已有 PR 保持开放，用户回复后在原会话继续。worker 保留工作区，记录调用，在原会话最多补正一次。创建 PR、更新分支及答复评审分别核验对应证据。[协议](../../app/contracts/protocol.py) · [评审流程](../architecture/review-loop.md) · [升级说明](../operations/upgrade.md)
+
+### 014 · 统一本轮作业类型和执行目的
+
+首次交付、更新 PR 和答复评审都使用作业类型 `coding`。评审判定 `revise` 在入队时映射为 `purpose=code`，判定 `answer` 映射为 `purpose=answer`。派发、重试、提示词和结果处理沿用相同的 purpose。编码回执与会话更新均省去 kind，由控制端核对所属作业。历史作业查询和运行指标将旧修订作业展示为 coding。

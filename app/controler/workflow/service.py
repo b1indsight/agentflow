@@ -333,7 +333,7 @@ class ControlService:
             return
         failed = jobs.latest_failed_job(flow.id) if flow.state is FlowState.BLOCKED else None
         if flow.state is FlowState.BLOCKED and (not failed or not failed.continues_pr
-                                                 or (failed.payload or {}).get("purpose") == "answer"):
+                                                 or failed.coding_purpose == "answer"):
             return
         if not failed and reviews.has_active_batch(flow.id):
             return
@@ -347,7 +347,7 @@ class ControlService:
             instruction = "\n\n".join(filter(None, [(paused.payload or {}).get("instruction"), *notes]))
             followup = jobs.enqueue_job(flow, JobKind.CODING, {
                 "batch_id": batch.id, "instruction": instruction, "owner_messages": notes,
-                "purpose": (paused.payload or {}).get("purpose", "revise"), "agent_task_request_id": request_id,
+                "purpose": paused.coding_purpose, "agent_task_request_id": request_id,
             })
             reviews.advance(batch.id, followup)
             attempt.awaiting_input = False
@@ -370,7 +370,7 @@ class ControlService:
 
     def _retry_revision(self, tx: Database, flow: Flow, failed: Job, notes: list[str]) -> None:
         payload = dict(failed.payload or {})
-        if payload.get("purpose", "revise") == "revise":
+        if failed.coding_purpose == "code":
             payload.pop("coding", None)  # Freeze a fresh retry assignment; keep the original receipt intact.
             status = "上次修订未完成，请从当前工作区继续。"
             uncalled = failed.dispatch_authorized_at is None and failed.started_at is None
@@ -488,7 +488,7 @@ class ControlService:
                     flows_tx.transition(fresh, FlowEvent.RETRY_REQUESTED)
                     if failed_job is not None and failed_job.needs_pr_context:
                         notes = (AgentInputStore(tx).take(fresh)
-                                 if (failed_job.payload or {}).get("purpose") != "answer" else [])
+                                 if failed_job.coding_purpose != "answer" else [])
                         self._retry_revision(tx, fresh, failed_job, notes)
                     else:
                         if kind is JobKind.CODING:
@@ -524,7 +524,7 @@ class ControlService:
         plan = result_store.get_pending_plan(flow.id)
         if (
             plan is None
-            or (plan.revision is None and plan.archive is None)
+            or (plan.pr_turn is None and plan.archive is None)
             or plan.state is not JobState.DONE
             or plan.attempt_id != flow.current_attempt_id
         ):

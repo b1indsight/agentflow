@@ -16,6 +16,7 @@ from app.contracts.protocol import (
     InferenceResult,
     Succeeded,
     WorkspaceInitResult,
+    execution_result_kind,
 )
 from app.contracts.receipts import MergeArchiveNotice, decode_result_inbox
 from app.contracts.result_models import (
@@ -302,7 +303,7 @@ class ResultApplication:
             # of the immutable merge conclusion or a reason to retain a Worker.
             self.jobs.set_job_error(job_id, failure)
             raise ResultPending(failure)
-        if failure and (plan.revision is not None or plan.archive is not None):
+        if failure and (plan.pr_turn is not None or plan.archive is not None):
             # Code delivery or cleanup already happened. Preserve its receipts so
             # explicit retry repairs only GitHub without another worker run.
             with self.flows.locked(plan.flow_id) as context:
@@ -370,7 +371,7 @@ class ResultApplication:
                 result_store_tx.skip_remaining(job_id, failure or plan.error or "result failed")
             if not jobs_tx.complete_persisted_result(job_id, state):
                 raise ResultPending("result has not reached its atomic completion boundary")
-            if state is JobState.FAILED and current.kind in {JobKind.INITIAL, JobKind.CODING, JobKind.REVISION}:
+            if state is JobState.FAILED and current.kind in {JobKind.INITIAL, JobKind.CODING}:
                 ActivityStore(tx).append(flow.id, _coding_failure(current, tx.now()))
             if current.attempt_id == flow.current_attempt_id:
                 # Even a failed INITIAL retains its checkout. Explicit finalization
@@ -405,6 +406,7 @@ class ResultApplication:
             flow_id=flow.id,
             digest=job.result_digest,
             attempt_id=job.attempt_id,
+            purpose=job.coding_purpose,
             state=JobState.DONE,
         )
         if isinstance(message, MergeArchiveNotice):
@@ -429,7 +431,7 @@ class ResultApplication:
             return failed_plan(base, message.error)
         assert isinstance(message, Succeeded)
         result = message.result
-        if result.kind != job.execution_kind:
+        if execution_result_kind(result) != job.execution_kind:
             raise ValueError("result kind does not match persisted job")
         if attempt is None:
             return failed_plan(base, "result has no current attempt")
@@ -471,17 +473,17 @@ class ResultApplication:
             state, reason = JobState.FAILED, f"{reason}: {message.error}"
         elif isinstance(message, Succeeded):
             result = message.result
-            if result.kind != job.execution_kind:
+            if execution_result_kind(result) != job.execution_kind:
                 raise ValueError("result kind does not match persisted job")
             if isinstance(result, CodingResult):
-                run = RunUpdate(kind=result.kind, session_id=result.session_id,
+                run = RunUpdate(session_id=result.session_id,
                                 exit_code=result.exit_code)
                 if result.exit_code != 0:
                     state = JobState.FAILED
         else:
             raise TypeError("persisted inbox message is not terminal")
         return ResultPlan(job_id=job.id, flow_id=job.required_flow_id, digest=job.result_digest,
-                          attempt_id=attempt_id, state=state, error=reason, run=run)
+                          attempt_id=attempt_id, purpose=job.coding_purpose, state=state, error=reason, run=run)
 
     def _commit(
         self,
@@ -507,9 +509,9 @@ class ResultApplication:
                 attempt.codex_session_id = plan.run.session_id
                 if plan.state is JobState.DONE and not failure:
                     attempt.awaiting_input = plan.input_request is not None
-                if plan.revision is not None:
-                    assert plan.revision.output is not None
-                    attempt.last_revision_summary = plan.revision.output.summary
+                if plan.pr_turn is not None:
+                    assert plan.pr_turn.output is not None
+                    attempt.last_revision_summary = plan.pr_turn.output.summary
                 attempts_tx.update_attempt(attempt)
         if retired:
             return
@@ -555,9 +557,9 @@ class ResultApplication:
                     attempt_id=job.attempt_id, author="Agent", title="待处理", body=plan.input_request,
                     occurred_at=now, updated_at=now, metadata={"job_id": job.id},
                 ))
-            elif plan.revision is not None:
-                if plan.revision_purpose == "revise":
-                    current.head_sha = plan.revision.commit_sha
+            elif plan.pr_turn is not None:
+                if plan.purpose == "code":
+                    current.head_sha = plan.pr_turn.commit_sha
                     current.base_branch = frozen_revision(job).base_branch
                     current.version += 1
                     attempts_tx.update_delivery(current)
@@ -570,7 +572,7 @@ class ResultApplication:
             consumed = plan.consumed
             batch_state = plan.batch_state
             addressed_by = None
-            if plan.revision is not None:
+            if plan.pr_turn is not None:
                 records = result_store_tx.list_effects(plan.job_id)
                 blocked = {(f.item_id, f.version) for r in records
                            if isinstance(r.payload, ThreadReplyEffect)
@@ -578,12 +580,12 @@ class ResultApplication:
                            for f in r.payload.feedback_refs}
                 consumed = [f for f in consumed if (f.item_id, f.version) not in blocked]
                 if any(r.receipt is not None and r.receipt.pending_reason for r in records):
-                    if plan.revision_purpose == "answer":
+                    if plan.purpose == "answer":
                         consumed = []
                     batch_state = BatchState.WAITING
-                assert plan.revision.commit_sha is not None
+                assert plan.pr_turn.commit_sha is not None
                 assert plan.delivery is not None and plan.delivery.head_sha is not None
-                head = plan.revision.commit_sha
+                head = plan.pr_turn.commit_sha
                 addressed_by = (head, job.id)
             reviews_tx.complete(plan.batch_id, batch_state, consumed, addressed_by=addressed_by)
 

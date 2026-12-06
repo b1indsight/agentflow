@@ -938,6 +938,17 @@ def test_lifecycle_source_filter_requires_known_versions_and_preserves_nulls(
         assert found.id == job.id
 
 
+def test_retired_revision_kind_is_readable_in_job_history(store):
+    flow = store.flows.create_flow("owner/history", 1, None)
+    job = enqueue_job(store, flow.id, JobKind.CODING)
+    # A settled job from before the upgrade still appears in CLI and console history.
+    with store.connection() as conn:
+        conn.execute("UPDATE jobs SET kind='revision', state='done' WHERE id=%s", (job.id,))
+    assert store.jobs.get_job(job.id).kind is JobKind.CODING
+    assert store.jobs.list_jobs(flow.id)[0].kind is JobKind.CODING
+    assert ConsoleStore(store.database).jobs(flow.id).items[0].kind == "coding"
+
+
 @pytest.mark.parametrize("historical_version", [None, 14, 15])
 def test_stop_confirmation_replays_real_receipt_without_rewriting_known_digest(
     store, historical_version
