@@ -133,11 +133,33 @@ CREATE OR REPLACE TRIGGER console_notify_detail AFTER UPDATE OF state_version ON
  FOR EACH ROW WHEN (NEW.state_version > OLD.state_version) EXECUTE FUNCTION console_notify_detail();
 """
 
+CONSOLE_ENQUEUE = """
+CREATE OR REPLACE FUNCTION console_enqueue_sources(identity BIGINT, sources TEXT[]) RETURNS VOID AS $$
+BEGIN
+ -- Reconnects also refresh execution facts: use the same publication -> source order.
+ PERFORM flow_id FROM console_flows WHERE flow_id=identity FOR UPDATE;
+ IF EXISTS (SELECT 1 FROM flows WHERE id=identity AND history_only) THEN RETURN; END IF;
+ INSERT INTO console_sync(flow_id,source) SELECT identity,unnest(sources)
+ ON CONFLICT(flow_id,source) DO UPDATE SET
+ dirty=console_sync.pending,
+ cursor=CASE WHEN console_sync.pending OR console_sync.source='worker'
+ THEN console_sync.cursor ELSE NULL END,
+ pending=TRUE,
+ next_at=CASE WHEN console_sync.pending THEN console_sync.next_at ELSE now() END,
+ status=CASE WHEN console_sync.pending THEN console_sync.status ELSE 'pending' END;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION console_enqueue(identity BIGINT) RETURNS VOID AS $$
+ SELECT console_enqueue_sources(identity, ARRAY['github','worker']);
+$$ LANGUAGE sql;
+"""
+
 CONSOLE_WORKER_CHANGED = """
 CREATE OR REPLACE FUNCTION console_worker_changed() RETURNS TRIGGER AS $$
 BEGIN
- IF TG_OP='INSERT' OR NEW.connection_epoch IS DISTINCT FROM OLD.connection_epoch THEN
- PERFORM console_enqueue(flow_id) FROM (
+ IF NEW.repository IS NULL AND (TG_OP='INSERT' OR NEW.connection_epoch IS DISTINCT FROM OLD.connection_epoch) THEN
+ PERFORM console_enqueue_sources(flow_id, ARRAY['worker']) FROM (
    SELECT flow_id FROM flow_executions WHERE worker_id=NEW.worker_id
    UNION
    -- Include outstanding historical gaps and in-flight scans racing this reconnect.
@@ -219,23 +241,7 @@ CREATE TABLE IF NOT EXISTS console_installation_backoff (
  installation_id BIGINT PRIMARY KEY, until_at TIMESTAMPTZ NOT NULL
 );
 
-CREATE OR REPLACE FUNCTION console_enqueue(identity BIGINT) RETURNS VOID AS $$
-BEGIN
- -- Reconnects also refresh execution facts: use the same publication -> source order.
- PERFORM flow_id FROM console_flows WHERE flow_id=identity FOR UPDATE;
- IF EXISTS (SELECT 1 FROM flows WHERE id=identity AND history_only) THEN RETURN; END IF;
- INSERT INTO console_sync(flow_id,source) VALUES(identity,'github'),(identity,'worker')
- ON CONFLICT(flow_id,source) DO UPDATE SET
- dirty=console_sync.pending,
- cursor=CASE WHEN console_sync.pending OR console_sync.source='worker'
- THEN console_sync.cursor ELSE NULL END,
- pending=TRUE,
- next_at=CASE WHEN console_sync.pending THEN console_sync.next_at ELSE now() END,
- status=CASE WHEN console_sync.pending THEN console_sync.status ELSE 'pending' END;
-END;
-$$ LANGUAGE plpgsql;
-
-""" + CONSOLE_REFRESH + CONSOLE_NOTIFY + CONSOLE_WORKER_CHANGED + """
+""" + CONSOLE_ENQUEUE + CONSOLE_REFRESH + CONSOLE_NOTIFY + CONSOLE_WORKER_CHANGED + """
 CREATE OR REPLACE TRIGGER console_worker_changed AFTER INSERT OR UPDATE ON workers
  FOR EACH ROW EXECUTE FUNCTION console_worker_changed();
 """
