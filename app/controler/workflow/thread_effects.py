@@ -10,7 +10,6 @@ from app.contracts.result_models import (
     ResultPlan,
 )
 from app.controler.review.resolution import covered_thread
-from app.controler.workflow.revisions import frozen_revision
 from app.domain.models import TERMINAL_STATES, ReviewItemKind
 from app.github import GitHubError, PullRequest, Repository, ReviewThread, ReviewThreads
 from app.persistence.database import Database
@@ -32,20 +31,20 @@ def observe(
         reviews_tx.observe_threads(flow.id, snapshot, reviews_tx.get_batch(plan.batch_id).feedback)
 
 
-async def revision_current(repo: Repository, plan: ResultPlan, number: int, *, jobs: JobStore) -> bool:
-    if plan.revision is None or plan.delivery is None:
+async def revision_current(repo: Repository, plan: ResultPlan, number: int, *, jobs: JobStore, posting_reply: bool = False) -> bool:
+    if plan.pr_turn is None or plan.delivery is None:
         return False
     job = jobs.get_job(plan.job_id)
     if job is None:
         return False
-    task = frozen_revision(job)
+    task = JobStore.frozen_coding(job)
     effect = plan.effects[0]
     # Revision authorization retains the first frozen effect's identity, even on recovery.
     target = Repository(repo.installation.app.installation(effect.installation_id), effect.repo)
     current = await PullRequest(target, number).refetch()
-    head = task.expected_head_sha if plan.revision_purpose == "answer" else plan.revision.commit_sha
     return (current.repo == effect.repo and current.number == task.pr_number == number
-            and current.state == "open" and not current.merged and current.head_sha == head
+            and current.state == "open" and not current.merged
+            and ((posting_reply and task.purpose == "answer") or current.head_sha == plan.addressed_sha)
             and current.head_branch == task.branch
             and current.base_branch == task.base_branch
             and current.head_repository == effect.repo)

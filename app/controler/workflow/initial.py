@@ -26,7 +26,6 @@ def initial_plan(
     base = base.model_copy(
         update={
             "run": RunUpdate(
-                kind=result.kind,
                 session_id=result.session_id,
                 exit_code=result.exit_code,
             )
@@ -39,7 +38,7 @@ def initial_plan(
             reason += f"：{result.failure_detail}"
         return failed_plan(base, f"{reason}。未开 PR。")
     delivery = attempt.delivery
-    call = tool_calls.get(result.open_pr_call_id) if result.open_pr_call_id else None
+    call = tool_calls.for_delivery(job.id, result.delivery_receipt)
     mismatch = initial_delivery_mismatch(job, attempt, result, delivery, call)
     if mismatch is not None:
         return failed_plan(
@@ -49,7 +48,7 @@ def initial_plan(
     assert delivery is not None
     if result.input_request is not None:
         return base.model_copy(update={"input_request": result.input_request, "delivery": delivery.model_copy(
-            update={"head_sha": result.commit_sha, "state": DeliveryState.WAITING},
+            update={"head_sha": result.commit_sha or delivery.head_sha, "state": DeliveryState.WAITING},
         )})
     if (
         not delivery.base_branch
@@ -86,27 +85,27 @@ def initial_delivery_mismatch(
         return "delivery is missing"
     if delivery.attempt_id != attempt.id or job.attempt_id != attempt.id:
         return "delivery does not belong to the Job's Attempt"
-    if result.vcs_backend is None:
-        return "verified VCS backend is missing"
-    if not result.pushed:
-        return "worker did not report a verified push"
+    if result.failure_stage or result.failure_detail:
+        return "successful coding turn reports an execution failure"
+    if result.output is None or result.output.addressed or result.output.deferred:
+        return "coding turn without feedback requires an unscoped summary"
+    if attempt.codex_session_id and result.session_id != attempt.codex_session_id:
+        return "coding session changed within attempt"
+    if result.input_request is not None:
+        if (delivery.state not in {DeliveryState.NONE, DeliveryState.WAITING}
+                or result.delivery_receipt is not None):
+            return "input request conflicts with PR delivery"
+        return None
     if result.branch != delivery.branch:
         return "result branch does not match delivery branch"
     if not result.commit_sha:
         return "verified commit SHA is missing"
     if result.commit_sha != result.remote_sha:
         return "local and remote commit SHAs differ"
-    if result.input_request is not None:
-        if (delivery.state not in {DeliveryState.NONE, DeliveryState.WAITING}
-                or result.open_pr_call_id is not None or result.delivery_receipt is not None):
-            return "input request conflicts with PR delivery"
-        return None
     if delivery.state not in {DeliveryState.OPENING, DeliveryState.OPEN}:
         return f"delivery state is {delivery.state.value}, expected opening or open"
     if result.commit_sha != delivery.head_sha:
         return "result commit SHA does not match delivery head"
-    if not result.open_pr_call_id:
-        return "flow.open_pr call id is missing"
     if tool_call is None:
         return "flow.open_pr call is not persisted"
     if (tool_call.flow_id, tool_call.attempt_id, tool_call.job_id) != (

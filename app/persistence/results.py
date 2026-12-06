@@ -8,7 +8,7 @@ from psycopg.rows import class_row
 from psycopg.types.json import Jsonb
 
 from app.contracts.result_models import EffectReceipt, EffectRecord, EffectState, ResultPlan
-from app.domain.models import Job, JobKind
+from app.domain.models import Job
 from app.github import GitHubError, retry_delay
 from app.persistence.repository import Repository
 
@@ -64,7 +64,7 @@ class ResultStore(Repository):
             current = tx.lock_job(job.id)
             if (current is None or current.result_digest != job.result_digest
                     or current.result_applied_at is not None
-                    or (job.kind is JobKind.REVISION and ResultStore(tx).get_plan(job.id) is not None)):
+                    or (job.continues_pr and ResultStore(tx).get_plan(job.id) is not None)):
                 return True
             failures = current.verify_failures + 1
             now = tx.now()

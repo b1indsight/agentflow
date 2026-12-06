@@ -11,6 +11,7 @@ from psycopg.conninfo import make_conninfo
 
 from app.controler.config import ServerSettings
 from app.controler.runtime import ServerRuntime
+from app.domain.models import CodingOutput
 from app.github import Installation, Issue, PullRequest, Repository, ReviewThread
 from app.github import pull_requests as pr_api
 from app.github import repositories as repo_api
@@ -204,8 +205,8 @@ async def prepared_initial(store: Store, recording_resources: None, request):
     assert tool.result is not None
     result = CodingResult(
         session_id="initial-session", last_message="done", exit_code=0,
-        vcs_backend=VcsKind.GIT, branch=task.branch, commit_sha="abc123", remote_sha="abc123",
-        pushed=True, open_pr_call_id="initial-open", delivery_receipt=tool.result,
+        output=CodingOutput(summary="done", addressed=[], deferred=[]), branch=task.branch, commit_sha="abc123", remote_sha="abc123",
+        delivery_receipt=tool.result,
     )
     current = store.flows.get_flow(flow.id)
     assert current is not None

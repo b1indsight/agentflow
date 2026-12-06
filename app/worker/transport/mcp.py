@@ -41,7 +41,8 @@ class _EmbeddedServer(uvicorn.Server):
 class WorkerMCP:
     """Serve assignment-scoped tools through one execution and revoke access on exit."""
 
-    def __init__(self, caller: FlowToolCaller, vcs_context: VcsExecutionContext) -> None:
+    def __init__(self, caller: FlowToolCaller, vcs_context: VcsExecutionContext, *, allow_open_pr: bool = True) -> None:
+        self.allow_open_pr = allow_open_pr
         self.caller = caller
         self.vcs_context = vcs_context
         self.token = SecretStr(secrets.token_urlsafe(32))
@@ -127,7 +128,7 @@ class WorkerMCP:
         if method == "ping":
             return {}
         if method == "tools/list":
-            return {"tools": [{
+            tools = [{
                 "name": "open_pr",
                 "description": "Verify the pushed Flow branch and open or reuse its pull request.",
                 "inputSchema": {
@@ -150,12 +151,14 @@ class WorkerMCP:
                 ),
                 "annotations": {"readOnlyHint": True},
                 "inputSchema": FlowSearchQuery.model_json_schema(),
-            }]}
+            }]
+            available = [tool for tool in tools if self.allow_open_pr or tool["name"] == "request_user_input"]
+            return {"tools": sorted(available, key=lambda tool: str(tool["name"]))}
         params = request.get("params")
         if method != "tools/call" or not isinstance(params, dict):
             raise ValueError("unknown MCP method or tool")
         arguments = params.get("arguments")
-        if params.get("name") == "search_flows":
+        if self.allow_open_pr and params.get("name") == "search_flows":
             query = FlowSearchQuery.model_validate(arguments)
             try:
                 page = await self.caller.search_flows(query)
@@ -164,7 +167,7 @@ class WorkerMCP:
             return {"content": [{"type": "text", "text": page.model_dump_json()}],
                     "structuredContent": page.model_dump(mode="json")}
         pause = params.get("name") == "request_user_input"
-        if not pause and params.get("name") != "open_pr":
+        if not pause and (not self.allow_open_pr or params.get("name") != "open_pr"):
             raise ValueError("unknown MCP method or tool")
         if (not isinstance(arguments, dict) or set(arguments) != ({"message"} if pause else {"title", "body"})
                 or any(not isinstance(value, str) for value in arguments.values())):

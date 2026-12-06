@@ -22,7 +22,6 @@ from app.contracts.result_models import (
     ResultPending,
 )
 from app.controler.workflow.service import ControlService
-from app.domain.delivery_models import OpenedDelivery
 from app.domain.flow_policy import FlowEvent
 from app.domain.models import (
     ArchiveReason,
@@ -101,9 +100,8 @@ async def test_merged_initial_retry_keeps_execution_facts_without_reopening(
         ),
     )
     tool = await subject.tools.execute(retry, worker_id="worker-b", connection_epoch="epoch-b")
-    assert isinstance(tool.result, OpenedDelivery)
-    call = store.tool_calls.get("retry-open")
-    assert call is not None and call.job_id == job.id and call.response == tool.result
+    assert tool.error_kind is not None
+    assert store.tool_calls.get("retry-open") is None
     await route_merge(store, flow)
     merged = store.attempts.get_delivery(flow.id)
     assert merged is not None and merged.state is DeliveryState.MERGED
@@ -114,9 +112,9 @@ async def test_merged_initial_retry_keeps_execution_facts_without_reopening(
     if exit_code == 0:
         result = initial_result.model_copy(
             update={
-                "session_id": "retry-session",
-                "open_pr_call_id": "retry-open",
-                "delivery_receipt": tool.result,
+                "session_id": task.resume_session_id,
+                "baseline_sha": task.previous_head_sha,
+                "delivery_receipt": None,
             }
         )
     else:
@@ -161,7 +159,7 @@ async def test_cancel_before_terminal_keeps_executor_slot_until_result_ack(scena
     assert store.flows.get_flow_execution(job.flow_id).released_at is None
     assert store.stops.has_pending(job.flow_id)
     assert not github.comments
-    assert [j.kind for j in store.jobs.list_jobs(job.flow_id)] == [JobKind.INITIAL, JobKind.INFERENCE, JobKind.CODING, JobKind.REVISION]
+    assert [j.kind for j in store.jobs.list_jobs(job.flow_id)] == [JobKind.INITIAL, JobKind.INFERENCE, JobKind.CODING, JobKind.CODING]
 
 
 async def test_review_label_preserves_user_labels_on_delivery_and_replay(initial_scenario):
@@ -302,14 +300,14 @@ async def test_remote_comment_is_recovered_after_response_loss(scenario, result_
     monkeypatch.setattr(Issue, "comment", lose_response)
     with pytest.raises(ResultPending):
         await apply_result(coordinator(store, github), job, result)
-    assert [j.kind for j in store.jobs.list_jobs(job.flow_id)] == [JobKind.INITIAL, JobKind.INFERENCE, JobKind.CODING, JobKind.REVISION]
+    assert [j.kind for j in store.jobs.list_jobs(job.flow_id)] == [JobKind.INITIAL, JobKind.INFERENCE, JobKind.CODING, JobKind.CODING]
     comment = next(r for r in store.results.list_effects(job.id) if isinstance(r.payload, CommentEffect))
     assert comment.state is EffectState.UNCERTAIN
     result_clock.now += timedelta(seconds=10)
     state = await apply_result(coordinator(store, github), job, result)
     assert state is JobState.DONE
     assert len(github.comments) == 1
-    assert [j.kind for j in store.jobs.list_jobs(job.flow_id)] == [JobKind.INITIAL, JobKind.INFERENCE, JobKind.CODING, JobKind.REVISION]
+    assert [j.kind for j in store.jobs.list_jobs(job.flow_id)] == [JobKind.INITIAL, JobKind.INFERENCE, JobKind.CODING, JobKind.CODING]
     assert store.jobs.get_job(job.id).result_applied_at is not None
     assert [
         (call["operation"], call["installation_id"], call["repo"], call["number"])
@@ -344,7 +342,7 @@ async def test_merge_during_comment_lookup_prevents_dispatch(scenario, result_cl
     assert store.flows.get_flow_execution(job.flow_id).released_at is None
     assert github.comments == []
     assert [j.kind for j in store.jobs.list_jobs(job.flow_id)] == [
-        JobKind.INITIAL, JobKind.INFERENCE, JobKind.CODING, JobKind.REVISION, JobKind.ARCHIVE,
+        JobKind.INITIAL, JobKind.INFERENCE, JobKind.CODING, JobKind.CODING, JobKind.ARCHIVE,
     ]
 
 
@@ -392,8 +390,8 @@ async def test_retired_result_reconciles_dispatched_comment_without_resending(
         assert store.jobs.get_job(job.id).result_applied_at is None
     assert len(calls) == 1
     assert [j.kind for j in store.jobs.list_jobs(job.flow_id)] == (
-        [JobKind.INITIAL, JobKind.INFERENCE, JobKind.CODING, JobKind.REVISION, JobKind.ARCHIVE] if transition == "merge"
-        else [JobKind.INITIAL, JobKind.INFERENCE, JobKind.CODING, JobKind.REVISION]
+        [JobKind.INITIAL, JobKind.INFERENCE, JobKind.CODING, JobKind.CODING, JobKind.ARCHIVE] if transition == "merge"
+        else [JobKind.INITIAL, JobKind.INFERENCE, JobKind.CODING, JobKind.CODING]
     )
     assert store.flows.get_flow(job.flow_id).state is FlowState.ARCHIVED
     assert store.flows.get_flow_execution(job.flow_id).released_at is None
@@ -435,7 +433,7 @@ async def test_final_commit_failure_rolls_back_completion_but_keeps_effect_recei
         patch.setattr(JobStore, "complete_persisted_result", interrupted_finalization)
         with pytest.raises(RuntimeError, match="commit interrupted"):
             await apply_result(coordinator(store, github), job, result)
-    assert [j.kind for j in store.jobs.list_jobs(job.flow_id)] == [JobKind.INITIAL, JobKind.INFERENCE, JobKind.CODING, JobKind.REVISION]
+    assert [j.kind for j in store.jobs.list_jobs(job.flow_id)] == [JobKind.INITIAL, JobKind.INFERENCE, JobKind.CODING, JobKind.CODING]
     assert store.jobs.get_job(job.id).result_applied_at is None
     assert store.reviews.for_job(job) == before
     comment = next(r for r in store.results.list_effects(job.id) if isinstance(r.payload, CommentEffect))
@@ -443,7 +441,7 @@ async def test_final_commit_failure_rolls_back_completion_but_keeps_effect_recei
     await apply_result(coordinator(store, github), job, result)
     assert store.jobs.get_job(job.id).result_applied_at is not None
     assert len(github.comments) == 1
-    assert [j.kind for j in store.jobs.list_jobs(job.flow_id)] == [JobKind.INITIAL, JobKind.INFERENCE, JobKind.CODING, JobKind.REVISION]
+    assert [j.kind for j in store.jobs.list_jobs(job.flow_id)] == [JobKind.INITIAL, JobKind.INFERENCE, JobKind.CODING, JobKind.CODING]
 
 
 async def test_cancel_during_remote_lookup_does_not_authorize_a_comment(
@@ -464,7 +462,7 @@ async def test_cancel_during_remote_lookup_does_not_authorize_a_comment(
     assert store.jobs.get_job(job.id).result_applied_at is not None
     assert store.stops.has_pending(job.flow_id)
     assert store.flows.get_flow_execution(job.flow_id).released_at is None
-    assert [j.kind for j in store.jobs.list_jobs(job.flow_id)] == [JobKind.INITIAL, JobKind.INFERENCE, JobKind.CODING, JobKind.REVISION]
+    assert [j.kind for j in store.jobs.list_jobs(job.flow_id)] == [JobKind.INITIAL, JobKind.INFERENCE, JobKind.CODING, JobKind.CODING]
 
 
 async def test_concurrent_application_has_one_remote_sender(scenario, monkeypatch) -> None:
@@ -493,7 +491,7 @@ async def test_concurrent_application_has_one_remote_sender(scenario, monkeypatc
         if second is not None:
             await second
     assert len(github.comments) == 1
-    assert [j.kind for j in store.jobs.list_jobs(job.flow_id)] == [JobKind.INITIAL, JobKind.INFERENCE, JobKind.CODING, JobKind.REVISION]
+    assert [j.kind for j in store.jobs.list_jobs(job.flow_id)] == [JobKind.INITIAL, JobKind.INFERENCE, JobKind.CODING, JobKind.CODING]
 
 
 async def test_process_interruption_recovers_effect_without_duplicate_comment(scenario, monkeypatch) -> None:
@@ -517,7 +515,7 @@ async def test_process_interruption_recovers_effect_without_duplicate_comment(sc
     store.results.recover_claims()
     await apply_result(coordinator(store, github), job, result)
     assert len(github.comments) == 1
-    assert [j.kind for j in store.jobs.list_jobs(job.flow_id)] == [JobKind.INITIAL, JobKind.INFERENCE, JobKind.CODING, JobKind.REVISION]
+    assert [j.kind for j in store.jobs.list_jobs(job.flow_id)] == [JobKind.INITIAL, JobKind.INFERENCE, JobKind.CODING, JobKind.CODING]
 
 
 async def test_rate_limit_waits_then_retries_a_definitely_rejected_request(

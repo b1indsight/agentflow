@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Mapping
 from datetime import datetime
 from enum import StrEnum
 from typing import Annotated, Literal, Self, TypedDict, get_args
@@ -28,7 +29,6 @@ from app.contracts.console import Phase
 from app.contracts.conversation import AMP_THREAD_PATTERN, ConversationError, HistoryPage, SessionId
 from app.contracts.files import MAX_FILE_BASE64, FileError, FileId
 from app.contracts.input_images import InputImage
-from app.domain.context_models import ReviewContext
 from app.domain.delivery_models import DeliveryReceipt
 from app.domain.inference_models import (
     InferenceCapability,
@@ -36,19 +36,18 @@ from app.domain.inference_models import (
     InferenceOutput,
     InferenceTask,
 )
+from app.domain.jobs import CodingPurpose
 from app.domain.models import (
     MAX_WORKSPACE_DIFF_BYTES,
     CodingBackend,
-    FeedbackRef,
-    RevisionCodingOutput,
+    CodingOutput,
     VcsKind,
     WorkspaceBinding,
     WorkspaceDiff,
     WorkspaceInventory,
 )
-from app.domain.review_models import ReviewFeedback
 
-PROTOCOL_VERSION: Literal[42] = 42
+PROTOCOL_VERSION: Literal[43] = 43
 MAX_PAYLOAD_ITEMS = 32
 MessageId = Annotated[str, Field(strict=True, pattern=r"^[0-9a-f]{32}$")]
 ConnectionEpoch = Annotated[str, Field(strict=True, min_length=1, max_length=64)]
@@ -74,6 +73,9 @@ class WorkspaceInitResult(ProtocolModel):
 
 
 class CodingTask(ProtocolModel):
+    purpose: CodingPurpose = "code"
+    pr_number: int | None = Field(default=None, gt=0)
+
     kind: Literal["coding"] = "coding"
     coding_agent: CodingBackend | None = Field(default=None, exclude_if=lambda value: value is None)
     flow_id: int = Field(gt=0)
@@ -87,6 +89,12 @@ class CodingTask(ProtocolModel):
     remote: str = "origin"
     resume_session_id: str | None = Field(default=None, exclude_if=lambda v: v is None)
     previous_head_sha: str | None = Field(default=None, exclude_if=lambda v: v is None)
+
+    @model_validator(mode="after")
+    def _answer_requires_pr(self) -> Self:
+        if self.purpose == "answer" and self.pr_number is None:
+            raise ValueError("answer turns require an existing PR")
+        return self
 
 
 class PushSecret(ProtocolModel):
@@ -107,47 +115,6 @@ class AssignmentSecret(ProtocolModel):
     push: PushSecret
 
 
-class RevisionTask(ProtocolModel):
-    batch_id: int = Field(gt=0)
-    attempt_id: int
-    feedback: list[ReviewFeedback]
-    kind: Literal["revision"] = "revision"
-    coding_agent: CodingBackend | None = Field(default=None, exclude_if=lambda value: value is None)
-    purpose: Literal["answer", "revise"] = "revise"
-    flow_id: int = Field(gt=0)
-    repo: str
-    branch: str
-    pr_number: int = Field(gt=0)
-    base_branch: str
-    expected_head_sha: str = Field(min_length=1)
-    # Absent only in historical assignments whose expected head was also the delivery head.
-    previous_head_sha: str | None = Field(
-        default=None, min_length=1, exclude_if=lambda value: value is None,
-    )
-    session_id: str | None
-    session_generation: int = Field(ge=0)
-    retry_status: str | None = Field(default=None, exclude_if=lambda value: value is None)
-    instruction: str
-    task_content: str
-    images: list[InputImage] = Field(default_factory=list, exclude_if=lambda value: not value)
-    previous_summary: str
-    context: ReviewContext | None = None
-
-    @model_validator(mode="after")
-    def _retry_is_coding_only(self) -> Self:
-        if self.retry_status is not None and self.purpose != "revise":
-            raise ValueError("answer-only tasks cannot request a coding retry")
-        return self
-
-
-class RevisionExecutionRecord(ProtocolModel):
-    mode: Literal["resume", "fallback"]
-    session_id: str | None
-    exit_code: int
-    failure: str | None = None
-    after_push_expiry: bool = Field(default=False, exclude_if=lambda value: not value)
-
-
 class ArchiveIdentity(ProtocolModel):
     """Frozen ownership and delivery facts shared by cleanup commands and receipts."""
 
@@ -163,7 +130,7 @@ class ArchiveTask(ArchiveIdentity):
 
 
 ExecutionTask = Annotated[
-    WorkspaceInitTask | CodingTask | RevisionTask | ArchiveTask,
+    WorkspaceInitTask | CodingTask | ArchiveTask,
     Field(discriminator="kind"),
 ]
 
@@ -173,7 +140,9 @@ class CodingTaskResult(ProtocolModel):
     workspace_diff: WorkspaceDiff | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
-class _DeliveryResult(CodingTaskResult):
+class InitialTaskResult(CodingTaskResult):
+    """Original combined-job receipt, including its historical digest."""
+
     session_id: str | None
     last_message: str
     exit_code: int
@@ -187,43 +156,23 @@ class _DeliveryResult(CodingTaskResult):
     open_pr_call_id: str | None = None
     delivery_receipt: DeliveryReceipt | None = None
     input_request: str | None = Field(default=None, min_length=1, max_length=4000, exclude_if=lambda v: v is None)
-
-
-class CodingResult(_DeliveryResult):
-    kind: Literal["coding"] = "coding"
-
-
-class InitialTaskResult(_DeliveryResult):
-    """Original combined-job receipt, including its historical digest."""
-
     kind: Literal["initial"] = "initial"
 
 
-class RevisionTaskResult(CodingTaskResult):
-    batch_id: int = Field(gt=0)
-    feedback_refs: list[FeedbackRef]
-    kind: Literal["revision"] = "revision"
+class CodingResult(CodingTaskResult):
+    """One worker-verified coding turn, identified by the enclosing assignment."""
     session_id: str | None
     last_message: str
     exit_code: int
-    flow_id: int = Field(gt=0)
-    attempt_id: int = Field(gt=0)
-    previous_session_id: str | None
-    session_generation: int = Field(ge=0)
-    mode: Literal["resume", "fallback"]
-    invocations: list[RevisionExecutionRecord] = Field(default_factory=list, max_length=3)
-    output: RevisionCodingOutput | None = None
+    output: CodingOutput | None = None
     failure_stage: str | None = None
     failure_detail: str | None = None
-    vcs_backend: VcsKind | None = None
     branch: str | None = None
     commit_sha: str | None = None
     remote_sha: str | None = None
-    clean_worktree: bool = False
-    # Keep historical result JSON/digests unchanged; new revise tasks require this evidence.
-    baseline_sha: str | None = Field(
-        default=None, min_length=1, exclude_if=lambda value: value is None,
-    )
+    baseline_sha: str | None = None
+    delivery_receipt: DeliveryReceipt | None = None
+    input_request: str | None = Field(default=None, min_length=1, max_length=4000)
 
 
 class ArchiveResult(ArchiveIdentity):
@@ -231,9 +180,16 @@ class ArchiveResult(ArchiveIdentity):
     cleanup: Literal["released", "removed", "already_absent"]
 
 
+def execution_result_kind(value: object) -> str | None:
+    if isinstance(value, CodingResult):
+        return "coding"
+    return value.get("kind", "coding") if isinstance(value, dict) else getattr(value, "kind", None)
+
+
 ExecutionResult = Annotated[
-    WorkspaceInitResult | CodingResult | RevisionTaskResult | ArchiveResult,
-    Field(discriminator="kind"),
+    Annotated[WorkspaceInitResult, Tag("workspace_init")] | Annotated[CodingResult, Tag("coding")]
+    | Annotated[ArchiveResult, Tag("archive")],
+    Discriminator(execution_result_kind),
 ]
 
 
@@ -298,18 +254,24 @@ class MissingExecution(StopFence):
 TerminalPayload = Annotated[Succeeded | Failed, Field(discriminator="type")]
 
 
-def terminal_digest(message: TerminalPayload) -> str:
-    """Hash only terminal content so a replay may use a freshly fenced epoch."""
+def _terminal_content(message: TerminalPayload | Mapping[str, object]) -> bytes:
+    receipt = message.model_dump(mode="json") if isinstance(message, (Succeeded, Failed)) else message
+    content = {k: v for k, v in receipt.items() if k not in {"job_id", "assignment_token"}}
+    return json.dumps(content, sort_keys=True, separators=(",", ":")).encode()
 
-    if isinstance(message, Succeeded):
-        payload: dict[str, object] = {
-            "type": message.type,
-            "result": message.result.model_dump(mode="json"),
-        }
-    else:
-        payload = {"type": message.type, "error": message.error}
-    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(canonical.encode()).hexdigest()
+
+def terminal_digest(message: TerminalPayload | Mapping[str, object]) -> str:
+    """Checksum the durable outcome independently of its assignment identity."""
+    return hashlib.md5(_terminal_content(message), usedforsecurity=False).hexdigest()
+
+
+def matches_terminal_digest(message: TerminalPayload | Mapping[str, object], stored: str | None) -> bool:
+    """Validate persisted receipts, including SHA-256 checksums from older releases."""
+    if stored is not None and len(stored) == 64:
+        if isinstance(message, Succeeded) and isinstance(message.result, CodingResult):
+            return False  # Unified coding results first ship with the MD5 checksum.
+        return hashlib.sha256(_terminal_content(message)).hexdigest() == stored
+    return terminal_digest(message) == stored
 
 
 class AssignmentArguments(ExecutionIdentity):
@@ -856,7 +818,7 @@ class Message[Payload: ToolCall | ToolResult](ProtocolModel):
     performs static checks only; receipt ACKs confer no business completion or authority.
     """
 
-    protocol_version: Literal[42]
+    protocol_version: Literal[43]
     message_id: MessageId
     connection_epoch: ConnectionEpoch | None
     ack: StrictBool
@@ -1074,7 +1036,7 @@ def accept_stop_id(receipt_id: MessageId) -> MessageId:
 
 
 class MessageHeader(TypedDict):
-    protocol_version: Literal[42]
+    protocol_version: Literal[43]
     message_id: MessageId
     connection_epoch: str | None
     ack: bool

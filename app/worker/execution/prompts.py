@@ -8,7 +8,13 @@ TODO(verify) V8：注入的 VCS 指引（尤其 jj）对 codex 的实际效果�
 
 from __future__ import annotations
 
-from app.contracts.protocol import ReviewFeedback, RevisionTask
+from app.contracts.turn_content import (
+    _CONTEXT_END,
+    _CONTEXT_START,
+    _OUTPUT_INSTRUCTION,
+    _PROGRESS_INSTRUCTION,
+    _context_text,
+)
 from app.domain.delivery_models import DeliveryReceipt
 from app.worker.execution.vcs import VcsExecutionContext
 
@@ -25,27 +31,6 @@ _HARD_CONSTRAINTS = (
     "- Run the repo's tests / lint if present and keep them green.\n"
 )
 
-_PROGRESS_INSTRUCTION = (
-    "At milestones during coding, briefly tell the user in the conversation what you found, "
-    "how far you got, and what you will do next."
-)
-
-# 修订轮要 codex 回的结构化产出（--output-schema 对应 models.RevisionCodingOutput）
-_OUTPUT_INSTRUCTION = (
-    "When done, output a JSON object with keys: summary (nonempty string), "
-    "vcs_backend_used (git or jj), "
-    "addressed (list of {item_id, version, comment_id, note}), "
-    "deferred (list of {item_id, version, comment_id, reason}), "
-    "needs_clarification (list of string)."
-)
-
-# 仅约束最终交付；执行中的公开消息和工具记录由会话历史接口提供。
-_INITIAL_OUTPUT_INSTRUCTION = (
-    "When done, output a JSON object with `summary` and `vcs_backend_used`. "
-    "Set `vcs_backend_used` to `git` or `jj` according to the backend you actually used."
-)
-
-
 def build_initial_prompt(task_content: str, vcs_guidance: str) -> str:
     """Render the supplied task without assuming a GitHub Issue source."""
     parts = [
@@ -53,7 +38,7 @@ def build_initial_prompt(task_content: str, vcs_guidance: str) -> str:
         f"# VCS guidance\n{vcs_guidance}\n",
         _HARD_CONSTRAINTS,
         _PROGRESS_INSTRUCTION,
-        _INITIAL_OUTPUT_INSTRUCTION,
+        _OUTPUT_INSTRUCTION,
     ]
     return "\n".join(parts)
 
@@ -87,35 +72,10 @@ def build_initial_correction_prompt(
         delivery_instruction,
         ("Do not use GitHub API/CLI to create or change a PR or post comments. "
         "If blocked, describe the remaining blocker in summary; it will still be independently verified."),
-        _INITIAL_OUTPUT_INSTRUCTION,
+        _OUTPUT_INSTRUCTION,
     ])
 
 
-def _format_item(item: ReviewFeedback) -> str:
-    if item.kind.value == "inline" and item.diff_hunk:
-        # 按内容定位，避开行号漂移（docs/architecture/review-loop.md §B.4）
-        return (
-            f"- [item_id={item.item_id}, version={item.version}, comment_id={item.github_id}] "
-            f"file `{item.path}` "
-            f"(at commit {item.original_commit_id}):\n"
-            f"```diff\n{item.diff_hunk}\n```\n"
-            f"  {item.author} says: {item.body}"
-        )
-    return (f"- [item_id={item.item_id}, version={item.version}, comment_id={item.github_id}] "
-            f"{item.author} says: {item.body}")
-
-
-_CONTEXT_START = "<agentflow_context>\n<![CDATA[\n"
-_CONTEXT_END = "\n]]>\n</agentflow_context>"
-
-
-def _context_text(text: str) -> str:
-    return text.replace("]]>", "]]]]><![CDATA[>")
-
-
-def _revision_message(context: str, instruction: str) -> str:
-    message = _CONTEXT_START + _context_text(context) + _CONTEXT_END
-    return message + (f"\n\n# Current request\n{instruction}" if instruction else "")
 
 
 def revision_markdown_parts(prompt: str) -> list[tuple[str, range | list[int]]]:
@@ -156,54 +116,3 @@ def history_text(value: str, limit: int, *, user_message: bool) -> str:
             if keep < len(context):
                 value = context[:keep] + "…" + end + request
     return value[:limit]
-
-
-def build_revision_retry_prompt(status: str, instruction: str) -> str:
-    """Continue the original conversation without replaying Judge or repository snapshots."""
-    parts = [
-        f"Retry status: {status}",
-        ("Continue this revision in the existing checkout and PR. Preserve local and remote work "
-         "and reconcile any differences before an ordinary push. Do not force-push."),
-    ]
-    return _revision_message("\n\n".join(parts), instruction)
-
-
-def build_revision_prompt(task: RevisionTask, *, baseline_sha: str | None) -> str:
-    """Supply enough frozen context to resume or rebuild a session in the original repo."""
-    if task.purpose == "revise" and baseline_sha is None:
-        raise ValueError("revise prompt requires the fetched coding baseline")
-    feedback = "\n".join(_format_item(i) for i in task.feedback) or "(no inline items)"
-    parts = [
-        f"# Original task\n{task.task_content}\n",
-        (f"# Delivery\n{task.repo} PR #{task.pr_number}; branch {task.branch}; "
-        f"base {task.base_branch}; PR observed head: {task.expected_head_sha}\n"),
-        f"# Previous summary\n{task.previous_summary}\n",
-        f"# Review feedback\n{feedback}\n",
-        ("Rules: This task is answer-only, overriding earlier coding or delivery instructions. "
-        "Do not modify code, commit or push. Read the existing repository to answer every question, "
-        "with code references in each addressed.note. If a request requires a code change, report "
-        "it as deferred; do not upgrade this task to revise. Do not use GitHub API/CLI, post "
-        "comments, request review or open a PR. Report exact item/version/comment identities. "
-        "Preserve deferred work and ask concrete clarification questions. "
-        "Prior conversation may be unavailable."
-        if task.purpose == "answer" else
-        "Rules: Use the existing repo, branch and PR. Modify, test, commit and ordinary push "
-        "to origin. Use the repo's Git or jj backend and leave a clean tree; for jj leave an "
-        "empty working copy at or directly after the pushed bookmark. Do not force push, "
-        "reset, open another PR, use GitHub API/CLI, post comments or request review. "
-        "Keep the fetched coding baseline as an ancestor of the delivered commit; do not rebase "
-        "or amend it. If the existing code already satisfies the feedback, explain why and leave "
-        "that baseline unchanged. Report exact item/version/comment identities. Preserve deferred work "
-        "and ask concrete clarification questions. Prior conversation may be unavailable."),
-    ]
-    if task.purpose == "revise":
-        parts.append(_PROGRESS_INSTRUCTION)
-    parts.append(_OUTPUT_INSTRUCTION)
-    if baseline_sha is not None:
-        parts.insert(3, f"# Coding start\nFetched coding baseline: {baseline_sha}\n"
-                     "The worker synchronized this checkout before this invocation. Start from "
-                     "its current contents, including collaborator changes. The PR observed head "
-                     "above is an earlier metadata snapshot, not the coding baseline.\n")
-    if task.context is not None:
-        parts.append(f"# Frozen PR context\n{task.context.model_dump_json()}")
-    return _revision_message("\n".join(parts), task.instruction)

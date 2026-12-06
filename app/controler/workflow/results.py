@@ -14,9 +14,9 @@ from app.contracts.protocol import (
     CodingResult,
     Failed,
     InferenceResult,
-    RevisionTaskResult,
     Succeeded,
     WorkspaceInitResult,
+    execution_result_kind,
 )
 from app.contracts.receipts import MergeArchiveNotice, decode_result_inbox
 from app.contracts.result_models import (
@@ -26,18 +26,19 @@ from app.contracts.result_models import (
     ThreadReplyEffect,
     unique_pull_request_receipt,
 )
+from app.contracts.turn_content import coding_failure_status
 from app.controler.config import ServerSettings
 from app.controler.workflow.archive import archive_plan, merge_notice_plan, verify_archive
 from app.controler.workflow.attempts import BRANCH_SLUG_PATTERN, AttemptService, reopened_branch
 from app.controler.workflow.effects import ResultEffects
 from app.controler.workflow.initial import initial_plan
-from app.controler.workflow.plans import coding_failure_status, failed_plan
+from app.controler.workflow.plans import failed_plan
 from app.controler.workflow.preparation import (
     AttemptTaskUnavailable,
     PreparationReadFailure,
     PreparationReads,
 )
-from app.controler.workflow.revisions import frozen_revision, revision_plan, verify_revision_result
+from app.controler.workflow.revisions import revision_plan, verify_revision_result
 from app.domain.flow_policy import FlowEvent
 from app.domain.inference_models import InferenceError, InferenceFailure
 from app.domain.json import strict_json
@@ -80,7 +81,7 @@ def _coding_failure(job: Job, now: datetime) -> Observation:
         result = inbox.terminal.result
         if isinstance(result, WorkspaceInitResult):
             body = "Worker 已返回初始化结果，控制端无法确认工作区基线。"
-        elif isinstance(result, (CodingResult, RevisionTaskResult)) and result.exit_code:
+        elif isinstance(result, CodingResult) and result.exit_code:
             author, body = "Worker", coding_failure_status(result)
         else:
             body = "Worker 返回退出码 0，但控制端处理任务结果失败。"
@@ -303,7 +304,7 @@ class ResultApplication:
             # of the immutable merge conclusion or a reason to retain a Worker.
             self.jobs.set_job_error(job_id, failure)
             raise ResultPending(failure)
-        if failure and (plan.revision is not None or plan.archive is not None):
+        if failure and (plan.pr_turn is not None or plan.archive is not None):
             # Code delivery or cleanup already happened. Preserve its receipts so
             # explicit retry repairs only GitHub without another worker run.
             with self.flows.locked(plan.flow_id) as context:
@@ -371,7 +372,7 @@ class ResultApplication:
                 result_store_tx.skip_remaining(job_id, failure or plan.error or "result failed")
             if not jobs_tx.complete_persisted_result(job_id, state):
                 raise ResultPending("result has not reached its atomic completion boundary")
-            if state is JobState.FAILED and current.kind in {JobKind.INITIAL, JobKind.CODING, JobKind.REVISION}:
+            if state is JobState.FAILED and current.kind in {JobKind.INITIAL, JobKind.CODING}:
                 ActivityStore(tx).append(flow.id, _coding_failure(current, tx.now()))
             if current.attempt_id == flow.current_attempt_id:
                 # Even a failed INITIAL retains its checkout. Explicit finalization
@@ -416,7 +417,7 @@ class ResultApplication:
         if flow.state in TERMINAL_STATES or job.attempt_id != flow.current_attempt_id:
             return self._retired_plan(job, base.attempt_id)
         # Bind failed results to their review batch too, before handling the terminal kind.
-        batch = reviews_tx.for_job(job) if job.kind is JobKind.REVISION else None
+        batch = reviews_tx.batch_for_job(job) if job.continues_pr else None
         if batch is not None:
             base = base.model_copy(update={"batch_id": batch.id})
         delivery = attempt.delivery if attempt else None
@@ -430,19 +431,18 @@ class ResultApplication:
             return failed_plan(base, message.error)
         assert isinstance(message, Succeeded)
         result = message.result
-        if result.kind != job.execution_kind:
+        if execution_result_kind(result) != job.execution_kind:
             raise ValueError("result kind does not match persisted job")
         if attempt is None:
             return failed_plan(base, "result has no current attempt")
         if isinstance(result, WorkspaceInitResult):
             return base
-        if isinstance(result, CodingResult):
+        if isinstance(result, CodingResult) and not job.continues_pr:
             return initial_plan(
                 base, flow, job, attempt, result, tool_calls=ToolCallStore(tx),
                 in_review_label=self.settings.in_review_label, reviewers=self.settings.reviewers,
             )
-        if isinstance(result, RevisionTaskResult):
-            assert batch is not None
+        if isinstance(result, CodingResult):
             return revision_plan(
                 base, flow, job, attempt, batch, result, revision_error,
                 flows=flows_tx, reviews=reviews_tx,
@@ -473,10 +473,10 @@ class ResultApplication:
             state, reason = JobState.FAILED, f"{reason}: {message.error}"
         elif isinstance(message, Succeeded):
             result = message.result
-            if result.kind != job.execution_kind:
+            if execution_result_kind(result) != job.execution_kind:
                 raise ValueError("result kind does not match persisted job")
-            if isinstance(result, (CodingResult, RevisionTaskResult)):
-                run = RunUpdate(kind=result.kind, session_id=result.session_id,
+            if isinstance(result, CodingResult):
+                run = RunUpdate(session_id=result.session_id,
                                 exit_code=result.exit_code)
                 if result.exit_code != 0:
                     state = JobState.FAILED
@@ -505,14 +505,13 @@ class ResultApplication:
             attempt = attempts_tx.get_attempt(plan.attempt_id)
             if attempt is None:
                 raise ValueError("result attempt disappeared")
-            if not retired and (plan.run.kind == "coding" or (
-                plan.run.session_id is not None and not failure and plan.state is JobState.DONE
-            )):
+            if not retired and plan.run.session_id and attempt.codex_session_id in (None, plan.run.session_id):
                 attempt.codex_session_id = plan.run.session_id
-                if plan.revision is not None:
-                    attempt.session_generation = plan.revision.session_generation
-                    assert plan.revision.output is not None
-                    attempt.last_revision_summary = plan.revision.output.summary
+                if plan.state is JobState.DONE and not failure:
+                    attempt.awaiting_input = plan.input_request is not None
+                if plan.pr_turn is not None:
+                    assert plan.pr_turn.output is not None
+                    attempt.last_revision_summary = plan.pr_turn.output.summary
                 attempts_tx.update_attempt(attempt)
         if retired:
             return
@@ -548,7 +547,8 @@ class ResultApplication:
             if current is None or current.version != plan.delivery.version:
                 raise ResultPending("delivery version changed before result commit")
             if plan.input_request is not None:
-                current.state, current.head_sha = plan.delivery.state, plan.delivery.head_sha
+                current.state = plan.delivery.state
+                current.head_sha = plan.delivery.head_sha
                 current.version += 1
                 attempts_tx.update_delivery(current)
                 now = tx.now()
@@ -557,10 +557,10 @@ class ResultApplication:
                     attempt_id=job.attempt_id, author="Agent", title="待处理", body=plan.input_request,
                     occurred_at=now, updated_at=now, metadata={"job_id": job.id},
                 ))
-            elif plan.revision is not None:
-                if plan.revision_purpose == "revise":
-                    current.head_sha = plan.revision.commit_sha
-                    current.base_branch = frozen_revision(job).base_branch
+            elif plan.pr_turn is not None:
+                if job.coding_purpose == "code":
+                    current.head_sha = plan.pr_turn.commit_sha
+                    current.base_branch = JobStore.frozen_coding(job).base_branch
                     current.version += 1
                     attempts_tx.update_delivery(current)
             else:
@@ -572,7 +572,7 @@ class ResultApplication:
             consumed = plan.consumed
             batch_state = plan.batch_state
             addressed_by = None
-            if plan.revision is not None:
+            if plan.pr_turn is not None:
                 records = result_store_tx.list_effects(plan.job_id)
                 blocked = {(f.item_id, f.version) for r in records
                            if isinstance(r.payload, ThreadReplyEffect)
@@ -580,14 +580,11 @@ class ResultApplication:
                            for f in r.payload.feedback_refs}
                 consumed = [f for f in consumed if (f.item_id, f.version) not in blocked]
                 if any(r.receipt is not None and r.receipt.pending_reason for r in records):
-                    if plan.revision_purpose == "answer":
+                    if job.coding_purpose == "answer":
                         consumed = []
                     batch_state = BatchState.WAITING
-                assert plan.revision.commit_sha is not None
-                assert plan.delivery is not None and plan.delivery.head_sha is not None
-                head = (frozen_revision(job).expected_head_sha if plan.revision_purpose == "answer"
-                        else plan.revision.commit_sha)
-                addressed_by = (head, job.id)
+                assert plan.addressed_sha is not None
+                addressed_by = (plan.addressed_sha, job.id)
             reviews_tx.complete(plan.batch_id, batch_state, consumed, addressed_by=addressed_by)
 
     @staticmethod
@@ -611,7 +608,7 @@ class ResultApplication:
             return
         if flow.state is FlowState.ARCHIVED and job.kind is not JobKind.ARCHIVE:
             return
-        if job.kind is JobKind.CODING and plan.delivery is not None and plan.input_request is None:
+        if job.kind is JobKind.CODING and not job.continues_pr and plan.delivery is not None and plan.input_request is None:
             delivery = self.attempts.get_delivery(flow.id)
             if delivery is None:
                 raise ValueError(f"flow {flow.id} has no delivery")

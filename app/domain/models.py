@@ -32,7 +32,7 @@ from app.domain.attempts import (  # noqa: F401 -- public model imports
 )
 from app.domain.delivery_models import DeliveryReceipt
 from app.domain.inference_models import FailureCode, InferenceCapability, InferenceJob
-from app.domain.jobs import JobKind, JobState
+from app.domain.jobs import CodingPurpose, JobKind, JobState
 
 # --------------------------------------------------------------------------- 枚举
 
@@ -249,6 +249,21 @@ class Job(BaseModel):
         return self
 
     @property
+    def coding_purpose(self) -> CodingPurpose | None:
+        """Use the frozen assignment after dispatch and the queued intent before it."""
+        if self.kind is not JobKind.CODING:
+            return None
+        payload = self.payload or {}
+        purpose = payload.get("coding", payload).get("purpose", "code")
+        if purpose not in ("code", "answer"):
+            raise ValueError(f"invalid coding purpose: {purpose!r}")
+        return purpose
+
+    @property
+    def continues_pr(self) -> bool:
+        return self.kind is JobKind.CODING and (self.payload or {}).get("pr_number") is not None
+
+    @property
     def execution_kind(self) -> str:
         """Discriminator used in worker execution receipts."""
         return "workspace_init" if self.kind is JobKind.INITIAL else self.kind.value
@@ -433,13 +448,12 @@ class DeferredComment(FeedbackRef):
     reason: str
 
 
-class RevisionCodingOutput(BaseModel):
-    """codex 修订 run 的结构化产出。见 docs/architecture/review-loop.md §B.4。"""
+class CodingOutput(BaseModel):
+    """Agent-authored outcome for one coding turn."""
 
     model_config = ConfigDict(extra="forbid")
 
     summary: str = Field(min_length=1)
-    vcs_backend_used: VcsKind
     addressed: list[AddressedComment]
     deferred: list[DeferredComment]
-    needs_clarification: list[str]
+    input_request: str | None = Field(default=None, min_length=1, max_length=4000)

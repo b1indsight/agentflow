@@ -12,10 +12,10 @@ import pytest
 from pydantic import SecretStr
 
 from app.contracts.conversation import ConversationFailure, HistoryQuery
+from app.contracts.turn_content import render_turn_message
 from app.domain.models import CodingExecutionContext, GitHubCapability
 from app.worker.amp import AmpCodingAgent, AmpProcessResult, amp_environment
 from app.worker.execution.git_identity import configure_git_identity
-from app.worker.execution.prompts import build_revision_retry_prompt
 from tests.flow_fixtures import PNG_IMAGE
 
 THREAD = "T-01a15d70-eb3d-722c-9f6d-563dd65eb0a8"
@@ -215,7 +215,7 @@ async def test_amp_uses_current_capabilities_and_raw_caller_schema(monkeypatch, 
     monkeypatch.setattr("app.worker.amp.github_environment", github)
     monkeypatch.setattr(AmpCodingAgent, "run_process", staticmethod(execute))
     agent = AmpCodingAgent(trusted_host=True)
-    result = (await agent.resume(THREAD, build_revision_retry_prompt("retry", "task"), cwd=tmp_path, output_schema=schema, context=context,
+    result = (await agent.resume(THREAD, render_turn_message("retry", "task"), cwd=tmp_path, output_schema=schema, context=context,
                                  model=model, effort=effort)
               if resume else await agent.start("task", tmp_path, output_schema=schema, context=context,
                                               model=model, effort=effort))

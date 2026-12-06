@@ -971,7 +971,7 @@ for (const width of [1440, 390]) {
     ).toBe(true);
   });
 
-  test(`closing Flow accepts notes but archived Flow rejects input at ${width}px`, async ({
+  test(`closing and archived Flows disable input at ${width}px`, async ({
     page,
   }) => {
     await page.setViewportSize({ width, height: 900 });
@@ -1018,20 +1018,17 @@ for (const width of [1440, 390]) {
     let writes = 0;
     await page.route("**/api/flows/42/agent-tasks", (route) => {
       writes++;
-      expect(route.request().postDataJSON().instruction).toBe("记录收尾事项");
       return route.fulfill({ json: current });
     });
     await page.goto("/#flow/42/conversation");
     const composer = page.getByRole("form", { name: "与 Agent 交流" });
     const input = composer.getByRole("textbox");
-    await expect(input).toHaveAccessibleName("收尾留言");
+    await expect(input).toBeDisabled();
     await expect(
       page.getByRole("listitem").filter({ hasText: "下一步使用哪个分支？" }),
     ).toBeVisible();
     await expect(page.getByText(failure)).toBeVisible();
-    await input.fill("记录收尾事项");
-    await input.press("Control+Enter");
-    await expect(composer.getByRole("status")).toContainText("已记录");
+    await expect(composer.locator('button[type="submit"]')).toBeDisabled();
     await composer.screenshot({
       path: `../../../.amp/in/artifacts/active-flow-input-${width}-finalizing.png`,
     });
@@ -1039,7 +1036,7 @@ for (const width of [1440, 390]) {
     await page.reload();
     await expect(input).toBeDisabled();
     await expect(composer.locator('button[type="submit"]')).toBeDisabled();
-    expect(writes).toBe(1);
+    expect(writes).toBe(0);
     await composer.screenshot({
       path: `../../../.amp/in/artifacts/active-flow-input-${width}-archived.png`,
     });

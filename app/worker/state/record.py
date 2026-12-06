@@ -4,19 +4,34 @@ from __future__ import annotations
 
 from typing import Annotated, Literal, Self
 
-from pydantic import BeforeValidator, Field, StrictInt, TypeAdapter, model_validator
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    Field,
+    JsonValue,
+    StrictInt,
+    TypeAdapter,
+    model_validator,
+)
 
 from app.contracts.protocol import (
     ArchiveTask,
     ExecutionStopped,
     ProtocolModel,
-    RevisionExecutionRecord,
     TerminalPayload,
-    terminal_digest,
+    matches_terminal_digest,
 )
 from app.domain.models import CodingBackend, WorkspaceBinding
 
 _INTEGER = TypeAdapter(StrictInt)
+
+
+class AgentInvocationRecord(BaseModel, extra="forbid"):
+    mode: Literal["start", "resume", "fallback"]
+    session_id: str | None
+    exit_code: int
+    failure: str | None = None
+    after_push_expiry: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class ExecutionRecord(ProtocolModel):
@@ -30,9 +45,10 @@ class ExecutionRecord(ProtocolModel):
     state: Literal["received", "started", "succeeded", "failed"]
     result_digest: str | None = None
     terminal: TerminalPayload | None = None
+    acknowledged_terminal: dict[str, JsonValue] | None = None
     revision_phase: Literal["resume", "fallback"] | None = None
     fallback_consumed: bool = False
-    invocations: list[RevisionExecutionRecord] = Field(default_factory=list)
+    invocations: list[AgentInvocationRecord] = Field(default_factory=list)
     archive_task: ArchiveTask | None = None
     root_identity: tuple[str, int, int]
     acknowledged: bool = False
@@ -73,11 +89,18 @@ class ExecutionRecord(ProtocolModel):
         if self.terminal is not None and (
             (self.terminal.job_id, self.terminal.assignment_token)
             != (self.job_id, self.assignment_token)
-            or terminal_digest(self.terminal) != self.result_digest
+            or not matches_terminal_digest(self.terminal, self.result_digest)
             or self.terminal.type != self.state
         ):
             raise ValueError("journal result does not match its assignment, state or digest")
-        if self.terminal is None and (
+        if self.acknowledged_terminal is not None:
+            receipt = self.acknowledged_terminal
+            if ((not self.acknowledged and self.stopped is None) or self.terminal is not None or self.state != "succeeded"
+                    or receipt.get("type") != self.state or receipt.get("job_id") != self.job_id
+                    or receipt.get("assignment_token") != self.assignment_token
+                    or not matches_terminal_digest(receipt, self.result_digest)):
+                raise ValueError("acknowledged terminal does not match its settled execution")
+        elif self.terminal is None and (
             self.result_digest is not None or self.state in {"succeeded", "failed"}
         ):
             raise ValueError("terminal journal evidence is missing")

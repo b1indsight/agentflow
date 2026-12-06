@@ -286,7 +286,7 @@ async def test_observed_review_then_authorized_submission_preserves_request_chan
     assert ingest(store, flow, update, "authorized-submitted")
     assert store.reviews.pending(flow.id)[0].signal == "request_changes"
     clock.now += timedelta(seconds=16)
-    assert settle(store)[0].kind.value == "revision"
+    assert settle(store)[0].kind.value == "coding"
 
 
 @pytest.mark.parametrize("webhook_body", ["Change old code", "/flow stop"], ids=["edited", "unchanged"])
@@ -331,7 +331,7 @@ def test_blank_authorized_signal_stays_with_bounded_text_batch(store, review_flo
                                     signal="request_changes" if identity == 1 else "discussion"), str(identity))
     ingest(store, flow, feedback(clock, 61, kind=ReviewItemKind.CONVERSATION), "text")
     jobs = claim(store, clock)
-    assert len(jobs) == 1 and jobs[0].kind is JobKind.REVISION
+    assert len(jobs) == 1 and jobs[0].kind is JobKind.CODING
     assert {item.github_id for item in batch_for(store, jobs[0]).feedback} >= {1, 61}
 
 

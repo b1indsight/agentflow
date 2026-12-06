@@ -69,9 +69,9 @@ async def triage_review(
             return
         reviews_tx.record_decision(batch, decision.model_copy(update={"verdict": verdict}))
         if verdict.verdict in {Verdict.ANSWER, Verdict.REVISE}:
-            job = jobs_tx.enqueue_job(locked.flow, JobKind.REVISION,
-                {"batch_id": batch.id, "instruction": verdict.instruction,
-                 "purpose": verdict.verdict.value})
+            job = jobs_tx.enqueue_job(locked.flow, JobKind.CODING,
+                {"pr_number": context.pr_number, "instruction": verdict.instruction,
+                 "purpose": "answer" if verdict.verdict is Verdict.ANSWER else "code"})
             reviews_tx.advance(batch.id, job)
         else:
             reviews_tx.complete(batch.id,

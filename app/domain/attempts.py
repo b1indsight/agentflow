@@ -59,6 +59,7 @@ class Attempt(BaseModel):
     flow_id: int
     coding_agent: CodingBackend | None = None
     delivery: FlowDelivery | None = None
+    awaiting_input: bool = False
     codex_session_id: str | None = None
     session_generation: int = 0
     last_revision_summary: str = ""

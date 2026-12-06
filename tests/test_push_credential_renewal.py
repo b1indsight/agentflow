@@ -92,7 +92,7 @@ async def test_long_running_job_receives_usable_scoped_secret(store, prepared_in
 
 async def test_started_revision_can_renew(store, completed_open_initial, server_runtime):
     flow, _, _, _, _ = completed_open_initial
-    revision = enqueue_job(store, flow.id, JobKind.REVISION)
+    revision = enqueue_job(store, flow.id, JobKind.CODING)
     job = store.assignments.assign_job("worker-a", "revision", "epoch")
     assert job.id == revision.id
     runtime = server_runtime()

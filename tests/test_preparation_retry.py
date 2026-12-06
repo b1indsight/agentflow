@@ -5,7 +5,7 @@ from datetime import timedelta
 
 import pytest
 
-from app.contracts.protocol import AssignmentArguments, Failed, RevisionTask
+from app.contracts.protocol import AssignmentArguments, CodingTask, Failed
 from app.contracts.receipts import decode_result_inbox
 from app.controler.workflow.lifecycle import pause_delivery
 from app.controler.workflow.preparation import PreparationStale
@@ -111,7 +111,7 @@ async def test_transient_read_requeues_and_recovers_without_a_revision_cycle(sto
     prepared = await preparation._prepare_assignment(retry, "retry")
     assert (
         isinstance(prepared, AssignmentArguments)
-        and isinstance(prepared.task, RevisionTask)
+        and isinstance(prepared.task, CodingTask)
         and prepared.secret is not None
     )
     assert prepared.secret.push.repository == prepared.task.repo

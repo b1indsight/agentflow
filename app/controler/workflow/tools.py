@@ -62,7 +62,7 @@ class FlowToolService:
             job = JobStore(tx).get_job(args.job_id)
             flow = (
                 FlowStore(tx).get_flow(job.required_flow_id)
-                if job is not None and job.kind is JobKind.CODING else None
+                if job is not None and job.kind is JobKind.CODING and not job.continues_pr else None
             )
             if (
                 job is None or job.started_at is None or job.result_received_at is not None
@@ -134,6 +134,7 @@ class FlowToolService:
         if (
             job is None
             or job.kind is not JobKind.CODING
+            or job.continues_pr
             or job.flow_id != flow.id
             or job.attempt_id != arguments.attempt_id
             or flow.current_attempt_id != arguments.attempt_id

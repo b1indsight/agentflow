@@ -8,7 +8,6 @@ from typing import Literal
 from psycopg.rows import class_row
 from psycopg.types.json import Jsonb
 
-from app.contracts.protocol import RevisionTask
 from app.domain.context_models import MAX_DISCUSSIONS, ReviewContext
 from app.domain.judge_models import JudgeDecision
 from app.domain.models import (
@@ -279,7 +278,9 @@ class ReviewStore(Repository):
                 tx, flow = context.database, context.flow
                 if flow is None:
                     continue
-                if not flow.accepts(JobKind.REVISION):
+                if flow.state in {FlowState.RUNNING, FlowState.QUEUED} and JobStore(tx).has_active_job(flow.id):
+                    continue
+                if not flow.accepts(JobKind.CODING):
                     # A blocked result may still need its frozen review batch to repair
                     # effects. Finalizing retires reviews, never its archive job.
                     if flow.state in {FlowState.FINALIZING, FlowState.ARCHIVED}:
@@ -292,8 +293,10 @@ class ReviewStore(Repository):
 
     def _claim(self, flow: Flow) -> ReviewBatch | None:
         flow_id, attempt_id = flow.id, flow.current_attempt_id
-        delivery = AttemptStore(self._db).get_delivery(flow_id)
-        if attempt_id is None or delivery is None or delivery.state is not DeliveryState.OPEN:
+        if attempt_id is None:
+            return None
+        attempt = AttemptStore(self._db).get_current_attempt(flow)
+        if attempt.awaiting_input or attempt.delivery is None or attempt.delivery.state is not DeliveryState.OPEN:
             return None
         with self._db.connection() as connection:
             due = connection.execute(
@@ -316,8 +319,8 @@ class ReviewStore(Repository):
             )
             batch = self.create_batch(flow, trigger=decision.trigger, feedback=feedback)
             if decision.instruction is not None:
-                job = JobStore(self._db).enqueue_job(flow, JobKind.REVISION,
-                    {"batch_id": batch.id, "instruction": decision.instruction, "purpose": "revise"})
+                job = JobStore(self._db).enqueue_job(flow, JobKind.CODING,
+                    {"pr_number": attempt.delivery.required_pr_number, "instruction": decision.instruction, "purpose": "code"})
                 self.advance(batch.id, job)
             return self.get_batch(batch.id)
 
@@ -364,7 +367,7 @@ class ReviewStore(Repository):
                     " JOIN attempts a ON a.id=b.attempt_id"
                     " WHERE b.state='ready' AND b.job_id IS NULL AND f.state IN ('queued','running','review')"
                     " AND f.archive_reason IS NULL"
-                    " AND b.attempt_id=f.current_attempt_id AND a.delivery_state='open' ORDER BY b.id"
+                    " AND b.attempt_id=f.current_attempt_id AND a.delivery_state='open' AND NOT a.awaiting_input ORDER BY b.id"
                 )
                 .fetchall()
             )
@@ -376,7 +379,7 @@ class ReviewStore(Repository):
         fresh = self.get_batch(batch.id)
         return (
             flow is not None
-            and flow.accepts(JobKind.REVISION)
+            and flow.accepts(JobKind.CODING)
             and flow.current_attempt_id == batch.attempt_id
             and delivery is not None
             and delivery.state is DeliveryState.OPEN
@@ -397,15 +400,18 @@ class ReviewStore(Repository):
             raise ValueError(f"review batch {batch_id} does not exist")
         return batch
 
+    def batch_for_job(self, job: Job) -> ReviewBatch | None:
+        """Look up the batch currently assigned to this job under its attempt."""
+        with self._db.connection() as conn:
+            return conn.cursor(row_factory=class_row(ReviewBatch)).execute(
+                f"SELECT {_BATCH_COLUMNS} FROM review_batches b"
+                " WHERE b.job_id=%s AND b.flow_id=%s AND b.attempt_id=%s",
+                (job.id, job.flow_id, job.attempt_id),
+            ).fetchone()
+
     def for_job(self, job: Job) -> ReviewBatch:
-        """Verify that this job, rather than an earlier stage or retry, owns the batch."""
-        batch_id = (job.payload or {}).get("batch_id")
-        if type(batch_id) is not int:
-            raise ValueError(
-                f"review job {job.id} has no frozen batch"
-            )
-        batch = self.get_batch(batch_id)
-        if batch.flow_id != job.flow_id or batch.job_id != job.id:
+        batch = self.batch_for_job(job)
+        if batch is None:
             raise ValueError("review job does not own its batch")
         return batch
 
@@ -487,8 +493,8 @@ class ReviewStore(Repository):
 
     def started(self, job: Job) -> bool:
         """Record model relay once per job stage; return whether this is its first Started."""
-        batch = self.for_job(job)
-        if batch.state is BatchState.PROCESSING:
+        batch = self.batch_for_job(job)
+        if batch is None or batch.state is BatchState.PROCESSING:
             return False
         if batch.state is not BatchState.READY:
             raise ValueError("cannot start an inactive review batch")
@@ -560,22 +566,13 @@ class ReviewStore(Repository):
 
     def retry(self, previous: Job, replacement: Job) -> None:
         """An explicit retry reuses its frozen inputs and preserves later buffered versions."""
-        batch = self.for_job(previous)
+        batch = self.batch_for_job(previous)
+        if batch is None:
+            return
         self.advance(batch.id, replacement)
         frozen = {(f.item_id, f.version) for f in batch.feedback}
         if any((f.item_id, f.version) not in frozen for f in self.pending(batch.flow_id)):
             self._touch(batch.flow_id, 0)
-
-    def freeze_revision(self, job: Job, task: RevisionTask) -> RevisionTask:
-        """Persist the non-secret assignment before dispatch under the workflow lock."""
-        self.for_job(job)
-        if job.payload is not None and job.payload.get("revision") is not None:
-            return RevisionTask.model_validate(job.payload["revision"])
-        payload = {**(job.payload or {}), "revision": task.model_dump(mode="json")}
-        with self._db.connection() as connection:
-            connection.execute("UPDATE jobs SET payload=%s WHERE id=%s", (Jsonb(payload), job.id))
-        job.payload = payload
-        return task
 
     def complete(
         self,

@@ -24,6 +24,7 @@ from app.persistence.schema import (
     BASE_BRANCH_UPGRADE,
     COLUMN_ADDITIONS,
     DISPATCH_NOTIFY,
+    REVIEW_BATCH_JOB_INDEX,
     SCHEMAS,
 )
 
@@ -104,6 +105,8 @@ def _pending_schema_updates(connection: Connection[Row], relations: dict[str, st
         ).fetchall() == [{"version": 3}]:
             require_worker_key(connection)
             updates = [ddl for column, ddl in COLUMN_ADDITIONS.items() if column not in columns]
+            if "ux_review_batch_job" not in relations:
+                updates.append(REVIEW_BATCH_JOB_INDEX)
             if ("flows", "base_branch") not in columns or connection.execute(
                 "SELECT 1 FROM pg_attribute WHERE attrelid='flows'::regclass AND attname='base_branch'"
                 " AND NOT attisdropped AND NOT attnotnull"
@@ -118,7 +121,8 @@ def _pending_schema_updates(connection: Connection[Row], relations: dict[str, st
                     " ADD CONSTRAINT workers_coding_agent_check CHECK (coding_agent IN ('codex','amp','agy'))"
                 )
             if connection.execute(
-                "SELECT 1 WHERE strpos(pg_get_viewdef('console_facts'::regclass), quote_literal('awaiting_input')) = 0"
+                "SELECT 1 WHERE strpos(pg_get_viewdef('console_facts'::regclass), 'a.awaiting_input') = 0"
+                " OR strpos(pg_get_viewdef('console_facts'::regclass), quote_literal('awaiting_input')) = 0"
                 " OR strpos(pg_get_viewdef('console_facts'::regclass), 'effect_failed') = 0"
                 " OR strpos(pg_get_viewdef('console_facts'::regclass), 'prerequisite') > 0"
                 " OR NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid='console_flows'::regclass"

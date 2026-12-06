@@ -96,7 +96,7 @@ async def test_open_pr_prepares_and_replays_without_remote_delivery(
 async def test_open_pr_after_merge_cannot_restore_opening_delivery(store, completed_open_initial):
     # A still-running execution can emit a tool call after the merge webhook retires coding.
     flow, subject, github, request, _ = completed_open_initial
-    job = enqueue_job(store, flow.id, JobKind.REVISION)
+    job = enqueue_job(store, flow.id, JobKind.CODING)
     replacement = store.assignments.assign_job("worker-a", "later-token", "epoch")
     assert replacement is not None and replacement.id == job.id
     assert store.assignments.start_assignment(
@@ -244,6 +244,7 @@ async def test_open_pr_retry_reuses_prepared_or_bound_delivery(store, prepared_i
         assert response.result.status == "prepared"
     assert store.attempts.get_delivery(flow.id) == before
     assert store.tool_calls.get(conflicting.arguments.call_id).response == response.result
+    assert store.tool_calls.for_delivery(conflicting.arguments.job_id, response.result).response == response.result
     assert github.opened == []
 
 

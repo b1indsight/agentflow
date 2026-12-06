@@ -9,7 +9,6 @@ from app.contracts.protocol import (
     CodingResult,
     CodingTask,
     Registered,
-    RevisionTask,
     StopAccepted,
     Succeeded,
     parse_server_message,
@@ -116,7 +115,7 @@ async def test_modern_merge_stops_original_worker_before_reusing_only_its_genera
         journal.record_received(AssignmentArguments(
             job_id=job.id, flow_id=flow.id, assignment_token=job.assignment_token,
             workspace=binding.slot_id, generation=binding.generation,
-            task=RevisionTask.model_validate(job.payload["revision"]),
+            task=CodingTask.model_validate(job.payload["coding"]),
         ))
         started, cancelled = asyncio.Event(), asyncio.Event()
 

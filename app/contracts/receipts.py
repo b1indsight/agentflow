@@ -27,7 +27,7 @@ from app.contracts.protocol import (
     MissingExecution,
     ProtocolModel,
     Succeeded,
-    terminal_digest,
+    matches_terminal_digest,
 )
 
 _JSON = TypeAdapter(dict[str, JsonValue])
@@ -137,7 +137,7 @@ def decode_result_inbox(
     if (
         terminal.job_id != job_id
         or (terminal.assignment_token != assignment_token and not control_token)
-        or terminal_digest(terminal) != result_digest
+        or not matches_terminal_digest(terminal, result_digest)
     ):
         raise ValueError("result inbox does not match its assignment or digest")
     return inbox

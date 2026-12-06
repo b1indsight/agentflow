@@ -6,7 +6,6 @@ import subprocess
 from datetime import timedelta
 
 import pytest
-from psycopg.types.json import Jsonb
 from pydantic import SecretStr
 from pydantic_core import SchemaValidator, core_schema
 
@@ -474,7 +473,7 @@ async def test_initial_failure_after_open_pr_request_has_no_github_pr_side_effec
 @pytest.mark.parametrize("stage,detail,reason", [
     ("workspace", "unregistered workspace unexpectedly exists",
      "（exit=65，阶段=workspace）：unregistered workspace unexpectedly exists"),
-    ("push", "remote branch is missing", "（exit=65，阶段=push）：remote branch is missing"),
+    ("push", "local commit does not match the remote branch", "（exit=65，阶段=push）：local commit does not match the remote branch"),
     ("execution", "Amp: no new stdout/stderr for 1200s; execution timed out",
      "（exit=65，阶段=execution）：Amp: no new stdout/stderr for 1200s; execution timed out"),
     ("execution", "Agy: no new stdout/stderr for 30s; execution timed out",
@@ -507,8 +506,7 @@ async def test_initial_failure_keeps_diagnostics_local(store, prepared_initial, 
     assert "ignored raw message" not in failure.body and "[REDACTED]" not in failure.body
 
 
-@pytest.mark.parametrize("version", [1, 14, 15])
-async def test_recovery_applies_unassigned_control_failure_without_rewriting_inbox(store, version):
+async def test_recovery_applies_unassigned_control_failure_without_rewriting_inbox(store):
     # Preparation can fail before assignment; only a control failure may use the sentinel token.
     flow = store.flows.create_flow("owner/control", 1, 42)
     job = enqueue_job(store, flow.id, JobKind.INITIAL)
@@ -519,14 +517,6 @@ async def test_recovery_applies_unassigned_control_failure_without_rewriting_inb
         with tx.connection() as connection:
             connection.execute("UPDATE jobs SET state='running' WHERE id=%s", (job.id,))
         tx.jobs.record_control_result(job.id, terminal, terminal.error)
-        if version != 1:
-            payload = {
-                "protocol_version": version,
-                "connection_epoch": "control",
-                **terminal.model_dump(mode="json"),
-            }
-            with tx.connection() as connection:
-                connection.execute("UPDATE jobs SET result_payload=%s WHERE id=%s", (Jsonb(payload), job.id))
     accepted = store.jobs.get_job(job.id)
     github = RecordingGitHub()
     subject = coordinator(store, github)

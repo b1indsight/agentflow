@@ -62,7 +62,7 @@ scrape_configs:
 | metrics_snapshot_age_seconds | gauge | 距上次成功采集的秒数；从未成功则从进程启动计算 |
 | metrics_snapshot_errors_total | counter | 本进程后台采集失败次数 |
 
-kind 只允许 initial/triage/revision/answer/archive，历史未知值归入 other；状态 label 亦为有限集合。
+kind 只允许 initial/coding/archive/inference，历史未知值归入 other；状态 label 亦为有限集合。
 执行统计使用持久 gauge 而非进程 Histogram：重复恢复不会增加记录，进程重启不丢历史；清理
 job 数据会降低 gauge，不对其直接使用 counter 的 rate/increase。它衡量 serve 收到结果的时刻，
 包含网络延迟，不能当作纯模型耗时。counter 在进程重启时归零，可用 rate/increase。
