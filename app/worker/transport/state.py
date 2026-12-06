@@ -31,7 +31,6 @@ from app.contracts.protocol import (
     InitialTaskResult,
     Inventory,
     InventoryPage,
-    PayloadValidationError,
     ProtocolError,
     ProvisionResult,
     RecoveryRejected,
@@ -602,28 +601,8 @@ class WorkerStateCallbacks:
             raise WorkerProtocolError("invalid payload has no established connection authority")
 
         async def respond() -> None:
-            # A malformed reply fails its caller. Durable items need no decision here: the
-            # server sees the validation error and requires recovery for what it sent.
-            for item in message.payload:
-                if isinstance(item, ToolResult):
-                    await self.routes.reject_reply(
-                        item, "invalid tool response; remote effect outcome unknown"
-                    )
-            await self.session.send(
-                WorkerMessage(
-                    **message_header(self.session.epoch),
-                    control=None,
-                    payload=[
-                        ValidationErrorResult(
-                            **result_header(item.message_id),
-                            method=item.method,
-                            error=PayloadValidationError(
-                                code="validation_error", message="message payload failed validation"
-                            ),
-                        )
-                        for item in message.payload
-                    ],
-                )
-            )
+            await self.session.send(await self.routes.validation_reply(
+                message, WorkerMessage, reason="invalid tool response; remote effect outcome unknown",
+            ))
 
         return respond

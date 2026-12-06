@@ -46,7 +46,7 @@ class Gateway[Incoming: Message, Outgoing: Message]:
         """Mount the dispatcher and drive admission independently of connection-owned reactions."""
         registration = None
         code = 1000
-        routes = Dispatcher[Incoming]()
+        routes = Dispatcher[Incoming](session.record_peer_activity)
         failed: Callable[[Exception], Awaitable[int]] | None = None
         disconnected: Callable[[Exception], Awaitable[None]] | None = None
         cleanup = ExitStack()

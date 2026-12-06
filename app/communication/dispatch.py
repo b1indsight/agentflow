@@ -13,12 +13,17 @@ from app.communication.reactions import Reaction, Ready
 from app.contracts.protocol import (
     CancelJob,
     Message,
+    PayloadValidationError,
     ProvisionResult,
     RepositoryDemand,
+    ServerMessage,
     ToolCall,
     ToolResult,
     ValidationErrorResult,
+    WorkerMessage,
+    message_header,
     reaction_job,
+    result_header,
 )
 from app.contracts.validation import RejectedMessage
 
@@ -45,14 +50,15 @@ class Dispatcher[Incoming: Message]:
     owner. Every envelope uses the same dispatch and correlation path.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, record_activity: Callable[[], None] | None = None) -> None:
+        self._record_activity = record_activity
         self._callbacks: dict[str, Callable[[ToolCall, Incoming], Awaitable[None]]] = {}
         self._replies: dict[str, ReplyReceiver[Incoming]] = {}
         self._before_wait: list[Callable[[], Awaitable[None]]] = []
         self._configured = False
         self._frozen = False
         self.opened: Callable[[], Awaitable[None]]
-        self.message_scope: Callable[[Incoming], AbstractAsyncContextManager[None]]
+        self.message_scope: Callable[[Incoming], AbstractAsyncContextManager[bool | None]]
         self.unmatched_reply: Callable[[ToolResult, Incoming], Awaitable[None]]
         self.validation_error: Callable[[ValidationErrorResult, Incoming], Awaitable[None]]
         self.published: Callable[[], None] | None = None
@@ -137,6 +143,21 @@ class Dispatcher[Incoming: Message]:
         await entry.on_rejected(reason)
         return True
 
+    async def validation_reply[Envelope: (ServerMessage, WorkerMessage)](
+        self, message: RejectedMessage, envelope: type[Envelope], *, reason: str = "message payload failed validation",
+    ) -> Envelope:
+        """Fail temporary callers and acknowledge each item in an authorized rejected batch."""
+        for item in message.payload:
+            if isinstance(item, ToolResult):
+                await self.reject_reply(item, reason)
+        return envelope(
+            **message_header(message.connection_epoch), control=None,
+            payload=[ValidationErrorResult(
+                **result_header(item.message_id), method=item.method,
+                error=PayloadValidationError(code="validation_error", message="message payload failed validation"),
+            ) for item in message.payload],
+        )
+
     def forget_reply(self, message_id: str) -> None:
         self._replies.pop(message_id, None)
 
@@ -172,7 +193,7 @@ class Dispatcher[Incoming: Message]:
         self,
         *,
         opened: Callable[[], Awaitable[None]],
-        message_scope: Callable[[Incoming], AbstractAsyncContextManager[None]],
+        message_scope: Callable[[Incoming], AbstractAsyncContextManager[bool | None]],
         unmatched_reply: Callable[[ToolResult, Incoming], Awaitable[None]],
         validation_error: Callable[[ValidationErrorResult, Incoming], Awaitable[None]],
         published: Callable[[], None] | None = None,
@@ -228,11 +249,13 @@ class Dispatcher[Incoming: Message]:
                 keys.add(key)
 
         async def react() -> None:
-            async with self.message_scope(message):
+            async with self.message_scope(message) as active:
                 for item, handle in items:
                     if self.before_item is not None:
                         await self.before_item(item, message)
                     await handle()
+            if active and self._record_activity is not None:
+                self._record_activity()
 
         return Reaction(None if fence else frozenset(keys), react)
 

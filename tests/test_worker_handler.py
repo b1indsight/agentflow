@@ -599,7 +599,7 @@ async def test_handler_cleanup_joins_communication_before_presence_and_propagate
 async def test_only_successful_execution_message_refreshes_its_deadline(server_runtime, monkeypatch, fail):
     # A history reply can finish during an execution handler without changing its liveness decision.
     callbacks = server_callbacks(server_runtime(), "worker-1", "epoch")
-    routes = Dispatcher[WorkerMessageUnion]()
+    routes = Dispatcher[WorkerMessageUnion](callbacks.session.record_peer_activity)
     history = ConversationResult(**result_header("1" * 32), method="worker.history", error="query_busy")
 
     callbacks.session.set_receive_timeout(45)
@@ -916,6 +916,24 @@ async def test_split_result_acceptance_orders_same_flow_successor_after_ack(stor
         await callbacks.aclose()
 
 
+async def test_repeated_result_acceptance_checks_identity_before_replaying(server_runtime):
+    callbacks = server_callbacks(server_runtime(), "worker-1", "epoch")
+    callbacks.session.send = AsyncMock(return_value=True)
+    _, accept = terminal_items(Failed(job_id=42, assignment_token="claim", error="failed"))
+    reply = AcceptResultResponse(
+        **result_header(accept.message_id), method=accept.method,
+        result=ResultAcceptance(job_id=42, assignment_token="claim", state="failed"),
+    )
+    await callbacks._send(reply)
+    # An already acknowledged call is answered even after the execution left this connection's queues.
+    await callbacks.on_accept_result(accept, worker_message(accept, epoch="epoch"))
+    assert callbacks.session.send.await_args.args[0].payload == [reply]
+    collision = accept.model_copy(update={"arguments": accept.arguments.model_copy(update={"job_id": 43})})
+    with pytest.raises(ProtocolViolation):
+        await callbacks.on_accept_result(collision, worker_message(collision, epoch="epoch"))
+    assert callbacks.session.send.await_count == 2
+
+
 async def test_result_response_cache_is_bounded_and_idempotent_without_inventory_ack(store, server_runtime):
     callbacks = server_callbacks(server_runtime(), "worker-1", "epoch")
     callbacks.session.send = AsyncMock(return_value=True)
@@ -928,7 +946,7 @@ async def test_result_response_cache_is_bounded_and_idempotent_without_inventory
         await callbacks._send(reply.model_copy(update={"message_id": call_header()["message_id"]}))
         last = callbacks.session.send.call_args_list[-2:]
         assert last[0].args[0].payload == last[1].args[0].payload
-    assert len(callbacks._sent) == MAX_PAYLOAD_ITEMS * 2
+    assert len(callbacks.replies._sent) == MAX_PAYLOAD_ITEMS * 2
 
 
 async def test_recovery_rejection_is_correlated_to_register_before_registered(store, completed_open_initial, server_runtime):

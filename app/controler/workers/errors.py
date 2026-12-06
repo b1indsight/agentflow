@@ -1,5 +1,5 @@
 """Protocol failures shared by worker admission and server business callbacks."""
 
+from app.communication.server_protocol import ProtocolViolation
 
-class ProtocolViolation(RuntimeError):
-    pass
+__all__ = ["ProtocolViolation"]

@@ -11,9 +11,9 @@ from fastapi import WebSocketDisconnect
 from loguru import logger
 from pydantic import ValidationError
 
+from app.communication.server_protocol import ProtocolViolation, protocol_error
 from app.communication.session import Session, SessionClosed, SessionOverflow, Transport
 from app.contracts.protocol import (
-    ProtocolError,
     Register,
     ServerMessage,
     ServerMessageUnion,
@@ -22,7 +22,6 @@ from app.contracts.protocol import (
     parse_worker_message,
 )
 from app.contracts.validation import parse_worker_input
-from app.controler.workers.errors import ProtocolViolation
 from app.domain.inference_models import LOCAL_BUB_WORKER_ID
 
 
@@ -115,19 +114,10 @@ async def serve_worker(
                 event="worker_disconnected", reason_code="connection_lost", worker_id=worker_id
             ).opt(exception=exc).info("")
         except (ProtocolViolation, SessionOverflow, ValidationError) as exc:
-            # Keep handshake mapping aligned with ServerCallbacks' business error mapping.
-            invalid = isinstance(exc, ValidationError)
-            reason = "message failed protocol validation" if invalid else str(exc)
+            error = protocol_error(exc, None)
             close_code = 1008
-            logger.warning("worker protocol violation: {}", reason)
+            logger.warning("worker protocol violation: {}", error.detail)
             try:
-                error = ProtocolError(
-                    **message_header(None),
-                    control="error",
-                    payload=[],
-                    code="invalid_message" if invalid else "protocol_violation",
-                    detail=reason,
-                )
                 if session is None:
                     await socket.send_text(error.model_dump_json())
                 else:

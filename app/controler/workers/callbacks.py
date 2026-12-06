@@ -6,13 +6,12 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 
 from loguru import logger
-from pydantic import ValidationError
 
 from app.communication.dispatch import Dispatcher
 from app.communication.reactions import Ready
-from app.communication.session import Session, SessionOverflow
+from app.communication.server_protocol import ServerProtocol
+from app.communication.session import Session
 from app.contracts.protocol import (
-    MAX_PAYLOAD_ITEMS,
     AcceptResultRequest,
     AcceptResultResponse,
     AcceptStop,
@@ -24,8 +23,6 @@ from app.contracts.protocol import (
     Inventory,
     InventoryPage,
     MissingExecution,
-    PayloadValidationError,
-    ProtocolError,
     RecoveryDecision,
     RecoveryDescriptor,
     RecoveryRejected,
@@ -51,7 +48,6 @@ from app.contracts.protocol import (
     accept_stop_id,
     call_header,
     execution_call_id,
-    message_header,
     result_header,
     stop_call_id,
     stop_receipt_id,
@@ -68,6 +64,7 @@ from app.controler.workers.flow import ServerFlowCallbacks
 from app.controler.workers.inference import WorkerInferenceSlot
 from app.controler.workers.provisioning import WorkspaceProvisioning
 from app.controler.workers.registration import WorkerRegistration
+from app.controler.workers.replies import CriticalReplies
 from app.controler.workers.worker_jobs import WorkerJobSource
 from app.controler.workflow.coordinator import JobCoordinator
 from app.controler.workflow.results import ResultApplication
@@ -121,9 +118,8 @@ class ServerCallbacks:
             database, worker_id, register, self.epoch, heartbeat_interval,
             self._reconcile_reported_executions, self._reject_missing_journal,
         )
-        self.disconnect_reason: str | None = None
-        # Keep recent critical replies for retries and validation errors, not occupancy.
-        self._sent: dict[str, AcceptResultResponse | StopAccepted | RecoveryRejected] = {}
+        self.protocol = ServerProtocol(session, worker_id, retryable=ResultPending)
+        self.replies = CriticalReplies(session.send_payload)
         self._unmatched_error_logged = False
         self._recovery_required = False
         self.renewals = PushCredentialRenewals(
@@ -179,8 +175,8 @@ class ServerCallbacks:
             published=self.on_published,
             poll=self.poll,
             before_item=self.before_item,
-            failed=self.on_failed,
-            disconnected=self.on_disconnected,
+            failed=self.protocol.failed,
+            disconnected=self.protocol.disconnected,
             closed=self.on_closed,
             unrouted=self.flow.on_unrouted,
             rejected=self.on_rejected,
@@ -349,12 +345,7 @@ class ServerCallbacks:
         if message.connection_epoch != self.epoch or isinstance(message, Register):
             raise ProtocolViolation("message does not match the connection epoch")
         if isinstance(message, (Heartbeat, HeartbeatHeaders)):
-            if any(
-                isinstance(reply, StopAccepted)
-                and (reply.result.job_id, reply.result.assignment_token)
-                == (message.job_id, message.assignment_token)
-                for reply in self._sent.values()
-            ):
+            if self.replies.confirmed_stop(message.job_id, message.assignment_token):
                 return True  # An already-built heartbeat batch may outlive its confirmed stop.
             job = self.jobs.get_job(message.job_id)
             if (job is not None and job.state in {JobState.DONE, JobState.FAILED}
@@ -379,7 +370,7 @@ class ServerCallbacks:
         )
 
     @asynccontextmanager
-    async def message_scope(self, message: WorkerMessageUnion) -> AsyncIterator[None]:
+    async def message_scope(self, message: WorkerMessageUnion) -> AsyncIterator[bool]:
         """Capture liveness at entry and renew only after the whole envelope succeeds."""
         # Late validation errors still go to their correlation handler. A completed
         # assignment's heartbeat also keeps its payload, but has no control effects.
@@ -392,11 +383,9 @@ class ServerCallbacks:
         if not stale_errors and not self._validate_control(message):
             refresh = self.should_refresh_deadline(message)
             await self.on_message(message)
-        yield
+        yield refresh
         if self._recovery_required:
             raise ProtocolViolation("critical protocol payload rejected; recovery required")
-        if refresh:
-            self.session.record_peer_activity()
 
     async def on_message(self, message: WorkerMessageUnion) -> None:
         if isinstance(message, Inventory):
@@ -472,6 +461,9 @@ class ServerCallbacks:
             await self.results.apply(job.id)
 
     async def on_accept_result(self, item: AcceptResultRequest, message: WorkerMessageUnion) -> None:
+        if (item.execution() not in self.dispatch.executions and not self._is_stopping(item.arguments.job_id)
+                and await self.replies.replay(item)):
+            return
         job = self._validate_result_call(item)
         if self._is_stopping(job.id):
             self._validate_active(job.id, item.arguments.assignment_token)
@@ -526,13 +518,7 @@ class ServerCallbacks:
         args = item.arguments
         entry = self.dispatch.executions.get((args.job_id, args.assignment_token))
         if entry is None or entry.stop is None or entry.receipt is None:
-            previous = self._sent.get(item.message_id)
-            if (
-                isinstance(previous, StopAccepted)
-                and item.message_id == accept_stop_id(args.receipt_id)
-                and previous.result.model_dump() == args.model_dump(exclude={"receipt_id"})
-            ):
-                await self._send(previous)
+            if await self.replies.replay(item):
                 return
             raise ProtocolViolation("stop acceptance requires an actual validated receipt")
         stop, stopped = entry.stop, entry.receipt
@@ -602,10 +588,7 @@ class ServerCallbacks:
                         entry.awaiting_start = False
                     self.notify_jobs()
                     return
-            sent = next(
-                (item for item in self._sent.values() if item.message_id == error.reply_to), None
-            )
-            if (sent is not None and error.method == sent.method) or (
+            if self.replies.was_rejected(error) or (
                 error.method == "worker.stop"
                 and any(error.reply_to == stop_call_id(stop.fence()) for e in self.dispatch.executions.values() if (stop := e.stop) is not None)
             ):
@@ -623,87 +606,19 @@ class ServerCallbacks:
         self._validate_control(message)
 
         async def respond() -> None:
-            # A malformed reply fails its caller like a rejected call. Durable items need no
-            # decision here: their sender sees the validation error and requires recovery.
-            for item in message.payload:
-                if isinstance(item, ToolResult):
-                    await self.routes.reject_reply(item, "message payload failed validation")
-            await self.session.send(
-                ServerMessage(
-                    **message_header(self.epoch),
-                    control=None,
-                    payload=[
-                        ValidationErrorResult(
-                            **result_header(item.message_id),
-                            method=item.method,
-                            error=PayloadValidationError(
-                                code="validation_error", message="message payload failed validation"
-                            ),
-                        )
-                        for item in message.payload
-                    ],
-                )
-            )
+            await self.session.send(await self.routes.validation_reply(message, ServerMessage))
 
         return respond
 
-    async def on_disconnected(self, error: Exception) -> None:
-        """Keep the transport failure reason for this worker's durable offline record."""
-        self.disconnect_reason = str(error) or type(error).__name__
-        if isinstance(error, SessionOverflow):
-            await self._report_protocol_error("protocol_violation", self.disconnect_reason)
-            return
-        logger.bind(
-            event="worker_disconnected", reason_code="connection_lost", worker_id=self.worker_id
-        ).opt(exception=error).info("")
-
-    async def on_failed(self, error: Exception) -> int:
-        if isinstance(error, ResultPending):
-            self.disconnect_reason = str(error)
-            return 1013
-        if isinstance(error, (ProtocolViolation, ValidationError)):
-            invalid = isinstance(error, ValidationError)
-            self.disconnect_reason = "message failed protocol validation" if invalid else str(error)
-            await self._report_protocol_error(
-                "invalid_message" if invalid else "protocol_violation", self.disconnect_reason,
-            )
-            return 1008
-        raise error
-
-    async def _report_protocol_error(self, code: str, detail: str) -> None:
-        logger.warning("worker protocol violation: {}", detail)
-        try:
-            await self.session.send(ProtocolError(
-                **message_header(self.epoch), control="error", payload=[], code=code, detail=detail,
-            ))
-        except ConnectionError:
-            pass
-
     def on_closed(self) -> None:
-        self.registration.close(self.disconnect_reason)
+        self.registration.close(self.protocol.disconnect_reason)
 
     async def _send(self, item: ServerPayload) -> bool:
-        identity = item.reply_to if isinstance(item, ToolResult) else item.message_id
-        previous = self._sent.get(identity)
-        tracked = isinstance(item, (AcceptResultResponse, StopAccepted, RecoveryRejected))
-        if tracked:
-            if previous is not None:
-                item = previous
-            else:
-                assert isinstance(item, (AcceptResultResponse, StopAccepted, RecoveryRejected))
-                self._sent[identity] = item
-                if len(self._sent) > MAX_PAYLOAD_ITEMS * 2:
-                    self._sent.pop(next(iter(self._sent)))
         try:
-            return await self.session.send_payload(item)
+            return await self.replies.send(item)
         except BaseException:
             if isinstance(item, ToolCall):
-                self.routes.forget_reply(item.message_id)  # Callers bind replies before sending.
-            if tracked:
-                if previous is None:
-                    self._sent.pop(identity, None)
-                else:
-                    self._sent[identity] = previous
+                self.routes.forget_reply(item.message_id)
             raise
 
     def _verify_stored_result(self, job_id: int, token: str) -> tuple[Job, TerminalPayload]:
