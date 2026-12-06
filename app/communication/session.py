@@ -42,6 +42,10 @@ class SessionClosed(ConnectionError):
     """The connection cannot serve this operation; retry belongs to its caller."""
 
 
+class SessionTimeout(TimeoutError):
+    """A deadline owned by this connection expired."""
+
+
 class SessionOverflow(RuntimeError):
     """A peer exceeded bounded inbound buffering; the connection must end."""
 
@@ -132,6 +136,10 @@ class Session[Incoming: Message, Outgoing: Message]:
             async with asyncio.timeout(None) as scope:
                 self._scope = scope
                 yield
+        except TimeoutError as error:
+            if scope.expired():
+                raise SessionTimeout("connection deadline expired") from error
+            raise
         finally:
             self._scope = None
             self._driver = None
@@ -296,10 +304,13 @@ class Session[Incoming: Message, Outgoing: Message]:
                 if self._read_error is not None and not self._inbox:
                     # Half-close can immediately follow a terminal and its acceptance.
                     # Finish routed messages, but never wait indefinitely for missing input.
-                    async with asyncio.timeout(self.drain_timeout):
-                        while self._reactions.pending and not self._closed and self._fault is None:
-                            self._ready.clear()
-                            await self._ready.wait()
+                    try:
+                        async with asyncio.timeout(self.drain_timeout):
+                            while self._reactions.pending and not self._closed and self._fault is None:
+                                self._ready.clear()
+                                await self._ready.wait()
+                    except TimeoutError as error:
+                        raise SessionTimeout("connection drain timed out") from error
                     if self._fault is not None:
                         raise self._fault
                     raise self._read_error
@@ -368,12 +379,10 @@ class Session[Incoming: Message, Outgoing: Message]:
                 if cancelled or not already_closed:
                     raise
                 raise SessionClosed("session closed during write") from None
-            except Exception as exc:
-                error = SessionClosed(f"session write failed: {exc}")
-                error.__cause__ = exc
+            except SessionClosed as error:
                 self._write_error = error
                 self._begin_close(1011)
-                raise error from exc
+                raise
             finally:
                 self._write = None
 
@@ -392,7 +401,13 @@ class Session[Incoming: Message, Outgoing: Message]:
             if self._acks and message.control != "register":
                 ack_id = self._acks[0]
                 message = message.model_copy(update={"ack": True, "ack_id": ack_id})
-            await self._transport.send_text(message.model_dump_json())
+            raw = message.model_dump_json()
+            try:
+                await self._transport.send_text(raw)
+            except SessionClosed:
+                raise
+            except Exception as error:
+                raise SessionClosed(f"session write failed: {error}") from error
             if ack_id is not None and not self._closed:
                 self._acks.popleft()
                 if not self._acks:
@@ -402,7 +417,12 @@ class Session[Incoming: Message, Outgoing: Message]:
     async def _read(self) -> None:
         try:
             while True:
-                raw = await self._transport.receive_text()
+                try:
+                    raw = await self._transport.receive_text()
+                except SessionClosed:
+                    raise
+                except (ConnectionError, TimeoutError) as error:
+                    raise SessionClosed(str(error) or type(error).__name__) from error
                 try:
                     message = self._parse(raw)
                 except PayloadRejected as rejection:

@@ -210,7 +210,7 @@ async def test_claim_and_start_advance_the_overview_version(store, queued_coding
     claimed = console.detail(flow.id)
     assert claimed.state_version > queued.state_version
     assert claimed.action == "coding:running" and "等待 Worker 确认开始" in claimed.reason
-    _, token, preparing = callbacks.assignment_source.pending[job.id]
+    (_, token, preparing), = callbacks.assignment_source.pending.values()
     await preparing
     await callbacks.poll()
     started = Started(**call_header(), method="server.execution_started",
@@ -813,7 +813,7 @@ async def test_split_result_acceptance_orders_same_flow_successor_after_ack(stor
     callbacks.on_published()
     await callbacks.on_opened()
     await callbacks.poll()
-    job, token, preparing = callbacks.assignment_source.pending[queued_coding[1].id]
+    (job, token, preparing), = callbacks.assignment_source.pending.values()
     await preparing
     await callbacks.poll()
     started = Started(**call_header(), method="server.execution_started",
@@ -825,11 +825,11 @@ async def test_split_result_acceptance_orders_same_flow_successor_after_ack(stor
     assert ControlService(database=store.database).retry(queued_coding[0])
     report_settled(store, job.id, epoch="epoch")
     await callbacks.poll()
-    (following, _, preparation), = callbacks.assignment_source.pending.values()
+    (following, following_token, preparation), = callbacks.assignment_source.pending.values()
     await preparation
     try:
         await callbacks.poll()
-        assert following.id in callbacks.assignment_source.pending and following.id not in callbacks.current
+        assert following_token in callbacks.assignment_source.pending and following.id not in callbacks.current
         assert required(store.jobs.get_job(following.id)).dispatch_authorized_at is None
         await callbacks.on_accept_result(accept, worker_message(accept, epoch="epoch"))
         await callbacks.poll()

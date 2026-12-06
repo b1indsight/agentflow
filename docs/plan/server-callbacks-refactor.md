@@ -34,6 +34,16 @@ Flow 工具请求由 ServerFlowCallbacks 处理，文件请求由 ServerFileCall
 
 另外几条路径与普通执行共享同一连接：停止通过 worker.stop、StopResult、server.accept_stop 完成；重连按数据库和 worker journal 决定恢复、重放或拒绝；WorkerInferenceSlot 收发 worker.infer 和取消消息。poll 还负责发送连接队列里的消息、调用 WorkspaceProvisioning 检查容量需求并转发归档通知。Flow 可在 worker 离线时归档；控制端向原执行 worker 发送 worker.flow_archived，包含 Flow、已归档的 Attempt 和已知的会话 ID；旧 Attempt 迟到的执行结果可以补发该事件。worker 自行识别会话类型，只有 Amp 会话才由 [Amp 后端](../../app/worker/amp/archive.py) 在后台隐藏 thread，Flow 归档无需等待 CLI 结果。skills 消息的生成归 [WorkerSkillSync](../../app/controler/workers/skills.py) 管理。这些都是讨论职责范围时需要算入的实际交互。[停止](../../app/controler/workers/callbacks.py#L291) · [重连](../../app/controler/workers/callbacks.py#L771) · [推理](../../app/controler/workers/inference.py) · [连接维护](../../app/controler/workers/callbacks.py#L307)
 
+## 派发顺序、心跳和错误入口
+
+同一连接的普通执行 Job 按领取顺序进入 AssignmentSource。多个 Job 可并行准备，但只有队首能获准发送；队首还在准备，或其 Flow 上一次执行还在等结果或停止确认时，后继就绪的 Assignment 继续等待并续租。停止、归档通知和独立推理槽仍能推进。[FIFO 与续租](../../app/controler/workers/assignment_source.py#L49)
+
+worker 默认每 15 秒为自己获准执行的各 Job 发送带 Job ID 和分配 token 的心跳。控制端用 worker、epoch、token 和工作区校验归属。普通运行中 Job 的有效心跳更新数据库 heartbeat_at 并延长租约（默认 60 秒）；推理 Job 只更新 heartbeat_at，绝对执行期限固定。准备阶段的续租由控制端自己完成。[心跳产生](../../app/worker/transport/state.py#L327) · [持久化](../../app/persistence/assignments.py#L346)
+
+连接另有一个共享的接收期限（默认 45 秒）。每次发出普通执行或开始停止都会重新计时。处理入站消息前判断其是否能续期，整条消息成功后才刷新。例如仅有推理在途时，其有效心跳可以续期；同一连接还有普通执行或正在停止的工作时，推理心跳只能更新推理自身。已结束 Job 的迟到心跳、纯传输 ACK 和单独的凭据续签都不能作为当前执行进展。活跃连接经 poll 检查超时；已就绪且空闲时按 poll_interval 等下一轮。这个期限不能区分同连接上的每一个编码 Job，逐 Job 的证据保存在各自的租约里。[续期规则](../../app/controler/workers/callbacks.py#L377) · [到期检查](../../app/controler/workers/callbacks.py#L333)
+
+连接读取或写入失败、连接自身的等待超时、缓冲区溢出进入 Gateway 的连接异常分支。控制端通过 disconnected hook 记录原因，溢出时还能回复协议错误；Gateway 按连接策略关闭。on_error 专门接收 worker 发回的 ValidationErrorResult，靠 reply_to 找原调用。普通执行失败走 ExecuteResult；本地异常没有对端调用身份，例如结果落库等待重试时抛出 ResultPending，由 on_failed 选择关闭码 1013。未分类的异常继续抛出。[连接收尾](../../app/communication/gateway.py#L76) · [错误消息路由](../../app/communication/dispatch.py#L243) · [本地异常](../../app/controler/workers/callbacks.py#L656)
+
 ## 第一步展开：worker 在注册时上报什么？
 
 每次连接打开，worker 的 `WorkerStateCallbacks.on_opened()` 从本机组装两份列表，随后构造第一条 `Register`。控制端的 `ServerCallbacks._handle_inventory_page()` 消费这两份列表。[发送入口](../../app/worker/transport/state.py#L181) · [接收入口](../../app/controler/workers/callbacks.py#L214)

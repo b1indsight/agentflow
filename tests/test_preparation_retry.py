@@ -2,11 +2,13 @@
 
 import asyncio
 from datetime import timedelta
+from unittest.mock import Mock
 
 import pytest
 
-from app.contracts.protocol import Assignment, Failed, RevisionTask
+from app.contracts.protocol import Assignment, Failed, RevisionTask, call_header
 from app.contracts.receipts import decode_result_inbox
+from app.controler.workers.assignment_source import AssignmentSource
 from app.controler.workflow.lifecycle import pause_delivery
 from app.controler.workflow.preparation import PreparationStale
 from app.domain.models import JobKind, JobState
@@ -17,8 +19,39 @@ from tests.test_revision_recovery import (
     pending_revision as pending_revision,  # noqa: PLC0414 - fixture re-export
 )
 from tests.test_revision_recovery import revision_resources as revision_resources  # noqa: PLC0414
+from tests.test_worker_session import _assignment
 from tests.worker_fixtures import server_callbacks
 from tests.workspace_fixtures import register_worker
+
+
+async def test_ready_successor_keeps_lease_while_waiting_for_fifo_head():
+    # A slow preparation in another Flow can occupy the head for longer than a lease.
+    coordinator = Mock()
+    source = AssignmentSource(coordinator, "worker", "epoch", 15, Mock(), Mock())
+    loop = asyncio.get_running_loop()
+    for job_id in (1, 2):
+        args = _assignment(job_id=job_id, flow_id=job_id)
+        job = Mock(id=job_id, flow_id=job_id, workspace=args.workspace, generation=args.generation)
+        source.pending[str(job_id)] = job, str(job_id), loop.create_future()
+
+    def complete(job_id):
+        job, _, future = source.pending[str(job_id)]
+        future.set_result(Assignment(**call_header(), method="worker.execute",
+                                     arguments=_assignment(job_id=job.id, flow_id=job.flow_id)))
+
+    source.stops = Mock()
+    complete(2)
+    retired = loop.create_future()
+    retired.set_result(JobState.DONE)
+    source.pending["retired"] = Mock(id=3), "retired", retired
+    coordinator.assignments.finish_assignment.return_value = False
+    assert not list(source.ready(lambda _: False))
+    coordinator.assignments.heartbeat_assignment.assert_called_once_with(2, "worker", "2", "epoch")
+    source.stops.authorize_dispatch.assert_not_called()
+    coordinator.assignments.finish_assignment.assert_called_once_with(3, "worker", "retired", JobState.DONE, "epoch")
+    assert source.renew_waiting_at is not None
+    complete(1)
+    assert [job.id for job, _ in source.ready(lambda _: False)] == [1, 2]
 
 
 @pytest.fixture

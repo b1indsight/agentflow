@@ -26,7 +26,8 @@ class AssignmentSource:
         self.worker_id, self.epoch = worker_id, epoch
         self.heartbeat_interval = heartbeat_interval
         self.wake, self.notify_jobs = wake, notify_jobs
-        self.pending: dict[int, tuple[Job, str, asyncio.Task[Assignment | PreparationState]]] = {}
+        self.renew_waiting_at: float | None = None
+        self.pending: dict[str, tuple[Job, str, asyncio.Task[Assignment | PreparationState]]] = {}
 
     def claim(self) -> None:
         """Start preparation in the background so the connection can keep receiving."""
@@ -36,7 +37,7 @@ class AssignmentSource:
             if job is None:
                 return
             task = asyncio.create_task(self.prepare(job, token))
-            self.pending[job.id] = job, token, task
+            self.pending[token] = job, token, task
             task.add_done_callback(self._prepared)
         self.wake()
 
@@ -46,34 +47,56 @@ class AssignmentSource:
         self.wake()
 
     def ready(self, blocked: Callable[[int | None], bool]) -> Iterator[tuple[Job, Assignment]]:
-        """Authorize one call at a time, after the previous same-Flow journal ACK."""
-        for job_id, (job, token, task) in list(self.pending.items()):
-            if not task.done() or blocked(job.flow_id):
+        """Dispatch in claim order, after the previous same-Flow journal ACK."""
+        waiting = False
+        renew_later = False
+        now = asyncio.get_running_loop().time()
+        renew_due = self.renew_waiting_at is None or now >= self.renew_waiting_at
+        for job, token, task in list(self.pending.values()):
+            job_id = job.id
+            if not task.done():
+                waiting = True
                 continue
-            del self.pending[job_id]
             result = task.result()
             if isinstance(result, JobState):
+                del self.pending[token]
                 if result is JobState.QUEUED:
-                    self.assignments.requeue_assignment(job_id, self.worker_id, token, self.epoch)
+                    self.assignments.requeue_assignment(job.id, self.worker_id, token, self.epoch)
                 elif self.assignments.finish_assignment(job_id, self.worker_id, token, result, self.epoch):
                     emit_hook(self.coordinator.plugins, "on_job_finished", job=job, state=result, flow=None)
                 self.notify_jobs()
                 continue
 
+            if waiting or blocked(job.flow_id):
+                if renew_due and not self.assignments.heartbeat_assignment(job_id, self.worker_id, token, self.epoch):
+                    stored = self.coordinator.jobs.get_job(job_id)
+                    if stored is None or stored.state is not JobState.RUNNING:
+                        del self.pending[token]
+                        continue
+                    raise ProtocolViolation("assignment expired while waiting for dispatch")
+                waiting = renew_later = True
+                continue
+
+            del self.pending[token]
             if not self.stops.authorize_dispatch(job_id, self.worker_id, token, self.epoch):
                 raise ProtocolViolation("assignment changed before dispatch authorization")
             if (result.arguments.workspace, result.arguments.generation) != (job.workspace, job.generation):
                 raise ProtocolViolation("preparation changed the claimed workspace")
             yield job, result
 
+        if not renew_later:
+            self.renew_waiting_at = None
+        elif renew_due:
+            self.renew_waiting_at = now + self.heartbeat_interval
+
     async def cancel_flow(self, flow_id: int) -> None:
         """Join preparation before releasing claims for a stopping Flow."""
-        for job_id, (job, token, task) in list(self.pending.items()):
+        for job, token, task in list(self.pending.values()):
             if job.flow_id == flow_id:
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
-                del self.pending[job_id]
-                self.assignments.requeue_assignment(job_id, self.worker_id, token, self.epoch)
+                del self.pending[token]
+                self.assignments.requeue_assignment(job.id, self.worker_id, token, self.epoch)
 
     async def aclose(self) -> None:
         tasks = [task for _, _, task in self.pending.values()]

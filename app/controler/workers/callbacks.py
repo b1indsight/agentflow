@@ -6,13 +6,12 @@ from collections import deque
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 
-from fastapi import WebSocketDisconnect
 from loguru import logger
 from pydantic import ValidationError
 
 from app.communication.dispatch import Dispatcher
 from app.communication.reactions import Ready
-from app.communication.session import Session, SessionOverflow
+from app.communication.session import Session, SessionOverflow, SessionTimeout
 from app.contracts.protocol import (
     MAX_PAYLOAD_ITEMS,
     AcceptResultRequest,
@@ -173,6 +172,7 @@ class ServerCallbacks:
             poll=self.poll,
             before_item=self.before_item,
             failed=self.on_failed,
+            disconnected=self.on_disconnected,
             closed=self.on_closed,
             unrouted=self.flow.on_unrouted,
             rejected=self.on_rejected,
@@ -334,11 +334,14 @@ class ServerCallbacks:
         if inference_started and not self.current and not self.stopping:
             self.receive_deadline = asyncio.get_running_loop().time() + self.heartbeat_timeout
         now = asyncio.get_running_loop().time()
+        until = now + self.poll_interval
+        if self.assignment_source.renew_waiting_at is not None:
+            until = min(until, self.assignment_source.renew_waiting_at)
         if not self.current and self.inference_slot.current is None and not self.stopping:
-            return now + self.poll_interval
+            return until
         if now >= self.receive_deadline:
-            raise TimeoutError("worker heartbeat timeout")
-        return min(self.receive_deadline, now + self.poll_interval)
+            raise SessionTimeout("worker heartbeat timeout")
+        return min(self.receive_deadline, until)
 
     def _flow_awaits_ack(self, flow_id: int | None) -> bool:
         return any(job.flow_id == flow_id for job, _, _ in self.current.values()) or any(
@@ -653,34 +656,37 @@ class ServerCallbacks:
 
         return respond
 
+    async def on_disconnected(self, error: Exception) -> None:
+        """Keep the transport failure reason for this worker's durable offline record."""
+        self.disconnect_reason = str(error) or type(error).__name__
+        if isinstance(error, SessionOverflow):
+            await self._report_protocol_error("protocol_violation", self.disconnect_reason)
+            return
+        logger.bind(
+            event="worker_disconnected", reason_code="connection_lost", worker_id=self.worker_id
+        ).opt(exception=error).info("")
+
     async def on_failed(self, error: Exception) -> int:
         if isinstance(error, ResultPending):
             self.disconnect_reason = str(error)
             return 1013
-        if isinstance(error, (WebSocketDisconnect, ConnectionError, TimeoutError)):
-            self.disconnect_reason = str(error) or type(error).__name__
-            logger.bind(
-                event="worker_disconnected", reason_code="connection_lost", worker_id=self.worker_id
-            ).opt(exception=error).info("")
-            return 1000
-        if isinstance(error, (ProtocolViolation, SessionOverflow, ValidationError)):
+        if isinstance(error, (ProtocolViolation, ValidationError)):
             invalid = isinstance(error, ValidationError)
             self.disconnect_reason = "message failed protocol validation" if invalid else str(error)
-            logger.warning("worker protocol violation: {}", self.disconnect_reason)
-            try:
-                await self.session.send(
-                    ProtocolError(
-                        **message_header(self.epoch),
-                        control="error",
-                        payload=[],
-                        code="invalid_message" if invalid else "protocol_violation",
-                        detail=self.disconnect_reason,
-                    )
-                )
-            except (WebSocketDisconnect, ConnectionError):
-                pass
+            await self._report_protocol_error(
+                "invalid_message" if invalid else "protocol_violation", self.disconnect_reason,
+            )
             return 1008
         raise error
+
+    async def _report_protocol_error(self, code: str, detail: str) -> None:
+        logger.warning("worker protocol violation: {}", detail)
+        try:
+            await self.session.send(ProtocolError(
+                **message_header(self.epoch), control="error", payload=[], code=code, detail=detail,
+            ))
+        except ConnectionError:
+            pass
 
     def on_closed(self) -> None:
         self.workers.worker_disconnected(

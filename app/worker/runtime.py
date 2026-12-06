@@ -16,6 +16,7 @@ from typing import IO, Protocol
 from loguru import logger
 from pydantic import JsonValue
 from websockets.asyncio.client import connect
+from websockets.exceptions import ConnectionClosed
 
 from app.communication.dispatch import SessionCallbacks
 from app.communication.gateway import Gateway
@@ -109,7 +110,10 @@ class WebSocketTransport:
         await self.connection.send(data)
 
     async def receive_text(self) -> str:
-        raw = await self.connection.recv()
+        try:
+            raw = await self.connection.recv()
+        except ConnectionClosed as error:
+            raise SessionClosed(str(error)) from error
         return raw.decode() if isinstance(raw, bytes) else raw
 
     async def close(self, code: int = 1000) -> None:
