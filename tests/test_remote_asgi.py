@@ -13,6 +13,7 @@ from app.contracts.protocol import (
     ExecuteResult,
     ExecutionIdentity,
     FlowToolArguments,
+    FlowToolErrorKind,
     FlowToolRequest,
     FlowToolResponse,
     Inventory,
@@ -120,7 +121,21 @@ def test_real_asgi_websocket_completes_a_postgresql_job(
                 commit_sha="abc123", remote_sha="abc123",
             ),
         )
-        socket.send_text(worker_message(tool, epoch=epoch).model_dump_json())
+        # The separately mounted Flow handler must also own calls without a registered method.
+        unknown = FlowToolRequest(
+            **call_header(), method="flow.unknown",
+            arguments=tool.arguments.model_copy(update={"call_id": "asgi-unknown"}),
+        )
+        socket.send_text(worker_message(unknown, tool, epoch=epoch).model_dump_json())
+        while True:
+            message = parse_server_message(socket.receive_text())
+            if message.payload:
+                error, = message.payload
+                assert isinstance(error, FlowToolResponse) and error.error_kind is FlowToolErrorKind.INVALID_REQUEST
+                assert (error.reply_to, error.method, error.call_id) == (
+                    unknown.message_id, unknown.method, unknown.arguments.call_id,
+                )
+                break
         while True:
             message = parse_server_message(socket.receive_text())
             if message.payload:
