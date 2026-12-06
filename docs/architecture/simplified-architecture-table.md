@@ -87,7 +87,7 @@ flowchart TD
 
 | 在哪一步 | 项目内参与的类 | 输入、判断与输出 |
 |---|---|---|
-| 建立候选库存 | `ServerCallbacks`、`WorkerStore`、`WorkerRecord`；协议类 `Register`、`Inventory` 共用 `InventoryPage`，条目为 `WorkspaceInventory` | 注册时保存 worker 身份、连接代次和执行能力；逐个登记仓库、目录及其代次。后面 SQL 中的 `owner` 是 worker 的主记录，`slot` 是同一张 workers 表中该机的仓库目录记录。[注册与库存处理](../../app/controler/workers/callbacks.py#L212) · [协议字段](../../app/contracts/protocol.py#L903) |
+| 建立候选库存 | `WorkerRegistration`、`ServerCallbacks`、`WorkerStore`、`WorkerRecord`；协议类 `Register`、`Inventory` 共用 `InventoryPage`，条目为 `WorkspaceInventory` | 注册时保存 worker 身份、连接代次和执行能力；逐个登记仓库、目录及其代次。后面 SQL 中的 `owner` 是 worker 的主记录，`slot` 是同一张 workers 表中该机的仓库目录记录。[注册与库存处理](../../app/controler/workers/registration.py) · [协议字段](../../app/contracts/protocol.py#L903) |
 | 接到入队通知 | `ServerRuntime`、`ControllerListener`、`Gateway`、`Registration`、`Session` | Runtime 把 listener 的派工通知接到 Gateway。数据库通知载荷为空；Gateway 遍历仍有效的 Registration，调用每个 Session 的 wake，使控制端连接循环提前醒来。定时轮询也能触发选取。[通知接线](../../app/controler/runtime.py#L179) · [监听](../../app/persistence/controller_listener.py#L18) · [唤醒](../../app/communication/gateway.py#L90) |
 | 发起一次领取 | `Gateway`、`Dispatcher`、`ServerCallbacks` | Gateway 的连接循环调用 Dispatcher 上登记的 poll，即这条连接的 ServerCallbacks.poll。注册已完成且支持 execute 时，它为每次尝试新建 token，传入本连接的 worker ID 和 epoch。领到一个 Job 后可继续领其他目录的工作；返回 None 就结束本轮执行槽领取。[连接循环](../../app/communication/gateway.py#L64) · [注册回调](../../app/controler/workers/callbacks.py#L176) · [领取循环](../../app/controler/workers/callbacks.py#L335) |
 | 查询与锁定 | `AssignmentStore`、`Database`、`Flow`、`Job` | AssignmentStore 拥有匹配 SQL。Database 提供事务及行锁。查询直接联结 workers、jobs、flows、attempts、flow_executions 并检查 execution_stops；这里直接读取 Attempt 字段。先锁 worker 记录，再锁候选 Flow、复查条件、锁 Job。详细筛选条件见下文。[事务入口](../../app/persistence/assignments.py#L115) · [加锁顺序](../../app/persistence/database.py#L292) · [候选复查](../../app/persistence/assignments.py#L193) |
@@ -109,7 +109,7 @@ flowchart TD
 
 | 源码顺序 | 条件与动作 |
 |---|---|
-| 1. 等待本次连接完成库存和恢复信息上报 | `assert self.worker is not None` 表示这条连接已有 worker 记录。`self.registered` 表示控制端已处理完这次握手的最后一页。还有分页时，poll 返回，Session 在连接接收期限内等待下一页。[入口](../../app/controler/workers/callbacks.py#L301) |
+| 1. 等待本次连接完成库存和恢复信息上报 | poll 通过只读属性 `registered` 检查 WorkerRegistration.ready。还有分页时，poll 返回，Session 在连接接收期限内等待下一页。[入口](../../app/controler/workers/callbacks.py#L283) |
 | 2. 发送当前连接的待发消息 | 连接就绪后，按入队顺序发出准备好的消息，再继续派工。以 skills 为例，连接建立、控制台设置更新和仓库推送都会触发刷新。WorkerSkillSync 在自己的 before_wait 回调中读取配置、获取凭据并将成品消息放入连接的发件队列。[消息入队和发送](../../app/controler/workers/callbacks.py#L314) · [skills 消息](../../app/controler/workers/skills.py) |
 | 3. 处理停止和会话归档 | 枚举该 worker 的待停止 Job。处于 `starting` 的本轮跳过；其余交给 `_begin_stop`，已在停止中的直接返回。新停止请求会取消同一 Flow 的后台准备、尝试重新排队，并发出 `worker.stop`。随后向执行 worker 转发至多一条 Flow 归档事件，由 worker 决定如何清理本地会话。[停止处理](../../app/controler/workers/callbacks.py#L280) · [本轮顺序](../../app/controler/workers/callbacks.py#L323) |
 | 4. 发送一个就绪执行 | 逐个查看 Flow 队首，跳过已发且仍在等回执的执行。对可发送的队首核验授权，登记启动状态与预期回复，发送后唤醒下一轮。[队首调度](../../app/controler/workers/callbacks.py#L317) |
@@ -123,9 +123,9 @@ flowchart TD
 
 1. **绑定 hook。** Gateway 创建 Dispatcher，依次调用传入对象的 `bind(routes)`。ServerCallbacks 通过 `routes.configure` 提供 `published`、`opened`、`poll` 等实现。Gateway 随后冻结路由；此时 hook 已装好，连接尚待发布。[绑定顺序](../../app/communication/gateway.py#L49) · [业务 hook](../../app/controler/workers/callbacks.py#L176)
 2. **发布连接。** `Gateway.register` 为 peer ID 保存本次 Session 和 Dispatcher，替换连接时先等待旧连接关闭，再设 `Registration._published=True`。从此 `Gateway.get(worker_id)` 可以返回本次连接及其路由。它的判断条件是网关开放、登记存在、已发布且 Session 未关闭。[发布](../../app/communication/gateway.py#L95) · [get 的完整条件](../../app/communication/gateway.py#L133)
-3. **驱动业务 hook。** 发布成功后，Gateway 调用 `published`，等待 `opened`，再进入 `prepare → poll → next_event` 循环。ServerCallbacks 在 `on_published` 写入 worker 连接记录，在 `on_opened` 处理第一页库存。Gateway 此时已能路由后续库存消息，所以连接可以处于“可路由、待完成库存核对”的状态。[调用顺序](../../app/communication/gateway.py#L57) · [两个 hook 的实现](../../app/controler/workers/callbacks.py#L211)
+3. **驱动业务 hook。** 发布成功后，Gateway 调用 `published`，等待 `opened`，再进入 `prepare → poll → next_event` 循环。ServerCallbacks 将发布和库存事件交给 WorkerRegistration，并用 Session 发出分页回复。Gateway 此时已能路由后续库存消息，所以连接可以处于“可路由、待完成库存核对”的状态。[调用顺序](../../app/communication/gateway.py#L57) · [两个 hook 的实现](../../app/controler/workers/callbacks.py#L211)
 
-如果第一页就是最后一页，控制端核对默认工作区及已有 Job 的恢复记录，置 `registered=True`、调用 `worker_ready`，回复 `Registered(ready=True)`。第一次 poll 就能继续调度。如果还有下一页，控制端先回复 `Registered(ready=False)`；此时对象和 worker 记录都已存在，poll 暂缓派发，让连接循环继续收取 `Inventory`。最后一页通过检查后，同一个对象即可派发工作。这样重连时，尚在后续页里的执行记录有机会先被核对。[分页与就绪条件](../../app/controler/workers/callbacks.py#L219) · [worker 构造分页](../../app/worker/transport/state.py#L200)
+如果第一页就是最后一页，控制端核对默认工作区及已有 Job 的恢复记录，调用 `worker_ready` 并设置 `registration.ready=True`，回复 `Registered(ready=True)`。第一次 poll 就能继续调度。如果还有下一页，控制端先回复 `Registered(ready=False)`；此时对象和 worker 记录都已存在，poll 暂缓派发，让连接循环继续收取 `Inventory`。最后一页通过检查后，同一个对象即可派发工作。这样重连时，尚在后续页里的执行记录有机会先被核对。[分页与就绪条件](../../app/controler/workers/registration.py) · [worker 构造分页](../../app/worker/transport/state.py#L200)
 
 ### ServerCallbacks 维护哪一份状态？
 
@@ -158,12 +158,12 @@ flowchart TD
 | 需要回答的问题 | 状态归属与更新方式 |
 |---|---|
 | 现在该向哪条连接发消息？ | Gateway 按 worker ID 选当前已发布的 Session，Session 负责收发。ServerCallbacks 使用传入的 Session。[连接路由](../../app/communication/gateway.py#L133) |
-| 这条连接下一步可以接受什么消息？ | ServerCallbacks 自己维护握手进度 `registered`、按 Flow 排队的执行及其启动、停止状态。重连会创建新实例，再按 worker 上报的执行记录与数据库核对。[实例字段](../../app/controler/workers/callbacks.py#L132) · [重连核对](../../app/controler/workers/callbacks.py#L1008) |
-| 控制端记录的 worker 和 Job 状态是什么？ | ServerCallbacks 在发布、库存更新和断开时调用 WorkerStore，后者持久化连接代次、库存、能力与断开状态。实例上的 `self.worker` 保存连接时返回的记录，类内随后只断言它存在。Job 的归属、启动和结果由 AssignmentStore 按分配凭据写入数据库。[worker 登记](../../app/controler/workers/callbacks.py#L211) · [库存与断开](../../app/persistence/workers.py#L94) · [启动与结果](../../app/controler/workers/callbacks.py#L597) |
+| 这条连接下一步可以接受什么消息？ | WorkerRegistration 维护握手进度；ServerCallbacks 读取其就绪标志，管理按 Flow 排队的执行及其启动、停止状态。重连会创建新实例，再按 worker 上报的执行记录与数据库核对。[实例字段](../../app/controler/workers/callbacks.py#L132) · [重连核对](../../app/controler/workers/callbacks.py#L1008) |
+| 控制端记录的 worker 和 Job 状态是什么？ | WorkerRegistration 在发布、库存更新和断开时调用 WorkerStore，后者持久化连接代次、库存、能力与断开状态。Job 的归属、启动和结果由 AssignmentStore 按分配凭据写入数据库。[worker 登记](../../app/controler/workers/registration.py#L35) · [库存与断开](../../app/persistence/workers.py#L94) · [启动与结果](../../app/controler/workers/callbacks.py#L597) |
 
 例如收到 `Started`，ServerCallbacks 先查本连接执行条目的启动、停止状态和 token，确认当前确实在等这个通知；再调用 `AssignmentStore.start_assignment` 核对数据库中的 Job、worker、连接代次和工作区绑定。成功后通知 JobCoordinator，并清除条目的等待启动标记。前者检查消息顺序，后者确保这次分配仍然有效。[回调](../../app/controler/workers/callbacks.py#L597) · [事务检查](../../app/persistence/assignments.py#L290)
 
-因此通信与业务的分工可以定位到具体调用点。ServerCallbacks 内部的职责较宽：除维护连接状态外，它还安排领取与准备、推进推理槽、协调停止与恢复，并在收到结果后触发 ResultApplication。运行时也保留一组业务回调对象，用于通知 skill 设置变更；查询模型目录要同时检查回调的业务就绪状态和 Gateway 的当前 Session，以排除已被替换的连接。这是调用方需要同时了解两层状态的一处边界。[轮询](../../app/controler/workers/callbacks.py#L301) · [结果处理](../../app/controler/workers/callbacks.py#L611) · [运行时通知](../../app/controler/runtime.py#L136) · [目录查询](../../app/controler/workers/catalog.py#L33)
+因此通信与业务的分工可以定位到具体调用点。ServerCallbacks 内部的职责较宽：除维护连接状态外，它还安排领取与准备、推进推理槽、协调停止与恢复，并在收到结果后触发 ResultApplication。运行时也保留一组业务回调对象，用于通知 skill 设置变更；查询模型目录要同时检查回调的业务就绪状态和 Gateway 的当前 Session，以排除已被替换的连接。这是调用方需要同时了解两层状态的一处边界。[轮询](../../app/controler/workers/callbacks.py#L283) · [结果处理](../../app/controler/workers/callbacks.py#L611) · [运行时通知](../../app/controler/runtime.py#L136) · [目录查询](../../app/controler/workers/catalog.py#L33)
 
 ### 放大创建这一步：哪一层拿锁，哪一层开工？
 

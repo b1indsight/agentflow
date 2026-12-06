@@ -17,7 +17,8 @@
 
 | 持有者 | 状态和职责 | 与 ServerCallbacks 的交接 |
 |---|---|---|
-| ServerCallbacks | 注册分页、库存和恢复核对，按 Flow 排队的就绪执行、启动与停止回执，以及关键回复重放。 | 驱动 poll 顺序，发送已授权的执行调用，接收启动、心跳、结果和停止确认。归档模块按 worker 提供通知，poll 负责发送。[连接驱动](../../app/controler/workers/callbacks.py#L307) |
+| WorkerRegistration | 登记连接、库存分页、末页核对、就绪状态和离线登记。 | 按页交出旧执行记录；末页将缺少日志的 Job ID 交给回调核对。[注册与库存](../../app/controler/workers/registration.py) |
+| ServerCallbacks | 旧 Job 的恢复决定，按 Flow 排队的就绪执行、启动与停止回执，以及关键回复重放。 | 驱动 poll 顺序，发送已授权的执行调用，接收启动、心跳、结果和停止确认。归档模块按 worker 提供通知，poll 负责发送。[连接驱动](../../app/controler/workers/callbacks.py#L307) |
 | Session | 接收期限和连接等待。 | ServerCallbacks 根据在途工作启停计时，并在接受有效消息后报告活动。 |
 | AssignmentSource | 已领取且正在准备的执行 Job、续租、准备结果和派发授权。 | 在 before_wait 中把准备好的 Job 和 ExecuteRequest 交给对应 Flow 的队列，发送时复核授权。[领取与授权](../../app/controler/workers/assignment_source.py#L31) |
 | WorkspaceProvisioning | 查询目录需求，维护各仓库的在途请求、超时和重试时间，处理增配回复。 | poll 在每轮普通执行派发后检查增配。worker 上报实际库存时仍由注册和库存入口处理。[工作区增配](../../app/controler/workers/provisioning.py) |
@@ -40,7 +41,7 @@ Flow 工具请求由 ServerFlowCallbacks 处理，文件请求由 ServerFileCall
 
 ## 用一次编码 Job 串起这些接口
 
-1. **连接就绪。** Runtime 创建实例；Gateway 发布连接并调用 opened。ServerCallbacks 处理 worker 的库存和恢复记录，最后一页核对完成后回复 Registered(ready=True)。[握手](../../app/controler/workers/callbacks.py#L210)
+1. **连接就绪。** Runtime 创建实例；Gateway 发布连接并调用 opened。WorkerRegistration 登记库存，ServerCallbacks 核对旧执行，最后一页核对完成后回复 Registered(ready=True)。[握手](../../app/controler/workers/registration.py)
 2. **领取并发出。** 每条连接有一个 AssignmentSource，负责领取执行 Job、在 JobCoordinator 准备期间续租，以及处理重排和结束。准备完成后入队。poll 只在队首实际发送时核验授权，登记等待启动状态和结果回调。后续心跳只更新该心跳的 Job ID 和领取 token 所对应的记录。[领取与授权](../../app/controler/workers/assignment_source.py#L31) · [派发](../../app/controler/workers/callbacks.py#L320)
 3. **接收执行进度。** worker 发 server.execution_started，回调核对 Job 和 token，调用 AssignmentStore 写启动记录，清除等待启动标记。心跳走续租路径。执行中的 Flow 工具请求由 Dispatcher 直接交给 Flow 子回调；文件登记由 Runtime 同时挂载的 ServerFileCallbacks 处理。[启动](../../app/controler/workers/callbacks.py#L442) · [心跳](../../app/controler/workers/callbacks.py#L404) · [同连接的文件回调](../../app/controler/runtime.py#L163)
 4. **保存结果并确认。** worker.execute 的终态回复进入 on_result，先持久化，再调用 ResultApplication.apply。worker 随后的 server.accept_result 进入 on_accept_result；接受完成后移除匹配的执行条目并唤醒调度。业务回执和 Session 的传输 ACK 各自有独立的处理点。[终态处理](../../app/controler/workers/callbacks.py#L456) · [结果确认](../../app/controler/workers/callbacks.py#L484)
@@ -69,7 +70,7 @@ Flow 工具请求由 ServerFlowCallbacks 处理，文件请求由 ServerFileCall
 
 ## 第一步展开：worker 在注册时上报什么？
 
-每次连接打开，worker 的 `WorkerStateCallbacks.on_opened()` 从本机组装两份列表，随后构造第一条 `Register`。控制端的 `ServerCallbacks._handle_inventory_page()` 消费这两份列表。[发送入口](../../app/worker/transport/state.py#L181) · [接收入口](../../app/controler/workers/callbacks.py#L214)
+每次连接打开，worker 的 `WorkerStateCallbacks.on_opened()` 从本机组装两份列表，随后构造第一条 `Register`。控制端的 `WorkerRegistration.handle_page()` 消费这两份列表。[发送入口](../../app/worker/transport/state.py#L181) · [接收入口](../../app/controler/workers/registration.py)
 
 | 列表 | 来源 | 一条记录表示什么 |
 |---|---|---|
@@ -78,13 +79,13 @@ Flow 工具请求由 ServerFlowCallbacks 处理，文件请求由 ServerFileCall
 
 **为什么分页？** 协议规定每页的 `inventory` 和 `recoveries` 各自最多 32 项。工作区数和待核对执行数独立增长，分页让单条注册消息的条目数有界。worker 先按 32 项拆库存，在最后一个库存页附上第一批恢复记录，再为剩余恢复记录单独分页。控制端也在每页内先处理库存，再处理恢复记录，所以作出恢复决定前已有全部上报的工作区身份。[每个列表的上限](../../app/contracts/protocol.py#L903) · [分页顺序](../../app/worker/transport/state.py#L200)
 
-例如，含默认槽位在内共有 33 个工作区、2 条恢复记录。首包 `Register` 带 32 个工作区、0 条恢复记录，末页标记为假。控制端回 `Registered(ready=False)`，worker 随即发一条 `Inventory`，带剩余 1 个工作区和 2 条恢复记录，标记 `inventory_complete=True`。控制端处理完这一页，才用全程累计的 Job ID 检查是否有已占槽却未上报执行日志的 Job，并在核对完成后回复 `Registered(ready=True)`。如果两份列表各自都能放进第一页，这次握手只需一来一回。[下一页触发条件](../../app/worker/transport/state.py#L274) · [末页核对](../../app/controler/workers/callbacks.py#L262)
+例如，含默认槽位在内共有 33 个工作区、2 条恢复记录。首包 `Register` 带 32 个工作区、0 条恢复记录，末页标记为假。控制端回 `Registered(ready=False)`，worker 随即发一条 `Inventory`，带剩余 1 个工作区和 2 条恢复记录，标记 `inventory_complete=True`。控制端处理完这一页，才用全程累计的 Job ID 检查是否有已占槽却未上报执行日志的 Job，并在核对完成后回复 `Registered(ready=True)`。如果两份列表各自都能放进第一页，这次握手只需一来一回。[下一页触发条件](../../app/worker/transport/state.py#L274) · [末页核对](../../app/controler/workers/registration.py)
 
 ### 库存页处理的三个边界问题
 
 **1. 握手后的库存有什么用？** 首包由 `on_opened` 交给 `_handle_inventory_page`，后续所有 `Inventory` 经 `on_message` 进入同一方法。已就绪的 worker 收到 `worker.provision` 后，会先上报最新库存（可能只成功增配了一部分），再返回 `ProvisionResult`。控制端靠 `report_workspace` 将新目录登记到当前连接代次，领取事务才有对应的槽位可选。增配回复本身不登记槽位。[运行中上报](../../app/worker/transport/state.py#L505) · [接收入口](../../app/controler/workers/callbacks.py#L404) · [库存写入](../../app/persistence/workers.py#L94)
 
-方法在入口按连接是否就绪分流。运行中的更新先拒绝夹带恢复记录的消息，再逐项登记库存并返回。注册页按槽位 ID 跨页查重，遇到重复条目即拒绝握手；通过检查的条目与运行中库存共用同一项归属校验。随后由 `_reconcile_reported_executions` 核对本页执行记录，末页再由 `_finish_worker_registration` 核对缺失记录并标记连接就绪。[阶段分支](../../app/controler/workers/callbacks.py#L214)
+方法在入口按连接是否就绪分流。运行中的更新先拒绝夹带恢复记录的消息，再逐项登记库存并返回。注册页按槽位 ID 跨页查重，遇到重复条目即拒绝握手；通过检查的条目与运行中库存共用同一项归属校验。随后由 `_reconcile_reported_executions` 核对本页执行记录，末页再由 `WorkerRegistration._finish` 核对缺失记录并标记连接就绪。[阶段分支](../../app/controler/workers/registration.py)
 
 **2. 库存处理何时唤醒调度？** 登记库存和标记握手就绪都不会无条件广播。如果本页的执行恢复导致作业重新入队，恢复路径仍可调用 `notify_jobs()`。Gateway 在打开连接后进入轮询，增配回复的处理会唤醒本连接，定时轮询也会重新检查可领取的工作。其他会话发现变化的时间取决于它们下次被唤醒或轮询的时间。[连接循环](../../app/communication/gateway.py#L64) · [调度与增配](../../app/controler/workers/callbacks.py#L329)
 

@@ -31,7 +31,6 @@ from app.contracts.protocol import (
     RecoveryRejected,
     RecoveryRejectedArguments,
     Register,
-    Registered,
     RenewPushCredential,
     ResultAcceptance,
     ServerMessage,
@@ -68,17 +67,16 @@ from app.controler.workers.errors import ProtocolViolation
 from app.controler.workers.flow import ServerFlowCallbacks
 from app.controler.workers.inference import WorkerInferenceSlot
 from app.controler.workers.provisioning import WorkspaceProvisioning
+from app.controler.workers.registration import WorkerRegistration
 from app.controler.workflow.archive import take_archive_notification
 from app.controler.workflow.coordinator import JobCoordinator
 from app.controler.workflow.results import ResultApplication
 from app.controler.workflow.tools import FlowToolService
-from app.domain.models import Job, JobKind, JobState, WorkerRecord, WorkspaceInventory
+from app.domain.models import Job, JobKind, JobState
 from app.persistence.assignments import AssignmentStore
-from app.persistence.attempts import AttemptStore
 from app.persistence.database import Database
 from app.persistence.jobs import JobStore
 from app.persistence.stops import StopIntent, StopStore
-from app.persistence.workers import WorkerStore
 from app.telemetry.metrics import Metrics
 
 
@@ -103,8 +101,8 @@ class ServerCallbacks:
         blocked_inference_flows: Callable[[], set[tuple[str, str, int]]] | None = None,
     ) -> None:
         self.worker_id, self.register, self.session = worker_id, register, session
-        self.attempts, self.jobs = AttemptStore(database), JobStore(database)
-        self.stops, self.workers = StopStore(database), WorkerStore(database)
+        self.jobs = JobStore(database)
+        self.stops = StopStore(database)
         self.assignments = AssignmentStore(database)
         self.database = database
         self.dispatch = DispatchQueue()
@@ -112,16 +110,16 @@ class ServerCallbacks:
         self._last_dispatch_was_inference = False
         self.coordinator, self.results = coordinator, results
         self.notify_jobs, self.metrics = notify_jobs, metrics
-        self.heartbeat_interval, self.heartbeat_timeout = heartbeat_interval, heartbeat_timeout
+        self.heartbeat_timeout = heartbeat_timeout
         self.session.drain_timeout = heartbeat_timeout
         self.poll_interval = poll_interval
-        self.worker: WorkerRecord | None = None
         self.assignment_source = AssignmentSource(
             coordinator, worker_id, self.epoch, heartbeat_interval, session.wake, notify_jobs,
         )
-        self._seen_workspaces: set[str] = set()
-        self._seen_recoveries: set[int] = set()
-        self.registered = False
+        self.registration = WorkerRegistration(
+            database, worker_id, register, self.epoch, heartbeat_interval,
+            self._reconcile_reported_executions, self._reject_missing_journal,
+        )
         self.disconnect_reason: str | None = None
         # Keep recent critical replies for retries and validation errors, not occupancy.
         self._sent: dict[str, AcceptResultResponse | StopAccepted | RecoveryRejected] = {}
@@ -204,40 +202,22 @@ class ServerCallbacks:
                 return
         raise ProtocolViolation("reply has no matching invocation")
 
+    @property
+    def registered(self) -> bool:
+        return self.registration.ready
+
     def on_published(self) -> None:
-        self.worker = self.workers.worker_connected(
-            self.worker_id, self.register.protocol_version, self.epoch, execute=self.register.execute,
-            workspace=self.register.workspace, repo_workspace_limit=self.register.repo_workspace_limit,
-            coding_agent=self.register.coding_agent,
-            allowed_coding_agents=self.register.allowed_coding_agents,
-        )
+        self.registration.publish()
 
     async def on_opened(self) -> None:
         await self._handle_inventory_page(self.register)
 
     async def _handle_inventory_page(self, page: InventoryPage) -> None:
-        """Apply a live workspace update or acknowledge a page of the registration handshake."""
-        if self.registered:
-            if page.recoveries:
-                raise ProtocolViolation("recovery is only allowed during registration")
-            for item in page.inventory:
-                self._report_workspace(item)
-            return
-
-        for item in page.inventory:
-            if item.workspace in self._seen_workspaces:
-                raise ProtocolViolation("duplicate workspace in registration")
-            self._seen_workspaces.add(item.workspace)
-            self._report_workspace(item)
-
-        decisions = await self._reconcile_reported_executions(page.recoveries)
-        if page.inventory_complete:
-            await self._finish_worker_registration()
-
-        await self.session.send(Registered(
-            **message_header(self.epoch), control="registered", payload=[],
-            recoveries=decisions, ready=self.registered, heartbeat_interval=self.heartbeat_interval,
-        ))
+        reply = await self.registration.handle_page(page)
+        if reply is not None:
+            if reply.ready:
+                self.session.set_receive_timeout(None)
+            await self.session.send(reply)
 
     async def _reconcile_reported_executions(self, recoveries: list[RecoveryDescriptor]) -> list[RecoveryDecision]:
         """Resume stop handshakes before considering a reported execution for recovery."""
@@ -247,10 +227,6 @@ class ServerCallbacks:
         decisions: list[RecoveryDecision] = []
         pending = {intent.job_id: intent for intent in self.stops.pending_for_worker(self.worker_id)}
         for recovery in recoveries:
-            if recovery.job_id in self._seen_recoveries:
-                raise ProtocolViolation("duplicate execution in registration")
-            self._seen_recoveries.add(recovery.job_id)
-
             stop = pending.get(recovery.job_id)
             if stop is None and recovery.stop_request_id is not None:
                 stop = self.stops.receipt_request(self.worker_id, recovery.stop_request_id)
@@ -262,24 +238,6 @@ class ServerCallbacks:
             if decision is not None:
                 decisions.append(decision)
         return decisions
-
-    async def _finish_worker_registration(self) -> None:
-        """Check the complete inventory before marking this connection ready for work."""
-        if self.register.workspace not in self._seen_workspaces:
-            raise ProtocolViolation("default inference workspace was not reported")
-
-        for workspace in self.workers.list_workspaces(self.worker_id):
-            job_id = workspace.current_job_id
-            if job_id is not None and job_id not in self._seen_recoveries:
-                await self._reject_missing_journal(job_id)
-
-        self.registered = True
-        self.session.set_receive_timeout(None)
-        self.workers.worker_ready(self.worker_id, self.epoch, self.register.inference)
-
-    def _report_workspace(self, item: WorkspaceInventory) -> None:
-        if not self.workers.report_workspace(self.worker_id, self.epoch, item):
-            raise ProtocolViolation("inventory conflicts with workspace ownership")
 
     def _matches_current(self, job_id: int, token: str) -> bool:
         entry = self.dispatch.executions.get((job_id, token))
@@ -324,7 +282,6 @@ class ServerCallbacks:
 
     async def poll(self) -> float | None:
         """Check each Flow head and dispatch at most one new execution before the next wake."""
-        assert self.worker is not None
         if not self.registered:
             self.session.set_receive_timeout(self.heartbeat_timeout)
             return None
@@ -540,7 +497,7 @@ class ServerCallbacks:
             or item.message_id != stop_receipt_id(receipt)
             or (receipt.request_id, receipt.flow_id, receipt.job_id, receipt.assignment_token)
             != (fence.request_id, fence.flow_id, fence.job_id, fence.assignment_token)
-            or (isinstance(receipt, MissingExecution) and stop.workspace not in self._seen_workspaces
+            or (isinstance(receipt, MissingExecution) and not self.registration.reported_at_registration(stop.workspace)
                 and not self._matches_current(receipt.job_id, receipt.assignment_token))
             or not self.stops.confirm(self.worker_id, receipt, self.epoch)
         ):
@@ -715,9 +672,7 @@ class ServerCallbacks:
             pass
 
     def on_closed(self) -> None:
-        self.workers.worker_disconnected(
-            self.worker_id, self.disconnect_reason, connection_epoch=self.epoch
-        )
+        self.registration.close(self.disconnect_reason)
 
     async def _send(self, item: ServerPayload) -> bool:
         identity = item.reply_to if isinstance(item, ToolResult) else item.message_id

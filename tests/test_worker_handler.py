@@ -20,6 +20,7 @@ from app.contracts.protocol import (
     Failed,
     Heartbeat,
     InitialTaskResult,
+    Inventory,
     ProtocolError,
     RecoveryDescriptor,
     RecoveryRejected,
@@ -44,6 +45,7 @@ from app.contracts.protocol import (
 from app.contracts.result_models import ResultPending
 from app.controler.workers.callbacks import ServerCallbacks
 from app.controler.workers.conversation import ConversationBroker
+from app.controler.workers.errors import ProtocolViolation
 from app.controler.workers.transport import serve_worker
 from app.controler.workflow.service import ControlService
 from app.domain.models import JobState, WorkerStatus, WorkspaceInventory
@@ -193,6 +195,60 @@ class WaitingSocket(ScriptedSocket):
             return self.registration.model_dump_json()
         await asyncio.Event().wait()
         raise AssertionError("unreachable")
+
+
+@pytest.mark.parametrize("across_pages", [False, True])
+async def test_registration_rejects_duplicate_job_before_reconciling_page(server_runtime, across_pages):
+    callbacks = server_callbacks(server_runtime(), "worker", "epoch")
+    registration = callbacks.registration
+    registration.reconcile = AsyncMock(return_value=[])
+    callbacks.on_published()
+    recovery = RecoveryDescriptor(job_id=1, assignment_token="token", state="received")
+    first = callbacks.register.model_copy(update={"inventory_complete": False, "recoveries": [recovery]})
+    if across_pages:
+        await registration.handle_page(first)
+        registration.reconcile.reset_mock()
+        repeated = first.model_copy(update={"inventory": []})
+    else:
+        repeated = first.model_copy(update={"recoveries": [recovery, recovery]})
+    with pytest.raises(ProtocolViolation, match="duplicate execution"):
+        await registration.handle_page(repeated)
+    registration.reconcile.assert_not_awaited()
+    assert not registration.ready
+
+
+@pytest.mark.parametrize("superseded", [False, True])
+async def test_registration_gates_dispatch_until_the_current_epoch_finishes(store, queued_coding, server_runtime, superseded):
+    _, job = queued_coding
+    runtime = server_runtime()
+    callbacks = server_callbacks(runtime, "worker-1", "epoch")
+    callbacks.session.send = AsyncMock(return_value=True)
+    callbacks.bind(Dispatcher())
+    callbacks.routes.freeze()
+    callbacks.register.inventory_complete = False
+    callbacks.on_published()
+    await callbacks.on_opened()
+
+    # The workspace is known, but a later page can still contain execution journals.
+    assert callbacks.session.send.await_args.args[0].ready is False
+    await callbacks.routes.prepare()
+    assert await callbacks.poll() is None
+    assert store.jobs.get_job(job.id).state is JobState.QUEUED
+
+    last = Inventory(**message_header(callbacks.epoch), control="inventory", payload=[],
+                     inventory=[], recoveries=[], inventory_complete=True)
+    if superseded:
+        server_callbacks(runtime, "worker-1", "new-epoch").on_published()
+        with pytest.raises(ProtocolViolation, match="no longer owns"):
+            await callbacks.on_message(last)
+        assert not callbacks.registered
+        callbacks.session.send.assert_awaited_once()
+    else:
+        await callbacks.on_message(last)
+        assert callbacks.session.send.await_args.args[0].ready is True
+        await callbacks.routes.prepare()
+        assert store.jobs.get_job(job.id).state is JobState.RUNNING
+        await callbacks.aclose()
 
 
 async def test_claim_and_start_advance_the_overview_version(store, queued_coding, server_runtime):
@@ -718,9 +774,11 @@ async def test_result_identities_and_durable_inbox_are_required(store, queued_co
     assert (job.result_payload is not None) == (defect in {"accept_id", "result_id"})
 
 
-@pytest.mark.parametrize("committed,with_accept", [(True, True), (True, False), (False, True)])
+@pytest.mark.parametrize("committed,with_accept,last_page", [
+    (True, True, True), (True, False, True), (False, True, True), (True, True, False),
+])
 async def test_registration_only_answers_actual_committed_acceptance(
-    store, prepared_initial, monkeypatch, committed, with_accept, server_runtime,
+    store, prepared_initial, monkeypatch, committed, with_accept, last_page, server_runtime,
 ):
     _flow, subject, _, request, _ = prepared_initial
     job = required(store.jobs.get_job(request.arguments.job_id))
@@ -734,6 +792,9 @@ async def test_registration_only_answers_actual_committed_acceptance(
         job_id=job.id, assignment_token=job.assignment_token, state="failed",
         result_digest=terminal_digest(terminal),
     ))
+
+    # A recovered execution may finish confirming its result before the final inventory page.
+    initial.inventory_complete = last_page
 
     class RegistrationSocket(WaitingSocket):
         def __init__(self):
@@ -771,7 +832,8 @@ async def test_registration_only_answers_actual_committed_acceptance(
     assert (required(store.jobs.get_job(job.id)).result_applied_at is not None) == committed
     registered = next(m for m in map(parse_server_message, socket.sent) if isinstance(m, Registered))
     assert len(registered.recoveries) == 1
-    assert registered.recoveries[0].action == "replay" and registered.ready
+    assert registered.recoveries[0].action == "replay"
+    assert registered.ready is last_page
     assert socket.closed == (1013 if with_accept and not committed else 1000)
 
 

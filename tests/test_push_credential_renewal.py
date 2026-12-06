@@ -181,8 +181,7 @@ async def test_slow_signer_does_not_block_sibling_heartbeat_renewal_or_stop(
     # serial driver at that point; its inbox, poll, stop and write paths stay intact.
     monkeypatch.setattr(callbacks, "on_published", lambda: None)
     monkeypatch.setattr(callbacks, "on_opened", AsyncMock())
-    callbacks.worker = store.workers.list_workers()[0]
-    callbacks.registered = True
+    callbacks.registration.ready = True
     callbacks.session.set_receive_timeout(10)
     for job in (first, second):
         callbacks.dispatch.add(job)
