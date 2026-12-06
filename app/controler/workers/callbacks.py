@@ -18,7 +18,6 @@ from app.contracts.protocol import (
     AcceptResultResponse,
     AcceptStop,
     ExecuteResult,
-    ExecutionTask,
     Failed,
     Heartbeat,
     InferenceResult,
@@ -112,7 +111,7 @@ class ServerCallbacks:
         self.session.drain_timeout = heartbeat_timeout
         self.poll_interval = poll_interval
         self.worker: WorkerRecord | None = None
-        self.current: dict[int, tuple[Job, str, ExecutionTask | None]] = {}
+        self.current: dict[int, Job] = {}
         self.assignment_source = AssignmentSource(
             coordinator, worker_id, self.epoch, heartbeat_interval, session.wake, notify_jobs,
         )
@@ -278,7 +277,9 @@ class ServerCallbacks:
 
     def _matches_current(self, job_id: int, token: str) -> bool:
         current = self.current.get(job_id)
-        return current is not None and hmac.compare_digest(current[1], token)
+        if current is None or current.assignment_token is None:
+            return False
+        return hmac.compare_digest(current.assignment_token, token)
 
     def _validate_active(self, job_id: int, token: str) -> None:
         stop = self.stopping.get(job_id)
@@ -319,12 +320,11 @@ class ServerCallbacks:
             archive = take_archive_notification(self.coordinator.flows, self.worker_id)
             if archive is not None:
                 await self._send(archive)
-        for job, assignment in self.assignment_source.ready(self._flow_awaits_ack):
-            arguments = assignment.arguments
-            self.current[job.id] = job, arguments.assignment_token, arguments.task
+        for job, request in self.assignment_source.ready(self._flow_awaits_ack):
+            self.current[job.id] = job
             self.starting.add(job.id)
-            self.routes.expect_reply(assignment, ExecuteResult, self.on_result)
-            await self._send(assignment)
+            self.routes.expect_reply(request, ExecuteResult, self.on_result)
+            await self._send(request)
 
         if self.register.execute:
             await self.provisioning.poll()
@@ -339,7 +339,7 @@ class ServerCallbacks:
         return until
 
     def _flow_awaits_ack(self, flow_id: int | None) -> bool:
-        return any(job.flow_id == flow_id for job, _, _ in self.current.values()) or any(
+        return any(job.flow_id == flow_id for job in self.current.values()) or any(
             stop.flow_id == flow_id for stop in self.stopping.values()
         )
 
@@ -403,20 +403,12 @@ class ServerCallbacks:
     async def on_message(self, message: WorkerMessageUnion) -> None:
         if isinstance(message, Inventory):
             await self._handle_inventory_page(message)
-        elif isinstance(message, Heartbeat) and self.inference_slot.matches_heartbeat(message):
-            self.assignments.heartbeat_assignment(
+        elif isinstance(message, Heartbeat) and message.job_id not in self.stopping:
+            renewed = self.assignments.heartbeat_assignment(
                 message.job_id, self.worker_id, message.assignment_token, self.epoch,
             )
-        elif (
-            isinstance(message, Heartbeat)
-            and message.job_id not in self.stopping
-            and not self.assignments.heartbeat_assignment(
-                message.job_id,
-                self.worker_id,
-                message.assignment_token,
-                self.epoch,
-            )
-        ):
+            if renewed or self.inference_slot.matches_heartbeat(message):
+                return
             applied, _ = self._stored_result(message.job_id, message.assignment_token)
             if applied.result_applied_at is None or applied.state not in {
                 JobState.DONE,
@@ -443,13 +435,13 @@ class ServerCallbacks:
         if job_id not in self.starting or job_id not in self.current or job_id in self.stopping:
             raise ProtocolViolation("unexpected Started")
         self._validate_active(item.arguments.job_id, item.arguments.assignment_token)
-        job, token, task = self.current[job_id]
-        assert task is not None
+        job = self.current[job_id]
+        assert job.attempt_id is not None
         if not self.assignments.start_assignment(
-            job.id, task.attempt_id, self.worker_id, token, self.epoch
+            job.id, job.attempt_id, self.worker_id, item.arguments.assignment_token, self.epoch
         ):
             raise ProtocolViolation("assignment is no longer active")
-        self.coordinator.mark_started(job, task, self.worker_id)
+        self.coordinator.mark_started(job, self.worker_id)
         self.starting.discard(job_id)
 
     async def on_result(self, item: ExecuteResult, message: WorkerMessageUnion) -> None:
@@ -567,7 +559,9 @@ class ServerCallbacks:
     async def on_error(self, error: ValidationErrorResult,
                        message: WorkerMessageUnion | RejectedMessage) -> None:
         if message.connection_epoch == self.epoch:
-            for job, token, _ in list(self.current.values()):
+            for job in list(self.current.values()):
+                token = job.assignment_token
+                assert token is not None
                 if (
                     error.reply_to == execution_call_id(job.id, token)
                     and error.method == "worker.execute"
@@ -816,7 +810,7 @@ class ServerCallbacks:
                 epoch=self.epoch,
             ).info("")
             self._stored_result(job.id, recovery.assignment_token)
-            self.current[job.id] = job, recovery.assignment_token, None
+            self.current[job.id] = job
             return RecoveryDecision(job_id=job.id, assignment_token=recovery.assignment_token, action="replay")
         if recovery.state == "received":
             requeued = self.assignments.requeue_assignment(
@@ -843,7 +837,7 @@ class ServerCallbacks:
         ):
             await reject("recovery deadline expired")
             return None
-        self.current[job.id] = job, recovery.assignment_token, None
+        self.current[job.id] = job
         self.routes.expect_reply(
             ToolCall(**call_header(execution_call_id(job.id, recovery.assignment_token)), method="worker.execute"),
             ExecuteResult, self.on_result,

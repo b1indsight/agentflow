@@ -16,7 +16,7 @@ flowchart TD
     initial["JobStore.enqueue_job<br/>为当前 Attempt 写入 INITIAL"]
     bootstrap["WorkerExecutor 准备工作区并返回结果"]
     coding["初始化成功时按需排入分支命名推理<br/>分支就绪后组装 CodingTask 并创建 CODING"]
-    dispatch["ServerCallbacks 通过 AssignmentStore 领取 Job<br/>JobCoordinator 调用对应的准备逻辑<br/>控制端读取已保存的编码任务并发送 Assignment"]
+    dispatch["ServerCallbacks 通过 AssignmentStore 领取 Job<br/>JobCoordinator 调用对应的准备逻辑<br/>控制端读取已保存的编码任务并发送 ExecuteRequest"]
     run["WorkerStateCallbacks 接收分配<br/>WorkerExecutor 在绑定工作区调用 CodingAgent"]
     apply["控制端保存 Job 终态<br/>ResultApplication.apply 核验并应用结果"]
     waiting["Flow 进入 review<br/>FlowDelivery 为 waiting，等待用户输入"]
@@ -52,7 +52,7 @@ flowchart TD
 | 读图时要区分的对象 | 谁写入，下一步怎样使用 |
 |---|---|
 | `Flow`、`Attempt`、`Job` | `Flow` 标识整项任务，`current_attempt_id` 选中本次开工。一个 Attempt 可以先后运行多个 Job；等待输入后继续首轮、按意见修订都沿用本轮。创建事务提交后，控制端才唤醒派工。[创建入口](../../app/controler/console/api.py#L288) · [Issue 入口](../../app/controler/events/router.py#L90) · [创建事务](../../app/controler/workflow/creation.py#L27) |
-| `FlowExecution`、`Assignment` | `FlowExecution` 保存 Flow 占用的 worker、工作区和代次。`Assignment` 是发给 worker 的一次作业分配；控制端按作业及分配凭据接收终态，再交给 `ResultApplication`。[绑定对象](../../app/domain/models.py#L178) · [准备派工](../../app/controler/workflow/coordinator.py#L136) · [接收分配](../../app/worker/transport/state.py#L339) · [接收终态](../../app/controler/workers/callbacks.py#L626) |
+| `FlowExecution`、`ExecuteRequest` | `FlowExecution` 保存 Flow 占用的 worker、工作区和代次。`ExecuteRequest` 是发给 worker 的一次作业分配；控制端按作业及分配凭据接收终态，再交给 `ResultApplication`。[绑定对象](../../app/domain/models.py#L178) · [准备派工](../../app/controler/workflow/coordinator.py#L136) · [接收分配](../../app/worker/transport/state.py#L339) · [接收终态](../../app/controler/workers/callbacks.py#L626) |
 | `Attempt.delivery`、`ReviewBatch` | [Attempt](../../app/domain/attempts.py) 的可选属性 `delivery` 保存本轮分支、提交和 PR。[AttemptStore](../../app/persistence/attempts.py) 在同一条 Attempt 记录上读写这些字段。首轮调用 `FlowToolService` 可先得到已准备的回执；结果处理再确认交付。等待输入时补充指令会排入 CODING；已有 PR 时，用户指令、符合条件的 CI 失败也能触发 REVISION。评审分支按批次记录判定。[首轮交付](../../app/controler/workflow/initial.py#L42) · [工具回执](../../app/controler/workflow/tools.py#L257) · [补充指令](../../app/controler/workflow/service.py#L350) · [评审判定](../../app/controler/review/triage.py#L19) · [CI 修订](../../app/controler/reconciliation/ci.py#L10) |
 | 归档事实、执行绑定 | 手动归档可以在本轮尚未交付 PR 时发起。未确认的建 PR 操作可能使 Flow 暂留 `finalizing`；已核实的合并则可在同一事务中直接走完收尾并归档。归档事实保存 Attempt、原因和已知的 PR 证据。原 worker 的停止或结果回执另行驱动工作区释放，查看 `FlowExecution.released_at` 可确认释放时间。[手动归档](../../app/controler/workflow/service.py#L144) · [未合并关闭](../../app/controler/workflow/lifecycle.py#L159) · [合并归档](../../app/controler/workflow/lifecycle.py#L270) · [归档与释放条件](../../app/persistence/flows.py#L347) |
 
@@ -64,12 +64,12 @@ flowchart TD
 2. **控制端把「用 CSV」收为输入。** `append_agent_task` 锁住 Flow，用请求 ID 去重，把正文记入活动记录并标记 `awaiting_agent`。若仍有活跃 Job，留言留待后台扫描。可以续跑时，`_queue_agent_inputs` 在同一把锁内取走本 Attempt 的待办留言，按活动版本排序并清除标记。此处就是本 PR 消除的重复：以前组装任务时又执行一次领取，第二次只会取到空集；现在把第一次领到的列表直接交给组装方。[登记与分流](../../app/controler/workflow/service.py#L288) · [领取 SQL](../../app/persistence/agent_inputs.py#L75)
 3. **把输入变成可恢复的 Job 42。** `enqueue_coding` 将原任务正文和「用 CSV」合成 `CodingTask.task_content`，带上仓库、分支、已有 session 和上次提交 SHA，把任务快照写入 `payload.coding`。`JobStore.enqueue_job` 为当前 Flow 和 Attempt 插入 `kind=coding, state=queued`。领取留言和写 Job 一起提交或回滚。此刻 worker 即使离线，数据库也已保存它将来要做的工作。[冻结执行输入](../../app/controler/workflow/attempts.py#L114) · [插入 Job](../../app/persistence/jobs.py#L112)
 4. **空通知唤醒控制端，控制端为连接选 Job。** 入队事务提交后，PostgreSQL 发出空载荷的 dispatch 通知，监听方唤醒 worker 会话。每个可执行会话的控制端 `poll` 生成本次分配 token，再调用 `assign_job(worker_id, token, epoch)`。即便被唤醒，只有上报了本 Flow 绑定目录、代次相同且该槽空闲的 worker 才能领取 Job 42；没有合格槽位就继续排队。周期轮询也会走同一入口。[通知触发器](../../app/persistence/schema.py#L379) · [唤醒会话](../../app/controler/runtime.py#L186) · [轮询领取](../../app/controler/workers/callbacks.py#L335) · [工作区选择](../../app/persistence/assignments.py#L167)
-5. **领取和允许发送分两次落库。** 领取事务把 Job 42 改为 `running`，写入 worker、token、目录、代次和租约；此时 `dispatch_authorized_at`、`started_at` 都为空。协调器加载任务快照，核对 Flow、Attempt 和工作区，加入本次模型设置和临时凭据，构造完整的 `Assignment(method="worker.execute", arguments=…)`。准备可能耗时，期间 Flow 可能已取消；发送前 `authorize_dispatch` 再检查当前 Attempt、交付和分配归属，成功才写 `dispatch_authorized_at`。这个时间表示从此必须考虑“可能已执行”：授权前租约到期且没有待处理停止请求可以重新排队，授权后缺少 Started 需要对账，直接重跑有重复执行风险。[领取写入](../../app/persistence/assignments.py#L257) · [准备参数](../../app/controler/workflow/coordinator.py#L84) · [发送授权](../../app/persistence/stops.py#L74) · [恢复判定](../../app/domain/recovery_policy.py#L70)
-6. **把一次分配装进一条消息。** 连接处理器为准备好的 Assignment 登记预期回复，再交给 Session 封装成 ServerMessage 发出。下图只列与派发有关的字段。内层调用编号由 Job 和 token 推导，因此同一次分配跨连接仍可关联；外层编号在新建信封时生成，供传输层确认收件。[创建调用](../../app/controler/workflow/coordinator.py#L158) · [封装发送](../../app/controler/workers/callbacks.py#L875) · [调用编号](../../app/contracts/protocol.py#L1028) · [信封编号](../../app/contracts/protocol.py#L1083)
+5. **领取和允许发送分两次落库。** 领取事务把 Job 42 改为 `running`，写入 worker、token、目录、代次和租约；此时 `dispatch_authorized_at`、`started_at` 都为空。协调器加载任务快照，核对 Flow、Attempt 和工作区，加入本次模型设置和临时凭据，构造完整的 `ExecuteRequest(method="worker.execute", arguments=…)`。准备可能耗时，期间 Flow 可能已取消；发送前 `authorize_dispatch` 再检查当前 Attempt、交付和分配归属，成功才写 `dispatch_authorized_at`。这个时间表示从此必须考虑“可能已执行”：授权前租约到期且没有待处理停止请求可以重新排队，授权后缺少 Started 需要对账，直接重跑有重复执行风险。[领取写入](../../app/persistence/assignments.py#L257) · [准备参数](../../app/controler/workflow/coordinator.py#L84) · [发送授权](../../app/persistence/stops.py#L74) · [恢复判定](../../app/domain/recovery_policy.py#L70)
+6. **把一次分配装进一条消息。** 连接处理器为准备好的 ExecuteRequest 登记预期回复，再交给 Session 封装成 ServerMessage 发出。下图只列与派发有关的字段。内层调用编号由 Job 和 token 推导，因此同一次分配跨连接仍可关联；外层编号在新建信封时生成，供传输层确认收件。[创建调用](../../app/controler/workflow/coordinator.py#L158) · [封装发送](../../app/controler/workers/callbacks.py#L875) · [调用编号](../../app/contracts/protocol.py#L1028) · [信封编号](../../app/contracts/protocol.py#L1083)
 
    ```text
    ServerMessage   message_id=M，connection_epoch=本次连接
-   └─ payload[0]   Assignment，method=worker.execute，message_id=E
+   └─ payload[0]   ExecuteRequest，method=worker.execute，message_id=E
       └─ arguments
          ├─ job_id=42，assignment_token=T       E = execution_call_id(42, T)
          ├─ workspace，generation               这次可以使用哪个目录及其代次
@@ -112,7 +112,7 @@ flowchart TD
 | 1. 等待本次连接完成库存和恢复信息上报 | `assert self.worker is not None` 表示这条连接已有 worker 记录。`self.registered` 表示控制端已处理完这次握手的最后一页。还有分页时，poll 返回，Session 在连接接收期限内等待下一页。[入口](../../app/controler/workers/callbacks.py#L301) |
 | 2. 发送当前连接的待发消息 | 连接就绪后，按入队顺序发出准备好的消息，再继续派工。以 skills 为例，连接建立、控制台设置更新和仓库推送都会触发刷新。WorkerSkillSync 在自己的 before_wait 回调中读取配置、获取凭据并将成品消息放入连接的发件队列。[消息入队和发送](../../app/controler/workers/callbacks.py#L314) · [skills 消息](../../app/controler/workers/skills.py) |
 | 3. 处理停止和会话归档 | 枚举该 worker 的待停止 Job。处于 `starting` 的本轮跳过；其余交给 `_begin_stop`，已在停止中的直接返回。新停止请求会取消同一 Flow 的后台准备、尝试重新排队，并发出 `worker.stop`。随后向执行 worker 转发至多一条 Flow 归档事件，由 worker 决定如何清理本地会话。[停止处理](../../app/controler/workers/callbacks.py#L280) · [本轮顺序](../../app/controler/workers/callbacks.py#L323) |
-| 4. 发送已授权的执行 Job | AssignmentSource 检查后台准备结果。同一 Flow 的旧执行或停止操作都已确认时，它处理重排和结束，或复核派发授权与工作区后交出 Assignment。poll 记入 `current` 和 `starting`，登记预期回复并发送。[就绪条件与授权](../../app/controler/workers/assignment_source.py#L48) · [发送](../../app/controler/workers/callbacks.py#L326) |
+| 4. 发送已授权的执行 Job | AssignmentSource 检查后台准备结果。同一 Flow 的旧执行或停止操作都已确认时，它处理重排和结束，或复核派发授权与工作区后交出 ExecuteRequest。poll 记入 `current` 和 `starting`，登记预期回复并发送。[就绪条件与授权](../../app/controler/workers/assignment_source.py#L48) · [发送](../../app/controler/workers/callbacks.py#L326) |
 | 5. 为本连接领取新的执行 Job | 支持 execute 时，先由 `WorkspaceProvisioning.poll` 检查目录需求，再由 AssignmentSource 为这条连接领取 Job，启动后台准备并续租。准备完成会唤醒 Session。一轮最多领取 32 个，领满会主动唤醒连接。[领取循环](../../app/controler/workers/assignment_source.py#L31) · [准备时续租](../../app/controler/workers/assignment_source.py#L85) |
 | 6. 推进独立的推理槽 | 正常走到这里都会调用 `WorkerInferenceSlot.poll`，包括仅支持推理的连接。先清理已结束的推理或发送取消；槽位空闲且 worker 声明推理能力时，用 `slot="infer"` 领取，登记预期回复并在本轮发送 `worker.infer`。[推理分支](../../app/controler/workers/inference.py) |
 | 7. 决定下次最晚何时检查 | poll 返回下次轮询与待发送分配续租时间中较早者。有普通执行、推理或停止操作在途时，Session 还会在等待期间检查连接接收期限。已就绪且空闲时关闭该期限。[返回条件](../../app/controler/workers/callbacks.py#L334) |
@@ -129,7 +129,7 @@ flowchart TD
 
 ### ServerCallbacks 维护哪一份状态？
 
-**只有 worker ID 时怎样发送消息？** 调用 `peer = runtime.gateway.get(worker_id)` 取得当前已发布的 Registration。若返回 None，当前没有可路由的连接。发送单个控制端业务调用或回复时用 `await peer.session.send_payload(item)`。例如传入 Assignment 后，Session 使用自己的 epoch 创建 ServerMessage，再通过发送锁写出。已有完整协议消息时可调用 `await peer.session.send(message)`。需要等待业务回复时，用 `request_reply(peer, call, reply_type, message, timeout=…)`，它在同一个 peer 上先登记回复再发送。控制台查询工作区差异就走这条路径。[路由查找](../../app/communication/gateway.py#L133) · [发送](../../app/communication/session.py#L333) · [实际查询](../../app/controler/console/api.py#L180)
+**只有 worker ID 时怎样发送消息？** 调用 `peer = runtime.gateway.get(worker_id)` 取得当前已发布的 Registration。若返回 None，当前没有可路由的连接。发送单个控制端业务调用或回复时用 `await peer.session.send_payload(item)`。例如传入 ExecuteRequest 后，Session 使用自己的 epoch 创建 ServerMessage，再通过发送锁写出。已有完整协议消息时可调用 `await peer.session.send(message)`。需要等待业务回复时，用 `request_reply(peer, call, reply_type, message, timeout=…)`，它在同一个 peer 上先登记回复再发送。控制台查询工作区差异就走这条路径。[路由查找](../../app/communication/gateway.py#L133) · [发送](../../app/communication/session.py#L333) · [实际查询](../../app/controler/console/api.py#L180)
 
 **谁持有 Session？** 每条已发布的控制端 worker 连接有 **4 个对象**把同一个 Session 直接保存为字段。
 

@@ -20,8 +20,8 @@ from app.contracts.protocol import (
     AcceptResultResponse,
     AcceptStop,
     AcceptStopArguments,
-    Assignment,
     CancelJob,
+    ExecuteRequest,
     ExecuteResult,
     ExecutionIdentity,
     ExecutionStopped,
@@ -132,7 +132,7 @@ class WorkerStateCallbacks:
     def bind(self, routes: Dispatcher[ServerMessageUnion]) -> None:
         self.routes = routes
         if self.runtime.settings.execute:
-            routes.register("worker.execute", Assignment, self.on_execute)
+            routes.register("worker.execute", ExecuteRequest, self.on_execute)
             routes.register("worker.stop", StopExecution, self.on_stop)
             routes.register("worker.reject_recovery", RecoveryRejected, self.on_reject)
             routes.register("worker.provision", RepositoryDemand, self.on_provision)
@@ -338,7 +338,7 @@ class WorkerStateCallbacks:
             messages.append(inference)
         return messages
 
-    async def on_execute(self, call: Assignment, message: ServerMessageUnion) -> None:
+    async def on_execute(self, call: ExecuteRequest, message: ServerMessageUnion) -> None:
         arguments = call.arguments
         if not self.ready or call.message_id != execution_call_id(
             arguments.job_id, arguments.assignment_token
@@ -590,7 +590,7 @@ class WorkerStateCallbacks:
             self._unmatched_error_logged = True
 
     def on_rejected(self, message: RejectedMessage) -> Ready:
-        """Reject the whole message without recording Assignment or granting control effects."""
+        """Reject the whole message without recording ExecuteRequest or granting control effects."""
         if (
             not self.ready
             or message.connection_epoch != self.session.epoch

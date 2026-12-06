@@ -11,10 +11,10 @@ from app.contracts.protocol import (
     AcceptResultArguments,
     AcceptResultRequest,
     AcceptResultResponse,
-    Assignment,
     AssignmentArguments,
     CodingResult,
     ConversationResult,
+    ExecuteRequest,
     ExecuteResult,
     ExecutionIdentity,
     Failed,
@@ -153,14 +153,14 @@ class ScriptedSocket:
 
     async def send_text(self, data):
         self.sent.append(data)
-        if any(isinstance(item, Assignment) for item in parse_server_message(data).payload):
+        if any(isinstance(item, ExecuteRequest) for item in parse_server_message(data).payload):
             self.assignment_sent.set()
 
     def assignment(self) -> tuple[AssignmentArguments, str]:
         for raw in self.sent:
             message = parse_server_message(raw)
             for item in message.payload:
-                if isinstance(item, Assignment):
+                if isinstance(item, ExecuteRequest):
                     assert message.connection_epoch is not None
                     return item.arguments, message.connection_epoch
         raise AssertionError("assignment not sent")
@@ -210,7 +210,7 @@ async def test_claim_and_start_advance_the_overview_version(store, queued_coding
     claimed = console.detail(flow.id)
     assert claimed.state_version > queued.state_version
     assert claimed.action == "coding:running" and "等待 Worker 确认开始" in claimed.reason
-    (_, token, preparing), = callbacks.assignment_source.pending.values()
+    (token, (_, preparing)), = callbacks.assignment_source.pending.items()
     await preparing
     await callbacks.poll()
     started = Started(**call_header(), method="server.execution_started",
@@ -236,7 +236,7 @@ async def test_gateway_authorizes_dispatch_after_preparation(store, queued_codin
     monkeypatch.setattr(handler.coordinator, "prepare_for_assignment", reassigned)
     await serve_worker(socket, serve=handler.serve_worker_session,
                        worker_tokens={"worker-1": "worker-secret"})
-    assert not any(isinstance(item, Assignment) for item in sent_items(socket.sent))
+    assert not any(isinstance(item, ExecuteRequest) for item in sent_items(socket.sent))
     persisted = required(store.jobs.get_job(queued_coding[1].id))
     assert persisted.started_at is None and persisted.dispatch_authorized_at is None
     assert persisted.assignment_token == "reassigned-token"
@@ -816,7 +816,7 @@ async def test_split_result_acceptance_orders_same_flow_successor_after_ack(stor
     callbacks.on_published()
     await callbacks.on_opened()
     await callbacks.poll()
-    (job, token, preparing), = callbacks.assignment_source.pending.values()
+    (token, (job, preparing)), = callbacks.assignment_source.pending.items()
     await preparing
     await callbacks.poll()
     started = Started(**call_header(), method="server.execution_started",
@@ -828,7 +828,7 @@ async def test_split_result_acceptance_orders_same_flow_successor_after_ack(stor
     assert ControlService(database=store.database).retry(queued_coding[0])
     report_settled(store, job.id, epoch="epoch")
     await callbacks.poll()
-    (following, following_token, preparation), = callbacks.assignment_source.pending.values()
+    (following_token, (following, preparation)), = callbacks.assignment_source.pending.items()
     await preparation
     try:
         await callbacks.poll()
@@ -837,7 +837,7 @@ async def test_split_result_acceptance_orders_same_flow_successor_after_ack(stor
         await callbacks.on_accept_result(accept, worker_message(accept, epoch="epoch"))
         await callbacks.poll()
         sent = [item for call in callbacks.session.send.call_args_list for item in call.args[0].payload]
-        assert [type(item) for item in sent] == [Assignment, AcceptResultResponse, Assignment]
+        assert [type(item) for item in sent] == [ExecuteRequest, AcceptResultResponse, ExecuteRequest]
         assert set(callbacks.current) == {following.id} and not callbacks.assignment_source.pending
         assert required(store.jobs.get_job(following.id)).dispatch_authorized_at is not None
     finally:

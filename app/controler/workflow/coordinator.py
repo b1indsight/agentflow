@@ -7,10 +7,10 @@ from datetime import timedelta
 from pluggy import PluginManager
 
 from app.contracts.protocol import (
-    Assignment,
     AssignmentArguments,
     AssignmentSecret,
     CodingTask,
+    ExecuteRequest,
     ExecutionTask,
     Failed,
     PushSecret,
@@ -90,7 +90,7 @@ class JobCoordinator:
         worker: str,
         token: str,
         epoch: str,
-    ) -> Assignment | PreparationState:
+    ) -> ExecuteRequest | PreparationState:
         """Build an unstarted assignment, keeping read retries separate from signing failures."""
         prepared: ExecutionTask | PreparationState
         if job.kind in (JobKind.INITIAL, JobKind.CODING):
@@ -155,7 +155,7 @@ class JobCoordinator:
             workspace=job.workspace, generation=job.generation, task=prepared, secret=secret,
             model=model, effort=effort,
         )
-        return Assignment(**call_header(execution_call_id(job.id, token)), method="worker.execute", arguments=arguments)
+        return ExecuteRequest(**call_header(execution_call_id(job.id, token)), method="worker.execute", arguments=arguments)
 
     async def _prepare_task(
         self, job: Job, worker: str, token: str, epoch: str,
@@ -236,15 +236,16 @@ class JobCoordinator:
         capability = await self.github.installation(installation_id).create_push_capability(repository)
         return PushSecret.model_validate(capability, from_attributes=True)
 
-    def mark_started(self, job: Job, task: ExecutionTask, worker_id: str) -> None:
+    def mark_started(self, job: Job, worker_id: str) -> None:
         flow = self.flows.get_flow(job.required_flow_id)
         if flow is None:
             raise ValueError(f"flow {job.flow_id} disappeared")
         if preparation_retired(flow, job.kind, job.attempt_id, attempts=self.attempts):
             return
-        attempt = self.attempts.get_attempt(task.attempt_id)
+        assert job.attempt_id is not None
+        attempt = self.attempts.get_attempt(job.attempt_id)
         if attempt is None:
-            raise ValueError(f"attempt {task.attempt_id} disappeared")
+            raise ValueError(f"attempt {job.attempt_id} disappeared")
         execution = self.flows.get_flow_execution(flow.id)
         if execution is None or execution.worker_id != worker_id:
             raise ValueError(f"flow {flow.id} is not bound to worker {worker_id}")

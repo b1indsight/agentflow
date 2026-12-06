@@ -4,7 +4,7 @@ import asyncio
 from collections.abc import Callable, Iterator
 from uuid import uuid4
 
-from app.contracts.protocol import MAX_PAYLOAD_ITEMS, Assignment
+from app.contracts.protocol import MAX_PAYLOAD_ITEMS, ExecuteRequest
 from app.controler.workers.errors import ProtocolViolation
 from app.controler.workflow.coordinator import JobCoordinator
 from app.controler.workflow.preparation import PreparationStale, PreparationState
@@ -27,7 +27,7 @@ class AssignmentSource:
         self.heartbeat_interval = heartbeat_interval
         self.wake, self.notify_jobs = wake, notify_jobs
         self.renew_waiting_at: float | None = None
-        self.pending: dict[str, tuple[Job, str, asyncio.Task[Assignment | PreparationState]]] = {}
+        self.pending: dict[str, tuple[Job, asyncio.Task[ExecuteRequest | PreparationState]]] = {}
 
     def claim(self) -> None:
         """Start preparation in the background so the connection can keep receiving."""
@@ -37,7 +37,7 @@ class AssignmentSource:
             if job is None:
                 return
             task = asyncio.create_task(self.prepare(job, token))
-            self.pending[token] = job, token, task
+            self.pending[token] = job, task
             task.add_done_callback(self._prepared)
         self.wake()
 
@@ -46,13 +46,13 @@ class AssignmentSource:
             task.exception()
         self.wake()
 
-    def ready(self, blocked: Callable[[int | None], bool]) -> Iterator[tuple[Job, Assignment]]:
+    def ready(self, blocked: Callable[[int | None], bool]) -> Iterator[tuple[Job, ExecuteRequest]]:
         """Dispatch in claim order, after the previous same-Flow journal ACK."""
         waiting = False
         renew_later = False
         now = asyncio.get_running_loop().time()
         renew_due = self.renew_waiting_at is None or now >= self.renew_waiting_at
-        for job, token, task in list(self.pending.values()):
+        for token, (job, task) in list(self.pending.items()):
             job_id = job.id
             if not task.done():
                 waiting = True
@@ -91,7 +91,7 @@ class AssignmentSource:
 
     async def cancel_flow(self, flow_id: int) -> None:
         """Join preparation before releasing claims for a stopping Flow."""
-        for job, token, task in list(self.pending.values()):
+        for token, (job, task) in list(self.pending.items()):
             if job.flow_id == flow_id:
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
@@ -99,7 +99,7 @@ class AssignmentSource:
                 self.assignments.requeue_assignment(job.id, self.worker_id, token, self.epoch)
 
     async def aclose(self) -> None:
-        tasks = [task for _, _, task in self.pending.values()]
+        tasks = [task for _, task in self.pending.values()]
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
@@ -107,7 +107,7 @@ class AssignmentSource:
 
     async def prepare(
         self, job: Job, token: str
-    ) -> Assignment | PreparationState:
+    ) -> ExecuteRequest | PreparationState:
         """Keep the claim leased until preparation finishes or cancellation joins it."""
         preparing = asyncio.create_task(self.coordinator.prepare_for_assignment(job, self.worker_id, token, self.epoch))
         try:

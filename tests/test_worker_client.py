@@ -10,12 +10,12 @@ from app.contracts.conversation import HistoryPage
 from app.contracts.protocol import (
     AcceptResultRequest,
     AcceptResultResponse,
-    Assignment,
     AssignmentArguments,
     CodingResult,
     CodingTask,
     ConversationQuery,
     ConversationResult,
+    ExecuteRequest,
     ExecuteResult,
     ExecutionResult,
     ExecutionTask,
@@ -55,7 +55,7 @@ def assignment_message(work: AssignmentArguments, epoch: str = "epoch-1") -> Ser
         **message_header(epoch),
         control=None,
         payload=[
-            Assignment(
+            ExecuteRequest(
                 **call_header(execution_call_id(work.job_id, work.assignment_token)),
                 method="worker.execute",
                 arguments=work,
@@ -712,7 +712,7 @@ async def test_cancelled_disconnected_tool_does_not_leak_into_resumed_or_next_as
     class Journal(ExecutionState):
         def record_received(self, work):
             if work.job_id == 6:
-                # Continuous reading may prefetch the next Assignment; application still waits for ACK.
+                # Continuous reading may prefetch the next ExecuteRequest; application still waits for ACK.
                 assert self.assignment is None and self.load().acknowledged
             return super().record_received(work)
 

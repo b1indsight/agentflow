@@ -444,7 +444,7 @@ async def test_inflight_revision_is_acknowledged_without_reopening_closed_delive
 ):
     flow, job, task, github, subject = pending_revision
     assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "token", "epoch")
-    subject.mark_started(job, task, "worker-a")
+    subject.mark_started(job, "worker-a")
     github.sha = "revision"
     remote = GitHub(flow, head_sha="revision")
     async def observe_remote(pr):

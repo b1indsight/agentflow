@@ -19,7 +19,7 @@
 |---|---|---|
 | ServerCallbacks | 注册分页、库存和恢复核对，出站队列、关键回复重放，以及普通执行的 current、starting、stopping、stopped。 | 驱动 poll 顺序，发送已授权的执行调用，接收启动、心跳、结果和停止确认。归档模块按 worker 提供通知，poll 负责发送。[连接驱动](../../app/controler/workers/callbacks.py#L307) |
 | Session | 接收期限和连接等待。 | ServerCallbacks 根据在途工作启停计时，并在接受有效消息后报告活动。 |
-| AssignmentSource | 已领取且正在准备的执行 Job、续租、准备结果和派发授权。 | 读取连接提供的同 Flow 确认状态，把可发送的 Job 和 Assignment 交给 poll。[领取与授权](../../app/controler/workers/assignment_source.py#L31) |
+| AssignmentSource | 已领取且正在准备的执行 Job、续租、准备结果和派发授权。 | 读取连接提供的同 Flow 确认状态，把可发送的 Job 和 ExecuteRequest 交给 poll。[领取与授权](../../app/controler/workers/assignment_source.py#L31) |
 | WorkspaceProvisioning | 查询目录需求，维护各仓库的在途请求、超时和重试时间，处理增配回复。 | poll 在领取执行 Job 前推进一次增配。worker 上报实际库存时仍由注册和库存入口处理。[工作区增配](../../app/controler/workers/provisioning.py) |
 | WorkerInferenceSlot | 独立推理槽的当前 Job、取消状态、请求和结果。 | poll 推进推理槽。向回调提供当前推理的身份匹配。[推理槽](../../app/controler/workers/inference.py) |
 | PushCredentialRenewals | 正在签发的凭据请求、签发结果，以及写出凭据时的归属复核。 | 自行绑定请求和 before_wait；读取本连接当前分配与停止状态。断开时取消并等待签发任务。[凭据续签](../../app/controler/workers/credentials.py) |
@@ -29,7 +29,7 @@ Flow 工具请求由 ServerFlowCallbacks 处理，文件请求由 ServerFileCall
 ## 用一次编码 Job 串起这些接口
 
 1. **连接就绪。** Runtime 创建实例；Gateway 发布连接并调用 opened。ServerCallbacks 处理 worker 的库存和恢复记录，最后一页核对完成后回复 Registered(ready=True)。[握手](../../app/controler/workers/callbacks.py#L210)
-2. **领取并发出。** 每条连接有一个 AssignmentSource，负责领取执行 Job、在 JobCoordinator 准备期间续租，以及处理重排和结束。poll 提供当前 Flow 是否仍在等确认的判断。AssignmentSource.ready 逐个核对派发授权和工作区，交出 Job 和可发送的 Assignment。ServerCallbacks 登记 current、starting 和结果回调后立即发送。[领取与授权](../../app/controler/workers/assignment_source.py#L31) · [派发](../../app/controler/workers/callbacks.py#L320)
+2. **领取并发出。** 每条连接有一个 AssignmentSource，负责领取执行 Job、在 JobCoordinator 准备期间续租，以及处理重排和结束。poll 提供当前 Flow 是否仍在等确认的判断。AssignmentSource.ready 逐个核对派发授权和工作区，交出 Job 和可发送的 ExecuteRequest。ServerCallbacks 将同一个 Job 记入 current[job.id]，登记启动标记和结果回调后发送 ExecuteRequest。后续心跳只更新该心跳的 Job ID 和领取 token 所对应的记录。[领取与授权](../../app/controler/workers/assignment_source.py#L31) · [派发](../../app/controler/workers/callbacks.py#L320)
 3. **接收执行进度。** worker 发 server.execution_started，回调核对 Job 和 token，调用 AssignmentStore 写启动记录，移除 starting。心跳走续租路径。执行中的 Flow 工具请求由 Dispatcher 直接交给 Flow 子回调；文件登记由 Runtime 同时挂载的 ServerFileCallbacks 处理。[启动](../../app/controler/workers/callbacks.py#L442) · [心跳](../../app/controler/workers/callbacks.py#L404) · [同连接的文件回调](../../app/controler/runtime.py#L163)
 4. **保存结果并确认。** worker.execute 的终态回复进入 on_result，先持久化，再调用 ResultApplication.apply。worker 随后的 server.accept_result 进入 on_accept_result；接受完成后移除匹配的 current 条目并唤醒调度。业务回执和 Session 的传输 ACK 各自有独立的处理点。[终态处理](../../app/controler/workers/callbacks.py#L456) · [结果确认](../../app/controler/workers/callbacks.py#L484)
 
@@ -37,7 +37,7 @@ Flow 工具请求由 ServerFlowCallbacks 处理，文件请求由 ServerFileCall
 
 ## 派发顺序、心跳和错误入口
 
-同一连接的普通执行 Job 按领取顺序进入 AssignmentSource。多个 Job 可并行准备，但只有队首能获准发送；队首还在准备，或其 Flow 上一次执行还在等结果或停止确认时，后继就绪的 Assignment 继续等待并续租。停止、归档通知和独立推理槽仍能推进。[FIFO 与续租](../../app/controler/workers/assignment_source.py#L49)
+同一连接的普通执行 Job 按领取顺序进入 AssignmentSource。多个 Job 可并行准备，但只有队首能获准发送；队首还在准备，或其 Flow 上一次执行还在等结果或停止确认时，后继就绪的 ExecuteRequest 继续等待并续租。停止、归档通知和独立推理槽仍能推进。[FIFO 与续租](../../app/controler/workers/assignment_source.py#L49)
 
 worker 默认每 15 秒为自己获准执行的各 Job 发送带 Job ID 和分配 token 的心跳。控制端用 worker、epoch、token 和工作区校验归属。普通运行中 Job 的有效心跳更新数据库 heartbeat_at 并延长租约（默认 60 秒）；推理 Job 只更新 heartbeat_at，绝对执行期限固定。准备阶段的续租由控制端自己完成。[心跳产生](../../app/worker/transport/state.py#L327) · [持久化](../../app/persistence/assignments.py#L346)
 

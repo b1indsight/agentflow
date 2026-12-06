@@ -254,7 +254,7 @@ class RecoveryDescriptor(ProtocolModel):
 
 
 class ExecutionIdentity(ProtocolModel):
-    """Assignment authority, independent of a connection or message identity."""
+    """Identity of one Job claim across messages and reconnections."""
 
     job_id: int
     assignment_token: str
@@ -409,9 +409,15 @@ class ValidationErrorResult(ToolResult):
     error: PayloadValidationError
 
 
-class Assignment(ToolCall):
+class ExecuteRequest(ToolCall):
+    """Wire call to execute a claimed Job."""
+
     method: Literal["worker.execute"]
     arguments: AssignmentArguments
+
+
+# Keep the original Python import compatible with the existing wire contract.
+Assignment = ExecuteRequest
 
 
 class StopExecution(ToolCall):
@@ -781,7 +787,7 @@ class FlowToolResponse(ToolResult):
 # The two fixed packages, grouped by receiving endpoint. Each alias is
 # the only list of its members; directional parsing and _FIXED_METHODS derive from them.
 type WorkerCalls = (
-    Assignment | StopExecution | ConversationQuery | WorkspaceDiffQuery | FileQuery | InferenceRequest
+    ExecuteRequest | StopExecution | ConversationQuery | WorkspaceDiffQuery | FileQuery | InferenceRequest
     | RecoveryRejected | RepositoryDemand | CatalogQuery | SyncSkills | FlowArchived
 )
 type WorkerResults = (
@@ -853,7 +859,7 @@ def reaction_job(item: ToolCall | ToolResult) -> int | None:
     """Identify job-local ordering, including server commands that carry no worker liveness."""
     if identity := item.execution():
         return identity[0]
-    if isinstance(item, (Assignment, StopExecution, RecoveryRejected)):
+    if isinstance(item, (ExecuteRequest, StopExecution, RecoveryRejected)):
         return item.arguments.job_id
     if isinstance(item, (InferenceRequest, InferenceResult)):
         return item.job_id

@@ -10,7 +10,7 @@ import pytest
 
 from app.communication.inprocess import in_process_transport_pair
 from app.contracts.protocol import (
-    Assignment,
+    ExecuteRequest,
     ExecutionIdentity,
     Heartbeat,
     InferenceRequest,
@@ -352,7 +352,7 @@ async def test_completed_inference_heartbeat_skips_renewal_but_dispatches_payloa
 
         coding = enqueue_job(store, flow.id, JobKind.INITIAL)
         server.gateway.wake_all()
-        call = await next_call(Assignment)
+        call = await next_call(ExecuteRequest)
         await outgoing.put(WorkerMessage(**message_header(epoch), control=None, payload=[
             Started(**call_header(), method="server.execution_started",
                     arguments=ExecutionIdentity(job_id=coding.id,

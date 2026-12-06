@@ -6,7 +6,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from app.contracts.protocol import Assignment, Failed, RevisionTask, call_header
+from app.contracts.protocol import ExecuteRequest, Failed, RevisionTask, call_header
 from app.contracts.receipts import decode_result_inbox
 from app.controler.workers.assignment_source import AssignmentSource
 from app.controler.workflow.lifecycle import pause_delivery
@@ -32,18 +32,18 @@ async def test_ready_successor_keeps_lease_while_waiting_for_fifo_head():
     for job_id in (1, 2):
         args = _assignment(job_id=job_id, flow_id=job_id)
         job = Mock(id=job_id, flow_id=job_id, workspace=args.workspace, generation=args.generation)
-        source.pending[str(job_id)] = job, str(job_id), loop.create_future()
+        source.pending[str(job_id)] = job, loop.create_future()
 
     def complete(job_id):
-        job, _, future = source.pending[str(job_id)]
-        future.set_result(Assignment(**call_header(), method="worker.execute",
+        job, future = source.pending[str(job_id)]
+        future.set_result(ExecuteRequest(**call_header(), method="worker.execute",
                                      arguments=_assignment(job_id=job.id, flow_id=job.flow_id)))
 
     source.stops = Mock()
     complete(2)
     retired = loop.create_future()
     retired.set_result(JobState.DONE)
-    source.pending["retired"] = Mock(id=3), "retired", retired
+    source.pending["retired"] = Mock(id=3), retired
     coordinator.assignments.finish_assignment.return_value = False
     assert not list(source.ready(lambda _: False))
     coordinator.assignments.heartbeat_assignment.assert_called_once_with(2, "worker", "2", "epoch")
@@ -143,7 +143,7 @@ async def test_transient_read_requeues_and_recovers_without_a_revision_cycle(sto
     retry = store.assignments.assign_job("worker-a", "retry", "epoch")
     prepared = await preparation.prepare(retry, "retry")
     assert (
-        isinstance(prepared, Assignment)
+        isinstance(prepared, ExecuteRequest)
         and isinstance(prepared.arguments.task, RevisionTask)
         and prepared.arguments.secret is not None
     )

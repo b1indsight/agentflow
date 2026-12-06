@@ -12,7 +12,7 @@ import pytest
 from pydantic import SecretStr
 
 from app.contracts.protocol import (
-    Assignment,
+    ExecuteRequest,
     SkillRepositorySource,
     StopExecution,
     parse_server_message,
@@ -231,7 +231,7 @@ async def test_cancel_unreceived_dispatch_after_worker_restart(store, remote_flo
 
     async def intercept(socket, raw):
         for item in parse_server_message(raw).payload:
-            if isinstance(item, Assignment) and item.arguments.flow_id == flow.id:
+            if isinstance(item, ExecuteRequest) and item.arguments.flow_id == flow.id:
                 lost.set()
                 return  # Drop the dispatch before the Worker receives it.
             if isinstance(item, StopExecution):

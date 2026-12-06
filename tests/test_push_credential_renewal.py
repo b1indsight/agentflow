@@ -34,7 +34,7 @@ def renewal_message(job_id, token):
 
 async def renew(runtime, job):
     callbacks = server_callbacks(runtime, "worker-a", "epoch")
-    callbacks.current[job.id] = job, job.assignment_token, None
+    callbacks.current[job.id] = job
     routes = Dispatcher()
     callbacks.bind(routes)
     routes.freeze()
@@ -184,7 +184,7 @@ async def test_slow_signer_does_not_block_sibling_heartbeat_renewal_or_stop(
     callbacks.worker = store.workers.list_workers()[0]
     callbacks.registered = True
     callbacks.session.set_receive_timeout(10)
-    callbacks.current = {j.id: (j, j.assignment_token, None) for j in (first, second)}
+    callbacks.current = {j.id: j for j in (first, second)}
     session = callbacks.session
     socket = session._transport
     session.start()

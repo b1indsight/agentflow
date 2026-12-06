@@ -129,7 +129,7 @@ async def finish_naming_and_claim(store, subject, initial, worker, token, epoch)
 
 
 async def test_initial_freezes_flow_base_and_coding_reads_latest_issue(store, monkeypatch):
-    from app.contracts.protocol import Assignment, WorkspaceInitResult, execution_call_id
+    from app.contracts.protocol import ExecuteRequest, WorkspaceInitResult, execution_call_id
     from app.github import Issue
     from tests.workspace_fixtures import report_settled
 
@@ -142,7 +142,7 @@ async def test_initial_freezes_flow_base_and_coding_reads_latest_issue(store, mo
     subject = coordinator(store, github)
     initial = store.assignments.assign_job("worker-a", "init-token", "epoch")
     assignment = await subject.prepare_for_assignment(initial, "worker-a", "init-token", "epoch")
-    assert isinstance(assignment, Assignment)
+    assert isinstance(assignment, ExecuteRequest)
     assert assignment.message_id == execution_call_id(initial.id, "init-token")
     assert assignment.arguments.task.model_dump() == initial.payload["workspace_init"]
     assert all(call["operation"] not in {"fetch_repository", "fetch_issue"} for call in github.resource_calls)
@@ -165,7 +165,7 @@ async def test_initial_freezes_flow_base_and_coding_reads_latest_issue(store, mo
     ("codex", "codex-selected", "ultra"), ("amp", "openai/gpt-6.1-sol", "low"), ("agy", "gemini-4-neon", "high"),
 ])
 async def test_assignment_selects_coding_default_without_inference_capability(store, agent_type, expected, effort):
-    from app.contracts.protocol import Assignment
+    from app.contracts.protocol import ExecuteRequest
     from app.persistence.settings import SettingsStore
 
     flow = ControlService(database=store.database).create_flow("owner/repo", 8, 42, coding_agent=agent_type)
@@ -186,7 +186,7 @@ async def test_assignment_selects_coding_default_without_inference_capability(st
         }, expected_revision=0,
     )
     assignment = await subject.prepare_for_assignment(job, "worker-a", "token", "epoch")
-    assert isinstance(assignment, Assignment) and assignment.arguments.model == expected
+    assert isinstance(assignment, ExecuteRequest) and assignment.arguments.model == expected
     assert assignment.arguments.task.model_dump().get("coding_agent") == (agent_type if allowed else None)
     SettingsStore(store.database).update(
         {

@@ -9,9 +9,9 @@ from pydantic import JsonValue, ValidationError
 from app.contracts.protocol import (
     PROTOCOL_VERSION,
     AcceptResultRequest,
-    Assignment,
     CancelJob,
     CodingTaskResult,
+    ExecuteRequest,
     ExecuteResult,
     Failed,
     FlowArchived,
@@ -229,7 +229,7 @@ def test_assignment_secret_remains_wire_only_and_flow_identity_is_checked() -> N
     }
     parsed = parse_server_message(json.dumps(message([call("worker.execute", arguments)])))
     item = parsed.payload[0]
-    assert isinstance(item, Assignment) and item.arguments.secret is not None
+    assert isinstance(item, ExecuteRequest) and item.arguments.secret is not None
     assert item.arguments.secret.push.token.get_secret_value() == "push-token"
     assert "push-token" not in repr(parsed)
     assert "push-token" in parsed.model_dump_json()
