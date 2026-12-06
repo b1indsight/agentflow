@@ -159,15 +159,10 @@ CONSOLE_WORKER_CHANGED = """
 CREATE OR REPLACE FUNCTION console_worker_changed() RETURNS TRIGGER AS $$
 BEGIN
  IF NEW.repository IS NULL AND (TG_OP='INSERT' OR NEW.connection_epoch IS DISTINCT FROM OLD.connection_epoch) THEN
- PERFORM console_enqueue_sources(flow_id, ARRAY['worker']) FROM (
-   SELECT flow_id FROM flow_executions WHERE worker_id=NEW.worker_id
-   UNION
-   -- Include outstanding historical gaps and in-flight scans racing this reconnect.
-   SELECT j.flow_id FROM jobs j JOIN console_sync s ON s.flow_id=j.flow_id
-   WHERE j.assigned_worker_id=NEW.worker_id AND j.kind IN ('initial','coding','revision')
-   AND ((s.pending AND s.source='worker') OR
-        (s.reason='worker_unavailable' AND s.source LIKE 'worker:'||j.attempt_id||':%'))
- ) affected ORDER BY flow_id;
+ PERFORM console_enqueue_sources(e.flow_id, ARRAY['worker'])
+ FROM flow_executions e JOIN flows f ON f.id=e.flow_id
+ WHERE e.worker_id=NEW.worker_id AND e.released_at IS NULL AND f.state<>'archived' AND NOT f.history_only
+ ORDER BY e.flow_id;
  END IF;
  RETURN NEW;
 END;

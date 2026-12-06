@@ -141,7 +141,7 @@ def _pending_schema_updates(connection: Connection[Row], relations: dict[str, st
                 ))
             if connection.execute(
                 "SELECT 1 WHERE strpos(pg_get_functiondef('console_worker_changed()'::regprocedure),"
-                " 'console_enqueue_sources') = 0"
+                " 'e.released_at IS NULL') = 0"
             ).fetchone():
                 updates.extend((CONSOLE_ENQUEUE, CONSOLE_WORKER_CHANGED))
             if connection.execute(
