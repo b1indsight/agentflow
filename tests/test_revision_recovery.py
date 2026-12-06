@@ -8,6 +8,7 @@ from tests.test_review_batches import settle
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import pytest
 from psycopg.types.json import Jsonb
@@ -46,7 +47,7 @@ from app.github import (
 from tests.flow_fixtures import enqueue_job
 from tests.github import RecordingGitHub, record_call
 from tests.review_memory import judge_decision
-from tests.test_coordinator import coordinator
+from tests.test_coordinator import apply_result, coordinator
 from tests.test_merge import route_merge
 from tests.test_revision_delivery import revision_output, verified_result
 from tests.workspace_fixtures import register_worker, report_settled
@@ -185,6 +186,12 @@ async def test_answer_uses_fresh_pr_without_adopting_external_delivery(store, pe
     assert accept(store, job, result) == "pending"
     assert await subject.results.apply(job.id) is JobState.DONE
     assert store.attempts.get_delivery(flow.id) == before
+    assert store.jobs.get_job(job.id).payload["review_head_sha"] == "external"
+    with store.connection() as connection:
+        assert connection.execute(
+            "SELECT addressed_sha FROM review_versions WHERE item_id=%s AND version=%s",
+            (item.item_id, item.version),
+        ).fetchone()["addressed_sha"] == "external"
     assert not store.reviews.pending(flow.id) and not github.review_requests
     assert any(body.startswith("问题答复：") for body in github.comments)
 
@@ -714,3 +721,106 @@ async def test_durable_result_readers_reject_corrupt_evidence_without_rewriting(
     after = store.jobs.get_job(job.id)
     assert after.result_payload == payload and after.result_digest == digest
     assert after.result_applied_at is None and store.results.get_plan(job.id) is None
+
+
+@pytest.fixture
+def browser_recovery(completed_open_initial):
+    flow, subject, github, _, _ = completed_open_initial
+    return flow, subject, github
+
+
+async def test_retry_delivers_owner_input_that_failed_before_agent_invocation(
+    store, browser_recovery,
+):
+    # The failed job was Started by a worker, but the original conversation never saw the question.
+    flow, subject, _ = browser_recovery
+    service = ControlService(database=store.database)
+    service.append_agent_task(flow.id, "Keep the existing tests", str(uuid4()))
+    job = store.assignments.assign_job("worker-a", "first", "epoch")
+    task = await subject.prepare(job)
+    assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "first", "epoch")
+    subject.mark_started(job, task, "worker-a")
+    failed = verified_result(task, exit_code=65, last_message="", output=None,
+                             failure_stage="baseline", failure_detail="local branch has unpublished commits")
+    assert await apply_result(subject, job, failed) is JobState.FAILED
+    report_settled(store, job.id, epoch="epoch")
+    assert service.retry(flow)
+    followup = await subject.prepare(store.assignments.assign_job("worker-a", "retry", "epoch"))
+    assert followup.resume_session_id == task.resume_session_id
+    assert "Keep the existing tests" in followup.task_content
+    assert "local branch has unpublished commits" in followup.task_content
+
+
+async def test_retry_keeps_undispatched_instruction_current(store, browser_recovery):
+    # Signing can fail after the task is frozen but before the worker receives it.
+    flow, subject, _ = browser_recovery
+    service = ControlService(database=store.database)
+    service.append_agent_task(flow.id, "Increment exactly once", str(uuid4()))
+    original = store.assignments.assign_job("worker-a", "first", "epoch")
+    await subject.prepare(original)
+    await subject.fail(original, "assignment capability failed")
+    assert service.retry(flow)
+    replacement = store.assignments.assign_job("worker-a", "second", "epoch")
+    task = await subject.prepare(replacement)
+    assert replacement.id != original.id
+    assert task.task_content.endswith("# Current request\nIncrement exactly once")
+    assert "# Previous task" not in task.task_content
+
+
+async def test_console_retries_reconcile_previous_work_without_repeating_requests(
+    store, browser_recovery,
+):
+    flow, subject, _ = browser_recovery
+    service = ControlService(database=store.database)
+    original = "Increment the version once."
+    service.append_agent_task(flow.id, original, str(uuid4()))
+    for index in range(3):
+        job = store.assignments.assign_job("worker-a", str(index), "epoch")
+        task = await subject.prepare(job)
+        assert task.task_content.count(original) == 1
+        assert "/private/backend.stderr" not in task.task_content
+        if index:
+            assert task.task_content.count("Retry status:") == 1
+            assert "do not repeat completed changes" in task.task_content
+            background, _, current = task.task_content.rpartition("]]>\n</agentflow_context>")
+            assert original in background and original not in current
+        if index == 2:
+            assert "owner_messages" not in job.payload
+            break
+        assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", str(index), "epoch")
+        subject.mark_started(job, task, "worker-a")
+        failed = verified_result(task, exit_code=1, output=None, failure_stage="execution",
+                                 failure_detail="/private/backend.stderr")
+        assert await apply_result(subject, job, failed) is JobState.FAILED
+        report_settled(store, job.id, epoch="epoch")
+        assert service.retry(store.flows.get_flow(flow.id))
+
+
+async def test_open_pr_wait_and_reply_keep_the_attempt_session_and_delivery(store, browser_recovery):
+    flow, subject, github = browser_recovery
+    service = ControlService(database=store.database)
+    service.append_agent_task(flow.id, "Change the retry limit", str(uuid4()))
+    job = store.assignments.assign_job("worker-a", "question", "epoch")
+    task = await subject.prepare(job)
+    assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "question", "epoch")
+    subject.mark_started(job, task, "worker-a")
+    result = verified_result(task, input_request="Which limit?", commit_sha=None, remote_sha=None, baseline_sha=None)
+    assert await apply_result(subject, job, result) is JobState.DONE
+    report_settled(store, job.id, epoch="epoch")
+    attempt = store.attempts.get_current_attempt(flow)
+    assert attempt.awaiting_input and attempt.delivery.pr_number == task.pr_number and attempt.delivery.head_sha == task.previous_head_sha
+    service.append_agent_task(flow.id, "Use five", str(uuid4()))
+    next_job = store.assignments.assign_job("worker-a", "reply", "epoch")
+    next_task = await subject.prepare(next_job)
+    assert next_job.id != job.id and next_task.attempt_id == task.attempt_id
+    assert next_task.pr_number == task.pr_number and next_task.resume_session_id == task.resume_session_id
+    assert "Use five" in next_task.task_content
+    assert store.assignments.start_assignment(next_job.id, next_task.attempt_id, "worker-a", "reply", "epoch")
+    subject.mark_started(next_job, next_task, "worker-a")
+    github.pull_request = github.pull_request.model_copy(update={"head_sha": "updated"})
+    github.refs = {next_task.branch: "updated"}
+    assert await apply_result(subject, next_job, verified_result(
+        next_task, commit_sha="updated", remote_sha="updated",
+    )) is JobState.DONE
+    delivery = store.attempts.get_delivery(flow.id)
+    assert delivery.pr_number == task.pr_number and delivery.head_sha == "updated"

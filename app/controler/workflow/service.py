@@ -345,12 +345,12 @@ class ControlService:
         payload = dict(job.payload or {})
         del payload["awaiting_turn"]
         paused = jobs.lifecycle_job(flow.id) if attempt.awaiting_input else None
-        if paused and paused.has_review_batch:
-            prior = reviews.for_job(paused)
+        prior = reviews.batch_for_job(paused) if paused else None
+        if paused and prior:
             batch = reviews.create_batch(flow, trigger=prior.trigger, feedback=prior.feedback)
             if prior.context:
                 reviews.freeze_context(batch, prior.context.model_copy(update={"batch_id": batch.id}))
-            payload.update(batch_id=batch.id, purpose=paused.coding_purpose)
+            payload.update(pr_number=delivery.required_pr_number, purpose=paused.coding_purpose)
             payload["instruction"] = "\n\n".join(filter(None, [
                 (paused.payload or {}).get("instruction"), payload["instruction"],
             ]))
@@ -389,8 +389,7 @@ class ControlService:
                         status = coding_failure_status(terminal.result)
                 payload["retry_status"] = status
         job = self.jobs.using(tx).enqueue_job(flow, JobKind.CODING, payload)
-        if failed.has_review_batch:
-            self.reviews.using(tx).retry(failed, job)
+        self.reviews.using(tx).retry(failed, job)
 
     def retry(self, flow: Flow) -> bool:
         """Requeue eligible work, returning False when an active Flow needs no retry."""
@@ -488,7 +487,7 @@ class ControlService:
                             "retry_delivery_merged", "a merged PR cannot retry coding or review jobs"
                         )
                     flows_tx.transition(fresh, FlowEvent.RETRY_REQUESTED)
-                    if kind is JobKind.CODING and failed_job is not None and not failed_job.needs_pr_context:
+                    if kind is JobKind.CODING and failed_job is not None and not failed_job.continues_pr:
                         execution = flows_tx.get_flow_execution(fresh.id)
                         if execution is None or execution.released_at is not None or delivery is None:
                             kind = JobKind.INITIAL

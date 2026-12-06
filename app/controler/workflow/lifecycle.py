@@ -12,7 +12,6 @@ from app.contracts.receipts import decode_result_inbox
 from app.contracts.result_models import ResultPending
 from app.controler.workflow.initial import initial_delivery_mismatch
 from app.controler.workflow.revisions import (
-    frozen_revision,
     revision_mismatch,
 )
 from app.domain.flow_policy import FlowEvent
@@ -220,7 +219,7 @@ async def prove_reopen(
                 return None, "INITIAL delivery incomplete; manual reconciliation required"
             proof = ReopenProof(delivery.head_sha, result.session_id)
         elif isinstance(result, CodingResult):
-            task = frozen_revision(job)
+            task = JobStore.frozen_coding(job)
             if (revision_mismatch(task, result) or task.attempt_id != flow.current_attempt_id
                     or task.repo != flow.repo or task.pr_number != delivery.pr_number
                     or task.branch != delivery.branch

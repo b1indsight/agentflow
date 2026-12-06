@@ -54,7 +54,7 @@ async def prepare_revision(
     """Read current PR facts outside locks, then freeze only a still-current assignment."""
     if job.attempt_id != attempt.id or flow.current_attempt_id != attempt.id:
         return JobState.DONE
-    batch = reviews.for_job(job) if job.has_review_batch else None
+    batch = reviews.batch_for_job(job)
     if batch and (batch.attempt_id != attempt.id or batch.state not in {BatchState.READY, BatchState.PROCESSING}):
         raise ValueError("review batch is no longer current")
 
@@ -162,7 +162,13 @@ async def prepare_revision(
             purpose=purpose, pr_number=number,
             previous_head_sha=delivery.head_sha, resume_session_id=attempt.codex_session_id,
         )
-        return reviews_tx.freeze_revision(current, turn)
+        if batch is not None:
+            reviews_tx.for_job(current)
+        review_head = None
+        if purpose == "answer":
+            snapshot = batch.context.pull_request if batch and batch.context else None
+            review_head = snapshot.head_sha if snapshot else remote.head_sha
+        return JobStore(tx).freeze_coding(current, turn, review_head_sha=review_head)
 
 
 async def verify_revision_result(
@@ -191,7 +197,7 @@ async def verify_revision_result(
     if not isinstance(message, Succeeded) or not isinstance(message.result, CodingResult):
         return None
     result = message.result
-    task = frozen_revision(job)
+    task = JobStore.frozen_coding(job)
     mismatch = revision_mismatch(task, result)
     if mismatch:
         return mismatch
@@ -235,7 +241,7 @@ def revision_plan(
             f"修订失败（exit={result.exit_code}, stage={result.failure_stage}）："
             f"{result.failure_detail or '执行结果不确定'}。反馈保留，需核对工作区和远端。",
         )
-    task = frozen_revision(job)
+    task = JobStore.frozen_coding(job)
     delivery = attempt.delivery
     execution = flows.get_flow_execution(flow.id)
     mismatch = revision_error or revision_mismatch(task, result)
@@ -307,11 +313,6 @@ def revision_plan(
             "consumed": consumed,
         }
     )
-
-
-def frozen_revision(job: Job) -> CodingTask:
-    """Load the authorized turn from the persisted job."""
-    return CodingTask.model_validate((job.payload or {}).get("coding"))
 
 
 def revision_mismatch(task: CodingTask, result: CodingResult) -> str | None:

@@ -260,20 +260,8 @@ class Job(BaseModel):
         return purpose
 
     @property
-    def has_review_batch(self) -> bool:
-        return self.kind is JobKind.CODING and (self.payload or {}).get("batch_id") is not None
-
-    @property
-    def needs_pr_context(self) -> bool:
-        payload = self.payload or {}
-        return self.kind is JobKind.CODING and (
-            self.has_review_batch or "pr_number" in payload or "ci_head_sha" in payload or "retry_context" in payload
-        )
-
-    @property
     def continues_pr(self) -> bool:
-        return self.needs_pr_context or (self.kind is JobKind.CODING and
-            (self.payload or {}).get("coding", {}).get("pr_number") is not None)
+        return self.kind is JobKind.CODING and (self.payload or {}).get("pr_number") is not None
 
     @property
     def execution_kind(self) -> str:

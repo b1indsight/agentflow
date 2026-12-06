@@ -310,6 +310,7 @@ CREATE TABLE IF NOT EXISTS review_batches (
   threads JSONB,
   inference_job_id BIGINT REFERENCES jobs(id)
 );
+CREATE UNIQUE INDEX IF NOT EXISTS ux_review_batch_job ON review_batches(job_id) WHERE job_id IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS ux_review_active_batch ON review_batches(flow_id)
   WHERE state IN ('ready','processing');
 """

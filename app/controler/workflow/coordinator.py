@@ -189,12 +189,11 @@ class JobCoordinator:
             if attempt.revision_cycles >= self.settings.max_revision_cycles:
                 await self.fail(job, f"本次尝试已达修订上限（AGENTFLOW_MAX_REVISION_CYCLES={self.settings.max_revision_cycles}），暂停。")
                 return JobState.FAILED
-            if job.needs_pr_context:
-                return await prepare_revision(
-                    job, flow, attempt, github=self.github, reads=self.reads,
-                    flows=self.flows, attempts=self.attempts, reviews=self.reviews,
-                    fail=self.fail,
-                )
+            return await prepare_revision(
+                job, flow, attempt, github=self.github, reads=self.reads,
+                flows=self.flows, attempts=self.attempts, reviews=self.reviews,
+                fail=self.fail,
+            )
         if job.kind in (JobKind.INITIAL, JobKind.CODING):
             try:
                 self.attempt_service.check_execution_binding(flow, job)
@@ -243,7 +242,7 @@ class JobCoordinator:
         execution = self.flows.get_flow_execution(flow.id)
         if execution is None or execution.worker_id != worker_id:
             raise ValueError(f"flow {flow.id} is not bound to worker {worker_id}")
-        if job.has_review_batch:
+        if job.continues_pr:
             with self.flows.locked(flow.id) as locked:
                 tx = locked.database
                 attempts_tx = self.attempts.using(tx)

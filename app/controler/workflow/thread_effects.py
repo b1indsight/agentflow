@@ -10,7 +10,6 @@ from app.contracts.result_models import (
     ResultPlan,
 )
 from app.controler.review.resolution import covered_thread
-from app.controler.workflow.revisions import frozen_revision
 from app.domain.models import TERMINAL_STATES, ReviewItemKind
 from app.github import GitHubError, PullRequest, Repository, ReviewThread, ReviewThreads
 from app.persistence.database import Database
@@ -38,12 +37,12 @@ async def revision_current(repo: Repository, plan: ResultPlan, number: int, *, j
     job = jobs.get_job(plan.job_id)
     if job is None:
         return False
-    task = frozen_revision(job)
+    task = JobStore.frozen_coding(job)
     effect = plan.effects[0]
     # Revision authorization retains the first frozen effect's identity, even on recovery.
     target = Repository(repo.installation.app.installation(effect.installation_id), effect.repo)
     current = await PullRequest(target, number).refetch()
-    head = task.previous_head_sha if task.purpose == "answer" else plan.pr_turn.commit_sha
+    head = (job.payload or {}).get("review_head_sha") if task.purpose == "answer" else plan.pr_turn.commit_sha
     return (current.repo == effect.repo and current.number == task.pr_number == number
             and current.state == "open" and not current.merged
             and ((posting_reply and task.purpose == "answer") or current.head_sha == head)

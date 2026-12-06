@@ -105,7 +105,7 @@ class AttemptService:
         frozen = (job.payload or {}).get("coding")
         if frozen is None:
             raise AttemptTaskUnavailable("Coding job has no prepared task")
-        task = CodingTask.model_validate(frozen)
+        task = JobStore.frozen_coding(job)
         if task.flow_id != flow.id or task.attempt_id != job.attempt_id or task.repo != flow.repo:
             raise AttemptTaskUnavailable("Coding task no longer matches its workspace")
         return task
@@ -143,6 +143,8 @@ class AttemptService:
         task = self.prepare_coding(
             flow, attempt, task_content=text, images=inputs.images_for(flow.id, text),
         )
+        if task.pr_number is not None:
+            details["pr_number"] = task.pr_number
         details["coding"] = task.model_dump(mode="json")
         return self._jobs.enqueue_job(flow, JobKind.CODING, details, source_job_id=initial.id if initial else None,
                                       source_key="coding" if initial else None)

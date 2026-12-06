@@ -342,7 +342,7 @@ def accepted_coding(store: Store, *, receive: bool = True, started: bool = True)
                       previous_head_sha="abc123", resume_session_id="session", task_content=job.payload["instruction"])
     with store.transaction() as tx:
         assert tx.lock_workflow(flow.id) is not None
-        tx.reviews.freeze_revision(job, task)
+        tx.jobs.freeze_coding(job, task)
         if started:
             assert tx.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "triage-token", "epoch-a")
             assert tx.reviews.started(job)

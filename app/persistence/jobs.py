@@ -7,7 +7,7 @@ from typing import Any
 from psycopg.rows import class_row, kwargs_row
 from psycopg.types.json import Jsonb
 
-from app.contracts.protocol import ArchiveTask, Failed, terminal_digest
+from app.contracts.protocol import ArchiveTask, CodingTask, Failed, terminal_digest
 from app.contracts.receipts import MergeArchiveNotice, ResultInbox, merge_notice_digest
 from app.domain.flow_policy import FlowEvent
 from app.domain.models import (
@@ -269,6 +269,23 @@ class JobStore(Repository):
         with self._db.connection() as conn, conn.cursor(row_factory=class_row(Job)) as cursor:
             return cursor.execute("SELECT * FROM jobs WHERE attempt_id=%s AND kind='initial' ORDER BY id DESC LIMIT 1",
                                   (attempt_id,)).fetchone()
+
+    @staticmethod
+    def frozen_coding(job: Job) -> CodingTask:
+        """Read the coding turn captured for this assignment."""
+        return CodingTask.model_validate((job.payload or {}).get("coding"))
+
+    def freeze_coding(self, job: Job, task: CodingTask, *, review_head_sha: str | None = None) -> CodingTask:
+        """Persist the non-secret assignment before dispatch under the workflow lock."""
+        if job.payload is not None and job.payload.get("coding") is not None:
+            return self.frozen_coding(job)
+        payload = {**(job.payload or {}), "coding": task.model_dump(mode="json")}
+        if review_head_sha is not None:
+            payload["review_head_sha"] = review_head_sha
+        with self._db.connection() as connection:
+            connection.execute("UPDATE jobs SET payload=%s WHERE id=%s", (Jsonb(payload), job.id))
+        job.payload = payload
+        return task
 
     def freeze_archive(self, job: Job, task: ArchiveTask) -> None:
         """Persist the command under the caller's workflow/job locks before dispatch."""

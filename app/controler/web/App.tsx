@@ -1306,7 +1306,7 @@ function DetailPanel({
                     ? "archived"
                     : flow.lifecycle === "finalizing" ||
                         flow.archive_reason !== null
-                      ? "note"
+                      ? "finalizing"
                       : "active"
                 }
                 onSubmit={async (instruction, requestId, files) => {

@@ -152,7 +152,8 @@ class WorkerMCP:
                 "annotations": {"readOnlyHint": True},
                 "inputSchema": FlowSearchQuery.model_json_schema(),
             }]
-            return {"tools": tools if self.allow_open_pr else [tools[1]]}
+            available = [tool for tool in tools if self.allow_open_pr or tool["name"] == "request_user_input"]
+            return {"tools": sorted(available, key=lambda tool: str(tool["name"]))}
         params = request.get("params")
         if method != "tools/call" or not isinstance(params, dict):
             raise ValueError("unknown MCP method or tool")

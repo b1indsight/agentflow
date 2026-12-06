@@ -38,7 +38,7 @@ from app.controler.workflow.preparation import (
     PreparationReadFailure,
     PreparationReads,
 )
-from app.controler.workflow.revisions import frozen_revision, revision_plan, verify_revision_result
+from app.controler.workflow.revisions import revision_plan, verify_revision_result
 from app.domain.flow_policy import FlowEvent
 from app.domain.inference_models import InferenceError, InferenceFailure
 from app.domain.json import strict_json
@@ -417,7 +417,7 @@ class ResultApplication:
         if flow.state in TERMINAL_STATES or job.attempt_id != flow.current_attempt_id:
             return self._retired_plan(job, base.attempt_id)
         # Bind failed results to their review batch too, before handling the terminal kind.
-        batch = reviews_tx.for_job(job) if job.has_review_batch else None
+        batch = reviews_tx.batch_for_job(job) if job.continues_pr else None
         if batch is not None:
             base = base.model_copy(update={"batch_id": batch.id})
         delivery = attempt.delivery if attempt else None
@@ -560,7 +560,7 @@ class ResultApplication:
             elif plan.pr_turn is not None:
                 if job.coding_purpose == "code":
                     current.head_sha = plan.pr_turn.commit_sha
-                    current.base_branch = frozen_revision(job).base_branch
+                    current.base_branch = JobStore.frozen_coding(job).base_branch
                     current.version += 1
                     attempts_tx.update_delivery(current)
             else:
@@ -585,7 +585,7 @@ class ResultApplication:
                     batch_state = BatchState.WAITING
                 assert plan.pr_turn.commit_sha is not None
                 assert plan.delivery is not None and plan.delivery.head_sha is not None
-                head = plan.delivery.head_sha if job.coding_purpose == "answer" else plan.pr_turn.commit_sha
+                head = (job.payload or {})["review_head_sha"] if job.coding_purpose == "answer" else plan.pr_turn.commit_sha
                 addressed_by = (head, job.id)
             reviews_tx.complete(plan.batch_id, batch_state, consumed, addressed_by=addressed_by)
 

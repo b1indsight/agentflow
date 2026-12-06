@@ -7,9 +7,9 @@ const composerCopy = {
     label: "补充要求",
     placeholder: "补充要求、回答问题，或告诉 Agent 下一步做什么…",
   },
-  note: {
-    label: "收尾留言",
-    placeholder: "记录本次执行的收尾事项…",
+  finalizing: {
+    label: "本次执行消息",
+    placeholder: "本次执行正在归档",
   },
   archived: {
     label: "本次执行消息",
@@ -46,7 +46,7 @@ export function AgentTaskInput({
   );
   const [error, setError] = useState("");
   const { label, placeholder } = composerCopy[mode];
-  const disabled = busy || status === "pending" || mode === "archived";
+  const disabled = busy || status === "pending" || mode !== "active";
   const icon = {
     idle: Send,
     pending: LoaderCircle,
