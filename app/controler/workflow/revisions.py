@@ -90,7 +90,8 @@ async def prepare_revision(
             or remote.repo != flow.repo or remote.number != delivery.pr_number
             or remote.state != "open" or remote.merged
             or remote.head_repository != flow.repo or remote.head_branch != delivery.branch)
-        if not mismatch:
+        task_content = None
+        if not mismatch and payload.get("coding") is None:
             task_content = (payload.get("retry_context", "") if retry_status is not None
                             else await reads.task_content(job, flow, repository))
     except GitHubError as exc:
@@ -146,6 +147,13 @@ async def prepare_revision(
                            f"before applying the earlier review context.\n\n{instruction}")
         if threads is not None:
             reviews_tx.freeze_threads(current, threads)
+        if batch is not None:
+            reviews_tx.for_job(current)
+        jobs = JobStore(tx)
+        review_head = remote.head_sha if purpose == "answer" else None
+        if (current.payload or {}).get("coding") is not None:
+            return jobs.freeze_coding(current, review_head_sha=review_head)
+        assert task_content is not None
         images = AgentInputStore(tx).images_for(flow.id, task_content + "\n" + instruction)
         if retry_status:
             content = build_revision_retry_prompt(retry_status, instruction, task_content)
@@ -162,13 +170,7 @@ async def prepare_revision(
             purpose=purpose, pr_number=number,
             previous_head_sha=delivery.head_sha, resume_session_id=attempt.codex_session_id,
         )
-        if batch is not None:
-            reviews_tx.for_job(current)
-        review_head = None
-        if purpose == "answer":
-            snapshot = batch.context.pull_request if batch and batch.context else None
-            review_head = snapshot.head_sha if snapshot else remote.head_sha
-        return JobStore(tx).freeze_coding(current, turn, review_head_sha=review_head)
+        return jobs.freeze_coding(current, turn, review_head_sha=review_head)
 
 
 async def verify_revision_result(
@@ -271,6 +273,9 @@ def revision_plan(
     if result.input_request is not None:
         return base.model_copy(update={"delivery": delivery, "input_request": result.input_request,
                                        "batch_state": BatchState.WAITING if batch else None})
+    addressed_sha = (job.payload or {}).get("review_head_sha") if task.purpose == "answer" else result.commit_sha
+    if not isinstance(addressed_sha, str) or not addressed_sha:
+        return failed_plan(base, "coding turn lacks a commit for feedback attribution")
     consumed = [FeedbackRef(item_id=f.item_id, version=f.version) for f in result.output.addressed]
     # Empty review summaries carry metadata, not an additional coding request.
     reported_keys = set(keys)
@@ -308,6 +313,7 @@ def revision_plan(
             "effects": notes.effects,
             "delivery": delivery,
             "pr_turn": result,
+            "addressed_sha": addressed_sha,
             "input_request": result.input_request,
             "batch_state": BatchState.WAITING if unresolved else BatchState.COMPLETED,
             "consumed": consumed,

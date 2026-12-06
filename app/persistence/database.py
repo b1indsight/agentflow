@@ -24,6 +24,7 @@ from app.persistence.schema import (
     BASE_BRANCH_UPGRADE,
     COLUMN_ADDITIONS,
     DISPATCH_NOTIFY,
+    REVIEW_BATCH_JOB_INDEX,
     SCHEMAS,
 )
 
@@ -104,6 +105,8 @@ def _pending_schema_updates(connection: Connection[Row], relations: dict[str, st
         ).fetchall() == [{"version": 3}]:
             require_worker_key(connection)
             updates = [ddl for column, ddl in COLUMN_ADDITIONS.items() if column not in columns]
+            if "ux_review_batch_job" not in relations:
+                updates.append(REVIEW_BATCH_JOB_INDEX)
             if ("flows", "base_branch") not in columns or connection.execute(
                 "SELECT 1 FROM pg_attribute WHERE attrelid='flows'::regclass AND attname='base_branch'"
                 " AND NOT attisdropped AND NOT attnotnull"

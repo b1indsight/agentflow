@@ -275,10 +275,14 @@ class JobStore(Repository):
         """Read the coding turn captured for this assignment."""
         return CodingTask.model_validate((job.payload or {}).get("coding"))
 
-    def freeze_coding(self, job: Job, task: CodingTask, *, review_head_sha: str | None = None) -> CodingTask:
+    def freeze_coding(self, job: Job, task: CodingTask | None = None, *, review_head_sha: str | None = None) -> CodingTask:
         """Persist the non-secret assignment before dispatch under the workflow lock."""
         if job.payload is not None and job.payload.get("coding") is not None:
-            return self.frozen_coding(job)
+            task = self.frozen_coding(job)
+            if review_head_sha is None or job.payload.get("review_head_sha") == review_head_sha:
+                return task
+        if task is None:
+            raise ValueError("coding task has not been frozen")
         payload = {**(job.payload or {}), "coding": task.model_dump(mode="json")}
         if review_head_sha is not None:
             payload["review_head_sha"] = review_head_sha

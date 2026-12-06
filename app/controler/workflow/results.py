@@ -583,10 +583,8 @@ class ResultApplication:
                     if job.coding_purpose == "answer":
                         consumed = []
                     batch_state = BatchState.WAITING
-                assert plan.pr_turn.commit_sha is not None
-                assert plan.delivery is not None and plan.delivery.head_sha is not None
-                head = (job.payload or {})["review_head_sha"] if job.coding_purpose == "answer" else plan.pr_turn.commit_sha
-                addressed_by = (head, job.id)
+                assert plan.addressed_sha is not None
+                addressed_by = (plan.addressed_sha, job.id)
             reviews_tx.complete(plan.batch_id, batch_state, consumed, addressed_by=addressed_by)
 
     @staticmethod

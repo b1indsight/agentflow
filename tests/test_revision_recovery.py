@@ -183,6 +183,7 @@ async def test_answer_uses_fresh_pr_without_adopting_external_delivery(store, pe
             item_id=item.item_id, version=item.version, comment_id=item.github_id,
             note="The implementation already has the requested bound.",
         )]))
+    github.sha = "pushed-after-dispatch"
     assert accept(store, job, result) == "pending"
     assert await subject.results.apply(job.id) is JobState.DONE
     assert store.attempts.get_delivery(flow.id) == before
@@ -194,6 +195,18 @@ async def test_answer_uses_fresh_pr_without_adopting_external_delivery(store, pe
         ).fetchone()["addressed_sha"] == "external"
     assert not store.reviews.pending(flow.id) and not github.review_requests
     assert any(body.startswith("问题答复：") for body in github.comments)
+
+
+@pytest.mark.parametrize("pending_revision", [{"purpose": "answer"}], indirect=True)
+async def test_prepare_frozen_answer_refreshes_head_without_reading_issue(store, pending_revision, monkeypatch):
+    _, job, task, github, subject = pending_revision
+    # A recovered assignment already has its prompt; GitHub can still receive another push.
+    github.sha = "new-head"
+    read_issue = AsyncMock(side_effect=AssertionError("unexpected Issue read"))
+    monkeypatch.setattr(subject.reads, "task_content", read_issue)
+    assert await subject.prepare(store.jobs.get_job(job.id)) == task
+    read_issue.assert_not_awaited()
+    assert store.jobs.get_job(job.id).payload["review_head_sha"] == "new-head"
 
 
 @pytest.mark.parametrize("dispatched", [False, True])

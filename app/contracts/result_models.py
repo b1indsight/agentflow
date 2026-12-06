@@ -106,6 +106,7 @@ class ResultPlan(FrozenModel):
     delivery: FlowDelivery | None = None
     input_request: str | None = None
     pr_turn: CodingResult | None = None
+    addressed_sha: str | None = None
     archive: ArchiveResult | None = None
     archive_notice: MergeArchiveNotice | None = None
     batch_id: int | None = None
