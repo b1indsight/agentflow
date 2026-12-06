@@ -46,6 +46,7 @@ class ServerFlowCallbacks:
         return epoch
 
     def bind(self, routes: Dispatcher[WorkerMessageUnion]) -> None:
+        routes.register_unrouted(self.on_unrouted)
         routes.register("flow.open_pr", FlowToolRequest, self.on_tool)
         routes.register("server.search_flows", FlowSearchCall, self.on_search)
 

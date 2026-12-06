@@ -92,6 +92,13 @@ class Dispatcher[Incoming: Message]:
 
         self._callbacks[route] = invoke
 
+    def register_unrouted(self, callback: Callable[[ToolCall, Incoming], Awaitable[None]]) -> None:
+        if self._frozen:
+            raise RuntimeError("message routes are frozen")
+        if self.unrouted is not None:
+            raise ValueError("duplicate unrouted handler")
+        self.unrouted = callback
+
     def expect_reply[Reply: ToolResult](
         self,
         call: ToolCall,
@@ -208,6 +215,8 @@ class Dispatcher[Incoming: Message]:
         """Run each envelope's payload handlers inside its owner's message scope."""
         if self._configured or self._frozen:
             raise RuntimeError("session callbacks already configured")
+        if unrouted is not None:
+            self.register_unrouted(unrouted)
         self.opened, self.message_scope = opened, message_scope
         self.unmatched_reply = unmatched_reply
         self.validation_error = validation_error
@@ -215,7 +224,7 @@ class Dispatcher[Incoming: Message]:
         self.before_item = before_item
         self.failed, self.closed = failed, closed
         self.disconnected = disconnected
-        self.unrouted, self.rejected = unrouted, rejected
+        self.rejected = rejected
         self._configured = True
 
     def freeze(self) -> None:

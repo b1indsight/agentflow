@@ -23,6 +23,7 @@ from app.controler.review.judge import ReviewJudge
 from app.controler.workers.callbacks import ServerCallbacks
 from app.controler.workers.conversation import ConversationBroker, ConversationService
 from app.controler.workers.files import FileService, ServerFileCallbacks
+from app.controler.workers.flow import ServerFlowCallbacks
 from app.controler.workers.skills import WorkerSkillSync
 from app.controler.workflow.coordinator import JobCoordinator
 from app.controler.workflow.effects import ResultEffects
@@ -158,7 +159,6 @@ class ServerRuntime:
                 register=register,
                 session=session,
                 database=self.database,
-                tools=self.tools,
                 results=self.results,
                 notify_jobs=self.gateway.wake_all,
                 heartbeat_interval=self.settings.worker_heartbeat_interval,
@@ -167,6 +167,10 @@ class ServerRuntime:
                 metrics=self.metrics,
                 blocked_inference_flows=self.blocked_inference_flows,
             )
+            flow = ServerFlowCallbacks(
+                worker_id=worker_id, session=session, jobs=callbacks.jobs, tools=self.tools,
+                validate_active=callbacks.validate_active, is_stopping=callbacks.is_stopping,
+            )
             skills = WorkerSkillSync(callbacks, SettingsStore(self.database), self.github)
             files = ServerFileCallbacks(worker_id=worker_id, session=session, store=self.files.store)
         except BaseException:
@@ -174,7 +178,7 @@ class ServerRuntime:
             raise
         self.worker_sessions[callbacks] = skills
         try:
-            await self.gateway.serve(worker_id, session, callbacks, files, skills, replace=True)
+            await self.gateway.serve(worker_id, session, callbacks, flow, files, skills, replace=True)
         finally:
             del self.worker_sessions[callbacks]
             try:

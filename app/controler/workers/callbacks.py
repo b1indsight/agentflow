@@ -60,7 +60,6 @@ from app.contracts.validation import HeartbeatHeaders, RejectedMessage
 from app.controler.workers.credentials import PushCredentialRenewals
 from app.controler.workers.dispatch_queue import DispatchQueue, Execution, WorkerJobCall
 from app.controler.workers.errors import ProtocolViolation
-from app.controler.workers.flow import ServerFlowCallbacks
 from app.controler.workers.inference import WorkerInferenceSlot
 from app.controler.workers.provisioning import WorkspaceProvisioning
 from app.controler.workers.registration import WorkerRegistration
@@ -69,7 +68,6 @@ from app.controler.workers.worker_jobs import WorkerJobSource
 from app.controler.workflow.coordinator import JobCoordinator
 from app.controler.workflow.preparation import PreparationStale
 from app.controler.workflow.results import ResultApplication
-from app.controler.workflow.tools import FlowToolService
 from app.domain.models import Job, JobKind, JobState
 from app.persistence.assignments import AssignmentStore
 from app.persistence.database import Database
@@ -90,7 +88,6 @@ class ServerCallbacks:
         register: Register,
         session: Session[WorkerMessageUnion, ServerMessageUnion],
         database: Database,
-        tools: FlowToolService,
         results: ResultApplication,
         notify_jobs: Callable[[], None],
         heartbeat_interval: float = 15.0,
@@ -123,17 +120,9 @@ class ServerCallbacks:
         self._recovery_required = False
         self.renewals = PushCredentialRenewals(
             worker_id=worker_id, epoch=self.epoch, execute=register.execute, assignments=self.assignments,
-            sign=coordinator.issue_push_secret, validate_active=self._validate_active,
-            matches_current=self._matches_current, is_stopping=self._is_stopping,
+            sign=coordinator.issue_push_secret, validate_active=self.validate_active,
+            matches_current=self._matches_current, is_stopping=self.is_stopping,
             wake=session.wake, send=lambda reply, guard: session.send_payload(reply, is_current=guard),
-        )
-        self.flow = ServerFlowCallbacks(
-            worker_id=worker_id,
-            session=session,
-            jobs=self.jobs,
-            tools=tools,
-            validate_active=self._validate_active,
-            is_stopping=self._is_stopping,
         )
 
     def occupied_flows(self) -> set[tuple[str, str, int]]:
@@ -163,7 +152,6 @@ class ServerCallbacks:
             lambda: self.registered and self.register.execute, self._send,
         )
         self.inference_slot.bind(lambda: self.registered)
-        self.flow.bind(routes)
         routes.register("server.accept_result", AcceptResultRequest, self.on_accept_result)
         routes.register("server.accept_stop", AcceptStop, self.on_accept_stop)
         routes.configure(
@@ -177,7 +165,6 @@ class ServerCallbacks:
             failed=self.protocol.failed,
             disconnected=self.protocol.disconnected,
             closed=self.on_closed,
-            unrouted=self.flow.on_unrouted,
             rejected=self.on_rejected,
         )
 
@@ -257,14 +244,14 @@ class ServerCallbacks:
         return next((e.stop for e in self.dispatch.executions.values()
                      if e.job_id == job_id and e.stop is not None), None)
 
-    def _is_stopping(self, job_id: int) -> bool:
+    def is_stopping(self, job_id: int) -> bool:
         return self._stop_for(job_id) is not None
 
     def _awaiting_start(self, job_id: int, token: str) -> bool:
         entry = self.dispatch.executions.get((job_id, token))
         return entry is not None and entry.awaiting_start
 
-    def _validate_active(self, job_id: int, token: str) -> None:
+    def validate_active(self, job_id: int, token: str) -> None:
         stop = self._stop_for(job_id)
         if stop is not None:
             if not hmac.compare_digest(token, stop.assignment_token):
@@ -273,7 +260,7 @@ class ServerCallbacks:
             raise ProtocolViolation("message does not match the active assignment")
 
     async def _begin_stop(self, intent: StopIntent) -> None:
-        if self._is_stopping(intent.job_id):
+        if self.is_stopping(intent.job_id):
             return
         for entry in list(self.dispatch.flows.get(intent.flow_id, ())):
             if isinstance(entry, Execution) and entry.inputs is not None:
@@ -371,7 +358,7 @@ class ServerCallbacks:
                 return False
             if self._awaiting_start(message.job_id, message.assignment_token):
                 raise ProtocolViolation("assignment must be acknowledged with Started")
-            self._validate_active(message.job_id, message.assignment_token)
+            self.validate_active(message.job_id, message.assignment_token)
         return False
 
     def should_refresh_deadline(self, message: WorkerMessageUnion) -> bool:
@@ -403,7 +390,7 @@ class ServerCallbacks:
     async def on_message(self, message: WorkerMessageUnion) -> None:
         if isinstance(message, Inventory):
             await self._handle_inventory_page(message)
-        elif isinstance(message, Heartbeat) and not self._is_stopping(message.job_id):
+        elif isinstance(message, Heartbeat) and not self.is_stopping(message.job_id):
             renewed = self.assignments.heartbeat_assignment(
                 message.job_id, self.worker_id, message.assignment_token, self.epoch,
             )
@@ -435,7 +422,7 @@ class ServerCallbacks:
         entry = self.dispatch.executions.get((job_id, item.arguments.assignment_token))
         if entry is None or not entry.awaiting_start or entry.job is None or entry.stop is not None:
             raise ProtocolViolation("unexpected Started")
-        self._validate_active(item.arguments.job_id, item.arguments.assignment_token)
+        self.validate_active(item.arguments.job_id, item.arguments.assignment_token)
         job = entry.job
         assert job.attempt_id is not None
         if not self.assignments.start_assignment(
@@ -446,8 +433,8 @@ class ServerCallbacks:
         entry.awaiting_start = False
 
     async def on_result(self, item: ExecuteResult, message: WorkerMessageUnion) -> None:
-        if self._is_stopping(item.job_id):
-            self._validate_active(item.job_id, item.assignment_token)
+        if self.is_stopping(item.job_id):
+            self.validate_active(item.job_id, item.assignment_token)
         terminal = item.terminal()
         if item.reply_to != execution_call_id(
             item.job_id, item.assignment_token
@@ -459,7 +446,7 @@ class ServerCallbacks:
             or job.assigned_worker_id != self.worker_id
             or job.assignment_token != item.assignment_token
             or (
-                not self._is_stopping(job.id)
+                not self.is_stopping(job.id)
                 and not self._matches_current(job.id, item.assignment_token)
                 and job.result_payload is None
             )
@@ -474,18 +461,18 @@ class ServerCallbacks:
             await self.results.apply(job.id)
 
     async def on_accept_result(self, item: AcceptResultRequest, message: WorkerMessageUnion) -> None:
-        if (item.execution() not in self.dispatch.executions and not self._is_stopping(item.arguments.job_id)
+        if (item.execution() not in self.dispatch.executions and not self.is_stopping(item.arguments.job_id)
                 and await self.replies.replay(item)):
             return
         job = self._validate_result_call(item)
-        if self._is_stopping(job.id):
-            self._validate_active(job.id, item.arguments.assignment_token)
+        if self.is_stopping(job.id):
+            self.validate_active(job.id, item.arguments.assignment_token)
             return
         if job.result_applied_at is None:
             if not self._matches_current(job.id, item.arguments.assignment_token):
                 raise ProtocolViolation("unapplied result is not the current assignment")
             await self.results.apply(job.id)
-            if self._is_stopping(job.id):
+            if self.is_stopping(job.id):
                 return
         if await self._accept_result(item):
             if self._matches_current(job.id, item.arguments.assignment_token):
@@ -566,7 +553,7 @@ class ServerCallbacks:
                     error.reply_to == execution_call_id(job.id, token)
                     and error.method == "worker.execute"
                 ):
-                    if self._is_stopping(job.id):
+                    if self.is_stopping(job.id):
                         return  # No journal exists to supply R; preserve the safe blocked stop.
                     if not self.assignments.reject_assignment(
                         job.id, self.worker_id, token, self.epoch
