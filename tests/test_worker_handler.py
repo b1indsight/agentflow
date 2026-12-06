@@ -813,8 +813,8 @@ async def test_split_result_acceptance_orders_same_flow_successor_after_ack(stor
     callbacks.on_published()
     await callbacks.on_opened()
     job = required(store.assignments.assign_job("worker-1", "token", "epoch"))
-    arguments = await callbacks.coordinator.prepare_for_assignment(job, "worker-1", "token", "epoch")
-    await callbacks._on_prepared(job, "token", arguments)
+    prepared = await callbacks.coordinator.prepare_for_assignment(job, "worker-1", "token", "epoch")
+    await callbacks._on_prepared(job, "token", prepared)
     started = Started(**call_header(), method="server.execution_started",
                       arguments=ExecutionIdentity(job_id=job.id, assignment_token="token"))
     await callbacks.on_started(started, worker_message(started, epoch="epoch"))

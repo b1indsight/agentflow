@@ -7,6 +7,7 @@ from datetime import timedelta
 from pluggy import PluginManager
 
 from app.contracts.protocol import (
+    Assignment,
     AssignmentArguments,
     AssignmentSecret,
     CodingTask,
@@ -15,6 +16,8 @@ from app.contracts.protocol import (
     PushSecret,
     RevisionTask,
     WorkspaceInitTask,
+    call_header,
+    execution_call_id,
 )
 from app.controler.config import ServerSettings
 from app.controler.review.triage import triage_review
@@ -87,7 +90,7 @@ class JobCoordinator:
         worker: str,
         token: str,
         epoch: str,
-    ) -> AssignmentArguments | PreparationState:
+    ) -> Assignment | PreparationState:
         """Build an unstarted assignment, keeping read retries separate from signing failures."""
         prepared: ExecutionTask | PreparationState
         if job.kind in (JobKind.INITIAL, JobKind.CODING):
@@ -147,11 +150,12 @@ class JobCoordinator:
             return JobState.FAILED
         if job.workspace is None or job.generation is None:
             raise PreparationStale("assignment has no claimed workspace")
-        return AssignmentArguments(
+        arguments = AssignmentArguments(
             job_id=job.id, flow_id=job.required_flow_id, assignment_token=token,
             workspace=job.workspace, generation=job.generation, task=prepared, secret=secret,
             model=model, effort=effort,
         )
+        return Assignment(**call_header(execution_call_id(job.id, token)), method="worker.execute", arguments=arguments)
 
     async def _prepare_task(
         self, job: Job, worker: str, token: str, epoch: str,

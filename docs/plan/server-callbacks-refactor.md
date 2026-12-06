@@ -24,7 +24,7 @@
 ## 用一次编码 Job 串起这些接口
 
 1. **连接就绪。** Runtime 创建实例；Gateway 发布连接并调用 opened。ServerCallbacks 处理 worker 的库存和恢复记录，最后一页核对完成后回复 Registered(ready=True)。[握手](../../app/controler/workers/callbacks.py#L211)
-2. **领取并发出。** Gateway 调用 poll。ServerCallbacks 请 AssignmentStore 为本连接选 Job，领取后放入 preparing，由 JobCoordinator 异步准备。后续一轮 poll 取出结果，核对授权和工作区，写入 current、starting，登记预期回复，调用 Session.send 发出 worker.execute。[轮询](../../app/controler/workers/callbacks.py#L301) · [派发](../../app/controler/workers/callbacks.py#L901)
+2. **领取并发出。** Gateway 调用 poll。ServerCallbacks 请 AssignmentStore 为本连接选 Job，领取后放入 preparing，由 JobCoordinator 异步构造完整的 Assignment。后续一轮 poll 取出结果，核对授权和工作区，写入 current、starting，登记预期回复，通过 Session.send_payload 发出 worker.execute。[轮询](../../app/controler/workers/callbacks.py#L301) · [派发](../../app/controler/workers/callbacks.py#L901)
 3. **接收执行进度。** worker 发 server.execution_started，回调核对 Job 和 token，调用 AssignmentStore 写启动记录，移除 starting。心跳走续租路径。执行中的 Flow 工具请求由 Dispatcher 直接交给 Flow 子回调；文件登记由 Runtime 同时挂载的 ServerFileCallbacks 处理。[启动](../../app/controler/workers/callbacks.py#L597) · [心跳](../../app/controler/workers/callbacks.py#L537) · [同连接的文件回调](../../app/controler/runtime.py#L163)
 4. **保存结果并确认。** worker.execute 的终态回复进入 on_result，先持久化，再调用 ResultApplication.apply。worker 随后的 server.accept_result 进入 on_accept_result；接受完成后移除匹配的 current 条目并唤醒调度。业务回执和 Session 的传输 ACK 各自有独立的处理点。[终态处理](../../app/controler/workers/callbacks.py#L611) · [结果确认](../../app/controler/workers/callbacks.py#L671)
 

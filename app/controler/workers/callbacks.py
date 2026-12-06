@@ -22,7 +22,6 @@ from app.contracts.protocol import (
     AcceptStop,
     ArchiveAmpThread,
     Assignment,
-    AssignmentArguments,
     CancelJob,
     ExecuteResult,
     ExecutionTask,
@@ -129,7 +128,7 @@ class ServerCallbacks:
         self.poll_interval = poll_interval
         self.worker: WorkerRecord | None = None
         self.current: dict[int, tuple[Job, str, ExecutionTask | None]] = {}
-        self.preparing: dict[int, tuple[Job, str, asyncio.Task[AssignmentArguments | PreparationState]]] = {}
+        self.preparing: dict[int, tuple[Job, str, asyncio.Task[Assignment | PreparationState]]] = {}
         self._renewals: dict[int, tuple[RenewPushCredential, PushCredentialScope, asyncio.Task[PushSecret]]] = {}
         self.inference_current: Job | None = None
         self.inference_cancelling = False
@@ -902,7 +901,7 @@ class ServerCallbacks:
             raise
 
     async def _on_prepared(self, job: Job, token: str,
-                           prepared: AssignmentArguments | PreparationState) -> None:
+                           prepared: Assignment | PreparationState) -> None:
         """Resume on the serial driver; preparing never authorizes worker execution."""
         if isinstance(prepared, JobState):
             if prepared is JobState.QUEUED:
@@ -913,23 +912,19 @@ class ServerCallbacks:
             return
         if not self.stops.authorize_dispatch(job.id, self.worker_id, token, self.epoch):
             raise ProtocolViolation("assignment changed before dispatch authorization")
-        if (prepared.workspace, prepared.generation) != (job.workspace, job.generation):
+        arguments = prepared.arguments
+        if (arguments.workspace, arguments.generation) != (job.workspace, job.generation):
             raise ProtocolViolation("preparation changed the claimed workspace")
-        self.current[job.id] = job, token, prepared.task
+        self.current[job.id] = job, token, arguments.task
         self.starting.add(job.id)
-        assignment = Assignment(
-            **call_header(execution_call_id(job.id, token)),
-            method="worker.execute",
-            arguments=prepared,
-        )
-        self.routes.expect_reply(assignment, ExecuteResult, self.on_result)
-        await self._send(assignment)
+        self.routes.expect_reply(prepared, ExecuteResult, self.on_result)
+        await self._send(prepared)
         self.receive_deadline = asyncio.get_running_loop().time() + self.heartbeat_timeout
 
     async def _prepare_assignment(
         self, job: Job, token: str
-    ) -> AssignmentArguments | PreparationState:
-        async def build() -> AssignmentArguments | PreparationState:
+    ) -> Assignment | PreparationState:
+        async def build() -> Assignment | PreparationState:
             try:
                 return await self.coordinator.prepare_for_assignment(
                     job, self.worker_id, token, self.epoch
