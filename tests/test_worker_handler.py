@@ -204,14 +204,17 @@ async def test_claim_and_start_advance_the_overview_version(store, queued_coding
     callbacks.bind(Dispatcher[WorkerMessageUnion]())
     callbacks.on_published()
     await callbacks.on_opened()
+    callbacks.routes.freeze()
     console = ConsoleStore(store.database)
     queued = console.detail(flow.id)
+    await callbacks.routes.prepare()
     await callbacks.poll()
     claimed = console.detail(flow.id)
     assert claimed.state_version > queued.state_version
     assert claimed.action == "coding:running" and "等待 Worker 确认开始" in claimed.reason
-    (token, (_, preparing)), = callbacks.assignment_source.pending.items()
-    await preparing
+    (token, claim), = callbacks.assignment_source.pending.items()
+    await claim.task
+    await callbacks.routes.prepare()
     await callbacks.poll()
     started = Started(**call_header(), method="server.execution_started",
                       arguments=ExecutionIdentity(job_id=job.id, assignment_token=token))
@@ -645,7 +648,7 @@ async def test_terminal_waits_for_actual_acceptance_write_before_retiring_assign
                 return worker_message(terminal, epoch=epoch).model_dump_json()
             if self._step == 4:
                 await applied.wait()
-                assert set(callbacks[0].current) == {args.job_id}
+                assert set(callbacks[0].dispatch.executions) == {(args.job_id, args.assignment_token)}
                 assert required(store.jobs.get_job(args.job_id)).result_applied_at is not None
                 assert not any(isinstance(item, AcceptResultResponse) for item in sent_items(self.sent))
                 if acceptance == "heartbeat":
@@ -679,7 +682,7 @@ async def test_terminal_waits_for_actual_acceptance_write_before_retiring_assign
                        worker_tokens={"worker-1": "worker-secret"})
     job = required(store.jobs.get_job(queued_coding[1].id))
     assert job.result_applied_at is not None
-    assert (job.id not in callbacks[0].current) == (acceptance in {"later", "heartbeat"})
+    assert ((job.id, job.assignment_token) not in callbacks[0].dispatch.executions) == (acceptance in {"later", "heartbeat"})
 
 
 @pytest.mark.parametrize("defect", ["execution_id", "terminal_id", "accept_id", "result_id", "missing"])
@@ -815,9 +818,12 @@ async def test_split_result_acceptance_orders_same_flow_successor_after_ack(stor
     routes.freeze()
     callbacks.on_published()
     await callbacks.on_opened()
+    await callbacks.routes.prepare()
     await callbacks.poll()
-    (token, (job, preparing)), = callbacks.assignment_source.pending.items()
-    await preparing
+    (token, claim), = callbacks.assignment_source.pending.items()
+    job = claim.job
+    await claim.task
+    await callbacks.routes.prepare()
     await callbacks.poll()
     started = Started(**call_header(), method="server.execution_started",
                       arguments=ExecutionIdentity(job_id=job.id, assignment_token=token))
@@ -827,18 +833,22 @@ async def test_split_result_acceptance_orders_same_flow_successor_after_ack(stor
     assert required(store.jobs.get_job(job.id)).result_applied_at is not None
     assert ControlService(database=store.database).retry(queued_coding[0])
     report_settled(store, job.id, epoch="epoch")
+    await callbacks.routes.prepare()
     await callbacks.poll()
-    (following_token, (following, preparation)), = callbacks.assignment_source.pending.items()
-    await preparation
+    (following_token, claim), = callbacks.assignment_source.pending.items()
+    following = claim.job
+    await claim.task
     try:
+        await callbacks.routes.prepare()
         await callbacks.poll()
-        assert following_token in callbacks.assignment_source.pending and following.id not in callbacks.current
+        assert following_token in callbacks.assignment_source.pending and callbacks.dispatch.executions[following.id, following_token].request is not None
         assert required(store.jobs.get_job(following.id)).dispatch_authorized_at is None
         await callbacks.on_accept_result(accept, worker_message(accept, epoch="epoch"))
+        await callbacks.routes.prepare()
         await callbacks.poll()
         sent = [item for call in callbacks.session.send.call_args_list for item in call.args[0].payload]
         assert [type(item) for item in sent] == [ExecuteRequest, AcceptResultResponse, ExecuteRequest]
-        assert set(callbacks.current) == {following.id} and not callbacks.assignment_source.pending
+        assert set(callbacks.dispatch.executions) == {(following.id, following_token)} and not callbacks.assignment_source.pending
         assert required(store.jobs.get_job(following.id)).dispatch_authorized_at is not None
     finally:
         await callbacks.aclose()

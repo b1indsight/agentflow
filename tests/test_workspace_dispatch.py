@@ -142,7 +142,7 @@ async def test_demand_concurrent_dispatch_stop_and_result_isolate_workspaces(
         host_task = asyncio.create_task(host())
         worker_task = asyncio.create_task(worker._serve_connection(worker_transport))
         await wait_until(lambda: worker._connected)
-        assert callbacks is not None and set(callbacks.current) == initial
+        assert callbacks is not None and {job_id for job_id, _ in callbacks.dispatch.executions} == initial
         assert all(journal_json(worker.executions[flow].state) == raw for flow, raw in before.items())
         for execution in worker.executions.values():
             assert worker.receive(execution.state.assignment) is execution
@@ -168,7 +168,7 @@ async def test_demand_concurrent_dispatch_stop_and_result_isolate_workspaces(
         assert replacement.workspace == stopped_job.workspace
         assert replacement.generation == stopped_job.generation + 1
         assert worker.executions[finished_job.required_flow_id].state.load().acknowledged
-        assert callbacks is not None and len(callbacks.current) == 2 * limit - 1
+        assert callbacks is not None and len(callbacks.dispatch.executions) == 2 * limit - 1
     finally:
         await host_transport.close()
         outcomes = await asyncio.gather(host_task, worker_task, return_exceptions=True)

@@ -112,12 +112,12 @@ flowchart TD
 | 1. 等待本次连接完成库存和恢复信息上报 | `assert self.worker is not None` 表示这条连接已有 worker 记录。`self.registered` 表示控制端已处理完这次握手的最后一页。还有分页时，poll 返回，Session 在连接接收期限内等待下一页。[入口](../../app/controler/workers/callbacks.py#L301) |
 | 2. 发送当前连接的待发消息 | 连接就绪后，按入队顺序发出准备好的消息，再继续派工。以 skills 为例，连接建立、控制台设置更新和仓库推送都会触发刷新。WorkerSkillSync 在自己的 before_wait 回调中读取配置、获取凭据并将成品消息放入连接的发件队列。[消息入队和发送](../../app/controler/workers/callbacks.py#L314) · [skills 消息](../../app/controler/workers/skills.py) |
 | 3. 处理停止和会话归档 | 枚举该 worker 的待停止 Job。处于 `starting` 的本轮跳过；其余交给 `_begin_stop`，已在停止中的直接返回。新停止请求会取消同一 Flow 的后台准备、尝试重新排队，并发出 `worker.stop`。随后向执行 worker 转发至多一条 Flow 归档事件，由 worker 决定如何清理本地会话。[停止处理](../../app/controler/workers/callbacks.py#L280) · [本轮顺序](../../app/controler/workers/callbacks.py#L323) |
-| 4. 发送已授权的执行 Job | AssignmentSource 检查后台准备结果。同一 Flow 的旧执行或停止操作都已确认时，它处理重排和结束，或复核派发授权与工作区后交出 ExecuteRequest。poll 记入 `current` 和 `starting`，登记预期回复并发送。[就绪条件与授权](../../app/controler/workers/assignment_source.py#L48) · [发送](../../app/controler/workers/callbacks.py#L326) |
-| 5. 为本连接领取新的执行 Job | 支持 execute 时，先由 `WorkspaceProvisioning.poll` 检查目录需求，再由 AssignmentSource 为这条连接领取 Job，启动后台准备并续租。准备完成会唤醒 Session。一轮最多领取 32 个，领满会主动唤醒连接。[领取循环](../../app/controler/workers/assignment_source.py#L31) · [准备时续租](../../app/controler/workers/assignment_source.py#L85) |
-| 6. 推进独立的推理槽 | 正常走到这里都会调用 `WorkerInferenceSlot.poll`，包括仅支持推理的连接。先清理已结束的推理或发送取消；槽位空闲且 worker 声明推理能力时，用 `slot="infer"` 领取，登记预期回复并在本轮发送 `worker.infer`。[推理分支](../../app/controler/workers/inference.py) |
+| 4. 发送一个就绪执行 | 逐个查看 Flow 队首，跳过已发且仍在等回执的执行。对可发送的队首核验授权，登记启动状态与预期回复，发送后唤醒下一轮。[队首调度](../../app/controler/workers/callbacks.py#L317) |
+| 5. 推进工作区增配 | 支持执行时调用 WorkspaceProvisioning.poll。执行 Job 的领取、后台准备及入队已由 AssignmentSource 的 before_wait 回调处理。[准备来源](../../app/controler/workers/assignment_source.py#L33) |
+| 6. 推理与编码共用派发预算 | 推理槽在 before_wait 检查取消和回收结果。派发时才领取可运行的推理，等待旧回执的 Flow 不占用推理槽。有 Flow 的推理排入对应队列，无 Flow 的推理排在连接级队列。第 4 步每轮最多新发一个推理或编码执行。 |
 | 7. 决定下次最晚何时检查 | poll 返回下次轮询与待发送分配续租时间中较早者。有普通执行、推理或停止操作在途时，Session 还会在等待期间检查连接接收期限。已就绪且空闲时关闭该期限。[返回条件](../../app/controler/workers/callbacks.py#L334) |
 
-以 Job 42 为例，**领取发生在第 5 步，发送发生在后续某一轮的第 4 步**。第 5 步运行时，本轮对已准备分配的扫描已经结束。即使准备立刻完成，也要等连接循环再次检查；若同一 Flow 仍有执行回执或停止操作待处理，还要等它们清掉。这样准备较慢的编码 Job 期间，同一连接仍能处理推理。[慢准备与推理并行的测试](../../tests/test_worker_inference.py#L439)
+以 Job 42 为例，来源在 before_wait 领取并启动准备。准备完成后，在后续一轮交给 42 所属的 Flow 队列。旧执行仍在等待回执时，42 保留在它后面，其他 Flow 可独立派发。
 
 **连接注册和 hook 由谁负责？** worker 首包 `Register` 携带身份和第一页库存。入口核对身份，Runtime 创建 ServerCallbacks，并以 worker ID 作为 `peer_id` 调用 `Gateway.serve`。从这里开始，连接注册和 hook 的调用顺序都由 `app/communication` 管理。[首包校验](../../app/controler/workers/transport.py#L97) · [接入 Gateway](../../app/controler/runtime.py#L141)
 
@@ -140,16 +140,16 @@ flowchart TD
 | `ServerFileCallbacks` | Runtime 同时传入。文件回调可以唤醒 Session，也可直接发送回复。[构造](../../app/controler/runtime.py#L163) · [发送](../../app/controler/workers/files.py#L121) |
 | `ServerFlowCallbacks` | ServerCallbacks 创建子回调时继续传入。子回调直接用 Session 回复 Flow 搜索、工具调用和未匹配的请求。[传入](../../app/controler/workers/callbacks.py#L152) · [保存和发送](../../app/controler/workers/flow.py#L39) |
 
-**为什么由 ServerCallbacks 创建 Flow 回调？** worker 执行 Job 期间可能反向调用控制端，例如请求 `flow.open_pr`。处理这类请求要知道该 Job 是否仍属于当前分配、是否正在停止。ServerCallbacks 持有本连接的 `current` 和 `stopping`，构造子对象时传入 `validate_active` 和 `is_stopping` 两个可调用对象，供它在请求到达时读取最新状态。每条连接建一次，供该连接上的多个 Job 使用。[注入依赖](../../app/controler/workers/callbacks.py#L152) · [分配凭据核验](../../app/controler/workers/callbacks.py#L268)
+**为什么由 ServerCallbacks 创建 Flow 回调？** worker 执行 Job 期间可能反向调用控制端，例如请求 `flow.open_pr`。处理这类请求要知道该 Job 是否仍属于当前分配、是否正在停止。ServerCallbacks 持有本连接的执行队列和停止记录，构造子对象时传入 `validate_active` 和 `is_stopping` 两个可调用对象，供它在请求到达时读取最新状态。每条连接建一次，供该连接上的多个 Job 使用。[注入依赖](../../app/controler/workers/callbacks.py#L152) · [分配凭据核验](../../app/controler/workers/callbacks.py#L268)
 
-这两个函数引用在构造时绑定一次。以同一连接上的 Job 42 为例，`is_stopping(42)` 每次调用都计算 `42 in self.stopping`。父对象最初创建空字典；`poll` 在派发前写入 `current[42]`，`_begin_stop` 在发送停止请求前写入 `stopping[42]`，此时同一个函数的返回值就从 False 变成 True。正常停止的最终回复成功写出后，`on_accept_stop` 清除停止条目和匹配的当前分配。正常完成的 Job 则由 `on_accept_result` 清除匹配的分配。连接的 epoch 在整个过程中保持不变。[绑定时传入的表达式](../../app/controler/workers/callbacks.py#L157) · [记录分配](../../app/controler/workers/callbacks.py#L328) · [开始停止](../../app/controler/workers/callbacks.py#L283) · [停止清理](../../app/controler/workers/callbacks.py#L746) · [正常完成清理](../../app/controler/workers/callbacks.py#L682)
+这两个函数读取 DispatchQueue 中该次领取的执行条目；发送停止请求时挂上 StopIntent，最终确认后清理条目。[停止处理](../../app/controler/workers/callbacks.py#L299)
 
 挂载时，父对象让子对象把 `flow.open_pr` 和 `server.search_flows` 注册到同一个 Dispatcher，并将 `on_unrouted` 设为兜底。消息到达后 Dispatcher 直接调用子对象的方法。以 `flow.open_pr` 为例，子对象核对分配凭据及 Job 所属 Flow，检查停止状态，调用 FlowToolService，随后在原连接上回复；写出回复前还会复查停止状态。这解释了当前的构造位置：父对象能提供实时分配状态，通信层只要求回调绑定到 Dispatcher，对谁创建处理器没有要求。[挂载](../../app/controler/workers/callbacks.py#L168) · [路由选择](../../app/communication/dispatch.py#L236) · [工具处理](../../app/controler/workers/flow.py#L62)
 
 **为什么不能只查 `flow.state`？** 它描述整项工作的阶段。判断一次工具调用还有效，需要回答两个更具体的问题：
 
 - **发起调用的连接仍有权代表这个 Job 吗？** 重连测试里，worker A 用新 epoch 恢复同一个 Job，连 assignment token 都沿用原值。旧连接上尚未完成的 `flow.open_pr` 随后返回 `STALE_ASSIGNMENT`，交付记录保持原值。只查同一条 Flow 记录无法区分两次连接。本机回调先按 Job 和 token 检查当前连接所知的分配，服务层再用 worker、token 和 epoch 核对数据库。[连接内检查](../../app/controler/workers/callbacks.py#L268) · [重连时序与断言](../../tests/test_flow_tools.py#L266)
-- **这次执行的停止请求进展到哪里了？** `StopStore.request(flow_id)` 从工作区绑定找到具体 Job，将 Job、worker、目录代次和 token 写入 `execution_stops`。搜索测试先成功读取，再仅登记停止请求；同一调用随后被拒绝。服务层在读快照里同时检查 Flow 是否允许编码、分配是否有效和是否已有待处理停止请求。连接上的 `stopping[job_id]` 则在开始处理该停止请求时记录，用于阻止仍在途的工具回复写出。[停止记录](../../app/persistence/stops.py#L48) · [服务层判断](../../app/controler/workflow/tools.py#L57) · [前后两次搜索](../../tests/test_flow_search.py#L90) · [发送前复查](../../app/controler/workers/flow.py#L69)
+- **这次执行的停止请求进展到哪里了？** `StopStore.request(flow_id)` 从工作区绑定找到具体 Job，将 Job、worker、目录代次和 token 写入 `execution_stops`。搜索测试先成功读取，再仅登记停止请求；同一调用随后被拒绝。服务层在读快照里同时检查 Flow 是否允许编码、分配是否有效和是否已有待处理停止请求。连接上匹配条目的 stop 字段 则在开始处理该停止请求时记录，用于阻止仍在途的工具回复写出。[停止记录](../../app/persistence/stops.py#L48) · [服务层判断](../../app/controler/workflow/tools.py#L57) · [前后两次搜索](../../tests/test_flow_search.py#L90) · [发送前复查](../../app/controler/workers/flow.py#L69)
 
 其中 3 个业务回调都能调用底层 `Session.send`，实际写入共用该 Session 的发送锁。只统计 Runtime 的直接构造参数会漏掉 Flow 子回调。另有 `ConversationBroker` 和 `FileService` 在有请求时临时用 Session 作为计数键，请求结束后移除；这种引用的数量随请求变化。[发送锁](../../app/communication/session.py#L335) · [会话查询计数](../../app/controler/workers/conversation.py#L65) · [文件查询计数](../../app/controler/workers/files.py#L54)
 
@@ -158,10 +158,10 @@ flowchart TD
 | 需要回答的问题 | 状态归属与更新方式 |
 |---|---|
 | 现在该向哪条连接发消息？ | Gateway 按 worker ID 选当前已发布的 Session，Session 负责收发。ServerCallbacks 使用传入的 Session。[连接路由](../../app/communication/gateway.py#L133) |
-| 这条连接下一步可以接受什么消息？ | ServerCallbacks 自己维护握手进度 `registered`、已派发待启动通知的 `starting`、当前执行 `current` 和停止中的 `stopping` 等。重连会创建新实例，再按 worker 上报的执行记录与数据库核对。[实例字段](../../app/controler/workers/callbacks.py#L132) · [重连核对](../../app/controler/workers/callbacks.py#L1008) |
+| 这条连接下一步可以接受什么消息？ | ServerCallbacks 自己维护握手进度 `registered`、按 Flow 排队的执行及其启动、停止状态。重连会创建新实例，再按 worker 上报的执行记录与数据库核对。[实例字段](../../app/controler/workers/callbacks.py#L132) · [重连核对](../../app/controler/workers/callbacks.py#L1008) |
 | 控制端记录的 worker 和 Job 状态是什么？ | ServerCallbacks 在发布、库存更新和断开时调用 WorkerStore，后者持久化连接代次、库存、能力与断开状态。实例上的 `self.worker` 保存连接时返回的记录，类内随后只断言它存在。Job 的归属、启动和结果由 AssignmentStore 按分配凭据写入数据库。[worker 登记](../../app/controler/workers/callbacks.py#L211) · [库存与断开](../../app/persistence/workers.py#L94) · [启动与结果](../../app/controler/workers/callbacks.py#L597) |
 
-例如收到 `Started`，ServerCallbacks 先查本连接的 `starting/current/stopping` 和 token，确认当前确实在等这个通知；再调用 `AssignmentStore.start_assignment` 核对数据库中的 Job、worker、连接代次和工作区绑定。成功后通知 JobCoordinator，并从 `starting` 移除 Job。前者检查消息顺序，后者确保这次分配仍然有效。[回调](../../app/controler/workers/callbacks.py#L597) · [事务检查](../../app/persistence/assignments.py#L290)
+例如收到 `Started`，ServerCallbacks 先查本连接执行条目的启动、停止状态和 token，确认当前确实在等这个通知；再调用 `AssignmentStore.start_assignment` 核对数据库中的 Job、worker、连接代次和工作区绑定。成功后通知 JobCoordinator，并清除条目的等待启动标记。前者检查消息顺序，后者确保这次分配仍然有效。[回调](../../app/controler/workers/callbacks.py#L597) · [事务检查](../../app/persistence/assignments.py#L290)
 
 因此通信与业务的分工可以定位到具体调用点。ServerCallbacks 内部的职责较宽：除维护连接状态外，它还安排领取与准备、推进推理槽、协调停止与恢复，并在收到结果后触发 ResultApplication。运行时也保留一组业务回调对象，用于通知 skill 设置变更；查询模型目录要同时检查回调的业务就绪状态和 Gateway 的当前 Session，以排除已被替换的连接。这是调用方需要同时了解两层状态的一处边界。[轮询](../../app/controler/workers/callbacks.py#L301) · [结果处理](../../app/controler/workers/callbacks.py#L611) · [运行时通知](../../app/controler/runtime.py#L136) · [目录查询](../../app/controler/workers/catalog.py#L33)
 

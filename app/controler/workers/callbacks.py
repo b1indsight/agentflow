@@ -2,7 +2,6 @@
 
 import asyncio
 import hmac
-from collections import deque
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 
@@ -20,6 +19,7 @@ from app.contracts.protocol import (
     ExecuteResult,
     Failed,
     Heartbeat,
+    InferenceRequest,
     InferenceResult,
     Inventory,
     InventoryPage,
@@ -42,6 +42,7 @@ from app.contracts.protocol import (
     StopExecution,
     StopResult,
     Succeeded,
+    SyncSkills,
     TerminalPayload,
     ToolCall,
     ToolResult,
@@ -62,6 +63,7 @@ from app.contracts.result_models import ResultPending
 from app.contracts.validation import HeartbeatHeaders, RejectedMessage
 from app.controler.workers.assignment_source import AssignmentSource
 from app.controler.workers.credentials import PushCredentialRenewals
+from app.controler.workers.dispatch_queue import DispatchQueue, Execution
 from app.controler.workers.errors import ProtocolViolation
 from app.controler.workers.flow import ServerFlowCallbacks
 from app.controler.workers.inference import WorkerInferenceSlot
@@ -98,26 +100,25 @@ class ServerCallbacks:
         heartbeat_timeout: float = 45.0,
         poll_interval: float = 2.0,
         metrics: Metrics | None = None,
+        blocked_inference_flows: Callable[[], set[tuple[str, str, int]]] | None = None,
     ) -> None:
         self.worker_id, self.register, self.session = worker_id, register, session
         self.attempts, self.jobs = AttemptStore(database), JobStore(database)
         self.stops, self.workers = StopStore(database), WorkerStore(database)
         self.assignments = AssignmentStore(database)
         self.database = database
-        self._outbox: deque[ServerPayload] = deque()
+        self.dispatch = DispatchQueue()
+        self.blocked_inference_flows = blocked_inference_flows or self.occupied_flows
+        self._last_dispatch_was_inference = False
         self.coordinator, self.results = coordinator, results
         self.notify_jobs, self.metrics = notify_jobs, metrics
         self.heartbeat_interval, self.heartbeat_timeout = heartbeat_interval, heartbeat_timeout
         self.session.drain_timeout = heartbeat_timeout
         self.poll_interval = poll_interval
         self.worker: WorkerRecord | None = None
-        self.current: dict[int, Job] = {}
         self.assignment_source = AssignmentSource(
             coordinator, worker_id, self.epoch, heartbeat_interval, session.wake, notify_jobs,
         )
-        self.starting: set[int] = set()
-        self.stopping: dict[int, StopIntent] = {}
-        self.stopped: dict[int, StopResult] = {}
         self._seen_workspaces: set[str] = set()
         self._seen_recoveries: set[int] = set()
         self.registered = False
@@ -129,7 +130,7 @@ class ServerCallbacks:
         self.renewals = PushCredentialRenewals(
             worker_id=worker_id, epoch=self.epoch, execute=register.execute, assignments=self.assignments,
             sign=coordinator.issue_push_secret, validate_active=self._validate_active,
-            matches_current=self._matches_current, is_stopping=lambda job_id: job_id in self.stopping,
+            matches_current=self._matches_current, is_stopping=self._is_stopping,
             wake=session.wake, send=lambda reply, guard: session.send_payload(reply, is_current=guard),
         )
         self.flow = ServerFlowCallbacks(
@@ -138,8 +139,11 @@ class ServerCallbacks:
             jobs=self.jobs,
             tools=tools,
             validate_active=self._validate_active,
-            is_stopping=lambda job_id: job_id in self.stopping,
+            is_stopping=self._is_stopping,
         )
+
+    def occupied_flows(self) -> set[tuple[str, str, int]]:
+        return {(self.worker_id, self.epoch, flow) for flow in self.dispatch.flows if flow is not None}
 
     @property
     def epoch(self) -> str:
@@ -152,13 +156,15 @@ class ServerCallbacks:
         self.routes = routes
         routes.register("server.execution_started", Started, self.on_started)
         self.renewals.bind(routes)
+        self.assignment_source.bind(routes, lambda: self.registered and self.register.execute, self.dispatch.add)
         self.provisioning = WorkspaceProvisioning(
             self.worker_id, self.epoch, self.assignments, routes, self._send, self.session.wake, self.heartbeat_timeout,
         )
         self.inference_slot = WorkerInferenceSlot(
-            self.register, self.epoch, self.database, self.results, routes, self._send,
-            lambda call: self.session.send(call), self.notify_jobs,
+            self.register, self.epoch, self.database, self.results, self.dispatch, routes, self._send,
+            lambda call: self.session.send(call), self.notify_jobs, self.blocked_inference_flows,
         )
+        self.inference_slot.bind(lambda: self.registered)
         self.flow.bind(routes)
         routes.register("server.accept_result", AcceptResultRequest, self.on_accept_result)
         routes.register("server.accept_stop", AcceptStop, self.on_accept_stop)
@@ -276,13 +282,22 @@ class ServerCallbacks:
             raise ProtocolViolation("inventory conflicts with workspace ownership")
 
     def _matches_current(self, job_id: int, token: str) -> bool:
-        current = self.current.get(job_id)
-        if current is None or current.assignment_token is None:
-            return False
-        return hmac.compare_digest(current.assignment_token, token)
+        entry = self.dispatch.executions.get((job_id, token))
+        return entry is not None and entry.job is not None and entry.request is None
+
+    def _stop_for(self, job_id: int) -> StopIntent | None:
+        return next((e.stop for e in self.dispatch.executions.values()
+                     if e.job_id == job_id and e.stop is not None), None)
+
+    def _is_stopping(self, job_id: int) -> bool:
+        return self._stop_for(job_id) is not None
+
+    def _awaiting_start(self, job_id: int, token: str) -> bool:
+        entry = self.dispatch.executions.get((job_id, token))
+        return entry is not None and entry.awaiting_start
 
     def _validate_active(self, job_id: int, token: str) -> None:
-        stop = self.stopping.get(job_id)
+        stop = self._stop_for(job_id)
         if stop is not None:
             if not hmac.compare_digest(token, stop.assignment_token):
                 raise ProtocolViolation("stop reply has stale assignment credentials")
@@ -290,58 +305,76 @@ class ServerCallbacks:
             raise ProtocolViolation("message does not match the active assignment")
 
     async def _begin_stop(self, intent: StopIntent) -> None:
-        if intent.job_id in self.stopping:
+        if self._is_stopping(intent.job_id):
             return
-        self.stopping[intent.job_id] = intent
+        for entry in list(self.dispatch.flows.get(intent.flow_id, ())):
+            if isinstance(entry, Execution) and entry.request is not None:
+                self.dispatch.remove(entry)
+        self.dispatch.stopping(intent)
         await self.assignment_source.cancel_flow(intent.flow_id)
         fence = intent.fence()
         stop = StopExecution(**call_header(stop_call_id(fence)), method="worker.stop", arguments=fence)
         self.routes.expect_reply(stop, StopResult, self.on_stopped)
         await self._send(stop)
 
-    def enqueue_message(self, message: ServerPayload) -> None:
+    def enqueue_message(self, message: SyncSkills) -> None:
         """Queue a completed payload for delivery on this connection."""
-        self._outbox.append(message)
+        self.dispatch.skills(message)
         self.session.wake()
 
     async def poll(self) -> float | None:
-        """Advance scheduling once; return an absolute receive/idle deadline to Session."""
+        """Check each Flow head and dispatch at most one new execution before the next wake."""
         assert self.worker is not None
         if not self.registered:
             self.session.set_receive_timeout(self.heartbeat_timeout)
             return None
-        while self._outbox:
-            await self._send(self._outbox.popleft())
+        for message in self.dispatch.pending_skills():
+            await self._send(message)
 
         for stop in self.stops.pending_for_worker(self.worker_id):
-            if stop.job_id not in self.starting:
+            if not self._awaiting_start(stop.job_id, stop.assignment_token):
                 await self._begin_stop(stop)
         if self.register.execute:
             archive = take_archive_notification(self.coordinator.flows, self.worker_id)
             if archive is not None:
                 await self._send(archive)
-        for job, request in self.assignment_source.ready(self._flow_awaits_ack):
-            self.current[job.id] = job
-            self.starting.add(job.id)
-            self.routes.expect_reply(request, ExecuteResult, self.on_result)
-            await self._send(request)
+        if await self._dispatch_one():
+            self.session.wake()
 
         if self.register.execute:
             await self.provisioning.poll()
-            self.assignment_source.claim()
-        await self.inference_slot.poll()
         now = asyncio.get_running_loop().time()
         until = now + self.poll_interval
         if self.assignment_source.renew_waiting_at is not None:
             until = min(until, self.assignment_source.renew_waiting_at)
-        active = self.current or self.inference_slot.current or self.stopping
+        active = self.inference_slot.current or any(e.request is None for e in self.dispatch.executions.values())
         self.session.set_receive_timeout(self.heartbeat_timeout if active else None)
         return until
 
-    def _flow_awaits_ack(self, flow_id: int | None) -> bool:
-        return any(job.flow_id == flow_id for job in self.current.values()) or any(
-            stop.flow_id == flow_id for stop in self.stopping.values()
-        )
+    async def _dispatch_one(self) -> bool:
+        if not self._last_dispatch_was_inference and await self.inference_slot.try_dispatch():
+            self._last_dispatch_was_inference = True
+            return True
+        for flow_id, head in self.dispatch.heads():
+            if isinstance(head, InferenceRequest):
+                continue  # Its running slot handles replies and cancellation.
+            if head.request is None or head.stop is not None:
+                continue
+            assert head.job is not None
+            request = head.request
+            if not self.assignment_source.authorize(head.job, request):
+                self.dispatch.remove(head)
+                self.session.wake()
+                continue
+            self.dispatch.rotate(flow_id)
+            head.request = None
+            head.awaiting_start = True
+            self.routes.expect_reply(request, ExecuteResult, self.on_result)
+            await self._send(request)
+            self._last_dispatch_was_inference = False
+            return True
+
+        return self._last_dispatch_was_inference and await self.inference_slot.try_dispatch()
 
     async def aclose(self) -> None:
         await asyncio.gather(self.assignment_source.aclose(), self.renewals.aclose())
@@ -367,7 +400,7 @@ class ServerCallbacks:
                 return True  # A queued heartbeat may arrive after its assignment's result.
             if self.inference_slot.matches_heartbeat(message):
                 return False
-            if message.job_id in self.starting:
+            if self._awaiting_start(message.job_id, message.assignment_token):
                 raise ProtocolViolation("assignment must be acknowledged with Started")
             self._validate_active(message.job_id, message.assignment_token)
         return False
@@ -403,7 +436,7 @@ class ServerCallbacks:
     async def on_message(self, message: WorkerMessageUnion) -> None:
         if isinstance(message, Inventory):
             await self._handle_inventory_page(message)
-        elif isinstance(message, Heartbeat) and message.job_id not in self.stopping:
+        elif isinstance(message, Heartbeat) and not self._is_stopping(message.job_id):
             renewed = self.assignments.heartbeat_assignment(
                 message.job_id, self.worker_id, message.assignment_token, self.epoch,
             )
@@ -424,28 +457,29 @@ class ServerCallbacks:
         execution = item.execution()
         if execution is None:
             return  # Independent queries need no Started and cannot initiate execution effects.
-        if execution[0] in self.starting and not isinstance(item, Started):
+        if self._awaiting_start(*execution) and not isinstance(item, Started):
             raise ProtocolViolation("assignment must be acknowledged with Started")
         for stop in self.stops.pending_for_worker(self.worker_id):
-            if stop.job_id not in self.starting:
+            if not self._awaiting_start(stop.job_id, stop.assignment_token):
                 await self._begin_stop(stop)
 
     async def on_started(self, item: Started, message: WorkerMessageUnion) -> None:
         job_id = item.arguments.job_id
-        if job_id not in self.starting or job_id not in self.current or job_id in self.stopping:
+        entry = self.dispatch.executions.get((job_id, item.arguments.assignment_token))
+        if entry is None or not entry.awaiting_start or entry.job is None or entry.stop is not None:
             raise ProtocolViolation("unexpected Started")
         self._validate_active(item.arguments.job_id, item.arguments.assignment_token)
-        job = self.current[job_id]
+        job = entry.job
         assert job.attempt_id is not None
         if not self.assignments.start_assignment(
             job.id, job.attempt_id, self.worker_id, item.arguments.assignment_token, self.epoch
         ):
             raise ProtocolViolation("assignment is no longer active")
         self.coordinator.mark_started(job, self.worker_id)
-        self.starting.discard(job_id)
+        entry.awaiting_start = False
 
     async def on_result(self, item: ExecuteResult, message: WorkerMessageUnion) -> None:
-        if item.job_id in self.stopping:
+        if self._is_stopping(item.job_id):
             self._validate_active(item.job_id, item.assignment_token)
         terminal = item.terminal()
         if item.reply_to != execution_call_id(
@@ -458,7 +492,7 @@ class ServerCallbacks:
             or job.assigned_worker_id != self.worker_id
             or job.assignment_token != item.assignment_token
             or (
-                job.id not in self.stopping
+                not self._is_stopping(job.id)
                 and not self._matches_current(job.id, item.assignment_token)
                 and job.result_payload is None
             )
@@ -474,24 +508,28 @@ class ServerCallbacks:
 
     async def on_accept_result(self, item: AcceptResultRequest, message: WorkerMessageUnion) -> None:
         job = self._validate_result_call(item)
-        if job.id in self.stopping:
+        if self._is_stopping(job.id):
             self._validate_active(job.id, item.arguments.assignment_token)
             return
         if job.result_applied_at is None:
             if not self._matches_current(job.id, item.arguments.assignment_token):
                 raise ProtocolViolation("unapplied result is not the current assignment")
             await self.results.apply(job.id)
-            if job.id in self.stopping:
+            if self._is_stopping(job.id):
                 return
         if await self._accept_result(item):
             if self._matches_current(job.id, item.arguments.assignment_token):
                 self.routes.forget_reply(execution_call_id(job.id, item.arguments.assignment_token))
-                self.current.pop(job.id)
+                entry = self.dispatch.executions[job.id, item.arguments.assignment_token]
+                if entry.stop is None:
+                    self.dispatch.remove(entry)
+                else:
+                    entry.job = None  # A stop registered during the write still owns its receipt.
             self.notify_jobs()
 
     async def on_stopped(self, item: StopResult, message: WorkerMessageUnion) -> None:
         receipt = item.result
-        stop = self.stopping.get(receipt.job_id)
+        stop = self._stop_for(receipt.job_id)
         if stop is None:
             stop = self.stops.receipt_request(self.worker_id, receipt.request_id)
             if stop is None or stop.state != "confirmed":
@@ -510,20 +548,19 @@ class ServerCallbacks:
         if isinstance(receipt, MissingExecution):
             # No writer journal exists to acknowledge in a second exchange.
             self.routes.forget_reply(item.reply_to)
-            self.stopping.pop(receipt.job_id, None)
             if self._matches_current(receipt.job_id, receipt.assignment_token):
                 self.routes.forget_reply(execution_call_id(receipt.job_id, receipt.assignment_token))
-                self.current.pop(receipt.job_id)
-                self.starting.discard(receipt.job_id)
+            entry = self.dispatch.executions.get((receipt.job_id, receipt.assignment_token))
+            if entry is not None:
+                self.dispatch.remove(entry)
             self.notify_jobs()
             return
-        self.stopping[receipt.job_id] = stop
-        self.stopped[receipt.job_id] = item
+        self.dispatch.stopping(stop).receipt = item
 
     async def on_accept_stop(self, item: AcceptStop, message: WorkerMessageUnion) -> None:
         args = item.arguments
-        stop, stopped = self.stopping.get(args.job_id), self.stopped.get(args.job_id)
-        if stop is None or stopped is None:
+        entry = self.dispatch.executions.get((args.job_id, args.assignment_token))
+        if entry is None or entry.stop is None or entry.receipt is None:
             previous = self._sent.get(item.message_id)
             if (
                 isinstance(previous, StopAccepted)
@@ -533,6 +570,7 @@ class ServerCallbacks:
                 await self._send(previous)
                 return
             raise ProtocolViolation("stop acceptance requires an actual validated receipt")
+        stop, stopped = entry.stop, entry.receipt
         fence = stop.fence()
         if (
             args.receipt_id != stopped.message_id
@@ -549,25 +587,22 @@ class ServerCallbacks:
         ):
             if self._matches_current(fence.job_id, fence.assignment_token):
                 self.routes.forget_reply(execution_call_id(fence.job_id, fence.assignment_token))
-                self.current.pop(fence.job_id)
             self.routes.forget_reply(stop_call_id(fence))
-            self.stopping.pop(fence.job_id)
-            self.stopped.pop(fence.job_id)
-            self.starting.discard(fence.job_id)
+            self.dispatch.remove(entry)
             self.notify_jobs()
 
     async def on_error(self, error: ValidationErrorResult,
                        message: WorkerMessageUnion | RejectedMessage) -> None:
         if message.connection_epoch == self.epoch:
-            for job in list(self.current.values()):
-                token = job.assignment_token
-                assert token is not None
+            for entry in list(self.dispatch.executions.values()):
+                job, token = entry.job, entry.token
+                if job is None or not entry.awaiting_start:
+                    continue
                 if (
                     error.reply_to == execution_call_id(job.id, token)
                     and error.method == "worker.execute"
-                    and job.id in self.starting
                 ):
-                    if job.id in self.stopping:
+                    if self._is_stopping(job.id):
                         return  # No journal exists to supply R; preserve the safe blocked stop.
                     if not self.assignments.reject_assignment(
                         job.id, self.worker_id, token, self.epoch
@@ -595,8 +630,11 @@ class ServerCallbacks:
                     ):
                         raise ProtocolViolation("assignment rejection lost its connection fence")
                     self.routes.forget_reply(execution_call_id(job.id, token))
-                    self.current.pop(job.id)
-                    self.starting.discard(job.id)
+                    if entry.stop is None:
+                        self.dispatch.remove(entry)
+                    else:
+                        entry.job = None
+                        entry.awaiting_start = False
                     self.notify_jobs()
                     return
             sent = next(
@@ -604,7 +642,7 @@ class ServerCallbacks:
             )
             if (sent is not None and error.method == sent.method) or (
                 error.method == "worker.stop"
-                and any(error.reply_to == stop_call_id(stop.fence()) for stop in self.stopping.values())
+                and any(error.reply_to == stop_call_id(stop.fence()) for e in self.dispatch.executions.values() if (stop := e.stop) is not None)
             ):
                 self._recovery_required = True
                 return
@@ -810,7 +848,7 @@ class ServerCallbacks:
                 epoch=self.epoch,
             ).info("")
             self._stored_result(job.id, recovery.assignment_token)
-            self.current[job.id] = job
+            self.dispatch.add(job)
             return RecoveryDecision(job_id=job.id, assignment_token=recovery.assignment_token, action="replay")
         if recovery.state == "received":
             requeued = self.assignments.requeue_assignment(
@@ -837,7 +875,7 @@ class ServerCallbacks:
         ):
             await reject("recovery deadline expired")
             return None
-        self.current[job.id] = job
+        self.dispatch.add(job)
         self.routes.expect_reply(
             ToolCall(**call_header(execution_call_id(job.id, recovery.assignment_token)), method="worker.execute"),
             ExecuteResult, self.on_result,

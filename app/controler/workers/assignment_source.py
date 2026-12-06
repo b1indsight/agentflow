@@ -1,16 +1,25 @@
 """Supply authorized execution calls for one worker connection."""
 
 import asyncio
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
+from dataclasses import dataclass
 from uuid import uuid4
 
-from app.contracts.protocol import MAX_PAYLOAD_ITEMS, ExecuteRequest
+from app.communication.dispatch import Dispatcher
+from app.contracts.protocol import MAX_PAYLOAD_ITEMS, ExecuteRequest, WorkerMessageUnion
 from app.controler.workers.errors import ProtocolViolation
 from app.controler.workflow.coordinator import JobCoordinator
 from app.controler.workflow.preparation import PreparationStale, PreparationState
 from app.domain.models import Job, JobState
 from app.persistence.stops import StopStore
 from app.plugins import emit_hook
+
+
+@dataclass
+class PreparingJob:
+    job: Job
+    task: asyncio.Future[ExecuteRequest | PreparationState]
+    published: bool = False
 
 
 class AssignmentSource:
@@ -27,7 +36,18 @@ class AssignmentSource:
         self.heartbeat_interval = heartbeat_interval
         self.wake, self.notify_jobs = wake, notify_jobs
         self.renew_waiting_at: float | None = None
-        self.pending: dict[str, tuple[Job, asyncio.Task[ExecuteRequest | PreparationState]]] = {}
+        self.pending: dict[str, PreparingJob] = {}
+
+    def bind(
+        self, routes: Dispatcher[WorkerMessageUnion], enabled: Callable[[], bool],
+        enqueue: Callable[[Job, ExecuteRequest], object],
+    ) -> None:
+        async def supply() -> None:
+            if enabled():
+                self.supply(enqueue)
+                self.claim()
+
+        routes.before_wait(supply)
 
     def claim(self) -> None:
         """Start preparation in the background so the connection can keep receiving."""
@@ -37,7 +57,7 @@ class AssignmentSource:
             if job is None:
                 return
             task = asyncio.create_task(self.prepare(job, token))
-            self.pending[token] = job, task
+            self.pending[token] = PreparingJob(job, task)
             task.add_done_callback(self._prepared)
         self.wake()
 
@@ -46,18 +66,29 @@ class AssignmentSource:
             task.exception()
         self.wake()
 
-    def ready(self, blocked: Callable[[int | None], bool]) -> Iterator[tuple[Job, ExecuteRequest]]:
-        """Dispatch in claim order, after the previous same-Flow journal ACK."""
-        waiting = False
+    def supply(self, enqueue: Callable[[Job, ExecuteRequest], object]) -> None:
+        """Publish prepared calls in claim order within each Flow, renewing until dispatch."""
+        waiting: set[int | None] = set()
         renew_later = False
         now = asyncio.get_running_loop().time()
         renew_due = self.renew_waiting_at is None or now >= self.renew_waiting_at
-        for token, (job, task) in list(self.pending.items()):
+        for token, claim in list(self.pending.items()):
+            job, task = claim.job, claim.task
             job_id = job.id
             if not task.done():
-                waiting = True
+                waiting.add(job.flow_id)
                 continue
-            result = task.result()
+            try:
+                result = task.result()
+            except ProtocolViolation:
+                # A stop may retire an unsent successor while credentials are being signed.
+                stored = self.coordinator.jobs.get_job(job_id)
+                if stored is None or stored.state is not JobState.RUNNING:
+                    del self.pending[token]
+                    continue
+                if any(stop.flow_id == job.flow_id for stop in self.stops.pending_for_worker(self.worker_id)):
+                    continue  # The stop handler will join and release this preparation.
+                raise
             if isinstance(result, JobState):
                 del self.pending[token]
                 if result is JobState.QUEUED:
@@ -67,39 +98,50 @@ class AssignmentSource:
                 self.notify_jobs()
                 continue
 
-            if waiting or blocked(job.flow_id):
-                if renew_due and not self.assignments.heartbeat_assignment(job_id, self.worker_id, token, self.epoch):
-                    stored = self.coordinator.jobs.get_job(job_id)
-                    if stored is None or stored.state is not JobState.RUNNING:
-                        del self.pending[token]
-                        continue
-                    raise ProtocolViolation("assignment expired while waiting for dispatch")
-                waiting = renew_later = True
-                continue
+            if job.flow_id not in waiting and not claim.published:
+                enqueue(job, result)
+                claim.published = True
 
-            del self.pending[token]
-            if not self.stops.authorize_dispatch(job_id, self.worker_id, token, self.epoch):
-                raise ProtocolViolation("assignment changed before dispatch authorization")
-            if (result.arguments.workspace, result.arguments.generation) != (job.workspace, job.generation):
-                raise ProtocolViolation("preparation changed the claimed workspace")
-            yield job, result
+            if renew_due and not self.assignments.heartbeat_assignment(job_id, self.worker_id, token, self.epoch):
+                stored = self.coordinator.jobs.get_job(job_id)
+                if stored is None or stored.state is not JobState.RUNNING:
+                    del self.pending[token]
+                    continue
+                raise ProtocolViolation("assignment expired while waiting for dispatch")
+            renew_later = True
 
         if not renew_later:
             self.renew_waiting_at = None
         elif renew_due:
             self.renew_waiting_at = now + self.heartbeat_interval
 
+    def authorize(self, job: Job, request: ExecuteRequest) -> bool:
+        """Release the preparation lease and authorize the head at its actual send point."""
+        args = request.arguments
+        token = args.assignment_token
+        if self.pending.pop(token, None) is None:
+            return False
+        if (args.workspace, args.generation) != (job.workspace, job.generation):
+            raise ProtocolViolation("preparation changed the claimed workspace")
+        if not self.stops.authorize_dispatch(job.id, self.worker_id, token, self.epoch):
+            stored = self.coordinator.jobs.get_job(job.id)
+            if stored is None or stored.state is not JobState.RUNNING:
+                return False
+            raise ProtocolViolation("assignment changed before dispatch authorization")
+        return True
+
     async def cancel_flow(self, flow_id: int) -> None:
         """Join preparation before releasing claims for a stopping Flow."""
-        for token, (job, task) in list(self.pending.items()):
+        for token, claim in list(self.pending.items()):
+            job, task = claim.job, claim.task
             if job.flow_id == flow_id:
+                del self.pending[token]
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
-                del self.pending[token]
                 self.assignments.requeue_assignment(job.id, self.worker_id, token, self.epoch)
 
     async def aclose(self) -> None:
-        tasks = [task for _, task in self.pending.values()]
+        tasks = [claim.task for claim in self.pending.values()]
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)

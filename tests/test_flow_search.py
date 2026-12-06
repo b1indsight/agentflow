@@ -51,7 +51,7 @@ def test_repository_scope_covers_rows_counts_watermark_and_cursor(store):
 
 def search_route(store, runtime, job_id, *, epoch="epoch", token="token"):
     callbacks = server_callbacks(runtime, "worker-a", epoch)
-    callbacks.current[job_id] = store.jobs.get_job(job_id)
+    callbacks.dispatch.add(store.jobs.get_job(job_id))
     routes = Dispatcher()
     callbacks.bind(routes)
     routes.freeze()

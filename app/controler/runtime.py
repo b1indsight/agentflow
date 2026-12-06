@@ -135,6 +135,10 @@ class ServerRuntime:
         self.webhook_store = WebhookStore(database)
         self._tasks: list[asyncio.Task[None]] = []
 
+    def blocked_inference_flows(self) -> set[tuple[str, str, int]]:
+        """Rank inference workers using the Flow heads on every live connection."""
+        return {key for connection in self.worker_sessions for key in connection.occupied_flows()}
+
     def request_skill_sync(self) -> None:
         """Wake connected sessions to refresh skills; new sessions sync on registration."""
         for skills in self.worker_sessions.values():
@@ -161,6 +165,7 @@ class ServerRuntime:
                 heartbeat_timeout=self.settings.worker_heartbeat_timeout,
                 poll_interval=self.settings.worker_poll_interval,
                 metrics=self.metrics,
+                blocked_inference_flows=self.blocked_inference_flows,
             )
             skills = WorkerSkillSync(callbacks, SettingsStore(self.database), self.github)
             files = ServerFileCallbacks(worker_id=worker_id, session=session, store=self.files.store)

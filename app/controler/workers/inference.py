@@ -18,6 +18,7 @@ from app.contracts.protocol import (
 )
 from app.contracts.result_models import ResultPending
 from app.contracts.validation import HeartbeatHeaders, RejectedMessage
+from app.controler.workers.dispatch_queue import DispatchQueue
 from app.controler.workflow.results import ResultApplication
 from app.domain.inference_models import InferenceFailure
 from app.domain.models import Job, JobState
@@ -33,26 +34,37 @@ class WorkerInferenceSlot:
 
     def __init__(
         self, register: Register, epoch: str, database: Database, results: ResultApplication,
-        routes: Dispatcher[WorkerMessageUnion], send: Callable[[InferenceRequest], Awaitable[bool]],
+        dispatch: DispatchQueue, routes: Dispatcher[WorkerMessageUnion], send: Callable[[InferenceRequest], Awaitable[bool]],
         send_cancel: Callable[[CancelJob], Awaitable[bool]], notify_jobs: Callable[[], None],
+        blocked_flows: Callable[[], set[tuple[str, str, int]]],
     ) -> None:
         self.register, self.epoch = register, epoch
         self.jobs, self.assignments = JobStore(database), AssignmentStore(database)
         self.inference, self.settings = InferenceStore(database), SettingsStore(database)
         self.results, self.routes = results, routes
         self.send, self.send_cancel, self.notify_jobs = send, send_cancel, notify_jobs
+        self.blocked_flows = blocked_flows
+        self.dispatch = dispatch
+        self.request: InferenceRequest | None = None
         self.current: Job | None = None
         self.cancelling = False
 
+    def bind(self, ready: Callable[[], bool]) -> None:
+        async def supply() -> None:
+            if ready():
+                await self.poll()
+
+        self.routes.before_wait(supply)
+
     async def poll(self) -> None:
-        """Advance the active inference or dispatch a new request to the idle slot."""
+        """Settle or cancel an in-flight inference, independently of the dispatch budget."""
         current = self.current
         if current is not None:
             stored = self.jobs.get_job(current.id)
             if stored is not None and stored.state is not JobState.RUNNING:
                 assert current.inference is not None and current.inference.current_task is not None
                 self.routes.forget_reply(current.inference.current_task.request_id)
-                self.current, self.cancelling = None, False
+                self._finish(current)
             elif not self.cancelling and self.inference.inference_needs_cancel(current.id):
                 assert current.assignment_token is not None
                 self.cancelling = True
@@ -60,27 +72,43 @@ class WorkerInferenceSlot:
                     **message_header(self.epoch), control="cancel_job", payload=[],
                     job_id=current.id, assignment_token=current.assignment_token,
                 ))
-        if self.current is None and self.register.inference is not None:
-            token = uuid4().hex
-            job = self.assignments.assign_job(self.register.worker_id, token, self.epoch, slot="infer")
-            if job is not None:
-                assert job.inference is not None and job.inference.current_task is not None
-                task = job.inference.current_task
-                model, effort = None, None
-                if self.register.coding_agent is not None:
-                    defaults = self.settings.get().models.get(self.register.coding_agent)
-                    if defaults is not None:
-                        model, effort = defaults.utility_model, defaults.utility_effort
-                self.current = job
-                request = InferenceRequest(
-                    **call_header(task.request_id), method="worker.infer", arguments=task,
-                    job_id=job.id, assignment_token=token, model=model, effort=effort,
-                )
-                self.routes.expect_reply(
-                    request, InferenceResult, self.on_inference_result,
-                    on_rejected=partial(self._inference_rejected, request),
-                )
-                await self.send(request)
+
+    async def try_dispatch(self) -> bool:
+        """Claim only when the Flow head and this round's send budget are available."""
+        if self.current is not None or self.register.inference is None:
+            return False
+        token = uuid4().hex
+        job = self.assignments.assign_job(
+            self.register.worker_id, token, self.epoch, slot="infer", blocked_flows=self.blocked_flows(),
+        )
+        if job is None:
+            return False
+        assert job.inference is not None and job.inference.current_task is not None
+        task = job.inference.current_task
+        model, effort = None, None
+        if self.register.coding_agent is not None:
+            defaults = self.settings.get().models.get(self.register.coding_agent)
+            if defaults is not None:
+                model, effort = defaults.utility_model, defaults.utility_effort
+        self.current = job
+        request = InferenceRequest(
+            **call_header(task.request_id), method="worker.infer", arguments=task,
+            job_id=job.id, assignment_token=token, model=model, effort=effort,
+        )
+        self.request = request
+        self.dispatch.inference(job, request)
+        self.routes.expect_reply(
+            request, InferenceResult, self.on_inference_result,
+            on_rejected=partial(self._inference_rejected, request),
+        )
+        await self.send(request)
+        return True
+
+    def _finish(self, job: Job) -> None:
+        assert self.request is not None
+        self.dispatch.finish_inference(job, self.request)
+        self.current, self.request = None, None
+        self.cancelling = False
 
     def matches_heartbeat(self, message: WorkerMessageUnion | RejectedMessage) -> bool:
         current = self.current
@@ -99,7 +127,7 @@ class WorkerInferenceSlot:
         self, item: InferenceResult, message: WorkerMessageUnion | None = None
     ) -> None:
         current = self.current
-        if not self.matches_result(item):
+        if current is None or not self.matches_result(item):
             return  # A late or foreign result cannot complete or release another slot.
         receipt = self.assignments.record_assignment_result(
             item.job_id, self.register.worker_id, item.assignment_token, self.epoch, item,
@@ -113,7 +141,7 @@ class WorkerInferenceSlot:
             pass
         self.routes.forget_reply(item.reply_to)
         if self.current is current:
-            self.current, self.cancelling = None, False
+            self._finish(current)
         self.notify_jobs()
 
     async def _inference_rejected(self, request: InferenceRequest, reason: str) -> None:

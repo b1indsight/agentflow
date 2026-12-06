@@ -2,13 +2,13 @@
 
 import asyncio
 from datetime import timedelta
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from app.contracts.protocol import ExecuteRequest, Failed, RevisionTask, call_header
+from app.contracts.protocol import ExecuteRequest, Failed, RevisionTask, SyncSkills, call_header
 from app.contracts.receipts import decode_result_inbox
-from app.controler.workers.assignment_source import AssignmentSource
+from app.controler.workers.assignment_source import AssignmentSource, PreparingJob
 from app.controler.workflow.lifecycle import pause_delivery
 from app.controler.workflow.preparation import PreparationStale
 from app.domain.models import JobKind, JobState
@@ -24,34 +24,64 @@ from tests.worker_fixtures import server_callbacks
 from tests.workspace_fixtures import register_worker
 
 
-async def test_ready_successor_keeps_lease_while_waiting_for_fifo_head():
-    # A slow preparation in another Flow can occupy the head for longer than a lease.
+async def test_prepared_jobs_keep_flow_order_without_blocking_other_flows():
     coordinator = Mock()
     source = AssignmentSource(coordinator, "worker", "epoch", 15, Mock(), Mock())
     loop = asyncio.get_running_loop()
-    for job_id in (1, 2):
-        args = _assignment(job_id=job_id, flow_id=job_id)
-        job = Mock(id=job_id, flow_id=job_id, workspace=args.workspace, generation=args.generation)
-        source.pending[str(job_id)] = job, loop.create_future()
+    for job_id, flow_id in ((1, 10), (2, 10), (3, 20)):
+        args = _assignment(job_id=job_id, flow_id=flow_id)
+        job = Mock(id=job_id, flow_id=flow_id, workspace=args.workspace, generation=args.generation)
+        source.pending[str(job_id)] = PreparingJob(job, loop.create_future())
 
     def complete(job_id):
-        job, future = source.pending[str(job_id)]
-        future.set_result(ExecuteRequest(**call_header(), method="worker.execute",
-                                     arguments=_assignment(job_id=job.id, flow_id=job.flow_id)))
+        claim = source.pending[str(job_id)]
+        job = claim.job
+        claim.task.set_result(ExecuteRequest(**call_header(), method="worker.execute",
+            arguments=_assignment(job_id=job.id, flow_id=job.flow_id)))
 
-    source.stops = Mock()
+    enqueue = Mock()
     complete(2)
-    retired = loop.create_future()
-    retired.set_result(JobState.DONE)
-    source.pending["retired"] = Mock(id=3), retired
-    coordinator.assignments.finish_assignment.return_value = False
-    assert not list(source.ready(lambda _: False))
-    coordinator.assignments.heartbeat_assignment.assert_called_once_with(2, "worker", "2", "epoch")
-    source.stops.authorize_dispatch.assert_not_called()
-    coordinator.assignments.finish_assignment.assert_called_once_with(3, "worker", "retired", JobState.DONE, "epoch")
+    complete(3)
+    source.supply(enqueue)
+    assert [call.args[0].id for call in enqueue.call_args_list] == [3]
+    coordinator.assignments.heartbeat_assignment.assert_any_call(2, "worker", "2", "epoch")
     assert source.renew_waiting_at is not None
     complete(1)
-    assert [job.id for job, _ in source.ready(lambda _: False)] == [1, 2]
+    source.supply(enqueue)
+    assert [call.args[0].id for call in enqueue.call_args_list] == [3, 1, 2]
+
+
+async def test_poll_drains_skills_then_sends_one_runnable_flow_head(server_runtime):
+    # A sent head must keep its place through final acceptance while other Flows advance.
+    from app.communication.dispatch import Dispatcher
+
+    callbacks = server_callbacks(server_runtime(), "worker", "epoch")
+    callbacks.bind(Dispatcher())
+    callbacks.worker = Mock()
+    callbacks.registered = True
+    callbacks._send = AsyncMock(return_value=True)
+    callbacks.assignment_source.authorize = Mock(return_value=True)
+    callbacks.provisioning.poll = callbacks.inference_slot.poll = AsyncMock()
+    callbacks.stops.pending_for_worker = Mock(return_value=[])
+
+    requests = []
+    for job_id, flow_id in ((1, 10), (2, 10), (3, 20)):
+        args = _assignment(job_id=job_id, flow_id=flow_id)
+        job = Mock(id=job_id, required_flow_id=flow_id, assignment_token=args.assignment_token)
+        request = ExecuteRequest(**call_header(), method="worker.execute", arguments=args)
+        callbacks.dispatch.add(job, request)
+        requests.append(request)
+    skills = SyncSkills(**call_header(), method="worker.sync_skills", source=None)
+    callbacks.enqueue_message(skills)
+
+    await callbacks.poll()
+    assert [c.args[0] for c in callbacks._send.await_args_list] == [skills, requests[0]]
+    await callbacks.poll()
+    await callbacks.poll()
+    assert [c.args[0] for c in callbacks._send.await_args_list] == [skills, requests[0], requests[2]]
+    callbacks.dispatch.remove(callbacks.dispatch.executions[1, "assignment-1"])
+    await callbacks.poll()
+    assert callbacks._send.await_args.args == (requests[1],)
 
 
 @pytest.fixture

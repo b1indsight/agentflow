@@ -424,6 +424,31 @@ async def test_gateway_and_worker_cancel_over_duplex_protocol(
         await asyncio.gather(*(execution.shutdown() for execution in client.executions.values()))
 
 
+async def test_stop_registered_during_result_ack_keeps_its_entry(store, prepared_initial, server_runtime, monkeypatch):
+    flow, *_ = prepared_initial
+    runtime = server_runtime()
+    runtime.service.cancel(flow)
+    stop, = store.stops.pending_for_worker("worker-a")
+    callbacks = server_callbacks(runtime, "worker-a", "epoch")
+    from app.communication.dispatch import Dispatcher
+
+    callbacks.bind(Dispatcher())
+    job = required(store.jobs.get_job(stop.job_id))
+    entry = callbacks.dispatch.add(job)
+    _, accept = terminal_items(Failed(job_id=job.id, assignment_token=stop.assignment_token, error="stopped"))
+    monkeypatch.setattr(callbacks, "_validate_result_call", lambda _: job.model_copy(update={"result_applied_at": job.updated_at}))
+
+    async def write_ack(call):
+        # poll can begin the stop while the acceptance write holds the session send lock.
+        callbacks.dispatch.stopping(stop)
+        return True
+
+    monkeypatch.setattr(callbacks, "_accept_result", write_ack)
+    await callbacks.on_accept_result(accept, worker_message(accept, epoch="epoch"))
+    assert callbacks.dispatch.executions[job.id, stop.assignment_token] is entry
+    assert entry.stop == stop and entry.job is None
+
+
 async def test_repeated_stopped_receipt_publishes_one_detail_update(store, prepared_initial, server_runtime):
     # The worker may replay ExecutionStopped before the StopAccepted exchange finishes.
     flow, _, github, _, _ = prepared_initial
@@ -431,7 +456,7 @@ async def test_repeated_stopped_receipt_publishes_one_detail_update(store, prepa
     runtime.service.cancel(flow)
     stop, = store.stops.pending_for_worker("worker-a")
     callbacks = server_callbacks(runtime, "worker-a", "epoch")
-    callbacks.stopping[stop.job_id] = stop
+    callbacks.dispatch.stopping(stop)
     receipt = ExecutionStopped(**stop.fence().model_dump(), execution_nonce="actual-executor")
     result = StopResult(
         **result_header(stop_call_id(stop.fence()), stop_receipt_id(receipt)), method="worker.stop", result=receipt,
@@ -445,7 +470,7 @@ async def test_repeated_stopped_receipt_publishes_one_detail_update(store, prepa
         # A round trip on this session receives all notifications from the two committed receipts.
         listener.execute("SELECT 1")
         assert [n.payload for n in listener.notifies(timeout=0)] == [str(flow.id)]
-    assert callbacks.stopped[stop.job_id] == result
+    assert callbacks.dispatch.executions[stop.job_id, stop.assignment_token].receipt == result
 
 
 @pytest.mark.parametrize("delivery", ["combined", "split", "duplicate_B", "duplicate_RB", "B_only", "effects_pending"])

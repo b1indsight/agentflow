@@ -276,6 +276,62 @@ async def test_inference_only_does_not_grant_full_host_access(monkeypatch):
         await worker.infer(request())
 
 
+async def test_blocked_flow_keeps_inference_queued_and_leaves_slot_available(store, server_runtime):
+    from app.communication.dispatch import Dispatcher
+    from tests.worker_fixtures import server_callbacks
+
+    runtime = server_runtime()
+    callbacks = server_callbacks(runtime, "worker-a", "epoch")
+    callbacks.register.inference = InferenceCapability(adapter_version="codex/v1")
+    callbacks._send = AsyncMock(return_value=True)
+    callbacks.session.send = AsyncMock(return_value=True)
+    routes = Dispatcher()
+    callbacks.bind(routes)
+    routes.freeze()
+    callbacks.on_published()
+    await callbacks.on_opened()
+
+    flow = store.flows.create_flow("owner/repo", 8, 42)
+    coding = enqueue_job(store, flow.id, JobKind.CODING)
+    # A recovered execution occupies the Flow while inference waits for final acceptance.
+    callbacks.dispatch.add(coding.model_copy(update={"assignment_token": "coding-token"}))
+    queued = store.inference.enqueue_inference(request(), flow_id=flow.id)
+    await routes.prepare()
+    await callbacks.poll()
+    assert callbacks.inference_slot.current is None
+    assert store.jobs.get_job(queued.id).state is JobState.QUEUED
+    assert not callbacks._send.await_args_list
+
+    # The blocked call can use another connected worker, even if A ranks first.
+    peer = server_callbacks(runtime, "worker-b", "peer")
+    peer.register.inference = callbacks.register.inference
+    peer._send = AsyncMock(return_value=True)
+    peer.session.send = AsyncMock(return_value=True)
+    peer.blocked_inference_flows = runtime.blocked_inference_flows
+    runtime.worker_sessions.update(dict.fromkeys((callbacks, peer)))
+    peer.bind(Dispatcher())
+    peer.on_published()
+    await peer.on_opened()
+    await peer.poll()
+    assert peer.inference_slot.current.id == queued.id
+
+    queued = store.inference.enqueue_inference(request(), flow_id=flow.id)
+    other = store.inference.enqueue_inference(request())
+    await routes.prepare()
+    await callbacks.poll()
+    assert callbacks.inference_slot.current.id == other.id
+    assert callbacks._send.await_args.args[0].job_id == other.id
+
+    store.inference.cancel_flow_inference(flow.id)
+    await routes.prepare()
+    await callbacks.poll()
+    assert callbacks.inference_slot.current.id == other.id
+    assert store.jobs.get_job(queued.id).state is JobState.FAILED
+    assert callbacks._send.await_count == 1
+    assert len(callbacks.dispatch.flows[flow.id]) == 1
+
+
+
 async def test_stopping_inference_only_worker_does_not_cancel_its_host():
     # An embedding application can await run() inline and keep serving after worker.stop().
     host, peer = in_process_transport_pair()
