@@ -37,11 +37,8 @@ from app.domain.inference_models import (
 )
 from app.domain.models import (
     MAX_WORKSPACE_DIFF_BYTES,
-    AddressedComment,
     CodingBackend,
     CodingOutput,
-    DeferredComment,
-    FeedbackRef,
     VcsKind,
     WorkspaceBinding,
     WorkspaceDiff,
@@ -149,7 +146,9 @@ class CodingTaskResult(ProtocolModel):
     workspace_diff: WorkspaceDiff | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
-class _DeliveryResult(CodingTaskResult):
+class InitialTaskResult(CodingTaskResult):
+    """Original combined-job receipt, including its historical digest."""
+
     session_id: str | None
     last_message: str
     exit_code: int
@@ -163,6 +162,7 @@ class _DeliveryResult(CodingTaskResult):
     open_pr_call_id: str | None = None
     delivery_receipt: DeliveryReceipt | None = None
     input_request: str | None = Field(default=None, min_length=1, max_length=4000, exclude_if=lambda v: v is None)
+    kind: Literal["initial"] = "initial"
 
 
 class CodingResult(CodingTaskResult):
@@ -183,51 +183,6 @@ class CodingResult(CodingTaskResult):
     @property
     def kind(self) -> Literal["coding"]:
         return "coding"
-
-
-class InitialTaskResult(_DeliveryResult):
-    """Original combined-job receipt, including its historical digest."""
-
-    kind: Literal["initial"] = "initial"
-
-
-class HistoricalReviewOutput(ProtocolModel):
-    summary: str
-    vcs_backend_used: VcsKind
-    addressed: list[AddressedComment]
-    deferred: list[DeferredComment]
-    needs_clarification: list[str]
-
-
-class HistoricalCodingResult(_DeliveryResult):
-    kind: Literal["coding"] = "coding"
-
-
-class HistoricalRevisionResult(CodingTaskResult):
-    batch_id: int = Field(gt=0)
-    feedback_refs: list[FeedbackRef]
-    kind: Literal["revision"] = "revision"
-    session_id: str | None
-    last_message: str
-    exit_code: int
-    flow_id: int = Field(gt=0)
-    attempt_id: int = Field(gt=0)
-    previous_session_id: str | None
-    session_generation: int = Field(ge=0)
-    mode: Literal["start", "resume", "fallback"]
-    invocations: list[RevisionExecutionRecord] = Field(default_factory=list, max_length=3)
-    output: HistoricalReviewOutput | None = None
-    failure_stage: str | None = None
-    failure_detail: str | None = None
-    vcs_backend: VcsKind | None = None
-    branch: str | None = None
-    commit_sha: str | None = None
-    remote_sha: str | None = None
-    clean_worktree: bool = False
-    # Keep historical result JSON/digests unchanged; new revise tasks require this evidence.
-    baseline_sha: str | None = Field(
-        default=None, min_length=1, exclude_if=lambda value: value is None,
-    )
 
 
 class ArchiveResult(ArchiveIdentity):
@@ -277,7 +232,7 @@ class Succeeded(ExecutionIdentity):
     """Durable terminal data; never a standalone wire message."""
 
     type: Literal["succeeded"] = "succeeded"
-    result: ExecutionResult | InitialTaskResult | HistoricalCodingResult | HistoricalRevisionResult | HistoricalArchiveResult
+    result: ExecutionResult | InitialTaskResult | HistoricalArchiveResult
 
 
 class Failed(ExecutionIdentity):
