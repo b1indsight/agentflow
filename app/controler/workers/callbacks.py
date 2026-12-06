@@ -442,7 +442,7 @@ class ServerCallbacks:
             )
             if renewed or self.inference_slot.matches_heartbeat(message):
                 return
-            applied, _ = self._stored_result(message.job_id, message.assignment_token)
+            applied, _ = self._verify_stored_result(message.job_id, message.assignment_token)
             if applied.result_applied_at is None or applied.state not in {
                 JobState.DONE,
                 JobState.FAILED,
@@ -743,7 +743,7 @@ class ServerCallbacks:
                     self._sent[identity] = previous
             raise
 
-    def _stored_result(self, job_id: int, token: str) -> tuple[Job, TerminalPayload]:
+    def _verify_stored_result(self, job_id: int, token: str) -> tuple[Job, TerminalPayload]:
         job = self.jobs.get_job(job_id)
         if (
             job is None
@@ -776,7 +776,7 @@ class ServerCallbacks:
 
     def _validate_result_call(self, call: AcceptResultRequest) -> Job:
         args = call.arguments
-        job, terminal = self._stored_result(args.job_id, args.assignment_token)
+        job, terminal = self._verify_stored_result(args.job_id, args.assignment_token)
         identity = terminal_id(terminal)
         if args.result_id != identity or call.message_id != accept_result_id(identity):
             raise ProtocolViolation("result acceptance has invalid result identity")
@@ -802,67 +802,69 @@ class ServerCallbacks:
             )
         )
 
-    async def _recover(self, recovery: RecoveryDescriptor) -> RecoveryDecision | None:
-        async def reject(reason: str) -> None:
-            await self._send(
-                RecoveryRejected(
-                    **call_header(),
-                    method="worker.reject_recovery",
-                    arguments=RecoveryRejectedArguments(
-                        job_id=recovery.job_id,
-                        reason=reason,
-                        register_message_id=self.register.message_id,
-                    ),
-                )
-            )
+    async def _send_recovery_rejection(self, job_id: int, reason: str) -> None:
+        await self._send(RecoveryRejected(
+            **call_header(), method="worker.reject_recovery",
+            arguments=RecoveryRejectedArguments(
+                job_id=job_id, reason=reason, register_message_id=self.register.message_id,
+            ),
+        ))
 
+    def _replay_applied_result(self, job: Job, token: str) -> RecoveryDecision:
+        self._verify_stored_result(job.id, token)
+        if self.metrics is not None:
+            self.metrics.replays.inc()
+        logger.bind(
+            event="job_result",
+            reason_code="ok",
+            job_id=job.id,
+            flow_id=job.flow_id,
+            worker_id=self.worker_id,
+            epoch=self.epoch,
+        ).info("")
+        self.dispatch.add(job)
+        return RecoveryDecision(job_id=job.id, assignment_token=token, action="replay")
+
+    async def _recover(self, recovery: RecoveryDescriptor) -> RecoveryDecision | None:
+        """Reconcile one journal entry. Only resume and replay go in the registration reply."""
         job = self.jobs.get_job(recovery.job_id)
         if (
             job is None
             or job.assigned_worker_id != self.worker_id
             or job.assignment_token != recovery.assignment_token
         ):
-            await reject("assignment fence expired")
+            await self._send_recovery_rejection(recovery.job_id, "assignment fence expired")
             return None
         if (
             job.result_digest is not None
             and recovery.result_digest is not None
             and job.result_digest != recovery.result_digest
         ):
-            await reject("recovery result conflicts with persisted digest")
+            await self._send_recovery_rejection(job.id, "recovery result conflicts with persisted digest")
             return None
+
         if (
             job.result_applied_at is not None
             and job.result_digest is not None
             and recovery.result_digest == job.result_digest
             and job.state in (JobState.DONE, JobState.FAILED)
         ):
-            if self.metrics is not None:
-                self.metrics.replays.inc()
-            logger.bind(
-                event="job_result",
-                reason_code="ok",
-                job_id=job.id,
-                flow_id=job.flow_id,
-                worker_id=self.worker_id,
-                epoch=self.epoch,
-            ).info("")
-            self._stored_result(job.id, recovery.assignment_token)
-            self.dispatch.add(job)
-            return RecoveryDecision(job_id=job.id, assignment_token=recovery.assignment_token, action="replay")
+            return self._replay_applied_result(job, recovery.assignment_token)
+
         if recovery.state == "received":
             requeued = self.assignments.requeue_assignment(
                 job.id, self.worker_id, recovery.assignment_token, self.epoch
             )
-            reason = "unstarted assignment abandoned"
             retired_unstarted = (job.state in {JobState.DONE, JobState.FAILED}
                                  and job.started_at is None and job.dispatch_authorized_at is None)
             if not requeued and not retired_unstarted:
                 logger.warning("retaining dispatched job {} with incomplete start evidence", job.id)
                 return None
-            await reject(reason)
+
+            await self._send_recovery_rejection(job.id, "unstarted assignment abandoned")
             self.notify_jobs()
             return None
+
         if (
             recovery.state == "started"
             and not recovery.executor_active
@@ -873,8 +875,9 @@ class ServerCallbacks:
         if not self.assignments.resume_assignment(
             job.id, self.worker_id, recovery.assignment_token, self.epoch
         ):
-            await reject("recovery deadline expired")
+            await self._send_recovery_rejection(job.id, "assignment can no longer be resumed")
             return None
+
         self.dispatch.add(job)
         self.routes.expect_reply(
             ToolCall(**call_header(execution_call_id(job.id, recovery.assignment_token)), method="worker.execute"),
