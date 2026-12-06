@@ -14,6 +14,7 @@ from psycopg_pool import ConnectionPool
 
 from app.domain.models import Flow, Job, utcnow
 from app.persistence.console_schema import (
+    CONSOLE_ENQUEUE,
     CONSOLE_FACTS_VIEW,
     CONSOLE_NOTIFY,
     CONSOLE_REFRESH,
@@ -140,9 +141,9 @@ def _pending_schema_updates(connection: Connection[Row], relations: dict[str, st
                 ))
             if connection.execute(
                 "SELECT 1 WHERE strpos(pg_get_functiondef('console_worker_changed()'::regprocedure),"
-                " quote_literal('coding')) = 0"
+                " 'e.released_at IS NULL') = 0"
             ).fetchone():
-                updates.append(CONSOLE_WORKER_CHANGED)
+                updates.extend((CONSOLE_ENQUEUE, CONSOLE_WORKER_CHANGED))
             if connection.execute(
                 "SELECT 1 FROM pg_trigger WHERE tgenabled IN ('O','A') AND"
                 " ((tgrelid='jobs'::regclass AND tgname IN ('dispatch_enqueue','dispatch_requeue'))"

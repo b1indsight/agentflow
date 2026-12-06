@@ -199,6 +199,41 @@ async def test_worker_is_actively_queried_and_eof_checkpoint_survives_refresh(
     assert answer.body == "Done\n\n待澄清：\n\n- First?\n- Second?"
 
 
+@pytest.mark.parametrize("pending", [False, True])
+def test_reconnect_only_enqueues_worker_history(store, pending):
+    # A connection epoch change used to restart completed GitHub scans and dirty active ones.
+    flow = store.flows.create_flow("owner/repo", 7, 42)
+    register_worker(store, "w", repo=flow.repo, epoch="old")
+    enqueue_job(store, flow.id, JobKind.INITIAL)
+    assert store.assignments.assign_job("w", "token", "old")
+    with store.connection() as connection:
+        connection.execute(
+            "UPDATE console_sync SET pending=(source='github' AND %s),dirty=false,cursor='checkpoint'",
+            (pending,),
+        )
+    register_worker(store, "w", repo=flow.repo, epoch="new")
+    with store.connection() as connection:
+        rows = connection.execute("SELECT source,pending,dirty,cursor FROM console_sync ORDER BY source").fetchall()
+    assert rows == [
+        {"source": "github", "pending": pending, "dirty": False, "cursor": "checkpoint"},
+        {"source": "worker", "pending": True, "dirty": False, "cursor": "checkpoint"},
+    ]
+
+
+def test_reconnect_skips_released_binding(store):
+    # Cancelling leaves a historical execution row pointing at the reconnecting worker.
+    flow = store.flows.create_flow("owner/repo", 7, 42)
+    register_worker(store, "w", repo=flow.repo, epoch="old")
+    enqueue_job(store, flow.id, JobKind.INITIAL)
+    assert store.assignments.assign_job("w", "token", "old")
+    ControlService(database=store.database).cancel(flow)
+    assert store.flows.get_flow_execution(flow.id).released_at is not None
+    with store.connection() as connection:
+        connection.execute("UPDATE console_sync SET pending=false,dirty=false")
+    register_worker(store, "w", repo=flow.repo, epoch="new")
+    assert ConsoleSyncStore(store.database).claim() is None
+
+
 def test_reconnect_and_publication_use_the_same_lock_order(store):
     # Reconnecting a bound worker enqueues sources before refreshing its execution.
     # Hold publication first, then finish while the reconnect waits on that lock.
@@ -414,11 +449,11 @@ async def test_missing_session_recovers_only_after_that_session_is_reread(
         if index == 2:
             sync = ConsoleSynchronizer(Mock(), conversations, database=store._db)
             if status == "worker_unavailable":
-                # Only the old owner's reconnect wakes the finished scan; no manual refresh.
+                # Historical gaps do not let a former owner's reconnect wake this Flow.
                 assert sync.store.claim() is None
                 register_worker(store, "old", repo=flow.repo, epoch="back")
-                with store.connection() as connection:
-                    connection.execute("UPDATE console_sync SET pending=FALSE WHERE source='github'")
+                assert sync.store.claim() is None
+                register_worker(store, "new", repo=flow.repo, epoch="back")
             else:
                 ConsoleStore(store._db).request_sync(flow.id)
                 only_worker(store._db)
