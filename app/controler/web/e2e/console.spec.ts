@@ -7004,15 +7004,14 @@ for (const width of [1440, 390]) {
     const project = dialog.getByLabel("Project（代码仓库）");
     await expect(project).toBeFocused();
     const cancel = dialog.getByRole("button", { name: "取消", exact: true });
-    await expect(cancel).toHaveText("");
+    await expect(cancel).toHaveText("Esc");
     await expect(cancel).toHaveAttribute("title", "取消");
-    for (const button of [
-      cancel,
-      dialog.getByRole("button", { name: "开启 Flow", exact: true }),
-    ]) {
-      await expect(button).toHaveCSS("border-top-width", "0px");
-      await expect(button.locator("svg")).toHaveCount(1);
-    }
+    const create = dialog.getByRole("button", {
+      name: "新建 Flow",
+      exact: true,
+    });
+    await expect(create).toHaveCSS("border-top-width", "0px");
+    await expect(create.locator("svg")).toHaveCount(1);
     // Escape from the project picker must return focus inside the creation dialog.
     await project.press("Space");
     const target = project.getByRole("option", { name: created.repo });
@@ -7084,6 +7083,8 @@ for (const width of [1440, 390]) {
       dialog.getByRole("button", { name: "重新读取项目", exact: true }),
     ).toBeFocused();
     await page.keyboard.press("Tab");
+    await expect(cancel).toBeFocused();
+    await page.keyboard.press("Tab");
     const resize = dialog.getByRole("button", { name: "调整输入框高度" });
     await expect(resize).toBeFocused();
     await resize.press("ArrowUp");
@@ -7098,6 +7099,8 @@ for (const width of [1440, 390]) {
     await content.focus();
     await page.keyboard.press("Shift+Tab");
     await expect(resize).toBeFocused();
+    await page.keyboard.press("Shift+Tab");
+    await expect(cancel).toBeFocused();
     await page.keyboard.press("Shift+Tab");
     await expect(
       dialog.getByRole("button", { name: "重新读取项目", exact: true }),
@@ -7118,11 +7121,9 @@ for (const width of [1440, 390]) {
       animations: "disabled",
     });
     const readsBefore = boardReads;
-    await dialog
-      .getByRole("button", { name: "开启 Flow", exact: true })
-      .click();
+    await content.press(width === 390 ? "Meta+Enter" : "Control+Enter");
     await expect(
-      dialog.getByRole("button", { name: "正在开启 Flow…" }),
+      dialog.getByRole("button", { name: "正在新建 Flow…" }),
     ).toBeDisabled();
     await expect(
       dialog.getByRole("button", { name: "取消", exact: true }),
@@ -7200,7 +7201,10 @@ for (const width of [1440, 390]) {
     await expect(dialog.getByLabel("任务内容", { exact: true })).toHaveValue(
       "",
     );
-    await expect(project).toHaveValue("");
+    await expect(project.locator("option:checked")).toHaveText(created.repo);
+    await page.goto("/console/");
+    await trigger.click();
+    await expect(project.locator("option:checked")).toHaveText(created.repo);
     expect(posts).toBe(1);
   });
 
@@ -7366,16 +7370,16 @@ for (const outcome of [
     const content = dialog.getByLabel("任务内容", { exact: true });
     await content.fill(" \n\t");
     await expect(
-      dialog.getByRole("button", { name: "开启 Flow", exact: true }),
+      dialog.getByRole("button", { name: "新建 Flow", exact: true }),
     ).toBeDisabled();
     await content.fill("😀".repeat(8192) + "a");
     await expect(dialog.getByRole("alert")).toContainText("32768");
     await expect(
-      dialog.getByRole("button", { name: "开启 Flow", exact: true }),
+      dialog.getByRole("button", { name: "新建 Flow", exact: true }),
     ).toBeDisabled();
     await content.fill("保留这份任务草稿");
     await dialog
-      .getByRole("button", { name: "开启 Flow", exact: true })
+      .getByRole("button", { name: "新建 Flow", exact: true })
       .click();
     await expect(dialog.getByRole("alert")).toContainText(
       outcome === "refused" ? "未受理" : "无法确认",
@@ -7396,12 +7400,12 @@ for (const outcome of [
     }
     if (outcome === "refused") {
       await expect(
-        dialog.getByRole("button", { name: "开启 Flow", exact: true }),
+        dialog.getByRole("button", { name: "新建 Flow", exact: true }),
       ).toBeEnabled();
       await page.keyboard.press("Escape");
     } else {
       await expect(
-        dialog.getByRole("button", { name: "开启 Flow", exact: true }),
+        dialog.getByRole("button", { name: "新建 Flow", exact: true }),
       ).toBeDisabled();
       await dialog
         .getByRole("button", { name: "关闭并清空筛选、刷新看板核对" })
@@ -7411,7 +7415,7 @@ for (const outcome of [
       await trigger.click();
       await expect(content).toHaveValue("保留这份任务草稿");
       await expect(
-        dialog.getByRole("button", { name: "开启 Flow", exact: true }),
+        dialog.getByRole("button", { name: "新建 Flow", exact: true }),
       ).toBeDisabled();
       expect(posts).toBe(1);
     }
