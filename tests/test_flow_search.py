@@ -15,7 +15,6 @@ from app.contracts.protocol import (
     call_header,
 )
 from app.controler.workers.errors import ProtocolViolation
-from app.controler.workers.flow import ServerFlowCallbacks
 from app.domain.models import JobKind
 from app.persistence.console import ConsoleStore, PageCursor
 from tests.flow_fixtures import enqueue_job
@@ -54,10 +53,7 @@ def search_route(store, runtime, job_id, *, epoch="epoch", token="token"):
     callbacks = server_callbacks(runtime, "worker-a", epoch)
     callbacks.dispatch.add(store.jobs.get_job(job_id))
     routes = Dispatcher()
-    ServerFlowCallbacks(
-        worker_id=callbacks.worker_id, session=callbacks.session, jobs=callbacks.jobs, tools=runtime.tools,
-        validate_active=callbacks.validate_active, is_stopping=callbacks.is_stopping,
-    ).bind(routes)
+    runtime.create_flow_callbacks(callbacks).bind(routes)
     callbacks.bind(routes)
     routes.freeze()
     send = AsyncMock()

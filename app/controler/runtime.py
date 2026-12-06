@@ -22,6 +22,7 @@ from app.controler.reconciliation.pull_requests import Reconciler
 from app.controler.review.judge import ReviewJudge
 from app.controler.workers.callbacks import ServerCallbacks
 from app.controler.workers.conversation import ConversationBroker, ConversationService
+from app.controler.workers.credentials import PushCredentialRenewals
 from app.controler.workers.files import FileService, ServerFileCallbacks
 from app.controler.workers.flow import ServerFlowCallbacks
 from app.controler.workers.skills import WorkerSkillSync
@@ -145,6 +146,20 @@ class ServerRuntime:
         for skills in self.worker_sessions.values():
             skills.request()
 
+    def create_flow_callbacks(self, worker: ServerCallbacks) -> ServerFlowCallbacks:
+        session = worker.session
+        renewals = PushCredentialRenewals(
+            worker_id=worker.worker_id, epoch=worker.epoch, execute=worker.register.execute,
+            assignments=worker.assignments, sign=self.coordinator.issue_push_secret,
+            validate_active=worker.validate_active, matches_current=worker.matches_current,
+            is_stopping=worker.is_stopping, wake=session.wake,
+            send=lambda reply, guard: session.send_payload(reply, is_current=guard),
+        )
+        return ServerFlowCallbacks(
+            worker_id=worker.worker_id, session=session, jobs=worker.jobs, tools=self.tools, renewals=renewals,
+            validate_active=worker.validate_active, is_stopping=worker.is_stopping,
+        )
+
     async def serve_worker_session(
         self,
         worker_id: str,
@@ -167,10 +182,7 @@ class ServerRuntime:
                 metrics=self.metrics,
                 blocked_inference_flows=self.blocked_inference_flows,
             )
-            flow = ServerFlowCallbacks(
-                worker_id=worker_id, session=session, jobs=callbacks.jobs, tools=self.tools,
-                validate_active=callbacks.validate_active, is_stopping=callbacks.is_stopping,
-            )
+            flow = self.create_flow_callbacks(callbacks)
             skills = WorkerSkillSync(callbacks, SettingsStore(self.database), self.github)
             files = ServerFileCallbacks(worker_id=worker_id, session=session, store=self.files.store)
         except BaseException:
@@ -178,11 +190,11 @@ class ServerRuntime:
             raise
         self.worker_sessions[callbacks] = skills
         try:
-            await self.gateway.serve(worker_id, session, callbacks, flow, files, skills, replace=True)
+            await self.gateway.serve(worker_id, session, flow, callbacks, files, skills, replace=True)
         finally:
             del self.worker_sessions[callbacks]
             try:
-                await callbacks.aclose()
+                await asyncio.gather(callbacks.aclose(), flow.aclose())
             finally:
                 await files.aclose()
 

@@ -57,7 +57,6 @@ from app.contracts.protocol import (
 from app.contracts.receipts import decode_result_inbox
 from app.contracts.result_models import ResultPending
 from app.contracts.validation import HeartbeatHeaders, RejectedMessage
-from app.controler.workers.credentials import PushCredentialRenewals
 from app.controler.workers.dispatch_queue import DispatchQueue, Execution, WorkerJobCall
 from app.controler.workers.errors import ProtocolViolation
 from app.controler.workers.inference import WorkerInferenceSlot
@@ -118,12 +117,6 @@ class ServerCallbacks:
         self.replies = CriticalReplies(session.send_payload)
         self._unmatched_error_logged = False
         self._recovery_required = False
-        self.renewals = PushCredentialRenewals(
-            worker_id=worker_id, epoch=self.epoch, execute=register.execute, assignments=self.assignments,
-            sign=coordinator.issue_push_secret, validate_active=self.validate_active,
-            matches_current=self._matches_current, is_stopping=self.is_stopping,
-            wake=session.wake, send=lambda reply, guard: session.send_payload(reply, is_current=guard),
-        )
 
     def occupied_flows(self) -> set[tuple[str, str, int]]:
         return {(self.worker_id, self.epoch, flow) for flow in self.dispatch.flows if flow is not None}
@@ -138,7 +131,6 @@ class ServerCallbacks:
     def bind(self, routes: Dispatcher[WorkerMessageUnion]) -> None:
         self.routes = routes
         routes.register("server.execution_started", Started, self.on_started)
-        self.renewals.bind(routes)
         routes.before_wait(self._claim_executions)
         self.provisioning = WorkspaceProvisioning(
             self.worker_id, self.epoch, self.assignments, routes, self._send, self.session.wake, self.heartbeat_timeout,
@@ -236,7 +228,7 @@ class ServerCallbacks:
             except PreparationStale as error:
                 raise ProtocolViolation(str(error)) from error
 
-    def _matches_current(self, job_id: int, token: str) -> bool:
+    def matches_current(self, job_id: int, token: str) -> bool:
         entry = self.dispatch.executions.get((job_id, token))
         return entry is not None and entry.job is not None and entry.inputs is None
 
@@ -256,7 +248,7 @@ class ServerCallbacks:
         if stop is not None:
             if not hmac.compare_digest(token, stop.assignment_token):
                 raise ProtocolViolation("stop reply has stale assignment credentials")
-        elif not self._matches_current(job_id, token):
+        elif not self.matches_current(job_id, token):
             raise ProtocolViolation("message does not match the active assignment")
 
     async def _begin_stop(self, intent: StopIntent) -> None:
@@ -338,7 +330,7 @@ class ServerCallbacks:
         return self._last_dispatch_was_inference and await self.inference_slot.try_dispatch()
 
     async def aclose(self) -> None:
-        await asyncio.gather(self.coordinator.close_claims(self.worker_id, self.epoch), self.renewals.aclose())
+        await self.coordinator.close_claims(self.worker_id, self.epoch)
 
     def _validate_control(self, message: WorkerMessageUnion | RejectedMessage) -> bool:
         """Authorize control; True identifies a completed assignment needing no renewal."""
@@ -447,7 +439,7 @@ class ServerCallbacks:
             or job.assignment_token != item.assignment_token
             or (
                 not self.is_stopping(job.id)
-                and not self._matches_current(job.id, item.assignment_token)
+                and not self.matches_current(job.id, item.assignment_token)
                 and job.result_payload is None
             )
         ):
@@ -469,13 +461,13 @@ class ServerCallbacks:
             self.validate_active(job.id, item.arguments.assignment_token)
             return
         if job.result_applied_at is None:
-            if not self._matches_current(job.id, item.arguments.assignment_token):
+            if not self.matches_current(job.id, item.arguments.assignment_token):
                 raise ProtocolViolation("unapplied result is not the current assignment")
             await self.results.apply(job.id)
             if self.is_stopping(job.id):
                 return
         if await self._accept_result(item):
-            if self._matches_current(job.id, item.arguments.assignment_token):
+            if self.matches_current(job.id, item.arguments.assignment_token):
                 self.routes.forget_reply(execution_call_id(job.id, item.arguments.assignment_token))
                 entry = self.dispatch.executions[job.id, item.arguments.assignment_token]
                 if entry.stop is None:
@@ -498,14 +490,14 @@ class ServerCallbacks:
             or (receipt.request_id, receipt.flow_id, receipt.job_id, receipt.assignment_token)
             != (fence.request_id, fence.flow_id, fence.job_id, fence.assignment_token)
             or (isinstance(receipt, MissingExecution) and not self.registration.reported_at_registration(stop.workspace)
-                and not self._matches_current(receipt.job_id, receipt.assignment_token))
+                and not self.matches_current(receipt.job_id, receipt.assignment_token))
             or not self.stops.confirm(self.worker_id, receipt, self.epoch)
         ):
             raise ProtocolViolation("stop blocked: receipt or external effects not converged")
         if isinstance(receipt, MissingExecution):
             # No writer journal exists to acknowledge in a second exchange.
             self.routes.forget_reply(item.reply_to)
-            if self._matches_current(receipt.job_id, receipt.assignment_token):
+            if self.matches_current(receipt.job_id, receipt.assignment_token):
                 self.routes.forget_reply(execution_call_id(receipt.job_id, receipt.assignment_token))
             entry = self.dispatch.executions.get((receipt.job_id, receipt.assignment_token))
             if entry is not None:
@@ -536,7 +528,7 @@ class ServerCallbacks:
                 **result_header(item.message_id), method="server.accept_stop", result=fence
             )
         ):
-            if self._matches_current(fence.job_id, fence.assignment_token):
+            if self.matches_current(fence.job_id, fence.assignment_token):
                 self.routes.forget_reply(execution_call_id(fence.job_id, fence.assignment_token))
             self.routes.forget_reply(stop_call_id(fence))
             self.dispatch.remove(entry)
