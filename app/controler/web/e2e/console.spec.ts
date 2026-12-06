@@ -603,6 +603,58 @@ test("workspace diff mounts nearby files as the pane scrolls in either direction
   }
 });
 
+for (const width of [1440, 390]) {
+  test(`diff file headers hand off below the toolbar at ${width}px`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width, height: 850 });
+    const counts = { added: 2, deleted: 0, modified: 0 };
+    await mockFlows(page, () => [
+      { ...blockedFlow, ...flow, workspace_diff: counts },
+    ]);
+    const lines = Array.from({ length: 100 }, (_, i) => `+line ${i}\n`).join(
+      "",
+    );
+    const patch = ["one", "two"]
+      .map(
+        (name) =>
+          `diff --git a/${name} b/${name}\n--- a/${name}\n+++ b/${name}\n@@ -0,0 +1,100 @@\n${lines}`,
+      )
+      .join("");
+    await page.route("**/api/flows/42/workspace-diff", (route) =>
+      route.fulfill({ json: { counts, patch } }),
+    );
+    await page.goto("/#flow/42/conversation");
+    await page.getByRole("button", { name: /工作区差异/ }).click();
+    const headers = page.locator(".workspace-diff-header");
+    const toolbar = page.locator(".diff-review-controls");
+    // Scroll inside each file, including after the toolbar wraps on a narrow pane.
+    for (const name of ["one", "two"]) {
+      const card = page
+        .locator(".workspace-diff-card")
+        .nth(name === "one" ? 0 : 1);
+      await card.evaluate((node) => {
+        const root = node.closest("[data-scroll-root]")!;
+        root.scrollTop +=
+          node.getBoundingClientRect().top -
+          root.getBoundingClientRect().top +
+          200;
+      });
+      const header = headers.filter({
+        has: page.getByRole("heading", { name, exact: true }),
+      });
+      await expect
+        .poll(async () => {
+          const bar = (await toolbar.boundingBox())!;
+          const file = await header.boundingBox();
+          return file && Math.round(file.y - bar.y - bar.height);
+        })
+        .toBe(0);
+      await expect(toolbar).toBeInViewport({ ratio: 1 });
+    }
+  });
+}
+
 test("resizing the sidebar keeps long Inbox titles within two lines", async ({
   page,
 }) => {
@@ -8178,6 +8230,22 @@ for (const width of [1440, 390]) {
       await page.screenshot({
         path: "../../../.amp/in/artifacts/side-preview-two.png",
       });
+      // Dragging the seam in the tab strip moves both the tabs and their panels.
+      await resize(1200);
+      const divider = page.getByRole("separator", { name: "调整第 1 栏宽度" });
+      await expect(divider).toHaveAttribute("aria-valuenow", "600");
+      const seam = (await divider.boundingBox())!;
+      await page.mouse.move(seam.x + seam.width / 2, seam.y + 4);
+      await page.mouse.down();
+      await page.mouse.move(seam.x + seam.width / 2 + 70, seam.y + 4);
+      await page.mouse.up();
+      await expect(page.locator(".primary-pane")).toHaveCSS("width", "670px");
+      await expect(page.locator('[data-file-column="0"]')).toHaveCSS(
+        "width",
+        "670px",
+      );
+      await divider.press("ArrowLeft");
+      await expect(divider).toHaveAttribute("aria-valuenow", "654");
       await resize(1440);
       await link(1).click();
       await expect(conversation).toHaveAttribute("aria-selected", "true");

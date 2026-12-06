@@ -1152,11 +1152,30 @@ svg {
   overflow: hidden;
 }
 .detail-panes {
+  position: relative;
   display: grid;
   grid-auto-flow: column;
-  grid-auto-columns: minmax(0, 1fr);
+  grid-template-columns: var(--pane-columns);
   flex: 1;
   min-height: 0;
+}
+.pane-divider {
+  position: absolute;
+  inset-block: -24px 0;
+  inset-inline-end: -4px;
+  width: 9px;
+  z-index: 4;
+  touch-action: none;
+  cursor: col-resize;
+  user-select: none;
+}
+.pane-divider:is(:hover, :focus-visible, :active)::after {
+  content: "";
+  position: absolute;
+  inset-block: 0;
+  left: 4px;
+  width: 1px;
+  background: var(--accent);
 }
 .primary-pane {
   display: grid;
@@ -1396,6 +1415,9 @@ svg {
   table-layout: fixed;
 }
 .workspace-diff-header {
+  position: sticky;
+  top: var(--diff-controls-height, 0px);
+  z-index: 1;
   font-size: var(--text-control);
   display: flex;
   align-items: center;
@@ -1469,8 +1491,7 @@ svg {
 }
 .split-tab-row {
   display: grid;
-  grid-auto-flow: column;
-  grid-auto-columns: minmax(0, 1fr);
+  grid-template-columns: var(--pane-columns);
 }
 .tabs-list {
   display: flex;
@@ -3049,6 +3070,9 @@ pre code {
   gap: 6px;
 }
 .diff-review-controls {
+  position: sticky;
+  top: 0;
+  z-index: 2;
   flex-wrap: wrap;
   padding: 6px 8px;
   background: var(--surface-soft);

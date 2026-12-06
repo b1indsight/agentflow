@@ -2,6 +2,7 @@ import {
   type ReactNode,
   useEffect,
   useMemo,
+  useLayoutEffect,
   useId,
   useState,
   useRef,
@@ -48,6 +49,20 @@ export default function ReviewFiles({
   reviewedPatches: Map<string, string>;
 }) {
   const files = useParsedDiff(text);
+  const toolbar = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const node = toolbar.current;
+    if (!node) return;
+    const measure = () =>
+      node.parentElement!.style.setProperty(
+        "--diff-controls-height",
+        `${node.getBoundingClientRect().height}px`,
+      );
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [files.length]);
   const patches = useMemo(() => text.split(/^(?=diff --git )/m), [text]);
   const id = useId();
   const [query, setQuery] = useState("");
@@ -88,13 +103,13 @@ export default function ReviewFiles({
   if (!files.length)
     return (
       <>
-        {comparison}
+        <div className="diff-review-controls">{comparison}</div>
         <pre>{text}</pre>
       </>
     );
   return (
     <>
-      <div className="diff-review-controls">
+      <div ref={toolbar} className="diff-review-controls">
         {comparison}
         <Input
           type="search"
