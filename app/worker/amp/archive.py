@@ -1,10 +1,12 @@
 """Handle best-effort thread archive notifications on an execution worker."""
 
 import asyncio
+import re
 from collections.abc import Callable
 
 from app.communication.dispatch import Dispatcher
-from app.contracts.protocol import ArchiveAmpThread, ServerMessageUnion
+from app.contracts.conversation import AMP_THREAD_PATTERN
+from app.contracts.protocol import FlowArchived, ServerMessageUnion
 from app.worker.amp import AmpCodingAgent
 from app.worker.execution.lifecycle import WorkerProtocolError
 
@@ -17,12 +19,14 @@ class AmpThreadArchives:
         self._archives: set[asyncio.Task[None]] = set()
 
     def bind(self, routes: Dispatcher[ServerMessageUnion]) -> None:
-        routes.register("worker.archive_amp_thread", ArchiveAmpThread, self.on_archive_thread)
+        routes.register("worker.flow_archived", FlowArchived, self.on_flow_archived)
 
-    async def on_archive_thread(self, call: ArchiveAmpThread, message: ServerMessageUnion) -> None:
+    async def on_flow_archived(self, call: FlowArchived, message: ServerMessageUnion) -> None:
         if not self.ready():
             raise WorkerProtocolError("thread archival requires completed registration")
-        archive = asyncio.create_task(AmpCodingAgent.archive_thread(call.thread_id))
+        if not call.session_id or not re.fullmatch(AMP_THREAD_PATTERN, call.session_id):
+            return
+        archive = asyncio.create_task(AmpCodingAgent.archive_thread(call.session_id))
         self._archives.add(archive)
         archive.add_done_callback(self._archives.discard)
 

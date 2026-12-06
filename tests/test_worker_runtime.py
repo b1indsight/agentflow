@@ -26,7 +26,7 @@ from app.contracts.protocol import (
     parse_worker_message,
     result_header,
 )
-from app.controler.workflow.archive import take_thread_archive_notification
+from app.controler.workflow.archive import take_archive_notification
 from app.domain.inference_models import InferenceError, InferenceMessage, InferenceTask
 from app.domain.models import CodingExecutionResult
 from app.worker.agy import AgyAgent
@@ -53,13 +53,19 @@ from tests.worker_storage import kv_text
 async def test_amp_archive_notification_runs_without_workspace_assignment(store, tmp_path, monkeypatch):
     # A late thread can arrive after the controller has already released the Flow.
     thread = "T-01a15d70-eb3d-722c-9f6d-563dd65eb0a8"
-    store.flows.queue_thread_archive("worker", thread)
-    notice = take_thread_archive_notification(store.flows, "worker")
+    # Both backends receive the same lifecycle fact. Only Amp has a thread to hide.
+    store.flows.queue_archive_notification("worker", 1, 2, "other-session")
+    other = take_archive_notification(store.flows, "worker")
+    assert other is not None and other.session_id == "other-session"
+    store.flows.queue_archive_notification("worker", 1, 2, thread)
+    notice = take_archive_notification(store.flows, "worker")
     assert notice is not None
     archived = asyncio.Event()
 
+    calls = []
+
     async def archive(thread_id):
-        assert thread_id == thread
+        calls.append(thread_id)
         archived.set()
 
     monkeypatch.setattr(AmpCodingAgent, "archive_thread", archive)
@@ -73,9 +79,10 @@ async def test_amp_archive_notification_runs_without_workspace_assignment(store,
             assert isinstance(parse_worker_message(await outgoing.get()), Register)
             await incoming.put(registered_message().model_dump_json())
             await incoming.put(ServerMessage(
-                **message_header("epoch-1"), control=None, payload=[notice],
+                **message_header("epoch-1"), control=None, payload=[other, notice],
             ).model_dump_json())
             await archived.wait()
+            assert calls == [thread]
     finally:
         driver.cancel()
         await asyncio.gather(driver, return_exceptions=True)

@@ -14,10 +14,12 @@ from app.contracts.protocol import (
     CodingTaskResult,
     ExecuteResult,
     Failed,
+    FlowArchived,
     FlowToolRequest,
     Register,
     Registered,
     accept_result_id,
+    call_header,
     execution_call_id,
     parse_server_message,
     parse_worker_message,
@@ -317,7 +319,7 @@ def test_mixed_control_ack_and_business_have_independent_identities() -> None:
         [terminal_item, accept, history], control="heartbeat", **IDENTITY, ack=True, ack_id="c" * 32
     )
     parsed = parse_worker_message(json.dumps(data))
-    assert PROTOCOL_VERSION == 42
+    assert PROTOCOL_VERSION == 43
     assert isinstance(parsed.payload[0], ExecuteResult)
     assert parsed.payload[0].terminal() == terminal
     assert isinstance(parsed.payload[1], AcceptResultRequest)
@@ -450,3 +452,10 @@ def test_infer_only_registration_cannot_claim_coding_recovery() -> None:
                    {"payload": [call("server.execution_started", IDENTITY)]}):
         with pytest.raises(ValidationError):
             parse_worker_message(json.dumps({**data, "execute": False, **fields}))
+
+
+@pytest.mark.parametrize("flow,attempt", [(None, None), (1, None), (None, 2)])
+def test_archive_notification_requires_complete_identity(flow, attempt):
+    with pytest.raises(ValidationError):
+        FlowArchived(**call_header(), method="worker.flow_archived",
+                     flow_id=flow, attempt_id=attempt, session_id=None)
