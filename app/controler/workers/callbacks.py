@@ -21,7 +21,6 @@ from app.contracts.protocol import (
     AcceptResultResponse,
     AcceptStop,
     ArchiveAmpThread,
-    Assignment,
     CancelJob,
     ExecuteResult,
     ExecutionTask,
@@ -73,10 +72,10 @@ from app.contracts.protocol import (
 from app.contracts.receipts import decode_result_inbox
 from app.contracts.result_models import ResultPending
 from app.contracts.validation import HeartbeatHeaders, RejectedMessage
+from app.controler.workers.assignment_source import AssignmentSource
 from app.controler.workers.errors import ProtocolViolation
 from app.controler.workers.flow import ServerFlowCallbacks
 from app.controler.workflow.coordinator import JobCoordinator
-from app.controler.workflow.preparation import PreparationStale, PreparationState
 from app.controler.workflow.results import ResultApplication
 from app.controler.workflow.tools import FlowToolService
 from app.domain.inference_models import InferenceFailure
@@ -90,7 +89,6 @@ from app.persistence.jobs import JobStore
 from app.persistence.settings import SettingsStore
 from app.persistence.stops import StopIntent, StopStore
 from app.persistence.workers import WorkerStore
-from app.plugins import emit_hook
 from app.telemetry.metrics import Metrics
 
 PROVISION_RETRY_SECONDS = 30.0
@@ -128,7 +126,9 @@ class ServerCallbacks:
         self.poll_interval = poll_interval
         self.worker: WorkerRecord | None = None
         self.current: dict[int, tuple[Job, str, ExecutionTask | None]] = {}
-        self.preparing: dict[int, tuple[Job, str, asyncio.Task[Assignment | PreparationState]]] = {}
+        self.assignment_source = AssignmentSource(
+            coordinator, worker_id, self.epoch, heartbeat_interval, session.wake, notify_jobs,
+        )
         self._renewals: dict[int, tuple[RenewPushCredential, PushCredentialScope, asyncio.Task[PushSecret]]] = {}
         self.inference_current: Job | None = None
         self.inference_cancelling = False
@@ -298,12 +298,7 @@ class ServerCallbacks:
         if intent.job_id in self.stopping:
             return
         self.stopping[intent.job_id] = intent
-        for job_id, (job, token, task) in list(self.preparing.items()):
-            if job.flow_id == intent.flow_id:
-                task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
-                self.preparing.pop(job_id)
-                self.assignments.requeue_assignment(job.id, self.worker_id, token, self.epoch)
+        await self.assignment_source.cancel_flow(intent.flow_id)
         fence = intent.fence()
         stop = StopExecution(**call_header(stop_call_id(fence)), method="worker.stop", arguments=fence)
         self.routes.expect_reply(stop, StopResult, self.on_stopped)
@@ -328,26 +323,17 @@ class ServerCallbacks:
                 await self._begin_stop(stop)
         for thread in self.coordinator.flows.take_thread_archives(self.worker_id, 1):
             await self._send(ArchiveAmpThread(**call_header(), method="worker.archive_amp_thread", thread_id=thread))
-        for job_id, (job, token, task) in list(self.preparing.items()):
-            # Claim release precedes the journal ACK. Keep same-Flow dispatch behind
-            # that ACK on this connection's ordered writer, without holding a workspace.
-            awaiting_ack = any(current.flow_id == job.flow_id for current, _, _ in self.current.values())
-            awaiting_stop = any(stop.flow_id == job.flow_id for stop in self.stopping.values())
-            if task.done() and not awaiting_ack and not awaiting_stop:
-                self.preparing.pop(job_id)
-                await self._on_prepared(job, token, task.result())
+        for job, assignment in self.assignment_source.ready(self._flow_awaits_ack):
+            arguments = assignment.arguments
+            self.current[job.id] = job, arguments.assignment_token, arguments.task
+            self.starting.add(job.id)
+            self.routes.expect_reply(assignment, ExecuteResult, self.on_result)
+            await self._send(assignment)
+            self.receive_deadline = asyncio.get_running_loop().time() + self.heartbeat_timeout
+
         if self.register.execute:
             await self._poll_provision()
-            for _ in range(MAX_PAYLOAD_ITEMS):
-                token = uuid4().hex
-                claimed = self.assignments.assign_job(self.worker_id, token, self.epoch)
-                if claimed is None:
-                    break
-                task = asyncio.create_task(self._prepare_assignment(claimed, token))
-                self.preparing[claimed.id] = claimed, token, task
-                task.add_done_callback(self._background_ready)
-            else:
-                self.session.wake()
+            self.assignment_source.claim()
         await self._poll_inference()
         now = asyncio.get_running_loop().time()
         if not self.current and self.inference_current is None and not self.stopping:
@@ -355,6 +341,11 @@ class ServerCallbacks:
         if now >= self.receive_deadline:
             raise TimeoutError("worker heartbeat timeout")
         return min(self.receive_deadline, now + self.poll_interval)
+
+    def _flow_awaits_ack(self, flow_id: int | None) -> bool:
+        return any(job.flow_id == flow_id for job, _, _ in self.current.values()) or any(
+            stop.flow_id == flow_id for stop in self.stopping.values()
+        )
 
     async def _poll_provision(self) -> None:
         """Bound in-flight capacity requests independently of jobs and other repositories."""
@@ -410,10 +401,10 @@ class ServerCallbacks:
         self.session.wake()
 
     async def aclose(self) -> None:
-        tasks: list[asyncio.Task] = [task for _, _, task in self.preparing.values()]
-        tasks.extend(task for _, _, task in self._renewals.values())
+        tasks = [task for _, _, task in self._renewals.values()]
         for task in tasks:
             task.cancel()
+        await self.assignment_source.aclose()
         await asyncio.gather(*tasks, return_exceptions=True)
         self._renewals.clear()
 
@@ -899,50 +890,6 @@ class ServerCallbacks:
                 else:
                     self._sent[identity] = previous
             raise
-
-    async def _on_prepared(self, job: Job, token: str,
-                           prepared: Assignment | PreparationState) -> None:
-        """Resume on the serial driver; preparing never authorizes worker execution."""
-        if isinstance(prepared, JobState):
-            if prepared is JobState.QUEUED:
-                self.assignments.requeue_assignment(job.id, self.worker_id, token, self.epoch)
-            elif self.assignments.finish_assignment(job.id, self.worker_id, token, prepared, self.epoch):
-                emit_hook(self.coordinator.plugins, "on_job_finished", job=job, state=prepared, flow=None)
-            self.notify_jobs()
-            return
-        if not self.stops.authorize_dispatch(job.id, self.worker_id, token, self.epoch):
-            raise ProtocolViolation("assignment changed before dispatch authorization")
-        arguments = prepared.arguments
-        if (arguments.workspace, arguments.generation) != (job.workspace, job.generation):
-            raise ProtocolViolation("preparation changed the claimed workspace")
-        self.current[job.id] = job, token, arguments.task
-        self.starting.add(job.id)
-        self.routes.expect_reply(prepared, ExecuteResult, self.on_result)
-        await self._send(prepared)
-        self.receive_deadline = asyncio.get_running_loop().time() + self.heartbeat_timeout
-
-    async def _prepare_assignment(
-        self, job: Job, token: str
-    ) -> Assignment | PreparationState:
-        async def build() -> Assignment | PreparationState:
-            try:
-                return await self.coordinator.prepare_for_assignment(
-                    job, self.worker_id, token, self.epoch
-                )
-            except PreparationStale as error:
-                raise ProtocolViolation(str(error)) from error
-
-        preparing = asyncio.create_task(build())
-        try:
-            while True:
-                if not self.assignments.heartbeat_assignment(job.id, self.worker_id, token, self.epoch):
-                    raise ProtocolViolation("assignment expired during preparation")
-                done, _ = await asyncio.wait({preparing}, timeout=self.heartbeat_interval)
-                if done:
-                    return preparing.result()
-        finally:
-            preparing.cancel()
-            await asyncio.gather(preparing, return_exceptions=True)
 
     def _stored_result(self, job_id: int, token: str) -> tuple[Job, TerminalPayload]:
         job = self.jobs.get_job(job_id)

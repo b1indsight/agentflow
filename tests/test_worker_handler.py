@@ -210,7 +210,7 @@ async def test_claim_and_start_advance_the_overview_version(store, queued_coding
     claimed = console.detail(flow.id)
     assert claimed.state_version > queued.state_version
     assert claimed.action == "coding:running" and "等待 Worker 确认开始" in claimed.reason
-    _, token, preparing = callbacks.preparing[job.id]
+    _, token, preparing = callbacks.assignment_source.pending[job.id]
     await preparing
     await callbacks.poll()
     started = Started(**call_header(), method="server.execution_started",
@@ -812,32 +812,30 @@ async def test_split_result_acceptance_orders_same_flow_successor_after_ack(stor
     routes.freeze()
     callbacks.on_published()
     await callbacks.on_opened()
-    job = required(store.assignments.assign_job("worker-1", "token", "epoch"))
-    prepared = await callbacks.coordinator.prepare_for_assignment(job, "worker-1", "token", "epoch")
-    await callbacks._on_prepared(job, "token", prepared)
+    await callbacks.poll()
+    job, token, preparing = callbacks.assignment_source.pending[queued_coding[1].id]
+    await preparing
+    await callbacks.poll()
     started = Started(**call_header(), method="server.execution_started",
-                      arguments=ExecutionIdentity(job_id=job.id, assignment_token="token"))
+                      arguments=ExecutionIdentity(job_id=job.id, assignment_token=token))
     await callbacks.on_started(started, worker_message(started, epoch="epoch"))
-    terminal, accept = terminal_items(Failed(job_id=job.id, assignment_token="token", error="failed"))
+    terminal, accept = terminal_items(Failed(job_id=job.id, assignment_token=token, error="failed"))
     await callbacks.on_result(terminal, worker_message(terminal, epoch="epoch"))
     assert required(store.jobs.get_job(job.id)).result_applied_at is not None
     assert ControlService(database=store.database).retry(queued_coding[0])
     report_settled(store, job.id, epoch="epoch")
-    following = required(store.assignments.assign_job("worker-1", "next", "epoch"))
-    preparation = asyncio.create_task(callbacks.coordinator.prepare_for_assignment(
-        following, "worker-1", "next", "epoch",
-    ))
+    await callbacks.poll()
+    (following, _, preparation), = callbacks.assignment_source.pending.values()
     await preparation
-    callbacks.preparing[following.id] = following, "next", preparation
     try:
         await callbacks.poll()
-        assert following.id in callbacks.preparing and following.id not in callbacks.current
+        assert following.id in callbacks.assignment_source.pending and following.id not in callbacks.current
         assert required(store.jobs.get_job(following.id)).dispatch_authorized_at is None
         await callbacks.on_accept_result(accept, worker_message(accept, epoch="epoch"))
         await callbacks.poll()
         sent = [item for call in callbacks.session.send.call_args_list for item in call.args[0].payload]
         assert [type(item) for item in sent] == [Assignment, AcceptResultResponse, Assignment]
-        assert set(callbacks.current) == {following.id} and not callbacks.preparing
+        assert set(callbacks.current) == {following.id} and not callbacks.assignment_source.pending
         assert required(store.jobs.get_job(following.id)).dispatch_authorized_at is not None
     finally:
         await callbacks.aclose()
