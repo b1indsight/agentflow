@@ -21,6 +21,7 @@ from app.contracts.protocol import (
     execution_call_id,
     parse_server_message,
     parse_worker_message,
+    terminal_digest,
     terminal_id,
 )
 
@@ -294,12 +295,15 @@ def test_invalid_message_headers_are_rejected(fields: dict[str, JsonValue]) -> N
 
 def test_mixed_control_ack_and_business_have_independent_identities() -> None:
     terminal = Failed(job_id=5, assignment_token="assignment-1", error="executor exited 1")
+    assert terminal_digest(terminal) == "de1197ba3227a82cb2efea4869ca1e26"
+    other_assignment = terminal.model_copy(update={"job_id": 9, "assignment_token": "other"})
+    assert terminal_digest(other_assignment) == terminal_digest(terminal)
     E, T = execution_call_id(5, "assignment-1"), terminal_id(terminal)
     A = accept_result_id(T)
     assert (E, T, A) == (
         "ee3eaa171e5652b8bff155694215e29b",
-        "7eecf358047357e3904fae12781b482c",
-        "b7723aac9a2f534e822941852084c2f2",
+        "f923bcb707fd5c7badd5c2ead8bb0a72",
+        "73ccd3b4d6f85aaf92c6bc967f5328be",
     )
     terminal_item = {
         **result("worker.execute", **IDENTITY, error=terminal.error),
@@ -327,7 +331,6 @@ def test_mixed_control_ack_and_business_have_independent_identities() -> None:
 
 def test_register_recovery_and_registered_decisions_are_control_fields() -> None:
     terminal = Failed(job_id=5, assignment_token="assignment-1", error="executor exited 1")
-    from app.contracts.protocol import terminal_digest
 
     T = terminal_id(terminal)
     accept = {

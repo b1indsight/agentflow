@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Mapping
 from datetime import datetime
 from enum import StrEnum
 from typing import Annotated, Literal, Self, TypedDict, get_args
@@ -253,23 +254,22 @@ class MissingExecution(StopFence):
 TerminalPayload = Annotated[Succeeded | Failed, Field(discriminator="type")]
 
 
-def terminal_digest(message: TerminalPayload) -> str:
-    """Hash only terminal content so a replay may use a freshly fenced epoch."""
-
-    if isinstance(message, Succeeded):
-        payload: dict[str, object] = {
-            "type": message.type,
-            "result": message.result.model_dump(mode="json"),
-        }
-    else:
-        payload = {"type": message.type, "error": message.error}
-    return terminal_content_digest(payload)
+def _terminal_content(message: TerminalPayload | Mapping[str, object]) -> bytes:
+    receipt = message.model_dump(mode="json") if isinstance(message, (Succeeded, Failed)) else message
+    content = {k: v for k, v in receipt.items() if k not in {"job_id", "assignment_token"}}
+    return json.dumps(content, sort_keys=True, separators=(",", ":")).encode()
 
 
-def terminal_content_digest(payload: dict[str, object]) -> str:
-    """Hash serialized terminal content, independent of assignment or wire version."""
-    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(canonical.encode()).hexdigest()
+def terminal_digest(message: TerminalPayload | Mapping[str, object]) -> str:
+    """Checksum the durable outcome independently of its assignment identity."""
+    return hashlib.md5(_terminal_content(message), usedforsecurity=False).hexdigest()
+
+
+def matches_terminal_digest(message: TerminalPayload | Mapping[str, object], stored: str | None) -> bool:
+    """Validate persisted receipts, including SHA-256 checksums from older releases."""
+    if stored is not None and len(stored) == 64:
+        return hashlib.sha256(_terminal_content(message)).hexdigest() == stored
+    return terminal_digest(message) == stored
 
 
 class AssignmentArguments(ExecutionIdentity):

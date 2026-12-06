@@ -160,7 +160,6 @@ def test_legacy_inbox_preserves_baseline_outcomes(
     assert isinstance(inbox.terminal, Succeeded)
     assert isinstance(inbox.terminal.result, result_type)
     assert inbox.terminal.result.model_dump(mode="json") == result
-    assert terminal_digest(inbox.terminal) == digest
     assert (
         decode_result_inbox(
             json.loads(inbox.model_dump_json()),

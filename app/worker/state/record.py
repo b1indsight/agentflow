@@ -19,8 +19,7 @@ from app.contracts.protocol import (
     ExecutionStopped,
     ProtocolModel,
     TerminalPayload,
-    terminal_content_digest,
-    terminal_digest,
+    matches_terminal_digest,
 )
 from app.domain.models import CodingBackend, WorkspaceBinding
 
@@ -90,7 +89,7 @@ class ExecutionRecord(ProtocolModel):
         if self.terminal is not None and (
             (self.terminal.job_id, self.terminal.assignment_token)
             != (self.job_id, self.assignment_token)
-            or terminal_digest(self.terminal) != self.result_digest
+            or not matches_terminal_digest(self.terminal, self.result_digest)
             or self.terminal.type != self.state
         ):
             raise ValueError("journal result does not match its assignment, state or digest")
@@ -99,7 +98,7 @@ class ExecutionRecord(ProtocolModel):
             if ((not self.acknowledged and self.stopped is None) or self.terminal is not None or self.state != "succeeded"
                     or receipt.get("type") != self.state or receipt.get("job_id") != self.job_id
                     or receipt.get("assignment_token") != self.assignment_token
-                    or terminal_content_digest({"type": self.state, "result": receipt.get("result")}) != self.result_digest):
+                    or not matches_terminal_digest(receipt, self.result_digest)):
                 raise ValueError("acknowledged terminal does not match its settled execution")
         elif self.terminal is None and (
             self.result_digest is not None or self.state in {"succeeded", "failed"}

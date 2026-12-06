@@ -1,3 +1,4 @@
+import hashlib
 import json
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -7,7 +8,6 @@ import pytest
 from app.contracts.protocol import (
     HistoricalArchiveResult,
     Succeeded,
-    terminal_content_digest,
     terminal_digest,
 )
 from app.worker.runtime import WorkerRootLock
@@ -90,7 +90,8 @@ def test_upgrade_only_retires_acknowledged_v42_receipts(tmp_path, kind, acknowle
     state.record_received(assignment)
     receipt = {"type": "succeeded", "job_id": assignment.job_id, "assignment_token": assignment.assignment_token,
                "result": {"kind": kind, "session_id": "s", "last_message": "done", "exit_code": 0}}
-    digest = terminal_content_digest({"type": "succeeded", "result": receipt["result"]})
+    legacy_content = {"type": "succeeded", "result": receipt["result"]}
+    digest = hashlib.sha256(json.dumps(legacy_content, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     with transaction(tmp_path, write=True) as db:
         db.execute("ALTER TABLE executions DROP COLUMN acknowledged_terminal")
         db.execute("PRAGMA user_version=3")
