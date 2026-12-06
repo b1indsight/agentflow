@@ -7016,6 +7016,7 @@ for (const width of [1440, 390]) {
     await project.click();
     const target = project.getByRole("option", { name: created.repo });
     await expect(target).toBeVisible();
+    await expect(project.getByRole("option")).toHaveText([created.repo]);
     await page.screenshot({
       path: `${artifactRoot}/flow-project-picker-${width}.png`,
     });
@@ -7302,8 +7303,8 @@ for (const width of [1440, 390]) {
       ).toBeEnabled();
     }
     await expect(
-      dialog.getByLabel("Project（代码仓库）").locator("option"),
-    ).toContainText(["请选择 owner/name", "fresh/repo", "other/installation"]);
+      dialog.getByLabel("Project（代码仓库）").locator("option:not([hidden])"),
+    ).toHaveText(["fresh/repo", "other/installation"]);
     exhausted = true;
     await dialog.getByRole("button", { name: "重新读取项目" }).click();
     await expect(dialog).toContainText("暂无可用项目");

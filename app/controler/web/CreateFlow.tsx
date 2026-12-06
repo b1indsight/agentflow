@@ -176,7 +176,7 @@ export function CreateFlow({
               setFailure(null);
             }}
           >
-            <option value="" disabled>
+            <option value="" disabled hidden>
               请选择 owner/name
             </option>
             {options.map((target) => (

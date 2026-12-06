@@ -373,23 +373,42 @@ svg {
   font-size: var(--text-control);
   font-weight: 550;
 }
-.create-flow-header .console-select select {
+.create-flow-dialog .console-select select {
   width: auto;
   max-width: 100%;
   field-sizing: content;
   background: transparent;
   border: 0;
-  font-family: var(--mono);
+  border-radius: 5px;
   padding: 4px 38px;
   text-align: center;
+}
+.create-flow-header .console-select select {
+  font-family: var(--mono);
+}
+.create-flow-header select:required:invalid {
+  color: var(--subtle);
+}
+.create-flow-dialog .console-select select:open {
+  background: var(--selected);
 }
 .create-flow-close,
 .create-flow-submit {
   margin-left: auto;
 }
-.create-flow-dialog .console-select select,
 .create-flow-dialog .console-select select::picker(select) {
   border-radius: 5px;
+  padding: 6px;
+}
+.create-flow-header .console-select select::picker(select) {
+  margin-block: 16px;
+}
+.create-flow-dialog .console-select option {
+  padding: 8px 12px;
+  border-radius: 4px;
+}
+.create-flow-dialog .input-images > button[type="button"] {
+  color: var(--muted);
 }
 .create-flow-dialog .create-flow-input {
   --toolbar-inset: 12px;
@@ -437,10 +456,10 @@ svg {
 .console-select > .select-leading-icon {
   inset-inline: 10px auto;
 }
-.create-flow-header .console-select > svg:last-child {
+.create-flow-dialog .console-select > svg:last-child {
   inset-inline-end: 10px;
 }
-.create-flow-header .console-select select > button {
+.create-flow-dialog .console-select select > button {
   text-align: center;
 }
 .console-select select:enabled:hover,
@@ -1231,6 +1250,9 @@ svg {
 }
 .composer-agent .console-select > svg {
   display: none;
+}
+.create-flow-dialog .composer-agent .console-select > svg {
+  display: block;
 }
 .image-preview {
   position: relative;
