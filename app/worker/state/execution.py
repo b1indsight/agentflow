@@ -14,7 +14,6 @@ from app.contracts.protocol import (
     ExecutionStopped,
     Failed,
     RecoveryDescriptor,
-    RevisionExecutionRecord,
     StopFence,
     Succeeded,
     TerminalPayload,
@@ -29,7 +28,7 @@ from app.worker.state.database import (
     save_execution,
     transaction,
 )
-from app.worker.state.record import ExecutionRecord
+from app.worker.state.record import AgentInvocationRecord, ExecutionRecord
 
 _TERMINAL: TypeAdapter[TerminalPayload] = TypeAdapter(TerminalPayload)
 
@@ -299,7 +298,7 @@ class ExecutionState:
         self._write(record)
         return record
 
-    def record_invocation(self, invocation: RevisionExecutionRecord) -> None:
+    def record_invocation(self, invocation: AgentInvocationRecord) -> None:
         """Keep invocation details on the owning worker for this job."""
         record = self._required()
         if record.state != "started":

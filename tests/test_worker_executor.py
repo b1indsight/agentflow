@@ -294,6 +294,9 @@ async def test_initial_corrects_completion_in_original_session(
         journal.assignment.task, assignment_secret(), tool_caller=Caller(),
     )
     assert len(agent.started) == 1
+    assert [(call.mode, call.session_id) for call in journal.load().invocations] == [
+        ("start", "session-1"), ("resume", "session-1"),
+    ]
     # The agent can discover the checkout's instructions without a second copy in its prompt.
     prompt, workspace = agent.started[0]
     assert (workspace / "AGENTS.md").read_text() not in prompt

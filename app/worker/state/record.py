@@ -4,19 +4,26 @@ from __future__ import annotations
 
 from typing import Annotated, Literal, Self
 
-from pydantic import BeforeValidator, Field, StrictInt, TypeAdapter, model_validator
+from pydantic import BaseModel, BeforeValidator, Field, StrictInt, TypeAdapter, model_validator
 
 from app.contracts.protocol import (
     ArchiveTask,
     ExecutionStopped,
     ProtocolModel,
-    RevisionExecutionRecord,
     TerminalPayload,
     terminal_digest,
 )
 from app.domain.models import CodingBackend, WorkspaceBinding
 
 _INTEGER = TypeAdapter(StrictInt)
+
+
+class AgentInvocationRecord(BaseModel, extra="forbid"):
+    mode: Literal["start", "resume", "fallback"]
+    session_id: str | None
+    exit_code: int
+    failure: str | None = None
+    after_push_expiry: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class ExecutionRecord(ProtocolModel):
@@ -32,7 +39,7 @@ class ExecutionRecord(ProtocolModel):
     terminal: TerminalPayload | None = None
     revision_phase: Literal["resume", "fallback"] | None = None
     fallback_consumed: bool = False
-    invocations: list[RevisionExecutionRecord] = Field(default_factory=list)
+    invocations: list[AgentInvocationRecord] = Field(default_factory=list)
     archive_task: ArchiveTask | None = None
     root_identity: tuple[str, int, int]
     acknowledged: bool = False

@@ -113,14 +113,6 @@ class AssignmentSecret(ProtocolModel):
     push: PushSecret
 
 
-class RevisionExecutionRecord(ProtocolModel):
-    mode: Literal["start", "resume", "fallback"]
-    session_id: str | None
-    exit_code: int
-    failure: str | None = None
-    after_push_expiry: bool = Field(default=False, exclude_if=lambda value: not value)
-
-
 class ArchiveIdentity(ProtocolModel):
     """Frozen ownership and delivery facts shared by cleanup commands and receipts."""
 

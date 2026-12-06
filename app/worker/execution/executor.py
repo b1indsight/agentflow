@@ -22,7 +22,6 @@ from app.contracts.protocol import (
     ExecutionResult,
     ExecutionTask,
     PushSecret,
-    RevisionExecutionRecord,
     WorkspaceInitResult,
     WorkspaceInitTask,
 )
@@ -56,6 +55,7 @@ from app.worker.execution.vcs import (
 )
 from app.worker.execution.workspaces import RepositoryWorkspaces
 from app.worker.state.execution import ExecutionState, ExecutionStateError
+from app.worker.state.record import AgentInvocationRecord
 from app.worker.transport.mcp import FlowToolCaller, WorkerMCP
 
 VCS_VERIFICATION_EXIT_CODE = 65
@@ -239,7 +239,7 @@ class WorkerExecutor:
                 session_id = task.resume_session_id or run.session_id
                 corrections = 0
                 while True:
-                    self.state.record_invocation(RevisionExecutionRecord(
+                    self.state.record_invocation(AgentInvocationRecord(
                         mode="resume" if corrections or task.resume_session_id else "start",
                         session_id=run.session_id, exit_code=run.exit_code, failure=run.failure_kind,
                     ))
@@ -291,7 +291,7 @@ class WorkerExecutor:
             schema_path.unlink(missing_ok=True)
 
     def _session_unavailable(self, session_id: str) -> CodingResult:
-        self.state.record_invocation(RevisionExecutionRecord(
+        self.state.record_invocation(AgentInvocationRecord(
             mode="resume", session_id=session_id, exit_code=VCS_VERIFICATION_EXIT_CODE, failure="session_unavailable",
         ))
         return _vcs_failure(session_id, "", "session", "original coding session is unavailable")
