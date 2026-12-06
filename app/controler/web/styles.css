@@ -373,9 +373,6 @@ svg {
   font-size: var(--text-control);
   font-weight: 550;
 }
-.create-flow-header > svg {
-  flex: none;
-}
 .create-flow-header .console-select select {
   width: auto;
   max-width: 100%;
@@ -383,7 +380,8 @@ svg {
   background: transparent;
   border: 0;
   font-family: var(--mono);
-  padding: 4px 40px 4px 0;
+  padding: 4px 38px;
+  text-align: center;
 }
 .create-flow-close,
 .create-flow-submit {
@@ -430,6 +428,15 @@ svg {
   translate: 0 -50%;
   color: var(--muted);
   pointer-events: none;
+}
+.console-select > .select-leading-icon {
+  inset-inline: 10px auto;
+}
+.create-flow-header .console-select > svg:last-child {
+  inset-inline-end: 10px;
+}
+.create-flow-header .console-select select > button {
+  text-align: center;
 }
 .console-select select:enabled:hover,
 .console-select select:open {
@@ -523,7 +530,11 @@ svg {
   background: var(--accent);
   color: white;
 }
-.create-flow-submit:hover {
+.create-flow-submit:disabled {
+  background: transparent;
+  color: var(--muted);
+}
+.create-flow-submit:enabled:hover {
   background: var(--accent-hover);
 }
 .create-flow-verify {

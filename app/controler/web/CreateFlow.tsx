@@ -150,8 +150,8 @@ export function CreateFlow({
         <header className="create-flow-header">
           <h2 id={`${id}-heading`}>新建 Flow</h2>
           <span aria-hidden="true">/</span>
-          <Book aria-hidden="true" />
           <Select
+            leadingIcon={Book}
             id={`${id}-project`}
             aria-label="Project（代码仓库）"
             required
