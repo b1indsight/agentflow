@@ -118,6 +118,8 @@ class ConsoleSynchronizer:
                             sessions=page.sessions,
                         )
                     )
+                elif claim.source.startswith(("commit.check_runs:", "commit.statuses:")):
+                    await self.db(lambda: self.store.retire_commit_ci(claim))
                 else:
                     assert claim.installation_id is not None
                     if not await self.db(lambda: self.store.remote_read_allowed(claim)):

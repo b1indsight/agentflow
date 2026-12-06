@@ -156,6 +156,32 @@ def test_old_pr_webhooks_find_original_owner_but_issue_content_stays_shared(stor
     assert store.flows.get_flow(current.id) == current
 
 
+def test_check_webhooks_only_refresh_current_head_ci(store):
+    # A rerun of an old SHA can still name the current PR in the webhook.
+    flow = store.flows.create_flow("owner/repo", 7, 42)
+    attach_pr(store, flow, 17)
+    sync = ConsoleSyncStore(store.database)
+    payload = {
+        "repository": {"full_name": flow.repo}, "action": "completed",
+        "check_run": {
+            "id": 399, "name": "tests", "head_sha": "b" * 40, "pull_requests": [{"number": 17}],
+            "started_at": flow.created_at.isoformat(), "conclusion": "success",
+        },
+    }
+    with store.connection() as connection:
+        connection.execute("UPDATE console_sync SET pending=FALSE")
+    sync.observe_webhook("check_run", payload)
+    assert sync.claim() is None
+    assert ActivityStore(store.database).page(flow.id).items == []
+
+    sync.observe_webhook("check_run", {**payload, "check_run": {**payload["check_run"], "head_sha": "a" * 40}})
+    claimed = sync.claim()
+    assert claimed is not None and claimed.source == "pr.check_runs"
+    assert sync.claim() is None
+    item, = ActivityStore(store.database).page(flow.id).items
+    assert item.kind == "check" and item.metadata["head_sha"] == "a" * 40
+
+
 @pytest.mark.parametrize("source,kind,expected", [
     ("pr.comments", "comment", True),
     ("pr.review_threads", "thread", True),
@@ -163,7 +189,7 @@ def test_old_pr_webhooks_find_original_owner_but_issue_content_stays_shared(stor
     ("issue.comments", "comment", None),
     ("comment.reactions:12", "reaction", None),
     ("pr.commits", "commit", None),
-    ("commit.check_runs:" + "a" * 40, "check", None),
+    ("pr.check_runs", "check", None),
 ])
 def test_remote_claims_only_attribute_pr_owned_objects(store, source, kind, expected):
     flow = store.flows.create_flow("owner/repo", 7, 42)

@@ -487,7 +487,7 @@ async def read_source(
     if not 1 <= limit <= 50:
         raise ValueError("invalid page size")
     child = re.fullmatch(
-        r"(comment.reactions|inline.reactions):([1-9][0-9]*)|(commit.check_runs|commit.statuses):([0-9a-f]{40,64})|(pr.review_thread_replies|review.reactions):([A-Za-z0-9_=-]{1,256})",
+        r"(comment.reactions|inline.reactions):([1-9][0-9]*)|(pr.review_thread_replies|review.reactions):([A-Za-z0-9_=-]{1,256})",
         source,
     )
     if source not in sources(issue_number, pr_number) and not child:
@@ -501,12 +501,6 @@ async def read_source(
     limitations: list[str] = []
     children: list[str] = []
     with translate_errors("console_source"):
-        if source in ("pr.check_runs", "pr.statuses"):
-            assert pr_number is not None
-            pull = await client.rest.pulls.async_get(owner, name, pr_number)
-            # A moving PR head must never retarget a continuation midway through a page set.
-            family = source.removeprefix("pr.")
-            return SourcePage(child_sources=[f"commit.{family}:{pull.parsed_data.head.sha}"])
         if source == "pr.review_threads" or source.startswith("pr.review_thread_replies:"):
             if pr_number is None:
                 raise ValueError("missing PR")
@@ -517,6 +511,17 @@ async def read_source(
                 raise ValueError("missing PR")
             items, following, children = await _reviews(repo, pr_number, source, native, size)
         else:
+            sha = ""
+            if source in ("pr.check_runs", "pr.statuses"):
+                # Pin the live PR head for one scan, without scheduling per-commit child work.
+                if native is None:
+                    assert pr_number is not None
+                    pull = await client.rest.pulls.async_get(owner, name, pr_number)
+                    sha = pull.parsed_data.head.sha
+                else:
+                    sha, native = native.split(":", 1)
+                if not re.fullmatch(r"[0-9a-f]{40,64}", sha):
+                    raise ValueError("invalid CI cursor SHA")
             page = int(native) if native else 1
             if page < 1:
                 raise ValueError("invalid page")
@@ -571,9 +576,8 @@ async def read_source(
                     )
                 nodes = [n.model_dump(mode="json") for n in reactions.parsed_data]
                 kind = "reaction"
-            elif source.startswith(("commit.check_runs:", "commit.statuses:")):
-                sha = source.partition(":")[2]
-                if "check_runs" in source:
+            elif sha:
+                if source == "pr.check_runs":
                     checks = await client.rest.checks.async_list_for_ref(
                         owner, name, sha, filter_="all", per_page=size, page=page
                     )
@@ -590,7 +594,7 @@ async def read_source(
             else:
                 raise ValueError("unsupported source")
             if not source.endswith("description"):
-                following = str(page + 1) if len(nodes) == size else None
+                following = (f"{sha}:{page + 1}" if sha else str(page + 1)) if len(nodes) == size else None
             items = []
             for node in nodes:
                 if kind == "event" and node.get("event") in (
@@ -608,9 +612,6 @@ async def read_source(
                         "created_at": commit["committer"]["date"],
                         "body": commit["message"],
                     }
-                    children.extend(
-                        (f"commit.check_runs:{node['sha']}", f"commit.statuses:{node['sha']}")
-                    )
                 if kind == "comment":
                     children.append(f"comment.reactions:{node['id']}")
                 if kind == "review" and not node.get("submitted_at"):

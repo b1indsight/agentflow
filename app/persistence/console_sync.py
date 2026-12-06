@@ -15,6 +15,22 @@ from app.persistence.records import Row
 from app.persistence.repository import Repository
 
 _WORKER_AVAILABILITY = ("no_worker", "no_session", "not_found", "unsupported")
+_CI_SOURCE_BY_EVENT = {
+    "check_run": "pr.check_runs",
+    "check_suite": "pr.check_runs",
+    "status": "pr.statuses",
+}
+
+
+def _enqueue_sources(connection: Connection[Row], flow_id: int, sources: Sequence[str], now: datetime) -> None:
+    for source in sources:
+        connection.execute(
+            "INSERT INTO console_sync(flow_id,source) VALUES(%s,%s) ON CONFLICT(flow_id,source)"
+            " DO UPDATE SET dirty=console_sync.pending,pending=TRUE,cursor=CASE WHEN console_sync.pending THEN console_sync.cursor ELSE NULL END,"
+            " next_at=CASE WHEN console_sync.pending THEN console_sync.next_at ELSE %s END,"
+            " status=CASE WHEN console_sync.pending THEN console_sync.status ELSE 'pending' END",
+            (flow_id, source, now),
+        )
 
 
 class SyncClaim(BaseModel):
@@ -94,6 +110,19 @@ class ConsoleSyncStore(Repository):
             row["facts"]["current_attempt_id"] == claim.attempt_id
             and row["facts"]["pr_number"] == claim.pr_number
         ))
+
+    def retire_commit_ci(self, claim: SyncClaim) -> None:
+        """Replace pre-upgrade per-SHA queue work with one read of the PR head."""
+        family = claim.source.partition(":")[0]
+        with self._db.transaction() as tx, tx.connection() as connection:
+            if not self._owns_publication(connection, claim):
+                return
+            retired = connection.execute(
+                "DELETE FROM console_sync WHERE flow_id=%s AND source LIKE %s",
+                (claim.flow_id, f"{family}:%"),
+            ).rowcount
+            if retired and claim.pr_number is not None:
+                _enqueue_sources(connection, claim.flow_id, (f"pr.{family.removeprefix('commit.')}",), tx.now())
 
     def finish(
         self,
@@ -178,14 +207,7 @@ class ConsoleSyncStore(Repository):
                         scan_clean and not session.reached_end,
                     ),
                 )
-            for child in children:
-                connection.execute(
-                    "INSERT INTO console_sync(flow_id,source) VALUES(%s,%s) ON CONFLICT(flow_id,source)"
-                    " DO UPDATE SET dirty=console_sync.pending,pending=TRUE,cursor=CASE WHEN console_sync.pending THEN console_sync.cursor ELSE NULL END,"
-                    " next_at=CASE WHEN console_sync.pending THEN console_sync.next_at ELSE %s END,"
-                    " status=CASE WHEN console_sync.pending THEN console_sync.status ELSE 'pending' END",
-                    (claim.flow_id, child, tx.now()),
-                )
+            _enqueue_sources(connection, claim.flow_id, children, tx.now())
             repeat = not more and source["dirty"]
             next_cursor = None if repeat and claim.source != "worker" else cursor
             previous_limitations = set(source["limitations"])
@@ -289,6 +311,7 @@ class ConsoleSyncStore(Repository):
         if is_pr and number is not None:
             pull_numbers.add(number)
         observations = webhook_observations(event_type, payload)
+        ci_source = _CI_SOURCE_BY_EVENT.get(event_type)
         with self._db.transaction() as tx, tx.connection() as connection:
             flows = connection.execute(
                 "SELECT f.id,a.id AS attempt_id,a.delivery_pr_number AS pr_number FROM flows f"
@@ -307,16 +330,24 @@ class ConsoleSyncStore(Repository):
                 )
             archive = ActivityStore(tx)
             for flow_id, attempts in sorted(owners.items()):
+                publication = connection.execute(
+                    "SELECT (facts->>'current_attempt_id')::bigint AS owner,"
+                    " facts->>'head_sha' AS head_sha,facts->>'pr_number' AS pr_number FROM console_flows"
+                    " WHERE flow_id=%s FOR UPDATE", (flow_id,),
+                ).fetchone()
+                current = publication and publication["owner"] in matching_attempts[flow_id]
+                if ci_source and not (
+                    current and publication and publication["pr_number"] and sha and sha == publication["head_sha"]
+                ):
+                    continue
                 # A SHA alone, or a check shared by multiple Attempts, proves no one owner.
                 attempt_id = next(iter(attempts)) if len(attempts) == 1 else None
                 for item in observations:
                     archive.append(flow_id, item.model_copy(update={
                         "attempt_id": None if item.kind in {"commit", "check", "status"} else attempt_id,
                     }))
-                # A retired PR can append history, not schedule reads against its replacement.
-                publication = connection.execute(
-                    "SELECT (facts->>'current_attempt_id')::bigint AS owner FROM console_flows"
-                    " WHERE flow_id=%s FOR UPDATE", (flow_id,),
-                ).fetchone()
-                if publication and publication["owner"] in matching_attempts.get(flow_id, set()):
+                if ci_source:
+                    _enqueue_sources(connection, flow_id, (ci_source,), tx.now())
+                elif current:
+                    # A retired PR can append history, not schedule reads against its replacement.
                     connection.execute("SELECT console_enqueue(%s)", (flow_id,))
