@@ -113,9 +113,9 @@ flowchart TD
 | 2. 发送当前连接的待发消息 | 连接就绪后，按入队顺序发出准备好的消息，再继续派工。以 skills 为例，连接建立、控制台设置更新和仓库推送都会触发刷新。WorkerSkillSync 在自己的 before_wait 回调中读取配置、获取凭据并将成品消息放入连接的发件队列。[消息入队和发送](../../app/controler/workers/callbacks.py#L314) · [skills 消息](../../app/controler/workers/skills.py) |
 | 3. 处理停止和会话归档 | 枚举该 worker 的待停止 Job。处于 `starting` 的本轮跳过；其余交给 `_begin_stop`，已在停止中的直接返回。新停止请求会取消同一 Flow 的后台准备、尝试重新排队，并发出 `worker.stop`。随后最多取一条待归档的 Amp thread 并发出归档调用。[停止处理](../../app/controler/workers/callbacks.py#L280) · [本轮顺序](../../app/controler/workers/callbacks.py#L323) |
 | 4. 发送已授权的执行 Job | AssignmentSource 检查后台准备结果。同一 Flow 的旧执行或停止操作都已确认时，它处理重排和结束，或复核派发授权与工作区后交出 Assignment。poll 记入 `current` 和 `starting`，登记预期回复并发送。[就绪条件与授权](../../app/controler/workers/assignment_source.py#L48) · [发送](../../app/controler/workers/callbacks.py#L326) |
-| 5. 为本连接领取新的执行 Job | 支持 execute 时，先由 `_poll_provision` 检查目录需求，再由 AssignmentSource 为这条连接领取 Job，启动后台准备并续租。准备完成会唤醒 Session。一轮最多领取 32 个，领满会主动唤醒连接。[领取循环](../../app/controler/workers/assignment_source.py#L31) · [准备时续租](../../app/controler/workers/assignment_source.py#L85) |
-| 6. 推进独立的推理槽 | 正常走到这里都会调用 `_poll_inference`，包括仅支持推理的连接。先清理已结束的推理或发送取消；槽位空闲且 worker 声明推理能力时，用 `slot="infer"` 领取，登记预期回复并在本轮发送 `worker.infer`。[推理分支](../../app/controler/workers/callbacks.py#L416) |
-| 7. 决定下次最晚何时检查 | 若 `current` 为空、`inference_current` 为空且 `stopping` 为空，返回 `now + poll_interval`。仅有后台准备任务时也走此分支，任务完成可提前唤醒。否则，已到接收期限就抛出心跳超时；尚未到期则返回接收期限和下次轮询时间中较早者。[返回条件](../../app/controler/workers/callbacks.py#L347) |
+| 5. 为本连接领取新的执行 Job | 支持 execute 时，先由 `WorkspaceProvisioning.poll` 检查目录需求，再由 AssignmentSource 为这条连接领取 Job，启动后台准备并续租。准备完成会唤醒 Session。一轮最多领取 32 个，领满会主动唤醒连接。[领取循环](../../app/controler/workers/assignment_source.py#L31) · [准备时续租](../../app/controler/workers/assignment_source.py#L85) |
+| 6. 推进独立的推理槽 | 正常走到这里都会调用 `WorkerInferenceSlot.poll`，包括仅支持推理的连接。先清理已结束的推理或发送取消；槽位空闲且 worker 声明推理能力时，用 `slot="infer"` 领取，登记预期回复并在本轮发送 `worker.infer`。[推理分支](../../app/controler/workers/inference.py) |
+| 7. 决定下次最晚何时检查 | 若 `current` 为空、`inference_slot.current` 为空且 `stopping` 为空，返回 `now + poll_interval`。仅有后台准备任务时也走此分支，任务完成可提前唤醒。否则，已到接收期限就抛出心跳超时；尚未到期则返回接收期限和下次轮询时间中较早者。[返回条件](../../app/controler/workers/callbacks.py#L334) |
 
 以 Job 42 为例，**领取发生在第 5 步，发送发生在后续某一轮的第 4 步**。第 5 步运行时，本轮对已准备分配的扫描已经结束。即使准备立刻完成，也要等连接循环再次检查；若同一 Flow 仍有执行回执或停止操作待处理，还要等它们清掉。这样准备较慢的编码 Job 期间，同一连接仍能处理推理。[慢准备与推理并行的测试](../../tests/test_worker_inference.py#L439)
 

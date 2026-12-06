@@ -46,7 +46,7 @@ async def renew(runtime, job):
         # A renewal alone cannot extend liveness. Stop delivery has its own deadline.
         deadline = callbacks.receive_deadline
         async with callbacks.message_scope(message):
-            await callbacks.on_renew_push_credential(call, message)
+            await callbacks.renewals.on_request(call, message)
         assert callbacks.receive_deadline == deadline
         if session._transport.sent.empty():
             assert await asyncio.wait_for(session.next_event(), 2) is None
