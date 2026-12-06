@@ -100,6 +100,31 @@ async def test_direct_task_registers_only_real_remote_sources_and_still_reads_wo
     github.installation.assert_not_called()
 
 
+async def test_queued_historical_ci_is_retired_without_github_reads(store):
+    # Old deployments may leave several leased SHA jobs for the same PR in one batch.
+    flow = store.flows.create_flow("owner/repo", 7, 42)
+    delivery = store.attempts.bind_delivery(flow.required_attempt_id, flow.initial_branch)
+    delivery.pr_number, delivery.state, delivery.head_sha = 17, DeliveryState.OPEN, "c" * 40
+    store.attempts.update_delivery(delivery)
+    with store.connection() as connection:
+        connection.execute("UPDATE console_sync SET pending=FALSE")
+        connection.execute("INSERT INTO console_sync(flow_id,source) SELECT %s,unnest(%s::text[])", (
+            flow.id, ["commit.check_runs:" + "a" * 40, "commit.check_runs:" + "b" * 40,
+                      "commit.statuses:" + "a" * 40],
+        ))
+    github = Mock(spec=GitHubApp)
+    sync = ConsoleSynchronizer(github, Mock(spec=ConversationService), database=store.database)
+    claims = [sync.store.claim() for _ in range(3)]
+    for claim in claims:
+        assert claim is not None
+        await sync.sync(claim)
+
+    github.installation.assert_not_called()
+    with store.connection() as connection:
+        rows = connection.execute("SELECT source,dirty FROM console_sync WHERE pending ORDER BY source").fetchall()
+    assert rows == [{"source": "pr.check_runs", "dirty": False}, {"source": "pr.statuses", "dirty": False}]
+
+
 @pytest.mark.parametrize("resume_during_read", [False, True])
 async def test_worker_is_actively_queried_and_eof_checkpoint_survives_refresh(
     store, resume_during_read, monkeypatch

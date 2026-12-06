@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 from githubkit import GitHub
-from pydantic import BaseModel
+from pydantic import BaseModel, RootModel
 
 from app.github import GitHubApp, GitHubError, GitHubErrorKind, Repository
 from app.github.console import read_source, sources, webhook_observations
@@ -61,6 +61,24 @@ async def test_sdk_comments_full_body_paging_and_webhook_identity(tmp_path, monk
     assert webhook_observations("issue_comment", payload | {"comment": {"id": 9}}) == []
 
 
+async def test_commit_archive_does_not_schedule_historical_ci(tmp_path, monkeypatch):
+    # Reading the history of a busy PR must not queue a CI scan per old commit.
+    listing = AsyncEndpoint(response([
+        RootModel({"sha": sha * 40, "commit": {
+            "committer": {"date": "2026-01-01T00:00:00Z"}, "message": message,
+        }}) for sha, message in (("a", "Earlier change"), ("b", "New change"))
+    ]))
+    client = SimpleNamespace(rest=SimpleNamespace(pulls=SimpleNamespace(async_list_commits=listing)))
+    install_client(monkeypatch, lambda _, **kwargs: client)
+    repo = Repository(GitHubApp(settings(tmp_path)).installation(42), "owner/repo")
+
+    page = await read_source(repo, 7, 17, "pr.commits")
+
+    assert [item.body for item in page.items] == ["Earlier change", "New change"]
+    assert page.next_cursor is not None
+    assert page.child_sources == []
+
+
 async def test_direct_sources_skip_issue_reads_but_keep_pr_comments_children_and_cursor_scope(tmp_path, monkeypatch):
     # PR comments/reactions must not depend on a parent Issue; old Issue cursors retain their scope.
     calls = []
@@ -72,7 +90,6 @@ async def test_direct_sources_skip_issue_reads_but_keep_pr_comments_children_and
         assert request.url.path in {
             "/repos/owner/repo/issues/comments/9/reactions",
             "/repos/owner/repo/pulls/comments/9/reactions",
-            "/repos/owner/repo/commits/" + "a" * 40 + "/statuses",
         }
         return httpx.Response(200, json=[])
 
@@ -92,7 +109,7 @@ async def test_direct_sources_skip_issue_reads_but_keep_pr_comments_children_and
         ["owner/repo", 7, 17, "pr.comments", 1], "2",
     ]).encode()).decode()
     await read_source(repo, 7, 17, "pr.comments", old_cursor, 1)
-    for source in (first.child_sources[0], "inline.reactions:9", "commit.statuses:" + "a" * 40):
+    for source in (first.child_sources[0], "inline.reactions:9"):
         assert not (await read_source(repo, None, 17, source)).items
 
 
@@ -130,6 +147,8 @@ async def test_check_workflows_use_suite_identity_and_deduplicate_reads(tmp_path
     # A workflow can have many matrix jobs; another workflow on the same head has its own suite.
     checks = [CheckNode(id=index, check_suite={"id": suite}) for index, suite in enumerate(suites, 1)]
     listing = AsyncEndpoint(response(SimpleNamespace(check_runs=checks)))
+    head = SimpleNamespace(sha="a" * 40)
+    pull = AsyncEndpoint(response(SimpleNamespace(head=head)))
     calls = []
 
     async def workflows(owner, name, **kwargs):
@@ -140,12 +159,13 @@ async def test_check_workflows_use_suite_identity_and_deduplicate_reads(tmp_path
         )]))
 
     client = SimpleNamespace(rest=SimpleNamespace(
+        pulls=SimpleNamespace(async_get=pull),
         checks=SimpleNamespace(async_list_for_ref=listing),
         actions=SimpleNamespace(async_list_workflow_runs_for_repo=workflows),
     ))
     install_client(monkeypatch, lambda _, **kwargs: client)
     repo = Repository(GitHubApp(settings(tmp_path)).installation(42), "owner/repo")
-    page = await read_source(repo, 7, 17, "commit.check_runs:" + "a" * 40)
+    page = await read_source(repo, 7, 17, "pr.check_runs")
     assert [item.metadata["workflow_name"] for item in page.items] == [
         "CI" if suite == 11 else "Release" for suite in suites
     ]
@@ -153,6 +173,15 @@ async def test_check_workflows_use_suite_identity_and_deduplicate_reads(tmp_path
     assert all(item.metadata["conclusion"] == "success" for item in page.items)
     assert [call["check_suite_id"] for call in calls] == sorted(set(suites))
     assert all(call["per_page"] == 1 for call in calls)
+
+    assert page.next_cursor is not None and page.child_sources == []
+    # A push during pagination must not mix the new HEAD's page two into this scan.
+    head.sha = "b" * 40
+    listing.result = response(SimpleNamespace(check_runs=[]))
+    last = await read_source(repo, 7, 17, "pr.check_runs", page.next_cursor)
+    assert last.next_cursor is None and last.items == []
+    assert [(args[2], kwargs["page"]) for args, kwargs in listing.calls] == [("a" * 40, 1), ("a" * 40, 2)]
+    assert len(pull.calls) == 1
 
 
 @pytest.mark.parametrize("kind", [
@@ -167,12 +196,13 @@ async def test_workflow_lookup_failure_keeps_check_rows_and_their_status(tmp_pat
     ])))
     workflows = AsyncEndpoint(error=GitHubError(kind, "console_check_workflow"))
     client = SimpleNamespace(rest=SimpleNamespace(
+        pulls=SimpleNamespace(async_get=AsyncEndpoint(response(SimpleNamespace(head=SimpleNamespace(sha="a" * 40))))),
         checks=SimpleNamespace(async_list_for_ref=listing),
         actions=SimpleNamespace(async_list_workflow_runs_for_repo=workflows),
     ))
     install_client(monkeypatch, lambda _, **kwargs: client)
     repo = Repository(GitHubApp(settings(tmp_path)).installation(42), "owner/repo")
-    page = await read_source(repo, 7, 17, "commit.check_runs:" + "a" * 40)
+    page = await read_source(repo, 7, 17, "pr.check_runs")
     assert len(page.items) == 2
     for item in page.items:
         assert item.metadata["workflow_name"] is None
@@ -180,6 +210,24 @@ async def test_workflow_lookup_failure_keeps_check_rows_and_their_status(tmp_pat
         assert item.metadata["status"] == "in_progress" and item.metadata["conclusion"] is None
     assert len(workflows.calls) == (2 if kind == GitHubErrorKind.NOT_FOUND else 1)
     assert page.limitations == ["expired_remote_logs_unrecoverable"]
+
+
+async def test_legacy_status_list_only_reads_the_pr_head(tmp_path, monkeypatch):
+    head = "b" * 40
+    status = RootModel({"id": 4, "context": "legacy-ci", "state": "failure", "created_at": "2026-01-01T00:00:00Z"})
+    listing = AsyncEndpoint(response([status]))
+    pull = AsyncEndpoint(response(SimpleNamespace(head=SimpleNamespace(sha=head))))
+    client = SimpleNamespace(rest=SimpleNamespace(
+        pulls=SimpleNamespace(async_get=pull), repos=SimpleNamespace(async_list_commit_statuses_for_ref=listing),
+    ))
+    install_client(monkeypatch, lambda _, **kwargs: client)
+    repo = Repository(GitHubApp(settings(tmp_path)).installation(42), "owner/repo")
+
+    result = await read_source(repo, None, 17, "pr.statuses")
+
+    item, = result.items
+    assert item.title == "legacy-ci" and item.metadata["state"] == "failure"
+    assert [args for args, _ in listing.calls] == [("owner", "repo", head)]
 
 
 async def test_cross_referenced_timeline_events_without_ids_have_stable_distinct_keys(tmp_path, monkeypatch):
