@@ -603,6 +603,41 @@ test("workspace diff mounts nearby files as the pane scrolls in either direction
   }
 });
 
+test("resizing the sidebar keeps long Inbox titles within two lines", async ({
+  page,
+}) => {
+  // Narrowing the rail must clamp only the title so the repository stays visible.
+  const item = { ...blockedFlow, title: "LongFlowTitle".repeat(18) };
+  await mockFlows(page, () => [item]);
+  await page.goto("/#flow/42/overview");
+  const rail = page.locator(".rail");
+  const divider = page.getByRole("separator", { name: "调整侧栏宽度" });
+  const box = (await divider.boundingBox())!;
+  const x = box.x + box.width / 2;
+  await page.mouse.move(x, 120);
+  await page.mouse.down();
+  await page.mouse.move(x + 100, 120);
+  await page.mouse.up();
+  await expect(rail).toHaveCSS("width", "362px");
+  await divider.press("ArrowLeft");
+  await expect(rail).toHaveCSS("width", "346px");
+
+  const title = rail.locator(".flow-tab-title").first();
+  const lines = await title.evaluate(
+    (el) => el.clientHeight / parseFloat(getComputedStyle(el).lineHeight),
+  );
+  expect(lines).toBeCloseTo(2, 1);
+  await expect(title).toHaveAttribute("title", item.title);
+  await expect(rail.locator(".meta").first()).toBeVisible();
+  await rail.screenshot({ path: `${artifactRoot}/sidebar-clamp-desktop.png` });
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.locator(".mobile-nav").click();
+  await expect(rail).toHaveCSS("width", "280px");
+  await expect(divider).toBeHidden();
+  await rail.screenshot({ path: `${artifactRoot}/sidebar-clamp-mobile.png` });
+});
+
 test("switching flows keeps navigation stable while only the detail panel loads or fails", async ({
   page,
 }) => {

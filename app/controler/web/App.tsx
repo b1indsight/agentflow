@@ -1,6 +1,7 @@
 import {
   lazy,
   Suspense,
+  type CSSProperties,
   type ReactNode,
   useCallback,
   useEffect,
@@ -340,6 +341,25 @@ function Detail({
     ),
     [nav, setNav] = useState(false);
   const rail = useRef<HTMLElement>(null);
+  const [railWidth, setRailWidth] = useState(() => positions.get("rail-width"));
+  const [compact, setCompact] = useState(
+    () => matchMedia("(max-width: 1100px)").matches,
+  );
+  useEffect(() => {
+    const query = matchMedia("(max-width: 1100px)");
+    const update = () => setCompact(query.matches);
+    query.addEventListener("change", update);
+    return () => query.removeEventListener("change", update);
+  }, []);
+  const width = railWidth ?? (compact ? 225 : 262);
+  const minWidth = 225;
+  const maxWidth = 400;
+  const dragOffset = useRef(0);
+  function resizeRail(value: number) {
+    const next = Math.min(maxWidth, Math.max(minWidth, Math.round(value)));
+    positions.set("rail-width", next);
+    setRailWidth(next);
+  }
   useEffect(() => setNav(false), [id, refresh]);
   useEffect(() => {
     if (!nav) return;
@@ -378,6 +398,8 @@ function Detail({
     >
       <aside
         ref={rail}
+        id="flow-navigation"
+        style={{ "--rail-width": `${width}px` } as CSSProperties}
         className="rail"
         aria-label="Flow 导航"
         role={nav ? "dialog" : undefined}
@@ -442,7 +464,9 @@ function Detail({
                     >
                       <i className="dot" />
                       <span className="name">
-                        {name(group[i])}
+                        <span className="flow-tab-title" title={name(group[i])}>
+                          {name(group[i])}
+                        </span>
                         {inbox && (
                           <span className="meta">
                             {group[i].repo} · {ref(group[i])}
@@ -499,6 +523,35 @@ function Detail({
             );
           })}
         </nav>
+        {!collapsed && (
+          <div
+            className="rail-divider"
+            role="separator"
+            tabIndex={0}
+            aria-label="调整侧栏宽度"
+            aria-controls="flow-navigation"
+            aria-orientation="vertical"
+            aria-valuemin={minWidth}
+            aria-valuemax={maxWidth}
+            aria-valuenow={width}
+            aria-valuetext={`${width} 像素`}
+            onPointerDown={(event) => {
+              if (!event.isPrimary || event.button !== 0) return;
+              dragOffset.current = event.clientX - width;
+              event.currentTarget.setPointerCapture(event.pointerId);
+            }}
+            onPointerMove={(event) => {
+              if (event.currentTarget.hasPointerCapture(event.pointerId))
+                resizeRail(event.clientX - dragOffset.current);
+            }}
+            onKeyDown={(event) => {
+              if (event.key !== "ArrowLeft" && event.key !== "ArrowRight")
+                return;
+              event.preventDefault();
+              resizeRail(width + (event.key === "ArrowLeft" ? -16 : 16));
+            }}
+          />
+        )}
       </aside>
       <button
         className="mobile-shade"
