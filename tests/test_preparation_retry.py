@@ -157,9 +157,10 @@ async def test_coordinator_rechecks_after_capability_io(store, pending_revision,
     assert store.jobs.get_job(job.id).prepare_failures == 0
 
 
-async def test_cancelling_preparation_joins_capability_io(store, pending_revision, monkeypatch, preparation):
+@pytest.mark.parametrize("retire_claim", [False, True])
+async def test_cancelling_preparation_joins_capability_io(store, pending_revision, monkeypatch, retire_claim):
     # Disconnect cleanup must wait for the signer to stop before releasing the connection.
-    _, job, _, _github, _subject = pending_revision
+    _, job, _, _github, coordinator = pending_revision
     entered, cleaning, release, ended = (asyncio.Event() for _ in range(4))
 
     async def blocked(installation, full_name):
@@ -172,16 +173,21 @@ async def test_cancelling_preparation_joins_capability_io(store, pending_revisio
             ended.set()
 
     monkeypatch.setattr(Installation, "create_push_capability", blocked)
-    preparing = asyncio.create_task(preparation.initialize_execution(job, "worker-a", "token", "epoch"))
-    await entered.wait()
-    preparing.cancel()
+    assert store.assignments.requeue_assignment(job.id, "worker-a", "token", "epoch")
+    coordinator.claim_executions("worker-a", "epoch", 0.01, lambda: (), Mock(), Mock(), Mock())
+    await asyncio.wait_for(entered.wait(), 2)
+    if retire_claim:
+        claimed = store.jobs.get_job(job.id)
+        assert store.assignments.requeue_assignment(job.id, "worker-a", claimed.assignment_token, "epoch")
+        await asyncio.wait_for(cleaning.wait(), 2)
+    closing = asyncio.create_task(coordinator.close_claims("worker-a", "epoch"))
     try:
-        await cleaning.wait()
-        assert not preparing.done()
+        await asyncio.wait_for(cleaning.wait(), 2)
+        await asyncio.sleep(0)
+        assert not closing.done()
     finally:
         release.set()
-        with pytest.raises(asyncio.CancelledError):
-            await preparing
+        await closing
     assert ended.is_set()
     assert store.jobs.get_job(job.id).result_received_at is None
 

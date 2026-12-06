@@ -104,11 +104,13 @@ class JobCoordinator:
         if connection.renewal is not None and connection.renewal.done():
             connection.renewal.result()
             connection.renewal = None
-        for _, task in connection.pending.values():
-            if task.done():
+        for token, (_, task) in tuple(connection.pending.items()):
+            if task.cancelled():
+                del connection.pending[token]
+            elif task.done():
                 task.result()  # Deliver an initializer failure on the owning connection.
 
-        tails = {job.flow_id: task for job, task in connection.pending.values() if not task.done()}
+        tails = {job.flow_id: task for job, task in connection.pending.values() if not task.done() and not task.cancelling()}
         for _ in range(MAX_PAYLOAD_ITEMS):
             token = uuid4().hex
             claimed = self.assignments.assign_job(worker, token, epoch)
@@ -143,11 +145,16 @@ class JobCoordinator:
                 assert job.assignment_token is not None
                 if self.assignments.heartbeat_assignment(job.id, worker, job.assignment_token, epoch):
                     continue
-                stored = self.jobs.get_job(job.id)
-                if stored is not None and stored.state is JobState.RUNNING and stored.assignment_token == job.assignment_token:
-                    if any(stop.flow_id == job.flow_id for stop in self.stops.pending_for_worker(worker)):
-                        continue
+                if self._claim_retired(job):
+                    pending = connection.pending.get(job.assignment_token)
+                    if pending is not None and not pending[1].cancelling():
+                        pending[1].cancel()
+                elif not any(stop.flow_id == job.flow_id for stop in self.stops.pending_for_worker(worker)):
                     raise PreparationStale("assignment expired before dispatch")
+
+    def _claim_retired(self, job: Job) -> bool:
+        stored = self.jobs.get_job(job.id)
+        return stored is None or stored.state is not JobState.RUNNING or stored.assignment_token != job.assignment_token
 
     async def _initialize_and_enqueue(
         self, connection: ConnectionClaims, job: Job, worker: str, token: str, epoch: str,
@@ -159,8 +166,7 @@ class JobCoordinator:
         try:
             inputs = await self.initialize_execution(job, worker, token, epoch)
         except PreparationStale:
-            stored = self.jobs.get_job(job.id)
-            if stored is not None and stored.state is JobState.RUNNING and stored.assignment_token == job.assignment_token:
+            if not self._claim_retired(job):
                 if any(stop.flow_id == job.flow_id for stop in self.stops.pending_for_worker(worker)):
                     return  # The stop handler joins and releases this reservation.
                 raise
@@ -194,7 +200,8 @@ class JobCoordinator:
             del connection.pending[token]
             tasks.append(task)
         for task in tasks:
-            task.cancel()
+            if not task.cancelling():
+                task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         if flow_id is not None:
             for token, job, _ in selected:
