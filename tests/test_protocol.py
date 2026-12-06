@@ -18,6 +18,7 @@ from app.contracts.protocol import (
     FlowToolRequest,
     Register,
     Registered,
+    WorkspaceInitTask,
     accept_result_id,
     call_header,
     execution_call_id,
@@ -25,6 +26,22 @@ from app.contracts.protocol import (
     parse_worker_message,
     terminal_id,
 )
+from app.domain.models import Job, JobKind, JobState
+
+
+def test_execute_request_requires_a_claim_and_its_own_attempt() -> None:
+    job = Job(id=42, flow_id=1, attempt_id=2, kind=JobKind.INITIAL, state=JobState.QUEUED)
+    task = WorkspaceInitTask(flow_id=1, attempt_id=2, repo="owner/repo", base_branch="main")
+    with pytest.raises(ValueError, match="claimed job"):
+        ExecuteRequest.from_job(job, task)
+
+    # A reopened Flow may have a task from the previous Attempt in memory.
+    claimed = job.model_copy(update={
+        "state": JobState.RUNNING, "assigned_worker_id": "worker", "assignment_token": "token",
+        "workspace": "a" * 32, "generation": 1,
+    })
+    with pytest.raises(ValueError, match="different Attempt"):
+        ExecuteRequest.from_job(claimed, task.model_copy(update={"attempt_id": 1}))
 
 
 def test_coding_result_rejects_patch_content() -> None:

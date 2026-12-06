@@ -40,6 +40,8 @@ from app.domain.models import (
     MAX_WORKSPACE_DIFF_BYTES,
     CodingBackend,
     FeedbackRef,
+    Job,
+    JobState,
     RevisionCodingOutput,
     VcsKind,
     WorkspaceBinding,
@@ -414,6 +416,25 @@ class ExecuteRequest(ToolCall):
 
     method: Literal["worker.execute"]
     arguments: AssignmentArguments
+
+    @classmethod
+    def from_job(
+        cls, job: Job, task: ExecutionTask, *, secret: AssignmentSecret | None = None,
+        model: str | None = None, effort: str | None = None,
+    ) -> Self:
+        """Build the wire call from a claimed Job and its prepared execution inputs."""
+        token = job.assignment_token
+        if (job.state is not JobState.RUNNING or job.assigned_worker_id is None or token is None
+                or job.workspace is None or job.generation is None):
+            raise ValueError("worker.execute requires a claimed job with a workspace")
+        if task.attempt_id != job.attempt_id:
+            raise ValueError("execution task belongs to a different Attempt")
+        arguments = AssignmentArguments(
+            job_id=job.id, flow_id=job.required_flow_id, assignment_token=token,
+            workspace=job.workspace, generation=job.generation, task=task, secret=secret,
+            model=model, effort=effort,
+        )
+        return cls(**call_header(execution_call_id(job.id, token)), method="worker.execute", arguments=arguments)
 
 
 # Keep the original Python import compatible with the existing wire contract.
