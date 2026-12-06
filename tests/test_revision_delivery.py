@@ -913,7 +913,7 @@ async def test_review_question_keeps_its_feedback_versions_after_user_reply(revi
     feedback = store.reviews.for_job(job).feedback
     result = verified_result(task, input_request="Which limit?", commit_sha=None, remote_sha=None)
     assert await apply_result(subject, job, result) is JobState.DONE
-    assert store.results.get_plan(job.id).purpose == task.purpose
+    assert store.jobs.get_job(job.id).coding_purpose == task.purpose
     report_settled(store, job.id, epoch="epoch")
     ControlService(database=store.database).append_agent_task(job.flow_id, "Use five", "reply")
     replacement = store.assignments.assign_job("worker-a", "reply-token", "epoch")
