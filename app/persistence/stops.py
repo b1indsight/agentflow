@@ -86,9 +86,13 @@ class StopStore(Repository):
             if not AssignmentStore(tx).assignment_active(job_id, worker_id, token, epoch):
                 return False
             with tx.connection() as conn:
-                conn.execute("UPDATE jobs SET dispatch_authorized_at=COALESCE(dispatch_authorized_at,%s) WHERE id=%s",
-                             (tx.now(), job_id))
-            return True
+                now = tx.now()
+                return conn.execute(
+                    "UPDATE jobs SET dispatch_authorized_at=COALESCE(dispatch_authorized_at,%s),"
+                    " lease_expires_at=CASE WHEN dispatch_authorized_at IS NULL THEN %s ELSE lease_expires_at END"
+                    " WHERE id=%s AND assignment_token=%s AND lease_expires_at>%s",
+                    (now, now + tx.lease_duration, job_id, token, now),
+                ).rowcount == 1
 
     def has_pending(self, flow_id: int) -> bool:
         with self._db.connection() as conn:

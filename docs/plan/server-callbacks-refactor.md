@@ -20,7 +20,7 @@
 | WorkerRegistration | 登记连接、库存分页、末页核对、就绪状态和离线登记。 | 按页交出旧执行记录；末页将缺少日志的 Job ID 交给回调核对。[注册与库存](../../app/controler/workers/registration.py) |
 | ServerCallbacks | 旧 Job 的恢复决定，按 Flow 排队的就绪执行、启动与停止回执；每条连接的 [CriticalReplies](../../app/controler/workers/replies.py) 保存并重放关键回复。 | 驱动 poll 顺序，发送已授权的执行调用，接收启动、心跳、结果和停止确认。归档事务为原 worker 写入会话归档 Job，按 Flow 队首派发。[连接驱动](../../app/controler/workers/callbacks.py#L307) |
 | Session | 接收期限和连接等待。 | ServerCallbacks 根据在途工作启停计时，并在接受有效消息后报告活动。 |
-| AssignmentSource | 已领取且正在准备的执行 Job、续租、准备结果和派发授权。 | 在 before_wait 中把准备好的 Job 和 ExecuteRequest 交给对应 Flow 的队列，发送时复核授权。[领取与授权](../../app/controler/workers/assignment_source.py#L31) |
+| JobCoordinator | 按 worker 和连接代次管理已领取的普通 Job，初始化正文、配置和凭据，并为未发分配续租。 | 初始化成功后把 Job 和执行参数放进该 Flow 的 DispatchQueue。[_initialize_and_enqueue](../../app/controler/workflow/coordinator.py) |
 | WorkspaceProvisioning | 查询目录需求，维护各仓库的在途请求、超时和重试时间，处理增配回复。 | poll 在每轮普通执行派发后检查增配。worker 上报实际库存时仍由注册和库存入口处理。[工作区增配](../../app/controler/workers/provisioning.py) |
 | WorkerInferenceSlot | 独立推理槽的当前 Job、取消状态、请求和结果。 | 推理槽在 before_wait 检查结果和取消。轮到派发时只领取 Flow 可运行的请求，登记队首后立即发送。[推理槽](../../app/controler/workers/inference.py) |
 | PushCredentialRenewals | 正在签发的凭据请求、签发结果，以及写出凭据时的归属复核。 | 自行绑定请求和 before_wait；读取本连接当前分配与停止状态。断开时取消并等待签发任务。[凭据续签](../../app/controler/workers/credentials.py) |
@@ -34,7 +34,7 @@ Flow 工具请求由 ServerFlowCallbacks 处理，文件请求由 ServerFileCall
 | 事件 | 队列动作 |
 |---|---|
 | 准备完成 | 来源按同 Flow 的领取顺序交付成品；一个 Flow 的准备耗时不会挡住其他 Flow。 |
-| 队首尚未发送 | 复核派发授权；在写入连接前清除待发请求，标记等待 Started 并登记结果回调。 |
+| 队首尚未发送 | 复核派发授权；在写入连接前构造 ExecuteRequest 并释放队列中的执行参数，标记等待 Started 并登记结果回调。 |
 | 等待 Started、执行中或等待最终回执 | 保留该条目，下一轮跳过此 Flow。心跳只更新对应 Job 的租约。 |
 | 结果或停止确认成功 | 移除对应领取的条目，使同 Flow 下一项成为队首。停止回执与请求保存在同一条目；没有本地执行记录时也可以恢复停止流程。 |
 | 重连 | 从数据库和 worker 日志重建已发送条目，继续等待执行或确认。 |
@@ -42,7 +42,7 @@ Flow 工具请求由 ServerFlowCallbacks 处理，文件请求由 ServerFileCall
 ## 用一次编码 Job 串起这些接口
 
 1. **连接就绪。** Runtime 创建实例；Gateway 发布连接并调用 opened。WorkerRegistration 登记库存，ServerCallbacks 核对旧执行，最后一页核对完成后回复 Registered(ready=True)。[握手](../../app/controler/workers/registration.py)
-2. **领取并发出。** 每条连接有一个 AssignmentSource，负责领取执行 Job、在 JobCoordinator 准备期间续租，以及处理重排和结束。准备完成后入队。poll 只在队首实际发送时核验授权，登记等待启动状态和结果回调。后续心跳只更新该心跳的 Job ID 和领取 token 所对应的记录。[领取与授权](../../app/controler/workers/assignment_source.py#L31) · [派发](../../app/controler/workers/callbacks.py#L320)
+2. **领取并发出。** JobCoordinator 在领取后初始化执行输入并交给对应 Flow 的队列。轮到队首时，poll 核验授权，调用 ExecuteRequest.from_job，登记等待启动状态和结果回调并发送。凭据只保存在内存中。[领取和初始化](../../app/controler/workflow/coordinator.py) · [派发](../../app/controler/workers/callbacks.py#L320)
 3. **接收执行进度。** worker 发 server.execution_started，回调核对 Job 和 token，调用 AssignmentStore 写启动记录，清除等待启动标记。心跳走续租路径。执行中的 Flow 工具请求由 Dispatcher 直接交给 Flow 子回调；文件登记由 Runtime 同时挂载的 ServerFileCallbacks 处理。[启动](../../app/controler/workers/callbacks.py#L442) · [心跳](../../app/controler/workers/callbacks.py#L404) · [同连接的文件回调](../../app/controler/runtime.py#L163)
 4. **保存结果并确认。** worker.execute 的终态回复进入 on_result，先持久化，再调用 ResultApplication.apply。worker 随后的 server.accept_result 进入 on_accept_result；接受完成后移除匹配的执行条目并唤醒调度。业务回执和 Session 的传输 ACK 各自有独立的处理点。[终态处理](../../app/controler/workers/callbacks.py#L456) · [结果确认](../../app/controler/workers/callbacks.py#L484)
 
@@ -57,9 +57,9 @@ Flow 工具请求由 ServerFlowCallbacks 处理，文件请求由 ServerFileCall
 | 阶段 | 派发进度 | 谁更新 Job 42 的租约 |
 |---|---|---|
 | 领取 | 领取事务写入 worker、工作区和 token，Job 进入 running。 | 控制端建立初始租约，默认 60 秒。[领取事务](../../app/persistence/assignments.py#L257) |
-| 后台准备 | 协调器加载任务、取得凭据，再由 ExecuteRequest.from_job 组装调用。 | AssignmentSource.prepare 在等待准备结果期间定期续租。[准备循环](../../app/controler/workers/assignment_source.py#L108) |
-| 已准备，等待发送 | 同一 Flow 的前序 Job 或 的旧回执可能挡住发送。 | AssignmentSource.supply 在准备回调中为被挡住的就绪 Job 续租。因此这时看到 heartbeat_at 更新，只能证明控制端仍持有这份工作。[队列检查](../../app/controler/workers/assignment_source.py#L69) |
-| 已授权，等待 Started | 控制端写 dispatch_authorized_at，将队首标记为已发送、等待启动，登记结果回调并发送请求。 | 授权只写授权时间。Job 离开准备队列后，控制端停止代续租，沿用已有到期时间。收到 Started 后才写 started_at 并重新计算租约。[授权](../../app/persistence/stops.py#L74) · [发送](../../app/controler/workers/callbacks.py#L323) · [启动确认](../../app/persistence/assignments.py#L321) |
+| 入队前初始化 | 协调器加载任务、选择配置并取得凭据。 | 协调器为当前连接已领取的 Job 续租。[初始化](../../app/controler/workflow/coordinator.py) |
+| 已初始化，等待发送 | 同一 Flow 前一项工作可能仍在等待回执。 | 协调器为等待派发的分配续租。 |
+| 已授权，等待 Started | 控制端写 dispatch_authorized_at，将队首标记为已发送、等待启动，登记结果回调并发送请求。 | 首次授权同时更新派发后的租期。收到 Started 后写入 started_at 并再次更新租期。[授权](../../app/persistence/stops.py#L74) · [发送](../../app/controler/workers/callbacks.py#L323) · [启动确认](../../app/persistence/assignments.py#L321) |
 | 正常执行 | worker 默认每 15 秒上报在执行的 Job。 | 控制端凭心跳中的 Job ID 和 token，结合 worker、连接代次及工作区核对归属，再更新对应 Job 的 heartbeat_at 和 lease_expires_at。推理心跳更新推理 Job 的 heartbeat_at，其绝对执行期限固定。[心跳产生](../../app/worker/transport/state.py#L327) · [租约更新](../../app/persistence/assignments.py#L346) |
 
 扫描发现租约到期时，若确认普通编码 Job 尚未获准发送、也没有待确认的停止请求或已收到的结果，可以重新入队。已获准发送的 Job 可能已经修改工作区，即使缺少 Started 也保留归属。断连后的恢复期限届满、执行情况仍不确定时，恢复策略可将 Flow 标记为阻塞。[恢复判定](../../app/domain/recovery_policy.py#L61)

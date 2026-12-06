@@ -268,8 +268,8 @@ async def test_claim_and_start_advance_the_overview_version(store, queued_coding
     claimed = console.detail(flow.id)
     assert claimed.state_version > queued.state_version
     assert claimed.action == "coding:running" and "等待 Worker 确认开始" in claimed.reason
-    (token, claim), = callbacks.assignment_source.pending.items()
-    await claim.task
+    (token, (job, initializing)), = callbacks.coordinator.claims[callbacks.worker_id, callbacks.epoch].pending.items()
+    await initializing
     await callbacks.routes.prepare()
     await callbacks.poll()
     started = Started(**call_header(), method="server.execution_started",
@@ -280,25 +280,32 @@ async def test_claim_and_start_advance_the_overview_version(store, queued_coding
     assert "正在执行" in executing.reason and executing.next_condition == "等待 Worker 返回执行结果"
 
 
-async def test_gateway_authorizes_dispatch_after_preparation(store, queued_coding, monkeypatch, server_runtime):
-    handler, socket = server_runtime(), ScriptedSocket()
-    prepare = handler.coordinator.prepare_for_assignment
-
-    async def reassigned(job, worker, token, epoch):
-        assignment = await prepare(job, worker, token, epoch)
-        # Another scheduler replaces an unstarted claim while preparation is in flight.
-        assert store.assignments.requeue_assignment(job.id, worker, token, epoch)
-        replacement = required(store.assignments.assign_job(worker, "reassigned-token", epoch))
+async def test_queue_head_drops_a_superseded_claim_without_sending_or_closing(store, queued_coding, server_runtime):
+    runtime = server_runtime()
+    callbacks = server_callbacks(runtime, "worker-1", "epoch")
+    callbacks.session.send = AsyncMock(return_value=True)
+    callbacks.bind(Dispatcher())
+    callbacks.routes.freeze()
+    callbacks.on_published()
+    await callbacks.on_opened()
+    try:
+        await callbacks.routes.prepare()
+        (token, (job, initializing)), = runtime.coordinator.claims["worker-1", "epoch"].pending.items()
+        await initializing
+        assert callbacks.dispatch.waiting_jobs() == (job,)
+        # The initialized job reaches its head after another scheduler reclaimed it.
+        assert store.assignments.requeue_assignment(job.id, "worker-1", token, "epoch")
+        replacement = required(store.assignments.assign_job("worker-1", "reassigned-token", "epoch"))
         assert replacement.id == job.id
-        return assignment
-
-    monkeypatch.setattr(handler.coordinator, "prepare_for_assignment", reassigned)
-    await serve_worker(socket, serve=handler.serve_worker_session,
-                       worker_tokens={"worker-1": "worker-secret"})
-    assert not any(isinstance(item, ExecuteRequest) for item in sent_items(socket.sent))
-    persisted = required(store.jobs.get_job(queued_coding[1].id))
-    assert persisted.started_at is None and persisted.dispatch_authorized_at is None
-    assert persisted.assignment_token == "reassigned-token"
+        await callbacks.poll()
+        assert not callbacks.dispatch.waiting_jobs()
+        assert not any(isinstance(item, ExecuteRequest) for call in callbacks.session.send.call_args_list
+                       for item in call.args[0].payload)
+        persisted = required(store.jobs.get_job(job.id))
+        assert persisted.started_at is None and persisted.dispatch_authorized_at is None
+        assert persisted.assignment_token == "reassigned-token"
+    finally:
+        await callbacks.aclose()
 
 
 async def test_gateway_never_acknowledges_an_uncommitted_result(store, queued_coding, monkeypatch, server_runtime):
@@ -870,9 +877,17 @@ async def test_duplicate_prior_job_result_does_not_retire_current_assignment(sto
     assert socket.closed == 1000
 
 
-async def test_split_result_acceptance_orders_same_flow_successor_after_ack(store, queued_coding, server_runtime):
+async def test_split_result_acceptance_orders_same_flow_successor_after_ack(store, queued_coding, server_runtime, monkeypatch):
     # Completion releases the DB claim before A. A prepared successor must wait for
     # the ACK that makes this Flow's worker journal replaceable on the ordered writer.
+    built = []
+    from_job = ExecuteRequest.from_job
+
+    def build(job, task, **settings):
+        built.append(job.id)
+        return from_job(job, task, **settings)
+
+    monkeypatch.setattr(ExecuteRequest, "from_job", staticmethod(build))
     callbacks = server_callbacks(server_runtime(), "worker-1", "epoch")
     callbacks.session.send = AsyncMock(return_value=True)
     routes = Dispatcher[WorkerMessageUnion]()
@@ -882,9 +897,9 @@ async def test_split_result_acceptance_orders_same_flow_successor_after_ack(stor
     await callbacks.on_opened()
     await callbacks.routes.prepare()
     await callbacks.poll()
-    (token, claim), = callbacks.assignment_source.pending.items()
-    job = claim.job
-    await claim.task
+    (token, (job, initializing)), = callbacks.coordinator.claims[callbacks.worker_id, callbacks.epoch].pending.items()
+    await initializing
+    assert built == []
     await callbacks.routes.prepare()
     await callbacks.poll()
     started = Started(**call_header(), method="server.execution_started",
@@ -897,20 +912,21 @@ async def test_split_result_acceptance_orders_same_flow_successor_after_ack(stor
     report_settled(store, job.id, epoch="epoch")
     await callbacks.routes.prepare()
     await callbacks.poll()
-    (following_token, claim), = callbacks.assignment_source.pending.items()
-    following = claim.job
-    await claim.task
+    (following_token, (following, initializing)), = callbacks.coordinator.claims[callbacks.worker_id, callbacks.epoch].pending.items()
+    await initializing
     try:
         await callbacks.routes.prepare()
         await callbacks.poll()
-        assert following_token in callbacks.assignment_source.pending and callbacks.dispatch.executions[following.id, following_token].request is not None
+        assert following_token not in callbacks.coordinator.claims[callbacks.worker_id, callbacks.epoch].pending and callbacks.dispatch.executions[following.id, following_token].inputs is not None
         assert required(store.jobs.get_job(following.id)).dispatch_authorized_at is None
+        assert built == [job.id]  # The initialized successor is queued without a wire call.
         await callbacks.on_accept_result(accept, worker_message(accept, epoch="epoch"))
         await callbacks.routes.prepare()
         await callbacks.poll()
         sent = [item for call in callbacks.session.send.call_args_list for item in call.args[0].payload]
         assert [type(item) for item in sent] == [ExecuteRequest, AcceptResultResponse, ExecuteRequest]
-        assert set(callbacks.dispatch.executions) == {(following.id, following_token)} and not callbacks.assignment_source.pending
+        assert built == [job.id, following.id]
+        assert set(callbacks.dispatch.executions) == {(following.id, following_token)} and not callbacks.coordinator.claims[callbacks.worker_id, callbacks.epoch].pending
         assert required(store.jobs.get_job(following.id)).dispatch_authorized_at is not None
     finally:
         await callbacks.aclose()

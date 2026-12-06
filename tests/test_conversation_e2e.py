@@ -41,7 +41,7 @@ async def test_http_history_finishes_while_execution_is_paused(
 
         monkeypatch.setattr(target, method, invoke)
 
-    pause(runtime.coordinator, "prepare_for_assignment", "preparation")
+    pause(runtime.coordinator, "initialize_execution", "preparation")
     pause(runtime.tools, "execute", "tool")
     pause(runtime.results, "_apply", "result")
     pause(agent, "start", "worker")

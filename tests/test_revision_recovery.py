@@ -208,14 +208,14 @@ async def test_changed_pr_rebuilds_judge_context_before_unstarted_revision(store
         # A missing Started message does not prove that a dispatched task has not executed.
         with store.connection() as connection:
             connection.execute("UPDATE jobs SET dispatch_authorized_at=created_at WHERE id=%s", (job.id,))
-        assert await subject.prepare_for_assignment(job, "worker-a", "token", "epoch") is JobState.QUEUED
+        assert await subject.initialize_execution(job, "worker-a", "token", "epoch") is JobState.QUEUED
         # Persistence must also roll back the batch reset if retirement cannot prove no dispatch.
         with pytest.raises(ValueError, match="cannot retire an executing preparation"):
             store.reviews.invalidate_context(batch, context, job=job)
         assert store.reviews.for_job(job).context.digest == context.digest
         assert store.jobs.get_job(job.id).state is JobState.RUNNING
         return
-    assert await subject.prepare_for_assignment(job, "worker-a", "token", "epoch") is JobState.DONE
+    assert await subject.initialize_execution(job, "worker-a", "token", "epoch") is JobState.DONE
     fresh = store.reviews.get_batch(batch.id)
     assert fresh.context is fresh.decision is fresh.inference_job_id is fresh.job_id is None
     assert fresh.feedback == batch.feedback and store.reviews.pending(flow.id)
@@ -398,7 +398,7 @@ async def test_revision_limit_applies_to_strong_signals(store, pending_revision,
     assert isinstance(await subject.prepare(job), RevisionTask)
     attempt.revision_cycles = limit
     store.attempts.update_attempt(attempt)
-    assert await subject.prepare_for_assignment(job, "worker-a", "token", "epoch") is JobState.FAILED
+    assert await subject.initialize_execution(job, "worker-a", "token", "epoch") is JobState.FAILED
     assert store.attempts.get_attempt(task.attempt_id).revision_cycles == limit
     assert f"AGENTFLOW_MAX_REVISION_CYCLES={limit}" in store.jobs.get_job(job.id).last_error
     assert store.reviews.pending(job.flow_id)
@@ -590,7 +590,7 @@ async def test_revision_preparation_failure_is_persisted_and_explicitly_retryabl
     flow, job, task, github, subject = pending_revision
     github.fail_next_read(GitHubErrorKind.NOT_FOUND, status_code=404)
 
-    assert await subject.prepare_for_assignment(job, "worker-a", "token", "epoch") is JobState.FAILED
+    assert await subject.initialize_execution(job, "worker-a", "token", "epoch") is JobState.FAILED
     failed = store.jobs.get_job(job.id)
     assert failed.state is JobState.FAILED and failed.result_applied_at is not None
     assert "get_pull_request" in failed.last_error

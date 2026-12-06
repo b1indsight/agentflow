@@ -129,7 +129,8 @@ async def finish_naming_and_claim(store, subject, initial, worker, token, epoch)
 
 
 async def test_initial_freezes_flow_base_and_coding_reads_latest_issue(store, monkeypatch):
-    from app.contracts.protocol import ExecuteRequest, WorkspaceInitResult, execution_call_id
+    from app.contracts.protocol import WorkspaceInitResult
+    from app.controler.workflow.preparation import ExecutionInputs
     from app.github import Issue
     from tests.workspace_fixtures import report_settled
 
@@ -141,10 +142,9 @@ async def test_initial_freezes_flow_base_and_coding_reads_latest_issue(store, mo
     github.refs = {}
     subject = coordinator(store, github)
     initial = store.assignments.assign_job("worker-a", "init-token", "epoch")
-    assignment = await subject.prepare_for_assignment(initial, "worker-a", "init-token", "epoch")
-    assert isinstance(assignment, ExecuteRequest)
-    assert assignment.message_id == execution_call_id(initial.id, "init-token")
-    assert assignment.arguments.task.model_dump() == initial.payload["workspace_init"]
+    assignment = await subject.initialize_execution(initial, "worker-a", "init-token", "epoch")
+    assert isinstance(assignment, ExecutionInputs)
+    assert assignment.task.model_dump() == initial.payload["workspace_init"]
     assert all(call["operation"] not in {"fetch_repository", "fetch_issue"} for call in github.resource_calls)
     assert store.assignments.start_assignment(initial.id, flow.required_attempt_id, "worker-a", "init-token", "epoch")
     assert await apply_result(subject, initial, WorkspaceInitResult()) is JobState.DONE
@@ -165,7 +165,7 @@ async def test_initial_freezes_flow_base_and_coding_reads_latest_issue(store, mo
     ("codex", "codex-selected", "ultra"), ("amp", "openai/gpt-6.1-sol", "low"), ("agy", "gemini-4-neon", "high"),
 ])
 async def test_assignment_selects_coding_default_without_inference_capability(store, agent_type, expected, effort):
-    from app.contracts.protocol import ExecuteRequest
+    from app.controler.workflow.preparation import ExecutionInputs
     from app.persistence.settings import SettingsStore
 
     flow = ControlService(database=store.database).create_flow("owner/repo", 8, 42, coding_agent=agent_type)
@@ -185,16 +185,16 @@ async def test_assignment_selects_coding_default_without_inference_capability(st
             "agy": AgentModelSettings(model="gemini-4-neon", effort="high"),
         }, expected_revision=0,
     )
-    assignment = await subject.prepare_for_assignment(job, "worker-a", "token", "epoch")
-    assert isinstance(assignment, ExecuteRequest) and assignment.arguments.model == expected
-    assert assignment.arguments.task.model_dump().get("coding_agent") == (agent_type if allowed else None)
+    assignment = await subject.initialize_execution(job, "worker-a", "token", "epoch")
+    assert isinstance(assignment, ExecutionInputs) and assignment.model == expected
+    assert assignment.task.model_dump().get("coding_agent") == (agent_type if allowed else None)
     SettingsStore(store.database).update(
         {
             "codex": AgentModelSettings(model="new-codex", effort="high"),
             "amp": AgentModelSettings(model="anthropic/claude-opus-5-5", effort="max"),
         }, expected_revision=1,
     )
-    assert assignment.arguments.model == expected and assignment.arguments.effort == effort
+    assert assignment.model == expected and assignment.effort == effort
     assert all(item.coding_agent == "codex" for item in store.workers.list_workspaces("worker-a"))
 
 

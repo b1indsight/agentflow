@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from datetime import timedelta
+from uuid import uuid4
 
 from pluggy import PluginManager
 
 from app.contracts.protocol import (
+    MAX_PAYLOAD_ITEMS,
     AssignmentSecret,
     CodingTask,
-    ExecuteRequest,
     ExecutionTask,
     Failed,
     PushSecret,
@@ -22,6 +26,7 @@ from app.controler.workflow.archive import prepare_archive
 from app.controler.workflow.attempts import AttemptService
 from app.controler.workflow.preparation import (
     AttemptTaskUnavailable,
+    ExecutionInputs,
     PreparationReadFailure,
     PreparationReads,
     PreparationStale,
@@ -47,8 +52,15 @@ from app.persistence.flows import FlowStore
 from app.persistence.jobs import JobStore
 from app.persistence.reviews import ReviewStore
 from app.persistence.settings import SettingsStore
+from app.persistence.stops import StopStore
 from app.persistence.workers import WorkerStore
 from app.plugins import emit_hook, get_plugin_manager
+
+
+@dataclass
+class ConnectionClaims:
+    pending: dict[str, tuple[Job, asyncio.Task[None]]] = field(default_factory=dict)
+    renewal: asyncio.Task[None] | None = None
 
 
 class JobCoordinator:
@@ -70,24 +82,131 @@ class JobCoordinator:
         self.reviews = ReviewStore(database)
         self.workers = WorkerStore(database)
         self.assignments = AssignmentStore(database)
+        self.stops = StopStore(database)
         self.reads = PreparationReads(database, settings)
         self.github = github
         self.settings = settings
         self.plugins = plugins or get_plugin_manager()
         self.results = results
+        self.claims: dict[tuple[str, str], ConnectionClaims] = {}
         self.attempt_service = AttemptService(database)
 
     async def triage(self, batch: ReviewBatch, judge: Judge) -> None:
         await triage_review(batch, judge, database=self.database, github=self.github,
                             confidence_threshold=self.settings.confidence_threshold, plugins=self.plugins)
 
-    async def prepare_for_assignment(
+    def claim_executions(
+        self, worker: str, epoch: str, heartbeat_interval: float, queued: Callable[[], tuple[Job, ...]],
+        enqueue: Callable[[Job, ExecutionInputs], object], wake: Callable[[], None], notify_jobs: Callable[[], None],
+    ) -> None:
+        """Start initialization outside the connection driver; renew reservations through dispatch."""
+        connection = self.claims.setdefault((worker, epoch), ConnectionClaims())
+        if connection.renewal is not None and connection.renewal.done():
+            connection.renewal.result()
+            connection.renewal = None
+        for _, task in connection.pending.values():
+            if task.done():
+                task.result()  # Deliver an initializer failure on the owning connection.
+
+        tails = {job.flow_id: task for job, task in connection.pending.values() if not task.done()}
+        for _ in range(MAX_PAYLOAD_ITEMS):
+            token = uuid4().hex
+            claimed = self.assignments.assign_job(worker, token, epoch)
+            if claimed is None:
+                break
+            task = asyncio.create_task(self._initialize_and_enqueue(
+                connection, claimed, worker, token, epoch, tails.get(claimed.flow_id), enqueue, notify_jobs,
+            ))
+            tails[claimed.flow_id] = task
+            connection.pending[token] = (claimed, task)
+            task.add_done_callback(lambda _: wake())
+        else:
+            wake()  # Other free workspaces may still have eligible jobs.
+
+        if connection.renewal is None and (connection.pending or queued()):
+            connection.renewal = asyncio.create_task(
+                self._renew_reservations(connection, worker, epoch, heartbeat_interval, queued)
+            )
+            connection.renewal.add_done_callback(lambda _: wake())
+
+    async def _renew_reservations(
+        self, connection: ConnectionClaims, worker: str, epoch: str, interval: float,
+        queued: Callable[[], tuple[Job, ...]],
+    ) -> None:
+        """Retain workspace reservations even while the driver is waiting for a slow send."""
+        while True:
+            await asyncio.sleep(interval)
+            jobs = (*(job for job, _ in connection.pending.values()), *queued())
+            if not jobs:
+                return
+            for job in jobs:
+                assert job.assignment_token is not None
+                if self.assignments.heartbeat_assignment(job.id, worker, job.assignment_token, epoch):
+                    continue
+                stored = self.jobs.get_job(job.id)
+                if stored is not None and stored.state is JobState.RUNNING and stored.assignment_token == job.assignment_token:
+                    if any(stop.flow_id == job.flow_id for stop in self.stops.pending_for_worker(worker)):
+                        continue
+                    raise PreparationStale("assignment expired before dispatch")
+
+    async def _initialize_and_enqueue(
+        self, connection: ConnectionClaims, job: Job, worker: str, token: str, epoch: str,
+        earlier: asyncio.Task[None] | None, enqueue: Callable[[Job, ExecutionInputs], object],
+        notify_jobs: Callable[[], None],
+    ) -> None:
+        if earlier is not None:
+            await asyncio.wait({earlier})
+        try:
+            inputs = await self.initialize_execution(job, worker, token, epoch)
+        except PreparationStale:
+            stored = self.jobs.get_job(job.id)
+            if stored is not None and stored.state is JobState.RUNNING and stored.assignment_token == job.assignment_token:
+                if any(stop.flow_id == job.flow_id for stop in self.stops.pending_for_worker(worker)):
+                    return  # The stop handler joins and releases this reservation.
+                raise
+            connection.pending.pop(token, None)
+            return
+        if token not in connection.pending:
+            return  # A stop or disconnect withdrew the claim during I/O.
+        if isinstance(inputs, JobState):
+            if inputs is JobState.QUEUED:
+                self.assignments.requeue_assignment(job.id, worker, token, epoch)
+            elif self.assignments.finish_assignment(job.id, worker, token, inputs, epoch):
+                emit_hook(self.plugins, "on_job_finished", job=job, state=inputs, flow=None)
+            notify_jobs()
+        else:
+            enqueue(job, inputs)
+        del connection.pending[token]
+
+    async def close_claims(self, worker: str, epoch: str, *, flow_id: int | None = None) -> None:
+        """Cancel and join only this connection's initializers. A stop also releases its Flow's claims."""
+        connection = self.claims.get((worker, epoch))
+        if connection is None:
+            return
+        tasks: list[asyncio.Task[None]] = []
+        if flow_id is None:
+            del self.claims[worker, epoch]
+            if connection.renewal is not None:
+                tasks.append(connection.renewal)
+        selected = [(token, job, task) for token, (job, task) in connection.pending.items()
+                    if flow_id is None or job.flow_id == flow_id]
+        for token, _, task in selected:
+            del connection.pending[token]
+            tasks.append(task)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        if flow_id is not None:
+            for token, job, _ in selected:
+                self.assignments.requeue_assignment(job.id, worker, token, epoch)
+
+    async def initialize_execution(
         self,
         job: Job,
         worker: str,
         token: str,
         epoch: str,
-    ) -> ExecuteRequest | PreparationState:
+    ) -> ExecutionInputs | PreparationState:
         """Build an unstarted assignment, keeping read retries separate from signing failures."""
         if job.assignment_token != token or job.assigned_worker_id != worker:
             raise PreparationStale("job does not match the claim being prepared")
@@ -149,7 +268,9 @@ class JobCoordinator:
             return JobState.FAILED
         if job.workspace is None or job.generation is None:
             raise PreparationStale("assignment has no claimed workspace")
-        return ExecuteRequest.from_job(job, prepared, secret=secret, model=model, effort=effort)
+        if prepared.attempt_id != job.attempt_id:
+            raise PreparationStale("task belongs to a different Attempt")
+        return ExecutionInputs(prepared, secret, model, effort)
 
     async def _prepare_task(
         self, job: Job, worker: str, token: str, epoch: str,
@@ -189,7 +310,7 @@ class JobCoordinator:
     async def prepare(self, job: Job) -> ExecutionTask | JobState:
         """Build a task from a persisted job and its current workflow state.
 
-        Remote dispatch callers should use ``prepare_for_assignment`` after claiming
+        Remote dispatch callers should use ``initialize_execution`` after claiming
         the job; that boundary also handles read retries, signing, and final fences.
         GitHub reads run outside transactions, with state rechecked before freezing.
 

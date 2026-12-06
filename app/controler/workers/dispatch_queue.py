@@ -5,12 +5,12 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 
 from app.contracts.protocol import (
-    ExecuteRequest,
     FlowArchived,
     InferenceRequest,
     StopResult,
     SyncSkills,
 )
+from app.controler.workflow.preparation import ExecutionInputs
 from app.domain.models import Job
 from app.persistence.stops import StopIntent
 
@@ -21,7 +21,7 @@ class Execution:
     job_id: int
     token: str
     job: Job | None = None  # Stop recovery can precede recovery of the execution itself.
-    request: ExecuteRequest | None = None  # Cleared before writing to the connection.
+    inputs: ExecutionInputs | None = None  # Cleared before writing to the connection.
     awaiting_start: bool = False
     stop: StopIntent | None = None
     receipt: StopResult | None = None
@@ -56,6 +56,10 @@ class DispatchQueue:
                 del self.flows[None]
             yield message
 
+    def waiting_jobs(self) -> tuple[Job, ...]:
+        """Workspace reservations to renew until the worker.execute send point."""
+        return tuple(entry.job for entry in self.executions.values() if entry.job is not None and entry.inputs is not None)
+
     def heads(self) -> Iterator[tuple[int | None, Execution | WorkerJobCall | InferenceRequest]]:
         """Re-read each head after any intervening receipt or control message."""
         for flow_id in list(self.flows):
@@ -79,10 +83,10 @@ class DispatchQueue:
     def finish_inference(self, job: Job, request: InferenceRequest) -> None:
         self._remove(job.flow_id, request)
 
-    def add(self, job: Job, request: ExecuteRequest | None = None) -> Execution:
+    def add(self, job: Job, inputs: ExecutionInputs | None = None) -> Execution:
         assert job.assignment_token is not None
         entry = self._entry(job.required_flow_id, job.id, job.assignment_token)
-        entry.job, entry.request = job, request
+        entry.job, entry.inputs = job, inputs
         return entry
 
     def stopping(self, stop: StopIntent) -> Execution:

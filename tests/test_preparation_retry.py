@@ -8,9 +8,8 @@ import pytest
 
 from app.contracts.protocol import ExecuteRequest, Failed, RevisionTask, SyncSkills, call_header
 from app.contracts.receipts import decode_result_inbox
-from app.controler.workers.assignment_source import AssignmentSource, PreparingJob
 from app.controler.workflow.lifecycle import pause_delivery
-from app.controler.workflow.preparation import PreparationStale
+from app.controler.workflow.preparation import ExecutionInputs, PreparationStale
 from app.domain.models import JobKind, JobState
 from app.github import GitHubError, GitHubErrorKind, Installation, PullRequest
 from app.persistence.assignments import AssignmentStore
@@ -24,31 +23,61 @@ from tests.worker_fixtures import server_callbacks
 from tests.workspace_fixtures import register_worker
 
 
-async def test_prepared_jobs_keep_flow_order_without_blocking_other_flows():
-    coordinator = Mock()
-    source = AssignmentSource(coordinator, "worker", "epoch", 15, Mock(), Mock())
-    loop = asyncio.get_running_loop()
-    for job_id, flow_id in ((1, 10), (2, 10), (3, 20)):
-        args = _assignment(job_id=job_id, flow_id=flow_id)
-        job = Mock(id=job_id, flow_id=flow_id, workspace=args.workspace, generation=args.generation)
-        source.pending[str(job_id)] = PreparingJob(job, loop.create_future())
+async def test_initialized_jobs_keep_flow_order_without_blocking_other_flows(server_runtime):
+    coordinator = server_runtime().coordinator
+    jobs = [Mock(id=i, flow_id=flow) for i, flow in ((1, 10), (2, 10), (3, 20))]
+    coordinator.assignments.assign_job = Mock(side_effect=[*jobs, None])
+    release = asyncio.Event()
 
-    def complete(job_id):
-        claim = source.pending[str(job_id)]
-        job = claim.job
-        claim.task.set_result(ExecuteRequest(**call_header(), method="worker.execute",
-            arguments=_assignment(job_id=job.id, flow_id=job.flow_id)))
+    async def initialize(job, worker, token, epoch):
+        if job.id == 1:
+            await release.wait()
+        return ExecutionInputs(_assignment(job_id=job.id, flow_id=job.flow_id).task, None, None, None)
 
+    coordinator.initialize_execution = initialize
     enqueue = Mock()
-    complete(2)
-    complete(3)
-    source.supply(enqueue)
+    coordinator.claim_executions("worker", "epoch", 15, lambda: (), enqueue, Mock(), Mock())
+    pending = coordinator.claims["worker", "epoch"].pending
+    first, second, third = (task for _, task in pending.values())
+    await third
     assert [call.args[0].id for call in enqueue.call_args_list] == [3]
-    coordinator.assignments.heartbeat_assignment.assert_any_call(2, "worker", "2", "epoch")
-    assert source.renew_waiting_at is not None
-    complete(1)
-    source.supply(enqueue)
+    release.set()
+    await asyncio.gather(first, second)
     assert [call.args[0].id for call in enqueue.call_args_list] == [3, 1, 2]
+    await coordinator.close_claims("worker", "epoch")
+
+
+async def test_reservations_renew_during_initialization_and_queue_wait_without_another_poll(server_runtime):
+    coordinator = server_runtime().coordinator
+    job = Mock(id=42, flow_id=7, assignment_token="claim")
+    coordinator.assignments.assign_job = Mock(side_effect=[job, None])
+    renewed, release, enqueued = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    waiting = []
+
+    def heartbeat(*_):
+        renewed.set()
+        return True
+
+    async def initialize(*_):
+        await release.wait()
+        return ExecutionInputs(_assignment().task, None, None, None)
+
+    def enqueue(initialized, inputs):
+        waiting.append(initialized)
+        enqueued.set()
+
+    coordinator.assignments.heartbeat_assignment = heartbeat
+    coordinator.initialize_execution = initialize
+    coordinator.claim_executions("worker", "epoch", 0.01, lambda: tuple(waiting), enqueue, Mock(), Mock())
+    try:
+        await asyncio.wait_for(renewed.wait(), 2)
+        release.set()
+        await asyncio.wait_for(enqueued.wait(), 2)
+        assert not coordinator.claims["worker", "epoch"].pending
+        renewed.clear()
+        await asyncio.wait_for(renewed.wait(), 2)
+    finally:
+        await coordinator.close_claims("worker", "epoch")
 
 
 async def test_poll_drains_skills_then_sends_one_runnable_flow_head(server_runtime):
@@ -59,17 +88,18 @@ async def test_poll_drains_skills_then_sends_one_runnable_flow_head(server_runti
     callbacks.bind(Dispatcher())
     callbacks.registration.ready = True
     callbacks._send = AsyncMock(return_value=True)
-    callbacks.assignment_source.authorize = Mock(return_value=True)
+    callbacks.stops.authorize_dispatch = Mock(return_value=True)
     callbacks.provisioning.poll = callbacks.inference_slot.poll = AsyncMock()
     callbacks.stops.pending_for_worker = Mock(return_value=[])
 
     requests = []
     for job_id, flow_id in ((1, 10), (2, 10), (3, 20)):
         args = _assignment(job_id=job_id, flow_id=flow_id)
-        job = Mock(id=job_id, required_flow_id=flow_id, assignment_token=args.assignment_token)
-        request = ExecuteRequest(**call_header(), method="worker.execute", arguments=args)
-        callbacks.dispatch.add(job, request)
-        requests.append(request)
+        job = Mock(id=job_id, required_flow_id=flow_id, assignment_token=args.assignment_token,
+                   state=JobState.RUNNING, assigned_worker_id="worker", workspace=args.workspace,
+                   generation=args.generation, attempt_id=args.task.attempt_id)
+        callbacks.dispatch.add(job, ExecutionInputs(args.task, args.secret, args.model, args.effort))
+        requests.append(ExecuteRequest.from_job(job, args.task, secret=args.secret, model=args.model, effort=args.effort))
     skills = SyncSkills(**call_header(), method="worker.sync_skills", source=None)
     callbacks.enqueue_message(skills)
 
@@ -87,7 +117,7 @@ async def test_poll_drains_skills_then_sends_one_runnable_flow_head(server_runti
 def preparation(store, pending_revision, server_runtime):
     _, _, _, github, _ = pending_revision
     runtime = server_runtime(github=github, clock=store.now)
-    return server_callbacks(runtime, "worker-a", "epoch").assignment_source
+    return runtime.coordinator
 
 
 @pytest.mark.parametrize("change,signing_fails", [
@@ -119,10 +149,10 @@ async def test_coordinator_rechecks_after_capability_io(store, pending_revision,
     monkeypatch.setattr(Installation, "create_push_capability", changed)
     if change == "epoch":
         with pytest.raises(PreparationStale):
-            await subject.prepare_for_assignment(job, "worker-a", "token", "epoch")
+            await subject.initialize_execution(job, "worker-a", "token", "epoch")
         assert store.jobs.get_job(job.id).result_received_at is None
     else:
-        prepared = await subject.prepare_for_assignment(job, "worker-a", "token", "epoch")
+        prepared = await subject.initialize_execution(job, "worker-a", "token", "epoch")
         assert prepared is JobState.FAILED
     assert store.jobs.get_job(job.id).prepare_failures == 0
 
@@ -142,7 +172,7 @@ async def test_cancelling_preparation_joins_capability_io(store, pending_revisio
             ended.set()
 
     monkeypatch.setattr(Installation, "create_push_capability", blocked)
-    preparing = asyncio.create_task(preparation.prepare(job, "token"))
+    preparing = asyncio.create_task(preparation.initialize_execution(job, "worker-a", "token", "epoch"))
     await entered.wait()
     preparing.cancel()
     try:
@@ -159,7 +189,7 @@ async def test_cancelling_preparation_joins_capability_io(store, pending_revisio
 async def test_transient_read_requeues_and_recovers_without_a_revision_cycle(store, pending_revision, monkeypatch, preparation):
     flow, job, task, github, _subject = pending_revision
     github.fail_next_read(GitHubErrorKind.TRANSIENT, status_code=503)
-    prepared = await preparation.prepare(job, "token")
+    prepared = await preparation.initialize_execution(job, "worker-a", "token", "epoch")
     assert prepared is JobState.QUEUED
     pending = store.jobs.get_job(job.id)
     assert pending.prepare_failures == 1 and pending.prepare_next_at > store.now()
@@ -170,14 +200,13 @@ async def test_transient_read_requeues_and_recovers_without_a_revision_cycle(sto
     future = pending.prepare_next_at + timedelta(seconds=1)
     monkeypatch.setattr(store._db, "_clock", lambda: future)
     retry = store.assignments.assign_job("worker-a", "retry", "epoch")
-    prepared = await preparation.prepare(retry, "retry")
+    prepared = await preparation.initialize_execution(retry, "worker-a", "retry", "epoch")
     assert (
-        isinstance(prepared, ExecuteRequest)
-        and isinstance(prepared.arguments.task, RevisionTask)
-        and prepared.arguments.secret is not None
+        isinstance(prepared, ExecutionInputs)
+        and isinstance(prepared.task, RevisionTask)
+        and prepared.secret is not None
     )
-    assert prepared.arguments.secret.push.repository == prepared.arguments.task.repo
-    assert "connection_epoch" not in prepared.arguments.model_dump()
+    assert prepared.secret.push.repository == prepared.task.repo
     assert store.jobs.get_job(job.id).prepare_failures == 0
     assert store.jobs.get_job(job.id).prepare_first_failed_at is None
 
@@ -185,7 +214,7 @@ async def test_transient_read_requeues_and_recovers_without_a_revision_cycle(sto
 async def test_retry_after_and_count_survive_restart(store, pending_revision, preparation, server_runtime):
     _, job, _, github, _subject = pending_revision
     github.fail_next_read(GitHubErrorKind.RATE_LIMITED, retry_after="120")
-    await preparation.prepare(job, "token")
+    await preparation.initialize_execution(job, "worker-a", "token", "epoch")
     pending = store.jobs.get_job(job.id)
     assert pending.prepare_next_at >= pending.prepare_first_failed_at + timedelta(seconds=120)
     restarted = server_runtime(
@@ -193,7 +222,7 @@ async def test_retry_after_and_count_survive_restart(store, pending_revision, pr
     )
     retry = restarted.assignments.assign_job("worker-a", "retry", "epoch")
     github.fail_next_read(GitHubErrorKind.RATE_LIMITED, retry_after="120")
-    await server_callbacks(restarted, "worker-a", "epoch").assignment_source.prepare(retry, "retry")
+    await restarted.coordinator.initialize_execution(retry, "worker-a", "retry", "epoch")
     again = store.jobs.get_job(job.id)
     assert again.prepare_failures == 2
     assert again.prepare_first_failed_at == pending.prepare_first_failed_at
@@ -204,9 +233,9 @@ async def test_retry_after_and_count_survive_restart(store, pending_revision, pr
 @pytest.mark.parametrize("maximum,header", [(1, None), (5, "901")])
 async def test_failure_or_time_budget_stops_without_early_retry(store, pending_revision, maximum, header, preparation):
     _, job, _, github, _subject = pending_revision
-    preparation.coordinator.settings.prepare_max_failures = maximum
+    preparation.settings.prepare_max_failures = maximum
     github.fail_next_read(GitHubErrorKind.RATE_LIMITED, retry_after=header)
-    prepared = await preparation.prepare(job, "token")
+    prepared = await preparation.initialize_execution(job, "worker-a", "token", "epoch")
     assert prepared is JobState.FAILED
     failed = store.jobs.get_job(job.id)
     assert failed.result_applied_at is not None and failed.prepare_next_at is None
@@ -250,7 +279,7 @@ async def test_close_wins_over_a_read_failure(store, pending_revision, monkeypat
         raise GitHubError(GitHubErrorKind.TRANSIENT, "get_pull_request")
 
     monkeypatch.setattr(PullRequest, "refetch", close)
-    prepared = await preparation.prepare(job, "token")
+    prepared = await preparation.initialize_execution(job, "worker-a", "token", "epoch")
     assert prepared is JobState.DONE
     assert store.jobs.get_job(job.id).prepare_next_at is None
     assert store.flows.get_flow_execution(flow.id).released_at is None
@@ -263,7 +292,7 @@ async def test_capability_signing_failure_never_enters_the_read_retry_budget(sto
         raise GitHubError(GitHubErrorKind.TRANSIENT, "create_push_capability")
 
     monkeypatch.setattr(Installation, "create_push_capability", fail)
-    prepared = await preparation.prepare(job, "token")
+    prepared = await preparation.initialize_execution(job, "worker-a", "token", "epoch")
     assert prepared is JobState.FAILED
     assert store.jobs.get_job(job.id).prepare_failures == 0
     assert store.jobs.get_job(job.id).state is JobState.FAILED
@@ -273,11 +302,11 @@ async def test_expired_window_stops_before_another_github_request(store, pending
     _, job, _, github, _subject = pending_revision
     reads = github.reads
     github.fail_next_read(GitHubErrorKind.TRANSIENT)
-    await preparation.prepare(job, "token")
+    await preparation.initialize_execution(job, "worker-a", "token", "epoch")
     first = store.jobs.get_job(job.id).prepare_first_failed_at
     monkeypatch.setattr(store._db, "_clock", lambda: first + timedelta(seconds=901))
     retry = store.assignments.assign_job("worker-a", "expired", "epoch")
-    prepared = await preparation.prepare(retry, "expired")
+    prepared = await preparation.initialize_execution(retry, "worker-a", "expired", "epoch")
     assert prepared is JobState.FAILED and github.reads == reads + 1
     assert store.jobs.get_job(job.id).prepare_failures == 1
     assert "get_pull_request" in store.jobs.get_job(job.id).prepare_last_error
@@ -319,13 +348,13 @@ async def test_a_slow_retry_read_cannot_run_beyond_the_window(store, pending_rev
         GitHubError(GitHubErrorKind.TRANSIENT, "get_ref"), max_failures=5, window_seconds=900)
     first = store.jobs.get_job(job.id).prepare_first_failed_at
     monkeypatch.setattr(store._db, "_clock", lambda: first + timedelta(seconds=10))
-    preparation.coordinator.settings.prepare_retry_window_seconds = 10.01
+    preparation.settings.prepare_retry_window_seconds = 10.01
     retry = store.assignments.assign_job("worker-a", "slow", "epoch")
 
     async def slow(pr):
         await asyncio.Event().wait()
 
     monkeypatch.setattr(PullRequest, "refetch", slow)
-    prepared = await preparation.prepare(retry, "slow")
+    prepared = await preparation.initialize_execution(retry, "worker-a", "slow", "epoch")
     assert prepared is JobState.FAILED
     assert "window" in store.jobs.get_job(job.id).last_error
