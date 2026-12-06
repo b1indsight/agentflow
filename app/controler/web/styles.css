@@ -397,6 +397,7 @@ svg {
   margin-left: auto;
 }
 .create-flow-dialog .console-select select::picker(select) {
+  min-inline-size: 0;
   inline-size: calc(anchor-size(width) - 8px);
   margin-block: 2px;
   border-color: color-mix(in srgb, var(--line) 75%, var(--subtle));
