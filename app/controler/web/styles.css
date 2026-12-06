@@ -933,7 +933,7 @@ svg {
 }
 .rail {
   position: relative;
-  width: var(--rail-width);
+  width: var(--rail-width, 262px);
   flex-shrink: 0;
   background: var(--surface);
   border-right: 1px solid var(--line);
@@ -2700,6 +2700,9 @@ pre code {
   }
 }
 @media (max-width: 1100px) {
+  .rail {
+    width: var(--rail-width, 225px);
+  }
   .workspace-bar {
     gap: 12px;
     padding: 0 16px;

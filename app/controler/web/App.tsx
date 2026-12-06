@@ -348,7 +348,11 @@ function ResizableRail({
     <aside
       ref={rail}
       id="flow-navigation"
-      style={{ "--rail-width": `${width}px` } as CSSProperties}
+      style={
+        railWidth === undefined
+          ? undefined
+          : ({ "--rail-width": `${railWidth}px` } as CSSProperties)
+      }
       className="rail"
       aria-label="Flow 导航"
       role={nav ? "dialog" : undefined}
