@@ -152,8 +152,7 @@ class ServerRuntime:
             worker_id=worker.worker_id, epoch=worker.epoch, execute=worker.register.execute,
             assignments=worker.assignments, sign=self.coordinator.issue_push_secret,
             validate_active=worker.validate_active, matches_current=worker.matches_current,
-            is_stopping=worker.is_stopping, wake=session.wake,
-            send=lambda reply, guard: session.send_payload(reply, is_current=guard),
+            is_stopping=worker.is_stopping, session=session,
         )
         return ServerFlowCallbacks(
             worker_id=worker.worker_id, session=session, jobs=worker.jobs, tools=self.tools, renewals=renewals,

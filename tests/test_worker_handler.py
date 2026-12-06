@@ -5,6 +5,7 @@ import pytest
 from fastapi import WebSocketDisconnect
 
 from app.communication.dispatch import Dispatcher
+from app.communication.server_protocol import ProtocolViolation
 from app.contracts.conversation import ConversationFailure, HistoryQuery
 from app.contracts.protocol import (
     MAX_PAYLOAD_ITEMS,
@@ -45,7 +46,6 @@ from app.contracts.protocol import (
 from app.contracts.result_models import ResultPending
 from app.controler.workers.callbacks import ServerCallbacks
 from app.controler.workers.conversation import ConversationBroker
-from app.controler.workers.errors import ProtocolViolation
 from app.controler.workers.transport import serve_worker
 from app.controler.workflow.service import ControlService
 from app.domain.models import JobState, WorkerStatus, WorkspaceInventory

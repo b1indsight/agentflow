@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import Callable
 
 from app.communication.dispatch import Dispatcher
+from app.communication.server_protocol import ProtocolViolation
 from app.communication.session import Session
 from app.contracts.protocol import (
     FlowSearchCall,
@@ -17,7 +18,6 @@ from app.contracts.protocol import (
     result_header,
 )
 from app.controler.workers.credentials import PushCredentialRenewals
-from app.controler.workers.errors import ProtocolViolation
 from app.controler.workflow.tools import FlowToolService
 from app.persistence.jobs import JobStore
 

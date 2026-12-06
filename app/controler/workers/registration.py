@@ -2,6 +2,7 @@
 
 from collections.abc import Awaitable, Callable
 
+from app.communication.server_protocol import ProtocolViolation
 from app.contracts.protocol import (
     InventoryPage,
     RecoveryDecision,
@@ -10,7 +11,6 @@ from app.contracts.protocol import (
     Registered,
     message_header,
 )
-from app.controler.workers.errors import ProtocolViolation
 from app.domain.models import WorkspaceInventory
 from app.persistence.database import Database
 from app.persistence.workers import WorkerStore

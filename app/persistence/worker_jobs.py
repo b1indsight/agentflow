@@ -15,12 +15,13 @@ class WorkerJobStore(Repository):
     ) -> None:
         if worker_id is None:
             return
+        now = self._db.now()
         payload = {"flow_id": flow_id, "attempt_id": attempt_id, "session_id": session_id}
         with self._db.connection() as conn:
             conn.execute(
                 "INSERT INTO jobs(kind,state,target_worker_id,payload,created_at,updated_at)"
                 " VALUES('session_archive','queued',%s,%s,%s,%s) ON CONFLICT DO NOTHING",
-                (worker_id, Jsonb(payload), self._db.now(), self._db.now()),
+                (worker_id, Jsonb(payload), now, now),
             )
 
     def requeue_disconnected(self, worker_id: str | None = None) -> None:

@@ -7,6 +7,7 @@ from functools import partial
 from loguru import logger
 
 from app.communication.dispatch import Dispatcher
+from app.communication.server_protocol import ProtocolViolation
 from app.contracts.protocol import (
     MAX_PAYLOAD_ITEMS,
     ProvisionError,
@@ -15,7 +16,6 @@ from app.contracts.protocol import (
     WorkerMessageUnion,
     call_header,
 )
-from app.controler.workers.errors import ProtocolViolation
 from app.persistence.assignments import AssignmentStore
 
 PROVISION_RETRY_SECONDS = 30.0
@@ -40,15 +40,15 @@ class WorkspaceProvisioning:
         for call, deadline in list(self.pending.values()):
             if now >= deadline:
                 self._finish_provision(call, "timeout", retryable=True)
+        if len(self.pending) >= MAX_PAYLOAD_ITEMS:
+            return
         for repository in self.assignments.workspace_demand(self.worker_id, self.epoch):
-            if len(self.pending) >= MAX_PAYLOAD_ITEMS:
-                break
             if repository in self.pending or now < self.retry_at.get(repository, 0):
                 continue
             call = RepositoryDemand(**call_header(), method="worker.provision", repository=repository)
             self.pending[repository] = call, now + self.timeout
             self.routes.expect_reply(
-                call, ProvisionResult, self.on_provisioned,
+                call, ProvisionResult, partial(self.on_provisioned, call),
                 on_rejected=partial(self._provision_rejected, call),
             )
             try:
@@ -56,6 +56,8 @@ class WorkspaceProvisioning:
             except BaseException:
                 self.pending.pop(repository, None)
                 raise
+            if len(self.pending) >= MAX_PAYLOAD_ITEMS:
+                break
 
     def _finish_provision(self, call: RepositoryDemand, error: str | None, *, retryable: bool) -> None:
         self.routes.forget_reply(call.message_id)
@@ -73,10 +75,9 @@ class WorkspaceProvisioning:
     async def _provision_rejected(self, call: RepositoryDemand, reason: str) -> None:
         self._finish_provision(call, "invalid_response", retryable=False)
 
-    async def on_provisioned(self, reply: ProvisionResult, message: WorkerMessageUnion) -> None:
-        call = next((call for call, _ in self.pending.values()
-                     if call.message_id == reply.reply_to), None)
-        if call is None:
+    async def on_provisioned(self, call: RepositoryDemand, reply: ProvisionResult, message: WorkerMessageUnion) -> None:
+        pending = self.pending.get(call.repository)
+        if pending is None or pending[0] is not call:
             return
         if reply.repository != call.repository:
             raise ProtocolViolation("provision result belongs to another repository")

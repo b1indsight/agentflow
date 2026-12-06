@@ -143,14 +143,14 @@ class JobCoordinator:
                 assert job.assignment_token is not None
                 if self.assignments.heartbeat_assignment(job.id, worker, job.assignment_token, epoch):
                     continue
-                if self._claim_retired(job):
+                if self.claim_retired(job):
                     pending = connection.pending.get(job.assignment_token)
                     if pending is not None and not pending[1].cancelling():
                         pending[1].cancel()
-                elif not any(stop.flow_id == job.flow_id for stop in self.stops.pending_for_worker(worker)):
+                elif not self.stops.has_pending_for_worker(worker, job.required_flow_id):
                     raise PreparationStale("assignment expired before dispatch")
 
-    def _claim_retired(self, job: Job) -> bool:
+    def claim_retired(self, job: Job) -> bool:
         stored = self.jobs.get_job(job.id)
         return stored is None or stored.state is not JobState.RUNNING or stored.assignment_token != job.assignment_token
 
@@ -162,8 +162,8 @@ class JobCoordinator:
         try:
             inputs = await self.initialize_execution(job, worker, token, epoch)
         except PreparationStale:
-            if not self._claim_retired(job):
-                if any(stop.flow_id == job.flow_id for stop in self.stops.pending_for_worker(worker)):
+            if not self.claim_retired(job):
+                if self.stops.has_pending_for_worker(worker, job.required_flow_id):
                     return  # The stop handler joins and releases this reservation.
                 raise
             connection.pending.pop(token, None)

@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from app.communication.dispatch import Dispatcher
+from app.communication.server_protocol import ProtocolViolation
 from app.contracts.console import ConsoleFailure
 from app.contracts.protocol import (
     ExecutionIdentity,
@@ -14,7 +15,6 @@ from app.contracts.protocol import (
     FlowSearchResult,
     call_header,
 )
-from app.controler.workers.errors import ProtocolViolation
 from app.domain.models import JobKind
 from app.persistence.console import ConsoleStore, PageCursor
 from tests.flow_fixtures import enqueue_job

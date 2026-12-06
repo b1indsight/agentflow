@@ -99,6 +99,14 @@ class StopStore(Repository):
             return conn.execute("SELECT 1 FROM execution_stops WHERE flow_id=%s AND state!='confirmed' LIMIT 1",
                                 (flow_id,)).fetchone() is not None
 
+    def has_pending_for_worker(self, worker_id: str, flow_id: int) -> bool:
+        with self._db.connection() as conn:
+            return conn.execute(
+                "SELECT 1 FROM execution_stops s JOIN flows f ON f.id=s.flow_id"
+                " WHERE s.worker_id=%s AND s.flow_id=%s AND s.state!='confirmed' AND NOT f.history_only LIMIT 1",
+                (worker_id, flow_id),
+            ).fetchone() is not None
+
     def pending(self, worker_id: str) -> StopIntent | None:
         """Return one intent for legacy single-message callers, never use for recovery scans."""
         pending = self.pending_for_worker(worker_id)

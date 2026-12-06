@@ -36,7 +36,7 @@ async def renew(runtime, job):
     callbacks = server_callbacks(runtime, "worker-a", "epoch")
     callbacks.dispatch.add(job)
     flow = runtime.create_flow_callbacks(callbacks)
-    routes = Dispatcher()
+    routes = Dispatcher(callbacks.session.record_peer_activity)
     flow.bind(routes)
     callbacks.bind(routes)
     routes.freeze()

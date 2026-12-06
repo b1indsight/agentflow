@@ -9,7 +9,7 @@ from loguru import logger
 
 from app.communication.dispatch import Dispatcher
 from app.communication.reactions import Ready
-from app.communication.server_protocol import ServerProtocol
+from app.communication.server_protocol import ProtocolViolation, ServerProtocol
 from app.communication.session import Session
 from app.contracts.protocol import (
     AcceptResultRequest,
@@ -58,7 +58,6 @@ from app.contracts.receipts import decode_result_inbox
 from app.contracts.result_models import ResultPending
 from app.contracts.validation import HeartbeatHeaders, RejectedMessage
 from app.controler.workers.dispatch_queue import DispatchQueue, Execution, WorkerJobCall
-from app.controler.workers.errors import ProtocolViolation
 from app.controler.workers.inference import WorkerInferenceSlot
 from app.controler.workers.provisioning import WorkspaceProvisioning
 from app.controler.workers.registration import WorkerRegistration
@@ -137,7 +136,7 @@ class ServerCallbacks:
         )
         self.inference_slot = WorkerInferenceSlot(
             self.register, self.epoch, self.database, self.results, self.dispatch, routes, self._send,
-            lambda call: self.session.send(call), self.notify_jobs, self.blocked_inference_flows,
+            self.session.send, self.notify_jobs, self.blocked_inference_flows,
         )
         self.worker_jobs = WorkerJobSource(
             WorkerJobStore(self.database), self.worker_id, self.epoch, self.dispatch, routes,
@@ -311,8 +310,7 @@ class ServerCallbacks:
             assert head.job is not None
             inputs = head.inputs
             if not self.stops.authorize_dispatch(head.job_id, self.worker_id, head.token, self.epoch):
-                stored = self.jobs.get_job(head.job_id)
-                if stored is not None and stored.state is JobState.RUNNING and stored.assignment_token == head.token:
+                if not self.coordinator.claim_retired(head.job):
                     raise ProtocolViolation("assignment changed before dispatch authorization")
                 self.dispatch.remove(head)
                 self.session.wake()
