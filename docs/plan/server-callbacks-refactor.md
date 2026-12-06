@@ -39,7 +39,17 @@ Flow 工具请求由 ServerFlowCallbacks 处理，文件请求由 ServerFileCall
 
 同一连接的普通执行 Job 按领取顺序进入 AssignmentSource。多个 Job 可并行准备，但只有队首能获准发送；队首还在准备，或其 Flow 上一次执行还在等结果或停止确认时，后继就绪的 ExecuteRequest 继续等待并续租。停止、归档通知和独立推理槽仍能推进。[FIFO 与续租](../../app/controler/workers/assignment_source.py#L49)
 
-worker 默认每 15 秒为自己获准执行的各 Job 发送带 Job ID 和分配 token 的心跳。控制端用 worker、epoch、token 和工作区校验归属。普通运行中 Job 的有效心跳更新数据库 heartbeat_at 并延长租约（默认 60 秒）；推理 Job 只更新 heartbeat_at，绝对执行期限固定。准备阶段的续租由控制端自己完成。[心跳产生](../../app/worker/transport/state.py#L327) · [持久化](../../app/persistence/assignments.py#L346)
+以普通编码 Job 42 为例，数据库中的同一行 Job 贯穿以下阶段。派发时构造的 ExecuteRequest 只携带这次调用的参数。
+
+| 阶段 | 派发进度 | 谁更新 Job 42 的租约 |
+|---|---|---|
+| 领取 | 领取事务写入 worker、工作区和 token，Job 进入 running。 | 控制端建立初始租约，默认 60 秒。[领取事务](../../app/persistence/assignments.py#L257) |
+| 后台准备 | 协调器加载任务、取得凭据，再由 ExecuteRequest.from_job 组装调用。 | AssignmentSource.prepare 在等待准备结果期间定期续租。[准备循环](../../app/controler/workers/assignment_source.py#L108) |
+| 已准备，等待发送 | 前序 Job 或同一 Flow 的旧回执可能挡住发送。 | AssignmentSource.ready 在轮询时为被挡住的就绪 Job 续租。因此这时看到 heartbeat_at 更新，只能证明控制端仍持有这份工作。[队列检查](../../app/controler/workers/assignment_source.py#L69) |
+| 已授权，等待 Started | 控制端写 dispatch_authorized_at，将 Job 记入 current 和 starting，登记结果回调并发送请求。 | 授权只写授权时间。Job 离开准备队列后，控制端停止代续租，沿用已有到期时间。收到 Started 后才写 started_at 并重新计算租约。[授权](../../app/persistence/stops.py#L74) · [发送](../../app/controler/workers/callbacks.py#L323) · [启动确认](../../app/persistence/assignments.py#L321) |
+| 正常执行 | worker 默认每 15 秒上报在执行的 Job。 | 控制端凭心跳中的 Job ID 和 token，结合 worker、连接代次及工作区核对归属，再更新对应 Job 的 heartbeat_at 和 lease_expires_at。推理心跳更新推理 Job 的 heartbeat_at，其绝对执行期限固定。[心跳产生](../../app/worker/transport/state.py#L327) · [租约更新](../../app/persistence/assignments.py#L346) |
+
+扫描发现租约到期时，若确认普通编码 Job 尚未获准发送、也没有待确认的停止请求或已收到的结果，可以重新入队。已获准发送的 Job 可能已经修改工作区，即使缺少 Started 也保留归属。断连后的恢复期限届满、执行情况仍不确定时，恢复策略可将 Flow 标记为阻塞。[恢复判定](../../app/domain/recovery_policy.py#L61)
 
 每条 Session 维护自己的接收期限（默认 45 秒）。握手期间或有在途执行、推理、停止操作时启用，已就绪且空闲时关闭。ServerCallbacks 校验当前分配并处理整条消息后报告有效活动。编码和推理同时运行时，任一方的有效心跳都能刷新连接期限，但只更新该心跳所指 Job 的持久记录。已完成分配的迟到心跳、纯 ACK 和单独的凭据续签均不刷新期限。Session 等待下一事件时同时检查业务轮询时间和接收期限。连接仍在线时，已授权执行的普通 Job 即使租约到期，也可能继续占用工作区。同一 Flow 会等待它收尾，避免重复执行。
 
