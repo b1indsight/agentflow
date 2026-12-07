@@ -1960,9 +1960,19 @@ for (const width of [1440, 390]) {
     );
     expect(new URL(page.url()).searchParams.get("q")).toBe("is:archived");
     await search.fill("");
-    await search.press("Enter");
+    // The old snapshot can still offer Flow 46 until the unfiltered board reloads.
+    await Promise.all([
+      page.waitForResponse((response) => {
+        const url = new URL(response.url());
+        return url.pathname === "/api/flows" && !url.searchParams.get("q");
+      }),
+      search.press("Enter"),
+    ]);
     await search.press("Escape");
     await search.fill("安全收尾");
+    await expect(
+      page.getByRole("option", { name: /安全收尾.*#46/ }),
+    ).toBeVisible();
     await search.press("ArrowDown");
     await search.press("Enter");
     await expect(page).toHaveURL(/#flow\/46\/conversation$/);
