@@ -384,6 +384,7 @@ svg {
   text-align: center;
 }
 .create-flow-header .console-select select {
+  font-size: var(--text-meta);
   font-family: var(--mono);
 }
 .create-flow-header select:required:invalid {
@@ -547,10 +548,8 @@ svg {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
-.create-flow-hint {
-  margin: 8px 0;
-  color: var(--muted);
-  font-size: var(--text-meta);
+.create-flow-header .btn[data-state="error"] {
+  color: var(--destructive);
 }
 .create-flow-error {
   margin: 10px 0;
@@ -567,10 +566,6 @@ svg {
 }
 .create-flow-submit:enabled:hover {
   background: var(--accent-hover);
-}
-.create-flow-verify {
-  height: auto;
-  white-space: normal;
 }
 .settings-page {
   flex: 1;

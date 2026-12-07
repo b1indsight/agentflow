@@ -7067,6 +7067,7 @@ for (const width of [1440, 390]) {
     await project.click();
     const target = project.getByRole("option", { name: created.repo });
     await expect(target).toBeVisible();
+    await expect(target).toHaveCSS("font-size", "13px");
     await expect(project.getByRole("option")).toHaveText([created.repo]);
     await page.screenshot({
       path: `${artifactRoot}/flow-project-picker-${width}.png`,
@@ -7311,19 +7312,20 @@ for (const width of [1440, 390]) {
     await page.getByRole("button", { name: "新建 Flow", exact: true }).click();
     const dialog = page.getByRole("dialog");
     await dialog.getByLabel("任务内容", { exact: true }).fill("保留草稿");
-    await expect(dialog).toContainText("正在读取项目");
-    await expect(
-      dialog.getByRole("button", { name: "读取更多项目" }),
-    ).toBeDisabled();
+    const refresh = dialog.getByRole("button", { name: "重新读取项目" });
+    const more = dialog.getByRole("button", { name: "读取更多项目" });
+    const retry = dialog.getByRole("button", { name: "重试读取项目" });
+    await expect(refresh).toHaveAttribute("aria-busy", "true");
+    await expect(refresh).toBeDisabled();
     await page.screenshot({
       path: `../../../.amp/in/artifacts/flow-create-loading-${width}.png`,
       animations: "disabled",
     });
     release();
-    await expect(dialog).toContainText("尚未读取到可用项目");
-    await expect(dialog).not.toContainText("暂无可用项目");
+    await expect(more).toBeEnabled();
     await dialog.getByRole("button", { name: "读取更多项目" }).click();
-    await expect(dialog.getByRole("alert")).toContainText("读取暂不可用");
+    await expect(retry).toHaveAttribute("title", /读取暂不可用/);
+    await expect(retry).toHaveText("");
     await page.screenshot({
       path: `../../../.amp/in/artifacts/flow-create-read-error-${width}.png`,
       animations: "disabled",
@@ -7332,20 +7334,20 @@ for (const width of [1440, 390]) {
     await dialog
       .getByLabel("Project（代码仓库）")
       .selectOption({ label: "fresh/repo" });
-    await expect(dialog).toContainText("已读取 1 个项目，仍有更多项目");
+    await expect(more).toBeEnabled();
     await page.screenshot({
       path: `../../../.amp/in/artifacts/flow-create-partial-${width}.png`,
       animations: "disabled",
     });
     await dialog.getByRole("button", { name: "读取更多项目" }).click();
     expect(cursors).toEqual([null, "next", "next", "empty-middle"]);
-    await expect(dialog).toContainText("已读取 1 个项目，仍有更多项目");
+    await expect(more).toBeEnabled();
     // Reload can fail while a continuation cursor is still active; retry must restart at null.
     failReload = true;
     await dialog.getByRole("button", { name: "重新读取项目" }).click();
-    await expect(dialog.getByRole("alert")).toContainText("重新读取失败");
+    await expect(retry).toHaveAttribute("title", /重新读取失败/);
     await dialog.getByRole("button", { name: "重试读取项目" }).click();
-    await expect(dialog).toContainText("尚未读取到可用项目");
+    await expect(more).toBeEnabled();
     expect(cursors.slice(-2)).toEqual([null, null]);
     for (let index = 0; index < 3; index++) {
       await dialog.getByRole("button", { name: "读取更多项目" }).click();
@@ -7358,7 +7360,8 @@ for (const width of [1440, 390]) {
     ).toHaveText(["fresh/repo", "other/installation"]);
     exhausted = true;
     await dialog.getByRole("button", { name: "重新读取项目" }).click();
-    await expect(dialog).toContainText("暂无可用项目");
+    await expect(refresh).toBeEnabled();
+    await expect(more).toHaveCount(0);
     await expect(dialog.getByLabel("任务内容", { exact: true })).toHaveValue(
       "保留草稿",
     );

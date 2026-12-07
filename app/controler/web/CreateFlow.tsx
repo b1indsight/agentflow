@@ -59,6 +59,7 @@ export function CreateFlow({
   > | null>(null);
   const content = taskContentFromText(body, files.length > 0);
   const uncertain = failure?.unknown ?? false;
+  const refreshLabel = readError ? "重试读取项目" : "重新读取项目";
   const options =
     selected &&
     !targets.some((target) => targetKey(target) === targetKey(selected))
@@ -158,7 +159,6 @@ export function CreateFlow({
             required
             value={selected ? targetKey(selected) : ""}
             disabled={pending || uncertain}
-            aria-describedby={`${id}-targets`}
             onChange={(event) => {
               const target = options.find(
                 (item) => targetKey(item) === event.target.value,
@@ -188,13 +188,30 @@ export function CreateFlow({
           <Button
             type="button"
             className="btn"
-            aria-label="重新读取项目"
-            title="重新读取项目"
+            aria-label={refreshLabel}
+            aria-busy={loading}
+            title={readError?.message ?? refreshLabel}
+            data-state={readError ? "error" : undefined}
             disabled={loading || pending}
-            onClick={() => void read(true)}
+            onClick={() => void read(readError?.reset ?? true)}
           >
-            <RefreshCw aria-hidden="true" />
+            <RefreshCw
+              aria-hidden="true"
+              className={loading ? "motion-safe:animate-spin" : undefined}
+            />
           </Button>
+          {loaded && more && !readError && (
+            <Button
+              type="button"
+              className="btn"
+              aria-label="读取更多项目"
+              title="读取更多项目"
+              disabled={loading || pending}
+              onClick={() => void read()}
+            >
+              <ArrowDown aria-hidden="true" />
+            </Button>
+          )}
           <Button
             type="button"
             className="btn create-flow-close"
@@ -206,62 +223,6 @@ export function CreateFlow({
             <kbd>Esc</kbd>
           </Button>
         </header>
-        <p
-          id={`${id}-targets`}
-          className={
-            loaded && targets.length && !loading && !more
-              ? "sr-only"
-              : "create-flow-hint"
-          }
-          role="status"
-        >
-          {loading
-            ? "正在读取项目…"
-            : !loaded
-              ? "项目清单尚未读取完成。"
-              : more
-                ? targets.length
-                  ? `已读取 ${targets.length} 个项目，仍有更多项目。`
-                  : "尚未读取到可用项目，请继续读取后续页面。"
-                : targets.length
-                  ? `已读取全部 ${targets.length} 个项目。`
-                  : "暂无可用项目。请检查 GitHub App 授权及仓库状态。"}
-        </p>
-        {selected &&
-          loaded &&
-          !loading &&
-          !more &&
-          !targets.some(
-            (target) => targetKey(target) === targetKey(selected),
-          ) && (
-            <p className="create-flow-hint">
-              保留了之前选择的项目，但当前清单中未找到；创建时将重新校验访问权限。
-            </p>
-          )}
-        {readError && (
-          <p className="create-flow-error" role="alert">
-            项目读取失败：{readError.message}
-            。可重试读取，或重新读取项目清单。
-          </p>
-        )}
-        {(more || readError) && (
-          <Button
-            type="button"
-            className="btn"
-            aria-label={readError ? "重试读取项目" : "读取更多项目"}
-            title={readError ? "重试读取项目" : "读取更多项目"}
-            disabled={loading || pending}
-            onClick={() => void read(readError?.reset ?? false)}
-          >
-            {readError ? (
-              <RefreshCw aria-hidden="true" />
-            ) : (
-              <ArrowDown aria-hidden="true" />
-            )}
-            {readError && "重试读取项目"}
-          </Button>
-        )}
-
         <div className="composer-panel create-flow-input">
           <FlowTaskInput
             files={files}
@@ -298,11 +259,22 @@ export function CreateFlow({
             <Button
               type="submit"
               className="btn create-flow-submit"
-              title="Ctrl / ⌘ + Enter 新建 Flow"
+              aria-label={pending ? "正在创建…" : "创建 ⌘↵"}
+              title={failure?.message ?? "Ctrl / ⌘ + Enter 新建 Flow"}
+              data-state={failure ? "error" : undefined}
               disabled={pending || uncertain || !selected || !content.ok}
             >
-              <Plus aria-hidden="true" />
-              {pending ? "正在创建…" : "创建 ⌘↵"}
+              {pending || failure ? (
+                <RefreshCw
+                  aria-hidden="true"
+                  className={pending ? "motion-safe:animate-spin" : undefined}
+                />
+              ) : (
+                <>
+                  <Plus aria-hidden="true" />
+                  创建 ⌘↵
+                </>
+              )}
             </Button>
           </FlowTaskInput>
         </div>
@@ -312,27 +284,22 @@ export function CreateFlow({
           </p>
         )}
         {failure && (
-          <p className="create-flow-error" role="alert">
+          <p className="sr-only" role="alert">
             {failure.message}
           </p>
         )}
-        {pending && (
-          <p className="create-flow-hint" role="status">
-            正在提交，请勿关闭；关闭表单不能撤销创建。
-          </p>
-        )}
-
         {uncertain && (
           <Button
             type="button"
-            className="btn create-flow-verify"
+            className="btn"
+            title="关闭并清空筛选、刷新看板核对"
+            aria-label="关闭并清空筛选、刷新看板核对"
             onClick={() => {
               close();
               onVerify();
             }}
           >
             <RefreshCw aria-hidden="true" />
-            关闭并清空筛选、刷新看板核对
           </Button>
         )}
       </form>
