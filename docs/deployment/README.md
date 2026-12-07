@@ -60,8 +60,7 @@ Judge 配置只提供给 control，在 serve 的 `.env` 配置 `AGENTFLOW_JUDGE_
 其就绪、推理槽空闲且能力匹配时优先领取；未配置、半配、忙或其他条件不满足时选普通 worker。
 若只希望使用 Codex/Amp，清空 control 的 model/key/base 三项。预检失败只记录安全分类，不注册 bub。
 总预算沿用 `AGENTFLOW_JUDGE_TIMEOUT_SECONDS`（默认 60 秒），包含排队、最多 3 次授权派发、通信与退避，
-截止和次数持久化；清理可有有界余量，但超过预算的答案不再接纳。worker 无需 bub key，使用 `AGENTFLOW_ALLOWED_CODING_AGENTS` 指定的启动默认后端
-及对应专用账号的原生认证、trusted-host 和隔离配置。能力登记只检查本机可执行文件和目录，
+截止和次数持久化；清理可有有界余量，但超过预算的答案不再接纳。worker 无需 bub key，Agent Worker（含 `AGENTFLOW_EXECUTE=false` 的纯推理原生 Worker）执行推理时优先跟随 Flow 当前 Attempt 的 `coding_agent` 并读取该后端在控制台配置的「工具模型」设置，仅在不关联 Flow、Attempt 未固定后端或本机未授权该后端时回退到 `AGENTFLOW_ALLOWED_CODING_AGENTS` 排序第一的后端；首次编码前的 Skill 选择同样使用本轮后端的工具模型设置。两端需协调升级到 wire46（无数据库迁移）。能力登记只检查本机可执行文件和目录，
 不证明 provider 登录、额度或外部服务可用。
 
 将 worker root 放在任何 Git 仓库/worktree 之外。推理在其 `inference/<workspace>/answer-*` 临时目录启动独立

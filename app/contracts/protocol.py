@@ -49,7 +49,7 @@ from app.domain.models import (
     WorkspaceInventory,
 )
 
-PROTOCOL_VERSION: Literal[45] = 45
+PROTOCOL_VERSION: Literal[46] = 46
 MAX_PAYLOAD_ITEMS = 32
 MessageId = Annotated[str, Field(strict=True, pattern=r"^[0-9a-f]{32}$")]
 ConnectionEpoch = Annotated[str, Field(strict=True, min_length=1, max_length=64)]
@@ -284,6 +284,8 @@ class AssignmentArguments(ExecutionIdentity):
     secret: AssignmentSecret | None = None
     model: str | None = None
     effort: str | None = None
+    utility_model: str | None = None
+    utility_effort: str | None = None
 
     @model_validator(mode="after")
     def _flow_identity(self) -> Self:
@@ -383,6 +385,7 @@ class ExecuteRequest(ToolCall):
     def from_job(
         cls, job: Job, task: ExecutionTask, *, secret: AssignmentSecret | None = None,
         model: str | None = None, effort: str | None = None,
+        utility_model: str | None = None, utility_effort: str | None = None,
     ) -> Self:
         """Build the wire call from a claimed Job and its prepared execution inputs."""
         token = job.assignment_token
@@ -394,7 +397,7 @@ class ExecuteRequest(ToolCall):
         arguments = AssignmentArguments(
             job_id=job.id, flow_id=job.required_flow_id, assignment_token=token,
             workspace=job.workspace, generation=job.generation, task=task, secret=secret,
-            model=model, effort=effort,
+            model=model, effort=effort, utility_model=utility_model, utility_effort=utility_effort,
         )
         return cls(**call_header(execution_call_id(job.id, token)), method="worker.execute", arguments=arguments)
 
@@ -553,6 +556,7 @@ class InferenceRequest(ToolCall):
     job_id: int = Field(strict=True, gt=0)
     assignment_token: str = Field(strict=True, min_length=1)
     arguments: InferenceTask
+    coding_agent: CodingBackend | None = None
     model: str | None = None
     effort: str | None = None
 
@@ -862,7 +866,7 @@ class Message[Payload: ToolCall | ToolResult](ProtocolModel):
     performs static checks only; receipt ACKs confer no business completion or authority.
     """
 
-    protocol_version: Literal[45]
+    protocol_version: Literal[46]
     message_id: MessageId
     connection_epoch: ConnectionEpoch | None
     ack: StrictBool
@@ -931,10 +935,10 @@ class Register(Message[WorkerPayload], InventoryPage):
         if self.execute and self.coding_agent is None:
             raise ValueError("coding workers must declare their agent type")
         if self.allowed_coding_agents is not None:
-            if self.execute and self.coding_agent not in self.allowed_coding_agents:
+            if self.coding_agent is None:
+                raise ValueError("allowed coding agents require a default agent")
+            if self.coding_agent not in self.allowed_coding_agents:
                 raise ValueError("allowed coding agents must include the default")
-            if not self.execute and self.allowed_coding_agents:
-                raise ValueError("infer-only workers cannot declare coding capabilities")
         if not self.execute and self.recoveries:
             raise ValueError("infer-only workers cannot recover coding execution")
         if self.payload:
@@ -1080,7 +1084,7 @@ def accept_stop_id(receipt_id: MessageId) -> MessageId:
 
 
 class MessageHeader(TypedDict):
-    protocol_version: Literal[45]
+    protocol_version: Literal[46]
     message_id: MessageId
     connection_epoch: str | None
     ack: bool

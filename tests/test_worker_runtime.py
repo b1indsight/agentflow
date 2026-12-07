@@ -380,6 +380,70 @@ async def test_runtime_inference_forwards_utility_model_and_effort(
         await asyncio.gather(serving, return_exceptions=True)
 
 
+@pytest.mark.parametrize("execute", [True, False])
+async def test_runtime_inference_routes_requested_backend_and_rejects_unauthorized(
+    tmp_path, monkeypatch, execute, isolated_worker_environment,
+):
+    runtime = WorkerRuntime(WorkerSettings(
+        worker_id="worker", worker_token=SecretStr("secret"), worker_root=tmp_path, execute=execute,
+        serve_ws_url="wss://control.example/connect", allowed_coding_agents=("agy", "codex"),
+        trusted_host_execution=True, execution_isolation="container",
+    ))
+    runtime.initialize()
+    seen: list[tuple[str, str | None, str | None]] = []
+
+    async def start(self, prompt, cwd, *, output_schema=None, context=None, model=None,
+                    effort=None, max_output_bytes=None, timeout_seconds=None):
+        seen.append((self.backend, model, effort))
+        return CodingExecutionResult(None, "routed answer", 0, model=model)
+
+    monkeypatch.setattr(CodexAgent, "start", start)
+    monkeypatch.setattr(AgyAgent, "start", start)
+    outgoing, incoming = asyncio.Queue(), asyncio.Queue()
+    serving = asyncio.create_task(run_worker(runtime, QueueConnection(outgoing, incoming)))
+    try:
+        registration = parse_worker_message(await asyncio.wait_for(outgoing.get(), 2))
+        assert isinstance(registration, Register)
+        assert (registration.execute is execute and registration.coding_agent == "agy"
+                and registration.allowed_coding_agents == ["agy", "codex"])
+        await incoming.put(registered_message().model_dump_json())
+        task = InferenceTask(messages=[InferenceMessage(role="user", content="Name this task")])
+        call = InferenceRequest(
+            **call_header(task.request_id), method="worker.infer", job_id=2, assignment_token="token-2",
+            arguments=task, coding_agent="codex", model="gpt-6-luna", effort="low",
+        )
+        await incoming.put(ServerMessage(**message_header("epoch-1"), control=None,
+                                         payload=[call]).model_dump_json())
+        async with asyncio.timeout(2):
+            while True:
+                message = parse_worker_message(await outgoing.get())
+                output = next((item for item in message.payload if isinstance(item, InferenceResult)), None)
+                if output is not None:
+                    break
+        assert (output.output is not None and output.output.adapter_version == "codex/v1"
+                and output.output.model == "gpt-6-luna")
+        assert seen == [("codex", "gpt-6-luna", "low")]
+
+        unauthorized_task = InferenceTask(messages=[InferenceMessage(role="user", content="Denied")])
+        denied = InferenceRequest(
+            **call_header(unauthorized_task.request_id), method="worker.infer", job_id=3,
+            assignment_token="token-3", arguments=unauthorized_task, coding_agent="amp",
+        )
+        await incoming.put(ServerMessage(**message_header("epoch-1"), control=None,
+                                         payload=[denied]).model_dump_json())
+        async with asyncio.timeout(2):
+            while True:
+                message = parse_worker_message(await outgoing.get())
+                result = next((item for item in message.payload if isinstance(item, InferenceResult)), None)
+                if result is not None:
+                    break
+        assert result.failure is not None and result.failure.code == "configuration"
+        assert seen == [("codex", "gpt-6-luna", "low")]
+    finally:
+        serving.cancel()
+        await asyncio.gather(serving, return_exceptions=True)
+
+
 async def test_inference_requires_trusted_host_opt_in(tmp_path):
     runtime = WorkerRuntime(WorkerSettings(
         worker_id="worker", worker_token=SecretStr("secret"), worker_root=tmp_path,

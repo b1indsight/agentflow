@@ -70,8 +70,9 @@ async def settled(store, job, state):
 @asynccontextmanager
 async def connected(server, worker):
     outgoing, incoming = asyncio.Queue(), asyncio.Queue()
-    serving = asyncio.create_task(serve_worker(QueueSocket(outgoing, incoming),
-        worker_tokens={"worker-1": "worker-secret"}, serve=server.serve_worker_session))
+    worker_id = worker.settings.worker_id
+    serving = asyncio.create_task(serve_worker(QueueSocket(outgoing, incoming, worker_id),
+        worker_tokens={worker_id: "worker-secret"}, serve=server.serve_worker_session))
     working = asyncio.create_task(run_worker(worker, QueueConnection(outgoing, incoming)))
     try:
         yield working, serving
@@ -124,9 +125,9 @@ async def test_inference_cleanup_keeps_its_slot_without_blocking_coding(store, r
         def inference_capability(self):
             return InferenceCapability(adapter_version="codex/v1")
 
-        async def infer(self, task, *, model=None, effort=None):
+        async def infer(self, task, *, coding_agent=None, model=None, effort=None):
             if task.output_schema is not None:
-                return await NamingInference().infer(task)
+                return await NamingInference().infer(task, coding_agent=coding_agent)
             infer_entered.set()
             try:
                 await infer_release.wait()
@@ -183,7 +184,7 @@ async def test_local_mini_and_repo_free_worker_share_dispatch_and_results(
         def inference_capability(self):
             return InferenceCapability(adapter_version="codex/v1")
 
-        async def infer(self, task, *, model=None, effort=None):
+        async def infer(self, task, *, coding_agent=None, model=None, effort=None):
             return InferenceOutput(request_id=task.request_id, request_digest=task.digest,
                                    text="Remote answer", adapter_version="codex/v1")
 
@@ -522,9 +523,9 @@ async def test_slow_coding_dispatch_keeps_inference_live(store, remote_flow, mon
         def inference_capability(self):
             return InferenceCapability(adapter_version="codex/v1")
 
-        async def infer(self, task, *, model=None, effort=None):
+        async def infer(self, task, *, coding_agent=None, model=None, effort=None):
             if task.output_schema is not None:
-                return await NamingInference().infer(task)
+                return await NamingInference().infer(task, coding_agent=coding_agent)
             inferring.set()
             await infer_release.wait()
             return InferenceOutput(request_id=task.request_id, request_digest=task.digest,
@@ -561,11 +562,17 @@ async def test_slow_coding_dispatch_keeps_inference_live(store, remote_flow, mon
 async def test_utility_model_settings_apply_to_worker_inference_independently_of_coding_models(
     store, tmp_path, server_runtime, monkeypatch,
 ):
-    from app.domain.models import AgentModelSettings
+    from pydantic import SecretStr
+
+    from app.domain.models import AgentModelSettings, CodingBackend
     from app.persistence.settings import SettingsStore
 
     SettingsStore(store.database).update(
         {
+            "agy": AgentModelSettings(
+                model="gemini-4-neon", effort="high",
+                utility_model="gemini-flash", utility_effort=None,
+            ),
             "codex": AgentModelSettings(
                 model="gpt-6.1-sol", effort="high",
                 utility_model="gpt-6-luna", utility_effort="low",
@@ -574,25 +581,72 @@ async def test_utility_model_settings_apply_to_worker_inference_independently_of
         expected_revision=0,
     )
     server = server_runtime()
-    worker = WorkerRuntime(WorkerSettings(
-        worker_id="worker-1", worker_token="worker-secret", serve_ws_url="wss://unused",
-        worker_root=tmp_path / "worker", trusted_host_execution=True, execution_isolation="container",
-    ))
-    worker.initialize()
-    seen: list[tuple[str | None, str | None]] = []
+    codex_flow = store.flows.create_flow("owner/repo", 1, 42, coding_agent="codex")
+    unpinned_flow = store.flows.create_flow("owner/repo", 2, 42)
+    seen: list[tuple[str, str | None, str | None, str | None]] = []
 
-    async def capture_infer(task, *, model=None, effort=None):
-        seen.append((model, effort))
-        return InferenceOutput(
-            request_id=task.request_id, request_digest=task.digest,
-            text="Utility answer", adapter_version="codex/v1", model=model,
-        )
+    def make_worker(worker_id: str, allowed: tuple[CodingBackend, ...], *, execute: bool = True) -> WorkerRuntime:
+        runtime = WorkerRuntime(WorkerSettings(
+            worker_id=worker_id, worker_token=SecretStr("worker-secret"), serve_ws_url="wss://unused",
+            worker_root=tmp_path / worker_id, execute=execute, allowed_coding_agents=allowed,
+            trusted_host_execution=True, execution_isolation="container",
+        ))
+        runtime.initialize()
 
-    monkeypatch.setattr(worker, "infer", capture_infer)
-    async with connected(server, worker):
-        job = store.inference.enqueue_inference(request())
+        async def capture_infer(task, *, coding_agent=None, model=None, effort=None):
+            seen.append((worker_id, coding_agent, model, effort))
+            backend = coding_agent or runtime.coding_agent.backend
+            return InferenceOutput(
+                request_id=task.request_id, request_digest=task.digest,
+                text="Utility answer", adapter_version=f"{backend}/v1", model=model,
+            )
+
+        monkeypatch.setattr(runtime, "infer", capture_infer)
+        return runtime
+
+    # Multi-agent execute worker (rank-1: agy) follows Flow's codex and falls back to agy when absent.
+    multi = make_worker("worker-1", ("agy", "codex"))
+    async with connected(server, multi):
+        codex_job = store.inference.enqueue_inference(request(), flow_id=codex_flow.id)
         server.gateway.wake_all()
-        await settled(store, job, JobState.DONE)
-        assert seen == [("gpt-6-luna", "low")]
-        stored = store.jobs.get_job(job.id)
-        assert stored is not None and stored.result_payload["output"]["model"] == "gpt-6-luna"
+        await settled(store, codex_job, JobState.DONE)
+        unpinned_job = store.inference.enqueue_inference(request(), flow_id=unpinned_flow.id)
+        server.gateway.wake_all()
+        await settled(store, unpinned_job, JobState.DONE)
+        standalone_job = store.inference.enqueue_inference(request())
+        server.gateway.wake_all()
+        await settled(store, standalone_job, JobState.DONE)
+
+    assert seen == [
+        ("worker-1", "codex", "gpt-6-luna", "low"),
+        ("worker-1", "agy", "gemini-flash", None),
+        ("worker-1", "agy", "gemini-flash", None),
+    ]
+    stored_codex = store.jobs.get_job(codex_job.id)
+    assert stored_codex is not None
+    assert stored_codex.inference.coding_agent == "codex" and stored_codex.inference.backend == "codex/v1"
+    assert stored_codex.result_payload["output"]["model"] == "gpt-6-luna"
+
+    # With both fresh workers ready (worker-a sorts before worker-b by worker_id), codex Flow prefers worker-b.
+    seen.clear()
+    fallback_only = make_worker("worker-a", ("agy", "amp"))
+    infer_only = make_worker("worker-b", ("agy", "codex"), execute=False)
+    async with connected(server, fallback_only), connected(server, infer_only):
+        await wait_until(lambda: len([w for w in store.workers.list_workers() if w.inference is not None]) == 2)
+        preferred_job = store.inference.enqueue_inference(request(), flow_id=codex_flow.id)
+        server.gateway.wake_all()
+        await settled(store, preferred_job, JobState.DONE)
+    assert seen == [("worker-b", "codex", "gpt-6-luna", "low")]
+    workers_by_id = {w.worker_id: w for w in store.workers.list_workers()}
+    assert (not workers_by_id["worker-b"].execute
+            and workers_by_id["worker-b"].coding_agent == "agy"
+            and workers_by_id["worker-b"].allowed_coding_agents == ["agy", "codex"])
+
+    # When only worker-a (lacking codex) is ready, it falls back to its rank-1 backend (agy).
+    seen.clear()
+    async with connected(server, fallback_only):
+        await wait_until(lambda: [w.worker_id for w in store.workers.list_workers() if w.inference is not None] == ["worker-a"])
+        fallback_job = store.inference.enqueue_inference(request(), flow_id=codex_flow.id)
+        server.gateway.wake_all()
+        await settled(store, fallback_job, JobState.DONE)
+    assert seen == [("worker-a", "agy", "gemini-flash", None)]

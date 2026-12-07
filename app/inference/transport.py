@@ -25,13 +25,15 @@ from app.domain.inference_models import (
     InferenceOutput,
     InferenceTask,
 )
+from app.domain.models import CodingBackend
 
 
 class WorkerInference(Protocol):
-    """Worker-side inference execution with optional per-dispatch model overrides."""
+    """Worker-side inference execution with optional per-dispatch backend and model overrides."""
 
     async def infer(
-        self, task: InferenceTask, *, model: str | None = None, effort: str | None = None,
+        self, task: InferenceTask, *, coding_agent: CodingBackend | None = None,
+        model: str | None = None, effort: str | None = None,
     ) -> InferenceOutput: ...
 
 
@@ -95,7 +97,9 @@ class WorkerInferenceCallbacks:
 
     async def _run(self, call: InferenceRequest) -> InferenceResult:
         try:
-            output = await self.inference.infer(call.arguments, model=call.model, effort=call.effort)
+            output = await self.inference.infer(
+                call.arguments, coding_agent=call.coding_agent, model=call.model, effort=call.effort,
+            )
             return InferenceResult(
                 **result_header(call.message_id), method="worker.infer", output=output,
                 job_id=call.job_id, assignment_token=call.assignment_token,

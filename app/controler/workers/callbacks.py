@@ -315,8 +315,11 @@ class ServerCallbacks:
                 self.session.wake()
                 continue
             self.dispatch.rotate(flow_id)
-            request = ExecuteRequest.from_job(head.job, inputs.task, secret=inputs.secret,
-                                              model=inputs.model, effort=inputs.effort)
+            request = ExecuteRequest.from_job(
+                head.job, inputs.task, secret=inputs.secret,
+                model=inputs.model, effort=inputs.effort,
+                utility_model=inputs.utility_model, utility_effort=inputs.utility_effort,
+            )
             head.inputs = None
             head.awaiting_start = True
             self.routes.expect_reply(request, ExecuteResult, self.on_result)

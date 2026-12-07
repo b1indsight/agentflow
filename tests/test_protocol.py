@@ -333,7 +333,7 @@ def test_mixed_control_ack_and_business_have_independent_identities() -> None:
         [terminal_item, accept, history], control="heartbeat", **IDENTITY, ack=True, ack_id="c" * 32
     )
     parsed = parse_worker_message(json.dumps(data))
-    assert PROTOCOL_VERSION == 45
+    assert PROTOCOL_VERSION == 46
     assert isinstance(parsed.payload[0], ExecuteResult)
     assert parsed.payload[0].terminal() == terminal
     assert isinstance(parsed.payload[1], AcceptResultRequest)
@@ -458,10 +458,17 @@ def test_infer_only_registration_cannot_claim_coding_recovery() -> None:
     assert isinstance(ordinary, Register) and ordinary.execute and ordinary.coding_agent == "amp"
     mini = parse_worker_message(json.dumps({**data, "execute": False, "coding_agent": None}))
     assert isinstance(mini, Register) and not mini.execute and mini.coding_agent is None
+    native_infer = parse_worker_message(json.dumps({
+        **data, "execute": False, "coding_agent": "agy", "allowed_coding_agents": ["agy", "codex"],
+    }))
+    assert (isinstance(native_infer, Register) and not native_infer.execute
+            and native_infer.coding_agent == "agy" and native_infer.allowed_coding_agents == ["agy", "codex"])
     for value in (None, "claude-code", 1):
         with pytest.raises(ValidationError):
             parse_worker_message(json.dumps({**data, "coding_agent": value}))
     for fields in ({"recoveries": [{**IDENTITY, "state": "started"}]}, {"execute": "false"},
+                   {"coding_agent": None, "allowed_coding_agents": ["codex"]},
+                   {"coding_agent": "agy", "allowed_coding_agents": ["codex"]},
                    {"payload": [call("server.execution_started", IDENTITY)]}):
         with pytest.raises(ValidationError):
             parse_worker_message(json.dumps({**data, "execute": False, **fields}))

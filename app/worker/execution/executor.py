@@ -180,6 +180,8 @@ class WorkerExecutor:
                 raise VcsVerificationError("session", "existing PR requires the original session")
             model = assignment.model
             effort = assignment.effort
+            utility_model = assignment.utility_model
+            utility_effort = assignment.utility_effort
             capability = await self._credentials(secret, task.repo, assignment)
             binding = self.workspaces.lookup(task.repo, task.flow_id)
             if (binding.slot_id, binding.generation) != (assignment.workspace, assignment.generation):
@@ -202,7 +204,9 @@ class WorkerExecutor:
                 await self.workspaces.configure_git_identity(binding, capability.bot_login, capability.bot_user_id)
             receipt = self.workspaces.skill_receipt(binding)
             if not task.resume_session_id:
-                await self.workspaces.skills.install(workspace, task.task_content, agent, model, effort, receipt)
+                await self.workspaces.skills.install(
+                    workspace, task.task_content, agent, utility_model, utility_effort, receipt,
+                )
             skill_dirs = skill_link_dirs(workspace, receipt)
         except VcsVerificationError as error:
             return _vcs_failure(task.resume_session_id, "", error.stage, str(error))

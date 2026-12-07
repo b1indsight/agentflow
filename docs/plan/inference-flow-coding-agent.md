@@ -93,3 +93,9 @@ class WorkerInference(Protocol):
 3. **把首次编码前的 Skill 选择拆成控制端调度的独立 `JobKind.INFERENCE` 作业：** 共享 Skill 仓库快照与项目 `.agents/skills/` 冲突检查均归 Worker 本地持有（见[工作区 Skill 选择](../feature-walkthroughs/workspace-skills.md)），拆回控制端需新增跨端目录扫描协议或让控制端克隆仓库，复杂度远超收益。在现有 `AssignmentArguments` 携带 `utility_model` / `utility_effort` 可保持工作区所有权不变，并让 Skill 选择与同 Flow 的 Agent Worker 推理使用完全一致的后端与工具模型。
 
 ## 2. 方案变更记录
+
+### [001] 按批准方案实施（协议 v46）
+
+- 已完成 `resolve_inference_backend`、`choose_inference_worker(..., preferred_agent=...)`、`InferenceJob.coding_agent`、`InferenceRequest.coding_agent`、`AssignmentArguments.utility_model/utility_effort`、原生 `execute=False` Agent Worker 的 `Register` 后端上报与 `WorkerRuntime.infer` 授权路由，以及 `WorkerExecutor._code` 首次编码前 Skill 选择改用工具模型设置。
+- 实施细节：`WorkerRuntime.registered_coding_agent` 在 `execute=True` 时直接返回 `settings.coding_agent`，保证测试替身覆盖单个后端适配器时不会改变 Worker 的启动默认身份；`execute=False` 时仅原生编码后端（`codex`/`amp`/`agy`）上报 `coding_agent` 与 `allowed_coding_agents`，`BubCodingAgent` 仍上报 `None`。
+- 已同步更新[组件说明](../architecture/components.md)、[工作区 Skill 选择](../feature-walkthroughs/workspace-skills.md)、[部署说明](../deployment/README.md)与 [CHANGELOG](../../CHANGELOG.md)。验证、对照实验与限制记录在 PR 证据中。

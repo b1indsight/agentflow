@@ -602,6 +602,53 @@ async def test_first_new_assignment_without_a_source_ignores_previous_connection
         await wait_until(lambda: worker.executions[flow.id].state.load().acknowledged)
 
 
+@pytest.mark.parametrize("utility_model,utility_effort", [("gpt-6-luna", "low"), (None, None)])
+async def test_skill_selection_uses_utility_model_independently_of_coding_model(
+    store, remote_flow, skill_repository, monkeypatch, utility_model, utility_effort,
+):
+    from app.domain.models import CodingExecutionResult
+
+    optional = skill_repository / "database"
+    optional.mkdir()
+    (optional / "SKILL.md").write_text("---\nname: database\ndescription: Schema migrations\n---\n")
+    _git("add", ".", cwd=skill_repository)
+    _git("commit", "-m", "add optional skill", cwd=skill_repository)
+
+    settings = SettingsStore(store.database)
+    settings.update(
+        {
+            "codex": AgentModelSettings(
+                model="gpt-6.1-sol", effort="high",
+                utility_model=utility_model, utility_effort=utility_effort,
+            ),
+        },
+        expected_revision=0,
+    )
+    settings.set_value(TextSetting.SKILL_REPOSITORY, "owner/skills", expected=None)
+    flow, server, _, worker, agent = remote_flow
+    calls: list[tuple[str, str | None, str | None]] = []
+    start = agent.start
+
+    async def capture_start(task, cwd, *, output_schema=None, context=None, model=None, effort=None, **kwargs):
+        if context is None:
+            calls.append(("skills", model, effort))
+            return CodingExecutionResult(None, '{"skills":["database"]}', 0)
+        calls.append(("coding", model, effort))
+        assert (cwd / ".agents/skills/database").is_symlink()
+        return await start(task, cwd, output_schema=output_schema, context=context,
+                           model=model, effort=effort, **kwargs)
+
+    monkeypatch.setattr(agent, "start", capture_start)
+    async with remote_connection(server, worker):
+        await wait_until(lambda: store.flows.get_flow(flow.id).state is FlowState.REVIEW)
+        await wait_until(lambda: worker.executions[flow.id].state.load().acknowledged)
+
+    assert calls == [
+        ("skills", utility_model, utility_effort),
+        ("coding", "gpt-6.1-sol", "high"),
+    ]
+
+
 async def test_workspace_failure_retries_initialization_before_coding(store, remote_flow, monkeypatch):
     # A failed checkout must not start naming or coding; retry can reuse the reserved slot.
     flow, server, _, worker, agent = remote_flow

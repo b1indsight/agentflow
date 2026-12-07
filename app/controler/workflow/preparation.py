@@ -30,6 +30,8 @@ class ExecutionInputs:
     secret: AssignmentSecret | None = field(repr=False)
     model: str | None
     effort: str | None
+    utility_model: str | None = None
+    utility_effort: str | None = None
 
 
 class AttemptTaskUnavailable(Exception):

@@ -27,8 +27,9 @@ from app.domain.inference_policy import (
     MAX_INFERENCE_ATTEMPTS,
     choose_inference_worker,
     plan_inference_attempt,
+    resolve_inference_backend,
 )
-from app.domain.models import DeliveryState, Flow, Job, JobState, WorkerRecord
+from app.domain.models import CodingBackend, DeliveryState, Flow, Job, JobState, WorkerRecord
 from app.domain.recovery_policy import (
     RECOVERY_BLOCKED,
     JobRecoveryFacts,
@@ -152,6 +153,7 @@ class AssignmentStore(Repository):
                 f"SELECT * FROM jobs WHERE state='queued' AND kind='inference' AND {WRITABLE_JOB_SQL} ORDER BY created_at,id",
             ).fetchall()
         inference = InferenceStore(self._db)
+        attempts = AttemptStore(self._db)
         for job in pending:
             call = required(job.inference)
             if inference.inference_needs_cancel(job.id):
@@ -162,12 +164,16 @@ class AssignmentStore(Repository):
             if isinstance(attempt, InferenceFailure):
                 inference.settle_inference(job, attempt)
                 continue
+            source_attempt = attempts.get_attempt(job.attempt_id) if job.attempt_id is not None else None
+            flow_agent = source_attempt.coding_agent if source_attempt is not None else None
             candidates = available if job.flow_id is None else [
                 w for w in available if (w.worker_id, w.connection_epoch, job.flow_id) not in blocked_flows
             ]
-            chosen = choose_inference_worker(call, attempt, candidates)
+            chosen = choose_inference_worker(call, attempt, candidates, preferred_agent=flow_agent)
             if chosen is not None and chosen.worker_id == worker_id:
-                return self._claim_job(job.id, worker_id, token, connection_epoch, attempt)
+                return self._claim_job(
+                    job.id, worker_id, token, connection_epoch, attempt, flow_coding_agent=flow_agent,
+                )
         return None
 
     def _assign_coding(self, worker_id: str, token: str, connection_epoch: str, now: datetime) -> Job | None:
@@ -232,7 +238,8 @@ class AssignmentStore(Repository):
             return None
 
     def _claim_job(self, job_id: int, worker_id: str, token: str, epoch: str,
-                   current_task: InferenceTask | None, *, flow: Flow | None = None) -> Job | None:
+                   current_task: InferenceTask | None, *, flow: Flow | None = None,
+                   flow_coding_agent: CodingBackend | None = None) -> Job | None:
         """Commit ownership and the authorized-attempt count under the allocator's locks."""
         now = self._db.now()
         candidate = required(JobStore(self._db).get_job(job_id))
@@ -250,9 +257,17 @@ class AssignmentStore(Repository):
                     "SELECT * FROM workers WHERE worker_id=%s AND repository IS NULL", (worker_id,),
                 ).fetchone()
                 assert worker is not None and worker.inference is not None
+                selected_agent = resolve_inference_backend(
+                    worker.coding_agent, worker.allowed_coding_agents, flow_coding_agent,
+                )
+                backend = (
+                    worker.inference.adapter_version
+                    if selected_agent is None or selected_agent == worker.coding_agent
+                    else f"{selected_agent}/v1"
+                )
                 inference = inference.model_copy(update={
                     "current_task": current_task,
-                    "assignment_epoch": epoch, "backend": worker.inference.adapter_version,
+                    "assignment_epoch": epoch, "coding_agent": selected_agent, "backend": backend,
                     "next_attempt_at": None,
                 })
                 workspace, generation = worker.workspace, worker.generation

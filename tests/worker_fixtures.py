@@ -23,7 +23,7 @@ class NamingInference:
     def inference_capability(self):
         return InferenceCapability(adapter_version="codex/v1")
 
-    async def infer(self, task, *, model=None, effort=None):
+    async def infer(self, task, *, coding_agent=None, model=None, effort=None):
         return InferenceOutput(
             request_id=task.request_id, request_digest=task.digest, adapter_version="codex/v1",
             text='{"title":"Implement task","branch_slug":"feat/implement-task"}',

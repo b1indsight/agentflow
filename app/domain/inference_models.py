@@ -8,6 +8,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
 
+from app.domain.attempts import CodingBackend
 from app.domain.json import strict_json
 
 MAX_INPUT_BYTES = 128_000
@@ -159,6 +160,7 @@ class InferenceJob(InferenceModel):
     excluded_workers: frozenset[str] = frozenset()
     next_attempt_at: datetime | None = None
     assignment_epoch: str | None = None
+    coding_agent: CodingBackend | None = None
     backend: AdapterVersion | None = None
     source_attempt_id: int | None = None
     context_digest: str | None = None

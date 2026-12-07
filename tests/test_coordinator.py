@@ -116,7 +116,8 @@ async def finish_naming_and_claim(store, subject, initial, worker, token, epoch)
         response = InferenceResult(
             **result_header(call.request_id), method="worker.infer", job_id=naming.id,
             assignment_token="naming", output=InferenceOutput(
-                request_id=call.request_id, request_digest=call.digest, adapter_version="codex/v1",
+                request_id=call.request_id, request_digest=call.digest,
+                adapter_version=naming.inference.backend,
                 text=json.dumps({"title": "Task title", "branch_slug": "feat/implement-task"}),
             ),
         )
@@ -179,14 +180,24 @@ async def test_assignment_selects_coding_default_without_inference_capability(st
     assert store.workers.list_workers()[0].inference is None
     SettingsStore(store.database).update(
         {
-            "codex": AgentModelSettings(model="codex-selected", effort="ultra"),
-            "amp": AgentModelSettings(model="openai/gpt-6.1-sol", effort="low"),
+            "codex": AgentModelSettings(
+                model="codex-selected", effort="ultra", utility_model="codex-fast", utility_effort="low",
+            ),
+            "amp": AgentModelSettings(
+                model="openai/gpt-6.1-sol", effort="low", utility_model="openai/gpt-6-mini", utility_effort=None,
+            ),
             "agy": AgentModelSettings(model="gemini-4-neon", effort="high"),
         }, expected_revision=0,
     )
     assignment = await subject.initialize_execution(job, "worker-a", "token", "epoch")
     assert isinstance(assignment, ExecutionInputs) and assignment.model == expected
     assert assignment.task.model_dump().get("coding_agent") == (agent_type if allowed else None)
+    expected_utility = {
+        "codex": ("codex-fast", "low"),
+        "amp": ("openai/gpt-6-mini", None),
+        "agy": (None, None),
+    }[agent_type]
+    assert (assignment.utility_model, assignment.utility_effort) == expected_utility
     SettingsStore(store.database).update(
         {
             "codex": AgentModelSettings(model="new-codex", effort="high"),
@@ -194,6 +205,7 @@ async def test_assignment_selects_coding_default_without_inference_capability(st
         }, expected_revision=1,
     )
     assert assignment.model == expected and assignment.effort == effort
+    assert (assignment.utility_model, assignment.utility_effort) == expected_utility
     assert all(item.coding_agent == "codex" for item in store.workers.list_workspaces("worker-a"))
 
 
