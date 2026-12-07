@@ -1303,12 +1303,18 @@ for (const width of [1440, 390]) {
       boardReads,
     );
     const search = page.getByRole("combobox", { name: "搜索任务与筛选条件" });
+    // Let the board restore card focus before interacting with the mobile search panel.
+    await expect(
+      page.getByRole("button", { name: /模型设置导航回归/ }),
+    ).toBeFocused();
     await search.fill("unsubmitted search draft");
-    if (width === 390)
+    if (width === 390) {
+      await expect(page.getByRole("status")).toContainText("没有匹配项");
       await page
         .locator(".mobile-stages")
         .getByRole("button", { name: /待处理/ })
         .click();
+    }
     await page.getByRole("link", { name: "设置", exact: true }).click();
     await page.getByRole("button", { name: "返回看板" }).click();
     await expect(search).toHaveValue("unsubmitted search draft");

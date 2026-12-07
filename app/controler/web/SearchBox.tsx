@@ -35,7 +35,7 @@ export function SearchBox({
   onQuery: (value: string) => void;
 }) {
   const [draft, setDraft] = useState(query),
-    [open, setOpen] = useState(false),
+    [panel, setPanel] = useState<"open" | "closed" | "empty">("closed"),
     [active, setActive] = useState(-1),
     [page, setPage] = useState(0),
     [caret, setCaret] = useState(query.length),
@@ -92,7 +92,7 @@ export function SearchBox({
             : [];
   const parsed = parseSearch(draft, repos);
   const predictions: (Suggestion | FlowSummary)[] = [];
-  if (open && draft.trim() && parsed.ok) {
+  if (panel !== "closed" && draft.trim() && parsed.ok) {
     for (const flow of flows) {
       if (matchesSearch(parsed.query, flow)) predictions.push(flow);
       if (predictions.length === PAGE) break;
@@ -103,10 +103,17 @@ export function SearchBox({
   const pages = Math.max(1, Math.ceil(options.length / PAGE)),
     safePage = Math.min(page, pages - 1);
   const suggestions = options.slice(safePage * PAGE, (safePage + 1) * PAGE);
-  const expanded = open && !composing.current && suggestions.length > 0;
+  const expanded =
+    panel === "open" && !composing.current && suggestions.length > 0;
+  const showEmpty =
+    panel !== "closed" &&
+    !suggestions.length &&
+    !error &&
+    !composing.current &&
+    Boolean(draft.trim());
   const choose = (suggestion: Suggestion | FlowSummary) => {
     if ("id" in suggestion) {
-      setOpen(false);
+      setPanel("closed");
       setActive(-1);
       onFlow(suggestion.id);
       return;
@@ -120,7 +127,7 @@ export function SearchBox({
     setActive(-1);
     setPage(0);
     setError("");
-    setOpen(suggestion.value.endsWith(":"));
+    setPanel(suggestion.value.endsWith(":") ? "open" : "closed");
     requestAnimationFrame(() => {
       input.current?.focus();
       input.current?.setSelectionRange(nextCaret, nextCaret);
@@ -130,12 +137,12 @@ export function SearchBox({
     const parsed = parseSearch(draft, repos);
     if (!parsed.ok) {
       setError(parsed.error);
-      setOpen(false);
+      setPanel("closed");
       return;
     }
     onQuery(draft.trim());
     setError("");
-    setOpen(false);
+    setPanel("closed");
     setActive(-1);
   };
   useEffect(() => {
@@ -149,7 +156,8 @@ export function SearchBox({
       className="unified-search"
       onBlur={(event) => {
         if (!event.currentTarget.contains(event.relatedTarget)) {
-          setOpen(false);
+          // Keep the mobile board still between pointer-down (blur) and click.
+          setPanel(showEmpty ? "empty" : "closed");
           setActive(-1);
         }
       }}
@@ -174,7 +182,7 @@ export function SearchBox({
           className="query-input"
           placeholder="搜索任务，或输入 repo:、status: 等筛选条件…"
           value={draft}
-          onFocus={() => setOpen(true)}
+          onFocus={() => setPanel("open")}
           onSelect={(event) => {
             const next = event.currentTarget.selectionStart ?? draft.length;
             if (next !== caret) {
@@ -185,7 +193,7 @@ export function SearchBox({
           }}
           onCompositionStart={() => {
             composing.current = true;
-            setOpen(false);
+            setPanel("closed");
           }}
           onCompositionEnd={(event) => {
             composing.current = false;
@@ -194,12 +202,12 @@ export function SearchBox({
               event.currentTarget.selectionStart ??
                 event.currentTarget.value.length,
             );
-            setOpen(true);
+            setPanel("open");
           }}
           onChange={(event) => {
             setDraft(event.target.value);
             setCaret(event.target.selectionStart ?? event.target.value.length);
-            setOpen(true);
+            setPanel("open");
             setActive(-1);
             setPage(0);
             setError("");
@@ -212,10 +220,10 @@ export function SearchBox({
             )
               return;
             if (event.key === "Escape") {
-              if (open) {
+              if (panel !== "closed") {
                 event.preventDefault();
                 event.stopPropagation();
-                setOpen(false);
+                setPanel("closed");
                 setActive(-1);
               }
               return;
@@ -226,7 +234,7 @@ export function SearchBox({
             ) {
               event.preventDefault();
               event.stopPropagation();
-              setOpen(true);
+              setPanel("open");
               setActive((before) =>
                 event.key === "ArrowDown"
                   ? (before + 1) % suggestions.length
@@ -324,8 +332,12 @@ export function SearchBox({
           </div>
         </div>
       )}
-      {open && !expanded && !error && !composing.current && draft.trim() && (
-        <div className="query-empty" role="status">
+      {showEmpty && (
+        <div
+          className="query-empty"
+          role="status"
+          data-blurred={panel === "empty" || undefined}
+        >
           已加载的 Flow 中没有匹配项
         </div>
       )}

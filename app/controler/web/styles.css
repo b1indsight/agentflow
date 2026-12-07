@@ -778,6 +778,9 @@ svg {
   color: var(--muted);
   font-size: var(--text-control);
 }
+.query-empty[data-blurred] {
+  display: none;
+}
 .query-option {
   display: flex;
   align-items: center;
@@ -2821,6 +2824,11 @@ pre code {
     grid-row: 2;
     margin: 0;
     display: block;
+  }
+  .bar-filters .query-empty {
+    position: static;
+    display: block;
+    box-shadow: none;
   }
   .bar-status {
     display: grid;
