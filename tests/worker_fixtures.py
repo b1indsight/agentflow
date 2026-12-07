@@ -70,5 +70,5 @@ def server_callbacks(runtime, worker_id, epoch):
                           inference=None),
         session=Session(Socket(), parse=parse_worker_input, make_ack=control_ack, epoch=epoch),
         database=runtime.database,
-        results=runtime.results, notify_jobs=runtime.gateway.wake_all,
+        results=runtime.results,
     )

@@ -310,7 +310,6 @@ async def update_worker_agent(request: Request, body: UpdateWorkerAgentRequest) 
         raise ConsoleFailure("settings_conflict") from error
     except ValueError as error:
         raise ConsoleFailure("unsupported_worker_agent", 422) from error
-    runtime.gateway.wake_all()
     return await worker_agents(request)
 
 

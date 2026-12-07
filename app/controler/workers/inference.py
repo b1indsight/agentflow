@@ -35,14 +35,14 @@ class WorkerInferenceSlot:
     def __init__(
         self, register: Register, epoch: str, database: Database, results: ResultApplication,
         dispatch: DispatchQueue, routes: Dispatcher[WorkerMessageUnion], send: Callable[[InferenceRequest], Awaitable[bool]],
-        send_cancel: Callable[[CancelJob], Awaitable[bool]], notify_jobs: Callable[[], None],
+        send_cancel: Callable[[CancelJob], Awaitable[bool]],
         blocked_flows: Callable[[], set[tuple[str, str, int]]],
     ) -> None:
         self.register, self.epoch = register, epoch
         self.jobs, self.assignments = JobStore(database), AssignmentStore(database)
         self.inference, self.settings = InferenceStore(database), SettingsStore(database)
         self.results, self.routes = results, routes
-        self.send, self.send_cancel, self.notify_jobs = send, send_cancel, notify_jobs
+        self.send, self.send_cancel = send, send_cancel
         self.blocked_flows = blocked_flows
         self.dispatch = dispatch
         self.request: InferenceRequest | None = None
@@ -142,7 +142,6 @@ class WorkerInferenceSlot:
         self.routes.forget_reply(item.reply_to)
         if self.current is current:
             self._finish(current)
-        self.notify_jobs()
 
     async def _inference_rejected(self, request: InferenceRequest, reason: str) -> None:
         """A rejected request or malformed reply ends the slot as an invalid provider response."""

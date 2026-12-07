@@ -72,7 +72,6 @@ def console_runtime(store):
         conversations=SimpleNamespace(read=AsyncMock()),
         worker_sessions=set(),
         request_skill_sync=Mock(),
-        gateway=SimpleNamespace(wake_all=Mock()),
     )
 
 

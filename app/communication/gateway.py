@@ -65,7 +65,8 @@ class Gateway[Incoming: Message, Outgoing: Message]:
             async with session.driving():
                 with session.handling():
                     await routes.opened()
-                session.route_with(routes.route)
+                # A processed message can make work eligible on another connection.
+                session.route_with(routes.route, on_handled=self.wake_all)
                 while True:
                     with session.handling():
                         await routes.prepare()

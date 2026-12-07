@@ -113,7 +113,7 @@ async def test_demand_concurrent_dispatch_stop_and_result_isolate_workspaces(
         session.start()
         callbacks = ServerCallbacks(
             subject, worker_id="worker-a", register=register, session=session,
-            database=store.database, results=subject.results, notify_jobs=peers.wake_all,
+            database=store.database, results=subject.results,
             heartbeat_interval=0.05, heartbeat_timeout=10, poll_interval=0.02,
         )
         try:
@@ -241,7 +241,7 @@ async def test_provision_failure_does_not_disconnect_other_workspaces(
         session.start()
         callbacks = ServerCallbacks(
             subject, worker_id="worker-a", register=register, session=session,
-            database=store.database, results=subject.results, notify_jobs=peers.wake_all,
+            database=store.database, results=subject.results,
             heartbeat_interval=0.05, heartbeat_timeout=10, poll_interval=0.02,
         )
         if failure == "filesystem_error":

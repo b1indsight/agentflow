@@ -36,7 +36,7 @@ async def test_initialization_does_not_block_other_flows(server_runtime):
 
     coordinator.initialize_execution = initialize
     enqueue = Mock()
-    coordinator.claim_executions("worker", "epoch", 15, lambda: (), enqueue, Mock(), Mock())
+    coordinator.claim_executions("worker", "epoch", 15, lambda: (), enqueue, Mock())
     pending = coordinator.claims["worker", "epoch"].pending
     first, second = (task for _, task in pending.values())
     await second
@@ -68,7 +68,7 @@ async def test_reservations_renew_during_initialization_and_queue_wait_without_a
 
     coordinator.assignments.heartbeat_assignment = heartbeat
     coordinator.initialize_execution = initialize
-    coordinator.claim_executions("worker", "epoch", 0.01, lambda: tuple(waiting), enqueue, Mock(), Mock())
+    coordinator.claim_executions("worker", "epoch", 0.01, lambda: tuple(waiting), enqueue, Mock())
     try:
         await asyncio.wait_for(renewed.wait(), 2)
         release.set()
@@ -188,7 +188,7 @@ async def test_cancelling_preparation_joins_capability_io(store, pending_revisio
     signer = Installation.create_push_capability
     monkeypatch.setattr(Installation, "create_push_capability", blocked)
     assert store.assignments.requeue_assignment(job.id, "worker-a", "token", "epoch")
-    coordinator.claim_executions("worker-a", "epoch", 0.01, lambda: (), Mock(), Mock(), Mock())
+    coordinator.claim_executions("worker-a", "epoch", 0.01, lambda: (), Mock(), Mock())
     closing = None
     try:
         await asyncio.wait_for(entered.wait(), 2)
@@ -197,12 +197,12 @@ async def test_cancelling_preparation_joins_capability_io(store, pending_revisio
             assert store.assignments.requeue_assignment(job.id, "worker-a", claimed.assignment_token, "epoch")
             enqueued = asyncio.Event()
             monkeypatch.setattr(Installation, "create_push_capability", signer)
-            coordinator.claim_executions("worker-a", "epoch", 0.01, lambda: (), lambda *_: enqueued.set(), Mock(), Mock())
+            coordinator.claim_executions("worker-a", "epoch", 0.01, lambda: (), lambda *_: enqueued.set(), Mock())
             await asyncio.wait_for(enqueued.wait(), 2)
             await asyncio.wait_for(cleaning.wait(), 2)
             release.set()
             await asyncio.wait_for(ended.wait(), 2)
-            coordinator.claim_executions("worker-a", "epoch", 0.01, lambda: (), Mock(), Mock(), Mock())
+            coordinator.claim_executions("worker-a", "epoch", 0.01, lambda: (), Mock(), Mock())
         else:
             closing = asyncio.create_task(coordinator.close_claims("worker-a", "epoch"))
             await asyncio.wait_for(cleaning.wait(), 2)
