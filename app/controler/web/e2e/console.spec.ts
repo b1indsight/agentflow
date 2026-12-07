@@ -430,7 +430,7 @@ test("workspace diff shares the PR row and links the repository", async ({
   snapshot = { added: 0, deleted: 0, modified: 0 };
   const indicator = header.getByRole("button", { name: /工作区/ });
   await refreshWorkspace(page);
-  await expect(indicator).toHaveText("+0−0~0");
+  await expect(indicator).toHaveCount(0);
   await header.screenshot({
     path: "../../../.amp/in/artifacts/workspace-diff-clean.png",
   });

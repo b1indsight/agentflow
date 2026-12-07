@@ -26,6 +26,7 @@ export function WorkspaceDiff({
       </button>
     );
   const total = counts.added + counts.deleted + counts.modified;
+  if (total === 0) return null;
   const label = `工作区差异：新增 ${counts.added} 行，删除 ${counts.deleted} 行，修改 ${counts.modified} 行`;
   const values = [counts.added, counts.deleted, counts.modified];
   const colors = ["added", "deleted", "modified"];
@@ -49,7 +50,6 @@ export function WorkspaceDiff({
         fill="none"
         strokeWidth="3"
       >
-        {!total && <circle cx="10" cy="10" r="7.5" stroke="currentColor" />}
         {values.map((value, i) => {
           if (!value) return null;
           const start = offset;
