@@ -16,6 +16,7 @@ from app.contracts.protocol import (
     Failed,
     FlowArchived,
     FlowToolRequest,
+    FlowToolResponse,
     Register,
     Registered,
     WorkspaceInitTask,
@@ -221,6 +222,17 @@ def test_method_contract_round_trip_and_direction(
     assert parsed.payload[0].method == item["method"]
     with pytest.raises(ValidationError):
         other(parsed.model_dump_json())
+
+
+def test_server_payload_decodes_each_item_to_its_concrete_model() -> None:
+    # The server can batch a new assignment with a reply to a worker's Flow call.
+    assignment = call("worker.execute", {**IDENTITY, **LOCATION, "flow_id": 3, "task": TASK})
+    reply = result("flow.open_pr", call_id="call-1",
+                   result={"status": "prepared", "head_sha": "abc", "delivery_version": 1})
+    reply["reply_to"] = "c" * 32
+    first, second = parse_server_message(json.dumps(message([assignment, reply]))).payload
+    assert isinstance(first, ExecuteRequest)
+    assert isinstance(second, FlowToolResponse)
 
 
 def test_assignment_secret_remains_wire_only_and_flow_identity_is_checked() -> None:

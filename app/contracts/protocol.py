@@ -832,6 +832,8 @@ type WorkerPayload = Annotated[
     ],
     Field(discriminator="type"),
 ]
+# Shared by server senders and the worker's wire parser. Each payload item
+# selects its concrete request or result model independently within a message.
 type ServerPayload = Annotated[
     Annotated[WorkerCalls, Field(discriminator="method")]
     | Annotated[
