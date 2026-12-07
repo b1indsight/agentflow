@@ -87,7 +87,6 @@ class ServerCallbacks:
         session: Session[WorkerMessageUnion, ServerMessageUnion],
         database: Database,
         results: ResultApplication,
-        notify_jobs: Callable[[], None],
         heartbeat_interval: float = 15.0,
         heartbeat_timeout: float = 45.0,
         poll_interval: float = 2.0,
@@ -103,7 +102,7 @@ class ServerCallbacks:
         self.blocked_inference_flows = blocked_inference_flows or self.occupied_flows
         self._last_dispatch_was_inference = False
         self.coordinator, self.results = coordinator, results
-        self.notify_jobs, self.metrics = notify_jobs, metrics
+        self.metrics = metrics
         self.heartbeat_timeout = heartbeat_timeout
         self.session.drain_timeout = heartbeat_timeout
         self.poll_interval = poll_interval
@@ -136,7 +135,7 @@ class ServerCallbacks:
         )
         self.inference_slot = WorkerInferenceSlot(
             self.register, self.epoch, self.database, self.results, self.dispatch, routes, self._send,
-            self.session.send, self.notify_jobs, self.blocked_inference_flows,
+            self.session.send, self.blocked_inference_flows,
         )
         self.worker_jobs = WorkerJobSource(
             WorkerJobStore(self.database), self.worker_id, self.epoch, self.dispatch, routes,
@@ -222,7 +221,7 @@ class ServerCallbacks:
             try:
                 self.coordinator.claim_executions(
                     self.worker_id, self.epoch, self.heartbeat_interval, self.dispatch.waiting_jobs, self.dispatch.add,
-                    self.session.wake, self.notify_jobs,
+                    self.session.wake,
                 )
             except PreparationStale as error:
                 raise ProtocolViolation(str(error)) from error
@@ -464,15 +463,13 @@ class ServerCallbacks:
             await self.results.apply(job.id)
             if self.is_stopping(job.id):
                 return
-        if await self._accept_result(item):
-            if self.matches_current(job.id, item.arguments.assignment_token):
-                self.routes.forget_reply(execution_call_id(job.id, item.arguments.assignment_token))
-                entry = self.dispatch.executions[job.id, item.arguments.assignment_token]
-                if entry.stop is None:
-                    self.dispatch.remove(entry)
-                else:
-                    entry.job = None  # A stop registered during the write still owns its receipt.
-            self.notify_jobs()
+        if await self._accept_result(item) and self.matches_current(job.id, item.arguments.assignment_token):
+            self.routes.forget_reply(execution_call_id(job.id, item.arguments.assignment_token))
+            entry = self.dispatch.executions[job.id, item.arguments.assignment_token]
+            if entry.stop is None:
+                self.dispatch.remove(entry)
+            else:
+                entry.job = None  # A stop registered during the write still owns its receipt.
 
     async def on_stopped(self, item: StopResult, message: WorkerMessageUnion) -> None:
         receipt = item.result
@@ -500,7 +497,6 @@ class ServerCallbacks:
             entry = self.dispatch.executions.get((receipt.job_id, receipt.assignment_token))
             if entry is not None:
                 self.dispatch.remove(entry)
-            self.notify_jobs()
             return
         self.dispatch.stopping(stop).receipt = item
 
@@ -530,7 +526,6 @@ class ServerCallbacks:
                 self.routes.forget_reply(execution_call_id(fence.job_id, fence.assignment_token))
             self.routes.forget_reply(stop_call_id(fence))
             self.dispatch.remove(entry)
-            self.notify_jobs()
 
     async def on_error(self, error: ValidationErrorResult,
                        message: WorkerMessageUnion | RejectedMessage) -> None:
@@ -576,7 +571,6 @@ class ServerCallbacks:
                     else:
                         entry.job = None
                         entry.awaiting_start = False
-                    self.notify_jobs()
                     return
             if self.replies.was_rejected(error) or (
                 error.method == "worker.stop"
@@ -731,7 +725,6 @@ class ServerCallbacks:
                 return None
 
             await self._send_recovery_rejection(job.id, "unstarted assignment abandoned")
-            self.notify_jobs()
             return None
 
         if (

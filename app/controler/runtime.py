@@ -174,7 +174,6 @@ class ServerRuntime:
                 session=session,
                 database=self.database,
                 results=self.results,
-                notify_jobs=self.gateway.wake_all,
                 heartbeat_interval=self.settings.worker_heartbeat_interval,
                 heartbeat_timeout=self.settings.worker_heartbeat_timeout,
                 poll_interval=self.settings.worker_poll_interval,
@@ -251,8 +250,6 @@ class ServerRuntime:
                         requeued,
                         failed,
                     )
-                if failed:
-                    self.gateway.wake_all()
             except Exception:  # noqa: BLE001 -- keep periodic recovery alive after operational errors
                 logger.exception("assignment recovery sweep failed; retrying next sweep")
 

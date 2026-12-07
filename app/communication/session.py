@@ -69,6 +69,7 @@ class Session[Incoming: Message, Outgoing: Message]:
         self._inbox: deque[tuple[Incoming | Ready, int, int]] = deque()
         self._reject: Callable[[RejectedMessage], Ready] | None = None
         self._route: Callable[[Incoming], Reaction] | None = None
+        self._on_handled: Callable[[], None] | None = None
         self._reactions = Reactions(self._reaction_done)
         self.drain_timeout = 30.0
         self._ready = asyncio.Event()
@@ -167,11 +168,12 @@ class Session[Incoming: Message, Outgoing: Message]:
         self._woken = True
         self._ready.set()
 
-    def route_with(self, route: Callable[[Incoming], Reaction]) -> None:
+    def route_with(self, route: Callable[[Incoming], Reaction], *, on_handled: Callable[[], None]) -> None:
         """Start dispatch after opening the connection, including inputs buffered during setup."""
         if self._route is not None:
             raise RuntimeError("message dispatcher already configured")
         self._route = route
+        self._on_handled = on_handled
         while self._inbox:
             self._accept(*self._inbox.popleft())
 
@@ -186,6 +188,8 @@ class Session[Incoming: Message, Outgoing: Message]:
     def _reaction_done(self, task: asyncio.Task[None]) -> None:
         if not task.cancelled():
             error = task.exception()
+            if error is None and self._on_handled is not None:
+                self._on_handled()
             if self._fault is None:
                 self._fault = error
         elif not self._closed and self._fault is None:

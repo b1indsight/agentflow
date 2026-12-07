@@ -28,6 +28,39 @@ class ClosingSocket(Socket):
             raise self.error
 
 
+async def test_message_completion_wakes_another_worker(monkeypatch):
+    # A worker finishing a message can release work for a peer already waiting in poll.
+    gateway = Gateway[Packet, Packet]()
+    idle = make_session(Socket())
+    awakened = asyncio.Event()
+    monkeypatch.setattr(idle, "wake", awakened.set)
+    await gateway.register("idle", idle, Dispatcher(), replace=False)
+    socket = Socket()
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class Callbacks:
+        def bind(self, routes):
+            routes.configure(opened=AsyncMock(), message_scope=lambda _: nullcontext(),
+                             unmatched_reply=AsyncMock(), validation_error=AsyncMock(), unrouted=self.handle)
+
+        async def handle(self, item, message):
+            entered.set()
+            await release.wait()
+
+    serving = asyncio.create_task(gateway.serve("busy", make_session(socket), Callbacks(), replace=False))
+    try:
+        socket.incoming.put_nowait(packet(event()).model_dump_json())
+        await asyncio.wait_for(entered.wait(), 1)
+        assert not awakened.is_set()
+        release.set()
+        await asyncio.wait_for(awakened.wait(), 1)
+    finally:
+        release.set()
+        serving.cancel()
+        await asyncio.gather(serving, return_exceptions=True)
+        await gateway.close()
+
+
 async def test_superseded_candidate_stays_rejected_after_newest_connection_exits():
     # B waits on A's slow close while C overtakes B; even C exiting cannot revive B.
     gateway = Gateway[Packet, Packet]()

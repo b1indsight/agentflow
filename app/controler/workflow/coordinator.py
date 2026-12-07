@@ -96,7 +96,7 @@ class JobCoordinator:
 
     def claim_executions(
         self, worker: str, epoch: str, heartbeat_interval: float, queued: Callable[[], tuple[Job, ...]],
-        enqueue: Callable[[Job, ExecutionInputs], object], wake: Callable[[], None], notify_jobs: Callable[[], None],
+        enqueue: Callable[[Job, ExecutionInputs], object], wake: Callable[[], None],
     ) -> None:
         """Start initialization outside the connection driver; renew reservations through dispatch."""
         connection = self.claims.setdefault((worker, epoch), ConnectionClaims())
@@ -115,7 +115,7 @@ class JobCoordinator:
             if claimed is None:
                 break
             task = asyncio.create_task(self._initialize_and_enqueue(
-                connection, claimed, worker, token, epoch, enqueue, notify_jobs,
+                connection, claimed, worker, token, epoch, enqueue,
             ))
             connection.pending[token] = (claimed, task)
             task.add_done_callback(lambda _: wake())
@@ -156,7 +156,6 @@ class JobCoordinator:
     async def _initialize_and_enqueue(
         self, connection: ConnectionClaims, job: Job, worker: str, token: str, epoch: str,
         enqueue: Callable[[Job, ExecutionInputs], object],
-        notify_jobs: Callable[[], None],
     ) -> None:
         try:
             inputs = await self.initialize_execution(job, worker, token, epoch)
@@ -174,7 +173,6 @@ class JobCoordinator:
                 self.assignments.requeue_assignment(job.id, worker, token, epoch)
             elif self.assignments.finish_assignment(job.id, worker, token, inputs, epoch):
                 emit_hook(self.plugins, "on_job_finished", job=job, state=inputs, flow=None)
-            notify_jobs()
         else:
             enqueue(job, inputs)
         del connection.pending[token]
