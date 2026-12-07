@@ -53,3 +53,5 @@ agentflow flow show 42
 早期计划把评审修订称作 M2。今天的行为见[评审走查](../feature-walkthroughs/review.md)，当时的设计取舍与真实服务验收项保留在[功能记录](../plan/m2-review-resolution.md)。其他功能的提案和修订历史也保留在[计划目录](../plan/README.md)。
 
 维护这些文档时，按[项目工作流](https://github.com/b1indsight/skills/blob/d56afec6c820b33a0ab44673aa280d0fb820603a/plan-first-workflow/references/feature-record.md)选择落点：模块职责、依赖或数据归属变化，更新架构文章；用户能观察到的行为变化，更新对应走查及其行为测试链接。一次变更的提案与取舍留在原功能记录，不把它当成已经上线的行为。
+
+关于取消后的执行与资源回收，见[一次执行怎样停止，工作区何时释放](stops.md)。
