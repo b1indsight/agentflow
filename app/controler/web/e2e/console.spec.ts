@@ -442,23 +442,22 @@ test("workspace diff shares the PR row and links the repository", async ({
   });
   snapshot = null;
   await refreshWorkspace(page);
-  await expect(indicator).toHaveText("分支差异");
-  await indicator.click();
-  await expect(indicator).toHaveText("+0−0~2");
+  await expect(indicator).toHaveCount(0);
 });
 
 test("an open diff refreshes only on confirmed review entry", async ({
   page,
 }) => {
+  const counts = { added: 1, deleted: 0, modified: 0 };
   let current: FlowDetail = {
     ...blockedFlow,
     ...flow,
+    workspace_diff: counts,
     phase: "review",
     lifecycle: "review",
   };
   await mockFlows(page, () => [current]);
   const reads: string[] = [];
-  const counts = { added: 1, deleted: 0, modified: 0 };
   await page.route("**/workspace-diff*", (route) => {
     reads.push(new URL(route.request().url()).search);
     return route.fulfill({
@@ -480,7 +479,7 @@ test("an open diff refreshes only on confirmed review entry", async ({
     await expect(page.locator(".detail-head h1")).toHaveText(current.title!);
   }
   await page.goto("/#flow/42/conversation");
-  await page.getByRole("button", { name: /工作区差异|分支差异/ }).click();
+  await page.getByRole("button", { name: /工作区差异/ }).click();
   await page.getByRole("button", { name: "相对 base" }).click();
   const search = page.getByRole("searchbox", { name: "搜索文件名" });
   await expect(page.locator(".workspace-diff-card .diff-code")).toHaveText(

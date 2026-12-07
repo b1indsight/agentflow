@@ -1051,9 +1051,9 @@ function DetailPanel({
                     PR #{flow.pr_number} ↗
                   </a>
                 )}
-                {!flow.history_only && (
+                {!flow.history_only && freshFlow?.workspace_diff && (
                   <WorkspaceDiff
-                    counts={liveCounts ?? freshFlow?.workspace_diff ?? null}
+                    counts={liveCounts ?? freshFlow.workspace_diff}
                     onOpen={() => {
                       setDiffRead((n) => n + 1);
                       openFile(diffTab);
