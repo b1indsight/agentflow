@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { ArrowLeft, ArrowRight, Search, X } from "lucide-react";
+import { WorkspaceDialogHeader } from "./WorkspaceDialogHeader";
 import { phases } from "./phases";
 import type { FlowSummary } from "./types";
 import { matchesSearch, parseSearch } from "./search";
@@ -27,8 +28,10 @@ export function SearchBox({
   flows,
   onFlow,
   onQuery,
+  onClose,
 }: {
   query: string;
+  onClose?: () => void;
   flows: readonly FlowSummary[];
   onFlow: (id: number) => void;
   repos: readonly string[];
@@ -92,14 +95,15 @@ export function SearchBox({
             : [];
   const parsed = parseSearch(draft, repos);
   const predictions: (Suggestion | FlowSummary)[] = [];
-  if (panel !== "closed" && draft.trim() && parsed.ok) {
+  if (panel !== "closed" && (onClose || draft.trim()) && parsed.ok) {
     for (const flow of flows) {
       if (matchesSearch(parsed.query, flow)) predictions.push(flow);
       if (predictions.length === PAGE) break;
     }
   }
   // Keep field completions pageable when they share the panel with Flow matches.
-  const options = [...predictions, ...candidates];
+  const options =
+    onClose && !draft.trim() ? predictions : [...predictions, ...candidates];
   const pages = Math.max(1, Math.ceil(options.length / PAGE)),
     safePage = Math.min(page, pages - 1);
   const suggestions = options.slice(safePage * PAGE, (safePage + 1) * PAGE);
@@ -110,7 +114,7 @@ export function SearchBox({
     !suggestions.length &&
     !error &&
     !composing.current &&
-    Boolean(draft.trim());
+    Boolean(onClose || draft.trim());
   const choose = (suggestion: Suggestion | FlowSummary) => {
     if ("id" in suggestion) {
       setPanel("closed");
@@ -141,6 +145,7 @@ export function SearchBox({
       return;
     }
     onQuery(draft.trim());
+    onClose?.();
     setError("");
     setPanel("closed");
     setActive(-1);
@@ -151,6 +156,115 @@ export function SearchBox({
         .getElementById(`${id}-option-${active}`)
         ?.scrollIntoView({ block: "nearest" });
   }, [active, id]);
+  const field = (
+    <div className="query-field">
+      {!onClose && <Search className="query-icon" aria-hidden="true" />}
+      <Input
+        ref={input}
+        type="search"
+        role="combobox"
+        aria-autocomplete="list"
+        aria-label="搜索任务与筛选条件"
+        aria-expanded={expanded}
+        aria-controls={expanded ? `${id}-list` : undefined}
+        aria-activedescendant={
+          expanded && suggestions[active] ? `${id}-option-${active}` : undefined
+        }
+        aria-invalid={Boolean(error)}
+        aria-describedby={error ? `${id}-error` : undefined}
+        className="query-input"
+        placeholder="搜索任务，或输入 repo:、status: 等筛选条件…"
+        value={draft}
+        onFocus={() => setPanel("open")}
+        onSelect={(event) => {
+          const next = event.currentTarget.selectionStart ?? draft.length;
+          if (next !== caret) {
+            setCaret(next);
+            setActive(-1);
+            setPage(0);
+          }
+        }}
+        onCompositionStart={() => {
+          composing.current = true;
+          setPanel("closed");
+        }}
+        onCompositionEnd={(event) => {
+          composing.current = false;
+          setDraft(event.currentTarget.value);
+          setCaret(
+            event.currentTarget.selectionStart ??
+              event.currentTarget.value.length,
+          );
+          setPanel("open");
+        }}
+        onChange={(event) => {
+          setDraft(event.target.value);
+          setCaret(event.target.selectionStart ?? event.target.value.length);
+          setPanel("open");
+          setActive(-1);
+          setPage(0);
+          setError("");
+        }}
+        onKeyDown={(event) => {
+          if (
+            composing.current ||
+            event.nativeEvent.isComposing ||
+            event.keyCode === 229
+          )
+            return;
+          if (event.key === "Escape") {
+            if (!onClose && panel !== "closed") {
+              event.preventDefault();
+              event.stopPropagation();
+              setPanel("closed");
+              setActive(-1);
+            }
+            return;
+          }
+          if (
+            (event.key === "ArrowDown" || event.key === "ArrowUp") &&
+            suggestions.length
+          ) {
+            event.preventDefault();
+            event.stopPropagation();
+            setPanel("open");
+            setActive((before) =>
+              event.key === "ArrowDown"
+                ? (before + 1) % suggestions.length
+                : before <= 0
+                  ? suggestions.length - 1
+                  : before - 1,
+            );
+          } else if (event.key === "Enter") {
+            event.preventDefault();
+            event.stopPropagation();
+            if (expanded && active >= 0 && suggestions[active])
+              choose(suggestions[active]);
+            else submit();
+          }
+        }}
+      />
+      {draft && (
+        <Button
+          className="query-clear"
+          variant="ghost"
+          aria-label="清空搜索条件"
+          title="清空搜索条件"
+          onClick={() => {
+            setDraft("");
+            setCaret(0);
+            setError("");
+            setPage(0);
+            setActive(-1);
+            onQuery("");
+            input.current?.focus();
+          }}
+        >
+          <X />
+        </Button>
+      )}
+    </div>
+  );
   return (
     <div
       className="unified-search"
@@ -162,115 +276,18 @@ export function SearchBox({
         }
       }}
     >
-      <div className="query-field">
-        <Search className="query-icon" aria-hidden="true" />
-        <Input
-          ref={input}
-          type="search"
-          role="combobox"
-          aria-autocomplete="list"
-          aria-label="搜索任务与筛选条件"
-          aria-expanded={expanded}
-          aria-controls={expanded ? `${id}-list` : undefined}
-          aria-activedescendant={
-            expanded && suggestions[active]
-              ? `${id}-option-${active}`
-              : undefined
-          }
-          aria-invalid={Boolean(error)}
-          aria-describedby={error ? `${id}-error` : undefined}
-          className="query-input"
-          placeholder="搜索任务，或输入 repo:、status: 等筛选条件…"
-          value={draft}
-          onFocus={() => setPanel("open")}
-          onSelect={(event) => {
-            const next = event.currentTarget.selectionStart ?? draft.length;
-            if (next !== caret) {
-              setCaret(next);
-              setActive(-1);
-              setPage(0);
-            }
-          }}
-          onCompositionStart={() => {
-            composing.current = true;
-            setPanel("closed");
-          }}
-          onCompositionEnd={(event) => {
-            composing.current = false;
-            setDraft(event.currentTarget.value);
-            setCaret(
-              event.currentTarget.selectionStart ??
-                event.currentTarget.value.length,
-            );
-            setPanel("open");
-          }}
-          onChange={(event) => {
-            setDraft(event.target.value);
-            setCaret(event.target.selectionStart ?? event.target.value.length);
-            setPanel("open");
-            setActive(-1);
-            setPage(0);
-            setError("");
-          }}
-          onKeyDown={(event) => {
-            if (
-              composing.current ||
-              event.nativeEvent.isComposing ||
-              event.keyCode === 229
-            )
-              return;
-            if (event.key === "Escape") {
-              if (panel !== "closed") {
-                event.preventDefault();
-                event.stopPropagation();
-                setPanel("closed");
-                setActive(-1);
-              }
-              return;
-            }
-            if (
-              (event.key === "ArrowDown" || event.key === "ArrowUp") &&
-              suggestions.length
-            ) {
-              event.preventDefault();
-              event.stopPropagation();
-              setPanel("open");
-              setActive((before) =>
-                event.key === "ArrowDown"
-                  ? (before + 1) % suggestions.length
-                  : before <= 0
-                    ? suggestions.length - 1
-                    : before - 1,
-              );
-            } else if (event.key === "Enter") {
-              event.preventDefault();
-              event.stopPropagation();
-              if (expanded && active >= 0 && suggestions[active])
-                choose(suggestions[active]);
-              else submit();
-            }
-          }}
-        />
-        {draft && (
-          <Button
-            className="query-clear"
-            variant="ghost"
-            aria-label="清空搜索条件"
-            title="清空搜索条件"
-            onClick={() => {
-              setDraft("");
-              setCaret(0);
-              setError("");
-              setPage(0);
-              setActive(-1);
-              onQuery("");
-              input.current?.focus();
-            }}
-          >
-            <X />
-          </Button>
-        )}
-      </div>
+      {onClose ? (
+        <WorkspaceDialogHeader
+          title="搜索 Flow"
+          headingId="flow-search-title"
+          closeLabel="关闭搜索"
+          onClose={onClose}
+        >
+          {field}
+        </WorkspaceDialogHeader>
+      ) : (
+        field
+      )}
       {expanded && (
         <div className="query-suggestions">
           <div id={`${id}-list`} role="listbox" aria-label="筛选建议">

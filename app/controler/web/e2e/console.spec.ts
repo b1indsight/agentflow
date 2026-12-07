@@ -6798,18 +6798,33 @@ test("detail Inbox combines manual work with pagination, navigation, filtering a
   await page.keyboard.press("Escape");
   await expect(page.getByRole("dialog")).toHaveCount(0);
   await page.setViewportSize({ width: 1440, height: 900 });
-  await page.getByRole("button", { name: "搜索任务" }).click();
-  const search = page.getByRole("combobox", { name: "搜索任务与筛选条件" });
+  const openSearch = page.getByRole("button", { name: "搜索任务" });
+  await openSearch.click();
+  const dialog = page.getByRole("dialog", { name: "搜索 Flow" });
+  const search = dialog.getByRole("combobox", { name: "搜索任务与筛选条件" });
   await expect(search).toBeFocused();
+  await search.fill("owner/agentflow");
+  await expect(dialog.getByRole("option")).toHaveCount(3);
+  await search.press("ArrowDown");
   for (const width of [390, 1440]) {
     await page.setViewportSize({ width, height: 900 });
-    const bounds = (await search.boundingBox())!;
+    const bounds = (await dialog.boundingBox())!;
     expect(bounds.x + bounds.width / 2).toBeCloseTo(width / 2);
-    expect(bounds.y + bounds.height / 2).toBeCloseTo(900 / 4);
+    expect(bounds.y + bounds.height / 2).toBeCloseTo(450);
+    expect(bounds.width).toBeLessThanOrEqual(Math.min(760, width - 32));
+    const results = (await dialog.getByRole("listbox").boundingBox())!;
+    expect(results.y).toBeGreaterThan((await search.boundingBox())!.y);
+    expect(results.y + results.height).toBeLessThanOrEqual(
+      bounds.y + bounds.height,
+    );
     await page.screenshot({
-      path: `${artifactRoot}/detail-search-quarter-${width}.png`,
+      path: `${artifactRoot}/detail-search-dialog-${width}.png`,
     });
   }
+  await search.press("Enter");
+  await expect(page).toHaveURL(/#flow\/46\/conversation$/);
+  await expect(dialog).toBeHidden();
+  await openSearch.click();
   await search.fill("status:running");
   await search.press("Enter");
   await expect(inbox.locator("summary")).toHaveText("Inbox0");
@@ -6817,7 +6832,11 @@ test("detail Inbox combines manual work with pagination, navigation, filtering a
   await page.screenshot({
     path: "../../../.amp/in/artifacts/inbox-revision-empty.png",
   });
-  await page.getByRole("button", { name: "清空搜索条件" }).click();
+  await openSearch.click();
+  await dialog.getByRole("button", { name: "清空搜索条件" }).click();
+  await search.press("Escape");
+  await expect(dialog).toBeHidden();
+  await expect(openSearch).toBeFocused();
   await expect(inbox.locator("summary")).toHaveText("Inbox3");
   // Manual work completed elsewhere must leave the Inbox when the owner refreshes detail.
   items = items.map((item) => ({

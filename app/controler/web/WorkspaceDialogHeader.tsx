@@ -1,0 +1,36 @@
+import type { ReactNode } from "react";
+import { Button } from "./components/ui/button";
+
+export function WorkspaceDialogHeader({
+  title,
+  headingId,
+  children,
+  closeLabel,
+  disabled,
+  onClose,
+}: {
+  title: string;
+  headingId: string;
+  children: ReactNode;
+  closeLabel: string;
+  disabled?: boolean;
+  onClose: () => void;
+}) {
+  return (
+    <header className="workspace-dialog-header">
+      <h2 id={headingId}>{title}</h2>
+      <span aria-hidden="true">/</span>
+      {children}
+      <Button
+        type="button"
+        className="btn workspace-dialog-close"
+        aria-label={closeLabel}
+        title={closeLabel}
+        disabled={disabled}
+        onClick={onClose}
+      >
+        <kbd>Esc</kbd>
+      </Button>
+    </header>
+  );
+}
