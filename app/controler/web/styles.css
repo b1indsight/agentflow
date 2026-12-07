@@ -759,18 +759,24 @@ svg {
   padding: 6px;
 }
 .query-suggestions,
+.query-empty,
 .query-error {
   position: absolute;
-  top: calc(100% + 7px);
+  top: 100%;
   left: 0;
   width: 100%;
   border: 1px solid var(--line);
   border-radius: 0;
   background: var(--paper);
   box-shadow: 0 8px 24px color-mix(in srgb, var(--ink) 10%, transparent);
-  padding: 6px;
+  border-top: 0;
   max-height: min(480px, 60dvh);
   overflow: auto;
+}
+.query-empty {
+  padding: 12px;
+  color: var(--muted);
+  font-size: var(--text-control);
 }
 .query-option {
   display: flex;
@@ -799,8 +805,8 @@ svg {
   gap: 10px;
   justify-content: space-between;
   border-top: 1px solid var(--line);
-  margin-top: 4px;
-  padding: 10px 12px 5px;
+  background: var(--surface-soft);
+  padding: 6px 12px;
   font-size: var(--text-small);
   color: var(--muted);
 }

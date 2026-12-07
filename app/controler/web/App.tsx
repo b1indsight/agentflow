@@ -1984,6 +1984,10 @@ export default function App() {
     }
     return { columns, counts };
   }, [pages, pageCounts, updates, query]);
+  const loadedFlows = useMemo(
+    () => phases.flatMap(([phase]) => columns[phase].items),
+    [columns],
+  );
   const loadedIds = useRef(new Set<number>());
   const boardRequests = useRef(
     new Map<
@@ -2231,7 +2235,17 @@ export default function App() {
               event.currentTarget.querySelector("input")?.focus();
           }}
         >
-          <SearchBox query={query} repos={repos} onQuery={changeQuery} />
+          <SearchBox
+            query={query}
+            repos={repos}
+            flows={loadedFlows}
+            onQuery={changeQuery}
+            onFlow={(id) => {
+              if (!board)
+                document.getElementById("workspace-search")?.hidePopover();
+              openFlow(id);
+            }}
+          />
           {(repoNext || repoError) && (
             <button
               className="btn"

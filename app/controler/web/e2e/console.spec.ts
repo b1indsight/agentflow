@@ -1927,6 +1927,14 @@ for (const width of [1440, 390]) {
       .locator(".workspace-bar")
       .getByRole("combobox", { name: "搜索任务与筛选条件" });
     await expect(search).toBeVisible();
+    // A broad local match should fit in three slots even with every phase loaded.
+    await search.fill("owner/agentflow");
+    await expect(page.getByRole("option")).toHaveCount(3);
+    await page.screenshot({
+      path: `${artifactRoot}/loaded-flow-search-${width}.png`,
+    });
+    await search.fill("没有这个任务");
+    await expect(page.getByRole("status")).toContainText("没有匹配项");
     await search.fill("status:arch");
     await expect(page.getByRole("option", { name: /已归档/ })).toContainText(
       "status:archived",
@@ -1954,7 +1962,10 @@ for (const width of [1440, 390]) {
     await search.fill("");
     await search.press("Enter");
     await search.press("Escape");
-    await page.locator('.card[data-flow="46"]').click();
+    await search.fill("安全收尾");
+    await search.press("ArrowDown");
+    await search.press("Enter");
+    await expect(page).toHaveURL(/#flow\/46\/conversation$/);
     await page.getByRole("tab", { name: "概览" }).click();
     await expect(page.locator(".detail-head .badge")).toHaveText("进行中");
     await expect(page.locator(".task-facts")).toContainText(

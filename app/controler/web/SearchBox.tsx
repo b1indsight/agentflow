@@ -1,7 +1,8 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { ArrowLeft, ArrowRight, Search, X } from "lucide-react";
 import { phases } from "./phases";
-import { parseSearch } from "./search";
+import type { FlowSummary } from "./types";
+import { matchesSearch, parseSearch } from "./search";
 import { Input } from "./components/ui/input";
 import { Button } from "./components/ui/button";
 
@@ -17,15 +18,19 @@ const fields: Suggestion[] = [
   { value: "issue:", label: "Issue 编号", description: "issue:82" },
   { value: "pr:", label: "PR 编号", description: "pr:95" },
 ];
-const PAGE = 8;
+const PAGE = 3;
 
 /** One submitted query drives filters; suggestions and IME input remain local drafts. */
 export function SearchBox({
   query,
   repos,
+  flows,
+  onFlow,
   onQuery,
 }: {
   query: string;
+  flows: readonly FlowSummary[];
+  onFlow: (id: number) => void;
   repos: readonly string[];
   onQuery: (value: string) => void;
 }) {
@@ -85,11 +90,27 @@ export function SearchBox({
                   description: `status:${value}`,
                 }))
             : [];
-  const pages = Math.max(1, Math.ceil(candidates.length / PAGE)),
+  const parsed = parseSearch(draft, repos);
+  const predictions: (Suggestion | FlowSummary)[] = [];
+  if (open && draft.trim() && parsed.ok) {
+    for (const flow of flows) {
+      if (matchesSearch(parsed.query, flow)) predictions.push(flow);
+      if (predictions.length === PAGE) break;
+    }
+  }
+  // Keep field completions pageable when they share the panel with Flow matches.
+  const options = [...predictions, ...candidates];
+  const pages = Math.max(1, Math.ceil(options.length / PAGE)),
     safePage = Math.min(page, pages - 1);
-  const suggestions = candidates.slice(safePage * PAGE, (safePage + 1) * PAGE);
+  const suggestions = options.slice(safePage * PAGE, (safePage + 1) * PAGE);
   const expanded = open && !composing.current && suggestions.length > 0;
-  const insert = (suggestion: Suggestion) => {
+  const choose = (suggestion: Suggestion | FlowSummary) => {
+    if ("id" in suggestion) {
+      setOpen(false);
+      setActive(-1);
+      onFlow(suggestion.id);
+      return;
+    }
     const value =
       suggestion.value + (suggestion.value.endsWith(":") ? "" : " ");
     const next = draft.slice(0, start) + value + draft.slice(end);
@@ -144,7 +165,9 @@ export function SearchBox({
           aria-expanded={expanded}
           aria-controls={expanded ? `${id}-list` : undefined}
           aria-activedescendant={
-            expanded && active >= 0 ? `${id}-option-${active}` : undefined
+            expanded && suggestions[active]
+              ? `${id}-option-${active}`
+              : undefined
           }
           aria-invalid={Boolean(error)}
           aria-describedby={error ? `${id}-error` : undefined}
@@ -215,7 +238,7 @@ export function SearchBox({
               event.preventDefault();
               event.stopPropagation();
               if (expanded && active >= 0 && suggestions[active])
-                insert(suggestions[active]);
+                choose(suggestions[active]);
               else submit();
             }
           }}
@@ -245,24 +268,30 @@ export function SearchBox({
           <div id={`${id}-list`} role="listbox" aria-label="筛选建议">
             {suggestions.map((suggestion, index) => (
               <div
-                key={suggestion.value}
+                key={"id" in suggestion ? suggestion.id : suggestion.value}
                 id={`${id}-option-${index}`}
                 className="query-option"
                 role="option"
                 aria-selected={active === index}
                 onMouseDown={(event) => event.preventDefault()}
-                onClick={() => insert(suggestion)}
+                onClick={() => choose(suggestion)}
                 onMouseMove={() => setActive(index)}
               >
-                <span className="query-option-label">{suggestion.label}</span>
+                <span className="query-option-label">
+                  {"id" in suggestion
+                    ? (suggestion.title ?? `Flow #${suggestion.id}`)
+                    : suggestion.label}
+                </span>
                 <code className="query-option-description">
-                  {suggestion.description}
+                  {"id" in suggestion
+                    ? `${suggestion.repo} · #${suggestion.id}`
+                    : suggestion.description}
                 </code>
               </div>
             ))}
           </div>
           <div className="query-suggestion-footer">
-            <span>↑ ↓ 选择 · Enter 补入 / 搜索 · Esc 关闭</span>
+            <span>↑ ↓ 选择 · Enter 打开 / 补入 / 搜索 · Esc 关闭</span>
             {pages > 1 && (
               <span className="query-pages">
                 <button
@@ -293,6 +322,11 @@ export function SearchBox({
               </span>
             )}
           </div>
+        </div>
+      )}
+      {open && !expanded && !error && !composing.current && draft.trim() && (
+        <div className="query-empty" role="status">
+          已加载的 Flow 中没有匹配项
         </div>
       )}
       {error && (
