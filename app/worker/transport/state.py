@@ -181,11 +181,12 @@ class WorkerStateCallbacks:
         if not self.runtime.settings.execute:
             # The protocol requires one stable default workspace even without a repository root.
             inventory = [WorkspaceInventory(workspace="0" * 32, repository=None, generation=1, flow_id=None)]
-            repo_limit, coding_agent = 1, None
+            repo_limit = 1
         else:
             inventory = self.runtime.workspaces.inventory()
             repo_limit = self.runtime.settings.worker_repo_workspace_limit
-            coding_agent = self.runtime.settings.coding_agent
+        coding_agent = self.runtime.registered_coding_agent
+        allowed_agents = self.runtime.registered_allowed_agents
         recoveries = []
         for execution in self.runtime.executions.values():
             recovery = execution.recovery()
@@ -217,7 +218,7 @@ class WorkerStateCallbacks:
             repo_workspace_limit=repo_limit,
             execute=self.runtime.settings.execute,
             coding_agent=coding_agent,
-            allowed_coding_agents=list(self.runtime.settings.allowed_coding_agents) if coding_agent else None,
+            allowed_coding_agents=list(allowed_agents) if allowed_agents is not None else None,
             inference=self.inference,
             payload=[],
             **self._pages.popleft().model_dump(),

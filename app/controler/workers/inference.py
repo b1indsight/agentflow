@@ -85,15 +85,17 @@ class WorkerInferenceSlot:
             return False
         assert job.inference is not None and job.inference.current_task is not None
         task = job.inference.current_task
+        selected_agent = job.inference.coding_agent
         model, effort = None, None
-        if self.register.coding_agent is not None:
-            defaults = self.settings.get().models.get(self.register.coding_agent)
+        if selected_agent is not None:
+            defaults = self.settings.get().models.get(selected_agent)
             if defaults is not None:
                 model, effort = defaults.utility_model, defaults.utility_effort
         self.current = job
         request = InferenceRequest(
             **call_header(task.request_id), method="worker.infer", arguments=task,
-            job_id=job.id, assignment_token=token, model=model, effort=effort,
+            job_id=job.id, assignment_token=token, coding_agent=selected_agent,
+            model=model, effort=effort,
         )
         self.request = request
         self.dispatch.inference(job, request)

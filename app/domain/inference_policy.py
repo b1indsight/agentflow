@@ -13,7 +13,7 @@ from app.domain.inference_models import (
     InferenceTask,
     StopReason,
 )
-from app.domain.models import Flow, Job, JobKind, JobState, WorkerRecord
+from app.domain.models import CodingBackend, Flow, Job, JobKind, JobState, WorkerRecord
 from app.domain.review_models import ReviewBatch
 
 # Also frozen into the persisted InferenceSummary.max_attempts literal.
@@ -130,16 +130,44 @@ def plan_inference_attempt(
     })
 
 
+def resolve_inference_backend(
+    worker_coding_agent: CodingBackend | None,
+    allowed_coding_agents: Sequence[CodingBackend] | None,
+    flow_coding_agent: CodingBackend | None,
+) -> CodingBackend | None:
+    """Follow the Flow's coding agent when the worker allows it; otherwise use its first-ranked backend.
+
+    Returns ``None`` for non-agent providers (such as the controller-managed Bub worker).
+    """
+    if worker_coding_agent is None:
+        return None
+    allowed = allowed_coding_agents or (worker_coding_agent,)
+    if flow_coding_agent is not None and flow_coding_agent in allowed:
+        return flow_coding_agent
+    return worker_coding_agent
+
+
 def choose_inference_worker(
     call: InferenceJob, task: InferenceTask, available: Sequence[WorkerRecord],
+    *, preferred_agent: CodingBackend | None = None,
 ) -> WorkerRecord | None:
     """Pick the preferred ready worker; the caller claims only when it is that worker.
 
     ``available`` keeps the store's fair base order (least recently assigned first).
     Excluded and unsupported workers never qualify. Workers that already failed this
-    call are avoided while another is ready; within a tier the local bub wins.
+    call are avoided while another is ready; within a tier the local bub wins, followed
+    by workers whose allowed backends include ``preferred_agent``.
     """
     candidates = [worker for worker in available if worker.worker_id not in call.excluded_workers
                   and worker.inference is not None and worker.inference.supports(task)]
-    return min(candidates, default=None, key=lambda worker: (
-        worker.worker_id in call.avoid_workers, worker.worker_id != LOCAL_BUB_WORKER_ID))
+
+    def rank(worker: WorkerRecord) -> tuple[bool, bool, bool]:
+        allowed = worker.allowed_coding_agents or ([worker.coding_agent] if worker.coding_agent else ())
+        misses_agent = preferred_agent is not None and preferred_agent not in allowed
+        return (
+            worker.worker_id in call.avoid_workers,
+            worker.worker_id != LOCAL_BUB_WORKER_ID,
+            misses_agent,
+        )
+
+    return min(candidates, default=None, key=rank)

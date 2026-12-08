@@ -372,6 +372,12 @@ time.sleep(30)
     monkeypatch.setattr("app.worker.amp.AMP_BIN", str(binary))
     result = await AmpCodingAgent(trusted_host=True, timeout=1).start("infer", tmp_path)
     assert result.failure_kind == "timeout" and (tmp_path / "archived").read_text() == THREAD
+    # One-shot Ask context with keep_session=False must also auto-archive on Amp.
+    (tmp_path / "archived").unlink()
+    result = await AmpCodingAgent(trusted_host=True, timeout=1).start(
+        "ask", tmp_path, context=CodingExecutionContext(keep_session=False),
+    )
+    assert result.failure_kind == "timeout" and (tmp_path / "archived").read_text() == THREAD
 
 
 async def test_process_supervisor_drains_both_pipes_and_bounds_output(monkeypatch, tmp_path):

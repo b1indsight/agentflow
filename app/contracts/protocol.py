@@ -49,7 +49,7 @@ from app.domain.models import (
     WorkspaceInventory,
 )
 
-PROTOCOL_VERSION: Literal[45] = 45
+PROTOCOL_VERSION: Literal[46] = 46
 MAX_PAYLOAD_ITEMS = 32
 MessageId = Annotated[str, Field(strict=True, pattern=r"^[0-9a-f]{32}$")]
 ConnectionEpoch = Annotated[str, Field(strict=True, min_length=1, max_length=64)]
@@ -72,6 +72,27 @@ class WorkspaceInitTask(ProtocolModel):
 
 class WorkspaceInitResult(ProtocolModel):
     kind: Literal["workspace_init"] = "workspace_init"
+
+
+class AskTask(ProtocolModel):
+    """Read-only workspace preparation run with utility model settings before initial coding."""
+
+    kind: Literal["ask"] = "ask"
+    coding_agent: CodingBackend | None = Field(default=None, exclude_if=lambda value: value is None)
+    flow_id: int = Field(gt=0)
+    attempt_id: int
+    repo: str
+    issue_number: int | None
+    task_content: str
+    images: list[InputImage] = Field(default_factory=list, exclude_if=lambda value: not value)
+    need_naming: bool = True
+
+
+class AskResult(ProtocolModel):
+    kind: Literal["ask"] = "ask"
+    title: str | None = Field(default=None, min_length=1, max_length=256)
+    branch_slug: str | None = Field(default=None, min_length=3, max_length=48)
+    session_id: str | None = None
 
 
 class CodingTask(ProtocolModel):
@@ -132,7 +153,7 @@ class ArchiveTask(ArchiveIdentity):
 
 
 ExecutionTask = Annotated[
-    WorkspaceInitTask | CodingTask | ArchiveTask,
+    WorkspaceInitTask | AskTask | CodingTask | ArchiveTask,
     Field(discriminator="kind"),
 ]
 
@@ -189,7 +210,9 @@ def execution_result_kind(value: object) -> str | None:
 
 
 ExecutionResult = Annotated[
-    Annotated[WorkspaceInitResult, Tag("workspace_init")] | Annotated[CodingResult, Tag("coding")]
+    Annotated[WorkspaceInitResult, Tag("workspace_init")]
+    | Annotated[AskResult, Tag("ask")]
+    | Annotated[CodingResult, Tag("coding")]
     | Annotated[ArchiveResult, Tag("archive")],
     Discriminator(execution_result_kind),
 ]
@@ -553,6 +576,7 @@ class InferenceRequest(ToolCall):
     job_id: int = Field(strict=True, gt=0)
     assignment_token: str = Field(strict=True, min_length=1)
     arguments: InferenceTask
+    coding_agent: CodingBackend | None = None
     model: str | None = None
     effort: str | None = None
 
@@ -862,7 +886,7 @@ class Message[Payload: ToolCall | ToolResult](ProtocolModel):
     performs static checks only; receipt ACKs confer no business completion or authority.
     """
 
-    protocol_version: Literal[45]
+    protocol_version: Literal[46]
     message_id: MessageId
     connection_epoch: ConnectionEpoch | None
     ack: StrictBool
@@ -931,10 +955,10 @@ class Register(Message[WorkerPayload], InventoryPage):
         if self.execute and self.coding_agent is None:
             raise ValueError("coding workers must declare their agent type")
         if self.allowed_coding_agents is not None:
-            if self.execute and self.coding_agent not in self.allowed_coding_agents:
+            if self.coding_agent is None:
+                raise ValueError("allowed coding agents require a default agent")
+            if self.coding_agent not in self.allowed_coding_agents:
                 raise ValueError("allowed coding agents must include the default")
-            if not self.execute and self.allowed_coding_agents:
-                raise ValueError("infer-only workers cannot declare coding capabilities")
         if not self.execute and self.recoveries:
             raise ValueError("infer-only workers cannot recover coding execution")
         if self.payload:
@@ -1080,7 +1104,7 @@ def accept_stop_id(receipt_id: MessageId) -> MessageId:
 
 
 class MessageHeader(TypedDict):
-    protocol_version: Literal[45]
+    protocol_version: Literal[46]
     message_id: MessageId
     connection_epoch: str | None
     ack: bool

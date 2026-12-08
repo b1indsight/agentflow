@@ -9,6 +9,9 @@ from pydantic import JsonValue, ValidationError
 from app.contracts.protocol import (
     PROTOCOL_VERSION,
     AcceptResultRequest,
+    AskResult,
+    AskTask,
+    AssignmentArguments,
     CancelJob,
     CodingTaskResult,
     ExecuteRequest,
@@ -18,6 +21,7 @@ from app.contracts.protocol import (
     FlowToolRequest,
     Register,
     Registered,
+    WorkspaceInitResult,
     WorkspaceInitTask,
     accept_result_id,
     call_header,
@@ -333,7 +337,7 @@ def test_mixed_control_ack_and_business_have_independent_identities() -> None:
         [terminal_item, accept, history], control="heartbeat", **IDENTITY, ack=True, ack_id="c" * 32
     )
     parsed = parse_worker_message(json.dumps(data))
-    assert PROTOCOL_VERSION == 45
+    assert PROTOCOL_VERSION == 46
     assert isinstance(parsed.payload[0], ExecuteResult)
     assert parsed.payload[0].terminal() == terminal
     assert isinstance(parsed.payload[1], AcceptResultRequest)
@@ -458,10 +462,17 @@ def test_infer_only_registration_cannot_claim_coding_recovery() -> None:
     assert isinstance(ordinary, Register) and ordinary.execute and ordinary.coding_agent == "amp"
     mini = parse_worker_message(json.dumps({**data, "execute": False, "coding_agent": None}))
     assert isinstance(mini, Register) and not mini.execute and mini.coding_agent is None
+    native_infer = parse_worker_message(json.dumps({
+        **data, "execute": False, "coding_agent": "agy", "allowed_coding_agents": ["agy", "codex"],
+    }))
+    assert (isinstance(native_infer, Register) and not native_infer.execute
+            and native_infer.coding_agent == "agy" and native_infer.allowed_coding_agents == ["agy", "codex"])
     for value in (None, "claude-code", 1):
         with pytest.raises(ValidationError):
             parse_worker_message(json.dumps({**data, "coding_agent": value}))
     for fields in ({"recoveries": [{**IDENTITY, "state": "started"}]}, {"execute": "false"},
+                   {"coding_agent": None, "allowed_coding_agents": ["codex"]},
+                   {"coding_agent": "agy", "allowed_coding_agents": ["codex"]},
                    {"payload": [call("server.execution_started", IDENTITY)]}):
         with pytest.raises(ValidationError):
             parse_worker_message(json.dumps({**data, "execute": False, **fields}))
@@ -472,3 +483,21 @@ def test_archive_notification_requires_complete_identity(flow, attempt):
     with pytest.raises(ValidationError):
         FlowArchived(**call_header(), method="worker.flow_archived",
                      flow_id=flow, attempt_id=attempt, session_id=None)
+
+
+def test_ask_task_and_result_protocol_contracts() -> None:
+    assert WorkspaceInitResult().model_dump(mode="json") == {"kind": "workspace_init"}
+    ask_task = AskTask(
+        flow_id=3, attempt_id=7, repo="owner/repo", issue_number=None,
+        task_content="Migrate orders table", coding_agent="codex", need_naming=True,
+    )
+    assert AskTask.model_validate_json(ask_task.model_dump_json()) == ask_task
+    ask_result = AskResult(title="Migrate orders", branch_slug="feat/migrate-orders", session_id="ask-1")
+    assert AskResult.model_validate_json(ask_result.model_dump_json()) == ask_result
+    assert AskResult().model_dump(mode="json") == {
+        "kind": "ask", "title": None, "branch_slug": None, "session_id": None,
+    }
+    with pytest.raises(ValidationError, match="extra_forbidden"):
+        AssignmentArguments.model_validate({
+            **IDENTITY, "flow_id": 3, **LOCATION, "task": TASK, "utility_model": "fast",
+        })

@@ -406,6 +406,7 @@ class CodingExecutionContext:
     mcp_token: SecretStr | None = None
     images: tuple[str, ...] = ()
     skill_dirs: tuple[Path, ...] = ()
+    keep_session: bool = True
 
 
 # ------------------------------------------------------------ 跨模型 JSON 契约（pydantic）

@@ -12,7 +12,7 @@
 
 Worker 根据持久 journal 停止执行，或用 `not_received` 确认未接单。控制端接受 `not_received` 后不再为这笔分配派发 stop。详见[停止确认](../operations/cancel-drain.md#停止确认)。
 
-编码 Agent 由 Attempt 持有。创建或重新开工时明确选择的 Agent 随 Attempt 保存；未指定时，控制端在首次领取编码作业的事务里固定该 Worker 的控制台默认值或启动默认值。控制端按这个值选模型和推理强度，Worker 根据自己的授权列表选择适配器。任一 Flow 的选择均不修改 Worker 的进程默认值，命名和评审推理仍走原来的推理通道。
+编码 Agent 由 Attempt 持有。创建或重新开工时明确选择的 Agent 随 Attempt 保存；未指定时，控制端在首次领取编码作业的事务里固定该 Worker 的控制台默认值或启动默认值。控制端按这个值选编码模型与推理强度，Worker 根据自己的授权列表选择适配器。任一 Flow 的选择均不修改 Worker 的进程默认值；Agent Worker 承接推理任务（含合并了可选 Skill 选择的启动命名推理）时同样跟随该 Flow 当前 Attempt 的 `coding_agent` 及对应后端的工具模型，仅在缺少 Flow/Attempt 归属或该 Worker 未授权该后端时回退到 Worker 排名第一的后端。
 
 ### 跟踪一张任务卡，应该记住哪些编号？
 
@@ -51,24 +51,22 @@ Worker 根据持久 journal 停止执行，或用 `not_received` 确认未接单
 
 工作端上报的是具体[工作区库存](../../app/worker/execution/workspaces.py)。控制端在[领取事务](../../app/persistence/assignments.py)中保存 worker 身份、位置和该次绑定的代次。后续修订由原位置继续，另一项 Flow 则可以用同机其他位置。代次用于区分同一路径先后两位使用者：旧任务迟到的结果不能仅因目录名相同就被接纳。
 
-[执行器](../../app/worker/execution/executor.py)通过同一个[编码接口](../../app/worker/coding_agent.py)启动或恢复 Codex、Amp。新会话使用本次任务指定的设置，恢复已有会话不会把后来的全局默认设置强加给它。共享 skill 由工作端后台同步，使用来源仓库单独的只读授权。安装器取当前来源最近成功发布的本地快照，选择并链接 skill，不查询远端。同步时依据工作区链接和正在进行的安装回收旧版，至少保留一份快照，见[安装与回收逻辑](../../app/worker/execution/skill.py)。
+[执行器](../../app/worker/execution/executor.py)通过同一个[编码接口](../../app/worker/coding_agent.py)启动或恢复 Codex、Amp、Agy。新会话使用本次任务指定的编码设置，恢复已有会话不会把后来的全局默认设置强加给它。共享 skill 由工作端后台同步，使用来源仓库单独的只读授权。`INITIAL` 阶段取当前来源最近成功发布的本地快照，固定该槽位的快照引用并立即链接不冲突的常驻项；随后同一工作区执行只读 `ASK` 准备作业（使用当前后端的工具模型设置，无推送凭据与 MCP），在同一回合内原地完成分支命名与可选 skill 选择并在本地建软链（已有分支且无可选 skill 时零模型调用短路）；`CODING` 阶段直接沿用已建好的链接，不再安装 skill 或调用选 skill 模型。同步时依据工作区链接、槽位固定引用和正在进行的安装回收旧版，至少保留一份快照，见[安装与回收逻辑](../../app/worker/execution/skill.py)。
 
-只需要模型判断的工作有另一条路径。比如给任务命名，或判断评论是在提问还是要求修改，都不需要占用原 Flow 的代码目录。[推理调度](../../app/controler/workflow/inference.py)将它们作为推理 Job 派发给可用执行者：符合条件时优先使用控制端托管的 bub 推理 worker，也可以由支持推理的普通 worker 在独立会话中完成。如何由判断变成下一轮编码，见[评审循环](review-loop.md)。
+只需要无工作区模型判断的工作走推理路径，比如判断 PR 评审评论是在提问还是要求修改，不需要占用原 Flow 的代码目录。[推理调度](../../app/controler/workflow/inference.py)将它们作为推理 Job 派发给可用执行者：符合条件时优先使用控制端托管的 bub 推理 worker，也可以由支持推理的 Agent Worker（含仅执行推理的原生 Worker）在独立会话中完成；Agent Worker 优先按该 Flow 当前 Attempt 的 `coding_agent` 选后端并读取对应工具模型设置，缺失或未授权时回退到 Worker 排名第一的后端。如何由判断变成下一轮编码，见[评审循环](review-loop.md)。
 
 ### 分到一个位置，不等于已经启动进程
 
-1. **领取。** 控制端轮询时调用 [`AssignmentStore.assign_job(worker_id, token, connection_epoch, slot=…)`](../../app/persistence/assignments.py#L89-L108)。三个身份参数分别表示哪台机器、哪次分配、哪条连接。`execute` 选一份可写工作区并沿用原 Flow 的绑定；`infer` 选推理位置，不占仓库。返回 `None` 表示本次没有领到匹配的工作；返回 `Job` 只意味着分配已记录。
-2. **准备与授权。** [`JobCoordinator.initialize_execution`](../../app/controler/workflow/coordinator.py)用该 Job 和同一组身份准备任务、模型设置和临时授权。成功返回 `ExecutionInputs`，与 Job 一起入队；也可能返回 `JobState`，此时连接处理器应重新排队或结束这次准备，不能把状态值发给编码器。即便准备成功，发送前仍须经过 [`StopStore.authorize_dispatch` 的调用点](../../app/controler/workers/callbacks.py#L320)：准备期间收到的取消，不能因为参数已经组装好就被忽略。
-3. **执行。** [`WorkerStateCallbacks.on_execute`](../../app/worker/transport/state.py#L324-L360)核对连接已就绪、调用编号与分配凭据匹配，再交给本机执行对象。重复送达且已越过接收阶段的分配不会再启动编码器。首次工作由 [`RepositoryWorkspaces.claim`](../../app/worker/execution/workspaces.py#L341-L366)按仓库、Flow、位置及代次取回 `WorkspaceBinding`；旧代次或同代次已被别人占用都不能写。后续修订使用原工作区，而非就近找一个空目录。
-4. **调用编码后端。** [`WorkerExecutor.execute`](../../app/worker/execution/executor.py#L96-L119)接收有类型的任务、可选临时授权和工具调用接口，返回对应的 `ExecutionResult`。首轮与修订分别走自己的核验路径；归档任务核验归属后执行目录清理，不调用模型。[`CodingAgent.start` 和 `resume`](../../app/worker/coding_agent.py#L64-L95)只在调用方指定的目录运行后端；后者还需要明确的会话 ID。它们返回编码进程的结果，解释最终 JSON 是否满足业务契约仍是执行器的责任。
+1. **领取。** 控制端轮询时调用 [`AssignmentStore.assign_job(worker_id, token, connection_epoch, slot=…)`](../../app/persistence/assignments.py#L119-L138)。三个身份参数分别表示哪台机器、哪次分配、哪条连接。`execute` 选一份可写工作区并沿用原 Flow 的绑定（依次承接 `INITIAL`、`ASK`、`CODING` 与 `ARCHIVE`）；`infer` 选推理位置，不占仓库。返回 `None` 表示本次没有领到匹配的工作；返回 `Job` 只意味着分配已记录。
+2. **准备与授权。** [`JobCoordinator.initialize_execution`](../../app/controler/workflow/coordinator.py#L204-L241)用该 Job 和同一组身份准备任务、模型设置和临时授权：`ASK` 读取工具模型设置且不签发 GitHub 推送令牌，`CODING` 读取编码模型设置并签发推送令牌。成功返回 `ExecutionInputs`，与 Job 一起入队；也可能返回 `JobState`，此时连接处理器应重新排队或结束这次准备，不能把状态值发给编码器。即便准备成功，发送前仍须经过 [`StopStore.authorize_dispatch` 的调用点](../../app/controler/workers/callbacks.py#L311)：准备期间收到的取消，不能因为参数已经组装好就被忽略。
+3. **执行。** [`WorkerStateCallbacks.on_execute`](../../app/worker/transport/state.py#L324-L360)核对连接已就绪、调用编号与分配凭据匹配，再交给本机执行对象。重复送达且已越过接收阶段的分配不会再启动编码器。首次工作由 [`RepositoryWorkspaces.claim`](../../app/worker/execution/workspaces.py#L341-L366)按仓库、Flow、位置及代次取回 `WorkspaceBinding`；旧代次或同代次已被别人占用都不能写。后续 `ASK` 与修订使用原工作区，而非就近找一个空目录。
+4. **调用编码后端。** [`WorkerExecutor.execute`](../../app/worker/execution/executor.py#L160-L198)接收有类型的任务、可选临时授权和工具调用接口，返回对应的 `ExecutionResult`。`ASK` 在工作区只读运行并核验仓库洁净与 HEAD 未移动；首轮编码与修订分别走自己的核验路径；归档任务核验归属后执行目录清理，不调用模型。[`CodingAgent.start` 和 `resume`](../../app/worker/coding_agent.py#L98-L131)只在调用方指定的目录运行后端；后者还需要明确的会话 ID。它们返回编码进程的结果，解释最终 JSON 是否满足业务契约仍是执行器的责任。
 
 推理调用者看到的是另一种返回语义。[`JobInference.infer(task)`](../../app/controler/workflow/inference.py#L25-L56)先查找或登记对应的持久推理 Job。若仍在排队或执行，它唤醒调度并抛出带 Job ID 的 `InferencePending`，让扫描器先处理其他批次；下次以同一请求回来，可读到保存的 `InferenceOutput`。失败则携带已有失败分类，不把重扫一轮当作重新获得一份推理预算。
 
-### 一个 Flow 为什么在首轮编码前就有两份作业？
+### 一个 Flow 为什么在首轮编码前先跑 `INITIAL` 和 `ASK`？
 
-直接从控制台提交需求时，命名推理为首轮编码准备标题和分支。沿着[命名与首次派发的测试](../../tests/test_coordinator.py#L154-L204)看两个位置如何协作：先登记一台能访问仓库的 worker 并领取编码 Job。这时 `prepare` 还没返回，Flow 上却已经有了 `title_job_id`，交付记录仍为空。worker 上报推理能力后，可以用 `infer` 位置领走这个编号对应的 Job。推理输入含原任务正文，输出同时给标题和符合格式的 `branch_slug`；控制端应用这份结果后才把确定的分支交给编码执行器。仓库目录由原分配使用，推理回复无需在那里创建文件。
-
-核对结果时，顺着这两个编号分别看：Flow 的标题应当来自推理输出，`InitialTask.branch` 应当等于输出的分支名。给原编码 Job 再做一次准备，仍会得到同一个分支，列表中也仍然只有一份首轮 Job 和一份推理 Job。若只有编码能力、一直没有执行者能在期限内完成命名，则出现完全不同的结果：[命名超时测试](../../tests/test_coordinator.py#L397-L417)观察到 Flow 进入 `blocked`，编码 Job 没有启动时间，也没有产生交付。维护者应先查推理能力和命名错误；重试该 Flow 后，控制端保留 Attempt，给新一轮命名分配另一个 Job ID。
+工作区初始化（`INITIAL`）负责检出目标分支与链接常驻 skill；随后的只读准备作业（`ASK`）在同一工作区目录中为首轮编码确定标题、分支名和可选 skill 链接。沿着[单次 Ask 命名与派发测试](../../tests/test_coordinator.py#L216)看完整链路：`INITIAL` 完成后控制端读取完整任务正文并入队 `JobKind.ASK`（记入 `flow.title_job_id`），以该后端的工具模型设置且不附带推送凭据下发给同一工作区。Worker 在本地读取可选 skill 候选，必要时运行只读 Ask 回合产出标题、`branch_slug` 及选中的 `skills` 并在本地建链，随后仅把 `AskResult(title, branch_slug, session_id)` 回传控制端。控制端校验远端分支可用性后原子写入标题并入队 `CODING`。若 `ASK` 失败，[失败重试测试](../../tests/test_coordinator.py#L425)验证 Flow 转入 `blocked`，显式重试直接基于同一工作区重跑 `ASK` 而无需重建工作区。
 
 ## 从本地提交，到 GitHub 上的一张 PR
 

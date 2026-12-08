@@ -11,7 +11,7 @@ from contextlib import AsyncExitStack, ExitStack
 from functools import cached_property
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import IO, Protocol
+from typing import IO, Protocol, cast, get_args
 
 from loguru import logger
 from pydantic import JsonValue
@@ -189,6 +189,7 @@ class WorkerRuntime:
 
     def __init__(self, settings: WorkerSettings, *, agent: CodingAgent | None = None) -> None:
         self.settings = settings
+        self._custom_agent = agent is not None
         if agent is not None:
             if agent.trusted_host and not settings.trusted_host_execution:
                 raise ValueError("this backend requires trusted-host execution")
@@ -259,6 +260,26 @@ class WorkerRuntime:
     @cached_property
     def coding_agent(self) -> CodingAgent:
         return self._agents[self.settings.coding_agent]
+
+    @property
+    def registered_coding_agent(self) -> CodingBackend | None:
+        """Startup backend advertised on Register; None for non-agent providers like Bub."""
+        if self.settings.execute:
+            return self.settings.coding_agent
+        backend = self.coding_agent.backend
+        if backend not in get_args(CodingBackend.__value__):
+            return None
+        return cast(CodingBackend, backend)
+
+    @property
+    def registered_allowed_agents(self) -> tuple[CodingBackend, ...] | None:
+        """Authorized coding backends available for coding and/or inference on this worker."""
+        default = self.registered_coding_agent
+        if default is None:
+            return None
+        if self._custom_agent and not self.settings.execute:
+            return (default,)
+        return self.settings.allowed_coding_agents
 
     async def discover_catalogs(self) -> dict[CodingBackend, list[CatalogModel] | None]:
         """Discover the allowed backends in parallel within the same request deadline."""
@@ -381,17 +402,25 @@ class WorkerRuntime:
         return InferenceCapability(adapter_version=self.coding_agent.adapter_version)
 
     async def infer(
-        self, task: InferenceTask, *, model: str | None = None, effort: str | None = None,
+        self, task: InferenceTask, *, coding_agent: CodingBackend | None = None,
+        model: str | None = None, effort: str | None = None,
     ) -> InferenceOutput:
-        """Adapt the external inference contract to the shared agent's normal start API."""
-        adapter_version = self.coding_agent.adapter_version
-        if self.inference_capability() is None:
+        """Adapt the external inference contract to the authorized coding agent's start API."""
+        if coding_agent is None or coding_agent == self.registered_coding_agent:
+            agent = self.coding_agent
+        else:
+            allowed = self.registered_allowed_agents or ()
+            if coding_agent not in allowed:
+                raise InferenceError(InferenceFailure(code="configuration"), backend=f"{coding_agent}/v1")
+            agent = self._agents[coding_agent]
+        adapter_version = agent.adapter_version
+        if self.inference_capability() is None or agent.trusted_host is False:
             raise InferenceError(InferenceFailure(code="configuration"), backend=adapter_version)
         validate_worker_environment(self.settings)  # Library callers need not have entered run().
         with ExitStack() as cleanup:
             cwd = (self.workspaces.inference_path if self.settings.execute else
                    Path(cleanup.enter_context(TemporaryDirectory(prefix="agentflow-infer-"))))
-            result = await self.coding_agent.start(
+            result = await agent.start(
                 task.messages, cwd, output_schema=task.output_schema,
                 context=None, model=model, effort=effort,
                 max_output_bytes=task.max_output_bytes, timeout_seconds=task.timeout_seconds,
