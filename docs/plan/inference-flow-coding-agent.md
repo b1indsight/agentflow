@@ -180,3 +180,48 @@ class InferenceJob(InferenceModel):
 1. **维持 `[001]` 的 `AssignmentArguments.utility_*` + Worker 本地模型选 Skill（已取代）：** 在编码协议中耦合工具模型字段，脱离控制端推理路由、重试与审计体系，且盲选模式缺乏仓库上下文。
 2. **由控制端直接经 GitHub API 拉取 Skill 仓库与目标仓库目录：** 增加控制端 GitHub 读配额消耗，且难以与 Worker 本地快照版本和项目工作区实际文件状态保持强一致；改由 `WorkspaceInitTask` 就地扫描并固定 `snapshot_sha` 边界更清晰。
 3. **新 Flow 将 `naming` 与 `skill_selection` 拆成两个并行推理并引入双任务汇合 barrier：** 既多一次模型调用又显著增加状态机与重试复杂度；需要命名时合并为单次结构化推理、跳过命名时退化为独立 `skill_selection` 推理，兼顾延迟与状态机简洁性。
+
+### [003] 拟议修订（待批准）：统一命名与选 Skill 路径、全量获取 Issue 正文并前置链接常驻 Skill（修订 `[002]`）
+
+**变更原因与取代范围：** 按评审意见进一步收敛 `[002]` 的分支与职责：（1）已有分支不再跳过启动推理，也不再引入独立的 `skill_selection` 校验类型，所有 `INITIAL` 统一进入单条 `flow_naming` 路径，仅在已有 `delivery` 时不采纳命名结果；（2）凡是关联 GitHub Issue 的任务，在 `INITIAL` 完成后一律读取完整 `task_content`（标题+正文）并直接注入启动推理与后续编码，避免仅凭标题做命名/选 Skill 以及重复读取；（3）Worker 在 `INITIAL` 检出目标仓库后直接链接所有不冲突的 `always_on` Skill，Prompt 候选集彻底排除常驻项与项目已有项。本修订取代 `[002]` 中关于独立 `skill_selection` 校验类型、Issue 标题快速路径及延迟到 `CODING` 链接常驻项的约定；其余协议字段与路由规则沿用 `[002]`。
+
+#### 验收示例（拟议，尚未执行）
+
+1. **前置链接常驻 Skill，Prompt 仅含可选项：** 共享 Skill 仓库含常驻项 `style` 与可选项 `database`、`ui`；目标 `jj` 仓库 `.agents/skills/` 已有 `plan-first-workflow`。
+   - **预期行为：** `INITIAL`（`WorkspaceInitTask`）完成后，工作区 `.agents/skills/style` 已直接建好软链并记入本地收据与 `.gitignore`；`WorkspaceInitResult.skills` 仅上报可选候选 `[database, ui]`、`installed_skills=["plan-first-workflow", "style"]`、`vcs="jj"` 与 `snapshot_sha`；启动推理 Prompt 中不包含 `style` 也不包含 `plan-first-workflow`。若后续无可选候选（`candidates=[]`），`flow_naming` 仅输出 `{"title", "branch_slug"}`，`CodingTask.skill_selection` 为 `None`，`CODING` 直接沿用 `INITIAL` 已建好的常驻软链。
+2. **已有分支走统一 `flow_naming` 路径但不接受命名结果：** 归档 Flow 重开（`resume_flow`，新 Attempt 已绑定 `delivery.branch="feat/x-attempt-2"`）或首次编码失败后重建工作区重试。
+   - **预期行为：** `INITIAL` 完成后仍统一入队 `flow_naming`（挂到 `flow.title_job_id`；若存在可选候选则合并输出 `skills`）；推理失败时复用既有 `flow_naming` 失败转 `BLOCKED` 与 `retry_failed_naming` 重试机制；推理成功时，因当前 Attempt 已有 `delivery`，控制端**忽略**推理返回的 `title` 与 `branch_slug`（不覆盖原有 `flow.title`、不校验或改写 `delivery.branch`），仅采纳校验后的 `skills` 入队 `CODING`。
+3. **Issue 任务统一获取完整 `task_content`：** 对关联 `issue_number` 的 Flow，无论是否为新 Flow 或是否存在可选 Skill，`INITIAL` 完成后控制端通过 `PreparationReads.task_content` 获取完整 Issue 标题与正文，将其用于 `flow_naming` 推理输入并随该推理作业传递至后续 `CODING`（无需在 `_apply_inference` 再次拉取 Issue 正文，重试 `flow_naming` 时沿用同一正文）。
+
+#### 跨模块接口与行为
+
+相比 `[002]` 进一步精简（仍在 `PROTOCOL_VERSION = 46`，无需数据库迁移）：
+
+```python
+# app/contracts/protocol.py (wire v46)
+class WorkspaceSkillCatalog(ProtocolModel):
+    snapshot_sha: str = Field(pattern=r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
+    candidates: list[SkillCandidate] = Field(default_factory=list, max_length=128)
+    installed_skills: list[str] = Field(default_factory=list, max_length=128, exclude_if=lambda value: not value)
+    vcs: VcsKind | None = Field(default=None, exclude_if=lambda value: value is None)
+
+# app/domain/inference_models.py
+class InferenceJob(InferenceModel):
+    # Keep validation unchanged: Literal["text", "review", "flow_naming"] (no separate "skill_selection" kind).
+    ...
+    validation: Literal["text", "review", "flow_naming"] = "text"
+    skill_selection_scope: SkillSelectionScope | None = None
+```
+
+- **Worker 侧（[app/worker/execution/skill.py](../../app/worker/execution/skill.py)、[app/worker/execution/executor.py](../../app/worker/execution/executor.py)）：**
+  - `WorkerExecutor._initialize_workspace` 检出工作区后，完成快照获取、SQLite 槽位 `snapshot_sha` 固定、**立即链接全部不与项目冲突的 `always_on` Skill**（写收据与 `.gitignore`），并返回剔除了常驻项与项目已有项的 `candidates` 及 `installed_skills`、`vcs`。
+  - `WorkerExecutor._code` 首次编码前仅当 `CodingTask.skill_selection` 含待装可选 Skill 时，按 `snapshot_sha` 幂等追加链接这些可选 Skill 并更新收据与 `.gitignore`（保留 `INITIAL` 已建好的常驻软链）；重试同一次 `CODING` 不破坏已有常驻链与可选链；续跑（`resume_session_id`）仍跳过安装。
+- **控制端侧（[app/controler/workflow/attempts.py](../../app/controler/workflow/attempts.py)、[app/controler/workflow/results.py](../../app/controler/workflow/results.py)）：**
+  - `AttemptService.read_initialized_workspace_inputs` 对任意 `flow.issue_number is not None` 均拉取完整 `task_content`。
+  - `AttemptService.on_workspace_initialized` 移除 `if delivery is None` 分叉，统一调用 `enqueue_naming(flow, content, skills=...)`（并在 Issue Flow 时将该完整 `content` 随作业保存供后续 `enqueue_coding` 直接复用）。
+  - `ResultApplication._apply_inference` 统一处理 `flow_naming`：核验 `title`、`branch_slug` 及（有候选时的）`skills`；仅当 `delivery is None` 时校验远端分支、写入 `flow.title` 并采用 `branch_slug`，当 `delivery is not None` 时不采纳命名结果，保留既有标题与 `delivery.branch`，仅透传选出的 `SkillSelection` 入队 `CODING`。
+
+#### 不采用的方案与原因
+
+1. **在 `[002]` 中为已有分支单独新增 `validation="skill_selection"` 类型与分支重试路径（已取代）：** 统一经由 `flow_naming` 并在已有 `delivery` 时忽略命名结果，彻底消除了第二套推理校验模式、`on_workspace_initialized` 分叉以及额外重试分支。
+2. **延迟到 `CODING` 再链接 `always_on` Skill（已取代）：** 在 `INITIAL` 检出工作区后立即链接常驻项，既让无可选 Skill 时的 `CODING` 无需再触碰快照，也能在 `INITIAL` 阶段提前暴露 `.gitignore` 归属冲突或无效 `SKILL.md` 头部。
