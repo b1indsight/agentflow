@@ -130,7 +130,7 @@ async def test_initial_freezes_flow_base_and_fetches_full_issue_for_naming_and_c
     from app.github import Issue
     from tests.workspace_fixtures import report_settled
 
-    flow = ControlService(database=store.database).create_flow("owner/repo", 8, 42, base_branch="stable", issue_title="Export orders")
+    flow = ControlService(database=store.database).create_flow("owner/repo", 8, 42, base_branch="stable")
     initial, = store.jobs.list_jobs(flow.id)
     assert initial.payload["workspace_init"]["base_branch"] == store.flows.get_flow(flow.id).base_branch == "stable"
     register_worker(store, "worker-a", repo=flow.repo, epoch="epoch")

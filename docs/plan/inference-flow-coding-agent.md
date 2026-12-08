@@ -278,7 +278,7 @@ class AskResult(ProtocolModel):
   - `JobCoordinator.initialize_execution` 为 `AskTask` 下发 `(defaults.utility_model, defaults.utility_effort)` 到 `AssignmentArguments.model` / `effort`（协议不增加 `utility_*` 字段），`_assignment_secret` 对 `AskTask` 返回 `None`（不签发推送令牌）。
   - `ResultApplication._apply` 处理 `JobKind.ASK`：`delivery is None` 时校验 `title` / `branch_slug` 与远端分支可用性（可重试 GitHub 错误经 `verify_next_at` 退避），原子写入 `flow.title` 并入队 `CODING`；`delivery is not None` 时忽略 `AskResult` 中的任何命名字段，保留原有 `flow.title` 与 `delivery.branch` 并直接入队 `CODING`（沿用保存的 `issue_content`）。
   - `JobKind.ASK` 失败将 Flow 转入 `BLOCKED`；显式 `retry()` 优先经 `AttemptService.retry_ask` 直接复用已初始化的工作区重试 `JobKind.ASK`（仅当工作区绑定丢失/释放时回退重跑 `INITIAL`）。
-  - 移除协议中的 `WorkspaceSkillCatalog`、`SkillCandidate`、`SkillSelection`、`InstalledSkillName` 与领域层的 `SkillSelectionScope` 及未使用的 `AttemptService.enqueue_naming`；将 `BRANCH_SLUG_SHAPE` / `BRANCH_SLUG_PATTERN` / `is_valid_flow_title` / `is_valid_branch_slug` / `reopened_branch` 收敛到 [app/domain/branches.py](../../app/domain/branches.py) 作为控制端与 Worker 的单一契约所有者。
+  - 移除协议中的 `WorkspaceSkillCatalog`、`SkillCandidate`、`SkillSelection`、`InstalledSkillName` 与领域层的 `SkillSelectionScope`、未使用的 `AttemptService.enqueue_naming` / `retry_failed_naming`、只写不读的 `issue_title` 传参链及 `_apply_inference` / `settle_inference` 中的旧 `flow_naming` 活跃分支（仅在 `InferenceJob.validation` 的 `Literal` 中保留 `"flow_naming"` 以反序列化历史数据库行）；将 `BRANCH_SLUG_SHAPE` / `BRANCH_SLUG_PATTERN` / `is_valid_flow_title` / `is_valid_branch_slug` / `reopened_branch` 收敛到 [app/domain/branches.py](../../app/domain/branches.py) 作为控制端与 Worker 的单一契约所有者。
 
 #### 不采用的方案与原因
 

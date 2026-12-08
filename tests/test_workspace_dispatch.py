@@ -35,11 +35,10 @@ from app.worker.state.execution import ExecutionState
 from tests.github import RecordingGitHub
 from tests.test_coordinator import coordinator
 from tests.test_worker_workspaces import managed_seed
-from tests.worker_fixtures import NamingInference
 from tests.worker_storage import journal_json
 
 
-class ControlledWorker(NamingInference, WorkerRuntime):
+class ControlledWorker(WorkerRuntime):
     def __init__(self, root: Path, limit: int) -> None:
         super().__init__(WorkerSettings(
             worker_id="worker-a", worker_token=SecretStr("test"), serve_ws_url="wss://unused",

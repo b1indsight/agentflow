@@ -11,7 +11,6 @@ from psycopg.rows import class_row
 from psycopg.types.json import Jsonb
 
 from app.contracts.protocol import InferenceResult
-from app.domain.flow_policy import FlowEvent
 from app.domain.inference_models import InferenceFailure, InferenceJob, InferenceTask
 from app.domain.inference_policy import decide_inference_cancellation, decide_inference_settlement
 from app.domain.models import Job, JobKind, JobState
@@ -33,7 +32,7 @@ class InferenceStore(Repository):
 
     def enqueue_inference(
         self, task: InferenceTask, *, flow_id: int | None = None,
-        batch_id: int | None = None, validation: Literal["text", "review", "flow_naming"] = "text",
+        batch_id: int | None = None, validation: Literal["text", "review"] = "text",
     ) -> Job:
         """Freeze a logical call once; a batch's consumed recoverable failure allows another call.
 
@@ -257,9 +256,6 @@ class InferenceStore(Repository):
         if job.flow_id is not None:
             flow = FlowStore(self._db).get_flow(job.flow_id)
             if flow is not None and job.attempt_id == flow.current_attempt_id:
-                if (state is JobState.FAILED and call.validation == "flow_naming"
-                        and flow.title_job_id == job.id and flow.accepts(JobKind.CODING)):
-                    FlowStore(self._db).transition(flow, FlowEvent.RESULT_FAILED)
                 FlowStore(self._db).try_archive(job.flow_id)
 
     def recover_inference(self, worker_id: str | None = None) -> None:

@@ -204,12 +204,12 @@ class FlowStore(Repository):
         )
 
     def set_title_job(self, flow_id: int, job_id: int) -> None:
-        """Point the Flow at the naming inference whose result may set its title."""
+        """Point the Flow at the Ask preparation job whose result may set its title."""
         with self._db.connection() as connection:
             connection.execute("UPDATE flows SET title_job_id=%s WHERE id=%s", (job_id, flow_id))
 
     def set_title(self, flow_id: int, job_id: int, title: str) -> None:
-        """Record a naming result only while that inference is still the Flow's naming job."""
+        """Record a naming result only while that job is still the Flow's naming job."""
         with self._db.connection() as connection:
             row = connection.execute(
                 "UPDATE flows SET title=%s WHERE id=%s AND title_job_id=%s"

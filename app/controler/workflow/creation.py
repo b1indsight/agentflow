@@ -17,7 +17,7 @@ class FlowService:
 
     def create_flow(
         self, repo: str, issue_number: int | None, installation_id: int | None,
-        *, base_branch: str | None = None, issue_title: str | None = None,
+        *, base_branch: str | None = None,
         task_content: str | None = None, images: list[str] | None = None,
         coding_agent: CodingBackend | None = None,
     ) -> Flow | None:
@@ -34,6 +34,6 @@ class FlowService:
             flow = flows.insert_flow(repo, issue_number, installation_id, task_content=task_content, base_branch=base_branch)
             if images:
                 AgentInputStore(tx).save_images(flow.id, images)
-            flow = AttemptService(tx).create_attempt(flow, coding_agent=coding_agent, issue_title=issue_title)
+            flow = AttemptService(tx).create_attempt(flow, coding_agent=coding_agent)
         logger.info("flow {} created (queued) for {}", flow.id, repo)
         return flow

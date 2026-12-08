@@ -2,11 +2,8 @@
 
 from __future__ import annotations
 
-from uuid import uuid4
-
 from app.contracts.protocol import AskTask, CodingTask, WorkspaceInitTask
 from app.controler.workflow.preparation import AttemptTaskUnavailable, PreparationReads
-from app.domain.branches import BRANCH_SLUG_PATTERN, reopened_branch
 from app.domain.models import (
     Attempt,
     CodingBackend,
@@ -14,17 +11,13 @@ from app.domain.models import (
     FlowDelivery,
     Job,
     JobKind,
-    JobState,
 )
 from app.github import GitHubApp
 from app.persistence.agent_inputs import AgentInputStore
 from app.persistence.attempts import AttemptStore
 from app.persistence.database import Database
 from app.persistence.flows import FlowStore
-from app.persistence.inference import InferenceStore
 from app.persistence.jobs import JobStore
-
-__all__ = ["BRANCH_SLUG_PATTERN", "AttemptService", "reopened_branch"]
 
 
 class AttemptService:
@@ -35,16 +28,13 @@ class AttemptService:
         self._flows = FlowStore(database)
         self._attempts = AttemptStore(database)
         self._jobs = JobStore(database)
-        self._inference = InferenceStore(database)
 
-    def create_attempt(
-        self, flow: Flow, *, coding_agent: CodingBackend | None = None, issue_title: str | None = None,
-    ) -> Flow:
+    def create_attempt(self, flow: Flow, *, coding_agent: CodingBackend | None = None) -> Flow:
         """Select a new Attempt, enqueue workspace initialization and return the updated Flow."""
         started_at = flow.created_at if flow.current_attempt_id is None else self._database.now()
         attempt = self._attempts.create(flow.id, coding_agent=coding_agent, created_at=started_at)
         flow = self._flows.select_attempt(flow, attempt)
-        self.enqueue_initial(flow, {"issue_title": issue_title} if issue_title else None)
+        self.enqueue_initial(flow)
         return flow
 
     def enqueue_initial(self, flow: Flow, payload: dict | None = None) -> Job:
@@ -203,22 +193,3 @@ class AttemptService:
             base_branch=delivery.base_branch,
             remote="origin",
         )
-
-    def retry_failed_naming(self, flow: Flow) -> bool:
-        """Reuse a completed checkout when only legacy inference branch naming failed."""
-        naming = self._jobs.get_job(flow.title_job_id) if flow.title_job_id is not None else None
-        if (naming is None or naming.kind is not JobKind.INFERENCE
-                or naming.attempt_id != flow.current_attempt_id or naming.state is not JobState.FAILED):
-            return False
-        initial = self._jobs.latest_initial(flow.required_attempt_id)
-        execution = self._flows.get_flow_execution(flow.id)
-        if initial is None or initial.state is not JobState.DONE or execution is None or execution.released_at:
-            return False
-        inference = naming.inference
-        if inference is None:
-            return False
-        retry = self._inference.enqueue_inference(
-            inference.task.model_copy(update={"request_id": uuid4().hex}), flow_id=flow.id, validation="flow_naming",
-        )
-        self._flows.set_title_job(flow.id, retry.id)
-        return True

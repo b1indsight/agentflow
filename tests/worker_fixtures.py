@@ -17,7 +17,7 @@ from app.worker.runtime import WebSocketTransport, WorkerRuntime
 from tests.test_communication_session import Socket
 
 
-class NamingInference:
+class StubInference:
     """Runtime mixin scripting only the model answer, not dispatch or result handling."""
 
     def inference_capability(self):
@@ -26,7 +26,7 @@ class NamingInference:
     async def infer(self, task, *, coding_agent=None, model=None, effort=None):
         return InferenceOutput(
             request_id=task.request_id, request_digest=task.digest, adapter_version="codex/v1",
-            text='{"title":"Implement task","branch_slug":"feat/implement-task"}',
+            text="Stub answer",
         )
 
 

@@ -51,7 +51,7 @@ from tests.test_remote_e2e import remote_flow as remote_flow  # noqa: PLC0414
 from tests.test_worker_client import assignment_message, registered_message
 from tests.test_worker_session import _assignment
 from tests.test_workspace_dispatch import wait_until
-from tests.worker_fixtures import NamingInference, inventory, run_worker
+from tests.worker_fixtures import inventory, run_worker
 
 pytestmark = pytest.mark.usefixtures("recording_resources")
 
@@ -164,8 +164,6 @@ async def test_inference_cleanup_keeps_its_slot_without_blocking_coding(store, r
             return InferenceCapability(adapter_version="codex/v1")
 
         async def infer(self, task, *, coding_agent=None, model=None, effort=None):
-            if task.output_schema is not None:
-                return await NamingInference().infer(task, coding_agent=coding_agent)
             infer_entered.set()
             try:
                 await infer_release.wait()
@@ -562,8 +560,6 @@ async def test_slow_coding_dispatch_keeps_inference_live(store, remote_flow, mon
             return InferenceCapability(adapter_version="codex/v1")
 
         async def infer(self, task, *, coding_agent=None, model=None, effort=None):
-            if task.output_schema is not None:
-                return await NamingInference().infer(task, coding_agent=coding_agent)
             inferring.set()
             await infer_release.wait()
             return InferenceOutput(request_id=task.request_id, request_digest=task.digest,

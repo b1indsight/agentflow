@@ -335,14 +335,15 @@ async def create_flow(request: Request, body: CreateFlowRequest) -> FlowDetail:
         repository = await repo_api.fetch_repository(runtime.github.installation(body.installation_id), body.repo)
         if repository.archived:
             raise ConsoleFailure("repository_archived")
-        issue = await Issue(repository, body.issue_number).refetch() if body.issue_number is not None else None
+        if body.issue_number is not None:
+            await Issue(repository, body.issue_number).refetch()
     except GitHubError as error:
         raise _github_failure(error) from error
 
     def command() -> FlowDetail:
         flow = FlowService(runtime.database).create_flow(
             repository.full_name, body.issue_number, body.installation_id,
-            base_branch=body.base_branch, issue_title=issue.title if issue else None,
+            base_branch=body.base_branch,
             task_content=body.task_content, images=body.images, coding_agent=body.coding_agent,
         )
         if flow is None:

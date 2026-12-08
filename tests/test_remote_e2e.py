@@ -47,7 +47,7 @@ from tests.test_vcs import _git, _git_fixture
 from tests.test_worker_executor import RecordingAgent
 from tests.test_worker_workspaces import managed_seed
 from tests.test_workspace_dispatch import wait_until
-from tests.worker_fixtures import NamingInference, run_worker
+from tests.worker_fixtures import StubInference, run_worker
 
 
 class QueueSocket:
@@ -167,7 +167,7 @@ def remote_flow(store, tmp_path, monkeypatch, recording_resources, server_runtim
     # Script coding on the shared backend instance while keeping native history reads real.
     monkeypatch.setattr(agent, "read_history", worker._agents[worker.settings.coding_agent].read_history)
     monkeypatch.setitem(worker._agents, worker.settings.coding_agent, agent)
-    inference = NamingInference()
+    inference = StubInference()
     monkeypatch.setattr(worker, "infer", inference.infer)
     monkeypatch.setattr(worker, "inference_capability", inference.inference_capability)
     worker.root_lock.acquire()
@@ -266,9 +266,6 @@ async def test_cancel_unreceived_dispatch_after_worker_restart(store, remote_flo
     control.cancel(flow)
     intent = required(store.stops.pending("worker-1"))
     restarted = WorkerRuntime(worker.settings)
-    inference = NamingInference()
-    monkeypatch.setattr(restarted, "infer", inference.infer)
-    monkeypatch.setattr(restarted, "inference_capability", inference.inference_capability)
     monkeypatch.setattr("app.worker.execution.executor.WorkerExecutor.execute",
                         AsyncMock(side_effect=RuntimeError("scripted executor exit")))
     async with remote_connection(server, restarted):

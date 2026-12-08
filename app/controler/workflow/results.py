@@ -29,7 +29,7 @@ from app.contracts.result_models import (
 from app.contracts.turn_content import coding_failure_status
 from app.controler.config import ServerSettings
 from app.controler.workflow.archive import archive_plan, merge_notice_plan, verify_archive
-from app.controler.workflow.attempts import AttemptService, reopened_branch
+from app.controler.workflow.attempts import AttemptService
 from app.controler.workflow.effects import ResultEffects
 from app.controler.workflow.initial import initial_plan
 from app.controler.workflow.plans import failed_plan
@@ -39,7 +39,7 @@ from app.controler.workflow.preparation import (
     PreparationReads,
 )
 from app.controler.workflow.revisions import revision_plan, verify_revision_result
-from app.domain.branches import is_valid_branch_slug, is_valid_flow_title
+from app.domain.branches import is_valid_branch_slug, is_valid_flow_title, reopened_branch
 from app.domain.flow_policy import FlowEvent
 from app.domain.inference_models import InferenceError, InferenceFailure
 from app.domain.json import strict_json
@@ -152,7 +152,7 @@ class ResultApplication:
             job = self.jobs.get_job(job_id)
             if job is not None and job.result_applied_at is not None:
                 return job.state
-            if (job and job.kind in {JobKind.INFERENCE, JobKind.INITIAL, JobKind.ASK}
+            if (job and job.kind in {JobKind.INITIAL, JobKind.ASK}
                     and job.verify_next_at is not None and self.database.now() < job.verify_next_at):
                 raise ResultPending(job.verify_last_error or "GitHub read deferred")
             if job is not None and job.kind is JobKind.INFERENCE:
@@ -166,76 +166,25 @@ class ResultApplication:
         return self.result_store.defer_verification(job, failure.error, deadline=deadline)
 
     async def _apply_inference(self, job: Job) -> JobState:
-        """Validate saved inference results and publish only structured Flow names."""
+        """Validate saved inference results and commit their terminal state."""
         inference = job.inference
         if inference is None or inference.current_task is None or job.result_payload is None:
             raise ValueError("inference application requires a persisted assignment and result")
         failure = None
-        title = None
-        branch_slug = None
         try:
             result = InferenceResult.model_validate(job.result_payload)
             if result.output is not None:
                 result.output.validate_for(inference.current_task)
                 if inference.validation == "review":
                     TriageVerdict.model_validate(strict_json(result.output.text), context={"judge_response": True})
-                elif inference.validation == "flow_naming":
-                    output = strict_json(result.output.text)
-                    if not isinstance(output, dict) or set(output) != {"title", "branch_slug"}:
-                        raise ValueError("expected title and branch_slug")
-                    title, branch_slug = output["title"], output["branch_slug"]
-                    if not is_valid_flow_title(title) or not is_valid_branch_slug(branch_slug):
-                        raise ValueError("invalid title or branch_slug")
         except InferenceError as error:
             failure = error.failure
         except ValueError:
             failure = InferenceFailure(code="invalid_response")
-        issue_content = None
-        branch_error = None
-        branch_verified = False
-        if failure is None and isinstance(branch_slug, str) and job.flow_id is not None:
-            flow = self.flows.get_flow(job.flow_id)
-            if (flow and flow.accepts(JobKind.CODING) and flow.title_job_id == job.id
-                    and flow.current_attempt_id == job.attempt_id):
-                if ActivityStore(self.database).flow_event(flow.id, flow.required_attempt_id, "attempt_started"):
-                    branch_slug = reopened_branch(branch_slug, flow.required_attempt_id)
-                reads = PreparationReads(self.database, self.settings)
-                try:
-                    await reads.require_available_branch(job, reads.repository(flow, self.github), branch_slug)
-                    if flow.issue_number is not None:
-                        issue_content = await reads.task_content(job, flow, reads.repository(flow, self.github))
-                    branch_verified = True
-                except PreparationReadFailure as exc:
-                    if self._defer_read(job, exc):
-                        raise ResultPending(str(exc.error)) from exc
-                    branch_error = str(exc.error)
-                except AttemptTaskUnavailable as exc:
-                    branch_error = str(exc)
-        if branch_error:
-            failure = InferenceFailure(code="configuration")
         with self.database.transaction() as tx:
             applied = self.inference.using(tx).complete_inference_result(job.id, failure=failure)
             current = self.jobs.using(tx).get_job(job.id)
             assert current is not None
-            if applied and branch_error and current.state is JobState.FAILED:
-                self.jobs.using(tx).set_job_error(job.id, branch_error)
-            if (applied and current.state is JobState.DONE and job.flow_id is not None
-                    and inference.validation == "flow_naming"):
-                flow = self.flows.using(tx).get_flow(job.flow_id)
-                if (flow is not None and flow.title_job_id == job.id
-                        and flow.current_attempt_id == job.attempt_id
-                        and flow.current_attempt_id == inference.source_attempt_id):
-                    assert isinstance(title, str)
-                    self.flows.using(tx).set_title(flow.id, job.id, title.strip())
-                    if flow.accepts(JobKind.CODING):
-                        if not branch_verified:
-                            raise ResultPending("Flow changed while checking its coding branch")
-                        assert isinstance(branch_slug, str)
-                        initial = self.jobs.using(tx).latest_initial(flow.required_attempt_id)
-                        if initial is None or initial.state is not JobState.DONE:
-                            raise ValueError("Naming requires completed workspace initialization")
-                        AttemptService(tx).enqueue_coding(flow, branch=branch_slug, initial=initial,
-                                                         issue_content=issue_content)
         if applied and current.state in (JobState.DONE, JobState.FAILED):
             emit_hook(self.plugins, "on_job_finished", job=current, state=current.state, flow=None)
         return current.state

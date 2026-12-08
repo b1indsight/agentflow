@@ -68,7 +68,7 @@ from tests.test_worker_handler import queued_coding as queued_coding  # noqa: PL
 from tests.test_worker_workspaces import managed_seed
 from tests.test_workspace_inventory import merged_business
 from tests.wire import worker_message
-from tests.worker_fixtures import NamingInference, run_worker, server_callbacks, worker_runtime
+from tests.worker_fixtures import run_worker, server_callbacks, worker_runtime
 from tests.worker_storage import manifest_json
 
 
@@ -345,9 +345,6 @@ async def test_gateway_and_worker_cancel_over_duplex_protocol(
         worker_id="worker-1", worker_token="worker-secret", serve_ws_url="wss://unused",
         worker_root=root, worker_repo_workspace_limit=2 if overflow else 1,
     ))
-    inference = NamingInference()
-    monkeypatch.setattr(client, "infer", inference.infer)
-    monkeypatch.setattr(client, "inference_capability", inference.inference_capability)
     client.initialize()
     pool = client.workspaces
     default = pool.initialize()
@@ -650,9 +647,6 @@ async def test_stop_without_ack_reuses_workspace_and_reconnect_ack_preserves_new
         worker_id="worker-1", worker_token="worker-secret", serve_ws_url="wss://unused",
         worker_root=root, worker_repo_workspace_limit=1,
     ))
-    inference = NamingInference()
-    monkeypatch.setattr(client, "infer", inference.infer)
-    monkeypatch.setattr(client, "inference_capability", inference.inference_capability)
     client.initialize()
     pool = client.workspaces
     session = ExecutionState(root, flows[0].id)
