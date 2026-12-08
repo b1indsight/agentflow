@@ -2,12 +2,12 @@ from pathlib import Path
 
 import pytest
 
-from app.domain.models import VcsKind
 from app.worker.execution.skill import (
     SkillLinks,
     clear_skill_links,
-    discover_workspace_skills,
+    link_always_on_skills,
     link_selected_skills,
+    list_optional_skills,
     skill_link_dirs,
 )
 from app.worker.execution.vcs import VcsVerificationError, _required_stdout
@@ -34,21 +34,20 @@ async def test_flow_links_only_always_on_and_selected_skills(tmp_path: Path):
 
     receipt = SkillLinks(tmp_path, "test-slot")
     assert skill_link_dirs(workspace, receipt) == ()
-    catalog = discover_workspace_skills(checkout, workspace, receipt)
-    assert catalog.snapshot_sha == sha
-    assert catalog.vcs is VcsKind.GIT
-    assert catalog.installed_skills == ["local-owned", "style"]
-    assert [(item.name, item.description, item.allowed_tools) for item in catalog.candidates] == [
-        ("database", "For database tasks & reviews", "Read Grep"),
-        ("ui", "For ui tasks & reviews", "Read Grep"),
-    ]
-    # Always-on skills are linked eagerly during INITIAL while optional skills await selection.
+    assert link_always_on_skills(checkout, workspace, receipt) == ["style"]
+    candidates = list_optional_skills(checkout, workspace, receipt)
+    assert [item.name for item in candidates] == ["database", "ui"]
+    assert "<skill><name>database</name><description>For database tasks &amp; reviews</description><allowed-tools>Read Grep</allowed-tools></skill>" == candidates[0].selection_entry()
+    assert "PRIVATE" not in candidates[0].selection_entry()
+    # Always-on skills are linked eagerly during INITIAL while optional skills await Ask selection.
     assert (links / "style").resolve() == checkout / "style"
     assert not (links / "database").exists() and not (links / "ui").exists()
     assert not (links / "local-owned").is_symlink()
 
     link_selected_skills(checkout, workspace, ["database"], receipt)
-    # Re-applying the same selection (e.g. coding retry on the same workspace) stays idempotent.
+    # Re-selecting on an Ask retry replaces stale optional links while preserving always-on skills.
+    link_selected_skills(checkout, workspace, ["ui"], receipt)
+    assert not (links / "database").exists() and (links / "ui").resolve() == checkout / "ui"
     link_selected_skills(checkout, workspace, ["database"], receipt)
     assert (links / "database").resolve() == checkout / "database"
     assert not (links / "ui").exists()

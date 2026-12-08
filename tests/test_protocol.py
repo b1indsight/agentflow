@@ -9,9 +9,10 @@ from pydantic import JsonValue, ValidationError
 from app.contracts.protocol import (
     PROTOCOL_VERSION,
     AcceptResultRequest,
+    AskResult,
+    AskTask,
     AssignmentArguments,
     CancelJob,
-    CodingTask,
     CodingTaskResult,
     ExecuteRequest,
     ExecuteResult,
@@ -20,11 +21,8 @@ from app.contracts.protocol import (
     FlowToolRequest,
     Register,
     Registered,
-    SkillCandidate,
-    SkillSelection,
     WorkspaceInitResult,
     WorkspaceInitTask,
-    WorkspaceSkillCatalog,
     accept_result_id,
     call_header,
     execution_call_id,
@@ -33,7 +31,7 @@ from app.contracts.protocol import (
     terminal_digest,
     terminal_id,
 )
-from app.domain.models import Job, JobKind, JobState, VcsKind
+from app.domain.models import Job, JobKind, JobState
 
 
 def test_execute_request_requires_a_claim_and_its_own_attempt() -> None:
@@ -487,20 +485,18 @@ def test_archive_notification_requires_complete_identity(flow, attempt):
                      flow_id=flow, attempt_id=attempt, session_id=None)
 
 
-def test_skill_catalog_and_selection_protocol_contracts() -> None:
-    sha = "a" * 40
+def test_ask_task_and_result_protocol_contracts() -> None:
     assert WorkspaceInitResult().model_dump(mode="json") == {"kind": "workspace_init"}
-    init = WorkspaceInitResult(
-        skills=WorkspaceSkillCatalog(
-            snapshot_sha=sha,
-            candidates=[SkillCandidate(name="database", description="Schema migrations", allowed_tools="Read")],
-            installed_skills=["plan-first-workflow", "style"],
-            vcs=VcsKind.JJ,
-        ),
+    ask_task = AskTask(
+        flow_id=3, attempt_id=7, repo="owner/repo", issue_number=None,
+        task_content="Migrate orders table", coding_agent="codex", need_naming=True,
     )
-    assert WorkspaceInitResult.model_validate_json(init.model_dump_json()) == init
-    coding = CodingTask.model_validate({**TASK, "skill_selection": {"snapshot_sha": sha, "skills": ["database"]}})
-    assert coding.skill_selection == SkillSelection(snapshot_sha=sha, skills=["database"])
+    assert AskTask.model_validate_json(ask_task.model_dump_json()) == ask_task
+    ask_result = AskResult(title="Migrate orders", branch_slug="feat/migrate-orders", session_id="ask-1")
+    assert AskResult.model_validate_json(ask_result.model_dump_json()) == ask_result
+    assert AskResult().model_dump(mode="json") == {
+        "kind": "ask", "title": None, "branch_slug": None, "session_id": None,
+    }
     with pytest.raises(ValidationError, match="extra_forbidden"):
         AssignmentArguments.model_validate({
             **IDENTITY, "flow_id": 3, **LOCATION, "task": TASK, "utility_model": "fast",

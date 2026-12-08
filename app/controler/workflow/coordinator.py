@@ -12,6 +12,7 @@ from pluggy import PluginManager
 
 from app.contracts.protocol import (
     MAX_PAYLOAD_ITEMS,
+    AskTask,
     AssignmentSecret,
     CodingTask,
     ExecutionTask,
@@ -217,7 +218,7 @@ class JobCoordinator:
             raise PreparationStale("preparation changed before dispatch")
         model = None
         effort = None
-        if isinstance(prepared, CodingTask):
+        if isinstance(prepared, (AskTask, CodingTask)):
             owner = next((item for item in self.workers.list_workspaces(worker)
                           if item.repository is None and item.connection_epoch == epoch), None)
             attempt = self.attempts.get_attempt(prepared.attempt_id)
@@ -229,7 +230,10 @@ class JobCoordinator:
                 prepared.coding_agent = attempt.coding_agent
             defaults = SettingsStore(self.database).get().models.get(attempt.coding_agent)
             if defaults is not None:
-                model, effort = defaults.model, defaults.effort
+                if isinstance(prepared, AskTask):
+                    model, effort = defaults.utility_model, defaults.utility_effort
+                else:
+                    model, effort = defaults.model, defaults.effort
         try:
             secret = await self._assignment_secret(job, prepared)
         except Exception as exc:  # noqa: BLE001 - signing errors become durable control failures
@@ -314,11 +318,13 @@ class JobCoordinator:
                 flows=self.flows, attempts=self.attempts, reviews=self.reviews,
                 fail=self.fail,
             )
-        if job.kind in (JobKind.INITIAL, JobKind.CODING):
+        if job.kind in (JobKind.INITIAL, JobKind.ASK, JobKind.CODING):
             try:
                 self.attempt_service.check_execution_binding(flow, job)
                 if job.kind is JobKind.CODING:
                     return self.attempt_service.load_coding_task(job, flow)
+                if job.kind is JobKind.ASK:
+                    return self.attempt_service.load_ask_task(job, flow)
                 elif job.payload and "workspace_init" in job.payload:
                     prepared = WorkspaceInitTask.model_validate(job.payload["workspace_init"])
                     if (prepared.flow_id != flow.id or prepared.attempt_id != job.attempt_id

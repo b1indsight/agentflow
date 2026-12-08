@@ -11,6 +11,8 @@ from pydantic import SecretStr
 
 from app.contracts.conversation import HistoryPage, HistoryQuery
 from app.contracts.protocol import (
+    AskResult,
+    AskTask,
     AssignmentSecret,
     CodingResult,
     CodingTask,
@@ -563,3 +565,43 @@ async def test_stop_preserves_edits_until_next_initial_prepares_new_generation(
     assert newer.generation == binding.generation + 1 and pool.path(newer) == repo
     assert (repo / "README.md").read_text() == "base\n"
     assert not (repo / "untracked").exists()
+
+
+async def test_ask_short_circuits_without_candidates_and_rejects_workspace_edits(tmp_path, initial_workspace):
+    journal, pool = initial_workspace
+    binding = pool.lookup("owner/repo", journal.assignment.flow_id)
+    repo = pool.path(binding)
+
+    # 1. Existing-branch Ask with no optional skills short-circuits with zero agent calls.
+    idle_agent = RecordingAgent()
+    idle_agent.start = AsyncMock(side_effect=AssertionError("short-circuit should not invoke agent"))
+    ask_short = AskTask(
+        flow_id=journal.assignment.flow_id, attempt_id=1, repo="owner/repo", issue_number=None,
+        task_content="Reuse branch", need_naming=False,
+    )
+    journal_short = ExecutionState(tmp_path / "short-state", flow_id=journal.assignment.flow_id)
+    journal_short.record_received(_assignment(
+        flow_id=journal.assignment.flow_id, job_id=10,
+        workspace=binding.slot_id, generation=binding.generation,
+    ).model_copy(update={"assignment_token": "ask-short", "task": ask_short, "secret": None}))
+    journal_short.record_started()
+    executor = WorkerExecutor(tmp_path, idle_agent, worker_id="worker-1", state=journal_short, workspaces=pool)
+    assert await executor.execute(ask_short, None, tool_caller=RecordingToolCaller()) == AskResult()
+
+    # 2. Ask mode rejects dirty edits made to the workspace.
+    class DirtyAskAgent(RecordingAgent):
+        async def start(self, task, cwd, **kwargs):
+            (cwd / "dirty.txt").write_text("oops")
+            return CodingExecutionResult("ask-dirty", '{"title":"Bad","branch_slug":"fix/dirty"}', 0)
+
+    ask_named = ask_short.model_copy(update={"need_naming": True})
+    journal_dirty = ExecutionState(tmp_path / "dirty-state", flow_id=journal.assignment.flow_id)
+    journal_dirty.record_received(_assignment(
+        flow_id=journal.assignment.flow_id, job_id=11,
+        workspace=binding.slot_id, generation=binding.generation,
+    ).model_copy(update={"assignment_token": "ask-dirty", "task": ask_named, "secret": None}))
+    journal_dirty.record_started()
+    dirty_executor = WorkerExecutor(tmp_path, DirtyAskAgent(), worker_id="worker-1", state=journal_dirty, workspaces=pool)
+    with pytest.raises(VcsVerificationError):
+        await dirty_executor.execute(ask_named, None, tool_caller=RecordingToolCaller())
+    assert (repo / "dirty.txt").exists()

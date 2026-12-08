@@ -290,8 +290,9 @@ class AmpCodingAgent(CodingAgent):
         # broker or its token; it preserves the existing no-broker behavior.
         mcp = {"flow": ({"url": url, "headers": {"Authorization": "Bearer ${AGENTFLOW_MCP_TOKEN}"}}
                         if url is not None else {"url": "http://127.0.0.1:0/mcp"})}
+        persistent = session_id is not None or (context is not None and context.keep_session)
         extra = ""
-        if context is not None or session_id is not None:
+        if persistent:
             extra += ("\n\nFor this worker thread, opt out of automatic GitHub follow-ups. "
                        "Do not subscribe this thread to PR or CI events; AgentFlow delivers review feedback "
                        "as a separate assignment. If an existing subscription sends an event, continue the "
@@ -315,8 +316,8 @@ class AmpCodingAgent(CodingAgent):
                 "--visibility", "private", "--no-ide", "--no-notifications",
                 "--execute", "--stream-json", "--log-file", os.devnull,
             ]
-            # Only coding assignments need to keep their native thread open across jobs.
-            if context is not None or session_id is not None:
+            # Only persistent coding assignments need to keep their native thread open across jobs.
+            if persistent:
                 args.append("--no-archive-after-execute")
             # Native continuation owns its model; only new threads use current settings.
             if session_id is None:
@@ -325,7 +326,7 @@ class AmpCodingAgent(CodingAgent):
                     args.extend(["--effort", effort])
             secrets = credential_values(environment)
             capture = (Capture(self._history.store, session_id, prompt, secrets)
-                       if self._history.store and (context is not None or session_id) else None)
+                       if self._history.store and persistent else None)
             complete = False
             try:
                 process = await AmpCodingAgent.run_process(args, cwd=cwd, env=environment, input_text=prompt,

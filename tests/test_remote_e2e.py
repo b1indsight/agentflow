@@ -1,10 +1,12 @@
 """Duplex worker/server runtime coverage with PostgreSQL and a scripted external agent."""
 
 import asyncio
+import json
 import subprocess
 from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from unittest.mock import AsyncMock
 
 import httpx
@@ -128,6 +130,22 @@ def remote_flow(store, tmp_path, monkeypatch, recording_resources, server_runtim
 
         async def start(self, task, cwd, *, output_schema=None, context=None, model=None,
                         effort=None, max_output_bytes=None):
+            if context is None or context.github is None:
+                from app.domain.models import CodingExecutionResult
+                payload: dict[str, object] = {}
+                schema = (
+                    json.loads(output_schema.read_text(encoding="utf-8"))
+                    if isinstance(output_schema, Path)
+                    else output_schema
+                )
+                props = schema.get("properties", {}) if isinstance(schema, dict) else {}
+                if "title" in props:
+                    payload["title"] = "Implement task"
+                if "branch_slug" in props:
+                    payload["branch_slug"] = "feat/implement-task"
+                if "skills" in props:
+                    payload["skills"] = []
+                return CodingExecutionResult("ask-session", json.dumps(payload), 0)
             self.models.append(model)
             self.efforts.append(effort)
             self.started.append((task, cwd))
@@ -195,7 +213,11 @@ async def test_running_worker_obtains_replacement_over_current_connection(store,
         return cap.model_copy(update={"expires_at": clock + timedelta(hours=1),
                                       "token": SecretStr(f"test-token-{clock.date()}")})
 
+    start = agent.start
+
     async def delayed_push(task, cwd, *, context, **kwargs):
+        if context is None or context.github is None:
+            return await start(task, cwd, context=context, **kwargs)
         nonlocal clock
         agent.started.append((task, cwd))
         branch = store.attempts.get_delivery(flow.id).branch
@@ -334,6 +356,9 @@ async def test_control_gateway_and_worker_client_complete_one_remote_job(store, 
     start = agent.start
 
     async def search_then_start(task, cwd, *, context, **kwargs):
+        if context is None or context.github is None:
+            assert context is not None and context.mcp_url is None and context.keep_session is False
+            return await start(task, cwd, context=context, **kwargs)
         link = cwd / ".agents/skills/style"
         assert link.is_symlink() and link.resolve().is_relative_to(worker.workspaces.inference_path)
         assert (link / "SKILL.md").read_text() == original
@@ -409,7 +434,7 @@ async def test_control_gateway_and_worker_client_complete_one_remote_job(store, 
     assert agent.efforts == ["ultra" if worker.settings.coding_agent == "codex" else "low"]
     named = store.flows.get_flow(flow.id)
     assert named.title == "Implement task" and delivery.branch == "feat/implement-task"
-    assert len([j for j in store.jobs.list_jobs(flow.id) if j.kind.value == "inference"]) == 1
+    assert len([j for j in store.jobs.list_jobs(flow.id) if j.kind is JobKind.ASK]) == 1
 
 
 @pytest.mark.parametrize("next_action", ["continue", "dirty", "unpublished", "early_input", "succeeded", "abandoned"])
@@ -611,7 +636,7 @@ async def test_first_new_assignment_without_a_source_ignores_previous_connection
 async def test_skill_selection_uses_utility_model_independently_of_coding_model(
     store, remote_flow, skill_repository, monkeypatch, utility_model, utility_effort,
 ):
-    from app.domain.inference_models import InferenceOutput
+    from app.domain.models import CodingExecutionResult
 
     optional = skill_repository / "database"
     optional.mkdir()
@@ -634,19 +659,20 @@ async def test_skill_selection_uses_utility_model_independently_of_coding_model(
     calls: list[tuple[str, str | None, str | None]] = []
     start = agent.start
 
-    async def capture_infer(task, *, coding_agent=None, model=None, effort=None):
-        prompt = task.messages[-1].content
-        assert "<name>database</name>" in prompt
-        assert "<installed_skills>style</installed_skills>" in prompt
-        assert "<name>style</name>" not in prompt
-        calls.append(("startup_inference", model, effort))
-        return InferenceOutput(
-            request_id=task.request_id, request_digest=task.digest, adapter_version="codex/v1",
-            text='{"title":"Implement task","branch_slug":"feat/implement-task","skills":["database"]}',
-        )
-
     async def capture_start(task, cwd, *, output_schema=None, context=None, model=None, effort=None, **kwargs):
-        assert context is not None  # Skill selection no longer runs an extra local coding-agent call.
+        if context is None or context.github is None:
+            assert context is not None and context.mcp_url is None and context.keep_session is False
+            assert (cwd / ".agents/skills/style").is_symlink()
+            assert "<name>database</name>" in task and "<name>style</name>" not in task
+            assert isinstance(output_schema, Path) and not output_schema.is_relative_to(cwd)
+            schema = json.loads(output_schema.read_text(encoding="utf-8"))
+            assert schema["properties"]["skills"]["items"]["enum"] == ["database"]
+            calls.append(("ask", model, effort))
+            return CodingExecutionResult(
+                "ask-1",
+                '{"title":"Implement task","branch_slug":"feat/implement-task","skills":["database"]}',
+                0,
+            )
         calls.append(("coding", model, effort))
         assert (cwd / ".agents/skills/style").is_symlink()
         assert (cwd / ".agents/skills/database").is_symlink()
@@ -656,20 +682,20 @@ async def test_skill_selection_uses_utility_model_independently_of_coding_model(
         return await start(task, cwd, output_schema=output_schema, context=context,
                            model=model, effort=effort, **kwargs)
 
-    monkeypatch.setattr(worker, "infer", capture_infer)
     monkeypatch.setattr(agent, "start", capture_start)
     async with remote_connection(server, worker):
         await wait_until(lambda: store.flows.get_flow(flow.id).state is FlowState.REVIEW)
         await wait_until(lambda: worker.executions[flow.id].state.load().acknowledged)
 
     assert calls == [
-        ("startup_inference", utility_model, utility_effort),
+        ("ask", utility_model, utility_effort),
         ("coding", "gpt-6.1-sol", "high"),
     ]
+    assert [job.kind.value for job in store.jobs.list_jobs(flow.id)] == ["initial", "ask", "coding"]
 
 
 async def test_workspace_failure_retries_initialization_before_coding(store, remote_flow, monkeypatch):
-    # A failed checkout must not start naming or coding; retry can reuse the reserved slot.
+    # A failed checkout must not start ask or coding; retry can reuse the reserved slot.
     flow, server, _, worker, agent = remote_flow
     claim = worker.workspaces.claim
     with monkeypatch.context() as patch:
@@ -684,5 +710,5 @@ async def test_workspace_failure_retries_initialization_before_coding(store, rem
             assert server.service.retry(store.flows.get_flow(flow.id))
             await wait_until(lambda: store.flows.get_flow(flow.id).state is FlowState.REVIEW)
             jobs = store.jobs.list_jobs(flow.id)
-            assert [job.kind.value for job in jobs] == ["initial", "initial", "inference", "coding"]
+            assert [job.kind.value for job in jobs] == ["initial", "initial", "ask", "coding"]
             assert jobs[3].source_job_id == jobs[1].id and len(agent.started) == 1

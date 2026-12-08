@@ -631,6 +631,9 @@ async def test_stop_without_ack_reuses_workspace_and_reconnect_ack_preserves_new
     class Agent(RecordingAgent):
         async def start(self, task, cwd, *, output_schema=None, context=None, model=None,
                         effort=None, max_output_bytes=None):
+            if context is None or context.github is None:
+                from app.domain.models import CodingExecutionResult
+                return CodingExecutionResult("ask-session", '{"title":"Task","branch_slug":"feat/task"}', 0)
             flow_id = next(item.flow_id for item in pool.inventory()
                            if item.repository is not None and item.flow_id is not None
                            and pool.path(pool.lookup("owner/repo", item.flow_id)) == cwd)

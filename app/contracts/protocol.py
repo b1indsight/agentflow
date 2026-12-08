@@ -35,8 +35,6 @@ from app.domain.inference_models import (
     InferenceFailure,
     InferenceOutput,
     InferenceTask,
-    SkillCommit,
-    SkillName,
 )
 from app.domain.jobs import CodingPurpose
 from app.domain.models import (
@@ -72,38 +70,29 @@ class WorkspaceInitTask(ProtocolModel):
     base_branch: str
 
 
-InstalledSkillName = Annotated[str, Field(strict=True, min_length=1, max_length=64)]
-
-
-class SkillCandidate(ProtocolModel):
-    """Optional shared skill metadata reported by workspace initialization for selection."""
-
-    name: SkillName
-    description: str = Field(min_length=1, max_length=1024)
-    allowed_tools: str = Field(default="", max_length=512, exclude_if=lambda value: not value)
-
-
-class WorkspaceSkillCatalog(ProtocolModel):
-    """Worker-discovered optional skills and workspace context pinned to one snapshot."""
-
-    snapshot_sha: SkillCommit
-    candidates: list[SkillCandidate] = Field(default_factory=list, max_length=128)
-    installed_skills: list[InstalledSkillName] = Field(
-        default_factory=list, max_length=128, exclude_if=lambda value: not value,
-    )
-    vcs: VcsKind | None = Field(default=None, exclude_if=lambda value: value is None)
-
-
-class SkillSelection(ProtocolModel):
-    """Controller-validated optional skill choices to link locally before initial coding."""
-
-    snapshot_sha: SkillCommit
-    skills: list[SkillName] = Field(default_factory=list, max_length=128)
-
-
 class WorkspaceInitResult(ProtocolModel):
     kind: Literal["workspace_init"] = "workspace_init"
-    skills: WorkspaceSkillCatalog | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+class AskTask(ProtocolModel):
+    """Read-only workspace preparation run with utility model settings before initial coding."""
+
+    kind: Literal["ask"] = "ask"
+    coding_agent: CodingBackend | None = Field(default=None, exclude_if=lambda value: value is None)
+    flow_id: int = Field(gt=0)
+    attempt_id: int
+    repo: str
+    issue_number: int | None
+    task_content: str
+    images: list[InputImage] = Field(default_factory=list, exclude_if=lambda value: not value)
+    need_naming: bool = True
+
+
+class AskResult(ProtocolModel):
+    kind: Literal["ask"] = "ask"
+    title: str | None = Field(default=None, min_length=1, max_length=256)
+    branch_slug: str | None = Field(default=None, min_length=3, max_length=48)
+    session_id: str | None = None
 
 
 class CodingTask(ProtocolModel):
@@ -123,7 +112,6 @@ class CodingTask(ProtocolModel):
     remote: str = "origin"
     resume_session_id: str | None = Field(default=None, exclude_if=lambda v: v is None)
     previous_head_sha: str | None = Field(default=None, exclude_if=lambda v: v is None)
-    skill_selection: SkillSelection | None = Field(default=None, exclude_if=lambda v: v is None)
 
     @model_validator(mode="after")
     def _answer_requires_pr(self) -> Self:
@@ -165,7 +153,7 @@ class ArchiveTask(ArchiveIdentity):
 
 
 ExecutionTask = Annotated[
-    WorkspaceInitTask | CodingTask | ArchiveTask,
+    WorkspaceInitTask | AskTask | CodingTask | ArchiveTask,
     Field(discriminator="kind"),
 ]
 
@@ -222,7 +210,9 @@ def execution_result_kind(value: object) -> str | None:
 
 
 ExecutionResult = Annotated[
-    Annotated[WorkspaceInitResult, Tag("workspace_init")] | Annotated[CodingResult, Tag("coding")]
+    Annotated[WorkspaceInitResult, Tag("workspace_init")]
+    | Annotated[AskResult, Tag("ask")]
+    | Annotated[CodingResult, Tag("coding")]
     | Annotated[ArchiveResult, Tag("archive")],
     Discriminator(execution_result_kind),
 ]

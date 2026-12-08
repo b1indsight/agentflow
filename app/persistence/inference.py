@@ -12,12 +12,7 @@ from psycopg.types.json import Jsonb
 
 from app.contracts.protocol import InferenceResult
 from app.domain.flow_policy import FlowEvent
-from app.domain.inference_models import (
-    InferenceFailure,
-    InferenceJob,
-    InferenceTask,
-    SkillSelectionScope,
-)
+from app.domain.inference_models import InferenceFailure, InferenceJob, InferenceTask
 from app.domain.inference_policy import decide_inference_cancellation, decide_inference_settlement
 from app.domain.models import Job, JobKind, JobState
 from app.persistence.flows import FlowStore
@@ -39,8 +34,6 @@ class InferenceStore(Repository):
     def enqueue_inference(
         self, task: InferenceTask, *, flow_id: int | None = None,
         batch_id: int | None = None, validation: Literal["text", "review", "flow_naming"] = "text",
-        skill_selection_scope: SkillSelectionScope | None = None,
-        payload: dict[str, object] | None = None,
     ) -> Job:
         """Freeze a logical call once; a batch's consumed recoverable failure allows another call.
 
@@ -98,8 +91,7 @@ class InferenceStore(Repository):
                     if (existing.flow_id != flow_id or existing.attempt_id != attempt_id
                             or existing.inference is None or existing.inference.batch_id is not None):
                         raise ValueError("logical inference request belongs to another caller")
-                    if (existing.inference.task != task or existing.inference.validation != validation
-                            or existing.inference.skill_selection_scope != skill_selection_scope):
+                    if existing.inference.task != task or existing.inference.validation != validation:
                         raise ValueError("logical inference request does not match its frozen call")
                     return existing
             frozen = InferenceTask.model_validate_json(task.model_dump_json())
@@ -107,19 +99,18 @@ class InferenceStore(Repository):
                 frozen = frozen.model_copy(update={"request_id": uuid4().hex})
             inference = InferenceJob(
                 task=frozen, deadline_at=now + timedelta(seconds=frozen.timeout_seconds),
-                validation=validation, skill_selection_scope=skill_selection_scope, batch_id=batch_id,
+                validation=validation, batch_id=batch_id,
                 source_attempt_id=attempt_id,
                 context_digest=batch.context.digest if batch and batch.context else None,
             )
             job = (
                 connection.cursor(row_factory=class_row(Job))
                 .execute(
-                    "INSERT INTO jobs(flow_id,attempt_id,kind,state,payload,inference,created_at,updated_at)"
-                    " VALUES (%s,%s,'inference','queued',%s,%s,%s,%s) RETURNING *",
+                    "INSERT INTO jobs(flow_id,attempt_id,kind,state,inference,created_at,updated_at)"
+                    " VALUES (%s,%s,'inference','queued',%s,%s,%s) RETURNING *",
                     (
                         flow_id,
                         attempt_id,
-                        Jsonb(payload) if payload is not None else None,
                         Jsonb(inference.model_dump(mode="json")),
                         now,
                         now,

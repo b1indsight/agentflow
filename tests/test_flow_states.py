@@ -287,7 +287,7 @@ async def test_failed_initial_attempt_stops_workspace_before_resume(
     assert isinstance(next_task, WorkspaceInitTask)
     next_branch = store.attempts.get_delivery(flow.id).branch
     assert next_branch == f"{task.branch}-attempt-{resumed.current_attempt_id}"
-    assert store.flows.get_flow(flow.id).title_job_id == next(j.id for j in store.jobs.list_jobs(flow.id) if j.kind.value == "inference")
+    assert store.flows.get_flow(flow.id).title_job_id == next(j.id for j in store.jobs.list_jobs(flow.id) if j.kind.value == "ask")
     state.record_received(
         AssignmentArguments(
             flow_id=flow.id,

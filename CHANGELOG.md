@@ -8,7 +8,7 @@
 
 ## Unreleased
 
-- 任何 Agent Worker（含仅执行推理的原生 Worker）承接推理任务时，优先跟随 Flow 当前 Attempt 的 `coding_agent` 并使用对应后端的工具模型与推理强度设置；仅在缺少该 `coding_agent` 或本机未授权时回退到排名第一的后端。可选 Skill 选择从编码任务拆出，合并入统一启动命名推理（`flow_naming`，含仓库 VCS 与已安装 Skill 上下文及 Issue 完整正文；已有分支保留原标题与分支，无可选 Skill 时短路跳过）；Worker 在 `INITIAL` 阶段前置链接常驻 Skill 并持久化固定快照引用，`CODING` 阶段仅纯本地建链。控制端与 Worker 需一起升级到协议 v46，无需数据库迁移。
+- 任何 Agent Worker（含仅执行推理的原生 Worker）承接推理任务时，优先跟随 Flow 当前 Attempt 的 `coding_agent` 并使用对应后端的工具模型与推理强度设置；仅在缺少该 `coding_agent` 或本机未授权时回退到排名第一的后端。启动分支命名与可选 Skill 选择统一迁入工作区只读 `ASK` 作业（`INITIAL → ASK → CODING`）：Worker 在 `INITIAL` 阶段前置链接常驻 Skill 并持久化固定本地快照引用，`ASK` 阶段在目标工作区原地以工具模型（不附带推送凭据与 MCP）完成命名与可选 Skill 本地建链（已有分支保留原标题与分支，且无可选 Skill 时零模型调用短路），`CODING` 阶段不再安装 Skill。控制端与 Worker 需一起升级到协议 v46，无需数据库迁移。
 
 - 首次编码与已有 PR 的后续操作统一为编码轮次。每条网页追加指令独立排队，显式重试沿用失败任务的指令。开放 PR 支持暂停等待输入，回复后沿用工作区和会话。所有 Flow 归档后，将控制端和 worker 一起升级到协议 v43。
 

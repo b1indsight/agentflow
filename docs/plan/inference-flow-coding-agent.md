@@ -232,3 +232,56 @@ class InferenceJob(InferenceModel):
 - 协议收敛在同一未合并 PR 的 `PROTOCOL_VERSION = 46` 内：移除 `AssignmentArguments.utility_model` / `utility_effort` 与 `ExecutionInputs` 对应字段；新增 `WorkspaceInitResult.skills`（`WorkspaceSkillCatalog`）与 `CodingTask.skill_selection`（`SkillSelection`），无数据库迁移。
 - Worker 侧在 `INITIAL` 阶段完成 `always_on`（沿用 `metadata.always_on: "true"` 及顶层 `always_on: true`）前置链接、SQLite 槽位快照固定引用（`skill/pin/<slot>`）与可选候选/上下文上报；`CODING` 首次编码前仅按清单纯本地幂等追加建链，不再调用任何模型。
 - 已同步更新[组件说明](../architecture/components.md)、[工作区 Skill 选择](../feature-walkthroughs/workspace-skills.md)、[首次交付](../feature-walkthroughs/first-delivery.md)、[部署说明](../deployment/README.md)与 [CHANGELOG](../../CHANGELOG.md)。验证、对照实验与限制记录在 PR 证据中。
+
+### [005] 批准并实施：将启动命名与可选 Skill 选择迁入工作区只读 Ask 作业（`JobKind.ASK`，取代 `[002]–[004]` 的外部 `flow_naming` 选 Skill 方案）
+
+**变更原因与取代范围：** 在审视 `[002]–[004]` 的跨网络往返（Worker 在 `INITIAL` 扫描并经协议上报 `WorkspaceSkillCatalog` 给控制端，再由控制端把 `SkillSelection` 传回 `CodingTask`）后，确认凡是能初始化工作区的机器本就具备原地推理能力，且若前置准备继续演进为读取仓库上下文的工作，放到工作区原地以只读 **Ask 模式**执行更自然、通信更轻、契约更纯粹。本轮按批准决策将启动准备改型为独立的 `JobKind.ASK`（`AskTask` → `AskResult`），取代 `[002]–[004]` 中经 `JobKind.INFERENCE` / `WorkspaceInitResult.skills` / `CodingTask.skill_selection` 传递 Skill 清单的做法，同时保留既有 `[001]` 推理路由与 `[003]–[004]` 的流程不变量（`INITIAL` 前置链接 `always_on` 与槽位固定引用、Issue 全量读取、工具模型执行、已有分支忽略命名且无候选短路）。
+
+#### 跨模块接口与行为（维持在同一未合并 PR 的 `PROTOCOL_VERSION = 46`，无数据库迁移）
+
+```python
+# app/domain/jobs.py
+class JobKind(StrEnum):
+    INITIAL = "initial"
+    ASK = "ask"
+    CODING = "coding"
+    ARCHIVE = "archive"
+    INFERENCE = "inference"
+    SESSION_ARCHIVE = "session_archive"
+
+# app/contracts/protocol.py (wire v46)
+class WorkspaceInitResult(ProtocolModel):
+    pass  # Pure workspace initialization receipt; no Skill catalog on wire.
+
+class AskTask(ProtocolModel):
+    flow_id: int
+    attempt_id: int
+    repo: str
+    issue_number: int | None = None
+    task_content: str
+    images: list[str] = Field(default_factory=list)
+    coding_agent: CodingBackend = "codex"
+    need_naming: bool = True
+
+class AskResult(ProtocolModel):
+    title: str | None = None
+    branch_slug: str | None = None
+    session_id: str | None = None
+```
+
+- **Worker 侧（[app/worker/execution/skill.py](../../app/worker/execution/skill.py)、[app/worker/execution/executor.py](../../app/worker/execution/executor.py)、[app/worker/amp/\_\_init\_\_.py](../../app/worker/amp/__init__.py)）：**
+  - `WorkerExecutor._initialize_workspace` 检出仓库后调用 `SkillSnapshots.install_always_on`，在 SQLite 固定该槽位的快照 SHA（`skill/pin/<slot>`）并立即链接全部不与项目冲突的 `always_on` Skill，返回纯净的 `WorkspaceInitResult()`。
+  - `WorkerExecutor._ask` 在已绑定的工作区目录原地运行只读 Ask 回合：从固定快照本地读取可选 Skill 候选（排除 `always_on` 与项目已有同名项）；当 `not task.need_naming and not candidates` 时**零模型调用直接短路**返回 `AskResult()`；否则将结构化 JSON Schema 写入工作区外的临时目录（避免污染 Git/jj 工作区），传入 `CodingExecutionContext(images=..., skill_dirs=..., keep_session=False)`（无 GitHub 推送凭据、无 `WorkerMCP`，且在 Amp 上不加 `--no-archive-after-execute` 以便一次性线程自动归档）并以 `assignment.model` / `assignment.effort`（工具模型）启动 `agent.start`；返回后核验 `require_idle_repository(workspace)` 且 Git `HEAD` / jj `@` 未移动，严格校验 JSON 输出（`need_naming` 时校验 `title`/`branch_slug`，有候选时校验 `skills ⊆ candidates`），按 `replace_optional=True` 幂等更新本工作区的可选 Skill 软链（保留 `always_on`），最后仅向控制端返回 `AskResult(title, branch_slug, session_id)`。
+  - `WorkerExecutor._code` 不再执行任何 Skill 安装，仅读取已链接的 `skill_link_dirs`。
+- **控制端侧（[app/controler/workflow/attempts.py](../../app/controler/workflow/attempts.py)、[app/controler/workflow/coordinator.py](../../app/controler/workflow/coordinator.py)、[app/controler/workflow/results.py](../../app/controler/workflow/results.py)、[app/controler/workflow/service.py](../../app/controler/workflow/service.py)、[app/persistence/console.py](../../app/persistence/console.py)）：**
+  - `INITIAL` 完成后，对 Issue 任务统一经 `PreparationReads.task_content` 读取一次完整标题与正文，并由 `AttemptService.on_workspace_initialized` 无条件入队 `JobKind.ASK`（`need_naming = delivery is None`，保存冻结 `AskTask` 与 `issue_content`；`need_naming=True` 时关联 `flow.title_job_id`）。
+  - `JobCoordinator.initialize_execution` 为 `AskTask` 下发 `(defaults.utility_model, defaults.utility_effort)` 到 `AssignmentArguments.model` / `effort`（协议不增加 `utility_*` 字段），`_assignment_secret` 对 `AskTask` 返回 `None`（不签发推送令牌）。
+  - `ResultApplication._apply` 处理 `JobKind.ASK`：`delivery is None` 时校验 `title` / `branch_slug` 与远端分支可用性（可重试 GitHub 错误经 `verify_next_at` 退避），原子写入 `flow.title` 并入队 `CODING`；`delivery is not None` 时忽略 `AskResult` 中的任何命名字段，保留原有 `flow.title` 与 `delivery.branch` 并直接入队 `CODING`（沿用保存的 `issue_content`）。
+  - `JobKind.ASK` 失败将 Flow 转入 `BLOCKED`；显式 `retry()` 优先经 `AttemptService.retry_ask` 直接复用已初始化的工作区重试 `JobKind.ASK`（仅当工作区绑定丢失/释放时回退重跑 `INITIAL`）。
+  - 移除协议中的 `WorkspaceSkillCatalog`、`SkillCandidate`、`SkillSelection`、`InstalledSkillName` 与领域层的 `SkillSelectionScope` 及未使用的 `AttemptService.enqueue_naming`；将 `BRANCH_SLUG_SHAPE` / `BRANCH_SLUG_PATTERN` / `is_valid_flow_title` / `is_valid_branch_slug` / `reopened_branch` 收敛到 [app/domain/branches.py](../../app/domain/branches.py) 作为控制端与 Worker 的单一契约所有者。
+
+#### 不采用的方案与原因
+
+1. **复用 `CodingPurpose = "answer"` 承担工作区准备：** `"answer"` 与已有 PR 评论回复强耦合（`CodingTask._answer_requires_pr` 要求 `pr_number`，并绑定 `resume_session_id`、编码模型、`CodingOutput` 与 `revisions.py`/`thread_effects.py`），强行复用会破坏现有契约并产生大量 `if pr_number is None` 分叉。
+2. **新增 `CodingPurpose = "prepare"` 塞进 `CodingTask` / `CodingResult`：** 需要放宽 `CodingTask.branch` 非空校验，并在 `WorkerExecutor._code`、`tools.py`、`initial.py`、`results.py`、`service.py` 多处拆分支判断；独立为 `JobKind.ASK`（`AskTask` → `AskResult`）与现有 `INITIAL` / `CODING` / `ARCHIVE` 平行，类型边界清晰且与原生 CLI Ask 模式概念一致。
+3. **继续沿用 `[002]–[004]` 的外部 `flow_naming` 推理传递 Skill 列表（已取代）：** 需要跨协议往返传输 Skill 目录与选择结果，且推理进程不在目标工作区目录中，无法原地读取仓库上下文或承载后续更重的只读准备工作。

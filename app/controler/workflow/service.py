@@ -486,6 +486,10 @@ class ControlService:
                             "retry_delivery_merged", "a merged PR cannot retry coding or review jobs"
                         )
                     flows_tx.transition(fresh, FlowEvent.RETRY_REQUESTED)
+                    if kind is JobKind.ASK and failed_job is not None:
+                        execution = flows_tx.get_flow_execution(fresh.id)
+                        if execution is None or execution.released_at is not None:
+                            kind = JobKind.INITIAL
                     if kind is JobKind.CODING and failed_job is not None and not failed_job.continues_pr:
                         execution = flows_tx.get_flow_execution(fresh.id)
                         if execution is None or execution.released_at is not None or delivery is None:
@@ -495,8 +499,11 @@ class ControlService:
                     else:
                         payload = failed_job.payload if failed_job else None
                         if kind is JobKind.INITIAL:
+                            initial_payload = payload if failed_job is not None and failed_job.kind is JobKind.INITIAL else None
                             if failed_job is not None or not AttemptService(tx).retry_failed_naming(fresh):
-                                AttemptService(tx).enqueue_initial(fresh, payload)
+                                AttemptService(tx).enqueue_initial(fresh, initial_payload)
+                        elif kind is JobKind.ASK and failed_job is not None:
+                            AttemptService(tx).retry_ask(fresh, failed_job)
                         elif kind is JobKind.CODING and delivery is not None:
                             AttemptService(tx).enqueue_coding(fresh, branch=delivery.branch, payload=payload)
                         else:

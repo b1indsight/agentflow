@@ -83,26 +83,62 @@ async def connected(server, worker):
         await asyncio.gather(*(execution.shutdown() for execution in worker.executions.values()))
 
 
-async def test_pending_naming_result_keeps_worker_connected(store, remote_flow, monkeypatch):
+async def test_pending_ask_result_honors_retry_after_and_resumes_coding(store, remote_flow, monkeypatch):
     flow, server, _github, worker, _agent = remote_flow
     fetch_ref = repo_api.fetch_ref
     limited = AsyncMock(side_effect=GitHubError(
         GitHubErrorKind.RATE_LIMITED, "get_ref", status_code=429, retry_after="600",
     ))
     monkeypatch.setattr(repo_api, "fetch_ref", limited)
-    async with connected(server, worker) as (working, serving):
-        await wait_until(lambda: any(job.kind is JobKind.INFERENCE and job.verify_next_at is not None
+    outgoing, incoming = asyncio.Queue(), asyncio.Queue()
+    worker_id = worker.settings.worker_id
+    serving = asyncio.create_task(serve_worker(QueueSocket(outgoing, incoming, worker_id),
+        worker_tokens={worker_id: "worker-secret"}, serve=server.serve_worker_session))
+    working = asyncio.create_task(run_worker(worker, QueueConnection(outgoing, incoming)))
+    try:
+        await wait_until(lambda: any(job.kind is JobKind.ASK and job.verify_next_at is not None
                                      for job in store.jobs.list_jobs(flow.id)))
-        naming = required(store.jobs.get_job(store.flows.get_flow(flow.id).title_job_id))
-        assert naming.result_applied_at is None
-        assert naming.verify_next_at >= naming.result_received_at + timedelta(seconds=600)
-        await server.results.recover_pending_results()
-        limited.assert_awaited_once()
-        monkeypatch.setattr(server.database, "_clock", lambda: naming.verify_next_at)
-        monkeypatch.setattr(repo_api, "fetch_ref", fetch_ref)
-        await server.results.recover_pending_results()
+    finally:
+        working.cancel()
+        serving.cancel()
+        await asyncio.gather(working, serving, return_exceptions=True)
+    naming = required(store.jobs.get_job(store.flows.get_flow(flow.id).title_job_id))
+    assert naming.result_applied_at is None
+    assert naming.verify_next_at >= naming.result_received_at + timedelta(seconds=600)
+    await server.results.recover_pending_results()
+    limited.assert_awaited_once()
+    monkeypatch.setattr(server.database, "_clock", lambda: naming.verify_next_at)
+    monkeypatch.setattr(repo_api, "fetch_ref", fetch_ref)
+    await server.results.recover_pending_results()
+    assert required(store.jobs.get_job(naming.id)).state is JobState.DONE
+    async with connected(server, worker) as (working, serving):
         await wait_until(lambda: any(job.kind is JobKind.CODING and job.started_at is not None
                                      for job in store.jobs.list_jobs(flow.id)))
+        assert not working.done() and not serving.done()
+
+
+async def test_pending_inference_result_keeps_worker_connected(store, remote_flow, monkeypatch):
+    from app.contracts.result_models import ResultPending
+
+    flow, server, _github, worker, _agent = remote_flow
+    infer_job = store.inference.enqueue_inference(request(), flow_id=flow.id)
+    apply_result = server.results.apply
+    deferred = False
+
+    async def defer_once(job_id: int):
+        nonlocal deferred
+        if job_id == infer_job.id and not deferred:
+            deferred = True
+            raise ResultPending("deferred inference verification")
+        return await apply_result(job_id)
+
+    monkeypatch.setattr(server.results, "apply", defer_once)
+    async with connected(server, worker) as (working, serving):
+        await wait_until(lambda: deferred and store.jobs.get_job(infer_job.id).result_received_at is not None)
+        assert store.jobs.get_job(infer_job.id).result_applied_at is None
+        assert not working.done() and not serving.done()
+        await server.results.recover_pending_results()
+        assert store.jobs.get_job(infer_job.id).state is JobState.DONE
         assert not working.done() and not serving.done()
 
 
@@ -115,8 +151,10 @@ async def test_inference_cleanup_keeps_its_slot_without_blocking_coding(store, r
     start = agent.start
 
     async def delayed_coding(*args, **kwargs):
-        coding_entered.set()
-        await coding_release.wait()
+        context = kwargs.get("context")
+        if context is not None and context.github is not None:
+            coding_entered.set()
+            await coding_release.wait()
         return await start(*args, **kwargs)
 
     monkeypatch.setattr(agent, "start", delayed_coding)

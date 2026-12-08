@@ -138,7 +138,7 @@ def _explanation(facts: Row) -> tuple[str, str]:
         return f"本次执行已归档 · {outcome}", "如需继续，请重新开工；不会重开历史 PR"
     if facts["lifecycle"] == "finalizing":
         return "正在结束本次执行，尚未归档", "等待停止确认、结果对账和工作区处置完成；不会继续编码"
-    label = {"initial": "初始化", "coding": "编码", "archive": "归档"}.get(
+    label = {"initial": "初始化", "ask": "准备", "coding": "编码", "archive": "归档"}.get(
         facts["diagnostic_kind"], "任务"
     )
     job = f"任务 #{facts['diagnostic_job_id']}（{label}）"
@@ -363,7 +363,7 @@ class ConsoleStore(Repository):
             rows = connection.execute(
                 "SELECT id,flow_id,attempt_id,attempt,kind,state,assigned_worker_id AS worker_id,"
                 " (SELECT coding_agent FROM attempts a WHERE a.id=jobs.attempt_id"
-                " AND jobs.kind IN ('coding','revision')) AS coding_agent,"
+                " AND jobs.kind IN ('ask','coding','revision')) AS coding_agent,"
                 "started_at,updated_at,created_at,CASE WHEN state IN ('succeeded','failed')"
                 " THEN updated_at ELSE NULL END AS finished_at,CASE WHEN last_error IS NOT NULL"
                 " OR prepare_last_error IS NOT NULL OR verify_last_error IS NOT NULL"
