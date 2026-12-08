@@ -563,13 +563,18 @@ async def test_install_uses_local_skills_and_sync_retains_the_last_snapshot(tmp_
         resume.set()
         await refresh  # No symlink yet: the selector alone keeps A alive.
         assert (a / "style/SKILL.md").read_text() == original
-        (links / "style").symlink_to(a / "style")
+        receipt = skill.SkillLinks(tmp_path, "slot-pin-test")
+        receipt.pin(a.name)
 
     # Restart through an alias of the parent (e.g. /var vs /private/var on macOS).
     alias = tmp_path / "worker-path-alias"
     alias.symlink_to(tmp_path, target_is_directory=True)
     cache = skill.SkillSnapshots(tmp_path, lambda: alias, lambda: [alias / workspace.name])
     await cache.sync(source)
+    # Persisted slot pin keeps A alive across restarts and syncs even without symlinks yet.
+    assert a.is_dir()
+    (links / "style").symlink_to(a / "style")
+    receipt.unpin()
     with pytest.raises(VcsVerificationError, match="read credential unavailable"):
         await cache.sync(source.model_copy(update={"token": None}))
     async with cache.acquire() as b:
@@ -606,7 +611,7 @@ async def test_first_new_assignment_without_a_source_ignores_previous_connection
 async def test_skill_selection_uses_utility_model_independently_of_coding_model(
     store, remote_flow, skill_repository, monkeypatch, utility_model, utility_effort,
 ):
-    from app.domain.models import CodingExecutionResult
+    from app.domain.inference_models import InferenceOutput
 
     optional = skill_repository / "database"
     optional.mkdir()
@@ -629,22 +634,36 @@ async def test_skill_selection_uses_utility_model_independently_of_coding_model(
     calls: list[tuple[str, str | None, str | None]] = []
     start = agent.start
 
+    async def capture_infer(task, *, coding_agent=None, model=None, effort=None):
+        prompt = task.messages[-1].content
+        assert "<name>database</name>" in prompt
+        assert "<installed_skills>style</installed_skills>" in prompt
+        assert "<name>style</name>" not in prompt
+        calls.append(("startup_inference", model, effort))
+        return InferenceOutput(
+            request_id=task.request_id, request_digest=task.digest, adapter_version="codex/v1",
+            text='{"title":"Implement task","branch_slug":"feat/implement-task","skills":["database"]}',
+        )
+
     async def capture_start(task, cwd, *, output_schema=None, context=None, model=None, effort=None, **kwargs):
-        if context is None:
-            calls.append(("skills", model, effort))
-            return CodingExecutionResult(None, '{"skills":["database"]}', 0)
+        assert context is not None  # Skill selection no longer runs an extra local coding-agent call.
         calls.append(("coding", model, effort))
+        assert (cwd / ".agents/skills/style").is_symlink()
         assert (cwd / ".agents/skills/database").is_symlink()
+        assert {(cwd / ".agents/skills/style").resolve(), (cwd / ".agents/skills/database").resolve()} == set(
+            context.skill_dirs
+        )
         return await start(task, cwd, output_schema=output_schema, context=context,
                            model=model, effort=effort, **kwargs)
 
+    monkeypatch.setattr(worker, "infer", capture_infer)
     monkeypatch.setattr(agent, "start", capture_start)
     async with remote_connection(server, worker):
         await wait_until(lambda: store.flows.get_flow(flow.id).state is FlowState.REVIEW)
         await wait_until(lambda: worker.executions[flow.id].state.load().acknowledged)
 
     assert calls == [
-        ("skills", utility_model, utility_effort),
+        ("startup_inference", utility_model, utility_effort),
         ("coding", "gpt-6.1-sol", "high"),
     ]
 

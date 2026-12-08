@@ -9,7 +9,9 @@ from pydantic import JsonValue, ValidationError
 from app.contracts.protocol import (
     PROTOCOL_VERSION,
     AcceptResultRequest,
+    AssignmentArguments,
     CancelJob,
+    CodingTask,
     CodingTaskResult,
     ExecuteRequest,
     ExecuteResult,
@@ -18,7 +20,11 @@ from app.contracts.protocol import (
     FlowToolRequest,
     Register,
     Registered,
+    SkillCandidate,
+    SkillSelection,
+    WorkspaceInitResult,
     WorkspaceInitTask,
+    WorkspaceSkillCatalog,
     accept_result_id,
     call_header,
     execution_call_id,
@@ -27,7 +33,7 @@ from app.contracts.protocol import (
     terminal_digest,
     terminal_id,
 )
-from app.domain.models import Job, JobKind, JobState
+from app.domain.models import Job, JobKind, JobState, VcsKind
 
 
 def test_execute_request_requires_a_claim_and_its_own_attempt() -> None:
@@ -479,3 +485,23 @@ def test_archive_notification_requires_complete_identity(flow, attempt):
     with pytest.raises(ValidationError):
         FlowArchived(**call_header(), method="worker.flow_archived",
                      flow_id=flow, attempt_id=attempt, session_id=None)
+
+
+def test_skill_catalog_and_selection_protocol_contracts() -> None:
+    sha = "a" * 40
+    assert WorkspaceInitResult().model_dump(mode="json") == {"kind": "workspace_init"}
+    init = WorkspaceInitResult(
+        skills=WorkspaceSkillCatalog(
+            snapshot_sha=sha,
+            candidates=[SkillCandidate(name="database", description="Schema migrations", allowed_tools="Read")],
+            installed_skills=["plan-first-workflow", "style"],
+            vcs=VcsKind.JJ,
+        ),
+    )
+    assert WorkspaceInitResult.model_validate_json(init.model_dump_json()) == init
+    coding = CodingTask.model_validate({**TASK, "skill_selection": {"snapshot_sha": sha, "skills": ["database"]}})
+    assert coding.skill_selection == SkillSelection(snapshot_sha=sha, skills=["database"])
+    with pytest.raises(ValidationError, match="extra_forbidden"):
+        AssignmentArguments.model_validate({
+            **IDENTITY, "flow_id": 3, **LOCATION, "task": TASK, "utility_model": "fast",
+        })

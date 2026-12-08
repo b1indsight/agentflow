@@ -142,7 +142,9 @@ class WorkerExecutor:
             base_branch=task.base_branch, remote="origin", push_token=capability,
         )
         self.state.bind_workspace(binding)
-        return WorkspaceInitResult()
+        workspace = self.workspaces.path(binding)
+        skills = await self.workspaces.skills.prepare_workspace(workspace, self.workspaces.skill_receipt(binding))
+        return WorkspaceInitResult(skills=skills)
 
     async def _credentials(
         self, secret: AssignmentSecret | None, repository: str, assignment: AssignmentArguments | None,
@@ -180,8 +182,6 @@ class WorkerExecutor:
                 raise VcsVerificationError("session", "existing PR requires the original session")
             model = assignment.model
             effort = assignment.effort
-            utility_model = assignment.utility_model
-            utility_effort = assignment.utility_effort
             capability = await self._credentials(secret, task.repo, assignment)
             binding = self.workspaces.lookup(task.repo, task.flow_id)
             if (binding.slot_id, binding.generation) != (assignment.workspace, assignment.generation):
@@ -203,10 +203,8 @@ class WorkerExecutor:
             if answer_sha is None:
                 await self.workspaces.configure_git_identity(binding, capability.bot_login, capability.bot_user_id)
             receipt = self.workspaces.skill_receipt(binding)
-            if not task.resume_session_id:
-                await self.workspaces.skills.install(
-                    workspace, task.task_content, agent, utility_model, utility_effort, receipt,
-                )
+            if not task.resume_session_id and task.skill_selection is not None and task.skill_selection.skills:
+                await self.workspaces.skills.install_selected(workspace, task.skill_selection, receipt)
             skill_dirs = skill_link_dirs(workspace, receipt)
         except VcsVerificationError as error:
             return _vcs_failure(task.resume_session_id, "", error.stage, str(error))

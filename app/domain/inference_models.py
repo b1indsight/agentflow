@@ -16,6 +16,8 @@ MAX_OUTPUT_BYTES = 64_000
 LOCAL_BUB_WORKER_ID = "__local_bub__"
 RequestId = Annotated[str, Field(strict=True, pattern=r"^[0-9a-f]{32}$")]
 AdapterVersion = Annotated[str, Field(strict=True, pattern=r"^[a-zA-Z0-9._/-]{1,64}$")]
+SkillName = Annotated[str, Field(strict=True, pattern=r"^[a-z0-9]+(-[a-z0-9]+)*$", max_length=64)]
+SkillCommit = Annotated[str, Field(strict=True, pattern=r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")]
 FailureCode = Literal[
     "unavailable", "busy", "connection_closed", "rpc_timeout", "execution_timeout",
     "rate_limited", "backend_unavailable", "authentication", "configuration",
@@ -139,6 +141,13 @@ class InferenceSummary(InferenceModel):
         ))
 
 
+class SkillSelectionScope(InferenceModel):
+    """Frozen optional skill candidates validated when startup inference settles."""
+
+    snapshot_sha: SkillCommit
+    candidates: tuple[SkillName, ...] = Field(default=(), max_length=128)
+
+
 class InferenceJob(InferenceModel):
     """One durable logical call; only authorized dispatches consume its three attempts.
 
@@ -151,6 +160,7 @@ class InferenceJob(InferenceModel):
     current_task: InferenceTask | None = None
     deadline_at: datetime
     validation: Literal["text", "review", "flow_naming"] = "text"
+    skill_selection_scope: SkillSelectionScope | None = None
     batch_id: int | None = None
     summary: InferenceSummary | None = None
     consumed: bool = False

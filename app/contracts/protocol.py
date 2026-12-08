@@ -35,6 +35,8 @@ from app.domain.inference_models import (
     InferenceFailure,
     InferenceOutput,
     InferenceTask,
+    SkillCommit,
+    SkillName,
 )
 from app.domain.jobs import CodingPurpose
 from app.domain.models import (
@@ -70,8 +72,38 @@ class WorkspaceInitTask(ProtocolModel):
     base_branch: str
 
 
+InstalledSkillName = Annotated[str, Field(strict=True, min_length=1, max_length=64)]
+
+
+class SkillCandidate(ProtocolModel):
+    """Optional shared skill metadata reported by workspace initialization for selection."""
+
+    name: SkillName
+    description: str = Field(min_length=1, max_length=1024)
+    allowed_tools: str = Field(default="", max_length=512, exclude_if=lambda value: not value)
+
+
+class WorkspaceSkillCatalog(ProtocolModel):
+    """Worker-discovered optional skills and workspace context pinned to one snapshot."""
+
+    snapshot_sha: SkillCommit
+    candidates: list[SkillCandidate] = Field(default_factory=list, max_length=128)
+    installed_skills: list[InstalledSkillName] = Field(
+        default_factory=list, max_length=128, exclude_if=lambda value: not value,
+    )
+    vcs: VcsKind | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+class SkillSelection(ProtocolModel):
+    """Controller-validated optional skill choices to link locally before initial coding."""
+
+    snapshot_sha: SkillCommit
+    skills: list[SkillName] = Field(default_factory=list, max_length=128)
+
+
 class WorkspaceInitResult(ProtocolModel):
     kind: Literal["workspace_init"] = "workspace_init"
+    skills: WorkspaceSkillCatalog | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class CodingTask(ProtocolModel):
@@ -91,6 +123,7 @@ class CodingTask(ProtocolModel):
     remote: str = "origin"
     resume_session_id: str | None = Field(default=None, exclude_if=lambda v: v is None)
     previous_head_sha: str | None = Field(default=None, exclude_if=lambda v: v is None)
+    skill_selection: SkillSelection | None = Field(default=None, exclude_if=lambda v: v is None)
 
     @model_validator(mode="after")
     def _answer_requires_pr(self) -> Self:
@@ -284,8 +317,6 @@ class AssignmentArguments(ExecutionIdentity):
     secret: AssignmentSecret | None = None
     model: str | None = None
     effort: str | None = None
-    utility_model: str | None = None
-    utility_effort: str | None = None
 
     @model_validator(mode="after")
     def _flow_identity(self) -> Self:
@@ -385,7 +416,6 @@ class ExecuteRequest(ToolCall):
     def from_job(
         cls, job: Job, task: ExecutionTask, *, secret: AssignmentSecret | None = None,
         model: str | None = None, effort: str | None = None,
-        utility_model: str | None = None, utility_effort: str | None = None,
     ) -> Self:
         """Build the wire call from a claimed Job and its prepared execution inputs."""
         token = job.assignment_token
@@ -397,7 +427,7 @@ class ExecuteRequest(ToolCall):
         arguments = AssignmentArguments(
             job_id=job.id, flow_id=job.required_flow_id, assignment_token=token,
             workspace=job.workspace, generation=job.generation, task=task, secret=secret,
-            model=model, effort=effort, utility_model=utility_model, utility_effort=utility_effort,
+            model=model, effort=effort,
         )
         return cls(**call_header(execution_call_id(job.id, token)), method="worker.execute", arguments=arguments)
 

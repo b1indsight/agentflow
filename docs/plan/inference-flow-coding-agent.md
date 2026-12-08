@@ -225,3 +225,10 @@ class InferenceJob(InferenceModel):
 
 1. **在 `[002]` 中为已有分支单独新增 `validation="skill_selection"` 类型与分支重试路径（已取代）：** 统一经由 `flow_naming` 并在已有 `delivery` 时忽略命名结果，彻底消除了第二套推理校验模式、`on_workspace_initialized` 分叉以及额外重试分支。
 2. **延迟到 `CODING` 再链接 `always_on` Skill（已取代）：** 在 `INITIAL` 检出工作区后立即链接常驻项，既让无可选 Skill 时的 `CODING` 无需再触碰快照，也能在 `INITIAL` 阶段提前暴露 `.gitignore` 归属冲突或无效 `SKILL.md` 头部。
+
+### [004] 按批准修订 `[002] + [003]` 实施完成（含已有分支无可选 Skill 短路）
+
+- 已完成 `[002]` 与 `[003]` 批准范围内的全部改造，并落地确认后的短路规则：当当前 Attempt 已有 `delivery` 且 `WorkspaceInitResult.skills` 无可选候选时，跳过 `flow_naming` 直接入队 `CODING`；存在可选候选时走统一 `flow_naming` 路径并在结果应用时保留原有 `flow.title` 与 `delivery.branch`，仅采纳校验通过的 `SkillSelection`。
+- 协议收敛在同一未合并 PR 的 `PROTOCOL_VERSION = 46` 内：移除 `AssignmentArguments.utility_model` / `utility_effort` 与 `ExecutionInputs` 对应字段；新增 `WorkspaceInitResult.skills`（`WorkspaceSkillCatalog`）与 `CodingTask.skill_selection`（`SkillSelection`），无数据库迁移。
+- Worker 侧在 `INITIAL` 阶段完成 `always_on`（沿用 `metadata.always_on: "true"` 及顶层 `always_on: true`）前置链接、SQLite 槽位快照固定引用（`skill/pin/<slot>`）与可选候选/上下文上报；`CODING` 首次编码前仅按清单纯本地幂等追加建链，不再调用任何模型。
+- 已同步更新[组件说明](../architecture/components.md)、[工作区 Skill 选择](../feature-walkthroughs/workspace-skills.md)、[首次交付](../feature-walkthroughs/first-delivery.md)、[部署说明](../deployment/README.md)与 [CHANGELOG](../../CHANGELOG.md)。验证、对照实验与限制记录在 PR 证据中。

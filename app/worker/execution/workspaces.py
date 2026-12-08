@@ -373,7 +373,9 @@ class RepositoryWorkspaces:
             self._write_slots(*changed)
             path = self._materialize(slot)
             self._write_slots(slot)
-            clear_skill_links(path, self.skill_receipt(binding))
+            receipt = self.skill_receipt(binding)
+            clear_skill_links(path, receipt)
+            receipt.unpin()
             await self._prepare(binding, slot.kind, path, seed, revision)
             manifest = self._load()
             slot = self._owned(manifest, binding)
@@ -486,4 +488,5 @@ class RepositoryWorkspaces:
         if cleanup != "released":
             slot.directory_identity = None
         self._write_slots(slot)
+        self.skill_receipt(binding).unpin()
         return cleanup

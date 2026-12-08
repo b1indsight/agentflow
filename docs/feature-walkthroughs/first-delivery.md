@@ -43,7 +43,7 @@ await inspectDelivery();
 
 [Issue 的处理方法 `_on_issues`](../../app/controler/events/router.py#L60-L76) 从标签事件取仓库名、Issue 号和安装 ID，核对标签和操作者；不在允许名单内，方法就返回，不创建 Flow。控制台走[另一个入口 `create_flow`](../../app/controler/console/api.py#L225-L253)：先异步向 GitHub 核对仓库、按需读取 Issue，再把正文和附件一起交给 `ControlService.create_flow`。两条路在[同一段事务](../../app/controler/workflow/service.py#L106-L130)汇合：写入 Flow、保存附件、为首个 Attempt 写入 `INITIAL`，成功才通知调度。若同一 Issue 已有活跃 Flow，服务返回 `None`，控制台报 `flow_conflict`；没有 Issue 号的两次独立创建不按正文去重。
 
-有 worker 可用时，[连接上的 `poll`](../../app/controler/workers/callbacks.py#L325-L335)用 worker ID、分配令牌和当前连接向 `assign_job` 领取作业，取不到就结束本次查找，取到才异步准备。worker 执行 `INITIAL`，准备仓库工作区。提交初始化成功回执时，若本轮还没有工作分支，控制端在同一事务内排入命名推理。收到命名结果后，控制端在事务外检查远端分支重名，并在事务内重新核对 Attempt。如果初始化前就已选定分支，则初始化成功时直接进入任务准备。由 [AttemptService](../../app/controler/workflow/attempts.py) 合并任务正文、补充指令和图片，把分支、工作区标识和续跑会话写进完整的 CodingTask，随后创建 CODING。派发时控制端核对工作区绑定，读取已保存的任务。Issue 正文以初始化准备时读取的版本为准；直接任务使用创建 Flow 时保存的正文。
+有 worker 可用时，[连接上的 `poll`](../../app/controler/workers/callbacks.py#L325-L335)用 worker ID、分配令牌和当前连接向 `assign_job` 领取作业，取不到就结束本次查找，取到才异步准备。worker 执行 `INITIAL`，准备仓库工作区并链接常驻 skill、上报可选 skill 候选与仓库上下文。提交初始化成功回执时，若为 Issue 任务控制端先读取完整 Issue 标题与正文；随后统一排入启动推理（`flow_naming`），在存在可选 skill 时合并产出分支命名与选中 skill（仅当初始化前已有分支且无可选 skill 时直接短路进入 `CODING`）。收到推理结果后，若本轮尚无分支则校验远端分支重名、记录标题并采纳新分支；若已有分支则忽略命名结果、仅采纳校验后的 skill。由 [AttemptService](../../app/controler/workflow/attempts.py) 合并任务正文、补充指令、图片和 `SkillSelection`，把分支、工作区标识和续跑会话写进完整的 CodingTask，随后创建 CODING。派发时控制端核对工作区绑定，读取已保存的任务。Issue 正文以初始化完成时读取的版本为准；直接任务使用创建 Flow 时保存的正文。
 
 准备好后，[队首派发逻辑](../../app/controler/workers/callbacks.py#L320)检查是否仍允许派发，通过后由连接发出带任务及工作区身份的 `worker.execute`。工作端的 [`on_execute`](../../app/worker/transport/state.py#L324-L345)读取本地执行记录；若已开始过，重收同一指令不会再启一个 Agent。
 

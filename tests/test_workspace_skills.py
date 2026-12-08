@@ -1,11 +1,15 @@
-import json
 from pathlib import Path
-from unittest.mock import AsyncMock
 
 import pytest
 
-from app.domain.models import CodingExecutionResult
-from app.worker.execution.skill import SkillLinks, clear_skill_links, link_skills, skill_link_dirs
+from app.domain.models import VcsKind
+from app.worker.execution.skill import (
+    SkillLinks,
+    clear_skill_links,
+    discover_workspace_skills,
+    link_selected_skills,
+    skill_link_dirs,
+)
 from app.worker.execution.vcs import VcsVerificationError, _required_stdout
 from app.worker.state.database import KeyValue
 from tests.test_vcs import _git_fixture
@@ -13,28 +17,39 @@ from tests.test_vcs import _git_fixture
 
 async def test_flow_links_only_always_on_and_selected_skills(tmp_path: Path):
     workspace, _ = _git_fixture(tmp_path)
-    checkout = tmp_path / "snapshot"
-    for name in ("style", "database", "ui"):
+    sha = "a" * 40
+    checkout = tmp_path / sha
+    for name in ("style", "database", "ui", "local-owned"):
         skill = checkout / name
         skill.mkdir(parents=True)
         (skill / "SKILL.md").write_text(
             f"---\nname: {name}\ndescription: For {name} tasks & reviews\nallowed-tools: Read Grep\n"
-            f"always_on: {str(name == 'style').lower()}\nmetadata:\n  author: PRIVATE AUTHOR\n---\nPRIVATE BODY"
+            f"metadata:\n  always_on: {str(name == 'style').lower()}\n  author: PRIVATE AUTHOR\n---\nPRIVATE BODY"
         )
     links = workspace / ".agents/skills"
+    (links / "local-owned").mkdir(parents=True)
+    (links / "local-owned" / "SKILL.md").write_text("---\nname: local-owned\ndescription: Repo skill\n---\n")
+    await _required_stdout("workspace", "git", "add", ".agents/skills/local-owned/SKILL.md", cwd=workspace)
+    await _required_stdout("workspace", "git", "commit", "-m", "track repo skill", cwd=workspace)
 
-    async def choose(prompt, cwd, **kwargs):
-        assert (links / "style").resolve() == checkout / "style"
-        assert "<name>database</name><description>For database tasks &amp; reviews</description>" in prompt
-        assert "<allowed-tools>Read Grep</allowed-tools>" in prompt and "PRIVATE" not in prompt
-        assert "For style tasks" not in prompt
-        return CodingExecutionResult("selection", json.dumps({"skills": ["database"]}), 0)
-
-    agent = AsyncMock()
-    agent.start.side_effect = choose
     receipt = SkillLinks(tmp_path, "test-slot")
     assert skill_link_dirs(workspace, receipt) == ()
-    await link_skills(checkout, workspace, "Change the schema", agent, None, None, receipt)
+    catalog = discover_workspace_skills(checkout, workspace, receipt)
+    assert catalog.snapshot_sha == sha
+    assert catalog.vcs is VcsKind.GIT
+    assert catalog.installed_skills == ["local-owned", "style"]
+    assert [(item.name, item.description, item.allowed_tools) for item in catalog.candidates] == [
+        ("database", "For database tasks & reviews", "Read Grep"),
+        ("ui", "For ui tasks & reviews", "Read Grep"),
+    ]
+    # Always-on skills are linked eagerly during INITIAL while optional skills await selection.
+    assert (links / "style").resolve() == checkout / "style"
+    assert not (links / "database").exists() and not (links / "ui").exists()
+    assert not (links / "local-owned").is_symlink()
+
+    link_selected_skills(checkout, workspace, ["database"], receipt)
+    # Re-applying the same selection (e.g. coding retry on the same workspace) stays idempotent.
+    link_selected_skills(checkout, workspace, ["database"], receipt)
     assert (links / "database").resolve() == checkout / "database"
     assert not (links / "ui").exists()
     assert skill_link_dirs(workspace, receipt) == (
@@ -50,7 +65,7 @@ async def test_flow_links_only_always_on_and_selected_skills(tmp_path: Path):
     assert skill_link_dirs(workspace, receipt) == ((checkout / "style").resolve(),)
     (links / "database").unlink()
     clear_skill_links(workspace, receipt)
-    assert not list(links.iterdir())
+    assert sorted(p.name for p in links.iterdir()) == ["local-owned"]
     assert skill_link_dirs(workspace, receipt) == ()
 
     KeyValue(tmp_path, receipt.prefix + "../invalid").set("target")
@@ -58,8 +73,6 @@ async def test_flow_links_only_always_on_and_selected_skills(tmp_path: Path):
         skill_link_dirs(workspace, receipt)
     receipt.delete()
 
-    # A model response is data, not a filesystem path supplied to symlink().
-    agent.start.side_effect = None
-    agent.start.return_value = CodingExecutionResult("selection", '{"skills":["../outside"]}', 0)
-    with pytest.raises(VcsVerificationError):
-        await link_skills(checkout, workspace, "New task", agent, None, None, receipt)
+    # Unknown names and traversal paths are rejected locally, never passed to symlink().
+    with pytest.raises(VcsVerificationError, match="invalid skill selection"):
+        link_selected_skills(checkout, workspace, ["../outside"], receipt)

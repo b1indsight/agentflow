@@ -128,7 +128,7 @@ async def finish_naming_and_claim(store, subject, initial, worker, token, epoch)
     return coding
 
 
-async def test_initial_freezes_flow_base_and_coding_reads_latest_issue(store, monkeypatch):
+async def test_initial_freezes_flow_base_and_fetches_full_issue_for_naming_and_coding(store, monkeypatch):
     from app.contracts.protocol import WorkspaceInitResult
     from app.controler.workflow.preparation import ExecutionInputs
     from app.github import Issue
@@ -147,16 +147,25 @@ async def test_initial_freezes_flow_base_and_coding_reads_latest_issue(store, mo
     assert assignment.task.model_dump() == initial.payload["workspace_init"]
     assert all(call["operation"] not in {"fetch_repository", "fetch_issue"} for call in github.resource_calls)
     assert store.assignments.start_assignment(initial.id, flow.required_attempt_id, "worker-a", "init-token", "epoch")
-    assert await apply_result(subject, initial, WorkspaceInitResult()) is JobState.DONE
-    report_settled(store, initial.id, epoch="epoch")
 
-    assert all(call["operation"] != "fetch_issue" for call in github.resource_calls)
+    fetches = 0
 
     async def edited(issue):
+        nonlocal fetches
+        fetches += 1
         return Issue(issue.repository, issue.number, title="Updated", body="Use CSV", state="open")
 
     monkeypatch.setattr(Issue, "refetch", edited)
+    assert await apply_result(subject, initial, WorkspaceInitResult()) is JobState.DONE
+    report_settled(store, initial.id, epoch="epoch")
+    assert fetches == 1
+
+    naming = store.jobs.get_job(store.flows.get_flow(flow.id).title_job_id)
+    assert naming is not None and naming.inference is not None
+    assert naming.inference.task.messages[-1].content == "Updated\n\nUse CSV"
+
     coding = await finish_naming_and_claim(store, subject, initial, "worker-a", "coding", "epoch")
+    assert fetches == 1
     assert coding.payload["coding"]["task_content"] == "Updated\n\nUse CSV"
     assert coding.payload["coding"]["base_branch"] == "stable"
 
@@ -192,12 +201,6 @@ async def test_assignment_selects_coding_default_without_inference_capability(st
     assignment = await subject.initialize_execution(job, "worker-a", "token", "epoch")
     assert isinstance(assignment, ExecutionInputs) and assignment.model == expected
     assert assignment.task.model_dump().get("coding_agent") == (agent_type if allowed else None)
-    expected_utility = {
-        "codex": ("codex-fast", "low"),
-        "amp": ("openai/gpt-6-mini", None),
-        "agy": (None, None),
-    }[agent_type]
-    assert (assignment.utility_model, assignment.utility_effort) == expected_utility
     SettingsStore(store.database).update(
         {
             "codex": AgentModelSettings(model="new-codex", effort="high"),
@@ -205,7 +208,6 @@ async def test_assignment_selects_coding_default_without_inference_capability(st
         }, expected_revision=1,
     )
     assert assignment.model == expected and assignment.effort == effort
-    assert (assignment.utility_model, assignment.utility_effort) == expected_utility
     assert all(item.coding_agent == "codex" for item in store.workers.list_workspaces("worker-a"))
 
 
@@ -545,3 +547,147 @@ async def test_recovery_applies_unassigned_control_failure_without_rewriting_inb
     assert store.results.list_effects(job.id) == []
     assert store.flows.get_flow(flow.id).state is FlowState.BLOCKED
     assert store.jobs.lifecycle_job(flow.id) is None
+
+
+async def test_startup_inference_merges_naming_and_skill_selection_and_rejects_unknown_skills(store):
+    from app.contracts.protocol import (
+        InferenceResult,
+        SkillCandidate,
+        SkillSelection,
+        WorkspaceInitResult,
+        WorkspaceSkillCatalog,
+        result_header,
+    )
+    from app.domain.inference_models import InferenceOutput
+    from app.domain.models import VcsKind
+    from tests.workspace_fixtures import report_settled
+
+    sha = "a" * 40
+    flow = ControlService(database=store.database).create_flow(
+        "owner/repo", None, 42, task_content="Migrate orders table & verify",
+    )
+    register_worker(store, "worker-a", repo=flow.repo, epoch="epoch")
+    store.workers.worker_ready("worker-a", "epoch", InferenceCapability(adapter_version="codex/v1"))
+    github = RecordingGitHub()
+    github.refs = {}
+    subject = coordinator(store, github)
+    initial = store.assignments.assign_job("worker-a", "init-token", "epoch")
+    assert store.assignments.start_assignment(initial.id, flow.required_attempt_id, "worker-a", "init-token", "epoch")
+    catalog = WorkspaceSkillCatalog(
+        snapshot_sha=sha,
+        candidates=[
+            SkillCandidate(name="database", description="Migrations & SQL", allowed_tools="Read Grep"),
+            SkillCandidate(name="ui", description="Frontend CSS"),
+        ],
+        installed_skills=["plan-first-workflow", "style"],
+        vcs=VcsKind.JJ,
+    )
+    assert await apply_result(subject, initial, WorkspaceInitResult(skills=catalog)) is JobState.DONE
+    report_settled(store, initial.id, epoch="epoch")
+
+    naming = store.assignments.assign_job("worker-a", "infer-1", "epoch", slot="infer")
+    assert naming is not None and naming.inference is not None and naming.inference.current_task is not None
+    task = naming.inference.current_task
+    user_prompt = task.messages[-1].content
+    assert "<task>Migrate orders table &amp; verify</task>" in user_prompt
+    assert "<vcs>jj</vcs>" in user_prompt
+    assert "<installed_skills>plan-first-workflow, style</installed_skills>" in user_prompt
+    assert "<name>database</name><description>Migrations &amp; SQL</description><allowed-tools>Read Grep</allowed-tools>" in user_prompt
+    assert task.output_schema["properties"]["skills"]["items"]["enum"] == ["database", "ui"]
+
+    # Reject unknown skill names with invalid_response rather than forwarding them to CodingTask.
+    bad = InferenceResult(
+        **result_header(task.request_id), method="worker.infer", job_id=naming.id, assignment_token="infer-1",
+        output=InferenceOutput(
+            request_id=task.request_id, request_digest=task.digest, adapter_version=naming.inference.backend,
+            text='{"title":"Migrate orders","branch_slug":"feat/migrate-orders","skills":["../outside"]}',
+        ),
+    )
+    assert store.assignments.record_assignment_result(naming.id, "worker-a", "infer-1", "epoch", bad) == "pending"
+    assert await subject.results.apply(naming.id) is JobState.FAILED
+    assert store.flows.get_flow(flow.id).state is FlowState.BLOCKED
+    assert not any(job.kind is JobKind.CODING for job in store.jobs.list_jobs(flow.id))
+
+    # Retrying failed startup inference preserves the skill selection scope and skips re-running INITIAL.
+    assert ControlService(database=store.database).retry(store.flows.get_flow(flow.id))
+    retried = store.assignments.assign_job("worker-a", "infer-2", "epoch", slot="infer")
+    assert retried is not None and retried.inference is not None and retried.inference.current_task is not None
+    retry_task = retried.inference.current_task
+    good = InferenceResult(
+        **result_header(retry_task.request_id), method="worker.infer", job_id=retried.id, assignment_token="infer-2",
+        output=InferenceOutput(
+            request_id=retry_task.request_id, request_digest=retry_task.digest,
+            adapter_version=retried.inference.backend,
+            text='{"title":"Migrate orders","branch_slug":"feat/migrate-orders","skills":["database","database"]}',
+        ),
+    )
+    assert store.assignments.record_assignment_result(retried.id, "worker-a", "infer-2", "epoch", good) == "pending"
+    assert await subject.results.apply(retried.id) is JobState.DONE
+
+    assert store.flows.get_flow(flow.id).title == "Migrate orders"
+    coding = store.assignments.assign_job("worker-a", "coding-1", "epoch")
+    assert coding is not None and coding.kind is JobKind.CODING
+    assert store.jobs.frozen_coding(coding).skill_selection == SkillSelection(snapshot_sha=sha, skills=["database"])
+
+
+@pytest.mark.parametrize("with_candidates", [True, False])
+async def test_existing_branch_uses_unified_naming_for_skills_or_short_circuits(store, with_candidates):
+    from app.contracts.protocol import (
+        InferenceResult,
+        SkillCandidate,
+        SkillSelection,
+        WorkspaceInitResult,
+        WorkspaceSkillCatalog,
+        result_header,
+    )
+    from app.domain.inference_models import InferenceOutput
+    from tests.workspace_fixtures import report_settled
+
+    sha = "b" * 40
+    flow = ControlService(database=store.database).create_flow("owner/repo", None, 42, task_content="Fix checkout")
+    with store.transaction() as tx:
+        tx.flows.set_title_job(flow.id, tx.jobs.list_jobs(flow.id)[0].id)
+        tx.flows.set_title(flow.id, tx.jobs.list_jobs(flow.id)[0].id, "Original title")
+        tx.attempts.bind_delivery(flow.required_attempt_id, "fix/original-attempt-2")
+    register_worker(store, "worker-a", repo=flow.repo, epoch="epoch")
+    store.workers.worker_ready("worker-a", "epoch", InferenceCapability(adapter_version="codex/v1"))
+    github = RecordingGitHub()
+    github.refs = {}
+    subject = coordinator(store, github)
+    initial = store.assignments.assign_job("worker-a", "init-token", "epoch")
+    assert store.assignments.start_assignment(initial.id, flow.required_attempt_id, "worker-a", "init-token", "epoch")
+    skills = (
+        WorkspaceSkillCatalog(snapshot_sha=sha, candidates=[SkillCandidate(name="database", description="SQL")])
+        if with_candidates else WorkspaceSkillCatalog(snapshot_sha=sha, candidates=[])
+    )
+    assert await apply_result(subject, initial, WorkspaceInitResult(skills=skills)) is JobState.DONE
+    report_settled(store, initial.id, epoch="epoch")
+
+    if not with_candidates:
+        assert store.assignments.assign_job("worker-a", "infer-none", "epoch", slot="infer") is None
+        coding = store.assignments.assign_job("worker-a", "coding-1", "epoch")
+        assert coding is not None and coding.kind is JobKind.CODING
+        frozen = store.jobs.frozen_coding(coding)
+        assert frozen.branch == "fix/original-attempt-2" and frozen.skill_selection is None
+        assert store.flows.get_flow(flow.id).title == "Original title"
+        return
+
+    naming = store.assignments.assign_job("worker-a", "infer-1", "epoch", slot="infer")
+    assert naming is not None and naming.inference is not None and naming.inference.current_task is not None
+    task = naming.inference.current_task
+    # Existing branch ignores the generated title/branch_slug and adopts only validated skills.
+    result = InferenceResult(
+        **result_header(task.request_id), method="worker.infer", job_id=naming.id, assignment_token="infer-1",
+        output=InferenceOutput(
+            request_id=task.request_id, request_digest=task.digest, adapter_version=naming.inference.backend,
+            text='{"title":"Replacement title","branch_slug":"feat/replacement","skills":["database"]}',
+        ),
+    )
+    assert store.assignments.record_assignment_result(naming.id, "worker-a", "infer-1", "epoch", result) == "pending"
+    assert await subject.results.apply(naming.id) is JobState.DONE
+    assert store.flows.get_flow(flow.id).title == "Original title"
+    coding = store.assignments.assign_job("worker-a", "coding-1", "epoch")
+    assert coding is not None and coding.kind is JobKind.CODING
+    frozen = store.jobs.frozen_coding(coding)
+    assert frozen.branch == "fix/original-attempt-2"
+    assert frozen.skill_selection == SkillSelection(snapshot_sha=sha, skills=["database"])

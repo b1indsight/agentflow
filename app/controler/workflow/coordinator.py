@@ -217,8 +217,6 @@ class JobCoordinator:
             raise PreparationStale("preparation changed before dispatch")
         model = None
         effort = None
-        utility_model = None
-        utility_effort = None
         if isinstance(prepared, CodingTask):
             owner = next((item for item in self.workers.list_workspaces(worker)
                           if item.repository is None and item.connection_epoch == epoch), None)
@@ -232,7 +230,6 @@ class JobCoordinator:
             defaults = SettingsStore(self.database).get().models.get(attempt.coding_agent)
             if defaults is not None:
                 model, effort = defaults.model, defaults.effort
-                utility_model, utility_effort = defaults.utility_model, defaults.utility_effort
         try:
             secret = await self._assignment_secret(job, prepared)
         except Exception as exc:  # noqa: BLE001 - signing errors become durable control failures
@@ -253,7 +250,7 @@ class JobCoordinator:
             raise PreparationStale("assignment has no claimed workspace")
         if prepared.attempt_id != job.attempt_id:
             raise PreparationStale("task belongs to a different Attempt")
-        return ExecutionInputs(prepared, secret, model, effort, utility_model, utility_effort)
+        return ExecutionInputs(prepared, secret, model, effort)
 
     async def _prepare_task(
         self, job: Job, worker: str, token: str, epoch: str,
