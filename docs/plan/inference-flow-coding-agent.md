@@ -99,3 +99,84 @@ class WorkerInference(Protocol):
 - 已完成 `resolve_inference_backend`、`choose_inference_worker(..., preferred_agent=...)`、`InferenceJob.coding_agent`、`InferenceRequest.coding_agent`、`AssignmentArguments.utility_model/utility_effort`、原生 `execute=False` Agent Worker 的 `Register` 后端上报与 `WorkerRuntime.infer` 授权路由，以及 `WorkerExecutor._code` 首次编码前 Skill 选择改用工具模型设置。
 - 实施细节：`WorkerRuntime.registered_coding_agent` 在 `execute=True` 时直接返回 `settings.coding_agent`，保证测试替身覆盖单个后端适配器时不会改变 Worker 的启动默认身份；`execute=False` 时仅原生编码后端（`codex`/`amp`/`agy`）上报 `coding_agent` 与 `allowed_coding_agents`，`BubCodingAgent` 仍上报 `None`。
 - 已同步更新[组件说明](../architecture/components.md)、[工作区 Skill 选择](../feature-walkthroughs/workspace-skills.md)、[部署说明](../deployment/README.md)与 [CHANGELOG](../../CHANGELOG.md)。验证、对照实验与限制记录在 PR 证据中。
+
+### [002] 拟议修订（待批准）：拆分 Skill 选择为外置推理并与分支命名合并
+
+**变更原因与取代范围：** 复盘真实运行日志与架构边界后，确认在 `AssignmentArguments` 上新增 `utility_model` / `utility_effort` 并在 Worker 编码前本地拉起一次独立 Agent 会话存在三类问题：（1）编码协议混入工具模型参数，无法复用控制端推理路由（包括 `__local_bub__` 直连模型与 `execute=False` 推理节点）、自动重试及 `jobs.inference` 审计；（2）单次经编码 CLI 做分类输入开销大且偶发漏选；（3）选择器运行在隔离 `inference` 目录、对目标仓库已有 Skill 与 VCS 上下文完全不可见（导致项目依赖的 `jj-review-gate` 持续漏选）。本修订**取代**初始方案中[不采用的方案 #3](#不采用的方案与原因)以及 `[001]` 中 `AssignmentArguments.utility_model` / `utility_effort` 与 Worker 侧模型选 Skill 的做法；推理路由与原生 `execute=False` Worker 能力保持 `[001]` 不变。
+
+#### 验收示例（拟议，尚未执行）
+
+1. **新 Flow 合并命名与 Skill 选择：** 共享 Skill 仓库包含常驻项 `style`（`always_on: true`）和可选项 `database`、`ui`；目标 `jj` 仓库的 `.agents/skills/` 已存在 `plan-first-workflow`。Flow #1（`attempt.coding_agent == "codex"`）提交改表任务。
+   - **当前行为（`[001]`）：** `INITIAL` 仅返回空结果；`flow_naming` 单独跑一次推理；随后 `CODING` 通过 `AssignmentArguments.utility_model/utility_effort` 在 Worker 本地再调用一次模型选 Skill，且选择器看不到仓库已有 Skill 与 VCS。
+   - **预期行为：** `INITIAL` 检出工作区后返回 `WorkspaceInitResult(skills=WorkspaceSkillCatalog(snapshot_sha=<sha>, candidates=[database, ui], existing_skills=["plan-first-workflow"], vcs="jj"))`，并在 Worker SQLite 固定该工作区槽位对 `<sha>` 的引用；控制端将命名与选 Skill **合并为一次 `flow_naming` 推理作业**（`output_schema` 同时要求 `title`、`branch_slug` 及限定于候选 `enum` 的 `skills`；若为 Issue 任务则拉取完整标题与正文供命名与选 Skill 共用）；推理走统一推理路由并返回 `{"title": ..., "branch_slug": ..., "skills": ["database"]}`；控制端核验后将 `SkillSelection(snapshot_sha=<sha>, skills=["database"])` 写入 `CodingTask`；Worker 在首次编码前按该清单**纯本地建软链**（链接常驻 `style` + 选中 `database`，不调用任何模型），随后仅以编码模型启动编码主回合；`AssignmentArguments` 移除 `utility_model` / `utility_effort`。
+2. **无可选 Skill 时的退化路径：** 未配置 Skill 仓库，或快照中全为常驻项 / 均与工作区已有同名项冲突（`candidates=[]`）。
+   - **预期行为：** `flow_naming` 仍只要求输出 `{"title", "branch_slug"}`；若 `snapshot_sha` 非空，完成后向 `CodingTask` 传入 `SkillSelection(snapshot_sha=<sha>, skills=[])` 以纯本地链接常驻项；未配置仓库时 `WorkspaceInitResult.skills=None` 且 `CodingTask.skill_selection=None`。
+3. **已有分支的新 Attempt（跳过 `naming`）：** 如归档 Flow 重开（`resume_flow`）或首次编码失败后重建工作区重试，此时 `delivery` 已存在。
+   - **预期行为：** 若 `WorkspaceInitResult.skills` 含非空 `candidates`，控制端排入一次独立的 `skill_selection` 推理作业（仅输出 `{"skills": [...]}`，不改写 `flow.title` / `flow.title_job_id`），失败时将 Flow 转入 `BLOCKED` 且用户重试直接重跑该推理而不必重做 `INITIAL`，完成后带 `CodingTask.skill_selection` 入队 `CODING`；若无可选候选则直接入队 `CODING`。
+4. **安全与快照保活边界：**
+   - 推理输出包含候选集外名称或非法 JSON 时，控制端按 `invalid_response` 拒收并走标准推理重试/失败，绝不写入 `CodingTask`；
+   - `INITIAL → INFERENCE → CODING` 跨 RPC 期间（含 Worker 重启或 `CODING` 失败重试）若 Skill 仓库推送新版触发 `_prune`，槽位在 SQLite 登记的 `snapshot_sha` 固定引用保护该快照不被删除，直至该槽位被重新 `claim` 或 `release`；
+   - 续跑编码（`resume_session_id` 非空）仍跳过 Skill 安装，沿用已有链接；控制器切换重连期间，正在执行的 `CODING` 直接按 `CodingTask.skill_selection.snapshot_sha` 使用本地快照，不依赖新连接完成 `sync_skills`。
+
+#### 跨模块接口与行为
+
+所有协议变更仍在当前未合并 PR 的 `PROTOCOL_VERSION = 46` 内收敛，无需数据库迁移：
+
+```python
+# app/contracts/protocol.py (wire v46)
+class SkillCandidate(ProtocolModel):
+    name: SkillName = Field(max_length=64)
+    description: str = Field(min_length=1, max_length=1024)
+    allowed_tools: str = Field(default="", max_length=512, exclude_if=lambda value: not value)
+
+class WorkspaceSkillCatalog(ProtocolModel):
+    snapshot_sha: str = Field(pattern=r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
+    candidates: list[SkillCandidate] = Field(default_factory=list, max_length=128)
+    existing_skills: list[str] = Field(default_factory=list, max_length=128, exclude_if=lambda value: not value)
+    vcs: VcsKind | None = Field(default=None, exclude_if=lambda value: value is None)
+
+class SkillSelection(ProtocolModel):
+    snapshot_sha: str = Field(pattern=r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
+    skills: list[SkillName] = Field(default_factory=list, max_length=128)
+
+class WorkspaceInitResult(ProtocolModel):
+    kind: Literal["workspace_init"] = "workspace_init"
+    skills: WorkspaceSkillCatalog | None = Field(default=None, exclude_if=lambda value: value is None)
+
+class CodingTask(ProtocolModel):
+    ...
+    skill_selection: SkillSelection | None = Field(default=None, exclude_if=lambda value: value is None)
+
+class AssignmentArguments(ExecutionIdentity):
+    # Remove utility_model / utility_effort added in [001]; retain only coding model / effort.
+    ...
+    model: str | None = None
+    effort: str | None = None
+
+# app/domain/inference_models.py
+class SkillSelectionScope(InferenceModel):
+    snapshot_sha: str = Field(pattern=r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
+    candidates: tuple[str, ...] = Field(default=(), max_length=128)
+
+class InferenceJob(InferenceModel):
+    ...
+    validation: Literal["text", "review", "flow_naming", "skill_selection"] = "text"
+    skill_selection_scope: SkillSelectionScope | None = None  # Stored in existing jobs.inference JSONB.
+```
+
+- **Worker 侧（[app/worker/execution/skill.py](../../app/worker/execution/skill.py)、[app/worker/execution/workspaces.py](../../app/worker/execution/workspaces.py)、[app/worker/execution/executor.py](../../app/worker/execution/executor.py)）：**
+  - `WorkerExecutor._initialize_workspace` 在 `claim` 之后调用 Skill 目录发现：若当前连接配置了来源则获取并校验本地快照、扫描 `SKILL.md`、剔除常驻项与工作区已有同名项、收集工作区已有 Skill 名与 VCS 类型，将该工作区槽位对 `snapshot_sha` 的固定引用持久化到 Worker SQLite（由 `_prune` 保护，并在下次 `claim` 或 `release` 时解除），通过 `WorkspaceInitResult.skills` 上报控制端。
+  - `WorkerExecutor._code` 首次编码前仅根据 `CodingTask.skill_selection` 从对应 `snapshot_sha` 纯本地链接常驻项与选中项（继续校验 `.gitignore` 归属、防 symlink 逃逸与候选存在性），彻底移除 Worker 侧选 Skill 的模型调用与 `utility_model` / `utility_effort` 透传。
+- **控制端工作流与推理（[app/controler/workflow/attempts.py](../../app/controler/workflow/attempts.py)、[app/controler/workflow/results.py](../../app/controler/workflow/results.py)、[app/controler/workflow/service.py](../../app/controler/workflow/service.py)、[app/persistence/inference.py](../../app/persistence/inference.py)、[app/controler/workflow/coordinator.py](../../app/controler/workflow/coordinator.py)）：**
+  - `AttemptService.read_initialized_workspace_inputs` 在 `WorkspaceInitResult.skills` 含非空候选且为 Issue 任务时读取完整 `task_content`（无候选且已有 `issue_title` 时保持原快速路径）。
+  - `AttemptService.on_workspace_initialized` 按「是否需要命名 × 是否有可选 Skill」决定入队：需要命名时入队单次 `flow_naming` 推理（有候选则合并 `skills` 输出字段与 `SkillSelectionScope`）；无需命名但有候选时入队独立 `skill_selection` 推理；无需命名且无候选时直接入队 `CODING`。
+  - `ResultApplication._apply_inference` 核验 `flow_naming`（含合并时的 `skills` 子集校验）与 `skill_selection` 的结构化输出，通过后将 `SkillSelection` 写入 `CodingTask` 并入队 `CODING`。
+  - `InferenceStore.settle_inference` 与重试入口对 `skill_selection` 失败按与 `flow_naming` 一致的语义触发 `RESULT_FAILED` 并支持跳过 `INITIAL` 直接重试推理。
+  - `JobCoordinator`、`ExecutionInputs`、`ExecuteRequest.from_job` 移除 `utility_model` / `utility_effort`。
+- 批准并实施后，同步更新[组件说明](../architecture/components.md)、[工作区 Skill 选择](../feature-walkthroughs/workspace-skills.md)与 [CHANGELOG](../../CHANGELOG.md)。
+
+#### 不采用的方案与原因
+
+1. **维持 `[001]` 的 `AssignmentArguments.utility_*` + Worker 本地模型选 Skill（已取代）：** 在编码协议中耦合工具模型字段，脱离控制端推理路由、重试与审计体系，且盲选模式缺乏仓库上下文。
+2. **由控制端直接经 GitHub API 拉取 Skill 仓库与目标仓库目录：** 增加控制端 GitHub 读配额消耗，且难以与 Worker 本地快照版本和项目工作区实际文件状态保持强一致；改由 `WorkspaceInitTask` 就地扫描并固定 `snapshot_sha` 边界更清晰。
+3. **新 Flow 将 `naming` 与 `skill_selection` 拆成两个并行推理并引入双任务汇合 barrier：** 既多一次模型调用又显著增加状态机与重试复杂度；需要命名时合并为单次结构化推理、跳过命名时退化为独立 `skill_selection` 推理，兼顾延迟与状态机简洁性。
