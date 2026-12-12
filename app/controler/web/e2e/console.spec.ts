@@ -569,7 +569,7 @@ test("reviews files and quotes selected diff lines into the existing draft", asy
   );
 });
 
-test("workspace diff mounts nearby files as the pane scrolls in either direction", async ({
+test("workspace diff pages files and mounts nearby bodies while scrolling", async ({
   page,
 }) => {
   const counts = { added: 100, deleted: 0, modified: 0 };
@@ -588,18 +588,44 @@ test("workspace diff mounts nearby files as the pane scrolls in either direction
   await page.getByRole("button", { name: /工作区差异/ }).click();
   const cards = page.locator(".workspace-diff-card");
   const bodies = cards.locator(".diff-window");
+  // Large reviews should only create cards and observers for the current page.
+  await expect(cards).toHaveCount(20);
+  const next = page.getByRole("button", { name: "下一页文件" });
+  const previous = page.getByRole("button", { name: "上一页文件" });
+  await expect(previous).toBeDisabled();
+
   // Scrolling through many short files must release distant diffs while adjacent files coexist.
-  for (const index of [0, 49, 98, 0]) {
+  for (const index of [0, 18, 0]) {
     await cards.nth(index).scrollIntoViewIfNeeded();
     await expect(cards.nth(index).locator(".diff-code-insert")).toHaveText(
       `const n = ${index};`,
     );
     await expect(cards.nth(index + 1).locator(".diff-window")).toHaveCount(1);
     await expect(
-      cards.nth(index === 0 ? 99 : 0).locator(".diff-window"),
+      cards.nth(index === 0 ? 19 : 0).locator(".diff-window"),
     ).toHaveCount(0);
-    await expect.poll(() => bodies.count()).toBeLessThan(30);
+    await expect.poll(() => bodies.count()).toBeLessThan(20);
   }
+
+  await cards.last().scrollIntoViewIfNeeded();
+  await next.click();
+  await expect(cards.first().locator(".diff-code-insert")).toBeInViewport();
+  await expect(cards.first().locator("h3")).toHaveText("f20.ts");
+  const reviewed = cards.first().getByRole("checkbox");
+  await reviewed.check();
+  await previous.click();
+  await expect(cards.first().locator("h3")).toHaveText("f0.ts");
+  await next.click();
+  await expect(reviewed).toBeChecked();
+  await expect(cards.first().locator(".diff-window")).toHaveCount(0);
+
+  // Searching from page two must start at the first match across the entire patch.
+  await page.getByRole("searchbox", { name: "搜索文件名" }).fill("^f[89]|^f0");
+  await expect(cards.first().locator("h3")).toHaveText("f0.ts");
+  await next.click();
+  await expect(cards).toHaveCount(3);
+  await expect(cards.last().locator("h3")).toHaveText("f99.ts");
+  await expect(next).toBeDisabled();
 });
 
 for (const width of [1440, 390]) {

@@ -8,6 +8,7 @@ import {
   useRef,
 } from "react";
 import {
+  ChevronLeft,
   ChevronRight,
   ChevronsDownUp,
   ChevronsUpDown,
@@ -25,15 +26,18 @@ import { Input } from "./components/ui/input";
 import { sourceLine, useDiffTokens, useParsedDiff } from "./diffSyntax";
 import { WindowList } from "./windowing";
 
-function fileTitle(file: FileData, patch: string) {
+const filesPerPage = 20;
+
+/** Index Git headers for global search without parsing off-page hunks. */
+function fileTitle(patch: string) {
+  // Git leaves ordinary spaces unquoted, including " b/" inside a path.
+  const samePath = /^diff --git a\/(.+) b\/\1\n/.exec(patch);
+  if (samePath) return samePath[1];
   const rename = /^rename from (.+)\nrename to (.+)$/m.exec(patch);
   if (rename) return `${rename[1]} → ${rename[2]}`;
-  // Metadata-only patches lack ---/+++ headers. Match both copies of the
-  // path because Git leaves ordinary spaces unquoted in its diff header.
-  const samePath = /^diff --git a\/(.+) b\/\1\n/.exec(patch);
   return (
-    samePath?.[1] ??
-    (file.newPath === "/dev/null" ? file.oldPath : file.newPath)
+    /^diff --git "a\/(.+)" "b\/\1"\n/.exec(patch)?.[1] ??
+    patch.split("\n", 1)[0]
   );
 }
 
@@ -48,7 +52,7 @@ export default function ReviewFiles({
   onQuote?: (quote: string) => void;
   reviewedPatches: Map<string, string>;
 }) {
-  const files = useParsedDiff(text);
+  const [page, setPage] = useState(0);
   const toolbar = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     const node = toolbar.current;
@@ -62,25 +66,22 @@ export default function ReviewFiles({
     const observer = new ResizeObserver(measure);
     observer.observe(node);
     return () => observer.disconnect();
-  }, [files.length]);
+  }, []);
   const patches = useMemo(() => text.split(/^(?=diff --git )/m), [text]);
   const id = useId();
   const [query, setQuery] = useState("");
 
-  const titles = useMemo(
-    () => files.map((file, i) => fileTitle(file, patches[i])),
-    [files, patches],
-  );
+  const titles = useMemo(() => patches.map(fileTitle), [patches]);
   const [reviewed, setReviewed] = useState(
     () =>
       new Set(
-        files.flatMap((_, i) =>
+        patches.flatMap((_, i) =>
           reviewedPatches.get(titles[i]) === patches[i] ? [i] : [],
         ),
       ),
   );
   const [collapsed, setCollapsed] = useState(reviewed);
-  const allCollapsed = collapsed.size === files.length;
+  const allCollapsed = collapsed.size === patches.length;
   const matches = useMemo(() => {
     try {
       const pattern = new RegExp(query, "i");
@@ -100,13 +101,11 @@ export default function ReviewFiles({
       return next;
     });
   }
-  if (!files.length)
-    return (
-      <>
-        <div className="diff-review-controls">{comparison}</div>
-        <pre>{text}</pre>
-      </>
-    );
+  const start = page * filesPerPage;
+  function changePage(next: number) {
+    setPage(next);
+    toolbar.current?.closest("[data-scroll-root]")?.scrollTo(0, 0);
+  }
   return (
     <>
       <div ref={toolbar} className="diff-review-controls">
@@ -118,13 +117,46 @@ export default function ReviewFiles({
           value={query}
           aria-invalid={matches === null}
           aria-describedby={!matches?.length ? id : undefined}
-          onChange={(event) => setQuery(event.target.value)}
+          onChange={(event) => {
+            setQuery(event.target.value);
+            changePage(0);
+          }}
         />
+        {matches && matches.length > filesPerPage && (
+          <div
+            className="text-window-controls"
+            role="group"
+            aria-label="差异文件分页"
+          >
+            <button
+              type="button"
+              aria-label="上一页文件"
+              title="上一页文件"
+              disabled={!page}
+              onClick={() => changePage(page - 1)}
+            >
+              <ChevronLeft aria-hidden="true" />
+            </button>
+            <span aria-live="polite">
+              文件 {start + 1}–{Math.min(start + filesPerPage, matches.length)}{" "}
+              / {matches.length}
+            </span>
+            <button
+              type="button"
+              aria-label="下一页文件"
+              title="下一页文件"
+              disabled={start + filesPerPage >= matches.length}
+              onClick={() => changePage(page + 1)}
+            >
+              <ChevronRight aria-hidden="true" />
+            </button>
+          </div>
+        )}
         <Button
           className="diff-review-toggle"
           variant="ghost"
           onClick={() =>
-            setCollapsed(allCollapsed ? new Set() : new Set(files.keys()))
+            setCollapsed(allCollapsed ? new Set() : new Set(patches.keys()))
           }
         >
           {allCollapsed ? <ChevronsUpDown /> : <ChevronsDownUp />}
@@ -136,11 +168,10 @@ export default function ReviewFiles({
           {matches === null ? "正则表达式无效" : "无匹配文件"}
         </p>
       )}
-      {matches?.map((index) => (
+      {matches?.slice(start, start + filesPerPage).map((index) => (
         <ViewportFileCard
           key={index}
           title={titles[index]}
-          file={files[index]}
           patch={patches[index]}
           expanded={!collapsed.has(index)}
           setExpanded={(open) => expand(index, open)}
@@ -165,7 +196,6 @@ export default function ReviewFiles({
 
 /** Keep each file's place in the pane while its diff and syntax tokens are unmounted. */
 function ViewportFileCard({
-  file,
   patch,
   title,
   expanded,
@@ -174,7 +204,6 @@ function ViewportFileCard({
   onReview,
   onQuote,
 }: {
-  file: FileData;
   patch: string;
   title: string;
   expanded: boolean;
@@ -183,6 +212,7 @@ function ViewportFileCard({
   onReview: (checked: boolean) => void;
   onQuote?: (quote: string) => void;
 }) {
+  const [file] = useParsedDiff(patch);
   const card = useRef<HTMLElement>(null);
   const measuredHeight = useRef<number>(undefined);
   const [visible, setVisible] = useState(false);
@@ -190,7 +220,7 @@ function ViewportFileCard({
   const { added, deleted } = useMemo(() => {
     let added = 0;
     let deleted = 0;
-    for (const hunk of file.hunks) {
+    for (const hunk of file?.hunks ?? []) {
       for (const change of hunk.changes) {
         if (change.type === "insert") added++;
         if (change.type === "delete") deleted++;
@@ -205,7 +235,7 @@ function ViewportFileCard({
   const addedBlocks = blocksFor(added);
   const deletedBlocks = blocksFor(deleted);
   const estimatedHeight = useMemo(() => {
-    const rows = file.hunks.length
+    const rows = file?.hunks.length
       ? file.hunks.reduce((sum, hunk) => sum + 1 + hunk.changes.length, 0)
       : patch.trimEnd().split("\n").length;
     return 28 + rows * 20;
@@ -282,7 +312,7 @@ function ViewportFileCard({
       )}
       {visible &&
         expanded &&
-        (file.hunks.length ? (
+        (file?.hunks.length ? (
           <ContinuousFileDiff file={file} title={title} onQuote={onQuote} />
         ) : (
           <pre>{patch}</pre>
