@@ -6806,11 +6806,19 @@ test("detail Inbox combines manual work with pagination, navigation, filtering a
   // All five fields remain selectable alongside the three predictions.
   const options = dialog.getByRole("option");
   await expect(options).toHaveCount(8);
-  await search.press("ArrowUp");
-  await expect(options.last()).toHaveAttribute("aria-selected", "true");
+  await expect(options.first()).toContainText("排队中的任务");
+  const firstField = options.nth(3);
+  await expect(firstField).toContainText("仓库");
+  await expect(firstField).toHaveCSS("border-top-width", "1px");
+  for (let i = 0; i < 4; i++) await search.press("ArrowDown");
+  await expect(firstField).toHaveAttribute("aria-selected", "true");
+  await dialog.screenshot({
+    path: `${artifactRoot}/detail-search-predictions-first.png`,
+  });
   await dialog.getByRole("option", { name: /执行状态/ }).click();
   await expect(search).toHaveValue("status:");
   await expect(options).toHaveCount(5);
+  await expect(options.first()).toHaveCSS("border-top-width", "0px");
   await dialog.getByRole("option", { name: /status:running/ }).click();
   await expect(search).toHaveValue("status:running ");
   await expect(

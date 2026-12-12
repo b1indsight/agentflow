@@ -780,6 +780,9 @@ svg {
   font-size: var(--text-control);
   overflow-wrap: anywhere;
 }
+.query-option[data-prediction] + .query-option:not([data-prediction]) {
+  border-top: 1px solid var(--line);
+}
 .query-option[aria-selected="true"],
 .query-option:hover {
   background: var(--wash);

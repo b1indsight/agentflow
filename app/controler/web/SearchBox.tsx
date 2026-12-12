@@ -100,10 +100,7 @@ export function SearchBox({
       if (predictions.length === MAX_FLOW_PREDICTIONS) break;
     }
   }
-  const suggestions =
-    onClose && !draft.trim()
-      ? [...candidates, ...predictions]
-      : [...predictions, ...candidates];
+  const suggestions = [...predictions, ...candidates];
   const expanded =
     panel === "open" && !composing.current && suggestions.length > 0;
   const showEmpty =
@@ -289,6 +286,7 @@ export function SearchBox({
                 key={"id" in suggestion ? suggestion.id : suggestion.value}
                 id={`${id}-option-${index}`}
                 className="query-option"
+                data-prediction={"id" in suggestion || undefined}
                 role="option"
                 aria-selected={active === index}
                 onMouseDown={(event) => event.preventDefault()}
