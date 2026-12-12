@@ -43,6 +43,7 @@ export function CreateFlow({
   const submitting = useRef(false);
   const [targets, setTargets] = useState<FlowTarget[]>([]);
   const [selected, setSelected] = useState<FlowTarget | null>(lastRepository);
+  const [investigate, setInvestigate] = useState(false);
   const [agent, setAgent] = useState<CodingAgent>();
   const [body, setBody] = useState("");
   const [files, setFiles] = useState<File[]>([]);
@@ -115,10 +116,17 @@ export function CreateFlow({
     setPending(true);
     setFailure(null);
     try {
-      const flow = await createFlow(selected, content.task, files, agent);
+      const flow = await createFlow(
+        selected,
+        content.task,
+        files,
+        agent,
+        investigate,
+      );
       setBody("");
       setFiles([]);
       setAgent(undefined);
+      setInvestigate(false);
       dialog.current?.close();
       onCreated(flow.id);
     } catch (error) {
@@ -251,6 +259,18 @@ export function CreateFlow({
                 setFailure(null);
               }}
             />
+            <label
+              className="create-investigation"
+              title="让 Agent 先只读调查仓库，再把结论交给编码会话"
+            >
+              <input
+                type="checkbox"
+                checked={investigate}
+                disabled={pending || uncertain}
+                onChange={(event) => setInvestigate(event.target.checked)}
+              />
+              编码前调查
+            </label>
             <Button
               type="submit"
               className="btn create-flow-submit"

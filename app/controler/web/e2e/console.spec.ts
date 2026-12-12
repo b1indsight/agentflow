@@ -7221,6 +7221,7 @@ for (const width of [1440, 390]) {
         installation_id: 71,
         task_content: body,
         coding_agent: "agy",
+        investigate: true,
       });
       await gate;
       return route.fulfill({ status: 201, json: created });
@@ -7336,6 +7337,12 @@ for (const width of [1440, 390]) {
     ).toBeFocused();
     await page.keyboard.press("Tab");
     await expect(agent).toBeFocused();
+    const investigation = dialog.getByRole("checkbox", { name: "编码前调查" });
+    await page.keyboard.press("Tab");
+    await expect(investigation).toBeFocused();
+    await expect(investigation).not.toBeChecked();
+    await investigation.press("Space");
+    await expect(investigation).toBeChecked();
     await content.focus();
     await page.keyboard.press("Shift+Tab");
     await expect(resize).toBeFocused();

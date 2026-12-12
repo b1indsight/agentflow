@@ -49,8 +49,10 @@ from app.domain.models import (
     WorkspaceInventory,
 )
 
-PROTOCOL_VERSION: Literal[46] = 46
+PROTOCOL_VERSION: Literal[47] = 47
 MAX_PAYLOAD_ITEMS = 32
+# Require non-blank notes and exclude NUL before the result reaches PostgreSQL JSONB.
+Investigation = Annotated[str, Field(strict=True, min_length=1, max_length=2048, pattern=r"^[^\u0000]*[^\s\u0000][^\u0000]*$")]
 MessageId = Annotated[str, Field(strict=True, pattern=r"^[0-9a-f]{32}$")]
 ConnectionEpoch = Annotated[str, Field(strict=True, min_length=1, max_length=64)]
 _ID_NAMESPACE = UUID("46ebd500-2f34-463f-b746-f5c03b53b0ac")
@@ -86,10 +88,12 @@ class AskTask(ProtocolModel):
     task_content: str
     images: list[InputImage] = Field(default_factory=list, exclude_if=lambda value: not value)
     need_naming: bool = True
+    investigate: bool = Field(default=False, strict=True, exclude_if=lambda v: not v)
 
 
 class AskResult(ProtocolModel):
     kind: Literal["ask"] = "ask"
+    investigation: Investigation | None = Field(default=None, exclude_if=lambda v: v is None)
     title: str | None = Field(default=None, min_length=1, max_length=256)
     branch_slug: str | None = Field(default=None, min_length=3, max_length=48)
     session_id: str | None = None
@@ -107,6 +111,7 @@ class CodingTask(ProtocolModel):
     issue_number: int | None
     task_content: str
     images: list[InputImage] = Field(default_factory=list, exclude_if=lambda value: not value)
+    investigation: Investigation | None = Field(default=None, exclude_if=lambda v: v is None)
     branch: str
     base_branch: str = "main"
     remote: str = "origin"
@@ -886,7 +891,7 @@ class Message[Payload: ToolCall | ToolResult](ProtocolModel):
     performs static checks only; receipt ACKs confer no business completion or authority.
     """
 
-    protocol_version: Literal[46]
+    protocol_version: Literal[47]
     message_id: MessageId
     connection_epoch: ConnectionEpoch | None
     ack: StrictBool
@@ -1104,7 +1109,7 @@ def accept_stop_id(receipt_id: MessageId) -> MessageId:
 
 
 class MessageHeader(TypedDict):
-    protocol_version: Literal[46]
+    protocol_version: Literal[47]
     message_id: MessageId
     connection_epoch: str | None
     ack: bool

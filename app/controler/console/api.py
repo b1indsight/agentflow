@@ -345,6 +345,7 @@ async def create_flow(request: Request, body: CreateFlowRequest) -> FlowDetail:
             repository.full_name, body.issue_number, body.installation_id,
             base_branch=body.base_branch,
             task_content=body.task_content, images=body.images, coding_agent=body.coding_agent,
+            investigate=body.investigate,
         )
         if flow is None:
             raise ConsoleFailure("flow_conflict")

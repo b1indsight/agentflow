@@ -284,6 +284,7 @@ export const createFlow = async (
   task: string,
   files: File[] = [],
   codingAgent?: CodingAgent,
+  investigate = false,
 ) => {
   const flow = await api<FlowDetail>("/api/flows", {}, undefined, {
     method: "POST",
@@ -292,6 +293,7 @@ export const createFlow = async (
       ...target,
       task_content: task,
       coding_agent: codingAgent,
+      ...(investigate && { investigate }),
       ...(await imagePayload(files)),
     }),
   });

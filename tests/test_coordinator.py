@@ -103,7 +103,7 @@ async def claim_coding(store, subject, *, worker="worker-a", token="token", epoc
     return await finish_naming_and_claim(store, subject, initial, worker, token, epoch)
 
 
-async def finish_naming_and_claim(store, subject, initial, worker, token, epoch):
+async def finish_naming_and_claim(store, subject, initial, worker, token, epoch, *, investigation=None):
     from tests.workspace_fixtures import report_settled
 
     flow = subject.flows.get_flow(initial.flow_id)
@@ -117,6 +117,8 @@ async def finish_naming_and_claim(store, subject, initial, worker, token, epoch)
         assert not task.need_naming
     assert store.assignments.start_assignment(ask.id, task.attempt_id, worker, "ask", epoch)
     result = AskResult() if has_delivery else AskResult(title="Task title", branch_slug="feat/implement-task")
+    assert task.investigate == (investigation is not None)
+    result.investigation = investigation
     assert await apply_result(subject, ask, result) is JobState.DONE
     report_settled(store, ask.id, epoch=epoch)
     coding = store.assignments.assign_job(worker, token, epoch)
@@ -530,13 +532,66 @@ async def test_recovery_applies_unassigned_control_failure_without_rewriting_inb
     assert store.jobs.lifecycle_job(flow.id) is None
 
 
+async def test_missing_investigation_blocks_coding_and_retry_preserves_request(store):
+    # A naming-only response must not silently skip an investigation requested at creation.
+    from tests.workspace_fixtures import report_settled
+
+    service = ControlService(database=store.database)
+    flow = service.create_flow("owner/repo", None, 42, task_content="Fix pagination", investigate=True)
+    register_worker(store, "worker-a", repo=flow.repo, epoch="epoch")
+    subject = coordinator(store, RecordingGitHub())
+    await finish_initial(store, subject)
+    ask = store.assignments.assign_job("worker-a", "ask", "epoch")
+    assert store.assignments.start_assignment(ask.id, flow.required_attempt_id, "worker-a", "ask", "epoch")
+    result = AskResult(title="Fix pagination", branch_slug="fix/pagination")
+    assert await apply_result(subject, ask, result) is JobState.FAILED
+    report_settled(store, ask.id, epoch="epoch")
+    assert store.attempts.get_delivery(flow.id) is None
+    assert service.retry(store.flows.get_flow(flow.id))
+    retry = store.assignments.assign_job("worker-a", "retry", "epoch")
+    assert retry.kind is JobKind.ASK and AskTask.model_validate(retry.payload["ask"]).investigate
+
+
+@pytest.mark.parametrize("released", [False, True])
+async def test_coding_retry_refreshes_investigation_only_on_new_workspace(store, released):
+    # A failed coding assignment can lose its checkout before an operator retries it.
+    from tests.workspace_fixtures import report_settled
+
+    service = ControlService(database=store.database)
+    flow = service.create_flow("owner/repo", None, 42, task_content="Fix pagination", investigate=True)
+    register_worker(store, "worker-a", repo=flow.repo, epoch="epoch")
+    github = RecordingGitHub()
+    github.refs = {}
+    subject = coordinator(store, github)
+    initial = await finish_initial(store, subject)
+    coding = await finish_naming_and_claim(
+        store, subject, initial, "worker-a", "token", "epoch", investigation="Original findings",
+    )
+    assert store.assignments.start_assignment(coding.id, flow.required_attempt_id, "worker-a", "token", "epoch")
+    failed = Failed(job_id=coding.id, assignment_token="token", error="coding timed out")
+    assert store.assignments.record_assignment_result(coding.id, "worker-a", "token", "epoch", failed) == "pending"
+    assert await subject.results.apply(coding.id) is JobState.FAILED
+    report_settled(store, coding.id, epoch="epoch")
+    if released:
+        assert store.flows.release_flow_execution(flow.id)
+    assert service.retry(store.flows.get_flow(flow.id))
+    if released:
+        initial = await finish_initial(store, subject)
+        retry = await finish_naming_and_claim(
+            store, subject, initial, "worker-a", "retry", "epoch", investigation="Fresh findings",
+        )
+    else:
+        retry = store.assignments.assign_job("worker-a", "retry", "epoch")
+    assert subject.load_coding_task(retry).investigation == ("Fresh findings" if released else "Original findings")
+
+
 async def test_ask_job_uses_utility_model_without_push_secret(store):
     from app.controler.workflow.preparation import ExecutionInputs
     from app.persistence.settings import SettingsStore
     from tests.workspace_fixtures import report_settled
 
     flow = ControlService(database=store.database).create_flow(
-        "owner/repo", None, 42, task_content="Migrate orders", coding_agent="codex",
+        "owner/repo", None, 42, task_content="Migrate orders", coding_agent="codex", investigate=True,
     )
     register_worker(store, "worker-a", repo=flow.repo, epoch="epoch", allowed_coding_agents=["agy", "codex"])
     SettingsStore(store.database).update(
@@ -555,17 +610,20 @@ async def test_ask_job_uses_utility_model_without_push_secret(store):
     assert ask is not None and ask.kind is JobKind.ASK
     ask_inputs = await subject.initialize_execution(ask, "worker-a", "ask-1", "epoch")
     assert isinstance(ask_inputs, ExecutionInputs) and isinstance(ask_inputs.task, AskTask)
-    assert ask_inputs.secret is None
+    assert ask_inputs.secret is None and ask_inputs.task.investigate
     assert ask_inputs.task.coding_agent == "codex"
     assert (ask_inputs.model, ask_inputs.effort) == ("gpt-6-luna", "low")
     assert store.assignments.start_assignment(ask.id, ask_inputs.task.attempt_id, "worker-a", "ask-1", "epoch")
-    assert await apply_result(subject, ask, AskResult(title="Migrate orders", branch_slug="feat/migrate-orders")) is JobState.DONE
+    result = AskResult(title="Migrate orders", branch_slug="feat/migrate-orders", investigation="Check orders.py")
+    assert await apply_result(subject, ask, result) is JobState.DONE
     report_settled(store, ask.id, epoch="epoch")
 
     coding = store.assignments.assign_job("worker-a", "coding-1", "epoch")
     coding_inputs = await subject.initialize_execution(coding, "worker-a", "coding-1", "epoch")
     assert isinstance(coding_inputs, ExecutionInputs) and isinstance(coding_inputs.task, CodingTask)
     assert coding_inputs.secret is not None
+    assert coding_inputs.task.investigation == result.investigation
+    assert coding_inputs.task.task_content == "Migrate orders"
     assert (coding_inputs.model, coding_inputs.effort) == ("gpt-6.1-sol", "high")
 
 

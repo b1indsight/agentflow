@@ -403,6 +403,21 @@ svg {
   padding: 8px 12px;
   border-radius: 4px;
 }
+.create-flow-dialog .input-images {
+  flex-wrap: wrap;
+}
+.create-investigation {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--muted);
+  font-size: var(--text-meta);
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+.create-investigation:has(:checked) {
+  color: var(--accent);
+}
 .create-flow-dialog .input-images > button[type="button"] {
   color: var(--muted);
 }

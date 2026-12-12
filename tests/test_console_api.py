@@ -264,6 +264,7 @@ def test_manual_creation_without_issue_is_atomic_visible_and_owner_only(console_
     payload = {
         "repo": "owner/new-repo", "installation_id": 42,
         "task_content": task,
+        "investigate": True,
         "coding_agent": "amp",
     }
     with TestClient(create_app(console_runtime)) as client:
@@ -283,7 +284,8 @@ def test_manual_creation_without_issue_is_atomic_visible_and_owner_only(console_
     flow = store.flows.get_flow(detail["id"])
     assert flow.base_branch == "main"
     assert flow.repo == payload["repo"] and flow.installation_id == 42
-    assert [job.kind for job in store.jobs.list_jobs(flow.id)] == [JobKind.INITIAL]
+    initial, = store.jobs.list_jobs(flow.id)
+    assert initial.kind is JobKind.INITIAL and initial.payload["investigate"] is True
 
 
 def test_history_link_stays_readable_and_rejects_writes(console_runtime, store):
@@ -314,6 +316,7 @@ def test_history_link_stays_readable_and_rejects_writes(console_runtime, store):
     {"task_content": "a\0b"},
     {"images": ["data:image/png;base64,PHN2Zz4="]},
     {"images": [PNG_IMAGE] * 5},
+    {"investigate": "false"},
     {"installation_id": True},
     {"repo": "owner/repo/extra"},
 ])

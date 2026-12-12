@@ -109,12 +109,12 @@ class ControlService:
         self, repo: str, issue_number: int | None, installation_id: int | None,
         *, base_branch: str | None = None,
         task_content: str | None = None, images: list[str] | None = None,
-        coding_agent: CodingBackend | None = None,
+        coding_agent: CodingBackend | None = None, investigate: bool = False,
     ) -> Flow | None:
         """Atomically queue a task; only Issue identities deduplicate active Flows."""
         return self.flow_service.create_flow(
             repo, issue_number, installation_id, base_branch=base_branch,
-            task_content=task_content, images=images, coding_agent=coding_agent,
+            task_content=task_content, images=images, coding_agent=coding_agent, investigate=investigate,
         )
 
     def cancel(self, flow: Flow) -> None:
@@ -500,8 +500,9 @@ class ControlService:
                     else:
                         payload = failed_job.payload if failed_job else None
                         if kind is JobKind.INITIAL:
-                            initial_payload = payload if failed_job is not None and failed_job.kind is JobKind.INITIAL else None
-                            AttemptService(tx).enqueue_initial(fresh, initial_payload)
+                            # A released workspace also restarts preparation after Ask or coding failure.
+                            initial = jobs_tx.latest_initial(fresh.required_attempt_id)
+                            AttemptService(tx).enqueue_initial(fresh, initial.payload if initial else None)
                         elif kind is JobKind.ASK and failed_job is not None:
                             AttemptService(tx).retry_ask(fresh, failed_job)
                         elif kind is JobKind.CODING and delivery is not None:
