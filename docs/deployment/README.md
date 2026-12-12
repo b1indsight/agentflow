@@ -255,8 +255,9 @@ INITIAL 使用当前 endpoint 和 token 引用；无当前 broker 的 REVISION/f
 没有设置原生 `disabled` 字段：CLI 会重试并显示 `flow` 连接错误，其他 MCP
 仍可连接。Codex 使用 `enabled=false`。agy 在附加目录写入本轮配置，没有授权时将该条目标为 `disabled`。agy 1.5.20 仍可能向项目或用户配置中的同名服务发送初始化和工具列表请求，请将 `flow` 名称专用于 Worker。
 
-用户的工具禁用、MCP 权限与 workspace 审批继续交给原生 CLI；worker 不自动批准或覆写
-这些规则。配置损坏、缺凭据或必要工具被禁止时，不扩大权限或重放未知执行。
+Codex 对本轮注入的 `flow` 工具设置 `default_tools_approval_mode="approve"`，避免非交互
+`exec` 取消需要确认的调用。此设置只针对内置 `flow`，不改变交付校验、其他 MCP 的审批或
+Codex 全局审批策略。配置损坏、缺凭据或必要工具被禁止时，worker 不扩大权限或重放未知执行。
 运维仍须核查 [managed settings](https://ampcode.com/docs/cli/settings#managed-settings)、
 账户插件及服务端 MCP。CLI 列表不是运行期权限证明，旧 Amp thread 是否保留创建时工具限制
 尚未完成模型执行验收；升级不会主动重写旧 thread。
