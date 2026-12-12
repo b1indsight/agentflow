@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from "react";
-import { ArrowLeft, ArrowRight, Search, X } from "lucide-react";
+import { Search, X } from "lucide-react";
 import { WorkspaceDialogHeader } from "./WorkspaceDialogHeader";
 import { phases } from "./phases";
 import type { FlowSummary } from "./types";
@@ -19,7 +19,7 @@ const fields: Suggestion[] = [
   { value: "issue:", label: "Issue 编号", description: "issue:82" },
   { value: "pr:", label: "PR 编号", description: "pr:95" },
 ];
-const PAGE = 3;
+const MAX_FLOW_PREDICTIONS = 3;
 
 /** One submitted query drives filters; suggestions and IME input remain local drafts. */
 export function SearchBox({
@@ -40,7 +40,6 @@ export function SearchBox({
   const [draft, setDraft] = useState(query),
     [panel, setPanel] = useState<"open" | "closed" | "empty">("closed"),
     [active, setActive] = useState(-1),
-    [page, setPage] = useState(0),
     [caret, setCaret] = useState(query.length),
     [error, setError] = useState("");
   const input = useRef<HTMLInputElement>(null),
@@ -94,21 +93,17 @@ export function SearchBox({
                 }))
             : [];
   const parsed = parseSearch(draft, repos);
-  const predictions: (Suggestion | FlowSummary)[] = [];
+  const predictions: FlowSummary[] = [];
   if (panel !== "closed" && (onClose || draft.trim()) && parsed.ok) {
     for (const flow of flows) {
       if (matchesSearch(parsed.query, flow)) predictions.push(flow);
-      if (predictions.length === PAGE) break;
+      if (predictions.length === MAX_FLOW_PREDICTIONS) break;
     }
   }
-  // Keep field completions pageable when they share the panel with Flow matches.
-  const options =
+  const suggestions =
     onClose && !draft.trim()
       ? [...candidates, ...predictions]
       : [...predictions, ...candidates];
-  const pages = Math.max(1, Math.ceil(options.length / PAGE)),
-    safePage = Math.min(page, pages - 1);
-  const suggestions = options.slice(safePage * PAGE, (safePage + 1) * PAGE);
   const expanded =
     panel === "open" && !composing.current && suggestions.length > 0;
   const showEmpty =
@@ -131,7 +126,6 @@ export function SearchBox({
     setDraft(next);
     setCaret(nextCaret);
     setActive(-1);
-    setPage(0);
     setError("");
     setPanel(onClose || suggestion.value.endsWith(":") ? "open" : "closed");
     requestAnimationFrame(() => {
@@ -183,7 +177,6 @@ export function SearchBox({
           if (next !== caret) {
             setCaret(next);
             setActive(-1);
-            setPage(0);
           }
         }}
         onCompositionStart={() => {
@@ -204,7 +197,6 @@ export function SearchBox({
           setCaret(event.target.selectionStart ?? event.target.value.length);
           setPanel("open");
           setActive(-1);
-          setPage(0);
           setError("");
         }}
         onKeyDown={(event) => {
@@ -256,7 +248,6 @@ export function SearchBox({
             setDraft("");
             setCaret(0);
             setError("");
-            setPage(0);
             setActive(-1);
             onQuery("");
             input.current?.focus();
@@ -319,35 +310,6 @@ export function SearchBox({
           </div>
           <div className="query-suggestion-footer">
             <span>↑ ↓ 选择 · Enter 打开 / 补入 / 搜索 · Esc 关闭</span>
-            {pages > 1 && (
-              <span className="query-pages">
-                <button
-                  aria-label="上一组"
-                  title="上一组"
-                  disabled={!safePage}
-                  onClick={() => {
-                    setPage(safePage - 1);
-                    setActive(-1);
-                  }}
-                >
-                  <ArrowLeft aria-hidden="true" />
-                </button>
-                <span>
-                  {safePage + 1} / {pages}
-                </span>
-                <button
-                  aria-label="下一组"
-                  title="下一组"
-                  disabled={safePage === pages - 1}
-                  onClick={() => {
-                    setPage(safePage + 1);
-                    setActive(-1);
-                  }}
-                >
-                  <ArrowRight aria-hidden="true" />
-                </button>
-              </span>
-            )}
           </div>
         </div>
       )}

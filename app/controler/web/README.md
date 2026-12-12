@@ -165,7 +165,7 @@ Amp 未指定模型、未知模型或没有可选强度时，禁用空强度框�
 `is:archived` 与 `status:archived` 查询真实业务归档；`is:active` 排除历史只读和已归档的 Flow，包含仍可工作的受阻与收尾中的 Flow。
 PR 合并、关闭或停止执行都不等于业务归档，只有生命周期为 `archived` 才进入已归档列，
 结果标记为成功或废弃。`is:done` 和 `status:done` 均无兼容别名，提交会提示无效查询。
-输入时下栏即时筛选已加载的 Flow，最多显示三个预测结果。点击或用方向键选中后按 Enter 打开任务。字段建议支持分页和补入，未选中建议时按 Enter 提交查询。
+输入时下栏即时筛选已加载的 Flow，最多显示三个预测结果。点击或用方向键选中后按 Enter 打开任务。所有匹配的字段和值建议均可直接选择和补入，不占用 Flow 预测名额，未选中建议时按 Enter 提交查询。
 中文组合输入不提交；Escape 关闭建议，清空恢复全部结果，浏览器前进/后退恢复已提交查询。
 无效、重复或未知条件提示错误，保留上一有效结果；不实现 GitHub 全套搜索语法。
 
@@ -326,23 +326,23 @@ PNG/JPEG/GIF/WebP 必须通过内容签名和浏览器解码验证，才以已�
 
 ## 文件职责
 
-| 文件                                 | 职责                                               |
-| ------------------------------------ | -------------------------------------------------- |
-| `main.tsx` / `App.tsx`               | React 入口、URL、服务端筛选/分页、看板、侧栏与详情 |
-| `api.ts` / `types.ts`                | 同源可取消请求、错误与控制台 DTO；不回退到 fixture |
-| `SettingsPage.tsx`                   | 编码默认值草稿、版本冲突与未知保存结果的回读核对   |
-| `activity.tsx`                       | 作者分组、结构化活动、安全 Markdown 与原文工具输出 |
-| `FileViewer.tsx` / `files.ts`        | 详情内文件预览、精确链接识别与有界原始字节读取     |
-| `DiffWindow.tsx`                     | 编辑 patch 的有界窗口、行号与行内高亮              |
-| `useConversation.ts`                 | 快照分页缓存、请求取消/隔离、回读、显式刷新与重试  |
-| `sessionCache.ts`                    | 会话数据共用的有界 LRU 内存缓存                    |
-| `search.ts` / `SearchBox.tsx`        | 查询语法、匹配、输入法安全提交和有界筛选建议       |
-| `windowing.tsx`                      | 有界变高列表、焦点遍历、文本分段和阅读状态         |
-| `focus.ts` / `phases.ts`             | 可见可聚焦控件规则、共享状态名称与颜色目录         |
-| `components/ui/` / `lib/utils.ts`    | shadcn/ui 组件源码与类名合并工具                   |
-| `theme.css` / `styles.css`           | Tailwind 主题、已确认的布局与 GitHub 风格代码块    |
-| `components.json` / `vite.config.ts` | shadcn 配置、Vite 开发/构建和本地别名              |
-| `e2e/` / `playwright.config.ts`      | 浏览器回归；仅测试通过路由拦截提供 API DTO         |
+| 文件                                 | 职责                                                 |
+| ------------------------------------ | ---------------------------------------------------- |
+| `main.tsx` / `App.tsx`               | React 入口、URL、服务端筛选/分页、看板、侧栏与详情   |
+| `api.ts` / `types.ts`                | 同源可取消请求、错误与控制台 DTO；不回退到 fixture   |
+| `SettingsPage.tsx`                   | 编码默认值草稿、版本冲突与未知保存结果的回读核对     |
+| `activity.tsx`                       | 作者分组、结构化活动、安全 Markdown 与原文工具输出   |
+| `FileViewer.tsx` / `files.ts`        | 详情内文件预览、精确链接识别与有界原始字节读取       |
+| `DiffWindow.tsx`                     | 编辑 patch 的有界窗口、行号与行内高亮                |
+| `useConversation.ts`                 | 快照分页缓存、请求取消/隔离、回读、显式刷新与重试    |
+| `sessionCache.ts`                    | 会话数据共用的有界 LRU 内存缓存                      |
+| `search.ts` / `SearchBox.tsx`        | 查询语法、匹配、输入法安全提交、筛选建议和 Flow 预测 |
+| `windowing.tsx`                      | 有界变高列表、焦点遍历、文本分段和阅读状态           |
+| `focus.ts` / `phases.ts`             | 可见可聚焦控件规则、共享状态名称与颜色目录           |
+| `components/ui/` / `lib/utils.ts`    | shadcn/ui 组件源码与类名合并工具                     |
+| `theme.css` / `styles.css`           | Tailwind 主题、已确认的布局与 GitHub 风格代码块      |
+| `components.json` / `vite.config.ts` | shadcn 配置、Vite 开发/构建和本地别名                |
+| `e2e/` / `playwright.config.ts`      | 浏览器回归；仅测试通过路由拦截提供 API DTO           |
 
 后端合同见 [`app/contracts/console.py`](../../contracts/console.py)，
 接口、同步与快照仓储见[控制台功能记录](../../../docs/plan/web-console-kanban.md)。

@@ -801,24 +801,6 @@ svg {
   font-size: var(--text-small);
   color: var(--muted);
 }
-.query-pages {
-  display: inline-flex;
-  gap: 10px;
-  align-items: center;
-}
-.query-pages button {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  background: transparent;
-  border: 0;
-  padding: 4px 8px;
-  border-radius: 0;
-  font-size: var(--text-small);
-}
-.query-pages button:hover:not(:disabled) {
-  background: var(--wash);
-}
 .query-error {
   padding: 12px;
   color: var(--destructive);
