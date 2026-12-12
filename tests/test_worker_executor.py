@@ -1,4 +1,5 @@
 import asyncio
+import json
 import shutil
 import subprocess
 from datetime import UTC, datetime, timedelta
@@ -495,7 +496,7 @@ async def test_initial_resumes_unfinished_work_with_new_credentials_after_25_hou
     task_content = " \nDirect requirements.\n\nPreserve all input.\t\n "
     journal.assignment.task = journal.assignment.task.model_copy(update={
         "issue_number": None,
-        "task_content": task_content,
+        "task_content": task_content, "investigation": "Check the existing handler",
     })
     agent = Agent()
     result = await WorkerExecutor(root, agent, worker_id="worker-1", state=journal,
@@ -506,6 +507,7 @@ async def test_initial_resumes_unfinished_work_with_new_credentials_after_25_hou
     assert len(agent.started) == len(agent.resumed) == 1
     assert agent.started[0][1] == pool.path(pool.lookup("owner/repo", journal.flow_id))
     assert task_content in agent.started[0][0]
+    assert "Check the existing handler" in agent.started[0][0]
     assert result.exit_code == 0 and result.delivery_receipt is not None
     assert journal.coding_vcs(1) is VcsKind.GIT and result.branch == "flow/issue-8"
     assert result.delivery_receipt is not None and len(deliveries) == 1
@@ -565,6 +567,32 @@ async def test_stop_preserves_edits_until_next_initial_prepares_new_generation(
     assert newer.generation == binding.generation + 1 and pool.path(newer) == repo
     assert (repo / "README.md").read_text() == "base\n"
     assert not (repo / "untracked").exists()
+
+
+@pytest.mark.parametrize("report", ["Check orders.py", "   ", "orders\0.py"])
+async def test_investigation_runs_even_when_branch_already_exists(tmp_path, initial_workspace, report):
+    # Reinitializing a workspace can reuse its branch while still needing fresh findings.
+    journal, pool = initial_workspace
+    binding = pool.lookup("owner/repo", journal.assignment.flow_id)
+    task = AskTask(
+        flow_id=journal.assignment.flow_id, attempt_id=1, repo="owner/repo", issue_number=None,
+        task_content="x" * 12000 + "Check orders.py", need_naming=False, investigate=True,
+    )
+    state = ExecutionState(tmp_path / "ask-state", flow_id=task.flow_id)
+    state.record_received(_assignment(
+        flow_id=task.flow_id, job_id=10, workspace=binding.slot_id, generation=binding.generation,
+    ).model_copy(update={"assignment_token": "investigate", "task": task, "secret": None}))
+    state.record_started()
+    agent = RecordingAgent()
+    agent.start = AsyncMock(return_value=CodingExecutionResult("ask", json.dumps({"investigation": report}), 0))
+    executor = WorkerExecutor(tmp_path, agent, worker_id="worker-1", state=state, workspaces=pool)
+    if report == "Check orders.py":
+        result = await executor.execute(task, None, tool_caller=RecordingToolCaller())
+        assert result == AskResult(session_id="ask", investigation=report)
+        assert "Check orders.py" in agent.start.call_args.args[0]
+    else:
+        with pytest.raises(VcsVerificationError, match="invalid investigation"):
+            await executor.execute(task, None, tool_caller=RecordingToolCaller())
 
 
 async def test_ask_short_circuits_without_candidates_and_rejects_workspace_edits(tmp_path, initial_workspace):

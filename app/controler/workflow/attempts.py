@@ -29,12 +29,14 @@ class AttemptService:
         self._attempts = AttemptStore(database)
         self._jobs = JobStore(database)
 
-    def create_attempt(self, flow: Flow, *, coding_agent: CodingBackend | None = None) -> Flow:
+    def create_attempt(
+        self, flow: Flow, *, coding_agent: CodingBackend | None = None, investigate: bool = False,
+    ) -> Flow:
         """Select a new Attempt, enqueue workspace initialization and return the updated Flow."""
         started_at = flow.created_at if flow.current_attempt_id is None else self._database.now()
         attempt = self._attempts.create(flow.id, coding_agent=coding_agent, created_at=started_at)
         flow = self._flows.select_attempt(flow, attempt)
-        self.enqueue_initial(flow)
+        self.enqueue_initial(flow, {"investigate": True} if investigate else None)
         return flow
 
     def enqueue_initial(self, flow: Flow, payload: dict | None = None) -> Job:
@@ -80,6 +82,7 @@ class AttemptService:
             task_content=task_content,
             images=inputs.images_for(flow.id, task_content),
             need_naming=need_naming,
+            investigate=(initial.payload or {}).get("investigate", False),
         )
         details: dict[str, object] = {"ask": task.model_dump(mode="json")}
         if issue_content is not None:
@@ -135,7 +138,7 @@ class AttemptService:
 
     def enqueue_coding(
         self, flow: Flow, *, branch: str, initial: Job | None = None, payload: dict | None = None,
-        issue_content: str | None = None,
+        issue_content: str | None = None, investigation: str | None = None,
     ) -> Job:
         """Freeze the initial coding assignment, or reuse the failed job's original task."""
         self.check_execution_binding(flow)
@@ -150,6 +153,7 @@ class AttemptService:
         if "coding" in details:
             original = CodingTask.model_validate(details["coding"])
             text = original.task_content
+            investigation = original.investigation
         else:
             content = flow.task_content
             if flow.issue_number is not None:
@@ -164,7 +168,7 @@ class AttemptService:
                 raise AttemptTaskUnavailable("Coding requires the saved Issue content")
             text = content
         task = self.prepare_coding(
-            flow, attempt, task_content=text, images=inputs.images_for(flow.id, text),
+            flow, attempt, task_content=text, images=inputs.images_for(flow.id, text), investigation=investigation,
         )
         if task.pr_number is not None:
             details["pr_number"] = task.pr_number
@@ -174,7 +178,7 @@ class AttemptService:
 
     @staticmethod
     def prepare_coding(
-        flow: Flow, attempt: Attempt, *, task_content: str, images: list[str],
+        flow: Flow, attempt: Attempt, *, task_content: str, images: list[str], investigation: str | None = None,
     ) -> CodingTask:
         """Build the worker input from the prepared Attempt and this dispatch's user content."""
         delivery = attempt.delivery
@@ -186,6 +190,7 @@ class AttemptService:
             issue_number=flow.issue_number,
             task_content=task_content,
             images=images,
+            investigation=investigation,
             pr_number=delivery.pr_number,
             resume_session_id=attempt.codex_session_id,
             previous_head_sha=delivery.head_sha,

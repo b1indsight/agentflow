@@ -66,7 +66,9 @@ Worker 根据持久 journal 停止执行，或用 `not_received` 确认未接单
 
 ### 一个 Flow 为什么在首轮编码前先跑 `INITIAL` 和 `ASK`？
 
-工作区初始化（`INITIAL`）负责检出目标分支与链接常驻 skill；随后的只读准备作业（`ASK`）在同一工作区目录中为首轮编码确定标题、分支名和可选 skill 链接。沿着[单次 Ask 命名与派发测试](../../tests/test_coordinator.py#L216)看完整链路：`INITIAL` 完成后控制端读取完整任务正文并入队 `JobKind.ASK`（记入 `flow.title_job_id`），以该后端的工具模型设置且不附带推送凭据下发给同一工作区。Worker 在本地读取可选 skill 候选，必要时运行只读 Ask 回合产出标题、`branch_slug` 及选中的 `skills` 并在本地建链，随后仅把 `AskResult(title, branch_slug, session_id)` 回传控制端。控制端校验远端分支可用性后原子写入标题并入队 `CODING`。若 `ASK` 失败，[失败重试测试](../../tests/test_coordinator.py#L425)验证 Flow 转入 `blocked`，显式重试直接基于同一工作区重跑 `ASK` 而无需重建工作区。
+工作区初始化（`INITIAL`）负责检出目标分支与链接常驻 skill；随后的只读准备作业（`ASK`）在同一工作区目录中为首轮编码确定标题、分支名和可选 skill 链接。沿着[单次 Ask 命名与派发测试](../../tests/test_coordinator.py#L218)看完整链路：`INITIAL` 完成后控制端读取完整任务正文并入队 `JobKind.ASK`（记入 `flow.title_job_id`），以该后端的工具模型设置且不附带推送凭据下发给同一工作区。Worker 在本地读取可选 skill 候选，必要时运行只读 Ask 回合产出标题、`branch_slug` 及选中的 `skills` 并在本地建链，随后把 `AskResult` 回传控制端。控制端校验远端分支可用性后原子写入标题并入队 `CODING`。若 `ASK` 失败，[失败重试测试](../../tests/test_coordinator.py#L427)验证 Flow 转入 `blocked`，显式重试直接基于同一工作区重跑 `ASK` 而无需重建工作区。
+
+创建时设置 `investigate: true` 会让本轮 `INITIAL` 保存调查选择。控制端将它传给 `AskTask.investigate`。Worker 在同一次只读调用中收集调查结论，即使无需命名或选技能也会执行。控制端校验 `AskResult.investigation` 与开关一致后，将报告作为 `CodingTask.investigation` 单独传给编码会话。原工作区内重试编码复用报告，重建工作区时重新调查。协议 47 要求控制端和 Worker 同步升级。
 
 ## 从本地提交，到 GitHub 上的一张 PR
 

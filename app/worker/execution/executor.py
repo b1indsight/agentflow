@@ -11,7 +11,7 @@ from pathlib import Path
 from xml.sax.saxutils import escape
 
 from loguru import logger
-from pydantic import JsonValue, ValidationError
+from pydantic import JsonValue, TypeAdapter, ValidationError
 
 from app.contracts.protocol import (
     ArchiveResult,
@@ -24,6 +24,7 @@ from app.contracts.protocol import (
     CodingTask,
     ExecutionResult,
     ExecutionTask,
+    Investigation,
     PushSecret,
     WorkspaceInitResult,
     WorkspaceInitTask,
@@ -69,6 +70,7 @@ from app.worker.transport.mcp import FlowToolCaller, WorkerMCP
 VCS_VERIFICATION_EXIT_CODE = 65
 CORRECTION_LIMIT = 1
 ASK_INPUT_LIMIT = 12_000
+_INVESTIGATION = TypeAdapter(Investigation)
 PUSH_RENEWED = "Your push credential was renewed. Continue the original task."
 
 
@@ -105,7 +107,16 @@ def _build_ask_request(
             "pattern": f"^{BRANCH_SLUG_SHAPE}$",
         }
         required.extend(["title", "branch_slug"])
-    sections = [f"<task>{escape(task.task_content[:ASK_INPUT_LIMIT])}</task>"]
+    content = task.task_content if task.investigate else task.task_content[:ASK_INPUT_LIMIT]
+    sections = [f"<task>{escape(content)}</task>"]
+    if task.investigate:
+        instructions.append(
+            "Investigate the task in this checkout before coding. Return investigation in the task's language, "
+            "citing relevant files and symbols, current behavior, risks, and concrete verification steps. "
+            "Distinguish findings from assumptions. Do not implement changes."
+        )
+        properties["investigation"] = _INVESTIGATION.json_schema()
+        required.append("investigation")
     if candidates:
         instructions.append(
             "Also select the optional skills needed for the task from <available_skills> and return "
@@ -212,7 +223,7 @@ class WorkerExecutor:
         return WorkspaceInitResult()
 
     async def _ask(self, task: AskTask, agent: CodingAgent) -> AskResult:
-        """Run read-only workspace preparation (naming + optional skill linking) with utility model settings."""
+        """Run requested read-only preparation with the utility model settings."""
         assignment = self.state.assignment
         if assignment is None or assignment.task != task:
             raise VcsVerificationError("binding", "ask assignment target is missing")
@@ -223,7 +234,7 @@ class WorkerExecutor:
         workspace = self.workspaces.path(binding)
         receipt = self.workspaces.skill_receipt(binding)
         snapshot, candidates = self.workspaces.skills.optional_candidates(workspace, receipt)
-        if not task.need_naming and not candidates:
+        if not task.need_naming and not task.investigate and not candidates:
             return AskResult()
 
         prompt, schema = _build_ask_request(task, candidates)
@@ -262,17 +273,19 @@ class WorkerExecutor:
             if jj_after != jj_before:
                 raise VcsVerificationError("ask", "ask preparation moved jj working copy")
 
-        expected_keys: set[str] = set()
-        if task.need_naming:
-            expected_keys |= {"title", "branch_slug"}
-        if candidates:
-            expected_keys.add("skills")
+        expected_keys = schema["required"]
+        assert isinstance(expected_keys, list)
         try:
             output = strict_json(run.last_message)
         except ValueError as exc:
             raise VcsVerificationError("ask", "invalid ask response JSON") from exc
-        if not isinstance(output, dict) or set(output) != expected_keys:
+        if not isinstance(output, dict) or set(output) != set(expected_keys):
             raise VcsVerificationError("ask", "unexpected ask response fields")
+
+        try:
+            investigation = _INVESTIGATION.validate_python(output["investigation"]) if task.investigate else None
+        except ValidationError as exc:
+            raise VcsVerificationError("ask", "invalid investigation") from exc
 
         title: str | None = None
         branch_slug: str | None = None
@@ -292,7 +305,7 @@ class WorkerExecutor:
             assert snapshot is not None
             self.workspaces.skills.link_selected(snapshot, workspace, list(dict.fromkeys(raw_skills)), receipt)
 
-        return AskResult(title=title, branch_slug=branch_slug, session_id=run.session_id)
+        return AskResult(title=title, branch_slug=branch_slug, session_id=run.session_id, investigation=investigation)
 
     async def _credentials(
         self, secret: AssignmentSecret | None, repository: str, assignment: AssignmentArguments | None,
@@ -365,10 +378,11 @@ class WorkerExecutor:
                 "To pause this turn call flow.request_user_input. Return the requested JSON schema.",
             )
         else:
-            prompt = build_initial_prompt(task.task_content, (
+            guidance = (
                 f"Continue on branch {task.branch}; keep existing work." if task.resume_session_id
                 else agent_guidance(task.branch, remote=task.remote)
-            ))
+            )
+            prompt = build_initial_prompt(task.task_content, guidance, investigation=task.investigation)
         schema_path = _write_output_schema(CodingOutput)
         run: CodingExecutionResult | None = None
         try:

@@ -378,6 +378,7 @@ class ResultApplication:
                                 AttemptService(followup_tx).enqueue_coding(
                                     flow, branch=target_branch, initial=initial,
                                     issue_content=saved_issue if isinstance(saved_issue, str) else None,
+                                    investigation=ask_result.investigation if ask_result else None,
                                 )
                         except (ValueError, AttemptTaskUnavailable) as error:
                             failure = f"Could not queue coding after Ask preparation: {error}"
@@ -454,6 +455,9 @@ class ResultApplication:
         if isinstance(result, WorkspaceInitResult):
             return base
         if isinstance(result, AskResult):
+            task = AttemptService(tx).load_ask_task(job, flow)
+            if task.investigate != (result.investigation is not None):
+                return failed_plan(base, "missing or unexpected Ask investigation")
             if delivery is None and (not is_valid_flow_title(result.title) or not is_valid_branch_slug(result.branch_slug)):
                 return failed_plan(base, "invalid ask naming result")
             return base

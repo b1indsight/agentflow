@@ -97,6 +97,7 @@ class CreateFlowRequest(FlowTarget):
 
     base_branch: str | None = None
     coding_agent: CodingBackend | None = None
+    investigate: bool = Field(default=False, strict=True)
     issue_number: int | None = Field(default=None, strict=True, gt=0)
     task_content: str | None = None
     images: list[InputImage] = Field(default_factory=list, max_length=4)
