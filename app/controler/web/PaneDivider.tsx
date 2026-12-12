@@ -10,9 +10,15 @@ function captureReadingPositions(divider: HTMLElement) {
   )) {
     if (!root.scrollTop || !root.clientWidth) continue;
     const rect = root.getBoundingClientRect();
-    const toolbar = root.querySelector(".file-toolbar");
-    const top = toolbar?.getBoundingClientRect().bottom ?? rect.top;
     const x = rect.left + rect.width / 4;
+    const toolbar = root.querySelector(".file-toolbar, .diff-review-controls");
+    let top = toolbar?.getBoundingClientRect().bottom ?? rect.top;
+    // Only the file currently pinned under the review controls obscures the reading line.
+    const header = document
+      .elementFromPoint(x, top + 1)
+      ?.closest(".workspace-diff-header");
+    if (header && root.contains(header))
+      top = header.getBoundingClientRect().bottom;
     const y = top + 10;
     const caret = document.caretPositionFromPoint?.(x, y);
     const target = document.elementFromPoint(x, y);
@@ -27,7 +33,8 @@ function captureReadingPositions(divider: HTMLElement) {
       range.setStart(caret.offsetNode, caret.offset);
       range.collapse(true);
       const line = range.getBoundingClientRect();
-      if (line.top <= y && line.bottom >= top) anchor = range;
+      // A hit in the line spacing can resolve to text whose glyphs start just below the point.
+      if (line.top <= y + line.height / 2 && line.bottom >= top) anchor = range;
     }
     positions.push({
       root,

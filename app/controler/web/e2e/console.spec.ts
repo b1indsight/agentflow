@@ -611,9 +611,10 @@ for (const width of [1440, 390]) {
     await mockFlows(page, () => [
       { ...blockedFlow, ...flow, workspace_diff: counts },
     ]);
-    const lines = Array.from({ length: 100 }, (_, i) => `+line ${i}\n`).join(
-      "",
-    );
+    const lines = Array.from(
+      { length: 100 },
+      (_, i) => `+line ${i} ${"text ".repeat(30)}\n`,
+    ).join("");
     const patch = ["one", "two"]
       .map(
         (name) =>
@@ -649,6 +650,26 @@ for (const width of [1440, 390]) {
           return file && Math.round(file.y - bar.y - bar.height);
         })
         .toBe(0);
+      if (width === 1440) {
+        // Both sticky bars stay put even when the diff lines above the reading position rewrap.
+        const line = card.locator(".diff-code-insert").nth(20);
+        await line.evaluate((node) => {
+          const root = node.closest("[data-scroll-root]")!;
+          const header = node
+            .closest(".workspace-diff-card")!
+            .querySelector(".workspace-diff-header")!;
+          root.scrollTop +=
+            node.getBoundingClientRect().top -
+            header.getBoundingClientRect().bottom;
+        });
+        const before = (await line.boundingBox())!.y;
+        const divider = page.locator(".pane-divider");
+        for (let step = 0; step < 5; step++)
+          await divider.press(name === "one" ? "ArrowRight" : "ArrowLeft");
+        expect(Math.abs((await line.boundingBox())!.y - before)).toBeLessThan(
+          2,
+        );
+      }
       await expect(toolbar).toBeInViewport({ ratio: 1 });
     }
   });
@@ -8050,8 +8071,7 @@ test("dragging the divider keeps both panes on their top text", async ({
 }) => {
   // Rewrapping inside a single message or source group moves text even when the row stays put.
   const id = "d".repeat(32);
-  const long = "正文随栏宽自动换行。".repeat(160);
-  const body = [long, "会话阅读位置", long].join("\n\n");
+  const body = "正文随栏宽自动换行。".repeat(160);
   await mockEditorLinks(
     page,
     [id],
@@ -8067,27 +8087,43 @@ test("dragging the divider keeps both panes on their top text", async ({
     ],
   );
   await page.route("**/api/files/*", (route) =>
-    route.fulfill({ body: [long, "文件阅读位置", long].join("\n") }),
+    route.fulfill({ body: body + "\nmore".repeat(50) }),
   );
   await page.setViewportSize({ width: 1600, height: 800 });
   await page.goto("/console/#flow/42/conversation");
   await page.getByRole("link", { name: "打开0" }).click();
-  const markers = ["会话阅读位置", "文件阅读位置"].map((text) =>
-    page.getByText(text, { exact: true }),
+  // Align the middle of each wrapped text node so the divider hits the gap above a glyph.
+  const markers = await Promise.all(
+    [".detail-body", ".file-pane"].map((selector) =>
+      page
+        .locator(selector)
+        .getByText(body, { exact: true })
+        .evaluateHandle((node) => {
+          const root = node.closest<HTMLElement>("[data-scroll-root]")!;
+          const rect = root.getBoundingClientRect();
+          const top =
+            root.querySelector(".file-toolbar")?.getBoundingClientRect()
+              .bottom ?? rect.top;
+          const range = document.createRange();
+          range.setStart(node.firstChild!, 800);
+          range.collapse(true);
+          root.scrollTop += range.getBoundingClientRect().top - top - 12;
+          const caret = document.caretPositionFromPoint(
+            rect.left + rect.width / 4,
+            top + 10,
+          )!;
+          if (!node.contains(caret.offsetNode))
+            throw new Error("Expected a character inside the wrapped text");
+          range.setStart(caret.offsetNode, caret.offset);
+          range.collapse(true);
+          return range;
+        }),
+    ),
   );
-  for (const marker of markers) {
-    await marker.evaluate((node) => {
-      const root = node.closest<HTMLElement>("[data-scroll-root]")!;
-      const top =
-        root.querySelector(".file-toolbar")?.getBoundingClientRect().bottom ??
-        root.getBoundingClientRect().top;
-      root.scrollTop += node.getBoundingClientRect().top - top;
-    });
-  }
   const positions = () =>
     Promise.all(
       markers.map((marker) =>
-        marker.evaluate((node) => Math.round(node.getBoundingClientRect().top)),
+        marker.evaluate((range) => range.getBoundingClientRect().top),
       ),
     );
   const before = await positions();
