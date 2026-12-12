@@ -3,6 +3,7 @@ import { ArrowDown, Book, Plus, RefreshCw } from "lucide-react";
 import { createFailure, createFlow, getFlowTargets } from "./api";
 import { Button } from "./components/ui/button";
 import { Select } from "./components/ui/select";
+import { WorkspaceDialogHeader } from "./WorkspaceDialogHeader";
 import { FlowTaskInput } from "./FlowTaskInput";
 import { AttemptAgentSelect } from "./AttemptAgentSelect";
 import { taskContentFromText } from "./flowInput";
@@ -131,7 +132,7 @@ export function CreateFlow({
   return (
     <dialog
       ref={dialog}
-      className="create-flow-dialog"
+      className="workspace-dialog create-flow-dialog"
       aria-labelledby={`${id}-heading`}
       onCancel={(event) => {
         if (submitting.current) event.preventDefault();
@@ -149,9 +150,13 @@ export function CreateFlow({
         }}
         aria-busy={pending}
       >
-        <header className="create-flow-header">
-          <h2 id={`${id}-heading`}>新建 Flow</h2>
-          <span aria-hidden="true">/</span>
+        <WorkspaceDialogHeader
+          title="新建 Flow"
+          headingId={`${id}-heading`}
+          closeLabel={uncertain ? "安全关闭" : "取消"}
+          disabled={pending}
+          onClose={close}
+        >
           <Select
             leadingIcon={Book}
             id={`${id}-project`}
@@ -212,17 +217,7 @@ export function CreateFlow({
               <ArrowDown aria-hidden="true" />
             </Button>
           )}
-          <Button
-            type="button"
-            className="btn create-flow-close"
-            aria-label={uncertain ? "安全关闭" : "取消"}
-            title={uncertain ? "安全关闭" : "取消"}
-            disabled={pending}
-            onClick={close}
-          >
-            <kbd>Esc</kbd>
-          </Button>
-        </header>
+        </WorkspaceDialogHeader>
         <div className="composer-panel create-flow-input">
           <FlowTaskInput
             files={files}

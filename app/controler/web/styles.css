@@ -300,8 +300,8 @@ svg {
   color: var(--accent);
   background: var(--selected);
 }
-.detail-search-host:not([hidden]) {
-  display: contents;
+.workspace-bar[hidden] {
+  display: none;
 }
 .workspace-actions {
   display: flex;
@@ -313,18 +313,6 @@ svg {
 .workspace-actions [aria-current="page"] {
   color: var(--accent);
   background: var(--selected);
-}
-.search-popover {
-  position: fixed;
-  inset: 25% 0 auto;
-  transform: translateY(-50%);
-  margin: 0 auto;
-  width: min(520px, calc(100% - 32px));
-  height: fit-content;
-  padding: 0;
-  border: 0;
-  overflow: visible;
-  background: var(--paper);
 }
 .rail-head,
 .rail-head .workspace-actions {
@@ -341,7 +329,7 @@ svg {
 .rail-head .workspace-actions .btn {
   padding-inline: 7px;
 }
-.create-flow-dialog {
+.workspace-dialog {
   position: fixed;
   margin: auto;
   width: min(760px, calc(100% - 32px));
@@ -356,10 +344,10 @@ svg {
   font-size: var(--text-control);
   box-shadow: 0 20px 80px color-mix(in srgb, var(--ink) 20%, transparent);
 }
-.create-flow-dialog::backdrop {
+.workspace-dialog::backdrop {
   background: color-mix(in srgb, var(--ink) 20%, transparent);
 }
-.create-flow-header {
+.workspace-dialog-header {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -367,7 +355,7 @@ svg {
   background: var(--bg);
   color: var(--muted);
 }
-.create-flow-header h2 {
+.workspace-dialog-header h2 {
   margin: 0;
   flex: none;
   font-size: var(--text-control);
@@ -383,17 +371,17 @@ svg {
   padding: 4px 38px;
   text-align: center;
 }
-.create-flow-header .console-select select {
+.workspace-dialog-header .console-select select {
   font-size: var(--text-meta);
   font-family: var(--mono);
 }
-.create-flow-header select:required:invalid {
+.workspace-dialog-header select:required:invalid {
   color: var(--subtle);
 }
 .create-flow-dialog .console-select select:open {
   background: var(--selected);
 }
-.create-flow-close,
+.workspace-dialog-close,
 .create-flow-submit {
   margin-left: auto;
 }
@@ -408,7 +396,7 @@ svg {
 .create-flow-dialog .composer-agent select::picker(select) {
   min-width: 9.5rem;
 }
-.create-flow-header .console-select select::picker(select) {
+.workspace-dialog-header .console-select select::picker(select) {
   margin-block: 11px;
 }
 .create-flow-dialog .console-select option {
@@ -548,7 +536,7 @@ svg {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
-.create-flow-header .btn[data-state="error"] {
+.workspace-dialog-header .btn[data-state="error"] {
   color: var(--destructive);
 }
 .create-flow-error {
@@ -759,18 +747,27 @@ svg {
   padding: 6px;
 }
 .query-suggestions,
+.query-empty,
 .query-error {
   position: absolute;
-  top: calc(100% + 7px);
+  top: 100%;
   left: 0;
   width: 100%;
   border: 1px solid var(--line);
   border-radius: 0;
   background: var(--paper);
   box-shadow: 0 8px 24px color-mix(in srgb, var(--ink) 10%, transparent);
-  padding: 6px;
+  border-top: 0;
   max-height: min(480px, 60dvh);
   overflow: auto;
+}
+.query-empty {
+  padding: 12px;
+  color: var(--muted);
+  font-size: var(--text-control);
+}
+.query-empty[data-blurred] {
+  display: none;
 }
 .query-option {
   display: flex;
@@ -782,6 +779,9 @@ svg {
   cursor: pointer;
   font-size: var(--text-control);
   overflow-wrap: anywhere;
+}
+.query-option[data-prediction] + .query-option:not([data-prediction]) {
+  border-top: 1px solid var(--line);
 }
 .query-option[aria-selected="true"],
 .query-option:hover {
@@ -799,33 +799,38 @@ svg {
   gap: 10px;
   justify-content: space-between;
   border-top: 1px solid var(--line);
-  margin-top: 4px;
-  padding: 10px 12px 5px;
+  background: var(--surface-soft);
+  padding: 6px 12px;
   font-size: var(--text-small);
   color: var(--muted);
-}
-.query-pages {
-  display: inline-flex;
-  gap: 10px;
-  align-items: center;
-}
-.query-pages button {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  background: transparent;
-  border: 0;
-  padding: 4px 8px;
-  border-radius: 0;
-  font-size: var(--text-small);
-}
-.query-pages button:hover:not(:disabled) {
-  background: var(--wash);
 }
 .query-error {
   padding: 12px;
   color: var(--destructive);
   font-size: var(--text-control);
+}
+.search-dialog .workspace-dialog-header {
+  border-bottom: 1px solid var(--line);
+}
+.search-dialog .query-field {
+  flex: 1;
+  min-width: 0;
+}
+.search-dialog .query-input {
+  background: transparent;
+  border: 0;
+  height: 36px;
+  padding-left: 8px;
+}
+.search-dialog .query-clear {
+  top: 2px;
+}
+.search-dialog .query-suggestions,
+.search-dialog .query-empty,
+.search-dialog .query-error {
+  position: static;
+  border: 0;
+  box-shadow: none;
 }
 .kanban {
   display: grid;
@@ -2815,6 +2820,11 @@ pre code {
     grid-row: 2;
     margin: 0;
     display: block;
+  }
+  .bar-filters .query-empty {
+    position: static;
+    display: block;
+    box-shadow: none;
   }
   .bar-status {
     display: grid;

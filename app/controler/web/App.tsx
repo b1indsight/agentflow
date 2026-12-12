@@ -442,13 +442,7 @@ function Detail({
     const before = document.activeElement;
     focusableControls(rail.current)[0]?.focus();
     const key = (e: globalThis.KeyboardEvent) => {
-      if (
-        e.defaultPrevented ||
-        document.querySelector("dialog:modal") ||
-        (e.key === "Escape" && document.querySelector(":popover-open")) ||
-        (e.target instanceof Element && e.target.closest(":popover-open"))
-      )
-        return;
+      if (e.defaultPrevented || document.querySelector("dialog:modal")) return;
       if (e.key === "Escape") setNav(false);
       if (e.key === "Tab") {
         const controls = focusableControls(rail.current),
@@ -1984,6 +1978,10 @@ export default function App() {
     }
     return { columns, counts };
   }, [pages, pageCounts, updates, query]);
+  const loadedFlows = useMemo(
+    () => phases.flatMap(([phase]) => columns[phase].items),
+    [columns],
+  );
   const loadedIds = useRef(new Set<number>());
   const boardRequests = useRef(
     new Map<
@@ -2137,7 +2135,31 @@ export default function App() {
     setQuery(value);
   };
   const createDialog = useRef<HTMLDialogElement>(null);
+  const searchDialog = useRef<HTMLDialogElement>(null);
   const board = !current.id && !current.settings;
+  const moreRepos = (repoNext || repoError) && (
+    <button
+      className="btn"
+      onClick={() => {
+        setRepoError("");
+        void getRepos(repoNext)
+          .then((p) => {
+            setRepos((x) => (repoNext ? [...x, ...p.items] : p.items));
+            setRepoNext(p.next_cursor);
+          })
+          .catch((e) => setRepoError(e.message));
+      }}
+    >
+      {repoError ? (
+        <RefreshCw aria-hidden="true" />
+      ) : (
+        <ArrowDown aria-hidden="true" />
+      )}
+      <span>
+        {repoError ? `仓库读取失败：${repoError}（重试）` : "更多仓库"}
+      </span>
+    </button>
+  );
   const createAction = (
     <button
       type="button"
@@ -2171,7 +2193,7 @@ export default function App() {
       {Boolean(current.id) && !current.settings && (
         <button
           className="btn ghost"
-          popoverTarget="workspace-search"
+          onClick={() => searchDialog.current?.showModal()}
           aria-label="搜索任务"
           title={query ? `搜索任务 · ${query}` : "搜索任务"}
           data-filtered={Boolean(query) || undefined}
@@ -2211,53 +2233,48 @@ export default function App() {
           location.hash = "board";
         }}
       />
-      <header
-        className={board ? "workspace-bar" : "detail-search-host"}
-        hidden={current.settings}
-      >
-        {board && (
-          <nav className="bar-path" aria-label="当前位置">
-            <span>工作空间</span>
-            <span>/</span>
-            <strong>看板</strong>
-          </nav>
-        )}
-        <div
-          id="workspace-search"
-          popover={board ? undefined : "auto"}
-          className={board ? "bar-filters" : "search-popover"}
+      <header className="workspace-bar" hidden={!board}>
+        <nav className="bar-path" aria-label="当前位置">
+          <span>工作空间</span>
+          <span>/</span>
+          <strong>看板</strong>
+        </nav>
+        <div className="bar-filters">
+          <SearchBox
+            query={query}
+            repos={repos}
+            flows={loadedFlows}
+            onQuery={changeQuery}
+            onFlow={openFlow}
+          />
+          {moreRepos}
+        </div>
+        {board && actions}
+      </header>
+      {current.id && !current.settings && (
+        <dialog
+          ref={searchDialog}
+          className="workspace-dialog search-dialog"
+          aria-labelledby="flow-search-title"
           onToggle={(event) => {
             if (event.newState === "open")
               event.currentTarget.querySelector("input")?.focus();
           }}
         >
-          <SearchBox query={query} repos={repos} onQuery={changeQuery} />
-          {(repoNext || repoError) && (
-            <button
-              className="btn"
-              onClick={() => {
-                setRepoError("");
-                void getRepos(repoNext)
-                  .then((p) => {
-                    setRepos((x) => (repoNext ? [...x, ...p.items] : p.items));
-                    setRepoNext(p.next_cursor);
-                  })
-                  .catch((e) => setRepoError(e.message));
-              }}
-            >
-              {repoError ? (
-                <RefreshCw aria-hidden="true" />
-              ) : (
-                <ArrowDown aria-hidden="true" />
-              )}
-              <span>
-                {repoError ? `仓库读取失败：${repoError}（重试）` : "更多仓库"}
-              </span>
-            </button>
-          )}
-        </div>
-        {board && actions}
-      </header>
+          <SearchBox
+            query={query}
+            repos={repos}
+            flows={loadedFlows}
+            onClose={() => searchDialog.current?.close()}
+            onQuery={changeQuery}
+            onFlow={(id) => {
+              searchDialog.current?.close();
+              openFlow(id);
+            }}
+          />
+          {moreRepos}
+        </dialog>
+      )}
       <SettingsPage
         actions={actions}
         active={current.settings}

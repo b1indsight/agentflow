@@ -1927,6 +1927,14 @@ for (const width of [1440, 390]) {
       .locator(".workspace-bar")
       .getByRole("combobox", { name: "搜索任务与筛选条件" });
     await expect(search).toBeVisible();
+    // A broad local match should fit in three slots even with every phase loaded.
+    await search.fill("owner/agentflow");
+    await expect(page.getByRole("option")).toHaveCount(3);
+    await page.screenshot({
+      path: `${artifactRoot}/loaded-flow-search-${width}.png`,
+    });
+    await search.fill("没有这个任务");
+    await expect(page.getByRole("status")).toContainText("没有匹配项");
     await search.fill("status:arch");
     await expect(page.getByRole("option", { name: /已归档/ })).toContainText(
       "status:archived",
@@ -1952,9 +1960,22 @@ for (const width of [1440, 390]) {
     );
     expect(new URL(page.url()).searchParams.get("q")).toBe("is:archived");
     await search.fill("");
-    await search.press("Enter");
+    // The old snapshot can still offer Flow 46 until the unfiltered board reloads.
+    await Promise.all([
+      page.waitForResponse((response) => {
+        const url = new URL(response.url());
+        return url.pathname === "/api/flows" && !url.searchParams.get("q");
+      }),
+      search.press("Enter"),
+    ]);
     await search.press("Escape");
-    await page.locator('.card[data-flow="46"]').click();
+    await search.fill("安全收尾");
+    await expect(
+      page.getByRole("option", { name: /安全收尾.*#46/ }),
+    ).toBeVisible();
+    await search.press("ArrowDown");
+    await search.press("Enter");
+    await expect(page).toHaveURL(/#flow\/46\/conversation$/);
     await page.getByRole("tab", { name: "概览" }).click();
     await expect(page.locator(".detail-head .badge")).toHaveText("进行中");
     await expect(page.locator(".task-facts")).toContainText(
@@ -6777,18 +6798,54 @@ test("detail Inbox combines manual work with pagination, navigation, filtering a
   await page.keyboard.press("Escape");
   await expect(page.getByRole("dialog")).toHaveCount(0);
   await page.setViewportSize({ width: 1440, height: 900 });
-  await page.getByRole("button", { name: "搜索任务" }).click();
-  const search = page.getByRole("combobox", { name: "搜索任务与筛选条件" });
+  const openSearch = page.getByRole("button", { name: "搜索任务" });
+  await openSearch.click();
+  const dialog = page.getByRole("dialog", { name: "搜索 Flow" });
+  const search = dialog.getByRole("combobox", { name: "搜索任务与筛选条件" });
   await expect(search).toBeFocused();
+  // All five fields remain selectable alongside the three predictions.
+  const options = dialog.getByRole("option");
+  await expect(options).toHaveCount(8);
+  await expect(options.first()).toContainText("排队中的任务");
+  const firstField = options.nth(3);
+  await expect(firstField).toContainText("仓库");
+  await expect(firstField).toHaveCSS("border-top-width", "1px");
+  for (let i = 0; i < 4; i++) await search.press("ArrowDown");
+  await expect(firstField).toHaveAttribute("aria-selected", "true");
+  await dialog.screenshot({
+    path: `${artifactRoot}/detail-search-predictions-first.png`,
+  });
+  await dialog.getByRole("option", { name: /执行状态/ }).click();
+  await expect(search).toHaveValue("status:");
+  await expect(options).toHaveCount(5);
+  await expect(options.first()).toHaveCSS("border-top-width", "0px");
+  await dialog.getByRole("option", { name: /status:running/ }).click();
+  await expect(search).toHaveValue("status:running ");
+  await expect(
+    dialog.getByRole("option", { name: /执行中的任务/ }),
+  ).toBeVisible();
+  await search.fill("owner/agentflow");
+  await expect(dialog.getByRole("option")).toHaveCount(3);
+  await search.press("ArrowDown");
   for (const width of [390, 1440]) {
     await page.setViewportSize({ width, height: 900 });
-    const bounds = (await search.boundingBox())!;
+    const bounds = (await dialog.boundingBox())!;
     expect(bounds.x + bounds.width / 2).toBeCloseTo(width / 2);
-    expect(bounds.y + bounds.height / 2).toBeCloseTo(900 / 4);
+    expect(bounds.y + bounds.height / 2).toBeCloseTo(450);
+    expect(bounds.width).toBeLessThanOrEqual(Math.min(760, width - 32));
+    const results = (await dialog.getByRole("listbox").boundingBox())!;
+    expect(results.y).toBeGreaterThan((await search.boundingBox())!.y);
+    expect(results.y + results.height).toBeLessThanOrEqual(
+      bounds.y + bounds.height,
+    );
     await page.screenshot({
-      path: `${artifactRoot}/detail-search-quarter-${width}.png`,
+      path: `${artifactRoot}/detail-search-dialog-${width}.png`,
     });
   }
+  await search.press("Enter");
+  await expect(page).toHaveURL(/#flow\/46\/conversation$/);
+  await expect(dialog).toBeHidden();
+  await openSearch.click();
   await search.fill("status:running");
   await search.press("Enter");
   await expect(inbox.locator("summary")).toHaveText("Inbox0");
@@ -6796,7 +6853,11 @@ test("detail Inbox combines manual work with pagination, navigation, filtering a
   await page.screenshot({
     path: "../../../.amp/in/artifacts/inbox-revision-empty.png",
   });
-  await page.getByRole("button", { name: "清空搜索条件" }).click();
+  await openSearch.click();
+  await dialog.getByRole("button", { name: "清空搜索条件" }).click();
+  await search.press("Escape");
+  await expect(dialog).toBeHidden();
+  await expect(openSearch).toBeFocused();
   await expect(inbox.locator("summary")).toHaveText("Inbox3");
   // Manual work completed elsewhere must leave the Inbox when the owner refreshes detail.
   items = items.map((item) => ({

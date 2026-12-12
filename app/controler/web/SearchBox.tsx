@@ -1,7 +1,9 @@
 import { useEffect, useId, useRef, useState } from "react";
-import { ArrowLeft, ArrowRight, Search, X } from "lucide-react";
+import { Search, X } from "lucide-react";
+import { WorkspaceDialogHeader } from "./WorkspaceDialogHeader";
 import { phases } from "./phases";
-import { parseSearch } from "./search";
+import type { FlowSummary } from "./types";
+import { matchesSearch, parseSearch } from "./search";
 import { Input } from "./components/ui/input";
 import { Button } from "./components/ui/button";
 
@@ -17,22 +19,27 @@ const fields: Suggestion[] = [
   { value: "issue:", label: "Issue 编号", description: "issue:82" },
   { value: "pr:", label: "PR 编号", description: "pr:95" },
 ];
-const PAGE = 8;
+const MAX_FLOW_PREDICTIONS = 3;
 
 /** One submitted query drives filters; suggestions and IME input remain local drafts. */
 export function SearchBox({
   query,
   repos,
+  flows,
+  onFlow,
   onQuery,
+  onClose,
 }: {
   query: string;
+  onClose?: () => void;
+  flows: readonly FlowSummary[];
+  onFlow: (id: number) => void;
   repos: readonly string[];
   onQuery: (value: string) => void;
 }) {
   const [draft, setDraft] = useState(query),
-    [open, setOpen] = useState(false),
+    [panel, setPanel] = useState<"open" | "closed" | "empty">("closed"),
     [active, setActive] = useState(-1),
-    [page, setPage] = useState(0),
     [caret, setCaret] = useState(query.length),
     [error, setError] = useState("");
   const input = useRef<HTMLInputElement>(null),
@@ -85,11 +92,30 @@ export function SearchBox({
                   description: `status:${value}`,
                 }))
             : [];
-  const pages = Math.max(1, Math.ceil(candidates.length / PAGE)),
-    safePage = Math.min(page, pages - 1);
-  const suggestions = candidates.slice(safePage * PAGE, (safePage + 1) * PAGE);
-  const expanded = open && !composing.current && suggestions.length > 0;
-  const insert = (suggestion: Suggestion) => {
+  const parsed = parseSearch(draft, repos);
+  const predictions: FlowSummary[] = [];
+  if (panel !== "closed" && (onClose || draft.trim()) && parsed.ok) {
+    for (const flow of flows) {
+      if (matchesSearch(parsed.query, flow)) predictions.push(flow);
+      if (predictions.length === MAX_FLOW_PREDICTIONS) break;
+    }
+  }
+  const suggestions = [...predictions, ...candidates];
+  const expanded =
+    panel === "open" && !composing.current && suggestions.length > 0;
+  const showEmpty =
+    panel !== "closed" &&
+    !suggestions.length &&
+    !error &&
+    !composing.current &&
+    Boolean(onClose || draft.trim());
+  const choose = (suggestion: Suggestion | FlowSummary) => {
+    if ("id" in suggestion) {
+      setPanel("closed");
+      setActive(-1);
+      onFlow(suggestion.id);
+      return;
+    }
     const value =
       suggestion.value + (suggestion.value.endsWith(":") ? "" : " ");
     const next = draft.slice(0, start) + value + draft.slice(end);
@@ -97,9 +123,8 @@ export function SearchBox({
     setDraft(next);
     setCaret(nextCaret);
     setActive(-1);
-    setPage(0);
     setError("");
-    setOpen(suggestion.value.endsWith(":"));
+    setPanel(onClose || suggestion.value.endsWith(":") ? "open" : "closed");
     requestAnimationFrame(() => {
       input.current?.focus();
       input.current?.setSelectionRange(nextCaret, nextCaret);
@@ -109,12 +134,13 @@ export function SearchBox({
     const parsed = parseSearch(draft, repos);
     if (!parsed.ok) {
       setError(parsed.error);
-      setOpen(false);
+      setPanel("closed");
       return;
     }
     onQuery(draft.trim());
+    onClose?.();
     setError("");
-    setOpen(false);
+    setPanel("closed");
     setActive(-1);
   };
   useEffect(() => {
@@ -123,176 +149,175 @@ export function SearchBox({
         .getElementById(`${id}-option-${active}`)
         ?.scrollIntoView({ block: "nearest" });
   }, [active, id]);
+  const field = (
+    <div className="query-field">
+      {!onClose && <Search className="query-icon" aria-hidden="true" />}
+      <Input
+        ref={input}
+        type="search"
+        role="combobox"
+        aria-autocomplete="list"
+        aria-label="搜索任务与筛选条件"
+        aria-expanded={expanded}
+        aria-controls={expanded ? `${id}-list` : undefined}
+        aria-activedescendant={
+          expanded && suggestions[active] ? `${id}-option-${active}` : undefined
+        }
+        aria-invalid={Boolean(error)}
+        aria-describedby={error ? `${id}-error` : undefined}
+        className="query-input"
+        placeholder="搜索任务，或输入 repo:、status: 等筛选条件…"
+        value={draft}
+        onFocus={() => setPanel("open")}
+        onSelect={(event) => {
+          const next = event.currentTarget.selectionStart ?? draft.length;
+          if (next !== caret) {
+            setCaret(next);
+            setActive(-1);
+          }
+        }}
+        onCompositionStart={() => {
+          composing.current = true;
+          setPanel("closed");
+        }}
+        onCompositionEnd={(event) => {
+          composing.current = false;
+          setDraft(event.currentTarget.value);
+          setCaret(
+            event.currentTarget.selectionStart ??
+              event.currentTarget.value.length,
+          );
+          setPanel("open");
+        }}
+        onChange={(event) => {
+          setDraft(event.target.value);
+          setCaret(event.target.selectionStart ?? event.target.value.length);
+          setPanel("open");
+          setActive(-1);
+          setError("");
+        }}
+        onKeyDown={(event) => {
+          if (
+            composing.current ||
+            event.nativeEvent.isComposing ||
+            event.keyCode === 229
+          )
+            return;
+          if (event.key === "Escape") {
+            if (!onClose && panel !== "closed") {
+              event.preventDefault();
+              event.stopPropagation();
+              setPanel("closed");
+              setActive(-1);
+            }
+            return;
+          }
+          if (
+            (event.key === "ArrowDown" || event.key === "ArrowUp") &&
+            suggestions.length
+          ) {
+            event.preventDefault();
+            event.stopPropagation();
+            setPanel("open");
+            setActive((before) =>
+              event.key === "ArrowDown"
+                ? (before + 1) % suggestions.length
+                : before <= 0
+                  ? suggestions.length - 1
+                  : before - 1,
+            );
+          } else if (event.key === "Enter") {
+            event.preventDefault();
+            event.stopPropagation();
+            if (expanded && active >= 0 && suggestions[active])
+              choose(suggestions[active]);
+            else submit();
+          }
+        }}
+      />
+      {draft && (
+        <Button
+          className="query-clear"
+          variant="ghost"
+          aria-label="清空搜索条件"
+          title="清空搜索条件"
+          onClick={() => {
+            setDraft("");
+            setCaret(0);
+            setError("");
+            setActive(-1);
+            onQuery("");
+            input.current?.focus();
+          }}
+        >
+          <X />
+        </Button>
+      )}
+    </div>
+  );
   return (
     <div
       className="unified-search"
       onBlur={(event) => {
         if (!event.currentTarget.contains(event.relatedTarget)) {
-          setOpen(false);
+          // Keep the mobile board still between pointer-down (blur) and click.
+          setPanel(showEmpty ? "empty" : "closed");
           setActive(-1);
         }
       }}
     >
-      <div className="query-field">
-        <Search className="query-icon" aria-hidden="true" />
-        <Input
-          ref={input}
-          type="search"
-          role="combobox"
-          aria-autocomplete="list"
-          aria-label="搜索任务与筛选条件"
-          aria-expanded={expanded}
-          aria-controls={expanded ? `${id}-list` : undefined}
-          aria-activedescendant={
-            expanded && active >= 0 ? `${id}-option-${active}` : undefined
-          }
-          aria-invalid={Boolean(error)}
-          aria-describedby={error ? `${id}-error` : undefined}
-          className="query-input"
-          placeholder="搜索任务，或输入 repo:、status: 等筛选条件…"
-          value={draft}
-          onFocus={() => setOpen(true)}
-          onSelect={(event) => {
-            const next = event.currentTarget.selectionStart ?? draft.length;
-            if (next !== caret) {
-              setCaret(next);
-              setActive(-1);
-              setPage(0);
-            }
-          }}
-          onCompositionStart={() => {
-            composing.current = true;
-            setOpen(false);
-          }}
-          onCompositionEnd={(event) => {
-            composing.current = false;
-            setDraft(event.currentTarget.value);
-            setCaret(
-              event.currentTarget.selectionStart ??
-                event.currentTarget.value.length,
-            );
-            setOpen(true);
-          }}
-          onChange={(event) => {
-            setDraft(event.target.value);
-            setCaret(event.target.selectionStart ?? event.target.value.length);
-            setOpen(true);
-            setActive(-1);
-            setPage(0);
-            setError("");
-          }}
-          onKeyDown={(event) => {
-            if (
-              composing.current ||
-              event.nativeEvent.isComposing ||
-              event.keyCode === 229
-            )
-              return;
-            if (event.key === "Escape") {
-              if (open) {
-                event.preventDefault();
-                event.stopPropagation();
-                setOpen(false);
-                setActive(-1);
-              }
-              return;
-            }
-            if (
-              (event.key === "ArrowDown" || event.key === "ArrowUp") &&
-              suggestions.length
-            ) {
-              event.preventDefault();
-              event.stopPropagation();
-              setOpen(true);
-              setActive((before) =>
-                event.key === "ArrowDown"
-                  ? (before + 1) % suggestions.length
-                  : before <= 0
-                    ? suggestions.length - 1
-                    : before - 1,
-              );
-            } else if (event.key === "Enter") {
-              event.preventDefault();
-              event.stopPropagation();
-              if (expanded && active >= 0 && suggestions[active])
-                insert(suggestions[active]);
-              else submit();
-            }
-          }}
-        />
-        {draft && (
-          <Button
-            className="query-clear"
-            variant="ghost"
-            aria-label="清空搜索条件"
-            title="清空搜索条件"
-            onClick={() => {
-              setDraft("");
-              setCaret(0);
-              setError("");
-              setPage(0);
-              setActive(-1);
-              onQuery("");
-              input.current?.focus();
-            }}
-          >
-            <X />
-          </Button>
-        )}
-      </div>
+      {onClose ? (
+        <WorkspaceDialogHeader
+          title="搜索 Flow"
+          headingId="flow-search-title"
+          closeLabel="关闭搜索"
+          onClose={onClose}
+        >
+          {field}
+        </WorkspaceDialogHeader>
+      ) : (
+        field
+      )}
       {expanded && (
         <div className="query-suggestions">
           <div id={`${id}-list`} role="listbox" aria-label="筛选建议">
             {suggestions.map((suggestion, index) => (
               <div
-                key={suggestion.value}
+                key={"id" in suggestion ? suggestion.id : suggestion.value}
                 id={`${id}-option-${index}`}
                 className="query-option"
+                data-prediction={"id" in suggestion || undefined}
                 role="option"
                 aria-selected={active === index}
                 onMouseDown={(event) => event.preventDefault()}
-                onClick={() => insert(suggestion)}
+                onClick={() => choose(suggestion)}
                 onMouseMove={() => setActive(index)}
               >
-                <span className="query-option-label">{suggestion.label}</span>
+                <span className="query-option-label">
+                  {"id" in suggestion
+                    ? (suggestion.title ?? `Flow #${suggestion.id}`)
+                    : suggestion.label}
+                </span>
                 <code className="query-option-description">
-                  {suggestion.description}
+                  {"id" in suggestion
+                    ? `${suggestion.repo} · #${suggestion.id}`
+                    : suggestion.description}
                 </code>
               </div>
             ))}
           </div>
           <div className="query-suggestion-footer">
-            <span>↑ ↓ 选择 · Enter 补入 / 搜索 · Esc 关闭</span>
-            {pages > 1 && (
-              <span className="query-pages">
-                <button
-                  aria-label="上一组"
-                  title="上一组"
-                  disabled={!safePage}
-                  onClick={() => {
-                    setPage(safePage - 1);
-                    setActive(-1);
-                  }}
-                >
-                  <ArrowLeft aria-hidden="true" />
-                </button>
-                <span>
-                  {safePage + 1} / {pages}
-                </span>
-                <button
-                  aria-label="下一组"
-                  title="下一组"
-                  disabled={safePage === pages - 1}
-                  onClick={() => {
-                    setPage(safePage + 1);
-                    setActive(-1);
-                  }}
-                >
-                  <ArrowRight aria-hidden="true" />
-                </button>
-              </span>
-            )}
+            <span>↑ ↓ 选择 · Enter 打开 / 补入 / 搜索 · Esc 关闭</span>
           </div>
+        </div>
+      )}
+      {showEmpty && (
+        <div
+          className="query-empty"
+          role="status"
+          data-blurred={panel === "empty" || undefined}
+        >
+          已加载的 Flow 中没有匹配项
         </div>
       )}
       {error && (
