@@ -6973,6 +6973,11 @@ test("detail Inbox combines manual work with pagination, navigation, filtering a
   const dialog = page.getByRole("dialog", { name: "搜索 Flow" });
   const search = dialog.getByRole("combobox", { name: "搜索任务与筛选条件" });
   await expect(search).toBeFocused();
+  // Clicking the backdrop used to blur the input and leave the modal open.
+  await page.mouse.click(5, 5);
+  await expect(dialog).toBeHidden();
+  await expect(openSearch).toBeFocused();
+  await openSearch.click();
   // All five fields remain selectable alongside the three predictions.
   const options = dialog.getByRole("option");
   await expect(options).toHaveCount(8);

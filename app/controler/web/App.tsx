@@ -2238,6 +2238,10 @@ export default function App() {
           ref={searchDialog}
           className="workspace-dialog search-dialog"
           aria-labelledby="flow-search-title"
+          onClick={(event) => {
+            if (event.target === event.currentTarget)
+              event.currentTarget.close();
+          }}
           onToggle={(event) => {
             if (event.newState === "open")
               event.currentTarget.querySelector("input")?.focus();
