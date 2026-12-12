@@ -25,16 +25,33 @@ import { Input } from "./components/ui/input";
 import { sourceLine, useDiffTokens, useParsedDiff } from "./diffSyntax";
 import { WindowList } from "./windowing";
 
-function fileTitle(file: FileData, patch: string) {
+/** Index Git headers for global search without parsing offscreen hunks. */
+function fileTitle(patch: string) {
+  // Git leaves ordinary spaces unquoted, including " b/" inside a path.
+  const samePath = /^diff --git a\/(.+) b\/\1\n/.exec(patch);
+  if (samePath) return samePath[1];
   const rename = /^rename from (.+)\nrename to (.+)$/m.exec(patch);
   if (rename) return `${rename[1]} → ${rename[2]}`;
-  // Metadata-only patches lack ---/+++ headers. Match both copies of the
-  // path because Git leaves ordinary spaces unquoted in its diff header.
-  const samePath = /^diff --git a\/(.+) b\/\1\n/.exec(patch);
   return (
-    samePath?.[1] ??
-    (file.newPath === "/dev/null" ? file.oldPath : file.newPath)
+    /^diff --git "a\/(.+)" "b\/\1"\n/.exec(patch)?.[1] ??
+    patch.split("\n", 1)[0]
   );
+}
+
+const headerHeight = 34;
+const fileGap = 22;
+
+// Count lines without allocating change objects, so scrollbar jumps account for tall files.
+function estimateFileHeight(patch: string) {
+  const header = patch.indexOf("\n@@ ");
+  let rows = 0;
+  for (
+    let i = patch.indexOf("\n", header + 1);
+    i !== -1;
+    i = patch.indexOf("\n", i + 1)
+  )
+    rows++;
+  return headerHeight + rows * 20;
 }
 
 export default function ReviewFiles({
@@ -48,7 +65,6 @@ export default function ReviewFiles({
   onQuote?: (quote: string) => void;
   reviewedPatches: Map<string, string>;
 }) {
-  const files = useParsedDiff(text);
   const toolbar = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     const node = toolbar.current;
@@ -62,25 +78,24 @@ export default function ReviewFiles({
     const observer = new ResizeObserver(measure);
     observer.observe(node);
     return () => observer.disconnect();
-  }, [files.length]);
+  }, []);
   const patches = useMemo(() => text.split(/^(?=diff --git )/m), [text]);
   const id = useId();
   const [query, setQuery] = useState("");
 
-  const titles = useMemo(
-    () => files.map((file, i) => fileTitle(file, patches[i])),
-    [files, patches],
-  );
+  const heights = useMemo(() => patches.map(estimateFileHeight), [patches]);
+  const titles = useMemo(() => patches.map(fileTitle), [patches]);
   const [reviewed, setReviewed] = useState(
     () =>
       new Set(
-        files.flatMap((_, i) =>
+        patches.flatMap((_, i) =>
           reviewedPatches.get(titles[i]) === patches[i] ? [i] : [],
         ),
       ),
   );
   const [collapsed, setCollapsed] = useState(reviewed);
-  const allCollapsed = collapsed.size === files.length;
+  const [listVersion, setListVersion] = useState(0);
+  const allCollapsed = collapsed.size === patches.length;
   const matches = useMemo(() => {
     try {
       const pattern = new RegExp(query, "i");
@@ -100,13 +115,17 @@ export default function ReviewFiles({
       return next;
     });
   }
-  if (!files.length)
-    return (
-      <>
-        <div className="diff-review-controls">{comparison}</div>
-        <pre>{text}</pre>
-      </>
-    );
+  function review(index: number, checked: boolean) {
+    if (checked) reviewedPatches.set(titles[index], patches[index]);
+    else reviewedPatches.delete(titles[index]);
+    setReviewed((prior) => {
+      const next = new Set(prior);
+      if (checked) next.add(index);
+      else next.delete(index);
+      return next;
+    });
+    expand(index, !checked);
+  }
   return (
     <>
       <div ref={toolbar} className="diff-review-controls">
@@ -118,14 +137,19 @@ export default function ReviewFiles({
           value={query}
           aria-invalid={matches === null}
           aria-describedby={!matches?.length ? id : undefined}
-          onChange={(event) => setQuery(event.target.value)}
+          onChange={(event) => {
+            setQuery(event.target.value);
+            toolbar.current?.closest("[data-scroll-root]")?.scrollTo(0, 0);
+          }}
         />
         <Button
           className="diff-review-toggle"
           variant="ghost"
-          onClick={() =>
-            setCollapsed(allCollapsed ? new Set() : new Set(files.keys()))
-          }
+          onClick={() => {
+            setCollapsed(allCollapsed ? new Set() : new Set(patches.keys()));
+            // Bulk changes invalidate even the cached heights of unmounted files.
+            setListVersion((version) => version + 1);
+          }}
         >
           {allCollapsed ? <ChevronsUpDown /> : <ChevronsDownUp />}
           {allCollapsed ? "全部展开" : "全部折叠"}
@@ -136,37 +160,45 @@ export default function ReviewFiles({
           {matches === null ? "正则表达式无效" : "无匹配文件"}
         </p>
       )}
-      {matches?.map((index) => (
-        <ViewportFileCard
-          key={index}
-          title={titles[index]}
-          file={files[index]}
-          patch={patches[index]}
-          expanded={!collapsed.has(index)}
-          setExpanded={(open) => expand(index, open)}
-          reviewed={reviewed.has(index)}
-          onReview={(checked) => {
-            if (checked) reviewedPatches.set(titles[index], patches[index]);
-            else reviewedPatches.delete(titles[index]);
-            setReviewed((prior) => {
-              const next = new Set(prior);
-              if (checked) next.add(index);
-              else next.delete(index);
-              return next;
-            });
-            expand(index, !checked);
+      {matches && matches.length > 0 && (
+        <WindowList
+          key={listVersion}
+          virtualize
+          label="差异文件"
+          count={matches.length}
+          itemKey={(row) => matches[row]}
+          estimate={(row) => {
+            const index = matches[row];
+            return (
+              (collapsed.has(index) ? headerHeight : heights[index]) + fileGap
+            );
           }}
-          onQuote={onQuote}
-        />
-      ))}
+        >
+          {(row) => {
+            const index = matches[row];
+            return (
+              <ViewportFileCard
+                title={titles[index]}
+                patch={patches[index]}
+                estimatedHeight={heights[index]}
+                expanded={!collapsed.has(index)}
+                setExpanded={(open) => expand(index, open)}
+                reviewed={reviewed.has(index)}
+                onReview={(checked) => review(index, checked)}
+                onQuote={onQuote}
+              />
+            );
+          }}
+        </WindowList>
+      )}
     </>
   );
 }
 
 /** Keep each file's place in the pane while its diff and syntax tokens are unmounted. */
 function ViewportFileCard({
-  file,
   patch,
+  estimatedHeight,
   title,
   expanded,
   setExpanded,
@@ -174,8 +206,8 @@ function ViewportFileCard({
   onReview,
   onQuote,
 }: {
-  file: FileData;
   patch: string;
+  estimatedHeight: number;
   title: string;
   expanded: boolean;
   setExpanded: (open: boolean) => void;
@@ -183,6 +215,7 @@ function ViewportFileCard({
   onReview: (checked: boolean) => void;
   onQuote?: (quote: string) => void;
 }) {
+  const [file] = useParsedDiff(patch);
   const card = useRef<HTMLElement>(null);
   const measuredHeight = useRef<number>(undefined);
   const [visible, setVisible] = useState(false);
@@ -190,7 +223,7 @@ function ViewportFileCard({
   const { added, deleted } = useMemo(() => {
     let added = 0;
     let deleted = 0;
-    for (const hunk of file.hunks) {
+    for (const hunk of file?.hunks ?? []) {
       for (const change of hunk.changes) {
         if (change.type === "insert") added++;
         if (change.type === "delete") deleted++;
@@ -204,12 +237,6 @@ function ViewportFileCard({
     count ? Math.max(1, Math.floor((count * Math.min(total, 5)) / total)) : 0;
   const addedBlocks = blocksFor(added);
   const deletedBlocks = blocksFor(deleted);
-  const estimatedHeight = useMemo(() => {
-    const rows = file.hunks.length
-      ? file.hunks.reduce((sum, hunk) => sum + 1 + hunk.changes.length, 0)
-      : patch.trimEnd().split("\n").length;
-    return 28 + rows * 20;
-  }, [file, patch]);
 
   useEffect(() => {
     const node = card.current;
@@ -282,7 +309,7 @@ function ViewportFileCard({
       )}
       {visible &&
         expanded &&
-        (file.hunks.length ? (
+        (file?.hunks.length ? (
           <ContinuousFileDiff file={file} title={title} onQuote={onQuote} />
         ) : (
           <pre>{patch}</pre>

@@ -1401,8 +1401,8 @@ svg {
 .workspace-diff-card {
   border-block: 1px solid var(--line);
 }
-.workspace-diff-card + .workspace-diff-card {
-  margin-block-start: var(--file-preview-line-height);
+.workspace-diff-cards > .window-list > [data-window-row]:not(:last-child) {
+  padding-block-end: var(--file-preview-line-height);
 }
 .workspace-diff-card .diff-window,
 .workspace-diff-card pre {

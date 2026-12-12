@@ -194,7 +194,9 @@ interface WindowProps {
   count: number;
   itemKey: (index: number) => RowKey;
   children: (index: number) => ReactNode;
-  estimate?: number;
+  estimate?: number | ((index: number) => number);
+  /** Window expensive rows even when the list fits within the normal row budget. */
+  virtualize?: boolean;
   onRange?: (indexes: number[]) => void;
   onVisibleRange?: (keys: readonly RowKey[], anchorKey: RowKey | null) => void;
   /** Preserve a logical row across layout/remounts; resolve is called only for missing row keys. */
@@ -208,6 +210,7 @@ export function WindowList({
   itemKey,
   children,
   estimate = 180,
+  virtualize = false,
   onRange,
   onVisibleRange,
   reading,
@@ -215,7 +218,7 @@ export function WindowList({
 }: WindowProps) {
   const memory = useContext(Memory);
   const preserveReadingAnchor = Boolean(reading);
-  const large = count > MAX_ROWS;
+  const large = virtualize || count > MAX_ROWS;
   const host = useRef<HTMLDivElement>(null);
   const measured = useRef(new Map<RowKey, number>());
   const [root, setRoot] = useState<HTMLElement | null>(null);
@@ -286,7 +289,11 @@ export function WindowList({
   };
   const virtual = useVirtualizer<HTMLElement, HTMLDivElement>({
     count,
-    enabled: large,
+    // Nested lists share a scrolled pane. Reading initialOffset before attachment
+    // would cache zero and rewind the pane when a long file comes into view.
+    enabled: large && root !== null,
+    // Hold the end during late measurements without pulling an unscrolled list down.
+    anchorTo: virtualize && root?.scrollTop ? "end" : "start",
     // Let React batch range updates instead of forcing layout changes during size delivery.
     useFlushSync: false,
     getScrollElement: () => (large ? root : null),
@@ -296,7 +303,9 @@ export function WindowList({
       width: root?.clientWidth ?? 0,
       height: root?.clientHeight ?? 0,
     },
-    estimateSize: (index) => measured.current.get(itemKey(index)) ?? estimate,
+    estimateSize: (index) =>
+      measured.current.get(itemKey(index)) ??
+      (typeof estimate === "number" ? estimate : estimate(index)),
     getItemKey: itemKey,
     overscan: 3,
     scrollMargin: margin,
@@ -539,7 +548,7 @@ export function WindowList({
     };
   }, [root, large]);
   useLayoutEffect(() => {
-    if (count > MAX_ROWS || !host.current) return;
+    if (large || !host.current) return;
     const observer = new ResizeObserver((entries) => {
       for (const { target } of entries) {
         if (
@@ -560,7 +569,7 @@ export function WindowList({
     ))
       observer.observe(row);
     return () => observer.disconnect();
-  }, [count, itemKey]);
+  }, [large, count, itemKey]);
   const rows = large
     ? virtual.getVirtualItems()
     : Array.from({ length: count }, (_, index) => ({

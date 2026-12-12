@@ -1,4 +1,12 @@
-import { useLayoutEffect, useRef } from "react";
+import {
+  type ComponentPropsWithRef,
+  type CSSProperties,
+  type ReactElement,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
+import { flushSync } from "react-dom";
 
 export const minPaneWidth = 480;
 
@@ -47,8 +55,53 @@ function captureReadingPositions(divider: HTMLElement) {
   return positions;
 }
 
+/** Keep the header and panels as stable children while only the grid tracks change. */
+export function PaneLayout({
+  count,
+  width,
+  children: [header, panels],
+  style,
+  ...props
+}: ComponentPropsWithRef<"main"> & {
+  count: number;
+  width: number;
+  children: [ReactElement, ReactElement];
+}) {
+  const [shares, setShares] = useState<number[]>([]);
+  const spare = Math.max(0, width - count * minPaneWidth);
+  const widths = Array.from(
+    { length: count },
+    (_, index) =>
+      minPaneWidth +
+      spare * (shares.length === count ? shares[index] : 1 / count),
+  );
+  const columns =
+    count === 1
+      ? "minmax(0, 1fr)"
+      : widths.map((value) => `${value}px`).join(" ");
+  return (
+    <main
+      {...props}
+      style={{ ...style, "--pane-columns": columns } as CSSProperties}
+    >
+      {header}
+      <div className="detail-panes">
+        {widths.slice(1).map((_, index) => (
+          <PaneDivider
+            key={index}
+            index={index}
+            widths={widths}
+            onResize={setShares}
+          />
+        ))}
+        {panels}
+      </div>
+    </main>
+  );
+}
+
 /** Redistribute the space above the minimum between two adjacent tracks. */
-export function PaneDivider({
+function PaneDivider({
   index,
   widths,
   onResize,
@@ -57,7 +110,20 @@ export function PaneDivider({
   widths: number[];
   onResize: (shares: number[]) => void;
 }) {
-  const drag = useRef<{ id: number; x: number; widths: number[] } | null>(null);
+  const drag = useRef<{
+    id: number;
+    x: number;
+    widths: number[];
+    delta: number;
+    frame?: number;
+  } | null>(null);
+  useLayoutEffect(
+    () => () => {
+      if (drag.current?.frame !== undefined)
+        cancelAnimationFrame(drag.current.frame);
+    },
+    [],
+  );
 
   const positions = useRef<ReturnType<typeof captureReadingPositions>>([]);
   useLayoutEffect(() => {
@@ -84,9 +150,17 @@ export function PaneDivider({
     const total = extra.reduce((sum, width) => sum + width, 0);
     if (!total) return;
     const shift = Math.max(-extra[index], Math.min(delta, extra[index + 1]));
+    if (drag.current && tracks[index] + shift === widths[index]) return;
     extra[index] += shift;
     extra[index + 1] -= shift;
     onResize(extra.map((width) => width / total));
+  }
+  function applyDrag() {
+    const start = drag.current;
+    if (!start) return;
+    start.frame = undefined;
+    // Restore the reading anchors in the same paint as the grid update.
+    flushSync(() => resize(start.widths, start.delta));
   }
   return (
     <div
@@ -108,17 +182,24 @@ export function PaneDivider({
         drag.current = {
           id: event.pointerId,
           x: event.clientX,
+          delta: 0,
           widths,
         };
         event.currentTarget.setPointerCapture(event.pointerId);
       }}
       onPointerMove={(event) => {
         const start = drag.current;
-        if (start?.id === event.pointerId)
-          resize(start.widths, event.clientX - start.x);
+        if (start?.id !== event.pointerId) return;
+        start.delta = event.clientX - start.x;
+        start.frame ??= requestAnimationFrame(applyDrag);
       }}
       onLostPointerCapture={(event) => {
         if (drag.current?.id === event.pointerId) {
+          // A quick release can precede the scheduled frame.
+          if (drag.current.frame !== undefined) {
+            cancelAnimationFrame(drag.current.frame);
+            applyDrag();
+          }
           drag.current = null;
           positions.current = [];
         }

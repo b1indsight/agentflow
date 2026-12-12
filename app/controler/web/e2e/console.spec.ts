@@ -555,6 +555,8 @@ test("reviews files and quotes selected diff lines into the existing draft", asy
   await expect(cards).toHaveCount(1);
   await expect(latest.getByRole("checkbox")).toBeChecked();
   await page.getByRole("button", { name: "全部展开" }).click();
+  // Expanding the virtual list mounts the diff after the card enters the viewport.
+  await expect(latest.locator(".diff-code")).toHaveCount(2);
   await latest.locator(".diff-code").evaluateAll((cells) => {
     const range = document.createRange();
     range.setStart(cells[0], 0);
@@ -569,37 +571,79 @@ test("reviews files and quotes selected diff lines into the existing draft", asy
   );
 });
 
-test("workspace diff mounts nearby files as the pane scrolls in either direction", async ({
+test("workspace diff scrolls continuously and mounts only nearby files", async ({
   page,
 }) => {
   const counts = { added: 100, deleted: 0, modified: 0 };
   await mockFlows(page, () => [
     { ...blockedFlow, ...flow, workspace_diff: counts },
   ]);
-  const patch = Array.from(
-    { length: 100 },
-    (_, i) =>
-      `diff --git a/f${i}.ts b/f${i}.ts\n--- a/f${i}.ts\n+++ b/f${i}.ts\n@@ -0,0 +1 @@\n+const n = ${i};\n`,
-  ).join("");
+  const patch = Array.from({ length: 100 }, (_, i) => {
+    // More than 60 groups of 32 lines mounts a second virtual list in the same scroll pane.
+    const lines = i === 50 ? 2100 : 1;
+    return (
+      `diff --git a/f${i}.ts b/f${i}.ts\n--- a/f${i}.ts\n+++ b/f${i}.ts\n@@ -0,0 +1,${lines} @@\n` +
+      `+const n = ${i};\n`.repeat(lines)
+    );
+  }).join("");
   await page.route("**/api/flows/42/workspace-diff", (route) =>
     route.fulfill({ json: { counts, patch } }),
   );
   await page.goto("/#flow/42/conversation");
   await page.getByRole("button", { name: /工作区差异/ }).click();
   const cards = page.locator(".workspace-diff-card");
-  const bodies = cards.locator(".diff-window");
-  // Scrolling through many short files must release distant diffs while adjacent files coexist.
-  for (const index of [0, 49, 98, 0]) {
-    await cards.nth(index).scrollIntoViewIfNeeded();
-    await expect(cards.nth(index).locator(".diff-code-insert")).toHaveText(
-      `const n = ${index};`,
-    );
-    await expect(cards.nth(index + 1).locator(".diff-window")).toHaveCount(1);
-    await expect(
-      cards.nth(index === 0 ? 99 : 0).locator(".diff-window"),
-    ).toHaveCount(0);
-    await expect.poll(() => bodies.count()).toBeLessThan(30);
-  }
+  const pane = page
+    .locator(".workspace-diff-cards")
+    .locator("xpath=ancestor::*[@data-scroll-root][1]");
+  const file = (index: number) =>
+    cards.filter({
+      has: page.getByRole("heading", { name: `f${index}.ts`, exact: true }),
+    });
+  await expect(file(0)).toBeInViewport();
+  await expect(page.getByRole("group", { name: "差异文件分页" })).toHaveCount(
+    0,
+  );
+  // The tall middle file contributes to the scroll range before its hunks are parsed.
+  await pane.evaluate((node) => {
+    node.scrollTop = node.scrollHeight / 2;
+  });
+  await expect(file(50).getByRole("heading")).toBeInViewport();
+  // A scrollbar jump must reach the end without paging or keeping distant cards mounted.
+  await pane.evaluate((node) => {
+    node.scrollTop = node.scrollHeight;
+  });
+  await expect(file(99).locator(".diff-code-insert")).toBeInViewport();
+  await expect(file(98).locator(".diff-code-insert")).toHaveText(
+    "const n = 98;",
+  );
+  await expect(
+    page.locator('[data-window-list="差异文件"] > [data-window-row="0"]'),
+  ).toHaveCount(0);
+  await expect.poll(() => cards.count()).toBeLessThan(20);
+  await file(99).getByRole("checkbox").check();
+  await pane.evaluate((node) => {
+    node.scrollTop = 0;
+  });
+  await expect(file(0).locator(".diff-code-insert")).toBeInViewport();
+  await expect.poll(() => cards.count()).toBeLessThan(20);
+
+  // Filtering remaps row positions. Review state must follow the original file.
+  const search = page.getByRole("searchbox", { name: "搜索文件名" });
+  await search.fill("^f99");
+  await expect(cards).toHaveCount(1);
+  await expect(file(99).getByRole("checkbox")).toBeChecked();
+  await expect(file(99).locator(".diff-window")).toHaveCount(0);
+  await search.clear();
+  await expect(file(0)).toBeInViewport();
+  await expect(file(0).getByRole("checkbox")).not.toBeChecked();
+
+  // A previously measured tall file must not leave a large gap when collapsed offscreen.
+  await page.getByRole("button", { name: "全部折叠" }).click();
+  await expect
+    .poll(() => pane.evaluate((node) => node.scrollHeight))
+    .toBeLessThan(8000);
+  await page.getByRole("button", { name: "全部展开" }).click();
+  await expect(file(0).locator(".diff-code-insert")).toBeInViewport();
 });
 
 for (const width of [1440, 390]) {
@@ -8305,7 +8349,28 @@ test("dragging the divider keeps both panes on their top text", async ({
     for (const [i, y] of after.entries())
       expect(Math.abs(y - before[i])).toBeLessThan(2);
   }
+  // Deliver a burst just before native capture loss, with no frame between moves and release.
+  await divider.evaluate((node: HTMLElement) => {
+    node.addEventListener(
+      "pointerup",
+      (event) => {
+        for (const dx of [20, 40]) {
+          node.dispatchEvent(
+            new PointerEvent("pointermove", {
+              bubbles: true,
+              pointerId: event.pointerId,
+              clientX: event.clientX + dx,
+            }),
+          );
+        }
+      },
+      { once: true },
+    );
+  });
   await page.mouse.up();
+  await expect(divider).toHaveAttribute("aria-valuenow", String(width + 40));
+  for (const [i, y] of (await positions()).entries())
+    expect(Math.abs(y - before[i])).toBeLessThan(2);
 });
 
 test("drag a file tab into any visible detail column", async ({ page }) => {
