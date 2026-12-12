@@ -8229,7 +8229,28 @@ test("dragging the divider keeps both panes on their top text", async ({
     for (const [i, y] of after.entries())
       expect(Math.abs(y - before[i])).toBeLessThan(2);
   }
+  // Deliver a burst just before native capture loss, with no frame between moves and release.
+  await divider.evaluate((node: HTMLElement) => {
+    node.addEventListener(
+      "pointerup",
+      (event) => {
+        for (const dx of [20, 40]) {
+          node.dispatchEvent(
+            new PointerEvent("pointermove", {
+              bubbles: true,
+              pointerId: event.pointerId,
+              clientX: event.clientX + dx,
+            }),
+          );
+        }
+      },
+      { once: true },
+    );
+  });
   await page.mouse.up();
+  await expect(divider).toHaveAttribute("aria-valuenow", String(width + 40));
+  for (const [i, y] of (await positions()).entries())
+    expect(Math.abs(y - before[i])).toBeLessThan(2);
 });
 
 test("drag a file tab into any visible detail column", async ({ page }) => {

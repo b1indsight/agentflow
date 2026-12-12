@@ -56,7 +56,7 @@ import { CreateFlow } from "./CreateFlow";
 import { AttemptAgentSelect } from "./AttemptAgentSelect";
 import { agentLabels, type CodingAgent } from "./types";
 import { AgentTaskInput } from "./AgentTaskInput";
-import { PaneDivider, minPaneWidth } from "./PaneDivider";
+import { PaneLayout, minPaneWidth } from "./PaneDivider";
 import { FileTab, FileTabRow } from "./FileTab";
 import type { WorkerFile } from "./files";
 import { InferenceNotices } from "./InferenceNotices";
@@ -735,19 +735,7 @@ function DetailPanel({
   const visiblePanes = flow?.history_only
     ? [{ files: [], active: null }]
     : panes;
-  const [shares, setShares] = useState<number[]>([]);
-  const count = visiblePanes.length;
   const [detailWidth, setDetailWidth] = useState(0);
-  const spareWidth = Math.max(0, detailWidth - count * minPaneWidth);
-  const widths = visiblePanes.map(
-    (_, index) =>
-      minPaneWidth +
-      spareWidth * (shares.length === count ? shares[index] : 1 / count),
-  );
-  const columns =
-    count === 1
-      ? "minmax(0, 1fr)"
-      : widths.map((width) => `${width}px`).join(" ");
   const files = visiblePanes.flatMap((pane) => pane.files);
   const activeFile = visiblePanes[0].files.find(
     (file) => `file-${file.id}` === tab,
@@ -1002,9 +990,10 @@ function DetailPanel({
       onValueChange={(value) => (location.hash = `flow/${id}/${value}`)}
       asChild
     >
-      <main
+      <PaneLayout
         className="detail"
-        style={{ "--pane-columns": columns } as CSSProperties}
+        count={visiblePanes.length}
+        width={detailWidth}
       >
         <header ref={head} className="detail-head">
           <h1 className="sr-only">{name(flow)}</h1>
@@ -1112,15 +1101,7 @@ function DetailPanel({
             })}
           </FileTabRow>
         </header>
-        <div className="detail-panes">
-          {visiblePanes.slice(1).map((_, index) => (
-            <PaneDivider
-              key={index}
-              index={index}
-              widths={widths}
-              onResize={setShares}
-            />
-          ))}
+        <>
           <TabsContent className="primary-pane" value={selectedTab}>
             <div className="detail-viewport">
               <div className="detail-body" data-scroll-root ref={detail}>
@@ -1520,8 +1501,8 @@ function DetailPanel({
               </section>
             );
           })}
-        </div>
-      </main>
+        </>
+      </PaneLayout>
     </Tabs>
   );
 }
