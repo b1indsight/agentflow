@@ -193,12 +193,11 @@ class CodexAgent(CodingAgent):
                         model = saved.model
                         if effort is None:
                             effort = saved.effort
-            # CLI 0.153.4 accepts config overrides on resume, but not start's -C/-s flags.
+            # An explicit exec directory overrides the saved session's working directory.
             # Replace saved capabilities for every process, including recovered sessions.
             args = [
-                CODEX_BIN, "exec", "resume", session_id, prompt,
+                CODEX_BIN, "exec", "-C", str(cwd), "resume", session_id, prompt,
                 "--json", "--skip-git-repo-check",
-                "-c", f"cwd={json.dumps(str(cwd))}",
                 "-c", 'sandbox_mode="danger-full-access"',
                 *_mcp_args(context),
                 "-c", 'shell_environment_policy.inherit="all"',

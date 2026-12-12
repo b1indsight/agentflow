@@ -159,13 +159,15 @@ async def test_resume_uses_current_directory_and_disables_saved_broker(monkeypat
 
     args, kwargs = spawn.call_args
     assert kwargs["cwd"] == tmp_path
+    assert args[1:5] == ("exec", "-C", str(tmp_path), "resume")
     if model is None:
         assert "--model" not in args and "-m" not in args
     else:
         assert args[args.index("--model") + 1] == model
         assert f'model_reasoning_effort="{effort}"' in args
     assert result.model == model
-    assert f'cwd="{tmp_path}"' in args
+    # Newer Codex releases reject cwd as a config override before resuming.
+    assert not any(arg.startswith("cwd=") for arg in args)
     assert 'mcp_servers.flow={url="http://127.0.0.1", enabled=false}' in args
 
 
@@ -190,7 +192,7 @@ async def test_resume_restores_first_turn_model_after_default_changed(monkeypatc
     result = await CodexAgent(trusted_host=True).resume(session, "revise", cwd=tmp_path)
 
     args = spawn.call_args.args
-    assert args[:4] == ("codex", "exec", "resume", session)
+    assert args[args.index("resume") + 1] == session
     assert args[args.index("--model") + 1] == result.model == "original"
     assert 'model_reasoning_effort="medium"' in args
 
