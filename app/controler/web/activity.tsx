@@ -454,6 +454,24 @@ function ActivityToggle({
   );
 }
 
+/** Interpret only complete Codex status messages, leaving unrecognized text readable. */
+function commandSessionSnapshot(text: string) {
+  const body = /^<command_sessions>([^<]*)<\/command_sessions>$/
+    .exec(text.trim())?.[1]
+    .trim();
+  if (!body) return null;
+  if (body === "none") return "无命令会话";
+  const occupied = /^running\s+(\d+)\s+\(in use\)$/.exec(body);
+  if (occupied) return occupied[1] + "（运行中，已占用）";
+  const match = /^(running|exited; poll to collect)\s+(\d+(?:\s+\d+)*)$/.exec(
+    body,
+  );
+  if (!match) return null;
+  const [, status, ids] = match;
+  const state = status === "running" ? "运行中" : "已退出，待读取结果";
+  return ids.split(/\s+/).join("、") + "（" + state + "）";
+}
+
 /** Read a standalone Codex environment record, including nested permission attributes. */
 function environmentFields(text: string) {
   const xml = text.trim();
@@ -540,10 +558,8 @@ function MessageBody({
   const end = "\n]]>\n</agentflow_context>";
   let context: string | null = null;
   let body = page.text;
-  const workerPrompt =
-    entry.source === "worker" &&
-    entry.author === "user" &&
-    entry.kind === "message";
+  const workerMessage = entry.source === "worker" && entry.kind === "message";
+  const workerPrompt = workerMessage && entry.author === "user";
   const fields = useMemo(
     () =>
       workerPrompt && page.next === null ? environmentFields(page.text) : null,
@@ -573,6 +589,18 @@ function MessageBody({
     `${flowId}-${entry.key}-${entry.version}-context`,
     0,
   );
+  if (workerMessage && entry.author === "developer" && page.next === null) {
+    const snapshot = commandSessionSnapshot(page.text);
+    if (snapshot)
+      return (
+        <dl className="environment-fields">
+          <div>
+            <dt>命令会话快照</dt>
+            <dd>{snapshot}</dd>
+          </div>
+        </dl>
+      );
+  }
   const foldedRequest =
     context !== null &&
     (/^\s*# Current request(?:\r?\n|$)/.test(body) ||

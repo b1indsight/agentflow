@@ -4846,6 +4846,48 @@ test("multi-file diff labels files and keeps oversized lines local to their rows
   }
 });
 
+test("Codex command sessions render as historical snapshots", async ({
+  page,
+}) => {
+  // Codex also includes these tags in quoted prompts. Only standalone developer records are snapshots.
+  const records = [
+    "running 31910",
+    "running 25752 31910",
+    "running 31910 (in use)",
+    "exited; poll to collect 31910",
+    "none",
+    "running unknown",
+    "running 31910",
+  ];
+  const items = records.map((status, index) => {
+    const body = "<command_sessions>" + status + "</command_sessions>";
+    return {
+      ...activity,
+      key: "session-" + index,
+      source: "worker",
+      kind: "message",
+      title: "message",
+      author: index === records.length - 1 ? "user" : "developer",
+      body,
+      body_length: body.length,
+    };
+  });
+  await page.route("**/api/flows/42/activity?**", (route) =>
+    route.fulfill({ json: activityPage(items, 0, items.length) }),
+  );
+  await page.goto("/#flow/42/conversation");
+  const rows = page.locator("article[data-entry^='session-']");
+  await expect(rows.locator("dd")).toHaveText([
+    "31910（运行中）",
+    "25752、31910（运行中）",
+    "31910（运行中，已占用）",
+    "31910（已退出，待读取结果）",
+    "无命令会话",
+  ]);
+  await expect(rows.nth(5)).toContainText(items[5].body);
+  await expect(rows.nth(6)).toContainText(items[6].body);
+});
+
 test("Codex environment status expands into fields", async ({ page }) => {
   // Codex stores the status as a user message with nested XML permission attributes.
   const body =
