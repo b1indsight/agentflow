@@ -1,3 +1,5 @@
+import type { CommandEvent, CommandStatus } from "./commandSessions";
+
 export type Phase = "queued" | "running" | "review" | "blocked" | "archived";
 export type FlowLifecycle = Phase | "finalizing";
 export type ArchiveReason = "succeeded" | "abandoned";
@@ -189,6 +191,7 @@ export interface ActivityIdentity extends Pick<
   | "prior"
   | "deleted"
 > {
+  command?: CommandEvent;
   metadata: Partial<
     Pick<
       ActivityItem["metadata"],
@@ -205,6 +208,7 @@ export interface ConversationGroup {
   last: number;
   calls: number;
   results: number;
+  commands?: Map<number, CommandStatus>;
 }
 
 /** Display keys are distinct from raw record keys, which still own body reading state. */
@@ -221,6 +225,7 @@ export type ConversationRow =
       rawIndex: number;
       groupKey: string | null;
       pairedCallKey: string | null;
+      commandStatus?: CommandStatus;
     };
 
 /** Inclusive identity-defined source span; fetching it never changes the body cache. */

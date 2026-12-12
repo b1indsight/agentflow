@@ -4870,6 +4870,108 @@ test("multi-file diff labels files and keeps oversized lines local to their rows
   }
 });
 
+test("a Codex poll updates the original tool call in folded and expanded history", async ({
+  page,
+}) => {
+  // The poll has its own call ID. Its exit code belongs to the command started earlier.
+  const output = "Script completed\nWall time 0.4 seconds\nOutput:\n\n";
+  const items = [
+    ["start", "assistant", 'text(await tools.exec_command({cmd:"npm test"}))'],
+    [
+      "start",
+      "tool",
+      output +
+        '{"chunk_id":"a","wall_time_seconds":0.2,"session_id":31910,"output":""}',
+    ],
+    ["", "developer", "<command_sessions>running 31910</command_sessions>"],
+    [
+      "poll",
+      "assistant",
+      'text(await tools.write_stdin({session_id:31910,chars:""}))',
+    ],
+    [
+      "poll",
+      "tool",
+      output +
+        '{"chunk_id":"b","wall_time_seconds":0.1,"exit_code":1,"output":""}',
+    ],
+    ["", "developer", "<command_sessions>none</command_sessions>"],
+  ].map(([call_id, author, body], index) => ({
+    ...activity,
+    key: "cmd-" + index,
+    source: "worker",
+    attempt_id: 1,
+    author,
+    body,
+    body_length: body.length,
+    kind: !call_id
+      ? "message"
+      : author === "tool"
+        ? "tool_result"
+        : "tool_call",
+    title: author === "assistant" ? "exec" : "message",
+    metadata: {
+      attempt_id: 1,
+      session_id: "thread",
+      session_generation: 0,
+      call_id,
+    },
+  }));
+  await page.route("**/api/flows/42/activity?**", (route) =>
+    route.fulfill({ json: activityPage(items, 0, items.length) }),
+  );
+  await page.goto("/#flow/42/conversation");
+  const summary = page.locator("[data-activity-summary='cmd-0']");
+  const label = "命令 31910 · 执行失败，退出码 1";
+  await expect(summary.getByText(label)).toBeVisible();
+  await expect(page.getByText("命令会话快照")).toHaveCount(0);
+  await summary.getByRole("button", { name: /工具活动/ }).click();
+  await expect(page.locator("[data-entry='cmd-0']")).toContainText(label);
+  await expect(page.getByText(label)).toHaveCount(1);
+});
+
+test("Codex command sessions render as historical snapshots", async ({
+  page,
+}) => {
+  // Codex also includes these tags in quoted prompts. Only standalone developer records are snapshots.
+  const records = [
+    "running 31910",
+    "running 25752 31910",
+    "running 31910 (in use)",
+    "exited; poll to collect 31910",
+    "none",
+    "running unknown",
+    "running 31910",
+  ];
+  const items = records.map((status, index) => {
+    const body = "<command_sessions>" + status + "</command_sessions>";
+    return {
+      ...activity,
+      key: "session-" + index,
+      source: "worker",
+      kind: "message",
+      title: "message",
+      author: index === records.length - 1 ? "user" : "developer",
+      body,
+      body_length: body.length,
+    };
+  });
+  await page.route("**/api/flows/42/activity?**", (route) =>
+    route.fulfill({ json: activityPage(items, 0, items.length) }),
+  );
+  await page.goto("/#flow/42/conversation");
+  const rows = page.locator("article[data-entry^='session-']");
+  await expect(rows.locator("dd")).toHaveText([
+    "31910（运行中）",
+    "25752、31910（运行中）",
+    "31910（运行中，已占用）",
+    "31910（已退出，待读取结果）",
+    "无命令会话",
+  ]);
+  await expect(rows.nth(5)).toContainText(items[5].body);
+  await expect(rows.nth(6)).toContainText(items[6].body);
+});
+
 test("Codex environment status expands into fields", async ({ page }) => {
   // Codex stores the status as a user message with nested XML permission attributes.
   const body =

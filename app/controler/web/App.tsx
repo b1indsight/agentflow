@@ -1846,6 +1846,7 @@ function Conversation({
                   )}
                   groupKey={row.groupKey}
                   pairedCallKey={row.pairedCallKey}
+                  commandStatus={row.commandStatus}
                   provenance={
                     provenance
                       ? { ...provenance, read: readProvenance }

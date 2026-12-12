@@ -137,6 +137,59 @@ test("identity projection preserves ownership values and missingness without ret
   assert.notEqual(identity.metadata, full.metadata);
 });
 
+test("command snapshots only update calls with matching ownership and call ID", () => {
+  // A later session can reuse a process number. A cleared snapshot carries no exit code.
+  const call = record("start", {
+    body: 'text(await tools.exec_command({cmd:"npm test"}))',
+    metadata: { ...ownership, call_id: "start" },
+  });
+  const result = record("result", {
+    kind: "tool_result",
+    author: "tool",
+    body: '{"chunk_id":"abc","wall_time_seconds":0.3,"session_id":31910}',
+    metadata: call.metadata,
+  });
+  const snapshot = record("status", {
+    kind: "message",
+    author: "developer",
+    body: "<command_sessions>exited; poll to collect 31910</command_sessions>",
+  });
+  const cleared = record("clear", {
+    kind: "message",
+    author: "developer",
+    body: "<command_sessions>none</command_sessions>",
+  });
+  const rows = (...items: ActivityItem[]) =>
+    buildConversationRows(items.map(activityIdentity), new Set(["start"]));
+  const status = (...items: ActivityItem[]) => {
+    const row = rows(call, result, ...items)[1];
+    assert.equal(row.kind, "body");
+    return row.commandStatus;
+  };
+  assert.deepEqual(status(snapshot), {
+    id: "31910",
+    state: "已退出，待读取结果",
+  });
+  assert.deepEqual(status(cleared), { id: "31910", state: "已结束，结果未知" });
+  for (const change of [
+    { session_id: "other" },
+    { session_generation: 1 },
+    { attempt_id: 2 },
+  ]) {
+    const other = { ...snapshot, metadata: { ...ownership, ...change } };
+    assert.equal(status(other)?.state, "运行中");
+    assert.equal(rows(call, result, other).at(-1)?.key, "body:status");
+  }
+  assert.equal(
+    rows(
+      call,
+      { ...result, metadata: { ...ownership, call_id: "other" } },
+      snapshot,
+    ).at(-1)?.key,
+    "body:status",
+  );
+});
+
 test("folded long groups have one identity-only summary and stable independent body rows", () => {
   // A tool run may exceed both the mounted-row and full-body cache budgets.
   const records = Array.from({ length: 300 }, (_, index) =>

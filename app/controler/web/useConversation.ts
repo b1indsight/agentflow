@@ -1,3 +1,4 @@
+import { commandEvent } from "./commandSessions";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { getActivity } from "./api";
 import { jsonCacheBytes, SessionCache } from "./sessionCache";
@@ -83,6 +84,7 @@ export function activityIdentity(entry: ActivityItem): ActivityIdentity {
     parent_key: entry.parent_key,
     prior: entry.prior,
     deleted: entry.deleted,
+    command: commandEvent(entry),
     metadata,
   };
 }

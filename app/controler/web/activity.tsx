@@ -1,4 +1,9 @@
 import {
+  commandSnapshot,
+  commandTracker,
+  type CommandStatus,
+} from "./commandSessions";
+import {
   createContext,
   type ComponentProps,
   type ReactNode,
@@ -540,10 +545,8 @@ function MessageBody({
   const end = "\n]]>\n</agentflow_context>";
   let context: string | null = null;
   let body = page.text;
-  const workerPrompt =
-    entry.source === "worker" &&
-    entry.author === "user" &&
-    entry.kind === "message";
+  const workerMessage = entry.source === "worker" && entry.kind === "message";
+  const workerPrompt = workerMessage && entry.author === "user";
   const fields = useMemo(
     () =>
       workerPrompt && page.next === null ? environmentFields(page.text) : null,
@@ -573,6 +576,22 @@ function MessageBody({
     `${flowId}-${entry.key}-${entry.version}-context`,
     0,
   );
+  if (workerMessage && entry.author === "developer" && page.next === null) {
+    const snapshot = commandSnapshot(page.text);
+    if (snapshot)
+      return (
+        <dl className="environment-fields">
+          <div>
+            <dt>命令会话快照</dt>
+            <dd>
+              {snapshot.ids.length
+                ? snapshot.ids.join("、") + "（" + snapshot.state + "）"
+                : snapshot.state}
+            </dd>
+          </div>
+        </dl>
+      );
+  }
   const foldedRequest =
     context !== null &&
     (/^\s*# Current request(?:\r?\n|$)/.test(body) ||
@@ -1185,10 +1204,12 @@ export function buildConversationRows(
   expanded: ReadonlySet<string>,
 ): ConversationRow[] {
   const rows: ConversationRow[] = [];
+  const tracker = commandTracker();
   const body = (
     rawIndex: number,
     groupKey: string | null,
     pairedCallKey: string | null = null,
+    commandStatus?: CommandStatus,
   ) => {
     rows.push({
       kind: "body",
@@ -1196,6 +1217,7 @@ export function buildConversationRows(
       rawIndex,
       groupKey,
       pairedCallKey,
+      ...(commandStatus && { commandStatus }),
     });
   };
   for (let first = 0; first < records.length;) {
@@ -1217,7 +1239,7 @@ export function buildConversationRows(
       )
         last++;
     if (kind === null || (kind === "operation" && first === last)) {
-      body(first, null);
+      if (!tracker.consume(entry)) body(first, null);
       first++;
       continue;
     }
@@ -1246,6 +1268,8 @@ export function buildConversationRows(
         const call =
           typeof callId === "string" && callId ? calls.get(callId) : undefined;
         if (call !== undefined) {
+          const status = tracker.result(records[call], item);
+          if (status) (group.commands ??= new Map()).set(call, status);
           paired.set(index, call);
           const matches = results.get(call) ?? [];
           matches.push(index);
@@ -1262,7 +1286,7 @@ export function buildConversationRows(
     if (open)
       for (let index = first; index <= last; index++) {
         if (paired.has(index)) continue;
-        body(index, group.key);
+        body(index, group.key, null, group.commands?.get(index));
         for (const result of results.get(index) ?? [])
           body(result, group.key, records[index].key);
       }
@@ -1316,8 +1340,22 @@ export function ActivitySummary({
             ? `工具活动 · ${group.calls} 次调用 · ${group.results} 条结果`
             : `操作记录 · ${group.last - group.first + 1} 条`}
         </ActivityToggle>
+        {!expanded &&
+          group.commands &&
+          Array.from(group.commands, ([index, status]) => (
+            <CommandLabel key={index} status={status} />
+          ))}
       </div>
     </article>
+  );
+}
+
+function CommandLabel({ status }: { status: CommandStatus }) {
+  return (
+    <div className="tool-command-status">
+      命令 {status.id} · {status.state}
+      {status.exitCode !== undefined && "，退出码 " + status.exitCode}
+    </div>
   );
 }
 
@@ -1446,6 +1484,7 @@ export interface ActivityViewProps {
   continuation?: boolean;
   groupKey?: string | null;
   pairedCallKey?: string | null;
+  commandStatus?: CommandStatus;
   provenance?: ActivityProvenanceSource;
 }
 
@@ -1457,6 +1496,7 @@ export function ActivityView({
   continuation = false,
   groupKey = null,
   pairedCallKey = null,
+  commandStatus,
   provenance,
 }: ActivityViewProps) {
   const event = entry.kind === "event" && entry.body_length === 0;
@@ -1555,6 +1595,7 @@ export function ActivityView({
         {title && <h3 className="message-title">{title}</h3>}
         {tool && grouped ? (
           <section className="tool-activity-body" aria-label="工具活动详情">
+            {commandStatus && <CommandLabel status={commandStatus} />}
             {entry.kind === "tool_result" ? (
               <blockquote
                 className="tool-activity-result"
