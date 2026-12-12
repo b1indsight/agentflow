@@ -6803,6 +6803,15 @@ test("detail Inbox combines manual work with pagination, navigation, filtering a
   const dialog = page.getByRole("dialog", { name: "搜索 Flow" });
   const search = dialog.getByRole("combobox", { name: "搜索任务与筛选条件" });
   await expect(search).toBeFocused();
+  // A detail search exposes field completions before typing and keeps matching Flows
+  // available immediately after a filter value is inserted.
+  await dialog.getByRole("option", { name: /执行状态/ }).click();
+  await expect(search).toHaveValue("status:");
+  await dialog.getByRole("option", { name: /status:running/ }).click();
+  await expect(search).toHaveValue("status:running ");
+  await expect(
+    dialog.getByRole("option", { name: /执行中的任务/ }),
+  ).toBeVisible();
   await search.fill("owner/agentflow");
   await expect(dialog.getByRole("option")).toHaveCount(3);
   await search.press("ArrowDown");

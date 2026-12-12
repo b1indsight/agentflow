@@ -103,7 +103,9 @@ export function SearchBox({
   }
   // Keep field completions pageable when they share the panel with Flow matches.
   const options =
-    onClose && !draft.trim() ? predictions : [...predictions, ...candidates];
+    onClose && !draft.trim()
+      ? [...candidates, ...predictions]
+      : [...predictions, ...candidates];
   const pages = Math.max(1, Math.ceil(options.length / PAGE)),
     safePage = Math.min(page, pages - 1);
   const suggestions = options.slice(safePage * PAGE, (safePage + 1) * PAGE);
@@ -131,7 +133,7 @@ export function SearchBox({
     setActive(-1);
     setPage(0);
     setError("");
-    setPanel(suggestion.value.endsWith(":") ? "open" : "closed");
+    setPanel(onClose || suggestion.value.endsWith(":") ? "open" : "closed");
     requestAnimationFrame(() => {
       input.current?.focus();
       input.current?.setSelectionRange(nextCaret, nextCaret);
