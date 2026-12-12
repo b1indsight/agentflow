@@ -8,7 +8,6 @@ import {
   useRef,
 } from "react";
 import {
-  ChevronLeft,
   ChevronRight,
   ChevronsDownUp,
   ChevronsUpDown,
@@ -26,9 +25,7 @@ import { Input } from "./components/ui/input";
 import { sourceLine, useDiffTokens, useParsedDiff } from "./diffSyntax";
 import { WindowList } from "./windowing";
 
-const filesPerPage = 20;
-
-/** Index Git headers for global search without parsing off-page hunks. */
+/** Index Git headers for global search without parsing offscreen hunks. */
 function fileTitle(patch: string) {
   // Git leaves ordinary spaces unquoted, including " b/" inside a path.
   const samePath = /^diff --git a\/(.+) b\/\1\n/.exec(patch);
@@ -39,6 +36,22 @@ function fileTitle(patch: string) {
     /^diff --git "a\/(.+)" "b\/\1"\n/.exec(patch)?.[1] ??
     patch.split("\n", 1)[0]
   );
+}
+
+const headerHeight = 34;
+const fileGap = 22;
+
+// Count lines without allocating change objects, so scrollbar jumps account for tall files.
+function estimateFileHeight(patch: string) {
+  const header = patch.indexOf("\n@@ ");
+  let rows = 0;
+  for (
+    let i = patch.indexOf("\n", header + 1);
+    i !== -1;
+    i = patch.indexOf("\n", i + 1)
+  )
+    rows++;
+  return headerHeight + rows * 20;
 }
 
 export default function ReviewFiles({
@@ -52,7 +65,6 @@ export default function ReviewFiles({
   onQuote?: (quote: string) => void;
   reviewedPatches: Map<string, string>;
 }) {
-  const [page, setPage] = useState(0);
   const toolbar = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     const node = toolbar.current;
@@ -71,6 +83,7 @@ export default function ReviewFiles({
   const id = useId();
   const [query, setQuery] = useState("");
 
+  const heights = useMemo(() => patches.map(estimateFileHeight), [patches]);
   const titles = useMemo(() => patches.map(fileTitle), [patches]);
   const [reviewed, setReviewed] = useState(
     () =>
@@ -81,6 +94,7 @@ export default function ReviewFiles({
       ),
   );
   const [collapsed, setCollapsed] = useState(reviewed);
+  const [listVersion, setListVersion] = useState(0);
   const allCollapsed = collapsed.size === patches.length;
   const matches = useMemo(() => {
     try {
@@ -101,10 +115,16 @@ export default function ReviewFiles({
       return next;
     });
   }
-  const start = page * filesPerPage;
-  function changePage(next: number) {
-    setPage(next);
-    toolbar.current?.closest("[data-scroll-root]")?.scrollTo(0, 0);
+  function review(index: number, checked: boolean) {
+    if (checked) reviewedPatches.set(titles[index], patches[index]);
+    else reviewedPatches.delete(titles[index]);
+    setReviewed((prior) => {
+      const next = new Set(prior);
+      if (checked) next.add(index);
+      else next.delete(index);
+      return next;
+    });
+    expand(index, !checked);
   }
   return (
     <>
@@ -119,45 +139,17 @@ export default function ReviewFiles({
           aria-describedby={!matches?.length ? id : undefined}
           onChange={(event) => {
             setQuery(event.target.value);
-            changePage(0);
+            toolbar.current?.closest("[data-scroll-root]")?.scrollTo(0, 0);
           }}
         />
-        {matches && matches.length > filesPerPage && (
-          <div
-            className="text-window-controls"
-            role="group"
-            aria-label="差异文件分页"
-          >
-            <button
-              type="button"
-              aria-label="上一页文件"
-              title="上一页文件"
-              disabled={!page}
-              onClick={() => changePage(page - 1)}
-            >
-              <ChevronLeft aria-hidden="true" />
-            </button>
-            <span aria-live="polite">
-              文件 {start + 1}–{Math.min(start + filesPerPage, matches.length)}{" "}
-              / {matches.length}
-            </span>
-            <button
-              type="button"
-              aria-label="下一页文件"
-              title="下一页文件"
-              disabled={start + filesPerPage >= matches.length}
-              onClick={() => changePage(page + 1)}
-            >
-              <ChevronRight aria-hidden="true" />
-            </button>
-          </div>
-        )}
         <Button
           className="diff-review-toggle"
           variant="ghost"
-          onClick={() =>
-            setCollapsed(allCollapsed ? new Set() : new Set(patches.keys()))
-          }
+          onClick={() => {
+            setCollapsed(allCollapsed ? new Set() : new Set(patches.keys()));
+            // Bulk changes invalidate even the cached heights of unmounted files.
+            setListVersion((version) => version + 1);
+          }}
         >
           {allCollapsed ? <ChevronsUpDown /> : <ChevronsDownUp />}
           {allCollapsed ? "全部展开" : "全部折叠"}
@@ -168,28 +160,37 @@ export default function ReviewFiles({
           {matches === null ? "正则表达式无效" : "无匹配文件"}
         </p>
       )}
-      {matches?.slice(start, start + filesPerPage).map((index) => (
-        <ViewportFileCard
-          key={index}
-          title={titles[index]}
-          patch={patches[index]}
-          expanded={!collapsed.has(index)}
-          setExpanded={(open) => expand(index, open)}
-          reviewed={reviewed.has(index)}
-          onReview={(checked) => {
-            if (checked) reviewedPatches.set(titles[index], patches[index]);
-            else reviewedPatches.delete(titles[index]);
-            setReviewed((prior) => {
-              const next = new Set(prior);
-              if (checked) next.add(index);
-              else next.delete(index);
-              return next;
-            });
-            expand(index, !checked);
+      {matches && matches.length > 0 && (
+        <WindowList
+          key={listVersion}
+          virtualize
+          label="差异文件"
+          count={matches.length}
+          itemKey={(row) => matches[row]}
+          estimate={(row) => {
+            const index = matches[row];
+            return (
+              (collapsed.has(index) ? headerHeight : heights[index]) + fileGap
+            );
           }}
-          onQuote={onQuote}
-        />
-      ))}
+        >
+          {(row) => {
+            const index = matches[row];
+            return (
+              <ViewportFileCard
+                title={titles[index]}
+                patch={patches[index]}
+                estimatedHeight={heights[index]}
+                expanded={!collapsed.has(index)}
+                setExpanded={(open) => expand(index, open)}
+                reviewed={reviewed.has(index)}
+                onReview={(checked) => review(index, checked)}
+                onQuote={onQuote}
+              />
+            );
+          }}
+        </WindowList>
+      )}
     </>
   );
 }
@@ -197,6 +198,7 @@ export default function ReviewFiles({
 /** Keep each file's place in the pane while its diff and syntax tokens are unmounted. */
 function ViewportFileCard({
   patch,
+  estimatedHeight,
   title,
   expanded,
   setExpanded,
@@ -205,6 +207,7 @@ function ViewportFileCard({
   onQuote,
 }: {
   patch: string;
+  estimatedHeight: number;
   title: string;
   expanded: boolean;
   setExpanded: (open: boolean) => void;
@@ -234,12 +237,6 @@ function ViewportFileCard({
     count ? Math.max(1, Math.floor((count * Math.min(total, 5)) / total)) : 0;
   const addedBlocks = blocksFor(added);
   const deletedBlocks = blocksFor(deleted);
-  const estimatedHeight = useMemo(() => {
-    const rows = file?.hunks.length
-      ? file.hunks.reduce((sum, hunk) => sum + 1 + hunk.changes.length, 0)
-      : patch.trimEnd().split("\n").length;
-    return 28 + rows * 20;
-  }, [file, patch]);
 
   useEffect(() => {
     const node = card.current;
