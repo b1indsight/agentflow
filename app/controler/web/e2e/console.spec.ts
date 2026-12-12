@@ -7452,7 +7452,8 @@ for (const width of [1440, 390]) {
     await expect(page.getByRole("list", { name: "数据来源明细" })).toHaveCount(
       0,
     );
-    await expect.poll(() => boardReads).toBeGreaterThan(readsBefore);
+    expect(boardReads).toBe(readsBefore);
+    await expect(page.locator(".rail-scroll .flow-tab")).toHaveCount(0);
     await page.screenshot({
       path: `../../../.amp/in/artifacts/task-text-detail-pending-${width}.png`,
       animations: "disabled",
@@ -8790,3 +8791,147 @@ test("pending worker file reads survive switching tabs and cancel on close", asy
   );
   expect(page.context().pages()).toHaveLength(1);
 });
+
+for (const pageFirst of [false, true]) {
+  test(`creation preserves the live sidebar when pagination finishes ${pageFirst ? "before an ID-only" : "after a full"} response`, async ({
+    page,
+  }) => {
+    // A worker can pick up the Flow before POST returns, while an older page is still loading.
+    await page.setViewportSize({ width: 1440, height: 330 });
+    const created = { ...blockedFlow, id: 91, title: "新增任务" };
+    const cursors: (string | null)[] = [];
+    let streams = 0;
+    let detailReads = 0;
+    await page.addInitScript(() => {
+      window.EventSource = class extends EventSource {
+        constructor(url: string | URL) {
+          super(url);
+          window.addEventListener("transition", (event) => {
+            this.dispatchEvent(
+              new MessageEvent("flow.status.v1", {
+                data: JSON.stringify((event as CustomEvent).detail),
+              }),
+            );
+          });
+        }
+      };
+    });
+    await page.route("**/api/flow-events", (route) => {
+      streams++;
+      return route.fulfill({
+        contentType: "text/event-stream",
+        body: "retry: 60000\nevent: ready\ndata: {}\n\n",
+      });
+    });
+    let finishPage!: () => void;
+    const delayedPage = new Promise<void>((resolve) => (finishPage = resolve));
+    await page.route("**/api/flows?**", async (route) => {
+      const cursor = new URL(route.request().url()).searchParams.get("cursor");
+      cursors.push(cursor);
+      if (cursor === "second") await delayedPage;
+      const next =
+        cursor === null ? "second" : cursor === "second" ? "third" : null;
+      return route.fulfill({
+        json: {
+          items:
+            cursor === null
+              ? [flow]
+              : cursor === "second"
+                ? [
+                    {
+                      ...flow,
+                      id: 91,
+                      state_version: pageFirst ? 1 : created.state_version,
+                    },
+                    { ...flow, id: 41, title: "第二页" },
+                  ]
+                : [{ ...flow, id: 40, title: "第三页" }],
+          counts: { queued: 0, running: 3, review: 0, blocked: 0, archived: 0 },
+          next_cursor: next,
+          has_more: !!next,
+        },
+      });
+    });
+    await page.route("**/api/flow-targets**", (route) =>
+      route.fulfill({
+        json: {
+          items: [{ repo: flow.repo, installation_id: 7 }],
+          next_cursor: null,
+          has_more: false,
+        },
+      }),
+    );
+    let finishDetail!: () => void;
+    const delayedDetail = new Promise<void>(
+      (resolve) => (finishDetail = resolve),
+    );
+    await page.route("**/api/flows/91", async (route) => {
+      detailReads++;
+      await delayedDetail;
+      return route.fulfill({ json: created });
+    });
+    const transition = (lifecycle: "running" | "review", updated_at: string) =>
+      page.evaluate(
+        (detail) =>
+          window.dispatchEvent(new CustomEvent("transition", { detail })),
+        {
+          flow_id: 91,
+          payload: {
+            status: {
+              current_attempt_id: flow.current_attempt_id,
+              updated_at,
+              lifecycle,
+              archive_reason: null,
+            },
+          },
+        },
+      );
+    await page.route(/\/api\/flows$/, async (route) => {
+      await transition("running", "2026-10-17T12:01:00Z");
+      if (pageFirst) {
+        finishPage();
+        await expect(running.getByText("第二页")).toBeAttached();
+        finishDetail();
+      }
+      return route.fulfill({
+        status: 201,
+        json: pageFirst ? { id: created.id } : created,
+      });
+    });
+    await page.goto("/#flow/42/overview");
+    const running = page.locator(".rail-group.phase-running");
+    const more = running.getByRole("button", { name: "更多进行中任务" });
+    await more.click();
+    await expect.poll(() => cursors).toEqual([null, "second"]);
+    const rail = page.locator(".rail-scroll");
+    await rail.evaluate((node) => (node.scrollTop = 20));
+    await expect(rail).toHaveJSProperty("scrollTop", 20);
+    const before = streams;
+    await page.getByRole("button", { name: "新建 Flow", exact: true }).click();
+    const dialog = page.getByRole("dialog");
+    await dialog
+      .getByLabel("Project（代码仓库）")
+      .selectOption({ label: flow.repo });
+    await dialog.getByLabel("任务内容", { exact: true }).fill("创建任务");
+    await dialog.getByRole("button", { name: "创建 ⌘↵" }).click();
+    await expect(page).toHaveURL(/#flow\/91\/conversation$/);
+    await expect(running.locator(".flow-tab.active")).toHaveText("新增任务");
+    await expect(running.locator(".count")).toHaveText("4");
+    await expect(rail).toHaveJSProperty("scrollTop", 20);
+    await transition("review", "2026-10-17T12:02:00Z");
+    finishPage();
+    finishDetail();
+    await expect(running.getByText("第二页")).toBeVisible();
+    await more.click();
+    await expect(running.getByText("第三页")).toBeVisible();
+    await expect(running.locator(".flow-tab")).toHaveCount(3);
+    await expect(running.locator(".count")).toHaveText("3");
+    await expect(page.locator(".rail-group.phase-review .flow-tab")).toHaveText(
+      "新增任务",
+    );
+    await expect(page.locator(".rail-inbox .count")).toHaveText("1");
+    expect(cursors).toEqual([null, "second", "third"]);
+    expect(streams).toBe(before);
+    expect(detailReads).toBe(1);
+  });
+}

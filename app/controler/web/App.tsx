@@ -111,7 +111,7 @@ function applyStatus(row: FlowSummary, status?: FlowStatus): FlowSummary {
 }
 
 type Column = {
-  items: (FlowSummary & { status?: FlowStatus })[];
+  items: (FlowSummary & { status?: FlowStatus; paginated?: boolean })[];
   next: string | null;
   busy: boolean;
   error: string;
@@ -1913,6 +1913,7 @@ export default function App() {
     [pageCounts, setCounts] = useState(
       Object.fromEntries(phases.map(([p]) => [p, 0])) as Record<Phase, number>,
     ),
+    [created, setCreated] = useState(new Map<number, FlowStatus | undefined>()),
     [updates, setUpdates] = useState(new Map<number, FlowSummary>());
   const updateSummary = (summary: FlowSummary) => {
     setUpdates((old) =>
@@ -1921,22 +1922,51 @@ export default function App() {
         : new Map(old).set(summary.id, summary),
     );
   };
+  const updateDetail = ({
+    task_content,
+    workspace_diff,
+    reason,
+    next_condition,
+    sources,
+    current_attempt_coding_agent,
+    ...summary
+  }: FlowDetail) => updateSummary(summary);
+  // The stream can announce a transition before POST reveals the new ID.
+  const pendingCreation = useRef<Map<number, FlowStatus> | null>(null);
   // Keep page cursors and server snapshots intact, including pages arriving after the detail.
   const { columns, counts } = useMemo(() => {
     const columns = { ...pages },
       counts = { ...pageCounts };
     const search = parseSearch(query, []);
+    const missing = new Map(created);
+    const insert = (summary: FlowSummary) => {
+      const dest = columns[summary.phase];
+      columns[summary.phase] = {
+        ...dest,
+        items: [...dest.items, summary].sort((a, b) => b.id - a.id),
+      };
+      counts[summary.phase]++;
+    };
     for (const [phase] of phases) {
       for (const row of pages[phase].items) {
+        const status = missing.get(row.id);
+        // Only the first page establishes counts. A later page may already
+        // contain the new ID by the time its creation is acknowledged.
+        const isCreated = missing.delete(row.id);
+        const added = isCreated && row.paginated;
         const detail = updates.get(row.id);
         const updated = applyStatus(
-          detail && detail.state_version > row.state_version ? detail : row,
-          row.status,
+          detail &&
+            (detail.state_version > row.state_version ||
+              (isCreated && detail.state_version === row.state_version))
+            ? detail
+            : row,
+          status && supersedes(status, row.status) ? status : row.status,
         );
-        if (updated === row) continue;
+        if (!added && updated === row) continue;
         const visible = search.ok && matchesSearch(search.query, updated);
         const source = columns[phase];
-        if (visible && phase === updated.phase) {
+        if (!added && visible && phase === updated.phase) {
           columns[phase] = {
             ...source,
             items: source.items.map((f) => (f.id === row.id ? updated : f)),
@@ -1947,19 +1977,18 @@ export default function App() {
           ...source,
           items: source.items.filter((f) => f.id !== row.id),
         };
-        counts[phase]--;
-        const dest = columns[updated.phase];
-        if (visible && !dest.items.some((f) => f.id === row.id)) {
-          columns[updated.phase] = {
-            ...dest,
-            items: [...dest.items, updated].sort((a, b) => b.id - a.id),
-          };
-          counts[updated.phase]++;
-        }
+        if (!added) counts[phase]--;
+        if (visible) insert(updated);
       }
     }
+    for (const [id, status] of missing) {
+      const summary = updates.get(id);
+      if (!summary) continue;
+      const updated = applyStatus(summary, status);
+      if (search.ok && matchesSearch(search.query, updated)) insert(updated);
+    }
     return { columns, counts };
-  }, [pages, pageCounts, updates, query]);
+  }, [pages, pageCounts, updates, created, query]);
   const loadedFlows = useMemo(
     () => phases.flatMap(([phase]) => columns[phase].items),
     [columns],
@@ -2011,6 +2040,8 @@ export default function App() {
     } else {
       requests.forEach(({ controller }) => controller.abort());
       requests.clear();
+      setUpdates(new Map());
+      setCreated(new Map());
       setColumns(blank());
     }
     const c = new AbortController();
@@ -2026,6 +2057,7 @@ export default function App() {
         const items = page.items.map((item) => ({
           ...item,
           status: changed.get(item.id),
+          paginated: !!phase,
         }));
         if (!phase) {
           const groups = blank();
@@ -2078,12 +2110,17 @@ export default function App() {
     if (!boardStarted) return;
     const events = subscribeFlowEvents({
       openFlowId,
-      refreshList: () => {
-        setUpdates(new Map());
-        load();
-      },
+      refreshList: () => load(),
       refreshDetail: () => setDetailRevision((revision) => revision + 1),
       applyStatus: (id, status) => {
+        const pending = pendingCreation.current;
+        if (pending && supersedes(status, pending.get(id)))
+          pending.set(id, status);
+        setCreated((prior) =>
+          prior.has(id) && supersedes(status, prior.get(id))
+            ? new Map(prior).set(id, status)
+            : prior,
+        );
         boardRequests.current.forEach(({ changed }) => {
           if (supersedes(status, changed.get(id))) changed.set(id, status);
         });
@@ -2192,7 +2229,6 @@ export default function App() {
           if (current.settings) setSettingsRefresh((x) => x + 1);
           else {
             if (current.id) setRefresh((x) => x + 1);
-            setUpdates(new Map());
             load();
           }
         }}
@@ -2205,8 +2241,14 @@ export default function App() {
     <>
       <CreateFlow
         dialog={createDialog}
-        onCreated={(id) => {
-          setBoardRevision((x) => x + 1);
+        onSubmitting={(pending) => {
+          pendingCreation.current = pending ? new Map() : null;
+        }}
+        onCreated={(flow) => {
+          const { id } = flow;
+          const status = pendingCreation.current?.get(id);
+          setCreated((prior) => new Map(prior).set(id, status));
+          if ("phase" in flow) updateDetail(flow);
           openFlow(id);
         }}
         onVerify={() => {
@@ -2278,14 +2320,7 @@ export default function App() {
           load={load}
           refresh={refresh}
           detailRevision={detailRevision}
-          onChanged={({
-            task_content,
-            workspace_diff,
-            reason,
-            next_condition,
-            sources,
-            ...summary
-          }) => updateSummary(summary)}
+          onChanged={updateDetail}
           onBack={() => (location.hash = "board")}
         />
       ) : (

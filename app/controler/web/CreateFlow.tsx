@@ -1,6 +1,11 @@
 import { type RefObject, useEffect, useId, useRef, useState } from "react";
 import { ArrowDown, Book, Plus, RefreshCw } from "lucide-react";
-import { createFailure, createFlow, getFlowTargets } from "./api";
+import {
+  type CreatedFlow,
+  createFailure,
+  createFlow,
+  getFlowTargets,
+} from "./api";
 import { Button } from "./components/ui/button";
 import { Select } from "./components/ui/select";
 import { WorkspaceDialogHeader } from "./WorkspaceDialogHeader";
@@ -31,11 +36,13 @@ function lastRepository(): FlowTarget | null {
 /** Drafts and uncertain writes survive closing; only confirmed creation clears the form. */
 export function CreateFlow({
   dialog,
+  onSubmitting,
   onCreated,
   onVerify,
 }: {
   dialog: RefObject<HTMLDialogElement | null>;
-  onCreated: (id: number) => void;
+  onSubmitting: (pending: boolean) => void;
+  onCreated: (flow: CreatedFlow) => void;
   onVerify: () => void;
 }) {
   const id = useId();
@@ -112,6 +119,7 @@ export function CreateFlow({
     if (submitting.current || uncertain || !selected || !content.ok) return;
     // The synchronous guard also covers repeated Enter/click events before React renders disabled controls.
     submitting.current = true;
+    onSubmitting(true);
     setPending(true);
     setFailure(null);
     try {
@@ -120,10 +128,11 @@ export function CreateFlow({
       setFiles([]);
       setAgent(undefined);
       dialog.current?.close();
-      onCreated(flow.id);
+      onCreated(flow);
     } catch (error) {
       setFailure(createFailure(error));
     } finally {
+      onSubmitting(false);
       submitting.current = false;
       setPending(false);
     }

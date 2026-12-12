@@ -1,3 +1,4 @@
+import { phases } from "./phases";
 import { jsonCacheBytes, SessionCache } from "./sessionCache";
 import { codingAgents, type CodingAgent, type WorkerAgent } from "./types";
 import type {
@@ -279,12 +280,15 @@ async function imagePayload(files: File[]) {
   return { images };
 }
 
+/** A confirmed ID is enough to open the detail and recover a missing summary. */
+export type CreatedFlow = FlowDetail | Pick<FlowDetail, "id">;
+
 export const createFlow = async (
   target: FlowTarget,
   task: string,
   files: File[] = [],
   codingAgent?: CodingAgent,
-) => {
+): Promise<CreatedFlow> => {
   const flow = await api<FlowDetail>("/api/flows", {}, undefined, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -295,9 +299,22 @@ export const createFlow = async (
       ...(await imagePayload(files)),
     }),
   });
-  // An incomplete success response cannot identify the committed Flow for verification/navigation.
+  // Without an ID the owner must verify the write before trying again.
   if (!Number.isSafeInteger(flow.id) || flow.id <= 0)
     throw new Error("创建响应缺少有效的 Flow ID");
+  // Avoid caching a partial row that would mask an equal-version detail read.
+  if (
+    !phases.some(([phase]) => phase === flow.phase) ||
+    !flow.repo ||
+    !flow.lifecycle ||
+    !flow.updated_at ||
+    flow.title === undefined ||
+    flow.issue_number === undefined ||
+    flow.pr_number === undefined ||
+    !Number.isSafeInteger(flow.current_attempt_id) ||
+    !Number.isSafeInteger(flow.state_version)
+  )
+    return { id: flow.id };
   return flow;
 };
 
