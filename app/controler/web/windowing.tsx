@@ -490,12 +490,20 @@ export function WindowList({
       layout.current.restore = undefined;
       layout.current.restoredKey = null;
     };
+    // The divider has already positioned the text. Applying the old row offset would undo it.
+    const paneResized = () => {
+      layout.current.anchor = null;
+      layout.current.restoredKey = null;
+      settleLayout();
+    };
+    root.addEventListener("paneresize", paneResized);
     root.addEventListener("wheel", input, { passive: true });
     root.addEventListener("pointerdown", input, { passive: true });
     root.addEventListener("keydown", input);
     root.addEventListener("scroll", settleLayout, { passive: true });
     window.addEventListener("resize", settleLayout);
     return () => {
+      root.removeEventListener("paneresize", paneResized);
       root.removeEventListener("wheel", input);
       root.removeEventListener("pointerdown", input);
       root.removeEventListener("keydown", input);

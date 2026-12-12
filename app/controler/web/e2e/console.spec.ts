@@ -8045,6 +8045,67 @@ async function mockEditorLinks(
   );
 }
 
+test("dragging the divider keeps both panes on their top text", async ({
+  page,
+}) => {
+  // Rewrapping inside a single message or source group moves text even when the row stays put.
+  const id = "d".repeat(32);
+  const long = "正文随栏宽自动换行。".repeat(160);
+  const body = [long, "会话阅读位置", long].join("\n\n");
+  await mockEditorLinks(
+    page,
+    [id],
+    ["notes.txt"],
+    [
+      {
+        ...activity,
+        key: "long",
+        body,
+        body_length: body.length,
+        previous_version: null,
+      },
+    ],
+  );
+  await page.route("**/api/files/*", (route) =>
+    route.fulfill({ body: [long, "文件阅读位置", long].join("\n") }),
+  );
+  await page.setViewportSize({ width: 1600, height: 800 });
+  await page.goto("/console/#flow/42/conversation");
+  await page.getByRole("link", { name: "打开0" }).click();
+  const markers = ["会话阅读位置", "文件阅读位置"].map((text) =>
+    page.getByText(text, { exact: true }),
+  );
+  for (const marker of markers) {
+    await marker.evaluate((node) => {
+      const root = node.closest<HTMLElement>("[data-scroll-root]")!;
+      const top =
+        root.querySelector(".file-toolbar")?.getBoundingClientRect().bottom ??
+        root.getBoundingClientRect().top;
+      root.scrollTop += node.getBoundingClientRect().top - top;
+    });
+  }
+  const positions = () =>
+    Promise.all(
+      markers.map((marker) =>
+        marker.evaluate((node) => Math.round(node.getBoundingClientRect().top)),
+      ),
+    );
+  const before = await positions();
+  const divider = page.locator(".pane-divider");
+  const width = Number(await divider.getAttribute("aria-valuenow"));
+  const box = (await divider.boundingBox())!;
+  await page.mouse.move(box.x + 4, box.y + 50);
+  await page.mouse.down();
+  for (const dx of [100, -100, 0]) {
+    await page.mouse.move(box.x + 4 + dx, box.y + 50, { steps: 5 });
+    await expect(divider).toHaveAttribute("aria-valuenow", String(width + dx));
+    const after = await positions();
+    for (const [i, y] of after.entries())
+      expect(Math.abs(y - before[i])).toBeLessThan(2);
+  }
+  await page.mouse.up();
+});
+
 test("drag a file tab into any visible detail column", async ({ page }) => {
   const ids = ["a".repeat(32), "b".repeat(32), "c".repeat(32)];
   const names = ["view.ts", "colors.css", "notes.md"];

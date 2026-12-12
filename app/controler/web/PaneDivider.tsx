@@ -1,6 +1,43 @@
-import { useRef } from "react";
+import { useLayoutEffect, useRef } from "react";
 
 export const minPaneWidth = 480;
+
+/** Keep the same text through the whole drag, even when a single long row wraps repeatedly. */
+function captureReadingPositions(divider: HTMLElement) {
+  const positions = [];
+  for (const root of divider.parentElement!.querySelectorAll<HTMLElement>(
+    "[data-scroll-root]",
+  )) {
+    if (!root.scrollTop || !root.clientWidth) continue;
+    const rect = root.getBoundingClientRect();
+    const toolbar = root.querySelector(".file-toolbar");
+    const top = toolbar?.getBoundingClientRect().bottom ?? rect.top;
+    const x = rect.left + rect.width / 4;
+    const y = top + 10;
+    const caret = document.caretPositionFromPoint?.(x, y);
+    const target = document.elementFromPoint(x, y);
+    if (!target || !root.contains(target)) continue;
+    let anchor: Range | Element = target;
+    if (
+      caret &&
+      caret.offsetNode instanceof Text &&
+      root.contains(caret.offsetNode)
+    ) {
+      const range = document.createRange();
+      range.setStart(caret.offsetNode, caret.offset);
+      range.collapse(true);
+      const line = range.getBoundingClientRect();
+      if (line.top <= y && line.bottom >= top) anchor = range;
+    }
+    positions.push({
+      root,
+      anchor,
+      top: anchor.getBoundingClientRect().top,
+      width: root.clientWidth,
+    });
+  }
+  return positions;
+}
 
 /** Redistribute the space above the minimum between two adjacent tracks. */
 export function PaneDivider({
@@ -13,6 +50,22 @@ export function PaneDivider({
   onResize: (shares: number[]) => void;
 }) {
   const drag = useRef<{ id: number; x: number; widths: number[] } | null>(null);
+
+  const positions = useRef<ReturnType<typeof captureReadingPositions>>([]);
+  useLayoutEffect(() => {
+    for (const position of positions.current) {
+      const { root, anchor, top } = position;
+      if (
+        root.clientWidth === position.width ||
+        !anchor.getClientRects().length
+      )
+        continue;
+      position.width = root.clientWidth;
+      root.scrollTop += anchor.getBoundingClientRect().top - top;
+      root.dispatchEvent(new Event("paneresize"));
+    }
+    if (!drag.current) positions.current = [];
+  }, [widths]);
 
   function resize(tracks: number[], delta: number) {
     const extra = tracks.map((width) => Math.max(0, width - minPaneWidth));
@@ -39,6 +92,7 @@ export function PaneDivider({
       aria-label={`调整第 ${index + 1} 栏宽度`}
       onPointerDown={(event) => {
         if (!event.isPrimary || event.button !== 0 || drag.current) return;
+        positions.current = captureReadingPositions(event.currentTarget);
         drag.current = {
           id: event.pointerId,
           x: event.clientX,
@@ -52,13 +106,17 @@ export function PaneDivider({
           resize(start.widths, event.clientX - start.x);
       }}
       onLostPointerCapture={(event) => {
-        if (drag.current?.id === event.pointerId) drag.current = null;
+        if (drag.current?.id === event.pointerId) {
+          drag.current = null;
+          positions.current = [];
+        }
       }}
       onKeyDown={(event) => {
         if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey)
           return;
         if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
         event.preventDefault();
+        positions.current = captureReadingPositions(event.currentTarget);
         resize(widths, event.key === "ArrowLeft" ? -16 : 16);
       }}
     />
