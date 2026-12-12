@@ -615,7 +615,9 @@ for (const width of [1440, 390]) {
       { length: 100 },
       (_, i) => `+line ${i} ${"text ".repeat(30)}\n`,
     ).join("");
-    const patch = ["one", "two"]
+    const names =
+      width === 1440 ? ["a".repeat(150), "b".repeat(150)] : ["one", "two"];
+    const patch = names
       .map(
         (name) =>
           `diff --git a/${name} b/${name}\n--- a/${name}\n+++ b/${name}\n@@ -0,0 +1,100 @@\n${lines}`,
@@ -629,10 +631,8 @@ for (const width of [1440, 390]) {
     const headers = page.locator(".workspace-diff-header");
     const toolbar = page.locator(".diff-review-controls");
     // Scroll inside each file, including after the toolbar wraps on a narrow pane.
-    for (const name of ["one", "two"]) {
-      const card = page
-        .locator(".workspace-diff-card")
-        .nth(name === "one" ? 0 : 1);
+    for (const [index, name] of names.entries()) {
+      const card = page.locator(".workspace-diff-card").nth(index);
       await card.evaluate((node) => {
         const root = node.closest("[data-scroll-root]")!;
         root.scrollTop +=
@@ -651,7 +651,7 @@ for (const width of [1440, 390]) {
         })
         .toBe(0);
       if (width === 1440) {
-        // Both sticky bars stay put even when the diff lines above the reading position rewrap.
+        // The reading area starts below the sticky filename, which can wrap as the pane narrows.
         const line = card.locator(".diff-code-insert").nth(20);
         await line.evaluate((node) => {
           const root = node.closest("[data-scroll-root]")!;
@@ -662,13 +662,16 @@ for (const width of [1440, 390]) {
             node.getBoundingClientRect().top -
             header.getBoundingClientRect().bottom;
         });
-        const before = (await line.boundingBox())!.y;
+        const before = (await header.boundingBox())!.height;
         const divider = page.locator(".pane-divider");
         for (let step = 0; step < 5; step++)
-          await divider.press(name === "one" ? "ArrowRight" : "ArrowLeft");
-        expect(Math.abs((await line.boundingBox())!.y - before)).toBeLessThan(
-          2,
-        );
+          await divider.press(index === 0 ? "ArrowRight" : "ArrowLeft");
+        const pinned = (await header.boundingBox())!;
+        if (index === 0) expect(pinned.height).toBeGreaterThan(before);
+        else expect(pinned.height).toBeLessThan(before);
+        expect(
+          Math.abs((await line.boundingBox())!.y - pinned.y - pinned.height),
+        ).toBeLessThan(2);
       }
       await expect(toolbar).toBeInViewport({ ratio: 1 });
     }

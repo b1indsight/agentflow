@@ -12,13 +12,13 @@ function captureReadingPositions(divider: HTMLElement) {
     const rect = root.getBoundingClientRect();
     const x = rect.left + rect.width / 4;
     const toolbar = root.querySelector(".file-toolbar, .diff-review-controls");
-    let top = toolbar?.getBoundingClientRect().bottom ?? rect.top;
+    const toolbarBottom = toolbar?.getBoundingClientRect().bottom ?? rect.top;
     // Only the file currently pinned under the review controls obscures the reading line.
     const header = document
-      .elementFromPoint(x, top + 1)
+      .elementFromPoint(x, toolbarBottom + 1)
       ?.closest(".workspace-diff-header");
-    if (header && root.contains(header))
-      top = header.getBoundingClientRect().bottom;
+    const pinned = header && root.contains(header) ? header : toolbar;
+    const top = pinned?.getBoundingClientRect().bottom ?? rect.top;
     const y = top + 10;
     const caret = document.caretPositionFromPoint?.(x, y);
     const target = document.elementFromPoint(x, y);
@@ -39,7 +39,8 @@ function captureReadingPositions(divider: HTMLElement) {
     positions.push({
       root,
       anchor,
-      top: anchor.getBoundingClientRect().top,
+      pinned,
+      offset: anchor.getBoundingClientRect().top - top,
       width: root.clientWidth,
     });
   }
@@ -61,14 +62,18 @@ export function PaneDivider({
   const positions = useRef<ReturnType<typeof captureReadingPositions>>([]);
   useLayoutEffect(() => {
     for (const position of positions.current) {
-      const { root, anchor, top } = position;
+      const { root, anchor, pinned, offset } = position;
       if (
         root.clientWidth === position.width ||
         !anchor.getClientRects().length
       )
         continue;
       position.width = root.clientWidth;
-      root.scrollTop += anchor.getBoundingClientRect().top - top;
+      // Wrapping a sticky filename moves the top of the readable area.
+      const top =
+        pinned?.getBoundingClientRect().bottom ??
+        root.getBoundingClientRect().top;
+      root.scrollTop += anchor.getBoundingClientRect().top - top - offset;
       root.dispatchEvent(new Event("paneresize"));
     }
     if (!drag.current) positions.current = [];
