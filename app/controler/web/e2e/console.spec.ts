@@ -611,10 +611,13 @@ for (const width of [1440, 390]) {
     await mockFlows(page, () => [
       { ...blockedFlow, ...flow, workspace_diff: counts },
     ]);
-    const lines = Array.from({ length: 100 }, (_, i) => `+line ${i}\n`).join(
-      "",
-    );
-    const patch = ["one", "two"]
+    const lines = Array.from(
+      { length: 100 },
+      (_, i) => `+line ${i} ${"text ".repeat(30)}\n`,
+    ).join("");
+    const names =
+      width === 1440 ? ["a".repeat(150), "b".repeat(150)] : ["one", "two"];
+    const patch = names
       .map(
         (name) =>
           `diff --git a/${name} b/${name}\n--- a/${name}\n+++ b/${name}\n@@ -0,0 +1,100 @@\n${lines}`,
@@ -628,10 +631,8 @@ for (const width of [1440, 390]) {
     const headers = page.locator(".workspace-diff-header");
     const toolbar = page.locator(".diff-review-controls");
     // Scroll inside each file, including after the toolbar wraps on a narrow pane.
-    for (const name of ["one", "two"]) {
-      const card = page
-        .locator(".workspace-diff-card")
-        .nth(name === "one" ? 0 : 1);
+    for (const [index, name] of names.entries()) {
+      const card = page.locator(".workspace-diff-card").nth(index);
       await card.evaluate((node) => {
         const root = node.closest("[data-scroll-root]")!;
         root.scrollTop +=
@@ -649,6 +650,29 @@ for (const width of [1440, 390]) {
           return file && Math.round(file.y - bar.y - bar.height);
         })
         .toBe(0);
+      if (width === 1440) {
+        // The reading area starts below the sticky filename, which can wrap as the pane narrows.
+        const line = card.locator(".diff-code-insert").nth(20);
+        await line.evaluate((node) => {
+          const root = node.closest("[data-scroll-root]")!;
+          const header = node
+            .closest(".workspace-diff-card")!
+            .querySelector(".workspace-diff-header")!;
+          root.scrollTop +=
+            node.getBoundingClientRect().top -
+            header.getBoundingClientRect().bottom;
+        });
+        const before = (await header.boundingBox())!.height;
+        const divider = page.locator(".pane-divider");
+        for (let step = 0; step < 5; step++)
+          await divider.press(index === 0 ? "ArrowRight" : "ArrowLeft");
+        const pinned = (await header.boundingBox())!;
+        if (index === 0) expect(pinned.height).toBeGreaterThan(before);
+        else expect(pinned.height).toBeLessThan(before);
+        expect(
+          Math.abs((await line.boundingBox())!.y - pinned.y - pinned.height),
+        ).toBeLessThan(2);
+      }
       await expect(toolbar).toBeInViewport({ ratio: 1 });
     }
   });
@@ -8105,6 +8129,82 @@ async function mockEditorLinks(
     }),
   );
 }
+
+test("dragging the divider keeps both panes on their top text", async ({
+  page,
+}) => {
+  // Rewrapping inside a single message or source group moves text even when the row stays put.
+  const id = "d".repeat(32);
+  const body = "正文随栏宽自动换行。".repeat(160);
+  await mockEditorLinks(
+    page,
+    [id],
+    ["notes.txt"],
+    [
+      {
+        ...activity,
+        key: "long",
+        body,
+        body_length: body.length,
+        previous_version: null,
+      },
+    ],
+  );
+  await page.route("**/api/files/*", (route) =>
+    route.fulfill({ body: body + "\nmore".repeat(50) }),
+  );
+  await page.setViewportSize({ width: 1600, height: 800 });
+  await page.goto("/console/#flow/42/conversation");
+  await page.getByRole("link", { name: "打开0" }).click();
+  // Align the middle of each wrapped text node so the divider hits the gap above a glyph.
+  const markers = await Promise.all(
+    [".detail-body", ".file-pane"].map((selector) =>
+      page
+        .locator(selector)
+        .getByText(body, { exact: true })
+        .evaluateHandle((node) => {
+          const root = node.closest<HTMLElement>("[data-scroll-root]")!;
+          const rect = root.getBoundingClientRect();
+          const top =
+            root.querySelector(".file-toolbar")?.getBoundingClientRect()
+              .bottom ?? rect.top;
+          const range = document.createRange();
+          range.setStart(node.firstChild!, 800);
+          range.collapse(true);
+          root.scrollTop += range.getBoundingClientRect().top - top - 12;
+          const caret = document.caretPositionFromPoint(
+            rect.left + rect.width / 4,
+            top + 10,
+          )!;
+          if (!node.contains(caret.offsetNode))
+            throw new Error("Expected a character inside the wrapped text");
+          range.setStart(caret.offsetNode, caret.offset);
+          range.collapse(true);
+          return range;
+        }),
+    ),
+  );
+  const positions = () =>
+    Promise.all(
+      markers.map((marker) =>
+        marker.evaluate((range) => range.getBoundingClientRect().top),
+      ),
+    );
+  const before = await positions();
+  const divider = page.locator(".pane-divider");
+  const width = Number(await divider.getAttribute("aria-valuenow"));
+  const box = (await divider.boundingBox())!;
+  await page.mouse.move(box.x + 4, box.y + 50);
+  await page.mouse.down();
+  for (const dx of [100, -100, 0]) {
+    await page.mouse.move(box.x + 4 + dx, box.y + 50, { steps: 5 });
+    await expect(divider).toHaveAttribute("aria-valuenow", String(width + dx));
+    const after = await positions();
+    for (const [i, y] of after.entries())
+      expect(Math.abs(y - before[i])).toBeLessThan(2);
+  }
+  await page.mouse.up();
+});
 
 test("drag a file tab into any visible detail column", async ({ page }) => {
   const ids = ["a".repeat(32), "b".repeat(32), "c".repeat(32)];
