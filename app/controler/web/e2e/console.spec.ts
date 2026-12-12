@@ -579,7 +579,8 @@ test("workspace diff scrolls continuously and mounts only nearby files", async (
     { ...blockedFlow, ...flow, workspace_diff: counts },
   ]);
   const patch = Array.from({ length: 100 }, (_, i) => {
-    const lines = i === 50 ? 500 : 1;
+    // More than 60 groups of 32 lines mounts a second virtual list in the same scroll pane.
+    const lines = i === 50 ? 2100 : 1;
     return (
       `diff --git a/f${i}.ts b/f${i}.ts\n--- a/f${i}.ts\n+++ b/f${i}.ts\n@@ -0,0 +1,${lines} @@\n` +
       `+const n = ${i};\n`.repeat(lines)

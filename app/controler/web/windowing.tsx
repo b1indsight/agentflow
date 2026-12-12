@@ -289,7 +289,9 @@ export function WindowList({
   };
   const virtual = useVirtualizer<HTMLElement, HTMLDivElement>({
     count,
-    enabled: large,
+    // Nested lists share a scrolled pane. Reading initialOffset before attachment
+    // would cache zero and rewind the pane when a long file comes into view.
+    enabled: large && root !== null,
     // Hold the end during late measurements without pulling an unscrolled list down.
     anchorTo: virtualize && root?.scrollTop ? "end" : "start",
     // Let React batch range updates instead of forcing layout changes during size delivery.
