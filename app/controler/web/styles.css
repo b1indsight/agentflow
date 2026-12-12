@@ -2098,6 +2098,10 @@ svg {
 .tool-activity-body {
   padding: 4px 0;
 }
+.tool-command-status {
+  color: var(--muted);
+  font-size: var(--text-meta);
+}
 .tool-call-name {
   font-weight: 600;
 }
