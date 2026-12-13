@@ -1,10 +1,17 @@
 import { expect, test, type Page, type Route } from "@playwright/test";
-import type {
-  CodingModelSettings,
-  FlowDetail,
-  ModelCatalog,
-  WorkerAgent,
-} from "../types";
+import type { CodingModelSettings, ModelCatalog, WorkerAgent } from "../types";
+import {
+  collectPageErrors,
+  countsOf,
+  deferred,
+  expectNoOverflow,
+  flowItem,
+  flowsPage,
+  mockJson,
+  pageOf,
+  shot,
+  singleActivityPage,
+} from "./fixtures";
 
 const setting = (
   model: string | null = null,
@@ -20,8 +27,6 @@ const defaults: CodingModelSettings = {
   },
   revision: 0,
 };
-const artifactRoot =
-  process.env.PLAYWRIGHT_ARTIFACT_DIR ?? "../../../.amp/in/artifacts";
 const model = (id: string, efforts: string[], displayName = id) => ({
   id,
   displayName,
@@ -57,37 +62,23 @@ const catalog: ModelCatalog = {
     ],
   },
 };
-const flow: FlowDetail = {
-  id: 42,
-  history_only: false,
-  repo: "owner/agentflow",
+const flow = flowItem({
   issue_number: null,
   issue_url: null,
   title: "模型设置导航回归",
   pr_number: null,
   pr_url: null,
-  lifecycle: "running",
-  phase: "running",
-  action: "正在验证",
-  worker_id: "worker-1",
-  worker_historical: false,
   revision_cycles: 0,
   branch: "flow/42",
   created_at: "2026-11-14T12:00:00Z",
   updated_at: "2026-11-14T12:00:00Z",
   current_attempt_id: 1,
   current_attempt_coding_agent: null,
-  attempt_started_at: "2026-10-17T12:00:00Z",
-  archive_reason: null,
-  archive_summary: null,
-  archived_at: null,
   state_version: 1,
   reason: "正在执行",
   next_condition: "等待结果",
-  sources: [],
   task_content: "保留原有会话读取与看板状态。",
-  workspace_diff: null,
-};
+});
 
 /** Mutable server state and request gates make races deterministic without real services. */
 async function server(page: Page, initial = defaults) {
@@ -120,11 +111,7 @@ async function server(page: Page, initial = defaults) {
     if (url.pathname === "/api/flow-targets") {
       state.reads.push(url.pathname);
       return route.fulfill({
-        json: {
-          items: [{ repo: "owner/skills", installation_id: 42 }],
-          next_cursor: null,
-          has_more: false,
-        },
+        json: pageOf([{ repo: "owner/skills", installation_id: 42 }]),
       });
     }
     if (url.pathname === "/api/settings/model-catalog") {
@@ -148,35 +135,17 @@ async function server(page: Page, initial = defaults) {
       return route.fulfill({ json: state.saved });
     }
     state.reads.push(url.pathname);
-    const pageOf = (items: unknown[]) => ({
-      items,
-      next_cursor: null,
-      has_more: false,
-    });
     if (url.pathname === "/api/repos")
       return route.fulfill({ json: pageOf([flow.repo]) });
     if (url.pathname === "/api/flow-events")
       return route.fulfill({ status: 204 });
     if (url.pathname === "/api/flows")
-      return route.fulfill({
-        json: {
-          ...pageOf([flow]),
-          counts: { queued: 0, running: 1, review: 0, blocked: 0, archived: 0 },
-        },
-      });
+      return route.fulfill({ json: flowsPage([flow]) });
     if (url.pathname === "/api/flows/42") return route.fulfill({ json: flow });
     if (url.pathname.endsWith("/inference-notices"))
-      return route.fulfill({ json: { ...pageOf([]), snapshot: 1 } });
+      return route.fulfill({ json: pageOf([], { snapshot: 1 }) });
     if (url.pathname.endsWith("/activity"))
-      return route.fulfill({
-        json: {
-          ...pageOf([]),
-          snapshot: 1,
-          total: 0,
-          sources: [],
-          changes: {},
-        },
-      });
+      return route.fulfill({ json: singleActivityPage([], { snapshot: 1 }) });
     return route.fulfill({ status: 500, json: { detail: "unexpected_api" } });
   });
   return state;
@@ -350,14 +319,8 @@ for (const width of [1440, 390]) {
     await page.reload();
     await expect(choice).toHaveValue("amp");
     await panel.scrollIntoViewIfNeeded();
-    await page.screenshot({
-      path: `${artifactRoot}/worker-agents-${width}.png`,
-    });
-    expect(
-      await page.evaluate(
-        () => document.documentElement.scrollWidth <= innerWidth,
-      ),
-    ).toBe(true);
+    await shot(page, `worker-agents-${width}`);
+    await expectNoOverflow(page);
     await choice.selectOption("");
     await save.click();
     await expect(save).toBeDisabled();
@@ -405,9 +368,7 @@ for (const width of [1440, 390]) {
       ),
     ).toContain("loaded");
     await form.scrollIntoViewIfNeeded();
-    await page.screenshot({
-      path: `${artifactRoot}/fonts-default-${width}.png`,
-    });
+    await shot(page, `fonts-default-${width}`);
 
     await bodyInput.fill("Georgia, serif");
     await apply.click();
@@ -416,9 +377,7 @@ for (const width of [1440, 390]) {
     await codeInput.fill('"Courier New", monospace');
     await apply.click();
     await expect(code).toHaveCSS("font-family", /^"Courier New", monospace,/);
-    await page.screenshot({
-      path: `${artifactRoot}/fonts-custom-${width}.png`,
-    });
+    await shot(page, `fonts-custom-${width}`);
 
     await page.goto("/console/#board");
     await page.reload();
@@ -450,28 +409,20 @@ for (const width of [1440, 390]) {
     const submit = page.getByRole("button", { name: "保存仓库" });
     await expect(choice).toBeEnabled();
     await expect(submit).toBeDisabled();
-    await page.screenshot({ path: `${artifactRoot}/skill-empty-${width}.png` });
+    await shot(page, `skill-empty-${width}`);
     // Open the picker itself so a regression to an unstyled system popup is visible.
     await choice.click();
     const repository = choice.getByRole("option", { name: "owner/skills" });
     await expect(repository).toBeVisible();
-    await page.screenshot({
-      path: `${artifactRoot}/skill-picker-${width}.png`,
-    });
+    await shot(page, `skill-picker-${width}`);
     await repository.click();
     await submit.click();
     await expect(page.getByText("Skill 仓库设置已保存。")).toBeVisible();
     // A saved repository may no longer appear in the installation inventory.
-    await page.route("**/api/flow-targets", (route) =>
-      route.fulfill({
-        json: { items: [], next_cursor: null, has_more: false },
-      }),
-    );
+    await mockJson(page, "**/api/flow-targets", pageOf([]));
     await page.reload();
     await expect(choice).toHaveValue("owner/skills");
-    await page.screenshot({
-      path: `${artifactRoot}/skill-selected-${width}.png`,
-    });
+    await shot(page, `skill-selected-${width}`);
     await choice.selectOption("");
     await submit.click();
     await expect(page.getByText("Skill 仓库设置已保存。")).toBeVisible();
@@ -534,21 +485,17 @@ for (const width of [1440, 390]) {
     const reads = state.reads.length;
     const utility = page.getByRole("region", { name: "工具模型", exact: true });
     const refresh = utility.getByRole("button", { name: "刷新工具模型目录" });
-    await page.route("**/api/settings/model-catalog", (route) =>
-      route.fulfill({
-        json: {
-          codex: {
-            status: "partial",
-            models: [
-              ...catalog.codex.models,
-              model("new-model", ["high"], "新模型"),
-            ],
-          },
-          agy: catalog.agy,
-          amp: { status: "unavailable", models: [] },
-        },
-      }),
-    );
+    await mockJson(page, "**/api/settings/model-catalog", {
+      codex: {
+        status: "partial",
+        models: [
+          ...catalog.codex.models,
+          model("new-model", ["high"], "新模型"),
+        ],
+      },
+      agy: catalog.agy,
+      amp: { status: "unavailable", models: [] },
+    });
     await refresh.click();
     await expect(utility.getByText("Codex 模型目录部分可用")).toBeVisible();
     await expect(utility.getByText("Amp 模型目录不可用")).toBeVisible();
@@ -557,9 +504,7 @@ for (const width of [1440, 390]) {
     await expect(ampEffort(page)).toHaveValue("max");
     await codex(page).selectOption({ label: "新模型" });
     await codexEffort(page).selectOption("high");
-    await page.screenshot({
-      path: `${artifactRoot}/catalog-partial-${width}.png`,
-    });
+    await shot(page, `catalog-partial-${width}`);
     await page.route("**/api/settings/model-catalog", (route) =>
       route.abort("failed"),
     );
@@ -567,14 +512,8 @@ for (const width of [1440, 390]) {
     await expect(utility.getByText(/模型目录读取失败/)).toBeVisible();
     await expect(codexEffort(page)).toHaveValue("high");
     await expect(ampEffort(page)).toHaveValue("max");
-    await page.screenshot({
-      path: `${artifactRoot}/catalog-failure-${width}.png`,
-    });
-    expect(
-      await page.evaluate(
-        () => document.documentElement.scrollWidth <= innerWidth,
-      ),
-    ).toBe(true);
+    await shot(page, `catalog-failure-${width}`);
+    await expectNoOverflow(page);
     expect(state.reads).toHaveLength(reads);
     expect(state.puts).toHaveLength(0);
     await save(page).click();
@@ -595,8 +534,7 @@ for (const width of [1440, 390]) {
     page,
   }) => {
     await page.setViewportSize({ width, height: width === 390 ? 1200 : 1000 });
-    const errors: string[] = [];
-    page.on("pageerror", (error) => errors.push(error.message));
+    const errors = collectPageErrors(page);
     const state = await server(page);
     await page.goto("/console/#settings");
     // Both model groups should be peers in the settings page outline.
@@ -629,8 +567,7 @@ for (const width of [1440, 390]) {
       page.getByRole("link", { name: "设置", exact: true }),
     ).toHaveText("");
     await expect(save(page)).toBeEnabled();
-    await page.screenshot({
-      path: `${artifactRoot}/code-agent-settings-compact-default-${width}.png`,
+    await shot(page, `code-agent-settings-compact-default-${width}`, {
       animations: "disabled",
     });
     await save(page).click();
@@ -657,8 +594,7 @@ for (const width of [1440, 390]) {
     await expect(amp(page)).toBeFocused();
     await page.keyboard.press("Tab");
     await expect(ampEffort(page)).toBeFocused();
-    await page.screenshot({
-      path: `${artifactRoot}/code-agent-settings-compact-selected-${width}.png`,
+    await shot(page, `code-agent-settings-compact-selected-${width}`, {
       animations: "disabled",
     });
     await codexEffort(page).selectOption("xhigh");
@@ -673,8 +609,7 @@ for (const width of [1440, 390]) {
       },
       expected_revision: 1,
     });
-    await page.screenshot({
-      path: `${artifactRoot}/code-agent-settings-compact-saved-${width}.png`,
+    await shot(page, `code-agent-settings-compact-saved-${width}`, {
       animations: "disabled",
     });
 
@@ -701,11 +636,7 @@ for (const width of [1440, 390]) {
     await expect(amp(page)).toHaveValue("");
     await expect(codexEffort(page)).toHaveValue("medium");
     await expect(ampEffort(page)).toHaveValue("");
-    expect(
-      await page.evaluate(
-        () => document.documentElement.scrollWidth <= innerWidth,
-      ),
-    ).toBe(true);
+    await expectNoOverflow(page);
     await expect(codex(page)).toHaveCSS("border-radius", "0px");
     expect(errors).toEqual([]);
   });
@@ -724,8 +655,7 @@ for (const width of [1440, 390]) {
     await expect(codexEffort(page)).toBeDisabled();
     await expect(ampEffort(page)).toBeDisabled();
     await expect(save(page)).toBeDisabled();
-    await page.screenshot({
-      path: `${artifactRoot}/code-agent-settings-compact-read-error-${width}.png`,
+    await shot(page, `code-agent-settings-compact-read-error-${width}`, {
       animations: "disabled",
     });
     state.get = null;
@@ -754,8 +684,7 @@ for (const width of [1440, 390]) {
     await expect(codex(page)).toHaveValue("gpt-6-astra");
     await expect(codexEffort(page)).toHaveValue("xhigh");
     await expect(ampEffort(page)).toHaveValue("max");
-    await page.screenshot({
-      path: `${artifactRoot}/code-agent-settings-compact-conflict-${width}.png`,
+    await shot(page, `code-agent-settings-compact-conflict-${width}`, {
       animations: "disabled",
     });
     state.saved = {
@@ -856,8 +785,7 @@ for (const outcome of [
         await expect(
           page.getByRole("button", { name: "回读核对", exact: true }),
         ).toBeEnabled();
-        await page.screenshot({
-          path: `${artifactRoot}/code-agent-settings-compact-unknown-${width}.png`,
+        await shot(page, `code-agent-settings-compact-unknown-${width}`, {
           animations: "disabled",
         });
       }
@@ -913,12 +841,9 @@ test("settings isolates late reads, saving and route changes from the current dr
   const state = await server(page);
   await page.goto("/console/#settings");
   await expect(codex(page)).toBeEnabled();
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => {
-    release = resolve;
-  });
+  const gate = deferred();
   state.get = async (route) => {
-    await gate;
+    await gate.promise;
     await route.fulfill({
       json: {
         ...defaults,
@@ -932,16 +857,13 @@ test("settings isolates late reads, saving and route changes from the current dr
   await page.getByRole("button", { name: "刷新当前视图" }).click();
   await expect(page.getByRole("status")).toContainText("正在读取设置");
   await codexEffort(page).selectOption("xhigh");
-  release();
+  gate.resolve();
   await expect(page.getByRole("status")).not.toContainText("正在读取设置");
   await expect(codex(page)).toHaveValue("");
   await expect(codexEffort(page)).toHaveValue("xhigh");
-  let finish!: () => void;
-  const pending = new Promise<void>((resolve) => {
-    finish = resolve;
-  });
+  const pending = deferred();
   state.put = async (route) => {
-    await pending;
+    await pending.promise;
     await route.fulfill({
       json: {
         ...defaults,
@@ -960,23 +882,17 @@ test("settings isolates late reads, saving and route changes from the current dr
   await expect(ampEffort(page)).toBeDisabled();
   await page.getByRole("button", { name: "刷新当前视图" }).click();
   expect(state.puts).toHaveLength(1);
-  finish();
+  pending.resolve();
   await expect(page.getByRole("status")).toContainText("设置已保存");
   await expect(codex(page)).toHaveValue("");
   await expect(codexEffort(page)).toHaveValue("xhigh");
 
-  let releaseOld!: () => void;
-  const oldGate = new Promise<void>((resolve) => {
-    releaseOld = resolve;
-  });
-  let oldReadDone!: () => void;
-  const oldDone = new Promise<void>((resolve) => {
-    oldReadDone = resolve;
-  });
+  const oldGate = deferred();
+  const oldDone = deferred();
   state.get = async (route) => {
-    await oldGate;
+    await oldGate.promise;
     await route.fulfill({ json: defaults });
-    oldReadDone();
+    oldDone.resolve();
   };
   await page.getByRole("button", { name: "刷新当前视图" }).click();
   await expect(page.getByRole("status")).toContainText("正在读取设置");
@@ -994,8 +910,8 @@ test("settings isolates late reads, saving and route changes from the current dr
   };
   await page.getByRole("link", { name: "设置", exact: true }).click();
   await expect(codex(page)).toHaveValue("new-route-model");
-  releaseOld();
-  await oldDone;
+  oldGate.resolve();
+  await oldDone.promise;
   await expect(codex(page)).toHaveValue("new-route-model");
   await expect(codexEffort(page)).toHaveValue("future-codex-effort");
   await expect(ampEffort(page)).toHaveValue("future-amp-effort");
@@ -1322,11 +1238,7 @@ for (const width of [1440, 390]) {
       await expect(page.locator(".mobile-stages button.active")).toContainText(
         "待处理",
       );
-    expect(
-      await page.evaluate(
-        () => document.documentElement.scrollWidth <= innerWidth,
-      ),
-    ).toBe(true);
+    await expectNoOverflow(page);
     await search.fill("is:active");
     await search.press("Escape");
     await search.press("Enter");
@@ -1349,18 +1261,15 @@ test("returning from settings preserves loaded board pages and column reading po
     id: index + 1,
     title: `看板分页任务 ${index + 1}`,
   }));
-  await page.route("**/api/flows?**", (route) => {
+  await mockJson(page, "**/api/flows?**", (url) => {
     reads++;
-    const params = new URL(route.request().url()).searchParams;
+    const params = url.searchParams;
     const running = !params.has("phase") || params.get("phase") === "running";
     const start = Number(params.get("cursor") ?? 0);
-    return route.fulfill({
-      json: {
-        items: running ? items.slice(start, start + 50) : [],
-        counts: { queued: 0, running: 80, review: 0, blocked: 0, archived: 0 },
-        next_cursor: running && start === 0 ? "50" : null,
-        has_more: running && start === 0,
-      },
+    return flowsPage(running ? items.slice(start, start + 50) : [], {
+      counts: countsOf({ running: 80 }),
+      next_cursor: running && start === 0 ? "50" : null,
+      has_more: running && start === 0,
     });
   });
   await page.goto("/console/#board");

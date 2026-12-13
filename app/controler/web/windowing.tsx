@@ -75,10 +75,6 @@ export function SavedDetails({
   );
 }
 
-export function labelPreview(text: string, limit = 160) {
-  return text.length > limit ? `${text.slice(0, limit)}…` : text;
-}
-
 /** One text window has a character budget as well as a code-line budget. */
 export function textEnd(
   text: string,

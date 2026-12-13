@@ -1,6 +1,7 @@
-import { type ReactNode, useEffect, useId, useRef, useState } from "react";
+import { type ReactNode, useId, useRef, useState } from "react";
 import { Check, CircleAlert, LoaderCircle, Send } from "lucide-react";
 import { FlowTaskInput } from "./FlowTaskInput";
+import { errorMessage, useMountedRef } from "./hooks";
 
 const composerCopy = {
   active: {
@@ -62,13 +63,7 @@ export function AgentTaskInput({
   }[status];
   const request = useRef<{ instruction: string; id: string } | null>(null);
   const writing = useRef(false);
-  const mounted = useRef(true);
-  useEffect(() => {
-    mounted.current = true;
-    return () => {
-      mounted.current = false;
-    };
-  }, []);
+  const mounted = useMountedRef();
   const send = async () => {
     const text = instruction.trim();
     if (writing.current || disabled || (!text && !files.length)) return;
@@ -89,9 +84,7 @@ export function AgentTaskInput({
     } catch (error) {
       if (mounted.current) {
         setStatus("error");
-        setError(
-          error instanceof Error ? error.message : "发送失败，请刷新核对。",
-        );
+        setError(errorMessage(error, "发送失败，请刷新核对。"));
       }
     } finally {
       writing.current = false;

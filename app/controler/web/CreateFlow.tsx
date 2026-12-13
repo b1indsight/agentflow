@@ -1,4 +1,4 @@
-import { type RefObject, useEffect, useId, useRef, useState } from "react";
+import { type RefObject, useId, useRef, useState } from "react";
 import { ArrowDown, Book, Plus, RefreshCw } from "lucide-react";
 import {
   type CreatedFlow,
@@ -12,6 +12,7 @@ import { WorkspaceDialogHeader } from "./WorkspaceDialogHeader";
 import { FlowTaskInput } from "./FlowTaskInput";
 import { AttemptAgentSelect } from "./AttemptAgentSelect";
 import { taskContentFromText } from "./flowInput";
+import { errorMessage, useAbortController } from "./hooks";
 import type { CodingAgent, FlowTarget } from "./types";
 
 const targetKey = (target: FlowTarget) =>
@@ -46,7 +47,7 @@ export function CreateFlow({
   onVerify: () => void;
 }) {
   const id = useId();
-  const request = useRef<AbortController | null>(null);
+  const request = useAbortController();
   const submitting = useRef(false);
   const [targets, setTargets] = useState<FlowTarget[]>([]);
   const [selected, setSelected] = useState<FlowTarget | null>(lastRepository);
@@ -74,43 +75,38 @@ export function CreateFlow({
       ? [selected, ...targets]
       : targets;
 
-  useEffect(() => () => request.current?.abort(), []);
-
-  const read = async (reset = false) => {
+  const read = (reset = false) => {
     if (request.current) return;
-    const controller = new AbortController();
-    request.current = controller;
     setLoading(true);
     setReadError(null);
-    try {
-      const page = await getFlowTargets(
-        reset ? null : next,
-        controller.signal,
-        reset,
-      );
-      if (controller.signal.aborted) return;
-      setTargets((prior) => {
-        const merged = new Map(
-          (reset ? [] : prior).map((target) => [targetKey(target), target]),
-        );
-        page.items.forEach((target) => merged.set(targetKey(target), target));
-        return [...merged.values()];
-      });
-      setNext(page.next_cursor);
-      setMore(page.has_more);
-      setLoaded(true);
-    } catch (error) {
-      if (!controller.signal.aborted)
-        setReadError({
-          message: error instanceof Error ? error.message : "项目读取失败",
-          reset,
-        });
-    } finally {
-      if (request.current === controller) {
-        request.current = null;
-        setLoading(false);
-      }
-    }
+    void request.run(
+      (signal) => getFlowTargets(reset ? null : next, signal, reset),
+      {
+        supersede: false,
+        onSuccess: (page) => {
+          setTargets((prior) => {
+            const merged = new Map(
+              (reset ? [] : prior).map((target) => [targetKey(target), target]),
+            );
+            page.items.forEach((target) =>
+              merged.set(targetKey(target), target),
+            );
+            return [...merged.values()];
+          });
+          setNext(page.next_cursor);
+          setMore(page.has_more);
+          setLoaded(true);
+        },
+        onError: (error) =>
+          setReadError({
+            message: errorMessage(error, "项目读取失败"),
+            reset,
+          }),
+        onFinally: (_, __, controller) => {
+          if (request.clear(controller)) setLoading(false);
+        },
+      },
+    );
   };
   const close = () => {
     if (!submitting.current) dialog.current?.close();

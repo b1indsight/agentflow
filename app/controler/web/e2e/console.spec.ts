@@ -14,286 +14,43 @@ import type {
   JobSummary,
   SourceStatus,
 } from "../types";
-
-async function expectEvenIconSpacing(group: Locator, count: number) {
-  const bounds = (await group.boundingBox())!;
-  const icons = group.locator("button:visible svg, a:visible svg");
-  await expect(icons).toHaveCount(count);
-  const slot = bounds.width / count;
-  for (let i = 0; i < count; i++) {
-    const icon = (await icons.nth(i).boundingBox())!;
-    expect(
-      Math.abs(icon.x + icon.width / 2 - (bounds.x + (i + 0.5) * slot)),
-    ).toBeLessThan(1);
-  }
-}
-
-async function openWorkspaceActions(page: Page) {
-  const menu = page.getByRole("button", { name: "切换任务" });
-  if ((await menu.isVisible()) && !(await page.locator(".rail").isVisible()))
-    await menu.click();
-}
-
-async function refreshWorkspace(page: Page) {
-  await openWorkspaceActions(page);
-  await page.getByRole("button", { name: "刷新当前视图" }).click();
-}
-
-const now = "2026-10-17T12:00:00Z";
-const artifactRoot =
-  process.env.PLAYWRIGHT_ARTIFACT_DIR ?? "../../../.amp/in/artifacts";
-const flow: FlowSummary &
-  Pick<
-    FlowDetail,
-    "task_content" | "workspace_diff" | "current_attempt_coding_agent"
-  > = {
-  id: 42,
-  history_only: false,
-  repo: "owner/agentflow",
-  issue_number: 85,
-  issue_url: "https://example.test/issues/85",
-  task_content: null,
-  workspace_diff: null,
-  title: "真实 DTO Flow",
-  pr_number: 87,
-  pr_url: "https://example.test/pulls/87",
-  lifecycle: "running",
-  phase: "running",
-  action: "正在验证",
-  worker_id: "worker-1",
-  worker_historical: false,
-  revision_cycles: 1,
-  branch: "flow/85",
-  created_at: now,
-  updated_at: now,
-  current_attempt_id: 73,
-  current_attempt_coding_agent: "codex",
-  attempt_started_at: now,
-  archive_reason: null,
-  archive_summary: null,
-  archived_at: null,
-  state_version: 2,
-};
-const blockedFlow: FlowDetail = {
-  ...flow,
-  lifecycle: "blocked",
-  phase: "blocked",
-  action: "execution_failed",
-  reason: "执行受阻",
-  next_condition: "修复受阻原因后重试",
-  sources: [],
-};
-const archivedFlow: FlowDetail = {
-  ...blockedFlow,
-  lifecycle: "archived",
-  phase: "archived",
-  action: "archived",
-  archive_reason: "succeeded",
-  archive_summary: "已完成实现并通过验证。",
-  attempt_started_at: "2026-10-17T13:00:00Z",
-  archived_at: "2026-10-17T14:30:00Z",
-  updated_at: "2026-10-17T14:30:00Z",
-  worker_historical: true,
-  reason: "本次执行已归档",
-  next_condition: "如需继续，请重新开工",
-};
-
-/** Preview real components against mutable DTOs, including post-write board refreshes. */
-async function mockFlows(page: Page, current: () => FlowDetail[]) {
-  await page.route("**/api/flows?**", (route) => {
-    const items = current();
-    return route.fulfill({
-      json: {
-        items,
-        counts: Object.fromEntries(
-          ["queued", "running", "review", "blocked", "archived"].map(
-            (phase) => [
-              phase,
-              items.filter((item) => item.phase === phase).length,
-            ],
-          ),
-        ),
-        next_cursor: null,
-        has_more: false,
-      },
-    });
-  });
-  await page.route(/\/api\/flows\/\d+(?:\?sync=false)?$/, (route) => {
-    const id = Number(
-      new URL(route.request().url()).pathname.split("/").at(-1),
-    );
-    const item = current().find((item) => item.id === id);
-    return item
-      ? route.fulfill({ json: item })
-      : route.fulfill({ status: 404, json: { detail: "flow_not_found" } });
-  });
-}
-const activity = {
-  key: "comment-1",
-  version: 2,
-  attempt_id: null,
-  source: "github",
-  kind: "comment",
-  occurred_at: now,
-  updated_at: now,
-  observed_at: now,
-  author: "owner",
-  title: "评论",
-  body: "真实活动正文",
-  body_length: 6,
-  url: null,
-  parent_key: null,
-  deleted: false,
-  prior: false,
-  previous_version: 1,
-  metadata: {},
-};
-
-/** Scenarios own the records and request gates; only the 20-record page bookkeeping is shared. */
-function activityPage(
-  items: ActivityItem[],
-  start: number,
-  total: number,
-  snapshot = 2,
-): ActivityPage {
-  const next = start + items.length;
-  return {
-    items,
-    snapshot,
-    total,
-    next_cursor: next ? String(next) : null,
-    has_more: next < total,
-    sources: [],
-    changes: {},
-  };
-}
-
-function activityAfter(url: string, items: ActivityItem[], snapshot = 2) {
-  const start = Number(new URL(url).searchParams.get("cursor") ?? 0);
-  return activityPage(
-    items.slice(start, start + 20),
-    start,
-    items.length,
-    snapshot,
-  );
-}
-
-async function scrollToSnapshotEnd(page: Page) {
-  const root = page.locator(".detail-body");
-  await expect
-    .poll(
-      async () => {
-        await root.evaluate((node) => {
-          node.scrollTop = node.scrollHeight;
-        });
-        return page
-          .getByRole("button", {
-            name: "已到当前本地快照末尾 · 点击刷新",
-            exact: true,
-          })
-          .isVisible();
-      },
-      { timeout: 15000 },
-    )
-    .toBe(true);
-}
-
-/** Sample painted geometry without waiting for a missing target to become mounted. */
-function sampleReadingFrames(root: Locator, selector: string) {
-  return root.evaluate(async (node, selector) => {
-    const positions: number[] = [],
-      offsets: number[] = [];
-    let overlap = 0,
-      mounted = 0;
-    for (let frame = 0; frame < 18; frame++) {
-      // rAF precedes ResizeObserver delivery; sample after that paint, without skipping a frame.
-      await new Promise<void>((resolve) =>
-        requestAnimationFrame(() => setTimeout(resolve, 0)),
-      );
-      const viewport = node.getBoundingClientRect();
-      const top =
-        node.querySelector(selector)?.getBoundingClientRect().top ?? Infinity;
-      positions.push(top);
-      offsets.push(top - viewport.top - node.clientTop);
-      // Body pages are nested windows; compare sibling activity rows, not parents with their children.
-      const rows = [
-        ...node.querySelectorAll(
-          ".conversation-stream > .window-list > [data-window-row]",
-        ),
-      ].map((row) => row.getBoundingClientRect());
-      for (let index = 1; index < rows.length; index++)
-        if (
-          rows[index].top < viewport.bottom &&
-          rows[index - 1].bottom > viewport.top
-        )
-          overlap = Math.max(overlap, rows[index - 1].bottom - rows[index].top);
-      mounted = Math.max(mounted, rows.length);
-    }
-    return {
-      positions,
-      offsets,
-      overlap,
-      mounted,
-      scrollTop: node.scrollTop,
-      maxScroll: node.scrollHeight - node.clientHeight,
-    };
-  }, selector);
-}
+import {
+  activity,
+  activityAfter,
+  activityItem,
+  activityPage,
+  archivedFlow,
+  blockedFlow,
+  collectPageErrors,
+  contentPage,
+  countsOf,
+  deferred,
+  expectEvenIconSpacing,
+  expectNoOverflow,
+  flow,
+  flowItem,
+  flowsPage,
+  githubComment,
+  mockActivity,
+  mockContent,
+  mockDefaultApi,
+  mockFlows,
+  mockJson,
+  now,
+  openWorkspaceActions,
+  pageOf,
+  refreshWorkspace,
+  sampleReadingFrames,
+  scrollToSnapshotEnd,
+  shot,
+  singleActivityPage,
+  toolCall,
+  toolResult,
+  workerMsg,
+} from "./fixtures";
 
 test.beforeEach(async ({ page }) => {
-  await page.route("**/api/**", async (route) => {
-    const url = new URL(route.request().url());
-    const pageOf = (items: unknown[]) => ({
-      items,
-      next_cursor: null,
-      has_more: false,
-    });
-    if (url.pathname === "/api/flow-events")
-      return route.fulfill({ status: 204 });
-    if (url.pathname === "/api/settings/values/worker-agents")
-      return route.fulfill({ json: { workers: [] } });
-    if (url.pathname === "/api/repos")
-      return route.fulfill({ json: pageOf([flow.repo]) });
-    if (url.pathname === "/api/flows")
-      return route.fulfill({
-        json: {
-          ...pageOf([flow]),
-          counts: { queued: 0, running: 1, review: 0, blocked: 0, archived: 0 },
-        },
-      });
-    if (url.pathname === "/api/flows/42")
-      return route.fulfill({
-        json: {
-          ...flow,
-          reason: "真实原因",
-          next_condition: "真实条件",
-          sources: [],
-        },
-      });
-    if (url.pathname.endsWith("/jobs"))
-      return route.fulfill({ json: pageOf([]) });
-    if (url.pathname.endsWith("/inference-notices"))
-      return route.fulfill({ json: { ...pageOf([]), snapshot: 2 } });
-    if (url.pathname.endsWith("/activity"))
-      return route.fulfill({
-        json: activityAfter(url.href, [activity]),
-      });
-    if (
-      url.pathname.endsWith("/content") &&
-      url.searchParams.get("compare") === "true"
-    )
-      return route.fulfill({
-        json: {
-          key: activity.key,
-          version: 2,
-          previous_version: 1,
-          text: "--- 上一版\n+++ 当前版本\n@@ -1 +1 @@\n-原来的活动正文\n+真实活动正文",
-          next_offset: null,
-          total: 59,
-        },
-      });
-    return route.fulfill({ status: 500, json: { detail: "模拟失败" } });
-  });
+  await mockDefaultApi(page);
 });
 
 test("workspace diff shares the PR row and links the repository", async ({
@@ -332,11 +89,10 @@ test("workspace diff shares the PR row and links the repository", async ({
     "@@ -1 +1 @@\n-old\n+edited again\n" +
     modeChange;
   let patch = initialPatch;
-  await page.route("**/api/flows/42/workspace-diff", (route) =>
-    route.fulfill({
-      json: { counts: { added: 0, deleted: 0, modified: 2 }, patch },
-    }),
-  );
+  await mockJson(page, "**/api/flows/42/workspace-diff", () => ({
+    counts: { added: 0, deleted: 0, modified: 2 },
+    patch,
+  }));
   await page.goto("/#flow/42/conversation");
   const header = page.locator(".detail-head");
   const badge = header.getByRole("button", {
@@ -354,9 +110,7 @@ test("workspace diff shares the PR row and links the repository", async ({
     const diff = (await badge.boundingBox())!;
     expect(diff.y + diff.height / 2).toBeGreaterThanOrEqual(pr.y);
     expect(diff.y + diff.height / 2).toBeLessThanOrEqual(pr.y + pr.height);
-    await header.screenshot({
-      path: `../../../.amp/in/artifacts/workspace-diff-${width}.png`,
-    });
+    await shot(header, `workspace-diff-${width}`);
     patch = initialPatch;
     await badge.click();
     const cards = page.locator(".workspace-diff-card");
@@ -383,15 +137,17 @@ test("workspace diff shares the PR row and links the repository", async ({
     await expect(blocks.locator("span")).toHaveCount(5);
     await expect(blocks.locator(".diffstat-add")).toHaveCount(2);
     await expect(blocks.locator(".diffstat-delete")).toHaveCount(2);
-    await first.locator("header").screenshot({
-      path: `../../../.amp/in/artifacts/workspace-diff-collapsed-header-${width}.png`,
-    });
+    await shot(
+      first.locator("header"),
+      `workspace-diff-collapsed-header-${width}`,
+    );
     await expect(cards.nth(1).locator(".diff-window")).toBeVisible();
     await toggle.press("Enter");
     await expect(first.locator(".diff-window")).toBeVisible();
-    await first.locator("header").screenshot({
-      path: `../../../.amp/in/artifacts/workspace-diff-expanded-file-${width}.png`,
-    });
+    await shot(
+      first.locator("header"),
+      `workspace-diff-expanded-file-${width}`,
+    );
     patch = refreshedPatch;
     await badge.click();
     await expect(cards.nth(1).locator(".diff-code-insert")).toHaveCount(0);
@@ -404,9 +160,7 @@ test("workspace diff shares the PR row and links the repository", async ({
     await expect(
       longDiff.getByText("line 1", { exact: true }),
     ).toBeInViewport();
-    await page.screenshot({
-      path: `../../../.amp/in/artifacts/workspace-diff-cards-${width}.png`,
-    });
+    await shot(page, `workspace-diff-cards-${width}`);
     await pane.evaluate((node) => {
       node.scrollTop = node.scrollHeight;
     });
@@ -431,15 +185,11 @@ test("workspace diff shares the PR row and links the repository", async ({
   const indicator = header.getByRole("button", { name: /工作区/ });
   await refreshWorkspace(page);
   await expect(indicator).toHaveCount(0);
-  await header.screenshot({
-    path: "../../../.amp/in/artifacts/workspace-diff-clean.png",
-  });
+  await shot(header, "workspace-diff-clean");
   snapshot = { added: 0, deleted: 7, modified: 0 };
   await refreshWorkspace(page);
   await expect(indicator).toHaveText("+0−7~0");
-  await header.screenshot({
-    path: "../../../.amp/in/artifacts/workspace-diff-single.png",
-  });
+  await shot(header, "workspace-diff-single");
   snapshot = null;
   await refreshWorkspace(page);
   await expect(indicator).toHaveCount(0);
@@ -458,14 +208,12 @@ test("an open diff refreshes only on confirmed review entry", async ({
   };
   await mockFlows(page, () => [current]);
   const reads: string[] = [];
-  await page.route("**/workspace-diff*", (route) => {
-    reads.push(new URL(route.request().url()).search);
-    return route.fulfill({
-      json: {
-        counts,
-        patch: `diff --git a/f.ts b/f.ts\n--- a/f.ts\n+++ b/f.ts\n@@ -0,0 +1 @@\n+${reads.at(-1) ? "previous" : "base"}\n`,
-      },
-    });
+  await mockJson(page, "**/workspace-diff*", (url) => {
+    reads.push(url.search);
+    return {
+      counts,
+      patch: `diff --git a/f.ts b/f.ts\n--- a/f.ts\n+++ b/f.ts\n@@ -0,0 +1 @@\n+${reads.at(-1) ? "previous" : "base"}\n`,
+    };
   });
   async function update(detail: Partial<FlowDetail>) {
     const version = current.state_version + 1;
@@ -586,9 +334,7 @@ test("workspace diff scrolls continuously and mounts only nearby files", async (
       `+const n = ${i};\n`.repeat(lines)
     );
   }).join("");
-  await page.route("**/api/flows/42/workspace-diff", (route) =>
-    route.fulfill({ json: { counts, patch } }),
-  );
+  await mockJson(page, "**/api/flows/42/workspace-diff", { counts, patch });
   await page.goto("/#flow/42/conversation");
   await page.getByRole("button", { name: /工作区差异/ }).click();
   const cards = page.locator(".workspace-diff-card");
@@ -667,9 +413,7 @@ for (const width of [1440, 390]) {
           `diff --git a/${name} b/${name}\n--- a/${name}\n+++ b/${name}\n@@ -0,0 +1,100 @@\n${lines}`,
       )
       .join("");
-    await page.route("**/api/flows/42/workspace-diff", (route) =>
-      route.fulfill({ json: { counts, patch } }),
-    );
+    await mockJson(page, "**/api/flows/42/workspace-diff", { counts, patch });
     await page.goto("/#flow/42/conversation");
     await page.getByRole("button", { name: /工作区差异/ }).click();
     const headers = page.locator(".workspace-diff-header");
@@ -784,9 +528,7 @@ test("resizing the sidebar keeps long Inbox titles within two lines", async ({
       expect(box.x + box.width).toBeLessThanOrEqual(bounds.x + bounds.width);
       expect(box.y + box.height).toBeLessThanOrEqual(bounds.y + bounds.height);
     }
-    await rail.screenshot({
-      path: `${artifactRoot}/sidebar-clamp-${layout}.png`,
-    });
+    await shot(rail, `sidebar-clamp-${layout}`);
   }
 });
 
@@ -842,22 +584,9 @@ test("switching flows keeps navigation stable while only the detail panel loads 
     other,
   ];
   const listReads: string[] = [];
-  await page.route("**/api/flows?**", (route) => {
-    listReads.push(route.request().url());
-    return route.fulfill({
-      json: {
-        items: flows,
-        counts: {
-          queued: 0,
-          running: flows.length,
-          review: 0,
-          blocked: 0,
-          archived: 0,
-        },
-        next_cursor: null,
-        has_more: false,
-      },
-    });
+  await mockJson(page, "**/api/flows?**", (url) => {
+    listReads.push(url.href);
+    return flowsPage(flows, { counts: countsOf({ running: flows.length }) });
   });
   let finish = () => {};
   let pending = new Promise<void>((resolve) => {
@@ -887,15 +616,11 @@ test("switching flows keeps navigation stable while only the detail panel loads 
   expect(await rail.locator(".rail-scroll").evaluate((x) => x.scrollTop)).toBe(
     scrollTop,
   );
-  await page.screenshot({
-    path: "../../../.amp/in/artifacts/flow-panel-loading.png",
-  });
+  await shot(page, "flow-panel-loading");
   finish();
   await expect(page.locator(".detail")).toContainText("详情暂不可用");
   await expect(target).toBeFocused();
-  await page.screenshot({
-    path: "../../../.amp/in/artifacts/flow-panel-error.png",
-  });
+  await shot(page, "flow-panel-error");
   await rail
     .getByRole("button", { name: "真实 DTO Flow", exact: true })
     .click();
@@ -904,9 +629,7 @@ test("switching flows keeps navigation stable while only the detail panel loads 
   await expect(page.locator(".detail")).toContainText("详情暂不可用");
   await page.goForward();
   await expect(page.getByText("真实活动正文", { exact: true })).toBeVisible();
-  await page.screenshot({
-    path: "../../../.amp/in/artifacts/flow-panel-ready.png",
-  });
+  await shot(page, "flow-panel-ready");
   await page.setViewportSize({ width: 390, height: 844 });
   pending = new Promise<void>((resolve) => {
     finish = resolve;
@@ -919,9 +642,7 @@ test("switching flows keeps navigation stable while only the detail panel loads 
     .click();
   await expect(page.locator(".detail")).toContainText("正在读取 Flow…");
   await expect(mobileRail).toHaveCount(0);
-  await page.screenshot({
-    path: "../../../.amp/in/artifacts/flow-panel-loading-mobile.png",
-  });
+  await shot(page, "flow-panel-loading-mobile");
   await menu.click();
   await expect(
     mobileRail.getByRole("button", { name: other.title, exact: true }),
@@ -929,17 +650,13 @@ test("switching flows keeps navigation stable while only the detail panel loads 
   await page.keyboard.press("Escape");
   finish();
   await expect(page.locator(".detail")).toContainText("详情暂不可用");
-  await page.screenshot({
-    path: "../../../.amp/in/artifacts/flow-panel-error-mobile.png",
-  });
+  await shot(page, "flow-panel-error-mobile");
   await menu.click();
   await mobileRail
     .getByRole("button", { name: "真实 DTO Flow", exact: true })
     .click();
   await expect(page.getByText("真实活动正文", { exact: true })).toBeVisible();
-  await page.screenshot({
-    path: "../../../.amp/in/artifacts/flow-panel-ready-mobile.png",
-  });
+  await shot(page, "flow-panel-ready-mobile");
   expect(listReads).toHaveLength(0);
 });
 
@@ -948,54 +665,40 @@ for (const width of [1440, 390]) {
     page,
   }) => {
     await page.setViewportSize({ width, height: 900 });
-    let current: FlowDetail = {
-      ...flow,
+    let current: FlowDetail = flowItem({
       pr_number: null,
       pr_url: null,
       reason: "正在编码",
       next_condition: "等待执行结果",
-      sources: [],
-    };
-    await page.route("**/api/flows/42", (route) =>
-      route.fulfill({ json: current }),
-    );
+    });
+    await mockJson(page, "**/api/flows/42", () => current);
     const requests: {
       instruction: string;
       request_id: string;
       images?: string[];
     }[] = [];
     const messages: ActivityItem[] = [activity];
-    await page.route("**/api/flows/42/activity?**", (route) =>
-      route.fulfill({
-        json: activityAfter(
-          route.request().url(),
-          messages,
-          messages.length + 1,
-        ),
-      }),
+    await mockActivity(page, (url) =>
+      activityAfter(url.href, messages, messages.length + 1),
     );
-    let finish = () => {};
-    const committed = new Promise<void>((resolve) => {
-      finish = resolve;
-    });
+    const { promise: committed, resolve: finish } = deferred();
     await page.route("**/api/flows/42/agent-tasks", async (route) => {
       expect(route.request().method()).toBe("POST");
       requests.push(route.request().postDataJSON());
       if (requests.length === 1) return route.abort("failed");
       await committed;
       const { instruction, request_id } = requests[1];
-      messages.push({
-        ...activity,
-        key: `agent_task:${request_id}`,
-        version: 3,
-        source: "agent_task",
-        author: "user",
-        kind: "message",
-        title: "",
-        body: instruction,
-        body_length: instruction.length,
-        previous_version: null,
-      });
+      messages.push(
+        activityItem({
+          key: `agent_task:${request_id}`,
+          version: 3,
+          source: "agent_task",
+          author: "user",
+          kind: "message",
+          title: "",
+          body: instruction,
+        }),
+      );
       return route.fulfill({ json: current });
     });
     await page.goto("/#flow/42/conversation");
@@ -1067,9 +770,7 @@ for (const width of [1440, 390]) {
     expect(requests).toHaveLength(0);
     await expect(send).toBeEnabled();
     await expect(input).toHaveCSS("border-radius", "0px");
-    await composer.screenshot({
-      path: `../../../.amp/in/artifacts/active-flow-input-${width}-default.png`,
-    });
+    await shot(composer, `active-flow-input-${width}-default`);
     const before = (await input.boundingBox())!;
     const grip = (await composer
       .getByRole("button", { name: "调整输入框高度" })
@@ -1140,16 +841,12 @@ for (const width of [1440, 390]) {
       composer.getByRole("img", { name: "截图.png" }),
     ).toHaveJSProperty("naturalWidth", 80);
     await composer.getByRole("button", { name: "移除 拖入.png" }).click();
-    await composer.screenshot({
-      path: `../../../.amp/in/artifacts/image-input-${width}.png`,
-    });
+    await shot(composer, `image-input-${width}`);
     await input.press("Control+Enter");
     await expect(send).toHaveAccessibleName("重试发送");
     await expect(send).toHaveAttribute("title", /无法确认是否已发送/);
     await expect(input).toHaveValue("补充键盘导航\n保留原有行为");
-    await composer.screenshot({
-      path: `../../../.amp/in/artifacts/active-flow-input-${width}-error.png`,
-    });
+    await shot(composer, `active-flow-input-${width}-error`);
     await send.click();
     await expect(input).toBeDisabled();
     await expect(
@@ -1160,9 +857,7 @@ for (const width of [1440, 390]) {
     expect(requests[0].images).toEqual([png]);
     expect(requests[0].instruction).toBe("补充键盘导航\n保留原有行为");
     expect(requests[0].request_id).toMatch(/^[0-9a-f-]{36}$/);
-    await composer.screenshot({
-      path: `../../../.amp/in/artifacts/active-flow-input-${width}-pending.png`,
-    });
+    await shot(composer, `active-flow-input-${width}-pending`);
     if (width === 390)
       await page.getByRole("tab", { name: "执行记录", exact: true }).click();
     const afterSend = page.waitForRequest((req) => {
@@ -1185,14 +880,8 @@ for (const width of [1440, 390]) {
     expect(new URL((await afterSend).url()).searchParams.has("refresh")).toBe(
       false,
     );
-    await composer.screenshot({
-      path: `../../../.amp/in/artifacts/active-flow-input-${width}-success.png`,
-    });
-    expect(
-      await page.evaluate(
-        () => document.documentElement.scrollWidth <= innerWidth,
-      ),
-    ).toBe(true);
+    await shot(composer, `active-flow-input-${width}-success`);
+    await expectNoOverflow(page);
   });
 
   test(`closing and archived Flows disable input at ${width}px`, async ({
@@ -1206,39 +895,22 @@ for (const width of [1440, 390]) {
       action: "finalizing",
       archived_at: null,
     };
-    await page.route("**/api/flows/42", (route) =>
-      route.fulfill({ json: current }),
-    );
+    await mockJson(page, "**/api/flows/42", () => current);
     const question = "已完成第一步。\n\n待澄清：\n\n- 下一步使用哪个分支？";
     const failure =
       "运行退出码 65。baseline: local branch has unpublished commits";
     const rows = [
-      {
-        ...activity,
-        key: "worker:1:0:1",
-        kind: "message",
-        source: "worker",
-        author: "assistant",
-        title: "message",
-        body: question,
-        body_length: question.length,
-        previous_version: null,
-      },
-      {
-        ...activity,
+      workerMsg("worker:1:0:1", question),
+      activityItem({
         key: "workflow_result:3",
         kind: "failure",
         source: "workflow_result",
         author: "Worker",
         title: "任务 #3 失败",
         body: failure,
-        body_length: failure.length,
-        previous_version: null,
-      },
+      }),
     ];
-    await page.route("**/api/flows/42/activity?**", (route) =>
-      route.fulfill({ json: activityAfter(route.request().url(), rows) }),
-    );
+    await mockActivity(page, (url) => activityAfter(url.href, rows));
     let writes = 0;
     await page.route("**/api/flows/42/agent-tasks", (route) => {
       writes++;
@@ -1253,17 +925,13 @@ for (const width of [1440, 390]) {
     ).toBeVisible();
     await expect(page.getByText(failure)).toBeVisible();
     await expect(composer.locator('button[type="submit"]')).toBeDisabled();
-    await composer.screenshot({
-      path: `../../../.amp/in/artifacts/active-flow-input-${width}-finalizing.png`,
-    });
+    await shot(composer, `active-flow-input-${width}-finalizing`);
     current = archivedFlow;
     await page.reload();
     await expect(input).toBeDisabled();
     await expect(composer.locator('button[type="submit"]')).toBeDisabled();
     expect(writes).toBe(0);
-    await composer.screenshot({
-      path: `../../../.amp/in/artifacts/active-flow-input-${width}-archived.png`,
-    });
+    await shot(composer, `active-flow-input-${width}-archived`);
   });
 
   test(`standard tabs keep focus, panels and route history synchronized at ${width}px`, async ({
@@ -1366,15 +1034,13 @@ test("execution timeline keeps timestamps and metadata when loading older jobs",
       error_code: state === "failed" ? "execution_error" : null,
     }),
   );
-  await page.route("**/api/flows/42/jobs?**", (route) => {
-    const older = new URL(route.request().url()).searchParams.get("cursor");
-    return route.fulfill({
-      json: {
-        items: older ? jobs.slice(2) : jobs.slice(0, 2),
-        next_cursor: older ? null : "older-jobs",
-        has_more: !older,
-      },
-    });
+  await mockJson(page, "**/api/flows/42/jobs?**", (url) => {
+    const older = url.searchParams.get("cursor");
+    return {
+      items: older ? jobs.slice(2) : jobs.slice(0, 2),
+      next_cursor: older ? null : "older-jobs",
+      has_more: !older,
+    };
   });
   await page.goto("/#flow/42/jobs");
   const records = page.getByRole("article");
@@ -1410,9 +1076,7 @@ test("execution timeline keeps timestamps and metadata when loading older jobs",
   await records
     .nth(2)
     .evaluate((node) => node.scrollIntoView({ block: "center" }));
-  await page.screenshot({
-    path: `${artifactRoot}/jobs-timeline-desktop.png`,
-  });
+  await shot(page, `jobs-timeline-desktop`);
   await page.setViewportSize({ width: 390, height: 844 });
   await expect(records.nth(3)).toBeVisible();
   await records
@@ -1423,9 +1087,7 @@ test("execution timeline keeps timestamps and metadata when loading older jobs",
       .locator(".detail-body")
       .evaluate((e) => e.scrollWidth <= e.clientWidth),
   ).toBe(true);
-  await page.screenshot({
-    path: `${artifactRoot}/jobs-timeline-mobile.png`,
-  });
+  await shot(page, `jobs-timeline-mobile`);
 });
 
 const inferenceNotice: InferenceNotice = {
@@ -1447,27 +1109,25 @@ const inferenceNotice: InferenceNotice = {
 test("unified inference jobs show dispatched attempts and queued zero", async ({
   page,
 }) => {
-  await page.route("**/api/flows/42/jobs?**", (route) =>
-    route.fulfill({
-      json: {
-        items: ["queued", "running", "failed", "done"].map((state, i) => ({
-          id: 10 - i,
-          flow_id: 42,
-          attempt_id: 73,
-          attempt: state === "queued" ? 0 : state === "failed" ? 3 : 1,
-          kind: "inference",
-          state,
-          worker_id: state === "queued" ? null : "__local_bub__",
-          started_at: null,
-          updated_at: now,
-          created_at: now,
-          finished_at: null,
-          error_code: state === "failed" ? "execution_error" : null,
-        })),
-        next_cursor: null,
-        has_more: false,
-      },
-    }),
+  await mockJson(
+    page,
+    "**/api/flows/42/jobs?**",
+    pageOf(
+      ["queued", "running", "failed", "done"].map((state, i) => ({
+        id: 10 - i,
+        flow_id: 42,
+        attempt_id: 73,
+        attempt: state === "queued" ? 0 : state === "failed" ? 3 : 1,
+        kind: "inference",
+        state,
+        worker_id: state === "queued" ? null : "__local_bub__",
+        started_at: null,
+        updated_at: now,
+        created_at: now,
+        finished_at: null,
+        error_code: state === "failed" ? "execution_error" : null,
+      })),
+    ),
   );
   await page.goto("/#flow/42/jobs");
   const jobs = page.locator(".timeline-item");
@@ -1501,37 +1161,33 @@ test("inference notices keep authorized attempts, history and snapshot paging on
 }) => {
   // Budget exhaustion and a final authentication failure must not imply three retries or Flow failure.
   await page.setViewportSize({ width: 390, height: 900 });
-  const errors: string[] = [];
-  page.on("pageerror", (error) => errors.push(error.message));
+  const errors = collectPageErrors(page);
   const requests: URL[] = [];
-  await page.route("**/api/flows/42/inference-notices?**", (route) => {
-    const url = new URL(route.request().url());
+  await mockJson(page, "**/api/flows/42/inference-notices?**", (url) => {
     requests.push(url);
     const older = url.searchParams.has("cursor");
-    return route.fulfill({
-      json: {
-        items: [
-          older
-            ? {
-                ...inferenceNotice,
-                key: "inference-exhausted:9",
-                batch_id: 9,
-                historical: true,
-                last_failure_code: "authentication",
-                stop_reason: "non_retryable",
-                next_condition: "该批次已完成，此通知仅作历史记录。",
-              }
-            : {
-                ...inferenceNotice,
-                attempts: 2,
-                stop_reason: "deadline",
-              },
-        ],
-        snapshot: 17,
-        next_cursor: older ? null : "older-notices",
-        has_more: !older,
-      },
-    });
+    return {
+      items: [
+        older
+          ? {
+              ...inferenceNotice,
+              key: "inference-exhausted:9",
+              batch_id: 9,
+              historical: true,
+              last_failure_code: "authentication",
+              stop_reason: "non_retryable",
+              next_condition: "该批次已完成，此通知仅作历史记录。",
+            }
+          : {
+              ...inferenceNotice,
+              attempts: 2,
+              stop_reason: "deadline",
+            },
+      ],
+      snapshot: 17,
+      next_cursor: older ? null : "older-notices",
+      has_more: !older,
+    };
   });
   await page.goto("/#flow/42/jobs");
   const notices = page.getByRole("region", { name: "推理通知", exact: true });
@@ -1586,27 +1242,22 @@ test("inference notice read failures preserve jobs and loaded notices, with safe
       failJobs
         ? { status: 503, json: { detail: "jobs unavailable" } }
         : {
-            json: {
-              items: [
-                {
-                  id: 1,
-                  flow_id: 42,
-                  kind: "initial",
-                  attempt_id: 73,
-                  attempt: 1,
-                  state: "done",
-                  created_at: now,
-                  worker_id: "coding-worker",
-                },
-              ],
-              next_cursor: null,
-              has_more: false,
-            },
+            json: pageOf([
+              {
+                id: 1,
+                flow_id: 42,
+                kind: "initial",
+                attempt_id: 73,
+                attempt: 1,
+                state: "done",
+                created_at: now,
+                worker_id: "coding-worker",
+              },
+            ]),
           },
     ),
   );
-  await page.route("**/api/flows/42/inference-notices?**", (route) => {
-    const url = new URL(route.request().url());
+  await mockJson(page, "**/api/flows/42/inference-notices?**", (url, route) => {
     queries.push(url);
     return route.fulfill(
       failNotices
@@ -1687,41 +1338,32 @@ test("late inference notices cannot overwrite another Flow", async ({
       return response;
     };
   });
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => {
-    release = resolve;
-  });
+  const { promise: gate, resolve: release } = deferred();
   let requested = false;
-  await page.route("**/api/flows/*/inference-notices?**", async (route) => {
-    const old = new URL(route.request().url()).pathname.includes("/42/");
+  await mockJson(page, "**/api/flows/*/inference-notices?**", async (url) => {
+    const old = url.pathname.includes("/42/");
     if (old) {
       requested = true;
       await gate;
     }
-    return route.fulfill({
-      json: {
-        items: [
-          {
-            ...inferenceNotice,
-            next_condition: old ? "旧 Flow 请求" : "新 Flow 请求",
-          },
-        ],
-        snapshot: 17,
-        next_cursor: null,
-        has_more: false,
-      },
-    });
+    return pageOf(
+      [
+        {
+          ...inferenceNotice,
+          next_condition: old ? "旧 Flow 请求" : "新 Flow 请求",
+        },
+      ],
+      { snapshot: 17 },
+    );
   });
-  await page.route("**/api/flows/43", (route) =>
-    route.fulfill({
-      json: {
-        ...flow,
-        id: 43,
-        title: "另一个 Flow",
-        reason: "原因",
-        next_condition: "条件",
-        sources: [],
-      },
+  await mockJson(
+    page,
+    "**/api/flows/43",
+    flowItem({
+      id: 43,
+      title: "另一个 Flow",
+      reason: "原因",
+      next_condition: "条件",
     }),
   );
   await page.goto("/#flow/42/jobs");
@@ -1753,10 +1395,8 @@ test("shared virtual lists preserve distant focus, omitted gaps and keyboard ord
   page,
 }) => {
   // A focused first row must stay at its old location while the viewport displays a distant range.
-  const errors: string[] = [];
-  page.on("pageerror", (error) => errors.push(error.message));
-  await page.route("**/api/flows?**", (route) => {
-    const url = new URL(route.request().url());
+  const errors = collectPageErrors(page);
+  await mockJson(page, "**/api/flows?**", (url) => {
     const phase = url.searchParams.get("phase");
     const start = Number(url.searchParams.get("cursor") ?? 0);
     const rows = (phase: string, size: number) =>
@@ -1767,55 +1407,47 @@ test("shared virtual lists preserve distant focus, omitted gaps and keyboard ord
         phase,
         title: `${phase} Flow ${start + i}`,
       }));
-    return route.fulfill({
-      json: {
-        items: phase
-          ? rows(phase, 70 - start)
-          : [...rows("queued", 25), ...rows("running", 25)],
-        next_cursor: phase ? null : "25",
-        has_more: !phase,
-        counts: { queued: 70, running: 70, review: 0, blocked: 0, archived: 0 },
-      },
-    });
+    return {
+      items: phase
+        ? rows(phase, 70 - start)
+        : [...rows("queued", 25), ...rows("running", 25)],
+      next_cursor: phase ? null : "25",
+      has_more: !phase,
+      counts: countsOf({ queued: 70, running: 70 }),
+    };
   });
-  await page.route("**/api/flows/111", (route) =>
-    route.fulfill({
-      json: {
-        ...flow,
-        id: 111,
-        title: "running Flow 69",
-        reason: "正在验证",
-        next_condition: "等待验证完成",
-        sources: [],
-      },
+  await mockJson(
+    page,
+    "**/api/flows/111",
+    flowItem({
+      id: 111,
+      title: "running Flow 69",
+      reason: "正在验证",
+      next_condition: "等待验证完成",
     }),
   );
-  await page.route("**/api/flows/111/jobs?**", (route) => {
-    const start = Number(
-      new URL(route.request().url()).searchParams.get("cursor") ?? 0,
-    );
-    return route.fulfill({
-      json: {
-        items: Array.from({ length: Math.min(50, 90 - start) }, (_, i) => ({
-          id: 90 - start - i,
-          flow_id: 111,
-          attempt_id: 73,
-          attempt: start + i + 1,
-          kind: "initial",
-          state: "done",
-          worker_id: "worker-1",
-          created_at: new Date(
-            Date.parse(now) - (start + i) * 1000,
-          ).toISOString(),
-          started_at: now,
-          updated_at: now,
-          finished_at: now,
-          error_code: null,
-        })),
-        next_cursor: start + 50 < 90 ? String(start + 50) : null,
-        has_more: start + 50 < 90,
-      },
-    });
+  await mockJson(page, "**/api/flows/111/jobs?**", (url) => {
+    const start = Number(url.searchParams.get("cursor") ?? 0);
+    return {
+      items: Array.from({ length: Math.min(50, 90 - start) }, (_, i) => ({
+        id: 90 - start - i,
+        flow_id: 111,
+        attempt_id: 73,
+        attempt: start + i + 1,
+        kind: "initial",
+        state: "done",
+        worker_id: "worker-1",
+        created_at: new Date(
+          Date.parse(now) - (start + i) * 1000,
+        ).toISOString(),
+        started_at: now,
+        updated_at: now,
+        finished_at: now,
+        error_code: null,
+      })),
+      next_cursor: start + 50 < 90 ? String(start + 50) : null,
+      has_more: start + 50 < 90,
+    };
   });
   const scrollToEnd = async (root: Locator, last: Locator) => {
     // Measured rows can shrink estimated gaps after a jump; re-read the end before checking navigation.
@@ -1908,8 +1540,7 @@ for (const width of [1440, 390]) {
     page,
   }) => {
     await page.setViewportSize({ width, height: 900 });
-    const errors: string[] = [];
-    page.on("pageerror", (error) => errors.push(error.message));
+    const errors = collectPageErrors(page);
     const items: FlowDetail[] = [
       { ...blockedFlow, ...flow, title: "实现与验证进行中" },
       {
@@ -1988,9 +1619,7 @@ for (const width of [1440, 390]) {
       await expectEvenIconSpacing(group, 3);
     }
     await expect(page.locator(".column.phase-finalizing")).toHaveCount(0);
-    await page.screenshot({
-      path: `../../../.amp/in/artifacts/flow-default-${width}.png`,
-    });
+    await shot(page, `flow-default-${width}`);
     const search = page
       .locator(".workspace-bar")
       .getByRole("combobox", { name: "搜索任务与筛选条件" });
@@ -1998,9 +1627,7 @@ for (const width of [1440, 390]) {
     // A broad local match should fit in three slots even with every phase loaded.
     await search.fill("owner/agentflow");
     await expect(page.getByRole("option")).toHaveCount(3);
-    await page.screenshot({
-      path: `${artifactRoot}/loaded-flow-search-${width}.png`,
-    });
+    await shot(page, `loaded-flow-search-${width}`);
     await search.fill("没有这个任务");
     await expect(page.getByRole("status")).toContainText("没有匹配项");
     await search.fill("status:arch");
@@ -2055,9 +1682,7 @@ for (const width of [1440, 390]) {
     await expect(
       page.getByRole("button", { name: /^(重试|重新开工|归档)$/ }),
     ).toHaveCount(0);
-    await page.screenshot({
-      path: `../../../.amp/in/artifacts/flow-execution-finalizing-${width}.png`,
-    });
+    await shot(page, `flow-execution-finalizing-${width}`);
     await page.evaluate(() => {
       location.hash = "flow/47/overview";
     });
@@ -2070,9 +1695,7 @@ for (const width of [1440, 390]) {
       page.getByRole("button", { name: "重试", exact: true }),
     ).toHaveCount(0);
     await expect(page.locator(".task-facts")).toContainText("归档时间");
-    await page.screenshot({
-      path: `../../../.amp/in/artifacts/flow-execution-archived-actions-${width}.png`,
-    });
+    await shot(page, `flow-execution-archived-actions-${width}`);
     const archivedAt = page.getByText("归档时间", { exact: true });
     await archivedAt.scrollIntoViewIfNeeded();
     await expect(archivedAt.locator("+ dd")).toBeInViewport({ ratio: 1 });
@@ -2086,23 +1709,16 @@ for (const width of [1440, 390]) {
         page.getByText(field, { exact: true }).locator("+ dd"),
       ).toBeInViewport({ ratio: 1 });
     }
-    await page.screenshot({
-      path: `../../../.amp/in/artifacts/flow-execution-archived-facts-${width}.png`,
-    });
+    await shot(page, `flow-execution-archived-facts-${width}`);
     await reopen.click({ trial: true });
-    expect(
-      await page.evaluate(
-        () => document.documentElement.scrollWidth <= innerWidth,
-      ),
-    ).toBe(true);
+    await expectNoOverflow(page);
     expect(errors).toEqual([]);
   });
 }
 
 test("overview identifies coding paused without a PR", async ({ page }) => {
   await mockFlows(page, () => [
-    {
-      ...flow,
+    flowItem({
       lifecycle: "review",
       phase: "review",
       pr_number: null,
@@ -2110,15 +1726,12 @@ test("overview identifies coding paused without a PR", async ({ page }) => {
       action: "awaiting_input",
       reason: "编码已暂停，未创建 PR",
       next_condition: "有新内容时继续编码，也可以直接归档；不要求回复",
-      sources: [],
-    },
+    }),
   ]);
   await page.goto("/#flow/42/overview");
   const card = page.locator(".execution-summary");
   await expect(card.getByRole("heading")).toHaveText("编码已暂停");
-  await card.screenshot({
-    path: "../../../.amp/in/artifacts/paused-action.png",
-  });
+  await shot(card, "paused-action");
 });
 
 test("open Flow overview follows its SSE events and resynchronizes on ready", async ({
@@ -2126,17 +1739,14 @@ test("open Flow overview follows its SSE events and resynchronizes on ready", as
 }) => {
   // Claims and start confirmations can change only the detail. A missed completion
   // on reconnect must also replace the actions without unmounting the owner's draft.
-  let selected: FlowDetail = {
-    ...flow,
+  let selected: FlowDetail = flowItem({
     action: "initial:running",
     reason: "等待 Worker 确认开始",
     next_condition: "等待执行确认",
-    sources: [],
-  };
+  });
   const sibling = { ...selected, id: 43, title: "另一个 Flow" };
   await mockFlows(page, () => [selected, sibling]);
-  let holdOpening!: (route: Route) => void;
-  const opening = new Promise<Route>((resolve) => (holdOpening = resolve));
+  const { promise: opening, resolve: holdOpening } = deferred<Route>();
   await page.route("**/api/flows/42", holdOpening, { times: 1 });
   const detailReads: (string | null)[] = [];
   page.on("request", (request) => {
@@ -2248,8 +1858,7 @@ for (const command of ["retry", "agent-tasks"]) {
     // Recovery can clear backoff while the owner is still waiting for a command receipt.
     let selected = blockedFlow;
     await mockFlows(page, () => [selected]);
-    let emit!: () => void;
-    const commandStarted = new Promise<void>((resolve) => (emit = resolve));
+    const { promise: commandStarted, resolve: emit } = deferred();
     await page.route("**/api/flow-events", async (route) => {
       await commandStarted;
       await route.fulfill({
@@ -2257,8 +1866,7 @@ for (const command of ["retry", "agent-tasks"]) {
         body: 'retry: 60000\nevent: flow.detail.v1\ndata: {"flow_id":42,"payload":{}}\n\n',
       });
     });
-    let release!: () => void;
-    const delayed = new Promise<void>((resolve) => (release = resolve));
+    const { promise: delayed, resolve: release } = deferred();
     await page.route(`**/api/flows/42/${command}`, async (route) => {
       selected = {
         ...blockedFlow,
@@ -2303,8 +1911,7 @@ test("a manual source sync failure survives a successful ready refresh", async (
   let selected = blockedFlow;
   await mockFlows(page, () => [selected]);
   // Simulate loss of the replay cursor on the existing connection during a toolbar refresh.
-  let emitReady!: () => void;
-  const ready = new Promise<void>((resolve) => (emitReady = resolve));
+  const { promise: ready, resolve: emitReady } = deferred();
   let connections = 0;
   await page.route("**/api/flow-events", async (route) => {
     connections++;
@@ -2319,10 +1926,7 @@ test("a manual source sync failure survives a successful ready refresh", async (
   await expect(card).toContainText(selected.reason);
   await expect.poll(() => connections).toBeGreaterThan(0);
   const originalConnections = connections;
-  let holdProjection!: (route: Route) => void;
-  const projection = new Promise<Route>(
-    (resolve) => (holdProjection = resolve),
-  );
+  const { promise: projection, resolve: holdProjection } = deferred<Route>();
   await page.route("**/api/flows/42?sync=false", holdProjection, { times: 1 });
   await page.route(
     "**/api/flows/42",
@@ -2351,7 +1955,7 @@ for (const query of ["", "is:active"]) {
   test(`Flow SSE moves a sibling despite late pages and replays after reconnect (filter: ${query || "all"})`, async ({
     page,
   }) => {
-    const selected = { ...flow, reason: "", next_condition: "", sources: [] };
+    const selected = flowItem({ reason: "", next_condition: "" });
     const sibling: FlowDetail = { ...selected, id: 43, title: "另一项任务" };
     await mockFlows(page, () => [selected, sibling]);
     const listReads: Record<string, string>[] = [];
@@ -2370,8 +1974,7 @@ for (const query of ["", "is:active"]) {
     });
     const frame = (n: number, name: string, payload: object, id = sibling.id) =>
       `id: ${n}\nevent: ${name}\ndata: ${JSON.stringify({ flow_id: id, payload })}\n\n`;
-    let reconnect!: () => void;
-    const disconnected = new Promise<void>((resolve) => (reconnect = resolve));
+    const { promise: disconnected, resolve: reconnect } = deferred();
     let connections = 0;
     await page.route("**/api/flow-events", async (route) => {
       if (++connections > 1) await disconnected;
@@ -2418,13 +2021,11 @@ test("detail reads synchronize sidebar and board without reloading the page", as
   page,
 }) => {
   // A worker can fail a Flow after the board loaded, before its detail is opened.
-  let current: FlowDetail = {
-    ...flow,
+  let current: FlowDetail = flowItem({
     phase: "running",
     reason: "正在执行",
     next_condition: "等待执行结果",
-    sources: [],
-  };
+  });
   const other = { ...current, id: 43, title: "仍在执行的 Flow" };
   await mockFlows(page, () => [current, other]);
   await page.goto("/#board");
@@ -2455,9 +2056,7 @@ test("detail reads synchronize sidebar and board without reloading the page", as
   await page.getByRole("tab", { name: "概览", exact: true }).click();
   await expect(page.locator(".task-facts")).toContainText("blocked / 受阻");
   expect(listReads).toEqual([]);
-  await page.screenshot({
-    path: "../../../.amp/in/artifacts/detail-board-sync-failed.png",
-  });
+  await shot(page, "detail-board-sync-failed");
 
   current = {
     ...current,
@@ -2486,9 +2085,7 @@ test("detail reads synchronize sidebar and board without reloading the page", as
   await expect(page.locator(".rail-group.phase-review .flow-tab")).toHaveText(
     updatedTitle,
   );
-  await page.screenshot({
-    path: "../../../.amp/in/artifacts/detail-board-sync-review.png",
-  });
+  await shot(page, "detail-board-sync-review");
   await page.getByRole("button", { name: "返回看板", exact: true }).click();
   await expect(page.locator(".column.phase-review .card")).toContainText(
     updatedTitle,
@@ -2504,10 +2101,7 @@ test("retry disables both commands until commit, then refreshes detail and board
 }) => {
   let current = blockedFlow;
   await mockFlows(page, () => [current]);
-  let finish = () => {};
-  const committed = new Promise<void>((resolve) => {
-    finish = resolve;
-  });
+  const { promise: committed, resolve: finish } = deferred();
   await page.route("**/api/flows/42/retry", async (route) => {
     expect(route.request().method()).toBe("POST");
     expect(route.request().headers()["content-type"]).toBe("application/json");
@@ -2562,9 +2156,7 @@ for (const [code, message] of [
   test(`retry failure explains ${code} without reporting success or resending`, async ({
     page,
   }) => {
-    await page.route("**/api/flows/42", (route) =>
-      route.fulfill({ json: blockedFlow }),
-    );
+    await mockJson(page, "**/api/flows/42", blockedFlow);
     let requests = 0;
     await page.route("**/api/flows/42/retry", (route) => {
       requests++;
@@ -2599,10 +2191,7 @@ for (const width of [1440, 390]) {
     };
     await mockFlows(page, () => [current]);
     let requests = 0;
-    let finish: () => void = () => {};
-    const committed = new Promise<void>((resolve) => {
-      finish = resolve;
-    });
+    const { promise: committed, resolve: finish } = deferred();
     await page.route("**/api/flows/42/archive", async (route) => {
       requests++;
       expect(route.request().method()).toBe("POST");
@@ -2636,8 +2225,7 @@ for (const width of [1440, 390]) {
     await archive.evaluate((el) => el.scrollIntoView({ block: "center" }));
     await archive.click({ trial: true });
     await expect(archive).toBeInViewport({ ratio: 1 });
-    await page.screenshot({
-      path: `../../../.amp/in/artifacts/flow-one-click-archive-${width}.png`,
+    await shot(page, `flow-one-click-archive-${width}`, {
       animations: "disabled",
     });
     await archive.click();
@@ -2707,13 +2295,8 @@ for (const width of [1440, 390]) {
       page.getByRole("option", { name: "Amp", exact: true }),
     ).toBeVisible();
     await page.getByRole("option", { name: "Amp", exact: true }).click();
-    await page.screenshot({
-      path: `${artifactRoot}/attempt-agent-reopen-${width}.png`,
-    });
-    let resume = () => {};
-    const resumed = new Promise<void>((resolve) => {
-      resume = resolve;
-    });
+    await shot(page, `attempt-agent-reopen-${width}`);
+    const { promise: resumed, resolve: resume } = deferred();
     await page.route("**/api/flows/42/resume", async (route) => {
       resumeRequests++;
       expect(route.request().method()).toBe("POST");
@@ -2776,8 +2359,7 @@ for (const width of [1440, 390]) {
         new Date("2026-10-18T12:00:00Z").toLocaleString(),
       ),
     );
-    await page.screenshot({
-      path: `${artifactRoot}/flow-execution-restarted-${width}.png`,
+    await shot(page, `flow-execution-restarted-${width}`, {
       animations: "disabled",
     });
     await expect(page).toHaveURL(
@@ -2851,37 +2433,28 @@ for (const action of ["archive", "resume"] as const) {
 test("a retry finishing after navigation cannot overwrite another flow", async ({
   page,
 }) => {
-  await page.route("**/api/flows/42", (route) =>
-    route.fulfill({ json: blockedFlow }),
-  );
-  await page.route("**/api/flows/43", (route) =>
-    route.fulfill({
-      json: {
-        ...flow,
-        id: 43,
-        title: "另一条 Flow",
-        reason: "正在执行",
-        next_condition: "等待结果",
-        sources: [],
-      },
+  await mockJson(page, "**/api/flows/42", blockedFlow);
+  await mockJson(
+    page,
+    "**/api/flows/43",
+    flowItem({
+      id: 43,
+      title: "另一条 Flow",
+      reason: "正在执行",
+      next_condition: "等待结果",
     }),
   );
-  let finish = () => {};
-  const committed = new Promise<void>((resolve) => {
-    finish = resolve;
-  });
+  const { promise: committed, resolve: finish } = deferred();
   await page.route("**/api/flows/42/retry", async (route) => {
     await committed;
     return route.fulfill({
-      json: {
-        ...flow,
+      json: flowItem({
         lifecycle: "queued",
         phase: "queued",
         state_version: 3,
         reason: "已重排",
         next_condition: "等待 Worker",
-        sources: [],
-      },
+      }),
     });
   });
   await page.goto("/#flow/42/overview");
@@ -2958,16 +2531,12 @@ test("overview sources explain sync progress separately from historical gaps", a
       limitations: [],
     },
   ];
-  await page.route("**/api/flows/42", (route) =>
-    route.fulfill({
-      json: {
-        ...flow,
-        reason: "正在验证",
-        next_condition: "等待验证结果",
-        sources,
-      },
-    }),
-  );
+  await mockJson(page, "**/api/flows/42", {
+    ...flow,
+    reason: "正在验证",
+    next_condition: "等待验证结果",
+    sources,
+  });
   await page.goto("/#flow/42/overview");
   const list = page.getByRole("list", { name: "数据来源明细" });
   const github = list.getByRole("listitem").filter({
@@ -2989,14 +2558,8 @@ test("overview sources explain sync progress separately from historical gaps", a
   for (const width of [1440, 390]) {
     await page.setViewportSize({ width, height: 1200 });
     await list.scrollIntoViewIfNeeded();
-    expect(
-      await page.evaluate(
-        () => document.documentElement.scrollWidth <= innerWidth,
-      ),
-    ).toBe(true);
-    await list.screenshot({
-      path: `../../../.amp/in/artifacts/source-list-${width}.png`,
-    });
+    await expectNoOverflow(page);
+    await shot(list, `source-list-${width}`);
   }
 });
 
@@ -3037,14 +2600,10 @@ test("conversation sources keep routine diagnostics collapsed and surface action
       limitations: ["thread_state_has_no_remote_change_timestamp"],
     },
   ];
-  await page.route("**/api/flows/42/activity?**", (route) =>
-    route.fulfill({
-      json: {
-        ...activityAfter(route.request().url(), [activity]),
-        sources,
-      },
-    }),
-  );
+  await mockActivity(page, (url) => ({
+    ...activityAfter(url.href, [activity]),
+    sources,
+  }));
   await page.goto("/#flow/42/conversation");
   const status = page.getByRole("region", { name: "会话数据状态" });
   const details = status.locator("details");
@@ -3067,9 +2626,7 @@ test("conversation sources keep routine diagnostics collapsed and surface action
     }),
   ).toBeVisible();
   await details.locator("summary").click();
-  await status.screenshot({
-    path: "../../../.amp/in/artifacts/closed-pr-sources-normal.png",
-  });
+  await shot(status, "closed-pr-sources-normal");
 
   sources = [
     ...sources,
@@ -3085,14 +2642,10 @@ test("conversation sources keep routine diagnostics collapsed and surface action
   await expect(warning).toContainText("Issue 时间线：来源返回了无法识别的数据");
   await expect(warning).not.toContainText("PR 提交记录");
   await expect(warning).not.toContainText("PR 评审讨论");
-  await warning.screenshot({
-    path: "../../../.amp/in/artifacts/closed-pr-sources-desktop.png",
-  });
+  await shot(warning, "closed-pr-sources-desktop");
   await page.setViewportSize({ width: 390, height: 844 });
   await expect(page.locator("body")).toHaveJSProperty("scrollWidth", 390);
-  await warning.screenshot({
-    path: "../../../.amp/in/artifacts/closed-pr-sources-mobile.png",
-  });
+  await shot(warning, "closed-pr-sources-mobile");
   await page.setViewportSize({ width: 1440, height: 900 });
   sources = [
     sources[0],
@@ -3101,9 +2654,7 @@ test("conversation sources keep routine diagnostics collapsed and surface action
   await refreshWorkspace(page);
   await expect(status.getByRole("status")).toHaveText("尚无执行会话");
   await expect(warning).toHaveCount(0);
-  await page.screenshot({
-    path: "../../../.amp/in/artifacts/sources-empty.png",
-  });
+  await shot(page, "sources-empty");
   sources = [sources[0], { ...sources[1], reason: "no_worker" }];
   await refreshWorkspace(page);
   await expect(status.getByRole("status")).toHaveText(
@@ -3115,24 +2666,15 @@ test("conversation sources keep routine diagnostics collapsed and surface action
   await refreshWorkspace(page);
   await expect(warning).toContainText("执行会话：会话读取超时");
   await expect(page.getByText("真实活动正文", { exact: true })).toBeVisible();
-  await page.screenshot({
-    path: "../../../.amp/in/artifacts/sources-warning.png",
-  });
+  await shot(page, "sources-warning");
   await details.locator("summary").click();
   await expect(
     status.getByText(historyExplanation, { exact: true }),
   ).toBeVisible();
   await expect(status.locator("time").first()).toHaveAttribute("datetime", now);
   await page.setViewportSize({ width: 390, height: 844 });
-  expect(
-    await page.evaluate(
-      () => document.documentElement.scrollWidth <= innerWidth,
-    ),
-  ).toBe(true);
-  await page.screenshot({
-    path: "../../../.amp/in/artifacts/sources-details-mobile.png",
-    fullPage: true,
-  });
+  await expectNoOverflow(page);
+  await shot(page, "sources-details-mobile", { fullPage: true });
 
   sources = sources.map((source) => ({
     ...source,
@@ -3168,19 +2710,7 @@ test("activity content hierarchy keeps provenance secondary and expandable", asy
     url: "https://example.test/issues/85",
     metadata: { issue_number: 85, repository: "b1indsight/agentflow" },
   };
-  await page.route("**/api/flows/42/activity?**", (route) =>
-    route.fulfill({
-      json: {
-        items: [description],
-        next_cursor: null,
-        has_more: false,
-        snapshot: 2,
-        total: 1,
-        sources: [],
-        changes: {},
-      },
-    }),
-  );
+  await mockActivity(page, [description]);
   await page.goto("/#flow/42/conversation");
   const message = page.locator("article[data-entry='comment-1']");
   const time = message.locator("time");
@@ -3281,14 +2811,10 @@ test("activity content hierarchy keeps provenance secondary and expandable", asy
   await expect(metadata).not.toBeVisible();
   await expectCornerIcon();
   await expectUnframedIcon();
-  await page.locator(".content").screenshot({
-    path: "../../../.amp/in/artifacts/activity-icons-aligned-desktop.png",
-  });
+  await shot(page.locator(".content"), "activity-icons-aligned-desktop");
   await toggle.hover();
   await expectUnframedIcon();
-  await page.locator(".content").screenshot({
-    path: "../../../.amp/in/artifacts/activity-icons-aligned-hover-desktop.png",
-  });
+  await shot(page.locator(".content"), "activity-icons-aligned-hover-desktop");
   await github.focus();
   await github.press("Tab");
   await expect(toggle).toBeFocused();
@@ -3301,9 +2827,10 @@ test("activity content hierarchy keeps provenance secondary and expandable", asy
     "stroke-width",
     "3px",
   );
-  await page.locator(".content").screenshot({
-    path: "../../../.amp/in/artifacts/activity-icons-aligned-details-desktop.png",
-  });
+  await shot(
+    page.locator(".content"),
+    "activity-icons-aligned-details-desktop",
+  );
   await toggle.press("Space");
   await expect(toggle).toHaveAttribute("aria-expanded", "false");
   await expect(metadata).not.toBeVisible();
@@ -3311,21 +2838,13 @@ test("activity content hierarchy keeps provenance secondary and expandable", asy
   await page.setViewportSize({ width: 390, height: 844 });
   await expectCornerIcon();
   await expectUnframedIcon();
-  await page.locator(".content").screenshot({
-    path: "../../../.amp/in/artifacts/activity-icons-aligned-mobile.png",
-  });
+  await shot(page.locator(".content"), "activity-icons-aligned-mobile");
   await toggle.click();
   await expect(metadata.getByLabel("文本")).toContainText("issue_number");
   await expectCornerIcon();
   await expectUnframedIcon();
-  expect(
-    await page.evaluate(
-      () => document.documentElement.scrollWidth <= innerWidth,
-    ),
-  ).toBe(true);
-  await page.locator(".content").screenshot({
-    path: "../../../.amp/in/artifacts/activity-icons-aligned-details-mobile.png",
-  });
+  await expectNoOverflow(page);
+  await shot(page.locator(".content"), "activity-icons-aligned-details-mobile");
   await page.getByRole("tab", { name: "概览" }).click();
   await page.getByRole("tab", { name: "会话" }).click();
   await expect(toggle).toHaveAttribute("aria-expanded", "true");
@@ -3338,10 +2857,7 @@ test("uses console DTOs and a collapsible edited hint with the previous-version 
 }) => {
   await page.goto("/");
   await expect(page.locator(".card[data-flow='42']").first()).toBeVisible();
-  await page.screenshot({
-    path: "../../../.amp/in/artifacts/console-board.png",
-    fullPage: true,
-  });
+  await shot(page, "console-board", { fullPage: true });
   await page.locator(".card[data-flow='42']").first().click();
   await expect(
     page.getByRole("heading", { name: "真实 DTO Flow" }),
@@ -3353,10 +2869,7 @@ test("uses console DTOs and a collapsible edited hint with the previous-version 
   await expect(page.getByRole("button", { name: "查看历史版本" })).toHaveCount(
     0,
   );
-  await page.screenshot({
-    path: "../../../.amp/in/artifacts/console-edited-collapsed.png",
-    fullPage: true,
-  });
+  await shot(page, "console-edited-collapsed", { fullPage: true });
   await edited.focus();
   await page.keyboard.press("Enter");
   const diff = page.getByRole("region", { name: "与上一版的差异" });
@@ -3374,36 +2887,20 @@ test("uses console DTOs and a collapsible edited hint with the previous-version 
         ),
       ),
   ).toBe(true);
-  await page.screenshot({
-    path: "../../../.amp/in/artifacts/console-edited-diff.png",
-    fullPage: true,
-  });
+  await shot(page, "console-edited-diff", { fullPage: true });
   await page.setViewportSize({ width: 390, height: 844 });
   await expect(diff).toBeVisible();
-  expect(
-    await page.evaluate(
-      () => document.documentElement.scrollWidth <= innerWidth,
-    ),
-  ).toBe(true);
-  await page.screenshot({
-    path: "../../../.amp/in/artifacts/console-edited-mobile.png",
-    fullPage: true,
-  });
+  await expectNoOverflow(page);
+  await shot(page, "console-edited-mobile", { fullPage: true });
   await edited.click();
   await expect(diff).toHaveCount(0);
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.getByRole("tab", { name: "概览" }).click();
   await expect(page.getByRole("heading", { name: "任务信息" })).toBeVisible();
-  await page.screenshot({
-    path: "../../../.amp/in/artifacts/console-overview.png",
-    fullPage: true,
-  });
+  await shot(page, "console-overview", { fullPage: true });
   await page.setViewportSize({ width: 390, height: 844 });
   await page.getByText("更新", { exact: true }).scrollIntoViewIfNeeded();
-  await page.screenshot({
-    path: "../../../.amp/in/artifacts/console-overview-times-mobile.png",
-    fullPage: true,
-  });
+  await shot(page, "console-overview-times-mobile", { fullPage: true });
 });
 
 test("reads a complete patch once and windows parsed rows without losing line numbers or text safety", async ({
@@ -3426,20 +2923,12 @@ test("reads a complete patch once and windows parsed rows without losing line nu
   ].join("\n");
   expect(text.length).toBeGreaterThan(16384);
   let requests = 0;
-  await page.route("**/api/flows/42/activity/content?**", async (route) => {
+  await mockContent(page, async (url, route) => {
     requests++;
-    const url = new URL(route.request().url());
     expect(url.searchParams.has("offset")).toBe(false);
     expect(url.searchParams.has("limit")).toBe(false);
     await route.fulfill({
-      json: {
-        key: activity.key,
-        version: 2,
-        previous_version: 1,
-        text,
-        next_offset: null,
-        total: text.length,
-      },
+      json: contentPage(activity.key, text, { previous_version: 1 }),
     });
   });
   await page.goto("/#flow/42/conversation");
@@ -3452,9 +2941,7 @@ test("reads a complete patch once and windows parsed rows without losing line nu
   expect(
     await diff.locator(".diff-window").evaluate((node) => node.clientHeight),
   ).toBeLessThanOrEqual(480);
-  await diff.screenshot({
-    path: "../../../.amp/in/artifacts/console-diff-long.png",
-  });
+  await shot(diff, "console-diff-long");
   for (let i = 0; i < 4; i++) {
     await next.click();
     expect(await diff.locator(".diff-line").count()).toBeLessThanOrEqual(200);
@@ -3487,8 +2974,8 @@ test("surfaces API failures without replacing existing UI", async ({
   page,
 }) => {
   const listReads: string[] = [];
-  await page.route("**/api/flows?**", (route) => {
-    listReads.push(new URL(route.request().url()).search);
+  await mockJson(page, "**/api/flows?**", (url, route) => {
+    listReads.push(url.search);
     if (listReads.length === 1)
       return route.fulfill({ status: 503, json: { detail: "服务暂不可用" } });
     return route.fallback();
@@ -3498,10 +2985,7 @@ test("surfaces API failures without replacing existing UI", async ({
     .getByRole("button", { name: "读取失败：服务暂不可用（重试）" })
     .first();
   await expect(retry).toBeVisible();
-  await page.screenshot({
-    path: "../../../.amp/in/artifacts/console-error.png",
-    fullPage: true,
-  });
+  await shot(page, "console-error", { fullPage: true });
   // Retrying from one column must restore the shared first page for every group.
   await retry.click();
   await expect(page.locator(".column.phase-running .card")).toHaveText(
@@ -3518,12 +3002,8 @@ for (const width of [1440, 390]) {
     // Leave enough unread messages for fast scrolling while the next page is delayed.
     await page.setViewportSize({ width, height: 900 });
     const cursors: string[] = [];
-    let releasePage!: () => void;
-    const pageGate = new Promise<void>((resolve) => {
-      releasePage = resolve;
-    });
-    await page.route("**/api/flows/42/activity?**", async (route) => {
-      const url = new URL(route.request().url());
+    const { promise: pageGate, resolve: releasePage } = deferred();
+    await mockActivity(page, async (url) => {
       expect(url.searchParams.has("refresh")).toBe(false);
       const cursor = url.searchParams.get("cursor");
       if (cursor) {
@@ -3531,34 +3011,24 @@ for (const width of [1440, 390]) {
         await pageGate;
       }
       const start = cursor ? 20 : 0;
-      return route.fulfill({
-        json: {
-          items: Array.from({ length: 20 }, (_, i) => {
-            const n = start + i;
-            const body = [
-              `会话正文 ${n}`,
-              ...Array.from(
-                { length: 3 + (n % 3) },
-                () => "下滑阅读时，后续消息会提前读取，当前内容保持稳定。",
-              ),
-            ].join("\n\n");
-            return {
-              ...activity,
-              key: `prefetch-${n}`,
-              author: n % 2 ? "assistant" : "owner",
-              body,
-              body_length: body.length,
-              previous_version: null,
-            };
-          }),
-          snapshot: 2,
-          total: 40,
-          next_cursor: cursor ? null : "page-2",
-          has_more: !cursor,
-          sources: [],
-          changes: {},
-        },
-      });
+      return singleActivityPage(
+        Array.from({ length: 20 }, (_, i) => {
+          const n = start + i;
+          const body = [
+            `会话正文 ${n}`,
+            ...Array.from(
+              { length: 3 + (n % 3) },
+              () => "下滑阅读时，后续消息会提前读取，当前内容保持稳定。",
+            ),
+          ].join("\n\n");
+          return activityItem({
+            key: `prefetch-${n}`,
+            author: n % 2 ? "assistant" : "owner",
+            body,
+          });
+        }),
+        { total: 40, has_more: !cursor, next_cursor: cursor ? null : "page-2" },
+      );
     });
     await page.goto("/#flow/42/conversation");
     const root = page.locator(".detail-body");
@@ -3614,9 +3084,7 @@ for (const width of [1440, 390]) {
       Math.max(...(await positions).map((top) => Math.abs(top - reading.top))),
     ).toBeLessThan(2);
     expect(cursors).toEqual(["page-2:null"]);
-    await page.screenshot({
-      path: `../../../.amp/in/artifacts/conversation-prefetch-${width}.png`,
-    });
+    await shot(page, `conversation-prefetch-${width}`);
   });
 }
 
@@ -3630,18 +3098,13 @@ test("jump to latest scrolls through replies as the current snapshot loads", asy
     body: [`回复 ${i}`, ...Array(8).fill("会话正文")].join("\n\n"),
   }));
   const cursors: string[] = [];
-  let release!: () => void;
-  const secondPage = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  await page.route("**/api/flows/42/activity?**", async (route) => {
-    const params = new URL(route.request().url()).searchParams;
+  const { promise: secondPage, resolve: release } = deferred();
+  await mockActivity(page, async (url) => {
+    const params = url.searchParams;
     const start = Number(params.get("cursor"));
     if (start) cursors.push(`${start}:${params.get("snapshot")}`);
     if (start === 20) await secondPage;
-    return route.fulfill({
-      json: activityPage(items.slice(start, start + 20), start, items.length),
-    });
+    return activityPage(items.slice(start, start + 20), start, items.length);
   });
   await page.goto("/#flow/42/conversation");
   const jump = page.getByRole("button", { name: "跳到最新回复" });
@@ -3671,9 +3134,7 @@ test("jump to latest scrolls through replies as the current snapshot loads", asy
     .poll(() => positions.evaluate((seen) => seen.size))
     .toBeGreaterThan(2);
   await expect.poll(() => cursors).toEqual(["20:null"]);
-  await page.screenshot({
-    path: "../../../.amp/in/artifacts/conversation-jump-pending.png",
-  });
+  await shot(page, "conversation-jump-pending");
   await page.emulateMedia({ reducedMotion: "reduce" });
   await expect(spinner).toHaveCSS("animation-name", "none");
   await page.emulateMedia({ reducedMotion: "no-preference" });
@@ -3692,23 +3153,20 @@ test("conversation keeps loading when fast pages extend the same collapsed tool 
   // Fast responses can batch busy=true/false into one render. Folded tools leave the sentinel in place.
   const items: ActivityItem[] = Array.from({ length: 61 }, (_, index) => {
     const body = index === 60 ? "工具活动之后的正文" : `工具记录 ${index}`;
-    return {
-      ...activity,
+    return activityItem({
       key: `fast-tool-${index}`,
       source: "worker",
       kind: index === 60 ? "message" : index % 2 ? "tool_result" : "tool_call",
       author: index % 2 ? "tool" : "assistant",
       title: "exec",
       body,
-      body_length: body.length,
-      previous_version: null,
       metadata: {
         attempt_id: 1,
         session_id: "fast-tools",
         session_generation: 0,
         call_id: `call-${Math.floor(index / 2)}`,
       },
-    };
+    });
   });
   const pages = Array.from({ length: 4 }, (_, index) =>
     activityPage(
@@ -3749,8 +3207,7 @@ test("large activity stays windowed, re-reads evicted pages, and refreshes expli
   const rereads: string[] = [],
     errors: string[] = [];
   page.on("pageerror", (e) => errors.push(e.message));
-  await page.route("**/api/flows/42/activity?**", async (route) => {
-    const url = new URL(route.request().url());
+  await mockActivity(page, async (url) => {
     if (url.searchParams.get("refresh") === "true") headSnapshot = 3;
     const snapshot = Number(url.searchParams.get("snapshot") ?? headSnapshot);
     const start = Number(url.searchParams.get("cursor") ?? 0);
@@ -3772,12 +3229,10 @@ test("large activity stays windowed, re-reads evicted pages, and refreshes expli
         body_length: `归档正文 ${start + i}`.length,
       }),
     );
-    return route.fulfill({
-      json: {
-        ...activityPage(items, start, total, snapshot),
-        changes: snapshot === 3 ? { edited: 1 } : {},
-      },
-    });
+    return {
+      ...activityPage(items, start, total, snapshot),
+      changes: snapshot === 3 ? { edited: 1 } : {},
+    };
   });
   await page.goto("/#flow/42/conversation");
   await expect(page.getByText("归档正文 0", { exact: true })).toBeVisible();
@@ -3846,57 +3301,49 @@ for (const scenario of [
     const tools = scenario !== "messages";
     const expanded = scenario === "expanded tool groups";
     const total = tools ? 180 : 320;
-    const errors: string[] = [];
-    page.on("pageerror", (error) => errors.push(error.message));
+    const errors = collectPageErrors(page);
     page.on("console", (message) => {
       if (message.type() === "error") errors.push(message.text());
     });
     await page.addInitScript(() => {
       window.addEventListener("error", (event) => console.error(event.message));
     });
-    await page.route("**/api/flows/42/activity?**", (route) => {
-      const start = Number(
-        new URL(route.request().url()).searchParams.get("cursor") ?? 0,
+    await mockActivity(page, (url) => {
+      const start = Number(url.searchParams.get("cursor") ?? 0);
+      return activityPage(
+        Array.from({ length: 20 }, (_, i) => {
+          const n = start + i;
+          const message = expanded ? n === 179 : n % 20 === 19;
+          const body =
+            n % 5 === 0
+              ? `第 ${n} 条消息\n\n\`\`\`text\n${"检查变高会话的阅读位置\n".repeat(3 + (n % 11))}\`\`\``
+              : `第 ${n} 条消息。${"向上滚动时保留正文阅读位置。".repeat(1 + (n % 4))}`;
+          return activityItem({
+            key: `steady-${n}`,
+            source: tools ? "worker" : activity.source,
+            kind: tools
+              ? message
+                ? "message"
+                : n % 2
+                  ? "tool_result"
+                  : "tool_call"
+              : activity.kind,
+            title: tools ? "exec" : activity.title,
+            author: tools && !message && n % 2 ? "tool" : "assistant",
+            body,
+            metadata: tools
+              ? {
+                  attempt_id: 1,
+                  session_id: "steady-tools",
+                  session_generation: 0,
+                  call_id: `call-${Math.floor(n / 2)}`,
+                }
+              : {},
+          });
+        }),
+        start,
+        total,
       );
-      return route.fulfill({
-        json: activityPage(
-          Array.from({ length: 20 }, (_, i) => {
-            const n = start + i;
-            const message = expanded ? n === 179 : n % 20 === 19;
-            const body =
-              n % 5 === 0
-                ? `第 ${n} 条消息\n\n\`\`\`text\n${"检查变高会话的阅读位置\n".repeat(3 + (n % 11))}\`\`\``
-                : `第 ${n} 条消息。${"向上滚动时保留正文阅读位置。".repeat(1 + (n % 4))}`;
-            return {
-              ...activity,
-              key: `steady-${n}`,
-              source: tools ? "worker" : activity.source,
-              kind: tools
-                ? message
-                  ? "message"
-                  : n % 2
-                    ? "tool_result"
-                    : "tool_call"
-                : activity.kind,
-              title: tools ? "exec" : activity.title,
-              author: tools && !message && n % 2 ? "tool" : "assistant",
-              body,
-              body_length: body.length,
-              previous_version: null,
-              metadata: tools
-                ? {
-                    attempt_id: 1,
-                    session_id: "steady-tools",
-                    session_generation: 0,
-                    call_id: `call-${Math.floor(n / 2)}`,
-                  }
-                : {},
-            };
-          }),
-          start,
-          total,
-        ),
-      });
     });
     await page.goto("/#flow/42/conversation");
     const root = page.locator(".detail-body");
@@ -4019,36 +3466,28 @@ test("height changes above, within and below the reading row preserve its top th
   page,
 }) => {
   // Unlike wheel-only checks, asymmetric expansion distinguishes anchoring from shifting by every height delta.
-  const errors: string[] = [];
-  page.on("pageerror", (error) => errors.push(error.message));
-  await page.route("**/api/flows/42/activity?**", (route) => {
-    const start = Number(
-      new URL(route.request().url()).searchParams.get("cursor") ?? 0,
+  const errors = collectPageErrors(page);
+  await mockActivity(page, (url) => {
+    const start = Number(url.searchParams.get("cursor") ?? 0);
+    return activityPage(
+      Array.from({ length: Math.min(20, 100 - start) }, (_, i) => {
+        const n = start + i;
+        const body = `高度校准正文 ${n}。${"保留稳定阅读位置。".repeat(3)}`;
+        return activityItem({
+          key: `resize-${n}`,
+          author: n % 2 ? "reviewer" : "owner",
+          body,
+          metadata: {
+            diagnostics: Array.from(
+              { length: 12 },
+              (_, i) => `${n}-${i} ${"完整来源信息。".repeat(4)}`,
+            ),
+          },
+        });
+      }),
+      start,
+      100,
     );
-    return route.fulfill({
-      json: activityPage(
-        Array.from({ length: Math.min(20, 100 - start) }, (_, i) => {
-          const n = start + i;
-          const body = `高度校准正文 ${n}。${"保留稳定阅读位置。".repeat(3)}`;
-          return {
-            ...activity,
-            key: `resize-${n}`,
-            author: n % 2 ? "reviewer" : "owner",
-            body,
-            body_length: body.length,
-            previous_version: null,
-            metadata: {
-              diagnostics: Array.from(
-                { length: 12 },
-                (_, i) => `${n}-${i} ${"完整来源信息。".repeat(4)}`,
-              ),
-            },
-          };
-        }),
-        start,
-        100,
-      ),
-    });
   });
   await page.goto("/#flow/42/conversation");
   const root = page.locator(".detail-body");
@@ -4101,14 +3540,11 @@ test("thread comments show archived code context automatically with optional lin
   const hunk =
     "@@ -94,2 +95,2 @@\n         self.gateway = gateway\n-        self.files = files\n+        self.files = self.gateway.files";
   const replies = [
-    {
-      ...activity,
+    activityItem({
       key: "inline-context",
       kind: "inline_comment",
       title: "",
       body: "runtime.files 在哪里被使用",
-      body_length: 20,
-      previous_version: null,
       metadata: {
         path: "app/controler/runtime.py",
         line: 196,
@@ -4116,7 +3552,7 @@ test("thread comments show archived code context automatically with optional lin
         code_excerpt: hunk,
         code_summary_truncated: false,
       },
-    },
+    }),
     {
       ...activity,
       key: "inline-truncated",
@@ -4147,33 +3583,29 @@ test("thread comments show archived code context automatically with optional lin
         code_summary_truncated: true,
       },
     },
-    {
-      ...activity,
+    activityItem({
       key: "inline-without-code",
       author: "long-github-reviewer-name-for-wrapping",
       deleted: true,
-      previous_version: null,
-    },
+    }),
   ];
-  await page.route("**/api/flows/42/activity?**", (route) => {
-    const parent = new URL(route.request().url()).searchParams.get("parent");
-    return route.fulfill({
-      json: activityPage(
-        parent
-          ? replies
-          : [
-              {
-                ...activity,
-                kind: "thread",
-                title: "",
-                body: "",
-                body_length: 0,
-              },
-            ],
-        0,
-        parent ? replies.length : 1,
-      ),
-    });
+  await mockActivity(page, (url) => {
+    const parent = url.searchParams.get("parent");
+    return activityPage(
+      parent
+        ? replies
+        : [
+            {
+              ...activity,
+              kind: "thread",
+              title: "",
+              body: "",
+              body_length: 0,
+            },
+          ],
+      0,
+      parent ? replies.length : 1,
+    );
   });
   await page.goto("/#flow/42/conversation");
   const contexts = page.getByRole("region", { name: "评审代码上下文" });
@@ -4264,12 +3696,11 @@ test("thread comments show archived code context automatically with optional lin
     expect(
       await diff.evaluate((node) => node.scrollWidth - node.clientWidth),
     ).toBeLessThanOrEqual(1);
-    await page.locator("[data-entry='comment-1']").screenshot({
-      path: `../../../.amp/in/artifacts/thread-context-bounded-${width}.png`,
-    });
-    await contexts.last().screenshot({
-      path: `../../../.amp/in/artifacts/thread-context-unlocated-${width}.png`,
-    });
+    await shot(
+      page.locator("[data-entry='comment-1']"),
+      `thread-context-bounded-${width}`,
+    );
+    await shot(contexts.last(), `thread-context-unlocated-${width}`);
   }
 });
 
@@ -4279,41 +3710,28 @@ test("thread replies and body continuation use the pinned snapshot and Unicode o
   const thread = { ...activity, kind: "thread", body: "😀", body_length: 3 };
   let bodyReads = 0;
   let replyReads = 0;
-  await page.route("**/api/flows/42/activity?**", async (route) => {
-    const url = new URL(route.request().url());
+  await mockActivity(page, async (url) => {
     const parent = url.searchParams.get("parent");
     if (parent) {
       replyReads++;
       expect(url.searchParams.get("snapshot")).toBe("2");
     }
-    return route.fulfill({
-      json: {
-        items: parent
-          ? [{ ...activity, key: "reply", body: "线程回复正文" }]
-          : [thread],
-        snapshot: 2,
-        total: 1,
-        has_more: false,
-        next_cursor: null,
-        sources: [],
-        changes: {},
-      },
-    });
+    return singleActivityPage(
+      parent ? [{ ...activity, key: "reply", body: "线程回复正文" }] : [thread],
+      { total: 1 },
+    );
   });
-  await page.route("**/api/flows/42/activity/content?**", (route) => {
+  await mockContent(page, (url) => {
     bodyReads++;
-    const url = new URL(route.request().url());
     expect(url.searchParams.get("offset")).toBe("1");
     expect(url.searchParams.get("version")).toBe("2");
-    return route.fulfill({
-      json: {
-        key: thread.key,
-        version: 2,
-        text: "后文",
-        next_offset: null,
-        total: 3,
-      },
-    });
+    return {
+      key: thread.key,
+      version: 2,
+      text: "后文",
+      next_offset: null,
+      total: 3,
+    };
   });
   await page.goto("/#flow/42/conversation");
   await expect(page.getByText("😀后文", { exact: true })).toBeVisible();
@@ -4333,10 +3751,7 @@ test("thread replies and body continuation use the pinned snapshot and Unicode o
   await expect(page.getByRole("dialog", { name: "Flow 导航" })).toBeVisible();
   await page.keyboard.press("Escape");
   await expect(page.getByRole("dialog")).toHaveCount(0);
-  await page.screenshot({
-    path: "../../../.amp/in/artifacts/console-mobile.png",
-    fullPage: true,
-  });
+  await shot(page, "console-mobile", { fullPage: true });
 });
 
 test("empty conversations stay cached until explicit refresh or page reload", async ({
@@ -4344,24 +3759,16 @@ test("empty conversations stay cached until explicit refresh or page reload", as
 }) => {
   let reads = 0;
   let snapshot = 0;
-  await page.route("**/api/flows/42/activity?**", (route) => {
+  await mockActivity(page, (url) => {
     reads++;
-    const url = new URL(route.request().url());
     if (
       url.searchParams.get("since") === "0" &&
       !url.searchParams.has("refresh")
     )
       snapshot = 2;
-    return route.fulfill({
-      json: {
-        items: snapshot ? [activity] : [],
-        snapshot,
-        total: snapshot ? 1 : 0,
-        next_cursor: null,
-        has_more: false,
-        sources: [],
-        changes: {},
-      },
+    return singleActivityPage(snapshot ? [activity] : [], {
+      snapshot: snapshot,
+      total: snapshot ? 1 : 0,
     });
   });
   await page.goto("/#flow/42/conversation");
@@ -4385,25 +3792,17 @@ test("returning to a cached flow keeps it resident when another flow is opened",
   page,
 }) => {
   const reads = new Map<number, number>();
-  await page.route(/\/api\/flows\/\d+$/, (route) => {
-    const id = Number(new URL(route.request().url()).pathname.split("/")[3]);
-    return route.fulfill({ json: { ...blockedFlow, id } });
+  await mockJson(page, /\/api\/flows\/\d+$/, (url) => {
+    const id = Number(url.pathname.split("/")[3]);
+    return { ...blockedFlow, id };
   });
-  await page.route(/\/api\/flows\/\d+\/activity\?/, (route) => {
-    const id = Number(new URL(route.request().url()).pathname.split("/")[3]);
+  await mockJson(page, /\/api\/flows\/\d+\/activity\?/, (url) => {
+    const id = Number(url.pathname.split("/")[3]);
     const body = `会话 ${id}`;
     reads.set(id, (reads.get(id) ?? 0) + 1);
-    return route.fulfill({
-      json: {
-        items: [{ ...activity, body, body_length: body.length }],
-        snapshot: 2,
-        total: 1,
-        next_cursor: null,
-        has_more: false,
-        sources: [],
-        changes: {},
-      },
-    });
+    return singleActivityPage([
+      { ...activity, body, body_length: body.length },
+    ]);
   });
   const visit = async (id: number) => {
     await page.evaluate((id) => {
@@ -4417,10 +3816,7 @@ test("returning to a cached flow keeps it resident when another flow is opened",
   const initialReads = new Map(reads);
   // Revisiting a Flow without fetching must still promote it ahead of less recently read Flows.
   // Hold the mutable detail request: its latency must not hide an already loaded conversation.
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => {
-    release = resolve;
-  });
+  const { promise: gate, resolve: release } = deferred();
   await page.route("**/api/flows/42", async (route) => {
     await gate;
     await route.fulfill({ json: { ...blockedFlow, id: 42 } });
@@ -4442,23 +3838,21 @@ test("an oversized refreshed conversation stays readable without retaining its o
   let snapshot = 2;
   // Large metadata lives in the items Map, so counting only JSON.stringify(state) would miss it.
   const largeMetadata = "x".repeat(8 * 1024 * 1024);
-  await page.route("**/api/flows/42/activity?**", (route) => {
+  await mockActivity(page, (url) => {
     reads++;
-    if (new URL(route.request().url()).searchParams.has("since")) snapshot = 3;
-    return route.fulfill({
-      json: activityAfter(
-        route.request().url(),
-        Array.from({ length: snapshot - 1 }, (_, i) => ({
-          ...activity,
-          key: `message-${i}`,
-          version: i + 2,
-          body: `快照 ${i + 2}`,
-          body_length: 4,
-          metadata: i ? { payload: largeMetadata } : {},
-        })),
-        snapshot,
-      ),
-    });
+    if (url.searchParams.has("since")) snapshot = 3;
+    return activityAfter(
+      url.href,
+      Array.from({ length: snapshot - 1 }, (_, i) => ({
+        ...activity,
+        key: `message-${i}`,
+        version: i + 2,
+        body: `快照 ${i + 2}`,
+        body_length: 4,
+        metadata: i ? { payload: largeMetadata } : {},
+      })),
+      snapshot,
+    );
   });
   await page.goto("/#flow/42/conversation");
   await expect(page.getByText("快照 2", { exact: true })).toBeVisible();
@@ -4478,8 +3872,7 @@ test("refresh resets reply cursors even when the thread version is unchanged", a
 }) => {
   let snapshot = 2;
   const reads: string[] = [];
-  await page.route("**/api/flows/42/activity?**", async (route) => {
-    const url = new URL(route.request().url());
+  await mockActivity(page, async (url, route) => {
     const parent = url.searchParams.get("parent");
     if (url.searchParams.get("refresh") === "true") snapshot = 3;
     if (parent) {
@@ -4491,31 +3884,23 @@ test("refresh resets reply cursors even when the thread version is unchanged", a
           status: 422,
           json: { detail: "cursor_invalid" },
         });
-      return route.fulfill({
-        json: {
-          items: [
-            {
-              ...activity,
-              key: `${cursor ? "next" : "reply"}-${pinned}`,
-              body: `快照 ${pinned}${cursor ? " 下一页" : ""} 回复`,
-            },
-          ],
+      return singleActivityPage(
+        [
+          {
+            ...activity,
+            key: `${cursor ? "next" : "reply"}-${pinned}`,
+            body: `快照 ${pinned}${cursor ? " 下一页" : ""} 回复`,
+          },
+        ],
+        {
           snapshot,
           total: 2,
           has_more: !cursor,
           next_cursor: cursor ? null : `reply-${pinned}`,
-          sources: [],
-          changes: {},
         },
-      });
+      );
     }
-    return route.fulfill({
-      json: activityAfter(
-        url.href,
-        [{ ...activity, kind: "thread" }],
-        snapshot,
-      ),
-    });
+    return activityAfter(url.href, [{ ...activity, kind: "thread" }], snapshot);
   });
   await page.goto("/#flow/42/conversation");
   await expect(page.getByText("快照 2 回复", { exact: true })).toBeVisible();
@@ -4546,30 +3931,22 @@ test("cached later-page errors retain a working retry after changing tabs", asyn
 }) => {
   const cursors: string[] = [];
   let failures = 1;
-  await page.route("**/api/flows/42/activity?**", async (route) => {
-    const url = new URL(route.request().url());
+  await mockActivity(page, async (url, route) => {
     const cursor = url.searchParams.get("cursor");
     if (cursor) {
       cursors.push(`${cursor}:${url.searchParams.get("snapshot")}`);
       if (failures-- > 0) return route.fulfill({ status: 502, body: "" });
     }
-    return route.fulfill({
-      json: {
-        items: [
-          {
-            ...activity,
-            key: cursor ? "later" : "first",
-            body: cursor ? "后页正文" : "首页正文",
-          },
-        ],
-        snapshot: 2,
-        total: 2,
-        has_more: !cursor,
-        next_cursor: cursor ? null : "page-2",
-        sources: [],
-        changes: {},
-      },
-    });
+    return singleActivityPage(
+      [
+        {
+          ...activity,
+          key: cursor ? "later" : "first",
+          body: cursor ? "后页正文" : "首页正文",
+        },
+      ],
+      { total: 2, has_more: !cursor, next_cursor: cursor ? null : "page-2" },
+    );
   });
   await page.goto("/#flow/42/conversation");
   const retry = page.getByRole("button", {
@@ -4593,54 +3970,35 @@ test("visible bodies append Unicode Markdown and retry from the failed offset", 
   const points = Array.from(body);
   const reads: number[] = [];
   let fail = true;
-  await page.route("**/api/flows/42/activity?**", (route) =>
-    route.fulfill({
-      json: {
-        items: [
-          {
-            ...activity,
-            previous_version: null,
-            body: points.slice(0, 2000).join(""),
-            body_length: points.length,
-          },
-        ],
-        snapshot: 2,
-        total: 1,
-        has_more: false,
-        next_cursor: null,
-        sources: [],
-        changes: {},
-      },
+  await mockActivity(page, [
+    activityItem({
+      body: points.slice(0, 2000).join(""),
+      body_length: points.length,
     }),
-  );
-  await page.route("**/api/flows/42/activity/content?**", (route) => {
-    const url = new URL(route.request().url());
+  ]);
+  await mockContent(page, (url, route) => {
     const offset = Number(url.searchParams.get("offset"));
     const limit = Number(url.searchParams.get("limit"));
     reads.push(offset);
     expect(url.searchParams.get("version")).toBe("2");
     if (fail) return route.fulfill({ status: 502, body: "" });
     const text = points.slice(offset, offset + limit).join("");
-    return route.fulfill({
-      json: {
-        key: activity.key,
-        version: 2,
-        text,
-        total: points.length,
-        next_offset:
-          offset + Array.from(text).length < points.length
-            ? offset + Array.from(text).length
-            : null,
-      },
-    });
+    return {
+      key: activity.key,
+      version: 2,
+      text,
+      total: points.length,
+      next_offset:
+        offset + Array.from(text).length < points.length
+          ? offset + Array.from(text).length
+          : null,
+    };
   });
   await page.goto("/#flow/42/conversation");
   const row = page.locator("[data-entry='comment-1']");
   await expect(row.getByRole("alert")).toBeVisible();
   await expect(row.locator(".message-body")).toHaveText(body.slice(0, 2000));
-  await row.getByRole("alert").screenshot({
-    path: "../../../.amp/in/artifacts/continuous-body-error.png",
-  });
+  await shot(row.getByRole("alert"), "continuous-body-error");
   fail = false;
   await row.getByRole("button", { name: "重试正文读取" }).click();
   await expect(row.locator(".message-body strong")).toHaveText(
@@ -4669,47 +4027,29 @@ test("file tool previews load continuously on desktop and mobile", async ({
   ).join("");
   const points = Array.from(body);
   const reads: number[] = [];
-  const errors: string[] = [];
-  page.on("pageerror", (error) => errors.push(error.message));
-  await page.route("**/api/flows/42/activity?**", (route) =>
-    route.fulfill({
-      json: {
-        items: [
-          {
-            ...activity,
-            kind: "tool_result",
-            source: "worker",
-            author: "tool",
-            title: "read_file",
-            previous_version: null,
-            body: points.slice(0, 2000).join(""),
-            body_length: points.length,
-          },
-        ],
-        snapshot: 2,
-        total: 1,
-        has_more: false,
-        next_cursor: null,
-        sources: [],
-        changes: {},
-      },
+  const errors = collectPageErrors(page);
+  await mockActivity(page, [
+    activityItem({
+      kind: "tool_result",
+      source: "worker",
+      author: "tool",
+      title: "read_file",
+      body: points.slice(0, 2000).join(""),
+      body_length: points.length,
     }),
-  );
-  await page.route("**/api/flows/42/activity/content?**", (route) => {
-    const url = new URL(route.request().url());
+  ]);
+  await mockContent(page, (url) => {
     const offset = Number(url.searchParams.get("offset"));
     const limit = Number(url.searchParams.get("limit"));
     reads.push(offset);
     expect(limit).toBe(8192);
-    return route.fulfill({
-      json: {
-        key: activity.key,
-        version: 2,
-        total: points.length,
-        text: points.slice(offset, offset + limit).join(""),
-        next_offset: offset + limit < points.length ? offset + limit : null,
-      },
-    });
+    return {
+      key: activity.key,
+      version: 2,
+      total: points.length,
+      text: points.slice(offset, offset + limit).join(""),
+      next_offset: offset + limit < points.length ? offset + limit : null,
+    };
   });
   await page.goto("/#flow/42/conversation");
   expect(reads).toEqual([]);
@@ -4718,9 +4058,7 @@ test("file tool previews load continuously on desktop and mobile", async ({
   const root = page.locator(".detail-body");
   await expect(row.locator("pre")).toHaveText(points.slice(0, 2000).join(""));
   expect(reads).toEqual([]);
-  await page.screenshot({
-    path: "../../../.amp/in/artifacts/file-preview-desktop.png",
-  });
+  await shot(page, "file-preview-desktop");
   await expect
     .poll(async () => {
       await root.evaluate((node) => {
@@ -4741,9 +4079,7 @@ test("file tool previews load continuously on desktop and mobile", async ({
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(
     390,
   );
-  await page.screenshot({
-    path: "../../../.amp/in/artifacts/file-preview-mobile.png",
-  });
+  await shot(page, "file-preview-mobile");
   await root.evaluate((node) => {
     node.scrollTop = 0;
   });
@@ -4772,52 +4108,27 @@ test("visible Markdown grows one review diff across reads without scrolling", as
   ].join("\n");
   const body = preview + "urn enabled\n```\n\n+ **普通列表**";
   const points = Array.from(body);
-  let resume!: () => void;
-  const delay = new Promise<void>((resolve) => {
-    resume = resolve;
-  });
-  await page.route("**/api/flows/42/activity?**", (route) =>
-    route.fulfill({
-      json: {
-        items: [
-          {
-            ...activity,
-            previous_version: null,
-            body: preview,
-            body_length: points.length,
-          },
-        ],
-        snapshot: 2,
-        total: 1,
-        has_more: false,
-        next_cursor: null,
-        sources: [],
-        changes: {},
-      },
-    }),
-  );
-  await page.route("**/api/flows/42/activity/content?**", async (route) => {
-    const url = new URL(route.request().url());
+  const { promise: delay, resolve: resume } = deferred();
+  await mockActivity(page, [
+    activityItem({ body: preview, body_length: points.length }),
+  ]);
+  await mockContent(page, async (url) => {
     const offset = Number(url.searchParams.get("offset"));
     const limit = Number(url.searchParams.get("limit"));
     await delay;
-    return route.fulfill({
-      json: {
-        key: activity.key,
-        version: 2,
-        total: points.length,
-        text: points.slice(offset, offset + limit).join(""),
-        next_offset: offset + limit < points.length ? offset + limit : null,
-      },
-    });
+    return {
+      key: activity.key,
+      version: 2,
+      total: points.length,
+      text: points.slice(offset, offset + limit).join(""),
+      next_offset: offset + limit < points.length ? offset + limit : null,
+    };
   });
   await page.goto("/#flow/42/conversation");
   const message = page.locator("[data-entry='comment-1'] .markdown-body");
   const inserts = message.locator(".diff-code-insert");
   await expect(inserts).toHaveText(["enabled = True"]);
-  await message.screenshot({
-    path: "../../../.amp/in/artifacts/review-diff-preview.png",
-  });
+  await shot(message, "review-diff-preview");
   resume();
   await expect(inserts).toHaveText(["enabled = True", "return enabled"]);
   await expect(message.locator(".diff-code-delete")).toHaveText(
@@ -4839,9 +4150,7 @@ test("visible Markdown grows one review diff across reads without scrolling", as
   await expect(message.locator("li")).toHaveText(["普通列表"]);
   for (const width of [1440, 390]) {
     await page.setViewportSize({ width, height: 900 });
-    await message.screenshot({
-      path: `../../../.amp/in/artifacts/review-diff-${width}.png`,
-    });
+    await shot(message, `review-diff-${width}`);
   }
 });
 
@@ -4868,26 +4177,7 @@ test("multi-file diff labels files and keeps oversized lines local to their rows
     "+enabled",
     "```",
   ].join("\n");
-  await page.route("**/api/flows/42/activity?**", (route) =>
-    route.fulfill({
-      json: {
-        items: [
-          {
-            ...activity,
-            body,
-            body_length: body.length,
-            previous_version: null,
-          },
-        ],
-        snapshot: 2,
-        total: 1,
-        has_more: false,
-        next_cursor: null,
-        sources: [],
-        changes: {},
-      },
-    }),
-  );
+  await mockActivity(page, [activityItem({ body })]);
   await page.goto("/#flow/42/conversation");
   const message = page.locator("[data-entry='comment-1'] .markdown-body");
   const files = message.getByLabel("版本差异", { exact: true });
@@ -4908,9 +4198,7 @@ test("multi-file diff labels files and keeps oversized lines local to their rows
   await expect(files.nth(1).locator(".diff-code-edit")).toHaveCount(0);
   for (const width of [1440, 390]) {
     await page.setViewportSize({ width, height: 900 });
-    await message.screenshot({
-      path: `../../../.amp/in/artifacts/multi-file-diff-${width}.png`,
-    });
+    await shot(message, `multi-file-diff-${width}`);
   }
 });
 
@@ -4961,9 +4249,7 @@ test("a Codex poll updates the original tool call in folded and expanded history
       call_id,
     },
   }));
-  await page.route("**/api/flows/42/activity?**", (route) =>
-    route.fulfill({ json: activityPage(items, 0, items.length) }),
-  );
+  await mockActivity(page, activityPage(items, 0, items.length));
   await page.goto("/#flow/42/conversation");
   const summary = page.locator("[data-activity-summary='cmd-0']");
   const label = "命令 31910 · 执行失败，退出码 1";
@@ -5000,9 +4286,7 @@ test("Codex command sessions render as historical snapshots", async ({
       body_length: body.length,
     };
   });
-  await page.route("**/api/flows/42/activity?**", (route) =>
-    route.fulfill({ json: activityPage(items, 0, items.length) }),
-  );
+  await mockActivity(page, activityPage(items, 0, items.length));
   await page.goto("/#flow/42/conversation");
   const rows = page.locator("article[data-entry^='session-']");
   await expect(rows.locator("dd")).toHaveText([
@@ -5029,9 +4313,7 @@ test("Codex environment status expands into fields", async ({ page }) => {
     body,
     body_length: body.length,
   };
-  await page.route("**/api/flows/42/activity?**", (route) =>
-    route.fulfill({ json: activityPage([item], 0, 1) }),
-  );
+  await mockActivity(page, activityPage([item], 0, 1));
   await page.goto("/#flow/42/conversation");
   const row = page.locator("article[data-entry='environment']");
   const toggle = row.getByRole("button", { name: "运行环境" });
@@ -5072,20 +4354,14 @@ test("paged revision context folds the current request with its history", async 
     body: prefix,
     body_length: prefix.length + tail.length,
   };
-  await page.route("**/api/flows/42/activity?**", (route) =>
-    route.fulfill({ json: activityPage([item], 0, 1) }),
-  );
-  await page.route("**/api/flows/42/activity/content?**", (route) =>
-    route.fulfill({
-      json: {
-        key: item.key,
-        version: item.version,
-        text: tail,
-        next_offset: null,
-        total: item.body_length,
-      },
-    }),
-  );
+  await mockActivity(page, activityPage([item], 0, 1));
+  await mockJson(page, "**/api/flows/42/activity/content?**", {
+    key: item.key,
+    version: item.version,
+    text: tail,
+    next_offset: null,
+    total: item.body_length,
+  });
   await page.goto("/#flow/42/conversation");
   const row = page.locator("article[data-entry='revision-prompt']");
   const request = row.getByText("请将本轮要求放在最后。");
@@ -5117,18 +4393,16 @@ test("consecutive authors share identity while conversation bodies render safe M
     session_id: "session-a",
     session_generation: 0,
   };
-  const message = (key: string, author: string, body: string) => ({
-    ...activity,
-    key,
-    source: "worker",
-    kind: "message",
-    title: "message",
-    author,
-    body,
-    body_length: Array.from(body).length,
-    previous_version: null,
-    metadata: context,
-  });
+  const message = (key: string, author: string, body: string) =>
+    activityItem({
+      key,
+      source: "worker",
+      kind: "message",
+      title: "message",
+      author,
+      body,
+      metadata: context,
+    });
   const command =
     "npm run build -- --example=" +
     "long-argument-".repeat(12) +
@@ -5177,18 +4451,12 @@ test("consecutive authors share identity while conversation bodies render safe M
       url: "https://example.test/comments/2",
     },
   ];
-  await page.route("**/api/flows/42/activity?**", (route) => {
-    const later = new URL(route.request().url()).searchParams.has("cursor");
-    return route.fulfill({
-      json: {
-        items: later ? items.slice(1) : items.slice(0, 1),
-        snapshot: 2,
-        total: items.length,
-        has_more: !later,
-        next_cursor: later ? null : "instructions",
-        sources: [],
-        changes: {},
-      },
+  await mockActivity(page, (url) => {
+    const later = url.searchParams.has("cursor");
+    return singleActivityPage(later ? items.slice(1) : items.slice(0, 1), {
+      total: items.length,
+      has_more: !later,
+      next_cursor: later ? null : "instructions",
     });
   });
   await page.goto("/#flow/42/conversation");
@@ -5229,8 +4497,7 @@ test("consecutive authors share identity while conversation bodies render safe M
     const a = await first.boundingBox();
     const b = await second.boundingBox();
     if (!a || !b) throw new Error("Developer messages are not mounted");
-    await page.screenshot({
-      path: `../../../.amp/in/artifacts/conversation-markdown-${name}.png`,
+    await shot(page, `conversation-markdown-${name}`, {
       clip: { x: a.x, y: a.y, width: a.width, height: b.y + b.height - a.y },
     });
   };
@@ -5264,19 +4531,14 @@ test("consecutive authors share identity while conversation bodies render safe M
       );
     }),
   ).toBe(true);
-  await code.screenshot({
-    path: "../../../.amp/in/artifacts/conversation-markdown-code-wrapped.png",
-  });
-  expect(
-    await page.evaluate(
-      () => document.documentElement.scrollWidth <= innerWidth,
-    ),
-  ).toBe(true);
+  await shot(code, "conversation-markdown-code-wrapped");
+  await expectNoOverflow(page);
   await first.getByLabel(/来源信息与查询定位/).click();
   await expect(first.getByLabel("文本")).toContainText("instructions-b");
-  await first.locator(".message-provenance").screenshot({
-    path: "../../../.amp/in/artifacts/conversation-markdown-provenance.png",
-  });
+  await shot(
+    first.locator(".message-provenance"),
+    "conversation-markdown-provenance",
+  );
 });
 
 test("conversation images load inline and fit the body on desktop and mobile", async ({
@@ -5317,9 +4579,9 @@ test("conversation images load inline and fit the body on desktop and mobile", a
       body: png,
     });
   });
-  await page.route("https://images.example.test/**", (route) => {
+  await mockJson(page, "https://images.example.test/**", (url, route) => {
     referrers.push(route.request().headers().referer);
-    const small = route.request().url().endsWith("small.svg");
+    const small = url.href.endsWith("small.svg");
     return route.fulfill({
       contentType: "image/svg+xml",
       // A plain illustration tests natural sizing without resembling a console button.
@@ -5328,29 +4590,9 @@ test("conversation images load inline and fit the body on desktop and mobile", a
         : '<svg xmlns="http://www.w3.org/2000/svg" width="1800" height="480"><rect width="100%" height="100%" rx="12" fill="#edf5ee"/><path d="M24 100h1752M24 200h1752M24 300h1752" stroke="#b7d7c1" stroke-width="3"/><text x="24" y="80" font-family="sans-serif" font-size="40" fill="#27653f">Conversation image · 1800 × 480</text></svg>',
     });
   });
-  await page.route("**/api/flows/42/activity?**", (route) =>
-    route.fulfill({
-      json: {
-        items: [
-          {
-            ...activity,
-            source: "worker",
-            kind: "message",
-            title: "message",
-            body,
-            body_length: Array.from(body).length,
-            previous_version: null,
-          },
-        ],
-        snapshot: 2,
-        total: 1,
-        has_more: false,
-        next_cursor: null,
-        sources: [],
-        changes: {},
-      },
-    }),
-  );
+  await mockActivity(page, [
+    activityItem({ source: "worker", kind: "message", title: "message", body }),
+  ]);
   await page.goto("/#flow/42/conversation");
   const row = page.locator("article[data-entry='comment-1']");
   const images = row.locator(".markdown-body img");
@@ -5400,13 +4642,8 @@ test("conversation images load inline and fit the body on desktop and mobile", a
         }),
       ).toBe(true);
     }
-    expect(
-      await page.evaluate(
-        () => document.documentElement.scrollWidth <= innerWidth,
-      ),
-    ).toBe(true);
-    await page.screenshot({
-      path: `../../../.amp/in/artifacts/conversation-images-no-controls-${width}.png`,
+    await expectNoOverflow(page);
+    await shot(page, `conversation-images-no-controls-${width}`, {
       fullPage: true,
     });
   }
@@ -5447,19 +4684,7 @@ test("footnotes navigate within their own message without replacing the conversa
           : null,
     };
   });
-  await page.route("**/api/flows/42/activity?**", (route) =>
-    route.fulfill({
-      json: {
-        items,
-        snapshot: 2,
-        total: items.length,
-        has_more: false,
-        next_cursor: null,
-        sources: [],
-        changes: {},
-      },
-    }),
-  );
+  await mockActivity(page, items);
   await page.goto("/#flow/42/conversation");
   for (const key of ["first", "second"]) {
     const body = page.locator(`article[data-entry='${key}'] .markdown-body`);
@@ -5505,26 +4730,7 @@ test("footnote labels cannot collide with repeated-reference suffixes", async ({
 }) => {
   // The second citation of `a` and the first citation of `a-2` previously shared an ID.
   const body = "A[^a] B[^a] C[^a-2]\n\n[^a]: 第一条脚注\n[^a-2]: 第二条脚注";
-  await page.route("**/api/flows/42/activity?**", (route) =>
-    route.fulfill({
-      json: {
-        items: [
-          {
-            ...activity,
-            previous_version: null,
-            body,
-            body_length: Array.from(body).length,
-          },
-        ],
-        snapshot: 2,
-        total: 1,
-        has_more: false,
-        next_cursor: null,
-        sources: [],
-        changes: {},
-      },
-    }),
-  );
+  await mockActivity(page, [activityItem({ body })]);
   await page.goto("/#flow/42/conversation");
   const message = page.locator(
     "article[data-entry='comment-1'] .markdown-body",
@@ -5556,15 +4762,12 @@ test("consecutive actor operations collapse across pages and sources without hid
   page,
 }) => {
   // A bot's Issue cross-reference and PR label can straddle pages; source changes must not split them.
-  const check = {
-    ...activity,
+  const check = activityItem({
     source: "commit.check_runs:head",
     kind: "check",
     author: "GitHub Actions",
     body: "",
-    body_length: 0,
-    previous_version: null,
-  };
+  });
   const checks = [
     ["Images", "publish", "skipped"],
     ["Operations validation", "recovery", "success"],
@@ -5588,15 +4791,12 @@ test("consecutive actor operations collapse across pages and sources without hid
       metadata: { workflow_name: workflow, status: "completed", conclusion },
     };
   });
-  const event = {
-    ...activity,
+  const event = activityItem({
     source: "pr.timeline",
     kind: "event",
     author: "b1indsight-bot[bot]",
     body: "",
-    body_length: 0,
-    previous_version: null,
-  };
+  });
   const items = [
     ...checks,
     {
@@ -5616,14 +4816,12 @@ test("consecutive actor operations collapse across pages and sources without hid
       url: "https://github.com/b1indsight/agentflow/pull/113",
       metadata: { event: "labeled", label: "flow:in-review" },
     },
-    {
-      ...activity,
+    activityItem({
       key: "message",
       source: check.source,
       author: check.author,
       occurred_at: "2026-10-24T21:02:33Z",
-      previous_version: null,
-    },
+    }),
     {
       ...checks[0],
       key: "after-message",
@@ -5636,18 +4834,12 @@ test("consecutive actor operations collapse across pages and sources without hid
       occurred_at: "2026-10-24T21:02:35Z",
     },
   ];
-  await page.route("**/api/flows/42/activity?**", (route) => {
-    const later = new URL(route.request().url()).searchParams.has("cursor");
-    return route.fulfill({
-      json: {
-        items: later ? items.slice(10) : items.slice(0, 10),
-        snapshot: 2,
-        total: items.length,
-        has_more: !later,
-        next_cursor: later ? null : "operations",
-        sources: [],
-        changes: {},
-      },
+  await mockActivity(page, (url) => {
+    const later = url.searchParams.has("cursor");
+    return singleActivityPage(later ? items.slice(10) : items.slice(0, 10), {
+      total: items.length,
+      has_more: !later,
+      next_cursor: later ? null : "operations",
     });
   });
   await page.goto("/#flow/42/conversation");
@@ -5680,9 +4872,10 @@ test("consecutive actor operations collapse across pages and sources without hid
     const viewport = page.viewportSize()!;
     // Element screenshots cannot capture content clipped by the shared scroll root.
     await page.setViewportSize({ ...viewport, height: 2000 });
-    await page.locator(".conversation-stream").screenshot({
-      path: `../../../.amp/in/artifacts/activity-operations-cross-source-${state}.png`,
-    });
+    await shot(
+      page.locator(".conversation-stream"),
+      `activity-operations-cross-source-${state}`,
+    );
     await page.setViewportSize(viewport);
   };
   await capture("desktop-collapsed");
@@ -5745,41 +4938,28 @@ test("consecutive actor operations collapse across pages and sources without hid
     page.getByText("cross-referenced", { exact: true }),
   ).toBeVisible();
   await capture("mobile-expanded");
-  expect(
-    await page.evaluate(
-      () => document.documentElement.scrollWidth <= innerWidth,
-    ),
-  ).toBe(true);
+  await expectNoOverflow(page);
 });
 
 test("assistant tools share one compact activity bar across pages without crossing turns", async ({
   page,
 }) => {
-  const errors: string[] = [];
-  page.on("pageerror", (error) => errors.push(error.message));
+  const errors = collectPageErrors(page);
   const context = {
     attempt_id: 1,
     session_id: "session-a",
     session_generation: 0,
   };
-  const worker = {
-    ...activity,
-    source: "worker",
-    previous_version: null,
-    metadata: context,
-  };
+  const worker = activityItem({ source: "worker", metadata: context });
   const items = [
-    {
-      ...activity,
+    activityItem({
       key: "label",
       source: "issue.timeline",
       kind: "event",
       title: "labeled",
       body: "",
-      body_length: 0,
-      previous_version: null,
       metadata: { event: "labeled", label: "flow" },
-    },
+    }),
     {
       ...worker,
       key: "message",
@@ -5888,18 +5068,12 @@ test("assistant tools share one compact activity bar across pages without crossi
       metadata: { ...context, call_id: "call-a" },
     },
   ];
-  await page.route("**/api/flows/42/activity?**", (route) => {
-    const later = new URL(route.request().url()).searchParams.has("cursor");
-    return route.fulfill({
-      json: {
-        items: later ? items.slice(4) : items.slice(0, 4),
-        snapshot: 2,
-        total: items.length,
-        has_more: !later,
-        next_cursor: later ? null : "tools",
-        sources: [],
-        changes: {},
-      },
+  await mockActivity(page, (url) => {
+    const later = url.searchParams.has("cursor");
+    return singleActivityPage(later ? items.slice(4) : items.slice(0, 4), {
+      total: items.length,
+      has_more: !later,
+      next_cursor: later ? null : "tools",
     });
   });
   await page.goto("/#flow/42/conversation");
@@ -5933,8 +5107,7 @@ test("assistant tools share one compact activity bar across pages without crossi
     const first = await page.locator("[data-entry='message']").boundingBox();
     const last = await page.locator("[data-entry='answer']").boundingBox();
     if (!first || !last) throw new Error("Assistant output is not mounted");
-    await page.screenshot({
-      path: `../../../.amp/in/artifacts/tool-bar-${name}.png`,
+    await shot(page, `tool-bar-${name}`, {
       clip: {
         x: first.x,
         y: first.y,
@@ -6040,64 +5213,48 @@ for (const kind of ["tool", "operation"] as const) {
     const errors: string[] = [],
       continuations: string[] = [];
     page.on("pageerror", (error) => errors.push(error.message));
-    await page.route("**/api/flows/42/activity?**", async (route) => {
-      const url = new URL(route.request().url());
+    await mockActivity(page, async (url) => {
       const start = Number(url.searchParams.get("cursor") ?? 0);
       if (start)
         continuations.push(`${start}:${url.searchParams.get("snapshot")}`);
-      return route.fulfill({
-        json: activityPage(
-          Array.from({ length: Math.min(20, 121 - start) }, (_, i) => {
-            const n = start + i;
-            if (n === 120) {
-              const body = "折叠记录之后的正文";
-              return {
-                ...activity,
-                key: "after-folded",
-                body,
-                body_length: body.length,
-                previous_version: null,
-              };
-            }
-            const body = kind === "tool" ? `折叠工具记录 ${n}` : "";
-            return {
-              ...activity,
-              key: `folded-${n}`,
-              source:
-                kind === "tool"
-                  ? "worker"
-                  : n % 2
-                    ? "pr.timeline"
-                    : "issue.timeline",
-              kind:
-                kind === "tool"
-                  ? n % 2
-                    ? "tool_result"
-                    : "tool_call"
-                  : "event",
-              author:
-                kind === "tool" ? (n % 2 ? "tool" : "assistant") : "bot[bot]",
-              title:
-                kind === "tool" ? (n % 2 ? "tool_result" : "exec") : "labeled",
-              occurred_at: new Date(Date.parse(now) + n * 1000).toISOString(),
-              body,
-              body_length: body.length,
-              previous_version: null,
-              metadata:
-                kind === "tool"
-                  ? {
-                      attempt_id: 1,
-                      session_id: "folded-history",
-                      session_generation: 0,
-                      call_id: `call-${Math.floor(n / 2)}`,
-                    }
-                  : { event: "labeled", label: `archive-${n}` },
-            };
-          }),
-          start,
-          121,
-        ),
-      });
+      return activityPage(
+        Array.from({ length: Math.min(20, 121 - start) }, (_, i) => {
+          const n = start + i;
+          if (n === 120) {
+            const body = "折叠记录之后的正文";
+            return activityItem({ key: "after-folded", body });
+          }
+          const body = kind === "tool" ? `折叠工具记录 ${n}` : "";
+          return activityItem({
+            key: `folded-${n}`,
+            source:
+              kind === "tool"
+                ? "worker"
+                : n % 2
+                  ? "pr.timeline"
+                  : "issue.timeline",
+            kind:
+              kind === "tool" ? (n % 2 ? "tool_result" : "tool_call") : "event",
+            author:
+              kind === "tool" ? (n % 2 ? "tool" : "assistant") : "bot[bot]",
+            title:
+              kind === "tool" ? (n % 2 ? "tool_result" : "exec") : "labeled",
+            occurred_at: new Date(Date.parse(now) + n * 1000).toISOString(),
+            body,
+            metadata:
+              kind === "tool"
+                ? {
+                    attempt_id: 1,
+                    session_id: "folded-history",
+                    session_generation: 0,
+                    call_id: `call-${Math.floor(n / 2)}`,
+                  }
+                : { event: "labeled", label: `archive-${n}` },
+          });
+        }),
+        start,
+        121,
+      );
     });
     await page.goto("/#flow/42/conversation");
     // No scroll, expansion or manual load is needed to reach the message after the folded run.
@@ -6133,8 +5290,7 @@ for (const change of [
     page,
   }) => {
     // Archive backfills can precede the output being read, and a stale first record can disappear.
-    const errors: string[] = [];
-    page.on("pageerror", (error) => errors.push(error.message));
+    const errors = collectPageErrors(page);
     const records = Array.from({ length: 52 }, (_, n) => {
       const unrelated = n >= 12 && n < 20;
       const main = n >= 20 && n < 36;
@@ -6190,8 +5346,7 @@ for (const change of [
       ...records.slice(removeFirst ? 21 : 20),
     ];
     let head = 2;
-    await page.route("**/api/flows/42/activity?**", (route) => {
-      const url = new URL(route.request().url());
+    await mockActivity(page, (url) => {
       if (url.searchParams.has("refresh")) head = 3;
       const snapshot = Number(url.searchParams.get("snapshot") ?? head);
       const items = snapshot === 3 ? refreshed : original;
@@ -6200,19 +5355,17 @@ for (const change of [
         ? items.findIndex((item) => item.occurred_at > cursor)
         : 0;
       const result = start < 0 ? [] : items.slice(start, start + 20);
-      return route.fulfill({
-        json: {
-          ...activityPage(
-            result.map((entry) => ({ ...entry, version: snapshot })),
-            start < 0 ? items.length : start,
-            items.length,
-            snapshot,
-          ),
-          next_cursor: result.at(-1)?.occurred_at ?? cursor,
-          changes:
-            snapshot === 3 ? { added: 5, removed: removeFirst ? 1 : 0 } : {},
-        },
-      });
+      return {
+        ...activityPage(
+          result.map((entry) => ({ ...entry, version: snapshot })),
+          start < 0 ? items.length : start,
+          items.length,
+          snapshot,
+        ),
+        next_cursor: result.at(-1)?.occurred_at ?? cursor,
+        changes:
+          snapshot === 3 ? { added: 5, removed: removeFirst ? 1 : 0 } : {},
+      };
     });
     await page.goto("/#flow/42/conversation");
     const root = page.locator(".detail-body");
@@ -6318,16 +5471,14 @@ for (const reading of [
   }) => {
     test.setTimeout(45000);
     // Leaving a long conversation folds its tools; restoring old pixels would land on unrelated later messages.
-    const errors: string[] = [];
-    page.on("pageerror", (error) => errors.push(error.message));
+    const errors = collectPageErrors(page);
     const tall = reading === "tall tool body";
     const records = Array.from({ length: 200 }, (_, n) => {
       const tool = n >= 90 && n < 110;
       const body = tool
         ? `重返工具正文 ${n}\n${"切换标签页后继续阅读同一位置。\n".repeat(tall && n === 96 ? 100 : 5)}`
         : `重返普通正文 ${n}。${"前后消息让折叠后的目标偏移仍然可达。".repeat(3)}`;
-      return {
-        ...activity,
+      return activityItem({
         key: `reentry-${n}`,
         source: tool ? "worker" : activity.source,
         kind: tool ? (n % 2 ? "tool_result" : "tool_call") : "comment",
@@ -6341,8 +5492,6 @@ for (const reading of [
         title: tool ? (n % 2 ? "tool_result" : "exec") : "评论",
         occurred_at: new Date(Date.parse(now) + n * 1000).toISOString(),
         body,
-        body_length: body.length,
-        previous_version: null,
         metadata: tool
           ? {
               attempt_id: 1,
@@ -6351,19 +5500,15 @@ for (const reading of [
               call_id: `call-${Math.floor(n / 2)}`,
             }
           : {},
-      };
-    });
-    await page.route("**/api/flows/42/activity?**", (route) => {
-      const start = Number(
-        new URL(route.request().url()).searchParams.get("cursor") ?? 0,
-      );
-      return route.fulfill({
-        json: activityPage(
-          records.slice(start, start + 20),
-          start,
-          records.length,
-        ),
       });
+    });
+    await mockActivity(page, (url) => {
+      const start = Number(url.searchParams.get("cursor") ?? 0);
+      return activityPage(
+        records.slice(start, start + 20),
+        start,
+        records.length,
+      );
     });
     await page.goto("/#flow/42/conversation");
     const root = page.locator(".detail-body");
@@ -6514,38 +5659,32 @@ test("long tool activity remains bounded and readable across virtual windows", a
   const errors: string[] = [],
     rereads: string[] = [];
   page.on("pageerror", (error) => errors.push(error.message));
-  await page.route("**/api/flows/42/activity?**", (route) => {
-    const url = new URL(route.request().url());
+  await mockActivity(page, (url) => {
     const start = Number(url.searchParams.get("cursor") ?? 0);
     rereads.push(`${start}:${url.searchParams.get("snapshot")}`);
-    return route.fulfill({
-      json: activityPage(
-        Array.from({ length: Math.min(20, 321 - start) }, (_, index) => {
-          const n = start + index;
-          const body = n === 320 ? "本次执行全部完成" : `工具记录 ${n}`;
-          return {
-            ...activity,
-            key: `tool-run-${n}`,
-            source: "worker",
-            author: n % 2 ? "tool" : "assistant",
-            kind: n === 320 ? "message" : n % 2 ? "tool_result" : "tool_call",
-            title: n === 320 ? "message" : n % 2 ? "tool_result" : "exec",
-            body,
-            body_length: body.length,
-            previous_version: null,
-            metadata: {
-              attempt_id: 1,
-              session_id: "long-tools",
-              session_generation: 0,
-              call_id: `call-${Math.floor(n / 2)}`,
-              archive_locator: `tool-source-${n}`,
-            },
-          };
-        }),
-        start,
-        321,
-      ),
-    });
+    return activityPage(
+      Array.from({ length: Math.min(20, 321 - start) }, (_, index) => {
+        const n = start + index;
+        const body = n === 320 ? "本次执行全部完成" : `工具记录 ${n}`;
+        return activityItem({
+          key: `tool-run-${n}`,
+          source: "worker",
+          author: n % 2 ? "tool" : "assistant",
+          kind: n === 320 ? "message" : n % 2 ? "tool_result" : "tool_call",
+          title: n === 320 ? "message" : n % 2 ? "tool_result" : "exec",
+          body,
+          metadata: {
+            attempt_id: 1,
+            session_id: "long-tools",
+            session_generation: 0,
+            call_id: `call-${Math.floor(n / 2)}`,
+            archive_locator: `tool-source-${n}`,
+          },
+        });
+      }),
+      start,
+      321,
+    );
   });
   await page.goto("/#flow/42/conversation");
   const root = page.locator(".detail-body");
@@ -6623,16 +5762,13 @@ for (const [expandedRows, width] of [
       const body = tool
         ? `工具正文 ${n}\n${"保持工具输出可读。\n".repeat(5)}`
         : `普通正文 ${n}。${"保留本行阅读位置。".repeat(5)}`;
-      return {
-        ...activity,
+      return activityItem({
         key: `visibility-${n}`,
         source: tool ? "worker" : activity.source,
         kind: tool ? (n % 2 ? "tool_result" : "tool_call") : "comment",
         author: tool ? (n % 2 ? "tool" : "assistant") : "owner",
         title: tool ? "exec" : "评论",
         body,
-        body_length: body.length,
-        previous_version: null,
         metadata: tool
           ? {
               attempt_id: 1,
@@ -6641,19 +5777,15 @@ for (const [expandedRows, width] of [
               call_id: `visibility-call-${Math.floor(n / 2)}`,
             }
           : {},
-      };
-    });
-    await page.route("**/api/flows/42/activity?**", (route) => {
-      const start = Number(
-        new URL(route.request().url()).searchParams.get("cursor") ?? 0,
-      );
-      return route.fulfill({
-        json: activityPage(
-          records.slice(start, start + 20),
-          start,
-          records.length,
-        ),
       });
+    });
+    await mockActivity(page, (url) => {
+      const start = Number(url.searchParams.get("cursor") ?? 0);
+      return activityPage(
+        records.slice(start, start + 20),
+        start,
+        records.length,
+      );
     });
     await page.goto("/#flow/42/conversation");
     const root = page.locator(".detail-body");
@@ -6746,36 +5878,24 @@ test("mobile detail keeps the status line and tabs in place while reading", asyn
 }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   const title = "修复会话正文分页、工具输出分组与手机详情阅读布局";
-  await page.route("**/api/flows/42", (route) =>
-    route.fulfill({
-      json: {
-        ...flow,
-        repo: "example/a-long-repository-name-that-overflows-the-mobile-header",
-        title,
-        reason: "正在验证",
-        next_condition: "等待验证完成",
-        sources: [],
-      },
+  await mockJson(
+    page,
+    "**/api/flows/42",
+    flowItem({
+      repo: "example/a-long-repository-name-that-overflows-the-mobile-header",
+      title,
+      reason: "正在验证",
+      next_condition: "等待验证完成",
     }),
   );
-  await page.route("**/api/flows/42/activity?**", (route) =>
-    route.fulfill({
-      json: {
-        items: Array.from({ length: 20 }, (_, i) => ({
-          ...activity,
-          key: `mobile-${i}`,
-          previous_version: null,
-          body: `第 ${i} 条会话内容`,
-          body_length: `第 ${i} 条会话内容`.length,
-        })),
-        snapshot: 2,
-        total: 20,
-        has_more: false,
-        next_cursor: null,
-        sources: [],
-        changes: {},
-      },
-    }),
+  await mockActivity(
+    page,
+    singleActivityPage(
+      Array.from({ length: 20 }, (_, i) =>
+        activityItem({ key: `mobile-${i}`, body: `第 ${i} 条会话内容` }),
+      ),
+      { total: 20 },
+    ),
   );
   await page.goto("/#flow/42/conversation");
   const head = page.locator(".detail-head");
@@ -6798,7 +5918,7 @@ test("mobile detail keeps the status line and tabs in place while reading", asyn
   });
   expect(await line.boundingBox()).toEqual(rect);
   await expect(head.getByRole("tablist")).toBeVisible();
-  await page.screenshot({ path: `${artifactRoot}/mobile-status-line.png` });
+  await shot(page, `mobile-status-line`);
   await page.route(
     "**/api/flows/42",
     (route) => route.fulfill({ status: 503 }),
@@ -6814,8 +5934,7 @@ test("mobile detail keeps the status line and tabs in place while reading", asyn
 test("detail Inbox combines manual work with pagination, navigation, filtering and refresh", async ({
   page,
 }) => {
-  const errors: string[] = [];
-  page.on("pageerror", (error) => errors.push(error.message));
+  const errors = collectPageErrors(page);
   let items: FlowDetail[] = [
     {
       ...blockedFlow,
@@ -6848,33 +5967,25 @@ test("detail Inbox combines manual work with pagination, navigation, filtering a
       lifecycle: "queued",
     },
   ];
-  await page.route("**/api/flows?**", (route) => {
-    const params = new URL(route.request().url()).searchParams;
+  await mockJson(page, "**/api/flows?**", (url) => {
+    const params = url.searchParams;
     const visible = items.filter(
       (item) =>
         params.get("q") !== "status:running" || item.phase === "running",
     );
-    const counts = {
-      queued: 0,
-      running: 0,
-      review: 0,
-      blocked: 0,
-      archived: 0,
-    };
+    const counts = countsOf();
     for (const item of visible) counts[item.phase]++;
     const phase = params.get("phase");
     const after = Number(params.get("cursor") ?? Infinity);
     const group = visible
       .filter((item) => (!phase || item.phase === phase) && item.id < after)
       .sort((a, b) => b.id - a.id);
-    return route.fulfill({
-      json: {
-        items: group.slice(0, 50),
-        counts,
-        next_cursor: group.length > 50 ? String(group[49].id) : null,
-        has_more: group.length > 50,
-      },
-    });
+    return {
+      items: group.slice(0, 50),
+      counts,
+      next_cursor: group.length > 50 ? String(group[49].id) : null,
+      has_more: group.length > 50,
+    };
   });
   await page.route(/\/api\/flows\/\d+$/, (route) =>
     route.fulfill({
@@ -6944,9 +6055,7 @@ test("detail Inbox combines manual work with pagination, navigation, filtering a
     }
   }
   await page.locator(".status-line").hover();
-  await page.screenshot({
-    path: "../../../.amp/in/artifacts/inbox-revision-desktop.png",
-  });
+  await shot(page, "inbox-revision-desktop");
   await inbox.getByRole("button", { name: /等待人工审核/ }).click();
   await expect(page).toHaveURL(/#flow\/41\/overview$/);
   await expect(
@@ -6963,14 +6072,8 @@ test("detail Inbox combines manual work with pagination, navigation, filtering a
   await page.getByRole("button", { name: "切换任务" }).click();
   await expect(page.getByRole("dialog", { name: "Flow 导航" })).toBeVisible();
   await expectEvenIconSpacing(railHead, 5);
-  await page.screenshot({
-    path: "../../../.amp/in/artifacts/inbox-revision-mobile.png",
-  });
-  expect(
-    await page.evaluate(
-      () => document.documentElement.scrollWidth <= innerWidth,
-    ),
-  ).toBe(true);
+  await shot(page, "inbox-revision-mobile");
+  await expectNoOverflow(page);
   await inbox.getByRole("button", { name: /等待归档处理/ }).click();
   await expect(page).toHaveURL(/#flow\/40\/conversation$/);
   await expect(page.getByRole("dialog")).toHaveCount(0);
@@ -6997,9 +6100,7 @@ test("detail Inbox combines manual work with pagination, navigation, filtering a
   await expect(firstField).toHaveCSS("border-top-width", "1px");
   for (let i = 0; i < 4; i++) await search.press("ArrowDown");
   await expect(firstField).toHaveAttribute("aria-selected", "true");
-  await dialog.screenshot({
-    path: `${artifactRoot}/detail-search-predictions-first.png`,
-  });
+  await shot(dialog, `detail-search-predictions-first`);
   await dialog.getByRole("option", { name: /执行状态/ }).click();
   await expect(search).toHaveValue("status:");
   await expect(options).toHaveCount(5);
@@ -7023,9 +6124,7 @@ test("detail Inbox combines manual work with pagination, navigation, filtering a
     expect(results.y + results.height).toBeLessThanOrEqual(
       bounds.y + bounds.height,
     );
-    await page.screenshot({
-      path: `${artifactRoot}/detail-search-dialog-${width}.png`,
-    });
+    await shot(page, `detail-search-dialog-${width}`);
   }
   await search.press("Enter");
   await expect(page).toHaveURL(/#flow\/46\/conversation$/);
@@ -7035,9 +6134,7 @@ test("detail Inbox combines manual work with pagination, navigation, filtering a
   await search.press("Enter");
   await expect(inbox.locator("summary")).toHaveText("Inbox0");
   await expect(inbox.getByText("当前筛选下暂无待人工处理的任务")).toBeVisible();
-  await page.screenshot({
-    path: "../../../.amp/in/artifacts/inbox-revision-empty.png",
-  });
+  await shot(page, "inbox-revision-empty");
   await openSearch.click();
   await dialog.getByRole("button", { name: "清空搜索条件" }).click();
   await search.press("Escape");
@@ -7061,26 +6158,21 @@ test("detail Inbox preserves partial results and distinguishes failed reads from
   page,
 }) => {
   let fail = true;
-  let release = () => {};
-  const loaded = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  const counts = { queued: 0, running: 49, review: 1, blocked: 1, archived: 0 };
-  await page.route("**/api/flows?**", async (route) => {
-    const params = new URL(route.request().url()).searchParams;
+  const { promise: loaded, resolve: release } = deferred();
+  const counts = countsOf({ running: 49, review: 1, blocked: 1 });
+  await mockJson(page, "**/api/flows?**", async (url, route) => {
+    const params = url.searchParams;
     // An older blocked Flow is outside the initial page of 50.
     if (!params.has("phase"))
-      return route.fulfill({
-        json: {
-          items: [
-            { ...flow, id: 92, phase: "review", title: "等待人工审核" },
-            ...Array.from({ length: 49 }, (_, i) => ({ ...flow, id: 91 - i })),
-          ],
-          counts,
-          next_cursor: "older",
-          has_more: true,
-        },
-      });
+      return {
+        items: [
+          { ...flow, id: 92, phase: "review", title: "等待人工审核" },
+          ...Array.from({ length: 49 }, (_, i) => ({ ...flow, id: 91 - i })),
+        ],
+        counts,
+        next_cursor: "older",
+        has_more: true,
+      };
     expect(Object.fromEntries(params)).toEqual({
       phase: "blocked",
       cursor: "older",
@@ -7089,14 +6181,7 @@ test("detail Inbox preserves partial results and distinguishes failed reads from
     if (fail)
       return route.fulfill({ status: 503, json: { detail: "暂时不可用" } });
     await loaded;
-    return route.fulfill({
-      json: {
-        items: [blockedFlow],
-        counts,
-        next_cursor: null,
-        has_more: false,
-      },
-    });
+    return flowsPage([blockedFlow], { counts: counts });
   });
   await page.goto("/#flow/42/overview");
   const inbox = page.locator(".rail-inbox");
@@ -7110,9 +6195,7 @@ test("detail Inbox preserves partial results and distinguishes failed reads from
   await expect(inbox.getByText("当前筛选下暂无待人工处理的任务")).toHaveCount(
     0,
   );
-  await page.screenshot({
-    path: "../../../.amp/in/artifacts/inbox-revision-error.png",
-  });
+  await shot(page, "inbox-revision-error");
   fail = false;
   await inbox.getByRole("button", { name: "重试读取受阻任务" }).click();
   await expect(inbox.getByRole("status")).toHaveText("正在加载受阻任务…");
@@ -7161,24 +6244,23 @@ for (const width of [1440, 390]) {
         badRequests.push(req.url());
     });
     const body = `已保存升级检查结果。[验证日志](${baseURL}/api/files/${"a".repeat(32)}#name=upgrade.log)`;
-    await page.route("**/api/flows/42/activity?**", (route) =>
-      route.fulfill({
-        json: activityPage(
-          [
-            {
-              ...activity,
-              source: "worker",
-              kind: "message",
-              title: "message",
-              author: "assistant",
-              body,
-              body_length: body.length,
-            },
-          ],
-          0,
-          1,
-        ),
-      }),
+    await mockActivity(
+      page,
+      activityPage(
+        [
+          {
+            ...activity,
+            source: "worker",
+            kind: "message",
+            title: "message",
+            author: "assistant",
+            body,
+            body_length: body.length,
+          },
+        ],
+        0,
+        1,
+      ),
     );
     await page.goto("/console/#flow/42/conversation");
     await expect(
@@ -7198,9 +6280,7 @@ for (const width of [1440, 390]) {
     await expect(
       page.getByRole("button", { name: /^(归档|重试|重新开工)$/ }),
     ).toHaveCount(0);
-    await page.screenshot({
-      path: `../../../.amp/in/artifacts/history-only-${width}.png`,
-    });
+    await shot(page, `history-only-${width}`);
     await expect(
       page.getByRole("button", { name: "创建新 Flow 继续" }),
     ).toHaveCount(0);
@@ -7217,8 +6297,7 @@ for (const width of [1440, 390]) {
     const title = "服务器生成：完善仓库分页";
     let posts = 0;
     let boardReads = 0;
-    let release!: () => void;
-    const gate = new Promise<void>((resolve) => (release = resolve));
+    const { promise: gate, resolve: release } = deferred();
     let created: FlowDetail = {
       ...blockedFlow,
       id: 91,
@@ -7236,43 +6315,28 @@ for (const width of [1440, 390]) {
       task_content: body,
       current_attempt_coding_agent: "agy",
     };
-    await page.route("**/api/settings/values/worker-agents", (route) =>
-      route.fulfill({
-        json: {
-          workers: [
-            {
-              worker_id: "worker-01",
-              coding_agent: "amp",
-              allowed_coding_agents: ["amp", "codex"],
-              default_coding_agent: "codex",
-            },
-          ],
+    await mockJson(page, "**/api/settings/values/worker-agents", {
+      workers: [
+        {
+          worker_id: "worker-01",
+          coding_agent: "amp",
+          allowed_coding_agents: ["amp", "codex"],
+          default_coding_agent: "codex",
         },
-      }),
-    );
+      ],
+    });
     await page.route("**/api/flows?**", (route) => {
       boardReads++;
       return route.fulfill({
-        json: {
-          items: [],
-          counts: { queued: 0, running: 0, review: 0, blocked: 0, archived: 0 },
-          has_more: false,
-          next_cursor: null,
-        },
+        json: flowsPage([], { counts: countsOf() }),
       });
     });
-    await page.route("**/api/flow-targets**", (route) =>
-      route.fulfill({
-        json: {
-          items: [{ repo: created.repo, installation_id: 71 }],
-          next_cursor: null,
-          has_more: false,
-        },
-      }),
+    await mockJson(
+      page,
+      "**/api/flow-targets**",
+      pageOf([{ repo: created.repo, installation_id: 71 }]),
     );
-    await page.route("**/api/flows/91", (route) =>
-      route.fulfill({ json: created }),
-    );
+    await mockJson(page, "**/api/flows/91", () => created);
     await page.route(/\/api\/flows$/, async (route) => {
       posts++;
       expect(route.request().postDataJSON()).toEqual({
@@ -7292,10 +6356,7 @@ for (const width of [1440, 390]) {
     await expect(trigger).toBeVisible();
     await expect(trigger).toHaveText("");
     await expect(trigger.locator("svg")).toHaveCount(1);
-    await page.screenshot({
-      path: `../../../.amp/in/artifacts/flow-create-board-${width}.png`,
-      animations: "disabled",
-    });
+    await shot(page, `flow-create-board-${width}`, { animations: "disabled" });
     await trigger.click();
     const dialog = page.getByRole("dialog", { name: "新建 Flow", exact: true });
     const project = dialog.getByLabel("Project（代码仓库）");
@@ -7315,9 +6376,7 @@ for (const width of [1440, 390]) {
     await expect(target).toBeVisible();
     await expect(target).toHaveCSS("font-size", "13px");
     await expect(project.getByRole("option")).toHaveText([created.repo]);
-    await page.screenshot({
-      path: `${artifactRoot}/flow-project-picker-${width}.png`,
-    });
+    await shot(page, `flow-project-picker-${width}`);
     await page.keyboard.press("Escape");
     await expect(project).toBeFocused();
     await project.click();
@@ -7330,9 +6389,7 @@ for (const width of [1440, 390]) {
     await expect(
       dialog.getByRole("option", { name: "Antigravity" }),
     ).toBeHidden();
-    await page.screenshot({
-      path: `${artifactRoot}/create-agent-closed-${width}.png`,
-    });
+    await shot(page, `create-agent-closed-${width}`);
     await agent.click();
     await expect(agent.getByRole("option")).toHaveText([
       "Codex",
@@ -7342,9 +6399,7 @@ for (const width of [1440, 390]) {
     await expect(
       dialog.getByRole("option", { name: "Antigravity" }),
     ).toBeVisible();
-    await page.screenshot({
-      path: `${artifactRoot}/create-agent-open-${width}.png`,
-    });
+    await shot(page, `create-agent-open-${width}`);
     await dialog.getByRole("option", { name: "Antigravity" }).click();
     const content = dialog.getByLabel("任务内容", { exact: true });
     // Browser paste normally normalizes CRLF; the submitted string must retain the clipboard bytes.
@@ -7415,10 +6470,7 @@ for (const width of [1440, 390]) {
     expect(
       await dialog.evaluate((node) => node.scrollWidth <= node.clientWidth),
     ).toBe(true);
-    await page.screenshot({
-      path: `${artifactRoot}/task-text-form-${width}.png`,
-      animations: "disabled",
-    });
+    await shot(page, `task-text-form-${width}`, { animations: "disabled" });
     const readsBefore = boardReads;
     await content.press(width === 390 ? "Meta+Enter" : "Control+Enter");
     await expect(
@@ -7436,8 +6488,7 @@ for (const width of [1440, 390]) {
     await page.keyboard.press("Escape");
     await expect(dialog).toBeVisible();
     expect(posts).toBe(1);
-    await page.screenshot({
-      path: `../../../.amp/in/artifacts/flow-create-pending-${width}.png`,
+    await shot(page, `flow-create-pending-${width}`, {
       animations: "disabled",
     });
     release();
@@ -7464,8 +6515,7 @@ for (const width of [1440, 390]) {
     );
     expect(boardReads).toBe(readsBefore);
     await expect(page.locator(".rail-scroll .flow-tab")).toHaveCount(0);
-    await page.screenshot({
-      path: `../../../.amp/in/artifacts/task-text-detail-pending-${width}.png`,
+    await shot(page, `task-text-detail-pending-${width}`, {
       animations: "disabled",
     });
     // A failed or still-pending inference leaves the same fallback; no client title is inferred.
@@ -7492,8 +6542,7 @@ for (const width of [1440, 390]) {
         .locator(".detail-body")
         .evaluate((node) => node.scrollWidth <= node.clientWidth),
     ).toBe(true);
-    await page.screenshot({
-      path: `../../../.amp/in/artifacts/task-text-detail-generated-${width}.png`,
+    await shot(page, `task-text-detail-generated-${width}`, {
       animations: "disabled",
     });
     await openWorkspaceActions(page);
@@ -7512,14 +6561,13 @@ for (const width of [1440, 390]) {
     page,
   }) => {
     await page.setViewportSize({ width, height: 900 });
-    let release!: () => void;
-    const gate = new Promise<void>((resolve) => (release = resolve));
+    const { promise: gate, resolve: release } = deferred();
     const cursors: (string | null)[] = [];
     let fail = true;
     let exhausted = false;
     let failReload = false;
-    await page.route("**/api/flow-targets**", async (route) => {
-      const cursor = new URL(route.request().url()).searchParams.get("cursor");
+    await mockJson(page, "**/api/flow-targets**", async (url, route) => {
+      const cursor = url.searchParams.get("cursor");
       cursors.push(cursor);
       if (cursors.length === 1) await gate;
       if (cursor === "next" && fail) {
@@ -7530,30 +6578,27 @@ for (const width of [1440, 390]) {
         failReload = false;
         return route.fulfill({ status: 503, json: { detail: "重新读取失败" } });
       }
-      return route.fulfill({
-        json: {
-          items:
-            exhausted || !cursor || cursor === "empty-middle"
-              ? []
-              : [
-                  {
-                    repo:
-                      cursor === "next" ? "fresh/repo" : "other/installation",
-                    installation_id: cursor === "next" ? 7 : 8,
-                  },
-                ],
-          next_cursor: exhausted
-            ? null
-            : !cursor
-              ? "next"
-              : cursor === "next"
-                ? "empty-middle"
-                : cursor === "empty-middle"
-                  ? "last"
-                  : null,
-          has_more: !exhausted && cursor !== "last",
-        },
-      });
+      return {
+        items:
+          exhausted || !cursor || cursor === "empty-middle"
+            ? []
+            : [
+                {
+                  repo: cursor === "next" ? "fresh/repo" : "other/installation",
+                  installation_id: cursor === "next" ? 7 : 8,
+                },
+              ],
+        next_cursor: exhausted
+          ? null
+          : !cursor
+            ? "next"
+            : cursor === "next"
+              ? "empty-middle"
+              : cursor === "empty-middle"
+                ? "last"
+                : null,
+        has_more: !exhausted && cursor !== "last",
+      };
     });
     await page.goto("/console/");
     await page.getByRole("button", { name: "新建 Flow", exact: true }).click();
@@ -7564,8 +6609,7 @@ for (const width of [1440, 390]) {
     const retry = dialog.getByRole("button", { name: "重试读取项目" });
     await expect(refresh).toHaveAttribute("aria-busy", "true");
     await expect(refresh).toBeDisabled();
-    await page.screenshot({
-      path: `../../../.amp/in/artifacts/flow-create-loading-${width}.png`,
+    await shot(page, `flow-create-loading-${width}`, {
       animations: "disabled",
     });
     release();
@@ -7573,8 +6617,7 @@ for (const width of [1440, 390]) {
     await dialog.getByRole("button", { name: "读取更多项目" }).click();
     await expect(retry).toHaveAttribute("title", /读取暂不可用/);
     await expect(retry).toHaveText("");
-    await page.screenshot({
-      path: `../../../.amp/in/artifacts/flow-create-read-error-${width}.png`,
+    await shot(page, `flow-create-read-error-${width}`, {
       animations: "disabled",
     });
     await dialog.getByRole("button", { name: "重试读取项目" }).click();
@@ -7582,8 +6625,7 @@ for (const width of [1440, 390]) {
       .getByLabel("Project（代码仓库）")
       .selectOption({ label: "fresh/repo" });
     await expect(more).toBeEnabled();
-    await page.screenshot({
-      path: `../../../.amp/in/artifacts/flow-create-partial-${width}.png`,
+    await shot(page, `flow-create-partial-${width}`, {
       animations: "disabled",
     });
     await dialog.getByRole("button", { name: "读取更多项目" }).click();
@@ -7615,10 +6657,7 @@ for (const width of [1440, 390]) {
     await expect(
       dialog.getByLabel("Project（代码仓库）").locator("option:checked"),
     ).toHaveText("fresh/repo");
-    await page.screenshot({
-      path: `../../../.amp/in/artifacts/flow-create-empty-${width}.png`,
-      animations: "disabled",
-    });
+    await shot(page, `flow-create-empty-${width}`, { animations: "disabled" });
   });
 }
 
@@ -7632,14 +6671,10 @@ for (const outcome of [
     page,
   }) => {
     let posts = 0;
-    await page.route("**/api/flow-targets**", (route) =>
-      route.fulfill({
-        json: {
-          items: [{ repo: "fresh/repo", installation_id: 7 }],
-          next_cursor: null,
-          has_more: false,
-        },
-      }),
+    await mockJson(
+      page,
+      "**/api/flow-targets**",
+      pageOf([{ repo: "fresh/repo", installation_id: 7 }]),
     );
     await page.route(/\/api\/flows$/, (route) => {
       posts++;
@@ -7690,8 +6725,7 @@ for (const outcome of [
       outcome === "refused" ? "refused" : `unknown-${outcome}`;
     for (const width of [1440, 390]) {
       await page.setViewportSize({ width, height: 900 });
-      await page.screenshot({
-        path: `../../../.amp/in/artifacts/flow-create-${screenshotState}-${width}.png`,
+      await shot(page, `flow-create-${screenshotState}-${width}`, {
         animations: "disabled",
       });
       expect(
@@ -7760,8 +6794,7 @@ test("direct Flow cards use Flow IDs for null titles and preserve PR and Issue i
     await expect(page.locator('[data-flow="94"] h2')).toHaveText("Flow #94");
     await expect(page.locator('[data-flow="42"] h2')).toHaveText("Flow #42");
     await expect(page.locator(".board-page")).not.toContainText("Issue #null");
-    await page.screenshot({
-      path: `../../../.amp/in/artifacts/task-text-fallback-cards-${width}.png`,
+    await shot(page, `task-text-fallback-cards-${width}`, {
       animations: "disabled",
     });
     // Inference can fill the title without a phase change; refreshing must update cached cards too.
@@ -7789,8 +6822,7 @@ test("direct Flow cards use Flow IDs for null titles and preserve PR and Issue i
     await expect(
       page.locator(".links").getByRole("link", { name: /Issue/ }),
     ).toHaveCount(0);
-    await page.screenshot({
-      path: `../../../.amp/in/artifacts/task-text-fallback-pr-${width}.png`,
+    await shot(page, `task-text-fallback-pr-${width}`, {
       animations: "disabled",
     });
     await page.goto("/console/#flow/42/overview");
@@ -7803,8 +6835,7 @@ test("direct Flow cards use Flow IDs for null titles and preserve PR and Issue i
     await expect(
       page.locator(".links").getByRole("link", { name: /Issue #85/ }),
     ).toBeVisible();
-    await page.screenshot({
-      path: `../../../.amp/in/artifacts/task-text-fallback-issue-${width}.png`,
+    await shot(page, `task-text-fallback-issue-${width}`, {
       animations: "disabled",
     });
   }
@@ -7816,8 +6847,7 @@ for (const width of [1440, 390]) {
   }) => {
     // Only image links are read before a file tab is explicitly opened.
     await page.setViewportSize({ width, height: 900 });
-    const errors: string[] = [];
-    page.on("pageerror", (error) => errors.push(error.message));
+    const errors = collectPageErrors(page);
     const ids = Array.from({ length: 7 }, (_, i) => String(i + 1).repeat(32));
     const paths = ids.map((id) => `/api/files/${id}`);
     const names = [
@@ -7840,18 +6870,18 @@ for (const width of [1440, 390]) {
       "[普通相对](../guide.md)",
       "脚注[^a]。\n\n[^a]: 本地脚注。",
     ].join("\n\n");
-    const items: ActivityItem[] = Array.from({ length: 18 }, (_, i) => ({
-      ...activity,
-      key: `file-message-${i}`,
-      source: "worker",
-      kind: "message",
-      author: i % 2 ? "assistant" : "user",
-      title: "message",
-      body: i === 4 ? body : `阅读位置 ${i}：前后的普通会话。\n\n第二段。`,
-      body_length: 0,
-      previous_version: null,
-      url: null,
-    }));
+    const items: ActivityItem[] = Array.from({ length: 18 }, (_, i) =>
+      activityItem({
+        key: `file-message-${i}`,
+        source: "worker",
+        kind: "message",
+        author: i % 2 ? "assistant" : "user",
+        title: "message",
+        body: i === 4 ? body : `阅读位置 ${i}：前后的普通会话。\n\n第二段。`,
+        body_length: 0,
+        url: null,
+      }),
+    );
     items.forEach((item) => (item.body_length = Array.from(item.body).length));
     const githubBody = `[GitHub文件路径](${paths[0]}) [GitHub相对](../pull/87)`;
     items[5] = {
@@ -7862,17 +6892,15 @@ for (const width of [1440, 390]) {
       body: githubBody,
       body_length: Array.from(githubBody).length,
     };
-    await page.route("**/api/flows/42/activity?**", (route) =>
-      route.fulfill({ json: activityPage(items, 0, items.length) }),
-    );
+    await mockActivity(page, activityPage(items, 0, items.length));
     let png = Buffer.alloc(0);
     let offline = true;
     const reads: string[] = [];
     const source =
       '<script>window.fileExecuted=true</script>\n<svg onload="alert(1)"/>\n# 源码\n' +
       "长代码".repeat(5000);
-    await page.route("**/api/files/*", (route) => {
-      const path = new URL(route.request().url()).pathname;
+    await mockJson(page, "**/api/files/*", (url, route) => {
+      const path = url.pathname;
       reads.push(path);
       if (path === paths[4] && offline)
         return route.fulfill({
@@ -7965,11 +6993,7 @@ for (const width of [1440, 390]) {
     await message.getByRole("link", { name: "源码", exact: true }).focus();
     const root = page.locator(".detail-body");
     const noOverflow = async () => {
-      expect(
-        await page.evaluate(
-          () => document.documentElement.scrollWidth <= innerWidth,
-        ),
-      ).toBe(true);
+      await expectNoOverflow(page);
       expect(
         await root.evaluate((node) => node.scrollWidth <= node.clientWidth),
       ).toBe(true);
@@ -8013,9 +7037,7 @@ for (const width of [1440, 390]) {
     await expect(numbers).toHaveCount(4);
     await expect(numbers.last()).toHaveAttribute("data-line-number", "4");
     await noOverflow();
-    await page.screenshot({
-      path: `../../../.amp/in/artifacts/numbered-file-long-${width}.png`,
-    });
+    await shot(page, `numbered-file-long-${width}`);
     const readsBeforeScroll = reads.length;
     await panel.getByLabel("文件源码", { exact: true }).evaluate((node) => {
       const root = node.closest("[data-scroll-root]")!;
@@ -8053,9 +7075,7 @@ for (const width of [1440, 390]) {
     await expect(image).toBeVisible();
     await expect(image).toHaveJSProperty("naturalWidth", 640);
     await noOverflow();
-    await page.screenshot({
-      path: `../../../.amp/in/artifacts/editor-file-image-${width}.png`,
-    });
+    await shot(page, `editor-file-image-${width}`);
     if (width === 1440) {
       // Exercise actual browser decoders, not just signature classification, for every allowed format.
       for (const mime of ["image/jpeg", "image/webp"]) {
@@ -8097,9 +7117,7 @@ for (const width of [1440, 390]) {
       panel.getByRole("link", { name: "下载原文件" }),
     ).toHaveAttribute("download", names[2]);
     await noOverflow();
-    await page.screenshot({
-      path: `../../../.amp/in/artifacts/editor-file-binary-${width}.png`,
-    });
+    await shot(page, `editor-file-binary-${width}`);
     await conversation();
     await open("伪装图片", 3);
     await expect(panel).toContainText("此二进制格式不支持预览");
@@ -8111,9 +7129,7 @@ for (const width of [1440, 390]) {
       0,
     );
     await noOverflow();
-    await page.screenshot({
-      path: `../../../.amp/in/artifacts/editor-file-error-${width}.png`,
-    });
+    await shot(page, `editor-file-error-${width}`);
     offline = false;
     await panel.getByRole("button", { name: "重试读取" }).click();
     await expect(page.getByLabel("文件源码", { exact: true })).toBeVisible();
@@ -8171,23 +7187,13 @@ for (const width of [1440, 390]) {
     const source = lines.join("\r\n") + "\r\n";
     const first = lines.slice(0, 200).join("\r\n") + "\r\n";
     let content = source;
-    await page.route("**/api/flows/42/activity?**", (route) =>
-      route.fulfill({
-        json: activityPage(
-          [
-            {
-              ...activity,
-              source: "worker",
-              kind: "message",
-              body,
-              body_length: body.length,
-              previous_version: null,
-            },
-          ],
-          0,
-          1,
-        ),
-      }),
+    await mockActivity(
+      page,
+      activityPage(
+        [activityItem({ source: "worker", kind: "message", body })],
+        0,
+        1,
+      ),
     );
     await page.route(`**/api/files/${id}`, (route) =>
       route.fulfill({ body: content }),
@@ -8227,9 +7233,7 @@ for (const width of [1440, 390]) {
       first,
     );
     await page.evaluate(() => window.getSelection()?.removeAllRanges());
-    await page.screenshot({
-      path: `../../../.amp/in/artifacts/numbered-file-code-${width}.png`,
-    });
+    await shot(page, `numbered-file-code-${width}`);
     await expect(
       page.getByRole("button", { name: /^(上一段|下一段)$/ }),
     ).toHaveCount(0);
@@ -8240,18 +7244,12 @@ for (const width of [1440, 390]) {
     await expect(numbers).toHaveCount(235);
     await expect(numbers.last()).toHaveAttribute("data-line-number", "235");
     expect(await preview.textContent()).toBe(source);
-    expect(
-      await page.evaluate(
-        () => document.documentElement.scrollWidth <= innerWidth,
-      ),
-    ).toBe(true);
+    await expectNoOverflow(page);
     expect(
       await fileRoot.evaluate((node) => node.scrollWidth <= node.clientWidth),
     ).toBe(true);
     await numbers.last().scrollIntoViewIfNeeded();
-    await page.screenshot({
-      path: `../../../.amp/in/artifacts/numbered-file-next-${width}.png`,
-    });
+    await shot(page, `numbered-file-next-${width}`);
     await fileRoot.evaluate((node) => (node.scrollTop = 0));
     await expect(numbers.first()).toBeInViewport();
     content = "";
@@ -8275,20 +7273,11 @@ async function mockEditorLinks(
         `[打开${i}](/api/files/${id}#name=${encodeURIComponent(names[i])})`,
     )
     .join("\n\n");
-  await page.route("**/api/flows/42/activity?**", (route) =>
-    route.fulfill({
-      json: activityAfter(route.request().url(), [
-        ...history,
-        {
-          ...activity,
-          source: "worker",
-          kind: "message",
-          body,
-          body_length: body.length,
-          previous_version: null,
-        },
-      ]),
-    }),
+  await mockActivity(page, (url) =>
+    activityAfter(url.href, [
+      ...history,
+      activityItem({ source: "worker", kind: "message", body }),
+    ]),
   );
 }
 
@@ -8302,15 +7291,7 @@ test("dragging the divider keeps both panes on their top text", async ({
     page,
     [id],
     ["notes.txt"],
-    [
-      {
-        ...activity,
-        key: "long",
-        body,
-        body_length: body.length,
-        previous_version: null,
-      },
-    ],
+    [activityItem({ key: "long", body })],
   );
   await page.route("**/api/files/*", (route) =>
     route.fulfill({ body: body + "\nmore".repeat(50) }),
@@ -8397,16 +7378,13 @@ test("drag a file tab into any visible detail column", async ({ page }) => {
     ".tab { color: navy; }",
     "# 阅读笔记\n\n拖动文件页签后，正文跟随页签显示。",
   ];
-  const history = Array.from({ length: 12 }, (_, i) => ({
-    ...activity,
-    key: `earlier-${i}`,
-    body: `先前的会话记录 ${i}`,
-    previous_version: null,
-  }));
+  const history = Array.from({ length: 12 }, (_, i) =>
+    activityItem({ key: `earlier-${i}`, body: `先前的会话记录 ${i}` }),
+  );
   await mockEditorLinks(page, ids, names, history);
   const reads: string[] = [];
-  await page.route("**/api/files/*", (route) => {
-    const id = route.request().url().slice(-32);
+  await mockJson(page, "**/api/files/*", (url, route) => {
+    const id = url.href.slice(-32);
     reads.push(id);
     return route.fulfill({ body: contents[ids.indexOf(id)] });
   });
@@ -8525,8 +7503,8 @@ for (const width of [1440, 390]) {
     const reads: string[] = [];
     const unchanged: string[] = [];
     let version = 1;
-    await page.route("**/api/files/*", (route) => {
-      const id = route.request().url().slice(-32);
+    await mockJson(page, "**/api/files/*", (url, route) => {
+      const id = url.href.slice(-32);
       reads.push(id);
       const revision = id === ids[1] ? version : 1;
       const headers = { ETag: `"${id}:${revision}"` };
@@ -8573,9 +7551,7 @@ for (const width of [1440, 390]) {
         .getByRole("tabpanel", { name: names[0] })
         .boundingBox();
       expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(preview!.x);
-      await page.screenshot({
-        path: "../../../.amp/in/artifacts/side-preview-two.png",
-      });
+      await shot(page, "side-preview-two");
       // Dragging the seam in the tab strip moves both the tabs and their panels.
       await resize(1200);
       const divider = page.getByRole("separator", { name: "调整第 1 栏宽度" });
@@ -8602,9 +7578,7 @@ for (const width of [1440, 390]) {
       const boxes = await Promise.all(bodies.map((body) => body.boundingBox()));
       expect(boxes[1]!.x).toBeGreaterThan(boxes[0]!.x + boxes[0]!.width);
       expect(boxes[2]!.x).toBeGreaterThan(boxes[1]!.x + boxes[1]!.width);
-      await page.screenshot({
-        path: "../../../.amp/in/artifacts/side-preview-three.png",
-      });
+      await shot(page, "side-preview-three");
       await link(2).click();
       await expect(source(0)).toBeInViewport();
       await expect(source(1)).toHaveCount(0);
@@ -8626,9 +7600,7 @@ for (const width of [1440, 390]) {
       await resize(959);
       await expect(source(0)).toHaveCount(0);
       await expect(link(0)).toBeInViewport();
-      await page.screenshot({
-        path: "../../../.amp/in/artifacts/side-preview-recovered-959.png",
-      });
+      await shot(page, "side-preview-recovered-959");
       await resize(1440);
       await expect(page.getByRole("tabpanel")).toHaveCount(1);
       await link(2).click();
@@ -8654,14 +7626,8 @@ for (const width of [1440, 390]) {
     await expect(
       page.getByRole("button", { name: `关闭 ${names[2]}`, exact: true }),
     ).toBeInViewport({ ratio: 1 });
-    expect(
-      await page.evaluate(
-        () => document.documentElement.scrollWidth <= innerWidth,
-      ),
-    ).toBe(true);
-    await page.screenshot({
-      path: `../../../.amp/in/artifacts/editor-file-tabs-${width}.png`,
-    });
+    await expectNoOverflow(page);
+    await shot(page, `editor-file-tabs-${width}`);
     // Open tabs keep the version already read, even if the Worker file changes.
     const initialReads = [...reads];
     version++;
@@ -8747,29 +7713,19 @@ for (const [extension, content] of [
     // Worker-authored files must not initiate requests using the console session.
     const requests: string[] = [];
     // CSP-blocked loads can emit request events but never reach routing.
-    await page.route("**/external.png", (route) => {
-      requests.push(route.request().url());
+    await mockJson(page, "**/external.png", (url, route) => {
+      requests.push(url.href);
       return route.abort();
     });
     const id = "d".repeat(32);
     const body = `[查看代码](/api/files/${id}#name=example.${extension})`;
-    await page.route("**/api/flows/42/activity?**", (route) =>
-      route.fulfill({
-        json: activityPage(
-          [
-            {
-              ...activity,
-              source: "worker",
-              kind: "message",
-              body,
-              body_length: body.length,
-              previous_version: null,
-            },
-          ],
-          0,
-          1,
-        ),
-      }),
+    await mockActivity(
+      page,
+      activityPage(
+        [activityItem({ source: "worker", kind: "message", body })],
+        0,
+        1,
+      ),
     );
     await page.route(`**/api/files/${id}`, (route) =>
       route.fulfill({ body: content }),
@@ -8816,28 +7772,15 @@ test("pending worker file reads survive switching tabs and cancel on close", asy
   const body = ids
     .map((id, i) => `[文件${i}](/api/files/${id}#name=file-${i})`)
     .join("\n\n");
-  await page.route("**/api/flows/42/activity?**", (route) =>
-    route.fulfill({
-      json: activityPage(
-        [
-          {
-            ...activity,
-            source: "worker",
-            kind: "message",
-            body,
-            body_length: body.length,
-            previous_version: null,
-          },
-        ],
-        0,
-        1,
-      ),
-    }),
+  await mockActivity(
+    page,
+    activityPage(
+      [activityItem({ source: "worker", kind: "message", body })],
+      0,
+      1,
+    ),
   );
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => {
-    release = resolve;
-  });
+  const { promise: gate, resolve: release } = deferred();
   let rereading = false;
   let pending = 0;
   let completed = 0;
@@ -8885,14 +7828,10 @@ test("pending worker file reads survive switching tabs and cancel on close", asy
 });
 
 async function createSidebarFlow(page: Page) {
-  await page.route("**/api/flow-targets**", (route) =>
-    route.fulfill({
-      json: {
-        items: [{ repo: flow.repo, installation_id: 7 }],
-        next_cursor: null,
-        has_more: false,
-      },
-    }),
+  await mockJson(
+    page,
+    "**/api/flow-targets**",
+    pageOf([{ repo: flow.repo, installation_id: 7 }]),
   );
   await page.getByRole("button", { name: "新建 Flow", exact: true }).click();
   const dialog = page.getByRole("dialog");
@@ -8935,39 +7874,33 @@ for (const pageFirst of [false, true]) {
         body: "retry: 60000\nevent: ready\ndata: {}\n\n",
       });
     });
-    let finishPage!: () => void;
-    const delayedPage = new Promise<void>((resolve) => (finishPage = resolve));
-    await page.route("**/api/flows?**", async (route) => {
-      const cursor = new URL(route.request().url()).searchParams.get("cursor");
+    const { promise: delayedPage, resolve: finishPage } = deferred();
+    await mockJson(page, "**/api/flows?**", async (url) => {
+      const cursor = url.searchParams.get("cursor");
       cursors.push(cursor);
       if (cursor === "second") await delayedPage;
       const next =
         cursor === null ? "second" : cursor === "second" ? "third" : null;
-      return route.fulfill({
-        json: {
-          items:
-            cursor === null
-              ? [flow]
-              : cursor === "second"
-                ? [
-                    {
-                      ...flow,
-                      id: 91,
-                      state_version: pageFirst ? 1 : created.state_version,
-                    },
-                    { ...flow, id: 41, title: "第二页" },
-                  ]
-                : [{ ...flow, id: 40, title: "第三页" }],
-          counts: { queued: 0, running: 3, review: 0, blocked: 0, archived: 0 },
-          next_cursor: next,
-          has_more: !!next,
-        },
-      });
+      return {
+        items:
+          cursor === null
+            ? [flow]
+            : cursor === "second"
+              ? [
+                  {
+                    ...flow,
+                    id: 91,
+                    state_version: pageFirst ? 1 : created.state_version,
+                  },
+                  { ...flow, id: 41, title: "第二页" },
+                ]
+              : [{ ...flow, id: 40, title: "第三页" }],
+        counts: countsOf({ running: 3 }),
+        next_cursor: next,
+        has_more: !!next,
+      };
     });
-    let finishDetail!: () => void;
-    const delayedDetail = new Promise<void>(
-      (resolve) => (finishDetail = resolve),
-    );
+    const { promise: delayedDetail, resolve: finishDetail } = deferred();
     await page.route("**/api/flows/91", async (route) => {
       detailReads++;
       await delayedDetail;
@@ -9044,12 +7977,9 @@ for (const incomplete of [
   }) => {
     // The old cursor excludes 91. Only the in-flight detail read can supply its card.
     const created = { ...blockedFlow, id: 91, title: "补全的任务" };
-    let finish!: () => void;
-    const delayed = new Promise<void>((resolve) => (finish = resolve));
+    const { promise: delayed, resolve: finish } = deferred();
     let reads = 0;
-    await page.route(/\/api\/flows$/, (route) =>
-      route.fulfill({ status: 201, json: { ...created, ...incomplete } }),
-    );
+    await mockJson(page, /\/api\/flows$/, { ...created, ...incomplete }, 201);
     await page.route("**/api/flows/91", async (route) => {
       reads++;
       await delayed;
@@ -9078,26 +8008,21 @@ test("creation is counted once when an overlapping first page already includes i
   // An initial snapshot can finish during POST with 50 newer matching IDs ahead of this Flow.
   const created = { ...blockedFlow, id: 91, title: "首屏以外" };
   const cursors: (string | null)[] = [];
-  let finish!: () => void;
-  const delayed = new Promise<void>((resolve) => (finish = resolve));
-  await page.route("**/api/flows?**", async (route) => {
-    const cursor = new URL(route.request().url()).searchParams.get("cursor");
+  const { promise: delayed, resolve: finish } = deferred();
+  await mockJson(page, "**/api/flows?**", async (url) => {
+    const cursor = url.searchParams.get("cursor");
     cursors.push(cursor);
     if (!cursor) await delayed;
-    return route.fulfill({
-      json: {
-        items: cursor
-          ? [created]
-          : Array.from({ length: 50 }, (_, i) => ({ ...flow, id: 141 - i })),
-        counts: { running: 50, queued: 0, review: 0, blocked: 1, archived: 0 },
-        next_cursor: cursor ? null : "below-92",
-        has_more: !cursor,
-      },
-    });
+    return {
+      items: cursor
+        ? [created]
+        : Array.from({ length: 50 }, (_, i) => ({ ...flow, id: 141 - i })),
+      counts: { running: 50, queued: 0, review: 0, blocked: 1, archived: 0 },
+      next_cursor: cursor ? null : "below-92",
+      has_more: !cursor,
+    };
   });
-  await page.route("**/api/flows/91", (route) =>
-    route.fulfill({ json: created }),
-  );
+  await mockJson(page, "**/api/flows/91", created);
   await page.route(/\/api\/flows$/, async (route) => {
     finish();
     await expect(page.locator(".rail-inbox .count")).toHaveText("1");

@@ -27,6 +27,18 @@ export class ApiError extends Error {
 }
 
 /** Same-origin API client. Responses are deliberately never replaced with fixtures. */
+/** Extract a structured error code from a failed API response without hiding the HTTP status. */
+export async function readApiError(response: Response): Promise<ApiError> {
+  let code = `请求失败 (${response.status})`;
+  try {
+    const body = (await response.json()) as { detail?: string };
+    if (typeof body.detail === "string" && body.detail) code = body.detail;
+  } catch {
+    // A proxy may return an empty error body; status remains actionable.
+  }
+  return new ApiError(code, response.status);
+}
+
 export async function api<T>(
   path: string,
   params: Record<string, string | number | boolean | null | undefined> = {},
@@ -43,18 +55,21 @@ export async function api<T>(
     cache: "no-store",
     signal,
   });
-  if (!response.ok) {
-    let code = `请求失败 (${response.status})`;
-    try {
-      const body = (await response.json()) as { detail?: string };
-      if (typeof body.detail === "string" && body.detail) code = body.detail;
-    } catch {
-      // A proxy may return an empty error body; status remains actionable.
-    }
-    throw new ApiError(code, response.status);
-  }
+  if (!response.ok) throw await readApiError(response);
   return response.json() as Promise<T>;
 }
+
+export const sendJson = <T>(
+  path: string,
+  method: "POST" | "PUT",
+  body: unknown,
+  signal?: AbortSignal,
+) =>
+  api<T>(path, {}, signal, {
+    method,
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
 
 function isNullableText(value: unknown): value is string | null {
   return value === null || typeof value === "string";
@@ -97,18 +112,18 @@ export async function workerAgentSettings(
     expected_default_coding_agent: CodingAgent | null;
   },
 ) {
-  const result = await api<{ workers: WorkerAgent[] }>(
-    settingPath("worker-agents"),
-    {},
-    signal,
-    change
-      ? {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(change),
-        }
-      : {},
-  );
+  const result = await (change
+    ? sendJson<{ workers: WorkerAgent[] }>(
+        settingPath("worker-agents"),
+        "PUT",
+        change,
+        signal,
+      )
+    : api<{ workers: WorkerAgent[] }>(
+        settingPath("worker-agents"),
+        {},
+        signal,
+      ));
   if (
     !Array.isArray(result?.workers) ||
     !result.workers.every(
@@ -191,15 +206,10 @@ export const updateSettings = async (
   },
 ) => {
   const saved = checkedSettings(
-    await api<CodingModelSettings>(
+    await sendJson<CodingModelSettings>(
       settingPath("coding-models"),
-      {},
-      undefined,
-      {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(request),
-      },
+      "PUT",
+      request,
     ),
   );
   if (
@@ -346,15 +356,11 @@ export const createFlow = async (
   files: File[] = [],
   codingAgent?: CodingAgent,
 ): Promise<CreatedFlow> => {
-  const flow = await api<Partial<FlowDetail>>("/api/flows", {}, undefined, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      ...target,
-      task_content: task,
-      coding_agent: codingAgent,
-      ...(await imagePayload(files)),
-    }),
+  const flow = await sendJson<Partial<FlowDetail>>("/api/flows", "POST", {
+    ...target,
+    task_content: task,
+    coding_agent: codingAgent,
+    ...(await imagePayload(files)),
   });
   // Without an ID the owner must verify the write before trying again.
   const summary = flowSummary(flow);
@@ -430,34 +436,22 @@ export function subscribeFlowEvents({
 export const getFlow = (id: number, signal?: AbortSignal, sync = true) =>
   api<FlowDetail>(`/api/flows/${id}`, sync ? {} : { sync: false }, signal);
 export const archiveFlow = (id: number, expectedAttemptId: number) =>
-  api<FlowDetail>(`/api/flows/${id}/archive`, {}, undefined, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      reason: "abandoned",
-      summary: "",
-      expected_attempt_id: expectedAttemptId,
-    }),
+  sendJson<FlowDetail>(`/api/flows/${id}/archive`, "POST", {
+    reason: "abandoned",
+    summary: "",
+    expected_attempt_id: expectedAttemptId,
   });
 export const resumeFlow = (
   id: number,
   expectedAttemptId: number,
   codingAgent?: CodingAgent,
 ) =>
-  api<FlowDetail>(`/api/flows/${id}/resume`, {}, undefined, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      expected_attempt_id: expectedAttemptId,
-      coding_agent: codingAgent,
-    }),
+  sendJson<FlowDetail>(`/api/flows/${id}/resume`, "POST", {
+    expected_attempt_id: expectedAttemptId,
+    coding_agent: codingAgent,
   });
 export const retryFlow = (id: number) =>
-  api<FlowDetail>(`/api/flows/${id}/retry`, {}, undefined, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: "{}",
-  });
+  sendJson<FlowDetail>(`/api/flows/${id}/retry`, "POST", {});
 
 export async function appendAgentTask(
   id: number,
@@ -466,20 +460,11 @@ export async function appendAgentTask(
   files: File[] = [],
 ) {
   try {
-    return await api<FlowDetail>(
-      `/api/flows/${id}/agent-tasks`,
-      {},
-      undefined,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          instruction,
-          request_id: requestId,
-          ...(await imagePayload(files)),
-        }),
-      },
-    );
+    return await sendJson<FlowDetail>(`/api/flows/${id}/agent-tasks`, "POST", {
+      instruction,
+      request_id: requestId,
+      ...(await imagePayload(files)),
+    });
   } catch (error) {
     if (error instanceof ApiError) {
       const refusals: Record<string, string> = {
