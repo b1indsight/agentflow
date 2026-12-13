@@ -7,7 +7,7 @@ import pytest
 from app.contracts.protocol import PROTOCOL_VERSION
 from app.controler.api import create_app
 from app.controler.workflow.service import ControlService
-from app.persistence.records import required
+from app.persistence.database import required
 from app.worker.amp import AmpCodingAgent, AmpProcessResult
 from tests.access import AccessIssuer
 from tests.test_conversation_history import SESSION, message, rollout

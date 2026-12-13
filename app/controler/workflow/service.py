@@ -32,13 +32,11 @@ from app.domain.models import (
     WorkerView,
 )
 from app.github import PullRequestMerge
-from app.persistence.activity import ActivityStore
-from app.persistence.agent_inputs import AgentInputStore
+from app.persistence.activity import ActivityStore, AgentInputStore
 from app.persistence.assignments import AssignmentStore
-from app.persistence.attempts import AttemptStore
 from app.persistence.console_sync import ConsoleSyncStore
 from app.persistence.database import Database
-from app.persistence.flows import FlowStore
+from app.persistence.flows import AttemptStore, FlowStore
 from app.persistence.jobs import JobStore
 from app.persistence.reconciliation import ReconcileStore
 from app.persistence.results import ResultStore

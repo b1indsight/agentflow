@@ -1,19 +1,30 @@
-"""Permanent collected versions and per-Flow committed reading snapshots."""
+"""Permanent collected versions, Flow ledger, inference notices, and browser agent inputs."""
 
 import hashlib
 import json
+import re
 from datetime import datetime
 from difflib import unified_diff
+from typing import Literal
 
 from psycopg.types.json import Jsonb
+from pydantic import Field
 
-from app.contracts.console import ActivityItem, ActivityPage, ConsoleFailure, ContentPage
+from app.contracts.console import (
+    ActivityItem,
+    ActivityPage,
+    ConsoleFailure,
+    ContentPage,
+    InferenceNotice,
+    InferenceNoticePage,
+)
+from app.contracts.input_images import image_ref
 from app.domain.flow_policy import ORIGIN_KINDS, FlowFact
+from app.domain.inference_models import InferenceSummary
+from app.domain.models import Flow
 from app.github.console import Observation
-from app.persistence.console import ConsoleStore
-from app.persistence.cursor import Cursor
-from app.persistence.records import Row
-from app.persistence.repository import Repository
+from app.persistence.console import ConsoleStore, Cursor, resolve_snapshot
+from app.persistence.database import LIVE_FLOW_SQL, Repository, Row
 
 _FLOW_FACT_TITLES = {
     "created": "Flow 创建",
@@ -98,6 +109,24 @@ _SELECT = (
 )
 
 
+def _escape_nul(item: Observation) -> Observation:
+    updates: dict[str, object] = {
+        field: value.replace("\0", "\\u0000")
+        for field in ("key", "source", "kind", "author", "title", "body", "url", "parent_key")
+        if isinstance(value := getattr(item, field), str)
+    }
+    updates["metadata"] = {
+        key.replace("\0", "\\u0000"): value.replace("\0", "\\u0000") if isinstance(value, str) else value
+        for key, value in item.metadata.items()
+    }
+    escaped = item.model_copy(update=updates)
+    if escaped != item:
+        escaped = escaped.model_copy(
+            update={"metadata": {**escaped.metadata, "unsupported_characters_escaped": True}},
+        )
+    return escaped
+
+
 class ActivityStore(Repository):
     """Serialize publication with its archive rows, without sequence/commit visibility gaps."""
 
@@ -124,11 +153,10 @@ class ActivityStore(Repository):
         """
         if attempt_id < 1 or kind not in _FLOW_FACT_TITLES:
             raise ValueError("invalid Flow activity identity")
-        with self._db.transaction() as tx, tx.connection() as connection:
-            head = connection.execute(
-                "SELECT activity_version FROM console_flows WHERE flow_id=%s FOR UPDATE",
-                (flow_id,),
-            ).fetchone()
+        with self._db.transaction() as tx:
+            head = tx.one(
+                "SELECT activity_version FROM console_flows WHERE flow_id=%s FOR UPDATE", (flow_id,),
+            )
             if head is None:
                 raise ConsoleFailure("flow_not_found", 404)
             if kind in _ATTEMPT_FACTS:
@@ -143,99 +171,68 @@ class ActivityStore(Repository):
                 occurred_at=occurred_at, updated_at=occurred_at, author="AgentFlow",
                 title=_FLOW_FACT_TITLES[kind], metadata=metadata,
             )
+            activity = ActivityStore(tx)
             if kind in _ATTEMPT_FACTS:
-                previous = ActivityStore(tx).flow_event(flow_id, attempt_id, kind)
+                previous = activity.flow_event(flow_id, attempt_id, kind)
                 if previous is not None:
                     # Compare immutable business evidence, not its presentation.
                     if previous.occurred_at != occurred_at or previous.metadata != metadata:
                         raise ValueError("conflicting immutable Flow activity")
                     return False
-            return ActivityStore(tx)._append(flow_id, item)
+            return activity._append(flow_id, item)
 
     def flow_facts(self, flow_id: int) -> list[FlowFact]:
         """Read the Flow ledger in replay order, skipping display and notice rows."""
-        with self._db.connection() as connection:
-            rows = connection.execute(
-                "SELECT kind,attempt_id,occurred_at,metadata FROM console_activity"
-                f" WHERE flow_id=%s AND source='flow' AND kind NOT IN {_NON_LEDGER_SQL}"
-                " ORDER BY version",
-                (flow_id,),
-            ).fetchall()
-        return [FlowFact.model_validate(row) for row in rows]
+        return self._db.all(
+            "SELECT kind,attempt_id,occurred_at,metadata FROM console_activity"
+            f" WHERE flow_id=%s AND source='flow' AND kind NOT IN {_NON_LEDGER_SQL} ORDER BY version",
+            (flow_id,), model=FlowFact,
+        )
 
     def flow_event(self, flow_id: int, attempt_id: int, kind: str) -> Observation | None:
         """Read original workflow evidence, never the folded conversation projection."""
-        with self._db.connection() as connection:
-            row = connection.execute(
-                "SELECT key,attempt_id,source,kind,occurred_at,updated_at,author,title,body,"
-                " url,parent_key,deleted,metadata FROM console_activity"
-                " WHERE flow_id=%s AND attempt_id=%s AND source='flow' AND kind=%s",
-                (flow_id, attempt_id, kind),
-            ).fetchone()
-        return Observation.model_validate(row) if row else None
+        return self._db.one(
+            "SELECT key,attempt_id,source,kind,occurred_at,updated_at,author,title,body,"
+            " url,parent_key,deleted,metadata FROM console_activity"
+            " WHERE flow_id=%s AND attempt_id=%s AND source='flow' AND kind=%s",
+            (flow_id, attempt_id, kind), model=Observation,
+        )
 
     def archived(self, flow_id: int, attempt_id: int) -> Observation | None:
         return self.flow_event(flow_id, attempt_id, "archive")
 
     def history(self, flow_id: int, attempt_id: int | None = None) -> list[ActivityItem]:
         """Read the Flow audit in version order, optionally scoped to one execution."""
-        with self._db.connection() as connection:
-            rows = connection.execute(
-                "SELECT key,version,attempt_id,source,kind,occurred_at,updated_at,observed_at,author,"
-                "title,body,length(body) AS body_length,url,parent_key,deleted,metadata,"
-                "FALSE AS prior FROM console_activity WHERE flow_id=%s AND source='flow'"
-                + (" AND attempt_id=%s" if attempt_id is not None else "") + " ORDER BY version",
-                (flow_id, attempt_id) if attempt_id is not None else (flow_id,),
-            ).fetchall()
-        return [ActivityItem.model_validate(row) for row in rows]
+        return self._db.all(
+            "SELECT key,version,attempt_id,source,kind,occurred_at,updated_at,observed_at,author,"
+            "title,body,length(body) AS body_length,url,parent_key,deleted,metadata,"
+            "FALSE AS prior FROM console_activity WHERE flow_id=%s AND source='flow'"
+            + (" AND attempt_id=%s" if attempt_id is not None else "") + " ORDER BY version",
+            (flow_id, attempt_id) if attempt_id is not None else (flow_id,),
+            model=ActivityItem,
+        )
 
     def _append(self, flow_id: int, item: Observation) -> bool:
         # PostgreSQL TEXT/JSONB cannot store NUL. Keep its visible escape and disclose
         # the encoding; hash the original so a literal escape is a different version.
         content = item.model_dump(mode="json", exclude={"source"})
-        escaped = item.model_copy(
-            update={
-                "key": item.key.replace("\0", "\\u0000"),
-                "source": item.source.replace("\0", "\\u0000"),
-                "kind": item.kind.replace("\0", "\\u0000"),
-                "author": item.author.replace("\0", "\\u0000"),
-                "title": item.title.replace("\0", "\\u0000"),
-                "body": item.body.replace("\0", "\\u0000"),
-                "url": item.url.replace("\0", "\\u0000") if item.url is not None else None,
-                "parent_key": item.parent_key.replace("\0", "\\u0000")
-                if item.parent_key is not None
-                else None,
-                "metadata": {
-                    key.replace("\0", "\\u0000"): value.replace("\0", "\\u0000")
-                    if isinstance(value, str)
-                    else value
-                    for key, value in item.metadata.items()
-                },
-            }
-        )
-        if escaped != item:
-            escaped = escaped.model_copy(
-                update={
-                    "metadata": {**escaped.metadata, "unsupported_characters_escaped": True},
-                }
-            )
-        item = escaped
-        with self._db.transaction() as tx, tx.connection() as connection:
-            row = connection.execute(
+        item = _escape_nul(item)
+        with self._db.transaction() as tx:
+            row = tx.one(
                 "SELECT c.activity_version,f.history_only FROM console_flows c"
-                " JOIN flows f ON f.id=c.flow_id WHERE c.flow_id=%s FOR UPDATE OF c", (flow_id,)
-            ).fetchone()
+                " JOIN flows f ON f.id=c.flow_id WHERE c.flow_id=%s FOR UPDATE OF c", (flow_id,),
+            )
             if row is None:
                 raise ConsoleFailure("flow_not_found", 404)
             if row["history_only"]:
                 if item.source == "flow":
                     raise ValueError("flow_read_only")
                 return False
-            previous = connection.execute(
+            previous = tx.one(
                 "SELECT parent_key,digest,attempt_id FROM console_activity"
                 " WHERE flow_id=%s AND key=%s ORDER BY version DESC LIMIT 1",
                 (flow_id, item.key),
-            ).fetchone()
+            )
             if previous and previous["attempt_id"] is not None:
                 if item.attempt_id is not None and item.attempt_id != previous["attempt_id"]:
                     raise ValueError("activity object cannot move to another Attempt")
@@ -244,49 +241,33 @@ class ActivityStore(Repository):
             if previous and previous["parent_key"] and item.parent_key is None:
                 item = item.model_copy(update={"parent_key": previous["parent_key"]})
                 content["parent_key"] = previous["parent_key"]
-            encoded = json.dumps(content, sort_keys=True, separators=(",", ":")).encode()
-            digest = hashlib.sha256(encoded).hexdigest()
+            digest = hashlib.sha256(
+                json.dumps(content, sort_keys=True, separators=(",", ":")).encode()
+            ).hexdigest()
             # Worker slots, thread resolution and check enrichment have no remote revision clock.
             # Keep A→B→A transitions; repeated reads of the current A are still idempotent.
             duplicate = (
-                (previous and previous["digest"] == digest)
+                bool(previous and previous["digest"] == digest)
                 if item.source == "worker" or item.kind in ("thread", "check")
-                else connection.execute(
+                else tx.exists(
                     "SELECT 1 FROM console_activity WHERE flow_id=%s AND key=%s AND digest=%s",
                     (flow_id, item.key, digest),
-                ).fetchone()
+                )
             )
             if duplicate:
                 return False
             version = row["activity_version"] + 1
-            connection.execute(
+            tx.exec(
                 "INSERT INTO console_activity(flow_id,version,attempt_id,key,source,kind,occurred_at,updated_at,"
                 "author,title,body,url,parent_key,deleted,metadata,digest)"
                 " VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
-                (
-                    flow_id,
-                    version,
-                    item.attempt_id,
-                    item.key,
-                    item.source,
-                    item.kind,
-                    item.occurred_at,
-                    item.updated_at,
-                    item.author,
-                    item.title,
-                    item.body,
-                    item.url,
-                    item.parent_key,
-                    item.deleted,
-                    Jsonb(item.metadata),
-                    digest,
-                ),
+                (flow_id, version, item.attempt_id, item.key, item.source, item.kind,
+                 item.occurred_at, item.updated_at, item.author, item.title, item.body,
+                 item.url, item.parent_key, item.deleted, Jsonb(item.metadata), digest),
             )
-            connection.execute(
-                "UPDATE console_flows SET activity_version=%s WHERE flow_id=%s", (version, flow_id)
-            )
+            tx.exec("UPDATE console_flows SET activity_version=%s WHERE flow_id=%s", (version, flow_id))
             if item.source == "issue.description" and not item.deleted:
-                connection.execute(
+                tx.exec(
                     "UPDATE console_flows SET state_version=state_version+CASE WHEN title IS DISTINCT FROM %s"
                     " THEN 1 ELSE 0 END,title=%s,title_updated_at=%s"
                     " WHERE flow_id=%s AND (title_updated_at IS NULL OR title_updated_at<=%s)",
@@ -295,12 +276,11 @@ class ActivityStore(Repository):
         return True
 
     def _head(self, flow_id: int) -> Row:
-        with self._db.connection() as connection:
-            row = connection.execute(
-                "SELECT activity_version,(facts->>'created_at')::timestamptz AS created_at"
-                " FROM console_flows WHERE flow_id=%s",
-                (flow_id,),
-            ).fetchone()
+        row = self._db.one(
+            "SELECT activity_version,(facts->>'created_at')::timestamptz AS created_at"
+            " FROM console_flows WHERE flow_id=%s",
+            (flow_id,),
+        )
         if row is None:
             raise ConsoleFailure("flow_not_found", 404)
         return row
@@ -318,54 +298,30 @@ class ActivityStore(Repository):
         """Read after a position at the requested (or latest) watermark; replies stay pinned."""
         head = self._head(flow_id)
         position = ActivityCursor.decode(cursor) if cursor else None
-        if position:
-            if (
-                position.flow != flow_id
-                or position.parent != parent
-                or position.versions is not None
-                or (parent is not None and snapshot is not None and snapshot != position.snapshot)
-            ):
-                raise ConsoleFailure("cursor_invalid")
-            if parent is not None:
-                snapshot = position.snapshot
-        if snapshot is None:
-            snapshot = head["activity_version"]
-        if (
-            not 0 <= snapshot <= head["activity_version"]
-            or since is not None
-            and not 0 <= since <= snapshot
-        ):
-            raise ConsoleFailure("snapshot_invalid")
+        if position and (position.flow != flow_id or position.parent != parent or position.versions is not None):
+            raise ConsoleFailure("cursor_invalid")
+        snapshot = resolve_snapshot(
+            head["activity_version"], snapshot, position.snapshot if position else None,
+            pin_snapshot=parent is not None, since=since,
+        )
         prefix = (
             "WITH latest AS (SELECT DISTINCT ON (key) * FROM console_activity"
-            " WHERE flow_id=%s AND version<=%s AND source!='flow'"
-            f" {_LATEST_ORDER}) "
+            f" WHERE flow_id=%s AND version<=%s AND source!='flow' {_LATEST_ORDER}) "
         )
+        # Top-level cached intervals use the same UTF-8 key ordering in the browser.
+        order = 'occurred_at,key COLLATE "C"' if parent is None else "occurred_at,key"
+        after = f" AND ({order})>(%s,%s)" if position else ""
         with self._db.connection() as connection:
             count = connection.execute(
-                prefix
-                + "SELECT count(*) AS n FROM latest WHERE parent_key IS NOT DISTINCT FROM %s",
+                prefix + "SELECT count(*) AS n FROM latest WHERE parent_key IS NOT DISTINCT FROM %s",
                 (flow_id, snapshot, parent),
             ).fetchone()
             assert count is not None
-            # Top-level cached intervals use the same UTF-8 key ordering in the browser.
-            order = 'occurred_at,key COLLATE "C"' if parent is None else 'occurred_at,key'
-            after = f" AND ({order})>(%s,%s)" if position else ""
             rows = connection.execute(
-                prefix
-                + "SELECT "
-                + _SELECT
-                + " FROM latest current WHERE parent_key IS NOT DISTINCT FROM %s"
-                + after
-                + f" ORDER BY {order} LIMIT %s",
-                (
-                    flow_id,
-                    snapshot,
-                    head["created_at"],
-                    parent,
-                    *((position.time, position.key) if position else ()),
-                    limit + 1,
-                ),
+                f"{prefix}SELECT {_SELECT} FROM latest current WHERE parent_key IS NOT DISTINCT FROM %s"
+                f"{after} ORDER BY {order} LIMIT %s",
+                (flow_id, snapshot, head["created_at"], parent,
+                 *((position.time, position.key) if position else ()), limit + 1),
             ).fetchall()
         more = len(rows) > limit
         rows = rows[:limit]
@@ -373,11 +329,8 @@ class ActivityStore(Repository):
         next_cursor = cursor if parent is None else None
         if rows and (more or parent is None):
             next_cursor = ActivityCursor(
-                flow=flow_id,
-                snapshot=snapshot,
-                time=rows[-1]["occurred_at"],
-                key=rows[-1]["key"],
-                parent=parent,
+                flow=flow_id, snapshot=snapshot, time=rows[-1]["occurred_at"],
+                key=rows[-1]["key"], parent=parent,
             ).encode()
         return ActivityPage(
             items=[ActivityItem.model_validate(row) for row in rows],
@@ -391,28 +344,21 @@ class ActivityStore(Repository):
 
     def _changes(self, flow_id: int, before: int, after: int) -> dict[str, int]:
         """Compare visible versions, including old edits/deletions and early backfill."""
-        with self._db.connection() as connection:
-            rows = connection.execute(
-                "WITH old AS (SELECT DISTINCT ON(key) key,version,occurred_at,deleted,title,body,source,"
-                "metadata,author,kind,url,parent_key"
-                " FROM console_activity"
-                " WHERE flow_id=%s AND version<=%s AND source!='flow'"
-                f" {_LATEST_ORDER}),"
-                " new AS (SELECT DISTINCT ON(key) key,version,occurred_at,deleted,title,body,source,"
-                "metadata,author,kind,url,parent_key"
-                " FROM console_activity"
-                " WHERE flow_id=%s AND version<=%s AND source!='flow'"
-                f" {_LATEST_ORDER})"
-                " SELECT CASE WHEN n.deleted THEN 'deleted' WHEN o.key IS NOT NULL THEN 'edited'"
-                " WHEN n.occurred_at<(SELECT max(occurred_at) FROM old) THEN 'backfilled' ELSE 'new' END AS kind,"
-                " count(*) AS n FROM new n LEFT JOIN old o USING(key)"
-                " WHERE n.version IS DISTINCT FROM o.version AND (o.key IS NULL OR (n.title,"
-                + _display_body("n")
-                + ",n.deleted,n.metadata,n.author,n.url,n.parent_key) IS DISTINCT FROM (o.title,"
-                + _display_body("o")
-                + ",o.deleted,o.metadata,o.author,o.url,o.parent_key)) GROUP BY 1",
-                (flow_id, before, flow_id, after),
-            ).fetchall()
+        snapshot_cte = (
+            "SELECT DISTINCT ON(key) key,version,occurred_at,deleted,title,body,source,"
+            "metadata,author,kind,url,parent_key FROM console_activity"
+            f" WHERE flow_id=%s AND version<=%s AND source!='flow' {_LATEST_ORDER}"
+        )
+        rows = self._db.all(
+            f"WITH old AS ({snapshot_cte}), new AS ({snapshot_cte})"
+            " SELECT CASE WHEN n.deleted THEN 'deleted' WHEN o.key IS NOT NULL THEN 'edited'"
+            " WHEN n.occurred_at<(SELECT max(occurred_at) FROM old) THEN 'backfilled' ELSE 'new' END AS kind,"
+            " count(*) AS n FROM new n LEFT JOIN old o USING(key)"
+            f" WHERE n.version IS DISTINCT FROM o.version AND (o.key IS NULL OR (n.title,{_display_body('n')},"
+            f"n.deleted,n.metadata,n.author,n.url,n.parent_key) IS DISTINCT FROM (o.title,{_display_body('o')},"
+            "o.deleted,o.metadata,o.author,o.url,o.parent_key)) GROUP BY 1",
+            (flow_id, before, flow_id, after),
+        )
         return {row["kind"]: row["n"] for row in rows}
 
     def versions(
@@ -426,22 +372,9 @@ class ActivityStore(Repository):
     ) -> ActivityPage:
         head = self._head(flow_id)
         position = ActivityCursor.decode(cursor) if cursor else None
-        if position and (
-            position.flow != flow_id
-            or position.versions != key
-            or snapshot is not None
-            and snapshot != position.snapshot
-        ):
+        if position and (position.flow != flow_id or position.versions != key):
             raise ConsoleFailure("cursor_invalid")
-        snapshot = (
-            position.snapshot
-            if position
-            else snapshot
-            if snapshot is not None
-            else head["activity_version"]
-        )
-        if not 0 <= snapshot <= head["activity_version"]:
-            raise ConsoleFailure("snapshot_invalid")
+        snapshot = resolve_snapshot(head["activity_version"], snapshot, position.snapshot if position else None)
         with self._db.connection() as connection:
             count = connection.execute(
                 "SELECT count(*) AS n FROM console_activity WHERE flow_id=%s AND key=%s AND version<=%s",
@@ -449,16 +382,9 @@ class ActivityStore(Repository):
             ).fetchone()
             assert count is not None
             rows = connection.execute(
-                "SELECT " + _SELECT + " FROM console_activity current WHERE flow_id=%s AND key=%s"
+                f"SELECT {_SELECT} FROM console_activity current WHERE flow_id=%s AND key=%s"
                 " AND version>%s AND version<=%s ORDER BY version LIMIT %s",
-                (
-                    head["created_at"],
-                    flow_id,
-                    key,
-                    position.revision if position else 0,
-                    snapshot,
-                    limit + 1,
-                ),
+                (head["created_at"], flow_id, key, position.revision if position else 0, snapshot, limit + 1),
             ).fetchall()
         more = len(rows) > limit
         return ActivityPage(
@@ -468,16 +394,9 @@ class ActivityStore(Repository):
             has_more=more,
             sources=[],
             next_cursor=ActivityCursor(
-                flow=flow_id,
-                snapshot=snapshot,
-                time=rows[limit - 1]["occurred_at"],
-                key=key,
-                parent=None,
-                versions=key,
-                revision=rows[limit - 1]["version"],
-            ).encode()
-            if more
-            else None,
+                flow=flow_id, snapshot=snapshot, time=rows[limit - 1]["occurred_at"],
+                key=key, parent=None, versions=key, revision=rows[limit - 1]["version"],
+            ).encode() if more else None,
         )
 
     def content(
@@ -496,33 +415,22 @@ class ActivityStore(Repository):
                 raise ConsoleFailure("offset_invalid", 422)
             text, previous = self._comparison(flow_id, key, version)
             return ContentPage(
-                key=key,
-                version=version,
-                previous_version=previous,
-                text=text,
-                total=len(text),
-                next_offset=None,
+                key=key, version=version, previous_version=previous,
+                text=text, total=len(text), next_offset=None,
             )
-        with self._db.connection() as connection:
-            row = connection.execute(
-                "SELECT substring("
-                + _display_body("")
-                + " FROM %s FOR %s) AS text,length("
-                + _display_body("")
-                + ") AS n"
-                " FROM console_activity WHERE flow_id=%s AND key=%s AND version=%s",
-                (offset + 1, limit, flow_id, key, version),
-            ).fetchone()
+        body = _display_body("")
+        row = self._db.one(
+            f"SELECT substring({body} FROM %s FOR %s) AS text,length({body}) AS n"
+            " FROM console_activity WHERE flow_id=%s AND key=%s AND version=%s",
+            (offset + 1, limit, flow_id, key, version),
+        )
         if row is None:
             raise ConsoleFailure("content_not_found", 404)
         if offset > row["n"]:
             raise ConsoleFailure("offset_invalid", 422)
         end = offset + len(row["text"])
         return ContentPage(
-            key=key,
-            version=version,
-            text=row["text"],
-            total=row["n"],
+            key=key, version=version, text=row["text"], total=row["n"],
             next_offset=end if end < row["n"] else None,
         )
 
@@ -530,11 +438,8 @@ class ActivityStore(Repository):
         """Compare complete immutable text, with explicit CPU/input budgets, never a clipped diff."""
         with self._db.connection() as connection:
             current = connection.execute(
-                "SELECT left("
-                + _CURRENT_DISPLAY_BODY
-                + ",65537) AS body,left(title,4097) AS title,"
-                + _PREVIOUS
-                + " FROM console_activity current WHERE flow_id=%s AND key=%s AND version=%s",
+                f"SELECT left({_CURRENT_DISPLAY_BODY},65537) AS body,left(title,4097) AS title,{_PREVIOUS}"
+                " FROM console_activity current WHERE flow_id=%s AND key=%s AND version=%s",
                 (flow_id, key, version),
             ).fetchone()
             if current is None:
@@ -543,9 +448,7 @@ class ActivityStore(Repository):
             if previous is None:
                 raise ConsoleFailure("previous_version_not_found", 404)
             old = connection.execute(
-                "SELECT left("
-                + _display_body("")
-                + ",65537) AS body,left(title,4097) AS title"
+                f"SELECT left({_display_body('')},65537) AS body,left(title,4097) AS title"
                 " FROM console_activity WHERE flow_id=%s AND key=%s AND version=%s",
                 (flow_id, key, previous),
             ).fetchone()
@@ -558,12 +461,154 @@ class ActivityStore(Repository):
         after = (current["title"] + "\n\n" + current["body"]).split("\n")
         if max(len(before), len(after)) > 2000:
             raise ConsoleFailure("diff_too_large", 422)
-        return "\n".join(
-            unified_diff(
-                before,
-                after,
-                fromfile="上一版",
-                tofile="当前版本",
-                lineterm="",
+        return "\n".join(unified_diff(before, after, fromfile="上一版", tofile="当前版本", lineterm="")), previous
+
+
+class NoticeCursor(Cursor):
+    query: Literal["inference-notices"] = "inference-notices"
+    flow: int = Field(gt=0)
+    snapshot: int = Field(ge=0)
+    time: datetime
+    key: str = Field(min_length=1, max_length=512)
+
+
+def _notice(row: Row) -> InferenceNotice:
+    metadata = row["metadata"]
+    historical = (not row["live"] or row["batch_state"] not in {"ready", "waiting"}
+                  or (row["batch_state"] == "ready" and row["has_decision"]))
+    if historical:
+        condition = "该批次已继续处理、结束或被取代；这是一条历史通知，不会因此重新推理。"
+    elif row["batch_state"] == "ready":
+        condition = "批次仍待推理；后续扫描可在有可用推理后端时继续尝试。"
+    else:
+        condition = "批次正在等待新的有效 PR 反馈等现有触发；仅修复配置或刷新页面不会重新推理。"
+    return InferenceNotice(
+        key=row["key"], batch_id=metadata["batch_id"], occurred_at=row["occurred_at"],
+        updated_at=row["updated_at"], attempts=metadata["attempts"], max_attempts=metadata["max_attempts"],
+        last_failure_code=metadata["last_failure_code"], last_worker_id=metadata["last_worker_id"],
+        backend=metadata["backend"], stop_reason=metadata["stop_reason"],
+        elapsed_ms=metadata["elapsed_ms"], historical=historical, next_condition=condition,
+    )
+
+
+class InferenceNoticeStore(Repository):
+    """Append stable summaries and page the latest version of each batch within a snapshot."""
+
+    def append(self, flow_id: int, batch_id: int, summary: InferenceSummary) -> bool:
+        if not summary.notify:
+            return False
+        with self._db.transaction() as tx:
+            # A delayed result still belongs to its frozen Job/Attempt, even after
+            # the batch's current inference job or the Flow's Attempt has changed.
+            attempt_id = tx.scalar(
+                "SELECT j.attempt_id FROM jobs j JOIN review_batches b ON b.id=%s AND b.flow_id=j.flow_id"
+                " AND b.attempt_id=j.attempt_id"
+                " WHERE j.flow_id=%s AND j.kind='inference'"
+                " AND j.inference->'task'->>'request_id'=%s"
+                " AND (j.inference->>'batch_id')::bigint=b.id",
+                (batch_id, flow_id, summary.logical_call_id),
             )
-        ), previous
+            if attempt_id is None:
+                raise ValueError("inference notice does not belong to Flow/batch")
+            # This validated internal notice is not an external conversation observation.
+            return ActivityStore(tx)._append(flow_id, Observation(
+                key=f"inference-exhausted:{batch_id}", source="flow", kind="inference_exhausted",
+                attempt_id=attempt_id,
+                author="controller", occurred_at=summary.finished_at, updated_at=summary.finished_at,
+                title="推理尝试未成功", metadata={
+                    "batch_id": batch_id, "logical_call_id": summary.logical_call_id,
+                    "attempts": summary.attempts, "max_attempts": summary.max_attempts,
+                    "stop_reason": summary.stop_reason, "last_failure_code": summary.last_failure_code,
+                    "last_worker_id": summary.last_worker_id, "backend": summary.backend,
+                    "elapsed_ms": summary.elapsed_ms,
+                },
+            ))
+
+    def page(self, flow_id: int, *, cursor: str | None = None, snapshot: int | None = None,
+             limit: int = 20) -> InferenceNoticePage:
+        if not 1 <= limit <= 100:
+            raise ConsoleFailure("limit_invalid")
+        position = NoticeCursor.decode(cursor) if cursor else None
+        if position is not None and position.flow != flow_id:
+            raise ConsoleFailure("cursor_invalid")
+        with self._db.connection() as connection:
+            head = connection.execute(
+                "SELECT activity_version FROM console_flows WHERE flow_id=%s", (flow_id,),
+            ).fetchone()
+            if head is None:
+                raise ConsoleFailure("flow_not_found", 404)
+            snapshot = resolve_snapshot(head["activity_version"], snapshot, position.snapshot if position else None)
+            after = " AND (current.updated_at,current.key)<(%s,%s)" if position else ""
+            params: list[object] = [flow_id, snapshot]
+            if position:
+                params.extend((position.time, position.key))
+            params.append(limit + 1)
+            rows = connection.execute(
+                "WITH current AS (SELECT DISTINCT ON (key) flow_id,key,metadata,occurred_at,updated_at"
+                " FROM console_activity WHERE flow_id=%s AND version<=%s"
+                " AND source='flow' AND kind='inference_exhausted' ORDER BY key,version DESC)"
+                " SELECT current.*,b.state AS batch_state,b.decision IS NOT NULL AS has_decision,"
+                f" coalesce(NOT f.history_only AND {LIVE_FLOW_SQL}"
+                " AND a.delivery_state='open' AND a.id=b.attempt_id,FALSE) AS live"
+                " FROM current JOIN flows f ON f.id=current.flow_id"
+                " JOIN attempts a ON a.id=f.current_attempt_id"
+                " LEFT JOIN review_batches b ON b.id=(current.metadata->>'batch_id')::bigint"
+                f" AND b.flow_id=current.flow_id WHERE TRUE{after}"
+                " ORDER BY current.updated_at DESC,current.key DESC LIMIT %s",
+                params,
+            ).fetchall()
+        more = len(rows) > limit
+        items = [_notice(row) for row in rows[:limit]]
+        return InferenceNoticePage(
+            items=items, snapshot=snapshot, has_more=more,
+            next_cursor=NoticeCursor(flow=flow_id, snapshot=snapshot, time=items[-1].updated_at,
+                                     key=items[-1].key).encode() if more else None,
+        )
+
+
+class AgentInputStore(Repository):
+    """Store browser messages, idempotency keys, and image references under the workflow lock."""
+
+    def save_images(self, flow_id: int, images: list[str]) -> None:
+        with self._db.connection() as conn:
+            for url in images:
+                conn.execute("INSERT INTO flow_input_images VALUES (%s,%s,%s) ON CONFLICT DO NOTHING",
+                             (flow_id, image_ref(url), url))
+
+    def image_budget_exceeded(self, flow_id: int) -> bool:
+        # Pending inputs can be combined into one assignment. Bound the worst-case wire size.
+        size = self._db.scalar(
+            "SELECT sum(octet_length(data_url)) FROM flow_input_images WHERE flow_id=%s", (flow_id,),
+        )
+        return bool(size and size > 8 * 1024 * 1024)
+
+    def images_for(self, flow_id: int, text: str) -> list[str]:
+        refs = re.findall(r"^image:[a-f0-9]{64}$", text, re.MULTILINE)
+        if not refs:
+            return []
+        return [row["data_url"] for row in self._db.all(
+            "SELECT data_url FROM flow_input_images WHERE flow_id=%s AND ref=ANY(%s) ORDER BY array_position(%s,ref)",
+            (flow_id, refs, refs),
+        )]
+
+    def previous(self, flow_id: int, request_id: str) -> str | None:
+        body: str | None = self._db.scalar(
+            "SELECT body FROM console_activity WHERE flow_id=%s AND source='agent_task' AND key=%s"
+            " ORDER BY version DESC LIMIT 1", (flow_id, f"agent_task:{request_id}"),
+        )
+        if body is not None:
+            return body
+        # A legacy request may be identified only by its original job payload.
+        return self._db.scalar(
+            "SELECT payload->>'instruction' FROM jobs WHERE flow_id=%s AND "
+            "COALESCE(payload->>'agent_task_request_id',payload->>'console_request_id')=%s ORDER BY id LIMIT 1",
+            (flow_id, request_id),
+        )
+
+    def record(self, flow: Flow, request_id: str, instruction: str) -> None:
+        now = self._db.now()
+        ActivityStore(self._db).append(flow.id, Observation(
+            key=f"agent_task:{request_id}", source="agent_task", kind="message",
+            attempt_id=flow.current_attempt_id, author="user", body=instruction,
+            occurred_at=now, updated_at=now, metadata={"attempt_id": flow.current_attempt_id},
+        ))

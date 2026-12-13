@@ -13,10 +13,9 @@ from app.domain.models import (
     JobKind,
 )
 from app.github import GitHubApp
-from app.persistence.agent_inputs import AgentInputStore
-from app.persistence.attempts import AttemptStore
+from app.persistence.activity import AgentInputStore
 from app.persistence.database import Database
-from app.persistence.flows import FlowStore
+from app.persistence.flows import AttemptStore, FlowStore
 from app.persistence.jobs import JobStore
 
 

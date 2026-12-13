@@ -9,11 +9,11 @@ from psycopg.rows import dict_row
 
 from app.persistence.database import (
     FLOW_TABLES,
+    Row,
     require_current_schema,
     require_worker_key,
     schema_relations,
 )
-from app.persistence.records import Row
 from app.persistence.schema import SCHEMAS
 
 

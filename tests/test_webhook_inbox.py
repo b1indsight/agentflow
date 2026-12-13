@@ -18,9 +18,9 @@ from app.controler.workflow.service import ControlService
 from app.domain.models import DeliveryState, FlowState
 from app.github import GitHubApp, GitHubError, GitHubErrorKind
 from app.persistence.metrics import read_snapshot
-from app.persistence.settings import SettingsStore, TextSetting
 from app.persistence.store import Store
 from app.persistence.webhooks import DeliveryConflict, WebhookStore
+from app.persistence.workers import SettingsStore, TextSetting
 from app.plugins import get_plugin_manager
 from app.plugins.hookspecs import hookimpl
 from tests.github import RecordingGitHub

@@ -46,14 +46,12 @@ from app.domain.ports import Judge
 from app.domain.review_models import ReviewBatch
 from app.github import GitHubApp
 from app.persistence.assignments import AssignmentStore
-from app.persistence.attempts import AttemptStore
 from app.persistence.database import Database
-from app.persistence.flows import FlowStore
+from app.persistence.flows import AttemptStore, FlowStore
 from app.persistence.jobs import JobStore
 from app.persistence.reviews import ReviewStore
-from app.persistence.settings import SettingsStore
 from app.persistence.stops import StopStore
-from app.persistence.workers import WorkerStore
+from app.persistence.workers import SettingsStore, WorkerStore
 from app.plugins import emit_hook, get_plugin_manager
 
 

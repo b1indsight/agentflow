@@ -5,7 +5,6 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from typing import Literal
 
-from psycopg.rows import class_row
 from psycopg.types.json import Jsonb
 
 from app.domain.context_models import MAX_DISCUSSIONS, ReviewContext
@@ -28,10 +27,9 @@ from app.domain.review_models import (
 )
 from app.domain.review_policy import decide_review_batch
 from app.github import ReviewThreads
-from app.persistence.attempts import AttemptStore
-from app.persistence.flows import FlowStore
+from app.persistence.database import LIVE_FLOW_SQL, Repository, Row
+from app.persistence.flows import AttemptStore, FlowStore
 from app.persistence.jobs import JobStore
-from app.persistence.repository import Repository
 from app.persistence.webhooks import WebhookStore
 
 # A feedback object's current version is its highest one.
@@ -105,69 +103,66 @@ class ReviewStore(Repository):
 
     def issue_comment_cutoff(self, flow: Flow) -> datetime | None:
         """Only a reopened Attempt excludes Issue history, including its ambiguous start second."""
-        with self._db.connection() as connection:
-            row = connection.execute(
-                "SELECT a.created_at FROM attempts a WHERE a.id=%s AND EXISTS"
-                " (SELECT 1 FROM attempts other WHERE other.flow_id=a.flow_id AND other.id<>a.id)",
-                (flow.current_attempt_id,),
-            ).fetchone()
-        return row["created_at"].replace(microsecond=0) + timedelta(seconds=1) if row else None
+        created_at: datetime | None = self._db.scalar(
+            "SELECT a.created_at FROM attempts a WHERE a.id=%s AND EXISTS"
+            " (SELECT 1 FROM attempts other WHERE other.flow_id=a.flow_id AND other.id<>a.id)",
+            (flow.current_attempt_id,),
+        )
+        return created_at.replace(microsecond=0) + timedelta(seconds=1) if created_at else None
+
+    def _latest_version(self, kind: ReviewItemKind | str, github_id: int) -> Row | None:
+        return self._db.one(
+            "SELECT item_id,version,observed_at,content,source_delivery,observation_seq"
+            " FROM review_versions WHERE kind=%s AND github_id=%s ORDER BY version DESC LIMIT 1",
+            (kind, github_id),
+        )
 
     def _append_version(
-        self,
-        attempt_id: int,
-        delivery_id: str | None,
-        update: FeedbackUpdate,
-        *,
-        previous_body: str | None = None,
+        self, attempt_id: int, delivery_id: str | None, update: FeedbackUpdate,
+        *, previous_body: str | None = None,
     ) -> bool:
-        with self._db.connection() as connection:
-            row = connection.execute(
-                "SELECT item_id,version,observed_at,content,source_delivery FROM review_versions"
-                " WHERE kind=%s AND github_id=%s ORDER BY version DESC LIMIT 1",
-                (update.kind, update.github_id),
-            ).fetchone()
-            if row is not None:
-                old = FeedbackUpdate.model_validate(row["content"])
-                # Deletion is final for a GitHub object ID; an out-of-order edit cannot revive it.
-                if old.deleted or (update.updated_at < row["observed_at"] and not update.deleted):
-                    return False
-                promoted = (delivery_id is not None and row["source_delivery"] is None
-                            and update.submitted and update.signal == "request_changes"
-                            and old.signal != "request_changes" and not old.inert
-                            and (old.body, old.author) == (update.body, update.author))
-                if (
-                    update.updated_at == row["observed_at"]
-                    and not update.deleted
-                    and not promoted
-                    and (
-                        previous_body != old.body
-                        or (delivery_id is not None and previous_body is not None
-                            and self._edit_seen(row["item_id"], previous_body, update))
-                    )
-                ):
-                    # A same-second webhook without its stored predecessor cannot be ordered.
-                    # Drop it; the next remote observation supplies GitHub's actual content.
-                    return False
-                content_fields = {"updated_at", "submitted"}
-                if (old.inert == update.inert and old.model_dump(exclude=content_fields)
-                        == update.model_dump(exclude=content_fields)):
-                    connection.execute(
-                        "UPDATE review_versions SET observed_at=%s WHERE item_id=%s AND version=%s",
-                        (update.updated_at, row["item_id"], row["version"]),
-                    )
-                    return False
-                item_id, version = row["item_id"], row["version"] + 1
-            else:
-                # Remainders 1..3 keep kinds apart, since GitHub numbers each kind separately.
-                item_id, version = update.github_id * 4 + _KIND_CODES[update.kind], 1
-            connection.execute(
-                "INSERT INTO review_versions(item_id,version,kind,github_id,observed_at,"
-                "attempt_id,source_delivery,content) VALUES(%s,%s,%s,%s,%s,%s,%s,%s)",
-                (item_id, version, update.kind, update.github_id, update.updated_at, attempt_id,
-                 delivery_id, Jsonb(update.model_dump(mode="json") | {"inert": update.inert})),
-            )
-            return True
+        row = self._latest_version(update.kind, update.github_id)
+        if row is not None:
+            old = FeedbackUpdate.model_validate(row["content"])
+            # Deletion is final for a GitHub object ID; an out-of-order edit cannot revive it.
+            if old.deleted or (update.updated_at < row["observed_at"] and not update.deleted):
+                return False
+            promoted = (delivery_id is not None and row["source_delivery"] is None
+                        and update.submitted and update.signal == "request_changes"
+                        and old.signal != "request_changes" and not old.inert
+                        and (old.body, old.author) == (update.body, update.author))
+            if (
+                update.updated_at == row["observed_at"]
+                and not update.deleted
+                and not promoted
+                and (
+                    previous_body != old.body
+                    or (delivery_id is not None and previous_body is not None
+                        and self._edit_seen(row["item_id"], previous_body, update))
+                )
+            ):
+                # A same-second webhook without its stored predecessor cannot be ordered.
+                # Drop it; the next remote observation supplies GitHub's actual content.
+                return False
+            content_fields = {"updated_at", "submitted"}
+            if (old.inert == update.inert and old.model_dump(exclude=content_fields)
+                    == update.model_dump(exclude=content_fields)):
+                self._db.exec(
+                    "UPDATE review_versions SET observed_at=%s WHERE item_id=%s AND version=%s",
+                    (update.updated_at, row["item_id"], row["version"]),
+                )
+                return False
+            item_id, version = row["item_id"], row["version"] + 1
+        else:
+            # Remainders 1..3 keep kinds apart, since GitHub numbers each kind separately.
+            item_id, version = update.github_id * 4 + _KIND_CODES[update.kind], 1
+        self._db.exec(
+            "INSERT INTO review_versions(item_id,version,kind,github_id,observed_at,"
+            "attempt_id,source_delivery,content) VALUES(%s,%s,%s,%s,%s,%s,%s,%s)",
+            (item_id, version, update.kind, update.github_id, update.updated_at, attempt_id,
+             delivery_id, Jsonb(update.model_dump(mode="json") | {"inert": update.inert})),
+        )
+        return True
 
     def _edit_seen(self, item_id: int, previous_body: str, update: FeedbackUpdate) -> bool:
         """Whether this object's same-tick history already represents the claimed transition.
@@ -176,22 +171,18 @@ class ReviewStore(Repository):
         Neither its delivery ID nor second-precision timestamp establishes which; observations
         may advance the frozen item version, but webhook replay must not guess.
         """
-        with self._db.connection() as connection:
-            return connection.execute(
-                "SELECT 1 FROM review_versions v LEFT JOIN review_versions p"
-                " ON p.item_id=v.item_id AND p.version=v.version-1"
-                " WHERE v.item_id=%s AND (v.content->>'updated_at')::timestamptz=%s"
-                " AND v.content->>'body'=%s AND (p.content->>'body'=%s"
-                " OR v.source_delivery IS NULL) LIMIT 1",
-                (item_id, update.updated_at, update.body, previous_body),
-            ).fetchone() is not None
+        return self._db.exists(
+            "SELECT 1 FROM review_versions v LEFT JOIN review_versions p"
+            " ON p.item_id=v.item_id AND p.version=v.version-1"
+            " WHERE v.item_id=%s AND (v.content->>'updated_at')::timestamptz=%s"
+            " AND v.content->>'body'=%s AND (p.content->>'body'=%s"
+            " OR v.source_delivery IS NULL) LIMIT 1",
+            (item_id, update.updated_at, update.body, previous_body),
+        )
 
     def observation_boundary(self) -> int:
         """Freeze under the Flow lock before remote I/O, including already consumed versions."""
-        with self._db.connection() as connection:
-            row = connection.execute("SELECT COALESCE(MAX(observation_seq),0) seq FROM review_versions").fetchone()
-            assert row is not None
-            return row["seq"]
+        return int(self._db.scalar("SELECT COALESCE(MAX(observation_seq),0) FROM review_versions"))
 
     def observe_feedback(
         self, flow_id: int, attempt_id: int, updates: list[FeedbackUpdate],
@@ -199,79 +190,66 @@ class ReviewStore(Repository):
     ) -> None:
         """Apply a page under the Flow lock; concurrent immutable versions win over a slow read."""
         changed = False
-        with self._db.connection() as connection:
-            for update in updates:
-                row = connection.execute(
-                    "SELECT content,observation_seq FROM review_versions"
-                    " WHERE kind=%s AND github_id=%s ORDER BY version DESC LIMIT 1",
-                    (update.kind, update.github_id),
-                ).fetchone()
-                if row and row["observation_seq"] > boundary:
-                    continue
-                old = FeedbackUpdate.model_validate(row["content"]) if row else None
-                if old and (old.body, old.author, old.deleted) == (update.body, update.author, update.deleted):
-                    # A repeated observation cannot downgrade an authorized webhook signal.
-                    update = update.model_copy(update={"signal": old.signal, "submitted": old.submitted})
-                appended = self._append_version(
-                    attempt_id, None, update, previous_body=old.body if old else None,
-                )
-                changed |= appended and not (update.deleted or update.inert)
-            if changed:
-                self._touch(flow_id, settle_seconds)
+        for update in updates:
+            row = self._latest_version(update.kind, update.github_id)
+            if row and row["observation_seq"] > boundary:
+                continue
+            old = FeedbackUpdate.model_validate(row["content"]) if row else None
+            if old and (old.body, old.author, old.deleted) == (update.body, update.author, update.deleted):
+                # A repeated observation cannot downgrade an authorized webhook signal.
+                update = update.model_copy(update={"signal": old.signal, "submitted": old.submitted})
+            appended = self._append_version(
+                attempt_id, None, update, previous_body=old.body if old else None,
+            )
+            changed |= appended and not (update.deleted or update.inert)
+        if changed:
+            self._touch(flow_id, settle_seconds)
 
     def _has_unused_signal(self, flow_id: int, selected: list[ReviewFeedback] | None = None) -> bool:
         ids = [item.item_id for item in selected] if selected is not None else None
-        with self._db.connection() as connection:
-            return (
-                connection.execute(
-                    f"SELECT 1 FROM review_versions v WHERE {_CURRENT}"
-                    " AND v.attempt_id=(SELECT current_attempt_id FROM flows WHERE id=%s)"
-                    " AND v.consumed_at IS NULL AND v.relayed_at IS NULL"
-                    " AND NOT (v.content->>'deleted')::boolean"
-                    " AND v.content->>'signal' = 'request_changes'"
-                    " AND (%s::bigint[] IS NULL OR v.item_id=ANY(%s)) LIMIT 1",
-                    (flow_id, ids, ids),
-                ).fetchone()
-                is not None
-            )
+        return self._db.exists(
+            f"SELECT 1 FROM review_versions v WHERE {_CURRENT}"
+            " AND v.attempt_id=(SELECT current_attempt_id FROM flows WHERE id=%s)"
+            " AND v.consumed_at IS NULL AND v.relayed_at IS NULL"
+            " AND NOT (v.content->>'deleted')::boolean AND v.content->>'signal' = 'request_changes'"
+            " AND (%s::bigint[] IS NULL OR v.item_id=ANY(%s)) LIMIT 1",
+            (flow_id, ids, ids),
+        )
 
     def _touch(self, flow_id: int, delay: float) -> None:
-        with self._db.connection() as connection:
-            connection.execute(
-                "INSERT INTO review_buffers(flow_id,due_at) VALUES(%s,%s)"
-                " ON CONFLICT(flow_id) DO UPDATE SET due_at=excluded.due_at",
-                (flow_id, self._db.now() + timedelta(seconds=delay)),
-            )
+        self._db.exec(
+            "INSERT INTO review_buffers(flow_id,due_at) VALUES(%s,%s)"
+            " ON CONFLICT(flow_id) DO UPDATE SET due_at=excluded.due_at",
+            (flow_id, self._db.now() + timedelta(seconds=delay)),
+        )
 
     def pending(self, flow_id: int, *, for_batch: bool = False) -> list[ReviewFeedback]:
         """Bound batches while reserving one text item; empty reviews retain their authorization."""
-        with self._db.connection() as connection:
-            rows = connection.execute(
-                "WITH pending AS (SELECT v.item_id AS id,v.version,v.content,v.relayed_at"
-                f" FROM review_versions v WHERE {_CURRENT}"
-                " AND v.attempt_id=(SELECT current_attempt_id FROM flows WHERE id=%s)"
-                " AND v.consumed_at IS NULL AND NOT (v.content->>'deleted')::boolean"
-                " AND NOT COALESCE((v.content->>'inert')::boolean,FALSE)), first_text AS ("
-                " SELECT id FROM pending WHERE content->>'body' !~ '^[[:space:]]*$'"
-                " ORDER BY relayed_at IS NOT NULL,id LIMIT 1)"
-                " SELECT id,version,content FROM pending"
-                " ORDER BY CASE WHEN %s THEN id=(SELECT id FROM first_text) ELSE FALSE END DESC,"
-                " CASE WHEN %s THEN relayed_at IS NOT NULL ELSE FALSE END,id LIMIT %s",
-                (flow_id, for_batch, for_batch, MAX_DISCUSSIONS if for_batch else None),
-            ).fetchall()
+        rows = self._db.all(
+            "WITH pending AS (SELECT v.item_id AS id,v.version,v.content,v.relayed_at"
+            f" FROM review_versions v WHERE {_CURRENT}"
+            " AND v.attempt_id=(SELECT current_attempt_id FROM flows WHERE id=%s)"
+            " AND v.consumed_at IS NULL AND NOT (v.content->>'deleted')::boolean"
+            " AND NOT COALESCE((v.content->>'inert')::boolean,FALSE)), first_text AS ("
+            " SELECT id FROM pending WHERE content->>'body' !~ '^[[:space:]]*$'"
+            " ORDER BY relayed_at IS NOT NULL,id LIMIT 1)"
+            " SELECT id,version,content FROM pending"
+            " ORDER BY CASE WHEN %s THEN id=(SELECT id FROM first_text) ELSE FALSE END DESC,"
+            " CASE WHEN %s THEN relayed_at IS NOT NULL ELSE FALSE END,id LIMIT %s",
+            (flow_id, for_batch, for_batch, MAX_DISCUSSIONS if for_batch else None),
+        )
         return [ReviewFeedback(item_id=r["id"], version=r["version"], **r["content"]) for r in rows]
 
     def claim_due(self) -> list[ReviewBatch]:
         """Settle at most one batch per Flow under the existing workflow lock."""
-        with self._db.connection() as connection:
-            candidates = connection.execute(
-                "SELECT r.flow_id FROM review_buffers r JOIN flows f ON f.id=r.flow_id"
-                " WHERE NOT f.history_only AND due_at<=%s"
-                " UNION SELECT b.flow_id FROM review_batches b JOIN flows f ON f.id=b.flow_id"
-                " WHERE NOT f.history_only AND b.state IN ('ready','processing','waiting') AND f.state IN ('finalizing','archived')"
-                " ORDER BY flow_id",
-                (self._db.now(),),
-            ).fetchall()
+        candidates = self._db.all(
+            "SELECT r.flow_id FROM review_buffers r JOIN flows f ON f.id=r.flow_id"
+            " WHERE NOT f.history_only AND due_at<=%s"
+            " UNION SELECT b.flow_id FROM review_batches b JOIN flows f ON f.id=b.flow_id"
+            " WHERE NOT f.history_only AND b.state IN ('ready','processing','waiting')"
+            " AND f.state IN ('finalizing','archived') ORDER BY flow_id",
+            (self._db.now(),),
+        )
         jobs = []
         for candidate in candidates:
             with FlowStore(self._db).locked(candidate["flow_id"]) as context:
@@ -298,43 +276,34 @@ class ReviewStore(Repository):
         attempt = AttemptStore(self._db).get_current_attempt(flow)
         if attempt.awaiting_input or attempt.delivery is None or attempt.delivery.state is not DeliveryState.OPEN:
             return None
-        with self._db.connection() as connection:
-            due = connection.execute(
-                "SELECT 1 FROM review_buffers WHERE flow_id=%s AND due_at<=%s",
-                (flow_id, self._db.now()),
-            ).fetchone()
-            if due is None or self.has_active_batch(flow_id):
-                return None
-            feedback = sorted(self.pending(flow_id, for_batch=True), key=lambda item: item.item_id)
-            has_unused_signal = self._has_unused_signal(flow_id, feedback)
-            connection.execute("UPDATE review_buffers SET due_at=NULL WHERE flow_id=%s", (flow_id,))
-            decision = decide_review_batch(
-                feedback, has_unused_signal=has_unused_signal,
-            )
-            if decision is None:
-                return None
-            connection.execute(
-                "UPDATE review_batches SET state='completed' WHERE attempt_id=%s AND state='waiting'",
-                (attempt_id,),
-            )
-            batch = self.create_batch(flow, trigger=decision.trigger, feedback=feedback)
-            if decision.instruction is not None:
-                job = JobStore(self._db).enqueue_job(flow, JobKind.CODING,
-                    {"pr_number": attempt.delivery.required_pr_number, "instruction": decision.instruction, "purpose": "code"})
-                self.advance(batch.id, job)
-            return self.get_batch(batch.id)
+        if (not self._db.exists("SELECT 1 FROM review_buffers WHERE flow_id=%s AND due_at<=%s",
+                                (flow_id, self._db.now()))
+                or self.has_active_batch(flow_id)):
+            return None
+        feedback = sorted(self.pending(flow_id, for_batch=True), key=lambda item: item.item_id)
+        has_unused_signal = self._has_unused_signal(flow_id, feedback)
+        self._db.exec("UPDATE review_buffers SET due_at=NULL WHERE flow_id=%s", (flow_id,))
+        decision = decide_review_batch(feedback, has_unused_signal=has_unused_signal)
+        if decision is None:
+            return None
+        self._db.exec(
+            "UPDATE review_batches SET state='completed' WHERE attempt_id=%s AND state='waiting'", (attempt_id,),
+        )
+        batch = self.create_batch(flow, trigger=decision.trigger, feedback=feedback)
+        if decision.instruction is not None:
+            job = JobStore(self._db).enqueue_job(flow, JobKind.CODING, {
+                "pr_number": attempt.delivery.required_pr_number,
+                "instruction": decision.instruction, "purpose": "code",
+            })
+            self.advance(batch.id, job)
+        return self.get_batch(batch.id)
 
     def has_active_batch(self, flow_id: int) -> bool:
         """Include Judge prerequisites, which do not yet own a worker job."""
-        with self._db.connection() as connection:
-            return (
-                connection.execute(
-                    "SELECT 1 FROM review_batches WHERE attempt_id=(SELECT current_attempt_id FROM flows WHERE id=%s)"
-                    " AND state IN ('ready','processing')",
-                    (flow_id,),
-                ).fetchone()
-                is not None
-            )
+        return self._db.exists(
+            "SELECT 1 FROM review_batches WHERE attempt_id=(SELECT current_attempt_id FROM flows WHERE id=%s)"
+            " AND state IN ('ready','processing')", (flow_id,),
+        )
 
     def create_batch(
         self, flow: Flow, *, trigger: Literal["strong", "discussion"],
@@ -342,35 +311,25 @@ class ReviewStore(Repository):
     ) -> ReviewBatch:
         """Freeze ordinary revision inputs under the caller's workflow lock."""
         assert flow.current_attempt_id is not None
-        with self._db.connection() as connection:
-            row = connection.execute(
-                "INSERT INTO review_batches(flow_id,attempt_id,state,trigger,feedback,"
-                " open_points,created_at) VALUES(%s,%s,'ready',%s,%s,'[]'::jsonb,%s) RETURNING id",
-                (
-                    flow.id,
-                    flow.current_attempt_id,
-                    trigger,
-                    Jsonb([f.model_dump(mode="json") for f in feedback]),
-                    self._db.now(),
-                ),
-            ).fetchone()
-            assert row is not None
-        return self.get_batch(row["id"])
+        batch_id = self._db.scalar(
+            "INSERT INTO review_batches(flow_id,attempt_id,state,trigger,feedback,"
+            " open_points,created_at) VALUES(%s,%s,'ready',%s,%s,'[]'::jsonb,%s) RETURNING id",
+            (flow.id, flow.current_attempt_id, trigger,
+             Jsonb([f.model_dump(mode="json") for f in feedback]), self._db.now()),
+        )
+        assert batch_id is not None
+        return self.get_batch(batch_id)
 
     def pending_triage(self) -> list[ReviewBatch]:
         """Read unfinished prerequisites; they have no job or execution ownership."""
-        with self._db.connection() as connection:
-            return (
-                connection.cursor(row_factory=class_row(ReviewBatch))
-                .execute(
-                    f"SELECT {_BATCH_COLUMNS} FROM review_batches b JOIN flows f ON f.id=b.flow_id"
-                    " JOIN attempts a ON a.id=b.attempt_id"
-                    " WHERE b.state='ready' AND b.job_id IS NULL AND f.state IN ('queued','running','review')"
-                    " AND f.archive_reason IS NULL"
-                    " AND b.attempt_id=f.current_attempt_id AND a.delivery_state='open' AND NOT a.awaiting_input ORDER BY b.id"
-                )
-                .fetchall()
-            )
+        return self._db.all(
+            f"SELECT {_BATCH_COLUMNS} FROM review_batches b JOIN flows f ON f.id=b.flow_id"
+            " JOIN attempts a ON a.id=b.attempt_id"
+            f" WHERE b.state='ready' AND b.job_id IS NULL AND {LIVE_FLOW_SQL}"
+            " AND b.attempt_id=f.current_attempt_id"
+            " AND a.delivery_state='open' AND NOT a.awaiting_input ORDER BY b.id",
+            model=ReviewBatch,
+        )
 
     def current(self, batch: ReviewBatch) -> bool:
         """Check under the workflow lock before accepting a batch prerequisite."""
@@ -389,25 +348,20 @@ class ReviewStore(Repository):
 
     def get_batch(self, batch_id: int) -> ReviewBatch:
         """Load persisted input content, never the live item projection."""
-        with (
-            self._db.connection() as connection,
-            connection.cursor(row_factory=class_row(ReviewBatch)) as cursor,
-        ):
-            batch = cursor.execute(
-                f"SELECT {_BATCH_COLUMNS} FROM review_batches b WHERE b.id=%s", (batch_id,)
-            ).fetchone()
+        batch = self._db.one(
+            f"SELECT {_BATCH_COLUMNS} FROM review_batches b WHERE b.id=%s", (batch_id,), model=ReviewBatch,
+        )
         if batch is None:
             raise ValueError(f"review batch {batch_id} does not exist")
         return batch
 
     def batch_for_job(self, job: Job) -> ReviewBatch | None:
         """Look up the batch currently assigned to this job under its attempt."""
-        with self._db.connection() as conn:
-            return conn.cursor(row_factory=class_row(ReviewBatch)).execute(
-                f"SELECT {_BATCH_COLUMNS} FROM review_batches b"
-                " WHERE b.job_id=%s AND b.flow_id=%s AND b.attempt_id=%s",
-                (job.id, job.flow_id, job.attempt_id),
-            ).fetchone()
+        return self._db.one(
+            f"SELECT {_BATCH_COLUMNS} FROM review_batches b"
+            " WHERE b.job_id=%s AND b.flow_id=%s AND b.attempt_id=%s",
+            (job.id, job.flow_id, job.attempt_id), model=ReviewBatch,
+        )
 
     def for_job(self, job: Job) -> ReviewBatch:
         batch = self.batch_for_job(job)
@@ -418,22 +372,20 @@ class ReviewStore(Repository):
     def freeze_threads(self, job: Job, snapshot: ReviewThreads) -> ReviewThreads:
         """Bind remote thread/comment identities to this batch before worker execution."""
         batch = self.for_job(job)
-        with self._db.connection() as connection:
-            connection.execute(
-                "UPDATE review_batches SET threads=COALESCE(threads,%s) WHERE id=%s",
-                (Jsonb(snapshot.model_dump(mode="json", exclude_unset=True)), batch.id),
-            )
+        self._db.exec(
+            "UPDATE review_batches SET threads=COALESCE(threads,%s) WHERE id=%s",
+            (Jsonb(snapshot.model_dump(mode="json", exclude_unset=True)), batch.id),
+        )
         return batch.threads or snapshot
 
     def addressed(self, flow_id: int, attempt_id: int) -> list[ReviewFeedback]:
         """Only current versions addressed by verified deliveries may cover later thread checks."""
-        with self._db.connection() as connection:
-            rows = connection.execute(
-                "SELECT v.item_id AS id,v.version,v.content FROM review_versions v"
-                " JOIN attempts a ON a.id=v.attempt_id AND a.flow_id=%s"
-                f" WHERE {_CURRENT} AND v.attempt_id=%s AND v.addressed_sha IS NOT NULL",
-                (flow_id, attempt_id),
-            ).fetchall()
+        rows = self._db.all(
+            "SELECT v.item_id AS id,v.version,v.content FROM review_versions v"
+            " JOIN attempts a ON a.id=v.attempt_id AND a.flow_id=%s"
+            f" WHERE {_CURRENT} AND v.attempt_id=%s AND v.addressed_sha IS NOT NULL",
+            (flow_id, attempt_id),
+        )
         return [ReviewFeedback(item_id=r["id"], version=r["version"], **r["content"]) for r in rows]
 
     def observe_threads(
@@ -454,42 +406,36 @@ class ReviewStore(Repository):
             return
         changed = False
         frozen = {(f.item_id, f.version) for f in baseline if f.kind is ReviewItemKind.INLINE}
-        with self._db.connection() as connection:
-            for thread in snapshot.threads:
-                for comment in thread.comments.items:
-                    if comment.is_bot:
-                        continue
-                    row = connection.execute(
-                        "SELECT item_id,version,observed_at,content,observation_seq FROM review_versions"
-                        " WHERE kind='inline' AND github_id=%s ORDER BY version DESC LIMIT 1",
-                        (comment.github_id,),
-                    ).fetchone()
-                    if row and boundary is not None and row["observation_seq"] > boundary:
-                        continue
-                    old = FeedbackUpdate.model_validate(row["content"]) if row else None
-                    if old and (old.body, old.author, old.updated_at) == (
-                        comment.body, comment.author, comment.updated_at,
-                    ):
-                        # Thread metadata alone is not new reviewer input.
-                        continue
-                    if (row and boundary is None and row["observed_at"] == comment.updated_at
-                            and (row["item_id"], row["version"]) not in frozen):
-                        # A webhook may be ahead of an eventually consistent GraphQL read in the
-                        # same timestamp tick. Only advance the frozen version, never undo a newer one.
-                        continue
-                    update = FeedbackUpdate(
-                        kind=ReviewItemKind.INLINE, github_id=comment.github_id,
-                        author=comment.author, body=comment.body, updated_at=comment.updated_at,
-                        path=thread.path, original_commit_id=comment.original_commit_id,
-                        diff_hunk=old.diff_hunk if old else None,
-                        signal=old.signal if old else "discussion",
-                    )
-                    changed |= self._append_version(
-                        flow.current_attempt_id, None, update,
-                        previous_body=old.body if old else None,
-                    )
-            if changed:
-                self._touch(flow_id, settle_seconds)
+        for thread in snapshot.threads:
+            for comment in thread.comments.items:
+                if comment.is_bot:
+                    continue
+                row = self._latest_version("inline", comment.github_id)
+                if row and boundary is not None and row["observation_seq"] > boundary:
+                    continue
+                old = FeedbackUpdate.model_validate(row["content"]) if row else None
+                if old and (old.body, old.author, old.updated_at) == (
+                    comment.body, comment.author, comment.updated_at,
+                ):
+                    # Thread metadata alone is not new reviewer input.
+                    continue
+                if (row and boundary is None and row["observed_at"] == comment.updated_at
+                        and (row["item_id"], row["version"]) not in frozen):
+                    # A webhook may be ahead of an eventually consistent GraphQL read in the
+                    # same timestamp tick. Only advance the frozen version, never undo a newer one.
+                    continue
+                update = FeedbackUpdate(
+                    kind=ReviewItemKind.INLINE, github_id=comment.github_id,
+                    author=comment.author, body=comment.body, updated_at=comment.updated_at,
+                    path=thread.path, original_commit_id=comment.original_commit_id,
+                    diff_hunk=old.diff_hunk if old else None,
+                    signal=old.signal if old else "discussion",
+                )
+                changed |= self._append_version(
+                    flow.current_attempt_id, None, update, previous_body=old.body if old else None,
+                )
+        if changed:
+            self._touch(flow_id, settle_seconds)
 
     def started(self, job: Job) -> bool:
         """Record model relay once per job stage; return whether this is its first Started."""
@@ -498,8 +444,7 @@ class ReviewStore(Repository):
             return False
         if batch.state is not BatchState.READY:
             raise ValueError("cannot start an inactive review batch")
-        with self._db.connection() as connection:
-            connection.execute("UPDATE review_batches SET state='processing' WHERE id=%s", (batch.id,))
+        self._db.exec("UPDATE review_batches SET state='processing' WHERE id=%s", (batch.id,))
         self.relayed(batch)
         return True
 
@@ -516,36 +461,32 @@ class ReviewStore(Repository):
     def freeze_context(self, batch: ReviewBatch, context: ReviewContext) -> ReviewContext:
         """Called with the workflow lock after network reads; first prepared snapshot wins."""
         batch = self.get_batch(batch.id)
-        if context.batch_id != batch.id or batch.state not in {
-            BatchState.READY, BatchState.PROCESSING,
-        }:
+        if context.batch_id != batch.id or batch.state not in {BatchState.READY, BatchState.PROCESSING}:
             raise ValueError("cannot freeze context for an inactive/different batch")
         if batch.context is not None:
             return batch.context
-        with self._db.connection() as connection:
-            connection.execute("UPDATE review_batches SET context=%s WHERE id=%s",
-                               (Jsonb(context.model_dump(mode="json")), batch.id))
+        self._db.exec("UPDATE review_batches SET context=%s WHERE id=%s",
+                      (Jsonb(context.model_dump(mode="json")), batch.id))
         return context
 
     def invalidate_context(
         self, batch: ReviewBatch, context: ReviewContext, *, job: Job | None = None,
     ) -> None:
         """Discard this decision and atomically retire any undispatched derived job."""
-        with self._db.transaction() as tx, tx.connection() as connection:
+        with self._db.transaction() as tx:
             tx.lock_workflow(batch.flow_id)
             if job is not None:
                 current = tx.lock_job(job.id)
                 if current is None:
                     raise ValueError("review job no longer exists")
                 ReviewStore(tx).for_job(current)
-            cleared = connection.execute(
+            cleared = tx.exec(
                 "UPDATE review_batches SET context=NULL,decision=NULL,inference_job_id=NULL,"
                 " job_id=CASE WHEN %s THEN NULL ELSE job_id END,"
-                " threads=CASE WHEN %s THEN NULL ELSE threads END WHERE id=%s"
-                " AND context=%s",
+                " threads=CASE WHEN %s THEN NULL ELSE threads END WHERE id=%s AND context=%s",
                 (job is not None, job is not None, batch.id, Jsonb(context.model_dump(mode="json"))),
             )
-            if job is not None and cleared.rowcount == 1:
+            if job is not None and cleared == 1:
                 JobStore(tx).retire_preparation(job)
 
     def record_decision(self, batch: ReviewBatch, decision: JudgeDecision) -> None:
@@ -553,16 +494,12 @@ class ReviewStore(Repository):
         batch = self.get_batch(batch.id)
         if batch.context is None or batch.context.digest != decision.context_digest:
             raise ValueError("decision does not match its frozen context")
-        with self._db.connection() as connection:
-            connection.execute("UPDATE review_batches SET decision=%s WHERE id=%s",
-                (Jsonb(decision.model_dump(mode="json")), batch.id))
+        self._db.exec("UPDATE review_batches SET decision=%s WHERE id=%s",
+                      (Jsonb(decision.model_dump(mode="json")), batch.id))
 
     def advance(self, batch_id: int, job: Job) -> None:
         """Transfer a batch to its one derived job without releasing the active-batch constraint."""
-        with self._db.connection() as connection:
-            connection.execute(
-                "UPDATE review_batches SET job_id=%s,state='ready' WHERE id=%s", (job.id, batch_id)
-            )
+        self._db.exec("UPDATE review_batches SET job_id=%s,state='ready' WHERE id=%s", (job.id, batch_id))
 
     def retry(self, previous: Job, replacement: Job) -> None:
         """An explicit retry reuses its frozen inputs and preserves later buffered versions."""

@@ -5,8 +5,8 @@ from __future__ import annotations
 import psycopg
 from pydantic import BaseModel
 
+from app.persistence.database import stored_job_kind
 from app.persistence.reconciliation import PR_RECONCILE_ELIGIBLE, PR_SOURCE
-from app.persistence.records import stored_job_kind
 
 # One statement gives a consistent snapshot and one total SQL execution budget.
 SNAPSHOT_SQL = f"""

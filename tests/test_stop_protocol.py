@@ -47,7 +47,7 @@ from app.controler.workflow.service import ControlService
 from app.domain.models import FlowState, JobKind, JobState, VcsKind
 from app.github import GitHubError, GitHubErrorKind
 from app.github import pull_requests as pr_api
-from app.persistence.records import required
+from app.persistence.database import required
 from app.worker.config import WorkerSettings
 from app.worker.execution.lifecycle import WorkerExecution, WorkerProtocolError
 from app.worker.execution.vcs import _run

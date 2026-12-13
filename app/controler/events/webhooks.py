@@ -16,8 +16,8 @@ from app.controler.workflow.service import ControlService
 from app.github import GitHubApp, GitHubError, retry_delay
 from app.persistence.console_sync import ConsoleSyncStore
 from app.persistence.database import Database
-from app.persistence.settings import SettingsStore, TextSetting
 from app.persistence.webhooks import WebhookStore
+from app.persistence.workers import SettingsStore, TextSetting
 
 
 def _updates_skill_source(payload: dict, database: Database) -> bool:

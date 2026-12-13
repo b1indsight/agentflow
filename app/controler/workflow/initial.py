@@ -15,7 +15,7 @@ from app.domain.models import (
     FlowToolCall,
     Job,
 )
-from app.persistence.tool_calls import ToolCallStore
+from app.persistence.results import ToolCallStore
 
 
 def initial_plan(

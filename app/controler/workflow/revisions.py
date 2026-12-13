@@ -37,10 +37,9 @@ from app.domain.review_models import BatchState, ReviewBatch
 from app.github import GitHubApp, GitHubError, Installation, PullRequest, Repository
 from app.github import repositories as repo_api
 from app.github import threads as thread_api
-from app.persistence.agent_inputs import AgentInputStore
-from app.persistence.attempts import AttemptStore
+from app.persistence.activity import AgentInputStore
 from app.persistence.database import Database
-from app.persistence.flows import FlowStore
+from app.persistence.flows import AttemptStore, FlowStore
 from app.persistence.jobs import JobStore
 from app.persistence.results import ResultStore
 from app.persistence.reviews import ReviewStore

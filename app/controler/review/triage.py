@@ -7,9 +7,8 @@ from app.domain.models import JobKind, TriageVerdict, Verdict
 from app.domain.ports import Judge
 from app.domain.review_models import BatchState, ReviewBatch
 from app.github import GitHubApp, PullRequest, Repository
-from app.persistence.attempts import AttemptStore
 from app.persistence.database import Database
-from app.persistence.flows import FlowStore
+from app.persistence.flows import AttemptStore, FlowStore
 from app.persistence.jobs import JobStore
 from app.persistence.reviews import ReviewStore
 from app.plugins import emit_hook

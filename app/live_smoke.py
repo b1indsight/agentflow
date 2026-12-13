@@ -25,9 +25,8 @@ from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
 from app.contracts.protocol import PROTOCOL_VERSION
 from app.domain.models import FlowState, JobKind, JobState
-from app.persistence.attempts import AttemptStore
 from app.persistence.database import Database
-from app.persistence.flows import FlowStore
+from app.persistence.flows import AttemptStore, FlowStore
 from app.persistence.jobs import JobStore
 from app.persistence.store import Store
 

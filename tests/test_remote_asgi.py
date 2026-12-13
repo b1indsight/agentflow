@@ -34,7 +34,7 @@ from app.controler.api import create_app
 from app.controler.runtime import ServerRuntime
 from app.domain.models import CodingOutput, DeliveryState, FlowState, JobState, VcsKind
 from app.github import Batch
-from app.persistence.records import required
+from app.persistence.database import required
 from app.persistence.store import Store
 from tests.github import RecordingGitHub
 from tests.test_worker_handler import queued_coding as queued_coding  # noqa: PLC0414

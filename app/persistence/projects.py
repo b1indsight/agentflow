@@ -10,12 +10,11 @@ from typing import TypedDict, Unpack
 
 import psycopg
 from psycopg import sql
-from psycopg.rows import class_row
 from pydantic import BaseModel
 
 from app.domain.project_models import ProjectStatus
 from app.github import GitHubError, ProjectConfig, retry_delay
-from app.persistence.repository import Repository
+from app.persistence.database import Repository
 
 
 class Projection(BaseModel):
@@ -82,41 +81,37 @@ class ProjectStore(Repository):
             )
 
     def list_projections(self, *, after: int = 0, limit: int = 100, repo: str | None = None) -> list[Projection]:
-        with self._db.connection() as connection:
-            return connection.cursor(row_factory=class_row(Projection)).execute(
-                "SELECT * FROM project_projections WHERE id>%s AND (%s::text IS NULL OR repo=%s)"
-                " ORDER BY id LIMIT %s", (after, repo, repo, limit),
-            ).fetchall()
+        return self._db.all(
+            "SELECT * FROM project_projections WHERE id>%s AND (%s::text IS NULL OR repo=%s)"
+            " ORDER BY id LIMIT %s", (after, repo, repo, limit), model=Projection,
+        )
 
     def get(self, identity: int) -> Projection:
-        with self._db.connection() as connection:
-            row = connection.cursor(row_factory=class_row(Projection)).execute(
-                "SELECT * FROM project_projections WHERE id=%s", (identity,),
-            ).fetchone()
+        row = self._db.one("SELECT * FROM project_projections WHERE id=%s", (identity,), model=Projection)
         assert row is not None
         return row
 
     def due(self, configs: dict[str, ProjectConfig], limit: int) -> list[Projection]:
         if not configs:
             return []
-        with self._db.connection() as connection:
-            return connection.cursor(row_factory=class_row(Projection)).execute(
-                "SELECT * FROM project_projections p WHERE NOT blocked AND next_at<=%s"
-                " AND EXISTS (SELECT 1 FROM flows f WHERE f.is_issue_owner AND NOT f.history_only"
-                " AND lower(f.repo)=p.repo AND f.issue_number=p.issue_number)"
-                " AND (repo,project_id) IN (SELECT * FROM unnest(%s::text[],%s::text[]))"
-                " ORDER BY next_at,id LIMIT %s",
-                (self._db.now(), list(configs), [c.project_id for c in configs.values()], limit),
-            ).fetchall()
+        return self._db.all(
+            "SELECT * FROM project_projections p WHERE NOT blocked AND next_at<=%s"
+            " AND EXISTS (SELECT 1 FROM flows f WHERE f.is_issue_owner AND NOT f.history_only"
+            " AND lower(f.repo)=p.repo AND f.issue_number=p.issue_number)"
+            " AND (repo,project_id) IN (SELECT * FROM unnest(%s::text[],%s::text[]))"
+            " ORDER BY next_at,id LIMIT %s",
+            (self._db.now(), list(configs), [c.project_id for c in configs.values()], limit),
+            model=Projection,
+        )
 
     def refresh(self, identity: int, config: ProjectConfig) -> Projection | None:
-        with self._db.transaction() as tx, tx.connection() as connection:
-            row = connection.cursor(row_factory=class_row(Projection)).execute(
-                "SELECT * FROM project_projections WHERE id=%s FOR UPDATE", (identity,),
-            ).fetchone()
+        with self._db.transaction() as tx:
+            row = tx.one(
+                "SELECT * FROM project_projections WHERE id=%s FOR UPDATE", (identity,), model=Projection,
+            )
             assert row is not None
             # Projects and the console share the same Flow-only phase projection.
-            fact = connection.execute(
+            fact = tx.one(
                 "SELECT f.id,f.installation_id,CASE"
                 " WHEN c.phase='archived' THEN 'done'"
                 " WHEN c.phase='queued' THEN 'todo' WHEN c.phase='running' THEN 'in_progress'"
@@ -124,14 +119,13 @@ class ProjectStore(Repository):
                 " FROM flows f JOIN console_facts c ON c.id=f.id"
                 " WHERE f.is_issue_owner AND NOT f.history_only AND lower(f.repo)=%s AND f.issue_number=%s",
                 (row.repo, row.issue_number),
-            ).fetchone()
+            )
             if fact is None:
                 return None  # Keep the stored projection until a writable Issue owner exists.
             key = config_key(config)
-            changed = (row.flow_id, row.desired_status, row.config_key) != (fact["id"], fact["status"], key)
-            if changed:
+            if (row.flow_id, row.desired_status, row.config_key) != (fact["id"], fact["status"], key):
                 reset = row.config_key != key
-                connection.execute(
+                tx.exec(
                     "UPDATE project_projections SET flow_id=%s,desired_status=%s,config_key=%s,"
                     " desired_version=desired_version+1,next_at=CASE WHEN %s OR (failures=0 AND NOT blocked)"
                     " THEN %s ELSE next_at END,blocked=CASE WHEN %s THEN FALSE ELSE blocked END,"
@@ -139,41 +133,44 @@ class ProjectStore(Repository):
                     (fact["id"], fact["status"], key, reset, tx.now(), reset, reset, identity),
                 )
             if fact["installation_id"] != config.installation_id:
-                connection.execute("UPDATE project_projections SET blocked=TRUE,last_error=%s WHERE id=%s",
-                                   ("project installation does not match owner Flow", identity))
+                tx.exec(
+                    "UPDATE project_projections SET blocked=TRUE,last_error=%s WHERE id=%s",
+                    ("project installation does not match owner Flow", identity),
+                )
             return ProjectStore(tx).get(identity)
 
     def save(self, row: Projection, **values: Unpack[ProjectionUpdate]) -> None:
         """Update only supplied sync fields while retaining the projection's config fence."""
         if not values:
             raise ValueError("projection update requires at least one field")
-        with self._db.connection() as connection:
-            connection.execute(sql.SQL("UPDATE project_projections SET {} WHERE id=%s AND config_key=%s").format(
-                sql.SQL(",").join(sql.SQL("{}=%s").format(sql.Identifier(key)) for key in values)),
-                (*values.values(), row.id, row.config_key),
-            )
+        self._db.exec(
+            sql.SQL("UPDATE project_projections SET {} WHERE id=%s AND config_key=%s").format(
+                sql.SQL(",").join(sql.SQL("{}=%s").format(sql.Identifier(key)) for key in values)
+            ),
+            (*values.values(), row.id, row.config_key),
+        )
 
     def acknowledge(self, row: Projection, interval: float) -> None:
-        with self._db.connection() as connection:
-            connection.execute(
-                "UPDATE project_projections SET synced_version=GREATEST(synced_version,%s),"
-                " failures=0,last_error=NULL,next_at=CASE WHEN desired_version=%s THEN %s ELSE %s END"
-                " WHERE id=%s AND config_key=%s",
-                (row.desired_version, row.desired_version, self._db.now()+timedelta(seconds=interval),
-                 self._db.now(), row.id, row.config_key),
-            )
+        now = self._db.now()
+        self._db.exec(
+            "UPDATE project_projections SET synced_version=GREATEST(synced_version,%s),"
+            " failures=0,last_error=NULL,next_at=CASE WHEN desired_version=%s THEN %s ELSE %s END"
+            " WHERE id=%s AND config_key=%s",
+            (row.desired_version, row.desired_version, now + timedelta(seconds=interval),
+             now, row.id, row.config_key),
+        )
 
     def failed(self, row: Projection, error: GitHubError) -> None:
         attempts = row.failures + 1
+        now = self._db.now()
         self.save(row, failures=attempts, last_error=str(error), blocked=not error.retryable,
-                  next_at=self._db.now()+timedelta(seconds=retry_delay(attempts, self._db.now(), error)))
+                  next_at=now + timedelta(seconds=retry_delay(attempts, now, error)))
 
     def retry(self, repo: str) -> int:
-        with self._db.connection() as connection:
-            return connection.execute(
-                "UPDATE project_projections SET blocked=FALSE,failures=0,last_error=NULL,next_at=%s,"
-                " cursor=NULL,scan_incomplete=FALSE WHERE repo=%s", (self._db.now(), repo.casefold()),
-            ).rowcount
+        return self._db.exec(
+            "UPDATE project_projections SET blocked=FALSE,failures=0,last_error=NULL,next_at=%s,"
+            " cursor=NULL,scan_incomplete=FALSE WHERE repo=%s", (self._db.now(), repo.casefold()),
+        )
 
     @asynccontextmanager
     async def claim(self, row: Projection) -> AsyncIterator[bool]:

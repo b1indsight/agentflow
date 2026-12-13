@@ -1,10 +1,14 @@
-"""Console display state and bounded reads from its transactional projection."""
+"""Console display state, pagination cursors, and opaque file links."""
 
 import base64
 import hashlib
 import json
 import re
 import shlex
+from typing import Self
+from uuid import uuid4
+
+from pydantic import BaseModel, ConfigDict
 
 from app.contracts.console import (
     ConsoleFailure,
@@ -17,12 +21,44 @@ from app.contracts.console import (
     RepositoryPage,
     SourceStatus,
 )
-from app.persistence.cursor import Cursor
-from app.persistence.records import Row, stored_job_kind
-from app.persistence.repository import Repository
+from app.persistence.database import Repository, Row, required, stored_job_kind
 
 PHASES: tuple[Phase, ...] = ("queued", "running", "review", "blocked", "archived")
 _REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+
+
+class Cursor(BaseModel):
+    """Encode strict JSON models as URL-safe Base64 tokens."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    def encode(self) -> str:
+        return base64.urlsafe_b64encode(self.model_dump_json().encode()).decode()
+
+    @classmethod
+    def decode(cls, token: str) -> Self:
+        try:
+            return cls.model_validate_json(base64.b64decode(token, altchars=b"-_", validate=True))
+        except ValueError:
+            raise ConsoleFailure("cursor_invalid") from None
+
+
+def resolve_snapshot(
+    head_version: int,
+    snapshot: int | None,
+    cursor_snapshot: int | None,
+    *,
+    pin_snapshot: bool = True,
+    since: int | None = None,
+) -> int:
+    if cursor_snapshot is not None and pin_snapshot:
+        if snapshot is not None and snapshot != cursor_snapshot:
+            raise ConsoleFailure("cursor_invalid")
+        snapshot = cursor_snapshot
+    resolved = head_version if snapshot is None else snapshot
+    if not 0 <= resolved <= head_version or (since is not None and not 0 <= since <= resolved):
+        raise ConsoleFailure("snapshot_invalid")
+    return resolved
 
 
 class PageCursor(Cursor):
@@ -96,37 +132,36 @@ def _filters(q: str) -> tuple[str, list[object]]:
     return " AND ".join(clauses), values
 
 
+_SUMMARY_FACT_FIELDS = tuple(
+    field for field in FlowSummary.model_fields
+    if field not in {
+        "id", "repo", "issue_number", "issue_url", "title",
+        "pr_number", "pr_url", "worker_historical", "state_version",
+    }
+)
+
+
 def _summary(row: Row) -> FlowSummary:
     facts = row["facts"]
     repo, issue, pr = facts["repo"], facts["issue_number"], facts["pr_number"]
     # Repository identities originate in GitHub, but validate again before producing links.
     if not isinstance(repo, str) or not _REPO.fullmatch(repo):
         raise ConsoleFailure("repository_identity_invalid", 503)
-    return FlowSummary(
-        id=row["flow_id"],
-        repo=repo,
-        issue_number=issue,
-        issue_url=f"https://github.com/{repo}/issues/{issue}" if issue is not None else None,
-        title=row["title"],
-        pr_number=pr,
-        pr_url=f"https://github.com/{repo}/pull/{pr}" if pr else None,
-        lifecycle=facts["lifecycle"],
-        history_only=facts["history_only"],
-        current_attempt_id=facts["current_attempt_id"],
-        attempt_started_at=facts["attempt_started_at"],
-        archive_reason=facts["archive_reason"],
-        archive_summary=facts["archive_summary"],
-        phase=facts["phase"],
-        action=facts["action"],
-        worker_id=facts["worker_id"],
-        worker_historical=bool(facts["worker_historical"]),
-        revision_cycles=facts["revision_cycles"],
-        branch=facts["branch"],
-        created_at=facts["created_at"],
-        updated_at=facts["updated_at"],
-        archived_at=facts["archived_at"],
-        state_version=row["state_version"],
-    )
+    return FlowSummary.model_validate({
+        **{field: facts[field] for field in _SUMMARY_FACT_FIELDS},
+        "id": row["flow_id"],
+        "repo": repo,
+        "issue_number": issue,
+        "issue_url": f"https://github.com/{repo}/issues/{issue}" if issue is not None else None,
+        "title": row["title"],
+        "pr_number": pr,
+        "pr_url": f"https://github.com/{repo}/pull/{pr}" if pr else None,
+        "worker_historical": bool(facts["worker_historical"]),
+        "state_version": row["state_version"],
+    })
+
+
+_KIND_LABELS = {"initial": "初始化", "ask": "准备", "coding": "编码", "archive": "归档"}
 
 
 def _explanation(facts: Row) -> tuple[str, str]:
@@ -138,51 +173,40 @@ def _explanation(facts: Row) -> tuple[str, str]:
         return f"本次执行已归档 · {outcome}", "如需继续，请重新开工；不会重开历史 PR"
     if facts["lifecycle"] == "finalizing":
         return "正在结束本次执行，尚未归档", "等待停止确认、结果对账和工作区处置完成；不会继续编码"
-    label = {"initial": "初始化", "ask": "准备", "coding": "编码", "archive": "归档"}.get(
-        facts["diagnostic_kind"], "任务"
-    )
+    kind = facts["diagnostic_kind"]
+    label = _KIND_LABELS.get(kind, "任务")
     job = f"任务 #{facts['diagnostic_job_id']}（{label}）"
     if facts["effect_failed"]:
-        return (
-            f"{job}的 GitHub 写入失败，结果尚未应用",
-            "核对远端写入结果与权限，排除故障后由运维核验是否允许重试；不要重复执行编码",
-        )
+        return (f"{job}的 GitHub 写入失败，结果尚未应用",
+                "核对远端写入结果与权限，排除故障后由运维核验是否允许重试；不要重复执行编码")
     if facts["result_pending"]:
-        if facts["verification_retry"]:
-            return (
-                f"{job}的结果校验暂时失败，已安排重试",
-                "等待 Control 按退避计划自动重试校验；持续失败时检查 GitHub 权限与可用性",
-            )
         return (
-            f"{job}的结果已收到，尚未完成校验与应用",
-            "等待 Control 完成结果校验与应用及相关 GitHub 写入",
+            (f"{job}的结果校验暂时失败，已安排重试",
+             "等待 Control 按退避计划自动重试校验；持续失败时检查 GitHub 权限与可用性")
+            if facts["verification_retry"]
+            else (f"{job}的结果已收到，尚未完成校验与应用",
+                  "等待 Control 完成结果校验与应用及相关 GitHub 写入")
         )
-    if facts["diagnostic_state"] == "failed":
-        condition = (
+    state = facts["diagnostic_state"]
+    if state == "failed":
+        return f"{job}：{label}失败", (
             "检查执行记录；归档只能在原 Worker 与执行状态确认安全后由运维重试"
-            if facts["diagnostic_kind"] == "archive"
+            if kind == "archive"
             else "检查执行记录与恢复状态，排除故障后由运维核验是否允许重试"
         )
-        return f"{job}：{label}失败", condition
-    if facts["diagnostic_state"] == "running":
+    if state == "running":
         if facts["recovering"]:
-            return (
-                f"{job}：{label}执行状态待确认",
-                "等待原 Worker 恢复连接并确认执行或结果；不能强制释放绑定或启动重复执行",
-            )
+            return (f"{job}：{label}执行状态待确认",
+                    "等待原 Worker 恢复连接并确认执行或结果；不能强制释放绑定或启动重复执行")
         if not facts["execution_started"]:
-            if facts["preparation_retry"]:
-                return (
-                    f"{job}准备失败，已安排重试",
-                    "等待 Control 按退避计划自动重试准备；持续失败时检查执行记录",
-                )
             return (
-                f"{job}等待 Worker 确认开始",
-                "等待 Worker 确认执行；未收到开始确认不代表可以安全重派",
+                (f"{job}准备失败，已安排重试", "等待 Control 按退避计划自动重试准备；持续失败时检查执行记录")
+                if facts["preparation_retry"]
+                else (f"{job}等待 Worker 确认开始", "等待 Worker 确认执行；未收到开始确认不代表可以安全重派")
             )
         return f"{job}：{label}正在执行", "等待 Worker 返回执行结果"
-    if facts["diagnostic_state"] == "queued":
-        if facts["diagnostic_kind"] == "archive":
+    if state == "queued":
+        if kind == "archive":
             return f"{job}等待原 Worker 接收", "等待原 Worker 在线且无未确认执行，再接收归档任务"
         if facts["worker_id"] is None or facts["worker_historical"]:
             return f"{job}等待分配 Worker", "等待可用 Worker 接收任务"
@@ -190,15 +214,25 @@ def _explanation(facts: Row) -> tuple[str, str]:
     if facts["delivery_state"] == "merged":
         return "PR 已合并，收尾尚未完成", "检查归档执行记录与原 Worker 绑定，排除阻碍后重试收尾"
     if facts["phase"] == "review":
-        if facts["delivery_state"] == "waiting":
-            return "编码已暂停，未创建 PR", "有新内容时继续编码，也可以直接归档；不要求回复"
         return (
-            "PR 已打开，当前没有待执行任务",
-            "等待 GitHub 审核或人工合并；新修订请求会触发后续任务",
+            ("编码已暂停，未创建 PR", "有新内容时继续编码，也可以直接归档；不要求回复")
+            if facts["delivery_state"] == "waiting"
+            else ("PR 已打开，当前没有待执行任务", "等待 GitHub 审核或人工合并；新修订请求会触发后续任务")
         )
     if facts["phase"] == "queued":
         return "尚未绑定可用执行资源", "检查任务排队与 Worker 可用状态"
     return "当前没有可确认的执行进展", "刷新详情并检查执行记录；不根据阶段推断执行进度"
+
+
+def _page_position(
+    cursor: str | None, scope: str, ceiling: int, *other_scopes: str,
+) -> tuple[PageCursor, int]:
+    position = (
+        PageCursor.for_scope(cursor, scope, *other_scopes)
+        if cursor
+        else PageCursor(scope=scope, after=ceiling, ceiling=ceiling)
+    )
+    return position, position.after if cursor else position.ceiling + 1
 
 
 class ConsoleStore(Repository):
@@ -210,75 +244,58 @@ class ConsoleStore(Repository):
     ) -> FlowPage:
         """Intersect board filters with a trusted repository, independently of user input."""
         where, values = _filters(q)
-        repo_where = "TRUE"
-        repo_values: tuple[str, ...] = ()
-        if repo_scope is not None:
-            repo_where, repo_values = "lower(facts->>'repo')=%s", (repo_scope.lower(),)
+        repo_where, repo_values = (
+            ("lower(facts->>'repo')=%s", (repo_scope.lower(),))
+            if repo_scope is not None
+            else ("TRUE", ())
+        )
+        if repo_values:
             where = f"{where} AND {repo_where}"
             values.extend(repo_values)
         scope = _scope("flows", q, phase, *repo_values)
-        with self._db.read_snapshot() as tx, tx.connection() as connection:
+        with self._db.read_snapshot() as tx:
             counts = {key: 0 for key in PHASES}
-            for row in connection.execute(
+            for row in tx.all(
                 f"SELECT facts->>'phase' AS phase,count(*) AS total FROM console_flows WHERE {where} GROUP BY 1",
                 values,
-            ).fetchall():
+            ):
                 counts[row["phase"]] = row["total"]
-            ceiling = connection.execute(
-                f"SELECT coalesce(max(flow_id),0) AS n FROM console_flows WHERE {repo_where}", repo_values,
-            ).fetchone()
-            assert ceiling is not None
-            position = (
-                # A column can continue the mixed first page at the same ID watermark.
-                PageCursor.for_scope(cursor, scope, _scope("flows", q, None, *repo_values))
-                if cursor
-                else PageCursor(scope=scope, after=ceiling["n"], ceiling=ceiling["n"])
-            )
+            ceiling = int(tx.scalar(f"SELECT coalesce(max(flow_id),0) FROM console_flows WHERE {repo_where}", repo_values))
+            # A column can continue the mixed first page at the same ID watermark.
+            position, upper = _page_position(cursor, scope, ceiling, _scope("flows", q, None, *repo_values))
             column = " AND facts->>'phase'=%s" if phase else ""
-            rows = connection.execute(
+            rows = tx.all(
                 "SELECT flow_id,facts-'delivery_body'-'delivery_title' AS facts,"
                 "coalesce(facts->>'task_title',title,facts->>'delivery_title') AS title,state_version"
-                " FROM console_flows WHERE "
-                + where
-                + column
-                + " AND flow_id<=%s AND flow_id<%s ORDER BY flow_id DESC LIMIT %s",
-                (
-                    *values,
-                    *((phase,) if phase else ()),
-                    position.ceiling,
-                    position.after if cursor else position.ceiling + 1,
-                    limit + 1,
-                ),
-            ).fetchall()
+                f" FROM console_flows WHERE {where}{column} AND flow_id<=%s AND flow_id<%s"
+                " ORDER BY flow_id DESC LIMIT %s",
+                (*values, *((phase,) if phase else ()), position.ceiling, upper, limit + 1),
+            )
         more = len(rows) > limit
         return FlowPage(
             items=[_summary(row) for row in rows[:limit]],
             counts=counts,
             has_more=more,
-            next_cursor=PageCursor(
-                scope=scope, after=rows[limit - 1]["flow_id"], ceiling=position.ceiling
-            ).encode()
-            if more
-            else None,
+            next_cursor=PageCursor(scope=scope, after=rows[limit - 1]["flow_id"], ceiling=position.ceiling).encode()
+            if more else None,
         )
 
     def detail(self, flow_id: int) -> FlowDetail:
-        with self._db.connection() as connection:
-            row = connection.execute(
-                "SELECT c.flow_id,c.facts-'delivery_body'-'delivery_title' AS facts,"
-                "coalesce(c.facts->>'task_title',c.title,c.facts->>'delivery_title') AS title,"
-                "c.state_version,f.task_content,a.coding_agent,"
-                " (SELECT CASE WHEN counts.added IS NOT NULL THEN to_jsonb(counts) END FROM jobs j"
-                " CROSS JOIN LATERAL jsonb_to_record(NULLIF(j.result_payload#>'{terminal,result,workspace_diff}',"
-                " 'null'::jsonb)) AS counts(added bigint, deleted bigint, modified bigint)"
-                " JOIN flow_executions x ON x.flow_id=j.flow_id"
-                " AND (x.worker_id,x.workspace,x.generation)=(j.assigned_worker_id,j.workspace,j.generation)"
-                " WHERE NOT f.history_only AND j.attempt_id=f.current_attempt_id AND j.kind IN ('coding','revision')"
-                " AND j.result_payload->>'source'='worker' ORDER BY j.id DESC LIMIT 1) AS workspace_diff"
-                " FROM console_flows c JOIN flows f ON f.id=c.flow_id"
-                " JOIN attempts a ON a.id=f.current_attempt_id WHERE c.flow_id=%s",
-                (flow_id,),
-            ).fetchone()
+        row = self._db.one(
+            "SELECT c.flow_id,c.facts-'delivery_body'-'delivery_title' AS facts,"
+            "coalesce(c.facts->>'task_title',c.title,c.facts->>'delivery_title') AS title,"
+            "c.state_version,f.task_content,a.coding_agent,"
+            " (SELECT CASE WHEN counts.added IS NOT NULL THEN to_jsonb(counts) END FROM jobs j"
+            " CROSS JOIN LATERAL jsonb_to_record(NULLIF(j.result_payload#>'{terminal,result,workspace_diff}',"
+            " 'null'::jsonb)) AS counts(added bigint, deleted bigint, modified bigint)"
+            " JOIN flow_executions x ON x.flow_id=j.flow_id"
+            " AND (x.worker_id,x.workspace,x.generation)=(j.assigned_worker_id,j.workspace,j.generation)"
+            " WHERE NOT f.history_only AND j.attempt_id=f.current_attempt_id AND j.kind IN ('coding','revision')"
+            " AND j.result_payload->>'source'='worker' ORDER BY j.id DESC LIMIT 1) AS workspace_diff"
+            " FROM console_flows c JOIN flows f ON f.id=c.flow_id"
+            " JOIN attempts a ON a.id=f.current_attempt_id WHERE c.flow_id=%s",
+            (flow_id,),
+        )
         if row is None:
             raise ConsoleFailure("flow_not_found", 404)
         facts = row["facts"]
@@ -286,9 +303,8 @@ class ConsoleStore(Repository):
         if facts["action"] in ("initial:queued", "coding:queued", "revision:queued") and not facts["history_only"]:
             agent = row["coding_agent"] or "该 Worker 的默认 Agent"
             condition += f"；Worker 必须已授权使用 {agent}。"
-        flow = _summary(row)
         return FlowDetail(
-            **flow.model_dump(),
+            **_summary(row).model_dump(),
             current_attempt_coding_agent=row["coding_agent"],
             task_content=row["task_content"],
             workspace_diff=row["workspace_diff"],
@@ -301,27 +317,25 @@ class ConsoleStore(Repository):
         """Summarize all child connections without hiding coverage behind a row limit."""
         # Worker children describe historical coverage, not current connection health.
         # Keep their gaps in the status, but let the root own freshness/current errors.
-        with self._db.connection() as connection:
-            rows = connection.execute(
-                "WITH grouped AS (SELECT split_part(source,':',1) AS source,"
-                " CASE WHEN bool_or(status='unavailable') THEN 'unavailable'"
-                " WHEN bool_or(status='syncing') THEN 'syncing'"
-                " WHEN bool_or(pending) THEN 'pending'"
-                " WHEN bool_or(status='partial') THEN 'partial' ELSE 'available' END AS status,"
-                " coalesce(min(reason) FILTER (WHERE source='worker' AND status='unavailable'),"
-                " min(reason)) AS reason,"
-                " CASE WHEN split_part(source,':',1)='worker'"
-                " THEN min(last_success_at) FILTER (WHERE source='worker')"
-                " ELSE min(last_success_at) END AS last_success_at"
-                " FROM console_sync WHERE flow_id=%s GROUP BY split_part(source,':',1))"
-                " SELECT source,status,reason,last_success_at,"
-                " coalesce((SELECT jsonb_agg(DISTINCT limitation) FROM console_sync child,"
-                " jsonb_array_elements_text(child.limitations) limitation WHERE child.flow_id=%s"
-                " AND split_part(child.source,':',1)=grouped.source),'[]') AS limitations"
-                " FROM grouped ORDER BY source",
-                (flow_id, flow_id),
-            ).fetchall()
-        return [SourceStatus.model_validate(row) for row in rows]
+        return self._db.all(
+            "WITH grouped AS (SELECT split_part(source,':',1) AS source,"
+            " CASE WHEN bool_or(status='unavailable') THEN 'unavailable'"
+            " WHEN bool_or(status='syncing') THEN 'syncing'"
+            " WHEN bool_or(pending) THEN 'pending'"
+            " WHEN bool_or(status='partial') THEN 'partial' ELSE 'available' END AS status,"
+            " coalesce(min(reason) FILTER (WHERE source='worker' AND status='unavailable'),"
+            " min(reason)) AS reason,"
+            " CASE WHEN split_part(source,':',1)='worker'"
+            " THEN min(last_success_at) FILTER (WHERE source='worker')"
+            " ELSE min(last_success_at) END AS last_success_at"
+            " FROM console_sync WHERE flow_id=%s GROUP BY split_part(source,':',1))"
+            " SELECT source,status,reason,last_success_at,"
+            " coalesce((SELECT jsonb_agg(DISTINCT limitation) FROM console_sync child,"
+            " jsonb_array_elements_text(child.limitations) limitation WHERE child.flow_id=%s"
+            " AND split_part(child.source,':',1)=grouped.source),'[]') AS limitations"
+            " FROM grouped ORDER BY source",
+            (flow_id, flow_id), model=SourceStatus,
+        )
 
     def repos(self, *, cursor: str | None = None, limit: int = 100) -> RepositoryPage:
         # A name cursor is independently scoped and cannot be used as a Flow cursor.
@@ -333,17 +347,15 @@ class ConsoleStore(Repository):
                     raise ValueError("invalid repository cursor")
             except (ValueError, UnicodeError) as error:
                 raise ConsoleFailure("cursor_invalid") from error
-        with self._db.connection() as connection:
-            rows = connection.execute(
-                "SELECT DISTINCT lower(facts->>'repo') AS repo FROM console_flows"
-                " WHERE lower(facts->>'repo')>%s ORDER BY repo LIMIT %s",
-                (after, limit + 1),
-            ).fetchall()
+        rows = self._db.all(
+            "SELECT DISTINCT lower(facts->>'repo') AS repo FROM console_flows"
+            " WHERE lower(facts->>'repo')>%s ORDER BY repo LIMIT %s",
+            (after, limit + 1),
+        )
         items = [row["repo"] for row in rows[:limit]]
         more = len(rows) > limit
         return RepositoryPage(
-            items=items,
-            has_more=more,
+            items=items, has_more=more,
             next_cursor=base64.urlsafe_b64encode(items[-1].encode()).decode() if more else None,
         )
 
@@ -351,15 +363,9 @@ class ConsoleStore(Repository):
         self.detail(flow_id)
         scope = _scope("jobs", flow_id)
         with self._db.connection() as connection:
-            high = connection.execute(
-                "SELECT coalesce(max(id),0) AS n FROM jobs WHERE flow_id=%s", (flow_id,)
-            ).fetchone()
+            high = connection.execute("SELECT coalesce(max(id),0) AS n FROM jobs WHERE flow_id=%s", (flow_id,)).fetchone()
             assert high is not None
-            position = (
-                PageCursor.for_scope(cursor, scope)
-                if cursor
-                else PageCursor(scope=scope, after=high["n"], ceiling=high["n"])
-            )
+            position, upper = _page_position(cursor, scope, high["n"])
             rows = connection.execute(
                 "SELECT id,flow_id,attempt_id,attempt,kind,state,assigned_worker_id AS worker_id,"
                 " (SELECT coding_agent FROM attempts a WHERE a.id=jobs.attempt_id"
@@ -369,22 +375,14 @@ class ConsoleStore(Repository):
                 " OR prepare_last_error IS NOT NULL OR verify_last_error IS NOT NULL"
                 " THEN 'execution_error' ELSE NULL END AS error_code FROM jobs"
                 " WHERE flow_id=%s AND id<=%s AND id<%s ORDER BY id DESC LIMIT %s",
-                (
-                    flow_id,
-                    position.ceiling,
-                    position.after if cursor else position.ceiling + 1,
-                    limit + 1,
-                ),
+                (flow_id, position.ceiling, upper, limit + 1),
             ).fetchall()
         more = len(rows) > limit
         return JobPage(
             items=[JobSummary.model_validate({**row, "kind": stored_job_kind(row["kind"])}) for row in rows[:limit]],
             has_more=more,
-            next_cursor=PageCursor(
-                scope=scope, after=rows[limit - 1]["id"], ceiling=position.ceiling
-            ).encode()
-            if more
-            else None,
+            next_cursor=PageCursor(scope=scope, after=rows[limit - 1]["id"], ceiling=position.ceiling).encode()
+            if more else None,
         )
 
     def request_sync(self, flow_id: int, *, active_only: bool = True) -> None:
@@ -400,12 +398,34 @@ class ConsoleStore(Repository):
                 # Retire any old claim so a late EOF cannot overwrite the restart.
                 connection.execute(
                     "UPDATE console_sync SET cursor=NULL,claim_token=NULL,claim_until=NULL,"
-                    "dirty=FALSE,failures=0,next_at=now(),status='pending'"
-                    " WHERE flow_id=%s AND source='worker'",
+                    "dirty=FALSE,failures=0,next_at=now(),status='pending' WHERE flow_id=%s AND source='worker'",
                     (flow_id,),
                 )
 
     def rebuild(self, flow_id: int) -> None:
         """Recompute from canonical facts; never replay or fabricate missing historical events."""
-        with self._db.connection() as connection:
-            connection.execute("SELECT console_refresh(%s,TRUE)", (flow_id,))
+        self._db.exec("SELECT console_refresh(%s,TRUE)", (flow_id,))
+
+
+class FileLink(BaseModel):
+    link_id: str
+    worker_id: str
+    file_id: str
+
+
+class FileLinkStore(Repository):
+    """Map public link IDs to authenticated worker identities and private handles."""
+
+    def register(self, worker_id: str, file_id: str) -> FileLink:
+        return required(self._db.one(
+            "INSERT INTO worker_file_links(link_id,worker_id,file_id) VALUES (%s,%s,%s)"
+            " ON CONFLICT(worker_id,file_id) DO UPDATE SET file_id=EXCLUDED.file_id"
+            " RETURNING link_id,worker_id,file_id",
+            (uuid4().hex, worker_id, file_id), model=FileLink,
+        ))
+
+    def get(self, link_id: str) -> FileLink | None:
+        return self._db.one(
+            "SELECT link_id,worker_id,file_id FROM worker_file_links WHERE link_id=%s",
+            (link_id,), model=FileLink,
+        )

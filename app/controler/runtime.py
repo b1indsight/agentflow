@@ -36,14 +36,11 @@ from app.domain.inference_models import InferenceError
 from app.github import GitHubApp
 from app.inference.local import start_local_bub
 from app.persistence.assignments import AssignmentStore
-from app.persistence.controller_listener import ControllerListener
-from app.persistence.database import Database
-from app.persistence.readiness import database_ready
+from app.persistence.database import ControllerListener, Database, database_ready
 from app.persistence.results import ResultStore
 from app.persistence.reviews import ReviewStore
-from app.persistence.settings import SettingsStore
 from app.persistence.webhooks import WebhookStore
-from app.persistence.workers import WorkerStore
+from app.persistence.workers import SettingsStore, WorkerStore
 from app.plugins import get_plugin_manager
 from app.telemetry.logging import configure_logging
 from app.telemetry.metrics import Metrics

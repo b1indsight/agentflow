@@ -12,8 +12,8 @@ from app.contracts.protocol import AssignmentSecret, ExecutionTask
 from app.domain.models import Flow, Job, JobKind, JobState
 from app.github import GitHubApp, GitHubError, GitHubErrorKind, Issue, Repository
 from app.github import repositories as repo_api
-from app.persistence.attempts import AttemptStore
 from app.persistence.database import Database
+from app.persistence.flows import AttemptStore
 
 if TYPE_CHECKING:
     from app.controler.config import ServerSettings

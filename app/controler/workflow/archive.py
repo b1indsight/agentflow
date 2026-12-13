@@ -9,8 +9,7 @@ from app.controler.workflow.plans import failed_plan
 from app.controler.workflow.preparation import FailJob
 from app.domain.models import DeliveryState, Flow, FlowDelivery, FlowState, Job, JobKind, JobState
 from app.persistence.activity import ActivityStore
-from app.persistence.attempts import AttemptStore
-from app.persistence.flows import FlowStore
+from app.persistence.flows import AttemptStore, FlowStore
 from app.persistence.jobs import JobStore
 from app.persistence.results import ResultStore
 

@@ -1,8 +1,8 @@
 """Schedule repairs for current pull-request checks under the workflow lock."""
 
 from app.domain.models import Flow, FlowState, JobKind
-from app.persistence.attempts import AttemptStore
 from app.persistence.database import Database
+from app.persistence.flows import AttemptStore
 from app.persistence.jobs import JobStore
 from app.persistence.reviews import ReviewStore
 from app.persistence.stops import StopStore

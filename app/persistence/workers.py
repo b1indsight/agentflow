@@ -1,24 +1,73 @@
-"""Worker sessions and workspace inventory."""
+"""Worker sessions, workspace inventory, and durable coding runtime settings."""
 
 from __future__ import annotations
 
-from psycopg.rows import class_row
+from enum import StrEnum
+
+from psycopg import sql
 from psycopg.types.json import Jsonb
 
 from app.domain.inference_models import InferenceCapability
 from app.domain.models import (
+    AgentModelSettings,
     CodingBackend,
+    CodingModelSettings,
     JobState,
     WorkerRecord,
     WorkerStatus,
     WorkspaceInventory,
 )
+from app.persistence.database import Repository, required
 from app.persistence.inference import InferenceStore
 from app.persistence.jobs import MAY_HAVE_EXECUTED_SQL
-from app.persistence.records import required
-from app.persistence.repository import Repository
-from app.persistence.settings import SettingsConflict
 from app.persistence.worker_jobs import WorkerJobStore
+
+
+class SettingsConflict(Exception):
+    """Another settings write has advanced the caller's revision."""
+
+
+class TextSetting(StrEnum):
+    """Nullable text columns that can be changed independently of a settings group."""
+
+    SKILL_REPOSITORY = "skill_repository"
+
+
+class SettingsStore(Repository):
+    """Persist individual settings and the revision-guarded coding defaults."""
+
+    def get_value(self, key: TextSetting) -> str | None:
+        row = required(self._db.one(
+            sql.SQL("SELECT {} AS value FROM runtime_settings WHERE id=1").format(sql.Identifier(key.value)),
+        ))
+        return row["value"]
+
+    def set_value(self, key: TextSetting, value: str | None, *, expected: str | None) -> None:
+        """Replace a single value only if it still matches the caller's snapshot (including NULL)."""
+        updated = self._db.exec(
+            sql.SQL("UPDATE runtime_settings SET {col}=%s WHERE id=1 AND {col} IS NOT DISTINCT FROM %s")
+            .format(col=sql.Identifier(key.value)), (value, expected),
+        )
+        if not updated:
+            raise SettingsConflict
+
+    def get(self) -> CodingModelSettings:
+        return required(self._db.one(
+            "SELECT models,revision FROM runtime_settings WHERE id=1", model=CodingModelSettings,
+        ))
+
+    def update(
+        self, models: dict[str, AgentModelSettings], *, expected_revision: int,
+    ) -> CodingModelSettings:
+        row = self._db.one(
+            "UPDATE runtime_settings SET models=%s,revision=revision+1 WHERE id=1 AND revision=%s"
+            " RETURNING models,revision",
+            (Jsonb({agent: settings.model_dump() for agent, settings in models.items()}), expected_revision),
+            model=CodingModelSettings,
+        )
+        if row is None:
+            raise SettingsConflict
+        return row
 
 
 class WorkerStore(Repository):
@@ -42,26 +91,22 @@ class WorkerStore(Repository):
         if repo_workspace_limit <= 0:
             raise ValueError("repo workspace limit must be positive")
         now = self._db.now()
-        with (
-            self._db.transaction() as tx,
-            tx.connection() as connection,
-            connection.cursor(row_factory=class_row(WorkerRecord)) as cursor,
-        ):
+        with self._db.transaction() as tx:
             tx.lock_workers()
-            previous = cursor.execute(
-                "SELECT * FROM workers WHERE worker_id=%s AND repository IS NULL", (worker_id,),
-            ).fetchone()
+            previous = tx.one(
+                "SELECT * FROM workers WHERE worker_id=%s AND repository IS NULL", (worker_id,), model=WorkerRecord,
+            )
             if previous is not None and previous.workspace != workspace:
                 raise ValueError("default workspace identity changed; reconcile the worker root")
-            if connection.execute(
+            if tx.exists(
                 "SELECT 1 FROM workers WHERE worker_id=%s AND workspace=%s AND repository IS NOT NULL",
                 (worker_id, workspace),
-            ).fetchone() is not None:
+            ):
                 raise ValueError("default workspace conflicts with repository inventory")
             if previous is not None and previous.connection_epoch != connection_epoch:
                 WorkerJobStore(tx).requeue_disconnected(worker_id)
                 InferenceStore(tx).recover_inference(worker_id)
-            row = cursor.execute(
+            row = tx.one(
                 "INSERT INTO workers(worker_id,workspace,repo_workspace_limit, protocol_version, status, connection_epoch,"
                 " current_job_id, first_connected_at, last_connected_at, last_seen_at,"
                 " last_error, last_disconnect_reason,execute,coding_agent,allowed_coding_agents)"
@@ -72,25 +117,11 @@ class WorkerStore(Repository):
                 " coding_agent=excluded.coding_agent,allowed_coding_agents=excluded.allowed_coding_agents,"
                 " last_connected_at=excluded.last_connected_at,"
                 " last_seen_at=excluded.last_seen_at, last_error=NULL RETURNING *",
-                (
-                    worker_id,
-                    workspace,
-                    repo_workspace_limit,
-                    protocol_version,
-                    WorkerStatus.ONLINE,
-                    connection_epoch,
-                    now,
-                    now,
-                    now,
-                    execute,
-                    coding_agent,
-                    allowed_coding_agents,
-                ),
-            ).fetchone()
-            connection.execute(
-                "UPDATE workers SET inventory_epoch=NULL WHERE worker_id=%s",
-                (worker_id,),
+                (worker_id, workspace, repo_workspace_limit, protocol_version, WorkerStatus.ONLINE,
+                 connection_epoch, now, now, now, execute, coding_agent, allowed_coding_agents),
+                model=WorkerRecord,
             )
+            tx.exec("UPDATE workers SET inventory_epoch=NULL WHERE worker_id=%s", (worker_id,))
         return required(row)
 
     def report_workspace(self, worker_id: str, epoch: str, item: WorkspaceInventory) -> bool:
@@ -100,17 +131,15 @@ class WorkerStore(Repository):
         Lower reported generations are therefore expected after controller release;
         neither that generation nor the advisory flow_id overwrites controller facts.
         """
-        with self._db.transaction() as tx, tx.connection() as conn:
+        with self._db.transaction() as tx:
             tx.lock_workers()
-            owner = conn.execute(
+            owner = tx.one(
                 "SELECT * FROM workers WHERE worker_id=%s AND repository IS NULL"
                 " AND connection_epoch=%s AND status IN ('online','busy')", (worker_id, epoch),
-            ).fetchone()
+            )
             if owner is None:
                 return False
-            row = conn.execute(
-                "SELECT * FROM workers WHERE worker_id=%s AND workspace=%s", (worker_id, item.workspace),
-            ).fetchone()
+            row = tx.one("SELECT * FROM workers WHERE worker_id=%s AND workspace=%s", (worker_id, item.workspace))
             if row is not None and (row["repository"] != item.repository or item.generation > row["generation"]):
                 return False
             if item.repository is None and (row is None or item.workspace != owner["workspace"] or item.flow_id is not None):
@@ -118,70 +147,61 @@ class WorkerStore(Repository):
             if row is None:
                 if item.generation != 1:
                     return False
-                count = conn.execute(
-                    "SELECT count(*) AS n FROM workers WHERE worker_id=%s AND repository=%s",
+                if item.repository is not None and tx.scalar(
+                    "SELECT count(*) FROM workers WHERE worker_id=%s AND repository=%s",
                     (worker_id, item.repository),
-                ).fetchone()
-                if item.repository is not None and required(count)["n"] >= owner["repo_workspace_limit"]:
+                ) >= owner["repo_workspace_limit"]:
                     return False
-            conn.execute(
+            now = tx.now()
+            tx.exec(
                 "INSERT INTO workers(worker_id,workspace,repository,generation,inventory_epoch,"
                 " protocol_version,status,first_connected_at,last_connected_at,last_seen_at,execute)"
                 " VALUES (%s,%s,%s,%s,%s,%s,'online',%s,%s,%s,FALSE)"
                 " ON CONFLICT(worker_id,workspace) DO UPDATE SET inventory_epoch=EXCLUDED.inventory_epoch",
                 (worker_id, item.workspace, item.repository, item.generation, epoch,
-                 owner["protocol_version"], tx.now(), tx.now(), tx.now()),
+                 owner["protocol_version"], now, now, now),
             )
             return True
 
     def worker_ready(self, worker_id: str, connection_epoch: str,
                      capability: InferenceCapability | None) -> bool:
         """Publish inference readiness for this authenticated, fully registered session only."""
-        with self._db.connection() as connection:
-            result = connection.execute(
-                "UPDATE workers SET inference=%s WHERE worker_id=%s AND connection_epoch=%s"
-                " AND repository IS NULL AND status IN ('online','busy')",
-                (Jsonb(capability.model_dump(mode="json")) if capability else None, worker_id, connection_epoch),
-            )
-            return result.rowcount == 1
+        return self._db.exec(
+            "UPDATE workers SET inference=%s WHERE worker_id=%s AND connection_epoch=%s"
+            " AND repository IS NULL AND status IN ('online','busy')",
+            (Jsonb(capability.model_dump(mode="json")) if capability else None, worker_id, connection_epoch),
+        ) == 1
 
     def worker_disconnected(
-        self,
-        worker_id: str,
-        reason: str | None = None,
-        connection_epoch: str = "",
+        self, worker_id: str, reason: str | None = None, connection_epoch: str = "",
     ) -> None:
         now = self._db.now()
-        with self._db.transaction() as tx, tx.connection() as connection:
+        with self._db.transaction() as tx:
             tx.lock_workers()
-            if connection.execute("SELECT 1 FROM workers WHERE repository IS NULL AND worker_id=%s AND connection_epoch=%s",
-                                  (worker_id, connection_epoch)).fetchone() is None:
+            if not tx.exists(
+                "SELECT 1 FROM workers WHERE repository IS NULL AND worker_id=%s AND connection_epoch=%s",
+                (worker_id, connection_epoch),
+            ):
                 return
             WorkerJobStore(tx).requeue_disconnected(worker_id)
             InferenceStore(tx).recover_inference(worker_id)
-            connection.execute(
+            deadline = now + self._db.recovery_grace
+            tx.exec(
                 "UPDATE flow_executions SET recovery_deadline=COALESCE(recovery_deadline,%s)"
                 " WHERE worker_id=%s AND released_at IS NULL"
                 " AND EXISTS (SELECT 1 FROM workers WHERE repository IS NULL AND worker_id=%s"
                 " AND connection_epoch=%s)",
-                (now + self._db.recovery_grace, worker_id, worker_id, connection_epoch),
+                (deadline, worker_id, worker_id, connection_epoch),
             )
-            connection.execute(
+            tx.exec(
                 "UPDATE jobs SET recovery_deadline=COALESCE(recovery_deadline,%s), updated_at=%s"
                 " WHERE state=%s AND " + MAY_HAVE_EXECUTED_SQL + " AND assigned_worker_id=%s"
                 " AND kind<>'inference'"
                 " AND EXISTS (SELECT 1 FROM workers WHERE repository IS NULL AND worker_id=%s"
                 " AND connection_epoch=%s)",
-                (
-                    now + self._db.recovery_grace,
-                    now,
-                    JobState.RUNNING,
-                    worker_id,
-                    worker_id,
-                    connection_epoch,
-                ),
+                (deadline, now, JobState.RUNNING, worker_id, worker_id, connection_epoch),
             )
-            connection.execute(
+            tx.exec(
                 "UPDATE workers SET status=CASE WHEN EXISTS (SELECT 1 FROM jobs"
                 " WHERE jobs.id=workers.current_job_id AND jobs.state=%s"
                 " AND jobs.started_at IS NOT NULL) OR EXISTS (SELECT 1"
@@ -189,79 +209,61 @@ class WorkerStore(Repository):
                 " AND e.released_at IS NULL) THEN %s ELSE %s END,"
                 " inference=NULL,last_seen_at=%s, last_error=%s, last_disconnect_reason=%s"
                 " WHERE repository IS NULL AND worker_id=%s AND connection_epoch=%s",
-                (
-                    JobState.RUNNING,
-                    WorkerStatus.RECOVERING,
-                    WorkerStatus.OFFLINE,
-                    now,
-                    reason,
-                    reason,
-                    worker_id,
-                    connection_epoch,
-                ),
+                (JobState.RUNNING, WorkerStatus.RECOVERING, WorkerStatus.OFFLINE,
+                 now, reason, reason, worker_id, connection_epoch),
             )
 
     def recover_abandoned_assignments(self) -> None:
         """Fence startup: preserve coding recovery and retry unknown inference attempts."""
-
         now = self._db.now()
-        with self._db.transaction() as tx, tx.connection() as connection:
+        deadline = now + self._db.recovery_grace
+        with self._db.transaction() as tx:
             tx.lock_workers()
-            connection.execute(
-                "UPDATE workers SET status=%s,inference=NULL WHERE repository IS NULL",
-                (WorkerStatus.OFFLINE,),
-            )
+            tx.exec("UPDATE workers SET status=%s,inference=NULL WHERE repository IS NULL", (WorkerStatus.OFFLINE,))
             WorkerJobStore(tx).requeue_disconnected()
             InferenceStore(tx).recover_inference()
-            connection.execute(
+            tx.exec(
                 "UPDATE jobs SET recovery_deadline=COALESCE(recovery_deadline,%s),"
                 " updated_at=%s WHERE kind<>'inference' AND state=%s AND " + MAY_HAVE_EXECUTED_SQL,
-                (now + self._db.recovery_grace, now, JobState.RUNNING),
+                (deadline, now, JobState.RUNNING),
             )
-            connection.execute(
+            tx.exec(
                 "UPDATE flow_executions SET recovery_deadline=COALESCE(recovery_deadline,%s)"
                 " WHERE released_at IS NULL",
-                (now + self._db.recovery_grace,),
+                (deadline,),
             )
 
     def list_workers(self) -> list[WorkerRecord]:
-        with (
-            self._db.connection() as connection,
-            connection.cursor(row_factory=class_row(WorkerRecord)) as cursor,
-        ):
-            return cursor.execute("SELECT * FROM workers WHERE repository IS NULL ORDER BY worker_id").fetchall()
+        return self._db.all("SELECT * FROM workers WHERE repository IS NULL ORDER BY worker_id", model=WorkerRecord)
 
     def list_workspaces(self, worker_id: str) -> list[WorkerRecord]:
         """Project shared authority from the default row onto each concrete inventory row."""
-        with self._db.connection() as conn:
-            return conn.cursor(row_factory=class_row(WorkerRecord)).execute(
-                "SELECT slot.*,owner.protocol_version,owner.status,owner.connection_epoch,owner.draining,"
-                " owner.execute,owner.coding_agent,owner.inference,owner.repo_workspace_limit,owner.last_seen_at,"
-                " owner.allowed_coding_agents,owner.default_coding_agent,"
-                " owner.first_connected_at,owner.last_connected_at,owner.last_disconnect_reason"
-                " FROM workers slot JOIN workers owner ON owner.worker_id=slot.worker_id AND owner.repository IS NULL"
-                " WHERE slot.worker_id=%s ORDER BY slot.workspace", (worker_id,),
-            ).fetchall()
+        return self._db.all(
+            "SELECT slot.*,owner.protocol_version,owner.status,owner.connection_epoch,owner.draining,"
+            " owner.execute,owner.coding_agent,owner.inference,owner.repo_workspace_limit,owner.last_seen_at,"
+            " owner.allowed_coding_agents,owner.default_coding_agent,"
+            " owner.first_connected_at,owner.last_connected_at,owner.last_disconnect_reason"
+            " FROM workers slot JOIN workers owner ON owner.worker_id=slot.worker_id AND owner.repository IS NULL"
+            " WHERE slot.worker_id=%s ORDER BY slot.workspace", (worker_id,), model=WorkerRecord,
+        )
 
     def set_default_coding_agent(self, worker_id: str, agent: CodingBackend | None,
                                  *, expected: CodingBackend | None) -> None:
-        with self._db.transaction() as tx, tx.connection() as conn:
-            owner = conn.execute(
+        with self._db.transaction() as tx:
+            owner = tx.one(
                 "SELECT default_coding_agent, coding_agent, allowed_coding_agents FROM workers"
                 " WHERE worker_id=%s AND repository IS NULL AND execute FOR UPDATE", (worker_id,),
-            ).fetchone()
+            )
             if owner is None or (agent is not None and agent not in
                                  (owner["allowed_coding_agents"] or [owner["coding_agent"]])):
                 raise ValueError("worker does not authorize this coding agent")
             if owner["default_coding_agent"] != expected:
                 raise SettingsConflict
-            conn.execute("UPDATE workers SET default_coding_agent=%s WHERE worker_id=%s AND repository IS NULL",
-                         (agent, worker_id))
+            tx.exec("UPDATE workers SET default_coding_agent=%s WHERE worker_id=%s AND repository IS NULL",
+                    (agent, worker_id))
 
     def drain(self, worker_id: str, enabled: bool) -> None:
-        with self._db.connection() as conn:
-            result = conn.execute(
-                "UPDATE workers SET draining=%s WHERE worker_id=%s AND repository IS NULL", (enabled, worker_id),
-            )
-            if result.rowcount != 1:
-                raise ValueError('unknown worker')
+        if self._db.exec(
+            "UPDATE workers SET draining=%s WHERE worker_id=%s AND repository IS NULL", (enabled, worker_id),
+        ) != 1:
+            raise ValueError("unknown worker")

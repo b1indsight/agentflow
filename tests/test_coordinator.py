@@ -171,7 +171,7 @@ async def test_initial_freezes_flow_base_and_fetches_full_issue_for_naming_and_c
 ])
 async def test_assignment_selects_coding_default_without_inference_capability(store, agent_type, expected, effort):
     from app.controler.workflow.preparation import ExecutionInputs
-    from app.persistence.settings import SettingsStore
+    from app.persistence.workers import SettingsStore
 
     flow = ControlService(database=store.database).create_flow("owner/repo", 8, 42, coding_agent=agent_type)
     allowed = None if agent_type == "codex" else ["codex", agent_type]
@@ -532,7 +532,7 @@ async def test_recovery_applies_unassigned_control_failure_without_rewriting_inb
 
 async def test_ask_job_uses_utility_model_without_push_secret(store):
     from app.controler.workflow.preparation import ExecutionInputs
-    from app.persistence.settings import SettingsStore
+    from app.persistence.workers import SettingsStore
     from tests.workspace_fixtures import report_settled
 
     flow = ControlService(database=store.database).create_flow(
