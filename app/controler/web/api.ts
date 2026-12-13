@@ -1,3 +1,4 @@
+import { phases } from "./phases";
 import { jsonCacheBytes, SessionCache } from "./sessionCache";
 import { codingAgents, type CodingAgent, type WorkerAgent } from "./types";
 import type {
@@ -7,6 +8,7 @@ import type {
   FlowDetail,
   FlowPage,
   FlowStatus,
+  FlowSummary,
   FlowTarget,
   FlowTargetPage,
   InferenceNoticePage,
@@ -279,13 +281,72 @@ async function imagePayload(files: File[]) {
   return { images };
 }
 
+/** Strip detail-only payloads before retaining a row in the board cache. */
+export function flowSummary(flow: FlowDetail): FlowSummary;
+export function flowSummary(flow: Partial<FlowDetail>): Partial<FlowSummary>;
+export function flowSummary({
+  task_content,
+  workspace_diff,
+  reason,
+  next_condition,
+  sources,
+  current_attempt_coding_agent,
+  ...summary
+}: Partial<FlowDetail>): Partial<FlowSummary> {
+  return summary;
+}
+
+const nullableText = (value: unknown) =>
+  value === null || typeof value === "string";
+const validTime = (value: unknown) =>
+  typeof value === "string" && Number.isFinite(Date.parse(value));
+
+/** An incomplete row must not mask a complete detail read of the same version. */
+function completeSummary(row: Partial<FlowSummary>): row is FlowSummary {
+  return (
+    Number.isSafeInteger(row.id) &&
+    typeof row.repo === "string" &&
+    row.repo.length > 0 &&
+    nullableText(row.title) &&
+    (row.issue_number === null || Number.isSafeInteger(row.issue_number)) &&
+    nullableText(row.issue_url) &&
+    (row.pr_number === null || Number.isSafeInteger(row.pr_number)) &&
+    nullableText(row.pr_url) &&
+    phases.some(([phase]) => phase === row.phase) &&
+    (row.lifecycle === row.phase ||
+      (row.lifecycle === "finalizing" && row.phase === "running")) &&
+    typeof row.history_only === "boolean" &&
+    typeof row.action === "string" &&
+    nullableText(row.worker_id) &&
+    typeof row.worker_historical === "boolean" &&
+    Number.isSafeInteger(row.revision_cycles) &&
+    nullableText(row.branch) &&
+    validTime(row.created_at) &&
+    validTime(row.updated_at) &&
+    Number.isSafeInteger(row.current_attempt_id) &&
+    validTime(row.attempt_started_at) &&
+    (row.archive_reason === null ||
+      row.archive_reason === "succeeded" ||
+      row.archive_reason === "abandoned") &&
+    nullableText(row.archive_summary) &&
+    (row.archived_at === null || validTime(row.archived_at)) &&
+    Number.isSafeInteger(row.state_version)
+  );
+}
+
+/** A confirmed ID is enough to open the detail and recover a missing summary. */
+export interface CreatedFlow {
+  id: number;
+  summary?: FlowSummary;
+}
+
 export const createFlow = async (
   target: FlowTarget,
   task: string,
   files: File[] = [],
   codingAgent?: CodingAgent,
-) => {
-  const flow = await api<FlowDetail>("/api/flows", {}, undefined, {
+): Promise<CreatedFlow> => {
+  const flow = await api<Partial<FlowDetail>>("/api/flows", {}, undefined, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -295,10 +356,12 @@ export const createFlow = async (
       ...(await imagePayload(files)),
     }),
   });
-  // An incomplete success response cannot identify the committed Flow for verification/navigation.
-  if (!Number.isSafeInteger(flow.id) || flow.id <= 0)
+  // Without an ID the owner must verify the write before trying again.
+  const summary = flowSummary(flow);
+  const { id } = summary;
+  if (typeof id !== "number" || !Number.isSafeInteger(id) || id <= 0)
     throw new Error("创建响应缺少有效的 Flow ID");
-  return flow;
+  return completeSummary(summary) ? { id, summary } : { id };
 };
 
 /** Only explicit refusals prove no Flow was created; lost responses must never be resent. */
