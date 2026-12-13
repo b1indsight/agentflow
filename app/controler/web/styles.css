@@ -2630,6 +2630,7 @@ pre code {
   justify-content: space-between;
   gap: 12px;
   padding: 4px 16px;
+  color: var(--muted);
   background: var(--paper);
   border-bottom: 1px solid var(--line);
 }
@@ -2639,7 +2640,6 @@ pre code {
   gap: 12px;
   flex-wrap: wrap;
   font-size: var(--text-control);
-  color: var(--muted);
 }
 .file-actions {
   display: flex;
@@ -2651,6 +2651,7 @@ pre code {
   width: 36px;
   height: 36px;
   padding: 0;
+  color: inherit;
 }
 /* Match the 13px ink height of 14px status text, including the fixed stroke. */
 .file-action .lucide {
