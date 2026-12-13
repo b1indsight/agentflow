@@ -54,6 +54,7 @@ from app.persistence.stops import StopStore
 
 if TYPE_CHECKING:
     from app.github import GitHubError
+    from app.persistence.database import Database
 
 _ASSIGNMENT_FLOW = (
     " EXISTS (SELECT 1 FROM flows current_flow WHERE current_flow.id=jobs.flow_id"
@@ -424,14 +425,19 @@ class AssignmentStore(Repository):
                     token,
                 ),
             )
-            if started.rowcount == 1 and candidate.continues_pr:
-                # Count in the same transaction as Started: a control crash before feedback
-                # relay bookkeeping must not leave a real invocation outside the revision cap.
+            if started.rowcount == 1:
+                self._count_revision(tx, candidate)
+            return started.rowcount == 1
+
+    @staticmethod
+    def _count_revision(tx: Database, job: Job) -> None:
+        """Count once in the transaction recording the first durable execution evidence."""
+        if job.continues_pr:
+            with tx.connection() as connection:
                 connection.execute(
                     "UPDATE attempts SET revision_cycles=revision_cycles+1,updated_at=%s WHERE id=%s",
-                    (now, attempt_id),
+                    (tx.now(), job.attempt_id),
                 )
-            return started.rowcount == 1
 
     def heartbeat_assignment(
         self,
@@ -634,12 +640,18 @@ class AssignmentStore(Repository):
                 return "rejected"
             if not self.assignment_active(job_id, worker_id, token, connection_epoch):
                 return "rejected"
+            # The terminal can be the first proof of execution after a lost Started.
+            # Do not extend a lease for already completed work.
+            missed_start = row.awaiting_start_evidence
             stored = connection.execute(
                 "UPDATE jobs SET result_payload=%s, result_digest=%s,"
+                " started_at=CASE WHEN %s THEN %s ELSE started_at END,"
                 " result_received_at=%s, updated_at=%s"
                 " WHERE id=%s AND state=%s",
-                (Jsonb(payload), digest, now, now, job_id, JobState.RUNNING),
+                (Jsonb(payload), digest, missed_start, now, now, now, job_id, JobState.RUNNING),
             )
+            if stored.rowcount == 1 and missed_start:
+                self._count_revision(tx, row)
             return "pending" if stored.rowcount == 1 else "rejected"
 
     def finish_assignment(

@@ -17,8 +17,8 @@
 
 | 持有者 | 状态和职责 | 与 ServerCallbacks 的交接 |
 |---|---|---|
-| WorkerRegistration | 登记连接、库存分页、就绪状态和离线登记。 | 按页核对未启动任务和中断归档，记录哪些 Flow 仍可能有写入进程。末页验证默认工作区和连接代次。[注册与库存](../../app/controler/workers/registration.py) |
-| ServerCallbacks | 旧 Job 的恢复决定，按 Flow 排队的就绪执行、启动与停止回执；每条连接的 [CriticalReplies](../../app/controler/workers/replies.py) 保存并重放关键回复。 | 驱动 poll 顺序，发送已授权的执行调用，接收启动、心跳、结果和停止确认。归档事务为原 worker 写入会话归档 Job，按 Flow 队首派发。[连接驱动](../../app/controler/workers/callbacks.py) |
+| WorkerRegistration | 登记连接与库存，重建分配占位，决定未启动任务和归档如何恢复，管理待确认回执。 | 按页核对未启动任务和中断归档，记录哪些 Flow 仍可能有写入进程。末页验证默认工作区和连接代次。[注册与库存](../../app/controler/workers/registration.py) |
+| ServerCallbacks | 按 Flow 排队的就绪执行、启动与停止回执。每条连接的 [CriticalReplies](../../app/controler/workers/replies.py) 保存并重放关键回复。 | 驱动 poll 顺序，发送已授权的执行调用，接收启动、心跳、结果和停止确认。归档事务为原 worker 写入会话归档 Job，按 Flow 队首派发。[连接驱动](../../app/controler/workers/callbacks.py) |
 | Session | 接收期限和连接等待。 | ServerCallbacks 根据在途工作启停计时，并在接受有效消息后报告活动。 |
 | JobCoordinator | 按 worker 和连接代次管理已领取的普通 Job，初始化正文、配置和凭据，并为未发分配续租。 | 初始化成功后把 Job 和执行参数放进该 Flow 的 DispatchQueue。[_initialize_and_enqueue](../../app/controler/workflow/coordinator.py) |
 | WorkspaceProvisioning | 查询目录需求，维护各仓库的在途请求、超时和重试时间，处理增配回复。 | poll 在每轮普通执行派发后检查增配。worker 上报实际库存时仍由注册和库存入口处理。[工作区增配](../../app/controler/workers/provisioning.py) |
@@ -41,7 +41,7 @@ Flow 工具请求由 ServerFlowCallbacks 处理，文件请求由 ServerFileCall
 
 ## 用一次编码 Job 串起这些接口
 
-1. **连接就绪。** Runtime 创建实例；Gateway 发布连接并调用 opened。WorkerRegistration 登记库存，ServerCallbacks 核对旧执行，最后一页核对完成后回复 Registered(ready=True)。[握手](../../app/controler/workers/registration.py)
+1. **连接就绪。** Runtime 创建实例；Gateway 发布连接并调用 opened。WorkerRegistration 登记库存、核对旧执行，ServerCallbacks 在最后一页核对完成后回复 Registered(ready=True)。[握手](../../app/controler/workers/registration.py)
 2. **领取并发出。** JobCoordinator 在领取后初始化执行输入并交给对应 Flow 的队列。轮到队首时，poll 核验授权，调用 ExecuteRequest.from_job，登记等待启动状态和结果回调并发送。凭据只保存在内存中。[领取和初始化](../../app/controler/workflow/coordinator.py) · [派发](../../app/controler/workers/callbacks.py)
 3. **接收执行进度。** worker 发 server.execution_started，回调核对 Job 和 token，调用 AssignmentStore 写启动记录，清除等待启动标记。心跳走续租路径。执行中的 Flow 工具请求由 Dispatcher 直接交给 Flow 子回调；文件登记由 Runtime 同时挂载的 ServerFileCallbacks 处理。[启动](../../app/controler/workers/callbacks.py) · [心跳](../../app/controler/workers/callbacks.py) · [同连接的文件回调](../../app/controler/runtime.py#L163)
 4. **保存结果并确认。** worker.execute 的终态回复进入 on_result，先持久化，再调用 ResultApplication.apply。worker 随后的 server.accept_result 进入 on_accept_result；接受完成后移除匹配的执行条目并唤醒调度。业务回执和 Session 的传输 ACK 各自有独立的处理点。[终态处理](../../app/controler/workers/callbacks.py) · [结果确认](../../app/controler/workers/callbacks.py)
@@ -281,3 +281,11 @@ Worker 已报告 `received` 时，继续执行原有准备校验。若尚不清�
 Worker 独立上报 `unconfirmed_writers` 中的 Flow ID。控制端在本次连接保留这些 Flow 的占用和停止请求，暂停领取、补发和发送无法完成的停止命令。等待主机重启期间，连接超时仍由其他活跃任务决定。Worker 处理未收到的后继任务时也要核对同一 Flow 的写入证据。[停止和归档测试](../../tests/test_archive_recovery.py) · [跨任务取消测试](../../tests/test_conversation_worker.py)
 
 旧 JSON 导入缺少主机启动标识时，在首次记录执行器丢失时补齐基准。无法取得可靠标识时仍保留占用。两端需要同步升级，沿用 SQLite v5。
+
+### 2026-12-14 收拢注册恢复与终态确认
+
+旧入口把结果和确认请求当作活跃执行续租。无交付分支的初始化任务到达恢复期限时，每次重放都可能触发连接关闭。现在 WorkerRegistration 负责注册时的分配占位和日志决定，ServerCallbacks 分别处理活跃消息和终态，确认结果无需续租。最后一次心跳携带终态时使用同一规则。缺失的启动记录和修订计数随首份有效结果一同提交。协议仍为 v51，数据库结构不变。
+
+停止确认时清除原任务的取消标记。重试任务在启动前断线仍会报告 `received`。补充第 33 个未确认写入者单独占页的测试，验证控制端在末页之前不发送停止请求。
+
+回归对照可运行 `uv run --frozen pytest tests/test_worker_handler.py tests/test_stop_protocol.py tests/test_conversation_worker.py -k "expired_initial_receipt or reconnection_during_stop or acknowledged_writers_page or reconnect_confirms_each"`。旧实现无法确认过期分配的结果，停止后也漏报新任务。仅拆分结果入口时，心跳携带结果仍触发旧续租检查。上述场景现均通过，其他 Flow 仍可继续处理结果。

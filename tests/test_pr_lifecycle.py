@@ -149,7 +149,7 @@ async def test_closed_missing_journal_preserves_late_result_and_reopen(store, pe
     runtime = server_runtime(github=github, clock=store.now)
     handler = server_callbacks(runtime, "worker-a", "restart")
     # Missing journal is not proof of execution failure: its original result may still arrive.
-    handler._restore_assignments()
+    handler.registration.restore_assignments()
     assert not handler.matches_current(job.id, job.assignment_token)
     assert store.jobs.get_job(job.id).result_received_at is None
     assert store.jobs.get_job(job.id).state is JobState.RUNNING

@@ -538,6 +538,50 @@ async def test_redelivery_accepts_live_traffic_without_a_second_started(store, q
         await callbacks.aclose()
 
 
+@pytest.mark.parametrize("piggyback", [False, True])
+async def test_expired_initial_receipt_needs_no_new_lease(store, server_runtime, piggyback):
+    # No delivery branch exists yet. An expired lease must not prevent terminal replay.
+    from tests.test_workspace_claims import claim, queued
+
+    runtime = server_runtime(clock=store.now)
+    original = server_callbacks(runtime, "worker-1", "old")
+    original.session.send = AsyncMock(return_value=True)
+    original.on_published()
+    await original.on_opened()
+    queued(store)
+    job = claim(store, "worker-1", "claim", "old")
+    assert store.assignments.authorize_dispatch(job.id, "worker-1", "claim", "old")
+    assert store.assignments.start_assignment(job.id, job.attempt_id, "worker-1", "claim", "old")
+    original.on_closed()
+    deadline = store.jobs.get_job(job.id).recovery_deadline
+    assert deadline is not None
+    store._db._clock = lambda: deadline
+    store.assignments.sweep_expired_assignments()
+    items = terminal_items(Failed(job_id=job.id, assignment_token="claim", error="executor lost"))
+    for epoch in ("new", "ack-lost"):
+        cb = server_callbacks(runtime, "worker-1", epoch)
+        cb.register.unconfirmed_writers = [job.flow_id]
+        cb.register.receipts = [FlowReceipt(flow_id=job.flow_id, job_id=job.id, assignment_token="claim")]
+        cb.session.send = AsyncMock(return_value=True)
+        cb.bind(Dispatcher())
+        cb.routes.freeze()
+        cb.on_published()
+        await cb.on_opened()
+        try:
+            message = Heartbeat(
+                **message_header(epoch), control="heartbeat", job_id=job.id,
+                assignment_token="claim", payload=list(items),
+            ) if piggyback else worker_message(*items, epoch=epoch)
+            await cb.routes.route(message).run()
+            assert isinstance(cb.session.send.await_args.args[0].payload[0], AcceptResultResponse)
+            assert store.jobs.get_job(job.id).state is JobState.FAILED
+            assert store.flows.get_flow(job.flow_id).state is FlowState.BLOCKED
+            assert not cb.dispatch.executions
+        finally:
+            await cb.aclose()
+            cb.on_closed()
+
+
 async def test_reconnect_confirms_each_flow_only_on_its_own_traffic(store, server_runtime):
     # One lost executor must not block a sibling's offline result or renew the lost lease.
     from tests.test_workspace_claims import claim, queued
@@ -567,13 +611,20 @@ async def test_reconnect_confirms_each_flow_only_on_its_own_traffic(store, serve
 
     callbacks = server_callbacks(runtime, "worker-1", "new")
     callbacks.register.inventory = original.register.inventory
-    callbacks.register.unconfirmed_writers = [lost.flow_id]
+    # The stop target is the 33rd writer, on the final page.
+    callbacks.register.inventory_complete = False
+    callbacks.register.unconfirmed_writers = list(range(1000, 1000 + MAX_PAYLOAD_ITEMS))
     callbacks.session.send = AsyncMock(return_value=True)
     callbacks.bind(Dispatcher())
     callbacks.routes.freeze()
     callbacks.on_published()
     await callbacks.on_opened()
     callbacks.session.send.assert_awaited_once()
+    assert not callbacks.registered and not callbacks.is_stopping(lost.id)
+    last = Inventory(**message_header("new"), control="inventory", payload=[], inventory=[], recoveries=[],
+                     unconfirmed_writers=[lost.flow_id], inventory_complete=True)
+    await callbacks.routes.route(last).run()
+    assert callbacks.session.send.await_count == 2
     assert callbacks.registered and not callbacks.session.send.await_args.args[0].recoveries
     assert not callbacks.matches_current(lost.id, "1")
     assert not callbacks.matches_current(completed.id, "2")

@@ -8,6 +8,7 @@ from pydantic import SecretStr
 
 from app.contracts.conversation import HistoryPage
 from app.contracts.protocol import (
+    MAX_PAYLOAD_ITEMS,
     AcceptResultRequest,
     AcceptResultResponse,
     AcceptStop,
@@ -16,6 +17,7 @@ from app.contracts.protocol import (
     ConversationResult,
     ExecuteResult,
     HistoryArguments,
+    Inventory,
     RecoveryDecision,
     Register,
     ResultAcceptance,
@@ -460,6 +462,34 @@ async def test_lost_executor_persists_failure_and_replays_without_relaunch(tmp_p
         finally:
             running.cancel()
             await asyncio.gather(running, return_exceptions=True)
+
+
+async def test_acknowledged_writers_page_independently_of_receipts(tmp_path):
+    # The only evidence on page two can be an old writer whose failure was already ACKed.
+    for flow in range(1, MAX_PAYLOAD_ITEMS + 2):
+        state = ExecutionState(tmp_path, flow)
+        state.record_received(_assignment(job_id=flow, flow_id=flow))
+        state.record_started()
+        state.record_lost_executor()
+        state.acknowledge(flow, JobState.FAILED)
+    owner = WorkerExecution(worker_id="worker", executor=SimpleNamespace(), state=state)
+    runtime = await worker_runtime(execution=owner)
+    connection = Connection()
+    running = asyncio.create_task(run_worker(runtime, connection))
+    try:
+        first = await connection.receive_message()
+        assert isinstance(first, Register) and not first.inventory_complete
+        assert first.unconfirmed_writers == list(range(1, MAX_PAYLOAD_ITEMS + 1))
+        reply = registered(epoch="new")
+        reply.ready = False
+        await connection.incoming.put(reply.model_dump_json())
+        last = await connection.receive_message()
+        assert isinstance(last, Inventory) and last.inventory_complete
+        assert last.unconfirmed_writers == [MAX_PAYLOAD_ITEMS + 1]
+        assert not last.receipts and not last.recoveries
+    finally:
+        running.cancel()
+        await asyncio.gather(running, return_exceptions=True)
 
 
 async def test_unconfirmed_writer_does_not_interrupt_sibling_messages(tmp_path):

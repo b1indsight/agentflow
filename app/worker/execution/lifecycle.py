@@ -93,14 +93,14 @@ class WorkerExecution:
         self._stop_request: StopFence | None = None
         self._shutdown_task: asyncio.Task[None] | None = None
 
+    @property
+    def _owned(self) -> bool:
+        """Execution and cleanup tasks retain ownership until their outcome is collected."""
+        return self._execution is not None or self._stop_task is not None or self._shutdown_task is not None
+
     def receive(self, assignment: AssignmentArguments) -> None:
         """Persist received before the connection sends Started; do not start any work."""
-        if (
-            self.state.assignment is not None
-            or self._execution is not None
-            or self._stop_task is not None
-            or self._shutdown_task is not None
-        ):
+        if self.state.assignment is not None or self._owned:
             raise WorkerProtocolError("received a second assignment while busy")
         record = self.state.load()
         if record is not None and record.stopped is not None and not record.acknowledged:
@@ -110,18 +110,12 @@ class WorkerExecution:
     def start(self) -> None:
         """After Started was sent, persist started and launch without an intervening await."""
         assignment = self.state.assignment
-        if (
-            assignment is None
-            or self._execution is not None
-            or self._stop_task is not None
-            or self._shutdown_task is not None
-        ):
+        if assignment is None or self._owned:
             raise WorkerProtocolError("active assignment is missing or already executing")
         self.state.record_started()
         self._launch(assignment)
 
     def _launch(self, assignment: AssignmentArguments) -> None:
-        self._cancel_requested = False
         with logger.contextualize(
             flow_id=assignment.flow_id, job_id=assignment.job_id, worker_id=self.worker_id
         ):
@@ -172,8 +166,7 @@ class WorkerExecution:
     def recovery(self) -> RecoveryDescriptor | None:
         """Report durable evidence only after retrying any unpersisted completed result."""
         self._collect_finished()
-        if (self._execution is not None or self._cancel_requested
-                or self._stop_task is not None or self._shutdown_task is not None):
+        if self._owned:
             return None
         return self.state.recovery()
 
@@ -195,8 +188,7 @@ class WorkerExecution:
         if message.action == "reject":
             self.state.clear_rejected(message.job_id)
             return
-        if (self._execution is not None or self._cancel_requested
-                or self._stop_task is not None or self._shutdown_task is not None):
+        if self._owned:
             raise WorkerProtocolError("cannot restart an owned execution")
         self._launch(self.state.resume_archive())
 
@@ -433,6 +425,7 @@ class WorkerExecution:
         self.state.acknowledge_stop(accepted)
         self._stop_task = None
         self._stop_request = None
+        self._cancel_requested = False
 
     async def shutdown(self) -> None:
         """Finish owned cleanup before returning, even if the caller is repeatedly cancelled."""

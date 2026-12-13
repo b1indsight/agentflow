@@ -18,14 +18,14 @@ from app.contracts.protocol import (
     ExecuteRequest,
     ExecuteResult,
     Failed,
+    FlowSearchCall,
+    FlowToolRequest,
     Heartbeat,
     InferenceRequest,
     InferenceResult,
     Inventory,
     InventoryPage,
     MissingExecution,
-    RecoveryDecision,
-    RecoveryDescriptor,
     Register,
     Registered,
     RenewPushCredential,
@@ -112,7 +112,7 @@ class ServerCallbacks:
         self.session.drain_timeout = heartbeat_timeout
         self.poll_interval = poll_interval
         self.heartbeat_interval = heartbeat_interval
-        self.registration = WorkerRegistration(database, worker_id, register, self.epoch)
+        self.registration = WorkerRegistration(database, worker_id, register, self.epoch, self.dispatch)
         self.protocol = ServerProtocol(session, worker_id, retryable=ResultPending)
         self.replies = CriticalReplies(session.send_payload)
         self._unmatched_error_logged = False
@@ -168,18 +168,10 @@ class ServerCallbacks:
         if isinstance(reply, StopResult):
             await self.on_stopped(reply, message)
             return
-        # Old results can replay after another assignment starts. The payload's job_id
-        # is only a lookup hint; the original call ID must match persisted credentials.
         if isinstance(reply, ExecuteResult):
-            job = self.jobs.get_job(reply.job_id)
-            if (
-                job is not None
-                and job.assigned_worker_id == self.worker_id
-                and job.assignment_token is not None
-                and reply.reply_to == execution_call_id(job.id, job.assignment_token)
-            ):
-                await self.on_result(reply, message)
-                return
+            # The same identity and digest checks apply with or without a live reply route.
+            await self.on_result(reply, message)
+            return
         raise ProtocolViolation("reply has no matching invocation")
 
     @property
@@ -189,18 +181,9 @@ class ServerCallbacks:
     def on_published(self) -> None:
         self.registration.publish()
 
-    def _restore_assignments(self) -> None:
-        """Requeue unsent preparations and reserve each potentially running Flow."""
-        for claim in self.assignments.reconnect_claims(self.worker_id):
-            if not claim.may_have_executed and self.assignments.requeue_assignment(
-                claim.job_id, self.worker_id, claim.token, self.epoch
-            ):
-                continue
-            self.dispatch.reserve(claim)
-
     async def on_opened(self) -> None:
         if self.register.execute:
-            self._restore_assignments()
+            self.registration.restore_assignments()
         await self._handle_inventory_page(self.register)
 
     async def _handle_inventory_page(self, page: InventoryPage) -> None:
@@ -218,7 +201,7 @@ class ServerCallbacks:
         stopping = {stop.job_id for stop in pending}
         decisions = []
         for request in page.recoveries:
-            if request.job_id not in stopping and (decision := self._recover(request)):
+            if request.job_id not in stopping and (decision := self.registration.recover(request)):
                 decisions.append(decision)
         if page.inventory_complete:
             self.registration.finish()
@@ -234,10 +217,8 @@ class ServerCallbacks:
 
     def _acknowledged(self, flow_id: int, job_id: int, token: str) -> None:
         """Only an ACK written for the reported journal may release its successor."""
-        receipt = self.registration.receipts.get(flow_id)
-        if receipt is None or (receipt.job_id, receipt.assignment_token) != (job_id, token):
+        if not self.registration.acknowledge(flow_id, job_id, token):
             return
-        del self.registration.receipts[flow_id]
         for entry in self.dispatch.flows.get(flow_id, ()):
             if isinstance(entry, Execution) and entry.job_id != job_id:
                 self._redeliver(entry)
@@ -247,9 +228,10 @@ class ServerCallbacks:
         """Resend the original claim unless the Flow is waiting on a receipt or a lost executor."""
         if entry.stop is not None or self.registration.blocks_dispatch(entry.flow_id):
             return
-        if not silent and (entry.job is not None or self.registration.interrupted_archive(entry.job_id, entry.token)):
+        state = self.registration.recovery_state(entry.job_id, entry.token)
+        if not silent and (entry.job is not None or state == "archive"):
             return
-        received = not silent and self.registration.received(entry.job_id, entry.token)
+        received = not silent and state == "received"
         job = self.assignments.reopen_dispatch(
             entry.job_id, self.worker_id, entry.token, self.epoch, entry.flow_id, received=received,
         )
@@ -311,7 +293,7 @@ class ServerCallbacks:
             return
         # A restarted worker cannot attest that the previous process stopped.
         # Keep that Flow reserved without repeatedly disconnecting its siblings.
-        if (self.registration.interrupted_archive(intent.job_id, intent.assignment_token)
+        if (self.registration.recovery_state(intent.job_id, intent.assignment_token) == "archive"
                 and not self.matches_current(intent.job_id, intent.assignment_token)):
             return
         for entry in list(self.dispatch.flows.get(intent.flow_id, ())):
@@ -429,8 +411,13 @@ class ServerCallbacks:
         if not inference:
             if self._awaiting_start(job_id, token):
                 raise ProtocolViolation("assignment must be acknowledged with Started")
-            if isinstance(message, Heartbeat) and self._continue_assignment(job_id, token, job):
-                return True  # Resuming already updated the lease and heartbeat.
+            if isinstance(message, Heartbeat):
+                # The envelope guarantees a single execution identity. A final heartbeat
+                # carrying its receipt must not make acceptance depend on a live lease.
+                if any(isinstance(item, (ExecuteResult, AcceptResultRequest)) for item in message.payload):
+                    return True
+                if self._continue_assignment(job_id, token, job):
+                    return True  # Resuming already updated the lease and heartbeat.
             self.validate_active(job_id, token)
         if isinstance(message, HeartbeatHeaders) or self.is_stopping(job_id):
             return True
@@ -484,7 +471,8 @@ class ServerCallbacks:
         if self._awaiting_start(*execution) and not isinstance(item, Started):
             raise ProtocolViolation("assignment must be acknowledged with Started")
         await self._begin_pending_stops(execution)
-        if not isinstance(item, (Started, StopResult, AcceptStop)):
+        # Only live execution calls need a lease. Receipts have their own durable fences.
+        if isinstance(item, (FlowToolRequest, FlowSearchCall, RenewPushCredential)):
             self._continue_assignment(*execution, renewal=isinstance(item, RenewPushCredential))
 
     def _continue_assignment(
@@ -494,7 +482,7 @@ class ServerCallbacks:
         entry = self.dispatch.executions.get((job_id, token))
         if entry is None or not entry.reconnecting or entry.stop is not None:
             return False
-        if entry.job is None and self.registration.interrupted_archive(job_id, token):
+        if entry.job is None and self.registration.recovery_state(job_id, token) == "archive":
             return False
         job = job or self.jobs.get_job(job_id)
         if job is None or job.assignment_token != token or job.assigned_worker_id != self.worker_id:
@@ -506,7 +494,7 @@ class ServerCallbacks:
             # Rebind a live signing scope without granting or extending a lease.
             if self.assignments.push_credential_scope(job_id, self.worker_id, token, self.epoch) is None:
                 return False
-        elif job.started_at is None and job.dispatch_authorized_at is not None and job.kind is not JobKind.ARCHIVE:
+        elif job.awaiting_start_evidence and job.kind is not JobKind.ARCHIVE:
             # Started was lost. Count this invocation once, just like a normal Started.
             self._start_assignment(job, token)
         elif not self.assignments.resume_assignment(job_id, self.worker_id, token, self.epoch):
@@ -539,6 +527,13 @@ class ServerCallbacks:
             raise ProtocolViolation("assignment is no longer active")
         self.coordinator.mark_started(job, self.worker_id)
 
+    def _bind_result(self, job: Job, token: str) -> None:
+        """A verified terminal supersedes a resend without renewing execution authority."""
+        entry = self.dispatch.executions.get((job.id, token))
+        if entry is not None and entry.reconnecting and entry.stop is None:
+            self.coordinator.cancel_redelivery(self.worker_id, self.epoch, token)
+            self.dispatch.add(job)
+
     async def on_result(self, item: ExecuteResult, message: WorkerMessageUnion) -> None:
         if self.is_stopping(item.job_id):
             self.validate_active(item.job_id, item.assignment_token)
@@ -547,24 +542,22 @@ class ServerCallbacks:
             item.job_id, item.assignment_token
         ) or item.message_id != terminal_id(terminal):
             raise ProtocolViolation("terminal has invalid execution/result identity")
-        job = self.jobs.get_job(item.job_id)
-        if (
-            job is None
-            or job.assigned_worker_id != self.worker_id
-            or job.assignment_token != item.assignment_token
-            or (
-                not self.is_stopping(job.id)
-                and not self.matches_current(job.id, item.assignment_token)
-                and job.result_payload is None
-            )
-        ):
+        job = self.jobs.worker_execution(item.job_id, self.worker_id, item.assignment_token, self.epoch)
+        if job is None:
             raise ProtocolViolation("result belongs to another assignment")
+        if job.result_payload is None and not self.is_stopping(job.id):
+            entry = self.dispatch.executions.get(item.execution())
+            if entry is None or not entry.accepts_result(job):
+                raise ProtocolViolation("result belongs to another assignment")
         receipt = self.assignments.record_assignment_result(
             job.id, self.worker_id, item.assignment_token, self.epoch, terminal
         )
         if receipt in {"conflict", "rejected"}:
             raise ProtocolViolation("result conflicts with persisted assignment facts")
+        self._bind_result(job, item.assignment_token)
         if receipt != "applied":
+            if job.awaiting_start_evidence and not self.is_stopping(job.id):
+                self.coordinator.mark_started(job, self.worker_id)
             await self.results.apply(job.id)
         elif self.metrics is not None:
             self.metrics.replays.inc()
@@ -574,6 +567,7 @@ class ServerCallbacks:
                 and await self.replies.replay(item)):
             return
         job = self._validate_result_call(item)
+        self._bind_result(job, item.arguments.assignment_token)
         if self.is_stopping(job.id):
             self.validate_active(job.id, item.arguments.assignment_token)
             return
@@ -730,14 +724,8 @@ class ServerCallbacks:
             raise
 
     def _verify_stored_result(self, job_id: int, token: str) -> tuple[Job, TerminalPayload]:
-        job = self.jobs.get_job(job_id)
-        if (
-            job is None
-            or job.assigned_worker_id != self.worker_id
-            or job.assignment_token != token
-            or job.result_payload is None
-            or job.result_digest is None
-        ):
+        job = self.jobs.worker_execution(job_id, self.worker_id, token, self.epoch)
+        if job is None or job.result_payload is None or job.result_digest is None:
             raise ProtocolViolation("result acceptance has no matching durable result")
         try:
             inbox = decode_result_inbox(
@@ -750,14 +738,6 @@ class ServerCallbacks:
             raise ProtocolViolation("result acceptance conflicts with durable inbox") from error
         if inbox.source != "worker" or not isinstance(inbox.terminal, (Succeeded, Failed)):
             raise ProtocolViolation("result acceptance requires a remote execution result")
-        if self.assignments.record_assignment_result(
-            job.id,
-            self.worker_id,
-            token,
-            self.epoch,
-            inbox.terminal,
-        ) in {"conflict", "rejected"}:
-            raise ProtocolViolation("result acceptance has invalid assignment/result identity")
         return job, inbox.terminal
 
     def _validate_result_call(self, call: AcceptResultRequest) -> Job:
@@ -769,7 +749,9 @@ class ServerCallbacks:
         return job
 
     async def _accept_result(self, call: AcceptResultRequest) -> bool:
-        job = self.jobs.get_job(call.arguments.job_id)
+        job = self.jobs.worker_execution(
+            call.arguments.job_id, self.worker_id, call.arguments.assignment_token, self.epoch,
+        )
         if (
             job is None
             or job.result_applied_at is None
@@ -787,28 +769,3 @@ class ServerCallbacks:
                 ),
             )
         )
-
-    def _recover(self, recovery: RecoveryDescriptor) -> RecoveryDecision | None:
-        """Only unstarted work can be discarded. Only a frozen archive can restart."""
-        job_id, token = recovery.job_id, recovery.assignment_token
-        job = self.jobs.get_job(job_id)
-        if (job is None or not job.uses_workspace or job.assigned_worker_id != self.worker_id
-                or job.assignment_token != token):
-            job = None
-        if recovery.state == "archive":
-            # Reject would discard unstarted work. A started archive must retain its evidence.
-            if (job is None or job.kind is not JobKind.ARCHIVE
-                    or not self.assignments.resume_assignment(job_id, self.worker_id, token, self.epoch)):
-                return None
-            self.dispatch.add(job)
-            return RecoveryDecision(job_id=job_id, assignment_token=token, action="resume")
-
-        # Unsent claims were requeued on open. Only stale or retired received journals may be cleared.
-        if job is None or (
-            job.state in {JobState.DONE, JobState.FAILED} and job.started_at is None
-            and (job.dispatch_authorized_at is None or (
-                job.result_applied_at is not None and (job.result_payload or {}).get("source") == "control"
-            ))
-        ):
-            return RecoveryDecision(job_id=job_id, assignment_token=token, action="reject")
-        return None

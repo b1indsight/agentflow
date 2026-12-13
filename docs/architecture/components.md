@@ -66,11 +66,13 @@ Worker 根据持久 journal 停止执行，或用 `not_received` 确认未接单
 
 ### 协议 v51 如何续接同一分配？
 
-[WorkerRegistration](../../app/controler/workers/registration.py) 跟踪待确认回执、需要决定的执行，以及可能仍有旧进程写入的 Flow。后者在本次连接内暂停领取、补发和发送停止请求，保留停止意图，不计入连接的心跳等待。控制端在 [DispatchQueue](../../app/controler/workers/dispatch_queue.py) 为每个 Flow 保留队首。完成注册并写出前序 ACK 后，[ServerCallbacks](../../app/controler/workers/callbacks.py) 可以用同一 Job、token 和工作区代次补发请求。无需从早先的派发时间或前序日志推断 Worker 是否收到过它。
+[WorkerRegistration](../../app/controler/workers/registration.py) 按数据库分配重建队列占位，核对未启动任务和中断归档，并跟踪待确认回执及可能仍有旧进程写入的 Flow。后者在本次连接内暂停领取、补发和发送停止请求，保留停止意图，不计入连接的心跳等待。控制端在 [DispatchQueue](../../app/controler/workers/dispatch_queue.py) 为每个 Flow 保留队首。完成注册并写出前序 ACK 后，[ServerCallbacks](../../app/controler/workers/callbacks.py) 可以用同一 Job、token 和工作区代次补发请求。无需从早先的派发时间或前序日志推断 Worker 是否收到过它。
 
 [JobCoordinator](../../app/controler/workflow/coordinator.py) 为所有已授权的补发读取冻结任务，按需重新签发临时凭据。PR 内容变化不影响已派发任务的有效性。Worker 报告的 `received` 用于处理恢复期限和补发失败。先到的有效业务消息可以直接续接并撤销多余的补发。首次派发仍需 `Started`。重连后，[WorkerRuntime](../../app/worker/runtime.py) 核对重复请求的目标和本地日志，活跃执行器继续运行，已完成的执行补发回执。临时签发错误按准备预算退避，已确认未启动的任务在同一事务中校验分配、写入失败并登记停止请求。
 
 [AssignmentStore](../../app/persistence/assignments.py) 按 Worker 找出已授权、租约过期且尚未进入恢复的任务。控制端只补发对应的队首，沿用同一连接上的结果路由。补发本身不会解除恢复期限。普通任务的执行器已丢失时，[WorkerExecution](../../app/worker/execution/lifecycle.py) 写入失败日志并交给正常结果通道。失败 ACK 只结算 Job，工作区交接仍需[原进程退出证据](worker-storage.md)。控制端通过 Worker 和租约到期时间的部分索引查找沉默任务。已启动任务补发后可立即停止，排队期间收到原 `Started` 则撤销补发。首次准备和补发签发共用[重试规则](../../app/domain/recovery_policy.py)。详见[恢复示例](../feature-walkthroughs/recovery.md)。
+
+控制端区分活跃执行和终态回执。心跳与工具调用按执行租约续接。终态回执由 [JobStore](../../app/persistence/jobs.py) 按 Worker、连接代次、Job 和分配令牌读取，首次入库还需当前工作区归属。若终态是已派发任务的第一份执行证据，[AssignmentStore](../../app/persistence/assignments.py) 在写入结果的事务中补记启动和修订次数。后续确认只读校验持久化结果和摘要，不延长租约。
 
 ### 一个 Flow 为什么在首轮编码前先跑 `INITIAL` 和 `ASK`？
 

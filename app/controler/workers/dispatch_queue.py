@@ -28,6 +28,12 @@ class Execution:
     stop: StopIntent | None = None
     receipt: StopResult | None = None
 
+    def accepts_result(self, job: Job) -> bool:
+        """A reconnect reservation may receive a result before any resend is written."""
+        if self.reconnecting:
+            return job.started_at is not None or job.dispatch_authorized_at is not None
+        return self.job is not None and self.inputs is None and not self.awaiting_start
+
 
 @dataclass(eq=False)
 class WorkerJobCall:

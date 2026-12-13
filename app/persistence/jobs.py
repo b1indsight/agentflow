@@ -206,6 +206,17 @@ class JobStore(Repository):
         ):
             return cursor.execute("SELECT * FROM jobs WHERE id=%s", (job_id,)).fetchone()
 
+    def worker_execution(self, job_id: int, worker: str, token: str, epoch: str) -> Job | None:
+        """Read the assignment for this session, including receipts after workspace release."""
+        with self._db.connection() as conn:
+            return conn.cursor(row_factory=kwargs_row(_job_for_read)).execute(
+                "SELECT * FROM jobs WHERE id=%s AND assigned_worker_id=%s AND assignment_token=%s"
+                " AND kind NOT IN ('inference','session_archive')"
+                " AND EXISTS (SELECT 1 FROM workers WHERE worker_id=jobs.assigned_worker_id"
+                " AND repository IS NULL AND connection_epoch=%s)",
+                (job_id, worker, token, epoch),
+            ).fetchone()
+
     def retire_preparation(self, job: Job) -> None:
         """Retire undispatched work under the caller's workflow/job locks, without an inbox."""
         now = self._db.now()

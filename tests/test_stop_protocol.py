@@ -260,6 +260,10 @@ async def test_reconnection_during_stop_joins_executor_and_preserves_original_re
         assert receipt.request_id == request.request_id
         assert state.load().acknowledged and state.load().terminal is None
         assert executor.invocations == 1
+        # A retry can disconnect after receipt, before its own Started.
+        owner.receive(assignment().model_copy(update={"job_id": 2, "assignment_token": "retry"}))
+        recovery = owner.recovery()
+        assert recovery is not None and recovery.state == "received" and recovery.job_id == 2
     finally:
         release.set()
         for task in (first, second):

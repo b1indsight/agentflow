@@ -32,7 +32,7 @@
 先以 **Job ID** 对照两端的记录。worker 的本地日志说明这个执行器做到哪一步，数据库里的 Job 说明控制端已经接收、应用了什么。下面三个观察点都可能出现在同一轮编码里，但处理方式不同。
 
 - **数据库没有启动时间。** 看控制端是否已经授权派发。工作端先发 `Started` 消息，再持久记录启动，最后才调用执行器。[启动顺序测试](../../tests/test_worker_client.py)分别让发送失败、发送中被取消和本地记录写入失败，三种情况的执行次数都是零，本地仍记为 `received`。控制端却不能仅凭一个空的 `started_at` 得出相同结论，因为它看不到本地发生了哪一种失败。[超时判定](../../app/domain/recovery_policy.py#L61-L77)只在能排除执行、没有待确认停止、且领取租约已过期时才选择重排。
-- **日志记录启动，但重连时找不到活进程。** 普通任务没有结果时，Worker 直接将失败写入 SQLite 并上报。控制端核实任务分配后，Job 进入 `FAILED`，Flow 进入 `BLOCKED`。再次断线只需[重放失败结果](../../tests/test_conversation_worker.py)，无需重启执行器。若原 `Started` 在传输中丢失，控制端按日志补记一次启动和修订次数。已授权的归档任务仍按原身份核验后恢复。未授权的归档即使已保存清理参数，也能安全回队。
+- **日志记录启动，但重连时找不到活进程。** 普通任务没有结果时，Worker 直接将失败写入 SQLite 并上报。即使初始化任务在恢复期限到期后才返回，控制端也可[直接核对结果并补发 ACK](../../tests/test_worker_handler.py)，包括最后一次心跳携带结果的情况。控制端核实任务分配后，Job 进入 `FAILED`，Flow 进入 `BLOCKED`。再次断线只需[重放失败结果](../../tests/test_conversation_worker.py)，无需重启执行器。若原 `Started` 在传输中丢失，控制端按日志补记一次启动和修订次数。已授权的归档任务仍按原身份核验后恢复。未授权的归档即使已保存清理参数，也能安全回队。
 - **控制端已经接收结果，却没有标记应用完成。** 此时检查同一 Job 的远端操作。例如 GitHub 收下了修订评论，连接恰好在回传响应时断开。第一次应用留下状态 `uncertain`；稍后控制端查询原 PR，找到那条评论，补全记录，Job 才变成 `done`。[丢失评论响应的用例](../../tests/test_result_recovery.py#L292-L323)记录到的调用依次是查找、发表评论、再次查找，最终只有一条评论。若一直查不到，又不能证明请求遭到拒绝，重复扫描会保留待处理结果；[三轮扫描的断言](../../tests/test_result_recovery.py#L401-L416)只数到一次发送。
 
 还可以用两个独立信号核对场景一是否真的结束。控制端的 `result_received_at` 说明结果已入库；工作端日志的 `acknowledged` 说明它已收到控制端的业务确认，之后不必再上报这份终态。若数据库已经应用、只是确认没回来，原 worker 可凭相同摘要重放结果。回到[更换控制端的测试末尾](../../tests/test_controller_update_boundary.py#L89-L99)，核对本地收据的提交 SHA 与交付记录相同，同时观察 `released_at` 仍为空：本轮编码已经结束，Flow 还要保留这个位置接评审后的修改。不要把“释放工作区”当作重连成功的验收条件。
@@ -46,6 +46,8 @@
 [CLI 的 `worker_drain`](../../app/cli.py#L209-L213)把 worker ID 和 `not undo` 交给 [`WorkerStore.drain`](../../app/persistence/workers.py#L234-L240)，命令输出的是保存的开关。以后调度器[用 `_assign_coding` 选作业](../../app/persistence/assignments.py#L141-L160)时，原绑定按 worker、目录和代次匹配；一个新 Flow 要占空目录，还必须检查这个开关没打开。这就是为什么同一台机器可以在排空时完成旧 Flow 的修订，新 Flow 却仍留在队列里。
 
 若明确要结束正在执行的任务，才使用取消。取消会请求停止原进程，不能撤回已经推送的提交或已发送的评论。离线时，发出请求和确认停止之间可能相隔很久；[取消后仍保留位置的测试](../../tests/test_cancel_drain.py#L31)覆盖了这段时间。值班处理可从[运维手册](../operations/runbook.md)查看分配与远端回写记录。
+
+同一 Flow 重试时，若在收到新任务后、发出 `Started` 前断线，下一次注册仍应上报新任务的 `received`。上次任务的取消标记在[停止确认](../../tests/test_stop_protocol.py)时清除。
 
 取消走的是 [`ControlService.cancel` → `finish`](../../app/controler/workflow/service.py#L132-L145)：以当前 Attempt 请求放弃，在[保存结论时登记停止请求](../../app/controler/workflow/service.py#L175-L186)。worker 返回 `ExecutionStopped` 后，[`StopStore.confirm`](../../app/persistence/stops.py#L119-L165)还要在锁内逐项核对请求 ID、当前连接、Job 和分配令牌，首次确认还要匹配工作区代次。[确认测试](../../tests/test_cancel_drain.py#L47-L65)先用旧连接提交回执，得到 `False`；换回当前连接才成功，重复提交同一回执也能得到确认。
 
