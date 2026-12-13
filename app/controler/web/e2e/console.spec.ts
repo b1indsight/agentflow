@@ -8727,6 +8727,81 @@ for (const width of [1440, 390]) {
   });
 }
 
+for (const [extension, content] of [
+  [
+    "HTML",
+    '<h1>Report</h1><script>document.title="executed"</script><img src="/external.png">',
+  ],
+  [
+    "svg",
+    '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10" onload="alert(1)"><rect width="20" height="10"/></svg>',
+  ],
+  [
+    "markdown",
+    '# Report\n\n~~old~~ ![remote](/external.png) <img src="/external.png">',
+  ],
+]) {
+  test(`worker file preview renders static ${extension} and preserves source`, async ({
+    page,
+  }) => {
+    // Worker-authored files must not initiate requests using the console session.
+    const requests: string[] = [];
+    // CSP-blocked loads can emit request events but never reach routing.
+    await page.route("**/external.png", (route) => {
+      requests.push(route.request().url());
+      return route.abort();
+    });
+    const id = "d".repeat(32);
+    const body = `[查看代码](/api/files/${id}#name=example.${extension})`;
+    await page.route("**/api/flows/42/activity?**", (route) =>
+      route.fulfill({
+        json: activityPage(
+          [
+            {
+              ...activity,
+              source: "worker",
+              kind: "message",
+              body,
+              body_length: body.length,
+              previous_version: null,
+            },
+          ],
+          0,
+          1,
+        ),
+      }),
+    );
+    await page.route(`**/api/files/${id}`, (route) =>
+      route.fulfill({ body: content }),
+    );
+    await page.goto("/console/#flow/42/conversation");
+    await page.getByRole("link", { name: "查看代码" }).click();
+
+    const viewer = page.getByRole("region", { name: "文件查看器" });
+    await viewer.getByRole("button", { name: "预览", exact: true }).click();
+    if (extension === "HTML") {
+      const frame = viewer.locator("iframe");
+      await expect(frame).toHaveAttribute("sandbox", "");
+      await expect(frame.contentFrame().getByRole("heading")).toHaveText(
+        "Report",
+      );
+      await expect(frame.contentFrame().locator("title")).toHaveCount(0);
+    } else if (extension === "svg") {
+      await expect(
+        viewer.getByRole("img", { name: "SVG 预览" }),
+      ).toHaveJSProperty("naturalWidth", 20);
+    } else {
+      await expect(viewer.locator("del")).toHaveText("old");
+      await expect(viewer.locator("img")).toHaveCount(0);
+    }
+    await viewer.getByRole("button", { name: "查看源码" }).click();
+    await expect(viewer.getByLabel("文件源码", { exact: true })).toHaveText(
+      content,
+    );
+    expect(requests).toEqual([]);
+  });
+}
+
 test("pending worker file reads survive switching tabs and cancel on close", async ({
   page,
 }) => {
