@@ -8738,7 +8738,7 @@ for (const [extension, content] of [
   ],
   [
     "markdown",
-    '# Report\n\n~~old~~ ![remote](/external.png) <img src="/external.png">',
+    '# Report\n\n~~old~~ ![remote](/external.png) <img src="/external.png">\n\n```js\nconst x = 1;\n```\n\n| Name |\n| --- |\n| x |',
   ],
 ]) {
   test(`worker file preview renders static ${extension} and preserves source`, async ({
@@ -8791,6 +8791,13 @@ for (const [extension, content] of [
         viewer.getByRole("img", { name: "SVG 预览" }),
       ).toHaveJSProperty("naturalWidth", 20);
     } else {
+      // Default Markdown elements lose the conversation toolbar and scrollable table in file previews.
+      await expect(
+        viewer.getByRole("button", { name: "复制代码" }),
+      ).toBeVisible();
+      await expect(
+        viewer.getByLabel("Markdown 表格").getByRole("cell"),
+      ).toHaveText("x");
       await expect(viewer.locator("del")).toHaveText("old");
       await expect(viewer.locator("img")).toHaveCount(0);
     }

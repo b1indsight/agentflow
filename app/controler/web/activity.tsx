@@ -236,7 +236,7 @@ function MarkdownPre({ node, children }: ComponentProps<"pre"> & ExtraProps) {
   );
 }
 
-const markdownComponents: Components = {
+export const markdownComponents: Components = {
   pre: MarkdownPre,
   table: ({ children }) => (
     <div className="markdown-table" tabIndex={0} aria-label="Markdown 表格">
