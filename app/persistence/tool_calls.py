@@ -2,7 +2,6 @@
 
 from collections.abc import Mapping
 
-from psycopg.rows import class_row
 from psycopg.types.json import Jsonb
 
 from app.domain.delivery_models import DeliveryReceipt
@@ -25,61 +24,39 @@ class ToolCallStore(Repository):
         arguments: Mapping[str, object],
     ) -> tuple[FlowToolCall, bool]:
         """Create an idempotency record or return an exactly matching prior call."""
-
-        now = self._db.now()
-        with (
-            self._db.connection() as connection,
-            connection.cursor(row_factory=class_row(FlowToolCall)) as cursor,
-        ):
-            row = cursor.execute(
-                "INSERT INTO flow_tool_calls(call_id, flow_id, attempt_id, job_id, name,"
-                " arguments, created_at, updated_at) VALUES (%s,%s,%s,%s,%s,%s,%s,%s)"
-                " ON CONFLICT(call_id) DO NOTHING RETURNING *",
-                (call_id, flow_id, attempt_id, job_id, name, Jsonb(dict(arguments)), now, now),
-            ).fetchone()
-            created = row is not None
-            if row is None:
-                row = cursor.execute(
-                    "SELECT * FROM flow_tool_calls WHERE call_id=%s", (call_id,)
-                ).fetchone()
-        call = required(row)
-        if (
-            call.flow_id != flow_id
-            or call.attempt_id != attempt_id
-            or call.job_id != job_id
-            or call.name != name
-            or call.arguments != dict(arguments)
+        now, args = self._db.now(), dict(arguments)
+        row = self._db.one(
+            "INSERT INTO flow_tool_calls(call_id, flow_id, attempt_id, job_id, name,"
+            " arguments, created_at, updated_at) VALUES (%s,%s,%s,%s,%s,%s,%s,%s)"
+            " ON CONFLICT(call_id) DO NOTHING RETURNING *",
+            (call_id, flow_id, attempt_id, job_id, name, Jsonb(args), now, now),
+            model=FlowToolCall,
+        )
+        created = row is not None
+        call = row or required(self.get(call_id))
+        if (call.flow_id, call.attempt_id, call.job_id, call.name, call.arguments) != (
+            flow_id, attempt_id, job_id, name, args,
         ):
             raise ValueError(f"tool call {call_id} conflicts with its persisted request")
         return call, created
 
-    def complete(
-        self, call_id: str, response: DeliveryReceipt
-    ) -> None:
-        now = self._db.now()
-        with self._db.connection() as connection:
-            result = connection.execute(
-                "UPDATE flow_tool_calls SET response=%s, updated_at=%s WHERE call_id=%s",
-                (Jsonb(response.model_dump(mode="json")), now, call_id),
-            )
-        if result.rowcount != 1:
+    def complete(self, call_id: str, response: DeliveryReceipt) -> None:
+        updated = self._db.exec(
+            "UPDATE flow_tool_calls SET response=%s, updated_at=%s WHERE call_id=%s",
+            (Jsonb(response.model_dump(mode="json")), self._db.now(), call_id),
+        )
+        if updated != 1:
             raise ValueError(f"tool call {call_id} does not exist")
 
     def for_delivery(self, job_id: int, receipt: DeliveryReceipt | None) -> FlowToolCall | None:
         """Repeated calls can confirm the same delivery; return the first matching success."""
         if receipt is None:
             return None
-        with self._db.connection() as connection:
-            return connection.cursor(row_factory=class_row(FlowToolCall)).execute(
-                "SELECT * FROM flow_tool_calls WHERE job_id=%s AND name='flow.open_pr' AND response=%s ORDER BY created_at,call_id LIMIT 1",
-                (job_id, Jsonb(receipt.model_dump(mode="json"))),
-            ).fetchone()
+        return self._db.one(
+            "SELECT * FROM flow_tool_calls WHERE job_id=%s AND name='flow.open_pr' AND response=%s"
+            " ORDER BY created_at,call_id LIMIT 1",
+            (job_id, Jsonb(receipt.model_dump(mode="json"))), model=FlowToolCall,
+        )
 
     def get(self, call_id: str) -> FlowToolCall | None:
-        with (
-            self._db.connection() as connection,
-            connection.cursor(row_factory=class_row(FlowToolCall)) as cursor,
-        ):
-            return cursor.execute(
-                "SELECT * FROM flow_tool_calls WHERE call_id=%s", (call_id,)
-            ).fetchone()
+        return self._db.one("SELECT * FROM flow_tool_calls WHERE call_id=%s", (call_id,), model=FlowToolCall)

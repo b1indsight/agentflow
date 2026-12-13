@@ -9,8 +9,8 @@ from app.contracts.console import ConsoleFailure, InferenceNotice, InferenceNoti
 from app.domain.inference_models import InferenceSummary
 from app.github.console import Observation
 from app.persistence.activity import ActivityStore
-from app.persistence.cursor import Cursor
-from app.persistence.records import Row
+from app.persistence.cursor import Cursor, resolve_snapshot
+from app.persistence.records import LIVE_FLOW_SQL, Row
 from app.persistence.repository import Repository
 
 
@@ -47,23 +47,23 @@ class InferenceNoticeStore(Repository):
     def append(self, flow_id: int, batch_id: int, summary: InferenceSummary) -> bool:
         if not summary.notify:
             return False
-        with self._db.transaction() as tx, tx.connection() as connection:
+        with self._db.transaction() as tx:
             # A delayed result still belongs to its frozen Job/Attempt, even after
             # the batch's current inference job or the Flow's Attempt has changed.
-            job = connection.execute(
+            attempt_id = tx.scalar(
                 "SELECT j.attempt_id FROM jobs j JOIN review_batches b ON b.id=%s AND b.flow_id=j.flow_id"
                 " AND b.attempt_id=j.attempt_id"
                 " WHERE j.flow_id=%s AND j.kind='inference'"
                 " AND j.inference->'task'->>'request_id'=%s"
                 " AND (j.inference->>'batch_id')::bigint=b.id",
                 (batch_id, flow_id, summary.logical_call_id),
-            ).fetchone()
-            if job is None:
+            )
+            if attempt_id is None:
                 raise ValueError("inference notice does not belong to Flow/batch")
             # This validated internal notice is not an external conversation observation.
             return ActivityStore(tx)._append(flow_id, Observation(
                 key=f"inference-exhausted:{batch_id}", source="flow", kind="inference_exhausted",
-                attempt_id=job["attempt_id"],
+                attempt_id=attempt_id,
                 author="controller", occurred_at=summary.finished_at, updated_at=summary.finished_at,
                 title="推理尝试未成功", metadata={
                     "batch_id": batch_id, "logical_call_id": summary.logical_call_id,
@@ -87,33 +87,25 @@ class InferenceNoticeStore(Repository):
             ).fetchone()
             if head is None:
                 raise ConsoleFailure("flow_not_found", 404)
-            if position is not None:
-                if snapshot is not None and snapshot != position.snapshot:
-                    raise ConsoleFailure("cursor_invalid")
-                snapshot = position.snapshot
-            if snapshot is None:
-                snapshot = head["activity_version"]
-            if not 0 <= snapshot <= head["activity_version"]:
-                raise ConsoleFailure("snapshot_invalid")
+            snapshot = resolve_snapshot(head["activity_version"], snapshot, position.snapshot if position else None)
             after = " AND (current.updated_at,current.key)<(%s,%s)" if position else ""
-            parameters: list[object] = [flow_id, snapshot]
+            params: list[object] = [flow_id, snapshot]
             if position:
-                parameters.extend((position.time, position.key))
-            parameters.append(limit + 1)
+                params.extend((position.time, position.key))
+            params.append(limit + 1)
             rows = connection.execute(
                 "WITH current AS (SELECT DISTINCT ON (key) flow_id,key,metadata,occurred_at,updated_at"
                 " FROM console_activity WHERE flow_id=%s AND version<=%s"
                 " AND source='flow' AND kind='inference_exhausted' ORDER BY key,version DESC)"
                 " SELECT current.*,b.state AS batch_state,b.decision IS NOT NULL AS has_decision,"
-                " coalesce(NOT f.history_only AND f.state IN ('queued','running','review') AND f.archive_reason IS NULL"
+                f" coalesce(NOT f.history_only AND {LIVE_FLOW_SQL}"
                 " AND a.delivery_state='open' AND a.id=b.attempt_id,FALSE) AS live"
                 " FROM current JOIN flows f ON f.id=current.flow_id"
                 " JOIN attempts a ON a.id=f.current_attempt_id"
                 " LEFT JOIN review_batches b ON b.id=(current.metadata->>'batch_id')::bigint"
-                " AND b.flow_id=current.flow_id WHERE TRUE"
-                + after
-                + " ORDER BY current.updated_at DESC,current.key DESC LIMIT %s",
-                parameters,
+                f" AND b.flow_id=current.flow_id WHERE TRUE{after}"
+                " ORDER BY current.updated_at DESC,current.key DESC LIMIT %s",
+                params,
             ).fetchall()
         more = len(rows) > limit
         items = [_notice(row) for row in rows[:limit]]

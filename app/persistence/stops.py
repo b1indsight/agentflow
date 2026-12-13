@@ -5,7 +5,6 @@ from __future__ import annotations
 from datetime import datetime
 from uuid import uuid4
 
-from psycopg.rows import class_row
 from pydantic import BaseModel
 
 from app.contracts.protocol import ExecutionStopped, MissingExecution, StopFence
@@ -90,26 +89,21 @@ class StopStore(Repository):
                 return False
             if not AssignmentStore(tx).assignment_active(job_id, worker_id, token, epoch):
                 return False
-            with tx.connection() as conn:
-                now = tx.now()
-                return conn.execute(
-                    "UPDATE jobs SET dispatch_authorized_at=COALESCE(dispatch_authorized_at,%s),"
-                    " lease_expires_at=CASE WHEN dispatch_authorized_at IS NULL THEN %s ELSE lease_expires_at END"
-                    " WHERE id=%s AND assignment_token=%s AND lease_expires_at>%s",
-                    (now, now + tx.lease_duration, job_id, token, now),
-                ).rowcount == 1
+            now = tx.now()
+            return tx.exec(
+                "UPDATE jobs SET dispatch_authorized_at=COALESCE(dispatch_authorized_at,%s),"
+                " lease_expires_at=CASE WHEN dispatch_authorized_at IS NULL THEN %s ELSE lease_expires_at END"
+                " WHERE id=%s AND assignment_token=%s AND lease_expires_at>%s",
+                (now, now + tx.lease_duration, job_id, token, now),
+            ) == 1
 
     def has_pending(self, flow_id: int) -> bool:
-        with self._db.connection() as conn:
-            return conn.execute("SELECT 1 FROM execution_stops WHERE flow_id=%s AND state!='confirmed' LIMIT 1",
-                                (flow_id,)).fetchone() is not None
+        return self._db.exists(
+            "SELECT 1 FROM execution_stops WHERE flow_id=%s AND state!='confirmed' LIMIT 1", (flow_id,),
+        )
 
     def has_pending_for_worker(self, worker_id: str, flow_id: int) -> bool:
-        with self._db.connection() as conn:
-            return conn.execute(
-                "SELECT 1" + _PENDING_WORKER_STOPS + " AND s.flow_id=%s LIMIT 1",
-                (worker_id, flow_id),
-            ).fetchone() is not None
+        return self._db.exists("SELECT 1" + _PENDING_WORKER_STOPS + " AND s.flow_id=%s LIMIT 1", (worker_id, flow_id))
 
     def pending(self, worker_id: str) -> StopIntent | None:
         """Return one intent for legacy single-message callers, never use for recovery scans."""
@@ -118,17 +112,16 @@ class StopStore(Repository):
 
     def pending_for_worker(self, worker_id: str) -> list[StopIntent]:
         """Enumerate every independent stop; omission is never cleanup evidence."""
-        with self._db.connection() as conn:
-            return conn.cursor(row_factory=class_row(StopIntent)).execute(
-                "SELECT s.*" + _PENDING_WORKER_STOPS + " ORDER BY s.requested_at,s.request_id", (worker_id,),
-            ).fetchall()
+        return self._db.all(
+            "SELECT s.*" + _PENDING_WORKER_STOPS + " ORDER BY s.requested_at,s.request_id",
+            (worker_id,), model=StopIntent,
+        )
 
     def receipt_request(self, worker_id: str, request_id: str) -> StopIntent | None:
-        with self._db.connection() as conn:
-            return conn.cursor(row_factory=class_row(StopIntent)).execute(
-                "SELECT * FROM execution_stops WHERE worker_id=%s AND request_id=%s",
-                (worker_id, request_id),
-            ).fetchone()
+        return self._db.one(
+            "SELECT * FROM execution_stops WHERE worker_id=%s AND request_id=%s",
+            (worker_id, request_id), model=StopIntent,
+        )
 
     def confirm(self, worker_id: str, receipt: ExecutionStopped | MissingExecution, connection_epoch: str) -> bool:
         """Record writer exit immediately; confirm business completion only after effects settle."""
@@ -136,80 +129,63 @@ class StopStore(Repository):
             flow = tx.lock_workflow(receipt.flow_id)
             if flow is None:
                 return False
-            with tx.connection() as conn:
-                intent = conn.cursor(row_factory=class_row(StopIntent)).execute(
-                    "SELECT * FROM execution_stops WHERE request_id=%s FOR UPDATE", (receipt.request_id,),
-                ).fetchone()
-                binding = FlowStore(tx).get_flow_execution(receipt.flow_id)
-                worker = conn.execute(
-                    "SELECT connection_epoch FROM workers WHERE worker_id=%s AND repository IS NULL", (worker_id,),
-                ).fetchone()
-                if (
-                    intent is None
-                    or worker is None
-                    or worker["connection_epoch"] != connection_epoch
-                    or intent.worker_id != worker_id
-                    or intent.job_id != receipt.job_id
-                    or intent.flow_id != receipt.flow_id
-                    or intent.assignment_token != receipt.assignment_token
+            intent = tx.one("SELECT * FROM execution_stops WHERE request_id=%s FOR UPDATE",
+                            (receipt.request_id,), model=StopIntent)
+            binding = FlowStore(tx).get_flow_execution(receipt.flow_id)
+            worker_epoch = tx.scalar("SELECT connection_epoch FROM workers WHERE worker_id=%s AND repository IS NULL",
+                                     (worker_id,))
+            if (
+                intent is None
+                or worker_epoch != connection_epoch
+                or (intent.worker_id, intent.job_id, intent.flow_id, intent.assignment_token)
+                != (worker_id, receipt.job_id, receipt.flow_id, receipt.assignment_token)
+                or (intent.receipt_digest is not None and not matches_stop_receipt(receipt, intent.receipt_digest))
+            ):
+                return False
+            if intent.state == "confirmed":
+                # Re-ACK immutable evidence without touching a newer allocation.
+                # The current generation is required only for a first confirmation.
+                return intent.receipt_digest is not None
+            if not tx.exists(
+                "SELECT 1 FROM workers w JOIN jobs j ON j.assigned_worker_id=w.worker_id"
+                " AND j.workspace=w.workspace AND j.generation=w.generation"
+                " WHERE w.worker_id=%s AND w.workspace=%s AND w.generation=%s"
+                " AND j.id=%s AND j.assignment_token=%s AND (%s OR (j.started_at IS NULL"
+                " AND j.result_received_at IS NULL AND j.result_applied_at IS NULL))",
+                (worker_id, intent.workspace, intent.generation, intent.job_id, intent.assignment_token,
+                 isinstance(receipt, ExecutionStopped)),
+            ):
+                return False
+            if (binding is None
+                    or (binding.worker_id, binding.bound_at, binding.workspace, binding.generation)
+                    != (worker_id, intent.binding_at, intent.workspace, intent.generation)):
+                return False
+            # A valid historical hash remains the durable identity of this receipt.
+            digest = intent.receipt_digest or stop_receipt_digest(receipt)
+            tx.exec("UPDATE execution_stops SET state='stopped',receipt_digest=%s WHERE request_id=%s",
+                    (digest, intent.request_id))
+            tx.exec(
+                "UPDATE workers SET current_job_id=NULL WHERE worker_id=%s AND workspace=%s"
+                " AND generation=%s AND current_job_id=%s",
+                (worker_id, intent.workspace, intent.generation, intent.job_id),
+            )
+            tx.exec("UPDATE jobs SET state='failed',last_error='execution stopped',updated_at=%s"
+                    " WHERE id=%s AND result_received_at IS NULL", (tx.now(), intent.job_id))
+            if not isinstance(receipt, MissingExecution):
+                if JobStore(tx).has_pending_result(receipt.flow_id) or tx.exists(
+                    "SELECT 1 FROM result_effects e JOIN jobs j ON j.id=e.job_id"
+                    f" WHERE j.flow_id=%s AND {RESOURCE_JOB_SQL} AND {UNCONFIRMED_EFFECT_SQL} LIMIT 1",
+                    (receipt.flow_id,),
                 ):
-                    return False
-                if intent.receipt_digest is not None and not matches_stop_receipt(
-                    receipt, intent.receipt_digest
-                ):
-                    return False
-                if intent.state == 'confirmed':
-                    # Re-ACK immutable evidence without touching a newer allocation.
-                    # The current generation is required only for a first confirmation.
-                    return intent.receipt_digest is not None
-                if conn.execute(
-                    "SELECT 1 FROM workers w JOIN jobs j ON j.assigned_worker_id=w.worker_id"
-                    " AND j.workspace=w.workspace AND j.generation=w.generation"
-                    " WHERE w.worker_id=%s AND w.workspace=%s AND w.generation=%s"
-                    " AND j.id=%s AND j.assignment_token=%s AND (%s OR (j.started_at IS NULL"
-                    " AND j.result_received_at IS NULL AND j.result_applied_at IS NULL))",
-                    (worker_id, intent.workspace, intent.generation, intent.job_id, intent.assignment_token,
-                     isinstance(receipt, ExecutionStopped)),
-                ).fetchone() is None:
-                    return False
-                if (binding is None or binding.worker_id != worker_id or binding.bound_at != intent.binding_at
-                        or binding.workspace != intent.workspace or binding.generation != intent.generation):
-                    return False
-                # A valid historical hash remains the durable identity of this receipt.
-                digest = intent.receipt_digest or stop_receipt_digest(receipt)
-                conn.execute("UPDATE execution_stops SET state='stopped',receipt_digest=%s WHERE request_id=%s",
-                             (digest, intent.request_id))
-                conn.execute(
-                    "UPDATE workers SET current_job_id=NULL WHERE worker_id=%s AND workspace=%s"
-                    " AND generation=%s AND current_job_id=%s",
-                    (worker_id, intent.workspace, intent.generation, intent.job_id),
-                )
-                conn.execute("UPDATE jobs SET state='failed',last_error='execution stopped',updated_at=%s"
-                             " WHERE id=%s AND result_received_at IS NULL", (tx.now(), intent.job_id))
-                if isinstance(receipt, MissingExecution):
-                    # No writer needs cleanup. Normal archive/release checks still fence pending Flow effects.
-                    conn.execute("UPDATE execution_stops SET state='confirmed',confirmed_at=%s WHERE request_id=%s",
-                                 (tx.now(), intent.request_id))
-                    FlowStore(tx).try_archive(intent.flow_id)
-                    return True
-                if JobStore(tx).has_pending_result(receipt.flow_id) or conn.execute(
-                        "SELECT 1 FROM result_effects e JOIN jobs j ON j.id=e.job_id"
-                        f" WHERE j.flow_id=%s AND {RESOURCE_JOB_SQL} AND {UNCONFIRMED_EFFECT_SQL} LIMIT 1",
-                        (receipt.flow_id,),
-                ).fetchone() is not None:
                     return False
                 delivery = AttemptStore(tx).get_delivery(intent.flow_id)
-                if (
-                    delivery is not None
-                    and delivery.state is DeliveryState.MERGED
-                    and flow.state
-                    not in {FlowState.FINALIZING, FlowState.BLOCKED, FlowState.ARCHIVED}
-                ):
+                if (delivery is not None and delivery.state is DeliveryState.MERGED
+                        and flow.state not in {FlowState.FINALIZING, FlowState.BLOCKED, FlowState.ARCHIVED}):
                     return False
-                # Required dispatched effects must converge through the existing result engine.
-                conn.execute("UPDATE execution_stops SET state='confirmed',confirmed_at=%s WHERE request_id=%s",
-                             (tx.now(), intent.request_id))
-                # Merged finalization retains this generation for its archive command.
-                # Only actual Flow release advances the controller's generation.
-                FlowStore(tx).try_archive(intent.flow_id)
-                return True
+            # Required dispatched effects must converge through the existing result engine.
+            tx.exec("UPDATE execution_stops SET state='confirmed',confirmed_at=%s WHERE request_id=%s",
+                    (tx.now(), intent.request_id))
+            # Merged finalization retains this generation for its archive command.
+            # Only actual Flow release advances the controller's generation.
+            FlowStore(tx).try_archive(intent.flow_id)
+            return True

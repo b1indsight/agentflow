@@ -3,6 +3,7 @@
 from typing import Any
 
 Row = dict[str, Any]
+LIVE_FLOW_SQL = "f.state IN ('queued','running','review') AND f.archive_reason IS NULL"
 
 
 def stored_job_kind(kind: str) -> str:

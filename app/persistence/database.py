@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from copy import copy
 from datetime import datetime, timedelta
-from typing import cast
+from typing import Any, cast, overload
 
 from psycopg import Connection
-from psycopg.rows import class_row, dict_row
+from psycopg.abc import QueryNoTemplate as Query
+from psycopg.rows import RowFactory, class_row, dict_row
 from psycopg_pool import ConnectionPool
+
+_Params = Sequence[Any] | Mapping[str, Any]
 
 from app.domain.models import Flow, Job, utcnow
 from app.persistence.console_schema import (
@@ -29,31 +32,51 @@ from app.persistence.schema import (
     SCHEMAS,
 )
 
-FLOW_TABLES = frozenset(
-    [
-        "runtime_settings",
-        "flows",
-        "attempts",
-        "jobs",
-        "workers",
-        "worker_file_links",
-        "flow_executions",
-        "flow_tool_calls",
-        "events",
-        "execution_stops",
-        "result_applications",
-        "result_effects",
-        "review_versions",
-        "review_buffers",
-        "review_batches",
-        "reconcile_checks",
-        "project_destinations",
-        "project_projections",
-        "console_flows",
-        "console_activity",
-        "console_sync",
-        "console_installation_backoff",
-    ]
+FLOW_TABLES = frozenset({
+    "runtime_settings", "flows", "attempts", "jobs", "workers", "worker_file_links",
+    "flow_executions", "flow_tool_calls", "events", "execution_stops",
+    "result_applications", "result_effects", "review_versions", "review_buffers",
+    "review_batches", "reconcile_checks", "project_destinations", "project_projections",
+    "console_flows", "console_activity", "console_sync", "console_installation_backoff",
+})
+
+_V3_REQUIRED_COLUMNS = frozenset({
+    ("flowtool_schema_version", "version"), ("flows", "history_only"), ("flows", "is_issue_owner"),
+    ("attempts", "delivery_branch"), ("jobs", "attempt_id"), ("console_activity", "attempt_id"),
+})
+
+_SCHEMA_PROBES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        ("SELECT 1 FROM pg_constraint WHERE conrelid='workers'::regclass"
+         " AND conname='workers_coding_agent_check' AND strpos(pg_get_constraintdef(oid), quote_literal('agy'))=0"),
+        (("ALTER TABLE workers DROP CONSTRAINT workers_coding_agent_check,"
+          " ADD CONSTRAINT workers_coding_agent_check CHECK (coding_agent IN ('codex','amp','agy'))"),),
+    ),
+    (
+        ("SELECT 1 WHERE strpos(pg_get_viewdef('console_facts'::regclass), 'a.awaiting_input') = 0"
+         " OR strpos(pg_get_viewdef('console_facts'::regclass), quote_literal('awaiting_input')) = 0"
+         " OR strpos(pg_get_viewdef('console_facts'::regclass), 'effect_failed') = 0"
+         " OR strpos(pg_get_viewdef('console_facts'::regclass), 'prerequisite') > 0"
+         " OR NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid='console_flows'::regclass"
+         " AND tgname='console_notify_detail' AND tgenabled IN ('O','A'))"),
+        (
+            CONSOLE_FACTS_VIEW, CONSOLE_REFRESH, CONSOLE_NOTIFY,
+            ("SELECT console_refresh(flow_id) FROM console_flows WHERE NOT (facts ? 'effect_failed')"
+             " OR (facts->>'action'='unknown' AND facts->>'delivery_state'='waiting'"
+             " AND NOT (facts->>'history_only')::boolean) ORDER BY flow_id"),
+        ),
+    ),
+    (
+        ("SELECT 1 WHERE strpos(pg_get_functiondef('console_worker_changed()'::regprocedure),"
+         " 'e.released_at IS NULL') = 0"),
+        (CONSOLE_ENQUEUE, CONSOLE_WORKER_CHANGED),
+    ),
+    (
+        ("SELECT 1 FROM pg_trigger WHERE tgenabled IN ('O','A') AND"
+         " ((tgrelid='jobs'::regclass AND tgname IN ('dispatch_enqueue','dispatch_requeue'))"
+         " OR (tgrelid='execution_stops'::regclass AND tgname='dispatch_stop')) HAVING count(*) <> 3"),
+        (DISPATCH_NOTIFY,),
+    ),
 )
 
 
@@ -82,78 +105,36 @@ def require_worker_key(connection: Connection[Row]) -> None:
 def _pending_schema_updates(connection: Connection[Row], relations: dict[str, str]) -> list[str]:
     """Validate the v3 baseline before selecting updates for this installation."""
     tables = {name for name, kind in relations.items() if kind in ("r", "p")}
-    if (
-        FLOW_TABLES | {"flowtool_schema_version"} <= tables
-        and relations.get("console_facts") == "v"
-    ):
-        columns = {
-            (r["relname"], r["attname"])
-            for r in connection.execute(
-                "SELECT c.relname,a.attname FROM pg_class c JOIN pg_attribute a ON c.oid=a.attrelid"
-                " WHERE c.relnamespace=current_schema()::regnamespace AND a.attnum>0 AND NOT a.attisdropped"
-                " AND c.relkind IN ('r','p')"
-            )
-        }
-        if {
-            ("flowtool_schema_version", "version"),
-            ("flows", "history_only"),
-            ("flows", "is_issue_owner"),
-            ("attempts", "delivery_branch"),
-            ("jobs", "attempt_id"),
-            ("console_activity", "attempt_id"),
-        } <= columns and connection.execute(
-            "SELECT version FROM flowtool_schema_version"
-        ).fetchall() == [{"version": 3}]:
-            require_worker_key(connection)
-            updates = [ddl for column, ddl in COLUMN_ADDITIONS.items() if column not in columns]
-            if "ux_review_batch_job" not in relations:
-                updates.append(REVIEW_BATCH_JOB_INDEX)
-            if ("flows", "base_branch") not in columns or connection.execute(
-                "SELECT 1 FROM pg_attribute WHERE attrelid='flows'::regclass AND attname='base_branch'"
-                " AND NOT attisdropped AND NOT attnotnull"
-            ).fetchone():
-                updates.extend(BASE_BRANCH_UPGRADE)
-            if connection.execute(
-                "SELECT 1 FROM pg_constraint WHERE conrelid='workers'::regclass"
-                " AND conname='workers_coding_agent_check' AND strpos(pg_get_constraintdef(oid), quote_literal('agy'))=0"
-            ).fetchone():
-                updates.append(
-                    "ALTER TABLE workers DROP CONSTRAINT workers_coding_agent_check,"
-                    " ADD CONSTRAINT workers_coding_agent_check CHECK (coding_agent IN ('codex','amp','agy'))"
-                )
-            if connection.execute(
-                "SELECT 1 WHERE strpos(pg_get_viewdef('console_facts'::regclass), 'a.awaiting_input') = 0"
-                " OR strpos(pg_get_viewdef('console_facts'::regclass), quote_literal('awaiting_input')) = 0"
-                " OR strpos(pg_get_viewdef('console_facts'::regclass), 'effect_failed') = 0"
-                " OR strpos(pg_get_viewdef('console_facts'::regclass), 'prerequisite') > 0"
-                " OR NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid='console_flows'::regclass"
-                " AND tgname='console_notify_detail' AND tgenabled IN ('O','A'))"
-            ).fetchone():
-                updates.extend((
-                    CONSOLE_FACTS_VIEW,
-                    CONSOLE_REFRESH,
-                    CONSOLE_NOTIFY,
-                    (
-                        "SELECT console_refresh(flow_id) FROM console_flows WHERE NOT (facts ? 'effect_failed')"
-                        " OR (facts->>'action'='unknown' AND facts->>'delivery_state'='waiting'"
-                        " AND NOT (facts->>'history_only')::boolean) ORDER BY flow_id"
-                    ),
-                ))
-            if connection.execute(
-                "SELECT 1 WHERE strpos(pg_get_functiondef('console_worker_changed()'::regprocedure),"
-                " 'e.released_at IS NULL') = 0"
-            ).fetchone():
-                updates.extend((CONSOLE_ENQUEUE, CONSOLE_WORKER_CHANGED))
-            if connection.execute(
-                "SELECT 1 FROM pg_trigger WHERE tgenabled IN ('O','A') AND"
-                " ((tgrelid='jobs'::regclass AND tgname IN ('dispatch_enqueue','dispatch_requeue'))"
-                " OR (tgrelid='execution_stops'::regclass AND tgname='dispatch_stop')) HAVING count(*) <> 3"
-            ).fetchone():
-                updates.append(DISPATCH_NOTIFY)
-            return updates
-    raise ValueError(
-        "expected Flow schema v3; inspect the database offline with scripts.migrate_flow_attempts"
-    )
+    if not (FLOW_TABLES | {"flowtool_schema_version"} <= tables and relations.get("console_facts") == "v"):
+        raise ValueError(
+            "expected Flow schema v3; inspect the database offline with scripts.migrate_flow_attempts"
+        )
+    columns = {
+        (r["relname"], r["attname"])
+        for r in connection.execute(
+            "SELECT c.relname,a.attname FROM pg_class c JOIN pg_attribute a ON c.oid=a.attrelid"
+            " WHERE c.relnamespace=current_schema()::regnamespace AND a.attnum>0 AND NOT a.attisdropped"
+            " AND c.relkind IN ('r','p')"
+        )
+    }
+    if not (_V3_REQUIRED_COLUMNS <= columns
+            and connection.execute("SELECT version FROM flowtool_schema_version").fetchall() == [{"version": 3}]):
+        raise ValueError(
+            "expected Flow schema v3; inspect the database offline with scripts.migrate_flow_attempts"
+        )
+    require_worker_key(connection)
+    updates = [ddl for column, ddl in COLUMN_ADDITIONS.items() if column not in columns]
+    if "ux_review_batch_job" not in relations:
+        updates.append(REVIEW_BATCH_JOB_INDEX)
+    if ("flows", "base_branch") not in columns or connection.execute(
+        "SELECT 1 FROM pg_attribute WHERE attrelid='flows'::regclass AND attname='base_branch'"
+        " AND NOT attisdropped AND NOT attnotnull"
+    ).fetchone():
+        updates.extend(BASE_BRANCH_UPGRADE)
+    for probe, ddl in _SCHEMA_PROBES:
+        if connection.execute(probe).fetchone():
+            updates.extend(ddl)
+    return updates
 
 
 def require_current_schema(connection: Connection[Row], relations: dict[str, str]) -> None:
@@ -236,22 +217,23 @@ class Database:
             tx._read_snapshot = True
             yield tx
 
+    def _tx_connection(self, reason: str) -> Connection[Row]:
+        if self._bound_connection is None:
+            raise RuntimeError(reason)
+        return self._bound_connection
+
     def serialize_issue(self, repo: str, issue_number: int | None) -> None:
         """Serialize trigger/retry of the same issue, including creation before a Flow row exists."""
-        if self._bound_connection is None:
-            raise RuntimeError("issue lock requires a workflow transaction")
-        if issue_number is None:
-            return
-        self._bound_connection.execute(
-            "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
-            (f"flowtool:{repo}#{issue_number}",),
-        )
+        connection = self._tx_connection("issue lock requires a workflow transaction")
+        if issue_number is not None:
+            connection.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                (f"flowtool:{repo}#{issue_number}",),
+            )
 
     def lock_workflow(self, flow_id: int) -> Flow | None:
         """Lock both slots' owners before the Flow, rediscovering ownership after waits."""
-        if self._bound_connection is None:
-            raise RuntimeError("workflow lock requires a transaction")
-        connection = self._bound_connection
+        connection = self._tx_connection("workflow lock requires a transaction")
         owners = (
             "SELECT worker_id,workspace FROM workers WHERE worker_id IN"
             " (SELECT worker_id FROM flow_executions WHERE flow_id=%s)"
@@ -280,16 +262,13 @@ class Database:
 
     def lock_job(self, job_id: int) -> Job | None:
         """Lock a job after its workflow has been locked in the same transaction."""
-        if self._bound_connection is None:
-            raise RuntimeError("job lock requires a workflow transaction")
-        with self._bound_connection.cursor(row_factory=class_row(Job)) as cursor:
+        connection = self._tx_connection("job lock requires a workflow transaction")
+        with connection.cursor(row_factory=class_row(Job)) as cursor:
             return cursor.execute("SELECT * FROM jobs WHERE id=%s FOR UPDATE", (job_id,)).fetchone()
 
     def lock_worker(self, worker_id: str) -> None:
         """Keep assignment writers ordered worker -> job/binding, like workflow completion."""
-        if self._bound_connection is None:
-            raise RuntimeError("worker lock requires a transaction")
-        self._bound_connection.execute(
+        self._tx_connection("worker lock requires a transaction").execute(
             "SELECT worker_id,workspace FROM workers WHERE worker_id=%s ORDER BY workspace FOR UPDATE",
             (worker_id,),
         ).fetchall()
@@ -300,9 +279,7 @@ class Database:
         Inference's local preference compares slots across workers. Lock in the same
         deterministic order as workflow locking, never skip a locked local candidate.
         """
-        if self._bound_connection is None:
-            raise RuntimeError("worker lock requires a transaction")
-        self._bound_connection.execute(
+        self._tx_connection("worker lock requires a transaction").execute(
             "SELECT worker_id,workspace FROM workers ORDER BY worker_id,workspace FOR UPDATE"
         ).fetchall()
 
@@ -313,6 +290,59 @@ class Database:
             statements = _pending_schema_updates(connection, relations) if relations else SCHEMAS
             for schema in statements:
                 connection.execute(schema)
+
+    def _query(
+        self,
+        query: Query,
+        params: _Params,
+        *,
+        many: bool,
+        model: type[Any] | None = None,
+        row_factory: RowFactory[Any] | None = None,
+    ) -> Any:
+        with self.connection() as conn:
+            factory = row_factory or (class_row(model) if model is not None else None)
+            if factory is not None:
+                with conn.cursor(row_factory=factory) as cur:
+                    executed = cur.execute(query, params)
+                    return executed.fetchall() if many else executed.fetchone()
+            executed_row = conn.execute(query, params)
+            return executed_row.fetchall() if many else executed_row.fetchone()
+
+    @overload
+    def one(self, query: Query, params: _Params = ()) -> Row | None: ...
+    @overload
+    def one[T](self, query: Query, params: _Params = (), *, model: type[T]) -> T | None: ...
+    @overload
+    def one[T](self, query: Query, params: _Params = (), *, row_factory: RowFactory[T]) -> T | None: ...
+    def one(
+        self, query: Query, params: _Params = (), *,
+        model: type[Any] | None = None, row_factory: RowFactory[Any] | None = None,
+    ) -> Any:
+        return self._query(query, params, many=False, model=model, row_factory=row_factory)
+
+    @overload
+    def all(self, query: Query, params: _Params = ()) -> list[Row]: ...
+    @overload
+    def all[T](self, query: Query, params: _Params = (), *, model: type[T]) -> list[T]: ...
+    @overload
+    def all[T](self, query: Query, params: _Params = (), *, row_factory: RowFactory[T]) -> list[T]: ...
+    def all(
+        self, query: Query, params: _Params = (), *,
+        model: type[Any] | None = None, row_factory: RowFactory[Any] | None = None,
+    ) -> Any:
+        return self._query(query, params, many=True, model=model, row_factory=row_factory)
+
+    def exec(self, query: Query, params: _Params = ()) -> int:
+        with self.connection() as conn:
+            return conn.execute(query, params).rowcount
+
+    def exists(self, query: Query, params: _Params = ()) -> bool:
+        return self.one(query, params) is not None
+
+    def scalar(self, query: Query, params: _Params = ()) -> Any:
+        row = self.one(query, params)
+        return None if row is None else next(iter(row.values()))
 
     def now(self) -> datetime:
         return self._clock()

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 
-from psycopg.rows import class_row
 from psycopg.types.json import Jsonb
 
 from app.contracts.result_models import EffectReceipt, EffectRecord, EffectState, ResultPlan
@@ -37,24 +36,23 @@ class ResultStore(Repository):
 
     def get_plan(self, job_id: int) -> ResultPlan | None:
         """Read executable intent only; frozen historical JSON stays untouched and unparsed."""
-        with self._db.connection() as connection:
-            row = connection.execute(
-                "SELECT r.plan,r.digest,j.flow_id,j.attempt_id,j.result_digest"
-                " FROM result_applications r JOIN jobs j ON j.id=r.job_id JOIN flows f ON f.id=j.flow_id"
-                " WHERE r.job_id=%s AND NOT f.history_only",
-                (job_id,),
-            ).fetchone()
-            if row is None:
-                return None
-            data = row["plan"]
-            if (data.get("job_id") != job_id or data.get("flow_id") != row["flow_id"]
-                    or data.get("digest") != row["digest"] or row["digest"] != row["result_digest"]):
-                raise ValueError("result plan owner or digest conflicts with inbox")
-            plan = ResultPlan.model_validate(data)
-            if plan.attempt_id != row["attempt_id"] or (plan.delivery is not None and
-                    (plan.delivery.flow_id, plan.delivery.attempt_id) != (plan.flow_id, plan.attempt_id)):
-                raise ValueError("result plan belongs to another Attempt")
-            return plan
+        row = self._db.one(
+            "SELECT r.plan,r.digest,j.flow_id,j.attempt_id,j.result_digest"
+            " FROM result_applications r JOIN jobs j ON j.id=r.job_id JOIN flows f ON f.id=j.flow_id"
+            " WHERE r.job_id=%s AND NOT f.history_only",
+            (job_id,),
+        )
+        if row is None:
+            return None
+        data = row["plan"]
+        if (data.get("job_id") != job_id or data.get("flow_id") != row["flow_id"]
+                or data.get("digest") != row["digest"] or row["digest"] != row["result_digest"]):
+            raise ValueError("result plan owner or digest conflicts with inbox")
+        plan = ResultPlan.model_validate(data)
+        if plan.attempt_id != row["attempt_id"] or (plan.delivery is not None and
+                (plan.delivery.flow_id, plan.delivery.attempt_id) != (plan.flow_id, plan.attempt_id)):
+            raise ValueError("result plan belongs to another Attempt")
+        return plan
 
     def defer_verification(self, job: Job, error: GitHubError, *, deadline: datetime | None = None) -> bool:
         """Persist the next allowed read. Return False if it would exceed the retry window."""
@@ -72,12 +70,11 @@ class ResultStore(Repository):
             if deadline is not None and delay >= (deadline - now).total_seconds():
                 return False
             next_at = now + timedelta(seconds=delay)
-            with tx.connection() as connection:
-                connection.execute(
-                    "UPDATE jobs SET verify_failures=%s,verify_next_at=GREATEST(verify_next_at,%s),"
-                    " verify_last_error=%s,last_error=%s WHERE id=%s",
-                    (failures, next_at, str(error), str(error), job.id),
-                )
+            tx.exec(
+                "UPDATE jobs SET verify_failures=%s,verify_next_at=GREATEST(verify_next_at,%s),"
+                " verify_last_error=%s,last_error=%s WHERE id=%s",
+                (failures, next_at, str(error), str(error), job.id),
+            )
             return True
 
     def prepare(self, plan: ResultPlan) -> None:
@@ -102,69 +99,41 @@ class ResultStore(Repository):
                 connection.execute(
                     "INSERT INTO result_effects(job_id,effect_key,position,payload,state,"
                     " next_attempt_at) VALUES (%s,%s,%s,%s,%s,%s)",
-                    (
-                        plan.job_id,
-                        effect.key,
-                        position,
-                        Jsonb(effect.model_dump(mode="json")),
-                        EffectState.PENDING,
-                        now,
-                    ),
+                    (plan.job_id, effect.key, position, Jsonb(effect.model_dump(mode="json")),
+                     EffectState.PENDING, now),
                 )
 
     def list_effects(self, job_id: int) -> list[EffectRecord]:
-        with (
-            self._db.connection() as connection,
-            connection.cursor(row_factory=class_row(EffectRecord)) as cursor,
-        ):
-            return cursor.execute(
-                "SELECT * FROM result_effects WHERE job_id=%s ORDER BY position",
-                (job_id,),
-            ).fetchall()
+        return self._db.all(
+            "SELECT * FROM result_effects WHERE job_id=%s ORDER BY position",
+            (job_id,), model=EffectRecord,
+        )
 
     def claim(self, job_id: int, token: str) -> EffectRecord | None:
         """Claim only the first unfinished effect, including reconciliation of an expired sender."""
         now = self._db.now()
-        with (
-            self._db.connection() as connection,
-            connection.cursor(row_factory=class_row(EffectRecord)) as cursor,
-        ):
-            return cursor.execute(
-                "UPDATE result_effects SET state=%s,claimed_by=%s,claim_expires_at=%s,"
-                " attempts=attempts+1 WHERE (job_id,position)=(SELECT job_id,position"
-                " FROM result_effects WHERE job_id=%s AND state NOT IN (%s,%s)"
-                " ORDER BY position LIMIT 1) AND state<>%s AND next_attempt_at<=%s"
-                " AND (claimed_by IS NULL OR claim_expires_at<=%s) RETURNING *",
-                (
-                    EffectState.RUNNING,
-                    token,
-                    now + timedelta(minutes=5),
-                    job_id,
-                    EffectState.SUCCEEDED,
-                    EffectState.SKIPPED,
-                    EffectState.FAILED,
-                    now,
-                    now,
-                ),
-            ).fetchone()
+        return self._db.one(
+            "UPDATE result_effects SET state=%s,claimed_by=%s,claim_expires_at=%s,"
+            " attempts=attempts+1 WHERE (job_id,position)=(SELECT job_id,position"
+            " FROM result_effects WHERE job_id=%s AND state NOT IN (%s,%s)"
+            " ORDER BY position LIMIT 1) AND state<>%s AND next_attempt_at<=%s"
+            " AND (claimed_by IS NULL OR claim_expires_at<=%s) RETURNING *",
+            (EffectState.RUNNING, token, now + timedelta(minutes=5), job_id,
+             EffectState.SUCCEEDED, EffectState.SKIPPED, EffectState.FAILED, now, now),
+            model=EffectRecord,
+        )
 
     def mark_dispatched(self, record: EffectRecord) -> None:
         """Persist the uncertain-outcome boundary before making a potentially non-idempotent call."""
-        with self._db.connection() as connection:
-            result = connection.execute(
-                "UPDATE result_effects SET dispatched_at=COALESCE(dispatched_at,%s)"
-                " WHERE job_id=%s AND effect_key=%s AND claimed_by=%s AND state=%s",
-                (
-                    self._db.now(),
-                    record.job_id,
-                    record.effect_key,
-                    record.claimed_by,
-                    EffectState.RUNNING,
-                ),
-            )
-            if result.rowcount != 1:
-                raise RuntimeError("effect claim expired before dispatch")
-        record.dispatched_at = record.dispatched_at or self._db.now()
+        now = self._db.now()
+        updated = self._db.exec(
+            "UPDATE result_effects SET dispatched_at=COALESCE(dispatched_at,%s)"
+            " WHERE job_id=%s AND effect_key=%s AND claimed_by=%s AND state=%s",
+            (now, record.job_id, record.effect_key, record.claimed_by, EffectState.RUNNING),
+        )
+        if updated != 1:
+            raise RuntimeError("effect claim expired before dispatch")
+        record.dispatched_at = record.dispatched_at or now
 
     def finish(
         self,
@@ -176,58 +145,46 @@ class ResultStore(Repository):
         delay: float = 0,
         definitely_unsent: bool = False,
     ) -> None:
-        with self._db.connection() as connection:
-            result = connection.execute(
-                "UPDATE result_effects SET state=%s,receipt=%s,last_error=%s,"
-                " next_attempt_at=%s,claimed_by=NULL,claim_expires_at=NULL,"
-                " dispatched_at=CASE WHEN %s THEN NULL ELSE dispatched_at END"
-                " WHERE job_id=%s AND effect_key=%s AND claimed_by=%s AND state=%s",
-                (
-                    state,
-                    Jsonb(receipt.model_dump(mode="json", exclude_unset=True)) if receipt else None,
-                    error,
-                    self._db.now() + timedelta(seconds=delay),
-                    definitely_unsent,
-                    record.job_id,
-                    record.effect_key,
-                    record.claimed_by,
-                    EffectState.RUNNING,
-                ),
-            )
-            if result.rowcount != 1:
-                raise RuntimeError("effect completion lost its claim")
+        updated = self._db.exec(
+            "UPDATE result_effects SET state=%s,receipt=%s,last_error=%s,"
+            " next_attempt_at=%s,claimed_by=NULL,claim_expires_at=NULL,"
+            " dispatched_at=CASE WHEN %s THEN NULL ELSE dispatched_at END"
+            " WHERE job_id=%s AND effect_key=%s AND claimed_by=%s AND state=%s",
+            (state, Jsonb(receipt.model_dump(mode="json", exclude_unset=True)) if receipt else None,
+             error, self._db.now() + timedelta(seconds=delay), definitely_unsent,
+             record.job_id, record.effect_key, record.claimed_by, EffectState.RUNNING),
+        )
+        if updated != 1:
+            raise RuntimeError("effect completion lost its claim")
 
     def skip_remaining(self, job_id: int, reason: str) -> None:
-        with self._db.connection() as connection:
-            connection.execute(
-                "UPDATE result_effects SET state=%s,last_error=%s,claimed_by=NULL,"
-                " claim_expires_at=NULL WHERE job_id=%s AND state NOT IN (%s,%s)",
-                (EffectState.SKIPPED, reason, job_id, EffectState.SUCCEEDED, EffectState.FAILED),
-            )
+        self._db.exec(
+            "UPDATE result_effects SET state=%s,last_error=%s,claimed_by=NULL,"
+            " claim_expires_at=NULL WHERE job_id=%s AND state NOT IN (%s,%s)",
+            (EffectState.SKIPPED, reason, job_id, EffectState.SUCCEEDED, EffectState.FAILED),
+        )
 
     def retire_for_merge(self, job_id: int) -> None:
         """Skip unsent work, retaining active senders and uncertain writes for read-only recovery."""
-        with self._db.connection() as connection:
-            connection.execute(
-                "UPDATE result_effects SET state=CASE WHEN dispatched_at IS NULL THEN %s ELSE %s END,"
-                " last_error=%s,claimed_by=NULL,claim_expires_at=NULL,next_attempt_at=%s"
-                " WHERE job_id=%s AND state NOT IN (%s,%s)"
-                " AND (claimed_by IS NULL OR claim_expires_at<=%s)"
-                " AND (dispatched_at IS NULL OR state=%s)",
-                (EffectState.SKIPPED, EffectState.UNCERTAIN, "PR merged; no further writes",
-                 self._db.now(), job_id, EffectState.SUCCEEDED, EffectState.SKIPPED,
-                 self._db.now(), EffectState.FAILED),
-            )
+        now = self._db.now()
+        self._db.exec(
+            "UPDATE result_effects SET state=CASE WHEN dispatched_at IS NULL THEN %s ELSE %s END,"
+            " last_error=%s,claimed_by=NULL,claim_expires_at=NULL,next_attempt_at=%s"
+            " WHERE job_id=%s AND state NOT IN (%s,%s)"
+            " AND (claimed_by IS NULL OR claim_expires_at<=%s)"
+            " AND (dispatched_at IS NULL OR state=%s)",
+            (EffectState.SKIPPED, EffectState.UNCERTAIN, "PR merged; no further writes",
+             now, job_id, EffectState.SUCCEEDED, EffectState.SKIPPED, now, EffectState.FAILED),
+        )
 
     def get_pending_plan(self, flow_id: int) -> ResultPlan | None:
         """Find a unique unapplied inbox plan; the caller holds the workflow lock."""
-        with self._db.connection() as connection:
-            jobs = connection.execute(
-                "SELECT id FROM jobs WHERE flow_id=%s AND result_received_at IS NOT NULL"
-                " AND kind<>'inference' AND result_applied_at IS NULL FOR UPDATE",
-                (flow_id,),
-            ).fetchall()
-            return self.get_plan(jobs[0]["id"]) if len(jobs) == 1 else None
+        jobs = self._db.all(
+            "SELECT id FROM jobs WHERE flow_id=%s AND result_received_at IS NOT NULL"
+            " AND kind<>'inference' AND result_applied_at IS NULL FOR UPDATE",
+            (flow_id,),
+        )
+        return self.get_plan(jobs[0]["id"]) if len(jobs) == 1 else None
 
     def retry_failed_effects(self, job_id: int) -> bool:
         """Rearm definite rejections after control validates the plan under its workflow lock."""
@@ -248,9 +205,8 @@ class ResultStore(Repository):
 
     def recover_claims(self) -> None:
         """Called once after the old single-serve process has stopped, before accepting work."""
-        with self._db.connection() as connection:
-            connection.execute(
-                "UPDATE result_effects SET state=CASE WHEN dispatched_at IS NULL THEN %s ELSE %s END,"
-                " claimed_by=NULL,claim_expires_at=NULL WHERE state=%s",
-                (EffectState.PENDING, EffectState.UNCERTAIN, EffectState.RUNNING),
-            )
+        self._db.exec(
+            "UPDATE result_effects SET state=CASE WHEN dispatched_at IS NULL THEN %s ELSE %s END,"
+            " claimed_by=NULL,claim_expires_at=NULL WHERE state=%s",
+            (EffectState.PENDING, EffectState.UNCERTAIN, EffectState.RUNNING),
+        )

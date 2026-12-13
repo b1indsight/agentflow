@@ -7,8 +7,6 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from psycopg.rows import class_row
-
 from app.domain.branches import flow_base_branch
 from app.domain.flow_policy import (
     LEDGER_COLUMNS,
@@ -84,13 +82,13 @@ class FlowStore(Repository):
         if (issue_number is None) == (task_content is None):
             raise ValueError("provide exactly one of issue_number and task_content")
         now = self._db.now()
-        with self._db.connection() as connection, connection.cursor(row_factory=class_row(Flow)) as cursor:
-            return required(cursor.execute(
-                "INSERT INTO flows(repo, issue_number, installation_id, task_content, base_branch, state,"
-                " created_at, updated_at) VALUES (%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *",
-                (repo, issue_number, installation_id, task_content, flow_base_branch(base_branch),
-                 decide_flow_state(None, FlowEvent.CREATED, archive_reason=None), now, now),
-            ).fetchone())
+        return required(self._db.one(
+            "INSERT INTO flows(repo, issue_number, installation_id, task_content, base_branch, state,"
+            " created_at, updated_at) VALUES (%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *",
+            (repo, issue_number, installation_id, task_content, flow_base_branch(base_branch),
+             decide_flow_state(None, FlowEvent.CREATED, archive_reason=None), now, now),
+            model=Flow,
+        ))
 
     def select_attempt(self, flow: Flow, attempt: Attempt) -> Flow:
         """Select the new Attempt and append its creation or reopen fact under the same lock."""
@@ -101,13 +99,13 @@ class FlowStore(Repository):
         first = flow.current_attempt_id is None
         event = FlowEvent.CREATED if first else FlowEvent.ATTEMPT_STARTED
         state = decide_flow_state(None if first else flow.state, event, archive_reason=flow.archive_reason)
-        with self._db.connection() as connection, connection.cursor(row_factory=class_row(Flow)) as cursor:
-            selected = cursor.execute(
-                "UPDATE flows SET current_attempt_id=%s,state=%s,archive_reason=NULL,archive_summary=NULL,"
-                " archived_at=NULL,updated_at=%s WHERE id=%s AND state=%s"
-                " AND current_attempt_id IS NOT DISTINCT FROM %s RETURNING *",
-                (attempt.id, state, attempt.created_at, flow.id, flow.state, flow.current_attempt_id),
-            ).fetchone()
+        selected = self._db.one(
+            "UPDATE flows SET current_attempt_id=%s,state=%s,archive_reason=NULL,archive_summary=NULL,"
+            " archived_at=NULL,updated_at=%s WHERE id=%s AND state=%s"
+            " AND current_attempt_id IS NOT DISTINCT FROM %s RETURNING *",
+            (attempt.id, state, attempt.created_at, flow.id, flow.state, flow.current_attempt_id),
+            model=Flow,
+        )
         if selected is None:
             raise ValueError("Flow state or Attempt is no longer current")
         if first:
@@ -122,35 +120,22 @@ class FlowStore(Repository):
         return selected
 
     def get_flow(self, flow_id: int) -> Flow | None:
-        with (
-            self._db.connection() as connection,
-            connection.cursor(row_factory=class_row(Flow)) as cursor,
-        ):
-            return cursor.execute("SELECT * FROM flows WHERE id=%s", (flow_id,)).fetchone()
+        return self._db.one("SELECT * FROM flows WHERE id=%s", (flow_id,), model=Flow)
 
     def get_active_flow(self, repo: str, issue_number: int | None) -> Flow | None:
         if issue_number is None:
             return None
-        with (
-            self._db.connection() as connection,
-            connection.cursor(row_factory=class_row(Flow)) as cursor,
-        ):
-            return cursor.execute(
-                "SELECT * FROM flows WHERE repo=%s AND issue_number=%s AND state<>'archived'"
-                " ORDER BY id DESC LIMIT 1",
-                (repo, issue_number),
-            ).fetchone()
+        return self._db.one(
+            "SELECT * FROM flows WHERE repo=%s AND issue_number=%s AND state<>'archived'"
+            " ORDER BY id DESC LIMIT 1", (repo, issue_number), model=Flow,
+        )
 
     def get_flow_by_pr(self, repo: str, pr_number: int) -> Flow | None:
-        with (
-            self._db.connection() as connection,
-            connection.cursor(row_factory=class_row(Flow)) as cursor,
-        ):
-            return cursor.execute(
-                "SELECT f.* FROM flows f JOIN attempts a ON a.id=f.current_attempt_id"
-                " WHERE NOT f.history_only AND f.repo=%s AND a.delivery_pr_number=%s ORDER BY f.id DESC LIMIT 1",
-                (repo, pr_number),
-            ).fetchone()
+        return self._db.one(
+            "SELECT f.* FROM flows f JOIN attempts a ON a.id=f.current_attempt_id"
+            " WHERE NOT f.history_only AND f.repo=%s AND a.delivery_pr_number=%s ORDER BY f.id DESC LIMIT 1",
+            (repo, pr_number), model=Flow,
+        )
 
     def transition(
         self, flow: Flow, event: FlowEvent, *, now: datetime | None = None,
@@ -172,24 +157,21 @@ class FlowStore(Repository):
         if state is None:
             return flow
         now = now if now is not None else self._db.now()
-        with self._db.connection() as connection:
-            if (
-                state is FlowState.ARCHIVED
-                and ActivityStore(self._db).archived(flow.id, flow.required_attempt_id) is None
-            ):
-                raise ValueError("archive requires settled activity evidence")
-            changed = connection.execute(
-                "UPDATE flows SET state=%s,archive_reason=%s,archive_summary=%s,"
-                " archived_at=%s,updated_at=%s WHERE id=%s AND current_attempt_id=%s AND state=%s",
-                (state, flow.archive_reason, flow.archive_summary, flow.archived_at,
-                 now, flow.id, flow.current_attempt_id, flow.state),
-            )
-            if changed.rowcount != 1:
-                raise ValueError("Flow state or Attempt is no longer current")
-            flow.state, flow.updated_at = state, now
-            # archive_attempt already appended the archive evidence that records archival.
-            if event is not FlowEvent.ATTEMPT_ARCHIVED:
-                self._record(flow, event)
+        if (state is FlowState.ARCHIVED
+                and ActivityStore(self._db).archived(flow.id, flow.required_attempt_id) is None):
+            raise ValueError("archive requires settled activity evidence")
+        updated = self._db.exec(
+            "UPDATE flows SET state=%s,archive_reason=%s,archive_summary=%s,"
+            " archived_at=%s,updated_at=%s WHERE id=%s AND current_attempt_id=%s AND state=%s",
+            (state, flow.archive_reason, flow.archive_summary, flow.archived_at,
+             now, flow.id, flow.current_attempt_id, flow.state),
+        )
+        if updated != 1:
+            raise ValueError("Flow state or Attempt is no longer current")
+        flow.state, flow.updated_at = state, now
+        # archive_attempt already appended the archive evidence that records archival.
+        if event is not FlowEvent.ATTEMPT_ARCHIVED:
+            self._record(flow, event)
         return flow
 
     def _record(self, flow: Flow, event: FlowEvent) -> None:
@@ -205,22 +187,19 @@ class FlowStore(Repository):
 
     def set_title_job(self, flow_id: int, job_id: int) -> None:
         """Point the Flow at the Ask preparation job whose result may set its title."""
-        with self._db.connection() as connection:
-            connection.execute("UPDATE flows SET title_job_id=%s WHERE id=%s", (job_id, flow_id))
+        self._db.exec("UPDATE flows SET title_job_id=%s WHERE id=%s", (job_id, flow_id))
 
     def set_title(self, flow_id: int, job_id: int, title: str) -> None:
         """Record a naming result only while that job is still the Flow's naming job."""
-        with self._db.connection() as connection:
-            row = connection.execute(
-                "UPDATE flows SET title=%s WHERE id=%s AND title_job_id=%s"
-                " AND EXISTS (SELECT 1 FROM jobs WHERE jobs.id=flows.title_job_id"
-                " AND jobs.attempt_id=flows.current_attempt_id)"
-                " RETURNING current_attempt_id",
-                (title, flow_id, job_id),
-            ).fetchone()
-        if row is not None:
+        attempt_id = self._db.scalar(
+            "UPDATE flows SET title=%s WHERE id=%s AND title_job_id=%s"
+            " AND EXISTS (SELECT 1 FROM jobs WHERE jobs.id=flows.title_job_id"
+            " AND jobs.attempt_id=flows.current_attempt_id) RETURNING current_attempt_id",
+            (title, flow_id, job_id),
+        )
+        if attempt_id is not None:
             ActivityStore(self._db).append_flow(
-                flow_id, row["current_attempt_id"], "titled", occurred_at=self._db.now(),
+                flow_id, attempt_id, "titled", occurred_at=self._db.now(),
                 metadata={"title": title, "job_id": job_id},
             )
 
@@ -230,18 +209,15 @@ class FlowStore(Repository):
         None means the frozen source ledger was checked at cutover, not replayed here.
         Raises ValueError for an unknown Flow or a ledger that cannot be replayed.
         """
-        with self._db.transaction() as tx, tx.connection() as connection, \
-                connection.cursor(row_factory=class_row(Flow)) as cursor:
+        with self._db.transaction() as tx:
             # Every ledger writer holds this row lock, so the facts match the row.
-            stored = cursor.execute(
-                "SELECT * FROM flows WHERE id=%s FOR SHARE", (flow_id,)
-            ).fetchone()
+            stored = tx.one("SELECT * FROM flows WHERE id=%s FOR SHARE", (flow_id,), model=Flow)
             if stored is None:
                 raise ValueError(f"Flow {flow_id} does not exist")
             if stored.history_only:
                 return None
             replayed = replay_flow(
-                flow_id, ActivityStore(tx).flow_facts(flow_id), task_content=stored.task_content
+                flow_id, ActivityStore(tx).flow_facts(flow_id), task_content=stored.task_content,
             )
         return {
             column: (getattr(replayed, column), getattr(stored, column))
@@ -250,23 +226,15 @@ class FlowStore(Repository):
         }
 
     def list_flows(self, *, active_only: bool = False) -> list[Flow]:
-        query = "SELECT * FROM flows"
-        if active_only:
-            query += " WHERE state<>'archived'"
-        query += " ORDER BY id DESC"
-        with (
-            self._db.connection() as connection,
-            connection.cursor(row_factory=class_row(Flow)) as cursor,
-        ):
-            return cursor.execute(query).fetchall()
+        where = " WHERE state<>'archived'" if active_only else ""
+        return self._db.all(f"SELECT * FROM flows{where} ORDER BY id DESC", model=Flow)
 
     def is_issue_owner(self, flow: Flow) -> bool:
         """Only the selected Flow may change the Issue's status labels."""
-        with self._db.connection() as connection:
-            return connection.execute(
-                "SELECT 1 FROM flows WHERE repo=%s AND issue_number=%s AND id=%s AND is_issue_owner",
-                (flow.repo, flow.issue_number, flow.id),
-            ).fetchone() is not None
+        return self._db.exists(
+            "SELECT 1 FROM flows WHERE repo=%s AND issue_number=%s AND id=%s AND is_issue_owner",
+            (flow.repo, flow.issue_number, flow.id),
+        )
 
     def select_owner(self, flow: Flow) -> None:
         """Creation/resume alone select the Issue's display owner, including after archive."""
@@ -281,23 +249,16 @@ class FlowStore(Repository):
             connection.execute("UPDATE flows SET is_issue_owner=TRUE WHERE id=%s AND NOT is_issue_owner", (flow.id,))
 
     def get_flow_execution(self, flow_id: int) -> FlowExecution | None:
-        with (
-            self._db.connection() as connection,
-            connection.cursor(row_factory=class_row(FlowExecution)) as cursor,
-        ):
-            return cursor.execute(
-                f"SELECT {_EXECUTION_FIELDS} FROM flow_executions WHERE flow_id=%s", (flow_id,)
-            ).fetchone()
+        return self._db.one(
+            f"SELECT {_EXECUTION_FIELDS} FROM flow_executions WHERE flow_id=%s",
+            (flow_id,), model=FlowExecution,
+        )
 
     def get_worker_executions(self, worker_id: str) -> list[FlowExecution]:
-        with (
-            self._db.connection() as connection,
-            connection.cursor(row_factory=class_row(FlowExecution)) as cursor,
-        ):
-            return cursor.execute(
-                f"SELECT {_EXECUTION_FIELDS} FROM flow_executions WHERE worker_id=%s AND released_at IS NULL ORDER BY workspace",
-                (worker_id,),
-            ).fetchall()
+        return self._db.all(
+            f"SELECT {_EXECUTION_FIELDS} FROM flow_executions WHERE worker_id=%s AND released_at IS NULL ORDER BY workspace",
+            (worker_id,), model=FlowExecution,
+        )
 
     def get_worker_execution(self, worker_id: str, workspace: str | None = None) -> FlowExecution | None:
         """Compatibility for a single binding; never pick an arbitrary concurrent Flow."""
@@ -311,9 +272,9 @@ class FlowStore(Repository):
     def release_flow_execution(self, flow_id: int) -> bool:
         """Release a settled Flow and advance the controller-owned generation atomically."""
         now = self._db.now()
-        with self._db.transaction() as tx, tx.connection() as connection:
+        with self._db.transaction() as tx:
             tx.lock_workflow(flow_id)
-            result = connection.execute(
+            released = tx.exec(
                 "UPDATE flow_executions SET released_at=%s"
                 " WHERE flow_id=%s AND released_at IS NULL"
                 " AND EXISTS (SELECT 1 FROM workers w WHERE w.worker_id=flow_executions.worker_id"
@@ -335,16 +296,14 @@ class FlowStore(Repository):
                 f" AND j.attempt_id=f.current_attempt_id AND {RESOURCE_JOB_SQL} AND {UNCONFIRMED_EFFECT_SQL})",
                 (now, flow_id),
             )
-            if result.rowcount == 1:
-                advanced = connection.execute(
-                    "UPDATE workers w SET generation=w.generation+1"
-                    " FROM flow_executions e WHERE e.flow_id=%s AND w.worker_id=e.worker_id"
-                    " AND w.workspace=e.workspace AND w.generation=e.generation",
-                    (flow_id,),
-                )
-                if advanced.rowcount != 1:
-                    raise ValueError("Flow release lost its locked workspace generation")
-        return result.rowcount == 1
+            if released == 1 and tx.exec(
+                "UPDATE workers w SET generation=w.generation+1"
+                " FROM flow_executions e WHERE e.flow_id=%s AND w.worker_id=e.worker_id"
+                " AND w.workspace=e.workspace AND w.generation=e.generation",
+                (flow_id,),
+            ) != 1:
+                raise ValueError("Flow release lost its locked workspace generation")
+        return released == 1
 
     def try_archive(self, flow_id: int) -> Flow | None:
         """Return the archived Flow (including prior archival), or None while still open.
@@ -358,23 +317,18 @@ class FlowStore(Repository):
             if flow is not None and flow.state is FlowState.ARCHIVED:
                 FlowStore(tx).release_flow_execution(flow_id)
                 return flow
-            if (
-                flow is None
-                or flow.state is not FlowState.FINALIZING
-                or flow.archive_reason is None
-            ):
+            if flow is None or flow.state is not FlowState.FINALIZING or flow.archive_reason is None:
                 return None
             delivery = AttemptStore(tx).get_delivery(flow_id)
             # A server-side PR creation may already have succeeded without a receipt.
             # Settle that business outcome before freezing its PR identity in the ledger.
-            if delivery is not None and delivery.state is DeliveryState.OPENING and delivery.pr_number is None:
-                with tx.connection() as connection:
-                    if connection.execute(
+            if (delivery is not None and delivery.state is DeliveryState.OPENING and delivery.pr_number is None
+                    and tx.exists(
                         "SELECT 1 FROM result_effects e JOIN jobs j ON j.id=e.job_id"
-                        " WHERE j.attempt_id=%s AND e.payload->>'kind'='pull_request' AND "
-                        f"{UNCONFIRMED_EFFECT_SQL} LIMIT 1", (flow.current_attempt_id,),
-                    ).fetchone():
-                        return None
+                        f" WHERE j.attempt_id=%s AND e.payload->>'kind'='pull_request' AND {UNCONFIRMED_EFFECT_SQL} LIMIT 1",
+                        (flow.current_attempt_id,),
+                    )):
+                return None
             if delivery is not None and delivery.state is DeliveryState.MERGED:
                 if flow.archive_reason is not ArchiveReason.SUCCEEDED:
                     return None
@@ -383,8 +337,7 @@ class FlowStore(Repository):
                 or (delivery is not None and delivery.pr_number is not None)
             ):
                 return None
-            flows = FlowStore(tx)
-            flows.archive_attempt(flow, delivery)
+            FlowStore(tx).archive_attempt(flow, delivery)
             return flow
 
     def archive_attempt(self, flow: Flow, delivery: FlowDelivery | None) -> None:
@@ -427,64 +380,47 @@ class FlowStore(Repository):
         and time. Existing evidence is still checked when its delivery is repeated;
         recording evidence and correcting its outcome commit as one transaction.
         """
-        with self._db.transaction() as tx, tx.connection() as connection:
+        with self._db.transaction() as tx:
             flow = tx.lock_workflow(flow_id)
             activity = ActivityStore(tx)
             archive = activity.archived(flow_id, attempt_id)
             if flow is None or archive is None:
                 raise ValueError("archived activity does not exist")
-            if (
-                archive.metadata.get("repo") != flow.repo
-                or archive.metadata.get("pr_number") != merge.number
-            ):
+            if (archive.metadata.get("repo") != flow.repo
+                    or archive.metadata.get("pr_number") != merge.number):
                 raise ValueError("merge does not belong to archived PR")
             previous = activity.flow_event(flow_id, attempt_id, "merge")
             for record in (archive, previous):
                 if record is None:
                     continue
-                saved_at = record.metadata.get("merged_at")
-                saved_sha = record.metadata.get("merge_commit_sha")
-                if (
-                    saved_at is not None
-                    and (
-                        not isinstance(saved_at, str)
-                        or merge.merged_at != datetime.fromisoformat(saved_at)
-                    )
-                ) or (saved_sha is not None and saved_sha != merge.merge_commit_sha):
+                saved_at, saved_sha = record.metadata.get("merged_at"), record.metadata.get("merge_commit_sha")
+                if ((saved_at is not None and (not isinstance(saved_at, str)
+                                               or merge.merged_at != datetime.fromisoformat(saved_at)))
+                        or (saved_sha is not None and saved_sha != merge.merge_commit_sha)):
                     raise ValueError("merge conflicts with recorded archive evidence")
             metadata: dict[str, str | int | bool | None] = {
-                "repo": flow.repo,
-                "pr_number": merge.number,
+                "repo": flow.repo, "pr_number": merge.number,
                 "merged_at": merge.merged_at.isoformat(),
-                "merge_commit_sha": merge.merge_commit_sha,
-                "origin": origin,
+                "merge_commit_sha": merge.merge_commit_sha, "origin": origin,
             }
-            added = False
-            if previous is None:
-                added = activity.append_flow(
-                    flow_id, attempt_id, "merge", occurred_at=merge.merged_at, metadata=metadata
-                )
+            added = (
+                previous is None
+                and activity.append_flow(flow_id, attempt_id, "merge", occurred_at=merge.merged_at, metadata=metadata)
+            )
             if (
                 archive.metadata.get("archive_reason") == ArchiveReason.ABANDONED.value
                 and merge.merged_at + timedelta(seconds=1) < archive.occurred_at
                 and activity.flow_event(flow_id, attempt_id, "archive_correction") is None
             ):
                 activity.append_flow(
-                    flow_id,
-                    attempt_id,
-                    "archive_correction",
-                    occurred_at=tx.now(),
+                    flow_id, attempt_id, "archive_correction", occurred_at=tx.now(),
                     metadata={
-                        **metadata,
-                        "before": ArchiveReason.ABANDONED.value,
-                        "after": ArchiveReason.SUCCEEDED.value,
-                        "archived_at": archive.occurred_at.isoformat(),
+                        **metadata, "before": ArchiveReason.ABANDONED.value,
+                        "after": ArchiveReason.SUCCEEDED.value, "archived_at": archive.occurred_at.isoformat(),
                     },
                 )
                 if flow.current_attempt_id == attempt_id and flow.state is FlowState.ARCHIVED:
                     # Do not advance updated_at, mutate owner, or re-enter merge cleanup.
-                    connection.execute(
-                        "UPDATE flows SET archive_reason='succeeded' WHERE id=%s", (flow_id,)
-                    )
+                    tx.exec("UPDATE flows SET archive_reason='succeeded' WHERE id=%s", (flow_id,))
                 added = True
             return added
