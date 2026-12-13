@@ -2930,6 +2930,14 @@ pre code {
   .detail-head {
     --head-inset: 12px;
   }
+  @media (forced-colors: none) {
+    .status-line {
+      scrollbar-width: none;
+    }
+    .status-line::-webkit-scrollbar {
+      display: none;
+    }
+  }
   .detail-activity {
     padding: 5px 8px;
   }
