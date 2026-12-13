@@ -337,7 +337,7 @@ def test_mixed_control_ack_and_business_have_independent_identities() -> None:
         [terminal_item, accept, history], control="heartbeat", **IDENTITY, ack=True, ack_id="c" * 32
     )
     parsed = parse_worker_message(json.dumps(data))
-    assert PROTOCOL_VERSION == 46
+    assert PROTOCOL_VERSION == 47
     assert isinstance(parsed.payload[0], ExecuteResult)
     assert parsed.payload[0].terminal() == terminal
     assert isinstance(parsed.payload[1], AcceptResultRequest)
@@ -368,7 +368,7 @@ def test_register_recovery_and_registered_decisions_are_control_fields() -> None
         repo_workspace_limit=2,
         inventory=INVENTORY,
         inventory_complete=True,
-        recoveries=[{**IDENTITY, "state": "failed", "result_digest": terminal_digest(terminal)}],
+        recoveries=[{**IDENTITY, "state": "started"}],
         inference=None,
     )
     parsed = parse_worker_message(json.dumps(data))
@@ -380,7 +380,7 @@ def test_register_recovery_and_registered_decisions_are_control_fields() -> None
     for payload in ([accept], [call("flow.open_pr", FLOW)]):
         with pytest.raises(ValidationError):
             parse_worker_message(json.dumps({**data, "payload": payload}))
-    for action, ack in (("resume", False), ("replay", False), (None, True)):
+    for action, ack in (("resume", False), (None, True)):
         registered = message(
             [], control="registered", heartbeat_interval=10,
             recoveries=[{"action": action, **IDENTITY}] if action is not None else [], ready=True,

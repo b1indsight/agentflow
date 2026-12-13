@@ -49,7 +49,7 @@ from app.domain.models import (
     WorkspaceInventory,
 )
 
-PROTOCOL_VERSION: Literal[46] = 46
+PROTOCOL_VERSION: Literal[47] = 47
 MAX_PAYLOAD_ITEMS = 32
 MessageId = Annotated[str, Field(strict=True, pattern=r"^[0-9a-f]{32}$")]
 ConnectionEpoch = Annotated[str, Field(strict=True, min_length=1, max_length=64)]
@@ -227,10 +227,7 @@ class HistoricalArchiveResult(ArchiveResult):
 class RecoveryDescriptor(ProtocolModel):
     job_id: int
     assignment_token: str
-    state: Literal["received", "started", "succeeded", "failed"]
-    result_digest: str | None = None
-    stop_request_id: str | None = None
-    executor_active: bool = False
+    state: Literal["received", "started"]
     archive_resume: bool = False
 
 
@@ -242,7 +239,7 @@ class ExecutionIdentity(ProtocolModel):
 
 
 class RecoveryDecision(ExecutionIdentity):
-    action: Literal["resume", "replay"]
+    action: Literal["resume"]
 
 
 class Succeeded(ExecutionIdentity):
@@ -886,7 +883,7 @@ class Message[Payload: ToolCall | ToolResult](ProtocolModel):
     performs static checks only; receipt ACKs confer no business completion or authority.
     """
 
-    protocol_version: Literal[46]
+    protocol_version: Literal[47]
     message_id: MessageId
     connection_epoch: ConnectionEpoch | None
     ack: StrictBool
@@ -962,7 +959,7 @@ class Register(Message[WorkerPayload], InventoryPage):
         if not self.execute and self.recoveries:
             raise ValueError("infer-only workers cannot recover coding execution")
         if self.payload:
-            raise ValueError("registration acceptances follow recovery decisions")
+            raise ValueError("registration cannot carry business payload")
         return self
 
 
@@ -1104,7 +1101,7 @@ def accept_stop_id(receipt_id: MessageId) -> MessageId:
 
 
 class MessageHeader(TypedDict):
-    protocol_version: Literal[46]
+    protocol_version: Literal[47]
     message_id: MessageId
     connection_epoch: str | None
     ack: bool

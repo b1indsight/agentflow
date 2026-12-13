@@ -40,7 +40,6 @@ from app.contracts.protocol import (
     message_header,
     parse_server_message,
     result_header,
-    terminal_digest,
     terminal_id,
 )
 from app.contracts.result_models import ResultPending
@@ -99,7 +98,7 @@ def register_message(
     )
 
 
-def recovery_registration(store, job, recovery):
+def recovery_registration(store, job, recovery=None):
     """Report the same concrete locations and binding selected by the real repository."""
     items = []
     for workspace in store.workers.list_workspaces(job.assigned_worker_id):
@@ -465,11 +464,59 @@ async def test_gateway_disconnect_policy(store, queued_coding, disconnect_after_
                 if w.workspace == job.workspace).current_job_id == job.id
 
 
+async def test_reconnect_confirms_each_flow_only_on_its_own_traffic(store, server_runtime):
+    # One lost executor must not block a sibling's offline result or renew the lost lease.
+    from tests.test_workspace_claims import claim, queued
+
+    runtime = server_runtime()
+    original = server_callbacks(runtime, "worker-1", "old")
+    original.register.inventory.append(WorkspaceInventory(
+        workspace="c" * 32, repository="owner/repo", generation=1, flow_id=None,
+    ))
+    original.on_published()
+    await original.registration.handle_page(original.register)
+    jobs = []
+    for issue in (1, 2):
+        queued(store, issue)
+        job = claim(store, "worker-1", str(issue), "old")
+        assert store.assignments.start_assignment(job.id, job.attempt_id, "worker-1", str(issue), "old")
+        jobs.append(job)
+    lost, completed = jobs
+    original.on_closed()
+    with store.transaction() as tx:
+        tx.lock_workflow(lost.flow_id)
+        tx.stops.request(lost.flow_id)
+    assert store.stops.pending_for_worker("worker-1")
+    deadline = store.jobs.get_job(lost.id).recovery_deadline
+    assert deadline is not None
+
+    callbacks = server_callbacks(runtime, "worker-1", "new")
+    callbacks.register.inventory = original.register.inventory
+    callbacks.register.recoveries = [RecoveryDescriptor(
+        job_id=lost.id, assignment_token="1", state="started",
+    )]
+    callbacks.session.send = AsyncMock(return_value=True)
+    callbacks.bind(Dispatcher())
+    callbacks.routes.freeze()
+    callbacks.on_published()
+    await callbacks.on_opened()
+    callbacks.session.send.assert_awaited_once()
+    assert callbacks.registered and not callbacks.session.send.await_args.args[0].recoveries
+    assert not callbacks.matches_current(lost.id, "1")
+    assert not callbacks.matches_current(completed.id, "2")
+    assert set(callbacks.dispatch.flows) == {lost.flow_id, completed.flow_id}
+
+    result, accept = terminal_items(Failed(job_id=completed.id, assignment_token="2", error="offline"))
+    await callbacks.routes.route(worker_message(result, accept, epoch="new")).run()
+    assert store.jobs.get_job(completed.id).result_applied_at is not None
+    assert set(callbacks.dispatch.flows) == {lost.flow_id}
+    assert store.jobs.get_job(lost.id).recovery_deadline == deadline
+    assert not callbacks.matches_current(lost.id, "1")
+
+
 async def test_gateway_resumes_started_assignment_under_a_new_epoch(store, server_runtime):
     job, _ = accepted_coding(store, receive=False)
-    registration = recovery_registration(store, job, RecoveryDescriptor(
-        job_id=job.id, assignment_token=job.assignment_token, state="started", executor_active=True,
-    ))
+    registration = recovery_registration(store, job)
 
     class RecoveringSocket(ScriptedSocket):
         def __init__(self):
@@ -498,7 +545,7 @@ async def test_gateway_resumes_started_assignment_under_a_new_epoch(store, serve
     await serve_worker(socket, serve=server_runtime().serve_worker_session,
                        worker_tokens={"worker-a": "worker-secret"})
     resumed = next(m for m in map(parse_server_message, socket.sent) if isinstance(m, Registered))
-    assert len(resumed.recoveries) == 1 and resumed.recoveries[0].action == "resume"
+    assert not resumed.recoveries
     worker, = store.workers.list_workers()
     assert worker.connection_epoch == resumed.connection_epoch != "epoch-a"
     persisted = required(store.jobs.get_job(job.id))
@@ -795,10 +842,7 @@ async def test_registration_only_answers_actual_committed_acceptance(
     if committed:
         await subject.results.apply(job.id)
     _, accept = terminal_items(terminal)
-    initial = recovery_registration(store, job, RecoveryDescriptor(
-        job_id=job.id, assignment_token=job.assignment_token, state="failed",
-        result_digest=terminal_digest(terminal),
-    ))
+    initial = recovery_registration(store, job)
 
     # A recovered execution may finish confirming its result before the final inventory page.
     initial.inventory_complete = last_page
@@ -838,8 +882,7 @@ async def test_registration_only_answers_actual_committed_acceptance(
         assert responses[0].reply_to == accept.message_id
     assert (required(store.jobs.get_job(job.id)).result_applied_at is not None) == committed
     registered = next(m for m in map(parse_server_message, socket.sent) if isinstance(m, Registered))
-    assert len(registered.recoveries) == 1
-    assert registered.recoveries[0].action == "replay"
+    assert not registered.recoveries
     assert registered.ready is last_page
     assert socket.closed == (1013 if with_accept and not committed else 1000)
 
@@ -969,7 +1012,7 @@ async def test_recovery_rejection_is_correlated_to_register_before_registered(st
     _, _, _, request, _ = completed_open_initial
     job = required(store.jobs.get_job(request.arguments.job_id))
     initial = recovery_registration(store, job, RecoveryDescriptor(
-        job_id=job.id, assignment_token="stale", state="started", executor_active=True,
+        job_id=job.id, assignment_token="stale", state="started",
     ))
 
     class RejectedSocket(WaitingSocket):

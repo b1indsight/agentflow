@@ -22,7 +22,6 @@ from app.contracts.protocol import (
     FlowToolArguments,
     FlowToolRequest,
     Heartbeat,
-    RecoveryDescriptor,
     Registered,
     ServerMessage,
     StopAccepted,
@@ -38,7 +37,6 @@ from app.contracts.protocol import (
     result_header,
     stop_call_id,
     stop_receipt_id,
-    terminal_digest,
 )
 from app.contracts.receipts import stop_receipt_digest
 from app.contracts.result_models import ResultPending
@@ -508,11 +506,7 @@ async def test_stopping_consumes_a_and_requires_real_r_before_b(
         arguments=AcceptStopArguments(**intent.fence().model_dump(), receipt_id=result.message_id),
     )
     terminal_result, terminal_accept = terminal_items(terminal)
-    registration = recovery_registration(store, job, RecoveryDescriptor(
-        job_id=job.id, assignment_token=job.assignment_token,
-        state="succeeded" if delivery == "effects_pending" else "failed",
-        result_digest=terminal_digest(terminal),
-    ))
+    registration = recovery_registration(store, job)
 
     class StoppingSocket(ScriptedSocket):
         def __init__(self):

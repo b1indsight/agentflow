@@ -67,7 +67,6 @@ def assignment_message(work: AssignmentArguments, epoch: str = "epoch-1") -> Ser
 def registered_message(
     epoch: str = "epoch-1",
     *,
-    recovery: RecoveryDecision | None = None,
     interval: float = 60,
 ) -> Registered:
     return Registered(
@@ -75,7 +74,7 @@ def registered_message(
         control="registered",
         payload=[],
         heartbeat_interval=interval,
-        recoveries=[recovery] if recovery is not None else [],
+        recoveries=[],
         ready=True,
     )
 
@@ -149,6 +148,35 @@ class ScriptedConnection:
         pass
 
 
+async def test_reconnect_holds_same_flow_successor_until_replayed_result_is_accepted(tmp_path):
+    # A committed result frees the DB slot before its ACK reaches the journal.
+    # The server can send the next job immediately after Registered on reconnect.
+    state = ExecutionState(tmp_path, 3)
+    owner = WorkerExecution(worker_id="worker-1", executor=RecordingExecutor(), state=state)
+    client = await worker_runtime(execution=owner)
+    workspace = client.workspaces.inventory()[1].workspace
+    owner.receive(_assignment(workspace=workspace))
+    state.record_started()
+    state.complete(CodingResult(session_id="session-1", last_message="done", exit_code=0))
+
+    class SuccessorConnection(ScriptedConnection):
+        async def recv(self):
+            if self.messages:
+                return self.messages.pop(0)
+            await self.result_ready.wait()
+            self.result_ready.clear()
+            if self.result_request.arguments.job_id == 5:
+                assert state.load().job_id == 5
+                return accepted_message(self.result_request).model_dump_json()
+            raise ConnectionError("successor finished")
+
+    connection = SuccessorConnection(_assignment(job_id=6, workspace=workspace))
+    with pytest.raises(ConnectionError, match="successor finished"):
+        await asyncio.wait_for(run_worker(client, connection), 3)
+    assert [item.arguments.job_id for item in sent_items(connection.sent) if isinstance(item, Started)] == [6]
+    assert state.load().job_id == 6
+
+
 async def test_stop_during_dial_never_registers_or_borrows_execution(tmp_path, monkeypatch):
     # stop() may run while connect.__aenter__ is still waiting for the server.
     dialing, release = asyncio.Event(), asyncio.Event()
@@ -159,9 +187,9 @@ async def test_stop_during_dial_never_registers_or_borrows_execution(tmp_path, m
     owner.state.complete(CodingResult(session_id="session", last_message="done", exit_code=0))
     owner.state.acknowledge(5, JobState.DONE)
     recovery = Mock(wraps=owner.recovery)
-    result = Mock(wraps=owner.result_for_registration)
+    result = Mock(wraps=owner.pending_receipt)
     monkeypatch.setattr(owner, "recovery", recovery)
-    monkeypatch.setattr(owner, "result_for_registration", result)
+    monkeypatch.setattr(owner, "pending_receipt", result)
 
     @asynccontextmanager
     async def connect(*args, **kwargs):
@@ -267,10 +295,10 @@ async def test_assignment_never_launches_before_started_is_sent_and_persisted(tm
 
 
 @pytest.mark.parametrize("journal_unavailable", [False, True])
-async def test_completion_between_register_and_resume_is_persisted_without_reexecution(
+async def test_completion_during_registration_is_persisted_without_reexecution(
     tmp_path, journal_unavailable
 ):
-    # A live task can finish between Register and resume, even failing its first journal write.
+    # A live task can finish between Register and Registered, even failing its first journal write.
     finish, collected = asyncio.Event(), asyncio.Event()
 
     class Journal(ExecutionState):
@@ -296,9 +324,8 @@ async def test_completion_between_register_and_resume_is_persisted_without_reexe
     class Connection(ScriptedConnection):
         async def send(self, raw):
             message = parse_worker_message(raw)
-            if isinstance(message, Register) and message.recoveries and not collected.is_set():
-                assert len(message.recoveries) == 1
-                assert message.recoveries[0].state == "started" and message.recoveries[0].executor_active
+            if isinstance(message, Register) and not collected.is_set():
+                assert not message.recoveries
                 finish.set()
                 await collected.wait()
             for item in message.payload:
@@ -307,7 +334,7 @@ async def test_completion_between_register_and_resume_is_persisted_without_reexe
                     assert isinstance(item.result, CodingResult)
                     assert item.result.last_message == "[REDACTED]"
                     assert state.load().terminal == terminal == await owner.wait_terminal()
-                    assert owner.result_for_registration() == terminal
+                    assert owner.pending_receipt() == terminal
                     assert state.assignment is assignment and owner.lease() is None
                     assert not state.load().acknowledged
             await super().send(raw)
@@ -328,22 +355,14 @@ async def test_completion_between_register_and_resume_is_persisted_without_reexe
     owner.receive(assignment)
     owner.start()
     assert owner.lease() is assignment
-    assert owner.result_for_registration() is None
-    recovery = owner.recovery()
-    assert recovery is not None and recovery.state == "started" and recovery.executor_active
+    assert owner.pending_receipt() is None
+    assert owner.recovery() is None
 
     async def reconnect():
         connection = Connection()
         connection.epoch = "epoch-2"
         connection.messages = [
-            registered_message(
-                "epoch-2",
-                recovery=RecoveryDecision(
-                    action="resume",
-                    job_id=5,
-                    assignment_token="assignment-1",
-                ),
-            ).model_dump_json()
+            registered_message("epoch-2").model_dump_json()
         ]
         client = await worker_runtime(
             worker_token="test",
@@ -363,10 +382,8 @@ async def test_completion_between_register_and_resume_is_persisted_without_reexe
         assert executor.invocations == 1
         assert state.load().acknowledged and state.load().terminal is not None
         assert state.assignment is None and owner.lease() is None
-        assert owner.result_for_registration() is None
-        recovery = owner.recovery()
-        assert recovery is not None and recovery.state == "succeeded" and not recovery.executor_active
-        assert recovery.result_digest == state.load().result_digest
+        assert owner.pending_receipt() is None
+        assert owner.recovery() is None
         assert "push-secret" not in journal_json(state)
     finally:
         finish.set()
@@ -559,11 +576,6 @@ async def test_replacing_connection_preserves_running_executor_and_renews_lease(
                     return registered_message(
                         "epoch-2",
                         interval=0.01,
-                        recovery=RecoveryDecision(
-                            action="resume",
-                            job_id=5,
-                            assignment_token="assignment-1",
-                        ),
                     ).model_dump_json()
                 await asyncio.Event().wait()
 
@@ -653,14 +665,7 @@ async def test_cancelled_disconnected_tool_does_not_leak_into_resumed_or_next_as
             self.sent = []
             self.messages = asyncio.Queue()
             self.messages.put_nowait(
-                registered_message(
-                    "epoch-2",
-                    recovery=RecoveryDecision(
-                        action="replay" if finish_before_reconnect else "resume",
-                        job_id=5,
-                        assignment_token="assignment-1",
-                    ),
-                )
+                registered_message("epoch-2")
             )
 
         async def close(self, code=1000):
@@ -669,7 +674,6 @@ async def test_cancelled_disconnected_tool_does_not_leak_into_resumed_or_next_as
         async def send(self, raw):
             message = parse_worker_message(raw)
             self.sent.append(raw)
-            # This peer authorizes recovery first; only the subsequent T/A batch is accepted.
             if isinstance(message, Register):
                 return
             for item in message.payload:
@@ -770,14 +774,7 @@ async def test_reconnection_replays_original_tool_call(tmp_path, sent_before_dis
         async def recv(self):
             if self.step == 0:
                 self.step = 2
-                return registered_message(
-                    self.epoch,
-                    recovery=RecoveryDecision(
-                        action="resume",
-                        job_id=assignment.job_id,
-                        assignment_token=assignment.assignment_token,
-                    ),
-                ).model_dump_json()
+                return registered_message(self.epoch).model_dump_json()
             return await super().recv()
 
     class Disconnect(ReconnectedTool):
@@ -835,9 +832,8 @@ async def test_completed_disconnected_executor_is_journaled_before_recovery(tmp_
     owner.start()
     await asyncio.wait_for(written.wait(), 1)
     assert journal.load().terminal is not None
-    recovery = owner.recovery()
-    assert recovery.state == ("failed" if fails else "succeeded")
-    assert recovery.result_digest == journal.load().result_digest
+    assert owner.recovery() is None
+    assert journal.load().state == ("failed" if fails else "succeeded")
     assert journal.load().terminal is not None
     assert "push-secret" not in journal_json(journal)
     assert "[REDACTED]" in journal_json(journal)
@@ -960,14 +956,7 @@ async def test_tool_cancelled_while_history_holds_driver_is_not_sent(tmp_path):
     try:
         await to_server.get()
         await to_worker.put(
-            registered_message(
-                "new",
-                recovery=RecoveryDecision(
-                    action="resume",
-                    job_id=work.job_id,
-                    assignment_token=work.assignment_token,
-                ),
-            ).model_dump_json()
+            registered_message("new").model_dump_json()
         )
         query = ConversationQuery(
             **call_header(), method="worker.history", arguments=HistoryArguments(session_id=SESSION)

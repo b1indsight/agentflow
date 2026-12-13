@@ -40,7 +40,12 @@ from app.domain.recovery_policy import (
 from app.persistence.attempts import AttemptStore
 from app.persistence.flows import FlowStore
 from app.persistence.inference import InferenceStore
-from app.persistence.jobs import CURRENT_WORKSPACE_SQL, WRITABLE_JOB_SQL, JobStore
+from app.persistence.jobs import (
+    CURRENT_WORKSPACE_SQL,
+    MAY_HAVE_EXECUTED_SQL,
+    WRITABLE_JOB_SQL,
+    JobStore,
+)
 from app.persistence.records import required
 from app.persistence.repository import Repository
 from app.persistence.results import RESOURCE_JOB_SQL
@@ -95,12 +100,33 @@ class PushCredentialScope:
     generation: int
 
 
+@dataclass(frozen=True)
+class ReconnectClaim:
+    """A workspace claim observed before the worker reports on its new connection."""
+
+    flow_id: int
+    job_id: int
+    token: str
+    may_have_executed: bool
+
+
 class AssignmentStore(Repository):
     """Ownership of a job by one worker slot, from claim to release.
 
     Every write is fenced by the assignment token, the worker's connection epoch and
     the slot's exact current claim. Locks are taken worker -> Flow -> job.
     """
+
+    def reconnect_claims(self, worker_id: str) -> list[ReconnectClaim]:
+        """Snapshot current workspace claims without renewing or authorizing them."""
+        with self._db.connection() as connection:
+            return connection.cursor(row_factory=class_row(ReconnectClaim)).execute(
+                "SELECT flow_id, id AS job_id, assignment_token AS token, "
+                + MAY_HAVE_EXECUTED_SQL + " AS may_have_executed FROM jobs"
+                " WHERE assigned_worker_id=%s AND state='running' AND kind<>'inference'"
+                " AND " + CURRENT_WORKSPACE_SQL,
+                (worker_id,),
+            ).fetchall()
 
     def workspace_demand(self, worker_id: str, epoch: str) -> list[str]:
         """Return unbound queued repositories with room to provision, without claiming jobs."""

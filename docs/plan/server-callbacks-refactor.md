@@ -17,7 +17,7 @@
 
 | 持有者 | 状态和职责 | 与 ServerCallbacks 的交接 |
 |---|---|---|
-| WorkerRegistration | 登记连接、库存分页、末页核对、就绪状态和离线登记。 | 按页交出旧执行记录；末页将缺少日志的 Job ID 交给回调核对。[注册与库存](../../app/controler/workers/registration.py) |
+| WorkerRegistration | 登记连接、库存分页、就绪状态和离线登记。 | 按页核对中断的执行，记录哪些任务已失去原执行器。末页验证默认工作区和连接代次。[注册与库存](../../app/controler/workers/registration.py) |
 | ServerCallbacks | 旧 Job 的恢复决定，按 Flow 排队的就绪执行、启动与停止回执；每条连接的 [CriticalReplies](../../app/controler/workers/replies.py) 保存并重放关键回复。 | 驱动 poll 顺序，发送已授权的执行调用，接收启动、心跳、结果和停止确认。归档事务为原 worker 写入会话归档 Job，按 Flow 队首派发。[连接驱动](../../app/controler/workers/callbacks.py) |
 | Session | 接收期限和连接等待。 | ServerCallbacks 根据在途工作启停计时，并在接受有效消息后报告活动。 |
 | JobCoordinator | 按 worker 和连接代次管理已领取的普通 Job，初始化正文、配置和凭据，并为未发分配续租。 | 初始化成功后把 Job 和执行参数放进该 Flow 的 DispatchQueue。[_initialize_and_enqueue](../../app/controler/workflow/coordinator.py) |
@@ -37,7 +37,7 @@ Flow 工具请求由 ServerFlowCallbacks 处理，文件请求由 ServerFileCall
 | 队首尚未发送 | 复核派发授权；在写入连接前构造 ExecuteRequest 并释放队列中的执行参数，标记等待 Started 并登记结果回调。 |
 | 等待 Started、执行中或等待最终回执 | 保留该条目，下一轮跳过此 Flow。心跳只更新对应 Job 的租约。 |
 | 结果或停止确认成功 | 移除对应领取的条目，使同 Flow 下一项成为队首。停止回执与请求保存在同一条目；没有本地执行记录时也可以恢复停止流程。 |
-| 重连 | 从数据库和 worker 日志重建已发送条目，继续等待执行或确认。 |
+| 重连 | 根据数据库中的当前分配给各 Flow 保留队首。收到匹配的业务消息后才恢复该条目的执行权。 |
 
 ## 用一次编码 Job 串起这些接口
 
@@ -46,7 +46,7 @@ Flow 工具请求由 ServerFlowCallbacks 处理，文件请求由 ServerFileCall
 3. **接收执行进度。** worker 发 server.execution_started，回调核对 Job 和 token，调用 AssignmentStore 写启动记录，清除等待启动标记。心跳走续租路径。执行中的 Flow 工具请求由 Dispatcher 直接交给 Flow 子回调；文件登记由 Runtime 同时挂载的 ServerFileCallbacks 处理。[启动](../../app/controler/workers/callbacks.py) · [心跳](../../app/controler/workers/callbacks.py) · [同连接的文件回调](../../app/controler/runtime.py#L163)
 4. **保存结果并确认。** worker.execute 的终态回复进入 on_result，先持久化，再调用 ResultApplication.apply。worker 随后的 server.accept_result 进入 on_accept_result；接受完成后移除匹配的执行条目并唤醒调度。业务回执和 Session 的传输 ACK 各自有独立的处理点。[终态处理](../../app/controler/workers/callbacks.py) · [结果确认](../../app/controler/workers/callbacks.py)
 
-另外几条路径与普通执行共享同一连接：停止通过 worker.stop、StopResult、server.accept_stop 完成；重连按数据库和 worker journal 决定恢复、重放或拒绝；WorkerInferenceSlot 收发 worker.infer 和取消消息。poll 还负责发送连接队列里的消息、调用 WorkspaceProvisioning 检查容量需求。Flow 可在 worker 离线时归档；归档事务将目标 worker、Flow、Attempt 和会话 ID 存成 session_archive Job；迟到的会话 ID 也走同一入队入口。Job 到达该 Flow 的队首后发出 worker.flow_archived，收到回执后写入 done 或 failed。worker 自行识别会话类型，只有 Amp 会话才由 [Amp 后端](../../app/worker/amp/archive.py) 在后台隐藏 thread，Flow 归档无需等待 CLI 结果。skills 消息的生成归 [WorkerSkillSync](../../app/controler/workers/skills.py) 管理。这些都是讨论职责范围时需要算入的实际交互。[停止](../../app/controler/workers/callbacks.py) · [重连](../../app/controler/workers/callbacks.py) · [推理](../../app/controler/workers/inference.py) · [连接维护](../../app/controler/workers/callbacks.py)
+另外几条路径与普通执行共享同一连接：停止通过 worker.stop、StopResult、server.accept_stop 完成；重连时控制端按 Flow 核对分配，worker 主动补发尚未确认的回执；WorkerInferenceSlot 收发 worker.infer 和取消消息。poll 还负责发送连接队列里的消息、调用 WorkspaceProvisioning 检查容量需求。Flow 可在 worker 离线时归档；归档事务将目标 worker、Flow、Attempt 和会话 ID 存成 session_archive Job；迟到的会话 ID 也走同一入队入口。Job 到达该 Flow 的队首后发出 worker.flow_archived，收到回执后写入 done 或 failed。worker 自行识别会话类型，只有 Amp 会话才由 [Amp 后端](../../app/worker/amp/archive.py) 在后台隐藏 thread，Flow 归档无需等待 CLI 结果。skills 消息的生成归 [WorkerSkillSync](../../app/controler/workers/skills.py) 管理。这些都是讨论职责范围时需要算入的实际交互。[停止](../../app/controler/workers/callbacks.py) · [重连](../../app/controler/workers/callbacks.py) · [推理](../../app/controler/workers/inference.py) · [连接维护](../../app/controler/workers/callbacks.py)
 
 ## 派发顺序、心跳和错误入口
 
@@ -75,21 +75,27 @@ Flow 工具请求由 ServerFlowCallbacks 处理，文件请求由 ServerFileCall
 | 列表 | 来源 | 一条记录表示什么 |
 |---|---|---|
 | `inventory` | 支持执行的 worker 调用 `RepositoryWorkspaces.inventory()`，从 worker 根目录下的 `worker.sqlite3` 的 `kv` 表加载已登记的工作区清单。仅支持推理的 worker 则构造一个固定默认槽位。 | 每项含槽位 ID、仓库、代次、绑定的 Flow ID。默认推理槽位的仓库为空；仓库槽位若尚无已登记的目录身份且没有绑定，则此次略过。[清单读取](../../app/worker/execution/workspaces.py#L96) · [库存生成](../../app/worker/execution/workspaces.py#L188) |
-| `recoveries` | worker 启动时从本机 SQLite 的 `executions` 表重建按 Flow 管理的执行对象；同一进程重连沿用现有对象。握手先核对确认状态，再从仍有记录且尚未确认的执行中提取 `RecoveryDescriptor`。 | 每项带 Job ID、分配 token 和本机记录的执行阶段，还可带结果摘要、停止请求 ID 等。对于 started 状态，另结合本机执行器是否仍活跃。已完成但结果尚未确认的 Job 也可能上报。[启动时恢复](../../app/worker/runtime.py#L241) · [执行记录与摘要](../../app/worker/state/execution.py#L55) · [执行器状态](../../app/worker/execution/lifecycle.py#L179) |
+| `recoveries` | worker 从本机执行日志提取需要控制端做决定的中断任务。 | 每项包含 Job ID、分配 token、`received` 或 `started` 状态及归档恢复标志。仍在运行、有结果或已有停止回执的任务都省略。[执行记录](../../app/worker/state/execution.py#L67) · [执行器状态](../../app/worker/execution/lifecycle.py#L179) |
 
 **为什么分页？** 协议规定每页的 `inventory` 和 `recoveries` 各自最多 32 项。工作区数和待核对执行数独立增长，分页让单条注册消息的条目数有界。worker 先按 32 项拆库存，在最后一个库存页附上第一批恢复记录，再为剩余恢复记录单独分页。控制端也在每页内先处理库存，再处理恢复记录，所以作出恢复决定前已有全部上报的工作区身份。[每个列表的上限](../../app/contracts/protocol.py#L903) · [分页顺序](../../app/worker/transport/state.py#L200)
 
-例如，含默认槽位在内共有 33 个工作区、2 条恢复记录。首包 `Register` 带 32 个工作区、0 条恢复记录，末页标记为假。控制端回 `Registered(ready=False)`，worker 随即发一条 `Inventory`，带剩余 1 个工作区和 2 条恢复记录，标记 `inventory_complete=True`。控制端处理完这一页，才用全程累计的 Job ID 检查是否有已占槽却未上报执行日志的 Job，并在核对完成后回复 `Registered(ready=True)`。如果两份列表各自都能放进第一页，这次握手只需一来一回。[下一页触发条件](../../app/worker/transport/state.py#L274) · [末页核对](../../app/controler/workers/registration.py)
+例如，含默认槽位在内共有 33 个工作区、2 条恢复记录。首包 `Register` 带 32 个工作区、0 条恢复记录，末页标记为假。控制端回 `Registered(ready=False)`，worker 随即发一条 `Inventory`，带剩余 1 个工作区和 2 条恢复记录，标记 `inventory_complete=True`。控制端验证最后一页的库存和连接归属后回复 `Registered(ready=True)`。如果两份列表各自都能放进第一页，这次握手只需一来一回。[下一页触发条件](../../app/worker/transport/state.py#L274) · [末页核对](../../app/controler/workers/registration.py)
 
 ### 库存页处理的三个边界问题
 
 **1. 握手后的库存有什么用？** 首包由 `on_opened` 交给 `_handle_inventory_page`，后续所有 `Inventory` 经 `on_message` 进入同一方法。已就绪的 worker 收到 `worker.provision` 后，会先上报最新库存（可能只成功增配了一部分），再返回 `ProvisionResult`。控制端靠 `report_workspace` 将新目录登记到当前连接代次，领取事务才有对应的槽位可选。增配回复本身不登记槽位。[运行中上报](../../app/worker/transport/state.py#L505) · [接收入口](../../app/controler/workers/callbacks.py) · [库存写入](../../app/persistence/workers.py#L94)
 
-方法在入口按连接是否就绪分流。运行中的更新先拒绝夹带恢复记录的消息，再逐项登记库存并返回。注册页按槽位 ID 跨页查重，遇到重复条目即拒绝握手；通过检查的条目与运行中库存共用同一项归属校验。随后由 `_reconcile_reported_executions` 核对本页执行记录，末页再由 `WorkerRegistration._finish` 核对缺失记录并标记连接就绪。[阶段分支](../../app/controler/workers/registration.py)
+方法在入口按连接是否就绪分流。运行中的更新先拒绝夹带恢复记录的消息，再逐项登记库存并返回。注册页按槽位 ID 跨页查重，遇到重复条目即拒绝握手；通过检查的条目与运行中库存共用同一项归属校验。随后由 `_reconcile_reported_executions` 核对本页执行记录，末页再由 `WorkerRegistration._finish` 检查默认工作区和连接归属并标记连接就绪。[阶段分支](../../app/controler/workers/registration.py)
 
 **2. 库存处理何时唤醒调度？** 登记库存和标记握手就绪都不会无条件广播。如果本页的执行恢复导致作业重新入队，恢复路径仍可调用 `notify_jobs()`。Gateway 在打开连接后进入轮询，增配回复的处理会唤醒本连接，定时轮询也会重新检查可领取的工作。其他会话发现变化的时间取决于它们下次被唤醒或轮询的时间。[连接循环](../../app/communication/gateway.py#L64) · [调度与增配](../../app/controler/workers/callbacks.py)
 
-**3. receipt_request 查的是什么？** 它按 worker ID 和停止请求 ID 从 `execution_stops` 读取原始 `StopIntent`，返回一条记录或 None；查询本身不写状态。`_reconcile_reported_executions` 先按 Job ID 查这个 worker 未确认的停止请求，未命中且恢复记录带有 `stop_request_id` 时才做第二次查询。第二次查询没有状态过滤，所以能取回已确认的请求。例如控制端已确认停止，但断线时 worker 还留有未获最终确认的停止回执；重连可以沿用原请求和凭据，经 `_begin_stop` 对账。两次都没找到则走普通的 `_recover`。[两个查询的 SQL](../../app/persistence/stops.py) · [调用分支](../../app/controler/workers/callbacks.py) · [回执丢失的重连场景](../../tests/test_stop_protocol.py#L591)
+**3. 停止回执如何补发？** 控制端在发出就绪回复之前先发送尚待处理的停止请求。若 worker 已上报原执行器丢失，控制端保留该 Flow 的占用，等待可靠的退出证据。worker 已持有停止回执时，直接补发 `StopResult` 和 `AcceptStop`。控制端在收到历史回执时才按原请求 ID 查找已确认的停止记录，核验凭据和回执摘要，不清理已经复用的工作区。[停止确认](../../app/persistence/stops.py) · [回执丢失的重连场景](../../tests/test_stop_protocol.py#L607)
+
+## 协议 v47 如何按 Flow 续接执行？
+
+1. 连接发布时，控制端用 [reconnect_claims](../../app/persistence/assignments.py) 查询这个 worker 在当前工作区和代次下仍持有的 Job。确认从未发送且允许重新排队的任务立即归还。其余任务按 `(job_id, token)` 在 [DispatchQueue](../../app/controler/workers/dispatch_queue.py) 保留各自的 Flow 队首，暂不续租，也不计入活跃执行的心跳超时。
+2. worker 只为无法自行继续的执行请求恢复。注册完成后，存活的执行器直接发心跳和工具调用，已完成的任务直接补发结果和确认请求。没有上报某个 Job 并不能证明它的日志丢失。[发送逻辑](../../app/worker/transport/state.py)
+3. [ServerCallbacks](../../app/controler/workers/callbacks.py) 收到匹配的业务消息后，按新连接代次、当前分配和工作区归属核对并续租。一个 Flow 的消息不会更新其他 Flow 的租约。已应用的结果可按持久化摘要重复确认。若同一 Flow 的下一任务先于旧回执的确认到达，worker 暂存它，等确认落盘后再启动。[并行恢复测试](../../tests/test_worker_handler.py#L467) · [后继任务测试](../../tests/test_worker_client.py#L152)
 
 ## 讨论的起点
 

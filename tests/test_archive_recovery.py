@@ -133,11 +133,12 @@ async def test_merged_coding_process_without_exit_proof_cannot_unlock_archive(st
     handler = server_callbacks(runtime, "worker-a", "restart")
     register_worker(store, "worker-a", repo=flow.repo, epoch="restart")
     if journal == "missing":
-        await handler._reject_missing_journal(old.id)
+        handler._restore_assignments()
+        assert not handler.matches_current(old.id, old.assignment_token)
     else:
         assert await handler._recover(RecoveryDescriptor(
             job_id=old.id, assignment_token=old.assignment_token,
-            state="started", executor_active=False,
+            state="started",
         )) is None
     assert store.jobs.get_job(old.id).state is JobState.RUNNING
     assert store.jobs.get_job(old.id).result_received_at is None

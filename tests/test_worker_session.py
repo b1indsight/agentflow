@@ -16,7 +16,6 @@ from app.contracts.protocol import (
     ExecutionStopped,
     FlowToolResponse,
     PushSecret,
-    RecoveryDecision,
     ResultAcceptance,
     StopFence,
     Succeeded,
@@ -113,8 +112,9 @@ def test_flow_records_preserve_previous_evidence_and_recover_current(tmp_path: P
 
     assert ExecutionState.scan(tmp_path) == [3, 4]
     restarted = ExecutionState(tmp_path, 4)
-    recovery = restarted.recovery(executor_active=False)
-    assert recovery is not None and recovery.job_id == 4
+    assert restarted.recovery(executor_active=False) is None
+    record = restarted.load()
+    assert record is not None and record.job_id == 4
     current = journal_json(restarted)
     with pytest.raises(ExecutionStateError, match="acknowledgement"):
         restarted.acknowledge(5, JobState.FAILED)
@@ -167,8 +167,8 @@ def test_interrupted_flow_write_does_not_change_other_flow(
     with pytest.raises(OSError, match="journal write interrupted"):
         ExecutionState(tmp_path, 4).record_received(_assignment(job_id=6, flow_id=4))
     restarted = ExecutionState(tmp_path, 3)
-    recovery = restarted.recovery(executor_active=False)
-    assert (recovery.job_id if recovery else None) == (5 if has_previous else None)
+    record = restarted.load()
+    assert (record.job_id if record else None) == (5 if has_previous else None)
     monkeypatch.setattr(execution, "save_execution", write)
     restarted = ExecutionState(tmp_path, 4)
     restarted.record_received(_assignment(job_id=6, flow_id=4))
@@ -200,7 +200,7 @@ async def test_owner_reuses_tool_future_and_matches_original_item(tmp_path: Path
         pending = await asyncio.wait_for(owner.next_tool_call(), 1)
         assert UUID(hex=pending.request.message_id).version == 4
         assert pending.request.reply_to is None
-        owner.resume(RecoveryDecision(action="resume", job_id=5, assignment_token="assignment-1"))
+        assert owner.recovery() is None
         assert await owner.next_tool_call() is pending
         receipt = PreparedDelivery(head_sha="abc", delivery_version=1)
         response = FlowToolResponse(
@@ -274,7 +274,7 @@ async def test_registration_result_is_withheld_during_stop_and_shutdown(tmp_path
         observer.cancel()
         with pytest.raises(asyncio.CancelledError):
             await observer
-        assert owner.result_for_registration() is None
+        assert owner.pending_receipt() is None
         with pytest.raises(WorkerProtocolError, match="does not match"):
             owner.on_result_accepted(
                 ResultAcceptance(job_id=5, assignment_token="assignment-1", state="failed")
@@ -290,7 +290,7 @@ async def test_registration_result_is_withheld_during_stop_and_shutdown(tmp_path
         restarted = WorkerExecution(
             worker_id="worker", executor=executor, state=ExecutionState(tmp_path, 3)
         )
-        assert restarted.result_for_registration() is None
+        assert restarted.pending_receipt() == receipt
         owner.on_stop_accepted(fence)
         assert state.assignment is None
     finally:
@@ -303,4 +303,4 @@ async def test_registration_result_is_withheld_during_stop_and_shutdown(tmp_path
     other.complete(RuntimeError("finished"))
     shutting_down = WorkerExecution(worker_id="worker", executor=executor, state=other)
     await shutting_down.shutdown()
-    assert shutting_down.result_for_registration() is None
+    assert shutting_down.pending_receipt() is None

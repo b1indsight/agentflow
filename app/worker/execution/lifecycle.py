@@ -179,38 +179,29 @@ class WorkerExecution:
     def recovery(self) -> RecoveryDescriptor | None:
         """Report durable evidence only after retrying any unpersisted completed result."""
         self._collect_finished()
+        if self.stopping:
+            return None
         return self.state.recovery(executor_active=self.lease() is not None)
 
-    def result_for_registration(self) -> TerminalPayload | None:
-        """Expose only unacknowledged, non-stopping completion for the Register acceptance call."""
-        if self._cancel_requested or self._stop_task is not None or self._shutdown_task is not None:
-            return None
+    def pending_receipt(self) -> TerminalPayload | ExecutionStopped | None:
+        """Replay durable stop evidence in preference to a racing terminal result."""
         self._collect_finished()
         record = self.state.load()
-        if record is None or record.acknowledged or record.stopped is not None:
+        if record is None or record.acknowledged or self._shutdown_task is not None:
+            return None
+        if record.stopped is not None:
+            return record.stopped
+        if self._cancel_requested or self._stop_task is not None:
             return None
         return record.terminal
 
     def resume(self, message: RecoveryDecision) -> None:
-        """Rebind the original work, or restart only the existing frozen archive exception."""
-        if message.action != "resume":
-            raise WorkerProtocolError("expected a resume recovery decision")
+        """Only interrupted archive cleanup can restart after losing its executor."""
         self.state.validate_recovery(message.job_id, message.assignment_token)
-        self._collect_finished()
-        record = self.state.load()
-        if (
-            self._cancel_requested
-            or self._stop_task is not None
-            or self._shutdown_task is not None
-            or record is None
-            or record.stopped is not None
-            or record.acknowledged
-        ):
-            raise WorkerProtocolError("serve resumed an assignment without a live executor")
-        active = self.lease() is not None
-        assignment = self.state.resume(executor_active=active)
-        if not active and record.terminal is None:
-            self._launch(assignment)
+        if (self._execution is not None or self._cancel_requested
+                or self._stop_task is not None or self._shutdown_task is not None):
+            raise WorkerProtocolError("cannot restart an owned execution")
+        self._launch(self.state.resume_archive())
 
     async def reject_recovery(self, job_id: int) -> None:
         """Cancel rejected work without letting observer cancellation interrupt its cleanup."""

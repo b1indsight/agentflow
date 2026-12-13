@@ -65,17 +65,16 @@ class ExecutionState:
             )]
 
     def recovery(self, *, executor_active: bool) -> RecoveryDescriptor | None:
+        """Only interrupted work needs a decision. Live work and receipts continue directly."""
         record = self.load()
-        if record is None:
+        if (record is None or record.acknowledged or record.stopped is not None
+                or executor_active or record.state not in ("received", "started")):
             return None
         return RecoveryDescriptor(
             job_id=record.job_id,
             assignment_token=record.assignment_token,
             state=record.state,
-            result_digest=record.result_digest,
-            stop_request_id=record.stopped.request_id if record.stopped else None,
             archive_resume=record.archive_task is not None and record.state == "started",
-            executor_active=record.state == "started" and executor_active,
         )
 
     def validate_recovery(self, job_id: int, token: str) -> None:
@@ -83,44 +82,22 @@ class ExecutionState:
         if (record.job_id, record.assignment_token) != (job_id, token):
             raise ExecutionStateError("recovery response does not match the worker session")
 
-    def resume(self, *, executor_active: bool) -> AssignmentArguments:
-        """Rebind a live execution; only archive cleanup can resume after process loss."""
+    def resume_archive(self) -> AssignmentArguments:
+        """Rebuild only the frozen archive authorized by the controller."""
         record = self._required()
-        assignment = self.assignment
-        if assignment is not None and (
-            assignment.job_id,
-            assignment.flow_id,
-            assignment.assignment_token,
-            assignment.workspace,
-            assignment.generation,
-        ) != (record.job_id, record.flow_id, record.assignment_token,
-              record.selected_workspace, record.selected_generation):
-            raise ExecutionStateError("recovery response does not match the worker session")
-        # A live task may finish after Register but before the resume decision. Its durable
-        # result can rebind only with the original in-memory assignment, never after restart.
-        if (
-            assignment is not None
-            and record.terminal is not None
-            and record.state in {"succeeded", "failed"}
-            and not record.acknowledged
-            and record.stopped is None
-            and (record.terminal.job_id, record.terminal.assignment_token)
-            == (record.job_id, record.assignment_token)
-        ):
-            return assignment
-        if self.assignment is None or not executor_active:
-            if record.state != "started" or record.archive_task is None:
-                raise ExecutionStateError("serve resumed an assignment without a live executor")
-            if record.selected_workspace is None or record.selected_generation is None:
-                raise ExecutionStateError("archive recovery has no selected workspace identity")
-            self.assignment = AssignmentArguments(
-                job_id=record.job_id,
-                flow_id=record.flow_id,
-                assignment_token=record.assignment_token,
-                workspace=record.selected_workspace,
-                generation=record.selected_generation,
-                task=record.archive_task,
-            )
+        if (record.state != "started" or record.archive_task is None
+                or record.acknowledged or record.stopped is not None):
+            raise ExecutionStateError("archive recovery requires an interrupted archive")
+        if record.selected_workspace is None or record.selected_generation is None:
+            raise ExecutionStateError("archive recovery has no selected workspace identity")
+        self.assignment = AssignmentArguments(
+            job_id=record.job_id,
+            flow_id=record.flow_id,
+            assignment_token=record.assignment_token,
+            workspace=record.selected_workspace,
+            generation=record.selected_generation,
+            task=record.archive_task,
+        )
         return self.assignment
 
     def replay(self) -> TerminalPayload:

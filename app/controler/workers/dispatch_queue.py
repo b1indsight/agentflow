@@ -12,6 +12,7 @@ from app.contracts.protocol import (
 )
 from app.controler.workflow.preparation import ExecutionInputs
 from app.domain.models import Job
+from app.persistence.assignments import ReconnectClaim
 from app.persistence.stops import StopIntent
 
 
@@ -20,7 +21,7 @@ class Execution:
     flow_id: int
     job_id: int
     token: str
-    job: Job | None = None  # Stop recovery can precede recovery of the execution itself.
+    job: Job | None = None  # A claim can reserve its Flow before the worker proves liveness.
     inputs: ExecutionInputs | None = None  # Cleared before writing to the connection.
     awaiting_start: bool = False
     stop: StopIntent | None = None
@@ -82,6 +83,10 @@ class DispatchQueue:
 
     def finish_inference(self, job: Job, request: InferenceRequest) -> None:
         self._remove(job.flow_id, request)
+
+    def reserve(self, claim: ReconnectClaim) -> None:
+        """Keep later work behind this claim without authorizing it on the new session."""
+        self._entry(claim.flow_id, claim.job_id, claim.token)
 
     def add(self, job: Job, inputs: ExecutionInputs | None = None) -> Execution:
         assert job.assignment_token is not None

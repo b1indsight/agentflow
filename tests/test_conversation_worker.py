@@ -16,7 +16,6 @@ from app.contracts.protocol import (
     ConversationResult,
     ExecuteResult,
     HistoryArguments,
-    RecoveryDecision,
     RecoveryRejected,
     RecoveryRejectedArguments,
     Register,
@@ -282,7 +281,7 @@ async def test_handshake_stop_allows_history_but_rejection_retains_started_evide
         await started.wait()
         register = await connection.receive_message()
         assert isinstance(register, Register)
-        assert len(register.recoveries) == 1 and register.inventory_complete
+        assert not register.recoveries and register.inventory_complete
         first = (
             request
             if operation == "stop"
@@ -344,8 +343,8 @@ async def test_handshake_stop_allows_history_but_rejection_retains_started_evide
 
 
 @pytest.mark.parametrize("conflict", [False, True])
-async def test_recovery_decision_precedes_terminal_replay_and_fences_ack_epoch(tmp_path, conflict):
-    # Registration carries only evidence. Neither receipt ACK nor history permits replay.
+async def test_registration_without_recovery_allows_terminal_replay_and_fences_ack_epoch(tmp_path, conflict):
+    # Only the new connection epoch permits replay. A receipt ACK or history request is insufficient.
     work = _assignment()
     state = ExecutionState(tmp_path, 3)
     state.record_received(work)
@@ -361,7 +360,7 @@ async def test_recovery_decision_precedes_terminal_replay_and_fences_ack_epoch(t
     try:
         register = await connection.receive_message()
         assert isinstance(register, Register) and register.payload == []
-        assert register.inventory_complete and len(register.recoveries) == 1
+        assert register.inventory_complete and not register.recoveries
         terminal = state.replay()
         receipt_header = message_header(None)
         receipt_header["ack"] = True
@@ -378,9 +377,7 @@ async def test_recovery_decision_precedes_terminal_replay_and_fences_ack_epoch(t
         assert response.payload[0].reply_to == barrier.message_id
         journal = state.load()
         assert journal is not None and not journal.acknowledged and not client._connected
-        await connection.incoming.put(registered_message("new", recovery=RecoveryDecision(
-            job_id=work.job_id, assignment_token=work.assignment_token, action="replay",
-        )).model_dump_json())
+        await connection.incoming.put(registered_message("new").model_dump_json())
         replay = await connection.receive_message()
         result, acceptance = replay.payload
         assert isinstance(result, ExecuteResult) and result.terminal() == terminal

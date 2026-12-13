@@ -257,7 +257,7 @@ async def test_flow_journals_isolate_unacknowledged_received_and_archive_resume(
     })
     first.record_received(archive)
     first.record_started()
-    assert ExecutionState(tmp_path, 1).resume(executor_active=False) == archive
+    assert ExecutionState(tmp_path, 1).resume_archive() == archive
 
 
 def test_binding_must_match_assignment_target(tmp_path):
