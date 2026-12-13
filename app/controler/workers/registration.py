@@ -48,12 +48,7 @@ class WorkerRegistration:
             self._seen_recoveries[recovery.job_id] = recovery
 
     def waiting_for_ack(self, flow_id: int) -> bool:
-        receipt = self.receipts.get(flow_id)
-        return receipt is not None and not receipt.acknowledged
-
-    def redelivery_evidence(self, flow_id: int, job_id: int) -> RecoveryDescriptor | FlowReceipt | None:
-        """A report about the claim itself takes precedence over any older journal."""
-        return self._seen_recoveries.get(job_id) or self.receipts.get(flow_id)
+        return flow_id in self.receipts
 
     def finish(self) -> None:
         """Check the complete inventory and publish capabilities for this epoch."""
@@ -62,6 +57,10 @@ class WorkerRegistration:
 
         if not self.workers.worker_ready(self.worker_id, self.epoch, self.register.inference):
             raise ProtocolViolation("registration no longer owns the worker connection")
+
+    def received(self, job_id: int, token: str) -> bool:
+        recovery = self._seen_recoveries.get(job_id)
+        return recovery is not None and recovery.assignment_token == token and recovery.state == "received"
 
     def lost_executor(self, job_id: int, token: str) -> bool:
         recovery = self._seen_recoveries.get(job_id)

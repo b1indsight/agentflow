@@ -8,7 +8,7 @@ from uuid import NAMESPACE_URL, uuid5
 
 import pytest
 
-from app.contracts.protocol import PROTOCOL_VERSION, ExecutionStopped, Failed, FlowReceipt
+from app.contracts.protocol import PROTOCOL_VERSION, ExecutionStopped, Failed, MissingExecution
 from app.controler.workflow.service import ControlService
 from app.domain.flow_policy import FlowEvent
 from app.domain.inference_models import (
@@ -162,28 +162,34 @@ def test_worker_specific_limits_and_cross_repository_capacity(store: Store) -> N
     assert len(store.flows.get_worker_executions("a")) == 4
 
 
-def test_redelivery_uses_dispatch_order(store: Store) -> None:
+def test_redelivery_ignores_predecessors_but_stop_uses_dispatch_order(store: Store) -> None:
     # An instruction queued during initialization runs after a later-created Ask.
     connect(store, "a")
     provision(store, "a")
     flow_id = queued(store).required_flow_id
     waiting = enqueue_job(store, flow_id, JobKind.CODING, {"awaiting_turn": True})
-    receipts = []
     for token in ("initial", "ask"):
         job = claim(store, token=token)
         assert store.assignments.authorize_dispatch(job.id, "a", token, "epoch")
-        assert store.assignments.finish_assignment(job.id, "a", token, JobState.DONE, "epoch")
-        receipts.append(FlowReceipt(flow_id=flow_id, job_id=job.id, assignment_token=token, acknowledged=True))
         if token == "initial":
+            assert store.assignments.finish_assignment(job.id, "a", token, JobState.DONE, "epoch")
             enqueue_job(store, flow_id, JobKind.ASK)
+        else:
+            # The undelivered Ask never replaced the initial journal. Its dispatch
+            # must not prevent resending the older, deferred instruction.
+            with store.transaction() as tx:
+                tx.lock_workflow(flow_id)
+                tx.stops.request(flow_id)
+            stop, = store.stops.pending_for_worker("a")
+            receipt = MissingExecution(**stop.fence().model_dump(), outcome="not_received")
+            assert store.stops.confirm("a", receipt, "epoch")
     with store.connection() as conn:
         conn.execute("UPDATE jobs SET payload=payload-'awaiting_turn' WHERE id=%s", (waiting.id,))
     current = claim(store)
-    assert current.id == waiting.id < receipts[1].job_id
+    assert current.id == waiting.id < job.id
     assert store.assignments.authorize_dispatch(current.id, "a", "token", "epoch")
     authorized = required(store.jobs.get_job(current.id)).dispatch_authorized_at
-    assert store.assignments.reopen_dispatch(current.id, "a", "token", "epoch", flow_id, receipts[0]) is None
-    recovered = store.assignments.reopen_dispatch(current.id, "a", "token", "epoch", flow_id, receipts[1])
+    recovered = store.assignments.reopen_dispatch(current.id, "a", "token", "epoch", flow_id)
     assert recovered is not None and recovered.dispatch_authorized_at == authorized
     with store.transaction() as tx:
         tx.lock_workflow(flow_id)

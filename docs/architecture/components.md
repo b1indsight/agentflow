@@ -64,6 +64,12 @@ Worker 根据持久 journal 停止执行，或用 `not_received` 确认未接单
 
 推理调用者看到的是另一种返回语义。[`JobInference.infer(task)`](../../app/controler/workflow/inference.py#L25-L56)先查找或登记对应的持久推理 Job。若仍在排队或执行，它唤醒调度并抛出带 Job ID 的 `InferencePending`，让扫描器先处理其他批次；下次以同一请求回来，可读到保存的 `InferenceOutput`。失败则携带已有失败分类，不把重扫一轮当作重新获得一份推理预算。
 
+### 协议 v49 如何续接同一分配？
+
+[WorkerRegistration](../../app/controler/workers/registration.py) 只跟踪还欠 ACK 的回执和无法自行继续的执行。控制端在 [DispatchQueue](../../app/controler/workers/dispatch_queue.py) 为每个 Flow 保留队首。完成注册并写出前序 ACK 后，[ServerCallbacks](../../app/controler/workers/callbacks.py) 可以用同一 Job、token 和工作区代次补发请求。无需从早先的派发时间或前序日志推断 Worker 是否收到过它。
+
+[JobCoordinator](../../app/controler/workflow/coordinator.py) 为可能仍在运行的任务读取冻结输入，按需重新签发临时凭据。若 Worker 已明确报告 `received`，沿用未启动任务的准备与失败处理。先到的有效业务消息可以直接续接并撤销多余的补发。首次派发仍需 `Started`。重连后，[WorkerRuntime](../../app/worker/runtime.py) 核对重复请求的目标和本地日志，活跃执行器继续运行，已完成的执行补发回执。详见[恢复示例](../feature-walkthroughs/recovery.md)。
+
 ### 一个 Flow 为什么在首轮编码前先跑 `INITIAL` 和 `ASK`？
 
 工作区初始化（`INITIAL`）负责检出目标分支与链接常驻 skill；随后的只读准备作业（`ASK`）在同一工作区目录中为首轮编码确定标题、分支名和可选 skill 链接。沿着[单次 Ask 命名与派发测试](../../tests/test_coordinator.py#L216)看完整链路：`INITIAL` 完成后控制端读取完整任务正文并入队 `JobKind.ASK`（记入 `flow.title_job_id`），以该后端的工具模型设置且不附带推送凭据下发给同一工作区。Worker 在本地读取可选 skill 候选，必要时运行只读 Ask 回合产出标题、`branch_slug` 及选中的 `skills` 并在本地建链，随后仅把 `AskResult(title, branch_slug, session_id)` 回传控制端。控制端校验远端分支可用性后原子写入标题并入队 `CODING`。若 `ASK` 失败，[失败重试测试](../../tests/test_coordinator.py#L425)验证 Flow 转入 `blocked`，显式重试直接基于同一工作区重跑 `ASK` 而无需重建工作区。

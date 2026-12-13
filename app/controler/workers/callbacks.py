@@ -235,24 +235,24 @@ class ServerCallbacks:
         receipt = self.registration.receipts.get(flow_id)
         if receipt is None or (receipt.job_id, receipt.assignment_token) != (job_id, token):
             return
-        receipt.acknowledged = True
+        del self.registration.receipts[flow_id]
         for entry in self.dispatch.flows.get(flow_id, ()):
             if isinstance(entry, Execution) and entry.job_id != job_id:
                 self._redeliver(entry)
                 break
-        del self.registration.receipts[flow_id]
 
     def _redeliver(self, entry: Execution) -> None:
-        """Rebuild missing inputs through normal preparation, keeping the original claim."""
+        """Resend the original claim unless the Flow is waiting on a receipt or a lost executor."""
         if entry.job is not None or entry.stop is not None or self.registration.waiting_for_ack(entry.flow_id):
             return
-        proof = self.registration.redelivery_evidence(entry.flow_id, entry.job_id)
-        if proof is None:
+        if self.registration.lost_executor(entry.job_id, entry.token):
             return
-        job = self.assignments.reopen_dispatch(entry.job_id, self.worker_id, entry.token, self.epoch, entry.flow_id, proof)
+        job = self.assignments.reopen_dispatch(entry.job_id, self.worker_id, entry.token, self.epoch, entry.flow_id)
         if job is not None:
-            self.dispatch.remove(entry)
-            self.coordinator.prepare_claim(job, self.worker_id, self.epoch, self.dispatch.add, self.session.wake)
+            self.coordinator.prepare_claim(
+                job, self.worker_id, self.epoch, self.dispatch.add, self.session.wake,
+                restore=not self.registration.received(entry.job_id, entry.token),
+            )
 
     async def _claim_executions(self) -> None:
         if self.registered and self.register.execute:
@@ -277,7 +277,7 @@ class ServerCallbacks:
 
     def _awaiting_start(self, job_id: int, token: str) -> bool:
         entry = self.dispatch.executions.get((job_id, token))
-        return entry is not None and entry.awaiting_start
+        return entry is not None and entry.awaiting_start and not entry.reconnecting
 
     def validate_active(self, job_id: int, token: str) -> None:
         stop = self._stop_for(job_id)
@@ -292,7 +292,8 @@ class ServerCallbacks:
         if not self.register.execute:
             return
         for stop in self.stops.pending_for_worker(self.worker_id):
-            if not self._awaiting_start(stop.job_id, stop.assignment_token):
+            entry = self.dispatch.executions.get((stop.job_id, stop.assignment_token))
+            if entry is None or not entry.awaiting_start:
                 await self._begin_stop(stop)
 
     async def _begin_stop(self, intent: StopIntent) -> None:
@@ -367,10 +368,14 @@ class ServerCallbacks:
             assert head.job is not None
             inputs = head.inputs
             if not self.assignments.authorize_dispatch(head.job_id, self.worker_id, head.token, self.epoch):
-                if not self.coordinator.claim_retired(head.job):
+                if self.coordinator.claim_retired(head.job):
+                    self.dispatch.remove(head)
+                    self.session.wake()
+                elif head.reconnecting:
+                    # Keep the reservation for a racing stop or normal worker traffic.
+                    head.inputs = head.job = None
+                else:
                     raise ProtocolViolation("assignment changed before dispatch authorization")
-                self.dispatch.remove(head)
-                self.session.wake()
                 continue
             self.dispatch.rotate(flow_id)
             request = ExecuteRequest.from_job(head.job, inputs.task, secret=inputs.secret,
@@ -453,13 +458,17 @@ class ServerCallbacks:
         if self._awaiting_start(*execution) and not isinstance(item, Started):
             raise ProtocolViolation("assignment must be acknowledged with Started")
         await self._begin_pending_stops()
-        if not isinstance(item, (Started, StopResult, AcceptStop, RenewPushCredential)):
-            self._continue_assignment(*execution)
+        if not isinstance(item, (Started, StopResult, AcceptStop)):
+            self._continue_assignment(*execution, renewal=isinstance(item, RenewPushCredential))
 
-    def _continue_assignment(self, job_id: int, token: str, job: Job | None = None) -> bool:
+    def _continue_assignment(
+        self, job_id: int, token: str, job: Job | None = None, *, renewal: bool = False,
+    ) -> bool:
         """Confirm a reserved Flow only on matching traffic under the new epoch."""
         entry = self.dispatch.executions.get((job_id, token))
-        if entry is None or entry.job is not None or entry.stop is not None:
+        if entry is None or not entry.reconnecting or entry.stop is not None:
+            return False
+        if self.registration.lost_executor(job_id, token):
             return False
         job = job or self.jobs.get_job(job_id)
         if job is None or job.assignment_token != token or job.assigned_worker_id != self.worker_id:
@@ -467,8 +476,16 @@ class ServerCallbacks:
         if job.result_applied_at is not None:
             self.dispatch.remove(entry)
             return False
-        if not self.assignments.resume_assignment(job_id, self.worker_id, token, self.epoch):
+        if renewal:
+            # Rebind a live signing scope without granting or extending a lease.
+            if self.assignments.push_credential_scope(job_id, self.worker_id, token, self.epoch) is None:
+                return False
+        elif job.started_at is None and job.dispatch_authorized_at is not None and job.kind is not JobKind.ARCHIVE:
+            # Started was lost. Count this invocation once, just like a normal Started.
+            self._start_assignment(job, token)
+        elif not self.assignments.resume_assignment(job_id, self.worker_id, token, self.epoch):
             raise ProtocolViolation("assignment can no longer be resumed")
+        self.coordinator.cancel_redelivery(self.worker_id, self.epoch, token)
         self.dispatch.add(job)
         return True
 
@@ -478,14 +495,17 @@ class ServerCallbacks:
         if entry is None or not entry.awaiting_start or entry.job is None or entry.stop is not None:
             raise ProtocolViolation("unexpected Started")
         self.validate_active(item.arguments.job_id, item.arguments.assignment_token)
-        job = entry.job
+        if entry.reconnecting and entry.job.started_at is not None:
+            self._continue_assignment(entry.job_id, entry.token)
+            return
+        self._start_assignment(entry.job, entry.token)
+        entry.awaiting_start = entry.reconnecting = False
+
+    def _start_assignment(self, job: Job, token: str) -> None:
         assert job.attempt_id is not None
-        if not self.assignments.start_assignment(
-            job.id, job.attempt_id, self.worker_id, item.arguments.assignment_token, self.epoch
-        ):
+        if not self.assignments.start_assignment(job.id, job.attempt_id, self.worker_id, token, self.epoch):
             raise ProtocolViolation("assignment is no longer active")
         self.coordinator.mark_started(job, self.worker_id)
-        entry.awaiting_start = False
 
     async def on_result(self, item: ExecuteResult, message: WorkerMessageUnion) -> None:
         if self.is_stopping(item.job_id):

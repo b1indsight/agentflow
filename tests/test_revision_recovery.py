@@ -15,6 +15,7 @@ from psycopg.types.json import Jsonb
 
 from app.contracts.protocol import (
     CodingTask,
+    MissingExecution,
     Succeeded,
     terminal_digest,
 )
@@ -101,6 +102,7 @@ async def pending_revision(store, revision_resources, request):
     register_worker(store, "worker-a", repo=flow.repo, epoch="epoch")
     initial = enqueue_job(store, flow.id, JobKind.INITIAL)
     assert store.assignments.assign_job("worker-a", "initial", "epoch") is not None
+    assert store.assignments.authorize_dispatch(initial.id, "worker-a", "initial", "epoch")
     assert store.assignments.finish_assignment(initial.id, "worker-a", "initial", JobState.DONE, "epoch")
     report_settled(store, initial.id, epoch="epoch")
     delivery = store.attempts.bind_delivery(flow.required_attempt_id, "flow/1")
@@ -223,11 +225,12 @@ async def test_redelivery_failure_preserves_existing_cancellation(store, pending
     await runtime.coordinator.fail(job, "signing failed")
     assert store.jobs.get_job(job.id).result_applied_at is not None
     assert store.stops.pending_for_worker("worker-a") == [original]
+    receipt = MissingExecution(**original.fence().model_dump(), outcome="not_received")
+    assert store.stops.confirm("worker-a", receipt, "epoch")
+    assert not store.stops.has_pending(flow.id)
 
 
 async def test_failed_redelivery_can_settle_an_undelivered_request(store, pending_revision, server_runtime):
-    from app.contracts.protocol import MissingExecution
-
     flow, job, _, github, _ = pending_revision
     runtime = server_runtime(github=github)
     assert store.assignments.authorize_dispatch(job.id, "worker-a", "token", "epoch")
@@ -341,6 +344,10 @@ async def test_redelivery_failure_stops_only_the_received_job(
                             arguments=AcceptStopArguments(**fence.model_dump(), receipt_id=result.message_id))
         await callbacks.routes.route(worker_message(result, accept, epoch="again")).run()
         assert isinstance(callbacks.session.send.await_args.args[0].payload[0], StopAccepted)
+        # Closing the PR now must not request the overwritten initial journal.
+        with store.transaction() as tx:
+            tx.lock_workflow(flow.id)
+            tx.stops.request(flow.id)
         assert not store.stops.has_pending(flow.id)
         assert store.jobs.get_job(job.id).last_error == failed.last_error
         active = store.flows.get_flow_execution(flow.id)
@@ -351,14 +358,12 @@ async def test_redelivery_failure_stops_only_the_received_job(
 
 
 async def test_redelivered_revision_preserves_authorization(store, pending_revision, monkeypatch):
-    from app.contracts.protocol import RecoveryDescriptor
     from app.controler.workflow.preparation import ExecutionInputs
 
     flow, job, task, github, subject = pending_revision
     assert store.assignments.authorize_dispatch(job.id, "worker-a", "token", "epoch")
     authorized = store.jobs.get_job(job.id).dispatch_authorized_at
-    proof = RecoveryDescriptor(job_id=job.id, assignment_token="token", state="received")
-    recovered = store.assignments.reopen_dispatch(job.id, "worker-a", "token", "epoch", flow.id, proof)
+    recovered = store.assignments.reopen_dispatch(job.id, "worker-a", "token", "epoch", flow.id)
     assert recovered is not None and recovered.dispatch_authorized_at == authorized
     monkeypatch.setattr("app.domain.recovery_policy.retry_delay", lambda *_: 0)
     github.fail_next_read(GitHubErrorKind.TRANSIENT)

@@ -148,6 +148,39 @@ class ScriptedConnection:
         pass
 
 
+async def test_live_redelivery_with_refreshed_inputs_reuses_executor(tmp_path):
+    # The original Started was lost. A re-signed request must not launch another agent.
+    release = asyncio.Event()
+    launches = []
+
+    class SlowExecutor(RecordingExecutor):
+        async def execute(self, task, secret=None, *, tool_caller=None):
+            launches.append(task)
+            await release.wait()
+            return await super().execute(task)
+
+    class Reconnect(ScriptedConnection):
+        async def send(self, data):
+            await super().send(data)
+            if isinstance(parse_worker_message(data), Heartbeat):
+                release.set()
+
+    owner = WorkerExecution(worker_id="worker-1", executor=SlowExecutor(), state=ExecutionState(tmp_path, 3))
+    client = await worker_runtime(execution=owner)
+    work = _assignment(workspace=client.workspaces.inventory()[1].workspace)
+    owner.receive(work)
+    owner.start()
+    connection = Reconnect(work.model_copy(update={"model": "new-default"}))
+    try:
+        with pytest.raises(ConnectionError, match="script complete"):
+            await asyncio.wait_for(run_worker(client, connection), 3)
+    finally:
+        release.set()
+    assert launches == [work.task]
+    assert not any(isinstance(item, Started) for item in sent_items(connection.sent))
+    assert owner.state.load().acknowledged
+
+
 @pytest.mark.parametrize("acknowledged", [False, True])
 async def test_reconnect_reports_last_receipt_before_same_flow_successor(tmp_path, acknowledged):
     # A committed result frees the DB slot before its ACK reaches the journal.
@@ -182,8 +215,7 @@ async def test_reconnect_reports_last_receipt_before_same_flow_successor(tmp_pat
         await asyncio.wait_for(run_worker(client, connection), 3)
     registration = parse_worker_message(connection.sent[0])
     assert isinstance(registration, Register) and not registration.recoveries
-    receipt, = registration.receipts
-    assert (receipt.flow_id, receipt.job_id, receipt.acknowledged) == (3, 5, acknowledged)
+    assert [(r.flow_id, r.job_id) for r in registration.receipts] == ([] if acknowledged else [(3, 5)])
     assert [item.arguments.job_id for item in sent_items(connection.sent) if isinstance(item, Started)] == [6]
     assert state.load().job_id == 6
 
@@ -382,13 +414,19 @@ async def test_completion_during_registration_is_persisted_without_reexecution(
         connection = Connection()
         connection.epoch = "epoch-2"
         connection.messages = [
-            registered_message("epoch-2").model_dump_json()
+            registered_message("epoch-2").model_dump_json(),
+            # The resend crossed the original terminal on the wire.
+            assignment_message(assignment, "epoch-2").model_dump_json(),
         ]
         client = await worker_runtime(
             worker_token="test",
             execution=owner,
         )
-        await asyncio.wait_for(run_worker(client, connection), 2)
+        try:
+            await asyncio.wait_for(run_worker(client, connection), 2)
+        except ConnectionError:
+            assert sum(isinstance(item, ExecuteResult) for item in sent_items(connection.sent)) == 1
+            raise
 
     try:
         if journal_unavailable:

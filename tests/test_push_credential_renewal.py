@@ -32,9 +32,13 @@ def renewal_message(job_id, token):
     }
 
 
-async def renew(runtime, job):
+async def renew(runtime, job, *, reconnect=False):
     callbacks = server_callbacks(runtime, "worker-a", "epoch")
-    callbacks.dispatch.add(job)
+    if reconnect:
+        claim, = callbacks.assignments.reconnect_claims("worker-a")
+        callbacks.dispatch.reserve(claim)
+    else:
+        callbacks.dispatch.add(job)
     flow = runtime.create_flow_callbacks(callbacks)
     routes = Dispatcher(callbacks.session.record_peer_activity)
     flow.bind(routes)
@@ -104,7 +108,10 @@ async def test_started_revision_can_renew(store, completed_open_initial, server_
     assert (await renew(runtime, job)).secret is None
     assert not runtime.coordinator.github.resource_calls
     assert store.assignments.start_assignment(job.id, job.attempt_id, "worker-a", "revision", "epoch")
-    assert (await renew(runtime, job)).secret.repository == flow.repo
+    # A credential request can arrive before the first heartbeat on a new connection.
+    started = store.jobs.get_job(job.id)
+    assert (await renew(runtime, job, reconnect=True)).secret.repository == flow.repo
+    assert store.jobs.get_job(job.id).lease_expires_at == started.lease_expires_at
 
 
 @pytest.mark.parametrize("race", ["stop", "terminal", "lease", "epoch", "workspace", "reassign"])

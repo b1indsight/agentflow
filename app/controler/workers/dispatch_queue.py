@@ -24,6 +24,7 @@ class Execution:
     job: Job | None = None  # A claim can reserve its Flow before the worker proves liveness.
     inputs: ExecutionInputs | None = None  # Cleared before writing to the connection.
     awaiting_start: bool = False
+    reconnecting: bool = False
     stop: StopIntent | None = None
     receipt: StopResult | None = None
 
@@ -86,12 +87,14 @@ class DispatchQueue:
 
     def reserve(self, claim: ReconnectClaim) -> None:
         """Keep later work behind this claim without authorizing it on the new session."""
-        self._entry(claim.flow_id, claim.job_id, claim.token)
+        self._entry(claim.flow_id, claim.job_id, claim.token).reconnecting = True
 
     def add(self, job: Job, inputs: ExecutionInputs | None = None) -> Execution:
         assert job.assignment_token is not None
         entry = self._entry(job.required_flow_id, job.id, job.assignment_token)
         entry.job, entry.inputs = job, inputs
+        if inputs is None:
+            entry.reconnecting = entry.awaiting_start = False
         return entry
 
     def stopping(self, stop: StopIntent) -> Execution:

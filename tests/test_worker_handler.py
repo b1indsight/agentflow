@@ -470,10 +470,10 @@ async def test_gateway_disconnect_policy(store, queued_coding, disconnect_after_
                 if w.workspace == job.workspace).current_job_id == job.id
 
 
-@pytest.mark.parametrize("evidence", ["received", "started", "missing"])
-async def test_lost_started_requires_positive_unstarted_evidence(store, queued_coding, server_runtime, evidence):
-    # The server observed the same disconnect in all three cases. Only a durable
-    # received journal proves the executor did not launch before the link failed.
+@pytest.mark.parametrize("evidence", ["received", "started", "missing", "live", "result_first", "signing_failed"])
+async def test_redelivery_accepts_live_traffic_without_a_second_started(store, queued_coding, server_runtime, evidence, monkeypatch):
+    # Started may be lost or already persisted. Either way the worker can resume
+    # with a heartbeat, or finish offline before the resend reaches the wire.
     runtime = server_runtime()
     original = server_callbacks(runtime, "worker-1", "old")
     original.session.send = AsyncMock(return_value=True)
@@ -481,10 +481,14 @@ async def test_lost_started_requires_positive_unstarted_evidence(store, queued_c
     await original.on_opened()
     job = store.assignments.assign_job("worker-1", "token", "old")
     assert store.assignments.authorize_dispatch(job.id, "worker-1", "token", "old")
+    if evidence == "live":
+        assert store.assignments.start_assignment(job.id, job.attempt_id, "worker-1", "token", "old")
     original.on_closed()
 
+    if evidence == "signing_failed":
+        monkeypatch.setattr(runtime.coordinator, "issue_push_secret", AsyncMock(side_effect=RuntimeError("signing")))
     callbacks = server_callbacks(runtime, "worker-1", "new")
-    if evidence != "missing":
+    if evidence in {"received", "started"}:
         callbacks.register.recoveries = [
             RecoveryDescriptor(job_id=job.id, assignment_token="token", state=evidence)
         ]
@@ -495,17 +499,34 @@ async def test_lost_started_requires_positive_unstarted_evidence(store, queued_c
     try:
         await callbacks.on_opened()
         await callbacks.routes.prepare()
+        if evidence == "result_first":
+            terminal, accept = terminal_items(Failed(job_id=job.id, assignment_token="token", error="offline"))
+            await callbacks.routes.route(worker_message(terminal, accept, epoch="new")).run()
+            assert store.jobs.get_job(job.id).result_applied_at is not None
+            assert not callbacks.dispatch.executions
+            return
         for _, task in list(runtime.coordinator.claims["worker-1", "new"].pending.values()):
             await task
         await callbacks.routes.prepare()
         await callbacks.poll()
         sent = [item for call in callbacks.session.send.call_args_list for item in call.args[0].payload]
-        if evidence == "received":
+        if evidence == "started":
+            assert not sent and not callbacks.matches_current(job.id, "token")
+            return
+        if evidence == "signing_failed":
+            # Speculative signing failure must not finish a live job or hide its deadline.
+            assert not sent and store.jobs.get_job(job.id).recovery_deadline is not None
+        else:
             request, = sent
             assert isinstance(request, ExecuteRequest)
             assert (request.arguments.job_id, request.arguments.assignment_token) == (job.id, "token")
-        else:
-            assert not sent and not callbacks.matches_current(job.id, "token")
+        if evidence != "received":
+            heartbeat = Heartbeat(**message_header("new"), control="heartbeat", payload=[],
+                                  job_id=job.id, assignment_token="token")
+            await callbacks.routes.route(heartbeat).run()
+            assert callbacks.matches_current(job.id, "token")
+            current = store.jobs.get_job(job.id)
+            assert current.started_at is not None and current.recovery_deadline is None
     finally:
         await callbacks.aclose()
 
@@ -1027,8 +1048,8 @@ async def test_split_result_acceptance_orders_same_flow_successor_after_ack(stor
     # follow each missing ACK and never need another result after it was received.
     for epoch, acknowledged in (("second", False), ("third", False), ("fourth", True)):
         callbacks = server_callbacks(runtime, "worker-1", epoch)
-        callbacks.register.receipts = [FlowReceipt(
-            flow_id=job.flow_id, job_id=job.id, assignment_token=token, acknowledged=acknowledged,
+        callbacks.register.receipts = [] if acknowledged else [FlowReceipt(
+            flow_id=job.flow_id, job_id=job.id, assignment_token=token,
         )]
         callbacks.session.send = AsyncMock(return_value=True)
         callbacks.bind(Dispatcher())
@@ -1052,19 +1073,17 @@ async def test_split_result_acceptance_orders_same_flow_successor_after_ack(stor
             )
             assert (sent[-1].arguments.job_id, sent[-1].arguments.assignment_token) == (following.id, following_token)
             if acknowledged:
-                # Neither a stale predecessor token nor a delayed replay after Started can reset the claim.
-                receipt = callbacks.register.receipts[0]
+                # An old assignment cannot renew a newer one. Started still allows
+                # the same request to be resent to the original executor.
                 assert store.assignments.reopen_dispatch(
-                    following.id, "worker-1", following_token, epoch, job.flow_id,
-                    receipt.model_copy(update={"assignment_token": "old"}),
+                    following.id, "worker-1", "old", epoch, job.flow_id,
                 ) is None
                 assert store.assignments.start_assignment(
                     following.id, following.attempt_id, "worker-1", following_token, epoch,
                 )
                 assert store.assignments.reopen_dispatch(
                     following.id, "worker-1", following_token, epoch, job.flow_id,
-                    receipt,
-                ) is None
+                ) is not None
         finally:
             await callbacks.aclose()
             callbacks.on_closed()

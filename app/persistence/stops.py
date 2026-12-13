@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
 from uuid import uuid4
 
 from psycopg import Connection
@@ -62,7 +62,11 @@ class StopStore(Repository):
                 " AND workspace=%s AND generation=%s"
                 " AND kind<>'inference'"
                 " AND (started_at IS NOT NULL OR dispatch_authorized_at IS NOT NULL)"
-                " AND (started_at IS NOT NULL OR result_payload->>'source' IS DISTINCT FROM 'control')"
+                # A failed resend may have replaced the previous journal. Its stop still
+                # covers this dispatch even after confirmation.
+                " AND (started_at IS NOT NULL OR result_payload->>'source' IS DISTINCT FROM 'control'"
+                " OR EXISTS (SELECT 1 FROM execution_stops s WHERE s.job_id=jobs.id"
+                " AND s.assignment_token=jobs.assignment_token))"
                 " AND assignment_token IS NOT NULL"
                 " AND (started_at>=%s OR dispatch_authorized_at>=%s)"
                 " ORDER BY COALESCE(dispatch_authorized_at,started_at) DESC, id DESC LIMIT 1 FOR UPDATE",
@@ -76,7 +80,8 @@ class StopStore(Repository):
         if job.dispatch_authorized_at is None or job.started_at is not None:
             return
         binding = FlowStore(self._db).get_flow_execution(job.required_flow_id)
-        if (binding is None or binding.released_at is not None or binding.bound_at > job.dispatch_authorized_at
+        if (binding is None or binding.released_at is not None
+                or binding.bound_at.astimezone(UTC) > job.dispatch_authorized_at.astimezone(UTC)
                 or binding.worker_id != job.assigned_worker_id or binding.workspace != job.workspace
                 or binding.generation != job.generation):
             return
@@ -169,11 +174,11 @@ class StopStore(Repository):
                     " WHERE w.worker_id=%s AND w.workspace=%s AND w.generation=%s"
                     " AND j.id=%s AND j.assignment_token=%s AND (%s OR (j.started_at IS NULL"
                     " AND ((j.result_received_at IS NULL AND j.result_applied_at IS NULL)"
-                    " OR (%s AND j.dispatch_authorized_at IS NOT NULL"
+                    " OR (j.dispatch_authorized_at IS NOT NULL"
                     " AND j.result_payload->>'source'='control' AND j.result_applied_at IS NOT NULL"
                     " AND j.state IN ('done','failed')))))",
                     (worker_id, intent.workspace, intent.generation, intent.job_id, intent.assignment_token,
-                     isinstance(receipt, ExecutionStopped), intent.reason == "preparation_failed"),
+                     isinstance(receipt, ExecutionStopped)),
                 ).fetchone() is None:
                     return False
                 if (binding is None or binding.worker_id != worker_id or binding.bound_at != intent.binding_at

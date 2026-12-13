@@ -14,9 +14,7 @@ from psycopg.types.json import Jsonb
 
 from app.contracts.protocol import (
     Failed,
-    FlowReceipt,
     InferenceResult,
-    RecoveryDescriptor,
     Succeeded,
     TerminalPayload,
     execution_result_kind,
@@ -133,44 +131,27 @@ class AssignmentStore(Repository):
 
     def reopen_dispatch(
         self, job_id: int, worker: str, token: str, epoch: str,
-        flow_id: int, proof: RecoveryDescriptor | FlowReceipt,
+        flow_id: int,
     ) -> Job | None:
-        """Reopen a claim only with durable evidence preceding its launch.
-
-        Receiving B durably replaces A before Started. A missing Started alone
-        is insufficient, as the worker may have launched B while disconnected.
-        Instructions can wait across later-created jobs, so compare first dispatch
-        times and refuse an ambiguous predecessor when either endpoint ties.
-        """
-        if isinstance(proof, RecoveryDescriptor):
-            if proof.state != "received" or (proof.job_id, proof.assignment_token) != (job_id, token):
-                return None
-        elif not proof.acknowledged or proof.flow_id != flow_id:
-            return None
+        """Renew the same dispatch for idempotent delivery, without inferring worker state."""
         with self._db.transaction() as tx, tx.connection() as conn:
-            tx.lock_workflow(flow_id)
+            flow = tx.lock_workflow(flow_id)
+            job = JobStore(tx).get_job(job_id)
+            if flow is None or job is None or not flow.accepts(job.kind):
+                return None
             now = tx.now()
-            row = conn.execute(
-                "UPDATE jobs SET recovery_deadline=NULL,"
-                " lease_expires_at=%s,updated_at=%s WHERE " + _ACTIVE_ASSIGNMENT
+            # Preserve the recovery deadline until preparation succeeds or live traffic arrives.
+            return conn.cursor(row_factory=class_row(Job)).execute(
+                "UPDATE jobs SET lease_expires_at=%s,updated_at=%s WHERE " + _ACTIVE_ASSIGNMENT
                 + " AND " + _ASSIGNMENT_FLOW
                 + " AND flow_id=%s AND dispatch_authorized_at IS NOT NULL"
-                " AND started_at IS NULL AND result_received_at IS NULL"
+                " AND result_received_at IS NULL"
+                " AND EXISTS (SELECT 1 FROM flow_executions e WHERE e.flow_id=jobs.flow_id AND e.released_at IS NULL"
+                " AND e.worker_id=jobs.assigned_worker_id AND e.workspace=jobs.workspace AND e.generation=jobs.generation)"
                 " AND NOT EXISTS (SELECT 1 FROM execution_stops s WHERE s.flow_id=jobs.flow_id AND s.state!='confirmed')"
-                " AND (%s OR EXISTS (SELECT 1 FROM jobs a WHERE a.id=%s AND a.flow_id=jobs.flow_id"
-                " AND a.dispatch_authorized_at<jobs.dispatch_authorized_at"
-                " AND a.assigned_worker_id=jobs.assigned_worker_id AND a.assignment_token=%s"
-                " AND a.workspace=jobs.workspace AND a.generation=jobs.generation"
-                " AND (a.result_applied_at IS NOT NULL OR EXISTS (SELECT 1 FROM execution_stops s"
-                " WHERE s.job_id=a.id AND s.assignment_token=a.assignment_token AND s.state='confirmed'))"
-                " AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.flow_id=a.flow_id AND j.kind<>'inference'"
-                " AND j.id NOT IN (a.id,jobs.id)"
-                " AND j.dispatch_authorized_at BETWEEN a.dispatch_authorized_at AND jobs.dispatch_authorized_at)))"
-                " RETURNING id",
-                (now + tx.lease_duration, now, job_id, worker, token, epoch, flow_id,
-                 isinstance(proof, RecoveryDescriptor), proof.job_id, proof.assignment_token),
+                " RETURNING *",
+                (now + tx.lease_duration, now, job_id, worker, token, epoch, flow_id),
             ).fetchone()
-            return JobStore(tx).get_job(job_id) if row else None
 
     def workspace_demand(self, worker_id: str, epoch: str) -> list[str]:
         """Return unbound queued repositories with room to provision, without claiming jobs."""
@@ -410,7 +391,7 @@ class AssignmentStore(Repository):
             if binding is None:
                 return False
             started = connection.execute(
-                "UPDATE jobs SET started_at=%s, heartbeat_at=%s, lease_expires_at=%s,"
+                "UPDATE jobs SET started_at=%s, heartbeat_at=%s, lease_expires_at=%s, recovery_deadline=NULL,"
                 " updated_at=%s"
                 " WHERE id=%s AND state=%s AND assigned_worker_id=%s"
                 " AND assignment_token=%s AND started_at IS NULL",
@@ -548,9 +529,10 @@ class AssignmentStore(Repository):
             with tx.connection() as conn:
                 now = tx.now()
                 return conn.execute(
-                    "UPDATE jobs SET dispatch_authorized_at=COALESCE(dispatch_authorized_at,%s),"
+                    "UPDATE jobs SET dispatch_authorized_at=COALESCE(dispatch_authorized_at,%s), recovery_deadline=NULL,"
                     " lease_expires_at=CASE WHEN dispatch_authorized_at IS NULL THEN %s ELSE lease_expires_at END"
-                    " WHERE id=%s AND assignment_token=%s AND lease_expires_at>%s",
+                    " WHERE id=%s AND assignment_token=%s AND lease_expires_at>%s AND result_received_at IS NULL"
+                    " AND NOT EXISTS (SELECT 1 FROM execution_stops s WHERE s.flow_id=jobs.flow_id AND s.state!='confirmed')",
                     (now, now + tx.lease_duration, job_id, token, now),
                 ).rowcount == 1
 

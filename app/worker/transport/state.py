@@ -182,10 +182,9 @@ class WorkerStateCallbacks:
             record = execution.state.load()
             if record is None:
                 self.runtime.executions.pop(flow_id)
-            elif record.stopped is not None or record.state in ("succeeded", "failed"):
+            elif not record.acknowledged and (record.stopped is not None or record.state in ("succeeded", "failed")):
                 receipts.append(FlowReceipt(
                     flow_id=flow_id, job_id=record.job_id, assignment_token=record.assignment_token,
-                    acknowledged=record.acknowledged,
                 ))
         if not self.runtime.settings.execute:
             # The protocol requires one stable default workspace even without a repository root.
@@ -360,7 +359,13 @@ class WorkerStateCallbacks:
         record = execution.state.load()
         assert record is not None
         if record.state != "received" or record.acknowledged or record.stopped is not None:
-            if not record.acknowledged:
+            if execution.lease() is not None:
+                # Started may have been lost. Confirm the live executor without relaunching it.
+                await self.session.send(Heartbeat(
+                    **message_header(self.session.epoch), control="heartbeat", payload=[],
+                    job_id=arguments.job_id, assignment_token=arguments.assignment_token,
+                ))
+            elif not record.acknowledged:
                 await self.flush_execution()
             return  # Duplicate delivery never starts a second agent or rewrites the journal.
         if not self._skills_known:

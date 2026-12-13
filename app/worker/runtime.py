@@ -347,7 +347,8 @@ class WorkerRuntime:
                     raise WorkerProtocolError("repeated assignment changed its execution target")
                 redelivered = record.state == "received" and not record.acknowledged and record.stopped is None
                 if not redelivered:
-                    if execution.state.assignment is not None and execution.state.assignment != assignment:
+                    # Credentials and model defaults may have changed since the original send.
+                    if execution.state.assignment is not None and execution.state.assignment.task != assignment.task:
                         raise WorkerProtocolError("repeated assignment changed its execution target")
                     return execution
         slot = next((item for item in self.workspaces.inventory()

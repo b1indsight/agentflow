@@ -8,7 +8,9 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 from uuid import uuid4
 
+from loguru import logger
 from pluggy import PluginManager
+from pydantic import TypeAdapter
 
 from app.contracts.protocol import (
     MAX_PAYLOAD_ITEMS,
@@ -21,7 +23,7 @@ from app.contracts.protocol import (
 )
 from app.controler.config import ServerSettings
 from app.controler.review.triage import triage_review
-from app.controler.workflow.archive import prepare_archive
+from app.controler.workflow.archive import archive_task, prepare_archive
 from app.controler.workflow.attempts import AttemptService
 from app.controler.workflow.preparation import (
     AttemptTaskUnavailable,
@@ -54,6 +56,8 @@ from app.persistence.settings import SettingsStore
 from app.persistence.stops import StopStore
 from app.persistence.workers import WorkerStore
 from app.plugins import emit_hook, get_plugin_manager
+
+_FROZEN_TASK: TypeAdapter[ExecutionTask] = TypeAdapter(ExecutionTask)
 
 
 @dataclass
@@ -127,14 +131,21 @@ class JobCoordinator:
     def prepare_claim(
         self, job: Job, worker: str, epoch: str,
         enqueue: Callable[[Job, ExecutionInputs], object], wake: Callable[[], None],
+        *, restore: bool = False,
     ) -> None:
         """Prepare new and reconnected claims off the connection driver."""
         connection = self.claims.setdefault((worker, epoch), ConnectionClaims())
         token = job.assignment_token
         assert token is not None and token not in connection.pending
-        task = asyncio.create_task(self._initialize_and_enqueue(connection, job, worker, token, epoch, enqueue))
+        task = asyncio.create_task(self._initialize_and_enqueue(connection, job, worker, token, epoch, enqueue, restore))
         connection.pending[token] = (job, task)
         task.add_done_callback(lambda _: wake())
+
+    def cancel_redelivery(self, worker: str, epoch: str, token: str) -> None:
+        """Normal traffic supersedes a resend, without releasing its assignment."""
+        connection = self.claims.get((worker, epoch))
+        if connection is not None and (pending := connection.pending.get(token)):
+            pending[1].cancel()
 
     async def _renew_reservations(
         self, connection: ConnectionClaims, worker: str, epoch: str, interval: float,
@@ -163,8 +174,18 @@ class JobCoordinator:
 
     async def _initialize_and_enqueue(
         self, connection: ConnectionClaims, job: Job, worker: str, token: str, epoch: str,
-        enqueue: Callable[[Job, ExecutionInputs], object],
+        enqueue: Callable[[Job, ExecutionInputs], object], restore: bool,
     ) -> None:
+        if restore:
+            try:
+                restored = await self._restore_inputs(job, worker, epoch)
+            except Exception as exc:  # noqa: BLE001 - a failed resend cannot settle a possibly live job
+                logger.warning("retaining dispatch {} after redelivery error {}", job.id, type(exc).__name__)
+            else:
+                if token in connection.pending and not connection.pending[token][1].cancelling():
+                    enqueue(job, restored)
+            connection.pending.pop(token, None)
+            return
         try:
             inputs = await self.initialize_execution(job, worker, token, epoch)
         except PreparationStale:
@@ -223,24 +244,7 @@ class JobCoordinator:
             return prepared
         if not self.assignments.clear_preparation(job.id, worker, token, epoch):
             raise PreparationStale("preparation changed before dispatch")
-        model = None
-        effort = None
-        if isinstance(prepared, (AskTask, CodingTask)):
-            owner = next((item for item in self.workers.list_workspaces(worker)
-                          if item.repository is None and item.connection_epoch == epoch), None)
-            attempt = self.attempts.get_attempt(prepared.attempt_id)
-            if (owner is None or owner.coding_agent is None or attempt is None or attempt.coding_agent is None
-                    or attempt.coding_agent not in (owner.allowed_coding_agents or [owner.coding_agent])):
-                raise PreparationStale("coding worker identity changed during preparation")
-            # A legacy worker supports only its startup agent and rejects unknown task fields.
-            if owner.allowed_coding_agents is not None:
-                prepared.coding_agent = attempt.coding_agent
-            defaults = SettingsStore(self.database).get().models.get(attempt.coding_agent)
-            if defaults is not None:
-                if isinstance(prepared, AskTask):
-                    model, effort = defaults.utility_model, defaults.utility_effort
-                else:
-                    model, effort = defaults.model, defaults.effort
+        model, effort = self._execution_options(prepared, worker, epoch)
         try:
             secret = await self._assignment_secret(job, prepared)
         except Exception as exc:  # noqa: BLE001 - signing errors become durable control failures
@@ -262,6 +266,47 @@ class JobCoordinator:
         if prepared.attempt_id != job.attempt_id:
             raise PreparationStale("task belongs to a different Attempt")
         return ExecutionInputs(prepared, secret, model, effort)
+
+    def _execution_options(
+        self, prepared: ExecutionTask, worker: str, epoch: str,
+    ) -> tuple[str | None, str | None]:
+        model = None
+        effort = None
+        if isinstance(prepared, (AskTask, CodingTask)):
+            owner = next((item for item in self.workers.list_workspaces(worker)
+                          if item.repository is None and item.connection_epoch == epoch), None)
+            attempt = self.attempts.get_attempt(prepared.attempt_id)
+            if (owner is None or owner.coding_agent is None or attempt is None or attempt.coding_agent is None
+                    or attempt.coding_agent not in (owner.allowed_coding_agents or [owner.coding_agent])):
+                raise PreparationStale("coding worker identity changed during preparation")
+            # A legacy worker supports only its startup agent and rejects unknown task fields.
+            if owner.allowed_coding_agents is not None:
+                prepared.coding_agent = attempt.coding_agent
+            defaults = SettingsStore(self.database).get().models.get(attempt.coding_agent)
+            if defaults is not None:
+                if isinstance(prepared, AskTask):
+                    model, effort = defaults.utility_model, defaults.utility_effort
+                else:
+                    model, effort = defaults.model, defaults.effort
+        return model, effort
+
+    async def _restore_inputs(self, job: Job, worker: str, epoch: str) -> ExecutionInputs:
+        """A live executor may own this dispatch. Never retire it during speculative preparation."""
+        flow = self.flows.get_flow(job.required_flow_id)
+        if flow is None or not flow.accepts(job.kind):
+            raise PreparationStale("flow no longer accepts redelivery")
+        self.attempt_service.check_execution_binding(flow, job)
+        task = _FROZEN_TASK.validate_python((job.payload or {}).get(job.execution_kind))
+        if (task.kind != job.execution_kind or task.flow_id != flow.id
+                or task.attempt_id != job.attempt_id or task.repo != flow.repo):
+            raise PreparationStale("frozen task does not match current assignment")
+        if job.kind is JobKind.ARCHIVE and task != archive_task(
+            flow, job, attempts=self.attempts, flows=self.flows, jobs=self.jobs,
+        ):
+            raise PreparationStale("archive changed before redelivery")
+        model, effort = self._execution_options(task, worker, epoch)
+        secret = await self._assignment_secret(job, task)
+        return ExecutionInputs(task, secret, model, effort)
 
     async def _prepare_task(
         self, job: Job, worker: str, token: str, epoch: str,
