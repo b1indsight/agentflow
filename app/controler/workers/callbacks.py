@@ -287,13 +287,14 @@ class ServerCallbacks:
         elif not self.matches_current(job_id, token):
             raise ProtocolViolation("message does not match the active assignment")
 
-    async def _begin_pending_stops(self) -> None:
-        """Defer live stops until the worker acknowledges dispatch."""
+    async def _begin_pending_stops(self, traffic: tuple[int, str] | None = None) -> None:
+        """A live executor can acknowledge redelivery with ordinary traffic."""
         if not self.register.execute:
             return
         for stop in self.stops.pending_for_worker(self.worker_id):
             entry = self.dispatch.executions.get((stop.job_id, stop.assignment_token))
-            if entry is None or not entry.awaiting_start:
+            if (entry is None or not entry.awaiting_start
+                    or (entry.reconnecting and traffic == (entry.job_id, entry.token))):
                 await self._begin_stop(stop)
 
     async def _begin_stop(self, intent: StopIntent) -> None:
@@ -439,6 +440,12 @@ class ServerCallbacks:
             and all(isinstance(item, ValidationErrorResult) for item in message.payload)
         )
         refresh = False
+        if isinstance(message, Heartbeat) and message.connection_epoch == self.epoch:
+            # A cancellation can commit between the resend and its first heartbeat.
+            identity = message.job_id, message.assignment_token
+            entry = self.dispatch.executions.get(identity)
+            if entry is not None and entry.reconnecting:
+                await self._begin_pending_stops(identity)
         if not stale_errors and self._handle_control(message):
             refresh = self.should_refresh_deadline(message)
             if isinstance(message, Inventory):
@@ -457,7 +464,7 @@ class ServerCallbacks:
             return  # Independent queries need no Started and cannot initiate execution effects.
         if self._awaiting_start(*execution) and not isinstance(item, Started):
             raise ProtocolViolation("assignment must be acknowledged with Started")
-        await self._begin_pending_stops()
+        await self._begin_pending_stops(execution)
         if not isinstance(item, (Started, StopResult, AcceptStop)):
             self._continue_assignment(*execution, renewal=isinstance(item, RenewPushCredential))
 
@@ -492,6 +499,9 @@ class ServerCallbacks:
     async def on_started(self, item: Started, message: WorkerMessageUnion) -> None:
         job_id = item.arguments.job_id
         entry = self.dispatch.executions.get((job_id, item.arguments.assignment_token))
+        if entry is not None and entry.reconnecting and entry.awaiting_start and entry.stop is not None:
+            entry.awaiting_start = False
+            return  # The matching stop already owns this dispatch.
         if entry is None or not entry.awaiting_start or entry.job is None or entry.stop is not None:
             raise ProtocolViolation("unexpected Started")
         self.validate_active(item.arguments.job_id, item.arguments.assignment_token)
