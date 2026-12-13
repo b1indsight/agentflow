@@ -112,7 +112,7 @@ def test_flow_records_preserve_previous_evidence_and_recover_current(tmp_path: P
 
     assert ExecutionState.scan(tmp_path) == [3, 4]
     restarted = ExecutionState(tmp_path, 4)
-    assert restarted.recovery(executor_active=False) is None
+    assert restarted.recovery() is None
     record = restarted.load()
     assert record is not None and record.job_id == 4
     current = journal_json(restarted)
@@ -173,7 +173,7 @@ def test_interrupted_flow_write_does_not_change_other_flow(
     restarted = ExecutionState(tmp_path, 4)
     restarted.record_received(_assignment(job_id=6, flow_id=4))
     restarted.record_started()
-    recovery = ExecutionState(tmp_path, 4).recovery(executor_active=False)
+    recovery = ExecutionState(tmp_path, 4).recovery()
     assert recovery is not None and recovery.job_id == 6
 
 

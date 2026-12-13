@@ -64,17 +64,16 @@ class ExecutionState:
                 "SELECT * FROM executions WHERE deleted=0 ORDER BY flow_id"
             )]
 
-    def recovery(self, *, executor_active: bool) -> RecoveryDescriptor | None:
+    def recovery(self) -> RecoveryDescriptor | None:
         """Only interrupted work needs a decision. Live work and receipts continue directly."""
         record = self.load()
         if (record is None or record.acknowledged or record.stopped is not None
-                or executor_active or record.state not in ("received", "started")):
+                or record.state not in ("received", "started")):
             return None
         return RecoveryDescriptor(
             job_id=record.job_id,
             assignment_token=record.assignment_token,
-            state=record.state,
-            archive_resume=record.archive_task is not None and record.state == "started",
+            state="archive" if record.state == "started" and record.archive_task is not None else record.state,
         )
 
     def validate_recovery(self, job_id: int, token: str) -> None:

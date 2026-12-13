@@ -26,9 +26,8 @@ from app.contracts.protocol import (
     MissingExecution,
     RecoveryDecision,
     RecoveryDescriptor,
-    RecoveryRejected,
-    RecoveryRejectedArguments,
     Register,
+    Registered,
     RenewPushCredential,
     ResultAcceptance,
     ServerMessage,
@@ -49,6 +48,7 @@ from app.contracts.protocol import (
     accept_stop_id,
     call_header,
     execution_call_id,
+    message_header,
     result_header,
     stop_call_id,
     stop_receipt_id,
@@ -112,10 +112,7 @@ class ServerCallbacks:
         self.session.drain_timeout = heartbeat_timeout
         self.poll_interval = poll_interval
         self.heartbeat_interval = heartbeat_interval
-        self.registration = WorkerRegistration(
-            database, worker_id, register, self.epoch, heartbeat_interval,
-            self._reconcile_reported_executions,
-        )
+        self.registration = WorkerRegistration(database, worker_id, register, self.epoch)
         self.protocol = ServerProtocol(session, worker_id, retryable=ResultPending)
         self.replies = CriticalReplies(session.send_payload)
         self._unmatched_error_logged = False
@@ -190,7 +187,6 @@ class ServerCallbacks:
 
     def on_published(self) -> None:
         self.registration.publish()
-        self._restore_assignments()
 
     def _restore_assignments(self) -> None:
         """Requeue unsent preparations and reserve each potentially running Flow."""
@@ -202,34 +198,35 @@ class ServerCallbacks:
             self.dispatch.reserve(claim)
 
     async def on_opened(self) -> None:
+        if self.register.execute:
+            self._restore_assignments()
         await self._handle_inventory_page(self.register)
 
     async def _handle_inventory_page(self, page: InventoryPage) -> None:
-        reply = await self.registration.handle_page(page)
-        if reply is not None:
-            if reply.ready:
-                # Fence cancelled work before the worker can flush results or tools.
-                await self._begin_pending_stops()
-                self.session.set_receive_timeout(None)
-            await self.session.send(reply)
-
-    async def _reconcile_reported_executions(self, recoveries: list[RecoveryDescriptor]) -> list[RecoveryDecision]:
-        """Resume stop handshakes before considering a reported execution for recovery."""
-        if not recoveries:
-            return []
-
-        decisions: list[RecoveryDecision] = []
-        pending = {intent.job_id: intent for intent in self.stops.pending_for_worker(self.worker_id)}
-        for recovery in recoveries:
-            stop = pending.get(recovery.job_id)
-            if stop is not None:
+        """Fence pending stops before returning decisions or enabling normal dispatch."""
+        self.registration.record_page(page)
+        if self.registered:
+            return
+        # Wait for the last page before sending stops. A later page may still
+        # report that the original executor is gone.
+        pending = self.stops.pending_for_worker(self.worker_id) if self.register.execute else []
+        if page.inventory_complete:
+            for stop in pending:
                 await self._begin_stop(stop)
-                continue
-
-            decision = await self._recover(recovery)
-            if decision is not None:
+        stopping = {stop.job_id for stop in pending}
+        decisions = []
+        for request in page.recoveries:
+            if request.job_id not in stopping and (decision := self._recover(request)):
                 decisions.append(decision)
-        return decisions
+        if page.inventory_complete:
+            self.registration.finish()
+        await self.session.send(Registered(
+            **message_header(self.epoch), control="registered", payload=[],
+            recoveries=decisions, ready=page.inventory_complete, heartbeat_interval=self.heartbeat_interval,
+        ))
+        if page.inventory_complete:
+            self.registration.ready = True
+            self.session.set_receive_timeout(None)
 
     async def _claim_executions(self) -> None:
         if self.registered and self.register.execute:
@@ -265,7 +262,9 @@ class ServerCallbacks:
             raise ProtocolViolation("message does not match the active assignment")
 
     async def _begin_pending_stops(self) -> None:
-        """Defer live stops until Started so the worker can acknowledge dispatch first."""
+        """Defer live stops until the worker acknowledges dispatch."""
+        if not self.register.execute:
+            return
         for stop in self.stops.pending_for_worker(self.worker_id):
             if not self._awaiting_start(stop.job_id, stop.assignment_token):
                 await self._begin_stop(stop)
@@ -360,28 +359,35 @@ class ServerCallbacks:
     async def aclose(self) -> None:
         await self.coordinator.close_claims(self.worker_id, self.epoch)
 
-    def _validate_control(self, message: WorkerMessageUnion | RejectedMessage) -> bool:
-        """Authorize control; True identifies a completed assignment needing no renewal."""
+    def _handle_control(self, message: WorkerMessageUnion | RejectedMessage) -> bool:
+        """Validate the epoch and renew live heartbeats once. Return False for stale heartbeats."""
         if message.connection_epoch != self.epoch or isinstance(message, Register):
             raise ProtocolViolation("message does not match the connection epoch")
-        if isinstance(message, (Heartbeat, HeartbeatHeaders)):
-            if self.replies.confirmed_stop(message.job_id, message.assignment_token):
-                return True  # An already-built heartbeat batch may outlive its confirmed stop.
-            job = self.jobs.get_job(message.job_id)
-            if (job is not None and job.state in {JobState.DONE, JobState.FAILED}
-                    and job.result_applied_at is not None
-                    and job.assigned_worker_id == self.worker_id
-                    and job.assignment_token == message.assignment_token
-                    and (job.inference is None or job.inference.assignment_epoch == self.epoch)):
-                return True  # A queued heartbeat may arrive after its assignment's result.
-            if self.inference_slot.matches_heartbeat(message):
-                return False
-            if self._awaiting_start(message.job_id, message.assignment_token):
+        if not isinstance(message, (Heartbeat, HeartbeatHeaders)):
+            return True
+        job_id, token = message.job_id, message.assignment_token
+        if self.replies.confirmed_stop(job_id, token):
+            return False
+        job = self.jobs.get_job(job_id)
+        if (job is not None and job.state in {JobState.DONE, JobState.FAILED}
+                and job.result_applied_at is not None and job.assigned_worker_id == self.worker_id
+                and job.assignment_token == token
+                and (job.inference is None or job.inference.assignment_epoch == self.epoch)):
+            return False  # A queued heartbeat may arrive after its assignment's result.
+        inference = self.inference_slot.matches_heartbeat(message)
+        if not inference:
+            if self._awaiting_start(job_id, token):
                 raise ProtocolViolation("assignment must be acknowledged with Started")
-            if isinstance(message, Heartbeat):
-                self._continue_assignment(message.job_id, message.assignment_token)
-            self.validate_active(message.job_id, message.assignment_token)
-        return False
+            if isinstance(message, Heartbeat) and self._continue_assignment(job_id, token, job):
+                return True  # Resuming already updated the lease and heartbeat.
+            self.validate_active(job_id, token)
+        if isinstance(message, HeartbeatHeaders) or self.is_stopping(job_id):
+            return True
+        if not self.assignments.heartbeat_assignment(job_id, self.worker_id, token, self.epoch) and not inference:
+            applied, _ = self._verify_stored_result(job_id, token)
+            if applied.result_applied_at is None or applied.state not in {JobState.DONE, JobState.FAILED}:
+                raise ProtocolViolation("heartbeat belongs to an inactive assignment")
+        return True
 
     def should_refresh_deadline(self, message: WorkerMessageUnion) -> bool:
         """Decide liveness for an authorized, current message before handling its payload."""
@@ -402,28 +408,13 @@ class ServerCallbacks:
             and all(isinstance(item, ValidationErrorResult) for item in message.payload)
         )
         refresh = False
-        if not stale_errors and not self._validate_control(message):
+        if not stale_errors and self._handle_control(message):
             refresh = self.should_refresh_deadline(message)
-            await self.on_message(message)
+            if isinstance(message, Inventory):
+                await self._handle_inventory_page(message)
         yield refresh
         if self._recovery_required:
             raise ProtocolViolation("critical protocol payload rejected; recovery required")
-
-    async def on_message(self, message: WorkerMessageUnion) -> None:
-        if isinstance(message, Inventory):
-            await self._handle_inventory_page(message)
-        elif isinstance(message, Heartbeat) and not self.is_stopping(message.job_id):
-            renewed = self.assignments.heartbeat_assignment(
-                message.job_id, self.worker_id, message.assignment_token, self.epoch,
-            )
-            if renewed or self.inference_slot.matches_heartbeat(message):
-                return
-            applied, _ = self._verify_stored_result(message.job_id, message.assignment_token)
-            if applied.result_applied_at is None or applied.state not in {
-                JobState.DONE,
-                JobState.FAILED,
-            }:
-                raise ProtocolViolation("heartbeat belongs to an inactive assignment")
 
     async def before_item(self, item: ToolCall | ToolResult, message: WorkerMessageUnion) -> None:
         if isinstance(item, ValidationErrorResult):
@@ -436,23 +427,24 @@ class ServerCallbacks:
         if self._awaiting_start(*execution) and not isinstance(item, Started):
             raise ProtocolViolation("assignment must be acknowledged with Started")
         await self._begin_pending_stops()
-        if not isinstance(item, (Started, StopResult, AcceptStop)):
+        if not isinstance(item, (Started, StopResult, AcceptStop, RenewPushCredential)):
             self._continue_assignment(*execution)
 
-    def _continue_assignment(self, job_id: int, token: str) -> None:
+    def _continue_assignment(self, job_id: int, token: str, job: Job | None = None) -> bool:
         """Confirm a reserved Flow only on matching traffic under the new epoch."""
         entry = self.dispatch.executions.get((job_id, token))
         if entry is None or entry.job is not None or entry.stop is not None:
-            return
-        job = self.jobs.get_job(job_id)
+            return False
+        job = job or self.jobs.get_job(job_id)
         if job is None or job.assignment_token != token or job.assigned_worker_id != self.worker_id:
             raise ProtocolViolation("assignment changed during reconnect")
         if job.result_applied_at is not None:
             self.dispatch.remove(entry)
-            return
+            return False
         if not self.assignments.resume_assignment(job_id, self.worker_id, token, self.epoch):
             raise ProtocolViolation("assignment can no longer be resumed")
         self.dispatch.add(job)
+        return True
 
     async def on_started(self, item: Started, message: WorkerMessageUnion) -> None:
         job_id = item.arguments.job_id
@@ -637,7 +629,7 @@ class ServerCallbacks:
     def on_rejected(self, message: RejectedMessage) -> Ready:
         if not self.registered:
             raise ProtocolViolation("invalid payload before registration")
-        self._validate_control(message)
+        self._handle_control(message)
 
         async def respond() -> None:
             await self.session.send(await self.routes.validation_reply(message, ServerMessage))
@@ -714,49 +706,24 @@ class ServerCallbacks:
             )
         )
 
-    async def _send_recovery_rejection(self, job_id: int, reason: str) -> None:
-        await self._send(RecoveryRejected(
-            **call_header(), method="worker.reject_recovery",
-            arguments=RecoveryRejectedArguments(
-                job_id=job_id, reason=reason, register_message_id=self.register.message_id,
-            ),
-        ))
-
-    async def _recover(self, recovery: RecoveryDescriptor) -> RecoveryDecision | None:
-        """Resolve interrupted work that cannot continue on its own."""
-        job = self.jobs.get_job(recovery.job_id)
-        if (
-            job is None
-            or not job.uses_workspace
-            or job.assigned_worker_id != self.worker_id
-            or job.assignment_token != recovery.assignment_token
-        ):
-            await self._send_recovery_rejection(recovery.job_id, "assignment fence expired")
-            return None
+    def _recover(self, recovery: RecoveryDescriptor) -> RecoveryDecision | None:
+        """Only unstarted work can be discarded. Only a frozen archive can restart."""
+        job_id, token = recovery.job_id, recovery.assignment_token
+        job = self.jobs.get_job(job_id)
+        if (job is None or not job.uses_workspace or job.assigned_worker_id != self.worker_id
+                or job.assignment_token != token):
+            return RecoveryDecision(job_id=job_id, assignment_token=token, action="reject")
         if recovery.state == "received":
-            requeued = self.assignments.requeue_assignment(
-                job.id, self.worker_id, recovery.assignment_token, self.epoch
-            )
-            retired_unstarted = (job.state in {JobState.DONE, JobState.FAILED}
-                                 and job.started_at is None and job.dispatch_authorized_at is None)
-            if not requeued and not retired_unstarted:
-                logger.warning("retaining dispatched job {} with incomplete start evidence", job.id)
-                return None
-
-            entry = self.dispatch.executions.get((job.id, recovery.assignment_token))
-            if entry is not None:
-                self.dispatch.remove(entry)
-            await self._send_recovery_rejection(job.id, "unstarted assignment abandoned")
+            # Unsent claims were already requeued when the connection opened.
+            if (job.state in {JobState.DONE, JobState.FAILED} and job.started_at is None
+                    and job.dispatch_authorized_at is None):
+                return RecoveryDecision(job_id=job_id, assignment_token=token, action="reject")
+            logger.warning("retaining dispatched job {} with incomplete start evidence", job_id)
             return None
-
-        if not (job.kind is JobKind.ARCHIVE and recovery.archive_resume):
-            logger.warning("retaining job {}: original executor exit cannot be confirmed", job.id)
+        if recovery.state != "archive" or job.kind is not JobKind.ARCHIVE:
+            logger.warning("retaining job {}: original executor exit cannot be confirmed", job_id)
             return None
-        if not self.assignments.resume_assignment(
-            job.id, self.worker_id, recovery.assignment_token, self.epoch
-        ):
-            await self._send_recovery_rejection(job.id, "assignment can no longer be resumed")
-            return None
-
+        if not self.assignments.resume_assignment(job_id, self.worker_id, token, self.epoch):
+            return RecoveryDecision(job_id=job_id, assignment_token=token, action="reject")
         self.dispatch.add(job)
-        return RecoveryDecision(job_id=job.id, assignment_token=recovery.assignment_token, action="resume")
+        return RecoveryDecision(job_id=job_id, assignment_token=token, action="resume")

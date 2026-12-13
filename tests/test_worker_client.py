@@ -343,7 +343,7 @@ async def test_completion_during_registration_is_persisted_without_reexecution(
             if self.messages:
                 before = journal_json(state)
                 with pytest.raises(ExecutionStateError, match="does not match"):
-                    owner.resume(RecoveryDecision(
+                    owner.apply_recovery(RecoveryDecision(
                         action="resume", job_id=5, assignment_token="other",
                     ))
                 assert journal_json(state) == before

@@ -136,7 +136,7 @@ async def test_merged_coding_process_without_exit_proof_cannot_unlock_archive(st
         handler._restore_assignments()
         assert not handler.matches_current(old.id, old.assignment_token)
     else:
-        assert await handler._recover(RecoveryDescriptor(
+        assert handler._recover(RecoveryDescriptor(
             job_id=old.id, assignment_token=old.assignment_token,
             state="started",
         )) is None

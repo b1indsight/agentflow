@@ -34,7 +34,6 @@ from app.contracts.protocol import (
     InventoryPage,
     ProtocolError,
     ProvisionResult,
-    RecoveryRejected,
     Register,
     Registered,
     RepositoryDemand,
@@ -111,7 +110,6 @@ class WorkerStateCallbacks:
         self.on_ready = on_ready
         self.inference = inference
         self.inference_callbacks = inference_callbacks
-        self.register: Register | None = None
         self.ready = False
         self.expected_result: dict[int, AcceptResultRequest] = {}
         self.expected_stop: dict[int, AcceptStop] = {}
@@ -123,7 +121,6 @@ class WorkerStateCallbacks:
         self._stops: dict[int, tuple[StopExecution, asyncio.Task[ExecutionStopped]]] = {}
         self._pages: deque[InventoryPage] = deque()
         self._observing = False
-        self._heartbeat_started = False
         self._inventory_dirty = False
         self._unmatched_error_logged = False
         self._recovery_required = False
@@ -135,7 +132,6 @@ class WorkerStateCallbacks:
         if self.runtime.settings.execute:
             routes.register("worker.execute", ExecuteRequest, self.on_execute)
             routes.register("worker.stop", StopExecution, self.on_stop)
-            routes.register("worker.reject_recovery", RecoveryRejected, self.on_reject)
             routes.register("worker.provision", RepositoryDemand, self.on_provision)
             routes.register("worker.sync_skills", SyncSkills, self.on_sync_skills)
         routes.configure(
@@ -211,7 +207,7 @@ class WorkerStateCallbacks:
             ))
         self._pages[-1].inventory_complete = True
         default = next(item for item in inventory if item.repository is None)
-        self.register = Register(
+        register = Register(
             **message_header(None),
             control="register",
             worker_id=self.worker_id,
@@ -222,9 +218,9 @@ class WorkerStateCallbacks:
             allowed_coding_agents=list(allowed_agents) if allowed_agents is not None else None,
             inference=self.inference,
             payload=[],
-            **self._pages.popleft().model_dump(),
+            **self._pages[0].model_dump(),
         )
-        await self.session.send(self.register)
+        await self.session.send(register)
         self.session.start()
 
     def _bind_epoch(self, epoch: str) -> None:
@@ -256,17 +252,20 @@ class WorkerStateCallbacks:
             if self.ready:
                 raise WorkerProtocolError("unexpected registration decision")
             self._bind_epoch(epoch)
-            for recovery in message.recoveries:
-                execution = self.runtime.execution_for(recovery.job_id, recovery.assignment_token)
-                execution.resume(recovery)
-            if not self._heartbeat_started:
+            page = self._pages.popleft()
+            if message.ready != page.inventory_complete:
+                raise WorkerProtocolError("registration reply does not match the inventory page")
+            requested = {(item.job_id, item.assignment_token) for item in page.recoveries}
+            for decision in message.recoveries:
+                identity = decision.job_id, decision.assignment_token
+                if identity not in requested:
+                    raise WorkerProtocolError("unexpected recovery decision")
+                requested.remove(identity)
+                self.runtime.execution_for(*identity).apply_recovery(decision)
+            if message.ready:
                 self.session.periodic(message.heartbeat_interval, self.heartbeat)
-                self._heartbeat_started = True
                 if self.runtime.settings.execute:
                     self._observe_execution()
-            if message.ready:
-                if self._pages:
-                    raise WorkerProtocolError("registration completed before all inventory pages")
                 self.ready = True
                 await self.flush_execution()
                 self.on_ready(True)
@@ -274,11 +273,9 @@ class WorkerStateCallbacks:
                     await self.report_inventory()
                 logger.bind(event="worker_connected", reason_code="ok", worker_id=self.worker_id).info("")
             else:
-                if not self._pages:
-                    raise WorkerProtocolError("unexpected inventory page request")
                 await self.session.send(Inventory(
                     **message_header(epoch), control="inventory", payload=[],
-                    **self._pages.popleft().model_dump(),
+                    **self._pages[0].model_dump(),
                 ))
 
     def on_closed(self) -> None:
@@ -398,16 +395,6 @@ class WorkerStateCallbacks:
             raise
         execution.start()
         self._observe_execution()
-
-    async def on_reject(self, call: RecoveryRejected, message: ServerMessageUnion) -> None:
-        assert self.register is not None
-        if self.ready or call.arguments.register_message_id != self.register.message_id:
-            raise WorkerProtocolError("recovery rejection belongs to another registration")
-        execution = self.runtime.execution_for(call.arguments.job_id)
-        await execution.reject_recovery(call.arguments.job_id)
-        expected = self.expected_result.pop(call.arguments.job_id, None)
-        if expected is not None:
-            self.routes.forget_reply(expected.message_id)
 
     async def on_accept_result(self, reply: AcceptResultResponse, message: ServerMessageUnion) -> None:
         expected = self.expected_result.get(reply.result.job_id)

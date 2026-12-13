@@ -16,8 +16,7 @@ from app.contracts.protocol import (
     ConversationResult,
     ExecuteResult,
     HistoryArguments,
-    RecoveryRejected,
-    RecoveryRejectedArguments,
+    RecoveryDecision,
     Register,
     ResultAcceptance,
     ServerMessage,
@@ -38,7 +37,7 @@ from app.contracts.protocol import (
 )
 from app.worker.execution.executor import WorkerExecutor
 from app.worker.execution.lifecycle import WorkerExecution, WorkerProtocolError
-from app.worker.state.execution import ExecutionState, ExecutionStateError
+from app.worker.state.execution import ExecutionState
 from tests.test_conversation_history import SESSION, rollout
 from tests.test_worker_client import registered_message
 from tests.test_worker_session import _assignment
@@ -241,6 +240,32 @@ async def test_bad_cursor_returns_correlated_query_error(tmp_path):
         await asyncio.gather(running, return_exceptions=True)
 
 
+async def test_registered_rejection_releases_only_the_reported_unstarted_assignment(tmp_path):
+    state = ExecutionState(tmp_path, 3)
+    owner = WorkerExecution(worker_id="worker", executor=SimpleNamespace(), state=state)
+    work = _assignment()
+    owner.receive(work)
+    client = await worker_runtime(worker_token="test", execution=owner)
+    connection = Connection()
+    running = asyncio.create_task(run_worker(client, connection))
+    try:
+        request = await connection.receive_message()
+        assert isinstance(request, Register) and request.recoveries[0].state == "received"
+        reply = registered(epoch="new")
+        reply.recoveries = [RecoveryDecision(
+            job_id=work.job_id, assignment_token=work.assignment_token, action="reject",
+        )]
+        await connection.incoming.put(reply.model_dump_json())
+        async with asyncio.timeout(1):
+            while not client._connected:
+                await asyncio.sleep(0)
+        journal = state.load()
+        assert journal is not None and journal.acknowledged and state.assignment is None
+    finally:
+        running.cancel()
+        await asyncio.gather(running, return_exceptions=True)
+
+
 @pytest.mark.parametrize("operation", ["stop", "reject"])
 async def test_handshake_stop_allows_history_but_rejection_retains_started_evidence(tmp_path, operation):
     # Stops join asynchronously, so another workspace's history can proceed during cleanup.
@@ -282,25 +307,19 @@ async def test_handshake_stop_allows_history_but_rejection_retains_started_evide
         register = await connection.receive_message()
         assert isinstance(register, Register)
         assert not register.recoveries and register.inventory_complete
-        first = (
-            request
-            if operation == "stop"
-            else RecoveryRejected(
-                **call_header(),
-                method="worker.reject_recovery",
-                arguments=RecoveryRejectedArguments(
-                    job_id=work.job_id, reason="expired", register_message_id=register.message_id
-                ),
-            )
-        )
-        await connection.incoming.put(server_message(first, epoch="new").model_dump_json())
         if operation == "reject":
-            with pytest.raises(ExecutionStateError, match="retain execution evidence"):
+            reply = registered(epoch="new")
+            reply.recoveries = [RecoveryDecision(
+                job_id=work.job_id, assignment_token=work.assignment_token, action="reject",
+            )]
+            await connection.incoming.put(reply.model_dump_json())
+            with pytest.raises(WorkerProtocolError, match="unexpected recovery decision"):
                 await asyncio.wait_for(running, 1)
             assert owner.lease() == work and not cleaning.is_set()
             assert state.load().state == "started" and not state.load().acknowledged
             assert not client._connected
             return
+        await connection.incoming.put(server_message(request, epoch="new").model_dump_json())
         await asyncio.wait_for(cleaning.wait(), 1)
         query = ConversationQuery(
             **call_header(), method="worker.history", arguments=HistoryArguments(session_id=SESSION)

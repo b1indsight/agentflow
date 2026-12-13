@@ -1,17 +1,7 @@
 """Worker inventory and readiness for one authenticated connection."""
 
-from collections.abc import Awaitable, Callable
-
 from app.communication.server_protocol import ProtocolViolation
-from app.contracts.protocol import (
-    InventoryPage,
-    RecoveryDecision,
-    RecoveryDescriptor,
-    Register,
-    Registered,
-    message_header,
-)
-from app.domain.models import WorkspaceInventory
+from app.contracts.protocol import InventoryPage, RecoveryDescriptor, Register
 from app.persistence.database import Database
 from app.persistence.workers import WorkerStore
 
@@ -19,14 +9,9 @@ from app.persistence.workers import WorkerStore
 class WorkerRegistration:
     """Track inventory across handshake pages and publish readiness after recovery checks."""
 
-    def __init__(
-        self, database: Database, worker_id: str, register: Register, epoch: str, heartbeat_interval: float,
-        reconcile: Callable[[list[RecoveryDescriptor]], Awaitable[list[RecoveryDecision]]],
-    ) -> None:
+    def __init__(self, database: Database, worker_id: str, register: Register, epoch: str) -> None:
         self.workers = WorkerStore(database)
         self.worker_id, self.register, self.epoch = worker_id, register, epoch
-        self.heartbeat_interval = heartbeat_interval
-        self.reconcile = reconcile
         self._seen_workspaces: set[str] = set()
         self._seen_recoveries: dict[int, RecoveryDescriptor] = {}
         self.ready = False
@@ -39,51 +24,34 @@ class WorkerRegistration:
             allowed_coding_agents=self.register.allowed_coding_agents,
         )
 
-    async def handle_page(self, page: InventoryPage) -> Registered | None:
-        """Apply a live workspace update or acknowledge a page of the registration handshake."""
-        if self.ready:
-            if page.recoveries:
-                raise ProtocolViolation("recovery is only allowed during registration")
-            for item in page.inventory:
-                self._report_workspace(item)
-            return None
-
+    def record_page(self, page: InventoryPage) -> None:
+        """Check the whole page before acting on any interrupted assignment."""
+        if page.recoveries and (self.ready or not self.register.execute):
+            raise ProtocolViolation("recovery requires an executing worker during registration")
         for item in page.inventory:
-            if item.workspace in self._seen_workspaces:
-                raise ProtocolViolation("duplicate workspace in registration")
-            self._seen_workspaces.add(item.workspace)
-            self._report_workspace(item)
+            if not self.ready:
+                if item.workspace in self._seen_workspaces:
+                    raise ProtocolViolation("duplicate workspace in registration")
+                self._seen_workspaces.add(item.workspace)
+            if not self.workers.report_workspace(self.worker_id, self.epoch, item):
+                raise ProtocolViolation("inventory conflicts with workspace ownership")
 
         for recovery in page.recoveries:
             if recovery.job_id in self._seen_recoveries:
                 raise ProtocolViolation("duplicate execution in registration")
             self._seen_recoveries[recovery.job_id] = recovery
 
-        decisions = await self.reconcile(page.recoveries)
-        if page.inventory_complete:
-            self._finish()
-
-        return Registered(
-            **message_header(self.epoch), control="registered", payload=[],
-            recoveries=decisions, ready=self.ready, heartbeat_interval=self.heartbeat_interval,
-        )
-
-    def _finish(self) -> None:
-        """Check the complete inventory before marking this connection ready for work."""
+    def finish(self) -> None:
+        """Check the complete inventory and publish capabilities for this epoch."""
         if self.register.workspace not in self._seen_workspaces:
             raise ProtocolViolation("default inference workspace was not reported")
 
         if not self.workers.worker_ready(self.worker_id, self.epoch, self.register.inference):
             raise ProtocolViolation("registration no longer owns the worker connection")
-        self.ready = True
-
-    def _report_workspace(self, item: WorkspaceInventory) -> None:
-        if not self.workers.report_workspace(self.worker_id, self.epoch, item):
-            raise ProtocolViolation("inventory conflicts with workspace ownership")
 
     def lost_executor(self, job_id: int, token: str) -> bool:
         recovery = self._seen_recoveries.get(job_id)
-        return recovery is not None and recovery.assignment_token == token and recovery.state == "started"
+        return recovery is not None and recovery.assignment_token == token and recovery.state in ("started", "archive")
 
     def reported_at_registration(self, workspace: str) -> bool:
         return workspace in self._seen_workspaces

@@ -224,13 +224,6 @@ class HistoricalArchiveResult(ArchiveResult):
     repo_identity: str
 
 
-class RecoveryDescriptor(ProtocolModel):
-    job_id: int
-    assignment_token: str
-    state: Literal["received", "started"]
-    archive_resume: bool = False
-
-
 class ExecutionIdentity(ProtocolModel):
     """Identity of one Job claim across messages and reconnections."""
 
@@ -238,8 +231,14 @@ class ExecutionIdentity(ProtocolModel):
     assignment_token: str
 
 
+class RecoveryDescriptor(ExecutionIdentity):
+    """Only an interrupted archive can restart from its durable task."""
+
+    state: Literal["received", "started", "archive"]
+
+
 class RecoveryDecision(ExecutionIdentity):
-    action: Literal["resume"]
+    action: Literal["resume", "reject"]
 
 
 class Succeeded(ExecutionIdentity):
@@ -317,12 +316,6 @@ class HistoryArguments(ProtocolModel):
     session_id: SessionId
     cursor: str | None = Field(default=None, min_length=1, max_length=1024)
     limit: int = Field(default=100, ge=1, le=500)
-
-
-class RecoveryRejectedArguments(ProtocolModel):
-    job_id: int
-    reason: str
-    register_message_id: MessageId
 
 
 class AcceptResultArguments(ExecutionIdentity):
@@ -584,11 +577,6 @@ class InferenceRequest(ToolCall):
         return self
 
 
-class RecoveryRejected(ToolCall):
-    method: Literal["worker.reject_recovery"]
-    arguments: RecoveryRejectedArguments
-
-
 class SkillRepositorySource(ProtocolModel):
     """The inference workspace has no assignment token; clone with a skill-repo-only read grant."""
 
@@ -798,7 +786,7 @@ class FlowToolResponse(ToolResult):
 # the only list of its members; directional parsing and _FIXED_METHODS derive from them.
 type WorkerCalls = (
     ExecuteRequest | StopExecution | ConversationQuery | WorkspaceDiffQuery | FileQuery | InferenceRequest
-    | RecoveryRejected | RepositoryDemand | CatalogQuery | SyncSkills | FlowArchived
+    | RepositoryDemand | CatalogQuery | SyncSkills | FlowArchived
 )
 type WorkerResults = (
     ExecuteResult | StopResult | ConversationResult | WorkspaceDiffResult | FileResult | InferenceResult | ProvisionResult
@@ -869,7 +857,7 @@ def reaction_job(item: ToolCall | ToolResult) -> int | None:
     """Identify job-local ordering, including server commands that carry no worker liveness."""
     if identity := item.execution():
         return identity[0]
-    if isinstance(item, (ExecuteRequest, StopExecution, RecoveryRejected)):
+    if isinstance(item, (ExecuteRequest, StopExecution)):
         return item.arguments.job_id
     if isinstance(item, (InferenceRequest, InferenceResult)):
         return item.job_id

@@ -23,8 +23,8 @@ from app.contracts.protocol import (
     InitialTaskResult,
     Inventory,
     ProtocolError,
+    RecoveryDecision,
     RecoveryDescriptor,
-    RecoveryRejected,
     Register,
     Registered,
     ResultAcceptance,
@@ -200,19 +200,19 @@ class WaitingSocket(ScriptedSocket):
 async def test_registration_rejects_duplicate_job_before_reconciling_page(server_runtime, across_pages):
     callbacks = server_callbacks(server_runtime(), "worker", "epoch")
     registration = callbacks.registration
-    registration.reconcile = AsyncMock(return_value=[])
+    callbacks.session.send = AsyncMock(return_value=True)
     callbacks.on_published()
     recovery = RecoveryDescriptor(job_id=1, assignment_token="token", state="received")
     first = callbacks.register.model_copy(update={"inventory_complete": False, "recoveries": [recovery]})
     if across_pages:
-        await registration.handle_page(first)
-        registration.reconcile.reset_mock()
+        await callbacks._handle_inventory_page(first)
+        callbacks.session.send.reset_mock()
         repeated = first.model_copy(update={"inventory": []})
     else:
         repeated = first.model_copy(update={"recoveries": [recovery, recovery]})
     with pytest.raises(ProtocolViolation, match="duplicate execution"):
-        await registration.handle_page(repeated)
-    registration.reconcile.assert_not_awaited()
+        await callbacks._handle_inventory_page(repeated)
+    callbacks.session.send.assert_not_awaited()
     assert not registration.ready
 
 
@@ -221,7 +221,12 @@ async def test_registration_gates_dispatch_until_the_current_epoch_finishes(stor
     _, job = queued_coding
     runtime = server_runtime()
     callbacks = server_callbacks(runtime, "worker-1", "epoch")
-    callbacks.session.send = AsyncMock(return_value=True)
+
+    async def send(reply):
+        assert not callbacks.registered
+        return True
+
+    callbacks.session.send = AsyncMock(side_effect=send)
     callbacks.bind(Dispatcher())
     callbacks.routes.freeze()
     callbacks.register.inventory_complete = False
@@ -239,11 +244,11 @@ async def test_registration_gates_dispatch_until_the_current_epoch_finishes(stor
     if superseded:
         server_callbacks(runtime, "worker-1", "new-epoch").on_published()
         with pytest.raises(ProtocolViolation, match="no longer owns"):
-            await callbacks.on_message(last)
+            await callbacks.routes.route(last).run()
         assert not callbacks.registered
         callbacks.session.send.assert_awaited_once()
     else:
-        await callbacks.on_message(last)
+        await callbacks.routes.route(last).run()
         assert callbacks.session.send.await_args.args[0].ready is True
         await callbacks.routes.prepare()
         assert store.jobs.get_job(job.id).state is JobState.RUNNING
@@ -474,7 +479,8 @@ async def test_reconnect_confirms_each_flow_only_on_its_own_traffic(store, serve
         workspace="c" * 32, repository="owner/repo", generation=1, flow_id=None,
     ))
     original.on_published()
-    await original.registration.handle_page(original.register)
+    original.session.send = AsyncMock(return_value=True)
+    await original.on_opened()
     jobs = []
     for issue in (1, 2):
         queued(store, issue)
@@ -1008,7 +1014,7 @@ async def test_result_response_cache_is_bounded_and_idempotent_without_inventory
     assert len(callbacks.replies._sent) == MAX_PAYLOAD_ITEMS * 2
 
 
-async def test_recovery_rejection_is_correlated_to_register_before_registered(store, completed_open_initial, server_runtime):
+async def test_recovery_rejection_is_returned_in_the_matching_registration_page(store, completed_open_initial, server_runtime):
     _, _, _, request, _ = completed_open_initial
     job = required(store.jobs.get_job(request.arguments.job_id))
     initial = recovery_registration(store, job, RecoveryDescriptor(
@@ -1026,8 +1032,7 @@ async def test_recovery_rejection_is_correlated_to_register_before_registered(st
                        worker_tokens={"worker-a": "worker-secret"})
     business = [message for message in map(parse_server_message, socket.sent)
                 if message.control or message.payload]
-    rejected = business[0].payload[0]
-    assert isinstance(rejected, RecoveryRejected)
-    assert rejected.arguments.register_message_id == initial.message_id
-    assert isinstance(business[1], Registered)
+    reply, = business
+    assert isinstance(reply, Registered)
+    assert reply.recoveries == [RecoveryDecision(job_id=job.id, assignment_token="stale", action="reject")]
     assert required(store.jobs.get_job(job.id)).state is JobState.DONE

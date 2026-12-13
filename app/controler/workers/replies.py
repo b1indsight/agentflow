@@ -7,10 +7,8 @@ from app.contracts.protocol import (
     AcceptResultRequest,
     AcceptResultResponse,
     AcceptStop,
-    RecoveryRejected,
     ServerPayload,
     StopAccepted,
-    ToolResult,
     ValidationErrorResult,
     accept_result_id,
     accept_stop_id,
@@ -20,7 +18,7 @@ from app.contracts.protocol import (
 class CriticalReplies:
     def __init__(self, send: Callable[[ServerPayload], Awaitable[bool]]) -> None:
         self._send = send
-        self._sent: dict[str, AcceptResultResponse | StopAccepted | RecoveryRejected] = {}
+        self._sent: dict[str, AcceptResultResponse | StopAccepted] = {}
 
     def confirmed_stop(self, job_id: int, token: str) -> bool:
         return any(isinstance(reply, StopAccepted) and (reply.result.job_id, reply.result.assignment_token)
@@ -46,9 +44,9 @@ class CriticalReplies:
         return matches
 
     async def send(self, item: ServerPayload) -> bool:
-        if not isinstance(item, (AcceptResultResponse, StopAccepted, RecoveryRejected)):
+        if not isinstance(item, (AcceptResultResponse, StopAccepted)):
             return await self._send(item)
-        key = item.reply_to if isinstance(item, ToolResult) else item.message_id
+        key = item.reply_to
         if previous := self._sent.get(key):
             return await self._send(previous)
         self._sent[key] = item

@@ -131,18 +131,7 @@ class WorkerExecution:
         # Retrieve every exception, including when the connection disappeared before completion.
         if not task.cancelled():
             task.exception()
-        if task is not self._execution:
-            return
-        if self._cancel_requested:
-            # Recovery rejection removes the assignment before joining. Its observer may have
-            # disconnected, so retire the rejected task here, but retain stop/shutdown evidence.
-            if (
-                self.state.assignment is None
-                and self._stop_task is None
-                and self._shutdown_task is None
-            ):
-                self._execution = None
-                self._discard_tool_calls()
+        if task is not self._execution or self._cancel_requested:
             return
         try:
             self._collect_finished()
@@ -179,9 +168,9 @@ class WorkerExecution:
     def recovery(self) -> RecoveryDescriptor | None:
         """Report durable evidence only after retrying any unpersisted completed result."""
         self._collect_finished()
-        if self.stopping:
+        if self.stopping or self.lease() is not None:
             return None
-        return self.state.recovery(executor_active=self.lease() is not None)
+        return self.state.recovery()
 
     def pending_receipt(self) -> TerminalPayload | ExecutionStopped | None:
         """Replay durable stop evidence in preference to a racing terminal result."""
@@ -195,28 +184,16 @@ class WorkerExecution:
             return None
         return record.terminal
 
-    def resume(self, message: RecoveryDecision) -> None:
-        """Only interrupted archive cleanup can restart after losing its executor."""
+    def apply_recovery(self, message: RecoveryDecision) -> None:
+        """Discard an unstarted claim or restart its frozen archive after registration."""
         self.state.validate_recovery(message.job_id, message.assignment_token)
+        if message.action == "reject":
+            self.state.clear_rejected(message.job_id)
+            return
         if (self._execution is not None or self._cancel_requested
                 or self._stop_task is not None or self._shutdown_task is not None):
             raise WorkerProtocolError("cannot restart an owned execution")
         self._launch(self.state.resume_archive())
-
-    async def reject_recovery(self, job_id: int) -> None:
-        """Cancel rejected work without letting observer cancellation interrupt its cleanup."""
-        self.state.clear_rejected(job_id)
-        execution = self._request_cancel()
-        self._discard_tool_calls()
-        if execution is not None:
-            try:
-                await asyncio.shield(execution)
-            except asyncio.CancelledError:
-                if not execution.cancelled():
-                    raise
-            finally:
-                if execution.done():
-                    self._execution_finished(execution)
 
     def lease(self) -> AssignmentArguments | None:
         """Return the assignment only while an uncancelled execution is still running."""
