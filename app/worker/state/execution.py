@@ -70,15 +70,18 @@ class ExecutionState:
             )]
 
     def recovery(self) -> RecoveryDescriptor | None:
-        """Only interrupted work needs a decision. Live work and receipts continue directly."""
+        """For an unowned journal, persist ordinary executor loss before advertising receipts."""
         record = self.load()
         if (record is None or record.acknowledged or record.stopped is not None
                 or record.state not in ("received", "started")):
             return None
+        if record.state == "started" and record.archive_task is None:
+            self.record_lost_executor()
+            return None
         return RecoveryDescriptor(
             job_id=record.job_id,
             assignment_token=record.assignment_token,
-            state="archive" if record.state == "started" and record.archive_task is not None else record.state,
+            state="archive" if record.state == "started" else "received",
         )
 
     def validate_recovery(self, job_id: int, token: str) -> None:
@@ -301,7 +304,7 @@ class ExecutionState:
         record = self._required()
         if record.state != "started" or record.archive_task is not None or record.stopped is not None:
             raise ExecutionStateError("failure requires a lost ordinary executor")
-        record.writer_boot = record.writer_boot or "unknown"
+        record.writer_boot = record.writer_boot or host_boot_id() or "unknown"
         self._finish(record, Failed(
             job_id=record.job_id, assignment_token=record.assignment_token, error=LOST_EXECUTOR_ERROR,
         ))

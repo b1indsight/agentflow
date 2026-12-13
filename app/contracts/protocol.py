@@ -49,7 +49,7 @@ from app.domain.models import (
     WorkspaceInventory,
 )
 
-PROTOCOL_VERSION: Literal[50] = 50
+PROTOCOL_VERSION: Literal[51] = 51
 MAX_PAYLOAD_ITEMS = 32
 MessageId = Annotated[str, Field(strict=True, pattern=r"^[0-9a-f]{32}$")]
 ConnectionEpoch = Annotated[str, Field(strict=True, min_length=1, max_length=64)]
@@ -234,11 +234,11 @@ class ExecutionIdentity(ProtocolModel):
 class RecoveryDescriptor(ExecutionIdentity):
     """Only an interrupted archive can restart from its durable task."""
 
-    state: Literal["received", "started", "archive"]
+    state: Literal["received", "archive"]
 
 
 class RecoveryDecision(ExecutionIdentity):
-    action: Literal["resume", "reject", "fail"]
+    action: Literal["resume", "reject"]
 
 
 class Succeeded(ExecutionIdentity):
@@ -871,7 +871,7 @@ class Message[Payload: ToolCall | ToolResult](ProtocolModel):
     performs static checks only; receipt ACKs confer no business completion or authority.
     """
 
-    protocol_version: Literal[50]
+    protocol_version: Literal[51]
     message_id: MessageId
     connection_epoch: ConnectionEpoch | None
     ack: StrictBool
@@ -927,6 +927,8 @@ class InventoryPage(ProtocolModel):
 
     inventory: list[WorkspaceInventory] = Field(max_length=MAX_PAYLOAD_ITEMS)
     recoveries: list[RecoveryDescriptor] = Field(max_length=MAX_PAYLOAD_ITEMS)
+    # The process tree can outlive its failed job and the final result ACK.
+    unconfirmed_writers: list[int] = Field(default_factory=list, max_length=MAX_PAYLOAD_ITEMS)
     receipts: list[FlowReceipt] = Field(default_factory=list, max_length=MAX_PAYLOAD_ITEMS)
     inventory_complete: StrictBool
 
@@ -951,7 +953,7 @@ class Register(Message[WorkerPayload], InventoryPage):
                 raise ValueError("allowed coding agents require a default agent")
             if self.coding_agent not in self.allowed_coding_agents:
                 raise ValueError("allowed coding agents must include the default")
-        if not self.execute and (self.recoveries or self.receipts):
+        if not self.execute and (self.recoveries or self.receipts or self.unconfirmed_writers):
             raise ValueError("infer-only workers cannot recover coding execution")
         if self.payload:
             raise ValueError("registration cannot carry business payload")
@@ -1096,7 +1098,7 @@ def accept_stop_id(receipt_id: MessageId) -> MessageId:
 
 
 class MessageHeader(TypedDict):
-    protocol_version: Literal[50]
+    protocol_version: Literal[51]
     message_id: MessageId
     connection_epoch: str | None
     ack: bool

@@ -7,7 +7,7 @@ from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
 
-from app.worker.state.record import LOST_EXECUTOR_ERROR, ExecutionRecord, host_boot_id
+from app.worker.state.record import ExecutionRecord, host_boot_id
 
 
 class ExecutionStateError(RuntimeError):
@@ -78,7 +78,7 @@ def _initialize(db: sqlite3.Connection) -> None:
         db.execute(
             "UPDATE executions SET writer_boot=? WHERE deleted=0 AND stopped IS NULL"
             " AND (state='started' OR (state='failed' AND json_extract(terminal,'$.error')=?))",
-            (host_boot_id() or "unknown", LOST_EXECUTOR_ERROR),
+            (host_boot_id() or "unknown", "Worker lost the executor before it returned a result"),
         )
         db.execute("PRAGMA user_version=5")
         return

@@ -1,10 +1,12 @@
 """PostgreSQL merge archival, original stop fences, and atomic resource release."""
 
 from datetime import timedelta
+from unittest.mock import AsyncMock
 
 import pytest
 
-from app.contracts.protocol import ExecutionStopped, RecoveryDescriptor
+from app.communication.dispatch import Dispatcher
+from app.contracts.protocol import ExecutionStopped, Failed, StopExecution
 from app.controler.workflow.service import ControlService
 from app.domain.models import ArchiveReason, FlowState, JobKind, JobState
 from app.persistence.activity import ActivityStore
@@ -131,15 +133,27 @@ async def test_merged_coding_process_without_exit_proof_cannot_unlock_archive(st
     await route_merge(store, flow)
     runtime = server_runtime()
     handler = server_callbacks(runtime, "worker-a", "restart")
-    register_worker(store, "worker-a", repo=flow.repo, epoch="restart")
-    if journal == "missing":
-        handler._restore_assignments()
-        assert not handler.matches_current(old.id, old.assignment_token)
-    else:
-        assert handler._recover(RecoveryDescriptor(
-            job_id=old.id, assignment_token=old.assignment_token,
-            state="started",
-        )) is None
-    assert store.jobs.get_job(old.id).state is JobState.RUNNING
-    assert store.jobs.get_job(old.id).result_received_at is None
+    from tests.test_worker_handler import recovery_registration, terminal_items
+    from tests.wire import worker_message
+
+    page = recovery_registration(store, old)
+    handler.register.workspace = page.workspace
+    handler.register.inventory = page.inventory
+    lost = journal == "started-without-executor"
+    if lost:
+        handler.register.unconfirmed_writers = [old.flow_id]
+    handler.session.send = AsyncMock(return_value=True)
+    handler.bind(Dispatcher())
+    handler.routes.freeze()
+    handler.on_published()
+    await handler.on_opened()
+    if lost:
+        items = terminal_items(Failed(job_id=old.id, assignment_token=old.assignment_token, error="executor lost"))
+        await handler.routes.route(worker_message(*items, epoch="restart")).run()
+    await handler.poll()
+    sent = [item for call in handler.session.send.call_args_list for item in call.args[0].payload]
+    assert any(isinstance(item, StopExecution) for item in sent) is not lost
+    assert (handler.session.receive_deadline is None) == lost
+    assert store.stops.pending("worker-a").job_id == old.id
+    await handler.aclose()
     assert store.flows.get_flow_execution(flow.id).released_at is None

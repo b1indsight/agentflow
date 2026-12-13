@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from datetime import timedelta
 from uuid import uuid4
@@ -102,6 +103,7 @@ class JobCoordinator:
     def claim_executions(
         self, worker: str, epoch: str, heartbeat_interval: float, queued: Callable[[], tuple[Job, ...]],
         enqueue: Callable[[Job, ExecutionInputs], object], wake: Callable[[], None],
+        *, unconfirmed_writers: AbstractSet[int] = frozenset(),
     ) -> None:
         """Start initialization outside the connection driver; renew reservations through dispatch."""
         connection = self.claims.setdefault((worker, epoch), ConnectionClaims())
@@ -114,9 +116,10 @@ class JobCoordinator:
             elif task.done():
                 task.result()  # Deliver an initializer failure on the owning connection.
 
+        blocked = {(worker, epoch, flow_id) for flow_id in unconfirmed_writers}
         for _ in range(MAX_PAYLOAD_ITEMS):
             token = uuid4().hex
-            claimed = self.assignments.assign_job(worker, token, epoch)
+            claimed = self.assignments.assign_job(worker, token, epoch, blocked_flows=blocked)
             if claimed is None:
                 break
             self.prepare_claim(claimed, worker, epoch, enqueue, wake)

@@ -488,7 +488,10 @@ async def test_redelivery_accepts_live_traffic_without_a_second_started(store, q
     if evidence == "signing_failed":
         monkeypatch.setattr(runtime.coordinator, "issue_push_secret", AsyncMock(side_effect=RuntimeError("signing")))
     callbacks = server_callbacks(runtime, "worker-1", "new")
-    if evidence in {"received", "started"}:
+    if evidence == "started":
+        callbacks.register.unconfirmed_writers = [job.flow_id]
+        callbacks.register.receipts = [FlowReceipt(flow_id=job.flow_id, job_id=job.id, assignment_token="token")]
+    if evidence == "received":
         callbacks.register.recoveries = [
             RecoveryDescriptor(job_id=job.id, assignment_token="token", state=evidence)
         ]
@@ -500,9 +503,7 @@ async def test_redelivery_accepts_live_traffic_without_a_second_started(store, q
         await callbacks.on_opened()
         await callbacks.routes.prepare()
         if evidence == "started":
-            assert callbacks.session.send.await_args.args[0].recoveries == [
-                RecoveryDecision(job_id=job.id, assignment_token="token", action="fail")
-            ]
+            assert not callbacks.session.send.await_args.args[0].recoveries
             terminal, accept = terminal_items(Failed(job_id=job.id, assignment_token="token", error="lost executor"))
             await callbacks.routes.route(worker_message(terminal, accept, epoch="new")).run()
             assert store.jobs.get_job(job.id).state is JobState.FAILED
@@ -566,9 +567,7 @@ async def test_reconnect_confirms_each_flow_only_on_its_own_traffic(store, serve
 
     callbacks = server_callbacks(runtime, "worker-1", "new")
     callbacks.register.inventory = original.register.inventory
-    callbacks.register.recoveries = [RecoveryDescriptor(
-        job_id=lost.id, assignment_token="1", state="started",
-    )]
+    callbacks.register.unconfirmed_writers = [lost.flow_id]
     callbacks.session.send = AsyncMock(return_value=True)
     callbacks.bind(Dispatcher())
     callbacks.routes.freeze()
@@ -584,6 +583,9 @@ async def test_reconnect_confirms_each_flow_only_on_its_own_traffic(store, serve
     await callbacks.routes.route(worker_message(result, accept, epoch="new")).run()
     assert store.jobs.get_job(completed.id).result_applied_at is not None
     assert set(callbacks.dispatch.flows) == {lost.flow_id}
+    await callbacks.poll()
+    assert callbacks.session.receive_deadline is None
+    assert store.stops.pending_for_worker("worker-1")
     assert store.jobs.get_job(lost.id).recovery_deadline == deadline
     assert not callbacks.matches_current(lost.id, "1")
 
@@ -1128,11 +1130,12 @@ async def test_result_response_cache_is_bounded_and_idempotent_without_inventory
     assert len(callbacks.replies._sent) == MAX_PAYLOAD_ITEMS * 2
 
 
-async def test_recovery_rejection_is_returned_in_the_matching_registration_page(store, completed_open_initial, server_runtime):
+@pytest.mark.parametrize("state", ["received", "archive"])
+async def test_only_unstarted_stale_journal_is_rejected(store, completed_open_initial, server_runtime, state):
     _, _, _, request, _ = completed_open_initial
     job = required(store.jobs.get_job(request.arguments.job_id))
     initial = recovery_registration(store, job, RecoveryDescriptor(
-        job_id=job.id, assignment_token="stale", state="started",
+        job_id=job.id, assignment_token="stale", state=state,
     ))
 
     class RejectedSocket(WaitingSocket):
@@ -1148,7 +1151,8 @@ async def test_recovery_rejection_is_returned_in_the_matching_registration_page(
                 if message.control or message.payload]
     reply, = business
     assert isinstance(reply, Registered)
-    assert reply.recoveries == [RecoveryDecision(job_id=job.id, assignment_token="stale", action="reject")]
+    expected = RecoveryDecision(job_id=job.id, assignment_token="stale", action="reject")
+    assert reply.recoveries == ([expected] if state == "received" else [])
     assert required(store.jobs.get_job(job.id)).state is JobState.DONE
 
 
@@ -1193,31 +1197,31 @@ async def test_silent_job_redelivers_once_without_disrupting_active_sibling(
             assert store.jobs.get_job(job.id).started_at is not None
             assert store.jobs.get_job(job.id).recovery_deadline is None
             assert sum(isinstance(i, ExecuteRequest) for c in cb.session.send.call_args_list for i in c.args[0].payload) == 1
-            return
-        await cb.poll()
-        requests = [i for c in cb.session.send.call_args_list for i in c.args[0].payload if isinstance(i, ExecuteRequest)]
-        assert [r.arguments.assignment_token for r in requests] == ["silent", "silent"]
-        assert requests[0].message_id == requests[1].message_id
-        deadline = store.jobs.get_job(job.id).recovery_deadline
-        assert deadline is not None
-        if outcome == "cancel":
-            # A running job might never acknowledge a probe. Stop must not wait for it.
-            with store.transaction() as tx:
-                tx.lock_workflow(job.flow_id)
-                tx.stops.request(job.flow_id)
-            await cb.poll()
-            assert cb.is_stopping(job.id)
-        elif outcome == "heartbeat":
-            heartbeat = Heartbeat(**message_header("epoch"), control="heartbeat", payload=[],
-                                  job_id=job.id, assignment_token="silent")
-            await cb.routes.route(heartbeat).run()
-            assert store.jobs.get_job(job.id).recovery_deadline is None
         else:
-            store._db._clock = lambda: deadline
-            assert store.assignments.heartbeat_assignment(sibling.id, "worker-1", "live", "epoch")
             await cb.poll()
-            store.assignments.sweep_expired_assignments()
-            assert store.flows.get_flow(job.flow_id).state is FlowState.BLOCKED
+            requests = [i for c in cb.session.send.call_args_list for i in c.args[0].payload if isinstance(i, ExecuteRequest)]
+            assert [r.arguments.assignment_token for r in requests] == ["silent", "silent"]
+            assert requests[0].message_id == requests[1].message_id
+            deadline = store.jobs.get_job(job.id).recovery_deadline
+            assert deadline is not None
+            if outcome == "cancel":
+                # A running job might never acknowledge a probe. Stop must not wait for it.
+                with store.transaction() as tx:
+                    tx.lock_workflow(job.flow_id)
+                    tx.stops.request(job.flow_id)
+                await cb.poll()
+                assert cb.is_stopping(job.id)
+            elif outcome == "heartbeat":
+                heartbeat = Heartbeat(**message_header("epoch"), control="heartbeat", payload=[],
+                                      job_id=job.id, assignment_token="silent")
+                await cb.routes.route(heartbeat).run()
+                assert store.jobs.get_job(job.id).recovery_deadline is None
+            else:
+                store._db._clock = lambda: deadline
+                assert store.assignments.heartbeat_assignment(sibling.id, "worker-1", "live", "epoch")
+                await cb.poll()
+                store.assignments.sweep_expired_assignments()
+                assert store.flows.get_flow(job.flow_id).state is FlowState.BLOCKED
         assert store.flows.get_flow(sibling.flow_id).state is FlowState.RUNNING
         assert store.jobs.get_job(sibling.id).recovery_deadline is None
     finally:

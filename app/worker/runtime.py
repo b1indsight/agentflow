@@ -323,10 +323,22 @@ class WorkerRuntime:
             raise WorkerProtocolError("execution journal is missing")
         return execution
 
-    def missing_stop(self, fence: StopFence) -> MissingExecution:
+    def stop_target(self, fence: StopFence) -> WorkerExecution | MissingExecution:
+        """A missing successor journal cannot release an earlier writer's workspace."""
+        execution = self.lookup_execution(fence.job_id, fence.assignment_token)
         owner = self.executions.get(fence.flow_id)
-        if owner is not None and owner.state.assignment is not None and owner.state.assignment.job_id == fence.job_id:
-            raise ExecutionStateError("accepted assignment lost its journal")
+        if execution is not None:
+            if execution is not owner:
+                raise WorkerProtocolError("stop does not match the execution Flow")
+            record = execution.state.load()
+            if record is not None and record.writer_unconfirmed:
+                raise UnconfirmedWriter("execution may still own the workspace")
+            return execution
+        if owner is not None:
+            if owner.state.assignment is not None and owner.state.assignment.job_id == fence.job_id:
+                raise ExecutionStateError("accepted assignment lost its journal")
+            if owner.may_modify_workspace():
+                raise UnconfirmedWriter("previous execution may still own the workspace")
         return MissingExecution(**fence.model_dump(), outcome="not_received")
 
     def receive(self, assignment: AssignmentArguments) -> WorkerExecution:

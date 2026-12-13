@@ -241,7 +241,8 @@ async def test_bad_cursor_returns_correlated_query_error(tmp_path):
         await asyncio.gather(running, return_exceptions=True)
 
 
-async def test_registered_rejection_releases_only_the_reported_unstarted_assignment(tmp_path):
+@pytest.mark.parametrize("invalid_tail", [False, True])
+async def test_registered_rejection_releases_only_the_reported_unstarted_assignment(tmp_path, invalid_tail):
     state = ExecutionState(tmp_path, 3)
     owner = WorkerExecution(worker_id="worker", executor=SimpleNamespace(), state=state)
     work = _assignment()
@@ -256,6 +257,13 @@ async def test_registered_rejection_releases_only_the_reported_unstarted_assignm
         reply.recoveries = [RecoveryDecision(
             job_id=work.job_id, assignment_token=work.assignment_token, action="reject",
         )]
+        if invalid_tail:
+            reply.recoveries.append(reply.recoveries[0])
+            await connection.incoming.put(reply.model_dump_json())
+            with pytest.raises(WorkerProtocolError, match="unexpected recovery decision"):
+                await asyncio.wait_for(running, 1)
+            assert not state.load().acknowledged and state.assignment == work
+            return
         await connection.incoming.put(reply.model_dump_json())
         async with asyncio.timeout(1):
             while not client._connected:
@@ -434,7 +442,7 @@ async def test_lost_executor_persists_failure_and_replays_without_relaunch(tmp_p
     state = ExecutionState(tmp_path, 3)
     state.record_received(work)
     state.record_started()
-    for first in (True, False):
+    for _ in range(2):
         owner = WorkerExecution(worker_id="worker", executor=SimpleNamespace(), state=ExecutionState(tmp_path, 3))
         client = await worker_runtime(worker_token="test", execution=owner)
         connection = Connection()
@@ -442,13 +450,8 @@ async def test_lost_executor_persists_failure_and_replays_without_relaunch(tmp_p
         try:
             request = await connection.receive_message()
             reply = registered(epoch="new")
-            if first:
-                assert request.recoveries[0].state == "started"
-                reply.recoveries = [RecoveryDecision(
-                    job_id=work.job_id, assignment_token=work.assignment_token, action="fail",
-                )]
-            else:
-                assert not request.recoveries and request.receipts[0].job_id == work.job_id
+            assert not request.recoveries and request.receipts[0].job_id == work.job_id
+            assert request.unconfirmed_writers == [work.flow_id]
             await connection.incoming.put(reply.model_dump_json())
             result, accept = (await connection.receive_message()).payload
             assert isinstance(result, ExecuteResult) and "executor" in result.error
@@ -474,13 +477,16 @@ async def test_unconfirmed_writer_does_not_interrupt_sibling_messages(tmp_path):
     connection = Connection()
     running = asyncio.create_task(run_worker(client, connection))
     try:
-        await connection.receive_message()
+        assert (await connection.receive_message()).unconfirmed_writers == [work.flow_id]
         await connection.incoming.put(registered(epoch="new").model_dump_json())
         fence = StopFence(job_id=work.job_id, flow_id=3, assignment_token=work.assignment_token, request_id="stop")
         stop = StopExecution(**call_header(stop_call_id(fence)), method="worker.stop", arguments=fence)
         await connection.incoming.put(server_message(stop, epoch="new").model_dump_json())
         retry = work.model_copy(update={"job_id": 7, "assignment_token": "retry"})
         await connection.incoming.put(assignment_message(retry, epoch="new").model_dump_json())
+        cancel = fence.model_copy(update={"job_id": 7, "assignment_token": "retry", "request_id": "cancel"})
+        cancel_call = StopExecution(**call_header(stop_call_id(cancel)), method="worker.stop", arguments=cancel)
+        await connection.incoming.put(server_message(cancel_call, epoch="new").model_dump_json())
         query = ConversationQuery(
             **call_header(), method="worker.history", arguments=HistoryArguments(session_id=SESSION),
         )

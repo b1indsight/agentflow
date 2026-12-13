@@ -119,7 +119,8 @@ class ServerCallbacks:
         self._recovery_required = False
 
     def occupied_flows(self) -> set[tuple[str, str, int]]:
-        return {(self.worker_id, self.epoch, flow) for flow in self.dispatch.flows if flow is not None}
+        occupied = self.dispatch.flows.keys() | self.registration.unconfirmed_writers
+        return {(self.worker_id, self.epoch, flow) for flow in occupied if flow is not None}
 
     @property
     def epoch(self) -> str:
@@ -209,7 +210,8 @@ class ServerCallbacks:
             return
         # Wait for the last page before sending stops. A later page may still
         # report that the original executor is gone.
-        pending = self.stops.pending_for_worker(self.worker_id) if self.register.execute else []
+        needs_stops = self.register.execute and (page.inventory_complete or page.recoveries)
+        pending = self.stops.pending_for_worker(self.worker_id) if needs_stops else []
         if page.inventory_complete:
             for stop in pending:
                 await self._begin_stop(stop)
@@ -243,9 +245,9 @@ class ServerCallbacks:
 
     def _redeliver(self, entry: Execution, *, silent: bool = False) -> None:
         """Resend the original claim unless the Flow is waiting on a receipt or a lost executor."""
-        if entry.stop is not None or self.registration.waiting_for_ack(entry.flow_id):
+        if entry.stop is not None or self.registration.blocks_dispatch(entry.flow_id):
             return
-        if not silent and (entry.job is not None or self.registration.lost_executor(entry.job_id, entry.token)):
+        if not silent and (entry.job is not None or self.registration.interrupted_archive(entry.job_id, entry.token)):
             return
         received = not silent and self.registration.received(entry.job_id, entry.token)
         job = self.assignments.reopen_dispatch(
@@ -263,7 +265,7 @@ class ServerCallbacks:
             try:
                 self.coordinator.claim_executions(
                     self.worker_id, self.epoch, self.heartbeat_interval, self.dispatch.waiting_jobs, self.dispatch.add,
-                    self.session.wake,
+                    self.session.wake, unconfirmed_writers=self.registration.unconfirmed_writers,
                 )
             except PreparationStale as error:
                 raise ProtocolViolation(str(error)) from error
@@ -293,7 +295,7 @@ class ServerCallbacks:
 
     async def _begin_pending_stops(self, traffic: tuple[int, str] | None = None) -> None:
         """A live executor can acknowledge redelivery with ordinary traffic."""
-        if not self.register.execute:
+        if not self.registered or not self.register.execute:
             return
         for stop in self.stops.pending_for_worker(self.worker_id):
             entry = self.dispatch.executions.get((stop.job_id, stop.assignment_token))
@@ -309,7 +311,7 @@ class ServerCallbacks:
             return
         # A restarted worker cannot attest that the previous process stopped.
         # Keep that Flow reserved without repeatedly disconnecting its siblings.
-        if (self.registration.lost_executor(intent.job_id, intent.assignment_token)
+        if (self.registration.interrupted_archive(intent.job_id, intent.assignment_token)
                 and not self.matches_current(intent.job_id, intent.assignment_token)):
             return
         for entry in list(self.dispatch.flows.get(intent.flow_id, ())):
@@ -318,6 +320,9 @@ class ServerCallbacks:
                 self.assignments.requeue_assignment(entry.job_id, self.worker_id, entry.token, self.epoch)
         self.dispatch.stopping(intent)
         await self.coordinator.close_claims(self.worker_id, self.epoch, flow_id=intent.flow_id)
+        # Retain the fence, but there can be no stop receipt until a later boot.
+        if intent.flow_id in self.registration.unconfirmed_writers:
+            return
         fence = intent.fence()
         stop = StopExecution(**call_header(stop_call_id(fence)), method="worker.stop", arguments=fence)
         self.routes.expect_reply(stop, StopResult, self.on_stopped)
@@ -352,7 +357,8 @@ class ServerCallbacks:
         if self.worker_jobs.reply_deadline is not None:
             until = min(until, self.worker_jobs.reply_deadline)
         active = self.inference_slot.current or any(
-            e.stop is not None or (e.job is not None and e.inputs is None) for e in self.dispatch.executions.values()
+            e.stop is not None or (e.job is not None and e.inputs is None)
+            for e in self.dispatch.executions.values() if e.flow_id not in self.registration.unconfirmed_writers
         )
         self.session.set_receive_timeout(self.heartbeat_timeout if active else None)
         return until
@@ -376,7 +382,7 @@ class ServerCallbacks:
                 continue
             if isinstance(head, InferenceRequest):
                 continue  # Its running slot handles replies and cancellation.
-            if head.inputs is None or head.stop is not None or self.registration.waiting_for_ack(head.flow_id):
+            if head.inputs is None or head.stop is not None or self.registration.blocks_dispatch(head.flow_id):
                 continue
             assert head.job is not None
             inputs = head.inputs
@@ -488,7 +494,7 @@ class ServerCallbacks:
         entry = self.dispatch.executions.get((job_id, token))
         if entry is None or not entry.reconnecting or entry.stop is not None:
             return False
-        if entry.job is None and self.registration.lost_executor(job_id, token):
+        if entry.job is None and self.registration.interrupted_archive(job_id, token):
             return False
         job = job or self.jobs.get_job(job_id)
         if job is None or job.assignment_token != token or job.assigned_worker_id != self.worker_id:
@@ -788,30 +794,21 @@ class ServerCallbacks:
         job = self.jobs.get_job(job_id)
         if (job is None or not job.uses_workspace or job.assigned_worker_id != self.worker_id
                 or job.assignment_token != token):
-            return RecoveryDecision(job_id=job_id, assignment_token=token, action="reject")
-        if recovery.state == "received":
-            # Unsent claims were already requeued when the connection opened.
-            if (job.state in {JobState.DONE, JobState.FAILED} and job.started_at is None
-                    and (job.dispatch_authorized_at is None or (
-                        job.result_applied_at is not None and (job.result_payload or {}).get("source") == "control"
-                    ))):
-                return RecoveryDecision(job_id=job_id, assignment_token=token, action="reject")
-            # The final page reconciles unstarted dispatches after all stop fences are known.
-            return None
-        if (recovery.state == "started" and job.kind is not JobKind.ARCHIVE
-                and (job_id, token) in self.dispatch.executions
-                and job.result_received_at is None
-                and (job.dispatch_authorized_at is not None or job.started_at is not None)
-                and self.assignments.assignment_active(job_id, self.worker_id, token, self.epoch)):
-            # The durable journal proves the original invocation even if Started was lost.
-            if job.started_at is None:
-                self._start_assignment(job, token)
+            job = None
+        if recovery.state == "archive":
+            # Reject would discard unstarted work. A started archive must retain its evidence.
+            if (job is None or job.kind is not JobKind.ARCHIVE
+                    or not self.assignments.resume_assignment(job_id, self.worker_id, token, self.epoch)):
+                return None
             self.dispatch.add(job)
-            return RecoveryDecision(job_id=job_id, assignment_token=token, action="fail")
-        if recovery.state != "archive" or job.kind is not JobKind.ARCHIVE:
-            logger.warning("retaining job {}: original executor exit cannot be confirmed", job_id)
-            return None
-        if not self.assignments.resume_assignment(job_id, self.worker_id, token, self.epoch):
+            return RecoveryDecision(job_id=job_id, assignment_token=token, action="resume")
+
+        # Unsent claims were requeued on open. Only stale or retired received journals may be cleared.
+        if job is None or (
+            job.state in {JobState.DONE, JobState.FAILED} and job.started_at is None
+            and (job.dispatch_authorized_at is None or (
+                job.result_applied_at is not None and (job.result_payload or {}).get("source") == "control"
+            ))
+        ):
             return RecoveryDecision(job_id=job_id, assignment_token=token, action="reject")
-        self.dispatch.add(job)
-        return RecoveryDecision(job_id=job_id, assignment_token=token, action="resume")
+        return None

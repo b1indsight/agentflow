@@ -91,6 +91,19 @@ def test_demand_never_claims_without_registered_inventory(store: Store) -> None:
     assert required(store.flows.get_flow_execution(job.required_flow_id)).workspace == item.workspace
 
 
+def test_unconfirmed_writer_holds_only_its_flow_until_new_registration(store: Store) -> None:
+    connect(store, "a")
+    provision(store, "a")
+    provision(store, "a", 1)
+    held = queued(store)
+    sibling = queued(store, 2)
+    blocked = {("a", "epoch", held.required_flow_id)}
+    assert required(store.assignments.assign_job("a", "live", "epoch", blocked_flows=blocked)).id == sibling.id
+    assert store.assignments.assign_job("a", "blocked", "epoch", blocked_flows=blocked) is None
+    assert required(store.jobs.get_job(held.id)).state is JobState.QUEUED
+    assert claim(store).id == held.id
+
+
 def test_agent_capability_filters_provisioning_and_claims(store: Store) -> None:
     connect(store, "legacy")
     connect(store, "a", allowed=["codex", "amp"])

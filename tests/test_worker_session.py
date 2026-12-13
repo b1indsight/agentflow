@@ -173,8 +173,10 @@ def test_interrupted_flow_write_does_not_change_other_flow(
     restarted = ExecutionState(tmp_path, 4)
     restarted.record_received(_assignment(job_id=6, flow_id=4))
     restarted.record_started()
-    recovery = ExecutionState(tmp_path, 4).recovery()
-    assert recovery is not None and recovery.job_id == 6
+    recovered = ExecutionState(tmp_path, 4)
+    assert recovered.recovery() is None
+    record = recovered.load()
+    assert record is not None and record.job_id == 6 and record.state == "failed"
 
 
 async def test_owner_reuses_tool_future_and_matches_original_item(tmp_path: Path) -> None:

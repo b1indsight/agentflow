@@ -8,7 +8,7 @@
 
 ## Unreleased
 
-- Worker 重连后，运行中的任务直接继续通信，已完成的任务主动补发结果或停止回执。控制端按 Flow 独立核对执行状态。控制端和 Worker 需一起升级至协议 v47，无需数据库迁移。
+- Worker 重连后，运行中的任务直接继续通信，已完成的任务主动补发结果或停止回执。普通执行器丢失时，Worker 直接上报失败。可能仍有进程写入的 Flow 暂停派发和工作区交接，其他 Flow 可继续。控制端和 Worker 需一起升级至协议 v51，Worker SQLite 自动升级至 v5。
 
 - 任何 Agent Worker（含仅执行推理的原生 Worker）承接推理任务时，优先跟随 Flow 当前 Attempt 的 `coding_agent` 并使用对应后端的工具模型与推理强度设置；仅在缺少该 `coding_agent` 或本机未授权时回退到排名第一的后端。启动分支命名与可选 Skill 选择统一迁入工作区只读 `ASK` 作业（`INITIAL → ASK → CODING`）：Worker 在 `INITIAL` 阶段前置链接常驻 Skill 并持久化固定本地快照引用，`ASK` 阶段在目标工作区原地以工具模型（不附带推送凭据与 MCP）完成命名与可选 Skill 本地建链（已有分支保留原标题与分支，且无可选 Skill 时零模型调用短路），`CODING` 阶段不再安装 Skill。控制端与 Worker 需一起升级到协议 v46，无需数据库迁移。
 

@@ -172,7 +172,8 @@ class WorkerExecution:
     def recovery(self) -> RecoveryDescriptor | None:
         """Report durable evidence only after retrying any unpersisted completed result."""
         self._collect_finished()
-        if self.stopping or self.lease() is not None:
+        if (self._execution is not None or self._cancel_requested
+                or self._stop_task is not None or self._shutdown_task is not None):
             return None
         return self.state.recovery()
 
@@ -197,9 +198,6 @@ class WorkerExecution:
         if (self._execution is not None or self._cancel_requested
                 or self._stop_task is not None or self._shutdown_task is not None):
             raise WorkerProtocolError("cannot restart an owned execution")
-        if message.action == "fail":
-            self.state.record_lost_executor()
-            return
         self._launch(self.state.resume_archive())
 
     def lease(self) -> AssignmentArguments | None:

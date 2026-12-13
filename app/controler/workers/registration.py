@@ -12,6 +12,7 @@ class WorkerRegistration:
     def __init__(self, database: Database, worker_id: str, register: Register, epoch: str) -> None:
         self.workers = WorkerStore(database)
         self.worker_id, self.register, self.epoch = worker_id, register, epoch
+        self.unconfirmed_writers: set[int] = set()
         self.receipts: dict[int, FlowReceipt] = {}
         self._seen_workspaces: set[str] = set()
         self._seen_recoveries: dict[int, RecoveryDescriptor] = {}
@@ -27,7 +28,7 @@ class WorkerRegistration:
 
     def record_page(self, page: InventoryPage) -> None:
         """Check the whole page before acting on any interrupted assignment."""
-        if (page.recoveries or page.receipts) and (self.ready or not self.register.execute):
+        if (page.recoveries or page.receipts or page.unconfirmed_writers) and (self.ready or not self.register.execute):
             raise ProtocolViolation("recovery requires an executing worker during registration")
         for item in page.inventory:
             if not self.ready:
@@ -37,6 +38,7 @@ class WorkerRegistration:
             if not self.workers.report_workspace(self.worker_id, self.epoch, item):
                 raise ProtocolViolation("inventory conflicts with workspace ownership")
 
+        self.unconfirmed_writers.update(page.unconfirmed_writers)
         for receipt in page.receipts:
             if receipt.flow_id in self.receipts:
                 raise ProtocolViolation("duplicate Flow receipt in registration")
@@ -47,8 +49,8 @@ class WorkerRegistration:
                 raise ProtocolViolation("duplicate execution in registration")
             self._seen_recoveries[recovery.job_id] = recovery
 
-    def waiting_for_ack(self, flow_id: int) -> bool:
-        return flow_id in self.receipts
+    def blocks_dispatch(self, flow_id: int) -> bool:
+        return flow_id in self.receipts or flow_id in self.unconfirmed_writers
 
     def finish(self) -> None:
         """Check the complete inventory and publish capabilities for this epoch."""
@@ -62,9 +64,9 @@ class WorkerRegistration:
         recovery = self._seen_recoveries.get(job_id)
         return recovery is not None and recovery.assignment_token == token and recovery.state == "received"
 
-    def lost_executor(self, job_id: int, token: str) -> bool:
+    def interrupted_archive(self, job_id: int, token: str) -> bool:
         recovery = self._seen_recoveries.get(job_id)
-        return recovery is not None and recovery.assignment_token == token and recovery.state in ("started", "archive")
+        return recovery is not None and recovery.assignment_token == token and recovery.state == "archive"
 
     def reported_at_registration(self, workspace: str) -> bool:
         return workspace in self._seen_workspaces

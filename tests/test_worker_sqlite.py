@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from app.contracts.protocol import (
+    Failed,
     HistoricalArchiveResult,
     Succeeded,
 )
@@ -170,7 +171,9 @@ def test_upgrade_keeps_acknowledged_lost_writer_until_host_reboot(tmp_path, monk
     state = ExecutionState(tmp_path, 3)
     state.record_received(_assignment())
     state.record_started()
-    state.record_lost_executor()
+    state.record_terminal(Failed(
+        job_id=5, assignment_token="assignment-1", error="Worker lost the executor before it returned a result",
+    ))
     state.acknowledge(5, JobState.FAILED)
     with transaction(tmp_path, write=True) as db:
         db.execute("ALTER TABLE executions DROP COLUMN writer_boot")
@@ -183,3 +186,23 @@ def test_upgrade_keeps_acknowledged_lost_writer_until_host_reboot(tmp_path, monk
     monkeypatch.setattr("app.worker.state.record.host_boot_id", lambda: "b" * 32)
     assert not state.load().writer_unconfirmed
     assert state.record_received(_assignment(job_id=6)).job_id == 6
+
+
+def test_imported_started_journal_can_prove_exit_after_reboot(tmp_path, monkeypatch):
+    source = tmp_path / "source"
+    source.mkdir()
+    state = ExecutionState(source, 3)
+    state.record_received(_assignment())
+    journal = state.record_started().model_dump(mode="json", exclude={"writer_boot"})
+    stat = tmp_path.stat()
+    journal["root_identity"] = [str(tmp_path.resolve()), stat.st_dev, stat.st_ino]
+    (tmp_path / "journals").mkdir()
+    (tmp_path / "journals/flow-3.json").write_text(json.dumps(journal))
+    monkeypatch.setattr("app.worker.state.execution.host_boot_id", lambda: "a" * 32)
+    monkeypatch.setattr("app.worker.state.record.host_boot_id", lambda: "a" * 32)
+    migrate(tmp_path)
+    imported = ExecutionState(tmp_path, 3)
+    imported.record_lost_executor()
+    assert imported.load().writer_unconfirmed
+    monkeypatch.setattr("app.worker.state.record.host_boot_id", lambda: "b" * 32)
+    assert not imported.load().writer_unconfirmed

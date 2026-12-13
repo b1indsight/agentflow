@@ -5,7 +5,7 @@ import asyncio
 import pytest
 from pydantic import SecretStr
 
-from app.contracts.protocol import RecoveryDecision, StopFence
+from app.contracts.protocol import StopFence
 from app.domain.models import JobState
 from app.worker.config import WorkerSettings
 from app.worker.execution.lifecycle import WorkerProtocolError
@@ -110,11 +110,13 @@ async def test_failed_lost_executor_keeps_workspace_fenced_after_ack(tmp_path):
     runtime.receive(work).state.record_started()
     restarted, _ = await runtime_at(tmp_path)
     owner = restarted.executions[1]
-    owner.apply_recovery(RecoveryDecision(job_id=1, assignment_token="token-1", action="fail"))
+    assert owner.recovery() is None
     owner.state.acknowledge(1, JobState.FAILED)
     recovered, _ = await runtime_at(tmp_path)
     owner = recovered.executions[1]
     assert owner.may_modify_workspace()
+    with pytest.raises(WorkerProtocolError, match="Flow"):
+        recovered.stop_target(StopFence(request_id="stop", flow_id=2, job_id=1, assignment_token="token-1"))
     with pytest.raises(WorkerProtocolError, match="ownership is unknown"):
         await owner.stop(StopFence(request_id="stop", flow_id=1, job_id=1, assignment_token="token-1"))
     assert owner.state.load().stopped is None

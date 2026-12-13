@@ -198,7 +198,7 @@ class AssignmentStore(Repository):
             assignments = AssignmentStore(tx)
             if slot == "infer":
                 return assignments._assign_inference(worker_id, token, connection_epoch, blocked_flows)
-            return assignments._assign_coding(worker_id, token, connection_epoch, now)
+            return assignments._assign_coding(worker_id, token, connection_epoch, now, blocked_flows)
 
     def _assign_inference(self, worker_id: str, token: str, connection_epoch: str, blocked_flows: AbstractSet[tuple[str, str, int]]) -> Job | None:
         """Offer each due call to its preferred ready worker; claim when that is the caller."""
@@ -240,7 +240,10 @@ class AssignmentStore(Repository):
                 )
         return None
 
-    def _assign_coding(self, worker_id: str, token: str, connection_epoch: str, now: datetime) -> Job | None:
+    def _assign_coding(
+        self, worker_id: str, token: str, connection_epoch: str, now: datetime,
+        blocked_flows: AbstractSet[tuple[str, str, int]],
+    ) -> Job | None:
         """Claim the oldest eligible job for a workspace this worker holds or may bind."""
         with self._db.connection() as connection:
             selection = (
@@ -266,6 +269,8 @@ class AssignmentStore(Repository):
                 selection + " ORDER BY j.created_at,j.id,slot.workspace", (worker_id, connection_epoch, now),
             ).fetchall()
             for candidate in coding_candidates:
+                if (worker_id, connection_epoch, candidate["flow_id"]) in blocked_flows:
+                    continue
                 # Lock Flow explicitly before job, and re-evaluate after any competing claim.
                 flow = connection.cursor(row_factory=class_row(Flow)).execute(
                     "SELECT * FROM flows WHERE id=%s FOR NO KEY UPDATE SKIP LOCKED",

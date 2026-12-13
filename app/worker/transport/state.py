@@ -32,6 +32,7 @@ from app.contracts.protocol import (
     InitialTaskResult,
     Inventory,
     InventoryPage,
+    MissingExecution,
     ProtocolError,
     ProvisionResult,
     Register,
@@ -171,6 +172,7 @@ class WorkerStateCallbacks:
             raise WorkerProtocolError("critical protocol payload rejected; recovery required")
 
     async def on_opened(self) -> None:
+        unconfirmed_writers = []
         receipts = []
         recoveries = []
         for flow_id, execution in list(self.runtime.executions.items()):
@@ -182,7 +184,10 @@ class WorkerStateCallbacks:
             record = execution.state.load()
             if record is None:
                 self.runtime.executions.pop(flow_id)
-            elif not record.acknowledged and (record.stopped is not None or record.state in ("succeeded", "failed")):
+                continue
+            if record.writer_unconfirmed:
+                unconfirmed_writers.append(flow_id)
+            if not record.acknowledged and (record.stopped is not None or record.state in ("succeeded", "failed")):
                 receipts.append(FlowReceipt(
                     flow_id=flow_id, job_id=record.job_id, assignment_token=record.assignment_token,
                 ))
@@ -202,16 +207,16 @@ class WorkerStateCallbacks:
                 inventory=inventory[start:start + MAX_PAYLOAD_ITEMS],
                 recoveries=[], inventory_complete=False,
             ))
-        # The receiver processes a page's inventory before its recovery descriptors.
-        self._pages[-1].recoveries = recoveries[:MAX_PAYLOAD_ITEMS]
-        self._pages[-1].receipts = receipts[:MAX_PAYLOAD_ITEMS]
-        for start in range(MAX_PAYLOAD_ITEMS, max(len(recoveries), len(receipts)), MAX_PAYLOAD_ITEMS):
-            self._pages.append(InventoryPage(
-                inventory=[],
-                recoveries=recoveries[start:start + MAX_PAYLOAD_ITEMS],
-                receipts=receipts[start:start + MAX_PAYLOAD_ITEMS],
-                inventory_complete=False,
-            ))
+        # The last workspace page can also carry the first batch of journal evidence.
+        count = max(len(recoveries), len(receipts), len(unconfirmed_writers))
+        for start in range(0, count, MAX_PAYLOAD_ITEMS):
+            if start:
+                self._pages.append(InventoryPage(inventory=[], recoveries=[], inventory_complete=False))
+            page = self._pages[-1]
+            batch = slice(start, start + MAX_PAYLOAD_ITEMS)
+            page.recoveries = recoveries[batch]
+            page.receipts = receipts[batch]
+            page.unconfirmed_writers = unconfirmed_writers[batch]
         self._pages[-1].inventory_complete = True
         default = next(item for item in inventory if item.repository is None)
         register = Register(
@@ -262,13 +267,15 @@ class WorkerStateCallbacks:
             page = self._pages.popleft()
             if message.ready != page.inventory_complete:
                 raise WorkerProtocolError("registration reply does not match the inventory page")
-            requested = {(item.job_id, item.assignment_token) for item in page.recoveries}
+            allowed = {
+                (item.job_id, item.assignment_token): "resume" if item.state == "archive" else "reject"
+                for item in page.recoveries
+            }
             for decision in message.recoveries:
-                identity = decision.job_id, decision.assignment_token
-                if identity not in requested:
+                if allowed.pop((decision.job_id, decision.assignment_token), None) != decision.action:
                     raise WorkerProtocolError("unexpected recovery decision")
-                requested.remove(identity)
-                self.runtime.execution_for(*identity).apply_recovery(decision)
+            for decision in message.recoveries:
+                self.runtime.execution_for(decision.job_id, decision.assignment_token).apply_recovery(decision)
             if message.ready:
                 self.session.periodic(message.heartbeat_interval, self.heartbeat)
                 if self.runtime.settings.execute:
@@ -431,19 +438,18 @@ class WorkerStateCallbacks:
             raise WorkerProtocolError("stop invocation identity does not match its fence")
         assert message.connection_epoch is not None
         self._bind_epoch(message.connection_epoch)
-        execution = self.runtime.lookup_execution(call.arguments.job_id, call.arguments.assignment_token)
-        if execution is None:
-            receipt = self.runtime.missing_stop(call.arguments)
+        try:
+            execution = self.runtime.stop_target(call.arguments)
+        except UnconfirmedWriter:
+            logger.warning("stop {} waiting for previous workspace writers to exit", call.arguments.request_id)
+            return
+        if isinstance(execution, MissingExecution):
+            receipt = execution
             await self.session.send(WorkerMessage(
                 **message_header(self.session.epoch), control=None, payload=[StopResult(
                     **result_header(call.message_id, stop_receipt_id(receipt)), method="worker.stop", result=receipt,
                 )],
             ))
-            return
-        record = execution.state.load()
-        if record is not None and record.writer_unconfirmed:
-            # No truthful receipt exists. Keep the stop pending across reconnects.
-            logger.warning("stop {} waiting for previous workspace writers to exit", call.arguments.request_id)
             return
         pending = self.expected_stop.get(call.arguments.job_id)
         if pending is not None:

@@ -17,6 +17,7 @@ from app.contracts.protocol import (
     CodingResult,
     CodingTask,
     ExecuteRequest,
+    ExecuteResult,
     ExecutionStopped,
     Failed,
     FlowToolArguments,
@@ -295,9 +296,24 @@ async def test_restarted_worker_does_not_infer_stopped_from_absent_task(tmp_path
         execution=WorkerExecution(worker_id="w", executor=SimpleNamespace(), state=journal),
     )
     request = StopFence(job_id=1, flow_id=1, assignment_token="token", request_id="stop")
-    with pytest.raises(WorkerProtocolError, match="ownership is unknown"):
-        await run_worker(client, AckConnection(request))
-    assert journal.load().stopped is None
+    from tests.test_conversation_worker import Connection
+    from tests.wire import registered, server_message
+
+    connection = Connection()
+    running = asyncio.create_task(run_worker(client, connection))
+    try:
+        assert (await connection.receive_message()).unconfirmed_writers == [work.flow_id]
+        stop = StopExecution(**call_header(stop_call_id(request)), method="worker.stop", arguments=request)
+        await connection.incoming.put(server_message(stop, epoch="new").model_dump_json())
+        await connection.incoming.put(registered(epoch="new").model_dump_json())
+        # A premature stop cannot turn an executor failure into proof of cleanup.
+        payload = (await connection.receive_message()).payload
+        assert isinstance(payload[0], ExecuteResult)
+        assert not any(isinstance(item, StopResult) for item in payload)
+    finally:
+        running.cancel()
+        await asyncio.gather(running, return_exceptions=True)
+    assert journal.load().state == "failed" and journal.load().stopped is None
 
 
 @pytest.mark.parametrize("overflow", [False, True])

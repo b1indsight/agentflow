@@ -329,7 +329,7 @@ def test_mixed_control_ack_and_business_have_independent_identities() -> None:
         [terminal_item, accept, history], control="heartbeat", **IDENTITY, ack=True, ack_id="c" * 32
     )
     parsed = parse_worker_message(json.dumps(data))
-    assert PROTOCOL_VERSION == 50
+    assert PROTOCOL_VERSION == 51
     assert isinstance(parsed.payload[0], ExecuteResult)
     assert parsed.payload[0].terminal() == terminal
     assert isinstance(parsed.payload[1], AcceptResultRequest)
@@ -360,13 +360,15 @@ def test_register_recovery_and_registered_decisions_are_control_fields() -> None
         repo_workspace_limit=2,
         inventory=INVENTORY,
         inventory_complete=True,
-        recoveries=[{**IDENTITY, "state": "started"}],
+        recoveries=[{**IDENTITY, "state": "received"}],
         inference=None,
     )
     parsed = parse_worker_message(json.dumps(data))
     assert isinstance(parsed, Register) and len(parsed.recoveries) == 1
     assert parsed.allowed_coding_agents is None and "allowed_coding_agents" not in parsed.model_dump()
     assert parsed.payload == [] and parsed.inventory_complete
+    with pytest.raises(ValidationError):
+        parse_worker_message(json.dumps({**data, "recoveries": [{**IDENTITY, "state": "started"}]}))
     empty = parse_worker_message(json.dumps({**data, "recoveries": []}))
     assert isinstance(empty, Register) and empty.recoveries == empty.payload == []
     for payload in ([accept], [call("flow.open_pr", FLOW)]):
@@ -462,7 +464,7 @@ def test_infer_only_registration_cannot_claim_coding_recovery() -> None:
     for value in (None, "claude-code", 1):
         with pytest.raises(ValidationError):
             parse_worker_message(json.dumps({**data, "coding_agent": value}))
-    for fields in ({"recoveries": [{**IDENTITY, "state": "started"}]}, {"execute": "false"},
+    for fields in ({"recoveries": [{**IDENTITY, "state": "received"}]}, {"execute": "false"},
                    {"coding_agent": None, "allowed_coding_agents": ["codex"]},
                    {"coding_agent": "agy", "allowed_coding_agents": ["codex"]},
                    {"payload": [call("server.execution_started", IDENTITY)]}):

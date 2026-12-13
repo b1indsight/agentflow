@@ -243,14 +243,17 @@ async def test_failed_redelivery_can_settle_an_undelivered_request(store, pendin
     assert store.jobs.get_job(job.id).last_error == "redelivery failed"
 
 
-async def reconnect_revision(store, runtime, job, epoch, *, state="received"):
+async def reconnect_revision(store, runtime, job, epoch, *, lost=False):
     from app.communication.dispatch import Dispatcher
-    from app.contracts.protocol import RecoveryDescriptor
+    from app.contracts.protocol import FlowReceipt, RecoveryDescriptor
     from tests.test_worker_handler import recovery_registration
     from tests.worker_fixtures import server_callbacks
 
     callbacks = server_callbacks(runtime, "worker-a", epoch)
-    recovery = RecoveryDescriptor(job_id=job.id, assignment_token="token", state=state)
+    recovery = None if lost else RecoveryDescriptor(job_id=job.id, assignment_token="token", state="received")
+    if lost:
+        callbacks.register.unconfirmed_writers = [job.flow_id]
+        callbacks.register.receipts = [FlowReceipt(flow_id=job.flow_id, job_id=job.id, assignment_token="token")]
     page = recovery_registration(store, job, recovery)
     callbacks.register.workspace = page.workspace
     callbacks.register.inventory = page.inventory
@@ -1075,14 +1078,19 @@ async def test_exhausted_signing_after_lease_expiry_respects_started(
 
 
 async def test_lost_executor_counts_unreported_revision_once(store, pending_revision, server_runtime):
-    # The original Started and the subsequent fail decision can each be lost.
+    # Both the original Started and the ACK for the worker's failure may be lost.
+    from app.contracts.protocol import Failed
+    from tests.test_worker_handler import terminal_items
+    from tests.wire import worker_message
     flow, job, _, github, _ = pending_revision
     runtime = server_runtime(github=github)
     assert store.assignments.authorize_dispatch(job.id, "worker-a", "token", "epoch")
     for epoch in ("new", "again"):
-        cb = await reconnect_revision(store, runtime, job, epoch, state="started")
+        cb = await reconnect_revision(store, runtime, job, epoch, lost=True)
         try:
-            assert cb.session.send.await_args.args[0].recoveries[0].action == "fail"
+            assert not cb.session.send.await_args.args[0].recoveries
+            items = terminal_items(Failed(job_id=job.id, assignment_token="token", error="lost executor"))
+            await cb.routes.route(worker_message(*items, epoch=epoch)).run()
             assert store.jobs.get_job(job.id).started_at is not None
             assert store.attempts.get_attempt(flow.required_attempt_id).revision_cycles == 1
         finally:
