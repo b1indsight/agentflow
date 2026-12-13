@@ -1,13 +1,11 @@
 """One isolated bub completion; credentials never enter generic task or result models."""
 
-import asyncio
 import os
 import sys
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from loguru import logger
 from pydantic import BaseModel, Field, JsonValue, SecretStr
 
 from app.contracts.catalog import CatalogModel
@@ -21,6 +19,7 @@ from app.domain.inference_models import (
 from app.domain.json import strict_json
 from app.domain.models import CodingExecutionContext, CodingExecutionResult, SessionUnavailable
 from app.worker.coding_agent import AgentPrompt, CodingAgent
+from app.worker.execution.cli_process import run_cli_process
 
 
 class Completion(BaseModel, extra="forbid"):
@@ -29,10 +28,6 @@ class Completion(BaseModel, extra="forbid"):
     messages: list[InferenceMessage] = Field(min_length=1, max_length=64)
     output_schema: dict[str, JsonValue] | None
     max_output_bytes: int = Field(ge=0, le=MAX_OUTPUT_BYTES)
-
-
-class OutputLimitError(Exception):
-    pass
 
 
 class BubCodingAgent(CodingAgent):
@@ -101,32 +96,20 @@ class BubCodingAgent(CodingAgent):
             env["AGENTFLOW_JUDGE_API_BASE"] = self.api_base
         with TemporaryDirectory(prefix="agentflow-inference-", dir=cwd) as directory:
             env["BUB_HOME"] = directory
-            proc = await asyncio.create_subprocess_exec(
-                sys.executable, "-I", "-m", "app.worker.bub", env=env, cwd=directory,
-                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
+            # Bound concurrent pipes, allowing JSON escaping overhead on the answer envelope.
+            process = await run_cli_process(
+                [sys.executable, "-I", "-m", "app.worker.bub"], cwd=Path(directory), env=env,
+                input_data=request, max_stdout=MAX_OUTPUT_BYTES * 6 + 4096, max_stderr=16_000,
+                grace=0, start_new_session=False,
             )
-            try:
-                out = await _exchange(proc, request)
-            except TimeoutError:
-                return CodingExecutionResult(None, "", 124, failure_kind="timeout")
-            except OutputLimitError:
-                return CodingExecutionResult(None, "", 1, failure_kind="output_limit")
-            finally:
-                cleanup = asyncio.create_task(_reap(proc))
-                cancelled = False
-                while not cleanup.done():
-                    try:
-                        await asyncio.shield(cleanup)
-                    except asyncio.CancelledError:
-                        cancelled = True
-                cleanup.result()
-                if cancelled:
-                    raise asyncio.CancelledError
-        if proc.returncode != 0:
+        if process.timed_out:
+            return CodingExecutionResult(None, "", 124, failure_kind="timeout")
+        if process.overflow:
+            return CodingExecutionResult(None, "", 1, failure_kind="output_limit")
+        if process.exit_code != 0:
             return CodingExecutionResult(None, "", 1, failure_kind="backend_error")
         try:
-            data = strict_json(out)
+            data = strict_json(process.stdout)
             if isinstance(data, str) and data.strip():
                 return CodingExecutionResult(None, data, 0, model=self.model)
             failure = InferenceFailure.model_validate(data)
@@ -134,59 +117,3 @@ class BubCodingAgent(CodingAgent):
                                          retry_after_seconds=failure.retry_after_seconds)
         except ValueError:
             return CodingExecutionResult(None, "", 1, failure_kind="invalid_response")
-
-
-async def _reap(proc: asyncio.subprocess.Process) -> None:
-    """Kill and drain together: a paused pipe can block wait even after SIGKILL."""
-    if proc.returncode is None:
-        try:
-            proc.kill()
-        except ProcessLookupError:
-            pass
-    if proc.stdin is not None:
-        proc.stdin.close()
-
-    async def discard(stream: asyncio.StreamReader) -> None:
-        while await stream.read(8192):
-            pass
-
-    try:
-        async with asyncio.timeout(5):
-            await asyncio.gather(proc.wait(), *(discard(stream) for stream in
-                (proc.stdout, proc.stderr) if stream is not None))
-    except TimeoutError:
-        logger.warning("Inference cleanup exceeded its time limit after termination")
-
-
-async def _exchange(proc: asyncio.subprocess.Process, request: bytes) -> bytes:
-    """Bound concurrent pipes, allowing JSON escaping overhead on the answer envelope."""
-    async def read(stream: asyncio.StreamReader, limit: int) -> bytes:
-        chunks = bytearray()
-        while chunk := await stream.read(8192):
-            chunks.extend(chunk)
-            if len(chunks) > limit:
-                raise OutputLimitError
-        return bytes(chunks)
-
-    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
-
-    async def write() -> None:
-        assert proc.stdin is not None
-        try:
-            proc.stdin.write(request)
-            await proc.stdin.drain()
-            proc.stdin.close()
-            await proc.stdin.wait_closed()
-        except (BrokenPipeError, ConnectionResetError):
-            pass
-
-    stdout = asyncio.create_task(read(proc.stdout, MAX_OUTPUT_BYTES * 6 + 4096))
-    tasks = [stdout, asyncio.create_task(read(proc.stderr, 16_000)), asyncio.create_task(write())]
-    try:
-        await asyncio.gather(*tasks)
-        await proc.wait()
-        return stdout.result()
-    finally:
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)

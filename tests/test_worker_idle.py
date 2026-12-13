@@ -12,7 +12,7 @@ import pytest
 from app.worker.agy import AgyAgent
 from app.worker.amp import AmpCodingAgent
 from app.worker.codex import CodexAgent
-from app.worker.execution.idle import wait_for_inactivity
+from app.worker.execution.cli_process import wait_for_inactivity
 from tests.test_amp_driver import THREAD, stream
 
 
@@ -49,7 +49,6 @@ async def test_silent_cli_reports_timeout_even_after_process_exit(monkeypatch, t
     process.stderr.feed_data(b"last progress")
     monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=process))
     monkeypatch.setattr("app.worker.execution.cli_process.stop_process", AsyncMock())
-    monkeypatch.setattr("app.worker.codex.os.killpg", lambda *_args: None)
     agent = {"amp": AmpCodingAgent, "codex": CodexAgent, "agy": AgyAgent}[backend](trusted_host=True, timeout=0.01)
     session = {"amp": THREAD, "codex": "session-1", "agy": THREAD.replace("T-", "agy-")}[backend]
     result = await agent.resume(session, "task", cwd=tmp_path)

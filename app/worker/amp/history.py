@@ -27,7 +27,7 @@ from app.contracts.conversation import (
     HistoryQuery,
 )
 from app.worker.execution.history_file import MAX_PAGE, fit_history_item
-from app.worker.state.files import write_private_record
+from app.worker.state.database import write_private_record
 
 MAX_RECOVERY = 64 * 1024 * 1024
 Project = Callable[[dict[str, Any], str, tuple[str, ...]], tuple[list[HistoryItem], bool]]

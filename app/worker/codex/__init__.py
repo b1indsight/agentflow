@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
-import signal
 import tempfile
 from collections.abc import Mapping
 from io import BytesIO
@@ -22,30 +20,26 @@ from app.domain.models import (
     SessionUnavailable,
 )
 from app.worker.codex.history import CodexHistory
-from app.worker.coding_agent import AgentPrompt, CodingAgent, cli_prompt, resolve_session_file
+from app.worker.coding_agent import (
+    AgentPrompt,
+    CliCodingAgent,
+    cli_prompt,
+    mcp_endpoint,
+    redact_execution_result,
+    resolve_session_file,
+)
+from app.worker.execution.cli_process import run_cli_process
 from app.worker.execution.credentials import (
+    agent_environment,
     credential_values,
-    git_credential_environment,
-    inherited_agent_environment,
-    redact_agent_text,
+    github_environment,
+    write_images,
 )
-from app.worker.execution.gh import github_environment
-from app.worker.execution.idle import wait_for_inactivity
-from app.worker.execution.input_images import write_images
-from app.worker.execution.permissions import (
-    FULL_ACCESS,
-    PermissionProfile,
-    require_supported_permissions,
-)
-from app.worker.execution.process_groups import process_groups, signal_groups
+from app.worker.execution.permissions import FULL_ACCESS, PermissionProfile
 from app.worker.model_catalog import read_model_catalog
-from app.worker.state.file_links import FileLinks
+from app.worker.state.database import FileLinks
 
 CODEX_BIN = "codex"
-
-
-class _OutputLimit(Exception):
-    pass
 
 
 def _codex_environment(
@@ -53,21 +47,12 @@ def _codex_environment(
     context: CodingExecutionContext | None = None,
 ) -> dict[str, str]:
     """Inherit native CLI/MCP configuration, then inject only current task capabilities."""
-
-    environment = inherited_agent_environment(os.environ if source is None else source)
-    if context is not None:
-        environment.update(git_credential_environment(context.github))
-        if context.mcp_token is not None:
-            environment["AGENTFLOW_MCP_TOKEN"] = context.mcp_token.get_secret_value()
-    return environment
+    return agent_environment(source, context)
 
 
 def _mcp_args(context: CodingExecutionContext | None) -> list[str]:
     """Replace saved flow MCP configuration with this run's capability or disable it."""
-    url = context.mcp_url if context is not None else None
-    token = context.mcp_token if context is not None else None
-    if (url is None) != (token is None):
-        raise ValueError("worker MCP requires an endpoint and scoped token together")
+    url, _ = mcp_endpoint(context)
     if url is None:
         return ["-c", 'mcp_servers.flow={url="http://127.0.0.1", enabled=false}']
     config = (
@@ -108,7 +93,7 @@ def _start_args(
     return args
 
 
-def _parse_thread_id(stdout: bytearray) -> str | None:
+def _parse_thread_id(stdout: bytes) -> str | None:
     for line in BytesIO(stdout):
         if not line.strip():
             continue
@@ -123,19 +108,20 @@ def _parse_thread_id(stdout: bytearray) -> str | None:
     return None
 
 
-class CodexAgent(CodingAgent):
+class CodexAgent(CliCodingAgent):
     """Adapt Codex coding requests and native history to the worker CodingAgent contract."""
 
     backend = "codex"
+    display_name = "Codex"
+    trusted_host_requirement = "Codex trusted-host full-access execution"
 
     def __init__(self, *, trusted_host: bool = False, timeout: float = 1200.0,
                  max_output_bytes: int = 8 * 1024 * 1024, permissions: PermissionProfile = FULL_ACCESS,
                  history_files: Path | None = None):
-        require_supported_permissions(permissions, agent="Codex")
-        self.permissions = permissions
-        self.trusted_host = trusted_host
-        self.timeout = timeout
-        self.max_output_bytes = max_output_bytes
+        super().__init__(
+            trusted_host=trusted_host, timeout=timeout,
+            max_output_bytes=max_output_bytes, permissions=permissions,
+        )
         self._history = CodexHistory(history_files=history_files)
 
     async def discover_models(self) -> list[CatalogModel]:
@@ -174,11 +160,7 @@ class CodexAgent(CodingAgent):
     ) -> CodingExecutionResult:
         """Supervise Codex's native stream and bounded final-message file."""
         prompt = cli_prompt(prompt)
-        if not self.trusted_host:
-            raise RuntimeError(
-                "Codex trusted-host full-access execution requires "
-                "AGENTFLOW_TRUSTED_HOST_EXECUTION=true"
-            )
+        self._require_trusted_host()
         if session_id is None:
             args = _start_args(prompt, cwd, trusted_host=self.trusted_host, context=context)
         else:
@@ -221,85 +203,21 @@ class CodexAgent(CodingAgent):
                 args += ["--output-schema", str(output_schema)]
 
             logger.info("codex run started: resume={} output_schema={}", session_id is not None, output_schema is not None)
-            proc = await asyncio.create_subprocess_exec(
-                *args,
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                env=environment,
-                cwd=cwd,
-                start_new_session=True,
+            process = await run_cli_process(
+                args, cwd=cwd, env=environment, timeout=self.timeout, timeout_kind="idle", grace=0,
             )
-            stdout, stderr = bytearray(), bytearray()
-            loop = asyncio.get_running_loop()
-            last_activity = loop.time()
-
-            async def read(stream: asyncio.StreamReader | None, buffer: bytearray) -> None:
-                nonlocal last_activity
-                assert stream is not None
-                while chunk := await stream.read(65536):
-                    last_activity = loop.time()
-                    available = 8 * 1024 * 1024 - len(buffer)
-                    buffer.extend(chunk[:available])
-                    if len(chunk) > available:
-                        raise _OutputLimit
-
-            tasks = [asyncio.create_task(read(proc.stdout, stdout)),
-                     asyncio.create_task(read(proc.stderr, stderr)),
-                     asyncio.create_task(proc.wait())]
-            io = asyncio.gather(*tasks)
-
-            async def cleanup() -> None:
-                # While the CLI is still alive, its shell may own a separate group.
-                groups = (await asyncio.to_thread(process_groups, proc.pid)
-                          if proc.returncode is None else {proc.pid})
-                signal_groups(groups, signal.SIGKILL)
-                for task in tasks:
-                    if not task.done():
-                        task.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
-                await asyncio.gather(io, return_exceptions=True)
-
-                async def discard(stream: asyncio.StreamReader | None) -> None:
-                    assert stream is not None
-                    while await stream.read(8192):
-                        pass
-
-                # As in the Amp backend, replace bounded readers with discard readers.
-                # Overflow can pause a pipe, so waiting for exit alone can never finish.
-                draining = asyncio.gather(proc.wait(), discard(proc.stdout), discard(proc.stderr))
-                try:
-                    await asyncio.wait_for(draining, timeout=5)
-                except TimeoutError:
-                    logger.warning("Codex cleanup exceeded its limit after termination; a descendant may hold a pipe")
-                finally:
-                    draining.cancel()
-                    await asyncio.gather(draining, return_exceptions=True)
-
-            try:
-                await wait_for_inactivity(io, timeout=self.timeout, last_activity=lambda: last_activity)
-            except (TimeoutError, _OutputLimit) as error:
-                sid = session_id or _parse_thread_id(stdout)
-                if isinstance(error, TimeoutError):
-                    timeout_detail = f"Codex: no new stdout/stderr for {self.timeout:g}s; execution timed out"
-                    logger.error(timeout_detail)
-                    return CodingExecutionResult(session_id=sid, last_message="", exit_code=124,
-                                                 failure_detail=timeout_detail, failure_kind="timeout")
+            if process.timed_out:
+                sid = session_id or _parse_thread_id(process.stdout)
+                timeout_detail = f"Codex: no new stdout/stderr for {self.timeout:g}s; execution timed out"
+                logger.error(timeout_detail)
+                return CodingExecutionResult(session_id=sid, last_message="", exit_code=124,
+                                             failure_detail=timeout_detail, failure_kind="timeout")
+            if process.overflow:
+                sid = session_id or _parse_thread_id(process.stdout)
                 return CodingExecutionResult(session_id=sid, last_message="", exit_code=1,
                     failure_detail="Codex execution output exceeded byte limit", failure_kind="output_limit")
-            finally:
-                stopping = asyncio.create_task(cleanup())
-                cancelled = False
-                while not stopping.done():
-                    try:
-                        await asyncio.shield(stopping)
-                    except asyncio.CancelledError:
-                        cancelled = True
-                stopping.result()
-                if cancelled:
-                    raise asyncio.CancelledError
 
-            sid = _parse_thread_id(stdout) or session_id
+            sid = _parse_thread_id(process.stdout) or session_id
             raw = b""
             if last_file.exists():
                 with last_file.open("rb") as stream:
@@ -308,19 +226,21 @@ class CodexAgent(CodingAgent):
             if len(raw) > max_output_bytes:
                 return CodingExecutionResult(session_id=sid, last_message="", exit_code=1,
                     failure_detail="Codex final answer exceeded byte limit", failure_kind="output_limit")
-            secrets = credential_values(environment)
-            last_message = redact_agent_text(raw.decode(), secrets)
-            detail = redact_agent_text(stderr.decode(errors="replace"), secrets) if proc.returncode else None
-            if proc.returncode != 0:
-                logger.error("codex exit={}", proc.returncode)
+            last_message = raw.decode()
+            stderr_text = process.stderr.decode(errors="replace") if process.exit_code else None
+            if process.exit_code != 0:
+                logger.error("codex exit={}", process.exit_code)
                 # Only a complete pre-execution rejection permits fallback. Generic errors or
                 # partial output may follow edits or a push and must not replay execution.
-                error_lines = stderr.decode(errors="replace").strip().splitlines()
-                if (session_id and not stdout.strip() and not last_message.strip() and error_lines
+                error_lines = (stderr_text or "").strip().splitlines()
+                if (session_id and not process.stdout.strip() and not last_message.strip() and error_lines
                         and error_lines[-1] == "Error: thread/resume: thread/resume failed: "
                         f"no rollout found for thread id {session_id} (code -32600)"):
                     raise SessionUnavailable("Codex rejected the saved session before execution")
-            return CodingExecutionResult(
-                session_id=sid, last_message=last_message, exit_code=proc.returncode or 0,
-                failure_detail=detail[-4000:] if detail else None, model=model,
+            return redact_execution_result(
+                CodingExecutionResult(
+                    session_id=sid, last_message=last_message, exit_code=process.exit_code,
+                    failure_detail=stderr_text, model=model,
+                ),
+                credential_values(environment),
             )

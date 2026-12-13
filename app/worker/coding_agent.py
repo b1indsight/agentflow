@@ -4,11 +4,12 @@ import asyncio
 import json
 import os
 import stat
+from collections.abc import Iterable
 from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import Protocol
+from typing import Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError
 
@@ -18,7 +19,13 @@ from app.contracts.files import MAX_FILE_BYTES, FileFailure
 from app.domain.inference_models import InferenceMessage
 from app.domain.json import strict_json
 from app.domain.models import CodingExecutionContext, CodingExecutionResult
-from app.worker.state.file_links import FileLinks
+from app.worker.execution.credentials import redact_agent_text
+from app.worker.execution.permissions import (
+    FULL_ACCESS,
+    PermissionProfile,
+    require_supported_permissions,
+)
+from app.worker.state.database import FileLinks
 
 type AgentPrompt = str | list[InferenceMessage]
 
@@ -224,3 +231,46 @@ class CodingAgent(Protocol):
             raise FileFailure("file_not_found") from None
         except (OSError, ValidationError):
             raise FileFailure("file_unreadable") from None
+
+
+def mcp_endpoint(context: CodingExecutionContext | None) -> tuple[str | None, str | None]:
+    """Return the scoped MCP endpoint/token pair, rejecting half-configured contexts."""
+    url = context.mcp_url if context is not None else None
+    token = context.mcp_token if context is not None else None
+    if (url is None) != (token is None):
+        raise ValueError("worker MCP requires an endpoint and scoped token together")
+    return url, token.get_secret_value() if token is not None else None
+
+
+def redact_execution_result(
+    result: CodingExecutionResult, secrets: Iterable[str],
+) -> CodingExecutionResult:
+    """Redact secrets from agent output and bound failure details to 4000 characters."""
+    result.last_message = redact_agent_text(result.last_message, secrets)
+    if result.failure_detail:
+        result.failure_detail = redact_agent_text(result.failure_detail, secrets)[-4000:]
+    return result
+
+
+class CliCodingAgent(CodingAgent):
+    """Shared initialization and trust-opt-in guard for native CLI coding agents."""
+
+    display_name: Literal["Codex", "Amp", "Agy"]
+    trusted_host_requirement: str
+    trusted_host: bool
+
+    def __init__(
+        self, *, trusted_host: bool = False, timeout: float = 1200.0,
+        max_output_bytes: int = 8 * 1024 * 1024, permissions: PermissionProfile = FULL_ACCESS,
+    ) -> None:
+        require_supported_permissions(permissions, agent=self.display_name)
+        self.permissions = permissions
+        self.trusted_host = trusted_host
+        self.timeout = timeout
+        self.max_output_bytes = max_output_bytes
+
+    def _require_trusted_host(self) -> None:
+        if not self.trusted_host:
+            raise RuntimeError(
+                f"{self.trusted_host_requirement} requires AGENTFLOW_TRUSTED_HOST_EXECUTION=true"
+            )

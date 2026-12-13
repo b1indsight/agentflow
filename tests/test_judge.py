@@ -216,11 +216,18 @@ async def test_timeout_and_cancellation_kill_and_reap_child(monkeypatch, error, 
     async def start(*args, **kwargs):
         return child
 
-    async def exchange(*args):
-        raise error
+    raised = False
+    original_wait = child.wait
 
+    async def wait():
+        nonlocal raised
+        if not raised:
+            raised = True
+            raise error
+        return await original_wait()
+
+    child.wait = wait
     monkeypatch.setattr(asyncio, "create_subprocess_exec", start)
-    monkeypatch.setattr("app.worker.bub._exchange", exchange)
     judge = judge_for(model="openai:test", api_key=SecretStr("fake"))
     if failure:
         with pytest.raises(InferenceError) as caught:

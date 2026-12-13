@@ -41,8 +41,7 @@ from app.domain.models import (
     utcnow,
 )
 from app.worker.coding_agent import CodingAgent
-from app.worker.execution.credentials import push_redactions
-from app.worker.execution.gh import require_gh
+from app.worker.execution.credentials import push_redactions, require_gh
 from app.worker.execution.prompts import (
     add_backend_instructions,
     build_initial_correction_prompt,
@@ -70,6 +69,20 @@ VCS_VERIFICATION_EXIT_CODE = 65
 CORRECTION_LIMIT = 1
 ASK_INPUT_LIMIT = 12_000
 PUSH_RENEWED = "Your push credential was renewed. Continue the original task."
+
+
+async def _head_snapshot(
+    workspace: Path, *, check_git: bool = True, check_jj: bool = True,
+) -> tuple[str | None, str | None]:
+    git_head = (
+        await _required_stdout("ask", "git", "rev-parse", "--verify", "HEAD", cwd=workspace)
+        if check_git and (workspace / ".git").exists() else None
+    )
+    jj_head = (
+        await _required_stdout("ask", "jj", "log", "-r", "@", "--no-graph", "-T", "commit_id", cwd=workspace)
+        if check_jj and (workspace / ".jj").exists() else None
+    )
+    return git_head, jj_head
 
 
 def _build_ask_request(
@@ -227,14 +240,7 @@ class WorkerExecutor:
             return AskResult()
 
         prompt, schema = _build_ask_request(task, candidates)
-        head_before = (
-            await _required_stdout("ask", "git", "rev-parse", "--verify", "HEAD", cwd=workspace)
-            if (workspace / ".git").exists() else None
-        )
-        jj_before = (
-            await _required_stdout("ask", "jj", "log", "-r", "@", "--no-graph", "-T", "commit_id", cwd=workspace)
-            if (workspace / ".jj").exists() else None
-        )
+        head_before, jj_before = await _head_snapshot(workspace)
         context = CodingExecutionContext(
             images=tuple(task.images),
             skill_dirs=skill_link_dirs(workspace, receipt),
@@ -253,14 +259,13 @@ class WorkerExecutor:
         if run.exit_code or run.failure_kind:
             raise VcsVerificationError("ask", run.failure_detail or "ask preparation failed")
         await require_idle_repository(workspace)
-        if head_before is not None:
-            head_after = await _required_stdout("ask", "git", "rev-parse", "--verify", "HEAD", cwd=workspace)
-            if head_after != head_before:
-                raise VcsVerificationError("ask", "ask preparation moved repository HEAD")
-        if jj_before is not None:
-            jj_after = await _required_stdout("ask", "jj", "log", "-r", "@", "--no-graph", "-T", "commit_id", cwd=workspace)
-            if jj_after != jj_before:
-                raise VcsVerificationError("ask", "ask preparation moved jj working copy")
+        head_after, jj_after = await _head_snapshot(
+            workspace, check_git=head_before is not None, check_jj=jj_before is not None,
+        )
+        if head_before is not None and head_after != head_before:
+            raise VcsVerificationError("ask", "ask preparation moved repository HEAD")
+        if jj_before is not None and jj_after != jj_before:
+            raise VcsVerificationError("ask", "ask preparation moved jj working copy")
 
         expected_keys: set[str] = set()
         if task.need_naming:

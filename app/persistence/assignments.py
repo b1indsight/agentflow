@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Iterator
 from collections.abc import Set as AbstractSet
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Literal
@@ -36,7 +38,7 @@ from app.domain.recovery_policy import (
     decide_job_recovery,
     decide_preparation_retry,
 )
-from app.persistence.database import LIVE_FLOW_SQL, Repository, required
+from app.persistence.database import LIVE_FLOW_SQL, Database, Repository, required
 from app.persistence.flows import AttemptStore, FlowStore
 from app.persistence.inference import InferenceStore
 from app.persistence.jobs import (
@@ -305,15 +307,39 @@ class AssignmentStore(Repository):
             raise ValueError("assignment lost its locked workspace generation")
         return required(assigned)
 
+    def _workspace_job(self, job_id: int) -> Job | None:
+        candidate = JobStore(self._db).get_job(job_id)
+        return candidate if candidate is not None and candidate.uses_workspace else None
+
+    @contextmanager
+    def _locked_workspace_job(self, job_id: int) -> Iterator[tuple[Database, Job] | None]:
+        candidate = self._workspace_job(job_id)
+        if candidate is None:
+            yield None
+            return
+        with self._db.transaction() as tx:
+            tx.lock_workflow(candidate.required_flow_id)
+            yield tx, candidate
+
+    def _accepts_assignment(self, job: Job, *, allow_closed_delivery: bool = True) -> bool:
+        flow = FlowStore(self._db).get_flow(job.required_flow_id)
+        delivery = AttemptStore(self._db).get_delivery(job.required_flow_id)
+        if flow is None or not flow.accepts(job.kind) or flow.current_attempt_id != job.attempt_id:
+            return False
+        if delivery is None:
+            return True
+        return not delivery.supersedes(job.kind) and (
+            allow_closed_delivery or delivery.state is not DeliveryState.CLOSED
+        )
+
     def start_assignment(
         self, job_id: int, attempt_id: int, worker_id: str, token: str, connection_epoch: str = "",
     ) -> bool:
         now = self._db.now()
-        candidate = JobStore(self._db).get_job(job_id)
-        if candidate is None or not candidate.uses_workspace:
-            return False
-        with self._db.transaction() as tx:
-            tx.lock_workflow(candidate.required_flow_id)
+        with self._locked_workspace_job(job_id) as locked:
+            if locked is None:
+                return False
+            tx, candidate = locked
             job = tx.one(
                 f"SELECT flow_id,kind,workspace,generation FROM jobs WHERE {_ACTIVE_ASSIGNMENT}"
                 f" AND attempt_id=%s AND kind<>'inference' AND started_at IS NULL AND {_ASSIGNMENT_FLOW} FOR UPDATE",
@@ -365,11 +391,10 @@ class AssignmentStore(Repository):
     ) -> bool:
         """Resume started work, including a frozen archive whose Started message was lost."""
         now = self._db.now()
-        candidate = JobStore(self._db).get_job(job_id)
-        if candidate is None or not candidate.uses_workspace:
-            return False
-        with self._db.transaction() as tx:
-            tx.lock_workflow(candidate.required_flow_id)
+        with self._locked_workspace_job(job_id) as locked:
+            if locked is None:
+                return False
+            tx, _ = locked
             # Recover a lost Started only against the complete frozen ArchiveTask identity.
             resumed = tx.exec(
                 "UPDATE jobs SET recovery_deadline=NULL, heartbeat_at=%s,"
@@ -488,8 +513,8 @@ class AssignmentStore(Repository):
         return finished == 1
 
     def _lock_preparation(self, job_id: int, worker: str, token: str, epoch: str) -> Job | None:
-        job = JobStore(self._db).get_job(job_id)
-        if job is None or not job.uses_workspace:
+        job = self._workspace_job(job_id)
+        if job is None:
             return None
         self._db.lock_workflow(job.required_flow_id)
         current = self._db.lock_job(job_id)
@@ -507,22 +532,17 @@ class AssignmentStore(Repository):
         Result application alone may commit this outcome and release its slot afterwards.
         """
         with self._db.transaction() as tx:
-            current = AssignmentStore(tx)._lock_preparation(job_id, worker, token, epoch)
+            assignments = AssignmentStore(tx)
+            current = assignments._lock_preparation(job_id, worker, token, epoch)
             if (current is None or current.result_payload is not None
                     or current.result_digest is not None or current.result_applied_at is not None):
                 return False
-            flows = FlowStore(tx)
-            flow = flows.get_flow(current.required_flow_id)
-            binding = flows.get_flow_execution(current.required_flow_id)
-            delivery = AttemptStore(tx).get_delivery(current.required_flow_id)
+            binding = FlowStore(tx).get_flow_execution(current.required_flow_id)
             if (
-                flow is None
-                or not flow.accepts(current.kind)
-                or flow.current_attempt_id != current.attempt_id
+                not assignments._accepts_assignment(current, allow_closed_delivery=False)
                 or binding is None
                 or binding.worker_id != worker
                 or binding.released_at is not None
-                or (delivery is not None and (delivery.state is DeliveryState.CLOSED or delivery.supersedes(current.kind)))
                 or not tx.exists(
                     "SELECT 1 FROM workers WHERE repository IS NULL AND worker_id=%s AND connection_epoch=%s"
                     " AND EXISTS (SELECT 1 FROM workers slot WHERE slot.worker_id=workers.worker_id"
@@ -558,13 +578,11 @@ class AssignmentStore(Repository):
         The caller has not emitted Assignment and must complete the ordinary result path on failure.
         """
         with self._db.transaction() as tx:
-            current = AssignmentStore(tx)._lock_preparation(job_id, worker, token, epoch)
+            assignments = AssignmentStore(tx)
+            current = assignments._lock_preparation(job_id, worker, token, epoch)
             if current is None:
                 return None
-            flow = FlowStore(tx).get_flow(current.required_flow_id)
-            delivery = AttemptStore(tx).get_delivery(current.required_flow_id)
-            if (flow is None or not flow.accepts(current.kind) or flow.current_attempt_id != current.attempt_id
-                    or (delivery is not None and delivery.supersedes(current.kind))):
+            if not assignments._accepts_assignment(current):
                 return JobState.DONE
             retry = decide_preparation_retry(
                 current, error, now=tx.now(), max_failures=max_failures, window_seconds=window_seconds,
@@ -578,15 +596,15 @@ class AssignmentStore(Repository):
                 terminal = Failed(job_id=job_id, assignment_token=token, error=retry.reason)
                 JobStore(tx).record_control_result(job_id, terminal, retry.reason)
                 return JobState.FAILED
-            if not AssignmentStore(tx).requeue_assignment(job_id, worker, token, epoch):
+            if not assignments.requeue_assignment(job_id, worker, token, epoch):
                 raise ValueError("locked preparation could not be requeued")
             return JobState.QUEUED
 
     def requeue_assignment(
         self, job_id: int, worker_id: str, token: str, connection_epoch: str = "",
     ) -> bool:
-        candidate = JobStore(self._db).get_job(job_id)
-        if candidate is None or not candidate.uses_workspace:
+        candidate = self._workspace_job(job_id)
+        if candidate is None:
             return False
         with FlowStore(self._db).locked(candidate.required_flow_id) as context:
             tx, flow = context.database, context.flow

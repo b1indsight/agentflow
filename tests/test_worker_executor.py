@@ -391,7 +391,7 @@ async def test_initial_preparation_failure_does_not_start_agent_or_expose_token(
     elif problem == "mismatch":
         secret.push.repository = "another/repo"
     elif problem == "missing-gh":
-        monkeypatch.setattr("app.worker.execution.gh.shutil.which", lambda *_args, **_kwargs: None)
+        monkeypatch.setattr("app.worker.execution.credentials.shutil.which", lambda *_args, **_kwargs: None)
     else:
         async def failed_prepare(*args, **kwargs):
             raise VcsVerificationError("bootstrap", problem)

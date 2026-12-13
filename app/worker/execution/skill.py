@@ -5,7 +5,7 @@ import re
 import shutil
 import tempfile
 from collections import Counter
-from collections.abc import AsyncIterator, Callable, Iterable
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated
@@ -24,8 +24,7 @@ from app.worker.execution.vcs import (
     _vcs_environment,
     filesystem_operation,
 )
-from app.worker.state.database import KeyValue, transaction
-from app.worker.state.files import write_private_record
+from app.worker.state.database import KeyValue, transaction, write_private_record
 
 SkillName = Annotated[str, Field(pattern=r"^[a-z0-9]+(-[a-z0-9]+)*$", max_length=64)]
 SKILL_LINKS = TypeAdapter(dict[SkillName, str])
@@ -336,6 +335,25 @@ def _ignore_text(names: list[str]) -> str:
     return "# FlowTool workspace links\n/.gitignore\n" + "".join(f"/{name}\n" for name in names)
 
 
+def _is_generated_ignore(text: str, allowed: Iterable[str]) -> bool:
+    names = [line.removeprefix("/") for line in text.splitlines()[2:]]
+    return set(names) <= set(allowed) and text == _ignore_text(names)
+
+
+def _unlink_matching_links(links: Path, entries: Mapping[str, str]) -> None:
+    for name, target in entries.items():
+        path = links / name
+        if path.is_symlink() and str(path.readlink()) == target:
+            path.unlink()
+
+
+def _unlink_generated_ignore(links: Path, allowed: Iterable[str]) -> None:
+    ignore = links / ".gitignore"
+    if not ignore.is_symlink() and ignore.is_file() and _is_generated_ignore(ignore.read_text(), allowed):
+        # A crash may have recorded the optional choices before replacing the old ignore file.
+        ignore.unlink()
+
+
 def clear_skill_links(workspace: Path, receipt: SkillLinks) -> None:
     """Before slot reuse, remove only entries still matching the worker's installation."""
     entries = receipt.entries()
@@ -343,17 +361,8 @@ def clear_skill_links(workspace: Path, receipt: SkillLinks) -> None:
         return
     links = workspace / ".agents/skills"
     if not (workspace / ".agents").is_symlink() and not links.is_symlink():
-        for name, target in entries.items():
-            path = links / name
-            if path.is_symlink() and str(path.readlink()) == target:
-                path.unlink()
-        ignore = links / ".gitignore"
-        if not ignore.is_symlink() and ignore.is_file():
-            # A crash may have recorded the optional choices before replacing the old ignore file.
-            text = ignore.read_text()
-            names = [line.removeprefix("/") for line in text.splitlines()[2:]]
-            if set(names) <= entries.keys() and text == _ignore_text(names):
-                ignore.unlink()
+        _unlink_matching_links(links, entries)
+        _unlink_generated_ignore(links, entries)
     receipt.delete()
 
 
@@ -395,10 +404,7 @@ def _sync_worker_links(
             if (entry := catalog.get(name)) is None or not entry[1].always_on
         }
         if stale:
-            for name, target in stale.items():
-                path = links / name
-                if path.is_symlink() and str(path.readlink()) == target:
-                    path.unlink()
+            _unlink_matching_links(links, stale)
             remaining = {name: target for name, target in installed.items() if name not in stale}
             receipt.delete()
             if remaining:
@@ -407,12 +413,7 @@ def _sync_worker_links(
                 if not ignore.is_symlink() and ignore.is_file():
                     write_private_record(ignore, _ignore_text(list(remaining)))
             else:
-                ignore = links / ".gitignore"
-                if not ignore.is_symlink() and ignore.is_file():
-                    text = ignore.read_text()
-                    ignored = [line.removeprefix("/") for line in text.splitlines()[2:]]
-                    if set(ignored) <= installed.keys() and text == _ignore_text(ignored):
-                        ignore.unlink()
+                _unlink_generated_ignore(links, installed)
             installed = remaining
 
     to_install: dict[str, str] = {}
@@ -438,11 +439,8 @@ def _sync_worker_links(
     ignore = links / ".gitignore"
     if ignore.is_symlink():
         raise VcsVerificationError("bootstrap", "project owns the skill ignore file")
-    if ignore.exists():
-        text = ignore.read_text()
-        existing_ignored = [line.removeprefix("/") for line in text.splitlines()[2:]]
-        if not installed or not (set(existing_ignored) <= installed.keys()) or text != _ignore_text(existing_ignored):
-            raise VcsVerificationError("bootstrap", "project owns the skill ignore file")
+    if ignore.exists() and (not installed or not _is_generated_ignore(ignore.read_text(), installed)):
+        raise VcsVerificationError("bootstrap", "project owns the skill ignore file")
     updated = {**installed, **to_install}
     receipt.update(to_install)
     write_private_record(ignore, _ignore_text(list(updated)))

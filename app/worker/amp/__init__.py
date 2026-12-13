@@ -30,26 +30,27 @@ from app.contracts.conversation import (
 from app.contracts.files import MAX_FILE_BYTES, FileFailure
 from app.domain.models import CodingExecutionContext, CodingExecutionResult
 from app.worker.amp.history import MAX_RECOVERY, AmpTranscript, Capture
-from app.worker.coding_agent import AgentPrompt, CodingAgent, cli_prompt
+from app.worker.coding_agent import (
+    AgentPrompt,
+    CliCodingAgent,
+    cli_prompt,
+    mcp_endpoint,
+    redact_execution_result,
+)
 from app.worker.execution.cli_process import ProcessResult as AmpProcessResult
 from app.worker.execution.cli_process import run_cli_process
 from app.worker.execution.credentials import (
+    agent_environment,
     credential_values,
-    git_credential_environment,
-    inherited_agent_environment,
+    github_environment,
     redact_agent_text,
+    write_images,
 )
-from app.worker.execution.gh import github_environment
 from app.worker.execution.git_identity import disables_amp_coauthor
-from app.worker.execution.input_images import write_images
-from app.worker.execution.permissions import (
-    FULL_ACCESS,
-    PermissionProfile,
-    require_supported_permissions,
-)
+from app.worker.execution.permissions import FULL_ACCESS, PermissionProfile
 from app.worker.execution.prompts import add_backend_instructions
 from app.worker.model_catalog import read_model_catalog
-from app.worker.state.file_links import FileLinks
+from app.worker.state.database import FileLinks
 
 _SESSION_ID = TypeAdapter(SessionId)
 AMP_BIN = "amp"
@@ -77,13 +78,7 @@ def amp_environment(
     context: CodingExecutionContext | None = None,
 ) -> dict[str, str]:
     """Inherit native CLI/MCP configuration, then inject only current task capabilities."""
-    environment = inherited_agent_environment(os.environ if source is None else source)
-    environment["AMP_SKIP_UPDATE_CHECK"] = "1"
-    if context is not None:
-        environment.update(git_credential_environment(context.github))
-        if context.mcp_token is not None:
-            environment["AGENTFLOW_MCP_TOKEN"] = context.mcp_token.get_secret_value()
-    return environment
+    return agent_environment(source, context, extra={"AMP_SKIP_UPDATE_CHECK": "1"})
 
 
 def _outcome(process: AmpProcessResult, expected: str | None, timeout: float) -> CodingExecutionResult:
@@ -156,19 +151,20 @@ def _outcome(process: AmpProcessResult, expected: str | None, timeout: float) ->
         )
 
 
-class AmpCodingAgent(CodingAgent):
+class AmpCodingAgent(CliCodingAgent):
     """Adapt coding requests to Amp threads; executor retains schema and VCS authority."""
 
     backend = "amp"
+    display_name = "Amp"
+    trusted_host_requirement = "Amp trusted-host execution"
 
     def __init__(self, *, trusted_host: bool = False, timeout: float = 1200.0,
                  max_output_bytes: int = 8 * 1024 * 1024, permissions: PermissionProfile = FULL_ACCESS,
                  history_root: Path | None = None):
-        require_supported_permissions(permissions, agent="Amp")
-        self.permissions = permissions
-        self.trusted_host = trusted_host
-        self.timeout = timeout
-        self.max_output_bytes = max_output_bytes
+        super().__init__(
+            trusted_host=trusted_host, timeout=timeout,
+            max_output_bytes=max_output_bytes, permissions=permissions,
+        )
         self._history = AmpHistory(history_root)
 
     async def discover_models(self) -> list[CatalogModel]:
@@ -257,7 +253,7 @@ class AmpCodingAgent(CodingAgent):
 
         result = await run_cli_process(
             command, cwd=cwd, env=env if env is not None else amp_environment(),
-            input_text=input_text, timeout=timeout, max_stdout=max_stdout, timeout_kind=timeout_kind,
+            input_data=input_text, timeout=timeout, max_stdout=max_stdout, timeout_kind=timeout_kind,
             observe_stdout=observe_stdout, stream_stdout=stream_stdout, on_cancel=archive if fresh_thread else None,
         )
         if (fresh_thread and "--no-archive-after-execute" not in args
@@ -280,12 +276,8 @@ class AmpCodingAgent(CodingAgent):
                 thread_id = ""
             if not thread_id.startswith("T-"):
                 raise ValueError("resume requires an explicit Amp thread ID")
-        if not self.trusted_host:
-            raise RuntimeError("Amp trusted-host execution requires AGENTFLOW_TRUSTED_HOST_EXECUTION=true")
-        url = context.mcp_url if context else None
-        token = context.mcp_token if context else None
-        if (url is None) != (token is None):
-            raise ValueError("worker MCP requires an endpoint and scoped token together")
+        self._require_trusted_host()
+        url, _ = mcp_endpoint(context)
         # Port zero replaces any saved/user flow endpoint without exposing an old
         # broker or its token; it preserves the existing no-broker behavior.
         mcp = {"flow": ({"url": url, "headers": {"Authorization": "Bearer ${AGENTFLOW_MCP_TOKEN}"}}
@@ -339,10 +331,7 @@ class AmpCodingAgent(CodingAgent):
             finally:
                 if capture:
                     capture.close(complete)
-            result.last_message = redact_agent_text(result.last_message, secrets)
-            if result.failure_detail:
-                result.failure_detail = redact_agent_text(result.failure_detail, secrets)[-4000:]
-            return result
+            return redact_execution_result(result, secrets)
 
 
 class AmpAttachment(BaseModel):

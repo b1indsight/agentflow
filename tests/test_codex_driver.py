@@ -258,7 +258,7 @@ async def test_cancellation_reaps_codex_group_before_removing_config(monkeypatch
         return Process()
 
     monkeypatch.setattr("app.worker.codex.asyncio.create_subprocess_exec", spawn)
-    monkeypatch.setattr("app.worker.codex.os.killpg", lambda pid, sig: stopped.append((pid, sig)))
+    monkeypatch.setattr("app.worker.execution.cli_process.os.killpg", lambda pid, sig: stopped.append((pid, sig)))
     running = asyncio.create_task(CodexAgent(trusted_host=True).resume(
         "session-1", "fix", cwd=tmp_path,
     ))

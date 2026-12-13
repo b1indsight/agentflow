@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from enum import StrEnum
 
 from psycopg import sql
@@ -17,7 +18,7 @@ from app.domain.models import (
     WorkerStatus,
     WorkspaceInventory,
 )
-from app.persistence.database import Repository, required
+from app.persistence.database import Database, Repository, required
 from app.persistence.inference import InferenceStore
 from app.persistence.jobs import MAY_HAVE_EXECUTED_SQL
 from app.persistence.worker_jobs import WorkerJobStore
@@ -183,24 +184,7 @@ class WorkerStore(Repository):
                 (worker_id, connection_epoch),
             ):
                 return
-            WorkerJobStore(tx).requeue_disconnected(worker_id)
-            InferenceStore(tx).recover_inference(worker_id)
-            deadline = now + self._db.recovery_grace
-            tx.exec(
-                "UPDATE flow_executions SET recovery_deadline=COALESCE(recovery_deadline,%s)"
-                " WHERE worker_id=%s AND released_at IS NULL"
-                " AND EXISTS (SELECT 1 FROM workers WHERE repository IS NULL AND worker_id=%s"
-                " AND connection_epoch=%s)",
-                (deadline, worker_id, worker_id, connection_epoch),
-            )
-            tx.exec(
-                "UPDATE jobs SET recovery_deadline=COALESCE(recovery_deadline,%s), updated_at=%s"
-                " WHERE state=%s AND " + MAY_HAVE_EXECUTED_SQL + " AND assigned_worker_id=%s"
-                " AND kind<>'inference'"
-                " AND EXISTS (SELECT 1 FROM workers WHERE repository IS NULL AND worker_id=%s"
-                " AND connection_epoch=%s)",
-                (deadline, now, JobState.RUNNING, worker_id, worker_id, connection_epoch),
-            )
+            _fence_recovery(tx, now + self._db.recovery_grace, now, worker_id=worker_id)
             tx.exec(
                 "UPDATE workers SET status=CASE WHEN EXISTS (SELECT 1 FROM jobs"
                 " WHERE jobs.id=workers.current_job_id AND jobs.state=%s"
@@ -216,22 +200,10 @@ class WorkerStore(Repository):
     def recover_abandoned_assignments(self) -> None:
         """Fence startup: preserve coding recovery and retry unknown inference attempts."""
         now = self._db.now()
-        deadline = now + self._db.recovery_grace
         with self._db.transaction() as tx:
             tx.lock_workers()
             tx.exec("UPDATE workers SET status=%s,inference=NULL WHERE repository IS NULL", (WorkerStatus.OFFLINE,))
-            WorkerJobStore(tx).requeue_disconnected()
-            InferenceStore(tx).recover_inference()
-            tx.exec(
-                "UPDATE jobs SET recovery_deadline=COALESCE(recovery_deadline,%s),"
-                " updated_at=%s WHERE kind<>'inference' AND state=%s AND " + MAY_HAVE_EXECUTED_SQL,
-                (deadline, now, JobState.RUNNING),
-            )
-            tx.exec(
-                "UPDATE flow_executions SET recovery_deadline=COALESCE(recovery_deadline,%s)"
-                " WHERE released_at IS NULL",
-                (deadline,),
-            )
+            _fence_recovery(tx, now + self._db.recovery_grace, now)
 
     def list_workers(self) -> list[WorkerRecord]:
         return self._db.all("SELECT * FROM workers WHERE repository IS NULL ORDER BY worker_id", model=WorkerRecord)
@@ -267,3 +239,24 @@ class WorkerStore(Repository):
             "UPDATE workers SET draining=%s WHERE worker_id=%s AND repository IS NULL", (enabled, worker_id),
         ) != 1:
             raise ValueError("unknown worker")
+
+
+def _fence_recovery(
+    tx: Database, deadline: datetime, now: datetime, worker_id: str | None = None,
+) -> None:
+    """Requeue unstarted/inference work and stamp recovery deadlines on surviving coding executions."""
+    WorkerJobStore(tx).requeue_disconnected(worker_id)
+    InferenceStore(tx).recover_inference(worker_id)
+    worker_filter = " AND worker_id=%s" if worker_id is not None else ""
+    assigned_filter = " AND assigned_worker_id=%s" if worker_id is not None else ""
+    extra = (worker_id,) if worker_id is not None else ()
+    tx.exec(
+        "UPDATE flow_executions SET recovery_deadline=COALESCE(recovery_deadline,%s)"
+        f" WHERE released_at IS NULL{worker_filter}",
+        (deadline, *extra),
+    )
+    tx.exec(
+        "UPDATE jobs SET recovery_deadline=COALESCE(recovery_deadline,%s), updated_at=%s"
+        " WHERE kind<>'inference' AND state=%s AND " + MAY_HAVE_EXECUTED_SQL + assigned_filter,
+        (deadline, now, JobState.RUNNING, *extra),
+    )

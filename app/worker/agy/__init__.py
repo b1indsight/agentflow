@@ -1,7 +1,6 @@
 """Execute one Antigravity CLI print-mode turn in the caller's workspace."""
 
 import json
-import os
 import tempfile
 from pathlib import Path
 from uuid import UUID
@@ -13,24 +12,24 @@ from app.contracts.conversation import HistoryPage, HistoryQuery
 from app.domain.json import strict_json
 from app.domain.models import CodingExecutionContext, CodingExecutionResult, SessionUnavailable
 from app.worker.agy.history import agy_working_directory, read_agy_history
-from app.worker.coding_agent import AgentPrompt, CodingAgent, cli_prompt, resolve_session_file
+from app.worker.coding_agent import (
+    AgentPrompt,
+    CliCodingAgent,
+    cli_prompt,
+    mcp_endpoint,
+    redact_execution_result,
+    resolve_session_file,
+)
 from app.worker.execution.cli_process import ProcessResult, run_cli_process
 from app.worker.execution.credentials import (
+    agent_environment,
     credential_values,
-    git_credential_environment,
-    inherited_agent_environment,
-    redact_agent_text,
-)
-from app.worker.execution.gh import github_environment
-from app.worker.execution.input_images import write_images
-from app.worker.execution.permissions import (
-    FULL_ACCESS,
-    PermissionProfile,
-    require_supported_permissions,
+    github_environment,
+    write_images,
 )
 from app.worker.execution.prompts import add_backend_instructions
 from app.worker.model_catalog import CatalogUnavailable, read_catalog_output
-from app.worker.state.file_links import FileLinks
+from app.worker.state.database import FileLinks
 
 
 def _conversation_id(value: object) -> str:
@@ -103,18 +102,12 @@ def _result(process: ProcessResult, expected: str | None, *, schema: bool, timeo
         return CodingExecutionResult(expected, "", 1, "Invalid agy result stream", "invalid_response")
 
 
-class AgyAgent(CodingAgent):
+class AgyAgent(CliCodingAgent):
     """Use agy -p for starts and --conversation for explicit, same-backend resumes."""
 
     backend = "agy"
-
-    def __init__(self, *, trusted_host: bool = False, timeout: float = 1200.0,
-                 max_output_bytes: int = 8 * 1024 * 1024, permissions: PermissionProfile = FULL_ACCESS):
-        require_supported_permissions(permissions, agent="Agy")
-        self.permissions = permissions
-        self.max_output_bytes = max_output_bytes
-        self.trusted_host = trusted_host
-        self.timeout = timeout
+    display_name = "Agy"
+    trusted_host_requirement = "agy trusted-host execution"
 
     def read_history(self, query: HistoryQuery) -> HistoryPage:
         return read_agy_history(query)
@@ -128,7 +121,7 @@ class AgyAgent(CodingAgent):
         """Group the tiered slugs from `agy models` into base models for --model and --effort."""
         models: dict[str, CatalogModel] = {}
         try:
-            output = await read_catalog_output(["agy", "models"], inherited_agent_environment(os.environ))
+            output = await read_catalog_output(["agy", "models"], agent_environment())
             for row in output.decode().splitlines():
                 if not row.strip():
                     continue
@@ -151,8 +144,7 @@ class AgyAgent(CodingAgent):
         output_schema: Path | None, context: CodingExecutionContext | None,
         model: str | None, effort: str | None, max_output_bytes: int,
     ) -> CodingExecutionResult:
-        if not self.trusted_host:
-            raise RuntimeError("agy trusted-host execution requires AGENTFLOW_TRUSTED_HOST_EXECUTION=true")
+        self._require_trusted_host()
         args = ["agy", "--output-format", "stream-json", "--dangerously-skip-permissions",
                 "--disable-slash-commands"]
         if session_id is not None:
@@ -170,28 +162,24 @@ class AgyAgent(CodingAgent):
         if session_id is None and effort is not None:
             args.extend(["--effort", effort])
 
-        environment = inherited_agent_environment(os.environ)
+        environment = agent_environment(context=context, include_mcp_token=False)
         text = cli_prompt(prompt)
         with tempfile.TemporaryDirectory(prefix="agentflow-agy-") as directory:
             run = Path(directory)
             secrets = list(credential_values(environment))
-            url = context.mcp_url if context else None
-            token = context.mcp_token if context else None
-            if (url is None) != (token is None):
-                raise ValueError("worker MCP requires an endpoint and scoped token together")
+            url, token = mcp_endpoint(context)
             # Supply the reserved server for every turn, including answer-only inference.
             # Keep its token out of argv, the checkout and the user's permanent configuration.
             flow: dict[str, JsonValue] = {"serverUrl": "http://127.0.0.1:0/mcp", "disabled": True}
             if token is not None and url is not None:
-                secrets.append(token.get_secret_value())
-                flow = {"serverUrl": url, "headers": {"Authorization": f"Bearer {token.get_secret_value()}"}}
+                secrets.append(token)
+                flow = {"serverUrl": url, "headers": {"Authorization": f"Bearer {token}"}}
             config = run / "tools" / ".agents"
             config.mkdir(parents=True)
             (config / "mcp_config.json").write_text(json.dumps({"mcpServers": {"flow": flow}}))
             args.extend(["--add-dir", str(config.parent)])
             if context:
                 if context.github:
-                    environment.update(git_credential_environment(context.github))
                     environment.update(github_environment(context.github, run, environment))
                     secrets.append(context.github.token.get_secret_value())
                 if context.images:
@@ -209,7 +197,4 @@ class AgyAgent(CodingAgent):
             except FileNotFoundError:
                 return CodingExecutionResult(session_id, "", 1, "agy executable unavailable", "configuration")
             result = _result(process, session_id, schema=output_schema is not None, timeout=self.timeout)
-            result.last_message = redact_agent_text(result.last_message, secrets)
-            if result.failure_detail:
-                result.failure_detail = redact_agent_text(result.failure_detail, secrets)[-4000:]
-            return result
+            return redact_execution_result(result, secrets)
