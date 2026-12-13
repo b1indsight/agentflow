@@ -34,8 +34,8 @@ from app.domain.models import (
 from app.github import GitHubError, GitHubErrorKind, Installation, RemoteRef
 from app.github import pull_requests as pr_api
 from app.github import repositories as repo_api
-from app.persistence.records import required
-from app.persistence.settings import SettingsStore, TextSetting
+from app.persistence.database import required
+from app.persistence.workers import SettingsStore, TextSetting
 from app.worker.config import WorkerSettings
 from app.worker.execution import skill
 from app.worker.execution.credentials import git_credential_environment

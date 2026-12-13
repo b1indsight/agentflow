@@ -10,8 +10,7 @@ from pydantic import BaseModel, Field
 from app.contracts.conversation import SessionHistory
 from app.github.console import Observation, webhook_observations
 from app.persistence.activity import ActivityStore
-from app.persistence.database import Database
-from app.persistence.repository import Repository
+from app.persistence.database import Database, Repository
 
 _WORKER_AVAILABILITY = ("no_worker", "no_session", "not_found", "unsupported")
 _CI_SOURCE_BY_EVENT = {

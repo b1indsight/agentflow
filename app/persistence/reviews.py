@@ -27,11 +27,9 @@ from app.domain.review_models import (
 )
 from app.domain.review_policy import decide_review_batch
 from app.github import ReviewThreads
-from app.persistence.attempts import AttemptStore
-from app.persistence.flows import FlowStore
+from app.persistence.database import LIVE_FLOW_SQL, Repository, Row
+from app.persistence.flows import AttemptStore, FlowStore
 from app.persistence.jobs import JobStore
-from app.persistence.records import LIVE_FLOW_SQL, Row
-from app.persistence.repository import Repository
 from app.persistence.webhooks import WebhookStore
 
 # A feedback object's current version is its highest one.

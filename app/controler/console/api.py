@@ -48,12 +48,10 @@ from app.controler.workflow.service import AgentTaskRejected, RetryRejected
 from app.domain.models import CodingModelSettings, WorkspaceBinding, WorkspacePatch
 from app.github import GitHubError, GitHubErrorKind, Issue, Repository
 from app.github import repositories as repo_api
-from app.persistence.activity import ActivityStore
+from app.persistence.activity import ActivityStore, InferenceNoticeStore
 from app.persistence.console import ConsoleStore
 from app.persistence.flows import FlowStore
-from app.persistence.inference_notices import InferenceNoticeStore
-from app.persistence.settings import SettingsConflict, SettingsStore, TextSetting
-from app.persistence.workers import WorkerStore
+from app.persistence.workers import SettingsConflict, SettingsStore, TextSetting, WorkerStore
 
 router = APIRouter(prefix="/api")
 FlowId = Annotated[int, Path(gt=0)]

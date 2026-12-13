@@ -6,7 +6,7 @@ from loguru import logger
 from app.contracts.input_images import attach_refs
 from app.controler.workflow.attempts import AttemptService
 from app.domain.models import CodingBackend, Flow
-from app.persistence.agent_inputs import AgentInputStore
+from app.persistence.activity import AgentInputStore
 from app.persistence.database import Database
 from app.persistence.flows import FlowStore
 

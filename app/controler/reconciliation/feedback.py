@@ -27,8 +27,8 @@ from app.github import (
 )
 from app.github import threads as thread_api
 from app.github.checks import failed_check_ids
-from app.persistence.attempts import AttemptStore
 from app.persistence.database import Database
+from app.persistence.flows import AttemptStore
 from app.persistence.reconciliation import FeedbackCheck, ReconcileStore
 from app.persistence.reviews import ReviewStore
 

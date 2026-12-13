@@ -97,7 +97,7 @@ def test_upgrade_fills_missing_flow_base(store):
 
 def test_startup_adds_missing_columns_to_existing_v3_settings(store):
     from app.domain.models import AgentModelSettings
-    from app.persistence.settings import SettingsStore
+    from app.persistence.workers import SettingsStore
 
     # An older installation already has live model settings and a revision used by open tabs.
     with store.connection() as connection:

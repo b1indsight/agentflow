@@ -27,7 +27,7 @@ from app.domain.models import (
     JobState,
     WorkspaceInventory,
 )
-from app.persistence.records import required
+from app.persistence.database import required
 from app.persistence.store import Store
 from tests.flow_fixtures import apply_flow_event, enqueue_job
 

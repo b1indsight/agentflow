@@ -11,10 +11,9 @@ from app.contracts.protocol import ExecutionStopped, MissingExecution, StopFence
 from app.contracts.receipts import matches_stop_receipt, stop_receipt_digest
 from app.domain.models import DeliveryState, FlowState
 from app.persistence.assignments import AssignmentStore
-from app.persistence.attempts import AttemptStore
-from app.persistence.flows import FlowStore
+from app.persistence.database import Repository
+from app.persistence.flows import AttemptStore, FlowStore
 from app.persistence.jobs import JobStore
-from app.persistence.repository import Repository
 from app.persistence.results import RESOURCE_JOB_SQL, UNCONFIRMED_EFFECT_SQL
 
 _PENDING_WORKER_STOPS = (

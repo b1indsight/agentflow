@@ -32,7 +32,7 @@ from app.contracts.validation import parse_worker_input
 from app.controler.workers.conversation import ConversationBroker
 from app.controler.workers.transport import control_ack
 from app.domain.models import VcsKind
-from app.persistence.records import required
+from app.persistence.database import required
 from app.worker.execution.executor import WorkerExecutor
 from app.worker.execution.lifecycle import FlowToolCallError, WorkerExecution, WorkerProtocolError
 from app.worker.execution.vcs import VcsOutcome

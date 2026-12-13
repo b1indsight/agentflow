@@ -32,9 +32,8 @@ from app.contracts.protocol import (
 )
 from app.controler.workflow.service import FlowReadOnly
 from app.domain.models import Attempt
-from app.persistence.attempts import AttemptStore
 from app.persistence.database import Database
-from app.persistence.flows import FlowStore
+from app.persistence.flows import AttemptStore, FlowStore
 
 
 class ConversationBroker:

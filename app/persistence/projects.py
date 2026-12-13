@@ -14,7 +14,7 @@ from pydantic import BaseModel
 
 from app.domain.project_models import ProjectStatus
 from app.github import GitHubError, ProjectConfig, retry_delay
-from app.persistence.repository import Repository
+from app.persistence.database import Repository
 
 
 class Projection(BaseModel):

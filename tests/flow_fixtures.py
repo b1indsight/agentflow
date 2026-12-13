@@ -3,7 +3,7 @@
 from app.controler.workflow.attempts import AttemptService
 from app.domain.flow_policy import FlowEvent
 from app.domain.models import Flow, Job, JobKind
-from app.persistence.records import required
+from app.persistence.database import required
 from app.persistence.store import Store
 
 PNG_IMAGE = ("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjd"

@@ -26,7 +26,7 @@ from app.persistence.assignments import AssignmentStore
 from app.persistence.database import Database
 from app.persistence.inference import InferenceStore
 from app.persistence.jobs import JobStore
-from app.persistence.settings import SettingsStore
+from app.persistence.workers import SettingsStore
 
 
 class WorkerInferenceSlot:

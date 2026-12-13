@@ -5,7 +5,7 @@ from collections.abc import Iterable
 from psycopg.types.json import Jsonb
 
 from app.domain.models import Job
-from app.persistence.repository import Repository
+from app.persistence.database import Repository
 
 
 class WorkerJobStore(Repository):

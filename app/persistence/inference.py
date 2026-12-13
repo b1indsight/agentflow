@@ -13,11 +13,10 @@ from app.contracts.protocol import InferenceResult
 from app.domain.inference_models import InferenceFailure, InferenceJob, InferenceTask
 from app.domain.inference_policy import decide_inference_cancellation, decide_inference_settlement
 from app.domain.models import Job, JobKind, JobState
+from app.persistence.activity import InferenceNoticeStore
+from app.persistence.database import Repository, required
 from app.persistence.flows import FlowStore
-from app.persistence.inference_notices import InferenceNoticeStore
 from app.persistence.jobs import CURRENT_WORKSPACE_SQL, WRITABLE_JOB_SQL, JobStore
-from app.persistence.records import required
-from app.persistence.repository import Repository
 from app.persistence.reviews import ReviewStore
 
 

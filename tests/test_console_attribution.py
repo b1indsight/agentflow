@@ -8,9 +8,8 @@ from app.controler.workflow.service import ControlService
 from app.domain.inference_models import InferenceMessage, InferenceSummary, InferenceTask
 from app.domain.models import ArchiveReason, DeliveryState, Flow, FlowState
 from app.github.console import Observation
-from app.persistence.activity import ActivityStore
+from app.persistence.activity import ActivityStore, InferenceNoticeStore
 from app.persistence.console_sync import ConsoleSyncStore
-from app.persistence.inference_notices import InferenceNoticeStore
 from app.persistence.store import Store
 from tests.test_review_batches import claim, feedback, ingest
 from tests.test_review_batches import review_flow as review_flow  # noqa: PLC0414

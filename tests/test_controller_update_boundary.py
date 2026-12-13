@@ -6,7 +6,7 @@ import pytest
 
 from app.controler.workers.transport import serve_worker
 from app.domain.models import JobState
-from app.persistence.settings import SettingsStore, TextSetting
+from app.persistence.workers import SettingsStore, TextSetting
 from tests.test_communication_session import Socket
 from tests.test_remote_e2e import remote_flow as remote_flow  # noqa: PLC0414
 from tests.test_remote_e2e import skill_repository as skill_repository  # noqa: PLC0414

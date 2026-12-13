@@ -18,9 +18,8 @@ from app.domain.models import (
     JobState,
     WorkerStatus,
 )
+from app.persistence.database import Repository, required, stored_job_kind
 from app.persistence.flows import FlowStore
-from app.persistence.records import required, stored_job_kind
-from app.persistence.repository import Repository
 from app.persistence.results import RESOURCE_JOB_SQL
 
 # Proof that a job may have run, for unaliased jobs. A frozen archive may have started

@@ -49,9 +49,8 @@ from app.github import (
 from app.github import pull_requests as pr_api
 from app.persistence.activity import ActivityStore
 from app.persistence.assignments import AssignmentStore
-from app.persistence.attempts import AttemptStore
 from app.persistence.database import Database
-from app.persistence.flows import FlowStore, LockedFlow
+from app.persistence.flows import AttemptStore, FlowStore, LockedFlow
 from app.persistence.jobs import JobStore
 from app.persistence.results import ResultStore
 from app.persistence.reviews import ReviewStore

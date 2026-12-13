@@ -1,19 +1,20 @@
-"""Shared PostgreSQL connections, transaction scope, clock, and lock ordering."""
+"""Shared PostgreSQL connections, transaction scope, lock ordering, readiness, and LISTEN."""
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from copy import copy
 from datetime import datetime, timedelta
-from typing import Any, cast, overload
+from typing import Any, Self, cast, overload
 
-from psycopg import Connection
+import psycopg
+from loguru import logger
+from psycopg import Connection, sql
 from psycopg.abc import QueryNoTemplate as Query
 from psycopg.rows import RowFactory, class_row, dict_row
 from psycopg_pool import ConnectionPool
-
-_Params = Sequence[Any] | Mapping[str, Any]
 
 from app.domain.models import Flow, Job, utcnow
 from app.persistence.console_schema import (
@@ -23,7 +24,6 @@ from app.persistence.console_schema import (
     CONSOLE_REFRESH,
     CONSOLE_WORKER_CHANGED,
 )
-from app.persistence.records import Row
 from app.persistence.schema import (
     BASE_BRANCH_UPGRADE,
     COLUMN_ADDITIONS,
@@ -31,6 +31,22 @@ from app.persistence.schema import (
     REVIEW_BATCH_JOB_INDEX,
     SCHEMAS,
 )
+
+Row = dict[str, Any]
+_Params = Sequence[Any] | Mapping[str, Any]
+LIVE_FLOW_SQL = "f.state IN ('queued','running','review') AND f.archive_reason IS NULL"
+
+
+def stored_job_kind(kind: str) -> str:
+    """Read pre-unification job labels in historical views and metrics."""
+    return "coding" if kind in {"revision", "answer"} else kind
+
+
+def required[Record](row: Record | None) -> Record:
+    """Fail fast when an insert/read-back invariant is violated."""
+    if row is None:
+        raise RuntimeError("database insert did not produce a readable record")
+    return row
 
 FLOW_TABLES = frozenset({
     "runtime_settings", "flows", "attempts", "jobs", "workers", "worker_file_links",
@@ -351,3 +367,76 @@ class Database:
         if self._bound_connection is not None:
             raise RuntimeError("only the owning database can close the connection pool")
         self._pool.close()
+
+
+class Repository:
+    """Keep one database dependency and preserve a repository's concrete type when binding.
+
+    Use ``repository.using(tx)`` inside ``with database.transaction() as tx``.
+    The original repository retains its connection scope after the bound view expires.
+    """
+
+    def __init__(self, db: Database) -> None:
+        self._db = db
+
+    def using(self, db: Database) -> Self:
+        bound = copy(self)
+        bound._db = db
+        return bound
+
+
+async def database_ready(database_url: str) -> bool:
+    """A bounded, read-only database probe independent of the dispatcher pool."""
+    try:
+        async with asyncio.timeout(2):
+            async with await psycopg.AsyncConnection.connect(database_url, connect_timeout=2) as connection:
+                await connection.execute("SET TRANSACTION READ ONLY")
+                await connection.execute("SET LOCAL statement_timeout = '1s'")
+                await connection.execute("SELECT 1")
+        return True
+    except (TimeoutError, OSError, psycopg.Error):
+        return False
+
+
+class ControllerListener:
+    """Subscribe to committed dispatch and console changes on a dedicated PostgreSQL session."""
+
+    def __init__(self, database_url: str) -> None:
+        self.database_url = database_url
+        self.first_listen = asyncio.Event()
+
+    async def run(self, notify_detail: Callable[[int], None], notify_resync: Callable[[], None],
+                  wake_workers: Callable[[], None]) -> None:
+        """Establish LISTEN before the first snapshot, and invalidate snapshots after a lost session."""
+        delay = 1
+        while True:
+            try:
+                async with await psycopg.AsyncConnection.connect(self.database_url, autocommit=True) as connection:
+                    cursor = await connection.execute("SELECT md5(current_schema())")
+                    schema = await cursor.fetchone()
+                    if not schema or not schema[0]:
+                        raise psycopg.OperationalError("controller schema unavailable")
+                    dispatch = f"dispatch_{schema[0]}"
+                    for channel in (dispatch, f"console_flow_{schema[0]}"):
+                        await connection.execute(sql.SQL("LISTEN {}").format(sql.Identifier(channel)))
+                    wake_workers()
+                    if self.first_listen.is_set():
+                        notify_resync()
+                    self.first_listen.set()
+                    delay = 1
+                    async for notice in connection.notifies():
+                        if notice.channel == dispatch:
+                            wake_workers()
+                            continue
+                        try:
+                            flow_id = int(notice.payload)
+                        except ValueError:
+                            continue
+                        if flow_id > 0:
+                            notify_detail(flow_id)
+            except (psycopg.Error, OSError) as error:
+                logger.warning("Controller LISTEN failed ({}); retrying in {} seconds", type(error).__name__, delay)
+            else:
+                logger.warning("Controller LISTEN reached EOF; retrying in {} seconds", delay)
+            await asyncio.sleep(delay)
+            delay = min(30, delay * 2)

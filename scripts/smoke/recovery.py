@@ -33,7 +33,7 @@ from app.contracts.protocol import (
 )
 from app.controler.workflow.creation import FlowService
 from app.domain.models import FlowState
-from app.persistence.records import required
+from app.persistence.database import required
 from app.persistence.store import Store
 from app.worker.execution.workspaces import RepositoryWorkspaces
 from app.worker.runtime import WorkerRootLock

@@ -1,15 +1,17 @@
-"""Persistence for prepared results and ordered, fenced external effects."""
+"""Persistence for prepared results, ordered external effects, and Flow tool receipts."""
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import datetime, timedelta
 
 from psycopg.types.json import Jsonb
 
 from app.contracts.result_models import EffectReceipt, EffectRecord, EffectState, ResultPlan
-from app.domain.models import Job
+from app.domain.delivery_models import DeliveryReceipt
+from app.domain.models import FlowToolCall, Job
 from app.github import GitHubError, retry_delay
-from app.persistence.repository import Repository
+from app.persistence.database import Repository, required
 
 # Settlement predicate for result_effects AS e, shared by archive, stop, and binding release.
 # Skipped display labels retain uncertain-write evidence without blocking business settlement.
@@ -210,3 +212,55 @@ class ResultStore(Repository):
             " claimed_by=NULL,claim_expires_at=NULL WHERE state=%s",
             (EffectState.PENDING, EffectState.UNCERTAIN, EffectState.RUNNING),
         )
+
+
+class ToolCallStore(Repository):
+    """Track Flow tool requests and their replayable receipts across worker retries."""
+
+    def reserve(
+        self,
+        *,
+        call_id: str,
+        flow_id: int,
+        attempt_id: int,
+        job_id: int,
+        name: str,
+        arguments: Mapping[str, object],
+    ) -> tuple[FlowToolCall, bool]:
+        """Create an idempotency record or return an exactly matching prior call."""
+        now, args = self._db.now(), dict(arguments)
+        row = self._db.one(
+            "INSERT INTO flow_tool_calls(call_id, flow_id, attempt_id, job_id, name,"
+            " arguments, created_at, updated_at) VALUES (%s,%s,%s,%s,%s,%s,%s,%s)"
+            " ON CONFLICT(call_id) DO NOTHING RETURNING *",
+            (call_id, flow_id, attempt_id, job_id, name, Jsonb(args), now, now),
+            model=FlowToolCall,
+        )
+        created = row is not None
+        call = row or required(self.get(call_id))
+        if (call.flow_id, call.attempt_id, call.job_id, call.name, call.arguments) != (
+            flow_id, attempt_id, job_id, name, args,
+        ):
+            raise ValueError(f"tool call {call_id} conflicts with its persisted request")
+        return call, created
+
+    def complete(self, call_id: str, response: DeliveryReceipt) -> None:
+        updated = self._db.exec(
+            "UPDATE flow_tool_calls SET response=%s, updated_at=%s WHERE call_id=%s",
+            (Jsonb(response.model_dump(mode="json")), self._db.now(), call_id),
+        )
+        if updated != 1:
+            raise ValueError(f"tool call {call_id} does not exist")
+
+    def for_delivery(self, job_id: int, receipt: DeliveryReceipt | None) -> FlowToolCall | None:
+        """Repeated calls can confirm the same delivery; return the first matching success."""
+        if receipt is None:
+            return None
+        return self._db.one(
+            "SELECT * FROM flow_tool_calls WHERE job_id=%s AND name='flow.open_pr' AND response=%s"
+            " ORDER BY created_at,call_id LIMIT 1",
+            (job_id, Jsonb(receipt.model_dump(mode="json"))), model=FlowToolCall,
+        )
+
+    def get(self, call_id: str) -> FlowToolCall | None:
+        return self._db.one("SELECT * FROM flow_tool_calls WHERE call_id=%s", (call_id,), model=FlowToolCall)

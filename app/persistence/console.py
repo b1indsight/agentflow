@@ -1,10 +1,14 @@
-"""Console display state and bounded reads from its transactional projection."""
+"""Console display state, pagination cursors, and opaque file links."""
 
 import base64
 import hashlib
 import json
 import re
 import shlex
+from typing import Self
+from uuid import uuid4
+
+from pydantic import BaseModel, ConfigDict
 
 from app.contracts.console import (
     ConsoleFailure,
@@ -17,12 +21,44 @@ from app.contracts.console import (
     RepositoryPage,
     SourceStatus,
 )
-from app.persistence.cursor import Cursor
-from app.persistence.records import Row, stored_job_kind
-from app.persistence.repository import Repository
+from app.persistence.database import Repository, Row, required, stored_job_kind
 
 PHASES: tuple[Phase, ...] = ("queued", "running", "review", "blocked", "archived")
 _REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+
+
+class Cursor(BaseModel):
+    """Encode strict JSON models as URL-safe Base64 tokens."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    def encode(self) -> str:
+        return base64.urlsafe_b64encode(self.model_dump_json().encode()).decode()
+
+    @classmethod
+    def decode(cls, token: str) -> Self:
+        try:
+            return cls.model_validate_json(base64.b64decode(token, altchars=b"-_", validate=True))
+        except ValueError:
+            raise ConsoleFailure("cursor_invalid") from None
+
+
+def resolve_snapshot(
+    head_version: int,
+    snapshot: int | None,
+    cursor_snapshot: int | None,
+    *,
+    pin_snapshot: bool = True,
+    since: int | None = None,
+) -> int:
+    if cursor_snapshot is not None and pin_snapshot:
+        if snapshot is not None and snapshot != cursor_snapshot:
+            raise ConsoleFailure("cursor_invalid")
+        snapshot = cursor_snapshot
+    resolved = head_version if snapshot is None else snapshot
+    if not 0 <= resolved <= head_version or (since is not None and not 0 <= since <= resolved):
+        raise ConsoleFailure("snapshot_invalid")
+    return resolved
 
 
 class PageCursor(Cursor):
@@ -369,3 +405,27 @@ class ConsoleStore(Repository):
     def rebuild(self, flow_id: int) -> None:
         """Recompute from canonical facts; never replay or fabricate missing historical events."""
         self._db.exec("SELECT console_refresh(%s,TRUE)", (flow_id,))
+
+
+class FileLink(BaseModel):
+    link_id: str
+    worker_id: str
+    file_id: str
+
+
+class FileLinkStore(Repository):
+    """Map public link IDs to authenticated worker identities and private handles."""
+
+    def register(self, worker_id: str, file_id: str) -> FileLink:
+        return required(self._db.one(
+            "INSERT INTO worker_file_links(link_id,worker_id,file_id) VALUES (%s,%s,%s)"
+            " ON CONFLICT(worker_id,file_id) DO UPDATE SET file_id=EXCLUDED.file_id"
+            " RETURNING link_id,worker_id,file_id",
+            (uuid4().hex, worker_id, file_id), model=FileLink,
+        ))
+
+    def get(self, link_id: str) -> FileLink | None:
+        return self._db.one(
+            "SELECT link_id,worker_id,file_id FROM worker_file_links WHERE link_id=%s",
+            (link_id,), model=FileLink,
+        )

@@ -7,8 +7,8 @@ import app.controler.runtime as runtime_module
 import app.worker.health as worker_health
 from app.controler.api import create_app
 from app.github import Batch
-from app.persistence import readiness
-from app.persistence.readiness import database_ready
+from app.persistence import database
+from app.persistence.database import database_ready
 from app.worker.health import HealthFile, healthy
 
 
@@ -16,7 +16,7 @@ async def test_database_failure_is_not_liveness_failure(monkeypatch, server_runt
     async def fail(*args, **kwargs):
         raise OSError('private DSN secret')
 
-    monkeypatch.setattr(readiness.psycopg.AsyncConnection, 'connect', fail)
+    monkeypatch.setattr(database.psycopg.AsyncConnection, 'connect', fail)
 
     runtime = server_runtime()
     monkeypatch.setattr(type(runtime.coordinator.github), "fetch_installations",
@@ -30,7 +30,7 @@ async def test_database_failure_is_not_liveness_failure(monkeypatch, server_runt
 
 async def test_probe_connection_deadline_does_not_block_event_loop(monkeypatch):
     async def blocked(*args, **kwargs): await asyncio.Event().wait()
-    monkeypatch.setattr(readiness.psycopg.AsyncConnection, 'connect', blocked)
+    monkeypatch.setattr(database.psycopg.AsyncConnection, 'connect', blocked)
     task = asyncio.create_task(database_ready('unused'))
     await asyncio.sleep(0)
     assert not task.done()

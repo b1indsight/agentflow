@@ -39,7 +39,7 @@ from app.domain.inference_models import (
 from app.domain.models import CodingExecutionResult, JobKind, JobState, utcnow
 from app.github import Batch, GitHubError, GitHubErrorKind
 from app.github import repositories as repo_api
-from app.persistence.records import required
+from app.persistence.database import required
 from app.worker.bub import BubCodingAgent
 from app.worker.codex import CodexAgent
 from app.worker.config import WorkerSettings
@@ -599,7 +599,7 @@ async def test_utility_model_settings_apply_to_worker_inference_independently_of
     from pydantic import SecretStr
 
     from app.domain.models import AgentModelSettings, CodingBackend
-    from app.persistence.settings import SettingsStore
+    from app.persistence.workers import SettingsStore
 
     SettingsStore(store.database).update(
         {

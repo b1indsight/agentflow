@@ -24,8 +24,7 @@ Column = tuple[str, str]
 def snapshot() -> dict:
     """Read live schema declarations and column metadata without initializing the database."""
     from app.controler.config import ServerSettings
-    from app.persistence.database import Database
-    from app.persistence.records import required
+    from app.persistence.database import Database, required
     from app.persistence.schema import SCHEMAS
 
     database = Database(ServerSettings.model_validate({}).database_url)

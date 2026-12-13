@@ -15,7 +15,7 @@ from app.controler.workflow.service import ControlService
 from app.domain.inference_models import InferenceCapability, InferenceFailure, InferenceOutput
 from app.domain.models import JobKind, JobState, TriageVerdict, Verdict
 from app.domain.review_models import BatchState
-from app.persistence.inference_notices import InferenceNoticeStore
+from app.persistence.activity import InferenceNoticeStore
 from tests.github import RecordingGitHub
 from tests.review_memory import feedback_threads, judge_decision
 from tests.test_console_api import console_runtime as console_runtime  # noqa: PLC0414

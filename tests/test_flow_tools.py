@@ -16,7 +16,7 @@ from app.domain.delivery_models import PreparedDelivery
 from app.domain.models import ArchiveReason, DeliveryState, FlowState, JobKind, VcsKind
 from app.github import GitHubError, GitHubErrorKind, RemoteRef
 from app.github import repositories as repo_api
-from app.persistence.tool_calls import ToolCallStore
+from app.persistence.results import ToolCallStore
 from tests.flow_fixtures import enqueue_job
 from tests.github import RecordingGitHub
 from tests.test_merge import route_merge

@@ -406,7 +406,7 @@ async def test_accepted_result_survives_expired_worker_recovery(
 async def test_dispatch_notifications_follow_committed_queue_and_stop_transitions(store):
     import asyncio
 
-    from app.persistence.controller_listener import ControllerListener
+    from app.persistence.database import ControllerListener
 
     wakes: asyncio.Queue[None] = asyncio.Queue()
     listener = ControllerListener(store.database.database_url)

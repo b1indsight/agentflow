@@ -50,7 +50,7 @@ from app.controler.workers.transport import serve_worker
 from app.controler.workflow.service import ControlService
 from app.domain.models import JobState, WorkerStatus, WorkspaceInventory
 from app.persistence.console import ConsoleStore
-from app.persistence.records import required
+from app.persistence.database import required
 from app.persistence.workers import WorkerStore
 from tests.test_communication_session import Socket
 from tests.test_conversation_history import SESSION

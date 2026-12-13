@@ -11,7 +11,7 @@ from app.contracts.protocol import (
 )
 from app.controler.workers.callbacks import ServerCallbacks
 from app.github import GitHubApp, GitHubError
-from app.persistence.settings import SettingsStore, TextSetting
+from app.persistence.workers import SettingsStore, TextSetting
 
 
 class WorkerSkillSync:

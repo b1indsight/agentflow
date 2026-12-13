@@ -42,7 +42,7 @@ from app.persistence.activity import ActivityStore
 from app.persistence.console import ConsoleStore
 from app.persistence.console_schema import CONSOLE_NOTIFY
 from app.persistence.console_sync import ConsoleSyncStore
-from app.persistence.controller_listener import ControllerListener
+from app.persistence.database import ControllerListener
 from app.telemetry.metrics import Metrics
 from tests.access import AccessIssuer
 from tests.flow_fixtures import PNG_IMAGE, apply_flow_event, enqueue_job
@@ -78,7 +78,7 @@ def console_runtime(store):
 @pytest.mark.parametrize("amp_model", [" anthropic/claude-opus-5-5 ", "openai/custom"])
 def test_settings_are_owner_only_durable_and_reject_stale_tabs(console_runtime, store, amp_model):
     from app.persistence.database import Database
-    from app.persistence.settings import SettingsStore
+    from app.persistence.workers import SettingsStore
 
     models = {
         "codex": {"model": " gpt-custom ", "effort": "max", "utility_model": " gpt-fast ", "utility_effort": "low"},
@@ -138,7 +138,7 @@ def test_settings_are_owner_only_durable_and_reject_stale_tabs(console_runtime, 
 
 def test_settings_can_retain_but_not_copy_a_legacy_effort(console_runtime, store):
     from app.domain.models import AgentModelSettings
-    from app.persistence.settings import SettingsStore
+    from app.persistence.workers import SettingsStore
 
     SettingsStore(store.database).update(
         {

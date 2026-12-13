@@ -10,7 +10,7 @@ from uuid import uuid4
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel
 
-from app.persistence.repository import Repository
+from app.persistence.database import Repository
 
 
 class DeliveryConflict(ValueError):

@@ -8,8 +8,7 @@ from typing import Literal
 from pydantic import BaseModel
 
 from app.github import FeedbackSource
-from app.persistence.records import LIVE_FLOW_SQL
-from app.persistence.repository import Repository
+from app.persistence.database import LIVE_FLOW_SQL, Repository
 
 ReconcileSource = FeedbackSource | Literal["threads", "ci"]
 # PR status checks share reconcile_checks with the feedback sources under this source name.

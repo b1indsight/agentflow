@@ -11,7 +11,7 @@ from app.controler.config import ServerSettings
 from app.controler.workflow.preparation import ExecutionInputs
 from app.controler.workflow.service import ControlService
 from app.domain.models import FlowState, JobState
-from app.persistence.records import required
+from app.persistence.database import required
 from tests.github import RecordingGitHub
 from tests.test_coordinator import coordinator
 from tests.workspace_fixtures import register_worker

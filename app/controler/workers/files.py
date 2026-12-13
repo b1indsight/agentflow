@@ -24,8 +24,8 @@ from app.contracts.protocol import (
     message_header,
     result_header,
 )
+from app.persistence.console import FileLinkStore
 from app.persistence.database import Database
-from app.persistence.file_links import FileLinkStore
 
 
 class FileService:

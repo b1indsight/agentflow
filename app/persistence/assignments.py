@@ -36,8 +36,8 @@ from app.domain.recovery_policy import (
     decide_job_recovery,
     decide_preparation_retry,
 )
-from app.persistence.attempts import AttemptStore
-from app.persistence.flows import FlowStore
+from app.persistence.database import LIVE_FLOW_SQL, Repository, required
+from app.persistence.flows import AttemptStore, FlowStore
 from app.persistence.inference import InferenceStore
 from app.persistence.jobs import (
     CLEAR_WORKER_SLOT_SQL,
@@ -45,8 +45,6 @@ from app.persistence.jobs import (
     WRITABLE_JOB_SQL,
     JobStore,
 )
-from app.persistence.records import LIVE_FLOW_SQL, required
-from app.persistence.repository import Repository
 from app.persistence.results import RESOURCE_JOB_SQL
 from app.persistence.reviews import ReviewStore
 

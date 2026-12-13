@@ -12,9 +12,8 @@ from app.controler.workflow.service import ControlService
 from app.domain.models import ReviewItemKind
 from app.domain.review_models import FeedbackUpdate
 from app.github.checks import FAILED_CONCLUSIONS, FAILED_STATUSES
-from app.persistence.attempts import AttemptStore
 from app.persistence.database import Database
-from app.persistence.flows import FlowStore
+from app.persistence.flows import AttemptStore, FlowStore
 from app.persistence.reconciliation import ReconcileStore
 from app.persistence.reviews import ReviewStore
 from app.persistence.webhooks import WebhookStore
