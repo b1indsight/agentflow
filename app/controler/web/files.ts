@@ -18,7 +18,7 @@ const previews = new SessionCache<string, FilePreview & { etag: string }>(
   jsonCacheBytes,
 );
 
-/** Only signed, decodable raster formats become images. Everything else is escaped UTF-8 or a download. */
+/** Keep UTF-8 source intact so the viewer can switch formats without another read. */
 async function previewFile(bytes: Uint8Array<ArrayBuffer>): Promise<Preview> {
   const begins = (...signature: number[]) =>
     signature.every((byte, i) => bytes[i] === byte);

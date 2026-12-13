@@ -1,4 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import Markdown from "react-markdown";
+import remarkGfm from "remark-gfm";
 import { createPortal } from "react-dom";
 import { Download, RefreshCw } from "lucide-react";
 import { ApiError } from "./api";
@@ -109,6 +111,90 @@ function FileSource({
   );
 }
 
+/** Keep static HTML in an opaque origin and block document-initiated requests. */
+function HtmlPreview({ text }: { text: string }) {
+  const srcDoc = useMemo(() => {
+    // Parse inertly so links and refresh directives cannot navigate the frame.
+    const doc = document.implementation.createHTMLDocument();
+    doc.documentElement.innerHTML = text;
+    doc
+      .querySelectorAll(
+        "meta, base, link, script, iframe, frame, object, embed",
+      )
+      .forEach((node) => node.remove());
+    doc.querySelectorAll("a, area").forEach((node) => {
+      node.removeAttribute("href");
+      node.removeAttribute("xlink:href");
+    });
+    const policy = doc.createElement("meta");
+    policy.httpEquiv = "Content-Security-Policy";
+    policy.content =
+      "default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'";
+    doc.head.prepend(policy);
+    return `<!doctype html>${doc.documentElement.outerHTML}`;
+  }, [text]);
+  return (
+    <iframe
+      title="HTML 预览"
+      className="file-html"
+      sandbox=""
+      referrerPolicy="no-referrer"
+      srcDoc={srcDoc}
+    />
+  );
+}
+
+type PreviewFormat = "html" | "svg" | "markdown";
+
+function previewFormat(filename: string | null): PreviewFormat | undefined {
+  switch (filename?.match(/\.([^.]+)$/)?.[1].toLowerCase()) {
+    case "html":
+    case "htm":
+      return "html";
+    case "svg":
+      return "svg";
+    case "md":
+    case "markdown":
+      return "markdown";
+  }
+}
+
+function TextPreview({
+  format,
+  text,
+}: {
+  format: PreviewFormat;
+  text: string;
+}) {
+  switch (format) {
+    case "html":
+      return <HtmlPreview text={text} />;
+    case "svg":
+      return (
+        <img
+          className="file-image"
+          alt="SVG 预览"
+          src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(text)}`}
+        />
+      );
+    case "markdown":
+      return (
+        <div className="markdown-body file-markdown">
+          <Markdown
+            remarkPlugins={[remarkGfm]}
+            skipHtml
+            components={{
+              a: ({ children }) => <span>{children}</span>,
+              img: ({ alt }) => <span>{alt}</span>,
+            }}
+          >
+            {text}
+          </Markdown>
+        </div>
+      );
+  }
+}
+
 /** Keep the read with its open tab, including when its preview moves into the primary panel. */
 export default function FileViewer({
   linkId,
@@ -119,6 +205,7 @@ export default function FileViewer({
   filename: string | null;
   target: "inline" | HTMLElement | null;
 }) {
+  const [rendered, setRendered] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const [state, setState] = useState<FileState>({ kind: "loading" });
   useEffect(() => {
@@ -138,6 +225,10 @@ export default function FileViewer({
     state.kind === "error" &&
     state.error instanceof ApiError &&
     [401, 403].includes(state.error.status);
+  const format =
+    state.kind === "ready" && state.preview.kind === "text" && state.size > 0
+      ? previewFormat(filename)
+      : undefined;
   const viewer = (
     <section
       className="file-viewer"
@@ -147,7 +238,7 @@ export default function FileViewer({
       <div className="file-toolbar">
         <div
           className="file-status"
-          title="显示上次读取的内容，重新读取需要 Worker 在线。上限 512 KiB。HTML 和 SVG 仅显示源码。"
+          title="显示上次读取的内容，重新读取需要 Worker 在线。上限 512 KiB。预览不执行脚本。"
         >
           <span>只读</span>
           {state.kind === "ready" && (
@@ -164,6 +255,15 @@ export default function FileViewer({
           )}
         </div>
         <div className="file-actions">
+          {format && (
+            <Button
+              variant="ghost"
+              className="btn ghost file-action"
+              onClick={() => setRendered((value) => !value)}
+            >
+              {rendered ? "查看源码" : "预览"}
+            </Button>
+          )}
           {state.kind === "ready" && (
             <Button asChild variant="ghost" className="btn ghost file-action">
               <a
@@ -198,10 +298,14 @@ export default function FileViewer({
         {authError && <a href="/console/">重新登录 / 刷新页面</a>}
         {state.kind === "ready" &&
           (state.preview.kind === "text" ? (
-            <>
-              {state.size === 0 && <p>空文件</p>}
-              <FileSource text={state.preview.text} filename={filename} />
-            </>
+            format && rendered ? (
+              <TextPreview format={format} text={state.preview.text} />
+            ) : (
+              <>
+                {state.size === 0 && <p>空文件</p>}
+                <FileSource text={state.preview.text} filename={filename} />
+              </>
+            )
           ) : state.preview.kind === "image" ? (
             <img
               className="file-image"

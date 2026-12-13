@@ -2712,6 +2712,17 @@ pre code {
   min-height: 1.6em;
   padding: 0 16px;
 }
+.file-markdown {
+  padding: 20px 24px;
+  overflow-x: auto;
+}
+.file-html {
+  display: block;
+  width: 100%;
+  height: 80dvh;
+  border: 0;
+  background: white;
+}
 .file-image {
   display: block;
   max-width: 100%;
