@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { createPortal } from "react-dom";
-import { Download, RefreshCw } from "lucide-react";
+import { CodeXml, Download, Eye, RefreshCw } from "lucide-react";
 import { ApiError } from "./api";
 import { Button } from "./components/ui/button";
 import { readFile, type FilePreview } from "./files";
@@ -206,6 +206,8 @@ export default function FileViewer({
   target: "inline" | HTMLElement | null;
 }) {
   const [rendered, setRendered] = useState(false);
+  const toggleLabel = rendered ? "查看源码" : "预览";
+  const ToggleIcon = rendered ? CodeXml : Eye;
   const [attempt, setAttempt] = useState(0);
   const [state, setState] = useState<FileState>({ kind: "loading" });
   useEffect(() => {
@@ -259,9 +261,11 @@ export default function FileViewer({
             <Button
               variant="ghost"
               className="btn ghost file-action"
+              aria-label={toggleLabel}
+              title={toggleLabel}
               onClick={() => setRendered((value) => !value)}
             >
-              {rendered ? "查看源码" : "预览"}
+              <ToggleIcon aria-hidden="true" />
             </Button>
           )}
           {state.kind === "ready" && (
