@@ -8792,6 +8792,26 @@ test("pending worker file reads survive switching tabs and cancel on close", asy
   expect(page.context().pages()).toHaveLength(1);
 });
 
+async function createSidebarFlow(page: Page) {
+  await page.route("**/api/flow-targets**", (route) =>
+    route.fulfill({
+      json: {
+        items: [{ repo: flow.repo, installation_id: 7 }],
+        next_cursor: null,
+        has_more: false,
+      },
+    }),
+  );
+  await page.getByRole("button", { name: "新建 Flow", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog
+    .getByLabel("Project（代码仓库）")
+    .selectOption({ label: flow.repo });
+  await dialog.getByLabel("任务内容", { exact: true }).fill("创建任务");
+  await dialog.getByRole("button", { name: "创建 ⌘↵" }).click();
+  await expect(page).toHaveURL(/#flow\/91\/conversation$/);
+}
+
 for (const pageFirst of [false, true]) {
   test(`creation preserves the live sidebar when pagination finishes ${pageFirst ? "before an ID-only" : "after a full"} response`, async ({
     page,
@@ -8852,15 +8872,6 @@ for (const pageFirst of [false, true]) {
         },
       });
     });
-    await page.route("**/api/flow-targets**", (route) =>
-      route.fulfill({
-        json: {
-          items: [{ repo: flow.repo, installation_id: 7 }],
-          next_cursor: null,
-          has_more: false,
-        },
-      }),
-    );
     let finishDetail!: () => void;
     const delayedDetail = new Promise<void>(
       (resolve) => (finishDetail = resolve),
@@ -8907,14 +8918,10 @@ for (const pageFirst of [false, true]) {
     await rail.evaluate((node) => (node.scrollTop = 20));
     await expect(rail).toHaveJSProperty("scrollTop", 20);
     const before = streams;
-    await page.getByRole("button", { name: "新建 Flow", exact: true }).click();
-    const dialog = page.getByRole("dialog");
-    await dialog
-      .getByLabel("Project（代码仓库）")
-      .selectOption({ label: flow.repo });
-    await dialog.getByLabel("任务内容", { exact: true }).fill("创建任务");
-    await dialog.getByRole("button", { name: "创建 ⌘↵" }).click();
-    await expect(page).toHaveURL(/#flow\/91\/conversation$/);
+    await createSidebarFlow(page);
+    await expect(page.locator(".status-line .badge")).toHaveClass(
+      /phase-running/,
+    );
     await expect(running.locator(".flow-tab.active")).toHaveText("新增任务");
     await expect(running.locator(".count")).toHaveText("4");
     await expect(rail).toHaveJSProperty("scrollTop", 20);
@@ -8935,3 +8942,85 @@ for (const pageFirst of [false, true]) {
     expect(detailReads).toBe(1);
   });
 }
+
+for (const incomplete of [
+  { title: { text: "invalid" } },
+  { action: undefined },
+]) {
+  test(`creation recovers a malformed ${Object.keys(incomplete)[0]} after leaving the detail`, async ({
+    page,
+  }) => {
+    // The old cursor excludes 91. Only the in-flight detail read can supply its card.
+    const created = { ...blockedFlow, id: 91, title: "补全的任务" };
+    let finish!: () => void;
+    const delayed = new Promise<void>((resolve) => (finish = resolve));
+    let reads = 0;
+    await page.route(/\/api\/flows$/, (route) =>
+      route.fulfill({ status: 201, json: { ...created, ...incomplete } }),
+    );
+    await page.route("**/api/flows/91", async (route) => {
+      reads++;
+      await delayed;
+      return route.fulfill({ json: created });
+    });
+    await page.goto("/#flow/42/overview");
+    const original = page.locator(".rail-group.phase-running .flow-tab");
+    await expect(original).toBeVisible();
+    await createSidebarFlow(page);
+    await expect.poll(() => reads).toBe(1);
+    const inbox = page.locator(".rail-inbox");
+    await expect(inbox.locator(".count")).toHaveText("0");
+    await original.click();
+    await expect(page).toHaveURL(/#flow\/42\//);
+    await expect(original).toHaveAttribute("aria-current", "page");
+    finish();
+    await expect(inbox.locator(".flow-tab-title")).toHaveText(created.title);
+    await expect(inbox.locator(".count")).toHaveText("1");
+    expect(reads).toBe(1);
+  });
+}
+
+test("creation is counted once when an overlapping first page already includes it in totals", async ({
+  page,
+}) => {
+  // An initial snapshot can finish during POST with 50 newer matching IDs ahead of this Flow.
+  const created = { ...blockedFlow, id: 91, title: "首屏以外" };
+  const cursors: (string | null)[] = [];
+  let finish!: () => void;
+  const delayed = new Promise<void>((resolve) => (finish = resolve));
+  await page.route("**/api/flows?**", async (route) => {
+    const cursor = new URL(route.request().url()).searchParams.get("cursor");
+    cursors.push(cursor);
+    if (!cursor) await delayed;
+    return route.fulfill({
+      json: {
+        items: cursor
+          ? [created]
+          : Array.from({ length: 50 }, (_, i) => ({ ...flow, id: 141 - i })),
+        counts: { running: 50, queued: 0, review: 0, blocked: 1, archived: 0 },
+        next_cursor: cursor ? null : "below-92",
+        has_more: !cursor,
+      },
+    });
+  });
+  await page.route("**/api/flows/91", (route) =>
+    route.fulfill({ json: created }),
+  );
+  await page.route(/\/api\/flows$/, async (route) => {
+    finish();
+    await expect(page.locator(".rail-inbox .count")).toHaveText("1");
+    return route.fulfill({ status: 201, json: created });
+  });
+  await page.goto("/#flow/42/overview");
+  await expect.poll(() => cursors).toEqual([null]);
+  await createSidebarFlow(page);
+  const inbox = page.locator(".rail-inbox");
+  await expect(inbox.locator(".flow-tab-title")).toHaveText(created.title);
+  await expect(inbox.locator(".count")).toHaveText("1");
+  const more = inbox.getByRole("button", { name: "更多受阻任务" });
+  await more.click();
+  await expect(more).toHaveCount(0);
+  await expect(inbox.locator(".flow-tab-title")).toHaveText(created.title);
+  await expect(inbox.locator(".count")).toHaveText("1");
+  expect(cursors).toEqual([null, "below-92"]);
+});

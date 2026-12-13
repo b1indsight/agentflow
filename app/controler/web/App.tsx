@@ -30,6 +30,7 @@ import {
 import {
   appendAgentTask,
   archiveFlow,
+  flowSummary,
   getFlow,
   getFlows,
   getJobs,
@@ -111,7 +112,7 @@ function applyStatus(row: FlowSummary, status?: FlowStatus): FlowSummary {
 }
 
 type Column = {
-  items: (FlowSummary & { status?: FlowStatus; paginated?: boolean })[];
+  items: (FlowSummary & { paginated?: boolean })[];
   next: string | null;
   busy: boolean;
   error: string;
@@ -410,6 +411,7 @@ function Detail({
   actions,
   id,
   summary,
+  status,
   tab,
   columns,
   counts,
@@ -422,6 +424,7 @@ function Detail({
   actions: ReactNode;
   id: number;
   summary?: FlowSummary;
+  status?: FlowStatus;
   tab: Tab;
   columns: Record<Phase, Column>;
   counts: Record<Phase, number>;
@@ -595,6 +598,7 @@ function Detail({
         key={id}
         id={id}
         summary={summary}
+        status={status}
         tab={tab}
         refresh={refresh}
         detailRevision={detailRevision}
@@ -610,6 +614,7 @@ function Detail({
 function DetailPanel({
   id,
   summary,
+  status,
   tab,
   refresh,
   detailRevision,
@@ -620,6 +625,7 @@ function DetailPanel({
 }: {
   id: number;
   summary?: FlowSummary;
+  status?: FlowStatus;
   tab: Tab;
   refresh: number;
   detailRevision: number;
@@ -892,8 +898,11 @@ function DetailPanel({
     if (sync) setSyncError("");
     void getFlow(id, signal, sync).then(
       (value) => {
-        if (signal.aborted || !mounted.current) return;
-        if (signal === latestRead.current) setProjectionError("");
+        // A confirmed creation may still need this summary after navigation.
+        // acceptDetail updates the board even when the panel has unmounted.
+        if (signal.aborted) return;
+        if (mounted.current && signal === latestRead.current)
+          setProjectionError("");
         acceptDetail(value);
       },
       (e) => {
@@ -984,6 +993,7 @@ function DetailPanel({
         </div>
       </main>
     );
+  const badge = applyStatus(flow, status);
   return (
     <Tabs
       value={selectedTab}
@@ -1008,9 +1018,9 @@ function DetailPanel({
               <Menu />
             </button>
 
-            <span className={`badge phase-${flow.phase}`}>
+            <span className={`badge phase-${badge.phase}`}>
               <i className="dot" />
-              {flowLabel(flow)}
+              {flowLabel(badge)}
             </span>
             <div className="links">
               <a
@@ -1913,7 +1923,11 @@ export default function App() {
     [pageCounts, setCounts] = useState(
       Object.fromEntries(phases.map(([p]) => [p, 0])) as Record<Phase, number>,
     ),
-    [created, setCreated] = useState(new Map<number, FlowStatus | undefined>()),
+    [firstPageTail, setFirstPageTail] = useState(0),
+    [live, setLive] = useState(() => ({
+      created: new Set<number>(),
+      statuses: new Map<number, FlowStatus>(),
+    })),
     [updates, setUpdates] = useState(new Map<number, FlowSummary>());
   const updateSummary = (summary: FlowSummary) => {
     setUpdates((old) =>
@@ -1922,23 +1936,14 @@ export default function App() {
         : new Map(old).set(summary.id, summary),
     );
   };
-  const updateDetail = ({
-    task_content,
-    workspace_diff,
-    reason,
-    next_condition,
-    sources,
-    current_attempt_coding_agent,
-    ...summary
-  }: FlowDetail) => updateSummary(summary);
-  // The stream can announce a transition before POST reveals the new ID.
-  const pendingCreation = useRef<Map<number, FlowStatus> | null>(null);
+  const { created, statuses } = live;
+  const creating = useRef(false);
   // Keep page cursors and server snapshots intact, including pages arriving after the detail.
   const { columns, counts } = useMemo(() => {
     const columns = { ...pages },
       counts = { ...pageCounts };
     const search = parseSearch(query, []);
-    const missing = new Map(created);
+    const missing = new Set(created);
     const insert = (summary: FlowSummary) => {
       const dest = columns[summary.phase];
       columns[summary.phase] = {
@@ -1949,11 +1954,11 @@ export default function App() {
     };
     for (const [phase] of phases) {
       for (const row of pages[phase].items) {
-        const status = missing.get(row.id);
+        const status = statuses.get(row.id);
         // Only the first page establishes counts. A later page may already
         // contain the new ID by the time its creation is acknowledged.
         const isCreated = missing.delete(row.id);
-        const added = isCreated && row.paginated;
+        const added = isCreated && row.paginated && row.id >= firstPageTail;
         const detail = updates.get(row.id);
         const updated = applyStatus(
           detail &&
@@ -1961,7 +1966,7 @@ export default function App() {
               (isCreated && detail.state_version === row.state_version))
             ? detail
             : row,
-          status && supersedes(status, row.status) ? status : row.status,
+          status,
         );
         if (!added && updated === row) continue;
         const visible = search.ok && matchesSearch(search.query, updated);
@@ -1981,25 +1986,43 @@ export default function App() {
         if (visible) insert(updated);
       }
     }
-    for (const [id, status] of missing) {
+    for (const id of missing) {
       const summary = updates.get(id);
       if (!summary) continue;
-      const updated = applyStatus(summary, status);
+      // The mixed page is descending by ID. An overlapping snapshot can
+      // already count a creation below its last row, before we load that page.
+      if (
+        id < firstPageTail &&
+        search.ok &&
+        matchesSearch(search.query, summary)
+      )
+        counts[summary.phase]--;
+      const updated = applyStatus(summary, statuses.get(id));
       if (search.ok && matchesSearch(search.query, updated)) insert(updated);
     }
     return { columns, counts };
-  }, [pages, pageCounts, updates, created, query]);
+  }, [pages, pageCounts, updates, created, statuses, firstPageTail, query]);
   const loadedFlows = useMemo(
     () => phases.flatMap(([phase]) => columns[phase].items),
     [columns],
   );
   const loadedIds = useRef(new Set<number>());
-  const boardRequests = useRef(
-    new Map<
-      Phase | undefined,
-      { controller: AbortController; changed: Map<number, FlowStatus> }
-    >(),
-  );
+  const boardRequests = useRef(new Map<Phase | undefined, AbortController>());
+  // Events for unrelated IDs are only needed until all pending reads and
+  // creations have revealed which rows belong to this board.
+  const discardUnmatchedStatuses = () => {
+    if (creating.current || boardRequests.current.size) return;
+    const loaded = loadedIds.current;
+    setLive((prior) => {
+      const statuses = new Map(prior.statuses);
+      for (const id of statuses.keys()) {
+        if (!loaded.has(id) && !prior.created.has(id)) statuses.delete(id);
+      }
+      return statuses.size === prior.statuses.size
+        ? prior
+        : { ...prior, statuses };
+    });
+  };
   useEffect(() => {
     const sync = () => {
       setCurrent(route());
@@ -2038,27 +2061,22 @@ export default function App() {
         [phase]: { ...x[phase], busy: true, error: "" },
       }));
     } else {
-      requests.forEach(({ controller }) => controller.abort());
+      requests.forEach((controller) => controller.abort());
       requests.clear();
       setUpdates(new Map());
-      setCreated(new Map());
+      setLive({ created: new Set(), statuses: new Map() });
+      setFirstPageTail(0);
       setColumns(blank());
     }
     const c = new AbortController();
-    const changed = new Map<number, FlowStatus>();
-    requests.set(phase, { controller: c, changed });
+    requests.set(phase, c);
     void getFlows(
       { q: query, phase, cursor: cursor ?? undefined, limit: 50 },
       c.signal,
     )
       .then((page) => {
         if (c.signal.aborted) return;
-        // An event may arrive before the page containing its card.
-        const items = page.items.map((item) => ({
-          ...item,
-          status: changed.get(item.id),
-          paginated: !!phase,
-        }));
+        const { items } = page;
         if (!phase) {
           const groups = blank();
           for (const item of items) groups[item.phase].items.push(item);
@@ -2069,6 +2087,7 @@ export default function App() {
               group.next = page.next_cursor;
           }
           loadedIds.current = new Set(items.map((item) => item.id));
+          setFirstPageTail(page.next_cursor ? (items.at(-1)?.id ?? 0) : 0);
           setCounts(page.counts);
           setColumns(groups);
           return;
@@ -2086,7 +2105,10 @@ export default function App() {
         setColumns((x) => ({
           ...x,
           [phase]: {
-            items: [...x[phase].items, ...additional],
+            items: [
+              ...x[phase].items,
+              ...additional.map((item) => ({ ...item, paginated: true })),
+            ],
             next: page.next_cursor,
             busy: false,
             error: "",
@@ -2102,7 +2124,9 @@ export default function App() {
         );
       })
       .finally(() => {
-        if (!c.signal.aborted) requests.delete(phase);
+        if (c.signal.aborted) return;
+        requests.delete(phase);
+        discardUnmatchedStatuses();
       });
   };
   const openFlowId = useEffectEvent(() => current.id);
@@ -2113,35 +2137,28 @@ export default function App() {
       refreshList: () => load(),
       refreshDetail: () => setDetailRevision((revision) => revision + 1),
       applyStatus: (id, status) => {
-        const pending = pendingCreation.current;
-        if (pending && supersedes(status, pending.get(id)))
-          pending.set(id, status);
-        setCreated((prior) =>
-          prior.has(id) && supersedes(status, prior.get(id))
-            ? new Map(prior).set(id, status)
-            : prior,
-        );
-        boardRequests.current.forEach(({ changed }) => {
-          if (supersedes(status, changed.get(id))) changed.set(id, status);
-        });
-        setColumns((prior) => {
-          let next = prior;
-          for (const [phase] of phases) {
-            const col = prior[phase];
-            const index = col.items.findIndex((row) => row.id === id);
-            if (index < 0 || !supersedes(status, col.items[index].status))
-              continue;
-            const items = col.items.slice();
-            items[index] = { ...items[index], status };
-            next = { ...next, [phase]: { ...col, items } };
-          }
-          return next;
+        // Until a pending POST or page reveals its IDs, keep events for
+        // unknown rows too. All projections read the same latest status.
+        const track =
+          creating.current ||
+          boardRequests.current.size > 0 ||
+          loadedIds.current.has(id);
+        setLive((prior) => {
+          if (
+            (!track && !prior.created.has(id)) ||
+            !supersedes(status, prior.statuses.get(id))
+          )
+            return prior;
+          return {
+            ...prior,
+            statuses: new Map(prior.statuses).set(id, status),
+          };
         });
       },
     });
     return () => {
       events.close();
-      boardRequests.current.forEach(({ controller }) => controller.abort());
+      boardRequests.current.forEach((controller) => controller.abort());
       boardRequests.current.clear();
     };
   }, [query, boardRevision, boardStarted]);
@@ -2242,13 +2259,15 @@ export default function App() {
       <CreateFlow
         dialog={createDialog}
         onSubmitting={(pending) => {
-          pendingCreation.current = pending ? new Map() : null;
+          creating.current = pending;
+          if (!pending) discardUnmatchedStatuses();
         }}
-        onCreated={(flow) => {
-          const { id } = flow;
-          const status = pendingCreation.current?.get(id);
-          setCreated((prior) => new Map(prior).set(id, status));
-          if ("phase" in flow) updateDetail(flow);
+        onCreated={({ id, summary }) => {
+          setLive((prior) => ({
+            ...prior,
+            created: new Set(prior.created).add(id),
+          }));
+          if (summary) updateSummary(summary);
           openFlow(id);
         }}
         onVerify={() => {
@@ -2314,13 +2333,14 @@ export default function App() {
           actions={actions}
           id={current.id}
           summary={updates.get(current.id)}
+          status={statuses.get(current.id)}
           tab={current.tab}
           columns={columns}
           counts={counts}
           load={load}
           refresh={refresh}
           detailRevision={detailRevision}
-          onChanged={updateDetail}
+          onChanged={(detail) => updateSummary(flowSummary(detail))}
           onBack={() => (location.hash = "board")}
         />
       ) : (
