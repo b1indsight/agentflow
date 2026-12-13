@@ -1014,3 +1014,61 @@ async def test_open_pr_wait_and_reply_keep_the_attempt_session_and_delivery(stor
     )) is JobState.DONE
     delivery = store.attempts.get_delivery(flow.id)
     assert delivery.pr_number == task.pr_number and delivery.head_sha == "updated"
+
+
+async def test_transient_signing_failure_retries_original_claim(store, pending_revision, server_runtime, monkeypatch):
+    _, job, task, github, _ = pending_revision
+    runtime = server_runtime(github=github)
+    assert store.assignments.authorize_dispatch(job.id, "worker-a", "token", "epoch")
+    original = runtime.coordinator.issue_push_secret
+    attempts = 0
+
+    async def sign(*args):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise GitHubError(GitHubErrorKind.TRANSIENT, "sign")
+        return await original(*args)
+
+    monkeypatch.setattr(runtime.coordinator, "issue_push_secret", sign)
+    cb = await reconnect_received(store, runtime, job, "new")
+    try:
+        await runtime.coordinator.claims["worker-a", "new"].pending["token"][1]
+        assert attempts == 2
+        assert cb.dispatch.executions[job.id, "token"].inputs.task == task
+    finally:
+        await cb.aclose()
+
+
+@pytest.mark.parametrize("started", [False, True])
+async def test_exhausted_signing_after_lease_expiry_respects_started(
+    store, pending_revision, server_runtime, monkeypatch, started,
+):
+    # A slow signer can outlive the lease before the renewal loop next runs.
+    flow, job, _, github, _ = pending_revision
+    runtime = server_runtime(github=github, settings={"prepare_max_failures": 2}, clock=store.now)
+    assert store.assignments.authorize_dispatch(job.id, "worker-a", "token", "epoch")
+    if started:
+        assert store.assignments.start_assignment(job.id, job.attempt_id, "worker-a", "token", "epoch")
+    store.workers.worker_disconnected("worker-a", None, connection_epoch="epoch")
+
+    async def sign(*args):
+        expires = store.jobs.get_job(job.id).lease_expires_at
+        store._db._clock = lambda: expires
+        raise GitHubError(GitHubErrorKind.TRANSIENT, "sign")
+
+    signer = AsyncMock(side_effect=sign)
+    monkeypatch.setattr(runtime.coordinator, "issue_push_secret", signer)
+    monkeypatch.setattr("app.controler.workflow.coordinator.retry_delay", lambda *args: 0)
+    cb = await reconnect_received(store, runtime, job, "new")
+    try:
+        await runtime.coordinator.claims["worker-a", "new"].pending["token"][1]
+        assert signer.await_count == 2
+        current = store.jobs.get_job(job.id)
+        if started:
+            assert current.state is JobState.RUNNING and current.recovery_deadline is not None
+            assert not store.stops.has_pending(flow.id)
+        else:
+            assert current.state is JobState.FAILED and store.stops.has_pending(flow.id)
+    finally:
+        await cb.aclose()

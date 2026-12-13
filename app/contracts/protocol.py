@@ -49,7 +49,7 @@ from app.domain.models import (
     WorkspaceInventory,
 )
 
-PROTOCOL_VERSION: Literal[49] = 49
+PROTOCOL_VERSION: Literal[50] = 50
 MAX_PAYLOAD_ITEMS = 32
 MessageId = Annotated[str, Field(strict=True, pattern=r"^[0-9a-f]{32}$")]
 ConnectionEpoch = Annotated[str, Field(strict=True, min_length=1, max_length=64)]
@@ -238,7 +238,7 @@ class RecoveryDescriptor(ExecutionIdentity):
 
 
 class RecoveryDecision(ExecutionIdentity):
-    action: Literal["resume", "reject"]
+    action: Literal["resume", "reject", "fail"]
 
 
 class Succeeded(ExecutionIdentity):
@@ -871,7 +871,7 @@ class Message[Payload: ToolCall | ToolResult](ProtocolModel):
     performs static checks only; receipt ACKs confer no business completion or authority.
     """
 
-    protocol_version: Literal[49]
+    protocol_version: Literal[50]
     message_id: MessageId
     connection_epoch: ConnectionEpoch | None
     ack: StrictBool
@@ -1096,7 +1096,7 @@ def accept_stop_id(receipt_id: MessageId) -> MessageId:
 
 
 class MessageHeader(TypedDict):
-    protocol_version: Literal[49]
+    protocol_version: Literal[50]
     message_id: MessageId
     connection_epoch: str | None
     ack: bool

@@ -16,6 +16,7 @@ from app.contracts.protocol import (
     ExecutionIdentity,
     ExecutionResult,
     ExecutionStopped,
+    Failed,
     FlowSearchPage,
     FlowSearchQuery,
     FlowToolArguments,
@@ -185,7 +186,7 @@ class WorkerExecution:
         return record.terminal
 
     def apply_recovery(self, message: RecoveryDecision) -> None:
-        """Discard an unstarted claim or restart its frozen archive after registration."""
+        """Resolve only the interrupted journal reported on this registration page."""
         self.state.validate_recovery(message.job_id, message.assignment_token)
         if message.action == "reject":
             self.state.clear_rejected(message.job_id)
@@ -193,6 +194,15 @@ class WorkerExecution:
         if (self._execution is not None or self._cancel_requested
                 or self._stop_task is not None or self._shutdown_task is not None):
             raise WorkerProtocolError("cannot restart an owned execution")
+        if message.action == "fail":
+            recovery = self.state.recovery()
+            if recovery is None or recovery.state != "started":
+                raise WorkerProtocolError("failure requires a lost ordinary executor")
+            self.state.record_terminal(Failed(
+                job_id=message.job_id, assignment_token=message.assignment_token,
+                error="Worker lost the executor before it returned a result",
+            ))
+            return
         self._launch(self.state.resume_archive())
 
     def lease(self) -> AssignmentArguments | None:

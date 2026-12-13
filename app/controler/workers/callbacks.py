@@ -241,17 +241,18 @@ class ServerCallbacks:
                 self._redeliver(entry)
                 break
 
-    def _redeliver(self, entry: Execution) -> None:
+    def _redeliver(self, entry: Execution, *, silent: bool = False) -> None:
         """Resend the original claim unless the Flow is waiting on a receipt or a lost executor."""
-        if entry.job is not None or entry.stop is not None or self.registration.waiting_for_ack(entry.flow_id):
+        if entry.stop is not None or self.registration.waiting_for_ack(entry.flow_id):
             return
-        if self.registration.lost_executor(entry.job_id, entry.token):
+        if not silent and (entry.job is not None or self.registration.lost_executor(entry.job_id, entry.token)):
             return
-        received = self.registration.received(entry.job_id, entry.token)
+        received = not silent and self.registration.received(entry.job_id, entry.token)
         job = self.assignments.reopen_dispatch(
             entry.job_id, self.worker_id, entry.token, self.epoch, entry.flow_id, received=received,
         )
         if job is not None:
+            entry.reconnecting = True
             self.coordinator.prepare_claim(
                 job, self.worker_id, self.epoch, self.dispatch.add, self.session.wake,
                 received=received,
@@ -333,6 +334,11 @@ class ServerCallbacks:
             await self._send(message)
 
         await self._begin_pending_stops()
+        if self.dispatch.executions:
+            for identity in self.assignments.silent_assignments(self.worker_id):
+                entry = self.dispatch.executions.get(identity)
+                if entry is not None and entry.job is not None and entry.inputs is None:
+                    self._redeliver(entry, silent=True)
         if await self._dispatch_one():
             self.session.wake()
 
@@ -386,7 +392,8 @@ class ServerCallbacks:
                                               model=inputs.model, effort=inputs.effort)
             head.inputs = None
             head.awaiting_start = True
-            self.routes.expect_reply(request, ExecuteResult, self.on_result)
+            if not self.routes.expects_reply(request.message_id):
+                self.routes.expect_reply(request, ExecuteResult, self.on_result)
             await self._send(request)
             return True
         return False
@@ -443,7 +450,7 @@ class ServerCallbacks:
             and all(isinstance(item, ValidationErrorResult) for item in message.payload)
         )
         refresh = False
-        if isinstance(message, Heartbeat) and message.connection_epoch == self.epoch:
+        if self.registered and isinstance(message, Heartbeat) and message.connection_epoch == self.epoch:
             # A cancellation can commit between the resend and its first heartbeat.
             identity = message.job_id, message.assignment_token
             entry = self.dispatch.executions.get(identity)
@@ -478,7 +485,7 @@ class ServerCallbacks:
         entry = self.dispatch.executions.get((job_id, token))
         if entry is None or not entry.reconnecting or entry.stop is not None:
             return False
-        if self.registration.lost_executor(job_id, token):
+        if entry.job is None and self.registration.lost_executor(job_id, token):
             return False
         job = job or self.jobs.get_job(job_id)
         if job is None or job.assignment_token != token or job.assigned_worker_id != self.worker_id:
@@ -496,7 +503,8 @@ class ServerCallbacks:
         elif not self.assignments.resume_assignment(job_id, self.worker_id, token, self.epoch):
             raise ProtocolViolation("assignment can no longer be resumed")
         self.coordinator.cancel_redelivery(self.worker_id, self.epoch, token)
-        self.dispatch.add(job)
+        # Signing alone cannot end recovery. The next heartbeat must still resume the lease.
+        self.dispatch.add(job).reconnecting = renewal
         return True
 
     async def on_started(self, item: Started, message: WorkerMessageUnion) -> None:
@@ -508,7 +516,7 @@ class ServerCallbacks:
         if entry is None or not entry.awaiting_start or entry.job is None or entry.stop is not None:
             raise ProtocolViolation("unexpected Started")
         self.validate_active(item.arguments.job_id, item.arguments.assignment_token)
-        if entry.reconnecting and entry.job.started_at is not None:
+        if entry.reconnecting:
             self._continue_assignment(entry.job_id, entry.token)
             return
         self._start_assignment(entry.job, entry.token)
@@ -785,6 +793,14 @@ class ServerCallbacks:
                 return RecoveryDecision(job_id=job_id, assignment_token=token, action="reject")
             # The final page reconciles unstarted dispatches after all stop fences are known.
             return None
+        if (recovery.state == "started" and job.kind is not JobKind.ARCHIVE
+                and (job_id, token) in self.dispatch.executions
+                and job.result_received_at is None
+                and (job.dispatch_authorized_at is not None or job.started_at is not None)
+                and self.assignments.assignment_active(job_id, self.worker_id, token, self.epoch)):
+            # Wait for the worker's durable failure receipt, never launch the task again.
+            self.dispatch.add(job)
+            return RecoveryDecision(job_id=job_id, assignment_token=token, action="fail")
         if recovery.state != "archive" or job.kind is not JobKind.ARCHIVE:
             logger.warning("retaining job {}: original executor exit cannot be confirmed", job_id)
             return None

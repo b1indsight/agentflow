@@ -45,7 +45,7 @@ from app.domain.models import (
 )
 from app.domain.ports import Judge
 from app.domain.review_models import ReviewBatch
-from app.github import GitHubApp
+from app.github import GitHubApp, GitHubError, retry_delay
 from app.persistence.assignments import AssignmentStore
 from app.persistence.attempts import AttemptStore
 from app.persistence.database import Database
@@ -183,8 +183,8 @@ class JobCoordinator:
                 # A speculative resend may race a live executor. Only an explicit
                 # received journal permits settling an unstarted preparation failure.
                 if (received and job.started_at is None and token in connection.pending
-                        and self.assignments.clear_preparation(job.id, worker, token, epoch)):
-                    await self.fail(job, str(exc))
+                        and self.assignments.fail_received_dispatch(job, epoch, str(exc))):
+                    await self.results.apply(job.id)
                 else:
                     logger.warning("retaining dispatch {} after redelivery error {}", job.id, exc)
                 connection.pending.pop(token, None)
@@ -243,7 +243,8 @@ class JobCoordinator:
             try:
                 task = self._frozen_task(job)
                 model, effort = self._execution_options(task, worker, epoch)
-                secret = await self._assignment_secret(job, task)
+                async with asyncio.timeout(self.settings.prepare_retry_window_seconds):
+                    secret = await self._redelivery_secret(job, task)
                 return ExecutionInputs(task, secret, model, effort)
             except PreparationStale:
                 raise
@@ -402,6 +403,22 @@ class JobCoordinator:
                 jobs=self.jobs, fail=self.fail,
             )
         raise ValueError(f"unsupported job kind: {job.kind}")
+
+    async def _redelivery_secret(self, job: Job, task: ExecutionTask) -> AssignmentSecret | None:
+        """Retry transient signing errors without reallocating the frozen assignment."""
+        until = self.database.now() + timedelta(seconds=self.settings.prepare_retry_window_seconds)
+        failures = 0
+        while True:
+            try:
+                return await self._assignment_secret(job, task)
+            except GitHubError as error:
+                failures += 1
+                now = self.database.now()
+                delay = retry_delay(failures, now, error)
+                if (not error.retryable or failures >= self.settings.prepare_max_failures
+                        or delay >= (until - now).total_seconds()):
+                    raise
+                await asyncio.sleep(delay)
 
     async def _assignment_secret(self, job: Job, task: ExecutionTask) -> AssignmentSecret | None:
         if not isinstance(task, (WorkspaceInitTask, CodingTask)):

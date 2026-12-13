@@ -48,7 +48,7 @@ from app.controler.workers.callbacks import ServerCallbacks
 from app.controler.workers.conversation import ConversationBroker
 from app.controler.workers.transport import serve_worker
 from app.controler.workflow.service import ControlService
-from app.domain.models import JobState, WorkerStatus, WorkspaceInventory
+from app.domain.models import FlowState, JobState, WorkerStatus, WorkspaceInventory
 from app.persistence.console import ConsoleStore
 from app.persistence.records import required
 from app.persistence.workers import WorkerStore
@@ -499,6 +499,15 @@ async def test_redelivery_accepts_live_traffic_without_a_second_started(store, q
     try:
         await callbacks.on_opened()
         await callbacks.routes.prepare()
+        if evidence == "started":
+            assert callbacks.session.send.await_args.args[0].recoveries == [
+                RecoveryDecision(job_id=job.id, assignment_token="token", action="fail")
+            ]
+            terminal, accept = terminal_items(Failed(job_id=job.id, assignment_token="token", error="lost executor"))
+            await callbacks.routes.route(worker_message(terminal, accept, epoch="new")).run()
+            assert store.jobs.get_job(job.id).state is JobState.FAILED
+            assert store.flows.get_flow(job.flow_id).state is FlowState.BLOCKED
+            return
         if evidence == "result_first":
             terminal, accept = terminal_items(Failed(job_id=job.id, assignment_token="token", error="offline"))
             await callbacks.routes.route(worker_message(terminal, accept, epoch="new")).run()
@@ -510,9 +519,6 @@ async def test_redelivery_accepts_live_traffic_without_a_second_started(store, q
         await callbacks.routes.prepare()
         await callbacks.poll()
         sent = [item for call in callbacks.session.send.call_args_list for item in call.args[0].payload]
-        if evidence == "started":
-            assert not sent and not callbacks.matches_current(job.id, "token")
-            return
         if evidence == "signing_failed":
             # Speculative signing failure must not finish a live job or hide its deadline.
             assert not sent and store.jobs.get_job(job.id).recovery_deadline is not None
@@ -1144,3 +1150,59 @@ async def test_recovery_rejection_is_returned_in_the_matching_registration_page(
     assert isinstance(reply, Registered)
     assert reply.recoveries == [RecoveryDecision(job_id=job.id, assignment_token="stale", action="reject")]
     assert required(store.jobs.get_job(job.id)).state is JobState.DONE
+
+
+@pytest.mark.parametrize("responds", [True, False])
+async def test_silent_job_redelivers_once_without_disrupting_active_sibling(
+    store, queued_coding, server_runtime, responds,
+):
+    from tests.test_workspace_claims import claim, queued
+
+    runtime = server_runtime(clock=store.now)
+    cb = server_callbacks(runtime, "worker-1", "epoch")
+    cb.register.inventory.append(WorkspaceInventory(
+        workspace="c" * 32, repository="owner/repo", generation=1, flow_id=None,
+    ))
+    cb.session.send = AsyncMock(return_value=True)
+    cb.bind(Dispatcher())
+    cb.routes.freeze()
+    cb.on_published()
+    await cb.on_opened()
+    try:
+        job = claim(store, "worker-1", "silent", "epoch")
+        inputs = await runtime.coordinator.initialize_execution(job, "worker-1", "silent", "epoch")
+        cb.dispatch.add(job, inputs)
+        await cb.poll()
+        started = Started(**call_header(), method="server.execution_started",
+                          arguments=ExecutionIdentity(job_id=job.id, assignment_token="silent"))
+        await cb.routes.route(worker_message(started, epoch="epoch")).run()
+        queued(store, 2)
+        sibling = claim(store, "worker-1", "live", "epoch")
+        assert store.assignments.authorize_dispatch(sibling.id, "worker-1", "live", "epoch")
+        assert store.assignments.start_assignment(sibling.id, sibling.attempt_id, "worker-1", "live", "epoch")
+        cb.dispatch.add(sibling)
+        with store.connection() as conn:
+            conn.execute("UPDATE jobs SET lease_expires_at=%s WHERE id=%s", (store.now(), job.id))
+        await cb.poll()
+        await runtime.coordinator.claims["worker-1", "epoch"].pending["silent"][1]
+        await cb.poll()
+        requests = [i for c in cb.session.send.call_args_list for i in c.args[0].payload if isinstance(i, ExecuteRequest)]
+        assert [r.arguments.assignment_token for r in requests] == ["silent", "silent"]
+        assert requests[0].message_id == requests[1].message_id
+        deadline = store.jobs.get_job(job.id).recovery_deadline
+        assert deadline is not None
+        if responds:
+            heartbeat = Heartbeat(**message_header("epoch"), control="heartbeat", payload=[],
+                                  job_id=job.id, assignment_token="silent")
+            await cb.routes.route(heartbeat).run()
+            assert store.jobs.get_job(job.id).recovery_deadline is None
+        else:
+            store._db._clock = lambda: deadline
+            assert store.assignments.heartbeat_assignment(sibling.id, "worker-1", "live", "epoch")
+            await cb.poll()
+            store.assignments.sweep_expired_assignments()
+            assert store.flows.get_flow(job.flow_id).state is FlowState.BLOCKED
+        assert store.flows.get_flow(sibling.flow_id).state is FlowState.RUNNING
+        assert store.jobs.get_job(sibling.id).recovery_deadline is None
+    finally:
+        await cb.aclose()

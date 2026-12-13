@@ -165,6 +165,10 @@ class Dispatcher[Incoming: Message]:
             ) for item in message.payload],
         )
 
+    def expects_reply(self, message_id: str) -> bool:
+        """A resend shares the original invocation's receiver on this connection."""
+        return message_id in self._replies
+
     def forget_reply(self, message_id: str) -> None:
         self._replies.pop(message_id, None)
 

@@ -426,3 +426,33 @@ async def test_registration_without_recovery_allows_terminal_replay_and_fences_a
     finally:
         running.cancel()
         await asyncio.gather(running, return_exceptions=True)
+
+
+async def test_lost_executor_persists_failure_and_replays_without_relaunch(tmp_path):
+    work = _assignment()
+    state = ExecutionState(tmp_path, 3)
+    state.record_received(work)
+    state.record_started()
+    for first in (True, False):
+        owner = WorkerExecution(worker_id="worker", executor=SimpleNamespace(), state=ExecutionState(tmp_path, 3))
+        client = await worker_runtime(worker_token="test", execution=owner)
+        connection = Connection()
+        running = asyncio.create_task(run_worker(client, connection))
+        try:
+            request = await connection.receive_message()
+            reply = registered(epoch="new")
+            if first:
+                assert request.recoveries[0].state == "started"
+                reply.recoveries = [RecoveryDecision(
+                    job_id=work.job_id, assignment_token=work.assignment_token, action="fail",
+                )]
+            else:
+                assert not request.recoveries and request.receipts[0].job_id == work.job_id
+            await connection.incoming.put(reply.model_dump_json())
+            result, accept = (await connection.receive_message()).payload
+            assert isinstance(result, ExecuteResult) and "executor" in result.error
+            assert isinstance(accept, AcceptResultRequest)
+            assert state.load().terminal == result.terminal()
+        finally:
+            running.cancel()
+            await asyncio.gather(running, return_exceptions=True)
