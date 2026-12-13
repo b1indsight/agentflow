@@ -131,7 +131,7 @@ class AssignmentStore(Repository):
 
     def reopen_dispatch(
         self, job_id: int, worker: str, token: str, epoch: str,
-        flow_id: int,
+        flow_id: int, *, received: bool = False,
     ) -> Job | None:
         """Renew the same dispatch for idempotent delivery, without inferring worker state."""
         with self._db.transaction() as tx, tx.connection() as conn:
@@ -140,9 +140,11 @@ class AssignmentStore(Repository):
             if flow is None or job is None or not flow.accepts(job.kind):
                 return None
             now = tx.now()
-            # Preserve the recovery deadline until preparation succeeds or live traffic arrives.
+            # Only an undisputed received journal can settle signing failures locally.
+            # Keep a deadline for a conflicting Started until the resend is authorized.
             return conn.cursor(row_factory=class_row(Job)).execute(
-                "UPDATE jobs SET lease_expires_at=%s,updated_at=%s WHERE " + _ACTIVE_ASSIGNMENT
+                "UPDATE jobs SET recovery_deadline=CASE WHEN %s AND started_at IS NULL THEN NULL ELSE recovery_deadline END,"
+                " lease_expires_at=%s,updated_at=%s WHERE " + _ACTIVE_ASSIGNMENT
                 + " AND " + _ASSIGNMENT_FLOW
                 + " AND flow_id=%s AND dispatch_authorized_at IS NOT NULL"
                 " AND result_received_at IS NULL"
@@ -150,7 +152,7 @@ class AssignmentStore(Repository):
                 " AND e.worker_id=jobs.assigned_worker_id AND e.workspace=jobs.workspace AND e.generation=jobs.generation)"
                 " AND NOT EXISTS (SELECT 1 FROM execution_stops s WHERE s.flow_id=jobs.flow_id AND s.state!='confirmed')"
                 " RETURNING *",
-                (now + tx.lease_duration, now, job_id, worker, token, epoch, flow_id),
+                (received, now + tx.lease_duration, now, job_id, worker, token, epoch, flow_id),
             ).fetchone()
 
     def workspace_demand(self, worker_id: str, epoch: str) -> list[str]:
@@ -755,15 +757,14 @@ class AssignmentStore(Repository):
     def defer_preparation(
         self, job_id: int, worker: str, token: str, epoch: str, error: GitHubError | None,
         *, max_failures: int, window_seconds: float,
-    ) -> JobState | Job | None:
+    ) -> JobState | None:
         """Atomically retry or fail a read; None rejects stale assignment evidence.
 
         A missing error means the persisted window expired before issuing another request.
-        Return the same claim for an authorized dispatch that cannot be requeued.
         """
         with self._db.transaction() as tx:
             current = AssignmentStore(tx)._lock_preparation(job_id, worker, token, epoch)
-            if current is None:
+            if current is None or current.dispatch_authorized_at is not None:
                 return None
             flow = FlowStore(tx).get_flow(current.required_flow_id)
             delivery = AttemptStore(tx).get_delivery(current.required_flow_id)
@@ -785,8 +786,6 @@ class AssignmentStore(Repository):
             if retry.next_at is None:
                 AssignmentStore(tx).record_preparation_failure(current, retry.reason)
                 return JobState.FAILED
-            if current.dispatch_authorized_at is not None:
-                return JobStore(tx).get_job(job_id)
             if not AssignmentStore(tx).requeue_assignment(job_id, worker, token, epoch):
                 raise ValueError("locked preparation could not be requeued")
             return JobState.QUEUED

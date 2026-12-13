@@ -247,11 +247,14 @@ class ServerCallbacks:
             return
         if self.registration.lost_executor(entry.job_id, entry.token):
             return
-        job = self.assignments.reopen_dispatch(entry.job_id, self.worker_id, entry.token, self.epoch, entry.flow_id)
+        received = self.registration.received(entry.job_id, entry.token)
+        job = self.assignments.reopen_dispatch(
+            entry.job_id, self.worker_id, entry.token, self.epoch, entry.flow_id, received=received,
+        )
         if job is not None:
             self.coordinator.prepare_claim(
                 job, self.worker_id, self.epoch, self.dispatch.add, self.session.wake,
-                restore=not self.registration.received(entry.job_id, entry.token),
+                received=received,
             )
 
     async def _claim_executions(self) -> None:

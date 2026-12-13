@@ -131,13 +131,13 @@ class JobCoordinator:
     def prepare_claim(
         self, job: Job, worker: str, epoch: str,
         enqueue: Callable[[Job, ExecutionInputs], object], wake: Callable[[], None],
-        *, restore: bool = False,
+        *, received: bool = False,
     ) -> None:
         """Prepare new and reconnected claims off the connection driver."""
         connection = self.claims.setdefault((worker, epoch), ConnectionClaims())
         token = job.assignment_token
         assert token is not None and token not in connection.pending
-        task = asyncio.create_task(self._initialize_and_enqueue(connection, job, worker, token, epoch, enqueue, restore))
+        task = asyncio.create_task(self._initialize_and_enqueue(connection, job, worker, token, epoch, enqueue, received))
         connection.pending[token] = (job, task)
         task.add_done_callback(lambda _: wake())
 
@@ -174,29 +174,29 @@ class JobCoordinator:
 
     async def _initialize_and_enqueue(
         self, connection: ConnectionClaims, job: Job, worker: str, token: str, epoch: str,
-        enqueue: Callable[[Job, ExecutionInputs], object], restore: bool,
+        enqueue: Callable[[Job, ExecutionInputs], object], received: bool,
     ) -> None:
-        if restore:
-            try:
-                restored = await self._restore_inputs(job, worker, epoch)
-            except Exception as exc:  # noqa: BLE001 - a failed resend cannot settle a possibly live job
-                logger.warning("retaining dispatch {} after redelivery error {}", job.id, type(exc).__name__)
-            else:
-                if token in connection.pending and not connection.pending[token][1].cancelling():
-                    enqueue(job, restored)
-            connection.pending.pop(token, None)
-            return
         try:
             inputs = await self.initialize_execution(job, worker, token, epoch)
-        except PreparationStale:
+        except PreparationStale as exc:
+            if job.dispatch_authorized_at is not None:
+                # A speculative resend may race a live executor. Only an explicit
+                # received journal permits settling an unstarted preparation failure.
+                if (received and job.started_at is None and token in connection.pending
+                        and self.assignments.clear_preparation(job.id, worker, token, epoch)):
+                    await self.fail(job, str(exc))
+                else:
+                    logger.warning("retaining dispatch {} after redelivery error {}", job.id, exc)
+                connection.pending.pop(token, None)
+                return
             if not self.claim_retired(job):
                 if self.stops.has_pending_for_worker(worker, job.required_flow_id):
                     return  # The stop handler joins and releases this reservation.
                 raise
             connection.pending.pop(token, None)
             return
-        if token not in connection.pending:
-            return  # A stop or disconnect withdrew the claim during I/O.
+        if token not in connection.pending or connection.pending[token][1].cancelling():
+            return  # A stop, normal traffic or disconnect withdrew the claim during I/O.
         if isinstance(inputs, JobState):
             if inputs is JobState.QUEUED:
                 self.assignments.requeue_assignment(job.id, worker, token, epoch)
@@ -236,9 +236,19 @@ class JobCoordinator:
         token: str,
         epoch: str,
     ) -> ExecutionInputs | PreparationState:
-        """Build an unstarted assignment, keeping read retries separate from signing failures."""
+        """Prepare once before authorization. Resends reuse the task and refresh transient inputs."""
         if job.assignment_token != token or job.assigned_worker_id != worker:
             raise PreparationStale("job does not match the claim being prepared")
+        if job.dispatch_authorized_at is not None:
+            try:
+                task = self._frozen_task(job)
+                model, effort = self._execution_options(task, worker, epoch)
+                secret = await self._assignment_secret(job, task)
+                return ExecutionInputs(task, secret, model, effort)
+            except PreparationStale:
+                raise
+            except Exception as exc:
+                raise PreparationStale(f"redelivery failed: {type(exc).__name__}") from exc
         prepared = await self._prepare_task(job, worker, token, epoch)
         if isinstance(prepared, JobState):
             return prepared
@@ -290,8 +300,8 @@ class JobCoordinator:
                     model, effort = defaults.model, defaults.effort
         return model, effort
 
-    async def _restore_inputs(self, job: Job, worker: str, epoch: str) -> ExecutionInputs:
-        """A live executor may own this dispatch. Never retire it during speculative preparation."""
+    def _frozen_task(self, job: Job) -> ExecutionTask:
+        """Validate local ownership without refreshing the authorized task from GitHub."""
         flow = self.flows.get_flow(job.required_flow_id)
         if flow is None or not flow.accepts(job.kind):
             raise PreparationStale("flow no longer accepts redelivery")
@@ -304,39 +314,30 @@ class JobCoordinator:
             flow, job, attempts=self.attempts, flows=self.flows, jobs=self.jobs,
         ):
             raise PreparationStale("archive changed before redelivery")
-        model, effort = self._execution_options(task, worker, epoch)
-        secret = await self._assignment_secret(job, task)
-        return ExecutionInputs(task, secret, model, effort)
+        return task
 
     async def _prepare_task(
         self, job: Job, worker: str, token: str, epoch: str,
     ) -> ExecutionTask | PreparationState:
-        """Retry authorized dispatches in place. Only unsent claims can return to the queue."""
+        """Only initial preparation reads external state and consumes the read retry budget."""
         window = timedelta(seconds=self.settings.prepare_retry_window_seconds)
-        while True:
-            if job.prepare_next_at is not None:
-                await asyncio.sleep(max(0, (job.prepare_next_at - self.database.now()).total_seconds()))
-            error = None
-            if job.prepare_first_failed_at is None or self.database.now() < job.prepare_first_failed_at + window:
-                try:
-                    prepared = await self.prepare(job)
-                except PreparationReadFailure as failure:
-                    error = failure.error
-                else:
-                    if isinstance(prepared, JobState):
-                        assert prepared in (JobState.QUEUED, JobState.DONE, JobState.FAILED)
-                    return prepared
-            state = self.assignments.defer_preparation(
-                job.id, worker, token, epoch, error, max_failures=self.settings.prepare_max_failures,
-                window_seconds=self.settings.prepare_retry_window_seconds,
-            )
-            if state is None:
-                raise PreparationStale("preparation changed before retry")
-            if not isinstance(state, Job):
-                break
-            job = state
+        error = None
+        if job.prepare_first_failed_at is None or self.database.now() < job.prepare_first_failed_at + window:
+            try:
+                prepared = await self.prepare(job)
+                if isinstance(prepared, JobState):
+                    assert prepared in (JobState.QUEUED, JobState.DONE, JobState.FAILED)
+                return prepared
+            except PreparationReadFailure as failure:
+                error = failure.error
+        state = self.assignments.defer_preparation(
+            job.id, worker, token, epoch, error, max_failures=self.settings.prepare_max_failures,
+            window_seconds=self.settings.prepare_retry_window_seconds,
+        )
+        if state is None:
+            raise PreparationStale("preparation changed before retry")
         assert state in (JobState.QUEUED, JobState.DONE, JobState.FAILED)
-        if state is JobState.FAILED and worker is not None:
+        if state is JobState.FAILED:
             await self.results.apply(job.id)
         return state
 
@@ -361,6 +362,8 @@ class JobCoordinator:
         invalid internal state raises ValueError. Failure handling may itself raise
         ResultPending while durable failure effects await recovery.
         """
+        if job.dispatch_authorized_at is not None:
+            return self._frozen_task(job)
         flow = self._active_flow(job)
         if isinstance(flow, JobState):
             return flow

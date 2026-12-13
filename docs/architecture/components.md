@@ -68,7 +68,7 @@ Worker 根据持久 journal 停止执行，或用 `not_received` 确认未接单
 
 [WorkerRegistration](../../app/controler/workers/registration.py) 只跟踪还欠 ACK 的回执和无法自行继续的执行。控制端在 [DispatchQueue](../../app/controler/workers/dispatch_queue.py) 为每个 Flow 保留队首。完成注册并写出前序 ACK 后，[ServerCallbacks](../../app/controler/workers/callbacks.py) 可以用同一 Job、token 和工作区代次补发请求。无需从早先的派发时间或前序日志推断 Worker 是否收到过它。
 
-[JobCoordinator](../../app/controler/workflow/coordinator.py) 为可能仍在运行的任务读取冻结输入，按需重新签发临时凭据。若 Worker 已明确报告 `received`，沿用未启动任务的准备与失败处理。先到的有效业务消息可以直接续接并撤销多余的补发。首次派发仍需 `Started`。重连后，[WorkerRuntime](../../app/worker/runtime.py) 核对重复请求的目标和本地日志，活跃执行器继续运行，已完成的执行补发回执。详见[恢复示例](../feature-walkthroughs/recovery.md)。
+[JobCoordinator](../../app/controler/workflow/coordinator.py) 为所有已授权的补发读取冻结任务，按需重新签发临时凭据。PR 内容变化不影响已派发任务的有效性。Worker 报告的 `received` 用于处理恢复期限和补发失败。先到的有效业务消息可以直接续接并撤销多余的补发。首次派发仍需 `Started`。重连后，[WorkerRuntime](../../app/worker/runtime.py) 核对重复请求的目标和本地日志，活跃执行器继续运行，已完成的执行补发回执。详见[恢复示例](../feature-walkthroughs/recovery.md)。
 
 ### 一个 Flow 为什么在首轮编码前先跑 `INITIAL` 和 `ASK`？
 
