@@ -15,10 +15,10 @@ from app.controler.workflow.plans import (
     review_effects,
 )
 from app.controler.workflow.preparation import (
+    AttemptTaskUnavailable,
     FailJob,
     PreparationReadFailure,
     PreparationReads,
-    PreparationStale,
     preparation_retired,
 )
 from app.domain.flow_policy import FlowEvent
@@ -130,7 +130,7 @@ async def prepare_revision(
             return JobState.QUEUED
         if retry_status is None and payload.get("ci_head_sha", remote.head_sha) != remote.head_sha:
             if current.dispatch_authorized_at is not None:
-                raise PreparationStale("CI head changed after dispatch")
+                raise AttemptTaskUnavailable("CI head changed after dispatch")
             # Another push may fix CI while this revision waits for a worker.
             JobStore(tx).retire_preparation(current)
             flows_tx.transition(fresh, FlowEvent.DELIVERY_APPLIED)
@@ -143,7 +143,7 @@ async def prepare_revision(
         ):
             if "agent_task_request_id" not in payload:
                 if current.dispatch_authorized_at is not None:
-                    raise PreparationStale("review context changed after dispatch")
+                    raise AttemptTaskUnavailable("review context changed after dispatch")
                 # An undispatched Judge decision can be replaced by fresh triage.
                 reviews_tx.invalidate_context(batch, batch.context, job=current)
                 return JobState.DONE

@@ -740,6 +740,26 @@ class AssignmentStore(Repository):
                 )
             return True
 
+    def record_preparation_failure(self, job: Job, reason: str) -> None:
+        """Under the workflow and job locks, persist failure and fence any received journal."""
+        terminal = Failed(job_id=job.id, assignment_token=job.assignment_token or "control", error=reason)
+        JobStore(self._db).record_control_result(job.id, terminal, reason)
+        if job.dispatch_authorized_at is None or job.started_at is not None:
+            return
+        # The most recently dispatched job may differ from the one being settled.
+        # Address only this assignment, without cancelling the Flow.
+        with self._db.connection() as conn:
+            conn.execute(
+                "INSERT INTO execution_stops(request_id,flow_id,job_id,worker_id,workspace,generation,"
+                " assignment_token,binding_at,requested_at,reason)"
+                " SELECT %s,flow_id,%s,worker_id,workspace,generation,%s,bound_at,%s,'preparation_failed'"
+                " FROM flow_executions WHERE flow_id=%s AND worker_id=%s AND workspace=%s"
+                " AND generation=%s AND released_at IS NULL AND bound_at<=%s"
+                " ON CONFLICT(job_id,assignment_token) DO NOTHING",
+                (uuid4().hex, job.id, job.assignment_token, self._db.now(), job.flow_id, job.assigned_worker_id,
+                 job.workspace, job.generation, job.dispatch_authorized_at),
+            )
+
     def defer_preparation(
         self, job_id: int, worker: str, token: str, epoch: str, error: GitHubError | None,
         *, max_failures: int, window_seconds: float,
@@ -771,8 +791,7 @@ class AssignmentStore(Repository):
                     (retry.failures, retry.first_failed_at, retry.next_at, retry.cause, retry.reason, job_id),
                 )
             if retry.next_at is None:
-                terminal = Failed(job_id=job_id, assignment_token=token, error=retry.reason)
-                JobStore(tx).record_control_result(job_id, terminal, retry.reason)
+                AssignmentStore(tx).record_preparation_failure(current, retry.reason)
                 return JobState.FAILED
             if current.dispatch_authorized_at is not None:
                 return JobStore(tx).get_job(job_id)

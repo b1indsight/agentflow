@@ -16,7 +16,6 @@ from app.contracts.protocol import (
     AssignmentSecret,
     CodingTask,
     ExecutionTask,
-    Failed,
     PushSecret,
     WorkspaceInitTask,
 )
@@ -321,18 +320,18 @@ class JobCoordinator:
         if isinstance(flow, JobState):
             return flow
 
-        if job.continues_pr:
-            attempt = self.attempts.get_current_attempt(flow)
-            if attempt.revision_cycles >= self.settings.max_revision_cycles:
-                await self.fail(job, f"本次尝试已达修订上限（AGENTFLOW_MAX_REVISION_CYCLES={self.settings.max_revision_cycles}），暂停。")
-                return JobState.FAILED
-            return await prepare_revision(
-                job, flow, attempt, github=self.github, reads=self.reads,
-                flows=self.flows, attempts=self.attempts, reviews=self.reviews,
-                fail=self.fail,
-            )
         if job.kind in (JobKind.INITIAL, JobKind.ASK, JobKind.CODING):
             try:
+                if job.continues_pr:
+                    attempt = self.attempts.get_current_attempt(flow)
+                    if attempt.revision_cycles >= self.settings.max_revision_cycles:
+                        await self.fail(job, f"本次尝试已达修订上限（AGENTFLOW_MAX_REVISION_CYCLES={self.settings.max_revision_cycles}），暂停。")
+                        return JobState.FAILED
+                    return await prepare_revision(
+                        job, flow, attempt, github=self.github, reads=self.reads,
+                        flows=self.flows, attempts=self.attempts, reviews=self.reviews,
+                        fail=self.fail,
+                    )
                 self.attempt_service.check_execution_binding(flow, job)
                 if job.kind is JobKind.CODING:
                     return self.attempt_service.load_coding_task(job, flow)
@@ -403,15 +402,9 @@ class JobCoordinator:
         """Persist control failures too, so recovery and live failures use the same atomic finish."""
         with self.flows.locked(job.required_flow_id) as locked:
             tx = locked.database
-            jobs_tx = self.jobs.using(tx)
             current = tx.lock_job(job.id)
             if current is None or current.state is not JobState.RUNNING or current.assignment_token != job.assignment_token:
                 return
             if current.result_received_at is None:
-                message = Failed(
-                    job_id=job.id,
-                    assignment_token=current.assignment_token or "control",
-                    error=reason,
-                )
-                jobs_tx.record_control_result(job.id, message, reason)
+                self.assignments.using(tx).record_preparation_failure(current, reason)
         await self.results.apply(job.id)

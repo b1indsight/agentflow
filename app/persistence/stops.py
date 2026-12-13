@@ -120,7 +120,11 @@ class StopStore(Repository):
         """Enumerate every independent stop; omission is never cleanup evidence."""
         with self._db.connection() as conn:
             return conn.cursor(row_factory=class_row(StopIntent)).execute(
-                "SELECT s.*" + _PENDING_WORKER_STOPS + " ORDER BY s.requested_at,s.request_id", (worker_id,),
+                # Keep the Flow fenced immediately, but send cleanup only after result effects commit.
+                "SELECT s.*" + _PENDING_WORKER_STOPS
+                + " AND (s.reason<>'preparation_failed' OR EXISTS (SELECT 1 FROM jobs j"
+                " WHERE j.id=s.job_id AND j.result_applied_at IS NOT NULL))"
+                " ORDER BY s.requested_at,s.request_id", (worker_id,),
             ).fetchall()
 
     def receipt_request(self, worker_id: str, request_id: str) -> StopIntent | None:
@@ -167,9 +171,12 @@ class StopStore(Repository):
                     " AND j.workspace=w.workspace AND j.generation=w.generation"
                     " WHERE w.worker_id=%s AND w.workspace=%s AND w.generation=%s"
                     " AND j.id=%s AND j.assignment_token=%s AND (%s OR (j.started_at IS NULL"
-                    " AND j.result_received_at IS NULL AND j.result_applied_at IS NULL))",
+                    " AND ((j.result_received_at IS NULL AND j.result_applied_at IS NULL)"
+                    " OR (%s AND j.dispatch_authorized_at IS NOT NULL"
+                    " AND j.result_payload->>'source'='control' AND j.result_applied_at IS NOT NULL"
+                    " AND j.state IN ('done','failed')))))",
                     (worker_id, intent.workspace, intent.generation, intent.job_id, intent.assignment_token,
-                     isinstance(receipt, ExecutionStopped)),
+                     isinstance(receipt, ExecutionStopped), intent.reason == "preparation_failed"),
                 ).fetchone() is None:
                     return False
                 if (binding is None or binding.worker_id != worker_id or binding.bound_at != intent.binding_at

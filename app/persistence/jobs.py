@@ -372,8 +372,8 @@ class JobStore(Repository):
                 (state, now, now, state, job_id, JobState.RUNNING),
             ).fetchone()
             if completed is not None:
-                # Unstarted control outcomes are preparation failures or explicit
-                # request-validation refusals, neither of which has a worker journal.
+                # A failed redelivery already has a durable stop fencing any
+                # received journal before we clear the unstarted assignment.
                 # A worker terminal proves exit; a started control failure does not.
                 connection.execute(
                     "UPDATE workers w SET current_job_id=NULL FROM jobs j WHERE j.id=%s"

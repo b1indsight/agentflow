@@ -746,7 +746,9 @@ class ServerCallbacks:
         if recovery.state == "received":
             # Unsent claims were already requeued when the connection opened.
             if (job.state in {JobState.DONE, JobState.FAILED} and job.started_at is None
-                    and job.dispatch_authorized_at is None):
+                    and (job.dispatch_authorized_at is None or (
+                        job.result_applied_at is not None and (job.result_payload or {}).get("source") == "control"
+                    ))):
                 return RecoveryDecision(job_id=job_id, assignment_token=token, action="reject")
             # The final page reconciles unstarted dispatches after all stop fences are known.
             return None

@@ -209,6 +209,131 @@ async def test_prepare_frozen_answer_refreshes_head_without_reading_issue(store,
     assert store.jobs.get_job(job.id).payload["review_head_sha"] == "new-head"
 
 
+async def test_failed_redelivery_can_settle_an_undelivered_request(store, pending_revision, server_runtime):
+    from app.contracts.protocol import MissingExecution
+
+    flow, job, _, github, _ = pending_revision
+    runtime = server_runtime(github=github)
+    assert store.stops.authorize_dispatch(job.id, "worker-a", "token", "epoch")
+    await runtime.coordinator.fail(job, "redelivery failed")
+    stop, = store.stops.pending_for_worker("worker-a")
+    receipt = MissingExecution(**stop.fence().model_dump(), outcome="not_received")
+    assert not store.stops.confirm("worker-a", receipt, "stale")
+    assert store.stops.confirm("worker-a", receipt, "epoch")
+    assert not store.stops.has_pending(flow.id)
+    assert store.jobs.get_job(job.id).last_error == "redelivery failed"
+
+
+@pytest.mark.parametrize("cause", ["ci", "review", "signing", "read"])
+async def test_redelivery_failure_stops_only_the_received_job(
+    store, pending_revision, server_runtime, monkeypatch, cause,
+):
+    from app.communication.dispatch import Dispatcher
+    from app.contracts.protocol import (
+        AcceptStop,
+        AcceptStopArguments,
+        ExecutionStopped,
+        Heartbeat,
+        RecoveryDescriptor,
+        StopAccepted,
+        StopExecution,
+        StopResult,
+        accept_stop_id,
+        call_header,
+        message_header,
+        result_header,
+        stop_call_id,
+        stop_receipt_id,
+    )
+    from tests.test_worker_handler import recovery_registration
+    from tests.test_workspace_claims import provision, queued
+    from tests.wire import worker_message
+    from tests.worker_fixtures import server_callbacks
+
+    flow, job, task, github, _ = pending_revision
+    runtime = server_runtime(github=github)
+    provision(store, "worker-a", 1)
+    queued(store, issue=99)
+    sibling = store.assignments.assign_job("worker-a", "sibling", "epoch")
+    assert store.assignments.start_assignment(sibling.id, sibling.attempt_id, "worker-a", "sibling", "epoch")
+    if cause == "ci":
+        with store.connection() as conn:
+            conn.execute("UPDATE jobs SET payload=payload || %s WHERE id=%s", (Jsonb({"ci_head_sha": github.sha}), job.id))
+        github.sha = "new-head"
+    elif cause == "review":
+        batch = store.reviews.for_job(job)
+        repo = Repository(github.installation(flow.installation_id), flow.repo)
+        context = await build_review_context(repo, flow, batch, task.pr_number)
+        with store.transaction() as tx:
+            tx.lock_workflow(flow.id)
+            tx.reviews.freeze_context(batch, context)
+        github.sha = "new-head"
+    elif cause == "signing":
+        monkeypatch.setattr(runtime.coordinator, "issue_push_secret", AsyncMock(side_effect=RuntimeError("signing")))
+    else:
+        github.fail_next_read(GitHubErrorKind.NOT_FOUND, status_code=404)
+
+    assert store.stops.authorize_dispatch(job.id, "worker-a", "token", "epoch")
+    binding = store.flows.get_flow_execution(flow.id)
+    recovery = RecoveryDescriptor(job_id=job.id, assignment_token="token", state="received")
+
+    async def reconnect(epoch):
+        callbacks = server_callbacks(runtime, "worker-a", epoch)
+        register = recovery_registration(store, job, recovery)
+        callbacks.register.workspace = register.workspace
+        callbacks.register.inventory = register.inventory
+        callbacks.register.recoveries = register.recoveries
+        callbacks.session.send = AsyncMock(return_value=True)
+        callbacks.bind(Dispatcher())
+        callbacks.routes.freeze()
+        callbacks.on_published()
+        await callbacks.on_opened()
+        return callbacks
+
+    callbacks = await reconnect("new")
+    try:
+        _, initializing = runtime.coordinator.claims["worker-a", "new"].pending["token"]
+        await initializing
+        await callbacks.routes.prepare()
+        await callbacks.poll()
+        failed = store.jobs.get_job(job.id)
+        assert failed.state is JobState.FAILED and failed.result_applied_at is not None
+        assert store.flows.get_flow(flow.id).state is FlowState.BLOCKED
+        stop, = [item for call in callbacks.session.send.call_args_list for item in call.args[0].payload]
+        assert isinstance(stop, StopExecution) and stop.arguments.job_id == job.id
+        assert callbacks.registered and not callbacks.session.closed
+        heartbeat = Heartbeat(**message_header("new"), control="heartbeat", payload=[],
+                              job_id=sibling.id, assignment_token="sibling")
+        await callbacks.routes.route(heartbeat).run()
+        assert callbacks.matches_current(sibling.id, "sibling")
+        if cause == "review":
+            assert store.reviews.for_job(job).context.digest == context.digest
+    finally:
+        await callbacks.aclose()
+        callbacks.on_closed()
+
+    # Losing the first stop must not strand the received journal across reconnects.
+    callbacks = await reconnect("again")
+    try:
+        fence = stop.arguments
+        repeated, = [item for call in callbacks.session.send.call_args_list for item in call.args[0].payload]
+        assert repeated == stop
+        receipt = ExecutionStopped(**fence.model_dump(), execution_nonce="owned")
+        result = StopResult(**result_header(stop_call_id(fence), stop_receipt_id(receipt)),
+                            method="worker.stop", result=receipt)
+        accept = AcceptStop(**call_header(accept_stop_id(result.message_id)), method="server.accept_stop",
+                            arguments=AcceptStopArguments(**fence.model_dump(), receipt_id=result.message_id))
+        await callbacks.routes.route(worker_message(result, accept, epoch="again")).run()
+        assert isinstance(callbacks.session.send.await_args.args[0].payload[0], StopAccepted)
+        assert not store.stops.has_pending(flow.id)
+        assert store.jobs.get_job(job.id).last_error == failed.last_error
+        active = store.flows.get_flow_execution(flow.id)
+        assert active.released_at is None and active.generation == binding.generation
+    finally:
+        await callbacks.aclose()
+        callbacks.on_closed()
+
+
 async def test_redelivered_revision_preserves_authorization(store, pending_revision, monkeypatch):
     from app.contracts.protocol import RecoveryDescriptor
     from app.controler.workflow.preparation import ExecutionInputs
