@@ -64,7 +64,7 @@ class StopStore(Repository):
                 " AND (started_at IS NOT NULL OR result_payload->>'source' IS DISTINCT FROM 'control')"
                 " AND assignment_token IS NOT NULL"
                 " AND (started_at>=%s OR dispatch_authorized_at>=%s)"
-                " ORDER BY id DESC LIMIT 1 FOR UPDATE",
+                " ORDER BY COALESCE(dispatch_authorized_at,started_at) DESC, id DESC LIMIT 1 FOR UPDATE",
                 (flow_id, binding.worker_id, binding.workspace, binding.generation, binding.bound_at, binding.bound_at),
             ).fetchone()
             if job is not None:

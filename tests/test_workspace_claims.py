@@ -8,7 +8,7 @@ from uuid import NAMESPACE_URL, uuid5
 
 import pytest
 
-from app.contracts.protocol import PROTOCOL_VERSION, ExecutionStopped, Failed
+from app.contracts.protocol import PROTOCOL_VERSION, ExecutionStopped, Failed, FlowReceipt
 from app.controler.workflow.service import ControlService
 from app.domain.flow_policy import FlowEvent
 from app.domain.inference_models import (
@@ -160,6 +160,35 @@ def test_worker_specific_limits_and_cross_repository_capacity(store: Store) -> N
     assert claim(store, "a", "other").id == other.id
     assert len(store.workers.list_workers()) == 2
     assert len(store.flows.get_worker_executions("a")) == 4
+
+
+def test_redelivery_uses_dispatch_order(store: Store) -> None:
+    # An instruction queued during initialization runs after a later-created Ask.
+    connect(store, "a")
+    provision(store, "a")
+    flow_id = queued(store).required_flow_id
+    waiting = enqueue_job(store, flow_id, JobKind.CODING, {"awaiting_turn": True})
+    receipts = []
+    for token in ("initial", "ask"):
+        job = claim(store, token=token)
+        assert store.stops.authorize_dispatch(job.id, "a", token, "epoch")
+        assert store.assignments.finish_assignment(job.id, "a", token, JobState.DONE, "epoch")
+        receipts.append(FlowReceipt(flow_id=flow_id, job_id=job.id, assignment_token=token, acknowledged=True))
+        if token == "initial":
+            enqueue_job(store, flow_id, JobKind.ASK)
+    with store.connection() as conn:
+        conn.execute("UPDATE jobs SET payload=payload-'awaiting_turn' WHERE id=%s", (waiting.id,))
+    current = claim(store)
+    assert current.id == waiting.id < receipts[1].job_id
+    assert store.stops.authorize_dispatch(current.id, "a", "token", "epoch")
+    authorized = required(store.jobs.get_job(current.id)).dispatch_authorized_at
+    assert store.assignments.reopen_dispatch(current.id, "a", "token", "epoch", flow_id, receipts[0]) is None
+    recovered = store.assignments.reopen_dispatch(current.id, "a", "token", "epoch", flow_id, receipts[1])
+    assert recovered is not None and recovered.dispatch_authorized_at == authorized
+    with store.transaction() as tx:
+        tx.lock_workflow(flow_id)
+        tx.stops.request(flow_id)
+    assert required(store.stops.pending("a")).job_id == current.id
 
 
 @pytest.mark.parametrize("expired", [False, True])

@@ -267,25 +267,30 @@ class JobCoordinator:
     async def _prepare_task(
         self, job: Job, worker: str, token: str, epoch: str,
     ) -> ExecutionTask | PreparationState:
-        """Bound read preparation for remote assignments."""
-        error = None
-        expired = (job.prepare_first_failed_at is not None and self.database.now()
-                   >= job.prepare_first_failed_at + timedelta(seconds=self.settings.prepare_retry_window_seconds))
-        if not expired:
-            try:
-                prepared = await self.prepare(job)
-            except PreparationReadFailure as failure:
-                error = failure.error
-            else:
-                if isinstance(prepared, JobState):
-                    assert prepared in (JobState.QUEUED, JobState.DONE, JobState.FAILED)
-                return prepared
-        state = self.assignments.defer_preparation(
-            job.id, worker, token, epoch, error, max_failures=self.settings.prepare_max_failures,
-            window_seconds=self.settings.prepare_retry_window_seconds,
-        )
-        if state is None:
-            raise PreparationStale("preparation changed before retry")
+        """Retry authorized dispatches in place. Only unsent claims can return to the queue."""
+        window = timedelta(seconds=self.settings.prepare_retry_window_seconds)
+        while True:
+            if job.prepare_next_at is not None:
+                await asyncio.sleep(max(0, (job.prepare_next_at - self.database.now()).total_seconds()))
+            error = None
+            if job.prepare_first_failed_at is None or self.database.now() < job.prepare_first_failed_at + window:
+                try:
+                    prepared = await self.prepare(job)
+                except PreparationReadFailure as failure:
+                    error = failure.error
+                else:
+                    if isinstance(prepared, JobState):
+                        assert prepared in (JobState.QUEUED, JobState.DONE, JobState.FAILED)
+                    return prepared
+            state = self.assignments.defer_preparation(
+                job.id, worker, token, epoch, error, max_failures=self.settings.prepare_max_failures,
+                window_seconds=self.settings.prepare_retry_window_seconds,
+            )
+            if state is None:
+                raise PreparationStale("preparation changed before retry")
+            if not isinstance(state, Job):
+                break
+            job = state
         assert state in (JobState.QUEUED, JobState.DONE, JobState.FAILED)
         if state is JobState.FAILED and worker is not None:
             await self.results.apply(job.id)

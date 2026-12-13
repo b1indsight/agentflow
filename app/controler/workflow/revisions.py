@@ -18,6 +18,7 @@ from app.controler.workflow.preparation import (
     FailJob,
     PreparationReadFailure,
     PreparationReads,
+    PreparationStale,
     preparation_retired,
 )
 from app.domain.flow_policy import FlowEvent
@@ -121,13 +122,15 @@ async def prepare_revision(
                 or current.assignment_token != job.assignment_token
                 or current.assigned_worker_id != job.assigned_worker_id
                 or current.state is not JobState.RUNNING
-                or current.started_at is not None or current.dispatch_authorized_at is not None
+                or current.started_at is not None or current.dispatch_authorized_at != job.dispatch_authorized_at
                 or current.result_payload is not None
                 or (job.assignment_token is not None and (
                     current.lease_expires_at is None
                     or current.lease_expires_at <= tx.now()))):
             return JobState.QUEUED
         if retry_status is None and payload.get("ci_head_sha", remote.head_sha) != remote.head_sha:
+            if current.dispatch_authorized_at is not None:
+                raise PreparationStale("CI head changed after dispatch")
             # Another push may fix CI while this revision waits for a worker.
             JobStore(tx).retire_preparation(current)
             flows_tx.transition(fresh, FlowEvent.DELIVERY_APPLIED)
@@ -139,12 +142,17 @@ async def prepare_revision(
             != (remote.head_sha, remote.base_sha, remote.base_branch)
         ):
             if "agent_task_request_id" not in payload:
+                if current.dispatch_authorized_at is not None:
+                    raise PreparationStale("review context changed after dispatch")
                 # An undispatched Judge decision can be replaced by fresh triage.
                 reviews_tx.invalidate_context(batch, batch.context, job=current)
                 return JobState.DONE
             # The user is replying to a question about the earlier snapshot.
             instruction = (f"The PR now points to {remote.head_sha}. Check the current changes "
                            f"before applying the earlier review context.\n\n{instruction}")
+        if current.dispatch_authorized_at is not None:
+            # Redelivery keeps the original review snapshot, including the answer head.
+            return JobStore.frozen_coding(current)
         if threads is not None:
             reviews_tx.freeze_threads(current, threads)
         if batch is not None:

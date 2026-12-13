@@ -138,6 +138,8 @@ class AssignmentStore(Repository):
 
         Receiving B durably replaces A before Started. A missing Started alone
         is insufficient, as the worker may have launched B while disconnected.
+        Instructions can wait across later-created jobs, so compare first dispatch
+        times and refuse an ambiguous predecessor when either endpoint ties.
         """
         if isinstance(proof, RecoveryDescriptor):
             if proof.state != "received" or (proof.job_id, proof.assignment_token) != (job_id, token):
@@ -148,19 +150,22 @@ class AssignmentStore(Repository):
             tx.lock_workflow(flow_id)
             now = tx.now()
             row = conn.execute(
-                "UPDATE jobs SET dispatch_authorized_at=NULL,recovery_deadline=NULL,"
+                "UPDATE jobs SET recovery_deadline=NULL,"
                 " lease_expires_at=%s,updated_at=%s WHERE " + _ACTIVE_ASSIGNMENT
                 + " AND " + _ASSIGNMENT_FLOW
                 + " AND flow_id=%s AND dispatch_authorized_at IS NOT NULL"
                 " AND started_at IS NULL AND result_received_at IS NULL"
                 " AND NOT EXISTS (SELECT 1 FROM execution_stops s WHERE s.flow_id=jobs.flow_id AND s.state!='confirmed')"
-                " AND (%s OR EXISTS (SELECT 1 FROM jobs a WHERE a.id=%s AND a.id<jobs.id AND a.flow_id=jobs.flow_id"
+                " AND (%s OR EXISTS (SELECT 1 FROM jobs a WHERE a.id=%s AND a.flow_id=jobs.flow_id"
+                " AND a.dispatch_authorized_at<jobs.dispatch_authorized_at"
                 " AND a.assigned_worker_id=jobs.assigned_worker_id AND a.assignment_token=%s"
                 " AND a.workspace=jobs.workspace AND a.generation=jobs.generation"
                 " AND (a.result_applied_at IS NOT NULL OR EXISTS (SELECT 1 FROM execution_stops s"
                 " WHERE s.job_id=a.id AND s.assignment_token=a.assignment_token AND s.state='confirmed'))"
-                " AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.flow_id=a.flow_id AND j.id>a.id AND j.id<jobs.id"
-                " AND j.kind<>'inference' AND j.dispatch_authorized_at IS NOT NULL))) RETURNING id",
+                " AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.flow_id=a.flow_id AND j.kind<>'inference'"
+                " AND j.id NOT IN (a.id,jobs.id)"
+                " AND j.dispatch_authorized_at BETWEEN a.dispatch_authorized_at AND jobs.dispatch_authorized_at)))"
+                " RETURNING id",
                 (now + tx.lease_duration, now, job_id, worker, token, epoch, flow_id,
                  isinstance(proof, RecoveryDescriptor), proof.job_id, proof.assignment_token),
             ).fetchone()
@@ -738,11 +743,11 @@ class AssignmentStore(Repository):
     def defer_preparation(
         self, job_id: int, worker: str, token: str, epoch: str, error: GitHubError | None,
         *, max_failures: int, window_seconds: float,
-    ) -> JobState | None:
+    ) -> JobState | Job | None:
         """Atomically retry or fail a read; None rejects stale assignment evidence.
 
         A missing error means the persisted window expired before issuing another request.
-        The caller has not emitted Assignment and must complete the ordinary result path on failure.
+        Return the same claim for an authorized dispatch that cannot be requeued.
         """
         with self._db.transaction() as tx:
             current = AssignmentStore(tx)._lock_preparation(job_id, worker, token, epoch)
@@ -769,6 +774,8 @@ class AssignmentStore(Repository):
                 terminal = Failed(job_id=job_id, assignment_token=token, error=retry.reason)
                 JobStore(tx).record_control_result(job_id, terminal, retry.reason)
                 return JobState.FAILED
+            if current.dispatch_authorized_at is not None:
+                return JobStore(tx).get_job(job_id)
             if not AssignmentStore(tx).requeue_assignment(job_id, worker, token, epoch):
                 raise ValueError("locked preparation could not be requeued")
             return JobState.QUEUED

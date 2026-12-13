@@ -209,6 +209,24 @@ async def test_prepare_frozen_answer_refreshes_head_without_reading_issue(store,
     assert store.jobs.get_job(job.id).payload["review_head_sha"] == "new-head"
 
 
+async def test_redelivered_revision_preserves_authorization(store, pending_revision, monkeypatch):
+    from app.contracts.protocol import RecoveryDescriptor
+    from app.controler.workflow.preparation import ExecutionInputs
+
+    flow, job, task, github, subject = pending_revision
+    assert store.stops.authorize_dispatch(job.id, "worker-a", "token", "epoch")
+    authorized = store.jobs.get_job(job.id).dispatch_authorized_at
+    proof = RecoveryDescriptor(job_id=job.id, assignment_token="token", state="received")
+    recovered = store.assignments.reopen_dispatch(job.id, "worker-a", "token", "epoch", flow.id, proof)
+    assert recovered is not None and recovered.dispatch_authorized_at == authorized
+    monkeypatch.setattr("app.domain.recovery_policy.retry_delay", lambda *_: 0)
+    github.fail_next_read(GitHubErrorKind.TRANSIENT)
+    inputs = await subject.initialize_execution(recovered, "worker-a", "token", "epoch")
+    assert isinstance(inputs, ExecutionInputs) and inputs.task == task
+    assert store.stops.authorize_dispatch(job.id, "worker-a", "token", "epoch")
+    assert store.jobs.get_job(job.id).dispatch_authorized_at == authorized
+
+
 @pytest.mark.parametrize("dispatched", [False, True])
 async def test_changed_pr_rebuilds_judge_context_before_unstarted_revision(store, pending_revision, dispatched):
     # A PR push after triage must not silently attach a saved instruction to different evidence.
