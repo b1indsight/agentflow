@@ -148,9 +148,10 @@ class ScriptedConnection:
         pass
 
 
-async def test_reconnect_holds_same_flow_successor_until_replayed_result_is_accepted(tmp_path):
+@pytest.mark.parametrize("acknowledged", [False, True])
+async def test_reconnect_reports_last_receipt_before_same_flow_successor(tmp_path, acknowledged):
     # A committed result frees the DB slot before its ACK reaches the journal.
-    # The server can send the next job immediately after Registered on reconnect.
+    # B can follow Registered immediately only when A was acknowledged locally.
     state = ExecutionState(tmp_path, 3)
     owner = WorkerExecution(worker_id="worker-1", executor=RecordingExecutor(), state=state)
     client = await worker_runtime(execution=owner)
@@ -158,6 +159,9 @@ async def test_reconnect_holds_same_flow_successor_until_replayed_result_is_acce
     owner.receive(_assignment(workspace=workspace))
     state.record_started()
     state.complete(CodingResult(session_id="session-1", last_message="done", exit_code=0))
+
+    if acknowledged:
+        state.acknowledge(5, JobState.DONE)
 
     class SuccessorConnection(ScriptedConnection):
         async def recv(self):
@@ -167,12 +171,19 @@ async def test_reconnect_holds_same_flow_successor_until_replayed_result_is_acce
             self.result_ready.clear()
             if self.result_request.arguments.job_id == 5:
                 assert state.load().job_id == 5
+                self.messages.append(assignment_message(self.work).model_dump_json())
                 return accepted_message(self.result_request).model_dump_json()
             raise ConnectionError("successor finished")
 
     connection = SuccessorConnection(_assignment(job_id=6, workspace=workspace))
+    if not acknowledged:
+        connection.messages.pop()
     with pytest.raises(ConnectionError, match="successor finished"):
         await asyncio.wait_for(run_worker(client, connection), 3)
+    registration = parse_worker_message(connection.sent[0])
+    assert isinstance(registration, Register) and not registration.recoveries
+    receipt, = registration.receipts
+    assert (receipt.flow_id, receipt.job_id, receipt.acknowledged) == (3, 5, acknowledged)
     assert [item.arguments.job_id for item in sent_items(connection.sent) if isinstance(item, Started)] == [6]
     assert state.load().job_id == 6
 
@@ -292,6 +303,15 @@ async def test_assignment_never_launches_before_started_is_sent_and_persisted(tm
     await owner.shutdown()
     assert state.load().state == "received"
     assert executor.invocations == 0
+
+    # The new process has only the received journal, without the in-memory assignment.
+    restarted = WorkerExecution(worker_id="worker-1", executor=executor, state=ExecutionState(tmp_path, 3))
+    client = await worker_runtime(execution=restarted)
+    replay = ScriptedConnection(connection.work)
+    with pytest.raises(ConnectionError, match="script complete"):
+        await asyncio.wait_for(run_worker(client, replay), 3)
+    assert executor.invocations == 1 and restarted.state.load().acknowledged
+
 
 
 @pytest.mark.parametrize("journal_unavailable", [False, True])

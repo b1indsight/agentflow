@@ -1,7 +1,7 @@
 """Worker inventory and readiness for one authenticated connection."""
 
 from app.communication.server_protocol import ProtocolViolation
-from app.contracts.protocol import InventoryPage, RecoveryDescriptor, Register
+from app.contracts.protocol import FlowReceipt, InventoryPage, RecoveryDescriptor, Register
 from app.persistence.database import Database
 from app.persistence.workers import WorkerStore
 
@@ -12,6 +12,7 @@ class WorkerRegistration:
     def __init__(self, database: Database, worker_id: str, register: Register, epoch: str) -> None:
         self.workers = WorkerStore(database)
         self.worker_id, self.register, self.epoch = worker_id, register, epoch
+        self.receipts: dict[int, FlowReceipt] = {}
         self._seen_workspaces: set[str] = set()
         self._seen_recoveries: dict[int, RecoveryDescriptor] = {}
         self.ready = False
@@ -26,7 +27,7 @@ class WorkerRegistration:
 
     def record_page(self, page: InventoryPage) -> None:
         """Check the whole page before acting on any interrupted assignment."""
-        if page.recoveries and (self.ready or not self.register.execute):
+        if (page.recoveries or page.receipts) and (self.ready or not self.register.execute):
             raise ProtocolViolation("recovery requires an executing worker during registration")
         for item in page.inventory:
             if not self.ready:
@@ -36,10 +37,23 @@ class WorkerRegistration:
             if not self.workers.report_workspace(self.worker_id, self.epoch, item):
                 raise ProtocolViolation("inventory conflicts with workspace ownership")
 
+        for receipt in page.receipts:
+            if receipt.flow_id in self.receipts:
+                raise ProtocolViolation("duplicate Flow receipt in registration")
+            self.receipts[receipt.flow_id] = receipt
+
         for recovery in page.recoveries:
             if recovery.job_id in self._seen_recoveries:
                 raise ProtocolViolation("duplicate execution in registration")
             self._seen_recoveries[recovery.job_id] = recovery
+
+    def waiting_for_ack(self, flow_id: int) -> bool:
+        receipt = self.receipts.get(flow_id)
+        return receipt is not None and not receipt.acknowledged
+
+    def redelivery_evidence(self, flow_id: int, job_id: int) -> RecoveryDescriptor | FlowReceipt | None:
+        """A report about the claim itself takes precedence over any older journal."""
+        return self._seen_recoveries.get(job_id) or self.receipts.get(flow_id)
 
     def finish(self) -> None:
         """Check the complete inventory and publish capabilities for this epoch."""

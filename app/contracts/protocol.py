@@ -49,7 +49,7 @@ from app.domain.models import (
     WorkspaceInventory,
 )
 
-PROTOCOL_VERSION: Literal[47] = 47
+PROTOCOL_VERSION: Literal[48] = 48
 MAX_PAYLOAD_ITEMS = 32
 MessageId = Annotated[str, Field(strict=True, pattern=r"^[0-9a-f]{32}$")]
 ConnectionEpoch = Annotated[str, Field(strict=True, min_length=1, max_length=64)]
@@ -871,7 +871,7 @@ class Message[Payload: ToolCall | ToolResult](ProtocolModel):
     performs static checks only; receipt ACKs confer no business completion or authority.
     """
 
-    protocol_version: Literal[47]
+    protocol_version: Literal[48]
     message_id: MessageId
     connection_epoch: ConnectionEpoch | None
     ack: StrictBool
@@ -916,11 +916,19 @@ class ServerMessage(Message[ServerPayload]):
     control: Literal[None]  # noqa: PYI061 - Pydantic's discriminator requires Literal for null.
 
 
+class FlowReceipt(ExecutionIdentity):
+    """Last result or stop retained in a Flow's single execution journal."""
+
+    flow_id: int
+    acknowledged: StrictBool
+
+
 class InventoryPage(ProtocolModel):
     """A bounded snapshot page. The receiver explicitly requests each subsequent page."""
 
     inventory: list[WorkspaceInventory] = Field(max_length=MAX_PAYLOAD_ITEMS)
     recoveries: list[RecoveryDescriptor] = Field(max_length=MAX_PAYLOAD_ITEMS)
+    receipts: list[FlowReceipt] = Field(default_factory=list, max_length=MAX_PAYLOAD_ITEMS)
     inventory_complete: StrictBool
 
 
@@ -944,7 +952,7 @@ class Register(Message[WorkerPayload], InventoryPage):
                 raise ValueError("allowed coding agents require a default agent")
             if self.coding_agent not in self.allowed_coding_agents:
                 raise ValueError("allowed coding agents must include the default")
-        if not self.execute and self.recoveries:
+        if not self.execute and (self.recoveries or self.receipts):
             raise ValueError("infer-only workers cannot recover coding execution")
         if self.payload:
             raise ValueError("registration cannot carry business payload")
@@ -1089,7 +1097,7 @@ def accept_stop_id(receipt_id: MessageId) -> MessageId:
 
 
 class MessageHeader(TypedDict):
-    protocol_version: Literal[47]
+    protocol_version: Literal[48]
     message_id: MessageId
     connection_epoch: str | None
     ack: bool

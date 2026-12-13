@@ -227,6 +227,32 @@ class ServerCallbacks:
         if page.inventory_complete:
             self.registration.ready = True
             self.session.set_receive_timeout(None)
+            for entry in list(self.dispatch.executions.values()):
+                self._redeliver(entry)
+
+    def _acknowledged(self, flow_id: int, job_id: int, token: str) -> None:
+        """Only an ACK written for the reported journal may release its successor."""
+        receipt = self.registration.receipts.get(flow_id)
+        if receipt is None or (receipt.job_id, receipt.assignment_token) != (job_id, token):
+            return
+        receipt.acknowledged = True
+        for entry in self.dispatch.flows.get(flow_id, ()):
+            if isinstance(entry, Execution) and entry.job_id != job_id:
+                self._redeliver(entry)
+                break
+        del self.registration.receipts[flow_id]
+
+    def _redeliver(self, entry: Execution) -> None:
+        """Rebuild missing inputs through normal preparation, keeping the original claim."""
+        if entry.job is not None or entry.stop is not None or self.registration.waiting_for_ack(entry.flow_id):
+            return
+        proof = self.registration.redelivery_evidence(entry.flow_id, entry.job_id)
+        if proof is None:
+            return
+        job = self.assignments.reopen_dispatch(entry.job_id, self.worker_id, entry.token, self.epoch, entry.flow_id, proof)
+        if job is not None:
+            self.dispatch.remove(entry)
+            self.coordinator.prepare_claim(job, self.worker_id, self.epoch, self.dispatch.add, self.session.wake)
 
     async def _claim_executions(self) -> None:
         if self.registered and self.register.execute:
@@ -336,7 +362,7 @@ class ServerCallbacks:
                 continue
             if isinstance(head, InferenceRequest):
                 continue  # Its running slot handles replies and cancellation.
-            if head.inputs is None or head.stop is not None:
+            if head.inputs is None or head.stop is not None or self.registration.waiting_for_ack(head.flow_id):
                 continue
             assert head.job is not None
             inputs = head.inputs
@@ -505,7 +531,10 @@ class ServerCallbacks:
             await self.results.apply(job.id)
             if self.is_stopping(job.id):
                 return
-        if await self._accept_result(item) and self.matches_current(job.id, item.arguments.assignment_token):
+        if not await self._accept_result(item):
+            return
+        self._acknowledged(job.required_flow_id, job.id, item.arguments.assignment_token)
+        if self.matches_current(job.id, item.arguments.assignment_token):
             self.routes.forget_reply(execution_call_id(job.id, item.arguments.assignment_token))
             entry = self.dispatch.executions[job.id, item.arguments.assignment_token]
             if entry.stop is None:
@@ -564,6 +593,7 @@ class ServerCallbacks:
                 **result_header(item.message_id), method="server.accept_stop", result=fence
             )
         ):
+            self._acknowledged(fence.flow_id, fence.job_id, fence.assignment_token)
             if self.matches_current(fence.job_id, fence.assignment_token):
                 self.routes.forget_reply(execution_call_id(fence.job_id, fence.assignment_token))
             self.routes.forget_reply(stop_call_id(fence))
@@ -718,7 +748,7 @@ class ServerCallbacks:
             if (job.state in {JobState.DONE, JobState.FAILED} and job.started_at is None
                     and job.dispatch_authorized_at is None):
                 return RecoveryDecision(job_id=job_id, assignment_token=token, action="reject")
-            logger.warning("retaining dispatched job {} with incomplete start evidence", job_id)
+            # The final page reconciles unstarted dispatches after all stop fences are known.
             return None
         if recovery.state != "archive" or job.kind is not JobKind.ARCHIVE:
             logger.warning("retaining job {}: original executor exit cannot be confirmed", job_id)

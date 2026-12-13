@@ -14,7 +14,9 @@ from psycopg.types.json import Jsonb
 
 from app.contracts.protocol import (
     Failed,
+    FlowReceipt,
     InferenceResult,
+    RecoveryDescriptor,
     Succeeded,
     TerminalPayload,
     execution_result_kind,
@@ -127,6 +129,42 @@ class AssignmentStore(Repository):
                 " AND " + CURRENT_WORKSPACE_SQL,
                 (worker_id,),
             ).fetchall()
+
+    def reopen_dispatch(
+        self, job_id: int, worker: str, token: str, epoch: str,
+        flow_id: int, proof: RecoveryDescriptor | FlowReceipt,
+    ) -> Job | None:
+        """Reopen a claim only with durable evidence preceding its launch.
+
+        Receiving B durably replaces A before Started. A missing Started alone
+        is insufficient, as the worker may have launched B while disconnected.
+        """
+        if isinstance(proof, RecoveryDescriptor):
+            if proof.state != "received" or (proof.job_id, proof.assignment_token) != (job_id, token):
+                return None
+        elif not proof.acknowledged or proof.flow_id != flow_id:
+            return None
+        with self._db.transaction() as tx, tx.connection() as conn:
+            tx.lock_workflow(flow_id)
+            now = tx.now()
+            row = conn.execute(
+                "UPDATE jobs SET dispatch_authorized_at=NULL,recovery_deadline=NULL,"
+                " lease_expires_at=%s,updated_at=%s WHERE " + _ACTIVE_ASSIGNMENT
+                + " AND " + _ASSIGNMENT_FLOW
+                + " AND flow_id=%s AND dispatch_authorized_at IS NOT NULL"
+                " AND started_at IS NULL AND result_received_at IS NULL"
+                " AND NOT EXISTS (SELECT 1 FROM execution_stops s WHERE s.flow_id=jobs.flow_id AND s.state!='confirmed')"
+                " AND (%s OR EXISTS (SELECT 1 FROM jobs a WHERE a.id=%s AND a.id<jobs.id AND a.flow_id=jobs.flow_id"
+                " AND a.assigned_worker_id=jobs.assigned_worker_id AND a.assignment_token=%s"
+                " AND a.workspace=jobs.workspace AND a.generation=jobs.generation"
+                " AND (a.result_applied_at IS NOT NULL OR EXISTS (SELECT 1 FROM execution_stops s"
+                " WHERE s.job_id=a.id AND s.assignment_token=a.assignment_token AND s.state='confirmed'))"
+                " AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.flow_id=a.flow_id AND j.id>a.id AND j.id<jobs.id"
+                " AND j.kind<>'inference' AND j.dispatch_authorized_at IS NOT NULL))) RETURNING id",
+                (now + tx.lease_duration, now, job_id, worker, token, epoch, flow_id,
+                 isinstance(proof, RecoveryDescriptor), proof.job_id, proof.assignment_token),
+            ).fetchone()
+            return JobStore(tx).get_job(job_id) if row else None
 
     def workspace_demand(self, worker_id: str, epoch: str) -> list[str]:
         """Return unbound queued repositories with room to provision, without claiming jobs."""

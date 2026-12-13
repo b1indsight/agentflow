@@ -20,12 +20,12 @@ from app.contracts.protocol import (
     AcceptResultResponse,
     AcceptStop,
     AcceptStopArguments,
-    AssignmentArguments,
     CancelJob,
     ExecuteRequest,
     ExecuteResult,
     ExecutionIdentity,
     ExecutionStopped,
+    FlowReceipt,
     FlowToolResponse,
     Heartbeat,
     HistoricalArchiveResult,
@@ -115,7 +115,6 @@ class WorkerStateCallbacks:
         self.expected_stop: dict[int, AcceptStop] = {}
         self._accepted: dict[str, AcceptResultResponse | StopAccepted] = {}
         self._started: dict[int, Started] = {}
-        self._successors: dict[int, AssignmentArguments] = {}
         self._terminal: dict[int, ExecuteResult] = {}
         self._stopped: dict[int, StopResult] = {}
         self._stops: dict[int, tuple[StopExecution, asyncio.Task[ExecutionStopped]]] = {}
@@ -172,10 +171,22 @@ class WorkerStateCallbacks:
             raise WorkerProtocolError("critical protocol payload rejected; recovery required")
 
     async def on_opened(self) -> None:
+        receipts = []
+        recoveries = []
         for flow_id, execution in list(self.runtime.executions.items()):
             execution.state.reconcile_acknowledgement()
-            if execution.state.load() is None:
+            recovery = execution.recovery()
+            if recovery is not None:
+                recoveries.append(recovery)
+                continue
+            record = execution.state.load()
+            if record is None:
                 self.runtime.executions.pop(flow_id)
+            elif record.stopped is not None or record.state in ("succeeded", "failed"):
+                receipts.append(FlowReceipt(
+                    flow_id=flow_id, job_id=record.job_id, assignment_token=record.assignment_token,
+                    acknowledged=record.acknowledged,
+                ))
         if not self.runtime.settings.execute:
             # The protocol requires one stable default workspace even without a repository root.
             inventory = [WorkspaceInventory(workspace="0" * 32, repository=None, generation=1, flow_id=None)]
@@ -185,11 +196,6 @@ class WorkerStateCallbacks:
             repo_limit = self.runtime.settings.worker_repo_workspace_limit
         coding_agent = self.runtime.registered_coding_agent
         allowed_agents = self.runtime.registered_allowed_agents
-        recoveries = []
-        for execution in self.runtime.executions.values():
-            recovery = execution.recovery()
-            if recovery is not None:
-                recoveries.append(recovery)
         # Register all concrete targets before requesting archive restarts.
         # Inventory and journal ordering are independent and may span several pages.
         for start in range(0, len(inventory), MAX_PAYLOAD_ITEMS):
@@ -199,10 +205,12 @@ class WorkerStateCallbacks:
             ))
         # The receiver processes a page's inventory before its recovery descriptors.
         self._pages[-1].recoveries = recoveries[:MAX_PAYLOAD_ITEMS]
-        for start in range(MAX_PAYLOAD_ITEMS, len(recoveries), MAX_PAYLOAD_ITEMS):
+        self._pages[-1].receipts = receipts[:MAX_PAYLOAD_ITEMS]
+        for start in range(MAX_PAYLOAD_ITEMS, max(len(recoveries), len(receipts)), MAX_PAYLOAD_ITEMS):
             self._pages.append(InventoryPage(
                 inventory=[],
                 recoveries=recoveries[start:start + MAX_PAYLOAD_ITEMS],
+                receipts=receipts[start:start + MAX_PAYLOAD_ITEMS],
                 inventory_complete=False,
             ))
         self._pages[-1].inventory_complete = True
@@ -348,23 +356,10 @@ class WorkerStateCallbacks:
             arguments.job_id, arguments.assignment_token
         ):
             raise WorkerProtocolError("assignment has no authorized execution identity")
-        # A committed result can free the server slot before the worker receives
-        # its ACK. Hold only the successor that would overwrite this Flow's journal.
-        owner = self.runtime.executions.get(arguments.flow_id)
-        previous = owner.state.load() if owner is not None else None
-        if (previous is not None and previous.job_id != arguments.job_id
-                and (previous.job_id in self.expected_result or previous.job_id in self.expected_stop)):
-            if self._successors.setdefault(previous.job_id, arguments) != arguments:
-                raise WorkerProtocolError("conflicting successors for one Flow")
-            return
-        await self._execute(arguments)
-
-    async def _execute(self, arguments: AssignmentArguments) -> None:
-        """Persist the assignment and write Started before launching its executor."""
         execution = self.runtime.receive(arguments)
         record = execution.state.load()
         assert record is not None
-        if record.state != "received":
+        if record.state != "received" or record.acknowledged or record.stopped is not None:
             if not record.acknowledged:
                 await self.flush_execution()
             return  # Duplicate delivery never starts a second agent or rewrites the journal.
@@ -420,8 +415,6 @@ class WorkerStateCallbacks:
         self._terminal.pop(record.job_id, None)
         self._started.pop(record.job_id, None)
         self._remember_acceptance(reply)
-        if record.job_id not in self._stops and (following := self._successors.pop(record.job_id, None)):
-            await self._execute(following)
 
     async def on_stop(self, call: StopExecution, message: ServerMessageUnion) -> None:
         if call.message_id != stop_call_id(call.arguments):
@@ -481,8 +474,6 @@ class WorkerStateCallbacks:
         self._stopped.pop(record.job_id, None)
         self._stops.pop(record.job_id, None)
         self._remember_acceptance(reply)
-        if following := self._successors.pop(record.job_id, None):
-            await self._execute(following)
 
     def _remember_acceptance(self, reply: AcceptResultResponse | StopAccepted) -> None:
         """Bound completed correlations independently of durable journals and workspace reuse."""

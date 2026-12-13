@@ -115,11 +115,7 @@ class JobCoordinator:
             claimed = self.assignments.assign_job(worker, token, epoch)
             if claimed is None:
                 break
-            task = asyncio.create_task(self._initialize_and_enqueue(
-                connection, claimed, worker, token, epoch, enqueue,
-            ))
-            connection.pending[token] = (claimed, task)
-            task.add_done_callback(lambda _: wake())
+            self.prepare_claim(claimed, worker, epoch, enqueue, wake)
         else:
             wake()  # Other free workspaces may still have eligible jobs.
 
@@ -128,6 +124,18 @@ class JobCoordinator:
                 self._renew_reservations(connection, worker, epoch, heartbeat_interval, queued)
             )
             connection.renewal.add_done_callback(lambda _: wake())
+
+    def prepare_claim(
+        self, job: Job, worker: str, epoch: str,
+        enqueue: Callable[[Job, ExecutionInputs], object], wake: Callable[[], None],
+    ) -> None:
+        """Prepare new and reconnected claims off the connection driver."""
+        connection = self.claims.setdefault((worker, epoch), ConnectionClaims())
+        token = job.assignment_token
+        assert token is not None and token not in connection.pending
+        task = asyncio.create_task(self._initialize_and_enqueue(connection, job, worker, token, epoch, enqueue))
+        connection.pending[token] = (job, task)
+        task.add_done_callback(lambda _: wake())
 
     async def _renew_reservations(
         self, connection: ConnectionClaims, worker: str, epoch: str, interval: float,

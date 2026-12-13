@@ -70,16 +70,17 @@ Flow 工具请求由 ServerFlowCallbacks 处理，文件请求由 ServerFileCall
 
 ## 第一步展开：worker 在注册时上报什么？
 
-每次连接打开，worker 的 `WorkerStateCallbacks.on_opened()` 从本机组装两份列表，随后构造第一条 `Register`。控制端的 `WorkerRegistration.record_page()` 消费这两份列表。[发送入口](../../app/worker/transport/state.py#L181) · [接收入口](../../app/controler/workers/registration.py)
+每次连接打开，worker 的 `WorkerStateCallbacks.on_opened()` 从本机组装三份列表，随后构造第一条 `Register`。控制端的 `WorkerRegistration.record_page()` 消费这三份列表。[发送入口](../../app/worker/transport/state.py#L181) · [接收入口](../../app/controler/workers/registration.py)
 
 | 列表 | 来源 | 一条记录表示什么 |
 |---|---|---|
 | `inventory` | 支持执行的 worker 调用 `RepositoryWorkspaces.inventory()`，从 worker 根目录下的 `worker.sqlite3` 的 `kv` 表加载已登记的工作区清单。仅支持推理的 worker 则构造一个固定默认槽位。 | 每项含槽位 ID、仓库、代次、绑定的 Flow ID。默认推理槽位的仓库为空；仓库槽位若尚无已登记的目录身份且没有绑定，则此次略过。[清单读取](../../app/worker/execution/workspaces.py#L96) · [库存生成](../../app/worker/execution/workspaces.py#L188) |
 | `recoveries` | worker 从本机执行日志提取需要控制端做决定的中断任务。 | 每项包含 Job ID、分配 token 和状态（`received`、`started` 或 `archive`）。仍在运行、有结果或已有停止回执的任务都省略。[执行记录](../../app/worker/state/execution.py#L67) · [执行器状态](../../app/worker/execution/lifecycle.py#L179) |
+| `receipts` | worker 从各 Flow 当前的持久化日志读取结果或停止回执。 | 每项包含 Flow ID、Job ID、分配 token 和本地是否已确认。完整结果和停止回执仍走正常业务消息。 |
 
-**为什么分页？** 协议规定每页的 `inventory` 和 `recoveries` 各自最多 32 项。工作区数和待核对执行数独立增长，分页让单条注册消息的条目数有界。worker 先按 32 项拆库存，在最后一个库存页附上第一批恢复记录，再为剩余恢复记录单独分页。控制端也在每页内先处理库存，再处理恢复记录，所以作出恢复决定前已有全部上报的工作区身份。[每个列表的上限](../../app/contracts/protocol.py#L903) · [分页顺序](../../app/worker/transport/state.py#L200)
+**为什么分页？** 协议规定每页的 `inventory`、`recoveries` 和 `receipts` 各自最多 32 项。工作区数和待核对执行数独立增长，分页让单条注册消息的条目数有界。worker 先按 32 项拆库存，在最后一个库存页附上第一批恢复记录和回执摘要，再为剩余记录分页。控制端也在每页内先处理库存，再处理恢复记录，所以作出恢复决定前已有全部上报的工作区身份。[每个列表的上限](../../app/contracts/protocol.py#L903) · [分页顺序](../../app/worker/transport/state.py#L200)
 
-例如，含默认槽位在内共有 33 个工作区、2 条恢复记录。首包 `Register` 带 32 个工作区、0 条恢复记录，末页标记为假。控制端回 `Registered(ready=False)`，worker 随即发一条 `Inventory`，带剩余 1 个工作区和 2 条恢复记录，标记 `inventory_complete=True`。控制端验证最后一页的库存和连接归属后回复 `Registered(ready=True)`。如果两份列表各自都能放进第一页，这次握手只需一来一回。[下一页触发条件](../../app/worker/transport/state.py#L274) · [末页核对](../../app/controler/workers/registration.py)
+例如，含默认槽位在内共有 33 个工作区、2 条恢复记录。首包 `Register` 带 32 个工作区、0 条恢复记录，末页标记为假。控制端回 `Registered(ready=False)`，worker 随即发一条 `Inventory`，带剩余 1 个工作区和 2 条恢复记录，标记 `inventory_complete=True`。控制端验证最后一页的库存和连接归属后回复 `Registered(ready=True)`。如果三份列表各自都能放进第一页，这次握手只需一来一回。[下一页触发条件](../../app/worker/transport/state.py#L274) · [末页核对](../../app/controler/workers/registration.py)
 
 ### 库存页处理的三个边界问题
 
@@ -91,11 +92,26 @@ Flow 工具请求由 ServerFlowCallbacks 处理，文件请求由 ServerFileCall
 
 **3. 停止回执如何补发？** 控制端在发出就绪回复之前先发送尚待处理的停止请求。若 worker 已上报原执行器丢失，控制端保留该 Flow 的占用，等待可靠的退出证据。worker 已持有停止回执时，直接补发 `StopResult` 和 `AcceptStop`。控制端在收到历史回执时才按原请求 ID 查找已确认的停止记录，核验凭据和回执摘要，不清理已经复用的工作区。[停止确认](../../app/persistence/stops.py) · [回执丢失的重连场景](../../tests/test_stop_protocol.py#L607)
 
-## 协议 v47 如何按 Flow 续接执行？
+## 协议 v48 如何按 Flow 续接执行？
 
 1. 支持执行的连接在 `on_opened` 时由控制端用 [reconnect_claims](../../app/persistence/assignments.py) 查询这个 worker 在当前工作区和代次下仍持有的 Job。确认从未发送且允许重新排队的任务立即归还。其余任务按 `(job_id, token)` 在 [DispatchQueue](../../app/controler/workers/dispatch_queue.py) 保留各自的 Flow 队首，暂不续租，也不计入活跃执行的心跳超时。
 2. worker 只为无法自行继续的执行请求恢复。回复必须匹配当前页的 Job ID 和分配 token。`resume` 只允许重启已冻结的归档任务，`reject` 只允许清理尚未启动的记录。没有决定时保留执行现场。注册完成后，存活的执行器直接发心跳和工具调用，已完成的任务直接补发结果和确认请求。没有上报某个 Job 并不能证明它的日志丢失。[发送逻辑](../../app/worker/transport/state.py)
-3. [ServerCallbacks](../../app/controler/workers/callbacks.py) 收到匹配的业务消息后，按新连接代次、当前分配和工作区归属核对并续租。一个 Flow 的消息不会更新其他 Flow 的租约。已应用的结果可按持久化摘要重复确认。若同一 Flow 的下一任务先于旧回执的确认到达，worker 暂存它，等确认落盘后再启动。[并行恢复测试](../../tests/test_worker_handler.py#L467) · [后继任务测试](../../tests/test_worker_client.py#L152)
+3. [ServerCallbacks](../../app/controler/workers/callbacks.py) 收到匹配的业务消息后，按新连接代次、当前分配和工作区归属核对并续租。一个 Flow 的消息不会更新其他 Flow 的租约。已应用的结果可按持久化摘要重复确认。同一 Flow 有未确认回执时，控制端等待 ACK 写出后才派发后继任务。[并行恢复测试](../../tests/test_worker_handler.py#L467) · [后继任务测试](../../tests/test_worker_client.py#L152)
+
+### 2026-12-13 连续断线后补发同一 Flow 的后继任务
+
+A 的结果提交后，控制端可以领取 B。过去 worker 在等待 A 的 ACK 时把 B 暂存在连接里，二次断线会丢掉 B。v48 将补发责任移到控制端，移除了 worker 的暂存队列。升级时两端需要同时更新。
+
+| worker 日志 | 控制端动作 |
+|---|---|
+| A 的结果或停止回执未确认 | 校验补发的业务消息并写出 ACK，再处理 B。未收到回执的其他 Flow 不影响本 Flow。 |
+| A 的回执已确认 | 直接检查 B，无需重放 A。 |
+| B 为 `received` | 校验 B 自身的分配身份，重新准备输入。worker 复核本地工作区后才发 Started。 |
+| B 为 `started` 或没有可靠证据 | 不补发普通任务，继续按原规则处理活跃消息和冻结归档。 |
+
+worker 在启动 B 前会先以 B 的记录覆盖 A 的日志。控制端只接受同一 worker、Flow、工作区和代次下的前序回执，并排除中间已授权派发的任务。无论哪种证据，B 都必须仍被当前连接持有、已授权派发、尚无 Started 和结果，且 Flow 没有待处理的停止请求。[数据库校验](../../app/persistence/assignments.py) 通过后，控制端保留 B 原来的 job ID 和 token，按正常准备流程重新生成输入和凭据。单凭缺少 Started 无法推断 B 未启动。
+
+[连续丢失 ACK 和后继任务的测试](../../tests/test_worker_handler.py) · [进程重启后恢复输入的测试](../../tests/test_worker_client.py)
 
 ## 讨论的起点
 

@@ -333,6 +333,7 @@ class WorkerRuntime:
         """Validate the supplied concrete location before recording or starting an executor."""
         if not self.settings.execute:
             raise WorkerProtocolError("coding is disabled for this worker")
+        redelivered = False
         execution = self.executions.get(assignment.flow_id)
         if execution is not None:
             record = execution.state.load()
@@ -342,11 +343,13 @@ class WorkerRuntime:
                 agent = None if isinstance(assignment.task, (ArchiveTask, WorkspaceInitTask)) else assignment.task.coding_agent
                 target = (record.selected_workspace, record.selected_generation, record.selected_repository,
                           record.coding_agent)
-                if target != (assignment.workspace, assignment.generation, assignment.task.repo, agent) or (
-                    execution.state.assignment is not None and execution.state.assignment != assignment
-                ):
+                if target != (assignment.workspace, assignment.generation, assignment.task.repo, agent):
                     raise WorkerProtocolError("repeated assignment changed its execution target")
-                return execution
+                redelivered = record.state == "received" and not record.acknowledged and record.stopped is None
+                if not redelivered:
+                    if execution.state.assignment is not None and execution.state.assignment != assignment:
+                        raise WorkerProtocolError("repeated assignment changed its execution target")
+                    return execution
         slot = next((item for item in self.workspaces.inventory()
                      if item.workspace == assignment.workspace), None)
         superseding = (slot is not None and assignment.generation > slot.generation
@@ -363,7 +366,11 @@ class WorkerRuntime:
                 raise WorkerProtocolError("workspace has another live or unknown execution")
         if execution is None:
             execution = self._create_execution(assignment.flow_id)
-        execution.receive(assignment)
+        if redelivered:
+            # Recheck the actual workspace before restoring inputs and a freshly signed credential.
+            execution.state.record_received(assignment)
+        else:
+            execution.receive(assignment)
         self.executions[assignment.flow_id] = execution
         return execution
 

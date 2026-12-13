@@ -19,6 +19,7 @@ from app.contracts.protocol import (
     ExecuteResult,
     ExecutionIdentity,
     Failed,
+    FlowReceipt,
     Heartbeat,
     InitialTaskResult,
     Inventory,
@@ -467,6 +468,46 @@ async def test_gateway_disconnect_policy(store, queued_coding, disconnect_after_
     assert binding.released_at is None
     assert next(w for w in store.workers.list_workspaces("worker-1")
                 if w.workspace == job.workspace).current_job_id == job.id
+
+
+@pytest.mark.parametrize("evidence", ["received", "started", "missing"])
+async def test_lost_started_requires_positive_unstarted_evidence(store, queued_coding, server_runtime, evidence):
+    # The server observed the same disconnect in all three cases. Only a durable
+    # received journal proves the executor did not launch before the link failed.
+    runtime = server_runtime()
+    original = server_callbacks(runtime, "worker-1", "old")
+    original.session.send = AsyncMock(return_value=True)
+    original.on_published()
+    await original.on_opened()
+    job = store.assignments.assign_job("worker-1", "token", "old")
+    assert store.stops.authorize_dispatch(job.id, "worker-1", "token", "old")
+    original.on_closed()
+
+    callbacks = server_callbacks(runtime, "worker-1", "new")
+    if evidence != "missing":
+        callbacks.register.recoveries = [
+            RecoveryDescriptor(job_id=job.id, assignment_token="token", state=evidence)
+        ]
+    callbacks.session.send = AsyncMock(return_value=True)
+    callbacks.bind(Dispatcher())
+    callbacks.routes.freeze()
+    callbacks.on_published()
+    try:
+        await callbacks.on_opened()
+        await callbacks.routes.prepare()
+        for _, task in list(runtime.coordinator.claims["worker-1", "new"].pending.values()):
+            await task
+        await callbacks.routes.prepare()
+        await callbacks.poll()
+        sent = [item for call in callbacks.session.send.call_args_list for item in call.args[0].payload]
+        if evidence == "received":
+            request, = sent
+            assert isinstance(request, ExecuteRequest)
+            assert (request.arguments.job_id, request.arguments.assignment_token) == (job.id, "token")
+        else:
+            assert not sent and not callbacks.matches_current(job.id, "token")
+    finally:
+        await callbacks.aclose()
 
 
 async def test_reconnect_confirms_each_flow_only_on_its_own_traffic(store, server_runtime):
@@ -937,7 +978,8 @@ async def test_split_result_acceptance_orders_same_flow_successor_after_ack(stor
         return from_job(job, task, **settings)
 
     monkeypatch.setattr(ExecuteRequest, "from_job", staticmethod(build))
-    callbacks = server_callbacks(server_runtime(), "worker-1", "epoch")
+    runtime = server_runtime()
+    callbacks = server_callbacks(runtime, "worker-1", "epoch")
     callbacks.session.send = AsyncMock(return_value=True)
     routes = Dispatcher[WorkerMessageUnion]()
     callbacks.bind(routes)
@@ -979,6 +1021,53 @@ async def test_split_result_acceptance_orders_same_flow_successor_after_ack(stor
         assert required(store.jobs.get_job(following.id)).dispatch_authorized_at is not None
     finally:
         await callbacks.aclose()
+
+    callbacks.on_closed()
+    # Lose the ACK and B twice, then lose only B. The same durable claim must
+    # follow each missing ACK and never need another result after it was received.
+    for epoch, acknowledged in (("second", False), ("third", False), ("fourth", True)):
+        callbacks = server_callbacks(runtime, "worker-1", epoch)
+        callbacks.register.receipts = [FlowReceipt(
+            flow_id=job.flow_id, job_id=job.id, assignment_token=token, acknowledged=acknowledged,
+        )]
+        callbacks.session.send = AsyncMock(return_value=True)
+        callbacks.bind(Dispatcher())
+        callbacks.routes.freeze()
+        callbacks.on_published()
+        try:
+            await callbacks.on_opened()
+            await callbacks.routes.prepare()
+            await callbacks.poll()
+            if not acknowledged:
+                assert not any(call.args[0].payload for call in callbacks.session.send.call_args_list)
+                await callbacks.routes.route(worker_message(terminal, accept, epoch=epoch)).run()
+            await callbacks.routes.prepare()
+            for _, task in list(callbacks.coordinator.claims["worker-1", epoch].pending.values()):
+                await task
+            await callbacks.routes.prepare()
+            await callbacks.poll()
+            sent = [item for call in callbacks.session.send.call_args_list for item in call.args[0].payload]
+            assert [type(item) for item in sent] == (
+                [ExecuteRequest] if acknowledged else [AcceptResultResponse, ExecuteRequest]
+            )
+            assert (sent[-1].arguments.job_id, sent[-1].arguments.assignment_token) == (following.id, following_token)
+            if acknowledged:
+                # Neither a stale predecessor token nor a delayed replay after Started can reset the claim.
+                receipt = callbacks.register.receipts[0]
+                assert store.assignments.reopen_dispatch(
+                    following.id, "worker-1", following_token, epoch, job.flow_id,
+                    receipt.model_copy(update={"assignment_token": "old"}),
+                ) is None
+                assert store.assignments.start_assignment(
+                    following.id, following.attempt_id, "worker-1", following_token, epoch,
+                )
+                assert store.assignments.reopen_dispatch(
+                    following.id, "worker-1", following_token, epoch, job.flow_id,
+                    receipt,
+                ) is None
+        finally:
+            await callbacks.aclose()
+            callbacks.on_closed()
 
 
 async def test_repeated_result_acceptance_checks_identity_before_replaying(server_runtime):
