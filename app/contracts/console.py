@@ -64,10 +64,14 @@ class FlowTarget(ConsoleModel):
     installation_id: int = Field(strict=True, gt=0)
 
 
-class FlowTargetPage(ConsoleModel):
-    items: list[FlowTarget]
+class CursorPage[T](ConsoleModel):
+    items: list[T]
     next_cursor: str | None
     has_more: bool
+
+
+class FlowTargetPage(CursorPage[FlowTarget]):
+    pass
 
 
 class UpdateSkillRepositoryRequest(ConsoleModel):
@@ -198,17 +202,12 @@ class FlowDetail(FlowSummary):
     workspace_diff: WorkspaceDiff | None = None
 
 
-class FlowPage(ConsoleModel):
-    items: list[FlowSummary]
+class FlowPage(CursorPage[FlowSummary]):
     counts: dict[Phase, int]
-    next_cursor: str | None
-    has_more: bool
 
 
-class RepositoryPage(ConsoleModel):
-    items: list[str]
-    next_cursor: str | None
-    has_more: bool
+class RepositoryPage(CursorPage[str]):
+    pass
 
 
 class JobSummary(ConsoleModel):
@@ -227,10 +226,8 @@ class JobSummary(ConsoleModel):
     error_code: str | None
 
 
-class JobPage(ConsoleModel):
-    items: list[JobSummary]
-    next_cursor: str | None
-    has_more: bool
+class JobPage(CursorPage[JobSummary]):
+    pass
 
 
 class InferenceNotice(ConsoleModel):
@@ -251,11 +248,8 @@ class InferenceNotice(ConsoleModel):
     next_condition: str
 
 
-class InferenceNoticePage(ConsoleModel):
-    items: list[InferenceNotice]
+class InferenceNoticePage(CursorPage[InferenceNotice]):
     snapshot: int = Field(ge=0)
-    next_cursor: str | None
-    has_more: bool
 
 
 class ActivityItem(ConsoleModel):
@@ -279,12 +273,9 @@ class ActivityItem(ConsoleModel):
     metadata: dict[str, JsonValue]
 
 
-class ActivityPage(ConsoleModel):
-    items: list[ActivityItem]
+class ActivityPage(CursorPage[ActivityItem]):
     snapshot: int
     total: int
-    next_cursor: str | None
-    has_more: bool
     sources: list[SourceStatus]
     changes: dict[str, int] = Field(default_factory=dict)
 

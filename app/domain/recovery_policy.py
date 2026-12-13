@@ -36,28 +36,6 @@ class JobRecoveryFacts(BaseModel):
     has_pending_stop: bool = False
 
 
-class BindingRecoveryFacts(BaseModel):
-    """An unreleased binding, read after this sweep's job transitions are applied."""
-
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    flow_id: int
-    worker_id: str
-    flow_state: FlowState
-    delivery_state: DeliveryState | None
-    recovery_deadline: datetime | None
-    has_pending_stop: bool = False
-    has_unreclaimed_execution: bool = False
-    has_unapplied_result: bool = False
-
-
-def _preserve_delivery(flow_state: FlowState, delivery_state: DeliveryState | None) -> bool:
-    return flow_state is not FlowState.ARCHIVED and delivery_state in {
-        DeliveryState.CLOSED,
-        DeliveryState.MERGED,
-    }
-
-
 def decide_job_recovery(job: JobRecoveryFacts, now: datetime) -> RecoveryAction:
     """Requeue only proven unstarted work; unknown execution retains ownership.
 
@@ -75,19 +53,6 @@ def decide_job_recovery(job: JobRecoveryFacts, now: datetime) -> RecoveryAction:
     if job.recovery_deadline is None or job.recovery_deadline > now:
         return RecoveryAction.KEEP
     return RecoveryAction.BLOCKED if may_have_executed else RecoveryAction.KEEP
-
-
-def should_release_binding(binding: BindingRecoveryFacts, now: datetime) -> bool:
-    """An applied result does not reclaim its workspace; retain it until explicit cleanup."""
-    return (
-        binding.recovery_deadline is not None
-        and binding.recovery_deadline <= now
-        and binding.flow_state is not FlowState.FINALIZING
-        and not _preserve_delivery(binding.flow_state, binding.delivery_state)
-        and not binding.has_pending_stop
-        and not binding.has_unreclaimed_execution
-        and not binding.has_unapplied_result
-    )
 
 
 class PreparationRetry(BaseModel):

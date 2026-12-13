@@ -7,7 +7,7 @@ from typing import Annotated, Any
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, PrivateAttr
 
-from app.github._fields import unobserved_field
+from app.github._fields import ObservedResource, unobserved_field
 from app.github.errors import GitHubError, GitHubErrorKind, translate_errors
 from app.github.pagination import Batch, validate_limit
 from app.github.pull_requests import PullRequest
@@ -31,14 +31,14 @@ class ReviewComment(BaseModel):
     original_commit_id: str | None = None
 
 
-class ReviewThread(BaseModel):
+class ReviewThread(ObservedResource):
     """Bind known IDs locally, or retain one query's complete thread evidence.
 
     `refetch()` returns a new observation. `resolve()` returns a copy with only
     confirmed resolution facts changed; it does not refresh comments or coverage.
     """
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    _unobserved_message = "review thread {name} has not been observed"
 
     thread_id: str = Field(min_length=1)
     repo: str = Field(min_length=1)
@@ -90,12 +90,6 @@ class ReviewThread(BaseModel):
             roots = {comment.github_id for comment in comments if comment.reply_to_id is None}
             if roots and roots != {root_comment_id}:
                 raise ValueError("root comment ID does not match the observed review thread")
-
-    def __getattribute__(self, name: str) -> Any:
-        if (name in type(self).model_fields
-                and name not in object.__getattribute__(self, "__pydantic_fields_set__")):
-            raise AttributeError(f"review thread {name} has not been observed")
-        return super().__getattribute__(name)
 
     @property
     def pull_request(self) -> PullRequest:

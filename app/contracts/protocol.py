@@ -7,7 +7,7 @@ import json
 from collections.abc import Mapping
 from datetime import datetime
 from enum import StrEnum
-from typing import Annotated, Literal, Self, TypedDict, get_args
+from typing import Annotated, ClassVar, Literal, Self, TypedDict, get_args
 from uuid import UUID, uuid4, uuid5
 
 from pydantic import (
@@ -364,8 +364,17 @@ class ToolCall(ProtocolModel):
         return None
 
 
+class _ExecutionCall(ToolCall):
+    arguments: ExecutionIdentity | StopFence
+
+    def execution(self) -> tuple[int, str]:
+        return self.arguments.job_id, self.arguments.assignment_token
+
+
 class ToolResult(ProtocolModel):
     """A method-specific result correlated to one invocation, not its containing message."""
+
+    _outcome_spec: ClassVar[tuple[str, str, str] | None] = None
 
     type: Literal["tool_result"]
     message_id: MessageId
@@ -376,11 +385,22 @@ class ToolResult(ProtocolModel):
     def _reply_identity(self) -> Self:
         if self.reply_to == self.message_id:
             raise ValueError("a result cannot reply to itself")
+        if self._outcome_spec is not None:
+            ok_field, err_field, message = self._outcome_spec
+            if (getattr(self, ok_field) is None) == (getattr(self, err_field) is None):
+                raise ValueError(message)
         return self
 
     def execution(self) -> tuple[int, str] | None:
         """The coding assignment this item reports on; None for independent queries."""
         return None
+
+
+class _ExecutionResult(ToolResult):
+    result: ExecutionIdentity | StopFence
+
+    def execution(self) -> tuple[int, str]:
+        return self.result.job_id, self.result.assignment_token
 
 
 class PayloadValidationError(ProtocolModel):
@@ -422,10 +442,6 @@ class ExecuteRequest(ToolCall):
         return cls(**call_header(execution_call_id(job.id, token)), method="worker.execute", arguments=arguments)
 
 
-# Keep the original Python import compatible with the existing wire contract.
-Assignment = ExecuteRequest
-
-
 class StopExecution(ToolCall):
     method: Literal["worker.stop"]
     arguments: StopFence
@@ -457,13 +473,10 @@ class FlowSearchQuery(ProtocolModel):
     cursor: str | None = Field(default=None, min_length=1, max_length=1024)
 
 
-class FlowSearchCall(ToolCall):
+class FlowSearchCall(_ExecutionCall):
     method: Literal["server.search_flows"]
     arguments: ExecutionIdentity
     query: FlowSearchQuery
-
-    def execution(self) -> tuple[int, str]:
-        return self.arguments.job_id, self.arguments.assignment_token
 
 
 class FlowSearchItem(ProtocolModel):
@@ -483,37 +496,26 @@ class FlowSearchPage(ProtocolModel):
 
 
 class FlowSearchResult(ToolResult):
+    _outcome_spec = ("page", "error", "flow search requires exactly one outcome")
+
     method: Literal["server.search_flows"]
     page: FlowSearchPage | None = None
     error: str | None = None
 
-    @model_validator(mode="after")
-    def _one_outcome(self) -> Self:
-        if (self.page is None) == (self.error is None):
-            raise ValueError("flow search requires exactly one outcome")
-        return self
 
-
-class RenewPushCredential(ToolCall):
+class RenewPushCredential(_ExecutionCall):
     """Worker-only request; installation, repository and permissions are server-owned."""
 
     method: Literal["worker.renew_push_credential"]
     arguments: ExecutionIdentity
 
-    def execution(self) -> tuple[int, str]:
-        return self.arguments.job_id, self.arguments.assignment_token
-
 
 class RenewPushCredentialResult(ToolResult):
+    _outcome_spec = ("secret", "error", "credential renewal requires exactly one outcome")
+
     method: Literal["worker.renew_push_credential"]
     secret: PushSecret | None = None
     error: str | None = None
-
-    @model_validator(mode="after")
-    def _one_outcome(self) -> Self:
-        if (self.secret is None) == (self.error is None):
-            raise ValueError("credential renewal requires exactly one outcome")
-        return self
 
 
 class WorkspaceDiffQuery(ToolCall):
@@ -548,27 +550,19 @@ class FileQuery(ToolCall):
 
 
 class FileRegistered(ToolResult):
+    _outcome_spec = ("link", "error", "file registration requires exactly one outcome")
+
     method: Literal["server.file_register"]
     link: str | None = Field(default=None, pattern=r"^/api/files/[0-9a-f]{32}$")
     error: FileError | None = None
 
-    @model_validator(mode="after")
-    def _one_outcome(self) -> Self:
-        if (self.link is None) == (self.error is None):
-            raise ValueError("file registration requires exactly one outcome")
-        return self
-
 
 class FileResult(ToolResult):
+    _outcome_spec = ("content_base64", "error", "file result requires exactly one outcome")
+
     method: Literal["worker.file_read"]
     content_base64: str | None = Field(default=None, max_length=MAX_FILE_BASE64)
     error: FileError | None = None
-
-    @model_validator(mode="after")
-    def _one_outcome(self) -> Self:
-        if (self.content_base64 is None) == (self.error is None):
-            raise ValueError("file result requires exactly one outcome")
-        return self
 
 
 class InferenceRequest(ToolCall):
@@ -654,49 +648,33 @@ class ProvisionResult(ToolResult):
     error: ProvisionError | None
 
 
-class Started(ToolCall):
+class Started(_ExecutionCall):
     method: Literal["server.execution_started"]
     arguments: ExecutionIdentity
 
-    def execution(self) -> tuple[int, str]:
-        return self.arguments.job_id, self.arguments.assignment_token
 
-
-class AcceptResultRequest(ToolCall):
+class AcceptResultRequest(_ExecutionCall):
     method: Literal["server.accept_result"]
     arguments: AcceptResultArguments
 
-    def execution(self) -> tuple[int, str]:
-        return self.arguments.job_id, self.arguments.assignment_token
 
-
-class AcceptStop(ToolCall):
+class AcceptStop(_ExecutionCall):
     method: Literal["server.accept_stop"]
     arguments: AcceptStopArguments
 
-    def execution(self) -> tuple[int, str]:
-        return self.arguments.job_id, self.arguments.assignment_token
 
-
-class FlowToolRequest(ToolCall):
+class FlowToolRequest(_ExecutionCall):
     arguments: FlowToolArguments
-
-    def execution(self) -> tuple[int, str]:
-        return self.arguments.job_id, self.arguments.assignment_token
 
 
 class ExecuteResult(ToolResult):
+    _outcome_spec = ("result", "error", "execution result requires exactly one of result or error")
+
     method: Literal["worker.execute"]
     job_id: int
     assignment_token: str
     result: ExecutionResult | None = None
     error: str | None = None
-
-    @model_validator(mode="after")
-    def _one_outcome(self) -> Self:
-        if (self.result is None) == (self.error is None):
-            raise ValueError("execution result requires exactly one of result or error")
-        return self
 
     def execution(self) -> tuple[int, str]:
         return self.job_id, self.assignment_token
@@ -711,54 +689,37 @@ class ExecuteResult(ToolResult):
         return Failed(job_id=self.job_id, assignment_token=self.assignment_token, error=self.error)
 
 
-class StopResult(ToolResult):
+class StopResult(_ExecutionResult):
     method: Literal["worker.stop"]
     result: ExecutionStopped | MissingExecution
 
-    def execution(self) -> tuple[int, str]:
-        return self.result.job_id, self.result.assignment_token
-
 
 class ConversationResult(ToolResult):
+    _outcome_spec = ("page", "error", "conversation result requires exactly one of page or error")
+
     method: Literal["worker.history"]
     page: HistoryPage | None = None
     error: ConversationError | None = None
 
-    @model_validator(mode="after")
-    def _one_outcome(self) -> Self:
-        if (self.page is None) == (self.error is None):
-            raise ValueError("conversation result requires exactly one of page or error")
-        return self
-
 
 class InferenceResult(ToolResult):
+    _outcome_spec = ("output", "failure", "inference result requires exactly one outcome")
+
     method: Literal["worker.infer"]
     job_id: int = Field(strict=True, gt=0)
     assignment_token: str = Field(strict=True, min_length=1)
     output: InferenceOutput | None = None
     failure: InferenceFailure | None = None
 
-    @model_validator(mode="after")
-    def _one_outcome(self) -> Self:
-        if (self.output is None) == (self.failure is None):
-            raise ValueError("inference result requires exactly one outcome")
-        return self
 
-
-class AcceptResultResponse(ToolResult):
+class AcceptResultResponse(_ExecutionResult):
     method: Literal["server.accept_result"]
     result: ResultAcceptance
 
-    def execution(self) -> tuple[int, str]:
-        return self.result.job_id, self.result.assignment_token
 
-
-class StopAccepted(ToolResult):
+class StopAccepted(_ExecutionResult):
     method: Literal["server.accept_stop"]
     result: StopFence
-
-    def execution(self) -> tuple[int, str]:
-        return self.result.job_id, self.result.assignment_token
 
 
 class FlowToolErrorKind(StrEnum):
@@ -887,6 +848,8 @@ class Message[Payload: ToolCall | ToolResult](ProtocolModel):
     """
 
     protocol_version: Literal[46]
+    _no_payload_error: ClassVar[str | None] = None
+
     message_id: MessageId
     connection_epoch: ConnectionEpoch | None
     ack: StrictBool
@@ -916,6 +879,8 @@ class Message[Payload: ToolCall | ToolResult](ProtocolModel):
                 raise ValueError("Register has no epoch or prior control to acknowledge")
         elif self.control != "error" and self.connection_epoch is None:
             raise ValueError("established-connection messages require an epoch")
+        if self._no_payload_error is not None and self.payload:
+            raise ValueError(self._no_payload_error)
         return self
 
 
@@ -967,26 +932,18 @@ class Register(Message[WorkerPayload], InventoryPage):
 
 
 class Inventory(Message[WorkerPayload], InventoryPage):
-    control: Literal["inventory"]
+    _no_payload_error = "inventory cannot carry business payload"
 
-    @model_validator(mode="after")
-    def _no_payload(self) -> Self:
-        if self.payload:
-            raise ValueError("inventory cannot carry business payload")
-        return self
+    control: Literal["inventory"]
 
 
 class Registered(Message[ServerPayload]):
+    _no_payload_error = "registration decisions cannot carry business payload"
+
     control: Literal["registered"]
     heartbeat_interval: float
     recoveries: list[RecoveryDecision] = Field(max_length=MAX_PAYLOAD_ITEMS)
     ready: StrictBool
-
-    @model_validator(mode="after")
-    def _recovery_payload(self) -> Self:
-        if self.payload:
-            raise ValueError("registration decisions cannot carry business payload")
-        return self
 
 
 class Heartbeat(Message[WorkerPayload]):
@@ -1008,27 +965,19 @@ class Heartbeat(Message[WorkerPayload]):
 class CancelJob(Message[ServerPayload]):
     """Cancel only the inference assignment identified by this connection and token."""
 
+    _no_payload_error = "CancelJob cannot carry business payload"
+
     control: Literal["cancel_job"]
     job_id: int = Field(strict=True, gt=0)
     assignment_token: str = Field(strict=True, min_length=1)
 
-    @model_validator(mode="after")
-    def _no_payload(self) -> Self:
-        if self.payload:
-            raise ValueError("CancelJob cannot carry business payload")
-        return self
-
 
 class ProtocolError(Message[ServerPayload]):
+    _no_payload_error = "ProtocolError cannot carry business payload"
+
     control: Literal["error"]
     code: str
     detail: str
-
-    @model_validator(mode="after")
-    def _no_payload(self) -> Self:
-        if self.payload:
-            raise ValueError("ProtocolError cannot carry business payload")
-        return self
 
 
 WorkerMessageUnion = Annotated[Register | Inventory | Heartbeat | WorkerMessage, Field(discriminator="control")]
