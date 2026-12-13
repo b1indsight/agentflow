@@ -3,6 +3,7 @@ import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { createPortal } from "react-dom";
 import { CodeXml, Download, Eye, RefreshCw } from "lucide-react";
+import { markdownComponents } from "./activity";
 import { ApiError } from "./api";
 import { Button } from "./components/ui/button";
 import { readFile, type FilePreview } from "./files";
@@ -184,6 +185,7 @@ function TextPreview({
             remarkPlugins={[remarkGfm]}
             skipHtml
             components={{
+              ...markdownComponents,
               a: ({ children }) => <span>{children}</span>,
               img: ({ alt }) => <span>{alt}</span>,
             }}
