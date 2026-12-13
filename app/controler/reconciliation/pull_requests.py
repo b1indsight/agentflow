@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
 
 from loguru import logger
 
+from app.controler.tasks import drain_bounded
 from app.controler.workflow.lifecycle import (
     close_delivery,
     pause_delivery,
@@ -31,7 +33,6 @@ from app.persistence.flows import AttemptStore, FlowStore
 from app.persistence.jobs import JobStore
 from app.persistence.reconciliation import ReconcileState, ReconcileStore
 from app.persistence.results import ToolCallStore
-from app.persistence.stops import StopStore
 
 
 class Reconciler:
@@ -48,12 +49,8 @@ class Reconciler:
         database: Database,
     ) -> None:
         self.database = database
-        self.attempts = AttemptStore(database)
         self.flows = FlowStore(database)
-        self.jobs = JobStore(database)
         self.reconcile_store = ReconcileStore(database)
-        self.stops = StopStore(database)
-        self.assignments = AssignmentStore(database)
         self.github = github
         self.service = service
         self.interval, self.batch_size, self.concurrency = interval, batch_size, concurrency
@@ -67,10 +64,8 @@ class Reconciler:
                 await self._sweep()
             except Exception:  # noqa: BLE001 -- database failures leave due checks for the next sweep
                 logger.exception("reconcile sweep failed")
-            try:
+            with suppress(TimeoutError):
                 await asyncio.wait_for(self._stop.wait(), timeout=min(5.0, self.interval))
-            except TimeoutError:
-                pass
 
     async def _sweep(self) -> None:
         async with self._sweep_lock:
@@ -78,7 +73,7 @@ class Reconciler:
                 try:
                     with self.flows.locked(flow_id) as context:
                         tx, flow = context.database, context.flow
-                        delivery = self.attempts.using(tx).get_delivery(flow_id)
+                        delivery = AttemptStore(tx).get_delivery(flow_id)
                         if (flow is None or flow.history_only or flow.state is FlowState.ARCHIVED
                                 or delivery is None or delivery.state is not DeliveryState.MERGED):
                             continue
@@ -87,40 +82,25 @@ class Reconciler:
                             "merged_at": delivery.merged_at,
                             "merge_commit_sha": delivery.merge_commit_sha,
                         })
-                        archived = record_merge(
-                            flow, delivery, merge, attempts=self.attempts.using(tx),
-                            flows=self.flows.using(tx), jobs=self.jobs.using(tx),
-                            stops=self.stops.using(tx), assignments=self.assignments.using(tx),
-                            origin="merged_backlog",
-                        )
+                        archived = record_merge(tx, flow, delivery, merge, origin="merged_backlog")
                     if archived:
                         self.service.notify_merge(flow)
                 except Exception:  # noqa: BLE001 -- retain corrupt historical facts without starving the sweep
                     logger.exception("merged backlog recovery failed for flow {}", flow_id)
             self.reconcile_store.seed(self.batch_size)
             checks = self.reconcile_store.due(self.batch_size)
-            pending = iter(checks)
-
-            async def drain() -> None:
-                # Like result recovery, bound task creation as well as the selected page.
-                for check in pending:
-                    try:
-                        await self._check(check)
-                    except Exception:  # noqa: BLE001 -- even diagnostic writes may fail independently
-                        logger.exception("reconcile failed for flow {}", check.flow_id)
-
-            async with asyncio.TaskGroup() as group:
-                for _ in range(min(self.concurrency, len(checks))):
-                    group.create_task(drain())
+            await drain_bounded(
+                checks, self.concurrency, self._check,
+                on_error=lambda check: logger.exception("reconcile failed for flow {}", check.flow_id),
+            )
 
     async def _check(self, check: ReconcileState) -> None:
         try:
             with self.flows.locked(check.flow_id) as context:
                 tx = context.database
-                attempts_tx = self.attempts.using(tx)
-                jobs_tx = self.jobs.using(tx)
+                jobs_tx = JobStore(tx)
                 flow = context.flow
-                delivery = attempts_tx.get_delivery(check.flow_id)
+                delivery = AttemptStore(tx).get_delivery(check.flow_id)
                 if (
                     flow is None
                     or flow.history_only
@@ -155,17 +135,15 @@ class Reconciler:
                         delivery,
                         remote,
                         coding,
-                        attempts=self.attempts,
+                        attempts=AttemptStore(self.database),
                         tool_calls=ToolCallStore(self.database),
                     )
             merged = False
             with self.flows.locked(flow.id) as context:
                 tx = context.database
-                attempts_tx = self.attempts.using(tx)
-                flows_tx = self.flows.using(tx)
-                jobs_tx = self.jobs.using(tx)
-                reconcile_store_tx = self.reconcile_store.using(tx)
-                stops_tx = self.stops.using(tx)
+                attempts_tx = AttemptStore(tx)
+                jobs_tx = JobStore(tx)
+                reconcile_store_tx = ReconcileStore(tx)
                 fresh = context.flow
                 if fresh is None or fresh.history_only:
                     return
@@ -189,41 +167,19 @@ class Reconciler:
                         "number": remote.number, "merged": True, "merged_at": remote.merged_at,
                         "merge_commit_sha": remote.merge_commit_sha,
                     })
-                    merged = record_merge(
-                        fresh,
-                        current,
-                        merge,
-                        attempts=attempts_tx,
-                        flows=flows_tx,
-                        jobs=jobs_tx,
-                        stops=stops_tx,
-                        assignments=self.assignments.using(tx),
-                        origin="reconciliation",
-                    )
+                    merged = record_merge(tx, fresh, current, merge, origin="reconciliation")
                     if historical:
                         return  # Merge evidence belongs to A; B owns the active scheduling row.
                 elif fresh.state is not FlowState.ARCHIVED:
                     if remote.state == "closed":
-                        fresh = close_delivery(
-                            fresh,
-                            current,
-                            attempts=attempts_tx,
-                            flows=flows_tx,
-                            stops=stops_tx,
-                            assignments=self.assignments.using(tx),
-                        )
+                        fresh = close_delivery(tx, fresh, current)
                         diagnostic = "PR closed; attempt finalization requested"
                     elif fresh.archive_reason is not None:
                         diagnostic = "PR reopened; explicit resume after archive is required"
                     elif current.state is DeliveryState.CLOSED:
                         if (proof is not None and not jobs_tx.reopen_blocked(flow.id)
                                 and jobs_tx.lifecycle_job(flow.id) == coding):
-                            record_reopen(
-                                fresh,
-                                current,
-                                proof,
-                                attempts=attempts_tx,
-                            )
+                            record_reopen(tx, fresh, current, proof)
                         elif diagnostic is None:
                             diagnostic = "old executor or result changed during reopen verification"
                     elif remote.head_branch != current.branch:
@@ -231,8 +187,8 @@ class Reconciler:
                             diagnostic = "in-flight coding delivery awaits its original result verification"
                         else:
                             pause_delivery(
-                                current, attempts=attempts_tx, assignments=self.assignments.using(tx))
-                            flows_tx.transition(fresh, FlowEvent.DELIVERY_BASELINE_REJECTED)
+                                current, attempts=attempts_tx, assignments=AssignmentStore(tx))
+                            FlowStore(tx).transition(fresh, FlowEvent.DELIVERY_BASELINE_REJECTED)
                             diagnostic = "PR source branch changed; verified delivery is unchanged"
                 delay = max(1800.0, self.interval) if fresh.state in TERMINAL_STATES else self.interval
                 reconcile_store_tx.succeeded(flow.id, delay, diagnostic, hint_version=check.hint_version)
@@ -252,7 +208,7 @@ class Reconciler:
             return
         with self.flows.locked(check.flow_id) as context:
             if context.flow is not None and context.flow.current_attempt_id == check.attempt_id:
-                self.reconcile_store.using(context.database).failed(check.flow_id, delay, diagnostic)
+                ReconcileStore(context.database).failed(check.flow_id, delay, diagnostic)
 
     def stop(self) -> None:
         self._stop.set()

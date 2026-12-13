@@ -77,7 +77,6 @@ class JobCoordinator:
         self.attempts = AttemptStore(database)
         self.flows = FlowStore(database)
         self.jobs = JobStore(database)
-        self.reviews = ReviewStore(database)
         self.workers = WorkerStore(database)
         self.assignments = AssignmentStore(database)
         self.stops = StopStore(database)
@@ -312,9 +311,8 @@ class JobCoordinator:
                 await self.fail(job, f"本次尝试已达修订上限（AGENTFLOW_MAX_REVISION_CYCLES={self.settings.max_revision_cycles}），暂停。")
                 return JobState.FAILED
             return await prepare_revision(
-                job, flow, attempt, github=self.github, reads=self.reads,
-                flows=self.flows, attempts=self.attempts, reviews=self.reviews,
-                fail=self.fail,
+                job, flow, attempt, database=self.database, github=self.github,
+                reads=self.reads, fail=self.fail,
             )
         if job.kind in (JobKind.INITIAL, JobKind.ASK, JobKind.CODING):
             try:
@@ -335,10 +333,7 @@ class JobCoordinator:
                 await self.fail(job, str(exc))
                 return JobState.FAILED
         if job.kind is JobKind.ARCHIVE:
-            return await prepare_archive(
-                job, flow, flows=self.flows, attempts=self.attempts,
-                jobs=self.jobs, fail=self.fail,
-            )
+            return await prepare_archive(job, flow, database=self.database, fail=self.fail)
         raise ValueError(f"unsupported job kind: {job.kind}")
 
     async def _assignment_secret(self, job: Job, task: ExecutionTask) -> AssignmentSecret | None:
@@ -370,17 +365,15 @@ class JobCoordinator:
         if job.continues_pr:
             with self.flows.locked(flow.id) as locked:
                 tx = locked.database
-                attempts_tx = self.attempts.using(tx)
-                reviews_tx = self.reviews.using(tx)
                 fresh = locked.flow
                 current = tx.lock_job(job.id)
                 if (
                     fresh is None
                     or current is None
-                    or preparation_retired(fresh, job.kind, job.attempt_id, attempts=attempts_tx)
+                    or preparation_retired(fresh, job.kind, job.attempt_id, attempts=AttemptStore(tx))
                 ):
                     return
-                reviews_tx.started(current)
+                ReviewStore(tx).started(current)
         elif job.kind is JobKind.INITIAL:
             emit_hook(self.plugins, "on_flow_start", flow=flow)
 
@@ -388,7 +381,6 @@ class JobCoordinator:
         """Persist control failures too, so recovery and live failures use the same atomic finish."""
         with self.flows.locked(job.required_flow_id) as locked:
             tx = locked.database
-            jobs_tx = self.jobs.using(tx)
             current = tx.lock_job(job.id)
             if current is None or current.state is not JobState.RUNNING or current.assignment_token != job.assignment_token:
                 return
@@ -398,5 +390,5 @@ class JobCoordinator:
                     assignment_token=current.assignment_token or "control",
                     error=reason,
                 )
-                jobs_tx.record_control_result(job.id, message, reason)
+                JobStore(tx).record_control_result(job.id, message, reason)
         await self.results.apply(job.id)

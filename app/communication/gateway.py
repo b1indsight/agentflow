@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass, field
 
 from app.communication.dispatch import Dispatcher, SessionCallbacks
@@ -126,10 +126,9 @@ class Gateway[Incoming: Message, Outgoing: Message]:
         self._owned.add(registration)
         try:
             if previous is not None:
-                try:
+                # A lost transport does not prevent replacement after its tasks join.
+                with suppress(ConnectionError):
                     await previous.session.close(1012)
-                except ConnectionError:
-                    pass  # A lost transport does not prevent replacement after its tasks join.
             if self._sealed or session.closed or self._current.get(peer_id) is not registration:
                 raise SessionClosed("connection replaced during registration")
             registration._published = True

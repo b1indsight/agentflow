@@ -1,5 +1,7 @@
 """Connection failure policy for an established server-side protocol session."""
 
+from contextlib import suppress
+
 from loguru import logger
 from pydantic import ValidationError
 
@@ -56,7 +58,5 @@ class ServerProtocol:
         message = protocol_error(error, self.session.epoch)
         self.disconnect_reason = message.detail
         logger.warning("worker protocol violation: {}", message.detail)
-        try:
+        with suppress(ConnectionError):
             await self.session.send(message)
-        except ConnectionError:
-            pass

@@ -70,20 +70,12 @@ def adopt_created_pull_request(
     remote: PullRequest,
     *,
     database: Database,
-    attempts: AttemptStore,
-    flows: FlowStore,
-    jobs: JobStore,
-    stops: StopStore,
-    assignments: AssignmentStore,
     plugins: PluginManager,
 ) -> None:
     """Bind a verified creation receipt and apply its lifecycle under the unchanged intent."""
-    with flows.using(database).locked(expected.flow_id) as context:
+    with FlowStore(database).locked(expected.flow_id) as context:
         tx = context.database
-        attempts_tx = attempts.using(tx)
-        flows_tx = flows.using(tx)
-        jobs_tx = jobs.using(tx)
-        stops_tx = stops.using(tx)
+        attempts_tx = AttemptStore(tx)
         flow = context.flow
         current = attempts_tx.get_delivery(expected.flow_id)
         if (flow is None or current is None or flow.current_attempt_id != attempt_id
@@ -102,29 +94,14 @@ def adopt_created_pull_request(
         archived = False
         if remote.merged:
             archived = record_merge(
-                flow,
-                current,
-                _merge_observation(remote),
-                attempts=attempts_tx,
-                flows=flows_tx,
-                jobs=jobs_tx,
-                stops=stops_tx,
-                assignments=assignments.using(tx),
-                origin="delivery_recovery",
+                tx, flow, current, _merge_observation(remote), origin="delivery_recovery",
             )
         elif cancelled:
             current.state = DeliveryState.CLOSED if remote.state == "closed" else DeliveryState.OPEN
             current.version += 1
             attempts_tx.update_delivery(current)
         else:
-            flow = close_delivery(
-                flow,
-                current,
-                attempts=attempts_tx,
-                flows=flows_tx,
-                stops=stops_tx,
-                assignments=assignments.using(tx),
-            )
+            flow = close_delivery(tx, flow, current)
     if archived or not cancelled:
         emit_hook(plugins, "on_flow_state", flow=flow)
     if archived:
@@ -153,25 +130,19 @@ def pause_delivery(
         delivery.flow_id, reason="PR closed or baseline changed; queued work retired")
 
 
-def close_delivery(
-    flow: Flow,
-    delivery: FlowDelivery,
-    *,
-    attempts: AttemptStore,
-    flows: FlowStore,
-    stops: StopStore,
-    assignments: AssignmentStore,
-) -> Flow:
+def close_delivery(tx: Database, flow: Flow, delivery: FlowDelivery) -> Flow:
     """An unmerged close ends the current attempt; a later reopen grants no new work."""
     if (delivery.attempt_id != flow.current_attempt_id or flow.state is FlowState.ARCHIVED
             or delivery.state is DeliveryState.MERGED):
         return flow
-    pause_delivery(delivery, attempts=attempts, assignments=assignments)
+    assignments = AssignmentStore(tx)
+    flows = FlowStore(tx)
+    pause_delivery(delivery, attempts=AttemptStore(tx), assignments=assignments)
     if flow.archive_reason is None:
         flow.archive_reason = ArchiveReason.ABANDONED
         flow.archive_summary = "Current PR closed without merge"
         flows.transition(flow, FlowEvent.FINALIZATION_REQUESTED)
-    stops.request(flow.id)
+    StopStore(tx).request(flow.id)
     assignments.retire_queued_work(flow.id)
     return flows.try_archive(flow.id) or flow
 
@@ -242,15 +213,15 @@ async def prove_reopen(
 
 
 def record_reopen(
+    tx: Database,
     flow: Flow,
     delivery: FlowDelivery,
     proof: ReopenProof,
-    *,
-    attempts: AttemptStore,
 ) -> None:
     """Record verified baseline facts only; reopen never resumes business work."""
     if flow.current_attempt_id != delivery.attempt_id:
         raise ValueError("cannot reopen a historical delivery")
+    attempts = AttemptStore(tx)
     delivery.state, delivery.head_sha = DeliveryState.OPEN, proof.head_sha
     delivery.version += 1
     attempts.update_delivery(delivery)
@@ -263,15 +234,11 @@ def record_reopen(
 
 
 def record_merge(
+    tx: Database,
     flow: Flow,
     delivery: FlowDelivery,
     merge: PullRequestMerge,
     *,
-    attempts: AttemptStore,
-    flows: FlowStore,
-    jobs: JobStore,
-    stops: StopStore,
-    assignments: AssignmentStore,
     origin: str,
 ) -> bool:
     """Apply verified merge facts under the caller's workflow lock, for webhook or poll."""
@@ -281,20 +248,21 @@ def record_merge(
             or (delivery.merge_commit_sha is not None
                 and delivery.merge_commit_sha != merge.merge_commit_sha)):
         raise ValueError("merge event conflicts with recorded merge facts")
+    flows = FlowStore(tx)
     first_merge = delivery.state is not DeliveryState.MERGED
     if first_merge or delivery.merged_at is None or delivery.merge_commit_sha is None:
         delivery.state = DeliveryState.MERGED
         delivery.merged_at = merge.merged_at
         delivery.merge_commit_sha = merge.merge_commit_sha
         delivery.version += 1
-        attempts.update_delivery(delivery)
+        AttemptStore(tx).update_delivery(delivery)
     if delivery.attempt_id != flow.current_attempt_id or flow.state is FlowState.ARCHIVED:
         flows.observe_archived_merge(flow.id, delivery.attempt_id, merge, origin=origin)
         return False
     flow.archive_reason = ArchiveReason.SUCCEEDED
     flows.transition(flow, FlowEvent.FINALIZATION_REQUESTED)
-    stops.request(flow.id)
-    assignments.retire_queued_work(flow.id, reason="PR merged; queued work retired")
-    jobs.record_merge_notice(flow, delivery)
+    StopStore(tx).request(flow.id)
+    AssignmentStore(tx).retire_queued_work(flow.id, reason="PR merged; queued work retired")
+    JobStore(tx).record_merge_notice(flow, delivery)
     flows.archive_attempt(flow, delivery)
     return True

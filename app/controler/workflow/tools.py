@@ -216,8 +216,8 @@ class FlowToolService:
         # The remote read may overlap cancellation or reconnect. Recheck the fence and save
         # both pieces of prepared intent on one connection before acknowledging the tool call.
         with self.database.transaction() as tx:
-            attempts_tx = self.attempts.using(tx)
-            assignments_tx = self.assignments.using(tx)
+            attempts_tx = AttemptStore(tx)
+            assignments_tx = AssignmentStore(tx)
             current_flow = tx.lock_workflow(flow.id)
             if (
                 current_flow is None
@@ -259,7 +259,7 @@ class FlowToolService:
                 prepared_response = PreparedDelivery(
                     status="prepared", head_sha=remote.sha, delivery_version=delivery.version,
                 )
-            self.tool_calls.using(tx).complete(arguments.call_id, prepared_response)
+            ToolCallStore(tx).complete(arguments.call_id, prepared_response)
         return prepared_response
 
     @staticmethod

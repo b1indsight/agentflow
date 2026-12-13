@@ -688,8 +688,6 @@ async def test_durable_result_readers_reject_corrupt_evidence_without_rewriting(
         if reader == "revision":
             await verify_revision_result(
                 persisted, github=github, database=subject.results.database,
-                flows=subject.results.flows, attempts=subject.results.attempts,
-                result_store=subject.results.result_store,
             )
         elif reader == "prepare":
             with store.transaction() as tx:

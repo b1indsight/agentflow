@@ -7,8 +7,10 @@ import hashlib
 import hmac
 import json
 import re
+from collections.abc import Coroutine
 from contextlib import asynccontextmanager
 from pathlib import Path as FilePath
+from typing import Any
 
 import anyio
 from fastapi import (
@@ -136,6 +138,20 @@ def create_app(runtime: ServerRuntime | None = None) -> FastAPI:
             raise HTTPException(503 if not asset else 404, "console_assets_unavailable" if not asset else "asset_not_found")
         return FileResponse(path)
 
+    async def _run_until_disconnect[T](request: Request, coro: Coroutine[Any, Any, T]) -> tuple[bool, T | None]:
+        # Starlette's receive middleware uses AnyIO scopes; level cancellation is
+        # needed so cancelling the watcher cannot be swallowed by its nested scope.
+        query: asyncio.Task[T] = asyncio.create_task(coro)
+        disconnect_scope = anyio.CancelScope()
+        disconnected = asyncio.create_task(_wait_for_disconnect(request, disconnect_scope))
+        try:
+            await asyncio.wait({query, disconnected}, return_when=asyncio.FIRST_COMPLETED)
+            return (True, query.result()) if query.done() else (False, None)
+        finally:
+            query.cancel()
+            disconnect_scope.cancel()
+            await asyncio.gather(query, disconnected, return_exceptions=True)
+
     @application.get("/api/flows/{flow_id}/conversation", response_model=ConversationPage,
                      dependencies=[Depends(_require_owner)])
     async def conversation(
@@ -147,40 +163,28 @@ def create_app(runtime: ServerRuntime | None = None) -> FastAPI:
     ) -> ConversationPage | Response:
         runtime: ServerRuntime = request.app.state.runtime
         headers = {"Cache-Control": "no-store"}
-        query = asyncio.create_task(runtime.conversations.read(flow_id, cursor, limit))
-        # Starlette's receive middleware uses AnyIO scopes; level cancellation is
-        # needed so cancelling the watcher cannot be swallowed by its nested scope.
-        disconnect_scope = anyio.CancelScope()
-        disconnected = asyncio.create_task(_wait_for_disconnect(request, disconnect_scope))
         try:
-            await asyncio.wait({query, disconnected}, return_when=asyncio.FIRST_COMPLETED)
-            if not query.done():
+            done, page = await _run_until_disconnect(request, runtime.conversations.read(flow_id, cursor, limit))
+            if not done:
                 return Response(status_code=499, headers=headers)
             response.headers.update(headers)
-            return query.result()
+            assert page is not None
+            return page
         except ConversationFailure as exc:
             status = {"flow_not_found": 404, "worker_unavailable": 503, "query_timeout": 504,
                       "query_busy": 503, "cursor_invalid": 409}.get(exc.code, 502)
             raise HTTPException(status, exc.code, headers=headers) from exc
         except (DatabaseError, PoolTimeout) as exc:
             raise HTTPException(503, "database_unavailable", headers=headers) from exc
-        finally:
-            query.cancel()
-            disconnect_scope.cancel()
-            await asyncio.gather(query, disconnected, return_exceptions=True)
 
     @application.get("/api/files/{link_id}", dependencies=[Depends(_require_owner)])
     async def file_content(request: Request, link_id: str) -> Response:
         runtime: ServerRuntime = request.app.state.runtime
-        query = asyncio.create_task(runtime.files.read(link_id))
-        # As with conversation reads, release the pending slot if the HTTP caller leaves.
-        disconnect_scope = anyio.CancelScope()
-        disconnected = asyncio.create_task(_wait_for_disconnect(request, disconnect_scope))
         try:
-            await asyncio.wait({query, disconnected}, return_when=asyncio.FIRST_COMPLETED)
-            if not query.done():
+            done, content = await _run_until_disconnect(request, runtime.files.read(link_id))
+            if not done:
                 return Response(status_code=499)
-            content = query.result()
+            assert content is not None
             etag = f'"{hashlib.sha256(content).hexdigest()}"'
             validators = request.headers.get("if-none-match", "")
             if validators.strip() == "*" or any(
@@ -197,10 +201,6 @@ def create_app(runtime: ServerRuntime | None = None) -> FastAPI:
                       "worker_unavailable": 503, "query_busy": 503,
                       "query_timeout": 504}.get(exc.code, 502)
             raise HTTPException(status, exc.code) from None
-        finally:
-            query.cancel()
-            disconnect_scope.cancel()
-            await asyncio.gather(query, disconnected, return_exceptions=True)
 
     @application.get("/metrics")
     async def metrics(request: Request) -> Response:

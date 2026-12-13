@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hmac
 from collections.abc import Awaitable, Callable, Mapping
+from contextlib import suppress
 from typing import Protocol
 from uuid import uuid4
 
@@ -48,10 +49,9 @@ class _SocketTransport:
             raise SessionClosed(str(error) or type(error).__name__) from error
 
     async def close(self, code: int = 1000) -> None:
-        try:
+        # The peer is already gone; Session must still join its communication tasks.
+        with suppress(WebSocketDisconnect):
             await self.socket.close(code)
-        except WebSocketDisconnect:
-            pass  # The peer is already gone; Session must still join its communication tasks.
 
 
 def _authenticated_identity(
@@ -117,13 +117,11 @@ async def serve_worker(
             error = protocol_error(exc, None)
             close_code = 1008
             logger.warning("worker protocol violation: {}", error.detail)
-            try:
+            with suppress(WebSocketDisconnect, ConnectionError):
                 if session is None:
                     await socket.send_text(error.model_dump_json())
                 else:
                     await session.send(error)
-            except (WebSocketDisconnect, ConnectionError):
-                pass
         else:
             # No await between transfer and the Runtime entering its own cleanup scope.
             handed_off = True

@@ -5,16 +5,14 @@ from collections.abc import Iterable
 from typing import get_args
 
 from app.communication.gateway import Gateway, Registration
-from app.communication.requests import ReplyRejected, request_reply
+from app.communication.requests import ReplyRejected, server_request_reply
 from app.contracts.catalog import MODEL_EFFORTS, CatalogGroup, CatalogModel
 from app.contracts.protocol import (
     CatalogQuery,
     CatalogResult,
-    ServerMessage,
     ServerMessageUnion,
     WorkerMessageUnion,
     call_header,
-    message_header,
 )
 from app.controler.workers.callbacks import ServerCallbacks
 from app.domain.models import CodingBackend
@@ -23,9 +21,7 @@ from app.domain.models import CodingBackend
 async def _query(peer: Registration[WorkerMessageUnion, ServerMessageUnion]) -> dict[CodingBackend, list[CatalogModel] | None]:
     call = CatalogQuery(**call_header(), method="worker.model_catalog")
     try:
-        reply, _ = await request_reply(peer, call, CatalogResult, ServerMessage(
-            **message_header(peer.session.epoch), control=None, payload=[call],
-        ), timeout=30)
+        reply, _ = await server_request_reply(peer, call, CatalogResult, timeout=30)
     except (TimeoutError, ConnectionError, ReplyRejected):
         return {}
     return reply.catalogs
