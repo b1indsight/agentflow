@@ -6750,6 +6750,7 @@ test("mobile detail keeps the status line and tabs in place while reading", asyn
     route.fulfill({
       json: {
         ...flow,
+        repo: "example/a-long-repository-name-that-overflows-the-mobile-header",
         title,
         reason: "正在验证",
         next_condition: "等待验证完成",
@@ -6780,6 +6781,15 @@ test("mobile detail keeps the status line and tabs in place while reading", asyn
   const head = page.locator(".detail-head");
   const line = head.locator(".status-line");
   await expect(line).toBeVisible();
+  // A long repository name must remain reachable without a visible scrollbar.
+  await expect(line).toHaveCSS("scrollbar-width", "none");
+  await line.hover();
+  await page.mouse.wheel(200, 0);
+  await expect
+    .poll(() => line.evaluate((node) => node.scrollLeft))
+    .toBeGreaterThan(0);
+  await page.mouse.wheel(-200, 0);
+  await expect.poll(() => line.evaluate((node) => node.scrollLeft)).toBe(0);
   const rect = await line.boundingBox();
   expect(rect!.y).toBe(0);
   expect(rect!.height).toBeLessThan(48);
