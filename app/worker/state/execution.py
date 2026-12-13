@@ -28,7 +28,12 @@ from app.worker.state.database import (
     save_execution,
     transaction,
 )
-from app.worker.state.record import AgentInvocationRecord, ExecutionRecord
+from app.worker.state.record import (
+    LOST_EXECUTOR_ERROR,
+    AgentInvocationRecord,
+    ExecutionRecord,
+    host_boot_id,
+)
 
 _TERMINAL: TypeAdapter[TerminalPayload] = TypeAdapter(TerminalPayload)
 
@@ -153,6 +158,8 @@ class ExecutionState:
                 self.assignment = assignment
                 return previous
             raise ExecutionStateError("cannot replace unacknowledged execution evidence")
+        if previous is not None and previous.writer_unconfirmed:
+            raise ExecutionStateError("cannot replace journal while process ownership is unknown")
         if previous is not None and previous.job_id == assignment.job_id and (
             previous.assignment_token == assignment.assignment_token
             or previous.state != "received"
@@ -206,6 +213,9 @@ class ExecutionState:
             receipt.execution_nonce,
         ):
             raise ExecutionStateError("stop receipt does not match owned execution")
+        if record.writer_unconfirmed:
+            raise ExecutionStateError("cannot confirm stop while process ownership is unknown")
+        record.writer_boot = None
         record.stopped = receipt
         record.acknowledged = False
         record.retire_after_ack = False
@@ -271,6 +281,7 @@ class ExecutionState:
         if record.state != "received":
             raise ExecutionStateError(f"cannot start journal in {record.state} state")
         record.state = "started"
+        record.writer_boot = host_boot_id() or "unknown"
         self._write(record)
         return record
 
@@ -285,8 +296,24 @@ class ExecutionState:
             db.execute("INSERT OR REPLACE INTO kv(key,value) VALUES(?,?)",
                        (f"job/{record.job_id}/invocation/{len(record.invocations)}", invocation.model_dump_json()))
 
+    def record_lost_executor(self) -> None:
+        """Report failure without claiming that the original process tree has stopped."""
+        record = self._required()
+        if record.state != "started" or record.archive_task is not None or record.stopped is not None:
+            raise ExecutionStateError("failure requires a lost ordinary executor")
+        record.writer_boot = record.writer_boot or "unknown"
+        self._finish(record, Failed(
+            job_id=record.job_id, assignment_token=record.assignment_token, error=LOST_EXECUTOR_ERROR,
+        ))
+
     def record_terminal(self, terminal: TerminalPayload) -> ExecutionRecord:
         record = self._required()
+        if record.writer_unconfirmed:
+            raise ExecutionStateError("cannot overwrite failure while process ownership is unknown")
+        record.writer_boot = None
+        return self._finish(record, terminal)
+
+    def _finish(self, record: ExecutionRecord, terminal: TerminalPayload) -> ExecutionRecord:
         if record.state not in ("started", "succeeded", "failed"):
             raise ExecutionStateError(f"cannot finish journal in {record.state} state")
         if (terminal.job_id, terminal.assignment_token) != (

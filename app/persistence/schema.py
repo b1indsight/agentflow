@@ -267,6 +267,12 @@ CREATE INDEX IF NOT EXISTS ix_result_effects_due ON result_effects(next_attempt_
   WHERE state NOT IN ('succeeded','failed','skipped');
 """
 
+SILENT_JOB_INDEX = """
+CREATE INDEX IF NOT EXISTS ix_jobs_worker_lease ON jobs(assigned_worker_id, lease_expires_at)
+  WHERE state='running' AND dispatch_authorized_at IS NOT NULL
+  AND result_received_at IS NULL AND recovery_deadline IS NULL;
+"""
+
 REVIEW_BATCH_JOB_INDEX = "CREATE UNIQUE INDEX IF NOT EXISTS ux_review_batch_job ON review_batches(job_id) WHERE job_id IS NOT NULL;"
 
 REVIEW_SCHEMA = """
@@ -434,6 +440,7 @@ SCHEMAS = (
     RESULT_SCHEMA,
     REVIEW_SCHEMA,
     REVIEW_BATCH_JOB_INDEX,
+    SILENT_JOB_INDEX,
     RECONCILE_SCHEMA,
     PROJECT_SCHEMA,
     CONSOLE_SCHEMA,

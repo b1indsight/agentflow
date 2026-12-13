@@ -16,7 +16,6 @@ from app.contracts.protocol import (
     ExecutionIdentity,
     ExecutionResult,
     ExecutionStopped,
-    Failed,
     FlowSearchPage,
     FlowSearchQuery,
     FlowToolArguments,
@@ -39,6 +38,10 @@ from app.worker.state.execution import ExecutionState
 
 class WorkerProtocolError(RuntimeError):
     """A worker message cannot be applied to the owned execution."""
+
+
+class UnconfirmedWriter(WorkerProtocolError):
+    """Leave an assignment pending until its workspace is safe to use."""
 
 
 class FlowToolCallError(WorkerProtocolError):
@@ -195,13 +198,7 @@ class WorkerExecution:
                 or self._stop_task is not None or self._shutdown_task is not None):
             raise WorkerProtocolError("cannot restart an owned execution")
         if message.action == "fail":
-            recovery = self.state.recovery()
-            if recovery is None or recovery.state != "started":
-                raise WorkerProtocolError("failure requires a lost ordinary executor")
-            self.state.record_terminal(Failed(
-                job_id=message.job_id, assignment_token=message.assignment_token,
-                error="Worker lost the executor before it returned a result",
-            ))
+            self.state.record_lost_executor()
             return
         self._launch(self.state.resume_archive())
 
@@ -218,13 +215,15 @@ class WorkerExecution:
         return self.state.assignment
 
     def may_modify_workspace(self) -> bool:
-        """A terminal/stop journal proves quiescence; cancellation or a lost lease does not."""
+        """Failure acknowledgement alone cannot account for detached writers."""
         if any(task is not None and not task.done()
                for task in (self._execution, self._stop_task, self._shutdown_task)):
             return True
         record = self.state.load()
-        return bool(record is not None and record.state in {"received", "started"} and record.stopped is None
-                    and not (record.state == "received" and record.acknowledged))
+        return bool(record is not None and record.stopped is None and (
+            record.writer_unconfirmed or record.state == "started"
+            or (record.state == "received" and not record.acknowledged)
+        ))
 
     @property
     def stopping(self) -> bool:
@@ -402,7 +401,7 @@ class WorkerExecution:
         if receipt is None:
             if record.execution_nonce is None:
                 raise WorkerProtocolError("stop blocked: session lacks execution ownership nonce")
-            if record.state == "started" and self._execution is None:
+            if self._execution is None and (record.state == "started" or record.writer_unconfirmed):
                 raise WorkerProtocolError("stop blocked: old process ownership is unknown")
             execution = self._request_cancel()
             if execution is not None:

@@ -298,7 +298,10 @@ class ServerCallbacks:
         for stop in self.stops.pending_for_worker(self.worker_id):
             entry = self.dispatch.executions.get((stop.job_id, stop.assignment_token))
             if (entry is None or not entry.awaiting_start
-                    or (entry.reconnecting and traffic == (entry.job_id, entry.token))):
+                    or (entry.reconnecting and (
+                        traffic == (entry.job_id, entry.token)
+                        or (entry.job is not None and entry.job.started_at is not None)
+                    ))):
                 await self._begin_stop(stop)
 
     async def _begin_stop(self, intent: StopIntent) -> None:
@@ -515,10 +518,12 @@ class ServerCallbacks:
             return  # The matching stop already owns this dispatch.
         if entry is None or not entry.awaiting_start or entry.job is None or entry.stop is not None:
             raise ProtocolViolation("unexpected Started")
-        self.validate_active(item.arguments.job_id, item.arguments.assignment_token)
         if entry.reconnecting:
-            self._continue_assignment(entry.job_id, entry.token)
+            # A delayed original Started can preempt even a fully prepared resend.
+            if not self._continue_assignment(entry.job_id, entry.token):
+                raise ProtocolViolation("unexpected Started during recovery")
             return
+        self.validate_active(item.arguments.job_id, item.arguments.assignment_token)
         self._start_assignment(entry.job, entry.token)
         entry.awaiting_start = entry.reconnecting = False
 
@@ -798,7 +803,9 @@ class ServerCallbacks:
                 and job.result_received_at is None
                 and (job.dispatch_authorized_at is not None or job.started_at is not None)
                 and self.assignments.assignment_active(job_id, self.worker_id, token, self.epoch)):
-            # Wait for the worker's durable failure receipt, never launch the task again.
+            # The durable journal proves the original invocation even if Started was lost.
+            if job.started_at is None:
+                self._start_assignment(job, token)
             self.dispatch.add(job)
             return RecoveryDecision(job_id=job_id, assignment_token=token, action="fail")
         if recovery.state != "archive" or job.kind is not JobKind.ARCHIVE:

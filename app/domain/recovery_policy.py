@@ -101,6 +101,16 @@ class PreparationRetry(BaseModel):
     reason: str
 
 
+def preparation_retry_delay(
+    failures: int, error: GitHubError | None, *, now: datetime, until: datetime, max_failures: int,
+) -> float | None:
+    """Share the retry budget and GitHub backoff across reads and credential signing."""
+    if error is None or not error.retryable or failures >= max_failures:
+        return None
+    delay = retry_delay(failures, now, error)
+    return delay if delay < (until - now).total_seconds() else None
+
+
 def decide_preparation_retry(
     job: Job, error: GitHubError | None, *, now: datetime, max_failures: int, window_seconds: float,
 ) -> PreparationRetry:
@@ -112,12 +122,12 @@ def decide_preparation_retry(
     """
     failures = job.prepare_failures + (error is not None)
     first = job.prepare_first_failed_at or now
-    next_at = now + timedelta(seconds=retry_delay(failures, now, error))
+    delay = preparation_retry_delay(
+        failures, error, now=now, until=first + timedelta(seconds=window_seconds), max_failures=max_failures,
+    )
     permanent = error is not None and not error.retryable
-    exhausted = (permanent or error is None or failures >= max_failures
-                 or next_at >= first + timedelta(seconds=window_seconds))
     cause = str(error) if error else job.prepare_last_error or "preparation window expired"
     return PreparationRetry(
-        failures=failures, first_failed_at=first, next_at=None if exhausted else next_at, cause=cause,
-        reason=f"preparation retry budget/window exhausted: {cause}" if exhausted and not permanent else cause,
+        failures=failures, first_failed_at=first, next_at=None if delay is None else now + timedelta(seconds=delay), cause=cause,
+        reason=f"preparation retry budget/window exhausted: {cause}" if delay is None and not permanent else cause,
     )

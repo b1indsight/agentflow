@@ -243,14 +243,14 @@ async def test_failed_redelivery_can_settle_an_undelivered_request(store, pendin
     assert store.jobs.get_job(job.id).last_error == "redelivery failed"
 
 
-async def reconnect_received(store, runtime, job, epoch):
+async def reconnect_revision(store, runtime, job, epoch, *, state="received"):
     from app.communication.dispatch import Dispatcher
     from app.contracts.protocol import RecoveryDescriptor
     from tests.test_worker_handler import recovery_registration
     from tests.worker_fixtures import server_callbacks
 
     callbacks = server_callbacks(runtime, "worker-a", epoch)
-    recovery = RecoveryDescriptor(job_id=job.id, assignment_token="token", state="received")
+    recovery = RecoveryDescriptor(job_id=job.id, assignment_token="token", state=state)
     page = recovery_registration(store, job, recovery)
     callbacks.register.workspace = page.workspace
     callbacks.register.inventory = page.inventory
@@ -294,7 +294,7 @@ async def test_redelivery_failure_stops_only_the_received_job(
 
     assert store.assignments.authorize_dispatch(job.id, "worker-a", "token", "epoch")
     binding = store.flows.get_flow_execution(flow.id)
-    callbacks = await reconnect_received(store, runtime, job, "new")
+    callbacks = await reconnect_revision(store, runtime, job, "new")
     try:
         _, initializing = runtime.coordinator.claims["worker-a", "new"].pending["token"]
         await initializing
@@ -315,7 +315,7 @@ async def test_redelivery_failure_stops_only_the_received_job(
         callbacks.on_closed()
 
     # Losing the first stop must not strand the received journal across reconnects.
-    callbacks = await reconnect_received(store, runtime, job, "again")
+    callbacks = await reconnect_revision(store, runtime, job, "again")
     try:
         fence = stop.arguments
         repeated, = [item for call in callbacks.session.send.call_args_list for item in call.args[0].payload]
@@ -358,7 +358,7 @@ async def test_received_replays_frozen_revision_even_after_started(store, pendin
     assert store.jobs.get_job(job.id).recovery_deadline is not None
     github.sha = "new-head"
     reads = github.reads
-    callbacks = await reconnect_received(store, runtime, job, "new")
+    callbacks = await reconnect_revision(store, runtime, job, "new")
     try:
         assert (store.jobs.get_job(job.id).recovery_deadline is not None) == started
         _, initializing = runtime.coordinator.claims["worker-a", "new"].pending["token"]
@@ -1031,7 +1031,7 @@ async def test_transient_signing_failure_retries_original_claim(store, pending_r
         return await original(*args)
 
     monkeypatch.setattr(runtime.coordinator, "issue_push_secret", sign)
-    cb = await reconnect_received(store, runtime, job, "new")
+    cb = await reconnect_revision(store, runtime, job, "new")
     try:
         await runtime.coordinator.claims["worker-a", "new"].pending["token"][1]
         assert attempts == 2
@@ -1059,8 +1059,8 @@ async def test_exhausted_signing_after_lease_expiry_respects_started(
 
     signer = AsyncMock(side_effect=sign)
     monkeypatch.setattr(runtime.coordinator, "issue_push_secret", signer)
-    monkeypatch.setattr("app.controler.workflow.coordinator.retry_delay", lambda *args: 0)
-    cb = await reconnect_received(store, runtime, job, "new")
+    monkeypatch.setattr("app.domain.recovery_policy.retry_delay", lambda *args: 0)
+    cb = await reconnect_revision(store, runtime, job, "new")
     try:
         await runtime.coordinator.claims["worker-a", "new"].pending["token"][1]
         assert signer.await_count == 2
@@ -1072,3 +1072,19 @@ async def test_exhausted_signing_after_lease_expiry_respects_started(
             assert current.state is JobState.FAILED and store.stops.has_pending(flow.id)
     finally:
         await cb.aclose()
+
+
+async def test_lost_executor_counts_unreported_revision_once(store, pending_revision, server_runtime):
+    # The original Started and the subsequent fail decision can each be lost.
+    flow, job, _, github, _ = pending_revision
+    runtime = server_runtime(github=github)
+    assert store.assignments.authorize_dispatch(job.id, "worker-a", "token", "epoch")
+    for epoch in ("new", "again"):
+        cb = await reconnect_revision(store, runtime, job, epoch, state="started")
+        try:
+            assert cb.session.send.await_args.args[0].recoveries[0].action == "fail"
+            assert store.jobs.get_job(job.id).started_at is not None
+            assert store.attempts.get_attempt(flow.required_attempt_id).revision_cycles == 1
+        finally:
+            await cb.aclose()
+            cb.on_closed()

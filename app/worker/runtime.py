@@ -65,7 +65,7 @@ from app.worker.coding_agent import CodingAgent
 from app.worker.config import WorkerSettings
 from app.worker.execution.credentials import push_redactions
 from app.worker.execution.executor import WorkerExecutor
-from app.worker.execution.lifecycle import WorkerExecution, WorkerProtocolError
+from app.worker.execution.lifecycle import UnconfirmedWriter, WorkerExecution, WorkerProtocolError
 from app.worker.execution.permissions import FULL_ACCESS
 from app.worker.execution.vcs import VcsVerificationError
 from app.worker.execution.workspaces import RepositoryWorkspaces
@@ -351,6 +351,8 @@ class WorkerRuntime:
                     if execution.state.assignment is not None and execution.state.assignment.task != assignment.task:
                         raise WorkerProtocolError("repeated assignment changed its execution target")
                     return execution
+            if record is not None and record.writer_unconfirmed:
+                raise UnconfirmedWriter("previous execution may still own the workspace")
         slot = next((item for item in self.workspaces.inventory()
                      if item.workspace == assignment.workspace), None)
         superseding = (slot is not None and assignment.generation > slot.generation
@@ -364,6 +366,8 @@ class WorkerRuntime:
             if (other is not execution and record is not None
                     and record.selected_workspace == assignment.workspace
                     and other.may_modify_workspace()):
+                if record.writer_unconfirmed:
+                    raise UnconfirmedWriter("previous execution may still own the workspace")
                 raise WorkerProtocolError("workspace has another live or unknown execution")
         if execution is None:
             execution = self._create_execution(assignment.flow_id)

@@ -35,6 +35,7 @@ from app.contracts.protocol import (
     stop_receipt_id,
     terminal_id,
 )
+from app.domain.models import JobState
 from app.worker.execution.executor import WorkerExecutor
 from app.worker.execution.lifecycle import WorkerExecution, WorkerProtocolError
 from app.worker.state.execution import ExecutionState
@@ -456,3 +457,37 @@ async def test_lost_executor_persists_failure_and_replays_without_relaunch(tmp_p
         finally:
             running.cancel()
             await asyncio.gather(running, return_exceptions=True)
+
+
+async def test_unconfirmed_writer_does_not_interrupt_sibling_messages(tmp_path):
+    # After failure ACK, neither a retry nor cancellation proves an orphan stopped.
+    from tests.test_worker_client import assignment_message
+
+    work = _assignment()
+    state = ExecutionState(tmp_path, 3)
+    state.record_received(work)
+    state.record_started()
+    state.record_lost_executor()
+    state.acknowledge(work.job_id, JobState.FAILED)
+    owner = WorkerExecution(worker_id="worker", executor=SimpleNamespace(), state=state)
+    client = await worker_runtime(execution=owner, read_history=lambda query: HistoryPage(session_id=query.session_id))
+    connection = Connection()
+    running = asyncio.create_task(run_worker(client, connection))
+    try:
+        await connection.receive_message()
+        await connection.incoming.put(registered(epoch="new").model_dump_json())
+        fence = StopFence(job_id=work.job_id, flow_id=3, assignment_token=work.assignment_token, request_id="stop")
+        stop = StopExecution(**call_header(stop_call_id(fence)), method="worker.stop", arguments=fence)
+        await connection.incoming.put(server_message(stop, epoch="new").model_dump_json())
+        retry = work.model_copy(update={"job_id": 7, "assignment_token": "retry"})
+        await connection.incoming.put(assignment_message(retry, epoch="new").model_dump_json())
+        query = ConversationQuery(
+            **call_header(), method="worker.history", arguments=HistoryArguments(session_id=SESSION),
+        )
+        await connection.incoming.put(server_message(query, epoch="new").model_dump_json())
+        reply, = (await connection.receive_message()).payload
+        assert isinstance(reply, ConversationResult) and reply.reply_to == query.message_id
+        assert state.load().job_id == work.job_id and state.load().stopped is None
+    finally:
+        running.cancel()
+        await asyncio.gather(running, return_exceptions=True)

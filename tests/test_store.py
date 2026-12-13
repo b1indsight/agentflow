@@ -1006,3 +1006,14 @@ def test_stop_confirmation_replays_real_receipt_without_rewriting_known_digest(
         "worker", receipt.model_copy(update={"assignment_token": "wrong"}), "epoch-2"
     )
     assert store.stops.receipt_request("worker", intent.request_id).receipt_digest == expected
+
+
+def test_startup_upgrades_worker_lease_index(store):
+    # Existing installations must get the same per-worker lease lookup as fresh schemas.
+    with store.connection() as conn:
+        conn.execute("DROP INDEX ix_jobs_worker_lease")
+    store.init_db()
+    with store.connection() as conn:
+        definition = conn.execute("SELECT pg_get_indexdef('ix_jobs_worker_lease'::regclass) AS ddl").fetchone()["ddl"]
+    assert "(assigned_worker_id, lease_expires_at)" in definition
+    assert "started_at IS NULL" not in definition

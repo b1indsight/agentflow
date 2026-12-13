@@ -70,7 +70,7 @@ Worker 根据持久 journal 停止执行，或用 `not_received` 确认未接单
 
 [JobCoordinator](../../app/controler/workflow/coordinator.py) 为所有已授权的补发读取冻结任务，按需重新签发临时凭据。PR 内容变化不影响已派发任务的有效性。Worker 报告的 `received` 用于处理恢复期限和补发失败。先到的有效业务消息可以直接续接并撤销多余的补发。首次派发仍需 `Started`。重连后，[WorkerRuntime](../../app/worker/runtime.py) 核对重复请求的目标和本地日志，活跃执行器继续运行，已完成的执行补发回执。临时签发错误按准备预算退避，已确认未启动的任务在同一事务中校验分配、写入失败并登记停止请求。
 
-[AssignmentStore](../../app/persistence/assignments.py) 按 Worker 找出已授权、租约过期且尚未进入恢复的任务。控制端只补发对应的队首，沿用同一连接上的结果路由。补发本身不会解除恢复期限。普通任务的执行器已丢失时，控制端回复 `fail`，[WorkerExecution](../../app/worker/execution/lifecycle.py) 写入失败日志并交给正常结果通道。详见[恢复示例](../feature-walkthroughs/recovery.md)。
+[AssignmentStore](../../app/persistence/assignments.py) 按 Worker 找出已授权、租约过期且尚未进入恢复的任务。控制端只补发对应的队首，沿用同一连接上的结果路由。补发本身不会解除恢复期限。普通任务的执行器已丢失时，控制端回复 `fail`，[WorkerExecution](../../app/worker/execution/lifecycle.py) 写入失败日志并交给正常结果通道。失败 ACK 只结算 Job，工作区交接仍需[原进程退出证据](worker-storage.md)。控制端通过 Worker 和租约到期时间的部分索引查找沉默任务。已启动任务补发后可立即停止，排队期间收到原 `Started` 则撤销补发。首次准备和补发签发共用[重试规则](../../app/domain/recovery_policy.py)。详见[恢复示例](../feature-walkthroughs/recovery.md)。
 
 ### 一个 Flow 为什么在首轮编码前先跑 `INITIAL` 和 `ASK`？
 

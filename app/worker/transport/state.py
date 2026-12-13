@@ -65,7 +65,7 @@ from app.contracts.validation import RejectedMessage
 from app.domain.inference_models import InferenceCapability
 from app.domain.models import WorkspaceInventory
 from app.inference.transport import WorkerInferenceCallbacks
-from app.worker.execution.lifecycle import WorkerProtocolError
+from app.worker.execution.lifecycle import UnconfirmedWriter, WorkerProtocolError
 from app.worker.execution.workspaces import RepositoryProvisionError
 
 if TYPE_CHECKING:
@@ -355,7 +355,12 @@ class WorkerStateCallbacks:
             arguments.job_id, arguments.assignment_token
         ):
             raise WorkerProtocolError("assignment has no authorized execution identity")
-        execution = self.runtime.receive(arguments)
+        try:
+            execution = self.runtime.receive(arguments)
+        except UnconfirmedWriter:
+            # Withhold Started and leave the server's per-job timeout in charge.
+            logger.warning("job {} waiting for previous workspace writers to exit", arguments.job_id)
+            return
         record = execution.state.load()
         assert record is not None
         if record.state != "received" or record.acknowledged or record.stopped is not None:
@@ -434,6 +439,11 @@ class WorkerStateCallbacks:
                     **result_header(call.message_id, stop_receipt_id(receipt)), method="worker.stop", result=receipt,
                 )],
             ))
+            return
+        record = execution.state.load()
+        if record is not None and record.writer_unconfirmed:
+            # No truthful receipt exists. Keep the stop pending across reconnects.
+            logger.warning("stop {} waiting for previous workspace writers to exit", call.arguments.request_id)
             return
         pending = self.expected_stop.get(call.arguments.job_id)
         if pending is not None:

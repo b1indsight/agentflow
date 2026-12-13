@@ -1152,9 +1152,9 @@ async def test_recovery_rejection_is_returned_in_the_matching_registration_page(
     assert required(store.jobs.get_job(job.id)).state is JobState.DONE
 
 
-@pytest.mark.parametrize("responds", [True, False])
+@pytest.mark.parametrize("outcome", ["heartbeat", "timeout", "cancel", "late_start"])
 async def test_silent_job_redelivers_once_without_disrupting_active_sibling(
-    store, queued_coding, server_runtime, responds,
+    store, queued_coding, server_runtime, outcome,
 ):
     from tests.test_workspace_claims import claim, queued
 
@@ -1175,7 +1175,8 @@ async def test_silent_job_redelivers_once_without_disrupting_active_sibling(
         await cb.poll()
         started = Started(**call_header(), method="server.execution_started",
                           arguments=ExecutionIdentity(job_id=job.id, assignment_token="silent"))
-        await cb.routes.route(worker_message(started, epoch="epoch")).run()
+        if outcome != "late_start":
+            await cb.routes.route(worker_message(started, epoch="epoch")).run()
         queued(store, 2)
         sibling = claim(store, "worker-1", "live", "epoch")
         assert store.assignments.authorize_dispatch(sibling.id, "worker-1", "live", "epoch")
@@ -1185,13 +1186,28 @@ async def test_silent_job_redelivers_once_without_disrupting_active_sibling(
             conn.execute("UPDATE jobs SET lease_expires_at=%s WHERE id=%s", (store.now(), job.id))
         await cb.poll()
         await runtime.coordinator.claims["worker-1", "epoch"].pending["silent"][1]
+        if outcome == "late_start":
+            # The original Started arrives with the resend ready but not yet written.
+            await cb.routes.route(worker_message(started, epoch="epoch")).run()
+            await cb.poll()
+            assert store.jobs.get_job(job.id).started_at is not None
+            assert store.jobs.get_job(job.id).recovery_deadline is None
+            assert sum(isinstance(i, ExecuteRequest) for c in cb.session.send.call_args_list for i in c.args[0].payload) == 1
+            return
         await cb.poll()
         requests = [i for c in cb.session.send.call_args_list for i in c.args[0].payload if isinstance(i, ExecuteRequest)]
         assert [r.arguments.assignment_token for r in requests] == ["silent", "silent"]
         assert requests[0].message_id == requests[1].message_id
         deadline = store.jobs.get_job(job.id).recovery_deadline
         assert deadline is not None
-        if responds:
+        if outcome == "cancel":
+            # A running job might never acknowledge a probe. Stop must not wait for it.
+            with store.transaction() as tx:
+                tx.lock_workflow(job.flow_id)
+                tx.stops.request(job.flow_id)
+            await cb.poll()
+            assert cb.is_stopping(job.id)
+        elif outcome == "heartbeat":
             heartbeat = Heartbeat(**message_header("epoch"), control="heartbeat", payload=[],
                                   job_id=job.id, assignment_token="silent")
             await cb.routes.route(heartbeat).run()

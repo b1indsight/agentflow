@@ -44,8 +44,9 @@ from app.domain.models import (
     JobState,
 )
 from app.domain.ports import Judge
+from app.domain.recovery_policy import preparation_retry_delay
 from app.domain.review_models import ReviewBatch
-from app.github import GitHubApp, GitHubError, retry_delay
+from app.github import GitHubApp, GitHubError
 from app.persistence.assignments import AssignmentStore
 from app.persistence.attempts import AttemptStore
 from app.persistence.database import Database
@@ -413,10 +414,11 @@ class JobCoordinator:
                 return await self._assignment_secret(job, task)
             except GitHubError as error:
                 failures += 1
-                now = self.database.now()
-                delay = retry_delay(failures, now, error)
-                if (not error.retryable or failures >= self.settings.prepare_max_failures
-                        or delay >= (until - now).total_seconds()):
+                delay = preparation_retry_delay(
+                    failures, error, now=self.database.now(), until=until,
+                    max_failures=self.settings.prepare_max_failures,
+                )
+                if delay is None:
                     raise
                 await asyncio.sleep(delay)
 
