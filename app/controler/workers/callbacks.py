@@ -76,7 +76,12 @@ from app.telemetry.metrics import Metrics
 
 
 class ServerCallbacks:
-    """Connection-local scheduling and evidence checks; Gateway alone drives events."""
+    """Coordinate one worker connection under the Gateway event loop.
+
+    Reconcile execution journals at registration, schedule work across Flow queues
+    and the inference slot, and validate execution and stop receipts through final
+    acceptance. Feature handlers bind their own routes to the same dispatcher.
+    """
 
     def __init__(
         self,
@@ -249,6 +254,12 @@ class ServerCallbacks:
         elif not self.matches_current(job_id, token):
             raise ProtocolViolation("message does not match the active assignment")
 
+    async def _begin_pending_stops(self) -> None:
+        """Defer live stops until Started so the worker can acknowledge dispatch first."""
+        for stop in self.stops.pending_for_worker(self.worker_id):
+            if not self._awaiting_start(stop.job_id, stop.assignment_token):
+                await self._begin_stop(stop)
+
     async def _begin_stop(self, intent: StopIntent) -> None:
         if self.is_stopping(intent.job_id):
             return
@@ -276,9 +287,7 @@ class ServerCallbacks:
         for message in self.dispatch.pending_skills():
             await self._send(message)
 
-        for stop in self.stops.pending_for_worker(self.worker_id):
-            if not self._awaiting_start(stop.job_id, stop.assignment_token):
-                await self._begin_stop(stop)
+        await self._begin_pending_stops()
         if await self._dispatch_one():
             self.session.wake()
 
@@ -293,13 +302,20 @@ class ServerCallbacks:
         return until
 
     async def _dispatch_one(self) -> bool:
+        """Give the other source first choice after a successful dispatch."""
         if not self._last_dispatch_was_inference and await self.inference_slot.try_dispatch():
             self._last_dispatch_was_inference = True
             return True
+        if await self._dispatch_flow_head():
+            self._last_dispatch_was_inference = False
+            return True
+        return self._last_dispatch_was_inference and await self.inference_slot.try_dispatch()
+
+    async def _dispatch_flow_head(self) -> bool:
+        """Send the first runnable queue head, skipping blocked or retired claims."""
         for flow_id, head in self.dispatch.heads():
             if isinstance(head, WorkerJobCall):
                 if await self.worker_jobs.dispatch(head):
-                    self._last_dispatch_was_inference = False
                     return True
                 continue
             if isinstance(head, InferenceRequest):
@@ -321,10 +337,8 @@ class ServerCallbacks:
             head.awaiting_start = True
             self.routes.expect_reply(request, ExecuteResult, self.on_result)
             await self._send(request)
-            self._last_dispatch_was_inference = False
             return True
-
-        return self._last_dispatch_was_inference and await self.inference_slot.try_dispatch()
+        return False
 
     async def aclose(self) -> None:
         await self.coordinator.close_claims(self.worker_id, self.epoch)
@@ -402,9 +416,7 @@ class ServerCallbacks:
             return  # Independent queries need no Started and cannot initiate execution effects.
         if self._awaiting_start(*execution) and not isinstance(item, Started):
             raise ProtocolViolation("assignment must be acknowledged with Started")
-        for stop in self.stops.pending_for_worker(self.worker_id):
-            if not self._awaiting_start(stop.job_id, stop.assignment_token):
-                await self._begin_stop(stop)
+        await self._begin_pending_stops()
 
     async def on_started(self, item: Started, message: WorkerMessageUnion) -> None:
         job_id = item.arguments.job_id

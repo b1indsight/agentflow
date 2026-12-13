@@ -103,9 +103,17 @@ async def test_poll_drains_skills_then_sends_one_runnable_flow_head(server_runti
     skills = SyncSkills(**call_header(), method="worker.sync_skills", source=None)
     callbacks.enqueue_message(skills)
 
+    # A steady stream of inference requests must yield the next send to a runnable Flow and regain
+    # priority after that send, even with another Flow ready.
+    callbacks.inference_slot.try_dispatch = AsyncMock(return_value=True)
+    await callbacks.poll()
+    assert [c.args[0] for c in callbacks._send.await_args_list] == [skills]
     await callbacks.poll()
     assert [c.args[0] for c in callbacks._send.await_args_list] == [skills, requests[0]]
     await callbacks.poll()
+    assert callbacks._send.await_count == 2
+    assert callbacks.inference_slot.try_dispatch.await_count == 2
+    callbacks.inference_slot.try_dispatch.return_value = False
     await callbacks.poll()
     assert [c.args[0] for c in callbacks._send.await_args_list] == [skills, requests[0], requests[2]]
     callbacks.dispatch.remove(callbacks.dispatch.executions[1, "assignment-1"])
