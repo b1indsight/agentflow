@@ -209,12 +209,28 @@ async def test_prepare_frozen_answer_refreshes_head_without_reading_issue(store,
     assert store.jobs.get_job(job.id).payload["review_head_sha"] == "new-head"
 
 
+async def test_redelivery_failure_preserves_existing_cancellation(store, pending_revision, server_runtime):
+    # Closing the PR while signing is in flight can create a stop before signing fails.
+    flow, job, _, github, _ = pending_revision
+    runtime = server_runtime(github=github)
+    assert store.assignments.authorize_dispatch(job.id, "worker-a", "token", "epoch")
+    with store.transaction() as tx:
+        tx.lock_workflow(flow.id)
+        tx.stops.request(flow.id)
+    original, = store.stops.pending_for_worker("worker-a")
+    assert original.job_id == job.id and original.reason == "cancelled"
+
+    await runtime.coordinator.fail(job, "signing failed")
+    assert store.jobs.get_job(job.id).result_applied_at is not None
+    assert store.stops.pending_for_worker("worker-a") == [original]
+
+
 async def test_failed_redelivery_can_settle_an_undelivered_request(store, pending_revision, server_runtime):
     from app.contracts.protocol import MissingExecution
 
     flow, job, _, github, _ = pending_revision
     runtime = server_runtime(github=github)
-    assert store.stops.authorize_dispatch(job.id, "worker-a", "token", "epoch")
+    assert store.assignments.authorize_dispatch(job.id, "worker-a", "token", "epoch")
     await runtime.coordinator.fail(job, "redelivery failed")
     stop, = store.stops.pending_for_worker("worker-a")
     receipt = MissingExecution(**stop.fence().model_dump(), outcome="not_received")
@@ -273,7 +289,7 @@ async def test_redelivery_failure_stops_only_the_received_job(
     else:
         github.fail_next_read(GitHubErrorKind.NOT_FOUND, status_code=404)
 
-    assert store.stops.authorize_dispatch(job.id, "worker-a", "token", "epoch")
+    assert store.assignments.authorize_dispatch(job.id, "worker-a", "token", "epoch")
     binding = store.flows.get_flow_execution(flow.id)
     recovery = RecoveryDescriptor(job_id=job.id, assignment_token="token", state="received")
 
@@ -339,7 +355,7 @@ async def test_redelivered_revision_preserves_authorization(store, pending_revis
     from app.controler.workflow.preparation import ExecutionInputs
 
     flow, job, task, github, subject = pending_revision
-    assert store.stops.authorize_dispatch(job.id, "worker-a", "token", "epoch")
+    assert store.assignments.authorize_dispatch(job.id, "worker-a", "token", "epoch")
     authorized = store.jobs.get_job(job.id).dispatch_authorized_at
     proof = RecoveryDescriptor(job_id=job.id, assignment_token="token", state="received")
     recovered = store.assignments.reopen_dispatch(job.id, "worker-a", "token", "epoch", flow.id, proof)
@@ -348,7 +364,7 @@ async def test_redelivered_revision_preserves_authorization(store, pending_revis
     github.fail_next_read(GitHubErrorKind.TRANSIENT)
     inputs = await subject.initialize_execution(recovered, "worker-a", "token", "epoch")
     assert isinstance(inputs, ExecutionInputs) and inputs.task == task
-    assert store.stops.authorize_dispatch(job.id, "worker-a", "token", "epoch")
+    assert store.assignments.authorize_dispatch(job.id, "worker-a", "token", "epoch")
     assert store.jobs.get_job(job.id).dispatch_authorized_at == authorized
 
 

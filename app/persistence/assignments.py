@@ -52,6 +52,7 @@ from app.persistence.records import required
 from app.persistence.repository import Repository
 from app.persistence.results import RESOURCE_JOB_SQL
 from app.persistence.reviews import ReviewStore
+from app.persistence.stops import StopStore
 
 if TYPE_CHECKING:
     from app.github import GitHubError
@@ -530,6 +531,29 @@ class AssignmentStore(Repository):
                 )
         return resumed.rowcount == 1
 
+    def authorize_dispatch(self, job_id: int, worker_id: str, token: str, epoch: str) -> bool:
+        """Persist the point after which a lost Started ACK cannot mean 'never sent'."""
+        job = JobStore(self._db).get_job(job_id)
+        if job is None:
+            return False
+        with self._db.transaction() as tx:
+            flow = tx.lock_workflow(job.required_flow_id)
+            if flow is None or not flow.accepts(job.kind) or flow.current_attempt_id != job.attempt_id:
+                return False
+            delivery = AttemptStore(tx).get_delivery(flow.id)
+            if delivery is not None and (delivery.state is DeliveryState.CLOSED or delivery.supersedes(job.kind)):
+                return False
+            if not AssignmentStore(tx).assignment_active(job_id, worker_id, token, epoch):
+                return False
+            with tx.connection() as conn:
+                now = tx.now()
+                return conn.execute(
+                    "UPDATE jobs SET dispatch_authorized_at=COALESCE(dispatch_authorized_at,%s),"
+                    " lease_expires_at=CASE WHEN dispatch_authorized_at IS NULL THEN %s ELSE lease_expires_at END"
+                    " WHERE id=%s AND assignment_token=%s AND lease_expires_at>%s",
+                    (now, now + tx.lease_duration, job_id, token, now),
+                ).rowcount == 1
+
     def assignment_active(
         self,
         job_id: int,
@@ -744,21 +768,7 @@ class AssignmentStore(Repository):
         """Under the workflow and job locks, persist failure and fence any received journal."""
         terminal = Failed(job_id=job.id, assignment_token=job.assignment_token or "control", error=reason)
         JobStore(self._db).record_control_result(job.id, terminal, reason)
-        if job.dispatch_authorized_at is None or job.started_at is not None:
-            return
-        # The most recently dispatched job may differ from the one being settled.
-        # Address only this assignment, without cancelling the Flow.
-        with self._db.connection() as conn:
-            conn.execute(
-                "INSERT INTO execution_stops(request_id,flow_id,job_id,worker_id,workspace,generation,"
-                " assignment_token,binding_at,requested_at,reason)"
-                " SELECT %s,flow_id,%s,worker_id,workspace,generation,%s,bound_at,%s,'preparation_failed'"
-                " FROM flow_executions WHERE flow_id=%s AND worker_id=%s AND workspace=%s"
-                " AND generation=%s AND released_at IS NULL AND bound_at<=%s"
-                " ON CONFLICT(job_id,assignment_token) DO NOTHING",
-                (uuid4().hex, job.id, job.assignment_token, self._db.now(), job.flow_id, job.assigned_worker_id,
-                 job.workspace, job.generation, job.dispatch_authorized_at),
-            )
+        StopStore(self._db).request_failed_preparation(job)
 
     def defer_preparation(
         self, job_id: int, worker: str, token: str, epoch: str, error: GitHubError | None,

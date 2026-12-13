@@ -5,16 +5,17 @@ from __future__ import annotations
 from datetime import datetime
 from uuid import uuid4
 
+from psycopg import Connection
 from psycopg.rows import class_row
 from pydantic import BaseModel
 
 from app.contracts.protocol import ExecutionStopped, MissingExecution, StopFence
 from app.contracts.receipts import matches_stop_receipt, stop_receipt_digest
-from app.domain.models import DeliveryState, FlowState
-from app.persistence.assignments import AssignmentStore
+from app.domain.models import DeliveryState, FlowExecution, FlowState, Job
 from app.persistence.attempts import AttemptStore
 from app.persistence.flows import FlowStore
 from app.persistence.jobs import JobStore
+from app.persistence.records import Row
 from app.persistence.repository import Repository
 from app.persistence.results import RESOURCE_JOB_SQL, UNCONFIRMED_EFFECT_SQL
 
@@ -68,36 +69,32 @@ class StopStore(Repository):
                 (flow_id, binding.worker_id, binding.workspace, binding.generation, binding.bound_at, binding.bound_at),
             ).fetchone()
             if job is not None:
-                conn.execute(
-                    "INSERT INTO execution_stops(request_id,flow_id,job_id,worker_id,workspace,generation,assignment_token,"
-                    " binding_at,requested_at) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s)"
-                    " ON CONFLICT(job_id,assignment_token) DO NOTHING",
-                    (uuid4().hex, flow_id, job['id'], binding.worker_id, binding.workspace, binding.generation, job['assignment_token'],
-                     binding.bound_at, self._db.now()),
-                )
+                self._insert_stop(conn, binding, job["id"], job["assignment_token"], "cancelled")
 
-    def authorize_dispatch(self, job_id: int, worker_id: str, token: str, epoch: str) -> bool:
-        """Persist the point after which a lost Started ACK cannot mean 'never sent'."""
-        job = JobStore(self._db).get_job(job_id)
-        if job is None:
-            return False
-        with self._db.transaction() as tx:
-            flow = tx.lock_workflow(job.required_flow_id)
-            if flow is None or not flow.accepts(job.kind) or flow.current_attempt_id != job.attempt_id:
-                return False
-            delivery = AttemptStore(tx).get_delivery(flow.id)
-            if delivery is not None and (delivery.state is DeliveryState.CLOSED or delivery.supersedes(job.kind)):
-                return False
-            if not AssignmentStore(tx).assignment_active(job_id, worker_id, token, epoch):
-                return False
-            with tx.connection() as conn:
-                now = tx.now()
-                return conn.execute(
-                    "UPDATE jobs SET dispatch_authorized_at=COALESCE(dispatch_authorized_at,%s),"
-                    " lease_expires_at=CASE WHEN dispatch_authorized_at IS NULL THEN %s ELSE lease_expires_at END"
-                    " WHERE id=%s AND assignment_token=%s AND lease_expires_at>%s",
-                    (now, now + tx.lease_duration, job_id, token, now),
-                ).rowcount == 1
+    def request_failed_preparation(self, job: Job) -> None:
+        """Fence only this dispatch, under the same locks as its control result."""
+        if job.dispatch_authorized_at is None or job.started_at is not None:
+            return
+        binding = FlowStore(self._db).get_flow_execution(job.required_flow_id)
+        if (binding is None or binding.released_at is not None or binding.bound_at > job.dispatch_authorized_at
+                or binding.worker_id != job.assigned_worker_id or binding.workspace != job.workspace
+                or binding.generation != job.generation):
+            return
+        assert job.assignment_token is not None
+        with self._db.connection() as conn:
+            self._insert_stop(conn, binding, job.id, job.assignment_token, "preparation_failed")
+
+    def _insert_stop(
+        self, conn: Connection[Row], binding: FlowExecution, job_id: int, token: str, reason: str,
+    ) -> None:
+        # A retry must keep the original request identity and any receipt already recorded.
+        conn.execute(
+            "INSERT INTO execution_stops(request_id,flow_id,job_id,worker_id,workspace,generation,"
+            " assignment_token,binding_at,requested_at,reason) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)"
+            " ON CONFLICT(job_id,assignment_token) DO NOTHING",
+            (uuid4().hex, binding.flow_id, job_id, binding.worker_id, binding.workspace,
+             binding.generation, token, binding.bound_at, self._db.now(), reason),
+        )
 
     def has_pending(self, flow_id: int) -> bool:
         with self._db.connection() as conn:

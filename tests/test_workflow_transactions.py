@@ -431,7 +431,7 @@ async def test_dispatch_notifications_follow_committed_queue_and_stop_transition
             register_worker(store, "w", repo=flow.repo, epoch="epoch")
             assigned = store.assignments.assign_job("w", "token", "epoch")
             assert assigned.id == job.id
-            assert store.stops.authorize_dispatch(job.id, "w", "token", "epoch")
+            assert store.assignments.authorize_dispatch(job.id, "w", "token", "epoch")
             ControlService(database=store.database).cancel(flow)
             await wakes.get()
             assert store.stops.pending("w").job_id == job.id

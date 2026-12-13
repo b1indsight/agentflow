@@ -88,7 +88,7 @@ async def test_poll_drains_skills_then_sends_one_runnable_flow_head(server_runti
     callbacks.bind(Dispatcher())
     callbacks.registration.ready = True
     callbacks._send = AsyncMock(return_value=True)
-    callbacks.stops.authorize_dispatch = Mock(return_value=True)
+    callbacks.assignments.authorize_dispatch = Mock(return_value=True)
     callbacks.provisioning.poll = callbacks.inference_slot.poll = AsyncMock()
     callbacks.stops.pending_for_worker = Mock(return_value=[])
 

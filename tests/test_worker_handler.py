@@ -480,7 +480,7 @@ async def test_lost_started_requires_positive_unstarted_evidence(store, queued_c
     original.on_published()
     await original.on_opened()
     job = store.assignments.assign_job("worker-1", "token", "old")
-    assert store.stops.authorize_dispatch(job.id, "worker-1", "token", "old")
+    assert store.assignments.authorize_dispatch(job.id, "worker-1", "token", "old")
     original.on_closed()
 
     callbacks = server_callbacks(runtime, "worker-1", "new")

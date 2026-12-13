@@ -366,7 +366,7 @@ class ServerCallbacks:
                 continue
             assert head.job is not None
             inputs = head.inputs
-            if not self.stops.authorize_dispatch(head.job_id, self.worker_id, head.token, self.epoch):
+            if not self.assignments.authorize_dispatch(head.job_id, self.worker_id, head.token, self.epoch):
                 if not self.coordinator.claim_retired(head.job):
                     raise ProtocolViolation("assignment changed before dispatch authorization")
                 self.dispatch.remove(head)

@@ -171,7 +171,7 @@ def test_redelivery_uses_dispatch_order(store: Store) -> None:
     receipts = []
     for token in ("initial", "ask"):
         job = claim(store, token=token)
-        assert store.stops.authorize_dispatch(job.id, "a", token, "epoch")
+        assert store.assignments.authorize_dispatch(job.id, "a", token, "epoch")
         assert store.assignments.finish_assignment(job.id, "a", token, JobState.DONE, "epoch")
         receipts.append(FlowReceipt(flow_id=flow_id, job_id=job.id, assignment_token=token, acknowledged=True))
         if token == "initial":
@@ -180,7 +180,7 @@ def test_redelivery_uses_dispatch_order(store: Store) -> None:
         conn.execute("UPDATE jobs SET payload=payload-'awaiting_turn' WHERE id=%s", (waiting.id,))
     current = claim(store)
     assert current.id == waiting.id < receipts[1].job_id
-    assert store.stops.authorize_dispatch(current.id, "a", "token", "epoch")
+    assert store.assignments.authorize_dispatch(current.id, "a", "token", "epoch")
     authorized = required(store.jobs.get_job(current.id)).dispatch_authorized_at
     assert store.assignments.reopen_dispatch(current.id, "a", "token", "epoch", flow_id, receipts[0]) is None
     recovered = store.assignments.reopen_dispatch(current.id, "a", "token", "epoch", flow_id, receipts[1])
@@ -200,7 +200,7 @@ def test_dispatch_starts_an_execution_lease_only_for_a_live_reservation(store: S
     assert job.lease_expires_at is not None
     now = job.lease_expires_at if expired else job.lease_expires_at - timedelta(seconds=1)
     monkeypatch.setattr(store.database, "_clock", lambda: now)
-    assert store.stops.authorize_dispatch(job.id, "a", "token", "epoch") is not expired
+    assert store.assignments.authorize_dispatch(job.id, "a", "token", "epoch") is not expired
     updated = required(store.jobs.get_job(job.id))
     assert updated.dispatch_authorized_at == (None if expired else now)
     assert updated.lease_expires_at == (job.lease_expires_at if expired else now + store.database.lease_duration)
@@ -326,7 +326,7 @@ def test_stop_receipt_clears_exact_claim_before_cleanup_without_touching_sibling
     jobs = [claim(store, token=f"token-{i}") for i in range(2)]
     for job in jobs:
         assert job.assignment_token is not None
-        assert store.stops.authorize_dispatch(job.id, "a", job.assignment_token, "epoch")
+        assert store.assignments.authorize_dispatch(job.id, "a", job.assignment_token, "epoch")
         with store.transaction() as tx:
             tx.lock_workflow(job.required_flow_id)
             tx.stops.request(job.required_flow_id)
@@ -345,7 +345,7 @@ def test_stop_and_terminal_replays_after_reuse_cannot_clear_successor(store: Sto
     item = provision(store, "a")
     queued(store)
     job = claim(store)
-    assert store.stops.authorize_dispatch(job.id, "a", "token", "epoch")
+    assert store.assignments.authorize_dispatch(job.id, "a", "token", "epoch")
     finish(store, job)
     ControlService(database=store.database).cancel(required(store.flows.get_flow(job.required_flow_id)))
     intent = store.stops.pending_for_worker("a")[0]
@@ -426,7 +426,7 @@ def test_missing_or_wrong_workspace_rejects_every_assignment_api(store: Store, c
     assert not store.assignments.start_assignment(job.id, attempt, "a", "token", "epoch")
     assert not store.assignments.heartbeat_assignment(job.id, "a", "token", "epoch")
     assert not store.assignments.resume_assignment(job.id, "a", "token", "epoch")
-    assert not store.stops.authorize_dispatch(job.id, "a", "token", "epoch")
+    assert not store.assignments.authorize_dispatch(job.id, "a", "token", "epoch")
     assert not store.assignments.finish_assignment(job.id, "a", "token", JobState.FAILED, "epoch")
     assert store.assignments.record_assignment_result(
         job.id, "a", "token", "epoch", Failed(job_id=job.id, assignment_token="token", error="failure"),
