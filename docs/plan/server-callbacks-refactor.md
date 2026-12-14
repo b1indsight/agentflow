@@ -288,4 +288,19 @@ Worker 独立上报 `unconfirmed_writers` 中的 Flow ID。控制端在本次连
 
 停止确认时清除原任务的取消标记。重试任务在启动前断线仍会报告 `received`。补充第 33 个未确认写入者单独占页的测试，验证控制端在末页之前不发送停止请求。
 
-回归对照可运行 `uv run --frozen pytest tests/test_worker_handler.py tests/test_stop_protocol.py tests/test_conversation_worker.py -k "expired_initial_receipt or reconnection_during_stop or acknowledged_writers_page or reconnect_confirms_each"`。旧实现无法确认过期分配的结果，停止后也漏报新任务。仅拆分结果入口时，心跳携带结果仍触发旧续租检查。上述场景现均通过，其他 Flow 仍可继续处理结果。
+回归对照可运行 `uv run --frozen pytest tests/test_worker_handler.py tests/test_stop_protocol.py tests/test_conversation_worker.py -k "expired_receipt or reconnection_during_stop or acknowledged_writers_page or reconnect_confirms_each"`。旧实现无法确认过期分配的结果，停止后也漏报新任务。仅拆分结果入口时，心跳携带结果仍触发旧续租检查。上述场景现均通过，其他 Flow 仍可继续处理结果。
+
+### 2026-12-14 按 Flow 验收超时结算和工作区交接
+
+恢复扫描曾把已经阻塞的 Flow 再次标为执行状态未知。现在扫描保留已有阻塞，并在新建的 `execution_uncertain` 账本事件中记录 Job ID。结果处理器在读取远端输入前核对这项证据，提交时再次核对。只有同一 Attempt、同一 Job 的成功结果才能解除该超时阻塞。解除阻塞、创建后继任务和标记结果已应用在同一个事务内完成。旧账本缺少 Job ID 时保留阻塞，避免用错误文案推断归属。
+
+结果写入和 ACK 查询共用 Job、Worker、token 和当前连接 epoch 条件。首次写入还须持有工作区，重放只核对原分配及结果摘要。活跃执行器可以在分支创建前凭当前绑定续租。中断归档即使已有启动记录，仍须核对派发授权、原工作区代次和冻结的交付版本。
+
+| 验收断点 | 谁推进，等待什么 | 等不到时如何处理 |
+|---|---|---|
+| [INITIAL 或 ASK 超时后成功](../../tests/test_worker_handler.py) | 结果处理器核对账本并提交，控制端写出 ACK 后派发唯一后继 | 未收到结果时保留绑定。取消或其他阻塞仍然有效，见[阻塞保护](../../tests/test_result_recovery.py) |
+| [连续断线，前序 ACK 或后继请求丢失](../../tests/test_worker_handler.py) | Worker 重放未确认回执，控制端按原 token 补发已授权后继 | 沉默时只探测该 Job，恢复期满后阻塞该 Flow |
+| [停止确认后重试，发送 Started 时断线](../../tests/test_stop_protocol.py) | Worker 在下一次注册报告新任务的 received，等待控制端补齐输入后启动一次 | 未获补发时保留日志，不能沿用旧任务的停止回执 |
+| [第 33 个占用跨页上报](../../tests/test_conversation_worker.py)和[多 Flow 隔离](../../tests/test_worker_handler.py) | 控制端等待末页，再按 Flow 处理停止和派发。其他 Flow 可独立交付 | 注册中断后重新上报，不能用缺页证明进程已退出 |
+| [未收到后继任务时取消](../../tests/test_conversation_worker.py) | Worker 先核对前序写入者，控制端保留停止意图 | 失败 ACK 和超时均不解除占用，等待可验证的主机重启与重新注册 |
+| [中断归档](../../tests/test_recovery_decisions.py) | 控制端校验冻结命令后才允许 Worker 恢复 | 证据变化时保留现场，不重新执行清理 |
