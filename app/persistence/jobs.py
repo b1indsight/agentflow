@@ -26,6 +26,13 @@ from app.persistence.results import RESOURCE_JOB_SQL
 # Freezing input, including archive cleanup, precedes authorization to send.
 MAY_HAVE_EXECUTED_SQL = "(started_at IS NOT NULL OR dispatch_authorized_at IS NOT NULL)"
 
+# Immutable assignment plus live connection. A committed receipt outlives its slot.
+ASSIGNMENT_IDENTITY_SQL = (
+    "jobs.id=%s AND jobs.assigned_worker_id=%s AND jobs.assignment_token=%s"
+    " AND EXISTS (SELECT 1 FROM workers WHERE repository IS NULL"
+    " AND worker_id=jobs.assigned_worker_id AND connection_epoch=%s)"
+)
+
 # New live operations require the immutable assignment's exact current claim (unaliased jobs).
 # Historical terminal receipt replays are validated against their stored digest instead.
 WRITABLE_JOB_SQL = "NOT EXISTS (SELECT 1 FROM flows WHERE id=jobs.flow_id AND history_only)"
@@ -185,14 +192,10 @@ class JobStore(Repository):
 
     def worker_execution(self, job_id: int, worker: str, token: str, epoch: str) -> Job | None:
         """Read the assignment for this session, including receipts after workspace release."""
-        with self._db.connection() as conn:
-            return conn.cursor(row_factory=kwargs_row(_job_for_read)).execute(
-                "SELECT * FROM jobs WHERE id=%s AND assigned_worker_id=%s AND assignment_token=%s"
-                " AND kind NOT IN ('inference','session_archive')"
-                " AND EXISTS (SELECT 1 FROM workers WHERE worker_id=jobs.assigned_worker_id"
-                " AND repository IS NULL AND connection_epoch=%s)",
-                (job_id, worker, token, epoch),
-            ).fetchone()
+        return self._db.one(
+            f"SELECT * FROM jobs WHERE {ASSIGNMENT_IDENTITY_SQL} AND kind NOT IN ('inference','session_archive')",
+            (job_id, worker, token, epoch), row_factory=_JOB_ROW,
+        )
 
     def retire_preparation(self, job: Job) -> None:
         """Retire undispatched work under the caller's workflow/job locks, without an inbox."""

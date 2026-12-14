@@ -380,6 +380,14 @@ def test_stop_and_terminal_replays_after_reuse_cannot_clear_successor(store: Sto
     assert store.assignments.record_assignment_result(
         job.id, "a", "token", "epoch", Failed(job_id=job.id, assignment_token="token", error="changed"),
     ) == "conflict"
+    # After handoff both the inbox and the ACK lookup still require the original
+    # assignment and the current session. Neither may consult the successor's slot.
+    assert required(store.jobs.worker_execution(job.id, "a", "token", "epoch")).id == job.id
+    for worker, token, epoch in (("a", "token", "old"), ("a", "successor", "epoch"), ("b", "token", "epoch")):
+        assert store.jobs.worker_execution(job.id, worker, token, epoch) is None
+        assert store.assignments.record_assignment_result(
+            job.id, worker, token, epoch, Failed(job_id=job.id, assignment_token=token, error="test outcome"),
+        ) == "rejected"
     assert store.workers.report_workspace("a", "epoch", item.model_copy(update={"flow_id": job.flow_id}))
     assert next(w for w in store.workers.list_workspaces("a") if w.workspace == job.workspace).current_job_id == successor.id
 

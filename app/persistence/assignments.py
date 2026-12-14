@@ -42,6 +42,7 @@ from app.persistence.database import LIVE_FLOW_SQL, Database, Repository, requir
 from app.persistence.flows import AttemptStore, FlowStore
 from app.persistence.inference import InferenceStore
 from app.persistence.jobs import (
+    ASSIGNMENT_IDENTITY_SQL,
     CLEAR_WORKER_SLOT_SQL,
     CURRENT_WORKSPACE_SQL,
     MAY_HAVE_EXECUTED_SQL,
@@ -61,11 +62,7 @@ _ASSIGNMENT_FLOW = (
     " AND current_flow.state<>'archived')"
 )
 
-_ACTIVE_ASSIGNMENT = (
-    "jobs.id=%s AND jobs.state='running' AND jobs.assigned_worker_id=%s AND jobs.assignment_token=%s"
-    " AND EXISTS (SELECT 1 FROM workers WHERE repository IS NULL"
-    " AND worker_id=jobs.assigned_worker_id AND connection_epoch=%s) AND " + CURRENT_WORKSPACE_SQL
-)
+_ACTIVE_ASSIGNMENT = f"{ASSIGNMENT_IDENTITY_SQL} AND jobs.state='running' AND {CURRENT_WORKSPACE_SQL}"
 
 # Shared by demand and claims: demand publishes repositories, never job ownership.
 # The state and delivery terms are the set form of Flow.accepts and
@@ -556,10 +553,8 @@ class AssignmentStore(Repository):
         with self._db.transaction() as tx:
             tx.lock_worker(worker_id)
             row = tx.one(
-                "SELECT * FROM jobs WHERE id=%s AND assigned_worker_id=%s AND assignment_token=%s"
-                " AND EXISTS (SELECT 1 FROM workers WHERE worker_id=%s"
-                " AND repository IS NULL AND connection_epoch=%s) FOR UPDATE",
-                (job_id, worker_id, token, worker_id, connection_epoch), model=Job,
+                f"SELECT * FROM jobs WHERE {ASSIGNMENT_IDENTITY_SQL} FOR UPDATE",
+                (job_id, worker_id, token, connection_epoch), model=Job,
             )
             if row is None:
                 return "rejected"
