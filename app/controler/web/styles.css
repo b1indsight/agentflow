@@ -1325,6 +1325,50 @@ svg {
 .status-line .links {
   margin-right: auto;
 }
+.session-tokens {
+  padding: 4px 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+}
+.session-tokens:hover {
+  color: var(--accent-hover);
+}
+.token-details {
+  inset: calc(var(--status-height) + 6px) 12px auto auto;
+  margin: 0;
+  width: min(264px, calc(100vw - 24px));
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  color: var(--ink);
+  background: var(--paper);
+  box-shadow: 0 6px 24px #26333f1a;
+  font-variant-numeric: tabular-nums;
+}
+.token-details dl {
+  margin: 10px 0 0;
+}
+.token-details dl div {
+  display: flex;
+  justify-content: space-between;
+  padding-block: 3px;
+}
+.token-details dd {
+  margin: 0;
+}
+.token-details dl div:nth-child(even) {
+  padding-left: 12px;
+  color: var(--muted);
+}
+.token-details dl div:last-child {
+  margin-top: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+  font-weight: 600;
+}
+.session-tokens,
 .agent-usage {
   display: inline-flex;
   align-items: center;

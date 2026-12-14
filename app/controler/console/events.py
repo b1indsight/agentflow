@@ -9,7 +9,7 @@ from itertools import pairwise
 from time import time, time_ns
 from uuid import uuid4
 
-from app.contracts.protocol.execution import UsageWindow
+from app.contracts.protocol.execution import CodexUsage
 from app.domain.models import Flow, Job, JobState
 from app.plugins.hookspecs import hookimpl
 
@@ -28,6 +28,7 @@ class FlowEventStream:
         self._ms = self._seq = 0
         self._recent = deque([(self._identity(), READY)], maxlen=REPLAY_LIMIT + 1)
         self._changed = asyncio.Event()
+        self._session_tokens: dict[int, dict[str, int]] = {}
         self._codex_usage: dict[str, list[dict[str, object]]] = {}
 
     def _identity(self) -> str:
@@ -56,16 +57,25 @@ class FlowEventStream:
                           state=state, status=self._status(flow) if flow is not None else None)
 
     @hookimpl
-    def on_codex_usage(self, worker_id: str, windows: list[UsageWindow]) -> None:
-        """Share the latest account reading across Flows using Codex on this worker."""
+    def on_codex_usage(self, worker_id: str, attempt_id: int, usage: CodexUsage) -> None:
+        """Share quota across the worker but isolate session totals by attempt."""
         with suppress(RuntimeError):
-            self._loop.call_soon_threadsafe(self._update_usage, worker_id, windows)
+            self._loop.call_soon_threadsafe(self._update_usage, worker_id, attempt_id, usage)
 
-    def _update_usage(self, worker_id: str, windows: list[UsageWindow]) -> None:
-        snapshot = [window.model_dump() for window in windows if window.resets_at > time()]
+    def _update_usage(self, worker_id: str, attempt_id: int, usage: CodexUsage) -> None:
+        snapshot = [window.model_dump() for window in usage.windows if window.resets_at > time()]
+        update: dict[str, object] = {"worker_id": worker_id}
         if snapshot and snapshot != self._codex_usage.get(worker_id):
-            self._codex_usage[worker_id] = snapshot
-            data = json.dumps({"worker_id": worker_id, "windows": snapshot})
+            self._codex_usage[worker_id] = update["windows"] = snapshot
+        if usage.tokens:
+            # Bound the initial SSE frame even on long-lived controllers.
+            self._session_tokens.pop(attempt_id, None)
+            self._session_tokens[attempt_id] = usage.tokens.model_dump()
+            if len(self._session_tokens) > REPLAY_LIMIT:
+                del self._session_tokens[next(iter(self._session_tokens))]
+            update.update(attempt_id=attempt_id, tokens=self._session_tokens[attempt_id])
+        if "windows" in update or usage.tokens:
+            data = json.dumps(update)
             self._append(f"event: agent.usage.v1\ndata: {data}\n\n")
 
     def _publish(self, event: str, flow_id: int, **payload: object) -> None:
@@ -106,7 +116,7 @@ class FlowEventStream:
                 # A live tab normally needs only the newest pair.
                 last_id, frame = next((newer for newer, (cursor, _) in pairwise(reversed(self._recent))
                                        if cursor == last_id), (head, READY))
-                if frame == READY and self._codex_usage:
-                    data = json.dumps({"codex_usage": self._codex_usage})
+                if frame == READY and (self._codex_usage or self._session_tokens):
+                    data = json.dumps({"codex_usage": self._codex_usage, "session_tokens": self._session_tokens})
                     frame = f"event: ready\ndata: {data}\n\n"
                 yield f"id: {last_id}\n{frame}"

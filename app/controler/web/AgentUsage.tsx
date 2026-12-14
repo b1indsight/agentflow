@@ -1,16 +1,19 @@
-import { createContext, useContext, useEffect, useState } from "react";
+import { ChartColumn } from "lucide-react";
+import { createContext, useId, useContext, useEffect, useState } from "react";
 import {
   agentLabels,
   type CodexUsage,
   type FlowDetail,
   type UsageWindow,
+  type TokenUsage,
 } from "./types";
 
 const periods = [
   { minutes: 5 * 60, label: "5h", name: "5 小时" },
   { minutes: 7 * 24 * 60, label: "周", name: "周" },
 ];
-export const CodexUsageContext = createContext<CodexUsage>(new Map());
+export const emptyUsage: CodexUsage = { windows: new Map(), tokens: {} };
+export const CodexUsageContext = createContext(emptyUsage);
 
 export function AgentUsage({ flow }: { flow: FlowDetail }) {
   const codexUsage = useContext(CodexUsageContext);
@@ -18,16 +21,65 @@ export function AgentUsage({ flow }: { flow: FlowDetail }) {
   if (!agent) return null;
   const windows =
     agent === "codex" && flow.worker_id
-      ? codexUsage.get(flow.worker_id)
+      ? codexUsage.windows.get(flow.worker_id)
       : undefined;
-  return periods.map(({ minutes, label, name }) => (
-    <UsageRing
-      key={minutes}
-      label={label}
-      name={`${agentLabels[agent]} ${name}额度`}
-      reading={windows?.find((w) => w.window_minutes === minutes)}
-    />
-  ));
+  const tokens =
+    agent === "codex" && codexUsage.tokens[flow.current_attempt_id];
+  return (
+    <>
+      {tokens && (
+        <SessionTokens key={flow.current_attempt_id} tokens={tokens} />
+      )}
+      {periods.map(({ minutes, label, name }) => (
+        <UsageRing
+          key={minutes}
+          label={label}
+          name={`${agentLabels[agent]} ${name}额度`}
+          reading={windows?.find((w) => w.window_minutes === minutes)}
+        />
+      ))}
+    </>
+  );
+}
+
+const compact = new Intl.NumberFormat("en-US", {
+  notation: "compact",
+  maximumFractionDigits: 2,
+});
+
+function SessionTokens({ tokens }: { tokens: TokenUsage }) {
+  const id = useId();
+  const rows = [
+    ["输入", tokens.input_tokens],
+    ["其中缓存输入", tokens.cached_input_tokens],
+    ["输出", tokens.output_tokens],
+    ["其中推理输出", tokens.reasoning_output_tokens],
+    ["合计", tokens.total_tokens],
+  ] as const;
+  return (
+    <>
+      <button
+        type="button"
+        className="session-tokens"
+        popoverTarget={id}
+        aria-label={`会话累计 ${tokens.total_tokens.toLocaleString("en-US")} Token，查看明细`}
+      >
+        <ChartColumn aria-hidden="true" />
+        {compact.format(tokens.total_tokens)}
+      </button>
+      <div id={id} popover="auto" className="token-details">
+        <strong>会话累计 Token</strong>
+        <dl>
+          {rows.map(([label, count]) => (
+            <div key={label}>
+              <dt>{label}</dt>
+              <dd>{count.toLocaleString("en-US")}</dd>
+            </div>
+          ))}
+        </dl>
+      </div>
+    </>
+  );
 }
 
 function UsageRing({

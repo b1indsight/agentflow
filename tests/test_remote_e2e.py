@@ -12,7 +12,13 @@ import httpx
 import pytest
 from pydantic import SecretStr
 
-from app.contracts.protocol.execution import ExecuteRequest, StopExecution, UsageWindow
+from app.contracts.protocol.execution import (
+    CodexUsage,
+    ExecuteRequest,
+    StopExecution,
+    TokenUsage,
+    UsageWindow,
+)
 from app.contracts.protocol.messages import parse_server_message
 from app.contracts.protocol.workspace import SkillRepositorySource
 from app.contracts.receipts import decode_result_inbox
@@ -161,9 +167,12 @@ async def test_coding_completion_pushes_quota_without_persisting_it(store, remot
     window = UsageWindow(used_percent=27, window_minutes=300, resets_at=expires)
     sessions = []
 
+    tokens = TokenUsage(input_tokens=100, cached_input_tokens=90, output_tokens=20,
+                        reasoning_output_tokens=10, total_tokens=120)
+
     def sample(session_id):
         sessions.append(session_id)
-        return [window]
+        return CodexUsage(windows=[window], tokens=tokens)
 
     monkeypatch.setattr(agent, "read_codex_usage", sample, raising=False)
     async with asyncio.timeout(15), aclosing(events.frames(expires)) as stream:
@@ -171,15 +180,20 @@ async def test_coding_completion_pushes_quota_without_persisting_it(store, remot
         async with remote_connection(server, worker):
             async for frame in stream:
                 if "event: agent.usage.v1" in frame:
-                    assert json.loads(frame.split("data: ")[1]) == {
-                        "worker_id": "worker-1", "windows": [window.model_dump()],
+                    update = json.loads(frame.split("data: ")[1])
+                    attempt_id = update.pop("attempt_id")
+                    assert update == {
+                        "tokens": tokens.model_dump(), "worker_id": "worker-1", "windows": [window.model_dump()],
                     }
                     break
             await wait_until(lambda: store.flows.get_flow(flow.id).state is FlowState.REVIEW)
     assert sessions == ["session-1"]
     job = next(j for j in store.jobs.list_jobs(flow.id) if j.kind is JobKind.CODING)
+    assert attempt_id == job.attempt_id
+    assert "total_tokens" not in json.dumps(job.result_payload)
     assert "used_percent" not in json.dumps(job.result_payload)
     ready = await anext(events.frames(expires))
+    assert json.loads(ready.split("data: ")[1])["session_tokens"] == {str(attempt_id): tokens.model_dump()}
     assert json.loads(ready.split("data: ")[1])["codex_usage"] == {"worker-1": [window.model_dump()]}
 
 

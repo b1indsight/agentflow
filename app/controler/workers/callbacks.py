@@ -451,8 +451,9 @@ class ServerCallbacks:
             raise ProtocolViolation("result conflicts with persisted assignment facts")
         if receipt != "applied":
             if job.kind is JobKind.CODING and item.codex_usage and job.result_digest is None:
+                assert job.attempt_id is not None
                 emit_hook(self.coordinator.plugins, "on_codex_usage",
-                          worker_id=self.worker_id, windows=item.codex_usage)
+                          worker_id=self.worker_id, attempt_id=job.attempt_id, usage=item.codex_usage)
             await self.results.apply(job.id)
 
     async def on_accept_result(self, item: AcceptResultRequest, message: WorkerMessageUnion) -> None:

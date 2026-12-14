@@ -87,7 +87,10 @@ API 错误显式显示，已有内容不会被示例数据替换；Worker 离线
 点击条目保留当前详情页签，手机点击后关闭任务导航；刷新当前视图同时更新 Inbox。
 Inbox 可折叠，原有阶段分组保留；它只提供导航，不自动重试、归档或修改 GitHub。
 
-Flow 详情状态栏复用 `/api/flow-events`。Worker 在 Codex coding job 完成时，从本次会话已校验的文件末尾最多读取 8 MiB，随执行回执附带最新额度，不主动请求供应商。控制端仅在内存中按 Worker 保存最近一次有效快照。变化时广播 `agent.usage.v1`（`worker_id` 和 `windows`），新连接或需要重新同步时由 `ready.codex_usage` 提供快照。桌面和手机均在状态栏末尾依次显示 Codex 的 5 小时与每周额度。环形图标和百分比表示已用比例，悬停可查看各自的重置时间。过期或缺失的窗口显示虚线环和短横线，不轮询。假设同一 Worker 的 Codex 会话共用账号，跨 Worker 不合并；控制端重启后需等待下一次上报。此功能使用 Worker 协议 v49，需同步升级 control 和 Worker。
+Flow 详情状态栏复用 `/api/flow-events`。Worker 在 Codex coding job 完成时，从已校验的会话文件末尾最多读取 8 MiB，分别查找最近有效的会话累计用量和账号额度，随执行回执上报。无需轮询或请求供应商。控制端仅在内存中保存快照，通过 `agent.usage.v1` 推送更新。控制端重启后需等待下一次上报。Worker 协议 v50 需要控制端和 Worker 同步升级。
+
+- 会话消耗取自 `token_count` 的 `info.total_token_usage`，按当前轮次 `attempt_id` 更新 `tokens`。新连接通过 `ready.session_tokens` 获取最近上报的 256 个轮次的快照。点击状态栏累计值查看明细。缓存输入已包含在输入中，推理输出已包含在输出中。
+- 账号额度按 `worker_id` 共享，假设同一 Worker 的 Codex 会话共用账号。额度变化时推送 `windows`，新连接通过 `ready.codex_usage` 获取快照。桌面和手机的状态栏末尾依次显示 5 小时与每周额度。环形图标和百分比表示已用比例，悬停查看重置时间。过期或缺失的窗口显示虚线环和短横线。
 
 看板、侧栏和 Flow 详情共用同源 SSE 连接 `GET /api/flow-events`。首次连接收到 `ready` 后，列表一次读取当前筛选下 Flow ID 最大的 50 条，按阶段展示任务，并显示各阶段的匹配总数。某个阶段还有更早的任务时，可从首屏游标继续单独读取该阶段。之后，`serve` 在业务操作提交成功后广播已知结果，推送和补发都不读写数据库，不按标签页查询卡片。每 15 秒发送一条 `: keep-alive` 注释，不改变事件 ID。
 

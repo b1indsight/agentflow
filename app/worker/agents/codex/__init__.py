@@ -14,7 +14,7 @@ from loguru import logger
 from app.contracts.catalog import CatalogModel
 from app.contracts.conversation import ConversationFailure, HistoryPage, HistoryQuery
 from app.contracts.files import FileFailure
-from app.contracts.protocol.execution import UsageWindow
+from app.contracts.protocol.execution import CodexUsage
 from app.domain.models import (
     CodingExecutionContext,
     CodingExecutionResult,
@@ -138,7 +138,7 @@ class CodexAgent(CliCodingAgent):
         # Omit --bundled to use Codex's native refresh policy.
         return await read_model_catalog([CODEX_BIN, "debug", "models"], _codex_environment(), parse)
 
-    def read_codex_usage(self, session_id: str) -> list[UsageWindow]:
+    def read_codex_usage(self, session_id: str) -> CodexUsage | None:
         return self._history.usage(session_id)
 
     def read_history(self, query: HistoryQuery) -> HistoryPage:

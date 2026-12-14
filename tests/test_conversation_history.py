@@ -65,10 +65,30 @@ def test_usage_reads_latest_complete_quota_without_conversation_content(tmp_path
     with path.open("a") as file:
         file.write('{"rate_limits":' + "[" * 2000 + "]" * 2000 + "}\n")
         file.write(json.dumps(snapshot(42)))
-    windows = codex_agent(tmp_path, monkeypatch).read_codex_usage(SESSION)
-    assert [window.model_dump() for window in windows] == [
+    usage = codex_agent(tmp_path, monkeypatch).read_codex_usage(SESSION)
+    assert usage and usage.tokens is None
+    assert [window.model_dump() for window in usage.windows] == [
         {"used_percent": 0, "window_minutes": 300, "resets_at": 1900000000},
     ]
+
+
+@pytest.mark.parametrize("with_limits", [True, False])
+def test_usage_reads_session_totals_independently_of_quota(tmp_path, monkeypatch, with_limits):
+    totals = {"input_tokens": 100, "cached_input_tokens": 90, "output_tokens": 20,
+              "reasoning_output_tokens": 5, "total_tokens": 120}
+
+    def event(**fields):
+        return {"type": "event_msg", "payload": {"type": "token_count", **fields}}
+
+    rows = [event(info={"total_token_usage": {**totals, "private": "secret"}}),
+            event(info={"total_token_usage": {**totals, "total_tokens": -1}, "last_token_usage": {**totals, "total_tokens": 1}})]
+    if with_limits:
+        rows.append(event(rate_limits={"primary": {"used_percent": 30, "window_minutes": 300,
+                                                   "resets_at": 1900000000}}))
+    rollout(tmp_path, rows)
+    usage = codex_agent(tmp_path, monkeypatch).read_codex_usage(SESSION)
+    assert usage and usage.tokens and usage.tokens.model_dump() == totals
+    assert bool(usage.windows) == with_limits
 
 
 def test_history_roles_tools_pagination_and_live_tail(tmp_path: Path, monkeypatch) -> None:

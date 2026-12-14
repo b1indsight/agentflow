@@ -29,6 +29,7 @@ from app.contracts.protocol.execution import (
     AcceptResultResponse,
     AcceptStop,
     AcceptStopArguments,
+    CodexUsage,
     ExecuteRequest,
     ExecuteResult,
     ExecutionStopped,
@@ -41,7 +42,6 @@ from app.contracts.protocol.execution import (
     StopResult,
     Succeeded,
     TerminalPayload,
-    UsageWindow,
     accept_result_id,
     accept_stop_id,
     execution_call_id,
@@ -530,7 +530,7 @@ class WorkerStateCallbacks:
         await asyncio.gather(*observers, return_exceptions=True)
         await asyncio.gather(*self._skill_clones, return_exceptions=True)
 
-    async def send_terminal(self, terminal: TerminalPayload, codex_usage: list[UsageWindow]) -> None:
+    async def send_terminal(self, terminal: TerminalPayload, codex_usage: CodexUsage | None) -> None:
         result_payload = terminal.result if isinstance(terminal, Succeeded) else None
         if isinstance(result_payload, (InitialTaskResult, HistoricalArchiveResult)):
             raise WorkerProtocolError("Historical execution receipts cannot be dispatched")

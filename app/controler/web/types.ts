@@ -12,7 +12,18 @@ export interface UsageWindow {
   resets_at: number;
 }
 
-export type CodexUsage = ReadonlyMap<string, UsageWindow[]>;
+export interface TokenUsage {
+  input_tokens: number;
+  cached_input_tokens: number;
+  output_tokens: number;
+  reasoning_output_tokens: number;
+  total_tokens: number;
+}
+
+export interface CodexUsage {
+  windows: ReadonlyMap<string, UsageWindow[]>;
+  tokens: Readonly<Record<number, TokenUsage>>;
+}
 
 export interface WorkerAgent {
   worker_id: string;

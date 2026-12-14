@@ -18,6 +18,7 @@ from pydantic import ValidationError
 from starlette.testclient import TestClient
 
 from app.contracts.console import ArchiveRequest, ResumeRequest
+from app.contracts.protocol.execution import CodexUsage, TokenUsage, UsageWindow
 from app.controler.console.events import REPLAY_LIMIT, FlowEventStream
 from app.controler.console.sync import ConsoleSynchronizer
 from app.controler.http.api import create_app
@@ -434,6 +435,24 @@ async def test_flow_stream_replays_committed_job_ends_after_last_event_id(stream
         reset_id = frame.splitlines()[0].removeprefix("id: ")
         assert reset_id >= final_id
         assert frame == f"id: {reset_id}\nevent: ready\ndata: {{}}\n\n"
+
+
+async def test_usage_stream_keeps_attempt_totals_separate_when_worker_quota_is_unchanged():
+    server = FlowEventStream()
+    expires = int(time.time()) + 60
+    window = UsageWindow(used_percent=5, window_minutes=300, resets_at=expires)
+    async with asyncio.timeout(5), aclosing(server.frames(expires)) as stream:
+        await anext(stream)
+        for attempt, count in [(7, 10), (8, 20), (7, 30)]:
+            tokens = TokenUsage(input_tokens=count, cached_input_tokens=0, output_tokens=0,
+                                reasoning_output_tokens=0, total_tokens=count)
+            server.on_codex_usage("w", attempt, CodexUsage(windows=[window], tokens=tokens))
+            update = json.loads((await anext(stream)).split("data: ")[1])
+            assert update["attempt_id"] == attempt
+            assert update["tokens"]["total_tokens"] == count
+    ready = json.loads((await anext(server.frames(expires))).split("data: ")[1])
+    assert ready["codex_usage"] == {"w": [window.model_dump()]}
+    assert {key: value["total_tokens"] for key, value in ready["session_tokens"].items()} == {"7": 30, "8": 20}
 
 
 async def test_flow_stream_replay_window_without_database():

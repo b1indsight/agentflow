@@ -5,6 +5,7 @@ import type {
   ActivityPage,
   CodexUsage,
   CodingModelSettings,
+  TokenUsage,
   UsageWindow,
   ContentPage,
   FlowDetail,
@@ -411,19 +412,42 @@ export function subscribeFlowEvents({
     initialized = true;
     refreshList();
   };
-  let usage = new Map<string, UsageWindow[]>();
+  let usage: CodexUsage = { windows: new Map(), tokens: {} };
   events.addEventListener("agent.usage.v1", (event: MessageEvent<string>) => {
     const {
       worker_id,
       windows,
-    }: { worker_id: string; windows: UsageWindow[] } = JSON.parse(event.data);
-    usage = new Map(usage).set(worker_id, windows);
+      attempt_id,
+      tokens,
+    }: {
+      worker_id: string;
+      windows?: UsageWindow[];
+      attempt_id?: number;
+      tokens?: TokenUsage;
+    } = JSON.parse(event.data);
+    usage = {
+      windows: windows
+        ? new Map(usage.windows).set(worker_id, windows)
+        : usage.windows,
+      tokens:
+        attempt_id && tokens
+          ? { ...usage.tokens, [attempt_id]: tokens }
+          : usage.tokens,
+    };
     onUsage(usage);
   });
   events.addEventListener("ready", (event: MessageEvent<string>) => {
-    const { codex_usage }: { codex_usage?: Record<string, UsageWindow[]> } =
-      JSON.parse(event.data);
-    usage = new Map(Object.entries(codex_usage ?? {}));
+    const {
+      codex_usage,
+      session_tokens,
+    }: {
+      codex_usage?: Record<string, UsageWindow[]>;
+      session_tokens?: Record<number, TokenUsage>;
+    } = JSON.parse(event.data);
+    usage = {
+      windows: new Map(Object.entries(codex_usage ?? {})),
+      tokens: session_tokens ?? {},
+    };
     onUsage(usage);
     snapshot();
     if (openFlowId() !== null) refreshDetail();

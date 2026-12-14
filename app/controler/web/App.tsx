@@ -57,7 +57,7 @@ import { useAbortableEffect, useAbortController, useMountedRef } from "./hooks";
 import { CreateFlow } from "./CreateFlow";
 import { AttemptAgentSelect } from "./AttemptAgentSelect";
 import { agentLabels, type CodingAgent } from "./types";
-import { AgentUsage, CodexUsageContext } from "./AgentUsage";
+import { AgentUsage, CodexUsageContext, emptyUsage } from "./AgentUsage";
 import { AgentTaskInput } from "./AgentTaskInput";
 import { PaneLayout, minPaneWidth } from "./PaneDivider";
 import { FileTab, FileTabRow } from "./FileTab";
@@ -1939,7 +1939,7 @@ export default function App() {
     [boardStarted, setBoardStarted] = useState(!current.settings),
     [mobilePhase, setMobilePhase] = useState<Phase>("running"),
     [detailRevision, setDetailRevision] = useState(0),
-    [codexUsage, setCodexUsage] = useState<CodexUsage>(() => new Map()),
+    [codexUsage, setCodexUsage] = useState<CodexUsage>(emptyUsage),
     [boardRevision, setBoardRevision] = useState(0),
     [pages, setColumns] = useState(blank),
     [pageCounts, setCounts] = useState(

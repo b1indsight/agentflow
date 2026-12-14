@@ -32,6 +32,7 @@ test("Flow events revalidate only the open detail and ready restores snapshots",
   let snapshots = 0;
   const statuses: number[] = [];
   const usage: (number | undefined)[] = [];
+  const totals: (number | undefined)[] = [];
   const reads: string[] = [];
   t.mock.method(globalThis, "fetch", async (url: URL) => {
     reads.push(url.pathname + url.search);
@@ -40,7 +41,10 @@ test("Flow events revalidate only the open detail and ready restores snapshots",
   const events = subscribeFlowEvents({
     openFlowId: () => open,
     refreshList: () => snapshots++,
-    onUsage: (snapshot) => usage.push(snapshot.get("w")?.[0].used_percent),
+    onUsage: (snapshot) => {
+      usage.push(snapshot.windows.get("w")?.[0].used_percent);
+      totals.push(snapshot.tokens[7]?.total_tokens);
+    },
     refreshDetail: () => {
       void getFlow(open!, undefined, false);
     },
@@ -66,7 +70,10 @@ test("Flow events revalidate only the open detail and ready restores snapshots",
   };
   events.dispatchEvent(
     new MessageEvent("ready", {
-      data: JSON.stringify({ codex_usage: { w: [window] } }),
+      data: JSON.stringify({
+        codex_usage: { w: [window] },
+        session_tokens: { 7: { total_tokens: 10 } },
+      }),
     }),
   );
   open = null;
@@ -75,9 +82,21 @@ test("Flow events revalidate only the open detail and ready restores snapshots",
       data: JSON.stringify({ worker_id: "other", windows: [window] }),
     }),
   );
+  for (const attempt_id of [8, 7]) {
+    events.dispatchEvent(
+      new MessageEvent("agent.usage.v1", {
+        data: JSON.stringify({
+          worker_id: "w",
+          attempt_id,
+          tokens: { total_tokens: 20 },
+        }),
+      }),
+    );
+  }
   // A restarted controller has no snapshots. Forget readings from the old stream.
   events.dispatchEvent(new MessageEvent("ready", { data: "{}" }));
-  assert.deepEqual(usage, [5, 5, undefined]);
+  assert.deepEqual(usage, [5, 5, 5, 5, undefined]);
+  assert.deepEqual(totals, [10, 10, 10, 20, undefined]);
   assert.deepEqual(reads, [
     "/api/flows/7?sync=false",
     "/api/flows/7?sync=false",

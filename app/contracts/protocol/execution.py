@@ -334,6 +334,24 @@ class UsageWindow(ProtocolModel):
     resets_at: int = Field(strict=True, gt=0, le=253402300799)
 
 
+TokenCount = Annotated[int, Field(strict=True, ge=0, le=2**53 - 1)]
+
+
+class TokenUsage(ProtocolModel):
+    """Session totals. Cached input and reasoning output are included in their respective totals."""
+
+    input_tokens: TokenCount
+    cached_input_tokens: TokenCount
+    output_tokens: TokenCount
+    reasoning_output_tokens: TokenCount
+    total_tokens: TokenCount
+
+
+class CodexUsage(ProtocolModel):
+    windows: list[UsageWindow] = Field(default_factory=list, max_length=2)
+    tokens: TokenUsage | None = None
+
+
 class ExecuteResult(ToolResult):
     _outcome_spec = ("result", "error", "execution result requires exactly one of result or error")
 
@@ -341,7 +359,7 @@ class ExecuteResult(ToolResult):
     job_id: int
     assignment_token: str
     # Display-only metadata stays outside terminal() and its durable digest.
-    codex_usage: list[UsageWindow] = Field(default_factory=list, max_length=2, exclude_if=lambda v: not v)
+    codex_usage: CodexUsage | None = Field(default=None, exclude_if=lambda v: v is None)
     result: ExecutionResult | None = None
     error: str | None = None
 

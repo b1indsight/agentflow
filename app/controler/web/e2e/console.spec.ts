@@ -8080,6 +8080,14 @@ test("the status line ends with 5h and weekly quota on desktop and mobile", asyn
   };
   const update = {
     worker_id: "worker-1",
+    attempt_id: 73,
+    tokens: {
+      input_tokens: 28209448,
+      cached_input_tokens: 28003840,
+      output_tokens: 50766,
+      reasoning_output_tokens: 6737,
+      total_tokens: 28260214,
+    },
     windows: [
       weekly,
       { used_percent: 12, window_minutes: 300, resets_at: 2100050000 },
@@ -8124,6 +8132,23 @@ test("the status line ends with 5h and weekly quota on desktop and mobile", asyn
     await expect(usage.last()).toBeInViewport({ ratio: 1 });
     await expectNoOverflow(page);
     await shot(line, `agent-usage-${width}`);
+    const total = line.getByRole("button", {
+      name: /会话累计 28,260,214 Token/,
+    });
+    await expect(total).toHaveText("28.26M");
+    await total.click();
+    const details = page.locator(".token-details");
+    await expect(details).toBeInViewport({ ratio: 1 });
+    await expect(details.locator("dd")).toHaveText([
+      "28,209,448",
+      "28,003,840",
+      "50,766",
+      "6,737",
+      "28,260,214",
+    ]);
+    await shot(details, `session-tokens-${width}`);
+    await page.keyboard.press("Escape");
+    await expect(details).toBeHidden();
   }
   await page.clock.fastForward(31_000);
   await expect(usage).toHaveText(["5h 12%", "周 —"]);

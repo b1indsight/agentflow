@@ -16,7 +16,7 @@ from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError
 from app.contracts.catalog import CatalogModel
 from app.contracts.conversation import HistoryPage, HistoryQuery
 from app.contracts.files import MAX_FILE_BYTES, FileFailure
-from app.contracts.protocol.execution import UsageWindow
+from app.contracts.protocol.execution import CodexUsage
 from app.domain.inference_models import InferenceMessage
 from app.domain.json import strict_json
 from app.domain.models import CodingExecutionContext, CodingExecutionResult
@@ -88,7 +88,7 @@ def _read(path: Path, expected: LocalFile | None = None) -> tuple[LocalFile, byt
 class CodexUsageReader(Protocol):
     """Optional local account quota reporting after a coding turn."""
 
-    def read_codex_usage(self, session_id: str) -> list[UsageWindow]: ...
+    def read_codex_usage(self, session_id: str) -> CodexUsage | None: ...
 
 
 class CodingAgent(Protocol):

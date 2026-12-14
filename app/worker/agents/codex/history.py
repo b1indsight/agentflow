@@ -24,7 +24,7 @@ from app.contracts.conversation import (
 )
 from app.contracts.files import MAX_FILE_BASE64, MAX_FILE_BYTES, FileFailure
 from app.contracts.input_images import decode_image
-from app.contracts.protocol.execution import UsageWindow
+from app.contracts.protocol.execution import CodexUsage, TokenUsage, UsageWindow
 from app.domain.models import AgentModelSettings
 from app.worker.agents.history_file import (
     MAX_LINE,
@@ -253,12 +253,14 @@ def _content_blocks(blocks: list) -> tuple[str, bool]:
     return "\n".join(parts), unsupported
 
 
-def _latest_usage(file: BinaryIO) -> list[UsageWindow]:
+def _latest_usage(file: BinaryIO) -> CodexUsage | None:
     """Read only complete rows in a bounded tail of a verified rollout."""
     end = file.seek(0, os.SEEK_END)
     file.seek(max(0, end - MAX_SCAN))
     tail = file.read(MAX_SCAN)
     # Search backwards without allocating every row. Require both newline boundaries.
+    tokens = None
+    windows: list[UsageWindow] = []
     stop = tail.rfind(b"\n")
     while stop > 0:
         start = tail.rfind(b"\n", 0, stop)
@@ -266,29 +268,32 @@ def _latest_usage(file: BinaryIO) -> list[UsageWindow]:
             break
         begin, end = start + 1, stop
         stop = start
-        if end - begin > MAX_LINE or tail.find(b'"rate_limits"', begin, end) < 0:
+        if end - begin > MAX_LINE or tail.find(b'"token_count"', begin, end) < 0:
             continue
         raw = tail[begin:end]
         try:
             row = json.loads(raw)
             payload = row["payload"]
-            limits = payload["rate_limits"]
-            if (row["type"] != "event_msg" or payload["type"] != "token_count"
-                    or not isinstance(limits, dict) or limits.get("limit_id") not in (None, "codex")):
+            if row["type"] != "event_msg" or payload["type"] != "token_count":
                 continue
         except (ValueError, KeyError, TypeError, RecursionError):
             continue
-        windows = []
-        for name in ("primary", "secondary"):
-            window = limits.get(name)
-            if isinstance(window, dict):
+        info = payload.get("info")
+        if tokens is None and isinstance(info, dict):
+            try:
+                tokens = TokenUsage.model_validate(info.get("total_token_usage"), extra="ignore")
+            except ValidationError:
+                pass
+        limits = payload.get("rate_limits")
+        if not windows and isinstance(limits, dict) and limits.get("limit_id") in (None, "codex"):
+            for name in ("primary", "secondary"):
                 try:
-                    windows.append(UsageWindow.model_validate(window, extra="ignore"))
+                    windows.append(UsageWindow.model_validate(limits.get(name), extra="ignore"))
                 except ValidationError:
                     continue
-        if windows:
-            return windows
-    return []
+        if windows and tokens:
+            break
+    return CodexUsage(windows=windows, tokens=tokens) if windows or tokens else None
 
 
 class CodexHistory:
@@ -317,14 +322,14 @@ class CodexHistory:
         finally:
             self._reads.release()
 
-    def usage(self, session_id: str) -> list[UsageWindow]:
+    def usage(self, session_id: str) -> CodexUsage | None:
         """Sample only the verified rollout of the just-finished coding session."""
         if not self._reads.acquire(blocking=False):
-            return []
+            return None
         try:
             path = self._path(session_id)
             if path is None:
-                return []
+                return None
             with open_history_file(self.root, path) as file:
                 self._read_metadata(file, session_id)
                 return _latest_usage(file)
