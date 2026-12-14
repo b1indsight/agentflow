@@ -15,11 +15,11 @@ from app.contracts.protocol import (
     AcceptStopArguments,
     CodingResult,
     ExecuteRequest,
+    ExecuteResult,
     ExecutionStopped,
     Failed,
     FlowToolArguments,
     FlowToolRequest,
-    RecoveryDescriptor,
     Registered,
     StopAccepted,
     StopExecution,
@@ -33,7 +33,6 @@ from app.contracts.protocol import (
     result_header,
     stop_call_id,
     stop_receipt_id,
-    terminal_digest,
 )
 from app.contracts.receipts import stop_receipt_digest
 from app.contracts.result_models import ResultPending
@@ -208,6 +207,10 @@ async def test_reconnection_during_stop_joins_executor_and_preserves_original_re
         assert receipt.request_id == request.request_id
         assert state.load().acknowledged and state.load().terminal is None
         assert executor.invocations == 1
+        # A retry can disconnect after receipt, before its own Started.
+        owner.receive(assignment().model_copy(update={"job_id": 2, "assignment_token": "retry"}))
+        recovery = owner.recovery()
+        assert recovery is not None and recovery.state == "received" and recovery.job_id == 2
     finally:
         release.set()
         await owner.shutdown()
@@ -240,9 +243,24 @@ async def test_restarted_worker_does_not_infer_stopped_from_absent_task(tmp_path
         execution=WorkerExecution(worker_id="w", executor=SimpleNamespace(), state=journal),
     )
     request = StopFence(job_id=1, flow_id=1, assignment_token="token", request_id="stop")
-    with pytest.raises(WorkerProtocolError, match="ownership is unknown"):
-        await run_worker(client, _ack_connection(request))
-    assert journal.load().stopped is None
+    from tests.fakes import QueueConnection
+    from tests.wire import registered, server_message
+
+    connection = QueueConnection()
+    running = asyncio.create_task(run_worker(client, connection))
+    try:
+        assert (await connection.receive_message()).unconfirmed_writers == [work.flow_id]
+        stop = StopExecution(**call_header(stop_call_id(request)), method="worker.stop", arguments=request)
+        await connection.incoming.put(server_message(stop, epoch="new").model_dump_json())
+        await connection.incoming.put(registered(epoch="new").model_dump_json())
+        # A premature stop cannot turn an executor failure into proof of cleanup.
+        payload = (await connection.receive_message()).payload
+        assert isinstance(payload[0], ExecuteResult)
+        assert not any(isinstance(item, StopResult) for item in payload)
+    finally:
+        running.cancel()
+        await asyncio.gather(running, return_exceptions=True)
+    assert journal.load().state == "failed" and journal.load().stopped is None
 
 
 @pytest.mark.parametrize("overflow", [False, True])
@@ -430,11 +448,7 @@ async def test_stopping_consumes_a_and_requires_real_r_before_b(
         arguments=AcceptStopArguments(**intent.fence().model_dump(), receipt_id=result.message_id),
     )
     terminal_result, terminal_accept = terminal_items(terminal)
-    registration = recovery_registration(store, job, RecoveryDescriptor(
-        job_id=job.id, assignment_token=job.assignment_token,
-        state="succeeded" if delivery == "effects_pending" else "failed",
-        result_digest=terminal_digest(terminal),
-    ))
+    registration = recovery_registration(store, job)
 
     async def stopping_script(sock: ScriptedSocket):
         yield registration

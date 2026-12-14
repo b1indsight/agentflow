@@ -155,3 +155,14 @@ def test_expired_preparation_window_stops_without_counting_another_failure():
     assert (stopped.failures, stopped.next_at, stopped.cause) == (2, None, "GitHub GET /issues failed")
     assert stopped.reason == "preparation retry budget/window exhausted: GitHub GET /issues failed"
     assert preparation_retry(None).cause == "preparation window expired"
+
+
+def test_frozen_archive_before_authorization_requeues_on_expiry(store):
+    # A crash after freezing cleanup inputs but before dispatch leaves no executor.
+    _, job = expiring(store)
+    with store.connection() as conn:
+        conn.execute("UPDATE jobs SET kind='archive',payload='{\"archive\":{}}' WHERE id=%s", (job.id,))
+    assert not store.assignments.reconnect_claims("w")[0].may_have_executed
+    store.assignments.sweep_expired_assignments()
+    current = store.jobs.get_job(job.id)
+    assert current.state is JobState.QUEUED and current.assignment_token is None

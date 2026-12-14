@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
+from functools import cache
+from pathlib import Path
 from typing import Annotated, Literal, Self
+from uuid import UUID
 
 from pydantic import (
     BaseModel,
@@ -24,6 +29,24 @@ from app.contracts.protocol import (
 from app.domain.models import CodingBackend, WorkspaceBinding
 
 _INTEGER = TypeAdapter(StrictInt)
+LOST_EXECUTOR_ERROR = "Worker lost the executor before it returned a result"
+
+
+@cache
+def host_boot_id() -> str | None:
+    """A host reboot, unlike a worker restart, proves detached writers have exited."""
+    try:
+        if sys.platform == "darwin":
+            value = subprocess.check_output(
+                ["/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"], text=True, timeout=2,
+            )
+        elif sys.platform == "linux":
+            value = Path("/proc/sys/kernel/random/boot_id").read_text()
+        else:
+            return None
+        return UUID(value.strip()).hex
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
 
 
 class AgentInvocationRecord(BaseModel, extra="forbid"):
@@ -59,7 +82,16 @@ class ExecutionRecord(ProtocolModel):
     selected_workspace: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
     selected_generation: int | None = Field(default=None, strict=True, gt=0)
     execution_nonce: str | None = None
+    writer_boot: str | None = Field(default=None, pattern=r"^(unknown|[a-f0-9]{32})$")
     stopped: ExecutionStopped | None = None
+
+    @property
+    def writer_unconfirmed(self) -> bool:
+        """A lost executor can leave children running even after failure acceptance."""
+        if self.state != "failed" or self.writer_boot is None or self.stopped is not None:
+            return False
+        current = host_boot_id()
+        return current is None or self.writer_boot in ("unknown", current)
 
     @model_validator(mode="before")
     @classmethod

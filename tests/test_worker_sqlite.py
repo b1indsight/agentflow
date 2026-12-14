@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from app.contracts.protocol import (
+    Failed,
     HistoricalArchiveResult,
     Succeeded,
 )
@@ -69,7 +70,7 @@ def test_mixed_worker_directory_imports_atomically_and_only_once(tmp_path: Path)
             row = db.execute("SELECT * FROM executions WHERE flow_id=3").fetchone()
             assert row["job_id"] == journal["job_id"]
             assert json.loads(row["stopped"])["request_id"] == "stop-1"
-            assert db.execute("PRAGMA user_version").fetchone()[0] == 4
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 5
         assert ExecutionState.scan(tmp_path) == [3]
         links.write_text("{}")
     finally:
@@ -92,6 +93,7 @@ def test_upgrade_only_retires_acknowledged_v42_receipts(tmp_path, kind, acknowle
     digest = hashlib.sha256(json.dumps(legacy_content, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     with transaction(tmp_path, write=True) as db:
         db.execute("ALTER TABLE executions DROP COLUMN acknowledged_terminal")
+        db.execute("ALTER TABLE executions DROP COLUMN writer_boot")
         db.execute("PRAGMA user_version=3")
         db.execute("UPDATE executions SET state='succeeded',terminal=?,result_digest=?,acknowledged=?",
                    (json.dumps(receipt), digest, acknowledged))
@@ -159,3 +161,47 @@ async def test_claim_writes_only_the_selected_slot(tmp_path: Path) -> None:
             "workspace/slot/" + target.workspace
         }
     assert pool.inventory()[-1] == sibling
+
+
+def test_upgrade_keeps_acknowledged_lost_writer_until_host_reboot(tmp_path, monkeypatch):
+    # v4 stored a normal Failed receipt even when children might still own the checkout.
+    from app.domain.models import JobState
+
+    state = ExecutionState(tmp_path, 3)
+    state.record_received(_assignment())
+    state.record_started()
+    state.record_terminal(Failed(
+        job_id=5, assignment_token="assignment-1", error="Worker lost the executor before it returned a result",
+    ))
+    state.acknowledge(5, JobState.FAILED)
+    with transaction(tmp_path, write=True) as db:
+        db.execute("ALTER TABLE executions DROP COLUMN writer_boot")
+        db.execute("PRAGMA user_version=4")
+    monkeypatch.setattr("app.worker.state.database.host_boot_id", lambda: "a" * 32)
+    monkeypatch.setattr("app.worker.state.record.host_boot_id", lambda: None)
+    assert state.load().writer_unconfirmed
+    monkeypatch.setattr("app.worker.state.record.host_boot_id", lambda: "a" * 32)
+    assert state.load().writer_unconfirmed
+    monkeypatch.setattr("app.worker.state.record.host_boot_id", lambda: "b" * 32)
+    assert not state.load().writer_unconfirmed
+    assert state.record_received(_assignment(job_id=6)).job_id == 6
+
+
+def test_imported_started_journal_can_prove_exit_after_reboot(tmp_path, monkeypatch):
+    source = tmp_path / "source"
+    source.mkdir()
+    state = ExecutionState(source, 3)
+    state.record_received(_assignment())
+    journal = state.record_started().model_dump(mode="json", exclude={"writer_boot"})
+    stat = tmp_path.stat()
+    journal["root_identity"] = [str(tmp_path.resolve()), stat.st_dev, stat.st_ino]
+    (tmp_path / "journals").mkdir()
+    (tmp_path / "journals/flow-3.json").write_text(json.dumps(journal))
+    monkeypatch.setattr("app.worker.state.execution.host_boot_id", lambda: "a" * 32)
+    monkeypatch.setattr("app.worker.state.record.host_boot_id", lambda: "a" * 32)
+    migrate(tmp_path)
+    imported = ExecutionState(tmp_path, 3)
+    imported.record_lost_executor()
+    assert imported.load().writer_unconfirmed
+    monkeypatch.setattr("app.worker.state.record.host_boot_id", lambda: "b" * 32)
+    assert not imported.load().writer_unconfirmed

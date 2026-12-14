@@ -15,6 +15,7 @@ from psycopg.types.json import Jsonb
 
 from app.contracts.protocol import (
     CodingTask,
+    MissingExecution,
     Succeeded,
     terminal_digest,
 )
@@ -100,6 +101,7 @@ async def pending_revision(store, revision_resources, request):
     register_worker(store, "worker-a", repo=flow.repo, epoch="epoch")
     initial = enqueue_job(store, flow.id, JobKind.INITIAL)
     assert store.assignments.assign_job("worker-a", "initial", "epoch") is not None
+    assert store.assignments.authorize_dispatch(initial.id, "worker-a", "initial", "epoch")
     assert store.assignments.finish_assignment(initial.id, "worker-a", "initial", JobState.DONE, "epoch")
     report_settled(store, initial.id, epoch="epoch")
     delivery = store.attempts.bind_delivery(flow.required_attempt_id, "flow/1")
@@ -197,13 +199,208 @@ async def test_answer_uses_fresh_pr_without_adopting_external_delivery(store, pe
 @pytest.mark.parametrize("pending_revision", [{"purpose": "answer"}], indirect=True)
 async def test_prepare_frozen_answer_refreshes_head_without_reading_issue(store, pending_revision, monkeypatch):
     _, job, task, github, subject = pending_revision
-    # A recovered assignment already has its prompt; GitHub can still receive another push.
+    # Before authorization a new PR head can still update the answer snapshot.
     github.sha = "new-head"
     read_issue = AsyncMock(side_effect=AssertionError("unexpected Issue read"))
     monkeypatch.setattr(subject.reads, "task_content", read_issue)
     assert await subject.prepare(store.jobs.get_job(job.id)) == task
     read_issue.assert_not_awaited()
     assert store.jobs.get_job(job.id).payload["review_head_sha"] == "new-head"
+
+
+async def test_redelivery_failure_preserves_existing_cancellation(store, pending_revision, server_runtime):
+    # Closing the PR while signing is in flight can create a stop before signing fails.
+    flow, job, _, github, _ = pending_revision
+    runtime = server_runtime(github=github)
+    assert store.assignments.authorize_dispatch(job.id, "worker-a", "token", "epoch")
+    with store.transaction() as tx:
+        tx.lock_workflow(flow.id)
+        tx.stops.request(flow.id)
+    original, = store.stops.pending_for_worker("worker-a")
+    assert original.job_id == job.id and original.reason == "cancelled"
+
+    await runtime.coordinator.fail(job, "signing failed")
+    assert store.jobs.get_job(job.id).result_applied_at is not None
+    assert store.stops.pending_for_worker("worker-a") == [original]
+    receipt = MissingExecution(**original.fence().model_dump(), outcome="not_received")
+    assert store.stops.confirm("worker-a", receipt, "epoch")
+    assert not store.stops.has_pending(flow.id)
+
+
+async def test_failed_redelivery_can_settle_an_undelivered_request(store, pending_revision, server_runtime):
+    flow, job, _, github, _ = pending_revision
+    runtime = server_runtime(github=github)
+    assert store.assignments.authorize_dispatch(job.id, "worker-a", "token", "epoch")
+    await runtime.coordinator.fail(job, "redelivery failed")
+    stop, = store.stops.pending_for_worker("worker-a")
+    receipt = MissingExecution(**stop.fence().model_dump(), outcome="not_received")
+    assert not store.stops.confirm("worker-a", receipt, "stale")
+    assert store.stops.confirm("worker-a", receipt, "epoch")
+    assert not store.stops.has_pending(flow.id)
+    assert store.jobs.get_job(job.id).last_error == "redelivery failed"
+
+
+async def reconnect_revision(store, runtime, job, epoch, *, lost=False):
+    from app.communication.dispatch import Dispatcher
+    from app.contracts.protocol import FlowReceipt, RecoveryDescriptor
+    from tests.worker_fixtures import recovery_registration, server_callbacks
+
+    callbacks = server_callbacks(runtime, "worker-a", epoch)
+    recovery = None if lost else RecoveryDescriptor(job_id=job.id, assignment_token="token", state="received")
+    if lost:
+        callbacks.register.unconfirmed_writers = [job.flow_id]
+        callbacks.register.receipts = [FlowReceipt(flow_id=job.flow_id, job_id=job.id, assignment_token="token")]
+    page = recovery_registration(store, job, recovery)
+    callbacks.register.workspace = page.workspace
+    callbacks.register.inventory = page.inventory
+    callbacks.register.recoveries = page.recoveries
+    callbacks.session.send = AsyncMock(return_value=True)
+    callbacks.bind(Dispatcher())
+    callbacks.routes.freeze()
+    callbacks.on_published()
+    await callbacks.on_opened()
+    return callbacks
+
+
+async def test_redelivery_failure_stops_only_the_received_job(
+    store, pending_revision, server_runtime, monkeypatch,
+):
+    from app.contracts.protocol import (
+        AcceptStop,
+        AcceptStopArguments,
+        ExecutionStopped,
+        Heartbeat,
+        StopAccepted,
+        StopExecution,
+        StopResult,
+        accept_stop_id,
+        call_header,
+        message_header,
+        result_header,
+        stop_call_id,
+        stop_receipt_id,
+    )
+    from tests.test_workspace_claims import provision, queued
+    from tests.wire import worker_message
+
+    flow, job, _, github, _ = pending_revision
+    runtime = server_runtime(github=github)
+    provision(store, "worker-a", 1)
+    queued(store, issue=99)
+    sibling = store.assignments.assign_job("worker-a", "sibling", "epoch")
+    assert store.assignments.start_assignment(sibling.id, sibling.attempt_id, "worker-a", "sibling", "epoch")
+    monkeypatch.setattr(runtime.coordinator, "issue_push_secret", AsyncMock(side_effect=RuntimeError("signing")))
+
+    assert store.assignments.authorize_dispatch(job.id, "worker-a", "token", "epoch")
+    binding = store.flows.get_flow_execution(flow.id)
+    callbacks = await reconnect_revision(store, runtime, job, "new")
+    try:
+        _, initializing = runtime.coordinator.claims["worker-a", "new"].pending["token"]
+        await initializing
+        await callbacks.routes.prepare()
+        await callbacks.poll()
+        failed = store.jobs.get_job(job.id)
+        assert failed.state is JobState.FAILED and failed.result_applied_at is not None
+        assert store.flows.get_flow(flow.id).state is FlowState.BLOCKED
+        stop, = [item for call in callbacks.session.send.call_args_list for item in call.args[0].payload]
+        assert isinstance(stop, StopExecution) and stop.arguments.job_id == job.id
+        assert callbacks.registered and not callbacks.session.closed
+        heartbeat = Heartbeat(**message_header("new"), control="heartbeat", payload=[],
+                              job_id=sibling.id, assignment_token="sibling")
+        await callbacks.routes.route(heartbeat).run()
+        assert callbacks.matches_current(sibling.id, "sibling")
+    finally:
+        await callbacks.aclose()
+        callbacks.on_closed()
+
+    # Losing the first stop must not strand the received journal across reconnects.
+    callbacks = await reconnect_revision(store, runtime, job, "again")
+    try:
+        fence = stop.arguments
+        repeated, = [item for call in callbacks.session.send.call_args_list for item in call.args[0].payload]
+        assert repeated == stop
+        receipt = ExecutionStopped(**fence.model_dump(), execution_nonce="owned")
+        result = StopResult(**result_header(stop_call_id(fence), stop_receipt_id(receipt)),
+                            method="worker.stop", result=receipt)
+        accept = AcceptStop(**call_header(accept_stop_id(result.message_id)), method="server.accept_stop",
+                            arguments=AcceptStopArguments(**fence.model_dump(), receipt_id=result.message_id))
+        await callbacks.routes.route(worker_message(result, accept, epoch="again")).run()
+        assert isinstance(callbacks.session.send.await_args.args[0].payload[0], StopAccepted)
+        # Closing the PR now must not request the overwritten initial journal.
+        with store.transaction() as tx:
+            tx.lock_workflow(flow.id)
+            tx.stops.request(flow.id)
+        assert not store.stops.has_pending(flow.id)
+        assert store.jobs.get_job(job.id).last_error == failed.last_error
+        active = store.flows.get_flow_execution(flow.id)
+        assert active.released_at is None and active.generation == binding.generation
+    finally:
+        await callbacks.aclose()
+        callbacks.on_closed()
+
+
+@pytest.mark.parametrize("started", [False, True])
+async def test_received_replays_frozen_revision_even_after_started(store, pending_revision, server_runtime, started):
+    # A crash between sending Started and persisting it leaves the worker at received.
+    from app.contracts.protocol import ExecuteRequest, ExecutionIdentity, Started, call_header
+    from tests.wire import worker_message
+
+    flow, job, task, github, _ = pending_revision
+    runtime = server_runtime(github=github)
+    with store.connection() as conn:
+        conn.execute("UPDATE jobs SET payload=payload || %s WHERE id=%s", (Jsonb({"ci_head_sha": github.sha}), job.id))
+    assert store.assignments.authorize_dispatch(job.id, "worker-a", "token", "epoch")
+    if started:
+        assert store.assignments.start_assignment(job.id, job.attempt_id, "worker-a", "token", "epoch")
+    original = store.jobs.get_job(job.id)
+    store.workers.worker_disconnected("worker-a", None, connection_epoch="epoch")
+    assert store.jobs.get_job(job.id).recovery_deadline is not None
+    github.sha = "new-head"
+    reads = github.reads
+    callbacks = await reconnect_revision(store, runtime, job, "new")
+    try:
+        assert (store.jobs.get_job(job.id).recovery_deadline is not None) == started
+        _, initializing = runtime.coordinator.claims["worker-a", "new"].pending["token"]
+        await initializing
+        await callbacks.routes.prepare()
+        await callbacks.poll()
+        request, = [item for call in callbacks.session.send.call_args_list for item in call.args[0].payload]
+        assert isinstance(request, ExecuteRequest)
+        assert request.arguments.task == task and request.arguments.secret is not None
+        assert github.reads == reads
+        identity = ExecutionIdentity(job_id=job.id, assignment_token="token")
+        signal = Started(**call_header(), method="server.execution_started", arguments=identity)
+        await callbacks.routes.route(worker_message(signal, epoch="new")).run()
+        current = store.jobs.get_job(job.id)
+        assert current.dispatch_authorized_at == original.dispatch_authorized_at
+        assert current.started_at is not None and current.recovery_deadline is None
+        assert current.payload == original.payload and current.assignment_token == original.assignment_token
+        assert store.attempts.get_attempt(flow.required_attempt_id).revision_cycles == 1
+    finally:
+        await callbacks.aclose()
+        callbacks.on_closed()
+
+
+@pytest.mark.parametrize("pending_revision", [{}, {"purpose": "answer"}], indirect=True)
+async def test_redelivered_revision_preserves_authorization(store, pending_revision):
+    from app.controler.workflow.preparation import ExecutionInputs
+
+    flow, job, task, github, subject = pending_revision
+    assert store.assignments.authorize_dispatch(job.id, "worker-a", "token", "epoch")
+    original = store.jobs.get_job(job.id)
+    recovered = store.assignments.reopen_dispatch(job.id, "worker-a", "token", "epoch", flow.id)
+    assert recovered is not None
+    github.sha = "new-head"
+    github.fail_next_read(GitHubErrorKind.NOT_FOUND, status_code=404)
+    reads = github.reads
+    assert await subject.prepare(recovered) == task
+    inputs = await subject.initialize_execution(recovered, "worker-a", "token", "epoch")
+    assert isinstance(inputs, ExecutionInputs) and inputs.task == task
+    assert github.reads == reads
+    assert store.assignments.authorize_dispatch(job.id, "worker-a", "token", "epoch")
+    current = store.jobs.get_job(job.id)
+    assert current.dispatch_authorized_at == original.dispatch_authorized_at
+    assert current.payload == original.payload
 
 
 @pytest.mark.parametrize("dispatched", [False, True])
@@ -222,7 +419,12 @@ async def test_changed_pr_rebuilds_judge_context_before_unstarted_revision(store
     if dispatched:
         # A missing Started message does not prove that a dispatched task has not executed.
         sql_exec(store, "UPDATE jobs SET dispatch_authorized_at=created_at WHERE id=%s", (job.id,))
+        # The stale first-preparation caller loses the race. A fresh redelivery
+        # keeps the original Judge context even though the remote head changed.
         assert await subject.initialize_execution(job, "worker-a", "token", "epoch") is JobState.QUEUED
+        reads = github.reads
+        assert await subject.prepare(store.jobs.get_job(job.id)) == task
+        assert github.reads == reads
         # Persistence must also roll back the batch reset if retirement cannot prove no dispatch.
         with pytest.raises(ValueError, match="cannot retire an executing preparation"):
             store.reviews.invalidate_context(batch, context, job=job)
@@ -790,3 +992,81 @@ async def test_open_pr_wait_and_reply_keep_the_attempt_session_and_delivery(stor
     )) is JobState.DONE
     delivery = store.attempts.get_delivery(flow.id)
     assert delivery.pr_number == task.pr_number and delivery.head_sha == "updated"
+
+
+async def test_transient_signing_failure_retries_original_claim(store, pending_revision, server_runtime, monkeypatch):
+    _, job, task, github, _ = pending_revision
+    runtime = server_runtime(github=github)
+    assert store.assignments.authorize_dispatch(job.id, "worker-a", "token", "epoch")
+    original = runtime.coordinator.issue_push_secret
+    attempts = 0
+
+    async def sign(*args):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise GitHubError(GitHubErrorKind.TRANSIENT, "sign")
+        return await original(*args)
+
+    monkeypatch.setattr(runtime.coordinator, "issue_push_secret", sign)
+    cb = await reconnect_revision(store, runtime, job, "new")
+    try:
+        await runtime.coordinator.claims["worker-a", "new"].pending["token"][1]
+        assert attempts == 2
+        assert cb.dispatch.executions[job.id, "token"].inputs.task == task
+    finally:
+        await cb.aclose()
+
+
+@pytest.mark.parametrize("started", [False, True])
+async def test_exhausted_signing_after_lease_expiry_respects_started(
+    store, pending_revision, server_runtime, monkeypatch, started,
+):
+    # A slow signer can outlive the lease before the renewal loop next runs.
+    flow, job, _, github, _ = pending_revision
+    runtime = server_runtime(github=github, settings={"prepare_max_failures": 2}, clock=store.now)
+    assert store.assignments.authorize_dispatch(job.id, "worker-a", "token", "epoch")
+    if started:
+        assert store.assignments.start_assignment(job.id, job.attempt_id, "worker-a", "token", "epoch")
+    store.workers.worker_disconnected("worker-a", None, connection_epoch="epoch")
+
+    async def sign(*args):
+        expires = store.jobs.get_job(job.id).lease_expires_at
+        store._db._clock = lambda: expires
+        raise GitHubError(GitHubErrorKind.TRANSIENT, "sign")
+
+    signer = AsyncMock(side_effect=sign)
+    monkeypatch.setattr(runtime.coordinator, "issue_push_secret", signer)
+    monkeypatch.setattr("app.domain.recovery_policy.retry_delay", lambda *args: 0)
+    cb = await reconnect_revision(store, runtime, job, "new")
+    try:
+        await runtime.coordinator.claims["worker-a", "new"].pending["token"][1]
+        assert signer.await_count == 2
+        current = store.jobs.get_job(job.id)
+        if started:
+            assert current.state is JobState.RUNNING and current.recovery_deadline is not None
+            assert not store.stops.has_pending(flow.id)
+        else:
+            assert current.state is JobState.FAILED and store.stops.has_pending(flow.id)
+    finally:
+        await cb.aclose()
+
+
+async def test_lost_executor_counts_unreported_revision_once(store, pending_revision, server_runtime):
+    # Both the original Started and the ACK for the worker's failure may be lost.
+    from app.contracts.protocol import Failed
+    from tests.wire import terminal_items, worker_message
+    flow, job, _, github, _ = pending_revision
+    runtime = server_runtime(github=github)
+    assert store.assignments.authorize_dispatch(job.id, "worker-a", "token", "epoch")
+    for epoch in ("new", "again"):
+        cb = await reconnect_revision(store, runtime, job, epoch, lost=True)
+        try:
+            assert not cb.session.send.await_args.args[0].recoveries
+            items = terminal_items(Failed(job_id=job.id, assignment_token="token", error="lost executor"))
+            await cb.routes.route(worker_message(*items, epoch=epoch)).run()
+            assert store.jobs.get_job(job.id).started_at is not None
+            assert store.attempts.get_attempt(flow.required_attempt_id).revision_cycles == 1
+        finally:
+            await cb.aclose()
+            cb.on_closed()

@@ -12,6 +12,7 @@ from app.contracts.protocol import (
 )
 from app.controler.workflow.preparation import ExecutionInputs
 from app.domain.models import Job
+from app.persistence.assignments import ReconnectClaim
 from app.persistence.stops import StopIntent
 
 
@@ -20,11 +21,18 @@ class Execution:
     flow_id: int
     job_id: int
     token: str
-    job: Job | None = None  # Stop recovery can precede recovery of the execution itself.
+    job: Job | None = None  # A claim can reserve its Flow before the worker proves liveness.
     inputs: ExecutionInputs | None = None  # Cleared before writing to the connection.
     awaiting_start: bool = False
+    reconnecting: bool = False
     stop: StopIntent | None = None
     receipt: StopResult | None = None
+
+    def accepts_result(self, job: Job) -> bool:
+        """A reconnect reservation may receive a result before any resend is written."""
+        if self.reconnecting:
+            return job.started_at is not None or job.dispatch_authorized_at is not None
+        return self.job is not None and self.inputs is None and not self.awaiting_start
 
 
 @dataclass(eq=False)
@@ -83,10 +91,16 @@ class DispatchQueue:
     def finish_inference(self, job: Job, request: InferenceRequest) -> None:
         self._remove(job.flow_id, request)
 
+    def reserve(self, claim: ReconnectClaim) -> None:
+        """Keep later work behind this claim without authorizing it on the new session."""
+        self._entry(claim.flow_id, claim.job_id, claim.token).reconnecting = True
+
     def add(self, job: Job, inputs: ExecutionInputs | None = None) -> Execution:
         assert job.assignment_token is not None
         entry = self._entry(job.required_flow_id, job.id, job.assignment_token)
         entry.job, entry.inputs = job, inputs
+        if inputs is None:
+            entry.reconnecting = entry.awaiting_start = False
         return entry
 
     def stopping(self, stop: StopIntent) -> Execution:

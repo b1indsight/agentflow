@@ -14,10 +14,12 @@ from app.contracts.protocol import (
     ConversationResult,
     ExecuteRequest,
     Failed,
+    FlowReceipt,
+    Heartbeat,
     Inventory,
     ProtocolError,
+    RecoveryDecision,
     RecoveryDescriptor,
-    RecoveryRejected,
     Registered,
     ResultAcceptance,
     WorkerMessage,
@@ -26,13 +28,12 @@ from app.contracts.protocol import (
     message_header,
     parse_server_message,
     result_header,
-    terminal_digest,
 )
 from app.contracts.result_models import ResultPending
 from app.controler.workers.callbacks import ServerCallbacks
 from app.controler.workers.conversation import ConversationBroker
 from app.controler.workers.transport import serve_worker
-from app.domain.models import JobKind, JobState, WorkerStatus
+from app.domain.models import FlowState, JobKind, JobState, WorkerStatus, WorkspaceInventory
 from app.persistence.console import ConsoleStore
 from app.persistence.database import required
 from app.persistence.workers import WorkerStore
@@ -84,37 +85,36 @@ def queued_coding(store):
 
 
 @pytest.mark.parametrize("across_pages", [False, True])
-async def test_registration_rejects_duplicate_job_before_reconciling_page(
-    server_runtime, across_pages
-):
+async def test_registration_rejects_duplicate_job_before_reconciling_page(server_runtime, across_pages):
     callbacks = server_callbacks(server_runtime(), "worker", "epoch")
     registration = callbacks.registration
-    registration.reconcile = AsyncMock(return_value=[])
+    callbacks.session.send = AsyncMock(return_value=True)
     callbacks.on_published()
     recovery = RecoveryDescriptor(job_id=1, assignment_token="token", state="received")
-    first = callbacks.register.model_copy(
-        update={"inventory_complete": False, "recoveries": [recovery]}
-    )
+    first = callbacks.register.model_copy(update={"inventory_complete": False, "recoveries": [recovery]})
     if across_pages:
-        await registration.handle_page(first)
-        registration.reconcile.reset_mock()
+        await callbacks._handle_inventory_page(first)
+        callbacks.session.send.reset_mock()
         repeated = first.model_copy(update={"inventory": []})
     else:
         repeated = first.model_copy(update={"recoveries": [recovery, recovery]})
     with pytest.raises(ProtocolViolation, match="duplicate execution"):
-        await registration.handle_page(repeated)
-    registration.reconcile.assert_not_awaited()
+        await callbacks._handle_inventory_page(repeated)
+    callbacks.session.send.assert_not_awaited()
     assert not registration.ready
 
 
 @pytest.mark.parametrize("superseded", [False, True])
-async def test_registration_gates_dispatch_until_the_current_epoch_finishes(
-    store, queued_coding, server_runtime, superseded
-):
+async def test_registration_gates_dispatch_until_the_current_epoch_finishes(store, queued_coding, server_runtime, superseded):
     _, job = queued_coding
     runtime = server_runtime()
     callbacks = server_callbacks(runtime, "worker-1", "epoch")
-    callbacks.session.send = AsyncMock(return_value=True)
+
+    async def send(reply):
+        assert not callbacks.registered
+        return True
+
+    callbacks.session.send = AsyncMock(side_effect=send)
     callbacks.bind(Dispatcher())
     callbacks.routes.freeze()
     callbacks.register.inventory_complete = False
@@ -127,22 +127,16 @@ async def test_registration_gates_dispatch_until_the_current_epoch_finishes(
     assert await callbacks.poll() is None
     assert store.jobs.get_job(job.id).state is JobState.QUEUED
 
-    last = Inventory(
-        **message_header(callbacks.epoch),
-        control="inventory",
-        payload=[],
-        inventory=[],
-        recoveries=[],
-        inventory_complete=True,
-    )
+    last = Inventory(**message_header(callbacks.epoch), control="inventory", payload=[],
+                     inventory=[], recoveries=[], inventory_complete=True)
     if superseded:
         server_callbacks(runtime, "worker-1", "new-epoch").on_published()
         with pytest.raises(ProtocolViolation, match="no longer owns"):
-            await callbacks.on_message(last)
+            await callbacks.routes.route(last).run()
         assert not callbacks.registered
         callbacks.session.send.assert_awaited_once()
     else:
-        await callbacks.on_message(last)
+        await callbacks.routes.route(last).run()
         assert callbacks.session.send.await_args.args[0].ready is True
         await callbacks.routes.prepare()
         assert store.jobs.get_job(job.id).state is JobState.RUNNING
@@ -358,13 +352,7 @@ async def test_gateway_disconnect_policy(
 
 async def test_gateway_resumes_started_assignment_under_a_new_epoch(store, server_runtime):
     job, _ = accepted_coding(store, receive=False)
-    registration = recovery_registration(
-        store,
-        job,
-        RecoveryDescriptor(
-            job_id=job.id, assignment_token=job.assignment_token, state="started", executor_active=True
-        ),
-    )
+    registration = recovery_registration(store, job, None)
 
     async def script(sock: ScriptedSocket):
         yield registration
@@ -376,7 +364,7 @@ async def test_gateway_resumes_started_assignment_under_a_new_epoch(store, serve
         socket, serve=server_runtime().serve_worker_session, worker_tokens={"worker-a": "worker-secret"}
     )
     resumed = socket.registered_message()
-    assert len(resumed.recoveries) == 1 and resumed.recoveries[0].action == "resume"
+    assert not resumed.recoveries
     worker, = store.workers.list_workers()
     assert worker.connection_epoch == resumed.connection_epoch != "epoch-a"
     persisted = required(store.jobs.get_job(job.id))
@@ -676,16 +664,7 @@ async def test_registration_only_answers_actual_committed_acceptance(
     if committed:
         await subject.results.apply(job.id)
     _, accept = terminal_items(terminal)
-    initial = recovery_registration(
-        store,
-        job,
-        RecoveryDescriptor(
-            job_id=job.id,
-            assignment_token=job.assignment_token,
-            state="failed",
-            result_digest=terminal_digest(terminal),
-        ),
-    )
+    initial = recovery_registration(store, job, None)
     # A recovered execution may finish confirming its result before the final inventory page.
     initial.inventory_complete = last_page
 
@@ -715,8 +694,7 @@ async def test_registration_only_answers_actual_committed_acceptance(
         assert responses[0].reply_to == accept.message_id
     assert (required(store.jobs.get_job(job.id)).result_applied_at is not None) == committed
     reg = socket.registered_message()
-    assert len(reg.recoveries) == 1
-    assert reg.recoveries[0].action == "replay"
+    assert not reg.recoveries
     assert reg.ready is last_page
     assert socket.closed == (1013 if with_accept and not committed else 1000)
 
@@ -775,7 +753,8 @@ async def test_split_result_acceptance_orders_same_flow_successor_after_ack(
         return from_job(job, task, **settings)
 
     monkeypatch.setattr(ExecuteRequest, "from_job", staticmethod(build))
-    callbacks = server_callbacks(server_runtime(), "worker-1", "epoch")
+    runtime = server_runtime()
+    callbacks = server_callbacks(runtime, "worker-1", "epoch")
     callbacks.session.send = AsyncMock(return_value=True)
     routes = Dispatcher[WorkerMessageUnion]()
     callbacks.bind(routes)
@@ -827,6 +806,51 @@ async def test_split_result_acceptance_orders_same_flow_successor_after_ack(
     finally:
         await callbacks.aclose()
 
+    callbacks.on_closed()
+    # Lose the ACK and B twice, then lose only B. The same durable claim must
+    # follow each missing ACK and never need another result after it was received.
+    for epoch, acknowledged in (("second", False), ("third", False), ("fourth", True)):
+        callbacks = server_callbacks(runtime, "worker-1", epoch)
+        callbacks.register.receipts = [] if acknowledged else [FlowReceipt(
+            flow_id=job.flow_id, job_id=job.id, assignment_token=token,
+        )]
+        callbacks.session.send = AsyncMock(return_value=True)
+        callbacks.bind(Dispatcher())
+        callbacks.routes.freeze()
+        callbacks.on_published()
+        try:
+            await callbacks.on_opened()
+            await callbacks.routes.prepare()
+            await callbacks.poll()
+            if not acknowledged:
+                assert not any(call.args[0].payload for call in callbacks.session.send.call_args_list)
+                await callbacks.routes.route(worker_message(terminal, accept, epoch=epoch)).run()
+            await callbacks.routes.prepare()
+            for _, task in list(callbacks.coordinator.claims["worker-1", epoch].pending.values()):
+                await task
+            await callbacks.routes.prepare()
+            await callbacks.poll()
+            sent = [item for call in callbacks.session.send.call_args_list for item in call.args[0].payload]
+            assert [type(item) for item in sent] == (
+                [ExecuteRequest] if acknowledged else [AcceptResultResponse, ExecuteRequest]
+            )
+            assert (sent[-1].arguments.job_id, sent[-1].arguments.assignment_token) == (following.id, following_token)
+            if acknowledged:
+                # An old assignment cannot renew a newer one. Started still allows
+                # the same request to be resent to the original executor.
+                assert store.assignments.reopen_dispatch(
+                    following.id, "worker-1", "old", epoch, job.flow_id,
+                ) is None
+                assert store.assignments.start_assignment(
+                    following.id, following.attempt_id, "worker-1", following_token, epoch,
+                )
+                assert store.assignments.reopen_dispatch(
+                    following.id, "worker-1", following_token, epoch, job.flow_id,
+                ) is not None
+        finally:
+            await callbacks.aclose()
+            callbacks.on_closed()
+
 
 async def test_repeated_result_acceptance_checks_identity_before_replaying(server_runtime):
     callbacks = server_callbacks(server_runtime(), "worker-1", "epoch")
@@ -867,25 +891,264 @@ async def test_result_response_cache_is_bounded_and_idempotent_without_inventory
     assert len(callbacks.replies._sent) == MAX_PAYLOAD_ITEMS * 2
 
 
-async def test_recovery_rejection_is_correlated_to_register_before_registered(
-    store, completed_open_initial, server_runtime
-):
+
+@pytest.mark.parametrize("state", ["received", "archive"])
+async def test_only_unstarted_stale_journal_is_rejected(store, completed_open_initial, server_runtime, state):
     _, _, _, request, _ = completed_open_initial
     job = required(store.jobs.get_job(request.arguments.job_id))
-    initial = recovery_registration(
-        store,
-        job,
-        RecoveryDescriptor(
-            job_id=job.id, assignment_token="stale", state="started", executor_active=True
-        ),
-    )
+    initial = recovery_registration(store, job, RecoveryDescriptor(
+        job_id=job.id, assignment_token="stale", state=state,
+    ))
+
     socket = ScriptedSocket(worker_id="worker-a", incoming=[initial])
-    await serve_worker(
-        socket, serve=server_runtime().serve_worker_session, worker_tokens={"worker-a": "worker-secret"}
-    )
-    business = [message for message in socket.sent_messages() if message.control or message.payload]
-    rejected = business[0].payload[0]
-    assert isinstance(rejected, RecoveryRejected)
-    assert rejected.arguments.register_message_id == initial.message_id
-    assert isinstance(business[1], Registered)
+    await serve_worker(socket, serve=server_runtime().serve_worker_session,
+                       worker_tokens={"worker-a": "worker-secret"})
+    business = [message for message in socket.sent_messages()
+                if message.control or message.payload]
+    reply, = business
+    assert isinstance(reply, Registered)
+    expected = RecoveryDecision(job_id=job.id, assignment_token="stale", action="reject")
+    assert reply.recoveries == ([expected] if state == "received" else [])
     assert required(store.jobs.get_job(job.id)).state is JobState.DONE
+
+
+@pytest.mark.parametrize("outcome", ["heartbeat", "timeout", "cancel", "late_start"])
+async def test_silent_job_redelivers_once_without_disrupting_active_sibling(
+    store, queued_coding, server_runtime, outcome,
+):
+    from tests.test_workspace_claims import claim, queued
+
+    runtime = server_runtime(clock=store.now)
+    cb = server_callbacks(runtime, "worker-1", "epoch")
+    cb.register.inventory.append(WorkspaceInventory(
+        workspace="c" * 32, repository="owner/repo", generation=1, flow_id=None,
+    ))
+    cb.session.send = AsyncMock(return_value=True)
+    cb.bind(Dispatcher())
+    cb.routes.freeze()
+    cb.on_published()
+    await cb.on_opened()
+    try:
+        job = claim(store, "worker-1", "silent", "epoch")
+        inputs = await runtime.coordinator.initialize_execution(job, "worker-1", "silent", "epoch")
+        cb.dispatch.add(job, inputs)
+        await cb.poll()
+        started = started_item(job.id, "silent")
+        if outcome != "late_start":
+            await cb.routes.route(worker_message(started, epoch="epoch")).run()
+        queued(store, 2)
+        sibling = claim(store, "worker-1", "live", "epoch")
+        assert store.assignments.authorize_dispatch(sibling.id, "worker-1", "live", "epoch")
+        assert store.assignments.start_assignment(sibling.id, sibling.attempt_id, "worker-1", "live", "epoch")
+        cb.dispatch.add(sibling)
+        with store.connection() as conn:
+            conn.execute("UPDATE jobs SET lease_expires_at=%s WHERE id=%s", (store.now(), job.id))
+        await cb.poll()
+        await runtime.coordinator.claims["worker-1", "epoch"].pending["silent"][1]
+        if outcome == "late_start":
+            # The original Started arrives with the resend ready but not yet written.
+            await cb.routes.route(worker_message(started, epoch="epoch")).run()
+            await cb.poll()
+            assert store.jobs.get_job(job.id).started_at is not None
+            assert store.jobs.get_job(job.id).recovery_deadline is None
+            assert sum(isinstance(i, ExecuteRequest) for c in cb.session.send.call_args_list for i in c.args[0].payload) == 1
+        else:
+            await cb.poll()
+            requests = [i for c in cb.session.send.call_args_list for i in c.args[0].payload if isinstance(i, ExecuteRequest)]
+            assert [r.arguments.assignment_token for r in requests] == ["silent", "silent"]
+            assert requests[0].message_id == requests[1].message_id
+            deadline = store.jobs.get_job(job.id).recovery_deadline
+            assert deadline is not None
+            if outcome == "cancel":
+                # A running job might never acknowledge a probe. Stop must not wait for it.
+                with store.transaction() as tx:
+                    tx.lock_workflow(job.flow_id)
+                    tx.stops.request(job.flow_id)
+                await cb.poll()
+                assert cb.is_stopping(job.id)
+            elif outcome == "heartbeat":
+                heartbeat = Heartbeat(**message_header("epoch"), control="heartbeat", payload=[],
+                                      job_id=job.id, assignment_token="silent")
+                await cb.routes.route(heartbeat).run()
+                assert store.jobs.get_job(job.id).recovery_deadline is None
+            else:
+                store._db._clock = lambda: deadline
+                assert store.assignments.heartbeat_assignment(sibling.id, "worker-1", "live", "epoch")
+                await cb.poll()
+                store.assignments.sweep_expired_assignments()
+                assert store.flows.get_flow(job.flow_id).state is FlowState.BLOCKED
+        assert store.flows.get_flow(sibling.flow_id).state is FlowState.RUNNING
+        assert store.jobs.get_job(sibling.id).recovery_deadline is None
+    finally:
+        await cb.aclose()
+
+
+@pytest.mark.parametrize("evidence", ["received", "started", "missing", "live", "result_first", "signing_failed"])
+async def test_redelivery_accepts_live_traffic_without_a_second_started(store, queued_coding, server_runtime, evidence, monkeypatch):
+    # Started may be lost or already persisted. Either way the worker can resume
+    # with a heartbeat, or finish offline before the resend reaches the wire.
+    runtime = server_runtime()
+    original = server_callbacks(runtime, "worker-1", "old")
+    original.session.send = AsyncMock(return_value=True)
+    original.on_published()
+    await original.on_opened()
+    job = store.assignments.assign_job("worker-1", "token", "old")
+    assert store.assignments.authorize_dispatch(job.id, "worker-1", "token", "old")
+    if evidence == "live":
+        assert store.assignments.start_assignment(job.id, job.attempt_id, "worker-1", "token", "old")
+    original.on_closed()
+
+    if evidence == "signing_failed":
+        monkeypatch.setattr(runtime.coordinator, "issue_push_secret", AsyncMock(side_effect=RuntimeError("signing")))
+    callbacks = server_callbacks(runtime, "worker-1", "new")
+    if evidence == "started":
+        callbacks.register.unconfirmed_writers = [job.flow_id]
+        callbacks.register.receipts = [FlowReceipt(flow_id=job.flow_id, job_id=job.id, assignment_token="token")]
+    if evidence == "received":
+        callbacks.register.recoveries = [
+            RecoveryDescriptor(job_id=job.id, assignment_token="token", state=evidence)
+        ]
+    callbacks.session.send = AsyncMock(return_value=True)
+    callbacks.bind(Dispatcher())
+    callbacks.routes.freeze()
+    callbacks.on_published()
+    try:
+        await callbacks.on_opened()
+        await callbacks.routes.prepare()
+        if evidence == "started":
+            assert not callbacks.session.send.await_args.args[0].recoveries
+            terminal, accept = terminal_items(Failed(job_id=job.id, assignment_token="token", error="lost executor"))
+            await callbacks.routes.route(worker_message(terminal, accept, epoch="new")).run()
+            assert store.jobs.get_job(job.id).state is JobState.FAILED
+            assert store.flows.get_flow(job.flow_id).state is FlowState.BLOCKED
+            return
+        if evidence == "result_first":
+            terminal, accept = terminal_items(Failed(job_id=job.id, assignment_token="token", error="offline"))
+            await callbacks.routes.route(worker_message(terminal, accept, epoch="new")).run()
+            assert store.jobs.get_job(job.id).result_applied_at is not None
+            assert not callbacks.dispatch.executions
+            return
+        for _, task in list(runtime.coordinator.claims["worker-1", "new"].pending.values()):
+            await task
+        await callbacks.routes.prepare()
+        await callbacks.poll()
+        sent = [item for call in callbacks.session.send.call_args_list for item in call.args[0].payload]
+        if evidence == "signing_failed":
+            # Speculative signing failure must not finish a live job or hide its deadline.
+            assert not sent and store.jobs.get_job(job.id).recovery_deadline is not None
+        else:
+            request, = sent
+            assert isinstance(request, ExecuteRequest)
+            assert (request.arguments.job_id, request.arguments.assignment_token) == (job.id, "token")
+        if evidence != "received":
+            heartbeat = Heartbeat(**message_header("new"), control="heartbeat", payload=[],
+                                  job_id=job.id, assignment_token="token")
+            await callbacks.routes.route(heartbeat).run()
+            assert callbacks.matches_current(job.id, "token")
+            current = store.jobs.get_job(job.id)
+            assert current.started_at is not None and current.recovery_deadline is None
+    finally:
+        await callbacks.aclose()
+
+
+@pytest.mark.parametrize("piggyback", [False, True])
+async def test_expired_initial_receipt_needs_no_new_lease(store, server_runtime, piggyback):
+    # No delivery branch exists yet. An expired lease must not prevent terminal replay.
+    from tests.test_workspace_claims import claim, queued
+
+    runtime = server_runtime(clock=store.now)
+    original = server_callbacks(runtime, "worker-1", "old")
+    original.session.send = AsyncMock(return_value=True)
+    original.on_published()
+    await original.on_opened()
+    queued(store)
+    job = claim(store, "worker-1", "claim", "old")
+    assert store.assignments.authorize_dispatch(job.id, "worker-1", "claim", "old")
+    assert store.assignments.start_assignment(job.id, job.attempt_id, "worker-1", "claim", "old")
+    original.on_closed()
+    deadline = store.jobs.get_job(job.id).recovery_deadline
+    assert deadline is not None
+    store._db._clock = lambda: deadline
+    store.assignments.sweep_expired_assignments()
+    items = terminal_items(Failed(job_id=job.id, assignment_token="claim", error="executor lost"))
+    for epoch in ("new", "ack-lost"):
+        cb = server_callbacks(runtime, "worker-1", epoch)
+        cb.register.unconfirmed_writers = [job.flow_id]
+        cb.register.receipts = [FlowReceipt(flow_id=job.flow_id, job_id=job.id, assignment_token="claim")]
+        cb.session.send = AsyncMock(return_value=True)
+        cb.bind(Dispatcher())
+        cb.routes.freeze()
+        cb.on_published()
+        await cb.on_opened()
+        try:
+            message = Heartbeat(
+                **message_header(epoch), control="heartbeat", job_id=job.id,
+                assignment_token="claim", payload=list(items),
+            ) if piggyback else worker_message(*items, epoch=epoch)
+            await cb.routes.route(message).run()
+            assert isinstance(cb.session.send.await_args.args[0].payload[0], AcceptResultResponse)
+            assert store.jobs.get_job(job.id).state is JobState.FAILED
+            assert store.flows.get_flow(job.flow_id).state is FlowState.BLOCKED
+            assert not cb.dispatch.executions
+        finally:
+            await cb.aclose()
+            cb.on_closed()
+
+
+async def test_reconnect_confirms_each_flow_only_on_its_own_traffic(store, server_runtime):
+    # One lost executor must not block a sibling's offline result or renew the lost lease.
+    from tests.test_workspace_claims import claim, queued
+
+    runtime = server_runtime()
+    original = server_callbacks(runtime, "worker-1", "old")
+    original.register.inventory.append(WorkspaceInventory(
+        workspace="c" * 32, repository="owner/repo", generation=1, flow_id=None,
+    ))
+    original.on_published()
+    original.session.send = AsyncMock(return_value=True)
+    await original.on_opened()
+    jobs = []
+    for issue in (1, 2):
+        queued(store, issue)
+        job = claim(store, "worker-1", str(issue), "old")
+        assert store.assignments.start_assignment(job.id, job.attempt_id, "worker-1", str(issue), "old")
+        jobs.append(job)
+    lost, completed = jobs
+    original.on_closed()
+    with store.transaction() as tx:
+        tx.lock_workflow(lost.flow_id)
+        tx.stops.request(lost.flow_id)
+    assert store.stops.pending_for_worker("worker-1")
+    deadline = store.jobs.get_job(lost.id).recovery_deadline
+    assert deadline is not None
+
+    callbacks = server_callbacks(runtime, "worker-1", "new")
+    callbacks.register.inventory = original.register.inventory
+    # The stop target is the 33rd writer, on the final page.
+    callbacks.register.inventory_complete = False
+    callbacks.register.unconfirmed_writers = list(range(1000, 1000 + MAX_PAYLOAD_ITEMS))
+    callbacks.session.send = AsyncMock(return_value=True)
+    callbacks.bind(Dispatcher())
+    callbacks.routes.freeze()
+    callbacks.on_published()
+    await callbacks.on_opened()
+    callbacks.session.send.assert_awaited_once()
+    assert not callbacks.registered and not callbacks.is_stopping(lost.id)
+    last = Inventory(**message_header("new"), control="inventory", payload=[], inventory=[], recoveries=[],
+                     unconfirmed_writers=[lost.flow_id], inventory_complete=True)
+    await callbacks.routes.route(last).run()
+    assert callbacks.session.send.await_count == 2
+    assert callbacks.registered and not callbacks.session.send.await_args.args[0].recoveries
+    assert not callbacks.matches_current(lost.id, "1")
+    assert not callbacks.matches_current(completed.id, "2")
+    assert set(callbacks.dispatch.flows) == {lost.flow_id, completed.flow_id}
+
+    result, accept = terminal_items(Failed(job_id=completed.id, assignment_token="2", error="offline"))
+    await callbacks.routes.route(worker_message(result, accept, epoch="new")).run()
+    assert store.jobs.get_job(completed.id).result_applied_at is not None
+    assert set(callbacks.dispatch.flows) == {lost.flow_id}
+    await callbacks.poll()
+    assert callbacks.session.receive_deadline is None
+    assert store.stops.pending_for_worker("worker-1")
+    assert store.jobs.get_job(lost.id).recovery_deadline == deadline
+    assert not callbacks.matches_current(lost.id, "1")

@@ -32,9 +32,13 @@ def renewal_message(job_id, token):
     }
 
 
-async def renew(runtime, job):
+async def renew(runtime, job, *, reconnect=False):
     callbacks = server_callbacks(runtime, "worker-a", "epoch")
-    callbacks.dispatch.add(job)
+    if reconnect:
+        claim, = callbacks.assignments.reconnect_claims("worker-a")
+        callbacks.dispatch.reserve(claim)
+    else:
+        callbacks.dispatch.add(job)
     flow = runtime.create_flow_callbacks(callbacks)
     routes = Dispatcher(callbacks.session.record_peer_activity)
     flow.bind(routes)
@@ -59,6 +63,15 @@ async def renew(runtime, job):
                 for reply in packet.payload:
                     if reply.reply_to == call.message_id:
                         assert reply.method == call.method
+                        if reconnect:
+                            # Signing authenticates the scope. Only the later heartbeat proves liveness.
+                            before = callbacks.jobs.get_job(job.id)
+                            assert before.recovery_deadline == job.recovery_deadline
+                            assert before.lease_expires_at == job.lease_expires_at
+                            await routes.route(Heartbeat(
+                                **message_header("epoch"), control="heartbeat", payload=[],
+                                job_id=job.id, assignment_token=job.assignment_token,
+                            )).run()
                         return reply
     finally:
         await session.close()
@@ -103,7 +116,12 @@ async def test_started_revision_can_renew(store, completed_open_initial, server_
     assert (await renew(runtime, job)).secret is None
     assert not runtime.coordinator.github.resource_calls
     assert store.assignments.start_assignment(job.id, job.attempt_id, "worker-a", "revision", "epoch")
-    assert (await renew(runtime, job)).secret.repository == flow.repo
+    # A credential request can arrive before the first heartbeat on a new connection.
+    with store.connection() as conn:
+        conn.execute("UPDATE jobs SET recovery_deadline=%s WHERE id=%s", (store.now() + timedelta(minutes=5), job.id))
+    started = store.jobs.get_job(job.id)
+    assert (await renew(runtime, started, reconnect=True)).secret.repository == flow.repo
+    assert store.jobs.get_job(job.id).recovery_deadline is None
 
 
 @pytest.mark.parametrize("race", ["stop", "terminal", "lease", "epoch", "workspace", "reassign"])

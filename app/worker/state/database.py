@@ -12,7 +12,7 @@ from uuid import uuid4
 from pydantic import JsonValue, TypeAdapter
 
 from app.contracts.files import FileFailure
-from app.worker.state.record import ExecutionRecord
+from app.worker.state.record import ExecutionRecord, host_boot_id
 
 _FILE_SOURCE = TypeAdapter(dict[str, JsonValue])
 
@@ -34,7 +34,7 @@ _COLUMNS = """
     fallback_consumed INTEGER NOT NULL, invocations TEXT NOT NULL, archive_task TEXT,
     root_identity TEXT NOT NULL, acknowledged INTEGER NOT NULL, retire_after_ack INTEGER NOT NULL,
     cleanup_verified INTEGER NOT NULL, workspace TEXT, selected_repository TEXT,
-    selected_workspace TEXT, selected_generation INTEGER, execution_nonce TEXT, stopped TEXT,
+    selected_workspace TEXT, selected_generation INTEGER, execution_nonce TEXT, stopped TEXT, writer_boot TEXT,
     version INTEGER NOT NULL, coding_agent TEXT, deleted INTEGER NOT NULL DEFAULT 0 CHECK (deleted IN (0, 1))
 """
 
@@ -68,7 +68,7 @@ def read_execution(row: sqlite3.Row, root: Path) -> ExecutionRecord:
 
 def _initialize(db: sqlite3.Connection) -> None:
     version = db.execute("PRAGMA user_version").fetchone()[0]
-    if version == 4:
+    if version == 5:
         return
     if version == 3:
         # Retain settled evidence and the assignment fence outside the replayable terminal.
@@ -78,7 +78,16 @@ def _initialize(db: sqlite3.Connection) -> None:
             " WHERE deleted=0 AND acknowledged=1 AND state='succeeded' AND archive_task IS NULL"
             " AND json_extract(terminal,'$.result.kind') IN ('coding','revision')"
         )
-        db.execute("PRAGMA user_version=4")
+        version = 4
+    if version == 4:
+        db.execute("ALTER TABLE executions ADD COLUMN writer_boot TEXT")
+        # v50 failures could already have been acknowledged without exit evidence.
+        db.execute(
+            "UPDATE executions SET writer_boot=? WHERE deleted=0 AND stopped IS NULL"
+            " AND (state='started' OR (state='failed' AND json_extract(terminal,'$.error')=?))",
+            (host_boot_id() or "unknown", "Worker lost the executor before it returned a result"),
+        )
+        db.execute("PRAGMA user_version=5")
         return
     if version != 0:
         raise RuntimeError("unsupported worker database version")
@@ -87,7 +96,7 @@ def _initialize(db: sqlite3.Connection) -> None:
     db.execute("CREATE INDEX executions_active ON executions(flow_id) WHERE deleted=0")
     db.execute("CREATE TABLE file_links (handle TEXT PRIMARY KEY, backend TEXT NOT NULL, source TEXT NOT NULL)")
     db.execute("CREATE INDEX file_links_source ON file_links(source)")
-    db.execute("PRAGMA user_version=4")
+    db.execute("PRAGMA user_version=5")
 
 
 WORKER_ID = "worker/id"
@@ -112,7 +121,7 @@ def transaction(root: Path, *, write: bool = False) -> Iterator[sqlite3.Connecti
         os.close(fd)
     with closing(sqlite3.connect(path)) as db, db:
         db.row_factory = sqlite3.Row
-        initialize = db.execute("PRAGMA user_version").fetchone()[0] != 4
+        initialize = db.execute("PRAGMA user_version").fetchone()[0] != 5
         db.execute("BEGIN IMMEDIATE" if initialize or write else "BEGIN")
         if initialize:
             _initialize(db)

@@ -49,7 +49,7 @@ from app.domain.models import (
     WorkspaceInventory,
 )
 
-PROTOCOL_VERSION: Literal[46] = 46
+PROTOCOL_VERSION: Literal[51] = 51
 MAX_PAYLOAD_ITEMS = 32
 MessageId = Annotated[str, Field(strict=True, pattern=r"^[0-9a-f]{32}$")]
 ConnectionEpoch = Annotated[str, Field(strict=True, min_length=1, max_length=64)]
@@ -224,16 +224,6 @@ class HistoricalArchiveResult(ArchiveResult):
     repo_identity: str
 
 
-class RecoveryDescriptor(ProtocolModel):
-    job_id: int
-    assignment_token: str
-    state: Literal["received", "started", "succeeded", "failed"]
-    result_digest: str | None = None
-    stop_request_id: str | None = None
-    executor_active: bool = False
-    archive_resume: bool = False
-
-
 class ExecutionIdentity(ProtocolModel):
     """Identity of one Job claim across messages and reconnections."""
 
@@ -241,8 +231,14 @@ class ExecutionIdentity(ProtocolModel):
     assignment_token: str
 
 
+class RecoveryDescriptor(ExecutionIdentity):
+    """Only an interrupted archive can restart from its durable task."""
+
+    state: Literal["received", "archive"]
+
+
 class RecoveryDecision(ExecutionIdentity):
-    action: Literal["resume", "replay"]
+    action: Literal["resume", "reject"]
 
 
 class Succeeded(ExecutionIdentity):
@@ -320,12 +316,6 @@ class HistoryArguments(ProtocolModel):
     session_id: SessionId
     cursor: str | None = Field(default=None, min_length=1, max_length=1024)
     limit: int = Field(default=100, ge=1, le=500)
-
-
-class RecoveryRejectedArguments(ProtocolModel):
-    job_id: int
-    reason: str
-    register_message_id: MessageId
 
 
 class AcceptResultArguments(ExecutionIdentity):
@@ -581,11 +571,6 @@ class InferenceRequest(ToolCall):
         return self
 
 
-class RecoveryRejected(ToolCall):
-    method: Literal["worker.reject_recovery"]
-    arguments: RecoveryRejectedArguments
-
-
 class SkillRepositorySource(ProtocolModel):
     """The inference workspace has no assignment token; clone with a skill-repo-only read grant."""
 
@@ -762,7 +747,7 @@ class FlowToolResponse(ToolResult):
 # the only list of its members; directional parsing and _FIXED_METHODS derive from them.
 type WorkerCalls = (
     ExecuteRequest | StopExecution | ConversationQuery | WorkspaceDiffQuery | FileQuery | InferenceRequest
-    | RecoveryRejected | RepositoryDemand | CatalogQuery | SyncSkills | FlowArchived
+    | RepositoryDemand | CatalogQuery | SyncSkills | FlowArchived
 )
 type WorkerResults = (
     ExecuteResult | StopResult | ConversationResult | WorkspaceDiffResult | FileResult | InferenceResult | ProvisionResult
@@ -833,7 +818,7 @@ def reaction_job(item: ToolCall | ToolResult) -> int | None:
     """Identify job-local ordering, including server commands that carry no worker liveness."""
     if identity := item.execution():
         return identity[0]
-    if isinstance(item, (ExecuteRequest, StopExecution, RecoveryRejected)):
+    if isinstance(item, (ExecuteRequest, StopExecution)):
         return item.arguments.job_id
     if isinstance(item, (InferenceRequest, InferenceResult)):
         return item.job_id
@@ -847,7 +832,7 @@ class Message[Payload: ToolCall | ToolResult](ProtocolModel):
     performs static checks only; receipt ACKs confer no business completion or authority.
     """
 
-    protocol_version: Literal[46]
+    protocol_version: Literal[51]
     _no_payload_error: ClassVar[str | None] = None
 
     message_id: MessageId
@@ -896,11 +881,20 @@ class ServerMessage(Message[ServerPayload]):
     control: Literal[None]  # noqa: PYI061 - Pydantic's discriminator requires Literal for null.
 
 
+class FlowReceipt(ExecutionIdentity):
+    """Unacknowledged result or stop blocking a Flow successor."""
+
+    flow_id: int
+
+
 class InventoryPage(ProtocolModel):
     """A bounded snapshot page. The receiver explicitly requests each subsequent page."""
 
     inventory: list[WorkspaceInventory] = Field(max_length=MAX_PAYLOAD_ITEMS)
     recoveries: list[RecoveryDescriptor] = Field(max_length=MAX_PAYLOAD_ITEMS)
+    # The process tree can outlive its failed job and the final result ACK.
+    unconfirmed_writers: list[int] = Field(default_factory=list, max_length=MAX_PAYLOAD_ITEMS)
+    receipts: list[FlowReceipt] = Field(default_factory=list, max_length=MAX_PAYLOAD_ITEMS)
     inventory_complete: StrictBool
 
 
@@ -924,10 +918,10 @@ class Register(Message[WorkerPayload], InventoryPage):
                 raise ValueError("allowed coding agents require a default agent")
             if self.coding_agent not in self.allowed_coding_agents:
                 raise ValueError("allowed coding agents must include the default")
-        if not self.execute and self.recoveries:
+        if not self.execute and (self.recoveries or self.receipts or self.unconfirmed_writers):
             raise ValueError("infer-only workers cannot recover coding execution")
         if self.payload:
-            raise ValueError("registration acceptances follow recovery decisions")
+            raise ValueError("registration cannot carry business payload")
         return self
 
 
@@ -1053,7 +1047,7 @@ def accept_stop_id(receipt_id: MessageId) -> MessageId:
 
 
 class MessageHeader(TypedDict):
-    protocol_version: Literal[46]
+    protocol_version: Literal[51]
     message_id: MessageId
     connection_epoch: str | None
     ack: bool

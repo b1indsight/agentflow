@@ -6,9 +6,11 @@ import pytest
 from pydantic import SecretStr
 
 from app.contracts.protocol import StopFence
+from app.domain.models import JobState
 from app.worker.config import WorkerSettings
 from app.worker.execution.lifecycle import WorkerProtocolError
 from app.worker.runtime import WorkerRuntime
+from app.worker.state.database import ExecutionStateError
 from tests.test_workspace_inventory import init_assignment
 from tests.worker_storage import journal_json, manifest_json
 
@@ -99,3 +101,26 @@ async def test_inventory_io_failure_does_not_persist_workspace_faults(tmp_path, 
             await pool.provision("owner/repo")
     assert manifest_json(pool) == before
     assert len(await pool.provision("owner/repo")) == 2
+
+
+async def test_failed_lost_executor_keeps_workspace_fenced_after_ack(tmp_path):
+    # A separate process group can still be writing after the worker itself dies.
+    runtime, target = await runtime_at(tmp_path)
+    work = init_assignment(1, target.workspace)
+    runtime.receive(work).state.record_started()
+    restarted, _ = await runtime_at(tmp_path)
+    owner = restarted.executions[1]
+    assert owner.recovery() is None
+    owner.state.acknowledge(1, JobState.FAILED)
+    recovered, _ = await runtime_at(tmp_path)
+    owner = recovered.executions[1]
+    assert owner.may_modify_workspace()
+    with pytest.raises(WorkerProtocolError, match="Flow"):
+        recovered.stop_target(StopFence(request_id="stop", flow_id=2, job_id=1, assignment_token="token-1"))
+    with pytest.raises(WorkerProtocolError, match="ownership is unknown"):
+        await owner.stop(StopFence(request_id="stop", flow_id=1, job_id=1, assignment_token="token-1"))
+    assert owner.state.load().stopped is None
+    with pytest.raises(ExecutionStateError, match="ownership"):
+        owner.state.record_received(work.model_copy(update={"job_id": 3, "assignment_token": "new"}))
+    with pytest.raises(WorkerProtocolError, match="execution"):
+        recovered.receive(init_assignment(2, target.workspace, generation=2))

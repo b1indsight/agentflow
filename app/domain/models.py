@@ -268,6 +268,12 @@ class Job(BaseModel):
         return self.kind is JobKind.CODING and (self.payload or {}).get("pr_number") is not None
 
     @property
+    def awaiting_start_evidence(self) -> bool:
+        """A first live message or terminal can supply a missing Started for this dispatch."""
+        return (self.uses_workspace and self.dispatch_authorized_at is not None
+                and self.started_at is None and self.result_received_at is None)
+
+    @property
     def execution_kind(self) -> str:
         """Discriminator used in worker execution receipts."""
         return "workspace_init" if self.kind is JobKind.INITIAL else self.kind.value

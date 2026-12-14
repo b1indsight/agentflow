@@ -8,6 +8,7 @@ from pydantic import SecretStr
 
 from app.contracts.conversation import HistoryPage
 from app.contracts.protocol import (
+    MAX_PAYLOAD_ITEMS,
     AcceptResultRequest,
     AcceptResultResponse,
     AcceptStop,
@@ -16,9 +17,8 @@ from app.contracts.protocol import (
     ConversationResult,
     ExecuteResult,
     HistoryArguments,
+    Inventory,
     RecoveryDecision,
-    RecoveryRejected,
-    RecoveryRejectedArguments,
     Register,
     ResultAcceptance,
     ServerMessage,
@@ -35,9 +35,10 @@ from app.contracts.protocol import (
     stop_receipt_id,
     terminal_id,
 )
+from app.domain.models import JobState
 from app.worker.execution.executor import WorkerExecutor
 from app.worker.execution.lifecycle import WorkerExecution, WorkerProtocolError
-from app.worker.state.execution import ExecutionState, ExecutionStateError
+from app.worker.state.execution import ExecutionState
 from tests.fakes import QueueConnection, StubExecutor
 from tests.test_conversation_history import SESSION, rollout
 from tests.test_worker_session import _assignment
@@ -198,6 +199,40 @@ async def test_bad_cursor_returns_correlated_query_error(tmp_path):
         assert not client._connected  # A query cannot confirm registration or the epoch.
 
 
+@pytest.mark.parametrize("invalid_tail", [False, True])
+async def test_registered_rejection_releases_only_the_reported_unstarted_assignment(tmp_path, invalid_tail):
+    state = ExecutionState(tmp_path, 3)
+    owner = WorkerExecution(worker_id="worker", executor=SimpleNamespace(), state=state)
+    work = _assignment()
+    owner.receive(work)
+    client = await worker_runtime(worker_token="test", execution=owner)
+    connection = QueueConnection()
+    running = asyncio.create_task(run_worker(client, connection))
+    try:
+        request = await connection.receive_message()
+        assert isinstance(request, Register) and request.recoveries[0].state == "received"
+        reply = registered(epoch="new")
+        reply.recoveries = [RecoveryDecision(
+            job_id=work.job_id, assignment_token=work.assignment_token, action="reject",
+        )]
+        if invalid_tail:
+            reply.recoveries.append(reply.recoveries[0])
+            await connection.incoming.put(reply.model_dump_json())
+            with pytest.raises(WorkerProtocolError, match="unexpected recovery decision"):
+                await asyncio.wait_for(running, 1)
+            assert not state.load().acknowledged and state.assignment == work
+            return
+        await connection.incoming.put(reply.model_dump_json())
+        async with asyncio.timeout(1):
+            while not client._connected:
+                await asyncio.sleep(0)
+        journal = state.load()
+        assert journal is not None and journal.acknowledged and state.assignment is None
+    finally:
+        running.cancel()
+        await asyncio.gather(running, return_exceptions=True)
+
+
 @pytest.mark.parametrize("operation", ["stop", "reject"])
 async def test_handshake_stop_allows_history_but_rejection_retains_started_evidence(tmp_path, operation):
     # Stops join asynchronously, so another workspace's history can proceed during cleanup.
@@ -231,26 +266,20 @@ async def test_handshake_stop_allows_history_but_rejection_retains_started_evide
             await executor.started.wait()
             register = await connection.receive_message()
             assert isinstance(register, Register)
-            assert len(register.recoveries) == 1 and register.inventory_complete
-            first = (
-                request
-                if operation == "stop"
-                else RecoveryRejected(
-                    **call_header(),
-                    method="worker.reject_recovery",
-                    arguments=RecoveryRejectedArguments(
-                        job_id=work.job_id, reason="expired", register_message_id=register.message_id
-                    ),
-                )
-            )
-            await connection.incoming.put(server_message(first, epoch="new").model_dump_json())
+            assert not register.recoveries and register.inventory_complete
             if operation == "reject":
-                with pytest.raises(ExecutionStateError, match="retain execution evidence"):
+                reply = registered(epoch="new")
+                reply.recoveries = [RecoveryDecision(
+                    job_id=work.job_id, assignment_token=work.assignment_token, action="reject",
+                )]
+                await connection.incoming.put(reply.model_dump_json())
+                with pytest.raises(WorkerProtocolError, match="unexpected recovery decision"):
                     await asyncio.wait_for(running, 1)
                 assert owner.lease() == work and not cleaning.is_set()
                 assert state.load().state == "started" and not state.load().acknowledged
                 assert not client._connected
                 return
+            await connection.incoming.put(server_message(request, epoch="new").model_dump_json())
             await asyncio.wait_for(cleaning.wait(), 1)
             query = ConversationQuery(
                 **call_header(), method="worker.history", arguments=HistoryArguments(session_id=SESSION)
@@ -291,7 +320,7 @@ async def test_handshake_stop_allows_history_but_rejection_retains_started_evide
 
 
 @pytest.mark.parametrize("conflict", [False, True])
-async def test_recovery_decision_precedes_terminal_replay_and_fences_ack_epoch(tmp_path, conflict):
+async def test_registration_without_recovery_allows_terminal_replay_and_fences_ack_epoch(tmp_path, conflict):
     # Registration carries only evidence. Neither receipt ACK nor history permits replay.
     work = _assignment()
     state = ExecutionState(tmp_path, 3)
@@ -304,7 +333,7 @@ async def test_recovery_decision_precedes_terminal_replay_and_fences_ack_epoch(t
     async with managed_tasks(run_worker(client, connection)) as (running,):
         register = await connection.receive_message()
         assert isinstance(register, Register) and register.payload == []
-        assert register.inventory_complete and len(register.recoveries) == 1
+        assert register.inventory_complete and not register.recoveries
         terminal = state.replay()
         receipt_header = message_header(None)
         receipt_header["ack"] = True
@@ -321,9 +350,7 @@ async def test_recovery_decision_precedes_terminal_replay_and_fences_ack_epoch(t
         assert response.payload[0].reply_to == barrier.message_id
         journal = state.load()
         assert journal is not None and not journal.acknowledged and not client._connected
-        await connection.incoming.put(registered("new", recovery=RecoveryDecision(
-            job_id=work.job_id, assignment_token=work.assignment_token, action="replay",
-        )).model_dump_json())
+        await connection.incoming.put(registered("new").model_dump_json())
         replay = await connection.receive_message()
         result, acceptance = replay.payload
         assert isinstance(result, ExecuteResult) and result.terminal() == terminal
@@ -350,3 +377,93 @@ async def test_recovery_decision_precedes_terminal_replay_and_fences_ack_epoch(t
         journal = state.load()
         assert journal is not None and journal.acknowledged is not conflict
         assert (state.assignment is None) is not conflict
+
+
+async def test_lost_executor_persists_failure_and_replays_without_relaunch(tmp_path):
+    work = _assignment()
+    state = ExecutionState(tmp_path, 3)
+    state.record_received(work)
+    state.record_started()
+    for _ in range(2):
+        owner = WorkerExecution(worker_id="worker", executor=SimpleNamespace(), state=ExecutionState(tmp_path, 3))
+        client = await worker_runtime(worker_token="test", execution=owner)
+        connection = QueueConnection()
+        running = asyncio.create_task(run_worker(client, connection))
+        try:
+            request = await connection.receive_message()
+            reply = registered(epoch="new")
+            assert not request.recoveries and request.receipts[0].job_id == work.job_id
+            assert request.unconfirmed_writers == [work.flow_id]
+            await connection.incoming.put(reply.model_dump_json())
+            result, accept = (await connection.receive_message()).payload
+            assert isinstance(result, ExecuteResult) and "executor" in result.error
+            assert isinstance(accept, AcceptResultRequest)
+            assert state.load().terminal == result.terminal()
+        finally:
+            running.cancel()
+            await asyncio.gather(running, return_exceptions=True)
+
+
+async def test_acknowledged_writers_page_independently_of_receipts(tmp_path):
+    # The only evidence on page two can be an old writer whose failure was already ACKed.
+    for flow in range(1, MAX_PAYLOAD_ITEMS + 2):
+        state = ExecutionState(tmp_path, flow)
+        state.record_received(_assignment(job_id=flow, flow_id=flow))
+        state.record_started()
+        state.record_lost_executor()
+        state.acknowledge(flow, JobState.FAILED)
+    owner = WorkerExecution(worker_id="worker", executor=SimpleNamespace(), state=state)
+    runtime = await worker_runtime(execution=owner)
+    connection = QueueConnection()
+    running = asyncio.create_task(run_worker(runtime, connection))
+    try:
+        first = await connection.receive_message()
+        assert isinstance(first, Register) and not first.inventory_complete
+        assert first.unconfirmed_writers == list(range(1, MAX_PAYLOAD_ITEMS + 1))
+        reply = registered(epoch="new")
+        reply.ready = False
+        await connection.incoming.put(reply.model_dump_json())
+        last = await connection.receive_message()
+        assert isinstance(last, Inventory) and last.inventory_complete
+        assert last.unconfirmed_writers == [MAX_PAYLOAD_ITEMS + 1]
+        assert not last.receipts and not last.recoveries
+    finally:
+        running.cancel()
+        await asyncio.gather(running, return_exceptions=True)
+
+
+async def test_unconfirmed_writer_does_not_interrupt_sibling_messages(tmp_path):
+    # After failure ACK, neither a retry nor cancellation proves an orphan stopped.
+    from tests.test_worker_client import assignment_message
+
+    work = _assignment()
+    state = ExecutionState(tmp_path, 3)
+    state.record_received(work)
+    state.record_started()
+    state.record_lost_executor()
+    state.acknowledge(work.job_id, JobState.FAILED)
+    owner = WorkerExecution(worker_id="worker", executor=SimpleNamespace(), state=state)
+    client = await worker_runtime(execution=owner, read_history=lambda query: HistoryPage(session_id=query.session_id))
+    connection = QueueConnection()
+    running = asyncio.create_task(run_worker(client, connection))
+    try:
+        assert (await connection.receive_message()).unconfirmed_writers == [work.flow_id]
+        await connection.incoming.put(registered(epoch="new").model_dump_json())
+        fence = StopFence(job_id=work.job_id, flow_id=3, assignment_token=work.assignment_token, request_id="stop")
+        stop = StopExecution(**call_header(stop_call_id(fence)), method="worker.stop", arguments=fence)
+        await connection.incoming.put(server_message(stop, epoch="new").model_dump_json())
+        retry = work.model_copy(update={"job_id": 7, "assignment_token": "retry"})
+        await connection.incoming.put(assignment_message(retry, epoch="new").model_dump_json())
+        cancel = fence.model_copy(update={"job_id": 7, "assignment_token": "retry", "request_id": "cancel"})
+        cancel_call = StopExecution(**call_header(stop_call_id(cancel)), method="worker.stop", arguments=cancel)
+        await connection.incoming.put(server_message(cancel_call, epoch="new").model_dump_json())
+        query = ConversationQuery(
+            **call_header(), method="worker.history", arguments=HistoryArguments(session_id=SESSION),
+        )
+        await connection.incoming.put(server_message(query, epoch="new").model_dump_json())
+        reply, = (await connection.receive_message()).payload
+        assert isinstance(reply, ConversationResult) and reply.reply_to == query.message_id
+        assert state.load().job_id == work.job_id and state.load().stopped is None
+    finally:
+        running.cancel()
+        await asyncio.gather(running, return_exceptions=True)

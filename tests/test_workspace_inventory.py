@@ -257,7 +257,7 @@ async def test_flow_journals_isolate_unacknowledged_received_and_archive_resume(
     })
     first.record_received(archive)
     first.record_started()
-    assert ExecutionState(tmp_path, 1).resume(executor_active=False) == archive
+    assert ExecutionState(tmp_path, 1).resume_archive() == archive
 
 
 def test_binding_must_match_assignment_target(tmp_path):
@@ -393,7 +393,7 @@ def test_archived_stop_settlement_reuses_only_exact_cleaned_generation(store, mo
         provision(store, "a", index)
         queued(store, index)
     job, sibling = claim_job(store), claim_job(store, token="sibling")
-    assert store.stops.authorize_dispatch(job.id, "a", "token", "epoch")
+    assert store.assignments.authorize_dispatch(job.id, "a", "token", "epoch")
     finish(store, job)
     with store.transaction() as tx:
         tx.lock_workflow(job.flow_id)
@@ -452,7 +452,7 @@ def test_only_local_merge_notice_is_independent_of_resource_settlement(store, mi
     item = provision(store, "a")
     queued(store)
     job = claim_job(store)
-    assert store.stops.authorize_dispatch(job.id, "a", "token", "epoch")
+    assert store.assignments.authorize_dispatch(job.id, "a", "token", "epoch")
     with store.transaction() as tx:
         tx.lock_workflow(job.flow_id)
         tx.stops.request(job.flow_id)
@@ -492,7 +492,7 @@ def test_archived_coding_cannot_resume_or_supply_cleanup_evidence(store, started
     queued(store)
     job = claim_job(store)
     attempt = store.flows.get_flow(job.flow_id).current_attempt_id
-    assert store.stops.authorize_dispatch(job.id, "a", "token", "epoch")
+    assert store.assignments.authorize_dispatch(job.id, "a", "token", "epoch")
     if started:
         assert store.assignments.start_assignment(job.id, attempt, "a", "token", "epoch")
     merged_business(store, job.flow_id)

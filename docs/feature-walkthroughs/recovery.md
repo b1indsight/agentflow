@@ -8,18 +8,31 @@
 2. 恢复同一数据库上的控制服务，让同一身份的 worker 重连。控制端和工作端会核对原来的分配记录，再继续接收工具请求和最终结果。若编码已在本机完成，需要补传的是结果；不应看到第二次独立的编码执行。
 3. 对照原来的 Flow 和分支检查交付：最终只有一次对应的编码和一张 PR。[控制端更换后只完成一次的测试](../../tests/test_controller_update_boundary.py#L38)故意在编码已经开始、结果尚未交回时断开连接，正好可以区别正常恢复与“从头再跑一次”。
 
-断线后，两边各自掌握一部分证据。新控制端启动时[调用 `recover_abandoned_assignments`](../../app/controler/runtime.py#L185)，[在数据库事务内](../../app/persistence/workers.py#L194-L214)把 worker 标为离线，并给可能已经执行的编码作业与未释放的绑定留下恢复期限。原 worker 重新注册时，[`WorkerExecution.recovery()`](../../app/worker/execution/lifecycle.py#L179-L192)先收集刚刚结束的执行，再从本地记录生成恢复说明，包括执行器是否还在；[注册消息](../../app/worker/transport/state.py#L177-L191)只带上尚未获确认的记录。断开网络没有删除这些记录。[同一场景的断言](../../tests/test_controller_update_boundary.py#L64-L98)检查断线时执行器仍活着，重连后原结果获确认，编码调用总数仍是一。
+协议 v51 要求两端同步升级。Worker 重连后直接续发心跳、工具调用和未确认的结果或停止回执。注册时只为未确认回执上报 `FlowReceipt`。如果 A 的 ACK 丢失，控制端在新连接先确认 A，再发同一 Flow 的 B。若 A 已确认，Worker 无须上报 A 的回执。即使已经收到 ACK，Worker 仍会通过 `unconfirmed_writers` 上报可能存在遗留进程的 Flow ID。此时停止请求保持待确认，控制端暂停派发该 Flow 的后继任务。主机重启并重新注册后，若已确认旧进程退出，停止流程可以继续。其他 Flow 可独立继续。[连续断线与 ACK 顺序测试](../../tests/test_worker_handler.py)
 
-对每条恢复说明，[控制端的 `_recover`](../../app/controler/workers/callbacks.py#L939-L973)按 Job ID 查库，比较 worker 身份、这次分配的令牌以及双方已有的结果摘要。对不上就拒绝恢复，不会把别的 Job 当作这次交付。核对通过、[重新绑定到新连接后](../../app/controler/workers/callbacks.py#L986-L1006)，还在运行的作业收到 `resume`，本机已结束的收到 `replay`。[worker 收到决定](../../app/worker/transport/state.py#L237-L251)后，前者调用 [`WorkerExecution.resume`](../../app/worker/execution/lifecycle.py#L194-L213)接回同一个活执行器，后者补传原结果。这里传输可以重试，编码无需重跑。
+试着在 Worker 发出 `Started` 后、控制端收到它之前断线。重新注册后可能看到两种顺序。
+
+- **补发先到。** 控制端用 B 原来的 Job ID 和 token 补发 `ExecuteRequest`，外层消息使用新 epoch。Worker 发现 B 的执行器还活着，立即发送心跳。即使临时凭据或模型默认值变化，也只运行原来的执行器。[活跃执行重复收包测试](../../tests/test_worker_client.py)
+- **业务消息先到。** 心跳或工具调用可直接续接 B。若 B 离线期间已经完成，Worker 直接发送原结果。控制端撤掉尚未发送的补发请求并确认结果，无需第二次 `Started`。[结果先到测试](../../tests/test_worker_handler.py)
+
+若 Worker 重启后只找到 `received`，控制端补齐任务输入，Worker 校验工作区后再启动。若 SQLite 正常返回空记录，Worker 可以接收当前有效分配。这依赖本地日志可靠，实际丢失日志时普通任务可能重复执行。读取报错不能当作空记录。
+
+例如，控制端在 PR 提交 H1 上授权派发修订任务，断线期间 PR 更新到 H2。补发仍使用 H1 时冻结的任务和评审上下文，无需重新读取 PR。即使控制端已收到 `Started`，Worker 在写入本地启动记录之前崩溃，重连时也能用 `received` 续接同一分配。再次收到 `Started` 不会重复计算修订次数。见[修订恢复测试](../../tests/test_revision_recovery.py)。
+
+**执行失败后，工作区可能仍被占用。** 编码或版本控制子进程可能在 Worker 崩溃后继续写入。若执行器丢失，先保留现场。即使失败已确认，Worker 也会拒绝覆盖原日志、交接给其他 Flow 或出具停止回执，其他工作区仍能通信。仅重启 Worker 无法解除这项限制。确认主机重启后，Worker 可通过[启动标识](../architecture/worker-storage.md)核实旧进程已经退出。无法核实时需人工处理，请保留原日志。[工作区交接测试](../../tests/test_workspace_handoff.py)
 
 若原机器不能回来，情况不同：控制端可能已经允许执行，只是没有收到启动确认。此时等待租约过期也不能证明命令从未运行。工作区会继续保留，任务可能需要人工核查；不要删除本地记录或另起一份任务来制造一个“空闲”位置。见[丢失启动确认的测试](../../tests/test_cancel_drain.py#L220)。
+
+若同一 Worker 上只有一个 Job 的租约过期，观察[两个 Flow 的测试](../../tests/test_worker_handler.py)。只有过期的任务收到同一身份的补发。活跃执行器发回心跳后解除恢复期限。若持续沉默，期限届满后只阻塞受影响的 Flow，保留原绑定。凭据续期本身不延长租约。
+
+补发时若 GitHub 暂时不可用，控制端在同一分配内重试签发。已确认未启动的任务在重试耗尽后失败并走停止确认。有启动记录或状态未知时，控制端保留原分配和恢复期限，等待执行证据。[签发重试与租约过期测试](../../tests/test_revision_recovery.py)
 
 ### 同样是没有新消息，控制端在等什么？
 
 先以 **Job ID** 对照两端的记录。worker 的本地日志说明这个执行器做到哪一步，数据库里的 Job 说明控制端已经接收、应用了什么。下面三个观察点都可能出现在同一轮编码里，但处理方式不同。
 
-- **数据库没有启动时间。** 看控制端是否已经授权派发。工作端先发 `Started` 消息，再持久记录启动，最后才调用执行器。[启动顺序测试](../../tests/test_worker_client.py#L225-L261)分别让发送失败、发送中被取消和本地记录写入失败，三种情况的执行次数都是零，本地仍记为 `received`。控制端却不能仅凭一个空的 `started_at` 得出相同结论，因为它看不到本地发生了哪一种失败。[超时判定](../../app/domain/recovery_policy.py#L61-L77)只在能排除执行、没有待确认停止、且领取租约已过期时才选择重排。
-- **日志记录启动，但重连时找不到活进程。** 对普通编码 Job，工作端无法交出原执行器，又没有最终结果。控制端[保留这次分配](../../app/controler/workers/callbacks.py#L974-L995)，不会用相同的任务描述启动一个新进程来代替旧的。排查时请保留原日志、工作区和分支，以便核对是否已经产生提交或远端写入。恢复期限告诉控制端什么时候标记问题，不能告诉它磁盘上发生过什么。
+- **数据库没有启动时间。** 看控制端是否已经授权派发。工作端先发 `Started` 消息，再持久记录启动，最后才调用执行器。[启动顺序测试](../../tests/test_worker_client.py)分别让发送失败、发送中被取消和本地记录写入失败，三种情况的执行次数都是零，本地仍记为 `received`。控制端却不能仅凭一个空的 `started_at` 得出相同结论，因为它看不到本地发生了哪一种失败。[超时判定](../../app/domain/recovery_policy.py#L61-L77)只在能排除执行、没有待确认停止、且领取租约已过期时才选择重排。
+- **日志记录启动，但重连时找不到活进程。** 普通任务没有结果时，Worker 直接将失败写入 SQLite 并上报。即使初始化任务在恢复期限到期后才返回，控制端也可[直接核对结果并补发 ACK](../../tests/test_worker_handler.py)，包括最后一次心跳携带结果的情况。控制端核实任务分配后，Job 进入 `FAILED`，Flow 进入 `BLOCKED`。再次断线只需[重放失败结果](../../tests/test_conversation_worker.py)，无需重启执行器。若原 `Started` 在传输中丢失，控制端按日志补记一次启动和修订次数。已授权的归档任务仍按原身份核验后恢复。未授权的归档即使已保存清理参数，也能安全回队。
 - **控制端已经接收结果，却没有标记应用完成。** 此时检查同一 Job 的远端操作。例如 GitHub 收下了修订评论，连接恰好在回传响应时断开。第一次应用留下状态 `uncertain`；稍后控制端查询原 PR，找到那条评论，补全记录，Job 才变成 `done`。[丢失评论响应的用例](../../tests/test_result_recovery.py#L292-L323)记录到的调用依次是查找、发表评论、再次查找，最终只有一条评论。若一直查不到，又不能证明请求遭到拒绝，重复扫描会保留待处理结果；[三轮扫描的断言](../../tests/test_result_recovery.py#L401-L416)只数到一次发送。
 
 还可以用两个独立信号核对场景一是否真的结束。控制端的 `result_received_at` 说明结果已入库；工作端日志的 `acknowledged` 说明它已收到控制端的业务确认，之后不必再上报这份终态。若数据库已经应用、只是确认没回来，原 worker 可凭相同摘要重放结果。回到[更换控制端的测试末尾](../../tests/test_controller_update_boundary.py#L89-L99)，核对本地收据的提交 SHA 与交付记录相同，同时观察 `released_at` 仍为空：本轮编码已经结束，Flow 还要保留这个位置接评审后的修改。不要把“释放工作区”当作重连成功的验收条件。
@@ -33,6 +46,8 @@
 [CLI 的 `worker_drain`](../../app/cli.py#L209-L213)把 worker ID 和 `not undo` 交给 [`WorkerStore.drain`](../../app/persistence/workers.py#L234-L240)，命令输出的是保存的开关。以后调度器[用 `_assign_coding` 选作业](../../app/persistence/assignments.py#L141-L160)时，原绑定按 worker、目录和代次匹配；一个新 Flow 要占空目录，还必须检查这个开关没打开。这就是为什么同一台机器可以在排空时完成旧 Flow 的修订，新 Flow 却仍留在队列里。
 
 若明确要结束正在执行的任务，才使用取消。取消会请求停止原进程，不能撤回已经推送的提交或已发送的评论。离线时，发出请求和确认停止之间可能相隔很久；[取消后仍保留位置的测试](../../tests/test_cancel_drain.py#L31)覆盖了这段时间。值班处理可从[运维手册](../operations/runbook.md)查看分配与远端回写记录。
+
+同一 Flow 重试时，若在收到新任务后、发出 `Started` 前断线，下一次注册仍应上报新任务的 `received`。上次任务的取消标记在[停止确认](../../tests/test_stop_protocol.py)时清除。
 
 取消走的是 [`ControlService.cancel` → `finish`](../../app/controler/workflow/service.py#L132-L145)：以当前 Attempt 请求放弃，在[保存结论时登记停止请求](../../app/controler/workflow/service.py#L175-L186)。worker 返回 `ExecutionStopped` 后，[`StopStore.confirm`](../../app/persistence/stops.py#L119-L165)还要在锁内逐项核对请求 ID、当前连接、Job 和分配令牌，首次确认还要匹配工作区代次。[确认测试](../../tests/test_cancel_drain.py#L47-L65)先用旧连接提交回执，得到 `False`；换回当前连接才成功，重复提交同一回执也能得到确认。
 

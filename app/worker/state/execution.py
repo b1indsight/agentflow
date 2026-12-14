@@ -28,7 +28,12 @@ from app.worker.state.database import (
     save_execution,
     transaction,
 )
-from app.worker.state.record import AgentInvocationRecord, ExecutionRecord
+from app.worker.state.record import (
+    LOST_EXECUTOR_ERROR,
+    AgentInvocationRecord,
+    ExecutionRecord,
+    host_boot_id,
+)
 
 _TERMINAL: TypeAdapter[TerminalPayload] = TypeAdapter(TerminalPayload)
 
@@ -64,18 +69,19 @@ class ExecutionState:
                 "SELECT * FROM executions WHERE deleted=0 ORDER BY flow_id"
             )]
 
-    def recovery(self, *, executor_active: bool) -> RecoveryDescriptor | None:
+    def recovery(self) -> RecoveryDescriptor | None:
+        """For an unowned journal, persist ordinary executor loss before advertising receipts."""
         record = self.load()
-        if record is None:
+        if (record is None or record.acknowledged or record.stopped is not None
+                or record.state not in ("received", "started")):
+            return None
+        if record.state == "started" and record.archive_task is None:
+            self.record_lost_executor()
             return None
         return RecoveryDescriptor(
             job_id=record.job_id,
             assignment_token=record.assignment_token,
-            state=record.state,
-            result_digest=record.result_digest,
-            stop_request_id=record.stopped.request_id if record.stopped else None,
-            archive_resume=record.archive_task is not None and record.state == "started",
-            executor_active=record.state == "started" and executor_active,
+            state="archive" if record.state == "started" else "received",
         )
 
     def validate_recovery(self, job_id: int, token: str) -> None:
@@ -83,44 +89,22 @@ class ExecutionState:
         if (record.job_id, record.assignment_token) != (job_id, token):
             raise ExecutionStateError("recovery response does not match the worker session")
 
-    def resume(self, *, executor_active: bool) -> AssignmentArguments:
-        """Rebind a live execution; only archive cleanup can resume after process loss."""
+    def resume_archive(self) -> AssignmentArguments:
+        """Rebuild only the frozen archive authorized by the controller."""
         record = self._required()
-        assignment = self.assignment
-        if assignment is not None and (
-            assignment.job_id,
-            assignment.flow_id,
-            assignment.assignment_token,
-            assignment.workspace,
-            assignment.generation,
-        ) != (record.job_id, record.flow_id, record.assignment_token,
-              record.selected_workspace, record.selected_generation):
-            raise ExecutionStateError("recovery response does not match the worker session")
-        # A live task may finish after Register but before the resume decision. Its durable
-        # result can rebind only with the original in-memory assignment, never after restart.
-        if (
-            assignment is not None
-            and record.terminal is not None
-            and record.state in {"succeeded", "failed"}
-            and not record.acknowledged
-            and record.stopped is None
-            and (record.terminal.job_id, record.terminal.assignment_token)
-            == (record.job_id, record.assignment_token)
-        ):
-            return assignment
-        if self.assignment is None or not executor_active:
-            if record.state != "started" or record.archive_task is None:
-                raise ExecutionStateError("serve resumed an assignment without a live executor")
-            if record.selected_workspace is None or record.selected_generation is None:
-                raise ExecutionStateError("archive recovery has no selected workspace identity")
-            self.assignment = AssignmentArguments(
-                job_id=record.job_id,
-                flow_id=record.flow_id,
-                assignment_token=record.assignment_token,
-                workspace=record.selected_workspace,
-                generation=record.selected_generation,
-                task=record.archive_task,
-            )
+        if (record.state != "started" or record.archive_task is None
+                or record.acknowledged or record.stopped is not None):
+            raise ExecutionStateError("archive recovery requires an interrupted archive")
+        if record.selected_workspace is None or record.selected_generation is None:
+            raise ExecutionStateError("archive recovery has no selected workspace identity")
+        self.assignment = AssignmentArguments(
+            job_id=record.job_id,
+            flow_id=record.flow_id,
+            assignment_token=record.assignment_token,
+            workspace=record.selected_workspace,
+            generation=record.selected_generation,
+            task=record.archive_task,
+        )
         return self.assignment
 
     def replay(self) -> TerminalPayload:
@@ -177,6 +161,8 @@ class ExecutionState:
                 self.assignment = assignment
                 return previous
             raise ExecutionStateError("cannot replace unacknowledged execution evidence")
+        if previous is not None and previous.writer_unconfirmed:
+            raise ExecutionStateError("cannot replace journal while process ownership is unknown")
         if previous is not None and previous.job_id == assignment.job_id and (
             previous.assignment_token == assignment.assignment_token
             or previous.state != "received"
@@ -230,6 +216,9 @@ class ExecutionState:
             receipt.execution_nonce,
         ):
             raise ExecutionStateError("stop receipt does not match owned execution")
+        if record.writer_unconfirmed:
+            raise ExecutionStateError("cannot confirm stop while process ownership is unknown")
+        record.writer_boot = None
         record.stopped = receipt
         record.acknowledged = False
         record.retire_after_ack = False
@@ -295,6 +284,7 @@ class ExecutionState:
         if record.state != "received":
             raise ExecutionStateError(f"cannot start journal in {record.state} state")
         record.state = "started"
+        record.writer_boot = host_boot_id() or "unknown"
         self._write(record)
         return record
 
@@ -309,8 +299,24 @@ class ExecutionState:
             db.execute("INSERT OR REPLACE INTO kv(key,value) VALUES(?,?)",
                        (f"job/{record.job_id}/invocation/{len(record.invocations)}", invocation.model_dump_json()))
 
+    def record_lost_executor(self) -> None:
+        """Report failure without claiming that the original process tree has stopped."""
+        record = self._required()
+        if record.state != "started" or record.archive_task is not None or record.stopped is not None:
+            raise ExecutionStateError("failure requires a lost ordinary executor")
+        record.writer_boot = record.writer_boot or host_boot_id() or "unknown"
+        self._finish(record, Failed(
+            job_id=record.job_id, assignment_token=record.assignment_token, error=LOST_EXECUTOR_ERROR,
+        ))
+
     def record_terminal(self, terminal: TerminalPayload) -> ExecutionRecord:
         record = self._required()
+        if record.writer_unconfirmed:
+            raise ExecutionStateError("cannot overwrite failure while process ownership is unknown")
+        record.writer_boot = None
+        return self._finish(record, terminal)
+
+    def _finish(self, record: ExecutionRecord, terminal: TerminalPayload) -> ExecutionRecord:
         if record.state not in ("started", "succeeded", "failed"):
             raise ExecutionStateError(f"cannot finish journal in {record.state} state")
         if (terminal.job_id, terminal.assignment_token) != (

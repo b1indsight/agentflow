@@ -22,11 +22,8 @@ from app.persistence.database import Repository, required, stored_job_kind
 from app.persistence.flows import FlowStore
 from app.persistence.results import RESOURCE_JOB_SQL
 
-# Proof that a job may have run, for unaliased jobs. A frozen archive may have started
-# deleting before its Started message reached serve.
-MAY_HAVE_EXECUTED_SQL = (
-    "(started_at IS NOT NULL OR dispatch_authorized_at IS NOT NULL OR (kind='archive' AND payload->'archive' IS NOT NULL))"
-)
+# Freezing input, including archive cleanup, precedes authorization to send.
+MAY_HAVE_EXECUTED_SQL = "(started_at IS NOT NULL OR dispatch_authorized_at IS NOT NULL)"
 
 # New live operations require the immutable assignment's exact current claim (unaliased jobs).
 # Historical terminal receipt replays are validated against their stored digest instead.
@@ -185,6 +182,17 @@ class JobStore(Repository):
     def get_job(self, job_id: int) -> Job | None:
         return self._db.one("SELECT * FROM jobs WHERE id=%s", (job_id,), row_factory=_JOB_ROW)
 
+    def worker_execution(self, job_id: int, worker: str, token: str, epoch: str) -> Job | None:
+        """Read the assignment for this session, including receipts after workspace release."""
+        with self._db.connection() as conn:
+            return conn.cursor(row_factory=kwargs_row(_job_for_read)).execute(
+                "SELECT * FROM jobs WHERE id=%s AND assigned_worker_id=%s AND assignment_token=%s"
+                " AND kind NOT IN ('inference','session_archive')"
+                " AND EXISTS (SELECT 1 FROM workers WHERE worker_id=jobs.assigned_worker_id"
+                " AND repository IS NULL AND connection_epoch=%s)",
+                (job_id, worker, token, epoch),
+            ).fetchone()
+
     def retire_preparation(self, job: Job) -> None:
         """Retire undispatched work under the caller's workflow/job locks, without an inbox."""
         now = self._db.now()
@@ -317,8 +325,8 @@ class JobStore(Repository):
                 (state, now, now, state, job_id, JobState.RUNNING),
             )
             if completed is not None:
-                # Unstarted control outcomes are preparation failures or explicit
-                # request-validation refusals, neither of which has a worker journal.
+                # A failed redelivery already has a durable stop fencing any
+                # received journal before we clear the unstarted assignment.
                 # A worker terminal proves exit; a started control failure does not.
                 tx.exec(
                     CLEAR_WORKER_SLOT_SQL

@@ -125,7 +125,7 @@ def server_callbacks(runtime, worker_id, epoch):
     )
 
 
-def recovery_registration(store, job, recovery: RecoveryDescriptor | None) -> Register:
+def recovery_registration(store, job, recovery: RecoveryDescriptor | None = None) -> Register:
     """Report the same concrete locations and binding selected by the real repository."""
     items = []
     for workspace in store.workers.list_workspaces(job.assigned_worker_id):

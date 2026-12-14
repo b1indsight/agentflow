@@ -25,15 +25,16 @@ from app.contracts.protocol import (
     ExecuteResult,
     ExecutionIdentity,
     ExecutionStopped,
+    FlowReceipt,
     FlowToolResponse,
     Heartbeat,
     HistoricalArchiveResult,
     InitialTaskResult,
     Inventory,
     InventoryPage,
+    MissingExecution,
     ProtocolError,
     ProvisionResult,
-    RecoveryRejected,
     Register,
     Registered,
     RepositoryDemand,
@@ -41,6 +42,7 @@ from app.contracts.protocol import (
     Started,
     StopAccepted,
     StopExecution,
+    StopFence,
     StopResult,
     Succeeded,
     SyncSkills,
@@ -65,7 +67,7 @@ from app.contracts.validation import RejectedMessage
 from app.domain.inference_models import InferenceCapability
 from app.domain.models import WorkspaceInventory
 from app.inference.transport import WorkerInferenceCallbacks
-from app.worker.execution.lifecycle import WorkerProtocolError
+from app.worker.execution.lifecycle import UnconfirmedWriter, WorkerProtocolError
 from app.worker.execution.workspaces import RepositoryProvisionError
 
 if TYPE_CHECKING:
@@ -110,7 +112,6 @@ class WorkerStateCallbacks:
         self.on_ready = on_ready
         self.inference = inference
         self.inference_callbacks = inference_callbacks
-        self.register: Register | None = None
         self.ready = False
         self.expected_result: dict[int, AcceptResultRequest] = {}
         self.expected_stop: dict[int, AcceptStop] = {}
@@ -120,9 +121,7 @@ class WorkerStateCallbacks:
         self._stopped: dict[int, StopResult] = {}
         self._stops: dict[int, tuple[StopExecution, asyncio.Task[ExecutionStopped]]] = {}
         self._pages: deque[InventoryPage] = deque()
-        self._authorized: set[int] = set()
         self._observing = False
-        self._heartbeat_started = False
         self._inventory_dirty = False
         self._unmatched_error_logged = False
         self._recovery_required = False
@@ -134,7 +133,6 @@ class WorkerStateCallbacks:
         if self.runtime.settings.execute:
             routes.register("worker.execute", ExecuteRequest, self.on_execute)
             routes.register("worker.stop", StopExecution, self.on_stop)
-            routes.register("worker.reject_recovery", RecoveryRejected, self.on_reject)
             routes.register("worker.provision", RepositoryDemand, self.on_provision)
             routes.register("worker.sync_skills", SyncSkills, self.on_sync_skills)
         routes.configure(
@@ -175,10 +173,25 @@ class WorkerStateCallbacks:
             raise WorkerProtocolError("critical protocol payload rejected; recovery required")
 
     async def on_opened(self) -> None:
+        unconfirmed_writers = []
+        receipts = []
+        recoveries = []
         for flow_id, execution in list(self.runtime.executions.items()):
             execution.state.reconcile_acknowledgement()
-            if execution.state.load() is None:
+            recovery = execution.recovery()
+            if recovery is not None:
+                recoveries.append(recovery)
+                continue
+            record = execution.state.load()
+            if record is None:
                 self.runtime.executions.pop(flow_id)
+                continue
+            if record.writer_unconfirmed:
+                unconfirmed_writers.append(flow_id)
+            if not record.acknowledged and (record.stopped is not None or record.state in ("succeeded", "failed")):
+                receipts.append(FlowReceipt(
+                    flow_id=flow_id, job_id=record.job_id, assignment_token=record.assignment_token,
+                ))
         if not self.runtime.settings.execute:
             # The protocol requires one stable default workspace even without a repository root.
             inventory = [WorkspaceInventory(workspace="0" * 32, repository=None, generation=1, flow_id=None)]
@@ -188,30 +201,26 @@ class WorkerStateCallbacks:
             repo_limit = self.runtime.settings.worker_repo_workspace_limit
         coding_agent = self.runtime.registered_coding_agent
         allowed_agents = self.runtime.registered_allowed_agents
-        recoveries = []
-        for execution in self.runtime.executions.values():
-            recovery = execution.recovery()
-            record = execution.state.load()
-            if recovery is not None and record is not None and not record.acknowledged:
-                recoveries.append(recovery)
-        # All concrete targets must be registered before any recovery can authorize work.
+        # Register all concrete targets before requesting archive restarts.
         # Inventory and journal ordering are independent and may span several pages.
         for start in range(0, len(inventory), MAX_PAYLOAD_ITEMS):
             self._pages.append(InventoryPage(
                 inventory=inventory[start:start + MAX_PAYLOAD_ITEMS],
                 recoveries=[], inventory_complete=False,
             ))
-        # The receiver processes a page's inventory before its recovery descriptors.
-        self._pages[-1].recoveries = recoveries[:MAX_PAYLOAD_ITEMS]
-        for start in range(MAX_PAYLOAD_ITEMS, len(recoveries), MAX_PAYLOAD_ITEMS):
-            self._pages.append(InventoryPage(
-                inventory=[],
-                recoveries=recoveries[start:start + MAX_PAYLOAD_ITEMS],
-                inventory_complete=False,
-            ))
+        # The last workspace page can also carry the first batch of journal evidence.
+        count = max(len(recoveries), len(receipts), len(unconfirmed_writers))
+        for start in range(0, count, MAX_PAYLOAD_ITEMS):
+            if start:
+                self._pages.append(InventoryPage(inventory=[], recoveries=[], inventory_complete=False))
+            page = self._pages[-1]
+            batch = slice(start, start + MAX_PAYLOAD_ITEMS)
+            page.recoveries = recoveries[batch]
+            page.receipts = receipts[batch]
+            page.unconfirmed_writers = unconfirmed_writers[batch]
         self._pages[-1].inventory_complete = True
         default = next(item for item in inventory if item.repository is None)
-        self.register = Register(
+        register = Register(
             **message_header(None),
             control="register",
             worker_id=self.worker_id,
@@ -222,9 +231,9 @@ class WorkerStateCallbacks:
             allowed_coding_agents=list(allowed_agents) if allowed_agents is not None else None,
             inference=self.inference,
             payload=[],
-            **self._pages.popleft().model_dump(),
+            **self._pages[0].model_dump(),
         )
-        await self.session.send(self.register)
+        await self.session.send(register)
         self.session.start()
 
     def _bind_epoch(self, epoch: str) -> None:
@@ -256,32 +265,32 @@ class WorkerStateCallbacks:
             if self.ready:
                 raise WorkerProtocolError("unexpected registration decision")
             self._bind_epoch(epoch)
-            for recovery in message.recoveries:
-                execution = self.runtime.execution_for(recovery.job_id, recovery.assignment_token)
-                execution.state.validate_recovery(recovery.job_id, recovery.assignment_token)
-                if recovery.action == "resume":
-                    execution.resume(recovery)
-                self._authorized.add(recovery.job_id)
-            if not self._heartbeat_started:
+            page = self._pages.popleft()
+            if message.ready != page.inventory_complete:
+                raise WorkerProtocolError("registration reply does not match the inventory page")
+            allowed = {
+                (item.job_id, item.assignment_token): "resume" if item.state == "archive" else "reject"
+                for item in page.recoveries
+            }
+            for decision in message.recoveries:
+                if allowed.pop((decision.job_id, decision.assignment_token), None) != decision.action:
+                    raise WorkerProtocolError("unexpected recovery decision")
+            for decision in message.recoveries:
+                self.runtime.execution_for(decision.job_id, decision.assignment_token).apply_recovery(decision)
+            if message.ready:
                 self.session.periodic(message.heartbeat_interval, self.heartbeat)
-                self._heartbeat_started = True
                 if self.runtime.settings.execute:
                     self._observe_execution()
-            await self.flush_execution()
-            if message.ready:
-                if self._pages:
-                    raise WorkerProtocolError("registration completed before all inventory pages")
                 self.ready = True
+                await self.flush_execution()
                 self.on_ready(True)
                 if self._inventory_dirty:
                     await self.report_inventory()
                 logger.bind(event="worker_connected", reason_code="ok", worker_id=self.worker_id).info("")
             else:
-                if not self._pages:
-                    raise WorkerProtocolError("unexpected inventory page request")
                 await self.session.send(Inventory(
                     **message_header(epoch), control="inventory", payload=[],
-                    **self._pages.popleft().model_dump(),
+                    **self._pages[0].model_dump(),
                 ))
 
     def on_closed(self) -> None:
@@ -306,33 +315,42 @@ class WorkerStateCallbacks:
 
     async def flush_execution(self) -> None:
         """Deliver only completed work; a slow stop never blocks another workspace's driver."""
-        for job_id, (call, task) in list(self._stops.items()):
+        for job_id, (_, task) in list(self._stops.items()):
             if task.done() and job_id not in self.expected_stop:
-                receipt = task.result()
-                identity = stop_receipt_id(receipt)
-                expected = AcceptStop(
-                    **call_header(accept_stop_id(identity)), method="server.accept_stop",
-                    arguments=AcceptStopArguments(**call.arguments.model_dump(), receipt_id=identity),
-                )
-                self.expected_stop[job_id] = expected
-                self.routes.expect_reply(expected, StopAccepted, self.on_accept_stop)
-                stopped = StopResult(
-                    **result_header(call.message_id, identity), method="worker.stop", result=receipt,
-                )
-                self._stopped[job_id] = stopped
-                await self._send_payload(stopped, expected)
+                await self._send_stopped(task.result())
+        if not self.ready:
+            return
         for execution in list(self.runtime.executions.values()):
-            terminal = execution.result_for_registration()
-            if (terminal is not None and terminal.job_id in self._authorized
-                    and terminal.job_id not in self.expected_result
-                    and terminal.job_id not in self._stops):
-                await self.send_terminal(terminal)
+            receipt = execution.pending_receipt()
+            if receipt is None or receipt.job_id in self._stops:
+                continue
+            if isinstance(receipt, ExecutionStopped):
+                if receipt.job_id not in self.expected_stop:
+                    await self._send_stopped(receipt)
+            elif receipt.job_id not in self.expected_result:
+                await self.send_terminal(receipt)
+
+    async def _send_stopped(self, receipt: ExecutionStopped) -> None:
+        """Rebuild the original stop exchange from the durable receipt on any connection."""
+        identity = stop_receipt_id(receipt)
+        fence = StopFence(**receipt.model_dump(exclude={"execution_nonce"}))
+        expected = AcceptStop(
+            **call_header(accept_stop_id(identity)), method="server.accept_stop",
+            arguments=AcceptStopArguments(**fence.model_dump(), receipt_id=identity),
+        )
+        self.expected_stop[receipt.job_id] = expected
+        self.routes.expect_reply(expected, StopAccepted, self.on_accept_stop)
+        stopped = StopResult(
+            **result_header(stop_call_id(fence), identity), method="worker.stop", result=receipt,
+        )
+        self._stopped[receipt.job_id] = stopped
+        await self._send_payload(stopped, expected)
 
     def heartbeat(self) -> list[WorkerMessageUnion]:
         messages: list[WorkerMessageUnion] = []
         for execution in self.runtime.executions.values():
             assignment = execution.lease()
-            if assignment is not None and assignment.job_id in self._authorized:
+            if self.ready and assignment is not None:
                 messages.append(Heartbeat(
                     **message_header(self.session.epoch), control="heartbeat", payload=[],
                     job_id=assignment.job_id, assignment_token=assignment.assignment_token,
@@ -348,12 +366,22 @@ class WorkerStateCallbacks:
             arguments.job_id, arguments.assignment_token
         ):
             raise WorkerProtocolError("assignment has no authorized execution identity")
-        execution = self.runtime.receive(arguments)
+        try:
+            execution = self.runtime.receive(arguments)
+        except UnconfirmedWriter:
+            # Withhold Started and leave the server's per-job timeout in charge.
+            logger.warning("job {} waiting for previous workspace writers to exit", arguments.job_id)
+            return
         record = execution.state.load()
         assert record is not None
-        if record.state != "received":
-            if not record.acknowledged:
-                self._authorized.add(arguments.job_id)
+        if record.state != "received" or record.acknowledged or record.stopped is not None:
+            if execution.lease() is not None:
+                # Started may have been lost. Confirm the live executor without relaunching it.
+                await self.session.send(Heartbeat(
+                    **message_header(self.session.epoch), control="heartbeat", payload=[],
+                    job_id=arguments.job_id, assignment_token=arguments.assignment_token,
+                ))
+            elif not record.acknowledged:
                 await self.flush_execution()
             return  # Duplicate delivery never starts a second agent or rewrites the journal.
         if not self._skills_known:
@@ -375,19 +403,8 @@ class WorkerStateCallbacks:
         except BaseException:
             self._started.pop(arguments.job_id, None)
             raise
-        self._authorized.add(arguments.job_id)
         execution.start()
         self._observe_execution()
-
-    async def on_reject(self, call: RecoveryRejected, message: ServerMessageUnion) -> None:
-        assert self.register is not None
-        if self.ready or call.arguments.register_message_id != self.register.message_id:
-            raise WorkerProtocolError("recovery rejection belongs to another registration")
-        execution = self.runtime.execution_for(call.arguments.job_id)
-        await execution.reject_recovery(call.arguments.job_id)
-        expected = self.expected_result.pop(call.arguments.job_id, None)
-        if expected is not None:
-            self.routes.forget_reply(expected.message_id)
 
     async def on_accept_result(self, reply: AcceptResultResponse, message: ServerMessageUnion) -> None:
         expected = self.expected_result.get(reply.result.job_id)
@@ -415,12 +432,21 @@ class WorkerStateCallbacks:
             raise WorkerProtocolError("stop invocation identity does not match its fence")
         assert message.connection_epoch is not None
         self._bind_epoch(message.connection_epoch)
-        execution = self.runtime.lookup_execution(call.arguments.job_id, call.arguments.assignment_token)
-        if execution is None:
-            receipt = self.runtime.missing_stop(call.arguments)
+        try:
+            execution = self.runtime.stop_target(call.arguments)
+        except UnconfirmedWriter:
+            logger.warning("stop {} waiting for previous workspace writers to exit", call.arguments.request_id)
+            return
+        if isinstance(execution, MissingExecution):
+            receipt = execution
             await self._send_payload(StopResult(
                 **result_header(call.message_id, stop_receipt_id(receipt)), method="worker.stop", result=receipt,
             ))
+            return
+        pending = self.expected_stop.get(call.arguments.job_id)
+        if pending is not None:
+            if pending.arguments.model_dump(exclude={"receipt_id"}) != call.arguments.model_dump():
+                raise WorkerProtocolError("stop conflicts with pending receipt")
             return
         previous = self._stops.get(call.arguments.job_id)
         if previous is not None:
@@ -465,7 +491,6 @@ class WorkerStateCallbacks:
             self._stops.pop(job_id, None)
         self._started.pop(job_id, None)
         self._terminal.pop(job_id, None)
-        self._authorized.discard(job_id)
         self._remember_acceptance(reply)
 
     def _remember_acceptance(self, reply: AcceptResultResponse | StopAccepted) -> None:

@@ -19,11 +19,11 @@ CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 
 CREATE TABLE executions (
     flow_id INTEGER PRIMARY KEY, job_id INTEGER NOT NULL, assignment_token TEXT NOT NULL,
-    state TEXT NOT NULL, result_digest TEXT, terminal TEXT, revision_phase TEXT,
+    state TEXT NOT NULL, result_digest TEXT, terminal TEXT, acknowledged_terminal TEXT, revision_phase TEXT,
     fallback_consumed INTEGER NOT NULL, invocations TEXT NOT NULL, archive_task TEXT,
     root_identity TEXT NOT NULL, acknowledged INTEGER NOT NULL, retire_after_ack INTEGER NOT NULL,
     cleanup_verified INTEGER NOT NULL, workspace TEXT, selected_repository TEXT,
-    selected_workspace TEXT, selected_generation INTEGER, execution_nonce TEXT, stopped TEXT,
+    selected_workspace TEXT, selected_generation INTEGER, execution_nonce TEXT, stopped TEXT, writer_boot TEXT,
     version INTEGER NOT NULL, coding_agent TEXT, deleted INTEGER NOT NULL DEFAULT 0 CHECK (deleted IN (0, 1))
 );
 
@@ -82,6 +82,7 @@ Flow 3 的 Job 5 已开始，结果尚未产生，ACK 标记为 0。下面按列
   "state": "started",
   "result_digest": null,
   "terminal": null,
+  "acknowledged_terminal": null,
   "revision_phase": null,
   "fallback_consumed": 0,
   "invocations": "[]",
@@ -96,11 +97,16 @@ Flow 3 的 Job 5 已开始，结果尚未产生，ACK 标记为 0。下面按列
   "selected_generation": 1,
   "execution_nonce": "27679d5aa01d4a78b49943a51ed06ec0",
   "stopped": null,
+  "writer_boot": "237834cb82b54a038b77456b879b7441",
   "version": 5,
   "coding_agent": null,
   "deleted": 0
 }
 ```
+
+SQLite 格式 v5 在启动执行时保存主机启动标识 `writer_boot`。正常返回或确认停止时清空。执行器丢失时，失败结果和 ACK 都保留这个标识。Linux 读取内核 boot ID，macOS 读取 boot session UUID。当前标识和保存值均有效且不同时，可以确认原主机上的旧进程已退出。保存值为 `unknown` 或当前值不可用时继续保留占用，需人工核查。
+
+首次打开 v3 或 v4 数据库时，Worker 自动升级。旧日志中未确认停止的 `started` 和执行器丢失失败记录没有原启动标识，升级时以当时的启动标识为基准。从旧 JSON 导入的启动日志缺少标识时，Worker 记录执行器丢失时的主机启动标识。只有取得基准之后发生的主机重启才能提供退出证据。[迁移测试](../../tests/test_worker_sqlite.py)
 
 ### file_links · 一个已注册文件
 
