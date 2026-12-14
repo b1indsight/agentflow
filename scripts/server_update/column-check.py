@@ -24,7 +24,7 @@ Column = tuple[str, str]
 def snapshot() -> dict:
     """Read live schema declarations and column metadata without initializing the database."""
     from app.controler.config import ServerSettings
-    from app.persistence.database import Database, required
+    from app.persistence.database import Database
     from app.persistence.schema import SCHEMAS
 
     database = Database(ServerSettings.model_validate({}).database_url)
@@ -33,10 +33,12 @@ def snapshot() -> dict:
             connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             connection.execute("SET LOCAL statement_timeout='10s'")
             connection.execute("SET LOCAL lock_timeout='3s'")
+            # The live image may predate the host script and its persistence helpers.
+            schema = connection.execute("SELECT current_schema() AS name").fetchone()
+            if not schema or not schema["name"]:
+                raise RuntimeError("No current schema for column inspection")
             return {
-                "name": required(connection.execute("SELECT current_schema() AS name").fetchone())[
-                    "name"
-                ],
+                "name": schema["name"],
                 "statements": list(SCHEMAS),
                 "columns": connection.execute(
                     'SELECT c.relname AS "table",a.attname AS "column",'
