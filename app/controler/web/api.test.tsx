@@ -31,6 +31,7 @@ test("Flow events revalidate only the open detail and ready restores snapshots",
   let open: number | null = 42;
   let snapshots = 0;
   const statuses: number[] = [];
+  const jobs: number[] = [];
   const reads: string[] = [];
   t.mock.method(globalThis, "fetch", async (url: URL) => {
     reads.push(url.pathname + url.search);
@@ -39,6 +40,7 @@ test("Flow events revalidate only the open detail and ready restores snapshots",
   const events = subscribeFlowEvents({
     openFlowId: () => open,
     refreshList: () => snapshots++,
+    onJobFinished: (id) => jobs.push(id),
     refreshDetail: () => {
       void getFlow(open!, undefined, false);
     },
@@ -53,7 +55,9 @@ test("Flow events revalidate only the open detail and ready restores snapshots",
   send("flow.status.v1", 7, { status: { lifecycle: "blocked" } });
   assert.deepEqual(statuses, [7]);
   assert.deepEqual(reads, []);
-  send("flow.job.finished.v2", 42, { status: null });
+  send("flow.job.finished.v2", 42, { job_id: 5, status: null });
+  send("flow.job.finished.v2", 7, { job_id: 6, status: null });
+  assert.deepEqual(jobs, [5]);
   open = 7;
   send("flow.detail.v1", 42, {});
   send("flow.detail.v1", 7, {});

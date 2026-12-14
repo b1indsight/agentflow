@@ -413,7 +413,7 @@ async def test_usage_stream_scopes_snapshots_to_current_attempt_and_live_windows
     async def snapshot(attempt_id):
         async with aclosing(usage_frames(service, flow.id, attempt_id, expires)) as stream:
             frame = await anext(stream)
-            assert frame.startswith("retry: 60000\nevent: agent.usage.v1\ndata: ")
+            assert frame.startswith("event: agent.usage.v1\ndata: ")
             return json.loads(frame.split("data: ")[1])
 
     assert await snapshot(attempt.id + 1) == []

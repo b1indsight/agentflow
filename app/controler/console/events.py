@@ -99,7 +99,7 @@ class FlowEventStream:
 async def usage_frames(
     conversations: ConversationService, flow_id: int, attempt_id: int, expires_at: int,
 ) -> AsyncGenerator[str]:
-    """Release the HTTP connection between samples using EventSource's retry interval."""
+    """Send one snapshot for the open attempt after a job completes or the detail opens."""
     if time() >= expires_at:
         return
     try:
@@ -112,4 +112,4 @@ async def usage_frames(
     now = time()
     if now < expires_at:
         data = [window.model_dump() for window in windows if window.resets_at > now]
-        yield f"retry: 60000\nevent: agent.usage.v1\ndata: {json.dumps(data)}\n\n"
+        yield f"event: agent.usage.v1\ndata: {json.dumps(data)}\n\n"

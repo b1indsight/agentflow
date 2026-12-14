@@ -14,7 +14,13 @@ function duration(minutes: number) {
 }
 
 /** Mounted per attempt so a replacement agent never inherits the previous quota. */
-export function AgentUsage({ flow }: { flow: FlowDetail }) {
+export function AgentUsage({
+  flow,
+  lastFinishedJob,
+}: {
+  flow: FlowDetail;
+  lastFinishedJob: number | null;
+}) {
   const {
     id,
     current_attempt_id: attempt,
@@ -26,36 +32,31 @@ export function AgentUsage({ flow }: { flow: FlowDetail }) {
     const events = new EventSource(
       `/api/flows/${id}/agent-usage?attempt_id=${attempt}`,
     );
-    let expiry: number | undefined;
+    // EventSource reconnects after EOF unless the client explicitly closes it.
     events.addEventListener("agent.usage.v1", (event: MessageEvent<string>) => {
-      const snapshot: UsageWindow[] = JSON.parse(event.data);
-      // Drop each window at reset, and the entire snapshot after two missed updates.
-      const stale = Date.now() + 120_000;
-      const update = () => {
-        const now = Date.now();
-        const live = snapshot.filter(
-          (w) => now < stale && now < w.resets_at * 1000,
-        );
-        setWindows(live);
-        if (live.length) {
-          const next = Math.min(stale, ...live.map((w) => w.resets_at * 1000));
-          expiry = window.setTimeout(update, next - now);
-        }
-      };
-      window.clearTimeout(expiry);
-      update();
+      events.close();
+      setWindows(JSON.parse(event.data));
     });
     events.onerror = () => {
-      if (events.readyState === EventSource.CLOSED) {
-        window.clearTimeout(expiry);
-        setWindows([]);
-      }
-    };
-    return () => {
-      window.clearTimeout(expiry);
       events.close();
+      setWindows([]);
     };
-  }, [id, attempt, agent]);
+    return () => events.close();
+  }, [id, attempt, agent, lastFinishedJob]);
+
+  useEffect(() => {
+    if (!windows.length) return;
+    const next = Math.min(...windows.map((w) => w.resets_at * 1000));
+    const expiry = window.setTimeout(
+      () => {
+        setWindows((current) =>
+          current.filter((w) => w.resets_at * 1000 > Date.now()),
+        );
+      },
+      Math.min(next - Date.now(), 2_147_483_647),
+    );
+    return () => window.clearTimeout(expiry);
+  }, [windows]);
 
   if (!agent) return null;
   return (

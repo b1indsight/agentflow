@@ -394,11 +394,13 @@ export function subscribeFlowEvents({
   openFlowId,
   refreshList,
   refreshDetail,
+  onJobFinished,
   applyStatus,
 }: {
   openFlowId: () => number | null;
   refreshList: () => void;
   refreshDetail: () => void;
+  onJobFinished: (jobId: number) => void;
   applyStatus: (id: number, status: FlowStatus) => void;
 }) {
   const events = new EventSource("/api/flow-events");
@@ -420,9 +422,15 @@ export function subscribeFlowEvents({
       payload,
     }: {
       flow_id: number;
-      payload: { status?: FlowStatus | null };
+      payload: { status: FlowStatus | null; job_id?: number };
     } = JSON.parse(event.data);
     if (payload.status) applyStatus(flow_id, payload.status);
+    if (
+      event.type === "flow.job.finished.v2" &&
+      flow_id === openFlowId() &&
+      payload.job_id !== undefined
+    )
+      onJobFinished(payload.job_id);
   };
   events.addEventListener("flow.status.v1", changed);
   events.addEventListener("flow.job.finished.v2", changed);
