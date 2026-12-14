@@ -13,10 +13,8 @@ from app.contracts.conversation import HistoryPage, HistoryQuery
 from app.contracts.protocol import (
     AskResult,
     AskTask,
-    AssignmentSecret,
     CodingResult,
     CodingTask,
-    PushSecret,
     StopFence,
     WorkspaceInitTask,
 )
@@ -24,6 +22,7 @@ from app.domain.delivery_models import PreparedDelivery
 from app.domain.models import (
     CodingExecutionResult,
     CodingOutput,
+    PushCapability,
     SessionUnavailable,
     VcsKind,
 )
@@ -107,14 +106,12 @@ class RecordingToolCaller:
         return PreparedDelivery(head_sha="abc", delivery_version=1)
 
 
-def assignment_secret() -> AssignmentSecret:
-    return AssignmentSecret(
-        push=PushSecret(
-            token=SecretStr("push-token"),
-            repository="owner/repo",
-            expires_at=datetime.now(UTC) + timedelta(hours=1),
-            bot_login="agentflow[bot]", bot_user_id=7654321,
-        )
+def assignment_secret() -> PushCapability:
+    return PushCapability(
+        token=SecretStr("push-token"),
+        repository="owner/repo",
+        expires_at=datetime.now(UTC) + timedelta(hours=1),
+        bot_login="agentflow[bot]", bot_user_id=7654321,
     )
 
 
@@ -354,7 +351,7 @@ async def test_initial_correction_does_not_cross_execution_authority(
                 journal.assignment = None
             elif boundary == "capability-expired":
                 # The adapter call may consume the remaining lifetime of the frozen capability.
-                clock.return_value = secret.push.expires_at + timedelta(seconds=1)
+                clock.return_value = secret.expires_at + timedelta(seconds=1)
             return result
 
         async def resume(self, session_id, prompt, **kwargs):
@@ -387,9 +384,9 @@ async def test_initial_preparation_failure_does_not_start_agent_or_expose_token(
 ):
     secret = assignment_secret()
     if problem == "expired":
-        secret.push.expires_at = datetime.now(UTC) - timedelta(seconds=1)
+        secret = secret.model_copy(update={"expires_at": datetime.now(UTC) - timedelta(seconds=1)})
     elif problem == "mismatch":
-        secret.push.repository = "another/repo"
+        secret = secret.model_copy(update={"repository": "another/repo"})
     elif problem == "missing-gh":
         monkeypatch.setattr("app.worker.execution.credentials.shutil.which", lambda *_args, **_kwargs: None)
     else:
@@ -428,9 +425,9 @@ async def test_initial_resumes_unfinished_work_with_new_credentials_after_25_hou
     secret = assignment_secret()
     clock = Mock(return_value=datetime.now(UTC))
     monkeypatch.setattr("app.worker.execution.executor.utcnow", clock)
-    late = secret.push.expires_at + timedelta(hours=24)
-    renewed = secret.push.model_copy(update={"token": SecretStr("renewed-token"),
-                                              "expires_at": late + timedelta(hours=1)})
+    late = secret.expires_at + timedelta(hours=24)
+    renewed = secret.model_copy(update={"token": SecretStr("renewed-token"),
+                                        "expires_at": late + timedelta(hours=1)})
 
     async def check_helper(environment, expected):
         filled = await asyncio.to_thread(
@@ -452,7 +449,7 @@ async def test_initial_resumes_unfinished_work_with_new_credentials_after_25_hou
         async def start(self, task, cwd, *, output_schema=None, context=None, model=None,
                         effort=None, max_output_bytes=None):
             self.started.append((task, cwd))
-            assert context.github.token == secret.push.token
+            assert context.github.token == secret.token
             clock.return_value = late
             _git("checkout", "-b", "flow/issue-8", cwd=cwd)
             (cwd / "README.md").write_text("implemented\n")
@@ -560,7 +557,7 @@ async def test_stop_preserves_edits_until_next_initial_prepares_new_generation(
     assert (repo / "README.md").read_text() == "stopped tracked edit"
     assert (repo / "untracked").read_text() == "stopped untracked edit"
 
-    newer = await pool.claim("owner/repo", received.flow_id, binding.slot_id, binding.generation + 1,
+    newer = await pool.claim("owner/repo", received.flow_id, binding.workspace, binding.generation + 1,
                              base_branch="main", remote="origin", push_token=None)
     assert newer.generation == binding.generation + 1 and pool.path(newer) == repo
     assert (repo / "README.md").read_text() == "base\n"
@@ -582,7 +579,7 @@ async def test_ask_short_circuits_without_candidates_and_rejects_workspace_edits
     journal_short = ExecutionState(tmp_path / "short-state", flow_id=journal.assignment.flow_id)
     journal_short.record_received(_assignment(
         flow_id=journal.assignment.flow_id, job_id=10,
-        workspace=binding.slot_id, generation=binding.generation,
+        workspace=binding.workspace, generation=binding.generation,
     ).model_copy(update={"assignment_token": "ask-short", "task": ask_short, "secret": None}))
     journal_short.record_started()
     executor = WorkerExecutor(tmp_path, idle_agent, worker_id="worker-1", state=journal_short, workspaces=pool)
@@ -598,7 +595,7 @@ async def test_ask_short_circuits_without_candidates_and_rejects_workspace_edits
     journal_dirty = ExecutionState(tmp_path / "dirty-state", flow_id=journal.assignment.flow_id)
     journal_dirty.record_received(_assignment(
         flow_id=journal.assignment.flow_id, job_id=11,
-        workspace=binding.slot_id, generation=binding.generation,
+        workspace=binding.workspace, generation=binding.generation,
     ).model_copy(update={"assignment_token": "ask-dirty", "task": ask_named, "secret": None}))
     journal_dirty.record_started()
     dirty_executor = WorkerExecutor(tmp_path, DirtyAskAgent(), worker_id="worker-1", state=journal_dirty, workspaces=pool)

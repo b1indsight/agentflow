@@ -89,7 +89,6 @@ async def record_create_push_capability(installation: Installation, full_name: s
     record_call(Repository(installation, full_name), "create_push_capability")
     return PushCapability(
         token=SecretStr("push-token"), repository=full_name,
-        permissions={"contents": "write"},
         expires_at=datetime.now(UTC) + timedelta(minutes=10),
         bot_login=installation.app.bot_login, bot_user_id=7654321,
     )

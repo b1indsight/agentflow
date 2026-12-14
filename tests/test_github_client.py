@@ -184,7 +184,6 @@ def test_push_capability_never_represents_or_serializes_secret() -> None:
     capability = PushCapability(
         token=SecretStr(token),
         repository="octo/repo",
-        permissions={"contents": "write"},
         expires_at=datetime(2026, 9, 5, 10, tzinfo=UTC),
         bot_login="agentflow[bot]", bot_user_id=7654321,
     )
@@ -451,7 +450,6 @@ async def test_creates_repository_scoped_contents_push_capability(
     capability = await github.installation(42).create_push_capability("octo/repo")
 
     assert capability.repository == "octo/repo"
-    assert capability.permissions == permissions
     assert capability.expires_at == datetime(2026, 9, 5, 11, 30, tzinfo=UTC)
     assert capability.token.get_secret_value() == "ghs_scoped"
     assert (capability.bot_login, capability.bot_user_id) == ("agentflow-bot[bot]", 7654321)

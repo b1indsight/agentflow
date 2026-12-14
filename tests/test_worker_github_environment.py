@@ -4,14 +4,13 @@ import asyncio
 import os
 import subprocess
 import sys
-from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 from pydantic import SecretStr
 
-from app.domain.models import CodingExecutionContext, GitHubCapability
+from app.domain.models import CodingExecutionContext, PushCapability
 from app.worker.codex import CodexAgent
 from app.worker.execution.credentials import (
     git_credential_environment,
@@ -22,9 +21,12 @@ from app.worker.execution.vcs import VcsVerificationError
 from tests.fakes import FakeProcess
 
 
-def capability(token: str = "current-bot-secret") -> GitHubCapability:
-    return GitHubCapability(SecretStr(token), "owner/repo",
-                            datetime.now(UTC) + timedelta(minutes=5), "agentflow[bot]", 7654321)
+def capability(token: str = "current-bot-secret") -> PushCapability:
+    return PushCapability(
+        token=SecretStr(token), repository="owner/repo",
+        expires_at=datetime.now(UTC) + timedelta(minutes=5),
+        bot_login="agentflow[bot]", bot_user_id=7654321,
+    )
 
 
 def test_git_uses_assignment_even_with_a_personal_helper(tmp_path):
@@ -120,7 +122,7 @@ async def test_expired_wrapper_refuses_to_exec_and_cancel_reaps_before_cleanup(t
     gh.write_text("#!/bin/sh\nprintf 'must not execute'\n")
     gh.chmod(0o700)
     monkeypatch.setenv("PATH", f"{binaries}{os.pathsep}{os.environ['PATH']}")
-    expired = replace(capability(), expires_at=datetime.now(UTC) - timedelta(seconds=1))
+    expired = capability().model_copy(update={"expires_at": datetime.now(UTC) - timedelta(seconds=1)})
     with pytest.raises(VcsVerificationError, match="expired"):
         github_environment(expired, tmp_path, os.environ)
     env = github_environment(capability(), tmp_path, os.environ)

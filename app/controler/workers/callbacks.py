@@ -57,12 +57,12 @@ from app.contracts.protocol import (
 from app.contracts.receipts import decode_result_inbox
 from app.contracts.result_models import ResultPending
 from app.contracts.validation import HeartbeatHeaders, RejectedMessage
-from app.controler.workers.dispatch_queue import DispatchQueue, Execution, WorkerJobCall
+from app.controler.workers.dispatch_queue import DispatchQueue, Execution, SessionArchiveCall
 from app.controler.workers.inference import WorkerInferenceSlot
 from app.controler.workers.provisioning import WorkspaceProvisioning
 from app.controler.workers.registration import WorkerRegistration
 from app.controler.workers.replies import CriticalReplies
-from app.controler.workers.worker_jobs import WorkerJobSource
+from app.controler.workers.session_archives import SessionArchives
 from app.controler.workflow.coordinator import JobCoordinator
 from app.controler.workflow.preparation import PreparationStale
 from app.controler.workflow.results import ResultApplication
@@ -70,8 +70,8 @@ from app.domain.models import Job, JobKind, JobState
 from app.persistence.assignments import AssignmentStore
 from app.persistence.database import Database
 from app.persistence.jobs import JobStore
+from app.persistence.session_archives import SessionArchiveStore
 from app.persistence.stops import StopIntent, StopStore
-from app.persistence.worker_jobs import WorkerJobStore
 from app.telemetry.metrics import Metrics
 
 
@@ -137,8 +137,8 @@ class ServerCallbacks:
             self.register, self.epoch, self.database, self.results, self.dispatch, routes, self._send,
             self.session.send, self.blocked_inference_flows,
         )
-        self.worker_jobs = WorkerJobSource(
-            WorkerJobStore(self.database), self.worker_id, self.epoch, self.dispatch, routes,
+        self.session_archives = SessionArchives(
+            SessionArchiveStore(self.database), self.worker_id, self.epoch, self.dispatch, routes,
             lambda: self.registered and self.register.execute, self._send,
         )
         self.inference_slot.bind(lambda: self.registered)
@@ -286,8 +286,8 @@ class ServerCallbacks:
             await self.provisioning.poll()
         now = asyncio.get_running_loop().time()
         until = now + self.poll_interval
-        if self.worker_jobs.reply_deadline is not None:
-            until = min(until, self.worker_jobs.reply_deadline)
+        if self.session_archives.reply_deadline is not None:
+            until = min(until, self.session_archives.reply_deadline)
         active = self.inference_slot.current or any(e.inputs is None for e in self.dispatch.executions.values())
         self.session.set_receive_timeout(self.heartbeat_timeout if active else None)
         return until
@@ -297,8 +297,8 @@ class ServerCallbacks:
             self._last_dispatch_was_inference = True
             return True
         for flow_id, head in self.dispatch.heads():
-            if isinstance(head, WorkerJobCall):
-                if await self.worker_jobs.dispatch(head):
+            if isinstance(head, SessionArchiveCall):
+                if await self.session_archives.dispatch(head):
                     self._last_dispatch_was_inference = False
                     return True
                 continue

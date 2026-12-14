@@ -330,10 +330,10 @@ async def test_gateway_and_worker_cancel_over_duplex_protocol(
                     assert (path / ".venv/cache").read_text() == "cancelled ignored cache"
                     assert store.stops.pending_for_worker("worker-1") == []
             replacement = await pool.claim(
-                "owner/repo", flow.id + 1, allocations[-1][0].slot_id,
+                "owner/repo", flow.id + 1, allocations[-1][0].workspace,
                 allocations[-1][0].generation + 1, base_branch="main", remote="origin", push_token=None,
             )
-            assert replacement.slot_id == allocations[0][0].slot_id == allocations[1][0].slot_id
+            assert replacement.workspace == allocations[0][0].workspace == allocations[1][0].workspace
             assert replacement.generation > allocations[1][0].generation > allocations[0][0].generation
             assert pool.path(replacement).stat().st_ino == allocations[0][1] == allocations[1][1]
             assert (root / "repos/owner/repo/README.md").read_text() == "base\n"
@@ -612,8 +612,8 @@ async def test_stop_without_ack_reuses_workspace_and_reconnect_ack_preserves_new
             successor = store.jobs.get_job(successor_id)
             assert successor.started_at is not None and executed == [f.id for f in flows]
             assert session.load().acknowledged and successor_dispatched.is_set()
-            assert next_state.load().selected_workspace == session.load().selected_workspace
-            assert next_state.load().selected_generation > session.load().selected_generation
+            assert next_state.load().workspace.workspace == session.load().workspace.workspace
+            assert next_state.load().workspace.generation > session.load().workspace.generation
             assert manifest_json(pool) == manifest
             assert writer.read_text() == str(flows[1].id)
             assert store.flows.get_flow(flows[0].id).state is FlowState.ARCHIVED

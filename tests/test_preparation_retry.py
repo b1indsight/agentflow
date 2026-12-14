@@ -236,7 +236,7 @@ async def test_transient_read_requeues_and_recovers_without_a_revision_cycle(sto
         and isinstance(prepared.task, CodingTask)
         and prepared.secret is not None
     )
-    assert prepared.secret.push.repository == prepared.task.repo
+    assert prepared.secret.repository == prepared.task.repo
     assert store.jobs.get_job(job.id).prepare_failures == 0
     assert store.jobs.get_job(job.id).prepare_first_failed_at is None
 

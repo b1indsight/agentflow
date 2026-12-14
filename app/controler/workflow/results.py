@@ -66,7 +66,7 @@ from app.persistence.inference import InferenceStore
 from app.persistence.jobs import JobStore
 from app.persistence.results import ResultStore, ToolCallStore
 from app.persistence.reviews import ReviewStore
-from app.persistence.worker_jobs import WorkerJobStore
+from app.persistence.session_archives import SessionArchiveStore
 from app.plugins import emit_hook
 
 
@@ -329,7 +329,7 @@ class ResultApplication:
                     flow.state is FlowState.ARCHIVED or current.attempt_id != flow.current_attempt_id
                 ):
                     assert current.attempt_id is not None
-                    WorkerJobStore(tx).enqueue_session_archive(
+                    SessionArchiveStore(tx).enqueue(
                         current.assigned_worker_id, flow.id, current.attempt_id, plan.run.session_id,
                     )
                 failure = None

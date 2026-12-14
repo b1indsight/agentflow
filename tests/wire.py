@@ -9,7 +9,7 @@ from pydantic import SecretStr
 
 from app.contracts import protocol as p
 from app.domain.delivery_models import DeliveryReceipt
-from app.domain.models import WorkspaceInventory
+from app.domain.models import PushCapability, WorkspaceInventory
 
 
 def default_inventory() -> list[WorkspaceInventory]:
@@ -58,18 +58,18 @@ def assignment_args(
     workspace: str = "a" * 32, generation: int = 1, repo: str = "owner/repo",
     issue_number: int = 8, attempt_id: int = 7, task_content: str = "Issue\n\nBody",
     branch: str = "flow/issue-8", base_branch: str = "main", task: p.ExecutionTask | None = None,
-    with_secret: bool = True, secret: p.AssignmentSecret | None = None,
+    with_secret: bool = True, secret: PushCapability | None = None,
 ) -> p.AssignmentArguments:
     task = task or p.CodingTask(
         flow_id=flow_id, attempt_id=attempt_id, repo=repo, issue_number=issue_number,
         task_content=task_content, branch=branch, base_branch=base_branch,
     )
     if secret is None and with_secret:
-        secret = p.AssignmentSecret(push=p.PushSecret(
+        secret = PushCapability(
             token=SecretStr("push-secret"), repository=repo,
             expires_at=datetime.now(UTC) + timedelta(minutes=5),
             bot_login="agentflow[bot]", bot_user_id=7654321,
-        ))
+        )
     return p.AssignmentArguments(
         job_id=job_id, flow_id=flow_id, assignment_token=assignment_token,
         workspace=workspace, generation=generation, task=task, secret=secret,

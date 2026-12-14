@@ -19,12 +19,10 @@ from app.contracts.protocol import (
     AskResult,
     AskTask,
     AssignmentArguments,
-    AssignmentSecret,
     CodingResult,
     CodingTask,
     ExecutionResult,
     ExecutionTask,
-    PushSecret,
     WorkspaceInitResult,
     WorkspaceInitTask,
 )
@@ -35,7 +33,7 @@ from app.domain.models import (
     CodingExecutionContext,
     CodingExecutionResult,
     CodingOutput,
-    GitHubCapability,
+    PushCapability,
     SessionUnavailable,
     VcsKind,
     utcnow,
@@ -156,7 +154,7 @@ class WorkerExecutor:
         state: ExecutionState,
         workspaces: RepositoryWorkspaces,
         allowed_agents: Mapping[str, CodingAgent] | None = None,
-        renew: Callable[[AssignmentArguments], Awaitable[PushSecret]] | None = None,
+        renew: Callable[[AssignmentArguments], Awaitable[PushCapability]] | None = None,
     ) -> None:
         self.worker_root = worker_root
         self.code_agent = code_agent
@@ -169,7 +167,7 @@ class WorkerExecutor:
         self.workspaces = workspaces
 
     async def execute(
-        self, task: ExecutionTask, secret: AssignmentSecret | None = None,
+        self, task: ExecutionTask, secret: PushCapability | None = None,
         *, tool_caller: FlowToolCaller
     ) -> ExecutionResult:
         """Use the execution owner's tool caller, independent of the current connection."""
@@ -201,7 +199,7 @@ class WorkerExecutor:
             push_redactions.reset(scope)
         try:
             record = self.state.load()
-            if record is not None and record.workspace is not None:
+            if record is not None and record.workspace_bound and record.workspace is not None:
                 diff = await self.workspaces.diff(record.workspace)
                 if diff is not None:
                     result.workspace_diff, _ = diff
@@ -210,7 +208,7 @@ class WorkerExecutor:
             logger.debug("workspace diff unavailable after execution: {}", type(error).__name__)
         return result
 
-    async def _initialize_workspace(self, task: WorkspaceInitTask, secret: AssignmentSecret | None) -> WorkspaceInitResult:
+    async def _initialize_workspace(self, task: WorkspaceInitTask, secret: PushCapability | None) -> WorkspaceInitResult:
         assignment = self.state.assignment
         if assignment is None or assignment.task != task:
             raise VcsVerificationError("binding", "workspace initialization target changed")
@@ -230,7 +228,7 @@ class WorkerExecutor:
         if assignment is None or assignment.task != task:
             raise VcsVerificationError("binding", "ask assignment target is missing")
         binding = self.workspaces.lookup(task.repo, task.flow_id)
-        if (binding.slot_id, binding.generation) != (assignment.workspace, assignment.generation):
+        if (binding.workspace, binding.generation) != (assignment.workspace, assignment.generation):
             raise VcsVerificationError("binding", "ask workspace changed")
         self.state.bind_workspace(binding)
         workspace = self.workspaces.path(binding)
@@ -300,11 +298,11 @@ class WorkerExecutor:
         return AskResult(title=title, branch_slug=branch_slug, session_id=run.session_id)
 
     async def _credentials(
-        self, secret: AssignmentSecret | None, repository: str, assignment: AssignmentArguments | None,
-    ) -> GitHubCapability:
-        if secret is None or secret.push.repository != repository:
+        self, secret: PushCapability | None, repository: str, assignment: AssignmentArguments | None,
+    ) -> PushCapability:
+        if secret is None or secret.repository != repository:
             raise VcsVerificationError("capability", "push credential is missing or belongs to another repository")
-        push = secret.push
+        push = secret
         if push.expires_at.tzinfo is None:
             raise VcsVerificationError("capability", "push credential has no expiry timezone")
         self.state.push_tokens.add(push.token)
@@ -313,19 +311,18 @@ class WorkerExecutor:
                 raise VcsVerificationError("capability", "push credential renewal unavailable")
             push = await self.renew(assignment)
             if (self.state.assignment is not assignment or push.repository != repository
-                    or push.bot_login != secret.push.bot_login or push.bot_user_id != secret.push.bot_user_id
+                    or push.bot_login != secret.bot_login or push.bot_user_id != secret.bot_user_id
                     or push.expires_at.tzinfo is None or push.expires_at <= utcnow()):
                 raise VcsVerificationError("capability", "invalid renewed push credential")
             self.state.push_tokens.add(push.token)
         # Git credentials are line-delimited; never let a malformed grant inject another field.
         if not all("!" <= c <= "~" for c in push.token.get_secret_value()):
             raise VcsVerificationError("capability", "invalid push credential")
-        capability = GitHubCapability(push.token, repository, push.expires_at, push.bot_login, push.bot_user_id)
-        require_gh(capability, repository)
-        return capability
+        require_gh(push, repository)
+        return push
 
     async def _code(
-        self, task: CodingTask, secret: AssignmentSecret | None, tool_caller: FlowToolCaller, agent: CodingAgent,
+        self, task: CodingTask, secret: PushCapability | None, tool_caller: FlowToolCaller, agent: CodingAgent,
     ) -> CodingResult:
         try:
             assignment = self.state.assignment
@@ -337,7 +334,7 @@ class WorkerExecutor:
             effort = assignment.effort
             capability = await self._credentials(secret, task.repo, assignment)
             binding = self.workspaces.lookup(task.repo, task.flow_id)
-            if (binding.slot_id, binding.generation) != (assignment.workspace, assignment.generation):
+            if (binding.workspace, binding.generation) != (assignment.workspace, assignment.generation):
                 raise VcsVerificationError("binding", "coding workspace changed")
             self.state.bind_workspace(binding)
             workspace = self.workspaces.path(binding)

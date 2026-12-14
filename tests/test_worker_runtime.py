@@ -25,7 +25,7 @@ from app.contracts.protocol import (
 )
 from app.domain.inference_models import InferenceError, InferenceMessage, InferenceTask
 from app.domain.models import CodingExecutionResult
-from app.persistence.worker_jobs import WorkerJobStore
+from app.persistence.session_archives import SessionArchiveStore
 from app.worker.agy import AgyAgent
 from app.worker.amp import AmpCodingAgent
 from app.worker.codex import CodexAgent
@@ -56,10 +56,10 @@ async def _next_payload(conn: QueueConnection, item_type):
 async def test_session_archive_jobs_settle_without_a_workspace(store, server_runtime, tmp_path, monkeypatch, cleanup_ok):
     # A late session can arrive after the original Attempt released its workspace.
     thread = "T-01a15d70-eb3d-722c-9f6d-563dd65eb0a8"
-    jobs = WorkerJobStore(store.database)
-    jobs.enqueue_session_archive("worker", 1, 2, "other-session")
-    jobs.enqueue_session_archive("worker", 1, 2, thread)
-    other, amp = jobs.pending("worker")
+    archives = SessionArchiveStore(store.database)
+    archives.enqueue("worker", 1, 2, "other-session")
+    archives.enqueue("worker", 1, 2, thread)
+    other, amp = archives.pending("worker")
     calls = []
 
     async def archive(thread_id):
@@ -77,7 +77,7 @@ async def test_session_archive_jobs_settle_without_a_workspace(store, server_run
         if cleanup_ok == "timeout":
             await wait_until(lambda: bool(calls))
             callbacks = next(iter(server.worker_sessions))
-            callbacks.worker_jobs.reply_deadline = asyncio.get_running_loop().time()
+            callbacks.session_archives.reply_deadline = asyncio.get_running_loop().time()
             callbacks.session.wake()
         await wait_until(lambda: store.jobs.get_job(amp.id).result_applied_at is not None)
     assert store.jobs.get_job(other.id).state == "done"
@@ -188,7 +188,7 @@ async def test_unauthorized_coding_agent_is_rejected_before_claiming_workspace(t
     owner.start()
     terminal = await owner.wait_terminal()
     assert isinstance(terminal, Failed) and "amp is not authorized" in terminal.error
-    assert owner.state.load().workspace is None
+    assert not owner.state.load().workspace_bound
     assert runtime.settings.allowed_coding_agents == ("codex",)
 
     # After restart only the journal remains; a duplicate cannot switch a failed call to Codex.

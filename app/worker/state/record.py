@@ -55,37 +55,65 @@ class ExecutionRecord(ProtocolModel):
     retire_after_ack: bool = False
     cleanup_verified: bool = False
     workspace: WorkspaceBinding | None = None
-    selected_repository: str | None = None
-    selected_workspace: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
-    selected_generation: int | None = Field(default=None, strict=True, gt=0)
+    workspace_bound: bool = False
     execution_nonce: str | None = None
     stopped: ExecutionStopped | None = None
 
     @model_validator(mode="before")
     @classmethod
-    def _historical_archive_task(cls, data: object) -> object:
+    def _legacy_fields(cls, data: object) -> object:
+        if not isinstance(data, dict):
+            return data
+        normalized = dict(data)
         # A finished pre-v41 archive keeps the original terminal payload for digest checks.
-        if isinstance(data, dict) and (data.get("acknowledged") or data.get("state") in ("succeeded", "failed")):
-            archive = data.get("archive_task")
+        if normalized.get("acknowledged") or normalized.get("state") in ("succeeded", "failed"):
+            archive = normalized.get("archive_task")
             if isinstance(archive, dict) and "repo_identity" in archive:
-                return {**data, "archive_task": {key: value for key, value in archive.items() if key != "repo_identity"}}
-        return data
+                normalized["archive_task"] = {
+                    key: value for key, value in archive.items() if key != "repo_identity"
+                }
+        raw_workspace = normalized.get("workspace")
+        if isinstance(raw_workspace, dict) and "slot_id" in raw_workspace and "workspace" not in raw_workspace:
+            raw_workspace = {**raw_workspace, "workspace": raw_workspace["slot_id"]}
+            del raw_workspace["slot_id"]
+            normalized["workspace"] = raw_workspace
+        legacy_keys = {"selected_repository", "selected_workspace", "selected_generation"}
+        if legacy_keys & normalized.keys():
+            selected_repository = normalized.pop("selected_repository", None)
+            selected_workspace = normalized.pop("selected_workspace", None)
+            selected_generation = normalized.pop("selected_generation", None)
+            if (selected_workspace is None) != (selected_generation is None):
+                raise ValueError("incomplete selected workspace identity")
+            if raw_workspace is not None:
+                if not isinstance(raw_workspace, dict):
+                    raise ValueError("invalid legacy workspace binding")
+                if selected_repository != raw_workspace.get("repository"):
+                    raise ValueError("workspace belongs to another selected repository")
+                if (selected_workspace, selected_generation) != (
+                    raw_workspace.get("workspace"), raw_workspace.get("generation"),
+                ):
+                    raise ValueError("workspace differs from the selected assignment target")
+                normalized.setdefault("workspace_bound", True)
+            elif selected_workspace is not None:
+                if selected_repository is None:
+                    raise ValueError("incomplete selected workspace identity")
+                normalized["workspace"] = {
+                    "workspace": selected_workspace,
+                    "repository": selected_repository,
+                    "generation": selected_generation,
+                    "flow_id": normalized.get("flow_id"),
+                }
+                normalized.setdefault("workspace_bound", False)
+        return normalized
 
     @model_validator(mode="after")
     def _evidence(self) -> Self:
         if self.retire_after_ack and (not self.acknowledged or self.archive_task is None):
             raise ValueError("journal retirement has no acknowledged archive")
-        if (self.selected_workspace is None) != (self.selected_generation is None):
-            raise ValueError("incomplete selected workspace identity")
-        if self.workspace is not None:
-            if self.workspace.flow_id != self.flow_id:
-                raise ValueError("workspace belongs to another Flow")
-            if self.selected_repository != self.workspace.repository:
-                raise ValueError("workspace belongs to another selected repository")
-            if (self.selected_workspace, self.selected_generation) != (
-                self.workspace.slot_id, self.workspace.generation
-            ):
-                raise ValueError("workspace differs from the selected assignment target")
+        if self.workspace_bound and self.workspace is None:
+            raise ValueError("bound execution is missing its workspace")
+        if self.workspace is not None and self.workspace.flow_id != self.flow_id:
+            raise ValueError("workspace belongs to another Flow")
         if self.terminal is not None and (
             (self.terminal.job_id, self.terminal.assignment_token)
             != (self.job_id, self.assignment_token)

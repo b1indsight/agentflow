@@ -27,12 +27,10 @@ from pydantic import SecretStr
 from app.contracts.protocol import (
     PROTOCOL_VERSION,
     AssignmentArguments,
-    AssignmentSecret,
-    PushSecret,
     WorkspaceInitTask,
 )
 from app.controler.workflow.creation import FlowService
-from app.domain.models import FlowState
+from app.domain.models import FlowState, PushCapability
 from app.persistence.database import required
 from app.persistence.store import Store
 from app.worker.execution.workspaces import RepositoryWorkspaces
@@ -176,9 +174,9 @@ def drill(work: Path, postgres_bin: Path, revision: str) -> dict:
         journal.record_received(AssignmentArguments(
             job_id=job.id, flow_id=flow.id, assignment_token='fixture-token',
             workspace=job.workspace, generation=job.generation,
-            secret=AssignmentSecret(push=PushSecret(
+            secret=PushCapability(
                 token=SecretStr('fixture-not-a-credential'), repository=flow.repo,
-                expires_at=datetime.now(UTC), bot_login='fixture[bot]', bot_user_id=1)),
+                expires_at=datetime.now(UTC), bot_login='fixture[bot]', bot_user_id=1),
             task=WorkspaceInitTask(flow_id=flow.id, attempt_id=attempt_id, repo=flow.repo,
                              base_branch='main'),
         ))

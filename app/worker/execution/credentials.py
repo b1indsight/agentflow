@@ -13,7 +13,7 @@ from pathlib import Path
 from pydantic import SecretStr
 
 from app.contracts.input_images import decode_image, image_ref
-from app.domain.models import CodingExecutionContext, GitHubCapability
+from app.domain.models import CodingExecutionContext, PushCapability
 
 # A resumed session may echo a previous turn's token. Keep exact redactions in task memory only.
 push_redactions: ContextVar[set[SecretStr] | None] = ContextVar("push_redactions", default=None)
@@ -59,7 +59,7 @@ def agent_environment(
     return environment
 
 
-def require_gh(capability: GitHubCapability, repository: str, path: str | None = None) -> str:
+def require_gh(capability: PushCapability, repository: str, path: str | None = None) -> str:
     """Validate the capability and resolve the real executable before changing PATH."""
     from app.worker.execution.vcs import VcsVerificationError
     from app.worker.state.inventory import validate_repository
@@ -76,7 +76,7 @@ def require_gh(capability: GitHubCapability, repository: str, path: str | None =
 
 
 def github_environment(
-    capability: GitHubCapability, directory: Path, source: Mapping[str, str],
+    capability: PushCapability, directory: Path, source: Mapping[str, str],
 ) -> dict[str, str]:
     """Create the wrapper/config in a caller-owned private directory and return its environment."""
     real_gh = require_gh(capability, capability.repository, source.get("PATH", os.defpath))
@@ -116,7 +116,7 @@ def write_images(images: tuple[str, ...], directory: Path) -> list[Path]:
     return paths
 
 
-def git_credential_environment(cap: GitHubCapability | None) -> dict[str, str]:
+def git_credential_environment(cap: PushCapability | None) -> dict[str, str]:
     """Supply just this turn's GitHub capability to task Git operations."""
     return repository_credential_environment(cap.repository, cap.token) if cap else {}
 

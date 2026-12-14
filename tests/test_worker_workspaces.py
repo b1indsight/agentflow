@@ -108,7 +108,7 @@ async def acquire(
     target: WorkspaceInventory | None
     generation: int | None
     if previous is not None:
-        target = next(item for item in inventory if item.workspace == previous.slot_id)
+        target = next(item for item in inventory if item.workspace == previous.workspace)
         assert target.generation == previous.generation
         generation = previous.generation + 1
     else:
@@ -280,7 +280,7 @@ async def test_pool_reuses_warm_copy_bounds_overflow_and_fences_late_archive(tmp
     )
     assert str(worktree) not in registry
     replacement = await acquire(pool, 2, previous=overflow)
-    assert replacement.slot_id == overflow.slot_id and replacement.generation > overflow.generation
+    assert replacement.workspace == overflow.workspace and replacement.generation > overflow.generation
     with pytest.raises(VcsVerificationError, match="ownership"):
         await release(pool, overflow)
     assert pool.lookup("owner/repo", 2) == replacement and worktree.exists()
@@ -357,7 +357,7 @@ async def test_refresh_failure_does_not_reuse_stale_code_or_change_allocation(tm
     (seed / "README.md").write_text("recovered remote baseline\n")
     commit_and_push(seed, "advance recovered remote")
     reused = await acquire(pool, 2, previous=binding)
-    assert reused.slot_id == binding.slot_id
+    assert reused.workspace == binding.workspace
     assert (pool.path(reused) / "README.md").read_text() == "recovered remote baseline\n"
 
 
@@ -405,7 +405,7 @@ async def test_initial_preparation_retries_in_place_after_filesystem_repair(tmp_
             await acquire(pool, 1)
     restarted = RepositoryWorkspaces(root, "worker-a", limit=1)
     binding = await acquire(restarted, 1)
-    assert (binding.slot_id, binding.generation) == (target.workspace, target.generation)
+    assert (binding.workspace, binding.generation) == (target.workspace, target.generation)
     assert (restarted.path(binding) / "README.md").read_text() == "base\n"
     assert not (restarted.path(binding) / "partial").exists()
     assert len(restarted.inventory()) == 2
@@ -453,7 +453,7 @@ async def test_pool_rejects_corrupt_manifest_and_unproven_missing_workspace(tmp_
     shutil.rmtree(pool.path(binding))
     with pytest.raises(VcsVerificationError, match="missing"):
         await release(pool, binding)
-    manifest = KeyValue(root, "workspace/slot/" + binding.slot_id)
+    manifest = KeyValue(root, "workspace/slot/" + binding.workspace)
     manifest.set("corrupt")
     with pytest.raises(VcsVerificationError, match="manifest"):
         await acquire(pool, 2)
@@ -526,7 +526,7 @@ async def test_bootstrap_clones_atomically_with_current_token_and_task_baseline(
     (seed / "README.md").write_text("updated trunk\n")
     _git("commit", "-am", "advance non-default baseline", cwd=seed)
     _git("push", "origin", "trunk", cwd=seed)
-    reused = await pool.claim("owner/repo", 2, binding.slot_id, binding.generation + 1,
+    reused = await pool.claim("owner/repo", 2, binding.workspace, binding.generation + 1,
                               base_branch="trunk", remote="upstream",
                               push_token=cap)
     assert (pool.path(reused) / "README.md").read_text() == "updated trunk\n"
@@ -567,7 +567,7 @@ async def test_repository_identity_cannot_escape_managed_paths(tmp_path, reposit
 async def test_unsupported_slot_fields_are_rejected_without_adopting_contents(tmp_path):
     root, _, _, pool = seeded_pool(tmp_path, limit=1)
     binding = await acquire(pool, 1)
-    manifest = KeyValue(root, "workspace/slot/" + binding.slot_id)
+    manifest = KeyValue(root, "workspace/slot/" + binding.workspace)
     payload = json.loads(kv_text(manifest))
     payload["state"] = "preparing"
     manifest.set(json.dumps(payload))
@@ -667,7 +667,7 @@ async def test_next_initial_cleans_stopped_jj_edits_when_reusing_directory(tmp_p
     (repo / "untracked").write_text("cancelled file")
     # Stop leaves edits in place; only the next explicit allocation prepares a new baseline.
     reused = await acquire(pool, 1, previous=binding)
-    assert reused.slot_id == binding.slot_id and reused.generation > binding.generation
+    assert reused.workspace == binding.workspace and reused.generation > binding.generation
     assert (repo / "README.md").read_text() == "base\n"
     assert not (repo / "untracked").exists()
 
@@ -702,7 +702,7 @@ async def test_cancelled_copy_waits_for_thread_and_cleans_only_owned_partial(
     manifest = json.loads(manifest_json(pool))
     slot = manifest["slots"][0]
     assert "state" not in slot and slot["directory_identity"] is None
-    assert slot["binding"]["flow_id"] == 1
+    assert slot["flow_id"] == 1
     assert slot["generation"] == 1
     assert not (root / slot["relative_path"]).exists()
     assert (root / "repos/owner/repo/README.md").exists()

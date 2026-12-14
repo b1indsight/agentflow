@@ -9,13 +9,13 @@ from app.communication.dispatch import Dispatcher
 from app.communication.session import Session
 from app.contracts.protocol import (
     MAX_PAYLOAD_ITEMS,
-    PushSecret,
     RenewPushCredential,
     RenewPushCredentialResult,
     ServerMessageUnion,
     WorkerMessageUnion,
     result_header,
 )
+from app.domain.models import PushCapability
 from app.github import GitHubError
 from app.persistence.assignments import AssignmentStore, PushCredentialScope
 
@@ -25,7 +25,7 @@ class PushCredentialRenewals:
 
     def __init__(
         self, worker_id: str, epoch: str, execute: bool, assignments: AssignmentStore,
-        sign: Callable[[int, str], Coroutine[Any, Any, PushSecret]],
+        sign: Callable[[int, str], Coroutine[Any, Any, PushCapability]],
         validate_active: Callable[[int, str], None], matches_current: Callable[[int, str], bool],
         is_stopping: Callable[[int], bool], session: Session[WorkerMessageUnion, ServerMessageUnion],
     ) -> None:
@@ -33,7 +33,7 @@ class PushCredentialRenewals:
         self.assignments, self.sign = assignments, sign
         self.validate_active, self.matches_current, self.is_stopping = validate_active, matches_current, is_stopping
         self.session = session
-        self.pending: dict[int, tuple[RenewPushCredential, PushCredentialScope, asyncio.Task[PushSecret]]] = {}
+        self.pending: dict[int, tuple[RenewPushCredential, PushCredentialScope, asyncio.Task[PushCapability]]] = {}
 
     def bind(self, routes: Dispatcher[WorkerMessageUnion]) -> None:
         routes.register("worker.renew_push_credential", RenewPushCredential, self.on_request)

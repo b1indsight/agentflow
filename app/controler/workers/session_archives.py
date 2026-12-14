@@ -1,4 +1,4 @@
-"""Supply workspace-independent jobs to the same per-Flow dispatch queue as executions."""
+"""Supply workspace-independent session archive jobs to the per-Flow dispatch queue."""
 
 import asyncio
 from collections.abc import Awaitable, Callable
@@ -11,19 +11,19 @@ from app.contracts.protocol import (
     WorkerMessageUnion,
     call_header,
 )
-from app.controler.workers.dispatch_queue import DispatchQueue, WorkerJobCall
-from app.persistence.worker_jobs import WorkerJobStore
+from app.controler.workers.dispatch_queue import DispatchQueue, SessionArchiveCall
+from app.persistence.session_archives import SessionArchiveStore
 
 
-class WorkerJobSource:
+class SessionArchives:
     def __init__(
-        self, store: WorkerJobStore, worker_id: str, epoch: str, queue: DispatchQueue,
+        self, store: SessionArchiveStore, worker_id: str, epoch: str, queue: DispatchQueue,
         routes: Dispatcher[WorkerMessageUnion], ready: Callable[[], bool],
         send: Callable[[FlowArchived], Awaitable[bool]],
     ) -> None:
         self.store, self.worker_id, self.epoch = store, worker_id, epoch
         self.queue, self.routes, self.ready, self.send = queue, routes, ready, send
-        self.current: WorkerJobCall | None = None
+        self.current: SessionArchiveCall | None = None
         self.reply_deadline: float | None = None
         routes.before_wait(self.supply)
 
@@ -36,10 +36,10 @@ class WorkerJobSource:
         for job in self.store.pending(self.worker_id, occupied=self.queue.flows, limit=1):
             assert job.payload is not None
             request = FlowArchived(**call_header(), method="worker.flow_archived", **job.payload)
-            self.current = WorkerJobCall(job, request)
-            self.queue.add_worker_job(self.current)
+            self.current = SessionArchiveCall(job, request)
+            self.queue.add_session_archive(self.current)
 
-    async def dispatch(self, entry: WorkerJobCall) -> bool:
+    async def dispatch(self, entry: SessionArchiveCall) -> bool:
         if self.reply_deadline is not None:
             return False
         if not self.store.claim(entry.job, entry.request.message_id, self.epoch):
@@ -52,15 +52,15 @@ class WorkerJobSource:
         await self.send(entry.request)
         return True
 
-    async def on_result(self, entry: WorkerJobCall, result: SessionArchiveResult, message: WorkerMessageUnion) -> None:
+    async def on_result(self, entry: SessionArchiveCall, result: SessionArchiveResult, message: WorkerMessageUnion) -> None:
         await self.finish(entry, result.error_message)
 
-    async def finish(self, entry: WorkerJobCall, error: str | None) -> None:
+    async def finish(self, entry: SessionArchiveCall, error: str | None) -> None:
         self.store.finish(entry.job.id, self.worker_id, entry.request.message_id, self.epoch, error)
         self.routes.forget_reply(entry.request.message_id)
         self.remove(entry)
 
-    def remove(self, entry: WorkerJobCall) -> None:
-        self.queue.remove_worker_job(entry)
+    def remove(self, entry: SessionArchiveCall) -> None:
+        self.queue.remove_session_archive(entry)
         self.current = None
         self.reply_deadline = None

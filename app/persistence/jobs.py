@@ -137,7 +137,7 @@ class JobStore(Repository):
         created in the same transaction. This method never reacquires those locks.
         """
         if kind is JobKind.SESSION_ARCHIVE:
-            raise ValueError("use enqueue_session_archive for worker-targeted jobs")
+            raise ValueError("use SessionArchiveStore.enqueue for session archive jobs")
         if kind is JobKind.INFERENCE:
             raise ValueError("use enqueue_inference to freeze an inference call")
         if (source_job_id is None) != (source_key is None):
