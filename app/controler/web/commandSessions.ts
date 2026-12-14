@@ -1,6 +1,9 @@
 import type { ActivityIdentity, ActivityItem } from "./types";
 
-type Snapshot = { kind: "snapshot"; ids: string[]; state: string };
+type Snapshot = {
+  kind: "snapshot";
+  groups: { ids: string[]; state: string }[];
+};
 export type CommandEvent =
   | Snapshot
   | { kind: "start" }
@@ -19,21 +22,33 @@ export function commandSnapshot(text: string): Snapshot | undefined {
   const body = /^<command_sessions>([^<]*)<\/command_sessions>$/
     .exec(text.trim())?.[1]
     .trim();
-  if (body === "none")
-    return { kind: "snapshot", ids: [], state: "无命令会话" };
   if (!body) return;
-  const occupied = /^running\s+(\d+)\s+\(in use\)$/.exec(body);
-  if (occupied)
-    return { kind: "snapshot", ids: [occupied[1]], state: "运行中，已占用" };
-  const match = /^(running|exited; poll to collect)\s+(\d+(?:\s+\d+)*)$/.exec(
-    body,
-  );
-  if (!match) return;
-  return {
-    kind: "snapshot",
-    ids: match[2].split(/\s+/),
-    state: match[1] === "running" ? "运行中" : "已退出，待读取结果",
-  };
+  const groups: Snapshot["groups"] = [];
+  if (body === "none") return { kind: "snapshot", groups };
+  const seen = new Set<string>();
+  for (const part of body.split("|")) {
+    const match =
+      /^(running|exited; poll to collect)\s+(\d+(?:\s+\d+)*)(?:\s+(\(in use\)))?$/.exec(
+        part.trim(),
+      );
+    if (!match) return;
+    const ids = match[2].split(/\s+/);
+    const running = match[1] === "running";
+    if (match[3] && (!running || ids.length !== 1)) return;
+    for (const id of ids) {
+      if (seen.has(id)) return;
+      seen.add(id);
+    }
+    groups.push({
+      ids,
+      state: match[3]
+        ? "运行中，已占用"
+        : running
+          ? "运行中"
+          : "已退出，待读取结果",
+    });
+  }
+  return { kind: "snapshot", groups };
 }
 
 /** Keep only structured hints from the first returned exec block, never the command or stdout. */
@@ -129,11 +144,13 @@ export function commandTracker() {
       const key = scope(entry);
       const active = key && sessions.get(key);
       if (!active || !active.size) return false;
-      const listed = new Set(event.ids);
-      const matched = event.ids.every((id) => active.has(id));
+      const listed = new Map<string, string>();
+      for (const { ids, state } of event.groups)
+        for (const id of ids) listed.set(id, state);
+      const matched = Array.from(listed.keys()).every((id) => active.has(id));
       for (const [id, command] of active) {
         if (command.exitCode === undefined)
-          command.state = listed.has(id) ? event.state : "已结束，结果未知";
+          command.state = listed.get(id) ?? "已结束，结果未知";
         if (!listed.has(id)) active.delete(id);
       }
       return matched;
