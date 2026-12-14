@@ -9,6 +9,8 @@ from itertools import pairwise
 from time import time, time_ns
 from uuid import uuid4
 
+from app.contracts.conversation import ConversationFailure
+from app.controler.workers.conversation import ConversationService
 from app.domain.models import Flow, Job, JobState
 from app.plugins.hookspecs import hookimpl
 
@@ -92,3 +94,22 @@ class FlowEventStream:
                 last_id, frame = next((newer for newer, (cursor, _) in pairwise(reversed(self._recent))
                                        if cursor == last_id), (head, READY))
                 yield f"id: {last_id}\n{frame}"
+
+
+async def usage_frames(
+    conversations: ConversationService, flow_id: int, attempt_id: int, expires_at: int,
+) -> AsyncGenerator[str]:
+    """Release the HTTP connection between samples using EventSource's retry interval."""
+    if time() >= expires_at:
+        return
+    try:
+        async with asyncio.timeout(expires_at - time()):
+            windows = await conversations.usage(flow_id, attempt_id)
+    except TimeoutError:
+        return
+    except ConversationFailure:
+        windows = []
+    now = time()
+    if now < expires_at:
+        data = [window.model_dump() for window in windows if window.resets_at > now]
+        yield f"retry: 60000\nevent: agent.usage.v1\ndata: {json.dumps(data)}\n\n"

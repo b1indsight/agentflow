@@ -18,6 +18,7 @@ class HistoryArguments(ProtocolModel):
     session_id: SessionId
     cursor: str | None = Field(default=None, min_length=1, max_length=1024)
     limit: int = Field(default=100, ge=1, le=500)
+    usage_only: bool = Field(default=False, strict=True)
 
 
 class ConversationQuery(ToolCall):

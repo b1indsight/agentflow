@@ -1322,6 +1322,16 @@ svg {
   border-bottom: 1px solid var(--line);
   font-size: var(--text-meta);
 }
+.agent-usage {
+  display: inline-flex;
+  gap: 8px;
+  margin-left: auto;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.agent-usage > span {
+  color: var(--ink);
+}
 .status-line > * {
   flex-shrink: 0;
 }

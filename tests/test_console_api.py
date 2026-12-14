@@ -18,7 +18,8 @@ from pydantic import ValidationError
 from starlette.testclient import TestClient
 
 from app.contracts.console import ArchiveRequest, ResumeRequest
-from app.controler.console.events import REPLAY_LIMIT, FlowEventStream
+from app.contracts.conversation import ConversationFailure, HistoryPage, UsageWindow
+from app.controler.console.events import REPLAY_LIMIT, FlowEventStream, usage_frames
 from app.controler.console.sync import ConsoleSynchronizer
 from app.controler.http.api import create_app
 from app.controler.workers.conversation import ConversationService
@@ -392,6 +393,35 @@ async def _next_event(stream, name):
         if f"event: {name}\n" in frame:
             return frame
     raise AssertionError(f"stream ended before {name}")
+
+
+async def test_usage_stream_scopes_snapshots_to_current_attempt_and_live_windows(store):
+    # A tab may still be connected to the previous attempt after a Flow resumes.
+    flow, job = running(store)
+    attempt = store.attempts.get_current_attempt(flow)
+    attempt.codex_session_id = SESSION
+    store.attempts.update_attempt(attempt)
+    expires = int(time.time()) + 60
+    live = UsageWindow(used_percent=12, window_minutes=10080, resets_at=expires)
+    broker = AsyncMock()
+    broker.query.side_effect = [
+        HistoryPage(session_id=SESSION, usage=[live.model_copy(update={"resets_at": 1}), live]),
+        ConversationFailure("worker_unavailable"),
+    ]
+    service = ConversationService(broker, database=store._db)
+
+    async def snapshot(attempt_id):
+        async with aclosing(usage_frames(service, flow.id, attempt_id, expires)) as stream:
+            frame = await anext(stream)
+            assert frame.startswith("retry: 60000\nevent: agent.usage.v1\ndata: ")
+            return json.loads(frame.split("data: ")[1])
+
+    assert await snapshot(attempt.id + 1) == []
+    broker.query.assert_not_awaited()
+    assert await snapshot(attempt.id) == [live.model_dump()]
+    owner, query = broker.query.await_args.args
+    assert owner == job.assigned_worker_id and query.session_id == SESSION and query.usage_only
+    assert await snapshot(attempt.id) == []
 
 
 async def test_flow_stream_replays_committed_job_ends_after_last_event_id(streaming_console, store):

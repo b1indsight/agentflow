@@ -57,6 +57,7 @@ import { useAbortableEffect, useAbortController, useMountedRef } from "./hooks";
 import { CreateFlow } from "./CreateFlow";
 import { AttemptAgentSelect } from "./AttemptAgentSelect";
 import { agentLabels, type CodingAgent } from "./types";
+import { AgentUsage } from "./AgentUsage";
 import { AgentTaskInput } from "./AgentTaskInput";
 import { PaneLayout, minPaneWidth } from "./PaneDivider";
 import { FileTab, FileTabRow } from "./FileTab";
@@ -1058,6 +1059,14 @@ function DetailPanel({
                 )}
               </span>
             </div>
+            {freshFlow &&
+              !flow.history_only &&
+              badge.current_attempt_id === freshFlow.current_attempt_id && (
+                <AgentUsage
+                  key={freshFlow.current_attempt_id}
+                  flow={freshFlow}
+                />
+              )}
           </div>
           {error && (
             <p role="alert" className="my-2 wrap-anywhere text-destructive">

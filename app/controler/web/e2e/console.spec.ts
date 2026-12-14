@@ -8068,3 +8068,26 @@ test("creation is counted once when an overlapping first page already includes i
   await expect(inbox.locator(".count")).toHaveText("1");
   expect(cursors).toEqual([null, "below-92"]);
 });
+
+test("current attempt quota updates over SSE in the scrollable status line", async ({
+  page,
+}) => {
+  await page.clock.install({ time: new Date(2099999970 * 1000) });
+  await page.route("**/api/flows/42/agent-usage?attempt_id=73", (route) =>
+    route.fulfill({
+      contentType: "text/event-stream",
+      body: 'retry: 60000\nevent: agent.usage.v1\ndata: [{"used_percent":0,"window_minutes":300,"resets_at":2100000000},{"used_percent":64,"window_minutes":10080,"resets_at":2100050000}]\n\n',
+    }),
+  );
+  await page.goto("/#flow/42/conversation");
+  const usage = page.locator(".status-line .agent-usage");
+  await expect(usage).toHaveText("Codex 已用5h 0%周 64%");
+  await shot(page.locator(".status-line"), "agent-usage");
+  await page.setViewportSize({ width: 390, height: 844 });
+  await usage.scrollIntoViewIfNeeded();
+  await expect(usage).toBeInViewport();
+  await expectNoOverflow(page);
+  await shot(page.locator(".status-line"), "agent-usage-mobile");
+  await page.clock.fastForward(31_000);
+  await expect(usage).toHaveText("Codex 已用周 64%");
+});

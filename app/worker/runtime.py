@@ -378,6 +378,8 @@ class WorkerRuntime:
         backend = "amp" if query.session_id.startswith("T-") else "codex"
         if query.session_id.startswith("agy-"):
             backend = "agy"
+        if query.usage_only and backend != "codex":
+            return HistoryPage(session_id=query.session_id, status="unsupported")
         source = self._agents[backend]
         # History requests identify a session, not an assignment. Mask every token the
         # worker still holds without sharing mutable executor state with the reader thread.

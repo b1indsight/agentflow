@@ -25,6 +25,7 @@ class HistoryQuery(ConversationModel):
     session_id: SessionId
     cursor: str | None = Field(default=None, min_length=1, max_length=1024)
     limit: int = Field(default=100, ge=1, le=500)
+    usage_only: bool = Field(default=False, strict=True)
     _position: tuple[int, str | None] = PrivateAttr(default=(0, None))
 
     @model_validator(mode="after")
@@ -79,10 +80,19 @@ class HistoryItem(ConversationModel):
     truncated: bool = False
 
 
+class UsageWindow(ConversationModel):
+    """Public quota fields from one agent rate-limit window."""
+
+    used_percent: float = Field(strict=True, ge=0, le=100)
+    window_minutes: int = Field(strict=True, gt=0, le=525600)
+    resets_at: int = Field(strict=True, gt=0, le=253402300799)
+
+
 class HistoryPage(ConversationModel):
     """Worker response for one session; control adds Flow/Attempt attribution."""
 
     session_id: SessionId
+    usage: list[UsageWindow] = Field(default_factory=list, max_length=2)
     items: list[HistoryItem] = Field(default_factory=list, max_length=500)
     status: Literal["available", "not_found", "unsupported"] = "available"
     next_cursor: str | None = Field(default=None, max_length=1024)

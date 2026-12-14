@@ -433,7 +433,10 @@ export async function mockFlows(page: Page, current: () => FlowDetail[]) {
 export function mockDefaultApi(page: Page) {
   return page.route("**/api/**", async (route) => {
     const url = new URL(route.request().url());
-    if (url.pathname === "/api/flow-events")
+    if (
+      url.pathname === "/api/flow-events" ||
+      url.pathname.endsWith("/agent-usage")
+    )
       return route.fulfill({ status: 204 });
     if (url.pathname === "/api/settings/values/worker-agents")
       return route.fulfill({ json: { workers: [] } });

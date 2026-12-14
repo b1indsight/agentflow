@@ -53,6 +53,26 @@ def message(role: str, text: str) -> dict:
             "content": [{"type": "input_text" if role == "user" else "output_text", "text": text}]}}
 
 
+def test_usage_reads_latest_complete_quota_without_conversation_content(tmp_path, monkeypatch):
+    # A live rollout may end halfway through a new snapshot, after unrelated quota records.
+    def snapshot(percent, limit="codex"):
+        return {"type": "event_msg", "payload": {"type": "token_count", "rate_limits": {
+            "limit_id": limit, "primary": {"used_percent": percent, "window_minutes": 300,
+                                            "resets_at": 1900000000, "private": "secret"},
+            "secondary": {"used_percent": 101, "window_minutes": 10080, "resets_at": 1900000000},
+        }}}
+
+    path = rollout(tmp_path, [message("user", "private"), snapshot(5), snapshot(0), snapshot(9, "other")])
+    with path.open("a") as file:
+        file.write('{"rate_limits":' + "[" * 2000 + "]" * 2000 + "}\n")
+        file.write(json.dumps(snapshot(42)))
+    page = codex_agent(tmp_path, monkeypatch).read_history(HistoryQuery(session_id=SESSION, usage_only=True))
+    assert not page.items
+    assert [window.model_dump() for window in page.usage] == [
+        {"used_percent": 0, "window_minutes": 300, "resets_at": 1900000000},
+    ]
+
+
 def test_history_roles_tools_pagination_and_live_tail(tmp_path: Path, monkeypatch) -> None:
     path = rollout(tmp_path, [
         message("user", "Fix PR feedback"),
