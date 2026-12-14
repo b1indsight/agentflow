@@ -45,7 +45,7 @@ from app.persistence.console_sync import ConsoleSyncStore
 from app.persistence.database import ControllerListener
 from app.telemetry.metrics import Metrics
 from tests.access import AccessIssuer
-from tests.flow_fixtures import PNG_IMAGE, apply_flow_event, enqueue_job
+from tests.flow_fixtures import PNG_IMAGE, apply_flow_event, enqueue_job, sql_all, sql_exec, sql_one
 from tests.github import RecordingGitHub
 from tests.test_cancel_drain import running
 from tests.test_conversation_history import SESSION, codex_agent, message, rollout
@@ -75,8 +75,19 @@ def console_runtime(store):
     )
 
 
+@pytest.fixture
+def client(console_runtime):
+    with TestClient(create_app(console_runtime)) as test_client:
+        yield test_client
+
+
+@pytest.fixture
+def headers(console_runtime):
+    return console_runtime.issuer.headers()
+
+
 @pytest.mark.parametrize("amp_model", [" anthropic/claude-opus-5-5 ", "openai/custom"])
-def test_settings_are_owner_only_durable_and_reject_stale_tabs(console_runtime, store, amp_model):
+def test_settings_are_owner_only_durable_and_reject_stale_tabs(client, headers, store, amp_model):
     from app.persistence.database import Database
     from app.persistence.workers import SettingsStore
 
@@ -87,56 +98,54 @@ def test_settings_are_owner_only_durable_and_reject_stale_tabs(console_runtime, 
         "future-acp": {"model": "custom/model", "effort": "low"},
     }
     payload = {"models": models, "expected_revision": 0}
-    with TestClient(create_app(console_runtime)) as client:
-        assert client.get("/api/settings").status_code == 401
-        assert client.put("/api/settings", json=payload).status_code == 401
-        headers = console_runtime.issuer.headers()
-        initial = client.get("/api/settings", headers=headers)
-        assert initial.status_code == 200
-        assert initial.json() == {"models": {}, "revision": 0}
-        assert initial.headers["cache-control"] == "no-store"
-        assert client.put("/api/settings", json=payload, headers={
-            **headers, "Origin": "https://other.test",
-        }).status_code == 403
-        # An older console and a new console must still share the same revision fence.
-        with ThreadPoolExecutor(2) as executor:
-            responses = list(executor.map(lambda path: client.put(path, json=payload, headers=headers),
-                                          ["/api/settings", "/api/settings/values/coding-models"]))
-        assert sorted(response.status_code for response in responses) == [200, 409]
-        conflict = next(response for response in responses if response.status_code == 409)
-        assert conflict.json() == {"detail": "settings_conflict"}
-        saved = {
-            "models": {
-                agent: {
-                    "model": entry["model"].strip(),
-                    "effort": entry["effort"],
-                    "utility_model": entry["utility_model"].strip() if "utility_model" in entry else None,
-                    "utility_effort": entry.get("utility_effort"),
-                }
-                for agent, entry in models.items()
-            },
-            "revision": 1,
-        }
-        assert client.get("/api/settings", headers=headers).json() == saved
-        # Schema initialization / a second server must retain the saved values.
-        other = Database(store.database_url)
-        try:
-            other.init_db()
-            assert SettingsStore(other).get().model_dump() == saved
-        finally:
-            other.close()
-        effort_only = client.put("/api/settings", json={
-            "models": {"agy": {"model": "  ", "effort": "low"}}, "expected_revision": 1,
-        }, headers=headers)
-        assert effort_only.json() == {
-            "models": {"agy": {"model": None, "effort": "low", "utility_model": None, "utility_effort": None}},
-            "revision": 2,
-        }
-        reset = client.put("/api/settings", json={"models": {}, "expected_revision": 2}, headers=headers)
-        assert reset.json() == {"models": {}, "revision": 3}
+    assert client.get("/api/settings").status_code == 401
+    assert client.put("/api/settings", json=payload).status_code == 401
+    initial = client.get("/api/settings", headers=headers)
+    assert initial.status_code == 200
+    assert initial.json() == {"models": {}, "revision": 0}
+    assert initial.headers["cache-control"] == "no-store"
+    assert client.put("/api/settings", json=payload, headers={
+        **headers, "Origin": "https://other.test",
+    }).status_code == 403
+    # An older console and a new console must still share the same revision fence.
+    with ThreadPoolExecutor(2) as executor:
+        responses = list(executor.map(lambda path: client.put(path, json=payload, headers=headers),
+                                      ["/api/settings", "/api/settings/values/coding-models"]))
+    assert sorted(response.status_code for response in responses) == [200, 409]
+    conflict = next(response for response in responses if response.status_code == 409)
+    assert conflict.json() == {"detail": "settings_conflict"}
+    saved = {
+        "models": {
+            agent: {
+                "model": entry["model"].strip(),
+                "effort": entry["effort"],
+                "utility_model": entry["utility_model"].strip() if "utility_model" in entry else None,
+                "utility_effort": entry.get("utility_effort"),
+            }
+            for agent, entry in models.items()
+        },
+        "revision": 1,
+    }
+    assert client.get("/api/settings", headers=headers).json() == saved
+    # Schema initialization / a second server must retain the saved values.
+    other = Database(store.database_url)
+    try:
+        other.init_db()
+        assert SettingsStore(other).get().model_dump() == saved
+    finally:
+        other.close()
+    effort_only = client.put("/api/settings", json={
+        "models": {"agy": {"model": "  ", "effort": "low"}}, "expected_revision": 1,
+    }, headers=headers)
+    assert effort_only.json() == {
+        "models": {"agy": {"model": None, "effort": "low", "utility_model": None, "utility_effort": None}},
+        "revision": 2,
+    }
+    reset = client.put("/api/settings", json={"models": {}, "expected_revision": 2}, headers=headers)
+    assert reset.json() == {"models": {}, "revision": 3}
 
 
-def test_settings_can_retain_but_not_copy_a_legacy_effort(console_runtime, store):
+def test_settings_can_retain_but_not_copy_a_legacy_effort(client, headers, store):
     from app.domain.models import AgentModelSettings
     from app.persistence.workers import SettingsStore
 
@@ -150,49 +159,46 @@ def test_settings_can_retain_but_not_copy_a_legacy_effort(console_runtime, store
         expected_revision=0,
     )
     path = "/api/settings/values/coding-models"
-    with TestClient(create_app(console_runtime)) as client:
-        headers = console_runtime.issuer.headers()
-        models = client.get(path, headers=headers).json()["models"]
-        models["agy"] = {"model": None, "effort": "max", "utility_model": None, "utility_effort": None}
-        payload = {"models": models, "expected_revision": 1}
-        assert client.put(path, json=payload, headers=headers).json() == {"models": models, "revision": 2}
-        assert client.put(path, json=payload, headers=headers).status_code == 409
-        # Updating utility independently can still retain an untouched legacy coding effort.
-        models["codex"]["utility_model"] = "fast-new"
-        models["codex"]["utility_effort"] = "low"
-        assert client.put(path, json={"models": models, "expected_revision": 2}, headers=headers).json() == {
-            "models": models, "revision": 3,
-        }
-        models["codex"]["model"] = "other"
-        assert client.put(path, json={"models": models, "expected_revision": 3}, headers=headers).status_code == 422
-        models["codex"]["model"] = "prior"
-        models["codex"]["utility_model"] = "other-fast"
-        models["codex"]["utility_effort"] = "ultra"
-        assert client.put(path, json={"models": models, "expected_revision": 3}, headers=headers).status_code == 422
+    models = client.get(path, headers=headers).json()["models"]
+    models["agy"] = {"model": None, "effort": "max", "utility_model": None, "utility_effort": None}
+    payload = {"models": models, "expected_revision": 1}
+    assert client.put(path, json=payload, headers=headers).json() == {"models": models, "revision": 2}
+    assert client.put(path, json=payload, headers=headers).status_code == 409
+    # Updating utility independently can still retain an untouched legacy coding effort.
+    models["codex"]["utility_model"] = "fast-new"
+    models["codex"]["utility_effort"] = "low"
+    assert client.put(path, json={"models": models, "expected_revision": 2}, headers=headers).json() == {
+        "models": models, "revision": 3,
+    }
+    models["codex"]["model"] = "other"
+    assert client.put(path, json={"models": models, "expected_revision": 3}, headers=headers).status_code == 422
+    models["codex"]["model"] = "prior"
+    models["codex"]["utility_model"] = "other-fast"
+    models["codex"]["utility_effort"] = "ultra"
+    assert client.put(path, json={"models": models, "expected_revision": 3}, headers=headers).status_code == 422
 
 
-def test_worker_agent_override_is_scoped_and_survives_reconnect(console_runtime, store):
+def test_worker_agent_override_is_scoped_and_survives_reconnect(console_runtime, client, store):
     path = "/api/settings/values/worker-agents"
     register_worker(store, "a", allowed_coding_agents=["codex", "amp"])
     register_worker(store, "b")
-    with TestClient(create_app(console_runtime)) as client:
-        headers = console_runtime.issuer.headers()
-        body = {"worker_id": "a", "default_coding_agent": "amp", "expected_default_coding_agent": None}
-        assert client.put(path, json=body).status_code == 401
-        assert client.put(path, json={**body, "worker_id": "b"}, headers=headers).status_code == 422
-        assert client.put(path, json=body, headers=headers).status_code == 200
-        assert client.put(path, json=body, headers=headers).status_code == 409
-        # Re-registration can revoke a capability; it must not overwrite the operator's setting.
-        register_worker(store, "a", epoch="next")
-        a, b = client.get(path, headers=headers).json()["workers"]
-        assert a["default_coding_agent"] == "amp" and a["allowed_coding_agents"] == ["codex"]
-        assert b["default_coding_agent"] is None
-        reset = client.put(path, json={**body, "default_coding_agent": None, "expected_default_coding_agent": "amp"},
-                           headers=headers)
-        assert reset.json()["workers"][0]["default_coding_agent"] is None
+    headers = console_runtime.issuer.headers()
+    body = {"worker_id": "a", "default_coding_agent": "amp", "expected_default_coding_agent": None}
+    assert client.put(path, json=body).status_code == 401
+    assert client.put(path, json={**body, "worker_id": "b"}, headers=headers).status_code == 422
+    assert client.put(path, json=body, headers=headers).status_code == 200
+    assert client.put(path, json=body, headers=headers).status_code == 409
+    # Re-registration can revoke a capability; it must not overwrite the operator's setting.
+    register_worker(store, "a", epoch="next")
+    a, b = client.get(path, headers=headers).json()["workers"]
+    assert a["default_coding_agent"] == "amp" and a["allowed_coding_agents"] == ["codex"]
+    assert b["default_coding_agent"] is None
+    reset = client.put(path, json={**body, "default_coding_agent": None, "expected_default_coding_agent": "amp"},
+                       headers=headers)
+    assert reset.json()["workers"][0]["default_coding_agent"] is None
 
 
-def test_skill_repository_can_be_selected_and_cleared_without_changing_models(console_runtime, recording_resources, monkeypatch):
+def test_skill_repository_can_be_selected_and_cleared_without_changing_models(console_runtime, client, headers, recording_resources, monkeypatch):
     console_runtime.github = RecordingGitHub()
     sdk = Mock()
     sdk.rest.apps.async_get_repo_installation = AsyncMock(return_value=SimpleNamespace(
@@ -200,20 +206,18 @@ def test_skill_repository_can_be_selected_and_cleared_without_changing_models(co
     ))
     monkeypatch.setattr(RecordingGitHub, "_client", lambda *args, **kwargs: sdk)
     path = "/api/settings/values/skill-repository"
-    with TestClient(create_app(console_runtime)) as client:
-        headers = console_runtime.issuer.headers()
-        assert client.get(path).status_code == 401
-        assert client.get(path, headers=headers).json() is None
-        body = {"target": {"repo": "owner/skills", "installation_id": 42}, "expected_repository": None}
-        assert client.put(path, json=body, headers={**headers, "Origin": "https://other.test"}).status_code == 403
-        wrong_grant = {**body, "target": {"repo": "owner/skills", "installation_id": 7}}
-        assert client.put(path, json=wrong_grant, headers=headers).status_code == 403
-        assert client.put(path, json=body, headers=headers).json() == "owner/skills"
-        assert client.get(path, headers=headers).json() == "owner/skills"
-        assert client.put(path, json={**body, "target": None}, headers=headers).status_code == 409
-        assert client.put(path, json={"target": None, "expected_repository": "owner/skills"}, headers=headers).json() is None
-        assert client.get(path, headers=headers).json() is None
-        assert client.get("/api/settings/values/coding-models", headers=headers).json()["revision"] == 0
+    assert client.get(path).status_code == 401
+    assert client.get(path, headers=headers).json() is None
+    body = {"target": {"repo": "owner/skills", "installation_id": 42}, "expected_repository": None}
+    assert client.put(path, json=body, headers={**headers, "Origin": "https://other.test"}).status_code == 403
+    wrong_grant = {**body, "target": {"repo": "owner/skills", "installation_id": 7}}
+    assert client.put(path, json=wrong_grant, headers=headers).status_code == 403
+    assert client.put(path, json=body, headers=headers).json() == "owner/skills"
+    assert client.get(path, headers=headers).json() == "owner/skills"
+    assert client.put(path, json={**body, "target": None}, headers=headers).status_code == 409
+    assert client.put(path, json={"target": None, "expected_repository": "owner/skills"}, headers=headers).json() is None
+    assert client.get(path, headers=headers).json() is None
+    assert client.get("/api/settings/values/coding-models", headers=headers).json()["revision"] == 0
 
 
 @pytest.mark.parametrize("agent,model,effort", [
@@ -226,17 +230,15 @@ def test_skill_repository_can_be_selected_and_cleared_without_changing_models(co
     ("amp", "openai/gpt", "--flag"), ("amp", None, "high"), ("agy", "--flag", None),
     ("agy", "gemini", "ultra"), ("bad key", None, None),
 ])
-def test_invalid_model_settings_never_write(console_runtime, agent, model, effort):
-    with TestClient(create_app(console_runtime)) as client:
-        headers = console_runtime.issuer.headers()
-        for entry in (
-            {"model": model, "effort": effort},
-            {"model": None, "effort": None, "utility_model": model, "utility_effort": effort},
-        ):
-            payload = {"models": {agent: entry}, "expected_revision": 0}
-            response = client.put("/api/settings", json=payload, headers=headers)
-            assert response.status_code == 422, response.text
-        assert client.get("/api/settings", headers=headers).json()["revision"] == 0
+def test_invalid_model_settings_never_write(client, headers, agent, model, effort):
+    for entry in (
+        {"model": model, "effort": effort},
+        {"model": None, "effort": None, "utility_model": model, "utility_effort": effort},
+    ):
+        payload = {"models": {agent: entry}, "expected_revision": 0}
+        response = client.put("/api/settings", json=payload, headers=headers)
+        assert response.status_code == 422, response.text
+    assert client.get("/api/settings", headers=headers).json()["revision"] == 0
 
 
 @pytest.mark.parametrize("changes", [
@@ -245,64 +247,57 @@ def test_invalid_model_settings_never_write(console_runtime, agent, model, effor
     {"models": {"agy": {"model": None, "effort": None, "utility": {"model": "gemini", "effort": None}}}},
     {"models": []}, {"codex_model": "obsolete"}, {"utility_models": {}},
 ])
-def test_invalid_settings_never_write(console_runtime, changes):
-    with TestClient(create_app(console_runtime)) as client:
-        headers = console_runtime.issuer.headers()
-        response = client.put("/api/settings", json={
-            "models": {}, "expected_revision": 0, **changes,
-        }, headers=headers)
-        assert response.status_code == 422, response.text
-        assert client.get("/api/settings", headers=headers).json()["revision"] == 0
+def test_invalid_settings_never_write(client, headers, changes):
+    response = client.put("/api/settings", json={
+        "models": {}, "expected_revision": 0, **changes,
+    }, headers=headers)
+    assert response.status_code == 422, response.text
+    assert client.get("/api/settings", headers=headers).json()["revision"] == 0
 
 
 @pytest.mark.parametrize("task", [
     "\n完整内容 α\r\n第二行 β\n",
     "中" * 10922 + "ab",
 ], ids=["exact-text", "32-kib"])
-def test_manual_creation_without_issue_is_atomic_visible_and_owner_only(console_runtime, store, recording_resources, task):
+def test_manual_creation_without_issue_is_atomic_visible_and_owner_only(console_runtime, client, headers, store, recording_resources, task):
     console_runtime.github = RecordingGitHub()
     payload = {
         "repo": "owner/new-repo", "installation_id": 42,
         "task_content": task,
         "coding_agent": "amp",
     }
-    with TestClient(create_app(console_runtime)) as client:
-        assert client.post("/api/flows", json=payload).status_code == 401
-        headers = console_runtime.issuer.headers()
-        assert client.post("/api/flows", json=payload, headers={**headers, "Origin": "https://other.test"}).status_code == 403
-        response = client.post("/api/flows", json=payload, headers=headers)
-        assert response.status_code == 201, response.text
-        detail = response.json()
-        assert response.headers["cache-control"] == "no-store"
-        assert detail["issue_number"] is None and detail["issue_url"] is None
-        assert detail["title"] is None and detail["task_content"] == task
-        assert detail["current_attempt_coding_agent"] == "amp"
-        assert detail["phase"] == "queued"
-        assert client.get(f"/api/flows/{detail['id']}", headers=headers).json()["task_content"] == payload["task_content"]
-        assert client.get("/api/flows", headers=headers).json()["items"][0]["id"] == detail["id"]
+    assert client.post("/api/flows", json=payload).status_code == 401
+    assert client.post("/api/flows", json=payload, headers={**headers, "Origin": "https://other.test"}).status_code == 403
+    response = client.post("/api/flows", json=payload, headers=headers)
+    assert response.status_code == 201, response.text
+    detail = response.json()
+    assert response.headers["cache-control"] == "no-store"
+    assert detail["issue_number"] is None and detail["issue_url"] is None
+    assert detail["title"] is None and detail["task_content"] == task
+    assert detail["current_attempt_coding_agent"] == "amp"
+    assert detail["phase"] == "queued"
+    assert client.get(f"/api/flows/{detail['id']}", headers=headers).json()["task_content"] == payload["task_content"]
+    assert client.get("/api/flows", headers=headers).json()["items"][0]["id"] == detail["id"]
     flow = store.flows.get_flow(detail["id"])
     assert flow.base_branch == "main"
     assert flow.repo == payload["repo"] and flow.installation_id == 42
     assert [job.kind for job in store.jobs.list_jobs(flow.id)] == [JobKind.INITIAL]
 
 
-def test_history_link_stays_readable_and_rejects_writes(console_runtime, store):
+def test_history_link_stays_readable_and_rejects_writes(client, headers, store, service):
     source = store.flows.create_flow("owner/repo", None, 42, task_content="旧任务")
-    ControlService(database=store.database).cancel(source)
-    with store.connection() as c:
-        c.execute("UPDATE flows SET history_only=true WHERE id=%s", (source.id,))
+    service.cancel(source)
+    sql_exec(store, "UPDATE flows SET history_only=true WHERE id=%s", (source.id,))
     path = f"/api/flows/{source.id}"
     identity = {"expected_attempt_id": source.required_attempt_id}
-    with TestClient(create_app(console_runtime)) as client:
-        headers = console_runtime.issuer.headers()
-        before = client.get(path, headers=headers).json()
-        assert before["history_only"] and before["lifecycle"] == "archived"
-        for action, body in (("archive", {**identity, "reason": "abandoned", "summary": ""}),
-                             ("resume", identity), ("retry", {}),
-                             ("agent-tasks", {"request_id": str(uuid4()), "instruction": "迟到的请求"})):
-            response = client.post(f"{path}/{action}", headers=headers, json=body)
-            assert (response.status_code, response.json()) == (409, {"detail": "flow_read_only"})
-        assert client.get(path, headers=headers).json() == before
+    before = client.get(path, headers=headers).json()
+    assert before["history_only"] and before["lifecycle"] == "archived"
+    for action, body in (("archive", {**identity, "reason": "abandoned", "summary": ""}),
+                         ("resume", identity), ("retry", {}),
+                         ("agent-tasks", {"request_id": str(uuid4()), "instruction": "迟到的请求"})):
+        response = client.post(f"{path}/{action}", headers=headers, json=body)
+        assert (response.status_code, response.json()) == (409, {"detail": "flow_read_only"})
+    assert client.get(path, headers=headers).json() == before
 
 
 @pytest.mark.parametrize("changes", [
@@ -317,16 +312,15 @@ def test_history_link_stays_readable_and_rejects_writes(console_runtime, store):
     {"installation_id": True},
     {"repo": "owner/repo/extra"},
 ])
-def test_manual_creation_invalid_input_never_writes(console_runtime, store, changes):
+def test_manual_creation_invalid_input_never_writes(console_runtime, client, store, changes):
     payload = {"repo": "owner/repo", "installation_id": 42, "task_content": "完整任务", **changes}
-    with TestClient(create_app(console_runtime)) as client:
-        response = client.post("/api/flows", json=payload, headers=console_runtime.issuer.headers())
-        assert response.status_code == 422, response.text
+    response = client.post("/api/flows", json=payload, headers=console_runtime.issuer.headers())
+    assert response.status_code == 422, response.text
     assert store.flows.list_flows() == []
 
 
 @pytest.mark.parametrize("target_state,status", [("archived", 409), ("permission", 403), ("not_found", 404), ("pull_request", 422)])
-def test_manual_creation_rechecks_remote_access_before_writing(console_runtime, store, monkeypatch, target_state, status):
+def test_manual_creation_rechecks_remote_access_before_writing(console_runtime, client, store, monkeypatch, target_state, status):
     from app.github import GitHubError, GitHubErrorKind, Installation
     from tests.github import RecordingGitHub
 
@@ -345,13 +339,12 @@ def test_manual_creation_rechecks_remote_access_before_writing(console_runtime, 
     monkeypatch.setattr(Installation, "_client", lambda *args, **kwargs: sdk)
     payload = {"repo": "owner/repo", "installation_id": 42,
                **({"issue_number": 7} if target_state == "pull_request" else {"task_content": "拒绝任务"})}
-    with TestClient(create_app(console_runtime)) as client:
-        response = client.post("/api/flows", json=payload, headers=console_runtime.issuer.headers())
-        assert response.status_code == status
+    response = client.post("/api/flows", json=payload, headers=console_runtime.issuer.headers())
+    assert response.status_code == status
     assert store.flows.list_flows() == []
 
 
-def test_creation_targets_include_new_repositories_and_continue_empty_inventory_pages(console_runtime, store, monkeypatch):
+def test_creation_targets_include_new_repositories_and_continue_empty_inventory_pages(console_runtime, client, headers, store, monkeypatch):
     from app.github import Batch, GitHubApp, Repository
     from tests.github import RecordingGitHub
 
@@ -368,22 +361,20 @@ def test_creation_targets_include_new_repositories_and_continue_empty_inventory_
 
     monkeypatch.setattr(GitHubApp, "fetch_installations", installations)
     monkeypatch.setattr(repo_api, "fetch_repositories", repositories)
-    with TestClient(create_app(console_runtime)) as client:
-        assert client.get("/api/flow-targets").status_code == 401
-        headers = console_runtime.issuer.headers()
-        cursor, items = None, []
-        for _ in range(4):
-            page = client.get("/api/flow-targets", params={"cursor": cursor} if cursor else {}, headers=headers)
-            assert page.status_code == 200, page.text
-            assert page.headers["cache-control"] == "no-store"
-            data = page.json()
-            items.extend(data["items"])
-            cursor = data["next_cursor"]
-            assert data["has_more"] is (cursor is not None)
-        assert cursor is None
-        assert items == [{"repo": "owner/new-42", "installation_id": 42}, {"repo": "owner/new-43", "installation_id": 43}]
-        assert client.get("/api/repos", headers=headers).json()["items"] == []
-        assert client.get("/api/flow-targets?cursor=bad", headers=headers).status_code == 409
+    assert client.get("/api/flow-targets").status_code == 401
+    cursor, items = None, []
+    for _ in range(4):
+        page = client.get("/api/flow-targets", params={"cursor": cursor} if cursor else {}, headers=headers)
+        assert page.status_code == 200, page.text
+        assert page.headers["cache-control"] == "no-store"
+        data = page.json()
+        items.extend(data["items"])
+        cursor = data["next_cursor"]
+        assert data["has_more"] is (cursor is not None)
+    assert cursor is None
+    assert items == [{"repo": "owner/new-42", "installation_id": 42}, {"repo": "owner/new-43", "installation_id": 43}]
+    assert client.get("/api/repos", headers=headers).json()["items"] == []
+    assert client.get("/api/flow-targets?cursor=bad", headers=headers).status_code == 409
     assert store.flows.list_flows() == []
 
 
@@ -543,7 +534,7 @@ async def test_console_listener_resyncs_and_delivers_after_reconnect(monkeypatch
     second.__aexit__.assert_awaited_once()
 
 
-async def test_flow_stream_notifies_committed_projection_changes(streaming_console, store, monkeypatch):
+async def test_flow_stream_notifies_committed_projection_changes(streaming_console, store, service, monkeypatch):
     from app.controler.console import events
 
     assert events.KEEP_ALIVE_SECONDS == 15
@@ -569,8 +560,7 @@ async def test_flow_stream_notifies_committed_projection_changes(streaming_conso
         with pytest.raises(RuntimeError, match="rollback"), store.connection() as conn:
             conn.execute("UPDATE flows SET title='Discarded' WHERE id=%s", (flow.id,))
             raise RuntimeError("rollback")
-        with store.connection() as conn:
-            conn.execute("UPDATE flows SET title=title WHERE id=%s", (flow.id,))
+        sql_exec(store, "UPDATE flows SET title=title WHERE id=%s", (flow.id,))
         with pytest.raises(ValueError, match="conclusion"):
             streaming_console.service.finish(flow, reason=ArchiveReason.SUCCEEDED, summary="",
                                              expected_attempt_id=flow.required_attempt_id)
@@ -583,7 +573,7 @@ async def test_flow_stream_notifies_committed_projection_changes(streaming_conso
         await expect_detail(sentinel.id)
 
         # Both commands commit a projection. Only serve's command publishes a board status.
-        ControlService(database=store.database).cancel(flow)
+        service.cancel(flow)
         await expect_detail(flow.id)
         streaming_console.service.cancel(sentinel)
         status = await _next_event(stream, "flow.status.v1")
@@ -591,7 +581,7 @@ async def test_flow_stream_notifies_committed_projection_changes(streaming_conso
         assert data["flow_id"] == sentinel.id and data["payload"]["status"]["lifecycle"] == "archived"
 
 
-async def test_flow_stream_isolates_schemas_and_resyncs_after_listener_loss(streaming_console, store):
+async def test_flow_stream_isolates_schemas_and_resyncs_after_listener_loss(streaming_console, store, service):
     async with asyncio.timeout(10), aclosing(streaming_console.flow_events.frames(int(time.time()) + 60)) as stream:
         assert "event: ready" in await anext(stream)
         # A recovery schema in the same database uses the very same publication trigger.
@@ -614,12 +604,12 @@ async def test_flow_stream_isolates_schemas_and_resyncs_after_listener_loss(stre
             ).fetchall()
             assert terminated == [{"ok": True}]
         assert "event: ready" in await _next_event(stream, "ready")
-        ControlService(database=store.database).cancel(flow)
+        service.cancel(flow)
         resumed = await _next_event(stream, "flow.detail.v1")
         assert json.loads(resumed.split("data: ")[1]) == {"flow_id": flow.id, "payload": {}}
 
 
-def test_console_and_every_public_read_require_owner_before_io(console_runtime, store):
+def test_console_and_every_public_read_require_owner_before_io(console_runtime, client, store):
     flow = store.flows.create_flow("owner/repo", 7, 42)
     ActivityStore(store._db).append(
         flow.id,
@@ -633,64 +623,63 @@ def test_console_and_every_public_read_require_owner_before_io(console_runtime, 
             updated_at=flow.created_at,
         ),
     )
-    with TestClient(create_app(console_runtime)) as client:
-        paths = [
-            "/console",
-            "/console/",
-            "/console/assets/missing.js",
-            "/api/repos",
-            "/api/flows",
-            "/api/flow-events",
-            f"/api/flows/{flow.id}",
-            f"/api/flows/{flow.id}/jobs",
-            f"/api/flows/{flow.id}/activity",
-            f"/api/flows/{flow.id}/activity/content?key=x&version=1",
-            f"/api/flows/{flow.id}/activity/versions?key=x",
-        ]
-        for path in paths:
-            assert client.get(path, headers={"If-None-Match": "anything"}).status_code == 401
-        headers = console_runtime.issuer.headers()
-        response = client.get("/api/flows?q=repo:owner/repo", headers=headers)
-        assert response.status_code == 200
-        assert response.headers["cache-control"] == "no-store"
-        assert response.json()["counts"]["queued"] == 1
-        summary = response.json()["items"][0]
-        assert summary["lifecycle"] == summary["phase"] == "queued"
-        assert summary["current_attempt_id"] == flow.current_attempt_id
-        assert (
-            summary["archive_reason"]
-            is summary["archive_summary"]
-            is summary["archived_at"]
-            is None
-        )
-        assert "installation_id" not in response.text and "payload" not in response.text
-        assert client.get("/api/flows/99999", headers=headers).status_code == 404
-        assert client.get("/api/flows?limit=101", headers=headers).status_code == 422
-        assert client.get("/api/flows?cursor=garbage", headers=headers).status_code == 409
-        assert client.get("/api/flows?q=secret:bad", headers=headers).status_code == 422
-        for query in ("is:done", "status:done"):
-            rejected = client.get("/api/flows", params={"q": query}, headers=headers)
-            assert rejected.status_code == 422 and rejected.json() == {"detail": "search_invalid"}
-        assert (
-            client.get("/api/flows", params={"phase": "done"}, headers=headers).status_code == 422
-        )
-        body = client.get(f"/api/flows/{flow.id}/activity", headers=headers).json()
-        item = body["items"][0]
-        assert (
-            client.get(
-                f"/api/flows/{flow.id}/activity/content",
-                headers=headers,
-                params={"key": item["key"], "version": item["version"]},
-            ).status_code
-            == 200
-        )
-        console = client.get("/console/", headers=headers)
-        policy = console.headers["content-security-policy"]
-        assert "img-src 'self' blob: data: https: http:;" in policy
-        assert "script-src 'self';" in policy and "connect-src 'self';" in policy
-        assert console.headers["referrer-policy"] == "no-referrer"
-        console_runtime.settings.access_owner_email = None
-        assert client.get("/console/", headers=headers).status_code == 503
+    paths = [
+        "/console",
+        "/console/",
+        "/console/assets/missing.js",
+        "/api/repos",
+        "/api/flows",
+        "/api/flow-events",
+        f"/api/flows/{flow.id}",
+        f"/api/flows/{flow.id}/jobs",
+        f"/api/flows/{flow.id}/activity",
+        f"/api/flows/{flow.id}/activity/content?key=x&version=1",
+        f"/api/flows/{flow.id}/activity/versions?key=x",
+    ]
+    for path in paths:
+        assert client.get(path, headers={"If-None-Match": "anything"}).status_code == 401
+    headers = console_runtime.issuer.headers()
+    response = client.get("/api/flows?q=repo:owner/repo", headers=headers)
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    assert response.json()["counts"]["queued"] == 1
+    summary = response.json()["items"][0]
+    assert summary["lifecycle"] == summary["phase"] == "queued"
+    assert summary["current_attempt_id"] == flow.current_attempt_id
+    assert (
+        summary["archive_reason"]
+        is summary["archive_summary"]
+        is summary["archived_at"]
+        is None
+    )
+    assert "installation_id" not in response.text and "payload" not in response.text
+    assert client.get("/api/flows/99999", headers=headers).status_code == 404
+    assert client.get("/api/flows?limit=101", headers=headers).status_code == 422
+    assert client.get("/api/flows?cursor=garbage", headers=headers).status_code == 409
+    assert client.get("/api/flows?q=secret:bad", headers=headers).status_code == 422
+    for query in ("is:done", "status:done"):
+        rejected = client.get("/api/flows", params={"q": query}, headers=headers)
+        assert rejected.status_code == 422 and rejected.json() == {"detail": "search_invalid"}
+    assert (
+        client.get("/api/flows", params={"phase": "done"}, headers=headers).status_code == 422
+    )
+    body = client.get(f"/api/flows/{flow.id}/activity", headers=headers).json()
+    item = body["items"][0]
+    assert (
+        client.get(
+            f"/api/flows/{flow.id}/activity/content",
+            headers=headers,
+            params={"key": item["key"], "version": item["version"]},
+        ).status_code
+        == 200
+    )
+    console = client.get("/console/", headers=headers)
+    policy = console.headers["content-security-policy"]
+    assert "img-src 'self' blob: data: https: http:;" in policy
+    assert "script-src 'self';" in policy and "connect-src 'self';" in policy
+    assert console.headers["referrer-policy"] == "no-referrer"
+    console_runtime.settings.access_owner_email = None
+    assert client.get("/console/", headers=headers).status_code == 503
 
 
 @pytest.fixture
@@ -783,7 +772,7 @@ async def test_append_agent_task_delivers_to_existing_pr_and_records_input_once(
     "queued", "running", "pending_result", "unknown_execution", "triage", "stop",
 ])
 @pytest.mark.ledger_unverified
-def test_append_agent_task_accepts_without_starting_unsafe_work(console_runtime, store, flow_ready_for_agent_task, scenario):
+def test_append_agent_task_accepts_without_starting_unsafe_work(console_runtime, client, store, flow_ready_for_agent_task, scenario):
     flow = flow_ready_for_agent_task
     with store.connection() as connection:
         if scenario in ("archived", "finalizing"):
@@ -816,21 +805,19 @@ def test_append_agent_task_accepts_without_starting_unsafe_work(console_runtime,
         with store.flows.locked(flow.id) as context:
             store.stops.using(context.database).request(flow.id)
         assert store.stops.has_pending(flow.id)
-    with TestClient(create_app(console_runtime)) as client:
-        response = client.post(f"/api/flows/{flow.id}/agent-tasks", headers=console_runtime.issuer.headers(),
-                               json={"instruction": "继续", "request_id": str(uuid4())})
-        assert response.status_code == (409 if scenario in {"archived", "finalizing"} else 200)
-        page = client.get(f"/api/flows/{flow.id}/activity", headers=console_runtime.issuer.headers()).json()
-        messages = [item["body"] for item in page["items"] if item["source"] == "agent_task"]
-        assert messages == ([] if scenario in {"archived", "finalizing"} else ["继续"])
+    response = client.post(f"/api/flows/{flow.id}/agent-tasks", headers=console_runtime.issuer.headers(),
+                           json={"instruction": "继续", "request_id": str(uuid4())})
+    assert response.status_code == (409 if scenario in {"archived", "finalizing"} else 200)
+    page = client.get(f"/api/flows/{flow.id}/activity", headers=console_runtime.issuer.headers()).json()
+    messages = [item["body"] for item in page["items"] if item["source"] == "agent_task"]
+    assert messages == ([] if scenario in {"archived", "finalizing"} else ["继续"])
     queued = store.jobs.list_jobs(flow.id)[1:]
     assert [j.payload["instruction"] for j in queued] == messages
     assert all(j.state is JobState.QUEUED and j.payload["awaiting_turn"] for j in queued)
 
 
-async def test_early_messages_own_distinct_jobs_before_first_session(store, recording_resources):
+async def test_early_messages_own_distinct_jobs_before_first_session(store, service, recording_resources):
     # No PR or worker exists when either message is received.
-    service = ControlService(database=store.database)
     flow = service.create_flow("owner/repo", None, 42, task_content="Original task", images=[PNG_IMAGE])
     service.append_agent_task(flow.id, "First note", str(uuid4()))
     service.append_agent_task(flow.id, "Second note", str(uuid4()))
@@ -850,9 +837,8 @@ async def test_early_messages_own_distinct_jobs_before_first_session(store, reco
 
 
 @pytest.mark.parametrize("when", ["during_execution", "after_failure"])
-async def test_new_message_survives_failed_revision_once(store, recording_resources, when):
+async def test_new_message_survives_failed_revision_once(store, service, recording_resources, when):
     job, result = accepted_coding(store, receive=False)
-    service = ControlService(database=store.database)
     request_id = str(uuid4())
     if when == "during_execution":
         service.append_agent_task(job.flow_id, "Continue the review", request_id)
@@ -864,7 +850,7 @@ async def test_new_message_survives_failed_revision_once(store, recording_resour
     assert store.flows.get_flow(job.flow_id).state is FlowState.BLOCKED
     if when == "after_failure":
         service.append_agent_task(job.flow_id, "Continue the review", request_id)
-    restarted = ControlService(database=store.database)
+    restarted = service
     restarted.dispatch_pending_inputs()
     restarted.append_agent_task(job.flow_id, "Continue the review", request_id)
     restarted.dispatch_pending_inputs()
@@ -875,42 +861,38 @@ async def test_new_message_survives_failed_revision_once(store, recording_resour
     assert store.reviews.batch_for_job(replacement) is None
 
 
-def test_append_agent_task_requires_owner_same_origin_and_valid_input(console_runtime, store, flow_ready_for_agent_task):
+def test_append_agent_task_requires_owner_same_origin_and_valid_input(console_runtime, client, headers, store, flow_ready_for_agent_task):
     path = f"/api/flows/{flow_ready_for_agent_task.id}/agent-tasks"
     body = {"instruction": "继续", "request_id": str(uuid4())}
-    with TestClient(create_app(console_runtime)) as client:
-        headers = console_runtime.issuer.headers()
-        assert client.post(path, json=body).status_code == 401
-        assert client.post(path, json=body, headers=console_runtime.issuer.headers(
-            email="other@example.com")).status_code == 403
-        assert client.post(path, json=body, headers=headers | {"Origin": "https://evil.test"}).status_code == 403
-        assert client.post(path, json=body | {"force": True}, headers=headers).status_code == 422
-        assert client.post(path, json=body | {"author": "someone@example.com"}, headers=headers).status_code == 422
-        for text in ("", " \n ", "x" * 16001, "bad\0text"):
-            assert client.post(path, json=body | {"instruction": text}, headers=headers).status_code == 422
-        assert client.post(path, json=body | {"request_id": "invalid"}, headers=headers).status_code == 422
-        assert client.post("/api/flows/99999/agent-tasks", json=body, headers=headers).status_code == 404
+    assert client.post(path, json=body).status_code == 401
+    assert client.post(path, json=body, headers=console_runtime.issuer.headers(
+        email="other@example.com")).status_code == 403
+    assert client.post(path, json=body, headers=headers | {"Origin": "https://evil.test"}).status_code == 403
+    assert client.post(path, json=body | {"force": True}, headers=headers).status_code == 422
+    assert client.post(path, json=body | {"author": "someone@example.com"}, headers=headers).status_code == 422
+    for text in ("", " \n ", "x" * 16001, "bad\0text"):
+        assert client.post(path, json=body | {"instruction": text}, headers=headers).status_code == 422
+    assert client.post(path, json=body | {"request_id": "invalid"}, headers=headers).status_code == 422
+    assert client.post("/api/flows/99999/agent-tasks", json=body, headers=headers).status_code == 404
     assert len(store.jobs.list_jobs(flow_ready_for_agent_task.id)) == 1
 
 
-def test_concurrent_agent_task_requests_enqueue_once(console_runtime, store, flow_ready_for_agent_task):
+def test_concurrent_agent_task_requests_enqueue_once(client, headers, store, flow_ready_for_agent_task):
     # Two browser tabs can submit the same request before either receives a response.
     barrier = Barrier(2)
     body = {"instruction": "继续处理边界情况", "request_id": str(uuid4())}
-    with TestClient(create_app(console_runtime)) as client:
-        headers = console_runtime.issuer.headers()
 
-        def submit():
-            barrier.wait()
-            return client.post(f"/api/flows/{flow_ready_for_agent_task.id}/agent-tasks", json=body, headers=headers)
+    def submit():
+        barrier.wait()
+        return client.post(f"/api/flows/{flow_ready_for_agent_task.id}/agent-tasks", json=body, headers=headers)
 
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            responses = list(pool.map(lambda _: submit(), range(2)))
-        assert [response.status_code for response in responses] == [200, 200]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        responses = list(pool.map(lambda _: submit(), range(2)))
+    assert [response.status_code for response in responses] == [200, 200]
     assert len(store.jobs.list_jobs(flow_ready_for_agent_task.id)) == 2
 
 
-def test_append_agent_task_preserves_due_feedback(console_runtime, store, flow_ready_for_agent_task):
+def test_append_agent_task_preserves_due_feedback(console_runtime, client, store, flow_ready_for_agent_task):
     # Already-relayed feedback keeps its deadline; the owner batch does not consume or reschedule it.
     flow = flow_ready_for_agent_task
     store.reviews.ingest(flow.id, "feedback", "issue_comment", {}, FeedbackUpdate(
@@ -923,34 +905,29 @@ def test_append_agent_task_preserves_due_feedback(console_runtime, store, flow_r
     with store.connection() as connection:
         connection.execute("UPDATE review_buffers SET due_at=now() WHERE flow_id=%s", (flow.id,))
         before = connection.execute("SELECT due_at FROM review_buffers WHERE flow_id=%s", (flow.id,)).fetchone()
-    with TestClient(create_app(console_runtime)) as client:
-        response = client.post(f"/api/flows/{flow.id}/agent-tasks", headers=console_runtime.issuer.headers(),
-                               json={"instruction": "Use 10", "request_id": str(uuid4())})
-        assert response.status_code == 200
+    response = client.post(f"/api/flows/{flow.id}/agent-tasks", headers=console_runtime.issuer.headers(),
+                           json={"instruction": "Use 10", "request_id": str(uuid4())})
+    assert response.status_code == 200
     job = store.jobs.list_jobs(flow.id)[-1]
     assert store.reviews.batch_for_job(job) is None
     assert [item.body for item in store.reviews.pending(flow.id)] == ["Which limit?"]
-    with store.connection() as connection:
-        assert connection.execute("SELECT due_at FROM review_buffers WHERE flow_id=%s", (flow.id,)).fetchone() == before
+    assert sql_one(store, "SELECT due_at FROM review_buffers WHERE flow_id=%s", (flow.id,)) == before
     assert store.reviews.claim_due() == []
-    with store.connection() as connection:
-        connection.execute("UPDATE jobs SET state='done' WHERE id=%s", (job.id,))
+    sql_exec(store, "UPDATE jobs SET state='done' WHERE id=%s", (job.id,))
     resumed = store.reviews.claim_due()[0]
     assert resumed.id > waiting.id
     assert [item.github_id for item in resumed.feedback] == [101]
 
 
-def test_append_agent_task_rolls_back_when_input_cannot_be_recorded(console_runtime, store, flow_ready_for_agent_task, monkeypatch):
+def test_append_agent_task_rolls_back_when_input_cannot_be_recorded(client, headers, store, flow_ready_for_agent_task, monkeypatch):
     path = f"/api/flows/{flow_ready_for_agent_task.id}/agent-tasks"
     body = {"instruction": "继续", "request_id": str(uuid4())}
-    with TestClient(create_app(console_runtime)) as client:
-        headers = console_runtime.issuer.headers()
-        with monkeypatch.context() as patch:
-            patch.setattr(ActivityStore, "append", Mock(side_effect=RuntimeError("archive unavailable")))
-            with pytest.raises(RuntimeError, match="archive unavailable"):
-                client.post(path, json=body, headers=headers)
-        assert len(store.jobs.list_jobs(flow_ready_for_agent_task.id)) == 1
-        assert client.post(path, json=body, headers=headers).status_code == 200
+    with monkeypatch.context() as patch:
+        patch.setattr(ActivityStore, "append", Mock(side_effect=RuntimeError("archive unavailable")))
+        with pytest.raises(RuntimeError, match="archive unavailable"):
+            client.post(path, json=body, headers=headers)
+    assert len(store.jobs.list_jobs(flow_ready_for_agent_task.id)) == 1
+    assert client.post(path, json=body, headers=headers).status_code == 200
 
 
 @pytest.mark.parametrize("command", ["archive", "resume", "retry"])
@@ -971,13 +948,13 @@ def test_append_agent_task_rolls_back_when_input_cannot_be_recorded(console_runt
     ids=["direct-http", "direct-https", "https-tunnel", "rewritten-host-proxy"],
 )
 def test_console_commands_require_owner_json_and_same_origin(
-    console_runtime, store, base_url, origin_headers, command
+    console_runtime, store, service, base_url, origin_headers, command
 ):
     # TLS termination (and sometimes Host rewriting) changes the backend URL,
     # while the browser still sends the public HTTPS Origin for a same-origin POST.
     flow = store.flows.create_flow("owner/repo", 7, 42)
     if command == "resume":
-        ControlService(database=store.database).cancel(flow)
+        service.cancel(flow)
     elif command == "retry":
         flow = apply_flow_event(store, flow, FlowEvent.RESULT_FAILED)
     payload = {
@@ -1054,65 +1031,64 @@ async def test_merged_console_is_archived_while_original_cleanup_is_pending(cons
 
 
 @pytest.mark.parametrize("reason", ["succeeded", "abandoned"])
-def test_archive_is_idempotent_and_resume_starts_a_new_attempt(console_runtime, store, reason):
+def test_archive_is_idempotent_and_resume_starts_a_new_attempt(console_runtime, client, store, reason):
     flow = store.flows.create_flow("owner/repo", 7, 42, coding_agent="codex")
     path = f"/api/flows/{flow.id}/archive"
     payload = {"reason": reason, "summary": "本次执行结论", "expected_attempt_id": flow.current_attempt_id}
-    with TestClient(create_app(console_runtime)) as client:
-        headers = console_runtime.issuer.headers()
-        response = client.post(path, json=payload, headers=headers)
-        assert response.status_code == 200
-        archived = response.json()
-        assert archived["phase"] == archived["lifecycle"] == "archived"
-        assert archived["current_attempt_id"] == flow.current_attempt_id and archived["archive_reason"] == reason
-        assert archived["archive_summary"] == "本次执行结论"
-        assert (
-            archived["archived_at"]
-            == store.flows.get_flow(flow.id).model_dump(mode="json")["archived_at"]
-        )
-        assert archived["archived_at"] is not None
-        assert client.post(path, json=payload, headers=headers).json() == archived
-        activity = ActivityStore(store.database)
-        first_archive = activity.archived(flow.id, flow.required_attempt_id)
-        assert first_archive is not None and first_archive.metadata["archive_reason"] == reason
-        assert first_archive.metadata["archive_summary"] == payload["summary"]
-        assert first_archive.occurred_at == store.flows.get_flow(flow.id).archived_at
-        assert store.attempts.get_delivery(flow.id) is None
-        refused = client.post(f"/api/flows/{flow.id}/retry", json={}, headers=headers)
-        assert refused.status_code == 409 and refused.json() == {"detail": "retry_archived"}
-        assert ConsoleStore(store.database).detail(flow.id).current_attempt_id == flow.current_attempt_id
-        resumed = client.post(
-            f"/api/flows/{flow.id}/resume",
-            json={"expected_attempt_id": flow.current_attempt_id, "coding_agent": "amp"},
-            headers=headers,
-        )
-        assert resumed.status_code == 200
-        body = resumed.json()
-        assert archived["current_attempt_coding_agent"] == "codex" and body["current_attempt_coding_agent"] == "amp"
-        assert body["id"] == flow.id and body["current_attempt_id"] != flow.current_attempt_id
-        assert body["lifecycle"] == body["phase"] == "queued"
-        assert body["archive_reason"] is body["archive_summary"] is body["archived_at"] is None
-        for command, stale, code in (
-            ("archive", payload, "archive_rejected"),
-            ("resume", {"expected_attempt_id": flow.current_attempt_id}, "resume_rejected"),
-            ("resume", {"expected_attempt_id": body["current_attempt_id"]}, "resume_rejected"),
-        ):
-            rejected = client.post(f"/api/flows/{flow.id}/{command}", json=stale, headers=headers)
-            assert rejected.status_code == 409 and rejected.json() == {"detail": code}
-        assert activity.archived(flow.id, flow.required_attempt_id) == first_archive
-        assert activity.archived(flow.id, body["current_attempt_id"]) is None
-        jobs = store.jobs.list_jobs(flow.id)
-        assert [j.kind for j in jobs] == [JobKind.INITIAL]
-        assert all(j.attempt_id == body["current_attempt_id"] for j in jobs)
+    headers = console_runtime.issuer.headers()
+    response = client.post(path, json=payload, headers=headers)
+    assert response.status_code == 200
+    archived = response.json()
+    assert archived["phase"] == archived["lifecycle"] == "archived"
+    assert archived["current_attempt_id"] == flow.current_attempt_id and archived["archive_reason"] == reason
+    assert archived["archive_summary"] == "本次执行结论"
+    assert (
+        archived["archived_at"]
+        == store.flows.get_flow(flow.id).model_dump(mode="json")["archived_at"]
+    )
+    assert archived["archived_at"] is not None
+    assert client.post(path, json=payload, headers=headers).json() == archived
+    activity = ActivityStore(store.database)
+    first_archive = activity.archived(flow.id, flow.required_attempt_id)
+    assert first_archive is not None and first_archive.metadata["archive_reason"] == reason
+    assert first_archive.metadata["archive_summary"] == payload["summary"]
+    assert first_archive.occurred_at == store.flows.get_flow(flow.id).archived_at
+    assert store.attempts.get_delivery(flow.id) is None
+    refused = client.post(f"/api/flows/{flow.id}/retry", json={}, headers=headers)
+    assert refused.status_code == 409 and refused.json() == {"detail": "retry_archived"}
+    assert ConsoleStore(store.database).detail(flow.id).current_attempt_id == flow.current_attempt_id
+    resumed = client.post(
+        f"/api/flows/{flow.id}/resume",
+        json={"expected_attempt_id": flow.current_attempt_id, "coding_agent": "amp"},
+        headers=headers,
+    )
+    assert resumed.status_code == 200
+    body = resumed.json()
+    assert archived["current_attempt_coding_agent"] == "codex" and body["current_attempt_coding_agent"] == "amp"
+    assert body["id"] == flow.id and body["current_attempt_id"] != flow.current_attempt_id
+    assert body["lifecycle"] == body["phase"] == "queued"
+    assert body["archive_reason"] is body["archive_summary"] is body["archived_at"] is None
+    for command, stale, code in (
+        ("archive", payload, "archive_rejected"),
+        ("resume", {"expected_attempt_id": flow.current_attempt_id}, "resume_rejected"),
+        ("resume", {"expected_attempt_id": body["current_attempt_id"]}, "resume_rejected"),
+    ):
+        rejected = client.post(f"/api/flows/{flow.id}/{command}", json=stale, headers=headers)
+        assert rejected.status_code == 409 and rejected.json() == {"detail": code}
+    assert activity.archived(flow.id, flow.required_attempt_id) == first_archive
+    assert activity.archived(flow.id, body["current_attempt_id"]) is None
+    jobs = store.jobs.list_jobs(flow.id)
+    assert [j.kind for j in jobs] == [JobKind.INITIAL]
+    assert all(j.attempt_id == body["current_attempt_id"] for j in jobs)
 
-        # Once the replacement also archives, state alone would allow the old tab to start C.
-        latest = client.post(path, json=payload | {"expected_attempt_id": body["current_attempt_id"]},
-                             headers=headers)
-        assert latest.status_code == 200 and latest.json()["lifecycle"] == "archived"
-        stale = client.post(f"/api/flows/{flow.id}/resume",
-                            json={"expected_attempt_id": flow.current_attempt_id}, headers=headers)
-        assert stale.status_code == 409
-        assert store.flows.get_flow(flow.id).current_attempt_id == body["current_attempt_id"]
+    # Once the replacement also archives, state alone would allow the old tab to start C.
+    latest = client.post(path, json=payload | {"expected_attempt_id": body["current_attempt_id"]},
+                         headers=headers)
+    assert latest.status_code == 200 and latest.json()["lifecycle"] == "archived"
+    stale = client.post(f"/api/flows/{flow.id}/resume",
+                        json={"expected_attempt_id": flow.current_attempt_id}, headers=headers)
+    assert stale.status_code == 409
+    assert store.flows.get_flow(flow.id).current_attempt_id == body["current_attempt_id"]
 
 
 @pytest.mark.parametrize(
@@ -1144,34 +1120,32 @@ def test_archive_and_resume_reject_invalid_fields(model, payload, field, error):
     assert ((field,), error) in [(e["loc"], e["type"]) for e in failure.value.errors()]
 
 
-def test_archive_refuses_empty_success_or_unmerged_pr_without_changes(console_runtime, store):
+def test_archive_refuses_empty_success_or_unmerged_pr_without_changes(console_runtime, client, store):
     flow = store.flows.create_flow("owner/repo", 7, 42)
     console = ConsoleStore(store.database)
-    with TestClient(create_app(console_runtime)) as client:
-        for summary in ("", "   ", "PR has not merged"):
-            if summary.strip():
-                delivery = store.attempts.bind_delivery(flow.required_attempt_id, "flow/7")
-                delivery.state, delivery.pr_number = DeliveryState.OPEN, 17
-                store.attempts.update_delivery(delivery)
-            before = console.detail(flow.id)
-            response = client.post(
-                f"/api/flows/{flow.id}/archive",
-                headers=console_runtime.issuer.headers(),
-                json={"reason": "succeeded", "summary": summary, "expected_attempt_id": flow.current_attempt_id},
-            )
-            assert response.status_code == 409 and response.json() == {"detail": "archive_rejected"}
-            assert console.detail(flow.id) == before
-
-
-def test_archive_request_reports_server_outcome_while_stop_is_pending(console_runtime, store):
-    flow, job = running(store)
-    with TestClient(create_app(console_runtime)) as client:
+    for summary in ("", "   ", "PR has not merged"):
+        if summary.strip():
+            delivery = store.attempts.bind_delivery(flow.required_attempt_id, "flow/7")
+            delivery.state, delivery.pr_number = DeliveryState.OPEN, 17
+            store.attempts.update_delivery(delivery)
+        before = console.detail(flow.id)
         response = client.post(
             f"/api/flows/{flow.id}/archive",
             headers=console_runtime.issuer.headers(),
-            json={"reason": "abandoned", "summary": "停止本次执行", "expected_attempt_id": flow.current_attempt_id},
+            json={"reason": "succeeded", "summary": summary, "expected_attempt_id": flow.current_attempt_id},
         )
-        client.portal.call(lambda: None)
+        assert response.status_code == 409 and response.json() == {"detail": "archive_rejected"}
+        assert console.detail(flow.id) == before
+
+
+def test_archive_request_reports_server_outcome_while_stop_is_pending(console_runtime, client, store):
+    flow, job = running(store)
+    response = client.post(
+        f"/api/flows/{flow.id}/archive",
+        headers=console_runtime.issuer.headers(),
+        json={"reason": "abandoned", "summary": "停止本次执行", "expected_attempt_id": flow.current_attempt_id},
+    )
+    client.portal.call(lambda: None)
     assert response.status_code == 200
     body = response.json()
     assert body["lifecycle"] == "archived" and body["phase"] == "archived"
@@ -1181,23 +1155,21 @@ def test_archive_request_reports_server_outcome_while_stop_is_pending(console_ru
     assert store.flows.get_flow_execution(flow.id).released_at is None
 
 
-def test_retry_commits_one_replacement_job(console_runtime, store):
+def test_retry_commits_one_replacement_job(console_runtime, client, store):
     # A blocked retry requeues work within this round and notifies only after commit.
     flow = store.flows.create_flow("owner/repo", 7, 42)
     original = enqueue_job(store, flow.id, JobKind.INITIAL, payload={"issue_number": 7})
-    with store.connection() as connection:
-        connection.execute("UPDATE jobs SET state='failed' WHERE id=%s", (original.id,))
+    sql_exec(store, "UPDATE jobs SET state='failed' WHERE id=%s", (original.id,))
     flow = apply_flow_event(store, flow, FlowEvent.RESULT_FAILED)
-    with TestClient(create_app(console_runtime)) as client:
-        response = client.post(
-            f"/api/flows/{flow.id}/retry", json={}, headers=console_runtime.issuer.headers()
-        )
-        repeated = client.post(
-            f"/api/flows/{flow.id}/retry", json={}, headers=console_runtime.issuer.headers()
-        )
-        assert repeated.status_code == 409
-        assert repeated.json() == {"detail": "retry_no_change"}
-        client.portal.call(lambda: None)
+    response = client.post(
+        f"/api/flows/{flow.id}/retry", json={}, headers=console_runtime.issuer.headers()
+    )
+    repeated = client.post(
+        f"/api/flows/{flow.id}/retry", json={}, headers=console_runtime.issuer.headers()
+    )
+    assert repeated.status_code == 409
+    assert repeated.json() == {"detail": "retry_no_change"}
+    client.portal.call(lambda: None)
     assert response.status_code == 200
     assert response.json()["lifecycle"] == "queued"
     assert response.json()["phase"] == "queued"
@@ -1208,11 +1180,11 @@ def test_retry_commits_one_replacement_job(console_runtime, store):
 
 
 @pytest.mark.parametrize("command", ["retry", "resume"])
-def test_concurrent_browser_commands_enqueue_only_once(console_runtime, store, command):
+def test_concurrent_browser_commands_enqueue_only_once(console_runtime, store, service, command):
     # Two tabs can submit despite local button disabling; the business lock is authoritative.
     flow = store.flows.create_flow("owner/repo", 7, 42)
     if command == "resume":
-        ControlService(database=store.database).cancel(flow)
+        service.cancel(flow)
     else:
         flow = apply_flow_event(store, flow, FlowEvent.RESULT_FAILED)
     payload = {"expected_attempt_id": flow.current_attempt_id} if command == "resume" else {}
@@ -1235,7 +1207,7 @@ def test_concurrent_browser_commands_enqueue_only_once(console_runtime, store, c
     assert (store.flows.get_flow(flow.id).current_attempt_id != flow.current_attempt_id) == (command == "resume")
 
 
-def test_browser_retry_reports_business_refusal_without_changes(console_runtime, store):
+def test_browser_retry_reports_business_refusal_without_changes(console_runtime, client, store):
     # The API translates canonical refusals; individual safety rules have service-level coverage.
     flow = store.flows.create_flow("owner/repo", 7, 42)
     flow = apply_flow_event(store, flow, FlowEvent.RESULT_FAILED)
@@ -1244,10 +1216,9 @@ def test_browser_retry_reports_business_refusal_without_changes(console_runtime,
     store.attempts.update_delivery(delivery)
     console = ConsoleStore(store.database)
     before = console.detail(flow.id)
-    with TestClient(create_app(console_runtime)) as client:
-        response = client.post(
-            f"/api/flows/{flow.id}/retry", json={}, headers=console_runtime.issuer.headers()
-        )
+    response = client.post(
+        f"/api/flows/{flow.id}/retry", json={}, headers=console_runtime.issuer.headers()
+    )
     assert response.status_code == 409
     assert response.json() == {"detail": "retry_delivery_closed"}
     assert console.detail(flow.id) == before
@@ -1279,7 +1250,7 @@ def test_browser_retry_reports_business_refusal_without_changes(console_runtime,
     ],
 )
 def test_detail_explains_execution_facts_without_exposing_internal_errors(
-    console_runtime, store, scenario, state, reason, condition
+    console_runtime, client, store, scenario, state, reason, condition
 ):
     # Multiple blocked states need different recovery instructions; a phase alone is insufficient.
     flow = store.flows.create_flow("owner/repo", 7, 42)
@@ -1356,8 +1327,7 @@ def test_detail_explains_execution_facts_without_exposing_internal_errors(
                 FlowState.BLOCKED: FlowEvent.RESULT_FAILED,
                 FlowState.FINALIZING: FlowEvent.FINALIZATION_REQUESTED,
             }[state])
-    with TestClient(create_app(console_runtime)) as client:
-        response = client.get(f"/api/flows/{flow.id}", headers=console_runtime.issuer.headers())
+    response = client.get(f"/api/flows/{flow.id}", headers=console_runtime.issuer.headers())
     assert response.status_code == 200
     body = response.json()
     assert reason in body["reason"]
@@ -1374,19 +1344,18 @@ def test_detail_explains_execution_facts_without_exposing_internal_errors(
     if scenario in {"effect_failed", "older_result", "running", "preparing"}:
         assert f"#{job.id}" in body["reason"]
     if scenario == "older_result":
-        with store.connection() as conn:
-            conn.execute("DELETE FROM result_effects WHERE job_id=%s", (job.id,))
+        sql_exec(store, "DELETE FROM result_effects WHERE job_id=%s", (job.id,))
         detail = ConsoleStore(store.database).detail(flow.id)
         assert detail.state_version > body["state_version"] and "尚未完成校验与应用" in detail.reason
 
 
 @pytest.mark.parametrize("state", list(FlowState))
-def test_explicit_refresh_retries_stopped_sources_in_every_lifecycle(console_runtime, store, state):
+def test_explicit_refresh_retries_stopped_sources_in_every_lifecycle(client, headers, store, service, state):
     # After repairing App permissions, the owner must also be able to retry a
     # failed source on a completed Flow without reopening its execution.
     flow = store.flows.create_flow("owner/repo", 7, 42)
     if state is FlowState.ARCHIVED:
-        ControlService(database=store.database).cancel(flow)
+        service.cancel(flow)
     elif state is not FlowState.QUEUED:
         with store.flows.locked(flow.id) as context:
             flow = context.flow
@@ -1401,91 +1370,85 @@ def test_explicit_refresh_retries_stopped_sources_in_every_lifecycle(console_run
     sync = ConsoleSyncStore(store._db)
 
     def stopped_sources():
-        with store.connection() as connection:
-            connection.execute(
-                "UPDATE console_sync SET pending=FALSE,dirty=FALSE,"
-                "status='unavailable',reason='authentication' WHERE flow_id=%s",
-                (flow.id,),
-            )
+        sql_exec(store, 
+            "UPDATE console_sync SET pending=FALSE,dirty=FALSE,"
+            "status='unavailable',reason='authentication' WHERE flow_id=%s",
+            (flow.id,),
+        )
 
     stopped_sources()
     ConsoleStore(store._db).request_sync(flow.id)
-    with store.connection() as connection:
-        pending = connection.execute(
-            "SELECT pending FROM console_sync WHERE flow_id=%s", (flow.id,)
-        ).fetchall()
+    pending = sql_all(store, 
+        "SELECT pending FROM console_sync WHERE flow_id=%s", (flow.id,)
+    )
     assert all(row["pending"] == (state is not FlowState.ARCHIVED) for row in pending)
     stopped_sources()
-    with TestClient(create_app(console_runtime)) as client:
-        path = f"/api/flows/{flow.id}/activity"
-        headers = console_runtime.issuer.headers()
-        assert client.get(path, headers=headers).status_code == 200
-        assert client.get(path, params={"refresh": True}).status_code == 401
-        assert sync.claim() is None
-        # SSE revalidates locally many times during execution. It must not restart source scans.
-        assert client.get(f"/api/flows/{flow.id}?sync=false", headers=headers).status_code == 200
-        assert sync.claim() is None
-        response = client.get(path, headers=headers, params={"refresh": True})
-        assert response.status_code == 200
-        assert all(source["status"] == "pending" for source in response.json()["sources"])
-        for source in ("github", "worker"):
-            claim = sync.claim()
-            assert claim is not None and claim.flow_id == flow.id and claim.source == source
-            assert sync.finish(claim, [], cursor=None, more=False, limitations=[])
-        recovered = client.get(path, headers=headers).json()["sources"]
-        assert all(
-            source["status"] == "available" and source["reason"] is None for source in recovered
-        )
+    path = f"/api/flows/{flow.id}/activity"
+    assert client.get(path, headers=headers).status_code == 200
+    assert client.get(path, params={"refresh": True}).status_code == 401
+    assert sync.claim() is None
+    # SSE revalidates locally many times during execution. It must not restart source scans.
+    assert client.get(f"/api/flows/{flow.id}?sync=false", headers=headers).status_code == 200
+    assert sync.claim() is None
+    response = client.get(path, headers=headers, params={"refresh": True})
+    assert response.status_code == 200
+    assert all(source["status"] == "pending" for source in response.json()["sources"])
+    for source in ("github", "worker"):
+        claim = sync.claim()
+        assert claim is not None and claim.flow_id == flow.id and claim.source == source
+        assert sync.finish(claim, [], cursor=None, more=False, limitations=[])
+    recovered = client.get(path, headers=headers).json()["sources"]
+    assert all(
+        source["status"] == "available" and source["reason"] is None for source in recovered
+    )
     assert store.flows.get_flow(flow.id).state == state
 
 
-def test_conversation_excludes_flow_audit_from_items_pagination_and_changes(console_runtime, store):
+def test_conversation_excludes_flow_audit_from_items_pagination_and_changes(client, headers, store):
     # Flow changes must not become chat messages or inflate unread/update counts.
     flow = store.flows.create_flow("owner/repo", 7, 42)
     archive = ActivityStore(store._db)
-    with TestClient(create_app(console_runtime)) as client:
-        path = f"/api/flows/{flow.id}/activity"
-        headers = console_runtime.issuer.headers()
-        initial = client.get(path, headers=headers).json()
-        assert initial["items"] == [] and initial["total"] == 0
-        assert not initial["has_more"] and initial["next_cursor"] is None
-        for source in ("issue.comments", "worker"):
-            archive.append(
-                flow.id,
-                Observation(
-                    key=source,
-                    source=source,
-                    kind="message",
-                    author="owner",
-                    body="保留的会话正文",
-                    occurred_at=flow.created_at,
-                    updated_at=flow.created_at,
-                ),
-            )
-        first = client.get(
-            path, headers=headers, params={"limit": 1, "since": initial["snapshot"]}
-        ).json()
-        assert first["total"] == 2 and first["has_more"]
-        assert first["changes"] == {"new": 2}
-        flow = apply_flow_event(store, flow, FlowEvent.RESULT_FAILED)
-        second = client.get(
-            path, headers=headers, params={"limit": 1, "cursor": first["next_cursor"]}
-        ).json()
-        assert second["snapshot"] > first["snapshot"] and second["total"] == 2
-        assert not second["has_more"] and second["next_cursor"]
-        assert {item["source"] for item in first["items"] + second["items"]} == {
-            "issue.comments",
-            "worker",
-        }
-        refreshed = client.get(
-            path, headers=headers, params={"refresh": True, "since": first["snapshot"]}
-        ).json()
-        assert refreshed["snapshot"] > first["snapshot"]
-        assert refreshed["total"] == 2 and refreshed["changes"] == {}
-        assert all(item["source"] != "flow" for item in refreshed["items"])
+    path = f"/api/flows/{flow.id}/activity"
+    initial = client.get(path, headers=headers).json()
+    assert initial["items"] == [] and initial["total"] == 0
+    assert not initial["has_more"] and initial["next_cursor"] is None
+    for source in ("issue.comments", "worker"):
+        archive.append(
+            flow.id,
+            Observation(
+                key=source,
+                source=source,
+                kind="message",
+                author="owner",
+                body="保留的会话正文",
+                occurred_at=flow.created_at,
+                updated_at=flow.created_at,
+            ),
+        )
+    first = client.get(
+        path, headers=headers, params={"limit": 1, "since": initial["snapshot"]}
+    ).json()
+    assert first["total"] == 2 and first["has_more"]
+    assert first["changes"] == {"new": 2}
+    flow = apply_flow_event(store, flow, FlowEvent.RESULT_FAILED)
+    second = client.get(
+        path, headers=headers, params={"limit": 1, "cursor": first["next_cursor"]}
+    ).json()
+    assert second["snapshot"] > first["snapshot"] and second["total"] == 2
+    assert not second["has_more"] and second["next_cursor"]
+    assert {item["source"] for item in first["items"] + second["items"]} == {
+        "issue.comments",
+        "worker",
+    }
+    refreshed = client.get(
+        path, headers=headers, params={"refresh": True, "since": first["snapshot"]}
+    ).json()
+    assert refreshed["snapshot"] > first["snapshot"]
+    assert refreshed["total"] == 2 and refreshed["changes"] == {}
+    assert all(item["source"] != "flow" for item in refreshed["items"])
 
 
-def test_edited_hint_and_diff_compare_full_immutable_content_not_preview(console_runtime, store):
+def test_edited_hint_and_diff_compare_full_immutable_content_not_preview(client, headers, store):
     flow = store.flows.create_flow("owner/repo", 7, 42)
     archive = ActivityStore(store._db)
     original = Observation(
@@ -1498,72 +1461,70 @@ def test_edited_hint_and_diff_compare_full_immutable_content_not_preview(console
         body="共有正文" * 5000 + "\n最初的结论😀",
     )
     archive.append(flow.id, original)
-    with TestClient(create_app(console_runtime)) as client:
-        headers = console_runtime.issuer.headers()
-        path = f"/api/flows/{flow.id}/activity"
+    path = f"/api/flows/{flow.id}/activity"
 
-        def comment():
-            return next(
-                i
-                for i in client.get(path, headers=headers).json()["items"]
-                if i["key"] == original.key
-            )
+    def comment():
+        return next(
+            i
+            for i in client.get(path, headers=headers).json()["items"]
+            if i["key"] == original.key
+        )
 
-        assert comment()["previous_version"] is None
-        # An extra observation with unchanged text must not advertise an edit.
-        archive.append(
-            flow.id,
-            original.model_copy(
-                update={
-                    "metadata": {"state": "observed"},
-                    "updated_at": flow.created_at + timedelta(seconds=1),
-                }
-            ),
-        )
-        assert comment()["previous_version"] is None
-        archive.append(
-            flow.id,
-            original.model_copy(
-                update={
-                    "body": original.body.replace("最初", "修改后"),
-                    "updated_at": flow.created_at + timedelta(seconds=2),
-                }
-            ),
-        )
-        edited = comment()
-        assert edited["previous_version"] is not None
-        params = {"key": original.key, "version": edited["version"], "compare": True}
-        assert client.get(path + "/content", params=params).status_code == 401
-        diff = client.get(path + "/content", headers=headers, params=params).json()
-        assert "-最初的结论😀" in diff["text"] and "+修改后的结论😀" in diff["text"]
-        assert diff["previous_version"] == edited["previous_version"]
-        # A long context line crosses the old 16K response boundary: parsers need the entire patch.
-        assert len(diff["text"]) > 16384
-        assert diff["next_offset"] is None and diff["total"] == len(diff["text"])
-        assert (
-            client.get(path + "/content", headers=headers, params={**params, "limit": 20}).json()
-            == diff
-        )
-        assert (
-            client.get(
-                path + "/content", headers=headers, params={**params, "offset": 1}
-            ).status_code
-            == 422
-        )
-        archive.append(
-            flow.id,
-            original.model_copy(
-                update={
-                    "body": "x" * 65537,
-                    "updated_at": flow.created_at + timedelta(seconds=3),
-                }
-            ),
-        )
-        # Later ingestion cannot change the pair selected for the old reading version.
-        assert client.get(path + "/content", headers=headers, params=params).json() == diff
-        params["version"] = comment()["version"]
-        response = client.get(path + "/content", headers=headers, params=params)
-        assert response.status_code == 422 and response.json()["detail"] == "diff_too_large"
+    assert comment()["previous_version"] is None
+    # An extra observation with unchanged text must not advertise an edit.
+    archive.append(
+        flow.id,
+        original.model_copy(
+            update={
+                "metadata": {"state": "observed"},
+                "updated_at": flow.created_at + timedelta(seconds=1),
+            }
+        ),
+    )
+    assert comment()["previous_version"] is None
+    archive.append(
+        flow.id,
+        original.model_copy(
+            update={
+                "body": original.body.replace("最初", "修改后"),
+                "updated_at": flow.created_at + timedelta(seconds=2),
+            }
+        ),
+    )
+    edited = comment()
+    assert edited["previous_version"] is not None
+    params = {"key": original.key, "version": edited["version"], "compare": True}
+    assert client.get(path + "/content", params=params).status_code == 401
+    diff = client.get(path + "/content", headers=headers, params=params).json()
+    assert "-最初的结论😀" in diff["text"] and "+修改后的结论😀" in diff["text"]
+    assert diff["previous_version"] == edited["previous_version"]
+    # A long context line crosses the old 16K response boundary: parsers need the entire patch.
+    assert len(diff["text"]) > 16384
+    assert diff["next_offset"] is None and diff["total"] == len(diff["text"])
+    assert (
+        client.get(path + "/content", headers=headers, params={**params, "limit": 20}).json()
+        == diff
+    )
+    assert (
+        client.get(
+            path + "/content", headers=headers, params={**params, "offset": 1}
+        ).status_code
+        == 422
+    )
+    archive.append(
+        flow.id,
+        original.model_copy(
+            update={
+                "body": "x" * 65537,
+                "updated_at": flow.created_at + timedelta(seconds=3),
+            }
+        ),
+    )
+    # Later ingestion cannot change the pair selected for the old reading version.
+    assert client.get(path + "/content", headers=headers, params=params).json() == diff
+    params["version"] = comment()["version"]
+    response = client.get(path + "/content", headers=headers, params=params)
+    assert response.status_code == 422 and response.json()["detail"] == "diff_too_large"
 
 
 async def test_additional_tools_preserves_eof_cursor_and_surfaces_appended_message(
@@ -1657,11 +1618,10 @@ async def test_additional_tools_preserves_eof_cursor_and_surfaces_appended_messa
     eof_source = next(s for s in ConsoleStore(store._db).sources(flow.id) if s.source == "worker")
     assert eof_source.status == "available" and eof_source.reason is None
 
-    with store.connection() as connection:
-        checkpoint = connection.execute(
-            "SELECT cursor FROM console_sync WHERE flow_id=%s AND source='worker'",
-            (flow.id,),
-        ).fetchone()
+    checkpoint = sql_one(store, 
+        "SELECT cursor FROM console_sync WHERE flow_id=%s AND source='worker'",
+        (flow.id,),
+    )
     assert checkpoint is not None and checkpoint["cursor"] is not None
     eof_cursor = checkpoint["cursor"]
 

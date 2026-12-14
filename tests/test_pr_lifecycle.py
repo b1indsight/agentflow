@@ -204,7 +204,7 @@ async def test_reopen_retires_unstarted_jobs_requeued_after_pause(store, lifecyc
     assert store.reviews.pending_triage() == []
 
 
-async def test_lifecycle_hint_during_query_schedules_a_fresh_observation(store, lifecycle_flow, lifecycle_resources):
+async def test_lifecycle_hint_during_query_schedules_a_fresh_observation(store, service, lifecycle_flow, lifecycle_resources):
     flow, _ = lifecycle_flow
     github = GitHub(flow, "closed")
     github.before_return = lambda: store.reconcile.hint(flow.id)
@@ -214,9 +214,7 @@ async def test_lifecycle_hint_during_query_schedules_a_fresh_observation(store, 
     github.remote = github.remote.model_copy(update={"state": "open"})
     await Reconciler(
         github,
-        ControlService(
-            database=store.database,
-        ),
+        service,
         database=store.database,
     )._sweep()
     assert (
@@ -225,7 +223,7 @@ async def test_lifecycle_hint_during_query_schedules_a_fresh_observation(store, 
     assert store.flows.get_flow(flow.id).state is FlowState.ARCHIVED
 
 
-async def test_close_retires_queued_work_and_keeps_running_executor_slot(store, lifecycle_flow, lifecycle_resources):
+async def test_close_retires_queued_work_and_keeps_running_executor_slot(store, service, lifecycle_flow, lifecycle_resources):
     flow, _ = lifecycle_flow
     enqueue_job(store, flow.id, JobKind.INITIAL)
     register_worker(store, "worker", repo=flow.repo, epoch="epoch")
@@ -247,9 +245,7 @@ async def test_close_retires_queued_work_and_keeps_running_executor_slot(store, 
     assert await coordinator(store, github).prepare(queued) is JobState.DONE
     assert all(job.kind is not JobKind.ARCHIVE for job in store.jobs.list_jobs(flow.id))
     with pytest.raises(ValueError, match="explicit resume"):
-        ControlService(
-            database=store.database,
-        ).retry(flow)
+        service.retry(flow)
 
 
 async def test_closed_pr_http_observation_replaces_awaiting_review_in_console(store, lifecycle_flow, tmp_path, monkeypatch):
@@ -366,13 +362,11 @@ async def test_reopen_never_reactivates_blocked_or_archived_flow(
 
 @pytest.mark.parametrize("action", ["closed", "reopened", "synchronize"])
 async def test_close_webhook_archives_flow_while_other_lifecycle_events_are_hints(
-    store, lifecycle_flow, action
+    store, service, lifecycle_flow, action
 ):
     flow, _ = lifecycle_flow
     router = EventRouter(
-        ControlService(
-            database=store.database,
-        ),
+        service,
         SimpleNamespace(),
         bot_login="agentflow[bot]",
         database=store.database,
@@ -395,10 +389,9 @@ async def test_close_webhook_archives_flow_while_other_lifecycle_events_are_hint
     )
 
 
-def test_late_pr_merge_records_only_its_original_attempt(store, lifecycle_flow):
+def test_late_pr_merge_records_only_its_original_attempt(store, service, lifecycle_flow):
     # A's PR was merged before abandonment, but GitHub delivered that event after B opened PR 29.
     flow, clock = lifecycle_flow
-    service = ControlService(database=store.database)
     service.cancel(flow)
     resumed = service.resume(flow, expected_attempt_id=flow.required_attempt_id)
     current = store.attempts.get_current_attempt(resumed).delivery
@@ -510,11 +503,9 @@ async def test_close_after_comment_dispatch_recovers_only_the_existing_marker(st
 
 
 async def test_initial_close_before_final_commit_keeps_identity_without_authorizing_reopen(
-    store, recording_resources
+    store, service, recording_resources
 ):
-    flow = ControlService(
-        database=store.database,
-    ).create_flow("owner/repo", 8, 42)
+    flow = service.create_flow("owner/repo", 8, 42)
     register_worker(store, "worker", repo=flow.repo, epoch="epoch")
     from tests.test_coordinator import claim_coding
 

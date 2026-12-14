@@ -48,22 +48,20 @@ from app.github import (
 )
 from app.github import pull_requests as pr_api
 from app.persistence.activity import ActivityStore
-from app.persistence.assignments import AssignmentStore
 from app.persistence.database import Database
 from app.persistence.flows import AttemptStore, FlowStore, LockedFlow
 from app.persistence.jobs import JobStore
 from app.persistence.results import ResultStore
 from app.persistence.reviews import ReviewStore
-from app.persistence.stops import StopStore
 
 
 class _PendingReviewFeedback(RuntimeError):
     """A notification became unnecessary while its remote prerequisites were being queried."""
 
 
-def _pending_feedback(plan: ResultPlan, *, reviews: ReviewStore) -> bool:
+def _pending_feedback(plan: ResultPlan, *, database: Database) -> bool:
     frozen = {(f.item_id, f.version) for f in plan.consumed}
-    return any((f.item_id, f.version) not in frozen for f in reviews.pending(plan.flow_id))
+    return any((f.item_id, f.version) not in frozen for f in ReviewStore(database).pending(plan.flow_id))
 
 
 def _plan_stale(context: LockedFlow, job: Job, plan: ResultPlan) -> bool:
@@ -90,13 +88,8 @@ class ResultEffects:
     ) -> None:
         self.database = database
         self.plugins = plugins
-        self.attempts = AttemptStore(database)
         self.flows = FlowStore(database)
-        self.jobs = JobStore(database)
         self.result_store = ResultStore(database)
-        self.reviews = ReviewStore(database)
-        self.stops = StopStore(database)
-        self.assignments = AssignmentStore(database)
         self.github = github
 
     async def run(self, plan: ResultPlan) -> str | None:
@@ -104,18 +97,15 @@ class ResultEffects:
         while True:
             with self.flows.locked(plan.flow_id) as context:
                 tx = context.database
-                attempts_tx = self.attempts.using(tx)
-                jobs_tx = self.jobs.using(tx)
-                result_store_tx = self.result_store.using(tx)
-                flows_tx = self.flows.using(tx)
+                result_store_tx = ResultStore(tx)
                 flow = context.flow
                 if flow is None:
                     result_store_tx.skip_remaining(plan.job_id, "Flow disappeared")
                     return None
-                job = jobs_tx.get_job(plan.job_id)
+                job = JobStore(tx).get_job(plan.job_id)
                 if job is None:
                     raise ValueError("result job disappeared")
-                delivery = attempts_tx.get_delivery(plan.flow_id)
+                delivery = AttemptStore(tx).get_delivery(plan.flow_id)
                 retired = (
                     _plan_stale(context, job, plan)
                     or (delivery is not None and delivery.supersedes(job.kind))
@@ -124,14 +114,7 @@ class ResultEffects:
                     verify_merge_notice(flow, job, plan.archive_notice, activity=ActivityStore(tx))
                 if plan.archive is not None and not retired:
                     try:
-                        verify_archive(
-                            flow,
-                            job,
-                            plan.archive,
-                            attempts=attempts_tx,
-                            jobs=jobs_tx,
-                            flows=flows_tx,
-                        )
+                        verify_archive(tx, flow, job, plan.archive)
                     except ValueError as error:
                         raise ResultPending(str(error)) from error
                 if retired:
@@ -226,11 +209,7 @@ class ResultEffects:
         # Check cancellation again after remote reads, immediately before authorizing the write.
         with self.flows.locked(plan.flow_id) as context:
             tx = context.database
-            attempts_tx = self.attempts.using(tx)
-            jobs_tx = self.jobs.using(tx)
-            result_store_tx = self.result_store.using(tx)
-            reviews_tx = self.reviews.using(tx)
-            flows_tx = self.flows.using(tx)
+            attempts_tx = AttemptStore(tx)
             flow = context.flow
             job = tx.lock_job(plan.job_id)
             if (
@@ -246,24 +225,17 @@ class ResultEffects:
                 verify_merge_notice(flow, job, plan.archive_notice, activity=ActivityStore(tx))
                 if (isinstance(record.payload, LabelEffect)
                         and record.payload.number == flow.issue_number
-                        and not self.flows.using(tx).is_issue_owner(flow)):
+                        and not FlowStore(tx).is_issue_owner(flow)):
                     raise _PendingReviewFeedback("Issue display belongs to a newer Flow")
             if plan.archive is not None:
                 try:
-                    verify_archive(
-                        flow,
-                        job,
-                        plan.archive,
-                        attempts=attempts_tx,
-                        jobs=jobs_tx,
-                        flows=flows_tx,
-                    )
+                    verify_archive(tx, flow, job, plan.archive)
                 except ValueError as error:
                     raise ResultPending(str(error)) from error
             if delivery is not None and delivery.supersedes(job.kind):
                 raise DeliveryConflict("PR closed or merged before GitHub dispatch")
             if plan.batch_id is not None:
-                batch = reviews_tx.for_job(job)
+                batch = ReviewStore(tx).for_job(job)
                 delivery = attempts_tx.get_delivery(flow.id)
                 if (batch.id != plan.batch_id
                         or batch.state not in {BatchState.READY, BatchState.PROCESSING}
@@ -272,16 +244,16 @@ class ResultEffects:
                 if plan.delivery is not None and delivery != plan.delivery:
                     raise DeliveryConflict("delivery changed before GitHub dispatch")
                 if isinstance(record.payload, ResolveEffect) and has_pending_thread_feedback(
-                    plan, record.payload, reviews=reviews_tx
+                    plan, record.payload, database=tx
                 ):
                     raise DeliveryConflict("new feedback arrived before resolve dispatch")
                 if (
                     plan.pr_turn is not None
                     and isinstance(record.payload, (LabelEffect, ReviewersEffect))
-                    and _pending_feedback(plan, reviews=reviews_tx)
+                    and _pending_feedback(plan, database=tx)
                 ):
                     raise _PendingReviewFeedback("出现新反馈，暂停 re-review")
-            result_store_tx.mark_dispatched(record)
+            ResultStore(tx).mark_dispatched(record)
 
     @staticmethod
     def _comment_marker(plan: ResultPlan, effect: CommentEffect | ThreadReplyEffect) -> str:
@@ -302,7 +274,7 @@ class ResultEffects:
             return await self._execute(plan, record, records)
         if isinstance(effect, PullRequestEffect):
             found = await pr_api.find_pull_request_by_head(repository, effect.branch)
-            delivery = self.attempts.get_delivery(plan.flow_id)
+            delivery = AttemptStore(self.database).get_delivery(plan.flow_id)
             flow = self.flows.get_flow(plan.flow_id)
             cancelled_opening = (
                 flow is not None
@@ -327,11 +299,6 @@ class ResultEffects:
                     plan.delivery,
                     remote,
                     database=self.database,
-                    attempts=self.attempts,
-                    flows=self.flows,
-                    jobs=self.jobs,
-                    stops=self.stops,
-                    assignments=self.assignments,
                     plugins=self.plugins,
                 )
                 found = remote
@@ -377,7 +344,7 @@ class ResultEffects:
                 if record.dispatched_at is not None:
                     raise ResultPending("comment outcome is unknown; waiting for its remote marker")
                 if (plan.pr_turn is not None and not await revision_current(
-                    repository, plan, effect.number, jobs=self.jobs, posting_reply=True,
+                    repository, plan, effect.number, database=self.database, posting_reply=True,
                 )):
                     return EffectReceipt(
                         thread_id=effect.thread_id if isinstance(effect, ThreadReplyEffect) else None,
@@ -419,11 +386,6 @@ class ResultEffects:
                         plan.delivery,
                         remote,
                         database=self.database,
-                        attempts=self.attempts,
-                        flows=self.flows,
-                        jobs=self.jobs,
-                        stops=self.stops,
-                        assignments=self.assignments,
                         plugins=self.plugins,
                     )
                     return EffectReceipt(pull_request=remote)
@@ -441,8 +403,8 @@ class ResultEffects:
                 assert isinstance(number, int)
                 if (
                     any(r.receipt and r.receipt.pending_reason for r in records)
-                    or _pending_feedback(plan, reviews=self.reviews)
-                    or not await revision_current(repository, plan, number, jobs=self.jobs)
+                    or _pending_feedback(plan, database=self.database)
+                    or not await revision_current(repository, plan, number, database=self.database)
                 ):
                     return EffectReceipt(pending_reason="仍有未决反馈或 PR 已变化，暂停 re-review")
             if number == "created_pr":
@@ -481,7 +443,6 @@ class ResultEffects:
             records,
             self._dispatch,
             database=self.database,
-            reviews=self.reviews,
         )
 
     def _delay(

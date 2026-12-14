@@ -19,21 +19,19 @@ from app.contracts.protocol import (
     terminal_digest,
 )
 from app.contracts.receipts import ResultInbox, decode_result_inbox, stop_receipt_digest
-from app.controler.workflow.service import ControlService
 from app.domain.delivery_models import OpenedDelivery
 from app.domain.flow_policy import FlowEvent
 from app.domain.models import ArchiveReason, DeliveryState, FlowState, JobKind, JobState
 from app.persistence.console import ConsoleStore
 from app.persistence.store import Store
-from tests.flow_fixtures import apply_flow_event, enqueue_job
+from tests.flow_fixtures import apply_flow_event, enqueue_job, sql_all, sql_exec, sql_one
 from tests.workspace_fixtures import register_worker, report_settled
 
 
 def test_startup_leaves_pre185_receipts_for_manual_upgrade(postgresql_url):
     # Even a partial old schema may contain unprocessed receipts; don't initialize around them.
     with closing(Store(postgresql_url)) as store:
-        with store.connection() as connection:
-            connection.execute("CREATE TABLE webhook_inbox AS SELECT 'pending'::text AS state")
+        sql_exec(store, "CREATE TABLE webhook_inbox AS SELECT 'pending'::text AS state")
         with pytest.raises(ValueError, match="offline"):
             store.init_db()
         with store.connection() as connection:
@@ -42,19 +40,17 @@ def test_startup_leaves_pre185_receipts_for_manual_upgrade(postgresql_url):
 
 
 def test_startup_does_not_repair_an_incomplete_current_schema(store):
-    with store.connection() as connection:
-        connection.execute("DROP TABLE reconcile_checks")
+    sql_exec(store, "DROP TABLE reconcile_checks")
     with pytest.raises(ValueError, match="offline"):
         store.init_db()
-    with store.connection() as connection:
-        assert connection.execute("SELECT to_regclass('reconcile_checks') AS name").fetchone() == {"name": None}
+    assert sql_one(store, "SELECT to_regclass('reconcile_checks') AS name") == {"name": None}
 
 
-def test_startup_preserves_legacy_binding_identity(store):
+def test_startup_preserves_legacy_binding_identity(store, service):
     flow = store.flows.create_flow("owner/repo", 18, installation_id=42)
     snapshot = {"coding": {"repo_identity": "w:owner/repo"}}
     job = enqueue_job(store, flow.id, JobKind.CODING, snapshot)
-    ControlService(database=store.database).cancel(flow)
+    service.cancel(flow)
     assert store.flows.get_flow(flow.id).state is FlowState.ARCHIVED
     with store.connection() as connection:
         connection.execute("ALTER TABLE flow_executions ALTER COLUMN repo_identity SET NOT NULL")
@@ -67,10 +63,9 @@ def test_startup_preserves_legacy_binding_identity(store):
     store.init_db()
 
     assert store.jobs.get_job(job.id).payload == snapshot
-    with store.connection() as connection:
-        assert connection.execute(
-            "SELECT repo_identity FROM flow_executions WHERE flow_id=%s", (flow.id,),
-        ).fetchone() == {"repo_identity": "historical value"}
+    assert sql_one(store, 
+        "SELECT repo_identity FROM flow_executions WHERE flow_id=%s", (flow.id,),
+    ) == {"repo_identity": "historical value"}
 
     register_worker(store, "worker-a", repo=flow.repo, epoch="epoch")
     other = store.flows.create_flow(flow.repo, 19, installation_id=42)
@@ -85,8 +80,8 @@ def test_startup_preserves_legacy_binding_identity(store):
         ).fetchone()["attnotnull"]
 
 
-def test_upgrade_fills_missing_flow_base(store):
-    flow = ControlService(database=store.database).create_flow("owner/repo", 7, 42)
+def test_upgrade_fills_missing_flow_base(store, service):
+    flow = service.create_flow("owner/repo", 7, 42)
     with store.connection() as conn:
         conn.execute("ALTER TABLE flows ALTER COLUMN base_branch DROP NOT NULL, ALTER COLUMN base_branch DROP DEFAULT")
         conn.execute("UPDATE flows SET base_branch=NULL WHERE id=%s", (flow.id,))
@@ -108,10 +103,9 @@ def test_startup_adds_missing_columns_to_existing_v3_settings(store):
     settings = SettingsStore(store.database)
     assert settings.get().model_dump() == {"models": {}, "revision": 7}
     # Legacy JSONB rows without utility_model/utility_effort fill defaults on read and persist them on save.
-    with store.connection() as connection:
-        connection.execute(
-            "UPDATE runtime_settings SET models='{\"codex\":{\"model\":\"legacy\",\"effort\":\"high\"}}'::jsonb WHERE id=1"
-        )
+    sql_exec(store, 
+        "UPDATE runtime_settings SET models='{\"codex\":{\"model\":\"legacy\",\"effort\":\"high\"}}'::jsonb WHERE id=1"
+    )
     assert settings.get().models["codex"] == AgentModelSettings(
         model="legacy", effort="high", utility_model=None, utility_effort=None,
     )
@@ -123,13 +117,12 @@ def test_startup_adds_missing_columns_to_existing_v3_settings(store):
     assert settings.get().models["codex"] == AgentModelSettings(
         model="new", effort=None, utility_model="fast", utility_effort="low",
     )
-    with store.connection() as connection:
-        assert connection.execute(
-            "SELECT models, codex_model, revision, skill_repository, agy_model, agy_effort FROM runtime_settings WHERE id=1"
-        ).fetchone() == {
-            "models": {"codex": {"model": "new", "effort": None, "utility_model": "fast", "utility_effort": "low"}},
-            "codex_model": "existing", "revision": 8, "skill_repository": None, "agy_model": None, "agy_effort": None,
-        }
+    assert sql_one(store, 
+        "SELECT models, codex_model, revision, skill_repository, agy_model, agy_effort FROM runtime_settings WHERE id=1"
+    ) == {
+        "models": {"codex": {"model": "new", "effort": None, "utility_model": "fast", "utility_effort": "low"}},
+        "codex_model": "existing", "revision": 8, "skill_repository": None, "agy_model": None, "agy_effort": None,
+    }
 
 
 def test_startup_repairs_waiting_actions_on_existing_v3(store):
@@ -139,8 +132,7 @@ def test_startup_repairs_waiting_actions_on_existing_v3(store):
         connection.execute("CREATE OR REPLACE VIEW console_facts AS " + definition.replace("'awaiting_input'", "'unknown'"))
     flow = store.flows.create_flow("owner/paused", 1, None)
     store.attempts.bind_delivery(flow.current_attempt_id, "fix/paused")
-    with store.connection() as connection:
-        connection.execute("UPDATE attempts SET delivery_state='waiting' WHERE id=%s", (flow.current_attempt_id,))
+    sql_exec(store, "UPDATE attempts SET delivery_state='waiting' WHERE id=%s", (flow.current_attempt_id,))
     console = ConsoleStore(store.database)
     assert console.detail(flow.id).action == "unknown"
     store.init_db()
@@ -206,10 +198,9 @@ def test_persisted_timestamps_follow_the_injected_clock(postgresql_url):
         now += timedelta(seconds=10)
         store.attempts.update_attempt(attempt)
         store.webhooks.record_event("clock-event", "issues", flow.id, {})
-        with store.connection() as connection:
-            event = connection.execute(
-                "SELECT recorded_at FROM events WHERE delivery_id='clock-event'"
-            ).fetchone()
+        event = sql_one(store, 
+            "SELECT recorded_at FROM events WHERE delivery_id='clock-event'"
+        )
         assert attempt.updated_at == now
         assert event is not None and event["recorded_at"] == now
 
@@ -240,11 +231,10 @@ def test_unsettled_jobs_distinguishes_executors_and_pending_results(
 
 
 @pytest.mark.parametrize("state", [FlowState.QUEUED, FlowState.BLOCKED])
-def test_only_one_active_flow_exists_per_issue(store: Store, state: FlowState) -> None:
+def test_only_one_active_flow_exists_per_issue(store: Store, service, state: FlowState) -> None:
     flow = store.flows.create_flow("owner/repo", 7, installation_id=11)
     if state is FlowState.BLOCKED:
         flow = apply_flow_event(store, flow, FlowEvent.RESULT_FAILED)
-    service = ControlService(database=store.database)
 
     with pytest.raises(UniqueViolation):
         store.flows.create_flow("owner/repo", 7, installation_id=11)
@@ -272,9 +262,8 @@ def test_enqueue_requires_a_workflow_transaction(store: Store, kind: JobKind) ->
     assert store.flows.get_flow(flow.id) == flow
 
 
-def test_stale_reopen_after_second_archive_cannot_start_a_third_attempt(store: Store) -> None:
+def test_stale_reopen_after_second_archive_cannot_start_a_third_attempt(store: Store, service) -> None:
     # A delayed duplicate would pass a state-only check once the second execution also ends.
-    service = ControlService(database=store.database)
     stale = service.create_flow("owner/repo", 8, installation_id=12)
     assert stale is not None
     service.cancel(stale)
@@ -290,7 +279,7 @@ def test_stale_reopen_after_second_archive_cannot_start_a_third_attempt(store: S
     assert [j.attempt_id for j in store.jobs.list_jobs(flow.id)] == owners
 
 
-def test_first_job_failure_rolls_back_flow_and_attempt(store, monkeypatch):
+def test_first_job_failure_rolls_back_flow_and_attempt(store, service, monkeypatch):
     # Neither an orphan Attempt nor a visible Flow may outlive a failed initial enqueue.
     from app.persistence.jobs import JobStore
 
@@ -300,15 +289,13 @@ def test_first_job_failure_rolls_back_flow_and_attempt(store, monkeypatch):
 
     monkeypatch.setattr(JobStore, "enqueue_job", fail)
     with pytest.raises(RuntimeError, match="queue unavailable"):
-        ControlService(database=store.database).create_flow("owner/repo", None, 12, task_content="task")
+        service.create_flow("owner/repo", None, 12, task_content="task")
     assert store.flows.list_flows() == []
-    with store.connection() as connection:
-        assert connection.execute("SELECT id FROM attempts").fetchall() == []
+    assert sql_all(store, "SELECT id FROM attempts") == []
 
 
-def test_concurrent_reopen_selects_one_attempt_and_initial(store):
+def test_concurrent_reopen_selects_one_attempt_and_initial(store, service):
     # Two submissions from the same archived page must never create separate successors.
-    service = ControlService(database=store.database)
     flow = service.create_flow("owner/repo", None, 42, task_content="do it")
     service.cancel(flow)
     ready = Barrier(2)
@@ -331,9 +318,8 @@ def test_concurrent_reopen_selects_one_attempt_and_initial(store):
     assert [j.attempt_id for j in store.jobs.list_jobs(flow.id)] == [flow.current_attempt_id] + [winner.current_attempt_id]
 
 
-def test_superseded_job_cannot_be_reowned_or_enqueue_work_for_new_attempt(store):
+def test_superseded_job_cannot_be_reowned_or_enqueue_work_for_new_attempt(store, service):
     # A delayed derived job must not adopt the pointer it finds on the Flow after reopen.
-    service = ControlService(database=store.database)
     old = service.create_flow("owner/repo", 4, 42)
     original, = store.jobs.list_jobs(old.id)
     service.cancel(old)
@@ -800,7 +786,7 @@ def test_registered_slot_and_attempt_affinity_is_enforced(store: Store) -> None:
     assert affinity_claim is not None and affinity_claim.id == revision.id
 
 
-def test_failed_flow_retry_reactivates_its_released_execution(store: Store) -> None:
+def test_failed_flow_retry_reactivates_its_released_execution(store: Store, service) -> None:
     # A failed Flow keeps its execution history row; retry must reactivate that row instead of
     # inserting the same flow_id again and making the queued retry permanently unassignable.
     register_worker(store, "worker-a", repo="owner/retry")
@@ -813,9 +799,7 @@ def test_failed_flow_retry_reactivates_its_released_execution(store: Store) -> N
     original = store.flows.get_flow_execution(flow.id)
     assert original is not None
 
-    ControlService(
-        database=store.database,
-    ).retry(flow)
+    service.retry(flow)
 
     retried = store.assignments.assign_job("worker-a", "token-b")
     assert retried is not None
@@ -866,10 +850,9 @@ def test_concurrent_stores_reserve_a_delivery_once(
 def test_control_inbox_validates_ownership_and_keeps_only_business_data(store, token):
     flow = store.flows.create_flow("owner/control", 1, None)
     job = enqueue_job(store, flow.id, JobKind.INITIAL)
-    with store.connection() as connection:
-        connection.execute(
-            "UPDATE jobs SET state='running',assignment_token=%s WHERE id=%s", (token, job.id)
-        )
+    sql_exec(store, 
+        "UPDATE jobs SET state='running',assignment_token=%s WHERE id=%s", (token, job.id)
+    )
     terminal = Failed(
         job_id=job.id, assignment_token=token or "control", error="preparation failed"
     )
@@ -923,15 +906,14 @@ def test_lifecycle_source_filter_requires_known_versions_and_preserves_nulls(
     # SQL only classifies known origins; unknown/corrupt payloads must reach the durable decoder.
     flow = store.flows.create_flow("owner/lifecycle", 1, None)
     job = enqueue_job(store, flow.id, JobKind.CODING)
-    with store.connection() as connection:
-        connection.execute(
-            "UPDATE jobs SET state='running',started_at=%s,result_payload=%s WHERE id=%s",
-            (
-                store.now() if started else None,
-                Jsonb(payload) if payload is not None else None,
-                job.id,
-            ),
-        )
+    sql_exec(store, 
+        "UPDATE jobs SET state='running',started_at=%s,result_payload=%s WHERE id=%s",
+        (
+            store.now() if started else None,
+            Jsonb(payload) if payload is not None else None,
+            job.id,
+        ),
+    )
     found = store.jobs.lifecycle_job(flow.id)
     assert (found is not None) is selected
     if found is not None:
@@ -942,8 +924,7 @@ def test_retired_revision_kind_is_readable_in_job_history(store):
     flow = store.flows.create_flow("owner/history", 1, None)
     job = enqueue_job(store, flow.id, JobKind.CODING)
     # A settled job from before the upgrade still appears in CLI and console history.
-    with store.connection() as conn:
-        conn.execute("UPDATE jobs SET kind='revision', state='done' WHERE id=%s", (job.id,))
+    sql_exec(store, "UPDATE jobs SET kind='revision', state='done' WHERE id=%s", (job.id,))
     assert store.jobs.get_job(job.id).kind is JobKind.CODING
     assert store.jobs.list_jobs(flow.id)[0].kind is JobKind.CODING
     assert ConsoleStore(store.database).jobs(flow.id).items[0].kind == "coding"
@@ -951,7 +932,7 @@ def test_retired_revision_kind_is_readable_in_job_history(store):
 
 @pytest.mark.parametrize("historical_version", [None, 14, 15])
 def test_stop_confirmation_replays_real_receipt_without_rewriting_known_digest(
-    store, historical_version
+    store, service, historical_version
 ):
     # Reconnect changes the transport fence, never the already persisted cleanup evidence.
     flow = store.flows.create_flow("owner/stop", 1, None)
@@ -960,7 +941,7 @@ def test_stop_confirmation_replays_real_receipt_without_rewriting_known_digest(
     register_worker(store, "worker", repo=flow.repo, epoch="epoch-1")
     job = store.assignments.assign_job("worker", "token", "epoch-1")
     assert store.assignments.start_assignment(job.id, attempt.id, "worker", "token", "epoch-1")
-    ControlService(database=store.database).cancel(flow)
+    service.cancel(flow)
     intent = store.stops.pending("worker")
     receipt = ExecutionStopped(**intent.fence().model_dump(), execution_nonce="real-cleanup")
     expected = stop_receipt_digest(receipt)
@@ -977,11 +958,10 @@ def test_stop_confirmation_replays_real_receipt_without_rewriting_known_digest(
         expected = hashlib.sha256(
             json.dumps(projection, separators=(",", ":")).encode()
         ).hexdigest()
-        with store.connection() as connection:
-            connection.execute(
-                "UPDATE execution_stops SET receipt_digest=%s WHERE request_id=%s",
-                (expected, intent.request_id),
-            )
+        sql_exec(store, 
+            "UPDATE execution_stops SET receipt_digest=%s WHERE request_id=%s",
+            (expected, intent.request_id),
+        )
         assert not store.stops.confirm(
             "worker", receipt.model_copy(update={"execution_nonce": "wrong"}), "epoch-1"
         )

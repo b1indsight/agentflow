@@ -19,7 +19,7 @@ from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
 
 from app.communication.dispatch import SessionCallbacks
-from app.communication.gateway import Gateway
+from app.communication.gateway import Gateway, Registration
 from app.communication.requests import ReplyRejected, request_reply
 from app.communication.session import Session, SessionClosed, Transport
 from app.contracts.catalog import CatalogModel
@@ -41,6 +41,7 @@ from app.contracts.protocol import (
     RenewPushCredentialResult,
     ServerMessageUnion,
     StopFence,
+    ToolResult,
     WorkerMessage,
     WorkerMessageUnion,
     WorkspaceInitTask,
@@ -71,12 +72,10 @@ from app.worker.execution.vcs import VcsVerificationError
 from app.worker.execution.workspaces import RepositoryWorkspaces
 from app.worker.health import HealthFile
 from app.worker.model_catalog import CatalogUnavailable
-from app.worker.state.database import WORKER_ID, KeyValue
+from app.worker.state.database import WORKER_ID, FileLinks, KeyValue
 from app.worker.state.execution import ExecutionState, ExecutionStateError
-from app.worker.state.file_links import FileLinks
 from app.worker.state.history_links import link_history
 from app.worker.transport.business import WorkerBusinessCallbacks
-from app.worker.transport.files import WorkerFileCallbacks
 from app.worker.transport.state import WorkerStateCallbacks, control_ack
 
 HISTORY_TIMEOUT = 25.0  # Leave time for the reply within the controller's 30-second budget.
@@ -446,6 +445,21 @@ class WorkerRuntime:
             raise FileFailure("file_unreadable")
         return agent, source
 
+    async def _request_server[R: ToolResult](
+        self,
+        call: RenewPushCredential | FlowSearchCall | FileRegister,
+        reply_type: type[R],
+        *,
+        timeout: float,
+        registration: Registration[ServerMessageUnion, WorkerMessageUnion] | None = None,
+    ) -> R:
+        target = self.gateway.get("server") if registration is None else registration
+        if not self._connected or target is None:
+            raise SessionClosed("worker is not connected")
+        message = WorkerMessage(**message_header(target.session.epoch), control=None, payload=[call])
+        response, _ = await request_reply(target, call, reply_type, message, timeout=timeout)
+        return response
+
     async def _renew_push_credential(self, assignment: AssignmentArguments) -> PushSecret:
         """Use only the live execution and connection; a failed renewal is never replayed."""
         registration = self.gateway.get("server")
@@ -457,9 +471,10 @@ class WorkerRuntime:
             **call_header(), method="worker.renew_push_credential",
             arguments=ExecutionIdentity(job_id=assignment.job_id, assignment_token=assignment.assignment_token),
         )
-        message = WorkerMessage(**message_header(registration.session.epoch), control=None, payload=[call])
         try:
-            response, _ = await request_reply(registration, call, RenewPushCredentialResult, message, timeout=25.0)
+            response = await self._request_server(
+                call, RenewPushCredentialResult, timeout=25.0, registration=registration,
+            )
         except (TimeoutError, SessionClosed, ReplyRejected):
             raise VcsVerificationError("capability", "push credential renewal unavailable") from None
         if (response.secret is None or execution.lease() is not assignment
@@ -471,17 +486,11 @@ class WorkerRuntime:
         self, identity: ExecutionIdentity, query: FlowSearchQuery,
     ) -> FlowSearchPage:
         """Bind the read to one registered session, just like file registration; never replay it."""
-        registration = self.gateway.get("server")
-        if not self._connected or registration is None:
-            raise WorkerProtocolError("Flow search unavailable")
         call = FlowSearchCall(
             **call_header(), method="server.search_flows", arguments=identity, query=query,
         )
-        message = WorkerMessage(**message_header(registration.session.epoch), control=None, payload=[call])
         try:
-            response, _ = await request_reply(
-                registration, call, FlowSearchResult, message, timeout=10.0,
-            )
+            response = await self._request_server(call, FlowSearchResult, timeout=10.0)
         except TimeoutError:
             raise WorkerProtocolError("Flow search timed out") from None
         except SessionClosed:
@@ -516,10 +525,8 @@ class WorkerRuntime:
                 else:
                     file_id = await asyncio.to_thread(agent.register_file, source, self.files, session_id=session_id)
                 call = FileRegister(**call_header(), method="server.file_register", file_id=file_id)
-                response, _ = await request_reply(
-                    registration, call, FileRegistered,
-                    WorkerMessage(**message_header(registration.session.epoch), control=None, payload=[call]),
-                    timeout=10.0,
+                response = await self._request_server(
+                    call, FileRegistered, timeout=10.0, registration=registration,
                 )
             if response.error is not None:
                 raise FileFailure(response.error)
@@ -615,13 +622,9 @@ class WorkerRuntime:
                     business = WorkerBusinessCallbacks(
                         session=session, runtime=self, ready=lambda: state.ready,
                     )
-                    files = WorkerFileCallbacks(
-                        session=session, resolve_file=self.resolve_file, root=self.settings.worker_root,
-                    )
                     archives = AmpThreadArchives(session, ready=lambda: state.ready)
-                    callbacks.extend((business, files, archives))
+                    callbacks.extend((business, archives))
                     cleanup.push_async_callback(business.aclose)
-                    cleanup.push_async_callback(files.aclose)
                 cleanup.push_async_callback(inference.aclose)
                 cleanup.push_async_callback(state.aclose)
             except BaseException:

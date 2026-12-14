@@ -20,7 +20,7 @@ from app.worker.codex import CodexAgent
 from app.worker.config import WorkerSettings
 from app.worker.execution.lifecycle import WorkerProtocolError
 from app.worker.runtime import WorkerRuntime
-from app.worker.state.file_links import FileLinks
+from app.worker.state.database import FileLinks
 from app.worker.transport.state import WorkerStateCallbacks
 from tests.access import AccessIssuer
 from tests.test_remote_e2e import QueueConnection, QueueSocket, remote_connection

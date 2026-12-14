@@ -1,4 +1,4 @@
-import { ApiError } from "./api";
+import { ApiError, readApiError } from "./api";
 import { jsonCacheBytes, SessionCache } from "./sessionCache";
 
 const FILE_BYTES = 512 * 1024;
@@ -99,16 +99,7 @@ export async function readFile(
   });
   const etag = response.headers.get("ETag");
   if (response.status === 304 && cached && cached.etag === etag) return cached;
-  if (!response.ok) {
-    let code = `请求失败 (${response.status})`;
-    try {
-      const body = (await response.json()) as { detail?: string };
-      if (typeof body.detail === "string" && body.detail) code = body.detail;
-    } catch {
-      // As in the JSON API client, proxy errors can have no JSON detail.
-    }
-    throw new ApiError(code, response.status);
-  }
+  if (!response.ok) throw await readApiError(response);
   const bytes = await readBytes(response, signal);
   const result = { preview: await previewFile(bytes), size: bytes.byteLength };
   signal.throwIfAborted();

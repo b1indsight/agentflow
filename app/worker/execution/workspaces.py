@@ -38,9 +38,9 @@ from app.worker.state.database import (
     SLOTS,
     WORKER_ID,
     KeyValue,
+    sync_directory,
     transaction,
 )
-from app.worker.state.files import sync_directory
 from app.worker.state.inventory import (
     InferenceWorkspace,
     WorkspaceManifest,

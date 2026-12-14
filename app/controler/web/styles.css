@@ -119,15 +119,14 @@ select {
 }
 button {
   cursor: pointer;
+  color: inherit;
 }
 button:focus-visible,
 a:focus-visible,
-summary:focus-visible {
+summary:focus-visible,
+.activity-toggle:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 3px;
-}
-button {
-  color: inherit;
 }
 button:disabled {
   cursor: default;
@@ -193,10 +192,6 @@ svg {
 }
 .muted {
   color: var(--muted);
-}
-.mono {
-  font-family: var(--mono);
-  font-size: var(--text-control);
 }
 .dot {
   display: inline-block;
@@ -298,10 +293,6 @@ svg {
 .bar-status a:hover {
   text-decoration: none;
 }
-.bar-status a[aria-current="page"] {
-  color: var(--accent);
-  background: var(--selected);
-}
 .workspace-bar[hidden] {
   display: none;
 }
@@ -311,6 +302,7 @@ svg {
   gap: 4px;
   padding: 4px 10px;
 }
+.bar-status a[aria-current="page"],
 .workspace-actions [data-filtered],
 .workspace-actions [aria-current="page"] {
   color: var(--accent);
@@ -434,8 +426,6 @@ svg {
   color: var(--ink);
   font: inherit;
   font-size: 1rem;
-}
-.console-select select {
   appearance: none;
   padding-inline-end: 40px;
   overflow: hidden;
@@ -534,7 +524,8 @@ svg {
     cursor: default;
   }
 }
-.console-select select:focus-visible {
+.console-select select:focus-visible,
+.text-window-controls button:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
@@ -659,7 +650,8 @@ svg {
   gap: 8px 16px;
   font-size: var(--text-control);
 }
-.settings-server dd {
+.settings-server dd,
+.environment-fields dd {
   margin: 0;
   font-family: var(--mono);
 }
@@ -680,18 +672,6 @@ svg {
 .task-content {
   margin: 24px 0;
   overflow-wrap: anywhere;
-}
-.sync-state {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-.sync-state::before {
-  content: "";
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--accent-soft);
 }
 .board-page {
   display: flex;
@@ -878,16 +858,6 @@ svg {
   padding: 2px 5px;
   font-weight: 400;
 }
-.card-age {
-  font-size: var(--text-small);
-  color: var(--subtle);
-  margin-top: 11px;
-}
-.sample-link {
-  padding: 0;
-  color: var(--accent);
-  font-size: var(--text-meta);
-}
 .card {
   display: block;
   width: 100%;
@@ -944,20 +914,6 @@ svg {
   flex-shrink: 0;
   font-family: var(--mono);
   white-space: nowrap;
-}
-.worker-pill {
-  color: var(--accent);
-  background: var(--wash);
-  padding: 3px 6px;
-  border-radius: 0;
-}
-.card-note {
-  font-size: var(--text-meta);
-  color: #ad7263;
-  background: #fbf4f1;
-  padding: 7px 8px;
-  border-radius: 0;
-  margin-top: 11px;
 }
 .empty-col {
   font-size: var(--text-meta);
@@ -1043,8 +999,7 @@ svg {
   }
   .rail-collapsed .workspace-actions,
   .rail-collapsed .back,
-  .rail-collapsed .rail-scroll,
-  .rail-collapsed .rail-footer {
+  .rail-collapsed .rail-scroll {
     display: none;
   }
 }
@@ -1108,6 +1063,7 @@ svg {
   border-radius: 0;
   text-align: left;
   color: var(--muted);
+  overflow-wrap: anywhere;
 }
 .flow-tab:hover {
   background: var(--wash);
@@ -1138,12 +1094,6 @@ svg {
   font-size: var(--text-small);
   color: var(--subtle);
   margin-top: 4px;
-}
-.rail-footer {
-  padding: 13px 20px;
-  border-top: 1px solid var(--line);
-  font-size: var(--text-small);
-  color: var(--subtle);
 }
 .detail {
   flex: 1;
@@ -1483,12 +1433,6 @@ svg {
 .workspace-diff .modified {
   color: var(--diff-modified);
 }
-.detail-activity {
-  background: transparent;
-  padding: 7px 10px;
-  white-space: nowrap;
-  flex-shrink: 0;
-}
 .detail-head .tabs-list {
   margin: 0;
   padding: 0;
@@ -1726,21 +1670,6 @@ svg {
 }
 .source-state.unavailable .dot {
   background: var(--status-red);
-}
-.date-label {
-  display: flex;
-  align-items: center;
-  gap: 15px;
-  color: var(--subtle);
-  font-size: var(--text-small);
-  margin: 18px 0 28px;
-}
-.date-label::before,
-.date-label::after {
-  content: "";
-  height: 1px;
-  background: var(--line);
-  flex: 1;
 }
 .message {
   --avatar-size: 28px;
@@ -2079,19 +2008,13 @@ svg {
   gap: 0 12px;
   overflow-wrap: anywhere;
 }
-.environment-fields dt {
+.environment-fields dt,
+.inference-notice dt,
+.task-facts dt {
   color: var(--muted);
-}
-.environment-fields dd {
-  margin: 0;
-  font-family: var(--mono);
 }
 .activity-toggle:hover {
   color: var(--ink);
-}
-.activity-toggle:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 3px;
 }
 .activity-toggle[aria-expanded="true"] svg,
 .tool[open] .tool-chevron {
@@ -2100,7 +2023,8 @@ svg {
 .tool-activity-body {
   padding: 4px 0;
 }
-.tool-command-status {
+.tool-command-status,
+.execution-summary .eyebrow {
   color: var(--muted);
   font-size: var(--text-meta);
 }
@@ -2120,17 +2044,6 @@ svg {
   overflow-wrap: anywhere;
   font-size: var(--text-control);
 }
-.github-bubble {
-  padding: 12px 16px;
-  background: var(--surface-soft);
-  border: 1px solid var(--line);
-  border-radius: 0;
-}
-.github-bubble h3 {
-  font-size: var(--text-body);
-  font-weight: 550;
-  margin: 0 0 8px;
-}
 .source-tag {
   padding: 1px 5px;
   background: var(--surface-soft);
@@ -2140,12 +2053,6 @@ svg {
   font-size: var(--text-small);
   font-weight: 400;
   color: var(--muted);
-}
-.review-verdict {
-  display: inline-block;
-  color: #a77931;
-  font-size: var(--text-meta);
-  margin-bottom: 7px;
 }
 .review-thread {
   margin-top: 14px;
@@ -2180,44 +2087,6 @@ svg {
 }
 .thread-reply .message-avatar {
   font-size: var(--text-small);
-}
-.thread-comment {
-  padding: 12px;
-  border-top: 1px solid var(--line);
-  font-size: var(--text-control);
-}
-.thread-comment strong {
-  font-weight: 550;
-}
-.thread-comment time {
-  color: var(--muted);
-  margin-left: 10px;
-  font-size: var(--text-small);
-}
-.thread-comment p {
-  font-size: var(--text-body);
-}
-.activity-event {
-  display: flex;
-  align-items: baseline;
-  gap: 10px;
-  padding: 1px 0 1px 41px;
-  margin-bottom: 24px;
-  color: var(--muted);
-  font-size: var(--text-meta);
-  line-height: 1.8;
-}
-.activity-event .event-mark {
-  color: var(--accent-soft);
-}
-.activity-event time {
-  margin-left: auto;
-  font-family: var(--mono);
-  font-size: var(--text-small);
-  white-space: nowrap;
-}
-.new-records {
-  margin: 12px 0;
 }
 .jump-to-latest {
   position: absolute;
@@ -2270,12 +2139,6 @@ svg {
 .refresh-boundary:hover:not(:disabled)::after {
   background: var(--accent-soft);
 }
-.boundary-caption {
-  text-align: center;
-  font-size: var(--text-small);
-  color: var(--subtle);
-  margin: 0;
-}
 .tool {
   margin: 12px 0;
   border: 1px solid var(--line);
@@ -2293,10 +2156,6 @@ svg {
   font-size: var(--text-control);
   color: var(--muted);
   list-style: none;
-}
-.tool-name {
-  min-width: 0;
-  overflow-wrap: anywhere;
 }
 .tool summary span:last-child {
   margin-left: auto;
@@ -2354,10 +2213,6 @@ pre code {
 .execution-summary.phase-blocked {
   background: #fdf8f6;
 }
-.execution-summary .eyebrow {
-  font-size: var(--text-meta);
-  color: var(--muted);
-}
 .execution-summary h2 {
   display: flex;
   align-items: center;
@@ -2411,47 +2266,6 @@ pre code {
   line-height: 1.8;
   margin: -6px 0 18px;
 }
-.execution-info {
-  border: 1px solid var(--line);
-  border-radius: 0;
-  margin-bottom: 30px;
-  padding: 2px 18px;
-}
-.kv {
-  display: flex;
-  gap: 18px;
-  align-items: center;
-  padding: 4px 0;
-  border-bottom: 1px solid var(--line);
-}
-.kv:last-child {
-  border-bottom: 0;
-}
-.kv dt {
-  font-size: var(--text-meta);
-  color: var(--subtle);
-  width: 86px;
-  flex-shrink: 0;
-}
-.kv dd {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  flex: 1;
-  min-width: 0;
-  margin: 0;
-  font-size: var(--text-body);
-  overflow-wrap: anywhere;
-}
-.kv code {
-  min-width: 0;
-}
-.kv .btn {
-  margin-left: auto;
-  padding: 4px 7px;
-  font-size: var(--text-small);
-  flex-shrink: 0;
-}
 .inference-notices {
   margin-bottom: 30px;
 }
@@ -2496,9 +2310,6 @@ pre code {
   gap: 6px 16px;
   font-size: var(--text-control);
   margin: 0;
-}
-.inference-notice dt {
-  color: var(--muted);
 }
 .inference-notice dd {
   margin: 0;
@@ -2564,10 +2375,9 @@ pre code {
 .job-top strong {
   font-weight: 550;
 }
-.mobile-nav {
-  display: none;
-}
-.mobile-shade {
+.mobile-nav,
+.mobile-shade,
+.mobile-stages {
   display: none;
 }
 .empty-state {
@@ -2582,22 +2392,6 @@ pre code {
   font-weight: 500;
   color: var(--accent);
   margin-bottom: 10px;
-}
-.toast {
-  position: fixed;
-  bottom: 25px;
-  left: 50%;
-  transform: translateX(-50%);
-  background: var(--ink);
-  color: white;
-  font-size: var(--text-control);
-  padding: 11px 20px;
-  border-radius: 0;
-  box-shadow: 0 5px 25px color-mix(in srgb, var(--ink) 15%, transparent);
-  z-index: 50;
-}
-.mobile-stages {
-  display: none;
 }
 .window-list {
   min-width: 0;
@@ -2776,10 +2570,6 @@ pre code {
   background: var(--bg);
   color: var(--ink);
 }
-.text-window-controls button:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
-}
 .text-window-controls button:disabled {
   opacity: 0.4;
   cursor: default;
@@ -2789,15 +2579,6 @@ pre code {
   padding: 20px;
   color: var(--muted);
   font-size: var(--text-meta);
-}
-.message-main,
-.event-body {
-  min-width: 0;
-  flex: 1;
-}
-.card-note,
-.flow-tab {
-  overflow-wrap: anywhere;
 }
 @media (min-width: 1600px) {
   .detail-head {
@@ -2887,7 +2668,9 @@ pre code {
     gap: 4px;
     align-items: center;
   }
-  .mobile-stages .dot {
+  .mobile-stages .dot,
+  .footnote span:last-child,
+  .rail-toggle {
     display: none;
   }
   .mobile-stages button.active {
@@ -2919,9 +2702,6 @@ pre code {
     line-height: 1.8;
     gap: 15px;
   }
-  .footnote span:last-child {
-    display: none;
-  }
   .rail {
     display: none;
     position: absolute;
@@ -2951,9 +2731,6 @@ pre code {
   .rail-head {
     padding-inline: 0;
   }
-  .rail-toggle {
-    display: none;
-  }
   .detail-head {
     --head-inset: 12px;
   }
@@ -2964,9 +2741,6 @@ pre code {
     .status-line::-webkit-scrollbar {
       display: none;
     }
-  }
-  .detail-activity {
-    padding: 5px 8px;
   }
   .detail-head .tabs-list {
     margin-top: 0;
@@ -2980,27 +2754,12 @@ pre code {
   .message-label {
     gap: 6px;
   }
-  .activity-event {
-    padding-left: 34px;
-    gap: 7px;
-  }
   .message {
     --avatar-size: 25px;
     margin-bottom: 22px;
   }
-  .github-bubble {
-    padding: 10px 12px;
-  }
-  .kv dt {
-    width: 74px;
-  }
   .conversation-divider {
     gap: 8px;
-  }
-  .toast {
-    width: max-content;
-    max-width: 90%;
-    bottom: 16px;
   }
   .query-field .query-input {
     font-size: var(--text-body);
@@ -3022,9 +2781,6 @@ pre code {
   gap: 12px 24px;
   margin: 20px 0 32px;
   font-size: var(--text-nav);
-}
-.task-facts dt {
-  color: var(--muted);
 }
 .task-facts dd {
   margin: 0;

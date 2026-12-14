@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { ArrowDown, RefreshCw } from "lucide-react";
 import { ApiError, getInferenceNotices } from "./api";
+import { useAbortController } from "./hooks";
 import type { InferenceNotice, InferenceNoticePage } from "./types";
 import { WindowList } from "./windowing";
 
@@ -31,49 +32,46 @@ export function InferenceNotices({ id }: { id: number }) {
   const [page, setPage] = useState<InferenceNoticePage | null>(null);
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState("");
-  const request = useRef<AbortController | null>(null);
+  const request = useAbortController();
   const read = () => {
     if (request.current || (page && !page.has_more)) return;
-    const controller = new AbortController();
-    request.current = controller;
     setBusy(true);
     setError("");
-    void getInferenceNotices(
-      id,
-      page ? { cursor: page.next_cursor, snapshot: page.snapshot } : {},
-      controller.signal,
-    )
-      .then((next) => {
-        if (controller.signal.aborted) return;
-        if (page && next.snapshot !== page.snapshot) {
-          setError("推理通知快照已变化，请刷新当前视图后再读取。");
-          return;
-        }
-        setPage({ ...next, items: [...(page?.items ?? []), ...next.items] });
-      })
-      .catch((failure) => {
-        if (controller.signal.aborted) return;
-        // Proxy and backend error bodies may contain diagnostics; expose only safe read guidance.
-        setError(
-          failure instanceof ApiError && failure.status === 401
-            ? "推理通知读取失败：登录已失效，请重新登录。"
-            : failure instanceof ApiError && failure.status === 403
-              ? "推理通知读取失败：没有读取权限。"
-              : "推理通知读取失败，已有记录保留，请稍后重新读取。",
-        );
-      })
-      .finally(() => {
-        if (request.current !== controller || controller.signal.aborted) return;
-        request.current = null;
-        setBusy(false);
-      });
+    void request.run(
+      (signal) =>
+        getInferenceNotices(
+          id,
+          page ? { cursor: page.next_cursor, snapshot: page.snapshot } : {},
+          signal,
+        ),
+      {
+        supersede: false,
+        onSuccess: (next) => {
+          if (page && next.snapshot !== page.snapshot) {
+            setError("推理通知快照已变化，请刷新当前视图后再读取。");
+            return;
+          }
+          setPage({ ...next, items: [...(page?.items ?? []), ...next.items] });
+        },
+        onError: (failure) => {
+          // Proxy and backend error bodies may contain diagnostics; expose only safe read guidance.
+          setError(
+            failure instanceof ApiError && failure.status === 401
+              ? "推理通知读取失败：登录已失效，请重新登录。"
+              : failure instanceof ApiError && failure.status === 403
+                ? "推理通知读取失败：没有读取权限。"
+                : "推理通知读取失败，已有记录保留，请稍后重新读取。",
+          );
+        },
+        onFinally: (aborted, _, controller) => {
+          if (!aborted && request.clear(controller)) setBusy(false);
+        },
+      },
+    );
   };
   useEffect(() => {
     read();
-    return () => {
-      request.current?.abort();
-      request.current = null;
-    };
+    return () => request.abort(true);
   }, []);
 
   const items = page?.items ?? [];

@@ -12,7 +12,7 @@ import os
 import shutil
 import signal
 import tempfile
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
@@ -349,6 +349,22 @@ async def verify_pushed_outcome(context: VcsExecutionContext) -> VcsOutcome:
     return first
 
 
+async def _finalize_verification(
+    context: VcsExecutionContext,
+    backend: VcsKind,
+    *,
+    branch: str,
+    commit: str,
+    expected_url: str,
+    clean_cmd: tuple[str, ...],
+    remote_url: Callable[[Path, str], Awaitable[str]],
+) -> VcsOutcome:
+    await _require_clean(*clean_cmd, cwd=context.repo_path)
+    _require_unchanged_remote(await remote_url(context.repo_path, context.remote), expected_url)
+    remote = await _remote_sha(expected_url, context.branch, context.push_token)
+    return _outcome(backend, branch, commit, remote)
+
+
 async def _verify_git(context: VcsExecutionContext, *, require_new: bool = True) -> VcsOutcome:
     if context.git_base_sha is None or context.git_remote_url is None:
         raise VcsVerificationError("discovery", "Agent declared git but git metadata is unavailable")
@@ -362,11 +378,10 @@ async def _verify_git(context: VcsExecutionContext, *, require_new: bool = True)
     commit = await _required_stdout("commit", "git", "rev-parse", "HEAD", cwd=context.repo_path)
     if require_new or commit != context.git_base_sha:
         await _require_git_descendant(context.repo_path, context.git_base_sha, commit)
-    await _require_clean("git", "status", "--porcelain", "--untracked-files=all", cwd=context.repo_path)
-    current_url = await _git_remote_url(context.repo_path, context.remote)
-    _require_unchanged_remote(current_url, context.git_remote_url)
-    remote = await _remote_sha(context.git_remote_url, context.branch, context.push_token)
-    return _outcome(VcsKind.GIT, branch, commit, remote)
+    return await _finalize_verification(
+        context, VcsKind.GIT, branch=branch, commit=commit, expected_url=context.git_remote_url,
+        clean_cmd=("git", "status", "--porcelain", "--untracked-files=all"), remote_url=_git_remote_url,
+    )
 
 
 async def _verify_jj(context: VcsExecutionContext, *, require_new: bool = True) -> VcsOutcome:
@@ -390,11 +405,10 @@ async def _verify_jj(context: VcsExecutionContext, *, require_new: bool = True) 
     if require_new:
         _require_new_commit(commit, context.jj_base_sha)
     await _require_jj_descendant(context.repo_path, context.jj_ancestor_sha, commit)
-    await _require_clean("jj", "diff", "--summary", cwd=context.repo_path)
-    current_url = await _jj_remote_url(context.repo_path, context.remote)
-    _require_unchanged_remote(current_url, context.jj_remote_url)
-    remote = await _remote_sha(context.jj_remote_url, context.branch, context.push_token)
-    return _outcome(VcsKind.JJ, context.branch, commit, remote)
+    return await _finalize_verification(
+        context, VcsKind.JJ, branch=context.branch, commit=commit, expected_url=context.jj_remote_url,
+        clean_cmd=("jj", "diff", "--summary"), remote_url=_jj_remote_url,
+    )
 
 
 async def local_commit(repo_path: Path) -> str:

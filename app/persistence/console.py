@@ -61,6 +61,11 @@ def resolve_snapshot(
     return resolved
 
 
+def slice_page[T](rows: list[T], limit: int) -> tuple[list[T], bool]:
+    """Split a ``limit + 1`` lookahead query into the visible page and ``has_more`` flag."""
+    return rows[:limit], len(rows) > limit
+
+
 class PageCursor(Cursor):
     """Scope and upper-ID watermark bind keyset continuation to one query."""
 
@@ -271,12 +276,12 @@ class ConsoleStore(Repository):
                 " ORDER BY flow_id DESC LIMIT %s",
                 (*values, *((phase,) if phase else ()), position.ceiling, upper, limit + 1),
             )
-        more = len(rows) > limit
+        page, more = slice_page(rows, limit)
         return FlowPage(
-            items=[_summary(row) for row in rows[:limit]],
+            items=[_summary(row) for row in page],
             counts=counts,
             has_more=more,
-            next_cursor=PageCursor(scope=scope, after=rows[limit - 1]["flow_id"], ceiling=position.ceiling).encode()
+            next_cursor=PageCursor(scope=scope, after=page[-1]["flow_id"], ceiling=position.ceiling).encode()
             if more else None,
         )
 
@@ -352,8 +357,8 @@ class ConsoleStore(Repository):
             " WHERE lower(facts->>'repo')>%s ORDER BY repo LIMIT %s",
             (after, limit + 1),
         )
-        items = [row["repo"] for row in rows[:limit]]
-        more = len(rows) > limit
+        page, more = slice_page(rows, limit)
+        items = [row["repo"] for row in page]
         return RepositoryPage(
             items=items, has_more=more,
             next_cursor=base64.urlsafe_b64encode(items[-1].encode()).decode() if more else None,
@@ -362,11 +367,10 @@ class ConsoleStore(Repository):
     def jobs(self, flow_id: int, *, cursor: str | None = None, limit: int = 50) -> JobPage:
         self.detail(flow_id)
         scope = _scope("jobs", flow_id)
-        with self._db.connection() as connection:
-            high = connection.execute("SELECT coalesce(max(id),0) AS n FROM jobs WHERE flow_id=%s", (flow_id,)).fetchone()
-            assert high is not None
-            position, upper = _page_position(cursor, scope, high["n"])
-            rows = connection.execute(
+        with self._db.read_snapshot() as tx:
+            high = int(tx.scalar("SELECT coalesce(max(id),0) FROM jobs WHERE flow_id=%s", (flow_id,)))
+            position, upper = _page_position(cursor, scope, high)
+            rows = tx.all(
                 "SELECT id,flow_id,attempt_id,attempt,kind,state,assigned_worker_id AS worker_id,"
                 " (SELECT coding_agent FROM attempts a WHERE a.id=jobs.attempt_id"
                 " AND jobs.kind IN ('ask','coding','revision')) AS coding_agent,"
@@ -376,27 +380,27 @@ class ConsoleStore(Repository):
                 " THEN 'execution_error' ELSE NULL END AS error_code FROM jobs"
                 " WHERE flow_id=%s AND id<=%s AND id<%s ORDER BY id DESC LIMIT %s",
                 (flow_id, position.ceiling, upper, limit + 1),
-            ).fetchall()
-        more = len(rows) > limit
+            )
+        page, more = slice_page(rows, limit)
         return JobPage(
-            items=[JobSummary.model_validate({**row, "kind": stored_job_kind(row["kind"])}) for row in rows[:limit]],
+            items=[JobSummary.model_validate({**row, "kind": stored_job_kind(row["kind"])}) for row in page],
             has_more=more,
-            next_cursor=PageCursor(scope=scope, after=rows[limit - 1]["id"], ceiling=position.ceiling).encode()
+            next_cursor=PageCursor(scope=scope, after=page[-1]["id"], ceiling=position.ceiling).encode()
             if more else None,
         )
 
     def request_sync(self, flow_id: int, *, active_only: bool = True) -> None:
         """Queue background reads; explicit refresh also retries earlier file registrations."""
-        with self._db.connection() as connection:
-            queued = connection.execute(
+        with self._db.transaction() as tx:
+            queued = tx.one(
                 "SELECT console_enqueue(flow_id) FROM console_flows WHERE flow_id=%s AND NOT (facts->>'history_only')::boolean"
                 + (" AND facts->>'lifecycle'<>'archived'" if active_only else ""),
                 (flow_id,),
-            ).fetchone()
+            )
             if not active_only and queued is not None:
                 # console_enqueue holds the publication lock before this source lock.
                 # Retire any old claim so a late EOF cannot overwrite the restart.
-                connection.execute(
+                tx.exec(
                     "UPDATE console_sync SET cursor=NULL,claim_token=NULL,claim_until=NULL,"
                     "dirty=FALSE,failures=0,next_at=now(),status='pending' WHERE flow_id=%s AND source='worker'",
                     (flow_id,),

@@ -9,6 +9,7 @@ import {
 } from "./api";
 import { Button } from "./components/ui/button";
 import { FontSettings } from "./FontSettings";
+import { useAbortController } from "./hooks";
 import { SettingActions, SettingSelect } from "./SettingControls";
 import { SkillRepositorySetting } from "./SkillRepositorySetting";
 import { WorkerAgentSettings } from "./WorkerAgentSettings";
@@ -125,8 +126,8 @@ export function SettingsPage({
 }) {
   const id = useId();
   const heading = useRef<HTMLHeadingElement>(null);
-  const request = useRef<AbortController | null>(null);
-  const catalogRequest = useRef<AbortController | null>(null);
+  const request = useAbortController();
+  const catalogRequest = useAbortController();
   const [catalog, setCatalog] = useState<ModelCatalog | null>(null);
   const [catalogLoading, setCatalogLoading] = useState(false);
   const [catalogError, setCatalogError] = useState("");
@@ -160,36 +161,28 @@ export function SettingsPage({
       !draft.coding[agent].effort,
   );
 
-  const readCatalog = async () => {
-    catalogRequest.current?.abort();
-    const controller = new AbortController();
-    catalogRequest.current = controller;
+  const readCatalog = () => {
     setCatalogLoading(true);
     setCatalogError("");
-    try {
-      const current = await getModelCatalog(controller.signal);
-      if (!controller.signal.aborted) setCatalog(current);
-      return current;
-    } catch (error) {
-      if (!controller.signal.aborted) {
-        setCatalog(null);
-        setCatalogError(
-          error instanceof TypeError
-            ? "模型目录读取失败，请检查网络后刷新目录。"
-            : `模型目录读取失败：${failureMessage(error)}。可刷新目录重试。`,
-        );
-      }
-      return null;
-    } finally {
-      if (!controller.signal.aborted) setCatalogLoading(false);
-    }
+    return catalogRequest
+      .run(getModelCatalog, {
+        onSuccess: setCatalog,
+        onError: (error) => {
+          setCatalog(null);
+          setCatalogError(
+            error instanceof TypeError
+              ? "模型目录读取失败，请检查网络后刷新目录。"
+              : `模型目录读取失败：${failureMessage(error)}。可刷新目录重试。`,
+          );
+        },
+        onFinally: (aborted) => !aborted && setCatalogLoading(false),
+      })
+      .then((current) => current ?? null);
   };
 
   const read = async (discovery?: Promise<ModelCatalog | null>) => {
     if (submitting.current) return;
-    request.current?.abort();
-    const controller = new AbortController();
-    request.current = controller;
+    const controller = request.next();
     const version = edits.current;
     const preserve = dirty || locked;
     setLoading(true);
@@ -197,7 +190,7 @@ export function SettingsPage({
     try {
       const current = await getSettings(controller.signal);
       const options = discovery ? await discovery : catalog;
-      if (controller.signal.aborted || request.current !== controller) return;
+      if (controller.signal.aborted || !request.isCurrent(controller)) return;
       setSaved(current);
       // A refresh may overlap typing; only a pristine, unchanged draft can be replaced.
       if (!preserve && version === edits.current) {
@@ -221,24 +214,20 @@ export function SettingsPage({
         });
       }
     } catch (error) {
-      if (!controller.signal.aborted && request.current === controller)
+      if (!controller.signal.aborted && request.isCurrent(controller))
         setReadError(
           `设置读取失败：${failureMessage(error)}。草稿不会被清空。`,
         );
     } finally {
-      if (request.current === controller) {
-        request.current = null;
-        setLoading(false);
-      }
+      if (request.clear(controller)) setLoading(false);
     }
   };
 
   useEffect(() => {
     if (active) void read(readCatalog());
     return () => {
-      request.current?.abort();
-      request.current = null;
-      catalogRequest.current?.abort();
+      request.abort(true);
+      catalogRequest.abort();
     };
   }, [active, refresh]);
   useEffect(() => {
@@ -271,8 +260,7 @@ export function SettingsPage({
     if (submitting.current || locked || !saved || !dirty || missingEffort)
       return;
     submitting.current = true;
-    request.current?.abort();
-    request.current = null;
+    request.abort(true);
     setLoading(false);
     setReadError("");
     setShowServer(false);

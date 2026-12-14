@@ -8,7 +8,6 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from app.github import Issue, PullRequest
 
 MAX_CONTEXT_BYTES = 96_000
-MAX_FILES = 40
 MAX_DISCUSSIONS = 60
 SOURCE_CHARS = 4_000
 

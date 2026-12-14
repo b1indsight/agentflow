@@ -1,10 +1,21 @@
 """Temporary request/reply ownership, without selection or retry policy."""
 
 import asyncio
+from collections.abc import Callable
+from typing import Literal
 
-from app.communication.gateway import Registration
-from app.communication.session import SessionClosed
-from app.contracts.protocol import Message, ToolCall, ToolResult
+from app.communication.gateway import Gateway, Registration
+from app.communication.session import Session, SessionClosed
+from app.contracts.protocol import (
+    Message,
+    ServerMessage,
+    ServerMessageUnion,
+    ServerPayload,
+    ToolCall,
+    ToolResult,
+    WorkerMessageUnion,
+    message_header,
+)
 
 
 class ReplyRejected(ValueError):
@@ -55,3 +66,65 @@ async def request_reply[Incoming: Message, Outgoing: Message, Reply: ToolResult]
                 future.cancel()
             elif not future.cancelled():
                 future.exception()
+
+
+async def server_request_reply[Reply: ToolResult](
+    registration: Registration[WorkerMessageUnion, ServerMessageUnion],
+    call: ToolCall,
+    reply_type: type[Reply],
+    *,
+    timeout: float,
+) -> tuple[Reply, WorkerMessageUnion]:
+    """Send a single server ToolCall wrapped in a ServerMessage and await its typed reply."""
+    payload: ServerPayload = call  # type: ignore[assignment]
+    return await request_reply(
+        registration, call, reply_type,
+        ServerMessage(**message_header(registration.session.epoch), control=None, payload=[payload]),
+        timeout=timeout,
+    )
+
+
+class BoundedQueryBroker[Error: Exception]:
+    """Enforce per-session and global in-flight limits around worker request/reply queries."""
+
+    def __init__(
+        self,
+        peers: Gateway[WorkerMessageUnion, ServerMessageUnion],
+        *,
+        error_type: Callable[
+            [Literal["worker_unavailable", "query_busy", "query_timeout", "invalid_response"]],
+            Error,
+        ],
+        timeout: float,
+        max_total: int = 64,
+        max_per_session: int = 4,
+    ) -> None:
+        self._peers = peers
+        self._error = error_type
+        self.timeout = timeout
+        self._max_total = max_total
+        self._max_per_session = max_per_session
+        self._inflight: dict[Session[WorkerMessageUnion, ServerMessageUnion], int] = {}
+
+    async def request[Reply: ToolResult](
+        self, worker_id: str, call: ToolCall, reply_type: type[Reply],
+    ) -> tuple[Reply, WorkerMessageUnion]:
+        registration = self._peers.get(worker_id)
+        if registration is None or registration.session.epoch is None:
+            raise self._error("worker_unavailable")
+        session = registration.session
+        if sum(self._inflight.values()) >= self._max_total or self._inflight.get(session, 0) >= self._max_per_session:
+            raise self._error("query_busy")
+        self._inflight[session] = self._inflight.get(session, 0) + 1
+        try:
+            return await server_request_reply(registration, call, reply_type, timeout=self.timeout)
+        except TimeoutError as exc:
+            raise self._error("query_timeout") from exc
+        except SessionClosed as exc:
+            raise self._error("worker_unavailable") from exc
+        except ReplyRejected as exc:
+            raise self._error("invalid_response") from exc
+        finally:
+            self._inflight[session] -= 1
+            if not self._inflight[session]:
+                del self._inflight[session]

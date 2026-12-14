@@ -4,9 +4,9 @@ from datetime import timedelta
 
 import pytest
 
-from app.controler.workflow.service import ControlService
 from app.domain.models import DeliveryState, FlowState, ReviewItemKind
 from app.domain.review_models import FeedbackUpdate
+from tests.flow_fixtures import sql_one
 
 
 @pytest.mark.parametrize("event,reason,targets", [
@@ -104,8 +104,7 @@ def test_illegal_flow_transition_rolls_back_its_transaction(store):
     assert store.flows.get_flow(flow.id) == flow
 
 
-def test_resume_does_not_replay_prior_feedback_or_cursors(store):
-    service = ControlService(database=store.database)
+def test_resume_does_not_replay_prior_feedback_or_cursors(store, service):
     flow = service.create_flow("owner/repo", 7, 42)
     # Attempt identities are globally allocated, not contiguous execution numbers.
     store.flows.create_flow("owner/other", 7, 42)
@@ -141,18 +140,16 @@ def test_resume_does_not_replay_prior_feedback_or_cursors(store):
     assert store.reviews.claim_due() == []
     assert store.reconcile.feedback_get(flow.id, "reviews") is None
     assert store.reconcile.get(flow.id) is None
-    with store.connection() as connection:
-        assert connection.execute("SELECT count(*) AS n FROM review_versions").fetchone()["n"] == 1
+    assert sql_one(store, "SELECT count(*) AS n FROM review_versions")["n"] == 1
 
 
-async def test_resume_before_first_delivery_still_requires_worker_naming(store, recording_resources):
+async def test_resume_before_first_delivery_still_requires_worker_naming(store, service, recording_resources):
     # A task abandoned before preparation has no branch for resume to reset.
     from app.contracts.protocol import CodingTask
     from tests.github import RecordingGitHub
     from tests.test_coordinator import claim_coding, coordinator
     from tests.workspace_fixtures import register_worker
 
-    service = ControlService(database=store.database)
     flow = service.create_flow("owner/repo", 8, 42)
     service.cancel(flow)
     resumed = service.resume(flow, expected_attempt_id=flow.required_attempt_id)
@@ -167,7 +164,7 @@ async def test_resume_before_first_delivery_still_requires_worker_naming(store, 
 
 
 async def test_failed_initial_attempt_stops_workspace_before_resume(
-    store,
+    store, service,
     tmp_path,
     recording_resources,
     monkeypatch,
@@ -195,7 +192,6 @@ async def test_failed_initial_attempt_stops_workspace_before_resume(
     seed = root / "repos/owner/repo"
     _git("branch", "trunk", cwd=seed)
     _git("push", "origin", "trunk", cwd=seed)
-    service = ControlService(database=store.database)
     flow = service.create_flow("owner/repo", 8, 42, base_branch="trunk")
     pool = RepositoryWorkspaces(root, "worker-a", limit=1)
     default = pool.initialize()

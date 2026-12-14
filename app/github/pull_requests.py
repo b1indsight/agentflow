@@ -8,9 +8,9 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 
-from app.github._fields import unobserved_field
+from app.github._fields import ObservedResource, unobserved_field
 from app.github.errors import GitHubError, GitHubErrorKind, translate_errors
-from app.github.feedback import RemoteFeedback, decode_feedback
+from app.github.feedback import RemoteFeedback, fetch_feedback_page
 from app.github.issues import (
     _add_label,
     _comment,
@@ -19,7 +19,7 @@ from app.github.issues import (
     _find_comment,
     _remove_label,
 )
-from app.github.pagination import Batch, validate_limit
+from app.github.pagination import Batch
 from app.github.repositories import Repository, normalize_branch
 
 if TYPE_CHECKING:
@@ -77,10 +77,9 @@ class _PullRequestRead(BaseModel):
     merge_commit_sha: str | None = None
 
 
-class PullRequest(BaseModel):
+class PullRequest(ObservedResource):
     """A concrete PR identity with the facts observed by its construction or query."""
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
     number: int = Field(gt=0)
     state: Annotated[Literal["open", "closed"], unobserved_field()]
     head_branch: Annotated[str, unobserved_field()]
@@ -110,12 +109,6 @@ class PullRequest(BaseModel):
                 != repository.full_name.casefold()):
             raise ValueError("pull-request facts do not match the bound repository")
         self._repository = repository
-
-    def __getattribute__(self, name: str) -> Any:
-        if (name in type(self).model_fields
-                and name not in object.__getattribute__(self, "__pydantic_fields_set__")):
-            raise AttributeError(f"{name} has not been observed; call refetch()")
-        return super().__getattribute__(name)
 
     @model_validator(mode="after")
     def _require_merge_facts(self) -> PullRequest:
@@ -209,17 +202,10 @@ class PullRequest(BaseModel):
         self, *, cursor: str | None = None, limit: int = 50,
     ) -> Batch[RemoteFeedback]:
         """Request a review batch using actual edit timestamps and its native cursor."""
-        validate_limit(limit)
-        repo = self.repository
-        client = repo.installation._client(auto_retry=False)
-        with translate_errors("feedback_page"):
-            data = await client.async_graphql(_REVIEWS, {
-                "owner": repo.owner, "name": repo.name, "number": self.number, "cursor": cursor, "limit": limit,
-            })
-            if data.get("errors"):
-                raise ValueError("partial review response")
-            connection = data["repository"]["pullRequest"]["reviews"]
-            return decode_feedback(connection, cursor, limit)
+        return await fetch_feedback_page(
+            self.repository, self.number, _REVIEWS, ("pullRequest", "reviews"),
+            cursor=cursor, limit=limit, partial_error="partial review response",
+        )
 
     async def list_files(self) -> AsyncIterator[DiffEntry]:
         """Yield SDK file changes in API order; callers own the evidence quota."""

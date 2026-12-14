@@ -46,18 +46,18 @@ from app.persistence.reviews import ReviewStore
 
 
 async def prepare_revision(
-    job: Job, flow: Flow, attempt: Attempt, *, github: GitHubApp,
-    reads: PreparationReads, flows: FlowStore, attempts: AttemptStore,
-    reviews: ReviewStore, fail: FailJob,
+    job: Job, flow: Flow, attempt: Attempt, *, database: Database, github: GitHubApp,
+    reads: PreparationReads, fail: FailJob,
 ) -> CodingTask | JobState:
     """Read current PR facts outside locks, then freeze only a still-current assignment."""
     if job.attempt_id != attempt.id or flow.current_attempt_id != attempt.id:
         return JobState.DONE
-    batch = reviews.batch_for_job(job)
+    flows = FlowStore(database)
+    batch = ReviewStore(database).batch_for_job(job)
     if batch and (batch.attempt_id != attempt.id or batch.state not in {BatchState.READY, BatchState.PROCESSING}):
         raise ValueError("review batch is no longer current")
 
-    delivery = attempts.get_delivery(flow.id)
+    delivery = AttemptStore(database).get_delivery(flow.id)
     if delivery is None:
         raise ValueError(f"flow {flow.id} has no delivery")
     if delivery.attempt_id != job.attempt_id:
@@ -102,9 +102,9 @@ async def prepare_revision(
     instruction = payload.get("instruction", "Address the review feedback." if retry_status is None else "")
     with flows.locked(flow.id) as locked:
         tx = locked.database
-        attempts_tx = attempts.using(tx)
-        reviews_tx = reviews.using(tx)
-        flows_tx = flows.using(tx)
+        attempts_tx = AttemptStore(tx)
+        reviews_tx = ReviewStore(tx)
+        flows_tx = FlowStore(tx)
         fresh = locked.flow
         current = tx.lock_job(job.id)
         binding = flows_tx.get_flow_execution(flow.id)
@@ -174,17 +174,17 @@ async def prepare_revision(
 
 async def verify_revision_result(
     job: Job, *, github: GitHubApp, database: Database,
-    flows: FlowStore, attempts: AttemptStore, result_store: ResultStore,
 ) -> str | None:
     """Perform network reads outside the result transaction, once per frozen plan."""
+    result_store = ResultStore(database)
     if (not job.continues_pr or job.result_applied_at is not None
             or job.result_payload is None or result_store.get_plan(job.id) is not None):
         return None
-    flow = flows.get_flow(job.required_flow_id)
+    flow = FlowStore(database).get_flow(job.required_flow_id)
     if (flow is None or flow.state in TERMINAL_STATES or job.attempt_id is None
             or flow.current_attempt_id != job.attempt_id):
         return None
-    delivery = attempts.get_current_attempt(flow).delivery
+    delivery = AttemptStore(database).get_current_attempt(flow).delivery
     if flow.retires(job.kind, job.attempt_id, delivery):
         return None
     if job.result_digest is None:
@@ -222,9 +222,8 @@ async def verify_revision_result(
 
 
 def revision_plan(
-    base: ResultPlan, flow: Flow, job: Job, attempt: Attempt, batch: ReviewBatch | None,
+    tx: Database, base: ResultPlan, flow: Flow, job: Job, attempt: Attempt, batch: ReviewBatch | None,
     result: CodingResult, revision_error: str | None, *,
-    flows: FlowStore, reviews: ReviewStore,
     in_review_label: str, reviewers: Sequence[str],
 ) -> ResultPlan:
     """Freeze accepted revision facts, exact feedback consumption, and ordered effects."""
@@ -244,7 +243,7 @@ def revision_plan(
         )
     task = JobStore.frozen_coding(job)
     delivery = attempt.delivery
-    execution = flows.get_flow_execution(flow.id)
+    execution = FlowStore(tx).get_flow_execution(flow.id)
     mismatch = revision_error or revision_mismatch(task, result)
     if mismatch:
         return failed_plan(base, mismatch)
@@ -290,7 +289,7 @@ def revision_plan(
     # Console requests and CI repairs have no review comments to reply to.
     if batch and batch.feedback:
         notes = plan_resolution(flow, number, batch, result,
-                                reviews.addressed(flow.id, attempt.id), purpose=task.purpose)
+                                ReviewStore(tx).addressed(flow.id, attempt.id), purpose=task.purpose)
         blocked = {(f.item_id, f.version) for f in notes.blocked}
         consumed = [f for f in consumed if (f.item_id, f.version) not in blocked]
         unresolved |= bool(blocked)

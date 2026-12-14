@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { createPortal } from "react-dom";
@@ -8,6 +8,7 @@ import { ApiError } from "./api";
 import { Button } from "./components/ui/button";
 import { readFile, type FilePreview } from "./files";
 import { parserForFile, sourceLines } from "./fileSyntax";
+import { useAbortableEffect, useScrollSentinel } from "./hooks";
 import { CODE_LINES, textEnd, WindowList } from "./windowing";
 
 type FileState =
@@ -59,18 +60,13 @@ function FileSource({
       if (text[i] === "\n" && ++lines % CODE_LINES === 0) offsets.push(i + 1);
     return offsets;
   }, [text]);
-  useEffect(() => {
-    const node = sentinel.current;
-    if (!node) return;
-    const observer = new IntersectionObserver(
-      ([entry]) => {
-        if (entry.isIntersecting) setEnd(textEnd(text, end, true));
-      },
-      { root: node.closest("[data-scroll-root]"), rootMargin: "0px 0px 160px" },
-    );
-    observer.observe(node);
-    return () => observer.disconnect();
-  }, [text, end]);
+  useScrollSentinel(
+    sentinel,
+    true,
+    () => setEnd(textEnd(text, end, true)),
+    [text, end],
+    "0px 0px 160px",
+  );
   const next = starts.findIndex((start) => start > 0 && start >= end);
   return (
     <div className="numbered-code" tabIndex={0} aria-label="文件源码">
@@ -212,18 +208,19 @@ export default function FileViewer({
   const ToggleIcon = rendered ? CodeXml : Eye;
   const [attempt, setAttempt] = useState(0);
   const [state, setState] = useState<FileState>({ kind: "loading" });
-  useEffect(() => {
-    const request = new AbortController();
-    setState({ kind: "loading" });
-    void readFile(linkId, request.signal)
-      .then((file) => {
-        if (!request.signal.aborted) setState({ kind: "ready", ...file });
-      })
-      .catch((error: Error) => {
-        if (!request.signal.aborted) setState({ kind: "error", error });
-      });
-    return () => request.abort();
-  }, [linkId, attempt]);
+  useAbortableEffect(
+    (signal) => {
+      setState({ kind: "loading" });
+      return readFile(linkId, signal)
+        .then((file) => {
+          if (!signal.aborted) setState({ kind: "ready", ...file });
+        })
+        .catch((error: Error) => {
+          if (!signal.aborted) setState({ kind: "error", error });
+        });
+    },
+    [linkId, attempt],
+  );
   if (!target) return null;
   const authError =
     state.kind === "error" &&

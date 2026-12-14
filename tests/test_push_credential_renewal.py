@@ -19,7 +19,7 @@ from app.contracts.protocol import (
 )
 from app.domain.models import JobKind, WorkspaceInventory
 from app.github import Installation
-from tests.flow_fixtures import enqueue_job
+from tests.flow_fixtures import enqueue_job, sql_exec
 from tests.github import record_create_push_capability
 from tests.worker_fixtures import server_callbacks
 
@@ -73,9 +73,8 @@ async def test_long_running_job_receives_usable_scoped_secret(store, prepared_in
     now = job.started_at + timedelta(hours=25)
     # Model the latest normal heartbeat of an uninterrupted 25-hour run, without
     # polling for a day or changing the production lease duration.
-    with store.connection() as conn:
-        conn.execute("UPDATE jobs SET heartbeat_at=%s,lease_expires_at=%s WHERE id=%s",
-                     (now, now + store.database.lease_duration, job.id))
+    sql_exec(store, "UPDATE jobs SET heartbeat_at=%s,lease_expires_at=%s WHERE id=%s",
+                 (now, now + store.database.lease_duration, job.id))
     job = store.jobs.get_job(job.id)
     runtime = server_runtime(clock=lambda: now)
 

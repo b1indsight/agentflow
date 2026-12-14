@@ -50,6 +50,7 @@ from app.contracts.protocol import (
     ValidationErrorResult,
     WorkerMessage,
     WorkerMessageUnion,
+    WorkerPayload,
     accept_result_id,
     accept_stop_id,
     call_header,
@@ -298,6 +299,11 @@ class WorkerStateCallbacks:
         await self.flush_execution()
         self._observe_execution()
 
+    async def _send_payload(self, *items: WorkerPayload) -> bool:
+        return await self.session.send(
+            WorkerMessage(**message_header(self.session.epoch), control=None, payload=list(items))
+        )
+
     async def flush_execution(self) -> None:
         """Deliver only completed work; a slow stop never blocks another workspace's driver."""
         for job_id, (call, task) in list(self._stops.items()):
@@ -314,9 +320,7 @@ class WorkerStateCallbacks:
                     **result_header(call.message_id, identity), method="worker.stop", result=receipt,
                 )
                 self._stopped[job_id] = stopped
-                await self.session.send(WorkerMessage(
-                    **message_header(self.session.epoch), control=None, payload=[stopped, expected],
-                ))
+                await self._send_payload(stopped, expected)
         for execution in list(self.runtime.executions.values()):
             terminal = execution.result_for_registration()
             if (terminal is not None and terminal.job_id in self._authorized
@@ -366,13 +370,7 @@ class WorkerStateCallbacks:
         )
         self._started[arguments.job_id] = started
         try:
-            if not await self.session.send(
-                WorkerMessage(
-                    **message_header(self.session.epoch),
-                    control=None,
-                    payload=[started],
-                )
-            ):
+            if not await self._send_payload(started):
                 raise WorkerProtocolError("Started was not written")
         except BaseException:
             self._started.pop(arguments.job_id, None)
@@ -410,12 +408,7 @@ class WorkerStateCallbacks:
             execution.state.reconcile_acknowledgement()
             if execution.state.load() is None:
                 self.runtime.executions.pop(record.flow_id)
-        self.routes.forget_reply(expected.message_id)
-        self.expected_result.pop(record.job_id, None)
-        self._terminal.pop(record.job_id, None)
-        self._started.pop(record.job_id, None)
-        self._authorized.discard(record.job_id)
-        self._remember_acceptance(reply)
+        self._clear_accepted(record.job_id, reply)
 
     async def on_stop(self, call: StopExecution, message: ServerMessageUnion) -> None:
         if call.message_id != stop_call_id(call.arguments):
@@ -425,10 +418,8 @@ class WorkerStateCallbacks:
         execution = self.runtime.lookup_execution(call.arguments.job_id, call.arguments.assignment_token)
         if execution is None:
             receipt = self.runtime.missing_stop(call.arguments)
-            await self.session.send(WorkerMessage(
-                **message_header(self.session.epoch), control=None, payload=[StopResult(
-                    **result_header(call.message_id, stop_receipt_id(receipt)), method="worker.stop", result=receipt,
-                )],
+            await self._send_payload(StopResult(
+                **result_header(call.message_id, stop_receipt_id(receipt)), method="worker.stop", result=receipt,
             ))
             return
         previous = self._stops.get(call.arguments.job_id)
@@ -460,16 +451,21 @@ class WorkerStateCallbacks:
         assert record is not None
         execution.on_stop_accepted(reply.result)
         execution.state.reconcile_acknowledgement()
-        self.routes.forget_reply(expected.message_id)
-        result = self.expected_result.pop(record.job_id, None)
-        if result is not None:
+        self._clear_accepted(record.job_id, reply, include_stop=True)
+
+    def _clear_accepted(
+        self, job_id: int, reply: AcceptResultResponse | StopAccepted, *, include_stop: bool = False,
+    ) -> None:
+        if (result := self.expected_result.pop(job_id, None)) is not None:
             self.routes.forget_reply(result.message_id)
-        self.expected_stop.pop(record.job_id, None)
-        self._started.pop(record.job_id, None)
-        self._terminal.pop(record.job_id, None)
-        self._stopped.pop(record.job_id, None)
-        self._stops.pop(record.job_id, None)
-        self._authorized.discard(record.job_id)
+        if include_stop:
+            if (stop := self.expected_stop.pop(job_id, None)) is not None:
+                self.routes.forget_reply(stop.message_id)
+            self._stopped.pop(job_id, None)
+            self._stops.pop(job_id, None)
+        self._started.pop(job_id, None)
+        self._terminal.pop(job_id, None)
+        self._authorized.discard(job_id)
         self._remember_acceptance(reply)
 
     def _remember_acceptance(self, reply: AcceptResultResponse | StopAccepted) -> None:
@@ -553,13 +549,7 @@ class WorkerStateCallbacks:
         )
         self._terminal[terminal.job_id] = result
         try:
-            await self.session.send(
-                WorkerMessage(
-                    **message_header(self.session.epoch),
-                    control=None,
-                    payload=[result, expected],
-                )
-            )
+            await self._send_payload(result, expected)
         except BaseException:
             self.routes.forget_reply(expected.message_id)
             self.expected_result.pop(terminal.job_id, None)

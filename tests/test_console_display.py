@@ -6,7 +6,6 @@ from datetime import timedelta
 import pytest
 
 from app.contracts.console import ConsoleFailure
-from app.controler.workflow.service import ControlService
 from app.domain.models import ArchiveReason
 from app.github.console import Observation
 from app.persistence.activity import ActivityStore
@@ -64,7 +63,7 @@ def test_display_title_and_search_share_fallback_precedence(store, generated, ca
         assert console.flows(q=expected).items[0].id == flow.id
 
 
-def test_effect_markers_are_hidden_from_preview_content_and_diffs(store):
+def test_effect_markers_are_hidden_from_preview_content_and_diffs(store, service):
     # A generated receipt can begin inside the old preview window but must never leak from it.
     flow = store.flows.create_flow("octo/repo", 7, 1)
     archive = ActivityStore(store._db)
@@ -146,7 +145,6 @@ def test_effect_markers_are_hidden_from_preview_content_and_diffs(store):
     assert archive.page(flow.id, since=deleted_snapshot).changes == {}
 
     # Opening another round must not rewrite prior reading versions or expose receipt markers.
-    service = ControlService(database=store.database)
     service.finish(flow, reason=ArchiveReason.SUCCEEDED, summary="调查完成", expected_attempt_id=flow.required_attempt_id)
     service.resume(store.flows.get_flow(flow.id), expected_attempt_id=flow.required_attempt_id)
     assert store.flows.get_flow(flow.id).current_attempt_id != flow.current_attempt_id

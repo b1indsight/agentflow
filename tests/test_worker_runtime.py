@@ -6,7 +6,6 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 import pytest
-from pydantic import SecretStr
 
 from app.contracts.conversation import HistoryPage, HistoryQuery
 from app.contracts.protocol import (
@@ -19,10 +18,8 @@ from app.contracts.protocol import (
     InferenceRequest,
     InferenceResult,
     Register,
-    ServerMessage,
     StopFence,
     call_header,
-    message_header,
     parse_worker_message,
     result_header,
 )
@@ -38,17 +35,21 @@ from app.worker.execution.permissions import FULL_ACCESS
 from app.worker.execution.vcs import _run
 from app.worker.runtime import _CONTROL_ENVIRONMENT_KEYS, WorkerRootLock, WorkerRuntime
 from app.worker.state.database import KeyValue
-from tests.test_remote_e2e import QueueConnection, remote_connection
-from tests.test_worker_client import (
-    CancellableExecutor,
-    ScriptedConnection,
-    assignment_message,
-    registered_message,
-)
+from tests.fakes import QueueConnection, ScriptedConnection, StubExecutor
+from tests.test_remote_e2e import remote_connection
 from tests.test_worker_session import _assignment
 from tests.test_workspace_dispatch import wait_until
-from tests.worker_fixtures import run_worker
+from tests.wire import assignment_message, registered, server_message
+from tests.worker_fixtures import managed_tasks, run_worker, worker_settings
 from tests.worker_storage import kv_text
+
+
+async def _next_payload(conn: QueueConnection, item_type):
+    async with asyncio.timeout(2):
+        while True:
+            frame = parse_worker_message(await conn.outgoing.get())
+            if (match := next((i for i in frame.payload if isinstance(i, item_type)), None)) is not None:
+                return frame, match
 
 
 @pytest.mark.parametrize("cleanup_ok", [True, False, "exception", "timeout"])
@@ -70,8 +71,7 @@ async def test_session_archive_jobs_settle_without_a_workspace(store, server_run
         return cleanup_ok
 
     monkeypatch.setattr(AmpCodingAgent, "archive_thread", archive)
-    worker = WorkerRuntime(WorkerSettings(worker_id="worker", worker_token=SecretStr("worker-secret"),
-                           worker_root=tmp_path, serve_ws_url="wss://unused"))
+    worker = WorkerRuntime(worker_settings(tmp_path, worker_id="worker"))
     server = server_runtime()
     async with remote_connection(server, worker):
         if cleanup_ok == "timeout":
@@ -88,10 +88,7 @@ async def test_session_archive_jobs_settle_without_a_workspace(store, server_run
 async def test_embedded_worker_leaves_process_setup_to_the_host(tmp_path, caplog):
     # A host may run the worker loop off the main thread, where signals cannot be installed.
     async def serve():
-        runtime = WorkerRuntime(WorkerSettings(
-            worker_id="embedded", worker_token=SecretStr("secret"), worker_root=tmp_path,
-            serve_ws_url="wss://unused",
-        ))
+        runtime = WorkerRuntime(worker_settings(tmp_path, worker_id="embedded", worker_token="secret"))
         asyncio.get_running_loop().call_soon(runtime.stop)
         await runtime.run()
 
@@ -153,10 +150,12 @@ async def test_runtime_shares_configured_agent_for_coding_and_history(
         monkeypatch.delenv("AGENTFLOW_ALLOWED_CODING_AGENTS", raising=False)
     else:
         monkeypatch.setenv("AGENTFLOW_ALLOWED_CODING_AGENTS", '["amp", "codex"]')
-    settings = WorkerSettings(worker_id="worker", worker_token=SecretStr("secret"),
-                              worker_root=tmp_path, serve_ws_url="wss://control.example/connect",
-                              codex_run_timeout_seconds=23, amp_run_timeout_seconds=47,
-                              trusted_host_execution=trusted_host, execution_isolation="container")
+    settings = worker_settings(
+        tmp_path, worker_id="worker", worker_token="secret",
+        serve_ws_url="wss://control.example/connect", codex_run_timeout_seconds=23,
+        amp_run_timeout_seconds=47, trusted_host_execution=trusted_host,
+        execution_isolation="container",
+    )
     runtime = WorkerRuntime(settings)
     execution = runtime._create_execution(3)
     other = runtime._create_execution(4)
@@ -204,61 +203,53 @@ async def test_unauthorized_coding_agent_is_rejected_before_claiming_workspace(t
 @pytest.mark.parametrize("outcome", ["page", "disconnect", "stop"])
 async def test_search_belongs_to_one_live_assignment_and_connection(tmp_path, outcome):
     # Unlike delivery, a disconnected read must fail, and a reply after stop grants no data.
-    runtime = WorkerRuntime(WorkerSettings(worker_id="w", worker_token=SecretStr("secret"),
-                            worker_root=tmp_path, serve_ws_url="wss://unused"))
+    runtime = WorkerRuntime(worker_settings(tmp_path, worker_id="w", worker_token="secret"))
     runtime.initialize()
     slots = await runtime.workspaces.provision("owner/repo")
     assignment = _assignment(workspace=next(s.workspace for s in slots if s.repository))
     execution = runtime.receive(assignment)
-    executor = CancellableExecutor()
+    executor = StubExecutor(block_forever=True)
     execution.executor = executor
     query = FlowSearchQuery(q="status:blocked", limit=2, cursor=None)
     with pytest.raises(WorkerProtocolError, match="active"):
         await execution.search_flows(query)
 
-    outgoing, incoming = asyncio.Queue(), asyncio.Queue()
-    serving = asyncio.create_task(run_worker(runtime, QueueConnection(outgoing, incoming)))
+    conn = QueueConnection()
     try:
-        async with asyncio.timeout(3):
-            await incoming.put(registered_message().model_dump_json())
-            await incoming.put(assignment_message(assignment).model_dump_json())
-            await executor.started.wait()
-            search = asyncio.create_task(execution.search_flows(query))
-            while True:
-                frame = parse_worker_message(await outgoing.get())
-                call = next((i for i in frame.payload if isinstance(i, FlowSearchCall)), None)
-                if call is not None:
-                    break
-            identity = ExecutionIdentity(job_id=assignment.job_id,
-                                         assignment_token=assignment.assignment_token)
-            assert call.arguments == identity and call.query == query
-            assert frame.connection_epoch == "epoch-1" and execution.pending_tool_call() is None
-            if outcome == "disconnect":
-                serving.cancel()
-                await asyncio.gather(serving, return_exceptions=True)
-                with pytest.raises(WorkerProtocolError, match="unavailable"):
-                    await search
-                assert execution.lease() == assignment
-                with pytest.raises(WorkerProtocolError, match="unavailable"):
-                    await execution.search_flows(query)
-                return
+        async with managed_tasks(run_worker(runtime, conn)) as (serving,):
+            async with asyncio.timeout(3):
+                await conn.incoming.put(registered().model_dump_json())
+                await conn.incoming.put(assignment_message(assignment).model_dump_json())
+                await executor.started.wait()
+                search = asyncio.create_task(execution.search_flows(query))
+                frame, call = await _next_payload(conn, FlowSearchCall)
+                identity = ExecutionIdentity(job_id=assignment.job_id,
+                                             assignment_token=assignment.assignment_token)
+                assert call.arguments == identity and call.query == query
+                assert frame.connection_epoch == "epoch-1" and execution.pending_tool_call() is None
+                if outcome == "disconnect":
+                    serving.cancel()
+                    await asyncio.gather(serving, return_exceptions=True)
+                    with pytest.raises(WorkerProtocolError, match="unavailable"):
+                        await search
+                    assert execution.lease() == assignment
+                    with pytest.raises(WorkerProtocolError, match="unavailable"):
+                        await execution.search_flows(query)
+                    return
 
-            if outcome == "stop":
-                await execution.stop(StopFence(request_id="stop", flow_id=assignment.flow_id,
-                                               **identity.model_dump()))
-            page = FlowSearchPage(items=[], counts={}, next_cursor=None, has_more=False)
-            reply = FlowSearchResult(**result_header(call.message_id), method=call.method,
-                                     page=page, error=None)
-            await incoming.put(ServerMessage(**message_header("epoch-1"), control=None,
-                                             payload=[reply]).model_dump_json())
-            if outcome == "stop":
-                with pytest.raises(WorkerProtocolError, match="assignment"):
-                    await search
-            else:
-                assert await search == page
+                if outcome == "stop":
+                    await execution.stop(StopFence(request_id="stop", flow_id=assignment.flow_id,
+                                                   **identity.model_dump()))
+                page = FlowSearchPage(items=[], counts={}, next_cursor=None, has_more=False)
+                reply = FlowSearchResult(**result_header(call.message_id), method=call.method,
+                                         page=page, error=None)
+                await conn.incoming.put(server_message(reply).model_dump_json())
+                if outcome == "stop":
+                    with pytest.raises(WorkerProtocolError, match="assignment"):
+                        await search
+                else:
+                    assert await search == page
     finally:
-        serving.cancel()
-        await asyncio.gather(serving, return_exceptions=True)
         await execution.shutdown()
 
 
@@ -274,8 +265,8 @@ async def test_runtime_inference_uses_shared_agent_with_call_local_configuration
 ):
     # Inference and coding can overlap: inference must never reconfigure their shared agent.
     allowed = tuple(name for name in ("codex", "amp", "agy") if name >= backend)
-    runtime = WorkerRuntime(WorkerSettings(
-        worker_id="worker", worker_token=SecretStr("secret"), worker_root=tmp_path,
+    runtime = WorkerRuntime(worker_settings(
+        tmp_path, worker_id="worker", worker_token="secret",
         serve_ws_url="wss://control.example/connect", allowed_coding_agents=allowed,
         trusted_host_execution=True, execution_isolation="container",
     ))
@@ -298,35 +289,25 @@ async def test_runtime_inference_uses_shared_agent_with_call_local_configuration
         return CodingExecutionResult("answer-session", '"Answer"', 0, model="observed-model")
 
     monkeypatch.setattr(expected, "start", start)
-    outgoing, incoming = asyncio.Queue(), asyncio.Queue()
-    serving = asyncio.create_task(run_worker(runtime, QueueConnection(outgoing, incoming)))
-    try:
-        registration = parse_worker_message(await asyncio.wait_for(outgoing.get(), 2))
+    conn = QueueConnection()
+    async with managed_tasks(run_worker(runtime, conn)):
+        registration = parse_worker_message(await asyncio.wait_for(conn.outgoing.get(), 2))
         assert isinstance(registration, Register)
         assert registration.coding_agent == backend
         assert registration.allowed_coding_agents == list(reversed(allowed))
         assert registration.inference.adapter_version == f"{backend}/v1"
-        await incoming.put(registered_message().model_dump_json())
+        await conn.incoming.put(registered().model_dump_json())
         task = InferenceTask(messages=[InferenceMessage(**message) for message in messages],
                              output_schema={"type": "string"}, max_output_bytes=64, timeout_seconds=5)
         call = InferenceRequest(**call_header(task.request_id), method="worker.infer", job_id=1,
                                 assignment_token="token", arguments=task)
-        await incoming.put(ServerMessage(**message_header("epoch-1"), control=None,
-                                         payload=[call]).model_dump_json())
-        async with asyncio.timeout(2):
-            while True:
-                message = parse_worker_message(await outgoing.get())
-                output = next((item for item in message.payload if isinstance(item, InferenceResult)), None)
-                if output is not None:
-                    break
+        await conn.incoming.put(server_message(call).model_dump_json())
+        _, output = await _next_payload(conn, InferenceResult)
         assert output.reply_to == call.message_id and output.assignment_token == "token"
         assert output.output.adapter_version == f"{backend}/v1" and output.output.model == "observed-model"
         output.output.validate_for(task)
         assert calls == [({"type": "string"}, 64, 5)]
         assert vars(agent) == original_fields
-    finally:
-        serving.cancel()
-        await asyncio.gather(serving, return_exceptions=True)
 
 
 @pytest.mark.parametrize("backend,expected,model_id", [
@@ -337,8 +318,8 @@ async def test_runtime_inference_uses_shared_agent_with_call_local_configuration
 async def test_runtime_inference_forwards_utility_model_and_effort(
     tmp_path, monkeypatch, backend, expected, model_id, isolated_worker_environment,
 ):
-    runtime = WorkerRuntime(WorkerSettings(
-        worker_id="worker", worker_token=SecretStr("secret"), worker_root=tmp_path,
+    runtime = WorkerRuntime(worker_settings(
+        tmp_path, worker_id="worker", worker_token="secret",
         serve_ws_url="wss://control.example/connect", allowed_coding_agents=(backend,),
         trusted_host_execution=True, execution_isolation="container",
     ))
@@ -353,39 +334,29 @@ async def test_runtime_inference_forwards_utility_model_and_effort(
         return CodingExecutionResult(None, "fast answer", 0, model=model)
 
     monkeypatch.setattr(expected, "start", start)
-    outgoing, incoming = asyncio.Queue(), asyncio.Queue()
-    serving = asyncio.create_task(run_worker(runtime, QueueConnection(outgoing, incoming)))
-    try:
-        await asyncio.wait_for(outgoing.get(), 2)
-        await incoming.put(registered_message().model_dump_json())
+    conn = QueueConnection()
+    async with managed_tasks(run_worker(runtime, conn)):
+        await asyncio.wait_for(conn.outgoing.get(), 2)
+        await conn.incoming.put(registered().model_dump_json())
         task = InferenceTask(messages=[InferenceMessage(role="user", content="Name this task")])
         call = InferenceRequest(
             **call_header(task.request_id), method="worker.infer", job_id=2,
             assignment_token="token-2", arguments=task, model=model_id, effort="low",
         )
-        await incoming.put(ServerMessage(**message_header("epoch-1"), control=None,
-                                         payload=[call]).model_dump_json())
-        async with asyncio.timeout(2):
-            while True:
-                message = parse_worker_message(await outgoing.get())
-                output = next((item for item in message.payload if isinstance(item, InferenceResult)), None)
-                if output is not None:
-                    break
+        await conn.incoming.put(server_message(call).model_dump_json())
+        _, output = await _next_payload(conn, InferenceResult)
         assert output.output is not None and output.output.model == model_id
         output.output.validate_for(task)
         assert seen == [(model_id, "low")]
         assert vars(agent) == original_fields
-    finally:
-        serving.cancel()
-        await asyncio.gather(serving, return_exceptions=True)
 
 
 @pytest.mark.parametrize("execute", [True, False])
 async def test_runtime_inference_routes_requested_backend_and_rejects_unauthorized(
     tmp_path, monkeypatch, execute, isolated_worker_environment,
 ):
-    runtime = WorkerRuntime(WorkerSettings(
-        worker_id="worker", worker_token=SecretStr("secret"), worker_root=tmp_path, execute=execute,
+    runtime = WorkerRuntime(worker_settings(
+        tmp_path, worker_id="worker", worker_token="secret", execute=execute,
         serve_ws_url="wss://control.example/connect", allowed_coding_agents=("agy", "codex"),
         trusted_host_execution=True, execution_isolation="container",
     ))
@@ -399,27 +370,20 @@ async def test_runtime_inference_routes_requested_backend_and_rejects_unauthoriz
 
     monkeypatch.setattr(CodexAgent, "start", start)
     monkeypatch.setattr(AgyAgent, "start", start)
-    outgoing, incoming = asyncio.Queue(), asyncio.Queue()
-    serving = asyncio.create_task(run_worker(runtime, QueueConnection(outgoing, incoming)))
-    try:
-        registration = parse_worker_message(await asyncio.wait_for(outgoing.get(), 2))
+    conn = QueueConnection()
+    async with managed_tasks(run_worker(runtime, conn)):
+        registration = parse_worker_message(await asyncio.wait_for(conn.outgoing.get(), 2))
         assert isinstance(registration, Register)
         assert (registration.execute is execute and registration.coding_agent == "agy"
                 and registration.allowed_coding_agents == ["agy", "codex"])
-        await incoming.put(registered_message().model_dump_json())
+        await conn.incoming.put(registered().model_dump_json())
         task = InferenceTask(messages=[InferenceMessage(role="user", content="Name this task")])
         call = InferenceRequest(
             **call_header(task.request_id), method="worker.infer", job_id=2, assignment_token="token-2",
             arguments=task, coding_agent="codex", model="gpt-6-luna", effort="low",
         )
-        await incoming.put(ServerMessage(**message_header("epoch-1"), control=None,
-                                         payload=[call]).model_dump_json())
-        async with asyncio.timeout(2):
-            while True:
-                message = parse_worker_message(await outgoing.get())
-                output = next((item for item in message.payload if isinstance(item, InferenceResult)), None)
-                if output is not None:
-                    break
+        await conn.incoming.put(server_message(call).model_dump_json())
+        _, output = await _next_payload(conn, InferenceResult)
         assert (output.output is not None and output.output.adapter_version == "codex/v1"
                 and output.output.model == "gpt-6-luna")
         assert seen == [("codex", "gpt-6-luna", "low")]
@@ -429,26 +393,14 @@ async def test_runtime_inference_routes_requested_backend_and_rejects_unauthoriz
             **call_header(unauthorized_task.request_id), method="worker.infer", job_id=3,
             assignment_token="token-3", arguments=unauthorized_task, coding_agent="amp",
         )
-        await incoming.put(ServerMessage(**message_header("epoch-1"), control=None,
-                                         payload=[denied]).model_dump_json())
-        async with asyncio.timeout(2):
-            while True:
-                message = parse_worker_message(await outgoing.get())
-                result = next((item for item in message.payload if isinstance(item, InferenceResult)), None)
-                if result is not None:
-                    break
+        await conn.incoming.put(server_message(denied).model_dump_json())
+        _, result = await _next_payload(conn, InferenceResult)
         assert result.failure is not None and result.failure.code == "configuration"
         assert seen == [("codex", "gpt-6-luna", "low")]
-    finally:
-        serving.cancel()
-        await asyncio.gather(serving, return_exceptions=True)
 
 
 async def test_inference_requires_trusted_host_opt_in(tmp_path):
-    runtime = WorkerRuntime(WorkerSettings(
-        worker_id="worker", worker_token=SecretStr("secret"), worker_root=tmp_path,
-        serve_ws_url="wss://unused",
-    ))
+    runtime = WorkerRuntime(worker_settings(tmp_path, worker_id="worker", worker_token="secret"))
     assert runtime.inference_capability() is None
     with pytest.raises(InferenceError) as rejected:
         await runtime.infer(InferenceTask(messages=[InferenceMessage(role="user", content="Answer")]))
@@ -463,9 +415,9 @@ async def test_inference_requires_trusted_host_opt_in(tmp_path):
 async def test_runtime_translates_agent_failures_to_external_inference_errors(
     tmp_path, monkeypatch, kind, exit_code, expected, isolated_worker_environment,
 ):
-    runtime = WorkerRuntime(WorkerSettings(
-        worker_id="worker", worker_token=SecretStr("secret"), worker_root=tmp_path,
-        serve_ws_url="wss://unused", trusted_host_execution=True, execution_isolation="container",
+    runtime = WorkerRuntime(worker_settings(
+        tmp_path, worker_id="worker", worker_token="secret",
+        trusted_host_execution=True, execution_isolation="container",
     ))
     runtime.initialize()
 
@@ -490,35 +442,32 @@ async def test_runtime_keeps_root_locked_until_owned_process_cleanup_finishes(tm
               "child=subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)']); "
               "Path(sys.argv[1]).write_text(str(os.getpid())+' '+str(child.pid)); time.sleep(60)")
 
-    class Executor:
-        async def execute(self, task, secret=None, *, tool_caller):
-            process = asyncio.create_task(_run(sys.executable, "-c", script, str(ready)))
-            try:
-                await asyncio.shield(process)
-            finally:
-                cleaning.set()
-                await release.wait()
-                process.cancel()
-                await asyncio.gather(process, return_exceptions=True)
+    async def execute(_task, _secret, _tool_caller):
+        process = asyncio.create_task(_run(sys.executable, "-c", script, str(ready)))
+        try:
+            await asyncio.shield(process)
+        finally:
+            cleaning.set()
+            await release.wait()
+            process.cancel()
+            await asyncio.gather(process, return_exceptions=True)
 
     @asynccontextmanager
     async def connect(*args, **kwargs):
         inventory = await runtime.workspaces.provision("owner/repo")
         slot = next(item for item in inventory if item.repository == "owner/repo")
-        connection = ScriptedConnection()
-        connection.messages[1] = assignment_message(_assignment(
-            workspace=slot.workspace, generation=slot.generation,
-        )).model_dump_json()
-        yield connection
+        yield ScriptedConnection(_assignment(workspace=slot.workspace, generation=slot.generation))
 
     monkeypatch.setattr("app.worker.runtime.connect", connect)
-    runtime = WorkerRuntime(WorkerSettings(worker_id="worker", worker_token=SecretStr("secret"),
-        worker_root=tmp_path, serve_ws_url="wss://control.example/connect"))
+    runtime = WorkerRuntime(worker_settings(
+        tmp_path, worker_id="worker", worker_token="secret",
+        serve_ws_url="wss://control.example/connect",
+    ))
     create_execution = runtime._create_execution
 
     def owned_execution(flow_id):
         execution = create_execution(flow_id)
-        execution.executor = Executor()
+        execution.executor = StubExecutor(execute)
         return execution
 
     monkeypatch.setattr(runtime, "_create_execution", owned_execution)
@@ -586,8 +535,7 @@ async def test_standalone_restart_uses_stored_id_for_connection_and_registration
     monkeypatch.setattr("app.worker.runtime.connect", connect)
     for _ in range(2):
         worker = WorkerRuntime(WorkerSettings())
-        connection = ScriptedConnection()
-        connection.messages = [registered_message().model_dump_json()]
+        connection = ScriptedConnection(incoming=[registered()], hold=True)
         async with asyncio.timeout(3):
             running = asyncio.create_task(worker.run())
             try:

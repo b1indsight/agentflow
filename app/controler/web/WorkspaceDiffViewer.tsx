@@ -1,7 +1,8 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { GitCompareArrows } from "lucide-react";
 import { Button } from "./components/ui/button";
 import { api } from "./api";
+import { useAbortableEffect } from "./hooks";
 import type { FlowDetail } from "./types";
 import ReviewFiles from "./ReviewFiles";
 
@@ -31,29 +32,30 @@ export default function WorkspaceDiffViewer({
   const [previous, setPrevious] = useState(false);
   const [patch, setPatch] = useState<string>();
   const [error, setError] = useState("");
-  useEffect(() => {
-    setQuoteError("");
-    setPatch(undefined);
-    setError("");
-    const request = new AbortController();
-    api<{ counts: Counts; patch: string }>(
-      `/api/flows/${flowId}/workspace-diff${previous ? "?previous=true" : ""}`,
-      {},
-      request.signal,
-    )
-      .then(({ counts, patch }) => {
-        if (request.signal.aborted) return;
-        setPatch(patch);
-        if (!previous) onCounts(counts);
-      })
-      .catch((reason: unknown) => {
-        if (request.signal.aborted) return;
-        const message =
-          reason instanceof Error ? reason.message : String(reason);
-        setError(errors[message] ?? message);
-      });
-    return () => request.abort();
-  }, [flowId, onCounts, previous, reviewEntry]);
+  useAbortableEffect(
+    (signal) => {
+      setQuoteError("");
+      setPatch(undefined);
+      setError("");
+      return api<{ counts: Counts; patch: string }>(
+        `/api/flows/${flowId}/workspace-diff${previous ? "?previous=true" : ""}`,
+        {},
+        signal,
+      )
+        .then(({ counts, patch }) => {
+          if (signal.aborted) return;
+          setPatch(patch);
+          if (!previous) onCounts(counts);
+        })
+        .catch((reason: unknown) => {
+          if (signal.aborted) return;
+          const message =
+            reason instanceof Error ? reason.message : String(reason);
+          setError(errors[message] ?? message);
+        });
+    },
+    [flowId, onCounts, previous, reviewEntry],
+  );
   const comparison = (
     <Button
       variant="ghost"

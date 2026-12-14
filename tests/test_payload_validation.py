@@ -37,16 +37,13 @@ from app.worker.execution.executor import WorkerExecutor
 from app.worker.execution.lifecycle import FlowToolCallError, WorkerExecution, WorkerProtocolError
 from app.worker.execution.vcs import VcsOutcome
 from app.worker.state.execution import ExecutionState
-from tests.test_communication_session import Socket
+from tests.fakes import QueueConnection, Socket, StubExecutor
 from tests.test_conversation_history import SESSION
-from tests.test_conversation_worker import Connection
-from tests.test_worker_client import RecordingExecutor, assignment_message, registered_message
 from tests.test_worker_handler import queued_coding as queued_coding  # noqa: PLC0414
-from tests.test_worker_handler import register_message
 from tests.test_worker_session import _assignment
 from tests.test_workspace_dispatch import wait_until
-from tests.wire import worker_message
-from tests.worker_fixtures import run_worker, worker_runtime
+from tests.wire import assignment_message, register_message, registered, worker_message
+from tests.worker_fixtures import managed_tasks, run_worker, worker_runtime
 
 ERROR = {"code": "validation_error", "message": "message payload failed validation"}
 pytestmark = pytest.mark.usefixtures("recording_resources")
@@ -56,20 +53,13 @@ pytestmark = pytest.mark.usefixtures("recording_resources")
 async def server_connection(store, runtime):
     socket = Socket()
     session = Session[WorkerMessageUnion, ServerMessageUnion](
-        socket,
-        parse=parse_worker_input,
-        make_ack=control_ack,
-        epoch="epoch",
+        socket, parse=parse_worker_input, make_ack=control_ack, epoch="epoch",
     )
     session.start()
-    serving = asyncio.create_task(
+    async with managed_tasks(
         runtime.serve_worker_session("worker-1", register_message(), session)
-    )
-    try:
+    ) as (serving,):
         yield runtime, store, socket, serving
-    finally:
-        serving.cancel()
-        await asyncio.gather(serving, return_exceptions=True)
 
 
 async def receive(socket):
@@ -82,42 +72,37 @@ async def receive(socket):
 
 async def test_bad_assignment_rejects_every_sibling_without_recording_then_continues(tmp_path, monkeypatch):
     # A valid first sibling must not launch before a later sibling fails schema validation.
-    connection = Connection()
-    monkeypatch.setattr(WorkerExecutor, "execute", RecordingExecutor.execute)
+    connection, stub = QueueConnection(), StubExecutor(expect_repo="owner/repo")
+    monkeypatch.setattr(WorkerExecutor, "execute", lambda _self, *a, **k: stub.execute(*a, **k))
     state = ExecutionState(tmp_path, 3)
-    execution = WorkerExecution(worker_id="worker", executor=RecordingExecutor(), state=state)
-    runtime = await worker_runtime(
-        worker_token="token",
-        execution=execution,
-    )
-    running = asyncio.create_task(run_worker(runtime, connection))
+    execution = WorkerExecution(worker_id="worker", executor=stub, state=state)
+    runtime = await worker_runtime(worker_token="token", execution=execution)
     try:
-        await connection.outgoing.get()
-        await connection.incoming.put(registered_message().model_dump_json())
-        valid = assignment_message(_assignment(workspace=runtime.workspaces.inventory()[1].workspace))
-        invalid = assignment_message(_assignment()).model_dump(mode="json")
-        invalid["payload"][0]["message_id"] = call_header()["message_id"]
-        invalid["payload"][0]["arguments"] = {"private-token": "secret-input"}
-        invalid["payload"].insert(0, valid.payload[0].model_dump(mode="json"))
-        await connection.incoming.put(json.dumps(invalid))
-        response = await connection.receive_message()
-        assert [item.reply_to for item in response.payload] == [
-            item["message_id"] for item in invalid["payload"]
-        ]
-        assert all(
-            item.method == "worker.execute" and item.error.model_dump() == ERROR
-            for item in response.payload
-        )
-        assert "secret-input" not in response.model_dump_json()
-        assert state.load() is None
-        await connection.incoming.put(valid.model_dump_json())
-        assert isinstance((await connection.receive_message()).payload[0], Started)
-        terminal = await connection.receive_message()
-        assert terminal.payload[0].result.exit_code == 0
-        assert runtime._connected
+        async with managed_tasks(run_worker(runtime, connection)):
+            await connection.outgoing.get()
+            await connection.incoming.put(registered().model_dump_json())
+            valid = assignment_message(_assignment(workspace=runtime.workspaces.inventory()[1].workspace))
+            invalid = assignment_message(_assignment()).model_dump(mode="json")
+            invalid["payload"][0]["message_id"] = call_header()["message_id"]
+            invalid["payload"][0]["arguments"] = {"private-token": "secret-input"}
+            invalid["payload"].insert(0, valid.payload[0].model_dump(mode="json"))
+            await connection.incoming.put(json.dumps(invalid))
+            response = await connection.receive_message()
+            assert [item.reply_to for item in response.payload] == [
+                item["message_id"] for item in invalid["payload"]
+            ]
+            assert all(
+                item.method == "worker.execute" and item.error.model_dump() == ERROR
+                for item in response.payload
+            )
+            assert "secret-input" not in response.model_dump_json()
+            assert state.load() is None
+            await connection.incoming.put(valid.model_dump_json())
+            assert isinstance((await connection.receive_message()).payload[0], Started)
+            terminal = await connection.receive_message()
+            assert terminal.payload[0].result.exit_code == 0
+            assert runtime._connected
     finally:
-        running.cancel()
-        await asyncio.gather(running, return_exceptions=True)
         await execution.shutdown()
 
 
@@ -125,78 +110,60 @@ async def test_bad_assignment_rejects_every_sibling_without_recording_then_conti
 async def test_tool_failure_retires_original_waiter_before_critical_recovery(tmp_path, kind):
     failed = asyncio.Event()
 
-    class Executor:
-        async def execute(self, task, secret=None, *, tool_caller):
-            with pytest.raises(FlowToolCallError) as raised:
-                await tool_caller.call_tool(
-                    "flow.open_pr",
-                    {},
-                    vcs_outcome=VcsOutcome(
-                        backend=VcsKind.GIT,
-                        branch=task.branch,
-                        commit_sha="abc",
-                        remote_sha="abc",
-                    ),
-                )
-            assert not raised.value.retryable
-            if kind == "malformed":
-                assert "outcome unknown" in str(raised.value)
-            failed.set()
-            await asyncio.Event().wait()
+    async def execute(task, _secret, tool_caller):
+        with pytest.raises(FlowToolCallError) as raised:
+            await tool_caller.call_tool(
+                "flow.open_pr", {},
+                vcs_outcome=VcsOutcome(backend=VcsKind.GIT, branch=task.branch,
+                                       commit_sha="abc", remote_sha="abc"),
+            )
+        assert not raised.value.retryable
+        if kind == "malformed":
+            assert "outcome unknown" in str(raised.value)
+        failed.set()
+        await asyncio.Event().wait()
 
-    connection = Connection()
+    connection = QueueConnection()
     state = ExecutionState(tmp_path, 3)
-    execution = WorkerExecution(worker_id="worker", executor=Executor(), state=state)
-    runtime = await worker_runtime(
-        worker_token="token",
-        execution=execution,
-    )
+    execution = WorkerExecution(worker_id="worker", executor=StubExecutor(execute), state=state)
+    runtime = await worker_runtime(worker_token="token", execution=execution)
     work = _assignment(workspace=runtime.workspaces.inventory()[1].workspace)
     execution.receive(work)
-    running = asyncio.create_task(run_worker(runtime, connection))
     try:
-        await connection.outgoing.get()
-        await connection.incoming.put(registered_message().model_dump_json())
-        await connection.incoming.put(assignment_message(work).model_dump_json())
-        started = (await connection.receive_message()).payload[0]
-        tool = (await connection.receive_message()).payload[0]
-        items = [
-            ValidationErrorResult(
-                **result_header(tool.message_id),
-                method=tool.method,
+        async with managed_tasks(run_worker(runtime, connection)) as (running,):
+            await connection.outgoing.get()
+            await connection.incoming.put(registered().model_dump_json())
+            await connection.incoming.put(assignment_message(work).model_dump_json())
+            started = (await connection.receive_message()).payload[0]
+            tool = (await connection.receive_message()).payload[0]
+            items = [ValidationErrorResult(
+                **result_header(tool.message_id), method=tool.method,
                 error=PayloadValidationError(**ERROR),
-            )
-        ]
-        if kind == "critical_batch":
-            # The critical error comes first; it must not prevent failing the ordinary call.
-            items.insert(
-                0,
-                ValidationErrorResult(
-                    **result_header(started.message_id),
-                    method=started.method,
+            )]
+            if kind == "critical_batch":
+                # The critical error comes first; it must not prevent failing the ordinary call.
+                items.insert(0, ValidationErrorResult(
+                    **result_header(started.message_id), method=started.method,
                     error=PayloadValidationError(**ERROR),
-                ),
-            )
-        message = ServerMessage(
-            **message_header("epoch-1"), control=None, payload=items
-        ).model_dump(mode="json")
-        if kind == "malformed":
-            message["payload"][0].pop("error")
-            message["payload"][0]["result"] = {"secret": "invalid-response"}
-        await connection.incoming.put(json.dumps(message))
-        await asyncio.wait_for(failed.wait(), 2)
-        if kind == "critical_batch":
-            with pytest.raises(WorkerProtocolError, match="recovery required"):
-                await running
-            assert not runtime._connected
-        else:
-            assert not running.done() and runtime._connected
-        # Closing communication cannot cancel execution or acknowledge its persistent evidence.
-        assert execution.lease() is not None
-        assert state.load().state == "started" and not state.load().acknowledged
+                ))
+            message = ServerMessage(
+                **message_header("epoch-1"), control=None, payload=items
+            ).model_dump(mode="json")
+            if kind == "malformed":
+                message["payload"][0].pop("error")
+                message["payload"][0]["result"] = {"secret": "invalid-response"}
+            await connection.incoming.put(json.dumps(message))
+            await asyncio.wait_for(failed.wait(), 2)
+            if kind == "critical_batch":
+                with pytest.raises(WorkerProtocolError, match="recovery required"):
+                    await running
+                assert not runtime._connected
+            else:
+                assert not running.done() and runtime._connected
+            # Closing communication cannot cancel execution or acknowledge its persistent evidence.
+            assert execution.lease() is not None
+            assert state.load().state == "started" and not state.load().acknowledged
     finally:
-        running.cancel()
-        await asyncio.gather(running, return_exceptions=True)
         await execution.shutdown()
 
 

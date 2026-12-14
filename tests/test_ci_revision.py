@@ -106,7 +106,7 @@ async def test_ci_failure_reaches_worker_only_for_current_head(
     assert [j.id for j in store.jobs.list_jobs(flow.id) if j.continues_pr] == [job.id]
 
 
-async def test_manual_ci_retry_after_head_change_preserves_separate_browser_job(store, completed_open_initial):
+async def test_manual_ci_retry_after_head_change_preserves_separate_browser_job(store, service, completed_open_initial):
     # The agent already fixed CI, but delivery failed. A retry resumes at the new branch head.
     flow, subject, github, _, _ = completed_open_initial
     pr = github.pull_request
@@ -117,7 +117,6 @@ async def test_manual_ci_retry_after_head_change_preserves_separate_browser_job(
     assert isinstance(task, CodingTask)
     assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "revision", "epoch")
     subject.mark_started(job, "worker-a")
-    service = ControlService(database=store.database)
     note = "Finish the push."
     service.append_agent_task(flow.id, note, "retry-note")
     failed = verified_result(task, exit_code=1, failure_stage="push", failure_detail="Push interrupted")

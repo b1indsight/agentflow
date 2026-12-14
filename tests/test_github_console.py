@@ -6,12 +6,19 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
-from githubkit import GitHub
 from pydantic import BaseModel, RootModel
 
 from app.github import GitHubApp, GitHubError, GitHubErrorKind, Repository
 from app.github.console import read_source, sources, webhook_observations
-from tests.test_github_client import AsyncEndpoint, install_client, response, settings
+from tests.github import (
+    AsyncEndpoint,
+    install_client,
+    patch_sdk,
+    response,
+)
+from tests.github import (
+    github_settings as settings,
+)
 
 
 def comment(**changes):
@@ -31,8 +38,7 @@ def comment(**changes):
 
 def adapter(tmp_path, monkeypatch, handler):
     app = GitHubApp(settings(tmp_path))
-    sdk = GitHub("test-token", auto_retry=None, async_transport=httpx.MockTransport(handler))
-    install_client(monkeypatch, lambda _, **kwargs: sdk)
+    patch_sdk(monkeypatch, handler)
     return Repository(app.installation(42), "owner/repo")
 
 

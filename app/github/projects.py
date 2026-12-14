@@ -19,7 +19,7 @@ from pydantic import (
 )
 
 from app.domain.project_models import ProjectStatus
-from app.github._fields import unobserved_field
+from app.github._fields import ObservedResource, unobserved_field
 from app.github.errors import GitHubError, GitHubErrorKind, translate_errors
 from app.github.pagination import next_cursor
 
@@ -191,10 +191,10 @@ class Project(BaseModel):
             return item
 
 
-class ProjectItem(BaseModel):
+class ProjectItem(ObservedResource):
     """An immutable item observation, or a locally bound ID awaiting observation."""
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    _unobserved_message = "project item {name} has not been observed"
 
     id: NodeID
     content_id: Annotated[NodeID | None, unobserved_field()]
@@ -209,12 +209,6 @@ class ProjectItem(BaseModel):
             facts["id"] = id
         super().__init__(**facts)
         self._project = project
-
-    def __getattribute__(self, name: str) -> Any:
-        if (name in type(self).model_fields
-                and name not in object.__getattribute__(self, "__pydantic_fields_set__")):
-            raise AttributeError(f"project item {name} has not been observed")
-        return super().__getattribute__(name)
 
     @property
     def project(self) -> Project:

@@ -13,9 +13,13 @@ from pydantic import SecretStr
 
 from app.domain.models import CodingExecutionContext, GitHubCapability
 from app.worker.codex import CodexAgent
-from app.worker.execution.credentials import git_credential_environment, push_redactions
-from app.worker.execution.gh import github_environment
+from app.worker.execution.credentials import (
+    git_credential_environment,
+    github_environment,
+    push_redactions,
+)
 from app.worker.execution.vcs import VcsVerificationError
+from tests.fakes import FakeProcess
 
 
 def capability(token: str = "current-bot-secret") -> GitHubCapability:
@@ -127,28 +131,17 @@ async def test_expired_wrapper_refuses_to_exec_and_cancel_reaps_before_cleanup(t
                                     capture_output=True, check=False)
     assert result.returncode != 0 and result.stdout == "" and "expired" in result.stderr
 
-    entered = asyncio.Event()
-    seen = []
+    entered, seen = asyncio.Event(), []
 
-    class Stream:
-        async def read(self, _size):
-            entered.set()
-            await asyncio.Future()
-
-    class Process:
-        pid = 999999999
-        returncode = None
-        stdout, stderr = Stream(), Stream()
-
-        async def wait(self):
-            assert seen[0].exists()  # Private files survive until the process group is reaped.
+    def check_private_files():
+        assert seen[0].exists()  # Private files survive until the process group is reaped.
 
     async def spawn(*args, **kwargs):
         seen.append(Path(kwargs["env"]["GH_CONFIG_DIR"]))
-        return Process()
+        return FakeProcess(returncode=None, block_on=entered, on_wait=check_private_files)
 
     monkeypatch.setattr("app.worker.codex.asyncio.create_subprocess_exec", spawn)
-    monkeypatch.setattr("app.worker.codex.os.killpg", lambda *_: None)
+    monkeypatch.setattr("app.worker.execution.cli_process.os.killpg", lambda *_: None)
     run = asyncio.create_task(CodexAgent(trusted_host=True).start(
         "task", tmp_path, context=CodingExecutionContext(github=capability()),
     ))

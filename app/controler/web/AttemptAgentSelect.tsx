@@ -1,7 +1,8 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { Code } from "lucide-react";
 import { workerAgentSettings } from "./api";
 import { Select } from "./components/ui/select";
+import { useAbortableEffect } from "./hooks";
 import { agentLabels, codingAgents, type CodingAgent } from "./types";
 
 /** The empty option defers binding until dispatch; it is not a guessed agent. */
@@ -15,15 +16,14 @@ export function AttemptAgentSelect({
   disabled: boolean;
 }) {
   const [workerDefault, setWorkerDefault] = useState<CodingAgent>();
-  useEffect(() => {
-    const request = new AbortController();
-    void workerAgentSettings(request.signal)
+  useAbortableEffect((signal) => {
+    void workerAgentSettings(signal)
       .then((workers) => {
         // Dispatch chooses the worker later. Only name a default if the workers agree.
         const candidate =
           workers[0]?.default_coding_agent ?? workers[0]?.coding_agent;
         if (
-          !request.signal.aborted &&
+          !signal.aborted &&
           candidate &&
           workers.every(
             (w) =>
@@ -34,7 +34,6 @@ export function AttemptAgentSelect({
           setWorkerDefault(candidate);
       })
       .catch(() => {}); // A missing preview must not prevent manual selection.
-    return () => request.abort();
   }, []);
   return (
     <span className="composer-agent">

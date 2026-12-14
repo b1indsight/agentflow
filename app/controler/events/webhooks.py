@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+from contextlib import suppress
 from datetime import UTC, datetime
 
 from loguru import logger
@@ -127,7 +128,5 @@ class WebhookConsumer:
                 continue
             except Exception as error:  # noqa: BLE001 -- DB outage leaves durable claims for the next sweep
                 logger.warning("webhook sweep unavailable: reason={}", type(error).__name__)
-            try:
+            with suppress(TimeoutError):
                 await asyncio.wait_for(self.wakeup.wait(), timeout=1)
-            except TimeoutError:
-                pass

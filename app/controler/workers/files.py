@@ -9,33 +9,29 @@ from psycopg_pool import PoolTimeout
 
 from app.communication.dispatch import Dispatcher
 from app.communication.gateway import Gateway
-from app.communication.requests import ReplyRejected, request_reply
-from app.communication.session import Session, SessionClosed
+from app.communication.requests import BoundedQueryBroker
+from app.communication.session import Session
 from app.contracts.files import MAX_FILE_BYTES, FileFailure
 from app.contracts.protocol import (
     FileQuery,
     FileRegister,
     FileRegistered,
     FileResult,
-    ServerMessage,
     ServerMessageUnion,
     WorkerMessageUnion,
     call_header,
-    message_header,
     result_header,
 )
 from app.persistence.console import FileLinkStore
 from app.persistence.database import Database
 
 
-class FileService:
+class FileService(BoundedQueryBroker[FileFailure]):
     """Resolve durable links; the selected Session owns reply correlation and cleanup."""
 
     def __init__(self, peers: Gateway[WorkerMessageUnion, ServerMessageUnion], *, database: Database) -> None:
+        super().__init__(peers, error_type=FileFailure, timeout=10.0)
         self.store = FileLinkStore(database)
-        self.timeout = 10.0
-        self._peers = peers
-        self._inflight: dict[Session[WorkerMessageUnion, ServerMessageUnion], int] = {}
 
     async def read(self, link_id: str) -> bytes:
         """Retrieve current bytes with no cache or retry on a different connection."""
@@ -44,40 +40,18 @@ class FileService:
         link = await asyncio.to_thread(self.store.get, link_id)
         if link is None:
             raise FileFailure("file_not_found")
-        registration = self._peers.get(link.worker_id)
-        if registration is None or registration.session.epoch is None:
-            raise FileFailure("worker_unavailable")
-        session = registration.session
-        if sum(self._inflight.values()) >= 64 or self._inflight.get(session, 0) >= 4:
-            raise FileFailure("query_busy")
         request = FileQuery(**call_header(), method="worker.file_read", file_id=link.file_id)
-        self._inflight[session] = self._inflight.get(session, 0) + 1
+        response, _ = await self.request(link.worker_id, request, FileResult)
+        if response.error is not None:
+            raise FileFailure(response.error)
+        assert response.content_base64 is not None
         try:
-            response, _ = await request_reply(
-                registration, request, FileResult,
-                ServerMessage(**message_header(session.epoch), control=None, payload=[request]),
-                timeout=self.timeout,
-            )
-            if response.error is not None:
-                raise FileFailure(response.error)
-            assert response.content_base64 is not None
-            try:
-                content = base64.b64decode(response.content_base64, validate=True)
-                if len(content) > MAX_FILE_BYTES:
-                    raise ValueError("file exceeds limit")
-            except ValueError:
-                raise FileFailure("invalid_response") from None
-            return content
-        except TimeoutError:
-            raise FileFailure("query_timeout") from None
-        except SessionClosed:
-            raise FileFailure("worker_unavailable") from None
-        except ReplyRejected:
+            content = base64.b64decode(response.content_base64, validate=True)
+            if len(content) > MAX_FILE_BYTES:
+                raise ValueError("file exceeds limit")
+        except ValueError:
             raise FileFailure("invalid_response") from None
-        finally:
-            self._inflight[session] -= 1
-            if not self._inflight[session]:
-                del self._inflight[session]
+        return content
 
 
 class ServerFileCallbacks:

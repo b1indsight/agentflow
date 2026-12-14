@@ -4,12 +4,12 @@ from __future__ import annotations
 
 from typing import Annotated, Any, Protocol
 
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
+from pydantic import Field, PrivateAttr
 
-from app.github._fields import unobserved_field
+from app.github._fields import ObservedResource, unobserved_field
 from app.github.errors import GitHubError, GitHubErrorKind, translate_errors
-from app.github.feedback import RemoteFeedback, decode_feedback
-from app.github.pagination import Batch, validate_limit
+from app.github.feedback import RemoteFeedback, fetch_feedback_page
+from app.github.pagination import Batch
 from app.github.repositories import Repository
 
 
@@ -80,19 +80,10 @@ async def _fetch_comments(
     target: _IssueTarget, *, cursor: str | None = None, limit: int = 50,
 ) -> Batch[RemoteFeedback]:
     """Request one GraphQL batch of discussion comments, preserving full bodies."""
-    validate_limit(limit)
-    repo = target.repository
-    client = repo.installation._client(auto_retry=False)
-
-    with translate_errors("feedback_page"):
-        data = await client.async_graphql(_COMMENTS, {
-            "owner": repo.owner, "name": repo.name, "number": target.number,
-            "cursor": cursor, "limit": limit,
-        })
-        if data.get("errors"):
-            raise ValueError("partial comment response")
-        connection = data["repository"]["issueOrPullRequest"]["comments"]
-        return decode_feedback(connection, cursor, limit)
+    return await fetch_feedback_page(
+        target.repository, target.number, _COMMENTS, ("issueOrPullRequest", "comments"),
+        cursor=cursor, limit=limit, partial_error="partial comment response",
+    )
 
 
 async def _fetch_labels(target: _IssueTarget) -> list[str]:
@@ -145,10 +136,9 @@ async def _remove_label(target: _IssueTarget, label: str) -> None:
             raise
 
 
-class Issue(BaseModel):
+class Issue(ObservedResource):
     """An immutable observed Issue, or a locally bound identity awaiting refetch."""
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
     number: int = Field(gt=0)
     title: Annotated[str, unobserved_field()]
     body: Annotated[str, unobserved_field()]
@@ -164,13 +154,6 @@ class Issue(BaseModel):
             facts["number"] = number
         super().__init__(**facts)
         self._repository = repository
-
-    def __getattribute__(self, name: str) -> Any:
-        # Unset Pydantic defaults represent unknown observations, never remote facts.
-        if (name in type(self).model_fields
-                and name not in object.__getattribute__(self, "__pydantic_fields_set__")):
-            raise AttributeError(f"{name} has not been observed; call refetch()")
-        return super().__getattribute__(name)
 
     @property
     def repository(self) -> Repository:

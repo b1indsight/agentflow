@@ -4,7 +4,8 @@ from typing import Any, Literal
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
-from app.github.pagination import Batch, next_cursor
+from app.github.errors import translate_errors
+from app.github.pagination import Batch, next_cursor, validate_limit
 
 FeedbackSource = Literal["issue_comments", "pr_comments", "reviews"]
 
@@ -41,3 +42,24 @@ def decode_feedback(connection: dict[str, Any], cursor: str | None, limit: int) 
     if len({item.github_id for item in items}) != len(items):
         raise ValueError("duplicate feedback identity")
     return Batch[RemoteFeedback](items=items, next_cursor=following)
+
+
+async def fetch_feedback_page(
+    repo: Any,
+    number: int,
+    query: str,
+    path: tuple[str, str],
+    *,
+    cursor: str | None,
+    limit: int,
+    partial_error: str,
+) -> Batch[RemoteFeedback]:
+    validate_limit(limit)
+    client = repo.installation._client(auto_retry=False)
+    with translate_errors("feedback_page"):
+        data = await client.async_graphql(
+            query, {"owner": repo.owner, "name": repo.name, "number": number, "cursor": cursor, "limit": limit},
+        )
+        if data.get("errors"):
+            raise ValueError(partial_error)
+        return decode_feedback(data["repository"][path[0]][path[1]], cursor, limit)

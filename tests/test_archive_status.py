@@ -14,13 +14,13 @@ from app.contracts.protocol import ExecutionStopped
 from app.contracts.receipts import MergeArchiveNotice, ResultInbox, merge_notice_digest
 from app.contracts.result_models import CommentEffect, EffectState, LabelEffect, ResultPending
 from app.controler.workflow.archive import archive_effects, archive_progress
-from app.controler.workflow.service import ControlService
 from app.domain.models import Flow, FlowDelivery, FlowState, JobState
 from app.github import GitHubApp, GitHubError, GitHubErrorKind, Issue, PullRequest, Repository
 from app.github.threads import list_review_threads
 from app.persistence.results import ResultStore
 from app.persistence.store import Store
 from app.plugins.hookspecs import hookimpl
+from tests.flow_fixtures import sql_exec
 from tests.github import (
     NATIVE_ISSUE_COMMENT,
     NATIVE_ISSUE_FIND_COMMENT,
@@ -113,9 +113,8 @@ def settle_cleanup(store):
 
 
 def due(store, job_id):
-    with store.connection() as connection:
-        connection.execute("UPDATE result_effects SET next_attempt_at=%s WHERE job_id=%s",
-                           (store.now(), job_id))
+    sql_exec(store, "UPDATE result_effects SET next_attempt_at=%s WHERE job_id=%s",
+                       (store.now(), job_id))
 
 
 def archive_adapter(tmp_path, monkeypatch, transport, *, invalid_key=False):
@@ -139,7 +138,7 @@ def archive_adapter(tmp_path, monkeypatch, transport, *, invalid_key=False):
 
 
 async def test_merge_notice_survives_permission_failure_without_worker(
-    store, merge_flow, monkeypatch, archive_resources,
+    store, service, merge_flow, monkeypatch, archive_resources,
 ):
     # GitHub permission failures must not reverse an already merged business result.
     observed = []
@@ -150,7 +149,6 @@ async def test_merge_notice_survives_permission_failure_without_worker(
             observed.append(store.flows.get_flow(flow.id).state)
             raise RuntimeError("optional plugin failed")
 
-    service = ControlService(database=store.database)
     service.plugins.register(BrokenPlugin())
     service.on_merged(merge_flow, "merge", merge_payload(merge_flow))
     service.on_merged(merge_flow, "merge", merge_payload(merge_flow))
@@ -181,7 +179,7 @@ async def test_merge_notice_survives_permission_failure_without_worker(
     )
     monkeypatch.setattr(Issue, "comment", comment)
     subject.results.settings.done_label = "changed-after-freeze"
-    assert ControlService(database=store.database).retry(archived)
+    assert service.retry(archived)
     assert await subject.results.apply(job.id) is JobState.DONE
     assert await coordinator(store, github).results.apply(job.id) is JobState.DONE
     assert store.results.get_plan(job.id) == plan
@@ -193,7 +191,7 @@ async def test_merge_notice_survives_permission_failure_without_worker(
 
 
 async def test_merge_notice_restart_after_resume_only_observes_old_write(
-    store, merge_flow, monkeypatch, archive_resources,
+    store, service, merge_flow, monkeypatch, archive_resources,
 ):
     await route_merge(store, merge_flow)
     job = store.jobs.list_jobs(merge_flow.id)[-1]
@@ -210,7 +208,7 @@ async def test_merge_notice_restart_after_resume_only_observes_old_write(
         patch.setattr(ResultStore, "finish", interrupted)
         with pytest.raises(RuntimeError, match="receipt interrupted"):
             await subject.results.apply(job.id)
-    resumed = ControlService(database=store.database).resume(merge_flow, expected_attempt_id=merge_flow.current_attempt_id)
+    resumed = service.resume(merge_flow, expected_attempt_id=merge_flow.current_attempt_id)
     before = list(github.writes)
     github.targets[merge_flow.issue_number] = {"Flow:In-Review", "user-label"}
     store.results.recover_claims()
@@ -221,11 +219,11 @@ async def test_merge_notice_restart_after_resume_only_observes_old_write(
     assert store.flows.get_flow(merge_flow.id) == resumed
 
 
-async def test_unprepared_merge_notice_after_reopen_keeps_original_attempt(store, merge_flow, archive_resources):
+async def test_unprepared_merge_notice_after_reopen_keeps_original_attempt(store, service, merge_flow, archive_resources):
     # A control receipt may first be consumed after B starts; the persisted plan still belongs to A.
     await route_merge(store, merge_flow)
     job = store.jobs.list_jobs(merge_flow.id)[-1]
-    resumed = ControlService(database=store.database).resume(merge_flow, expected_attempt_id=job.attempt_id)
+    resumed = service.resume(merge_flow, expected_attempt_id=job.attempt_id)
     github = ArchiveGitHub()
     assert await coordinator(store, github).results.apply(job.id) is JobState.DONE
     assert store.results.get_plan(job.id).attempt_id == job.attempt_id != resumed.current_attempt_id
@@ -234,11 +232,11 @@ async def test_unprepared_merge_notice_after_reopen_keeps_original_attempt(store
 
 
 async def test_old_merge_notice_cannot_change_new_issue_owner_labels(
-    store, merge_flow, archive_resources,
+    store, service, merge_flow, archive_resources,
 ):
     await route_merge(store, merge_flow)
     job = store.jobs.list_jobs(merge_flow.id)[-1]
-    newer = ControlService(database=store.database).create_flow(merge_flow.repo, merge_flow.issue_number, 42)
+    newer = service.create_flow(merge_flow.repo, merge_flow.issue_number, 42)
     github = ArchiveGitHub()
     github.targets[merge_flow.issue_number] = {"Flow:In-Review", "user-label"}
     assert await coordinator(store, github).results.apply(job.id) is JobState.DONE
@@ -255,9 +253,8 @@ async def test_notice_cannot_replace_immutable_archive_facts(
     job = store.jobs.list_jobs(merge_flow.id)[-1]
     notice = MergeArchiveNotice.model_validate(job.result_payload["terminal"]).model_copy(update=changed)
     forged = ResultInbox(version=3, source="control", terminal=notice)
-    with store.connection() as connection:
-        connection.execute("UPDATE jobs SET result_payload=%s,result_digest=%s WHERE id=%s",
-                           (Jsonb(forged.model_dump(mode="json")), merge_notice_digest(notice), job.id))
+    sql_exec(store, "UPDATE jobs SET result_payload=%s,result_digest=%s WHERE id=%s",
+                       (Jsonb(forged.model_dump(mode="json")), merge_notice_digest(notice), job.id))
     github = ArchiveGitHub()
     with pytest.raises(ValueError, match="archived attempt"):
         await coordinator(store, github).results.apply(job.id)
@@ -289,7 +286,7 @@ async def test_archive_publishes_stable_status_and_replay_does_not_backfill(stor
     assert store.flows.get_flow_execution(flow.id).released_at is not None
 
 
-async def test_permanent_archive_write_failure_retries_only_frozen_missing_effects(store, monkeypatch, archive_resources):
+async def test_permanent_archive_write_failure_retries_only_frozen_missing_effects(store, service, monkeypatch, archive_resources):
     flow, job, result, github, subject = await pending_archive(store)
     comment = Issue.comment
 
@@ -314,9 +311,7 @@ async def test_permanent_archive_write_failure_retries_only_frozen_missing_effec
     assert [number for number, _ in github.notifications] == [flow.issue_number]
     jobs = store.jobs.list_jobs(flow.id)
     monkeypatch.setattr(Issue, "comment", comment)
-    ControlService(
-        database=store.database,
-    ).retry(flow)
+    service.retry(flow)
     assert len(store.jobs.list_jobs(flow.id)) == len(jobs)
     assert store.flows.get_flow(flow.id).state is FlowState.ARCHIVED
     assert store.flows.get_flow(flow.id).current_attempt_id == flow.current_attempt_id
@@ -367,7 +362,7 @@ async def test_archive_recovers_remote_write_before_receipt_after_restart(
     assert len(github.notifications) == 2
 
 
-async def test_unknown_archive_comment_stays_pending_without_resending_or_recleaning(store, monkeypatch, archive_resources):
+async def test_unknown_archive_comment_stays_pending_without_resending_or_recleaning(store, service, monkeypatch, archive_resources):
     flow, job, result, github, subject = await pending_archive(store)
 
     async def unknown(issue, body):
@@ -380,7 +375,7 @@ async def test_unknown_archive_comment_stays_pending_without_resending_or_reclea
     with pytest.raises(ResultPending, match="outcome is unknown"):
         await coordinator(store, github).results.apply(job.id)
     with pytest.raises(ValueError, match="awaiting reconciliation"):
-        ControlService(database=store.database).retry(flow)
+        service.retry(flow)
     assert store.results.get_plan(job.id).archive_notice == result
     assert store.flows.get_flow(flow.id).state is FlowState.ARCHIVED
     assert store.flows.get_flow_execution(flow.id).released_at is None
@@ -390,7 +385,7 @@ async def test_unknown_archive_comment_stays_pending_without_resending_or_reclea
 @pytest.mark.parametrize("failure", ["invalid_key", "token_rejected", "token_unavailable"])
 @pytest.mark.parametrize("already_dispatched", [False, True])
 async def test_archive_auth_failure_preserves_whether_comment_was_sent(
-    store, tmp_path, monkeypatch, failure, already_dispatched, archive_resources):
+    store, service, tmp_path, monkeypatch, failure, already_dispatched, archive_resources):
     flow, job, notice, github, subject = await pending_archive(store)
     attempt_id = flow.current_attempt_id
     comment, find_comment = Issue.comment, Issue.find_comment
@@ -436,7 +431,7 @@ async def test_archive_auth_failure_preserves_whether_comment_was_sent(
     monkeypatch.setattr(Issue, "comment", comment)
     monkeypatch.setattr(Issue, "find_comment", find_comment)
     if not already_dispatched and failure != "token_unavailable":
-        assert ControlService(database=store.database).retry(flow)
+        assert service.retry(flow)
     assert store.flows.get_flow(flow.id).state is FlowState.ARCHIVED
     due(store, job.id)
     assert await coordinator(store, github).results.apply(job.id) is JobState.DONE

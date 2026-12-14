@@ -12,6 +12,7 @@ from app.contracts.protocol import (
     message_header,
     result_header,
 )
+from tests.fakes import Socket as Socket  # noqa: PLC0414
 
 
 class Call(ToolCall):
@@ -53,41 +54,6 @@ def ack(message_id: str) -> Packet:
     header["ack"] = True
     header["ack_id"] = message_id
     return Packet(**header, control=None, payload=[])
-
-
-class Socket:
-    def __init__(self):
-        self.incoming: asyncio.Queue[str | Exception] = asyncio.Queue()
-        self.sent: asyncio.Queue[str | Exception] = asyncio.Queue()
-        self.reading = False
-        self.writing = False
-        self.write_started = asyncio.Event()
-        self.release_write = asyncio.Event()
-        self.release_write.set()
-
-    async def close(self, code=1000):
-        pass
-
-    async def send_text(self, raw):
-        assert not self.writing, "concurrent transport writer"
-        self.writing = True
-        self.write_started.set()
-        try:
-            await self.release_write.wait()
-            await self.sent.put(raw)
-        finally:
-            self.writing = False
-
-    async def receive_text(self):
-        assert not self.reading, "concurrent transport reader"
-        self.reading = True
-        try:
-            value = await self.incoming.get()
-            if isinstance(value, Exception):
-                raise value
-            return value
-        finally:
-            self.reading = False
 
 
 def make_session(socket):
@@ -228,12 +194,11 @@ async def test_repeated_close_cancellation_still_joins_connection_cleanup():
     )
     close_calls = 0
 
-    class ClosingSocket(Socket):
-        async def close(self, code=1000):
-            nonlocal close_calls
-            close_calls += 1
-            closing.set()
-            await release_close.wait()
+    async def on_close(_sock: Socket, _code: int) -> None:
+        nonlocal close_calls
+        close_calls += 1
+        closing.set()
+        await release_close.wait()
 
     async def observe():
         observing.set()
@@ -246,7 +211,7 @@ async def test_repeated_close_cancellation_still_joins_connection_cleanup():
     async def consume(value):
         pytest.fail("observer should be cancelled")
 
-    socket = ClosingSocket()
+    socket = Socket(on_close=on_close)
     session = make_session(socket)
     session.watch("observer", observe, consume)
     await observing.wait()

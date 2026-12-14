@@ -226,14 +226,16 @@ async def test_amp_uses_current_capabilities_and_raw_caller_schema(monkeypatch, 
     assert all(not directory.exists() for directory in directories)
 
 
+def _patch_run(monkeypatch, stdout=b"", stderr=b"", exit_code=0):
+    async def execute(*args, **kwargs):
+        return AmpProcessResult(stdout() if callable(stdout) else stdout, stderr, exit_code)
+    monkeypatch.setattr(AmpCodingAgent, "run_process", staticmethod(execute))
+
+
 async def test_jsonl_keeps_unicode_separators_inside_the_final_answer(monkeypatch, tmp_path):
     # These are valid JSON string characters, not JSONL record delimiters.
     answer = json.dumps({"caller_owned": "a\u0085b\u2028c\u2029d"}, ensure_ascii=False)
-
-    async def execute(*args, **kwargs):
-        return AmpProcessResult(stream(result=answer), b"", 0)
-
-    monkeypatch.setattr(AmpCodingAgent, "run_process", staticmethod(execute))
+    _patch_run(monkeypatch, stream(result=answer))
     result = await AmpCodingAgent(trusted_host=True).start("task", tmp_path)
     assert result.exit_code == 0 and result.last_message == answer
 
@@ -245,11 +247,7 @@ async def test_final_json_redacts_credentials_after_escaped_separators(monkeypat
                "nested": [{"key": "line\tghp_external_client_123456789"},
                           "line\rcurrent-private-key"],
                "path": "task-abcdefghijklmnop", "count": 2, "ok": True}
-
-    async def execute(*args, **kwargs):
-        return AmpProcessResult(stream(result=json.dumps(payload)), b"", 0)
-
-    monkeypatch.setattr(AmpCodingAgent, "run_process", staticmethod(execute))
+    _patch_run(monkeypatch, stream(result=json.dumps(payload)))
     result = await AmpCodingAgent(trusted_host=True).start("task", tmp_path)
     assert result.exit_code == 0
     assert json.loads(result.last_message) == {
@@ -263,21 +261,14 @@ async def test_final_json_redacts_credentials_after_escaped_separators(monkeypat
                          ids=["long-number", "deep-bracket-text"])
 async def test_final_answer_keeps_text_that_exceeds_json_decoder_limits(monkeypatch, tmp_path, text):
     # A successful answer can quote long numbers or bracket text without being a JSON document.
-    async def execute(*args, **kwargs):
-        return AmpProcessResult(stream(result=json.dumps({"summary": text})), b"", 0)
-
-    monkeypatch.setattr(AmpCodingAgent, "run_process", staticmethod(execute))
+    _patch_run(monkeypatch, stream(result=json.dumps({"summary": text})))
     result = await AmpCodingAgent(trusted_host=True).start("task", tmp_path)
     assert result.exit_code == 0 and json.loads(result.last_message) == {"summary": text}
 
 
 async def test_empty_success_and_failed_result_without_answer_keep_native_contract(monkeypatch, tmp_path):
     output = stream(result="")
-
-    async def execute(*args, **kwargs):
-        return AmpProcessResult(output, b"", 0)
-
-    monkeypatch.setattr(AmpCodingAgent, "run_process", staticmethod(execute))
+    _patch_run(monkeypatch, lambda: output)
     agent = AmpCodingAgent(trusted_host=True)
     result = await agent.start("task", tmp_path)
     assert result.exit_code == 0 and result.last_message == ""
@@ -307,10 +298,7 @@ async def test_empty_success_and_failed_result_without_answer_keep_native_contra
     (stream(), 1),
 ])
 async def test_incomplete_or_failed_execution_never_succeeds(monkeypatch, tmp_path, stdout, exit_code):
-    async def execute(*args, **kwargs):
-        return AmpProcessResult(stdout, b"", exit_code)
-
-    monkeypatch.setattr(AmpCodingAgent, "run_process", staticmethod(execute))
+    _patch_run(monkeypatch, stdout, exit_code=exit_code)
     result = await AmpCodingAgent(trusted_host=True).resume(THREAD, "task", cwd=tmp_path)
     assert result.exit_code != 0 and result.failure_detail
 
@@ -318,14 +306,10 @@ async def test_incomplete_or_failed_execution_never_succeeds(monkeypatch, tmp_pa
 async def test_unproven_missing_thread_does_not_trigger_replay(monkeypatch, tmp_path):
     # A single observed stderr spelling cannot establish all authentication/network cases.
     monkeypatch.setenv("AMP_API_KEY", "current-test-token")
-
-    async def execute(*args, **kwargs):
-        stderr = ("startup diagnostic\n" * 300
-                  + f"Thread https://ampcode.com/threads/{THREAD} does not exist.\n"
-                  + "AMP_API_KEY=current-test-token other=sgamp_old-client_ABC\n")
-        return AmpProcessResult(b"", stderr.encode(), 1)
-
-    monkeypatch.setattr(AmpCodingAgent, "run_process", staticmethod(execute))
+    stderr = ("startup diagnostic\n" * 300
+              + f"Thread https://ampcode.com/threads/{THREAD} does not exist.\n"
+              + "AMP_API_KEY=current-test-token other=sgamp_old-client_ABC\n")
+    _patch_run(monkeypatch, stderr=stderr.encode(), exit_code=1)
     result = await AmpCodingAgent(trusted_host=True).resume(THREAD, "task", cwd=tmp_path)
     assert result.exit_code != 0
     assert result.failure_detail and "does not exist" in result.failure_detail

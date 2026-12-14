@@ -13,14 +13,16 @@ from pydantic import SecretStr
 
 from app.domain.models import CodingExecutionContext, GitHubCapability, SessionUnavailable
 from app.worker.codex import CodexAgent, _codex_environment, _start_args
+from tests.fakes import FakeProcess
 from tests.flow_fixtures import PNG_IMAGE
 
 
-def pipe(data=b""):
-    reader = asyncio.StreamReader()
-    reader.feed_data(data)
-    reader.feed_eof()
-    return reader
+def _patch_spawn(monkeypatch, fn_or_process):
+    async def spawn(*args, **kwargs):
+        return await fn_or_process(*args, **kwargs) if callable(fn_or_process) else fn_or_process
+    mock = AsyncMock(side_effect=spawn)
+    monkeypatch.setattr("app.worker.codex.asyncio.create_subprocess_exec", mock)
+    return mock
 
 
 @pytest.mark.parametrize("model,effort", [
@@ -33,15 +35,6 @@ async def test_adapter_returns_raw_output_without_interpreting_business_schema(m
     schema = tmp_path / "schema.json"
     schema.write_text('{"type":"object"}')
     raw = '{"caller_owned":"result"}'
-
-    class Process:
-        pid = 999999999
-        returncode = 0
-        stdout = pipe(b'{"type":"thread.started","thread_id":"session-1"}\n')
-        stderr = pipe()
-
-        async def wait(self):
-            return self.returncode
 
     async def spawn(*args, **kwargs):
         assert kwargs["cwd"] == tmp_path
@@ -62,9 +55,9 @@ async def test_adapter_returns_raw_output_without_interpreting_business_schema(m
             [f'model_reasoning_effort="{effort}"'] if effort is not None else []
         )
         Path(args[args.index("-o") + 1]).write_text(raw)
-        return Process()
+        return FakeProcess(b'{"type":"thread.started","thread_id":"session-1"}\n')
 
-    monkeypatch.setattr("app.worker.codex.asyncio.create_subprocess_exec", spawn)
+    _patch_spawn(monkeypatch, spawn)
     run = await CodexAgent(trusted_host=True).start("task", tmp_path, output_schema=schema, model=model, effort=effort,
                                                    context=CodingExecutionContext(images=(PNG_IMAGE,)))
     assert (run.session_id, run.last_message, run.exit_code) == ("session-1", raw, 0)
@@ -151,10 +144,7 @@ async def test_resume_also_requires_explicit_trusted_host_mode() -> None:
 @pytest.mark.parametrize("model,effort", [(None, None), ("custom-codex-model", "high")])
 async def test_resume_uses_current_directory_and_disables_saved_broker(monkeypatch, tmp_path, model, effort):
     # A recovered session can retain another directory and an expired INITIAL broker.
-    process = AsyncMock(returncode=0, pid=999999999)
-    process.stdout, process.stderr = pipe(), pipe()
-    spawn = AsyncMock(return_value=process)
-    monkeypatch.setattr("app.worker.codex.asyncio.create_subprocess_exec", spawn)
+    spawn = _patch_spawn(monkeypatch, FakeProcess())
 
     result = await CodexAgent(trusted_host=True).resume("session-1", "revise", cwd=tmp_path,
                                                       model=model, effort=effort)
@@ -186,10 +176,7 @@ async def test_resume_restores_first_turn_model_after_default_changed(monkeypatc
         {"type": "turn_context", "payload": {"model": "host-default", "effort": "high"}},
     ]
     (directory / f"rollout-test-{session}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
-    process = AsyncMock(returncode=0, pid=999999999)
-    process.stdout, process.stderr = pipe(), pipe()
-    spawn = AsyncMock(return_value=process)
-    monkeypatch.setattr("app.worker.codex.asyncio.create_subprocess_exec", spawn)
+    spawn = _patch_spawn(monkeypatch, FakeProcess())
 
     result = await CodexAgent(trusted_host=True).resume(session, "revise", cwd=tmp_path)
 
@@ -210,19 +197,7 @@ async def test_resume_restores_first_turn_model_after_default_changed(monkeypatc
 async def test_cli_session_rejection_is_classified_only_before_any_events(
     monkeypatch, tmp_path, events, error, unavailable,
 ):
-    class Process:
-        pid = 999999999
-        returncode = 1
-        stdout = pipe(events)
-        stderr = pipe(error.encode())
-
-        async def wait(self):
-            return self.returncode
-
-    async def spawn(*args, **kwargs):
-        return Process()
-
-    monkeypatch.setattr("app.worker.codex.asyncio.create_subprocess_exec", spawn)
+    _patch_spawn(monkeypatch, FakeProcess(events, error.encode(), returncode=1))
     agent = CodexAgent(trusted_host=True)
     if unavailable:
         with pytest.raises(SessionUnavailable):
@@ -238,27 +213,13 @@ async def test_cancellation_reaps_codex_group_before_removing_config(monkeypatch
     stopped = []
     files = []
 
-    async def read(_size):
-        entered.set()
-        await asyncio.Future()
-
-    class Process:
-        pid = 999999999
-        returncode = None
-        stdout = AsyncMock()
-        stdout.read.side_effect = read
-        stderr = pipe()
-
-        async def wait(self):
-            stopped.append("waited")
-
     async def spawn(*args, **kwargs):
         assert kwargs["start_new_session"]
         files.append(Path(args[args.index("-o") + 1]))
-        return Process()
+        return FakeProcess(returncode=None, block_on=entered, on_wait=lambda: stopped.append("waited"))
 
-    monkeypatch.setattr("app.worker.codex.asyncio.create_subprocess_exec", spawn)
-    monkeypatch.setattr("app.worker.codex.os.killpg", lambda pid, sig: stopped.append((pid, sig)))
+    _patch_spawn(monkeypatch, spawn)
+    monkeypatch.setattr("app.worker.execution.cli_process.os.killpg", lambda pid, sig: stopped.append((pid, sig)))
     running = asyncio.create_task(CodexAgent(trusted_host=True).resume(
         "session-1", "fix", cwd=tmp_path,
     ))
@@ -266,7 +227,7 @@ async def test_cancellation_reaps_codex_group_before_removing_config(monkeypatch
     running.cancel()
     with pytest.raises(asyncio.CancelledError):
         await running
-    assert stopped[-2:] == [(Process.pid, signal.SIGKILL), "waited"]
+    assert stopped[-2:] == [(999999999, signal.SIGKILL), "waited"]
     assert not files[0].exists()
     assert not asyncio.all_tasks() - existing
 
@@ -294,20 +255,11 @@ async def test_run_credentials_are_redacted_before_results_leave_driver(monkeypa
     echoed = "provider-test-key" + (" and mcp-secret" if with_broker else "")
     expected = "[REDACTED]" + (" and [REDACTED]" if with_broker else "")
 
-    class Process:
-        pid = 999999999
-        returncode = 1
-        stdout = pipe()
-        stderr = pipe(f"failed with {echoed}".encode())
-
-        async def wait(self):
-            return self.returncode
-
     async def spawn(*args, **kwargs):
         Path(args[args.index("-o") + 1]).write_text(f"echoed {echoed}")
-        return Process()
+        return FakeProcess(stderr=f"failed with {echoed}".encode(), returncode=1)
 
-    monkeypatch.setattr("app.worker.codex.asyncio.create_subprocess_exec", spawn)
+    _patch_spawn(monkeypatch, spawn)
     result = await CodexAgent(trusted_host=True).start(
         "task", tmp_path, context=CodingExecutionContext(
             mcp_url="http://127.0.0.1:12345/mcp", mcp_token=SecretStr("mcp-secret"),

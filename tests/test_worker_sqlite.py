@@ -10,9 +10,8 @@ from app.contracts.protocol import (
     Succeeded,
 )
 from app.worker.runtime import WorkerRootLock
-from app.worker.state.database import ExecutionStateError, KeyValue, transaction
+from app.worker.state.database import ExecutionStateError, FileLinks, KeyValue, transaction
 from app.worker.state.execution import ExecutionState
-from app.worker.state.file_links import FileLinks
 from scripts.migrate_worker_storage import migrate
 from tests.test_worker_session import _assignment
 

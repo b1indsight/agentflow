@@ -19,7 +19,19 @@ from app.github import (
 )
 from app.github import threads as github_threads
 from app.github.errors import translate_errors
-from tests.test_github_client import AsyncEndpoint, app_client, install_client, response, settings
+from tests.github import (
+    github_settings as settings,
+)
+from tests.github import (
+    graphql_comment,
+    graphql_router,
+    graphql_thread,
+    install_client,
+    patch_bot_app,
+)
+from tests.github import (
+    graphql_connection as connection,
+)
 
 
 def test_identity_only_thread_never_proves_coverage():
@@ -38,22 +50,12 @@ def test_identity_only_thread_never_proves_coverage():
 
 
 def comment(number, *, author="alice", bot=False, body="Fix this", reply_to=None):
-    return {"fullDatabaseId": str(number), "id": f"C{number}", "body": body,
-            "updatedAt": "2026-09-07T10:00:00Z", "author": {
-                "login": author, "__typename": "Bot" if bot else "User"},
-            "replyTo": {"fullDatabaseId": str(reply_to)} if reply_to is not None else None,
-            "originalCommit": {"oid": "baseline"}}
-
-
-def connection(nodes, cursor=None):
-    return {"nodes": nodes, "pageInfo": {"hasNextPage": cursor is not None,
-                                         "endCursor": cursor}}
+    return graphql_comment(str(number), author=author, bot=bot, body=body,
+                           reply_to=str(reply_to) if reply_to is not None else None)
 
 
 def thread(number=1, *, comments=None, cursor=None):
-    return {"id": f"T{number}", "isResolved": False, "isOutdated": False, "path": "app.py",
-            "pullRequest": {"number": 17, "repository": {"nameWithOwner": "owner/repo"}},
-            "comments": connection(comments or [comment(number)], cursor)}
+    return graphql_thread(f"T{number}", comments or [comment(number)], cursor)
 
 
 async def test_threads_and_comments_have_independent_cursors(tmp_path, monkeypatch):
@@ -122,10 +124,7 @@ async def test_reply_uses_root_rest_endpoint_and_exact_app_marker(tmp_path, monk
             comment(4, author="AgentFlow-bot[bot]", bot=True, body="note\nMARK", reply_to=1)])}
 
     app = GitHubApp(settings(tmp_path))
-    get_app = AsyncEndpoint(response(SimpleNamespace(id=123, slug="agentflow-bot")))
-    app_client(monkeypatch, lambda **kwargs: SimpleNamespace(
-        rest=SimpleNamespace(apps=SimpleNamespace(async_get_authenticated=get_app)),
-    ))
+    patch_bot_app(monkeypatch)
     client = SimpleNamespace(async_graphql=graphql, rest=SimpleNamespace(pulls=SimpleNamespace(
         async_create_reply_for_review_comment=reply)))
     install_client(monkeypatch, lambda _, **kwargs: client)
@@ -139,12 +138,11 @@ async def test_reply_uses_root_rest_endpoint_and_exact_app_marker(tmp_path, monk
 async def test_resolve_returns_new_immutable_evidence_without_an_extra_read(tmp_path, monkeypatch):
     # A confirmed mutation changes only resolved; old comments and their observation stay fixed.
     calls = []
-
-    async def graphql(query, variables):
-        calls.append(variables)
-        if "threadId" in variables:
-            return {"resolveReviewThread": {"thread": {"id": "T1", "isResolved": True}}}
-        return {"node": thread()}
+    graphql = graphql_router(
+        ("threadId", {"resolveReviewThread": {"thread": {"id": "T1", "isResolved": True}}}),
+        default={"node": thread()},
+        on_call=lambda _q, variables: calls.append(variables),
+    )
 
     app = GitHubApp(settings(tmp_path))
     install_client(monkeypatch, lambda _, **kwargs: SimpleNamespace(async_graphql=graphql))

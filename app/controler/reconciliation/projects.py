@@ -7,6 +7,7 @@ from collections.abc import Awaitable, Callable
 
 from loguru import logger
 
+from app.controler.tasks import drain_bounded
 from app.github import (
     GitHubApp,
     GitHubError,
@@ -59,20 +60,15 @@ class ProjectSync:
             selected = self.configs.get(row.repo)
             if selected and selected.project_id == row.project_id:
                 self.projects.refresh(row.id, selected)
-        due = iter(self.projects.due(self.configs, self.batch_size))
+        async def sync_claimed(row: Projection) -> None:
+            async with self.projects.claim(row) as acquired:
+                if acquired:
+                    await self.sync(row)
 
-        async def consume() -> None:
-            for row in due:
-                try:
-                    async with self.projects.claim(row) as acquired:
-                        if acquired:
-                            await self.sync(row)
-                except Exception:  # noqa: BLE001 -- isolate one item from the remaining bounded batch
-                    logger.exception("Project projection {} failed", row.id)
-
-        async with asyncio.TaskGroup() as group:
-            for _ in range(self.concurrency):
-                group.create_task(consume())
+        await drain_bounded(
+            self.projects.due(self.configs, self.batch_size), self.concurrency, sync_claimed,
+            on_error=lambda row: logger.exception("Project projection {} failed", row.id),
+        )
 
     async def _call[T](self, row: Projection, config: ProjectConfig, request: Callable[[], Awaitable[T]]) -> T:
         if self.configs.get(row.repo) != config:

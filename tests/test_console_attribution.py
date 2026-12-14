@@ -11,6 +11,7 @@ from app.github.console import Observation
 from app.persistence.activity import ActivityStore, InferenceNoticeStore
 from app.persistence.console_sync import ConsoleSyncStore
 from app.persistence.store import Store
+from tests.flow_fixtures import sql_exec, sql_one
 from tests.test_review_batches import claim, feedback, ingest
 from tests.test_review_batches import review_flow as review_flow  # noqa: PLC0414
 
@@ -38,8 +39,7 @@ def test_foreign_worker_attempt_cannot_publish_or_advance_checkpoint(store):
     foreign = store.flows.create_flow("owner/repo", 8, 42)
     attempt = store.attempts.get_current_attempt(foreign)
     assert attempt is not None
-    with store.connection() as connection:
-        connection.execute("UPDATE console_sync SET pending=(source='worker' AND flow_id=%s)", (flow.id,))
+    sql_exec(store, "UPDATE console_sync SET pending=(source='worker' AND flow_id=%s)", (flow.id,))
     sync = ConsoleSyncStore(store.database)
     pending = sync.claim()
     assert pending is not None
@@ -53,15 +53,14 @@ def test_foreign_worker_attempt_cannot_publish_or_advance_checkpoint(store):
     with pytest.raises(ValueError, match="Attempt does not belong"):
         sync.finish(pending, [item], cursor="eof", more=False, limitations=[])
     assert activity.page(flow.id) == before
-    with store.connection() as connection:
-        checkpoint = connection.execute(
-            "SELECT cursor,claim_token FROM console_sync WHERE flow_id=%s AND source='worker'",
-            (flow.id,),
-        ).fetchone()
+    checkpoint = sql_one(store, 
+        "SELECT cursor,claim_token FROM console_sync WHERE flow_id=%s AND source='worker'",
+        (flow.id,),
+    )
     assert checkpoint == {"cursor": None, "claim_token": pending.claim_token}
 
 
-def test_stale_pr_claim_cannot_publish_or_create_children_after_resume(store):
+def test_stale_pr_claim_cannot_publish_or_create_children_after_resume(store, service):
     flow = store.flows.create_flow("owner/repo", 7, 42)
     attach_pr(store, flow, 17)
     with store.connection() as connection:
@@ -70,7 +69,7 @@ def test_stale_pr_claim_cannot_publish_or_create_children_after_resume(store):
     sync = ConsoleSyncStore(store.database)
     pending = sync.claim()
     assert pending is not None and pending.attempt_id == flow.current_attempt_id and pending.pr_number == 17
-    resumed = ControlService(database=store.database).resume(archive(store, flow), expected_attempt_id=flow.required_attempt_id)
+    resumed = service.resume(archive(store, flow), expected_attempt_id=flow.required_attempt_id)
     attach_pr(store, resumed, 18)
     activity = ActivityStore(store.database)
     before = activity.page(flow.id)
@@ -83,11 +82,10 @@ def test_stale_pr_claim_cannot_publish_or_create_children_after_resume(store):
     )
     assert activity.page(flow.id) == before
     # The Attempt/PR fence also refuses a source row restored from an older checkpoint.
-    with store.connection() as connection:
-        connection.execute(
-            "INSERT INTO console_sync(flow_id,source,claim_token) VALUES(%s,%s,%s)",
-            (flow.id, pending.source, pending.claim_token),
-        )
+    sql_exec(store, 
+        "INSERT INTO console_sync(flow_id,source,claim_token) VALUES(%s,%s,%s)",
+        (flow.id, pending.source, pending.claim_token),
+    )
     before = activity.page(flow.id)
     assert not sync.finish(
         pending, [item], cursor="old-next", more=True, limitations=[], children=["comment.reactions:9"],
@@ -102,13 +100,13 @@ def test_stale_pr_claim_cannot_publish_or_create_children_after_resume(store):
 
 
 @pytest.mark.parametrize("new_flow", [False, True], ids=["new-attempt", "new-issue-owner"])
-def test_old_pr_webhooks_find_original_owner_but_issue_content_stays_shared(store, new_flow):
+def test_old_pr_webhooks_find_original_owner_but_issue_content_stays_shared(store, service, new_flow):
     flow = store.flows.create_flow("owner/repo", 7, 42)
     attach_pr(store, flow, 17)
     archived = archive(store, flow)
     current = (
         store.flows.create_flow(flow.repo, flow.issue_number, 42) if new_flow
-        else ControlService(database=store.database).resume(archived, expected_attempt_id=flow.required_attempt_id)
+        else service.resume(archived, expected_attempt_id=flow.required_attempt_id)
     )
     attach_pr(store, current, 18)
     # A PR number is not the Issue number of a different Flow in the same repository.
@@ -119,12 +117,10 @@ def test_old_pr_webhooks_find_original_owner_but_issue_content_stays_shared(stor
         "issue": {"number": 17, "pull_request": {"url": "https://api.github.com/repos/owner/repo/pulls/17"}},
         "comment": {"id": 101, "body": "old PR", "created_at": current.updated_at.isoformat()},
     }
-    with store.connection() as connection:
-        connection.execute("UPDATE console_sync SET pending=FALSE WHERE flow_id=%s", (current.id,))
+    sql_exec(store, "UPDATE console_sync SET pending=FALSE WHERE flow_id=%s", (current.id,))
     sync.observe_webhook("issue_comment", old_pr)
-    with store.connection() as connection:
-        assert connection.execute("SELECT 1 FROM console_sync WHERE flow_id=%s AND pending",
-                                  (current.id,)).fetchone() is None
+    assert sql_one(store, "SELECT 1 FROM console_sync WHERE flow_id=%s AND pending",
+                              (current.id,)) is None
     sync.observe_webhook("issue_comment", {
         **old_pr, "issue": {"number": 18, "pull_request": old_pr["issue"]["pull_request"]},
         "comment": {**old_pr["comment"], "id": 102, "body": "new PR"},
@@ -167,8 +163,7 @@ def test_check_webhooks_only_refresh_current_head_ci(store):
             "started_at": flow.created_at.isoformat(), "conclusion": "success",
         },
     }
-    with store.connection() as connection:
-        connection.execute("UPDATE console_sync SET pending=FALSE")
+    sql_exec(store, "UPDATE console_sync SET pending=FALSE")
     sync.observe_webhook("check_run", payload)
     assert sync.claim() is None
     assert ActivityStore(store.database).page(flow.id).items == []
@@ -190,9 +185,9 @@ def test_check_webhooks_only_refresh_current_head_ci(store):
     ("pr.commits", "commit", None),
     ("pr.check_runs", "check", None),
 ])
-def test_remote_claims_only_attribute_pr_owned_objects(store, source, kind, expected):
+def test_remote_claims_only_attribute_pr_owned_objects(store, service, source, kind, expected):
     flow = store.flows.create_flow("owner/repo", 7, 42)
-    resumed = ControlService(database=store.database).resume(archive(store, flow), expected_attempt_id=flow.required_attempt_id)
+    resumed = service.resume(archive(store, flow), expected_attempt_id=flow.required_attempt_id)
     attach_pr(store, resumed, 18)
     with store.connection() as connection:
         connection.execute("UPDATE console_sync SET pending=FALSE")
@@ -209,13 +204,13 @@ def test_remote_claims_only_attribute_pr_owned_objects(store, source, kind, expe
     assert entry.attempt_id == (resumed.current_attempt_id if expected else None)
 
 
-def test_delayed_inference_notice_uses_frozen_job_and_batch_identity(store, review_flow):
+def test_delayed_inference_notice_uses_frozen_job_and_batch_identity(store, service, review_flow):
     flow, clock = review_flow
     ingest(store, flow, feedback(clock))
     batch, = claim(store, clock)
     task = InferenceTask(messages=[InferenceMessage(role="user", content="Review feedback")])
     job = store.inference.enqueue_inference(task, flow_id=flow.id, batch_id=batch.id)
-    resumed = ControlService(database=store.database).resume(archive(store, flow), expected_attempt_id=flow.required_attempt_id)
+    resumed = service.resume(archive(store, flow), expected_attempt_id=flow.required_attempt_id)
     assert resumed.current_attempt_id != flow.current_attempt_id
     summary = InferenceSummary(
         logical_call_id=task.request_id, attempts=3, stop_reason="max_attempts",
@@ -223,11 +218,10 @@ def test_delayed_inference_notice_uses_frozen_job_and_batch_identity(store, revi
     )
     notices = InferenceNoticeStore(store.database)
     assert notices.append(flow.id, batch.id, summary)
-    with store.connection() as connection:
-        entry = connection.execute(
-            "SELECT attempt_id,source FROM console_activity WHERE flow_id=%s AND key=%s",
-            (flow.id, f"inference-exhausted:{batch.id}"),
-        ).fetchone()
+    entry = sql_one(store, 
+        "SELECT attempt_id,source FROM console_activity WHERE flow_id=%s AND key=%s",
+        (flow.id, f"inference-exhausted:{batch.id}"),
+    )
     assert entry == {"attempt_id": job.attempt_id, "source": "flow"}
     assert notices.page(flow.id).items[0].historical
     assert not notices.append(flow.id, batch.id, summary)

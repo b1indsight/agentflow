@@ -1,5 +1,7 @@
 """Build lifecycle fixtures through the same locked events as runtime callers."""
 
+from typing import Any
+
 from app.controler.workflow.attempts import AttemptService
 from app.domain.flow_policy import FlowEvent
 from app.domain.models import Flow, Job, JobKind
@@ -23,3 +25,18 @@ def enqueue_job(store: Store, flow_id: int, kind: JobKind, payload: dict | None 
         if kind is JobKind.INITIAL:
             return AttemptService(context.database).enqueue_initial(flow, payload)
         return store.jobs.using(context.database).enqueue_job(flow, kind, payload)
+
+
+def sql_exec(store: Store, query: Any, params: Any = None) -> None:
+    with store.connection() as connection:
+        connection.execute(query, params)
+
+
+def sql_one(store: Store, query: Any, params: Any = None) -> Any:
+    with store.connection() as connection:
+        return connection.execute(query, params).fetchone()
+
+
+def sql_all(store: Store, query: Any, params: Any = None) -> list[Any]:
+    with store.connection() as connection:
+        return connection.execute(query, params).fetchall()

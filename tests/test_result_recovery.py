@@ -63,15 +63,12 @@ def initial_scenario(store, prepared_initial, result_clock):
 
 @pytest.mark.parametrize("exit_code", [0, 1])
 async def test_merged_initial_retry_keeps_execution_facts_without_reopening(
-    store,
+    store, service,
     completed_open_initial,
     exit_code,
 ):
     # Worker loss can block a completed INITIAL in the same round while its PR stays open.
     flow, subject, github, initial_request, initial_result = completed_open_initial
-    service = ControlService(
-        database=store.database,
-    )
     from tests.flow_fixtures import apply_flow_event
 
     flow = apply_flow_event(store, flow, FlowEvent.RESULT_FAILED)

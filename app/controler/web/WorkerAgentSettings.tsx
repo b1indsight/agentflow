@@ -3,12 +3,13 @@ import { RefreshCw, Save } from "lucide-react";
 import { ApiError, workerAgentSettings } from "./api";
 import { Button } from "./components/ui/button";
 import { Select } from "./components/ui/select";
+import { errorMessage, useAbortController } from "./hooks";
 import { agentLabels, type CodingAgent, type WorkerAgent } from "./types";
 
 /** Saves one stable worker ID at a time; explicit readback resolves conflicts or lost responses. */
 export function WorkerAgentSettings({ refresh }: { refresh: number }) {
   const id = useId();
-  const reading = useRef<AbortController | null>(null);
+  const reading = useAbortController();
   const writing = useRef(false);
   const [workers, setWorkers] = useState<WorkerAgent[]>([]);
   const [drafts, setDrafts] = useState<Map<string, CodingAgent | null>>(
@@ -19,37 +20,30 @@ export function WorkerAgentSettings({ refresh }: { refresh: number }) {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
 
-  const read = async () => {
+  const read = () => {
     if (writing.current) return;
-    reading.current?.abort();
-    const request = new AbortController();
-    reading.current = request;
     setBusy(true);
     setNotice("正在读取 Worker 设置…");
     setError("");
-    try {
-      const result = await workerAgentSettings(request.signal);
-      if (request.signal.aborted) return;
-      setWorkers(result);
-      setLocked(false);
-      setNotice(
-        locked ? "已重新读取。请核对各 Worker 的当前设置后再保存。" : "",
-      );
-    } catch (err) {
-      if (!request.signal.aborted) {
-        setError(
-          `Worker 设置读取失败：${err instanceof Error ? err.message : "请求失败"}`,
+    void reading.run(workerAgentSettings, {
+      onSuccess: (result) => {
+        setWorkers(result);
+        setLocked(false);
+        setNotice(
+          locked ? "已重新读取。请核对各 Worker 的当前设置后再保存。" : "",
         );
+      },
+      onError: (err) => {
+        setError(`Worker 设置读取失败：${errorMessage(err, "请求失败")}`);
         setNotice("");
         setLocked(true);
-      }
-    } finally {
-      if (!request.signal.aborted) setBusy(false);
-    }
+      },
+      onFinally: (aborted) => !aborted && setBusy(false),
+    });
   };
   useEffect(() => {
-    void read();
-    return () => reading.current?.abort();
+    read();
+    return () => reading.abort();
   }, [refresh]);
 
   const save = async (worker: WorkerAgent, agent: CodingAgent | null) => {

@@ -21,7 +21,6 @@ from app import cli
 from app.contracts.protocol import Succeeded, WorkspaceInitResult
 from app.controler.api import create_app
 from app.controler.config import ServerSettings
-from app.controler.workflow.service import ControlService
 from app.domain.flow_policy import FlowEvent
 from app.domain.models import ArchiveReason, DeliveryState, FlowState, JobKind
 from app.persistence import metrics as database_metrics
@@ -29,7 +28,7 @@ from app.persistence.activity import ActivityStore
 from app.persistence.metrics import read_snapshot
 from app.telemetry.logging import configure_logging
 from app.telemetry.metrics import Metrics
-from tests.flow_fixtures import enqueue_job
+from tests.flow_fixtures import enqueue_job, sql_exec
 from tests.workspace_fixtures import register_worker
 
 
@@ -169,8 +168,7 @@ def test_repeated_snapshots_do_not_count_execution_receipt_twice(store, postgres
                        result=WorkspaceInitResult())
     assert store.assignments.record_assignment_result(job.id, 'w', 'token', 'epoch',
                                           result) == 'pending'
-    with store.connection() as connection:
-        connection.execute("UPDATE jobs SET started_at=result_received_at-interval '3 seconds' WHERE id=%s", (job.id,))
+    sql_exec(store, "UPDATE jobs SET started_at=result_received_at-interval '3 seconds' WHERE id=%s", (job.id,))
     metrics = Metrics()
     for _ in range(2):
         metrics.accept(read_snapshot(postgresql_url))
@@ -257,7 +255,7 @@ def test_serve_preserves_sanitized_uvicorn_logging(monkeypatch, capsys, output_f
         logger.remove()
 
 
-def test_reconcile_metrics_match_scheduler_eligibility(store, postgresql_url):
+def test_reconcile_metrics_match_scheduler_eligibility(store, service, postgresql_url):
     for number, state, delivery_state, pr in [
         (1, FlowState.REVIEW, DeliveryState.OPEN, 11),
         (2, FlowState.ARCHIVED, DeliveryState.OPEN, 12),
@@ -269,7 +267,7 @@ def test_reconcile_metrics_match_scheduler_eligibility(store, postgresql_url):
         delivery.state, delivery.pr_number = delivery_state, pr
         store.attempts.update_delivery(delivery)
         if state is FlowState.ARCHIVED:
-            ControlService(database=store.database).cancel(flow)
+            service.cancel(flow)
             assert ActivityStore(store.database).archived(flow.id, flow.required_attempt_id) is not None
         elif state is not FlowState.QUEUED:
             with store.flows.locked(flow.id) as context:
@@ -281,10 +279,9 @@ def test_reconcile_metrics_match_scheduler_eligibility(store, postgresql_url):
                     else FlowEvent.DELIVERY_APPLIED,
                 )
         store.reconcile.hint(flow.id)
-        with store.connection() as conn:
-            conn.execute("UPDATE reconcile_checks SET next_at=now()-(%s * interval '1 second')"
-                         " WHERE flow_id=%s AND source='pull_request'",
-                         (60 if number <= 2 else 3600, flow.id))
+        sql_exec(store, "UPDATE reconcile_checks SET next_at=now()-(%s * interval '1 second')"
+                     " WHERE flow_id=%s AND source='pull_request'",
+                     (60 if number <= 2 else 3600, flow.id))
     due = store.reconcile.due(100)
     assert len(due) == 2  # Archived PRs still need evidence; merged/no-PR do not.
     metrics = read_snapshot(postgresql_url)

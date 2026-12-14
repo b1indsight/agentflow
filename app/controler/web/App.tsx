@@ -53,6 +53,7 @@ import {
   sameActivityGroup,
 } from "./activity";
 import { ConversationSources, SourceList } from "./ConversationSources";
+import { useAbortableEffect, useAbortController, useMountedRef } from "./hooks";
 import { CreateFlow } from "./CreateFlow";
 import { AttemptAgentSelect } from "./AttemptAgentSelect";
 import { agentLabels, type CodingAgent } from "./types";
@@ -176,6 +177,21 @@ const ref = (f: FlowSummary) =>
       ? `Issue #${f.issue_number}`
       : `Flow #${f.id}`;
 
+function RetryButton({
+  error,
+  onClick,
+}: {
+  error: string;
+  onClick: () => void;
+}) {
+  return (
+    <button className="btn" onClick={onClick}>
+      <RefreshCw aria-hidden="true" />
+      <span>读取失败：{error}（重试）</span>
+    </button>
+  );
+}
+
 function Board({
   columns,
   counts,
@@ -282,13 +298,10 @@ function Board({
                   }}
                 </WindowList>
                 {c.error && (
-                  <button
-                    className="btn"
+                  <RetryButton
+                    error={c.error}
                     onClick={() => load(c.next ? phase : undefined)}
-                  >
-                    <RefreshCw aria-hidden="true" />
-                    <span>读取失败：{c.error}（重试）</span>
-                  </button>
+                  />
                 )}
                 {c.busy && <p>正在加载…</p>}
                 {!c.busy && !c.error && c.next && (
@@ -662,13 +675,7 @@ function DetailPanel({
   const writing = useRef(false);
   const [writeError, setWriteError] = useState("");
   const [writeNotice, setWriteNotice] = useState("");
-  const mounted = useRef(true);
-  useEffect(() => {
-    mounted.current = true;
-    return () => {
-      mounted.current = false;
-    };
-  }, []);
+  const mounted = useMountedRef();
   const acceptedDetail = useRef<FlowDetail | null>(null);
   const [liveCounts, setLiveCounts] =
     useState<FlowDetail["workspace_diff"]>(null);
@@ -866,7 +873,7 @@ function DetailPanel({
     [jobMore, setJobMore] = useState(true),
     [jobError, setJobError] = useState("");
   const detail = useRef<HTMLDivElement>(null);
-  const jobsRequest = useRef<AbortController | null>(null);
+  const jobsRequest = useAbortController();
   const jobsBusy = useRef(false);
   const [mainFileHost, setMainFileHost] = useState<HTMLElement | null>(null);
   useLayoutEffect(() => {
@@ -928,30 +935,31 @@ function DetailPanel({
     readDetail(controller.signal, true);
   }, [id, refresh]);
   const openingRevision = useRef(detailRevision);
-  useEffect(() => {
-    if (detailRevision === openingRevision.current) return;
-    const controller = new AbortController();
-    readDetail(controller.signal, false);
-    return () => controller.abort();
-  }, [id, detailRevision]);
+  useAbortableEffect(
+    (signal) => {
+      if (detailRevision === openingRevision.current) return;
+      readDetail(signal, false);
+    },
+    [id, detailRevision],
+  );
   const moreJobs = (reset = false) => {
     if (!reset && (!jobMore || jobsBusy.current)) return;
-    jobsRequest.current?.abort();
-    const c = new AbortController();
-    jobsRequest.current = c;
     jobsBusy.current = true;
     setJobError("");
-    void getJobs(id, reset ? null : jobNext, c.signal)
-      .then((p) => {
-        if (c.signal.aborted) return;
-        setJobs((x) => (reset ? p.items : [...x, ...p.items]));
-        setJobNext(p.next_cursor);
-        setJobMore(p.has_more);
-      })
-      .catch((e) => !c.signal.aborted && setJobError(e.message))
-      .finally(() => {
-        if (jobsRequest.current === c) jobsBusy.current = false;
-      });
+    void jobsRequest.run(
+      (signal) => getJobs(id, reset ? null : jobNext, signal),
+      {
+        onSuccess: (p) => {
+          setJobs((x) => (reset ? p.items : [...x, ...p.items]));
+          setJobNext(p.next_cursor);
+          setJobMore(p.has_more);
+        },
+        onError: (e) => setJobError((e as Error).message),
+        onFinally: (_, current) => {
+          if (current) jobsBusy.current = false;
+        },
+      },
+    );
   };
   useEffect(() => {
     setJobs([]);
@@ -959,21 +967,24 @@ function DetailPanel({
     setJobMore(true);
     setJobError("");
     if (tab === "jobs") moreJobs(true);
-    return () => jobsRequest.current?.abort();
+    return () => jobsRequest.abort();
   }, [id, tab, refresh]);
+  const mobileNav = (
+    <button
+      className="btn mobile-nav"
+      aria-label="切换任务"
+      title="切换任务"
+      aria-expanded={nav}
+      onClick={onNav}
+    >
+      <Menu aria-hidden="true" />
+    </button>
+  );
   if (!showDetail)
     return (
       <main className="detail">
         <div className="empty-state">
-          <button
-            className="btn mobile-nav"
-            aria-label="切换任务"
-            title="切换任务"
-            aria-expanded={nav}
-            onClick={onNav}
-          >
-            <Menu aria-hidden="true" />
-          </button>
+          {mobileNav}
           {error ? (
             <>
               <strong>无法读取 Flow</strong>
@@ -1008,15 +1019,7 @@ function DetailPanel({
         <header ref={head} className="detail-head">
           <h1 className="sr-only">{name(flow)}</h1>
           <div className="status-line">
-            <button
-              className="btn mobile-nav"
-              aria-label="切换任务"
-              title="切换任务"
-              aria-expanded={nav}
-              onClick={onNav}
-            >
-              <Menu />
-            </button>
+            {mobileNav}
 
             <span className={`badge phase-${badge.phase}`}>
               <i className="dot" />
@@ -1374,13 +1377,10 @@ function DetailPanel({
                               </WindowList>
                             </div>
                             {jobError && (
-                              <button
-                                className="btn"
+                              <RetryButton
+                                error={jobError}
                                 onClick={() => moreJobs()}
-                              >
-                                <RefreshCw aria-hidden="true" />
-                                <span>读取失败：{jobError}（重试）</span>
-                              </button>
+                              />
                             )}
                             {jobMore && (
                               <button
@@ -1846,16 +1846,13 @@ function Conversation({
         )}
       </div>
       {state.error ? (
-        <button
-          className="btn"
+        <RetryButton
+          error={state.error.message}
           onClick={() => {
             if (state.error?.mode === "latest") setJumping(true);
             retry();
           }}
-        >
-          <RefreshCw aria-hidden="true" />
-          <span>读取失败：{state.error.message}（重试）</span>
-        </button>
+        />
       ) : state.has_more ? (
         <div className="load-sentinel" role="status" ref={sentinel}>
           <button
@@ -2041,19 +2038,20 @@ export default function App() {
   useEffect(() => {
     if (!current.settings) setBoardStarted(true);
   }, [current.settings]);
-  useEffect(() => {
-    if (!boardStarted) return;
-    const c = new AbortController();
-    void getRepos(null, c.signal)
-      .then((page) => {
-        if (!c.signal.aborted) {
-          setRepos(page.items);
-          setRepoNext(page.next_cursor);
-        }
-      })
-      .catch((e) => !c.signal.aborted && setRepoError(e.message));
-    return () => c.abort();
-  }, [boardStarted]);
+  useAbortableEffect(
+    (signal) => {
+      if (!boardStarted) return;
+      return getRepos(null, signal)
+        .then((page) => {
+          if (!signal.aborted) {
+            setRepos(page.items);
+            setRepoNext(page.next_cursor);
+          }
+        })
+        .catch((e) => !signal.aborted && setRepoError(e.message));
+    },
+    [boardStarted],
+  );
   const load = (phase?: Phase) => {
     const requests = boardRequests.current;
     const cursor = phase && pages[phase].next;

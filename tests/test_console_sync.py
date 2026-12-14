@@ -22,14 +22,14 @@ from app.contracts.conversation import (
 )
 from app.controler.console.sync import ConsoleSynchronizer
 from app.controler.workers.conversation import ConversationService
-from app.controler.workflow.service import ControlService, FlowReadOnly
+from app.controler.workflow.service import FlowReadOnly
 from app.domain.models import DeliveryState, JobKind
 from app.github import GitHubApp
 from app.persistence.activity import ActivityStore
 from app.persistence.console import ConsoleStore
 from app.persistence.console_sync import ConsoleSyncStore, SyncClaim
 from app.persistence.store import Store
-from tests.flow_fixtures import enqueue_job
+from tests.flow_fixtures import enqueue_job, sql_all, sql_exec, sql_one
 from tests.workspace_fixtures import register_worker
 
 
@@ -38,13 +38,13 @@ def only_worker(database):
         connection.execute("UPDATE console_sync SET pending=(source='worker')")
 
 
-async def test_history_only_reconnect_preserves_publication_and_cannot_read_worker(store):
+async def test_history_only_reconnect_preserves_publication_and_cannot_read_worker(store, service):
     # Released bindings remain historical facts; reconnect must not wake their old source scans.
     flow = store.flows.create_flow("owner/repo", 7, 42)
     register_worker(store, "w", repo=flow.repo, epoch="old")
     enqueue_job(store, flow.id, JobKind.INITIAL)
     assert store.assignments.assign_job("w", "token", "old")
-    ControlService(database=store.database).cancel(flow)
+    service.cancel(flow)
     assert store.flows.get_flow_execution(flow.id).released_at is not None
     only_worker(store.database)
     sync = ConsoleSyncStore(store.database)
@@ -62,8 +62,7 @@ async def test_history_only_reconnect_preserves_publication_and_cannot_read_work
     with pytest.raises(FlowReadOnly):
         await ConversationService(broker, database=store.database).read(flow.id, None, 10)
     broker.query.assert_not_awaited()
-    with store.connection() as c:
-        assert not c.execute("SELECT 1 FROM console_sync WHERE pending OR dirty").fetchone()
+    assert not sql_one(store, "SELECT 1 FROM console_sync WHERE pending OR dirty")
     assert archive.history(flow.id, flow.required_attempt_id) == before
 
 
@@ -83,8 +82,7 @@ async def test_direct_task_registers_only_real_remote_sources_and_still_reads_wo
     conversations.read.assert_awaited_once_with(flow.id, None, 50)
     assert sync.store.claim() is None
     assert ActivityStore(store.database).history(flow.id, flow.required_attempt_id)
-    with store.connection() as connection:
-        names = {row["source"] for row in connection.execute("SELECT source FROM console_sync").fetchall()}
+    names = {row["source"] for row in sql_all(store, "SELECT source FROM console_sync")}
     assert names == {"github", "worker"}
 
     delivery = store.attempts.bind_delivery(flow.required_attempt_id, flow.initial_branch)
@@ -93,8 +91,7 @@ async def test_direct_task_registers_only_real_remote_sources_and_still_reads_wo
     remote = sync.store.claim()
     assert remote and remote.source == "github" and remote.pr_number == 17
     await sync.sync(remote)
-    with store.connection() as connection:
-        names = {row["source"] for row in connection.execute("SELECT source FROM console_sync").fetchall()}
+    names = {row["source"] for row in sql_all(store, "SELECT source FROM console_sync")}
     assert "pr.comments" in names and "pr.review_threads" in names
     assert not any(name.startswith("issue.") for name in names)
     github.installation.assert_not_called()
@@ -120,14 +117,13 @@ async def test_queued_historical_ci_is_retired_without_github_reads(store):
         await sync.sync(claim)
 
     github.installation.assert_not_called()
-    with store.connection() as connection:
-        rows = connection.execute("SELECT source,dirty FROM console_sync WHERE pending ORDER BY source").fetchall()
+    rows = sql_all(store, "SELECT source,dirty FROM console_sync WHERE pending ORDER BY source")
     assert rows == [{"source": "pr.check_runs", "dirty": False}, {"source": "pr.statuses", "dirty": False}]
 
 
 @pytest.mark.parametrize("resume_during_read", [False, True])
 async def test_worker_is_actively_queried_and_eof_checkpoint_survives_refresh(
-    store, resume_during_read, monkeypatch
+    store, service, resume_during_read, monkeypatch
 ):
     flow = store.flows.create_flow("owner/repo", 7, 42)
     attempt = store.attempts.get_current_attempt(flow)
@@ -165,7 +161,7 @@ async def test_worker_is_actively_queried_and_eof_checkpoint_survives_refresh(
     assert claim and claim.source == "worker" and claim.attempt_id == attempt.id
     if resume_during_read:
         # A late page belongs to its Attempt, even when its timestamp is in the new round.
-        control = ControlService(database=store.database)
+        control = service
         control.cancel(flow)
         flow = control.resume(flow, expected_attempt_id=flow.required_attempt_id)
         assert flow.current_attempt_id != attempt.id
@@ -206,30 +202,27 @@ def test_reconnect_only_enqueues_worker_history(store, pending):
     register_worker(store, "w", repo=flow.repo, epoch="old")
     enqueue_job(store, flow.id, JobKind.INITIAL)
     assert store.assignments.assign_job("w", "token", "old")
-    with store.connection() as connection:
-        connection.execute(
-            "UPDATE console_sync SET pending=(source='github' AND %s),dirty=false,cursor='checkpoint'",
-            (pending,),
-        )
+    sql_exec(store, 
+        "UPDATE console_sync SET pending=(source='github' AND %s),dirty=false,cursor='checkpoint'",
+        (pending,),
+    )
     register_worker(store, "w", repo=flow.repo, epoch="new")
-    with store.connection() as connection:
-        rows = connection.execute("SELECT source,pending,dirty,cursor FROM console_sync ORDER BY source").fetchall()
+    rows = sql_all(store, "SELECT source,pending,dirty,cursor FROM console_sync ORDER BY source")
     assert rows == [
         {"source": "github", "pending": pending, "dirty": False, "cursor": "checkpoint"},
         {"source": "worker", "pending": True, "dirty": False, "cursor": "checkpoint"},
     ]
 
 
-def test_reconnect_skips_released_binding(store):
+def test_reconnect_skips_released_binding(store, service):
     # Cancelling leaves a historical execution row pointing at the reconnecting worker.
     flow = store.flows.create_flow("owner/repo", 7, 42)
     register_worker(store, "w", repo=flow.repo, epoch="old")
     enqueue_job(store, flow.id, JobKind.INITIAL)
     assert store.assignments.assign_job("w", "token", "old")
-    ControlService(database=store.database).cancel(flow)
+    service.cancel(flow)
     assert store.flows.get_flow_execution(flow.id).released_at is not None
-    with store.connection() as connection:
-        connection.execute("UPDATE console_sync SET pending=false,dirty=false")
+    sql_exec(store, "UPDATE console_sync SET pending=false,dirty=false")
     register_worker(store, "w", repo=flow.repo, epoch="new")
     assert ConsoleSyncStore(store.database).claim() is None
 
@@ -262,17 +255,16 @@ def test_reconnect_and_publication_use_the_same_lock_order(store):
             pending = pool.submit(reconnect)
             pid = backend.get(timeout=5)
             deadline = monotonic() + 3
-            with store.connection() as observer:
-                while True:
-                    blocked = observer.execute(
-                        "SELECT %s=ANY(pg_blocking_pids(%s)) AS blocked",
-                        (connection.info.backend_pid, pid),
-                    ).fetchone()
-                    if blocked["blocked"]:
-                        break
-                    assert not pending.done()
-                    assert monotonic() < deadline, "reconnect did not wait on publication"
-                    Event().wait(0.01)
+            while True:
+                blocked = sql_one(store, 
+                    "SELECT %s=ANY(pg_blocking_pids(%s)) AS blocked",
+                    (connection.info.backend_pid, pid),
+                )
+                if blocked["blocked"]:
+                    break
+                assert not pending.done()
+                assert monotonic() < deadline, "reconnect did not wait on publication"
+                Event().wait(0.01)
             assert ConsoleSyncStore(tx).finish(claim, [], cursor="eof", more=False, limitations=[])
         pending.result(timeout=5)
     assert store.workers.list_workers()[0].connection_epoch == "new"
@@ -281,17 +273,15 @@ def test_reconnect_and_publication_use_the_same_lock_order(store):
 def test_coverage_limitations_survive_clean_pages_and_incremental_refresh(store):
     flow = store.flows.create_flow("owner/repo", 7, 42)
     only_worker(store._db)
-    with store.connection() as connection:
-        connection.execute(
-            "UPDATE console_sync SET limitations=%s WHERE source='worker'",
-            (Jsonb(["not_found", "worker_source_truncated"]),),
-        )
+    sql_exec(store, 
+        "UPDATE console_sync SET limitations=%s WHERE source='worker'",
+        (Jsonb(["not_found", "worker_source_truncated"]),),
+    )
     sync = ConsoleSyncStore(store._db)
     first = sync.claim()
     assert first is not None
     sync.finish(first, [], cursor="page-2", more=True, limitations=["worker_source_truncated"])
-    with store.connection() as connection:
-        connection.execute("UPDATE console_sync SET next_at=now()")
+    sql_exec(store, "UPDATE console_sync SET next_at=now()")
     second = sync.claim()
     assert second is not None and second.cursor == "page-2"
     sync.finish(second, [], cursor="eof", more=False, limitations=[])
@@ -397,21 +387,20 @@ async def test_worker_availability_recovers_without_a_permanent_coverage_gap(
 
 @pytest.mark.parametrize("status", ["not_found", "unsupported", "worker_unavailable"])
 async def test_missing_session_recovers_only_after_that_session_is_reread(
-    store: Store, status: Literal["not_found", "unsupported", "worker_unavailable"]
+    store: Store, service, status: Literal["not_found", "unsupported", "worker_unavailable"]
 ) -> None:
     # A clean later session must not hide an earlier missing one, including after restart.
     flow = store.flows.create_flow("owner/repo", 7, 42)
     register_worker(store, "old", repo=flow.repo, epoch="first")
     enqueue_job(store, flow.id, JobKind.INITIAL)
     assert store.assignments.assign_job("old", "first-job", "first")
-    control = ControlService(database=store.database)
+    control = service
     control.cancel(flow)
     reopened = control.resume(flow, expected_attempt_id=flow.required_attempt_id)
     register_worker(store, "new", repo=flow.repo, epoch="second")
     assert store.assignments.assign_job("new", "second-job", "second")
     only_worker(store._db)
-    with store.connection() as connection:
-        connection.execute("UPDATE console_sync SET dirty=FALSE")
+    sql_exec(store, "UPDATE console_sync SET dirty=FALSE")
     first = SessionHistory(
         attempt_id=flow.required_attempt_id,
         session_id="12345678-1234-1234-1234-123456789abc",
@@ -457,8 +446,7 @@ async def test_missing_session_recovers_only_after_that_session_is_reread(
             else:
                 ConsoleStore(store._db).request_sync(flow.id)
                 only_worker(store._db)
-        with store.connection() as connection:
-            connection.execute("UPDATE console_sync SET next_at=now()")
+        sql_exec(store, "UPDATE console_sync SET next_at=now()")
         claim = sync.store.claim()
         assert claim is not None and claim.source == "worker" and claim.cursor == cursor
         await sync.sync(claim)
@@ -469,11 +457,10 @@ async def test_missing_session_recovers_only_after_that_session_is_reread(
             assert source.status == "available" and source.reason is None
             assert source.limitations == []
     conversations.read.assert_any_await(flow.id, None, 50)
-    with store.connection() as connection:
-        checkpoint = connection.execute(
-            "SELECT cursor FROM console_sync WHERE flow_id=%s AND source='worker'",
-            (flow.id,),
-        ).fetchone()
+    checkpoint = sql_one(store, 
+        "SELECT cursor FROM console_sync WHERE flow_id=%s AND source='worker'",
+        (flow.id,),
+    )
     assert checkpoint is not None and checkpoint["cursor"] == "eof"
 
 
@@ -518,9 +505,7 @@ async def test_session_gap_survives_clean_pages_until_complete_clean_rescan(stor
         # Recreate the synchronizer on every page to exercise durable recovery.
         sync = ConsoleSynchronizer(Mock(), conversations, database=store._db)
         only_worker(store._db)
-        with store.connection() as connection:
-            # Advance durable scheduling without wall-clock sleeps.
-            connection.execute("UPDATE console_sync SET next_at=now()")
+        sql_exec(store, "UPDATE console_sync SET next_at=now()")
         claim = sync.store.claim()
         assert claim is not None and claim.source == "worker"
         assert claim.cursor == expected_cursor
@@ -537,11 +522,10 @@ async def test_session_gap_survives_clean_pages_until_complete_clean_rescan(stor
 
     # A persisted incremental checkpoint from before gap recovery was added.
     console.request_sync(flow.id)
-    with store.connection() as connection:
-        connection.execute(
-            "UPDATE console_sync SET cursor='eof' WHERE flow_id=%s AND source='worker'",
-            (flow.id,),
-        )
+    sql_exec(store, 
+        "UPDATE console_sync SET cursor='eof' WHERE flow_id=%s AND source='worker'",
+        (flow.id,),
+    )
     source = await read_page(clean_tail, expected_cursor="eof")
     assert source.status == "partial" and source.reason == "unsupported"
 
@@ -564,11 +548,10 @@ async def test_legacy_availability_limitations_force_a_fresh_scan_and_clear(
 ) -> None:
     flow = store.flows.create_flow("owner/repo", 7, 42)
     only_worker(store._db)
-    with store.connection() as connection:
-        connection.execute(
-            "UPDATE console_sync SET cursor='old-eof',limitations=%s WHERE source='worker'",
-            (Jsonb([legacy]),),
-        )
+    sql_exec(store, 
+        "UPDATE console_sync SET cursor='old-eof',limitations=%s WHERE source='worker'",
+        (Jsonb([legacy]),),
+    )
     conversations = Mock(spec=ConversationService)
     conversations.read = AsyncMock(
         return_value=ConversationPage(

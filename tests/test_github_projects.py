@@ -6,7 +6,6 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
-from githubkit import GitHub
 from githubkit_schemas.latest.models import SimpleUser
 from pydantic import ValidationError
 from typer.testing import CliRunner
@@ -25,7 +24,19 @@ from app.github import (
     ProjectItemsPage,
     Repository,
 )
-from tests.test_github_client import AsyncEndpoint, app_client, install_client, response, settings
+from tests.github import (
+    AsyncEndpoint,
+    app_client,
+    install_client,
+    mock_sdk,
+    response,
+)
+from tests.github import (
+    github_settings as settings,
+)
+from tests.github import (
+    graphql_connection as page,
+)
 
 
 def config(**changes):
@@ -43,10 +54,6 @@ def target():
 def item(content="I", *, archived=False):
     return {"id": "ITEM", "project": {"id": "P"}, "isArchived": archived,
             "content": {"__typename": "Issue", "id": content} if content else None}
-
-
-def page(nodes, following=None):
-    return {"nodes": nodes, "pageInfo": {"hasNextPage": following is not None, "endCursor": following}}
 
 
 class Client:
@@ -266,7 +273,7 @@ async def test_real_sdk_never_retries_or_accepts_partial_mutation(tmp_path, monk
 
     def installed(_, *, auto_retry):
         assert auto_retry is False
-        return GitHub("test-token", auto_retry=False, async_transport=httpx.MockTransport(transport))
+        return mock_sdk(transport, auto_retry=False)
 
     install_client(monkeypatch, installed)
     api = Project(app.installation(42), config())

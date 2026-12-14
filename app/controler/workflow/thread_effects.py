@@ -17,12 +17,10 @@ from app.persistence.jobs import JobStore
 from app.persistence.reviews import ReviewStore
 
 
-def observe(
-    plan: ResultPlan, snapshot: ReviewThreads, *, database: Database, reviews: ReviewStore
-) -> None:
+def observe(plan: ResultPlan, snapshot: ReviewThreads, *, database: Database) -> None:
     """Persist observations separately from ACK; a crash must not lose webhook-missing feedback."""
     with database.transaction() as tx:
-        reviews_tx = reviews.using(tx)
+        reviews_tx = ReviewStore(tx)
         flow = tx.lock_workflow(plan.flow_id)
         if (flow is None or flow.state in TERMINAL_STATES
                 or flow.current_attempt_id != plan.attempt_id):
@@ -31,10 +29,10 @@ def observe(
         reviews_tx.observe_threads(flow.id, snapshot, reviews_tx.get_batch(plan.batch_id).feedback)
 
 
-async def revision_current(repo: Repository, plan: ResultPlan, number: int, *, jobs: JobStore, posting_reply: bool = False) -> bool:
+async def revision_current(repo: Repository, plan: ResultPlan, number: int, *, database: Database, posting_reply: bool = False) -> bool:
     if plan.pr_turn is None or plan.delivery is None:
         return False
-    job = jobs.get_job(plan.job_id)
+    job = JobStore(database).get_job(plan.job_id)
     if job is None:
         return False
     task = JobStore.frozen_coding(job)
@@ -51,10 +49,11 @@ async def revision_current(repo: Repository, plan: ResultPlan, number: int, *, j
 
 
 def has_pending_thread_feedback(
-    plan: ResultPlan, effect: ResolveEffect, *, reviews: ReviewStore
+    plan: ResultPlan, effect: ResolveEffect, *, database: Database
 ) -> bool:
     """Fence locally known updates too, including input whose thread mapping has not arrived yet."""
     assert plan.batch_id is not None
+    reviews = ReviewStore(database)
     batch = reviews.get_batch(plan.batch_id)
     other_ids = {c.github_id for t in batch.threads.threads if t.thread_id != effect.thread_id
                  for c in t.comments.items} if batch.threads else set()
@@ -73,7 +72,6 @@ async def resolve_thread(
     dispatch: Callable[[ResultPlan, EffectRecord], None],
     *,
     database: Database,
-    reviews: ReviewStore,
 ) -> EffectReceipt:
     """A successful note and exact human coverage are required even on uncertain-write recovery."""
     effect = record.payload
@@ -84,9 +82,9 @@ async def resolve_thread(
         threads=(thread,) if "resolved" in thread.model_fields_set else (),
         limitations=thread.limitations,
     )
-    observe(plan, snapshot, database=database, reviews=reviews)
+    observe(plan, snapshot, database=database)
     present = thread.thread_id == effect.thread_id and "resolved" in thread.model_fields_set
-    local_pending = has_pending_thread_feedback(plan, effect, reviews=reviews)
+    local_pending = has_pending_thread_feedback(plan, effect, database=database)
     reason = None
     receipt = EffectReceipt(thread_id=effect.thread_id,
                             remote_resolved=thread.resolved if present else None)
@@ -97,7 +95,7 @@ async def resolve_thread(
     elif not any(r.effect_key == effect.reply_key and r.receipt is not None
                  and r.receipt.comment_id is not None and not r.receipt.pending_reason for r in records):
         reason = "线程处理说明尚未确认发送"
-    elif not await revision_current(repo, plan, effect.number, jobs=JobStore(database)):
+    elif not await revision_current(repo, plan, effect.number, database=database):
         reason = "PR 已关闭或 head 已变化"
     if reason:
         return receipt.model_copy(update={"pending_reason": f"{effect.thread_id}：{reason}"})
@@ -115,7 +113,7 @@ async def resolve_thread(
         except GitHubError as error:
             # A rejected confirmation read says nothing about the completed mutation.
             raise ResultPending(f"resolve confirmation is pending: {error}") from error
-        observe(plan, after, database=database, reviews=reviews)
+        observe(plan, after, database=database)
         if (refreshed.thread_id != effect.thread_id or "resolved" not in refreshed.model_fields_set
                 or not after.complete):
             raise ResultPending("resolve outcome awaits a complete remote thread read")

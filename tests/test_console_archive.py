@@ -9,7 +9,6 @@ from typer.testing import CliRunner
 from app import cli
 from app.contracts.console import ConsoleFailure
 from app.contracts.protocol import ExecutionStopped
-from app.controler.workflow.service import ControlService
 from app.domain.flow_policy import FlowEvent
 from app.domain.models import ArchiveReason, DeliveryState, FlowState, JobKind, JobState
 from app.github.console import Observation
@@ -165,11 +164,11 @@ def test_current_projection_and_history_rollback_with_facts(store):
     assert console.detail(flow.id).lifecycle is FlowState.BLOCKED
 
 
-def test_filter_counts_precede_column_pagination_and_payloads_are_private(store):
+def test_filter_counts_precede_column_pagination_and_payloads_are_private(store, service):
     for index in range(7):
         flow = store.flows.create_flow("octo/repo" if index < 6 else "other/repo", index + 1, 1)
         if index % 2:
-            ControlService(database=store.database).cancel(flow)
+            service.cancel(flow)
     console = ConsoleStore(store._db)
     first = console.flows(q="repo:octo/repo", phase="queued", limit=2)
     assert first.counts["queued"] == 3 and first.counts["archived"] == 3
@@ -203,7 +202,7 @@ def test_filter_counts_precede_column_pagination_and_payloads_are_private(store)
     ],
 )
 def test_delivery_facts_cannot_override_flow_phase_or_issue_ownership(
-    store,
+    store, service,
     delivery_state,
     state,
     phase,
@@ -234,16 +233,15 @@ def test_delivery_facts_cannot_override_flow_phase_or_issue_ownership(
     assert [item.id for item in console.flows(q="is:active").items] == [flow.id]
     assert [item.id for item in console.flows(q=f"status:{phase}").items] == [flow.id]
     assert store.flows.get_active_flow(flow.repo, flow.issue_number).id == flow.id
-    assert ControlService(database=store.database).create_flow(flow.repo, 7, 1) is None
+    assert service.create_flow(flow.repo, 7, 1) is None
     delivery.state = DeliveryState.OPEN
     store.attempts.update_delivery(delivery)
     assert console.detail(flow.id).phase == phase
 
 
 @pytest.mark.parametrize("reason", list(ArchiveReason))
-def test_real_archive_filters_and_rebuild_preserve_business_outcome(store, reason):
+def test_real_archive_filters_and_rebuild_preserve_business_outcome(store, service, reason):
     flow = store.flows.create_flow("octo/repo", 7, 1)
-    service = ControlService(database=store.database)
     service.finish(flow, reason=reason, summary="本次执行调查结论", expected_attempt_id=flow.required_attempt_id)
     console = ConsoleStore(store.database)
     detail = console.detail(flow.id)
@@ -290,13 +288,13 @@ def test_cli_flow_history_spans_restarts_without_internal_ids(store, monkeypatch
     assert next(row for row in rows if row["title"] == "Flow 归档")["archive_summary"] == "调查完成"
 
 
-def test_resume_starts_new_attempt_without_overwriting_archive_or_conversation(store):
+def test_resume_starts_new_attempt_without_overwriting_archive_or_conversation(store, service):
     flow = store.flows.create_flow("octo/repo", 7, 1)
     original_job = enqueue_job(store, flow.id, JobKind.INITIAL)
     delivery = store.attempts.bind_delivery(flow.required_attempt_id, "flow/7")
     delivery.pr_number, delivery.state = 17, DeliveryState.CLOSED
     store.attempts.update_delivery(delivery)
-    control = ControlService(database=store.database)
+    control = service
     control.cancel(flow)
     console = ConsoleStore(store.database)
     history = ActivityStore(store.database)
@@ -375,14 +373,14 @@ def test_session_archive_requeues_on_reconnect_and_ignores_late_receipt(store):
     assert not jobs.pending("worker")
 
 
-def test_archive_is_visible_before_stop_receipt_and_only_original_worker_gets_thread(store):
+def test_archive_is_visible_before_stop_receipt_and_only_original_worker_gets_thread(store, service):
     # Cancelling an in-flight executor retains its slot until a real stop receipt arrives.
     flow, job = running(store)
     attempt = store.attempts.get_current_attempt(flow)
     thread = "T-01a15d70-eb3d-722c-9f6d-563dd65eb0a8"
     attempt.codex_session_id = thread
     store.attempts.update_attempt(attempt)
-    control = ControlService(database=store.database)
+    control = service
     control.cancel(flow)
     stop = store.stops.pending("w")
     binding = store.flows.get_flow_execution(flow.id)

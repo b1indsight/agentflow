@@ -17,7 +17,7 @@ from app.contracts.protocol import (
 )
 from app.domain.models import JobKind
 from app.persistence.console import ConsoleStore, PageCursor
-from tests.flow_fixtures import enqueue_job
+from tests.flow_fixtures import enqueue_job, sql_exec
 from tests.wire import worker_message
 from tests.worker_fixtures import server_callbacks
 
@@ -28,8 +28,7 @@ def test_repository_scope_covers_rows_counts_watermark_and_cursor(store):
     for issue in (1, 2):
         for repo in ("owner/repo", "other/repo"):
             flow = store.flows.create_flow(repo, issue, 1)
-            with store.connection() as conn:
-                conn.execute("UPDATE console_flows SET title='Same title' WHERE flow_id=%s", (flow.id,))
+            sql_exec(store, "UPDATE console_flows SET title='Same title' WHERE flow_id=%s", (flow.id,))
             if repo == "owner/repo":
                 ids.append(flow.id)
     console = ConsoleStore(store.database)

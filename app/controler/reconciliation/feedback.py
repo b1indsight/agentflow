@@ -8,6 +8,7 @@ from loguru import logger
 from pydantic import BaseModel, ConfigDict, model_validator
 
 from app.controler.reconciliation.ci import queue_ci_revision
+from app.controler.tasks import drain_bounded
 from app.domain.models import DeliveryState, JobKind, ReviewItemKind
 from app.domain.review_models import FeedbackUpdate
 from app.github import (
@@ -70,9 +71,7 @@ class FeedbackReconciler:
         database: Database,
     ) -> None:
         self.database = database
-        self.attempts = AttemptStore(database)
         self.reconcile_store = ReconcileStore(database)
-        self.reviews = ReviewStore(database)
         self.github = github
         self.settle_seconds = settle_seconds
         self.interval, self.batch_size, self.concurrency = interval, batch_size, concurrency
@@ -92,26 +91,17 @@ class FeedbackReconciler:
         async with self._sweep_lock:
             self.reconcile_store.feedback_seed(self.batch_size)
             checks = self.reconcile_store.feedback_due(self.batch_size)
-            pending = iter(checks)
-
-            async def drain() -> None:
-                for check in pending:
-                    try:
-                        await self._check(check)
-                    except Exception:  # noqa: BLE001 -- diagnostic writes can fail independently
-                        logger.exception("feedback check failed for flow {}", check.flow_id)
-
-            async with asyncio.TaskGroup() as group:
-                for _ in range(min(self.concurrency, len(checks))):
-                    group.create_task(drain())
+            await drain_bounded(
+                checks, self.concurrency, self._check,
+                on_error=lambda check: logger.exception("feedback check failed for flow {}", check.flow_id),
+            )
 
     async def _check(self, check: FeedbackCheck) -> None:
         try:
             with self.database.transaction() as tx:
-                attempts_tx = self.attempts.using(tx)
-                reviews_tx = self.reviews.using(tx)
+                reviews_tx = ReviewStore(tx)
                 flow = tx.lock_workflow(check.flow_id)
-                delivery = attempts_tx.get_delivery(check.flow_id)
+                delivery = AttemptStore(tx).get_delivery(check.flow_id)
                 if (
                     flow is None
                     or not flow.accepts(JobKind.CODING)
@@ -161,11 +151,10 @@ class FeedbackReconciler:
                 updates, diagnostic = self._discussion_updates(page, check.source)
                 following = page.next_cursor
             with self.database.transaction() as tx:
-                attempts_tx = self.attempts.using(tx)
-                reconcile_store_tx = self.reconcile_store.using(tx)
-                reviews_tx = self.reviews.using(tx)
+                reconcile_store_tx = ReconcileStore(tx)
+                reviews_tx = ReviewStore(tx)
                 fresh = tx.lock_workflow(flow.id)
-                current = attempts_tx.get_delivery(flow.id)
+                current = AttemptStore(tx).get_delivery(flow.id)
                 if fresh is None or fresh.current_attempt_id != check.attempt_id:
                     return  # Resume also replaced the cursor: never advance or delay the new scan.
                 if (
@@ -214,7 +203,7 @@ class FeedbackReconciler:
         with self.database.transaction() as tx:
             fresh = tx.lock_workflow(check.flow_id)
             if fresh is not None and fresh.current_attempt_id == check.attempt_id:
-                self.reconcile_store.using(tx).feedback_failed(check, delay, diagnostic)
+                ReconcileStore(tx).feedback_failed(check, delay, diagnostic)
 
     async def _scan_threads(
         self, pr: PullRequest, cursor: str | None,

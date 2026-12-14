@@ -35,6 +35,12 @@ import Markdown, {
 import remarkGfm from "remark-gfm";
 import { getContent, getDiff, getThread } from "./api";
 import { readFile, workerFileLink, type WorkerFile } from "./files";
+import {
+  errorMessage,
+  useAbortableEffect,
+  useAbortController,
+  useScrollSentinel,
+} from "./hooks";
 import type {
   ActivityIdentity,
   ActivityItem,
@@ -92,18 +98,18 @@ function WorkerImage({
   children,
 }: { fileId: string } & ComponentProps<"img">) {
   const [src, setSrc] = useState<string | null>(null);
-  useEffect(() => {
-    const controller = new AbortController();
-    void readFile(fileId, controller.signal)
-      .then(({ preview }) => {
-        if (!controller.signal.aborted && preview.kind === "image")
-          setSrc(preview.url);
-      })
-      .catch(() => {
-        /* The file link remains available for errors and retries. */
-      });
-    return () => controller.abort();
-  }, [fileId]);
+  useAbortableEffect(
+    (signal) => {
+      return readFile(fileId, signal)
+        .then(({ preview }) => {
+          if (!signal.aborted && preview.kind === "image") setSrc(preview.url);
+        })
+        .catch(() => {
+          /* The file link remains available for errors and retries. */
+        });
+    },
+    [fileId],
+  );
   return src ? <MarkdownImage src={src} alt={alt} title={title} /> : children;
 }
 
@@ -503,42 +509,36 @@ function MessageBody({
   });
   const [started, setStarted] = useState(false);
   const [error, setError] = useState("");
-  useEffect(() => {
-    const node = root.current;
-    if (started || page.next === null || !node) return;
-    const observer = new IntersectionObserver(
-      ([item]) => {
-        if (item.isIntersecting) setStarted(true);
-      },
-      { root: node.closest("[data-scroll-root]") },
-    );
-    observer.observe(node);
-    return () => observer.disconnect();
-  }, [started, page.next]);
-  useEffect(() => {
-    if (!started || page.next === null || error) return;
-    const controller = new AbortController();
-    getContent(
-      flowId,
-      entry.key,
-      entry.version,
-      page.next,
-      16384,
-      controller.signal,
-    )
-      .then((part) => {
-        if (!controller.signal.aborted)
-          setPage((previous) => ({
-            text: previous.text + part.text,
-            next: part.next_offset,
-          }));
-      })
-      .catch((e) => {
-        if (!controller.signal.aborted)
-          setError(e instanceof Error ? e.message : "正文读取失败");
-      });
-    return () => controller.abort();
-  }, [started, page.next, error, flowId, entry.key, entry.version]);
+  useScrollSentinel(
+    root,
+    !started && page.next !== null,
+    () => setStarted(true),
+    [started, page.next],
+  );
+  useAbortableEffect(
+    (signal) => {
+      if (!started || page.next === null || error) return;
+      return getContent(
+        flowId,
+        entry.key,
+        entry.version,
+        page.next,
+        16384,
+        signal,
+      )
+        .then((part) => {
+          if (!signal.aborted)
+            setPage((previous) => ({
+              text: previous.text + part.text,
+              next: part.next_offset,
+            }));
+        })
+        .catch((e) => {
+          if (!signal.aborted) setError(errorMessage(e, "正文读取失败"));
+        });
+    },
+    [started, page.next, error, flowId, entry.key, entry.version],
+  );
   // Codex history can prepend one image wrapper per attachment to the prompt.
   const start =
     /^((?:<image name=\[Image #\d+\] path="[^"\n]*">\s*\[image\]\s*<\/image>\s*)*)<agentflow_context>\n<!\[CDATA\[\n/;
@@ -667,46 +667,38 @@ function ToolPage({
     offset === 0 ? initial : null,
   );
   const [error, setError] = useState("");
-  const request = useRef<AbortController | null>(null);
+  const request = useAbortController();
   const sentinel = useRef<HTMLDivElement>(null);
-  const read = async () => {
+  const read = () => {
     if (request.current && !request.current.signal.aborted) return;
-    const c = new AbortController();
-    request.current = c;
     setError("");
-    try {
-      const p = await getContent(
-        flowId,
-        entry.key,
-        entry.version,
-        offset,
-        CODE_CHARS,
-        c.signal,
-      );
-      if (!c.signal.aborted) setText(p.text);
-    } catch (e) {
-      if (!c.signal.aborted)
-        setError(e instanceof Error ? e.message : "正文读取失败");
-    } finally {
-      if (request.current === c) request.current = null;
-    }
+    void request.run(
+      (signal) =>
+        getContent(
+          flowId,
+          entry.key,
+          entry.version,
+          offset,
+          CODE_CHARS,
+          signal,
+        ),
+      {
+        supersede: false,
+        onSuccess: (p) => setText(p.text),
+        onError: (e) => setError(errorMessage(e, "正文读取失败")),
+        onFinally: (_, __, c) => request.clear(c),
+      },
+    );
   };
   useEffect(() => {
-    if (offset > 0) void read();
-    return () => request.current?.abort();
+    if (offset > 0) read();
+    return () => request.abort();
   }, [offset]);
-  useEffect(() => {
-    const node = sentinel.current;
-    if (!node || text === null || !more) return;
-    const observer = new IntersectionObserver(
-      ([entry]) => {
-        if (entry.isIntersecting) append();
-      },
-      { root: node.closest("[data-scroll-root]") },
-    );
-    observer.observe(node);
-    return () => observer.disconnect();
-  }, [text, more, append]);
+  useScrollSentinel(sentinel, text !== null && more, append, [
+    text,
+    more,
+    append,
+  ]);
   const chunks = [];
   if (text !== null) {
     let start = 0;
@@ -853,30 +845,26 @@ function MessageHeader({
   const [page, setPage] = useState<ContentPage | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const request = useRef<AbortController | null>(null);
-  useEffect(() => () => request.current?.abort(), []);
-  const read = async () => {
+  const request = useAbortController();
+  const read = () => {
     if (flowId === undefined) return;
-    request.current?.abort();
-    const c = new AbortController();
-    request.current = c;
     setBusy(true);
     setError("");
-    try {
-      const result = await getDiff(flowId, entry.key, entry.version, c.signal);
-      if (!c.signal.aborted) setPage(result);
-    } catch (e) {
-      if (!c.signal.aborted)
-        setError(
-          e instanceof Error && e.message === "diff_too_large"
-            ? entry.url
-              ? "内容过长，无法在此计算差异；可通过来源链接查看。"
-              : "内容过长，无法在此计算差异；仍可分段查看正文。"
-            : "差异读取失败，请重试。",
-        );
-    } finally {
-      if (!c.signal.aborted) setBusy(false);
-    }
+    void request.run(
+      (signal) => getDiff(flowId, entry.key, entry.version, signal),
+      {
+        onSuccess: setPage,
+        onError: (e) =>
+          setError(
+            e instanceof Error && e.message === "diff_too_large"
+              ? entry.url
+                ? "内容过长，无法在此计算差异；可通过来源链接查看。"
+                : "内容过长，无法在此计算差异；仍可分段查看正文。"
+              : "差异读取失败，请重试。",
+          ),
+        onFinally: (aborted) => !aborted && setBusy(false),
+      },
+    );
   };
   const edited =
     flowId !== undefined && entry.previous_version != null && !entry.deleted;
@@ -982,33 +970,25 @@ function ThreadReplies({
   const [page, setPage] = useState<ActivityPage | null>(null);
   const [busy, setBusy] = useState(false),
     [error, setError] = useState("");
-  const request = useRef<AbortController | null>(null);
-  const read = async () => {
+  const request = useAbortController();
+  const read = () => {
     if (busy) return;
-    const c = new AbortController();
-    request.current = c;
     setBusy(true);
     setError("");
-    try {
-      const cursor = page?.has_more ? page.next_cursor : null;
-      const result = await getThread(
-        flowId,
-        entry.key,
-        cursor,
-        snapshot,
-        c.signal,
-      );
-      if (!c.signal.aborted) setPage(result);
-    } catch (e) {
-      if (!c.signal.aborted)
-        setError(e instanceof Error ? e.message : "关联记录读取失败");
-    } finally {
-      if (!c.signal.aborted) setBusy(false);
-    }
+    const cursor = page?.has_more ? page.next_cursor : null;
+    void request.run(
+      (signal) => getThread(flowId, entry.key, cursor, snapshot, signal),
+      {
+        supersede: false,
+        onSuccess: setPage,
+        onError: (e) => setError(errorMessage(e, "关联记录读取失败")),
+        onFinally: (aborted) => !aborted && setBusy(false),
+      },
+    );
   };
   useEffect(() => {
-    void read();
-    return () => request.current?.abort();
+    read();
+    return () => request.abort();
   }, []);
   const label = "线程回复";
   return (
@@ -1382,34 +1362,27 @@ function ProvenancePage({
   const [page, setPage] = useState<ActivityProvenancePage | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const request = useRef<AbortController | null>(null);
-  const read = async (offset: number) => {
-    request.current?.abort();
-    const c = new AbortController();
-    request.current = c;
+  const request = useAbortController();
+  const read = (offset: number) => {
     failedOffset.current = offset;
     setBusy(true);
     setError("");
-    try {
-      const result = await source.read(source, offset, c.signal);
-      if (!c.signal.aborted) {
+    void request.run((signal) => source.read(source, offset, signal), {
+      onSuccess: (result) => {
         setPage(result);
         selected.current = result.offset;
         saveOffset(result.offset);
-      }
-    } catch (e) {
-      if (!c.signal.aborted)
-        setError(e instanceof Error ? e.message : "来源信息读取失败");
-    } finally {
-      if (!c.signal.aborted) setBusy(false);
-    }
+      },
+      onError: (e) => setError(errorMessage(e, "来源信息读取失败")),
+      onFinally: (aborted) => !aborted && setBusy(false),
+    });
   };
   useEffect(() => {
     const lastPage =
       Math.floor((source.last - source.first) / ACTIVITY_PROVENANCE_ROWS) *
       ACTIVITY_PROVENANCE_ROWS;
-    void read(Math.min(selected.current, lastPage));
-    return () => request.current?.abort();
+    read(Math.min(selected.current, lastPage));
+    return () => request.abort();
   }, [source.first, source.last, source.read]);
   return (
     <div aria-busy={busy}>
@@ -1596,29 +1569,29 @@ export function ActivityView({
         {tool && grouped ? (
           <section className="tool-activity-body" aria-label="工具活动详情">
             {commandStatus && <CommandLabel status={commandStatus} />}
-            {entry.kind === "tool_result" ? (
-              <blockquote
-                className="tool-activity-result"
-                aria-label={
-                  pairedCallKey === null ? "未配对工具结果" : "工具结果"
-                }
-                data-paired-call={pairedCallKey ?? undefined}
-              >
+            {(() => {
+              const body = (
                 <ActivityBody
                   key={`${entry.key}-${entry.version}`}
                   entry={entry}
                   flowId={flowId}
                   framed={false}
                 />
-              </blockquote>
-            ) : (
-              <ActivityBody
-                key={`${entry.key}-${entry.version}`}
-                entry={entry}
-                flowId={flowId}
-                framed={false}
-              />
-            )}
+              );
+              return entry.kind === "tool_result" ? (
+                <blockquote
+                  className="tool-activity-result"
+                  aria-label={
+                    pairedCallKey === null ? "未配对工具结果" : "工具结果"
+                  }
+                  data-paired-call={pairedCallKey ?? undefined}
+                >
+                  {body}
+                </blockquote>
+              ) : (
+                body
+              );
+            })()}
           </section>
         ) : entry.body_length > 0 || tool ? (
           <ActivityBody

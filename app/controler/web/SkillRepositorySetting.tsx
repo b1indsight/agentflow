@@ -1,7 +1,8 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useId, useRef, useState } from "react";
 import { ArrowDown, RefreshCw } from "lucide-react";
-import { api, getFlowTargets, settingPath } from "./api";
+import { api, getFlowTargets, sendJson, settingPath } from "./api";
 import { Button } from "./components/ui/button";
+import { useAbortableEffect } from "./hooks";
 import { SettingActions, SettingSelect } from "./SettingControls";
 import type { FlowTarget } from "./types";
 
@@ -25,43 +26,44 @@ export function SkillRepositorySetting({ refresh }: { refresh: number }) {
   const [saving, setSaving] = useState(false);
   const [reload, setReload] = useState(0);
 
-  useEffect(() => {
-    const controller = new AbortController();
-    setSaved(undefined);
-    setMessage("");
-    api<string | null>(path, {}, controller.signal)
-      .then((repo) => {
-        if (controller.signal.aborted) return;
-        setSaved(repo);
-        setChoice(repo ?? "");
-      })
-      .catch(() => {
-        if (!controller.signal.aborted)
-          setMessage("无法读取已保存的仓库，请刷新设置。");
-      });
-    return () => controller.abort();
-  }, [refresh, reload]);
+  useAbortableEffect(
+    (signal) => {
+      setSaved(undefined);
+      setMessage("");
+      return api<string | null>(path, {}, signal)
+        .then((repo) => {
+          if (signal.aborted) return;
+          setSaved(repo);
+          setChoice(repo ?? "");
+        })
+        .catch(() => {
+          if (!signal.aborted) setMessage("无法读取已保存的仓库，请刷新设置。");
+        });
+    },
+    [refresh, reload],
+  );
 
-  useEffect(() => {
-    const controller = new AbortController();
-    setNext(null);
-    setReadError("");
-    const force = refresh !== lastRefresh.current;
-    lastRefresh.current = refresh;
-    getFlowTargets(cursor, controller.signal, force)
-      .then((page) => {
-        if (controller.signal.aborted) return;
-        setTargets((prior) =>
-          cursor ? [...prior, ...page.items] : page.items,
-        );
-        setNext(page.next_cursor);
-      })
-      .catch(() => {
-        if (!controller.signal.aborted)
-          setReadError("项目列表读取失败，请刷新设置重试。");
-      });
-    return () => controller.abort();
-  }, [cursor, refresh]);
+  useAbortableEffect(
+    (signal) => {
+      setNext(null);
+      setReadError("");
+      const force = refresh !== lastRefresh.current;
+      lastRefresh.current = refresh;
+      return getFlowTargets(cursor, signal, force)
+        .then((page) => {
+          if (signal.aborted) return;
+          setTargets((prior) =>
+            cursor ? [...prior, ...page.items] : page.items,
+          );
+          setNext(page.next_cursor);
+        })
+        .catch(() => {
+          if (!signal.aborted)
+            setReadError("项目列表读取失败，请刷新设置重试。");
+        });
+    },
+    [cursor, refresh],
+  );
 
   const save = async () => {
     if (saved === undefined || saving) return;
@@ -70,13 +72,9 @@ export function SkillRepositorySetting({ refresh }: { refresh: number }) {
     setSaving(true);
     setMessage("");
     try {
-      const repo = await api<string | null>(path, {}, undefined, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          target: target ?? null,
-          expected_repository: saved,
-        }),
+      const repo = await sendJson<string | null>(path, "PUT", {
+        target: target ?? null,
+        expected_repository: saved,
       });
       setSaved(repo);
       setChoice(repo ?? "");

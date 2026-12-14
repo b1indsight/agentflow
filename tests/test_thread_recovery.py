@@ -7,7 +7,6 @@ import pytest
 
 from app.contracts.protocol import CodingTask
 from app.contracts.result_models import EffectState, LabelEffect, ResolveEffect, ResultPending
-from app.controler.workflow.service import ControlService
 from app.domain.models import (
     AddressedComment,
     DeferredComment,
@@ -31,7 +30,7 @@ from app.github import (
 )
 from app.github import threads as thread_api
 from app.persistence.jobs import JobStore
-from tests.flow_fixtures import enqueue_job
+from tests.flow_fixtures import enqueue_job, sql_exec
 from tests.github import NATIVE_THREAD_REFETCH, record_call
 from tests.test_archive_status import archive_adapter
 from tests.test_coordinator import coordinator
@@ -165,8 +164,7 @@ async def test_lost_response_replays_one_reply_and_one_resolve(store, thread_rev
     setattr(github, f"lose_{lost}", True)
     with pytest.raises(ResultPending):
         await subject.results.apply(job.id)
-    with store.connection() as connection:
-        connection.execute("UPDATE result_effects SET next_attempt_at=now() WHERE job_id=%s", (job.id,))
+    sql_exec(store, "UPDATE result_effects SET next_attempt_at=now() WHERE job_id=%s", (job.id,))
     # Recreate the coordinator: recovery must use persisted intent, without another worker run.
     assert await coordinator(store, github).results.apply(job.id) is JobState.DONE
     assert await subject.results.apply(job.id) is JobState.DONE
@@ -209,8 +207,7 @@ async def test_auth_failure_after_resolve_waits_for_confirmation(
         assert effect.next_attempt_at >= before + timedelta(seconds=120)
     assert github.review_requests == []
     monkeypatch.setattr(ReviewThread, "refetch", read)
-    with store.connection() as connection:
-        connection.execute("UPDATE result_effects SET next_attempt_at=now() WHERE job_id=%s", (job.id,))
+    sql_exec(store, "UPDATE result_effects SET next_attempt_at=now() WHERE job_id=%s", (job.id,))
     assert await coordinator(store, github).results.apply(job.id) is JobState.DONE
     assert github.resolves == ["T1"]
     assert github.review_requests
@@ -271,13 +268,11 @@ async def test_permission_denial_keeps_diagnostic_without_rerunning_code(
     assert len(store.reviews.pending(flow.id)) == (1 if operation == "reply_review_thread" else 0)
 
 
-async def test_cancel_after_reply_lookup_prevents_any_write(store, thread_revision, monkeypatch):
+async def test_cancel_after_reply_lookup_prevents_any_write(store, service, thread_revision, monkeypatch):
     flow, job, github, subject = thread_revision
 
     async def cancel(thread, marker):
-        ControlService(
-            database=store.database,
-        ).cancel(flow)
+        service.cancel(flow)
 
     monkeypatch.setattr(ReviewThread, "find_reply", cancel)
     with pytest.raises(ResultPending):

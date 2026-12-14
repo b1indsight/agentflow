@@ -23,8 +23,8 @@ from app.domain.flow_policy import ORIGIN_KINDS, FlowFact
 from app.domain.inference_models import InferenceSummary
 from app.domain.models import Flow
 from app.github.console import Observation
-from app.persistence.console import ConsoleStore, Cursor, resolve_snapshot
-from app.persistence.database import LIVE_FLOW_SQL, Repository, Row
+from app.persistence.console import ConsoleStore, Cursor, resolve_snapshot, slice_page
+from app.persistence.database import LIVE_FLOW_SQL, Repository, Row, required
 
 _FLOW_FACT_TITLES = {
     "created": "Flow 创建",
@@ -316,18 +316,17 @@ class ActivityStore(Repository):
         comparison = "<=" if backward else ">"
         boundary = f" AND ({order}){comparison}(%s,%s)" if position else ""
         sort = 'occurred_at DESC,key COLLATE "C" DESC' if backward else order
-        with self._db.connection() as connection:
-            count = connection.execute(
-                prefix + "SELECT count(*) AS n FROM latest WHERE parent_key IS NOT DISTINCT FROM %s",
+        with self._db.read_snapshot() as tx:
+            total = int(tx.scalar(
+                prefix + "SELECT count(*) FROM latest WHERE parent_key IS NOT DISTINCT FROM %s",
                 (flow_id, snapshot, parent),
-            ).fetchone()
-            assert count is not None
-            rows = connection.execute(
+            ))
+            rows = tx.all(
                 f"{prefix}SELECT {_SELECT} FROM latest current WHERE parent_key IS NOT DISTINCT FROM %s"
                 f"{boundary} ORDER BY {sort} LIMIT %s",
                 (flow_id, snapshot, head["created_at"], parent,
                  *((position.time, position.key) if position else ()), limit + 1),
-            ).fetchall()
+            )
 
         def encode(row: Row) -> str:
             return ActivityCursor(
@@ -349,7 +348,7 @@ class ActivityStore(Repository):
             previous_cursor=previous,
             items=[ActivityItem.model_validate(row) for row in rows],
             snapshot=snapshot,
-            total=count["n"],
+            total=total,
             has_more=more,
             next_cursor=next_cursor,
             sources=ConsoleStore(self._db).sources(flow_id),
@@ -389,27 +388,26 @@ class ActivityStore(Repository):
         if position and (position.flow != flow_id or position.versions != key):
             raise ConsoleFailure("cursor_invalid")
         snapshot = resolve_snapshot(head["activity_version"], snapshot, position.snapshot if position else None)
-        with self._db.connection() as connection:
-            count = connection.execute(
-                "SELECT count(*) AS n FROM console_activity WHERE flow_id=%s AND key=%s AND version<=%s",
+        with self._db.read_snapshot() as tx:
+            total = int(tx.scalar(
+                "SELECT count(*) FROM console_activity WHERE flow_id=%s AND key=%s AND version<=%s",
                 (flow_id, key, snapshot),
-            ).fetchone()
-            assert count is not None
-            rows = connection.execute(
+            ))
+            rows = tx.all(
                 f"SELECT {_SELECT} FROM console_activity current WHERE flow_id=%s AND key=%s"
                 " AND version>%s AND version<=%s ORDER BY version LIMIT %s",
                 (head["created_at"], flow_id, key, position.revision if position else 0, snapshot, limit + 1),
-            ).fetchall()
-        more = len(rows) > limit
+            )
+        page, more = slice_page(rows, limit)
         return ActivityPage(
-            items=[ActivityItem.model_validate(row) for row in rows[:limit]],
+            items=[ActivityItem.model_validate(row) for row in page],
             snapshot=snapshot,
-            total=count["n"],
+            total=total,
             has_more=more,
             sources=[],
             next_cursor=ActivityCursor(
-                flow=flow_id, snapshot=snapshot, time=rows[limit - 1]["occurred_at"],
-                key=key, parent=None, versions=key, revision=rows[limit - 1]["version"],
+                flow=flow_id, snapshot=snapshot, time=page[-1]["occurred_at"],
+                key=key, parent=None, versions=key, revision=page[-1]["version"],
             ).encode() if more else None,
         )
 
@@ -450,23 +448,22 @@ class ActivityStore(Repository):
 
     def _comparison(self, flow_id: int, key: str, version: int) -> tuple[str, int]:
         """Compare complete immutable text, with explicit CPU/input budgets, never a clipped diff."""
-        with self._db.connection() as connection:
-            current = connection.execute(
+        with self._db.read_snapshot() as tx:
+            current = tx.one(
                 f"SELECT left({_CURRENT_DISPLAY_BODY},65537) AS body,left(title,4097) AS title,{_PREVIOUS}"
                 " FROM console_activity current WHERE flow_id=%s AND key=%s AND version=%s",
                 (flow_id, key, version),
-            ).fetchone()
+            )
             if current is None:
                 raise ConsoleFailure("content_not_found", 404)
             previous = current["previous_version"]
             if previous is None:
                 raise ConsoleFailure("previous_version_not_found", 404)
-            old = connection.execute(
+            old = required(tx.one(
                 f"SELECT left({_display_body('')},65537) AS body,left(title,4097) AS title"
                 " FROM console_activity WHERE flow_id=%s AND key=%s AND version=%s",
                 (flow_id, key, previous),
-            ).fetchone()
-        assert old is not None
+            ))
         for item in (old, current):
             if len(item["body"]) > 65536 or len(item["title"]) > 4096:
                 raise ConsoleFailure("diff_too_large", 422)
@@ -545,10 +542,10 @@ class InferenceNoticeStore(Repository):
         position = NoticeCursor.decode(cursor) if cursor else None
         if position is not None and position.flow != flow_id:
             raise ConsoleFailure("cursor_invalid")
-        with self._db.connection() as connection:
-            head = connection.execute(
+        with self._db.read_snapshot() as tx:
+            head = tx.one(
                 "SELECT activity_version FROM console_flows WHERE flow_id=%s", (flow_id,),
-            ).fetchone()
+            )
             if head is None:
                 raise ConsoleFailure("flow_not_found", 404)
             snapshot = resolve_snapshot(head["activity_version"], snapshot, position.snapshot if position else None)
@@ -557,7 +554,7 @@ class InferenceNoticeStore(Repository):
             if position:
                 params.extend((position.time, position.key))
             params.append(limit + 1)
-            rows = connection.execute(
+            rows = tx.all(
                 "WITH current AS (SELECT DISTINCT ON (key) flow_id,key,metadata,occurred_at,updated_at"
                 " FROM console_activity WHERE flow_id=%s AND version<=%s"
                 " AND source='flow' AND kind='inference_exhausted' ORDER BY key,version DESC)"
@@ -570,9 +567,9 @@ class InferenceNoticeStore(Repository):
                 f" AND b.flow_id=current.flow_id WHERE TRUE{after}"
                 " ORDER BY current.updated_at DESC,current.key DESC LIMIT %s",
                 params,
-            ).fetchall()
-        more = len(rows) > limit
-        items = [_notice(row) for row in rows[:limit]]
+            )
+        page, more = slice_page(rows, limit)
+        items = [_notice(row) for row in page]
         return InferenceNoticePage(
             items=items, snapshot=snapshot, has_more=more,
             next_cursor=NoticeCursor(flow=flow_id, snapshot=snapshot, time=items[-1].updated_at,

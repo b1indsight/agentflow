@@ -9,6 +9,7 @@ from app.domain.models import ArchiveReason, DeliveryState, FlowState
 from app.persistence.activity import ActivityStore
 from app.persistence.console_sync import ConsoleSyncStore
 from app.persistence.store import Store
+from tests.flow_fixtures import sql_exec
 from tests.workspace_fixtures import register_worker
 
 
@@ -102,20 +103,18 @@ async def test_unlabel_and_stop_comment_cancel_active_flow(
     assert stopped.archive_reason is ArchiveReason.ABANDONED
 
 
-def test_late_pr_events_cannot_reach_history_or_replacement(router, store):
+def test_late_pr_events_cannot_reach_history_or_replacement(router, store, service):
     # PR conversation commands arrive as issue_comment. A missed PR lookup must
     # not be retried against an active Issue, even if its number would match.
     old = store.flows.create_flow("owner/repo", 7, 42)
     delivery = store.attempts.bind_delivery(old.required_attempt_id, old.initial_branch)
     delivery.pr_number, delivery.state = 17, DeliveryState.OPEN
     store.attempts.update_delivery(delivery)
-    ControlService(database=store.database).cancel(old)
-    with store.connection() as c:
-        c.execute("UPDATE flows SET history_only=true,is_issue_owner=false WHERE id=%s", (old.id,))
+    service.cancel(old)
+    sql_exec(store, "UPDATE flows SET history_only=true,is_issue_owner=false WHERE id=%s", (old.id,))
     current = store.flows.create_flow(old.repo, 7, 42)
     unrelated = store.flows.create_flow(old.repo, 17, 42)
-    with store.connection() as c:
-        c.execute("UPDATE console_sync SET pending=false,dirty=false")
+    sql_exec(store, "UPDATE console_sync SET pending=false,dirty=false")
     sync = ConsoleSyncStore(store.database)
     archived = ActivityStore(store.database)
     before = archived.page(old.id)

@@ -3,22 +3,18 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
 
 import httpx
 import pytest
-from githubkit import GitHub
 from githubkit.exception import RequestFailed
 from githubkit.response import Response
 from githubkit_schemas.latest.models import Issue as SDKIssue
 from pydantic import BaseModel, SecretStr, ValidationError
 
-from app.controler.config import ServerSettings
 from app.github import (
     GitHubApp,
     GitHubError,
     GitHubErrorKind,
-    Installation,
     Issue,
     PullRequest,
     PushCapability,
@@ -26,30 +22,25 @@ from app.github import (
 )
 from app.github import pull_requests as pr_api
 from app.github import repositories as repo_api
-
-
-class AsyncEndpoint:
-    def __init__(self, result: Any = None, error: Exception | None = None) -> None:
-        self.result = result
-        self.error = error
-        self.calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
-
-    async def __call__(self, *args: Any, **kwargs: Any) -> Any:
-        self.calls.append((args, kwargs))
-        if self.error is not None:
-            raise self.error
-        return self.result
-
-
-def install_client(monkeypatch, factory):
-    def client(installation, *, auto_retry=True):
-        return factory(installation.installation_id, auto_retry=auto_retry)
-
-    monkeypatch.setattr(Installation, "_client", client)
-
-
-def app_client(monkeypatch, factory):
-    monkeypatch.setattr(GitHubApp, "_client", lambda self, **kwargs: factory(**kwargs))
+from tests.github import (
+    AsyncEndpoint as AsyncEndpoint,  # noqa: PLC0414
+)
+from tests.github import (
+    app_client as app_client,  # noqa: PLC0414
+)
+from tests.github import (
+    github_settings as settings,
+)
+from tests.github import (
+    install_client as install_client,  # noqa: PLC0414
+)
+from tests.github import (
+    mock_sdk,
+    patch_sdk,
+)
+from tests.github import (
+    response as response,  # noqa: PLC0414
+)
 
 
 @pytest.mark.parametrize("identity", [
@@ -97,7 +88,7 @@ async def test_preparation_rate_limit_is_returned_without_sdk_sleep(tmp_path, mo
 
     def installation(installation_id, *, auto_retry):
         assert auto_retry is False
-        return GitHub("test-token", auto_retry=auto_retry, async_transport=httpx.MockTransport(limited))
+        return mock_sdk(limited, auto_retry=auto_retry)
 
     install_client(monkeypatch, installation)
     identity = app.installation(42)
@@ -186,21 +177,6 @@ async def test_inline_comments_preserve_bodies_and_page_requests(tmp_path, monke
     ]
     assert len(result) == 11
     assert all(len(item.body) == 5000 for item in result)
-
-
-def response(data: Any) -> SimpleNamespace:
-    return SimpleNamespace(parsed_data=data)
-
-
-def settings(tmp_path: Path) -> ServerSettings:
-    key = tmp_path / "app.pem"
-    key.write_text("test-private-key")
-    return ServerSettings(
-        database_url="postgresql://localhost/agentflow",
-        worker_tokens={"worker-1": SecretStr("secret")},
-        github_app_id=123,
-        github_private_key_path=key,
-    )
 
 
 def test_push_capability_never_represents_or_serializes_secret() -> None:
@@ -346,8 +322,7 @@ async def test_full_pr_read_preserves_merge_sha_even_when_sdk_schema_omits_it(tm
         assert request.method == "GET" and request.url.path == "/repos/octo/repo/pulls/17"
         return httpx.Response(200, json=payload)
 
-    sdk = GitHub("test-token", auto_retry=None, async_transport=httpx.MockTransport(handler))
-    install_client(monkeypatch, lambda _, **kwargs: sdk)
+    patch_sdk(monkeypatch, handler)
     repo = Repository(GitHubApp(settings(tmp_path)).installation(42), "octo/repo")
     pr = PullRequest(repo, 17)
     observed = await pr.refetch()
@@ -465,10 +440,7 @@ async def test_creates_repository_scoped_contents_push_capability(
     github = GitHubApp(settings(tmp_path))
     app_client(monkeypatch, lambda **kwargs: client)
     # Job preparation uses fresh clones; SDK namespaces only weakly reference their client.
-    transport = httpx.MockTransport(lambda _: httpx.Response(200, json=bot))
-    install_client(monkeypatch, lambda _, **kwargs: GitHub(
-        "test-token", auto_retry=False, async_transport=transport,
-    ))
+    patch_sdk(monkeypatch, lambda _: httpx.Response(200, json=bot), auto_retry=False)
 
     if not accepted:
         with pytest.raises(GitHubError) as caught:
@@ -698,9 +670,8 @@ async def test_maps_real_githubkit_transport_wrappers_as_transient(
     def fail(request: httpx.Request) -> httpx.Response:
         raise transport_error("GitHub transport unavailable", request=request)
 
-    client = GitHub("test-token", async_transport=httpx.MockTransport(fail))
     github = GitHubApp(settings(tmp_path))
-    install_client(monkeypatch, lambda installation_id, **kwargs: client)
+    patch_sdk(monkeypatch, fail)
 
     with pytest.raises(GitHubError) as captured:
         await Issue(Repository(github.installation(42), "octo/repo"), 7).refetch()

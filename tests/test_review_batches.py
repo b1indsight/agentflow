@@ -8,7 +8,6 @@ from unittest.mock import AsyncMock
 import pytest
 
 from app.controler.events.router import EventRouter
-from app.controler.workflow.service import ControlService
 from app.domain.context_models import ReviewContext
 from app.domain.flow_policy import FlowEvent
 from app.domain.judge_models import JudgeDecision
@@ -26,7 +25,7 @@ from app.github import PullRequest
 from app.persistence.jobs import JobStore
 from app.persistence.reviews import ReviewStore
 from app.persistence.store import Store
-from tests.flow_fixtures import apply_flow_event
+from tests.flow_fixtures import apply_flow_event, sql_all, sql_exec
 from tests.github import RecordingGitHub
 from tests.review_memory import feedback_threads, judge_decision, review_context
 from tests.test_coordinator import coordinator
@@ -87,10 +86,9 @@ def claim(store, clock):
 def test_legacy_frozen_context_keeps_digest_and_completed_decision(store, review_flow, legacy_column):
     # Old snapshots lack task_content. Adding a serialized null would invalidate saved decisions.
     if legacy_column:
-        with store.connection() as connection:
-            connection.execute(
-                "ALTER TABLE review_batches ADD COLUMN answer_dispatched BOOLEAN NOT NULL DEFAULT FALSE"
-            )
+        sql_exec(store, 
+            "ALTER TABLE review_batches ADD COLUMN answer_dispatched BOOLEAN NOT NULL DEFAULT FALSE"
+        )
     flow, clock = review_flow
     ingest(store, flow, feedback(clock))
     batch = batch_for(store, claim(store, clock)[0])
@@ -296,14 +294,12 @@ def test_empty_request_changes_waits_for_inline_then_bypasses_judge(store, revie
     assert "Add a bound" in jobs[0].payload["instruction"]
 
 
-def test_cancel_retires_buffer_and_batch_atomically(store, review_flow):
+def test_cancel_retires_buffer_and_batch_atomically(store, service, review_flow):
     flow, clock = review_flow
     ingest(store, flow, feedback(clock))
     batch = batch_for(store, claim(store, clock)[0])
     ingest(store, flow, feedback(clock, 102), "next")
-    ControlService(
-        database=store.database,
-    ).cancel(flow)
+    service.cancel(flow)
     assert store.reviews.get_batch(batch.id).state is BatchState.CANCELLED
     assert claim(store, clock) == []
 
@@ -317,7 +313,7 @@ def test_cancel_retires_buffer_and_batch_atomically(store, review_flow):
     ],
 )
 async def test_bot_mentions_always_enter_triage(
-    store, review_flow, event_type, item_key, container, action,
+    store, service, review_flow, event_type, item_key, container, action,
 ):
     _, clock = review_flow
     body = "@agentflow[bot] add a bound"
@@ -328,9 +324,7 @@ async def test_bot_mentions_always_enter_triage(
         submit_grace_seconds=15,
     )
     router = EventRouter(
-        ControlService(
-            database=store.database,
-        ),
+        service,
         settings,
         bot_login="agentflow[bot]",
         database=store.database,
@@ -371,7 +365,7 @@ async def test_bot_mentions_always_enter_triage(
     ],
 )
 async def test_review_actions_have_explicit_dispatch_semantics(
-    store,
+    store, service,
     review_flow,
     state,
     action,
@@ -386,9 +380,7 @@ async def test_review_actions_have_explicit_dispatch_semantics(
         submit_grace_seconds=15,
     )
     router = EventRouter(
-        ControlService(
-            database=store.database,
-        ),
+        service,
         settings,
         bot_login="agentflow[bot]",
         database=store.database,
@@ -414,7 +406,7 @@ async def test_review_actions_have_explicit_dispatch_semantics(
     assert [j.trigger if isinstance(j, ReviewBatch) else j.kind for j in jobs] == ([] if expected is None else [expected])
 
 
-def test_blocked_batch_retry_preserves_frozen_feedback_without_dispatching(store, review_flow):
+def test_blocked_batch_retry_preserves_frozen_feedback_without_dispatching(store, service, review_flow):
     flow, clock = review_flow
     ingest(store, flow, feedback(clock, signal="request_changes"))
     job = claim(store, clock)[0]
@@ -424,9 +416,7 @@ def test_blocked_batch_retry_preserves_frozen_feedback_without_dispatching(store
         tx.assignments.retire_queued_work(flow.id)
     assert store.reviews.get_batch(batch_for(store, job).id).state is BatchState.CANCELLED
     assert settle(store) == []
-    ControlService(
-        database=store.database,
-    ).retry(flow)
+    service.retry(flow)
     replacement = store.jobs.list_jobs(flow.id)[-1]
     assert replacement.id != job.id
     assert batch_for(store, replacement).state is BatchState.READY
@@ -475,7 +465,7 @@ async def test_revise_confidence_boundary(
 
 @pytest.mark.parametrize("change", ["cancel", "closed", "head"])
 async def test_answer_rechecks_lifecycle_and_remote_head_before_queueing(
-    store, review_flow, change, recording_resources, monkeypatch,
+    store, service, review_flow, change, recording_resources, monkeypatch,
 ):
     read = PullRequest.refetch
     changed = False
@@ -500,9 +490,7 @@ async def test_answer_rechecks_lifecycle_and_remote_head_before_queueing(
         nonlocal changed
         changed = True
         if change == "cancel":
-            ControlService(
-                database=store.database,
-            ).cancel(flow)
+            service.cancel(flow)
 
     await run_triage(store, flow, job, TriageVerdict(verdict=Verdict.ANSWER, instruction="Explain the bound"),
                      github=github, before_apply=change_state)
@@ -528,22 +516,18 @@ async def test_ignore_consumes_frozen_input_once_and_leaves_newer_version(store,
 
 @pytest.mark.parametrize("outcome", [BatchState.COMPLETED, BatchState.WAITING])
 def test_retry_after_successful_replacement_does_not_select_historical_failure(
-    store, review_flow, outcome,
+    store, service, review_flow, outcome,
 ):
     flow, clock = review_flow
     ingest(store, flow, feedback(clock, signal="request_changes"))
     original = claim(store, clock)[0]
-    service = ControlService(
-        database=store.database,
-    )
     flow = apply_flow_event(store, flow, FlowEvent.RESULT_FAILED)
     store.assignments.retire_queued_work(flow.id)
     service.retry(flow)
     replacement = store.jobs.list_jobs(flow.id)[-1]
     batch = batch_for(store, replacement)
     store.reviews.complete(batch.id, outcome, [])
-    with store.connection() as connection:
-        connection.execute("UPDATE jobs SET state='done' WHERE id=%s", (replacement.id,))
+    sql_exec(store, "UPDATE jobs SET state='done' WHERE id=%s", (replacement.id,))
 
     # A new round must not resurrect the old failure whose owner was replaced.
     service.cancel(flow)
@@ -565,8 +549,7 @@ async def test_new_question_does_not_inherit_historical_clarifications(store, re
     ))
     # Simulate an existing waiting row written before the column was retired.
     old_id = batch_for(store, job).id
-    with store.connection() as connection:
-        connection.execute("UPDATE review_batches SET open_points='[\"Approve snapshot cleanup?\"]' WHERE id=%s", (old_id,))
+    sql_exec(store, "UPDATE review_batches SET open_points='[\"Approve snapshot cleanup?\"]' WHERE id=%s", (old_id,))
     ingest(store, flow, feedback(clock, 102, body="Please explain it."), "reply")
     job = claim(store, clock)[0]
     _, github, _ = await run_triage(store, flow, job, TriageVerdict(
@@ -575,9 +558,8 @@ async def test_new_question_does_not_inherit_historical_clarifications(store, re
     batch = batch_for(store, job)
     assert "Approve snapshot cleanup?" not in batch.context.model_dump_json()
     assert "Please explain it." in batch.context.model_dump_json()
-    with store.connection() as connection:
-        rows = connection.execute("SELECT open_points FROM review_batches WHERE id IN (%s,%s) ORDER BY id",
-                                  (old_id, batch.id)).fetchall()
+    rows = sql_all(store, "SELECT open_points FROM review_batches WHERE id IN (%s,%s) ORDER BY id",
+                              (old_id, batch.id))
     assert [row["open_points"] for row in rows] == [["Approve snapshot cleanup?"], []]
     assert batch.decision.verdict.instruction == "Explain the configured retry limit."
     task, = store.jobs.list_jobs(flow.id)
@@ -590,7 +572,7 @@ async def test_new_question_does_not_inherit_historical_clarifications(store, re
 
 @pytest.mark.parametrize("approval_id", [101, 102])
 async def test_approval_invalidates_body_without_waking_waiting_feedback(
-    store, review_flow, approval_id,
+    store, service, review_flow, approval_id,
 ):
     flow, clock = review_flow
     ingest(store, flow, feedback(clock, kind=ReviewItemKind.REVIEW_BODY))
@@ -598,9 +580,7 @@ async def test_approval_invalidates_body_without_waking_waiting_feedback(
     batch = batch_for(store, claim(store, clock)[0])
     store.reviews.complete(batch.id, BatchState.WAITING, [])
     router = EventRouter(
-        ControlService(
-            database=store.database,
-        ),
+        service,
         SimpleNamespace(
             allowlist=["alice"],
             trigger_label="flow",

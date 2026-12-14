@@ -8,11 +8,11 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated
+from typing import TYPE_CHECKING, Annotated, Any
 
 import typer
 import uvicorn
@@ -338,75 +338,61 @@ def flow_show(flow_id: int) -> None:
                     )
 
 
-@flow_app.command("cancel")
-def flow_cancel(flow_id: int) -> None:
+def _run_flow_action(flow_id: int, action: Callable[[Any, Any, Any], Any], *, catch_value_error: bool = False) -> Any:
     from app.controler.workflow.service import ControlService
 
     with _store() as store:
-        f = store.flows.get_flow(flow_id)
-        if not f:
+        flow = store.flows.get_flow(flow_id)
+        if flow is None:
             raise typer.Exit(1)
-        ControlService(
-            database=store.database,
-        ).cancel(f)
-        waiting = store.stops.has_pending(flow_id)
+        service = ControlService(database=store.database)
+        try:
+            return action(store, service, flow)
+        except ValueError as error:
+            if not catch_value_error:
+                raise
+            typer.echo(f"{error}; refresh with flow show {flow_id}", err=True)
+            raise typer.Exit(1) from None
+
+
+@flow_app.command("cancel")
+def flow_cancel(flow_id: int) -> None:
+    def run(store: Any, service: Any, flow: Any) -> bool:
+        service.cancel(flow)
+        return bool(store.stops.has_pending(flow_id))
+
+    waiting = _run_flow_action(flow_id, run)
     typer.echo(f"flow {flow_id}: cancellation requested; stop_pending={waiting}")
 
 
 @flow_app.command("retry")
 def flow_retry(flow_id: int) -> None:
     """重试失败任务，或补发已核验修订中被明确拒绝的 GitHub 通知。"""
-    from app.controler.workflow.service import ControlService
-
-    with _store() as store:
-        f = store.flows.get_flow(flow_id)
-        if not f:
-            raise typer.Exit(1)
-        ControlService(
-            database=store.database,
-        ).retry(f)
+    _run_flow_action(flow_id, lambda _s, service, flow: service.retry(flow))
     typer.echo(f"retry requested for flow {flow_id}")
 
 
 @flow_app.command("finish")
-def flow_finish(
-    flow_id: int,
-    reason: ArchiveReason,
-    summary: str = typer.Option(""),
-) -> None:
+def flow_finish(flow_id: int, reason: ArchiveReason, summary: str = typer.Option("")) -> None:
     """结束 Flow；无 PR 的成功调查必须提供结论。"""
-    from app.controler.workflow.service import ControlService
-
-    with _store() as store:
-        flow = store.flows.get_flow(flow_id)
-        if flow is None:
-            raise typer.Exit(1)
-        try:
-            ControlService(database=store.database).finish(
-                flow, reason=reason, summary=summary, expected_attempt_id=flow.required_attempt_id
-            )
-        except ValueError as error:
-            typer.echo(f"{error}; refresh with flow show {flow_id}", err=True)
-            raise typer.Exit(1) from None
+    _run_flow_action(
+        flow_id,
+        lambda _s, service, flow: service.finish(
+            flow, reason=reason, summary=summary, expected_attempt_id=flow.required_attempt_id,
+        ),
+        catch_value_error=True,
+    )
     typer.echo(f"finalization requested for flow {flow_id}")
 
 
 @flow_app.command("resume")
 def flow_resume(flow_id: int) -> None:
     """在已归档的 Flow 上重新开工。"""
-    from app.controler.workflow.service import ControlService
-
-    with _store() as store:
-        flow = store.flows.get_flow(flow_id)
-        if flow is None:
-            raise typer.Exit(1)
-        try:
-            ControlService(database=store.database).resume(
-                flow, expected_attempt_id=flow.required_attempt_id
-            )
-        except ValueError as error:
-            typer.echo(f"{error}; refresh with flow show {flow_id}", err=True)
-            raise typer.Exit(1) from None
+    _run_flow_action(
+        flow_id,
+        lambda _s, service, flow: service.resume(flow, expected_attempt_id=flow.required_attempt_id),
+        catch_value_error=True,
+    )
     typer.echo(f"flow {flow_id}: queued")
 
 

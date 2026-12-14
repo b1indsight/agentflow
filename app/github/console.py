@@ -20,6 +20,7 @@ from urllib.parse import urlsplit
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
 from app.github.errors import GitHubError, GitHubErrorKind, translate_errors
+from app.github.pagination import next_cursor
 from app.github.repositories import Repository
 
 
@@ -284,37 +285,55 @@ _REPLIES = """query($id:ID!,$limit:Int!,$cursor:String) { node(id:$id) {
  pageInfo { hasNextPage endCursor } } } } }"""
 
 
+async def _graphql_connection(
+    repo: Repository,
+    pr: int,
+    query: str,
+    variables: dict[str, Any],
+    *,
+    by_node: bool,
+    connection_key: str,
+    partial_error: str,
+    foreign_error: str,
+    native: str | None,
+) -> tuple[dict[str, Any], list[dict[str, Any]], str | None]:
+    client = repo.installation._client(auto_retry=False)
+    data = await client.async_graphql(query, variables)
+    if data.get("errors"):
+        raise ValueError(partial_error)
+    target = data["node"] if by_node else data["repository"]["pullRequest"]
+    if by_node:
+        _require_same_pr(target, repo, pr, foreign_error)
+    connection = target[connection_key]
+    return target, connection["nodes"], next_cursor(connection, native)
+
+
+def _require_same_pr(node: dict[str, Any], repo: Repository, pr: int, error: str) -> None:
+    if (
+        node["pullRequest"]["number"] != pr
+        or node["pullRequest"]["repository"]["nameWithOwner"].casefold()
+        != repo.full_name.casefold()
+    ):
+        raise ValueError(error)
+
+
 async def _threads(
     repo: Repository, pr: int, source: str, native: str | None, limit: int
 ) -> tuple[list[Observation], str | None, list[str]]:
-    client = repo.installation._client(auto_retry=False)
     thread = source.partition(":")[2] if ":" in source else None
-    data = await client.async_graphql(
+    target, nodes, following = await _graphql_connection(
+        repo,
+        pr,
         _REPLIES if thread else _THREADS,
         {"id": thread, "limit": min(limit, 2), "cursor": native}
         if thread
-        else {
-            "owner": repo.owner,
-            "name": repo.name,
-            "number": pr,
-            "limit": limit,
-            "cursor": native,
-        },
+        else {"owner": repo.owner, "name": repo.name, "number": pr, "limit": limit, "cursor": native},
+        by_node=bool(thread),
+        connection_key="comments" if thread else "reviewThreads",
+        partial_error="partial thread query",
+        foreign_error="foreign review thread",
+        native=native,
     )
-    if data.get("errors"):
-        raise ValueError("partial thread query")
-    target = data["node"] if thread else data["repository"]["pullRequest"]
-    if thread and (
-        target["pullRequest"]["number"] != pr
-        or target["pullRequest"]["repository"]["nameWithOwner"].casefold()
-        != repo.full_name.casefold()
-    ):
-        raise ValueError("foreign review thread")
-    connection = target["comments" if thread else "reviewThreads"]
-    info, nodes = connection["pageInfo"], connection["nodes"]
-    following = info["endCursor"] if info["hasNextPage"] else None
-    if info["hasNextPage"] and (not following or following == native):
-        raise ValueError("thread cursor did not advance")
     items, children = [], []
     for node in nodes:
         if thread:
@@ -337,12 +356,7 @@ async def _threads(
             if node.get("fullDatabaseId"):
                 children.append(f"inline.reactions:{node['fullDatabaseId']}")
         else:
-            if (
-                node["pullRequest"]["number"] != pr
-                or node["pullRequest"]["repository"]["nameWithOwner"].casefold()
-                != repo.full_name.casefold()
-            ):
-                raise ValueError("foreign review thread")
+            _require_same_pr(node, repo, pr, "foreign review thread")
             first = node["comments"]["nodes"][0]
             item = Observation(
                 key=f"github:{repo.full_name.casefold()}:thread:{node['id']}",
@@ -379,35 +393,21 @@ async def _reviews(
     repo: Repository, pr: int, source: str, native: str | None, limit: int
 ) -> tuple[list[Observation], str | None, list[str]]:
     identity = source.partition(":")[2]
-    client = repo.installation._client(auto_retry=False)
-    data = await client.async_graphql(
+    _, nodes, following = await _graphql_connection(
+        repo,
+        pr,
         _REVIEW_REACTIONS if identity else _REVIEWS,
         {"id": identity, "limit": limit, "cursor": native}
         if identity
-        else {
-            "owner": repo.owner,
-            "name": repo.name,
-            "number": pr,
-            "limit": min(limit, 2),
-            "cursor": native,
-        },
+        else {"owner": repo.owner, "name": repo.name, "number": pr, "limit": min(limit, 2), "cursor": native},
+        by_node=bool(identity),
+        connection_key="reactions" if identity else "reviews",
+        partial_error="partial review connection",
+        foreign_error="foreign review",
+        native=native,
     )
-    if data.get("errors"):
-        raise ValueError("partial review connection")
-    target = data["node"] if identity else data["repository"]["pullRequest"]
-    if identity and (
-        target["pullRequest"]["number"] != pr
-        or target["pullRequest"]["repository"]["nameWithOwner"].casefold()
-        != repo.full_name.casefold()
-    ):
-        raise ValueError("foreign review")
-    connection = target["reactions" if identity else "reviews"]
-    info = connection["pageInfo"]
-    following = info["endCursor"] if info["hasNextPage"] else None
-    if info["hasNextPage"] and (not following or following == native):
-        raise ValueError("nonadvancing review cursor")
     items, children = [], []
-    for node in connection["nodes"]:
+    for node in nodes:
         if identity:
             native_node = {
                 "id": node["id"],
@@ -528,7 +528,7 @@ async def read_source(
             number = pr_number if source.startswith("pr.") or issue_number is None else issue_number
             if number is None:
                 raise ValueError("missing Issue or PR")
-            kind, parent = "", None
+            kind = ""
             if source.endswith("description"):
                 response = await client.rest.issues.async_get(owner, name, number)
                 nodes = [response.parsed_data.model_dump(mode="json")]
@@ -614,15 +614,12 @@ async def read_source(
                     }
                 if kind == "comment":
                     children.append(f"comment.reactions:{node['id']}")
-                if kind == "review" and not node.get("submitted_at"):
-                    limitations.append("pending_review_timestamp_unavailable")
-                    continue
                 if not (
                     node.get("created_at") or node.get("submitted_at") or node.get("started_at")
                 ):
                     limitations.append("source_event_timestamp_unavailable")
                     continue
-                item = _object(repo.full_name, source, kind, node, parent=parent)
+                item = _object(repo.full_name, source, kind, node)
                 items.append(item)
     if "reactions" in source:
         limitations.append("reaction_removals_have_no_webhook_or_revision_clock")

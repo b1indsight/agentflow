@@ -6,14 +6,13 @@ import pytest
 
 from app.contracts.protocol import ExecutionStopped, Failed
 from app.contracts.receipts import decode_result_inbox
-from app.controler.workflow.service import ControlService
 from app.domain.models import FlowState, JobKind, JobState
 from tests.flow_fixtures import enqueue_job
 from tests.workspace_fixtures import register_worker, report_settled
 
 
 @pytest.mark.parametrize("race", [None, "started", "result", "stop", "epoch", "lease", "binding"])
-def test_assignment_rejection_preserves_competing_evidence(store, race):
+def test_assignment_rejection_preserves_competing_evidence(store, service, race):
     flow = store.flows.create_flow("owner/repo", 1, 1)
     attempt = store.attempts.get_current_attempt(flow)
     assert attempt is not None
@@ -32,13 +31,13 @@ def test_assignment_rejection_preserves_competing_evidence(store, race):
             Failed(job_id=job.id, assignment_token="token", error="original"),
         )
     elif race == "stop":
-        ControlService(database=store.database).cancel(flow)
+        service.cancel(flow)
     elif race == "epoch":
         register_worker(store, "worker", repo=flow.repo, epoch="replacement")
     elif race == "lease":
         store._db._clock = lambda: job.created_at + timedelta(days=1)
     elif race == "binding":
-        ControlService(database=store.database).cancel(flow)
+        service.cancel(flow)
         stop = store.stops.pending("worker")
         assert store.stops.confirm(
             "worker",
@@ -70,6 +69,6 @@ def test_assignment_rejection_preserves_competing_evidence(store, race):
         # Explicit validation refusal created no local journal to ACK or stop.
         assert store.jobs.complete_persisted_result(job.id, JobState.FAILED)
         assert all(w.current_job_id is None for w in store.workers.list_workspaces("worker"))
-        ControlService(database=store.database).cancel(flow)
+        service.cancel(flow)
         assert store.stops.pending_for_worker("worker") == []
         assert store.flows.get_flow(flow.id).state is FlowState.ARCHIVED

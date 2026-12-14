@@ -7,7 +7,7 @@ from typing import Annotated, Any
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, TypeAdapter
 
-from app.github._fields import unobserved_field
+from app.github._fields import ObservedResource, unobserved_field
 from app.github._names import split_repo
 from app.github.apps import Installation
 from app.github.errors import GitHubError, GitHubErrorKind, translate_errors
@@ -43,10 +43,10 @@ def normalize_branch(branch: str) -> str:
     return normalized
 
 
-class Repository(BaseModel):
+class Repository(ObservedResource):
     """Bind locally; use ``fetch_repository(installation, 'owner/name')`` to read metadata."""
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    _unobserved_message = "{name} has not been observed; call fetch_repository()"
     full_name: str
     default_branch: Annotated[str, unobserved_field()]
     archived: Annotated[bool, unobserved_field()]
@@ -63,12 +63,6 @@ class Repository(BaseModel):
         super().__init__(**facts)
         split_repo(self.full_name)
         self._installation = installation
-
-    def __getattribute__(self, name: str) -> Any:
-        if (name in type(self).model_fields
-                and name not in object.__getattribute__(self, "__pydantic_fields_set__")):
-            raise AttributeError(f"{name} has not been observed; call fetch_repository()")
-        return super().__getattribute__(name)
 
     @property
     def installation(self) -> Installation:

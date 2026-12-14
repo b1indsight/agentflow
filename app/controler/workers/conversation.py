@@ -10,8 +10,7 @@ import json
 from pydantic import ValidationError
 
 from app.communication.gateway import Gateway
-from app.communication.requests import ReplyRejected, request_reply
-from app.communication.session import Session, SessionClosed
+from app.communication.requests import BoundedQueryBroker
 from app.contracts.conversation import (
     ConversationFailure,
     ConversationItem,
@@ -24,11 +23,9 @@ from app.contracts.protocol import (
     ConversationQuery,
     ConversationResult,
     HistoryArguments,
-    ServerMessage,
     ServerMessageUnion,
     WorkerMessageUnion,
     call_header,
-    message_header,
 )
 from app.controler.workflow.service import FlowReadOnly
 from app.domain.models import Attempt
@@ -36,49 +33,19 @@ from app.persistence.database import Database
 from app.persistence.flows import AttemptStore, FlowStore
 
 
-class ConversationBroker:
+class ConversationBroker(BoundedQueryBroker[ConversationFailure]):
     """Own bounded HTTP query waiters; Dispatcher correlates replies on their originating connection."""
 
     def __init__(self, peers: Gateway[WorkerMessageUnion, ServerMessageUnion]) -> None:
         # Amp export allows 20s, followed by up to 9s of descendant/process cleanup.
-        self.timeout = 30.0
-        self._peers = peers
-        self._inflight: dict[Session[WorkerMessageUnion, ServerMessageUnion], int] = {}
+        super().__init__(peers, error_type=ConversationFailure, timeout=30.0)
 
-    async def query(
-        self,
-        worker_id: str,
-        query: HistoryQuery,
-    ) -> HistoryPage:
-        registration = self._peers.get(worker_id)
-        if registration is None or registration.session.epoch is None:
-            raise ConversationFailure("worker_unavailable")
-        session = registration.session
-        if sum(self._inflight.values()) >= 64 or self._inflight.get(session, 0) >= 4:
-            raise ConversationFailure("query_busy")
+    async def query(self, worker_id: str, query: HistoryQuery) -> HistoryPage:
         request = ConversationQuery(
-            **call_header(),
-            method="worker.history",
-            arguments=HistoryArguments(**query.model_dump()),
+            **call_header(), method="worker.history", arguments=HistoryArguments(**query.model_dump()),
         )
-        self._inflight[session] = self._inflight.get(session, 0) + 1
-        try:
-            response, message = await request_reply(
-                registration, request, ConversationResult,
-                ServerMessage(**message_header(session.epoch), control=None, payload=[request]),
-                timeout=self.timeout,
-            )
-            return self._validated(request, response, message)
-        except TimeoutError as exc:
-            raise ConversationFailure("query_timeout") from exc
-        except SessionClosed as exc:
-            raise ConversationFailure("worker_unavailable") from exc
-        except ReplyRejected as exc:
-            raise ConversationFailure("invalid_response") from exc
-        finally:
-            self._inflight[session] -= 1
-            if not self._inflight[session]:
-                del self._inflight[session]
+        response, message = await self.request(worker_id, request, ConversationResult)
+        return self._validated(request, response, message)
 
     def _validated(
         self,

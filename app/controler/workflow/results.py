@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from datetime import datetime, timedelta
 
 from loguru import logger
@@ -28,6 +29,7 @@ from app.contracts.result_models import (
 )
 from app.contracts.turn_content import coding_failure_status
 from app.controler.config import ServerSettings
+from app.controler.tasks import drain_bounded
 from app.controler.workflow.archive import archive_plan, merge_notice_plan, verify_archive
 from app.controler.workflow.attempts import AttemptService
 from app.controler.workflow.effects import ResultEffects
@@ -118,12 +120,9 @@ class ResultApplication:
         effects: ResultEffects,
     ) -> None:
         self.database = database
-        self.attempts = AttemptStore(database)
         self.flows = FlowStore(database)
         self.jobs = JobStore(database)
         self.result_store = ResultStore(database)
-        self.reviews = ReviewStore(database)
-        self.inference = InferenceStore(database)
         self.github = github
         self.effects = effects
         self.settings = settings
@@ -180,8 +179,8 @@ class ResultApplication:
         except ValueError:
             failure = InferenceFailure(code="invalid_response")
         with self.database.transaction() as tx:
-            applied = self.inference.using(tx).complete_inference_result(job.id, failure=failure)
-            current = self.jobs.using(tx).get_job(job.id)
+            applied = InferenceStore(tx).complete_inference_result(job.id, failure=failure)
+            current = JobStore(tx).get_job(job.id)
             assert current is not None
         if applied and current.state in (JobState.DONE, JobState.FAILED):
             emit_hook(self.plugins, "on_job_finished", job=current, state=current.state, flow=None)
@@ -201,21 +200,14 @@ class ResultApplication:
             self._recovery_cursor = jobs[-1].id if jobs else 0
             if len(jobs) < batch_size or self._recovery_cursor >= self._recovery_ceiling:
                 self._recovery_cursor = self._recovery_ceiling = 0
-            pending = iter(jobs)
+            async def recover(job: Job) -> None:
+                with contextlib.suppress(ResultPending):
+                    await self.apply(job.id)
 
-            async def drain() -> None:
-                # next() does not yield: each job belongs to exactly one pool task.
-                for job in pending:
-                    try:
-                        await self.apply(job.id)
-                    except ResultPending:
-                        continue
-                    except Exception:  # noqa: BLE001 -- one corrupt result must not stop the recovery pool
-                        logger.exception("persisted result recovery failed for job {}", job.id)
-
-            async with asyncio.TaskGroup() as group:
-                for _ in range(min(concurrency, len(jobs))):
-                    group.create_task(drain())
+            await drain_bounded(
+                jobs, concurrency, recover,
+                on_error=lambda job: logger.exception("persisted result recovery failed for job {}", job.id),
+            )
 
     async def _apply(self, job_id: int) -> JobState:
         """Resume result intent and commit completion while the caller holds the job lock."""
@@ -223,12 +215,11 @@ class ResultApplication:
         if job is None:
             raise ValueError(f"job {job_id} disappeared")
         revision_error = await verify_revision_result(
-            job, github=self.github, database=self.database, flows=self.flows,
-            attempts=self.attempts, result_store=self.result_store,
+            job, github=self.github, database=self.database,
         )
         with self.flows.locked(job.required_flow_id) as context:
             tx = context.database
-            result_store_tx = self.result_store.using(tx)
+            result_store_tx = ResultStore(tx)
             flow = context.flow
             current = tx.lock_job(job_id)
             if current is None or flow is None:
@@ -264,7 +255,7 @@ class ResultApplication:
         if (job.kind is JobKind.ASK and plan.state is JobState.DONE and failure is None
                 and flow.accepts(JobKind.CODING) and flow.current_attempt_id == job.attempt_id):
             ask_result = _ask_result(job)
-            ask_existing_delivery = self.attempts.get_delivery(flow.id)
+            ask_existing_delivery = AttemptStore(self.database).get_delivery(flow.id)
             if ask_existing_delivery is None:
                 if ask_result is None or not is_valid_flow_title(ask_result.title) or not is_valid_branch_slug(ask_result.branch_slug):
                     failure = "invalid ask naming result"
@@ -295,8 +286,6 @@ class ResultApplication:
             # explicit retry repairs only GitHub without another worker run.
             with self.flows.locked(plan.flow_id) as context:
                 tx = context.database
-                attempts_tx = self.attempts.using(tx)
-                jobs_tx = self.jobs.using(tx)
                 flow = context.flow
                 current = tx.lock_job(job_id)
                 pending = (
@@ -305,22 +294,22 @@ class ResultApplication:
                     and flow.current_attempt_id == plan.attempt_id
                     and current.result_applied_at is None
                     and not (
-                        (delivery := attempts_tx.get_delivery(plan.flow_id)) is not None
+                        (delivery := AttemptStore(tx).get_delivery(plan.flow_id)) is not None
                         and delivery.supersedes(current.kind)
                     )
                 )
                 if pending:
-                    jobs_tx.set_job_error(job_id, failure)
+                    JobStore(tx).set_job_error(job_id, failure)
                     assert flow is not None
-                    self.flows.using(tx).transition(flow, FlowEvent.RESULT_FAILED)
+                    FlowStore(tx).transition(flow, FlowEvent.RESULT_FAILED)
             if pending:
                 emit_hook(self.plugins, "on_flow_state", flow=flow)
                 raise ResultPending(failure)
         with self.flows.locked(plan.flow_id) as context:
             tx = context.database
-            attempts_tx = self.attempts.using(tx)
-            jobs_tx = self.jobs.using(tx)
-            result_store_tx = self.result_store.using(tx)
+            attempts_tx = AttemptStore(tx)
+            jobs_tx = JobStore(tx)
+            result_store_tx = ResultStore(tx)
             flow = context.flow
             current = tx.lock_job(job_id)
             if flow is None or current is None:
@@ -365,11 +354,11 @@ class ResultApplication:
                                 if delivery is None:
                                     assert ask_result is not None and isinstance(ask_result.title, str)
                                     assert isinstance(ask_branch, str)
-                                    self.flows.using(followup_tx).set_title(flow.id, current.id, ask_result.title.strip())
+                                    FlowStore(followup_tx).set_title(flow.id, current.id, ask_result.title.strip())
                                     target_branch = ask_branch
                                 else:
                                     target_branch = delivery.branch
-                                initial = self.jobs.using(followup_tx).latest_initial(flow.required_attempt_id)
+                                initial = JobStore(followup_tx).latest_initial(flow.required_attempt_id)
                                 if initial is None or initial.state is not JobState.DONE:
                                     raise ValueError("Ask requires completed workspace initialization")
                                 saved_issue = (current.payload or {}).get("issue_content")
@@ -388,11 +377,12 @@ class ResultApplication:
                 raise ResultPending("result has not reached its atomic completion boundary")
             if state is JobState.FAILED and current.kind in {JobKind.INITIAL, JobKind.ASK, JobKind.CODING}:
                 ActivityStore(tx).append(flow.id, _coding_failure(current, tx.now()))
+            flows_tx = FlowStore(tx)
             if current.attempt_id == flow.current_attempt_id:
                 # Even a failed INITIAL retains its checkout. Explicit finalization
                 # must confirm stop/reclamation before releasing the binding.
-                self.flows.using(tx).try_archive(flow.id)
-            flow = self.flows.using(tx).get_flow(flow.id) or flow
+                flows_tx.try_archive(flow.id)
+            flow = flows_tx.get_flow(flow.id) or flow
         emit_hook(self.plugins, "on_job_finished", job=current, state=state, flow=flow)
         if not retired:
             self._after_commit(flow, current, plan, state)
@@ -402,10 +392,6 @@ class ResultApplication:
         self, tx: Database, flow: Flow, job: Job, revision_error: str | None = None,
     ) -> ResultPlan:
         """Freeze state-dependent inputs once; later attempts use this same plan and effect order."""
-        attempts_tx = self.attempts.using(tx)
-        flows_tx = self.flows.using(tx)
-        jobs_tx = self.jobs.using(tx)
-        reviews_tx = self.reviews.using(tx)
         if job.result_payload is None or job.result_digest is None:
             raise ValueError("result application requires a persisted terminal and digest")
         message = decode_result_inbox(
@@ -415,7 +401,7 @@ class ResultApplication:
             result_digest=job.result_digest,
         ).terminal
         assert job.attempt_id is not None  # Non-inference jobs always belong to an Attempt.
-        attempt = attempts_tx.get_attempt(job.attempt_id)
+        attempt = AttemptStore(tx).get_attempt(job.attempt_id)
         base = ResultPlan(
             job_id=job.id,
             flow_id=flow.id,
@@ -431,7 +417,7 @@ class ResultApplication:
         if flow.state in TERMINAL_STATES or job.attempt_id != flow.current_attempt_id:
             return self._retired_plan(job, base.attempt_id)
         # Bind failed results to their review batch too, before handling the terminal kind.
-        batch = reviews_tx.batch_for_job(job) if job.continues_pr else None
+        batch = ReviewStore(tx).batch_for_job(job) if job.continues_pr else None
         if batch is not None:
             base = base.model_copy(update={"batch_id": batch.id})
         delivery = attempt.delivery if attempt else None
@@ -462,13 +448,12 @@ class ResultApplication:
             )
         if isinstance(result, CodingResult):
             return revision_plan(
-                base, flow, job, attempt, batch, result, revision_error,
-                flows=flows_tx, reviews=reviews_tx,
+                tx, base, flow, job, attempt, batch, result, revision_error,
                 in_review_label=self.settings.in_review_label, reviewers=self.settings.reviewers,
             )
         if isinstance(result, ArchiveResult):
             return archive_plan(
-                base, flow, job, result, attempts=attempts_tx, flows=flows_tx, jobs=jobs_tx,
+                tx, base, flow, job, result,
                 done_label=self.settings.done_label, in_review_label=self.settings.in_review_label,
             )
         raise TypeError(f"unsupported result: {type(result).__name__}")
@@ -512,11 +497,8 @@ class ResultApplication:
         failure: str | None,
     ) -> None:
         """Commit local consequences under the same connection as the final result marker."""
-        attempts_tx = self.attempts.using(tx)
-        flows_tx = self.flows.using(tx)
-        jobs_tx = self.jobs.using(tx)
-        result_store_tx = self.result_store.using(tx)
-        reviews_tx = self.reviews.using(tx)
+        attempts_tx = AttemptStore(tx)
+        flows_tx = FlowStore(tx)
         delivery = attempts_tx.get_delivery(flow.id)
         retired = delivery is not None and delivery.supersedes(job.kind)
         if plan.run is not None and plan.attempt_id is not None:
@@ -539,14 +521,7 @@ class ResultApplication:
                 return
             assert plan.archive is not None
             try:
-                verify_archive(
-                    flow,
-                    job,
-                    plan.archive,
-                    attempts=attempts_tx,
-                    jobs=jobs_tx,
-                    flows=flows_tx,
-                )
+                verify_archive(tx, flow, job, plan.archive)
             except ValueError as error:
                 raise ResultPending(str(error)) from error
         state = FlowState.BLOCKED if failure else plan.flow_state
@@ -582,16 +557,14 @@ class ResultApplication:
                     current.version += 1
                     attempts_tx.update_delivery(current)
             else:
-                self._commit_initial_delivery(
-                    job, current, flow, attempts=attempts_tx, result_store=result_store_tx
-                )
+                self._commit_initial_delivery(tx, job, current, flow)
             flows_tx.transition(flow, FlowEvent.DELIVERY_APPLIED)
         if plan.batch_id is not None and plan.batch_state is not None:
             consumed = plan.consumed
             batch_state = plan.batch_state
             addressed_by = None
             if plan.pr_turn is not None:
-                records = result_store_tx.list_effects(plan.job_id)
+                records = ResultStore(tx).list_effects(plan.job_id)
                 blocked = {(f.item_id, f.version) for r in records
                            if isinstance(r.payload, ThreadReplyEffect)
                            and r.receipt is not None and r.receipt.pending_reason
@@ -603,23 +576,16 @@ class ResultApplication:
                     batch_state = BatchState.WAITING
                 assert plan.addressed_sha is not None
                 addressed_by = (plan.addressed_sha, job.id)
-            reviews_tx.complete(plan.batch_id, batch_state, consumed, addressed_by=addressed_by)
+            ReviewStore(tx).complete(plan.batch_id, batch_state, consumed, addressed_by=addressed_by)
 
     @staticmethod
-    def _commit_initial_delivery(
-        job: Job,
-        current: FlowDelivery,
-        flow: Flow,
-        *,
-        attempts: AttemptStore,
-        result_store: ResultStore,
-    ) -> None:
-        pull_request = unique_pull_request_receipt(result_store.list_effects(job.id))
+    def _commit_initial_delivery(tx: Database, job: Job, current: FlowDelivery, flow: Flow) -> None:
+        pull_request = unique_pull_request_receipt(ResultStore(tx).list_effects(job.id))
         current.state = DeliveryState.OPEN
         current.pr_number = pull_request.number
         current.url = f"https://github.com/{flow.repo}/pull/{pull_request.number}"
         current.version += 1
-        attempts.update_delivery(current)
+        AttemptStore(tx).update_delivery(current)
 
     def _after_commit(self, flow: Flow, job: Job, plan: ResultPlan, state: JobState) -> None:
         if state is not JobState.DONE or flow.state is FlowState.BLOCKED:
@@ -627,7 +593,7 @@ class ResultApplication:
         if flow.state is FlowState.ARCHIVED and job.kind is not JobKind.ARCHIVE:
             return
         if job.kind is JobKind.CODING and not job.continues_pr and plan.delivery is not None and plan.input_request is None:
-            delivery = self.attempts.get_delivery(flow.id)
+            delivery = AttemptStore(self.database).get_delivery(flow.id)
             if delivery is None:
                 raise ValueError(f"flow {flow.id} has no delivery")
             emit_hook(

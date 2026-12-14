@@ -3,11 +3,18 @@
 import json
 import os
 import sqlite3
+import tempfile
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
+from uuid import uuid4
 
+from pydantic import JsonValue, TypeAdapter
+
+from app.contracts.files import FileFailure
 from app.worker.state.record import ExecutionRecord
+
+_FILE_SOURCE = TypeAdapter(dict[str, JsonValue])
 
 
 class ExecutionStateError(RuntimeError):
@@ -135,3 +142,65 @@ class KeyValue:
             "SET value=excluded.value WHERE kv.value<>excluded.value",
             values.items(),
         )
+
+
+class FileLinks:
+    """Persist explicit registrations independently of the current assignment."""
+
+    def __init__(self, worker_root: Path) -> None:
+        self.root = worker_root
+
+    def register(self, backend: str, source: dict[str, JsonValue]) -> str:
+        """Reuse the original handle across backends, including imported registrations."""
+        key = json.dumps(source, sort_keys=True)
+        try:
+            with transaction(self.root, write=True) as db:
+                row = db.execute("SELECT handle FROM file_links WHERE source=? LIMIT 1", (key,)).fetchone()
+                if row:
+                    return row[0]
+                handle = uuid4().hex
+                db.execute("INSERT INTO file_links VALUES (?, ?, ?)", (handle, backend, key))
+                return handle
+        except (OSError, ValueError, RuntimeError, sqlite3.Error):
+            raise FileFailure("file_unreadable") from None
+
+    def lookup(self, handle: str) -> tuple[str, dict[str, JsonValue]]:
+        try:
+            with transaction(self.root) as db:
+                row = db.execute("SELECT backend, source FROM file_links WHERE handle=?", (handle,)).fetchone()
+                if row is None:
+                    raise FileFailure("file_not_found")
+                backend, source = row
+                if not isinstance(backend, str):
+                    raise FileFailure("file_unreadable")
+                return backend, _FILE_SOURCE.validate_json(source)
+        except (OSError, ValueError, RuntimeError, sqlite3.Error):
+            raise FileFailure("file_unreadable") from None
+
+
+def sync_directory(path: Path) -> None:
+    """Persist directory entries after publishing, moving or removing private records."""
+    directory = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def write_private_record(path: Path, payload: str) -> None:
+    """Fsync both the replacement file and its parent before returning."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, prefix=f".{path.name}.",
+                                         delete=False) as handle:
+            temporary = handle.name
+            os.fchmod(handle.fileno(), 0o600)
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+        sync_directory(path.parent)
+    finally:
+        if temporary is not None and os.path.exists(temporary):
+            os.unlink(temporary)

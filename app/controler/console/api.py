@@ -1,6 +1,7 @@
 """Owner-only console HTTP; all blocking database units run outside the event loop."""
 
 import base64
+from collections.abc import Callable
 from functools import partial
 from typing import Annotated
 
@@ -8,7 +9,7 @@ from fastapi import APIRouter, Depends, Path, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.communication.requests import ReplyRejected, request_reply
+from app.communication.requests import ReplyRejected, server_request_reply
 from app.communication.session import SessionClosed
 from app.contracts.catalog import MODEL_EFFORTS, CatalogGroup
 from app.contracts.console import (
@@ -34,18 +35,12 @@ from app.contracts.console import (
     WorkerAgentSetting,
     WorkerAgentSettings,
 )
-from app.contracts.protocol import (
-    ServerMessage,
-    WorkspaceDiffQuery,
-    WorkspaceDiffResult,
-    call_header,
-    message_header,
-)
+from app.contracts.protocol import WorkspaceDiffQuery, WorkspaceDiffResult, call_header
 from app.controler.runtime import ServerRuntime
 from app.controler.workers.catalog import read_catalog
 from app.controler.workflow.creation import FlowService
 from app.controler.workflow.service import AgentTaskRejected, RetryRejected
-from app.domain.models import CodingModelSettings, WorkspaceBinding, WorkspacePatch
+from app.domain.models import CodingModelSettings, Flow, WorkspaceBinding, WorkspacePatch
 from app.github import GitHubError, GitHubErrorKind, Issue, Repository
 from app.github import repositories as repo_api
 from app.persistence.activity import ActivityStore, InferenceNoticeStore
@@ -56,6 +51,13 @@ from app.persistence.workers import SettingsConflict, SettingsStore, TextSetting
 router = APIRouter(prefix="/api")
 FlowId = Annotated[int, Path(gt=0)]
 Cursor = Annotated[str | None, Query(min_length=1, max_length=4096)]
+
+
+def _runtime(request: Request) -> ServerRuntime:
+    return request.app.state.runtime
+
+
+Runtime = Annotated[ServerRuntime, Depends(_runtime)]
 
 
 class _TargetCursor(BaseModel):
@@ -80,9 +82,8 @@ def _github_failure(error: GitHubError) -> ConsoleFailure:
 
 
 @router.get("/flow-targets", response_model=FlowTargetPage)
-async def flow_targets(request: Request, cursor: Cursor = None) -> FlowTargetPage:
+async def flow_targets(runtime: Runtime, cursor: Cursor = None) -> FlowTargetPage:
     """Read at most one installation page and one repository page; no GitHub writes."""
-    runtime: ServerRuntime = request.app.state.runtime
     try:
         position = _TargetCursor.model_validate_json(
             base64.b64decode(cursor, altchars=b"-_", validate=True)
@@ -121,13 +122,12 @@ async def flow_targets(request: Request, cursor: Cursor = None) -> FlowTargetPag
 
 @router.get("/flows", response_model=FlowPage)
 async def flows(
-    request: Request,
+    runtime: Runtime,
     q: str = Query(default="", max_length=2000),
     phase: Phase | None = None,
     cursor: Cursor = None,
     limit: int = Query(default=50, ge=1, le=100),
 ) -> FlowPage:
-    runtime: ServerRuntime = request.app.state.runtime
     return await runtime.console.db(
         partial(ConsoleStore(runtime.database).flows, q=q, phase=phase, cursor=cursor, limit=limit)
     )
@@ -135,24 +135,19 @@ async def flows(
 
 @router.get("/repos", response_model=RepositoryPage)
 async def repos(
-    request: Request, cursor: Cursor = None, limit: int = Query(default=100, ge=1, le=100)
+    runtime: Runtime, cursor: Cursor = None, limit: int = Query(default=100, ge=1, le=100)
 ) -> RepositoryPage:
-    runtime: ServerRuntime = request.app.state.runtime
-    return await runtime.console.db(
-        partial(ConsoleStore(runtime.database).repos, cursor=cursor, limit=limit)
-    )
+    return await runtime.console.db(partial(ConsoleStore(runtime.database).repos, cursor=cursor, limit=limit))
 
 
 @router.get("/flow-events", response_class=StreamingResponse)
-async def events(request: Request) -> StreamingResponse:
-    runtime: ServerRuntime = request.app.state.runtime
+async def events(request: Request, runtime: Runtime) -> StreamingResponse:
     frames = runtime.flow_events.frames(request.state.owner_expires_at, request.headers.get("last-event-id"))
     return StreamingResponse(frames, media_type="text/event-stream", headers={"X-Accel-Buffering": "no"})
 
 
 @router.get("/flows/{flow_id}", response_model=FlowDetail)
-async def detail(request: Request, flow_id: FlowId, sync: bool = True) -> FlowDetail:
-    runtime: ServerRuntime = request.app.state.runtime
+async def detail(runtime: Runtime, flow_id: FlowId, sync: bool = True) -> FlowDetail:
     store = ConsoleStore(runtime.database)
     if sync:
         await runtime.console.db(partial(store.request_sync, flow_id))
@@ -160,9 +155,8 @@ async def detail(request: Request, flow_id: FlowId, sync: bool = True) -> FlowDe
 
 
 @router.get("/flows/{flow_id}/workspace-diff")
-async def workspace_patch(request: Request, flow_id: FlowId, previous: bool = False) -> WorkspacePatch:
+async def workspace_patch(runtime: Runtime, flow_id: FlowId, previous: bool = False) -> WorkspacePatch:
     """Read the live allocation at click time. Only the controller supplies the ownership fence."""
-    runtime: ServerRuntime = request.app.state.runtime
 
     def destination() -> tuple[str, WorkspaceBinding]:
         with runtime.database.read_snapshot() as tx:
@@ -181,9 +175,7 @@ async def workspace_patch(request: Request, flow_id: FlowId, previous: bool = Fa
         raise ConsoleFailure("worker_unavailable", 503)
     call = WorkspaceDiffQuery(**call_header(), method="worker.workspace_diff", binding=binding, previous=previous)
     try:
-        reply, _ = await request_reply(peer, call, WorkspaceDiffResult,
-                                       ServerMessage(**message_header(peer.session.epoch), control=None, payload=[call]),
-                                       timeout=10)
+        reply, _ = await server_request_reply(peer, call, WorkspaceDiffResult, timeout=10)
     except (SessionClosed, ReplyRejected, TimeoutError):
         raise ConsoleFailure("worker_unavailable", 503) from None
     if reply.error is not None:
@@ -212,24 +204,20 @@ def _require_same_origin_json(request: Request) -> None:
 
 
 @router.get("/settings", include_in_schema=False)
-async def settings(request: Request) -> CodingModelSettings:
-    runtime: ServerRuntime = request.app.state.runtime
+async def settings(runtime: Runtime) -> CodingModelSettings:
     return await runtime.console.db(SettingsStore(runtime.database).get)
 
 
 @router.get("/settings/model-catalog")
-async def model_catalog(request: Request) -> dict[str, CatalogGroup]:
-    runtime: ServerRuntime = request.app.state.runtime
+async def model_catalog(runtime: Runtime) -> dict[str, CatalogGroup]:
     return await read_catalog(runtime.gateway, runtime.worker_sessions)
 
 
-async def skill_repository(request: Request) -> str | None:
-    runtime: ServerRuntime = request.app.state.runtime
+async def skill_repository(runtime: Runtime) -> str | None:
     return await runtime.console.db(partial(SettingsStore(runtime.database).get_value, TextSetting.SKILL_REPOSITORY))
 
 
-async def update_skill_repository(request: Request, body: UpdateSkillRepositoryRequest) -> str | None:
-    runtime: ServerRuntime = request.app.state.runtime
+async def update_skill_repository(runtime: Runtime, body: UpdateSkillRepositoryRequest) -> str | None:
     repo = None
     if body.target is not None:
         installation = runtime.github.installation(body.target.installation_id)
@@ -252,32 +240,24 @@ async def update_skill_repository(request: Request, body: UpdateSkillRepositoryR
 
 
 @router.put("/settings", include_in_schema=False, dependencies=[Depends(_require_same_origin_json)])
-async def update_settings(request: Request, body: UpdateSettingsRequest) -> CodingModelSettings:
-    runtime: ServerRuntime = request.app.state.runtime
+async def update_settings(runtime: Runtime, body: UpdateSettingsRequest) -> CodingModelSettings:
     store = SettingsStore(runtime.database)
-    legacy_coding = {
-        agent: (entry.model, entry.effort)
+    legacy = [
+        (agent, model_attr, effort_attr, (getattr(entry, model_attr), effort))
         for agent, entry in body.models.items()
-        if entry.effort is not None and entry.effort not in MODEL_EFFORTS
-    }
-    legacy_utility = {
-        agent: (entry.utility_model, entry.utility_effort)
-        for agent, entry in body.models.items()
-        if entry.utility_effort is not None and entry.utility_effort not in MODEL_EFFORTS
-    }
+        for model_attr, effort_attr in (("model", "effort"), ("utility_model", "utility_effort"))
+        if (effort := getattr(entry, effort_attr)) is not None and effort not in MODEL_EFFORTS
+    ]
     try:
-        if legacy_coding or legacy_utility:
+        if legacy:
             # A full-form save can echo an old effort when editing another backend or utility choice.
             saved = await runtime.console.db(store.get)
             if saved.revision != body.expected_revision:
                 raise SettingsConflict
             if any(
-                (prev := saved.models.get(agent)) is None or (prev.model, prev.effort) != pair
-                for agent, pair in legacy_coding.items()
-            ) or any(
                 (prev := saved.models.get(agent)) is None
-                or (prev.utility_model, prev.utility_effort) != pair
-                for agent, pair in legacy_utility.items()
+                or (getattr(prev, model_attr), getattr(prev, effort_attr)) != pair
+                for agent, model_attr, effort_attr, pair in legacy
             ):
                 raise ConsoleFailure("unsupported_model_effort", 422)
         return await runtime.console.db(partial(
@@ -287,8 +267,7 @@ async def update_settings(request: Request, body: UpdateSettingsRequest) -> Codi
         raise ConsoleFailure("settings_conflict") from error
 
 
-async def worker_agents(request: Request) -> WorkerAgentSettings:
-    runtime: ServerRuntime = request.app.state.runtime
+async def worker_agents(runtime: Runtime) -> WorkerAgentSettings:
     workers = await runtime.console.db(WorkerStore(runtime.database).list_workers)
     return WorkerAgentSettings(workers=[
         WorkerAgentSetting(worker_id=w.worker_id, coding_agent=w.coding_agent,
@@ -298,8 +277,7 @@ async def worker_agents(request: Request) -> WorkerAgentSettings:
     ])
 
 
-async def update_worker_agent(request: Request, body: UpdateWorkerAgentRequest) -> WorkerAgentSettings:
-    runtime: ServerRuntime = request.app.state.runtime
+async def update_worker_agent(runtime: Runtime, body: UpdateWorkerAgentRequest) -> WorkerAgentSettings:
     try:
         await runtime.console.db(partial(WorkerStore(runtime.database).set_default_coding_agent,
                                         body.worker_id, body.default_coding_agent,
@@ -308,7 +286,7 @@ async def update_worker_agent(request: Request, body: UpdateWorkerAgentRequest) 
         raise ConsoleFailure("settings_conflict") from error
     except ValueError as error:
         raise ConsoleFailure("unsupported_worker_agent", 422) from error
-    return await worker_agents(request)
+    return await worker_agents(runtime)
 
 
 # Register concrete paths so FastAPI validates and documents each setting's own payload.
@@ -323,11 +301,21 @@ for key, read, write in (
 router.include_router(setting_values)
 
 
+async def _run_flow_command(runtime: ServerRuntime, flow_id: int, action: Callable[[Flow], None]) -> FlowDetail:
+    def command() -> FlowDetail:
+        flow = FlowStore(runtime.database).get_flow(flow_id)
+        if flow is None:
+            raise ConsoleFailure("flow_not_found", 404)
+        action(flow)
+        return ConsoleStore(runtime.database).detail(flow_id)
+
+    return await runtime.console.db(command)
+
+
 @router.post("/flows", response_model=FlowDetail, status_code=201)
-async def create_flow(request: Request, body: CreateFlowRequest) -> FlowDetail:
+async def create_flow(request: Request, runtime: Runtime, body: CreateFlowRequest) -> FlowDetail:
     """Validate current GitHub access before atomically persisting input and INITIAL."""
     _require_same_origin_json(request)
-    runtime: ServerRuntime = request.app.state.runtime
     try:
         # Keep these read-only checks aligned with the admin CLI's flow create command.
         repository = await repo_api.fetch_repository(runtime.github.installation(body.installation_id), body.repo)
@@ -352,78 +340,59 @@ async def create_flow(request: Request, body: CreateFlowRequest) -> FlowDetail:
 
 
 @router.post("/flows/{flow_id}/archive", response_model=FlowDetail)
-async def archive(request: Request, flow_id: FlowId, body: ArchiveRequest) -> FlowDetail:
+async def archive(request: Request, runtime: Runtime, flow_id: FlowId, body: ArchiveRequest) -> FlowDetail:
     """Request business finalization; a card cannot bypass stop or cleanup guards."""
     _require_same_origin_json(request)
-    runtime: ServerRuntime = request.app.state.runtime
 
-    def command() -> FlowDetail:
-        flow = FlowStore(runtime.database).get_flow(flow_id)
-        if flow is None:
-            raise ConsoleFailure("flow_not_found", 404)
+    def action(flow: Flow) -> None:
         try:
             runtime.service.finish(
-                flow,
-                reason=body.reason,
-                summary=body.summary,
-                expected_attempt_id=body.expected_attempt_id,
+                flow, reason=body.reason, summary=body.summary, expected_attempt_id=body.expected_attempt_id,
             )
         except ValueError as error:
             raise ConsoleFailure("archive_rejected") from error
-        return ConsoleStore(runtime.database).detail(flow_id)
 
-    return await runtime.console.db(command)
+    return await _run_flow_command(runtime, flow_id, action)
 
 
 @router.post("/flows/{flow_id}/resume", response_model=FlowDetail)
-async def resume(request: Request, flow_id: FlowId, body: ResumeRequest) -> FlowDetail:
+async def resume(request: Request, runtime: Runtime, flow_id: FlowId, body: ResumeRequest) -> FlowDetail:
     """Explicit restoration is separate from retry and historical correction."""
     _require_same_origin_json(request)
-    runtime: ServerRuntime = request.app.state.runtime
 
-    def command() -> FlowDetail:
-        flow = FlowStore(runtime.database).get_flow(flow_id)
-        if flow is None:
-            raise ConsoleFailure("flow_not_found", 404)
+    def action(flow: Flow) -> None:
         try:
             runtime.service.resume(
-                flow, expected_attempt_id=body.expected_attempt_id, coding_agent=body.coding_agent
+                flow, expected_attempt_id=body.expected_attempt_id, coding_agent=body.coding_agent,
             )
         except ValueError as error:
             raise ConsoleFailure("resume_rejected") from error
-        return ConsoleStore(runtime.database).detail(flow_id)
 
-    return await runtime.console.db(command)
+    return await _run_flow_command(runtime, flow_id, action)
 
 
 @router.post("/flows/{flow_id}/retry", response_model=FlowDetail)
-async def retry(request: Request, flow_id: FlowId, body: RetryRequest) -> FlowDetail:
+async def retry(request: Request, runtime: Runtime, flow_id: FlowId, body: RetryRequest) -> FlowDetail:
     """Request canonical retry, reporting refusal or no change without claiming execution."""
     _require_same_origin_json(request)
-    runtime: ServerRuntime = request.app.state.runtime
 
-    def command() -> FlowDetail:
-        flow = FlowStore(runtime.database).get_flow(flow_id)
-        if flow is None:
-            raise ConsoleFailure("flow_not_found", 404)
+    def action(flow: Flow) -> None:
         try:
             accepted = runtime.service.retry(flow)
         except RetryRejected as error:
-            raise ConsoleFailure(
-                error.code, 404 if error.code == "flow_not_found" else 409
-            ) from error
+            raise ConsoleFailure(error.code, 404 if error.code == "flow_not_found" else 409) from error
         if not accepted:
             raise ConsoleFailure("retry_no_change")
-        return ConsoleStore(runtime.database).detail(flow_id)
 
-    return await runtime.console.db(command)
+    return await _run_flow_command(runtime, flow_id, action)
 
 
 @router.post("/flows/{flow_id}/agent-tasks", response_model=FlowDetail)
-async def append_agent_task(request: Request, flow_id: FlowId, body: AppendAgentTaskRequest) -> FlowDetail:
+async def append_agent_task(
+    request: Request, runtime: Runtime, flow_id: FlowId, body: AppendAgentTaskRequest,
+) -> FlowDetail:
     """Append one Agent task without creating a new Flow, branch, or PR."""
     _require_same_origin_json(request)
-    runtime: ServerRuntime = request.app.state.runtime
 
     def command() -> FlowDetail:
         try:
@@ -438,35 +407,27 @@ async def append_agent_task(request: Request, flow_id: FlowId, body: AppendAgent
 
 @router.get("/flows/{flow_id}/jobs", response_model=JobPage)
 async def jobs(
-    request: Request,
-    flow_id: FlowId,
-    cursor: Cursor = None,
-    limit: int = Query(default=50, ge=1, le=100),
+    runtime: Runtime, flow_id: FlowId, cursor: Cursor = None, limit: int = Query(default=50, ge=1, le=100),
 ) -> JobPage:
-    runtime: ServerRuntime = request.app.state.runtime
-    return await runtime.console.db(
-        partial(ConsoleStore(runtime.database).jobs, flow_id, cursor=cursor, limit=limit)
-    )
+    return await runtime.console.db(partial(ConsoleStore(runtime.database).jobs, flow_id, cursor=cursor, limit=limit))
 
 
 @router.get("/flows/{flow_id}/inference-notices", response_model=InferenceNoticePage)
 async def inference_notices(
-    request: Request,
+    runtime: Runtime,
     flow_id: FlowId,
     cursor: Cursor = None,
     snapshot: int | None = Query(default=None, ge=0),
     limit: int = Query(default=20, ge=1, le=100),
 ) -> InferenceNoticePage:
-    runtime: ServerRuntime = request.app.state.runtime
     return await runtime.console.db(partial(
-        InferenceNoticeStore(runtime.database).page, flow_id,
-        cursor=cursor, snapshot=snapshot, limit=limit,
+        InferenceNoticeStore(runtime.database).page, flow_id, cursor=cursor, snapshot=snapshot, limit=limit,
     ))
 
 
 @router.get("/flows/{flow_id}/activity", response_model=ActivityPage)
 async def activity(
-    request: Request,
+    runtime: Runtime,
     flow_id: FlowId,
     backward: bool = False,
     cursor: Cursor = None,
@@ -476,50 +437,31 @@ async def activity(
     parent: str | None = Query(default=None, min_length=1, max_length=512),
     limit: int = Query(default=20, ge=1, le=50),
 ) -> ActivityPage:
-    runtime: ServerRuntime = request.app.state.runtime
     if refresh:
-        await runtime.console.db(
-            partial(ConsoleStore(runtime.database).request_sync, flow_id, active_only=False)
-        )
-    return await runtime.console.db(
-        partial(
-            ActivityStore(runtime.database).page,
-            flow_id,
-            backward=backward,
-            cursor=cursor,
-            snapshot=snapshot,
-            since=since,
-            parent=parent,
-            limit=limit,
-        )
-    )
+        await runtime.console.db(partial(ConsoleStore(runtime.database).request_sync, flow_id, active_only=False))
+    return await runtime.console.db(partial(
+        ActivityStore(runtime.database).page, flow_id,
+        backward=backward, cursor=cursor, snapshot=snapshot, since=since, parent=parent, limit=limit,
+    ))
 
 
 @router.get("/flows/{flow_id}/activity/versions", response_model=ActivityPage)
 async def versions(
-    request: Request,
+    runtime: Runtime,
     flow_id: FlowId,
     key: str = Query(min_length=1, max_length=512),
     cursor: Cursor = None,
     snapshot: int | None = Query(default=None, ge=0),
     limit: int = Query(default=20, ge=1, le=50),
 ) -> ActivityPage:
-    runtime: ServerRuntime = request.app.state.runtime
-    return await runtime.console.db(
-        partial(
-            ActivityStore(runtime.database).versions,
-            flow_id,
-            key,
-            cursor=cursor,
-            snapshot=snapshot,
-            limit=limit,
-        )
-    )
+    return await runtime.console.db(partial(
+        ActivityStore(runtime.database).versions, flow_id, key, cursor=cursor, snapshot=snapshot, limit=limit,
+    ))
 
 
 @router.get("/flows/{flow_id}/activity/content", response_model=ContentPage)
 async def content(
-    request: Request,
+    runtime: Runtime,
     flow_id: FlowId,
     key: str = Query(min_length=1, max_length=512),
     version: int = Query(gt=0),
@@ -528,15 +470,6 @@ async def content(
     compare: bool = False,
 ) -> ContentPage:
     """Page archived body text, or return a complete patch with compare=true (offset must be zero)."""
-    runtime: ServerRuntime = request.app.state.runtime
-    return await runtime.console.db(
-        partial(
-            ActivityStore(runtime.database).content,
-            flow_id,
-            key,
-            version,
-            offset,
-            limit,
-            compare=compare,
-        )
-    )
+    return await runtime.console.db(partial(
+        ActivityStore(runtime.database).content, flow_id, key, version, offset, limit, compare=compare,
+    ))

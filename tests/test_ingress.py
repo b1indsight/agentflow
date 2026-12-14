@@ -18,7 +18,6 @@ from app.controler.events.router import EventRouter
 from app.controler.events.webhooks import WebhookConsumer
 from app.controler.runtime import ServerRuntime
 from app.controler.workers.conversation import ConversationService
-from app.controler.workflow.service import ControlService
 from app.domain.models import FlowState
 from app.persistence.store import Store
 from app.plugins import get_plugin_manager
@@ -100,7 +99,7 @@ async def test_health_and_invalid_signature(client: httpx.AsyncClient) -> None:
 
 @pytest.mark.asyncio
 async def test_valid_signature_dispatches_webhook(
-    store: Store, monkeypatch
+    store: Store, service, monkeypatch
 ) -> None:
     settings = ServerSettings.model_construct(
         database_url="postgresql://localhost/test",
@@ -115,7 +114,7 @@ async def test_valid_signature_dispatches_webhook(
     )
     runtime = WebhookRuntime(
         EventRouter(
-            ControlService(database=store.database),
+            service,
             settings,
             bot_login="agentflow[bot]",
             database=store.database,

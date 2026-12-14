@@ -1,6 +1,7 @@
 """Drive the independent inference slot on one worker connection."""
 
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from functools import partial
 from uuid import uuid4
 
@@ -136,11 +137,9 @@ class WorkerInferenceSlot:
         )
         if receipt in {"conflict", "rejected"}:
             return
-        try:
+        # The recovery sweep will retry this persisted inference result.
+        with suppress(ResultPending):
             await self.results.apply(item.job_id)
-        except ResultPending:
-            # The recovery sweep will retry this persisted inference result.
-            pass
         self.routes.forget_reply(item.reply_to)
         if self.current is current:
             self._finish(current)
