@@ -13,12 +13,12 @@ from urllib.parse import unquote, urlsplit
 
 from app.contracts.conversation import ConversationFailure, HistoryItem, HistoryPage, HistoryQuery
 from app.contracts.files import FileFailure
+from app.worker.agents.agy.transcript import data_directory, open_transcript
 from app.worker.agents.history_file import (
     MAX_LINE,
     MAX_PAGE,
     MAX_SCAN,
     fit_history_item,
-    open_history_file,
 )
 from app.worker.workspace.credentials import credential_values, redact_agent_text
 
@@ -148,16 +148,11 @@ def _page(file: BinaryIO, query: HistoryQuery, *, compact: bool) -> HistoryPage:
     return page
 
 
-def _data_directory() -> Path:
-    gemini = Path(os.environ.get("ANTIGRAVITY_GEMINI_DIR") or Path.home() / ".gemini")
-    return Path(os.environ.get("ANTIGRAVITY_APP_DATA_DIR") or gemini / "antigravity-cli")
-
-
 def agy_working_directory(session_id: str) -> Path:
     """Read only the requested conversation's primary workspace; --add-dir roots follow it."""
     if not session_id.startswith("agy-"):
         raise FileFailure("file_unreadable")
-    db = _data_directory() / "conversation_summaries.db"
+    db = data_directory() / "conversation_summaries.db"
     try:
         with closing(sqlite3.connect(db.absolute().as_uri() + "?mode=ro", uri=True, timeout=0.25)) as conn:
             conn.execute("PRAGMA trusted_schema=OFF")
@@ -182,17 +177,10 @@ def read_agy_history(query: HistoryQuery) -> HistoryPage:
     """Read the requested agy UUID using the worker account's CLI data directory."""
     if not query.session_id.startswith("agy-"):
         return HistoryPage(session_id=query.session_id, status="unsupported")
-    root = _data_directory()
-    logs = root / "brain" / query.session_id[4:] / ".system_generated" / "logs"
     if not _READS.acquire(blocking=False):
         raise ConversationFailure("query_busy")
     try:
-        try:
-            file = open_history_file(root, logs / "transcript_full.jsonl")
-            compact = False
-        except FileNotFoundError:
-            file = open_history_file(root, logs / "transcript.jsonl")
-            compact = True
+        file, compact = open_transcript(query.session_id[4:], prefer_compact=False)
         with file:
             return _page(file, query, compact=compact)
     except FileNotFoundError:

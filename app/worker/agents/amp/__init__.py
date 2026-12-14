@@ -179,7 +179,7 @@ class AmpCodingAgent(CliCodingAgent):
         command = [AMP_BIN, "plugins", "show-agent-options", "--json", "--log-file", os.devnull]
         return await read_model_catalog(command, amp_environment(), parse)
 
-    def read_usage(self, session_id: str) -> None:
+    async def read_usage(self, session_id: str) -> None:
         return None
 
     def read_history(self, query: HistoryQuery) -> HistoryPage:

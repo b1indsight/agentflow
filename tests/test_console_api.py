@@ -446,13 +446,13 @@ async def test_usage_stream_keeps_attempt_totals_separate_when_worker_quota_is_u
         for attempt, count in [(7, 10), (8, 20), (7, 30)]:
             tokens = TokenUsage(input_tokens=count, cached_input_tokens=0, output_tokens=0,
                                 reasoning_output_tokens=0, total_tokens=count)
-            server.on_codex_usage("w", attempt, AgentUsage(windows=[window], tokens=tokens))
+            server.on_agent_usage("w", attempt, AgentUsage(quota_group="codex", windows=[window], tokens=tokens))
             update = json.loads((await anext(stream)).split("data: ")[1])
             assert update["attempt_id"] == attempt
             assert update["tokens"]["total_tokens"] == count
     ready = json.loads((await anext(server.frames(expires))).split("data: ")[1])
-    assert ready["codex_usage"] == {"w": [window.model_dump()]}
-    assert {key: value["total_tokens"] for key, value in ready["session_tokens"].items()} == {"7": 30, "8": 20}
+    assert ready["agent_usage"] == {"codex:w": [window.model_dump()]}
+    assert {key: value["tokens"]["total_tokens"] for key, value in ready["session_usage"].items()} == {"7": 30, "8": 20}
 
 
 async def test_flow_stream_replay_window_without_database():

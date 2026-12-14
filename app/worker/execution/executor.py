@@ -210,8 +210,8 @@ class WorkerExecutor:
             logger.debug("workspace diff unavailable after execution: {}", type(error).__name__)
         if result.session_id:
             try:
-                async with asyncio.timeout(1):
-                    self.state.agent_usage = await asyncio.to_thread(agent.read_usage, result.session_id)
+                async with asyncio.timeout(8):
+                    self.state.agent_usage = await agent.read_usage(result.session_id)
             except (ConversationFailure, OSError, ValueError, RecursionError) as error:
                 logger.debug("usage unavailable after coding: {}", type(error).__name__)
         return result

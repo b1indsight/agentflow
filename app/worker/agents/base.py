@@ -209,8 +209,8 @@ class CodingAgent(Protocol):
         """Return native candidates (possibly empty); raise CatalogUnavailable on failure."""
         ...
 
-    def read_usage(self, session_id: str) -> AgentUsage | None:
-        """Read a local usage snapshot after coding, or return None when unavailable."""
+    async def read_usage(self, session_id: str) -> AgentUsage | None:
+        """Read a bounded usage snapshot after coding, or return None when unavailable."""
         ...
 
     def read_history(self, query: HistoryQuery) -> HistoryPage: ...

@@ -28,8 +28,8 @@ class FlowEventStream:
         self._ms = self._seq = 0
         self._recent = deque([(self._identity(), READY)], maxlen=REPLAY_LIMIT + 1)
         self._changed = asyncio.Event()
-        self._session_tokens: dict[int, dict[str, int]] = {}
-        self._codex_usage: dict[str, list[dict[str, object]]] = {}
+        self._session_usage: dict[int, dict[str, object]] = {}
+        self._agent_usage: dict[str, list[dict[str, object]]] = {}
 
     def _identity(self) -> str:
         return f"{self._ms:013d}-{self._seq:019d}-{self._server}"
@@ -57,26 +57,28 @@ class FlowEventStream:
                           state=state, status=self._status(flow) if flow is not None else None)
 
     @hookimpl
-    def on_codex_usage(self, worker_id: str, attempt_id: int, usage: AgentUsage) -> None:
+    def on_agent_usage(self, worker_id: str, attempt_id: int, usage: AgentUsage) -> None:
         """Share quota across the worker but isolate session totals by attempt."""
         with suppress(RuntimeError):
             self._loop.call_soon_threadsafe(self._update_usage, worker_id, attempt_id, usage)
 
     def _update_usage(self, worker_id: str, attempt_id: int, usage: AgentUsage) -> None:
-        snapshot = [window.model_dump() for window in usage.windows if window.resets_at > time()]
-        update: dict[str, object] = {"worker_id": worker_id}
-        if snapshot and snapshot != self._codex_usage.get(worker_id):
-            self._codex_usage[worker_id] = update["windows"] = snapshot
+        key = f"{usage.quota_group}:{worker_id}"
+        snapshot = [window.model_dump() for window in usage.windows
+                    if window.resets_at is None or window.resets_at > time()]
+        update: dict[str, object] = {"quota_key": key, "attempt_id": attempt_id}
+        if snapshot and snapshot != self._agent_usage.get(key):
+            self._agent_usage[key] = update["windows"] = snapshot
         if usage.tokens:
-            # Bound the initial SSE frame even on long-lived controllers.
-            self._session_tokens.pop(attempt_id, None)
-            self._session_tokens[attempt_id] = usage.tokens.model_dump()
-            if len(self._session_tokens) > REPLAY_LIMIT:
-                del self._session_tokens[next(iter(self._session_tokens))]
-            update.update(attempt_id=attempt_id, tokens=self._session_tokens[attempt_id])
-        if "windows" in update or usage.tokens:
-            data = json.dumps(update)
-            self._append(f"event: agent.usage.v1\ndata: {data}\n\n")
+            update["tokens"] = usage.tokens.model_dump()
+        # Keep the model group with the attempt even when the quota is unchanged.
+        session = {"quota_key": key, "tokens": update.get("tokens")}
+        self._session_usage.pop(attempt_id, None)
+        self._session_usage[attempt_id] = session
+        if len(self._session_usage) > REPLAY_LIMIT:
+            del self._session_usage[next(iter(self._session_usage))]
+        data = json.dumps(update)
+        self._append(f"event: agent.usage.v1\ndata: {data}\n\n")
 
     def _publish(self, event: str, flow_id: int, **payload: object) -> None:
         data = json.dumps({"flow_id": flow_id, "payload": payload})
@@ -116,7 +118,7 @@ class FlowEventStream:
                 # A live tab normally needs only the newest pair.
                 last_id, frame = next((newer for newer, (cursor, _) in pairwise(reversed(self._recent))
                                        if cursor == last_id), (head, READY))
-                if frame == READY and (self._codex_usage or self._session_tokens):
-                    data = json.dumps({"codex_usage": self._codex_usage, "session_tokens": self._session_tokens})
+                if frame == READY and (self._agent_usage or self._session_usage):
+                    data = json.dumps({"agent_usage": self._agent_usage, "session_usage": self._session_usage})
                     frame = f"event: ready\ndata: {data}\n\n"
                 yield f"id: {last_id}\n{frame}"

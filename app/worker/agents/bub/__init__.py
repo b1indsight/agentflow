@@ -63,7 +63,7 @@ class BubCodingAgent(CodingAgent):
     async def discover_models(self) -> list[CatalogModel]:
         return []  # No model selection or discovery; the host pins the model at startup.
 
-    def read_usage(self, session_id: str) -> None:
+    async def read_usage(self, session_id: str) -> None:
         return None
 
     def read_history(self, query: HistoryQuery) -> HistoryPage:

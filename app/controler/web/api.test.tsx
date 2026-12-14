@@ -42,8 +42,8 @@ test("Flow events revalidate only the open detail and ready restores snapshots",
     openFlowId: () => open,
     refreshList: () => snapshots++,
     onUsage: (snapshot) => {
-      usage.push(snapshot.windows.get("w")?.[0].used_percent);
-      totals.push(snapshot.tokens[7]?.total_tokens);
+      usage.push(snapshot.windows.get("codex:w")?.[0].used_percent);
+      totals.push(snapshot.sessions[7]?.tokens?.total_tokens);
     },
     refreshDetail: () => {
       void getFlow(open!, undefined, false);
@@ -71,22 +71,28 @@ test("Flow events revalidate only the open detail and ready restores snapshots",
   events.dispatchEvent(
     new MessageEvent("ready", {
       data: JSON.stringify({
-        codex_usage: { w: [window] },
-        session_tokens: { 7: { total_tokens: 10 } },
+        agent_usage: { "codex:w": [window] },
+        session_usage: {
+          7: { quota_key: "codex:w", tokens: { total_tokens: 10 } },
+        },
       }),
     }),
   );
   open = null;
   events.dispatchEvent(
     new MessageEvent("agent.usage.v1", {
-      data: JSON.stringify({ worker_id: "other", windows: [window] }),
+      data: JSON.stringify({
+        quota_key: "agy-gemini:w",
+        attempt_id: 9,
+        windows: [{ ...window, used_percent: 78 }],
+      }),
     }),
   );
   for (const attempt_id of [8, 7]) {
     events.dispatchEvent(
       new MessageEvent("agent.usage.v1", {
         data: JSON.stringify({
-          worker_id: "w",
+          quota_key: "codex:w",
           attempt_id,
           tokens: { total_tokens: 20 },
         }),

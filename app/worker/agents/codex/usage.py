@@ -61,4 +61,4 @@ def _latest_usage(file: BinaryIO) -> AgentUsage | None:
                     continue
         if windows and tokens:
             break
-    return AgentUsage(windows=windows, tokens=tokens) if windows or tokens else None
+    return AgentUsage(quota_group="codex", windows=windows, tokens=tokens) if windows or tokens else None

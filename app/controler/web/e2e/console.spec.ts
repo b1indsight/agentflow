@@ -8079,7 +8079,7 @@ test("the status line ends with 5h and weekly quota on desktop and mobile", asyn
     resets_at: 2100000000,
   };
   const update = {
-    worker_id: "worker-1",
+    quota_key: "codex:worker-1",
     attempt_id: 73,
     tokens: {
       input_tokens: 28209448,
@@ -8156,4 +8156,63 @@ test("the status line ends with 5h and weekly quota on desktop and mobile", asyn
   await expect(usage.last().locator("circle")).toHaveCount(1);
   await shot(line, "agent-usage-expired");
   expect([...streams]).toEqual(["/api/flow-events"]);
+});
+
+test("Agy shows session totals and the matching model quota after reconnect", async ({
+  page,
+}) => {
+  await mockJson(page, "**/api/flows/42", {
+    ...flow,
+    current_attempt_coding_agent: "agy",
+  });
+  const ready = {
+    agent_usage: {
+      "codex:worker-1": [
+        { window_minutes: 300, used_percent: 93, resets_at: null },
+      ],
+      "agy-gemini:worker-1": [
+        { window_minutes: 300, used_percent: 0, resets_at: null },
+        { window_minutes: 10080, used_percent: 55, resets_at: 2100000000 },
+      ],
+    },
+    session_usage: {
+      73: {
+        quota_key: "agy-gemini:worker-1",
+        tokens: {
+          input_tokens: 220,
+          cached_input_tokens: 200,
+          output_tokens: 6,
+          reasoning_output_tokens: null,
+          total_tokens: 226,
+        },
+      },
+    },
+  };
+  await page.route("**/api/flow-events", (route) =>
+    route.fulfill({
+      contentType: "text/event-stream",
+      body: `event: ready\ndata: ${JSON.stringify(ready)}\n\n`,
+    }),
+  );
+  await page.goto("/#flow/42/conversation");
+  const line = page.locator(".status-line");
+  const rings = line.locator(".agent-usage");
+  await expect(rings.first()).toHaveAccessibleName(
+    "Antigravity 5 小时额度已用 0%",
+  );
+  await expect(rings).toHaveText(["5h 0%", "周 55%"]);
+  for (const width of [1440, 390]) {
+    await page.setViewportSize({ width, height: 844 });
+    await rings.last().scrollIntoViewIfNeeded();
+    await shot(line, `agy-usage-${width}`);
+    await line.getByRole("button", { name: /会话累计 226 Token/ }).click();
+    await expect(page.locator(".token-details dd")).toHaveText([
+      "220",
+      "200",
+      "6",
+      "—",
+      "226",
+    ]);
+    await page.keyboard.press("Escape");
+  }
 });

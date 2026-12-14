@@ -158,7 +158,7 @@ def assigned_state(root, task, pool, secret):
 class RevisionAgent:
     backend = "codex"
 
-    def read_usage(self, session_id: str) -> None:
+    async def read_usage(self, session_id: str) -> None:
         return None
 
     def __init__(self, repo: Path, behavior="noop"):

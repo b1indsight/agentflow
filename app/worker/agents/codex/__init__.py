@@ -141,8 +141,9 @@ class CodexAgent(CliCodingAgent):
         # Omit --bundled to use Codex's native refresh policy.
         return await read_model_catalog([CODEX_BIN, "debug", "models"], _codex_environment(), parse)
 
-    def read_usage(self, session_id: str) -> AgentUsage | None:
-        return read_usage(self._rollouts, session_id)
+    async def read_usage(self, session_id: str) -> AgentUsage | None:
+        async with asyncio.timeout(1):
+            return await asyncio.to_thread(read_usage, self._rollouts, session_id)
 
     def read_history(self, query: HistoryQuery) -> HistoryPage:
         """Read native rollout history independently of coding authorization."""

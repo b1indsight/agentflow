@@ -47,7 +47,7 @@ class RecordingAgent(CodingAgent):
     async def discover_models(self) -> list:
         return []
 
-    def read_usage(self, session_id: str) -> None:
+    async def read_usage(self, session_id: str) -> None:
         return None
 
     def read_history(self, query: HistoryQuery) -> HistoryPage:
@@ -179,7 +179,7 @@ async def test_selected_agent_usage_failure_preserves_coding_result(tmp_path, in
     journal.assignment.task.coding_agent = "amp"
     selected = RecordingAgent()
     selected.backend = "amp"
-    sample = Mock(side_effect=FileNotFoundError())
+    sample = AsyncMock(side_effect=FileNotFoundError())
     monkeypatch.setattr(selected, "read_usage", sample)
     executor = WorkerExecutor(tmp_path, RecordingAgent(), worker_id="worker-1", state=journal,
                               workspaces=pool, allowed_agents={"amp": selected})

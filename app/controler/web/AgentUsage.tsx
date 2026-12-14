@@ -2,7 +2,7 @@ import { ChartColumn } from "lucide-react";
 import { createContext, useId, useContext, useEffect, useState } from "react";
 import {
   agentLabels,
-  type CodexUsage,
+  type UsageSnapshot,
   type FlowDetail,
   type UsageWindow,
   type TokenUsage,
@@ -12,19 +12,21 @@ const periods = [
   { minutes: 5 * 60, label: "5h", name: "5 小时" },
   { minutes: 7 * 24 * 60, label: "周", name: "周" },
 ];
-export const emptyUsage: CodexUsage = { windows: new Map(), tokens: {} };
-export const CodexUsageContext = createContext(emptyUsage);
+export const emptyUsage: UsageSnapshot = { windows: new Map(), sessions: {} };
+export const UsageSnapshotContext = createContext(emptyUsage);
 
 export function AgentUsage({ flow }: { flow: FlowDetail }) {
-  const codexUsage = useContext(CodexUsageContext);
+  const usageSnapshot = useContext(UsageSnapshotContext);
   const agent = flow.current_attempt_coding_agent;
   if (!agent) return null;
-  const windows =
-    agent === "codex" && flow.worker_id
-      ? codexUsage.windows.get(flow.worker_id)
-      : undefined;
-  const tokens =
-    agent === "codex" && codexUsage.tokens[flow.current_attempt_id];
+  const session = usageSnapshot.sessions[flow.current_attempt_id];
+  const key =
+    session?.quota_key ??
+    (agent === "codex" && flow.worker_id
+      ? `codex:${flow.worker_id}`
+      : undefined);
+  const windows = key ? usageSnapshot.windows.get(key) : undefined;
+  const tokens = session?.tokens;
   return (
     <>
       {tokens && (
@@ -73,7 +75,7 @@ function SessionTokens({ tokens }: { tokens: TokenUsage }) {
           {rows.map(([label, count]) => (
             <div key={label}>
               <dt>{label}</dt>
-              <dd>{count.toLocaleString("en-US")}</dd>
+              <dd>{count?.toLocaleString("en-US") ?? "—"}</dd>
             </div>
           ))}
         </dl>
@@ -92,7 +94,8 @@ function UsageRing({
   reading: UsageWindow | undefined;
 }) {
   const [now, setNow] = useState(Date.now);
-  const reset = reading && reading.resets_at * 1000;
+  const reset =
+    reading?.resets_at == null ? undefined : reading.resets_at * 1000;
   // Expire the display locally. Only a coding job can supply a new reading.
   useEffect(() => {
     if (!reset || reset <= now) return;
@@ -104,7 +107,9 @@ function UsageRing({
   }, [reset, now]);
 
   const percent =
-    reading && reset && reset > now ? reading.used_percent : undefined;
+    reading && (reset === undefined || reset > now)
+      ? reading.used_percent
+      : undefined;
   const description =
     percent === undefined ? `${name}暂无数据` : `${name}已用 ${percent}%`;
   return (

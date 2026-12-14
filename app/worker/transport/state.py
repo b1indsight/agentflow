@@ -548,7 +548,7 @@ class WorkerStateCallbacks:
             job_id=terminal.job_id,
             assignment_token=terminal.assignment_token,
             result=result_payload,
-            codex_usage=agent_usage,
+            agent_usage=agent_usage,
             error=None if isinstance(terminal, Succeeded) else terminal.error,
         )
         self._terminal[terminal.job_id] = result

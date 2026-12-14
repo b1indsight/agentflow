@@ -170,9 +170,9 @@ async def test_coding_completion_pushes_quota_without_persisting_it(store, remot
     tokens = TokenUsage(input_tokens=100, cached_input_tokens=90, output_tokens=20,
                         reasoning_output_tokens=10, total_tokens=120)
 
-    def sample(session_id):
+    async def sample(session_id):
         sessions.append(session_id)
-        return AgentUsage(windows=[window], tokens=tokens)
+        return AgentUsage(quota_group="codex", windows=[window], tokens=tokens)
 
     monkeypatch.setattr(agent, "read_usage", sample)
     async with asyncio.timeout(15), aclosing(events.frames(expires)) as stream:
@@ -183,7 +183,8 @@ async def test_coding_completion_pushes_quota_without_persisting_it(store, remot
                     update = json.loads(frame.split("data: ")[1])
                     attempt_id = update.pop("attempt_id")
                     assert update == {
-                        "tokens": tokens.model_dump(), "worker_id": "worker-1", "windows": [window.model_dump()],
+                        "tokens": tokens.model_dump(), "quota_key": "codex:worker-1",
+                        "windows": [window.model_dump()],
                     }
                     break
             await wait_until(lambda: store.flows.get_flow(flow.id).state is FlowState.REVIEW)
@@ -193,8 +194,8 @@ async def test_coding_completion_pushes_quota_without_persisting_it(store, remot
     assert "total_tokens" not in json.dumps(job.result_payload)
     assert "used_percent" not in json.dumps(job.result_payload)
     ready = await anext(events.frames(expires))
-    assert json.loads(ready.split("data: ")[1])["session_tokens"] == {str(attempt_id): tokens.model_dump()}
-    assert json.loads(ready.split("data: ")[1])["codex_usage"] == {"worker-1": [window.model_dump()]}
+    assert json.loads(ready.split("data: ")[1])["session_usage"][str(attempt_id)]["tokens"] == tokens.model_dump()
+    assert json.loads(ready.split("data: ")[1])["agent_usage"] == {"codex:worker-1": [window.model_dump()]}
 
 
 async def test_running_worker_obtains_replacement_over_current_connection(store, remote_flow, monkeypatch):

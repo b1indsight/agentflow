@@ -9,20 +9,22 @@ export const agentLabels = { codex: "Codex", amp: "Amp", agy: "Antigravity" };
 export interface UsageWindow {
   used_percent: number;
   window_minutes: number;
-  resets_at: number;
+  resets_at: number | null;
 }
 
 export interface TokenUsage {
   input_tokens: number;
   cached_input_tokens: number;
   output_tokens: number;
-  reasoning_output_tokens: number;
+  reasoning_output_tokens: number | null;
   total_tokens: number;
 }
 
-export interface CodexUsage {
+export interface UsageSnapshot {
   windows: ReadonlyMap<string, UsageWindow[]>;
-  tokens: Readonly<Record<number, TokenUsage>>;
+  sessions: Readonly<
+    Record<number, { quota_key: string; tokens?: TokenUsage | null }>
+  >;
 }
 
 export interface WorkerAgent {

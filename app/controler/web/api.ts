@@ -3,7 +3,7 @@ import { jsonCacheBytes, SessionCache } from "./sessionCache";
 import { codingAgents, type CodingAgent, type WorkerAgent } from "./types";
 import type {
   ActivityPage,
-  CodexUsage,
+  UsageSnapshot,
   CodingModelSettings,
   TokenUsage,
   UsageWindow,
@@ -403,7 +403,7 @@ export function subscribeFlowEvents({
   openFlowId: () => number | null;
   refreshList: () => void;
   refreshDetail: () => void;
-  onUsage: (usage: CodexUsage) => void;
+  onUsage: (usage: UsageSnapshot) => void;
   applyStatus: (id: number, status: FlowStatus) => void;
 }) {
   const events = new EventSource("/api/flow-events");
@@ -412,41 +412,38 @@ export function subscribeFlowEvents({
     initialized = true;
     refreshList();
   };
-  let usage: CodexUsage = { windows: new Map(), tokens: {} };
+  let usage: UsageSnapshot = { windows: new Map(), sessions: {} };
   events.addEventListener("agent.usage.v1", (event: MessageEvent<string>) => {
     const {
-      worker_id,
+      quota_key,
       windows,
       attempt_id,
       tokens,
     }: {
-      worker_id: string;
+      quota_key: string;
       windows?: UsageWindow[];
-      attempt_id?: number;
+      attempt_id: number;
       tokens?: TokenUsage;
     } = JSON.parse(event.data);
     usage = {
       windows: windows
-        ? new Map(usage.windows).set(worker_id, windows)
+        ? new Map(usage.windows).set(quota_key, windows)
         : usage.windows,
-      tokens:
-        attempt_id && tokens
-          ? { ...usage.tokens, [attempt_id]: tokens }
-          : usage.tokens,
+      sessions: { ...usage.sessions, [attempt_id]: { quota_key, tokens } },
     };
     onUsage(usage);
   });
   events.addEventListener("ready", (event: MessageEvent<string>) => {
     const {
-      codex_usage,
-      session_tokens,
+      agent_usage,
+      session_usage,
     }: {
-      codex_usage?: Record<string, UsageWindow[]>;
-      session_tokens?: Record<number, TokenUsage>;
+      agent_usage?: Record<string, UsageWindow[]>;
+      session_usage?: UsageSnapshot["sessions"];
     } = JSON.parse(event.data);
     usage = {
-      windows: new Map(Object.entries(codex_usage ?? {})),
-      tokens: session_tokens ?? {},
+      windows: new Map(Object.entries(agent_usage ?? {})),
+      sessions: session_usage ?? {},
     };
     onUsage(usage);
     snapshot();
