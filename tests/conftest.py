@@ -163,6 +163,13 @@ async def server_runtime(store: Store, monkeypatch: pytest.MonkeyPatch):
 
 
 @pytest.fixture
+def service(store: Store):
+    from app.controler.workflow.service import ControlService
+
+    return ControlService(database=store.database)
+
+
+@pytest.fixture
 async def prepared_initial(store: Store, recording_resources: None, request):
     """Reuse the INITIAL workflow up to its prepared tool receipt, before terminal acceptance."""
     from app.contracts.protocol import (

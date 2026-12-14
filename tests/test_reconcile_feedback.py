@@ -26,7 +26,7 @@ from app.github import (
 )
 from app.persistence.reconciliation import ReconcileStore
 from app.persistence.store import Store
-from tests.flow_fixtures import apply_flow_event
+from tests.flow_fixtures import apply_flow_event, sql_exec, sql_one
 from tests.github import RecordingGitHub, record_call
 from tests.test_github_client import AsyncEndpoint, app_client, response
 from tests.test_review_batches import batch_for, claim, feedback, ingest, run_triage, settle
@@ -99,8 +99,7 @@ async def test_three_missing_sources_are_ingested_once_without_webhook_or_strong
     assert {item.version for item in items} == {1}
     assert {item.signal for item in items} == {"discussion"}
     assert {number for number, _, _ in github.calls} == {7, 17}
-    with store.connection() as connection:
-        assert connection.execute("SELECT count(*) n FROM events").fetchone()["n"] == 0
+    assert sql_one(store, "SELECT count(*) n FROM events")["n"] == 0
 
 
 async def test_direct_feedback_skips_issue_seed_and_stale_issue_check_but_keeps_pr_sources(store, feedback_resources):
@@ -121,9 +120,8 @@ async def test_direct_feedback_skips_issue_seed_and_stale_issue_check_but_keeps_
     checks = reconciler.reconcile_store.feedback_due(64)
     assert {check.source for check in checks} == {"pr_comments", "reviews", "threads"}
     assert [check.flow_id for check in reconciler.reconcile_store.due(64)] == [flow.id]
-    with store.connection() as connection:
-        connection.execute("INSERT INTO reconcile_checks(flow_id,source,next_at) VALUES(%s,'issue_comments',%s)",
-                           (flow.id, store.now()))
+    sql_exec(store, "INSERT INTO reconcile_checks(flow_id,source,next_at) VALUES(%s,'issue_comments',%s)",
+                       (flow.id, store.now()))
     stale = reconciler.reconcile_store.feedback_get(flow.id, "issue_comments")
     await reconciler._check(stale)
     assert github.calls == []
@@ -208,15 +206,13 @@ async def test_review_edits_and_invalidation_preserve_versions(store, review_flo
     await poller(store, github)._sweep()
     assert store.reviews.pending(flow.id)[0].version == 2
     due = "SELECT due_at FROM review_buffers"
-    with store.connection() as connection:
-        edited_due = connection.execute(due).fetchone()["due_at"]
+    edited_due = sql_one(store, due)["due_at"]
     clock.now += timedelta(seconds=301)
     github.pages["reviews", None] = page(clock, state="approved")
     await poller(store, github)._sweep()
     assert store.reviews.pending(flow.id) == []
     # Invalidation is not new discussion, so it must not move the settle deadline.
-    with store.connection() as connection:
-        assert connection.execute(due).fetchone()["due_at"] == edited_due
+    assert sql_one(store, due)["due_at"] == edited_due
 
 
 @pytest.mark.parametrize("field,value", [("is_bot", True), ("body", "/flow stop"),
@@ -408,16 +404,14 @@ async def test_source_pool_is_bounded_and_cancellation_joins_reads(store, review
 
 @pytest.mark.parametrize("source", ["poll", "webhook"])
 async def test_resumed_attempt_rejects_old_issue_comments_even_if_first_seen_or_edited(
-    store, review_flow, feedback_resources, source,
+    store, service, review_flow, feedback_resources, source,
 ):
     # Cursor reset must not attach unseen historical Issue comments to the new Attempt.
     from types import SimpleNamespace
 
     from app.controler.events.router import EventRouter
-    from app.controler.workflow.service import ControlService
 
     flow, clock = review_flow
-    service = ControlService(database=store.database)
     service.cancel(flow)
     clock.now += timedelta(seconds=10, microseconds=500_000)
     started = clock.now

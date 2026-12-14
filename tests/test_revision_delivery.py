@@ -61,6 +61,7 @@ from app.worker.execution.vcs import (
 )
 from app.worker.execution.workspaces import RepositoryWorkspaces
 from app.worker.state.execution import ExecutionState
+from tests.flow_fixtures import sql_all, sql_exec
 from tests.github import NATIVE_PULL_REQUEST_REFETCH
 from tests.review_memory import judge_decision
 from tests.test_coordinator import apply_result
@@ -677,9 +678,8 @@ async def test_thread_mapping_errors_stay_local_without_consuming_feedback(revis
         threads = threads.model_copy(update={
             "threads": (thread.model_copy(update={"comments": comments}),),
         })
-    with store.connection() as connection:
-        connection.execute("UPDATE review_batches SET threads=%s WHERE id=%s",
-                           (Jsonb(threads.model_dump(mode="json")), batch.id))
+    sql_exec(store, "UPDATE review_batches SET threads=%s WHERE id=%s",
+                       (Jsonb(threads.model_dump(mode="json")), batch.id))
     item = store.reviews.for_job(job).feedback[0]
     result = verified_result(task, output=revision_output(addressed=[AddressedComment(
         item_id=item.item_id, version=item.version, comment_id=item.github_id, note="Fixed",
@@ -889,10 +889,9 @@ async def test_empty_review_body_is_not_an_unresolved_obligation(revision_contro
     await apply_result(subject, job, result)
     assert store.reviews.for_job(job).state.value == "completed"
     assert store.reviews.pending(job.flow_id) == []
-    with store.connection() as connection:
-        consumed = connection.execute(
-            "SELECT item_id,version,addressed_sha,addressed_job_id FROM review_versions WHERE consumed_at IS NOT NULL"
-        ).fetchall()
+    consumed = sql_all(store, 
+        "SELECT item_id,version,addressed_sha,addressed_job_id FROM review_versions WHERE consumed_at IS NOT NULL"
+    )
     assert {(r["item_id"], r["version"], r["addressed_sha"], r["addressed_job_id"]) for r in consumed} == {
         (f.item_id, f.version, result.commit_sha, job.id) for f in store.reviews.for_job(job).feedback
     }

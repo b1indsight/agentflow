@@ -24,7 +24,7 @@ from app.github import (
 from app.persistence.activity import ActivityStore
 from app.persistence.jobs import JobStore
 from app.persistence.store import Store
-from tests.flow_fixtures import apply_flow_event
+from tests.flow_fixtures import apply_flow_event, sql_one
 from tests.github import RecordingGitHub, record_call
 from tests.test_github_client import AsyncEndpoint, settings
 from tests.test_merge import (
@@ -88,8 +88,7 @@ async def test_missing_merge_webhook_enters_the_existing_archive_path(store, mer
     }]
     assert store.reconcile.get(merge_flow.id).last_success_at is not None
     # Polling does not manufacture webhook delivery IDs.
-    with store.connection() as connection:
-        assert connection.execute("SELECT COUNT(*) AS n FROM events").fetchone()["n"] == 0
+    assert sql_one(store, "SELECT COUNT(*) AS n FROM events")["n"] == 0
 
 
 async def test_persisted_merged_backlog_archives_without_new_webhook_or_binding(
@@ -248,9 +247,9 @@ async def test_late_query_cannot_overwrite_a_changed_workflow(store, merge_flow,
 
 
 async def test_historical_archived_flow_corrects_prearchive_merge_without_reactivation(
-    store, merge_flow, polling_resources
+    store, service, merge_flow, polling_resources
 ):
-    ControlService(database=store.database).cancel(merge_flow)
+    service.cancel(merge_flow)
     activity = ActivityStore(store.database)
     archived = activity.archived(merge_flow.id, merge_flow.required_attempt_id)
     assert archived is not None and archived.metadata["archive_reason"] == "abandoned"

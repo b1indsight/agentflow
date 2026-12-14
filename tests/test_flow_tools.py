@@ -10,7 +10,6 @@ from app.contracts.protocol import (
     FlowToolRequest,
     call_header,
 )
-from app.controler.workflow.service import ControlService
 from app.controler.workflow.tools import FlowToolService
 from app.domain.delivery_models import PreparedDelivery
 from app.domain.models import ArchiveReason, DeliveryState, FlowState, JobKind, VcsKind
@@ -34,9 +33,9 @@ def fresh_tool_request(prepared_initial):
     })
 
 
-async def test_direct_open_pr_preserves_body_without_closing_a_fake_issue(store, recording_resources):
+async def test_direct_open_pr_preserves_body_without_closing_a_fake_issue(store, service, recording_resources):
     # Direct requirements have no Issue; preserve the worker's exact body across persisted replay.
-    flow = ControlService(database=store.database).create_flow(
+    flow = service.create_flow(
         "owner/repo", None, 42, task_content="Direct",
     )
     attempt = store.attempts.get_current_attempt(flow)
@@ -153,14 +152,14 @@ async def test_prepared_delivery_and_tool_receipt_roll_back_together(
 
 
 async def test_cancel_during_remote_verification_cannot_prepare_delivery(
-    store, prepared_initial, fresh_tool_request, monkeypatch,
+    store, service, prepared_initial, fresh_tool_request, monkeypatch,
 ):
     # The GitHub read yields control; cancellation wins before local intent is committed.
     flow, subject, _, _, _ = prepared_initial
     before = store.attempts.get_delivery(flow.id)
 
     async def cancel_and_read(installation, full_name, branch, *, retry_transient=False):
-        ControlService(database=store.database).cancel(flow)
+        service.cancel(flow)
         return RemoteRef(branch=branch, sha="abc123")
 
     monkeypatch.setattr(repo_api, "fetch_ref", cancel_and_read)

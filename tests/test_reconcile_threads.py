@@ -6,7 +6,6 @@ from types import SimpleNamespace
 import pytest
 
 from app.controler.reconciliation.feedback import FeedbackReconciler, ThreadScanState
-from app.controler.workflow.service import ControlService
 from app.domain.models import DeliveryState
 from app.github import Batch, GitHubError, GitHubErrorKind, ReviewComment, ReviewThread
 from app.github import threads as thread_api
@@ -137,9 +136,8 @@ async def test_retired_or_changed_delivery_rejects_inflight_page(store, review_f
 
 
 @pytest.mark.parametrize("remote_failure", [False, True])
-async def test_late_page_neither_advances_nor_delays_new_attempt(store, review_flow, remote_failure, thread_page_resources):
+async def test_late_page_neither_advances_nor_delays_new_attempt(store, service, review_flow, remote_failure, thread_page_resources):
     # The new attempt can already have its own row under the same (flow, source) key when A returns.
-    service = ControlService(database=store.database)
     flow, clock = review_flow
     github = GitHub(clock)
     if remote_failure:

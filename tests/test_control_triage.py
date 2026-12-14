@@ -11,7 +11,6 @@ from app.contracts.protocol import InferenceResult, result_header
 from app.controler.api import create_app
 from app.controler.review.judge import ReviewJudge
 from app.controler.workflow.inference import InferencePending, JobInference
-from app.controler.workflow.service import ControlService
 from app.domain.inference_models import InferenceCapability, InferenceFailure, InferenceOutput
 from app.domain.models import JobKind, JobState, TriageVerdict, Verdict
 from app.domain.review_models import BatchState
@@ -67,16 +66,14 @@ async def test_feedback_tasks_enter_job_queue_once(store, triage_runtime, review
 
 
 @pytest.mark.parametrize("action", ["cancel", "merge"])
-async def test_late_decision_cannot_dispatch_retired_batch(store, triage_runtime, action):
+async def test_late_decision_cannot_dispatch_retired_batch(store, service, triage_runtime, action):
     runtime, batch, judge = triage_runtime
     decide = judge.triage.side_effect
 
     async def intervening(context):
         flow = store.flows.get_flow(batch.flow_id)
         if action == "cancel":
-            ControlService(
-                database=store.database,
-            ).cancel(flow)
+            service.cancel(flow)
         else:
             await route_merge(store, flow)
         return decide(context)

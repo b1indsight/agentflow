@@ -9,6 +9,7 @@ from app.domain.models import FlowState
 from app.domain.review_models import BatchState, FeedbackRef
 from app.persistence.activity import ActivityStore
 from app.persistence.store import Store
+from tests.flow_fixtures import sql_one
 from tests.test_pr_lifecycle import GitHub, check
 from tests.test_pr_lifecycle import lifecycle_flow as lifecycle_flow  # noqa: PLC0414
 from tests.test_pr_lifecycle import lifecycle_resources as lifecycle_resources  # noqa: PLC0414
@@ -65,8 +66,7 @@ async def test_reopen_rejects_duplicate_and_new_authorization_for_archived_attem
     await check(store, flow, GitHub(flow, "open"))
     # A duplicate webhook or a poll of unchanged content must not revive old authority.
     assert not ingest(store, flow, old, "duplicate")
-    with store.connection() as connection:
-        row = connection.execute("SELECT content,consumed_at,relayed_at FROM review_versions").fetchone()
+    row = sql_one(store, "SELECT content,consumed_at,relayed_at FROM review_versions")
     assert row["content"]["body"] == old.body
     assert row["consumed_at"] is None and row["relayed_at"] is None
     assert settle(store) == []

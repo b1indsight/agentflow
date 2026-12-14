@@ -14,6 +14,7 @@ from app.github import PullRequestMerge
 from app.github.console import Observation
 from app.persistence.activity import ActivityStore
 from app.persistence.store import Store
+from tests.flow_fixtures import sql_all, sql_exec
 from tests.workspace_fixtures import register_worker
 
 NOW = datetime(2026, 11, 9, 12, 0, 5, 500000, tzinfo=UTC)
@@ -53,24 +54,22 @@ def merge_payload(flow, merge=MERGE):
 
 
 def authority(store, flow_id, *, corrected_attempt_id=None):
-    with store.connection() as connection:
-        return {
-            "jobs": store.jobs.list_jobs(flow_id),
-            "attempts": [
-                item.model_copy(update={"delivery": None}) if item.id == corrected_attempt_id else item
-                for item in store.attempts.list_attempts(flow_id)
-            ],
-            "execution": store.flows.get_flow_execution(flow_id),
-            "owners": connection.execute("SELECT id FROM flows WHERE is_issue_owner ORDER BY id").fetchall(),
-        }
+    return {
+        "jobs": store.jobs.list_jobs(flow_id),
+        "attempts": [
+            item.model_copy(update={"delivery": None}) if item.id == corrected_attempt_id else item
+            for item in store.attempts.list_attempts(flow_id)
+        ],
+        "execution": store.flows.get_flow_execution(flow_id),
+        "owners": sql_all(store, "SELECT id FROM flows WHERE is_issue_owner ORDER BY id"),
+    }
 
 
-def test_delayed_merge_automatically_corrects_without_resuming(store, archived, monkeypatch):
+def test_delayed_merge_automatically_corrects_without_resuming(store, service, archived, monkeypatch):
     # GitHub merged before local archive, but its delivery arrives after abandonment.
     activity = ActivityStore(store.database)
     original = activity.archived(archived.id, archived.required_attempt_id)
     before = authority(store, archived.id, corrected_attempt_id=archived.required_attempt_id)
-    service = ControlService(database=store.database)
     router = EventRouter(service, SimpleNamespace(), bot_login="agentflow[bot]", database=store.database)
     router.dispatch("pull_request", "delayed", merge_payload(archived))
     assert store.webhooks.event_seen("delayed")
@@ -100,9 +99,8 @@ def test_delayed_merge_automatically_corrects_without_resuming(store, archived, 
     assert store.attempts.get_delivery(archived.id) == delivery
 
 
-def test_delayed_old_attempt_merge_does_not_change_resumed_flow(store, archived):
+def test_delayed_old_attempt_merge_does_not_change_resumed_flow(store, service, archived):
     # A delayed webhook still names the previous PR after a new delivery starts.
-    service = ControlService(database=store.database)
     activity = ActivityStore(store.database)
     original = activity.archived(archived.id, archived.required_attempt_id)
     assert original is not None and original.metadata["archive_reason"] == "abandoned"
@@ -135,9 +133,9 @@ def test_delayed_old_attempt_merge_does_not_change_resumed_flow(store, archived)
 
 
 @pytest.mark.parametrize("seconds_before", [2, 1.000001, 1, 0.999999, 0, -1])
-def test_actual_merge_time_controls_correction_not_arrival(store, archived, seconds_before):
+def test_actual_merge_time_controls_correction_not_arrival(store, service, archived, seconds_before):
     merge = MERGE.model_copy(update={"merged_at": NOW - timedelta(seconds=seconds_before)})
-    ControlService(database=store.database).on_merged(
+    service.on_merged(
         archived, "merge-time", merge_payload(archived, merge)
     )
     current = store.flows.get_flow(archived.id)
@@ -147,8 +145,7 @@ def test_actual_merge_time_controls_correction_not_arrival(store, archived, seco
     assert current.archived_at == NOW
 
 
-def test_conflicting_merge_is_rejected_without_changing_history(store, archived):
-    service = ControlService(database=store.database)
+def test_conflicting_merge_is_rejected_without_changing_history(store, service, archived):
     service.on_merged(archived, "first", merge_payload(archived))
     activity = ActivityStore(store.database)
     before = activity.history(archived.id, archived.required_attempt_id)
@@ -158,7 +155,7 @@ def test_conflicting_merge_is_rejected_without_changing_history(store, archived)
     assert activity.history(archived.id, archived.required_attempt_id) == before
 
 
-def test_correction_activity_failure_rolls_back_merge_and_outcome(store, archived, monkeypatch):
+def test_correction_activity_failure_rolls_back_merge_and_outcome(store, service, archived, monkeypatch):
     original_append = ActivityStore.append_flow
 
     def fail_correction(self, flow_id, attempt_id, kind, **kwargs):
@@ -171,19 +168,19 @@ def test_correction_activity_failure_rolls_back_merge_and_outcome(store, archive
     with monkeypatch.context() as patch:
         patch.setattr(ActivityStore, "append_flow", fail_correction)
         with pytest.raises(RuntimeError, match="audit unavailable"):
-            ControlService(database=store.database).on_merged(
+            service.on_merged(
                 archived, "retryable", merge_payload(archived)
             )
     assert store.flows.get_flow(archived.id) == archived
     assert activity.history(archived.id, archived.required_attempt_id) == before
-    ControlService(database=store.database).on_merged(
+    service.on_merged(
         archived, "retryable", merge_payload(archived)
     )
     assert store.flows.get_flow(archived.id).archive_reason is ArchiveReason.SUCCEEDED
 
 
-def test_archive_requires_activity_in_the_same_transaction(store):
-    flow = ControlService(database=store.database).create_flow("owner/repo", 8, 42)
+def test_archive_requires_activity_in_the_same_transaction(store, service):
+    flow = service.create_flow("owner/repo", 8, 42)
     with pytest.raises(ValueError, match="archive"), store.flows.locked(flow.id) as context:
         fresh = context.flow
         fresh.archive_reason = ArchiveReason.ABANDONED
@@ -194,8 +191,7 @@ def test_archive_requires_activity_in_the_same_transaction(store):
     assert ActivityStore(store.database).archived(flow.id, flow.required_attempt_id) is None
 
 
-def test_archive_activity_failure_rolls_back_release_and_cancellation(store, monkeypatch):
-    service = ControlService(database=store.database)
+def test_archive_activity_failure_rolls_back_release_and_cancellation(store, service, monkeypatch):
     flow = service.create_flow("owner/repo", 8, 42)
     register_worker(store, "worker", repo=flow.repo)
     store.assignments.assign_job("worker", "undispatched")
@@ -251,7 +247,7 @@ def test_resume_and_automatic_correction_share_the_workflow_fence(store, archive
     )
 
 
-def test_saved_merge_evidence_can_be_corrected_despite_unrelated_comments(store, archived):
+def test_saved_merge_evidence_can_be_corrected_despite_unrelated_comments(store, service, archived):
     activity = ActivityStore(store.database)
     activity.append_flow(
         archived.id,
@@ -278,7 +274,7 @@ def test_saved_merge_evidence_can_be_corrected_despite_unrelated_comments(store,
             body="Another unrelated observation",
         ),
     )
-    ControlService(database=store.database).on_merged(
+    service.on_merged(
         archived, "already-observed", merge_payload(archived)
     )
     assert store.flows.get_flow(archived.id).archive_reason is ArchiveReason.SUCCEEDED
@@ -289,8 +285,7 @@ def test_saved_merge_evidence_can_be_corrected_despite_unrelated_comments(store,
 
 def test_history_only_rejects_new_activity_without_advancing_snapshot(store, archived):
     # A stale collector or direct ledger call must not change the preserved conversation.
-    with store.connection() as connection:
-        connection.execute("UPDATE flows SET history_only=TRUE WHERE id=%s", (archived.id,))
+    sql_exec(store, "UPDATE flows SET history_only=TRUE WHERE id=%s", (archived.id,))
     activity = ActivityStore(store.database)
     snapshot = activity.page(archived.id).snapshot
     observation = Observation(key="late", source="issue.comments", kind="comment", author="user",

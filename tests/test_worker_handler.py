@@ -32,13 +32,12 @@ from app.contracts.result_models import ResultPending
 from app.controler.workers.callbacks import ServerCallbacks
 from app.controler.workers.conversation import ConversationBroker
 from app.controler.workers.transport import serve_worker
-from app.controler.workflow.service import ControlService
 from app.domain.models import JobKind, JobState, WorkerStatus
 from app.persistence.console import ConsoleStore
 from app.persistence.database import required
 from app.persistence.workers import WorkerStore
 from tests.fakes import ScriptedSocket, Socket
-from tests.flow_fixtures import enqueue_job
+from tests.flow_fixtures import enqueue_job, sql_exec
 from tests.test_conversation_history import SESSION
 from tests.test_workflow_transactions import accepted_coding
 from tests.wire import (
@@ -62,12 +61,11 @@ pytestmark = pytest.mark.usefixtures("recording_resources")
 def queued_coding(store):
     # These scripted peers exercise a coding dispatch after workspace initialization.
     flow = store.flows.create_flow("owner/repo", 8, 42)
-    with store.connection() as conn:
-        conn.execute(
-            "INSERT INTO flow_executions(flow_id,worker_id,workspace,generation,bound_at)"
-            " VALUES(%s,'worker-1',%s,1,now())",
-            (flow.id, "a" * 32),
-        )
+    sql_exec(store, 
+        "INSERT INTO flow_executions(flow_id,worker_id,workspace,generation,bound_at)"
+        " VALUES(%s,'worker-1',%s,1,now())",
+        (flow.id, "a" * 32),
+    )
     task = CodingTask(
         flow_id=flow.id,
         attempt_id=flow.required_attempt_id,
@@ -724,7 +722,7 @@ async def test_registration_only_answers_actual_committed_acceptance(
 
 
 async def test_duplicate_prior_job_result_does_not_retire_current_assignment(
-    store, prepared_initial, server_runtime
+    store, service, prepared_initial, server_runtime
 ):
     flow, subject, _, request, _ = prepared_initial
     previous = required(store.jobs.get_job(request.arguments.job_id))
@@ -740,7 +738,7 @@ async def test_duplicate_prior_job_result_does_not_retire_current_assignment(
     )
     await subject.results.apply(previous.id)
     report_settled(store, previous.id, epoch="epoch")
-    assert ControlService(database=store.database).retry(flow)
+    assert service.retry(flow)
     following = next(job for job in store.jobs.list_jobs(flow.id) if job.state is JobState.QUEUED)
     registration = recovery_registration(store, previous, None)
 
@@ -765,7 +763,7 @@ async def test_duplicate_prior_job_result_does_not_retire_current_assignment(
 
 
 async def test_split_result_acceptance_orders_same_flow_successor_after_ack(
-    store, queued_coding, server_runtime, monkeypatch
+    store, service, queued_coding, server_runtime, monkeypatch
 ):
     # Completion releases the DB claim before A. A prepared successor must wait for
     # the ACK that makes this Flow's worker journal replaceable on the ordered writer.
@@ -798,7 +796,7 @@ async def test_split_result_acceptance_orders_same_flow_successor_after_ack(
     terminal, accept = terminal_items(Failed(job_id=job.id, assignment_token=token, error="failed"))
     await callbacks.on_result(terminal, worker_message(terminal, epoch="epoch"))
     assert required(store.jobs.get_job(job.id)).result_applied_at is not None
-    assert ControlService(database=store.database).retry(queued_coding[0])
+    assert service.retry(queued_coding[0])
     report_settled(store, job.id, epoch="epoch")
     await callbacks.routes.prepare()
     await callbacks.poll()

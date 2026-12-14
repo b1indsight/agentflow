@@ -197,9 +197,9 @@ async def test_running_worker_obtains_replacement_over_current_connection(store,
         assert len(agent.started) == 1
 
 
-async def test_cancel_unreceived_dispatch_after_worker_restart(store, remote_flow, monkeypatch):
+async def test_cancel_unreceived_dispatch_after_worker_restart(store, service, remote_flow, monkeypatch):
     flow, server, _, worker, _ = remote_flow
-    control = ControlService(database=store.database)
+    control = service
     lost, stops = asyncio.Event(), []
     send = QueueSocket.send_text
 

@@ -31,7 +31,7 @@ from app.worker.execution.workspaces import RepositoryWorkspaces, WorkspaceBindi
 from app.worker.runtime import WorkerRuntime
 from app.worker.state.database import KeyValue
 from app.worker.state.execution import ExecutionState, ExecutionStateError
-from tests.flow_fixtures import enqueue_job
+from tests.flow_fixtures import enqueue_job, sql_exec
 from tests.test_worker_executor import RecordingAgent, RecordingToolCaller, assignment_secret
 from tests.test_worker_workspaces import managed_seed
 from tests.test_workspace_claims import claim as claim_job
@@ -408,8 +408,7 @@ def test_archived_stop_settlement_reuses_only_exact_cleaned_generation(store, mo
     )
     assert not store.workers.report_workspace("a", "epoch", fresh)
     if blocker == "remote-result":
-        with store.connection() as conn:
-            conn.execute("UPDATE jobs SET result_applied_at=NULL WHERE id=%s", (job.id,))
+        sql_exec(store, "UPDATE jobs SET result_applied_at=NULL WHERE id=%s", (job.id,))
     elif blocker == "remote-effect":
         uncertain_effect(store, job.id)
     if blocker in {"remote-result", "remote-effect"}:
@@ -468,13 +467,12 @@ def test_only_local_merge_notice_is_independent_of_resource_settlement(store, mi
         payload[mismatch] = "3" if mismatch == "version" else "worker"
     elif mismatch == "retired":
         payload["version"] = 2
-    with store.connection() as conn:
-        conn.execute(
-            "UPDATE jobs SET state='running',result_payload=%s,result_digest='test',result_received_at=%s,"
-            " assigned_worker_id=%s,kind=%s WHERE id=%s",
-            (Jsonb(payload), store.now(), "a" if mismatch == "assigned" else None,
-             JobKind.CODING if mismatch == "kind" else JobKind.ARCHIVE, notice.id),
-        )
+    sql_exec(store, 
+        "UPDATE jobs SET state='running',result_payload=%s,result_digest='test',result_received_at=%s,"
+        " assigned_worker_id=%s,kind=%s WHERE id=%s",
+        (Jsonb(payload), store.now(), "a" if mismatch == "assigned" else None,
+         JobKind.CODING if mismatch == "kind" else JobKind.ARCHIVE, notice.id),
+    )
     uncertain_effect(store, notice.id)
     intent = store.stops.pending_for_worker("a")[0]
     receipt = ExecutionStopped(**intent.fence().model_dump(), execution_nonce="original-cleanup")

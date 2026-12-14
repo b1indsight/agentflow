@@ -9,7 +9,6 @@ from uuid import NAMESPACE_URL, uuid5
 import pytest
 
 from app.contracts.protocol import PROTOCOL_VERSION, ExecutionStopped, Failed
-from app.controler.workflow.service import ControlService
 from app.domain.flow_policy import FlowEvent
 from app.domain.inference_models import (
     LOCAL_BUB_WORKER_ID,
@@ -29,7 +28,7 @@ from app.domain.models import (
 )
 from app.persistence.database import required
 from app.persistence.store import Store
-from tests.flow_fixtures import apply_flow_event, enqueue_job
+from tests.flow_fixtures import apply_flow_event, enqueue_job, sql_exec
 
 
 def identity(name: str) -> str:
@@ -116,11 +115,10 @@ def test_agent_capability_filters_provisioning_and_claims(store: Store) -> None:
     assert claim(store, epoch="restored").attempt_id == explicit.required_attempt_id
 
 
-def test_default_is_pinned_across_retry_and_reopen_can_select_again(store: Store) -> None:
+def test_default_is_pinned_across_retry_and_reopen_can_select_again(store: Store, service) -> None:
     connect(store, "a", allowed=["codex", "amp", "agy"])
     provision(store, "a")
     store.workers.set_default_coding_agent("a", "amp", expected=None)
-    service = ControlService(database=store.database)
     flow = required(service.create_flow("owner/repo", 1, None))
     assert store.attempts.get_current_attempt(flow).coding_agent is None
     initial = claim(store)
@@ -311,14 +309,14 @@ def test_stop_receipt_clears_exact_claim_before_cleanup_without_touching_sibling
     assert remaining == [next(job.id for job in jobs if job.id != intent.job_id)]
 
 
-def test_stop_and_terminal_replays_after_reuse_cannot_clear_successor(store: Store) -> None:
+def test_stop_and_terminal_replays_after_reuse_cannot_clear_successor(store: Store, service) -> None:
     connect(store, "a")
     item = provision(store, "a")
     queued(store)
     job = claim(store)
     assert store.stops.authorize_dispatch(job.id, "a", "token", "epoch")
     finish(store, job)
-    ControlService(database=store.database).cancel(required(store.flows.get_flow(job.required_flow_id)))
+    service.cancel(required(store.flows.get_flow(job.required_flow_id)))
     intent = store.stops.pending_for_worker("a")[0]
     receipt = ExecutionStopped(**intent.fence().model_dump(), execution_nonce="stopped")
     assert store.stops.confirm("a", receipt, "epoch")
@@ -458,12 +456,10 @@ def test_claim_eligibility_matches_the_domain_dispatch_rules(store: Store) -> No
                 fresh = flows.transition(fresh, event)
             if archive:
                 flows.archive_attempt(fresh, delivery)
-        with store.connection() as connection:
-            # Bind every Flow so that affinity, not the initial-only rule, admits each kind.
-            connection.execute(
-                "INSERT INTO flow_executions(flow_id,worker_id,workspace,generation,bound_at)"
-                " VALUES (%s,'a',%s,1,%s)", (flow.id, slot.workspace, store.now()),
-            )
+        sql_exec(store, 
+            "INSERT INTO flow_executions(flow_id,worker_id,workspace,generation,bound_at)"
+            " VALUES (%s,'a',%s,1,%s)", (flow.id, slot.workspace, store.now()),
+        )
         flow = required(store.flows.get_flow(flow.id))
         if (flow.accepts(kind) and delivery.state is not DeliveryState.CLOSED and not delivery.supersedes(kind)
                 # Cleanup is dispatched for a merged delivery, and for nothing else.

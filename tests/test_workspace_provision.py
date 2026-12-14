@@ -22,7 +22,6 @@ from app.contracts.protocol import (
     result_header,
 )
 from app.controler.workers.provisioning import PROVISION_RETRY_SECONDS
-from app.controler.workflow.service import ControlService
 from app.telemetry.logging import configure_logging
 from app.worker.execution.vcs import VcsVerificationError
 from app.worker.execution.workspaces import RepositoryProvisionError, RepositoryWorkspaces
@@ -73,11 +72,11 @@ async def deliver(callbacks, routes, call, error=None, *, repository=None, epoch
     await routes.route(message).run()
 
 
-async def test_bounded_demands_skip_blocked_repositories_and_reset_on_reconnect(store, controller):
+async def test_bounded_demands_skip_blocked_repositories_and_reset_on_reconnect(store, service, controller):
     # A full page of bad repositories must not starve later demand or repeat each poll.
     demand = [f"owner/repo-{i:03}" for i in range(MAX_PAYLOAD_ITEMS + 1)]
     for repo in demand:
-        assert ControlService(database=store.database).create_flow(repo, 1, 42) is not None
+        assert service.create_flow(repo, 1, 42) is not None
     callbacks, routes = await controller()
     await callbacks.poll()
     await callbacks.poll()
@@ -103,9 +102,9 @@ async def test_bounded_demands_skip_blocked_repositories_and_reset_on_reconnect(
 
 @pytest.mark.parametrize("failure", ["timeout", "filesystem_error"])
 async def test_capacity_retry_is_delayed_and_old_results_cannot_complete_it(
-    store, controller, monkeypatch, failure,
+    store, service, controller, monkeypatch, failure,
 ):
-    assert ControlService(database=store.database).create_flow("owner/missing", 1, 42) is not None
+    assert service.create_flow("owner/missing", 1, 42) is not None
     now = 100.0
     monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: now)
     callbacks, routes = await controller()
@@ -138,8 +137,8 @@ async def test_capacity_retry_is_delayed_and_old_results_cannot_complete_it(
     assert len(requests(callbacks)) == 2
 
 
-async def test_provision_send_failure_and_validation_rejection_retire_waiters(store, controller):
-    assert ControlService(database=store.database).create_flow("owner/missing", 1, 42) is not None
+async def test_provision_send_failure_and_validation_rejection_retire_waiters(store, service, controller):
+    assert service.create_flow("owner/missing", 1, 42) is not None
     callbacks, routes = await controller()
     callbacks.session.send.side_effect = ConnectionError("write failed")
     with pytest.raises(ConnectionError):

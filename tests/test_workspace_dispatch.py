@@ -24,7 +24,6 @@ from app.contracts.protocol import (
 from app.contracts.validation import parse_worker_input
 from app.controler.workers.callbacks import ServerCallbacks
 from app.controler.workers.transport import control_ack
-from app.controler.workflow.service import ControlService
 from app.domain.models import ArchiveReason, JobKind, JobState
 from app.persistence.database import required
 from app.worker.execution.executor import WorkerExecutor
@@ -117,11 +116,11 @@ async def wait_until(condition: Callable[[], bool]) -> None:
 
 @pytest.mark.parametrize("limit", [2, 3, 17])
 async def test_demand_concurrent_dispatch_stop_and_result_isolate_workspaces(
-    store, tmp_path, limit, recording_resources,
+    store, service, tmp_path, limit, recording_resources,
 ):
     root, _ = managed_seed(tmp_path)
     shutil.copytree(root / "repos/owner/repo", root / "repos/owner/other")
-    control = ControlService(database=store.database)
+    control = service
     flows = [required(control.create_flow(repo, issue, 42)) for repo in ("owner/repo", "owner/other")
              for issue in range(1, limit + 2)]
     jobs = [job for flow in flows for job in store.jobs.list_jobs(flow.id) if job.kind is JobKind.INITIAL]
@@ -193,13 +192,13 @@ async def test_demand_concurrent_dispatch_stop_and_result_isolate_workspaces(
 
 @pytest.mark.parametrize("failure", ["invalid_repository", "workspace_conflict", "filesystem_error"])
 async def test_provision_failure_does_not_disconnect_other_workspaces(
-    store, tmp_path, monkeypatch, failure, recording_resources,
+    store, service, tmp_path, monkeypatch, failure, recording_resources,
 ):
     # Capacity requests share the job connection. One bad repository must not interrupt
     # healthy jobs, and a partially created pool must still publish its actual inventory.
     root, _ = managed_seed(tmp_path)
     bad_repo = "owner/bad--flow-name" if failure == "invalid_repository" else "owner/bad"
-    control = ControlService(database=store.database)
+    control = service
     bad_flow = required(control.create_flow(bad_repo, 1, 42))
     good_flow = required(control.create_flow("owner/repo", 2, 42))
     bad_job, = store.jobs.list_jobs(bad_flow.id)

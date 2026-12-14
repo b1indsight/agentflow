@@ -5,7 +5,6 @@ from datetime import timedelta
 import pytest
 
 from app.contracts.protocol import ExecutionStopped, RecoveryDescriptor
-from app.controler.workflow.service import ControlService
 from app.domain.models import ArchiveReason, FlowState, JobKind, JobState
 from app.persistence.activity import ActivityStore
 from app.persistence.flows import FlowStore
@@ -15,7 +14,7 @@ from tests.worker_fixtures import server_callbacks
 from tests.workspace_fixtures import register_worker
 
 
-async def test_archive_release_rolls_back_and_replays_atomically(store, monkeypatch):
+async def test_archive_release_rolls_back_and_replays_atomically(store, service, monkeypatch):
     # A failed stop transaction must not publish a reusable controller generation.
     job, _ = accepted_coding(store, receive=False)
     flow = store.flows.get_flow(job.flow_id)
@@ -38,7 +37,7 @@ async def test_archive_release_rolls_back_and_replays_atomically(store, monkeypa
     assert store.flows.get_flow_execution(flow.id).released_at is None
     current = next(w for w in store.workers.list_workspaces("worker-a") if w.workspace == job.workspace)
     assert (current.current_job_id, current.generation) == (job.id, job.generation)
-    other = ControlService(database=store.database).create_flow("owner/repo", 999, 42)
+    other = service.create_flow("owner/repo", 999, 42)
     assert store.assignments.assign_job("worker-a", "next", "epoch-a") is None
 
     assert store.stops.confirm("worker-a", receipt, "epoch-a")
@@ -68,11 +67,10 @@ async def test_archive_fences_do_not_release_binding(store):
 
 
 async def test_merge_after_abandonment_cannot_adopt_a_released_binding(
-    store, completed_open_initial
+    store, service, completed_open_initial
 ):
     # A historical merge observation cannot resurrect the archived round's workspace.
     flow, _subject, _github, _request, _result = completed_open_initial
-    service = ControlService(database=store.database)
     service.cancel(flow)
     stop = store.stops.pending("worker-a")
     assert store.stops.confirm(
@@ -103,7 +101,7 @@ async def test_merge_after_abandonment_cannot_adopt_a_released_binding(
     assert store.assignments.assign_job("worker-a", "archive", "epoch") is None
 
 
-async def test_expired_merged_executor_is_pinned_until_original_worker_returns(store):
+async def test_expired_merged_executor_is_pinned_until_original_worker_returns(store, service):
     old, _ = accepted_coding(store, receive=False)
     flow = store.flows.get_flow(old.flow_id)
     await route_merge(store, flow)
@@ -117,7 +115,7 @@ async def test_expired_merged_executor_is_pinned_until_original_worker_returns(s
     assert store.jobs.get_job(old.id).state is JobState.RUNNING
     assert "executor" in store.jobs.get_job(old.id).last_error
     with pytest.raises(ValueError, match="archived"):
-        ControlService(database=store.database).retry(flow)
+        service.retry(flow)
     register_worker(store, "worker-b", repo=flow.repo, epoch="epoch-b")
     assert store.assignments.assign_job("worker-b", "other", "epoch-b") is None
     register_worker(store, "worker-a", repo=flow.repo, epoch="new-epoch")

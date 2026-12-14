@@ -41,7 +41,7 @@ from app.worker.config import WorkerSettings
 from app.worker.execution.lifecycle import WorkerProtocolError
 from app.worker.runtime import WorkerRuntime
 from tests.fakes import queue_pair
-from tests.flow_fixtures import enqueue_job
+from tests.flow_fixtures import enqueue_job, sql_exec
 from tests.test_remote_e2e import remote_flow as remote_flow  # noqa: PLC0414
 from tests.test_worker_session import _assignment
 from tests.test_workspace_dispatch import wait_until
@@ -244,8 +244,7 @@ async def test_local_mini_and_repo_free_worker_share_dispatch_and_results(
             assert store.jobs.get_job(local.id).assigned_worker_id == LOCAL_BUB_WORKER_ID
             if flow is not None:
                 # A text call referenced as the title job must still have no naming side effect.
-                with store.connection() as connection:
-                    connection.execute("UPDATE flows SET title_job_id=%s WHERE id=%s", (local.id, flow.id))
+                sql_exec(store, "UPDATE flows SET title_job_id=%s WHERE id=%s", (local.id, flow.id))
             with pytest.raises(InferencePending) as pending:
                 await caller.infer(remote_task)
             remote = store.jobs.get_job(pending.value.job_id)

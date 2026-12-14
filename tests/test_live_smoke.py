@@ -12,7 +12,6 @@ from types import SimpleNamespace
 import pytest
 
 from app.contracts.protocol import ExecutionStopped
-from app.controler.workflow.service import ControlService
 from app.domain.models import ArchiveReason, DeliveryState, FlowState, JobKind, JobState, utcnow
 from app.live_smoke import GitHubProbe, Pull, SmokeError, SmokeSession
 from app.persistence.activity import ActivityStore
@@ -157,7 +156,7 @@ def test_deadline_prevents_even_read_requests(monkeypatch):
 
 
 async def test_core_pass_requires_three_verified_heads_and_matching_merge(
-    store, tmp_path, monkeypatch, recording_resources
+    store, service, tmp_path, monkeypatch, recording_resources
 ):
     gh = FakeGitHub()
     gh.issue = 7
@@ -191,7 +190,7 @@ async def test_core_pass_requires_three_verified_heads_and_matching_merge(
                 remote.merged = True
             store.attempts.update_delivery(delivery)
             if letter == "c":
-                ControlService(database=store.database).finish(
+                service.finish(
                     flow,
                     reason=ArchiveReason.SUCCEEDED,
                     summary="Merged",

@@ -8,7 +8,6 @@ import psycopg
 import pytest
 
 from app.contracts.protocol import ExecutionStopped, Failed
-from app.controler.workflow.service import ControlService
 from app.domain.models import FlowState, Job, JobKind, JobState
 from app.domain.recovery_policy import decide_preparation_retry
 from app.github import GitHubError, GitHubErrorKind
@@ -40,12 +39,12 @@ def expiring(store, *, started=False):
 
 
 @pytest.mark.parametrize("receipt", ["result", "stop"])
-def test_sweep_waiting_on_worker_reads_committed_receipt(store, monkeypatch, receipt):
+def test_sweep_waiting_on_worker_reads_committed_receipt(store, service, monkeypatch, receipt):
     # Serve may receive a terminal/stop receipt while the sweeper waits on the
     # worker lock. Decisions must see the receipt, not the earlier timeout facts.
     flow, job = expiring(store, started=True)
     if receipt == "stop":
-        ControlService(database=store.database).cancel(flow)
+        service.cancel(flow)
     waiting = Event()
     execute = psycopg.Connection.execute
 

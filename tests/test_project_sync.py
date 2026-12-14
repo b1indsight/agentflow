@@ -16,7 +16,6 @@ from app import cli
 from app.contracts.protocol import ExecutionStopped
 from app.contracts.result_models import ResultPending
 from app.controler.reconciliation.projects import ProjectSync
-from app.controler.workflow.service import ControlService
 from app.domain.flow_policy import FlowEvent
 from app.domain.models import (
     ArchiveReason,
@@ -39,7 +38,7 @@ from app.github import (
 )
 from app.persistence.activity import ActivityStore
 from app.persistence.store import Store
-from tests.flow_fixtures import enqueue_job
+from tests.flow_fixtures import enqueue_job, sql_exec, sql_one
 from tests.github import RecordingGitHub
 from tests.test_coordinator import coordinator
 from tests.test_github_client import settings
@@ -223,8 +222,7 @@ def test_direct_tasks_never_enter_issue_project_projections(store):
     store.projects.seed("owner/repo", config(), 64)
     projections = store.projects.list_projections()
     assert [(row.flow_id, row.issue_number) for row in projections] == [(issue.id, 7)]
-    with store.connection() as connection:
-        assert connection.execute("SELECT 1 FROM flows WHERE is_issue_owner AND id=%s", (direct.id,)).fetchone() is None
+    assert sql_one(store, "SELECT 1 FROM flows WHERE is_issue_owner AND id=%s", (direct.id,)) is None
 
 
 async def converge(sync, times=3):
@@ -259,7 +257,7 @@ async def converge(sync, times=3):
     ],
 )
 async def test_projects_maps_flow_phase_without_inference_from_delivery(
-    store,
+    store, service,
     projection,
     flow_state,
     delivery,
@@ -274,7 +272,7 @@ async def test_projects_maps_flow_phase_without_inference_from_delivery(
         current.pr_number = None
     store.attempts.update_delivery(current)
     if flow_state is FlowState.ARCHIVED:
-        ControlService(database=store.database).finish(
+        service.finish(
             flow,
             reason=reason,
             summary="本轮已完成",
@@ -342,10 +340,10 @@ async def test_lost_response_restart_reads_before_another_write(store, projectio
         reopened.close()
 
 
-async def test_same_issue_new_flow_takes_over_existing_card(store, projection):
+async def test_same_issue_new_flow_takes_over_existing_card(store, service, projection):
     flow, clock, _, remote, sync = projection
     await converge(sync)
-    ControlService(database=store.database).cancel(flow)
+    service.cancel(flow)
     fresh = store.flows.create_flow(flow.repo, flow.issue_number, 42)
     clock.now += timedelta(seconds=31)
     await converge(sync)
@@ -354,14 +352,13 @@ async def test_same_issue_new_flow_takes_over_existing_card(store, projection):
     assert remote.calls.count("add") == 1
 
 
-async def test_project_sweep_waits_for_writable_owner_after_cutover(store, projection):
+async def test_project_sweep_waits_for_writable_owner_after_cutover(store, service, projection):
     # Even a saved, due projection cannot contact GitHub on the historical owner's behalf.
     old, clock, _, remote, sync = projection
-    ControlService(database=store.database).cancel(old)
+    service.cancel(old)
     await converge(sync)
     before, calls = state(store), list(remote.calls)
-    with store.connection() as c:
-        c.execute("UPDATE flows SET history_only=true,is_issue_owner=false WHERE id=%s", (old.id,))
+    sql_exec(store, "UPDATE flows SET history_only=true,is_issue_owner=false WHERE id=%s", (old.id,))
     clock.now += timedelta(seconds=31)
     await sync.sweep()
     assert state(store) == before and remote.calls == calls
@@ -371,11 +368,10 @@ async def test_project_sweep_waits_for_writable_owner_after_cutover(store, proje
 
 
 async def test_resuming_older_flow_selects_owner_even_after_both_flows_are_archived(
-    store, projection
+    store, service, projection
 ):
     # Max Flow ID loses ownership when an operator explicitly resumes an older Flow.
     flow, clock, _, remote, sync = projection
-    service = ControlService(database=store.database)
     await converge(sync)
     service.cancel(flow)
     newer = service.create_flow(flow.repo, flow.issue_number, 42)
@@ -398,13 +394,11 @@ async def test_resuming_older_flow_selects_owner_even_after_both_flows_are_archi
     assert remote.calls.count("add") == 1 and remote.item.option_id == "done"
 
 
-async def test_new_desired_version_during_set_is_not_acknowledged_by_old_response(store, projection):
+async def test_new_desired_version_during_set_is_not_acknowledged_by_old_response(store, service, projection):
     flow, _, _, remote, sync = projection
 
     async def change():
-        ControlService(
-            database=store.database,
-        ).cancel(flow)
+        service.cancel(flow)
         store.projects.refresh(state(store).id, config())
 
     remote.after_set = change
@@ -417,14 +411,12 @@ async def test_new_desired_version_during_set_is_not_acknowledged_by_old_respons
     assert remote.item.option_id == "done"
 
 
-async def test_change_during_read_prevents_obsolete_write(store, projection):
+async def test_change_during_read_prevents_obsolete_write(store, service, projection):
     flow, _, _, remote, sync = projection
     remote.item = ProjectItem(id="ITEM", content_id=f"ISSUE-{flow.issue_number}", archived=False)
 
     async def change():
-        ControlService(
-            database=store.database,
-        ).cancel(flow)
+        service.cancel(flow)
 
     remote.after_read = change
     await sync.sweep()
@@ -508,13 +500,12 @@ async def test_incomplete_absence_and_ambiguous_add_require_confirmation(store, 
     assert state(store).blocked and "add" not in remote.calls
     remote.pages = None
     store.projects.retry(flow.repo)
-    with store.connection() as connection:
-        connection.execute("UPDATE project_projections SET add_started=TRUE")
+    sql_exec(store, "UPDATE project_projections SET add_started=TRUE")
     await sync.sweep()
     assert state(store).blocked and "add" not in remote.calls
 
 
-async def test_rate_limit_deadline_survives_and_does_not_change_flow(store, projection):
+async def test_rate_limit_deadline_survives_and_does_not_change_flow(store, service, projection):
     flow, clock, _, remote, sync = projection
     remote.failure = "offline"
     await sync.sweep()
@@ -522,9 +513,7 @@ async def test_rate_limit_deadline_survives_and_does_not_change_flow(store, proj
     assert before.next_at >= clock.now + timedelta(seconds=600)
     assert not before.blocked
     # User cancellation changes the desired status without bypassing the remote deadline.
-    ControlService(
-        database=store.database,
-    ).cancel(flow)
+    service.cancel(flow)
     await sync.sweep()
     assert state(store).desired_status is ProjectStatus.DONE
     assert state(store).next_at == before.next_at
@@ -581,30 +570,24 @@ async def test_definite_add_rejection_can_retry_after_restart(store, projection,
         restarted.close()
 
 
-async def test_activation_skips_history_but_discovers_completion_before_seed(store, projection):
+async def test_activation_skips_history_but_discovers_completion_before_seed(store, service, projection):
     flow, clock, _, _, sync = projection
     history = store.flows.create_flow(flow.repo, 99, 42)
-    ControlService(
-        database=store.database,
-    ).cancel(history)
+    service.cancel(history)
     clock.now += timedelta(seconds=1)
     await sync.sweep()
     assert [row.issue_number for row in store.projects.list_projections()] == [flow.issue_number]
     recent = store.flows.create_flow(flow.repo, 100, 42)
-    ControlService(
-        database=store.database,
-    ).cancel(recent)
+    service.cancel(recent)
     await sync.sweep()
     assert {row.issue_number for row in store.projects.list_projections()} == {flow.issue_number, 100}
 
 
-async def test_project_error_does_not_block_control_cancellation_or_worker_release(store, projection):
+async def test_project_error_does_not_block_control_cancellation_or_worker_release(store, service, projection):
     flow, _, _, remote, sync = projection
     remote.failure = "offline"
     await sync.sweep()
-    ControlService(
-        database=store.database,
-    ).cancel(flow)
+    service.cancel(flow)
     assert store.flows.get_flow(flow.id).state is FlowState.ARCHIVED
     assert state(store).failures == 1
 
@@ -668,19 +651,16 @@ async def test_config_change_revalidates_and_reuses_same_item(store, projection)
 async def test_installation_mismatch_blocks_before_any_remote_request(store, projection):
     flow, _, _, remote, sync = projection
     # No business path changes a Flow's installation; seed the mismatch directly.
-    with store.connection() as connection:
-        connection.execute("UPDATE flows SET installation_id=999 WHERE id=%s", (flow.id,))
+    sql_exec(store, "UPDATE flows SET installation_id=999 WHERE id=%s", (flow.id,))
     await sync.sweep()
     assert state(store).blocked and remote.calls == []
 
 
-async def test_failed_projection_transaction_rolls_back_version(store, projection):
+async def test_failed_projection_transaction_rolls_back_version(store, service, projection):
     flow, _, _, _, sync = projection
     await sync.sweep()
     before = state(store)
-    ControlService(
-        database=store.database,
-    ).cancel(flow)
+    service.cancel(flow)
     with pytest.raises(RuntimeError), store.transaction() as tx:
         tx.projects.refresh(before.id, config())
         raise RuntimeError("interrupted")
@@ -757,8 +737,7 @@ async def test_pending_archive_notice_is_done_despite_old_recovery_deadline(
     job = store.jobs.list_jobs(flow.id)[-1]
     subject = coordinator(store, RecordingGitHub())
     # The retained deadline cannot change archival while its local notice is pending.
-    with store.connection() as connection:
-        connection.execute("UPDATE jobs SET recovery_deadline=%s WHERE id=%s", (store.now(), job.id))
+    sql_exec(store, "UPDATE jobs SET recovery_deadline=%s WHERE id=%s", (store.now(), job.id))
 
     async def delayed(plan):
         raise ResultPending("notification backoff")

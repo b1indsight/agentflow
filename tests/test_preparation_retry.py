@@ -13,7 +13,7 @@ from app.controler.workflow.preparation import ExecutionInputs, PreparationStale
 from app.domain.models import JobKind, JobState
 from app.github import GitHubError, GitHubErrorKind, Installation, PullRequest
 from app.persistence.assignments import AssignmentStore
-from tests.flow_fixtures import enqueue_job
+from tests.flow_fixtures import enqueue_job, sql_exec
 from tests.test_revision_recovery import (
     pending_revision as pending_revision,  # noqa: PLC0414 - fixture re-export
 )
@@ -138,8 +138,7 @@ async def test_coordinator_rechecks_after_capability_io(store, pending_revision,
                     tx.attempts.get_delivery(flow.id), attempts=tx.attempts, assignments=tx.assignments
                 )
         elif change == "merged":
-            with store.connection() as connection:
-                connection.execute("UPDATE flows SET delivery_state='merged' WHERE id=%s", (flow.id,))
+            sql_exec(store, "UPDATE flows SET delivery_state='merged' WHERE id=%s", (flow.id,))
         else:
             register_worker(store, "worker-a", repo=flow.repo, epoch="new-epoch")
         if signing_fails:

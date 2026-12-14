@@ -6,7 +6,6 @@ import pytest
 
 from app.contracts.protocol import PROTOCOL_VERSION
 from app.controler.api import create_app
-from app.controler.workflow.service import ControlService
 from app.persistence.database import required
 from app.worker.amp import AmpCodingAgent, AmpProcessResult
 from tests.access import AccessIssuer
@@ -23,7 +22,7 @@ OTHER_SESSION = "019eac3b-a60c-7a93-a442-3718f660fc8d"
     for phase in ("worker", "preparation", "tool", "result")
 ] + [("amp", "slow_export"), ("agy", "worker")])
 async def test_http_history_finishes_while_execution_is_paused(
-    store, remote_flow, tmp_path, phase, monkeypatch, backend,
+    store, service, remote_flow, tmp_path, phase, monkeypatch, backend,
 ) -> None:
     flow, runtime, _github, worker, agent = remote_flow
     started, release = asyncio.Event(), asyncio.Event()
@@ -82,7 +81,7 @@ async def test_http_history_finishes_while_execution_is_paused(
     for slot in slots:
         assert store.workers.report_workspace("worker-1", "prior", slot)
     assert store.assignments.assign_job("worker-1", "prior", "prior")
-    control = ControlService(database=store.database)
+    control = service
     control.cancel(flow)
     flow = control.resume(flow, expected_attempt_id=attempt.id)
     continuation = required(store.attempts.get_current_attempt(flow))

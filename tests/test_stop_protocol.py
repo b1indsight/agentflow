@@ -37,7 +37,6 @@ from app.contracts.protocol import (
 )
 from app.contracts.receipts import stop_receipt_digest
 from app.contracts.result_models import ResultPending
-from app.controler.workflow.service import ControlService
 from app.domain.models import FlowState, JobKind, JobState, VcsKind
 from app.github import GitHubError, GitHubErrorKind
 from app.github import pull_requests as pr_api
@@ -248,7 +247,7 @@ async def test_restarted_worker_does_not_infer_stopped_from_absent_task(tmp_path
 
 @pytest.mark.parametrize("overflow", [False, True])
 async def test_gateway_and_worker_cancel_over_duplex_protocol(
-    store, tmp_path, overflow, recording_resources, server_runtime, monkeypatch,
+    store, service, tmp_path, overflow, recording_resources, server_runtime, monkeypatch,
 ):
     # Two cancellations used to keep both pool positions occupied, blocking the third Flow.
     root, _ = managed_seed(tmp_path)
@@ -306,7 +305,7 @@ async def test_gateway_and_worker_cancel_over_duplex_protocol(
         async with managed_tasks(serve_socket(handler, sock), run_worker(client, conn)) as (server, worker):
             async with asyncio.timeout(10):
                 for issue_number in (1, 2):
-                    flow = ControlService(database=store.database).create_flow("owner/repo", issue_number, 1, base_branch="trunk")
+                    flow = service.create_flow("owner/repo", issue_number, 1, base_branch="trunk")
                     attempt = store.attempts.get_current_attempt(flow)
                     assert attempt is not None
                     session = ExecutionState(root, flow.id)
@@ -321,7 +320,7 @@ async def test_gateway_and_worker_cancel_over_duplex_protocol(
                     binding = session.load().workspace
                     path = pool.path(binding)
                     allocations.append((binding, path.stat().st_ino))
-                    ControlService(database=store.database).cancel(flow)
+                    service.cancel(flow)
                     while not session.load().acknowledged:
                         if server.done():
                             server.result()
@@ -395,7 +394,7 @@ async def test_repeated_stopped_receipt_publishes_one_detail_update(store, prepa
 
 @pytest.mark.parametrize("delivery", ["combined", "split", "duplicate_B", "duplicate_RB", "B_only", "effects_pending"])
 async def test_stopping_consumes_a_and_requires_real_r_before_b(
-    store, prepared_initial, monkeypatch, delivery, server_runtime,
+    store, service, prepared_initial, monkeypatch, delivery, server_runtime,
 ):
     # Registration cannot bypass a pending stop. In-flight T/A and Flow calls may arrive
     # before R/B, but only the real stopped receipt can release the stopping phase.
@@ -417,7 +416,7 @@ async def test_stopping_consumes_a_and_requires_real_r_before_b(
         with pytest.raises(ResultPending):
             await subject.results.apply(job.id)
         assert github.opened == [request.arguments.branch]
-    ControlService(database=store.database).cancel(flow)
+    service.cancel(flow)
     intent, = store.stops.pending_for_worker("worker-a")
     receipt = ExecutionStopped(**intent.fence().model_dump(), execution_nonce="actual-executor")
     result = StopResult(
@@ -499,7 +498,7 @@ async def test_stopping_consumes_a_and_requires_real_r_before_b(
 
 @pytest.mark.parametrize("merged", [False, True])
 async def test_stop_without_ack_reuses_workspace_and_reconnect_ack_preserves_new_writer(
-    store, tmp_path, recording_resources, merged, server_runtime, monkeypatch,
+    store, service, tmp_path, recording_resources, merged, server_runtime, monkeypatch,
 ):
     # Lost stop ACKs retain only the old journal, never occupancy. Replaying that ACK
     # after reconnect must not clean or otherwise modify the new generation's writer.
@@ -508,7 +507,7 @@ async def test_stop_without_ack_reuses_workspace_and_reconnect_ack_preserves_new
     _git("push", "origin", "trunk", cwd=root / "repos/owner/repo")
     flows = []
     for issue in (1, 2):
-        flow = ControlService(database=store.database).create_flow("owner/repo", issue, 1, base_branch="trunk")
+        flow = service.create_flow("owner/repo", issue, 1, base_branch="trunk")
         flows.append(flow)
     started, successor_dispatched = asyncio.Event(), asyncio.Event()
     executed = []
@@ -585,7 +584,7 @@ async def test_stop_without_ack_reuses_workspace_and_reconnect_ack_preserves_new
                 merged_business(store, flows[0].id)
                 handler.gateway.wake_all()
             else:
-                ControlService(database=store.database).cancel(flows[0])
+                service.cancel(flows[0])
             while len(executed) < 2:
                 if server.done():
                     server.result()
@@ -623,7 +622,7 @@ async def test_stop_without_ack_reuses_workspace_and_reconnect_ack_preserves_new
 
 
 async def test_stop_wakes_assignment_waiting_for_missing_a(
-    store, queued_coding, monkeypatch, recording_resources, server_runtime,
+    store, service, queued_coding, monkeypatch, recording_resources, server_runtime,
 ):
     flow, job = queued_coding
     waiting = asyncio.Event()
@@ -641,7 +640,7 @@ async def test_stop_wakes_assignment_waiting_for_missing_a(
         )
         yield worker_message(result, epoch=epoch)
         await waiting.wait()
-        ControlService(database=store.database).cancel(flow)
+        service.cancel(flow)
         await asyncio.wait_for(sock.stop_sent.wait(), 1)
         yield ConnectionError("stop delivered while A was absent")
 

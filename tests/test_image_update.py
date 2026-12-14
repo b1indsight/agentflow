@@ -14,6 +14,7 @@ from types import SimpleNamespace
 import pytest
 
 from app.persistence.schema import SCHEMAS
+from tests.flow_fixtures import sql_exec
 
 TOOLS = Path(__file__).parents[1] / "scripts/server_update"
 IMAGE = "ghcr.io/example/serve@sha256:" + "a" * 64
@@ -409,8 +410,7 @@ def test_column_removal_is_rejected_before_replacement_but_additions_are_allowed
     # DROP+ADD preserves names but loses data; a legacy column left alone must not
     # turn every harmless update into a missing-declaration failure.
     if change.startswith("legacy"):
-        with store.connection() as connection:
-            connection.execute("ALTER TABLE workers ADD COLUMN legacy_hint TEXT")
+        sql_exec(store, "ALTER TABLE workers ADD COLUMN legacy_hint TEXT")
     commands = ImageCommands(store, change)
     assert invoke_image_update(commands) == (0 if allowed else 1)
     assert ("scale-zero" in commands.events) is allowed

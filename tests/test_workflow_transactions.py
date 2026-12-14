@@ -26,7 +26,7 @@ from app.github import GitHubError, GitHubErrorKind
 from app.persistence.database import Database
 from app.persistence.jobs import JobStore
 from app.persistence.store import Store
-from tests.flow_fixtures import apply_flow_event, enqueue_job
+from tests.flow_fixtures import apply_flow_event, enqueue_job, sql_all
 from tests.github import RecordingGitHub
 from tests.review_memory import review_context
 from tests.test_coordinator import coordinator
@@ -54,11 +54,11 @@ def test_owned_repository_keeps_its_connection_scope_on_rollback(store):
     assert flows.get_flow(committed.id) is not None
 
 
-def test_locked_flow_reads_state_and_attempt_committed_while_waiting(store, monkeypatch):
+def test_locked_flow_reads_state_and_attempt_committed_while_waiting(store, service, monkeypatch):
     # A recovery operation can wait behind a result/attempt update. Its eligibility
     # checks must use the committed facts, never a snapshot read before that wait.
     flow = store.flows.create_flow("owner/repo", 710, 42)
-    ControlService(database=store.database).cancel(flow)
+    service.cancel(flow)
     waiting = Event()
     lock_workflow = Database.lock_workflow
 
@@ -83,22 +83,19 @@ def test_locked_flow_reads_state_and_attempt_committed_while_waiting(store, monk
     assert not matches
 
 
-def test_trigger_rolls_back_flow_and_job_on_failure(store: Store, monkeypatch) -> None:
+def test_trigger_rolls_back_flow_and_job_on_failure(store: Store, service, monkeypatch) -> None:
     # Reservation without its first job would permanently suppress delivery retries.
     def fail_enqueue(*args: object, **kwargs: object) -> Job:
         raise RuntimeError("enqueue interrupted")
 
     monkeypatch.setattr(JobStore, "enqueue_job", fail_enqueue)
     with pytest.raises(RuntimeError, match="enqueue interrupted"):
-        ControlService(
-            database=store.database,
-        ).create_flow("owner/repo", 700, 42)
+        service.create_flow("owner/repo", 700, 42)
     assert store.flows.get_active_flow("owner/repo", 700) is None
 
 
-def test_direct_tasks_keep_independent_inputs_through_retry_and_resume(store: Store):
+def test_direct_tasks_keep_independent_inputs_through_retry_and_resume(store: Store, service):
     # A shared NULL Issue must neither deduplicate unrelated tasks nor lose their input on recovery.
-    service = ControlService(database=store.database)
     content = " \n直接任务 α\n\n保留原始正文\r\n第二行 β\t\n "
     first = service.create_flow("owner/repo", None, 42, task_content=content)
     second = service.create_flow(
@@ -125,9 +122,9 @@ def test_direct_tasks_keep_independent_inputs_through_retry_and_resume(store: St
     assert [job.kind for job in store.jobs.list_jobs(first.id)[-1:]] == [JobKind.INITIAL]
 
 
-def test_coding_waits_while_workspace_initialization_is_requeued(store):
+def test_coding_waits_while_workspace_initialization_is_requeued(store, service):
     # A retrying checkout has a worker binding and no running job, but still cannot host coding.
-    flow = ControlService(database=store.database).create_flow("owner/repo", 8, 42)
+    flow = service.create_flow("owner/repo", 8, 42)
     register_worker(store, "worker-1", repo=flow.repo, epoch="epoch")
     initial = store.assignments.assign_job("worker-1", "init", "epoch")
     assert initial.kind is JobKind.INITIAL
@@ -140,7 +137,7 @@ def test_coding_waits_while_workspace_initialization_is_requeued(store):
     assert [j.kind for j in store.jobs.list_jobs(flow.id)] == [JobKind.INITIAL]
 
 
-def test_direct_task_creation_rolls_back_input_and_initial_job(store: Store, monkeypatch):
+def test_direct_task_creation_rolls_back_input_and_initial_job(store: Store, service, monkeypatch):
     enqueue = JobStore.enqueue_job
 
     def fail_enqueue(self, flow, kind, *args, **kwargs):
@@ -150,7 +147,7 @@ def test_direct_task_creation_rolls_back_input_and_initial_job(store: Store, mon
 
     monkeypatch.setattr(JobStore, "enqueue_job", fail_enqueue)
     with pytest.raises(RuntimeError, match="enqueue interrupted"):
-        ControlService(database=store.database).create_flow(
+        service.create_flow(
             "owner/repo", None, 42, task_content="原子任务\n\n不能留下孤立输入",
         )
     assert store.flows.list_flows() == []
@@ -197,12 +194,10 @@ def test_admin_cli_creates_only_valid_task_inputs(store, monkeypatch, source):
         assert "完整保留 β" in shown.output
 
 
-def test_assignment_skips_a_flow_locked_for_cancellation(store: Store):
+def test_assignment_skips_a_flow_locked_for_cancellation(store: Store, service):
     # The first assignment has no binding yet, so lifecycle serialization must include the Flow row.
     register_worker(store, "worker-a", repo="owner/repo", epoch="epoch-a")
-    flow = ControlService(
-        database=store.database,
-    ).create_flow("owner/repo", 705, 42)
+    flow = service.create_flow("owner/repo", 705, 42)
     assert flow is not None
     with store.transaction() as tx:
         assert tx.lock_workflow(flow.id) is not None
@@ -214,10 +209,9 @@ def test_assignment_skips_a_flow_locked_for_cancellation(store: Store):
 
 
 @pytest.mark.parametrize("command", ["retry", "resume"])
-def test_retry_rolls_back_with_real_database(store: Store, monkeypatch, command) -> None:
+def test_retry_rolls_back_with_real_database(store: Store, service, monkeypatch, command) -> None:
     flow = store.flows.create_flow("owner/repo", 702, 42)
     flow = apply_flow_event(store, flow, FlowEvent.RESULT_FAILED)
-    service = ControlService(database=store.database)
     if command == "resume":
         enqueue_job(store, flow.id, JobKind.INITIAL)
         delivery = store.attempts.bind_delivery(flow.required_attempt_id, flow.initial_branch)
@@ -228,20 +222,19 @@ def test_retry_rolls_back_with_real_database(store: Store, monkeypatch, command)
         service.cancel(flow)
 
     def snapshot():
-        with store.connection() as connection:
-            return {
-                table: connection.execute(
-                    f"SELECT * FROM {table} ORDER BY to_jsonb({table})::text"
-                ).fetchall()
-                for table in (
-                    "flows",
-                    "console_activity",
-                    "reconcile_checks",
-                    "console_sync",
-                    "console_flows",
-                    "jobs",
-                )
-            }
+        return {
+            table: sql_all(store, 
+                f"SELECT * FROM {table} ORDER BY to_jsonb({table})::text"
+            )
+            for table in (
+                "flows",
+                "console_activity",
+                "reconcile_checks",
+                "console_sync",
+                "console_flows",
+                "jobs",
+            )
+        }
 
     before = snapshot()
 
@@ -259,23 +252,17 @@ def test_retry_rolls_back_with_real_database(store: Store, monkeypatch, command)
     assert snapshot() == before
 
 
-def test_trigger_and_operator_resume_share_issue_reservation(store: Store, postgresql_url: str):
+def test_trigger_and_operator_resume_share_issue_reservation(store: Store, service, postgresql_url: str):
     # Explicit resume uses its own Store and can race a new webhook-triggered Flow.
-    flow = ControlService(
-        database=store.database,
-    ).create_flow("owner/repo", 706, 42)
+    flow = service.create_flow("owner/repo", 706, 42)
     assert flow is not None
-    ControlService(
-        database=store.database,
-    ).cancel(flow)
+    service.cancel(flow)
     barrier = Barrier(2)
 
     with closing(Store(postgresql_url)) as operator, ThreadPoolExecutor(max_workers=2) as pool:
         def trigger():
             barrier.wait(timeout=5)
-            return ControlService(
-                database=store.database,
-            ).create_flow(flow.repo, flow.issue_number, 42)
+            return service.create_flow(flow.repo, flow.issue_number, 42)
 
         def resume():
             barrier.wait(timeout=5)
@@ -359,13 +346,11 @@ def accepted_coding(store: Store, *, receive: bool = True, started: bool = True)
     return store.jobs.get_job(job.id), result
 
 
-def test_expired_cancelled_executor_does_not_overwrite_cancelled_flow(store: Store, monkeypatch):
+def test_expired_cancelled_executor_does_not_overwrite_cancelled_flow(store: Store, service, monkeypatch):
     job, _ = accepted_coding(store, receive=False)
     flow = store.flows.get_flow(job.flow_id)
     assert flow is not None
-    ControlService(
-        database=store.database,
-    ).cancel(flow)
+    service.cancel(flow)
     running = store.jobs.get_job(job.id)
     assert running is not None and running.state is JobState.RUNNING
     store.workers.worker_disconnected("worker-a", "offline", "epoch-a")
@@ -403,7 +388,7 @@ async def test_accepted_result_survives_expired_worker_recovery(
     assert execution is not None and execution.released_at is None
 
 
-async def test_dispatch_notifications_follow_committed_queue_and_stop_transitions(store):
+async def test_dispatch_notifications_follow_committed_queue_and_stop_transitions(store, service):
     import asyncio
 
     from app.persistence.database import ControllerListener
@@ -422,7 +407,7 @@ async def test_dispatch_notifications_follow_committed_queue_and_stop_transition
                 assert flow is not None
                 FlowService(tx).create_flow("owner/repo", 18, 42)
             await wakes.get()
-            assert ControlService(database=store.database).create_flow("owner/repo", 17, 42) is None
+            assert service.create_flow("owner/repo", 17, 42) is None
             job, = store.jobs.list_jobs(flow.id)
             with store.connection() as conn:
                 conn.execute("UPDATE jobs SET state='failed' WHERE id=%s", (job.id,))
@@ -432,7 +417,7 @@ async def test_dispatch_notifications_follow_committed_queue_and_stop_transition
             assigned = store.assignments.assign_job("w", "token", "epoch")
             assert assigned.id == job.id
             assert store.stops.authorize_dispatch(job.id, "w", "token", "epoch")
-            ControlService(database=store.database).cancel(flow)
+            service.cancel(flow)
             await wakes.get()
             assert store.stops.pending("w").job_id == job.id
             with pytest.raises(TimeoutError):
