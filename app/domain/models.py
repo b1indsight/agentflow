@@ -116,7 +116,7 @@ class Flow(BaseModel):
     """Stable task lifecycle with either live Issue input or persisted direct content."""
 
     id: int
-    child_flow_id: int = Field(default_factory=lambda data: data["id"])
+    child_flow_ids: list[int] = Field(default_factory=lambda data: [data["id"]])
     repo: str  # "owner/name"
     base_branch: str = "main"
     issue_number: int | None
@@ -133,9 +133,9 @@ class Flow(BaseModel):
     created_at: datetime = Field(default_factory=utcnow)
     updated_at: datetime = Field(default_factory=utcnow)
 
-    @field_validator("child_flow_id", mode="before")
+    @field_validator("child_flow_ids", mode="before")
     @classmethod
-    def _default_child(cls, value: object) -> object:
+    def _default_children(cls, value: object) -> object:
         # NULL represents a self-link, including for Flows created before this field existed.
         if value is None:
             raise PydanticUseDefault()

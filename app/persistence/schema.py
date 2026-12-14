@@ -405,6 +405,12 @@ COLUMN_ADDITIONS = {
           FROM pending ORDER BY id ON CONFLICT DO NOTHING;
     """,
     ("flows", "child_flow_id"): "ALTER TABLE flows ADD COLUMN IF NOT EXISTS child_flow_id BIGINT REFERENCES flows(id)",
+    # Keep the scalar column for live upgrades. Only backfill when adding the array.
+    ("flows", "child_flow_ids"): """
+        ALTER TABLE flows ADD COLUMN IF NOT EXISTS child_flow_ids BIGINT[];
+        UPDATE flows SET child_flow_ids=ARRAY[child_flow_id]
+        WHERE child_flow_id IS NOT NULL AND child_flow_ids IS NULL;
+    """,
     ("flow_input_images", "ref"): "CREATE TABLE IF NOT EXISTS flow_input_images ("
         "flow_id BIGINT NOT NULL REFERENCES flows(id) ON DELETE CASCADE, ref TEXT NOT NULL,"
         " data_url TEXT NOT NULL, PRIMARY KEY(flow_id,ref))",
