@@ -28,7 +28,7 @@
 
 `created` 给出 `repo`、`issue_number`、`installation_id`，选中首个 Attempt，并以发生时间确定 `created_at`。直接创建的任务另有 `task_content`；事实只存其 SHA-256 摘要 `task_digest`，校验时仍需提供原文。`titled` 给出 `title`。状态转换决定 `state`、`archive_reason`、`archive_summary` 和 `updated_at`；`archive` 设置 `archived_at`，保留当前 Attempt；`attempt_started` 选中新 Attempt 并清空归档字段。`titled`、`merge`、`archive_correction` 不推进生命周期的 `updated_at`。[比较列与重放规则](../../app/domain/flow_policy.py#L85-L185)
 
-`id` 是数据库分配的身份。命名作业指针 `title_job_id`、Issue 展示归属 `is_issue_owner`、历史只读标志 `history_only` 和 Flow 引用 `child_flow_id` 都不在比较列里。因此 `verify` 成功只证明账本解释了指定字段，不能用它证明 Worker、PR 或展示同步正常。[校验实现](../../app/persistence/flows.py#L209-L232)
+`id` 是数据库分配的身份。命名作业指针 `title_job_id`、Issue 展示归属 `is_issue_owner`、历史只读标志 `history_only` 和 Flow 引用 `child_flow_ids` 都不在比较列里。因此 `verify` 成功只证明账本解释了指定字段，不能用它证明 Worker、PR 或展示同步正常。[校验实现](../../app/persistence/flows.py#L209-L232)
 
 ### 同一任务里，哪几个标识会变？
 

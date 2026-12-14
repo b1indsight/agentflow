@@ -8,7 +8,7 @@
 
 **创建：谁可以开始一项独立工作？** [Issue 标签处理器](../../app/controler/events/router.py#L60-L72)要求标签匹配且发送者在允许名单内。[控制台路由](../../app/controler/api.py#L61-L83)要求通过[所有者身份验证](../../app/controler/access.py#L42-L69)；其 [`create_flow`](../../app/controler/console/api.py#L224-L251)还检查请求同源，以指定的 GitHub installation 重新读取仓库，拒绝归档仓库；若指定 Issue，还必须能读到它。
 
-两个入口都调用 [`ControlService.create_flow`](../../app/controler/workflow/service.py#L106-L130)。它在事务内按仓库和 Issue 避免重复开工；直接输入的两份相同正文没有这个去重保证。[`FlowStore.create_flow`](../../app/persistence/flows.py#L62-L90)要求 Issue 号与正文恰好有一个，写入 Flow、首个 Attempt 和创建事实；服务在同一事务里排 INITIAL Job。这条调用链没有父任务参数。[`Flow.child_flow_id` 的默认值和 NULL 处理](../../app/domain/models.py#L118-L149)都指向自身，不能据此认定存在受委派的子任务。
+两个入口都调用 [`ControlService.create_flow`](../../app/controler/workflow/service.py#L106-L130)。它在事务内按仓库和 Issue 避免重复开工；直接输入的两份相同正文没有这个去重保证。[`FlowStore.create_flow`](../../app/persistence/flows.py#L62-L90)要求 Issue 号与正文恰好有一个，写入 Flow、首个 Attempt 和创建事实；服务在同一事务里排 INITIAL Job。这条调用链没有父任务参数。[`Flow.child_flow_ids` 的默认值和 NULL 处理](../../app/domain/models.py#L118-L149)都返回仅含自身 ID 的数组，不能据此认定存在受委派的子任务。
 
 **搜索：能发现什么，谁可以看？** 首轮 Agent 访问本机工具时，[`WorkerMCP._handle`](../../app/worker/transport/mcp.py#L87-L99)先核对 Host、Origin 和 Bearer token。[`_dispatch` 的 `search_flows` 分支](../../app/worker/transport/mcp.py#L154-L165)接收查询、分页大小和游标；[服务端 `on_search`](../../app/controler/workers/flow.py#L50-L60)带上实际 worker 和连接代次调用 [`FlowToolService.search`](../../app/controler/workflow/tools.py#L54-L79)。它在一个只读快照内核对已启动、未收终态的 INITIAL Job、当前 Attempt、分配凭据和停止状态，再用 **Job 所属 Flow 的仓库** 查询。结果是分页摘要；换连接后沿用旧权限、改用修订 Job、或遇到停止请求都会被拒绝。搜索不写关系，也不给结果行授予操作权。见[仓库范围和过期权限测试](../../tests/test_flow_search.py#L25-L105)。
 

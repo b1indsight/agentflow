@@ -46,6 +46,33 @@ def test_startup_does_not_repair_an_incomplete_current_schema(store):
     assert sql_one(store, "SELECT to_regclass('reconcile_checks') AS name") == {"name": None}
 
 
+def test_child_flow_ids_survive_upgrade_and_restart(store):
+    # A legacy link must migrate once without overwriting later changes on startup.
+    parent, first, second = [store.flows.create_flow("owner/repo", n, 42) for n in range(1, 4)]
+    sql_exec(store, "ALTER TABLE flows DROP COLUMN child_flow_ids")
+    sql_exec(store, "UPDATE flows SET child_flow_id=%s WHERE id=%s", (first.id, parent.id))
+    store.init_db()
+    assert store.flows.get_flow(parent.id).child_flow_ids == [first.id]
+    assert store.flows.get_flow(first.id).child_flow_ids == [first.id]
+
+    store.flows.set_child_flow_ids(parent.id, [second.id, first.id])
+    with pytest.raises(ValueError, match="Unknown"):
+        store.flows.set_child_flow_ids(parent.id, [first.id, -1])
+    store.init_db()
+    assert store.flows.get_flow(parent.id).child_flow_ids == [second.id, first.id]
+    assert store.flows.set_child_flow_ids(parent.id, []).child_flow_ids == []
+
+
+def test_historical_flow_rejects_child_changes(store, service):
+    # Imported history remains read-only even when all child IDs are valid.
+    parent = store.flows.create_flow("owner/repo", 1, 42)
+    service.cancel(parent)
+    sql_exec(store, "UPDATE flows SET history_only=true WHERE id=%s", (parent.id,))
+    with pytest.raises(ValueError, match="read-only"):
+        store.flows.set_child_flow_ids(parent.id, [])
+    assert store.flows.get_flow(parent.id).child_flow_ids == [parent.id]
+
+
 def test_startup_preserves_legacy_binding_identity(store, service):
     flow = store.flows.create_flow("owner/repo", 18, installation_id=42)
     snapshot = {"coding": {"repo_identity": "w:owner/repo"}}

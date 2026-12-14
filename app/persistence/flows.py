@@ -231,6 +231,18 @@ class FlowStore(Repository):
     def get_flow(self, flow_id: int) -> Flow | None:
         return self._db.one("SELECT * FROM flows WHERE id=%s", (flow_id,), model=Flow)
 
+    def set_child_flow_ids(self, flow_id: int, child_flow_ids: list[int]) -> Flow:
+        """Replace child links in order, checking references since arrays cannot have foreign keys."""
+        flow = self._db.one(
+            "UPDATE flows SET child_flow_ids=%s WHERE id=%s AND NOT history_only AND NOT EXISTS ("
+            " SELECT FROM unnest(%s::bigint[]) AS child(id)"
+            " WHERE NOT EXISTS (SELECT FROM flows f WHERE f.id=child.id)) RETURNING *",
+            (child_flow_ids, flow_id, child_flow_ids), model=Flow,
+        )
+        if flow is None:
+            raise ValueError("Unknown Flow or read-only parent")
+        return flow
+
     def get_active_flow(self, repo: str, issue_number: int | None) -> Flow | None:
         if issue_number is None:
             return None
