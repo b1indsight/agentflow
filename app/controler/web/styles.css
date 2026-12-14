@@ -1324,13 +1324,21 @@ svg {
 }
 .agent-usage {
   display: inline-flex;
-  gap: 8px;
+  align-items: center;
+  gap: 4px;
   margin-left: auto;
-  color: var(--muted);
   font-variant-numeric: tabular-nums;
 }
-.agent-usage > span {
-  color: var(--ink);
+.agent-usage svg {
+  stroke-width: 2;
+  stroke-linecap: butt;
+  stroke: var(--accent);
+}
+.agent-usage circle:first-child {
+  stroke: var(--accent-soft);
+}
+.agent-usage circle:first-child:not(:only-child) {
+  stroke: var(--line);
 }
 .status-line > * {
   flex-shrink: 0;
@@ -2743,6 +2751,12 @@ pre code {
   }
   .detail-head {
     --head-inset: 12px;
+  }
+  .status-line .links {
+    order: 1;
+  }
+  .agent-usage {
+    margin-left: 0;
   }
   @media (forced-colors: none) {
     .status-line {

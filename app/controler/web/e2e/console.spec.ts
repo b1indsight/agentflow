@@ -8069,19 +8069,19 @@ test("creation is counted once when an overlapping first page already includes i
   expect(cursors).toEqual([null, "below-92"]);
 });
 
-test("the status line displays worker quota from the shared Flow stream", async ({
+test("the status line shows only weekly quota from the shared Flow stream", async ({
   page,
 }) => {
   await page.clock.install({ time: new Date(2099999970 * 1000) });
   const weekly = {
     used_percent: 64,
     window_minutes: 10080,
-    resets_at: 2100050000,
+    resets_at: 2100000000,
   };
   const update = {
     worker_id: "worker-1",
     windows: [
-      { used_percent: 0, window_minutes: 300, resets_at: 2100000000 },
+      { used_percent: 12, window_minutes: 300, resets_at: 2100050000 },
       weekly,
     ],
   };
@@ -8101,14 +8101,22 @@ test("the status line displays worker quota from the shared Flow stream", async 
   );
   await page.goto("/#flow/42/conversation");
   const usage = page.locator(".status-line .agent-usage");
-  await expect(usage).toHaveText("Codex 已用5h 0%周 64%");
+  await expect(usage).toHaveText("周 64%");
+  await expect(usage).toHaveAccessibleName("Codex 周额度已用 64%");
+  await expect(usage.locator("circle").last()).toHaveAttribute(
+    "stroke-dasharray",
+    "64 100",
+  );
   await shot(page.locator(".status-line"), "agent-usage");
   await page.setViewportSize({ width: 390, height: 844 });
-  await usage.scrollIntoViewIfNeeded();
-  await expect(usage).toBeInViewport();
+  await expect(usage).toBeInViewport({ ratio: 1 });
   await expectNoOverflow(page);
   await shot(page.locator(".status-line"), "agent-usage-mobile");
   await page.clock.fastForward(31_000);
-  await expect(usage).toHaveText("Codex 已用周 64%");
+  // The short window is still live and must never replace the weekly reading.
+  await expect(usage).toHaveText("周 —");
+  await expect(usage).toHaveAccessibleName("Codex 周额度暂无数据");
+  await expect(usage.locator("circle")).toHaveCount(1);
+  await shot(page.locator(".status-line"), "agent-usage-empty");
   expect([...streams]).toEqual(["/api/flow-events"]);
 });
