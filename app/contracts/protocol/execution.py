@@ -326,12 +326,22 @@ class AcceptStop(_ExecutionCall):
     arguments: AcceptStopArguments
 
 
+class UsageWindow(ProtocolModel):
+    """One quota window sampled from the coding agent's local session."""
+
+    used_percent: float = Field(strict=True, ge=0, le=100)
+    window_minutes: int = Field(strict=True, gt=0, le=525600)
+    resets_at: int = Field(strict=True, gt=0, le=253402300799)
+
+
 class ExecuteResult(ToolResult):
     _outcome_spec = ("result", "error", "execution result requires exactly one of result or error")
 
     method: Literal["worker.execute"]
     job_id: int
     assignment_token: str
+    # Display-only metadata stays outside terminal() and its durable digest.
+    codex_usage: list[UsageWindow] = Field(default_factory=list, max_length=2, exclude_if=lambda v: not v)
     result: ExecutionResult | None = None
     error: str | None = None
 

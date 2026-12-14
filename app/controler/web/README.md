@@ -87,7 +87,7 @@ API 错误显式显示，已有内容不会被示例数据替换；Worker 离线
 点击条目保留当前详情页签，手机点击后关闭任务导航；刷新当前视图同时更新 Inbox。
 Inbox 可折叠，原有阶段分组保留；它只提供导航，不自动重试、归档或修改 GitHub。
 
-Flow 详情状态栏为当前 Codex 轮次单独订阅 `GET /api/flows/<id>/agent-usage?attempt_id=<attempt>`。打开详情时读取一次，之后仅在共享 SSE 收到当前 Flow 的 `flow.job.finished.v2` 时重新读取。收到快照或连接出错后关闭本次订阅，不定时轮询。事件 `agent.usage.v1` 展示该会话最近记录的账号额度已用百分比，悬停查看重置时间。Worker 只读取已校验会话文件末尾最多 8 MiB，不主动请求供应商。历史记录可能落后于账号实际用量。窗口过期、Worker 离线或后端未提供额度时显示暂无数据。此功能使用 Worker 协议 v48，需同步升级 control 和 Worker。
+Flow 详情状态栏复用 `/api/flow-events`。Worker 在 Codex coding job 完成时，从本次会话已校验的文件末尾最多读取 8 MiB，随执行回执附带最新额度，不主动请求供应商。控制端仅在内存中按 Worker 保存最近一次有效快照。变化时广播 `agent.usage.v1`（`worker_id` 和 `windows`），新连接或需要重新同步时由 `ready.codex_usage` 提供快照。前端按当前 Worker 和编码后端展示，额度窗口到期后隐藏，不轮询。假设同一 Worker 的 Codex 会话共用账号，跨 Worker 不合并；控制端重启后需等待下一次上报。此功能使用 Worker 协议 v49，需同步升级 control 和 Worker。
 
 看板、侧栏和 Flow 详情共用同源 SSE 连接 `GET /api/flow-events`。首次连接收到 `ready` 后，列表一次读取当前筛选下 Flow ID 最大的 50 条，按阶段展示任务，并显示各阶段的匹配总数。某个阶段还有更早的任务时，可从首屏游标继续单独读取该阶段。之后，`serve` 在业务操作提交成功后广播已知结果，推送和补发都不读写数据库，不按标签页查询卡片。每 15 秒发送一条 `: keep-alive` 注释，不改变事件 ID。
 

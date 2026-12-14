@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import subprocess
 import tempfile
@@ -13,6 +14,7 @@ from xml.sax.saxutils import escape
 from loguru import logger
 from pydantic import JsonValue, ValidationError
 
+from app.contracts.conversation import ConversationFailure
 from app.contracts.protocol.execution import (
     ArchiveResult,
     ArchiveTask,
@@ -38,7 +40,7 @@ from app.domain.models import (
     VcsKind,
     utcnow,
 )
-from app.worker.agents.base import CodingAgent
+from app.worker.agents.base import CodexUsageReader, CodingAgent
 from app.worker.execution.mcp import FlowToolCaller, WorkerMCP
 from app.worker.state.execution import ExecutionState, ExecutionStateError
 from app.worker.state.record import AgentInvocationRecord
@@ -206,6 +208,12 @@ class WorkerExecutor:
         except (OSError, ExecutionStateError, VcsVerificationError, subprocess.CalledProcessError) as error:
             # Display metadata must not turn a completed coding task into a failure.
             logger.debug("workspace diff unavailable after execution: {}", type(error).__name__)
+        if result.session_id and isinstance(agent, CodexUsageReader):
+            try:
+                async with asyncio.timeout(1):
+                    self.state.codex_usage = await asyncio.to_thread(agent.read_codex_usage, result.session_id)
+            except (ConversationFailure, OSError, ValueError, RecursionError) as error:
+                logger.debug("quota unavailable after coding: {}", type(error).__name__)
         return result
 
     async def _initialize_workspace(self, task: WorkspaceInitTask, secret: PushCapability | None) -> WorkspaceInitResult:

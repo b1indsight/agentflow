@@ -8,7 +8,6 @@ import pytest
 from app.contracts.conversation import ConversationFailure, HistoryQuery
 from app.contracts.turn_content import render_turn_message
 from app.worker.agents.amp import AmpCodingAgent, AmpProcessResult
-from app.worker.agents.base import CodingAgent
 from app.worker.agents.codex import CodexAgent
 from app.worker.agents.codex import history as codex_history
 
@@ -31,7 +30,7 @@ def test_long_amp_session_backfills_once_and_survives_restart(tmp_path, monkeypa
         binary.unlink(missing_ok=True)
 
 
-def codex_agent(root: Path, monkeypatch: pytest.MonkeyPatch) -> CodingAgent:
+def codex_agent(root: Path, monkeypatch: pytest.MonkeyPatch) -> CodexAgent:
     """Read test rollouts through the public agent API, without coding authorization."""
     monkeypatch.setenv("CODEX_HOME", str(root))
     return CodexAgent()
@@ -66,9 +65,8 @@ def test_usage_reads_latest_complete_quota_without_conversation_content(tmp_path
     with path.open("a") as file:
         file.write('{"rate_limits":' + "[" * 2000 + "]" * 2000 + "}\n")
         file.write(json.dumps(snapshot(42)))
-    page = codex_agent(tmp_path, monkeypatch).read_history(HistoryQuery(session_id=SESSION, usage_only=True))
-    assert not page.items
-    assert [window.model_dump() for window in page.usage] == [
+    windows = codex_agent(tmp_path, monkeypatch).read_codex_usage(SESSION)
+    assert [window.model_dump() for window in windows] == [
         {"used_percent": 0, "window_minutes": 300, "resets_at": 1900000000},
     ]
 

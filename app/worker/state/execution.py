@@ -17,6 +17,7 @@ from app.contracts.protocol.execution import (
     RecoveryDescriptor,
     Succeeded,
     TerminalPayload,
+    UsageWindow,
     WorkspaceInitTask,
     terminal_digest,
 )
@@ -46,6 +47,7 @@ class ExecutionState:
         self.assignment: AssignmentArguments | None = None
         # Any issued token may be echoed much later in the agent's terminal output.
         self.push_tokens: set[SecretStr] = set()
+        self.codex_usage: list[UsageWindow] = []
 
     def coding_vcs(self, attempt_id: int) -> VcsKind | None:
         with transaction(self.worker_root) as db:
@@ -229,6 +231,7 @@ class ExecutionState:
         )
         self._write(record)
         self.push_tokens = set()
+        self.codex_usage = []
         self.assignment = assignment
         return record
 

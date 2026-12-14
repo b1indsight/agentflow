@@ -21,10 +21,10 @@ from app.contracts.conversation import (
     HistoryItem,
     HistoryPage,
     HistoryQuery,
-    UsageWindow,
 )
 from app.contracts.files import MAX_FILE_BASE64, MAX_FILE_BYTES, FileFailure
 from app.contracts.input_images import decode_image
+from app.contracts.protocol.execution import UsageWindow
 from app.domain.models import AgentModelSettings
 from app.worker.agents.history_file import (
     MAX_LINE,
@@ -317,6 +317,20 @@ class CodexHistory:
         finally:
             self._reads.release()
 
+    def usage(self, session_id: str) -> list[UsageWindow]:
+        """Sample only the verified rollout of the just-finished coding session."""
+        if not self._reads.acquire(blocking=False):
+            return []
+        try:
+            path = self._path(session_id)
+            if path is None:
+                return []
+            with open_history_file(self.root, path) as file:
+                self._read_metadata(file, session_id)
+                return _latest_usage(file)
+        finally:
+            self._reads.release()
+
     def _path(self, session_id: str) -> Path | None:
         # Prefer the active copy during archival; opening validates the candidate.
         count = 0
@@ -398,8 +412,6 @@ class CodexHistory:
             return HistoryPage(session_id=query.session_id, status="not_found")
         with open_history_file(self.root, path) as file:
             identity = self._seek_history(file, query)
-            if query.usage_only:
-                return HistoryPage(session_id=query.session_id, usage=_latest_usage(file))
             return self._read_page(file, query, identity)
 
     @staticmethod

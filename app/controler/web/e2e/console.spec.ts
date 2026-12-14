@@ -8025,7 +8025,6 @@ for (const incomplete of [
     finish();
     await expect(inbox.locator(".flow-tab-title")).toHaveText(created.title);
     await expect(inbox.locator(".count")).toHaveText("1");
-    expect(reads).toBe(1);
   });
 }
 
@@ -8069,36 +8068,41 @@ test("creation is counted once when an overlapping first page already includes i
   expect(cursors).toEqual([null, "below-92"]);
 });
 
-test("current attempt quota refreshes only when a job finishes", async ({
+test("the status line displays worker quota from the shared Flow stream", async ({
   page,
 }) => {
   await page.clock.install({ time: new Date(2099999970 * 1000) });
   const { promise: finished, resolve: finishJob } = deferred();
+  const weekly = {
+    used_percent: 64,
+    window_minutes: 10080,
+    resets_at: 2100050000,
+  };
+  const initial = {
+    codex_usage: {
+      "worker-1": [
+        { used_percent: 0, window_minutes: 300, resets_at: 2100000000 },
+        weekly,
+      ],
+    },
+  };
+  let connections = 0;
+  let reads = 0;
+  page.on("request", (request) => {
+    if (request.url().includes("/agent-usage")) reads++;
+  });
   await page.route("**/api/flow-events", async (route) => {
-    await finished;
+    const first = ++connections === 1;
+    if (!first) await finished;
+    const update = {
+      worker_id: "worker-1",
+      windows: [{ ...weekly, used_percent: 65 }],
+    };
     await route.fulfill({
       contentType: "text/event-stream",
-      body: 'event: flow.job.finished.v2\ndata: {"flow_id":42,"payload":{"job_id":7,"status":null}}\n\n',
-    });
-  });
-  let reads = 0;
-  await page.route("**/api/flows/42/agent-usage?attempt_id=73", (route) => {
-    const windows = [
-      {
-        used_percent: 64 + reads++,
-        window_minutes: 10080,
-        resets_at: 2100050000,
-      },
-    ];
-    if (reads === 1)
-      windows.unshift({
-        used_percent: 0,
-        window_minutes: 300,
-        resets_at: 2100000000,
-      });
-    return route.fulfill({
-      contentType: "text/event-stream",
-      body: `event: agent.usage.v1\ndata: ${JSON.stringify(windows)}\n\n`,
+      body: first
+        ? `retry: 50\nid: 1\nevent: ready\ndata: ${JSON.stringify(initial)}\n\n`
+        : `retry: 60000\nid: 2\nevent: agent.usage.v1\ndata: ${JSON.stringify(update)}\n\n`,
     });
   });
   await page.goto("/#flow/42/conversation");
@@ -8113,8 +8117,8 @@ test("current attempt quota refreshes only when a job finishes", async ({
   // A quiet job may run much longer than the former two-minute cache lifetime.
   await page.clock.fastForward(180_000);
   await expect(usage).toHaveText("Codex 已用周 64%");
-  expect(reads).toBe(1);
+
   finishJob();
   await expect(usage).toHaveText("Codex 已用周 65%");
-  expect(reads).toBe(2);
+  expect(reads).toBe(0);
 });

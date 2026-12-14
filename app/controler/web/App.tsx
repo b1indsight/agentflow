@@ -72,6 +72,7 @@ import { Button } from "./components/ui/button";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "./components/ui/tabs";
 import { type ActivityRefresh, useConversation } from "./useConversation";
 import type {
+  CodexUsage,
   FlowDetail,
   FlowStatus,
   FlowSummary,
@@ -432,7 +433,7 @@ function Detail({
   load,
   refresh,
   detailRevision,
-  lastFinishedJob,
+  codexUsage,
   onChanged,
   onBack,
 }: {
@@ -446,7 +447,7 @@ function Detail({
   load: (p?: Phase) => void;
   refresh: number;
   detailRevision: number;
-  lastFinishedJob: number | null;
+  codexUsage: CodexUsage;
   onChanged: (flow: FlowDetail) => void;
   onBack: () => void;
 }) {
@@ -618,7 +619,7 @@ function Detail({
         tab={tab}
         refresh={refresh}
         detailRevision={detailRevision}
-        lastFinishedJob={lastFinishedJob}
+        codexUsage={codexUsage}
         onChanged={onChanged}
         onBack={onBack}
         nav={nav}
@@ -635,7 +636,7 @@ function DetailPanel({
   tab,
   refresh,
   detailRevision,
-  lastFinishedJob,
+  codexUsage,
   onChanged,
   onBack,
   nav,
@@ -647,7 +648,7 @@ function DetailPanel({
   tab: Tab;
   refresh: number;
   detailRevision: number;
-  lastFinishedJob: number | null;
+  codexUsage: CodexUsage;
   onChanged: (flow: FlowDetail) => void;
   onBack: () => void;
   nav: boolean;
@@ -1070,7 +1071,7 @@ function DetailPanel({
                 <AgentUsage
                   key={freshFlow.current_attempt_id}
                   flow={freshFlow}
-                  lastFinishedJob={lastFinishedJob}
+                  codexUsage={codexUsage}
                 />
               )}
           </div>
@@ -1944,7 +1945,7 @@ export default function App() {
     [boardStarted, setBoardStarted] = useState(!current.settings),
     [mobilePhase, setMobilePhase] = useState<Phase>("running"),
     [detailRevision, setDetailRevision] = useState(0),
-    [lastFinishedJob, setLastFinishedJob] = useState<number | null>(null),
+    [codexUsage, setCodexUsage] = useState<CodexUsage>(() => new Map()),
     [boardRevision, setBoardRevision] = useState(0),
     [pages, setColumns] = useState(blank),
     [pageCounts, setCounts] = useState(
@@ -2163,7 +2164,7 @@ export default function App() {
     const events = subscribeFlowEvents({
       openFlowId,
       refreshList: () => load(),
-      onJobFinished: setLastFinishedJob,
+      onUsage: setCodexUsage,
       refreshDetail: () => setDetailRevision((revision) => revision + 1),
       applyStatus: (id, status) => {
         // Until a pending POST or page reveals its IDs, keep events for
@@ -2369,7 +2370,7 @@ export default function App() {
           load={load}
           refresh={refresh}
           detailRevision={detailRevision}
-          lastFinishedJob={lastFinishedJob}
+          codexUsage={codexUsage}
           onChanged={(detail) => updateSummary(flowSummary(detail))}
           onBack={() => (location.hash = "board")}
         />

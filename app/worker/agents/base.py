@@ -9,13 +9,14 @@ from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import Literal, Protocol
+from typing import Literal, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError
 
 from app.contracts.catalog import CatalogModel
 from app.contracts.conversation import HistoryPage, HistoryQuery
 from app.contracts.files import MAX_FILE_BYTES, FileFailure
+from app.contracts.protocol.execution import UsageWindow
 from app.domain.inference_models import InferenceMessage
 from app.domain.json import strict_json
 from app.domain.models import CodingExecutionContext, CodingExecutionResult
@@ -81,6 +82,13 @@ def _read(path: Path, expected: LocalFile | None = None) -> tuple[LocalFile, byt
         if len(content) > MAX_FILE_BYTES:
             raise FileFailure("file_too_large")
         return identity, content
+
+
+@runtime_checkable
+class CodexUsageReader(Protocol):
+    """Optional local account quota reporting after a coding turn."""
+
+    def read_codex_usage(self, session_id: str) -> list[UsageWindow]: ...
 
 
 class CodingAgent(Protocol):

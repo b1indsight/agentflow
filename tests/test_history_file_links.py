@@ -36,15 +36,6 @@ def worker(tmp_path, monkeypatch):
     ))
 
 
-@pytest.mark.parametrize("session_id", [AMP_SESSION, f"agy-{SESSION}"])
-async def test_unsupported_usage_never_reads_history(worker, session_id, monkeypatch):
-    # A quota request must not export a transcript on backends without a usage reader.
-    for agent in worker._agents.values():
-        monkeypatch.setattr(agent, "read_history", lambda _: pytest.fail("unexpected history read"))
-    page = await worker.read_history(HistoryQuery(session_id=session_id, usage_only=True))
-    assert page.status == "unsupported" and not page.items
-
-
 async def test_oversized_tool_screenshots_use_local_file_registration(worker, tmp_path, monkeypatch):
     # Three screenshots in one tool result used to strand the cursor before the next message.
     images = [b"\x89PNG\r\n\x1a\n" + bytes([i]) * 70_000 for i in range(3)]

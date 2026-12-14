@@ -74,6 +74,7 @@ from app.persistence.database import Database
 from app.persistence.jobs import JobStore
 from app.persistence.session_archives import SessionArchiveStore
 from app.persistence.stops import StopIntent, StopStore
+from app.plugins import emit_hook
 from app.telemetry.metrics import Metrics
 
 
@@ -449,6 +450,9 @@ class ServerCallbacks:
         if receipt in {"conflict", "rejected"}:
             raise ProtocolViolation("result conflicts with persisted assignment facts")
         if receipt != "applied":
+            if job.kind is JobKind.CODING and item.codex_usage and job.result_digest is None:
+                emit_hook(self.coordinator.plugins, "on_codex_usage",
+                          worker_id=self.worker_id, windows=item.codex_usage)
             await self.results.apply(job.id)
 
     async def on_accept_result(self, item: AcceptResultRequest, message: WorkerMessageUnion) -> None:

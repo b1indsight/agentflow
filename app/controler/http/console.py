@@ -37,7 +37,6 @@ from app.contracts.console import (
 )
 from app.contracts.protocol.common import call_header
 from app.contracts.protocol.workspace import WorkspaceDiffQuery, WorkspaceDiffResult
-from app.controler.console.events import usage_frames
 from app.controler.runtime import ServerRuntime
 from app.controler.workers.catalog import read_catalog
 from app.controler.workflow.creation import FlowService
@@ -140,15 +139,6 @@ async def repos(
     runtime: Runtime, cursor: Cursor = None, limit: int = Query(default=100, ge=1, le=100)
 ) -> RepositoryPage:
     return await runtime.console.db(partial(ConsoleStore(runtime.database).repos, cursor=cursor, limit=limit))
-
-
-@router.get("/flows/{flow_id}/agent-usage", response_class=StreamingResponse)
-async def agent_usage(
-    request: Request, runtime: Runtime, flow_id: FlowId, attempt_id: Annotated[int, Query(gt=0)],
-) -> StreamingResponse:
-    frames = usage_frames(runtime.conversations, flow_id, attempt_id, request.state.owner_expires_at)
-    return StreamingResponse(frames, media_type="text/event-stream",
-                             headers={"X-Accel-Buffering": "no", "Cache-Control": "no-store"})
 
 
 @router.get("/flow-events", response_class=StreamingResponse)

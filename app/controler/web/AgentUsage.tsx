@@ -1,11 +1,5 @@
 import { useEffect, useState } from "react";
-import { agentLabels, type FlowDetail } from "./types";
-
-interface UsageWindow {
-  used_percent: number;
-  window_minutes: number;
-  resets_at: number;
-}
+import { agentLabels, type CodexUsage, type FlowDetail } from "./types";
 
 function duration(minutes: number) {
   if (minutes === 10080) return "周";
@@ -13,50 +7,30 @@ function duration(minutes: number) {
   return `${minutes}m`;
 }
 
-/** Mounted per attempt so a replacement agent never inherits the previous quota. */
 export function AgentUsage({
   flow,
-  lastFinishedJob,
+  codexUsage,
 }: {
   flow: FlowDetail;
-  lastFinishedJob: number | null;
+  codexUsage: CodexUsage;
 }) {
-  const {
-    id,
-    current_attempt_id: attempt,
-    current_attempt_coding_agent: agent,
-  } = flow;
-  const [windows, setWindows] = useState<UsageWindow[]>([]);
+  const agent = flow.current_attempt_coding_agent;
+  const snapshot =
+    agent === "codex" && flow.worker_id
+      ? codexUsage.get(flow.worker_id)
+      : undefined;
+  const [now, setNow] = useState(Date.now);
+  const windows = snapshot?.filter((w) => w.resets_at * 1000 > now) ?? [];
+  const next = Math.min(...windows.map((w) => w.resets_at * 1000));
+  // A reset only changes what is visible. The next reading comes from a coding job.
   useEffect(() => {
-    if (agent !== "codex") return;
-    const events = new EventSource(
-      `/api/flows/${id}/agent-usage?attempt_id=${attempt}`,
-    );
-    // EventSource reconnects after EOF unless the client explicitly closes it.
-    events.addEventListener("agent.usage.v1", (event: MessageEvent<string>) => {
-      events.close();
-      setWindows(JSON.parse(event.data));
-    });
-    events.onerror = () => {
-      events.close();
-      setWindows([]);
-    };
-    return () => events.close();
-  }, [id, attempt, agent, lastFinishedJob]);
-
-  useEffect(() => {
-    if (!windows.length) return;
-    const next = Math.min(...windows.map((w) => w.resets_at * 1000));
+    if (!Number.isFinite(next)) return;
     const expiry = window.setTimeout(
-      () => {
-        setWindows((current) =>
-          current.filter((w) => w.resets_at * 1000 > Date.now()),
-        );
-      },
+      () => setNow(Date.now()),
       Math.min(next - Date.now(), 2_147_483_647),
     );
     return () => window.clearTimeout(expiry);
-  }, [windows]);
+  }, [next, now]);
 
   if (!agent) return null;
   return (
@@ -65,7 +39,7 @@ export function AgentUsage({
       {windows.map(({ used_percent, window_minutes, resets_at }, index) => (
         <span
           key={index}
-          title={`会话最近记录 · ${new Date(resets_at * 1000).toLocaleString()} 重置`}
+          title={`Worker 最近上报 · ${new Date(resets_at * 1000).toLocaleString()} 重置`}
         >
           {duration(window_minutes)} {used_percent}%
         </span>

@@ -31,7 +31,7 @@ test("Flow events revalidate only the open detail and ready restores snapshots",
   let open: number | null = 42;
   let snapshots = 0;
   const statuses: number[] = [];
-  const jobs: number[] = [];
+  const usage: (number | undefined)[] = [];
   const reads: string[] = [];
   t.mock.method(globalThis, "fetch", async (url: URL) => {
     reads.push(url.pathname + url.search);
@@ -40,7 +40,7 @@ test("Flow events revalidate only the open detail and ready restores snapshots",
   const events = subscribeFlowEvents({
     openFlowId: () => open,
     refreshList: () => snapshots++,
-    onJobFinished: (id) => jobs.push(id),
+    onUsage: (snapshot) => usage.push(snapshot.get("w")?.[0].used_percent),
     refreshDetail: () => {
       void getFlow(open!, undefined, false);
     },
@@ -55,15 +55,29 @@ test("Flow events revalidate only the open detail and ready restores snapshots",
   send("flow.status.v1", 7, { status: { lifecycle: "blocked" } });
   assert.deepEqual(statuses, [7]);
   assert.deepEqual(reads, []);
-  send("flow.job.finished.v2", 42, { job_id: 5, status: null });
-  send("flow.job.finished.v2", 7, { job_id: 6, status: null });
-  assert.deepEqual(jobs, [5]);
+  send("flow.job.finished.v2", 42, { status: null });
   open = 7;
   send("flow.detail.v1", 42, {});
   send("flow.detail.v1", 7, {});
-  events.dispatchEvent(new Event("ready"));
+  const window = {
+    used_percent: 5,
+    window_minutes: 300,
+    resets_at: 2100000000,
+  };
+  events.dispatchEvent(
+    new MessageEvent("ready", {
+      data: JSON.stringify({ codex_usage: { w: [window] } }),
+    }),
+  );
   open = null;
-  events.dispatchEvent(new Event("ready"));
+  events.dispatchEvent(
+    new MessageEvent("agent.usage.v1", {
+      data: JSON.stringify({ worker_id: "other", windows: [window] }),
+    }),
+  );
+  // A restarted controller has no snapshots. Forget readings from the old stream.
+  events.dispatchEvent(new MessageEvent("ready", { data: "{}" }));
+  assert.deepEqual(usage, [5, 5, undefined]);
   assert.deepEqual(reads, [
     "/api/flows/7?sync=false",
     "/api/flows/7?sync=false",

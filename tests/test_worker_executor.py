@@ -171,6 +171,20 @@ async def test_successful_exit_with_invalid_turn_output_fails_verification(
     assert "invalid coding output" in result.last_message
 
 
+async def test_quota_read_failure_preserves_coding_result(tmp_path, initial_workspace, monkeypatch):
+    # A rollout can disappear during archival after the agent's work has already succeeded.
+    journal, pool = initial_workspace
+    agent = RecordingAgent()
+    sample = Mock(side_effect=FileNotFoundError())
+    monkeypatch.setattr(agent, "read_codex_usage", sample, raising=False)
+    executor = WorkerExecutor(tmp_path, agent, worker_id="worker-1", state=journal, workspaces=pool)
+    result = CodingResult(session_id="session-1", last_message="done", exit_code=0)
+    monkeypatch.setattr(executor, "_code", AsyncMock(return_value=result))
+    assert await executor.execute(journal.assignment.task, tool_caller=RecordingToolCaller()) is result
+    sample.assert_called_once_with("session-1")
+    assert not journal.codex_usage
+
+
 async def test_selected_cli_unavailable_does_not_fall_back_to_default(tmp_path, initial_workspace):
     journal, pool = initial_workspace
     task = journal.assignment.task

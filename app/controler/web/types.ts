@@ -6,6 +6,14 @@ export type ArchiveReason = "succeeded" | "abandoned";
 export const codingAgents = ["codex", "amp", "agy"] as const;
 export type CodingAgent = (typeof codingAgents)[number];
 export const agentLabels = { codex: "Codex", amp: "Amp", agy: "Antigravity" };
+export interface UsageWindow {
+  used_percent: number;
+  window_minutes: number;
+  resets_at: number;
+}
+
+export type CodexUsage = ReadonlyMap<string, UsageWindow[]>;
+
 export interface WorkerAgent {
   worker_id: string;
   coding_agent: CodingAgent;

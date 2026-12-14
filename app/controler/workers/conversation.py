@@ -18,7 +18,6 @@ from app.contracts.conversation import (
     HistoryPage,
     HistoryQuery,
     SessionHistory,
-    UsageWindow,
 )
 from app.contracts.protocol.common import call_header
 from app.contracts.protocol.messages import ServerMessageUnion, WorkerMessageUnion
@@ -101,28 +100,6 @@ class ConversationService:
         if len(attempts) > 128:
             raise ConversationFailure("history_limit")
         return execution.worker_id, list(attempts.values())
-
-    def _usage_session(self, flow_id: int, attempt_id: int) -> tuple[str, str] | None:
-        flow = self.flows.get_flow(flow_id)
-        if flow is None or flow.history_only or flow.current_attempt_id != attempt_id:
-            return None
-        attempt = self.attempts.get_current_attempt(flow)
-        if attempt.coding_agent != "codex" or not attempt.codex_session_id:
-            return None
-        owner = self.attempts.session_worker(attempt.id)
-        return (owner, attempt.codex_session_id) if owner else None
-
-    async def usage(self, flow_id: int, attempt_id: int) -> list[UsageWindow]:
-        """Ask only the current session owner for a quota snapshot."""
-        session = await asyncio.to_thread(self._usage_session, flow_id, attempt_id)
-        if session is None:
-            return []
-        owner, session_id = session
-        try:
-            query = HistoryQuery(session_id=session_id, usage_only=True)
-        except ValidationError as exc:
-            raise ConversationFailure("history_unreadable") from exc
-        return (await self.broker.query(owner, query)).usage
 
     async def read(self, flow_id: int, cursor: str | None, limit: int) -> ConversationPage:
         """Read one session per HTTP page; control owns cross-session continuation."""

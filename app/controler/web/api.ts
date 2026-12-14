@@ -3,7 +3,9 @@ import { jsonCacheBytes, SessionCache } from "./sessionCache";
 import { codingAgents, type CodingAgent, type WorkerAgent } from "./types";
 import type {
   ActivityPage,
+  CodexUsage,
   CodingModelSettings,
+  UsageWindow,
   ContentPage,
   FlowDetail,
   FlowPage,
@@ -394,13 +396,13 @@ export function subscribeFlowEvents({
   openFlowId,
   refreshList,
   refreshDetail,
-  onJobFinished,
+  onUsage,
   applyStatus,
 }: {
   openFlowId: () => number | null;
   refreshList: () => void;
   refreshDetail: () => void;
-  onJobFinished: (jobId: number) => void;
+  onUsage: (usage: CodexUsage) => void;
   applyStatus: (id: number, status: FlowStatus) => void;
 }) {
   const events = new EventSource("/api/flow-events");
@@ -409,7 +411,20 @@ export function subscribeFlowEvents({
     initialized = true;
     refreshList();
   };
-  events.addEventListener("ready", () => {
+  let usage = new Map<string, UsageWindow[]>();
+  events.addEventListener("agent.usage.v1", (event: MessageEvent<string>) => {
+    const {
+      worker_id,
+      windows,
+    }: { worker_id: string; windows: UsageWindow[] } = JSON.parse(event.data);
+    usage = new Map(usage).set(worker_id, windows);
+    onUsage(usage);
+  });
+  events.addEventListener("ready", (event: MessageEvent<string>) => {
+    const { codex_usage }: { codex_usage?: Record<string, UsageWindow[]> } =
+      JSON.parse(event.data);
+    usage = new Map(Object.entries(codex_usage ?? {}));
+    onUsage(usage);
     snapshot();
     if (openFlowId() !== null) refreshDetail();
   });
@@ -422,15 +437,9 @@ export function subscribeFlowEvents({
       payload,
     }: {
       flow_id: number;
-      payload: { status: FlowStatus | null; job_id?: number };
+      payload: { status?: FlowStatus | null };
     } = JSON.parse(event.data);
     if (payload.status) applyStatus(flow_id, payload.status);
-    if (
-      event.type === "flow.job.finished.v2" &&
-      flow_id === openFlowId() &&
-      payload.job_id !== undefined
-    )
-      onJobFinished(payload.job_id);
   };
   events.addEventListener("flow.status.v1", changed);
   events.addEventListener("flow.job.finished.v2", changed);

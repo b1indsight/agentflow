@@ -9,8 +9,7 @@ from itertools import pairwise
 from time import time, time_ns
 from uuid import uuid4
 
-from app.contracts.conversation import ConversationFailure
-from app.controler.workers.conversation import ConversationService
+from app.contracts.protocol.execution import UsageWindow
 from app.domain.models import Flow, Job, JobState
 from app.plugins.hookspecs import hookimpl
 
@@ -29,6 +28,7 @@ class FlowEventStream:
         self._ms = self._seq = 0
         self._recent = deque([(self._identity(), READY)], maxlen=REPLAY_LIMIT + 1)
         self._changed = asyncio.Event()
+        self._codex_usage: dict[str, list[dict[str, object]]] = {}
 
     def _identity(self) -> str:
         return f"{self._ms:013d}-{self._seq:019d}-{self._server}"
@@ -54,6 +54,19 @@ class FlowEventStream:
         if job.flow_id is not None:
             self._publish("flow.job.finished.v2", job.flow_id, job_id=job.id, kind=job.kind,
                           state=state, status=self._status(flow) if flow is not None else None)
+
+    @hookimpl
+    def on_codex_usage(self, worker_id: str, windows: list[UsageWindow]) -> None:
+        """Share the latest account reading across Flows using Codex on this worker."""
+        with suppress(RuntimeError):
+            self._loop.call_soon_threadsafe(self._update_usage, worker_id, windows)
+
+    def _update_usage(self, worker_id: str, windows: list[UsageWindow]) -> None:
+        snapshot = [window.model_dump() for window in windows if window.resets_at > time()]
+        if snapshot and snapshot != self._codex_usage.get(worker_id):
+            self._codex_usage[worker_id] = snapshot
+            data = json.dumps({"worker_id": worker_id, "windows": snapshot})
+            self._append(f"event: agent.usage.v1\ndata: {data}\n\n")
 
     def _publish(self, event: str, flow_id: int, **payload: object) -> None:
         data = json.dumps({"flow_id": flow_id, "payload": payload})
@@ -93,23 +106,7 @@ class FlowEventStream:
                 # A live tab normally needs only the newest pair.
                 last_id, frame = next((newer for newer, (cursor, _) in pairwise(reversed(self._recent))
                                        if cursor == last_id), (head, READY))
+                if frame == READY and self._codex_usage:
+                    data = json.dumps({"codex_usage": self._codex_usage})
+                    frame = f"event: ready\ndata: {data}\n\n"
                 yield f"id: {last_id}\n{frame}"
-
-
-async def usage_frames(
-    conversations: ConversationService, flow_id: int, attempt_id: int, expires_at: int,
-) -> AsyncGenerator[str]:
-    """Send one snapshot for the open attempt after a job completes or the detail opens."""
-    if time() >= expires_at:
-        return
-    try:
-        async with asyncio.timeout(expires_at - time()):
-            windows = await conversations.usage(flow_id, attempt_id)
-    except TimeoutError:
-        return
-    except ConversationFailure:
-        windows = []
-    now = time()
-    if now < expires_at:
-        data = [window.model_dump() for window in windows if window.resets_at > now]
-        yield f"event: agent.usage.v1\ndata: {json.dumps(data)}\n\n"
