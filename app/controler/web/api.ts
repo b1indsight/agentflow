@@ -576,6 +576,7 @@ export const getInferenceNotices = (
 export const getActivity = (
   id: number,
   params: {
+    backward?: boolean;
     cursor?: string | null;
     snapshot?: number;
     refresh?: boolean;

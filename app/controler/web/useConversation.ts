@@ -21,7 +21,8 @@ type Page = {
   records: ActivityIdentity[];
   upper: ActivityIdentity;
 };
-type Read = "next" | "tail" | "refresh" | "revisit" | "body";
+type Load = "next" | "tail" | "refresh" | "latest" | "previous";
+type Read = Load | "revisit" | "body";
 export type ActivityRefresh = { toolbar: number; inputs: number };
 
 /** Pages retain their own version until revisited; only full items are evictable. */
@@ -106,19 +107,20 @@ function comparePosition(a: ActivityIdentity, b: ActivityIdentity) {
   return left.length - right.length;
 }
 
-/** Append a live tail, or replace only the revisited interval in the new snapshot. */
+/** Merge a tail, an earlier page or a revisited interval while keeping the live tail cursor. */
 export function mergeActivityPage(
   before: ConversationState,
   page: ActivityPage,
   cursor: string | null,
   wanted: ReadonlySet<string>,
-  range?: Page,
+  target?: Page | "previous",
 ): ConversationState {
-  if (range && page.snapshot !== before.snapshot)
+  const range = target === "previous" ? undefined : target;
+  if (target && page.snapshot !== before.snapshot)
     throw new Error("交互快照不一致，请刷新后重试");
   if (page.has_more && (!page.next_cursor || page.next_cursor === cursor))
     throw new Error("交互分页未前进，请重试");
-  if (!range && !page.items.length)
+  if (!target && !page.items.length)
     return {
       ...before,
       snapshot: page.snapshot,
@@ -130,6 +132,16 @@ export function mergeActivityPage(
       busy: false,
       error: null,
     };
+  if (target === "previous" && !page.items.length) {
+    // Corrections moved every earlier record beyond the old boundary.
+    const [first, ...rest] = before.pages;
+    return {
+      ...before,
+      pages: [{ ...first, cursor: null }, ...rest],
+      busy: false,
+      error: null,
+    };
+  }
   const accepted = range
     ? page.items.filter((item) => comparePosition(item, range.upper) <= 0)
     : page.items;
@@ -170,7 +182,8 @@ export function mergeActivityPage(
     const records = old.records.filter((item) => !keys.has(item.key));
     return [{ ...old, records }];
   });
-  if (!range) pages.push(...replacement);
+  if (target === "previous") pages.unshift(...replacement);
+  else if (!range) pages.push(...replacement);
   const items = new Map(before.items);
   if (range)
     for (const old of range.records) {
@@ -183,10 +196,10 @@ export function mergeActivityPage(
     items: cacheBodies(items, accepted, wanted),
     snapshot: page.snapshot,
     total: page.total,
-    next_cursor: range ? before.next_cursor : page.next_cursor,
-    has_more: range ? before.has_more : page.has_more,
+    next_cursor: target ? before.next_cursor : page.next_cursor,
+    has_more: target ? before.has_more : page.has_more,
     sources: page.sources,
-    changes: range ? before.changes : page.changes,
+    changes: target ? before.changes : page.changes,
     busy: false,
     error: null,
   };
@@ -322,7 +335,10 @@ export function useConversation(
       const c = new AbortController();
       controller.current = c;
       const before = current.current;
-      const cursor = range ? range.cursor : before.next_cursor;
+      const backward = mode === "latest" || mode === "previous";
+      let cursor = range ? range.cursor : before.next_cursor;
+      if (mode === "latest") cursor = null;
+      if (mode === "previous") cursor = before.pages[0].cursor;
       if (!range) revisit.current.clear();
       put({ ...before, busy: true, error: null });
       try {
@@ -341,8 +357,11 @@ export function useConversation(
           flowId,
           {
             cursor,
+            backward: backward || undefined,
             snapshot:
-              range || historyOnly ? (before.snapshot ?? undefined) : undefined,
+              range || historyOnly || mode === "previous"
+                ? (before.snapshot ?? undefined)
+                : undefined,
             ...(mode === "refresh" && { refresh: true }),
             ...((mode === "refresh" || mode === "tail") && {
               since: before.snapshot ?? undefined,
@@ -350,8 +369,17 @@ export function useConversation(
           },
           c.signal,
         );
-        if (!c.signal.aborted)
-          put(mergeActivityPage(before, page, cursor, wanted.current, range));
+        if (c.signal.aborted) return;
+        // Replace the window on jump so skipped records never appear adjacent to the tail.
+        put(
+          mergeActivityPage(
+            mode === "latest" ? empty() : before,
+            page,
+            backward ? (page.previous_cursor ?? null) : cursor,
+            wanted.current,
+            mode === "previous" ? mode : range,
+          ),
+        );
       } catch (e) {
         if (!c.signal.aborted)
           put({
@@ -368,9 +396,10 @@ export function useConversation(
     [flowId, historyOnly],
   );
   const load = useCallback(
-    (mode: "next" | "tail" | "refresh" = "next") => {
+    (mode: Load = "next") => {
       const s = current.current;
-      if (s.busy || (mode === "next" && !s.has_more)) return false;
+      if ((s.busy && mode !== "latest") || (mode === "next" && !s.has_more))
+        return false;
       void read(mode);
       return true;
     },

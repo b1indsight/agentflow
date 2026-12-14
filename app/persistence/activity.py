@@ -294,8 +294,11 @@ class ActivityStore(Repository):
         limit: int = 20,
         since: int | None = None,
         parent: str | None = None,
+        backward: bool = False,
     ) -> ActivityPage:
-        """Read after a position at the requested (or latest) watermark; replies stay pinned."""
+        """Read chronologically. Backward reads end at the cursor (inclusive) or the latest item."""
+        if backward and parent is not None:
+            raise ConsoleFailure("cursor_invalid")
         head = self._head(flow_id)
         position = ActivityCursor.decode(cursor) if cursor else None
         if position and (position.flow != flow_id or position.parent != parent or position.versions is not None):
@@ -310,7 +313,9 @@ class ActivityStore(Repository):
         )
         # Top-level cached intervals use the same UTF-8 key ordering in the browser.
         order = 'occurred_at,key COLLATE "C"' if parent is None else "occurred_at,key"
-        after = f" AND ({order})>(%s,%s)" if position else ""
+        comparison = "<=" if backward else ">"
+        boundary = f" AND ({order}){comparison}(%s,%s)" if position else ""
+        sort = 'occurred_at DESC,key COLLATE "C" DESC' if backward else order
         with self._db.connection() as connection:
             count = connection.execute(
                 prefix + "SELECT count(*) AS n FROM latest WHERE parent_key IS NOT DISTINCT FROM %s",
@@ -319,20 +324,29 @@ class ActivityStore(Repository):
             assert count is not None
             rows = connection.execute(
                 f"{prefix}SELECT {_SELECT} FROM latest current WHERE parent_key IS NOT DISTINCT FROM %s"
-                f"{after} ORDER BY {order} LIMIT %s",
+                f"{boundary} ORDER BY {sort} LIMIT %s",
                 (flow_id, snapshot, head["created_at"], parent,
                  *((position.time, position.key) if position else ()), limit + 1),
             ).fetchall()
-        more = len(rows) > limit
-        rows = rows[:limit]
+
+        def encode(row: Row) -> str:
+            return ActivityCursor(
+                flow=flow_id, snapshot=snapshot, time=row["occurred_at"], key=row["key"], parent=parent,
+            ).encode()
+
+        # The extra row is both the inclusive end of the previous page and the
+        # exclusive forward cursor for reloading this page after body eviction.
+        extra = rows.pop() if len(rows) > limit else None
+        previous = encode(extra) if backward and extra else None
+        more = not backward and extra is not None
+        if backward:
+            rows.reverse()
         # Live readers retain a tail position even at EOF; reply cursors still end there.
         next_cursor = cursor if parent is None else None
         if rows and (more or parent is None):
-            next_cursor = ActivityCursor(
-                flow=flow_id, snapshot=snapshot, time=rows[-1]["occurred_at"],
-                key=rows[-1]["key"], parent=parent,
-            ).encode()
+            next_cursor = encode(rows[-1])
         return ActivityPage(
+            previous_cursor=previous,
             items=[ActivityItem.model_validate(row) for row in rows],
             snapshot=snapshot,
             total=count["n"],

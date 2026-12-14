@@ -281,6 +281,7 @@ class ActivityItem(ConsoleModel):
 
 class ActivityPage(ConsoleModel):
     items: list[ActivityItem]
+    previous_cursor: str | None = None
     snapshot: int
     total: int
     next_cursor: str | None

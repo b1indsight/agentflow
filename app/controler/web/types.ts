@@ -266,6 +266,7 @@ export interface ActivityProvenanceSource extends ActivityProvenanceRange {
 }
 
 export interface ActivityPage {
+  previous_cursor?: string | null;
   items: ActivityItem[];
   snapshot: number;
   total: number;
