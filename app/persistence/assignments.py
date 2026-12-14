@@ -459,24 +459,23 @@ class AssignmentStore(Repository):
             if locked is None:
                 return False
             tx, _ = locked
-            # Recover a lost Started only against the complete frozen ArchiveTask identity.
+            # A live executor can prove its binding before a branch exists. A restarted
+            # Archive must also match its frozen command, even if Started was recorded.
             resumed = tx.exec(
                 "UPDATE jobs SET recovery_deadline=NULL, heartbeat_at=%s,"
                 " lease_expires_at=%s, updated_at=%s, started_at=COALESCE(started_at,%s)"
                 f" WHERE {_ACTIVE_ASSIGNMENT} AND kind<>'inference' AND {_ASSIGNMENT_FLOW}"
-                " AND (started_at IS NOT NULL OR (kind='archive' AND EXISTS"
-                " (SELECT 1 FROM flows f JOIN attempts a ON a.id=f.current_attempt_id"
-                " JOIN flow_executions e ON e.flow_id=f.id WHERE f.id=jobs.flow_id"
-                " AND f.state IN ('finalizing','blocked') AND a.delivery_state='merged' AND e.released_at IS NULL"
-                " AND e.worker_id=jobs.assigned_worker_id AND jobs.payload->'archive'=jsonb_build_object("
+                " AND EXISTS (SELECT 1 FROM flow_executions e WHERE e.flow_id=jobs.flow_id"
+                " AND e.released_at IS NULL AND e.worker_id=jobs.assigned_worker_id"
+                " AND e.workspace=jobs.workspace AND e.generation=jobs.generation)"
+                " AND ((kind<>'archive' AND started_at IS NOT NULL) OR (kind='archive'"
+                " AND dispatch_authorized_at IS NOT NULL AND result_received_at IS NULL AND EXISTS"
+                " (SELECT 1 FROM flows f JOIN attempts a ON a.id=f.current_attempt_id WHERE f.id=jobs.flow_id"
+                " AND f.state IN ('finalizing','blocked') AND a.delivery_state='merged'"
+                " AND jobs.payload->'archive'=jsonb_build_object("
                 " 'kind','archive','flow_id',f.id,'attempt_id',f.current_attempt_id,'repo',f.repo,"
-                " 'worker_id',e.worker_id,'delivery_version',a.delivery_version))))"
-                " AND (recovery_deadline IS NULL OR recovery_deadline>%s OR EXISTS"
-                " (SELECT 1 FROM flows f JOIN flow_executions e ON e.flow_id=f.id"
-                " JOIN attempts a ON a.id=f.current_attempt_id WHERE f.id=jobs.flow_id"
-                " AND a.delivery_branch IS NOT NULL AND f.state<>'archived'"
-                " AND e.released_at IS NULL AND e.worker_id=jobs.assigned_worker_id))",
-                (now, now + self._db.lease_duration, now, now, job_id, worker_id, token, connection_epoch, now),
+                " 'worker_id',jobs.assigned_worker_id,'delivery_version',a.delivery_version))))",
+                (now, now + self._db.lease_duration, now, now, job_id, worker_id, token, connection_epoch),
             )
             if resumed == 1:
                 tx.exec(_TOUCH_WORKER_SEEN, (now, worker_id, connection_epoch))

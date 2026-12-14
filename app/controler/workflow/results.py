@@ -234,11 +234,12 @@ class ResultApplication:
                 result_store_tx.prepare(plan)
             if plan.digest != current.result_digest:
                 raise ValueError("result plan digest conflicts with inbox")
-            can_prepare = flow.current_attempt_id == job.attempt_id and (
-                flow.accepts(JobKind.CODING) or (
-                    flow.state is FlowState.BLOCKED and flow.archive_reason is None
-                    and ActivityStore(tx).blocked_by_execution(flow.id, job.id)
-                )
+            can_prepare = (
+                job.kind in {JobKind.INITIAL, JobKind.ASK} and plan.state is JobState.DONE
+                and flow.current_attempt_id == job.attempt_id and flow.archive_reason is None
+                and (flow.accepts(JobKind.CODING) or (
+                    flow.state is FlowState.BLOCKED and ActivityStore(tx).blocked_by_execution(flow.id, job.id)
+                ))
             )
         failure = await self.effects.run(plan)
         content = None
@@ -246,7 +247,7 @@ class ResultApplication:
         ask_existing_delivery: FlowDelivery | None = None
         ask_branch: str | None = None
         ask_branch_verified = False
-        if job.kind is JobKind.INITIAL and plan.state is JobState.DONE and failure is None and can_prepare:
+        if job.kind is JobKind.INITIAL and can_prepare and failure is None:
             try:
                 content = await AttemptService(self.database).read_initialized_workspace_inputs(
                     flow, job, github=self.github, reads=PreparationReads(self.database, self.settings),
@@ -257,7 +258,7 @@ class ResultApplication:
                 failure = str(exc.error)
             except AttemptTaskUnavailable as exc:
                 failure = str(exc)
-        if job.kind is JobKind.ASK and plan.state is JobState.DONE and failure is None and can_prepare:
+        if job.kind is JobKind.ASK and can_prepare and failure is None:
             ask_result = _ask_result(job)
             ask_existing_delivery = AttemptStore(self.database).get_delivery(flow.id)
             if ask_existing_delivery is None:

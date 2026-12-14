@@ -1096,6 +1096,10 @@ async def test_expired_receipt_needs_no_new_lease(store, service, server_runtime
         cb.on_published()
         await cb.on_opened()
         try:
+            if epoch == "new" and not piggyback and stage != "lost":
+                # A still-live executor may send a heartbeat before its final result.
+                await cb.routes.route(heartbeat_message(epoch, job.id, "claim")).run()
+                assert store.flows.get_flow(flow.id).state is FlowState.BLOCKED
             message = Heartbeat(
                 **message_header(epoch), control="heartbeat", job_id=job.id,
                 assignment_token="claim", payload=list(items),

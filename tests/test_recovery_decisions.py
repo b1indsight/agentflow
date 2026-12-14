@@ -166,3 +166,38 @@ def test_frozen_archive_before_authorization_requeues_on_expiry(store):
     store.assignments.sweep_expired_assignments()
     current = store.jobs.get_job(job.id)
     assert current.state is JobState.QUEUED and current.assignment_token is None
+
+
+@pytest.mark.parametrize("started", [False, True])
+def test_interrupted_archive_requires_current_frozen_identity(store, started):
+    # A durable Started proves execution, but the delivery may change before
+    # a new worker process asks to resume destructive cleanup.
+    from app.controler.workflow.archive import archive_task
+    from app.domain.flow_policy import FlowEvent
+    from app.domain.models import ArchiveReason, DeliveryState
+
+    flow, initial = expiring(store)
+    assert store.assignments.finish_assignment(initial.id, "w", "token", JobState.DONE, "epoch")
+    delivery = store.attempts.bind_delivery(flow.required_attempt_id, flow.initial_branch)
+    delivery.state, delivery.pr_number = DeliveryState.MERGED, 17
+    delivery.merged_at, delivery.merge_commit_sha = NOW, "a" * 40
+    store.attempts.update_delivery(delivery)
+    with store.flows.locked(flow.id) as context:
+        flow = context.flow
+        flow.archive_reason = ArchiveReason.SUCCEEDED
+        store.flows.using(context.database).transition(flow, FlowEvent.FINALIZATION_REQUESTED)
+    enqueue_job(store, flow.id, JobKind.ARCHIVE)
+    job = store.assignments.assign_job("w", "cleanup", "epoch")
+    with store.flows.locked(flow.id) as context:
+        tx = context.database
+        store.jobs.using(tx).freeze_archive(job, archive_task(tx, context.flow, job))
+    assert store.assignments.authorize_dispatch(job.id, "w", "cleanup", "epoch")
+    if started:
+        assert store.assignments.start_assignment(job.id, job.attempt_id, "w", "cleanup", "epoch")
+    if started:
+        delivery.version += 1
+        store.attempts.update_delivery(delivery)
+        assert not store.assignments.resume_assignment(job.id, "w", "cleanup", "epoch")
+    else:
+        assert store.assignments.resume_assignment(job.id, "w", "cleanup", "epoch")
+        assert store.jobs.get_job(job.id).started_at == NOW
