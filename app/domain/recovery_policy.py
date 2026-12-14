@@ -48,6 +48,9 @@ def decide_job_recovery(job: JobRecoveryFacts, now: datetime) -> RecoveryAction:
     if (not may_have_executed and not job.has_pending_stop
             and job.lease_expires_at is not None and job.lease_expires_at <= now):
         return RecoveryAction.REQUEUE
+    # Repeated scans must not replace the reason for an existing block.
+    if job.flow_state is FlowState.BLOCKED:
+        return RecoveryAction.KEEP
     if job.recovery_deadline is None or job.recovery_deadline > now:
         return RecoveryAction.KEEP
     return RecoveryAction.BLOCKED if may_have_executed else RecoveryAction.KEEP

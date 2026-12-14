@@ -21,6 +21,7 @@ class FlowEvent(StrEnum):
     JOB_CLAIMED = "job_claimed"
     ASSIGNMENT_REQUEUED = "assignment_requeued"
     EXECUTION_UNCERTAIN = "execution_uncertain"
+    EXECUTION_CONFIRMED = "execution_confirmed"
     RESULT_FAILED = "result_failed"
     DELIVERY_BASELINE_REJECTED = "delivery_baseline_rejected"
     DELIVERY_APPLIED = "delivery_applied"
@@ -59,6 +60,9 @@ def decide_flow_state(
                     if state is FlowState.RUNNING and archive_reason is None else None)
         case FlowEvent.EXECUTION_UNCERTAIN:
             return FlowState.BLOCKED if state is not FlowState.ARCHIVED else None
+        case FlowEvent.EXECUTION_CONFIRMED:
+            if state is FlowState.BLOCKED and archive_reason is None:
+                return FlowState.RUNNING
         case FlowEvent.RESULT_FAILED:
             if state is not FlowState.ARCHIVED:
                 return FlowState.BLOCKED

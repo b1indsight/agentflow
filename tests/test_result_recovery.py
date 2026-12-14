@@ -33,6 +33,7 @@ from app.domain.models import (
 from app.github import GitHubError, GitHubErrorKind, Issue, PullRequest
 from app.github import pull_requests as pr_api
 from app.persistence.jobs import JobStore
+from tests.github import RecordingGitHub
 from tests.test_coordinator import apply_result, coordinator
 from tests.test_merge import route_merge
 from tests.test_revision_delivery import revision_control as revision_control  # noqa: PLC0414
@@ -546,3 +547,34 @@ async def test_rate_limit_waits_then_retries_a_definitely_rejected_request(
     result_clock.now += timedelta(seconds=60)
     await apply_result(coordinator(store, github), job, result)
     assert len(attempts) == 2 and len(github.comments) == 1
+
+
+@pytest.mark.parametrize("block", ["before", "after", "cancel"])
+async def test_late_success_preserves_independent_block(store, service, block):
+    # A scan can run on either side of a business failure. A later result must
+    # neither erase that decision nor create a successor during cancellation.
+    from app.contracts.protocol import WorkspaceInitResult
+
+    flow = service.create_flow("owner/repo", None, 42, task_content="Fix pagination")
+    register_worker(store, "worker-a", repo=flow.repo, epoch="epoch")
+    job = store.assignments.assign_job("worker-a", "token", "epoch")
+    assert store.assignments.authorize_dispatch(job.id, "worker-a", "token", "epoch")
+    store.workers.recover_abandoned_assignments()
+    deadline = store.jobs.get_job(job.id).recovery_deadline
+    store.database._clock = lambda: deadline
+    if block != "before":
+        store.assignments.sweep_expired_assignments()
+    if block == "cancel":
+        service.cancel(flow)
+    else:
+        with store.flows.locked(flow.id) as context:
+            store.flows.using(context.database).transition(context.flow, FlowEvent.RESULT_FAILED)
+    store.assignments.sweep_expired_assignments()
+    register_worker(store, "worker-a", repo=flow.repo, epoch="new")
+    assert await apply_result(coordinator(store, RecordingGitHub()), job, WorkspaceInitResult()) is JobState.DONE
+    current = store.flows.get_flow(flow.id)
+    if block == "cancel":
+        assert current.archive_reason is ArchiveReason.ABANDONED and store.stops.has_pending(flow.id)
+    else:
+        assert current.state is FlowState.BLOCKED
+    assert [j.id for j in store.jobs.list_jobs(flow.id)] == [job.id]

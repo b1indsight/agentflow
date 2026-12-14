@@ -787,26 +787,29 @@ class AssignmentStore(Repository):
                 " AND (j.lease_expires_at<=%s OR j.recovery_deadline<=%s) ORDER BY j.id FOR UPDATE OF j",
                 (now, now), model=JobRecoveryFacts,
             )
-            actions: dict[RecoveryAction, list[int]] = {action: [] for action in RecoveryAction}
-            flow_actions: dict[RecoveryAction, set[int]] = {action: set() for action in RecoveryAction}
+            requeue, blocked = [], []
             for candidate in candidates:
                 action = decide_job_recovery(candidate, now)
-                actions[action].append(candidate.id)
-                flow_actions[action].add(candidate.flow_id)
+                if action is RecoveryAction.REQUEUE:
+                    requeue.append(candidate)
+                elif action is RecoveryAction.BLOCKED:
+                    blocked.append(candidate)
             requeued_ids = [row["id"] for row in tx.all(
                 "UPDATE jobs SET state=%s, assigned_worker_id=NULL, assignment_token=NULL,"
                 " workspace=NULL,generation=NULL, heartbeat_at=NULL, lease_expires_at=NULL, updated_at=%s"
                 " WHERE id=ANY(%s) AND state=%s AND result_received_at IS NULL RETURNING id",
-                (JobState.QUEUED, now, actions[RecoveryAction.REQUEUE], JobState.RUNNING),
+                (JobState.QUEUED, now, [job.id for job in requeue], JobState.RUNNING),
             )]
-            for flow_id in sorted(flow_actions[RecoveryAction.REQUEUE]):
+            for flow_id in sorted({job.flow_id for job in requeue}):
                 FlowStore(tx).transition(flows[flow_id], FlowEvent.ASSIGNMENT_REQUEUED, now=now)
             tx.exec(
                 "UPDATE jobs SET last_error=%s WHERE id=ANY(%s) AND state='running' AND result_received_at IS NULL",
-                (RECOVERY_BLOCKED, actions[RecoveryAction.BLOCKED]),
+                (RECOVERY_BLOCKED, [job.id for job in blocked]),
             )
-            for flow_id in sorted(flow_actions[RecoveryAction.BLOCKED]):
-                FlowStore(tx).transition(flows[flow_id], FlowEvent.EXECUTION_UNCERTAIN, now=now)
+            for job in blocked:
+                FlowStore(tx).transition(
+                    flows[job.flow_id], FlowEvent.EXECUTION_UNCERTAIN, now=now, job_id=job.id,
+                )
             if requeued_ids:
                 tx.exec("UPDATE workers SET current_job_id=NULL WHERE current_job_id=ANY(%s)", (requeued_ids,))
             # A recovery timeout says nothing about whether a writer has stopped.

@@ -247,7 +247,7 @@ class FlowStore(Repository):
         )
 
     def transition(
-        self, flow: Flow, event: FlowEvent, *, now: datetime | None = None,
+        self, flow: Flow, event: FlowEvent, *, now: datetime | None = None, job_id: int | None = None,
     ) -> Flow:
         """Apply an event to fresh, prelocked facts without acquiring locks out of order.
 
@@ -280,14 +280,15 @@ class FlowStore(Repository):
         flow.state, flow.updated_at = state, now
         # archive_attempt already appended the archive evidence that records archival.
         if event is not FlowEvent.ATTEMPT_ARCHIVED:
-            self._record(flow, event)
+            self._record(flow, event, job_id)
         return flow
 
-    def _record(self, flow: Flow, event: FlowEvent) -> None:
+    def _record(self, flow: Flow, event: FlowEvent, job_id: int | None = None) -> None:
         """Append the ledger fact for a transition just written to ``flow``."""
         ActivityStore(self._db).append_flow(
             flow.id, flow.required_attempt_id, fact_kind(event), occurred_at=flow.updated_at,
             metadata={
+                **({"job_id": job_id} if job_id is not None else {}),
                 "state": flow.state.value,
                 "archive_reason": flow.archive_reason.value if flow.archive_reason else None,
                 "archive_summary": flow.archive_summary,

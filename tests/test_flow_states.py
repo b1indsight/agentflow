@@ -15,6 +15,8 @@ from tests.flow_fixtures import sql_one
     ("job_claimed", None, ("running", None, "running", None, None, None)),
     ("assignment_requeued", None, (None, "queued", None, None, None, None)),
     ("execution_uncertain", None, ("blocked", "blocked", "blocked", "blocked", "blocked", None)),
+    ("execution_confirmed", None, ("!", "!", "!", "running", "!", "!")),
+    ("execution_confirmed", "abandoned", ("!",) * 6),
     ("result_failed", None, ("blocked", "blocked", "blocked", "blocked", "blocked", "!")),
     ("delivery_baseline_rejected", None, ("blocked", "blocked", "blocked", "blocked", "!", "!")),
     ("delivery_applied", None, ("review", "review", "review", "review", "!", "!")),

@@ -10,6 +10,7 @@ from app.contracts.conversation import ConversationFailure, HistoryQuery
 from app.contracts.protocol import (
     MAX_PAYLOAD_ITEMS,
     AcceptResultResponse,
+    AskResult,
     CodingTask,
     ConversationResult,
     ExecuteRequest,
@@ -22,8 +23,10 @@ from app.contracts.protocol import (
     RecoveryDescriptor,
     Registered,
     ResultAcceptance,
+    Succeeded,
     WorkerMessage,
     WorkerMessageUnion,
+    WorkspaceInitResult,
     call_header,
     message_header,
     parse_server_message,
@@ -1052,16 +1055,23 @@ async def test_redelivery_accepts_live_traffic_without_a_second_started(store, q
 
 
 @pytest.mark.parametrize("piggyback", [False, True])
-async def test_expired_initial_receipt_needs_no_new_lease(store, server_runtime, piggyback):
+@pytest.mark.parametrize("stage", ["lost", "initial", "ask"])
+async def test_expired_receipt_needs_no_new_lease(store, service, server_runtime, piggyback, stage):
     # No delivery branch exists yet. An expired lease must not prevent terminal replay.
-    from tests.test_workspace_claims import claim, queued
+    from tests.github import RecordingGitHub
+    from tests.test_coordinator import finish_initial
+    from tests.test_workspace_claims import claim
 
-    runtime = server_runtime(clock=store.now)
+    github = RecordingGitHub()
+    github.refs = {}
+    runtime = server_runtime(clock=store.now, github=github)
     original = server_callbacks(runtime, "worker-1", "old")
     original.session.send = AsyncMock(return_value=True)
     original.on_published()
     await original.on_opened()
-    queued(store)
+    flow = service.create_flow("owner/repo", None, 42, task_content="Fix pagination")
+    if stage == "ask":
+        await finish_initial(store, runtime.coordinator, worker="worker-1", epoch="old")
     job = claim(store, "worker-1", "claim", "old")
     assert store.assignments.authorize_dispatch(job.id, "worker-1", "claim", "old")
     assert store.assignments.start_assignment(job.id, job.attempt_id, "worker-1", "claim", "old")
@@ -1070,10 +1080,15 @@ async def test_expired_initial_receipt_needs_no_new_lease(store, server_runtime,
     assert deadline is not None
     store._db._clock = lambda: deadline
     store.assignments.sweep_expired_assignments()
-    items = terminal_items(Failed(job_id=job.id, assignment_token="claim", error="executor lost"))
+    assert store.flows.get_flow(flow.id).state is FlowState.BLOCKED
+    if stage == "lost":
+        items = terminal_items(Failed(job_id=job.id, assignment_token="claim", error="executor lost"))
+    else:
+        result = WorkspaceInitResult() if stage == "initial" else AskResult(title="Fix pagination", branch_slug="fix/pages")
+        items = terminal_items(Succeeded(job_id=job.id, assignment_token="claim", result=result))
     for epoch in ("new", "ack-lost"):
         cb = server_callbacks(runtime, "worker-1", epoch)
-        cb.register.unconfirmed_writers = [job.flow_id]
+        cb.register.unconfirmed_writers = [job.flow_id] if stage == "lost" else []
         cb.register.receipts = [FlowReceipt(flow_id=job.flow_id, job_id=job.id, assignment_token="claim")]
         cb.session.send = AsyncMock(return_value=True)
         cb.bind(Dispatcher())
@@ -1087,9 +1102,27 @@ async def test_expired_initial_receipt_needs_no_new_lease(store, server_runtime,
             ) if piggyback else worker_message(*items, epoch=epoch)
             await cb.routes.route(message).run()
             assert isinstance(cb.session.send.await_args.args[0].payload[0], AcceptResultResponse)
-            assert store.jobs.get_job(job.id).state is JobState.FAILED
-            assert store.flows.get_flow(job.flow_id).state is FlowState.BLOCKED
+            settled = store.jobs.get_job(job.id)
+            if stage == "lost":
+                assert settled.state is JobState.FAILED
+                assert store.flows.get_flow(flow.id).state is FlowState.BLOCKED
+            else:
+                assert settled.state is JobState.DONE and settled.last_error is None
+                assert store.flows.get_flow(flow.id).state is FlowState.RUNNING
+                successor, = [j for j in store.jobs.list_jobs(flow.id) if j.id > job.id]
+                assert successor.kind is (JobKind.ASK if stage == "initial" else JobKind.CODING)
             assert not cb.dispatch.executions
+            if stage != "lost" and epoch == "ack-lost":
+                # A duplicate after ACK loss may only confirm the committed outcome.
+                await cb.routes.route(worker_message(*items, epoch=epoch)).run()
+                await cb.routes.prepare()
+                for _, task in list(runtime.coordinator.claims["worker-1", epoch].pending.values()):
+                    await task
+                await cb.routes.prepare()
+                await cb.poll()
+                await cb.poll()
+                sent = [item for call in cb.session.send.call_args_list for item in call.args[0].payload]
+                assert [item.arguments.job_id for item in sent if isinstance(item, ExecuteRequest)] == [successor.id]
         finally:
             await cb.aclose()
             cb.on_closed()

@@ -18,6 +18,7 @@ from app.domain.models import (
     JobState,
     WorkerStatus,
 )
+from app.domain.recovery_policy import RECOVERY_BLOCKED
 from app.persistence.database import Repository, required, stored_job_kind
 from app.persistence.flows import FlowStore
 from app.persistence.results import RESOURCE_JOB_SQL
@@ -311,7 +312,7 @@ class JobStore(Repository):
             tx.lock_workflow(candidate.required_flow_id)
             completed = tx.one(
                 "UPDATE jobs SET state=%s, result_applied_at=%s, updated_at=%s,"
-                " last_error=CASE WHEN last_error=verify_last_error AND %s='done' THEN NULL ELSE last_error END,"
+                " last_error=CASE WHEN last_error IN (verify_last_error,%s) AND %s='done' THEN NULL ELSE last_error END,"
                 " verify_failures=0,verify_next_at=NULL,verify_last_error=NULL"
                 " WHERE id=%s AND state=%s AND result_received_at IS NOT NULL"
                 " AND kind<>'inference' AND result_applied_at IS NULL"
@@ -322,7 +323,7 @@ class JobStore(Repository):
                 " WHERE s.job_id=jobs.id AND s.assignment_token=jobs.assignment_token"
                 " AND s.state IN ('stopped','confirmed'))))))"
                 " RETURNING assigned_worker_id",
-                (state, now, now, state, job_id, JobState.RUNNING),
+                (state, now, now, RECOVERY_BLOCKED, state, job_id, JobState.RUNNING),
             )
             if completed is not None:
                 # A failed redelivery already has a durable stop fencing any

@@ -234,14 +234,19 @@ class ResultApplication:
                 result_store_tx.prepare(plan)
             if plan.digest != current.result_digest:
                 raise ValueError("result plan digest conflicts with inbox")
+            can_prepare = flow.current_attempt_id == job.attempt_id and (
+                flow.accepts(JobKind.CODING) or (
+                    flow.state is FlowState.BLOCKED and flow.archive_reason is None
+                    and ActivityStore(tx).blocked_by_execution(flow.id, job.id)
+                )
+            )
         failure = await self.effects.run(plan)
         content = None
         ask_result: AskResult | None = None
         ask_existing_delivery: FlowDelivery | None = None
         ask_branch: str | None = None
         ask_branch_verified = False
-        if (job.kind is JobKind.INITIAL and plan.state is JobState.DONE and failure is None
-                and flow.accepts(JobKind.CODING) and flow.current_attempt_id == job.attempt_id):
+        if job.kind is JobKind.INITIAL and plan.state is JobState.DONE and failure is None and can_prepare:
             try:
                 content = await AttemptService(self.database).read_initialized_workspace_inputs(
                     flow, job, github=self.github, reads=PreparationReads(self.database, self.settings),
@@ -252,8 +257,7 @@ class ResultApplication:
                 failure = str(exc.error)
             except AttemptTaskUnavailable as exc:
                 failure = str(exc)
-        if (job.kind is JobKind.ASK and plan.state is JobState.DONE and failure is None
-                and flow.accepts(JobKind.CODING) and flow.current_attempt_id == job.attempt_id):
+        if job.kind is JobKind.ASK and plan.state is JobState.DONE and failure is None and can_prepare:
             ask_result = _ask_result(job)
             ask_existing_delivery = AttemptStore(self.database).get_delivery(flow.id)
             if ask_existing_delivery is None:
@@ -339,14 +343,20 @@ class ResultApplication:
                     failure = "result attempt is no longer current"
                     state = JobState.FAILED
                 else:
-                    if current.kind is JobKind.INITIAL and state is JobState.DONE:
+                    # A new block may have superseded the timeout during remote verification.
+                    if (state is JobState.DONE and flow.state is FlowState.BLOCKED
+                            and current.kind in {JobKind.INITIAL, JobKind.ASK}
+                            and ActivityStore(tx).blocked_by_execution(flow.id, current.id)):
+                        FlowStore(tx).transition(flow, FlowEvent.EXECUTION_CONFIRMED, job_id=current.id)
+                    advance = state is JobState.DONE and flow.accepts(JobKind.CODING)
+                    if current.kind is JobKind.INITIAL and advance:
                         try:
                             with tx.transaction() as followup_tx:
                                 AttemptService(followup_tx).on_workspace_initialized(flow, current, delivery, content)
                         except (ValueError, AttemptTaskUnavailable) as error:
                             failure = f"Could not queue work after workspace initialization: {error}"
                             state = JobState.FAILED
-                    elif current.kind is JobKind.ASK and state is JobState.DONE:
+                    elif current.kind is JobKind.ASK and advance:
                         if not ask_branch_verified or (ask_existing_delivery is None) != (delivery is None):
                             raise ResultPending("Flow delivery changed while verifying Ask result")
                         try:

@@ -19,7 +19,7 @@ from app.contracts.console import (
     InferenceNoticePage,
 )
 from app.contracts.input_images import image_ref
-from app.domain.flow_policy import ORIGIN_KINDS, FlowFact
+from app.domain.flow_policy import ORIGIN_KINDS, FlowEvent, FlowFact
 from app.domain.inference_models import InferenceSummary
 from app.domain.models import Flow
 from app.github.console import Observation
@@ -33,6 +33,7 @@ _FLOW_FACT_TITLES = {
     "job_claimed": "任务已派发",
     "assignment_requeued": "派发收回后重新排队",
     "execution_uncertain": "执行状态无法确认",
+    "execution_confirmed": "已收到超时任务结果",
     "result_failed": "结果失败",
     "delivery_baseline_rejected": "PR 分支已变化",
     "delivery_applied": "交付已应用",
@@ -188,6 +189,16 @@ class ActivityStore(Repository):
             f" WHERE flow_id=%s AND source='flow' AND kind NOT IN {_NON_LEDGER_SQL} ORDER BY version",
             (flow_id,), model=FlowFact,
         )
+
+    def blocked_by_execution(self, flow_id: int, job_id: int) -> bool:
+        """Check the latest state transition under the Flow lock, ignoring title and notice rows."""
+        row = self._db.one(
+            "SELECT kind,metadata->'job_id' AS job_id FROM console_activity"
+            " WHERE flow_id=%s AND source='flow' AND metadata ? 'state'"
+            f" AND kind NOT IN {_NON_LEDGER_SQL} ORDER BY version DESC LIMIT 1",
+            (flow_id,),
+        )
+        return row is not None and row["kind"] == FlowEvent.EXECUTION_UNCERTAIN and row["job_id"] == job_id
 
     def flow_event(self, flow_id: int, attempt_id: int, kind: str) -> Observation | None:
         """Read original workflow evidence, never the folded conversation projection."""
