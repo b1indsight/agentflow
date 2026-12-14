@@ -1326,7 +1326,6 @@ svg {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  margin-left: auto;
   font-variant-numeric: tabular-nums;
 }
 .agent-usage svg {
@@ -2751,12 +2750,6 @@ pre code {
   }
   .detail-head {
     --head-inset: 12px;
-  }
-  .status-line .links {
-    order: 1;
-  }
-  .agent-usage {
-    margin-left: 0;
   }
   @media (forced-colors: none) {
     .status-line {

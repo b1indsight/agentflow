@@ -1027,6 +1027,14 @@ function DetailPanel({
               <i className="dot" />
               {flowLabel(badge)}
             </span>
+            {freshFlow &&
+              !flow.history_only &&
+              badge.current_attempt_id === freshFlow.current_attempt_id && (
+                <AgentUsage
+                  key={freshFlow.current_attempt_id}
+                  flow={freshFlow}
+                />
+              )}
             <div className="links">
               <a
                 href={`https://github.com/${flow.repo}`}
@@ -1060,14 +1068,6 @@ function DetailPanel({
                 )}
               </span>
             </div>
-            {freshFlow &&
-              !flow.history_only &&
-              badge.current_attempt_id === freshFlow.current_attempt_id && (
-                <AgentUsage
-                  key={freshFlow.current_attempt_id}
-                  flow={freshFlow}
-                />
-              )}
           </div>
           {error && (
             <p role="alert" className="my-2 wrap-anywhere text-destructive">

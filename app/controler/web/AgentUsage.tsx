@@ -1,20 +1,46 @@
 import { createContext, useContext, useEffect, useState } from "react";
-import { agentLabels, type CodexUsage, type FlowDetail } from "./types";
+import {
+  agentLabels,
+  type CodexUsage,
+  type FlowDetail,
+  type UsageWindow,
+} from "./types";
 
-const WEEK_MINUTES = 7 * 24 * 60;
+const periods = [
+  { minutes: 5 * 60, label: "5h", name: "5 小时" },
+  { minutes: 7 * 24 * 60, label: "周", name: "周" },
+];
 export const CodexUsageContext = createContext<CodexUsage>(new Map());
 
 export function AgentUsage({ flow }: { flow: FlowDetail }) {
   const codexUsage = useContext(CodexUsageContext);
   const agent = flow.current_attempt_coding_agent;
-  const weekly =
+  if (!agent) return null;
+  const windows =
     agent === "codex" && flow.worker_id
-      ? codexUsage
-          .get(flow.worker_id)
-          ?.find((w) => w.window_minutes === WEEK_MINUTES)
+      ? codexUsage.get(flow.worker_id)
       : undefined;
+  return periods.map(({ minutes, label, name }) => (
+    <UsageRing
+      key={minutes}
+      label={label}
+      name={`${agentLabels[agent]} ${name}额度`}
+      reading={windows?.find((w) => w.window_minutes === minutes)}
+    />
+  ));
+}
+
+function UsageRing({
+  label,
+  name,
+  reading,
+}: {
+  label: string;
+  name: string;
+  reading: UsageWindow | undefined;
+}) {
   const [now, setNow] = useState(Date.now);
-  const reset = weekly && weekly.resets_at * 1000;
+  const reset = reading && reading.resets_at * 1000;
   // Expire the display locally. Only a coding job can supply a new reading.
   useEffect(() => {
     if (!reset || reset <= now) return;
@@ -25,19 +51,19 @@ export function AgentUsage({ flow }: { flow: FlowDetail }) {
     return () => window.clearTimeout(expiry);
   }, [reset, now]);
 
-  if (!agent) return null;
   const percent =
-    weekly && reset && reset > now ? weekly.used_percent : undefined;
-  const label = `${agentLabels[agent]} 周额度${percent === undefined ? "暂无数据" : `已用 ${percent}%`}`;
+    reading && reset && reset > now ? reading.used_percent : undefined;
+  const description =
+    percent === undefined ? `${name}暂无数据` : `${name}已用 ${percent}%`;
   return (
     <span
       className="agent-usage"
       role="img"
-      aria-label={label}
+      aria-label={description}
       title={
         percent !== undefined && reset
-          ? `${label} · ${new Date(reset).toLocaleString()} 重置`
-          : label
+          ? `${description} · ${new Date(reset).toLocaleString()} 重置`
+          : description
       }
     >
       <svg viewBox="0 0 18 18" aria-hidden="true">
@@ -58,7 +84,7 @@ export function AgentUsage({ flow }: { flow: FlowDetail }) {
           />
         )}
       </svg>
-      周 {percent === undefined ? "—" : `${percent}%`}
+      {label} {percent === undefined ? "—" : `${percent}%`}
     </span>
   );
 }

@@ -8069,7 +8069,7 @@ test("creation is counted once when an overlapping first page already includes i
   expect(cursors).toEqual([null, "below-92"]);
 });
 
-test("the status line shows only weekly quota from the shared Flow stream", async ({
+test("the status line keeps 5h and weekly quota in the same order on desktop and mobile", async ({
   page,
 }) => {
   await page.clock.install({ time: new Date(2099999970 * 1000) });
@@ -8081,8 +8081,8 @@ test("the status line shows only weekly quota from the shared Flow stream", asyn
   const update = {
     worker_id: "worker-1",
     windows: [
-      { used_percent: 12, window_minutes: 300, resets_at: 2100050000 },
       weekly,
+      { used_percent: 12, window_minutes: 300, resets_at: 2100050000 },
     ],
   };
   const streams = new Set<string>();
@@ -8100,23 +8100,34 @@ test("the status line shows only weekly quota from the shared Flow stream", asyn
     { times: 1 },
   );
   await page.goto("/#flow/42/conversation");
-  const usage = page.locator(".status-line .agent-usage");
-  await expect(usage).toHaveText("周 64%");
-  await expect(usage).toHaveAccessibleName("Codex 周额度已用 64%");
-  await expect(usage.locator("circle").last()).toHaveAttribute(
-    "stroke-dasharray",
-    "64 100",
-  );
-  await shot(page.locator(".status-line"), "agent-usage");
-  await page.setViewportSize({ width: 390, height: 844 });
-  await expect(usage).toBeInViewport({ ratio: 1 });
-  await expectNoOverflow(page);
-  await shot(page.locator(".status-line"), "agent-usage-mobile");
+  const line = page.locator(".status-line");
+  const usage = line.locator(".agent-usage");
+  await expect(usage).toHaveText(["5h 12%", "周 64%"]);
+  await expect(usage.first()).toHaveAccessibleName("Codex 5 小时额度已用 12%");
+  await expect(usage.last()).toHaveAccessibleName("Codex 周额度已用 64%");
+  for (const [index, percent] of [12, 64].entries()) {
+    await expect(usage.nth(index).locator("circle").last()).toHaveAttribute(
+      "stroke-dasharray",
+      `${percent} 100`,
+    );
+  }
+  for (const width of [1440, 390]) {
+    await page.setViewportSize({ width, height: 844 });
+    // Check rendered positions, since a mobile CSS order rule can override DOM order.
+    const positions = await line
+      .locator(":scope > :is(.badge, .agent-usage, .links)")
+      .evaluateAll((nodes) => nodes.map((n) => n.getBoundingClientRect().left));
+    expect(positions).toHaveLength(4);
+    expect(positions).toEqual([...positions].sort((a, b) => a - b));
+    await expect(usage.first()).toBeInViewport({ ratio: 1 });
+    await expect(usage.last()).toBeInViewport({ ratio: 1 });
+    await expectNoOverflow(page);
+    await shot(line, `agent-usage-${width}`);
+  }
   await page.clock.fastForward(31_000);
-  // The short window is still live and must never replace the weekly reading.
-  await expect(usage).toHaveText("周 —");
-  await expect(usage).toHaveAccessibleName("Codex 周额度暂无数据");
-  await expect(usage.locator("circle")).toHaveCount(1);
-  await shot(page.locator(".status-line"), "agent-usage-empty");
+  await expect(usage).toHaveText(["5h 12%", "周 —"]);
+  await expect(usage.last()).toHaveAccessibleName("Codex 周额度暂无数据");
+  await expect(usage.last().locator("circle")).toHaveCount(1);
+  await shot(line, "agent-usage-expired");
   expect([...streams]).toEqual(["/api/flow-events"]);
 });

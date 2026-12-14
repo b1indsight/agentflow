@@ -87,7 +87,7 @@ API 错误显式显示，已有内容不会被示例数据替换；Worker 离线
 点击条目保留当前详情页签，手机点击后关闭任务导航；刷新当前视图同时更新 Inbox。
 Inbox 可折叠，原有阶段分组保留；它只提供导航，不自动重试、归档或修改 GitHub。
 
-Flow 详情状态栏复用 `/api/flow-events`。Worker 在 Codex coding job 完成时，从本次会话已校验的文件末尾最多读取 8 MiB，随执行回执附带最新额度，不主动请求供应商。控制端仅在内存中按 Worker 保存最近一次有效快照。变化时广播 `agent.usage.v1`（`worker_id` 和 `windows`），新连接或需要重新同步时由 `ready.codex_usage` 提供快照。状态栏用环形图标和百分比显示当前 Worker 的 Codex 周额度已用比例，悬停可查看重置时间。周额度过期或缺失时显示虚线环和短横线，不用短时额度替代，不轮询。假设同一 Worker 的 Codex 会话共用账号，跨 Worker 不合并；控制端重启后需等待下一次上报。此功能使用 Worker 协议 v49，需同步升级 control 和 Worker。
+Flow 详情状态栏复用 `/api/flow-events`。Worker 在 Codex coding job 完成时，从本次会话已校验的文件末尾最多读取 8 MiB，随执行回执附带最新额度，不主动请求供应商。控制端仅在内存中按 Worker 保存最近一次有效快照。变化时广播 `agent.usage.v1`（`worker_id` 和 `windows`），新连接或需要重新同步时由 `ready.codex_usage` 提供快照。桌面和手机均在任务状态后依次显示 Codex 的 5 小时与每周额度。环形图标和百分比表示已用比例，悬停可查看各自的重置时间。过期或缺失的窗口显示虚线环和短横线，不轮询。假设同一 Worker 的 Codex 会话共用账号，跨 Worker 不合并；控制端重启后需等待下一次上报。此功能使用 Worker 协议 v49，需同步升级 control 和 Worker。
 
 看板、侧栏和 Flow 详情共用同源 SSE 连接 `GET /api/flow-events`。首次连接收到 `ready` 后，列表一次读取当前筛选下 Flow ID 最大的 50 条，按阶段展示任务，并显示各阶段的匹配总数。某个阶段还有更早的任务时，可从首屏游标继续单独读取该阶段。之后，`serve` 在业务操作提交成功后广播已知结果，推送和补发都不读写数据库，不按标签页查询卡片。每 15 秒发送一条 `: keep-alive` 注释，不改变事件 ID。
 
