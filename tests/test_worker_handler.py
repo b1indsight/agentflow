@@ -1089,14 +1089,16 @@ async def test_expired_receipt_needs_no_new_lease(store, service, server_runtime
     for epoch in ("new", "ack-lost"):
         cb = server_callbacks(runtime, "worker-1", epoch)
         cb.register.unconfirmed_writers = [job.flow_id] if stage == "lost" else []
-        cb.register.receipts = [FlowReceipt(flow_id=job.flow_id, job_id=job.id, assignment_token="claim")]
+        live = epoch == "new" and not piggyback and stage != "lost"
+        if not live:
+            cb.register.receipts = [FlowReceipt(flow_id=job.flow_id, job_id=job.id, assignment_token="claim")]
         cb.session.send = AsyncMock(return_value=True)
         cb.bind(Dispatcher())
         cb.routes.freeze()
         cb.on_published()
         await cb.on_opened()
         try:
-            if epoch == "new" and not piggyback and stage != "lost":
+            if live:
                 # A still-live executor may send a heartbeat before its final result.
                 await cb.routes.route(heartbeat_message(epoch, job.id, "claim")).run()
                 assert store.flows.get_flow(flow.id).state is FlowState.BLOCKED

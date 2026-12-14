@@ -169,7 +169,8 @@ def test_frozen_archive_before_authorization_requeues_on_expiry(store):
 
 
 @pytest.mark.parametrize("started", [False, True])
-def test_interrupted_archive_requires_current_frozen_identity(store, started):
+@pytest.mark.parametrize("changed", [False, True])
+def test_interrupted_archive_requires_current_frozen_identity(store, started, changed):
     # A durable Started proves execution, but the delivery may change before
     # a new worker process asks to resume destructive cleanup.
     from app.controler.workflow.archive import archive_task
@@ -194,7 +195,7 @@ def test_interrupted_archive_requires_current_frozen_identity(store, started):
     assert store.assignments.authorize_dispatch(job.id, "w", "cleanup", "epoch")
     if started:
         assert store.assignments.start_assignment(job.id, job.attempt_id, "w", "cleanup", "epoch")
-    if started:
+    if changed:
         delivery.version += 1
         store.attempts.update_delivery(delivery)
         assert not store.assignments.resume_assignment(job.id, "w", "cleanup", "epoch")

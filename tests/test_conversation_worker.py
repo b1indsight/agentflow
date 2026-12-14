@@ -42,7 +42,7 @@ from app.worker.state.execution import ExecutionState
 from tests.fakes import QueueConnection, StubExecutor
 from tests.test_conversation_history import SESSION, rollout
 from tests.test_worker_session import _assignment
-from tests.wire import registered, server_message
+from tests.wire import assignment_message, registered, server_message
 from tests.worker_fixtures import managed_tasks, run_worker, worker_runtime
 
 
@@ -434,8 +434,6 @@ async def test_acknowledged_writers_page_independently_of_receipts(tmp_path):
 
 async def test_unconfirmed_writer_does_not_interrupt_sibling_messages(tmp_path):
     # After failure ACK, neither a retry nor cancellation proves an orphan stopped.
-    from tests.test_worker_client import assignment_message
-
     work = _assignment()
     state = ExecutionState(tmp_path, 3)
     state.record_received(work)

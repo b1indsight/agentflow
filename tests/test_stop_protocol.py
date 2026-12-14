@@ -263,9 +263,6 @@ async def test_restarted_worker_does_not_infer_stopped_from_absent_task(tmp_path
         execution=WorkerExecution(worker_id="w", executor=SimpleNamespace(), state=journal),
     )
     request = StopFence(job_id=1, flow_id=1, assignment_token="token", request_id="stop")
-    from tests.fakes import QueueConnection
-    from tests.wire import registered, server_message
-
     connection = QueueConnection()
     running = asyncio.create_task(run_worker(client, connection))
     try:
