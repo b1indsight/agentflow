@@ -7,24 +7,20 @@ import pytest
 from pydantic import SecretStr
 
 from app.contracts.conversation import HistoryPage
-from app.contracts.protocol import (
+from app.contracts.protocol.common import call_header
+from app.contracts.protocol.execution import (
     AcceptResultRequest,
     AssignmentArguments,
     CodingResult,
-    ConversationQuery,
-    ConversationResult,
     ExecuteResult,
     ExecutionResult,
     ExecutionTask,
-    FlowToolRequest,
-    Heartbeat,
-    HistoryArguments,
     RecoveryDecision,
-    Register,
     Started,
-    call_header,
-    parse_worker_message,
 )
+from app.contracts.protocol.messages import Heartbeat, Register, parse_worker_message
+from app.contracts.protocol.queries import ConversationQuery, ConversationResult, HistoryArguments
+from app.contracts.protocol.tools import FlowToolRequest
 from app.domain.delivery_models import PreparedDelivery
 from app.domain.models import JobState, VcsKind
 from app.worker.execution.executor import WorkerExecutor

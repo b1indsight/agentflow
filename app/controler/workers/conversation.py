@@ -19,14 +19,9 @@ from app.contracts.conversation import (
     HistoryQuery,
     SessionHistory,
 )
-from app.contracts.protocol import (
-    ConversationQuery,
-    ConversationResult,
-    HistoryArguments,
-    ServerMessageUnion,
-    WorkerMessageUnion,
-    call_header,
-)
+from app.contracts.protocol.common import call_header
+from app.contracts.protocol.messages import ServerMessageUnion, WorkerMessageUnion
+from app.contracts.protocol.queries import ConversationQuery, ConversationResult, HistoryArguments
 from app.controler.workflow.service import FlowReadOnly
 from app.domain.models import Attempt
 from app.persistence.database import Database

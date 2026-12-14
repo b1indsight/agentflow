@@ -8,16 +8,14 @@ from loguru import logger
 
 from app.communication.dispatch import Dispatcher
 from app.communication.session import Session
-from app.contracts.protocol import (
+from app.contracts.protocol.common import message_header, result_header
+from app.contracts.protocol.inference import InferenceRequest, InferenceResult
+from app.contracts.protocol.messages import (
     CancelJob,
     Heartbeat,
-    InferenceRequest,
-    InferenceResult,
     ServerMessageUnion,
     WorkerMessage,
     WorkerMessageUnion,
-    message_header,
-    result_header,
 )
 from app.domain.inference_models import (
     InferenceError,

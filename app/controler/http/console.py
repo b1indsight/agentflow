@@ -35,7 +35,8 @@ from app.contracts.console import (
     WorkerAgentSetting,
     WorkerAgentSettings,
 )
-from app.contracts.protocol import WorkspaceDiffQuery, WorkspaceDiffResult, call_header
+from app.contracts.protocol.common import call_header
+from app.contracts.protocol.workspace import WorkspaceDiffQuery, WorkspaceDiffResult
 from app.controler.runtime import ServerRuntime
 from app.controler.workers.catalog import read_catalog
 from app.controler.workflow.creation import FlowService

@@ -10,12 +10,12 @@ import pytest
 from pydantic import SecretStr
 
 from app.contracts.conversation import HistoryPage, HistoryQuery
-from app.contracts.protocol import (
+from app.contracts.protocol.common import StopFence
+from app.contracts.protocol.execution import (
     AskResult,
     AskTask,
     CodingResult,
     CodingTask,
-    StopFence,
     WorkspaceInitTask,
 )
 from app.domain.delivery_models import PreparedDelivery

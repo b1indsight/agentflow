@@ -8,20 +8,15 @@ from pathlib import Path
 import pytest
 
 from app.contracts.conversation import HistoryPage, HistoryQuery
-from app.contracts.protocol import (
-    ExecutionIdentity,
-    Failed,
+from app.contracts.protocol.common import ExecutionIdentity, StopFence, call_header, result_header
+from app.contracts.protocol.execution import Failed
+from app.contracts.protocol.inference import InferenceRequest, InferenceResult
+from app.contracts.protocol.messages import Register, parse_worker_message
+from app.contracts.protocol.tools import (
     FlowSearchCall,
     FlowSearchPage,
     FlowSearchQuery,
     FlowSearchResult,
-    InferenceRequest,
-    InferenceResult,
-    Register,
-    StopFence,
-    call_header,
-    parse_worker_message,
-    result_header,
 )
 from app.domain.inference_models import InferenceError, InferenceMessage, InferenceTask
 from app.domain.models import CodingExecutionResult

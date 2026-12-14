@@ -6,14 +6,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.contracts.protocol import (
-    CodingResult,
-    CodingTask,
-    FlowToolRequest,
-    Succeeded,
-    call_header,
-    terminal_digest,
-)
+from app.contracts.protocol.common import call_header
+from app.contracts.protocol.execution import CodingResult, CodingTask, Succeeded, terminal_digest
+from app.contracts.protocol.tools import FlowToolRequest
 from app.contracts.receipts import ResultInbox
 from app.contracts.result_models import (
     CommentEffect,

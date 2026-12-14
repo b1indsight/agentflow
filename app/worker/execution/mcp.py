@@ -17,7 +17,7 @@ from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import SecretStr
 
-from app.contracts.protocol import FlowSearchPage, FlowSearchQuery
+from app.contracts.protocol.tools import FlowSearchPage, FlowSearchQuery
 from app.domain.delivery_models import DeliveryReceipt
 from app.worker.workspace.vcs import VcsExecutionContext, VcsOutcome, verify_pushed_outcome
 

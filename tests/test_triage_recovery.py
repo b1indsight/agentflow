@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from app.contracts.protocol import ExecutionStopped
+from app.contracts.protocol.execution import ExecutionStopped
 from app.domain.models import (
     ArchiveReason,
     FlowState,

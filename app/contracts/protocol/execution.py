@@ -1,0 +1,410 @@
+"""Execution task/result schemas, terminal digests, stop fences and recovery calls."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from collections.abc import Mapping
+from typing import Annotated, Literal, Self
+
+from pydantic import Discriminator, Field, Tag, model_validator
+
+from app.contracts.input_images import InputImage
+from app.contracts.protocol.common import (
+    ExecutionIdentity,
+    MessageId,
+    ProtocolModel,
+    StopFence,
+    ToolCall,
+    ToolResult,
+    WirePushCapability,
+    _ExecutionCall,
+    _ExecutionResult,
+    _stable_id,
+    call_header,
+)
+from app.domain.delivery_models import DeliveryReceipt
+from app.domain.jobs import CodingPurpose
+from app.domain.models import (
+    CodingBackend,
+    CodingOutput,
+    Job,
+    JobState,
+    PushCapability,
+    VcsKind,
+    WorkspaceDiff,
+)
+
+
+class WorkspaceInitTask(ProtocolModel):
+    kind: Literal["workspace_init"] = "workspace_init"
+    flow_id: int = Field(gt=0)
+    attempt_id: int
+    repo: str
+    base_branch: str
+
+
+class WorkspaceInitResult(ProtocolModel):
+    kind: Literal["workspace_init"] = "workspace_init"
+
+
+class AskTask(ProtocolModel):
+    """Read-only workspace preparation run with utility model settings before initial coding."""
+
+    kind: Literal["ask"] = "ask"
+    coding_agent: CodingBackend | None = Field(default=None, exclude_if=lambda value: value is None)
+    flow_id: int = Field(gt=0)
+    attempt_id: int
+    repo: str
+    issue_number: int | None
+    task_content: str
+    images: list[InputImage] = Field(default_factory=list, exclude_if=lambda value: not value)
+    need_naming: bool = True
+
+
+class AskResult(ProtocolModel):
+    kind: Literal["ask"] = "ask"
+    title: str | None = Field(default=None, min_length=1, max_length=256)
+    branch_slug: str | None = Field(default=None, min_length=3, max_length=48)
+    session_id: str | None = None
+
+
+class CodingTask(ProtocolModel):
+    purpose: CodingPurpose = "code"
+    pr_number: int | None = Field(default=None, gt=0)
+
+    kind: Literal["coding"] = "coding"
+    coding_agent: CodingBackend | None = Field(default=None, exclude_if=lambda value: value is None)
+    flow_id: int = Field(gt=0)
+    attempt_id: int
+    repo: str
+    issue_number: int | None
+    task_content: str
+    images: list[InputImage] = Field(default_factory=list, exclude_if=lambda value: not value)
+    branch: str
+    base_branch: str = "main"
+    remote: str = "origin"
+    resume_session_id: str | None = Field(default=None, exclude_if=lambda v: v is None)
+    previous_head_sha: str | None = Field(default=None, exclude_if=lambda v: v is None)
+
+    @model_validator(mode="after")
+    def _answer_requires_pr(self) -> Self:
+        if self.purpose == "answer" and self.pr_number is None:
+            raise ValueError("answer turns require an existing PR")
+        return self
+
+
+class ArchiveIdentity(ProtocolModel):
+    """Frozen ownership and delivery facts shared by cleanup commands and receipts."""
+
+    flow_id: int = Field(gt=0)
+    attempt_id: int = Field(gt=0)
+    repo: str
+    worker_id: str
+    delivery_version: int = Field(ge=0)
+
+
+class ArchiveTask(ArchiveIdentity):
+    kind: Literal["archive"] = "archive"
+
+
+ExecutionTask = Annotated[
+    WorkspaceInitTask | AskTask | CodingTask | ArchiveTask,
+    Field(discriminator="kind"),
+]
+
+
+class CodingTaskResult(ProtocolModel):
+    # Omit absent counts to preserve the digest of historical receipts.
+    workspace_diff: WorkspaceDiff | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+class InitialTaskResult(CodingTaskResult):
+    """Original combined-job receipt, including its historical digest."""
+
+    session_id: str | None
+    last_message: str
+    exit_code: int
+    failure_stage: str | None = None
+    failure_detail: str | None = None
+    vcs_backend: VcsKind | None = None
+    branch: str | None = None
+    commit_sha: str | None = None
+    remote_sha: str | None = None
+    pushed: bool = False
+    open_pr_call_id: str | None = None
+    delivery_receipt: DeliveryReceipt | None = None
+    input_request: str | None = Field(default=None, min_length=1, max_length=4000, exclude_if=lambda v: v is None)
+    kind: Literal["initial"] = "initial"
+
+
+class CodingResult(CodingTaskResult):
+    """One worker-verified coding turn, identified by the enclosing assignment."""
+    session_id: str | None
+    last_message: str
+    exit_code: int
+    output: CodingOutput | None = None
+    failure_stage: str | None = None
+    failure_detail: str | None = None
+    branch: str | None = None
+    commit_sha: str | None = None
+    remote_sha: str | None = None
+    baseline_sha: str | None = None
+    delivery_receipt: DeliveryReceipt | None = None
+    input_request: str | None = Field(default=None, min_length=1, max_length=4000)
+
+
+class ArchiveResult(ArchiveIdentity):
+    kind: Literal["archive"] = "archive"
+    cleanup: Literal["released", "removed", "already_absent"]
+
+
+def execution_result_kind(value: object) -> str | None:
+    if isinstance(value, CodingResult):
+        return "coding"
+    return value.get("kind", "coding") if isinstance(value, dict) else getattr(value, "kind", None)
+
+
+ExecutionResult = Annotated[
+    Annotated[WorkspaceInitResult, Tag("workspace_init")]
+    | Annotated[AskResult, Tag("ask")]
+    | Annotated[CodingResult, Tag("coding")]
+    | Annotated[ArchiveResult, Tag("archive")],
+    Discriminator(execution_result_kind),
+]
+
+
+class HistoricalArchiveResult(ArchiveResult):
+    """Preserve the original digest when replaying archive receipts written before v41."""
+
+    repo_identity: str
+
+
+class RecoveryDescriptor(ProtocolModel):
+    job_id: int
+    assignment_token: str
+    state: Literal["received", "started", "succeeded", "failed"]
+    result_digest: str | None = None
+    stop_request_id: str | None = None
+    executor_active: bool = False
+    archive_resume: bool = False
+
+
+class RecoveryDecision(ExecutionIdentity):
+    action: Literal["resume", "replay"]
+
+
+class Succeeded(ExecutionIdentity):
+    """Durable terminal data; never a standalone wire message."""
+
+    type: Literal["succeeded"] = "succeeded"
+    result: ExecutionResult | InitialTaskResult | HistoricalArchiveResult
+
+
+class Failed(ExecutionIdentity):
+    type: Literal["failed"] = "failed"
+    error: str
+
+
+class ExecutionStopped(StopFence):
+    """Durable evidence of stopped execution, without delivery metadata."""
+
+    execution_nonce: str = Field(min_length=1, max_length=128)
+
+
+class MissingExecution(StopFence):
+    """Stop result for an assignment the worker has not received."""
+
+    outcome: Literal["not_received"]
+
+
+TerminalPayload = Annotated[Succeeded | Failed, Field(discriminator="type")]
+
+
+def _terminal_content(message: TerminalPayload | Mapping[str, object]) -> bytes:
+    receipt = message.model_dump(mode="json") if isinstance(message, (Succeeded, Failed)) else message
+    content = {k: v for k, v in receipt.items() if k not in {"job_id", "assignment_token"}}
+    return json.dumps(content, sort_keys=True, separators=(",", ":")).encode()
+
+
+def terminal_digest(message: TerminalPayload | Mapping[str, object]) -> str:
+    """Checksum the durable outcome independently of its assignment identity."""
+    return hashlib.md5(_terminal_content(message), usedforsecurity=False).hexdigest()
+
+
+def matches_terminal_digest(message: TerminalPayload | Mapping[str, object], stored: str | None) -> bool:
+    """Validate persisted receipts, including SHA-256 checksums from older releases."""
+    if stored is not None and len(stored) == 64:
+        if isinstance(message, Succeeded) and isinstance(message.result, CodingResult):
+            return False  # Unified coding results first ship with the MD5 checksum.
+        return hashlib.sha256(_terminal_content(message)).hexdigest() == stored
+    return terminal_digest(message) == stored
+
+
+class AssignmentArguments(ExecutionIdentity):
+    flow_id: int
+    workspace: str = Field(pattern=r"^[0-9a-f]{32}$")
+    generation: int = Field(strict=True, gt=0)
+    task: ExecutionTask
+    secret: WirePushCapability | None = None
+    model: str | None = None
+    effort: str | None = None
+
+    @model_validator(mode="after")
+    def _flow_identity(self) -> Self:
+        if self.task.flow_id != self.flow_id:
+            raise ValueError("assignment and task belong to different Flows")
+        return self
+
+
+class RecoveryRejectedArguments(ProtocolModel):
+    job_id: int
+    reason: str
+    register_message_id: MessageId
+
+
+class AcceptResultArguments(ExecutionIdentity):
+    result_id: MessageId
+
+
+class AcceptStopArguments(StopFence):
+    receipt_id: MessageId
+
+
+class ResultAcceptance(ExecutionIdentity):
+    state: Literal["done", "failed"]
+
+
+class ExecuteRequest(ToolCall):
+    """Wire call to execute a claimed Job."""
+
+    method: Literal["worker.execute"]
+    arguments: AssignmentArguments
+
+    @classmethod
+    def from_job(
+        cls, job: Job, task: ExecutionTask, *, secret: PushCapability | None = None,
+        model: str | None = None, effort: str | None = None,
+    ) -> Self:
+        """Build the wire call from a claimed Job and its prepared execution inputs."""
+        token = job.assignment_token
+        if (job.state is not JobState.RUNNING or job.assigned_worker_id is None or token is None
+                or job.workspace is None or job.generation is None):
+            raise ValueError("worker.execute requires a claimed job with a workspace")
+        if task.attempt_id != job.attempt_id:
+            raise ValueError("execution task belongs to a different Attempt")
+        arguments = AssignmentArguments(
+            job_id=job.id, flow_id=job.required_flow_id, assignment_token=token,
+            workspace=job.workspace, generation=job.generation, task=task, secret=secret,
+            model=model, effort=effort,
+        )
+        return cls(**call_header(execution_call_id(job.id, token)), method="worker.execute", arguments=arguments)
+
+
+class StopExecution(ToolCall):
+    method: Literal["worker.stop"]
+    arguments: StopFence
+
+
+class RecoveryRejected(ToolCall):
+    method: Literal["worker.reject_recovery"]
+    arguments: RecoveryRejectedArguments
+
+
+class Started(_ExecutionCall):
+    method: Literal["server.execution_started"]
+    arguments: ExecutionIdentity
+
+
+class AcceptResultRequest(_ExecutionCall):
+    method: Literal["server.accept_result"]
+    arguments: AcceptResultArguments
+
+
+class AcceptStop(_ExecutionCall):
+    method: Literal["server.accept_stop"]
+    arguments: AcceptStopArguments
+
+
+class ExecuteResult(ToolResult):
+    _outcome_spec = ("result", "error", "execution result requires exactly one of result or error")
+
+    method: Literal["worker.execute"]
+    job_id: int
+    assignment_token: str
+    result: ExecutionResult | None = None
+    error: str | None = None
+
+    def execution(self) -> tuple[int, str]:
+        return self.job_id, self.assignment_token
+
+    def terminal(self) -> TerminalPayload:
+        """Project only durable fields; message and invocation metadata never enter the journal."""
+        if self.result is not None:
+            return Succeeded(
+                job_id=self.job_id, assignment_token=self.assignment_token, result=self.result
+            )
+        assert self.error is not None
+        return Failed(job_id=self.job_id, assignment_token=self.assignment_token, error=self.error)
+
+
+class StopResult(_ExecutionResult):
+    method: Literal["worker.stop"]
+    result: ExecutionStopped | MissingExecution
+
+
+class AcceptResultResponse(_ExecutionResult):
+    method: Literal["server.accept_result"]
+    result: ResultAcceptance
+
+
+class StopAccepted(_ExecutionResult):
+    method: Literal["server.accept_stop"]
+    result: StopFence
+
+
+def execution_call_id(job_id: int, assignment_token: str) -> MessageId:
+    """E: stable assignment invocation, without a connection epoch."""
+    return _stable_id(["worker.execute", job_id, assignment_token])
+
+
+def _terminal_id(job_id: int, assignment_token: str, digest: str) -> MessageId:
+    return _stable_id(["terminal", job_id, assignment_token, digest])
+
+
+def terminal_id(terminal: TerminalPayload) -> MessageId:
+    """T: identity of the already-redacted durable execution outcome."""
+    return _terminal_id(terminal.job_id, terminal.assignment_token, terminal_digest(terminal))
+
+
+def accept_result_id(result_id: MessageId) -> MessageId:
+    """A: request to acknowledge business application of one terminal result."""
+    return _stable_id(["server.accept_result", result_id])
+
+
+def stop_call_id(fence: StopFence) -> MessageId:
+    """C: the same stop invocation across reconnects."""
+    return _stable_id(
+        ["stop_execution", fence.request_id, fence.flow_id, fence.job_id, fence.assignment_token]
+    )
+
+
+def stop_receipt_id(receipt: ExecutionStopped | MissingExecution) -> MessageId:
+    """R: evidence from one actual execution, including its nonce."""
+    if isinstance(receipt, MissingExecution):
+        return _stable_id(["missing_execution", stop_call_id(receipt), receipt.outcome])
+    return _stable_id(
+        [
+            "execution_stopped",
+            receipt.request_id,
+            receipt.flow_id,
+            receipt.job_id,
+            receipt.assignment_token,
+            receipt.execution_nonce,
+        ]
+    )
+
+
+def accept_stop_id(receipt_id: MessageId) -> MessageId:
+    """B: request to acknowledge one fenced stop receipt."""
+    return _stable_id(["server.accept_stop", receipt_id])

@@ -7,34 +7,28 @@ import pytest
 from pydantic import SecretStr
 
 from app.contracts.conversation import HistoryPage
-from app.contracts.protocol import (
+from app.contracts.protocol.common import StopFence, call_header, message_header, result_header
+from app.contracts.protocol.execution import (
     AcceptResultRequest,
     AcceptResultResponse,
     AcceptStop,
     CodingResult,
-    ConversationQuery,
-    ConversationResult,
     ExecuteResult,
-    HistoryArguments,
     RecoveryDecision,
     RecoveryRejected,
     RecoveryRejectedArguments,
-    Register,
     ResultAcceptance,
-    ServerMessage,
     StopAccepted,
     StopExecution,
-    StopFence,
     StopResult,
     accept_result_id,
     accept_stop_id,
-    call_header,
-    message_header,
-    result_header,
     stop_call_id,
     stop_receipt_id,
     terminal_id,
 )
+from app.contracts.protocol.messages import Register, ServerMessage
+from app.contracts.protocol.queries import ConversationQuery, ConversationResult, HistoryArguments
 from app.worker.execution.executor import WorkerExecutor
 from app.worker.execution.lifecycle import WorkerExecution, WorkerProtocolError
 from app.worker.state.execution import ExecutionState, ExecutionStateError

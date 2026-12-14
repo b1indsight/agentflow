@@ -1,7 +1,7 @@
 """Render frozen review data as the text of one coding assignment."""
 import re
 
-from app.contracts.protocol import CodingResult
+from app.contracts.protocol.execution import CodingResult
 from app.domain.context_models import ReviewContext
 from app.domain.jobs import CodingPurpose
 from app.domain.review_models import ReviewFeedback

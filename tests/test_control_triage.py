@@ -7,7 +7,8 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from starlette.testclient import TestClient
 
-from app.contracts.protocol import InferenceResult, result_header
+from app.contracts.protocol.common import result_header
+from app.contracts.protocol.inference import InferenceResult
 from app.controler.http.api import create_app
 from app.controler.review.judge import ReviewJudge
 from app.controler.workflow.inference import InferencePending, JobInference

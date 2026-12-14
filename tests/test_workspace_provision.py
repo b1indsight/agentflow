@@ -10,17 +10,14 @@ from loguru import logger
 
 from app.communication.dispatch import Dispatcher
 from app.communication.server_protocol import ProtocolViolation
-from app.contracts.protocol import (
+from app.contracts.protocol.common import (
     MAX_PAYLOAD_ITEMS,
     PayloadValidationError,
-    ProvisionError,
-    ProvisionResult,
-    RepositoryDemand,
     ValidationErrorResult,
-    WorkerMessageUnion,
-    parse_worker_message,
     result_header,
 )
+from app.contracts.protocol.messages import WorkerMessageUnion, parse_worker_message
+from app.contracts.protocol.workspace import ProvisionError, ProvisionResult, RepositoryDemand
 from app.controler.workers.provisioning import PROVISION_RETRY_SECONDS
 from app.telemetry.logging import configure_logging
 from app.worker.state.database import KeyValue

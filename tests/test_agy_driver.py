@@ -13,7 +13,7 @@ import pytest
 from pydantic import SecretStr
 
 from app.contracts.conversation import HistoryQuery
-from app.contracts.protocol import PROTOCOL_VERSION
+from app.contracts.protocol.common import PROTOCOL_VERSION
 from app.domain.models import CodingExecutionContext, PushCapability, SessionUnavailable
 from app.worker.agents.agy import AgyAgent, _result
 from app.worker.agents.cli_process import ProcessResult

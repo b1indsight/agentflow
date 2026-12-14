@@ -4,7 +4,7 @@ import json
 import httpx
 import pytest
 
-from app.contracts.protocol import PROTOCOL_VERSION
+from app.contracts.protocol.common import PROTOCOL_VERSION
 from app.controler.http.api import create_app
 from app.persistence.database import required
 from app.worker.agents.amp import AmpCodingAgent, AmpProcessResult

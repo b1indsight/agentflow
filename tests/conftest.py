@@ -172,13 +172,9 @@ def service(store: Store):
 @pytest.fixture
 async def prepared_initial(store: Store, recording_resources: None, request):
     """Reuse the INITIAL workflow up to its prepared tool receipt, before terminal acceptance."""
-    from app.contracts.protocol import (
-        CodingResult,
-        CodingTask,
-        FlowToolArguments,
-        FlowToolRequest,
-        call_header,
-    )
+    from app.contracts.protocol.common import call_header
+    from app.contracts.protocol.execution import CodingResult, CodingTask
+    from app.contracts.protocol.tools import FlowToolArguments, FlowToolRequest
     from app.controler.workflow.service import ControlService
     from app.domain.models import VcsKind
     from tests.github import RecordingGitHub

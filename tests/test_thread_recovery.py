@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta
 import httpx
 import pytest
 
-from app.contracts.protocol import CodingTask
+from app.contracts.protocol.execution import CodingTask
 from app.contracts.result_models import EffectState, LabelEffect, ResolveEffect, ResultPending
 from app.domain.models import (
     AddressedComment,

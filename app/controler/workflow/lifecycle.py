@@ -4,10 +4,7 @@ from dataclasses import dataclass
 
 from pluggy import PluginManager
 
-from app.contracts.protocol import (
-    CodingResult,
-    Succeeded,
-)
+from app.contracts.protocol.execution import CodingResult, Succeeded
 from app.contracts.receipts import decode_result_inbox
 from app.contracts.result_models import ResultPending
 from app.controler.workflow.initial import initial_delivery_mismatch

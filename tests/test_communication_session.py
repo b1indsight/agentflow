@@ -4,14 +4,14 @@ from typing import Literal
 import pytest
 
 from app.communication.session import Session, SessionClosed, SessionOverflow, SessionTimeout
-from app.contracts.protocol import (
-    Message,
+from app.contracts.protocol.common import (
     ToolCall,
     ToolResult,
     call_header,
     message_header,
     result_header,
 )
+from app.contracts.protocol.messages import Message
 from tests.fakes import Socket as Socket  # noqa: PLC0414
 
 

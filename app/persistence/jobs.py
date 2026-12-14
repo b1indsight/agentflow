@@ -7,7 +7,7 @@ from typing import Any
 from psycopg.rows import kwargs_row
 from psycopg.types.json import Jsonb
 
-from app.contracts.protocol import ArchiveTask, CodingTask, Failed, terminal_digest
+from app.contracts.protocol.execution import ArchiveTask, CodingTask, Failed, terminal_digest
 from app.contracts.receipts import MergeArchiveNotice, ResultInbox, merge_notice_digest
 from app.domain.flow_policy import FlowEvent
 from app.domain.models import (

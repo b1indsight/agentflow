@@ -10,21 +10,22 @@ from functools import partial
 from typing import Protocol, get_args
 
 from app.communication.reactions import Reaction, Ready
-from app.contracts.protocol import (
-    CancelJob,
-    Message,
+from app.contracts.protocol.common import (
     PayloadValidationError,
-    ProvisionResult,
-    RepositoryDemand,
-    ServerMessage,
     ToolCall,
     ToolResult,
     ValidationErrorResult,
-    WorkerMessage,
     message_header,
-    reaction_job,
     result_header,
 )
+from app.contracts.protocol.messages import (
+    CancelJob,
+    Message,
+    ServerMessage,
+    WorkerMessage,
+    reaction_job,
+)
+from app.contracts.protocol.workspace import ProvisionResult, RepositoryDemand
 from app.contracts.validation import RejectedMessage
 
 

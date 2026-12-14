@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from app.contracts.protocol import CodingResult, CodingTask, Succeeded
+from app.contracts.protocol.execution import CodingResult, CodingTask, Succeeded
 from app.contracts.receipts import decode_result_inbox
 from app.contracts.result_models import CommentEffect, ResultPending, ResultPlan, RunUpdate
 from app.contracts.turn_content import build_revision_prompt, build_revision_retry_prompt

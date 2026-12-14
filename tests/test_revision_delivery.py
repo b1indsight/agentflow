@@ -15,11 +15,7 @@ import pytest
 from psycopg.types.json import Jsonb
 from pydantic import SecretStr, ValidationError
 
-from app.contracts.protocol import (
-    AssignmentArguments,
-    CodingResult,
-    CodingTask,
-)
+from app.contracts.protocol.execution import AssignmentArguments, CodingResult, CodingTask
 from app.contracts.result_models import ResolveEffect
 from app.controler.review.resolution import plan_resolution
 from app.controler.workflow.revisions import revision_mismatch

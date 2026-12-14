@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import TYPE_CHECKING, Literal
 
-from app.contracts.protocol import ExecutionTask
+from app.contracts.protocol.execution import ExecutionTask
 from app.domain.models import Flow, Job, JobKind, JobState, PushCapability
 from app.github import GitHubApp, GitHubError, GitHubErrorKind, Issue, Repository
 from app.github import repositories as repo_api

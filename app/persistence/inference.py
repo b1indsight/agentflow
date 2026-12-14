@@ -9,7 +9,7 @@ from uuid import uuid4
 
 from psycopg.types.json import Jsonb
 
-from app.contracts.protocol import InferenceResult
+from app.contracts.protocol.inference import InferenceResult
 from app.domain.inference_models import InferenceFailure, InferenceJob, InferenceTask
 from app.domain.inference_policy import decide_inference_cancellation, decide_inference_settlement
 from app.domain.models import Job, JobKind, JobState

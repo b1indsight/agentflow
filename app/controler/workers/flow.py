@@ -6,16 +6,14 @@ from collections.abc import Callable
 from app.communication.dispatch import Dispatcher
 from app.communication.server_protocol import ProtocolViolation
 from app.communication.session import Session
-from app.contracts.protocol import (
+from app.contracts.protocol.common import ToolCall, result_header
+from app.contracts.protocol.messages import ServerMessageUnion, WorkerMessageUnion
+from app.contracts.protocol.tools import (
     FlowSearchCall,
     FlowSearchResult,
     FlowToolErrorKind,
     FlowToolRequest,
     FlowToolResponse,
-    ServerMessageUnion,
-    ToolCall,
-    WorkerMessageUnion,
-    result_header,
 )
 from app.controler.workers.credentials import PushCredentialRenewals
 from app.controler.workflow.tools import FlowToolService

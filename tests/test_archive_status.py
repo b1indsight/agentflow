@@ -10,7 +10,7 @@ from githubkit import GitHub
 from githubkit.cache.mem_cache import MemCacheStrategy
 from psycopg.types.json import Jsonb
 
-from app.contracts.protocol import ExecutionStopped
+from app.contracts.protocol.execution import ExecutionStopped
 from app.contracts.receipts import MergeArchiveNotice, ResultInbox, merge_notice_digest
 from app.contracts.result_models import CommentEffect, EffectState, LabelEffect, ResultPending
 from app.controler.workflow.archive import archive_effects, archive_progress

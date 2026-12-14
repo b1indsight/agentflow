@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Literal
 from uuid import uuid4
 
-from app.contracts.protocol import ProvisionError
+from app.contracts.protocol.workspace import ProvisionError
 from app.domain.branches import validate_base_branch
 from app.domain.models import PushCapability, WorkspaceBinding, WorkspaceDiff, WorkspaceInventory
 from app.worker.state.database import (

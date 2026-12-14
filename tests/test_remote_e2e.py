@@ -12,12 +12,9 @@ import httpx
 import pytest
 from pydantic import SecretStr
 
-from app.contracts.protocol import (
-    ExecuteRequest,
-    SkillRepositorySource,
-    StopExecution,
-    parse_server_message,
-)
+from app.contracts.protocol.execution import ExecuteRequest, StopExecution
+from app.contracts.protocol.messages import parse_server_message
+from app.contracts.protocol.workspace import SkillRepositorySource
 from app.contracts.receipts import decode_result_inbox
 from app.controler.http.api import create_app
 from app.controler.workflow.service import ControlService

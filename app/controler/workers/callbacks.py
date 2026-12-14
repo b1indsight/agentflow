@@ -11,49 +11,51 @@ from app.communication.dispatch import Dispatcher
 from app.communication.reactions import Ready
 from app.communication.server_protocol import ProtocolViolation, ServerProtocol
 from app.communication.session import Session
-from app.contracts.protocol import (
+from app.contracts.protocol.common import (
+    ToolCall,
+    ToolResult,
+    ValidationErrorResult,
+    call_header,
+    result_header,
+)
+from app.contracts.protocol.execution import (
     AcceptResultRequest,
     AcceptResultResponse,
     AcceptStop,
     ExecuteRequest,
     ExecuteResult,
     Failed,
-    Heartbeat,
-    InferenceRequest,
-    InferenceResult,
-    Inventory,
-    InventoryPage,
     MissingExecution,
     RecoveryDecision,
     RecoveryDescriptor,
     RecoveryRejected,
     RecoveryRejectedArguments,
-    Register,
-    RenewPushCredential,
     ResultAcceptance,
-    ServerMessage,
-    ServerMessageUnion,
-    ServerPayload,
     Started,
     StopAccepted,
     StopExecution,
     StopResult,
     Succeeded,
-    SyncSkills,
     TerminalPayload,
-    ToolCall,
-    ToolResult,
-    ValidationErrorResult,
-    WorkerMessageUnion,
     accept_result_id,
     accept_stop_id,
-    call_header,
     execution_call_id,
-    result_header,
     stop_call_id,
     stop_receipt_id,
     terminal_id,
 )
+from app.contracts.protocol.inference import InferenceRequest, InferenceResult
+from app.contracts.protocol.messages import (
+    Heartbeat,
+    Inventory,
+    InventoryPage,
+    Register,
+    ServerMessage,
+    ServerMessageUnion,
+    ServerPayload,
+    WorkerMessageUnion,
+)
+from app.contracts.protocol.workspace import RenewPushCredential, SyncSkills
 from app.contracts.receipts import decode_result_inbox
 from app.contracts.result_models import ResultPending
 from app.contracts.validation import HeartbeatHeaders, RejectedMessage

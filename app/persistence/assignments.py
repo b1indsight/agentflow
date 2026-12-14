@@ -13,14 +13,14 @@ from uuid import uuid4
 
 from psycopg.types.json import Jsonb
 
-from app.contracts.protocol import (
+from app.contracts.protocol.execution import (
     Failed,
-    InferenceResult,
     Succeeded,
     TerminalPayload,
     execution_result_kind,
     terminal_digest,
 )
+from app.contracts.protocol.inference import InferenceResult
 from app.contracts.receipts import ResultInbox
 from app.domain.flow_policy import FlowEvent
 from app.domain.inference_models import InferenceFailure, InferenceTask

@@ -9,12 +9,12 @@ from pydantic import SecretStr
 
 from app.communication.inprocess import in_process_transport_pair
 from app.communication.session import Session, SessionClosed
-from app.contracts.protocol import (
+from app.contracts.protocol.common import message_header
+from app.contracts.protocol.messages import (
     Register,
     ServerMessage,
     ServerMessageUnion,
     WorkerMessageUnion,
-    message_header,
     parse_worker_message,
 )
 from app.contracts.validation import parse_worker_input

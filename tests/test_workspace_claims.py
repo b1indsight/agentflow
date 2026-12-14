@@ -8,7 +8,8 @@ from uuid import NAMESPACE_URL, uuid5
 
 import pytest
 
-from app.contracts.protocol import PROTOCOL_VERSION, ExecutionStopped, Failed
+from app.contracts.protocol.common import PROTOCOL_VERSION
+from app.contracts.protocol.execution import ExecutionStopped, Failed
 from app.domain.flow_policy import FlowEvent
 from app.domain.inference_models import (
     LOCAL_BUB_WORKER_ID,

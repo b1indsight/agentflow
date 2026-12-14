@@ -10,24 +10,25 @@ from pydantic import ValidationError
 
 from app.communication.session import Session
 from app.contracts.conversation import ConversationFailure, HistoryQuery
-from app.contracts.protocol import (
-    ConversationResult,
+from app.contracts.protocol.common import (
     ExecutionIdentity,
-    FlowToolArguments,
-    FlowToolRequest,
-    Heartbeat,
     PayloadValidationError,
-    RepositoryDemand,
-    ServerMessage,
-    ServerMessageUnion,
-    Started,
     ValidationErrorResult,
-    WorkerMessageUnion,
     call_header,
     message_header,
-    parse_server_message,
     result_header,
 )
+from app.contracts.protocol.execution import Started
+from app.contracts.protocol.messages import (
+    Heartbeat,
+    ServerMessage,
+    ServerMessageUnion,
+    WorkerMessageUnion,
+    parse_server_message,
+)
+from app.contracts.protocol.queries import ConversationResult
+from app.contracts.protocol.tools import FlowToolArguments, FlowToolRequest
+from app.contracts.protocol.workspace import RepositoryDemand
 from app.contracts.validation import parse_worker_input
 from app.controler.workers.conversation import ConversationBroker
 from app.controler.workers.transport import control_ack

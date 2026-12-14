@@ -24,11 +24,8 @@ from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from pydantic import SecretStr
 
-from app.contracts.protocol import (
-    PROTOCOL_VERSION,
-    AssignmentArguments,
-    WorkspaceInitTask,
-)
+from app.contracts.protocol.common import PROTOCOL_VERSION
+from app.contracts.protocol.execution import AssignmentArguments, WorkspaceInitTask
 from app.controler.workflow.creation import FlowService
 from app.domain.models import FlowState, PushCapability
 from app.persistence.database import required

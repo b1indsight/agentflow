@@ -13,7 +13,7 @@ from xml.sax.saxutils import escape
 from loguru import logger
 from pydantic import JsonValue, ValidationError
 
-from app.contracts.protocol import (
+from app.contracts.protocol.execution import (
     ArchiveResult,
     ArchiveTask,
     AskResult,

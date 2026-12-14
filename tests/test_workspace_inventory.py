@@ -6,7 +6,7 @@ import json
 import pytest
 from psycopg.types.json import Jsonb
 
-from app.contracts.protocol import (
+from app.contracts.protocol.execution import (
     ArchiveTask,
     AssignmentArguments,
     CodingTask,

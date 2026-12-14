@@ -17,7 +17,7 @@
 
 ## 一个编码作业代表 agent 的一轮动作
 
-每轮从派发指令开始，到 control 收到终态回执结束。首次任务、用户回复、网页追加、评审和 CI 修复共用 `CodingTask` 与 `CodingResult`。信封中的 `job_id` 标识本轮。后续作业沿用 attempt 绑定的工作区和会话。worker 可以在原会话补正一次，逐次调用记录保存在 worker 数据库。[任务协议](../../app/contracts/protocol.py) · [执行器](../../app/worker/execution/executor.py)
+每轮从派发指令开始，到 control 收到终态回执结束。首次任务、用户回复、网页追加、评审和 CI 修复共用 `CodingTask` 与 `CodingResult`。信封中的 `job_id` 标识本轮。后续作业沿用 attempt 绑定的工作区和会话。worker 可以在原会话补正一次，逐次调用记录保存在 worker 数据库。[任务协议](../../app/contracts/protocol/execution.py) · [执行器](../../app/worker/execution/executor.py)
 
 | 触发 | 派发内容 | 核验依据 |
 |---|---|---|

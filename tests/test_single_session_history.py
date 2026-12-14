@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from app.contracts.conversation import ConversationFailure, HistoryQuery
-from app.contracts.protocol import ExecutionStopped
+from app.contracts.protocol.execution import ExecutionStopped
 from app.controler.workers.conversation import ConversationService
 from app.controler.workflow.service import ControlService
 from app.persistence.database import required

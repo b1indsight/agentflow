@@ -6,17 +6,9 @@ from functools import partial
 from uuid import uuid4
 
 from app.communication.dispatch import Dispatcher
-from app.contracts.protocol import (
-    CancelJob,
-    Heartbeat,
-    InferenceRequest,
-    InferenceResult,
-    Register,
-    WorkerMessageUnion,
-    call_header,
-    message_header,
-    result_header,
-)
+from app.contracts.protocol.common import call_header, message_header, result_header
+from app.contracts.protocol.inference import InferenceRequest, InferenceResult
+from app.contracts.protocol.messages import CancelJob, Heartbeat, Register, WorkerMessageUnion
 from app.contracts.result_models import ResultPending
 from app.contracts.validation import HeartbeatHeaders, RejectedMessage
 from app.controler.workers.dispatch_queue import DispatchQueue

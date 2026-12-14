@@ -7,14 +7,9 @@ from typing import Any
 
 from app.communication.dispatch import Dispatcher
 from app.communication.session import Session
-from app.contracts.protocol import (
-    MAX_PAYLOAD_ITEMS,
-    RenewPushCredential,
-    RenewPushCredentialResult,
-    ServerMessageUnion,
-    WorkerMessageUnion,
-    result_header,
-)
+from app.contracts.protocol.common import MAX_PAYLOAD_ITEMS, result_header
+from app.contracts.protocol.messages import ServerMessageUnion, WorkerMessageUnion
+from app.contracts.protocol.workspace import RenewPushCredential, RenewPushCredentialResult
 from app.domain.models import PushCapability
 from app.github import GitHubError
 from app.persistence.assignments import AssignmentStore, PushCredentialScope

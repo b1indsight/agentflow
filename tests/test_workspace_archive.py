@@ -7,13 +7,13 @@ from pathlib import Path
 
 import pytest
 
-from app.contracts.protocol import (
+from app.contracts.protocol.common import StopFence
+from app.contracts.protocol.execution import (
     ArchiveResult,
     ArchiveTask,
     AssignmentArguments,
     CodingResult,
     Failed,
-    StopFence,
     Succeeded,
 )
 from app.domain.models import JobState

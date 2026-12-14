@@ -6,7 +6,9 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from app.contracts.protocol import CodingTask, ExecuteRequest, Failed, SyncSkills, call_header
+from app.contracts.protocol.common import call_header
+from app.contracts.protocol.execution import CodingTask, ExecuteRequest, Failed
+from app.contracts.protocol.workspace import SyncSkills
 from app.contracts.receipts import decode_result_inbox
 from app.controler.workflow.lifecycle import pause_delivery
 from app.controler.workflow.preparation import ExecutionInputs, PreparationStale

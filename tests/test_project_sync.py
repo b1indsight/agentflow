@@ -13,7 +13,7 @@ from pydantic import BaseModel, ConfigDict, PrivateAttr
 from typer.testing import CliRunner
 
 from app import cli
-from app.contracts.protocol import ExecutionStopped
+from app.contracts.protocol.execution import ExecutionStopped
 from app.contracts.result_models import ResultPending
 from app.controler.reconciliation.projects import ProjectSync
 from app.domain.flow_policy import FlowEvent

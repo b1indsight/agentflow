@@ -4,15 +4,14 @@ import asyncio
 import shutil
 from uuid import UUID, uuid4
 
-from app.contracts.protocol import (
+from app.contracts.protocol.execution import (
     AssignmentArguments,
     CodingResult,
     CodingTask,
-    Registered,
     StopAccepted,
     Succeeded,
-    parse_server_message,
 )
+from app.contracts.protocol.messages import Registered, parse_server_message
 from app.domain.models import ArchiveReason, FlowState, JobKind, JobState
 from app.worker.execution.lifecycle import WorkerExecution
 from app.worker.runtime import WorkerRootLock

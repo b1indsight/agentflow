@@ -6,31 +6,32 @@ from collections.abc import Sequence
 import pytest
 from pydantic import JsonValue, ValidationError
 
-from app.contracts.protocol import (
-    PROTOCOL_VERSION,
+from app.contracts.protocol.common import PROTOCOL_VERSION, call_header
+from app.contracts.protocol.execution import (
     AcceptResultRequest,
     AskResult,
     AskTask,
     AssignmentArguments,
-    CancelJob,
     CodingTaskResult,
     ExecuteRequest,
     ExecuteResult,
     Failed,
-    FlowArchived,
-    FlowToolRequest,
-    Register,
-    Registered,
     WorkspaceInitResult,
     WorkspaceInitTask,
     accept_result_id,
-    call_header,
     execution_call_id,
-    parse_server_message,
-    parse_worker_message,
     terminal_digest,
     terminal_id,
 )
+from app.contracts.protocol.messages import (
+    CancelJob,
+    Register,
+    Registered,
+    parse_server_message,
+    parse_worker_message,
+)
+from app.contracts.protocol.tools import FlowToolRequest
+from app.contracts.protocol.workspace import FlowArchived
 from app.domain.models import Job, JobKind, JobState
 
 

@@ -25,28 +25,28 @@ from app.communication.session import Session, SessionClosed, Transport
 from app.contracts.catalog import CatalogModel
 from app.contracts.conversation import ConversationFailure, HistoryPage, HistoryQuery
 from app.contracts.files import FileFailure
-from app.contracts.protocol import (
+from app.contracts.protocol.common import (
+    ExecutionIdentity,
+    StopFence,
+    ToolResult,
+    call_header,
+    message_header,
+)
+from app.contracts.protocol.execution import (
     ArchiveTask,
     AssignmentArguments,
-    ExecutionIdentity,
-    FileRegister,
-    FileRegistered,
+    MissingExecution,
+    WorkspaceInitTask,
+)
+from app.contracts.protocol.messages import ServerMessageUnion, WorkerMessage, WorkerMessageUnion
+from app.contracts.protocol.queries import FileRegister, FileRegistered
+from app.contracts.protocol.tools import (
     FlowSearchCall,
     FlowSearchPage,
     FlowSearchQuery,
     FlowSearchResult,
-    MissingExecution,
-    RenewPushCredential,
-    RenewPushCredentialResult,
-    ServerMessageUnion,
-    StopFence,
-    ToolResult,
-    WorkerMessage,
-    WorkerMessageUnion,
-    WorkspaceInitTask,
-    call_header,
-    message_header,
 )
+from app.contracts.protocol.workspace import RenewPushCredential, RenewPushCredentialResult
 from app.contracts.validation import parse_server_input
 from app.domain.inference_models import (
     InferenceCapability,

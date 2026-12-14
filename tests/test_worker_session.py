@@ -7,18 +7,18 @@ from uuid import UUID, uuid4
 import pytest
 from pydantic import SecretStr
 
-from app.contracts.protocol import (
+from app.contracts.protocol.common import StopFence
+from app.contracts.protocol.execution import (
     AssignmentArguments,
     CodingResult,
     CodingTask,
     ExecutionResult,
     ExecutionStopped,
-    FlowToolResponse,
     RecoveryDecision,
     ResultAcceptance,
-    StopFence,
     Succeeded,
 )
+from app.contracts.protocol.tools import FlowToolResponse
 from app.domain.delivery_models import DeliveryReceipt, PreparedDelivery
 from app.domain.models import JobState, PushCapability, VcsKind, WorkspaceBinding
 from app.worker.execution.executor import WorkerExecutor

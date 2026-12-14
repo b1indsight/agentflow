@@ -90,6 +90,13 @@ def contains_forbidden(modules: set[str], prefixes: set[str]) -> bool:
 
 _SERVER_ENTRYPOINTS = {"app.controler.http", "app.controler.runtime"}
 _THREAD_MODULES = {"app.github.threads"}
+_PROTOCOL_SUBS = {
+    "app.contracts.protocol.execution",
+    "app.contracts.protocol.tools",
+    "app.contracts.protocol.inference",
+    "app.contracts.protocol.workspace",
+    "app.contracts.protocol.queries",
+}
 _CODING_BACKENDS = {
     "app.worker.agents.agy",
     "app.worker.agents.amp",
@@ -105,6 +112,18 @@ _CODING_BACKENDS = {
                 "app.telemetry", "psycopg", "githubkit", "fastapi"}),
     ("contracts", {"app.controler", "app.worker", "app.persistence",
                    "app.telemetry", "psycopg", "githubkit", "fastapi"}),
+    ("contracts/protocol/__init__.py", {"app"}),
+    ("contracts/protocol/common.py", _PROTOCOL_SUBS | {"app.contracts.protocol.messages"}),
+    ("contracts/protocol/execution.py",
+     (_PROTOCOL_SUBS - {"app.contracts.protocol.execution"}) | {"app.contracts.protocol.messages"}),
+    ("contracts/protocol/tools.py",
+     (_PROTOCOL_SUBS - {"app.contracts.protocol.tools"}) | {"app.contracts.protocol.messages"}),
+    ("contracts/protocol/inference.py",
+     (_PROTOCOL_SUBS - {"app.contracts.protocol.inference"}) | {"app.contracts.protocol.messages"}),
+    ("contracts/protocol/workspace.py",
+     (_PROTOCOL_SUBS - {"app.contracts.protocol.workspace"}) | {"app.contracts.protocol.messages"}),
+    ("contracts/protocol/queries.py",
+     (_PROTOCOL_SUBS - {"app.contracts.protocol.queries"}) | {"app.contracts.protocol.messages"}),
     ("persistence", {"app.controler", "app.worker", "githubkit"}),
     ("github", {"app.domain", "app.contracts", "app.communication", "app.controler",
                 "app.worker", "app.persistence", "app.plugins", "app.telemetry", "psycopg"}),
@@ -162,7 +181,7 @@ _CODING_BACKENDS = {
 def test_packages_keep_responsibility_boundaries(package: str, forbidden: set[str]) -> None:
     github_layer = package.startswith("github/")
     modules = imported_modules(Path("app") / package, include_types=github_layer)
-    if package != "worker/errors.py":
+    if package not in {"worker/errors.py", "contracts/protocol/__init__.py"}:
         assert modules, f"No imports found in {package}; check the package path"
     if github_layer:
         # The public facade also re-exports the higher-level resources.
@@ -250,6 +269,7 @@ def test_runtime_module_graph_is_acyclic() -> None:
 
 @pytest.mark.parametrize(("prefix", "depth"), [
     (None, 2),
+    ("app.contracts.protocol.", 4),
     ("app.controler.", 3),
     ("app.worker.", 3),
 ])

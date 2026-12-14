@@ -2,19 +2,17 @@
 
 from collections.abc import Awaitable, Callable
 
-from app.contracts.protocol import (
-    MAX_PAYLOAD_ITEMS,
+from app.contracts.protocol.common import MAX_PAYLOAD_ITEMS, ToolResult, ValidationErrorResult
+from app.contracts.protocol.execution import (
     AcceptResultRequest,
     AcceptResultResponse,
     AcceptStop,
     RecoveryRejected,
-    ServerPayload,
     StopAccepted,
-    ToolResult,
-    ValidationErrorResult,
     accept_result_id,
     accept_stop_id,
 )
+from app.contracts.protocol.messages import ServerPayload
 
 
 class CriticalReplies:

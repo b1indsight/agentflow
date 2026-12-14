@@ -2,7 +2,7 @@
 
 from datetime import UTC
 
-from app.contracts.protocol import ArchiveResult, ArchiveTask
+from app.contracts.protocol.execution import ArchiveResult, ArchiveTask
 from app.contracts.receipts import MergeArchiveNotice
 from app.contracts.result_models import CommentEffect, Effect, EffectState, LabelEffect, ResultPlan
 from app.controler.workflow.plans import failed_plan

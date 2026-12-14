@@ -10,11 +10,10 @@ from typing import Annotated, Literal
 
 from pydantic import Field, JsonValue, TypeAdapter, ValidationError
 
-from app.contracts.protocol import (
+from app.contracts.protocol.common import ToolCall, ToolResult
+from app.contracts.protocol.messages import (
     Message,
     ServerMessageUnion,
-    ToolCall,
-    ToolResult,
     WorkerMessageUnion,
     parse_server_message,
     parse_worker_message,

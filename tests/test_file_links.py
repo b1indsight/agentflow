@@ -11,7 +11,9 @@ import pytest
 from pydantic import SecretStr, ValidationError
 
 from app.contracts.files import MAX_FILE_BYTES, FileFailure
-from app.contracts.protocol import FileRegister, WorkerMessage, call_header, message_header
+from app.contracts.protocol.common import call_header, message_header
+from app.contracts.protocol.messages import WorkerMessage
+from app.contracts.protocol.queries import FileRegister
 from app.controler.http.api import create_app
 from app.controler.workers.callbacks import ServerCallbacks
 from app.controler.workers.transport import serve_worker

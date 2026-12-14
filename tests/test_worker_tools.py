@@ -20,7 +20,7 @@ async def test_worker_mcp_http_open_pr_and_lifecycle(tmp_path, monkeypatch):
 
     class Caller:
         async def search_flows(self, query):
-            from app.contracts.protocol import FlowSearchPage
+            from app.contracts.protocol.tools import FlowSearchPage
 
             assert query.q == "status:blocked 登录" and query.limit == 1
             return FlowSearchPage(items=[], counts={"blocked": 0}, has_more=False, next_cursor=None)

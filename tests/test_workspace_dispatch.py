@@ -13,14 +13,14 @@ import pytest
 from app.communication.gateway import Gateway
 from app.communication.inprocess import in_process_transport_pair
 from app.communication.session import Session
-from app.contracts.protocol import (
+from app.contracts.protocol.messages import (
     Inventory,
-    ProvisionResult,
     Register,
     ServerMessageUnion,
     WorkerMessageUnion,
     parse_worker_message,
 )
+from app.contracts.protocol.workspace import ProvisionResult
 from app.contracts.validation import parse_worker_input
 from app.controler.workers.callbacks import ServerCallbacks
 from app.controler.workers.transport import control_ack

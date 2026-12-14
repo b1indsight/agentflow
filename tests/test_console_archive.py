@@ -8,7 +8,7 @@ from typer.testing import CliRunner
 
 from app import cli
 from app.contracts.console import ConsoleFailure
-from app.contracts.protocol import ExecutionStopped
+from app.contracts.protocol.execution import ExecutionStopped
 from app.domain.flow_policy import FlowEvent
 from app.domain.models import ArchiveReason, DeliveryState, FlowState, JobKind, JobState
 from app.github.console import Observation

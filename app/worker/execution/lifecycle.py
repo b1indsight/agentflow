@@ -10,24 +10,24 @@ from uuid import uuid4
 
 from loguru import logger
 
-from app.contracts.protocol import (
+from app.contracts.protocol.common import ExecutionIdentity, StopFence, result_header
+from app.contracts.protocol.execution import (
     AssignmentArguments,
     CodingTask,
-    ExecutionIdentity,
     ExecutionResult,
     ExecutionStopped,
+    RecoveryDecision,
+    RecoveryDescriptor,
+    ResultAcceptance,
+    TerminalPayload,
+)
+from app.contracts.protocol.tools import (
     FlowSearchPage,
     FlowSearchQuery,
     FlowToolArguments,
     FlowToolErrorKind,
     FlowToolRequest,
     FlowToolResponse,
-    RecoveryDecision,
-    RecoveryDescriptor,
-    ResultAcceptance,
-    StopFence,
-    TerminalPayload,
-    result_header,
 )
 from app.domain.delivery_models import DeliveryReceipt
 from app.domain.models import JobState

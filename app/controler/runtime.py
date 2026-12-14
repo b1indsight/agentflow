@@ -9,7 +9,7 @@ from loguru import logger
 
 from app.communication.gateway import Gateway
 from app.communication.session import Session
-from app.contracts.protocol import Register, ServerMessageUnion, WorkerMessageUnion
+from app.contracts.protocol.messages import Register, ServerMessageUnion, WorkerMessageUnion
 from app.controler.access import OwnerAccess
 from app.controler.config import ServerSettings
 from app.controler.console.events import FlowEventStream

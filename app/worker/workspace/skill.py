@@ -15,7 +15,7 @@ import yaml
 from loguru import logger
 from pydantic import AliasChoices, AliasPath, BaseModel, Field, TypeAdapter
 
-from app.contracts.protocol import SkillRepositorySource
+from app.contracts.protocol.workspace import SkillRepositorySource
 from app.worker.state.database import KeyValue, transaction, write_private_record
 from app.worker.workspace.credentials import repository_credential_environment
 from app.worker.workspace.vcs import (

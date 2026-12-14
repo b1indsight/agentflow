@@ -8,13 +8,8 @@ import pytest
 from app.communication.dispatch import Dispatcher
 from app.communication.server_protocol import ProtocolViolation
 from app.contracts.console import ConsoleFailure
-from app.contracts.protocol import (
-    ExecutionIdentity,
-    FlowSearchCall,
-    FlowSearchQuery,
-    FlowSearchResult,
-    call_header,
-)
+from app.contracts.protocol.common import ExecutionIdentity, call_header
+from app.contracts.protocol.tools import FlowSearchCall, FlowSearchQuery, FlowSearchResult
 from app.domain.models import JobKind
 from app.persistence.console import ConsoleStore, PageCursor
 from tests.flow_fixtures import enqueue_job, sql_exec

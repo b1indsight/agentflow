@@ -6,12 +6,8 @@ from loguru import logger
 from pydantic import ValidationError
 
 from app.communication.session import Session, SessionOverflow
-from app.contracts.protocol import (
-    ProtocolError,
-    ServerMessageUnion,
-    WorkerMessageUnion,
-    message_header,
-)
+from app.contracts.protocol.common import message_header
+from app.contracts.protocol.messages import ProtocolError, ServerMessageUnion, WorkerMessageUnion
 
 
 class ProtocolViolation(RuntimeError):

@@ -4,7 +4,7 @@ from datetime import timedelta
 
 import pytest
 
-from app.contracts.protocol import ExecutionStopped, RecoveryDescriptor
+from app.contracts.protocol.execution import ExecutionStopped, RecoveryDescriptor
 from app.domain.models import ArchiveReason, FlowState, JobKind, JobState
 from app.persistence.activity import ActivityStore
 from app.persistence.flows import FlowStore

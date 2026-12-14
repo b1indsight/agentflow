@@ -9,15 +9,9 @@ from loguru import logger
 from app.communication.dispatch import Dispatcher
 from app.communication.session import Session, SessionOverflow
 from app.contracts.conversation import AMP_THREAD_PATTERN
-from app.contracts.protocol import (
-    FlowArchived,
-    ServerMessageUnion,
-    SessionArchiveResult,
-    WorkerMessage,
-    WorkerMessageUnion,
-    message_header,
-    result_header,
-)
+from app.contracts.protocol.common import message_header, result_header
+from app.contracts.protocol.messages import ServerMessageUnion, WorkerMessage, WorkerMessageUnion
+from app.contracts.protocol.workspace import FlowArchived, SessionArchiveResult
 from app.worker.agents.amp import AmpCodingAgent
 from app.worker.errors import WorkerProtocolError
 

@@ -7,14 +7,14 @@ from uuid import uuid4
 
 from pydantic import SecretStr, TypeAdapter
 
-from app.contracts.protocol import (
+from app.contracts.protocol.common import StopFence
+from app.contracts.protocol.execution import (
     ArchiveTask,
     AssignmentArguments,
     ExecutionResult,
     ExecutionStopped,
     Failed,
     RecoveryDescriptor,
-    StopFence,
     Succeeded,
     TerminalPayload,
     WorkspaceInitTask,

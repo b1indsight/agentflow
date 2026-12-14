@@ -2,16 +2,15 @@
 
 import pytest
 
-from app.contracts.protocol import (
+from app.contracts.protocol.common import result_header
+from app.contracts.protocol.execution import (
     ExecuteResult,
-    FlowToolResponse,
     Succeeded,
     execution_call_id,
-    parse_server_message,
-    parse_worker_message,
-    result_header,
     terminal_id,
 )
+from app.contracts.protocol.messages import parse_server_message, parse_worker_message
+from app.contracts.protocol.tools import FlowToolResponse
 from tests.wire import server_message, worker_message
 
 

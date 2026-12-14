@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from app.contracts.protocol import CodingResult
+from app.contracts.protocol.execution import CodingResult
 from app.contracts.result_models import Effect, PullRequestEffect, ResultPlan, RunUpdate
 from app.controler.workflow.plans import failed_plan, installation_id, review_effects
 from app.domain.models import (

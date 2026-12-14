@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | `app/github` | 离线 GitHub 资源模型、错误/退避与惰性 SDK 操作（独立底层包） | 无（不依赖其他 `app.*` 包） |
 | `app/domain` | 核心领域实体、纯业务策略与端口协议 | `app.github` |
-| `app/contracts` | 跨进程协议、回执、控制台与会话/文件契约 | `app.domain`、`app.github` |
+| `app/contracts` | 跨进程协议（`protocol/` 按子协议拆为 `common` → `execution`/`tools`/`inference`/`workspace`/`queries` → `messages`）、回执、控制台与会话/文件契约 | `app.domain`、`app.github` |
 | `app/communication` | 通用连接会话、消息分发、网关与请求应答 | `app.contracts` |
 | `app/persistence` | PostgreSQL 连接池、表结构与领域仓储 | `app.domain`、`app.contracts`、`app.github` |
 | `app/plugins` | Pluggy 生命周期钩子与内置插件 | `app.domain` |
@@ -42,6 +42,7 @@
 - **本地推理与工作端**：原 `app/inference/` 拆解并归位：`transport.py` 移入 `app/worker/transport/inference.py`，`local.py` 移入 `app/worker/local_inference.py`，消除了 `inference ↔ worker` 双向依赖。
 - **工作端内部回引**：提取 `app/worker/errors.py` 并拆分 `workspace/` 与 `agents/`，将 `history_links.py` 移出 `state/`、将 `mcp.py` 移入 `execution/`，消除了 `credentials → inventory → vcs → credentials` 三模块运行时循环及 4 对子包双向依赖。
 - **控制端控制台 HTTP 回引**：将 `api.py` 与 `console/api.py` 统一收归 `app/controler/http/`，消除了 `console ↔ runtime` 双向依赖。
+- **跨进程协议按子协议拆包**：原单文件 `app/contracts/protocol.py` 拆分为三层无环包 `app/contracts/protocol/`（`common` → 相互隔离的 `execution`、`tools`、`inference`、`workspace`、`queries` → 顶层消息封包与联合解析 `messages`），`__init__.py` 保持轻量，调用方按需直连子协议模块。
 
 ## 保留的特殊边（非运行时静态导入环）
 

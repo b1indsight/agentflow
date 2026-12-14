@@ -13,22 +13,18 @@ from app.communication.dispatch import Dispatcher
 from app.communication.session import Session
 from app.contracts.conversation import ConversationFailure, HistoryQuery
 from app.contracts.files import FileFailure
-from app.contracts.protocol import (
+from app.contracts.protocol.common import message_header, result_header
+from app.contracts.protocol.messages import ServerMessageUnion, WorkerMessage, WorkerMessageUnion
+from app.contracts.protocol.queries import (
     CatalogQuery,
     CatalogResult,
     ConversationQuery,
     ConversationResult,
     FileQuery,
     FileResult,
-    FlowToolResponse,
-    ServerMessageUnion,
-    WorkerMessage,
-    WorkerMessageUnion,
-    WorkspaceDiffQuery,
-    WorkspaceDiffResult,
-    message_header,
-    result_header,
 )
+from app.contracts.protocol.tools import FlowToolResponse
+from app.contracts.protocol.workspace import WorkspaceDiffQuery, WorkspaceDiffResult
 from app.worker.errors import VcsVerificationError, WorkerProtocolError
 from app.worker.execution.lifecycle import PendingToolCall, WorkerExecution
 

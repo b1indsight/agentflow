@@ -10,7 +10,28 @@ from typing import Any
 from fastapi import WebSocketDisconnect
 from pydantic import BaseModel
 
-from app.contracts import protocol as p
+from app.contracts.protocol.execution import (
+    AcceptResultRequest,
+    AssignmentArguments,
+    CodingResult,
+    CodingTask,
+    ExecuteRequest,
+    ExecutionResult,
+    ExecutionTask,
+    StopExecution,
+    StopResult,
+    Succeeded,
+)
+from app.contracts.protocol.messages import (
+    Register,
+    Registered,
+    ServerMessage,
+    ServerMessageUnion,
+    WorkerMessageUnion,
+    parse_server_message,
+    parse_worker_message,
+)
+from app.contracts.protocol.tools import FlowToolRequest
 from app.domain.delivery_models import DeliveryReceipt, PreparedDelivery
 from tests import wire
 
@@ -111,10 +132,10 @@ class QueueConnection:
             if self._on_recv is None: return raw
             if (result := await _call(self._on_recv, self, raw)) is not None: return str(result)
 
-    async def receive_message(self) -> p.WorkerMessageUnion:
+    async def receive_message(self) -> WorkerMessageUnion:
         async with asyncio.timeout(5):
             while True:
-                msg = p.parse_worker_message(await self.outgoing.get())
+                msg = parse_worker_message(await self.outgoing.get())
                 if msg.control is not None or msg.payload: return msg
 
 
@@ -190,7 +211,7 @@ class ScriptedSocket(_ScriptedPeer):
 
     def __init__(
         self, *, worker_id: str = "worker-1", token: str = "worker-secret",
-        registration: p.Register | None = None, wait_forever: bool = False,
+        registration: Register | None = None, wait_forever: bool = False,
         disconnect_error: Exception | None = None, **peer: Any,
     ) -> None:
         super().__init__(
@@ -204,25 +225,25 @@ class ScriptedSocket(_ScriptedPeer):
         )
 
     async def accept(self) -> None: self.accepted = True
-    def sent_messages(self) -> list[p.ServerMessageUnion]: return list(self.messages_sent)
-    def registered_message(self) -> p.Registered:
-        return next(m for m in self.messages_sent if isinstance(m, p.Registered))
+    def sent_messages(self) -> list[ServerMessageUnion]: return list(self.messages_sent)
+    def registered_message(self) -> Registered:
+        return next(m for m in self.messages_sent if isinstance(m, Registered))
     def registered_epoch(self) -> str:
         epoch = self.registered_message().connection_epoch
         assert epoch is not None
         return epoch
-    def assignment(self) -> tuple[p.AssignmentArguments, str]:
+    def assignment(self) -> tuple[AssignmentArguments, str]:
         return next((i.arguments, m.connection_epoch) for m in self.messages_sent for i in m.payload
-                    if isinstance(i, p.ExecuteRequest) and m.connection_epoch is not None)
+                    if isinstance(i, ExecuteRequest) and m.connection_epoch is not None)
     def stop_epoch(self) -> str:
         return next(m.connection_epoch for m in self.messages_sent if m.connection_epoch
-                    and any(isinstance(i, p.StopExecution) for i in m.payload))
+                    and any(isinstance(i, StopExecution) for i in m.payload))
 
     async def send_text(self, data: str) -> None:
-        msg = await self._send_parsed(data, p.parse_server_message)
-        if isinstance(msg, p.Registered): self.registered.set()
-        if any(isinstance(i, p.ExecuteRequest) for i in msg.payload): self.assignment_sent.set()
-        if any(isinstance(i, p.StopExecution) for i in msg.payload): self.stop_sent.set()
+        msg = await self._send_parsed(data, parse_server_message)
+        if isinstance(msg, Registered): self.registered.set()
+        if any(isinstance(i, ExecuteRequest) for i in msg.payload): self.assignment_sent.set()
+        if any(isinstance(i, StopExecution) for i in msg.payload): self.stop_sent.set()
 
     receive_text = _ScriptedPeer._recv
 
@@ -236,9 +257,9 @@ class ScriptedSocket(_ScriptedPeer):
                 wire.started_item(work.job_id, work.assignment_token), epoch=epoch,
             ).model_dump_json()
         if self._step == 3:
-            done = p.Succeeded(
+            done = Succeeded(
                 job_id=work.job_id, assignment_token=work.assignment_token,
-                result=p.CodingResult(session_id="session-1", last_message="failed", exit_code=1),
+                result=CodingResult(session_id="session-1", last_message="failed", exit_code=1),
             )
             return wire.worker_message(*wire.terminal_items(done), epoch=epoch).model_dump_json()
         raise self._disconnect_error
@@ -248,7 +269,7 @@ class ScriptedConnection(_ScriptedPeer):
     """Script a controller peer while a WorkerRuntime owns execution and journal state."""
 
     def __init__(
-        self, work: p.AssignmentArguments | None = None, *, epoch: str = "epoch-1",
+        self, work: AssignmentArguments | None = None, *, epoch: str = "epoch-1",
         auto_accept_tool: DeliveryReceipt | None = None, **peer: Any,
     ) -> None:
         super().__init__(**peer)
@@ -256,30 +277,30 @@ class ScriptedConnection(_ScriptedPeer):
         self.result_ready, self.tool_ready, self.stop_ready = (
             asyncio.Event(), asyncio.Event(), asyncio.Event(),
         )
-        self.result_request: p.AcceptResultRequest | None = None
-        self.tool_requests: list[p.FlowToolRequest] = []
+        self.result_request: AcceptResultRequest | None = None
+        self.tool_requests: list[FlowToolRequest] = []
         self.accepted, self._auto_accept_tool = False, auto_accept_tool
 
-    def accept_result(self, *, epoch: str | None = None) -> p.ServerMessage:
+    def accept_result(self, *, epoch: str | None = None) -> ServerMessage:
         assert self.result_request is not None
         return wire.accepted_message(self.result_request, epoch or self.epoch)
     def tool_response(self, result: DeliveryReceipt | None = None, *,
-                      epoch: str | None = None) -> p.ServerMessage:
+                      epoch: str | None = None) -> ServerMessage:
         return wire.tool_response_message(
             self.tool_requests[-1], result or PreparedDelivery(head_sha="abc", delivery_version=1),
             epoch=epoch or self.epoch,
         )
 
     async def send(self, data: str) -> None:
-        msg = await self._send_parsed(data, p.parse_worker_message)
+        msg = await self._send_parsed(data, parse_worker_message)
         for item in msg.payload:
-            if isinstance(item, p.AcceptResultRequest):
+            if isinstance(item, AcceptResultRequest):
                 self.result_request = item
                 self.result_ready.set()
-            if isinstance(item, p.FlowToolRequest):
+            if isinstance(item, FlowToolRequest):
                 self.tool_requests.append(item)
                 self.tool_ready.set()
-            if isinstance(item, p.StopResult): self.stop_ready.set()
+            if isinstance(item, StopResult): self.stop_ready.set()
 
     recv = _ScriptedPeer._recv
 
@@ -303,22 +324,22 @@ class StubExecutor:
     """Hookable async executor stub for worker lifecycle and protocol tests."""
 
     def __init__(
-        self, fn: Callable[[p.ExecutionTask, Any, Any], Any] | None = None, *,
-        result: p.ExecutionResult | None = None, error: Exception | None = None,
+        self, fn: Callable[[ExecutionTask, Any, Any], Any] | None = None, *,
+        result: ExecutionResult | None = None, error: Exception | None = None,
         expect_repo: str | None = None, block_forever: bool = False,
     ) -> None:
         self._fn, self._error = fn, error
-        self._result = result or p.CodingResult(session_id="session-1", last_message="done", exit_code=0)
+        self._result = result or CodingResult(session_id="session-1", last_message="done", exit_code=0)
         self._expect_repo, self._block_forever = expect_repo, block_forever
         self.invocations, self.started, self.cancelled = 0, asyncio.Event(), asyncio.Event()
 
     async def execute(
-        self, task: p.ExecutionTask, secret: Any = None, *, tool_caller: Any = None,
-    ) -> p.ExecutionResult:
+        self, task: ExecutionTask, secret: Any = None, *, tool_caller: Any = None,
+    ) -> ExecutionResult:
         self.invocations += 1
         self.started.set()
         if self._expect_repo is not None:
-            assert isinstance(task, p.CodingTask) and task.repo == self._expect_repo
+            assert isinstance(task, CodingTask) and task.repo == self._expect_repo
         try:
             if self._fn is not None: return await self._fn(task, secret, tool_caller)
             if self._block_forever: await asyncio.Event().wait()

@@ -9,12 +9,8 @@ from pathlib import Path
 import pytest
 
 from app.contracts.conversation import HistoryQuery
-from app.contracts.protocol import (
-    CodingResult,
-    FlowSearchPage,
-    FlowSearchQuery,
-    Succeeded,
-)
+from app.contracts.protocol.execution import CodingResult, Succeeded
+from app.contracts.protocol.tools import FlowSearchPage, FlowSearchQuery
 from app.domain.delivery_models import PreparedDelivery
 from app.domain.models import JobState, ReviewItemKind, VcsKind, utcnow
 from app.domain.review_models import ReviewFeedback

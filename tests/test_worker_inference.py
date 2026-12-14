@@ -9,18 +9,19 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from app.communication.inprocess import in_process_transport_pair
-from app.contracts.protocol import (
-    ExecuteRequest,
-    InferenceRequest,
-    InferenceResult,
+from app.contracts.protocol.common import (
     PayloadValidationError,
+    ValidationErrorResult,
+    message_header,
+    result_header,
+)
+from app.contracts.protocol.execution import ExecuteRequest
+from app.contracts.protocol.inference import InferenceRequest, InferenceResult
+from app.contracts.protocol.messages import (
     ProtocolError,
     Register,
     Registered,
-    ValidationErrorResult,
-    message_header,
     parse_server_message,
-    result_header,
 )
 from app.controler.workers.transport import serve_worker
 from app.controler.workflow.inference import InferencePending, JobInference

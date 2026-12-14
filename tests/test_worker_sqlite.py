@@ -5,10 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from app.contracts.protocol import (
-    HistoricalArchiveResult,
-    Succeeded,
-)
+from app.contracts.protocol.execution import HistoricalArchiveResult, Succeeded
 from app.worker.runtime import WorkerRootLock
 from app.worker.state.database import ExecutionStateError, FileLinks, KeyValue, transaction
 from app.worker.state.execution import ExecutionState

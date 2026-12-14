@@ -7,7 +7,8 @@ from uuid import uuid4
 
 from pydantic import BaseModel
 
-from app.contracts.protocol import ExecutionStopped, MissingExecution, StopFence
+from app.contracts.protocol.common import StopFence
+from app.contracts.protocol.execution import ExecutionStopped, MissingExecution
 from app.contracts.receipts import matches_stop_receipt, stop_receipt_digest
 from app.domain.models import DeliveryState, FlowState
 from app.persistence.assignments import AssignmentStore
