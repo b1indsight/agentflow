@@ -7,22 +7,22 @@ from pathlib import Path
 
 import pytest
 
-from app.contracts.protocol import (
+from app.contracts.protocol.common import StopFence
+from app.contracts.protocol.execution import (
     ArchiveResult,
     ArchiveTask,
     AssignmentArguments,
     CodingResult,
     Failed,
-    StopFence,
     Succeeded,
 )
 from app.domain.models import JobState
 from app.worker.execution.executor import WorkerExecutor
 from app.worker.execution.lifecycle import WorkerExecution
-from app.worker.execution.vcs import VcsVerificationError
-from app.worker.execution.workspaces import RepositoryWorkspaces
 from app.worker.state.database import transaction
 from app.worker.state.execution import ExecutionState, ExecutionStateError
+from app.worker.workspace.vcs import VcsVerificationError
+from app.worker.workspace.workspaces import RepositoryWorkspaces
 from tests.test_vcs import _git_fixture
 from tests.test_worker_executor import RecordingAgent, RecordingToolCaller
 from tests.test_worker_session import _assignment

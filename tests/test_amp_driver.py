@@ -14,8 +14,8 @@ from pydantic import SecretStr
 from app.contracts.conversation import ConversationFailure, HistoryQuery
 from app.contracts.turn_content import render_turn_message
 from app.domain.models import CodingExecutionContext, PushCapability
-from app.worker.amp import AmpCodingAgent, AmpProcessResult, amp_environment
-from app.worker.execution.git_identity import configure_git_identity
+from app.worker.agents.amp import AmpCodingAgent, AmpProcessResult, amp_environment
+from app.worker.workspace.git_identity import configure_git_identity
 from tests.flow_fixtures import PNG_IMAGE
 
 THREAD = "T-01a15d70-eb3d-722c-9f6d-563dd65eb0a8"
@@ -215,7 +215,7 @@ async def test_amp_uses_current_capabilities_and_raw_caller_schema(monkeypatch, 
             "shell_command", "skill", "tool_search", "code_exec", "mcp__example__lookup",
         ]), b"", 0)
 
-    monkeypatch.setattr("app.worker.amp.github_environment", github)
+    monkeypatch.setattr("app.worker.agents.amp.github_environment", github)
     monkeypatch.setattr(AmpCodingAgent, "run_process", staticmethod(execute))
     agent = AmpCodingAgent(trusted_host=True)
     result = (await agent.resume(THREAD, render_turn_message("retry", "task"), cwd=tmp_path, output_schema=schema, context=context,
@@ -356,7 +356,7 @@ print({init!r}, flush=True)
 time.sleep(30)
 ''')
     binary.chmod(0o700)
-    monkeypatch.setattr("app.worker.amp.AMP_BIN", str(binary))
+    monkeypatch.setattr("app.worker.agents.amp.AMP_BIN", str(binary))
     result = await AmpCodingAgent(trusted_host=True, timeout=1).start("infer", tmp_path)
     assert result.failure_kind == "timeout" and (tmp_path / "archived").read_text() == THREAD
     # One-shot Ask context with keep_session=False must also auto-archive on Amp.
@@ -368,7 +368,7 @@ time.sleep(30)
 
 
 async def test_process_supervisor_drains_both_pipes_and_bounds_output(monkeypatch, tmp_path):
-    monkeypatch.setattr("app.worker.amp.AMP_BIN", sys.executable)
+    monkeypatch.setattr("app.worker.agents.amp.AMP_BIN", sys.executable)
     result = await AmpCodingAgent.run_process(
         ["-c", "import os; os.write(1,b'o'*131072); os.write(2,b'e'*131072)"],
         cwd=tmp_path, max_stdout=262144, timeout_kind="idle",
@@ -383,7 +383,7 @@ async def test_process_supervisor_drains_both_pipes_and_bounds_output(monkeypatc
 
 async def test_download_quota_bounds_files_not_just_process_output(monkeypatch, tmp_path):
     # Amp downloads to disk: limiting stdout alone would still fill the worker disk.
-    monkeypatch.setattr("app.worker.amp.AMP_BIN", sys.executable)
+    monkeypatch.setattr("app.worker.agents.amp.AMP_BIN", sys.executable)
     result = await AmpCodingAgent.run_process(
         ["-c", "f=open('attachment', 'wb'); f.write(b'x' * 4096); f.close()"], cwd=tmp_path,
         max_file_bytes=1025, timeout=5,

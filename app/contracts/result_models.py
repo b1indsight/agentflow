@@ -7,7 +7,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from app.contracts.protocol import ArchiveResult, CodingResult
+from app.contracts.protocol.execution import ArchiveResult, CodingResult
 from app.contracts.receipts import MergeArchiveNotice
 from app.domain.models import FeedbackRef, FlowDelivery, FlowState, JobState
 from app.domain.review_models import BatchState, ReviewFeedback

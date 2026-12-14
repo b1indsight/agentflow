@@ -13,7 +13,7 @@ from xml.sax.saxutils import escape
 from loguru import logger
 from pydantic import JsonValue, ValidationError
 
-from app.contracts.protocol import (
+from app.contracts.protocol.execution import (
     ArchiveResult,
     ArchiveTask,
     AskResult,
@@ -38,15 +38,18 @@ from app.domain.models import (
     VcsKind,
     utcnow,
 )
-from app.worker.coding_agent import CodingAgent
-from app.worker.execution.credentials import push_redactions, require_gh
-from app.worker.execution.prompts import (
+from app.worker.agents.base import CodingAgent
+from app.worker.execution.mcp import FlowToolCaller, WorkerMCP
+from app.worker.state.execution import ExecutionState, ExecutionStateError
+from app.worker.state.record import AgentInvocationRecord
+from app.worker.workspace.credentials import push_redactions, require_gh
+from app.worker.workspace.prompts import (
     add_backend_instructions,
     build_initial_correction_prompt,
     build_initial_prompt,
 )
-from app.worker.execution.skill import SkillMetadata, skill_link_dirs
-from app.worker.execution.vcs import (
+from app.worker.workspace.skill import SkillMetadata, skill_link_dirs
+from app.worker.workspace.vcs import (
     VcsExecutionContext,
     VcsVerificationError,
     _required_stdout,
@@ -58,10 +61,7 @@ from app.worker.execution.vcs import (
     verify_revision_outcome,
     verify_vcs_outcome,
 )
-from app.worker.execution.workspaces import RepositoryWorkspaces
-from app.worker.state.execution import ExecutionState, ExecutionStateError
-from app.worker.state.record import AgentInvocationRecord
-from app.worker.transport.mcp import FlowToolCaller, WorkerMCP
+from app.worker.workspace.workspaces import RepositoryWorkspaces
 
 VCS_VERIFICATION_EXIT_CODE = 65
 CORRECTION_LIMIT = 1

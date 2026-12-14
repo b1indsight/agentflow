@@ -12,8 +12,7 @@ import psycopg
 from psycopg import sql
 from pydantic import BaseModel
 
-from app.domain.project_models import ProjectStatus
-from app.github import GitHubError, ProjectConfig, retry_delay
+from app.github import GitHubError, ProjectConfig, ProjectStatus, retry_delay
 from app.persistence.database import Repository
 
 

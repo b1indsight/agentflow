@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from app.contracts.protocol import AskTask, CodingTask, WorkspaceInitTask
+from app.contracts.protocol.execution import AskTask, CodingTask, WorkspaceInitTask
 from app.controler.workflow.preparation import AttemptTaskUnavailable, PreparationReads
 from app.domain.models import (
     Attempt,

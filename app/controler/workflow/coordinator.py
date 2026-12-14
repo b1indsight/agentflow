@@ -10,8 +10,8 @@ from uuid import uuid4
 
 from pluggy import PluginManager
 
-from app.contracts.protocol import (
-    MAX_PAYLOAD_ITEMS,
+from app.contracts.protocol.common import MAX_PAYLOAD_ITEMS
+from app.contracts.protocol.execution import (
     AskTask,
     CodingTask,
     ExecutionTask,

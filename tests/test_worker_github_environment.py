@@ -11,13 +11,13 @@ import pytest
 from pydantic import SecretStr
 
 from app.domain.models import CodingExecutionContext, PushCapability
-from app.worker.codex import CodexAgent
-from app.worker.execution.credentials import (
+from app.worker.agents.codex import CodexAgent
+from app.worker.workspace.credentials import (
     git_credential_environment,
     github_environment,
     push_redactions,
 )
-from app.worker.execution.vcs import VcsVerificationError
+from app.worker.workspace.vcs import VcsVerificationError
 from tests.fakes import FakeProcess
 
 
@@ -142,8 +142,8 @@ async def test_expired_wrapper_refuses_to_exec_and_cancel_reaps_before_cleanup(t
         seen.append(Path(kwargs["env"]["GH_CONFIG_DIR"]))
         return FakeProcess(returncode=None, block_on=entered, on_wait=check_private_files)
 
-    monkeypatch.setattr("app.worker.codex.asyncio.create_subprocess_exec", spawn)
-    monkeypatch.setattr("app.worker.execution.cli_process.os.killpg", lambda *_: None)
+    monkeypatch.setattr("app.worker.agents.codex.asyncio.create_subprocess_exec", spawn)
+    monkeypatch.setattr("app.worker.agents.cli_process.os.killpg", lambda *_: None)
     run = asyncio.create_task(CodexAgent(trusted_host=True).start(
         "task", tmp_path, context=CodingExecutionContext(github=capability()),
     ))

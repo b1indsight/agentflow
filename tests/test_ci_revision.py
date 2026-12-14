@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.contracts.protocol import CodingTask
+from app.contracts.protocol.execution import CodingTask
 from app.controler.reconciliation.ci import queue_ci_revision
 from app.controler.reconciliation.feedback import FeedbackReconciler
 from app.controler.workflow.service import ControlService

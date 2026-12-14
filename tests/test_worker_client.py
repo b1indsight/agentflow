@@ -7,31 +7,27 @@ import pytest
 from pydantic import SecretStr
 
 from app.contracts.conversation import HistoryPage
-from app.contracts.protocol import (
+from app.contracts.protocol.common import call_header
+from app.contracts.protocol.execution import (
     AcceptResultRequest,
     AssignmentArguments,
     CodingResult,
-    ConversationQuery,
-    ConversationResult,
     ExecuteResult,
     ExecutionResult,
     ExecutionTask,
-    FlowToolRequest,
-    Heartbeat,
-    HistoryArguments,
     RecoveryDecision,
-    Register,
     Started,
-    call_header,
-    parse_worker_message,
 )
+from app.contracts.protocol.messages import Heartbeat, Register, parse_worker_message
+from app.contracts.protocol.queries import ConversationQuery, ConversationResult, HistoryArguments
+from app.contracts.protocol.tools import FlowToolRequest
 from app.domain.delivery_models import PreparedDelivery
 from app.domain.models import JobState, VcsKind
 from app.worker.execution.executor import WorkerExecutor
 from app.worker.execution.lifecycle import WorkerExecution
-from app.worker.execution.vcs import VcsExecutionContext, VcsOutcome
+from app.worker.execution.mcp import FlowToolCaller, WorkerMCP
 from app.worker.state.execution import ExecutionState, ExecutionStateError
-from app.worker.transport.mcp import FlowToolCaller, WorkerMCP
+from app.worker.workspace.vcs import VcsExecutionContext, VcsOutcome
 from tests.fakes import QueueConnection, ScriptedConnection, StubExecutor
 from tests.test_conversation_history import SESSION
 from tests.test_worker_session import _assignment
@@ -722,7 +718,7 @@ async def test_mcp_shutdown_consumes_late_tool_response_before_delivering_result
     async def verify(_context):
         return OUTCOME
 
-    monkeypatch.setattr("app.worker.transport.mcp.verify_pushed_outcome", verify)
+    monkeypatch.setattr("app.worker.execution.mcp.verify_pushed_outcome", verify)
 
     async def late_script(conn: ScriptedConnection):
         yield registered("epoch-1")

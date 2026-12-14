@@ -3,7 +3,13 @@ from unittest.mock import AsyncMock
 
 from starlette.testclient import TestClient
 
-from app.contracts.protocol import (
+from app.contracts.protocol.common import (
+    ExecutionIdentity,
+    call_header,
+    message_header,
+    result_header,
+)
+from app.contracts.protocol.execution import (
     AcceptResultArguments,
     AcceptResultRequest,
     AcceptResultResponse,
@@ -11,26 +17,21 @@ from app.contracts.protocol import (
     CodingTask,
     ExecuteRequest,
     ExecuteResult,
-    ExecutionIdentity,
+    Started,
+    Succeeded,
+    accept_result_id,
+    execution_call_id,
+    terminal_id,
+)
+from app.contracts.protocol.messages import Inventory, Register, Registered, parse_server_message
+from app.contracts.protocol.tools import (
     FlowToolArguments,
     FlowToolErrorKind,
     FlowToolRequest,
     FlowToolResponse,
-    Inventory,
-    Register,
-    Registered,
-    RepositoryDemand,
-    Started,
-    Succeeded,
-    accept_result_id,
-    call_header,
-    execution_call_id,
-    message_header,
-    parse_server_message,
-    result_header,
-    terminal_id,
 )
-from app.controler.api import create_app
+from app.contracts.protocol.workspace import RepositoryDemand
+from app.controler.http.api import create_app
 from app.controler.runtime import ServerRuntime
 from app.domain.models import CodingOutput, DeliveryState, FlowState, JobState, VcsKind
 from app.github import Batch

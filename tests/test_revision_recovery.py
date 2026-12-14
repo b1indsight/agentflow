@@ -13,11 +13,7 @@ from uuid import uuid4
 import pytest
 from psycopg.types.json import Jsonb
 
-from app.contracts.protocol import (
-    CodingTask,
-    Succeeded,
-    terminal_digest,
-)
+from app.contracts.protocol.execution import CodingTask, Succeeded, terminal_digest
 from app.contracts.receipts import decode_result_inbox
 from app.contracts.result_models import EffectState, ResultPending
 from app.controler.review.context import build_review_context

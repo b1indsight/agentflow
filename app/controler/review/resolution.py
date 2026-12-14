@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass, field
 
-from app.contracts.protocol import CodingResult
+from app.contracts.protocol.execution import CodingResult
 from app.contracts.result_models import CommentEffect, Effect, ResolveEffect, ThreadReplyEffect
 from app.domain.jobs import CodingPurpose
 from app.domain.models import FeedbackRef, Flow, ReviewItemKind

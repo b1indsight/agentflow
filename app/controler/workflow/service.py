@@ -10,7 +10,7 @@ from loguru import logger
 from pluggy import PluginManager
 
 from app.contracts.input_images import attach_refs
-from app.contracts.protocol import CodingResult, CodingTask, Succeeded
+from app.contracts.protocol.execution import CodingResult, CodingTask, Succeeded
 from app.contracts.receipts import decode_result_inbox
 from app.contracts.turn_content import coding_failure_status
 from app.controler.workflow.archive import verify_archive, verify_merge_notice

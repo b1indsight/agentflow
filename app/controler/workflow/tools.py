@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 
 from app.contracts.console import ConsoleFailure
-from app.contracts.protocol import (
+from app.contracts.protocol.common import result_header
+from app.contracts.protocol.tools import (
     FlowSearchCall,
     FlowSearchItem,
     FlowSearchPage,
@@ -13,7 +14,6 @@ from app.contracts.protocol import (
     FlowToolErrorKind,
     FlowToolRequest,
     FlowToolResponse,
-    result_header,
 )
 from app.domain.delivery_models import DeliveryReceipt, OpenedDelivery, PreparedDelivery
 from app.domain.models import DeliveryState, FlowDelivery, JobKind

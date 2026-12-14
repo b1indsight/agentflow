@@ -17,7 +17,7 @@
 
 ## 一个编码作业代表 agent 的一轮动作
 
-每轮从派发指令开始，到 control 收到终态回执结束。首次任务、用户回复、网页追加、评审和 CI 修复共用 `CodingTask` 与 `CodingResult`。信封中的 `job_id` 标识本轮。后续作业沿用 attempt 绑定的工作区和会话。worker 可以在原会话补正一次，逐次调用记录保存在 worker 数据库。[任务协议](../../app/contracts/protocol.py) · [执行器](../../app/worker/execution/executor.py)
+每轮从派发指令开始，到 control 收到终态回执结束。首次任务、用户回复、网页追加、评审和 CI 修复共用 `CodingTask` 与 `CodingResult`。信封中的 `job_id` 标识本轮。后续作业沿用 attempt 绑定的工作区和会话。worker 可以在原会话补正一次，逐次调用记录保存在 worker 数据库。[任务协议](../../app/contracts/protocol/execution.py) · [执行器](../../app/worker/execution/executor.py)
 
 | 触发 | 派发内容 | 核验依据 |
 |---|---|---|
@@ -109,7 +109,7 @@ Judge 交回的结构化判定 [`TriageVerdict`](../../app/domain/models.py) 包
 
 无反馈任务也返回摘要及两个空的逐项结果列表。未报告的意见继续待处理。control 拒绝未知 ID、重复引用及互相冲突的处理结果。附带的问题可以随交付展示。若 agent 调用等待工具，当前 job 结束，开放 PR 保留，用户回复后继续同一会话。
 
-回答问题时，worker 比较会话前后的本地提交，control 确认原 PR 仍开放。改码时，worker 只读取远端基线，保留工作区内尚未完成的修改，由 agent 决定怎样整合远端。上次交付为 A、同事推送 B 时，本轮可以交付 B 或它的后代 C。只有 C 表示分支相对轮首有新提交。每轮都审核结果；有待处理意见时保留反馈，全部处理且产生新提交时按既有策略请求复审。[提交核验](../../app/worker/execution/vcs.py) · [结果处理](../../app/controler/workflow/revisions.py)
+回答问题时，worker 比较会话前后的本地提交，control 确认原 PR 仍开放。改码时，worker 只读取远端基线，保留工作区内尚未完成的修改，由 agent 决定怎样整合远端。上次交付为 A、同事推送 B 时，本轮可以交付 B 或它的后代 C。只有 C 表示分支相对轮首有新提交。每轮都审核结果；有待处理意见时保留反馈，全部处理且产生新提交时按既有策略请求复审。[提交核验](../../app/worker/workspace/vcs.py) · [结果处理](../../app/controler/workflow/revisions.py)
 
 ### 回复到哪里，什么时候能解决线程
 

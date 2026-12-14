@@ -12,14 +12,11 @@ import httpx
 import pytest
 from pydantic import SecretStr
 
-from app.contracts.protocol import (
-    ExecuteRequest,
-    SkillRepositorySource,
-    StopExecution,
-    parse_server_message,
-)
+from app.contracts.protocol.execution import ExecuteRequest, StopExecution
+from app.contracts.protocol.messages import parse_server_message
+from app.contracts.protocol.workspace import SkillRepositorySource
 from app.contracts.receipts import decode_result_inbox
-from app.controler.api import create_app
+from app.controler.http.api import create_app
 from app.controler.workflow.service import ControlService
 from app.domain.models import (
     AgentModelSettings,
@@ -34,10 +31,10 @@ from app.github import pull_requests as pr_api
 from app.github import repositories as repo_api
 from app.persistence.database import required
 from app.persistence.workers import SettingsStore, TextSetting
-from app.worker.execution import skill
-from app.worker.execution.credentials import git_credential_environment
-from app.worker.execution.vcs import VcsVerificationError, _required_stdout
 from app.worker.runtime import WorkerRuntime
+from app.worker.workspace import skill
+from app.worker.workspace.credentials import git_credential_environment
+from app.worker.workspace.vcs import VcsVerificationError, _required_stdout
 from tests.access import AccessIssuer
 from tests.fakes import QueueConnection as QueueConnection  # noqa: PLC0414
 from tests.fakes import QueueSocket as QueueSocket  # noqa: PLC0414
@@ -390,7 +387,7 @@ async def test_control_gateway_and_worker_client_complete_one_remote_job(store, 
 async def test_initial_yields_until_input_or_archive(store, remote_flow, monkeypatch, next_action):
     from uuid import uuid4
 
-    from app.controler.api import create_app
+    from app.controler.http.api import create_app
     from app.persistence.activity import ActivityStore
     from app.persistence.console import ConsoleStore
     from tests.access import AccessIssuer
@@ -490,7 +487,7 @@ async def test_existing_remote_branch_is_not_taken_over(store, remote_flow):
 
 @pytest.fixture
 def skill_repository(tmp_path, monkeypatch):
-    from app.worker.execution.vcs import _vcs_environment
+    from app.worker.workspace.vcs import _vcs_environment
 
     source = tmp_path / "skill-source"
     source.mkdir()
@@ -502,7 +499,7 @@ def skill_repository(tmp_path, monkeypatch):
     _git("commit", "-m", "publish skill", cwd=publisher)
     config = source / "gitconfig"
     config.write_text(f'[url "{publisher.as_uri()}"]\n insteadOf = https://github.com/owner/skills.git\n')
-    monkeypatch.setattr("app.worker.execution.skill._vcs_environment",
+    monkeypatch.setattr("app.worker.workspace.skill._vcs_environment",
                         lambda: _vcs_environment() | {"GIT_CONFIG_GLOBAL": str(config)})
     monkeypatch.setattr(RecordingGitHub, "repository_read_token", AsyncMock(return_value=SecretStr("read")))
     return publisher

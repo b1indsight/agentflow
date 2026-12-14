@@ -4,12 +4,9 @@ from collections import deque
 from collections.abc import Iterator
 from dataclasses import dataclass
 
-from app.contracts.protocol import (
-    FlowArchived,
-    InferenceRequest,
-    StopResult,
-    SyncSkills,
-)
+from app.contracts.protocol.execution import StopResult
+from app.contracts.protocol.inference import InferenceRequest
+from app.contracts.protocol.workspace import FlowArchived, SyncSkills
 from app.controler.workflow.preparation import ExecutionInputs
 from app.domain.models import Job
 from app.persistence.stops import StopIntent

@@ -12,16 +12,9 @@ from app.communication.gateway import Gateway
 from app.communication.requests import BoundedQueryBroker
 from app.communication.session import Session
 from app.contracts.files import MAX_FILE_BYTES, FileFailure
-from app.contracts.protocol import (
-    FileQuery,
-    FileRegister,
-    FileRegistered,
-    FileResult,
-    ServerMessageUnion,
-    WorkerMessageUnion,
-    call_header,
-    result_header,
-)
+from app.contracts.protocol.common import call_header, result_header
+from app.contracts.protocol.messages import ServerMessageUnion, WorkerMessageUnion
+from app.contracts.protocol.queries import FileQuery, FileRegister, FileRegistered, FileResult
 from app.persistence.console import FileLinkStore
 from app.persistence.database import Database
 

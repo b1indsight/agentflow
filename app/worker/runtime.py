@@ -25,28 +25,28 @@ from app.communication.session import Session, SessionClosed, Transport
 from app.contracts.catalog import CatalogModel
 from app.contracts.conversation import ConversationFailure, HistoryPage, HistoryQuery
 from app.contracts.files import FileFailure
-from app.contracts.protocol import (
+from app.contracts.protocol.common import (
+    ExecutionIdentity,
+    StopFence,
+    ToolResult,
+    call_header,
+    message_header,
+)
+from app.contracts.protocol.execution import (
     ArchiveTask,
     AssignmentArguments,
-    ExecutionIdentity,
-    FileRegister,
-    FileRegistered,
+    MissingExecution,
+    WorkspaceInitTask,
+)
+from app.contracts.protocol.messages import ServerMessageUnion, WorkerMessage, WorkerMessageUnion
+from app.contracts.protocol.queries import FileRegister, FileRegistered
+from app.contracts.protocol.tools import (
     FlowSearchCall,
     FlowSearchPage,
     FlowSearchQuery,
     FlowSearchResult,
-    MissingExecution,
-    RenewPushCredential,
-    RenewPushCredentialResult,
-    ServerMessageUnion,
-    StopFence,
-    ToolResult,
-    WorkerMessage,
-    WorkerMessageUnion,
-    WorkspaceInitTask,
-    call_header,
-    message_header,
 )
+from app.contracts.protocol.workspace import RenewPushCredential, RenewPushCredentialResult
 from app.contracts.validation import parse_server_input
 from app.domain.inference_models import (
     InferenceCapability,
@@ -56,26 +56,26 @@ from app.domain.inference_models import (
     InferenceTask,
 )
 from app.domain.models import CodingBackend, PushCapability
-from app.inference.transport import InferenceProtocolError, WorkerInferenceCallbacks
-from app.worker.agy import AgyAgent
-from app.worker.amp import AmpCodingAgent
-from app.worker.amp.archive import AmpThreadArchives
-from app.worker.codex import CodexAgent
-from app.worker.coding_agent import CodingAgent
+from app.worker.agents.agy import AgyAgent
+from app.worker.agents.amp import AmpCodingAgent
+from app.worker.agents.amp.archive import AmpThreadArchives
+from app.worker.agents.base import CodingAgent
+from app.worker.agents.codex import CodexAgent
+from app.worker.agents.history_links import link_history
+from app.worker.agents.model_catalog import CatalogUnavailable
+from app.worker.agents.permissions import FULL_ACCESS
 from app.worker.config import WorkerSettings
-from app.worker.execution.credentials import push_redactions
 from app.worker.execution.executor import WorkerExecutor
 from app.worker.execution.lifecycle import WorkerExecution, WorkerProtocolError
-from app.worker.execution.permissions import FULL_ACCESS
-from app.worker.execution.vcs import VcsVerificationError
-from app.worker.execution.workspaces import RepositoryWorkspaces
 from app.worker.health import HealthFile
-from app.worker.model_catalog import CatalogUnavailable
 from app.worker.state.database import WORKER_ID, FileLinks, KeyValue
 from app.worker.state.execution import ExecutionState, ExecutionStateError
-from app.worker.state.history_links import link_history
 from app.worker.transport.business import WorkerBusinessCallbacks
+from app.worker.transport.inference import InferenceProtocolError, WorkerInferenceCallbacks
 from app.worker.transport.state import WorkerStateCallbacks, control_ack
+from app.worker.workspace.credentials import push_redactions
+from app.worker.workspace.vcs import VcsVerificationError
+from app.worker.workspace.workspaces import RepositoryWorkspaces
 
 HISTORY_TIMEOUT = 25.0  # Leave time for the reply within the controller's 30-second budget.
 

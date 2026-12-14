@@ -12,10 +12,10 @@ import pytest
 
 from app.contracts.console import CreateFlowRequest
 from app.domain.models import WorkspaceInventory
-from app.worker.execution.vcs import VcsVerificationError
-from app.worker.execution.workspace_diff import workspace_diff
-from app.worker.execution.workspaces import RepositoryWorkspaces, WorkspaceBinding
 from app.worker.state.database import KeyValue
+from app.worker.workspace.vcs import VcsVerificationError
+from app.worker.workspace.workspace_diff import workspace_diff
+from app.worker.workspace.workspaces import RepositoryWorkspaces, WorkspaceBinding
 from tests.test_vcs import _git, _git_fixture, _jj
 from tests.test_worker_github_environment import capability
 from tests.worker_storage import kv_text, manifest_json
@@ -398,9 +398,9 @@ async def test_initial_preparation_retries_in_place_after_filesystem_repair(tmp_
 
     with monkeypatch.context() as patch:
         if failure == "seed":
-            patch.setattr("app.worker.execution.workspaces.ensure_seed", failed_seed)
+            patch.setattr("app.worker.workspace.workspaces.ensure_seed", failed_seed)
         else:
-            patch.setattr("app.worker.execution.workspaces.shutil.copytree", failed_copy)
+            patch.setattr("app.worker.workspace.workspaces.shutil.copytree", failed_copy)
         with pytest.raises(OSError, match="temporary"):
             await acquire(pool, 1)
     restarted = RepositoryWorkspaces(root, "worker-a", limit=1)
@@ -485,7 +485,7 @@ async def test_bootstrap_clones_atomically_with_current_token_and_task_baseline(
     target = root / "repos/owner/repo"
     if empty:
         target.mkdir(parents=True)
-    from app.worker.execution import vcs
+    from app.worker.workspace import vcs
     original = vcs._run
     clones = []
     refreshes = []
@@ -549,7 +549,7 @@ async def test_failed_clone_never_publishes_seed_or_leaves_owned_temporary_data(
             return 1, "", "push-token must not escape"
         raise AssertionError(args)
 
-    monkeypatch.setattr("app.worker.execution.vcs._run", broken)
+    monkeypatch.setattr("app.worker.workspace.vcs._run", broken)
     with pytest.raises(asyncio.CancelledError if failure == "cancel" else VcsVerificationError):
         await acquire(RepositoryWorkspaces(root, "worker-a", limit=2), 1)
     assert not (root / "repos/owner/repo").exists()
@@ -686,7 +686,7 @@ async def test_cancelled_copy_waits_for_thread_and_cleans_only_owned_partial(
         release.wait()
         return copytree(*args, **kwargs)
 
-    monkeypatch.setattr("app.worker.execution.workspaces.shutil.copytree", delayed_copy)
+    monkeypatch.setattr("app.worker.workspace.workspaces.shutil.copytree", delayed_copy)
     task = asyncio.create_task(acquire(pool, 1))
     try:
         await asyncio.wait_for(entered.wait(), 3)

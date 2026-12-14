@@ -7,7 +7,7 @@ from threading import Barrier, Event
 
 import pytest
 
-from app.contracts.protocol import CodingTask, Succeeded
+from app.contracts.protocol.execution import CodingTask, Succeeded
 from app.controler.workflow.creation import FlowService
 from app.controler.workflow.service import ControlService
 from app.domain.flow_policy import FlowEvent

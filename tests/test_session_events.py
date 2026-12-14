@@ -9,13 +9,9 @@ from app.communication.dispatch import Dispatcher
 from app.communication.gateway import Gateway
 from app.communication.requests import request_reply
 from app.communication.session import Session
-from app.contracts.protocol import (
-    MAX_PAYLOAD_ITEMS,
-    ExecutionIdentity,
-    Started,
-    call_header,
-    parse_worker_message,
-)
+from app.contracts.protocol.common import MAX_PAYLOAD_ITEMS, ExecutionIdentity, call_header
+from app.contracts.protocol.execution import Started
+from app.contracts.protocol.messages import parse_worker_message
 from app.controler.workers.transport import control_ack
 from tests.test_communication_session import (
     Call,

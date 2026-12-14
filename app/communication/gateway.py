@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 
 from app.communication.dispatch import Dispatcher, SessionCallbacks
 from app.communication.session import Session, SessionClosed, SessionOverflow, SessionTimeout
-from app.contracts.protocol import Message
+from app.contracts.protocol.messages import Message
 
 
 @dataclass(eq=False)

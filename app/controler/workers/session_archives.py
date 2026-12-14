@@ -5,12 +5,9 @@ from collections.abc import Awaitable, Callable
 from functools import partial
 
 from app.communication.dispatch import Dispatcher
-from app.contracts.protocol import (
-    FlowArchived,
-    SessionArchiveResult,
-    WorkerMessageUnion,
-    call_header,
-)
+from app.contracts.protocol.common import call_header
+from app.contracts.protocol.messages import WorkerMessageUnion
+from app.contracts.protocol.workspace import FlowArchived, SessionArchiveResult
 from app.controler.workers.dispatch_queue import DispatchQueue, SessionArchiveCall
 from app.persistence.session_archives import SessionArchiveStore
 

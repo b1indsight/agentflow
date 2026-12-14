@@ -33,6 +33,7 @@ from app.domain.attempts import (  # noqa: F401 -- public model imports
 from app.domain.delivery_models import DeliveryReceipt
 from app.domain.inference_models import FailureCode, InferenceCapability, InferenceJob
 from app.domain.jobs import CodingPurpose, JobKind, JobState
+from app.github.apps import PushCapability
 
 # --------------------------------------------------------------------------- 枚举
 
@@ -381,17 +382,6 @@ class CodingExecutionResult:
 
 class SessionUnavailable(RuntimeError):
     """Adapter proved resume was rejected before any model or tool execution."""
-
-
-class PushCapability(BaseModel):
-    """Short-lived repository-scoped Git push credential; redacts token in repr and JSON."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-    token: SecretStr = Field(min_length=1)
-    repository: str
-    expires_at: datetime
-    bot_login: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9-]*\[bot\]$")
-    bot_user_id: int = Field(gt=0)
 
 
 @dataclass(frozen=True)

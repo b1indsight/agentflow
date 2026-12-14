@@ -3,7 +3,7 @@ from unittest.mock import AsyncMock
 
 import httpx
 
-from app.controler.api import create_app
+from app.controler.http.api import create_app
 from app.worker.config import WorkerSettings
 from app.worker.runtime import WorkerRuntime
 from tests.access import AccessIssuer
@@ -14,7 +14,7 @@ from tests.test_workspace_dispatch import wait_until
 async def test_catalog_unions_live_workers_and_survives_partial_failure(server_runtime, tmp_path, monkeypatch):
     # A rolling upgrade exposes a new model or effort on only one of two Codex workers.
     from app.contracts.catalog import CatalogModel
-    from app.worker.model_catalog import CatalogUnavailable
+    from app.worker.agents.model_catalog import CatalogUnavailable
 
     def model(name, *efforts):
         return CatalogModel(id=name, displayName=name, efforts=list(efforts))

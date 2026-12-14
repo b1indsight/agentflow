@@ -10,7 +10,7 @@ from starlette.testclient import TestClient
 
 from app.contracts.conversation import ConversationFailure, ConversationPage
 from app.controler import access
-from app.controler.api import create_app
+from app.controler.http.api import create_app
 from app.telemetry.metrics import Metrics
 from tests.access import AccessIssuer
 

@@ -12,14 +12,6 @@ from typing import Annotated
 from pydantic import BaseModel, Field, JsonValue, TypeAdapter
 
 from app.contracts.files import FileId
-from app.worker.execution.skill import (
-    SKILL_COMMIT,
-    SKILL_LINKS,
-    latest_key,
-    link_prefix,
-    version_key,
-)
-from app.worker.execution.vcs import VcsVerificationError
 from app.worker.runtime import WorkerRootLock
 from app.worker.state.database import (
     INFERENCE,
@@ -33,6 +25,14 @@ from app.worker.state.database import (
 )
 from app.worker.state.inventory import WorkspaceManifest
 from app.worker.state.record import ExecutionRecord
+from app.worker.workspace.skill import (
+    SKILL_COMMIT,
+    SKILL_LINKS,
+    latest_key,
+    link_prefix,
+    version_key,
+)
+from app.worker.workspace.vcs import VcsVerificationError
 
 
 class FileRegistration(BaseModel, extra="forbid"):

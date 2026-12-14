@@ -23,7 +23,7 @@ from typing import IO, Literal, Protocol, Self
 
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
-from app.contracts.protocol import PROTOCOL_VERSION
+from app.contracts.protocol.common import PROTOCOL_VERSION
 from app.domain.models import FlowState, JobKind, JobState
 from app.persistence.database import Database
 from app.persistence.flows import AttemptStore, FlowStore

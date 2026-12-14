@@ -9,7 +9,7 @@ from loguru import logger
 
 from app.communication.gateway import Gateway
 from app.communication.session import Session
-from app.contracts.protocol import Register, ServerMessageUnion, WorkerMessageUnion
+from app.contracts.protocol.messages import Register, ServerMessageUnion, WorkerMessageUnion
 from app.controler.access import OwnerAccess
 from app.controler.config import ServerSettings
 from app.controler.console.events import FlowEventStream
@@ -34,7 +34,6 @@ from app.controler.workflow.service import ControlService
 from app.controler.workflow.tools import FlowToolService
 from app.domain.inference_models import InferenceError
 from app.github import GitHubApp
-from app.inference.local import start_local_bub
 from app.persistence.assignments import AssignmentStore
 from app.persistence.database import ControllerListener, Database, database_ready
 from app.persistence.results import ResultStore
@@ -44,6 +43,7 @@ from app.persistence.workers import SettingsStore, WorkerStore
 from app.plugins import get_plugin_manager
 from app.telemetry.logging import configure_logging
 from app.telemetry.metrics import Metrics
+from app.worker.local_inference import start_local_bub
 
 
 class ServerRuntime:

@@ -10,24 +10,25 @@ from pydantic import ValidationError
 
 from app.communication.session import Session
 from app.contracts.conversation import ConversationFailure, HistoryQuery
-from app.contracts.protocol import (
-    ConversationResult,
+from app.contracts.protocol.common import (
     ExecutionIdentity,
-    FlowToolArguments,
-    FlowToolRequest,
-    Heartbeat,
     PayloadValidationError,
-    RepositoryDemand,
-    ServerMessage,
-    ServerMessageUnion,
-    Started,
     ValidationErrorResult,
-    WorkerMessageUnion,
     call_header,
     message_header,
-    parse_server_message,
     result_header,
 )
+from app.contracts.protocol.execution import Started
+from app.contracts.protocol.messages import (
+    Heartbeat,
+    ServerMessage,
+    ServerMessageUnion,
+    WorkerMessageUnion,
+    parse_server_message,
+)
+from app.contracts.protocol.queries import ConversationResult
+from app.contracts.protocol.tools import FlowToolArguments, FlowToolRequest
+from app.contracts.protocol.workspace import RepositoryDemand
 from app.contracts.validation import parse_worker_input
 from app.controler.workers.conversation import ConversationBroker
 from app.controler.workers.transport import control_ack
@@ -35,8 +36,8 @@ from app.domain.models import VcsKind
 from app.persistence.database import required
 from app.worker.execution.executor import WorkerExecutor
 from app.worker.execution.lifecycle import FlowToolCallError, WorkerExecution, WorkerProtocolError
-from app.worker.execution.vcs import VcsOutcome
 from app.worker.state.execution import ExecutionState
+from app.worker.workspace.vcs import VcsOutcome
 from tests.fakes import QueueConnection, Socket, StubExecutor
 from tests.test_conversation_history import SESSION
 from tests.test_worker_handler import queued_coding as queued_coding  # noqa: PLC0414

@@ -8,14 +8,9 @@ from loguru import logger
 
 from app.communication.dispatch import Dispatcher
 from app.communication.server_protocol import ProtocolViolation
-from app.contracts.protocol import (
-    MAX_PAYLOAD_ITEMS,
-    ProvisionError,
-    ProvisionResult,
-    RepositoryDemand,
-    WorkerMessageUnion,
-    call_header,
-)
+from app.contracts.protocol.common import MAX_PAYLOAD_ITEMS, call_header
+from app.contracts.protocol.messages import WorkerMessageUnion
+from app.contracts.protocol.workspace import ProvisionError, ProvisionResult, RepositoryDemand
 from app.persistence.assignments import AssignmentStore
 
 PROVISION_RETRY_SECONDS = 30.0

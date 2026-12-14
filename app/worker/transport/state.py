@@ -13,60 +13,62 @@ from loguru import logger
 from app.communication.dispatch import Dispatcher
 from app.communication.reactions import Ready
 from app.communication.session import Session
-from app.contracts.protocol import (
+from app.contracts.protocol.common import (
     MAX_PAYLOAD_ITEMS,
+    ExecutionIdentity,
+    ToolCall,
+    ToolResult,
+    ValidationErrorResult,
+    call_header,
+    message_header,
+    result_header,
+)
+from app.contracts.protocol.execution import (
     AcceptResultArguments,
     AcceptResultRequest,
     AcceptResultResponse,
     AcceptStop,
     AcceptStopArguments,
-    CancelJob,
     ExecuteRequest,
     ExecuteResult,
-    ExecutionIdentity,
     ExecutionStopped,
-    FlowToolResponse,
-    Heartbeat,
     HistoricalArchiveResult,
     InitialTaskResult,
-    Inventory,
-    InventoryPage,
-    ProtocolError,
-    ProvisionResult,
     RecoveryRejected,
-    Register,
-    Registered,
-    RepositoryDemand,
-    ServerMessageUnion,
     Started,
     StopAccepted,
     StopExecution,
     StopResult,
     Succeeded,
-    SyncSkills,
     TerminalPayload,
-    ToolCall,
-    ToolResult,
-    ValidationErrorResult,
-    WorkerMessage,
-    WorkerMessageUnion,
-    WorkerPayload,
     accept_result_id,
     accept_stop_id,
-    call_header,
     execution_call_id,
-    message_header,
-    result_header,
     stop_call_id,
     stop_receipt_id,
     terminal_id,
 )
+from app.contracts.protocol.messages import (
+    CancelJob,
+    Heartbeat,
+    Inventory,
+    InventoryPage,
+    ProtocolError,
+    Register,
+    Registered,
+    ServerMessageUnion,
+    WorkerMessage,
+    WorkerMessageUnion,
+    WorkerPayload,
+)
+from app.contracts.protocol.tools import FlowToolResponse
+from app.contracts.protocol.workspace import ProvisionResult, RepositoryDemand, SyncSkills
 from app.contracts.validation import RejectedMessage
 from app.domain.inference_models import InferenceCapability
 from app.domain.models import WorkspaceInventory
-from app.inference.transport import WorkerInferenceCallbacks
-from app.worker.execution.lifecycle import WorkerProtocolError
-from app.worker.execution.workspaces import RepositoryProvisionError
+from app.worker.errors import WorkerProtocolError
+from app.worker.transport.inference import WorkerInferenceCallbacks
+from app.worker.workspace.workspaces import RepositoryProvisionError
 
 if TYPE_CHECKING:
     from app.worker.runtime import WorkerRuntime

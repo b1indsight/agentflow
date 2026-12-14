@@ -11,7 +11,8 @@ from typing import Any
 from pydantic import SecretStr
 
 from app.communication.session import Session
-from app.contracts.protocol import RecoveryDescriptor, Register
+from app.contracts.protocol.execution import RecoveryDescriptor
+from app.contracts.protocol.messages import Register
 from app.contracts.validation import parse_worker_input
 from app.controler.workers.callbacks import ServerCallbacks
 from app.controler.workers.transport import control_ack, serve_worker

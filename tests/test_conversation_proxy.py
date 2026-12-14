@@ -13,18 +13,16 @@ from app.contracts.conversation import (
     HistoryPage,
     HistoryQuery,
 )
-from app.contracts.protocol import (
-    ConversationQuery,
-    ConversationResult,
-    ExecuteResult,
+from app.contracts.protocol.common import message_header, result_header
+from app.contracts.protocol.execution import ExecuteResult
+from app.contracts.protocol.messages import (
     ServerMessageUnion,
     WorkerMessage,
     WorkerMessageUnion,
-    message_header,
     parse_server_message,
     parse_worker_message,
-    result_header,
 )
+from app.contracts.protocol.queries import ConversationQuery, ConversationResult
 from app.controler.workers.conversation import (
     ConversationBroker,
     ConversationService,

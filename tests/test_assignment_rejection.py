@@ -4,7 +4,7 @@ from datetime import timedelta
 
 import pytest
 
-from app.contracts.protocol import ExecutionStopped, Failed
+from app.contracts.protocol.execution import ExecutionStopped, Failed
 from app.contracts.receipts import decode_result_inbox
 from app.domain.models import FlowState, JobKind, JobState
 from tests.flow_fixtures import enqueue_job

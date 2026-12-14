@@ -7,27 +7,31 @@ from fastapi import WebSocketDisconnect
 from app.communication.dispatch import Dispatcher
 from app.communication.server_protocol import ProtocolViolation
 from app.contracts.conversation import ConversationFailure, HistoryQuery
-from app.contracts.protocol import (
+from app.contracts.protocol.common import (
     MAX_PAYLOAD_ITEMS,
-    AcceptResultResponse,
-    CodingTask,
-    ConversationResult,
-    ExecuteRequest,
-    Failed,
-    Inventory,
-    ProtocolError,
-    RecoveryDescriptor,
-    RecoveryRejected,
-    Registered,
-    ResultAcceptance,
-    WorkerMessage,
-    WorkerMessageUnion,
     call_header,
     message_header,
-    parse_server_message,
     result_header,
+)
+from app.contracts.protocol.execution import (
+    AcceptResultResponse,
+    CodingTask,
+    ExecuteRequest,
+    Failed,
+    RecoveryDescriptor,
+    RecoveryRejected,
+    ResultAcceptance,
     terminal_digest,
 )
+from app.contracts.protocol.messages import (
+    Inventory,
+    ProtocolError,
+    Registered,
+    WorkerMessage,
+    WorkerMessageUnion,
+    parse_server_message,
+)
+from app.contracts.protocol.queries import ConversationResult
 from app.contracts.result_models import ResultPending
 from app.controler.workers.callbacks import ServerCallbacks
 from app.controler.workers.conversation import ConversationBroker

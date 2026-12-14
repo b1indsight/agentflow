@@ -8,8 +8,8 @@ import pytest
 from psycopg import sql
 
 from app.communication.session import Session
-from app.contracts.protocol import (
-    PROTOCOL_VERSION,
+from app.contracts.protocol.common import PROTOCOL_VERSION, StopFence, call_header, result_header
+from app.contracts.protocol.execution import (
     AcceptResultResponse,
     AcceptStop,
     AcceptStopArguments,
@@ -17,24 +17,18 @@ from app.contracts.protocol import (
     ExecuteRequest,
     ExecutionStopped,
     Failed,
-    FlowToolArguments,
-    FlowToolRequest,
     RecoveryDescriptor,
-    Registered,
     StopAccepted,
     StopExecution,
-    StopFence,
     StopResult,
     Succeeded,
     accept_stop_id,
-    call_header,
-    parse_server_message,
-    parse_worker_message,
-    result_header,
     stop_call_id,
     stop_receipt_id,
     terminal_digest,
 )
+from app.contracts.protocol.messages import Registered, parse_server_message, parse_worker_message
+from app.contracts.protocol.tools import FlowToolArguments, FlowToolRequest
 from app.contracts.receipts import stop_receipt_digest
 from app.contracts.result_models import ResultPending
 from app.domain.models import FlowState, JobKind, JobState, VcsKind
@@ -42,9 +36,9 @@ from app.github import GitHubError, GitHubErrorKind
 from app.github import pull_requests as pr_api
 from app.persistence.database import required
 from app.worker.execution.lifecycle import WorkerExecution, WorkerProtocolError
-from app.worker.execution.vcs import _run
 from app.worker.runtime import WorkerRuntime
 from app.worker.state.execution import ExecutionState
+from app.worker.workspace.vcs import _run
 from tests.fakes import (
     QueueConnection,
     QueueSocket,

@@ -7,13 +7,9 @@ from typing import get_args
 from app.communication.gateway import Gateway, Registration
 from app.communication.requests import ReplyRejected, server_request_reply
 from app.contracts.catalog import MODEL_EFFORTS, CatalogGroup, CatalogModel
-from app.contracts.protocol import (
-    CatalogQuery,
-    CatalogResult,
-    ServerMessageUnion,
-    WorkerMessageUnion,
-    call_header,
-)
+from app.contracts.protocol.common import call_header
+from app.contracts.protocol.messages import ServerMessageUnion, WorkerMessageUnion
+from app.contracts.protocol.queries import CatalogQuery, CatalogResult
 from app.controler.workers.callbacks import ServerCallbacks
 from app.domain.models import CodingBackend
 

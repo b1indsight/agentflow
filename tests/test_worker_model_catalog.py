@@ -9,10 +9,10 @@ from typing import Literal
 
 import pytest
 
-from app.worker import model_catalog
-from app.worker.agy import AgyAgent
-from app.worker.amp import AmpCodingAgent
-from app.worker.codex import CodexAgent
+from app.worker.agents import model_catalog
+from app.worker.agents.agy import AgyAgent
+from app.worker.agents.amp import AmpCodingAgent
+from app.worker.agents.codex import CodexAgent
 
 
 @pytest.fixture

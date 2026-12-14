@@ -7,7 +7,7 @@ import pytest
 from pydantic import SecretStr
 from pydantic_core import SchemaValidator, core_schema
 
-from app.contracts.protocol import (
+from app.contracts.protocol.execution import (
     AskResult,
     AskTask,
     CodingResult,
@@ -85,7 +85,7 @@ def coordinator(store: Store, github: GitHubApp) -> CoordinatorFixture:
 
 async def finish_initial(store, subject, *, worker="worker-a", epoch="epoch"):
     """Finish worker initialization before claiming the derived coding assignment."""
-    from app.contracts.protocol import WorkspaceInitResult, WorkspaceInitTask
+    from app.contracts.protocol.execution import WorkspaceInitResult, WorkspaceInitTask
     from tests.workspace_fixtures import report_settled
 
     initial = store.assignments.assign_job(worker, "init-token", epoch)
@@ -125,7 +125,7 @@ async def finish_naming_and_claim(store, subject, initial, worker, token, epoch)
 
 
 async def test_initial_freezes_flow_base_and_fetches_full_issue_for_naming_and_coding(store, service, monkeypatch):
-    from app.contracts.protocol import WorkspaceInitResult
+    from app.contracts.protocol.execution import WorkspaceInitResult
     from app.controler.workflow.preparation import ExecutionInputs
     from app.github import Issue
     from tests.workspace_fixtures import report_settled
@@ -411,7 +411,7 @@ async def test_title_enqueue_failure_blocks_coding_without_an_id_fallback(store,
     flow = service.create_flow("owner/repo", None, 42, task_content="\n原文 α\r\n")
     register_worker(store, "worker-a", repo=flow.repo, epoch="epoch")
     subject = coordinator(store, RecordingGitHub())
-    from app.contracts.protocol import WorkspaceInitResult, WorkspaceInitTask
+    from app.contracts.protocol.execution import WorkspaceInitResult, WorkspaceInitTask
 
     initial = store.assignments.assign_job("worker-a", "init-token", "epoch")
     task = WorkspaceInitTask.model_validate(initial.payload["workspace_init"])

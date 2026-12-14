@@ -145,7 +145,7 @@ def test_resume_does_not_replay_prior_feedback_or_cursors(store, service):
 
 async def test_resume_before_first_delivery_still_requires_worker_naming(store, service, recording_resources):
     # A task abandoned before preparation has no branch for resume to reset.
-    from app.contracts.protocol import CodingTask
+    from app.contracts.protocol.execution import CodingTask
     from tests.github import RecordingGitHub
     from tests.test_coordinator import claim_coding, coordinator
     from tests.workspace_fixtures import register_worker
@@ -171,17 +171,13 @@ async def test_failed_initial_attempt_stops_workspace_before_resume(
 ):
     # A failed INITIAL retains dirty files. Stop proves writer exit, while the next
     # controller generation prepares the checkout and preserves both round refs.
-    from app.contracts.protocol import (
-        PROTOCOL_VERSION,
-        AssignmentArguments,
-        CodingResult,
-        CodingTask,
-    )
+    from app.contracts.protocol.common import PROTOCOL_VERSION
+    from app.contracts.protocol.execution import AssignmentArguments, CodingResult, CodingTask
     from app.domain.models import JobState
     from app.worker.execution.executor import WorkerExecutor
     from app.worker.execution.lifecycle import WorkerExecution
-    from app.worker.execution.workspaces import RepositoryWorkspaces
     from app.worker.state.execution import ExecutionState
+    from app.worker.workspace.workspaces import RepositoryWorkspaces
     from tests.github import RecordingGitHub
     from tests.test_coordinator import claim_coding, coordinator
     from tests.test_vcs import _git
@@ -276,7 +272,7 @@ async def test_failed_initial_attempt_stops_workspace_before_resume(
         assert store.workers.report_workspace("worker-a", "epoch", item)
     assert store.flows.get_flow(flow.id).state is FlowState.ARCHIVED
     resumed = service.resume(flow, expected_attempt_id=flow.required_attempt_id)
-    from app.contracts.protocol import WorkspaceInitTask
+    from app.contracts.protocol.execution import WorkspaceInitTask
 
     next_job = store.assignments.assign_job("worker-a", "second", "epoch")
     next_task = WorkspaceInitTask.model_validate(next_job.payload["workspace_init"])

@@ -82,7 +82,7 @@
 2. 存储层以当前状态和 Attempt 为条件更新 `flows`，再由 `ActivityStore.append_flow` 锁住 `console_flows` 的版本头，追加事实。事务失败时两者一起回滚；不会留下只有状态没有解释的提交。[普通转换](../../app/persistence/flows.py#L123-L186)
 3. 创建时先拿到 Flow 和首个 Attempt 的 ID 才能写 `created`。归档顺序相反：先写带结论的 `archive`，再用同一业务时间推进当前状态。归档证明业务已结束，不能据此推断 Worker 已经完成清理。[归档事务](../../app/persistence/flows.py#L434-L463) · [归档证据失败时回滚](../../tests/test_flow_archive_activity.py#L182-L218)
 
-**例：重新开工时为什么要带旧 Attempt ID？** 假设 Flow 42 的第 3 号 Attempt 已归档。[控制台](../../app/controler/console/api.py#L299)调用 [ControlService.resume](../../app/controler/workflow/service.py#L189-L227)，传入 Flow 和 `expected_attempt_id=3`。服务在事务内重新读并锁住当前行，核对归档证据、工作区是否已释放，以及同一 Issue 有没有其他活动 Flow。随后调用 [FlowStore.transition(fresh, ATTEMPT_STARTED)](../../app/persistence/flows.py#L123-L155)，返回的 `Flow` 已指向新 Attempt；服务用这个返回值安排首轮 Job，提交后才唤醒调度。若同一请求因响应丢失又到达，旧 ID 已不匹配，调用者应先重新读取 Flow，不能再替用户开一轮。
+**例：重新开工时为什么要带旧 Attempt ID？** 假设 Flow 42 的第 3 号 Attempt 已归档。[控制台](../../app/controler/http/console.py#L299)调用 [ControlService.resume](../../app/controler/workflow/service.py#L189-L227)，传入 Flow 和 `expected_attempt_id=3`。服务在事务内重新读并锁住当前行，核对归档证据、工作区是否已释放，以及同一 Issue 有没有其他活动 Flow。随后调用 [FlowStore.transition(fresh, ATTEMPT_STARTED)](../../app/persistence/flows.py#L123-L155)，返回的 `Flow` 已指向新 Attempt；服务用这个返回值安排首轮 Job，提交后才唤醒调度。若同一请求因响应丢失又到达，旧 ID 已不匹配，调用者应先重新读取 Flow，不能再替用户开一轮。
 
 上述事务也限定了谁能追加事实：[ActivityStore.append_flow](../../app/persistence/activity.py#L105-L148) 接受 `flow_id`、`attempt_id`、种类、业务时间和结构化事实。对每轮只记一次的事件，`True` 代表新增，`False` 代表已有完全相同的证据；时间或内容冲突则抛错，不能靠更换时间重试来覆盖它。如果后续入队失败，外层事务会连同新 Attempt 和 `attempt_started` 一起回滚。
 

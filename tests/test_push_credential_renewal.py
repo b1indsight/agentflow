@@ -9,14 +9,9 @@ import pytest
 from pydantic import ValidationError
 
 from app.communication.dispatch import Dispatcher
-from app.contracts.protocol import (
-    Failed,
-    Heartbeat,
-    call_header,
-    message_header,
-    parse_server_message,
-    parse_worker_message,
-)
+from app.contracts.protocol.common import call_header, message_header
+from app.contracts.protocol.execution import Failed
+from app.contracts.protocol.messages import Heartbeat, parse_server_message, parse_worker_message
 from app.domain.models import JobKind, WorkspaceInventory
 from app.github import Installation
 from tests.flow_fixtures import enqueue_job, sql_exec

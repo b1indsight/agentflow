@@ -8,16 +8,13 @@ from pydantic import ValidationError
 
 from app.communication.gateway import Gateway
 from app.contracts.files import MAX_FILE_BYTES, FileFailure
-from app.contracts.protocol import (
-    FileRegister,
-    FileResult,
+from app.contracts.protocol.common import call_header, message_header, result_header
+from app.contracts.protocol.messages import (
     WorkerMessage,
-    call_header,
-    message_header,
     parse_server_message,
     parse_worker_message,
-    result_header,
 )
+from app.contracts.protocol.queries import FileRegister, FileResult
 from app.controler.workers.files import FileService
 from app.persistence.database import Database
 from scripts.migrate_flow_attempts import migrate

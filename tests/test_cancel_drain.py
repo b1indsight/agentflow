@@ -2,7 +2,7 @@ from datetime import timedelta
 
 import pytest
 
-from app.contracts.protocol import ExecutionStopped, Failed
+from app.contracts.protocol.execution import ExecutionStopped, Failed
 from app.contracts.result_models import EffectState, PullRequestEffect, ResultPlan
 from app.controler.workflow.effects import ResultEffects
 from app.domain.models import ArchiveReason, DeliveryState, FlowState, JobKind, JobState

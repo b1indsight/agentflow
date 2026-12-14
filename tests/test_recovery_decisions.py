@@ -7,7 +7,7 @@ from threading import Event
 import psycopg
 import pytest
 
-from app.contracts.protocol import ExecutionStopped, Failed
+from app.contracts.protocol.execution import ExecutionStopped, Failed
 from app.domain.models import FlowState, Job, JobKind, JobState
 from app.domain.recovery_policy import decide_preparation_retry
 from app.github import GitHubError, GitHubErrorKind

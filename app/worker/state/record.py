@@ -14,10 +14,10 @@ from pydantic import (
     model_validator,
 )
 
-from app.contracts.protocol import (
+from app.contracts.protocol.common import ProtocolModel
+from app.contracts.protocol.execution import (
     ArchiveTask,
     ExecutionStopped,
-    ProtocolModel,
     TerminalPayload,
     matches_terminal_digest,
 )

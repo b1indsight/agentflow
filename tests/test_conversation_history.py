@@ -7,10 +7,10 @@ import pytest
 
 from app.contracts.conversation import ConversationFailure, HistoryQuery
 from app.contracts.turn_content import render_turn_message
-from app.worker.amp import AmpCodingAgent, AmpProcessResult
-from app.worker.codex import CodexAgent
-from app.worker.codex import history as codex_history
-from app.worker.coding_agent import CodingAgent
+from app.worker.agents.amp import AmpCodingAgent, AmpProcessResult
+from app.worker.agents.base import CodingAgent
+from app.worker.agents.codex import CodexAgent
+from app.worker.agents.codex import history as codex_history
 
 SESSION = "019eac3b-a60c-7a93-a442-3718f660fc8c"
 AMP_SESSION = "T-019eac3b-a60c-7a93-a442-3718f660fc8c"
@@ -23,7 +23,7 @@ def test_long_amp_session_backfills_once_and_survives_restart(tmp_path, monkeypa
                       '"messages": [{"role":"assistant","protocolMessageID":"M-1","content": '
                       '[{"type":"thinking","thinking":"x"*2300000},{"type":"text","text":"answer"}]}]}))')
     binary.chmod(0o700)
-    monkeypatch.setattr("app.worker.amp.AMP_BIN", str(binary))
+    monkeypatch.setattr("app.worker.agents.amp.AMP_BIN", str(binary))
     query = HistoryQuery(session_id=AMP_SESSION)
     for _ in range(2):
         page = AmpCodingAgent(history_root=tmp_path / "history").read_history(query)
@@ -426,8 +426,8 @@ def test_history_refuses_special_files_and_racing_directory_symlink(tmp_path: Pa
 
 def test_amp_export_keeps_total_deadline_despite_continuous_progress(monkeypatch, tmp_path):
     # A slow export must not consume an unlimited history request budget.
-    monkeypatch.setattr("app.worker.amp.AMP_BIN", sys.executable)
-    monkeypatch.setattr("app.worker.amp.EXPORT_TIMEOUT", 0.4)
+    monkeypatch.setattr("app.worker.agents.amp.AMP_BIN", sys.executable)
+    monkeypatch.setattr("app.worker.agents.amp.EXPORT_TIMEOUT", 0.4)
     payload = json.dumps({"id": AMP_SESSION, "messages": []})
     script = ("import os,time\nfor _ in range(14):\n os.write(2,b'progress'); time.sleep(.05)\n"
               f"print({payload!r})")

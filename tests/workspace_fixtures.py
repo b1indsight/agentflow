@@ -2,7 +2,7 @@
 
 from uuid import NAMESPACE_URL, uuid5
 
-from app.contracts.protocol import PROTOCOL_VERSION
+from app.contracts.protocol.common import PROTOCOL_VERSION
 from app.domain.models import CodingBackend, WorkerRecord, WorkspaceInventory
 from app.persistence.database import required
 from app.persistence.store import Store

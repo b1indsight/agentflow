@@ -3,14 +3,9 @@
 from collections.abc import Awaitable, Callable
 
 from app.communication.server_protocol import ProtocolViolation
-from app.contracts.protocol import (
-    InventoryPage,
-    RecoveryDecision,
-    RecoveryDescriptor,
-    Register,
-    Registered,
-    message_header,
-)
+from app.contracts.protocol.common import message_header
+from app.contracts.protocol.execution import RecoveryDecision, RecoveryDescriptor
+from app.contracts.protocol.messages import InventoryPage, Register, Registered
 from app.domain.models import WorkspaceInventory
 from app.persistence.database import Database
 from app.persistence.workers import WorkerStore

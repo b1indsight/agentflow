@@ -3,12 +3,9 @@
 from loguru import logger
 
 from app.communication.dispatch import Dispatcher
-from app.contracts.protocol import (
-    SkillRepositorySource,
-    SyncSkills,
-    WorkerMessageUnion,
-    call_header,
-)
+from app.contracts.protocol.common import call_header
+from app.contracts.protocol.messages import WorkerMessageUnion
+from app.contracts.protocol.workspace import SkillRepositorySource, SyncSkills
 from app.controler.workers.callbacks import ServerCallbacks
 from app.github import GitHubApp, GitHubError
 from app.persistence.workers import SettingsStore, TextSetting

@@ -14,12 +14,12 @@ from contextlib import asynccontextmanager, contextmanager
 from typing import Protocol
 
 from app.communication.reactions import Reaction, Reactions, Ready
-from app.contracts.protocol import (
+from app.contracts.protocol.common import message_header
+from app.contracts.protocol.messages import (
     Message,
     ServerMessage,
     ServerMessageUnion,
     ServerPayload,
-    message_header,
 )
 from app.contracts.validation import PayloadRejected, RejectedMessage
 

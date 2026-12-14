@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.contracts.protocol import CodingResult, ExecutionStopped, Succeeded
+from app.contracts.protocol.execution import CodingResult, ExecutionStopped, Succeeded
 from app.contracts.result_models import ResultPending
 from app.controler.events.router import EventRouter
 from app.controler.reconciliation.pull_requests import Reconciler

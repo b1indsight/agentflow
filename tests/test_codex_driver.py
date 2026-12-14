@@ -12,7 +12,7 @@ import pytest
 from pydantic import SecretStr
 
 from app.domain.models import CodingExecutionContext, PushCapability, SessionUnavailable
-from app.worker.codex import CodexAgent, _codex_environment, _start_args
+from app.worker.agents.codex import CodexAgent, _codex_environment, _start_args
 from tests.fakes import FakeProcess
 from tests.flow_fixtures import PNG_IMAGE
 
@@ -21,7 +21,7 @@ def _patch_spawn(monkeypatch, fn_or_process):
     async def spawn(*args, **kwargs):
         return await fn_or_process(*args, **kwargs) if callable(fn_or_process) else fn_or_process
     mock = AsyncMock(side_effect=spawn)
-    monkeypatch.setattr("app.worker.codex.asyncio.create_subprocess_exec", mock)
+    monkeypatch.setattr("app.worker.agents.codex.asyncio.create_subprocess_exec", mock)
     return mock
 
 
@@ -222,7 +222,7 @@ async def test_cancellation_reaps_codex_group_before_removing_config(monkeypatch
         return FakeProcess(returncode=None, block_on=entered, on_wait=lambda: stopped.append("waited"))
 
     _patch_spawn(monkeypatch, spawn)
-    monkeypatch.setattr("app.worker.execution.cli_process.os.killpg", lambda pid, sig: stopped.append((pid, sig)))
+    monkeypatch.setattr("app.worker.agents.cli_process.os.killpg", lambda pid, sig: stopped.append((pid, sig)))
     running = asyncio.create_task(CodexAgent(trusted_host=True).resume(
         "session-1", "fix", cwd=tmp_path,
     ))
@@ -244,7 +244,7 @@ async def test_pipe_overflow_keeps_initialized_codex_session(monkeypatch, tmp_pa
                    f"print('{{\"type\":\"thread.started\",\"thread_id\":\"{sid}\"}}', flush=True)\n"
                    f"os.write({fd}, b'x' * (8 * 1024 * 1024 + 1))\n")
     cli.chmod(0o700)
-    monkeypatch.setattr("app.worker.codex.CODEX_BIN", str(cli))
+    monkeypatch.setattr("app.worker.agents.codex.CODEX_BIN", str(cli))
     result = await CodexAgent(trusted_host=True).start("task", tmp_path)
     assert (result.session_id, result.exit_code, result.failure_kind, result.last_message) == (
         sid, 1, "output_limit", "",

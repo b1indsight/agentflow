@@ -10,7 +10,7 @@ import pytest
 from psycopg.errors import CheckViolation, ForeignKeyViolation, UniqueViolation
 from psycopg.types.json import Jsonb
 
-from app.contracts.protocol import (
+from app.contracts.protocol.execution import (
     ExecutionStopped,
     Failed,
     InitialTaskResult,

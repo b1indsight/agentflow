@@ -8,7 +8,7 @@
 
 ## 现有设计必须守住什么
 
-**重新开工：同一个 Flow，新的 Attempt。** 修订沿用本次交付的分支和 PR，见[评审循环](../feature-walkthroughs/review.md)。重新开工则由[控制台命令](../../app/controler/console/api.py#L299)调用 [`ControlService.resume`](../../app/controler/workflow/service.py#L189-L227)，传入 Flow 和用户所见的 `expected_attempt_id`。锁内要求该 Attempt 仍是当前轮次、已归档且有归档记录、原绑定已释放，同一 Issue 也不能已被另一 Flow 占用。通过后重置本轮同步和对账进度，以 [`transition(ATTEMPT_STARTED)` 创建新 Attempt](../../app/persistence/flows.py#L143-L155)，有旧交付时为新轮次预留不同分支，然后排新的 INITIAL Job。过期或重复的开工请求不能再开一轮。加入新编码后端也必须维持[首轮交付核验](decisions.md)。见[归档后开新 Attempt 的测试](../../tests/test_console_api.py#L765)。
+**重新开工：同一个 Flow，新的 Attempt。** 修订沿用本次交付的分支和 PR，见[评审循环](../feature-walkthroughs/review.md)。重新开工则由[控制台命令](../../app/controler/http/console.py#L299)调用 [`ControlService.resume`](../../app/controler/workflow/service.py#L189-L227)，传入 Flow 和用户所见的 `expected_attempt_id`。锁内要求该 Attempt 仍是当前轮次、已归档且有归档记录、原绑定已释放，同一 Issue 也不能已被另一 Flow 占用。通过后重置本轮同步和对账进度，以 [`transition(ATTEMPT_STARTED)` 创建新 Attempt](../../app/persistence/flows.py#L143-L155)，有旧交付时为新轮次预留不同分支，然后排新的 INITIAL Job。过期或重复的开工请求不能再开一轮。加入新编码后端也必须维持[首轮交付核验](decisions.md)。见[归档后开新 Attempt 的测试](../../tests/test_console_api.py#L765)。
 
 **调度：哪个目录可以写？** [worker 会话申请工作](../../app/controler/workers/callbacks.py#L330)时，以 worker ID、token 和连接代次调用 [`AssignmentStore.assign_job`](../../app/persistence/assignments.py#L89-L107)。执行槽的 [`_assign_coding`](../../app/persistence/assignments.py#L141-L194)只看本连接上报、匹配仓库且空闲的工作区；已有绑定时还得匹配原目录和代次。只有 INITIAL 能首次占用未绑定的目录，且受排空状态和容量上限约束。锁内复查后写绑定并认领 Job；没有合格位置就不认领。一个 worker 上不同 Flow 因此可以并行，已有绑定的 Flow 不会随意换目录。见[并发分配与停止互不干扰的测试](../../tests/test_workspace_dispatch.py#L85)。
 

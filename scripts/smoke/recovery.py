@@ -24,19 +24,16 @@ from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from pydantic import SecretStr
 
-from app.contracts.protocol import (
-    PROTOCOL_VERSION,
-    AssignmentArguments,
-    WorkspaceInitTask,
-)
+from app.contracts.protocol.common import PROTOCOL_VERSION
+from app.contracts.protocol.execution import AssignmentArguments, WorkspaceInitTask
 from app.controler.workflow.creation import FlowService
 from app.domain.models import FlowState, PushCapability
 from app.persistence.database import required
 from app.persistence.store import Store
-from app.worker.execution.workspaces import RepositoryWorkspaces
 from app.worker.runtime import WorkerRootLock
 from app.worker.state.database import WorkerRootMismatch
 from app.worker.state.execution import ExecutionState
+from app.worker.workspace.workspaces import RepositoryWorkspaces
 
 FILES = {'database.dump', 'worker.tar.gz'}
 

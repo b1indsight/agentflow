@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from enum import StrEnum
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Any
 
@@ -18,7 +19,6 @@ from pydantic import (
     model_validator,
 )
 
-from app.domain.project_models import ProjectStatus
 from app.github._fields import ObservedResource, unobserved_field
 from app.github.errors import GitHubError, GitHubErrorKind, translate_errors
 from app.github.pagination import next_cursor
@@ -28,6 +28,16 @@ if TYPE_CHECKING:
     from app.github.repositories import Repository
 
 NodeID = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+
+
+class ProjectStatus(StrEnum):
+    """Business statuses mirrored to configured GitHub Projects."""
+
+    TODO = "todo"
+    IN_PROGRESS = "in_progress"
+    IN_REVIEW = "in_review"
+    BLOCKED = "blocked"
+    DONE = "done"
 
 
 class ProjectConfig(BaseModel):

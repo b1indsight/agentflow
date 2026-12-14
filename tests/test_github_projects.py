@@ -12,7 +12,6 @@ from typer.testing import CliRunner
 
 from app import cli
 from app.controler import config as server_config
-from app.domain.project_models import ProjectStatus
 from app.github import (
     GitHubApp,
     GitHubError,
@@ -24,6 +23,7 @@ from app.github import (
     ProjectItemsPage,
     Repository,
 )
+from app.github.projects import ProjectStatus
 from tests.github import (
     AsyncEndpoint,
     app_client,

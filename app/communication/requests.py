@@ -6,15 +6,13 @@ from typing import Literal
 
 from app.communication.gateway import Gateway, Registration
 from app.communication.session import Session, SessionClosed
-from app.contracts.protocol import (
+from app.contracts.protocol.common import ToolCall, ToolResult, message_header
+from app.contracts.protocol.messages import (
     Message,
     ServerMessage,
     ServerMessageUnion,
     ServerPayload,
-    ToolCall,
-    ToolResult,
     WorkerMessageUnion,
-    message_header,
 )
 
 

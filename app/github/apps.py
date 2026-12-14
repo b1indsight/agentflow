@@ -10,13 +10,23 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, SecretStr
 
-from app.domain.models import PushCapability
 from app.github._names import split_repo
 from app.github.errors import GitHubError, GitHubErrorKind, translate_errors
 from app.github.pagination import Batch
 
 if TYPE_CHECKING:
     from githubkit import AppAuthStrategy, AppInstallationAuthStrategy, GitHub
+
+
+class PushCapability(BaseModel):
+    """Short-lived repository-scoped Git push credential; redacts token in repr and JSON."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    token: SecretStr = Field(min_length=1)
+    repository: str
+    expires_at: datetime
+    bot_login: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9-]*\[bot\]$")
+    bot_user_id: int = Field(gt=0)
 
 
 class _AppSettings(Protocol):

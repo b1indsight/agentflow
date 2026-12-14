@@ -18,9 +18,9 @@ from pydantic import ValidationError
 from starlette.testclient import TestClient
 
 from app.contracts.console import ArchiveRequest, ResumeRequest
-from app.controler.api import create_app
 from app.controler.console.events import REPLAY_LIMIT, FlowEventStream
 from app.controler.console.sync import ConsoleSynchronizer
+from app.controler.http.api import create_app
 from app.controler.workers.conversation import ConversationService
 from app.controler.workflow.service import ControlService
 from app.domain.flow_policy import FlowEvent

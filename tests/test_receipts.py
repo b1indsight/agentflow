@@ -7,7 +7,8 @@ from datetime import UTC, datetime
 import pytest
 from pydantic import JsonValue
 
-from app.contracts.protocol import (
+from app.contracts.protocol.common import result_header
+from app.contracts.protocol.execution import (
     ArchiveResult,
     ExecuteResult,
     ExecutionStopped,
@@ -15,12 +16,11 @@ from app.contracts.protocol import (
     InitialTaskResult,
     Succeeded,
     accept_stop_id,
-    parse_worker_message,
-    result_header,
     stop_call_id,
     stop_receipt_id,
     terminal_digest,
 )
+from app.contracts.protocol.messages import parse_worker_message
 from app.contracts.receipts import (
     MergeArchiveNotice,
     ResultInbox,

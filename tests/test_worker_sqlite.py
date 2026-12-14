@@ -5,10 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from app.contracts.protocol import (
-    HistoricalArchiveResult,
-    Succeeded,
-)
+from app.contracts.protocol.execution import HistoricalArchiveResult, Succeeded
 from app.worker.runtime import WorkerRootLock
 from app.worker.state.database import ExecutionStateError, FileLinks, KeyValue, transaction
 from app.worker.state.execution import ExecutionState
@@ -142,7 +139,7 @@ def test_concurrent_first_registrations_share_a_handle(tmp_path: Path) -> None:
 async def test_claim_writes_only_the_selected_slot(tmp_path: Path) -> None:
     # Once inventory exists, claiming one slot must never publish another slot
     # or rewrite shared pool metadata, even at intermediate filesystem checkpoints.
-    from app.worker.execution.workspaces import RepositoryWorkspaces
+    from app.worker.workspace.workspaces import RepositoryWorkspaces
     from tests.test_worker_workspaces import managed_seed
 
     root, _ = managed_seed(tmp_path)

@@ -18,9 +18,9 @@ import app.controler.config as server_config
 import app.controler.runtime as server_runtime
 import app.telemetry.metrics as metrics_module
 from app import cli
-from app.contracts.protocol import Succeeded, WorkspaceInitResult
-from app.controler.api import create_app
+from app.contracts.protocol.execution import Succeeded, WorkspaceInitResult
 from app.controler.config import ServerSettings
+from app.controler.http.api import create_app
 from app.domain.flow_policy import FlowEvent
 from app.domain.models import ArchiveReason, DeliveryState, FlowState, JobKind
 from app.persistence import metrics as database_metrics

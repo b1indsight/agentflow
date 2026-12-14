@@ -14,12 +14,12 @@ from pydantic import ValidationError
 
 from app.communication.server_protocol import ProtocolViolation, protocol_error
 from app.communication.session import Session, SessionClosed, SessionOverflow, Transport
-from app.contracts.protocol import (
+from app.contracts.protocol.common import message_header
+from app.contracts.protocol.messages import (
     Register,
     ServerMessage,
     ServerMessageUnion,
     WorkerMessageUnion,
-    message_header,
     parse_worker_message,
 )
 from app.contracts.validation import parse_worker_input

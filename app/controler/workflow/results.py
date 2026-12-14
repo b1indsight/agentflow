@@ -9,16 +9,16 @@ from datetime import datetime, timedelta
 from loguru import logger
 from pluggy import PluginManager
 
-from app.contracts.protocol import (
+from app.contracts.protocol.execution import (
     ArchiveResult,
     AskResult,
     CodingResult,
     Failed,
-    InferenceResult,
     Succeeded,
     WorkspaceInitResult,
     execution_result_kind,
 )
+from app.contracts.protocol.inference import InferenceResult
 from app.contracts.receipts import MergeArchiveNotice, decode_result_inbox
 from app.contracts.result_models import (
     ResultPending,

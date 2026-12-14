@@ -5,7 +5,7 @@ import asyncio
 import pytest
 from pydantic import ValidationError
 
-from app.contracts.protocol import Failed
+from app.contracts.protocol.execution import Failed
 from app.contracts.result_models import ResultPending
 from app.controler.config import ServerSettings
 from app.controler.workflow.preparation import ExecutionInputs

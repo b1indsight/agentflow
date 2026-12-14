@@ -12,7 +12,7 @@ from pydantic import SecretStr, ValidationError
 from app.controler.review.judge import ReviewJudge
 from app.domain.inference_models import InferenceError
 from app.domain.models import TriageVerdict
-from app.worker.bub import BubCodingAgent
+from app.worker.agents.bub import BubCodingAgent
 from app.worker.config import WorkerSettings
 from app.worker.runtime import WorkerRuntime
 from tests.review_memory import review_context as context
@@ -193,7 +193,7 @@ async def test_child_output_and_exit_contract(monkeypatch, tmp_path):
     agent = BubCodingAgent(model="openai:test", api_key=SecretStr("fake"))
 
     async def start(*args, **kwargs):
-        assert args[1:4] == ("-I", "-m", "app.worker.bub")
+        assert args[1:4] == ("-I", "-m", "app.worker.agents.bub")
         assert Path(kwargs["cwd"]).parent == tmp_path
         assert Path(kwargs["cwd"]).is_dir()
         assert set(kwargs["env"]) == {

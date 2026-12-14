@@ -13,7 +13,7 @@ from pydantic import BaseModel, ConfigDict, PrivateAttr
 from typer.testing import CliRunner
 
 from app import cli
-from app.contracts.protocol import ExecutionStopped
+from app.contracts.protocol.execution import ExecutionStopped
 from app.contracts.result_models import ResultPending
 from app.controler.reconciliation.projects import ProjectSync
 from app.domain.flow_policy import FlowEvent
@@ -24,7 +24,6 @@ from app.domain.models import (
     JobKind,
     JobState,
 )
-from app.domain.project_models import ProjectStatus
 from app.github import (
     GitHubApp,
     GitHubError,
@@ -36,6 +35,7 @@ from app.github import (
     ProjectItemsPage,
     ProjectTarget,
 )
+from app.github.projects import ProjectStatus
 from app.persistence.activity import ActivityStore
 from app.persistence.store import Store
 from tests.flow_fixtures import enqueue_job, sql_exec, sql_one

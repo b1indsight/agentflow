@@ -1,42 +1,51 @@
-# 哪些模块还不能按单向依赖排列？
+# 模块依赖方向与包分层状态
 
-在 [审计基线](https://github.com/b1indsight/agentflow/commit/0cdf36620564ccee971e0e7f7f89f0ba2ef278b3) 上，Python 模块顶层的显式导入没有环；计入函数内的 `import` 后，仓储和 GitHub 资源各有一组环。**仓储环已解除，剩余的显式导入环在 GitHub 资源组。** 此外，worker 自更新会动态导入 CLI 入口；按包看也还有双向依赖。
+当前 `app/` 的全部 Python 模块（含包入口和函数内 `import`）在运行时均无模块级循环依赖，且顶层包、`app/controler/*` 子包、`app/worker/*` 子包均不存在双向运行时依赖。上述约束由 [边界测试](../../tests/test_boundaries.py) 持续守护。
 
-下文 `A → B` 表示 A 导入 B。判断高低层以职责为准：[控制端](../../app/controler/runtime.py#L12-L46)装配业务服务、仓储和 GitHub 适配器；[工作端](../../app/worker/runtime.py#L48-L64)装配传输、执行器和本地状态。两端共用的方向是 [通信 → 契约](../../app/communication/session.py#L17-L18)、[契约 → 领域模型](../../app/contracts/protocol.py#L26-L45)。入口调用下层、下层返回结果，本身不构成反向导入。
+下文 `A → B` 表示 A 在运行时导入 B。
 
-已解除：[`reviews → jobs`](../../app/persistence/reviews.py#L34-L35) 和 [`jobs → flows`](../../app/persistence/jobs.py#L19) 保留，`FlowStore.transition()` 不再回引 `ReviewStore`。正常收尾时由 [`retire_queued_work()`](../../app/persistence/assignments.py#L689-L697) 在原事务内取消审核；收尾重试若仍有遗留批次，由[审核扫描](../../app/persistence/reviews.py#L265-L287)清理。
+## 顶层包单向分层
 
-GitHub 认证层的环也已解除：[调用方](../../app/controler/reconciliation/projects.py#L90-L92)把 `Installation` 传给 `Repository` 和 `Project`；[仓库读取函数](../../app/github/repositories.py#L156-L189)也显式接收安装实例。[`github.apps`](../../app/github/apps.py) 不再导入资源模块或控制端配置，连类型注解也不依赖它们。
+| 包 | 职责 | 允许依赖的内部包 |
+| --- | --- | --- |
+| `app/github` | 离线 GitHub 资源模型、错误/退避与惰性 SDK 操作（独立底层包） | 无（不依赖其他 `app.*` 包） |
+| `app/domain` | 核心领域实体、纯业务策略与端口协议 | `app.github` |
+| `app/contracts` | 跨进程协议（`protocol/` 按子协议拆为 `common` → `execution`/`tools`/`inference`/`workspace`/`queries` → `messages`）、回执、控制台与会话/文件契约 | `app.domain`、`app.github` |
+| `app/communication` | 通用连接会话、消息分发、网关与请求应答 | `app.contracts` |
+| `app/persistence` | PostgreSQL 连接池、表结构与领域仓储 | `app.domain`、`app.contracts`、`app.github` |
+| `app/plugins` | Pluggy 生命周期钩子与内置插件 | `app.domain` |
+| `app/telemetry` | 通用日志（无内部依赖）与控制端 Prometheus 指标 | `metrics.py` 依赖 `app.domain`、`app.persistence` |
+| `app/releases.py` | 公开镜像/发布版本校验 | 无 |
+| `app/worker` | 工作端运行时、本地状态、工作区/VCS、编码后端、执行与传输 | `app.communication`、`app.contracts`、`app.domain`、`app.telemetry.logging`、`app.releases` |
+| `app/controler` | 控制端运行时、HTTP/WS 入口、控制台服务、事件、对账、评审与工作流 | `app.communication`、`app.contracts`、`app.domain`、`app.github`、`app.persistence`、`app.plugins`、`app.telemetry`；仅装配入口 [`runtime.py`](../../app/controler/runtime.py) 桥接 [`app.worker.local_inference`](../../app/worker/local_inference.py) |
+| `app/cli.py` | CLI 进程入口与命令装配 | 按命令惰性导入控制端/工作端入口 |
 
-GitHub 资源原有的四对互引已解除前三对：`repositories ↔ issues`、`repositories ↔ pull_requests`、`pull_requests ↔ review_threads`。现在由调用方把仓库传给 `Issue` 或 `PullRequest`；[按分支查找或创建 PR](../../app/github/pull_requests.py#L266-L290) 属于 PR 模块，[按 PR 读取线程](../../app/github/threads.py#L110-L145) 属于线程模块。`Repository` 和 `PullRequest` 都不再导入子资源，包括类型注解。
+## 控制端与工作端内部子包单向分层
 
-## 具体文件已经成环
+- **控制端 `app/controler/`**：
+  - 基础模块：`config.py`、`tasks.py`、`access.py`
+  - 业务与后台层：`review` → `workflow` → `events` / `reconciliation` / `workers` → `console`（仅 `events.py` 与 `sync.py`，不依赖 `fastapi` 或 `runtime.py`）
+  - 装配入口：`runtime.py`
+  - HTTP 接入层：`http/`（`api.py`、`console.py`），单向依赖 `runtime.py` 及对应业务服务。
+- **工作端 `app/worker/`**：
+  - `errors.py`：共享异常叶子模块（无内部依赖）
+  - `state/`：纯本地 SQLite 存储与持久化记录（仅依赖 `worker.errors`）
+  - `workspace/`：工作区槽位、VCS、凭据、Git 身份、Skill、Diff 与提示词（仅依赖 `worker.errors`、`worker.state`）
+  - `agents/`：编码 Agent 抽象接口、CLI 进程/权限/模型目录/历史工具及相互隔离的 `agy`、`amp`、`bub`、`codex` 后端（仅依赖 `worker.errors`、`worker.state`、`worker.workspace`）
+  - `execution/`：任务执行编排、生命周期与本地 MCP 工具服务（仅依赖 `worker.errors`、`worker.state`、`worker.workspace`、`worker.agents.base`，不依赖具体后端与 `transport`）
+  - `transport/`：控制端-工作端会话回调（`state.py`、`business.py`、`inference.py`，不依赖 `worker.agents`）
+  - 顶层装配与进程入口：`runtime.py`、`local_inference.py`、`config.py`、`health.py`、`self_update.py`、`cli.py`。
 
-| 范围 | 闭合路径和反向导入的位置 |
-| --- | --- |
-| GitHub 审核线程（第 4 对，保留） | [`threads → review_threads`](../../app/github/threads.py#L13) 用于构造线程及评论；`review_threads → threads` 用于[重读线程](../../app/github/review_threads.py#L110-L115)和[读取评论](../../app/github/review_threads.py#L117-L132)。这条环不经过 `PullRequest`。 |
-| Worker 自更新（动态导入，另计） | [`app.cli → worker.cli`](../../app/cli.py#L23) → [`worker.self_update`](../../app/worker/cli.py#L19-L23)。安装校验用 [`importlib.import_module`](../../app/worker/self_update.py#L158-L163) 反过来加载 `app.cli` 和 `app.worker.cli`，核对实际文件与 wheel 的 `RECORD`。这是更新路径的回引，不是启动时的递归调用。 |
+## 已解除的历史回引与循环
 
-## 按包分层仍会遇到的反向边
+- **GitHub 资源与领域层**：`PushCapability` 与 `ProjectStatus` 归入 `app/github`（`domain.models` 保留 `PushCapability` 领域重导出），`review_threads.py` 并入 `threads.py`，消除了 `domain ↔ github` 双向包依赖以及 `review_threads ↔ threads` 模块循环。
+- **本地推理与工作端**：原 `app/inference/` 拆解并归位：`transport.py` 移入 `app/worker/transport/inference.py`，`local.py` 移入 `app/worker/local_inference.py`，消除了 `inference ↔ worker` 双向依赖。
+- **工作端内部回引**：提取 `app/worker/errors.py` 并拆分 `workspace/` 与 `agents/`，将 `history_links.py` 移出 `state/`、将 `mcp.py` 移入 `execution/`，消除了 `credentials → inventory → vcs → credentials` 三模块运行时循环及 4 对子包双向依赖。
+- **控制端控制台 HTTP 回引**：将 `api.py` 与 `console/api.py` 统一收归 `app/controler/http/`，消除了 `console ↔ runtime` 双向依赖。
+- **跨进程协议按子协议拆包**：原单文件 `app/contracts/protocol.py` 拆分为三层无环包 `app/contracts/protocol/`（`common` → 相互隔离的 `execution`、`tools`、`inference`、`workspace`、`queries` → 顶层消息封包与联合解析 `messages`），`__init__.py` 保持轻量，调用方按需直连子协议模块。
 
-以下区别对拆分很重要：`domain → github → domain` 表示两个**包**不能整体排出先后，不表示同一个领域文件在加载时绕回了自己。
+## 保留的特殊边（非运行时静态导入环）
 
-| 希望保持的边界 | 目前哪些模块跨过了它 |
-| --- | --- |
-| GitHub 适配器 → 领域；领域不认适配器 | [`github.projects → domain.project_models`](../../app/github/projects.py#L21) 取 `ProjectStatus`。反方向有三处：[`domain.context_models`](../../app/domain/context_models.py#L8) 取 Issue/PR，[`domain.review_models`](../../app/domain/review_models.py#L12) 取线程集合，[`domain.recovery_policy`](../../app/domain/recovery_policy.py#L9) 取错误类型和退避函数。 |
-| 契约和仓储不认具体 GitHub 实现 | [`contracts.result_models`](../../app/contracts/result_models.py#L14) 直接取 PR 和审核线程。仓储中，[flows](../../app/persistence/flows.py#L31)、[reviews](../../app/persistence/reviews.py#L32)、[reconciliation](../../app/persistence/reconciliation.py#L11) 取资源事实，[projects](../../app/persistence/projects.py#L17)、[results](../../app/persistence/results.py#L12) 取配置或错误与重试规则；[activity](../../app/persistence/activity.py#L12)、[agent_inputs](../../app/persistence/agent_inputs.py#L9)、[inference_notices](../../app/persistence/inference_notices.py#L10) 取 `Observation`，[console_sync](../../app/persistence/console_sync.py#L12) 还取 webhook 解析函数。[assignments](../../app/persistence/assignments.py#L39-L40) 仅为类型导入 `GitHubError`。这些边在以整个 `github` 包为适配器时越层；[现有设计](../plan/github-capability-boundaries.md#L396-L398)允许复用离线资源模型，不能据此断言领域或 worker 发起了 GitHub 请求。 |
-| `worker.execution → worker.state` | [原有约定](../plan/worker-layout.md#L38-L44)写明 state 不导入 execution。回引包括：[state.execution](../../app/worker/state/execution.py#L27) 和 [state.record](../../app/worker/state/record.py#L23) 从 `execution.workspaces` 取 `WorkspaceBinding`；[state.history_links](../../app/worker/state/history_links.py#L16-L17) 从 `worker.amp` 和 `execution.prompts` 取附件类型和修订文本处理函数。正向边可见 [executor](../../app/worker/execution/executor.py#L56) 和 [workspaces](../../app/worker/execution/workspaces.py#L33)。 |
-| Worker 传输与执行各自整体单向 | [`execution.executor → transport.mcp`](../../app/worker/execution/executor.py#L57)，但 [`transport.mcp → execution.vcs`](../../app/worker/transport/mcp.py#L22) 做推送校验，[transport.business](../../app/worker/transport/business.py#L25) 和 [transport.state](../../app/worker/transport/state.py#L65-L68) 也导入执行模块。按文件可以排序；若按目录分层，须先区分 MCP 工具服务与连接回调的职责。 |
-| 控制端装配层 → 控制台服务 | [`runtime → console.sync`](../../app/controler/runtime.py#L17)，而 [`console.api → runtime`](../../app/controler/console/api.py#L32) 为请求中的 `ServerRuntime` 标注类型。它是普通顶层导入，但 HTTP 路由本身也是入口；只有把整个 `console` 视作 `runtime` 下层才冲突。 |
-
-## 仅在类型检查时闭环
-
-- **Worker 传输 → 装配入口。** [`runtime`](../../app/worker/runtime.py#L62-L64) 导入回调；[transport.business](../../app/worker/transport/business.py#L28-L42) 和 [transport.state](../../app/worker/transport/state.py#L70-L71) 都为参数导入 `WorkerRuntime`。反向 *import* 不执行，但回调运行时确实使用传入的对象，例如[读取历史](../../app/worker/transport/business.py#L89)。
-
-[边界测试](../../tests/test_boundaries.py)默认检查运行时导入，对 `github.apps`、`github.repositories`、`github.issues` 和 `github.pull_requests` 的反向导入也检查 `TYPE_CHECKING`。例如叶模块 [`workflow.preparation → controler.config`](../../app/controler/workflow/preparation.py#L15-L16) 的类型导入不在该叶模块的运行时检查范围内；它本身没有形成文件环。
-
-## 检查范围
-
-扫描 `app/` 的 164 个 Python 文件，用 AST 解析 `import` / `from … import …`（含包入口和函数体），按顶层、函数内、`TYPE_CHECKING` 区分直接边，再查互相可达的模块。另核对了动态导入；启动另一个进程不算导入，例如 [bub 以 `python -m` 启动 runner](../../app/worker/bub/__init__.py#L103-L107)，[runner 导入请求类型](../../app/worker/bub/__main__.py#L17)是单向的 Python 导入，但与进程启动方向相反。
-
-控制台另用 TypeScript 解析生产 `.ts` / `.tsx` 的本地导入（含类型、`@/` 别名和 `import()`）：29 个模块没有文件环，未见公共 UI 或数据模块反向导入页面入口。测试、构建配置、运维脚本、打包产物及第三方库不参与排序。以上是导入关系，不是每个请求的执行时序。
+- **仅类型检查阶段（`TYPE_CHECKING`）**：[`worker.transport.business`](../../app/worker/transport/business.py) 和 [`worker.transport.state`](../../app/worker/transport/state.py) 在 `TYPE_CHECKING` 块中标注 `WorkerRuntime` 参数类型；运行时不执行导入。
+- **Worker 自更新动态校验**：[`worker.self_update`](../../app/worker/self_update.py) 在更新校验时通过 `importlib.import_module` 核对 `app.cli`、`app.releases`、`app.worker.cli` 的安装路径与 wheel `RECORD` 一致。
+- **子进程隔离边界**：[`worker.agents.bub`](../../app/worker/agents/bub/__init__.py) 以 `python -I -m app.worker.agents.bub` 启动隔离进程，仅 `__main__.py` 导入 `bub` SDK。

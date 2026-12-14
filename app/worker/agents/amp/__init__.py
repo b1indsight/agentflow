@@ -1,0 +1,480 @@
+"""Worker CodingAgent adapter for locally supervised Amp threads."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import stat
+import sys
+import tempfile
+import threading
+from collections.abc import Callable, Iterable, Mapping
+from pathlib import Path
+from typing import Any, Literal
+from urllib.parse import unquote, urlsplit
+
+from loguru import logger
+from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationError, field_validator
+
+from app.contracts.catalog import CatalogModel
+from app.contracts.conversation import (
+    ConversationContent,
+    ConversationFailure,
+    HistoryItem,
+    HistoryPage,
+    HistoryQuery,
+    SessionId,
+)
+from app.contracts.files import MAX_FILE_BYTES, FileFailure
+from app.domain.models import CodingExecutionContext, CodingExecutionResult
+from app.worker.agents.amp.history import MAX_RECOVERY, AmpTranscript, Capture
+from app.worker.agents.base import (
+    AgentPrompt,
+    CliCodingAgent,
+    cli_prompt,
+    mcp_endpoint,
+    redact_execution_result,
+)
+from app.worker.agents.cli_process import ProcessResult as AmpProcessResult
+from app.worker.agents.cli_process import run_cli_process
+from app.worker.agents.model_catalog import read_model_catalog
+from app.worker.agents.permissions import FULL_ACCESS, PermissionProfile
+from app.worker.state.database import FileLinks
+from app.worker.workspace.credentials import (
+    agent_environment,
+    credential_values,
+    github_environment,
+    redact_agent_text,
+    write_images,
+)
+from app.worker.workspace.git_identity import disables_amp_coauthor
+from app.worker.workspace.prompts import add_backend_instructions
+
+_SESSION_ID = TypeAdapter(SessionId)
+AMP_BIN = "amp"
+EXPORT_TIMEOUT = 20
+
+
+def redact_amp_json(value: JsonValue, secrets: Iterable[str] = ()) -> str:
+    """Redact parsed tool payloads and serialize once for public history."""
+    secrets = tuple(secret for secret in secrets if secret)
+
+    def walk(item: JsonValue) -> JsonValue:
+        if isinstance(item, str):
+            return redact_agent_text(item, secrets)
+        if isinstance(item, list):
+            return [walk(child) for child in item]
+        if isinstance(item, dict):
+            return {redact_agent_text(key, secrets): walk(child) for key, child in item.items()}
+        return item
+
+    return json.dumps(walk(value), separators=(",", ":"))
+
+
+def amp_environment(
+    source: Mapping[str, str] | None = None,
+    context: CodingExecutionContext | None = None,
+) -> dict[str, str]:
+    """Inherit native CLI/MCP configuration, then inject only current task capabilities."""
+    return agent_environment(source, context, extra={"AMP_SKIP_UPDATE_CHECK": "1"})
+
+
+def _outcome(process: AmpProcessResult, expected: str | None, timeout: float) -> CodingExecutionResult:
+    """Only an intact matching init/final pair can carry a successful final answer."""
+    session_id = expected
+    timeout_detail = f"Amp: no new stdout/stderr for {timeout:g}s; execution timed out"
+    try:
+        init: dict[str, Any] | None = None
+        final: dict[str, Any] | None = None
+        for line in process.stdout.split(b"\n"):
+            if not line.strip():
+                continue
+            event = json.loads(line)
+            if not isinstance(event, dict) or final is not None:
+                raise ValueError("invalid Amp event order")
+            kind = event.get("type")
+            if not isinstance(kind, str):
+                raise TypeError("invalid Amp event type")
+            if init is None and (kind != "system" or event.get("subtype") != "init"):
+                raise ValueError("Amp stream must begin with initialization")
+            if kind == "system" and event.get("subtype") == "init":
+                if init is not None:
+                    raise ValueError("duplicate Amp initialization")
+                thread_id = _SESSION_ID.validate_python(event.get("session_id"), strict=True)
+                tools = event.get("tools")
+                if not isinstance(tools, list) or not all(isinstance(tool, str) for tool in tools):
+                    raise ValueError("invalid Amp initialization fields")
+                init = event
+                if not thread_id.startswith("T-") or (expected and thread_id != expected):
+                    raise ValueError("Amp returned a different thread")
+                session_id = thread_id
+                if "shell_command" not in tools:
+                    raise ValueError("Amp thread has no native shell; cannot execute coding tasks")
+            elif kind == "result":
+                _SESSION_ID.validate_python(event.get("session_id"), strict=True)
+                if (not isinstance(event.get("subtype"), str)
+                        or type(event.get("is_error")) is not bool
+                        or (event.get("result") is not None and not isinstance(event["result"], str))
+                        or not isinstance(event.get("error", ""), str)):
+                    raise ValueError("invalid Amp result fields")
+                final = event
+            elif kind not in {"system", "user", "assistant"}:
+                raise ValueError("unknown Amp stream event")
+        if init is None or final is None or final["session_id"] != session_id:
+            raise ValueError("incomplete or mismatched Amp result")
+        if process.timed_out:
+            raise ValueError(timeout_detail)
+        if process.overflow:
+            raise ValueError("Amp execution output exceeded byte limit")
+        if process.exit_code or final["is_error"] or final["subtype"] != "success":
+            return CodingExecutionResult(
+                session_id=session_id, last_message="", exit_code=process.exit_code or 1,
+                failure_detail=final.get("error") or "Amp execution failed",
+            )
+        answer = final.get("result")
+        if not isinstance(answer, str):
+            raise TypeError("Amp success has no final answer")
+        return CodingExecutionResult(session_id=session_id, last_message=answer, exit_code=0)
+    except (ValueError, TypeError, ValidationError, UnicodeDecodeError) as error:
+        # Do not expose validation inputs or raw JSON: they may contain thinking or credentials.
+        detail = (timeout_detail if process.timed_out else
+                  "Amp execution output exceeded byte limit" if process.overflow else
+                  str(error) if type(error) is ValueError else "invalid Amp event stream")
+        if init is None and not process.timed_out and process.stderr.strip():
+            detail += ": " + process.stderr.decode(errors="replace").strip()
+        return CodingExecutionResult(
+            session_id=session_id, last_message="", exit_code=124 if process.timed_out else process.exit_code or 1,
+            failure_detail=detail,
+            failure_kind="timeout" if process.timed_out else "output_limit" if process.overflow else None,
+        )
+
+
+class AmpCodingAgent(CliCodingAgent):
+    """Adapt coding requests to Amp threads; executor retains schema and VCS authority."""
+
+    backend = "amp"
+    display_name = "Amp"
+    trusted_host_requirement = "Amp trusted-host execution"
+
+    def __init__(self, *, trusted_host: bool = False, timeout: float = 1200.0,
+                 max_output_bytes: int = 8 * 1024 * 1024, permissions: PermissionProfile = FULL_ACCESS,
+                 history_root: Path | None = None):
+        super().__init__(
+            trusted_host=trusted_host, timeout=timeout,
+            max_output_bytes=max_output_bytes, permissions=permissions,
+        )
+        self._history = AmpHistory(history_root)
+
+    async def discover_models(self) -> list[CatalogModel]:
+        def parse(row: dict) -> CatalogModel | None:
+            caps = row["capabilities"]
+            if not isinstance(caps["tools"], bool):
+                raise TypeError
+            if not caps["tools"]:
+                return None
+            return CatalogModel(id=row["id"], displayName=row["displayName"], efforts=caps["efforts"])
+
+        command = [AMP_BIN, "plugins", "show-agent-options", "--json", "--log-file", os.devnull]
+        return await read_model_catalog(command, amp_environment(), parse)
+
+    def read_history(self, query: HistoryQuery) -> HistoryPage:
+        """Read a native thread without granting permission to execute coding tasks."""
+        return self._history.query(query)
+
+    def register_file(self, source: Path | str, files: FileLinks, *, session_id: str | None = None) -> str:
+        """Register native attachments lazily; local paths use the common identity checks."""
+        if isinstance(source, Path):
+            return super().register_file(source, files, session_id=session_id)
+        try:
+            attachment = AmpAttachment(url=source)
+            return files.register(self.backend, attachment.model_dump(mode="json"))
+        except ValidationError:
+            raise FileFailure("file_unreadable") from None
+
+    async def read_file(self, source: dict[str, JsonValue], *, root: Path) -> bytes:
+        """Read a native attachment with this backend's sign-in, or use the local default."""
+        if "url" not in source:
+            return await super().read_file(source, root=root)
+        try:
+            attachment = AmpAttachment.model_validate(source)
+        except ValidationError:
+            raise FileFailure("file_unreadable") from None
+        return await attachment.read(root)
+
+    @staticmethod
+    async def archive_thread(thread_id: str) -> bool:
+        """Hide the specified Amp thread without changing an execution's result."""
+        try:
+            result = await AmpCodingAgent.run_process(
+                ["threads", "archive", thread_id, "--log-file", os.devnull], timeout=20,
+            )
+            if not (result.exit_code or result.timed_out or result.overflow):
+                return True
+        except OSError:
+            pass  # Missing CLI or unavailable host: cleanup remains best effort.
+        logger.warning("Could not archive Amp thread {}", thread_id)
+        return False
+
+    @staticmethod
+    async def run_process(
+        args: list[str], *, cwd: Path | None = None, env: dict[str, str] | None = None,
+        input_text: str | None = None, timeout: float = 1200,
+        max_stdout: int = 8 * 1024 * 1024,
+        timeout_kind: Literal["total", "idle"] = "total",
+        max_file_bytes: int | None = None,
+        observe_stdout: Callable[[bytes], None] | None = None,
+        stream_stdout: Callable[[bytes], None] | None = None,
+    ) -> AmpProcessResult:
+        """Supervise coding, read-only exports and downloads with bounded pipes and cleanup.
+
+        Prompts travel on stdin, never argv. Coding selects idle time since the
+        last nonempty stdout/stderr read; read-only calls retain total deadlines.
+        Downloads impose a kernel file-size limit before exec, without an unsafe
+        preexec_fn in this multithreaded worker. Coding authorization stays in _run.
+        """
+        command = [AMP_BIN, *args]
+        if max_file_bytes is not None:
+            command = [
+                sys.executable, "-c",
+                ("import os,resource,sys; n=int(sys.argv[1]); "
+                "resource.setrlimit(resource.RLIMIT_FSIZE,(n,n)); "
+                "os.execvpe(sys.argv[2],sys.argv[2:],os.environ)"),
+                str(max_file_bytes), *command,
+            ]
+        fresh_thread = "--execute" in args and args[:2] != ["threads", "continue"]
+
+        async def archive(stdout: bytes) -> None:
+            init = stdout.partition(b"\n")[0]
+            thread = _outcome(AmpProcessResult(init, b"", 1), None, timeout).session_id
+            if thread:
+                await AmpCodingAgent.archive_thread(thread)
+
+        result = await run_cli_process(
+            command, cwd=cwd, env=env if env is not None else amp_environment(),
+            input_data=input_text, timeout=timeout, max_stdout=max_stdout, timeout_kind=timeout_kind,
+            observe_stdout=observe_stdout, stream_stdout=stream_stdout, on_cancel=archive if fresh_thread else None,
+        )
+        if (fresh_thread and "--no-archive-after-execute" not in args
+                and (result.timed_out or result.overflow or result.exit_code)):
+            await archive(result.stdout)
+        return result
+
+    async def _run(
+        self, prompt: AgentPrompt, cwd: Path, *, session_id: str | None = None,
+        output_schema: Path | None = None, context: CodingExecutionContext | None = None,
+        model: str | None = None, effort: str | None = None, max_output_bytes: int,
+    ) -> CodingExecutionResult:
+        """Adapt a native thread while the common lifecycle owns final-answer validation."""
+        prompt = cli_prompt(prompt)
+        if session_id is not None:
+            # Never select a recent thread or silently migrate another backend's session.
+            try:
+                thread_id = _SESSION_ID.validate_python(session_id, strict=True)
+            except ValidationError:
+                thread_id = ""
+            if not thread_id.startswith("T-"):
+                raise ValueError("resume requires an explicit Amp thread ID")
+        self._require_trusted_host()
+        url, _ = mcp_endpoint(context)
+        # Port zero replaces any saved/user flow endpoint without exposing an old
+        # broker or its token; it preserves the existing no-broker behavior.
+        mcp = {"flow": ({"url": url, "headers": {"Authorization": "Bearer ${AGENTFLOW_MCP_TOKEN}"}}
+                        if url is not None else {"url": "http://127.0.0.1:0/mcp"})}
+        persistent = session_id is not None or (context is not None and context.keep_session)
+        extra = ""
+        if persistent:
+            extra += ("\n\nFor this worker thread, opt out of automatic GitHub follow-ups. "
+                       "Do not subscribe this thread to PR or CI events; AgentFlow delivers review feedback "
+                       "as a separate assignment. If an existing subscription sends an event, continue the "
+                       "current assignment. If you already returned its result, repeat that result unchanged.")
+        if output_schema is not None:
+            extra += ("\n\nReturn exactly one JSON value matching this JSON Schema as your final answer. "
+                       "Do not wrap it in Markdown or add explanatory text.\n" + output_schema.read_text())
+        with tempfile.TemporaryDirectory(prefix="agentflow-amp-") as directory:
+            run_directory = Path(directory)
+            if context and context.images:
+                paths = write_images(context.images, run_directory)
+                extra += "\n\nView the attached task images with view_media:\n" + "\n".join(map(str, paths))
+            prompt = add_backend_instructions(prompt, extra)
+            environment = amp_environment(context=context)
+            if context and context.github:
+                environment.update(github_environment(context.github, run_directory, environment))
+                if await disables_amp_coauthor(cwd):
+                    environment["AMP_DISABLE_AMP_COAUTHOR_TRAILER"] = "1"
+            args = (["threads", "continue", session_id] if session_id else []) + [
+                "--mcp-config", json.dumps(mcp), "--executor", "local",
+                "--visibility", "private", "--no-ide", "--no-notifications",
+                "--execute", "--stream-json", "--log-file", os.devnull,
+            ]
+            # Only persistent coding assignments need to keep their native thread open across jobs.
+            if persistent:
+                args.append("--no-archive-after-execute")
+            # Native continuation owns its model; only new threads use current settings.
+            if session_id is None:
+                args.extend(["--model", model] if model is not None else ["--mode", "low"])
+                if effort is not None:
+                    args.extend(["--effort", effort])
+            secrets = credential_values(environment)
+            capture = (Capture(self._history.store, session_id, prompt, secrets)
+                       if self._history.store and persistent else None)
+            complete = False
+            try:
+                process = await AmpCodingAgent.run_process(args, cwd=cwd, env=environment, input_text=prompt,
+                                                           timeout=self.timeout, timeout_kind="idle",
+                                                           observe_stdout=capture.feed if capture else None)
+                result = _outcome(process, session_id, self.timeout)
+                if capture:
+                    capture.feed(b"\n")
+                complete = result.exit_code == 0
+            finally:
+                if capture:
+                    capture.close(complete)
+            return redact_execution_result(result, secrets)
+
+
+class AmpAttachment(BaseModel):
+    """A remote file identity; media-source fragments never grant local file access."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    url: str
+
+    @field_validator("url")
+    @classmethod
+    def canonical_url(cls, value: str) -> str:
+        url = value.split("#", 1)[0]
+        match = re.fullmatch(
+            r"https://ampcode\.com/user-content/(?:attachments|temporary-files)/[0-9a-f]{64}-"
+            r"((?:[A-Za-z0-9._~-]|%[0-9A-Fa-f]{2})+)", url,
+        )
+        if len(url) > 1024 or match is None:
+            raise ValueError("invalid Amp attachment URL")
+        name = unquote(match[1], errors="strict")
+        if name in {".", ".."} or re.search(r"[/\\\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]", name):
+            raise ValueError("invalid Amp attachment name")
+        return url
+
+    @property
+    def name(self) -> str:
+        return unquote(urlsplit(self.url).path.rsplit("/", 1)[1][65:])
+
+    async def read(self, worker_root: Path) -> bytes:
+        """Download on demand, bound disk writes before exec, and always remove the copy."""
+        try:
+            with tempfile.TemporaryDirectory(prefix=".amp-attachment-", dir=worker_root) as directory:
+                target = Path(directory) / "attachment"
+                result = await AmpCodingAgent.run_process(
+                    ["files", "get", self.url, "-o", str(target), "--log-file", os.devnull],
+                    env=amp_environment(), timeout=5, max_stdout=65536,
+                    # One sentinel byte distinguishes oversize writes from an exact-limit file.
+                    max_file_bytes=MAX_FILE_BYTES + 1,
+                )
+                # Amp stages downloads next to the destination before renaming them.
+                if any(path.is_file() and path.stat().st_size > MAX_FILE_BYTES
+                       for path in Path(directory).rglob("*")):
+                    raise FileFailure("file_too_large")
+                if result.timed_out:
+                    raise FileFailure("query_timeout")
+                if result.exit_code or result.overflow:
+                    raise FileFailure("file_unreadable")
+                if not stat.S_ISREG(target.lstat().st_mode):
+                    raise FileFailure("file_unreadable")
+                with target.open("rb") as stream:
+                    content = stream.read(MAX_FILE_BYTES + 1)
+                if len(content) > MAX_FILE_BYTES:
+                    raise FileFailure("file_too_large")
+                return content
+        except OSError:
+            raise FileFailure("file_unreadable") from None
+
+
+class AmpHistory:
+    """Adapt native Amp exports and live blocks to the worker's public transcript."""
+
+    def __init__(self, root: Path | None) -> None:
+        self.store = AmpTranscript(root, self._items, self._export) if root else None
+        self._reads = threading.BoundedSemaphore(2)
+
+    def query(self, query: HistoryQuery) -> HistoryPage:
+        """Synchronously export and page a thread; callers run this in ``to_thread``."""
+        if not self._reads.acquire(blocking=False):
+            raise ConversationFailure("query_busy")
+        try:
+            if self.store is None:
+                raise ConversationFailure("history_unreadable")
+            return self.store.query(query)
+        except ConversationFailure:
+            raise
+        except (OSError, ValueError, TypeError, KeyError, RecursionError) as exc:
+            raise ConversationFailure("history_unreadable") from exc
+        finally:
+            self._reads.release()
+
+    @staticmethod
+    def _export(session_id: str, consume: Callable[[bytes], None]) -> bool:
+        result = asyncio.run(AmpCodingAgent.run_process(
+            ["threads", "export", session_id, "--log-file", os.devnull], env=amp_environment(),
+            timeout=EXPORT_TIMEOUT, max_stdout=MAX_RECOVERY, stream_stdout=consume,
+        ))
+        if result.timed_out:
+            raise ConversationFailure("query_timeout")
+        if result.overflow:
+            raise ConversationFailure("history_limit")
+        if result.exit_code:
+            if result.stderr.strip() == f"Thread https://ampcode.com/threads/{session_id} does not exist.".encode():
+                return False
+            raise ConversationFailure("history_unreadable")
+        return True
+
+    def _items(self, message: dict[str, Any], session_id: str,
+               secrets: tuple[str, ...] = ()) -> tuple[list[HistoryItem], bool]:
+        role = message.get("role")
+        message_id = message.get("protocolMessageID")
+        blocks = message.get("content")
+        if role not in {"user", "assistant", "system", "developer"} or not isinstance(message_id, str):
+            return [], True
+        if not isinstance(blocks, list):
+            return [], True
+        # Amp delivers automated events as user messages, but they are not human input.
+        meta = message.get("meta")
+        automated = role == "user" and isinstance(meta, dict) and meta.get("fromAutomation") is True
+        timestamp = message.get("createdAt") if isinstance(message.get("createdAt"), str) else None
+        items: list[HistoryItem] = []
+        unsupported = False
+        secrets += credential_values(os.environ)
+        for block_index, block in enumerate(blocks):
+            if not isinstance(block, dict):
+                unsupported = True
+                continue
+            kind = block.get("type")
+            if kind == "thinking":
+                continue
+            item_id = f"{session_id}:{message_id}:{block_index}"
+            if kind == "text" and isinstance(block.get("text"), str):
+                text = redact_agent_text(block["text"], secrets)
+                items.append(HistoryItem(id=item_id, timestamp=timestamp,
+                                         role="system" if automated else role, kind="message",
+                                         content=ConversationContent(text=text)))
+            elif kind == "tool_use" and isinstance(block.get("name"), str):
+                arguments = redact_amp_json(block.get("input", {}), secrets)
+                call_id = block.get("id")
+                if not isinstance(call_id, str):
+                    unsupported = True
+                    continue
+                items.append(HistoryItem(id=item_id, timestamp=timestamp, role="assistant", kind="tool_call",
+                                         call_id=call_id, content=ConversationContent(
+                                             name=block["name"], arguments=arguments)))
+            elif kind == "tool_result" and isinstance(block.get("toolUseID"), str):
+                run = block.get("run")
+                if not isinstance(run, dict):
+                    unsupported = True
+                    continue
+                result = run.get("result", {})
+                text = redact_amp_json(result, secrets)
+                items.append(HistoryItem(id=item_id, timestamp=timestamp, role="tool", kind="tool_result",
+                                         call_id=block["toolUseID"], content=ConversationContent(text=text)))
+            else:
+                unsupported = True
+        return items, unsupported
