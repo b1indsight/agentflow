@@ -57,7 +57,7 @@ import { useAbortableEffect, useAbortController, useMountedRef } from "./hooks";
 import { CreateFlow } from "./CreateFlow";
 import { AttemptAgentSelect } from "./AttemptAgentSelect";
 import { agentLabels, type CodingAgent } from "./types";
-import { AgentUsage } from "./AgentUsage";
+import { AgentUsage, CodexUsageContext } from "./AgentUsage";
 import { AgentTaskInput } from "./AgentTaskInput";
 import { PaneLayout, minPaneWidth } from "./PaneDivider";
 import { FileTab, FileTabRow } from "./FileTab";
@@ -433,7 +433,6 @@ function Detail({
   load,
   refresh,
   detailRevision,
-  codexUsage,
   onChanged,
   onBack,
 }: {
@@ -447,7 +446,6 @@ function Detail({
   load: (p?: Phase) => void;
   refresh: number;
   detailRevision: number;
-  codexUsage: CodexUsage;
   onChanged: (flow: FlowDetail) => void;
   onBack: () => void;
 }) {
@@ -619,7 +617,6 @@ function Detail({
         tab={tab}
         refresh={refresh}
         detailRevision={detailRevision}
-        codexUsage={codexUsage}
         onChanged={onChanged}
         onBack={onBack}
         nav={nav}
@@ -636,7 +633,6 @@ function DetailPanel({
   tab,
   refresh,
   detailRevision,
-  codexUsage,
   onChanged,
   onBack,
   nav,
@@ -648,7 +644,6 @@ function DetailPanel({
   tab: Tab;
   refresh: number;
   detailRevision: number;
-  codexUsage: CodexUsage;
   onChanged: (flow: FlowDetail) => void;
   onBack: () => void;
   nav: boolean;
@@ -1071,7 +1066,6 @@ function DetailPanel({
                 <AgentUsage
                   key={freshFlow.current_attempt_id}
                   flow={freshFlow}
-                  codexUsage={codexUsage}
                 />
               )}
           </div>
@@ -2285,7 +2279,7 @@ export default function App() {
     </div>
   );
   return (
-    <>
+    <CodexUsageContext value={codexUsage}>
       <CreateFlow
         dialog={createDialog}
         onSubmitting={(pending) => {
@@ -2370,7 +2364,6 @@ export default function App() {
           load={load}
           refresh={refresh}
           detailRevision={detailRevision}
-          codexUsage={codexUsage}
           onChanged={(detail) => updateSummary(flowSummary(detail))}
           onBack={() => (location.hash = "board")}
         />
@@ -2384,6 +2377,6 @@ export default function App() {
           onMobile={setMobilePhase}
         />
       )}
-    </>
+    </CodexUsageContext>
   );
 }

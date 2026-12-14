@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { createContext, useContext, useEffect, useState } from "react";
 import { agentLabels, type CodexUsage, type FlowDetail } from "./types";
 
 function duration(minutes: number) {
@@ -7,13 +7,10 @@ function duration(minutes: number) {
   return `${minutes}m`;
 }
 
-export function AgentUsage({
-  flow,
-  codexUsage,
-}: {
-  flow: FlowDetail;
-  codexUsage: CodexUsage;
-}) {
+export const CodexUsageContext = createContext<CodexUsage>(new Map());
+
+export function AgentUsage({ flow }: { flow: FlowDetail }) {
+  const codexUsage = useContext(CodexUsageContext);
   const agent = flow.current_attempt_coding_agent;
   const snapshot =
     agent === "codex" && flow.worker_id
