@@ -1517,6 +1517,54 @@ function DetailPanel({
   );
 }
 
+/** Prefetch one page when its edge comes within four viewport heights. */
+function useConversationPrefetch(
+  root: React.RefObject<HTMLElement | null>,
+  load: ReturnType<typeof useConversation>["load"],
+  direction: "previous" | "next",
+  boundary: string | null,
+) {
+  const sentinel = useRef<HTMLDivElement>(null);
+  const automaticBoundary = useRef<string | null>(null);
+  useEffect(() => {
+    if (!boundary) return;
+    const node = sentinel.current;
+    const viewport = root.current;
+    if (!node || !viewport) return;
+    // Folded groups can absorb a whole page without adding display rows or moving the sentinel.
+    if (automaticBoundary.current === boundary) return;
+    let observer: IntersectionObserver | undefined;
+    // Recalculate the reading runway when the reading viewport changes size.
+    const resize = new ResizeObserver(() => {
+      observer?.disconnect();
+      observer = new IntersectionObserver(
+        (entries) => {
+          if (
+            entries.some((entry) => entry.isIntersecting) &&
+            automaticBoundary.current !== boundary &&
+            load(direction)
+          )
+            automaticBoundary.current = boundary;
+        },
+        {
+          root: viewport,
+          rootMargin:
+            direction === "previous"
+              ? `${viewport.clientHeight * 4}px 0px 0px`
+              : `0px 0px ${viewport.clientHeight * 4}px 0px`,
+        },
+      );
+      observer.observe(node);
+    });
+    resize.observe(viewport);
+    return () => {
+      resize.disconnect();
+      observer?.disconnect();
+    };
+  }, [load, root, direction, boundary]);
+  return sentinel;
+}
+
 function Conversation({
   id,
   root,
@@ -1534,9 +1582,23 @@ function Conversation({
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
-  const sentinel = useRef<HTMLDivElement>(null);
-  const automaticBoundary = useRef<string | null>(null);
   const [jumping, setJumping] = useState(false);
+  const previousCursor = state.pages[0]?.cursor;
+  const ready = state.snapshot !== null && !state.busy && !state.error;
+  const previous = useConversationPrefetch(
+    root,
+    load,
+    "previous",
+    ready && !jumping && previousCursor
+      ? `${state.snapshot}:${previousCursor}`
+      : null,
+  );
+  const sentinel = useConversationPrefetch(
+    root,
+    load,
+    "next",
+    ready && state.has_more ? `${state.snapshot}:${state.next_cursor}` : null,
+  );
   useLayoutEffect(() => {
     const viewport = root.current;
     if (!jumping || !viewport || state.busy) return;
@@ -1685,49 +1747,6 @@ function Conversation({
     },
     [rowByKey, state.records, onLookBack],
   );
-  useEffect(() => {
-    if (state.snapshot === null || state.busy || state.error || !state.has_more)
-      return;
-    const node = sentinel.current;
-    const viewport = root.current;
-    if (!node || !viewport) return;
-    // Folded groups can absorb a whole page without adding display rows or moving the sentinel.
-    const boundary = `${state.snapshot}:${state.next_cursor}`;
-    if (automaticBoundary.current === boundary) return;
-    let observer: IntersectionObserver | undefined;
-    // Recalculate the reading runway when the reading viewport changes size.
-    const resize = new ResizeObserver(() => {
-      observer?.disconnect();
-      observer = new IntersectionObserver(
-        (entries) => {
-          if (
-            entries.some((entry) => entry.isIntersecting) &&
-            automaticBoundary.current !== boundary &&
-            load()
-          )
-            automaticBoundary.current = boundary;
-        },
-        {
-          root: viewport,
-          rootMargin: `0px 0px ${viewport.clientHeight * 4}px 0px`,
-        },
-      );
-      observer.observe(node);
-    });
-    resize.observe(viewport);
-    return () => {
-      resize.disconnect();
-      observer?.disconnect();
-    };
-  }, [
-    load,
-    root,
-    state.snapshot,
-    state.busy,
-    state.error,
-    state.has_more,
-    state.next_cursor,
-  ]);
   return (
     <>
       {!historyOnly && (
@@ -1746,15 +1765,7 @@ function Conversation({
             .join("，")}
         </p>
       )}
-      {state.pages[0]?.cursor && (
-        <button
-          className="btn"
-          disabled={state.busy || !!state.error}
-          onClick={() => load("previous")}
-        >
-          读取更早交互
-        </button>
-      )}
+      {previousCursor && <div ref={previous} aria-hidden="true" />}
       <div className="conversation-stream">
         {state.snapshot !== null && (
           <WindowList
