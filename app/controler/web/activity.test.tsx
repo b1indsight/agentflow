@@ -526,6 +526,32 @@ test("lazy provenance rereads only a bounded metadata page in its pinned snapsho
   assert.equal(tail.items[6].key, "record-44");
 });
 
+test("paging up after a refresh moves corrected records without duplicating them", () => {
+  // A timestamp correction moves b from the loaded tail into the skipped history.
+  const before = stateFor([record("b"), record("c")]);
+  before.pages[0].cursor = "A";
+  const wanted = new Set<string>();
+  const refreshed = mergeActivityPage(
+    before,
+    { ...page([record("d")], "D"), has_more: false },
+    "C",
+    wanted,
+  );
+  const earlier = mergeActivityPage(
+    refreshed,
+    page([record("b"), record("a")]),
+    null,
+    wanted,
+    "previous",
+  );
+  assert.deepEqual(
+    earlier.records.map((entry) => entry.key),
+    ["b", "a", "c", "d"],
+  );
+  assert.equal(earlier.next_cursor, "D");
+  assert.equal(earlier.pages[0].cursor, null);
+});
+
 test("backfilled history can span two reads without losing its old end or duplicating the new tail", () => {
   // x and y arrived late; z is already in the new tail when we revisit the old (a,c] range.
   const a = record("a"),

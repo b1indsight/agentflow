@@ -468,6 +468,7 @@ async def inference_notices(
 async def activity(
     request: Request,
     flow_id: FlowId,
+    backward: bool = False,
     cursor: Cursor = None,
     snapshot: int | None = Query(default=None, ge=0),
     since: int | None = Query(default=None, ge=0),
@@ -484,6 +485,7 @@ async def activity(
         partial(
             ActivityStore(runtime.database).page,
             flow_id,
+            backward=backward,
             cursor=cursor,
             snapshot=snapshot,
             since=since,

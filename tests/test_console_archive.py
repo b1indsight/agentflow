@@ -116,6 +116,15 @@ def test_activity_tail_resumes_in_latest_or_explicit_snapshot(store):
     assert archive.page(flow.id, cursor=old.next_cursor, snapshot=tail.snapshot).items == tail.items
     assert [item.key for item in archive.page(flow.id, snapshot=tail.snapshot).items] == list("axbcd")
 
+    # Jump past the backfill, then page up across equal timestamps and reload evicted bodies.
+    latest = archive.page(flow.id, backward=True, limit=2)
+    assert [item.key for item in latest.items] == ["c", "d"]
+    assert latest.previous_cursor and not latest.has_more and latest.next_cursor == tail.next_cursor
+    assert archive.page(flow.id, cursor=latest.previous_cursor).items == latest.items
+    earlier = archive.page(flow.id, backward=True, cursor=latest.previous_cursor, limit=3)
+    assert [item.key for item in earlier.items] == ["a", "x", "b"]
+    assert earlier.previous_cursor is None
+
 
 def test_check_workflow_name_recovers_after_temporary_lookup_failure(store):
     # Actions enrichment can recover A→B→A without changing a completed check's remote clock.

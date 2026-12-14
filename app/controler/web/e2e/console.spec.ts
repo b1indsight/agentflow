@@ -3620,7 +3620,7 @@ for (const width of [1440, 390]) {
   });
 }
 
-test("jump to latest scrolls through replies as the current snapshot loads", async ({
+test("jump to latest skips intermediate pages and can load earlier replies", async ({
   page,
 }) => {
   // A long first page keeps automatic prefetch out of reach until the user jumps.
@@ -3629,51 +3629,39 @@ test("jump to latest scrolls through replies as the current snapshot loads", asy
     key: `jump-${i}`,
     body: [`回复 ${i}`, ...Array(8).fill("会话正文")].join("\n\n"),
   }));
-  const cursors: string[] = [];
+  const requests: string[] = [];
   let release!: () => void;
-  const secondPage = new Promise<void>((resolve) => {
+  const pending = new Promise<void>((resolve) => {
     release = resolve;
   });
   await page.route("**/api/flows/42/activity?**", async (route) => {
     const params = new URL(route.request().url()).searchParams;
-    const start = Number(params.get("cursor"));
-    if (start) cursors.push(`${start}:${params.get("snapshot")}`);
-    if (start === 20) await secondPage;
+    const backward = params.get("backward") === "true";
+    const cursor = params.get("cursor");
+    requests.push(`${backward}:${cursor}:${params.get("snapshot")}`);
+    if (backward && !cursor) await pending;
+    const start = backward
+      ? Number(cursor ?? items.length) - 20
+      : Number(cursor);
     return route.fulfill({
-      json: activityPage(items.slice(start, start + 20), start, items.length),
+      json: {
+        ...activityPage(items.slice(start, start + 20), start, items.length),
+        previous_cursor: backward ? String(start) : null,
+        has_more: !backward,
+      },
     });
   });
   await page.goto("/#flow/42/conversation");
   const jump = page.getByRole("button", { name: "跳到最新回复" });
   await expect(jump).toBeInViewport();
   await expect(jump).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
-  const positions = await page
-    .locator(".detail-body")
-    .evaluateHandle((root) => {
-      root.scrollTop = root.clientHeight;
-      const from = root.scrollTop;
-      const end = root.scrollHeight - root.clientHeight;
-      const intermediate = new Set<number>();
-      root.addEventListener("scroll", () => {
-        if (root.scrollTop > from && root.scrollTop < end - 1)
-          intermediate.add(root.scrollTop);
-      });
-      return intermediate;
-    });
-  expect(cursors).toEqual([]);
+  requests.length = 0;
   await jump.click();
   await expect(jump).toHaveText("");
   await expect(jump).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
   const spinner = jump.locator("svg");
   await expect(spinner).toHaveCSS("animation-name", "spin");
-  // A slow next page must not freeze the viewport or teleport it to the loaded tail.
-  await expect
-    .poll(() => positions.evaluate((seen) => seen.size))
-    .toBeGreaterThan(2);
-  await expect.poll(() => cursors).toEqual(["20:null"]);
-  await page.screenshot({
-    path: "../../../.amp/in/artifacts/conversation-jump-pending.png",
-  });
+  await expect.poll(() => requests).toEqual(["true:null:null"]);
   await page.emulateMedia({ reducedMotion: "reduce" });
   await expect(spinner).toHaveCSS("animation-name", "none");
   await page.emulateMedia({ reducedMotion: "no-preference" });
@@ -3683,7 +3671,11 @@ test("jump to latest scrolls through replies as the current snapshot loads", asy
     page.getByRole("button", { name: "已到当前本地快照末尾 · 点击刷新" }),
   ).toBeInViewport();
   await expect(jump).toBeEnabled();
-  expect(cursors).toEqual(["20:null", "40:null", "60:null"]);
+  await jump.click();
+  await expect(jump).toBeEnabled();
+  await page.getByRole("button", { name: "读取更早交互" }).click();
+  await expect(page.getByText("回复 21", { exact: true })).toBeVisible();
+  expect(requests).toEqual(["true:null:null", "true:41:2"]);
 });
 
 test("conversation keeps loading when fast pages extend the same collapsed tool group", async ({
