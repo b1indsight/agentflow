@@ -166,7 +166,7 @@ async def workspace_patch(runtime: Runtime, flow_id: FlowId, previous: bool = Fa
             if flow is None or flow.history_only or execution is None or execution.released_at is not None:
                 raise ConsoleFailure("workspace_unavailable", 410)
             return execution.worker_id, WorkspaceBinding(
-                repository=flow.repo, flow_id=flow_id, slot_id=execution.workspace, generation=execution.generation,
+                repository=flow.repo, flow_id=flow_id, workspace=execution.workspace, generation=execution.generation,
             )
 
     worker_id, binding = await runtime.console.db(destination)

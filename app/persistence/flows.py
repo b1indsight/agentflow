@@ -33,7 +33,7 @@ from app.github import PullRequestMerge
 from app.persistence.activity import ActivityStore
 from app.persistence.database import Database, Repository, required
 from app.persistence.results import RESOURCE_JOB_SQL, UNCONFIRMED_EFFECT_SQL
-from app.persistence.worker_jobs import WorkerJobStore
+from app.persistence.session_archives import SessionArchiveStore
 
 _EXECUTION_FIELDS = "flow_id,worker_id,workspace,generation,bound_at,recovery_deadline,released_at"
 
@@ -489,7 +489,7 @@ class FlowStore(Repository):
         self.transition(flow, FlowEvent.ATTEMPT_ARCHIVED, now=flow.archived_at)
         attempts = AttemptStore(self._db)
         attempt = attempts.get_current_attempt(flow)
-        WorkerJobStore(self._db).enqueue_session_archive(attempts.session_worker(attempt.id), flow.id, attempt.id, attempt.codex_session_id)
+        SessionArchiveStore(self._db).enqueue(attempts.session_worker(attempt.id), flow.id, attempt.id, attempt.codex_session_id)
         self.release_flow_execution(flow.id)
 
     def observe_archived_merge(

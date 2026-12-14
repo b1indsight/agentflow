@@ -36,7 +36,6 @@ from app.contracts.protocol import (
     FlowSearchQuery,
     FlowSearchResult,
     MissingExecution,
-    PushSecret,
     RenewPushCredential,
     RenewPushCredentialResult,
     ServerMessageUnion,
@@ -56,7 +55,7 @@ from app.domain.inference_models import (
     InferenceOutput,
     InferenceTask,
 )
-from app.domain.models import CodingBackend
+from app.domain.models import CodingBackend, PushCapability
 from app.inference.transport import InferenceProtocolError, WorkerInferenceCallbacks
 from app.worker.agy import AgyAgent
 from app.worker.amp import AmpCodingAgent
@@ -339,8 +338,12 @@ class WorkerRuntime:
                 assignment.job_id, assignment.assignment_token,
             ):
                 agent = None if isinstance(assignment.task, (ArchiveTask, WorkspaceInitTask)) else assignment.task.coding_agent
-                target = (record.selected_workspace, record.selected_generation, record.selected_repository,
-                          record.coding_agent)
+                target = (
+                    record.workspace.workspace if record.workspace else None,
+                    record.workspace.generation if record.workspace else None,
+                    record.workspace.repository if record.workspace else None,
+                    record.coding_agent,
+                )
                 if target != (assignment.workspace, assignment.generation, assignment.task.repo, agent) or (
                     execution.state.assignment is not None and execution.state.assignment != assignment
                 ):
@@ -357,7 +360,8 @@ class WorkerRuntime:
         for other in self.executions.values():
             record = other.state.load()
             if (other is not execution and record is not None
-                    and record.selected_workspace == assignment.workspace
+                    and record.workspace is not None
+                    and record.workspace.workspace == assignment.workspace
                     and other.may_modify_workspace()):
                 raise WorkerProtocolError("workspace has another live or unknown execution")
         if execution is None:
@@ -460,7 +464,7 @@ class WorkerRuntime:
         response, _ = await request_reply(target, call, reply_type, message, timeout=timeout)
         return response
 
-    async def _renew_push_credential(self, assignment: AssignmentArguments) -> PushSecret:
+    async def _renew_push_credential(self, assignment: AssignmentArguments) -> PushCapability:
         """Use only the live execution and connection; a failed renewal is never replayed."""
         registration = self.gateway.get("server")
         execution = self.executions.get(assignment.flow_id)

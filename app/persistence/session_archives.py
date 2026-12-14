@@ -1,4 +1,4 @@
-"""Jobs addressed to a worker, independent of a live Flow or workspace allocation."""
+"""Session archive jobs addressed to a worker, independent of a live Flow or workspace."""
 
 from collections.abc import Iterable
 
@@ -8,8 +8,8 @@ from app.domain.models import Job
 from app.persistence.database import Repository
 
 
-class WorkerJobStore(Repository):
-    def enqueue_session_archive(
+class SessionArchiveStore(Repository):
+    def enqueue(
         self, worker_id: str | None, flow_id: int, attempt_id: int, session_id: str | None,
     ) -> None:
         if worker_id is None:

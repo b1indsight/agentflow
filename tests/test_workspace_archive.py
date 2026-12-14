@@ -61,7 +61,7 @@ async def workspace(tmp_path: Path, *, start=True, overflow=False, archive=True)
     binding = await acquire(pool, 3)
     repo = pool.path(binding)
     journal = ExecutionState(root, 3)
-    journal.record_received(_assignment(workspace=binding.slot_id, generation=binding.generation))
+    journal.record_received(_assignment(workspace=binding.workspace, generation=binding.generation))
     journal.record_started()
     journal.bind_workspace(binding)
     journal.record_terminal(Succeeded(
@@ -70,7 +70,7 @@ async def workspace(tmp_path: Path, *, start=True, overflow=False, archive=True)
     ))
     journal.acknowledge(5, JobState.DONE)
     journal.reconcile_acknowledgement()
-    assignment = archive_assignment(workspace=binding.slot_id, generation=binding.generation)
+    assignment = archive_assignment(workspace=binding.workspace, generation=binding.generation)
     if archive:
         journal.record_received(assignment)
         if start:
@@ -95,7 +95,7 @@ async def test_archive_releases_copy_retains_directory_and_replays_same_fence(tm
     reused = await acquire(executor.workspaces, 5, previous=binding)
     assert reused.generation == binding.generation + 1
     other_journal = ExecutionState(journal.worker_root, 4)
-    other_journal.record_received(_assignment(job_id=11, flow_id=4, workspace=other.slot_id))
+    other_journal.record_received(_assignment(job_id=11, flow_id=4, workspace=other.workspace))
     other_bytes = journal_json(other_journal)
     pool_bytes = manifest_json(executor.workspaces)
     journal.complete(result)
@@ -134,7 +134,7 @@ async def test_stop_ack_hands_same_physical_workspace_to_merged_archive(tmp_path
     journal.acknowledge(assignment.job_id, JobState.DONE)
     journal.reconcile_acknowledgement()
     assert manifest_json(executor.workspaces) == pool_bytes
-    item = next(i for i in executor.workspaces.inventory() if i.workspace == binding.slot_id)
+    item = next(i for i in executor.workspaces.inventory() if i.workspace == binding.workspace)
     assert item.generation == binding.generation and item.flow_id == binding.flow_id
     assert journal.load() is None
 
@@ -197,7 +197,7 @@ async def test_unstarted_archive_reassignment_retains_original_allocation_proof(
     _, _, journal, _executor, assignment = await workspace(tmp_path, start=False)
     binding = journal.load().workspace
     journal.clear_rejected(assignment.job_id)
-    journal.record_received(archive_assignment(11, workspace=binding.slot_id,
+    journal.record_received(archive_assignment(11, workspace=binding.workspace,
                                                generation=binding.generation))
     assert journal.load().archive_task == assignment.task
     assert journal.load().workspace == binding

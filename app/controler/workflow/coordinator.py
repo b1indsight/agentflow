@@ -13,11 +13,9 @@ from pluggy import PluginManager
 from app.contracts.protocol import (
     MAX_PAYLOAD_ITEMS,
     AskTask,
-    AssignmentSecret,
     CodingTask,
     ExecutionTask,
     Failed,
-    PushSecret,
     WorkspaceInitTask,
 )
 from app.controler.config import ServerSettings
@@ -41,6 +39,7 @@ from app.domain.models import (
     Job,
     JobKind,
     JobState,
+    PushCapability,
 )
 from app.domain.ports import Judge
 from app.domain.review_models import ReviewBatch
@@ -336,18 +335,17 @@ class JobCoordinator:
             return await prepare_archive(job, flow, database=self.database, fail=self.fail)
         raise ValueError(f"unsupported job kind: {job.kind}")
 
-    async def _assignment_secret(self, job: Job, task: ExecutionTask) -> AssignmentSecret | None:
+    async def _assignment_secret(self, job: Job, task: ExecutionTask) -> PushCapability | None:
         if not isinstance(task, (WorkspaceInitTask, CodingTask)):
             return None
         flow = self.flows.get_flow(job.required_flow_id)
         if flow is None or flow.installation_id is None:
             raise ValueError("coding assignment has no GitHub installation")
-        return AssignmentSecret(push=await self.issue_push_secret(flow.installation_id, flow.repo))
+        return await self.issue_push_secret(flow.installation_id, flow.repo)
 
-    async def issue_push_secret(self, installation_id: int, repository: str) -> PushSecret:
+    async def issue_push_secret(self, installation_id: int, repository: str) -> PushCapability:
         """Mint the same repository-only grant for dispatch and for fenced renewal."""
-        capability = await self.github.installation(installation_id).create_push_capability(repository)
-        return PushSecret.model_validate(capability, from_attributes=True)
+        return await self.github.installation(installation_id).create_push_capability(repository)
 
     def mark_started(self, job: Job, worker_id: str) -> None:
         flow = self.flows.get_flow(job.required_flow_id)

@@ -14,7 +14,7 @@ from pydantic import SecretStr
 
 from app.contracts.conversation import HistoryQuery
 from app.contracts.protocol import PROTOCOL_VERSION
-from app.domain.models import CodingExecutionContext, GitHubCapability, SessionUnavailable
+from app.domain.models import CodingExecutionContext, PushCapability, SessionUnavailable
 from app.worker.agy import AgyAgent, _result
 from app.worker.config import WorkerSettings
 from app.worker.execution.cli_process import ProcessResult
@@ -178,8 +178,10 @@ async def test_task_images_and_git_capability_are_scoped_to_the_turn(tmp_path, m
     gh = tmp_path / "gh"
     gh.touch(mode=0o700)
     monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
-    context = CodingExecutionContext(images=(PNG_IMAGE,), github=GitHubCapability(
-        SecretStr("job-token"), "owner/repo", datetime.now(UTC) + timedelta(hours=1), "bot", 123,
+    context = CodingExecutionContext(images=(PNG_IMAGE,), github=PushCapability(
+        token=SecretStr("job-token"), repository="owner/repo",
+        expires_at=datetime.now(UTC) + timedelta(hours=1),
+        bot_login="agentflow[bot]", bot_user_id=123,
     ))
     owned = []
 

@@ -59,8 +59,10 @@ def test_mixed_worker_directory_imports_atomically_and_only_once(tmp_path: Path)
     try:
         with pytest.raises(RuntimeError, match="already in use"):
             migrate(tmp_path)
-        assert json.loads(KeyValue(tmp_path, f"workspace/slot/{repository_slot}").get() or "{}")["binding"] == binding
-        assert json.loads(KeyValue(tmp_path, "workspace/inference").get() or "{}")["slot_id"] == slot
+        migrated_slot = json.loads(KeyValue(tmp_path, f"workspace/slot/{repository_slot}").get() or "{}")
+        assert migrated_slot["workspace"] == repository_slot and migrated_slot["flow_id"] == 3
+        assert "binding" not in migrated_slot and "slot_id" not in migrated_slot
+        assert json.loads(KeyValue(tmp_path, "workspace/inference").get() or "{}")["workspace"] == slot
         assert json.loads(KeyValue(tmp_path, "workspace/root").get() or "null") == manifest["root_identity"]
         assert KeyValue(tmp_path, f"skill/version/{slot}/org/skills").get() == "b" * 40
         assert KeyValue(tmp_path, f"skill/link/{slot}/review").get() == "/skills/review"
@@ -69,7 +71,7 @@ def test_mixed_worker_directory_imports_atomically_and_only_once(tmp_path: Path)
             row = db.execute("SELECT * FROM executions WHERE flow_id=3").fetchone()
             assert row["job_id"] == journal["job_id"]
             assert json.loads(row["stopped"])["request_id"] == "stop-1"
-            assert db.execute("PRAGMA user_version").fetchone()[0] == 4
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 5
         assert ExecutionState.scan(tmp_path) == [3]
         links.write_text("{}")
     finally:
@@ -159,3 +161,51 @@ async def test_claim_writes_only_the_selected_slot(tmp_path: Path) -> None:
             "workspace/slot/" + target.workspace
         }
     assert pool.inventory()[-1] == sibling
+
+
+def test_upgrade_v4_to_v5_merges_selected_workspace_columns(tmp_path: Path) -> None:
+    import sqlite3
+
+    stat = tmp_path.stat()
+    identity = json.dumps([str(tmp_path.resolve()), stat.st_dev, stat.st_ino])
+    slot_a, slot_b = "a" * 32, "b" * 32
+    db_path = tmp_path / "worker.sqlite3"
+    with sqlite3.connect(db_path) as db:
+        db.execute("CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        db.execute("""
+            CREATE TABLE executions (
+                flow_id INTEGER PRIMARY KEY, job_id INTEGER NOT NULL, assignment_token TEXT NOT NULL,
+                state TEXT NOT NULL, result_digest TEXT, terminal TEXT, acknowledged_terminal TEXT,
+                revision_phase TEXT, fallback_consumed INTEGER NOT NULL, invocations TEXT NOT NULL,
+                archive_task TEXT, root_identity TEXT NOT NULL, acknowledged INTEGER NOT NULL,
+                retire_after_ack INTEGER NOT NULL, cleanup_verified INTEGER NOT NULL, workspace TEXT,
+                selected_repository TEXT, selected_workspace TEXT, selected_generation INTEGER,
+                execution_nonce TEXT, stopped TEXT, version INTEGER NOT NULL, coding_agent TEXT,
+                deleted INTEGER NOT NULL DEFAULT 0 CHECK (deleted IN (0, 1))
+            )
+        """)
+        db.execute("CREATE INDEX executions_active ON executions(flow_id) WHERE deleted=0")
+        db.execute("CREATE TABLE file_links (handle TEXT PRIMARY KEY, backend TEXT NOT NULL, source TEXT NOT NULL)")
+        db.execute("CREATE INDEX file_links_source ON file_links(source)")
+        db.execute(
+            "INSERT INTO executions VALUES (1, 10, 'tok1', 'started', NULL, NULL, NULL, NULL, 0, '[]', NULL,"
+            " ?, 0, 0, 0, ?, 'org/repo', ?, 2, 'n1', NULL, 5, 'codex', 0)",
+            (identity, json.dumps({"slot_id": slot_a, "repository": "org/repo", "flow_id": 1, "generation": 2}), slot_a),
+        )
+        db.execute(
+            "INSERT INTO executions VALUES (2, 11, 'tok2', 'received', NULL, NULL, NULL, NULL, 0, '[]', NULL,"
+            " ?, 0, 0, 0, NULL, 'org/repo', ?, 1, 'n2', NULL, 5, 'codex', 0)",
+            (identity, slot_b),
+        )
+        db.execute("PRAGMA user_version=4")
+    assert ExecutionState.scan(tmp_path) == [1, 2]
+    bound = ExecutionState(tmp_path, 1).load()
+    unbound = ExecutionState(tmp_path, 2).load()
+    assert bound is not None and bound.workspace_bound and bound.workspace is not None
+    assert (bound.workspace.workspace, bound.workspace.generation) == (slot_a, 2)
+    assert unbound is not None and not unbound.workspace_bound and unbound.workspace is not None
+    assert (unbound.workspace.workspace, unbound.workspace.generation) == (slot_b, 1)
+    with transaction(tmp_path) as db:
+        columns = {row["name"] for row in db.execute("PRAGMA table_info(executions)")}
+        assert "workspace_bound" in columns and not (columns & {"selected_repository", "selected_workspace", "selected_generation"})
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 5

@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
@@ -284,14 +284,22 @@ class Job(BaseModel):
         return self.flow_id
 
 
-class WorkspaceBinding(BaseModel):
-    """Non-secret allocation fence carried by the assignment journal."""
+class WorkspaceInventory(BaseModel):
+    """Concrete identity and freshness, never authority to release a controller claim."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
+
+    workspace: str = Field(pattern=r"^[0-9a-f]{32}$")
+    repository: str | None
+    generation: int = Field(gt=0, strict=True)
+    flow_id: int | None
+
+
+class WorkspaceBinding(WorkspaceInventory):
+    """Non-secret allocation fence carried by the assignment journal."""
+
     repository: str
-    slot_id: str = Field(pattern=r"^[0-9a-f]{32}$")
-    flow_id: int = Field(gt=0)
-    generation: int = Field(gt=0)
+    flow_id: int = Field(gt=0, strict=True)
 
 
 class WorkspaceDiff(BaseModel):
@@ -309,17 +317,6 @@ MAX_WORKSPACE_DIFF_BYTES = 8 * 1024 * 1024
 class WorkspacePatch(BaseModel):
     counts: WorkspaceDiff
     patch: str = Field(max_length=MAX_WORKSPACE_DIFF_BYTES)
-
-
-class WorkspaceInventory(BaseModel):
-    """Concrete identity and freshness, never authority to release a controller claim."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    workspace: str = Field(pattern=r"^[0-9a-f]{32}$")
-    repository: str | None
-    generation: int = Field(gt=0, strict=True)
-    flow_id: int | None
 
 
 class WorkerRecord(BaseModel):
@@ -386,22 +383,22 @@ class SessionUnavailable(RuntimeError):
     """Adapter proved resume was rejected before any model or tool execution."""
 
 
-@dataclass(frozen=True)
-class GitHubCapability:
-    """One assignment's repository-scoped installation credential, held only in memory."""
+class PushCapability(BaseModel):
+    """Short-lived repository-scoped Git push credential; redacts token in repr and JSON."""
 
-    token: SecretStr = field(repr=False)
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    token: SecretStr = Field(min_length=1)
     repository: str
     expires_at: datetime
-    bot_login: str
-    bot_user_id: int
+    bot_login: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9-]*\[bot\]$")
+    bot_user_id: int = Field(gt=0)
 
 
 @dataclass(frozen=True)
 class CodingExecutionContext:
     """Ephemeral per-run capabilities; never persist or log this value."""
 
-    github: GitHubCapability | None = None
+    github: PushCapability | None = None
     mcp_url: str | None = None
     mcp_token: SecretStr | None = None
     images: tuple[str, ...] = ()

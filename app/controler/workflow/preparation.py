@@ -8,8 +8,8 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import TYPE_CHECKING, Literal
 
-from app.contracts.protocol import AssignmentSecret, ExecutionTask
-from app.domain.models import Flow, Job, JobKind, JobState
+from app.contracts.protocol import ExecutionTask
+from app.domain.models import Flow, Job, JobKind, JobState, PushCapability
 from app.github import GitHubApp, GitHubError, GitHubErrorKind, Issue, Repository
 from app.github import repositories as repo_api
 from app.persistence.database import Database
@@ -27,7 +27,7 @@ class ExecutionInputs:
     """Transient inputs kept alongside the claimed Job until its Flow head is sent."""
 
     task: ExecutionTask
-    secret: AssignmentSecret | None = field(repr=False)
+    secret: PushCapability | None = field(repr=False)
     model: str | None
     effort: str | None
 

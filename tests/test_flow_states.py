@@ -294,7 +294,7 @@ async def test_failed_initial_attempt_stops_workspace_before_resume(
             task=next_task,
         )
     )
-    assert state.load().workspace is None
+    assert not state.load().workspace_bound
     state.record_started()
     next_binding = await pool.claim(
         flow.repo,

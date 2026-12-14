@@ -17,10 +17,8 @@ from pydantic import SecretStr, ValidationError
 
 from app.contracts.protocol import (
     AssignmentArguments,
-    AssignmentSecret,
     CodingResult,
     CodingTask,
-    PushSecret,
 )
 from app.contracts.result_models import ResolveEffect
 from app.controler.review.resolution import plan_resolution
@@ -33,6 +31,7 @@ from app.domain.models import (
     DeferredComment,
     JobKind,
     JobState,
+    PushCapability,
     ReviewItemKind,
     SessionUnavailable,
     TriageVerdict,
@@ -103,15 +102,15 @@ async def revision_workspace(tmp_path):
     task = CodingTask(flow_id=1, attempt_id=1, repo="owner/repo", issue_number=None,
                       branch="flow/1", base_branch="main", pr_number=17, previous_head_sha=sha,
                       resume_session_id="session-1", task_content="Fix the feedback")
-    secret = AssignmentSecret(push=PushSecret(
+    secret = PushCapability(
         repository="owner/repo", token=SecretStr("fresh-token"),
         expires_at=datetime.now(UTC) + timedelta(minutes=30),
         bot_login="agentflow[bot]", bot_user_id=7654321,
-    ))
+    )
     journal = ExecutionState(root, 1)
     journal.record_received(
         AssignmentArguments(job_id=1, flow_id=1, assignment_token="token", task=task, secret=secret,
-                            workspace=binding.slot_id, generation=binding.generation)
+                            workspace=binding.workspace, generation=binding.generation)
     )
     journal.record_started()
     return root, target, task, secret, pool
@@ -156,7 +155,7 @@ def assigned_state(root, task, pool, secret):
     state = ExecutionState(root, task.flow_id)
     binding = pool.lookup(task.repo, task.flow_id)
     state.assignment = AssignmentArguments(job_id=1, flow_id=task.flow_id, assignment_token="token",
-        task=task, workspace=binding.slot_id, generation=binding.generation, secret=secret)
+        task=task, workspace=binding.workspace, generation=binding.generation, secret=secret)
     return state
 
 
@@ -385,7 +384,7 @@ async def test_expired_revision_reconciles_before_resuming(revision_workspace, m
     state = ExecutionState(root, task.flow_id)
     binding = pool.lookup(task.repo, task.flow_id)
     state.assignment = AssignmentArguments(job_id=1, flow_id=1, assignment_token="token", task=task,
-        workspace=binding.slot_id, generation=binding.generation, secret=secret)
+        workspace=binding.workspace, generation=binding.generation, secret=secret)
     now = datetime.now(UTC)
     monkeypatch.setattr("app.worker.execution.executor.utcnow", lambda: now)
     agent = RevisionAgent(repo)
@@ -424,7 +423,7 @@ async def test_expired_revision_reconciles_before_resuming(revision_workspace, m
         return CodingExecutionResult(session_id, revision_output().model_dump_json(), 0)
 
     monkeypatch.setattr(agent, "resume", resume)
-    renewed = secret.push.model_copy(update={"expires_at": now + timedelta(hours=26), "token": SecretStr("replacement")})
+    renewed = secret.model_copy(update={"expires_at": now + timedelta(hours=26), "token": SecretStr("replacement")})
     result = await WorkerExecutor(root, RecordingAgent(), allowed_agents={"amp": agent}, state=state, worker_id="w", workspaces=pool,
                                   renew=AsyncMock(return_value=renewed)).execute(task, secret, tool_caller=RecordingToolCaller())
     assert result.exit_code == 0 and result.commit_sha == result.remote_sha == await local_commit(repo)
@@ -451,7 +450,7 @@ async def test_revision_verifies_real_git_delivery(revision_workspace, behavior,
         # Count the initial delivery and this revision's new line, even when it was not committed.
         assert result.workspace_diff.model_dump() == {"added": 2, "deleted": 0, "modified": 0}
     assert agent.calls[0][1].github.repository == task.repo
-    assert agent.calls[0][1].github.token == secret.push.token
+    assert agent.calls[0][1].github.token == secret.token
     assert "flow.open_pr" not in agent.calls[0][2]
     if success:
         assert result.commit_sha == result.remote_sha

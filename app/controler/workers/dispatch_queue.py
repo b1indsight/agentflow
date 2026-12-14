@@ -28,7 +28,7 @@ class Execution:
 
 
 @dataclass(eq=False)
-class WorkerJobCall:
+class SessionArchiveCall:
     job: Job
     request: FlowArchived
 
@@ -38,7 +38,7 @@ class DispatchQueue:
 
     def __init__(self) -> None:
         # None groups worker-wide work; Flow-linked inference shares its Flow queue.
-        self.flows: dict[int | None, deque[Execution | WorkerJobCall | InferenceRequest | SyncSkills]] = {}
+        self.flows: dict[int | None, deque[Execution | SessionArchiveCall | InferenceRequest | SyncSkills]] = {}
         self.executions: dict[tuple[int, str], Execution] = {}
 
     def skills(self, message: SyncSkills) -> None:
@@ -60,7 +60,7 @@ class DispatchQueue:
         """Workspace reservations to renew until the worker.execute send point."""
         return tuple(entry.job for entry in self.executions.values() if entry.job is not None and entry.inputs is not None)
 
-    def heads(self) -> Iterator[tuple[int | None, Execution | WorkerJobCall | InferenceRequest]]:
+    def heads(self) -> Iterator[tuple[int | None, Execution | SessionArchiveCall | InferenceRequest]]:
         """Re-read each head after any intervening receipt or control message."""
         for flow_id in list(self.flows):
             queue = self.flows.get(flow_id)
@@ -71,10 +71,10 @@ class DispatchQueue:
         """Start the next scan with other Flows while retaining this Flow's FIFO."""
         self.flows[flow_id] = self.flows.pop(flow_id)
 
-    def add_worker_job(self, entry: WorkerJobCall) -> None:
+    def add_session_archive(self, entry: SessionArchiveCall) -> None:
         self.flows.setdefault(entry.request.flow_id, deque()).append(entry)
 
-    def remove_worker_job(self, entry: WorkerJobCall) -> None:
+    def remove_session_archive(self, entry: SessionArchiveCall) -> None:
         self._remove(entry.request.flow_id, entry)
 
     def inference(self, job: Job, request: InferenceRequest) -> None:
@@ -106,7 +106,7 @@ class DispatchQueue:
         del self.executions[entry.job_id, entry.token]
         self._remove(entry.flow_id, entry)
 
-    def _remove(self, flow_id: int | None, entry: Execution | WorkerJobCall | InferenceRequest) -> None:
+    def _remove(self, flow_id: int | None, entry: Execution | SessionArchiveCall | InferenceRequest) -> None:
         queue = self.flows[flow_id]
         queue.remove(entry)
         if not queue:

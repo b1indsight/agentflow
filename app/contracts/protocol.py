@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Mapping
-from datetime import datetime
 from enum import StrEnum
 from typing import Annotated, ClassVar, Literal, Self, TypedDict, get_args
 from uuid import UUID, uuid4, uuid5
@@ -15,6 +14,7 @@ from pydantic import (
     ConfigDict,
     Discriminator,
     Field,
+    PlainSerializer,
     SecretStr,
     StrictBool,
     Tag,
@@ -43,13 +43,14 @@ from app.domain.models import (
     CodingOutput,
     Job,
     JobState,
+    PushCapability,
     VcsKind,
     WorkspaceBinding,
     WorkspaceDiff,
     WorkspaceInventory,
 )
 
-PROTOCOL_VERSION: Literal[46] = 46
+PROTOCOL_VERSION: Literal[47] = 47
 MAX_PAYLOAD_ITEMS = 32
 MessageId = Annotated[str, Field(strict=True, pattern=r"^[0-9a-f]{32}$")]
 ConnectionEpoch = Annotated[str, Field(strict=True, min_length=1, max_length=64)]
@@ -120,22 +121,14 @@ class CodingTask(ProtocolModel):
         return self
 
 
-class PushSecret(ProtocolModel):
-    """Wire-only Git credential whose normal repr remains redacted."""
-
-    token: SecretStr = Field(min_length=1)
-    repository: str
-    expires_at: datetime
-    bot_login: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9-]*\[bot\]$")
-    bot_user_id: int = Field(gt=0)
-
-    @field_serializer("token", when_used="json")
-    def _serialize_token(self, token: SecretStr) -> str:
-        return token.get_secret_value()
+def _serialize_wire_push_capability(value: PushCapability) -> dict[str, object]:
+    return {**value.model_dump(mode="json"), "token": value.token.get_secret_value()}
 
 
-class AssignmentSecret(ProtocolModel):
-    push: PushSecret
+WirePushCapability = Annotated[
+    PushCapability,
+    PlainSerializer(_serialize_wire_push_capability, when_used="json"),
+]
 
 
 class ArchiveIdentity(ProtocolModel):
@@ -304,7 +297,7 @@ class AssignmentArguments(ExecutionIdentity):
     workspace: str = Field(pattern=r"^[0-9a-f]{32}$")
     generation: int = Field(strict=True, gt=0)
     task: ExecutionTask
-    secret: AssignmentSecret | None = None
+    secret: WirePushCapability | None = None
     model: str | None = None
     effort: str | None = None
 
@@ -424,7 +417,7 @@ class ExecuteRequest(ToolCall):
 
     @classmethod
     def from_job(
-        cls, job: Job, task: ExecutionTask, *, secret: AssignmentSecret | None = None,
+        cls, job: Job, task: ExecutionTask, *, secret: PushCapability | None = None,
         model: str | None = None, effort: str | None = None,
     ) -> Self:
         """Build the wire call from a claimed Job and its prepared execution inputs."""
@@ -514,7 +507,7 @@ class RenewPushCredentialResult(ToolResult):
     _outcome_spec = ("secret", "error", "credential renewal requires exactly one outcome")
 
     method: Literal["worker.renew_push_credential"]
-    secret: PushSecret | None = None
+    secret: WirePushCapability | None = None
     error: str | None = None
 
 
@@ -847,7 +840,7 @@ class Message[Payload: ToolCall | ToolResult](ProtocolModel):
     performs static checks only; receipt ACKs confer no business completion or authority.
     """
 
-    protocol_version: Literal[46]
+    protocol_version: Literal[47]
     _no_payload_error: ClassVar[str | None] = None
 
     message_id: MessageId
@@ -1053,7 +1046,7 @@ def accept_stop_id(receipt_id: MessageId) -> MessageId:
 
 
 class MessageHeader(TypedDict):
-    protocol_version: Literal[46]
+    protocol_version: Literal[47]
     message_id: MessageId
     connection_epoch: str | None
     ack: bool

@@ -164,6 +164,8 @@ def test_startup_repairs_waiting_actions_on_existing_v3(store):
     assert console.detail(flow.id).action == "unknown"
     store.init_db()
     assert console.detail(flow.id).action == "awaiting_input"
+    migrated = store.attempts.get_current_attempt(flow)
+    assert migrated.awaiting_input and migrated.delivery is not None and migrated.delivery.state is DeliveryState.NONE
 
 
 def test_current_schema_restarts_in_a_read_only_transaction(store):

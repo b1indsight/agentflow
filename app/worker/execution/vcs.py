@@ -18,7 +18,7 @@ from functools import partial
 from pathlib import Path
 from urllib.parse import urlparse
 
-from app.domain.models import GitHubCapability, VcsKind
+from app.domain.models import PushCapability, VcsKind
 from app.worker.execution.credentials import git_credential_environment
 
 
@@ -46,7 +46,7 @@ class VcsExecutionContext:
     git_base_sha: str | None
     jj_base_sha: str | None
     jj_ancestor_sha: str | None
-    push_token: GitHubCapability | None = field(default=None, repr=False)
+    push_token: PushCapability | None = field(default=None, repr=False)
     require_new_commit: bool = True
 
 
@@ -135,7 +135,7 @@ async def filesystem_operation[**P, T](
 
 
 async def ensure_seed(
-    seed: Path, repository: str, base_branch: str, remote: str, push_token: GitHubCapability | None,
+    seed: Path, repository: str, base_branch: str, remote: str, push_token: PushCapability | None,
 ) -> str:
     """Return the current remote baseline, cloning a missing seed atomically.
 
@@ -422,7 +422,7 @@ async def local_commit(repo_path: Path) -> str:
 
 
 async def prepare_pr_context(
-    repo_path: Path, branch: str, push_token: GitHubCapability | None = None, *, remote: str = "origin",
+    repo_path: Path, branch: str, push_token: PushCapability | None = None, *, remote: str = "origin",
 ) -> VcsExecutionContext:
     """Observe the remote delivery baseline without changing the agent's checkout."""
     require_repository(repo_path)
@@ -569,7 +569,7 @@ def _require_unchanged_remote(current: str, captured: str) -> None:
 
 
 async def _remote_sha(
-    remote: str, branch: str, push_token: GitHubCapability | None = None,
+    remote: str, branch: str, push_token: PushCapability | None = None,
 ) -> str:
     # Run outside the agent-controlled repository so local config cannot rewrite the fixed URL.
     with tempfile.TemporaryDirectory(prefix="agentflow-vcs-verify-") as directory:

@@ -219,11 +219,13 @@ def _explanation(facts: Row) -> tuple[str, str]:
     if facts["delivery_state"] == "merged":
         return "PR 已合并，收尾尚未完成", "检查归档执行记录与原 Worker 绑定，排除阻碍后重试收尾"
     if facts["phase"] == "review":
-        return (
-            ("编码已暂停，未创建 PR", "有新内容时继续编码，也可以直接归档；不要求回复")
-            if facts["delivery_state"] == "waiting"
-            else ("PR 已打开，当前没有待执行任务", "等待 GitHub 审核或人工合并；新修订请求会触发后续任务")
-        )
+        if facts["action"] == "awaiting_input":
+            return (
+                ("编码已暂停，未创建 PR", "有新内容时继续编码，也可以直接归档；不要求回复")
+                if facts["pr_number"] is None
+                else ("编码已暂停，等待补充输入", "有新内容时继续编码，也可以等待人工处理；不要求回复")
+            )
+        return ("PR 已打开，当前没有待执行任务", "等待 GitHub 审核或人工合并；新修订请求会触发后续任务")
     if facts["phase"] == "queued":
         return "尚未绑定可用执行资源", "检查任务排队与 Worker 可用状态"
     return "当前没有可确认的执行进展", "刷新详情并检查执行记录；不根据阶段推断执行进度"

@@ -9,20 +9,18 @@ from pydantic import SecretStr
 
 from app.contracts.protocol import (
     AssignmentArguments,
-    AssignmentSecret,
     CodingResult,
     CodingTask,
     ExecutionResult,
     ExecutionStopped,
     FlowToolResponse,
-    PushSecret,
     RecoveryDecision,
     ResultAcceptance,
     StopFence,
     Succeeded,
 )
 from app.domain.delivery_models import DeliveryReceipt, PreparedDelivery
-from app.domain.models import JobState, VcsKind, WorkspaceBinding
+from app.domain.models import JobState, PushCapability, VcsKind, WorkspaceBinding
 from app.worker.execution.executor import WorkerExecutor
 from app.worker.execution.lifecycle import WorkerExecution, WorkerProtocolError
 from app.worker.execution.vcs import VcsOutcome
@@ -48,13 +46,11 @@ def _assignment(
             task_content="Issue\n\nBody",
             branch="flow/issue-8",
         ),
-        secret=AssignmentSecret(
-            push=PushSecret(
-                token=SecretStr("push-secret"),
-                repository="owner/repo",
-                expires_at=datetime.now(UTC) + timedelta(minutes=5),
-                bot_login="agentflow[bot]", bot_user_id=7654321,
-            )
+        secret=PushCapability(
+            token=SecretStr("push-secret"),
+            repository="owner/repo",
+            expires_at=datetime.now(UTC) + timedelta(minutes=5),
+            bot_login="agentflow[bot]", bot_user_id=7654321,
         ),
     )
 
@@ -87,10 +83,10 @@ def test_scan_rejects_incomplete_allocation_evidence(tmp_path: Path) -> None:
     journal = ExecutionState(tmp_path, 3)
     journal.record_received(_assignment())
     journal.record_started()
-    journal.bind_workspace(WorkspaceBinding(repository="owner/repo", slot_id="a" * 32, generation=1, flow_id=3))
-    # A surviving binding must not fill in lost assignment columns during recovery.
+    journal.bind_workspace(WorkspaceBinding(repository="owner/repo", workspace="a" * 32, generation=1, flow_id=3))
+    # A surviving bound flag must not recover without workspace identity.
     with transaction(tmp_path, write=True) as db:
-        db.execute("UPDATE executions SET selected_workspace=NULL, selected_generation=NULL WHERE flow_id=3")
+        db.execute("UPDATE executions SET workspace=NULL WHERE flow_id=3")
     with pytest.raises(ExecutionStateError, match="invalid worker journal in SQLite"):
         ExecutionState.scan(tmp_path)
 

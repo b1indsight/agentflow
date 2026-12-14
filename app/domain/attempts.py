@@ -12,7 +12,6 @@ from app.domain.jobs import JobKind
 
 class DeliveryState(StrEnum):
     NONE = "none"
-    WAITING = "waiting"
     OPENING = "opening"
     OPEN = "open"
     CLOSED = "closed"

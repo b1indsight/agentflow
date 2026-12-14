@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, SecretStr
 
+from app.domain.models import PushCapability
 from app.github._names import split_repo
 from app.github.errors import GitHubError, GitHubErrorKind, translate_errors
 from app.github.pagination import Batch
@@ -22,18 +23,6 @@ class _AppSettings(Protocol):
     github_app_id: int
     github_private_key_path: Path
     github_request_timeout_seconds: float
-
-
-class PushCapability(BaseModel):
-    """A short-lived Git credential that redacts its token in repr and JSON."""
-
-    model_config = ConfigDict(frozen=True)
-    token: SecretStr
-    repository: str
-    permissions: dict[str, Literal["read", "write"]]
-    expires_at: datetime
-    bot_login: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9-]*\[bot\]$")
-    bot_user_id: int = Field(gt=0)
 
 
 def _permissions(value: Any) -> dict[str, Literal["read", "write"]]:
@@ -178,6 +167,6 @@ class Installation(BaseModel):
                 raise GitHubError(GitHubErrorKind.UNEXPECTED_RESPONSE, "create_push_capability")
             return PushCapability(
                 token=SecretStr(data.token), repository=full_name,
-                permissions=permissions, expires_at=datetime.fromisoformat(data.expires_at),
+                expires_at=datetime.fromisoformat(data.expires_at),
                 bot_login=bot_login, bot_user_id=bot.id,
             )

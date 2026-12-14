@@ -21,7 +21,7 @@ from app.domain.models import (
 from app.persistence.database import Database, Repository, required
 from app.persistence.inference import InferenceStore
 from app.persistence.jobs import MAY_HAVE_EXECUTED_SQL
-from app.persistence.worker_jobs import WorkerJobStore
+from app.persistence.session_archives import SessionArchiveStore
 
 
 class SettingsConflict(Exception):
@@ -105,7 +105,7 @@ class WorkerStore(Repository):
             ):
                 raise ValueError("default workspace conflicts with repository inventory")
             if previous is not None and previous.connection_epoch != connection_epoch:
-                WorkerJobStore(tx).requeue_disconnected(worker_id)
+                SessionArchiveStore(tx).requeue_disconnected(worker_id)
                 InferenceStore(tx).recover_inference(worker_id)
             row = tx.one(
                 "INSERT INTO workers(worker_id,workspace,repo_workspace_limit, protocol_version, status, connection_epoch,"
@@ -245,7 +245,7 @@ def _fence_recovery(
     tx: Database, deadline: datetime, now: datetime, worker_id: str | None = None,
 ) -> None:
     """Requeue unstarted/inference work and stamp recovery deadlines on surviving coding executions."""
-    WorkerJobStore(tx).requeue_disconnected(worker_id)
+    SessionArchiveStore(tx).requeue_disconnected(worker_id)
     InferenceStore(tx).recover_inference(worker_id)
     worker_filter = " AND worker_id=%s" if worker_id is not None else ""
     assigned_filter = " AND assigned_worker_id=%s" if worker_id is not None else ""

@@ -48,7 +48,7 @@ def initial_plan(
     assert delivery is not None
     if result.input_request is not None:
         return base.model_copy(update={"input_request": result.input_request, "delivery": delivery.model_copy(
-            update={"head_sha": result.commit_sha or delivery.head_sha, "state": DeliveryState.WAITING},
+            update={"head_sha": result.commit_sha or delivery.head_sha},
         )})
     if (
         not delivery.base_branch
@@ -92,8 +92,7 @@ def initial_delivery_mismatch(
     if attempt.codex_session_id and result.session_id != attempt.codex_session_id:
         return "coding session changed within attempt"
     if result.input_request is not None:
-        if (delivery.state not in {DeliveryState.NONE, DeliveryState.WAITING}
-                or result.delivery_receipt is not None):
+        if delivery.state is not DeliveryState.NONE or result.delivery_receipt is not None:
             return "input request conflicts with PR delivery"
         return None
     if result.branch != delivery.branch:

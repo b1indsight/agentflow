@@ -42,7 +42,7 @@ async def test_new_generation_requires_quiescence_but_not_ack(tmp_path, outcome)
         assert 2 not in runtime.executions
     else:
         second = runtime.receive(next_assignment)
-        assert second.state.load().selected_generation == 2
+        assert second.state.load().workspace.generation == 2
         assert not first.state.load().acknowledged
     assert journal_json(first.state) == before
 

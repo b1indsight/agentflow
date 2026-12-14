@@ -69,8 +69,18 @@ _SCHEMA_PROBES: tuple[tuple[str, tuple[str, ...]], ...] = (
           " ADD CONSTRAINT workers_coding_agent_check CHECK (coding_agent IN ('codex','amp','agy'))"),),
     ),
     (
+        "SELECT 1 FROM attempts WHERE delivery_state='waiting' LIMIT 1",
+        (
+            "UPDATE attempts SET awaiting_input=TRUE, delivery_state='none' WHERE delivery_state='waiting'",
+            ("SELECT console_refresh(flow_id) FROM console_flows"
+             " WHERE facts->>'delivery_state'='waiting' AND NOT (facts->>'history_only')::boolean"
+             " ORDER BY flow_id"),
+        ),
+    ),
+    (
         ("SELECT 1 WHERE strpos(pg_get_viewdef('console_facts'::regclass), 'a.awaiting_input') = 0"
          " OR strpos(pg_get_viewdef('console_facts'::regclass), quote_literal('awaiting_input')) = 0"
+         " OR strpos(pg_get_viewdef('console_facts'::regclass), quote_literal('waiting')) > 0"
          " OR strpos(pg_get_viewdef('console_facts'::regclass), 'effect_failed') = 0"
          " OR strpos(pg_get_viewdef('console_facts'::regclass), 'prerequisite') > 0"
          " OR NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid='console_flows'::regclass"
@@ -78,7 +88,7 @@ _SCHEMA_PROBES: tuple[tuple[str, tuple[str, ...]], ...] = (
         (
             CONSOLE_FACTS_VIEW, CONSOLE_REFRESH, CONSOLE_NOTIFY,
             ("SELECT console_refresh(flow_id) FROM console_flows WHERE NOT (facts ? 'effect_failed')"
-             " OR (facts->>'action'='unknown' AND facts->>'delivery_state'='waiting'"
+             " OR (facts->>'action'='unknown' AND facts->>'delivery_state' IN ('none','waiting')"
              " AND NOT (facts->>'history_only')::boolean) ORDER BY flow_id"),
         ),
     ),

@@ -82,7 +82,7 @@ async def test_modern_merge_stops_original_worker_before_reusing_only_its_genera
         sibling = ExecutionState(root, other.flow_id)
         sibling.record_received(AssignmentArguments(
             job_id=sibling_job.id, flow_id=other.flow_id, assignment_token="other-token",
-            workspace=other.slot_id, generation=other.generation,
+            workspace=other.workspace, generation=other.generation,
             task=CodingTask(
                 flow_id=other.flow_id, attempt_id=1, repo=flow.repo, issue_number=9000,
                 task_content="Sibling", branch="flow/sibling",
@@ -99,12 +99,12 @@ async def test_modern_merge_stops_original_worker_before_reusing_only_its_genera
         for item in pool.inventory():
             assert store.workers.report_workspace("worker-a", "epoch-a", item)
         sibling_bytes = journal_json(sibling)
-        sibling_inventory = next(item for item in pool.inventory() if item.workspace == other.slot_id)
+        sibling_inventory = next(item for item in pool.inventory() if item.workspace == other.workspace)
         sibling_binding = store.flows.get_flow_execution(other.flow_id)
         journal = ExecutionState(root, flow.id)
         journal.record_received(AssignmentArguments(
             job_id=job.id, flow_id=flow.id, assignment_token=job.assignment_token,
-            workspace=binding.slot_id, generation=binding.generation,
+            workspace=binding.workspace, generation=binding.generation,
             task=CodingTask.model_validate(job.payload["coding"]),
         ))
         async def execute(task, _secret, _tool_caller):
@@ -144,7 +144,7 @@ async def test_modern_merge_stops_original_worker_before_reusing_only_its_genera
                 assert owner.lease() is not None and not executor.cancelled.is_set() and dirty.exists()
                 stop = store.stops.pending("worker-a")
                 assert (stop.job_id, stop.assignment_token, stop.workspace, stop.generation) == (
-                    job.id, job.assignment_token, binding.slot_id, binding.generation,
+                    job.id, job.assignment_token, binding.workspace, binding.generation,
                 )
                 notice = store.jobs.list_jobs(flow.id)[-1]
                 assert notice.kind is JobKind.ARCHIVE and notice.assigned_worker_id is None
@@ -159,7 +159,7 @@ async def test_modern_merge_stops_original_worker_before_reusing_only_its_genera
                 assert store.stops.receipt_request("worker-a", stop.request_id).state == "confirmed"
                 assert store.flows.get_flow_execution(flow.id).released_at is not None
                 released = next(item for item in store.workers.list_workspaces("worker-a")
-                                if item.workspace == binding.slot_id)
+                                if item.workspace == binding.workspace)
                 assert (released.current_job_id, released.generation) == (None, binding.generation + 1)
                 deliver_ack.set()
                 while not journal.load().acknowledged:
@@ -168,7 +168,7 @@ async def test_modern_merge_stops_original_worker_before_reusing_only_its_genera
                             task.result()
                             raise AssertionError("connection ended before stop acknowledgement")
                     await asyncio.sleep(0.01)
-            settled = next(item for item in pool.inventory() if item.workspace == binding.slot_id)
+            settled = next(item for item in pool.inventory() if item.workspace == binding.workspace)
             assert settled.flow_id == flow.id and settled.generation == binding.generation
             assert store.flows.get_flow(flow.id) == archived
             assert store.jobs.get_job(notice.id).result_applied_at is None
@@ -178,7 +178,7 @@ async def test_modern_merge_stops_original_worker_before_reusing_only_its_genera
             queued = enqueue_job(store, successor.id, JobKind.INITIAL)
             epoch = store.workers.list_workers()[0].connection_epoch
             replacement = store.assignments.assign_job("worker-a", "next-generation", epoch)
-            assert replacement.id == queued.id and replacement.workspace == binding.slot_id
+            assert replacement.id == queued.id and replacement.workspace == binding.workspace
             assert replacement.generation == binding.generation + 1
             reused = await pool.claim(
                 flow.repo, successor.id, replacement.workspace, replacement.generation,
@@ -188,7 +188,7 @@ async def test_modern_merge_stops_original_worker_before_reusing_only_its_genera
             assert repo.exists() and not dirty.exists()
             assert (repo / "README.md").read_bytes() == baseline
             assert sibling_file.read_text() == "keep this work" and journal_json(sibling) == sibling_bytes
-            assert next(item for item in pool.inventory() if item.workspace == other.slot_id) == sibling_inventory
+            assert next(item for item in pool.inventory() if item.workspace == other.workspace) == sibling_inventory
             assert pool.lookup(flow.repo, other.flow_id) == other
             assert store.flows.get_flow_execution(other.flow_id) == sibling_binding
             assert store.jobs.get_job(sibling_job.id) == sibling_job

@@ -33,8 +33,8 @@ _COLUMNS = """
     state TEXT NOT NULL, result_digest TEXT, terminal TEXT, acknowledged_terminal TEXT, revision_phase TEXT,
     fallback_consumed INTEGER NOT NULL, invocations TEXT NOT NULL, archive_task TEXT,
     root_identity TEXT NOT NULL, acknowledged INTEGER NOT NULL, retire_after_ack INTEGER NOT NULL,
-    cleanup_verified INTEGER NOT NULL, workspace TEXT, selected_repository TEXT,
-    selected_workspace TEXT, selected_generation INTEGER, execution_nonce TEXT, stopped TEXT,
+    cleanup_verified INTEGER NOT NULL, workspace TEXT, workspace_bound INTEGER NOT NULL DEFAULT 0,
+    execution_nonce TEXT, stopped TEXT,
     version INTEGER NOT NULL, coding_agent TEXT, deleted INTEGER NOT NULL DEFAULT 0 CHECK (deleted IN (0, 1))
 """
 
@@ -66,9 +66,46 @@ def read_execution(row: sqlite3.Row, root: Path) -> ExecutionRecord:
     return record
 
 
+def _migrate_v4_to_v5(db: sqlite3.Connection) -> None:
+    columns = {row["name"] for row in db.execute("PRAGMA table_info(executions)")}
+    if "workspace_bound" not in columns:
+        db.execute("ALTER TABLE executions ADD COLUMN workspace_bound INTEGER NOT NULL DEFAULT 0")
+    if "selected_workspace" in columns:
+        for row in db.execute(
+            "SELECT flow_id, workspace, selected_repository, selected_workspace, selected_generation FROM executions"
+        ).fetchall():
+            raw = json.loads(row["workspace"]) if row["workspace"] is not None else None
+            if raw is not None:
+                if "slot_id" in raw and "workspace" not in raw:
+                    raw["workspace"] = raw.pop("slot_id")
+                db.execute(
+                    "UPDATE executions SET workspace=?, workspace_bound=1 WHERE flow_id=?",
+                    (json.dumps(raw), row["flow_id"]),
+                )
+            elif (
+                row["selected_workspace"] is not None
+                and row["selected_repository"] is not None
+                and row["selected_generation"] is not None
+            ):
+                normalized = {
+                    "workspace": row["selected_workspace"],
+                    "repository": row["selected_repository"],
+                    "generation": row["selected_generation"],
+                    "flow_id": row["flow_id"],
+                }
+                db.execute(
+                    "UPDATE executions SET workspace=?, workspace_bound=0 WHERE flow_id=?",
+                    (json.dumps(normalized), row["flow_id"]),
+                )
+        for column in ("selected_repository", "selected_workspace", "selected_generation"):
+            if column in columns:
+                db.execute(f"ALTER TABLE executions DROP COLUMN {column}")
+    db.execute("PRAGMA user_version=5")
+
+
 def _initialize(db: sqlite3.Connection) -> None:
     version = db.execute("PRAGMA user_version").fetchone()[0]
-    if version == 4:
+    if version == 5:
         return
     if version == 3:
         # Retain settled evidence and the assignment fence outside the replayable terminal.
@@ -79,6 +116,9 @@ def _initialize(db: sqlite3.Connection) -> None:
             " AND json_extract(terminal,'$.result.kind') IN ('coding','revision')"
         )
         db.execute("PRAGMA user_version=4")
+        version = 4
+    if version == 4:
+        _migrate_v4_to_v5(db)
         return
     if version != 0:
         raise RuntimeError("unsupported worker database version")
@@ -87,7 +127,7 @@ def _initialize(db: sqlite3.Connection) -> None:
     db.execute("CREATE INDEX executions_active ON executions(flow_id) WHERE deleted=0")
     db.execute("CREATE TABLE file_links (handle TEXT PRIMARY KEY, backend TEXT NOT NULL, source TEXT NOT NULL)")
     db.execute("CREATE INDEX file_links_source ON file_links(source)")
-    db.execute("PRAGMA user_version=4")
+    db.execute("PRAGMA user_version=5")
 
 
 WORKER_ID = "worker/id"
@@ -112,7 +152,7 @@ def transaction(root: Path, *, write: bool = False) -> Iterator[sqlite3.Connecti
         os.close(fd)
     with closing(sqlite3.connect(path)) as db, db:
         db.row_factory = sqlite3.Row
-        initialize = db.execute("PRAGMA user_version").fetchone()[0] != 4
+        initialize = db.execute("PRAGMA user_version").fetchone()[0] != 5
         db.execute("BEGIN IMMEDIATE" if initialize or write else "BEGIN")
         if initialize:
             _initialize(db)

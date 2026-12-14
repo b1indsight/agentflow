@@ -13,7 +13,7 @@ from pydantic import SecretStr
 
 from app.contracts.conversation import ConversationFailure, HistoryQuery
 from app.contracts.turn_content import render_turn_message
-from app.domain.models import CodingExecutionContext, GitHubCapability
+from app.domain.models import CodingExecutionContext, PushCapability
 from app.worker.amp import AmpCodingAgent, AmpProcessResult, amp_environment
 from app.worker.execution.git_identity import configure_git_identity
 from tests.flow_fixtures import PNG_IMAGE
@@ -158,8 +158,11 @@ async def test_amp_uses_current_capabilities_and_raw_caller_schema(monkeypatch, 
     schema = tmp_path / "schema.json"
     schema.write_text('{"type":"object","required":["caller_owned"]}')
     context = CodingExecutionContext(
-        github=GitHubCapability(SecretStr("bot-secret"), "owner/repo",
-                                datetime.now(UTC) + timedelta(minutes=5), "agentflow[bot]", 7654321),
+        github=PushCapability(
+            token=SecretStr("bot-secret"), repository="owner/repo",
+            expires_at=datetime.now(UTC) + timedelta(minutes=5),
+            bot_login="agentflow[bot]", bot_user_id=7654321,
+        ),
         mcp_url=None if resume else "http://127.0.0.1:12345/mcp",
         mcp_token=None if resume else SecretStr("broker-secret"),
         images=(PNG_IMAGE,),

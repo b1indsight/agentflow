@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock
 import pytest
 from pydantic import SecretStr
 
-from app.domain.models import CodingExecutionContext, GitHubCapability, SessionUnavailable
+from app.domain.models import CodingExecutionContext, PushCapability, SessionUnavailable
 from app.worker.codex import CodexAgent, _codex_environment, _start_args
 from tests.fakes import FakeProcess
 from tests.flow_fixtures import PNG_IMAGE
@@ -105,8 +105,11 @@ def test_codex_environment_removes_worker_and_github_credentials() -> None:
 
 def test_run_context_injects_only_scoped_push_and_mcp_capabilities() -> None:
     context = CodingExecutionContext(
-        github=GitHubCapability(SecretStr("push-secret"), "owner/repo",
-                                datetime.now(UTC) + timedelta(minutes=5), "agentflow[bot]", 7654321),
+        github=PushCapability(
+            token=SecretStr("push-secret"), repository="owner/repo",
+            expires_at=datetime.now(UTC) + timedelta(minutes=5),
+            bot_login="agentflow[bot]", bot_user_id=7654321,
+        ),
         mcp_url="http://127.0.0.1:12345/mcp",
         mcp_token=SecretStr("mcp-secret"),
     )

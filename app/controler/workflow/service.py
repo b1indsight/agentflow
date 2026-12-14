@@ -297,7 +297,11 @@ class ControlService:
         delivery = attempt.delivery
         execution = flows.get_flow_execution(flow.id)
         if (flow.installation_id is None or not delivery
-                or delivery.state not in {DeliveryState.OPEN, DeliveryState.WAITING} or not execution or execution.released_at
+                or (delivery.state is not DeliveryState.OPEN
+                    and not (delivery.state is DeliveryState.NONE
+                             and (attempt.awaiting_input
+                                  or (flow.state is FlowState.BLOCKED and attempt.codex_session_id is not None))))
+                or not execution or execution.released_at
                 or StopStore(tx).has_pending(flow.id) or jobs.reopen_blocked(flow.id)
                 or jobs.has_active_job(flow.id)):
             return

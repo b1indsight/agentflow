@@ -106,7 +106,7 @@ async def test_exact_claim_accepts_assigned_generation_and_rejects_stale_or_conf
     assert all(i.flow_id is None for i in pool.inventory())
     second = second.model_copy(update={"generation": 3})
     bound = await claim(pool, 1, second)
-    assert bound.slot_id == second.workspace and bound.generation == second.generation
+    assert bound.workspace == second.workspace and bound.generation == second.generation
     with pytest.raises(VcsVerificationError, match="identity or generation"):
         await claim(pool, 1, second.model_copy(update={"generation": 2}))
     with pytest.raises(VcsVerificationError, match="bound"):
@@ -265,7 +265,7 @@ def test_binding_must_match_assignment_target(tmp_path):
     state.record_received(assignment(1, "a" * 32))
     state.record_started()
     with pytest.raises(ExecutionStateError, match="allocation"):
-        state.bind_workspace(WorkspaceBinding(repository="owner/repo", slot_id="b" * 32,
+        state.bind_workspace(WorkspaceBinding(repository="owner/repo", workspace="b" * 32,
                                                flow_id=1, generation=1))
 
 
@@ -287,9 +287,8 @@ async def test_cleanup_completion_cannot_rewrite_a_changed_allocation(tmp_path, 
     data = json.loads(manifest_json(pool))
     slot = data["slots"][0]
     slot["generation"] += 1
-    slot["binding"]["generation"] += 1
-    slot["binding"]["flow_id"] = 2
-    KeyValue(root, "workspace/slot/" + slot["slot_id"]).set(json.dumps(slot))
+    slot["flow_id"] = 2
+    KeyValue(root, "workspace/slot/" + slot["workspace"]).set(json.dumps(slot))
     before = manifest_json(pool)
     finish.set()
     with pytest.raises(VcsVerificationError, match="ownership"):
@@ -318,7 +317,7 @@ async def test_failed_preparation_ack_does_not_mutate_selected_target(
     with pytest.raises(VcsVerificationError, match="controlled preparation failure" if during_claim else "credential") as failure:
         await executor.execute(received.task, assignment_secret() if during_claim else None,
                                tool_caller=RecordingToolCaller())
-    assert state.load().workspace is None and not agent.started
+    assert not state.load().workspace_bound and not agent.started
     state.complete(failure.value)
     before = manifest_json(pool)
     state.acknowledge(1, JobState.FAILED)

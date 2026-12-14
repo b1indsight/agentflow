@@ -234,19 +234,18 @@ def test_assignment_secret_remains_wire_only_and_flow_identity_is_checked() -> N
         "flow_id": 3,
         "task": TASK,
         "secret": {
-            "push": {
-                "token": "push-token",
-                "repository": "owner/repo",
-                "expires_at": "2026-09-05T01:00:00Z",
-                "bot_login": "agentflow[bot]", "bot_user_id": 7654321,
-            }
+            "token": "push-token",
+            "repository": "owner/repo",
+            "expires_at": "2026-09-05T01:00:00Z",
+            "bot_login": "agentflow[bot]", "bot_user_id": 7654321,
         },
     }
     parsed = parse_server_message(json.dumps(message([call("worker.execute", arguments)])))
     item = parsed.payload[0]
     assert isinstance(item, ExecuteRequest) and item.arguments.secret is not None
-    assert item.arguments.secret.push.token.get_secret_value() == "push-token"
+    assert item.arguments.secret.token.get_secret_value() == "push-token"
     assert "push-token" not in repr(parsed)
+    assert "push-token" not in item.arguments.secret.model_dump_json()
     assert "push-token" in parsed.model_dump_json()
     arguments["flow_id"] = 4
     with pytest.raises(ValidationError):
@@ -337,7 +336,7 @@ def test_mixed_control_ack_and_business_have_independent_identities() -> None:
         [terminal_item, accept, history], control="heartbeat", **IDENTITY, ack=True, ack_id="c" * 32
     )
     parsed = parse_worker_message(json.dumps(data))
-    assert PROTOCOL_VERSION == 46
+    assert PROTOCOL_VERSION == 47
     assert isinstance(parsed.payload[0], ExecuteResult)
     assert parsed.payload[0].terminal() == terminal
     assert isinstance(parsed.payload[1], AcceptResultRequest)

@@ -20,8 +20,7 @@ from app.contracts.protocol import (
     WorkspaceInitTask,
     terminal_digest,
 )
-from app.domain.models import JobState, VcsKind
-from app.worker.execution.workspaces import WorkspaceBinding
+from app.domain.models import JobState, VcsKind, WorkspaceBinding
 from app.worker.state.database import (
     ExecutionStateError,
     read_execution,
@@ -88,13 +87,21 @@ class ExecutionState:
         record = self._required()
         assignment = self.assignment
         if assignment is not None and (
-            assignment.job_id,
-            assignment.flow_id,
-            assignment.assignment_token,
-            assignment.workspace,
-            assignment.generation,
-        ) != (record.job_id, record.flow_id, record.assignment_token,
-              record.selected_workspace, record.selected_generation):
+            record.workspace is None
+            or (
+                assignment.job_id,
+                assignment.flow_id,
+                assignment.assignment_token,
+                assignment.workspace,
+                assignment.generation,
+            ) != (
+                record.job_id,
+                record.flow_id,
+                record.assignment_token,
+                record.workspace.workspace,
+                record.workspace.generation,
+            )
+        ):
             raise ExecutionStateError("recovery response does not match the worker session")
         # A live task may finish after Register but before the resume decision. Its durable
         # result can rebind only with the original in-memory assignment, never after restart.
@@ -111,14 +118,14 @@ class ExecutionState:
         if self.assignment is None or not executor_active:
             if record.state != "started" or record.archive_task is None:
                 raise ExecutionStateError("serve resumed an assignment without a live executor")
-            if record.selected_workspace is None or record.selected_generation is None:
+            if record.workspace is None:
                 raise ExecutionStateError("archive recovery has no selected workspace identity")
             self.assignment = AssignmentArguments(
                 job_id=record.job_id,
                 flow_id=record.flow_id,
                 assignment_token=record.assignment_token,
-                workspace=record.selected_workspace,
-                generation=record.selected_generation,
+                workspace=record.workspace.workspace,
+                generation=record.workspace.generation,
                 task=record.archive_task,
             )
         return self.assignment
@@ -147,7 +154,7 @@ class ExecutionState:
                 result=outcome,
             )
         if assignment.secret is not None:
-            self.push_tokens.add(assignment.secret.push.token)
+            self.push_tokens.add(assignment.secret.token)
         if self.push_tokens:
             serialized = terminal.model_dump_json()
             for value in sorted((token.get_secret_value() for token in self.push_tokens), key=len, reverse=True):
@@ -168,11 +175,16 @@ class ExecutionState:
         previous = self.load()
         archive = assignment.task if isinstance(assignment.task, ArchiveTask) else None
         agent = None if isinstance(assignment.task, (ArchiveTask, WorkspaceInitTask)) else assignment.task.coding_agent
+        selected = WorkspaceBinding(
+            workspace=assignment.workspace,
+            repository=assignment.task.repo,
+            generation=assignment.generation,
+            flow_id=assignment.flow_id,
+        )
         if previous is not None and not previous.acknowledged:
-            if (previous.job_id, previous.assignment_token, previous.selected_workspace,
-                previous.selected_generation, previous.archive_task, previous.coding_agent) == (
-                    assignment.job_id, assignment.assignment_token, assignment.workspace,
-                    assignment.generation, archive, agent,
+            if (previous.job_id, previous.assignment_token, previous.workspace,
+                previous.archive_task, previous.coding_agent) == (
+                    assignment.job_id, assignment.assignment_token, selected, archive, agent,
             ) and previous.state == "received" and previous.stopped is None:
                 self.assignment = assignment
                 return previous
@@ -193,11 +205,12 @@ class ExecutionState:
             or previous.archive_task != archive
         ):
             raise ExecutionStateError("cannot replace unacknowledged archive cleanup evidence")
-        binding = (previous.workspace if previous is not None
-                   and not isinstance(assignment.task, WorkspaceInitTask) else None)
-        if binding is not None and (binding.slot_id, binding.generation) != (
-            assignment.workspace, assignment.generation
-        ):
+        bound = bool(
+            previous is not None
+            and previous.workspace_bound
+            and not isinstance(assignment.task, WorkspaceInitTask)
+        )
+        if bound and previous is not None and previous.workspace != selected:
             raise ExecutionStateError("assignment target differs from original workspace")
         record = ExecutionRecord(
             job_id=assignment.job_id,
@@ -208,10 +221,8 @@ class ExecutionState:
             archive_task=archive,
             coding_agent=agent,
             root_identity=self._root_identity(),
-            workspace=binding,
-            selected_repository=assignment.task.repo,
-            selected_workspace=assignment.workspace,
-            selected_generation=assignment.generation,
+            workspace=selected,
+            workspace_bound=bound,
             cleanup_verified=bool(
                 previous and previous.flow_id == assignment.flow_id and previous.cleanup_verified
             ),
@@ -255,16 +266,9 @@ class ExecutionState:
     def bind_workspace(self, binding: WorkspaceBinding) -> None:
         """Fix the allocation fence before coding; the same Flow may not silently move."""
         record = self._required()
-        if (
-            record.state != "started"
-            or binding.flow_id != record.flow_id
-            or (binding.slot_id, binding.generation) != (
-                record.selected_workspace, record.selected_generation
-            )
-            or (record.workspace is not None and record.workspace != binding)
-        ):
+        if record.state != "started" or binding != record.workspace:
             raise ExecutionStateError("workspace does not match the journal allocation")
-        record.workspace = binding
+        record.workspace_bound = True
         self._write(record)
 
     def verify_cleanup(self, task: ArchiveTask) -> WorkspaceBinding:
@@ -273,6 +277,7 @@ class ExecutionState:
         if (
             record.state != "started"
             or record.archive_task != task
+            or not record.workspace_bound
             or record.workspace is None
             or (record.workspace.flow_id, record.workspace.repository) != (task.flow_id, task.repo)
         ):

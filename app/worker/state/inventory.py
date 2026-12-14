@@ -6,7 +6,7 @@ from typing import Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from app.domain.models import WorkspaceBinding
+from app.domain.models import WorkspaceBinding, WorkspaceInventory
 from app.worker.execution.vcs import VcsVerificationError
 
 
@@ -14,10 +14,10 @@ class WorkspaceSlot(BaseModel):
     """A concrete inventory location, optionally reserved by a real Flow."""
 
     model_config = ConfigDict(extra="forbid")
-    slot_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    workspace: str = Field(pattern=r"^[0-9a-f]{32}$")
     repository: str
     generation: int = Field(gt=0)
-    binding: WorkspaceBinding | None = None
+    flow_id: int | None = Field(default=None, gt=0)
     baseline: str | None = Field(default=None, pattern=r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
     relative_path: str
     kind: Literal["copy", "worktree"]
@@ -26,12 +26,50 @@ class WorkspaceSlot(BaseModel):
     release_job_id: int | None = None
     release_assignment_token: str | None = None
 
+    @model_validator(mode="before")
+    @classmethod
+    def _legacy_slot(cls, data: object) -> object:
+        if not isinstance(data, dict):
+            return data
+        normalized = dict(data)
+        if "slot_id" in normalized and "workspace" not in normalized:
+            normalized["workspace"] = normalized.pop("slot_id")
+        if "binding" in normalized and "flow_id" not in normalized:
+            binding = normalized.pop("binding")
+            if binding is not None:
+                if not isinstance(binding, dict):
+                    raise ValueError("invalid legacy workspace binding")
+                binding_workspace = binding.get("workspace", binding.get("slot_id"))
+                if (
+                    binding_workspace != normalized.get("workspace")
+                    or binding.get("repository") != normalized.get("repository")
+                    or binding.get("generation") != normalized.get("generation")
+                ):
+                    raise ValueError("workspace binding does not match inventory")
+                normalized["flow_id"] = binding.get("flow_id")
+        return normalized
+
+    @property
+    def binding(self) -> WorkspaceBinding | None:
+        if self.flow_id is None:
+            return None
+        return WorkspaceBinding(
+            workspace=self.workspace,
+            repository=self.repository,
+            generation=self.generation,
+            flow_id=self.flow_id,
+        )
+
+    def inventory_item(self) -> WorkspaceInventory:
+        return WorkspaceInventory(
+            workspace=self.workspace,
+            repository=self.repository,
+            generation=self.generation,
+            flow_id=self.flow_id,
+        )
+
     @model_validator(mode="after")
     def _fences(self) -> Self:
-        if self.binding is not None and (
-            self.binding.slot_id, self.binding.repository, self.binding.generation
-        ) != (self.slot_id, self.repository, self.generation):
-            raise ValueError("workspace binding does not match inventory")
         if (self.release_job_id is None) != (self.release_assignment_token is None):
             raise ValueError("incomplete release receipt fence")
         return self
@@ -39,8 +77,17 @@ class WorkspaceSlot(BaseModel):
 
 class InferenceWorkspace(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    slot_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    workspace: str = Field(pattern=r"^[0-9a-f]{32}$")
     directory_identity: tuple[int, int] | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _legacy_slot_id(cls, data: object) -> object:
+        if isinstance(data, dict) and "slot_id" in data and "workspace" not in data:
+            normalized = dict(data)
+            normalized["workspace"] = normalized.pop("slot_id")
+            return normalized
+        return data
 
 
 class WorkspaceManifest(BaseModel):
@@ -54,16 +101,16 @@ class WorkspaceManifest(BaseModel):
     def validate_owner(self, identity: tuple[str, int, int], worker_id: str | None) -> Self:
         if self.root_identity != identity or (worker_id is not None and self.worker_id != worker_id):
             raise VcsVerificationError("workspace", "workspace manifest belongs to another worker/root")
-        ids = [slot.slot_id for slot in self.slots]
+        ids = [slot.workspace for slot in self.slots]
         if self.inference is not None:
-            ids.append(self.inference.slot_id)
+            ids.append(self.inference.workspace)
         if len(ids) != len(set(ids)):
             raise VcsVerificationError("workspace", "duplicate workspace manifest locations")
-        flows = [slot.binding.flow_id for slot in self.slots if slot.binding is not None]
+        flows = [slot.flow_id for slot in self.slots if slot.flow_id is not None]
         if len(flows) != len(set(flows)):
             raise VcsVerificationError("workspace", "Flow has multiple workspace bindings")
         for slot in self.slots:
-            expected = Path("workspaces", *validate_repository(slot.repository), slot.slot_id)
+            expected = Path("workspaces", *validate_repository(slot.repository), slot.workspace)
             if slot.relative_path != str(expected):
                 raise VcsVerificationError("workspace", "invalid workspace manifest path")
         return self
