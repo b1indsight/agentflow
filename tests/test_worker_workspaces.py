@@ -21,6 +21,15 @@ from tests.test_worker_github_environment import capability
 from tests.worker_storage import kv_text, manifest_json
 
 
+def commit_and_push(cwd: Path, message: str, *, add: tuple[str, ...] = (), branch: str = "main") -> None:
+    if add:
+        _git("add", *add, cwd=cwd)
+        _git("commit", "-m", message, cwd=cwd)
+    else:
+        _git("commit", "-am", message, cwd=cwd)
+    _git("push", "origin", branch, cwd=cwd)
+
+
 def managed_seed(tmp_path: Path) -> tuple[Path, Path]:
     seed, remote = _git_fixture(tmp_path)
     root = tmp_path / "worker"
@@ -28,10 +37,21 @@ def managed_seed(tmp_path: Path) -> tuple[Path, Path]:
     target.parent.mkdir(parents=True)
     shutil.move(seed, target)
     (target / ".gitignore").write_text(".venv/\nbuild/\n")
-    _git("add", ".gitignore", cwd=target)
-    _git("commit", "-m", "ignore caches", cwd=target)
-    _git("push", "origin", "main", cwd=target)
+    commit_and_push(target, "ignore caches", add=(".gitignore",))
     return root, remote
+
+
+def seeded_pool(tmp_path: Path, limit: int = 2) -> tuple[Path, Path, Path, RepositoryWorkspaces]:
+    root, remote = managed_seed(tmp_path)
+    return root, remote, root / "repos/owner/repo", RepositoryWorkspaces(root, "worker-a", limit=limit)
+
+
+async def init_jj_seed(root: Path, remote: Path, seed: Path, colocated: bool, env: dict[str, str]) -> None:
+    if colocated:
+        await _jj("git", "init", "--colocate", cwd=seed, env=env)
+    else:
+        shutil.rmtree(seed)
+        await _jj("git", "clone", "--no-colocate", "-b", "main", str(remote), str(seed), cwd=root, env=env)
 
 
 async def test_workspace_diff_includes_context_without_pairing_separate_edits(tmp_path):
@@ -107,13 +127,12 @@ async def acquire(
 
 async def test_creation_and_workspace_accept_the_same_base_branch(tmp_path):
     # A valid intake branch must survive the real worker fetch and checkout.
-    root, _ = managed_seed(tmp_path)
-    pool = RepositoryWorkspaces(root, "worker-a", limit=1)
+    _, _, seed, pool = seeded_pool(tmp_path, limit=1)
     slot = next(s for s in await pool.provision("owner/repo") if s.repository == "owner/repo")
     args = {"repo": "owner/repo", "installation_id": 1, "issue_number": 1}
     branch = "release/中文"
     request = CreateFlowRequest(**args, base_branch=branch)
-    _git("push", "origin", f"HEAD:refs/heads/{branch}", cwd=root / "repos/owner/repo")
+    _git("push", "origin", f"HEAD:refs/heads/{branch}", cwd=seed)
     binding = await pool.claim("owner/repo", 1, slot.workspace, slot.generation,
                                base_branch=request.base_branch, remote="origin", push_token=None)
     assert pool.path(binding).is_dir()
@@ -136,13 +155,11 @@ async def test_workspace_git_commits_use_bot_and_preserve_original_coauthor(
     monkeypatch.setenv("HOME", str(home))
     global_config = home / ".gitconfig"
     global_config.write_text("[user]\n\tname = Global Person\n\temail = global@example.test\n")
-    root, _ = managed_seed(tmp_path)
-    seed = root / "repos/owner/repo"
+    _, _, seed, pool = seeded_pool(tmp_path, limit=3)
     _git("config", "user.name", "Original Person", cwd=seed)
     _git("config", "user.email", "original@example.test", cwd=seed)
     _git("config", "committer.name", "Different Committer", cwd=seed)
     _git("config", "committer.email", "committer@example.test", cwd=seed)
-    pool = RepositoryWorkspaces(root, "worker-a", limit=3)
     bindings = [await acquire(pool, flow) for flow in (1, 2, 3)]
     binding = bindings[1 if overflow else 0]
     repo = pool.path(binding)
@@ -234,8 +251,7 @@ async def test_workspace_git_commits_use_bot_and_preserve_original_coauthor(
 
 async def test_pool_reuses_warm_copy_bounds_overflow_and_fences_late_archive(tmp_path):
     # Local bindings remain allocation fences until the controller assigns a newer generation.
-    root, _ = managed_seed(tmp_path)
-    pool = RepositoryWorkspaces(root, "worker-a", limit=2)
+    root, _, _, pool = seeded_pool(tmp_path)
     first = await acquire(pool, 1)
     repo = pool.path(first)
     (repo / ".venv").mkdir()
@@ -275,9 +291,7 @@ async def test_allocations_refresh_remote_baseline_without_changing_seed_or_acti
     tmp_path, location,
 ):
     # Each new Flow must see merged remote changes even while the seed's checkout stays old.
-    root, remote = managed_seed(tmp_path)
-    seed = root / "repos/owner/repo"
-    pool = RepositoryWorkspaces(root, "worker-a", limit=2)
+    _, remote, seed, pool = seeded_pool(tmp_path)
     previous = None
     if location != "copy":
         first = await acquire(pool, 1)
@@ -325,9 +339,7 @@ async def test_allocations_refresh_remote_baseline_without_changing_seed_or_acti
 
 @pytest.mark.parametrize("failure", ["missing-branch", "unreachable"])
 async def test_refresh_failure_does_not_reuse_stale_code_or_change_allocation(tmp_path, failure):
-    root, remote = managed_seed(tmp_path)
-    seed = root / "repos/owner/repo"
-    pool = RepositoryWorkspaces(root, "worker-a", limit=1)
+    _, remote, seed, pool = seeded_pool(tmp_path, limit=1)
     binding = await acquire(pool, 1)
     await release(pool, binding)
     before = manifest_json(pool)
@@ -343,8 +355,7 @@ async def test_refresh_failure_does_not_reuse_stale_code_or_change_allocation(tm
     if failure == "unreachable":
         (tmp_path / "offline.git").rename(remote)
     (seed / "README.md").write_text("recovered remote baseline\n")
-    _git("commit", "-am", "advance recovered remote", cwd=seed)
-    _git("push", "origin", "main", cwd=seed)
+    commit_and_push(seed, "advance recovered remote")
     reused = await acquire(pool, 2, previous=binding)
     assert reused.slot_id == binding.slot_id
     assert (pool.path(reused) / "README.md").read_text() == "recovered remote baseline\n"
@@ -353,8 +364,7 @@ async def test_refresh_failure_does_not_reuse_stale_code_or_change_allocation(tm
 @pytest.mark.parametrize("overflow", [False, True])
 async def test_duplicate_claim_preserves_ongoing_flow_content_after_restart(tmp_path, overflow):
     # Repeated binding verification must not reset an active Flow back to the seed baseline.
-    root, _ = managed_seed(tmp_path)
-    pool = RepositoryWorkspaces(root, "worker-a", limit=2)
+    root, _, _, pool = seeded_pool(tmp_path)
     if overflow:
         await acquire(pool, 999)
     binding = await acquire(pool, 1)
@@ -376,8 +386,7 @@ async def test_duplicate_claim_preserves_ongoing_flow_content_after_restart(tmp_
 @pytest.mark.parametrize("failure", ["seed", "copy"])
 async def test_initial_preparation_retries_in_place_after_filesystem_repair(tmp_path, monkeypatch, failure):
     # A failed INITIAL retains its allocation; retry must not need a new generation or slot.
-    root, _ = managed_seed(tmp_path)
-    pool = RepositoryWorkspaces(root, "worker-a", limit=1)
+    root, _, _, pool = seeded_pool(tmp_path, limit=1)
     target = (await pool.provision("owner/repo"))[1]
 
     async def failed_seed(*args, **kwargs):
@@ -404,8 +413,7 @@ async def test_initial_preparation_retries_in_place_after_filesystem_repair(tmp_
 
 @pytest.mark.parametrize("problem", ["tracked", "unknown", "operation", "symlink"])
 async def test_unsafe_release_preserves_contents_and_can_retry_after_repair(tmp_path, problem):
-    root, _ = managed_seed(tmp_path)
-    pool = RepositoryWorkspaces(root, "worker-a", limit=1)
+    _, _, _, pool = seeded_pool(tmp_path, limit=1)
     binding = await acquire(pool, 1)
     repo = pool.path(binding)
     before = manifest_json(pool)
@@ -440,8 +448,7 @@ async def test_unsafe_release_preserves_contents_and_can_retry_after_repair(tmp_
 
 
 async def test_pool_rejects_corrupt_manifest_and_unproven_missing_workspace(tmp_path):
-    root, _ = managed_seed(tmp_path)
-    pool = RepositoryWorkspaces(root, "worker-a", limit=2)
+    root, _, _, pool = seeded_pool(tmp_path)
     binding = await acquire(pool, 1)
     shutil.rmtree(pool.path(binding))
     with pytest.raises(VcsVerificationError, match="missing"):
@@ -455,13 +462,12 @@ async def test_pool_rejects_corrupt_manifest_and_unproven_missing_workspace(tmp_
 
 async def test_pool_does_not_adopt_a_replacement_at_a_previously_removed_location(tmp_path):
     # An operator may populate an old path after archive; a manifest path alone is not ownership.
-    root, _ = managed_seed(tmp_path)
-    pool = RepositoryWorkspaces(root, "worker-a", limit=2)
+    _, _, seed, pool = seeded_pool(tmp_path)
     await acquire(pool, 1)
     removed = await acquire(pool, 2)
     path = pool.path(removed)
     assert await release(pool, removed) == "removed"
-    shutil.copytree(root / "repos/owner/repo", path)
+    shutil.copytree(seed, path)
     with pytest.raises(VcsVerificationError, match="unexpectedly exists"):
         await acquire(pool, 3, previous=removed)
     assert (path / "README.md").read_text() == "base\n"
@@ -559,8 +565,7 @@ async def test_repository_identity_cannot_escape_managed_paths(tmp_path, reposit
 
 
 async def test_unsupported_slot_fields_are_rejected_without_adopting_contents(tmp_path):
-    root, _ = managed_seed(tmp_path)
-    pool = RepositoryWorkspaces(root, "worker-a", limit=1)
+    root, _, _, pool = seeded_pool(tmp_path, limit=1)
     binding = await acquire(pool, 1)
     manifest = KeyValue(root, "workspace/slot/" + binding.slot_id)
     payload = json.loads(kv_text(manifest))
@@ -574,19 +579,15 @@ async def test_unsupported_slot_fields_are_rejected_without_adopting_contents(tm
 
 
 async def test_reuse_refuses_baseline_that_would_overwrite_ignored_cache(tmp_path):
-    root, _ = managed_seed(tmp_path)
-    pool = RepositoryWorkspaces(root, "worker-a", limit=2)
+    _, _, seed, pool = seeded_pool(tmp_path)
     binding = await acquire(pool, 1)
     repo = pool.path(binding)
     (repo / ".venv").mkdir()
     (repo / ".venv/keep").write_text("cache must survive")
     await release(pool, binding)
-    seed = root / "repos/owner/repo"
     (seed / ".venv").mkdir()
     (seed / ".venv/keep").write_text("new tracked source")
-    _git("add", "-f", ".venv/keep", cwd=seed)
-    _git("commit", "-m", "new baseline conflicts with old cache", cwd=seed)
-    _git("push", "origin", "main", cwd=seed)
+    commit_and_push(seed, "new baseline conflicts with old cache", add=("-f", ".venv/keep"))
     with pytest.raises(VcsVerificationError):
         await acquire(pool, 2, previous=binding)
     assert (repo / ".venv/keep").read_text() == "cache must survive"
@@ -596,14 +597,10 @@ async def test_reuse_refuses_baseline_that_would_overwrite_ignored_cache(tmp_pat
 @pytest.mark.parametrize("cache", ["quoted-path", "symlink-parent", "file-parent"])
 async def test_jj_reuse_preserves_cache_with_unusual_paths_or_blocking_ancestors(tmp_path, cache):
     # A later baseline may track a formerly ignored cache path, including through an ancestor.
-    root, _ = managed_seed(tmp_path)
-    seed = root / "repos/owner/repo"
+    _, _, seed, pool = seeded_pool(tmp_path, limit=1)
     (seed / ".gitignore").write_text(".venv\nbuild/\n")
-    _git("add", ".gitignore", cwd=seed)
-    _git("commit", "-m", "ignore cache files as well as directories", cwd=seed)
-    _git("push", "origin", "main", cwd=seed)
+    commit_and_push(seed, "ignore cache files as well as directories", add=(".gitignore",))
     await _jj("git", "init", "--colocate", cwd=seed, env={"PATH": os.environ["PATH"]})
-    pool = RepositoryWorkspaces(root, "worker-a", limit=1)
     binding = await acquire(pool, 1)
     repo = pool.path(binding)
     name = ' leading "quote"\nline' if cache == "quoted-path" else "keep"
@@ -623,9 +620,7 @@ async def test_jj_reuse_preserves_cache_with_unusual_paths_or_blocking_ancestors
     await release(pool, binding)
     (seed / ".venv").mkdir()
     (seed / ".venv" / name).write_text("new tracked source")
-    _git("add", "-f", f".venv/{name}", cwd=seed)
-    _git("commit", "-m", "new baseline conflicts with cache", cwd=seed)
-    _git("push", "origin", "main", cwd=seed)
+    commit_and_push(seed, "new baseline conflicts with cache", add=("-f", f".venv/{name}"))
     with pytest.raises(VcsVerificationError, match="overwrite retained cache"):
         await acquire(pool, 2, previous=binding)
     assert preserved.read_text() == "cache must survive"
@@ -636,26 +631,18 @@ async def test_jj_reuse_preserves_cache_with_unusual_paths_or_blocking_ancestors
 @pytest.mark.skipif(shutil.which("jj") is None, reason="jj is not installed")
 @pytest.mark.parametrize("colocated", [True, False])
 async def test_jj_copy_refreshes_remote_without_moving_seed_bookmarks(tmp_path, colocated):
-    root, remote = managed_seed(tmp_path)
-    seed = root / "repos/owner/repo"
+    root, remote, seed, pool = seeded_pool(tmp_path)
     publisher = tmp_path / "publisher"
     shutil.copytree(seed, publisher)
     environment = {"PATH": os.environ["PATH"]}
-    if colocated:
-        await _jj("git", "init", "--colocate", cwd=seed, env=environment)
-    else:
-        shutil.rmtree(seed)
-        await _jj("git", "clone", "--no-colocate", "-b", "main", str(remote), str(seed),
-                  cwd=root, env=environment)
-    pool = RepositoryWorkspaces(root, "worker-a", limit=2)
+    await init_jj_seed(root, remote, seed, colocated, environment)
     binding = await acquire(pool, 1)
     assert (pool.path(binding) / ".jj").is_dir()
     assert await release(pool, binding) == "released"
     state_command = ["jj", "log", "-r", "@ | main | main@origin", "--no-graph", "-T", "commit_id"]
     before = await asyncio.to_thread(subprocess.check_output, state_command, cwd=seed, env=environment)
     (publisher / "README.md").write_text("updated committed baseline\n")
-    _git("commit", "-am", "advance remote baseline", cwd=publisher)
-    _git("push", "origin", "main", cwd=publisher)
+    commit_and_push(publisher, "advance remote baseline")
     reused = await acquire(pool, 2, previous=binding)
     assert pool.path(reused) == pool.path(binding)
     assert (pool.path(reused) / "README.md").read_text() == "updated committed baseline\n"
@@ -669,16 +656,9 @@ async def test_jj_copy_refreshes_remote_without_moving_seed_bookmarks(tmp_path, 
 @pytest.mark.parametrize("colocated", [True, False])
 async def test_next_initial_cleans_stopped_jj_edits_when_reusing_directory(tmp_path, colocated):
     # Non-colocated jj has no .git checkout; Git reset alone cannot clean its working copy.
-    root, remote = managed_seed(tmp_path)
-    seed = root / "repos/owner/repo"
+    root, remote, seed, pool = seeded_pool(tmp_path, limit=1)
     environment = os.environ | {"JJ_USER": "AgentFlow Test", "JJ_EMAIL": "agentflow@example.test"}
-    if colocated:
-        await _jj("git", "init", "--colocate", cwd=seed, env=environment)
-    else:
-        shutil.rmtree(seed)
-        await _jj("git", "clone", "--no-colocate", "-b", "main", str(remote), str(seed),
-                  cwd=root, env=environment)
-    pool = RepositoryWorkspaces(root, "worker-a", limit=1)
+    await init_jj_seed(root, remote, seed, colocated, environment)
     binding = await acquire(pool, 1)
     repo = pool.path(binding)
     (repo / "README.md").write_text("committed agent work\n")
@@ -696,8 +676,7 @@ async def test_next_initial_cleans_stopped_jj_edits_when_reusing_directory(tmp_p
 async def test_cancelled_copy_waits_for_thread_and_cleans_only_owned_partial(
     tmp_path, monkeypatch, cancellations,
 ):
-    root, _ = managed_seed(tmp_path)
-    pool = RepositoryWorkspaces(root, "worker-a", limit=2)
+    root, _, _, pool = seeded_pool(tmp_path)
     entered, release = asyncio.Event(), threading.Event()
     copytree = shutil.copytree
     loop = asyncio.get_running_loop()

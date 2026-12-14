@@ -3,7 +3,6 @@
 import asyncio
 import json
 import subprocess
-from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -21,7 +20,6 @@ from app.contracts.protocol import (
 )
 from app.contracts.receipts import decode_result_inbox
 from app.controler.api import create_app
-from app.controler.workers.transport import serve_worker
 from app.controler.workflow.service import ControlService
 from app.domain.models import (
     AgentModelSettings,
@@ -36,60 +34,20 @@ from app.github import pull_requests as pr_api
 from app.github import repositories as repo_api
 from app.persistence.database import required
 from app.persistence.workers import SettingsStore, TextSetting
-from app.worker.config import WorkerSettings
 from app.worker.execution import skill
 from app.worker.execution.credentials import git_credential_environment
 from app.worker.execution.vcs import VcsVerificationError, _required_stdout
 from app.worker.runtime import WorkerRuntime
 from tests.access import AccessIssuer
+from tests.fakes import QueueConnection as QueueConnection  # noqa: PLC0414
+from tests.fakes import QueueSocket as QueueSocket  # noqa: PLC0414
+from tests.fakes import queue_pair
 from tests.github import RecordingGitHub, record_open_pull_request
 from tests.test_vcs import _git, _git_fixture
 from tests.test_worker_executor import RecordingAgent
 from tests.test_worker_workspaces import managed_seed
 from tests.test_workspace_dispatch import wait_until
-from tests.worker_fixtures import StubInference, run_worker
-
-
-class QueueSocket:
-    def __init__(self, worker_to_serve: asyncio.Queue[str], serve_to_worker: asyncio.Queue[str],
-                 worker_id: str = "worker-1"):
-        self._incoming = worker_to_serve
-        self._outgoing = serve_to_worker
-        self._headers = {
-            "x-flowtool-worker-id": worker_id,
-            "authorization": "Bearer worker-secret",
-        }
-
-    @property
-    def headers(self) -> Mapping[str, str]:
-        return self._headers
-
-    async def accept(self) -> None:
-        pass
-
-    async def close(self, code: int = 1000) -> None:
-        pass
-
-    async def send_text(self, data: str) -> None:
-        await self._outgoing.put(data)
-
-    async def receive_text(self) -> str:
-        return await self._incoming.get()
-
-
-class QueueConnection:
-    def __init__(self, worker_to_serve: asyncio.Queue[str], serve_to_worker: asyncio.Queue[str]):
-        self._outgoing = worker_to_serve
-        self._incoming = serve_to_worker
-
-    async def send(self, data: str) -> None:
-        await self._outgoing.put(data)
-
-    async def recv(self) -> str:
-        return await self._incoming.get()
-
-    async def close(self, code: int = 1000) -> None:
-        pass
+from tests.worker_fixtures import StubInference, run_worker, serve_socket, worker_settings
 
 
 @pytest.fixture
@@ -159,11 +117,9 @@ def remote_flow(store, tmp_path, monkeypatch, recording_resources, server_runtim
 
     agent = Agent()
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
-    worker = WorkerRuntime(WorkerSettings(
-        worker_id="worker-1", worker_token=SecretStr("worker-secret"),
-        serve_ws_url="wss://unused", worker_root=root,
-        allowed_coding_agents=(getattr(request, "param", "codex"),),
-    ))
+    worker = WorkerRuntime(
+        worker_settings(root, allowed_coding_agents=(getattr(request, "param", "codex"),))
+    )
     # Script coding on the shared backend instance while keeping native history reads real.
     monkeypatch.setattr(agent, "read_history", worker._agents[worker.settings.coding_agent].read_history)
     monkeypatch.setitem(worker._agents, worker.settings.coding_agent, agent)
@@ -181,14 +137,10 @@ def remote_flow(store, tmp_path, monkeypatch, recording_resources, server_runtim
 @asynccontextmanager
 async def remote_connection(server, worker):
     """Keep the existing duplex wire while sharing runtime setup with HTTP history tests."""
-    to_serve, to_worker = asyncio.Queue(), asyncio.Queue()
-    worker_id = worker.settings.worker_id
+    sock, conn = queue_pair(worker.settings.worker_id)
     tasks = [
-        asyncio.create_task(serve_worker(
-            QueueSocket(to_serve, to_worker, worker_id), worker_tokens={worker_id: "worker-secret"},
-            serve=server.serve_worker_session,
-        )),
-        asyncio.create_task(run_worker(worker, QueueConnection(to_serve, to_worker))),
+        asyncio.create_task(serve_socket(server, sock)),
+        asyncio.create_task(run_worker(worker, conn)),
     ]
     try:
         yield

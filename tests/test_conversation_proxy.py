@@ -32,9 +32,10 @@ from app.controler.workers.conversation import (
 from app.controler.workers.transport import control_ack
 from app.controler.workflow.service import ControlService
 from app.domain.models import JobKind
+from tests.fakes import Socket
 from tests.flow_fixtures import enqueue_job
-from tests.test_communication_session import Socket
 from tests.test_conversation_history import SESSION
+from tests.wire import worker_message
 from tests.workspace_fixtures import register_worker
 
 
@@ -105,11 +106,7 @@ async def answer(socket, page=None, error=None):
         page=page if page is not None or error is not None else HistoryPage(session_id=SESSION),
         error=error,
     )
-    await socket.incoming.put(
-        WorkerMessage(
-            **message_header(message.connection_epoch), control=None, payload=[response]
-        ).model_dump_json()
-    )
+    await socket.incoming.put(worker_message(response, epoch=message.connection_epoch).model_dump_json())
 
 
 @pytest.mark.parametrize("phase", ["lock", "write", "reply"])
@@ -168,26 +165,22 @@ async def test_disconnect_timeout_and_cancellation_cleanup(
 @pytest.mark.parametrize("write_complete", [False, True])
 async def test_reply_then_eof_requires_a_completed_write(history_connection, write_complete):
     # EOF must drain a received reply, but a reply cannot make a blocked write successful.
-    class ReplyingSocket(Socket):
-        async def send_text(self, raw):
-            request = parse_server_message(raw).payload[0]
-            response = ConversationResult(
-                **result_header(request.message_id),
-                method="worker.history",
-                page=HistoryPage(session_id=SESSION),
-            )
-            self.incoming.put_nowait(
-                WorkerMessage(
-                    **message_header("epoch"), control=None, payload=[response]
-                ).model_dump_json()
-            )
-            self.incoming.put_nowait(ConnectionError("EOF"))
-            if not write_complete:
-                await asyncio.Event().wait()
+    async def on_send(sock: Socket, raw: str) -> bool:
+        request = parse_server_message(raw).payload[0]
+        response = ConversationResult(
+            **result_header(request.message_id),
+            method="worker.history",
+            page=HistoryPage(session_id=SESSION),
+        )
+        sock.incoming.put_nowait(worker_message(response, epoch="epoch").model_dump_json())
+        sock.incoming.put_nowait(ConnectionError("EOF"))
+        if not write_complete:
+            await asyncio.Event().wait()
+        return True
 
     peers = Gateway()
     broker = ConversationBroker(peers)
-    await history_connection(peers, socket=ReplyingSocket())
+    await history_connection(peers, socket=Socket(on_send=on_send))
     if write_complete:
         assert (
             await asyncio.wait_for(broker.query("worker", HistoryQuery(session_id=SESSION)), 1)

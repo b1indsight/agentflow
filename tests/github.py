@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from copy import deepcopy
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
+import httpx
 from githubkit import AppAuthStrategy, GitHub
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
+from app.controler.config import ServerSettings
 from app.github import (
     Batch,
     GitHubApp,
@@ -57,8 +62,8 @@ class RecordingGitHub(GitHubApp):
     thread_replies: list[str] = Field(default_factory=list)
     resource_calls: list[dict[str, Any]] = Field(default_factory=list)
 
-    def __init__(self) -> None:
-        BaseModel.__init__(self, app_id=1)
+    def __init__(self, **extra: Any) -> None:
+        BaseModel.__init__(self, app_id=1, **extra)
         self._bot_login = "agentflow[bot]"
         self._sdk = GitHub(AppAuthStrategy(1, "unused-test-key"))
 
@@ -274,3 +279,122 @@ class RecordingReviewThread(ReviewThread):
         state.threads = [thread.model_copy(update={"resolved": True})
                          if thread.thread_id == self.thread_id else thread for thread in state.threads]
         return self.model_copy(update={"resolved": True})
+
+
+class AsyncEndpoint:
+    def __init__(self, result: Any = None, error: Exception | None = None) -> None:
+        self.result, self.error = result, error
+        self.calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+
+    async def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        self.calls.append((args, kwargs))
+        if self.error is not None:
+            raise self.error
+        return self.result
+
+
+def response(data: Any) -> SimpleNamespace:
+    return SimpleNamespace(parsed_data=data)
+
+
+def github_settings(tmp_path: Path) -> ServerSettings:
+    key = tmp_path / "app.pem"
+    key.write_text("test-private-key")
+    return ServerSettings(
+        database_url="postgresql://localhost/agentflow",
+        worker_tokens={"worker-1": SecretStr("secret")},
+        github_app_id=123, github_private_key_path=key,
+    )
+
+
+def install_client(monkeypatch: Any, factory: Any) -> None:
+    def client(installation: Installation, *, auto_retry: bool = True) -> Any:
+        return factory(installation.installation_id, auto_retry=auto_retry)
+    monkeypatch.setattr(Installation, "_client", client)
+
+
+def app_client(monkeypatch: Any, factory: Any) -> None:
+    monkeypatch.setattr(GitHubApp, "_client", lambda self, **kwargs: factory(**kwargs))
+
+
+def patch_bot_app(monkeypatch: Any, *, slug: str = "agentflow-bot", app_id: int = 123) -> AsyncEndpoint:
+    get_app = AsyncEndpoint(response(SimpleNamespace(id=app_id, slug=slug)))
+    app_client(monkeypatch, lambda **kwargs: SimpleNamespace(
+        rest=SimpleNamespace(apps=SimpleNamespace(async_get_authenticated=get_app)),
+    ))
+    return get_app
+
+
+def json_transport(handler: Callable[[httpx.Request], Any]) -> httpx.MockTransport:
+    def wrapped(request: httpx.Request) -> httpx.Response:
+        out = handler(request)
+        if isinstance(out, httpx.Response):
+            return out
+        if isinstance(out, tuple) and len(out) == 2 and isinstance(out[0], int):
+            return httpx.Response(out[0], json=out[1])
+        return httpx.Response(200, json=out)
+    return httpx.MockTransport(wrapped)
+
+
+def mock_sdk(handler: Callable[[httpx.Request], Any], *, auto_retry: Any = None, **kwargs: Any) -> GitHub:
+    return GitHub("test-token", auto_retry=auto_retry, async_transport=json_transport(handler), **kwargs)
+
+
+def patch_sdk(
+    monkeypatch: Any, handler: Callable[[httpx.Request], Any], *, auto_retry: Any = None, **kwargs: Any,
+) -> GitHub:
+    sdk = mock_sdk(handler, auto_retry=auto_retry, **kwargs)
+    install_client(monkeypatch, lambda _, **_kw: sdk)
+    return sdk
+
+
+def graphql_connection(nodes: Sequence[Any] = (), cursor: str | None = None) -> dict[str, Any]:
+    return {"nodes": list(nodes), "pageInfo": {"hasNextPage": cursor is not None, "endCursor": cursor}}
+
+
+def graphql_comment(
+    number: int | str, *, body: str = "Fix this", author: str | None = "alice",
+    bot: bool | None = None, updated_at: str = "2026-09-07T10:00:00Z",
+    reply_to: int | str | None = None, oid: str = "baseline",
+) -> dict[str, Any]:
+    is_bot = ("[bot]" in author) if (bot is None and author) else bool(bot)
+    return {
+        "fullDatabaseId": number, "id": f"C{number}", "body": body, "updatedAt": updated_at,
+        "author": {"login": author, "__typename": "Bot" if is_bot else "User"} if author else None,
+        "replyTo": {"fullDatabaseId": reply_to} if reply_to is not None else None,
+        "originalCommit": {"oid": oid},
+    }
+
+
+def graphql_thread(
+    identifier: str = "T1", comments: Sequence[Any] | None = None, cursor: str | None = None, *,
+    path: str = "app.py", pr_number: int = 17, repo: str = "owner/repo",
+    resolved: bool = False, outdated: bool = False,
+) -> dict[str, Any]:
+    return {
+        "id": identifier, "path": path, "isResolved": resolved, "isOutdated": outdated,
+        "pullRequest": {"number": pr_number, "repository": {"nameWithOwner": repo}},
+        "comments": graphql_connection(comments or (), cursor),
+    }
+
+
+def graphql_router(
+    *routes: tuple[str | Callable[[str, dict[str, Any]], bool], Any],
+    default: Any = None,
+    on_call: Callable[[str, dict[str, Any]], Any] | None = None,
+) -> Callable[[str, dict[str, Any]], Awaitable[Any]]:
+    async def graphql(query: str, variables: dict[str, Any]) -> Any:
+        if on_call is not None:
+            on_call(query, variables)
+        for match, target in routes:
+            hit = match(query, variables) if callable(match) else (match in query or match in variables)
+            if hit:
+                if isinstance(target, BaseException):
+                    raise target
+                return target(query, variables) if callable(target) else deepcopy(target)
+        if isinstance(default, BaseException):
+            raise default
+        if default is not None:
+            return default(query, variables) if callable(default) else deepcopy(default)
+        raise AssertionError(f"unexpected graphql query: {query[:60]}")
+    return graphql

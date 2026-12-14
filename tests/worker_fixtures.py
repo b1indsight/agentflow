@@ -1,48 +1,92 @@
 """Real runtime setup and scripted remote peers for focused protocol tests."""
 
+from __future__ import annotations
+
 import asyncio
+from collections.abc import AsyncIterator, Coroutine
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
 
 from pydantic import SecretStr
 
 from app.communication.session import Session
-from app.contracts.protocol import Register, message_header
+from app.contracts.protocol import RecoveryDescriptor, Register
 from app.contracts.validation import parse_worker_input
 from app.controler.workers.callbacks import ServerCallbacks
-from app.controler.workers.transport import control_ack
+from app.controler.workers.transport import control_ack, serve_worker
 from app.domain.inference_models import InferenceCapability, InferenceOutput
 from app.domain.models import WorkspaceInventory
 from app.worker.config import WorkerSettings
 from app.worker.execution.lifecycle import WorkerExecution
 from app.worker.runtime import WebSocketTransport, WorkerRuntime
-from tests.test_communication_session import Socket
+from tests.fakes import Socket
+from tests.wire import default_inventory as inventory
+from tests.wire import register_message
+
+
+class ManagedTasks(list[asyncio.Task[Any]]):
+    """Task list owned by managed_tasks(); supports unpacking and dynamic spawning."""
+
+    def spawn(self, coro: Coroutine[Any, Any, Any]) -> asyncio.Task[Any]:
+        task = asyncio.create_task(coro)
+        self.append(task)
+        return task
+
+
+@asynccontextmanager
+async def managed_tasks(*coros: Coroutine[Any, Any, Any]) -> AsyncIterator[ManagedTasks]:
+    """Start background tasks and guarantee cancellation + await on exit."""
+    tasks = ManagedTasks(asyncio.create_task(coro) for coro in coros)
+    try:
+        yield tasks
+    finally:
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def worker_settings(
+    worker_root: Path,
+    *,
+    worker_id: str = "worker-1",
+    worker_token: str | SecretStr = "worker-secret",
+    serve_ws_url: str = "wss://unused",
+    **overrides: Any,
+) -> WorkerSettings:
+    token = worker_token if isinstance(worker_token, SecretStr) else SecretStr(worker_token)
+    return WorkerSettings(
+        worker_id=worker_id,
+        worker_token=token,
+        serve_ws_url=serve_ws_url,
+        worker_root=worker_root,
+        **overrides,
+    )
 
 
 class StubInference:
     """Runtime mixin scripting only the model answer, not dispatch or result handling."""
 
+    def __init__(self, text: str = "Stub answer", fn=None):
+        self._text, self._fn = text, fn
+
     def inference_capability(self):
         return InferenceCapability(adapter_version="codex/v1")
 
     async def infer(self, task, *, coding_agent=None, model=None, effort=None):
+        if self._fn is not None:
+            return await self._fn(task, coding_agent=coding_agent, model=model, effort=effort)
         return InferenceOutput(
             request_id=task.request_id, request_digest=task.digest, adapter_version="codex/v1",
-            text="Stub answer",
+            text=self._text,
         )
-
-
-def inventory() -> list[WorkspaceInventory]:
-    """Inventory reported by scripted remote peers, never by a local WorkerRuntime."""
-    return [
-        WorkspaceInventory(workspace="b" * 32, repository=None, generation=1, flow_id=None),
-        WorkspaceInventory(workspace="a" * 32, repository="owner/repo", generation=1, flow_id=None),
-    ]
 
 
 async def worker_runtime(*, execution: WorkerExecution, worker_token="test", read_history=None):
     """Mount an execution paused at a fault boundary on a normally initialized runtime."""
-    runtime = WorkerRuntime(WorkerSettings(
-        worker_id=execution.worker_id, worker_token=SecretStr(worker_token),
-        serve_ws_url="wss://unused", worker_root=execution.state.worker_root,
+    runtime = WorkerRuntime(worker_settings(
+        execution.state.worker_root, worker_id=execution.worker_id, worker_token=worker_token,
     ))
     runtime.initialize()
     await runtime.workspaces.provision("owner/repo")
@@ -60,15 +104,38 @@ async def run_worker(runtime, connection):
     await runtime._serve_connection(WebSocketTransport(connection))
 
 
+async def serve_socket(
+    handler, socket, *, worker_id: str | None = None, token: str = "worker-secret"
+) -> None:
+    resolved = worker_id or getattr(socket, "worker_id", None) or socket.headers["x-flowtool-worker-id"]
+    await serve_worker(
+        socket, serve=handler.serve_worker_session, worker_tokens={resolved: token}
+    )
+
+
 def server_callbacks(runtime, worker_id, epoch):
     """Construct per-connection callbacks for focused preparation/evidence checks."""
     return ServerCallbacks(
-        runtime.coordinator, worker_id=worker_id,
-        register=Register(**message_header(None), control="register", payload=[],
-                          worker_id=worker_id, coding_agent="codex", workspace="b" * 32, repo_workspace_limit=2,
-                          inventory=inventory(), recoveries=[], inventory_complete=True,
-                          inference=None),
+        runtime.coordinator,
+        worker_id=worker_id,
+        register=register_message(worker_id, inventory_items=inventory()),
         session=Session(Socket(), parse=parse_worker_input, make_ack=control_ack, epoch=epoch),
         database=runtime.database,
         results=runtime.results,
     )
+
+
+def recovery_registration(store, job, recovery: RecoveryDescriptor | None) -> Register:
+    """Report the same concrete locations and binding selected by the real repository."""
+    items = []
+    for workspace in store.workers.list_workspaces(job.assigned_worker_id):
+        binding = store.flows.get_worker_execution(job.assigned_worker_id, workspace.workspace)
+        items.append(
+            WorkspaceInventory(
+                workspace=workspace.workspace,
+                repository=workspace.repository,
+                generation=workspace.generation,
+                flow_id=binding.flow_id if binding else None,
+            )
+        )
+    return register_message(job.assigned_worker_id, recovery, inventory_items=items)

@@ -24,8 +24,19 @@ from app.github import (
     ReviewThreads,
 )
 from app.github.threads import fetch_threads, list_review_threads
+from tests.github import (
+    github_settings as settings,
+)
+from tests.github import (
+    graphql_comment,
+    graphql_thread,
+    install_client,
+    response,
+)
+from tests.github import (
+    graphql_connection as connection,
+)
 from tests.review_memory import review_context
-from tests.test_github_client import install_client, response, settings
 
 
 def pr_data(head_sha="abc"):
@@ -61,26 +72,15 @@ def review_data(*, kind=ReviewItemKind.INLINE):
 
 def comment(number, *, body="Earlier question", author="reviewer", offset=-1, reply_to=None):
     observed_at = review_data()[1].created_at + timedelta(minutes=offset)
-    return {"fullDatabaseId": number, "id": f"C{number}", "body": body,
-            "updatedAt": observed_at.isoformat(),
-            "author": {"login": author, "__typename": "Bot" if "[bot]" in author else "User"}
-                      if author else None,
-            "replyTo": {"fullDatabaseId": reply_to} if reply_to else None,
-            "originalCommit": {"oid": "old-sha"}}
-
-
-def connection(rows=(), following=None):
-    return {"nodes": list(rows),
-            "pageInfo": {"hasNextPage": following is not None, "endCursor": following}}
+    return graphql_comment(number, body=body, author=author, updated_at=observed_at.isoformat(),
+                           reply_to=reply_to, oid="old-sha")
 
 
 def thread(identifier="T1", rows=None, following=None):
     if rows is None:
         rows = [comment(499), comment(500, body="Where is runtime.files used?", offset=0,
                                       reply_to=499)]
-    return {"id": identifier, "path": "app.py", "isResolved": False, "isOutdated": False,
-            "pullRequest": {"number": 17, "repository": {"nameWithOwner": "owner/repo"}},
-            "comments": connection(rows, following)}
+    return graphql_thread(identifier, rows, following)
 
 
 @pytest.fixture
@@ -145,7 +145,7 @@ async def test_unrelated_large_patch_and_discussion_do_not_block_current_questio
         return {"repository": {"pullRequest": {"reviewThreads": connection([
             thread("unrelated", [comment(1, body="大" * 50_000)], following="unread"),
             thread(),
-        ], following="unrelated-later-threads")}}}
+        ], "unrelated-later-threads")}}}
 
     client.async_graphql = graphql
     result = await build_review_context(repo, flow, batch, 17)

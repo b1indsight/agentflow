@@ -11,18 +11,13 @@ import pytest
 from app.communication.inprocess import in_process_transport_pair
 from app.contracts.protocol import (
     ExecuteRequest,
-    ExecutionIdentity,
-    Heartbeat,
     InferenceRequest,
     InferenceResult,
     PayloadValidationError,
     ProtocolError,
     Register,
     Registered,
-    Started,
     ValidationErrorResult,
-    WorkerMessage,
-    call_header,
     message_header,
     parse_server_message,
     result_header,
@@ -45,15 +40,34 @@ from app.worker.codex import CodexAgent
 from app.worker.config import WorkerSettings
 from app.worker.execution.lifecycle import WorkerProtocolError
 from app.worker.runtime import WorkerRuntime
+from tests.fakes import queue_pair
 from tests.flow_fixtures import enqueue_job
-from tests.test_remote_e2e import QueueConnection, QueueSocket
 from tests.test_remote_e2e import remote_flow as remote_flow  # noqa: PLC0414
-from tests.test_worker_client import assignment_message, registered_message
 from tests.test_worker_session import _assignment
 from tests.test_workspace_dispatch import wait_until
-from tests.worker_fixtures import inventory, run_worker
+from tests.wire import (
+    assignment_message,
+    heartbeat_message,
+    register_message,
+    registered,
+    started_item,
+    worker_message,
+)
+from tests.worker_fixtures import (
+    StubInference,
+    managed_tasks,
+    run_worker,
+    serve_socket,
+    worker_settings,
+)
 
 pytestmark = pytest.mark.usefixtures("recording_resources")
+
+
+def _patch_inference(monkeypatch, worker, fn=None, *, text="Stub answer"):
+    stub = StubInference(text=text, fn=fn)
+    monkeypatch.setattr(worker, "infer", stub.infer)
+    monkeypatch.setattr(worker, "inference_capability", stub.inference_capability)
 
 
 def request():
@@ -68,19 +82,26 @@ async def settled(store, job, state):
 
 
 @asynccontextmanager
-async def connected(server, worker):
-    outgoing, incoming = asyncio.Queue(), asyncio.Queue()
-    worker_id = worker.settings.worker_id
-    serving = asyncio.create_task(serve_worker(QueueSocket(outgoing, incoming, worker_id),
-        worker_tokens={worker_id: "worker-secret"}, serve=server.serve_worker_session))
-    working = asyncio.create_task(run_worker(worker, QueueConnection(outgoing, incoming)))
+async def connected(server, worker, *, shutdown: bool = True):
+    sock, conn = queue_pair(worker.settings.worker_id)
     try:
-        yield working, serving
+        async with managed_tasks(serve_socket(server, sock), run_worker(worker, conn)) as (serving, working):
+            yield working, serving
     finally:
-        working.cancel()
-        serving.cancel()
-        await asyncio.gather(working, serving, return_exceptions=True)
-        await asyncio.gather(*(execution.shutdown() for execution in worker.executions.values()))
+        if shutdown:
+            await asyncio.gather(*(execution.shutdown() for execution in worker.executions.values()))
+
+
+@asynccontextmanager
+async def raw_inference_worker(server):
+    sock, conn = queue_pair()
+    async with managed_tasks(serve_socket(server, sock)) as (serving,):
+        reg = register_message(inference=InferenceCapability(adapter_version="codex/v1"))
+        await conn.outgoing.put(reg.model_dump_json())
+        async with asyncio.timeout(3):
+            while not isinstance(ack := parse_server_message(await conn.incoming.get()), Registered):
+                pass
+        yield conn.outgoing, conn.incoming, ack.connection_epoch, serving
 
 
 async def test_pending_ask_result_honors_retry_after_and_resumes_coding(store, remote_flow, monkeypatch):
@@ -90,18 +111,9 @@ async def test_pending_ask_result_honors_retry_after_and_resumes_coding(store, r
         GitHubErrorKind.RATE_LIMITED, "get_ref", status_code=429, retry_after="600",
     ))
     monkeypatch.setattr(repo_api, "fetch_ref", limited)
-    outgoing, incoming = asyncio.Queue(), asyncio.Queue()
-    worker_id = worker.settings.worker_id
-    serving = asyncio.create_task(serve_worker(QueueSocket(outgoing, incoming, worker_id),
-        worker_tokens={worker_id: "worker-secret"}, serve=server.serve_worker_session))
-    working = asyncio.create_task(run_worker(worker, QueueConnection(outgoing, incoming)))
-    try:
+    async with connected(server, worker, shutdown=False):
         await wait_until(lambda: any(job.kind is JobKind.ASK and job.verify_next_at is not None
                                      for job in store.jobs.list_jobs(flow.id)))
-    finally:
-        working.cancel()
-        serving.cancel()
-        await asyncio.gather(working, serving, return_exceptions=True)
     naming = required(store.jobs.get_job(store.flows.get_flow(flow.id).title_job_id))
     assert naming.result_applied_at is None
     assert naming.verify_next_at >= naming.result_received_at + timedelta(seconds=600)
@@ -159,24 +171,18 @@ async def test_inference_cleanup_keeps_its_slot_without_blocking_coding(store, r
 
     monkeypatch.setattr(agent, "start", delayed_coding)
 
-    class Inference:
-        def inference_capability(self):
-            return InferenceCapability(adapter_version="codex/v1")
+    async def infer(task, **_):
+        infer_entered.set()
+        try:
+            await infer_release.wait()
+            return InferenceOutput(request_id=task.request_id, request_digest=task.digest,
+                                   text="Summary", adapter_version="codex/v1")
+        finally:
+            infer_cleaning.set()
+            await cleanup_release.wait()
+            infer_closed.set()
 
-        async def infer(self, task, *, coding_agent=None, model=None, effort=None):
-            infer_entered.set()
-            try:
-                await infer_release.wait()
-                return InferenceOutput(request_id=task.request_id, request_digest=task.digest,
-                                       text="Summary", adapter_version="codex/v1")
-            finally:
-                infer_cleaning.set()
-                await cleanup_release.wait()
-                infer_closed.set()
-
-    inference = Inference()
-    monkeypatch.setattr(worker, "infer", inference.infer)
-    monkeypatch.setattr(worker, "inference_capability", inference.inference_capability)
+    _patch_inference(monkeypatch, worker, infer)
     async with connected(server, worker) as (working, serving):
         try:
             await asyncio.wait_for(coding_entered.wait(), 3)
@@ -216,24 +222,11 @@ async def test_local_mini_and_repo_free_worker_share_dispatch_and_results(
         await release.wait()
         return CodingExecutionResult(None, "Local answer", 0, model=self.model)
 
-    class Remote:
-        def inference_capability(self):
-            return InferenceCapability(adapter_version="codex/v1")
-
-        async def infer(self, task, *, coding_agent=None, model=None, effort=None):
-            return InferenceOutput(request_id=task.request_id, request_digest=task.digest,
-                                   text="Remote answer", adapter_version="codex/v1")
-
     server = server_runtime(settings={"judge_model": "openai:test", "judge_api_key": "fake"})
     monkeypatch.setattr(BubCodingAgent, "_run", local_completion)
     monkeypatch.setattr(type(server.github), "fetch_installations", AsyncMock(return_value=Batch()))
-    worker = WorkerRuntime(WorkerSettings(
-        worker_id="worker-1", worker_token="worker-secret", serve_ws_url="wss://unused",
-        worker_root=tmp_path / "worker", execute=False,
-    ))
-    inference = Remote()
-    monkeypatch.setattr(worker, "infer", inference.infer)
-    monkeypatch.setattr(worker, "inference_capability", inference.inference_capability)
+    worker = WorkerRuntime(worker_settings(tmp_path / "worker", execute=False))
+    _patch_inference(monkeypatch, worker, text="Remote answer")
     server.startup()
     flow = store.flows.create_flow("owner/repo", 7, 42) if flow_bound else None
     flow_id = flow.id if flow is not None else None
@@ -294,7 +287,7 @@ async def test_infer_only_worker_advertises_its_agent_and_refuses_coding(tmp_pat
         register = Register.model_validate_json(await host.receive_text())
         assert register.worker_id == "inference-2" and register.inference.adapter_version == agent.adapter_version
         assert not register.execute and register.coding_agent is None
-        await host.send_text(registered_message().model_dump_json())
+        await host.send_text(registered().model_dump_json())
         await host.send_text(assignment_message(_assignment()).model_dump_json())
     assert not list(tmp_path.iterdir())
 
@@ -399,24 +392,12 @@ async def test_completed_inference_heartbeat_skips_renewal_but_dispatches_payloa
     store, wrong_token, server_runtime,
 ):
     # A queued heartbeat can follow its result, even after another slot starts work.
-    outgoing, incoming = asyncio.Queue(), asyncio.Queue()
     flow = store.flows.create_flow("owner/repo", 8, 42)
     from tests.github import RecordingGitHub
 
     github = RecordingGitHub()
     github.refs = {}
     server = server_runtime(github=github)
-    serving = asyncio.create_task(serve_worker(QueueSocket(outgoing, incoming),
-        worker_tokens={"worker-1": "worker-secret"}, serve=server.serve_worker_session))
-
-    async def next_call(model):
-        async with asyncio.timeout(3):
-            while True:
-                message = parse_server_message(await incoming.get())
-                assert not isinstance(message, ProtocolError)
-                for item in message.payload:
-                    if isinstance(item, model):
-                        return item
 
     def answer(call):
         return InferenceResult(**result_header(call.message_id), method="worker.infer",
@@ -427,30 +408,28 @@ async def test_completed_inference_heartbeat_skips_renewal_but_dispatches_payloa
                     if call.arguments.output_schema is not None else "Answer",
                 adapter_version="codex/v1"))
 
-    await outgoing.put(Register(**message_header(None), control="register", payload=[],
-        worker_id="worker-1", coding_agent="codex", recoveries=[], workspace="b" * 32, repo_workspace_limit=2,
-        inventory=inventory(), inventory_complete=True,
-        inference=InferenceCapability(adapter_version="codex/v1")).model_dump_json())
-    try:
-        async with asyncio.timeout(3):
-            while not isinstance(registered := parse_server_message(await incoming.get()), Registered):
-                pass
-        epoch = registered.connection_epoch
+    async with raw_inference_worker(server) as (outgoing, incoming, epoch, serving):
+        async def next_call(model):
+            async with asyncio.timeout(3):
+                while True:
+                    message = parse_server_message(await incoming.get())
+                    assert not isinstance(message, ProtocolError)
+                    for item in message.payload:
+                        if isinstance(item, model):
+                            return item
+
         first = store.inference.enqueue_inference(request())
         server.gateway.wake_all()
         first_call = await next_call(InferenceRequest)
-        await outgoing.put(WorkerMessage(**message_header(epoch), control=None,
-                                         payload=[answer(first_call)]).model_dump_json())
+        await outgoing.put(worker_message(answer(first_call), epoch=epoch).model_dump_json())
         await settled(store, first, JobState.DONE)
 
         coding = enqueue_job(store, flow.id, JobKind.INITIAL)
         server.gateway.wake_all()
         call = await next_call(ExecuteRequest)
-        await outgoing.put(WorkerMessage(**message_header(epoch), control=None, payload=[
-            Started(**call_header(), method="server.execution_started",
-                    arguments=ExecutionIdentity(job_id=coding.id,
-                        assignment_token=call.arguments.assignment_token)),
-        ]).model_dump_json())
+        await outgoing.put(worker_message(
+            started_item(coding.id, call.arguments.assignment_token), epoch=epoch,
+        ).model_dump_json())
         await wait_until(lambda: store.jobs.get_job(coding.id).started_at is not None)
 
         second = store.inference.enqueue_inference(request())
@@ -461,17 +440,16 @@ async def test_completed_inference_heartbeat_skips_renewal_but_dispatches_payloa
         session = server.gateway.get("worker-1").session
         deadline = session.receive_deadline
         saved_inference = store.jobs.get_job(second.id)
-        await outgoing.put(Heartbeat(**message_header(epoch), control="heartbeat", payload=[],
-            job_id=second.id, assignment_token=second_call.assignment_token).model_dump_json())
+        await outgoing.put(heartbeat_message(epoch, second.id, second_call.assignment_token).model_dump_json())
         await wait_until(lambda: session.receive_deadline != deadline)
         assert session.receive_deadline > deadline
         assert store.jobs.get_job(second.id).heartbeat_at > saved_inference.heartbeat_at
         assert store.jobs.get_job(coding.id) == saved_coding
 
-        heartbeat = Heartbeat(**message_header(epoch),
-            control="heartbeat", job_id=first.id,
-            assignment_token="wrong-token" if wrong_token else first_call.assignment_token,
-            payload=[answer(second_call)])
+        heartbeat = heartbeat_message(
+            epoch, first.id, "wrong-token" if wrong_token else first_call.assignment_token,
+            answer(second_call),
+        )
         await outgoing.put(heartbeat.model_dump_json())
         if wrong_token:
             await asyncio.wait_for(asyncio.shield(serving), 3)
@@ -482,9 +460,6 @@ async def test_completed_inference_heartbeat_skips_renewal_but_dispatches_payloa
             assert not serving.done()
             assert store.jobs.get_job(first.id) == saved_first
             assert store.jobs.get_job(coding.id) == saved_coding
-    finally:
-        serving.cancel()
-        await asyncio.gather(serving, return_exceptions=True)
 
 
 @pytest.mark.parametrize("defect", ["malformed_reply", "rejected_request"])
@@ -493,18 +468,9 @@ async def test_invalid_inference_exchange_fails_its_slot_and_keeps_the_connectio
 ):
     # The InferenceRequest's own reply receiver records the failure; without it a malformed
     # answer or a worker rejection would wait for the provider deadline instead.
-    outgoing, incoming = asyncio.Queue(), asyncio.Queue()
     server = server_runtime()
-    serving = asyncio.create_task(serve_worker(QueueSocket(outgoing, incoming),
-        worker_tokens={"worker-1": "worker-secret"}, serve=server.serve_worker_session))
-    await outgoing.put(Register(**message_header(None), control="register", payload=[],
-        worker_id="worker-1", coding_agent="codex", recoveries=[], workspace="b" * 32, repo_workspace_limit=2,
-        inventory=inventory(), inventory_complete=True,
-        inference=InferenceCapability(adapter_version="codex/v1")).model_dump_json())
-    try:
+    async with raw_inference_worker(server) as (outgoing, incoming, epoch, serving):
         async with asyncio.timeout(3):
-            while not isinstance(registered := parse_server_message(await incoming.get()), Registered):
-                pass
             job = store.inference.enqueue_inference(request())
             server.gateway.wake_all()
             while not isinstance(
@@ -525,16 +491,13 @@ async def test_invalid_inference_exchange_fails_its_slot_and_keeps_the_connectio
                                              message="message payload failed validation"),
             ).model_dump(mode="json")
         await outgoing.put(json.dumps(
-            {**message_header(registered.connection_epoch), "control": None, "payload": [item]}
+            {**message_header(epoch), "control": None, "payload": [item]}
         ))
         async with asyncio.timeout(3):
             while not (failures := required(store.jobs.get_job(job.id)).inference.failures):
                 await asyncio.sleep(.01)
         assert [failure.code for failure in failures] == ["invalid_response"]
         assert not serving.done()
-    finally:
-        serving.cancel()
-        await asyncio.gather(serving, return_exceptions=True)
 
 
 async def test_slow_coding_dispatch_keeps_inference_live(store, remote_flow, monkeypatch):
@@ -555,19 +518,13 @@ async def test_slow_coding_dispatch_keeps_inference_live(store, remote_flow, mon
 
     monkeypatch.setattr(server.coordinator, "_assignment_secret", delayed_sign)
 
-    class Inference:
-        def inference_capability(self):
-            return InferenceCapability(adapter_version="codex/v1")
+    async def infer(task, **_):
+        inferring.set()
+        await infer_release.wait()
+        return InferenceOutput(request_id=task.request_id, request_digest=task.digest,
+                               text="Answer during preparation", adapter_version="codex/v1")
 
-        async def infer(self, task, *, coding_agent=None, model=None, effort=None):
-            inferring.set()
-            await infer_release.wait()
-            return InferenceOutput(request_id=task.request_id, request_digest=task.digest,
-                                   text="Answer during preparation", adapter_version="codex/v1")
-
-    inference = Inference()
-    monkeypatch.setattr(worker, "infer", inference.infer)
-    monkeypatch.setattr(worker, "inference_capability", inference.inference_capability)
+    _patch_inference(monkeypatch, worker, infer)
     async with connected(server, worker) as (working, serving):
         await asyncio.wait_for(preparing.wait(), 3)
         coding, = [j for j in store.jobs.list_jobs(flow.id) if j.kind is JobKind.CODING]
@@ -596,8 +553,6 @@ async def test_slow_coding_dispatch_keeps_inference_live(store, remote_flow, mon
 async def test_utility_model_settings_apply_to_worker_inference_independently_of_coding_models(
     store, tmp_path, server_runtime, monkeypatch,
 ):
-    from pydantic import SecretStr
-
     from app.domain.models import AgentModelSettings, CodingBackend
     from app.persistence.workers import SettingsStore
 
@@ -620,10 +575,9 @@ async def test_utility_model_settings_apply_to_worker_inference_independently_of
     seen: list[tuple[str, str | None, str | None, str | None]] = []
 
     def make_worker(worker_id: str, allowed: tuple[CodingBackend, ...], *, execute: bool = True) -> WorkerRuntime:
-        runtime = WorkerRuntime(WorkerSettings(
-            worker_id=worker_id, worker_token=SecretStr("worker-secret"), serve_ws_url="wss://unused",
-            worker_root=tmp_path / worker_id, execute=execute, allowed_coding_agents=allowed,
-            trusted_host_execution=True, execution_isolation="container",
+        runtime = WorkerRuntime(worker_settings(
+            tmp_path / worker_id, worker_id=worker_id, execute=execute,
+            allowed_coding_agents=allowed, trusted_host_execution=True, execution_isolation="container",
         ))
         runtime.initialize()
 
