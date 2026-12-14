@@ -6,14 +6,12 @@ import hashlib
 import io
 import json
 import os
-import threading
 from collections.abc import Callable
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import BinaryIO
 
 import ijson
-from pydantic import ValidationError
 
 from app.contracts.conversation import (
     ConversationContent,
@@ -24,8 +22,8 @@ from app.contracts.conversation import (
 )
 from app.contracts.files import MAX_FILE_BASE64, MAX_FILE_BYTES, FileFailure
 from app.contracts.input_images import decode_image
-from app.contracts.protocol.execution import CodexUsage, TokenUsage, UsageWindow
 from app.domain.models import AgentModelSettings
+from app.worker.agents.codex.rollout import CodexRollouts
 from app.worker.agents.history_file import (
     MAX_LINE,
     MAX_LOCAL_FILES,
@@ -253,49 +251,6 @@ def _content_blocks(blocks: list) -> tuple[str, bool]:
     return "\n".join(parts), unsupported
 
 
-def _latest_usage(file: BinaryIO) -> CodexUsage | None:
-    """Read only complete rows in a bounded tail of a verified rollout."""
-    end = file.seek(0, os.SEEK_END)
-    file.seek(max(0, end - MAX_SCAN))
-    tail = file.read(MAX_SCAN)
-    # Search backwards without allocating every row. Require both newline boundaries.
-    tokens = None
-    windows: list[UsageWindow] = []
-    stop = tail.rfind(b"\n")
-    while stop > 0:
-        start = tail.rfind(b"\n", 0, stop)
-        if start < 0:
-            break
-        begin, end = start + 1, stop
-        stop = start
-        if end - begin > MAX_LINE or tail.find(b'"token_count"', begin, end) < 0:
-            continue
-        raw = tail[begin:end]
-        try:
-            row = json.loads(raw)
-            payload = row["payload"]
-            if row["type"] != "event_msg" or payload["type"] != "token_count":
-                continue
-        except (ValueError, KeyError, TypeError, RecursionError):
-            continue
-        info = payload.get("info")
-        if tokens is None and isinstance(info, dict):
-            try:
-                tokens = TokenUsage.model_validate(info.get("total_token_usage"), extra="ignore")
-            except ValidationError:
-                pass
-        limits = payload.get("rate_limits")
-        if not windows and isinstance(limits, dict) and limits.get("limit_id") in (None, "codex"):
-            for name in ("primary", "secondary"):
-                try:
-                    windows.append(UsageWindow.model_validate(limits.get(name), extra="ignore"))
-                except ValidationError:
-                    continue
-        if windows and tokens:
-            break
-    return CodexUsage(windows=windows, tokens=tokens) if windows or tokens else None
-
-
 class CodexHistory:
     """Read only explicit session IDs under the same CODEX_HOME used by Codex exec.
 
@@ -305,68 +260,24 @@ class CodexHistory:
     explicit placeholders. Each page scans at most 8 MiB of complete lines.
     """
 
-    def __init__(self, root: Path | None = None, *, history_files: Path | None = None) -> None:
-        self.root = (root or Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex")))).resolve()
+    def __init__(self, rollouts: CodexRollouts, *, history_files: Path | None = None) -> None:
+        self._rollouts = rollouts
         self.history_files = history_files.absolute() if history_files is not None else None
-        self._reads = threading.BoundedSemaphore(2)
 
     def query(self, query: HistoryQuery) -> HistoryPage:
         """Read one validated session query without blocking the event loop's caller."""
-        # Hold the permit in the thread: cancelling to_thread cannot stop file I/O.
-        if not self._reads.acquire(blocking=False):
-            raise ConversationFailure("query_busy")
-        try:
-            return self._read(query)
-        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
-            raise ConversationFailure("history_unreadable") from exc
-        finally:
-            self._reads.release()
-
-    def usage(self, session_id: str) -> CodexUsage | None:
-        """Sample only the verified rollout of the just-finished coding session."""
-        if not self._reads.acquire(blocking=False):
-            return None
-        try:
-            path = self._path(session_id)
-            if path is None:
-                return None
-            with open_history_file(self.root, path) as file:
-                self._read_metadata(file, session_id)
-                return _latest_usage(file)
-        finally:
-            self._reads.release()
-
-    def _path(self, session_id: str) -> Path | None:
-        # Prefer the active copy during archival; opening validates the candidate.
-        count = 0
-        for directory in (self.root / "sessions", self.root / "archived_sessions"):
-            if not directory.exists():
-                continue
-            if directory.is_symlink():
-                # followlinks=False does not protect the walk's starting directory.
-                raise ConversationFailure("history_unreadable")
-            for parent, dirs, names in os.walk(directory, followlinks=False, onerror=self._walk_error):
-                count += len(dirs) + len(names)
-                if count > 50000:
-                    raise ConversationFailure("history_limit")
-                for name in names:
-                    if not name.startswith("rollout-") or not name.endswith(".jsonl"):
-                        continue
-                    if name[-42:-6] != session_id:
-                        continue
-                    return Path(parent) / name
-        return None
-
-    @staticmethod
-    def _walk_error(error: OSError) -> None:
-        raise error
+        with self._rollouts.reader():
+            try:
+                return self._read(query)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+                raise ConversationFailure("history_unreadable") from exc
 
     def working_directory(self, session_id: str) -> Path:
-        path = self._path(session_id)
+        path = self._rollouts.path(session_id)
         if path is None:
             raise FileFailure("file_not_found")
-        with open_history_file(self.root, path) as file:
-            _, payload = self._read_metadata(file, session_id)
+        with open_history_file(self._rollouts.root, path) as file:
+            _, payload = self._rollouts.read_metadata(file, session_id)
         cwd = payload.get("cwd")
         if not isinstance(cwd, str) or not Path(cwd).is_absolute():
             raise FileFailure("file_unreadable")
@@ -374,11 +285,11 @@ class CodexHistory:
 
     def initial_model_settings(self, session_id: str) -> AgentModelSettings | None:
         """Read the actual first turn, including for sessions created before model pinning."""
-        path = self._path(session_id)
+        path = self._rollouts.path(session_id)
         if path is None:
             return None
-        with open_history_file(self.root, path) as file:
-            self._read_metadata(file, session_id)
+        with open_history_file(self._rollouts.root, path) as file:
+            self._rollouts.read_metadata(file, session_id)
             # The first turn can follow a large tool catalog. Bound the whole prefix
             # independently of transcript length and ignore incomplete final records.
             while (remaining := MAX_SCAN - file.tell()) > 0:
@@ -395,27 +306,14 @@ class CodexHistory:
                     break
         return None
 
-    @staticmethod
-    def _read_metadata(file: BinaryIO, session_id: str) -> tuple[bytes, dict]:
-        raw = file.readline(MAX_LINE + 1)
-        if len(raw) > MAX_LINE or not raw.endswith(b"\n"):
-            raise ConversationFailure("history_unreadable")
-        meta = json.loads(raw)
-        if not isinstance(meta, dict) or meta.get("type") != "session_meta":
-            raise ConversationFailure("history_unreadable")
-        payload = meta.get("payload")
-        if not isinstance(payload, dict) or payload.get("id") != session_id:
-            raise ConversationFailure("history_unreadable")
-        return raw, payload
-
     def _read(self, query: HistoryQuery) -> HistoryPage:
         """Locate the source, validate its position, and read one bounded page."""
-        path = self._path(query.session_id)
+        path = self._rollouts.path(query.session_id)
         if path is None:
             if query.cursor is not None:
                 raise ConversationFailure("cursor_invalid")
             return HistoryPage(session_id=query.session_id, status="not_found")
-        with open_history_file(self.root, path) as file:
+        with open_history_file(self._rollouts.root, path) as file:
             identity = self._seek_history(file, query)
             return self._read_page(file, query, identity)
 
@@ -427,7 +325,7 @@ class CodexHistory:
         # Report a stale cursor before parsing metadata, even if the file was emptied.
         if previous_identity is not None and offset > file_stat.st_size:
             raise ConversationFailure("cursor_invalid")
-        meta_line, _ = CodexHistory._read_metadata(file, query.session_id)
+        meta_line, _ = CodexRollouts.read_metadata(file, query.session_id)
         identity = f"{file_stat.st_dev}:{file_stat.st_ino}:{hashlib.sha256(meta_line).hexdigest()}"
         if previous_identity is None:
             return identity

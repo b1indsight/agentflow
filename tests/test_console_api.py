@@ -18,7 +18,7 @@ from pydantic import ValidationError
 from starlette.testclient import TestClient
 
 from app.contracts.console import ArchiveRequest, ResumeRequest
-from app.contracts.protocol.execution import CodexUsage, TokenUsage, UsageWindow
+from app.contracts.protocol.execution import AgentUsage, TokenUsage, UsageWindow
 from app.controler.console.events import REPLAY_LIMIT, FlowEventStream
 from app.controler.console.sync import ConsoleSynchronizer
 from app.controler.http.api import create_app
@@ -446,7 +446,7 @@ async def test_usage_stream_keeps_attempt_totals_separate_when_worker_quota_is_u
         for attempt, count in [(7, 10), (8, 20), (7, 30)]:
             tokens = TokenUsage(input_tokens=count, cached_input_tokens=0, output_tokens=0,
                                 reasoning_output_tokens=0, total_tokens=count)
-            server.on_codex_usage("w", attempt, CodexUsage(windows=[window], tokens=tokens))
+            server.on_codex_usage("w", attempt, AgentUsage(windows=[window], tokens=tokens))
             update = json.loads((await anext(stream)).split("data: ")[1])
             assert update["attempt_id"] == attempt
             assert update["tokens"]["total_tokens"] == count

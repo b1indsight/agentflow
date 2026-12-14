@@ -347,7 +347,7 @@ class TokenUsage(ProtocolModel):
     total_tokens: TokenCount
 
 
-class CodexUsage(ProtocolModel):
+class AgentUsage(ProtocolModel):
     windows: list[UsageWindow] = Field(default_factory=list, max_length=2)
     tokens: TokenUsage | None = None
 
@@ -359,7 +359,7 @@ class ExecuteResult(ToolResult):
     job_id: int
     assignment_token: str
     # Display-only metadata stays outside terminal() and its durable digest.
-    codex_usage: CodexUsage | None = Field(default=None, exclude_if=lambda v: v is None)
+    codex_usage: AgentUsage | None = Field(default=None, exclude_if=lambda v: v is None)
     result: ExecutionResult | None = None
     error: str | None = None
 

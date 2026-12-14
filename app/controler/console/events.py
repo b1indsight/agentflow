@@ -9,7 +9,7 @@ from itertools import pairwise
 from time import time, time_ns
 from uuid import uuid4
 
-from app.contracts.protocol.execution import CodexUsage
+from app.contracts.protocol.execution import AgentUsage
 from app.domain.models import Flow, Job, JobState
 from app.plugins.hookspecs import hookimpl
 
@@ -57,12 +57,12 @@ class FlowEventStream:
                           state=state, status=self._status(flow) if flow is not None else None)
 
     @hookimpl
-    def on_codex_usage(self, worker_id: str, attempt_id: int, usage: CodexUsage) -> None:
+    def on_codex_usage(self, worker_id: str, attempt_id: int, usage: AgentUsage) -> None:
         """Share quota across the worker but isolate session totals by attempt."""
         with suppress(RuntimeError):
             self._loop.call_soon_threadsafe(self._update_usage, worker_id, attempt_id, usage)
 
-    def _update_usage(self, worker_id: str, attempt_id: int, usage: CodexUsage) -> None:
+    def _update_usage(self, worker_id: str, attempt_id: int, usage: AgentUsage) -> None:
         snapshot = [window.model_dump() for window in usage.windows if window.resets_at > time()]
         update: dict[str, object] = {"worker_id": worker_id}
         if snapshot and snapshot != self._codex_usage.get(worker_id):

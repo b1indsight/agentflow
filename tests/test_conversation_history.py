@@ -10,6 +10,7 @@ from app.contracts.turn_content import render_turn_message
 from app.worker.agents.amp import AmpCodingAgent, AmpProcessResult
 from app.worker.agents.codex import CodexAgent
 from app.worker.agents.codex import history as codex_history
+from app.worker.agents.codex.rollout import CodexRollouts
 
 SESSION = "019eac3b-a60c-7a93-a442-3718f660fc8c"
 AMP_SESSION = "T-019eac3b-a60c-7a93-a442-3718f660fc8c"
@@ -50,45 +51,6 @@ def rollout(root: Path, records: list[dict], *, cwd: Path | None = None) -> Path
 def message(role: str, text: str) -> dict:
     return {"type": "response_item", "payload": {"type": "message", "role": role,
             "content": [{"type": "input_text" if role == "user" else "output_text", "text": text}]}}
-
-
-def test_usage_reads_latest_complete_quota_without_conversation_content(tmp_path, monkeypatch):
-    # A live rollout may end halfway through a new snapshot, after unrelated quota records.
-    def snapshot(percent, limit="codex"):
-        return {"type": "event_msg", "payload": {"type": "token_count", "rate_limits": {
-            "limit_id": limit, "primary": {"used_percent": percent, "window_minutes": 300,
-                                            "resets_at": 1900000000, "private": "secret"},
-            "secondary": {"used_percent": 101, "window_minutes": 10080, "resets_at": 1900000000},
-        }}}
-
-    path = rollout(tmp_path, [message("user", "private"), snapshot(5), snapshot(0), snapshot(9, "other")])
-    with path.open("a") as file:
-        file.write('{"rate_limits":' + "[" * 2000 + "]" * 2000 + "}\n")
-        file.write(json.dumps(snapshot(42)))
-    usage = codex_agent(tmp_path, monkeypatch).read_codex_usage(SESSION)
-    assert usage and usage.tokens is None
-    assert [window.model_dump() for window in usage.windows] == [
-        {"used_percent": 0, "window_minutes": 300, "resets_at": 1900000000},
-    ]
-
-
-@pytest.mark.parametrize("with_limits", [True, False])
-def test_usage_reads_session_totals_independently_of_quota(tmp_path, monkeypatch, with_limits):
-    totals = {"input_tokens": 100, "cached_input_tokens": 90, "output_tokens": 20,
-              "reasoning_output_tokens": 5, "total_tokens": 120}
-
-    def event(**fields):
-        return {"type": "event_msg", "payload": {"type": "token_count", **fields}}
-
-    rows = [event(info={"total_token_usage": {**totals, "private": "secret"}}),
-            event(info={"total_token_usage": {**totals, "total_tokens": -1}, "last_token_usage": {**totals, "total_tokens": 1}})]
-    if with_limits:
-        rows.append(event(rate_limits={"primary": {"used_percent": 30, "window_minutes": 300,
-                                                   "resets_at": 1900000000}}))
-    rollout(tmp_path, rows)
-    usage = codex_agent(tmp_path, monkeypatch).read_codex_usage(SESSION)
-    assert usage and usage.tokens and usage.tokens.model_dump() == totals
-    assert bool(usage.windows) == with_limits
 
 
 def test_history_roles_tools_pagination_and_live_tail(tmp_path: Path, monkeypatch) -> None:
@@ -457,7 +419,7 @@ def test_history_refuses_special_files_and_racing_directory_symlink(tmp_path: Pa
     outside.mkdir()
     (outside / "data").write_text("private")
     (root / "link").symlink_to(outside, target_is_directory=True)
-    monkeypatch.setattr(codex_history.CodexHistory, "_path", lambda *_args: root / "link" / "data")
+    monkeypatch.setattr(CodexRollouts, "path", lambda *_args: root / "link" / "data")
     with pytest.raises(ConversationFailure, match="history_unreadable"):
         reader.read_history(HistoryQuery(session_id=SESSION))
 

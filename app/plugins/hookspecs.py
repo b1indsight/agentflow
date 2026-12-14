@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pluggy
 
-from app.contracts.protocol.execution import CodexUsage
+from app.contracts.protocol.execution import AgentUsage
 from app.domain.models import Flow, Job, JobState
 
 hookspec = pluggy.HookspecMarker("agentflow")
@@ -21,7 +21,7 @@ class FlowHooks:
         """A known Job finished; include the resulting Flow when the caller has it."""
 
     @hookspec
-    def on_codex_usage(self, worker_id: str, attempt_id: int, usage: CodexUsage) -> None:
+    def on_codex_usage(self, worker_id: str, attempt_id: int, usage: AgentUsage) -> None:
         """A worker submitted a coding result with session totals or account quota."""
 
     @hookspec

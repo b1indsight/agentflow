@@ -47,6 +47,9 @@ class RecordingAgent(CodingAgent):
     async def discover_models(self) -> list:
         return []
 
+    def read_usage(self, session_id: str) -> None:
+        return None
+
     def read_history(self, query: HistoryQuery) -> HistoryPage:
         """The scripted coding agent has no native history records."""
         return HistoryPage(session_id=query.session_id, status="not_found")
@@ -171,18 +174,20 @@ async def test_successful_exit_with_invalid_turn_output_fails_verification(
     assert "invalid coding output" in result.last_message
 
 
-async def test_quota_read_failure_preserves_coding_result(tmp_path, initial_workspace, monkeypatch):
-    # A rollout can disappear during archival after the agent's work has already succeeded.
+async def test_selected_agent_usage_failure_preserves_coding_result(tmp_path, initial_workspace, monkeypatch):
     journal, pool = initial_workspace
-    agent = RecordingAgent()
+    journal.assignment.task.coding_agent = "amp"
+    selected = RecordingAgent()
+    selected.backend = "amp"
     sample = Mock(side_effect=FileNotFoundError())
-    monkeypatch.setattr(agent, "read_codex_usage", sample, raising=False)
-    executor = WorkerExecutor(tmp_path, agent, worker_id="worker-1", state=journal, workspaces=pool)
+    monkeypatch.setattr(selected, "read_usage", sample)
+    executor = WorkerExecutor(tmp_path, RecordingAgent(), worker_id="worker-1", state=journal,
+                              workspaces=pool, allowed_agents={"amp": selected})
     result = CodingResult(session_id="session-1", last_message="done", exit_code=0)
     monkeypatch.setattr(executor, "_code", AsyncMock(return_value=result))
     assert await executor.execute(journal.assignment.task, tool_caller=RecordingToolCaller()) is result
     sample.assert_called_once_with("session-1")
-    assert not journal.codex_usage
+    assert not journal.agent_usage
 
 
 async def test_selected_cli_unavailable_does_not_fall_back_to_default(tmp_path, initial_workspace):

@@ -109,6 +109,9 @@ class AgyAgent(CliCodingAgent):
     display_name = "Agy"
     trusted_host_requirement = "agy trusted-host execution"
 
+    def read_usage(self, session_id: str) -> None:
+        return None
+
     def read_history(self, query: HistoryQuery) -> HistoryPage:
         return read_agy_history(query)
 

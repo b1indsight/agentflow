@@ -13,7 +13,7 @@ import pytest
 from pydantic import SecretStr
 
 from app.contracts.protocol.execution import (
-    CodexUsage,
+    AgentUsage,
     ExecuteRequest,
     StopExecution,
     TokenUsage,
@@ -172,9 +172,9 @@ async def test_coding_completion_pushes_quota_without_persisting_it(store, remot
 
     def sample(session_id):
         sessions.append(session_id)
-        return CodexUsage(windows=[window], tokens=tokens)
+        return AgentUsage(windows=[window], tokens=tokens)
 
-    monkeypatch.setattr(agent, "read_codex_usage", sample, raising=False)
+    monkeypatch.setattr(agent, "read_usage", sample)
     async with asyncio.timeout(15), aclosing(events.frames(expires)) as stream:
         assert "event: ready" in await anext(stream)
         async with remote_connection(server, worker):
