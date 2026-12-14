@@ -6,6 +6,7 @@ import itertools
 import json
 import os
 import re
+import runpy
 import subprocess
 import sys
 from pathlib import Path
@@ -355,6 +356,17 @@ def invoke_image_update(monkeypatch, tmp_path):
 
     invoke.module = module
     return invoke
+
+
+def test_snapshot_across_updater_versions(store, monkeypatch):
+    # Old host scripts import records, while old live images lack database.required.
+    from app.persistence.records import required
+
+    monkeypatch.delattr("app.persistence.database.required")
+    monkeypatch.setenv("AGENTFLOW_DATABASE_URL", store.database_url)
+    monkeypatch.setenv("AGENTFLOW_WORKER_TOKENS", '{"test":"test-token"}')
+    snapshot = runpy.run_path(str(TOOLS / "column-check.py"))["snapshot"]()
+    assert required(snapshot["columns"])
 
 
 @pytest.mark.parametrize("apply", [False, True])

@@ -59,6 +59,16 @@ Server 更新不设置全局 pause/resume，不等待通信 activity、Worker �
   历史类型漂移、破坏性数据转换及移除仍被使用的 Worker 消息等不在保证范围，仍需作者
   单独安排升级；没有自动数据库回滚或无人值守恢复。
 
+### 跨版本快照导入失败
+
+更新器在**当前运行的 Server Pod** 中执行主机上的 `column-check.py --snapshot`。
+跨越 [#313](https://github.com/b1indsight/agentflow/pull/313) 更新时，旧脚本在已移除
+`app.persistence.records` 的镜像里会报 `ModuleNotFoundError`，#313 的脚本在更早的镜像里
+会因无法从 `app.persistence.database` 导入 `required` 而报 `ImportError`。
+如果确认是这两种情况，先按下节替换主机上的三个脚本，使用快照查询不再导入 `required`
+的版本，再恢复监听并按下文用原 run ID 和 attempt 重试失败事件。仅重新构建候选镜像
+无法修复当前 Pod 中的导入错误。
+
 ## 复制部署脚本与首次接入
 
 以下由操作者在目标主机执行，本轮没有配置真实服务。准备既有 Python 3.12+ 环境中的
