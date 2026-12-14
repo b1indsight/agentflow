@@ -50,16 +50,16 @@ from app.github import (
 )
 from app.github import repositories as repo_api
 from app.persistence.activity import ActivityStore
-from app.worker.execution import vcs
 from app.worker.execution.executor import WorkerExecutor
-from app.worker.execution.vcs import (
+from app.worker.state.execution import ExecutionState
+from app.worker.workspace import vcs
+from app.worker.workspace.vcs import (
     VcsVerificationError,
     local_commit,
     prepare_pr_context,
     verify_revision_outcome,
 )
-from app.worker.execution.workspaces import RepositoryWorkspaces
-from app.worker.state.execution import ExecutionState
+from app.worker.workspace.workspaces import RepositoryWorkspaces
 from tests.flow_fixtures import sql_all, sql_exec
 from tests.github import NATIVE_PULL_REQUEST_REFETCH
 from tests.review_memory import judge_decision

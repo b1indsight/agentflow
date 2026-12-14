@@ -16,15 +16,15 @@ from loguru import logger
 from pydantic import AliasChoices, AliasPath, BaseModel, Field, TypeAdapter
 
 from app.contracts.protocol import SkillRepositorySource
-from app.worker.execution.credentials import repository_credential_environment
-from app.worker.execution.vcs import (
+from app.worker.state.database import KeyValue, transaction, write_private_record
+from app.worker.workspace.credentials import repository_credential_environment
+from app.worker.workspace.vcs import (
     VcsVerificationError,
     _required_stdout,
     _run,
     _vcs_environment,
     filesystem_operation,
 )
-from app.worker.state.database import KeyValue, transaction, write_private_record
 
 SkillName = Annotated[str, Field(pattern=r"^[a-z0-9]+(-[a-z0-9]+)*$", max_length=64)]
 SKILL_LINKS = TypeAdapter(dict[SkillName, str])

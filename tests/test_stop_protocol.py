@@ -42,9 +42,9 @@ from app.github import GitHubError, GitHubErrorKind
 from app.github import pull_requests as pr_api
 from app.persistence.database import required
 from app.worker.execution.lifecycle import WorkerExecution, WorkerProtocolError
-from app.worker.execution.vcs import _run
 from app.worker.runtime import WorkerRuntime
 from app.worker.state.execution import ExecutionState
+from app.worker.workspace.vcs import _run
 from tests.fakes import (
     QueueConnection,
     QueueSocket,

@@ -2,7 +2,8 @@ from pathlib import Path
 
 import pytest
 
-from app.worker.execution.skill import (
+from app.worker.state.database import KeyValue
+from app.worker.workspace.skill import (
     SkillLinks,
     clear_skill_links,
     link_always_on_skills,
@@ -10,8 +11,7 @@ from app.worker.execution.skill import (
     list_optional_skills,
     skill_link_dirs,
 )
-from app.worker.execution.vcs import VcsVerificationError, _required_stdout
-from app.worker.state.database import KeyValue
+from app.worker.workspace.vcs import VcsVerificationError, _required_stdout
 from tests.test_vcs import _git_fixture
 
 

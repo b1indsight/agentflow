@@ -14,6 +14,8 @@ from pydantic import SecretStr
 
 from app.contracts.input_images import decode_image, image_ref
 from app.domain.models import CodingExecutionContext, PushCapability
+from app.worker.errors import VcsVerificationError
+from app.worker.state.inventory import validate_repository
 
 # A resumed session may echo a previous turn's token. Keep exact redactions in task memory only.
 push_redactions: ContextVar[set[SecretStr] | None] = ContextVar("push_redactions", default=None)
@@ -61,9 +63,6 @@ def agent_environment(
 
 def require_gh(capability: PushCapability, repository: str, path: str | None = None) -> str:
     """Validate the capability and resolve the real executable before changing PATH."""
-    from app.worker.execution.vcs import VcsVerificationError
-    from app.worker.state.inventory import validate_repository
-
     validate_repository(repository)
     if (capability.repository != repository or not capability.token.get_secret_value().strip()
             or capability.expires_at.tzinfo is None

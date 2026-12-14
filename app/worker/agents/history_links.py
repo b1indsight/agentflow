@@ -13,9 +13,9 @@ from mdit_py_plugins.footnote import footnote_plugin
 
 from app.contracts.conversation import HistoryPage
 from app.contracts.files import FileFailure
-from app.worker.amp import AmpAttachment
-from app.worker.execution.history_file import MAX_LOCAL_FILES, LocalFileItem
-from app.worker.execution.prompts import revision_markdown_parts
+from app.worker.agents.amp import AmpAttachment
+from app.worker.agents.history_file import MAX_LOCAL_FILES, LocalFileItem
+from app.worker.workspace.prompts import revision_markdown_parts
 
 MAX_LINKED_PAGE_BYTES = 256 * 1024
 

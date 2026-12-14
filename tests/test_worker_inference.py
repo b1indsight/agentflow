@@ -35,8 +35,8 @@ from app.domain.models import CodingExecutionResult, JobKind, JobState, utcnow
 from app.github import Batch, GitHubError, GitHubErrorKind
 from app.github import repositories as repo_api
 from app.persistence.database import required
-from app.worker.bub import BubCodingAgent
-from app.worker.codex import CodexAgent
+from app.worker.agents.bub import BubCodingAgent
+from app.worker.agents.codex import CodexAgent
 from app.worker.config import WorkerSettings
 from app.worker.execution.lifecycle import WorkerProtocolError
 from app.worker.runtime import WorkerRuntime

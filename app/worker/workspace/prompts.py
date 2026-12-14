@@ -16,7 +16,7 @@ from app.contracts.turn_content import (
     _context_text,
 )
 from app.domain.delivery_models import DeliveryReceipt
-from app.worker.execution.vcs import VcsExecutionContext
+from app.worker.workspace.vcs import VcsExecutionContext
 
 # 硬约束：codex 只碰本地 VCS，不碰 GitHub API（平面边界 §3）
 _HARD_CONSTRAINTS = (

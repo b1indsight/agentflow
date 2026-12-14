@@ -5,9 +5,9 @@ import httpx
 import pytest
 
 from app.contracts.protocol import PROTOCOL_VERSION
-from app.controler.api import create_app
+from app.controler.http.api import create_app
 from app.persistence.database import required
-from app.worker.amp import AmpCodingAgent, AmpProcessResult
+from app.worker.agents.amp import AmpCodingAgent, AmpProcessResult
 from tests.access import AccessIssuer
 from tests.test_conversation_history import SESSION, message, rollout
 from tests.test_remote_e2e import remote_connection

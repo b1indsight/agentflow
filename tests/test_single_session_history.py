@@ -9,7 +9,7 @@ from app.contracts.protocol import ExecutionStopped
 from app.controler.workers.conversation import ConversationService
 from app.controler.workflow.service import ControlService
 from app.persistence.database import required
-from app.worker.codex import history as codex_history
+from app.worker.agents.codex import history as codex_history
 from tests.test_conversation_history import SESSION, codex_agent, message, rollout
 from tests.workspace_fixtures import register_worker
 

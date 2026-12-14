@@ -67,13 +67,13 @@ Control 默认每五分钟复查评审中 PR 的当前提交。安装时可额�
 
 ## A.4 Webhook 校验
 
-[HTTP 入口](../../app/controler/api.py)对**原始字节**计算 HMAC-SHA256，用 `compare_digest` 比较 `X-Hub-Signature-256`。先限体积、再验签，最后检查 delivery ID、事件名和 JSON 对象。超长返回 413，签名错返回 401，非法格式返回 400。相同投递可去重，同一 ID 的内容冲突返回 409，收件数据库不可用返回 503。[GitHub 验签规范](https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries)
+[HTTP 入口](../../app/controler/http/api.py)对**原始字节**计算 HMAC-SHA256，用 `compare_digest` 比较 `X-Hub-Signature-256`。先限体积、再验签，最后检查 delivery ID、事件名和 JSON 对象。超长返回 413，签名错返回 401，非法格式返回 400。相同投递可去重，同一 ID 的内容冲突返回 409，收件数据库不可用返回 503。[GitHub 验签规范](https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries)
 
 **202 只确认收件。** 收件箱先持久化投递，消费者再领取，在同一数据库事务里路由事件、记录控制台观察、完成收件记录；事务提交后才唤醒 worker。进程中途崩溃，下一次领取可以接手，旧领取者不能确认新的领取。消费者也会过滤 bot 自己发表的评论，即使验签成功也不会再次启动评审。运维操作见[查看与重试投递](../operations/webhook-inbox.md)。
 
 例如，给 `owner/repo#7` 加标签后，若 GitHub 再次投递同一事件，可以沿两个调用点判断该由谁重试：
 
-1. [HTTP 入口](../../app/controler/api.py#L244-L253)经 [ServerRuntime.receive_webhook](../../app/controler/runtime.py#L300-L302) 调用 [WebhookStore.receive](../../app/persistence/webhooks.py#L38-L61)，传的是 **delivery ID**、事件类型、解析后的对象和**原始字节**的 SHA-256。正常返回没有 Flow ID：新收件已提交，或同一投递早已收下。重复请求不会重置处理进度。
+1. [HTTP 入口](../../app/controler/http/api.py#L244-L253)经 [ServerRuntime.receive_webhook](../../app/controler/runtime.py#L300-L302) 调用 [WebhookStore.receive](../../app/persistence/webhooks.py#L38-L61)，传的是 **delivery ID**、事件类型、解析后的对象和**原始字节**的 SHA-256。正常返回没有 Flow ID：新收件已提交，或同一投递早已收下。重复请求不会重置处理进度。
 2. [WebhookConsumer.sweep](../../app/controler/events/webhooks.py#L53-L109) 调用 [WebhookStore.claim](../../app/persistence/webhooks.py#L63-L95)，拿到带领取凭据的 `Webhook`；`None` 表示此刻没有可领的投递。消费者在业务事务中用 `lock(item)` 核验领取权，再调用 `EventRouter.dispatch`；`complete(item)` 成功才能连同业务修改提交。处理失败由消费者调用 [WebhookStore.fail](../../app/persistence/webhooks.py#L97-L107) 安排退避或标记 `blocked`。已提交后即使唤醒失败，也由周期扫描接手，无须重新加标签。
 
 入口保存原始摘要有一个具体后果：`{"action":"labeled"}` 与 `{ "action": "labeled" }` 解析后字段相同，签名和摘要的输入字节却不同。假定两次请求各自通过验签，事件名和 delivery ID 相同，第一份已经收件，第二份会遇到内容冲突。原样重送才是重复投递。代理转发请求时若先解码再生成 JSON，即使只多一个空格，也可能在摘要检查之前就因签名不匹配收到 401。

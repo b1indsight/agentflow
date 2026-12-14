@@ -35,7 +35,7 @@ from app.contracts.console import ConsoleFailure
 from app.contracts.conversation import ConversationFailure, ConversationPage
 from app.contracts.files import FileFailure
 from app.controler.config import ServerSettings
-from app.controler.console.api import router as console_router
+from app.controler.http.console import router as console_router
 from app.controler.runtime import ServerRuntime
 from app.controler.workers.transport import serve_worker
 from app.controler.workflow.service import FlowReadOnly
@@ -132,7 +132,7 @@ def create_app(runtime: ServerRuntime | None = None) -> FastAPI:
     @application.get("/console/{asset:path}", dependencies=[Depends(_require_owner)], include_in_schema=False)
     async def console_static(asset: str) -> Response:
         # Authenticate before filesystem access and conditional responses; no unprotected mount.
-        directory = FilePath(__file__).parent / "console_static"
+        directory = FilePath(__file__).resolve().parent.parent / "console_static"
         path = (directory / (asset or "index.html")).resolve()
         if not path.is_relative_to(directory.resolve()) or not path.is_file():
             raise HTTPException(503 if not asset else 404, "console_assets_unavailable" if not asset else "asset_not_found")

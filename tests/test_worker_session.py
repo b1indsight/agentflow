@@ -23,9 +23,9 @@ from app.domain.delivery_models import DeliveryReceipt, PreparedDelivery
 from app.domain.models import JobState, PushCapability, VcsKind, WorkspaceBinding
 from app.worker.execution.executor import WorkerExecutor
 from app.worker.execution.lifecycle import WorkerExecution, WorkerProtocolError
-from app.worker.execution.vcs import VcsOutcome
 from app.worker.state.database import transaction
 from app.worker.state.execution import ExecutionState, ExecutionStateError
+from app.worker.workspace.vcs import VcsOutcome
 from tests.worker_storage import journal_json
 
 

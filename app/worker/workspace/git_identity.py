@@ -3,8 +3,8 @@
 import os
 from pathlib import Path
 
-from app.worker.execution.credentials import inherited_agent_environment
-from app.worker.execution.vcs import VcsVerificationError, _run
+from app.worker.workspace.credentials import inherited_agent_environment
+from app.worker.workspace.vcs import VcsVerificationError, _run
 
 _HOOK = '''#!/bin/sh
 set -e

@@ -109,7 +109,7 @@ Judge 交回的结构化判定 [`TriageVerdict`](../../app/domain/models.py) 包
 
 无反馈任务也返回摘要及两个空的逐项结果列表。未报告的意见继续待处理。control 拒绝未知 ID、重复引用及互相冲突的处理结果。附带的问题可以随交付展示。若 agent 调用等待工具，当前 job 结束，开放 PR 保留，用户回复后继续同一会话。
 
-回答问题时，worker 比较会话前后的本地提交，control 确认原 PR 仍开放。改码时，worker 只读取远端基线，保留工作区内尚未完成的修改，由 agent 决定怎样整合远端。上次交付为 A、同事推送 B 时，本轮可以交付 B 或它的后代 C。只有 C 表示分支相对轮首有新提交。每轮都审核结果；有待处理意见时保留反馈，全部处理且产生新提交时按既有策略请求复审。[提交核验](../../app/worker/execution/vcs.py) · [结果处理](../../app/controler/workflow/revisions.py)
+回答问题时，worker 比较会话前后的本地提交，control 确认原 PR 仍开放。改码时，worker 只读取远端基线，保留工作区内尚未完成的修改，由 agent 决定怎样整合远端。上次交付为 A、同事推送 B 时，本轮可以交付 B 或它的后代 C。只有 C 表示分支相对轮首有新提交。每轮都审核结果；有待处理意见时保留反馈，全部处理且产生新提交时按既有策略请求复审。[提交核验](../../app/worker/workspace/vcs.py) · [结果处理](../../app/controler/workflow/revisions.py)
 
 ### 回复到哪里，什么时候能解决线程
 

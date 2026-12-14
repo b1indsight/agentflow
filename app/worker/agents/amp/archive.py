@@ -18,8 +18,8 @@ from app.contracts.protocol import (
     message_header,
     result_header,
 )
-from app.worker.amp import AmpCodingAgent
-from app.worker.execution.lifecycle import WorkerProtocolError
+from app.worker.agents.amp import AmpCodingAgent
+from app.worker.errors import WorkerProtocolError
 
 
 class AmpThreadArchives:

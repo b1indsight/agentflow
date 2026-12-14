@@ -30,7 +30,7 @@ from app.contracts.protocol import (
     result_header,
     terminal_id,
 )
-from app.controler.api import create_app
+from app.controler.http.api import create_app
 from app.controler.runtime import ServerRuntime
 from app.domain.models import CodingOutput, DeliveryState, FlowState, JobState, VcsKind
 from app.github import Batch

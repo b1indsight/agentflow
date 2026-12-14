@@ -24,7 +24,6 @@ from app.domain.models import (
     JobKind,
     JobState,
 )
-from app.domain.project_models import ProjectStatus
 from app.github import (
     GitHubApp,
     GitHubError,
@@ -36,6 +35,7 @@ from app.github import (
     ProjectItemsPage,
     ProjectTarget,
 )
+from app.github.projects import ProjectStatus
 from app.persistence.activity import ActivityStore
 from app.persistence.store import Store
 from tests.flow_fixtures import enqueue_job, sql_exec, sql_one

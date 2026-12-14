@@ -26,15 +26,15 @@ from app.contracts.protocol import (
 from app.domain.inference_models import InferenceError, InferenceMessage, InferenceTask
 from app.domain.models import CodingExecutionResult
 from app.persistence.session_archives import SessionArchiveStore
-from app.worker.agy import AgyAgent
-from app.worker.amp import AmpCodingAgent
-from app.worker.codex import CodexAgent
+from app.worker.agents.agy import AgyAgent
+from app.worker.agents.amp import AmpCodingAgent
+from app.worker.agents.codex import CodexAgent
+from app.worker.agents.permissions import FULL_ACCESS
 from app.worker.config import WorkerSettings
 from app.worker.execution.lifecycle import WorkerProtocolError
-from app.worker.execution.permissions import FULL_ACCESS
-from app.worker.execution.vcs import _run
 from app.worker.runtime import _CONTROL_ENVIRONMENT_KEYS, WorkerRootLock, WorkerRuntime
 from app.worker.state.database import KeyValue
+from app.worker.workspace.vcs import _run
 from tests.fakes import QueueConnection, ScriptedConnection, StubExecutor
 from tests.test_remote_e2e import remote_connection
 from tests.test_worker_session import _assignment

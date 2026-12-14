@@ -26,7 +26,7 @@ from app.contracts.conversation import (
     HistoryPage,
     HistoryQuery,
 )
-from app.worker.execution.history_file import MAX_PAGE, fit_history_item
+from app.worker.agents.history_file import MAX_PAGE, fit_history_item
 from app.worker.state.database import write_private_record
 
 MAX_RECOVERY = 64 * 1024 * 1024

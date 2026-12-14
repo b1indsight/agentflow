@@ -5,7 +5,7 @@ from fastapi.testclient import TestClient
 
 import app.controler.runtime as runtime_module
 import app.worker.health as worker_health
-from app.controler.api import create_app
+from app.controler.http.api import create_app
 from app.github import Batch
 from app.persistence import database
 from app.persistence.database import database_ready

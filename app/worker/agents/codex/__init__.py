@@ -19,8 +19,7 @@ from app.domain.models import (
     CodingExecutionResult,
     SessionUnavailable,
 )
-from app.worker.codex.history import CodexHistory
-from app.worker.coding_agent import (
+from app.worker.agents.base import (
     AgentPrompt,
     CliCodingAgent,
     cli_prompt,
@@ -28,16 +27,17 @@ from app.worker.coding_agent import (
     redact_execution_result,
     resolve_session_file,
 )
-from app.worker.execution.cli_process import run_cli_process
-from app.worker.execution.credentials import (
+from app.worker.agents.cli_process import run_cli_process
+from app.worker.agents.codex.history import CodexHistory
+from app.worker.agents.model_catalog import read_model_catalog
+from app.worker.agents.permissions import FULL_ACCESS, PermissionProfile
+from app.worker.state.database import FileLinks
+from app.worker.workspace.credentials import (
     agent_environment,
     credential_values,
     github_environment,
     write_images,
 )
-from app.worker.execution.permissions import FULL_ACCESS, PermissionProfile
-from app.worker.model_catalog import read_model_catalog
-from app.worker.state.database import FileLinks
 
 CODEX_BIN = "codex"
 

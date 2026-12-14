@@ -8,7 +8,7 @@ from typing import BinaryIO
 from pydantic import Field
 
 from app.contracts.conversation import ConversationFailure, HistoryItem
-from app.worker.execution.prompts import history_text
+from app.worker.workspace.prompts import history_text
 
 MAX_LINE = 256 * 1024
 MAX_SCAN = 8 * 1024 * 1024

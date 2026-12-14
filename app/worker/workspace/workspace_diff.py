@@ -10,7 +10,7 @@ from pathlib import Path
 import anyio
 
 from app.domain.models import MAX_WORKSPACE_DIFF_BYTES, WorkspaceDiff
-from app.worker.execution.vcs import VcsVerificationError, _required_stdout, _vcs_environment
+from app.worker.workspace.vcs import VcsVerificationError, _required_stdout, _vcs_environment
 
 
 def _change_counts(patch: bytearray) -> WorkspaceDiff:

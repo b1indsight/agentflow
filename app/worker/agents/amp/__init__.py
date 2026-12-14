@@ -29,28 +29,28 @@ from app.contracts.conversation import (
 )
 from app.contracts.files import MAX_FILE_BYTES, FileFailure
 from app.domain.models import CodingExecutionContext, CodingExecutionResult
-from app.worker.amp.history import MAX_RECOVERY, AmpTranscript, Capture
-from app.worker.coding_agent import (
+from app.worker.agents.amp.history import MAX_RECOVERY, AmpTranscript, Capture
+from app.worker.agents.base import (
     AgentPrompt,
     CliCodingAgent,
     cli_prompt,
     mcp_endpoint,
     redact_execution_result,
 )
-from app.worker.execution.cli_process import ProcessResult as AmpProcessResult
-from app.worker.execution.cli_process import run_cli_process
-from app.worker.execution.credentials import (
+from app.worker.agents.cli_process import ProcessResult as AmpProcessResult
+from app.worker.agents.cli_process import run_cli_process
+from app.worker.agents.model_catalog import read_model_catalog
+from app.worker.agents.permissions import FULL_ACCESS, PermissionProfile
+from app.worker.state.database import FileLinks
+from app.worker.workspace.credentials import (
     agent_environment,
     credential_values,
     github_environment,
     redact_agent_text,
     write_images,
 )
-from app.worker.execution.git_identity import disables_amp_coauthor
-from app.worker.execution.permissions import FULL_ACCESS, PermissionProfile
-from app.worker.execution.prompts import add_backend_instructions
-from app.worker.model_catalog import read_model_catalog
-from app.worker.state.database import FileLinks
+from app.worker.workspace.git_identity import disables_amp_coauthor
+from app.worker.workspace.prompts import add_backend_instructions
 
 _SESSION_ID = TypeAdapter(SessionId)
 AMP_BIN = "amp"

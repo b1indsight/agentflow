@@ -18,20 +18,6 @@ from uuid import uuid4
 from app.contracts.protocol import ProvisionError
 from app.domain.branches import validate_base_branch
 from app.domain.models import PushCapability, WorkspaceBinding, WorkspaceDiff, WorkspaceInventory
-from app.worker.execution.git_identity import configure_git_identity
-from app.worker.execution.skill import SkillLinks, SkillSnapshots, clear_skill_links
-from app.worker.execution.vcs import (
-    VcsVerificationError,
-    _required_stdout,
-    align_repository,
-    clean_repository,
-    ensure_seed,
-    filesystem_operation,
-    require_idle_repository,
-    require_repository,
-    worktree_registered,
-)
-from app.worker.execution.workspace_diff import workspace_diff
 from app.worker.state.database import (
     INFERENCE,
     POOL_ROOT,
@@ -47,6 +33,20 @@ from app.worker.state.inventory import (
     WorkspaceSlot,
     validate_repository,
 )
+from app.worker.workspace.git_identity import configure_git_identity
+from app.worker.workspace.skill import SkillLinks, SkillSnapshots, clear_skill_links
+from app.worker.workspace.vcs import (
+    VcsVerificationError,
+    _required_stdout,
+    align_repository,
+    clean_repository,
+    ensure_seed,
+    filesystem_operation,
+    require_idle_repository,
+    require_repository,
+    worktree_registered,
+)
+from app.worker.workspace.workspace_diff import workspace_diff
 
 Cleanup = Literal["released", "removed", "already_absent"]
 

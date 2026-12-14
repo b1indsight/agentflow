@@ -13,7 +13,7 @@ from typing import cast
 import pytest
 
 from app.domain.models import VcsKind
-from app.worker.execution.vcs import (
+from app.worker.workspace.vcs import (
     VcsExecutionContext,
     VcsOutcome,
     VcsVerificationError,
@@ -123,7 +123,7 @@ async def test_remote_verification_uses_only_current_push_token(monkeypatch, tmp
         assert environment["GIT_CONFIG_GLOBAL"] == os.devnull
         return 0, "abc refs/heads/flow/1\n", ""
 
-    monkeypatch.setattr("app.worker.execution.vcs._run", run)
+    monkeypatch.setattr("app.worker.workspace.vcs._run", run)
     assert await _remote_sha(
         "https://github.com/owner/repo.git", "flow/1", capability("fresh-push-secret"),
     ) == "abc"
@@ -189,7 +189,7 @@ async def test_pushed_outcome_discovers_the_single_backend(monkeypatch) -> None:
             return expected
         raise VcsVerificationError("discovery", "jj unavailable")
 
-    monkeypatch.setattr("app.worker.execution.vcs.verify_vcs_outcome", fake_verify)
+    monkeypatch.setattr("app.worker.workspace.vcs.verify_vcs_outcome", fake_verify)
 
     assert await verify_pushed_outcome(cast(VcsExecutionContext, object())) == expected
 

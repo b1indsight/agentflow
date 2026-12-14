@@ -13,14 +13,14 @@ from urllib.parse import unquote, urlsplit
 
 from app.contracts.conversation import ConversationFailure, HistoryItem, HistoryPage, HistoryQuery
 from app.contracts.files import FileFailure
-from app.worker.execution.credentials import credential_values, redact_agent_text
-from app.worker.execution.history_file import (
+from app.worker.agents.history_file import (
     MAX_LINE,
     MAX_PAGE,
     MAX_SCAN,
     fit_history_item,
     open_history_file,
 )
+from app.worker.workspace.credentials import credential_values, redact_agent_text
 
 # Other native steps can contain model context, summaries or internal instructions.
 _TOOL_STEPS = {

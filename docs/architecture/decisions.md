@@ -10,7 +10,7 @@
 
 工作端负责改代码和推分支；控制端持有 GitHub App 身份，负责创建 PR。若工作端刚推送就断开连接，仅凭分支存在，控制端无法知道这是最终交付，还是编码者打算继续修改的中间提交。首轮因此要求明确选择：申请开 PR，或者留言请求人来决定。搜索同仓库任务是只读操作，不代表完成了上述任一种交付。
 
-1. **工作端证明推了什么。** 编码者只给 `open_pr` 标题和正文。[`WorkerMCP._dispatch`](../../app/worker/transport/mcp.py#L166-L186) 调 [`verify_pushed_outcome`](../../app/worker/execution/vcs.py#L319-L352)，从本次工作区核验 Git 或 jj 的分支、提交和远端 ref；没有通过的后端，或两个后端给出不同结果，就不发请求。通过后生成 `call_id`，连同核验结果发送 `flow.open_pr`。
+1. **工作端证明推了什么。** 编码者只给 `open_pr` 标题和正文。[`WorkerMCP._dispatch`](../../app/worker/execution/mcp.py#L166-L186) 调 [`verify_pushed_outcome`](../../app/worker/workspace/vcs.py#L319-L352)，从本次工作区核验 Git 或 jj 的分支、提交和远端 ref；没有通过的后端，或两个后端给出不同结果，就不发请求。通过后生成 `call_id`，连同核验结果发送 `flow.open_pr`。
 2. **控制端只确认本次开工的交付意图。** [`on_tool`](../../app/controler/workers/flow.py#L62-L76) 检查 Job 与 Flow，带上连接的 worker ID 和 epoch 调 `FlowToolService.execute`。[`_open_pr`](../../app/controler/workflow/tools.py#L109-L168) 还核对 assignment token、当前 INITIAL Job 和 Attempt、未释放的绑定及交付分支。[同一调用已有回执就返回](../../app/controler/workflow/tools.py#L183-L202)；首次准备则读 GitHub ref，若 SHA 相同才在锁内复核执行权和交付版本，把 `opening`、标题、正文、head SHA 与工具回执一起提交。核验中被取消或换了连接，不能提交这次准备。此时拿到的 `prepared` 回执还没有 PR 号。见[保存回执的事务](../../app/controler/workflow/tools.py#L211-L266)。
 3. **终态通过核验，才有创建 PR 的计划。** [`ResultApplication._prepare` 调 `initial_plan`](../../app/controler/workflow/results.py#L353-L367)。[`initial_plan`](../../app/controler/workflow/initial.py#L24-L77) 要求成功退出且有会话；[`initial_delivery_mismatch`](../../app/controler/workflow/initial.py#L80-L127) 将最终结果的 Attempt、分支、SHA、调用 ID 和回执与持久记录比对。对不上就记录失败，不授权创建。通过才由[外部操作执行器](../../app/controler/workflow/effects.py#L392-L415)按 head 查 PR，找不到且尚未派发才发创建请求。
 
@@ -28,7 +28,7 @@
 
 **控制端 → GitHub。** [恢复循环](../../app/controler/runtime.py#L253-L258)从未应用的持久结果继续。[`ResultApplication._apply`](../../app/controler/workflow/results.py#L220-L232)先在事务内保存计划并核对结果摘要，事务外才调用 `ResultEffects.run`。以评论为例，[`_execute`](../../app/controler/workflow/effects.py#L363-L391)先按稳定标记查找已有评论；尚未派发才经 [`_dispatch`](../../app/controler/workflow/effects.py#L224-L285)复核当前工作并写派发标记，然后发送。若评论已发但回信丢了，找到评论就用其 ID 补回执；已有派发记录却查不到时，保持 `ResultPending`，人的重试也不会再发一遍。见[补回执](../../tests/test_result_recovery.py#L292-L323)和[结果未知时不重发](../../tests/test_result_recovery.py#L401-L418)两种测试。
 
-两端都没有终态时，不能把重传换成重新执行命令。只有证明未启动的任务才可能在租约到期后重排；可能已执行的任务超过恢复期限会受阻，见[恢复判定](../../app/domain/recovery_policy.py#L61-L77)。另一个容易误读的超时是编码器的[空闲计时](../../app/worker/execution/idle.py#L7)：[Codex 等待 I/O 时](../../app/worker/codex/__init__.py#L266)限制的是连续无输出时间，不是整项工作的总时长。
+两端都没有终态时，不能把重传换成重新执行命令。只有证明未启动的任务才可能在租约到期后重排；可能已执行的任务超过恢复期限会受阻，见[恢复判定](../../app/domain/recovery_policy.py#L61-L77)。另一个容易误读的超时是编码器的[空闲计时](../../app/worker/execution/idle.py#L7)：[Codex 等待 I/O 时](../../app/worker/agents/codex/__init__.py#L266)限制的是连续无输出时间，不是整项工作的总时长。
 
 **同样是评论没出现，为什么有时可以再发？** 关键在上一次请求的结局。假设修订 Job 已交回结果，控制端计划在 Issue 留一条评论。下表的输入都发生在这一步，编码者不需要重新改代码。
 
@@ -48,7 +48,7 @@
 
 **停止证据和结果决定能否交还目录。** [worker 回执处理](../../app/controler/workers/callbacks.py#L625-L656)调用 [`StopStore.confirm`](../../app/persistence/stops.py#L119-L178)。它核对原请求、worker、epoch、Flow、Job、token；首次确认还要匹配原绑定和工作区代次。进程退出的证据可先入库，有待应用结果或未确认的相关副作用则仍不完成确认。对已归档任务，[`try_archive` 调 `release_flow_execution`](../../app/persistence/flows.py#L394-L404)；[释放事务](../../app/persistence/flows.py#L356-L392)检查该代次槽位空闲、无未确认停止及悬而未决的执行或操作，才写 `released_at` 并把代次加一。绑定未释放时，[重新开工会被拒绝](../../app/controler/workflow/service.py#L191-L212)。见[归档无需等 worker](../../tests/test_merge.py#L141)、[未证明退出不可解锁](../../tests/test_archive_recovery.py#L128)和[续办走查](../feature-walkthroughs/continuation.md)。
 
-目录归属解决的是调度冲突，并不提供操作系统级的隔离。工作端使用限时、限仓库的推送授权，不接收 App 私钥；更新 skill 仓库使用独立的只读授权。Codex 和 Amp 当前拒绝受限的执行配置，运行者仍需用专用账户、容器或虚拟机保护控制端机密。不要把两项工作分配到不同路径就视为可以安全接入不互信的租户。详见[凭据注入](../../app/worker/execution/credentials.py)、[执行权限](../../app/worker/execution/permissions.py)和[部署说明](../deployment/README.md)。
+目录归属解决的是调度冲突，并不提供操作系统级的隔离。工作端使用限时、限仓库的推送授权，不接收 App 私钥；更新 skill 仓库使用独立的只读授权。Codex 和 Amp 当前拒绝受限的执行配置，运行者仍需用专用账户、容器或虚拟机保护控制端机密。不要把两项工作分配到不同路径就视为可以安全接入不互信的租户。详见[凭据注入](../../app/worker/workspace/credentials.py)、[执行权限](../../app/worker/agents/permissions.py)和[部署说明](../deployment/README.md)。
 
 **例：合并时 worker 已掉线。** 输入是属于当前交付的合并事件，原工作区还绑在失联机器上。控制端先按 PR 身份认领事件，再结束业务；它还能收到描述同一合并的另一份通知。上述归档测试检查到归档历史只有一条，记录合并归档的 Job 也只有一个，没有分配给 worker。重新读取原执行记录，绑定与处理前相同，仍有待确认的停止请求。换成原本就没有绑定的 Flow，同样能成功归档，但不会凭空产生一个要等待的执行器。两种输入在看板上都已经结束，只有前一种仍需追踪旧机器。
 

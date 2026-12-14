@@ -19,15 +19,8 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from app.domain.models import PushCapability, VcsKind
-from app.worker.execution.credentials import git_credential_environment
-
-
-class VcsVerificationError(RuntimeError):
-    """A stable VCS completion-stage failure suitable for an INITIAL result."""
-
-    def __init__(self, stage: str, message: str) -> None:
-        super().__init__(message)
-        self.stage = stage
+from app.worker.errors import VcsVerificationError
+from app.worker.workspace.credentials import git_credential_environment
 
 
 class PendingLocalWork(VcsVerificationError):

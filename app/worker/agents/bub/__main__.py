@@ -14,7 +14,7 @@ from loguru import logger
 
 from app.domain.inference_models import MAX_INPUT_BYTES, InferenceFailure
 from app.domain.json import strict_json
-from app.worker.bub import Completion
+from app.worker.agents.bub import Completion
 
 # Keep all SDK imports and diagnostics off the result channel.
 with contextlib.redirect_stdout(sys.stderr):

@@ -29,8 +29,8 @@ from app.contracts.protocol import (
     message_header,
     result_header,
 )
-from app.worker.execution.lifecycle import PendingToolCall, WorkerExecution, WorkerProtocolError
-from app.worker.execution.vcs import VcsVerificationError
+from app.worker.errors import VcsVerificationError, WorkerProtocolError
+from app.worker.execution.lifecycle import PendingToolCall, WorkerExecution
 
 if TYPE_CHECKING:
     from app.worker.runtime import WorkerRuntime

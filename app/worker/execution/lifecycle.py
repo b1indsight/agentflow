@@ -31,13 +31,10 @@ from app.contracts.protocol import (
 )
 from app.domain.delivery_models import DeliveryReceipt
 from app.domain.models import JobState
+from app.worker.errors import WorkerProtocolError
 from app.worker.execution.executor import WorkerExecutor
-from app.worker.execution.vcs import VcsOutcome
 from app.worker.state.execution import ExecutionState
-
-
-class WorkerProtocolError(RuntimeError):
-    """A worker message cannot be applied to the owned execution."""
+from app.worker.workspace.vcs import VcsOutcome
 
 
 class FlowToolCallError(WorkerProtocolError):

@@ -12,11 +12,11 @@ from pydantic import SecretStr, ValidationError
 
 from app.contracts.files import MAX_FILE_BYTES, FileFailure
 from app.contracts.protocol import FileRegister, WorkerMessage, call_header, message_header
-from app.controler.api import create_app
+from app.controler.http.api import create_app
 from app.controler.workers.callbacks import ServerCallbacks
 from app.controler.workers.transport import serve_worker
-from app.worker.amp import AmpAttachment, AmpCodingAgent, AmpProcessResult
-from app.worker.codex import CodexAgent
+from app.worker.agents.amp import AmpAttachment, AmpCodingAgent, AmpProcessResult
+from app.worker.agents.codex import CodexAgent
 from app.worker.config import WorkerSettings
 from app.worker.execution.lifecycle import WorkerProtocolError
 from app.worker.runtime import WorkerRuntime

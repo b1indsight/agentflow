@@ -18,8 +18,8 @@ from app.domain.inference_models import (
 )
 from app.domain.json import strict_json
 from app.domain.models import CodingExecutionContext, CodingExecutionResult, SessionUnavailable
-from app.worker.coding_agent import AgentPrompt, CodingAgent
-from app.worker.execution.cli_process import run_cli_process
+from app.worker.agents.base import AgentPrompt, CodingAgent
+from app.worker.agents.cli_process import run_cli_process
 
 
 class Completion(BaseModel, extra="forbid"):
@@ -98,7 +98,7 @@ class BubCodingAgent(CodingAgent):
             env["BUB_HOME"] = directory
             # Bound concurrent pipes, allowing JSON escaping overhead on the answer envelope.
             process = await run_cli_process(
-                [sys.executable, "-I", "-m", "app.worker.bub"], cwd=Path(directory), env=env,
+                [sys.executable, "-I", "-m", "app.worker.agents.bub"], cwd=Path(directory), env=env,
                 input_data=request, max_stdout=MAX_OUTPUT_BYTES * 6 + 4096, max_stderr=16_000,
                 grace=0, start_new_session=False,
             )

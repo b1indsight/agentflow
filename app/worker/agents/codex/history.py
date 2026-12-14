@@ -24,8 +24,7 @@ from app.contracts.conversation import (
 from app.contracts.files import MAX_FILE_BASE64, MAX_FILE_BYTES, FileFailure
 from app.contracts.input_images import decode_image
 from app.domain.models import AgentModelSettings
-from app.worker.execution.credentials import credential_values, redact_agent_text
-from app.worker.execution.history_file import (
+from app.worker.agents.history_file import (
     MAX_LINE,
     MAX_LOCAL_FILES,
     MAX_PAGE,
@@ -34,6 +33,7 @@ from app.worker.execution.history_file import (
     fit_history_item,
     open_history_file,
 )
+from app.worker.workspace.credentials import credential_values, redact_agent_text
 
 _IGNORED_RESPONSE_ITEMS = frozenset({
     "reasoning",

@@ -23,9 +23,9 @@ from app.contracts.protocol import (
 )
 from app.controler.workers.provisioning import PROVISION_RETRY_SECONDS
 from app.telemetry.logging import configure_logging
-from app.worker.execution.vcs import VcsVerificationError
-from app.worker.execution.workspaces import RepositoryProvisionError, RepositoryWorkspaces
 from app.worker.state.database import KeyValue
+from app.worker.workspace.vcs import VcsVerificationError
+from app.worker.workspace.workspaces import RepositoryProvisionError, RepositoryWorkspaces
 from tests.test_workspace_claims import provision
 from tests.wire import worker_message
 from tests.worker_fixtures import server_callbacks

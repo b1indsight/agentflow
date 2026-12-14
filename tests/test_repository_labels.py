@@ -8,7 +8,7 @@ import httpx
 import pytest
 from githubkit import GitHub
 
-from app.controler.api import create_app
+from app.controler.http.api import create_app
 from app.controler.reconciliation.labels import LabelSynchronizer
 from app.controler.runtime import ServerRuntime
 from app.github import Batch, GitHubApp, GitHubError, GitHubErrorKind, Repository

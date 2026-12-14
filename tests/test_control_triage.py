@@ -8,7 +8,7 @@ import pytest
 from starlette.testclient import TestClient
 
 from app.contracts.protocol import InferenceResult, result_header
-from app.controler.api import create_app
+from app.controler.http.api import create_app
 from app.controler.review.judge import ReviewJudge
 from app.controler.workflow.inference import InferencePending, JobInference
 from app.domain.inference_models import InferenceCapability, InferenceFailure, InferenceOutput

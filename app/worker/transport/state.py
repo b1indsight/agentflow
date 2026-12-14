@@ -64,9 +64,9 @@ from app.contracts.protocol import (
 from app.contracts.validation import RejectedMessage
 from app.domain.inference_models import InferenceCapability
 from app.domain.models import WorkspaceInventory
-from app.inference.transport import WorkerInferenceCallbacks
-from app.worker.execution.lifecycle import WorkerProtocolError
-from app.worker.execution.workspaces import RepositoryProvisionError
+from app.worker.errors import WorkerProtocolError
+from app.worker.transport.inference import WorkerInferenceCallbacks
+from app.worker.workspace.workspaces import RepositoryProvisionError
 
 if TYPE_CHECKING:
     from app.worker.runtime import WorkerRuntime

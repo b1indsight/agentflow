@@ -19,11 +19,11 @@ from app.contracts.protocol import (
 )
 from app.contracts.validation import parse_worker_input
 from app.domain.inference_models import LOCAL_BUB_WORKER_ID
-from app.inference.transport import InferenceProtocolError
-from app.worker.bub import BubCodingAgent
-from app.worker.coding_agent import CodingAgent
+from app.worker.agents.base import CodingAgent
+from app.worker.agents.bub import BubCodingAgent
 from app.worker.config import WorkerSettings
 from app.worker.runtime import WorkerRuntime
+from app.worker.transport.inference import InferenceProtocolError
 
 type ServeSession = Callable[[str, Register, Session[WorkerMessageUnion, ServerMessageUnion]], Awaitable[None]]
 

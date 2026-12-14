@@ -15,9 +15,9 @@ from app.contracts.protocol import (
 )
 from app.domain.models import ArchiveReason, FlowState, JobKind, JobState
 from app.worker.execution.lifecycle import WorkerExecution
-from app.worker.execution.workspaces import RepositoryWorkspaces
 from app.worker.runtime import WorkerRootLock
 from app.worker.state.execution import ExecutionState
+from app.worker.workspace.workspaces import RepositoryWorkspaces
 from tests.fakes import StubExecutor, queue_pair
 from tests.flow_fixtures import enqueue_job
 from tests.github import RecordingGitHub
@@ -36,7 +36,7 @@ async def matching_pool(store, root, flow, monkeypatch):
     ids = iter([worker.workspace, original.workspace, other_id])
     pool = RepositoryWorkspaces(root, "worker-a", limit=2)
     with monkeypatch.context() as patch:
-        patch.setattr("app.worker.execution.workspaces.uuid4", lambda: UUID(next(ids)))
+        patch.setattr("app.worker.workspace.workspaces.uuid4", lambda: UUID(next(ids)))
         await pool.provision(flow.repo)
     binding = await pool.claim(flow.repo, flow.id, original.workspace, original.generation,
                                base_branch="main", remote="origin", push_token=None)

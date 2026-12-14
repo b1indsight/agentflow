@@ -7,8 +7,8 @@ import pytest
 
 from app.domain.delivery_models import PreparedDelivery
 from app.domain.models import VcsKind
-from app.worker.execution.vcs import VcsExecutionContext, VcsOutcome
-from app.worker.transport import mcp
+from app.worker.execution import mcp
+from app.worker.workspace.vcs import VcsExecutionContext, VcsOutcome
 
 
 async def test_worker_mcp_http_open_pr_and_lifecycle(tmp_path, monkeypatch):

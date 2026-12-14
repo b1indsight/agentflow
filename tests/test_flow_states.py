@@ -180,8 +180,8 @@ async def test_failed_initial_attempt_stops_workspace_before_resume(
     from app.domain.models import JobState
     from app.worker.execution.executor import WorkerExecutor
     from app.worker.execution.lifecycle import WorkerExecution
-    from app.worker.execution.workspaces import RepositoryWorkspaces
     from app.worker.state.execution import ExecutionState
+    from app.worker.workspace.workspaces import RepositoryWorkspaces
     from tests.github import RecordingGitHub
     from tests.test_coordinator import claim_coding, coordinator
     from tests.test_vcs import _git

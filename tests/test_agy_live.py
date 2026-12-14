@@ -18,9 +18,9 @@ from app.contracts.protocol import (
 from app.domain.delivery_models import PreparedDelivery
 from app.domain.models import JobState, ReviewItemKind, VcsKind, utcnow
 from app.domain.review_models import ReviewFeedback
-from app.worker.agy import AgyAgent
+from app.worker.agents.agy import AgyAgent
 from app.worker.execution.executor import WorkerExecutor
-from app.worker.execution.vcs import VcsOutcome
+from app.worker.workspace.vcs import VcsOutcome
 from tests.test_worker_executor import assignment_secret
 from tests.test_worker_executor import (
     initial_workspace as initial_workspace,  # noqa: PLC0414 -- fixture re-export

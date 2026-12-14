@@ -7,7 +7,7 @@ from typing import Literal, Self
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.domain.models import WorkspaceBinding, WorkspaceInventory
-from app.worker.execution.vcs import VcsVerificationError
+from app.worker.errors import VcsVerificationError
 
 
 class WorkspaceSlot(BaseModel):

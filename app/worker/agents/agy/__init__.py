@@ -11,8 +11,8 @@ from app.contracts.catalog import MODEL_EFFORTS, CatalogModel
 from app.contracts.conversation import HistoryPage, HistoryQuery
 from app.domain.json import strict_json
 from app.domain.models import CodingExecutionContext, CodingExecutionResult, SessionUnavailable
-from app.worker.agy.history import agy_working_directory, read_agy_history
-from app.worker.coding_agent import (
+from app.worker.agents.agy.history import agy_working_directory, read_agy_history
+from app.worker.agents.base import (
     AgentPrompt,
     CliCodingAgent,
     cli_prompt,
@@ -20,16 +20,16 @@ from app.worker.coding_agent import (
     redact_execution_result,
     resolve_session_file,
 )
-from app.worker.execution.cli_process import ProcessResult, run_cli_process
-from app.worker.execution.credentials import (
+from app.worker.agents.cli_process import ProcessResult, run_cli_process
+from app.worker.agents.model_catalog import CatalogUnavailable, read_catalog_output
+from app.worker.state.database import FileLinks
+from app.worker.workspace.credentials import (
     agent_environment,
     credential_values,
     github_environment,
     write_images,
 )
-from app.worker.execution.prompts import add_backend_instructions
-from app.worker.model_catalog import CatalogUnavailable, read_catalog_output
-from app.worker.state.database import FileLinks
+from app.worker.workspace.prompts import add_backend_instructions
 
 
 def _conversation_id(value: object) -> str:

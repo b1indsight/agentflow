@@ -26,12 +26,12 @@ from app.domain.models import (
     SessionUnavailable,
     VcsKind,
 )
-from app.worker.coding_agent import AgentPrompt, CodingAgent, cli_prompt
+from app.worker.agents.base import AgentPrompt, CodingAgent, cli_prompt
 from app.worker.execution.executor import WorkerExecutor
 from app.worker.execution.lifecycle import WorkerExecution
-from app.worker.execution.vcs import VcsOutcome, VcsVerificationError
-from app.worker.execution.workspaces import RepositoryWorkspaces
 from app.worker.state.execution import ExecutionState
+from app.worker.workspace.vcs import VcsOutcome, VcsVerificationError
+from app.worker.workspace.workspaces import RepositoryWorkspaces
 from tests.test_vcs import _git, _git_fixture
 from tests.test_worker_session import _assignment
 from tests.worker_storage import journal_json, manifest_json
@@ -216,7 +216,7 @@ async def test_initial_corrects_completion_in_original_session(
 ):
     # The incident amended the captured B into its sibling B′. Only a descendant of B is valid.
     from app.worker.execution import executor as executor_module
-    from app.worker.execution.vcs import VcsVerificationError
+    from app.worker.workspace.vcs import VcsVerificationError
 
     output = CodingOutput(summary="implemented", addressed=[], deferred=[]).model_dump_json()
     journal, pool = initial_workspace
@@ -388,7 +388,7 @@ async def test_initial_preparation_failure_does_not_start_agent_or_expose_token(
     elif problem == "mismatch":
         secret = secret.model_copy(update={"repository": "another/repo"})
     elif problem == "missing-gh":
-        monkeypatch.setattr("app.worker.execution.credentials.shutil.which", lambda *_args, **_kwargs: None)
+        monkeypatch.setattr("app.worker.workspace.credentials.shutil.which", lambda *_args, **_kwargs: None)
     else:
         async def failed_prepare(*args, **kwargs):
             raise VcsVerificationError("bootstrap", problem)
@@ -409,8 +409,8 @@ async def test_initial_preparation_failure_does_not_start_agent_or_expose_token(
 async def test_initial_resumes_unfinished_work_with_new_credentials_after_25_hours(
     tmp_path, monkeypatch,
 ):
-    from app.worker.execution import vcs
-    from app.worker.execution.credentials import git_credential_environment
+    from app.worker.workspace import vcs
+    from app.worker.workspace.credentials import git_credential_environment
     seed, remote = _git_fixture(tmp_path)
     hook = remote / "hooks/pre-receive"
     hook.write_text('#!/bin/sh\ntest "$AGENTFLOW_PUSH_TOKEN" = renewed-token || { echo expired >&2; exit 1; }\n')

@@ -26,11 +26,11 @@ from app.domain.models import (
 from app.persistence.flows import FlowStore
 from app.worker.config import WorkerSettings
 from app.worker.execution.executor import WorkerExecutor
-from app.worker.execution.vcs import VcsVerificationError
-from app.worker.execution.workspaces import RepositoryWorkspaces, WorkspaceBinding
 from app.worker.runtime import WorkerRuntime
 from app.worker.state.database import KeyValue
 from app.worker.state.execution import ExecutionState, ExecutionStateError
+from app.worker.workspace.vcs import VcsVerificationError
+from app.worker.workspace.workspaces import RepositoryWorkspaces, WorkspaceBinding
 from tests.flow_fixtures import enqueue_job, sql_exec
 from tests.test_worker_executor import RecordingAgent, RecordingToolCaller, assignment_secret
 from tests.test_worker_workspaces import managed_seed
@@ -156,7 +156,7 @@ async def test_slow_preparation_does_not_overwrite_other_repository_inventory(tm
     root, _ = managed_seed(tmp_path)
     pool = RepositoryWorkspaces(root, "worker-a")
     target = (await pool.provision("owner/repo"))[1]
-    from app.worker.execution import workspaces
+    from app.worker.workspace import workspaces
     original = workspaces.ensure_seed
     entered, finish = asyncio.Event(), asyncio.Event()
 
@@ -280,7 +280,7 @@ async def test_cleanup_completion_cannot_rewrite_a_changed_allocation(tmp_path, 
         entered.set()
         await finish.wait()
 
-    monkeypatch.setattr("app.worker.execution.workspaces.require_idle_repository", delayed)
+    monkeypatch.setattr("app.worker.workspace.workspaces.require_idle_repository", delayed)
     pending = asyncio.create_task(pool.release(binding, job_id=1, token="archive"))
     await asyncio.wait_for(entered.wait(), 2)
     # Simulate external reconciliation while the stale cleanup is suspended at an await.
@@ -311,7 +311,7 @@ async def test_failed_preparation_ack_does_not_mutate_selected_target(
     async def failed_seed(*args, **kwargs):
         raise VcsVerificationError("bootstrap", "controlled preparation failure")
 
-    monkeypatch.setattr("app.worker.execution.workspaces.ensure_seed", failed_seed)
+    monkeypatch.setattr("app.worker.workspace.workspaces.ensure_seed", failed_seed)
     agent = RecordingAgent()
     executor = WorkerExecutor(root, agent, worker_id="worker-a", state=state, workspaces=pool)
     with pytest.raises(VcsVerificationError, match="controlled preparation failure" if during_claim else "credential") as failure:

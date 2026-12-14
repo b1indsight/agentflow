@@ -12,10 +12,10 @@ from psycopg import OperationalError
 from pydantic import SecretStr
 
 from app.communication.gateway import Gateway
-from app.controler.api import create_app
 from app.controler.config import ServerSettings
 from app.controler.events.router import EventRouter
 from app.controler.events.webhooks import WebhookConsumer
+from app.controler.http.api import create_app
 from app.controler.runtime import ServerRuntime
 from app.controler.workers.conversation import ConversationService
 from app.domain.models import FlowState

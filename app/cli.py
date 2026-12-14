@@ -120,8 +120,8 @@ def _store() -> Iterator[Store]:
 @app.command()
 def serve() -> None:
     """启动 webhook 常驻进程（uvicorn）。"""
-    from app.controler.api import create_app
     from app.controler.config import ServerSettings
+    from app.controler.http.api import create_app
     from app.controler.runtime import ServerRuntime
 
     settings = ServerSettings()  # type: ignore[call-arg]

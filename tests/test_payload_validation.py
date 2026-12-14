@@ -35,8 +35,8 @@ from app.domain.models import VcsKind
 from app.persistence.database import required
 from app.worker.execution.executor import WorkerExecutor
 from app.worker.execution.lifecycle import FlowToolCallError, WorkerExecution, WorkerProtocolError
-from app.worker.execution.vcs import VcsOutcome
 from app.worker.state.execution import ExecutionState
+from app.worker.workspace.vcs import VcsOutcome
 from tests.fakes import QueueConnection, Socket, StubExecutor
 from tests.test_conversation_history import SESSION
 from tests.test_worker_handler import queued_coding as queued_coding  # noqa: PLC0414

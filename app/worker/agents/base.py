@@ -19,13 +19,13 @@ from app.contracts.files import MAX_FILE_BYTES, FileFailure
 from app.domain.inference_models import InferenceMessage
 from app.domain.json import strict_json
 from app.domain.models import CodingExecutionContext, CodingExecutionResult
-from app.worker.execution.credentials import redact_agent_text
-from app.worker.execution.permissions import (
+from app.worker.agents.permissions import (
     FULL_ACCESS,
     PermissionProfile,
     require_supported_permissions,
 )
 from app.worker.state.database import FileLinks
+from app.worker.workspace.credentials import redact_agent_text
 
 type AgentPrompt = str | list[InferenceMessage]
 
