@@ -584,9 +584,13 @@ function MessageBody({
           <div>
             <dt>命令会话快照</dt>
             <dd>
-              {snapshot.ids.length
-                ? snapshot.ids.join("、") + "（" + snapshot.state + "）"
-                : snapshot.state}
+              {snapshot.groups.length
+                ? snapshot.groups
+                    .map(
+                      ({ ids, state }) => ids.join("、") + "（" + state + "）",
+                    )
+                    .join("；")
+                : "无命令会话"}
             </dd>
           </div>
         </dl>
@@ -1146,6 +1150,20 @@ function eventSummary(entry: ActivityItem): string {
   return `${actions[event] || entry.title || event}${typeof detail === "string" && detail ? `：${detail}` : ""}`;
 }
 
+/** A folded snapshot can disappear into a previous call. Keep its original role for source links and author headers. */
+function groupIdentity(entry: ActivityIdentity): ActivityIdentity {
+  return entry.command?.kind === "snapshot"
+    ? { ...entry, author: "tool" }
+    : entry;
+}
+
+function isToolHistory(entry: ActivityIdentity): boolean {
+  return (
+    entry.source === "worker" &&
+    (isToolActivity(entry) || entry.command?.kind === "snapshot")
+  );
+}
+
 /** Tool calls and results share the same compact disclosure and text budget. */
 export function isToolActivity(entry: ActivityIdentity | undefined): boolean {
   return entry?.kind === "tool_call" || entry?.kind === "tool_result";
@@ -1202,24 +1220,25 @@ export function buildConversationRows(
   };
   for (let first = 0; first < records.length;) {
     const entry = records[first];
-    const kind =
-      entry.source === "worker" && isToolActivity(entry)
-        ? "tool"
-        : isOperationActivity(entry)
-          ? "operation"
-          : null;
+    const kind = isToolHistory(entry)
+      ? "tool"
+      : isOperationActivity(entry)
+        ? "operation"
+        : null;
     let last = first;
-    if (kind)
+    if (kind) {
+      const anchor = groupIdentity(entry);
       while (
         last + 1 < records.length &&
         (kind === "tool"
-          ? isToolActivity(records[last + 1])
+          ? isToolHistory(records[last + 1])
           : isOperationActivity(records[last + 1])) &&
-        sameActivityGroup(entry, records[last + 1])
+        sameActivityGroup(anchor, groupIdentity(records[last + 1]))
       )
         last++;
+    }
     if (kind === null || (kind === "operation" && first === last)) {
-      if (!tracker.consume(entry)) body(first, null);
+      body(first, null);
       first++;
       continue;
     }
@@ -1233,12 +1252,17 @@ export function buildConversationRows(
     };
     const calls = new Map<string, number>();
     const results = new Map<number, number[]>();
-    const paired = new Map<number, number>();
+    const nested = new Set<number>();
     let open = false;
     for (let index = first; index <= last; index++) {
       const item = records[index];
       if (expanded.has(item.key)) open = true;
       if (kind !== "tool") continue;
+      if (item.command?.kind === "snapshot") {
+        if (tracker.consume(item)) nested.add(index);
+        else group.snapshots = (group.snapshots ?? 0) + 1;
+        continue;
+      }
       const callId = item.metadata.call_id;
       if (item.kind === "tool_call") {
         group.calls++;
@@ -1250,12 +1274,16 @@ export function buildConversationRows(
         if (call !== undefined) {
           const status = tracker.result(records[call], item);
           if (status) (group.commands ??= new Map()).set(call, status);
-          paired.set(index, call);
+          nested.add(index);
           const matches = results.get(call) ?? [];
           matches.push(index);
           results.set(call, matches);
         }
       }
+    }
+    if (kind === "tool" && !group.calls && !group.results && !group.snapshots) {
+      first = last + 1;
+      continue;
     }
     rows.push({
       kind: "summary",
@@ -1265,7 +1293,7 @@ export function buildConversationRows(
     });
     if (open)
       for (let index = first; index <= last; index++) {
-        if (paired.has(index)) continue;
+        if (nested.has(index)) continue;
         body(index, group.key, null, group.commands?.get(index));
         for (const result of results.get(index) ?? [])
           body(result, group.key, records[index].key);
@@ -1317,7 +1345,15 @@ export function ActivitySummary({
         {!continuation && <MessageHeader entry={entry} />}
         <ActivityToggle expanded={expanded} onToggle={onToggle}>
           {group.kind === "tool"
-            ? `工具活动 · ${group.calls} 次调用 · ${group.results} 条结果`
+            ? [
+                "工具活动",
+                ...(group.calls || group.results
+                  ? [`${group.calls} 次调用`, `${group.results} 条结果`]
+                  : []),
+                ...(group.snapshots
+                  ? [`${group.snapshots} 条命令会话快照`]
+                  : []),
+              ].join(" · ")
             : `操作记录 · ${group.last - group.first + 1} 条`}
         </ActivityToggle>
         {!expanded &&

@@ -208,6 +208,7 @@ export interface ConversationGroup {
   last: number;
   calls: number;
   results: number;
+  snapshots?: number;
   commands?: Map<number, CommandStatus>;
 }
 

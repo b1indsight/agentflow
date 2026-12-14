@@ -166,6 +166,37 @@ test("command snapshots only update calls with matching ownership and call ID", 
     assert.equal(row.kind, "body");
     return row.commandStatus;
   };
+  // A single history update can report both live commands and uncollected exits.
+  const mixed = record("mixed", {
+    kind: "message",
+    author: "developer",
+    body: "<command_sessions>running 5383 23561 | exited; poll to collect 31910</command_sessions>",
+  });
+  const second = {
+    ...result,
+    key: "second",
+    body: result.body.replace("31910", "23561"),
+  };
+  const history = rows(call, result, { ...call, key: "next" }, second, mixed);
+  const summary = history[0];
+  assert.equal(summary.kind, "summary");
+  assert.equal(summary.group.snapshots, 1);
+  assert.equal(summary.group.commands?.get(0)?.state, "已退出，待读取结果");
+  assert.equal(summary.group.commands?.get(2)?.state, "运行中");
+  assert.equal(history.at(-1)?.key, "body:mixed");
+  // A snapshot merged into an earlier call must not own the next assistant message's source link.
+  const message = record("intro", { kind: "message" });
+  const sources = [message, call, result, mixed, message, call].map(
+    activityIdentity,
+  );
+  assert.deepEqual(conversationProvenanceRange(sources, 0), {
+    first: 0,
+    last: 2,
+  });
+  assert.deepEqual(conversationProvenanceRange(sources, 4), {
+    first: 4,
+    last: 5,
+  });
   assert.deepEqual(status(snapshot), {
     id: "31910",
     state: "已退出，待读取结果",
@@ -178,7 +209,7 @@ test("command snapshots only update calls with matching ownership and call ID", 
   ]) {
     const other = { ...snapshot, metadata: { ...ownership, ...change } };
     assert.equal(status(other)?.state, "运行中");
-    assert.equal(rows(call, result, other).at(-1)?.key, "body:status");
+    assert.equal(rows(call, result, other).at(-1)?.key, "summary:status");
   }
   assert.equal(
     rows(

@@ -4272,7 +4272,9 @@ test("a Codex poll updates the original tool call in folded and expanded history
   const label = "命令 31910 · 执行失败，退出码 1";
   await expect(summary.getByText(label)).toBeVisible();
   await expect(page.getByText("命令会话快照")).toHaveCount(0);
-  await summary.getByRole("button", { name: /工具活动/ }).click();
+  await summary
+    .getByRole("button", { name: "工具活动 · 2 次调用 · 2 条结果" })
+    .click();
   await expect(page.locator("[data-entry='cmd-0']")).toContainText(label);
   await expect(page.getByText(label)).toHaveCount(1);
 });
@@ -4287,6 +4289,7 @@ test("Codex command sessions render as historical snapshots", async ({
     "running 31910 (in use)",
     "exited; poll to collect 31910",
     "none",
+    "running 5383 23561 | exited; poll to collect 86461",
     "running unknown",
     "running 31910",
   ];
@@ -4296,6 +4299,7 @@ test("Codex command sessions render as historical snapshots", async ({
       ...activity,
       key: "session-" + index,
       source: "worker",
+      metadata: { attempt_id: 1, session_id: "thread", session_generation: 0 },
       kind: "message",
       title: "message",
       author: index === records.length - 1 ? "user" : "developer",
@@ -4306,15 +4310,21 @@ test("Codex command sessions render as historical snapshots", async ({
   await mockActivity(page, activityPage(items, 0, items.length));
   await page.goto("/#flow/42/conversation");
   const rows = page.locator("article[data-entry^='session-']");
+  await expect(rows).toHaveCount(2);
+  const snapshots = page.getByRole("button", {
+    name: "工具活动 · 6 条命令会话快照",
+  });
+  await snapshots.click();
   await expect(rows.locator("dd")).toHaveText([
     "31910（运行中）",
     "25752、31910（运行中）",
     "31910（运行中，已占用）",
     "31910（已退出，待读取结果）",
     "无命令会话",
+    "5383、23561（运行中）；86461（已退出，待读取结果）",
   ]);
-  await expect(rows.nth(5)).toContainText(items[5].body);
   await expect(rows.nth(6)).toContainText(items[6].body);
+  await expect(rows.nth(7)).toContainText(items[7].body);
 });
 
 test("Codex environment status expands into fields", async ({ page }) => {
