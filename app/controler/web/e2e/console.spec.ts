@@ -3099,12 +3099,13 @@ test("jump to latest skips intermediate pages and can load earlier replies", asy
   }));
   const requests: string[] = [];
   const { promise: pending, resolve: release } = deferred();
+  const earlier = deferred();
   await mockActivity(page, async (url) => {
     const params = url.searchParams;
     const backward = params.get("backward") === "true";
     const cursor = params.get("cursor");
     requests.push(`${backward}:${cursor}:${params.get("snapshot")}`);
-    if (backward && !cursor) await pending;
+    if (backward) await (cursor ? earlier.promise : pending);
     const start = backward
       ? Number(cursor ?? items.length) - 20
       : Number(cursor);
@@ -3136,8 +3137,30 @@ test("jump to latest skips intermediate pages and can load earlier replies", asy
   await expect(jump).toBeEnabled();
   await jump.click();
   await expect(jump).toBeEnabled();
-  await page.getByRole("button", { name: "读取更早交互" }).click();
-  await expect(page.getByText("回复 21", { exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "读取更早交互" })).toHaveCount(
+    0,
+  );
+  expect(requests).toEqual(["true:null:null"]);
+  // Scroll into the upper prefetch range after skipping directly to the tail.
+  const root = page.locator(".detail-body");
+  await root.evaluate((node) => (node.scrollTop = node.clientHeight * 2));
+  await expect.poll(() => requests).toEqual(["true:null:null", "true:41:2"]);
+  const reading = await root.evaluate((node) => {
+    const top = node.getBoundingClientRect().top;
+    const entry = [...node.querySelectorAll<HTMLElement>("[data-entry]")].find(
+      (item) => item.getBoundingClientRect().bottom > top,
+    )!;
+    return { key: entry.dataset.entry, top: entry.getBoundingClientRect().top };
+  });
+  earlier.resolve();
+  await expect(page.locator('[data-window-list="会话活动"]')).toHaveAttribute(
+    "data-window-count",
+    "40",
+  );
+  const anchor = root.locator(`[data-entry="${reading.key}"]`);
+  await expect
+    .poll(async () => Math.abs((await anchor.boundingBox())!.y - reading.top))
+    .toBeLessThan(2);
   expect(requests).toEqual(["true:null:null", "true:41:2"]);
 });
 
