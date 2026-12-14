@@ -20,7 +20,9 @@ from app.contracts.protocol import (
     Failed,
     FlowToolArguments,
     FlowToolRequest,
+    Register,
     Registered,
+    Started,
     StopAccepted,
     StopExecution,
     StopFence,
@@ -163,6 +165,8 @@ async def test_reconnection_during_stop_joins_executor_and_preserves_original_re
     cleaning, release = asyncio.Event(), asyncio.Event()
 
     async def execute(_task, _secret, _tool_caller):
+        if release.is_set():
+            return CodingResult(session_id="retry", last_message="done", exit_code=0)
         try:
             await asyncio.Event().wait()
         except asyncio.CancelledError:
@@ -208,9 +212,25 @@ async def test_reconnection_during_stop_joins_executor_and_preserves_original_re
         assert state.load().acknowledged and state.load().terminal is None
         assert executor.invocations == 1
         # A retry can disconnect after receipt, before its own Started.
-        owner.receive(assignment().model_copy(update={"job_id": 2, "assignment_token": "retry"}))
-        recovery = owner.recovery()
-        assert recovery is not None and recovery.state == "received" and recovery.job_id == 2
+        retry = assignment().model_copy(update={
+            "job_id": 2, "assignment_token": "retry", "workspace": client.workspaces.inventory()[1].workspace,
+        })
+
+        def disconnect(_conn, _raw, message):
+            if any(isinstance(item, Started) for item in message.payload):
+                raise ConnectionError("lost Started")
+
+        with pytest.raises(ConnectionError, match="lost Started"):
+            await asyncio.wait_for(run_worker(client, ScriptedConnection(retry, on_send=disconnect)), 2)
+        assert executor.invocations == 1
+        replay = ScriptedConnection(retry, epoch="retry-epoch")
+        with pytest.raises(ConnectionError, match="script complete"):
+            await asyncio.wait_for(run_worker(client, replay), 2)
+        registration = replay.messages_sent[0]
+        assert isinstance(registration, Register) and not registration.receipts
+        recovery, = registration.recoveries
+        assert (recovery.state, recovery.job_id, recovery.assignment_token) == ("received", 2, "retry")
+        assert executor.invocations == 2 and state.load().acknowledged
     finally:
         release.set()
         await owner.shutdown()
