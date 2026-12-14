@@ -8069,7 +8069,7 @@ test("creation is counted once when an overlapping first page already includes i
   expect(cursors).toEqual([null, "below-92"]);
 });
 
-test("the status line keeps 5h and weekly quota in the same order on desktop and mobile", async ({
+test("the status line ends with 5h and weekly quota on desktop and mobile", async ({
   page,
 }) => {
   await page.clock.install({ time: new Date(2099999970 * 1000) });
@@ -8113,12 +8113,13 @@ test("the status line keeps 5h and weekly quota in the same order on desktop and
   }
   for (const width of [1440, 390]) {
     await page.setViewportSize({ width, height: 844 });
-    // Check rendered positions, since a mobile CSS order rule can override DOM order.
-    const positions = await line
-      .locator(":scope > :is(.badge, .agent-usage, .links)")
-      .evaluateAll((nodes) => nodes.map((n) => n.getBoundingClientRect().left));
-    expect(positions).toHaveLength(4);
-    expect(positions).toEqual([...positions].sort((a, b) => a - b));
+    // Check visual order on both layouts, including the scrollable mobile row.
+    await usage.last().scrollIntoViewIfNeeded();
+    const links = await line.locator(".links").boundingBox();
+    const short = await usage.first().boundingBox();
+    const week = await usage.last().boundingBox();
+    expect(links!.x + links!.width).toBeLessThanOrEqual(short!.x);
+    expect(short!.x + short!.width).toBeLessThanOrEqual(week!.x);
     await expect(usage.first()).toBeInViewport({ ratio: 1 });
     await expect(usage.last()).toBeInViewport({ ratio: 1 });
     await expectNoOverflow(page);
