@@ -429,6 +429,7 @@ async def inference_notices(
 async def activity(
     runtime: Runtime,
     flow_id: FlowId,
+    backward: bool = False,
     cursor: Cursor = None,
     snapshot: int | None = Query(default=None, ge=0),
     since: int | None = Query(default=None, ge=0),
@@ -440,7 +441,7 @@ async def activity(
         await runtime.console.db(partial(ConsoleStore(runtime.database).request_sync, flow_id, active_only=False))
     return await runtime.console.db(partial(
         ActivityStore(runtime.database).page, flow_id,
-        cursor=cursor, snapshot=snapshot, since=since, parent=parent, limit=limit,
+        backward=backward, cursor=cursor, snapshot=snapshot, since=since, parent=parent, limit=limit,
     ))
 
 

@@ -1537,52 +1537,37 @@ function Conversation({
   const sentinel = useRef<HTMLDivElement>(null);
   const automaticBoundary = useRef<string | null>(null);
   const [jumping, setJumping] = useState(false);
-  useEffect(() => {
+  useLayoutEffect(() => {
     const viewport = root.current;
-    if (!jumping || !viewport) return;
-    const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
-    const more = state.has_more && !state.error;
-    if (reducedMotion.matches && more) {
-      if (!state.busy) load();
+    if (!jumping || !viewport || state.busy) return;
+    if (state.error) {
+      setJumping(false);
       return;
     }
-    // Follow the growing list; its normal prefetch starts the next page as we approach it.
-    let previous = performance.now();
-    let settled = 0;
+    // Virtual rows can change height after the initial jump.
     let frame: number;
-    const advance = (now: number) => {
-      const remaining =
-        viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop;
-      if (remaining > 1) {
-        // Limit travel per frame and ease into the tail as virtual rows settle.
-        const elapsed = Math.min(now - previous, 32);
-        const speed = Math.min(viewport.clientHeight / 80, remaining / 100);
-        viewport.scrollTop += reducedMotion.matches
-          ? remaining
-          : Math.min(remaining, Math.max(1, speed * elapsed));
+    let settled = 0;
+    const align = () => {
+      if (
+        viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop >
+        1
+      ) {
+        viewport.scrollTop = viewport.scrollHeight;
         settled = 0;
       } else if (++settled >= 2) {
-        if (!more && !state.busy) setJumping(false);
-        return; // A pending page will restart the animation when it arrives.
+        setJumping(false);
+        return;
       }
-      previous = now;
-      frame = requestAnimationFrame(advance);
+      frame = requestAnimationFrame(align);
     };
-    frame = requestAnimationFrame(advance);
+    align();
     return () => cancelAnimationFrame(frame);
-  }, [
-    jumping,
-    state.busy,
-    state.has_more,
-    state.error,
-    state.next_cursor,
-    load,
-    root,
-  ]);
+  }, [jumping, root, state.busy, state.error]);
   const rows = useMemo(
     () => buildConversationRows(state.records, expanded),
     [state.records, expanded],
   );
+  const rowKey = useCallback((i: number) => rows[i].key, [rows]);
   const rowByKey = useMemo(
     () => new Map(rows.map((row) => [row.key, row])),
     [rows],
@@ -1761,12 +1746,21 @@ function Conversation({
             .join("，")}
         </p>
       )}
+      {state.pages[0]?.cursor && (
+        <button
+          className="btn"
+          disabled={state.busy || !!state.error}
+          onClick={() => load("previous")}
+        >
+          读取更早交互
+        </button>
+      )}
       <div className="conversation-stream">
         {state.snapshot !== null && (
           <WindowList
             count={rows.length}
             label="会话活动"
-            itemKey={(i) => rows[i].key}
+            itemKey={rowKey}
             onRange={mountedRange}
             onVisibleRange={visibleRange}
             reading={{
@@ -1852,7 +1846,13 @@ function Conversation({
         )}
       </div>
       {state.error ? (
-        <RetryButton error={state.error.message} onClick={retry} />
+        <RetryButton
+          error={state.error.message}
+          onClick={() => {
+            if (state.error?.mode === "latest") setJumping(true);
+            retry();
+          }}
+        />
       ) : state.has_more ? (
         <div className="load-sentinel" role="status" ref={sentinel}>
           <button
@@ -1886,7 +1886,10 @@ function Conversation({
           title="跳到最新回复"
           aria-busy={jumping}
           disabled={jumping}
-          onClick={() => setJumping(true)}
+          onClick={() => {
+            setJumping(true);
+            if (state.has_more) load("latest");
+          }}
         >
           {jumping ? (
             <LoaderCircle

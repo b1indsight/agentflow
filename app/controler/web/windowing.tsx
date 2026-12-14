@@ -1,5 +1,7 @@
 import {
   createContext,
+  memo,
+  useMemo,
   type ReactNode,
   type ComponentProps,
   useContext,
@@ -186,6 +188,17 @@ interface ReadingAnchor {
   inputVersion: number;
 }
 
+// Scroll updates change the window, but overlapping rows still have the same renderer.
+const RowContent = memo(function RowContent({
+  index,
+  render,
+}: {
+  index: number;
+  render: WindowProps["children"];
+}) {
+  return render(index);
+});
+
 interface WindowProps {
   count: number;
   itemKey: (index: number) => RowKey;
@@ -241,8 +254,13 @@ export function WindowList({
     visibleAnchor: null as RowKey | null,
     reported: false,
   });
-  const keys = Array.from({ length: count }, (_, index) => itemKey(index));
-  const keyIndexes = new Map(keys.map((key, index) => [key, index]));
+  const { keys, keyIndexes } = useMemo(() => {
+    const keys = Array.from({ length: count }, (_, index) => itemKey(index));
+    return {
+      keys,
+      keyIndexes: new Map(keys.map((key, index) => [key, index])),
+    };
+  }, [count, itemKey]);
   const resolveKey = (key: RowKey | null) => {
     if (key === null || keyIndexes.has(key)) return key;
     const replacement = reading?.resolve(key);
@@ -649,7 +667,7 @@ export function WindowList({
           if (large) virtual.measureElement(node);
         }}
       >
-        {children(row.index)}
+        <RowContent index={row.index} render={children} />
       </div>,
     );
     previousEnd = row.end;

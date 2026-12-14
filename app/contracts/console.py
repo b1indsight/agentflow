@@ -274,6 +274,7 @@ class ActivityItem(ConsoleModel):
 
 
 class ActivityPage(CursorPage[ActivityItem]):
+    previous_cursor: str | None = None
     snapshot: int
     total: int
     sources: list[SourceStatus]
