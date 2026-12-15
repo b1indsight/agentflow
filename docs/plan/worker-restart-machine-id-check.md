@@ -83,3 +83,26 @@ assert await execution.stop(request) == receipt
 **接口与边界。** [Worker 停止流程](../../app/worker/execution/lifecycle.py#L404-L458)继续校验 Flow、Job、分配令牌、停止请求和执行 nonce，沿用[持久化回执及确认机制](../../app/worker/state/execution.py#L240-L269)。有执行器时仍等待取消和清理，清理失败不能报告成功。确实未接单时仍返回 `not_received`。控制端、注册字段、协议版本和存储格式均不改动。
 
 **取舍。** 002 会使原工作区长期等待人工核实。新方案允许控制端确认停止并按现有规则复用工作区。新 Worker 无法凭内存中的执行器缺失证明旧子进程已经退出，[外部 CLI 可在独立会话运行](../../app/worker/agents/cli_process.py#L117-L133)。若旧子进程仍在写入，可能与后续任务冲突。部署时需确保旧实例及子进程已停止，Worker 不会凭旧记录猜测或终止系统进程。
+
+### 004 找不到原 Agent 进程时确认停止（提议，待批准）
+
+本提议收紧 [003 的成功条件](#003-重启后由-worker-直接确认停止提议待批准)。[CLI 启动器](../../app/worker/agents/cli_process.py#L115-L133)在运行时持有 Agent 的 PID。[健康文件](../../app/worker/health.py#L16-L20)只记录 Worker 主进程 PID，[现有执行记录](../../app/worker/state/database.py#L27-L35)没有 Agent PID。Worker 会[先写入 started 再启动执行器](../../app/worker/execution/lifecycle.py#L106-L128)，单凭这条记录无法判断 Agent 是否启动过。
+
+**验收示例（预期，尚未运行）。** 在隔离测试中，让一个已开始执行的 Job 启动可控的 Agent 子进程。等 Worker 保存进程信息后，模拟 Worker 异常退出，让 Agent 保持运行。新 Worker 使用同一根目录，在能看到该进程的环境中加载原记录。沿用[重启测试](../../tests/test_stop_protocol.py#L227-L239)的停止请求，分两次检查。
+
+```python
+with pytest.raises(WorkerProtocolError):
+    await restarted.stop(request)
+assert journal.load().stopped is None
+agent.terminate()
+await agent.wait()
+receipt = await restarted.stop(request)
+assert receipt == journal.load().stopped
+assert receipt.execution_nonce == journal.load().execution_nonce
+```
+
+原 Agent 和所属进程组退出后，再收到匹配的请求时，Worker 保存并发送 `ExecutionStopped`，完成确认并保持连接。确认丢失后重放同一回执。若主进程已退出但原进程组仍有成员，不能提前确认。若 PID 已被无关进程复用，不向它发送信号。
+
+**跨模块行为。** 仅改 Worker。CLI 启动器在启动时向当前 Job 的执行记录登记 PID、启动时间和进程组，关联原分配的 `execution_nonce`。同一 Job 的后续 Agent 调用更新对应进程信息，不能用上一轮的退出记录推断下一轮也已退出。只保存进程识别所需的数据，不记录命令行、环境变量或凭据。[停止处理](../../app/worker/execution/lifecycle.py#L404-L458)沿用原请求校验和回执机制。有执行器时仍按原流程取消并等待清理。仅在重启后缺少执行器时查询原 Agent，查询结果只用于判断停止，不改变启动、接管或注册条件。
+
+**兼容性和取舍。** 查到原进程仍在、权限不足、查询失败、无法观察原主机或容器的进程，均不能据此确认退出。旧记录没有 PID，或在启动和登记之间发生崩溃，也无法据此确认。建议这些场景保留原来的待确认行为，仍可能发生重连。只按进程名搜索会混淆并发 Job，只查 PID 会受到编号复用影响。脱离原进程组的后代仍依赖部署环境清理。实施时同步更新[存储说明](../architecture/worker-storage.md)和[停止确认说明](../operations/cancel-drain.md)。
