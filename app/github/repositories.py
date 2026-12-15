@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from typing import Annotated, Any
 
@@ -171,6 +172,16 @@ async def fetch_repositories(installation: Installation, *, page: int = 1) -> Ba
         )
 
 
+def _parse_branch_ref(data: object, branch: str) -> RemoteRef:
+    """Verify the requested branch and its full SHA-1 or SHA-256 commit ID."""
+    expected = f"refs/heads/{branch}"
+    match data:
+        case {"ref": ref, "object": {"type": "commit", "sha": str(sha)}} if ref == expected:
+            if len(sha) in (40, 64) and re.fullmatch(r"[0-9a-fA-F]+", sha):
+                return RemoteRef(branch=branch, sha=sha)
+    raise ValueError("invalid branch ref or commit ID")
+
+
 async def fetch_ref(
     installation: Installation, full_name: str, branch: str, *, retry_transient: bool = False,
 ) -> RemoteRef:
@@ -179,5 +190,12 @@ async def fetch_ref(
     branch = normalize_branch(branch)
     client = installation._client(auto_retry=retry_transient)
     with translate_errors("get_ref"):
-        data = (await client.rest.git.async_get_ref(owner, name, f"heads/{branch}")).parsed_data
-        return RemoteRef(branch=branch, sha=data.object_.sha)
+        response = (await client.rest.git.async_get_ref(owner, name, f"heads/{branch}")).raw_response
+        # GitHubKit's GitRef requires 40-character SHAs and unrelated node IDs and URLs.
+        try:
+            return _parse_branch_ref(response.json(), branch)
+        except ValueError:
+            raise GitHubError(
+                GitHubErrorKind.UNEXPECTED_RESPONSE, "get_ref", status_code=response.status_code,
+                request_id=response.headers.get("X-GitHub-Request-Id"),
+            ) from None
