@@ -22,7 +22,7 @@ class RemoteRef(BaseModel):
 
 class _RefCommit(BaseModel):
     type: Literal["commit"]
-    sha: str = Field(pattern=r"^[0-9a-fA-F]{40}$")
+    sha: str = Field(pattern=r"^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
 
 
 class _BranchRef(BaseModel):
@@ -190,7 +190,7 @@ async def fetch_ref(
     client = installation._client(auto_retry=retry_transient)
     with translate_errors("get_ref"):
         response = (await client.rest.git.async_get_ref(owner, name, f"heads/{branch}")).raw_response
-        # GitHubKit's full GitRef also requires node IDs and URLs unrelated to delivery.
+        # GitHubKit's GitRef requires 40-character SHAs and unrelated node IDs and URLs.
         try:
             data = _BranchRef.model_validate_json(response.content)
             if data.ref != f"refs/heads/{branch}":

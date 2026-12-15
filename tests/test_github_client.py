@@ -292,7 +292,8 @@ async def test_fetch_ref_needs_only_branch_and_commit(tmp_path, monkeypatch):
 @pytest.mark.parametrize(("ref", "kind", "sha"), [
     ("refs/heads/other", "commit", "a" * 40),
     ("refs/heads/topic", "tag", "a" * 40),
-    ("refs/heads/topic", "commit", "invalid"),
+    ("refs/heads/topic", "commit", "a" * 63),
+    ("refs/heads/topic", "commit", "a" * 63 + "z"),
 ])
 async def test_fetch_ref_rejects_unverified_branch_or_commit(tmp_path, monkeypatch, ref, kind, sha):
     # A matching SHA on another branch must not authorize a Flow delivery.
