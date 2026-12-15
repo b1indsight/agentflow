@@ -32,6 +32,7 @@ from app.contracts.protocol.tools import (
 )
 from app.domain.delivery_models import DeliveryReceipt
 from app.domain.models import JobState
+from app.worker.agents.process_identity import agent_exited, current_process, process_key
 from app.worker.errors import WorkerProtocolError
 from app.worker.execution.executor import WorkerExecutor
 from app.worker.state.execution import ExecutionState
@@ -113,8 +114,13 @@ class WorkerExecution:
             or self._shutdown_task is not None
         ):
             raise WorkerProtocolError("active assignment is missing or already executing")
-        self.state.record_started()
-        self._launch(assignment)
+        record = self.state.record_started()
+        key = process_key(self.state.worker_root, record.execution_nonce) if record.execution_nonce else None
+        token = current_process.set(key)
+        try:
+            self._launch(assignment)
+        finally:
+            current_process.reset(token)
 
     def _launch(self, assignment: AssignmentArguments) -> None:
         self._cancel_requested = False
@@ -432,7 +438,11 @@ class WorkerExecution:
         if receipt is None:
             if record.execution_nonce is None:
                 raise WorkerProtocolError("stop blocked: session lacks execution ownership nonce")
-            if record.state == "started" and self._execution is None:
+            if (
+                record.state == "started"
+                and self._execution is None
+                and not await asyncio.to_thread(agent_exited, self.state.worker_root, record.execution_nonce)
+            ):
                 raise WorkerProtocolError("stop blocked: old process ownership is unknown")
             execution = self._request_cancel()
             if execution is not None:

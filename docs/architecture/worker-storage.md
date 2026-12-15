@@ -41,6 +41,7 @@ CREATE INDEX file_links_source ON file_links(source);
 | key 示例 | value 示例（TEXT） | 更新时机 |
 |---|---|---|
 | `worker/id` | `worker-1` | 首次启动由配置写入；之后从同一 root 读取，用于连接认证与注册 |
+| `agent-process/<execution_nonce>` | Agent 的 PID、进程组 ID、启动时间及系统启动范围 | 同一次分配每次启动工作区 CLI 前将值清空，取得进程信息后写入。缺键或空值均不能证明旧进程已退出 |
 | `workspace/root` | `["/srv/worker",1,100]` | 库存初始化时记录路径、设备号和 inode |
 | `workspace/inference` | `{"slot_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","directory_identity":[1,101]}` | 登记推理槽位和实际目录身份 |
 | `workspace/slot/A` | 下方的槽位 JSON | 该槽位的分配代次、绑定、基线或释放证据变化 |
@@ -131,6 +132,8 @@ Flow 3 的 Job 5 已开始，结果尚未产生，ACK 标记为 0。下面按列
 ## SQLite 带来的变化
 
 文件句柄查询只读一个条目。注册时在写事务内按来源查询，有匹配就返回原句柄，有新来源才插入行。并发注册沿用同一套去重规则，也保留了旧数据中指向相同来源的多个有效句柄。[读写实现](../../app/worker/state/file_links.py)
+
+**重启后的停止请求。** [执行器](../../app/worker/execution/lifecycle.py)把本次分配的记录键传给任务，[CLI 启动器](../../app/worker/agents/cli_process.py)保存进程信息。[退出检查](../../app/worker/agents/process_identity.py)只在收到匹配的停止请求且执行器已丢失时使用这些信息。Linux 核对系统启动 ID 和 PID 命名空间，macOS 核对系统启动会话 UUID。换卷、注册和读取其他执行记录不依赖这些值。记录留在本机 SQLite，无需升级表结构。
 
 **同一身份可以换卷。** `workspace/root` 和执行记录的 `root_identity` 保存写入时的路径、设备号和 inode。新进程按 `worker/id` 打开整份数据，不要求当前挂载与历史值相同。推理目录和仓库槽位的 `directory_identity` 仍区分已创建与未创建或已移除的目录。Worker 首次访问已登记的目录时在内存中记录当前设备号和 inode，随后拒绝在本次运行期间被替换的目录。旧版 JSON 导入仍需在原根目录执行。见[迁移示例](../feature-walkthroughs/recovery.md#同一-worker-id-迁移到新目录)。
 

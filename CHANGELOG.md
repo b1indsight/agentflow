@@ -8,6 +8,8 @@
 
 ## Unreleased
 
+- Worker 进程重启后，若能确认原 Agent 进程组已经退出，就能应答该任务的停止请求并重放回执。缺少进程信息的历史任务仍待核实。详见[停止确认](docs/operations/cancel-drain.md#停止确认)。
+
 - 旧 worker 停机后，新进程可用相同 `worker_id` 从完整的根目录副本恢复工作区和执行记录。路径、设备号或 inode 变化不再阻止启动。迁移前请[核对副本和外部引用](docs/feature-walkthroughs/recovery.md#同一-worker-id-迁移到新目录)。
 
 - 控制台文件预览支持 Markdown 中的 Mermaid 流程图和独立的 `.mmd`、`.mermaid` 文件。点「预览」在本地生成雾蓝风格的静态图，点「查看源码」返回原文。
