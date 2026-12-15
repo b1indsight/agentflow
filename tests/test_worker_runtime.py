@@ -200,13 +200,16 @@ async def test_unauthorized_coding_agent_is_rejected_before_claiming_workspace(t
         restarted.receive(assignment)
 
 
-@pytest.mark.parametrize("outcome", ["page", "disconnect", "stop"])
-async def test_search_belongs_to_one_live_assignment_and_connection(tmp_path, outcome):
+@pytest.mark.parametrize("outcome", ["page", "disconnect", "stop", "revision"])
+async def test_flow_tools_belong_to_one_live_assignment_and_connection(tmp_path, outcome):
     # Unlike delivery, a disconnected read must fail, and a reply after stop grants no data.
     runtime = WorkerRuntime(worker_settings(tmp_path, worker_id="w", worker_token="secret"))
     runtime.initialize()
     slots = await runtime.workspaces.provision("owner/repo")
     assignment = _assignment(workspace=next(s.workspace for s in slots if s.repository))
+    if outcome == "revision":
+        assignment.task.pr_number = 17
+        assignment.task.resume_session_id = "session"
     execution = runtime.receive(assignment)
     executor = StubExecutor(block_forever=True)
     execution.executor = executor
@@ -221,10 +224,25 @@ async def test_search_belongs_to_one_live_assignment_and_connection(tmp_path, ou
                 await conn.incoming.put(registered().model_dump_json())
                 await conn.incoming.put(assignment_message(assignment).model_dump_json())
                 await executor.started.wait()
-                search = asyncio.create_task(execution.search_flows(query))
-                frame, call = await _next_payload(conn, FlowSearchCall)
                 identity = ExecutionIdentity(job_id=assignment.job_id,
                                              assignment_token=assignment.assignment_token)
+                if outcome == "revision":
+                    with pytest.raises(WorkerProtocolError, match="initial"):
+                        await execution.search_flows(query)
+                    for command, model in [
+                        (CreateFlow(task_content="Backport", base_branch="release/1.x"), CreateFlowCall),
+                        (SendCodingCommand(flow_id=42, instruction="Add tests"), SendCodingCommandCall),
+                    ]:
+                        pending = asyncio.create_task(execution.flow_command(command))
+                        _, sent = await _next_payload(conn, model)
+                        assert sent.arguments == identity and sent.command == command
+                        accepted = FlowCommandResult(**result_header(sent.message_id), method=sent.method, flow_id=42)
+                        await conn.incoming.put(server_message(accepted).model_dump_json())
+                        assert await pending == 42 and execution.pending_tool_call() is None
+                    return
+
+                search = asyncio.create_task(execution.search_flows(query))
+                frame, call = await _next_payload(conn, FlowSearchCall)
                 assert call.arguments == identity and call.query == query
                 assert frame.connection_epoch == "epoch-1" and execution.pending_tool_call() is None
                 if outcome == "disconnect":
@@ -249,16 +267,6 @@ async def test_search_belongs_to_one_live_assignment_and_connection(tmp_path, ou
                         await search
                 else:
                     assert await search == page
-                    for command, model in [
-                        (CreateFlow(task_content="Fix login"), CreateFlowCall),
-                        (SendCodingCommand(flow_id=42, instruction="Add tests"), SendCodingCommandCall),
-                    ]:
-                        pending = asyncio.create_task(execution.flow_command(command))
-                        _, sent = await _next_payload(conn, model)
-                        assert sent.arguments == identity and sent.command == command
-                        accepted = FlowCommandResult(**result_header(sent.message_id), method=sent.method, flow_id=42)
-                        await conn.incoming.put(server_message(accepted).model_dump_json())
-                        assert await pending == 42 and execution.pending_tool_call() is None
     finally:
         await execution.shutdown()
 

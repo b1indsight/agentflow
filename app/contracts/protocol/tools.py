@@ -5,7 +5,7 @@ from __future__ import annotations
 from enum import StrEnum
 from typing import Literal
 
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 
 from app.contracts.catalog import ModelId
 from app.contracts.console import Phase
@@ -15,6 +15,7 @@ from app.contracts.protocol.common import (
     ToolResult,
     _ExecutionCall,
 )
+from app.domain.branches import validate_base_branch
 from app.domain.delivery_models import DeliveryReceipt
 from app.domain.models import VcsKind
 
@@ -31,8 +32,14 @@ class FlowToolArguments(ExecutionIdentity):
 
 
 class CreateFlow(ProtocolModel):
+    base_branch: str | None = Field(default=None, description="Git base branch. Defaults to the source Flow's base branch.")
     model: ModelId | None = Field(default=None, description="Exact model ID from a single online coding backend.")
     task_content: str = Field(min_length=1, max_length=32768, pattern=r"^[^\x00]*$")
+
+    @field_validator("base_branch")
+    @classmethod
+    def _base_branch(cls, value: str | None) -> str | None:
+        return validate_base_branch(value.strip()) if value is not None else None
 
     @model_validator(mode="after")
     def _validate_task(self) -> CreateFlow:

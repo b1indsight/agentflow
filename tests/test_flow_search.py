@@ -134,13 +134,25 @@ async def test_authorization_and_page_share_a_database_snapshot(store, prepared_
     assert (await call()).page is None
 
 
-async def test_active_revision_cannot_search(store, completed_open_initial, server_runtime):
+@pytest.mark.parametrize("purpose", ["code", "answer"])
+async def test_revision_delegation_respects_turn_purpose(store, completed_open_initial, server_runtime, purpose):
     flow, _, _, _, _ = completed_open_initial
-    job = enqueue_job(store, flow.id, JobKind.CODING, {"pr_number": 17})
+    job = enqueue_job(store, flow.id, JobKind.CODING, {"pr_number": 17, "purpose": purpose})
     assert store.assignments.assign_job("worker-a", "revision", "epoch").id == job.id
     assert store.assignments.start_assignment(job.id, job.attempt_id, "worker-a", "revision", "epoch")
-    denied = await search_route(store, server_runtime(), job.id, token="revision")()
+    call = search_route(store, server_runtime(), job.id, token="revision")
+    denied = await call()
     assert denied.error and denied.page is None
+    created = await call(command=CreateFlow(task_content="Backport fix", base_branch="release/1.x"))
+    if purpose == "answer":
+        assert created.error == "inactive coding assignment"
+        refused = await call(command=SendCodingCommand(flow_id=flow.id, instruction="Run tests"))
+        assert refused.error == "inactive coding assignment"
+        return
+    assert created.error is None
+    assert store.flows.get_flow(created.flow_id).base_branch == "release/1.x"
+    sent = await call(command=SendCodingCommand(flow_id=created.flow_id, instruction="Add a regression test"))
+    assert sent.flow_id == created.flow_id
 
 
 async def test_flow_commands_create_locally_and_send_across_repositories_and_installations(
@@ -154,7 +166,7 @@ async def test_flow_commands_create_locally_and_send_across_repositories_and_ins
     call = search_route(store, runtime, job_id)
     create = CreateFlow(task_content="Fix login")
     stale = search_route(store, runtime, job_id, epoch="superseded")
-    assert (await stale(command=create)).error == "inactive initial assignment"
+    assert (await stale(command=create)).error == "inactive coding assignment"
     created = await call(command=create)
     assert created.error is None
     target = store.flows.get_flow(created.flow_id)
@@ -168,7 +180,7 @@ async def test_flow_commands_create_locally_and_send_across_repositories_and_ins
     assert missing.error == "flow_not_found"
     other = store.flows.create_flow("other/repo", 1, 99)
     command = SendCodingCommand(flow_id=other.id, instruction="Add tests")
-    assert (await stale(command=command)).error == "inactive initial assignment"
+    assert (await stale(command=command)).error == "inactive coding assignment"
     sent = await call(command=command)
     assert sent.flow_id == other.id
     followup, = store.jobs.list_jobs(other.id)
@@ -205,5 +217,5 @@ async def test_create_flow_rechecks_assignment_after_model_discovery(store, prep
     monkeypatch.setattr("app.controler.runtime.matching_backends", stop_during_discovery)
     call = search_route(store, server_runtime(), request.arguments.job_id)
     reply = await call(command=CreateFlow(task_content="Add tests", model="custom"))
-    assert reply.error == "inactive initial assignment"
+    assert reply.error == "inactive coding assignment"
     assert [row.id for row in ConsoleStore(store.database).flows().items] == [source.id]

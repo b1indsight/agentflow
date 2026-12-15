@@ -287,8 +287,10 @@ class WorkerExecution:
     ) -> R:
         """Never replay repository calls across assignments or connections."""
         assignment = self.lease()
-        if assignment is None or not isinstance(assignment.task, CodingTask) or assignment.task.pr_number is not None:
-            raise WorkerProtocolError("Flow tool requires an active initial assignment")
+        if assignment is None or not isinstance(assignment.task, CodingTask) or assignment.task.purpose != "code":
+            raise WorkerProtocolError("Flow tool requires an active coding assignment")
+        if isinstance(query, FlowSearchQuery) and assignment.task.pr_number is not None:
+            raise WorkerProtocolError("Flow search requires an active initial assignment")
         if handler is None:
             raise WorkerProtocolError("Flow tool unavailable")
         identity = ExecutionIdentity(job_id=assignment.job_id, assignment_token=assignment.assignment_token)

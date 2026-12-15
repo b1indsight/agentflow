@@ -6,9 +6,10 @@ import asyncio
 from uuid import UUID
 
 from app.contracts.console import ConsoleFailure
-from app.contracts.protocol.common import ExecutionIdentity, result_header
+from app.contracts.protocol.common import result_header
 from app.contracts.protocol.tools import (
     CreateFlowCall,
+    FlowCommandCall,
     FlowSearchCall,
     FlowSearchItem,
     FlowSearchPage,
@@ -58,19 +59,23 @@ class FlowToolService:
         self._locks: dict[int, asyncio.Lock] = {}
 
     @staticmethod
-    def _require_source(tx: Database, args: ExecutionIdentity, worker_id: str, connection_epoch: str) -> Flow:
+    def _require_source(
+        tx: Database, request: FlowCommandCall | FlowSearchCall, worker_id: str, connection_epoch: str,
+    ) -> Flow:
+        args = request.arguments
         job = JobStore(tx).get_job(args.job_id)
         flow = (
             FlowStore(tx).get_flow(job.required_flow_id)
-            if job is not None and job.kind is JobKind.CODING and not job.continues_pr else None
+            if job is not None and job.coding_purpose == "code" else None
         )
         if (
             job is None or job.started_at is None or job.result_received_at is not None
+            or (isinstance(request, FlowSearchCall) and job.continues_pr)
             or flow is None or not flow.accepts(JobKind.CODING) or flow.current_attempt_id != job.attempt_id
             or not AssignmentStore(tx).assignment_active(job.id, worker_id, args.assignment_token, connection_epoch)
             or StopStore(tx).has_pending(flow.id)
         ):
-            raise FlowToolRejected(FlowToolErrorKind.STALE_ASSIGNMENT, "inactive initial assignment")
+            raise FlowToolRejected(FlowToolErrorKind.STALE_ASSIGNMENT, "inactive coding assignment")
         return flow
 
     def create_flow(
@@ -81,7 +86,7 @@ class FlowToolService:
         command = request.command
         with self.database.transaction() as tx:
             tx.lock_worker(worker_id)
-            source = self._require_source(tx, request.arguments, worker_id, connection_epoch)
+            source = self._require_source(tx, request, worker_id, connection_epoch)
             backend = None
             if command.model is not None:
                 if len(matching_backends) != 1:
@@ -89,7 +94,7 @@ class FlowToolService:
                     raise FlowToolRejected(FlowToolErrorKind.INVALID_REQUEST, error)
                 backend = matching_backends[0]
             created = ControlService(database=tx).create_flow(
-                source.repo, None, source.installation_id, base_branch=source.base_branch,
+                source.repo, None, source.installation_id, base_branch=command.base_branch or source.base_branch,
                 task_content=command.task_content, coding_agent=backend, coding_model=command.model,
             )
             if created is None:
@@ -104,7 +109,7 @@ class FlowToolService:
         with self.database.transaction() as tx:
             # Cross-Flow commands can acquire two different workers in opposite order.
             tx.lock_workers()
-            self._require_source(tx, request.arguments, worker_id, connection_epoch)
+            self._require_source(tx, request, worker_id, connection_epoch)
             try:
                 ControlService(database=tx).append_agent_task(
                     command.flow_id, command.instruction.strip(), str(UUID(request.message_id)),
@@ -115,11 +120,10 @@ class FlowToolService:
 
     def search(self, request: FlowSearchCall, *, worker_id: str, connection_epoch: str) -> FlowSearchResult:
         """Resolve scope from the live, started delivery coding job in the same snapshot as its page."""
-        args = request.arguments
         header = result_header(request.message_id)
         with self.database.read_snapshot() as tx:
             try:
-                flow = self._require_source(tx, args, worker_id, connection_epoch)
+                flow = self._require_source(tx, request, worker_id, connection_epoch)
                 page = ConsoleStore(tx).flows(repo_scope=flow.repo, q=request.query.q,
                                               limit=request.query.limit, cursor=request.query.cursor)
             except FlowToolRejected as exc:

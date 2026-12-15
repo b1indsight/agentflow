@@ -49,8 +49,15 @@ class _EmbeddedServer(uvicorn.Server):
 class WorkerMCP:
     """Serve assignment-scoped tools through one execution and revoke access on exit."""
 
-    def __init__(self, caller: FlowToolCaller, vcs_context: VcsExecutionContext, *, allow_open_pr: bool = True) -> None:
-        self.allow_open_pr = allow_open_pr
+    def __init__(
+        self, caller: FlowToolCaller, vcs_context: VcsExecutionContext, *,
+        allow_open_pr: bool = True, allow_commands: bool = True,
+    ) -> None:
+        self.available_tools = {"request_user_input"}
+        if allow_open_pr:
+            self.available_tools.update(("open_pr", "search_flows"))
+        if allow_commands:
+            self.available_tools.update(("create_flow", "send_coding_command"))
         self.caller = caller
         self.vcs_context = vcs_context
         self.token = SecretStr(secrets.token_urlsafe(32))
@@ -151,7 +158,7 @@ class WorkerMCP:
                                 "required": ["message"], "additionalProperties": False},
             }, {
                 "name": "create_flow",
-                "description": "Queue a new task on the same base branch. Optional model ID selects the coding backend. Returns flow_id.",
+                "description": "Create a Flow with an optional base branch and coding model. Returns flow_id.",
                 "inputSchema": CreateFlow.model_json_schema(),
             }, {
                 "name": "send_coding_command",
@@ -168,14 +175,16 @@ class WorkerMCP:
                 "annotations": {"readOnlyHint": True},
                 "inputSchema": FlowSearchQuery.model_json_schema(),
             }]
-            available = [tool for tool in tools if self.allow_open_pr or tool["name"] == "request_user_input"]
+            available = [tool for tool in tools if tool["name"] in self.available_tools]
             return {"tools": sorted(available, key=lambda tool: str(tool["name"]))}
         params = request.get("params")
         if method != "tools/call" or not isinstance(params, dict):
             raise ValueError("unknown MCP method or tool")
         arguments = params.get("arguments")
         name = params.get("name")
-        if self.allow_open_pr and name in ("search_flows", "create_flow", "send_coding_command"):
+        if not isinstance(name, str) or name not in self.available_tools:
+            raise ValueError("unknown MCP method or tool")
+        if name in ("search_flows", "create_flow", "send_coding_command"):
             try:
                 if name == "search_flows":
                     page = await self.caller.search_flows(FlowSearchQuery.model_validate(arguments))
@@ -187,9 +196,7 @@ class WorkerMCP:
                 return {"isError": True, "content": [{"type": "text", "text": str(exc)}]}
             return {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False)}],
                     "structuredContent": data}
-        pause = params.get("name") == "request_user_input"
-        if not pause and (not self.allow_open_pr or params.get("name") != "open_pr"):
-            raise ValueError("unknown MCP method or tool")
+        pause = name == "request_user_input"
         if (not isinstance(arguments, dict) or set(arguments) != ({"message"} if pause else {"title", "body"})
                 or any(not isinstance(value, str) for value in arguments.values())):
             raise ValueError("invalid completion tool arguments")
