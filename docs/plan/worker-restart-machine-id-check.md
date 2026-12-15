@@ -63,3 +63,23 @@ assert store.flows.get_flow_execution(flow.id).released_at is None
 保持 [停止确认规则](../operations/cancel-drain.md)和工作区代次不变。两端使用现有报文字段，先升级 Worker，使正在清理的请求可被识别。实施时同步更新[恢复说明](../feature-walkthroughs/recovery.md)。没有新的执行证据时，原工作区仍需人工核实。本次不增加强制释放功能。
 
 **未采用的方案。** 缺少旧进程句柄不能证明旧执行器已退出，直接确认停止或回答未接单会让工作区过早释放。只在 Worker 吞掉异常会让控制端继续等回执并可能触发接收超时。仅跳过注册阶段的请求也挡不住下一轮轮询。
+
+### 003 重启后由 Worker 直接确认停止（提议，待批准）
+
+本提议取代 [002](#002-重启后隔离无法确认停止的-job提议待批准)。只修改 Worker 的停止处理。重启后，若本地已有 `started` 记录，停止请求匹配这次分配，且当前 Worker 没有对应的执行器，就按停止成功处理。仅收到停止请求时适用，重启本身不会自动结束 Job。
+
+**验收示例（预期，尚未运行）。** 沿用[重启测试](../../tests/test_stop_protocol.py#L227-L239)的已启动记录和停止请求。在新 Worker 中加载该记录，不启动执行器。
+
+```python
+execution = WorkerExecution(worker_id="w", executor=SimpleNamespace(), state=journal)
+receipt = await execution.stop(request)
+assert receipt == journal.load().stopped
+assert receipt.execution_nonce == journal.load().execution_nonce
+assert await execution.stop(request) == receipt
+```
+
+通过现有连接发送同一请求，验证 Worker 发回 `ExecutionStopped` 并完成停止确认，继续保持连接。若确认丢失，再次重启后重放原回执。控制端无需反复重连即可按原规则结清停止请求。没有收到任务结果时，[控制端将 Job 记为停止导致的失败](../../app/persistence/stops.py#L165-L190)，停止成功不代表编码成功。
+
+**接口与边界。** [Worker 停止流程](../../app/worker/execution/lifecycle.py#L404-L458)继续校验 Flow、Job、分配令牌、停止请求和执行 nonce，沿用[持久化回执及确认机制](../../app/worker/state/execution.py#L240-L269)。有执行器时仍等待取消和清理，清理失败不能报告成功。确实未接单时仍返回 `not_received`。控制端、注册字段、协议版本和存储格式均不改动。
+
+**取舍。** 002 会使原工作区长期等待人工核实。新方案允许控制端确认停止并按现有规则复用工作区。新 Worker 无法凭内存中的执行器缺失证明旧子进程已经退出，[外部 CLI 可在独立会话运行](../../app/worker/agents/cli_process.py#L117-L133)。若旧子进程仍在写入，可能与后续任务冲突。部署时需确保旧实例及子进程已停止，Worker 不会凭旧记录猜测或终止系统进程。
