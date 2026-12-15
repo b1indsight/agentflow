@@ -41,3 +41,25 @@ uv run agentflow worker
 - [迁移用例](../../tests/test_remote_e2e.py#L742)在编码确认丢失后冷复制根目录，核对结果、库存和下一轮修订使用的路径。[换卷用例](../../tests/test_workspace_archive.py#L191)覆盖原路径恢复和旧实例拒绝继续操作。
 - 现有 SQLite 字段和控制端协议保持不变。设备号和 inode 的比较限于当前运行期，旧 JSON 导入仍按原路径核验。恢复演练单独报告副本中的记录是否一致。
 - 沿用初始方案的取舍。独立副本间无法共享目录锁，切换前需要停掉旧实例并核验副本。详见[恢复流程](../feature-walkthroughs/recovery.md#同一-worker-id-迁移到新目录)。
+
+### 002 重启后隔离无法确认停止的 Job（提议，待批准）
+
+**触发条件。** Worker 进程重启后，SQLite 中的 Job 仍是 `started`，新进程没有旧执行器，也没有终态或停止回执。若控制端已有待确认的停止请求，[注册流程](../../app/controler/workers/callbacks.py#L202-L220)会先发送 `worker.stop`。此时 [Worker 无法证明旧进程已退出](../../app/worker/execution/lifecycle.py#L427-L436)，[读取停止任务结果](../../app/worker/transport/state.py#L310-L315)时异常传到连接层。重连后同一请求再次触发断线。注册完成后才取消也会经[轮询](../../app/controler/workers/callbacks.py#L282-L295)触发该问题。
+
+**验收示例（预期，尚未运行）。** 在隔离环境启动一个编码 Job，让进程在写入 `started` 后退出，不写终态或停止回执。使用原 ID 和根目录启动新 Worker。分别在新 Worker 注册前和注册后执行以下操作。
+
+```python
+service.cancel(flow)
+stop = store.stops.pending(worker_id)
+assert stop is not None and stop.job_id == job.id
+assert store.flows.get_flow_execution(flow.id).released_at is None
+```
+
+- 连续轮询并跨过心跳超时，连接代次保持不变。该 Job 的停止请求继续待确认，日志能定位 Job 和原因。控制端不为它反复发送停止请求，不重跑编码，也不清理或复用该工作区。另一个空闲工作区仍能在同一连接上接单和交付。
+- 若只是网络中断，原 Worker 正在清理，[新连接仍应等待同一次停止](../../tests/test_stop_protocol.py#L156-L196)。已有真实停止回执时照常重放，未接单时仍按 `not_received` 处理。后续重连若出现可核验的回执，应能结清原请求。
+
+**跨模块行为。** 沿用现有 [RecoveryDescriptor](../../app/contracts/protocol/execution.py#L183-L190)。Worker 报告尚在执行的停止操作时也带上原 `stop_request_id`，区分正在清理和进程重启后没有执行器的情况。该 ID 只关联请求，单独出现不能证明停止。控制端在当前连接内按 Job 和分配令牌记录无法确认执行器退出的 `started` 分配。注册和后续轮询统一跳过对这些分配的停止派发，不建立等待回复的活动调用。已获准恢复并重新启动的归档执行仍可正常停止。新连接重新核对恢复信息，不把本次判断永久写入数据库。
+
+保持 [停止确认规则](../operations/cancel-drain.md)和工作区代次不变。两端使用现有报文字段，先升级 Worker，使正在清理的请求可被识别。实施时同步更新[恢复说明](../feature-walkthroughs/recovery.md)。没有新的执行证据时，原工作区仍需人工核实。本次不增加强制释放功能。
+
+**未采用的方案。** 缺少旧进程句柄不能证明旧执行器已退出，直接确认停止或回答未接单会让工作区过早释放。只在 Worker 吞掉异常会让控制端继续等回执并可能触发接收超时。仅跳过注册阶段的请求也挡不住下一轮轮询。
