@@ -18,25 +18,21 @@ from app.contracts.turn_content import (
 from app.domain.delivery_models import DeliveryReceipt
 from app.worker.workspace.vcs import VcsExecutionContext
 
-# 硬约束：codex 只碰本地 VCS，不碰 GitHub API（平面边界 §3）
-_HARD_CONSTRAINTS = (
-    "Rules:\n"
-    "- Edit code to satisfy the task, then commit locally and push using this repo's VCS "
-    "(see VCS guidance below).\n"
-    "- Decide whether the task needs a pull request. If the completed task produced code changes, "
-    "open a PR after pushing. For any PR, call `flow.open_pr` with the title and body. "
-    "To yield for a decision, manual action, or delegated work instead, call the Flow MCP tool `flow.request_user_input` "
-    "with a message describing what is pending. No reply is required. Use only one completion tool. "
-    "Do NOT use GitHub API/CLI to open a PR or post comments.\n"
-    "- Run the repo's tests / lint if present and keep them green.\n"
+_DELIVERY_SCOPE = (
+    "Follow the applicable repository instructions and tool descriptions. "
+    "Delivery details do not authorize implementation or override approval requirements. "
+    "Reassess those requirements if the scope changes. Ask for clarification when needed.\n"
+    "Only deliver repository changes when the current phase calls for them. "
+    "Otherwise, finish the turn without a commit, push or PR.\n"
+    "Use one completion tool. Do not use GitHub API/CLI to open a PR or post comments.\n"
 )
+
 
 def build_initial_prompt(task_content: str, vcs_guidance: str) -> str:
     """Render the supplied task without assuming a GitHub Issue source."""
     parts = [
         f"# Task\n{task_content}\n",
-        f"# VCS guidance\n{vcs_guidance}\n",
-        _HARD_CONSTRAINTS,
+        f"# VCS guidance\n{_DELIVERY_SCOPE}\n{vcs_guidance}\n",
         _PROGRESS_INSTRUCTION,
         _OUTPUT_INSTRUCTION,
     ]
@@ -53,14 +49,13 @@ def build_initial_correction_prompt(
         "delivery. If the remote has changed, report the blocker without overwriting it."
         if delivery is not None else
         "No successful flow.open_pr receipt was received. Inspect earlier tool results and verify "
-        "any uncertain side effects before retrying them. After fixing, testing and pushing, "
-        "complete the appropriate tool from the task instructions. If request_user_input already "
+        "any uncertain side effects before retrying them. If request_user_input already "
         "succeeded, keep that choice and correct the final result."
     )
     return "\n\n".join([
         f"Completion verification failed [{stage}]: {detail}",
-        ("Continue this task in the same session and repository. Diagnose and fix this failure, "
-        "then satisfy the original task, repo tests and review gates before finishing."),
+        ("Continue this task in the same session and repository. Correct the failure within "
+        "the current task phase. Verification errors do not authorize implementation or delivery."),
         (f"Frozen target: branch {context.branch}; remote {context.remote}. "
          f"Captured Git base: {context.git_base_sha or '(unavailable)'}. "
          f"Captured jj working copy: {context.jj_base_sha or '(unavailable)'}. "

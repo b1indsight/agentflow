@@ -299,10 +299,11 @@ def agent_guidance(branch: str, *, remote: str = "origin") -> str:
     """Tell CodingAgent the VCS completion contract without preselecting Git or jj."""
 
     return (
-        "Inspect the repository conventions and actual VCS metadata, then choose the repository's "
-        "native Git or Jujutsu (jj) workflow yourself. Start from the current checkout, create the "
-        f"exact branch or bookmark `{branch}`, make at least one new commit, and push it to "
-        f"`{remote}`. Leave no uncommitted changes."
+        "When delivering repository changes, inspect the repository conventions and actual VCS metadata, "
+        "then choose the repository's native Git or Jujutsu (jj) workflow. "
+        f"Start from the current checkout, create or reuse the exact branch or bookmark `{branch}`, "
+        f"run applicable tests and lint, make at least one new commit, and push it to `{remote}`. "
+        "Leave no uncommitted changes."
     )
 
 
