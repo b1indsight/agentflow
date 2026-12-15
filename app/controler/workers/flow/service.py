@@ -93,8 +93,14 @@ class FlowToolService:
                     error = "ambiguous_model" if matching_backends else "model_not_available"
                     raise FlowToolRejected(FlowToolErrorKind.INVALID_REQUEST, error)
                 backend = matching_backends[0]
+            base_branch = command.base_branch
+            if base_branch is None:
+                delivery = AttemptStore(tx).get_current_attempt(source).delivery
+                if delivery is None:
+                    raise FlowToolRejected(FlowToolErrorKind.CONFLICT, "source_branch_unavailable")
+                base_branch = delivery.branch
             created = ControlService(database=tx).create_flow(
-                source.repo, None, source.installation_id, base_branch=command.base_branch,
+                source.repo, None, source.installation_id, base_branch=base_branch,
                 task_content=command.task_content, coding_agent=backend, coding_model=command.model,
             )
             if created is None:

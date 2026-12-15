@@ -32,7 +32,9 @@ class FlowToolArguments(ExecutionIdentity):
 
 
 class CreateFlow(ProtocolModel):
-    base_branch: str | None = Field(default=None, description="Optional Git base branch. Omit to use normal Flow creation defaults.")
+    base_branch: str | None = Field(
+        default=None, description="Defaults to the source Flow's working branch. Push it first or specify a remote branch.",
+    )
     model: ModelId | None = Field(default=None, description="Exact model ID from a single online coding backend.")
     task_content: str = Field(min_length=1, max_length=32768, pattern=r"^[^\x00]*$")
 
