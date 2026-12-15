@@ -225,16 +225,14 @@ class JobCoordinator:
             if owner.allowed_coding_agents is not None:
                 prepared.coding_agent = attempt.coding_agent
             defaults = SettingsStore(self.database).get().models.get(attempt.coding_agent)
-            if isinstance(prepared, CodingTask) and attempt.coding_model is not None:
-                model = attempt.coding_model
-                # Effort settings are model-specific and may be invalid for a different model.
-                if defaults is not None and defaults.model == model:
-                    effort = defaults.effort
-            elif defaults is not None:
+            if defaults is not None:
                 if isinstance(prepared, AskTask):
                     model, effort = defaults.utility_model, defaults.utility_effort
                 else:
                     model, effort = defaults.model, defaults.effort
+            if isinstance(prepared, CodingTask) and attempt.coding_model not in (None, model):
+                # A different model may not support the default model's reasoning effort.
+                model, effort = attempt.coding_model, None
         try:
             secret = await self._assignment_secret(job, prepared)
         except Exception as exc:  # noqa: BLE001 - signing errors become durable control failures

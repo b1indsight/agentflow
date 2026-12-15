@@ -14,6 +14,7 @@ from app.contracts.protocol.common import (
     ProtocolModel,
     ToolResult,
     _ExecutionCall,
+    call_header,
 )
 from app.domain.branches import validate_base_branch
 from app.domain.delivery_models import DeliveryReceipt
@@ -49,16 +50,23 @@ class CreateFlow(ProtocolModel):
             raise ValueError("provide a nonblank task of at most 32 KiB")
         return self
 
+    def to_call(self, identity: ExecutionIdentity) -> CreateFlowCall:
+        return CreateFlowCall(**call_header(), method="flow.create_flow", arguments=identity, command=self)
+
 
 class SendCodingCommand(ProtocolModel):
     flow_id: int = Field(strict=True, gt=0, le=2**63 - 1)
     instruction: str = Field(min_length=1, max_length=16000, pattern=r"^[^\x00]*$")
 
-    @model_validator(mode="after")
-    def _validate_instruction(self) -> SendCodingCommand:
-        if not self.instruction.strip():
+    @field_validator("instruction")
+    @classmethod
+    def _validate_instruction(cls, value: str) -> str:
+        if not (instruction := value.strip()):
             raise ValueError("provide a nonblank instruction")
-        return self
+        return instruction
+
+    def to_call(self, identity: ExecutionIdentity) -> SendCodingCommandCall:
+        return SendCodingCommandCall(**call_header(), method="flow.send_coding_command", arguments=identity, command=self)
 
 
 type FlowCommand = CreateFlow | SendCodingCommand

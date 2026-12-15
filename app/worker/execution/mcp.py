@@ -27,6 +27,14 @@ from app.contracts.protocol.tools import (
 from app.domain.delivery_models import DeliveryReceipt
 from app.worker.workspace.vcs import VcsExecutionContext, VcsOutcome, verify_pushed_outcome
 
+_COMMANDS: dict[str, tuple[type[FlowCommand], str]] = {
+    "create_flow": (CreateFlow, "Create a Flow with an optional base branch and coding model. Returns flow_id."),
+    "send_coding_command": (
+        SendCodingCommand,
+        "Queue a coding instruction by Flow ID, including across repositories and installations. Returns flow_id.",
+    ),
+}
+
 
 class FlowToolCaller(Protocol):
     async def flow_command(self, command: FlowCommand) -> int: ...
@@ -57,7 +65,7 @@ class WorkerMCP:
         if allow_open_pr:
             self.available_tools.update(("open_pr", "search_flows"))
         if allow_commands:
-            self.available_tools.update(("create_flow", "send_coding_command"))
+            self.available_tools.update(_COMMANDS)
         self.caller = caller
         self.vcs_context = vcs_context
         self.token = SecretStr(secrets.token_urlsafe(32))
@@ -157,14 +165,6 @@ class WorkerMCP:
                 "inputSchema": {"type": "object", "properties": {"message": {"type": "string", "minLength": 1, "maxLength": 4000}},
                                 "required": ["message"], "additionalProperties": False},
             }, {
-                "name": "create_flow",
-                "description": "Create a Flow with an optional base branch and coding model. Returns flow_id.",
-                "inputSchema": CreateFlow.model_json_schema(),
-            }, {
-                "name": "send_coding_command",
-                "description": "Queue a coding instruction by Flow ID, including across repositories and installations. Returns flow_id.",
-                "inputSchema": SendCodingCommand.model_json_schema(),
-            }, {
                 "name": "search_flows",
                 "description": (
                     "Search task summaries in this assignment's repository. Combine title or ID text "
@@ -175,6 +175,10 @@ class WorkerMCP:
                 "annotations": {"readOnlyHint": True},
                 "inputSchema": FlowSearchQuery.model_json_schema(),
             }]
+            tools.extend(
+                {"name": name, "description": description, "inputSchema": schema.model_json_schema()}
+                for name, (schema, description) in _COMMANDS.items()
+            )
             available = [tool for tool in tools if tool["name"] in self.available_tools]
             return {"tools": sorted(available, key=lambda tool: str(tool["name"]))}
         params = request.get("params")
@@ -184,13 +188,13 @@ class WorkerMCP:
         name = params.get("name")
         if not isinstance(name, str) or name not in self.available_tools:
             raise ValueError("unknown MCP method or tool")
-        if name in ("search_flows", "create_flow", "send_coding_command"):
+        if name == "search_flows" or name in _COMMANDS:
             try:
                 if name == "search_flows":
                     page = await self.caller.search_flows(FlowSearchQuery.model_validate(arguments))
                     data = page.model_dump(mode="json")
                 else:
-                    schema = CreateFlow if name == "create_flow" else SendCodingCommand
+                    schema, _ = _COMMANDS[name]
                     data = {"flow_id": await self.caller.flow_command(schema.model_validate(arguments))}
             except (RuntimeError, ConnectionError, TimeoutError) as exc:
                 return {"isError": True, "content": [{"type": "text", "text": str(exc)}]}

@@ -118,7 +118,7 @@ class FlowToolService:
             self._require_source(tx, request, worker_id, connection_epoch)
             try:
                 ControlService(database=tx).append_agent_task(
-                    command.flow_id, command.instruction.strip(), str(UUID(request.message_id)),
+                    command.flow_id, command.instruction, str(UUID(request.message_id)),
                 )
             except (AgentTaskRejected, FlowReadOnly) as exc:
                 raise FlowToolRejected(FlowToolErrorKind.CONFLICT, str(exc)) from exc
