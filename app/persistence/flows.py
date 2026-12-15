@@ -35,7 +35,7 @@ from app.persistence.database import Database, Repository, required
 from app.persistence.results import RESOURCE_JOB_SQL, UNCONFIRMED_EFFECT_SQL
 from app.persistence.session_archives import SessionArchiveStore
 
-_EXECUTION_FIELDS = "flow_id,worker_id,workspace,generation,bound_at,recovery_deadline,released_at"
+_EXECUTION_FIELDS = "flow_id,worker_id,workspace,generation,bound_at,released_at"
 
 
 def _delivery_row(**row: Any) -> FlowDelivery | None:

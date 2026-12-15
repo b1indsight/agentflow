@@ -686,7 +686,10 @@ def test_idle_flow_binding_is_not_released_by_recovery_timeout(
         store.workers.worker_disconnected("worker-a", "lost", "epoch-a")
         execution = store.flows.get_flow_execution(flow.id)
         assert execution is not None
-        assert execution.recovery_deadline == now + timedelta(seconds=30)
+        assert execution.released_at is None
+        assert sql_one(
+            store, "SELECT recovery_deadline FROM flow_executions WHERE flow_id=%s", (flow.id,),
+        ) == {"recovery_deadline": None}
 
         now += timedelta(seconds=31)
         assert store.assignments.sweep_expired_assignments() == (0, 0)

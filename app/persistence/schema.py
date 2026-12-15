@@ -178,7 +178,6 @@ CREATE TABLE IF NOT EXISTS flow_executions (
   workspace TEXT NOT NULL,
   generation BIGINT NOT NULL CHECK (generation>0),
   bound_at TIMESTAMPTZ NOT NULL,
-  recovery_deadline TIMESTAMPTZ,
   released_at TIMESTAMPTZ
 );
 CREATE UNIQUE INDEX IF NOT EXISTS ux_flow_executions_workspace_active
@@ -361,7 +360,9 @@ BASE_BRANCH_UPGRADE = (
 COLUMN_ADDITIONS = {
     ("attempts", "awaiting_input"): "ALTER TABLE attempts ADD COLUMN IF NOT EXISTS awaiting_input BOOLEAN NOT NULL DEFAULT FALSE",
     ("flows", "base_branch"): "ALTER TABLE flows ADD COLUMN IF NOT EXISTS base_branch TEXT NOT NULL DEFAULT 'main'",
+    # Keep unused flow_executions columns for the updater's live-column preservation check.
     ("flow_executions", "repo_identity"): "ALTER TABLE flow_executions ADD COLUMN IF NOT EXISTS repo_identity TEXT",
+    ("flow_executions", "recovery_deadline"): "ALTER TABLE flow_executions ADD COLUMN IF NOT EXISTS recovery_deadline TIMESTAMPTZ",
     ("attempts", "coding_agent"): "ALTER TABLE attempts ADD COLUMN IF NOT EXISTS coding_agent TEXT"
         " CHECK (coding_agent IN ('codex','amp','agy'))",
     ("workers", "allowed_coding_agents"): "ALTER TABLE workers ADD COLUMN IF NOT EXISTS allowed_coding_agents TEXT[]"
