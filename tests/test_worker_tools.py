@@ -1,6 +1,7 @@
 import asyncio
 import signal
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -18,7 +19,13 @@ async def test_worker_mcp_http_open_pr_and_lifecycle(tmp_path, monkeypatch):
     async def verify(context):
         return outcome
 
+    commands = []
+
     class Caller:
+        async def flow_command(self, command):
+            commands.append(command.model_dump())
+            return 42
+
         async def search_flows(self, query):
             from app.contracts.protocol.tools import FlowSearchPage
 
@@ -48,7 +55,9 @@ async def test_worker_mcp_http_open_pr_and_lifecycle(tmp_path, monkeypatch):
         })
         assert notified.status_code == 202 and not notified.content
         listed = (await client.post(server.url, headers=headers, json=request)).json()
-        assert {item["name"] for item in listed["result"]["tools"]} == {"open_pr", "request_user_input", "search_flows"}
+        assert {item["name"] for item in listed["result"]["tools"]} == {
+            "open_pr", "request_user_input", "search_flows", "create_flow", "send_coding_command",
+        }
         for _ in range(2):
             search = (await client.post(server.url, headers=headers, json={
                 "jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {
@@ -56,6 +65,22 @@ async def test_worker_mcp_http_open_pr_and_lifecycle(tmp_path, monkeypatch):
                 },
             })).json()
             assert search["result"]["structuredContent"]["counts"] == {"blocked": 0}
+        # Reject attempts to choose a different repository before forwarding a write.
+        invalid = await client.post(server.url, headers=headers, json={
+            "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+            "params": {"name": "create_flow", "arguments": {"task_content": "Fix login", "repo": "other/repo"}},
+        })
+        assert invalid.json()["error"]["code"] == -32602 and not commands
+        for name, args in [
+            ("create_flow", {"task_content": "Fix login", "model": "example/login", "base_branch": "release/1.x"}),
+            ("send_coding_command", {"flow_id": 42, "instruction": "Add tests"}),
+        ]:
+            response = await client.post(server.url, headers=headers, json={
+                "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                "params": {"name": name, "arguments": args},
+            })
+            assert response.json()["result"]["structuredContent"] == {"flow_id": 42}
+            assert commands[-1] == args
         assert server.last_result is None
         called = (await client.post(server.url, headers=headers, json={
             "jsonrpc": "2.0", "id": 2, "method": "tools/call",
@@ -74,6 +99,30 @@ async def test_worker_mcp_http_open_pr_and_lifecycle(tmp_path, monkeypatch):
     async with httpx.AsyncClient(trust_env=False) as client:
         with pytest.raises(httpx.ConnectError):
             await client.post(server.url, json=request)
+
+
+async def test_pr_revision_can_delegate_without_reopening_pr(tmp_path):
+    # A PR already exists, but the agent may still need a backport or follow-up task.
+    caller = SimpleNamespace(flow_command=AsyncMock(return_value=42))
+    context = VcsExecutionContext(tmp_path, "flow/test", "origin", None, None, None, None, None)
+    server = mcp.WorkerMCP(caller, context, allow_open_pr=False)
+    listed = await server._dispatch({"method": "tools/list"})
+    assert {tool["name"] for tool in listed["tools"]} == {
+        "request_user_input", "create_flow", "send_coding_command",
+    }
+    for name, args in [
+        ("create_flow", {"task_content": "Backport", "base_branch": "release/1.x"}),
+        ("send_coding_command", {"flow_id": 42, "instruction": "Add tests"}),
+    ]:
+        reply = await server._dispatch({"method": "tools/call", "params": {"name": name, "arguments": args}})
+        assert reply["structuredContent"] == {"flow_id": 42}
+    with pytest.raises(ValueError, match="unknown MCP"):
+        await server._dispatch({"method": "tools/call", "params": {"name": "open_pr"}})
+    with pytest.raises(ValueError, match="invalid base_branch"):
+        await server._dispatch({"method": "tools/call", "params": {
+            "name": "create_flow", "arguments": {"task_content": "Backport", "base_branch": "../bad"},
+        }})
+    assert caller.flow_command.await_count == 2
 
 
 async def test_cancelled_invocation_closes_mcp_without_replacing_worker_signal_handler(tmp_path):

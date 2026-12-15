@@ -1,30 +1,25 @@
 # 设计提案：一个 Flow 如何委派任务并验收结果
 
-**状态：未实现。** 假设一个 Flow 在修改解析器，希望另一个 Flow 独立准备兼容性样例，最后由前者检查样例是否覆盖旧格式。这要求系统能回答三个问题：谁委派给谁？父任务退出后，谁记得它还在等什么？它验收的是哪一版样例？本文讨论这些问题。要使用今天的功能，请看[功能走查](../feature-walkthroughs/README.md)。
+**当前进度**　Agent 已能创建独立 Flow 和追加编码指令。本文后半部分讨论如何记录父子关系、等待子任务完成和验收特定版本的结果。这些能力仍在设计中。
 
-这里的 Flow 是用户能持续跟进的一项工作；Attempt 是其中一次开工，Job 是工作端领取并执行的一步。在同一个 Flow 里，用户可以先让编码者修改解析器，再请它根据评审补样例。两步围绕同一次交付，用户能在原 PR 核对变化。如果希望另一项工作独占自己的目录、自己决定何时交付，而且原任务必须对某个特定版本作出决定，那就多了一层跨 Flow 的责任。即便两个 Flow 恰好服务同一仓库、使用同一个 worker，也不能从这种巧合推断出委派关系。
+## 当前可用的 Flow MCP 工具
 
-## 当前能复用的边界
+假设一个 Flow 正在修改解析器，想让另一个 Flow 准备兼容性样例。可以先推送当前工作分支，再调用 `create_flow(task_content="为旧格式准备兼容性样例")`。如果返回 `flow_id=42`，可以接着调用 `send_coding_command(flow_id=42, instruction="补充空文件样例")`。两次返回都只确认任务已入队。
 
-**创建：谁可以开始一项独立工作？** [Issue 标签处理器](../../app/controler/events/router.py#L60-L72)要求标签匹配且发送者在允许名单内。[控制台路由](../../app/controler/http/api.py#L61-L83)要求通过[所有者身份验证](../../app/controler/access.py#L42-L69)；其 [`create_flow`](../../app/controler/http/console.py#L224-L251)还检查请求同源，以指定的 GitHub installation 重新读取仓库，拒绝归档仓库；若指定 Issue，还必须能读到它。
+| 工具 | 可用时机 | 范围和行为 |
+|---|---|---|
+| [`create_flow`](../../app/controler/workers/flow/service.py#L81) | 首次编码或修改已有 PR | 在当前仓库创建独立 Flow。默认从来源 Flow 的工作分支开始，也可指定 `base_branch`。新工作分支名由模型根据新任务生成。 |
+| [`send_coding_command`](../../app/controler/workers/flow/service.py#L110) | 首次编码或修改已有 PR | 按 ID 向可写 Flow 追加指令，可以跨仓库、跨 GitHub App 安装。目标忙碌时指令会排队。 |
+| [`search_flows`](../../app/controler/workers/flow/service.py#L127) | 首次编码 | 在来源仓库内查询任务摘要。搜索结果不建立父子关系。 |
 
-两个入口都调用 [`ControlService.create_flow`](../../app/controler/workflow/service.py#L106-L130)。它在事务内按仓库和 Issue 避免重复开工；直接输入的两份相同正文没有这个去重保证。[`FlowStore.create_flow`](../../app/persistence/flows.py#L62-L90)要求 Issue 号与正文恰好有一个，写入 Flow、首个 Attempt 和创建事实；服务在同一事务里排 INITIAL Job。这条调用链没有父任务参数。[`Flow.child_flow_ids` 的默认值和 NULL 处理](../../app/domain/models.py#L118-L149)都返回仅含自身 ID 的数组，不能据此认定存在受委派的子任务。
+### 从调用到执行
 
-**搜索：能发现什么，谁可以看？** 首轮 Agent 访问本机工具时，[`WorkerMCP._handle`](../../app/worker/execution/mcp.py#L87-L99)先核对 Host、Origin 和 Bearer token。[`_dispatch` 的 `search_flows` 分支](../../app/worker/execution/mcp.py#L154-L165)接收查询、分页大小和游标；[服务端 `on_search`](../../app/controler/workers/flow.py#L50-L60)带上实际 worker 和连接代次调用 [`FlowToolService.search`](../../app/controler/workflow/tools.py#L54-L79)。它在一个只读快照内核对已启动、未收终态的 INITIAL Job、当前 Attempt、分配凭据和停止状态，再用 **Job 所属 Flow 的仓库** 查询。结果是分页摘要；换连接后沿用旧权限、改用修订 Job、或遇到停止请求都会被拒绝。搜索不写关系，也不给结果行授予操作权。见[仓库范围和过期权限测试](../../tests/test_flow_search.py#L25-L105)。
+1. [Worker MCP](../../app/worker/execution/mcp.py#L142) 校验参数并通过当前连接发送请求。[控制端路由](../../app/controler/workers/flow/routes.py#L56)按工具名分派。纯问答任务不能创建 Flow 或追加指令。
+2. 创建时若指定 `model`，控制端先查询[在线模型目录](../../app/controler/workers/catalog.py#L55)。模型 ID 需要精确匹配一个后端。指定的模型和后端保存在当前 Attempt，重试时沿用。[准备任务仍使用辅助模型](../../app/controler/workflow/coordinator.py#L227)。
+3. [写入前](../../app/controler/workers/flow/service.py#L62)，控制端在事务内重新核对当前 Attempt、编码任务、连接、分配凭据和停止状态。即使查询模型期间发生停止，也不能继续创建。见[停止时序测试](../../tests/test_flow_search.py#L204)。
+4. [常规创建流程](../../app/controler/workflow/creation.py#L18)写入 Flow、首个 Attempt 和工作区初始化任务。[追加指令](../../app/controler/workflow/service.py#L256)沿用目标 Flow 的编码队列。追加指令按请求 ID 去重，直接创建 Flow 不按任务正文去重。重新调用 MCP 会生成新请求 ID，连接中断后应先核对任务记录，避免重复提交。
 
-**等待：谁在等谁？** 本机 [`request_user_input`](../../app/worker/execution/mcp.py#L166-L185)只接受 `message`；去空白后须有 1–4000 个字符，且同一次运行不能再成功调用另一项完成工具。它先把问题留在本次调用的内存里，没有远程 `wait` 请求。首轮终态到达后，[`initial_plan` 核对结果](../../app/controler/workflow/initial.py#L38-L56)：[分支、已推送 SHA、现有交付状态须匹配，且不能同时带 PR 回执](../../app/controler/workflow/initial.py#L88-L108)。直到 [`ResultApplication._commit`](../../app/controler/workflow/results.py#L467-L480) 才按版本更新交付为 `waiting` 并将问题写入活动记录。若选择的是 `open_pr`，同一个 MCP 分支会核验推送，再通过[实际注册的 `flow.open_pr` 路由](../../app/controler/workers/flow.py#L50-L53)准备本 Attempt 的 PR，见[交付的三个时刻](decisions.md)。
-
-**续办：人怎样把答案送回原任务？** 控制台[追加指令](../../app/controler/http/console.py#L341-L360)调用 [`append_agent_task`](../../app/controler/workflow/service.py#L309-L342)，按 Flow 和请求 ID 持久化输入；同 ID 同内容重送无副作用，换了内容则拒绝。控制端可在重启后扫描待用输入。[`_queue_agent_inputs`](../../app/controler/workflow/service.py#L344-L374)检查当前交付、绑定、待停止和忙碌 Job 等条件，满足时为 `waiting` 的原 Flow 排 INITIAL；忙碌时可以先收下消息。没有子 Flow 发布事件，也没有验证子结果版本。见[重启后依序交付原消息](../../tests/test_console_api.py#L516-L533)。
-
-### 两个今天就能核对的例子
-
-**查找相关工作。** 输入是两个仓库，各有两个排队中的 Flow，四项工作的标题都叫 `Same title`。在 `owner/repo` 的范围内查询 `status:queued "Same title"`，每页取一项。[分页测试](../../tests/test_flow_search.py#L25-L49)先检查第一页：匹配总数为二，有下一页，游标中的最大 ID 属于本仓库；接着用同一游标读取第二页，两页合起来只包含本仓库的两个 ID。把游标拿到另一仓库继续翻页会失败，在原范围中显式筛选 `repo:other/repo` 则得到空页。注意这个区别：前者把分页位置用在了错误的范围，后者提交了合法查询，只是条件互不相容。两者都不能借此扩大可见范围。
-
-对解析器作者来说，搜索的实际用途是避免重复工作：若看到一项现成的样例任务，可以把线索交给人检查。搜索结果没有“等待它完成”的含义，控制端也没有因此取得给那项任务发指令的授权。即使目标行一直存在，只要本次 INITIAL Job 的权限过期，原调用者也不能沿用上一次搜索的权限。本文后面提出的委派需要单独校验谁有权使用某条关系。
-
-**把额外要求交给自己。** [消息顺序测试](../../tests/test_console_api.py#L516-L533)先以 `Original task` 和一张图片创建工作。在还没有 worker 和 PR 时，用户依次追加 `First note`、`Second note`，两条指令使用不同的请求 ID。注册 worker 并分配首轮 Job 后，准备器把三段正文按原顺序组合，相邻两段之间保留一个空行，同时保留图片。针对同一个 Job 再次准备，正文与图片不变：它没有再次追加两段指令，也没有创建一个专门处理第二条指令的 Flow。这条路径适合“请顺便补空文件用例”。如果目标是把样例分给独立作者并让解析器任务等它提交，就缺少接收者、依赖关系和结果版本三个输入。
-
-**从下一节起都是提案。** `spawn`、`wait`、`accept` 等是描述预期行为的名字；下面的关系、等待记录和结果版本均未实现，没有对应的可调用 API。
+当前 Flow 可用 `request_user_input` 暂停，待收到新输入后继续。其他 Flow 完成时不会自动唤醒它，也不会自动提交结果供它验收。下面的 `spawn`、`wait`、`accept` 等名称用于描述提案。
 
 ## 提案一：把委派关系存入控制端
 

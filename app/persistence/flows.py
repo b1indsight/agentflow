@@ -58,13 +58,15 @@ _DELIVERY_ROW = kwargs_row(_delivery_row)
 class AttemptStore(Repository):
     """Persist attempts, session progress, and delivery state."""
 
-    def create(self, flow_id: int, *, coding_agent: CodingBackend | None, created_at: datetime) -> Attempt:
+    def create(
+        self, flow_id: int, *, coding_agent: CodingBackend | None, created_at: datetime, coding_model: str | None = None,
+    ) -> Attempt:
         """Insert the Attempt in the transaction that selects it on the Flow."""
         if self._db._bound_connection is None:
             raise RuntimeError("Attempt creation requires a workflow transaction")
         return required(self._db.one(
-            "INSERT INTO attempts(flow_id,coding_agent,created_at,updated_at) VALUES (%s,%s,%s,%s) RETURNING *",
-            (flow_id, coding_agent, created_at, created_at), row_factory=_ATTEMPT_ROW,
+            "INSERT INTO attempts(flow_id,coding_agent,coding_model,created_at,updated_at) VALUES (%s,%s,%s,%s,%s) RETURNING *",
+            (flow_id, coding_agent, coding_model, created_at, created_at), row_factory=_ATTEMPT_ROW,
         ))
 
     def get_attempt(self, attempt_id: int) -> Attempt | None:

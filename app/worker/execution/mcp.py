@@ -17,12 +17,28 @@ from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import SecretStr
 
-from app.contracts.protocol.tools import FlowSearchPage, FlowSearchQuery
+from app.contracts.protocol.tools import (
+    CreateFlow,
+    FlowCommand,
+    FlowSearchPage,
+    FlowSearchQuery,
+    SendCodingCommand,
+)
 from app.domain.delivery_models import DeliveryReceipt
 from app.worker.workspace.vcs import VcsExecutionContext, VcsOutcome, verify_pushed_outcome
 
+_COMMANDS: dict[str, tuple[type[FlowCommand], str]] = {
+    "create_flow": (CreateFlow, "Create a Flow with an optional base branch and coding model. Returns flow_id."),
+    "send_coding_command": (
+        SendCodingCommand,
+        "Queue a coding instruction by Flow ID, including across repositories and installations. Returns flow_id.",
+    ),
+}
+
 
 class FlowToolCaller(Protocol):
+    async def flow_command(self, command: FlowCommand) -> int: ...
+
     async def search_flows(self, query: FlowSearchQuery) -> FlowSearchPage: ...
 
     async def call_tool(
@@ -41,8 +57,15 @@ class _EmbeddedServer(uvicorn.Server):
 class WorkerMCP:
     """Serve assignment-scoped tools through one execution and revoke access on exit."""
 
-    def __init__(self, caller: FlowToolCaller, vcs_context: VcsExecutionContext, *, allow_open_pr: bool = True) -> None:
-        self.allow_open_pr = allow_open_pr
+    def __init__(
+        self, caller: FlowToolCaller, vcs_context: VcsExecutionContext, *,
+        allow_open_pr: bool = True, allow_commands: bool = True,
+    ) -> None:
+        self.available_tools = {"request_user_input"}
+        if allow_open_pr:
+            self.available_tools.update(("open_pr", "search_flows"))
+        if allow_commands:
+            self.available_tools.update(_COMMANDS)
         self.caller = caller
         self.vcs_context = vcs_context
         self.token = SecretStr(secrets.token_urlsafe(32))
@@ -152,23 +175,32 @@ class WorkerMCP:
                 "annotations": {"readOnlyHint": True},
                 "inputSchema": FlowSearchQuery.model_json_schema(),
             }]
-            available = [tool for tool in tools if self.allow_open_pr or tool["name"] == "request_user_input"]
+            tools.extend(
+                {"name": name, "description": description, "inputSchema": schema.model_json_schema()}
+                for name, (schema, description) in _COMMANDS.items()
+            )
+            available = [tool for tool in tools if tool["name"] in self.available_tools]
             return {"tools": sorted(available, key=lambda tool: str(tool["name"]))}
         params = request.get("params")
         if method != "tools/call" or not isinstance(params, dict):
             raise ValueError("unknown MCP method or tool")
         arguments = params.get("arguments")
-        if self.allow_open_pr and params.get("name") == "search_flows":
-            query = FlowSearchQuery.model_validate(arguments)
+        name = params.get("name")
+        if not isinstance(name, str) or name not in self.available_tools:
+            raise ValueError("unknown MCP method or tool")
+        if name == "search_flows" or name in _COMMANDS:
             try:
-                page = await self.caller.search_flows(query)
+                if name == "search_flows":
+                    page = await self.caller.search_flows(FlowSearchQuery.model_validate(arguments))
+                    data = page.model_dump(mode="json")
+                else:
+                    schema, _ = _COMMANDS[name]
+                    data = {"flow_id": await self.caller.flow_command(schema.model_validate(arguments))}
             except (RuntimeError, ConnectionError, TimeoutError) as exc:
                 return {"isError": True, "content": [{"type": "text", "text": str(exc)}]}
-            return {"content": [{"type": "text", "text": page.model_dump_json()}],
-                    "structuredContent": page.model_dump(mode="json")}
-        pause = params.get("name") == "request_user_input"
-        if not pause and (not self.allow_open_pr or params.get("name") != "open_pr"):
-            raise ValueError("unknown MCP method or tool")
+            return {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False)}],
+                    "structuredContent": data}
+        pause = name == "request_user_input"
         if (not isinstance(arguments, dict) or set(arguments) != ({"message"} if pause else {"title", "body"})
                 or any(not isinstance(value, str) for value in arguments.values())):
             raise ValueError("invalid completion tool arguments")

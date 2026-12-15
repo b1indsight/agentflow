@@ -132,7 +132,9 @@ def test_run_context_injects_only_scoped_push_and_mcp_capabilities() -> None:
     config = tomllib.loads(next(item for item in args if item.startswith("mcp_servers.flow=")))
     # Codex exec cancels interactive approvals for Flow's completion tools.
     assert config["mcp_servers"]["flow"]["default_tools_approval_mode"] == "approve"
-    assert set(config["mcp_servers"]["flow"]["enabled_tools"]) == {"open_pr", "request_user_input", "search_flows"}
+    assert set(config["mcp_servers"]["flow"]["enabled_tools"]) == {
+        "open_pr", "request_user_input", "search_flows", "create_flow", "send_coding_command",
+    }
     assert not any("mcp_servers.flow.command" in item for item in args)
 
 

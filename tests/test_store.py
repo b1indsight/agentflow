@@ -107,6 +107,15 @@ def test_startup_preserves_legacy_binding_identity(store, service):
         ).fetchone()["attnotnull"]
 
 
+def test_upgrade_preserves_attempts_without_model_overrides(store, service):
+    flow = service.create_flow("owner/repo", 7, 42, coding_agent="amp")
+    with store.connection() as conn:
+        conn.execute("ALTER TABLE attempts DROP COLUMN coding_model")
+    store.init_db()
+    attempt = store.attempts.get_current_attempt(flow)
+    assert (attempt.coding_agent, attempt.coding_model) == ("amp", None)
+
+
 def test_upgrade_fills_missing_flow_base(store, service):
     flow = service.create_flow("owner/repo", 7, 42)
     with store.connection() as conn:

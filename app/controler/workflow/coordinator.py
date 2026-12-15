@@ -230,6 +230,9 @@ class JobCoordinator:
                     model, effort = defaults.utility_model, defaults.utility_effort
                 else:
                     model, effort = defaults.model, defaults.effort
+            if isinstance(prepared, CodingTask) and attempt.coding_model not in (None, model):
+                # A different model may not support the default model's reasoning effort.
+                model, effort = attempt.coding_model, None
         try:
             secret = await self._assignment_secret(job, prepared)
         except Exception as exc:  # noqa: BLE001 - signing errors become durable control failures

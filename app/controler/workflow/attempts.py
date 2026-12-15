@@ -28,10 +28,14 @@ class AttemptService:
         self._attempts = AttemptStore(database)
         self._jobs = JobStore(database)
 
-    def create_attempt(self, flow: Flow, *, coding_agent: CodingBackend | None = None) -> Flow:
+    def create_attempt(
+        self, flow: Flow, *, coding_agent: CodingBackend | None = None, coding_model: str | None = None,
+    ) -> Flow:
         """Select a new Attempt, enqueue workspace initialization and return the updated Flow."""
         started_at = flow.created_at if flow.current_attempt_id is None else self._database.now()
-        attempt = self._attempts.create(flow.id, coding_agent=coding_agent, created_at=started_at)
+        attempt = self._attempts.create(
+            flow.id, coding_agent=coding_agent, coding_model=coding_model, created_at=started_at,
+        )
         flow = self._flows.select_attempt(flow, attempt)
         self.enqueue_initial(flow)
         return flow

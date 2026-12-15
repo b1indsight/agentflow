@@ -5,15 +5,18 @@ from __future__ import annotations
 from enum import StrEnum
 from typing import Literal
 
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 
+from app.contracts.catalog import ModelId
 from app.contracts.console import Phase
 from app.contracts.protocol.common import (
     ExecutionIdentity,
     ProtocolModel,
     ToolResult,
     _ExecutionCall,
+    call_header,
 )
+from app.domain.branches import validate_base_branch
 from app.domain.delivery_models import DeliveryReceipt
 from app.domain.models import VcsKind
 
@@ -29,6 +32,69 @@ class FlowToolArguments(ExecutionIdentity):
     remote_sha: str
 
 
+class CreateFlow(ProtocolModel):
+    base_branch: str | None = Field(
+        default=None, description="Defaults to the source Flow's working branch. Push it first or specify a remote branch.",
+    )
+    model: ModelId | None = Field(default=None, description="Exact model ID from a single online coding backend.")
+    task_content: str = Field(min_length=1, max_length=32768, pattern=r"^[^\x00]*$")
+
+    @field_validator("base_branch")
+    @classmethod
+    def _base_branch(cls, value: str | None) -> str | None:
+        return validate_base_branch(value.strip()) if value is not None else None
+
+    @model_validator(mode="after")
+    def _validate_task(self) -> CreateFlow:
+        if not self.task_content.strip() or len(self.task_content.encode()) > 32768:
+            raise ValueError("provide a nonblank task of at most 32 KiB")
+        return self
+
+    def to_call(self, identity: ExecutionIdentity) -> CreateFlowCall:
+        return CreateFlowCall(**call_header(), method="flow.create_flow", arguments=identity, command=self)
+
+
+class SendCodingCommand(ProtocolModel):
+    flow_id: int = Field(strict=True, gt=0, le=2**63 - 1)
+    instruction: str = Field(min_length=1, max_length=16000, pattern=r"^[^\x00]*$")
+
+    @field_validator("instruction")
+    @classmethod
+    def _validate_instruction(cls, value: str) -> str:
+        if not (instruction := value.strip()):
+            raise ValueError("provide a nonblank instruction")
+        return instruction
+
+    def to_call(self, identity: ExecutionIdentity) -> SendCodingCommandCall:
+        return SendCodingCommandCall(**call_header(), method="flow.send_coding_command", arguments=identity, command=self)
+
+
+type FlowCommand = CreateFlow | SendCodingCommand
+
+
+class CreateFlowCall(_ExecutionCall):
+    method: Literal["flow.create_flow"]
+    arguments: ExecutionIdentity
+    command: CreateFlow
+
+
+class SendCodingCommandCall(_ExecutionCall):
+    method: Literal["flow.send_coding_command"]
+    arguments: ExecutionIdentity
+    command: SendCodingCommand
+
+
+type FlowCommandCall = CreateFlowCall | SendCodingCommandCall
+
+
+class FlowCommandResult(ToolResult):
+    _outcome_spec = ("flow_id", "error", "flow command requires exactly one outcome")
+
+    method: Literal["flow.create_flow", "flow.send_coding_command"]
+    flow_id: int | None = None
+    error: str | None = None
+
+
 class FlowSearchQuery(ProtocolModel):
     q: str = Field(max_length=2000, pattern=r"^[^\x00]*$")
     limit: int = Field(default=50, strict=True, ge=1, le=50)
@@ -36,7 +102,7 @@ class FlowSearchQuery(ProtocolModel):
 
 
 class FlowSearchCall(_ExecutionCall):
-    method: Literal["server.search_flows"]
+    method: Literal["flow.search_flows"]
     arguments: ExecutionIdentity
     query: FlowSearchQuery
 
@@ -60,7 +126,7 @@ class FlowSearchPage(ProtocolModel):
 class FlowSearchResult(ToolResult):
     _outcome_spec = ("page", "error", "flow search requires exactly one outcome")
 
-    method: Literal["server.search_flows"]
+    method: Literal["flow.search_flows"]
     page: FlowSearchPage | None = None
     error: str | None = None
 

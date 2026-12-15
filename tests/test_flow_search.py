@@ -1,4 +1,4 @@
-"""Worker searches are fenced reads over the same PostgreSQL board as the Web console."""
+"""Exercise Flow search and delegation through authenticated worker routes."""
 
 from threading import get_ident
 from unittest.mock import AsyncMock
@@ -7,9 +7,17 @@ import pytest
 
 from app.communication.dispatch import Dispatcher
 from app.communication.server_protocol import ProtocolViolation
+from app.contracts.catalog import CatalogGroup, CatalogModel
 from app.contracts.console import ConsoleFailure
 from app.contracts.protocol.common import ExecutionIdentity, call_header
-from app.contracts.protocol.tools import FlowSearchCall, FlowSearchQuery, FlowSearchResult
+from app.contracts.protocol.tools import (
+    CreateFlow,
+    FlowCommandResult,
+    FlowSearchCall,
+    FlowSearchQuery,
+    FlowSearchResult,
+    SendCodingCommand,
+)
 from app.domain.models import JobKind
 from app.persistence.console import ConsoleStore, PageCursor
 from tests.flow_fixtures import enqueue_job, sql_exec
@@ -43,7 +51,7 @@ def test_repository_scope_covers_rows_counts_watermark_and_cursor(store):
     assert console.flows().counts["queued"] == 4
 
 
-def search_route(store, runtime, job_id, *, epoch="epoch", token="token"):
+def flow_route(store, runtime, job_id, *, epoch="epoch", token="token"):
     callbacks = server_callbacks(runtime, "worker-a", epoch)
     callbacks.dispatch.add(store.jobs.get_job(job_id))
     routes = Dispatcher()
@@ -53,13 +61,17 @@ def search_route(store, runtime, job_id, *, epoch="epoch", token="token"):
     send = AsyncMock()
     callbacks.session.send = send
 
-    async def call(q="", *, assignment_token=token):
-        item = FlowSearchCall(**call_header(), method="server.search_flows",
-                              arguments=ExecutionIdentity(job_id=job_id, assignment_token=assignment_token),
-                              query=FlowSearchQuery(q=q))
+    async def call(q="", *, assignment_token=token, command=None):
+        identity = ExecutionIdentity(job_id=job_id, assignment_token=assignment_token)
+        if command is None:
+            item = FlowSearchCall(**call_header(), method="flow.search_flows", arguments=identity,
+                                  query=FlowSearchQuery(q=q))
+        else:
+            item = command.to_call(identity)
         await routes.route(worker_message(item, epoch=epoch)).run()
         reply, = send.await_args.args[0].payload
-        assert isinstance(reply, FlowSearchResult) and reply.reply_to == item.message_id
+        assert isinstance(reply, FlowSearchResult if command is None else FlowCommandResult)
+        assert reply.reply_to == item.message_id
         return reply
 
     return call
@@ -81,14 +93,14 @@ async def test_control_search_derives_scope_and_rejects_expired_authority(
         return search(*args, **kwargs)
 
     monkeypatch.setattr(runtime.tools, "search", checked_search)
-    call = search_route(store, runtime, job_id)
+    call = flow_route(store, runtime, job_id)
     page = (await call()).page
     assert [row.id for row in page.items] == [flow.id] and sum(page.counts.values()) == 1
     assert (await call("bad:qualifier")).error == "search_invalid"
     with pytest.raises(ProtocolViolation):
         await call(assignment_token="wrong")
     # Even a matching local assignment cannot authorize a superseded database epoch.
-    stale = await search_route(store, runtime, job_id, epoch="superseded")()
+    stale = await flow_route(store, runtime, job_id, epoch="superseded")()
     assert stale.error and stale.page is None
     with store.transaction() as tx:
         tx.lock_workflow(flow.id)
@@ -101,7 +113,7 @@ async def test_control_search_derives_scope_and_rejects_expired_authority(
 async def test_authorization_and_page_share_a_database_snapshot(store, prepared_initial, server_runtime, monkeypatch):
     # A page admitted before revocation must not disclose flows published after revocation.
     flow, _, _, request, _ = prepared_initial
-    call = search_route(store, server_runtime(), request.arguments.job_id)
+    call = flow_route(store, server_runtime(), request.arguments.job_id)
     read = ConsoleStore.flows
 
     def publish_stop_then_read(console, **query):
@@ -117,10 +129,90 @@ async def test_authorization_and_page_share_a_database_snapshot(store, prepared_
     assert (await call()).page is None
 
 
-async def test_active_revision_cannot_search(store, completed_open_initial, server_runtime):
+@pytest.mark.parametrize("purpose", ["code", "answer"])
+async def test_revision_delegation_respects_turn_purpose(store, completed_open_initial, server_runtime, purpose):
     flow, _, _, _, _ = completed_open_initial
-    job = enqueue_job(store, flow.id, JobKind.CODING, {"pr_number": 17})
+    job = enqueue_job(store, flow.id, JobKind.CODING, {"pr_number": 17, "purpose": purpose})
     assert store.assignments.assign_job("worker-a", "revision", "epoch").id == job.id
     assert store.assignments.start_assignment(job.id, job.attempt_id, "worker-a", "revision", "epoch")
-    denied = await search_route(store, server_runtime(), job.id, token="revision")()
+    call = flow_route(store, server_runtime(), job.id, token="revision")
+    denied = await call()
     assert denied.error and denied.page is None
+    created = await call(command=CreateFlow(task_content="Backport fix", base_branch="release/1.x"))
+    if purpose == "answer":
+        assert created.error == "inactive coding assignment"
+        refused = await call(command=SendCodingCommand(flow_id=flow.id, instruction="Run tests"))
+        assert refused.error == "inactive coding assignment"
+        return
+    assert created.error is None
+    assert store.flows.get_flow(created.flow_id).base_branch == "release/1.x"
+    sent = await call(command=SendCodingCommand(flow_id=created.flow_id, instruction="Add a regression test"))
+    assert sent.flow_id == created.flow_id
+
+
+async def test_flow_commands_create_locally_and_send_across_repositories_and_installations(
+    store, prepared_initial, server_runtime, monkeypatch,
+):
+    source, _, _, request, _ = prepared_initial
+    catalog = AsyncMock()
+    monkeypatch.setattr("app.controler.workers.catalog.read_catalog", catalog)
+    runtime = server_runtime()
+    job_id = request.arguments.job_id
+    call = flow_route(store, runtime, job_id)
+    create = CreateFlow(task_content="Fix login")
+    stale = flow_route(store, runtime, job_id, epoch="superseded")
+    assert (await stale(command=create)).error == "inactive coding assignment"
+    created = await call(command=create)
+    assert created.error is None
+    target = store.flows.get_flow(created.flow_id)
+    assert (target.repo, target.installation_id) == (source.repo, source.installation_id)
+    # Stack the new task on the caller's work, leaving its own branch name for the naming step.
+    assert source.base_branch != request.arguments.branch
+    assert target.base_branch == request.arguments.branch
+    assert store.attempts.get_delivery(target.id) is None
+    assert target.task_content == create.task_content
+    initial, = store.jobs.list_jobs(target.id)
+    assert initial.kind is JobKind.INITIAL
+    missing = await call(command=SendCodingCommand(flow_id=target.id + 1, instruction="Add tests"))
+    assert missing.error == "flow_not_found"
+    other = store.flows.create_flow("other/repo", 1, 99)
+    command = SendCodingCommand(flow_id=other.id, instruction="  Add tests  ")
+    assert (await stale(command=command)).error == "inactive coding assignment"
+    sent = await call(command=command)
+    assert sent.flow_id == other.id
+    followup, = store.jobs.list_jobs(other.id)
+    assert followup.kind is JobKind.CODING and followup.payload["instruction"] == "Add tests"
+    catalog.assert_not_awaited()
+
+
+async def test_create_flow_requires_one_backend_for_explicit_model(store, prepared_initial, server_runtime, monkeypatch):
+    source, _, _, request, _ = prepared_initial
+    group = CatalogGroup(status="ok", models=[CatalogModel(id="shared", displayName="Shared", efforts=[])])
+    catalog = {"amp": group, "codex": group}
+    monkeypatch.setattr("app.controler.workers.catalog.read_catalog", AsyncMock(return_value=catalog))
+    call = flow_route(store, server_runtime(), request.arguments.job_id)
+    create = CreateFlow(task_content="Fix login", model="shared")
+    assert (await call(command=create)).error == "ambiguous_model"
+    assert (await call(command=CreateFlow(task_content="Fix login", model="missing"))).error == "model_not_available"
+    assert [row.id for row in (await call()).page.items] == [source.id]
+    del catalog["codex"]
+    created = await call(command=create)
+    attempt = store.attempts.get_current_attempt(store.flows.get_flow(created.flow_id))
+    assert (attempt.coding_agent, attempt.coding_model) == ("amp", "shared")
+
+
+async def test_create_flow_rechecks_assignment_after_model_discovery(store, prepared_initial, server_runtime, monkeypatch):
+    source, _, _, request, _ = prepared_initial
+
+    async def stop_during_discovery(*args):
+        # The owner can stop the source while the worker is still listing models.
+        with store.transaction() as tx:
+            tx.lock_workflow(source.id)
+            tx.stops.request(source.id)
+        return ["amp"]
+
+    monkeypatch.setattr("app.controler.runtime.matching_backends", stop_during_discovery)
+    call = flow_route(store, server_runtime(), request.arguments.job_id)
+    reply = await call(command=CreateFlow(task_content="Add tests", model="custom"))
+    assert reply.error == "inactive coding assignment"
+    assert [row.id for row in ConsoleStore(store.database).flows().items] == [source.id]

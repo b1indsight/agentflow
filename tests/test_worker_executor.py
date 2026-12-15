@@ -99,6 +99,9 @@ class BackendlessAgent(RecordingAgent):
 
 
 class RecordingToolCaller:
+    async def flow_command(self, command):
+        raise AssertionError("unexpected Flow command")
+
     async def search_flows(self, query):
         raise AssertionError("unexpected task search")
 

@@ -330,7 +330,7 @@ Git/jj 本地事实采集无需联网；认证只在远端读取/push 时使用�
 ```
 
 源码依据：[`WorkerMCP`](../../app/worker/transport/mcp.py)、
-[`FlowToolService._open_pr`](../../app/controler/workflow/tools.py)、
+[`FlowToolService._open_pr`](../../app/controler/workers/flow/service.py)、
 [`WorkerExecutor._initial`](../../app/worker/execution/executor.py)、
 [`initial_delivery_mismatch`](../../app/controler/workflow/initial.py) 及
 [`PullRequestEffect` 执行分支](../../app/controler/workflow/effects.py)。

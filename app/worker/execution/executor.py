@@ -384,7 +384,9 @@ class WorkerExecutor:
         schema_path = _write_output_schema(CodingOutput)
         run: CodingExecutionResult | None = None
         try:
-            async with WorkerMCP(tool_caller, vcs_context, allow_open_pr=task.pr_number is None) as mcp:
+            async with WorkerMCP(
+                tool_caller, vcs_context, allow_open_pr=task.pr_number is None, allow_commands=task.purpose == "code",
+            ) as mcp:
                 context = CodingExecutionContext(
                     github=capability, mcp_url=mcp.url, mcp_token=mcp.token, images=tuple(task.images),
                     skill_dirs=skill_dirs,

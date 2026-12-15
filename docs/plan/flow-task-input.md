@@ -126,7 +126,7 @@ Issue Flow 仍在 INITIAL/REVISION 准备时读取最新 Issue，并映射为 Ta
 
 ### 无 Issue 时跳过专属行为，保留 PR 闭环
 
-- PR 正文：只在有关联 Issue 时自动添加 `Closes #N`；直接任务不追加虚假的关闭指令。[现有逻辑](../../app/controler/workflow/tools.py#L133-L146)。
+- PR 正文：只在有关联 Issue 时自动添加 `Closes #N`；直接任务不追加虚假的关闭指令。[现有逻辑](../../app/controler/workers/flow/service.py#L316-L321)。
 - 合并归档：只向存在的目标发布完成标签和工作区处置凭据。直接任务仍向 PR 发布，省略 Issue 行和 Issue 副作用，工作区清理与 ACK 规则不变。[归档副作用](../../app/controler/workflow/archive.py#L63-L89)。
 - 反馈：直接任务不播种或消费 issue_comments；PR 普通评论、reviews 和 threads 继续工作。[来源调度](../../app/persistence/reconciliation.py#L43-L68)、[来源读取](../../app/controler/reconciliation/feedback.py#L124-L147)。
 - Projects：无 Issue owner 的 Flow 不参与现有 Issue 型同步，不新增 draft item 或 PR 型投影。[现有 join](../../app/persistence/projects.py#L63-L81)。

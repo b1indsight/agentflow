@@ -45,6 +45,9 @@ async def test_agy_delivers_and_revises_with_real_cli(tmp_path: Path, initial_wo
     calls: list[tuple[str, str]] = []
 
     class Delivery:
+        async def flow_command(self, command):
+            raise AssertionError("unexpected Flow command")
+
         async def search_flows(self, query: FlowSearchQuery) -> FlowSearchPage:
             return FlowSearchPage(items=[], counts={}, next_cursor=None, has_more=False)
 

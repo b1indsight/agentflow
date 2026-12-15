@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import timedelta
+from functools import partial
 
 from loguru import logger
 
@@ -21,17 +22,17 @@ from app.controler.reconciliation.projects import ProjectSync
 from app.controler.reconciliation.pull_requests import Reconciler
 from app.controler.review.judge import ReviewJudge
 from app.controler.workers.callbacks import ServerCallbacks
+from app.controler.workers.catalog import matching_backends
 from app.controler.workers.conversation import ConversationBroker, ConversationService
 from app.controler.workers.credentials import PushCredentialRenewals
 from app.controler.workers.files import FileService, ServerFileCallbacks
-from app.controler.workers.flow import ServerFlowCallbacks
+from app.controler.workers.flow import FlowToolService, ServerFlowCallbacks
 from app.controler.workers.skills import WorkerSkillSync
 from app.controler.workflow.coordinator import JobCoordinator
 from app.controler.workflow.effects import ResultEffects
 from app.controler.workflow.inference import InferencePending, JobInference
 from app.controler.workflow.results import ResultApplication
 from app.controler.workflow.service import ControlService
-from app.controler.workflow.tools import FlowToolService
 from app.domain.inference_models import InferenceError
 from app.github import GitHubApp
 from app.persistence.assignments import AssignmentStore
@@ -153,6 +154,7 @@ class ServerRuntime:
         )
         return ServerFlowCallbacks(
             worker_id=worker.worker_id, session=session, jobs=worker.jobs, tools=self.tools, renewals=renewals,
+            matching_backends=partial(matching_backends, self.gateway, self.worker_sessions),
             validate_active=worker.validate_active, is_stopping=worker.is_stopping,
         )
 

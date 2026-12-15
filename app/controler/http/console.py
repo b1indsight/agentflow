@@ -41,7 +41,13 @@ from app.controler.runtime import ServerRuntime
 from app.controler.workers.catalog import read_catalog
 from app.controler.workflow.creation import FlowService
 from app.controler.workflow.service import AgentTaskRejected, RetryRejected
-from app.domain.models import CodingModelSettings, Flow, WorkspaceBinding, WorkspacePatch
+from app.domain.models import (
+    CodingBackend,
+    CodingModelSettings,
+    Flow,
+    WorkspaceBinding,
+    WorkspacePatch,
+)
 from app.github import GitHubError, GitHubErrorKind, Issue, Repository
 from app.github import repositories as repo_api
 from app.persistence.activity import ActivityStore, InferenceNoticeStore
@@ -210,7 +216,7 @@ async def settings(runtime: Runtime) -> CodingModelSettings:
 
 
 @router.get("/settings/model-catalog")
-async def model_catalog(runtime: Runtime) -> dict[str, CatalogGroup]:
+async def model_catalog(runtime: Runtime) -> dict[CodingBackend, CatalogGroup]:
     return await read_catalog(runtime.gateway, runtime.worker_sessions)
 
 

@@ -364,6 +364,8 @@ COLUMN_ADDITIONS = {
     ("flow_executions", "repo_identity"): "ALTER TABLE flow_executions ADD COLUMN IF NOT EXISTS repo_identity TEXT",
     ("attempts", "coding_agent"): "ALTER TABLE attempts ADD COLUMN IF NOT EXISTS coding_agent TEXT"
         " CHECK (coding_agent IN ('codex','amp','agy'))",
+    ("attempts", "coding_model"): "ALTER TABLE attempts ADD COLUMN IF NOT EXISTS coding_model TEXT"
+        " CHECK (coding_model IS NULL OR coding_agent IS NOT NULL)",
     ("workers", "allowed_coding_agents"): "ALTER TABLE workers ADD COLUMN IF NOT EXISTS allowed_coding_agents TEXT[]"
         " CHECK (allowed_coding_agents <@ ARRAY['codex','amp','agy'])",
     ("workers", "default_coding_agent"): "ALTER TABLE workers ADD COLUMN IF NOT EXISTS default_coding_agent TEXT"
