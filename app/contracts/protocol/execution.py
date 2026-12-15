@@ -326,12 +326,41 @@ class AcceptStop(_ExecutionCall):
     arguments: AcceptStopArguments
 
 
+class UsageWindow(ProtocolModel):
+    """One quota window sampled from the coding agent's local session."""
+
+    used_percent: float = Field(strict=True, ge=0, le=100)
+    window_minutes: int = Field(strict=True, gt=0, le=525600)
+    resets_at: int | None = Field(strict=True, gt=0, le=253402300799)
+
+
+TokenCount = Annotated[int, Field(strict=True, ge=0, le=2**53 - 1)]
+
+
+class TokenUsage(ProtocolModel):
+    """Session totals. Cached input and reasoning output are included in their respective totals."""
+
+    input_tokens: TokenCount
+    cached_input_tokens: TokenCount
+    output_tokens: TokenCount
+    reasoning_output_tokens: TokenCount | None
+    total_tokens: TokenCount
+
+
+class AgentUsage(ProtocolModel):
+    quota_group: Literal["codex", "agy-gemini", "agy-3p", "agy"]
+    windows: list[UsageWindow] = Field(default_factory=list, max_length=2)
+    tokens: TokenUsage | None = None
+
+
 class ExecuteResult(ToolResult):
     _outcome_spec = ("result", "error", "execution result requires exactly one of result or error")
 
     method: Literal["worker.execute"]
     job_id: int
     assignment_token: str
+    # Display-only metadata stays outside terminal() and its durable digest.
+    agent_usage: AgentUsage | None = Field(default=None, exclude_if=lambda v: v is None)
     result: ExecutionResult | None = None
     error: str | None = None
 

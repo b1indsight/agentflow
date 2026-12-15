@@ -31,6 +31,8 @@ test("Flow events revalidate only the open detail and ready restores snapshots",
   let open: number | null = 42;
   let snapshots = 0;
   const statuses: number[] = [];
+  const usage: (number | undefined)[] = [];
+  const totals: (number | undefined)[] = [];
   const reads: string[] = [];
   t.mock.method(globalThis, "fetch", async (url: URL) => {
     reads.push(url.pathname + url.search);
@@ -39,6 +41,10 @@ test("Flow events revalidate only the open detail and ready restores snapshots",
   const events = subscribeFlowEvents({
     openFlowId: () => open,
     refreshList: () => snapshots++,
+    onUsage: (snapshot) => {
+      usage.push(snapshot.windows.get("codex:w")?.[0].used_percent);
+      totals.push(snapshot.sessions[7]?.tokens?.total_tokens);
+    },
     refreshDetail: () => {
       void getFlow(open!, undefined, false);
     },
@@ -57,9 +63,46 @@ test("Flow events revalidate only the open detail and ready restores snapshots",
   open = 7;
   send("flow.detail.v1", 42, {});
   send("flow.detail.v1", 7, {});
-  events.dispatchEvent(new Event("ready"));
+  const window = {
+    used_percent: 5,
+    window_minutes: 300,
+    resets_at: 2100000000,
+  };
+  events.dispatchEvent(
+    new MessageEvent("ready", {
+      data: JSON.stringify({
+        agent_usage: { "codex:w": [window] },
+        session_usage: {
+          7: { quota_key: "codex:w", tokens: { total_tokens: 10 } },
+        },
+      }),
+    }),
+  );
   open = null;
-  events.dispatchEvent(new Event("ready"));
+  events.dispatchEvent(
+    new MessageEvent("agent.usage.v1", {
+      data: JSON.stringify({
+        quota_key: "agy-gemini:w",
+        attempt_id: 9,
+        windows: [{ ...window, used_percent: 78 }],
+      }),
+    }),
+  );
+  for (const attempt_id of [8, 7]) {
+    events.dispatchEvent(
+      new MessageEvent("agent.usage.v1", {
+        data: JSON.stringify({
+          quota_key: "codex:w",
+          attempt_id,
+          tokens: { total_tokens: 20 },
+        }),
+      }),
+    );
+  }
+  // A restarted controller has no snapshots. Forget readings from the old stream.
+  events.dispatchEvent(new MessageEvent("ready", { data: "{}" }));
+  assert.deepEqual(usage, [5, 5, 5, 5, undefined]);
+  assert.deepEqual(totals, [10, 10, 10, 20, undefined]);
   assert.deepEqual(reads, [
     "/api/flows/7?sync=false",
     "/api/flows/7?sync=false",

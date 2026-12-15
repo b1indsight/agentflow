@@ -57,6 +57,7 @@ import { useAbortableEffect, useAbortController, useMountedRef } from "./hooks";
 import { CreateFlow } from "./CreateFlow";
 import { AttemptAgentSelect } from "./AttemptAgentSelect";
 import { agentLabels, type CodingAgent } from "./types";
+import { AgentUsage, UsageSnapshotContext, emptyUsage } from "./AgentUsage";
 import { AgentTaskInput } from "./AgentTaskInput";
 import { PaneLayout, minPaneWidth } from "./PaneDivider";
 import { FileTab, FileTabRow } from "./FileTab";
@@ -71,6 +72,7 @@ import { Button } from "./components/ui/button";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "./components/ui/tabs";
 import { type ActivityRefresh, useConversation } from "./useConversation";
 import type {
+  UsageSnapshot,
   FlowDetail,
   FlowStatus,
   FlowSummary,
@@ -1058,6 +1060,14 @@ function DetailPanel({
                 )}
               </span>
             </div>
+            {freshFlow &&
+              !flow.history_only &&
+              badge.current_attempt_id === freshFlow.current_attempt_id && (
+                <AgentUsage
+                  key={freshFlow.current_attempt_id}
+                  flow={freshFlow}
+                />
+              )}
           </div>
           {error && (
             <p role="alert" className="my-2 wrap-anywhere text-destructive">
@@ -1929,6 +1939,7 @@ export default function App() {
     [boardStarted, setBoardStarted] = useState(!current.settings),
     [mobilePhase, setMobilePhase] = useState<Phase>("running"),
     [detailRevision, setDetailRevision] = useState(0),
+    [usageSnapshot, setUsageSnapshot] = useState<UsageSnapshot>(emptyUsage),
     [boardRevision, setBoardRevision] = useState(0),
     [pages, setColumns] = useState(blank),
     [pageCounts, setCounts] = useState(
@@ -2147,6 +2158,7 @@ export default function App() {
     const events = subscribeFlowEvents({
       openFlowId,
       refreshList: () => load(),
+      onUsage: setUsageSnapshot,
       refreshDetail: () => setDetailRevision((revision) => revision + 1),
       applyStatus: (id, status) => {
         // Until a pending POST or page reveals its IDs, keep events for
@@ -2267,7 +2279,7 @@ export default function App() {
     </div>
   );
   return (
-    <>
+    <UsageSnapshotContext value={usageSnapshot}>
       <CreateFlow
         dialog={createDialog}
         onSubmitting={(pending) => {
@@ -2365,6 +2377,6 @@ export default function App() {
           onMobile={setMobilePhase}
         />
       )}
-    </>
+    </UsageSnapshotContext>
   );
 }

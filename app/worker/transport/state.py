@@ -29,6 +29,7 @@ from app.contracts.protocol.execution import (
     AcceptResultResponse,
     AcceptStop,
     AcceptStopArguments,
+    AgentUsage,
     ExecuteRequest,
     ExecuteResult,
     ExecutionStopped,
@@ -328,7 +329,7 @@ class WorkerStateCallbacks:
             if (terminal is not None and terminal.job_id in self._authorized
                     and terminal.job_id not in self.expected_result
                     and terminal.job_id not in self._stops):
-                await self.send_terminal(terminal)
+                await self.send_terminal(terminal, execution.state.agent_usage)
 
     def heartbeat(self) -> list[WorkerMessageUnion]:
         messages: list[WorkerMessageUnion] = []
@@ -529,7 +530,7 @@ class WorkerStateCallbacks:
         await asyncio.gather(*observers, return_exceptions=True)
         await asyncio.gather(*self._skill_clones, return_exceptions=True)
 
-    async def send_terminal(self, terminal: TerminalPayload) -> None:
+    async def send_terminal(self, terminal: TerminalPayload, agent_usage: AgentUsage | None) -> None:
         result_payload = terminal.result if isinstance(terminal, Succeeded) else None
         if isinstance(result_payload, (InitialTaskResult, HistoricalArchiveResult)):
             raise WorkerProtocolError("Historical execution receipts cannot be dispatched")
@@ -547,6 +548,7 @@ class WorkerStateCallbacks:
             job_id=terminal.job_id,
             assignment_token=terminal.assignment_token,
             result=result_payload,
+            agent_usage=agent_usage,
             error=None if isinstance(terminal, Succeeded) else terminal.error,
         )
         self._terminal[terminal.job_id] = result

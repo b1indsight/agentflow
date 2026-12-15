@@ -179,6 +179,9 @@ class AmpCodingAgent(CliCodingAgent):
         command = [AMP_BIN, "plugins", "show-agent-options", "--json", "--log-file", os.devnull]
         return await read_model_catalog(command, amp_environment(), parse)
 
+    async def read_usage(self, session_id: str) -> None:
+        return None
+
     def read_history(self, query: HistoryQuery) -> HistoryPage:
         """Read a native thread without granting permission to execute coding tasks."""
         return self._history.query(query)

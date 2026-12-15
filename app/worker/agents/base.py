@@ -1,4 +1,4 @@
-"""Worker-local execution, history and file contract with safe local-file defaults."""
+"""Worker-local execution, usage, history and file contract with safe local-file defaults."""
 
 import asyncio
 import json
@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError
 from app.contracts.catalog import CatalogModel
 from app.contracts.conversation import HistoryPage, HistoryQuery
 from app.contracts.files import MAX_FILE_BYTES, FileFailure
+from app.contracts.protocol.execution import AgentUsage
 from app.domain.inference_models import InferenceMessage
 from app.domain.json import strict_json
 from app.domain.models import CodingExecutionContext, CodingExecutionResult
@@ -206,6 +207,10 @@ class CodingAgent(Protocol):
 
     async def discover_models(self) -> list[CatalogModel]:
         """Return native candidates (possibly empty); raise CatalogUnavailable on failure."""
+        ...
+
+    async def read_usage(self, session_id: str) -> AgentUsage | None:
+        """Read a bounded usage snapshot after coding, or return None when unavailable."""
         ...
 
     def read_history(self, query: HistoryQuery) -> HistoryPage: ...

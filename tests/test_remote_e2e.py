@@ -3,7 +3,7 @@
 import asyncio
 import json
 import subprocess
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -12,10 +12,17 @@ import httpx
 import pytest
 from pydantic import SecretStr
 
-from app.contracts.protocol.execution import ExecuteRequest, StopExecution
+from app.contracts.protocol.execution import (
+    AgentUsage,
+    ExecuteRequest,
+    StopExecution,
+    TokenUsage,
+    UsageWindow,
+)
 from app.contracts.protocol.messages import parse_server_message
 from app.contracts.protocol.workspace import SkillRepositorySource
 from app.contracts.receipts import decode_result_inbox
+from app.controler.console.events import FlowEventStream
 from app.controler.http.api import create_app
 from app.controler.workflow.service import ControlService
 from app.domain.models import (
@@ -149,6 +156,46 @@ async def remote_connection(server, worker):
         for outcome in outcomes:
             if isinstance(outcome, Exception):
                 raise outcome
+
+
+async def test_coding_completion_pushes_quota_without_persisting_it(store, remote_flow, monkeypatch):
+    # A second tab opened after the worker disconnects should reuse the last in-memory reading.
+    flow, server, _, worker, agent = remote_flow
+    events = FlowEventStream()
+    server.service.plugins.register(events)
+    expires = int(datetime.now(UTC).timestamp()) + 120
+    window = UsageWindow(used_percent=27, window_minutes=300, resets_at=expires)
+    sessions = []
+
+    tokens = TokenUsage(input_tokens=100, cached_input_tokens=90, output_tokens=20,
+                        reasoning_output_tokens=10, total_tokens=120)
+
+    async def sample(session_id):
+        sessions.append(session_id)
+        return AgentUsage(quota_group="codex", windows=[window], tokens=tokens)
+
+    monkeypatch.setattr(agent, "read_usage", sample)
+    async with asyncio.timeout(15), aclosing(events.frames(expires)) as stream:
+        assert "event: ready" in await anext(stream)
+        async with remote_connection(server, worker):
+            async for frame in stream:
+                if "event: agent.usage.v1" in frame:
+                    update = json.loads(frame.split("data: ")[1])
+                    attempt_id = update.pop("attempt_id")
+                    assert update == {
+                        "tokens": tokens.model_dump(), "quota_key": "codex:worker-1",
+                        "windows": [window.model_dump()],
+                    }
+                    break
+            await wait_until(lambda: store.flows.get_flow(flow.id).state is FlowState.REVIEW)
+    assert sessions == ["session-1"]
+    job = next(j for j in store.jobs.list_jobs(flow.id) if j.kind is JobKind.CODING)
+    assert attempt_id == job.attempt_id
+    assert "total_tokens" not in json.dumps(job.result_payload)
+    assert "used_percent" not in json.dumps(job.result_payload)
+    ready = await anext(events.frames(expires))
+    assert json.loads(ready.split("data: ")[1])["session_usage"][str(attempt_id)]["tokens"] == tokens.model_dump()
+    assert json.loads(ready.split("data: ")[1])["agent_usage"] == {"codex:worker-1": [window.model_dump()]}
 
 
 async def test_running_worker_obtains_replacement_over_current_connection(store, remote_flow, monkeypatch):

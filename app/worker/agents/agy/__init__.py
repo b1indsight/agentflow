@@ -9,9 +9,11 @@ from pydantic import JsonValue
 
 from app.contracts.catalog import MODEL_EFFORTS, CatalogModel
 from app.contracts.conversation import HistoryPage, HistoryQuery
+from app.contracts.protocol.execution import AgentUsage
 from app.domain.json import strict_json
 from app.domain.models import CodingExecutionContext, CodingExecutionResult, SessionUnavailable
 from app.worker.agents.agy.history import agy_working_directory, read_agy_history
+from app.worker.agents.agy.usage import read_usage
 from app.worker.agents.base import (
     AgentPrompt,
     CliCodingAgent,
@@ -108,6 +110,9 @@ class AgyAgent(CliCodingAgent):
     backend = "agy"
     display_name = "Agy"
     trusted_host_requirement = "agy trusted-host execution"
+
+    async def read_usage(self, session_id: str) -> AgentUsage | None:
+        return await read_usage(session_id)
 
     def read_history(self, query: HistoryQuery) -> HistoryPage:
         return read_agy_history(query)

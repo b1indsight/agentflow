@@ -8,9 +8,9 @@ import pytest
 from app.contracts.conversation import ConversationFailure, HistoryQuery
 from app.contracts.turn_content import render_turn_message
 from app.worker.agents.amp import AmpCodingAgent, AmpProcessResult
-from app.worker.agents.base import CodingAgent
 from app.worker.agents.codex import CodexAgent
 from app.worker.agents.codex import history as codex_history
+from app.worker.agents.codex.rollout import CodexRollouts
 
 SESSION = "019eac3b-a60c-7a93-a442-3718f660fc8c"
 AMP_SESSION = "T-019eac3b-a60c-7a93-a442-3718f660fc8c"
@@ -31,7 +31,7 @@ def test_long_amp_session_backfills_once_and_survives_restart(tmp_path, monkeypa
         binary.unlink(missing_ok=True)
 
 
-def codex_agent(root: Path, monkeypatch: pytest.MonkeyPatch) -> CodingAgent:
+def codex_agent(root: Path, monkeypatch: pytest.MonkeyPatch) -> CodexAgent:
     """Read test rollouts through the public agent API, without coding authorization."""
     monkeypatch.setenv("CODEX_HOME", str(root))
     return CodexAgent()
@@ -419,7 +419,7 @@ def test_history_refuses_special_files_and_racing_directory_symlink(tmp_path: Pa
     outside.mkdir()
     (outside / "data").write_text("private")
     (root / "link").symlink_to(outside, target_is_directory=True)
-    monkeypatch.setattr(codex_history.CodexHistory, "_path", lambda *_args: root / "link" / "data")
+    monkeypatch.setattr(CodexRollouts, "path", lambda *_args: root / "link" / "data")
     with pytest.raises(ConversationFailure, match="history_unreadable"):
         reader.read_history(HistoryQuery(session_id=SESSION))
 

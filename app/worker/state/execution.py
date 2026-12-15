@@ -9,6 +9,7 @@ from pydantic import SecretStr, TypeAdapter
 
 from app.contracts.protocol.common import StopFence
 from app.contracts.protocol.execution import (
+    AgentUsage,
     ArchiveTask,
     AssignmentArguments,
     ExecutionResult,
@@ -46,6 +47,7 @@ class ExecutionState:
         self.assignment: AssignmentArguments | None = None
         # Any issued token may be echoed much later in the agent's terminal output.
         self.push_tokens: set[SecretStr] = set()
+        self.agent_usage: AgentUsage | None = None
 
     def coding_vcs(self, attempt_id: int) -> VcsKind | None:
         with transaction(self.worker_root) as db:
@@ -229,6 +231,7 @@ class ExecutionState:
         )
         self._write(record)
         self.push_tokens = set()
+        self.agent_usage = None
         self.assignment = assignment
         return record
 

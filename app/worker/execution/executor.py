@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import subprocess
 import tempfile
@@ -13,6 +14,7 @@ from xml.sax.saxutils import escape
 from loguru import logger
 from pydantic import JsonValue, ValidationError
 
+from app.contracts.conversation import ConversationFailure
 from app.contracts.protocol.execution import (
     ArchiveResult,
     ArchiveTask,
@@ -206,6 +208,12 @@ class WorkerExecutor:
         except (OSError, ExecutionStateError, VcsVerificationError, subprocess.CalledProcessError) as error:
             # Display metadata must not turn a completed coding task into a failure.
             logger.debug("workspace diff unavailable after execution: {}", type(error).__name__)
+        if result.session_id:
+            try:
+                async with asyncio.timeout(8):
+                    self.state.agent_usage = await agent.read_usage(result.session_id)
+            except (ConversationFailure, OSError, ValueError, RecursionError) as error:
+                logger.debug("usage unavailable after coding: {}", type(error).__name__)
         return result
 
     async def _initialize_workspace(self, task: WorkspaceInitTask, secret: PushCapability | None) -> WorkspaceInitResult:

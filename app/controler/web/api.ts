@@ -3,7 +3,10 @@ import { jsonCacheBytes, SessionCache } from "./sessionCache";
 import { codingAgents, type CodingAgent, type WorkerAgent } from "./types";
 import type {
   ActivityPage,
+  UsageSnapshot,
   CodingModelSettings,
+  TokenUsage,
+  UsageWindow,
   ContentPage,
   FlowDetail,
   FlowPage,
@@ -394,11 +397,13 @@ export function subscribeFlowEvents({
   openFlowId,
   refreshList,
   refreshDetail,
+  onUsage,
   applyStatus,
 }: {
   openFlowId: () => number | null;
   refreshList: () => void;
   refreshDetail: () => void;
+  onUsage: (usage: UsageSnapshot) => void;
   applyStatus: (id: number, status: FlowStatus) => void;
 }) {
   const events = new EventSource("/api/flow-events");
@@ -407,7 +412,40 @@ export function subscribeFlowEvents({
     initialized = true;
     refreshList();
   };
-  events.addEventListener("ready", () => {
+  let usage: UsageSnapshot = { windows: new Map(), sessions: {} };
+  events.addEventListener("agent.usage.v1", (event: MessageEvent<string>) => {
+    const {
+      quota_key,
+      windows,
+      attempt_id,
+      tokens,
+    }: {
+      quota_key: string;
+      windows?: UsageWindow[];
+      attempt_id: number;
+      tokens?: TokenUsage;
+    } = JSON.parse(event.data);
+    usage = {
+      windows: windows
+        ? new Map(usage.windows).set(quota_key, windows)
+        : usage.windows,
+      sessions: { ...usage.sessions, [attempt_id]: { quota_key, tokens } },
+    };
+    onUsage(usage);
+  });
+  events.addEventListener("ready", (event: MessageEvent<string>) => {
+    const {
+      agent_usage,
+      session_usage,
+    }: {
+      agent_usage?: Record<string, UsageWindow[]>;
+      session_usage?: UsageSnapshot["sessions"];
+    } = JSON.parse(event.data);
+    usage = {
+      windows: new Map(Object.entries(agent_usage ?? {})),
+      sessions: session_usage ?? {},
+    };
+    onUsage(usage);
     snapshot();
     if (openFlowId() !== null) refreshDetail();
   });

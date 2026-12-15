@@ -14,6 +14,7 @@ from loguru import logger
 from app.contracts.catalog import CatalogModel
 from app.contracts.conversation import ConversationFailure, HistoryPage, HistoryQuery
 from app.contracts.files import FileFailure
+from app.contracts.protocol.execution import AgentUsage
 from app.domain.models import (
     CodingExecutionContext,
     CodingExecutionResult,
@@ -29,6 +30,8 @@ from app.worker.agents.base import (
 )
 from app.worker.agents.cli_process import run_cli_process
 from app.worker.agents.codex.history import CodexHistory
+from app.worker.agents.codex.rollout import CodexRollouts
+from app.worker.agents.codex.usage import read_usage
 from app.worker.agents.model_catalog import read_model_catalog
 from app.worker.agents.permissions import FULL_ACCESS, PermissionProfile
 from app.worker.state.database import FileLinks
@@ -122,7 +125,8 @@ class CodexAgent(CliCodingAgent):
             trusted_host=trusted_host, timeout=timeout,
             max_output_bytes=max_output_bytes, permissions=permissions,
         )
-        self._history = CodexHistory(history_files=history_files)
+        self._rollouts = CodexRollouts()
+        self._history = CodexHistory(self._rollouts, history_files=history_files)
 
     async def discover_models(self) -> list[CatalogModel]:
         def parse(row: dict) -> CatalogModel | None:
@@ -136,6 +140,10 @@ class CodexAgent(CliCodingAgent):
 
         # Omit --bundled to use Codex's native refresh policy.
         return await read_model_catalog([CODEX_BIN, "debug", "models"], _codex_environment(), parse)
+
+    async def read_usage(self, session_id: str) -> AgentUsage | None:
+        async with asyncio.timeout(1):
+            return await asyncio.to_thread(read_usage, self._rollouts, session_id)
 
     def read_history(self, query: HistoryQuery) -> HistoryPage:
         """Read native rollout history independently of coding authorization."""

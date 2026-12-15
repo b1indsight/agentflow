@@ -8068,3 +8068,151 @@ test("creation is counted once when an overlapping first page already includes i
   await expect(inbox.locator(".count")).toHaveText("1");
   expect(cursors).toEqual([null, "below-92"]);
 });
+
+test("the status line ends with 5h and weekly quota on desktop and mobile", async ({
+  page,
+}) => {
+  await page.clock.install({ time: new Date(2099999970 * 1000) });
+  const weekly = {
+    used_percent: 64,
+    window_minutes: 10080,
+    resets_at: 2100000000,
+  };
+  const update = {
+    quota_key: "codex:worker-1",
+    attempt_id: 73,
+    tokens: {
+      input_tokens: 28209448,
+      cached_input_tokens: 28003840,
+      output_tokens: 50766,
+      reasoning_output_tokens: 6737,
+      total_tokens: 28260214,
+    },
+    windows: [
+      weekly,
+      { used_percent: 12, window_minutes: 300, resets_at: 2100050000 },
+    ],
+  };
+  const streams = new Set<string>();
+  page.on("request", (request) => {
+    if (request.resourceType() === "eventsource")
+      streams.add(new URL(request.url()).pathname);
+  });
+  await page.route(
+    "**/api/flow-events",
+    (route) =>
+      route.fulfill({
+        contentType: "text/event-stream",
+        body: `event: ready\ndata: {}\n\nevent: agent.usage.v1\ndata: ${JSON.stringify(update)}\n\n`,
+      }),
+    { times: 1 },
+  );
+  await page.goto("/#flow/42/conversation");
+  const line = page.locator(".status-line");
+  const usage = line.locator(".agent-usage");
+  await expect(usage).toHaveText(["5h 12%", "周 64%"]);
+  await expect(usage.first()).toHaveAccessibleName("Codex 5 小时额度已用 12%");
+  await expect(usage.last()).toHaveAccessibleName("Codex 周额度已用 64%");
+  for (const [index, percent] of [12, 64].entries()) {
+    await expect(usage.nth(index).locator("circle").last()).toHaveAttribute(
+      "stroke-dasharray",
+      `${percent} 100`,
+    );
+  }
+  for (const width of [1440, 390]) {
+    await page.setViewportSize({ width, height: 844 });
+    // Check visual order on both layouts, including the scrollable mobile row.
+    await usage.last().scrollIntoViewIfNeeded();
+    const links = await line.locator(".links").boundingBox();
+    const short = await usage.first().boundingBox();
+    const week = await usage.last().boundingBox();
+    expect(links!.x + links!.width).toBeLessThanOrEqual(short!.x);
+    expect(short!.x + short!.width).toBeLessThanOrEqual(week!.x);
+    await expect(usage.first()).toBeInViewport({ ratio: 1 });
+    await expect(usage.last()).toBeInViewport({ ratio: 1 });
+    await expectNoOverflow(page);
+    await shot(line, `agent-usage-${width}`);
+    const total = line.getByRole("button", {
+      name: /会话累计 28,260,214 Token/,
+    });
+    await expect(total).toHaveText("28.26M");
+    await total.click();
+    const details = page.locator(".token-details");
+    await expect(details).toBeInViewport({ ratio: 1 });
+    await expect(details.locator("dd")).toHaveText([
+      "28,209,448",
+      "28,003,840",
+      "50,766",
+      "6,737",
+      "28,260,214",
+    ]);
+    await shot(details, `session-tokens-${width}`);
+    await page.keyboard.press("Escape");
+    await expect(details).toBeHidden();
+  }
+  await page.clock.fastForward(31_000);
+  await expect(usage).toHaveText(["5h 12%", "周 —"]);
+  await expect(usage.last()).toHaveAccessibleName("Codex 周额度暂无数据");
+  await expect(usage.last().locator("circle")).toHaveCount(1);
+  await shot(line, "agent-usage-expired");
+  expect([...streams]).toEqual(["/api/flow-events"]);
+});
+
+test("Agy shows session totals and the matching model quota after reconnect", async ({
+  page,
+}) => {
+  await mockJson(page, "**/api/flows/42", {
+    ...flow,
+    current_attempt_coding_agent: "agy",
+  });
+  const ready = {
+    agent_usage: {
+      "codex:worker-1": [
+        { window_minutes: 300, used_percent: 93, resets_at: null },
+      ],
+      "agy-gemini:worker-1": [
+        { window_minutes: 300, used_percent: 0, resets_at: null },
+        { window_minutes: 10080, used_percent: 55, resets_at: 2100000000 },
+      ],
+    },
+    session_usage: {
+      73: {
+        quota_key: "agy-gemini:worker-1",
+        tokens: {
+          input_tokens: 220,
+          cached_input_tokens: 200,
+          output_tokens: 6,
+          reasoning_output_tokens: null,
+          total_tokens: 226,
+        },
+      },
+    },
+  };
+  await page.route("**/api/flow-events", (route) =>
+    route.fulfill({
+      contentType: "text/event-stream",
+      body: `event: ready\ndata: ${JSON.stringify(ready)}\n\n`,
+    }),
+  );
+  await page.goto("/#flow/42/conversation");
+  const line = page.locator(".status-line");
+  const rings = line.locator(".agent-usage");
+  await expect(rings.first()).toHaveAccessibleName(
+    "Antigravity 5 小时额度已用 0%",
+  );
+  await expect(rings).toHaveText(["5h 0%", "周 55%"]);
+  for (const width of [1440, 390]) {
+    await page.setViewportSize({ width, height: 844 });
+    await rings.last().scrollIntoViewIfNeeded();
+    await shot(line, `agy-usage-${width}`);
+    await line.getByRole("button", { name: /会话累计 226 Token/ }).click();
+    await expect(page.locator(".token-details dd")).toHaveText([
+      "220",
+      "200",
+      "6",
+      "—",
+      "226",
+    ]);
+    await page.keyboard.press("Escape");
+  }
+});
