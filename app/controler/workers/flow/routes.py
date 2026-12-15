@@ -9,6 +9,7 @@ from app.communication.session import Session
 from app.contracts.protocol.common import ToolCall, result_header
 from app.contracts.protocol.messages import ServerMessageUnion, WorkerMessageUnion
 from app.contracts.protocol.tools import (
+    CreateFlowCall,
     FlowCommandCall,
     FlowCommandResult,
     FlowSearchCall,
@@ -16,9 +17,10 @@ from app.contracts.protocol.tools import (
     FlowToolErrorKind,
     FlowToolRequest,
     FlowToolResponse,
+    SendCodingCommandCall,
 )
 from app.controler.workers.credentials import PushCredentialRenewals
-from app.controler.workflow.tools import FlowToolService
+from app.controler.workers.flow.service import FlowToolService
 from app.persistence.jobs import JobStore
 
 
@@ -52,8 +54,9 @@ class ServerFlowCallbacks:
         self.renewals.bind(routes)
         routes.register_unrouted(self.on_unrouted)
         routes.register("flow.open_pr", FlowToolRequest, self.on_tool)
-        routes.register("server.flow_command", FlowCommandCall, self.on_command)
-        routes.register("server.search_flows", FlowSearchCall, self.on_search)
+        routes.register("flow.create_flow", CreateFlowCall, self.on_command)
+        routes.register("flow.send_coding_command", SendCodingCommandCall, self.on_command)
+        routes.register("flow.search_flows", FlowSearchCall, self.on_search)
 
     async def aclose(self) -> None:
         await self.renewals.aclose()

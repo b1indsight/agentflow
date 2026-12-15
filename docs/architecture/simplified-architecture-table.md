@@ -53,7 +53,7 @@ flowchart TD
 |---|---|
 | `Flow`、`Attempt`、`Job` | `Flow` 标识整项任务，`current_attempt_id` 选中本次开工。一个 Attempt 可以先后运行多个 Job；等待输入后继续首轮、按意见修订都沿用本轮。创建事务提交后，控制端才唤醒派工。[创建入口](../../app/controler/http/console.py#L288) · [Issue 入口](../../app/controler/events/router.py#L90) · [创建事务](../../app/controler/workflow/creation.py#L27) |
 | `FlowExecution`、`ExecuteRequest` | `FlowExecution` 保存 Flow 占用的 worker、工作区和代次。`ExecuteRequest` 是发给 worker 的一次作业分配；控制端按作业及分配凭据接收终态，再交给 `ResultApplication`。[绑定对象](../../app/domain/models.py#L178) · [准备派工](../../app/controler/workflow/coordinator.py#L136) · [接收分配](../../app/worker/transport/state.py#L339) · [接收终态](../../app/controler/workers/callbacks.py) |
-| `Attempt.delivery`、`ReviewBatch` | [Attempt](../../app/domain/attempts.py) 的可选属性 `delivery` 保存本轮分支、提交和 PR。[AttemptStore](../../app/persistence/attempts.py) 在同一条 Attempt 记录上读写这些字段。首轮调用 `FlowToolService` 可先得到已准备的回执；结果处理再确认交付。等待输入时补充指令会排入 CODING；已有 PR 时，用户指令、符合条件的 CI 失败也能触发 REVISION。评审分支按批次记录判定。[首轮交付](../../app/controler/workflow/initial.py#L42) · [工具回执](../../app/controler/workflow/tools.py#L257) · [补充指令](../../app/controler/workflow/service.py#L350) · [评审判定](../../app/controler/review/triage.py#L19) · [CI 修订](../../app/controler/reconciliation/ci.py#L10) |
+| `Attempt.delivery`、`ReviewBatch` | [Attempt](../../app/domain/attempts.py) 的可选属性 `delivery` 保存本轮分支、提交和 PR。[AttemptStore](../../app/persistence/attempts.py) 在同一条 Attempt 记录上读写这些字段。首轮调用 `FlowToolService` 可先得到已准备的回执；结果处理再确认交付。等待输入时补充指令会排入 CODING；已有 PR 时，用户指令、符合条件的 CI 失败也能触发 REVISION。评审分支按批次记录判定。[首轮交付](../../app/controler/workflow/initial.py#L42) · [工具回执](../../app/controler/workers/flow/service.py#L302-L307) · [补充指令](../../app/controler/workflow/service.py#L350) · [评审判定](../../app/controler/review/triage.py#L19) · [CI 修订](../../app/controler/reconciliation/ci.py#L10) |
 | 归档事实、执行绑定 | 手动归档可以在本轮尚未交付 PR 时发起。未确认的建 PR 操作可能使 Flow 暂留 `finalizing`；已核实的合并则可在同一事务中直接走完收尾并归档。归档事实保存 Attempt、原因和已知的 PR 证据。原 worker 的停止或结果回执另行驱动工作区释放，查看 `FlowExecution.released_at` 可确认释放时间。[手动归档](../../app/controler/workflow/service.py#L144) · [未合并关闭](../../app/controler/workflow/lifecycle.py#L159) · [合并归档](../../app/controler/workflow/lifecycle.py#L270) · [归档与释放条件](../../app/persistence/flows.py#L347) |
 
 ### 从 Job 到 Message，谁负责哪一步？
@@ -138,14 +138,14 @@ flowchart TD
 | `Registration` | `Gateway.register` 创建，保存 Session 和 Dispatcher，供调用方按 worker ID 找到连接。[登记连接](../../app/communication/gateway.py#L116) |
 | `ServerCallbacks` | Runtime 构造时传入。用于派工、停止、握手回复和唤醒等操作。[构造](../../app/controler/runtime.py#L149) · [发送封装](../../app/controler/workers/callbacks.py) |
 | `ServerFileCallbacks` | Runtime 同时传入。文件回调可以唤醒 Session，也可直接发送回复。[构造](../../app/controler/runtime.py#L163) · [发送](../../app/controler/workers/files.py#L121) |
-| `ServerFlowCallbacks` | Runtime 为每条连接创建，传入 Session 和当前分配的校验方法。它负责 Flow 搜索、工具调用和凭据续签。[Runtime 接线](../../app/controler/runtime.py) · [Flow 路由](../../app/controler/workers/flow.py) |
+| `ServerFlowCallbacks` | Runtime 为每条连接创建，传入 Session 和当前分配的校验方法。它负责 Flow 搜索、工具调用和凭据续签。[Runtime 接线](../../app/controler/runtime.py) · [Flow 路由](../../app/controler/workers/flow/routes.py) |
 
-Gateway 将各处理器挂到同一个 Dispatcher。worker 调用 `flow.open_pr` 时，ServerFlowCallbacks 通过注入的 `validate_active` 和 `is_stopping` 核对当前分配，执行工具后在原 Session 回复；写出前再次检查停止状态。[挂载顺序](../../app/communication/gateway.py) · [工具处理](../../app/controler/workers/flow.py)
+Gateway 将各处理器挂到同一个 Dispatcher。worker 调用 `flow.open_pr` 时，ServerFlowCallbacks 通过注入的 `validate_active` 和 `is_stopping` 核对当前分配，执行工具后在原 Session 回复；写出前再次检查停止状态。[挂载顺序](../../app/communication/gateway.py) · [工具处理](../../app/controler/workers/flow/routes.py)
 
 **为什么不能只查 `flow.state`？** 它描述整项工作的阶段。判断一次工具调用还有效，需要回答两个更具体的问题：
 
 - **发起调用的连接仍有权代表这个 Job 吗？** 重连测试里，worker A 用新 epoch 恢复同一个 Job，连 assignment token 都沿用原值。旧连接上尚未完成的 `flow.open_pr` 随后返回 `STALE_ASSIGNMENT`，交付记录保持原值。只查同一条 Flow 记录无法区分两次连接。本机回调先按 Job 和 token 检查当前连接所知的分配，服务层再用 worker、token 和 epoch 核对数据库。[连接内检查](../../app/controler/workers/callbacks.py) · [重连时序与断言](../../tests/test_flow_tools.py#L266)
-- **这次执行的停止请求进展到哪里了？** `StopStore.request(flow_id)` 从工作区绑定找到具体 Job，将 Job、worker、目录代次和 token 写入 `execution_stops`。搜索测试先成功读取，再仅登记停止请求；同一调用随后被拒绝。服务层在读快照里同时检查 Flow 是否允许编码、分配是否有效和是否已有待处理停止请求。连接上匹配条目的 stop 字段 则在开始处理该停止请求时记录，用于阻止仍在途的工具回复写出。[停止记录](../../app/persistence/stops.py#L48) · [服务层判断](../../app/controler/workflow/tools.py#L57) · [前后两次搜索](../../tests/test_flow_search.py#L90) · [发送前复查](../../app/controler/workers/flow.py#L69)
+- **这次执行的停止请求进展到哪里了？** `StopStore.request(flow_id)` 从工作区绑定找到具体 Job，将 Job、worker、目录代次和 token 写入 `execution_stops`。搜索测试先成功读取，再仅登记停止请求；同一调用随后被拒绝。服务层在读快照里同时检查 Flow 是否允许编码、分配是否有效和是否已有待处理停止请求。连接上匹配条目的 stop 字段 则在开始处理该停止请求时记录，用于阻止仍在途的工具回复写出。[停止记录](../../app/persistence/stops.py#L48) · [服务层判断](../../app/controler/workers/flow/service.py#L126) · [前后两次搜索](../../tests/test_flow_search.py#L90) · [发送前复查](../../app/controler/workers/flow/routes.py#L94-L97)
 
 其中 3 个业务回调都能调用底层 `Session.send`，实际写入共用该 Session 的发送锁。只统计 Runtime 的直接构造参数会漏掉 Flow 子回调。另有 `ConversationBroker` 和 `FileService` 在有请求时临时用 Session 作为计数键，请求结束后移除；这种引用的数量随请求变化。[发送锁](../../app/communication/session.py#L335) · [会话查询计数](../../app/controler/workers/conversation.py#L65) · [文件查询计数](../../app/controler/workers/files.py#L54)
 

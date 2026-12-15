@@ -6,7 +6,7 @@ import pytest
 
 from app.contracts.protocol.common import call_header
 from app.contracts.protocol.tools import FlowToolArguments, FlowToolErrorKind, FlowToolRequest
-from app.controler.workflow.tools import FlowToolService
+from app.controler.workers.flow import FlowToolService
 from app.domain.delivery_models import PreparedDelivery
 from app.domain.models import ArchiveReason, DeliveryState, FlowState, JobKind, VcsKind
 from app.github import GitHubError, GitHubErrorKind, RemoteRef

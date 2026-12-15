@@ -53,16 +53,25 @@ class SendCodingCommand(ProtocolModel):
 type FlowCommand = CreateFlow | SendCodingCommand
 
 
-class FlowCommandCall(_ExecutionCall):
-    method: Literal["server.flow_command"]
+class CreateFlowCall(_ExecutionCall):
+    method: Literal["flow.create_flow"]
     arguments: ExecutionIdentity
-    command: FlowCommand
+    command: CreateFlow
+
+
+class SendCodingCommandCall(_ExecutionCall):
+    method: Literal["flow.send_coding_command"]
+    arguments: ExecutionIdentity
+    command: SendCodingCommand
+
+
+type FlowCommandCall = CreateFlowCall | SendCodingCommandCall
 
 
 class FlowCommandResult(ToolResult):
     _outcome_spec = ("flow_id", "error", "flow command requires exactly one outcome")
 
-    method: Literal["server.flow_command"]
+    method: Literal["flow.create_flow", "flow.send_coding_command"]
     flow_id: int | None = None
     error: str | None = None
 
@@ -74,7 +83,7 @@ class FlowSearchQuery(ProtocolModel):
 
 
 class FlowSearchCall(_ExecutionCall):
-    method: Literal["server.search_flows"]
+    method: Literal["flow.search_flows"]
     arguments: ExecutionIdentity
     query: FlowSearchQuery
 
@@ -98,7 +107,7 @@ class FlowSearchPage(ProtocolModel):
 class FlowSearchResult(ToolResult):
     _outcome_spec = ("page", "error", "flow search requires exactly one outcome")
 
-    method: Literal["server.search_flows"]
+    method: Literal["flow.search_flows"]
     page: FlowSearchPage | None = None
     error: str | None = None
 

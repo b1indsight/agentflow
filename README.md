@@ -35,10 +35,10 @@ AgentFlow 把 GitHub Issue 或一段任务描述交给 Codex 或 Amp。Worker �
 
 首次编码推送分支后，agent 可用 `request_user_input(message)` 结束当前 Job，不创建 PR。Flow 在审核栏保留待处理说明；没有新输入就不再派发。可直接在控制台成功或废弃归档，也可通过现有输入入口提交新指令或受委托工作的结果：新 Job 会在原会话和工作区继续。
 
-首次编码期间，agent 可通过 Flow MCP 分派工作。Control 和 Worker 需要一起升级到通信协议 49。
+首次编码期间，agent 可通过 Flow MCP 分派工作。Control 和 Worker 需要一起升级到通信协议 50。
 
 - `create_flow(task_content="修复登录失败")` 在当前仓库和同一基准分支创建文本任务，返回 `flow_id`。
-- `send_coding_command(flow_id=42, instruction="补充登录失败的回归测试")` 向同一仓库、同一 GitHub App 安装下的 Flow 追加编码任务。可用 `search_flows` 查找目标。
+- `send_coding_command(flow_id=42, instruction="补充登录失败的回归测试")` 按 ID 向可写的 Flow 追加编码任务，支持跨仓库、跨 GitHub App 安装发送。`search_flows` 只搜索当前仓库。
 
 两个工具成功时都返回已接收任务的 Flow ID。任务可能仍在排队。连接中断后请先核对看板和任务记录，避免重复提交。
 

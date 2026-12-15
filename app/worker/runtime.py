@@ -41,6 +41,8 @@ from app.contracts.protocol.execution import (
 from app.contracts.protocol.messages import ServerMessageUnion, WorkerMessage, WorkerMessageUnion
 from app.contracts.protocol.queries import FileRegister, FileRegistered
 from app.contracts.protocol.tools import (
+    CreateFlow,
+    CreateFlowCall,
     FlowCommand,
     FlowCommandCall,
     FlowCommandResult,
@@ -48,6 +50,7 @@ from app.contracts.protocol.tools import (
     FlowSearchPage,
     FlowSearchQuery,
     FlowSearchResult,
+    SendCodingCommandCall,
 )
 from app.contracts.protocol.workspace import RenewPushCredential, RenewPushCredentialResult
 from app.contracts.validation import parse_server_input
@@ -494,14 +497,20 @@ class WorkerRuntime:
     ) -> FlowSearchPage:
         """Bind the read to one registered session, just like file registration; never replay it."""
         call = FlowSearchCall(
-            **call_header(), method="server.search_flows", arguments=identity, query=query,
+            **call_header(), method="flow.search_flows", arguments=identity, query=query,
         )
         response = await self._flow_request(call, FlowSearchResult)
         assert response.page is not None
         return response.page
 
     async def _flow_command(self, identity: ExecutionIdentity, command: FlowCommand) -> int:
-        call = FlowCommandCall(**call_header(), method="server.flow_command", arguments=identity, command=command)
+        call: FlowCommandCall
+        if isinstance(command, CreateFlow):
+            call = CreateFlowCall(**call_header(), method="flow.create_flow", arguments=identity, command=command)
+        else:
+            call = SendCodingCommandCall(
+                **call_header(), method="flow.send_coding_command", arguments=identity, command=command,
+            )
         response = await self._flow_request(call, FlowCommandResult)
         assert response.flow_id is not None
         return response.flow_id

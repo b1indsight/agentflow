@@ -11,12 +11,13 @@ from app.contracts.console import ConsoleFailure
 from app.contracts.protocol.common import ExecutionIdentity, call_header
 from app.contracts.protocol.tools import (
     CreateFlow,
-    FlowCommandCall,
+    CreateFlowCall,
     FlowCommandResult,
     FlowSearchCall,
     FlowSearchQuery,
     FlowSearchResult,
     SendCodingCommand,
+    SendCodingCommandCall,
 )
 from app.domain.models import JobKind
 from app.persistence.console import ConsoleStore, PageCursor
@@ -64,10 +65,14 @@ def search_route(store, runtime, job_id, *, epoch="epoch", token="token"):
     async def call(q="", *, assignment_token=token, command=None):
         identity = ExecutionIdentity(job_id=job_id, assignment_token=assignment_token)
         if command is None:
-            item = FlowSearchCall(**call_header(), method="server.search_flows", arguments=identity,
+            item = FlowSearchCall(**call_header(), method="flow.search_flows", arguments=identity,
                                   query=FlowSearchQuery(q=q))
+        elif isinstance(command, CreateFlow):
+            item = CreateFlowCall(**call_header(), method="flow.create_flow", arguments=identity, command=command)
         else:
-            item = FlowCommandCall(**call_header(), method="server.flow_command", arguments=identity, command=command)
+            item = SendCodingCommandCall(
+                **call_header(), method="flow.send_coding_command", arguments=identity, command=command,
+            )
         await routes.route(worker_message(item, epoch=epoch)).run()
         reply, = send.await_args.args[0].payload
         assert isinstance(reply, FlowSearchResult if command is None else FlowCommandResult) and reply.reply_to == item.message_id
@@ -137,7 +142,9 @@ async def test_active_revision_cannot_search(store, completed_open_initial, serv
     assert denied.error and denied.page is None
 
 
-async def test_flow_commands_queue_work_only_in_the_live_repository(store, prepared_initial, server_runtime):
+async def test_flow_commands_create_locally_and_send_across_repositories_and_installations(
+    store, prepared_initial, server_runtime,
+):
     source, _, _, request, _ = prepared_initial
     runtime = server_runtime()
     job_id = request.arguments.job_id
@@ -152,11 +159,14 @@ async def test_flow_commands_queue_work_only_in_the_live_repository(store, prepa
         source.repo, source.installation_id, source.base_branch,
     )
     assert target.task_content == create.task_content
-    other = store.flows.create_flow("other/repo", 1, source.installation_id)
-    rejected = await call(command=SendCodingCommand(flow_id=other.id, instruction="Add tests"))
-    assert rejected.error == "flow_not_found"
-    sent = await call(command=SendCodingCommand(flow_id=target.id, instruction="Add tests"))
-    assert sent.flow_id == target.id
-    initial, followup = store.jobs.list_jobs(target.id)
+    initial, = store.jobs.list_jobs(target.id)
     assert initial.kind is JobKind.INITIAL
+    missing = await call(command=SendCodingCommand(flow_id=target.id + 1, instruction="Add tests"))
+    assert missing.error == "flow_not_found"
+    other = store.flows.create_flow("other/repo", 1, 99)
+    command = SendCodingCommand(flow_id=other.id, instruction="Add tests")
+    assert (await stale(command=command)).error == "inactive initial assignment"
+    sent = await call(command=command)
+    assert sent.flow_id == other.id
+    followup, = store.jobs.list_jobs(other.id)
     assert followup.kind is JobKind.CODING and followup.payload["instruction"] == "Add tests"

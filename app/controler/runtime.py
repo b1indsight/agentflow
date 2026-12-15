@@ -24,14 +24,13 @@ from app.controler.workers.callbacks import ServerCallbacks
 from app.controler.workers.conversation import ConversationBroker, ConversationService
 from app.controler.workers.credentials import PushCredentialRenewals
 from app.controler.workers.files import FileService, ServerFileCallbacks
-from app.controler.workers.flow import ServerFlowCallbacks
+from app.controler.workers.flow import FlowToolService, ServerFlowCallbacks
 from app.controler.workers.skills import WorkerSkillSync
 from app.controler.workflow.coordinator import JobCoordinator
 from app.controler.workflow.effects import ResultEffects
 from app.controler.workflow.inference import InferencePending, JobInference
 from app.controler.workflow.results import ResultApplication
 from app.controler.workflow.service import ControlService
-from app.controler.workflow.tools import FlowToolService
 from app.domain.inference_models import InferenceError
 from app.github import GitHubApp
 from app.persistence.assignments import AssignmentStore

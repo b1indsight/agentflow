@@ -6,7 +6,7 @@ import httpx
 import pytest
 from githubkit import GitHub as SDK
 
-from app.controler.workflow.tools import FlowToolService
+from app.controler.workers.flow import FlowToolService
 from app.github import GitHubApp, Installation
 from app.github import repositories as repo_api
 from tests.github import NATIVE_FETCH_REF

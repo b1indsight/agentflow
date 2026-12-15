@@ -92,7 +92,7 @@ Control 默认每五分钟复查评审中 PR 的当前提交。安装时可额�
 
 App 私钥和验签 secret 留在 control。派发编码任务时，control 为指定仓库申请 `contents: write`，核对返回的权限（允许附带隐式 `metadata: read`）和 bot 身份。[Worker](../../app/worker/execution/executor.py) 在启动 Agent 时传入本轮令牌。一轮结束后若令牌已过期，Worker 通过当前控制连接换发。交付未完成时，用新环境恢复原会话；恢复不要求工作区干净或已有可推送的提交。control 在签发前后复查任务仍有效；请求不能延长租约或选择其他仓库。停止任务后不会再换发，先前交付的令牌仍按 GitHub 的有效期失效。[签发与校验](../../app/github/apps.py#L159-L183)
 
-因此 worker 可以推分支，却不需要持有 control 用于写 PR 的凭据。首轮工具 `flow.open_pr` 只记录经远端 ref 核验的开 PR 意图；control 收到并接受终态结果后才创建或复用 PR。反过来，GitHub 收到了写请求却没返回响应，本地超时也不能证明远端没有执行：写评论要先按本 App 作者和精确标记找回，不能直接发送第二条。[工具服务](../../app/controler/workflow/tools.py) · [外部写入处理](../../app/controler/workflow/effects.py)
+因此 worker 可以推分支，却不需要持有 control 用于写 PR 的凭据。首轮工具 `flow.open_pr` 只记录经远端 ref 核验的开 PR 意图；control 收到并接受终态结果后才创建或复用 PR。反过来，GitHub 收到了写请求却没返回响应，本地超时也不能证明远端没有执行：写评论要先按本 App 作者和精确标记找回，不能直接发送第二条。[工具服务](../../app/controler/workers/flow/service.py) · [外部写入处理](../../app/controler/workflow/effects.py)
 
 派发时有两种 token：[JobCoordinator.initialize_execution](../../app/controler/workflow/coordinator.py) 收到的 `token` 标识这次 Job 分配，和 worker、连接代次一起用来核对领取权。另一个 token 由 control 按 Flow 保存的 installation ID 和仓库名调用 [Installation.create_push_capability](../../app/github/apps.py#L159-L183) 换取；返回的 `PushCapability` 才含 GitHub 凭据、有效期及 bot 身份。[协调器](../../app/controler/workflow/coordinator.py#L256-L271)只为首轮和修订任务装配这个私密字段。签发失败且领取仍有效，由 control 将 Job 记为失败；签发期间领取权已变化，则丢弃本次准备结果，不交给旧 worker。
 

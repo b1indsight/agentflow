@@ -99,9 +99,6 @@ class FlowToolService:
                 flow_id = created.id
             else:
                 flow_id = command.flow_id
-                target = FlowStore(tx).get_flow(flow_id)
-                if target is None or target.repo != source.repo or target.installation_id != source.installation_id:
-                    return FlowCommandResult(**header, method=request.method, error="flow_not_found")
                 try:
                     service.append_agent_task(flow_id, command.instruction.strip(), str(UUID(request.message_id)))
                 except (AgentTaskRejected, FlowReadOnly) as exc:

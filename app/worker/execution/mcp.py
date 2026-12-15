@@ -155,7 +155,7 @@ class WorkerMCP:
                 "inputSchema": CreateFlow.model_json_schema(),
             }, {
                 "name": "send_coding_command",
-                "description": "Queue a coding instruction for an existing Flow in this repository. Returns flow_id.",
+                "description": "Queue a coding instruction by Flow ID, including across repositories and installations. Returns flow_id.",
                 "inputSchema": SendCodingCommand.model_json_schema(),
             }, {
                 "name": "search_flows",
