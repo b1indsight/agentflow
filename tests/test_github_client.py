@@ -292,6 +292,7 @@ async def test_fetch_ref_needs_only_branch_and_commit(tmp_path, monkeypatch):
 @pytest.mark.parametrize(("ref", "kind", "sha"), [
     ("refs/heads/other", "commit", "a" * 40),
     ("refs/heads/topic", "tag", "a" * 40),
+    ("refs/heads/topic", "commit", None),
     ("refs/heads/topic", "commit", "a" * 63),
     ("refs/heads/topic", "commit", "a" * 63 + "z"),
 ])

@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, TypeAdapter
 
@@ -18,16 +19,6 @@ class RemoteRef(BaseModel):
     model_config = ConfigDict(frozen=True)
     branch: str
     sha: str
-
-
-class _RefCommit(BaseModel):
-    type: Literal["commit"]
-    sha: str = Field(pattern=r"^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
-
-
-class _BranchRef(BaseModel):
-    ref: str
-    object: _RefCommit
 
 
 class LabelDefinition(BaseModel):
@@ -181,6 +172,16 @@ async def fetch_repositories(installation: Installation, *, page: int = 1) -> Ba
         )
 
 
+def _parse_branch_ref(data: object, branch: str) -> RemoteRef:
+    """Verify the requested branch and its full SHA-1 or SHA-256 commit ID."""
+    expected = f"refs/heads/{branch}"
+    match data:
+        case {"ref": ref, "object": {"type": "commit", "sha": str(sha)}} if ref == expected:
+            if len(sha) in (40, 64) and re.fullmatch(r"[0-9a-fA-F]+", sha):
+                return RemoteRef(branch=branch, sha=sha)
+    raise ValueError("invalid branch ref or commit ID")
+
+
 async def fetch_ref(
     installation: Installation, full_name: str, branch: str, *, retry_transient: bool = False,
 ) -> RemoteRef:
@@ -192,12 +193,9 @@ async def fetch_ref(
         response = (await client.rest.git.async_get_ref(owner, name, f"heads/{branch}")).raw_response
         # GitHubKit's GitRef requires 40-character SHAs and unrelated node IDs and URLs.
         try:
-            data = _BranchRef.model_validate_json(response.content)
-            if data.ref != f"refs/heads/{branch}":
-                raise ValueError("ref does not match the requested branch")
+            return _parse_branch_ref(response.json(), branch)
         except ValueError:
             raise GitHubError(
                 GitHubErrorKind.UNEXPECTED_RESPONSE, "get_ref", status_code=response.status_code,
                 request_id=response.headers.get("X-GitHub-Request-Id"),
             ) from None
-        return RemoteRef(branch=branch, sha=data.object.sha)
