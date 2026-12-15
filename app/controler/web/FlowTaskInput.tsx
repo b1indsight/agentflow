@@ -245,7 +245,7 @@ export function FlowTaskInput({
         {children}
       </div>
       {error && (
-        <small role="alert" className="create-flow-error">
+        <small role="alert" className="composer-error">
           {error}
         </small>
       )}

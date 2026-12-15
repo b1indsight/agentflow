@@ -397,7 +397,7 @@ svg {
   padding: 8px 12px;
   border-radius: 4px;
 }
-.create-flow-dialog .input-images > button[type="button"] {
+.create-flow-dialog .input-images > button:not(.create-flow-submit) {
   color: var(--muted);
 }
 .create-flow-dialog .create-flow-input {
@@ -406,9 +406,6 @@ svg {
 .create-flow-dialog .create-flow-input textarea {
   min-height: min(120px, 40dvh);
   padding-inline-start: var(--toolbar-inset);
-}
-.create-flow-dialog p:not(.sr-only) {
-  padding-inline: 12px;
 }
 .console-select {
   display: block;
@@ -532,9 +529,13 @@ svg {
 .workspace-dialog-header .btn[data-state="error"] {
   color: var(--destructive);
 }
-.create-flow-error {
-  margin: 10px 0;
+.create-flow-dialog .composer-error,
+.composer-panel .composer-error {
+  display: block;
+  margin: 0;
+  padding: 8px var(--toolbar-inset, 12px);
   color: var(--destructive);
+  font-size: var(--text-control);
   overflow-wrap: anywhere;
 }
 .create-flow-submit {
@@ -2667,7 +2668,29 @@ pre code {
     padding: 22px 25px 40px;
   }
 }
+@media (max-width: 375px) {
+  .create-flow-dialog .console-select > svg.select-leading-icon {
+    display: none;
+  }
+  .create-flow-dialog .console-select select {
+    padding-inline: 6px 30px;
+  }
+}
 @media (max-width: 760px) {
+  .create-flow-dialog .composer-agent {
+    flex-shrink: 1;
+    min-width: 0;
+    max-width: 100%;
+    justify-self: start;
+  }
+  /* Keep attachment controls together above the agent and primary action. */
+  .create-flow-dialog .input-images:has(.input-previews) {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+  }
+  .create-flow-dialog :is(.input-previews, .composer-agent) {
+    grid-column: span 2;
+  }
   .settings-content {
     padding: 24px 18px 32px;
   }

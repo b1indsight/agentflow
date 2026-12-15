@@ -1152,21 +1152,13 @@ function DetailPanel({
                                   {flow.lifecycle === "blocked" && (
                                     <Button
                                       className="btn"
-                                      aria-label={
-                                        pending === "retry"
-                                          ? "正在提交重试…"
-                                          : "重试"
-                                      }
-                                      title={
-                                        pending === "retry"
-                                          ? "正在提交重试…"
-                                          : "重试"
-                                      }
                                       disabled={pending !== null}
                                       onClick={() => void submit("retry")}
                                     >
-                                      <RefreshCw />
-                                      {pending === "retry" && "正在提交重试…"}
+                                      <RefreshCw aria-hidden="true" />
+                                      {pending === "retry"
+                                        ? "正在提交重试…"
+                                        : "重试"}
                                     </Button>
                                   )}
                                   {flow.lifecycle === "archived" ? (

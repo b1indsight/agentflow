@@ -1,5 +1,5 @@
 import { type RefObject, useId, useRef, useState } from "react";
-import { ArrowDown, Book, Plus, RefreshCw } from "lucide-react";
+import { ArrowDown, Book, LoaderCircle, Plus, RefreshCw } from "lucide-react";
 import {
   type CreatedFlow,
   createFailure,
@@ -68,6 +68,7 @@ export function CreateFlow({
   > | null>(null);
   const content = taskContentFromText(body, files.length > 0);
   const uncertain = failure?.unknown ?? false;
+  const SubmitIcon = pending ? LoaderCircle : failure ? RefreshCw : Plus;
   const refreshLabel = readError ? "重试读取项目" : "重新读取项目";
   const options =
     selected &&
@@ -195,22 +196,28 @@ export function CreateFlow({
               </option>
             ))}
           </Select>
-          <Button
-            type="button"
-            className="btn"
-            aria-label={refreshLabel}
-            aria-busy={loading}
-            title={readError?.message ?? refreshLabel}
-            data-state={readError ? "error" : undefined}
-            disabled={loading || pending}
-            onClick={() => void read(readError?.reset ?? true)}
-          >
-            <RefreshCw
-              aria-hidden="true"
-              className={loading ? "motion-safe:animate-spin" : undefined}
-            />
-          </Button>
-          {loaded && more && !readError && (
+          {!uncertain && (
+            <Button
+              type="button"
+              className="btn"
+              aria-label={refreshLabel}
+              aria-busy={loading}
+              title={readError?.message ?? refreshLabel}
+              data-state={readError ? "error" : undefined}
+              disabled={loading || pending}
+              onClick={() => void read(readError?.reset ?? true)}
+            >
+              {loading ? (
+                <LoaderCircle
+                  aria-hidden="true"
+                  className="motion-safe:animate-spin"
+                />
+              ) : (
+                <RefreshCw aria-hidden="true" />
+              )}
+            </Button>
+          )}
+          {!uncertain && loaded && more && !readError && (
             <Button
               type="button"
               className="btn"
@@ -223,6 +230,11 @@ export function CreateFlow({
             </Button>
           )}
         </WorkspaceDialogHeader>
+        {readError && !uncertain && (
+          <p className="composer-error" role="alert">
+            {readError.message}。点击上方刷新按钮重试。
+          </p>
+        )}
         <div className="composer-panel create-flow-input">
           <FlowTaskInput
             files={files}
@@ -256,51 +268,44 @@ export function CreateFlow({
                 setFailure(null);
               }}
             />
-            <Button
-              type="submit"
-              className="btn create-flow-submit"
-              aria-label={pending ? "正在创建…" : "创建 ⌘↵"}
-              title={failure?.message ?? "Ctrl / ⌘ + Enter 新建 Flow"}
-              data-state={failure ? "error" : undefined}
-              disabled={pending || uncertain || !selected || !content.ok}
-            >
-              {pending || failure ? (
-                <RefreshCw
+            {uncertain ? (
+              <Button
+                type="button"
+                className="btn create-flow-submit"
+                title="关闭并清空筛选、刷新看板核对"
+                onClick={() => {
+                  close();
+                  onVerify();
+                }}
+              >
+                <RefreshCw aria-hidden="true" />
+                刷新核对
+              </Button>
+            ) : (
+              <Button
+                type="submit"
+                className="btn create-flow-submit"
+                title="Ctrl / ⌘ + Enter 新建 Flow"
+                disabled={pending || !selected || !content.ok}
+              >
+                <SubmitIcon
                   aria-hidden="true"
                   className={pending ? "motion-safe:animate-spin" : undefined}
                 />
-              ) : (
-                <>
-                  <Plus aria-hidden="true" />
-                  创建 ⌘↵
-                </>
-              )}
-            </Button>
+                {pending ? "正在创建…" : failure ? "重试创建" : "创建 ⌘↵"}
+              </Button>
+            )}
           </FlowTaskInput>
         </div>
         {body && !content.ok && (
-          <p id={`${id}-validation`} className="create-flow-error" role="alert">
+          <p id={`${id}-validation`} className="composer-error" role="alert">
             {content.error}
           </p>
         )}
         {failure && (
-          <p className="sr-only" role="alert">
+          <p className="composer-error" role="alert">
             {failure.message}
           </p>
-        )}
-        {uncertain && (
-          <Button
-            type="button"
-            className="btn"
-            title="关闭并清空筛选、刷新看板核对"
-            aria-label="关闭并清空筛选、刷新看板核对"
-            onClick={() => {
-              close();
-              onVerify();
-            }}
-          >
-            <RefreshCw aria-hidden="true" />
-          </Button>
         )}
       </form>
     </dialog>

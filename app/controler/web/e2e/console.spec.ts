@@ -845,6 +845,7 @@ for (const width of [1440, 390]) {
     await input.press("Control+Enter");
     await expect(send).toHaveAccessibleName("重试发送");
     await expect(send).toHaveAttribute("title", /无法确认是否已发送/);
+    await expect(composer.getByRole("status")).toHaveCSS("clip", "auto");
     await expect(input).toHaveValue("补充键盘导航\n保留原有行为");
     await shot(composer, `active-flow-input-${width}-error`);
     await send.click();
@@ -2119,7 +2120,9 @@ test("retry disables both commands until commit, then refreshes detail and board
     return route.fulfill({ json: current });
   });
   await page.goto("/#flow/42/overview");
-  await page.getByRole("button", { name: "重试", exact: true }).click();
+  const retry = page.getByRole("button", { name: "重试", exact: true });
+  await expect(retry).toHaveText("重试");
+  await retry.click();
   await expect(
     page.getByRole("button", { name: "正在提交重试…" }),
   ).toBeDisabled();
@@ -6644,6 +6647,7 @@ for (const width of [1440, 390]) {
     await dialog.getByRole("button", { name: "读取更多项目" }).click();
     await expect(retry).toHaveAttribute("title", /读取暂不可用/);
     await expect(retry).toHaveText("");
+    await expect(dialog.getByRole("alert")).toContainText("读取暂不可用");
     await shot(page, `flow-create-read-error-${width}`, {
       animations: "disabled",
     });
@@ -6746,12 +6750,22 @@ for (const outcome of [
     await expect(dialog.getByRole("alert")).toContainText(
       outcome === "refused" ? "未受理" : "无法确认",
     );
+    // A lost response used to leave a disabled retry icon and a second, unlabeled
+    // refresh below the composer. Touch users need the reason and one clear action.
+    const action = dialog.locator(".create-flow-submit");
+    await expect(dialog.getByRole("alert")).toHaveCSS("clip", "auto");
+    await expect(action).toHaveText(
+      outcome === "refused" ? "重试创建" : "刷新核对",
+    );
+    await expect(action).toBeEnabled();
     await expect(content).toHaveValue("保留这份任务草稿");
     expect(posts).toBe(1);
     const screenshotState =
       outcome === "refused" ? "refused" : `unknown-${outcome}`;
-    for (const width of [1440, 390]) {
+    for (const width of [1440, 390, 320]) {
       await page.setViewportSize({ width, height: 900 });
+      await expect(dialog.getByRole("alert")).toBeInViewport();
+      await expect(action).toBeInViewport({ ratio: 1 });
       await shot(page, `flow-create-${screenshotState}-${width}`, {
         animations: "disabled",
       });
@@ -6760,24 +6774,17 @@ for (const outcome of [
       ).toBe(true);
     }
     if (outcome === "refused") {
-      await expect(
-        dialog.getByRole("button", { name: "创建 ⌘↵", exact: true }),
-      ).toBeEnabled();
-      await page.keyboard.press("Escape");
+      await action.click();
+      await expect.poll(() => posts).toBe(2);
     } else {
-      await expect(
-        dialog.getByRole("button", { name: "创建 ⌘↵", exact: true }),
-      ).toBeDisabled();
-      await dialog
-        .getByRole("button", { name: "关闭并清空筛选、刷新看板核对" })
-        .click();
+      await expect(dialog.locator('[type="submit"]')).toHaveCount(0);
+      await expect(dialog.locator(".lucide-refresh-cw")).toHaveCount(1);
+      await action.click();
       await expect(page).toHaveURL(/#board$/);
       expect(new URL(page.url()).searchParams.has("q")).toBe(false);
       await trigger.click();
       await expect(content).toHaveValue("保留这份任务草稿");
-      await expect(
-        dialog.getByRole("button", { name: "创建 ⌘↵", exact: true }),
-      ).toBeDisabled();
+      await expect(action).toHaveText("刷新核对");
       expect(posts).toBe(1);
     }
   });
