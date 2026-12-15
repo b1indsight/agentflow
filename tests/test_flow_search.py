@@ -7,6 +7,7 @@ import pytest
 
 from app.communication.dispatch import Dispatcher
 from app.communication.server_protocol import ProtocolViolation
+from app.contracts.catalog import CatalogGroup, CatalogModel
 from app.contracts.console import ConsoleFailure
 from app.contracts.protocol.common import ExecutionIdentity, call_header
 from app.contracts.protocol.tools import (
@@ -170,3 +171,19 @@ async def test_flow_commands_create_locally_and_send_across_repositories_and_ins
     assert sent.flow_id == other.id
     followup, = store.jobs.list_jobs(other.id)
     assert followup.kind is JobKind.CODING and followup.payload["instruction"] == "Add tests"
+
+
+async def test_create_flow_requires_one_backend_for_explicit_model(store, prepared_initial, server_runtime, monkeypatch):
+    source, _, _, request, _ = prepared_initial
+    group = CatalogGroup(status="ok", models=[CatalogModel(id="shared", displayName="Shared", efforts=[])])
+    catalog = {"amp": group, "codex": group}
+    monkeypatch.setattr("app.controler.runtime.read_catalog", AsyncMock(return_value=catalog))
+    call = search_route(store, server_runtime(), request.arguments.job_id)
+    create = CreateFlow(task_content="Fix login", model="shared")
+    assert (await call(command=create)).error == "ambiguous_model"
+    assert (await call(command=CreateFlow(task_content="Fix login", model="missing"))).error == "model_not_available"
+    assert [row.id for row in (await call()).page.items] == [source.id]
+    del catalog["codex"]
+    created = await call(command=create)
+    attempt = store.attempts.get_current_attempt(store.flows.get_flow(created.flow_id))
+    assert (attempt.coding_agent, attempt.coding_model) == ("amp", "shared")

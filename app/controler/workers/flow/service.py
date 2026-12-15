@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from uuid import UUID
 
+from app.contracts.catalog import CatalogGroup
 from app.contracts.console import ConsoleFailure
 from app.contracts.protocol.common import ExecutionIdentity, result_header
 from app.contracts.protocol.tools import (
@@ -22,7 +23,7 @@ from app.contracts.protocol.tools import (
 )
 from app.controler.workflow.service import AgentTaskRejected, ControlService, FlowReadOnly
 from app.domain.delivery_models import DeliveryReceipt, OpenedDelivery, PreparedDelivery
-from app.domain.models import DeliveryState, Flow, FlowDelivery, JobKind
+from app.domain.models import CodingBackend, DeliveryState, Flow, FlowDelivery, JobKind
 from app.github import GitHubApp, GitHubError, GitHubErrorKind
 from app.github import repositories as repo_api
 from app.persistence.assignments import AssignmentStore
@@ -75,7 +76,9 @@ class FlowToolService:
             return None
         return flow
 
-    def command(self, request: FlowCommandCall, *, worker_id: str, connection_epoch: str) -> FlowCommandResult:
+    def command(
+        self, request: FlowCommandCall, *, worker_id: str, connection_epoch: str, catalog: dict[CodingBackend, CatalogGroup],
+    ) -> FlowCommandResult:
         """Fence both assignment authorization and the queued work in one transaction."""
         header = result_header(request.message_id)
         command = request.command
@@ -90,9 +93,19 @@ class FlowToolService:
                 return FlowCommandResult(**header, method=request.method, error="inactive initial assignment")
             service = ControlService(database=tx)
             if isinstance(command, CreateFlow):
+                backend = None
+                if command.model is not None:
+                    matches = [
+                        name for name, group in catalog.items()
+                        if any(model.id == command.model for model in group.models)
+                    ]
+                    if len(matches) != 1:
+                        error = "model_not_available" if not matches else "ambiguous_model"
+                        return FlowCommandResult(**header, method=request.method, error=error)
+                    backend = matches[0]
                 created = service.create_flow(
                     source.repo, None, source.installation_id, base_branch=source.base_branch,
-                    task_content=command.task_content,
+                    task_content=command.task_content, coding_agent=backend, coding_model=command.model,
                 )
                 if created is None:
                     return FlowCommandResult(**header, method=request.method, error="flow_conflict")

@@ -101,12 +101,12 @@ class ControlService:
         self, repo: str, issue_number: int | None, installation_id: int | None,
         *, base_branch: str | None = None,
         task_content: str | None = None, images: list[str] | None = None,
-        coding_agent: CodingBackend | None = None,
+        coding_agent: CodingBackend | None = None, coding_model: str | None = None,
     ) -> Flow | None:
         """Atomically queue a task; only Issue identities deduplicate active Flows."""
         return self.flow_service.create_flow(
             repo, issue_number, installation_id, base_branch=base_branch,
-            task_content=task_content, images=images, coding_agent=coding_agent,
+            task_content=task_content, images=images, coding_agent=coding_agent, coding_model=coding_model,
         )
 
     def cancel(self, flow: Flow) -> None:

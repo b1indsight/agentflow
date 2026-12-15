@@ -12,6 +12,7 @@ import httpx
 import pytest
 from pydantic import SecretStr
 
+from app.contracts.catalog import CatalogModel
 from app.contracts.protocol.execution import (
     AgentUsage,
     ExecuteRequest,
@@ -156,6 +157,35 @@ async def remote_connection(server, worker):
         for outcome in outcomes:
             if isinstance(outcome, Exception):
                 raise outcome
+
+
+async def test_mcp_create_flow_discovers_model_on_the_calling_connection(store, remote_flow, monkeypatch):
+    # The active worker must still answer catalog queries while its coding task waits on MCP.
+    flow, server, _, worker, agent = remote_flow
+    model = CatalogModel(id="custom-model", displayName="Custom model", efforts=[])
+    monkeypatch.setattr(agent, "discover_models", AsyncMock(return_value=[model]))
+    start = agent.start
+    ready = asyncio.Future()
+
+    async def expose_endpoint(task, cwd, *, context, **kwargs):
+        if context is None or context.github is None:
+            return await start(task, cwd, context=context, **kwargs)
+        if not ready.done():
+            ready.set_result(context)
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(agent, "start", expose_endpoint)
+    async with remote_connection(server, worker), httpx.AsyncClient(trust_env=False) as client:
+        context = await asyncio.wait_for(ready, 10)
+        response = await client.post(context.mcp_url, headers={
+            "Authorization": f"Bearer {context.mcp_token.get_secret_value()}",
+        }, json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "create_flow", "arguments": {"task_content": "Add tests", "model": model.id},
+        }})
+        created = store.flows.get_flow(response.json()["result"]["structuredContent"]["flow_id"])
+        assert created.id != flow.id
+        attempt = store.attempts.get_current_attempt(created)
+        assert (attempt.coding_agent, attempt.coding_model) == ("codex", model.id)
 
 
 async def test_coding_completion_pushes_quota_without_persisting_it(store, remote_flow, monkeypatch):

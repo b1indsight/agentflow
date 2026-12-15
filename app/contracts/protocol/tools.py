@@ -7,6 +7,7 @@ from typing import Literal
 
 from pydantic import Field, model_validator
 
+from app.contracts.catalog import ModelId
 from app.contracts.console import Phase
 from app.contracts.protocol.common import (
     ExecutionIdentity,
@@ -30,6 +31,7 @@ class FlowToolArguments(ExecutionIdentity):
 
 
 class CreateFlow(ProtocolModel):
+    model: ModelId | None = Field(default=None, description="Exact model ID from a single online coding backend.")
     task_content: str = Field(min_length=1, max_length=32768, pattern=r"^[^\x00]*$")
 
     @model_validator(mode="after")

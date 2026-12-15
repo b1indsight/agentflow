@@ -71,7 +71,7 @@ async def test_worker_mcp_http_open_pr_and_lifecycle(tmp_path, monkeypatch):
         })
         assert invalid.json()["error"]["code"] == -32602 and not commands
         for name, args in [
-            ("create_flow", {"task_content": "Fix login"}),
+            ("create_flow", {"task_content": "Fix login", "model": "example/login"}),
             ("send_coding_command", {"flow_id": 42, "instruction": "Add tests"}),
         ]:
             response = await client.post(server.url, headers=headers, json={

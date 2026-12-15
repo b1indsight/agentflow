@@ -151,7 +151,7 @@ class WorkerMCP:
                                 "required": ["message"], "additionalProperties": False},
             }, {
                 "name": "create_flow",
-                "description": "Queue a new task in this repository on the same base branch. Returns flow_id.",
+                "description": "Queue a new task on the same base branch. Optional model ID selects the coding backend. Returns flow_id.",
                 "inputSchema": CreateFlow.model_json_schema(),
             }, {
                 "name": "send_coding_command",

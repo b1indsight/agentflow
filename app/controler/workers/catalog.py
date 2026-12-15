@@ -24,7 +24,7 @@ async def _query(peer: Registration[WorkerMessageUnion, ServerMessageUnion]) -> 
 
 
 async def read_catalog(gateway: Gateway[WorkerMessageUnion, ServerMessageUnion],
-                       connections: Iterable[ServerCallbacks]) -> dict[str, CatalogGroup]:
+                       connections: Iterable[ServerCallbacks]) -> dict[CodingBackend, CatalogGroup]:
     """Take one live snapshot; do not count a superseded session as a second worker."""
     agents = []
     queries = []

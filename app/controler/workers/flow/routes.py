@@ -1,11 +1,12 @@
 """Flow tool routes on the server, fenced by the original worker connection."""
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 
 from app.communication.dispatch import Dispatcher
 from app.communication.server_protocol import ProtocolViolation
 from app.communication.session import Session
+from app.contracts.catalog import CatalogGroup
 from app.contracts.protocol.common import ToolCall, result_header
 from app.contracts.protocol.messages import ServerMessageUnion, WorkerMessageUnion
 from app.contracts.protocol.tools import (
@@ -21,6 +22,7 @@ from app.contracts.protocol.tools import (
 )
 from app.controler.workers.credentials import PushCredentialRenewals
 from app.controler.workers.flow.service import FlowToolService
+from app.domain.models import CodingBackend
 from app.persistence.jobs import JobStore
 
 
@@ -34,12 +36,14 @@ class ServerFlowCallbacks:
         session: Session[WorkerMessageUnion, ServerMessageUnion],
         jobs: JobStore,
         tools: FlowToolService,
+        catalog: Callable[[], Awaitable[dict[CodingBackend, CatalogGroup]]],
         renewals: PushCredentialRenewals,
         validate_active: Callable[[int, str], None],
         is_stopping: Callable[[int], bool],
     ) -> None:
         self.worker_id, self.session = worker_id, session
         self.jobs, self.tools = jobs, tools
+        self.catalog = catalog
         self.renewals = renewals
         self.validate_active, self.is_stopping = validate_active, is_stopping
 
@@ -66,7 +70,11 @@ class ServerFlowCallbacks:
         if self.is_stopping(item.arguments.job_id):
             result = FlowCommandResult(**result_header(item.message_id), method=item.method, error="assignment stopping")
         else:
-            result = await asyncio.to_thread(self.tools.command, item, worker_id=self.worker_id, connection_epoch=self.epoch)
+            # Discovery involves live worker calls. Finish it before locking the assignment.
+            catalog = await self.catalog() if isinstance(item, CreateFlowCall) and item.command.model else {}
+            result = await asyncio.to_thread(
+                self.tools.command, item, worker_id=self.worker_id, connection_epoch=self.epoch, catalog=catalog,
+            )
         await self.session.send_payload(result)
 
     async def on_search(self, item: FlowSearchCall, message: WorkerMessageUnion) -> None:

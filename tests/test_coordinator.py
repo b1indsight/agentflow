@@ -530,13 +530,14 @@ async def test_recovery_applies_unassigned_control_failure_without_rewriting_inb
     assert store.jobs.lifecycle_job(flow.id) is None
 
 
-async def test_ask_job_uses_utility_model_without_push_secret(store, service):
+@pytest.mark.parametrize("override", [None, "custom-model"])
+async def test_ask_job_uses_utility_model_without_push_secret(store, service, override):
     from app.controler.workflow.preparation import ExecutionInputs
     from app.persistence.workers import SettingsStore
     from tests.workspace_fixtures import report_settled
 
     flow = service.create_flow(
-        "owner/repo", None, 42, task_content="Migrate orders", coding_agent="codex",
+        "owner/repo", None, 42, task_content="Migrate orders", coding_agent="codex", coding_model=override,
     )
     register_worker(store, "worker-a", repo=flow.repo, epoch="epoch", allowed_coding_agents=["agy", "codex"])
     SettingsStore(store.database).update(
@@ -566,7 +567,8 @@ async def test_ask_job_uses_utility_model_without_push_secret(store, service):
     coding_inputs = await subject.initialize_execution(coding, "worker-a", "coding-1", "epoch")
     assert isinstance(coding_inputs, ExecutionInputs) and isinstance(coding_inputs.task, CodingTask)
     assert coding_inputs.secret is not None
-    assert (coding_inputs.model, coding_inputs.effort) == ("gpt-6.1-sol", "high")
+    expected = ("gpt-6.1-sol", "high") if override is None else (override, None)
+    assert (coding_inputs.model, coding_inputs.effort) == expected
 
 
 async def test_existing_branch_ask_ignores_naming_result_and_preserves_title_and_branch(store, service):

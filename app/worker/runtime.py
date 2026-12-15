@@ -519,7 +519,9 @@ class WorkerRuntime:
         self, call: FlowSearchCall | FlowCommandCall, reply_type: type[R],
     ) -> R:
         try:
-            response = await self._request_server(call, reply_type, timeout=10.0)
+            # Model discovery on the controller can take up to 30 seconds.
+            discover = isinstance(call, CreateFlowCall) and call.command.model is not None
+            response = await self._request_server(call, reply_type, timeout=40.0 if discover else 10.0)
         except TimeoutError:
             raise WorkerProtocolError("Flow tool timed out") from None
         except SessionClosed:
