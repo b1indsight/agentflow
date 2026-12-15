@@ -24,6 +24,7 @@ _DELIVERY_SCOPE = (
     "Reassess those requirements if the scope changes. Ask for clarification when needed.\n"
     "Only deliver repository changes when the current phase calls for them. "
     "Otherwise, finish the turn without a commit, push or PR.\n"
+    "Before delivering repository changes, ensure all applicable tests and lint checks pass.\n"
     "Use one completion tool. Do not use GitHub API/CLI to open a PR or post comments.\n"
 )
 

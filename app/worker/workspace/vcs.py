@@ -302,7 +302,7 @@ def agent_guidance(branch: str, *, remote: str = "origin") -> str:
         "When delivering repository changes, inspect the repository conventions and actual VCS metadata, "
         "then choose the repository's native Git or Jujutsu (jj) workflow. "
         f"Start from the current checkout, create or reuse the exact branch or bookmark `{branch}`, "
-        f"run applicable tests and lint, make at least one new commit, and push it to `{remote}`. "
+        f"make at least one new commit, and push it to `{remote}`. "
         "Leave no uncommitted changes."
     )
 
