@@ -170,9 +170,10 @@ async def test_flow_commands_create_locally_and_send_across_repositories_and_ins
     created = await call(command=create)
     assert created.error is None
     target = store.flows.get_flow(created.flow_id)
-    assert (target.repo, target.installation_id, target.base_branch) == (
-        source.repo, source.installation_id, source.base_branch,
-    )
+    assert (target.repo, target.installation_id) == (source.repo, source.installation_id)
+    # A task delegated from trunk should use the normal creation default when no base is requested.
+    assert source.base_branch == "trunk"
+    assert target.base_branch == "main"
     assert target.task_content == create.task_content
     initial, = store.jobs.list_jobs(target.id)
     assert initial.kind is JobKind.INITIAL

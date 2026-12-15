@@ -94,7 +94,7 @@ class FlowToolService:
                     raise FlowToolRejected(FlowToolErrorKind.INVALID_REQUEST, error)
                 backend = matching_backends[0]
             created = ControlService(database=tx).create_flow(
-                source.repo, None, source.installation_id, base_branch=command.base_branch or source.base_branch,
+                source.repo, None, source.installation_id, base_branch=command.base_branch,
                 task_content=command.task_content, coding_agent=backend, coding_model=command.model,
             )
             if created is None:

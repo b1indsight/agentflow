@@ -38,7 +38,7 @@ AgentFlow 把 GitHub Issue 或一段任务描述交给 Codex 或 Amp。Worker �
 首次编码和修改已有 PR 时，agent 都可通过 Flow MCP 分派工作。Control 和 Worker 需要一起升级到通信协议 52。
 
 - `create_flow(task_content="修复登录失败")` 在当前仓库创建文本任务，返回 `flow_id`。
-  - 可用 `base_branch="release/1.x"` 指定新 Flow 的基准分支。省略时沿用来源 Flow 的基准分支。
+  - 可用 `base_branch="release/1.x"` 指定新 Flow 的基准分支。省略时走常规创建流程，基准分支默认为 `main`，工作分支名由模型根据新任务生成。
   - 可选参数 `model` 接受控制台模型目录中的完整 ID，例如 `create_flow(task_content="修复登录失败", model="gpt-6.1-sol")`。省略时沿用 Worker 默认设置。
   - Control 按在线 Worker 报告的模型 ID 精确匹配编码后端。没有匹配时返回 `model_not_available`，多个后端同名时返回 `ambiguous_model`，这两种情况都不会创建 Flow。
   - 选定的后端和模型保存在当前 Attempt 中。准备任务继续使用辅助模型。
