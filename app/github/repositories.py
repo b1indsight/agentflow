@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, TypeAdapter
 
@@ -18,6 +18,16 @@ class RemoteRef(BaseModel):
     model_config = ConfigDict(frozen=True)
     branch: str
     sha: str
+
+
+class _RefCommit(BaseModel):
+    type: Literal["commit"]
+    sha: str = Field(pattern=r"^[0-9a-fA-F]{40}$")
+
+
+class _BranchRef(BaseModel):
+    ref: str
+    object: _RefCommit
 
 
 class LabelDefinition(BaseModel):
@@ -179,5 +189,15 @@ async def fetch_ref(
     branch = normalize_branch(branch)
     client = installation._client(auto_retry=retry_transient)
     with translate_errors("get_ref"):
-        data = (await client.rest.git.async_get_ref(owner, name, f"heads/{branch}")).parsed_data
-        return RemoteRef(branch=branch, sha=data.object_.sha)
+        response = (await client.rest.git.async_get_ref(owner, name, f"heads/{branch}")).raw_response
+        # GitHubKit's full GitRef also requires node IDs and URLs unrelated to delivery.
+        try:
+            data = _BranchRef.model_validate_json(response.content)
+            if data.ref != f"refs/heads/{branch}":
+                raise ValueError("ref does not match the requested branch")
+        except ValueError:
+            raise GitHubError(
+                GitHubErrorKind.UNEXPECTED_RESPONSE, "get_ref", status_code=response.status_code,
+                request_id=response.headers.get("X-GitHub-Request-Id"),
+            ) from None
+        return RemoteRef(branch=branch, sha=data.object.sha)

@@ -240,7 +240,7 @@ def test_both_github_auth_clients_use_finite_timeouts(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("issue_fields", [{}, {"pull_request": None}])
-async def test_fetches_issue_repository_and_remote_ref(
+async def test_fetches_issue_and_repository(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, issue_fields
 ) -> None:
     issue = AsyncEndpoint(
@@ -249,14 +249,10 @@ async def test_fetches_issue_repository_and_remote_ref(
     repository = AsyncEndpoint(
         response(SimpleNamespace(full_name="octo/repo", default_branch="trunk", archived=False))
     )
-    get_ref = AsyncEndpoint(
-        response(SimpleNamespace(ref="refs/heads/topic", object_=SimpleNamespace(sha="abc123")))
-    )
     client = SimpleNamespace(
         rest=SimpleNamespace(
             issues=SimpleNamespace(async_get=issue),
             repos=SimpleNamespace(async_get=repository),
-            git=SimpleNamespace(async_get_ref=get_ref),
         )
     )
     github = GitHubApp(settings(tmp_path))
@@ -264,7 +260,6 @@ async def test_fetches_issue_repository_and_remote_ref(
 
     observed_issue = await Issue(Repository(github.installation(42), "octo/repo"), 7).refetch()
     observed_repository = await repo_api.fetch_repository(github.installation(42), "octo/repo")
-    remote_ref = await repo_api.fetch_ref(github.installation(42), "octo/repo", "refs/heads/topic")
 
     assert observed_issue.model_dump() == {
         "number": 7,
@@ -277,10 +272,39 @@ async def test_fetches_issue_repository_and_remote_ref(
         "default_branch": "trunk",
         "archived": False,
     }
-    assert remote_ref.model_dump() == {"branch": "topic", "sha": "abc123"}
     assert issue.calls == [(("octo", "repo", 7), {})]
     assert repository.calls == [(("octo", "repo"), {})]
-    assert get_ref.calls == [(("octo", "repo", "heads/topic"), {})]
+
+
+async def test_fetch_ref_needs_only_branch_and_commit(tmp_path, monkeypatch):
+    # Missing node IDs or URLs in a successful ref read used to block flow.open_pr
+    # because GitHubKit validates the entire GitRef before exposing the commit.
+    def read_ref(request):
+        assert request.url.path == "/repos/octo/repo/git/ref/heads/fix/topic"
+        return {"ref": "refs/heads/fix/topic", "object": {"type": "commit", "sha": "a" * 40}}
+
+    patch_sdk(monkeypatch, read_ref)
+    installation = GitHubApp(settings(tmp_path)).installation(42)
+    remote = await repo_api.fetch_ref(installation, "octo/repo", "refs/heads/fix/topic", retry_transient=True)
+    assert remote == repo_api.RemoteRef(branch="fix/topic", sha="a" * 40)
+
+
+@pytest.mark.parametrize(("ref", "kind", "sha"), [
+    ("refs/heads/other", "commit", "a" * 40),
+    ("refs/heads/topic", "tag", "a" * 40),
+    ("refs/heads/topic", "commit", "invalid"),
+])
+async def test_fetch_ref_rejects_unverified_branch_or_commit(tmp_path, monkeypatch, ref, kind, sha):
+    # A matching SHA on another branch must not authorize a Flow delivery.
+    patch_sdk(monkeypatch, lambda _: httpx.Response(200, headers={"X-GitHub-Request-Id": "req-1"}, json={
+        "ref": ref, "node_id": "REF", "url": "https://api.github.com/ref",
+        "object": {"type": kind, "sha": sha, "url": "https://api.github.com/commit"},
+    }))
+    installation = GitHubApp(settings(tmp_path)).installation(42)
+    with pytest.raises(GitHubError) as caught:
+        await repo_api.fetch_ref(installation, "octo/repo", "topic")
+    assert caught.value.kind is GitHubErrorKind.UNEXPECTED_RESPONSE
+    assert caught.value.request_id == "req-1"
 
 
 @pytest.mark.parametrize("full_name", ["other/repo", "OCTO/REPO"])
