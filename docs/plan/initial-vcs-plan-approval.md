@@ -55,7 +55,7 @@ Worker 在首轮、无 PR 续轮和纠错提示中统一说明阶段限制，给
 #### 拟采用的提示词
 
 ```text
-Follow the repository workflow (including plan-first-workflow) before editing.
+Before editing, check and follow the repository's workflow and approval requirements.
 The branch, commit, push and PR instructions apply only when delivering repository
 changes. They do not approve a plan or override an approval gate. Reassess approval
 if a small change grows across components or changes a protocol.
