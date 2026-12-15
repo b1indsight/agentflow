@@ -412,7 +412,7 @@ async def test_flow_stream_replays_committed_job_ends_after_last_event_id(stream
         event = json.loads(finished.split("data: ")[1])
         payload = event["payload"]
         assert event["flow_id"] == flow.id and payload["status"]["lifecycle"] == "blocked"
-        assert (payload["job_id"], payload["kind"], payload["state"]) == (first.id, "initial", "failed")
+        assert (payload["job_id"], payload["kind"], payload["state"]) == (first.id, "coding", "failed")
 
     assert await streaming_console.results.apply(first.id) is JobState.FAILED
     enqueue_job(store, flow.id, JobKind.INITIAL)
@@ -814,7 +814,7 @@ def test_append_agent_task_accepts_without_starting_unsafe_work(console_runtime,
             connection.execute("UPDATE jobs SET result_received_at=now(),result_applied_at=NULL WHERE flow_id=%s", (flow.id,))
         elif scenario in ("unknown_execution", "stop"):
             # The simulated start belongs to this binding, just as a real start uses the controller clock.
-            connection.execute("UPDATE jobs SET started_at=%s WHERE flow_id=%s", (store.database.now(), flow.id))
+            connection.execute("UPDATE jobs SET kind='coding',started_at=%s WHERE flow_id=%s", (store.database.now(), flow.id))
         elif scenario == "triage":
             with store.flows.locked(flow.id) as context:
                 store.reviews.using(context.database).create_batch(

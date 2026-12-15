@@ -12,7 +12,7 @@ from pathlib import Path
 from xml.sax.saxutils import escape
 
 from loguru import logger
-from pydantic import JsonValue, ValidationError
+from pydantic import JsonValue, SecretStr, ValidationError
 
 from app.contracts.conversation import ConversationFailure
 from app.contracts.protocol.execution import (
@@ -32,6 +32,7 @@ from app.contracts.turn_content import coding_failure_status
 from app.domain.branches import BRANCH_SLUG_SHAPE, is_valid_branch_slug, is_valid_flow_title
 from app.domain.json import strict_json
 from app.domain.models import (
+    CodingBackend,
     CodingExecutionContext,
     CodingExecutionResult,
     CodingOutput,
@@ -168,34 +169,58 @@ class WorkerExecutor:
             raise ValueError("shared workspace pool belongs to another worker/root")
         self.workspaces = workspaces
 
+    def _resolve_agent(self, backend: CodingBackend | None) -> CodingAgent:
+        if backend is None or backend == self.code_agent.backend:
+            return self.code_agent
+        agent = self.allowed_agents.get(backend)
+        if agent is None:
+            raise ValueError(f"coding agent {backend} is not authorized on this worker")
+        return agent
+
+    async def execute_archive(self, assignment: AssignmentArguments) -> ArchiveResult:
+        """Clean up an owned workspace directly from the Flow's acknowledged journal."""
+        task = assignment.task
+        if not isinstance(task, ArchiveTask) or self.worker_id != task.worker_id:
+            raise ValueError("archive task belongs to another worker")
+        binding = self.state.verify_archive(assignment)
+        cleanup = await self.workspaces.release(
+            binding, job_id=assignment.job_id, token=assignment.assignment_token,
+        )
+        return ArchiveResult(**task.model_dump(), cleanup=cleanup)
+
+    async def execute_idempotent(
+        self, assignment: AssignmentArguments, *, push_tokens: set[SecretStr] | None = None,
+    ) -> WorkspaceInitResult | AskResult | ArchiveResult:
+        """Run an idempotent workspace task directly without a recovery journal."""
+        task = assignment.task
+        if isinstance(task, CodingTask):
+            raise TypeError("coding tasks require execution recovery through execute()")
+        if isinstance(task, ArchiveTask):
+            return await self.execute_archive(assignment)
+        tokens = set() if push_tokens is None else push_tokens
+        scope = push_redactions.set(tokens)
+        try:
+            if isinstance(task, WorkspaceInitTask):
+                return await self._initialize_workspace(assignment, task, assignment.secret, tokens)
+            if isinstance(task, AskTask):
+                return await self._ask(assignment, task, self._resolve_agent(task.coding_agent))
+            raise TypeError(f"unsupported idempotent task: {type(task).__name__}")
+        finally:
+            push_redactions.reset(scope)
+
     async def execute(
         self, task: ExecutionTask, secret: PushCapability | None = None,
         *, tool_caller: FlowToolCaller
     ) -> ExecutionResult:
         """Use the execution owner's tool caller, independent of the current connection."""
         if isinstance(task, ArchiveTask):
-            if self.worker_id != task.worker_id:
-                raise ValueError("archive task belongs to another worker")
-            binding = self.state.verify_cleanup(task)
-            record = self.state.load()
-            assert record is not None
-            cleanup = await self.workspaces.release(
-                binding, job_id=record.job_id, token=record.assignment_token,
-            )
-            return ArchiveResult(**task.model_dump(), cleanup=cleanup)
+            raise TypeError("archive tasks execute through execute_archive without a recovery journal")
+        if not isinstance(task, CodingTask):
+            raise TypeError("idempotent tasks execute through execute_idempotent without a recovery journal")
 
         scope = push_redactions.set(self.state.push_tokens)
         try:
-            if isinstance(task, WorkspaceInitTask):
-                return await self._initialize_workspace(task, secret)
-            if task.coding_agent is None or task.coding_agent == self.code_agent.backend:
-                agent: CodingAgent | None = self.code_agent
-            else:
-                agent = self.allowed_agents.get(task.coding_agent)
-            if agent is None:
-                raise ValueError(f"coding agent {task.coding_agent} is not authorized on this worker")
-            if isinstance(task, AskTask):
-                return await self._ask(task, agent)
+            agent = self._resolve_agent(task.coding_agent)
             result = await self._code(task, secret, tool_caller, agent)
         finally:
             push_redactions.reset(scope)
@@ -216,29 +241,25 @@ class WorkerExecutor:
                 logger.debug("usage unavailable after coding: {}", type(error).__name__)
         return result
 
-    async def _initialize_workspace(self, task: WorkspaceInitTask, secret: PushCapability | None) -> WorkspaceInitResult:
-        assignment = self.state.assignment
-        if assignment is None or assignment.task != task:
-            raise VcsVerificationError("binding", "workspace initialization target changed")
-        capability = await self._credentials(secret, task.repo, assignment)
+    async def _initialize_workspace(
+        self, assignment: AssignmentArguments, task: WorkspaceInitTask,
+        secret: PushCapability | None, push_tokens: set[SecretStr],
+    ) -> WorkspaceInitResult:
+        capability = await self._credentials(secret, task.repo, assignment, push_tokens=push_tokens)
         binding = await self.workspaces.claim(
             task.repo, task.flow_id, assignment.workspace, assignment.generation,
             base_branch=task.base_branch, remote="origin", push_token=capability,
         )
-        self.state.bind_workspace(binding)
+        self.state.retire_stale_for_init(binding)
         workspace = self.workspaces.path(binding)
         await self.workspaces.skills.install_always_on(workspace, self.workspaces.skill_receipt(binding))
         return WorkspaceInitResult()
 
-    async def _ask(self, task: AskTask, agent: CodingAgent) -> AskResult:
+    async def _ask(self, assignment: AssignmentArguments, task: AskTask, agent: CodingAgent) -> AskResult:
         """Run read-only workspace preparation (naming + optional skill linking) with utility model settings."""
-        assignment = self.state.assignment
-        if assignment is None or assignment.task != task:
-            raise VcsVerificationError("binding", "ask assignment target is missing")
         binding = self.workspaces.lookup(task.repo, task.flow_id)
         if (binding.workspace, binding.generation) != (assignment.workspace, assignment.generation):
             raise VcsVerificationError("binding", "ask workspace changed")
-        self.state.bind_workspace(binding)
         workspace = self.workspaces.path(binding)
         receipt = self.workspaces.skill_receipt(binding)
         snapshot, candidates = self.workspaces.skills.optional_candidates(workspace, receipt)
@@ -259,9 +280,6 @@ class WorkerExecutor:
                 prompt, workspace, output_schema=schema_path, context=context,
                 model=assignment.model, effort=assignment.effort, max_output_bytes=16384,
             )
-        self.state.record_invocation(AgentInvocationRecord(
-            mode="start", session_id=run.session_id, exit_code=run.exit_code, failure=run.failure_kind,
-        ))
         if run.exit_code or run.failure_kind:
             raise VcsVerificationError("ask", run.failure_detail or "ask preparation failed")
         await require_idle_repository(workspace)
@@ -307,22 +325,25 @@ class WorkerExecutor:
 
     async def _credentials(
         self, secret: PushCapability | None, repository: str, assignment: AssignmentArguments | None,
+        *, push_tokens: set[SecretStr] | None = None,
     ) -> PushCapability:
         if secret is None or secret.repository != repository:
             raise VcsVerificationError("capability", "push credential is missing or belongs to another repository")
         push = secret
         if push.expires_at.tzinfo is None:
             raise VcsVerificationError("capability", "push credential has no expiry timezone")
-        self.state.push_tokens.add(push.token)
+        journaled = push_tokens is None
+        tokens = self.state.push_tokens if push_tokens is None else push_tokens
+        tokens.add(push.token)
         if push.expires_at <= utcnow():
-            if self.renew is None or assignment is None or self.state.assignment is not assignment:
+            if self.renew is None or assignment is None or (journaled and self.state.assignment is not assignment):
                 raise VcsVerificationError("capability", "push credential renewal unavailable")
             push = await self.renew(assignment)
-            if (self.state.assignment is not assignment or push.repository != repository
+            if ((journaled and self.state.assignment is not assignment) or push.repository != repository
                     or push.bot_login != secret.bot_login or push.bot_user_id != secret.bot_user_id
                     or push.expires_at.tzinfo is None or push.expires_at <= utcnow()):
                 raise VcsVerificationError("capability", "invalid renewed push credential")
-            self.state.push_tokens.add(push.token)
+            tokens.add(push.token)
         # Git credentials are line-delimited; never let a malformed grant inject another field.
         if not all("!" <= c <= "~" for c in push.token.get_secret_value()):
             raise VcsVerificationError("capability", "invalid push credential")

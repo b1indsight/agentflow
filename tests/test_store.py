@@ -25,7 +25,7 @@ from app.domain.models import ArchiveReason, DeliveryState, FlowState, JobKind, 
 from app.persistence.console import ConsoleStore
 from app.persistence.store import Store
 from tests.flow_fixtures import apply_flow_event, enqueue_job, sql_all, sql_exec, sql_one
-from tests.workspace_fixtures import register_worker, report_settled
+from tests.workspace_fixtures import bind_initial, register_worker, report_settled
 
 
 def test_startup_leaves_pre185_receipts_for_manual_upgrade(postgresql_url):
@@ -588,13 +588,15 @@ def test_startup_preserves_assignments_for_lease_recovery(store: Store) -> None:
     register_worker(store, "worker-1", repo="owner/unstarted")
     register_worker(store, "worker-2", repo="owner/started")
     unstarted_flow = store.flows.create_flow("owner/unstarted", 1, installation_id=None)
-    unstarted_job = enqueue_job(store, unstarted_flow.id, JobKind.INITIAL)
+    bind_initial(store, unstarted_flow.id, "worker-1")
+    unstarted_job = enqueue_job(store, unstarted_flow.id, JobKind.CODING)
     assert store.assignments.assign_job("worker-1", "unstarted-token") is not None
 
     started_flow = store.flows.create_flow("owner/started", 2, installation_id=None)
     started_attempt = store.attempts.get_current_attempt(started_flow)
 
-    started_job = enqueue_job(store, started_flow.id, JobKind.INITIAL)
+    bind_initial(store, started_flow.id, "worker-2")
+    started_job = enqueue_job(store, started_flow.id, JobKind.CODING)
     assert store.assignments.assign_job("worker-2", "started-token") is not None
     assert store.assignments.start_assignment(
         started_job.id, started_attempt.id, "worker-2", "started-token"
@@ -632,7 +634,8 @@ def test_epoch_fencing_and_started_recovery_grace(postgresql_url: str) -> None:
         attempt = store.attempts.get_current_attempt(flow)
 
         register_worker(store, "worker-1", repo=flow.repo, epoch="epoch-1")
-        queued = enqueue_job(store, flow.id, JobKind.INITIAL)
+        bind_initial(store, flow.id, "worker-1", epoch="epoch-1")
+        queued = enqueue_job(store, flow.id, JobKind.CODING)
         assigned = store.assignments.assign_job("worker-1", "token-1", "epoch-1")
         assert assigned is not None and assigned.id == queued.id
         assert assigned.lease_expires_at == now + timedelta(seconds=30)
@@ -695,7 +698,10 @@ def test_idle_flow_binding_is_not_released_by_recovery_timeout(
         store.workers.worker_disconnected("worker-a", "lost", "epoch-a")
         execution = store.flows.get_flow_execution(flow.id)
         assert execution is not None
-        assert execution.recovery_deadline == now + timedelta(seconds=30)
+        assert execution.released_at is None
+        assert sql_one(
+            store, "SELECT recovery_deadline FROM flow_executions WHERE flow_id=%s", (flow.id,),
+        ) == {"recovery_deadline": None}
 
         now += timedelta(seconds=31)
         assert store.assignments.sweep_expired_assignments() == (0, 0)
@@ -720,8 +726,9 @@ def test_unstarted_assignment_is_requeued_only_after_lease_expiry(
     store.init_db()
     try:
         flow = store.flows.create_flow("owner/unstarted-lease", 32, installation_id=None)
-        job = enqueue_job(store, flow.id, JobKind.INITIAL)
         register_worker(store, "worker-1", repo=flow.repo, epoch="epoch-1")
+        bind_initial(store, flow.id, "worker-1", epoch="epoch-1")
+        job = enqueue_job(store, flow.id, JobKind.CODING)
         assert store.assignments.assign_job("worker-1", "token-1", "epoch-1") is not None
         store.workers.worker_disconnected(
             "worker-1", "network lost", connection_epoch="epoch-1"
@@ -975,8 +982,9 @@ def test_stop_confirmation_replays_real_receipt_without_rewriting_known_digest(
     # Reconnect changes the transport fence, never the already persisted cleanup evidence.
     flow = store.flows.create_flow("owner/stop", 1, None)
     attempt = store.attempts.get_current_attempt(flow)
-    enqueue_job(store, flow.id, JobKind.INITIAL)
     register_worker(store, "worker", repo=flow.repo, epoch="epoch-1")
+    bind_initial(store, flow.id, "worker", epoch="epoch-1")
+    enqueue_job(store, flow.id, JobKind.CODING)
     job = store.assignments.assign_job("worker", "token", "epoch-1")
     assert store.assignments.start_assignment(job.id, attempt.id, "worker", "token", "epoch-1")
     service.cancel(flow)

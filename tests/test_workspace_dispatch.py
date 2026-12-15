@@ -5,7 +5,7 @@ import shutil
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
@@ -13,6 +13,12 @@ import pytest
 from app.communication.gateway import Gateway
 from app.communication.inprocess import in_process_transport_pair
 from app.communication.session import Session
+from app.contracts.protocol.execution import (
+    AskResult,
+    AskTask,
+    WorkspaceInitResult,
+    WorkspaceInitTask,
+)
 from app.contracts.protocol.messages import (
     Inventory,
     Register,
@@ -24,10 +30,9 @@ from app.contracts.protocol.workspace import ProvisionResult
 from app.contracts.validation import parse_worker_input
 from app.controler.workers.callbacks import ServerCallbacks
 from app.controler.workers.transport import control_ack
-from app.domain.models import ArchiveReason, JobKind, JobState
+from app.domain.models import ArchiveReason, FlowState, JobKind, JobState
 from app.persistence.database import required
 from app.worker.execution.executor import WorkerExecutor
-from app.worker.execution.lifecycle import WorkerExecution
 from app.worker.runtime import WorkerRuntime
 from app.worker.state.execution import ExecutionState
 from tests.fakes import StubExecutor
@@ -46,16 +51,13 @@ class ControlledWorker(WorkerRuntime):
         self.running: dict[int, Path] = {}
         self.finish: dict[int, asyncio.Event] = {}
 
-    def _create_execution(self, flow_id: int) -> WorkerExecution:
+    def _create_executor(self, flow_id: int) -> tuple[ExecutionState, WorkerExecutor]:
         state = ExecutionState(self.settings.worker_root, flow_id)
 
         async def execute(task, _secret, _tool_caller):
             assignment = state.assignment
             assert assignment is not None
-            binding = await self.workspaces.claim(
-                task.repo, flow_id, assignment.workspace, assignment.generation,
-                base_branch="main", remote="origin", push_token=None,
-            )
+            binding = self.workspaces.lookup(task.repo, flow_id)
             state.bind_workspace(binding)
             self.running[assignment.job_id] = self.workspaces.path(binding)
             finish = self.finish.setdefault(assignment.job_id, asyncio.Event())
@@ -65,10 +67,23 @@ class ControlledWorker(WorkerRuntime):
                 self.running.pop(assignment.job_id)
             raise RuntimeError("controlled coding outcome")
 
-        return WorkerExecution(
-            worker_id="worker-a", executor=Mock(spec=WorkerExecutor, wraps=StubExecutor(execute)),
-            state=state, on_change=self.notify,
-        )
+        async def execute_idempotent(assignment, *, push_tokens=None):
+            task = assignment.task
+            if isinstance(task, WorkspaceInitTask):
+                binding = await self.workspaces.claim(
+                    task.repo, flow_id, assignment.workspace, assignment.generation,
+                    base_branch="main", remote="origin", push_token=None,
+                )
+                state.retire_stale_for_init(binding)
+                return WorkspaceInitResult()
+            if isinstance(task, AskTask):
+                return AskResult(title=f"Flow {flow_id}", branch_slug=f"feat/task-{flow_id}")
+            raise TypeError(f"unexpected idempotent task: {type(task).__name__}")
+
+        stub = StubExecutor(execute)
+        executor = Mock(spec=WorkerExecutor, wraps=stub)
+        executor.execute_idempotent = AsyncMock(side_effect=execute_idempotent)
+        return state, executor
 
 
 def _make_host(store, peers, subject, *, on_callbacks=None):
@@ -169,10 +184,10 @@ async def test_demand_concurrent_dispatch_stop_and_result_isolate_workspaces(
             # Stopping one Flow must not stop its siblings; writer exit permits higher-generation reuse.
             stopped_job = required(store.jobs.get_job(stopped))
             flow = required(store.flows.get_flow(stopped_job.required_flow_id))
-            # Stopping initialization releases the slot before coding or naming begins.
+            # Stopping coding releases the slot for replacement at generation + 1.
             control.finish(flow, reason=ArchiveReason.ABANDONED, summary="",
                            expected_attempt_id=flow.required_attempt_id)
-            assert required(store.flows.get_flow(flow.id)).title_job_id is None
+            assert required(store.flows.get_flow(flow.id)).state is FlowState.ARCHIVED
             peers.wake_all()
             await wait_until(lambda: bool(set(worker.running) - initial))
             assert set(siblings) <= set(worker.running)
@@ -202,7 +217,6 @@ async def test_provision_failure_does_not_disconnect_other_workspaces(
     bad_flow = required(control.create_flow(bad_repo, 1, 42))
     good_flow = required(control.create_flow("owner/repo", 2, 42))
     bad_job, = store.jobs.list_jobs(bad_flow.id)
-    good_job, = store.jobs.list_jobs(good_flow.id)
     if failure == "filesystem_error":
         mkdir = Path.mkdir
         attempts = 0
@@ -248,12 +262,13 @@ async def test_provision_failure_does_not_disconnect_other_workspaces(
         host_task = asyncio.create_task(host(host_transport))
         worker_task = asyncio.create_task(worker._serve_connection(worker_transport))
         try:
-            await wait_until(lambda: good_job.id in worker.running or worker_task.done() or host_task.done())
+            await wait_until(lambda: bool(worker.running) or worker_task.done() or host_task.done())
             assert not worker_task.done() and not host_task.done()
-            assert good_job.id in worker.running
+            coding_job_id = next(iter(worker.running))
+            assert required(store.jobs.get_job(coding_job_id)).flow_id == good_flow.id
             assert required(store.jobs.get_job(bad_job.id)).state is JobState.QUEUED
-            worker.finish[good_job.id].set()
-            await wait_until(lambda: worker.executions[good_job.required_flow_id].state.load().acknowledged)
+            worker.finish[coding_job_id].set()
+            await wait_until(lambda: worker.executions[good_flow.id].state.load().acknowledged)
             assert worker._connected
             replies = [(index, item) for index, message in enumerate(messages)
                        for item in message.payload if isinstance(item, ProvisionResult)]

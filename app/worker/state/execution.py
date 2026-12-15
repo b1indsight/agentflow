@@ -12,13 +12,13 @@ from app.contracts.protocol.execution import (
     AgentUsage,
     ArchiveTask,
     AssignmentArguments,
+    CodingTask,
     ExecutionResult,
     ExecutionStopped,
     Failed,
     RecoveryDescriptor,
     Succeeded,
     TerminalPayload,
-    WorkspaceInitTask,
     terminal_digest,
 )
 from app.domain.models import JobState, VcsKind, WorkspaceBinding
@@ -31,6 +31,35 @@ from app.worker.state.database import (
 from app.worker.state.record import AgentInvocationRecord, ExecutionRecord
 
 _TERMINAL: TypeAdapter[TerminalPayload] = TypeAdapter(TerminalPayload)
+
+
+def redact_terminal(
+    assignment: AssignmentArguments,
+    outcome: ExecutionResult | Exception,
+    push_tokens: set[SecretStr],
+) -> TerminalPayload:
+    """Build a terminal payload and redact any ephemeral push capabilities."""
+    if isinstance(outcome, Exception):
+        terminal: TerminalPayload = Failed(
+            job_id=assignment.job_id,
+            assignment_token=assignment.assignment_token,
+            error=str(outcome) or type(outcome).__name__,
+        )
+    else:
+        terminal = Succeeded(
+            job_id=assignment.job_id,
+            assignment_token=assignment.assignment_token,
+            result=outcome,
+        )
+    tokens = set(push_tokens)
+    if assignment.secret is not None:
+        tokens.add(assignment.secret.token)
+    if tokens:
+        serialized = terminal.model_dump_json()
+        for value in sorted((token.get_secret_value() for token in tokens), key=len, reverse=True):
+            serialized = serialized.replace(value, "[REDACTED]")
+        terminal = type(terminal).model_validate_json(serialized)
+    return terminal
 
 
 class ExecutionState:
@@ -67,7 +96,7 @@ class ExecutionState:
 
     def recovery(self, *, executor_active: bool) -> RecoveryDescriptor | None:
         record = self.load()
-        if record is None:
+        if record is None or (record.archive_task is not None and record.state in {"received", "started"}):
             return None
         return RecoveryDescriptor(
             job_id=record.job_id,
@@ -75,7 +104,6 @@ class ExecutionState:
             state=record.state,
             result_digest=record.result_digest,
             stop_request_id=record.stopped.request_id if record.stopped else None,
-            archive_resume=record.archive_task is not None and record.state == "started",
             executor_active=record.state == "started" and executor_active,
         )
 
@@ -85,7 +113,7 @@ class ExecutionState:
             raise ExecutionStateError("recovery response does not match the worker session")
 
     def resume(self, *, executor_active: bool) -> AssignmentArguments:
-        """Rebind a live execution; only archive cleanup can resume after process loss."""
+        """Rebind a live execution."""
         record = self._required()
         assignment = self.assignment
         if assignment is not None and (
@@ -118,18 +146,7 @@ class ExecutionState:
         ):
             return assignment
         if self.assignment is None or not executor_active:
-            if record.state != "started" or record.archive_task is None:
-                raise ExecutionStateError("serve resumed an assignment without a live executor")
-            if record.workspace is None:
-                raise ExecutionStateError("archive recovery has no selected workspace identity")
-            self.assignment = AssignmentArguments(
-                job_id=record.job_id,
-                flow_id=record.flow_id,
-                assignment_token=record.assignment_token,
-                workspace=record.workspace.workspace,
-                generation=record.workspace.generation,
-                task=record.archive_task,
-            )
+            raise ExecutionStateError("serve resumed an assignment without a live executor")
         return self.assignment
 
     def replay(self) -> TerminalPayload:
@@ -143,25 +160,7 @@ class ExecutionState:
         assignment = self.assignment
         if assignment is None:
             raise ExecutionStateError("active assignment is missing")
-        if isinstance(outcome, Exception):
-            terminal: TerminalPayload = Failed(
-                job_id=assignment.job_id,
-                assignment_token=assignment.assignment_token,
-                error=str(outcome),
-            )
-        else:
-            terminal = Succeeded(
-                job_id=assignment.job_id,
-                assignment_token=assignment.assignment_token,
-                result=outcome,
-            )
-        if assignment.secret is not None:
-            self.push_tokens.add(assignment.secret.token)
-        if self.push_tokens:
-            serialized = terminal.model_dump_json()
-            for value in sorted((token.get_secret_value() for token in self.push_tokens), key=len, reverse=True):
-                serialized = serialized.replace(value, "[REDACTED]")
-            terminal = type(terminal).model_validate_json(serialized)
+        terminal = redact_terminal(assignment, outcome, self.push_tokens)
         self.record_terminal(terminal)
         self.push_tokens.clear()
         return terminal
@@ -174,9 +173,10 @@ class ExecutionState:
     def record_received(self, assignment: AssignmentArguments) -> ExecutionRecord:
         if assignment.flow_id != self.flow_id:
             raise ExecutionStateError("assignment does not match this Flow journal")
+        if not isinstance(assignment.task, CodingTask):
+            raise ExecutionStateError("idempotent tasks do not use execution recovery journals")
         previous = self.load()
-        archive = assignment.task if isinstance(assignment.task, ArchiveTask) else None
-        agent = None if isinstance(assignment.task, (ArchiveTask, WorkspaceInitTask)) else assignment.task.coding_agent
+        agent = assignment.task.coding_agent
         selected = WorkspaceBinding(
             workspace=assignment.workspace,
             repository=assignment.task.repo,
@@ -185,8 +185,8 @@ class ExecutionState:
         )
         if previous is not None and not previous.acknowledged:
             if (previous.job_id, previous.assignment_token, previous.workspace,
-                previous.archive_task, previous.coding_agent) == (
-                    assignment.job_id, assignment.assignment_token, selected, archive, agent,
+                previous.coding_agent) == (
+                    assignment.job_id, assignment.assignment_token, selected, agent,
             ) and previous.state == "received" and previous.stopped is None:
                 self.assignment = assignment
                 return previous
@@ -196,22 +196,7 @@ class ExecutionState:
             or previous.state != "received"
         ):
             raise ExecutionStateError("settled assignment cannot execute again")
-        if archive is not None and (
-            previous is None
-            or previous.flow_id != archive.flow_id
-            or not previous.acknowledged
-        ):
-            raise ExecutionStateError("archive requires the original Flow's worker journal")
-        if previous is not None and previous.archive_task is not None and (
-            (previous.stopped is None and previous.state not in {"received", "failed"})
-            or previous.archive_task != archive
-        ):
-            raise ExecutionStateError("cannot replace unacknowledged archive cleanup evidence")
-        bound = bool(
-            previous is not None
-            and previous.workspace_bound
-            and not isinstance(assignment.task, WorkspaceInitTask)
-        )
+        bound = bool(previous is not None and previous.workspace_bound)
         if bound and previous is not None and previous.workspace != selected:
             raise ExecutionStateError("assignment target differs from original workspace")
         record = ExecutionRecord(
@@ -220,14 +205,10 @@ class ExecutionState:
             assignment_token=assignment.assignment_token,
             state="received",
             execution_nonce=uuid4().hex,
-            archive_task=archive,
             coding_agent=agent,
             root_identity=self._root_identity(),
             workspace=selected,
             workspace_bound=bound,
-            cleanup_verified=bool(
-                previous and previous.flow_id == assignment.flow_id and previous.cleanup_verified
-            ),
         )
         self._write(record)
         self.push_tokens = set()
@@ -274,21 +255,50 @@ class ExecutionState:
         record.workspace_bound = True
         self._write(record)
 
-    def verify_cleanup(self, task: ArchiveTask) -> WorkspaceBinding:
-        """Persist the exact release fence; the pool separately proves filesystem safety."""
-        record = self._required()
-        if (
-            record.state != "started"
-            or record.archive_task != task
-            or not record.workspace_bound
-            or record.workspace is None
-            or (record.workspace.flow_id, record.workspace.repository) != (task.flow_id, task.repo)
-        ):
+    def verify_archive(self, assignment: AssignmentArguments) -> WorkspaceBinding:
+        """Verify local ownership against the Flow's acknowledged journal without journaling archive."""
+        if assignment.flow_id != self.flow_id or not isinstance(assignment.task, ArchiveTask):
             raise ExecutionStateError("archive cleanup does not match the journal assignment")
-        if not record.cleanup_verified:
-            record.cleanup_verified = True
-            self._write(record)
+        record = self.load()
+        selected = WorkspaceBinding(
+            workspace=assignment.workspace,
+            repository=assignment.task.repo,
+            generation=assignment.generation,
+            flow_id=assignment.flow_id,
+        )
+        if (
+            record is None
+            or record.flow_id != assignment.task.flow_id
+            or not record.acknowledged
+            or not record.workspace_bound
+            or record.workspace != selected
+        ):
+            raise ExecutionStateError("archive requires the original Flow's worker journal")
         return record.workspace
+
+    def retire_stale_for_init(self, binding: WorkspaceBinding) -> None:
+        """Soft-delete a prior Attempt's acknowledged journal bound to another workspace."""
+        record = self.load()
+        if record is None or not record.acknowledged or record.workspace == binding:
+            return
+        with transaction(self.worker_root, write=True) as db:
+            db.execute(
+                "UPDATE executions SET deleted=1 WHERE flow_id=? AND job_id=? AND assignment_token=?"
+                " AND acknowledged=1 AND deleted=0",
+                (self.flow_id, record.job_id, record.assignment_token),
+            )
+
+    def retire_archived(self, binding: WorkspaceBinding) -> None:
+        """Soft-delete the Flow's acknowledged journal after archive completion is accepted."""
+        record = self.load()
+        if record is None or not record.acknowledged or record.workspace != binding:
+            return
+        with transaction(self.worker_root, write=True) as db:
+            db.execute(
+                "UPDATE executions SET deleted=1 WHERE flow_id=? AND job_id=? AND assignment_token=?"
+                " AND acknowledged=1 AND deleted=0",
+                (self.flow_id, record.job_id, record.assignment_token),
+            )
 
     def _root_identity(self) -> tuple[str, int, int]:
         if self.worker_root.is_symlink():
@@ -343,7 +353,6 @@ class ExecutionState:
             self.assignment = None
             return
         record.acknowledged = True
-        record.retire_after_ack = record.archive_task is not None and state is JobState.DONE
         self._write(record)
         self.assignment = None
 

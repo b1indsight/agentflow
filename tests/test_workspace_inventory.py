@@ -32,7 +32,7 @@ from app.worker.state.execution import ExecutionState, ExecutionStateError
 from app.worker.workspace.vcs import VcsVerificationError
 from app.worker.workspace.workspaces import RepositoryWorkspaces, WorkspaceBinding
 from tests.flow_fixtures import enqueue_job, sql_exec
-from tests.test_worker_executor import RecordingAgent, RecordingToolCaller, assignment_secret
+from tests.test_worker_executor import RecordingAgent, assignment_secret
 from tests.test_worker_workspaces import managed_seed
 from tests.test_workspace_claims import claim as claim_job
 from tests.test_workspace_claims import connect, finish, provision, queued
@@ -255,9 +255,10 @@ async def test_flow_journals_isolate_unacknowledged_received_and_archive_resume(
         "task": ArchiveTask(flow_id=1, attempt_id=1, repo="owner/repo", worker_id="worker-a",
                             delivery_version=1),
     })
-    first.record_received(archive)
-    first.record_started()
-    assert ExecutionState(tmp_path, 1).resume(executor_active=False) == archive
+    with pytest.raises(ExecutionStateError, match="recovery journals"):
+        first.record_received(archive)
+    with pytest.raises(ExecutionStateError, match="without a live executor"):
+        ExecutionState(tmp_path, 1).resume(executor_active=False)
 
 
 def test_binding_must_match_assignment_target(tmp_path):
@@ -304,9 +305,9 @@ async def test_failed_preparation_ack_does_not_mutate_selected_target(
     pool = RepositoryWorkspaces(root, "worker-a")
     target = (await pool.provision("owner/repo"))[1]
     state = ExecutionState(root, 1)
-    received = init_assignment(1, target.workspace)
-    state.record_received(received)
-    state.record_started()
+    received = init_assignment(1, target.workspace).model_copy(
+        update={"secret": assignment_secret() if during_claim else None}
+    )
 
     async def failed_seed(*args, **kwargs):
         raise VcsVerificationError("bootstrap", "controlled preparation failure")
@@ -314,22 +315,19 @@ async def test_failed_preparation_ack_does_not_mutate_selected_target(
     monkeypatch.setattr("app.worker.workspace.workspaces.ensure_seed", failed_seed)
     agent = RecordingAgent()
     executor = WorkerExecutor(root, agent, worker_id="worker-a", state=state, workspaces=pool)
-    with pytest.raises(VcsVerificationError, match="controlled preparation failure" if during_claim else "credential") as failure:
-        await executor.execute(received.task, assignment_secret() if during_claim else None,
-                               tool_caller=RecordingToolCaller())
-    assert not state.load().workspace_bound and not agent.started
-    state.complete(failure.value)
     before = manifest_json(pool)
-    state.acknowledge(1, JobState.FAILED)
+    with pytest.raises(VcsVerificationError, match="controlled preparation failure" if during_claim else "credential"):
+        await executor.execute_idempotent(received)
+    assert state.load() is None and not agent.started
     restarted = ExecutionState(root, 1)
     restarted.reconcile_acknowledgement()
     assert manifest_json(pool) == before
     item = next(i for i in pool.inventory() if i.workspace == target.workspace)
     assert item.generation == target.generation
-    # Seed refresh now fails before the local binding, so ACK has no allocation to settle.
+    # Seed refresh fails before the local binding and writes no recovery journal.
     assert item.flow_id is None
-    assert restarted.load().acknowledged
-    restarted.record_received(received.model_copy(update={"job_id": 2, "assignment_token": "next"}))
+    assert restarted.load() is None
+    restarted.record_received(assignment(1, target.workspace).model_copy(update={"job_id": 2, "assignment_token": "next"}))
     assert restarted.load().job_id == 2
 
 
@@ -388,10 +386,12 @@ def test_archived_stop_settlement_reuses_only_exact_cleaned_generation(store, mo
     # Inventory cannot prove writer exit; only the original stop and settled
     # remote work can publish a reusable controller-owned generation.
     connect(store, "a")
-    for index in range(2):
-        provision(store, "a", index)
-        queued(store, index)
-    job, sibling = claim_job(store), claim_job(store, token="sibling")
+    provision(store, "a", 0)
+    queued(store, 0, kind=JobKind.CODING)
+    job = claim_job(store)
+    provision(store, "a", 1)
+    queued(store, 1, kind=JobKind.CODING)
+    sibling = claim_job(store, token="sibling")
     assert store.stops.authorize_dispatch(job.id, "a", "token", "epoch")
     finish(store, job)
     with store.transaction() as tx:
@@ -449,7 +449,7 @@ def test_only_local_merge_notice_is_independent_of_resource_settlement(store, mi
     # a lookalike remote result must keep its ordinary resource preconditions.
     connect(store, "a")
     item = provision(store, "a")
-    queued(store)
+    queued(store, kind=JobKind.CODING)
     job = claim_job(store)
     assert store.stops.authorize_dispatch(job.id, "a", "token", "epoch")
     with store.transaction() as tx:

@@ -3,7 +3,7 @@
 import asyncio
 import hmac
 from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 
 from loguru import logger
 
@@ -449,6 +449,18 @@ class ServerCallbacks:
         )
         if receipt in {"conflict", "rejected"}:
             raise ProtocolViolation("result conflicts with persisted assignment facts")
+        if not job.kind.recoverable:
+            with suppress(ResultPending):
+                if receipt != "applied":
+                    await self.results.apply(job.id)
+            if self.matches_current(job.id, item.assignment_token):
+                self.routes.forget_reply(execution_call_id(job.id, item.assignment_token))
+                entry = self.dispatch.executions[job.id, item.assignment_token]
+                if entry.stop is None:
+                    self.dispatch.remove(entry)
+                else:
+                    entry.job = None
+            return
         if receipt != "applied":
             if job.kind is JobKind.CODING and item.agent_usage and job.result_digest is None:
                 assert job.attempt_id is not None
@@ -465,7 +477,7 @@ class ServerCallbacks:
             self.validate_active(job.id, item.arguments.assignment_token)
             return
         if job.result_applied_at is None:
-            if not self.matches_current(job.id, item.arguments.assignment_token):
+            if job.kind.recoverable and not self.matches_current(job.id, item.arguments.assignment_token):
                 raise ProtocolViolation("unapplied result is not the current assignment")
             await self.results.apply(job.id)
             if self.is_stopping(job.id):
@@ -734,11 +746,7 @@ class ServerCallbacks:
             await self._send_recovery_rejection(job.id, "unstarted assignment abandoned")
             return None
 
-        if (
-            recovery.state == "started"
-            and not recovery.executor_active
-            and not (job.kind is JobKind.ARCHIVE and recovery.archive_resume)
-        ):
+        if recovery.state == "started" and not recovery.executor_active:
             logger.warning("retaining job {}: original executor exit cannot be confirmed", job.id)
             return None
         if not self.assignments.resume_assignment(

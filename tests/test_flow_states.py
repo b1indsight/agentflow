@@ -280,18 +280,6 @@ async def test_failed_initial_attempt_stops_workspace_before_resume(
     next_branch = store.attempts.get_delivery(flow.id).branch
     assert next_branch == f"{task.branch}-attempt-{resumed.current_attempt_id}"
     assert store.flows.get_flow(flow.id).title_job_id == next(j.id for j in store.jobs.list_jobs(flow.id) if j.kind.value == "ask")
-    state.record_received(
-        AssignmentArguments(
-            flow_id=flow.id,
-            job_id=next_job.id,
-            assignment_token="second",
-            workspace=next_job.workspace,
-            generation=next_job.generation,
-            task=next_task,
-        )
-    )
-    assert not state.load().workspace_bound
-    state.record_started()
     next_binding = await pool.claim(
         flow.repo,
         flow.id,
@@ -301,7 +289,8 @@ async def test_failed_initial_attempt_stops_workspace_before_resume(
         remote="origin",
         push_token=None,
     )
-    state.bind_workspace(next_binding)
+    state.retire_stale_for_init(next_binding)
+    assert state.load() is None
     assert next_binding.generation > binding.generation
     assert (workspace / "README.md").read_text() == "base\n"
     assert not (workspace / "unfinished.txt").exists()

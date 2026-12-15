@@ -446,10 +446,7 @@ class RepositoryWorkspaces:
 
     async def _clean(self, binding: WorkspaceBinding, job_id: int, token: str) -> Cleanup:
         slot = self._owned(self._load(), binding)
-        if slot.release_job_id is not None and (
-            job_id < slot.release_job_id
-            or (job_id == slot.release_job_id and token != slot.release_assignment_token)
-        ):
+        if slot.release_job_id is not None and job_id < slot.release_job_id:
             raise VcsVerificationError("workspace", "stale cleanup execution")
         path = self.path(binding)
         seed = self._managed(Path("repos", *validate_repository(binding.repository)))

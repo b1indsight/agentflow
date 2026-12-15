@@ -30,6 +30,9 @@ from app.contracts.protocol.execution import (
     AcceptStop,
     AcceptStopArguments,
     AgentUsage,
+    AskTask,
+    AssignmentArguments,
+    CodingTask,
     ExecuteRequest,
     ExecuteResult,
     ExecutionStopped,
@@ -122,6 +125,7 @@ class WorkerStateCallbacks:
         self._terminal: dict[int, ExecuteResult] = {}
         self._stopped: dict[int, StopResult] = {}
         self._stops: dict[int, tuple[StopExecution, asyncio.Task[ExecutionStopped]]] = {}
+        self._idempotent: dict[int, tuple[AssignmentArguments, asyncio.Task[TerminalPayload]]] = {}
         self._pages: deque[InventoryPage] = deque()
         self._authorized: set[int] = set()
         self._observing = False
@@ -330,12 +334,23 @@ class WorkerStateCallbacks:
                     and terminal.job_id not in self.expected_result
                     and terminal.job_id not in self._stops):
                 await self.send_terminal(terminal, execution.state.agent_usage)
+        for job_id, (_assignment, idempotent_task) in list(self._idempotent.items()):
+            if idempotent_task.done() and job_id in self._authorized:
+                terminal = idempotent_task.result()
+                if await self.send_idempotent_terminal(terminal):
+                    self._idempotent.pop(job_id, None)
 
     def heartbeat(self) -> list[WorkerMessageUnion]:
         messages: list[WorkerMessageUnion] = []
         for execution in self.runtime.executions.values():
             assignment = execution.lease()
             if assignment is not None and assignment.job_id in self._authorized:
+                messages.append(Heartbeat(
+                    **message_header(self.session.epoch), control="heartbeat", payload=[],
+                    job_id=assignment.job_id, assignment_token=assignment.assignment_token,
+                ))
+        for assignment, task in self._idempotent.values():
+            if not task.done() and assignment.job_id in self._authorized:
                 messages.append(Heartbeat(
                     **message_header(self.session.epoch), control="heartbeat", payload=[],
                     job_id=assignment.job_id, assignment_token=assignment.assignment_token,
@@ -351,6 +366,9 @@ class WorkerStateCallbacks:
             arguments.job_id, arguments.assignment_token
         ):
             raise WorkerProtocolError("assignment has no authorized execution identity")
+        if not isinstance(arguments.task, CodingTask):
+            await self._on_idempotent_execute(arguments)
+            return
         execution = self.runtime.receive(arguments)
         record = execution.state.load()
         assert record is not None
@@ -380,6 +398,37 @@ class WorkerStateCallbacks:
             raise
         self._authorized.add(arguments.job_id)
         execution.start()
+        self._observe_execution()
+
+    async def _on_idempotent_execute(self, arguments: AssignmentArguments) -> None:
+        existing = self._idempotent.get(arguments.job_id)
+        if existing is not None:
+            if existing[0] != arguments:
+                raise WorkerProtocolError("repeated assignment changed its execution target")
+            await self.flush_execution()
+            return
+        self.runtime.validate_idempotent(arguments)
+        if not self._skills_known:
+            self.runtime.workspaces.skills.reset()
+            self._skills_known = True
+        started = Started(
+            **call_header(),
+            method="server.execution_started",
+            arguments=ExecutionIdentity(
+                job_id=arguments.job_id, assignment_token=arguments.assignment_token
+            ),
+        )
+        self._started[arguments.job_id] = started
+        try:
+            if not await self._send_payload(started):
+                raise WorkerProtocolError("Started was not written")
+        except BaseException:
+            self._started.pop(arguments.job_id, None)
+            raise
+        self._authorized.add(arguments.job_id)
+        task = asyncio.create_task(self.runtime.run_idempotent(arguments))
+        self._idempotent[arguments.job_id] = arguments, task
+        task.add_done_callback(lambda _: self.runtime.notify())
         self._observe_execution()
 
     async def on_reject(self, call: RecoveryRejected, message: ServerMessageUnion) -> None:
@@ -528,7 +577,38 @@ class WorkerStateCallbacks:
         for task in observers:
             task.cancel()
         await asyncio.gather(*observers, return_exceptions=True)
+        for assignment, idempotent_task in self._idempotent.values():
+            if isinstance(assignment.task, AskTask):
+                idempotent_task.cancel()
+        await asyncio.gather(*(task for _, task in self._idempotent.values()), return_exceptions=True)
         await asyncio.gather(*self._skill_clones, return_exceptions=True)
+
+    async def send_idempotent_terminal(self, terminal: TerminalPayload) -> bool:
+        result_payload = terminal.result if isinstance(terminal, Succeeded) else None
+        if isinstance(result_payload, (InitialTaskResult, HistoricalArchiveResult)):
+            raise WorkerProtocolError("Historical execution receipts cannot be dispatched")
+        result = ExecuteResult(
+            **result_header(
+                execution_call_id(terminal.job_id, terminal.assignment_token), terminal_id(terminal)
+            ),
+            method="worker.execute",
+            job_id=terminal.job_id,
+            assignment_token=terminal.assignment_token,
+            result=result_payload,
+            agent_usage=None,
+            error=None if isinstance(terminal, Succeeded) else terminal.error,
+        )
+        self._terminal[terminal.job_id] = result
+        try:
+            sent = await self._send_payload(result)
+        except BaseException:
+            self._terminal.pop(terminal.job_id, None)
+            raise
+        if sent:
+            self._authorized.discard(terminal.job_id)
+            self._started.pop(terminal.job_id, None)
+            self._terminal.pop(terminal.job_id, None)
+        return sent
 
     async def send_terminal(self, terminal: TerminalPayload, agent_usage: AgentUsage | None) -> None:
         result_payload = terminal.result if isinstance(terminal, Succeeded) else None

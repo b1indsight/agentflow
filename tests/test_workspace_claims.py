@@ -30,6 +30,7 @@ from app.domain.models import (
 from app.persistence.database import required
 from app.persistence.store import Store
 from tests.flow_fixtures import apply_flow_event, enqueue_job, sql_exec
+from tests.workspace_fixtures import bind_initial
 
 
 def identity(name: str) -> str:
@@ -60,9 +61,14 @@ def provision(store: Store, worker: str, index: int = 0, repo: str = "owner/repo
     return item
 
 
-def queued(store: Store, issue: int = 1, repo: str = "owner/repo") -> Job:
+def queued(
+    store: Store, issue: int = 1, repo: str = "owner/repo", *,
+    kind: JobKind = JobKind.INITIAL, worker: str = "a", epoch: str = "epoch",
+) -> Job:
     flow = store.flows.create_flow(repo, issue, None)
-    return enqueue_job(store, flow.id, JobKind.INITIAL)
+    if kind is not JobKind.INITIAL:
+        bind_initial(store, flow.id, worker, epoch=epoch)
+    return enqueue_job(store, flow.id, kind)
 
 
 def claim(store: Store, worker: str = "a", token: str = "token", epoch: str = "epoch") -> Job:
@@ -165,7 +171,7 @@ def test_worker_specific_limits_and_cross_repository_capacity(store: Store) -> N
 def test_dispatch_starts_an_execution_lease_only_for_a_live_reservation(store: Store, monkeypatch, expired) -> None:
     connect(store, "a")
     provision(store, "a")
-    queued(store)
+    queued(store, kind=JobKind.CODING)
     job = claim(store)
     assert job.lease_expires_at is not None
     now = job.lease_expires_at if expired else job.lease_expires_at - timedelta(seconds=1)
@@ -255,7 +261,7 @@ def test_recovery_before_inventory_page_uses_existing_durable_fence(store: Store
     # evidence remains valid, but its row cannot accept new work until reported.
     connect(store, "a")
     provision(store, "a")
-    queued(store)
+    queued(store, kind=JobKind.CODING)
     job = claim(store)
     attempt = required(store.flows.get_flow(job.required_flow_id)).current_attempt_id
     assert attempt is not None
@@ -290,10 +296,11 @@ def test_terminal_commit_reuses_binding_without_ack_and_preserves_drain(store: S
 
 def test_stop_receipt_clears_exact_claim_before_cleanup_without_touching_siblings(store: Store) -> None:
     connect(store, "a")
+    jobs = []
     for index in range(2):
         provision(store, "a", index)
-        queued(store, index)
-    jobs = [claim(store, token=f"token-{i}") for i in range(2)]
+        queued(store, index, kind=JobKind.CODING)
+        jobs.append(claim(store, token=f"token-{index}"))
     for job in jobs:
         assert job.assignment_token is not None
         assert store.stops.authorize_dispatch(job.id, "a", job.assignment_token, "epoch")
@@ -313,7 +320,7 @@ def test_stop_receipt_clears_exact_claim_before_cleanup_without_touching_sibling
 def test_stop_and_terminal_replays_after_reuse_cannot_clear_successor(store: Store, service) -> None:
     connect(store, "a")
     item = provision(store, "a")
-    queued(store)
+    queued(store, kind=JobKind.CODING)
     job = claim(store)
     assert store.stops.authorize_dispatch(job.id, "a", "token", "epoch")
     finish(store, job)
@@ -366,7 +373,7 @@ def test_release_advances_once_and_reconnect_accepts_lower_inventory_without_rev
 def test_started_control_failure_retains_unknown_writer_claim(store: Store) -> None:
     connect(store, "a")
     provision(store, "a")
-    queued(store)
+    queued(store, kind=JobKind.CODING)
     job = claim(store)
     attempt = required(store.flows.get_flow(job.required_flow_id)).current_attempt_id
     assert attempt is not None
@@ -383,7 +390,7 @@ def test_started_control_failure_retains_unknown_writer_claim(store: Store) -> N
 def test_missing_or_wrong_workspace_rejects_every_assignment_api(store: Store, corruption: str) -> None:
     connect(store, "a")
     provision(store, "a")
-    queued(store)
+    queued(store, kind=JobKind.CODING)
     job = claim(store)
     attempt = required(store.flows.get_flow(job.required_flow_id)).current_attempt_id
     assert attempt is not None

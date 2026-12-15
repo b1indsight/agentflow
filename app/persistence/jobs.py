@@ -16,17 +16,17 @@ from app.domain.models import (
     Job,
     JobKind,
     JobState,
-    WorkerStatus,
 )
 from app.persistence.database import Repository, required, stored_job_kind
 from app.persistence.flows import FlowStore
 from app.persistence.results import RESOURCE_JOB_SQL
 
-# Proof that a job may have run, for unaliased jobs. A frozen archive may have started
-# deleting before its Started message reached serve.
-MAY_HAVE_EXECUTED_SQL = (
-    "(started_at IS NOT NULL OR dispatch_authorized_at IS NOT NULL OR (kind='archive' AND payload->'archive' IS NOT NULL))"
-)
+# Only coding jobs carry non-idempotent side effects requiring recovery, stops, and result ACKs.
+RECOVERABLE_KIND_SQL = "kind='coding'"
+IDEMPOTENT_WORKSPACE_KIND_SQL = "kind IN ('initial','ask','archive')"
+
+# Proof that a non-idempotent job may have run, for unaliased jobs.
+MAY_HAVE_EXECUTED_SQL = "(started_at IS NOT NULL OR dispatch_authorized_at IS NOT NULL)"
 
 # New live operations require the immutable assignment's exact current claim (unaliased jobs).
 # Historical terminal receipt replays are validated against their stored digest instead.
@@ -301,7 +301,7 @@ class JobStore(Repository):
             return False
         with self._db.transaction() as tx:
             tx.lock_workflow(candidate.required_flow_id)
-            completed = tx.one(
+            completed = tx.exec(
                 "UPDATE jobs SET state=%s, result_applied_at=%s, updated_at=%s,"
                 " last_error=CASE WHEN last_error=verify_last_error AND %s='done' THEN NULL ELSE last_error END,"
                 " verify_failures=0,verify_next_at=NULL,verify_last_error=NULL"
@@ -312,11 +312,10 @@ class JobStore(Repository):
                 " AND w.generation=jobs.generation AND (w.current_job_id=jobs.id"
                 " OR (w.current_job_id IS NULL AND EXISTS (SELECT 1 FROM execution_stops s"
                 " WHERE s.job_id=jobs.id AND s.assignment_token=jobs.assignment_token"
-                " AND s.state IN ('stopped','confirmed'))))))"
-                " RETURNING assigned_worker_id",
+                " AND s.state IN ('stopped','confirmed'))))))",
                 (state, now, now, state, job_id, JobState.RUNNING),
-            )
-            if completed is not None:
+            ) == 1
+            if completed:
                 # Unstarted control outcomes are preparation failures or explicit
                 # request-validation refusals, neither of which has a worker journal.
                 # A worker terminal proves exit; a started control failure does not.
@@ -326,17 +325,7 @@ class JobStore(Repository):
                     " AND j.result_payload->>'source'='control'))",
                     (job_id,),
                 )
-                if completed["assigned_worker_id"] is not None:
-                    tx.exec(
-                        "UPDATE flow_executions SET recovery_deadline=CASE WHEN EXISTS"
-                        " (SELECT 1 FROM workers WHERE repository IS NULL AND worker_id=%s AND status=%s) THEN NULL ELSE %s END"
-                        " WHERE flow_id=(SELECT f.id FROM jobs j JOIN flows f ON f.current_attempt_id=j.attempt_id"
-                        " WHERE j.id=%s AND j.generation=flow_executions.generation"
-                        " AND j.workspace=flow_executions.workspace AND j.assigned_worker_id=flow_executions.worker_id)"
-                        " AND released_at IS NULL",
-                        (completed["assigned_worker_id"], WorkerStatus.ONLINE, now + self._db.recovery_grace, job_id),
-                    )
-        return completed is not None
+        return completed
 
     def record_control_result(self, job_id: int, terminal: Failed, reason: str) -> None:
         """Record a control-generated terminal outcome while holding the workflow/job locks."""

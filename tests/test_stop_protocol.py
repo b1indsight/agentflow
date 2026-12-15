@@ -31,7 +31,7 @@ from app.contracts.protocol.messages import Registered, parse_server_message, pa
 from app.contracts.protocol.tools import FlowToolArguments, FlowToolRequest
 from app.contracts.receipts import stop_receipt_digest
 from app.contracts.result_models import ResultPending
-from app.domain.models import FlowState, JobKind, JobState, VcsKind
+from app.domain.models import CodingExecutionResult, FlowState, JobKind, JobState, VcsKind
 from app.github import GitHubError, GitHubErrorKind
 from app.github import pull_requests as pr_api
 from app.persistence.database import required
@@ -260,6 +260,10 @@ async def test_gateway_and_worker_cancel_over_duplex_protocol(
     class Agent(RecordingAgent):
         async def start(self, task, path, *, output_schema=None, context=None, model=None,
                         effort=None, max_output_bytes=None):
+            if context is None or context.github is None:
+                return CodingExecutionResult(
+                    "ask-session", '{"title":"Cancel test","branch_slug":"feat/cancel-test"}', 0,
+                )
             assert (path / "README.md").read_text() == "base\n"
             assert not (path / "untracked").exists()
             (path / "README.md").write_text("cancelled staged edit")

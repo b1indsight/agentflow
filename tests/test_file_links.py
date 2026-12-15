@@ -129,7 +129,7 @@ async def test_file_registration_and_read_while_assignment_is_running(remote_flo
 
     async def execute(*args, **kwargs):
         # Leave the shared agent's earlier naming call free to finish.
-        if kwargs.get("context") is not None:
+        if (ctx := kwargs.get("context")) is not None and ctx.github is not None:
             started.set()
             await release.wait()
         return await original(*args, **kwargs)
@@ -159,7 +159,7 @@ async def test_slow_file_io_and_late_replies_do_not_interrupt_execution(
     start = agent.start
 
     async def execute(*args, **kwargs):
-        if kwargs.get("context") is not None:
+        if (ctx := kwargs.get("context")) is not None and ctx.github is not None:
             executing.set()
             await finish.wait()
         return await start(*args, **kwargs)

@@ -3,9 +3,10 @@
 from uuid import NAMESPACE_URL, uuid5
 
 from app.contracts.protocol.common import PROTOCOL_VERSION
-from app.domain.models import CodingBackend, WorkerRecord, WorkspaceInventory
+from app.domain.models import CodingBackend, JobKind, JobState, WorkerRecord, WorkspaceInventory
 from app.persistence.database import required
 from app.persistence.store import Store
+from tests.flow_fixtures import enqueue_job
 
 
 def register_worker(
@@ -42,3 +43,13 @@ def report_settled(store: Store, job_id: int, *, epoch: str = "", stopped: bool 
         workspace=job.workspace, repository=flow.repo, generation=job.generation,
         flow_id=None if stopped else flow.id,
     ))
+
+
+def bind_initial(store: Store, flow_id: int, worker_id: str = "w", *, epoch: str = "") -> None:
+    """Bind a Flow to an available workspace slot via a completed INITIAL job."""
+    init = enqueue_job(store, flow_id, JobKind.INITIAL)
+    token = f"init-{init.id}"
+    claimed = store.assignments.assign_job(worker_id, token, epoch)
+    assert claimed is not None and claimed.id == init.id
+    assert store.assignments.finish_assignment(init.id, worker_id, token, JobState.DONE, epoch)
+    report_settled(store, init.id, epoch=epoch)

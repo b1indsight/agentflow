@@ -14,6 +14,11 @@ class JobKind(StrEnum):
     SESSION_ARCHIVE = "session_archive"  # worker-local cleanup after an Attempt ends
     INFERENCE = "inference"
 
+    @property
+    def recoverable(self) -> bool:
+        """Only coding jobs have non-idempotent side effects requiring recovery and result ACKs."""
+        return self is JobKind.CODING
+
 
 class JobState(StrEnum):
     QUEUED = "queued"

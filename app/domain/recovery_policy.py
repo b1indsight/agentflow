@@ -14,6 +14,7 @@ RECOVERY_BLOCKED = "Flow blocked: original worker executor status is unknown"
 class RecoveryAction(StrEnum):
     KEEP = "keep"
     REQUEUE = "requeue"
+    RETIRE = "retire"
     BLOCKED = "blocked"
 
 
@@ -32,7 +33,6 @@ class JobRecoveryFacts(BaseModel):
     started_at: datetime | None = None
     dispatch_authorized_at: datetime | None = None
     result_received_at: datetime | None = None
-    archive_frozen: bool = False
     has_pending_stop: bool = False
 
 
@@ -44,9 +44,14 @@ def decide_job_recovery(job: JobRecoveryFacts, now: datetime) -> RecoveryAction:
     """
     if job.result_received_at is not None:
         return RecoveryAction.KEEP
+    if not job.kind.recoverable:
+        if job.has_pending_stop or job.lease_expires_at is None or job.lease_expires_at > now:
+            return RecoveryAction.KEEP
+        if job.kind is not JobKind.ARCHIVE and job.flow_state in {FlowState.FINALIZING, FlowState.ARCHIVED}:
+            return RecoveryAction.RETIRE
+        return RecoveryAction.REQUEUE
     # SQL dispatch/reconnect paths use persistence.jobs.MAY_HAVE_EXECUTED_SQL for the same proof.
-    may_have_executed = (job.started_at is not None or job.dispatch_authorized_at is not None
-                         or (job.kind is JobKind.ARCHIVE and job.archive_frozen))
+    may_have_executed = job.started_at is not None or job.dispatch_authorized_at is not None
     if (not may_have_executed and not job.has_pending_stop
             and job.lease_expires_at is not None and job.lease_expires_at <= now):
         return RecoveryAction.REQUEUE

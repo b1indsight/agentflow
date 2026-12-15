@@ -23,14 +23,14 @@ from app.contracts.conversation import (
 from app.controler.console.sync import ConsoleSynchronizer
 from app.controler.workers.conversation import ConversationService
 from app.controler.workflow.service import FlowReadOnly
-from app.domain.models import DeliveryState, JobKind
+from app.domain.models import DeliveryState, JobKind, JobState
 from app.github import GitHubApp
 from app.persistence.activity import ActivityStore
 from app.persistence.console import ConsoleStore
 from app.persistence.console_sync import ConsoleSyncStore, SyncClaim
 from app.persistence.store import Store
 from tests.flow_fixtures import enqueue_job, sql_all, sql_exec, sql_one
-from tests.workspace_fixtures import register_worker
+from tests.workspace_fixtures import bind_initial, register_worker, report_settled
 
 
 def only_worker(database):
@@ -200,7 +200,8 @@ def test_reconnect_only_enqueues_worker_history(store, pending):
     # A connection epoch change used to restart completed GitHub scans and dirty active ones.
     flow = store.flows.create_flow("owner/repo", 7, 42)
     register_worker(store, "w", repo=flow.repo, epoch="old")
-    enqueue_job(store, flow.id, JobKind.INITIAL)
+    bind_initial(store, flow.id, "w", epoch="old")
+    enqueue_job(store, flow.id, JobKind.CODING)
     assert store.assignments.assign_job("w", "token", "old")
     sql_exec(store, 
         "UPDATE console_sync SET pending=(source='github' AND %s),dirty=false,cursor='checkpoint'",
@@ -398,6 +399,11 @@ async def test_missing_session_recovers_only_after_that_session_is_reread(
     control.cancel(flow)
     reopened = control.resume(flow, expected_attempt_id=flow.required_attempt_id)
     register_worker(store, "new", repo=flow.repo, epoch="second")
+    init2 = store.assignments.assign_job("new", "second-init", "second")
+    assert init2 is not None
+    assert store.assignments.finish_assignment(init2.id, "new", "second-init", JobState.DONE, "second")
+    report_settled(store, init2.id, epoch="second")
+    enqueue_job(store, flow.id, JobKind.CODING)
     assert store.assignments.assign_job("new", "second-job", "second")
     only_worker(store._db)
     sql_exec(store, "UPDATE console_sync SET dirty=FALSE")

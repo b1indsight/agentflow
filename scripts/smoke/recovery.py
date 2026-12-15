@@ -25,10 +25,11 @@ from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from pydantic import SecretStr
 
 from app.contracts.protocol.common import PROTOCOL_VERSION
-from app.contracts.protocol.execution import AssignmentArguments, WorkspaceInitTask
+from app.contracts.protocol.execution import AssignmentArguments, CodingTask
 from app.controler.workflow.creation import FlowService
-from app.domain.models import FlowState, PushCapability
+from app.domain.models import FlowState, JobKind, JobState, PushCapability
 from app.persistence.database import required
+from app.persistence.jobs import JobStore
 from app.persistence.store import Store
 from app.worker.runtime import WorkerRootLock
 from app.worker.state.database import WorkerRootMismatch
@@ -154,6 +155,12 @@ def drill(work: Path, postgres_bin: Path, revision: str) -> dict:
         for item in asyncio.run(pool.provision(flow.repo)):
             if not store.workers.report_workspace('fixture-worker', 'fixture-epoch', item):
                 raise RuntimeError('fixture inventory rejected')
+        init_job = store.assignments.assign_job('fixture-worker', 'fixture-init', 'fixture-epoch')
+        if (init_job is None or not store.assignments.finish_assignment(
+                init_job.id, 'fixture-worker', 'fixture-init', JobState.DONE, 'fixture-epoch')):
+            raise RuntimeError('fixture workspace initialization failed')
+        with store.flows.locked(flow.id) as ctx:
+            JobStore(ctx.database).enqueue_job(required(ctx.flow), JobKind.CODING)
         job = store.assignments.assign_job('fixture-worker', 'fixture-token', 'fixture-epoch')
         if job is None or job.workspace is None or job.generation is None:
             raise RuntimeError('fixture assignment failed')
@@ -174,8 +181,10 @@ def drill(work: Path, postgres_bin: Path, revision: str) -> dict:
             secret=PushCapability(
                 token=SecretStr('fixture-not-a-credential'), repository=flow.repo,
                 expires_at=datetime.now(UTC), bot_login='fixture[bot]', bot_user_id=1),
-            task=WorkspaceInitTask(flow_id=flow.id, attempt_id=attempt_id, repo=flow.repo,
-                             base_branch='main'),
+            task=CodingTask(
+                flow_id=flow.id, attempt_id=attempt_id, repo=flow.repo,
+                issue_number=1, task_content='fixture-only', branch='feat/fixture', base_branch='main',
+            ),
         ))
         original = journal.record_started()
     finally:

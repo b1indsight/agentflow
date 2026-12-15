@@ -14,7 +14,7 @@ from tempfile import TemporaryDirectory
 from typing import IO, Protocol, cast, get_args
 
 from loguru import logger
-from pydantic import JsonValue
+from pydantic import JsonValue, SecretStr
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
 
@@ -35,7 +35,9 @@ from app.contracts.protocol.common import (
 from app.contracts.protocol.execution import (
     ArchiveTask,
     AssignmentArguments,
+    CodingTask,
     MissingExecution,
+    TerminalPayload,
     WorkspaceInitTask,
 )
 from app.contracts.protocol.messages import ServerMessageUnion, WorkerMessage, WorkerMessageUnion
@@ -73,7 +75,7 @@ from app.worker.execution.executor import WorkerExecutor
 from app.worker.execution.lifecycle import WorkerExecution, WorkerProtocolError
 from app.worker.health import HealthFile
 from app.worker.state.database import WORKER_ID, FileLinks, KeyValue
-from app.worker.state.execution import ExecutionState, ExecutionStateError
+from app.worker.state.execution import ExecutionState, ExecutionStateError, redact_terminal
 from app.worker.transport.business import WorkerBusinessCallbacks
 from app.worker.transport.inference import InferenceProtocolError, WorkerInferenceCallbacks
 from app.worker.transport.state import WorkerStateCallbacks, control_ack
@@ -203,6 +205,7 @@ class WorkerRuntime:
         self._shutdown_requested = asyncio.Event()
         self._connection_task: asyncio.Task[None] | None = None
         self.executions: dict[int, WorkerExecution] = {}
+        self._active_idempotent: dict[int, AssignmentArguments] = {}
         self._changed = asyncio.Event()
         self._initialized = False
         self.gateway = Gateway[ServerMessageUnion, WorkerMessageUnion]()
@@ -295,7 +298,7 @@ class WorkerRuntime:
         backends = self.settings.allowed_coding_agents
         return dict(zip(backends, await asyncio.gather(*(discover(b) for b in backends)), strict=True))
 
-    def _create_execution(self, flow_id: int) -> WorkerExecution:
+    def _create_executor(self, flow_id: int) -> tuple[ExecutionState, WorkerExecutor]:
         state = ExecutionState(self.settings.worker_root, flow_id)
         executor = WorkerExecutor(
             self.settings.worker_root,
@@ -304,6 +307,10 @@ class WorkerRuntime:
             allowed_agents={name: self._agents[name] for name in self.settings.allowed_coding_agents},
             renew=self._renew_push_credential,
         )
+        return state, executor
+
+    def _create_execution(self, flow_id: int) -> WorkerExecution:
+        state, executor = self._create_executor(flow_id)
         return WorkerExecution(
             worker_id=self.worker_id, executor=executor, state=state,
             on_change=self.notify, search=self._search_flows, command=self._flow_command,
@@ -335,13 +342,15 @@ class WorkerRuntime:
         """Validate the supplied concrete location before recording or starting an executor."""
         if not self.settings.execute:
             raise WorkerProtocolError("coding is disabled for this worker")
+        if not isinstance(assignment.task, CodingTask):
+            raise WorkerProtocolError("idempotent tasks do not use execution recovery journals")
         execution = self.executions.get(assignment.flow_id)
         if execution is not None:
             record = execution.state.load()
             if record is not None and (record.job_id, record.assignment_token) == (
                 assignment.job_id, assignment.assignment_token,
             ):
-                agent = None if isinstance(assignment.task, (ArchiveTask, WorkspaceInitTask)) else assignment.task.coding_agent
+                agent = assignment.task.coding_agent
                 target = (
                     record.workspace.workspace if record.workspace else None,
                     record.workspace.generation if record.workspace else None,
@@ -355,11 +364,9 @@ class WorkerRuntime:
                 return execution
         slot = next((item for item in self.workspaces.inventory()
                      if item.workspace == assignment.workspace), None)
-        superseding = (slot is not None and assignment.generation > slot.generation
-                       and isinstance(assignment.task, WorkspaceInitTask))
         if (slot is None or slot.repository != assignment.task.repo
-                or (not superseding and (slot.generation != assignment.generation
-                                        or slot.flow_id not in {None, assignment.flow_id}))):
+                or slot.generation != assignment.generation
+                or slot.flow_id not in {None, assignment.flow_id}):
             raise WorkerProtocolError("assignment workspace is unavailable or has a stale generation")
         for other in self.executions.values():
             record = other.state.load()
@@ -368,11 +375,74 @@ class WorkerRuntime:
                     and record.workspace.workspace == assignment.workspace
                     and other.may_modify_workspace()):
                 raise WorkerProtocolError("workspace has another live or unknown execution")
+        for active in self._active_idempotent.values():
+            if active.workspace == assignment.workspace or active.flow_id == assignment.flow_id:
+                raise WorkerProtocolError("workspace has another live or unknown execution")
         if execution is None:
             execution = self._create_execution(assignment.flow_id)
         execution.receive(assignment)
         self.executions[assignment.flow_id] = execution
         return execution
+
+    def _is_active_assignment(self, assignment: AssignmentArguments) -> bool:
+        if self._active_idempotent.get(assignment.job_id) is assignment:
+            return True
+        execution = self.executions.get(assignment.flow_id)
+        return execution is not None and execution.lease() is assignment
+
+    def validate_idempotent(self, assignment: AssignmentArguments) -> None:
+        """Validate target slot and quiescence for an idempotent, non-recoverable workspace task."""
+        if not self.settings.execute:
+            raise WorkerProtocolError("coding is disabled for this worker")
+        if isinstance(assignment.task, CodingTask):
+            raise WorkerProtocolError("coding tasks require execution recovery")
+        slot = next((item for item in self.workspaces.inventory()
+                     if item.workspace == assignment.workspace), None)
+        superseding = (slot is not None and assignment.generation > slot.generation
+                       and isinstance(assignment.task, WorkspaceInitTask))
+        if (slot is None or slot.repository != assignment.task.repo
+                or (not superseding and (slot.generation != assignment.generation
+                                         or slot.flow_id not in {None, assignment.flow_id}))):
+            raise WorkerProtocolError("assignment workspace is unavailable or has a stale generation")
+        for flow_id, other in self.executions.items():
+            record = other.state.load()
+            if (((isinstance(assignment.task, ArchiveTask) and flow_id == assignment.flow_id)
+                 or (record is not None and record.workspace is not None
+                     and record.workspace.workspace == assignment.workspace))
+                    and other.may_modify_workspace()):
+                raise WorkerProtocolError("workspace has another live or unknown execution")
+        for active in self._active_idempotent.values():
+            if active.job_id != assignment.job_id and (
+                active.workspace == assignment.workspace or active.flow_id == assignment.flow_id
+            ):
+                raise WorkerProtocolError("workspace has another live or unknown execution")
+
+    async def run_idempotent(self, assignment: AssignmentArguments) -> TerminalPayload:
+        """Run an idempotent workspace task directly without writing execution recovery state."""
+        self._active_idempotent[assignment.job_id] = assignment
+        push_tokens: set[SecretStr] = set()
+        _, executor = self._create_executor(assignment.flow_id)
+        try:
+            outcome = await executor.execute_idempotent(assignment, push_tokens=push_tokens)
+            if (
+                isinstance(assignment.task, WorkspaceInitTask)
+                and (execution := self.executions.get(assignment.flow_id)) is not None
+                and execution.state.load() is None
+            ):
+                self.executions.pop(assignment.flow_id)
+            return redact_terminal(assignment, outcome, push_tokens)
+        except Exception as exc:  # noqa: BLE001 -- report task failure directly for redo/retry
+            logger.bind(
+                event="job_failed",
+                reason_code="execution_failed",
+                job_id=assignment.job_id,
+                flow_id=assignment.flow_id,
+                worker_id=self.worker_id,
+            ).opt(exception=exc).error("")
+            return redact_terminal(assignment, exc, push_tokens)
+        finally:
+            if self._active_idempotent.get(assignment.job_id) is assignment:
+                self._active_idempotent.pop(assignment.job_id, None)
 
     async def read_history(self, query: HistoryQuery) -> HistoryPage:
         """Page native history first, then register destinations only in its outbound copy."""
@@ -471,9 +541,7 @@ class WorkerRuntime:
     async def _renew_push_credential(self, assignment: AssignmentArguments) -> PushCapability:
         """Use only the live execution and connection; a failed renewal is never replayed."""
         registration = self.gateway.get("server")
-        execution = self.executions.get(assignment.flow_id)
-        if (not self._connected or registration is None or execution is None
-                or execution.lease() is not assignment):
+        if not self._connected or registration is None or not self._is_active_assignment(assignment):
             raise VcsVerificationError("capability", "push credential renewal unavailable")
         call = RenewPushCredential(
             **call_header(), method="worker.renew_push_credential",
@@ -485,7 +553,7 @@ class WorkerRuntime:
             )
         except (TimeoutError, SessionClosed, ReplyRejected):
             raise VcsVerificationError("capability", "push credential renewal unavailable") from None
-        if (response.secret is None or execution.lease() is not assignment
+        if (response.secret is None or not self._is_active_assignment(assignment)
                 or self.gateway.get("server") is not registration):
             raise VcsVerificationError("capability", "push credential renewal denied")
         return response.secret

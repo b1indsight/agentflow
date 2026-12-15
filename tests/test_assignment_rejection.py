@@ -8,7 +8,7 @@ from app.contracts.protocol.execution import ExecutionStopped, Failed
 from app.contracts.receipts import decode_result_inbox
 from app.domain.models import FlowState, JobKind, JobState
 from tests.flow_fixtures import enqueue_job
-from tests.workspace_fixtures import register_worker, report_settled
+from tests.workspace_fixtures import bind_initial, register_worker, report_settled
 
 
 @pytest.mark.parametrize("race", [None, "started", "result", "stop", "epoch", "lease", "binding"])
@@ -17,7 +17,8 @@ def test_assignment_rejection_preserves_competing_evidence(store, service, race)
     attempt = store.attempts.get_current_attempt(flow)
     assert attempt is not None
     register_worker(store, "worker", repo=flow.repo, epoch="epoch")
-    job = enqueue_job(store, flow.id, JobKind.INITIAL)
+    bind_initial(store, flow.id, "worker", epoch="epoch")
+    job = enqueue_job(store, flow.id, JobKind.CODING)
     assert store.assignments.assign_job("worker", "token", "epoch")
     assert store.stops.authorize_dispatch(job.id, "worker", "token", "epoch")
     if race == "started":

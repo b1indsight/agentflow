@@ -418,12 +418,14 @@ async def test_initial_preparation_failure_does_not_start_agent_or_expose_token(
         monkeypatch.setattr("app.worker.execution.executor.RepositoryWorkspaces.claim", failed_prepare)
     agent = RecordingAgent()
     journal, pool = await assigned_workspace(tmp_path)
-    journal.assignment.task = WorkspaceInitTask(flow_id=journal.flow_id, attempt_id=1, repo="owner/repo",
-                                                base_branch="main")
+    init_assignment = journal.assignment.model_copy(update={
+        "task": WorkspaceInitTask(flow_id=journal.flow_id, attempt_id=1, repo="owner/repo", base_branch="main"),
+        "secret": secret,
+    })
     with pytest.raises(VcsVerificationError) as failure:
-        await WorkerExecutor(tmp_path, agent, worker_id="worker-1", state=journal, workspaces=pool).execute(
-            journal.assignment.task, secret, tool_caller=RecordingToolCaller(),
-        )
+        await WorkerExecutor(
+            tmp_path, agent, worker_id="worker-1", state=journal, workspaces=pool,
+        ).execute_idempotent(init_assignment)
     assert not agent.started
     assert "push-token" not in str(failure.value)
 
@@ -503,14 +505,13 @@ async def test_initial_resumes_unfinished_work_with_new_credentials_after_25_hou
 
     monkeypatch.setattr(vcs, "_run", offline)
     journal, pool = await assigned_workspace(root)
-    init = WorkspaceInitTask(flow_id=journal.flow_id, attempt_id=1, repo="owner/repo",
-                             base_branch="main")
-    coding = journal.assignment.task
-    journal.assignment.task = init
-    await WorkerExecutor(root, RecordingAgent(), worker_id="worker-1", state=journal, workspaces=pool).execute(
-        init, secret, tool_caller=RecordingToolCaller(),
-    )
-    journal.assignment.task = coding
+    init_assignment = journal.assignment.model_copy(update={
+        "task": WorkspaceInitTask(flow_id=journal.flow_id, attempt_id=1, repo="owner/repo", base_branch="main"),
+        "secret": secret,
+    })
+    await WorkerExecutor(
+        root, RecordingAgent(), worker_id="worker-1", state=journal, workspaces=pool,
+    ).execute_idempotent(init_assignment)
     task_content = " \nDirect requirements.\n\nPreserve all input.\t\n "
     journal.assignment.task = journal.assignment.task.model_copy(update={
         "issue_number": None,
@@ -599,13 +600,13 @@ async def test_ask_short_circuits_without_candidates_and_rejects_workspace_edits
         task_content="Reuse branch", need_naming=False,
     )
     journal_short = ExecutionState(tmp_path / "short-state", flow_id=journal.assignment.flow_id)
-    journal_short.record_received(_assignment(
+    short_assignment = _assignment(
         flow_id=journal.assignment.flow_id, job_id=10,
         workspace=binding.workspace, generation=binding.generation,
-    ).model_copy(update={"assignment_token": "ask-short", "task": ask_short, "secret": None}))
-    journal_short.record_started()
+    ).model_copy(update={"assignment_token": "ask-short", "task": ask_short, "secret": None})
     executor = WorkerExecutor(tmp_path, idle_agent, worker_id="worker-1", state=journal_short, workspaces=pool)
-    assert await executor.execute(ask_short, None, tool_caller=RecordingToolCaller()) == AskResult()
+    assert await executor.execute_idempotent(short_assignment) == AskResult()
+    assert journal_short.load() is None
 
     # 2. Ask mode rejects dirty edits made to the workspace.
     class DirtyAskAgent(RecordingAgent):
@@ -615,12 +616,12 @@ async def test_ask_short_circuits_without_candidates_and_rejects_workspace_edits
 
     ask_named = ask_short.model_copy(update={"need_naming": True})
     journal_dirty = ExecutionState(tmp_path / "dirty-state", flow_id=journal.assignment.flow_id)
-    journal_dirty.record_received(_assignment(
+    dirty_assignment = _assignment(
         flow_id=journal.assignment.flow_id, job_id=11,
         workspace=binding.workspace, generation=binding.generation,
-    ).model_copy(update={"assignment_token": "ask-dirty", "task": ask_named, "secret": None}))
-    journal_dirty.record_started()
+    ).model_copy(update={"assignment_token": "ask-dirty", "task": ask_named, "secret": None})
     dirty_executor = WorkerExecutor(tmp_path, DirtyAskAgent(), worker_id="worker-1", state=journal_dirty, workspaces=pool)
     with pytest.raises(VcsVerificationError):
-        await dirty_executor.execute(ask_named, None, tool_caller=RecordingToolCaller())
+        await dirty_executor.execute_idempotent(dirty_assignment)
+    assert journal_dirty.load() is None
     assert (repo / "dirty.txt").exists()
