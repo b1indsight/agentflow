@@ -1,8 +1,8 @@
 # 冷备份与恢复边界
 
 目标为每日一次、保留 7 份日备/4 份周备，RPO≤24h、RTO≤2h；这是待验收目标。
-完整活动 Flow 从复制卷恢复目前 **blocked**：journal 校验 root 路径、设备与 inode。
-原 volume 回挂需保持这些身份并验证唯一执行；文件复制不能假定可恢复运行，禁止手改 journal。
+相同 worker ID 可以从完整的冷备副本读取库存和执行记录，允许路径、设备号和 inode 改变。
+恢复活动 Flow 前仍要核对唯一执行者、控制端分配和远端操作，禁止手改 journal。
 计划停机优先让 Flow 完成归档并释放 binding；无法安全停机时标记该次备份失败并告警。
 
 ## 冷备前提与采集
@@ -64,7 +64,7 @@ PGHOST 等必须指向隔离恢复环境。失败不启动应用；不向生产�
 备份后的 GitHub 写入不会随 DB 回滚。若本地落后、副作用未知或旧执行无法排除，保持 blocked；
 当前没有通用“只读恢复模式”，不得以启动 serve 来代替这一步。先在 fixture 验证对应 M4
 对账路径能保守收敛，否则需要独立恢复 feature。启动后验证无重复 PR/评论、终态一致再开入口。
-root identity 变化也需独立迁移机制；该前置未完成前不承诺活动 Flow 恢复成功。
+启动前检查 Git worktree 和外部会话引用是否仍有效。独立副本的文件锁不能互斥，旧副本必须持续停机。见[同 ID 迁移步骤](../feature-walkthroughs/recovery.md#同一-worker-id-迁移到新目录)。
 
 ## 可重复隔离演练
 
@@ -81,6 +81,6 @@ uv run python -m scripts.smoke.recovery --run --work-dir .cache/2026-09-18/my-re
 脚本只创建/删除/恢复自己随机命名的 schema；保留 resources.json、manifest、归档及 report，
 失败也保留已创建资源。检查完仅删除该 resources.json 标识的 fixture schema/目录。
 脚本不启动 serve/worker/模型，不连 GitHub、不修改生产 backup gauge。
-真实测试活动 assignment/binding、inbox、HOME 和 journal，不是空库还原；复制 root 应阻塞。
+脚本核对活动 assignment/binding、inbox、HOME 和复制后的 journal。报告中 `copied_root` 为 `journal_verified` 表示新旧记录一致，`active_flow_recovery` 仍为 `NOT_VALIDATED`。
 损坏/缺件/越界/链接/未停写 manifest 拒绝由单元测试覆盖。实际证据与尚未覆盖场景见
 [验收记录](../plan/m5-operations-recovery.md)。这个脚本是测试入口，不是生产备份工具。

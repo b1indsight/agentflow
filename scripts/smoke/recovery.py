@@ -31,7 +31,6 @@ from app.domain.models import FlowState, PushCapability
 from app.persistence.database import required
 from app.persistence.store import Store
 from app.worker.runtime import WorkerRootLock
-from app.worker.state.database import WorkerRootMismatch
 from app.worker.state.execution import ExecutionState
 from app.worker.workspace.workspaces import RepositoryWorkspaces
 
@@ -105,7 +104,7 @@ def verify_bundle(path: Path) -> dict:
 
 
 def drill(work: Path, postgres_bin: Path, revision: str) -> dict:
-    """Create a synthetic active assignment, cold-copy, restore and prove blocking."""
+    """Cold-copy a synthetic assignment and verify the restored execution evidence."""
     base = os.environ.get('AGENTFLOW_TEST_DATABASE_URL', '')
     requested = conninfo_to_dict(base)
     if (
@@ -230,16 +229,12 @@ def drill(work: Path, postgres_bin: Path, revision: str) -> dict:
         raise RuntimeError('HOME restore mismatch')
     if ExecutionState(root, flow.id).load() != original:
         raise RuntimeError('original journal changed')
-    try:
-        ExecutionState(destination / 'root', flow.id).load()
-    except WorkerRootMismatch:
-        pass
-    else:
-        raise RuntimeError('copied root incorrectly accepted execution identity')
+    if ExecutionState(destination / 'root', flow.id).load() != original:
+        raise RuntimeError('restored journal differs from original')
     report = {'scope': 'isolated-fixture', 'schema': schema, 'revision': revision,
                   'protocol': PROTOCOL_VERSION, 'tools': versions,
                   'database_restore': 'passed', 'home_restore': 'passed',
-                  'original_journal': 'unchanged', 'copied_root': 'blocked_as_expected',
+                  'original_journal': 'unchanged', 'copied_root': 'journal_verified',
                   'fixture_restore_seconds': round(time.monotonic() - started, 3),
                   'active_flow_recovery': 'NOT_VALIDATED', 'github_side_effects': 'NOT_EXECUTED'}
     (work / 'report.json').write_text(json.dumps(report, indent=2))

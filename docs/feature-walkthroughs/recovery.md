@@ -24,6 +24,15 @@
 
 还可以用两个独立信号核对场景一是否真的结束。控制端的 `result_received_at` 说明结果已入库；工作端日志的 `acknowledged` 说明它已收到控制端的业务确认，之后不必再上报这份终态。若数据库已经应用、只是确认没回来，原 worker 可凭相同摘要重放结果。回到[更换控制端的测试末尾](../../tests/test_controller_update_boundary.py#L89-L99)，核对本地收据的提交 SHA 与交付记录相同，同时观察 `released_at` 仍为空：本轮编码已经结束，Flow 还要保留这个位置接评审后的修改。不要把“释放工作区”当作重连成功的验收条件。
 
+### 同一 worker ID 迁移到新目录
+
+1. 确认旧 worker 和子进程已退出，关闭旧副本自动重启。两份数据各有独立的文件锁，无法阻止另一份副本启动。
+2. 按[冷备份指引](../operations/backup-restore.md)恢复整个根目录和所需的会话数据，核对文件清单。Worker 无法仅凭 ID 识别停机期间被换掉的普通目录。若有 Git worktree，先确认它仍指向恢复后的种子仓库。绝对路径、历史文件链接和外部会话引用不会自动改写。
+3. 用原凭据启动，例如 `AGENTFLOW_WORKER_ID=worker-1 AGENTFLOW_WORKER_ROOT=/srv/restored/worker-1 uv run agentflow worker`。也可省略 ID，让 worker 读取库内原值。空目录无法恢复旧任务。
+4. 在控制端核对工作区 ID 和代次。如果只是上次确认丢失，原分配仍有效，重连后应看到相同的结果摘要和本地确认。旧执行状态不明时仍保留现场。
+
+[迁移测试](../../tests/test_remote_e2e.py#L742)模拟确认丢失和整个目录迁移，检查编码只执行一次、未提交文件仍在、后续修订进入恢复后的工作区。[换卷测试](../../tests/test_workspace_archive.py#L191)覆盖路径不变但 inode 改变的情况，同时验证旧实例和不同 ID 不能接管。
+
 ## 场景二：准备维护，先停止接新任务
 
 若取消发生在授权派发与 Worker 接单之间，Worker 返回 `not_received`，包括首次回答前正常重启的情况。检查控制端只发一次 stop、同一连接可启动另一项任务，见[丢失派发的双端测试](../../tests/test_remote_e2e.py)。

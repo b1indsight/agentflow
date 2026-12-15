@@ -21,10 +21,6 @@ class ExecutionStateError(RuntimeError):
     """The persisted execution evidence cannot be interpreted safely."""
 
 
-class WorkerRootMismatch(ExecutionStateError):
-    """An execution record belongs to a different worker root."""
-
-
 # Compound protocol values retain their typed JSON representation. Scalar fields
 # are ordinary SQL values so recovery queries can filter without decoding a journal.
 _COMPOUND = {"terminal", "acknowledged_terminal", "invocations", "archive_task", "root_identity", "workspace", "stopped"}
@@ -50,20 +46,17 @@ def save_execution(db: sqlite3.Connection, record: ExecutionRecord) -> None:
     )
 
 
-def read_execution(row: sqlite3.Row, root: Path) -> ExecutionRecord:
+def read_execution(row: sqlite3.Row) -> ExecutionRecord:
+    """Read the original evidence, including the root location at assignment time."""
     data = dict(row)
     del data["deleted"]  # Storage metadata is separate from execution evidence.
     try:
         for key in _COMPOUND:
             if data[key] is not None:
                 data[key] = json.loads(data[key])
-        record = ExecutionRecord.model_validate(data)
+        return ExecutionRecord.model_validate(data)
     except (TypeError, ValueError) as error:
         raise ExecutionStateError("invalid worker journal in SQLite") from error
-    stat = root.stat()
-    if record.root_identity != (str(root.resolve()), stat.st_dev, stat.st_ino):
-        raise WorkerRootMismatch("worker journal belongs to another worker root")
-    return record
 
 
 def _migrate_v4_to_v5(db: sqlite3.Connection) -> None:

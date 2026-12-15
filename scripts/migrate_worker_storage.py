@@ -88,7 +88,9 @@ def _import_kv(db: sqlite3.Connection, root: Path) -> None:
             manifest = WorkspaceManifest.model_validate_json(raw)
         except ValueError as error:
             raise VcsVerificationError("workspace", "invalid workspace manifest") from error
-        manifest.validate_owner((str(root.resolve()), stat.st_dev, stat.st_ino), values.get(WORKER_ID))
+        if manifest.root_identity != (str(root.resolve()), stat.st_dev, stat.st_ino):
+            raise VcsVerificationError("workspace", "workspace manifest belongs to another root")
+        manifest.validate_owner(values.get(WORKER_ID))
         values[WORKER_ID] = manifest.worker_id
         values[POOL_ROOT] = json.dumps(manifest.root_identity)
         if manifest.inference is not None:

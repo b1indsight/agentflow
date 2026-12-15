@@ -98,9 +98,9 @@ class WorkspaceManifest(BaseModel):
     inference: InferenceWorkspace | None = None
     slots: list[WorkspaceSlot] = Field(default_factory=list)
 
-    def validate_owner(self, identity: tuple[str, int, int], worker_id: str | None) -> Self:
-        if self.root_identity != identity or (worker_id is not None and self.worker_id != worker_id):
-            raise VcsVerificationError("workspace", "workspace manifest belongs to another worker/root")
+    def validate_owner(self, worker_id: str | None) -> Self:
+        if worker_id is not None and self.worker_id != worker_id:
+            raise VcsVerificationError("workspace", "workspace manifest belongs to another worker")
         ids = [slot.workspace for slot in self.slots]
         if self.inference is not None:
             ids.append(self.inference.workspace)

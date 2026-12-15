@@ -76,6 +76,7 @@ class RepositoryWorkspaces:
         self.skills = SkillSnapshots(self.root, lambda: self.inference_path, self._skill_workspaces)
         self._repository_locks: dict[str, asyncio.Lock] = {}
         self._release_locks: dict[str, asyncio.Lock] = {}
+        self._opened_directories: dict[Path, tuple[int, int]] = {}
 
     def _managed(self, relative: Path) -> Path:
         if relative.is_absolute() or ".." in relative.parts:
@@ -87,14 +88,10 @@ class RepositoryWorkspaces:
                 raise VcsVerificationError("workspace", "repository path is a file or symlink")
         return cursor
 
-    def _identity(self) -> tuple[str, int, int]:
+    def _load(self) -> WorkspaceManifest:
         self._managed(Path("."))
         self.root.mkdir(parents=True, exist_ok=True)
-        stat = self.root.stat()
-        return str(self.root.resolve()), stat.st_dev, stat.st_ino
-
-    def _load(self) -> WorkspaceManifest:
-        identity = self._identity()
+        identity = self._directory_identity(self.root)
         with transaction(self.root) as db:
             rows = dict(db.execute("SELECT key,value FROM kv WHERE key GLOB 'workspace/*' ORDER BY rowid"))
             owner = db.execute("SELECT value FROM kv WHERE key=?", (WORKER_ID,)).fetchone()
@@ -105,7 +102,7 @@ class RepositoryWorkspaces:
                 locations = self._managed(Path(relative))
                 if locations.exists() and any(locations.iterdir()):
                     raise VcsVerificationError("workspace", "workspace manifest missing; refusing adoption")
-            return WorkspaceManifest(worker_id=self.worker_id, root_identity=identity)
+            return WorkspaceManifest(worker_id=self.worker_id, root_identity=(str(self.root.resolve()), *identity))
         try:
             root_identity = json.loads(rows.pop(POOL_ROOT))
             inference = rows.pop(INFERENCE, None)
@@ -123,19 +120,22 @@ class RepositoryWorkspaces:
             )
         except (KeyError, ValueError) as error:
             raise VcsVerificationError("workspace", "invalid workspace manifest") from error
-        return manifest.validate_owner(identity, self.worker_id)
+        return manifest.validate_owner(self.worker_id)
 
     def _write_slots(self, *slots: WorkspaceSlot) -> None:
         with transaction(self.root, write=True) as db:
             KeyValue.set_many(db, {SLOTS + slot.workspace: slot.model_dump_json() for slot in slots})
 
-    @staticmethod
-    def _directory_identity(path: Path) -> tuple[int, int]:
+    def _directory_identity(self, path: Path) -> tuple[int, int]:
+        # A restored volume has new inodes. Pin each directory only for this runtime.
         stat = path.stat()
-        return stat.st_dev, stat.st_ino
+        identity = stat.st_dev, stat.st_ino
+        if self._opened_directories.setdefault(path, identity) != identity:
+            raise VcsVerificationError("workspace", "workspace directory identity changed")
+        return identity
 
     def initialize(self) -> WorkspaceInventory:
-        """Create the real default workspace once, or verify its recorded physical identity."""
+        """Create the default workspace once, or reopen the registered directory."""
         manifest = self._load()
         if manifest.inference is None:
             directory = self._managed(Path("inference"))
@@ -168,8 +168,9 @@ class RepositoryWorkspaces:
         if inference is None:
             raise VcsVerificationError("workspace", "default workspace has not been initialized")
         path = self._managed(Path("inference", inference.workspace))
-        if not path.exists() or self._directory_identity(path) != inference.directory_identity:
-            raise VcsVerificationError("workspace", "default workspace identity is missing or changed")
+        if inference.directory_identity is None or not path.exists():
+            raise VcsVerificationError("workspace", "default workspace identity is missing")
+        self._directory_identity(path)
         return path
 
     @property
@@ -180,9 +181,9 @@ class RepositoryWorkspaces:
         path = self._managed(Path(slot.relative_path))
         if not path.exists():
             raise VcsVerificationError("workspace", "repository workspace is missing")
-        if (slot.directory_identity is None
-                or self._directory_identity(path) != slot.directory_identity):
-            raise VcsVerificationError("workspace", "workspace directory identity changed")
+        if slot.directory_identity is None:
+            raise VcsVerificationError("workspace", "workspace directory identity is missing")
+        self._directory_identity(path)
         return path
 
     def inventory(self) -> list[WorkspaceInventory]:
@@ -210,6 +211,7 @@ class RepositoryWorkspaces:
         if path.exists():
             raise VcsVerificationError("workspace", "unregistered workspace unexpectedly exists")
         path.mkdir(parents=True, mode=0o700)
+        self._opened_directories.pop(path, None)
         slot.directory_identity = self._directory_identity(path)
         sync_directory(path.parent)
         return path
