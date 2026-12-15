@@ -1,5 +1,5 @@
 import { type ReactNode, useId, useRef, useState } from "react";
-import { Check, CircleAlert, LoaderCircle, Send } from "lucide-react";
+import { Check, LoaderCircle, RefreshCw, Send } from "lucide-react";
 import { FlowTaskInput } from "./FlowTaskInput";
 import { errorMessage, useMountedRef } from "./hooks";
 
@@ -52,7 +52,7 @@ export function AgentTaskInput({
     idle: Send,
     pending: LoaderCircle,
     sent: Check,
-    error: CircleAlert,
+    error: RefreshCw,
   };
   const Icon = icon[status];
   const feedback = {
@@ -124,12 +124,14 @@ export function AgentTaskInput({
         onSubmitShortcut={() => void send()}
       >
         {children}
-        <small id={`${id}-hint`}>Ctrl / ⌘ + Enter 发送</small>
+        <small id={`${id}-hint`}>
+          Ctrl / ⌘ + Enter {status === "error" ? "重试" : "发送"}
+        </small>
         <button
           type="submit"
           className="btn"
           aria-label={feedback}
-          title={error || feedback}
+          title={error ? `${feedback} · ${error}` : feedback}
           data-state={status}
           disabled={disabled || (!instruction.trim() && !files.length)}
         >
@@ -141,7 +143,7 @@ export function AgentTaskInput({
           />
         </button>
       </FlowTaskInput>
-      <span className="sr-only" role="status">
+      <span className={error ? "composer-error" : "sr-only"} role="status">
         {status === "idle" ? "" : error || feedback}
       </span>
     </form>
