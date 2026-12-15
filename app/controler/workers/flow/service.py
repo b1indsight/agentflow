@@ -5,13 +5,10 @@ from __future__ import annotations
 import asyncio
 from uuid import UUID
 
-from app.contracts.catalog import CatalogGroup
 from app.contracts.console import ConsoleFailure
 from app.contracts.protocol.common import ExecutionIdentity, result_header
 from app.contracts.protocol.tools import (
-    CreateFlow,
-    FlowCommandCall,
-    FlowCommandResult,
+    CreateFlowCall,
     FlowSearchCall,
     FlowSearchItem,
     FlowSearchPage,
@@ -19,7 +16,7 @@ from app.contracts.protocol.tools import (
     FlowToolErrorKind,
     FlowToolRequest,
     FlowToolResponse,
-    SendCodingCommand,
+    SendCodingCommandCall,
 )
 from app.controler.workflow.service import AgentTaskRejected, ControlService, FlowReadOnly
 from app.domain.delivery_models import DeliveryReceipt, OpenedDelivery, PreparedDelivery
@@ -61,7 +58,7 @@ class FlowToolService:
         self._locks: dict[int, asyncio.Lock] = {}
 
     @staticmethod
-    def _source(tx: Database, args: ExecutionIdentity, worker_id: str, connection_epoch: str) -> Flow | None:
+    def _require_source(tx: Database, args: ExecutionIdentity, worker_id: str, connection_epoch: str) -> Flow:
         job = JobStore(tx).get_job(args.job_id)
         flow = (
             FlowStore(tx).get_flow(job.required_flow_id)
@@ -73,62 +70,60 @@ class FlowToolService:
             or not AssignmentStore(tx).assignment_active(job.id, worker_id, args.assignment_token, connection_epoch)
             or StopStore(tx).has_pending(flow.id)
         ):
-            return None
+            raise FlowToolRejected(FlowToolErrorKind.STALE_ASSIGNMENT, "inactive initial assignment")
         return flow
 
-    def command(
-        self, request: FlowCommandCall, *, worker_id: str, connection_epoch: str, catalog: dict[CodingBackend, CatalogGroup],
-    ) -> FlowCommandResult:
-        """Fence both assignment authorization and the queued work in one transaction."""
-        header = result_header(request.message_id)
+    def create_flow(
+        self, request: CreateFlowCall, *, worker_id: str, connection_epoch: str,
+        matching_backends: list[CodingBackend],
+    ) -> int:
+        """Create a task in the live assignment's repository and return its Flow ID."""
+        command = request.command
+        with self.database.transaction() as tx:
+            tx.lock_worker(worker_id)
+            source = self._require_source(tx, request.arguments, worker_id, connection_epoch)
+            backend = None
+            if command.model is not None:
+                if len(matching_backends) != 1:
+                    error = "ambiguous_model" if matching_backends else "model_not_available"
+                    raise FlowToolRejected(FlowToolErrorKind.INVALID_REQUEST, error)
+                backend = matching_backends[0]
+            created = ControlService(database=tx).create_flow(
+                source.repo, None, source.installation_id, base_branch=source.base_branch,
+                task_content=command.task_content, coding_agent=backend, coding_model=command.model,
+            )
+            if created is None:
+                raise FlowToolRejected(FlowToolErrorKind.CONFLICT, "flow_conflict")
+            return created.id
+
+    def send_coding_command(
+        self, request: SendCodingCommandCall, *, worker_id: str, connection_epoch: str,
+    ) -> int:
+        """Queue an instruction on the target Flow while the source assignment is active."""
         command = request.command
         with self.database.transaction() as tx:
             # Cross-Flow commands can acquire two different workers in opposite order.
-            if isinstance(command, SendCodingCommand):
-                tx.lock_workers()
-            else:
-                tx.lock_worker(worker_id)
-            source = self._source(tx, request.arguments, worker_id, connection_epoch)
-            if source is None:
-                return FlowCommandResult(**header, method=request.method, error="inactive initial assignment")
-            service = ControlService(database=tx)
-            if isinstance(command, CreateFlow):
-                backend = None
-                if command.model is not None:
-                    matches = [
-                        name for name, group in catalog.items()
-                        if any(model.id == command.model for model in group.models)
-                    ]
-                    if len(matches) != 1:
-                        error = "model_not_available" if not matches else "ambiguous_model"
-                        return FlowCommandResult(**header, method=request.method, error=error)
-                    backend = matches[0]
-                created = service.create_flow(
-                    source.repo, None, source.installation_id, base_branch=source.base_branch,
-                    task_content=command.task_content, coding_agent=backend, coding_model=command.model,
+            tx.lock_workers()
+            self._require_source(tx, request.arguments, worker_id, connection_epoch)
+            try:
+                ControlService(database=tx).append_agent_task(
+                    command.flow_id, command.instruction.strip(), str(UUID(request.message_id)),
                 )
-                if created is None:
-                    return FlowCommandResult(**header, method=request.method, error="flow_conflict")
-                flow_id = created.id
-            else:
-                flow_id = command.flow_id
-                try:
-                    service.append_agent_task(flow_id, command.instruction.strip(), str(UUID(request.message_id)))
-                except (AgentTaskRejected, FlowReadOnly) as exc:
-                    return FlowCommandResult(**header, method=request.method, error=str(exc))
-        return FlowCommandResult(**header, method=request.method, flow_id=flow_id)
+            except (AgentTaskRejected, FlowReadOnly) as exc:
+                raise FlowToolRejected(FlowToolErrorKind.CONFLICT, str(exc)) from exc
+            return command.flow_id
 
     def search(self, request: FlowSearchCall, *, worker_id: str, connection_epoch: str) -> FlowSearchResult:
         """Resolve scope from the live, started delivery coding job in the same snapshot as its page."""
         args = request.arguments
         header = result_header(request.message_id)
         with self.database.read_snapshot() as tx:
-            flow = self._source(tx, args, worker_id, connection_epoch)
-            if flow is None:
-                return FlowSearchResult(**header, method=request.method, error="inactive initial assignment")
             try:
+                flow = self._require_source(tx, args, worker_id, connection_epoch)
                 page = ConsoleStore(tx).flows(repo_scope=flow.repo, q=request.query.q,
                                               limit=request.query.limit, cursor=request.query.cursor)
+            except FlowToolRejected as exc:
+                return FlowSearchResult(**header, method=request.method, error=str(exc))
             except ConsoleFailure as exc:
                 return FlowSearchResult(**header, method=request.method, error=exc.code)
         return FlowSearchResult(**header, method=request.method, page=FlowSearchPage(

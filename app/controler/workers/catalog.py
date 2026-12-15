@@ -50,3 +50,11 @@ async def read_catalog(gateway: Gateway[WorkerMessageUnion, ServerMessageUnion],
             models=[by_id[key] for key in sorted(by_id)],
         )
     return groups
+
+
+async def matching_backends(
+    gateway: Gateway[WorkerMessageUnion, ServerMessageUnion], connections: Iterable[ServerCallbacks], model_id: str,
+) -> list[CodingBackend]:
+    """Find each online backend advertising the exact model ID, once per backend."""
+    catalog = await read_catalog(gateway, connections)
+    return [name for name, group in catalog.items() if any(model.id == model_id for model in group.models)]

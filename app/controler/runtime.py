@@ -22,7 +22,7 @@ from app.controler.reconciliation.projects import ProjectSync
 from app.controler.reconciliation.pull_requests import Reconciler
 from app.controler.review.judge import ReviewJudge
 from app.controler.workers.callbacks import ServerCallbacks
-from app.controler.workers.catalog import read_catalog
+from app.controler.workers.catalog import matching_backends
 from app.controler.workers.conversation import ConversationBroker, ConversationService
 from app.controler.workers.credentials import PushCredentialRenewals
 from app.controler.workers.files import FileService, ServerFileCallbacks
@@ -154,7 +154,7 @@ class ServerRuntime:
         )
         return ServerFlowCallbacks(
             worker_id=worker.worker_id, session=session, jobs=worker.jobs, tools=self.tools, renewals=renewals,
-            catalog=partial(read_catalog, self.gateway, self.worker_sessions),
+            matching_backends=partial(matching_backends, self.gateway, self.worker_sessions),
             validate_active=worker.validate_active, is_stopping=worker.is_stopping,
         )
 

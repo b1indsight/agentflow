@@ -144,9 +144,11 @@ async def test_active_revision_cannot_search(store, completed_open_initial, serv
 
 
 async def test_flow_commands_create_locally_and_send_across_repositories_and_installations(
-    store, prepared_initial, server_runtime,
+    store, prepared_initial, server_runtime, monkeypatch,
 ):
     source, _, _, request, _ = prepared_initial
+    catalog = AsyncMock()
+    monkeypatch.setattr("app.controler.workers.catalog.read_catalog", catalog)
     runtime = server_runtime()
     job_id = request.arguments.job_id
     call = search_route(store, runtime, job_id)
@@ -171,13 +173,14 @@ async def test_flow_commands_create_locally_and_send_across_repositories_and_ins
     assert sent.flow_id == other.id
     followup, = store.jobs.list_jobs(other.id)
     assert followup.kind is JobKind.CODING and followup.payload["instruction"] == "Add tests"
+    catalog.assert_not_awaited()
 
 
 async def test_create_flow_requires_one_backend_for_explicit_model(store, prepared_initial, server_runtime, monkeypatch):
     source, _, _, request, _ = prepared_initial
     group = CatalogGroup(status="ok", models=[CatalogModel(id="shared", displayName="Shared", efforts=[])])
     catalog = {"amp": group, "codex": group}
-    monkeypatch.setattr("app.controler.runtime.read_catalog", AsyncMock(return_value=catalog))
+    monkeypatch.setattr("app.controler.workers.catalog.read_catalog", AsyncMock(return_value=catalog))
     call = search_route(store, server_runtime(), request.arguments.job_id)
     create = CreateFlow(task_content="Fix login", model="shared")
     assert (await call(command=create)).error == "ambiguous_model"
@@ -187,3 +190,20 @@ async def test_create_flow_requires_one_backend_for_explicit_model(store, prepar
     created = await call(command=create)
     attempt = store.attempts.get_current_attempt(store.flows.get_flow(created.flow_id))
     assert (attempt.coding_agent, attempt.coding_model) == ("amp", "shared")
+
+
+async def test_create_flow_rechecks_assignment_after_model_discovery(store, prepared_initial, server_runtime, monkeypatch):
+    source, _, _, request, _ = prepared_initial
+
+    async def stop_during_discovery(*args):
+        # The owner can stop the source while the worker is still listing models.
+        with store.transaction() as tx:
+            tx.lock_workflow(source.id)
+            tx.stops.request(source.id)
+        return ["amp"]
+
+    monkeypatch.setattr("app.controler.runtime.matching_backends", stop_during_discovery)
+    call = search_route(store, server_runtime(), request.arguments.job_id)
+    reply = await call(command=CreateFlow(task_content="Add tests", model="custom"))
+    assert reply.error == "inactive initial assignment"
+    assert [row.id for row in ConsoleStore(store.database).flows().items] == [source.id]
