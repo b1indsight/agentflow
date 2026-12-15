@@ -44,6 +44,7 @@ from app.persistence.inference import InferenceStore
 from app.persistence.jobs import (
     CLEAR_WORKER_SLOT_SQL,
     CURRENT_WORKSPACE_SQL,
+    RECOVERABLE_KIND_SQL,
     WRITABLE_JOB_SQL,
     JobStore,
 )
@@ -398,7 +399,7 @@ class AssignmentStore(Repository):
             resumed = tx.exec(
                 "UPDATE jobs SET recovery_deadline=NULL, heartbeat_at=%s,"
                 " lease_expires_at=%s, updated_at=%s"
-                f" WHERE {_ACTIVE_ASSIGNMENT} AND kind NOT IN ('inference','archive') AND {_ASSIGNMENT_FLOW}"
+                f" WHERE {_ACTIVE_ASSIGNMENT} AND {RECOVERABLE_KIND_SQL} AND {_ASSIGNMENT_FLOW}"
                 " AND started_at IS NOT NULL"
                 " AND (recovery_deadline IS NULL OR recovery_deadline>%s OR EXISTS"
                 " (SELECT 1 FROM flows f JOIN flow_executions e ON e.flow_id=f.id"
@@ -629,7 +630,7 @@ class AssignmentStore(Repository):
             ReviewStore(tx).cancel(flow_id)
             tx.exec(
                 "WITH retired AS (UPDATE jobs SET state=%s, last_error=%s, updated_at=%s WHERE flow_id=%s"
-                " AND kind<>'inference' AND (NOT %s OR NOT COALESCE(payload ? 'awaiting_turn',FALSE))"
+                " AND kind NOT IN ('inference','archive') AND (NOT %s OR NOT COALESCE(payload ? 'awaiting_turn',FALSE))"
                 " AND (state=%s OR (state='running' AND started_at IS NULL AND dispatch_authorized_at IS NULL"
                 " AND EXISTS (SELECT 1 FROM flows f WHERE f.id=jobs.flow_id AND f.archive_reason IS NOT NULL)))"
                 " AND result_received_at IS NULL RETURNING id)"
@@ -682,15 +683,23 @@ class AssignmentStore(Repository):
             )]
             for flow_id in sorted(flow_actions[RecoveryAction.REQUEUE]):
                 FlowStore(tx).transition(flows[flow_id], FlowEvent.ASSIGNMENT_REQUEUED, now=now)
+            retired_ids = [row["id"] for row in tx.all(
+                "UPDATE jobs SET state=%s, last_error=%s, updated_at=%s"
+                " WHERE id=ANY(%s) AND state=%s AND result_received_at IS NULL RETURNING id",
+                (JobState.FAILED, "Flow cancelled", now, actions[RecoveryAction.RETIRE], JobState.RUNNING),
+            )]
             tx.exec(
                 "UPDATE jobs SET last_error=%s WHERE id=ANY(%s) AND state='running' AND result_received_at IS NULL",
                 (RECOVERY_BLOCKED, actions[RecoveryAction.BLOCKED]),
             )
             for flow_id in sorted(flow_actions[RecoveryAction.BLOCKED]):
                 FlowStore(tx).transition(flows[flow_id], FlowEvent.EXECUTION_UNCERTAIN, now=now)
-            if requeued_ids:
-                tx.exec("UPDATE workers SET current_job_id=NULL WHERE current_job_id=ANY(%s)", (requeued_ids,))
+            cleared_ids = requeued_ids + retired_ids
+            if cleared_ids:
+                tx.exec("UPDATE workers SET current_job_id=NULL WHERE current_job_id=ANY(%s)", (cleared_ids,))
+            for flow_id in sorted(flow_actions[RecoveryAction.RETIRE]):
+                FlowStore(tx).try_archive(flow_id)
             # A recovery timeout says nothing about whether a writer has stopped.
             # Keep every binding until explicit settlement and release; never clear
             # sibling workspace claims when one Flow's recovery window expires.
-        return len(requeued_ids) + inference_requeued, inference_failed
+        return len(requeued_ids) + inference_requeued, len(retired_ids) + inference_failed

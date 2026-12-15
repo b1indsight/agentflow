@@ -416,10 +416,16 @@ async def test_dispatch_notifications_follow_committed_queue_and_stop_transition
             register_worker(store, "w", repo=flow.repo, epoch="epoch")
             assigned = store.assignments.assign_job("w", "token", "epoch")
             assert assigned.id == job.id
-            assert store.stops.authorize_dispatch(job.id, "w", "token", "epoch")
+            assert store.assignments.finish_assignment(job.id, "w", "token", JobState.DONE, "epoch")
+            report_settled(store, job.id, epoch="epoch")
+            coding = enqueue_job(store, flow.id, JobKind.CODING)
+            await wakes.get()
+            assigned_coding = store.assignments.assign_job("w", "coding-token", "epoch")
+            assert assigned_coding is not None and assigned_coding.id == coding.id
+            assert store.stops.authorize_dispatch(coding.id, "w", "coding-token", "epoch")
             service.cancel(flow)
             await wakes.get()
-            assert store.stops.pending("w").job_id == job.id
+            assert store.stops.pending("w").job_id == coding.id
             with pytest.raises(TimeoutError):
                 await asyncio.wait_for(wakes.get(), 0.1)
     finally:

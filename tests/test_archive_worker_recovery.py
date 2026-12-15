@@ -5,13 +5,19 @@ import shutil
 from uuid import UUID, uuid4
 
 from app.contracts.protocol.execution import (
+    AcceptResultRequest,
     AssignmentArguments,
     CodingResult,
     CodingTask,
     StopAccepted,
     Succeeded,
 )
-from app.contracts.protocol.messages import Register, Registered, parse_server_message
+from app.contracts.protocol.messages import (
+    Register,
+    Registered,
+    parse_server_message,
+    parse_worker_message,
+)
 from app.domain.flow_policy import FlowEvent
 from app.domain.models import ArchiveReason, DeliveryState, FlowState, JobKind, JobState
 from app.persistence.flows import FlowStore
@@ -247,19 +253,19 @@ async def test_archive_task_redoes_directly_after_disconnect_without_recovery(
         worker_app = await worker_runtime(worker_token="secret", execution=owner)
 
         # First connection: drop right after cleanup finishes, before sending ExecuteResult.
-        original_send_terminal = WorkerStateCallbacks.send_terminal
+        original_send_idempotent = WorkerStateCallbacks.send_idempotent_terminal
         dropped = asyncio.Event()
 
         server_t, worker_t = queue_pair("worker-a", token="secret", close_error=True)
 
-        async def drop_first_archive(self, terminal, agent_usage):
+        async def drop_first_archive(self, terminal):
             if terminal.job_id == archive_job.id and not dropped.is_set():
                 dropped.set()
                 await server_t.close()
-                return
-            await original_send_terminal(self, terminal, agent_usage)
+                return False
+            return await original_send_idempotent(self, terminal)
 
-        monkeypatch.setattr(WorkerStateCallbacks, "send_terminal", drop_first_archive)
+        monkeypatch.setattr(WorkerStateCallbacks, "send_idempotent_terminal", drop_first_archive)
         async with managed_tasks(
             serve_socket(handler, server_t, token="secret"),
             run_worker(worker_app, worker_t),
@@ -274,12 +280,15 @@ async def test_archive_task_redoes_directly_after_disconnect_without_recovery(
         assert store.flows.get_flow_execution(flow.id).released_at is None
         assert journal.load() is not None and journal.load().acknowledged and journal.load().archive_task is None
 
-        # Second connection: worker reports zero recoveries and redoes ArchiveTask directly.
+        # Second connection: worker reports zero recoveries, redoes ArchiveTask directly, and sends no AcceptResultRequest.
         seen_registers: list[Register] = []
+        seen_accepts: list[AcceptResultRequest] = []
 
         async def on_send(_conn, data: str) -> None:
-            if '"control":"register"' in data or '"control": "register"' in data:
-                seen_registers.append(Register.model_validate_json(data))
+            parsed = parse_worker_message(data)
+            if isinstance(parsed, Register):
+                seen_registers.append(parsed)
+            seen_accepts.extend(item for item in parsed.payload if isinstance(item, AcceptResultRequest))
 
         server_t2, worker_t2 = queue_pair("worker-a", token="secret", conn_on_send=on_send)
         async with managed_tasks(
@@ -287,7 +296,10 @@ async def test_archive_task_redoes_directly_after_disconnect_without_recovery(
             run_worker(worker_app, worker_t2),
         ) as (server, worker):
             async with asyncio.timeout(5):
-                while journal.load() is not None or store.flows.get_flow(flow.id).state is not FlowState.ARCHIVED:
+                while (
+                    store.flows.get_flow(flow.id).state is not FlowState.ARCHIVED
+                    or store.flows.get_flow_execution(flow.id).released_at is None
+                ):
                     for task in (server, worker):
                         if task.done():
                             task.result()
@@ -295,6 +307,7 @@ async def test_archive_task_redoes_directly_after_disconnect_without_recovery(
                     await asyncio.sleep(0.01)
 
         assert len(seen_registers) == 1 and seen_registers[0].recoveries == []
+        assert seen_accepts == []
         finished = store.jobs.get_job(archive_job.id)
         assert finished is not None and finished.state is JobState.DONE and finished.result_applied_at is not None
         assert store.flows.get_flow(flow.id).state is FlowState.ARCHIVED

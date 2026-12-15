@@ -56,7 +56,7 @@ from app.domain.recovery_policy import JobRecoveryFacts, decide_job_recovery
 now = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
 before = now - timedelta(minutes=1)
 job = JobRecoveryFacts(
-    id=81, flow_id=42, kind=JobKind.INITIAL,
+    id=81, flow_id=42, kind=JobKind.CODING,
     flow_state=FlowState.RUNNING, delivery_state=None,
     lease_expires_at=before, recovery_deadline=now,
 )

@@ -21,6 +21,10 @@ from app.persistence.database import Repository, required, stored_job_kind
 from app.persistence.flows import FlowStore
 from app.persistence.results import RESOURCE_JOB_SQL
 
+# Only coding jobs carry non-idempotent side effects requiring recovery, stops, and result ACKs.
+RECOVERABLE_KIND_SQL = "kind='coding'"
+IDEMPOTENT_WORKSPACE_KIND_SQL = "kind IN ('initial','ask','archive')"
+
 # Proof that a non-idempotent job may have run, for unaliased jobs.
 MAY_HAVE_EXECUTED_SQL = "(started_at IS NOT NULL OR dispatch_authorized_at IS NOT NULL)"
 

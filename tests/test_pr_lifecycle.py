@@ -51,7 +51,7 @@ from tests.test_revision_recovery import (
 )
 from tests.test_workflow_transactions import accepted_coding
 from tests.worker_fixtures import server_callbacks
-from tests.workspace_fixtures import register_worker, report_settled
+from tests.workspace_fixtures import bind_initial, register_worker, report_settled
 
 
 @pytest.fixture
@@ -107,7 +107,8 @@ async def test_closed_binding_waits_for_started_executor_stop_before_reuse(
 ):
     flow, clock = lifecycle_flow
     register_worker(store, "worker", repo=flow.repo, epoch="old-epoch")
-    enqueue_job(store, flow.id, JobKind.INITIAL)
+    bind_initial(store, flow.id, "worker", epoch="old-epoch")
+    enqueue_job(store, flow.id, JobKind.CODING)
     job = store.assignments.assign_job("worker", "token", "old-epoch")
     if started:
         assert store.assignments.start_assignment(job.id, flow.current_attempt_id, "worker", "token", "old-epoch")

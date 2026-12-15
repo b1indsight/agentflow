@@ -18,7 +18,7 @@ from app.persistence.activity import ActivityStore
 from tests.flow_fixtures import enqueue_job
 from tests.github import RecordingGitHub
 from tests.test_coordinator import coordinator
-from tests.workspace_fixtures import register_worker, report_settled
+from tests.workspace_fixtures import bind_initial, register_worker, report_settled
 
 
 class FakeGitHub:
@@ -167,11 +167,12 @@ async def test_core_pass_requires_three_verified_heads_and_matching_merge(
     delivery.state, delivery.pr_number = DeliveryState.OPEN, 8
     store.attempts.update_delivery(delivery)
     register_worker(store, "worker-1", repo=flow.repo)
-    initial = enqueue_job(store, flow.id, JobKind.INITIAL)
-    assert store.assignments.assign_job("worker-1", "initial").id == initial.id
-    assert store.assignments.start_assignment(initial.id, attempt.id, "worker-1", "initial")
-    assert store.assignments.finish_assignment(initial.id, "worker-1", "initial", JobState.DONE)
-    report_settled(store, initial.id)
+    bind_initial(store, flow.id, "worker-1")
+    coding = enqueue_job(store, flow.id, JobKind.CODING)
+    assert store.assignments.assign_job("worker-1", "coding").id == coding.id
+    assert store.assignments.start_assignment(coding.id, attempt.id, "worker-1", "coding")
+    assert store.assignments.finish_assignment(coding.id, "worker-1", "coding", JobState.DONE)
+    report_settled(store, coding.id)
     remote = Pull(number=8, merged=False,
                   head={"sha": "a"*40, "ref": "flow/7", "repo": {"full_name": "owner/smoke"}},
                   base={"sha": "b"*40, "ref": "main", "repo": {"full_name": "owner/smoke"}})
@@ -217,7 +218,7 @@ async def test_core_pass_requires_three_verified_heads_and_matching_merge(
                     ExecutionStopped(**stop.fence().model_dump(), execution_nonce="owned"),
                     "",
                 )
-                report_settled(store, initial.id, stopped=True)
+                report_settled(store, coding.id, stopped=True)
             result = smoke.observe(
                 probe,
                 "actual-revision",

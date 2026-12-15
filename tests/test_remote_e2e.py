@@ -13,13 +13,15 @@ import pytest
 from pydantic import SecretStr
 
 from app.contracts.protocol.execution import (
+    AcceptResultRequest,
     AgentUsage,
+    CodingTask,
     ExecuteRequest,
     StopExecution,
     TokenUsage,
     UsageWindow,
 )
-from app.contracts.protocol.messages import parse_server_message
+from app.contracts.protocol.messages import Register, parse_server_message, parse_worker_message
 from app.contracts.protocol.workspace import SkillRepositorySource
 from app.contracts.receipts import decode_result_inbox
 from app.controler.console.events import FlowEventStream
@@ -249,9 +251,13 @@ async def test_cancel_unreceived_dispatch_after_worker_restart(store, service, r
 
     async def intercept(socket, raw):
         for item in parse_server_message(raw).payload:
-            if isinstance(item, ExecuteRequest) and item.arguments.flow_id == flow.id:
+            if (
+                isinstance(item, ExecuteRequest)
+                and item.arguments.flow_id == flow.id
+                and isinstance(item.arguments.task, CodingTask)
+            ):
                 lost.set()
-                return  # Drop the dispatch before the Worker receives it.
+                return  # Drop the coding dispatch before the Worker receives it.
             if isinstance(item, StopExecution):
                 stops.append(item.arguments)
         await send(socket, raw)
@@ -698,10 +704,68 @@ async def test_workspace_failure_retries_initialization_before_coding(store, rem
             initial, = store.jobs.list_jobs(flow.id)
             assert initial.state is JobState.FAILED
             assert not agent.started
-            await wait_until(lambda: worker.executions[flow.id].state.load().acknowledged)
+            assert flow.id not in worker.executions
             patch.setattr(worker.workspaces, "claim", claim)
             assert server.service.retry(store.flows.get_flow(flow.id))
             await wait_until(lambda: store.flows.get_flow(flow.id).state is FlowState.REVIEW)
             jobs = store.jobs.list_jobs(flow.id)
             assert [job.kind.value for job in jobs] == ["initial", "initial", "ask", "coding"]
             assert jobs[3].source_job_id == jobs[1].id and len(agent.started) == 1
+
+
+async def test_idempotent_tasks_skip_accept_and_retire_stale_attempt_journal(store, remote_flow, monkeypatch):
+    # INITIAL and ASK run without recovery journals or AcceptResultRequest, and a resumed Attempt's
+    # WorkspaceInitTask retires Attempt 1's acknowledged coding journal so Attempt 2 coding succeeds.
+    flow, server, github, worker, _agent = remote_flow
+    accepted_jobs: list[int] = []
+    registers: list[Register] = []
+    send = QueueConnection.send
+
+    async def record_worker_send(conn, raw):
+        parsed = parse_worker_message(raw)
+        if isinstance(parsed, Register):
+            registers.append(parsed)
+        accepted_jobs.extend(
+            item.arguments.job_id for item in parsed.payload if isinstance(item, AcceptResultRequest)
+        )
+        await send(conn, raw)
+
+    monkeypatch.setattr(QueueConnection, "send", record_worker_send)
+    async with remote_connection(server, worker):
+        await wait_until(lambda: store.flows.get_flow(flow.id).state is FlowState.REVIEW)
+        await wait_until(lambda: worker.executions[flow.id].state.load().acknowledged)
+        attempt1_jobs = store.jobs.list_jobs(flow.id)
+        assert [job.kind for job in attempt1_jobs] == [JobKind.INITIAL, JobKind.ASK, JobKind.CODING]
+        assert accepted_jobs == [attempt1_jobs[2].id]
+
+        # Cancel Attempt 1 (releases slot at generation + 1) while leaving its acknowledged coding journal on disk.
+        server.service.cancel(required(store.flows.get_flow(flow.id)))
+        await wait_until(lambda: required(store.flows.get_flow_execution(flow.id)).released_at is not None)
+
+    # Restart worker and resume Attempt 2 on the same workspace at generation + 1.
+    original_open = pr_api.open_pull_request
+
+    async def open_attempt2_pr(repo, head, base, title, body):
+        pull = (await original_open(repo, head, base, title, body)).model_copy(update={"number": 18})
+        github.pull_request = pull
+        return pull
+
+    github.pull_request = None
+    monkeypatch.setattr(pr_api, "open_pull_request", open_attempt2_pr)
+    resumed = server.service.resume(
+        required(store.flows.get_flow(flow.id)), expected_attempt_id=flow.required_attempt_id,
+    )
+    accepted_jobs.clear()
+    restarted = WorkerRuntime(worker.settings, agent=_agent)
+    restarted.initialize()
+    async with remote_connection(server, restarted):
+        await wait_until(lambda: store.flows.get_flow(resumed.id).state in {FlowState.REVIEW, FlowState.BLOCKED})
+        assert store.flows.get_flow(resumed.id).state is FlowState.REVIEW, [
+            (j.id, j.kind.value, j.state.value, j.last_error) for j in store.jobs.list_jobs(resumed.id)
+        ]
+        await wait_until(lambda: restarted.executions[resumed.id].state.load().acknowledged)
+
+    assert registers[-1].recoveries == []
+    attempt2_jobs = [job for job in store.jobs.list_jobs(resumed.id) if job.attempt_id == resumed.current_attempt_id]
+    assert [job.kind for job in attempt2_jobs] == [JobKind.INITIAL, JobKind.ASK, JobKind.CODING]
+    assert accepted_jobs == [attempt2_jobs[2].id]

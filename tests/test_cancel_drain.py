@@ -13,7 +13,7 @@ from tests.flow_fixtures import enqueue_job, sql_exec
 from tests.github import RecordingGitHub
 from tests.test_coordinator import coordinator
 from tests.test_merge import route_merge
-from tests.workspace_fixtures import register_worker
+from tests.workspace_fixtures import bind_initial, register_worker
 
 
 def running(store):
@@ -21,7 +21,8 @@ def running(store):
     attempt = store.attempts.get_current_attempt(flow)
     assert attempt is not None
     register_worker(store, "w", repo=flow.repo, epoch="epoch")
-    job = enqueue_job(store, flow.id, JobKind.INITIAL)
+    bind_initial(store, flow.id, "w", epoch="epoch")
+    job = enqueue_job(store, flow.id, JobKind.CODING)
     assert store.assignments.assign_job("w", "token", "epoch")
     assert store.assignments.start_assignment(job.id, attempt.id, "w", "token", "epoch")
     return flow, store.jobs.get_job(job.id)
@@ -205,7 +206,8 @@ async def test_finished_flow_releases_issue_while_workspace_waits_for_stop(store
 def test_lost_started_ack_cannot_requeue_then_cancel_as_unsent(store, service):
     flow = store.flows.create_flow("owner/repo", 1, 1)
     register_worker(store, "w", repo=flow.repo, epoch="epoch")
-    job = enqueue_job(store, flow.id, JobKind.INITIAL)
+    bind_initial(store, flow.id, "w", epoch="epoch")
+    job = enqueue_job(store, flow.id, JobKind.CODING)
     assert store.assignments.assign_job("w", "token", "epoch")
     assert store.stops.authorize_dispatch(job.id, "w", "token", "epoch")
     assert not store.assignments.requeue_assignment(job.id, "w", "token", "epoch")
