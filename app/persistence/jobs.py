@@ -21,11 +21,8 @@ from app.persistence.database import Repository, required, stored_job_kind
 from app.persistence.flows import FlowStore
 from app.persistence.results import RESOURCE_JOB_SQL
 
-# Proof that a job may have run, for unaliased jobs. A frozen archive may have started
-# deleting before its Started message reached serve.
-MAY_HAVE_EXECUTED_SQL = (
-    "(started_at IS NOT NULL OR dispatch_authorized_at IS NOT NULL OR (kind='archive' AND payload->'archive' IS NOT NULL))"
-)
+# Proof that a non-idempotent job may have run, for unaliased jobs.
+MAY_HAVE_EXECUTED_SQL = "(started_at IS NOT NULL OR dispatch_authorized_at IS NOT NULL)"
 
 # New live operations require the immutable assignment's exact current claim (unaliased jobs).
 # Historical terminal receipt replays are validated against their stored digest instead.

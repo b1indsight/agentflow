@@ -33,9 +33,13 @@ from app.contracts.protocol.common import (
     message_header,
 )
 from app.contracts.protocol.execution import (
+    ArchiveResult,
     ArchiveTask,
     AssignmentArguments,
+    Failed,
     MissingExecution,
+    Succeeded,
+    TerminalPayload,
     WorkspaceInitTask,
 )
 from app.contracts.protocol.messages import ServerMessageUnion, WorkerMessage, WorkerMessageUnion
@@ -55,7 +59,7 @@ from app.domain.inference_models import (
     InferenceOutput,
     InferenceTask,
 )
-from app.domain.models import CodingBackend, PushCapability
+from app.domain.models import CodingBackend, PushCapability, WorkspaceBinding
 from app.worker.agents.agy import AgyAgent
 from app.worker.agents.amp import AmpCodingAgent
 from app.worker.agents.amp.archive import AmpThreadArchives
@@ -331,13 +335,15 @@ class WorkerRuntime:
         """Validate the supplied concrete location before recording or starting an executor."""
         if not self.settings.execute:
             raise WorkerProtocolError("coding is disabled for this worker")
+        if isinstance(assignment.task, ArchiveTask):
+            raise WorkerProtocolError("archive tasks do not use execution recovery journals")
         execution = self.executions.get(assignment.flow_id)
         if execution is not None:
             record = execution.state.load()
             if record is not None and (record.job_id, record.assignment_token) == (
                 assignment.job_id, assignment.assignment_token,
             ):
-                agent = None if isinstance(assignment.task, (ArchiveTask, WorkspaceInitTask)) else assignment.task.coding_agent
+                agent = None if isinstance(assignment.task, WorkspaceInitTask) else assignment.task.coding_agent
                 target = (
                     record.workspace.workspace if record.workspace else None,
                     record.workspace.generation if record.workspace else None,
@@ -369,6 +375,64 @@ class WorkerRuntime:
         execution.receive(assignment)
         self.executions[assignment.flow_id] = execution
         return execution
+
+    def validate_archive(self, assignment: AssignmentArguments) -> None:
+        """Validate target slot and quiescence for an idempotent, non-recoverable archive task."""
+        if not self.settings.execute:
+            raise WorkerProtocolError("coding is disabled for this worker")
+        slot = next((item for item in self.workspaces.inventory()
+                     if item.workspace == assignment.workspace), None)
+        if (slot is None or slot.repository != assignment.task.repo
+                or slot.generation != assignment.generation
+                or slot.flow_id not in {None, assignment.flow_id}):
+            raise WorkerProtocolError("assignment workspace is unavailable or has a stale generation")
+        for flow_id, other in self.executions.items():
+            record = other.state.load()
+            if ((flow_id == assignment.flow_id
+                 or (record is not None and record.workspace is not None
+                     and record.workspace.workspace == assignment.workspace))
+                    and other.may_modify_workspace()):
+                raise WorkerProtocolError("workspace has another live or unknown execution")
+
+    async def run_archive(
+        self, assignment: AssignmentArguments,
+    ) -> tuple[WorkspaceBinding | None, TerminalPayload]:
+        """Run an archive cleanup directly without writing execution recovery state."""
+        task = assignment.task
+        assert isinstance(task, ArchiveTask)
+        state = ExecutionState(self.settings.worker_root, assignment.flow_id)
+        binding: WorkspaceBinding | None = None
+        try:
+            if self.worker_id != task.worker_id:
+                raise ValueError("archive task belongs to another worker")
+            binding = state.verify_archive(assignment)
+            cleanup = await self.workspaces.release(
+                binding, job_id=assignment.job_id, token=assignment.assignment_token,
+            )
+            return binding, Succeeded(
+                job_id=assignment.job_id,
+                assignment_token=assignment.assignment_token,
+                result=ArchiveResult(**task.model_dump(), cleanup=cleanup),
+            )
+        except Exception as exc:  # noqa: BLE001 -- report archive failure directly for redo/retry
+            logger.bind(
+                event="job_failed",
+                reason_code="execution_failed",
+                job_id=assignment.job_id,
+                flow_id=assignment.flow_id,
+                worker_id=self.worker_id,
+            ).opt(exception=exc).error("")
+            return binding, Failed(
+                job_id=assignment.job_id,
+                assignment_token=assignment.assignment_token,
+                error=str(exc) or type(exc).__name__,
+            )
+
+    def retire_archived(self, flow_id: int, binding: WorkspaceBinding) -> None:
+        state = ExecutionState(self.settings.worker_root, flow_id)
+        state.retire_archived(binding)
+        if (execution := self.executions.get(flow_id)) is not None and execution.state.load() is None:
+            self.executions.pop(flow_id)
 
     async def read_history(self, query: HistoryQuery) -> HistoryPage:
         """Page native history first, then register destinations only in its outbound copy."""

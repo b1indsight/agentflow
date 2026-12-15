@@ -30,6 +30,8 @@ from app.contracts.protocol.execution import (
     AcceptStop,
     AcceptStopArguments,
     AgentUsage,
+    ArchiveTask,
+    AssignmentArguments,
     ExecuteRequest,
     ExecuteResult,
     ExecutionStopped,
@@ -72,6 +74,7 @@ from app.worker.transport.inference import WorkerInferenceCallbacks
 from app.worker.workspace.workspaces import RepositoryProvisionError
 
 if TYPE_CHECKING:
+    from app.domain.models import WorkspaceBinding
     from app.worker.runtime import WorkerRuntime
 
 
@@ -122,6 +125,9 @@ class WorkerStateCallbacks:
         self._terminal: dict[int, ExecuteResult] = {}
         self._stopped: dict[int, StopResult] = {}
         self._stops: dict[int, tuple[StopExecution, asyncio.Task[ExecutionStopped]]] = {}
+        self._archives: dict[
+            int, tuple[AssignmentArguments, asyncio.Task[tuple[WorkspaceBinding | None, TerminalPayload]]]
+        ] = {}
         self._pages: deque[InventoryPage] = deque()
         self._authorized: set[int] = set()
         self._observing = False
@@ -330,12 +336,22 @@ class WorkerStateCallbacks:
                     and terminal.job_id not in self.expected_result
                     and terminal.job_id not in self._stops):
                 await self.send_terminal(terminal, execution.state.agent_usage)
+        for job_id, (_assignment, archive_task) in list(self._archives.items()):
+            if archive_task.done() and job_id in self._authorized and job_id not in self.expected_result:
+                _, archive_terminal = archive_task.result()
+                await self.send_terminal(archive_terminal, None)
 
     def heartbeat(self) -> list[WorkerMessageUnion]:
         messages: list[WorkerMessageUnion] = []
         for execution in self.runtime.executions.values():
             assignment = execution.lease()
             if assignment is not None and assignment.job_id in self._authorized:
+                messages.append(Heartbeat(
+                    **message_header(self.session.epoch), control="heartbeat", payload=[],
+                    job_id=assignment.job_id, assignment_token=assignment.assignment_token,
+                ))
+        for assignment, task in self._archives.values():
+            if not task.done() and assignment.job_id in self._authorized:
                 messages.append(Heartbeat(
                     **message_header(self.session.epoch), control="heartbeat", payload=[],
                     job_id=assignment.job_id, assignment_token=assignment.assignment_token,
@@ -351,6 +367,9 @@ class WorkerStateCallbacks:
             arguments.job_id, arguments.assignment_token
         ):
             raise WorkerProtocolError("assignment has no authorized execution identity")
+        if isinstance(arguments.task, ArchiveTask):
+            await self._on_archive_execute(arguments)
+            return
         execution = self.runtime.receive(arguments)
         record = execution.state.load()
         assert record is not None
@@ -382,6 +401,34 @@ class WorkerStateCallbacks:
         execution.start()
         self._observe_execution()
 
+    async def _on_archive_execute(self, arguments: AssignmentArguments) -> None:
+        existing = self._archives.get(arguments.job_id)
+        if existing is not None:
+            if existing[0] != arguments:
+                raise WorkerProtocolError("repeated assignment changed its execution target")
+            await self.flush_execution()
+            return
+        self.runtime.validate_archive(arguments)
+        started = Started(
+            **call_header(),
+            method="server.execution_started",
+            arguments=ExecutionIdentity(
+                job_id=arguments.job_id, assignment_token=arguments.assignment_token
+            ),
+        )
+        self._started[arguments.job_id] = started
+        try:
+            if not await self._send_payload(started):
+                raise WorkerProtocolError("Started was not written")
+        except BaseException:
+            self._started.pop(arguments.job_id, None)
+            raise
+        self._authorized.add(arguments.job_id)
+        task = asyncio.create_task(self.runtime.run_archive(arguments))
+        self._archives[arguments.job_id] = arguments, task
+        task.add_done_callback(lambda _: self.runtime.notify())
+        self._observe_execution()
+
     async def on_reject(self, call: RecoveryRejected, message: ServerMessageUnion) -> None:
         assert self.register is not None
         if self.ready or call.arguments.register_message_id != self.register.message_id:
@@ -403,6 +450,13 @@ class WorkerStateCallbacks:
             raise WorkerProtocolError("serve did not acknowledge the requested result")
         assert message.connection_epoch is not None
         self._bind_epoch(message.connection_epoch)
+        if (archived := self._archives.pop(reply.result.job_id, None)) is not None:
+            assignment, task = archived
+            binding, _ = task.result()
+            if reply.result.state == "done" and binding is not None:
+                self.runtime.retire_archived(assignment.flow_id, binding)
+            self._clear_accepted(reply.result.job_id, reply)
+            return
         execution = self.runtime.execution_for(reply.result.job_id, reply.result.assignment_token)
         record = execution.state.load()
         assert record is not None
@@ -528,6 +582,7 @@ class WorkerStateCallbacks:
         for task in observers:
             task.cancel()
         await asyncio.gather(*observers, return_exceptions=True)
+        await asyncio.gather(*(task for _, task in self._archives.values()), return_exceptions=True)
         await asyncio.gather(*self._skill_clones, return_exceptions=True)
 
     async def send_terminal(self, terminal: TerminalPayload, agent_usage: AgentUsage | None) -> None:

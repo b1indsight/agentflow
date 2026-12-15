@@ -255,9 +255,10 @@ async def test_flow_journals_isolate_unacknowledged_received_and_archive_resume(
         "task": ArchiveTask(flow_id=1, attempt_id=1, repo="owner/repo", worker_id="worker-a",
                             delivery_version=1),
     })
-    first.record_received(archive)
-    first.record_started()
-    assert ExecutionState(tmp_path, 1).resume(executor_active=False) == archive
+    with pytest.raises(ExecutionStateError, match="recovery journals"):
+        first.record_received(archive)
+    with pytest.raises(ExecutionStateError, match="without a live executor"):
+        ExecutionState(tmp_path, 1).resume(executor_active=False)
 
 
 def test_binding_must_match_assignment_target(tmp_path):

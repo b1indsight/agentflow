@@ -168,21 +168,24 @@ class WorkerExecutor:
             raise ValueError("shared workspace pool belongs to another worker/root")
         self.workspaces = workspaces
 
+    async def execute_archive(self, assignment: AssignmentArguments) -> ArchiveResult:
+        """Clean up an owned workspace directly from the Flow's acknowledged journal."""
+        task = assignment.task
+        if not isinstance(task, ArchiveTask) or self.worker_id != task.worker_id:
+            raise ValueError("archive task belongs to another worker")
+        binding = self.state.verify_archive(assignment)
+        cleanup = await self.workspaces.release(
+            binding, job_id=assignment.job_id, token=assignment.assignment_token,
+        )
+        return ArchiveResult(**task.model_dump(), cleanup=cleanup)
+
     async def execute(
         self, task: ExecutionTask, secret: PushCapability | None = None,
         *, tool_caller: FlowToolCaller
     ) -> ExecutionResult:
         """Use the execution owner's tool caller, independent of the current connection."""
         if isinstance(task, ArchiveTask):
-            if self.worker_id != task.worker_id:
-                raise ValueError("archive task belongs to another worker")
-            binding = self.state.verify_cleanup(task)
-            record = self.state.load()
-            assert record is not None
-            cleanup = await self.workspaces.release(
-                binding, job_id=record.job_id, token=record.assignment_token,
-            )
-            return ArchiveResult(**task.model_dump(), cleanup=cleanup)
+            raise TypeError("archive tasks execute through execute_archive without a recovery journal")
 
         scope = push_redactions.set(self.state.push_tokens)
         try:

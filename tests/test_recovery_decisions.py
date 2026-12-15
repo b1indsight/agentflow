@@ -7,10 +7,12 @@ from threading import Event
 import psycopg
 import pytest
 
-from app.contracts.protocol.execution import ExecutionStopped, Failed
-from app.domain.models import FlowState, Job, JobKind, JobState
+from app.contracts.protocol.execution import ArchiveTask, ExecutionStopped, Failed
+from app.domain.flow_policy import FlowEvent
+from app.domain.models import ArchiveReason, DeliveryState, FlowState, Job, JobKind, JobState
 from app.domain.recovery_policy import decide_preparation_retry
 from app.github import GitHubError, GitHubErrorKind
+from app.persistence.flows import FlowStore
 from tests.flow_fixtures import enqueue_job
 from tests.workspace_fixtures import register_worker, report_settled
 
@@ -152,3 +154,76 @@ def test_expired_preparation_window_stops_without_counting_another_failure():
     assert (stopped.failures, stopped.next_at, stopped.cause) == (2, None, "GitHub GET /issues failed")
     assert stopped.reason == "preparation retry budget/window exhausted: GitHub GET /issues failed"
     assert preparation_retry(None).cause == "preparation window expired"
+
+
+def _running_archive(store):
+    store._db._clock = lambda: NOW
+    flow = store.flows.create_flow("owner/archive-redo", 7, 1)
+    attempt = store.attempts.get_current_attempt(flow)
+    assert attempt is not None
+    register_worker(store, "w", repo=flow.repo, epoch="epoch-1")
+    initial = enqueue_job(store, flow.id, JobKind.INITIAL)
+    assert store.assignments.assign_job("w", "init-token", "epoch-1").id == initial.id
+    assert store.assignments.finish_assignment(initial.id, "w", "init-token", JobState.DONE, "epoch-1")
+    report_settled(store, initial.id, epoch="epoch-1")
+    with store.flows.locked(flow.id) as ctx:
+        ctx.database.exec(
+            "UPDATE attempts SET delivery_state=%s,delivery_branch='feat/x',delivery_base_branch='main',"
+            " delivery_pr_number=9,delivery_head_sha=%s,delivery_version=2,delivery_merged_at=%s,"
+            " delivery_merge_commit_sha=%s,delivery_created_at=%s,delivery_updated_at=%s WHERE id=%s",
+            (DeliveryState.MERGED, "a" * 40, NOW, "b" * 40, NOW, NOW, attempt.id),
+        )
+        assert ctx.flow is not None
+        ctx.flow.archive_reason = ArchiveReason.SUCCEEDED
+        FlowStore(ctx.database).transition(ctx.flow, FlowEvent.FINALIZATION_REQUESTED, now=NOW)
+    archive = enqueue_job(store, flow.id, JobKind.ARCHIVE)
+    claimed = store.assignments.assign_job("w", "archive-token", "epoch-1")
+    assert claimed is not None and claimed.id == archive.id
+    store.jobs.freeze_archive(claimed, ArchiveTask(
+        flow_id=flow.id, attempt_id=attempt.id, repo=flow.repo, worker_id="w", delivery_version=2,
+    ))
+    assert store.stops.authorize_dispatch(archive.id, "w", "archive-token", "epoch-1")
+    assert store.assignments.start_assignment(archive.id, attempt.id, "w", "archive-token", "epoch-1")
+    return flow, archive
+
+
+@pytest.mark.parametrize("trigger", ["disconnect", "startup", "reconnect", "lease_expiry"])
+def test_archive_jobs_requeue_directly_without_recovery(store, trigger):
+    flow, archive = _running_archive(store)
+    assert not store.assignments.resume_assignment(archive.id, "w", "archive-token", "epoch-1")
+
+    if trigger == "disconnect":
+        store.workers.worker_disconnected("w", "lost", "epoch-1")
+    elif trigger == "startup":
+        store.workers.recover_abandoned_assignments()
+    elif trigger == "reconnect":
+        register_worker(store, "w", repo=flow.repo, epoch="epoch-2")
+    else:
+        with store.connection() as conn:
+            conn.execute("UPDATE jobs SET lease_expires_at=%s WHERE id=%s", (NOW, archive.id))
+        assert store.assignments.sweep_expired_assignments() == (1, 0)
+
+    requeued = store.jobs.get_job(archive.id)
+    assert requeued is not None and requeued.state is JobState.QUEUED
+    assert (
+        requeued.assigned_worker_id, requeued.assignment_token, requeued.started_at,
+        requeued.dispatch_authorized_at, requeued.recovery_deadline,
+    ) == (None, None, None, None, None)
+    assert store.flows.get_flow(flow.id).state is FlowState.FINALIZING
+    assert store.flows.get_flow_execution(flow.id).released_at is None
+    assert all(slot.current_job_id is None for slot in store.workers.list_workspaces("w"))
+
+
+def test_received_archive_result_is_not_requeued_on_disconnect_or_sweep(store):
+    _flow, archive = _running_archive(store)
+    assert store.assignments.record_assignment_result(
+        archive.id, "w", "archive-token", "epoch-1",
+        Failed(job_id=archive.id, assignment_token="archive-token", error="boom"),
+    ) == "pending"
+    store.workers.worker_disconnected("w", "lost", "epoch-1")
+    store.workers.recover_abandoned_assignments()
+    with store.connection() as conn:
+        conn.execute("UPDATE jobs SET lease_expires_at=%s WHERE id=%s", (NOW, archive.id))
+    assert store.assignments.sweep_expired_assignments() == (0, 0)
+    current = store.jobs.get_job(archive.id)
+    assert current is not None and current.state is JobState.RUNNING and current.result_received_at is not None

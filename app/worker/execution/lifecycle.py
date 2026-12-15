@@ -189,7 +189,7 @@ class WorkerExecution:
         return record.terminal
 
     def resume(self, message: RecoveryDecision) -> None:
-        """Rebind the original work, or restart only the existing frozen archive exception."""
+        """Rebind the original live execution."""
         if message.action != "resume":
             raise WorkerProtocolError("expected a resume recovery decision")
         self.state.validate_recovery(message.job_id, message.assignment_token)
@@ -204,10 +204,7 @@ class WorkerExecution:
             or record.acknowledged
         ):
             raise WorkerProtocolError("serve resumed an assignment without a live executor")
-        active = self.lease() is not None
-        assignment = self.state.resume(executor_active=active)
-        if not active and record.terminal is None:
-            self._launch(assignment)
+        self.state.resume(executor_active=self.lease() is not None)
 
     async def reject_recovery(self, job_id: int) -> None:
         """Cancel rejected work without letting observer cancellation interrupt its cleanup."""

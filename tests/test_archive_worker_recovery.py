@@ -11,8 +11,10 @@ from app.contracts.protocol.execution import (
     StopAccepted,
     Succeeded,
 )
-from app.contracts.protocol.messages import Registered, parse_server_message
-from app.domain.models import ArchiveReason, FlowState, JobKind, JobState
+from app.contracts.protocol.messages import Register, Registered, parse_server_message
+from app.domain.flow_policy import FlowEvent
+from app.domain.models import ArchiveReason, DeliveryState, FlowState, JobKind, JobState
+from app.persistence.flows import FlowStore
 from app.worker.execution.lifecycle import WorkerExecution
 from app.worker.runtime import WorkerRootLock
 from app.worker.state.execution import ExecutionState
@@ -22,7 +24,7 @@ from tests.flow_fixtures import enqueue_job
 from tests.github import RecordingGitHub
 from tests.test_merge import route_merge
 from tests.test_vcs import _git_fixture
-from tests.test_workflow_transactions import accepted_coding
+from tests.test_workflow_transactions import accepted_coding, bound_review_flow
 from tests.worker_fixtures import managed_tasks, run_worker, serve_socket, worker_runtime
 from tests.worker_storage import journal_json
 
@@ -194,4 +196,110 @@ async def test_modern_merge_stops_original_worker_before_reusing_only_its_genera
     finally:
         if owner is not None:
             await owner.shutdown()
+        lock.release()
+
+
+async def test_archive_task_redoes_directly_after_disconnect_without_recovery(
+    store, tmp_path, monkeypatch, recording_resources, server_runtime,
+):
+    from app.worker.transport.state import WorkerStateCallbacks
+
+    flow = bound_review_flow(store)
+    initial = store.jobs.list_jobs(flow.id)[0]
+    attempt = store.attempts.get_current_attempt(flow)
+    seed, _ = _git_fixture(tmp_path)
+    root = tmp_path / "worker"
+    managed_seed = root / "repos/owner/repo"
+    managed_seed.parent.mkdir(parents=True)
+    shutil.move(seed, managed_seed)
+    lock = WorkerRootLock(root, "worker-a")
+    lock.acquire()
+    try:
+        _pool, binding, _other = await matching_pool(store, root, flow, monkeypatch)
+        journal = ExecutionState(root, flow.id)
+        journal.record_received(AssignmentArguments(
+            job_id=initial.id, assignment_token=initial.assignment_token, flow_id=flow.id,
+            workspace=binding.workspace, generation=binding.generation,
+            task=CodingTask(flow_id=flow.id, attempt_id=attempt.id, repo=flow.repo,
+                            issue_number=flow.issue_number, branch="flow-branch", base_branch="main", task_content="fix"),
+        ))
+        journal.record_started()
+        journal.bind_workspace(binding)
+        journal.record_terminal(Succeeded(
+            job_id=initial.id, assignment_token=initial.assignment_token,
+            result=CodingResult(session_id="s1", last_message="done", exit_code=0),
+        ))
+        journal.acknowledge(initial.id, JobState.DONE)
+        journal.reconcile_acknowledgement()
+        with store.flows.locked(flow.id) as ctx:
+            ctx.database.exec(
+                "UPDATE attempts SET delivery_state=%s,delivery_branch='flow-branch',delivery_base_branch='main',"
+                " delivery_pr_number=17,delivery_head_sha=%s,delivery_version=2,delivery_merged_at=now(),"
+                " delivery_merge_commit_sha=%s,delivery_created_at=now(),delivery_updated_at=now() WHERE id=%s",
+                (DeliveryState.MERGED, "a" * 40, "b" * 40, attempt.id),
+            )
+            assert ctx.flow is not None
+            ctx.flow.archive_reason = ArchiveReason.SUCCEEDED
+            FlowStore(ctx.database).transition(ctx.flow, FlowEvent.FINALIZATION_REQUESTED)
+        archive_job = enqueue_job(store, flow.id, JobKind.ARCHIVE)
+        handler = server_runtime(github=RecordingGitHub())
+        owner = WorkerExecution(worker_id="worker-a", executor=StubExecutor(), state=journal)
+        worker_app = await worker_runtime(worker_token="secret", execution=owner)
+
+        # First connection: drop right after cleanup finishes, before sending ExecuteResult.
+        original_send_terminal = WorkerStateCallbacks.send_terminal
+        dropped = asyncio.Event()
+
+        server_t, worker_t = queue_pair("worker-a", token="secret", close_error=True)
+
+        async def drop_first_archive(self, terminal, agent_usage):
+            if terminal.job_id == archive_job.id and not dropped.is_set():
+                dropped.set()
+                await server_t.close()
+                return
+            await original_send_terminal(self, terminal, agent_usage)
+
+        monkeypatch.setattr(WorkerStateCallbacks, "send_terminal", drop_first_archive)
+        async with managed_tasks(
+            serve_socket(handler, server_t, token="secret"),
+            run_worker(worker_app, worker_t),
+        ) as (server, worker):
+            async with asyncio.timeout(5):
+                await dropped.wait()
+                await asyncio.gather(server, worker, return_exceptions=True)
+
+        requeued = store.jobs.get_job(archive_job.id)
+        assert requeued is not None and requeued.state is JobState.QUEUED
+        assert requeued.recovery_deadline is None and requeued.started_at is None
+        assert store.flows.get_flow_execution(flow.id).released_at is None
+        assert journal.load() is not None and journal.load().acknowledged and journal.load().archive_task is None
+
+        # Second connection: worker reports zero recoveries and redoes ArchiveTask directly.
+        seen_registers: list[Register] = []
+
+        async def on_send(_conn, data: str) -> None:
+            if '"control":"register"' in data or '"control": "register"' in data:
+                seen_registers.append(Register.model_validate_json(data))
+
+        server_t2, worker_t2 = queue_pair("worker-a", token="secret", conn_on_send=on_send)
+        async with managed_tasks(
+            serve_socket(handler, server_t2, token="secret"),
+            run_worker(worker_app, worker_t2),
+        ) as (server, worker):
+            async with asyncio.timeout(5):
+                while journal.load() is not None or store.flows.get_flow(flow.id).state is not FlowState.ARCHIVED:
+                    for task in (server, worker):
+                        if task.done():
+                            task.result()
+                            raise AssertionError("connection ended before archive redo completed")
+                    await asyncio.sleep(0.01)
+
+        assert len(seen_registers) == 1 and seen_registers[0].recoveries == []
+        finished = store.jobs.get_job(archive_job.id)
+        assert finished is not None and finished.state is JobState.DONE and finished.result_applied_at is not None
+        assert store.flows.get_flow(flow.id).state is FlowState.ARCHIVED
+        assert store.flows.get_flow_execution(flow.id).released_at is not None
+        slot = next(item for item in store.workers.list_workspaces("worker-a") if item.workspace == binding.workspace)
+        assert slot.generation == binding.generation + 1 and slot.current_job_id is None
+    finally:
         lock.release()

@@ -20,7 +20,7 @@ from app.domain.models import (
 )
 from app.persistence.database import Database, Repository, required
 from app.persistence.inference import InferenceStore
-from app.persistence.jobs import MAY_HAVE_EXECUTED_SQL
+from app.persistence.jobs import MAY_HAVE_EXECUTED_SQL, WRITABLE_JOB_SQL
 from app.persistence.session_archives import SessionArchiveStore
 
 
@@ -107,6 +107,7 @@ class WorkerStore(Repository):
             if previous is not None and previous.connection_epoch != connection_epoch:
                 SessionArchiveStore(tx).requeue_disconnected(worker_id)
                 InferenceStore(tx).recover_inference(worker_id)
+                _requeue_disconnected_archives(tx, now, worker_id)
             row = tx.one(
                 "INSERT INTO workers(worker_id,workspace,repo_workspace_limit, protocol_version, status, connection_epoch,"
                 " current_job_id, first_connected_at, last_connected_at, last_seen_at,"
@@ -241,16 +242,36 @@ class WorkerStore(Repository):
             raise ValueError("unknown worker")
 
 
+def _requeue_disconnected_archives(
+    tx: Database, now: datetime, worker_id: str | None = None,
+) -> None:
+    """Return unfinished idempotent workspace archive jobs to the queue without releasing bindings."""
+    tx.exec(
+        "WITH requeued AS ("
+        " UPDATE jobs SET state=%s, assigned_worker_id=NULL, assignment_token=NULL,"
+        " workspace=NULL, generation=NULL, started_at=NULL, dispatch_authorized_at=NULL,"
+        " heartbeat_at=NULL, lease_expires_at=NULL, recovery_deadline=NULL, updated_at=%s"
+        " WHERE kind='archive' AND state=%s AND result_received_at IS NULL"
+        f" AND {WRITABLE_JOB_SQL}"
+        " AND (%s::text IS NULL OR assigned_worker_id=%s)"
+        " AND NOT EXISTS (SELECT 1 FROM execution_stops s WHERE s.flow_id=jobs.flow_id AND s.state!='confirmed')"
+        " RETURNING id)"
+        " UPDATE workers SET current_job_id=NULL WHERE current_job_id IN (SELECT id FROM requeued)",
+        (JobState.QUEUED, now, JobState.RUNNING, worker_id, worker_id),
+    )
+
+
 def _fence_recovery(
     tx: Database, deadline: datetime, now: datetime, worker_id: str | None = None,
 ) -> None:
-    """Requeue unstarted/inference work and stamp recovery deadlines on surviving coding executions."""
+    """Requeue idempotent/unstarted/inference work and stamp recovery deadlines on surviving coding executions."""
     SessionArchiveStore(tx).requeue_disconnected(worker_id)
     InferenceStore(tx).recover_inference(worker_id)
+    _requeue_disconnected_archives(tx, now, worker_id)
     assigned_filter = " AND assigned_worker_id=%s" if worker_id is not None else ""
     extra = (worker_id,) if worker_id is not None else ()
     tx.exec(
         "UPDATE jobs SET recovery_deadline=COALESCE(recovery_deadline,%s), updated_at=%s"
-        " WHERE kind<>'inference' AND state=%s AND " + MAY_HAVE_EXECUTED_SQL + assigned_filter,
+        " WHERE kind NOT IN ('inference','archive') AND state=%s AND " + MAY_HAVE_EXECUTED_SQL + assigned_filter,
         (deadline, now, JobState.RUNNING, *extra),
     )

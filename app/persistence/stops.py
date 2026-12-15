@@ -58,7 +58,7 @@ class StopStore(Repository):
             job = conn.execute(
                 "SELECT id,assignment_token FROM jobs WHERE flow_id=%s AND assigned_worker_id=%s"
                 " AND workspace=%s AND generation=%s"
-                " AND kind<>'inference'"
+                " AND kind NOT IN ('inference','archive')"
                 " AND (started_at IS NOT NULL OR dispatch_authorized_at IS NOT NULL)"
                 " AND (started_at IS NOT NULL OR result_payload->>'source' IS DISTINCT FROM 'control')"
                 " AND assignment_token IS NOT NULL"

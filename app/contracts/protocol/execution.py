@@ -187,6 +187,7 @@ class RecoveryDescriptor(ProtocolModel):
     result_digest: str | None = None
     stop_request_id: str | None = None
     executor_active: bool = False
+    # Retained as an ignored compatibility field for older workers; archive jobs are requeued instead of recovered.
     archive_resume: bool = False
 
 
