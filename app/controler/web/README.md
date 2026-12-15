@@ -264,8 +264,10 @@ HTTP/RPC 仍只接收随机 ID。文件名片段须通过长度、解码与路�
 整页刷新会清空缓存，容量不足时先淘汰最久未用的预览。每次按实际响应流限制最多 512 KiB，空文件也可查看。
 超限时预览与同一 API 下载均不可用，不提示绕过限额。UTF-8 文本、Markdown、HTML 和 SVG
 默认按带行号的等宽转义源码分段显示（每段最多 8192 字符、200 行）。
-非空的 HTML（`.html`、`.htm`）、SVG（`.svg`）和 Markdown（`.md`、`.markdown`）可在工具栏切换「预览」和「查看源码」，无需重新读取。
+非空的 HTML（`.html`、`.htm`）、SVG（`.svg`）、Markdown（`.md`、`.markdown`）和 Mermaid（`.mmd`、`.mermaid`）可在工具栏切换「预览」和「查看源码」，无需重新读取。
 HTML 在沙箱中静态展示，支持内联样式和内嵌图片；SVG 按图片显示；Markdown 支持 GFM，忽略原始 HTML，链接和图片仅显示文字。预览不执行脚本或加载外部资源。
+Markdown 文件的 `mermaid` 代码块和独立 Mermaid 文件支持 `flowchart`、`graph` 流程图。进入预览并靠近可见区域时，浏览器在独立的 Web Worker 中用 Pele 生成静态 SVG，禁用图中链接和图片。图表以图片展示，宽图可在栏内横向滚动。
+每张图最多 50,000 个字符、500 条边。语法不支持、超限、加载失败或生成超过 5 秒时，该图显示提示和可复制的源码。离开预览会终止未完成的渲染。会话正文仍按代码块显示。
 查看器按文件扩展名给 JS/JSX、TS/TSX、Python、Rust（`.rs`）、JSON、YAML、CSS、HTML、XML/SVG 和 Markdown 源码着色；没有匹配的扩展名时保留纯文本。
 行号对应原文件，保留空行和缩进；软换行不增加行号，长单行跨段继续使用同一行号。
 向下滚动接近已显示内容末尾时自动接续，无需翻页或再次请求文件；向上滚动可回看，CRLF 与 Unicode 代理对不在段间拆开。
@@ -341,6 +343,8 @@ PNG/JPEG/GIF/WebP 必须通过内容签名和浏览器解码验证，才以已�
 | `SettingsPage.tsx`                   | 编码默认值草稿、版本冲突与未知保存结果的回读核对     |
 | `activity.tsx`                       | 作者分组、结构化活动、安全 Markdown 与原文工具输出   |
 | `FileViewer.tsx` / `files.ts`        | 详情内文件预览、精确链接识别与有界原始字节读取       |
+| `MermaidPreview.tsx`                 | 流程图的按需加载、主题、图片展示与失败回退           |
+| `mermaid.worker.ts`                  | 在浏览器内解析 Mermaid 流程图并生成静态 SVG          |
 | `DiffWindow.tsx`                     | 编辑 patch 的有界窗口、行号与行内高亮                |
 | `useConversation.ts`                 | 快照分页缓存、请求取消/隔离、回读、显式刷新与重试    |
 | `sessionCache.ts`                    | 会话数据共用的有界 LRU 内存缓存                      |

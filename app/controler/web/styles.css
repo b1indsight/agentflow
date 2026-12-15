@@ -2591,6 +2591,36 @@ pre code {
   padding: 20px 24px;
   overflow-x: auto;
 }
+.file-editor > .mermaid-preview {
+  padding: 20px 24px;
+}
+.mermaid-preview {
+  min-width: 0;
+  margin-block: 12px;
+  color: var(--muted);
+  font-size: var(--text-control);
+}
+.mermaid-preview [role="status"] {
+  min-height: 96px;
+  text-align: center;
+}
+.mermaid-scroll {
+  overflow-x: auto;
+}
+.mermaid-scroll img {
+  display: block;
+  max-width: none;
+  margin-inline: auto;
+}
+.mermaid-preview .markdown-code-block {
+  border-radius: 0;
+}
+.mermaid-preview pre {
+  padding: 10px 12px;
+  color: var(--code-ink);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 .file-html {
   display: block;
   width: 100%;

@@ -7727,6 +7727,11 @@ for (const width of [1440, 390]) {
   });
 }
 
+const reviewFlowchart = `flowchart LR
+    A[Submit] --> B{Approved?}
+    B -->|Yes| C[Merge]
+    B -->|No| A`;
+
 for (const [extension, content] of [
   [
     "HTML",
@@ -7738,7 +7743,19 @@ for (const [extension, content] of [
   ],
   [
     "markdown",
-    '# Report\n\n~~old~~ ![remote](/external.png) <img src="/external.png">\n\n```js\nconst x = 1;\n```\n\n| Name |\n| --- |\n| x |',
+    [
+      '# Report\n\n~~old~~ ![remote](/external.png) <img src="/external.png">',
+      "```js\nconst x = 1;\n```",
+      "```mermaid\n" + reviewFlowchart + "\n```",
+      "```mermaid\nflowchart LR A --> [\n```",
+      "| Name |\n| --- |\n| x |",
+    ].join("\n\n"),
+  ],
+  ["mmd", reviewFlowchart],
+  [
+    "mermaid",
+    reviewFlowchart.replace("flowchart", "graph") +
+      '\nclick A "https://example.test/external.png"',
   ],
 ]) {
   test(`worker file preview renders static ${extension} and preserves source`, async ({
@@ -7761,14 +7778,21 @@ for (const [extension, content] of [
         1,
       ),
     );
-    await page.route(`**/api/files/${id}`, (route) =>
-      route.fulfill({ body: content }),
-    );
+    let reads = 0;
+    await page.route(`**/api/files/${id}`, (route) => {
+      reads++;
+      return route.fulfill({ body: content });
+    });
+    if (extension === "mmd")
+      await page.setViewportSize({ width: 390, height: 844 });
     await page.goto("/console/#flow/42/conversation");
     await page.getByRole("link", { name: "查看代码" }).click();
 
     const viewer = page.getByRole("region", { name: "文件查看器" });
-    await viewer.getByRole("button", { name: "预览", exact: true }).click();
+    const preview = viewer.getByRole("button", { name: "预览", exact: true });
+    await expect(preview).toBeVisible();
+    const initialReads = reads;
+    await preview.click();
     if (extension === "HTML") {
       const frame = viewer.locator("iframe");
       await expect(frame).toHaveAttribute("sandbox", "");
@@ -7781,21 +7805,52 @@ for (const [extension, content] of [
         viewer.getByRole("img", { name: "SVG 预览" }),
       ).toHaveJSProperty("naturalWidth", 20);
     } else {
-      // Default Markdown elements lose the conversation toolbar and scrollable table in file previews.
-      await expect(
-        viewer.getByRole("button", { name: "复制代码" }),
-      ).toBeVisible();
-      await expect(
-        viewer.getByLabel("Markdown 表格").getByRole("cell"),
-      ).toHaveText("x");
-      await expect(viewer.locator("del")).toHaveText("old");
-      await expect(viewer.locator("img")).toHaveCount(0);
+      if (extension === "markdown") {
+        // Default Markdown elements lose the conversation toolbar and scrollable table in file previews.
+        await expect(
+          viewer.getByRole("button", { name: "复制代码" }),
+        ).toHaveCount(2);
+        await expect(
+          viewer.getByLabel("Markdown 表格").getByRole("cell"),
+        ).toHaveText("x");
+        await expect(viewer.locator("del")).toHaveText("old");
+        await expect(viewer.getByRole("alert")).toContainText("无法预览");
+        await expect(viewer.locator("pre").last()).toHaveText(
+          "flowchart LR A --> [",
+        );
+        await expect(viewer.locator("img")).toHaveCount(1);
+      }
+      const diagram = viewer.getByRole("img", { name: "Mermaid 流程图" });
+      await expect
+        .poll(() =>
+          diagram.evaluate((img: HTMLImageElement) => img.naturalWidth),
+        )
+        .toBeGreaterThan(0);
+      const svg = await diagram.evaluate((img: HTMLImageElement) =>
+        decodeURIComponent(img.src),
+      );
+      for (const label of ["Submit", "Approved?", "Yes", "Merge", "No"])
+        expect(svg).toContain(`>${label}<`);
+      for (const edge of ["A_B", "B_C", "B_A"])
+        expect(svg).toContain(`data-id="L_${edge}_`);
+      expect(svg).not.toContain("external.png");
+      if (extension === "mmd") {
+        const scroll = viewer.getByLabel("流程图滚动区");
+        await scroll.press("ArrowRight");
+        await expect
+          .poll(() => scroll.evaluate((el) => el.scrollLeft))
+          .toBeGreaterThan(0);
+        expect(
+          await viewer.evaluate((el) => el.scrollWidth <= el.clientWidth),
+        ).toBe(true);
+      }
     }
     await viewer.getByRole("button", { name: "查看源码" }).click();
     await expect(viewer.getByLabel("文件源码", { exact: true })).toHaveText(
       content,
     );
     expect(requests).toEqual([]);
+    expect(reads).toBe(initialReads);
   });
 }
 

@@ -36,3 +36,9 @@ Check the decision before merging.
 继续高亮源码无法直接看出分支走向。远程渲染会把文件内容发给第三方，也让预览依赖外部服务。选择浏览器本地按需渲染，代价是首次查看图表需要加载额外的前端资源。静态图片保留流程关系，放弃图内交互，以符合现有只读预览约定。
 
 ## 2. PR 变更记录
+
+### 001 — 接入文件预览并适配控制台样式（已实施）
+
+- 验收补充：矩形节点沿用直角和浅雾蓝底色，标签用正文前景色与字体，箭头用强调色。窄屏可聚焦图表后用方向键横向滚动。见[会话走查](../feature-walkthroughs/conversation.md)。
+- [文件查看器](../../app/controler/web/FileViewer.tsx)只为文件预览启用流程图。[预览组件](../../app/controler/web/MermaidPreview.tsx)从控制台读取主题，在图表接近可见区时启动[浏览器渲染任务](../../app/controler/web/mermaid.worker.ts)。图表生成失败或超出[渲染限制](../../app/controler/web/README.md)时保留源码和复制入口。
+- 采用 Pele 的 Mermaid 流程图模块，在独立 Web Worker 中生成静态 SVG。这样可以终止超时布局，图表无需接触页面 DOM。支持范围限于该模块能解析的流程图语法，其他图种保留源码。宽图保持原始字号，用户可滚动查看超出栏宽的部分。

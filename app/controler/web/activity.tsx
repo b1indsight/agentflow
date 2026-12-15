@@ -149,7 +149,7 @@ const MessageDiff = createContext<{
   tail: string;
 } | null>(null);
 
-function CodeBlock({
+export function CodeBlock({
   language,
   text,
   children,
@@ -187,7 +187,14 @@ function CodeBlock({
   );
 }
 
-function MarkdownPre({ node, children }: ComponentProps<"pre"> & ExtraProps) {
+export function MarkdownPre({
+  node,
+  children,
+  Mermaid,
+}: ComponentProps<"pre"> &
+  ExtraProps & {
+    Mermaid?: React.ComponentType<{ text: string }>;
+  }) {
   const message = useContext(MessageDiff);
   const id = useId();
   const code = node?.children[0];
@@ -205,6 +212,7 @@ function MarkdownPre({ node, children }: ComponentProps<"pre"> & ExtraProps) {
       ? className.slice("language-".length).toLowerCase()
       : "";
   const text = literal?.value ?? "";
+  if (Mermaid && language === "mermaid") return <Mermaid text={text} />;
   if (language !== "diff")
     return (
       <CodeBlock language={language || "text"} text={text}>

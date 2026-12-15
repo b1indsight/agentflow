@@ -25,6 +25,7 @@
 3. **确认记录是否追到最新。** 点「刷新当前视图」会请求后台同步，同时读当前已提交的活动；并不等待远端把所有消息传完。「会话数据状态」会区分「尚无执行会话」和「执行会话：会话读取超时」。后者表示这一次没读成功，已经保存的正文仍可见。等 Worker 恢复后再刷新；如果来源一直缺失，保留这段缺口，不把空白解释为 Agent 什么也没做。[后台读一页并保存游标](../../app/controler/console/sync.py#L102-L121) · [状态提示与正文同时可见的测试](../../app/controler/web/e2e/console.spec.ts#L2137-L2165)
 4. **对照消息里的文件。** 直接点击 Worker 消息里的文件链接，或聚焦后按 Enter。详情区有 960 px 宽时，原消息留在左边，文件在右边独立滚动；达到 1440 px 时可以再打开一栏。栏位不足时，在最右栏的文件名页签之间切换。手机上仍是单栏，选「会话」回到阅读位置。[并排预览与窄屏切换测试](../../app/controler/web/e2e/console.spec.ts#L7168-L7281)
 5. **把文件移到想读的位置。** 按住侧栏文件的页签头，拖到「执行记录」右边的插入线处松开。若这是唯一的侧栏文件，正文会占满详情区；点「会话」回到原消息。三个区域并排时，也可以从右栏拖到中栏的某个文件前后，左栏不变。[跨栏拖放浏览器用例](../../app/controler/web/e2e/console.spec.ts#L7046-L7164)
+6. **查看流程图。** 打开包含 [Mermaid 示例](../plan/mermaid-flowchart-preview.md)的 Markdown 文件，点「预览」。从 Submit 沿箭头到 Approved?，Yes 应指向 Merge，No 应回到 Submit。把图代码单独保存为 `.mmd` 或 `.mermaid` 也可预览。窄屏可在图内横向滚动。单张图出错时该处显示源码和复制按钮，其他图与正文仍可阅读。点「查看源码」回到带行号的原文。[静态文件预览测试](../../app/controler/web/e2e/console.spec.ts#L7730-L7856)
 
 翻页和刷新都从已读页尾读最新已提交的活动；显式传 `snapshot` 可从同一位置读指定版本。只有 `refresh=true` 会在[活动接口](../../app/controler/console/api.py#L395-L420)登记后台同步。后台稍后领取任务，[`ConsoleSynchronizer.sync`](../../app/controler/console/sync.py#L102-L121)用另一套游标向 worker 读一页，将记录、下一游标和缺口说明交给 [`ConsoleSyncStore.finish`](../../app/persistence/console_sync.py#L98-L144)。后者在事务内核对自己仍有权发布本页，再写活动；旧任务迟到会返回 `False`。[未提交页面对读者不可见的测试](../../tests/test_console_sync.py#L700)解释了为什么同一页不会显示一半新、一半旧的同步结果。
 
