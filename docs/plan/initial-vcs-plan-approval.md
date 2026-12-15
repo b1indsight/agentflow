@@ -38,3 +38,49 @@ Worker 在首轮、无 PR 续轮和纠错提示中统一说明阶段限制，给
 - 同轮调用两个结束工具会产生冲突。新增原生 Draft PR 支持需要扩展 GitHub 交付链路，本次沿用现有工具，接受暂停时可能只有方案提交链接的限制。
 
 ## 2. 方案变更记录
+
+### [001] 仅修改提示词，允许无 PR 结束本轮（待批准）
+
+本修订替代初始方案中的实施范围和测试计划。只改首轮、无 PR 续轮共用的规则、VCS 指引和纠错提示。不改执行器、完成校验、工具、测试文件或使用文档。用现有测试和实际渲染的提示核对以下场景。
+
+#### 验收演示
+
+沿用上面的 `build_initial_prompt` 示例，分别传入以下任务正文。
+
+- “在状态栏显示用量”：先读仓库流程。若需要审批，只准备方案，按仓库要求交付方案并等待明确批准。发现要扩展协议时重新判断范围。批准后沿原分支继续，已有 PR 就复用。
+- “按约定更新报表”：若查不到约定且无法确定报表口径，用 `flow.request_user_input` 提出具体问题，本轮结束，不为通过校验制造提交。
+- “调查延迟并画时序图”：在回复中提供调查结论和图表，临时材料留在仓库规定的非跟踪位置。没有要求纳入版本库时，无需创建分支、提交、推送或开 PR。用 `flow.request_user_input` 交付简短结论并说明无需回复，完整结果放在最终回复中。确认无需修改的任务也如此处理。
+- “修正拼写”：若仓库允许直接改，仍按正常流程验证、提交、推送并开 PR。
+
+#### 拟采用的提示词
+
+```text
+Follow the repository workflow (including plan-first-workflow) before editing.
+The branch, commit, push and PR instructions apply only when delivering repository
+changes. They do not approve a plan or override an approval gate. Reassess approval
+if a small change grows across components or changes a protocol.
+
+If approval is required and the user has neither approved the current scope nor
+explicitly waived approval, prepare only the plan. Follow the repository's plan
+publication rules. If a required draft PR is unavailable, share the plan or its
+commit link and request approval. Stop before implementation or executable tests.
+
+Use one completion tool per initial turn:
+- For missing decisions, approval, manual action or delegated work, call
+  flow.request_user_input with the specific question or pending action.
+- If no repository change is needed, call flow.request_user_input with the
+  outcome and "No reply needed" to end this turn. Include findings in the final
+  response. Keep investigation notes and diagrams out of version control unless
+  requested as repository deliverables. Do not manufacture a commit or PR.
+- For authorized PR delivery, use the repository's native Git or jj workflow,
+  run applicable checks, commit and push to the assigned branch or bookmark,
+  then call flow.open_pr with title and body. Reuse the same branch and PR
+  after approval. A plan-only PR still requires explicit approval to implement.
+Do not use GitHub API/CLI to open a PR or post comments.
+```
+
+VCS 指引保留实际分支名和远端，仅在需要交付仓库变更时要求提交推送。纠错提示沿用原阶段和已成功的结束动作，不能把修复输出格式解释成必须实施或推送。
+
+#### 兼容性与取舍
+
+首轮直接返回 JSON 会因缺少结束工具而重试。沿用现有暂停工具可以无提交结束作业，代价是 Flow 仍显示待处理。无需回复时应明确告知用户，不虚构待决问题。若要让控制端区分“调查已完成”和“等待输入”，需另行修改完成协议，超出本次范围。
