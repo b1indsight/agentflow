@@ -52,15 +52,28 @@ Worker 在首轮、无 PR 续轮和纠错提示中统一说明阶段限制，给
 - “调查延迟并画时序图”：交付调查结论和图表即可，除非任务要求将其纳入版本库。
 - “修正拼写”：若仓库允许直接改，按仓库流程交付。
 
-#### 拟采用的提示词
+#### 拟采用的 VCS guidance
+
+直接替换 `app/worker/workspace/vcs.py` 中 `agent_guidance()` 生成的文本，同时移除 `prompts.py` 中重复要求改代码、提交和开 PR 的 `_HARD_CONSTRAINTS`。由 `build_initial_prompt()` 在目标信息前统一说明适用范围。以下为首轮渲染示例。
 
 ```text
+# VCS guidance
 Follow the applicable repository instructions and tool descriptions.
-VCS guidance applies only when the current task phase calls for repository
-changes. It does not authorize implementation or override approval requirements.
+Delivery details apply only when the current phase calls for repository changes.
+They do not authorize implementation or override approval requirements.
+
+For delivery, use the repository's native workflow from the current checkout.
+Target branch or bookmark: feat/usage
+Remote: origin
 ```
 
-VCS 指引保留实际分支名和远端，仅在需要交付仓库变更时要求提交推送。纠错提示沿用原阶段和已成功的结束动作，不能把修复输出格式解释成必须实施或推送。
+分支和远端来自任务参数。无 PR 续轮沿用相同的通用规则，`executor.py` 中的续轮文案只提供已有目标和保留工作区的要求，替换上例最后三行。
+
+```text
+Preserve existing work. For delivery, reuse the existing branch or bookmark: feat/usage
+```
+
+同步修改 `build_initial_correction_prompt()`，删除无条件要求测试和推送的措辞。保留原有基线、远端和已成功的结束动作。核对最终拼接结果，确保任何段落都不会因指定了交付目标而要求本轮必须修改、提交或推送。
 
 #### 兼容性与取舍
 
