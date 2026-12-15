@@ -376,7 +376,9 @@ class WorkerExecutor:
             )
         else:
             prompt = build_initial_prompt(task.task_content, (
-                f"Continue on branch {task.branch}; keep existing work." if task.resume_session_id
+                f"Preserve existing work. For delivery, reuse the branch or bookmark `{task.branch}` "
+                "if this attempt already created it. If it does not exist, create it from the current checkout."
+                if task.resume_session_id
                 else agent_guidance(task.branch, remote=task.remote)
             ))
         schema_path = _write_output_schema(CodingOutput)
