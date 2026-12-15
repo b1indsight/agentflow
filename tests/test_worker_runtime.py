@@ -13,6 +13,9 @@ from app.contracts.protocol.execution import Failed
 from app.contracts.protocol.inference import InferenceRequest, InferenceResult
 from app.contracts.protocol.messages import Register, parse_worker_message
 from app.contracts.protocol.tools import (
+    CreateFlow,
+    FlowCommandCall,
+    FlowCommandResult,
     FlowSearchCall,
     FlowSearchPage,
     FlowSearchQuery,
@@ -244,6 +247,13 @@ async def test_search_belongs_to_one_live_assignment_and_connection(tmp_path, ou
                         await search
                 else:
                     assert await search == page
+                    command = CreateFlow(task_content="Fix login")
+                    pending = asyncio.create_task(execution.flow_command(command))
+                    _, sent = await _next_payload(conn, FlowCommandCall)
+                    assert sent.arguments == identity and sent.command == command
+                    accepted = FlowCommandResult(**result_header(sent.message_id), method=sent.method, flow_id=42)
+                    await conn.incoming.put(server_message(accepted).model_dump_json())
+                    assert await pending == 42 and execution.pending_tool_call() is None
     finally:
         await execution.shutdown()
 

@@ -9,6 +9,8 @@ from app.communication.session import Session
 from app.contracts.protocol.common import ToolCall, result_header
 from app.contracts.protocol.messages import ServerMessageUnion, WorkerMessageUnion
 from app.contracts.protocol.tools import (
+    FlowCommandCall,
+    FlowCommandResult,
     FlowSearchCall,
     FlowSearchResult,
     FlowToolErrorKind,
@@ -50,10 +52,19 @@ class ServerFlowCallbacks:
         self.renewals.bind(routes)
         routes.register_unrouted(self.on_unrouted)
         routes.register("flow.open_pr", FlowToolRequest, self.on_tool)
+        routes.register("server.flow_command", FlowCommandCall, self.on_command)
         routes.register("server.search_flows", FlowSearchCall, self.on_search)
 
     async def aclose(self) -> None:
         await self.renewals.aclose()
+
+    async def on_command(self, item: FlowCommandCall, message: WorkerMessageUnion) -> None:
+        self.validate_active(item.arguments.job_id, item.arguments.assignment_token)
+        if self.is_stopping(item.arguments.job_id):
+            result = FlowCommandResult(**result_header(item.message_id), method=item.method, error="assignment stopping")
+        else:
+            result = await asyncio.to_thread(self.tools.command, item, worker_id=self.worker_id, connection_epoch=self.epoch)
+        await self.session.send_payload(result)
 
     async def on_search(self, item: FlowSearchCall, message: WorkerMessageUnion) -> None:
         self.validate_active(item.arguments.job_id, item.arguments.assignment_token)

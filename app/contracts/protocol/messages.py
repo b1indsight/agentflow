@@ -49,6 +49,8 @@ from app.contracts.protocol.queries import (
     FileResult,
 )
 from app.contracts.protocol.tools import (
+    FlowCommandCall,
+    FlowCommandResult,
     FlowSearchCall,
     FlowSearchResult,
     FlowToolRequest,
@@ -82,10 +84,16 @@ type WorkerResults = (
 )
 
 
-type ServerCalls = Started | AcceptResultRequest | AcceptStop | FileRegister | FlowSearchCall | RenewPushCredential
+type ServerCalls = (
+    Started | AcceptResultRequest | AcceptStop | FileRegister
+    | FlowCommandCall | FlowSearchCall | RenewPushCredential
+)
 
 
-type ServerResults = AcceptResultResponse | StopAccepted | FileRegistered | FlowSearchResult | RenewPushCredentialResult
+type ServerResults = (
+    AcceptResultResponse | StopAccepted | FileRegistered
+    | FlowCommandResult | FlowSearchResult | RenewPushCredentialResult
+)
 
 
 _FIXED_METHODS = frozenset(
@@ -166,7 +174,7 @@ class Message[Payload: ToolCall | ToolResult](ProtocolModel):
     performs static checks only; receipt ACKs confer no business completion or authority.
     """
 
-    protocol_version: Literal[48]
+    protocol_version: Literal[49]
     _no_payload_error: ClassVar[str | None] = None
 
     message_id: MessageId

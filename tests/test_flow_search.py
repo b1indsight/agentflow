@@ -9,7 +9,15 @@ from app.communication.dispatch import Dispatcher
 from app.communication.server_protocol import ProtocolViolation
 from app.contracts.console import ConsoleFailure
 from app.contracts.protocol.common import ExecutionIdentity, call_header
-from app.contracts.protocol.tools import FlowSearchCall, FlowSearchQuery, FlowSearchResult
+from app.contracts.protocol.tools import (
+    CreateFlow,
+    FlowCommandCall,
+    FlowCommandResult,
+    FlowSearchCall,
+    FlowSearchQuery,
+    FlowSearchResult,
+    SendCodingCommand,
+)
 from app.domain.models import JobKind
 from app.persistence.console import ConsoleStore, PageCursor
 from tests.flow_fixtures import enqueue_job, sql_exec
@@ -53,13 +61,16 @@ def search_route(store, runtime, job_id, *, epoch="epoch", token="token"):
     send = AsyncMock()
     callbacks.session.send = send
 
-    async def call(q="", *, assignment_token=token):
-        item = FlowSearchCall(**call_header(), method="server.search_flows",
-                              arguments=ExecutionIdentity(job_id=job_id, assignment_token=assignment_token),
-                              query=FlowSearchQuery(q=q))
+    async def call(q="", *, assignment_token=token, command=None):
+        identity = ExecutionIdentity(job_id=job_id, assignment_token=assignment_token)
+        if command is None:
+            item = FlowSearchCall(**call_header(), method="server.search_flows", arguments=identity,
+                                  query=FlowSearchQuery(q=q))
+        else:
+            item = FlowCommandCall(**call_header(), method="server.flow_command", arguments=identity, command=command)
         await routes.route(worker_message(item, epoch=epoch)).run()
         reply, = send.await_args.args[0].payload
-        assert isinstance(reply, FlowSearchResult) and reply.reply_to == item.message_id
+        assert isinstance(reply, FlowSearchResult if command is None else FlowCommandResult) and reply.reply_to == item.message_id
         return reply
 
     return call
@@ -124,3 +135,28 @@ async def test_active_revision_cannot_search(store, completed_open_initial, serv
     assert store.assignments.start_assignment(job.id, job.attempt_id, "worker-a", "revision", "epoch")
     denied = await search_route(store, server_runtime(), job.id, token="revision")()
     assert denied.error and denied.page is None
+
+
+async def test_flow_commands_queue_work_only_in_the_live_repository(store, prepared_initial, server_runtime):
+    source, _, _, request, _ = prepared_initial
+    runtime = server_runtime()
+    job_id = request.arguments.job_id
+    call = search_route(store, runtime, job_id)
+    create = CreateFlow(task_content="Fix login")
+    stale = search_route(store, runtime, job_id, epoch="superseded")
+    assert (await stale(command=create)).error == "inactive initial assignment"
+    created = await call(command=create)
+    assert created.error is None
+    target = store.flows.get_flow(created.flow_id)
+    assert (target.repo, target.installation_id, target.base_branch) == (
+        source.repo, source.installation_id, source.base_branch,
+    )
+    assert target.task_content == create.task_content
+    other = store.flows.create_flow("other/repo", 1, source.installation_id)
+    rejected = await call(command=SendCodingCommand(flow_id=other.id, instruction="Add tests"))
+    assert rejected.error == "flow_not_found"
+    sent = await call(command=SendCodingCommand(flow_id=target.id, instruction="Add tests"))
+    assert sent.flow_id == target.id
+    initial, followup = store.jobs.list_jobs(target.id)
+    assert initial.kind is JobKind.INITIAL
+    assert followup.kind is JobKind.CODING and followup.payload["instruction"] == "Add tests"

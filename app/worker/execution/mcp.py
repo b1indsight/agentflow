@@ -17,12 +17,20 @@ from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import SecretStr
 
-from app.contracts.protocol.tools import FlowSearchPage, FlowSearchQuery
+from app.contracts.protocol.tools import (
+    CreateFlow,
+    FlowCommand,
+    FlowSearchPage,
+    FlowSearchQuery,
+    SendCodingCommand,
+)
 from app.domain.delivery_models import DeliveryReceipt
 from app.worker.workspace.vcs import VcsExecutionContext, VcsOutcome, verify_pushed_outcome
 
 
 class FlowToolCaller(Protocol):
+    async def flow_command(self, command: FlowCommand) -> int: ...
+
     async def search_flows(self, query: FlowSearchQuery) -> FlowSearchPage: ...
 
     async def call_tool(
@@ -142,6 +150,14 @@ class WorkerMCP:
                 "inputSchema": {"type": "object", "properties": {"message": {"type": "string", "minLength": 1, "maxLength": 4000}},
                                 "required": ["message"], "additionalProperties": False},
             }, {
+                "name": "create_flow",
+                "description": "Queue a new task in this repository on the same base branch. Returns flow_id.",
+                "inputSchema": CreateFlow.model_json_schema(),
+            }, {
+                "name": "send_coding_command",
+                "description": "Queue a coding instruction for an existing Flow in this repository. Returns flow_id.",
+                "inputSchema": SendCodingCommand.model_json_schema(),
+            }, {
                 "name": "search_flows",
                 "description": (
                     "Search task summaries in this assignment's repository. Combine title or ID text "
@@ -158,14 +174,19 @@ class WorkerMCP:
         if method != "tools/call" or not isinstance(params, dict):
             raise ValueError("unknown MCP method or tool")
         arguments = params.get("arguments")
-        if self.allow_open_pr and params.get("name") == "search_flows":
-            query = FlowSearchQuery.model_validate(arguments)
+        name = params.get("name")
+        if self.allow_open_pr and name in ("search_flows", "create_flow", "send_coding_command"):
             try:
-                page = await self.caller.search_flows(query)
+                if name == "search_flows":
+                    page = await self.caller.search_flows(FlowSearchQuery.model_validate(arguments))
+                    data = page.model_dump(mode="json")
+                else:
+                    schema = CreateFlow if name == "create_flow" else SendCodingCommand
+                    data = {"flow_id": await self.caller.flow_command(schema.model_validate(arguments))}
             except (RuntimeError, ConnectionError, TimeoutError) as exc:
                 return {"isError": True, "content": [{"type": "text", "text": str(exc)}]}
-            return {"content": [{"type": "text", "text": page.model_dump_json()}],
-                    "structuredContent": page.model_dump(mode="json")}
+            return {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False)}],
+                    "structuredContent": data}
         pause = params.get("name") == "request_user_input"
         if not pause and (not self.allow_open_pr or params.get("name") != "open_pr"):
             raise ValueError("unknown MCP method or tool")

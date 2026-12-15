@@ -29,6 +29,44 @@ class FlowToolArguments(ExecutionIdentity):
     remote_sha: str
 
 
+class CreateFlow(ProtocolModel):
+    task_content: str = Field(min_length=1, max_length=32768, pattern=r"^[^\x00]*$")
+
+    @model_validator(mode="after")
+    def _validate_task(self) -> CreateFlow:
+        if not self.task_content.strip() or len(self.task_content.encode()) > 32768:
+            raise ValueError("provide a nonblank task of at most 32 KiB")
+        return self
+
+
+class SendCodingCommand(ProtocolModel):
+    flow_id: int = Field(strict=True, gt=0, le=2**63 - 1)
+    instruction: str = Field(min_length=1, max_length=16000, pattern=r"^[^\x00]*$")
+
+    @model_validator(mode="after")
+    def _validate_instruction(self) -> SendCodingCommand:
+        if not self.instruction.strip():
+            raise ValueError("provide a nonblank instruction")
+        return self
+
+
+type FlowCommand = CreateFlow | SendCodingCommand
+
+
+class FlowCommandCall(_ExecutionCall):
+    method: Literal["server.flow_command"]
+    arguments: ExecutionIdentity
+    command: FlowCommand
+
+
+class FlowCommandResult(ToolResult):
+    _outcome_spec = ("flow_id", "error", "flow command requires exactly one outcome")
+
+    method: Literal["server.flow_command"]
+    flow_id: int | None = None
+    error: str | None = None
+
+
 class FlowSearchQuery(ProtocolModel):
     q: str = Field(max_length=2000, pattern=r"^[^\x00]*$")
     limit: int = Field(default=50, strict=True, ge=1, le=50)

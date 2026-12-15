@@ -22,6 +22,7 @@ from app.contracts.protocol.execution import (
     TerminalPayload,
 )
 from app.contracts.protocol.tools import (
+    FlowCommand,
     FlowSearchPage,
     FlowSearchQuery,
     FlowToolArguments,
@@ -71,12 +72,14 @@ class WorkerExecution:
     def __init__(
         self, *, worker_id: str, executor: WorkerExecutor, state: ExecutionState,
         on_change: Callable[[], None] | None = None,
+        command: Callable[[ExecutionIdentity, FlowCommand], Awaitable[int]] | None = None,
         search: Callable[[ExecutionIdentity, FlowSearchQuery], Awaitable[FlowSearchPage]] | None = None,
     ) -> None:
         self.worker_id = worker_id
         self.executor = executor
         self.state = state
         self._on_change = on_change
+        self._command = command
         self._search = search
         self._execution: asyncio.Task[ExecutionResult] | None = None
         self._cancel_requested = False
@@ -274,19 +277,25 @@ class WorkerExecution:
         self.state.acknowledge(accepted.job_id, JobState(accepted.state))
 
     async def search_flows(self, query: FlowSearchQuery) -> FlowSearchPage:
-        """Read through the live initial assignment, without queuing work for recovery."""
+        return await self._live_call(self._search, query)
+
+    async def flow_command(self, command: FlowCommand) -> int:
+        return await self._live_call(self._command, command)
+
+    async def _live_call[Q, R](
+        self, handler: Callable[[ExecutionIdentity, Q], Awaitable[R]] | None, query: Q,
+    ) -> R:
+        """Never replay repository calls across assignments or connections."""
         assignment = self.lease()
-        if assignment is None or not isinstance(assignment.task, CodingTask):
-            raise WorkerProtocolError("Flow search requires an active initial assignment")
-        if self._search is None:
-            raise WorkerProtocolError("Flow search unavailable")
-        identity = ExecutionIdentity(
-            job_id=assignment.job_id, assignment_token=assignment.assignment_token,
-        )
-        page = await self._search(identity, query)
+        if assignment is None or not isinstance(assignment.task, CodingTask) or assignment.task.pr_number is not None:
+            raise WorkerProtocolError("Flow tool requires an active initial assignment")
+        if handler is None:
+            raise WorkerProtocolError("Flow tool unavailable")
+        identity = ExecutionIdentity(job_id=assignment.job_id, assignment_token=assignment.assignment_token)
+        result = await handler(identity, query)
         if self.lease() is not assignment:
-            raise WorkerProtocolError("Flow search assignment ended")
-        return page
+            raise WorkerProtocolError("Flow tool assignment ended")
+        return result
 
     async def call_tool(
         self,

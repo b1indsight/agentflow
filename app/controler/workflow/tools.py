@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+from uuid import UUID
 
 from app.contracts.console import ConsoleFailure
-from app.contracts.protocol.common import result_header
+from app.contracts.protocol.common import ExecutionIdentity, result_header
 from app.contracts.protocol.tools import (
+    CreateFlow,
+    FlowCommandCall,
+    FlowCommandResult,
     FlowSearchCall,
     FlowSearchItem,
     FlowSearchPage,
@@ -14,9 +18,11 @@ from app.contracts.protocol.tools import (
     FlowToolErrorKind,
     FlowToolRequest,
     FlowToolResponse,
+    SendCodingCommand,
 )
+from app.controler.workflow.service import AgentTaskRejected, ControlService, FlowReadOnly
 from app.domain.delivery_models import DeliveryReceipt, OpenedDelivery, PreparedDelivery
-from app.domain.models import DeliveryState, FlowDelivery, JobKind
+from app.domain.models import DeliveryState, Flow, FlowDelivery, JobKind
 from app.github import GitHubApp, GitHubError, GitHubErrorKind
 from app.github import repositories as repo_api
 from app.persistence.assignments import AssignmentStore
@@ -53,22 +59,62 @@ class FlowToolService:
         self.github = github
         self._locks: dict[int, asyncio.Lock] = {}
 
+    @staticmethod
+    def _source(tx: Database, args: ExecutionIdentity, worker_id: str, connection_epoch: str) -> Flow | None:
+        job = JobStore(tx).get_job(args.job_id)
+        flow = (
+            FlowStore(tx).get_flow(job.required_flow_id)
+            if job is not None and job.kind is JobKind.CODING and not job.continues_pr else None
+        )
+        if (
+            job is None or job.started_at is None or job.result_received_at is not None
+            or flow is None or not flow.accepts(JobKind.CODING) or flow.current_attempt_id != job.attempt_id
+            or not AssignmentStore(tx).assignment_active(job.id, worker_id, args.assignment_token, connection_epoch)
+            or StopStore(tx).has_pending(flow.id)
+        ):
+            return None
+        return flow
+
+    def command(self, request: FlowCommandCall, *, worker_id: str, connection_epoch: str) -> FlowCommandResult:
+        """Fence both assignment authorization and the queued work in one transaction."""
+        header = result_header(request.message_id)
+        command = request.command
+        with self.database.transaction() as tx:
+            # Cross-Flow commands can acquire two different workers in opposite order.
+            if isinstance(command, SendCodingCommand):
+                tx.lock_workers()
+            else:
+                tx.lock_worker(worker_id)
+            source = self._source(tx, request.arguments, worker_id, connection_epoch)
+            if source is None:
+                return FlowCommandResult(**header, method=request.method, error="inactive initial assignment")
+            service = ControlService(database=tx)
+            if isinstance(command, CreateFlow):
+                created = service.create_flow(
+                    source.repo, None, source.installation_id, base_branch=source.base_branch,
+                    task_content=command.task_content,
+                )
+                if created is None:
+                    return FlowCommandResult(**header, method=request.method, error="flow_conflict")
+                flow_id = created.id
+            else:
+                flow_id = command.flow_id
+                target = FlowStore(tx).get_flow(flow_id)
+                if target is None or target.repo != source.repo or target.installation_id != source.installation_id:
+                    return FlowCommandResult(**header, method=request.method, error="flow_not_found")
+                try:
+                    service.append_agent_task(flow_id, command.instruction.strip(), str(UUID(request.message_id)))
+                except (AgentTaskRejected, FlowReadOnly) as exc:
+                    return FlowCommandResult(**header, method=request.method, error=str(exc))
+        return FlowCommandResult(**header, method=request.method, flow_id=flow_id)
+
     def search(self, request: FlowSearchCall, *, worker_id: str, connection_epoch: str) -> FlowSearchResult:
         """Resolve scope from the live, started delivery coding job in the same snapshot as its page."""
         args = request.arguments
         header = result_header(request.message_id)
         with self.database.read_snapshot() as tx:
-            job = JobStore(tx).get_job(args.job_id)
-            flow = (
-                FlowStore(tx).get_flow(job.required_flow_id)
-                if job is not None and job.kind is JobKind.CODING and not job.continues_pr else None
-            )
-            if (
-                job is None or job.started_at is None or job.result_received_at is not None
-                or flow is None or not flow.accepts(JobKind.CODING) or flow.current_attempt_id != job.attempt_id
-                or not AssignmentStore(tx).assignment_active(job.id, worker_id, args.assignment_token, connection_epoch)
-                or StopStore(tx).has_pending(flow.id)
-            ):
+            flow = self._source(tx, args, worker_id, connection_epoch)
+            if flow is None:
                 return FlowSearchResult(**header, method=request.method, error="inactive initial assignment")
             try:
                 page = ConsoleStore(tx).flows(repo_scope=flow.repo, q=request.query.q,

@@ -18,7 +18,13 @@ async def test_worker_mcp_http_open_pr_and_lifecycle(tmp_path, monkeypatch):
     async def verify(context):
         return outcome
 
+    commands = []
+
     class Caller:
+        async def flow_command(self, command):
+            commands.append(command.model_dump())
+            return 42
+
         async def search_flows(self, query):
             from app.contracts.protocol.tools import FlowSearchPage
 
@@ -48,7 +54,9 @@ async def test_worker_mcp_http_open_pr_and_lifecycle(tmp_path, monkeypatch):
         })
         assert notified.status_code == 202 and not notified.content
         listed = (await client.post(server.url, headers=headers, json=request)).json()
-        assert {item["name"] for item in listed["result"]["tools"]} == {"open_pr", "request_user_input", "search_flows"}
+        assert {item["name"] for item in listed["result"]["tools"]} == {
+            "open_pr", "request_user_input", "search_flows", "create_flow", "send_coding_command",
+        }
         for _ in range(2):
             search = (await client.post(server.url, headers=headers, json={
                 "jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {
@@ -56,6 +64,22 @@ async def test_worker_mcp_http_open_pr_and_lifecycle(tmp_path, monkeypatch):
                 },
             })).json()
             assert search["result"]["structuredContent"]["counts"] == {"blocked": 0}
+        # Reject attempts to choose a different repository before forwarding a write.
+        invalid = await client.post(server.url, headers=headers, json={
+            "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+            "params": {"name": "create_flow", "arguments": {"task_content": "Fix login", "repo": "other/repo"}},
+        })
+        assert invalid.json()["error"]["code"] == -32602 and not commands
+        for name, args in [
+            ("create_flow", {"task_content": "Fix login"}),
+            ("send_coding_command", {"flow_id": 42, "instruction": "Add tests"}),
+        ]:
+            response = await client.post(server.url, headers=headers, json={
+                "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                "params": {"name": name, "arguments": args},
+            })
+            assert response.json()["result"]["structuredContent"] == {"flow_id": 42}
+            assert commands[-1] == args
         assert server.last_result is None
         called = (await client.post(server.url, headers=headers, json={
             "jsonrpc": "2.0", "id": 2, "method": "tools/call",

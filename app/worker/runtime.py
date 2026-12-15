@@ -41,6 +41,9 @@ from app.contracts.protocol.execution import (
 from app.contracts.protocol.messages import ServerMessageUnion, WorkerMessage, WorkerMessageUnion
 from app.contracts.protocol.queries import FileRegister, FileRegistered
 from app.contracts.protocol.tools import (
+    FlowCommand,
+    FlowCommandCall,
+    FlowCommandResult,
     FlowSearchCall,
     FlowSearchPage,
     FlowSearchQuery,
@@ -302,7 +305,7 @@ class WorkerRuntime:
         )
         return WorkerExecution(
             worker_id=self.worker_id, executor=executor, state=state,
-            on_change=self.notify, search=self._search_flows,
+            on_change=self.notify, search=self._search_flows, command=self._flow_command,
         )
 
     def lookup_execution(self, job_id: int, token: str | None = None) -> WorkerExecution | None:
@@ -451,7 +454,7 @@ class WorkerRuntime:
 
     async def _request_server[R: ToolResult](
         self,
-        call: RenewPushCredential | FlowSearchCall | FileRegister,
+        call: RenewPushCredential | FlowCommandCall | FlowSearchCall | FileRegister,
         reply_type: type[R],
         *,
         timeout: float,
@@ -493,18 +496,30 @@ class WorkerRuntime:
         call = FlowSearchCall(
             **call_header(), method="server.search_flows", arguments=identity, query=query,
         )
-        try:
-            response = await self._request_server(call, FlowSearchResult, timeout=10.0)
-        except TimeoutError:
-            raise WorkerProtocolError("Flow search timed out") from None
-        except SessionClosed:
-            raise WorkerProtocolError("Flow search unavailable") from None
-        except ReplyRejected:
-            raise WorkerProtocolError("Invalid Flow search response") from None
-        if response.error is not None:
-            raise WorkerProtocolError(response.error)
+        response = await self._flow_request(call, FlowSearchResult)
         assert response.page is not None
         return response.page
+
+    async def _flow_command(self, identity: ExecutionIdentity, command: FlowCommand) -> int:
+        call = FlowCommandCall(**call_header(), method="server.flow_command", arguments=identity, command=command)
+        response = await self._flow_request(call, FlowCommandResult)
+        assert response.flow_id is not None
+        return response.flow_id
+
+    async def _flow_request[R: (FlowSearchResult, FlowCommandResult)](
+        self, call: FlowSearchCall | FlowCommandCall, reply_type: type[R],
+    ) -> R:
+        try:
+            response = await self._request_server(call, reply_type, timeout=10.0)
+        except TimeoutError:
+            raise WorkerProtocolError("Flow tool timed out") from None
+        except SessionClosed:
+            raise WorkerProtocolError("Flow tool unavailable") from None
+        except ReplyRejected:
+            raise WorkerProtocolError("Invalid Flow tool response") from None
+        if response.error is not None:
+            raise WorkerProtocolError(response.error)
+        return response
 
     async def register_file(
         self, source: Path | str, backend: str | None = None, *, session_id: str | None = None,
