@@ -1,9 +1,10 @@
 import { useMemo, useRef, useState } from "react";
-import Markdown from "react-markdown";
+import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { createPortal } from "react-dom";
 import { CodeXml, Download, Eye, RefreshCw } from "lucide-react";
-import { markdownComponents } from "./activity";
+import { markdownComponents, MarkdownPre } from "./activity";
+import { MermaidPreview } from "./MermaidPreview";
 import { ApiError } from "./api";
 import { Button } from "./components/ui/button";
 import { readFile, type FilePreview } from "./files";
@@ -141,7 +142,7 @@ function HtmlPreview({ text }: { text: string }) {
   );
 }
 
-type PreviewFormat = "html" | "svg" | "markdown";
+type PreviewFormat = "html" | "svg" | "markdown" | "mermaid";
 
 function previewFormat(filename: string | null): PreviewFormat | undefined {
   switch (filename?.match(/\.([^.]+)$/)?.[1].toLowerCase()) {
@@ -153,8 +154,18 @@ function previewFormat(filename: string | null): PreviewFormat | undefined {
     case "md":
     case "markdown":
       return "markdown";
+    case "mmd":
+    case "mermaid":
+      return "mermaid";
   }
 }
+
+const fileMarkdown: Components = {
+  ...markdownComponents,
+  pre: (props) => <MarkdownPre {...props} Mermaid={MermaidPreview} />,
+  a: ({ children }) => <span>{children}</span>,
+  img: ({ alt }) => <span>{alt}</span>,
+};
 
 function TextPreview({
   format,
@@ -174,17 +185,15 @@ function TextPreview({
           src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(text)}`}
         />
       );
+    case "mermaid":
+      return <MermaidPreview text={text} />;
     case "markdown":
       return (
         <div className="markdown-body file-markdown">
           <Markdown
             remarkPlugins={[remarkGfm]}
             skipHtml
-            components={{
-              ...markdownComponents,
-              a: ({ children }) => <span>{children}</span>,
-              img: ({ alt }) => <span>{alt}</span>,
-            }}
+            components={fileMarkdown}
           >
             {text}
           </Markdown>
