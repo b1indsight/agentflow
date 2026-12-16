@@ -15,10 +15,20 @@ from pydantic import SecretStr
 from app.contracts.input_images import decode_image, image_ref
 from app.domain.models import CodingExecutionContext, PushCapability
 from app.worker.errors import VcsVerificationError
-from app.worker.workspace.inventory import validate_repository
 
 # A resumed session may echo a previous turn's token. Keep exact redactions in task memory only.
 push_redactions: ContextVar[set[SecretStr] | None] = ContextVar("push_redactions", default=None)
+
+
+def validate_repository(repository: str) -> tuple[str, str]:
+    """Accept only an unambiguous GitHub owner/repository, never a path or URL."""
+    parts = repository.split("/")
+    if (len(parts) != 2 or any(
+        not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", part)
+        or part in {".", ".."} or "--flow-" in part for part in parts
+    )):
+        raise VcsVerificationError("binding", "invalid repository identity")
+    return parts[0], parts[1]
 
 
 def credential_values(environment: Mapping[str, str]) -> tuple[str, ...]:

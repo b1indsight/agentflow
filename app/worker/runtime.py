@@ -77,10 +77,9 @@ from app.worker.transport.business import WorkerBusinessCallbacks
 from app.worker.transport.inference import InferenceProtocolError, WorkerInferenceCallbacks
 from app.worker.transport.state import WorkerStateCallbacks, control_ack
 from app.worker.workspace.credentials import push_redactions
-from app.worker.workspace.inventory import WorkspaceOwnershipError, assigned_slot
 from app.worker.workspace.skill import SkillService
 from app.worker.workspace.vcs import VcsVerificationError
-from app.worker.workspace.workspaces import RepositoryWorkspaces
+from app.worker.workspace.workspaces import RepositoryWorkspaces, WorkspaceOwnershipError
 
 HISTORY_TIMEOUT = 25.0  # Leave time for the reply within the controller's 30-second budget.
 
@@ -350,15 +349,16 @@ class WorkerRuntime:
                     raise WorkerProtocolError("repeated assignment changed its execution target")
                 return execution
         try:
-            slot = assigned_slot(self.workspaces.inventory(), assignment.binding,
-                                 initial=isinstance(assignment.task, WorkspaceInitTask))
+            workspace = self.workspaces.for_assignment(
+                assignment.binding, initial=isinstance(assignment.task, WorkspaceInitTask),
+            )
         except WorkspaceOwnershipError as error:
             raise WorkerProtocolError("assignment workspace is unavailable or has a stale generation") from error
         for other in self.executions.values():
             record = other.state.load()
             if (other is not execution and record is not None
                     and record.workspace is not None
-                    and record.workspace.workspace == slot.workspace
+                    and record.workspace.workspace == workspace.id
                     and other.may_modify_workspace()):
                 raise WorkerProtocolError("workspace has another live or unknown execution")
         if execution is None:

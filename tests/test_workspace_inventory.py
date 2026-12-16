@@ -155,9 +155,9 @@ async def test_restart_retains_fence_until_newer_claim(tmp_path, overflow):
     assert next(i for i in restarted.inventory()
                 if i.workspace == target.workspace) == reported
     # A pre-v53 release receipt fences the old generation even with a valid baseline.
-    slot = restarted._owned(binding)
-    slot.release_job_id, slot.release_assignment_token = 1, "released"
-    restarted._write_slots(slot)
+    restarted._save(restarted._owned(binding).model_copy(update={
+        "release_job_id": 1, "release_assignment_token": "released",
+    }))
     with pytest.raises(VcsVerificationError, match="not ready"):
         await restarted.get(binding)
     with pytest.raises(VcsVerificationError, match="released"):

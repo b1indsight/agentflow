@@ -305,3 +305,9 @@ Runtime 负责执行授权、取消和等待旧执行器退出，包括等待异
 修订 007 后，Runtime 与初始化逻辑分别判断仓库和代次，编码结束后又从日志打开一次工作区。按修订 006 的完整绑定约定，派发消息统一生成 `WorkspaceBinding`，接单和初始化共用库存匹配规则。接单仍在写日志前检查位置和旧执行器，INITIAL 在仓库锁内按最新清单复核。
 
 [执行器](../../app/worker/execution/executor.py#L176-L240)统一取得工作区并记录绑定，ASK 和 CODING 接收已准备好的对象。结果查询复用编码时取得的对象。独立差异请求仍按自身携带的绑定获取工作区。[交接与恢复说明](../feature-walkthroughs/recovery.md#合并后如何回收工作区)列出接单拒绝、差异读取和换代时的行为。对外接口和通信格式保持不变。
+
+### 009 工作区直接承担单个位置的状态与操作
+
+修订 008 仍让 Runtime 遍历上报库存，单个工作区的状态和操作分属两个类型。本次移除 `WorkspaceSlot` 和 `assigned_slot()`。[`RepositoryWorkspaces`](../architecture/roadmap.md) 直接管理 `Workspace` 集合，负责注册、查找、跨位置交接和持久化。`Workspace` 保存自身状态并准备目录。SQLite 键、序列化字段和通信格式保持兼容。
+
+[接单示例](../../tests/test_workspace_handoff.py#L28-L63)中，未登记的位置和要求换代的 CODING 都会被拒绝，SQLite 中查不到新任务日志。合法的新一代 INITIAL 通过 `for_assignment` 取得已登记的位置，Runtime 只需确认其他执行器已经退出。此时接单日志记录新代次，库存尚未改变。发送 Started 后，执行器才通过 `await workspaces.get(binding)` 取得可用目录。这样接单不需要自行判断库存，也不会提前清理旧目录。见[交接与中断恢复](../feature-walkthroughs/recovery.md#合并后如何回收工作区)。

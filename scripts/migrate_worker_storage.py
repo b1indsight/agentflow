@@ -95,8 +95,8 @@ def _import_kv(db: sqlite3.Connection, root: Path) -> None:
         values[POOL_ROOT] = json.dumps(manifest.root_identity)
         if manifest.inference is not None:
             values[INFERENCE] = manifest.inference.model_dump_json()
-        for slot in manifest.slots:
-            values[SLOTS + slot.workspace] = slot.model_dump_json()
+        for workspace in manifest.workspaces:
+            values[SLOTS + workspace.id] = workspace.model_dump_json()
 
     inference = root / "inference"
     if inference.is_symlink() or (inference.exists() and not inference.is_dir()):

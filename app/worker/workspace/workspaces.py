@@ -1,7 +1,7 @@
 """Worker-owned directories; the controller assigns generations and the runtime fences writers.
 
 The runtime holds WorkerRootLock and proves the previous executor has stopped before accepting
-a newer allocation. Filesystem failures are operation results, never persistent slot states.
+a newer allocation. Filesystem failures are operation results, never persistent failure states.
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ from uuid import uuid4
 
 from app.contracts.protocol.workspace import ProvisionError
 from app.domain.branches import validate_base_branch
-from app.domain.models import PushCapability, WorkspaceBinding, WorkspaceDiff, WorkspaceInventory
+from app.domain.models import PushCapability, WorkspaceBinding, WorkspaceInventory
 from app.worker.state.database import (
     INFERENCE,
     POOL_ROOT,
@@ -28,28 +28,16 @@ from app.worker.state.database import (
     sync_directory,
     transaction,
 )
-from app.worker.workspace.git_identity import configure_git_identity
-from app.worker.workspace.inventory import (
-    InferenceWorkspace,
-    WorkspaceManifest,
-    WorkspaceOwnershipError,
-    WorkspaceSlot,
-    assigned_slot,
-    validate_repository,
-)
+from app.worker.workspace.credentials import validate_repository
+from app.worker.workspace.inventory import InferenceWorkspace, WorkspaceManifest
 from app.worker.workspace.skill import SkillService
 from app.worker.workspace.vcs import (
     VcsVerificationError,
-    _required_stdout,
-    align_repository,
-    clean_repository,
     ensure_seed,
     filesystem_operation,
-    require_idle_repository,
     require_repository,
-    worktree_registered,
 )
-from app.worker.workspace.workspace_diff import workspace_diff
+from app.worker.workspace.workspace import Workspace, WorkspaceOwnershipError
 
 
 class RepositoryProvisionError(VcsVerificationError):
@@ -135,25 +123,25 @@ class RepositoryWorkspaces:
         try:
             root_identity = json.loads(rows.pop(POOL_ROOT))
             inference = rows.pop(INFERENCE, None)
-            slots = []
+            workspaces = []
             for key, raw in rows.items():
-                slot = WorkspaceSlot.model_validate_json(raw)
-                if key != SLOTS + slot.workspace:
-                    raise ValueError("slot identity differs from its key")
-                slots.append(slot)
+                workspace = Workspace.model_validate_json(raw)
+                if key != SLOTS + workspace.id:
+                    raise ValueError("workspace identity differs from its key")
+                workspaces.append(workspace)
             if owner is None:
                 raise ValueError("missing worker identity")
             manifest = WorkspaceManifest(
-                worker_id=owner[0], root_identity=root_identity, slots=slots,
+                worker_id=owner[0], root_identity=root_identity, slots=workspaces,
                 inference=InferenceWorkspace.model_validate_json(inference) if inference is not None else None,
             )
         except (KeyError, ValueError) as error:
             raise VcsVerificationError("workspace", "invalid workspace manifest") from error
         return manifest.validate_owner(self.worker_id)
 
-    def _write_slots(self, *slots: WorkspaceSlot) -> None:
+    def _save(self, *workspaces: Workspace) -> None:
         with transaction(self.root, write=True) as db:
-            KeyValue.set_many(db, {SLOTS + slot.workspace: slot.model_dump_json() for slot in slots})
+            KeyValue.set_many(db, {SLOTS + workspace.id: workspace.model_dump_json() for workspace in workspaces})
 
     def _directory_identity(self, path: Path) -> tuple[int, int]:
         # A restored volume has new inodes. Pin each directory only for this runtime.
@@ -204,11 +192,11 @@ class RepositoryWorkspaces:
     def inference_path(self) -> Path:
         return self._verify_inference(self._load())
 
-    def _verify_slot(self, slot: WorkspaceSlot) -> Path:
-        path = self._managed(Path(slot.relative_path))
+    def _directory(self, workspace: Workspace) -> Path:
+        path = self._managed(Path(workspace.relative_path))
         if not path.exists():
             raise VcsVerificationError("workspace", "repository workspace is missing")
-        if slot.directory_identity is None:
+        if workspace.directory_identity is None:
             raise VcsVerificationError("workspace", "workspace directory identity is missing")
         self._directory_identity(path)
         return path
@@ -224,24 +212,25 @@ class RepositoryWorkspaces:
         assert manifest.inference is not None
         items = [WorkspaceInventory(workspace=manifest.inference.workspace, repository=None,
                                     generation=1, flow_id=None)]
-        for slot in manifest.slots:
-            if slot.directory_identity is None and slot.flow_id is None:
+        for workspace in manifest.workspaces:
+            if not workspace.registered:
                 continue
-            items.append(slot.inventory_item())
+            items.append(workspace.inventory_item())
         return tuple(items)
 
-    def _materialize(self, slot: WorkspaceSlot) -> None:
+    def _materialize(self, workspace: Workspace) -> Workspace:
         """Create only an explicitly unmaterialized location, never adopt existing contents."""
-        if slot.directory_identity is not None:
-            self._verify_slot(slot)
-            return
-        path = self._managed(Path(slot.relative_path))
+        if workspace.directory_identity is not None:
+            self._directory(workspace)
+            return workspace
+        path = self._managed(Path(workspace.relative_path))
         if path.exists():
             raise VcsVerificationError("workspace", "unregistered workspace unexpectedly exists")
         path.mkdir(parents=True, mode=0o700)
         self._opened_directories.pop(path, None)
-        slot.directory_identity = self._directory_identity(path)
+        identity = self._directory_identity(path)
         sync_directory(path.parent)
+        return workspace.model_copy(update={"directory_identity": identity})
 
     async def provision(self, repository: str) -> None:
         """Register empty concrete directories up to this repository's configured quota."""
@@ -254,8 +243,8 @@ class RepositoryWorkspaces:
         # Shared root/manifest failures remain fatal. Only this repository's operations
         # below may become an ordinary capacity result on the shared connection.
         self._managed(Path("workspaces"))
-        slots = [s for s in manifest.slots if s.repository == repository]
-        known = {s.workspace for s in slots}
+        registered = [w for w in manifest.workspaces if w.repository == repository]
+        known = {w.id for w in registered}
         try:
             directory = self._managed(Path("workspaces", owner, name))
             if directory.exists() and any(p.name not in known for p in directory.iterdir()):
@@ -264,53 +253,70 @@ class RepositoryWorkspaces:
             raise RepositoryProvisionError(ProvisionError.WORKSPACE_CONFLICT, str(error)) from error
         except OSError as error:
             raise RepositoryProvisionError(ProvisionError.FILESYSTEM_ERROR, "repository directory unavailable") from error
-        # Failed creation reserves its ID, not a permanent failure state or an extra slot.
+        # Failed creation reserves its ID, not a permanent failure state or an extra workspace.
         # No awaits in this transaction: concurrent demands cannot over-provision.
-        for index in range(max(len(slots), self.limit)):
-            if index == len(slots):
-                slot_id = uuid4().hex
-                slot = WorkspaceSlot(
-                    workspace=slot_id, repository=repository, generation=1,
-                    relative_path=str(Path("workspaces", owner, name, slot_id)),
-                    kind="worktree" if any(s.kind == "copy" for s in slots) else "copy",
+        for index in range(max(len(registered), self.limit)):
+            if index == len(registered):
+                workspace_id = uuid4().hex
+                workspace = Workspace(
+                    workspace=workspace_id, repository=repository, generation=1,
+                    relative_path=str(Path("workspaces", owner, name, workspace_id)),
+                    kind="worktree" if any(w.kind == "copy" for w in registered) else "copy",
                 )
-                slots.append(slot)
-                self._write_slots(slot)
+                registered.append(workspace)
+                self._save(workspace)
             else:
-                slot = slots[index]
-            if slot.flow_id is not None:
+                workspace = registered[index]
+            if workspace.flow_id is not None:
                 continue
             try:
-                self._materialize(slot)
+                workspace = self._materialize(workspace)
             except VcsVerificationError as error:
                 raise RepositoryProvisionError(ProvisionError.WORKSPACE_CONFLICT, str(error)) from error
             except OSError as error:
                 raise RepositoryProvisionError(ProvisionError.FILESYSTEM_ERROR, "workspace creation failed") from error
-            self._write_slots(slot)
+            self._save(workspace)
 
     def _registered_paths(self) -> Iterator[Path]:
         manifest = self._load()
         yield self._verify_inference(manifest)
-        for slot in manifest.slots:
-            if slot.directory_identity is not None or self._managed(Path(slot.relative_path)).exists():
-                yield self._verify_slot(slot)
+        for workspace in manifest.workspaces:
+            if workspace.directory_identity is not None or self._managed(Path(workspace.relative_path)).exists():
+                yield self._directory(workspace)
 
-    def _owned(self, binding: WorkspaceBinding) -> WorkspaceSlot:
-        for slot in self._load().slots:
-            if slot.workspace == binding.workspace and slot.binding == binding:
-                return slot
+    def for_assignment(self, target: WorkspaceBinding, *, initial: bool) -> Workspace:
+        """Resolve the registered location before receipt, without opening or altering the checkout."""
+        manifest = self._load()
+        self._verify_inference(manifest)
+        workspace = next((w for w in manifest.workspaces if w.id == target.workspace), None)
+        if (workspace is None or workspace.repository != target.repository
+                or not workspace.registered
+                or target.generation < workspace.generation
+                or (target.generation > workspace.generation and not initial)):
+            raise WorkspaceOwnershipError("workspace", "assigned workspace identity or generation mismatch")
+        if target.generation == workspace.generation:
+            if workspace.flow_id not in {None, target.flow_id}:
+                raise WorkspaceOwnershipError("workspace", "assigned workspace is still bound")
+            if workspace.release_job_id is not None:
+                raise WorkspaceOwnershipError("workspace", "assigned workspace was released")
+        return workspace
+
+    def _owned(self, binding: WorkspaceBinding) -> Workspace:
+        for workspace in self._load().workspaces:
+            if workspace.id == binding.workspace and workspace._matches(binding):
+                return workspace
         raise WorkspaceOwnershipError("workspace", "workspace ownership or allocation generation mismatch")
 
-    def _resolve(self, binding: WorkspaceBinding) -> tuple[WorkspaceSlot, Path]:
-        slot = self._owned(binding)
-        return slot, self._verify_slot(slot)
+    def _current_path(self, workspace: Workspace) -> Path:
+        current = self._owned(workspace.binding)
+        if current.preparing or current.release_job_id is not None or current.revision != workspace.revision:
+            raise VcsVerificationError("workspace", "workspace is not ready")
+        return self._directory(current)
 
     async def _discard_partial_copy(self, binding: WorkspaceBinding) -> None:
-        _, path = self._resolve(binding)
+        path = self._directory(self._owned(binding))
         await filesystem_operation(shutil.rmtree, path)
-        slot = self._owned(binding)
-        slot.directory_identity = None
-        self._write_slots(slot)
+        self._save(self._owned(binding).model_copy(update={"directory_identity": None}))
 
     def _repository_lock(self, repository: str) -> asyncio.Lock:
         return self._repository_locks.setdefault(repository, asyncio.Lock())
@@ -325,9 +331,9 @@ class RepositoryWorkspaces:
         initial = self._initial.get(task) if task is not None else None
         if initial is not None:
             await self._initialize(binding, initial)
-        workspace = Workspace(self, binding)
-        workspace._checkout()
-        return workspace
+        workspace = self._owned(binding)
+        require_repository(self._directory(workspace))
+        return workspace._open(self._current_path, self._repository_lock(binding.repository))
 
     async def _initialize(self, target: WorkspaceBinding, initial: _Initialization) -> None:
         base_branch, remote = initial.base_branch, initial.remote
@@ -341,32 +347,32 @@ class RepositoryWorkspaces:
         # Serialize seed refreshes and preparation, without blocking other repositories.
         async with self._repository_lock(target.repository):
             initial.authorize(target)
-            slot = assigned_slot(self._load().slots, target, initial=True)
-            if target.generation == slot.generation and slot.release_job_id is not None:
-                raise WorkspaceOwnershipError("workspace", "assigned workspace was released")
-            if slot.binding == target and slot.baseline is not None:
-                if not slot.preparing:
+            workspace = self.for_assignment(target, initial=True)
+            same = workspace._matches(target)
+            if same and workspace.revision is not None:
+                if not workspace.preparing:
                     return
-                require_repository(self._verify_slot(slot))
+                require_repository(self._directory(workspace))
             else:
-                # Pre-marker records cannot prove a populated checkout was never handed out.
-                if (slot.binding == target and not slot.preparing and slot.directory_identity is not None
-                        and any(self._verify_slot(slot).iterdir())):
+                # Pre-marker records cannot prove the checkout was never handed out.
+                if (same and not workspace.preparing and workspace.directory_identity is not None
+                        and any(self._directory(workspace).iterdir())):
                     raise VcsVerificationError("workspace", "existing workspace has no allocation baseline")
                 await self._align(target, initial, self._managed(Path("repos", owner, name)))
 
         # First sync can take minutes. Keep sibling checkouts usable while waiting for it.
         async with initial.skills.acquire() as checkout, self._repository_lock(target.repository):
             initial.authorize(target)
-            slot, path = self._resolve(target)
-            if not slot.preparing:
+            workspace = self._owned(target)
+            path = self._directory(workspace)
+            if not workspace.preparing:
                 return
             require_repository(path)
             initial.skills.install_always_on(target.workspace, path, checkout)
-            slot, path = self._resolve(target)
+            workspace = self._owned(target)
+            path = self._directory(workspace)
             require_repository(path)
-            slot.preparing = False
-            self._write_slots(slot)
+            self._save(workspace.model_copy(update={"preparing": False}))
 
     async def _align(self, target: WorkspaceBinding, initial: _Initialization, seed: Path) -> None:
         seed.parent.mkdir(parents=True, exist_ok=True)
@@ -375,104 +381,18 @@ class RepositoryWorkspaces:
         initial.authorize(target)
         # Other repositories may have updated the shared manifest while fetching.
         manifest = self._load()
-        slot = next(s for s in manifest.slots if s.workspace == target.workspace)
-        changed = [slot]
-        for previous in manifest.slots:
-            if previous.workspace != target.workspace and previous.flow_id == target.flow_id:
-                # Runtime has joined/validated this Flow before accepting its new INITIAL.
-                previous.flow_id = None
-                previous.preparing = False
-                changed.append(previous)
-        if target.generation > slot.generation:
-            slot.release_job_id = slot.release_assignment_token = None
-        slot.flow_id, slot.generation, slot.baseline = target.flow_id, target.generation, None
-        slot.preparing = True
-        self._write_slots(*changed)
-        if slot.directory_identity is None:
-            self._materialize(slot)
-            self._write_slots(slot)
-        initial.skills.clear(target.workspace, self._verify_slot(slot))
-        await self._prepare(target, seed, revision)
+        workspace = next(w for w in manifest.workspaces if w.id == target.workspace)._begin(target)
+        # A Flow can move to a different location. Persist both sides in the same transaction.
+        previous = [w.model_copy(update={"flow_id": None, "preparing": False})
+                    for w in manifest.workspaces if w.id != target.workspace and w.flow_id == target.flow_id]
+        self._save(workspace, *previous)
+        if workspace.directory_identity is None:
+            workspace = self._materialize(workspace)
+            self._save(workspace)
+        path = self._directory(workspace)
+        initial.skills.clear(target.workspace, path)
+        await workspace._prepare(path, seed, revision, lambda: self._discard_partial_copy(target))
         initial.authorize(target)
-        slot, path = self._resolve(target)
-        require_repository(path)
-        slot.baseline = revision
-        self._write_slots(slot)
-
-    async def _prepare(self, binding: WorkspaceBinding, seed: Path, revision: str) -> None:
-        """Only called under the repository lock, before recording the baseline."""
-        slot, path = self._resolve(binding)
-        empty = not any(path.iterdir())
-        if slot.kind == "copy":
-            copying = False
-            try:
-                if empty:
-                    await require_idle_repository(seed)
-                    if (seed / ".git").is_file():
-                        raise VcsVerificationError("workspace", "linked seed cannot be fully copied")
-                    copying = True
-                    await filesystem_operation(shutil.copytree, seed, path,
-                                               symlinks=True, dirs_exist_ok=True)
-                    copying = False
-                if (path / ".git").is_file():
-                    raise VcsVerificationError("workspace", "full copy has external Git metadata")
-                await clean_repository(path)
-                await align_repository(path, seed, revision)
-            except BaseException:
-                if copying:
-                    await self._discard_partial_copy(binding)
-                raise
-        else:
-            if not (seed / ".git").is_dir():
-                raise VcsVerificationError("workspace", "overflow requires a standalone Git seed")
-            if empty:
-                await _required_stdout("workspace", "git", "worktree", "add", "--detach",
-                                       str(path), revision, cwd=seed)
-            else:
-                await self._verify_worktree(path, seed)
-                await clean_repository(path)
-                await _required_stdout("workspace", "git", "checkout", "--no-overwrite-ignore",
-                                       "--detach", revision, cwd=path)
-
-    async def _verify_worktree(self, path: Path, seed: Path) -> None:
-        common = await _required_stdout(
-            "workspace", "git", "rev-parse", "--path-format=absolute", "--git-common-dir", cwd=path,
-        )
-        if Path(common) != seed / ".git" or not await worktree_registered(seed, path):
-            raise VcsVerificationError("workspace", "worktree ownership does not match seed")
-
-
-class Workspace:
-    """Operations for one allocation. A reused directory must never authorize an old binding."""
-
-    def __init__(self, pool: RepositoryWorkspaces, binding: WorkspaceBinding) -> None:
-        self._pool = pool
-        self._binding = binding
-
-    @property
-    def binding(self) -> WorkspaceBinding:
-        return self._binding
-
-    def _checkout(self) -> tuple[Path, str]:
-        slot, path = self._pool._resolve(self.binding)
-        if slot.preparing or slot.baseline is None or slot.release_job_id is not None:
-            raise VcsVerificationError("workspace", "workspace is not ready")
-        require_repository(path)
-        return path, slot.baseline
-
-    @property
-    def path(self) -> Path:
-        return self._checkout()[0]
-
-    @property
-    def baseline(self) -> str:
-        return self._checkout()[1]
-
-    async def diff(self, *, previous: bool = False) -> tuple[WorkspaceDiff, bytearray]:
-        async with self._pool._repository_lock(self.binding.repository):
-            path, baseline = self._checkout()
-            return await workspace_diff(path, baseline, previous=previous)
-
-    async def configure_git_identity(self, bot_login: str, bot_user_id: int) -> None:
-        async with self._pool._repository_lock(self.binding.repository):
-            await configure_git_identity(self.path, bot_login, bot_user_id)
+        workspace = self._owned(target)
+        require_repository(self._directory(workspace))
+        self._save(workspace.model_copy(update={"revision": revision}))

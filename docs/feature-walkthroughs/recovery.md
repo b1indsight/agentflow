@@ -28,11 +28,11 @@
 - 控制端释放了旧绑定，下一代 INITIAL 领取原位置。Worker 在准备目录时清除旧修改，保留与新基线无冲突的忽略缓存。相邻位置仍可继续执行。[停止与复用测试](../../tests/test_archive_worker_recovery.py#L153-L192)核对原目录和相邻任务。
 - Flow 已移到另一个位置。迟到的 ASK 或 CODING 仍携带原目标，打开失败，agent 不会启动。[迟到任务测试](../../tests/test_worker_executor.py#L588-L613)核对错误、工作区清单和新目录里的草稿。
 
-**校验发生在什么时候？** 如果发来一个未登记的位置，或试图用 CODING 切到更高代次，Worker 会在[接单落盘前拒绝](../../tests/test_workspace_handoff.py#L27-L35)。已获准接单的 INITIAL 获取仓库锁后会用同一规则核对当前库存。任务只打开一次工作区，哪怕[编码结果校验失败](../../tests/test_worker_executor.py#L155-L182)，附带的差异仍来自原对象。查询失败会省略差异，保留编码结果。
+**接单时会清理目录吗？** 不会。[工作区管理类](../../app/worker/workspace/workspaces.py#L287-L302) 根据派发的绑定查找已登记的工作区。位置未知或 CODING 请求更高代次时，Worker 会在[写入接单日志前拒绝](../../tests/test_workspace_handoff.py#L28-L37)。即使新一代 INITIAL 已接单，[原库存和目录仍保留](../../tests/test_workspace_handoff.py#L39-L63)。任务启动后，INITIAL 才能在仓库锁内按最新库存确认目标并准备目录。任务只打开一次工作区，哪怕[编码结果校验失败](../../tests/test_worker_executor.py#L155-L182)，附带的差异仍来自原对象。查询失败会省略差异，保留编码结果。
 
-**旧对象还在等锁时发生换代怎么办？** 假设差异查询已打开第 6 代工作区，但第 7 代 INITIAL 先取得仓库锁并完成交接。旧对象拿到锁后会[再次核对绑定](../../app/worker/workspace/workspaces.py#L456-L478)，[查询返回 `workspace_unavailable`](../../app/worker/transport/business.py#L130-L141)。旧对象也无法更改新目录的 Git 身份和 Skill 链接。已取出的路径无法自行失效，因此原执行退出检查仍是交接的前提。见[两种目录的交接测试](../../tests/test_worker_workspaces.py#L394-L443)。
+**旧对象还在等锁时发生换代怎么办？** 假设差异查询已打开第 6 代工作区，但第 7 代 INITIAL 先取得仓库锁并完成交接。旧对象拿到锁后会[再次核对绑定](../../app/worker/workspace/workspace.py#L125-L153)，[查询返回 `workspace_unavailable`](../../app/worker/transport/business.py#L130-L141)。旧对象也无法更改新目录的 Git 身份和 Skill 链接。已取出的路径无法自行失效，因此原执行退出检查仍是交接的前提。见[两种目录的交接测试](../../tests/test_worker_workspaces.py#L394-L443)。
 
-**INITIAL 中断后，从哪里重试？** Worker 在 SQLite 的[槽位记录](../../app/worker/workspace/inventory.py#L13-L31)里保存 `preparing` 和 `baseline`。同代次的 ASK、CODING 和差异查询在准备完成前都拿不到工作区。只有[已获授权的 INITIAL](../../app/worker/workspace/workspaces.py#L332-L400) 能继续准备。
+**INITIAL 中断后，从哪里重试？** Worker 在 SQLite 的[工作区记录](../../app/worker/workspace/workspace.py#L32-L48)里保存 `preparing` 和 `baseline`。同代次的 ASK、CODING 和差异查询在准备完成前都拿不到工作区。只有[已获授权的 INITIAL](../../app/worker/workspace/workspaces.py#L338-L398) 能继续准备。
 
 | 重启前最后一次成功写入 | 同一绑定再次执行 INITIAL |
 |---|---|

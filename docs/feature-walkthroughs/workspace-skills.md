@@ -16,7 +16,7 @@
 
 **谁来保证选择和安装用的是同一份快照？** Worker 共享的 [`SkillService`](../../app/worker/workspace/skill.py#L159-L195) 管理后台同步、固定引用和安装记录。每次 ASK 都有独立的 [`WorkspaceSkills`](../../app/worker/workspace/skill.py#L308-L339) 保存本次候选所属的快照。
 
-1. [INITIAL](../../app/worker/workspace/workspaces.py#L334-L406) 在复用目录前通过服务清除上一轮登记的链接和引用。仓库对齐后，Worker 在仓库锁外等待首次同步，[同仓库的其他工作区仍可查询差异](../../tests/test_worker_workspaces.py#L557-L593)。回到锁内复核分配后安装常驻项，跳过项目已有的同名项，将快照提交号写入 SQLite。没有配置来源时跳过安装。
+1. [INITIAL](../../app/worker/workspace/workspaces.py#L338-L398) 在复用目录前通过服务清除上一轮登记的链接和引用。仓库对齐后，Worker 在仓库锁外等待首次同步，[同仓库的其他工作区仍可查询差异](../../tests/test_worker_workspaces.py#L557-L593)。回到锁内复核分配后安装常驻项，跳过项目已有的同名项，将快照提交号写入 SQLite。没有配置来源时跳过安装。
 2. [控制端排入 ASK](../../app/controler/workflow/attempts.py#L61-L91)，[下发工具模型设置](../../app/controler/workflow/coordinator.py#L199-L241)。[执行器](../../app/worker/execution/executor.py#L237-L305)列出可选项，已有分支且没有候选时跳过模型调用。只读回合结束后，执行器检查目录洁净、Git `HEAD` 和 jj `@` 未移动，并核对所选名称。
 3. 链接前，`WorkspaceSkills` 再次比较候选来源和当前固定的提交号。即使工作区仍属同一次分配，快照已换时也会[拒绝迟到的选择并保留新链接](../../tests/test_workspace_skills.py#L93-L113)。正常重试只替换可选链接，保留常驻项。[CODING](../../app/worker/execution/executor.py#L331-L359) 直接使用已经安装的目录。
 

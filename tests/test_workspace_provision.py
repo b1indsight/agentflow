@@ -204,7 +204,7 @@ async def test_global_state_failures_are_not_repository_results(tmp_path, monkey
         expected = VcsVerificationError
     else:
         expected = OSError if failure == "write" else TypeError
-        monkeypatch.setattr(pool, "_write_slots", Mock(side_effect=expected("global failure")))
+        monkeypatch.setattr(pool, "_save", Mock(side_effect=expected("global failure")))
     with pytest.raises(expected) as raised:
         await pool.provision("owner/repo")
     assert not isinstance(raised.value, RepositoryProvisionError)

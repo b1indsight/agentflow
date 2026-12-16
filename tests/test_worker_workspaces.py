@@ -462,7 +462,7 @@ async def test_interrupted_cleanup_retries_before_handing_out_the_new_generation
         raise OSError("temporary cleanup failure")
 
     with monkeypatch.context() as patch:
-        patch.setattr("app.worker.workspace.workspaces.clean_repository", fail_cleanup)
+        patch.setattr("app.worker.workspace.workspace.clean_repository", fail_cleanup)
         with pytest.raises(OSError, match="temporary cleanup failure"):
             await prepare_workspace(pool, target)
 
@@ -491,12 +491,12 @@ async def test_interrupted_skill_install_retries_only_skills(tmp_path, monkeypat
     skills = SkillService.for_pool(pool)
     skills.repository = "owner/skills"
     KeyValue(root, version_key(pool.inference_path.name, skills.repository)).set(sha)
-    write = pool._write_slots
+    write = pool._save
 
-    def interrupt_completion(slot):
-        if slot.binding == binding and not slot.preparing:
+    def interrupt_completion(workspace):
+        if workspace.binding == binding and not workspace.preparing:
             raise OSError("interrupted completion")
-        write(slot)
+        write(workspace)
 
     def interrupt_link(*args, **kwargs):
         raise OSError("interrupted link")
@@ -505,11 +505,12 @@ async def test_interrupted_skill_install_retries_only_skills(tmp_path, monkeypat
         if failure == "link":
             patch.setattr(Path, "symlink_to", interrupt_link)
         else:
-            patch.setattr(pool, "_write_slots", interrupt_completion)
+            patch.setattr(pool, "_save", interrupt_completion)
         with pytest.raises(OSError, match="interrupted"):
             await prepare_workspace(pool, binding, skills=skills)
-    slot, repo = pool._resolve(binding)
-    assert slot.preparing and slot.baseline
+    interrupted = pool._owned(binding)
+    repo = root / interrupted.relative_path
+    assert interrupted.preparing and interrupted.revision
     assert receipt.entries() == {"style": str(style)}
     links = repo / ".agents/skills"
     assert (links / "style").is_symlink() == (failure == "completion")
@@ -526,7 +527,7 @@ async def test_interrupted_skill_install_retries_only_skills(tmp_path, monkeypat
     with pytest.raises(VcsVerificationError, match="not ready"):
         await restarted.get(binding)
     workspace = await prepare_workspace(restarted, binding, skills=restored)
-    assert workspace.baseline == slot.baseline
+    assert workspace.baseline == interrupted.revision
     assert (repo / "README.md").read_text() == "preserve aligned checkout"
     assert restored.for_workspace(workspace).directories() == (style,)
     assert (links / "project").is_dir() and not (links / "project").is_symlink()
@@ -542,11 +543,11 @@ async def test_interrupted_skill_install_retries_only_skills(tmp_path, monkeypat
 async def test_legacy_populated_checkout_without_baseline_is_preserved(tmp_path):
     root, _, _, pool = seeded_pool(tmp_path)
     binding = await acquire(pool, 1)
-    slot, path = pool._resolve(binding)
+    workspace = await pool.get(binding)
+    path = workspace.path
     (path / "draft").write_text("in progress")
-    slot.baseline = None
-    assert "preparing" not in slot.model_dump()
-    pool._write_slots(slot)
+    assert "preparing" not in workspace.model_dump()
+    pool._save(workspace.model_copy(update={"revision": None}))
     restarted = RepositoryWorkspaces(root, "worker-a")
     with pytest.raises(VcsVerificationError, match="not ready"):
         await restarted.get(binding)
@@ -582,7 +583,7 @@ async def test_initial_authority_is_local_to_the_task_and_first_sync_does_not_bl
     try:
         async with asyncio.timeout(5):
             await waiting.wait()
-            while pool.inventory()[2].flow_id is None or pool._owned(binding).baseline is None:
+            while pool.inventory()[2].flow_id is None or pool._owned(binding).revision is None:
                 await asyncio.sleep(0.01)
             with pytest.raises(VcsVerificationError, match="not ready"):
                 await pool.get(binding)
@@ -612,7 +613,7 @@ async def test_initial_preparation_retries_in_place_after_filesystem_repair(tmp_
         if failure == "seed":
             patch.setattr("app.worker.workspace.workspaces.ensure_seed", failed_seed)
         else:
-            patch.setattr("app.worker.workspace.workspaces.shutil.copytree", failed_copy)
+            patch.setattr("app.worker.workspace.workspace.shutil.copytree", failed_copy)
         with pytest.raises(OSError, match="temporary"):
             await acquire(pool, 1)
     restarted = RepositoryWorkspaces(root, "worker-a", limit=1)
@@ -645,9 +646,7 @@ async def test_pool_does_not_adopt_a_replacement_at_a_previously_removed_locatio
     path = (await pool.get(removed)).path
     # Recreate the persisted state left by a pre-v53 worktree removal.
     _git("worktree", "remove", str(path), cwd=seed)
-    slot = pool._owned(removed)
-    slot.directory_identity = None
-    pool._write_slots(slot)
+    pool._save(pool._owned(removed).model_copy(update={"directory_identity": None}))
     shutil.copytree(seed, path)
     with pytest.raises(VcsVerificationError, match="unexpectedly exists"):
         await acquire(pool, 3, previous=removed)
@@ -866,7 +865,7 @@ async def test_cancelled_copy_waits_for_thread_and_cleans_only_owned_partial(
         release.wait()
         return copytree(*args, **kwargs)
 
-    monkeypatch.setattr("app.worker.workspace.workspaces.shutil.copytree", delayed_copy)
+    monkeypatch.setattr("app.worker.workspace.workspace.shutil.copytree", delayed_copy)
     task = asyncio.create_task(acquire(pool, 1))
     try:
         await asyncio.wait_for(entered.wait(), 3)

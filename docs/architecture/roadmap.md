@@ -12,10 +12,11 @@
 
 **控制端分配哪个位置？** [`AssignmentStore.assign_job`](../../app/persistence/assignments.py#L127-L145) 在当前连接上为 Job 选择工作区。[`_assign_coding`](../../app/persistence/assignments.py#L185-L238) 在锁内复查仓库、库存、占用和已有绑定。只有 INITIAL 能首次占用未绑定的目录，并受排空状态和容量上限约束。不同 Flow 可以在同一 Worker 的不同位置并行。见[并发分配与停止测试](../../tests/test_workspace_dispatch.py#L116-L178)。
 
-**Worker 如何打开目录？** [派发消息的 `binding`](../../app/contracts/protocol/execution.py#L239-L259) 统一提供仓库、Flow、位置和代次，协议字段保持原样。[Runtime](../../app/worker/runtime.py#L336-L371) 接单时通过[库存匹配规则](../../app/worker/workspace/inventory.py#L83-L99)定位已注册位置，再检查旧执行器是否退出。只有 INITIAL 能申请更高代次。任务启动后，[执行日志](../../app/worker/state/execution.py#L87-L102)核对 Job、令牌和原绑定。[执行器](../../app/worker/execution/executor.py#L176-L240)只获取一次工作区，CODING 完成后用同一对象查询差异。
+**Worker 如何接单和打开目录？** [派发消息的 `binding`](../../app/contracts/protocol/execution.py#L239-L259) 提供仓库、Flow、位置和代次。[Runtime](../../app/worker/runtime.py#L335-L367) 接收新任务时，从 [`RepositoryWorkspaces.for_assignment`](../../app/worker/workspace/workspaces.py#L287-L302) 取得已登记的工作区。管理类负责匹配分配，只有 INITIAL 能申请更高代次。Runtime 确认没有其他执行器仍能写入该位置后才记录接单。此时目录和本地绑定保持原样。
 
-- [`RepositoryWorkspaces`](../../app/worker/workspace/workspaces.py#L166-L289) 管理[本地库存](../../app/worker/workspace/inventory.py)、默认推理目录和仓库位置。`provision` 按配额创建空目录。通信层读取 `inventory()` 的只读快照并分页上报。[`get(binding)`](../../app/worker/workspace/workspaces.py#L318-L400) 只交付基线明确、常驻 Skill 已准备好的工作区。只有[当前 INITIAL 执行任务](../../app/worker/execution/executor.py#L181-L196)有权准备目录，权限不会传到并发的差异查询。
-- [`Workspace`](../../app/worker/workspace/workspaces.py#L445-L478) 对应一次分配，提供路径、基线、差异查询和 Git 身份配置。目录访问和等待仓库锁之后都会复核归属。执行器在[异步验证后检查执行授权](../../app/worker/execution/executor.py#L411-L417)。
+- [`RepositoryWorkspaces`](../../app/worker/workspace/workspaces.py#L154-L278) 管理默认推理目录和[仓库工作区集合](../../app/worker/workspace/inventory.py#L27-L46)，统一持久化跨位置的绑定变更。`provision` 按配额创建空目录。通信层读取 `inventory()` 的只读快照并分页上报。
+- [`Workspace`](../../app/worker/workspace/workspace.py#L32-L103) 保存单个位置的身份、代次、目录和初始化进度，负责[准备完整副本或 Git worktree](../../app/worker/workspace/workspace.py#L155-L195)。换代时管理类保存新对象，旧对象仍对应原分配。
+- 任务启动后，[执行器](../../app/worker/execution/executor.py#L176-L240) 按日志中的绑定调用 [`get(binding)`](../../app/worker/workspace/workspaces.py#L324-L375)。只有已授权的 INITIAL 可准备目录。基线和常驻 Skill 就绪后，执行器使用同一个工作区访问路径、配置 Git 身份和查询差异。[目录操作](../../app/worker/workspace/workspace.py#L118-L153) 在内部复核归属，排队等待仓库锁的旧对象也无法操作新一代目录。
 - [`SkillService`](../../app/worker/workspace/skill.py#L159-L195) 供 Worker 共享。通信层触发后台同步，工作区管理在初始化时清除旧链接、安装常驻项。执行器在 ASK 期间通过服务选择并链接可选项，CODING 只读取已安装的目录。
 
 **断线后何时能接回原执行？** [控制端](../../app/controler/workers/callbacks.py#L697-L756)收到 `started` 却没有活跃执行器的报告时，不发 `resume`。[工作端](../../app/worker/state/execution.py#L87-L115)只接回本进程中的执行。普通编码任务超过[恢复期限](../../app/domain/recovery_policy.py#L35-L49)仍无法确认结果时保持阻塞。PR 合并后，控制端记录[合并通知](../../app/persistence/jobs.py#L153-L170)，通过 `worker.stop` 确认原执行停止。参见[合并后如何回收工作区](../feature-walkthroughs/recovery.md#合并后如何回收工作区)。
