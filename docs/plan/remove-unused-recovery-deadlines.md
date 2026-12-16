@@ -43,3 +43,11 @@ assert "recovery_deadline" not in binding.model_dump()
 - 服务启动时自动删列会丢弃旧版仍能读取的数据，也无法通过[镜像更新前的列检查](../../scripts/server_update/column-check.py#L160-L166)。离线清理需要一次人工切换，但可以先验证备份和回退路径。
 
 ## 2. PR 变更时间线
+
+### 001 保留数据库列，停止应用读写（待确认）
+
+本修订取代[初始方案](#1-初始方案)中的删列、离线迁移和回退步骤。新库和已有库都保留 [`flow_executions.recovery_deadline` 的可空列定义](../../app/persistence/schema.py#L175-L183)，无需修改数据库或升级流程。
+
+- **验收示例**。在新库和已有 v3 库上运行上面的列查询，均应返回 `flow_executions` 和 `jobs`。用已有非空绑定期限的旧库副本复现断线、重连和结果落库，旧值应保持不变。沿用上面的 Python 示例，Worker 和绑定均不返回该字段，已启动 Job 的期限仍为断线后 90 秒。超时后仍保留工作区绑定。
+- **接口与行为**。移除 `FlowExecution.recovery_deadline` 和 `WorkerView.recovery_deadline`。查询绑定时不读取该列，复用绑定时不清空它，断线、控制端重启和结果落库时也不更新它。移除测试中对该列的写入和对绑定期限的断言。保留 `jobs.recovery_deadline` 的读写和恢复判定。
+- **取舍**。保留列可以避免触发[自动更新器的删列检查](../deployment/server-update.md#L49-L59)。历史值可能过期，不能用来判断当前恢复状态。
