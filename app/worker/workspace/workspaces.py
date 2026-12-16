@@ -33,13 +33,7 @@ from app.worker.state.inventory import (
     validate_repository,
 )
 from app.worker.workspace.git_identity import configure_git_identity
-from app.worker.workspace.skill import (
-    SkillLinks,
-    SkillMetadata,
-    SkillSnapshots,
-    clear_skill_links,
-    skill_link_dirs,
-)
+from app.worker.workspace.skill import SkillMetadata, SkillSnapshots
 from app.worker.workspace.vcs import (
     VcsVerificationError,
     _required_stdout,
@@ -362,9 +356,7 @@ class Workspace:
     def __init__(self, pool: RepositoryWorkspaces, binding: WorkspaceBinding) -> None:
         self._pool = pool
         self._binding = binding
-        self._receipt = SkillLinks(pool.root, binding.workspace)
-        # ASK may spend a model turn between listing candidates and linking its selection.
-        self._snapshot: Path | None = None
+        self._skills = pool.skills.for_workspace(binding.workspace)
 
     @property
     def binding(self) -> WorkspaceBinding:
@@ -402,26 +394,21 @@ class Workspace:
 
     async def install_always_on_skills(self) -> None:
         async with self._pool._repository_lock(self.binding.repository):
-            await self._pool.skills.install_always_on(self.path, self._receipt)
+            await self._skills.install_always_on(self.path)
 
     def optional_skills(self) -> list[SkillMetadata]:
-        self._snapshot, candidates = self._pool.skills.optional_candidates(self.path, self._receipt)
-        return candidates
+        return self._skills.optional_candidates(self.path)
 
     def link_skills(self, selected: list[str]) -> None:
-        path = self.path
-        if self._snapshot is None or self._receipt.pinned() != self._snapshot.name:
-            raise VcsVerificationError("bootstrap", "pinned skill snapshot changed")
-        self._pool.skills.link_selected(self._snapshot, path, selected, self._receipt)
+        self._skills.link_selected(self.path, selected)
 
     def skill_dirs(self) -> tuple[Path, ...]:
-        return skill_link_dirs(self.path, self._receipt)
+        return self._skills.directories(self.path)
 
     async def _prepare(self, seed: Path, revision: str) -> None:
         """Only called under the manager's claim lock, before recording the baseline."""
         slot, path = self._pool._resolve(self.binding)
-        clear_skill_links(path, self._receipt)
-        self._receipt.unpin()
+        self._skills.clear(path)
         empty = not any(path.iterdir())
         if slot.kind == "copy":
             copying = False

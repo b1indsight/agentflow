@@ -164,28 +164,17 @@ class SkillSnapshots:
         self.repository: str | None = None
         self.pending: asyncio.Task[None] | None = None
 
-    async def install_always_on(self, workspace: Path, receipt: SkillLinks) -> None:
-        """Pin the current snapshot and eagerly link always-on skills during workspace initialization."""
-        clear_skill_links(workspace, receipt)
-        receipt.unpin()
-        async with self.acquire() as checkout:
-            if checkout is None:
-                return
-            link_always_on_skills(checkout, workspace, receipt)
-            # Persist the slot pin before releasing the in-memory pin so pruning across RPCs keeps it.
-            receipt.pin(checkout.name)
+    def for_workspace(self, slot: str) -> "WorkspaceSkills":
+        """Keep the selection local to one open workspace, even when two ASK calls share a slot."""
+        return WorkspaceSkills(self, SkillLinks(self.root, slot))
 
-    def optional_candidates(self, workspace: Path, receipt: SkillLinks) -> tuple[Path | None, list[SkillMetadata]]:
-        """Read optional skill candidates from the workspace slot's pinned snapshot."""
-        sha = receipt.pinned()
-        if sha is None:
-            return None, []
+    def _checkout(self, sha: str) -> Path:
         checkout = self._inference() / "skill-repositories" / sha
         if not _published_snapshot(checkout):
             raise VcsVerificationError("bootstrap", "pinned skill snapshot unavailable")
-        return checkout, list_optional_skills(checkout, workspace, receipt)
+        return checkout
 
-    def link_selected(self, checkout: Path, workspace: Path, selected: list[str], receipt: SkillLinks) -> None:
+    def _link_selected(self, checkout: Path, workspace: Path, selected: list[str], receipt: SkillLinks) -> None:
         """Link ask-selected optional skills from the pinned snapshot without model calls."""
         if not _published_snapshot(checkout):
             raise VcsVerificationError("bootstrap", "pinned skill snapshot unavailable")
@@ -306,6 +295,51 @@ class SkillSnapshots:
                     path.rename(retired / path.name)
             finally:
                 await filesystem_operation(shutil.rmtree, retired)
+
+
+class WorkspaceSkills:
+    """Manage one allocation's installed links and the snapshot shown to its ASK turn.
+
+    The caller supplies a currently authorized directory for each operation.
+    """
+
+    def __init__(self, snapshots: SkillSnapshots, receipt: SkillLinks) -> None:
+        self._snapshots = snapshots
+        self._receipt = receipt
+        self._selection: Path | None = None
+
+    def clear(self, workspace: Path) -> None:
+        clear_skill_links(workspace, self._receipt)
+        self._receipt.unpin()
+        self._selection = None
+
+    async def install_always_on(self, workspace: Path) -> None:
+        self.clear(workspace)
+        async with self._snapshots.acquire() as checkout:
+            if checkout is None:
+                return
+            link_always_on_skills(checkout, workspace, self._receipt)
+            # Persist the slot pin before releasing the in-memory pin so pruning keeps it.
+            self._receipt.pin(checkout.name)
+
+    def optional_candidates(self, workspace: Path) -> list[SkillMetadata]:
+        self._selection = None
+        sha = self._receipt.pinned()
+        if sha is None:
+            return []
+        checkout = self._snapshots._checkout(sha)
+        candidates = list_optional_skills(checkout, workspace, self._receipt)
+        self._selection = checkout
+        return candidates
+
+    def link_selected(self, workspace: Path, selected: list[str]) -> None:
+        # The model turn may outlive the pin used when listing candidates.
+        if self._selection is None or self._receipt.pinned() != self._selection.name:
+            raise VcsVerificationError("bootstrap", "pinned skill snapshot changed")
+        self._snapshots._link_selected(self._selection, workspace, selected, self._receipt)
+
+    def directories(self, workspace: Path) -> tuple[Path, ...]:
+        return skill_link_dirs(workspace, self._receipt)
 
 
 def _catalog(checkout: Path) -> dict[str, tuple[Path, SkillMetadata]]:

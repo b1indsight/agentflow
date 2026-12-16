@@ -170,3 +170,7 @@ class Workspace:
 - **决定**　已确认修订 002。执行器原先需要分别传递目标、目录、Skill 安装记录和快照，现在通过一个 [`Workspace`](../../app/worker/workspace/workspaces.py#L359-L418) 完成单目录操作。
 - **落地**　[`RepositoryWorkspaces`](../../app/worker/workspace/workspaces.py#L295-L356) 统一管理位置和交接，`claim` 与 `open_existing` 都返回绑定到一次分配的对象。执行器只在调用 agent 或 VCS 时取路径。差异查询与 Git 身份配置在取得仓库锁后复核归属。ASK 在同一个对象上列出并链接选中的 Skill，选择期间固定的快照发生变化时拒绝链接。
 - **边界**　[同代重开](../../tests/test_worker_workspaces.py#L360-L385)保留已有编辑，[换代](../../tests/test_worker_workspaces.py#L388-L441)后旧对象失效。协议、执行日志和控制端释放流程未变。初始化失败后空基线与非空目录并存的重试问题仍待单独处理，见[恢复走查](../feature-walkthroughs/recovery.md#合并后如何回收工作区)。
+
+### 004 收拢 Skill 依赖（已实施）
+
+`Workspace` 曾直接管理安装记录、快照路径和链接清理。沿用修订 002 的对外接口和归属检查，将这些规则集中到 [Skill 模块](../../app/worker/workspace/skill.py#L300-L342)。`SkillSnapshots` 负责共享快照的同步和回收，`WorkspaceSkills` 负责一次打开期间的选择及链接操作。[同一位置的两次选择](../feature-walkthroughs/workspace-skills.md)各自保留列出候选时的快照，较早的选择无法覆盖换版后的链接。

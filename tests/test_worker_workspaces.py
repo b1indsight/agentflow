@@ -13,7 +13,6 @@ import pytest
 from app.contracts.console import CreateFlowRequest
 from app.domain.models import WorkspaceInventory
 from app.worker.state.database import KeyValue
-from app.worker.workspace.skill import SkillLinks
 from app.worker.workspace.vcs import VcsVerificationError
 from app.worker.workspace.workspace_diff import workspace_diff
 from app.worker.workspace.workspaces import (
@@ -23,6 +22,7 @@ from app.worker.workspace.workspaces import (
 )
 from tests.test_vcs import _git, _git_fixture, _jj
 from tests.test_worker_github_environment import capability
+from tests.test_workspace_skills import pin_style_skill
 from tests.worker_storage import kv_text, manifest_json
 
 
@@ -406,13 +406,7 @@ async def test_workspace_operations_recheck_ownership_after_handoff(tmp_path, ov
 
     (successor.path / "draft").write_text("new work")
     await successor.configure_git_identity("current[bot]", 123)
-    sha = "a" * 40
-    snapshot = pool.inference_path / "skill-repositories" / sha
-    (snapshot / ".git").mkdir(parents=True)
-    (snapshot / ".git/shallow").write_text(sha + "\n")
-    (snapshot / "style").mkdir()
-    (snapshot / "style/SKILL.md").write_text("---\nname: style\ndescription: Code style\n---\n")
-    SkillLinks(root, target.workspace).pin(sha)
+    style = pin_style_skill(root, pool.inference_path, target.workspace, "a" * 40)
     assert [skill.name for skill in successor.optional_skills()] == ["style"]
     successor.link_skills(["style"])
 
@@ -437,7 +431,7 @@ async def test_workspace_operations_recheck_ownership_after_handoff(tmp_path, ov
     name = await asyncio.to_thread(subprocess.check_output, ["git", "config", "user.name"],
                                    cwd=successor.path, text=True)
     assert name.strip() == "current[bot]"
-    assert successor.skill_dirs() == ((snapshot / "style").resolve(),)
+    assert successor.skill_dirs() == (style,)
     assert (sibling.path / "draft").read_text() == "sibling"
 
 
