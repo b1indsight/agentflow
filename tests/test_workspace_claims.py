@@ -444,8 +444,7 @@ def test_claim_eligibility_matches_the_domain_dispatch_rules(store: Store) -> No
     for index, ((reason, events, archive), delivery_state, kind) in enumerate(product(stages, DeliveryState, kinds)):
         repo = f"owner/repo-{index}"
         slot = provision(store, "a", 0, repo)
-        # Cleanup never launches a coding backend, even if this worker lost its authorization.
-        flow = store.flows.create_flow(repo, 1, None, coding_agent="agy" if kind is JobKind.ARCHIVE else None)
+        flow = store.flows.create_flow(repo, 1, None)
         job = enqueue_job(store, flow.id, kind)
         delivery = store.attempts.bind_delivery(flow.required_attempt_id, "branch")
         delivery.state = delivery_state
@@ -462,9 +461,10 @@ def test_claim_eligibility_matches_the_domain_dispatch_rules(store: Store) -> No
             " VALUES (%s,'a',%s,1,%s)", (flow.id, slot.workspace, store.now()),
         )
         flow = required(store.flows.get_flow(flow.id))
-        if (flow.accepts(kind) and delivery.state is not DeliveryState.CLOSED and not delivery.supersedes(kind)
-                # Cleanup is dispatched for a merged delivery, and for nothing else.
-                and (kind is JobKind.ARCHIVE) == (delivery.state is DeliveryState.MERGED)):
+        # An old queued archive must remain unclaimable even on a merged, finalizing Flow.
+        if kind is JobKind.ARCHIVE:
+            assert not flow.accepts(kind) and not job.uses_workspace
+        if flow.accepts(kind) and not delivery.supersedes(kind):
             expected.add(job.id)
 
     claimed: set[int] = set()

@@ -260,7 +260,7 @@ class ReviewStore(Repository):
                     continue
                 if not flow.accepts(JobKind.CODING):
                     # A blocked result may still need its frozen review batch to repair
-                    # effects. Finalizing retires reviews, never its archive job.
+                    # effects. Finalizing retires reviews independently of merge notifications.
                     if flow.state in {FlowState.FINALIZING, FlowState.ARCHIVED}:
                         ReviewStore(tx).cancel(flow.id)
                     continue

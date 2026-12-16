@@ -185,7 +185,6 @@ class StopStore(Repository):
             # Required dispatched effects must converge through the existing result engine.
             tx.exec("UPDATE execution_stops SET state='confirmed',confirmed_at=%s WHERE request_id=%s",
                     (tx.now(), intent.request_id))
-            # Merged finalization retains this generation for its archive command.
             # Only actual Flow release advances the controller's generation.
             FlowStore(tx).try_archive(intent.flow_id)
             return True

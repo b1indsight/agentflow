@@ -16,7 +16,7 @@ from pydantic import (
 
 from app.contracts.protocol.common import ProtocolModel
 from app.contracts.protocol.execution import (
-    ArchiveTask,
+    ArchiveIdentity,
     ExecutionStopped,
     TerminalPayload,
     matches_terminal_digest,
@@ -49,7 +49,8 @@ class ExecutionRecord(ProtocolModel):
     revision_phase: Literal["resume", "fallback"] | None = None
     fallback_consumed: bool = False
     invocations: list[AgentInvocationRecord] = Field(default_factory=list)
-    archive_task: ArchiveTask | None = None
+    # Legacy SQLite columns remain readable for stored execution evidence.
+    archive_task: ArchiveIdentity | None = None
     root_identity: tuple[str, int, int]
     acknowledged: bool = False
     retire_after_ack: bool = False

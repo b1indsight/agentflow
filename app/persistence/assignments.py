@@ -44,6 +44,7 @@ from app.persistence.inference import InferenceStore
 from app.persistence.jobs import (
     CLEAR_WORKER_SLOT_SQL,
     CURRENT_WORKSPACE_SQL,
+    WORKSPACE_KINDS_SQL,
     WRITABLE_JOB_SQL,
     JobStore,
 )
@@ -70,16 +71,15 @@ _ACTIVE_ASSIGNMENT = (
 # FlowDelivery.supersedes (app/domain/models.py); change them together.
 _SELECTED_AGENT = "COALESCE(a.coding_agent,owner.default_coding_agent,owner.coding_agent)"
 _ELIGIBLE_JOB = (
-    " AND NOT f.history_only AND j.kind<>'inference' AND j.attempt_id=f.current_attempt_id"
-    " AND ((j.kind='archive' AND f.state='finalizing') OR (j.kind<>'archive'"
+    f" AND NOT f.history_only AND j.kind IN {WORKSPACE_KINDS_SQL} AND j.attempt_id=f.current_attempt_id"
     f" AND {_SELECTED_AGENT}"
     " = ANY(COALESCE(owner.allowed_coding_agents,ARRAY[owner.coding_agent]))"
-    f" AND {LIVE_FLOW_SQL}))"
+    f" AND {LIVE_FLOW_SQL}"
     " AND NOT COALESCE(j.payload ? 'awaiting_turn',FALSE)"
     " AND (j.prepare_next_at IS NULL OR j.prepare_next_at<=%s)"
     " AND NOT EXISTS (SELECT 1 FROM execution_stops s WHERE s.flow_id=f.id AND s.state<>'confirmed')"
     " AND a.delivery_state IS DISTINCT FROM 'closed'"
-    " AND ((j.kind='archive') = (a.delivery_state IS NOT DISTINCT FROM 'merged'))"
+    " AND a.delivery_state IS DISTINCT FROM 'merged'"
     " AND NOT EXISTS (SELECT 1 FROM jobs prior WHERE prior.flow_id=f.id AND prior.id<>j.id"
     f" AND {RESOURCE_JOB_SQL.replace('j.', 'prior.')}"
     " AND prior.kind<>'inference' AND (prior.state='running' OR (prior.result_received_at IS NOT NULL"
@@ -186,7 +186,7 @@ class AssignmentStore(Repository):
         """Claim the oldest eligible job for a workspace this worker holds or may bind."""
         selection = (
             "SELECT j.id,j.flow_id,slot.workspace,slot.generation,bound.flow_id AS bound_flow"
-            f", CASE WHEN j.kind<>'archive' AND a.coding_agent IS NULL THEN {_SELECTED_AGENT} END AS pin_agent"
+            f", CASE WHEN a.coding_agent IS NULL THEN {_SELECTED_AGENT} END AS pin_agent"
             " FROM jobs j JOIN flows f ON f.id=j.flow_id JOIN attempts a ON a.id=j.attempt_id"
             " JOIN workers owner ON owner.worker_id=%s AND owner.repository IS NULL"
             " JOIN workers slot ON slot.worker_id=owner.worker_id AND slot.repository=f.repo"
@@ -389,30 +389,23 @@ class AssignmentStore(Repository):
     def resume_assignment(
         self, job_id: int, worker_id: str, token: str, connection_epoch: str,
     ) -> bool:
-        """Resume started work, including a frozen archive whose Started message was lost."""
+        """Resume only work whose start was recorded."""
         now = self._db.now()
         with self._locked_workspace_job(job_id) as locked:
             if locked is None:
                 return False
             tx, _ = locked
-            # Recover a lost Started only against the complete frozen ArchiveTask identity.
             resumed = tx.exec(
                 "UPDATE jobs SET recovery_deadline=NULL, heartbeat_at=%s,"
-                " lease_expires_at=%s, updated_at=%s, started_at=COALESCE(started_at,%s)"
+                " lease_expires_at=%s, updated_at=%s"
                 f" WHERE {_ACTIVE_ASSIGNMENT} AND kind<>'inference' AND {_ASSIGNMENT_FLOW}"
-                " AND (started_at IS NOT NULL OR (kind='archive' AND EXISTS"
-                " (SELECT 1 FROM flows f JOIN attempts a ON a.id=f.current_attempt_id"
-                " JOIN flow_executions e ON e.flow_id=f.id WHERE f.id=jobs.flow_id"
-                " AND f.state IN ('finalizing','blocked') AND a.delivery_state='merged' AND e.released_at IS NULL"
-                " AND e.worker_id=jobs.assigned_worker_id AND jobs.payload->'archive'=jsonb_build_object("
-                " 'kind','archive','flow_id',f.id,'attempt_id',f.current_attempt_id,'repo',f.repo,"
-                " 'worker_id',e.worker_id,'delivery_version',a.delivery_version))))"
+                " AND started_at IS NOT NULL"
                 " AND (recovery_deadline IS NULL OR recovery_deadline>%s OR EXISTS"
                 " (SELECT 1 FROM flows f JOIN flow_executions e ON e.flow_id=f.id"
                 " JOIN attempts a ON a.id=f.current_attempt_id WHERE f.id=jobs.flow_id"
                 " AND a.delivery_branch IS NOT NULL AND f.state<>'archived'"
                 " AND e.released_at IS NULL AND e.worker_id=jobs.assigned_worker_id))",
-                (now, now + self._db.lease_duration, now, now, job_id, worker_id, token, connection_epoch, now),
+                (now, now + self._db.lease_duration, now, job_id, worker_id, token, connection_epoch, now),
             )
             if resumed == 1:
                 tx.exec(_TOUCH_WORKER_SEEN, (now, worker_id, connection_epoch))
@@ -664,13 +657,12 @@ class AssignmentStore(Repository):
             # facts and updates in this transaction, and lock selected jobs before
             # deciding so a received result cannot be overwritten by a stale read.
             candidates = tx.all(
-                "SELECT j.id,j.flow_id,j.kind,j.lease_expires_at,j.recovery_deadline,"
+                "SELECT j.id,j.flow_id,j.lease_expires_at,j.recovery_deadline,"
                 " j.started_at,j.dispatch_authorized_at,j.result_received_at,"
-                " (j.payload->'archive' IS NOT NULL) AS archive_frozen, f.state AS flow_state,a.delivery_state,"
                 " EXISTS (SELECT 1 FROM execution_stops s WHERE s.flow_id=j.flow_id"
                 " AND s.state!='confirmed') AS has_pending_stop"
-                " FROM jobs j JOIN flows f ON f.id=j.flow_id JOIN attempts a ON a.id=j.attempt_id"
-                " WHERE NOT f.history_only AND j.kind<>'inference' AND j.state='running'"
+                " FROM jobs j JOIN flows f ON f.id=j.flow_id"
+                f" WHERE NOT f.history_only AND j.kind IN {WORKSPACE_KINDS_SQL} AND j.state='running'"
                 " AND (j.lease_expires_at<=%s OR j.recovery_deadline<=%s) ORDER BY j.id FOR UPDATE OF j",
                 (now, now), model=JobRecoveryFacts,
             )

@@ -410,8 +410,7 @@ class FlowStore(Repository):
                 f" AND j.attempt_id=f.current_attempt_id AND j.kind<>'inference' AND {RESOURCE_JOB_SQL}"
                 " AND (j.state='running'"
                 " OR (j.result_received_at IS NOT NULL AND j.result_applied_at IS NULL)"
-                " OR ((j.started_at IS NOT NULL OR j.dispatch_authorized_at IS NOT NULL"
-                " OR (j.kind='archive' AND j.payload->'archive' IS NOT NULL))"
+                " OR ((j.started_at IS NOT NULL OR j.dispatch_authorized_at IS NOT NULL)"
                 " AND j.result_received_at IS NULL AND NOT EXISTS (SELECT 1 FROM execution_stops s"
                 " WHERE s.job_id=j.id AND s.assignment_token=j.assignment_token AND s.state='confirmed'))))"
                 " AND NOT EXISTS (SELECT 1 FROM result_effects e JOIN jobs j ON j.id=e.job_id"
@@ -454,14 +453,6 @@ class FlowStore(Repository):
                 return None
             if delivery is not None and delivery.state is DeliveryState.MERGED:
                 if flow.archive_reason is not ArchiveReason.SUCCEEDED:
-                    return None
-                # A replacement cleanup still needs this binding after the failed
-                # job clears its worker slot. Local merge notices never use it.
-                if tx.exists(
-                    "SELECT 1 FROM jobs WHERE attempt_id=%s AND kind='archive'"
-                    " AND source_key='archive_retry' AND state IN ('queued','running')",
-                    (flow.required_attempt_id,),
-                ):
                     return None
             elif flow.archive_reason is ArchiveReason.SUCCEEDED and (
                 not (flow.archive_summary or "").strip()

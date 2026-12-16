@@ -25,7 +25,7 @@ class FlowEvent(StrEnum):
     DELIVERY_BASELINE_REJECTED = "delivery_baseline_rejected"
     DELIVERY_APPLIED = "delivery_applied"
     FINALIZATION_REQUESTED = "finalization_requested"
-    CLEANUP_APPLIED = "cleanup_applied"
+    CLEANUP_APPLIED = "cleanup_applied"  # Historical ledger replay only.
     RETRY_REQUESTED = "retry_requested"
     ATTEMPT_ARCHIVED = "attempt_archived"
     ATTEMPT_STARTED = "attempt_started"

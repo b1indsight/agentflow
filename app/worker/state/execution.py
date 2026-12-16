@@ -10,7 +10,6 @@ from pydantic import SecretStr, TypeAdapter
 from app.contracts.protocol.common import StopFence
 from app.contracts.protocol.execution import (
     AgentUsage,
-    ArchiveTask,
     AssignmentArguments,
     ExecutionResult,
     ExecutionStopped,
@@ -61,9 +60,10 @@ class ExecutionState:
 
     @classmethod
     def scan(cls, root: Path) -> list[int]:
+        """Load live journal owners. Old archive records remain available by Flow ID."""
         with transaction(root) as db:
             return [read_execution(row).flow_id for row in db.execute(
-                "SELECT * FROM executions WHERE deleted=0 ORDER BY flow_id"
+                "SELECT * FROM executions WHERE deleted=0 AND archive_task IS NULL ORDER BY flow_id"
             )]
 
     def recovery(self, *, executor_active: bool) -> RecoveryDescriptor | None:
@@ -158,8 +158,7 @@ class ExecutionState:
         if assignment.flow_id != self.flow_id:
             raise ExecutionStateError("assignment does not match this Flow journal")
         previous = self.load()
-        archive = assignment.task if isinstance(assignment.task, ArchiveTask) else None
-        agent = None if isinstance(assignment.task, (ArchiveTask, WorkspaceInitTask)) else assignment.task.coding_agent
+        agent = None if isinstance(assignment.task, WorkspaceInitTask) else assignment.task.coding_agent
         selected = WorkspaceBinding(
             workspace=assignment.workspace,
             repository=assignment.task.repo,
@@ -167,9 +166,8 @@ class ExecutionState:
             flow_id=assignment.flow_id,
         )
         if previous is not None and not previous.acknowledged:
-            if (previous.job_id, previous.assignment_token, previous.workspace,
-                previous.archive_task, previous.coding_agent) == (
-                    assignment.job_id, assignment.assignment_token, selected, archive, agent,
+            if (previous.job_id, previous.assignment_token, previous.workspace, previous.coding_agent) == (
+                assignment.job_id, assignment.assignment_token, selected, agent,
             ) and previous.state == "received" and previous.stopped is None:
                 self.assignment = assignment
                 return previous
@@ -179,17 +177,6 @@ class ExecutionState:
             or previous.state != "received"
         ):
             raise ExecutionStateError("settled assignment cannot execute again")
-        if archive is not None and (
-            previous is None
-            or previous.flow_id != archive.flow_id
-            or not previous.acknowledged
-        ):
-            raise ExecutionStateError("archive requires the original Flow's worker journal")
-        if previous is not None and previous.archive_task is not None and (
-            (previous.stopped is None and previous.state not in {"received", "failed"})
-            or previous.archive_task != archive
-        ):
-            raise ExecutionStateError("cannot replace unacknowledged archive cleanup evidence")
         bound = bool(
             previous is not None
             and previous.workspace_bound
@@ -203,14 +190,10 @@ class ExecutionState:
             assignment_token=assignment.assignment_token,
             state="received",
             execution_nonce=uuid4().hex,
-            archive_task=archive,
             coding_agent=agent,
             root_identity=self._root_identity(),
             workspace=selected,
             workspace_bound=bound,
-            cleanup_verified=bool(
-                previous and previous.flow_id == assignment.flow_id and previous.cleanup_verified
-            ),
         )
         self._write(record)
         self.push_tokens = set()
@@ -229,7 +212,6 @@ class ExecutionState:
             raise ExecutionStateError("stop receipt does not match owned execution")
         record.stopped = receipt
         record.acknowledged = False
-        record.retire_after_ack = False
         self._write(record)
         self.push_tokens.clear()
 
@@ -256,22 +238,6 @@ class ExecutionState:
             raise ExecutionStateError("workspace does not match the journal allocation")
         record.workspace_bound = True
         self._write(record)
-
-    def verify_cleanup(self, task: ArchiveTask) -> WorkspaceBinding:
-        """Persist the exact release fence; the pool separately proves filesystem safety."""
-        record = self._required()
-        if (
-            record.state != "started"
-            or record.archive_task != task
-            or not record.workspace_bound
-            or record.workspace is None
-            or (record.workspace.flow_id, record.workspace.repository) != (task.flow_id, task.repo)
-        ):
-            raise ExecutionStateError("archive cleanup does not match the journal assignment")
-        if not record.cleanup_verified:
-            record.cleanup_verified = True
-            self._write(record)
-        return record.workspace
 
     def _root_identity(self) -> tuple[str, int, int]:
         if self.worker_root.is_symlink():
@@ -332,22 +298,8 @@ class ExecutionState:
             self.assignment = None
             return
         record.acknowledged = True
-        record.retire_after_ack = record.archive_task is not None and state is JobState.DONE
         self._write(record)
         self.assignment = None
-
-    def reconcile_acknowledgement(self) -> None:
-        """Retire acknowledged archive evidence; ACKs never mutate a reusable workspace."""
-        record = self.load()
-        if record is None or not record.acknowledged:
-            return
-        if record.retire_after_ack:
-            with transaction(self.worker_root, write=True) as db:
-                db.execute(
-                    "UPDATE executions SET deleted=1 WHERE flow_id=? AND job_id=? AND assignment_token=? "
-                    "AND acknowledged=1 AND retire_after_ack=1 AND deleted=0",
-                    (self.flow_id, record.job_id, record.assignment_token),
-                )
 
     def clear_rejected(self, job_id: int) -> None:
         record = self._required()

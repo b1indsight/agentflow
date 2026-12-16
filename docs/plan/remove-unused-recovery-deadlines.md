@@ -146,3 +146,9 @@ assert notice.result_payload["terminal"]["type"] == "merge_archive"
 #### 未采用的方案
 
 保留 v52 兼容字段可以避免协调升级，但要继续接受已退役的协议内容。v52 的[消息发送器](https://github.com/b1indsight/agentflow/blob/60cac084df01cd0c6d7764424e86c68dcbbfd189/app/communication/session.py#L428)连普通编码的恢复记录也会发送 `archive_resume=false`。在同一版本直接删除该字段会使[严格校验](https://github.com/b1indsight/agentflow/blob/60cac084df01cd0c6d7764424e86c68dcbbfd189/app/contracts/protocol/common.py#L28-L31)拒绝旧 Worker 的注册。升级到 v53 可在连接时明确区分版本，代价是两端需要一起更新。
+
+### 007 移除旧工作区清理并升级到 v53（已实施）
+
+修订 006 取代修订 004 和 005 的工作区清理设计。控制端和 Worker 协调升级到 [v53](../../app/contracts/protocol/common.py#L13)。[执行协议](../../tests/test_protocol.py#L231-L242)不再接受旧清理命令或结果，注册消息不再携带 `archive_resume`。控制端不再派发、恢复或重试旧清理作业，Worker 移除了归档时删除工作树的实现。
+
+[合并通知、停止和会话归档](../feature-walkthroughs/recovery.md#合并后如何回收工作区)各自完成。保留[历史收件记录](../../tests/test_receipts.py#L47-L58)与 [SQLite 执行证据](../../tests/test_worker_sqlite.py#L109-L128)，旧清理记录不参与启动恢复。沿用修订 002 的数据库约定。

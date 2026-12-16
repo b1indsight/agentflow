@@ -22,7 +22,7 @@ from app.contracts.result_models import (
     ThreadReplyEffect,
     unique_pull_request_receipt,
 )
-from app.controler.workflow.archive import verify_archive, verify_merge_notice
+from app.controler.workflow.archive import verify_merge_notice
 from app.controler.workflow.lifecycle import (
     DeliveryConflict,
     adopt_created_pull_request,
@@ -71,8 +71,7 @@ def _plan_stale(context: LockedFlow, job: Job, plan: ResultPlan) -> bool:
     return (
         (flow.state in TERMINAL_STATES and plan.archive_notice is None)
         or job.attempt_id != plan.attempt_id or not context.matches(attempt_id=plan.attempt_id)
-        or (flow.archive_reason is not None
-            and plan.archive is None and plan.archive_notice is None)
+        or (flow.archive_reason is not None and plan.archive_notice is None)
     )
 
 
@@ -112,11 +111,6 @@ class ResultEffects:
                 )
                 if plan.archive_notice is not None:
                     verify_merge_notice(flow, job, plan.archive_notice, activity=ActivityStore(tx))
-                if plan.archive is not None and not retired:
-                    try:
-                        verify_archive(tx, flow, job, plan.archive)
-                    except ValueError as error:
-                        raise ResultPending(str(error)) from error
                 if retired:
                     result_store_tx.retire_for_merge(plan.job_id)
             records = self.result_store.list_effects(plan.job_id)
@@ -227,11 +221,6 @@ class ResultEffects:
                         and record.payload.number == flow.issue_number
                         and not FlowStore(tx).is_issue_owner(flow)):
                     raise _PendingReviewFeedback("Issue display belongs to a newer Flow")
-            if plan.archive is not None:
-                try:
-                    verify_archive(tx, flow, job, plan.archive)
-                except ValueError as error:
-                    raise ResultPending(str(error)) from error
             if delivery is not None and delivery.supersedes(job.kind):
                 raise DeliveryConflict("PR closed or merged before GitHub dispatch")
             if plan.batch_id is not None:
@@ -257,8 +246,7 @@ class ResultEffects:
 
     @staticmethod
     def _comment_marker(plan: ResultPlan, effect: CommentEffect | ThreadReplyEffect) -> str:
-        identity = (f"archive:{effect.repo}:{plan.flow_id}:{effect.key}" if plan.archive is not None
-                    else f"{plan.job_id}:{plan.digest}:{effect.key}")
+        identity = f"{plan.job_id}:{plan.digest}:{effect.key}"
         digest = hashlib.sha256(identity.encode()).hexdigest()
         return f"<!-- flowtool:effect:{digest} -->"
 

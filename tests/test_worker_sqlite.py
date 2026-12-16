@@ -125,6 +125,7 @@ def test_migrate_finished_archive_preserves_its_original_receipt(tmp_path: Path)
     record = ExecutionState(tmp_path, 3).load()
     assert record is not None and record.terminal == terminal
     assert record.result_digest == digest
+    assert ExecutionState.scan(tmp_path) == []
 
 
 def test_concurrent_first_registrations_share_a_handle(tmp_path: Path) -> None:

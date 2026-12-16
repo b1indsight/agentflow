@@ -20,7 +20,7 @@ from app.domain.models import (
 )
 from app.persistence.database import Database, Repository, required
 from app.persistence.inference import InferenceStore
-from app.persistence.jobs import MAY_HAVE_EXECUTED_SQL
+from app.persistence.jobs import WORKSPACE_KINDS_SQL
 from app.persistence.session_archives import SessionArchiveStore
 
 
@@ -251,6 +251,7 @@ def _fence_recovery(
     extra = (worker_id,) if worker_id is not None else ()
     tx.exec(
         "UPDATE jobs SET recovery_deadline=COALESCE(recovery_deadline,%s), updated_at=%s"
-        " WHERE kind<>'inference' AND state=%s AND " + MAY_HAVE_EXECUTED_SQL + assigned_filter,
+        f" WHERE kind IN {WORKSPACE_KINDS_SQL} AND state=%s"
+        " AND (started_at IS NOT NULL OR dispatch_authorized_at IS NOT NULL)" + assigned_filter,
         (deadline, now, JobState.RUNNING, *extra),
     )

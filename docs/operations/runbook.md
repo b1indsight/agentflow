@@ -76,7 +76,7 @@ failed 可重投或 retry，running/停旧后的 incomplete 直接按原镜像�
 | 重复 webhook | 查相同 delivery；仅已确认可重试的 blocked 使用 `agentflow inbox retry DELIVERY` |
 | ACK 丢失 | 保留 terminal journal，让相同身份重连重放；不重新执行模型来补 ACK |
 | SIGTERM/SIGKILL | 检查进程/cgroup、journal、未应用结果和 stop 状态；重启不等于释放成功 |
-| 归档失败 | 查 merge、cleanup 证明及最新 archive job；保留绑定和 root，勿删除卷 |
+| 归档失败 | 分别核对合并事实、原执行的停止回执和控制端通知。保留绑定和 root，勿删除卷 |
 | GitHub 比备份更新 | 保持派发关闭，按 [恢复边界](backup-restore.md) 做只读远端核对 |
 
 停止/排空详见 [cancel/drain](cancel-drain.md)。K8s 不强制删 Pod；Docker 不删数据卷。

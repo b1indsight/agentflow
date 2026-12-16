@@ -228,6 +228,19 @@ def test_method_contract_round_trip_and_direction(
         other(parsed.model_dump_json())
 
 
+def test_worker_execution_rejects_retired_archive_commands_and_results() -> None:
+    archive: dict[str, JsonValue] = {
+        "kind": "archive", "flow_id": 3, "attempt_id": 7, "repo": "owner/repo",
+        "worker_id": "worker-1", "delivery_version": 2,
+    }
+    arguments: dict[str, JsonValue] = {**IDENTITY, **LOCATION, "flow_id": 3, "task": archive}
+    with pytest.raises(ValidationError, match="archive"):
+        ExecuteRequest.model_validate(call("worker.execute", arguments))
+    receipt = {**archive, "cleanup": "released"}
+    with pytest.raises(ValidationError, match="archive"):
+        ExecuteResult.model_validate(result("worker.execute", **IDENTITY, result=receipt))
+
+
 def test_assignment_secret_remains_wire_only_and_flow_identity_is_checked() -> None:
     arguments: dict[str, JsonValue] = {
         **IDENTITY,
@@ -296,6 +309,7 @@ def test_item_metadata_is_required_on_the_wire(key: str) -> None:
         {"protocol_version": 22},
         {"protocol_version": 23},
         {"protocol_version": 24},
+        {"protocol_version": 52},
         {"message_id": "A" * 32},
         {"ack": 1},
         {"ack": "true"},
@@ -337,7 +351,7 @@ def test_mixed_control_ack_and_business_have_independent_identities() -> None:
         [terminal_item, accept, history], control="heartbeat", **IDENTITY, ack=True, ack_id="c" * 32
     )
     parsed = parse_worker_message(json.dumps(data))
-    assert PROTOCOL_VERSION == 52
+    assert PROTOCOL_VERSION == 53
     assert isinstance(parsed.payload[0], ExecuteResult)
     assert parsed.payload[0].terminal() == terminal
     assert isinstance(parsed.payload[1], AcceptResultRequest)
@@ -373,6 +387,9 @@ def test_register_recovery_and_registered_decisions_are_control_fields() -> None
     )
     parsed = parse_worker_message(json.dumps(data))
     assert isinstance(parsed, Register) and len(parsed.recoveries) == 1
+    assert "archive_resume" not in parsed.model_dump_json()
+    with pytest.raises(ValidationError, match="archive_resume"):
+        Register.model_validate({**data, "recoveries": [{**IDENTITY, "state": "started", "archive_resume": True}]})
     assert parsed.allowed_coding_agents is None and "allowed_coding_agents" not in parsed.model_dump()
     assert parsed.payload == [] and parsed.inventory_complete
     empty = parse_worker_message(json.dumps({**data, "recoveries": []}))

@@ -48,8 +48,6 @@ from app.worker.workspace.vcs import (
 )
 from app.worker.workspace.workspace_diff import workspace_diff
 
-Cleanup = Literal["released", "removed", "already_absent"]
-
 
 class RepositoryProvisionError(VcsVerificationError):
     """A local capacity refusal that does not invalidate the shared worker manifest."""
@@ -75,7 +73,6 @@ class RepositoryWorkspaces:
         self.limit = limit
         self.skills = SkillSnapshots(self.root, lambda: self.inference_path, self._skill_workspaces)
         self._repository_locks: dict[str, asyncio.Lock] = {}
-        self._release_locks: dict[str, asyncio.Lock] = {}
         self._opened_directories: dict[Path, tuple[int, int]] = {}
 
     def _managed(self, relative: Path) -> Path:
@@ -189,7 +186,7 @@ class RepositoryWorkspaces:
     def inventory(self) -> list[WorkspaceInventory]:
         """Report registered identities without turning transient IO failures into pool state.
 
-        A removed archive still has an allocation record. Only an unfinished provisioning
+        A missing directory can still have an allocation record. Only an unfinished provisioning
         attempt with no binding or proven directory is omitted; it is retried in place.
         """
         manifest = self._load()
@@ -302,7 +299,7 @@ class RepositoryWorkspaces:
         return self._repository_locks.setdefault(repository, asyncio.Lock())
 
     async def diff(self, binding: WorkspaceBinding, *, previous: bool = False) -> tuple[WorkspaceDiff, bytearray] | None:
-        """Compare one allocation while holding off workspace release and reassignment."""
+        """Compare one allocation while holding off reassignment."""
         async with self._repository_lock(binding.repository):
             slot = self._owned(self._load(), binding)
             if slot.baseline is None or slot.release_job_id is not None:
@@ -425,66 +422,9 @@ class RepositoryWorkspaces:
                 await _required_stdout("workspace", "git", "checkout", "--no-overwrite-ignore",
                                        "--detach", revision, cwd=path)
 
-    async def release(self, binding: WorkspaceBinding, *, job_id: int, token: str) -> Cleanup:
-        """Perform the archive's cleanup without changing controller-owned allocation.
-
-        The operation intent authorizes replay after worktree removal, including a crash
-        before the result was journaled. It never authorizes reuse or clears a binding.
-        """
-        if job_id <= 0 or not token:
-            raise ValueError("release requires a job and assignment token")
-        async with (
-            self._release_locks.setdefault(binding.workspace, asyncio.Lock()),
-            self._repository_lock(binding.repository),
-        ):
-            return await self._clean(binding, job_id, token)
-
     async def _verify_worktree(self, path: Path, seed: Path) -> None:
         common = await _required_stdout(
             "workspace", "git", "rev-parse", "--path-format=absolute", "--git-common-dir", cwd=path,
         )
         if Path(common) != seed / ".git" or not await worktree_registered(seed, path):
             raise VcsVerificationError("workspace", "worktree ownership does not match seed")
-
-    async def _clean(self, binding: WorkspaceBinding, job_id: int, token: str) -> Cleanup:
-        slot = self._owned(self._load(), binding)
-        if slot.release_job_id is not None and (
-            job_id < slot.release_job_id
-            or (job_id == slot.release_job_id and token != slot.release_assignment_token)
-        ):
-            raise VcsVerificationError("workspace", "stale cleanup execution")
-        path = self.path(binding)
-        seed = self._managed(Path("repos", *validate_repository(binding.repository)))
-        cleanup: Cleanup
-        if not path.exists():
-            if (slot.release_job_id is None or slot.kind != "worktree"
-                    or await worktree_registered(seed, path)):
-                raise VcsVerificationError("workspace", "repository missing without release evidence")
-            cleanup = "already_absent"
-        else:
-            self._verify_slot(slot)
-            await require_idle_repository(path)
-            if slot.kind == "copy" and (path / ".git").is_file():
-                raise VcsVerificationError("workspace", "full copy has external Git metadata")
-            if slot.kind == "worktree":
-                await self._verify_worktree(path, seed)
-            manifest = self._load()
-            slot = self._owned(manifest, binding)
-            self._verify_slot(slot)
-            slot.release_job_id, slot.release_assignment_token = job_id, token
-            self._write_slots(slot)
-            if slot.kind == "copy":
-                cleanup = "released"
-            else:
-                # Cleanliness was checked separately; --force permits deleting ignored caches.
-                await _required_stdout("workspace", "git", "worktree", "remove", "--force",
-                                       str(path), cwd=seed)
-                cleanup = "removed"
-        manifest = self._load()
-        slot = self._owned(manifest, binding)
-        slot.release_job_id, slot.release_assignment_token = job_id, token
-        if cleanup != "released":
-            slot.directory_identity = None
-        self._write_slots(slot)
-        self.skill_receipt(binding).unpin()
-        return cleanup

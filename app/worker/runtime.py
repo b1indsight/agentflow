@@ -33,9 +33,7 @@ from app.contracts.protocol.common import (
     message_header,
 )
 from app.contracts.protocol.execution import (
-    ArchiveTask,
     AssignmentArguments,
-    Failed,
     MissingExecution,
     WorkspaceInitTask,
 )
@@ -254,20 +252,7 @@ class WorkerRuntime:
             return
         self.workspaces.initialize()
         for flow_id in ExecutionState.scan(self.settings.worker_root):
-            execution = self._create_execution(flow_id)
-            execution.state.reconcile_acknowledgement()
-            record = execution.state.load()
-            if record is None:
-                continue
-            # Archive cleanup runs in this process. Only a cold start proves it
-            # was interrupted; reconnecting a live worker must not fail its job.
-            if (record.archive_task is not None and record.state == "started"
-                    and not record.acknowledged and record.stopped is None):
-                execution.state.record_terminal(Failed(
-                    job_id=record.job_id, assignment_token=record.assignment_token,
-                    error="worker restarted during archive cleanup",
-                ))
-            self.executions[flow_id] = execution
+            self.executions[flow_id] = self._create_execution(flow_id)
         self._initialized = True
 
     @cached_property
@@ -352,7 +337,7 @@ class WorkerRuntime:
             if record is not None and (record.job_id, record.assignment_token) == (
                 assignment.job_id, assignment.assignment_token,
             ):
-                agent = None if isinstance(assignment.task, (ArchiveTask, WorkspaceInitTask)) else assignment.task.coding_agent
+                agent = None if isinstance(assignment.task, WorkspaceInitTask) else assignment.task.coding_agent
                 target = (
                     record.workspace.workspace if record.workspace else None,
                     record.workspace.generation if record.workspace else None,

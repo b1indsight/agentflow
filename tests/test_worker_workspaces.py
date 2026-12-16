@@ -140,11 +140,6 @@ async def test_creation_and_workspace_accept_the_same_base_branch(tmp_path):
         CreateFlowRequest(**args, base_branch="release/../main")
 
 
-async def release(pool, binding):
-    return await pool.release(binding, job_id=100 + binding.flow_id,
-                              token=f"release-{binding.flow_id}")
-
-
 @pytest.mark.parametrize("overflow", [False, True])
 async def test_workspace_git_commits_use_bot_and_preserve_original_coauthor(
     tmp_path, monkeypatch, overflow,
@@ -249,7 +244,7 @@ async def test_workspace_git_commits_use_bot_and_preserve_original_coauthor(
             await pool.configure_git_identity(binding, login, user_id)
 
 
-async def test_pool_reuses_warm_copy_bounds_overflow_and_fences_late_archive(tmp_path):
+async def test_pool_reuses_warm_copy_and_overflow_only_on_newer_generation(tmp_path):
     # Local bindings remain allocation fences until the controller assigns a newer generation.
     root, _, _, pool = seeded_pool(tmp_path)
     first = await acquire(pool, 1)
@@ -266,23 +261,16 @@ async def test_pool_reuses_warm_copy_bounds_overflow_and_fences_late_archive(tmp
     # Lowering the startup limit must not evict a previously occupied location.
     smaller = RepositoryWorkspaces(root, "worker-a", limit=1)
     assert await acquire(smaller, 2) == overflow
-    assert await release(pool, first) == "released"
     reused = await acquire(pool, 3, previous=first)
     assert pool.path(reused) == repo and reused.generation > first.generation
     assert (repo / ".venv/keep").read_text() == "warm"
     with pytest.raises(VcsVerificationError, match="ownership"):
-        await release(pool, first)
+        pool.baseline(first)
     assert pool.lookup("owner/repo", 3) == reused
-    assert await release(pool, overflow) == "removed"
-    assert not worktree.exists()
-    registry = await asyncio.to_thread(subprocess.check_output,
-        ["git", "worktree", "list", "--porcelain"], cwd=root / "repos/owner/repo", text=True,
-    )
-    assert str(worktree) not in registry
     replacement = await acquire(pool, 2, previous=overflow)
     assert replacement.workspace == overflow.workspace and replacement.generation > overflow.generation
     with pytest.raises(VcsVerificationError, match="ownership"):
-        await release(pool, overflow)
+        pool.baseline(overflow)
     assert pool.lookup("owner/repo", 2) == replacement and worktree.exists()
 
 
@@ -296,7 +284,6 @@ async def test_allocations_refresh_remote_baseline_without_changing_seed_or_acti
     if location != "copy":
         first = await acquire(pool, 1)
         if location == "reused-copy":
-            await release(pool, first)
             previous = first
 
     publisher = tmp_path / "publisher"
@@ -341,7 +328,6 @@ async def test_allocations_refresh_remote_baseline_without_changing_seed_or_acti
 async def test_refresh_failure_does_not_reuse_stale_code_or_change_allocation(tmp_path, failure):
     _, remote, seed, pool = seeded_pool(tmp_path, limit=1)
     binding = await acquire(pool, 1)
-    await release(pool, binding)
     before = manifest_json(pool)
     if failure == "missing-branch":
         _git("update-ref", "-d", "refs/heads/main", cwd=remote)
@@ -411,48 +397,12 @@ async def test_initial_preparation_retries_in_place_after_filesystem_repair(tmp_
     assert len(restarted.inventory()) == 2
 
 
-@pytest.mark.parametrize("problem", ["tracked", "unknown", "operation", "symlink"])
-async def test_unsafe_release_preserves_contents_and_can_retry_after_repair(tmp_path, problem):
-    _, _, _, pool = seeded_pool(tmp_path, limit=1)
-    binding = await acquire(pool, 1)
-    repo = pool.path(binding)
-    before = manifest_json(pool)
-    if problem == "tracked":
-        (repo / "README.md").write_text("preserve changes")
-    elif problem == "unknown":
-        (repo / "unknown").write_text("preserve unknown")
-    elif problem == "operation":
-        (repo / ".git/MERGE_HEAD").write_text("unsettled")
-    else:
-        saved = tmp_path / "saved"
-        repo.rename(saved)
-        repo.symlink_to(saved, target_is_directory=True)
-    with pytest.raises(VcsVerificationError):
-        await release(pool, binding)
-    assert manifest_json(pool) == before
-    assert repo.exists()
-    if problem == "tracked":
-        assert (repo / "README.md").read_text() == "preserve changes"
-        (repo / "README.md").write_text("base\n")
-    elif problem == "unknown":
-        assert (repo / "unknown").read_text() == "preserve unknown"
-        (repo / "unknown").unlink()
-    elif problem == "operation":
-        assert (repo / ".git/MERGE_HEAD").read_text() == "unsettled"
-        (repo / ".git/MERGE_HEAD").unlink()
-    else:
-        repo.unlink()
-        saved.rename(repo)
-    assert await release(pool, binding) == "released"
-    assert pool.lookup("owner/repo", 1) == binding
-
-
 async def test_pool_rejects_corrupt_manifest_and_unproven_missing_workspace(tmp_path):
     root, _, _, pool = seeded_pool(tmp_path)
     binding = await acquire(pool, 1)
     shutil.rmtree(pool.path(binding))
     with pytest.raises(VcsVerificationError, match="missing"):
-        await release(pool, binding)
+        pool.lookup("owner/repo", 1)
     manifest = KeyValue(root, "workspace/slot/" + binding.workspace)
     manifest.set("corrupt")
     with pytest.raises(VcsVerificationError, match="manifest"):
@@ -466,7 +416,11 @@ async def test_pool_does_not_adopt_a_replacement_at_a_previously_removed_locatio
     await acquire(pool, 1)
     removed = await acquire(pool, 2)
     path = pool.path(removed)
-    assert await release(pool, removed) == "removed"
+    # Recreate the persisted state left by a pre-v53 worktree removal.
+    _git("worktree", "remove", str(path), cwd=seed)
+    slot = pool._owned(pool._load(), removed)
+    slot.directory_identity = None
+    pool._write_slots(slot)
     shutil.copytree(seed, path)
     with pytest.raises(VcsVerificationError, match="unexpectedly exists"):
         await acquire(pool, 3, previous=removed)
@@ -521,7 +475,6 @@ async def test_bootstrap_clones_atomically_with_current_token_and_task_baseline(
     assert await asyncio.to_thread(subprocess.check_output,
                                    ["git", "show", "HEAD:README.md"], cwd=repo) == b"base\n"
     assert not refreshes  # A new clone already obtained the current remote baseline.
-    await release(pool, binding)
     _git("checkout", "trunk", cwd=seed)
     (seed / "README.md").write_text("updated trunk\n")
     _git("commit", "-am", "advance non-default baseline", cwd=seed)
@@ -584,7 +537,6 @@ async def test_reuse_refuses_baseline_that_would_overwrite_ignored_cache(tmp_pat
     repo = pool.path(binding)
     (repo / ".venv").mkdir()
     (repo / ".venv/keep").write_text("cache must survive")
-    await release(pool, binding)
     (seed / ".venv").mkdir()
     (seed / ".venv/keep").write_text("new tracked source")
     commit_and_push(seed, "new baseline conflicts with old cache", add=("-f", ".venv/keep"))
@@ -617,7 +569,6 @@ async def test_jj_reuse_preserves_cache_with_unusual_paths_or_blocking_ancestors
         (repo / ".venv").mkdir()
         preserved = repo / ".venv" / name
         preserved.write_text("cache must survive")
-    await release(pool, binding)
     (seed / ".venv").mkdir()
     (seed / ".venv" / name).write_text("new tracked source")
     commit_and_push(seed, "new baseline conflicts with cache", add=("-f", f".venv/{name}"))
@@ -638,7 +589,6 @@ async def test_jj_copy_refreshes_remote_without_moving_seed_bookmarks(tmp_path, 
     await init_jj_seed(root, remote, seed, colocated, environment)
     binding = await acquire(pool, 1)
     assert (pool.path(binding) / ".jj").is_dir()
-    assert await release(pool, binding) == "released"
     state_command = ["jj", "log", "-r", "@ | main | main@origin", "--no-graph", "-T", "commit_id"]
     before = await asyncio.to_thread(subprocess.check_output, state_command, cwd=seed, env=environment)
     (publisher / "README.md").write_text("updated committed baseline\n")

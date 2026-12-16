@@ -10,7 +10,6 @@ from loguru import logger
 from pluggy import PluginManager
 
 from app.contracts.protocol.execution import (
-    ArchiveResult,
     AskResult,
     CodingResult,
     Failed,
@@ -30,12 +29,7 @@ from app.contracts.result_models import (
 from app.contracts.turn_content import coding_failure_status
 from app.controler.config import ServerSettings
 from app.controler.tasks import drain_bounded
-from app.controler.workflow.archive import (
-    archive_plan,
-    merge_notice_plan,
-    retry_failed_archive,
-    verify_archive,
-)
+from app.controler.workflow.archive import merge_notice_plan
 from app.controler.workflow.attempts import AttemptService
 from app.controler.workflow.effects import ResultEffects
 from app.controler.workflow.initial import initial_plan
@@ -154,6 +148,8 @@ class ResultApplication:
             job = self.jobs.get_job(job_id)
             if job is not None and job.result_applied_at is not None:
                 return job.state
+            if job and job.kind is JobKind.ARCHIVE and job.assigned_worker_id is not None:
+                raise ValueError("historical workspace archive results are read-only")
             if (job and job.kind in {JobKind.INITIAL, JobKind.ASK}
                     and job.verify_next_at is not None and self.database.now() < job.verify_next_at):
                 raise ResultPending(job.verify_last_error or "GitHub read deferred")
@@ -286,8 +282,8 @@ class ResultApplication:
             # of the immutable merge conclusion or a reason to retain a Worker.
             self.jobs.set_job_error(job_id, failure)
             raise ResultPending(failure)
-        if failure and (plan.pr_turn is not None or plan.archive is not None):
-            # Code delivery or cleanup already happened. Preserve its receipts so
+        if failure and plan.pr_turn is not None:
+            # Code delivery already happened. Preserve its receipts so
             # explicit retry repairs only GitHub without another worker run.
             with self.flows.locked(plan.flow_id) as context:
                 tx = context.database
@@ -456,11 +452,6 @@ class ResultApplication:
                 tx, base, flow, job, attempt, batch, result, revision_error,
                 in_review_label=self.settings.in_review_label, reviewers=self.settings.reviewers,
             )
-        if isinstance(result, ArchiveResult):
-            return archive_plan(
-                tx, base, flow, job, result,
-                done_label=self.settings.done_label, in_review_label=self.settings.in_review_label,
-            )
         raise TypeError(f"unsupported result: {type(result).__name__}")
 
     @staticmethod
@@ -520,25 +511,8 @@ class ResultApplication:
                 attempts_tx.update_attempt(attempt)
         if retired:
             return
-        if job.kind is JobKind.ARCHIVE:
-            if failure or plan.state is JobState.FAILED:
-                if retry_failed_archive(tx, flow, job):
-                    if flow.state is FlowState.BLOCKED:
-                        flows_tx.transition(flow, FlowEvent.RETRY_REQUESTED)
-                else:
-                    flows_tx.transition(flow, FlowEvent.RESULT_FAILED)
-                return
-            assert plan.archive is not None
-            try:
-                verify_archive(tx, flow, job, plan.archive)
-            except ValueError as error:
-                raise ResultPending(str(error)) from error
         state = FlowState.BLOCKED if failure else plan.flow_state
-        if state is FlowState.ARCHIVED:
-            # Archive and ownership release happen after this result's completion
-            # marker, in the same transaction, once the Attempt's resources settle.
-            flows_tx.transition(flow, FlowEvent.CLEANUP_APPLIED)
-        elif state is FlowState.BLOCKED:
+        if state is FlowState.BLOCKED:
             flows_tx.transition(flow, FlowEvent.RESULT_FAILED)
         elif state is not None:
             raise ValueError(f"unsupported result Flow outcome: {state}")

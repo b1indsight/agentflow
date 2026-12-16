@@ -107,7 +107,7 @@ class ResultPlan(FrozenModel):
     input_request: str | None = None
     pr_turn: CodingResult | None = None
     addressed_sha: str | None = None
-    archive: ArchiveResult | None = None
+    archive: ArchiveResult | None = None  # Read-only pre-v53 result plans.
     archive_notice: MergeArchiveNotice | None = None
     batch_id: int | None = None
     batch_state: BatchState | None = None

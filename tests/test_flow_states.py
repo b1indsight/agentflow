@@ -239,7 +239,6 @@ async def test_failed_initial_attempt_stops_workspace_before_resume(
     )
     assert await subject.results.apply(job.id) is JobState.FAILED
     state.acknowledge(job.id, JobState.FAILED)
-    state.reconcile_acknowledgement()
     for item in pool.inventory():
         assert store.workers.report_workspace("worker-a", "epoch", item)
     assert store.flows.get_flow_execution(flow.id).released_at is None
@@ -267,7 +266,6 @@ async def test_failed_initial_attempt_stops_workspace_before_resume(
     assert next(w for w in store.workers.list_workspaces("worker-a")
                 if w.workspace == job.workspace).generation == binding.generation + 1
     owner.on_stop_accepted(stop.fence())
-    state.reconcile_acknowledgement()
     for item in pool.inventory():
         assert store.workers.report_workspace("worker-a", "epoch", item)
     assert store.flows.get_flow(flow.id).state is FlowState.ARCHIVED

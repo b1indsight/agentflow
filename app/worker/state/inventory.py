@@ -22,7 +22,7 @@ class WorkspaceSlot(BaseModel):
     relative_path: str
     kind: Literal["copy", "worktree"]
     directory_identity: tuple[int, int] | None = None
-    # Exact destructive-operation intent, persisted only after physical ownership checks.
+    # Retain pre-v53 release evidence until the next generation claims this slot.
     release_job_id: int | None = None
     release_assignment_token: str | None = None
 
