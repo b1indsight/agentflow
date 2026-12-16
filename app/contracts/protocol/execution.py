@@ -32,6 +32,7 @@ from app.domain.models import (
     JobState,
     PushCapability,
     VcsKind,
+    WorkspaceBinding,
     WorkspaceDiff,
 )
 
@@ -243,6 +244,13 @@ class AssignmentArguments(ExecutionIdentity):
     secret: WirePushCapability | None = None
     model: str | None = None
     effort: str | None = None
+
+    @property
+    def binding(self) -> WorkspaceBinding:
+        """Project the wire fields onto the same identity used by inventory and recovery."""
+        return WorkspaceBinding(
+            workspace=self.workspace, repository=self.task.repo, generation=self.generation, flow_id=self.flow_id,
+        )
 
     @model_validator(mode="after")
     def _flow_identity(self) -> Self:

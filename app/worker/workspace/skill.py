@@ -8,7 +8,7 @@ from collections import Counter
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Annotated
+from typing import TYPE_CHECKING, Annotated
 from xml.sax.saxutils import escape
 
 import yaml
@@ -25,6 +25,9 @@ from app.worker.workspace.vcs import (
     _vcs_environment,
     filesystem_operation,
 )
+
+if TYPE_CHECKING:
+    from app.worker.workspace.workspaces import RepositoryWorkspaces, Workspace
 
 SkillName = Annotated[str, Field(pattern=r"^[a-z0-9]+(-[a-z0-9]+)*$", max_length=64)]
 SKILL_LINKS = TypeAdapter(dict[SkillName, str])
@@ -153,7 +156,7 @@ def _published_snapshot(path: Path) -> bool:
         return handle.read(66) == path.name.encode() + b"\n"
 
 
-class SkillSnapshots:
+class SkillService:
     """Publish local versions and pin one for each installation on the worker's event loop."""
 
     def __init__(self, root: Path, inference: Callable[[], Path], workspaces: Callable[[], Iterable[Path]]):
@@ -164,38 +167,32 @@ class SkillSnapshots:
         self.repository: str | None = None
         self.pending: asyncio.Task[None] | None = None
 
-    async def install_always_on(self, workspace: Path, receipt: SkillLinks) -> None:
-        """Pin the current snapshot and eagerly link always-on skills during workspace initialization."""
+    @classmethod
+    def for_pool(cls, pool: "RepositoryWorkspaces") -> "SkillService":
+        return cls(pool.root, lambda: pool.inference_path, pool._registered_paths)
+
+    def for_workspace(self, workspace: "Workspace") -> "WorkspaceSkills":
+        """Keep each ASK selection local even when two calls share a slot."""
+        return WorkspaceSkills(self, workspace)
+
+    def clear(self, slot: str, workspace: Path) -> None:
+        receipt = SkillLinks(self.root, slot)
         clear_skill_links(workspace, receipt)
         receipt.unpin()
-        async with self.acquire() as checkout:
-            if checkout is None:
-                return
+
+    def install_always_on(self, slot: str, workspace: Path, checkout: Path | None) -> None:
+        """Repair interrupted installs under the caller's checkout lock and snapshot pin."""
+        self.clear(slot, workspace)
+        if checkout is not None:
+            receipt = SkillLinks(self.root, slot)
             link_always_on_skills(checkout, workspace, receipt)
-            # Persist the slot pin before releasing the in-memory pin so pruning across RPCs keeps it.
             receipt.pin(checkout.name)
 
-    def optional_candidates(self, workspace: Path, receipt: SkillLinks) -> tuple[Path | None, list[SkillMetadata]]:
-        """Read optional skill candidates from the workspace slot's pinned snapshot."""
-        sha = receipt.pinned()
-        if sha is None:
-            return None, []
+    def _checkout(self, sha: str) -> Path:
         checkout = self._inference() / "skill-repositories" / sha
         if not _published_snapshot(checkout):
             raise VcsVerificationError("bootstrap", "pinned skill snapshot unavailable")
-        return checkout, list_optional_skills(checkout, workspace, receipt)
-
-    def link_selected(self, checkout: Path, workspace: Path, selected: list[str], receipt: SkillLinks) -> None:
-        """Link ask-selected optional skills from the pinned snapshot without model calls."""
-        if not _published_snapshot(checkout):
-            raise VcsVerificationError("bootstrap", "pinned skill snapshot unavailable")
-        self._pins[checkout] += 1
-        try:
-            link_selected_skills(checkout, workspace, selected, receipt)
-        finally:
-            self._pins[checkout] -= 1
-            if not self._pins[checkout]:
-                del self._pins[checkout]
+        return checkout
 
     def reset(self) -> None:
         """Disable shared skills for new work without discarding local snapshots or live pins."""
@@ -306,6 +303,38 @@ class SkillSnapshots:
                     path.rename(retired / path.name)
             finally:
                 await filesystem_operation(shutil.rmtree, retired)
+
+
+class WorkspaceSkills:
+    """Use the same pinned snapshot throughout one ASK turn."""
+
+    def __init__(self, snapshots: SkillService, workspace: "Workspace") -> None:
+        self._snapshots = snapshots
+        self._workspace = workspace
+        self._receipt = SkillLinks(snapshots.root, workspace.binding.workspace)
+        self._selection: Path | None = None
+
+    def optional_candidates(self) -> list[SkillMetadata]:
+        workspace = self._workspace.path
+        self._selection = None
+        sha = self._receipt.pinned()
+        if sha is None:
+            return []
+        checkout = self._snapshots._checkout(sha)
+        candidates = list_optional_skills(checkout, workspace, self._receipt)
+        self._selection = checkout
+        return candidates
+
+    def link_selected(self, selected: list[str]) -> None:
+        workspace = self._workspace.path
+        # The model turn may outlive the pin used when listing candidates.
+        if self._selection is None or self._receipt.pinned() != self._selection.name:
+            raise VcsVerificationError("bootstrap", "pinned skill snapshot changed")
+        checkout = self._snapshots._checkout(self._selection.name)
+        link_selected_skills(checkout, workspace, selected, self._receipt)
+
+    def directories(self) -> tuple[Path, ...]:
+        return skill_link_dirs(self._workspace.path, self._receipt)
 
 
 def _catalog(checkout: Path) -> dict[str, tuple[Path, SkillMetadata]]:

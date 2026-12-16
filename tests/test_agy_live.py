@@ -76,7 +76,7 @@ async def test_agy_delivers_and_revises_with_real_cli(tmp_path: Path, initial_wo
     assert len(calls) == 1 and calls[0][1] == first.commit_sha
     branch_ref = f"refs/heads/{task.branch}"
     assert await _run(remote, "git", "rev-parse", branch_ref) == first.commit_sha
-    checkout = pool.path(pool.lookup(task.repo, task.flow_id))
+    checkout = (await pool.get(journal.workspace_target(assignment))).path
     await _run(checkout, sys.executable, "-B", "-c", "from counter import increment; assert increment(4) == 5")
 
     journal.record_terminal(Succeeded(job_id=assignment.job_id, assignment_token=assignment.assignment_token,

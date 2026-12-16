@@ -40,7 +40,7 @@ from app.domain.models import (
 )
 from app.worker.agents.base import CodingAgent
 from app.worker.execution.mcp import FlowToolCaller, WorkerMCP
-from app.worker.state.execution import ExecutionState, ExecutionStateError
+from app.worker.state.execution import ExecutionState
 from app.worker.state.record import AgentInvocationRecord
 from app.worker.workspace.credentials import push_redactions, require_gh
 from app.worker.workspace.prompts import (
@@ -48,7 +48,7 @@ from app.worker.workspace.prompts import (
     build_initial_correction_prompt,
     build_initial_prompt,
 )
-from app.worker.workspace.skill import SkillMetadata, skill_link_dirs
+from app.worker.workspace.skill import SkillMetadata, SkillService
 from app.worker.workspace.vcs import (
     VcsExecutionContext,
     VcsVerificationError,
@@ -61,6 +61,7 @@ from app.worker.workspace.vcs import (
     verify_revision_outcome,
     verify_vcs_outcome,
 )
+from app.worker.workspace.workspace import Workspace, WorkspaceOwnershipError
 from app.worker.workspace.workspaces import RepositoryWorkspaces
 
 VCS_VERIFICATION_EXIT_CODE = 65
@@ -153,6 +154,7 @@ class WorkerExecutor:
         worker_id: str,
         state: ExecutionState,
         workspaces: RepositoryWorkspaces,
+        skills: SkillService | None = None,
         allowed_agents: Mapping[str, CodingAgent] | None = None,
         renew: Callable[[AssignmentArguments], Awaitable[PushCapability]] | None = None,
     ) -> None:
@@ -165,16 +167,25 @@ class WorkerExecutor:
         if workspaces.root != worker_root.absolute() or workspaces.worker_id != worker_id:
             raise ValueError("shared workspace pool belongs to another worker/root")
         self.workspaces = workspaces
+        self.skills = skills or SkillService.for_pool(workspaces)
 
     async def execute(
         self, task: ExecutionTask, secret: PushCapability | None = None,
         *, tool_caller: FlowToolCaller
     ) -> ExecutionResult:
         """Use the execution owner's tool caller, independent of the current connection."""
+        assignment = self.state.assignment
+        if assignment is None or assignment.task != task:
+            if isinstance(task, CodingTask):
+                return _vcs_failure(task.resume_session_id, "", "binding", "coding assignment target is missing")
+            detail = "ask assignment target is missing" if isinstance(task, AskTask) else "workspace initialization target changed"
+            raise VcsVerificationError("binding", detail)
         scope = push_redactions.set(self.state.push_tokens)
         try:
             if isinstance(task, WorkspaceInitTask):
-                return await self._initialize_workspace(task, secret)
+                await self._open_workspace(assignment, secret)
+                return WorkspaceInitResult()
+
             if task.coding_agent is None or task.coding_agent == self.code_agent.backend:
                 agent: CodingAgent | None = self.code_agent
             else:
@@ -182,17 +193,23 @@ class WorkerExecutor:
             if agent is None:
                 raise ValueError(f"coding agent {task.coding_agent} is not authorized on this worker")
             if isinstance(task, AskTask):
-                return await self._ask(task, agent)
-            result = await self._code(task, secret, tool_caller, agent)
+                workspace = await self._open_workspace(assignment)
+                return await self._ask(task, agent, assignment, workspace)
+            try:
+                if task.pr_number is not None and not task.resume_session_id:
+                    raise VcsVerificationError("session", "existing PR requires the original session")
+                capability = await self._credentials(secret, task.repo, assignment)
+                workspace = await self._open_workspace(assignment)
+            except VcsVerificationError as error:
+                return _vcs_failure(task.resume_session_id, "", error.stage, str(error))
+            except OSError:
+                return _vcs_failure(task.resume_session_id, "", "bootstrap", "repository filesystem preparation failed")
+            result = await self._code(task, capability, tool_caller, agent, assignment, workspace)
         finally:
             push_redactions.reset(scope)
         try:
-            record = self.state.load()
-            if record is not None and record.workspace_bound and record.workspace is not None:
-                diff = await self.workspaces.diff(record.workspace)
-                if diff is not None:
-                    result.workspace_diff, _ = diff
-        except (OSError, ExecutionStateError, VcsVerificationError, subprocess.CalledProcessError) as error:
+            result.workspace_diff, _ = await workspace.diff()
+        except (OSError, VcsVerificationError, subprocess.CalledProcessError) as error:
             # Display metadata must not turn a completed coding task into a failure.
             logger.debug("workspace diff unavailable after execution: {}", type(error).__name__)
         if result.session_id:
@@ -203,47 +220,48 @@ class WorkerExecutor:
                 logger.debug("usage unavailable after coding: {}", type(error).__name__)
         return result
 
-    async def _initialize_workspace(self, task: WorkspaceInitTask, secret: PushCapability | None) -> WorkspaceInitResult:
-        assignment = self.state.assignment
-        if assignment is None or assignment.task != task:
-            raise VcsVerificationError("binding", "workspace initialization target changed")
-        capability = await self._credentials(secret, task.repo, assignment)
-        binding = await self.workspaces.claim(
-            task.repo, task.flow_id, assignment.workspace, assignment.generation,
-            base_branch=task.base_branch, remote="origin", push_token=capability,
-        )
-        self.state.bind_workspace(binding)
-        workspace = self.workspaces.path(binding)
-        await self.workspaces.skills.install_always_on(workspace, self.workspaces.skill_receipt(binding))
-        return WorkspaceInitResult()
+    async def _open_workspace(
+        self, assignment: AssignmentArguments, secret: PushCapability | None = None,
+    ) -> Workspace:
+        binding = self.state.workspace_target(assignment)
+        task = assignment.task
+        if isinstance(task, WorkspaceInitTask):
+            capability = await self._credentials(secret, task.repo, assignment)
+            workspace = await self.workspaces.get(
+                binding, initial_target=lambda: self.state.workspace_target(assignment),
+                base_branch=task.base_branch, push_token=capability, skills=self.skills,
+            )
+        else:
+            try:
+                workspace = await self.workspaces.get(binding)
+            except WorkspaceOwnershipError as error:
+                # Keep the public failure detail used in retry prompts.
+                kind = "ask" if isinstance(task, AskTask) else "coding"
+                raise VcsVerificationError("binding", f"{kind} workspace changed") from error
+        self.state.bind_workspace(workspace.binding)
+        return workspace
 
-    async def _ask(self, task: AskTask, agent: CodingAgent) -> AskResult:
-        """Run read-only workspace preparation (naming + optional skill linking) with utility model settings."""
-        assignment = self.state.assignment
-        if assignment is None or assignment.task != task:
-            raise VcsVerificationError("binding", "ask assignment target is missing")
-        binding = self.workspaces.lookup(task.repo, task.flow_id)
-        if (binding.workspace, binding.generation) != (assignment.workspace, assignment.generation):
-            raise VcsVerificationError("binding", "ask workspace changed")
-        self.state.bind_workspace(binding)
-        workspace = self.workspaces.path(binding)
-        receipt = self.workspaces.skill_receipt(binding)
-        snapshot, candidates = self.workspaces.skills.optional_candidates(workspace, receipt)
+    async def _ask(
+        self, task: AskTask, agent: CodingAgent, assignment: AssignmentArguments, workspace: Workspace,
+    ) -> AskResult:
+        """Run read-only workspace preparation with utility model settings."""
+        skills = self.skills.for_workspace(workspace)
+        candidates = skills.optional_candidates()
         if not task.need_naming and not candidates:
             return AskResult()
 
         prompt, schema = _build_ask_request(task, candidates)
-        head_before, jj_before = await _head_snapshot(workspace)
+        head_before, jj_before = await _head_snapshot(workspace.path)
         context = CodingExecutionContext(
             images=tuple(task.images),
-            skill_dirs=skill_link_dirs(workspace, receipt),
+            skill_dirs=skills.directories(),
             keep_session=False,
         )
         with tempfile.TemporaryDirectory(prefix="agentflow-ask-schema-") as schema_dir:
             schema_path = Path(schema_dir) / "output-schema.json"
             schema_path.write_text(json.dumps(schema, ensure_ascii=False, allow_nan=False), encoding="utf-8")
             run = await agent.start(
-                prompt, workspace, output_schema=schema_path, context=context,
+                prompt, workspace.path, output_schema=schema_path, context=context,
                 model=assignment.model, effort=assignment.effort, max_output_bytes=16384,
             )
         self.state.record_invocation(AgentInvocationRecord(
@@ -251,9 +269,9 @@ class WorkerExecutor:
         ))
         if run.exit_code or run.failure_kind:
             raise VcsVerificationError("ask", run.failure_detail or "ask preparation failed")
-        await require_idle_repository(workspace)
+        await require_idle_repository(workspace.path)
         head_after, jj_after = await _head_snapshot(
-            workspace, check_git=head_before is not None, check_jj=jj_before is not None,
+            workspace.path, check_git=head_before is not None, check_jj=jj_before is not None,
         )
         if head_before is not None and head_after != head_before:
             raise VcsVerificationError("ask", "ask preparation moved repository HEAD")
@@ -287,13 +305,12 @@ class WorkerExecutor:
             if (not isinstance(raw_skills, list)
                     or any(not isinstance(item, str) or item not in allowed for item in raw_skills)):
                 raise VcsVerificationError("ask", "invalid skill selection")
-            assert snapshot is not None
-            self.workspaces.skills.link_selected(snapshot, workspace, list(dict.fromkeys(raw_skills)), receipt)
+            skills.link_selected(list(dict.fromkeys(raw_skills)))
 
         return AskResult(title=title, branch_slug=branch_slug, session_id=run.session_id)
 
     async def _credentials(
-        self, secret: PushCapability | None, repository: str, assignment: AssignmentArguments | None,
+        self, secret: PushCapability | None, repository: str, assignment: AssignmentArguments,
     ) -> PushCapability:
         if secret is None or secret.repository != repository:
             raise VcsVerificationError("capability", "push credential is missing or belongs to another repository")
@@ -302,7 +319,7 @@ class WorkerExecutor:
             raise VcsVerificationError("capability", "push credential has no expiry timezone")
         self.state.push_tokens.add(push.token)
         if push.expires_at <= utcnow():
-            if self.renew is None or assignment is None or self.state.assignment is not assignment:
+            if self.renew is None or self.state.assignment is not assignment:
                 raise VcsVerificationError("capability", "push credential renewal unavailable")
             push = await self.renew(assignment)
             if (self.state.assignment is not assignment or push.repository != repository
@@ -317,38 +334,25 @@ class WorkerExecutor:
         return push
 
     async def _code(
-        self, task: CodingTask, secret: PushCapability | None, tool_caller: FlowToolCaller, agent: CodingAgent,
+        self, task: CodingTask, capability: PushCapability, tool_caller: FlowToolCaller,
+        agent: CodingAgent, assignment: AssignmentArguments, workspace: Workspace,
     ) -> CodingResult:
         try:
-            assignment = self.state.assignment
-            if assignment is None or assignment.task != task:
-                raise VcsVerificationError("binding", "coding assignment target is missing")
-            if task.pr_number is not None and not task.resume_session_id:
-                raise VcsVerificationError("session", "existing PR requires the original session")
-            model = assignment.model
-            effort = assignment.effort
-            capability = await self._credentials(secret, task.repo, assignment)
-            binding = self.workspaces.lookup(task.repo, task.flow_id)
-            if (binding.workspace, binding.generation) != (assignment.workspace, assignment.generation):
-                raise VcsVerificationError("binding", "coding workspace changed")
-            self.state.bind_workspace(binding)
-            workspace = self.workspaces.path(binding)
-            answer_sha = await local_commit(workspace) if task.purpose == "answer" else None
+            answer_sha = await local_commit(workspace.path) if task.purpose == "answer" else None
             if (task.pr_number or task.previous_head_sha) and answer_sha is None:
-                vcs_context = await prepare_pr_context(workspace, task.branch, capability, remote=task.remote)
+                vcs_context = await prepare_pr_context(workspace.path, task.branch, capability, remote=task.remote)
             else:
                 vcs_context = await prepare_vcs_context(
-                    workspace, task.branch, remote=task.remote, ignore_working_copy=answer_sha is not None,
+                    workspace.path, task.branch, remote=task.remote, ignore_working_copy=answer_sha is not None,
                 )
                 vcs_context = replace(vcs_context, push_token=capability)
                 if task.resume_session_id and task.pr_number is None:
-                    baseline = self.workspaces.baseline(binding)
+                    baseline = workspace.baseline
                     vcs_context = replace(vcs_context, git_base_sha=baseline, jj_ancestor_sha=baseline,
                                           jj_base_sha=baseline if vcs_context.jj_base_sha else None)
             if answer_sha is None:
-                await self.workspaces.configure_git_identity(binding, capability.bot_login, capability.bot_user_id)
-            receipt = self.workspaces.skill_receipt(binding)
-            skill_dirs = skill_link_dirs(workspace, receipt)
+                await workspace.configure_git_identity(capability.bot_login, capability.bot_user_id)
+            skill_dirs = self.skills.for_workspace(workspace).directories()
         except VcsVerificationError as error:
             return _vcs_failure(task.resume_session_id, "", error.stage, str(error))
         except OSError:
@@ -380,13 +384,13 @@ class WorkerExecutor:
                 )
                 if task.resume_session_id:
                     try:
-                        run = await agent.resume(task.resume_session_id, prompt, cwd=workspace,
+                        run = await agent.resume(task.resume_session_id, prompt, cwd=workspace.path,
                                                  output_schema=schema_path, context=context)
                     except SessionUnavailable:
                         return self._session_unavailable(task.resume_session_id)
                 else:
                     run = await agent.start(
-                        prompt, workspace, output_schema=schema_path, context=context, model=model, effort=effort,
+                        prompt, workspace.path, output_schema=schema_path, context=context, model=assignment.model, effort=assignment.effort,
                     )
                 session_id = task.resume_session_id or run.session_id
                 corrections = 0
@@ -402,12 +406,12 @@ class WorkerExecutor:
                     expired = (bool(session_id) and answer_sha is None and mcp.input_request is None
                                and capability.expires_at <= utcnow())
                     if expired:
-                        capability = await self._credentials(secret, task.repo, assignment)
+                        capability = await self._credentials(capability, task.repo, assignment)
                         context = replace(context, github=capability)
                         mcp.vcs_context = vcs_context = replace(vcs_context, push_token=capability)
                     result = await self._turn_result(task, run, vcs_context, mcp, answer_sha)
                     # Verification awaits subprocesses; check authority before accepting or resuming.
-                    if self.state.assignment is not assignment or self.workspaces.lookup(task.repo, task.flow_id) != binding:
+                    if self.state.assignment is not assignment:
                         raise VcsVerificationError("binding", "assignment changed during completion checks")
                     if (result.exit_code == 0 or not session_id
                             or corrections == CORRECTION_LIMIT):
@@ -431,7 +435,7 @@ class WorkerExecutor:
                                 result.failure_stage, corrections)
                     try:
                         run = await agent.resume(
-                            session_id, correction, cwd=workspace,
+                            session_id, correction, cwd=workspace.path,
                             output_schema=schema_path, context=context,
                         )
                     except SessionUnavailable:

@@ -1,6 +1,7 @@
 """Direct inventory, concurrent execution, and independently recoverable Flow journals."""
 
 import asyncio
+import json
 import shutil
 
 import pytest
@@ -26,6 +27,7 @@ from app.persistence.flows import FlowStore
 from app.worker.config import WorkerSettings
 from app.worker.execution.executor import WorkerExecutor
 from app.worker.runtime import WorkerRuntime
+from app.worker.state.database import INFERENCE, KeyValue
 from app.worker.state.execution import ExecutionState, ExecutionStateError
 from app.worker.workspace.vcs import VcsVerificationError
 from app.worker.workspace.workspaces import RepositoryWorkspaces, WorkspaceBinding
@@ -34,7 +36,7 @@ from tests.test_worker_executor import RecordingAgent, RecordingToolCaller, assi
 from tests.test_worker_workspaces import managed_seed
 from tests.test_workspace_claims import claim as claim_job
 from tests.test_workspace_claims import connect, finish, provision, queued
-from tests.worker_storage import journal_json, manifest_json
+from tests.worker_storage import journal_json, manifest_json, prepare_workspace
 
 
 def assignment(flow: int, workspace: str, generation: int = 1) -> AssignmentArguments:
@@ -56,22 +58,70 @@ def init_assignment(flow: int, workspace: str, generation: int = 1) -> Assignmen
 
 
 async def claim(pool, flow, target):
-    return await pool.claim("owner/repo", flow, target.workspace, target.generation,
-                            base_branch="main", remote="origin", push_token=None)
+    binding = WorkspaceBinding(repository="owner/repo", flow_id=flow, workspace=target.workspace,
+                               generation=target.generation)
+    await prepare_workspace(pool, binding)
+    return binding
 
 
 def test_default_workspace_is_real_stable_and_not_adopted_after_replacement(tmp_path):
     pool = RepositoryWorkspaces(tmp_path, "worker-a")
-    initial = pool.initialize()
+    pool.initialize()
+    initial = pool.inventory()[0]
     path = pool.inference_path
     assert initial.repository is None and initial.flow_id is None and path.is_dir()
-    assert pool.inventory() == [initial]
+    assert pool.inventory() == (initial,)
     restarted = RepositoryWorkspaces(tmp_path, "worker-a")
-    assert restarted.initialize() == initial and restarted.inference_path == path
+    restarted.initialize()
+    assert restarted.inventory()[0] == initial and restarted.inference_path == path
     path.rename(path.with_name("saved"))
     path.mkdir()
     with pytest.raises(VcsVerificationError, match="identity"):
         restarted.initialize()
+
+
+@pytest.mark.parametrize("created", [False, True])
+def test_resume_reserved_default_directory_after_restart(tmp_path, monkeypatch, created):
+    # A crash between reserving the ID and recording the directory may leave a foreign path.
+    pool = RepositoryWorkspaces(tmp_path, "worker-a")
+    mkdir = type(tmp_path).mkdir
+
+    def interrupt(path, *args, **kwargs):
+        if path.parent == tmp_path / "inference":
+            raise OSError("interrupted")
+        return mkdir(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(type(tmp_path), "mkdir", interrupt)
+        with pytest.raises(OSError, match="interrupted"):
+            pool.initialize()
+    reservation = KeyValue(tmp_path, INFERENCE).get()
+    assert reservation is not None
+    reserved = json.loads(reservation)["workspace"]
+    path = tmp_path / "inference" / reserved
+    restarted = RepositoryWorkspaces(tmp_path, "worker-a")
+    if created:
+        path.mkdir(parents=True)
+        with pytest.raises(VcsVerificationError, match="requires recovery"):
+            restarted.initialize()
+    else:
+        restarted.initialize()
+        assert restarted.inference_path == path
+
+
+@pytest.mark.parametrize("invalid", [
+    {"workspace": "../escape"},
+    {"workspace": "a" * 32, "slot_id": "b" * 32},
+    {"workspace": "a" * 32, "directory_identity": [1]},
+])
+def test_invalid_default_record_cannot_be_adopted(tmp_path, invalid):
+    pool = RepositoryWorkspaces(tmp_path, "worker-a")
+    pool.initialize()
+    record = KeyValue(tmp_path, INFERENCE)
+    record.set(json.dumps(invalid))
+    with pytest.raises(VcsVerificationError, match="invalid workspace manifest"):
+        pool.initialize()
+    assert record.get() == json.dumps(invalid)
 
 
 async def test_provision_obeys_each_worker_quota_without_binding_or_credentials(tmp_path):
@@ -90,7 +140,8 @@ async def test_provision_obeys_each_worker_quota_without_binding_or_credentials(
             assert path.is_dir() and not list(path.iterdir())
         assert not (pool.root / "repos").exists()
         smaller = RepositoryWorkspaces(pool.root, pool.worker_id, limit=1)
-        assert await smaller.provision("owner/repo") == inventory
+        await smaller.provision("owner/repo")
+        assert smaller.inventory() == inventory
         await pool.provision("other/repo")
         assert len([i for i in pool.inventory() if i.repository == "other/repo"]) == pool.limit
 
@@ -98,7 +149,8 @@ async def test_provision_obeys_each_worker_quota_without_binding_or_credentials(
 async def test_exact_claim_accepts_assigned_generation_and_rejects_stale_or_conflicting_binding(tmp_path):
     root, _ = managed_seed(tmp_path)
     pool = RepositoryWorkspaces(root, "worker-a")
-    first, second = (await pool.provision("owner/repo"))[1:]
+    await pool.provision("owner/repo")
+    first, second = pool.inventory()[1:]
     with pytest.raises(VcsVerificationError, match="identity or generation"):
         await claim(pool, 1, first.model_copy(update={"workspace": "f" * 32}))
     assert all(i.flow_id is None for i in pool.inventory())
@@ -116,14 +168,27 @@ async def test_exact_claim_accepts_assigned_generation_and_rejects_stale_or_conf
     assert [item.workspace for item in inventory if item.flow_id == 1] == [first.workspace]
     previous = next(item for item in inventory if item.workspace == second.workspace)
     assert previous.flow_id is None and previous.generation == second.generation
-    assert pool.lookup("owner/repo", 1) == moved
+    assert (await pool.get(moved)).path.name == first.workspace
+    # A late request must not follow the Flow to its new directory or prepare another one.
+    before = manifest_json(pool)
+    for stale in (
+        bound,
+        moved.model_copy(update={"generation": moved.generation + 1}),
+        moved.model_copy(update={"flow_id": 2}),
+        moved.model_copy(update={"repository": "other/repo"}),
+        moved.model_copy(update={"workspace": second.workspace}),
+    ):
+        with pytest.raises(VcsVerificationError, match="ownership"):
+            await pool.get(stale)
+    assert manifest_json(pool) == before
 
 
 @pytest.mark.parametrize("overflow", [False, True])
 async def test_restart_retains_fence_until_newer_claim(tmp_path, overflow):
     root, _ = managed_seed(tmp_path)
     pool = RepositoryWorkspaces(root, "worker-a")
-    targets = (await pool.provision("owner/repo"))[1:]
+    await pool.provision("owner/repo")
+    targets = pool.inventory()[1:]
     target = targets[int(overflow)]
     binding = await claim(pool, 1, target)
     restarted = RepositoryWorkspaces(root, "worker-a")
@@ -132,15 +197,26 @@ async def test_restart_retains_fence_until_newer_claim(tmp_path, overflow):
     assert reported.generation == binding.generation
     with pytest.raises(VcsVerificationError, match="bound"):
         await claim(restarted, 2, target)
-    assert next(i for i in await restarted.provision("owner/repo")
+    await restarted.provision("owner/repo")
+    assert next(i for i in restarted.inventory()
                 if i.workspace == target.workspace) == reported
+    # A pre-v53 release receipt fences the old generation even with a valid baseline.
+    restarted._save(restarted._owned(binding).model_copy(update={
+        "release_job_id": 1, "release_assignment_token": "released",
+    }))
+    with pytest.raises(VcsVerificationError, match="not ready"):
+        await restarted.get(binding)
+    with pytest.raises(VcsVerificationError, match="released"):
+        await prepare_workspace(restarted, binding)
     fresh = reported.model_copy(update={"generation": binding.generation + 1})
     newer = await claim(restarted, 2, fresh)
     before = manifest_json(restarted)
     with pytest.raises(VcsVerificationError, match="identity or generation"):
         await claim(restarted, 1, target)
     assert manifest_json(restarted) == before
-    assert restarted.lookup("owner/repo", 2) == newer
+    with pytest.raises(VcsVerificationError, match="ownership"):
+        await restarted.get(binding)
+    assert (await restarted.get(newer)).path.name == target.workspace
     item = next(i for i in restarted.inventory() if i.workspace == target.workspace)
     assert item.flow_id == 2 and item.generation == newer.generation
 
@@ -148,7 +224,8 @@ async def test_restart_retains_fence_until_newer_claim(tmp_path, overflow):
 async def test_slow_preparation_does_not_overwrite_other_repository_inventory(tmp_path, monkeypatch):
     root, _ = managed_seed(tmp_path)
     pool = RepositoryWorkspaces(root, "worker-a")
-    target = (await pool.provision("owner/repo"))[1]
+    await pool.provision("owner/repo")
+    target = pool.inventory()[1]
     from app.worker.workspace import workspaces
     original = workspaces.ensure_seed
     entered, finish = asyncio.Event(), asyncio.Event()
@@ -175,7 +252,8 @@ async def test_two_executors_share_pool_but_agents_overlap_on_assigned_paths(tmp
     runtime = WorkerRuntime(WorkerSettings(
         worker_root=root, worker_id="worker-a", serve_ws_url=None, allowed_coding_agents=("amp", "codex"),
     ))
-    targets = (await runtime.workspaces.provision("owner/repo"))[1:]
+    await runtime.workspaces.provision("owner/repo")
+    targets = runtime.workspaces.inventory()[1:]
     entered, finish = asyncio.Event(), asyncio.Event()
     calls = {}
     image = "data:image/png;base64,iVBORw0KGgo="
@@ -224,7 +302,8 @@ async def test_two_executors_share_pool_but_agents_overlap_on_assigned_paths(tmp
 
 async def test_flow_journals_isolate_unacknowledged_received_and_require_a_live_executor(tmp_path):
     pool = RepositoryWorkspaces(tmp_path, "worker-a")
-    targets = (await pool.provision("owner/repo"))[1:]
+    await pool.provision("owner/repo")
+    targets = pool.inventory()[1:]
     first, second = ExecutionState(tmp_path, 1), ExecutionState(tmp_path, 2)
     received = assignment(1, targets[0].workspace)
     initial = first.record_received(received)
@@ -263,7 +342,8 @@ async def test_failed_preparation_ack_does_not_mutate_selected_target(
 ):
     root, _ = managed_seed(tmp_path)
     pool = RepositoryWorkspaces(root, "worker-a")
-    target = (await pool.provision("owner/repo"))[1]
+    await pool.provision("owner/repo")
+    target = pool.inventory()[1]
     state = ExecutionState(root, 1)
     received = init_assignment(1, target.workspace)
     state.record_received(received)
@@ -296,7 +376,8 @@ async def test_failed_preparation_ack_does_not_mutate_selected_target(
 async def test_remounted_volume_retains_execution_evidence_for_original_worker(tmp_path):
     root, _ = managed_seed(tmp_path)
     pool = RepositoryWorkspaces(root, "worker-a")
-    target = (await pool.provision("owner/repo"))[1]
+    await pool.provision("owner/repo")
+    target = pool.inventory()[1]
     journal = ExecutionState(root, 3)
     journal.record_received(assignment(3, target.workspace))
     journal.record_started()
@@ -312,14 +393,15 @@ async def test_remounted_volume_retains_execution_evidence_for_original_worker(t
         RepositoryWorkspaces(root, "worker-b").initialize()
     restored = RepositoryWorkspaces(root, "worker-a")
     restored.initialize()
-    assert restored.lookup("owner/repo", 3) == original.workspace
+    assert (await restored.get(original.workspace)).path.name == target.workspace
     assert ExecutionState(root, 3).load() == original
 
 
 async def test_late_result_ack_never_mutates_newer_binding(tmp_path):
     root, _ = managed_seed(tmp_path)
     pool = RepositoryWorkspaces(root, "worker-a")
-    target = (await pool.provision("owner/repo"))[1]
+    await pool.provision("owner/repo")
+    target = pool.inventory()[1]
     binding = await claim(pool, 1, target)
     state = ExecutionState(root, 1)
     state.record_received(assignment(1, target.workspace))
@@ -330,7 +412,7 @@ async def test_late_result_ack_never_mutates_newer_binding(tmp_path):
     before = manifest_json(pool)
     state.acknowledge(1, JobState.FAILED)
     assert manifest_json(pool) == before
-    assert pool.lookup("owner/repo", 2) == newer
+    assert (await pool.get(newer)).path.name == target.workspace
     assert state.load().workspace == binding
 
 

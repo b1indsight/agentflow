@@ -22,6 +22,29 @@
 2. 停止回执到达前，原工作区保持占用。收到匹配的回执后，控制端释放绑定并推进该槽位的代次。未提交的修改仍在磁盘上，下一次分配初始化时才准备目录。Worker 重启和重复合并对账都不会派发工作区删除任务。
 3. 如果有会话所属的 Worker，控制端通过 `worker.flow_archived` 独立派发 `session_archive`。它只归档 Amp 对话，不操作 Git 目录。[重连测试](../../tests/test_console_archive.py#L358-L373)验证未完成的调用可重新领取，旧连接的迟到回执不能结束新调用。
 
+**再次收到任务时，旧编辑会保留吗？** 可以按接单时的仓库、Flow、位置和代次区分三种情况。
+
+- 同一绑定已经成功初始化。重启后再次领取，分支、基线、已跟踪修改和未跟踪草稿都保留。[完整副本和 worktree 测试](../../tests/test_worker_workspaces.py#L365-L390)分别验证两种目录。
+- 控制端释放了旧绑定，下一代 INITIAL 领取原位置。Worker 在准备目录时清除旧修改，保留与新基线无冲突的忽略缓存。相邻位置仍可继续执行。[停止与复用测试](../../tests/test_archive_worker_recovery.py#L153-L192)核对原目录和相邻任务。
+- Flow 已移到另一个位置。迟到的 ASK 或 CODING 仍携带原目标，打开失败，agent 不会启动。[迟到任务测试](../../tests/test_worker_executor.py#L588-L613)核对错误、工作区清单和新目录里的草稿。
+
+**默认推理目录创建中断后怎么办？** Worker 先在 SQLite 预留 ID，创建目录后再登记目录身份。重启时，若只预留了 ID 且目录仍不存在，就用原 ID 继续创建。若同名目录已存在且缺少登记凭据，Worker 会停止初始化并保留现场。见[两种中断情形](../../tests/test_workspace_inventory.py#L83-L110)。默认目录记录接受当前的 `workspace` 或旧版 `slot_id`。两个字段同时出现时，即使值相同也会[拒绝加载](../../tests/test_workspace_inventory.py#L112-L125)，避免在两个来源之间猜测目录归属。
+
+**接单时会清理目录吗？** 不会。[工作区管理类](../../app/worker/workspace/workspaces.py#L278-L293) 根据派发的绑定查找已登记的工作区。位置未知、[扩容只登记了 ID](../../tests/test_workspace_provision.py#L166-L200) 或 CODING 请求更高代次时，Worker 会在[写入接单日志前拒绝](../../tests/test_workspace_handoff.py#L28-L37)。即使新一代 INITIAL 已接单，[原库存和目录仍保留](../../tests/test_workspace_handoff.py#L39-L63)。任务启动后，INITIAL 才能在仓库锁内按最新库存确认目标并准备目录。任务只打开一次工作区，哪怕[编码结果校验失败](../../tests/test_worker_executor.py#L155-L182)，附带的差异仍来自原对象。查询失败会省略差异，保留编码结果。
+
+**旧对象还在等锁时发生换代怎么办？** 假设差异查询已打开第 6 代工作区，但第 7 代 INITIAL 先取得仓库锁并完成交接。旧对象拿到锁后会[再次核对绑定](../../app/worker/workspace/workspace.py#L104-L133)，[查询返回 `workspace_unavailable`](../../app/worker/transport/business.py#L130-L141)。旧对象也无法更改新目录的 Git 身份和 Skill 链接。已取出的路径无法自行失效，因此原执行退出检查仍是交接的前提。见[两种目录的交接测试](../../tests/test_worker_workspaces.py#L394-L443)。
+
+**INITIAL 中断后，从哪里重试？** Worker 在 SQLite 的[工作区记录](../../app/worker/workspace/workspace.py#L32-L48)里保存 `preparing` 和 `baseline`。同代次的 ASK、CODING 和差异查询在准备完成前都拿不到工作区。只有[已获授权的 INITIAL](../../app/worker/workspace/workspaces.py#L335-L409) 能继续准备。初始化权限只在本次调用中生效。若[刷新仓库期间执行授权改变](../../tests/test_worker_workspaces.py#L558-L576)，Worker 会在写入新绑定前终止，保留原绑定和编辑。[同一任务中的嵌套读取和子任务](../../tests/test_worker_workspaces.py#L579-L620) 都不能借用该权限。
+
+| 重启前最后一次成功写入 | 同一绑定再次执行 INITIAL |
+|---|---|
+| 已标记准备中，基线为空 | 重新清理并对齐仓库。[完整副本与 Git worktree](../../tests/test_worker_workspaces.py#L447-L476) 都会清除上一代的修改并保留无冲突的忽略缓存。若[缓存与目标提交冲突](../../tests/test_worker_workspaces.py#L781-L796)，重试仍会报错。 |
+| 已标记准备中，基线已写入 | [仅重试常驻 Skill 安装](../../tests/test_worker_workspaces.py#L480-L538)，保留已对齐的目录。安装成功后再核对绑定、目录与仓库，清除准备标记并持久化。 |
+| 没有准备标记，基线存在 | 核对后直接复用。旧版本的此类记录也按已交付处理，无法据此还原当时的安装结果。 |
+| 没有准备标记，基线为空 | [历史非空目录](../../tests/test_worker_workspaces.py#L541-L554) 可能有未交付的编辑，Worker 报错并保留现场。已登记的空目录仍能继续准备。 |
+
+`preparing` 只在准备期间写入本地记录，不随库存消息上报。旧版 Worker 会拒绝含此字段的清单。回退版本前，应使用当前版本完成中断的初始化，保留原始记录和目录。
+
 ### 同样是没有新消息，控制端在等什么？
 
 先以 **Job ID** 对照两端的记录。worker 的本地日志说明这个执行器做到哪一步，数据库里的 Job 说明控制端已经接收、应用了什么。下面三个观察点都可能出现在同一轮编码里，但处理方式不同。

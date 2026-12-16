@@ -6,11 +6,13 @@ from pathlib import Path
 import pytest
 
 from app.contracts.protocol.execution import HistoricalArchiveResult, Succeeded
+from app.worker.errors import VcsVerificationError
 from app.worker.runtime import WorkerRootLock
 from app.worker.state.database import ExecutionStateError, FileLinks, KeyValue, transaction
 from app.worker.state.execution import ExecutionState
 from scripts.migrate_worker_storage import migrate
 from tests.test_worker_session import _assignment
+from tests.worker_storage import prepare_workspace
 
 
 def test_mixed_worker_directory_imports_atomically_and_only_once(tmp_path: Path) -> None:
@@ -78,6 +80,35 @@ def test_mixed_worker_directory_imports_atomically_and_only_once(tmp_path: Path)
     assert FileLinks(tmp_path).lookup(slot) == ("codex", {"path": "/old"})
 
 
+@pytest.mark.parametrize(("conflict", "message"), [
+    ("inference", "duplicate workspace"),
+    ("repository", "duplicate workspace"),
+    ("flow", "multiple workspace bindings"),
+    ("path", "invalid workspace manifest path"),
+])
+def test_legacy_inventory_conflicts_prevent_publication(tmp_path: Path, conflict: str, message: str) -> None:
+    stat = tmp_path.stat()
+    slots = [
+        {"workspace": key, "repository": "org/code", "kind": "copy", "generation": 1,
+         "flow_id": i, "relative_path": f"workspaces/org/code/{key}"}
+        for i, key in enumerate(("a" * 32, "b" * 32), 1)
+    ]
+    if conflict == "flow":
+        slots[1]["flow_id"] = slots[0]["flow_id"]
+    if conflict == "repository":
+        slots[1].update(workspace=slots[0]["workspace"], relative_path=slots[0]["relative_path"], generation=2)
+    if conflict == "path":
+        slots[1]["relative_path"] = slots[0]["relative_path"]
+    (tmp_path / "workspace-pool.json").write_text(json.dumps({
+        "version": 3, "worker_id": "worker", "slots": slots,
+        "root_identity": [str(tmp_path.resolve()), stat.st_dev, stat.st_ino],
+        "inference": {"slot_id": ("a" if conflict == "inference" else "c") * 32},
+    }))
+    with pytest.raises(VcsVerificationError, match=message):
+        migrate(tmp_path)
+    assert not (tmp_path / "worker.sqlite3").exists()
+
+
 @pytest.mark.parametrize("kind", ["coding", "revision"])
 @pytest.mark.parametrize("acknowledged", [True, False])
 def test_upgrade_only_retires_acknowledged_v42_receipts(tmp_path, kind, acknowledged):
@@ -140,20 +171,23 @@ def test_concurrent_first_registrations_share_a_handle(tmp_path: Path) -> None:
 async def test_claim_writes_only_the_selected_slot(tmp_path: Path) -> None:
     # Once inventory exists, claiming one slot must never publish another slot
     # or rewrite shared pool metadata, even at intermediate filesystem checkpoints.
+    from app.domain.models import WorkspaceBinding
     from app.worker.workspace.workspaces import RepositoryWorkspaces
     from tests.test_worker_workspaces import managed_seed
 
     root, _ = managed_seed(tmp_path)
     pool = RepositoryWorkspaces(root, "worker", limit=2)
-    _, target, sibling = await pool.provision("owner/repo")
+    await pool.provision("owner/repo")
+    _, target, sibling = pool.inventory()
     with transaction(root, write=True) as db:
         db.execute("CREATE TABLE writes (key TEXT)")
         for operation in ("INSERT", "UPDATE", "DELETE"):
             row = "old" if operation == "DELETE" else "new"
             db.execute(f"CREATE TRIGGER log_{operation} AFTER {operation} ON kv "
                        f"BEGIN INSERT INTO writes VALUES ({row}.key); END")
-    await pool.claim("owner/repo", 1, target.workspace, target.generation,
-                     base_branch="main", remote="origin", push_token=None)
+    binding = WorkspaceBinding(repository="owner/repo", flow_id=1, workspace=target.workspace,
+                               generation=target.generation)
+    await prepare_workspace(pool, binding)
     with transaction(root) as db:
         assert {row[0] for row in db.execute("SELECT key FROM writes")} == {
             "workspace/slot/" + target.workspace
