@@ -229,3 +229,65 @@ assert restarted.open_existing(target).baseline == expected_revision
 补充验证首次 Skill 安装失败后重试不再清理仓库，成功返回时已能读取常驻目录。未知历史空基线保留草稿，已完成的绑定重连不重装 Skill。保留 [jj 缓存和冲突保护](../../tests/test_worker_workspaces.py#L600-L633)、[执行交接保护](../../tests/test_workspace_handoff.py#L27-L83)、[库存登记与并发更新](../../tests/test_workspace_inventory.py#L65-L188)及无执行能力、分页重连和扩容部分失败的注册行为。
 
 **取舍**　目录非空只能证明有文件，基线为空也不能证明旧版本从未把目录交给执行器。显式记录未完成的准备能区分这两种情况，代价是增加本地持久化状态。分配给具体 Flow 前无法确定目标和基线，因此注册阶段只提供库存数据。保留两个操作入口，让只读打开始终没有清理权限。
+
+### 006 通过完整绑定获取可用工作区（第 1 至 18 项已讨论，第 19 项待确认）
+
+调用方只需提供这次分配的 `WorkspaceBinding`。工作区管理负责判断能否交付目录。以下接口和示例取代修订 005 中的注册、分配校验和双入口设计。修订 005 的历史数据保护和缓存保留规则继续适用。
+
+#### 正常使用
+
+Worker 获得根目录锁后初始化。控制端发出仓库扩容请求时，Worker 按配额补齐位置。即使只完成了部分扩容，通信层也能重新读取库存，先上报已登记的位置，再发送扩容结果。
+
+```python
+workspaces.initialize()
+await workspaces.provision("owner/repo")
+inventory = workspaces.inventory()
+```
+
+在一个已获授权的 INITIAL 任务中，执行器从接单日志取得完整绑定。成功返回后直接使用工作区，无需检查基线是否为空、调用校验方法或补装常驻 Skill。
+
+```python
+binding = state.workspace_target(assignment)
+workspace = await workspaces.get(binding)
+state.bind_workspace(workspace.binding)
+```
+
+后续 CODING 任务从自己的日志取得同一绑定。即使当前分支已有新提交，基线仍是这次分配初始化时检出的提交。查询没有修改的目录会得到零变更统计和空补丁。
+
+```python
+workspace = await workspaces.get(binding)
+counts, patch = await workspace.diff()
+```
+
+#### 对外接口
+
+| 所有者 | 接口 | 约定 |
+|---|---|---|
+| `RepositoryWorkspaces` | `initialize() -> None`、只读 `inference_path: Path` | 加载并核对本地库存，创建或核验默认推理目录。推理目录无需仓库绑定或基线 |
+| `RepositoryWorkspaces` | `async provision(repository: str) -> None` | 幂等补齐空目录，不绑定 Flow，不下载仓库，保留已有位置 |
+| `RepositoryWorkspaces` | `inventory() -> tuple[WorkspaceInventory, ...]` | 返回一次读取的完整只读快照，复用现有条目。通信层负责注册、分页和发送，不新增 `registration()` |
+| `RepositoryWorkspaces` | `async get(binding: WorkspaceBinding) -> Workspace` | 唯一获取入口。归属、代次、交接和准备检查由内部完成，不公开 `validate_assignment()`、`claim()` 或 `open_existing()` |
+| `Workspace` | 只读 `binding: WorkspaceBinding`、`path: Path`、`baseline: str` | 身份固定到一次分配。当前执行期间可直接使用，目录访问由内部保护，不公开 `verify()` |
+| `Workspace` | `async diff(*, previous: bool = False) -> tuple[WorkspaceDiff, bytearray]` | 读取失败抛出异常。查询端仍返回 `workspace_unavailable`，编码完成后附带的差异读取失败不改变执行结果 |
+| `Workspace` | `async configure_git_identity(bot_login: str, bot_user_id: int) -> None` | 由需要提交的编码任务单独调用，获取目录不会改写提交身份 |
+
+**初始化权限。** [接单日志](../../app/worker/state/execution.py#L96-L111)把当前任务与绑定对应起来。只允许已启动且授权仍有效的 INITIAL 使用本次任务的基线分支和凭据初始化目录。权限只在该次调用的执行上下文中生效。即使并发差异查询携带相同绑定，也不能借用 INITIAL 的权限。ASK、CODING 和差异查询只能获得已完成准备的工作区。仅按 Flow ID 查询可能让迟到任务跟随 Flow 进入另一个目录。
+
+**Skill 的归属。** Worker 共享的 `SkillService` 管理快照、安装记录和链接。通信层直接请求同步。工作区模块仅在初始化时调用它，复用前清理旧链接，仓库准备好后安装常驻项。ASK 由执行器通过服务列出候选并链接同一快照的选择，CODING 只读取已安装目录。工作区管理类不公开 `skills`，操作类不保留 Skill 方法。
+
+#### 初始化中断与重试验收
+
+常驻 Skill 安装正常返回才允许持久化整体初始化完成状态。未配置来源时正常跳过。安装记录[可能早于软链接写入](../../app/worker/workspace/skill.py#L478-L482)，不能用它推断安装已完成。沿用修订 005 的“准备中”标记与基线区分重试阶段，无需额外的 `skill_installed` 字段。
+
+| 独立场景 | 预期结果 |
+|---|---|
+| 第 6 代清理第 5 代目录时首次 I/O 失败，重启后重试同一 INITIAL | 完整副本与 Git worktree 都重新完成清理和对齐。旧的已跟踪修改和普通未跟踪文件消失，保留无冲突的忽略缓存。持续冲突继续报错 |
+| 基线已经落盘，安装记录已写入，创建软链接时中断 | 本次获取失败，普通任务拿不到工作区。同代 INITIAL 只重试常驻安装并完成最终检查，不重新清理或对齐仓库 |
+| 常驻安装成功后、整体完成状态落盘前退出 | 重试安装可重复执行，不覆盖项目自有同名项。整体完成状态持久化后才能交付 |
+| 已经交付，随后编辑文件、选择可选 Skill 或断线重连 | 同代再次获取保留基线、分支、编辑和原有链接，不重新安装。历史非空目录缺少基线且无法证明准备中断时保留现场并报错 |
+
+#### 第 19 项建议沿用现有停止和释放职责
+
+Runtime 负责执行授权、取消和等待旧执行器退出，包括等待异步验证结束。断线和发出取消请求都不能证明已经停止。[控制端](../../app/persistence/flows.py#L395-L428)核对停止回执及待结算任务，在同一事务中释放绑定并推进代次。工作区管理类不新增 `stop()`、`release()` 或公开清理入口。
+
+验收时让旧执行器在收到取消后暂缓退出，再派发同一位置的新一代 INITIAL。[退出前必须拒绝交接](../../tests/test_workspace_handoff.py#L50-L81)。释放后原目录仍在，只有获授权的新一代 INITIAL 才准备该目录，旧对象不能操作新一代目录，相邻工作区不受影响。合并通知和会话归档继续独立处理。见[合并与复用测试](../../tests/test_archive_worker_recovery.py#L135-L193)。
