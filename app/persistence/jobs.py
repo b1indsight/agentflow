@@ -88,7 +88,9 @@ class JobStore(Repository):
             "SELECT 1 FROM jobs WHERE flow_id=%s AND kind<>'inference'"
             " AND attempt_id=(SELECT current_attempt_id FROM flows WHERE id=jobs.flow_id) AND (state='running'"
             " OR (result_received_at IS NOT NULL AND result_applied_at IS NULL)"
-            " OR (started_at IS NOT NULL AND result_received_at IS NULL)) LIMIT 1",
+            " OR (started_at IS NOT NULL AND result_received_at IS NULL"
+            " AND NOT EXISTS (SELECT 1 FROM execution_stops s WHERE s.job_id=jobs.id"
+            " AND s.assignment_token=jobs.assignment_token AND s.state='confirmed'))) LIMIT 1",
             (flow_id,),
         )
 
