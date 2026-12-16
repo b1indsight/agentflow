@@ -115,7 +115,7 @@ async def test_expired_merged_executor_is_pinned_until_original_worker_returns(s
     assert store.flows.get_flow(flow.id).state is FlowState.ARCHIVED
     assert store.flows.get_flow(flow.id).archive_reason is ArchiveReason.SUCCEEDED
     assert store.flows.get_flow_execution(flow.id).released_at is None
-    assert store.jobs.get_job(old.id).state is JobState.RUNNING
+    assert store.jobs.get_job(old.id).state is JobState.FAILED
     assert "executor" in store.jobs.get_job(old.id).last_error
     with pytest.raises(ValueError, match="archived"):
         service.retry(flow)

@@ -207,11 +207,11 @@ def test_lost_started_ack_cannot_requeue_then_cancel_as_unsent(store, service):
     register_worker(store, "w", repo=flow.repo, epoch="epoch")
     job = enqueue_job(store, flow.id, JobKind.INITIAL)
     assert store.assignments.assign_job("w", "token", "epoch")
-    assert store.stops.authorize_dispatch(job.id, "w", "token", "epoch")
+    assert store.assignments.authorize_dispatch(job.id, "w", "token", "epoch")
     assert not store.assignments.requeue_assignment(job.id, "w", "token", "epoch")
     store.workers.worker_disconnected("w", "lost ACK", "epoch")
     store._db._clock = lambda: job.created_at + timedelta(days=1)
-    assert store.assignments.sweep_expired_assignments() == (0, 0)
+    assert store.assignments.sweep_expired_assignments() == (0, 1)
     assert store.flows.get_flow_execution(flow.id).released_at is None
     service.cancel(flow)
     assert store.stops.pending("w") is not None
@@ -228,7 +228,7 @@ def test_cancel_during_preparation_releases_slot_without_nonexistent_journal(sto
     assert store.flows.get_flow_execution(flow.id).released_at is not None
     assert store.jobs.get_job(job.id).state is JobState.FAILED
     assert store.workers.list_workers()[0].current_job_id is None
-    assert not store.stops.authorize_dispatch(job.id, "w", "preparing", "epoch")
+    assert not store.assignments.authorize_dispatch(job.id, "w", "preparing", "epoch")
     replacement = store.flows.create_flow("owner/repo", 2, 1)
     next_job = enqueue_job(store, replacement.id, JobKind.INITIAL)
     assert store.assignments.assign_job("w", "replacement", "epoch").id == next_job.id

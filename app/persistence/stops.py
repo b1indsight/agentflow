@@ -11,7 +11,6 @@ from app.contracts.protocol.common import StopFence
 from app.contracts.protocol.execution import ExecutionStopped, MissingExecution
 from app.contracts.receipts import matches_stop_receipt, stop_receipt_digest
 from app.domain.models import DeliveryState, FlowState
-from app.persistence.assignments import AssignmentStore
 from app.persistence.database import Repository
 from app.persistence.flows import AttemptStore, FlowStore
 from app.persistence.jobs import JobStore
@@ -74,28 +73,6 @@ class StopStore(Repository):
                     (uuid4().hex, flow_id, job['id'], binding.worker_id, binding.workspace, binding.generation, job['assignment_token'],
                      binding.bound_at, self._db.now()),
                 )
-
-    def authorize_dispatch(self, job_id: int, worker_id: str, token: str, epoch: str) -> bool:
-        """Persist the point after which a lost Started ACK cannot mean 'never sent'."""
-        job = JobStore(self._db).get_job(job_id)
-        if job is None:
-            return False
-        with self._db.transaction() as tx:
-            flow = tx.lock_workflow(job.required_flow_id)
-            if flow is None or not flow.accepts(job.kind) or flow.current_attempt_id != job.attempt_id:
-                return False
-            delivery = AttemptStore(tx).get_delivery(flow.id)
-            if delivery is not None and (delivery.state is DeliveryState.CLOSED or delivery.supersedes(job.kind)):
-                return False
-            if not AssignmentStore(tx).assignment_active(job_id, worker_id, token, epoch):
-                return False
-            now = tx.now()
-            return tx.exec(
-                "UPDATE jobs SET dispatch_authorized_at=COALESCE(dispatch_authorized_at,%s),"
-                " lease_expires_at=CASE WHEN dispatch_authorized_at IS NULL THEN %s ELSE lease_expires_at END"
-                " WHERE id=%s AND assignment_token=%s AND lease_expires_at>%s",
-                (now, now + tx.lease_duration, job_id, token, now),
-            ) == 1
 
     def has_pending(self, flow_id: int) -> bool:
         return self._db.exists(
@@ -170,7 +147,7 @@ class StopStore(Repository):
                 (worker_id, intent.workspace, intent.generation, intent.job_id),
             )
             tx.exec("UPDATE jobs SET state='failed',last_error='execution stopped',updated_at=%s"
-                    " WHERE id=%s AND result_received_at IS NULL", (tx.now(), intent.job_id))
+                    " WHERE id=%s AND state='running' AND result_received_at IS NULL", (tx.now(), intent.job_id))
             if not isinstance(receipt, MissingExecution):
                 if JobStore(tx).has_pending_result(receipt.flow_id) or tx.exists(
                     "SELECT 1 FROM result_effects e JOIN jobs j ON j.id=e.job_id"

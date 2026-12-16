@@ -356,7 +356,7 @@ def test_expired_cancelled_executor_does_not_overwrite_cancelled_flow(store: Sto
     store.workers.worker_disconnected("worker-a", "offline", "epoch-a")
     later = store.now() + timedelta(minutes=10)
     monkeypatch.setattr(store._db, "_clock", lambda: later)
-    assert store.assignments.sweep_expired_assignments() == (0, 0)
+    assert store.assignments.sweep_expired_assignments() == (0, 1)
     execution = store.flows.get_flow_execution(flow.id)
     assert execution is not None and execution.released_at is None
     cancelled = store.flows.get_flow(job.flow_id)
@@ -416,7 +416,7 @@ async def test_dispatch_notifications_follow_committed_queue_and_stop_transition
             register_worker(store, "w", repo=flow.repo, epoch="epoch")
             assigned = store.assignments.assign_job("w", "token", "epoch")
             assert assigned.id == job.id
-            assert store.stops.authorize_dispatch(job.id, "w", "token", "epoch")
+            assert store.assignments.authorize_dispatch(job.id, "w", "token", "epoch")
             service.cancel(flow)
             await wakes.get()
             assert store.stops.pending("w").job_id == job.id
