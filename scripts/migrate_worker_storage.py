@@ -33,14 +33,14 @@ from app.worker.workspace.skill import (
 )
 from app.worker.workspace.vcs import VcsVerificationError
 from app.worker.workspace.workspace import Workspace
-from app.worker.workspace.workspaces import InferenceWorkspace, RepositoryWorkspaces
+from app.worker.workspace.workspaces import RepositoryWorkspaces
 
 
 class _LegacyManifest(BaseModel, extra="forbid"):
     version: Literal[3] = 3
     worker_id: str
     root_identity: tuple[str, int, int]
-    inference: InferenceWorkspace | None = None
+    inference: dict[str, JsonValue] | None = None
     slots: list[Workspace] = Field(default_factory=list)
 
 
@@ -95,6 +95,10 @@ def _import_kv(db: sqlite3.Connection, root: Path) -> None:
         stat = root.stat()
         try:
             manifest = _LegacyManifest.model_validate_json(raw)
+            inference_id = None
+            if manifest.inference is not None:
+                inference_id, identity = RepositoryWorkspaces.decode_inference(manifest.inference)
+                values[INFERENCE] = json.dumps({"workspace": inference_id, "directory_identity": identity})
         except ValueError as error:
             raise VcsVerificationError("workspace", "invalid workspace manifest") from error
         if manifest.root_identity != (str(root.resolve()), stat.st_dev, stat.st_ino):
@@ -103,9 +107,7 @@ def _import_kv(db: sqlite3.Connection, root: Path) -> None:
             raise VcsVerificationError("workspace", "workspace manifest belongs to another worker")
         values[WORKER_ID] = manifest.worker_id
         values[POOL_ROOT] = json.dumps(manifest.root_identity)
-        if manifest.inference is not None:
-            values[INFERENCE] = manifest.inference.model_dump_json()
-        for workspace in RepositoryWorkspaces.index(manifest.inference, manifest.slots).values():
+        for workspace in RepositoryWorkspaces.index(inference_id, manifest.slots).values():
             values[SLOTS + workspace.id] = workspace.model_dump_json()
 
     inference = root / "inference"

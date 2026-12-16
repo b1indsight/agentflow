@@ -316,12 +316,20 @@ Runtime 负责执行授权、取消和等待旧执行器退出，包括等待异
 
 修订 009 后，执行器仍需先用 `initial_checkout` 在工作区管理类中登记异步任务的初始化权限。该任务内的其他读取也会看到这份权限。这次移除登记和撤销步骤。已启动的 [INITIAL](../../app/worker/execution/executor.py#L223-L242) 在一次 `get` 调用中传入实时日志目标、分支、凭据和 Skill 服务。管理类在取得锁和完成异步准备后复核目标。ASK、CODING 和差异查询仍只传 `binding`。
 
-[验收示例](../../tests/test_worker_workspaces.py#L558-L599)在 INITIAL 刷新仓库时，从子任务读取尚未就绪的目标，预期读取失败。同一异步任务嵌套读取另一个已就绪的工作区，预期成功。首次 Skill 同步期间，其他工作区仍能查询差异。详见[工作区恢复说明](../feature-walkthroughs/recovery.md#合并后如何回收工作区)。
+[验收示例](../../tests/test_worker_workspaces.py#L579-L620)在 INITIAL 刷新仓库时，从子任务读取尚未就绪的目标，预期读取失败。同一异步任务嵌套读取另一个已就绪的工作区，预期成功。首次 Skill 同步期间，其他工作区仍能查询差异。详见[工作区恢复说明](../feature-walkthroughs/recovery.md#合并后如何回收工作区)。
 
 ### 011 删除独立库存模块，合并目录检查
 
-修订 010 仍把 SQLite 记录组装成旧版清单，再逐条查找位置。现在 [RepositoryWorkspaces](../../app/worker/workspace/workspaces.py#L99-L144) 直接按 ID 管理工作区，检查位置和 Flow 绑定的唯一性。[Workspace](../../app/worker/workspace/workspace.py#L93-L111) 读取自身状态时检查路径。首次获取和后续访问共用[就绪检查](../../app/worker/workspace/workspaces.py#L293-L306)。只有[离线迁移脚本](../../scripts/migrate_worker_storage.py#L90-L109)解析旧版清单，现有 SQLite 键和通信格式保持不变。
+修订 010 仍把 SQLite 记录组装成旧版清单，再逐条查找位置。现在 [RepositoryWorkspaces](../../app/worker/workspace/workspaces.py#L95-L140) 直接按 ID 管理工作区，检查位置和 Flow 绑定的唯一性。[Workspace](../../app/worker/workspace/workspace.py#L93-L111) 读取自身状态时检查路径。首次获取和后续访问共用[就绪检查](../../app/worker/workspace/workspaces.py#L295-L308)。只有[离线迁移脚本](../../scripts/migrate_worker_storage.py#L90-L109)解析旧版清单，现有 SQLite 键和通信格式保持不变。
 
-[扩容中断示例](../../tests/test_workspace_provision.py#L166-L200)中，预留的位置在目录登记完成前既不上报，也不接受 INITIAL。[迁移示例](../../tests/test_worker_sqlite.py#L82-L107)中，推理目录与仓库位置重名、一个 Flow 绑定两个位置或路径与 ID 不符时，迁移会中止，原目录中不会出现半成品数据库。
+[扩容中断示例](../../tests/test_workspace_provision.py#L166-L200)中，预留的位置在目录登记完成前既不上报，也不接受 INITIAL。[迁移示例](../../tests/test_worker_sqlite.py#L83-L110)中，推理目录与仓库位置重名、一个 Flow 绑定两个位置或路径与 ID 不符时，迁移会中止，原目录中不会出现半成品数据库。
 
 在临时目录运行 `uv run pytest tests/test_worker_sqlite.py -k legacy_inventory_conflicts`，三种冲突均被拒绝。仅把 `RepositoryWorkspaces.index` 换成按 ID 构造字典的表达式，再跑相同样例，路径错配仍被拒绝，另外两种冲突却会写入数据库。因此保留集合校验。该对照只覆盖旧库存导入。
+
+### 012 收回默认目录登记和 INITIAL 授权
+
+[工作区管理类](../../app/worker/workspace/workspaces.py#L81-L136)直接读取默认目录的登记信息，和[离线迁移](../../scripts/migrate_worker_storage.py#L88-L111)共用字段校验，保留旧版 `slot_id` 兼容。默认目录不参与仓库分配。移除 `InferenceWorkspace` 和 `_Initialization` 后，[INITIAL](../../app/worker/workspace/workspaces.py#L335-L409) 只在本次调用中读取授权，刷新仓库后才写入绑定，仓库准备完成后再安装常驻 Skill。对外获取方式和 SQLite 格式不变。
+
+在临时副本中运行 `uv run pytest tests/test_workspace_inventory.py tests/test_worker_workspaces.py -k 'resume_reserved_default or losing_authority'`。三个样例通过。仅去掉刷新后的授权复核，旧绑定便会在授权失效后被替换。仅允许创建默认目录时使用 `exist_ok=True` 并跳过同名检查，未登记的目录就会被接管。对照覆盖[默认目录创建中断和授权变化](../feature-walkthroughs/recovery.md#合并后如何回收工作区)，未模拟真实进程崩溃。
+
+用 `e1df9ef1` 的默认目录模型与新读取逻辑对比 341 条 JSON 样例，覆盖 ID 格式、目录身份和额外字段。36 条差异都来自同时含 `workspace` 和 `slot_id` 的记录。旧模型读取 JSON 时会优先选取 `workspace`，即使两个值冲突。当前实现要求只出现一个字段，迁移和运行时遵循同一规则。

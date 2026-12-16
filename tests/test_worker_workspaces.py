@@ -555,6 +555,27 @@ async def test_legacy_populated_checkout_without_baseline_is_preserved(tmp_path)
     assert (path / "draft").read_text() == "in progress"
 
 
+async def test_initial_losing_authority_during_fetch_preserves_current_checkout(tmp_path, monkeypatch):
+    _, _, _, pool = seeded_pool(tmp_path)
+    previous = await acquire(pool, 1)
+    path = (await pool.get(previous)).path
+    (path / "draft").write_text("in progress")
+    target = previous.model_copy(update={"flow_id": 2, "generation": previous.generation + 1})
+    current = target
+
+    async def fetch(*args, **kwargs):
+        nonlocal current
+        revision = await ensure_seed(*args, **kwargs)
+        current = previous
+        return revision
+
+    monkeypatch.setattr("app.worker.workspace.workspaces.ensure_seed", fetch)
+    with pytest.raises(WorkspaceOwnershipError, match="target changed"):
+        await pool.get(target, initial_target=lambda: current, base_branch="main", skills=SkillService.for_pool(pool))
+    assert (await pool.get(previous)).path == path
+    assert (path / "draft").read_text() == "in progress"
+
+
 async def test_initial_authority_is_local_to_one_get_and_first_sync_does_not_block_siblings(tmp_path, monkeypatch):
     _, _, _, pool = seeded_pool(tmp_path)
     other = await acquire(pool, 1)

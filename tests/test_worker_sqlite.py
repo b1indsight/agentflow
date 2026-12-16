@@ -82,6 +82,7 @@ def test_mixed_worker_directory_imports_atomically_and_only_once(tmp_path: Path)
 
 @pytest.mark.parametrize(("conflict", "message"), [
     ("inference", "duplicate workspace"),
+    ("repository", "duplicate workspace"),
     ("flow", "multiple workspace bindings"),
     ("path", "invalid workspace manifest path"),
 ])
@@ -94,6 +95,8 @@ def test_legacy_inventory_conflicts_prevent_publication(tmp_path: Path, conflict
     ]
     if conflict == "flow":
         slots[1]["flow_id"] = slots[0]["flow_id"]
+    if conflict == "repository":
+        slots[1].update(workspace=slots[0]["workspace"], relative_path=slots[0]["relative_path"], generation=2)
     if conflict == "path":
         slots[1]["relative_path"] = slots[0]["relative_path"]
     (tmp_path / "workspace-pool.json").write_text(json.dumps({

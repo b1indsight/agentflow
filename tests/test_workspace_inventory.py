@@ -1,6 +1,7 @@
 """Direct inventory, concurrent execution, and independently recoverable Flow journals."""
 
 import asyncio
+import json
 import shutil
 
 import pytest
@@ -26,6 +27,7 @@ from app.persistence.flows import FlowStore
 from app.worker.config import WorkerSettings
 from app.worker.execution.executor import WorkerExecutor
 from app.worker.runtime import WorkerRuntime
+from app.worker.state.database import INFERENCE, KeyValue
 from app.worker.state.execution import ExecutionState, ExecutionStateError
 from app.worker.workspace.vcs import VcsVerificationError
 from app.worker.workspace.workspaces import RepositoryWorkspaces, WorkspaceBinding
@@ -76,6 +78,50 @@ def test_default_workspace_is_real_stable_and_not_adopted_after_replacement(tmp_
     path.mkdir()
     with pytest.raises(VcsVerificationError, match="identity"):
         restarted.initialize()
+
+
+@pytest.mark.parametrize("created", [False, True])
+def test_resume_reserved_default_directory_after_restart(tmp_path, monkeypatch, created):
+    # A crash between reserving the ID and recording the directory may leave a foreign path.
+    pool = RepositoryWorkspaces(tmp_path, "worker-a")
+    mkdir = type(tmp_path).mkdir
+
+    def interrupt(path, *args, **kwargs):
+        if path.parent == tmp_path / "inference":
+            raise OSError("interrupted")
+        return mkdir(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(type(tmp_path), "mkdir", interrupt)
+        with pytest.raises(OSError, match="interrupted"):
+            pool.initialize()
+    reservation = KeyValue(tmp_path, INFERENCE).get()
+    assert reservation is not None
+    reserved = json.loads(reservation)["workspace"]
+    path = tmp_path / "inference" / reserved
+    restarted = RepositoryWorkspaces(tmp_path, "worker-a")
+    if created:
+        path.mkdir(parents=True)
+        with pytest.raises(VcsVerificationError, match="requires recovery"):
+            restarted.initialize()
+    else:
+        restarted.initialize()
+        assert restarted.inference_path == path
+
+
+@pytest.mark.parametrize("invalid", [
+    {"workspace": "../escape"},
+    {"workspace": "a" * 32, "slot_id": "b" * 32},
+    {"workspace": "a" * 32, "directory_identity": [1]},
+])
+def test_invalid_default_record_cannot_be_adopted(tmp_path, invalid):
+    pool = RepositoryWorkspaces(tmp_path, "worker-a")
+    pool.initialize()
+    record = KeyValue(tmp_path, INFERENCE)
+    record.set(json.dumps(invalid))
+    with pytest.raises(VcsVerificationError, match="invalid workspace manifest"):
+        pool.initialize()
+    assert record.get() == json.dumps(invalid)
 
 
 async def test_provision_obeys_each_worker_quota_without_binding_or_credentials(tmp_path):

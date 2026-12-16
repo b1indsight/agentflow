@@ -12,11 +12,10 @@ import re
 import shutil
 from collections import defaultdict
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass, field
 from pathlib import Path
 from uuid import uuid4
 
-from pydantic import AliasChoices, BaseModel, Field, TypeAdapter
+from pydantic import TypeAdapter
 
 from app.contracts.protocol.workspace import ProvisionError
 from app.domain.branches import validate_base_branch
@@ -41,11 +40,7 @@ from app.worker.workspace.vcs import (
 from app.worker.workspace.workspace import Workspace, WorkspaceOwnershipError
 
 _ROOT_IDENTITY = TypeAdapter(tuple[str, int, int])
-
-
-class InferenceWorkspace(BaseModel, extra="forbid"):
-    workspace: str = Field(pattern=r"^[0-9a-f]{32}$", validation_alias=AliasChoices("workspace", "slot_id"))
-    directory_identity: tuple[int, int] | None = None
+_DIRECTORY_IDENTITY = TypeAdapter(tuple[int, int])
 
 
 class RepositoryProvisionError(VcsVerificationError):
@@ -54,19 +49,6 @@ class RepositoryProvisionError(VcsVerificationError):
     def __init__(self, code: ProvisionError, message: str) -> None:
         super().__init__("workspace", message)
         self.code = code
-
-
-@dataclass(frozen=True)
-class _Initialization:
-    target: Callable[[], WorkspaceBinding]
-    base_branch: str
-    remote: str
-    skills: SkillService
-    push_token: PushCapability | None = field(repr=False)
-
-    def authorize(self, binding: WorkspaceBinding) -> None:
-        if self.target() != binding:
-            raise WorkspaceOwnershipError("workspace", "initialization target changed")
 
 
 class RepositoryWorkspaces:
@@ -97,17 +79,31 @@ class RepositoryWorkspaces:
         return cursor
 
     @staticmethod
-    def index(inference: InferenceWorkspace | None, entries: list[Workspace]) -> dict[str, Workspace]:
+    def decode_inference(record: object) -> tuple[str, tuple[int, int] | None]:
+        """Read the default directory reservation from SQLite or a legacy import."""
+        match record:
+            case {"workspace": name, **rest} | {"slot_id": name, **rest}:
+                identity = rest.pop("directory_identity", None)
+                if rest:
+                    raise ValueError("unexpected inference fields")
+            case _:
+                raise ValueError("invalid inference record")
+        if not isinstance(name, str) or not re.fullmatch(r"[0-9a-f]{32}", name):
+            raise ValueError("invalid inference workspace ID")
+        return name, _DIRECTORY_IDENTITY.validate_python(identity) if identity is not None else None
+
+    @staticmethod
+    def index(inference_id: str | None, entries: list[Workspace]) -> dict[str, Workspace]:
         """Enforce the same inventory constraints on SQLite reads and offline imports."""
         workspaces = {w.id: w for w in entries}
-        if len(workspaces) != len(entries) or (inference is not None and inference.workspace in workspaces):
+        if len(workspaces) != len(entries) or inference_id in workspaces:
             raise VcsVerificationError("workspace", "duplicate workspace manifest locations")
         flows = [w.flow_id for w in entries if w.flow_id is not None]
         if len(flows) != len(set(flows)):
             raise VcsVerificationError("workspace", "Flow has multiple workspace bindings")
         return workspaces
 
-    def _load(self) -> tuple[InferenceWorkspace | None, dict[str, Workspace]]:
+    def _load(self) -> tuple[tuple[str, bool] | None, dict[str, Workspace]]:
         self._managed(Path("."))
         self.root.mkdir(parents=True, exist_ok=True)
         self._directory_identity(self.root)
@@ -127,7 +123,7 @@ class RepositoryWorkspaces:
                 raise ValueError("missing worker identity")
             _ROOT_IDENTITY.validate_json(rows.pop(POOL_ROOT))
             raw = rows.pop(INFERENCE, None)
-            inference = InferenceWorkspace.model_validate_json(raw) if raw is not None else None
+            name, identity = self.decode_inference(json.loads(raw)) if raw is not None else (None, None)
             entries = []
             for key, raw in rows.items():
                 workspace = Workspace.model_validate_json(raw)
@@ -136,7 +132,8 @@ class RepositoryWorkspaces:
                 entries.append(workspace)
         except (KeyError, ValueError) as error:
             raise VcsVerificationError("workspace", "invalid workspace manifest") from error
-        return inference, self.index(inference, entries)
+        inference = (name, identity is not None) if name is not None else None
+        return inference, self.index(name, entries)
 
     def _save(self, *workspaces: Workspace) -> None:
         with transaction(self.root, write=True) as db:
@@ -157,38 +154,43 @@ class RepositoryWorkspaces:
             directory = self._managed(Path("inference"))
             if directory.exists() and any(directory.iterdir()):
                 raise VcsVerificationError("workspace", "unregistered inference workspace")
-            inference = InferenceWorkspace(workspace=uuid4().hex)
+            name = uuid4().hex
             with transaction(self.root, write=True) as db:
                 KeyValue.set_many(db, {
                     WORKER_ID: self.worker_id,
                     POOL_ROOT: json.dumps((str(self.root.resolve()), *self._directory_identity(self.root))),
-                    INFERENCE: inference.model_dump_json(),
+                    INFERENCE: json.dumps({"workspace": name, "directory_identity": None}),
                 })
-        path = self._managed(Path("inference", inference.workspace))
-        if inference.directory_identity is None:
-            # An interruption after mkdir but before recording identity cannot authorize adoption.
-            if path.exists():
-                raise VcsVerificationError("workspace", "inference initialization requires recovery")
-            path.mkdir(parents=True, mode=0o700)
-            sync_directory(path.parent)
-            inference.directory_identity = self._directory_identity(path)
-            with transaction(self.root, write=True) as db:
-                KeyValue.set_many(db, {INFERENCE: inference.model_dump_json()})
-        self._directory(inference)
+        else:
+            name, registered = inference
+            if registered:
+                self._directory(inference)
+                return
+        # An interruption after mkdir but before recording identity cannot authorize adoption.
+        path = self._managed(Path("inference", name))
+        if path.exists():
+            raise VcsVerificationError("workspace", "inference initialization requires recovery")
+        path.mkdir(parents=True, mode=0o700)
+        sync_directory(path.parent)
+        identity = self._directory_identity(path)
+        KeyValue(self.root, INFERENCE).set(json.dumps({"workspace": name, "directory_identity": identity}))
 
     @property
     def inference_path(self) -> Path:
         return self._directory(self._load()[0])
 
-    def _directory(self, workspace: Workspace | InferenceWorkspace | None) -> Path:
+    def _directory(self, workspace: Workspace | tuple[str, bool] | None) -> Path:
         if workspace is None:
             raise VcsVerificationError("workspace", "default workspace has not been initialized")
-        relative = (Path(workspace.relative_path) if isinstance(workspace, Workspace)
-                    else Path("inference", workspace.workspace))
+        if isinstance(workspace, Workspace):
+            relative, registered = Path(workspace.relative_path), workspace.directory_identity is not None
+        else:
+            name, registered = workspace
+            relative = Path("inference", name)
         path = self._managed(relative)
         if not path.exists():
             raise VcsVerificationError("workspace", "workspace directory is missing")
-        if workspace.directory_identity is None:
+        if not registered:
             raise VcsVerificationError("workspace", "workspace directory identity is missing")
         self._directory_identity(path)
         return path
@@ -324,14 +326,21 @@ class RepositoryWorkspaces:
         if initial_target is not None:
             if base_branch is None or skills is None:
                 raise ValueError("INITIAL requires a base branch and skill service")
-            await self._initialize(binding, _Initialization(initial_target, base_branch, remote, skills, push_token))
+            await self._initialize(binding, initial_target, base_branch, remote, push_token, skills)
         workspace, _ = self._ready(binding)
         workspace._locate = self._ready
         workspace._lock = self._repository_locks[binding.repository]
         return workspace
 
-    async def _initialize(self, target: WorkspaceBinding, initial: _Initialization) -> None:
-        base_branch, remote = initial.base_branch, initial.remote
+    async def _initialize(
+        self, target: WorkspaceBinding, current_target: Callable[[], WorkspaceBinding],
+        base_branch: str, remote: str, push_token: PushCapability | None, skills: SkillService,
+    ) -> None:
+        """Resume the authorized INITIAL from the last durable preparation step."""
+        def authorize() -> None:
+            if current_target() != target:
+                raise WorkspaceOwnershipError("workspace", "initialization target changed")
+
         owner, name = validate_repository(target.repository)
         try:
             validate_base_branch(base_branch)
@@ -342,7 +351,7 @@ class RepositoryWorkspaces:
         # Serialize seed refreshes and preparation, without blocking other repositories.
         lock = self._repository_locks[target.repository]
         async with lock:
-            initial.authorize(target)
+            authorize()
             workspace = self.for_assignment(target, initial=True)
             same = workspace.flow_id is not None and workspace.binding == target
             if same and workspace.revision is not None:
@@ -354,27 +363,36 @@ class RepositoryWorkspaces:
                 if (same and not workspace.preparing and workspace.directory_identity is not None
                         and any(self._directory(workspace).iterdir())):
                     raise VcsVerificationError("workspace", "existing workspace has no allocation baseline")
-                await self._align(target, initial, self._managed(Path("repos", owner, name)))
+                seed = self._managed(Path("repos", owner, name))
+                seed.parent.mkdir(parents=True, exist_ok=True)
+                # A failed fetch must leave the previous allocation untouched.
+                revision = await ensure_seed(seed, target.repository, base_branch, remote, push_token)
+                authorize()
+                workspace = self._begin_preparation(target)
+                path = self._directory(workspace)
+                skills.clear(target.workspace, path)
+                await workspace._prepare(path, seed, revision, lambda: self._discard_partial_copy(target))
+                authorize()
+                workspace = self._owned(target)
+                require_repository(self._directory(workspace))
+                self._save(workspace.model_copy(update={"revision": revision}))
 
         # First sync can take minutes. Keep sibling checkouts usable while waiting for it.
-        async with initial.skills.acquire() as checkout, lock:
-            initial.authorize(target)
+        async with skills.acquire() as checkout, lock:
+            authorize()
             workspace = self._owned(target)
             path = self._directory(workspace)
             if not workspace.preparing:
                 return
             require_repository(path)
-            initial.skills.install_always_on(target.workspace, path, checkout)
+            skills.install_always_on(target.workspace, path, checkout)
             workspace = self._owned(target)
             path = self._directory(workspace)
             require_repository(path)
             self._save(workspace.model_copy(update={"preparing": False}))
 
-    async def _align(self, target: WorkspaceBinding, initial: _Initialization, seed: Path) -> None:
-        seed.parent.mkdir(parents=True, exist_ok=True)
-        # A failed fetch must not make a retry mistake stale contents for an active Flow.
-        revision = await ensure_seed(seed, target.repository, initial.base_branch, initial.remote, initial.push_token)
-        initial.authorize(target)
+    def _begin_preparation(self, target: WorkspaceBinding) -> Workspace:
+        """Transfer the binding atomically before touching the repository directory."""
         # Other repositories may have updated the shared manifest while fetching.
         _, workspaces = self._load()
         workspace = workspaces[target.workspace].model_copy(update={
@@ -388,10 +406,4 @@ class RepositoryWorkspaces:
         if workspace.directory_identity is None:
             workspace = self._materialize(workspace)
             self._save(workspace)
-        path = self._directory(workspace)
-        initial.skills.clear(target.workspace, path)
-        await workspace._prepare(path, seed, revision, lambda: self._discard_partial_copy(target))
-        initial.authorize(target)
-        workspace = self._owned(target)
-        require_repository(self._directory(workspace))
-        self._save(workspace.model_copy(update={"revision": revision}))
+        return workspace
