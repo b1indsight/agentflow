@@ -37,9 +37,11 @@
 
 若取消发生在授权派发与 Worker 接单之间，Worker 返回 `not_received`，包括首次回答前正常重启的情况。检查控制端只发一次 stop、同一连接可启动另一项任务，见[丢失派发的双端测试](../../tests/test_remote_e2e.py)。
 
-[重启后的停止测试](../../tests/test_stop_protocol.py#L299)模拟本地找不到原进程组和无权向该组发送信号两种情况。无论新旧记录，Worker 收到取消请求后都会返回停止回执，并保存控制端的确认。
+[两个工作区的恢复测试](../../tests/test_stop_protocol.py#L272)模拟 Worker 无法读取原进程的启动时间。第一个工作区等待停止确认时，第二个工作区在同一连接上接单并交付。原进程组退出后，Worker 自动返回停止回执。
 
-[停止回执重放测试](../../tests/test_stop_protocol.py#L247)覆盖只重启 Worker 的情况。原 Agent 还在时不会产生回执。确认进程组退出后再收到请求，Worker 会写入停止回执。即使确认消息丢失，再次重启也会返回同一份回执。缺少 PID 的旧任务继续[等待核实](../operations/cancel-drain.md#停止确认)。
+[重启后的停止测试](../../tests/test_stop_protocol.py#L374)模拟本地找不到原进程组和无权向该组发送信号两种情况。无论新旧记录，Worker 收到取消请求后都会返回停止回执，并保存控制端的确认。
+
+[停止回执重放测试](../../tests/test_stop_protocol.py#L323)覆盖只重启 Worker 的情况。原 Agent 还在时不会产生回执。确认进程组退出后，Worker 写入停止回执。即使确认消息丢失，再次重启也会返回同一份回执。缺少 PID 的旧任务继续[等待核实](../operations/cancel-drain.md#停止确认)。
 
 有原工作区的 Flow 可能还会收到评审意见。如果只是准备更新机器，在控制端对指定 worker 执行 `agentflow worker-drain <worker_id>`，再用 `agentflow workers` 查看。此时它不再接新 Flow，已有绑定的工作仍能修订或收尾；重连不会抹掉这个设置。待现有工作真正结束后再维护；确认可以接单时用 `--undo` 撤销 drain。[排空与重连测试](../../tests/test_cancel_drain.py#L81)比较了旧 Flow、新 Flow 和撤销设置后的分配结果。
 

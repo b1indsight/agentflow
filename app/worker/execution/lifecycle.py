@@ -86,7 +86,7 @@ class WorkerExecution:
         self._cancel_requested = False
         self._tool_calls: deque[PendingToolCall] = deque()
         self._tool_ready = asyncio.Event()
-        self._stop_task: asyncio.Task[ExecutionStopped] | None = None
+        self._stop_task: asyncio.Task[ExecutionStopped | None] | None = None
         self._stop_request: StopFence | None = None
         self._shutdown_task: asyncio.Task[None] | None = None
 
@@ -407,8 +407,8 @@ class WorkerExecution:
                 execution.cancel()
         return execution
 
-    async def stop(self, request: StopFence) -> ExecutionStopped:
-        """Join a fenced, owner-held stop operation; a connection only observes its outcome."""
+    async def stop(self, request: StopFence) -> ExecutionStopped | None:
+        """Join the owned stop attempt. None leaves the assignment fenced for another probe."""
         record = self.state.load()
         if record is None or (record.job_id, record.flow_id, record.assignment_token) != (
             request.job_id,
@@ -423,27 +423,27 @@ class WorkerExecution:
         if self._shutdown_task is not None:
             raise WorkerProtocolError("stop blocked: worker is shutting down")
         if self._stop_task is None or (
-            self._stop_task.done() and self._stop_task.exception() is not None
+            self._stop_task.done() and (self._stop_task.exception() is not None or self._stop_task.result() is None)
         ):
             self._stop_request = request
             self._stop_task = asyncio.create_task(self._stop_execution(request))
             self._stop_task.add_done_callback(self._stop_finished)
         return await asyncio.shield(self._stop_task)
 
-    async def _stop_execution(self, request: StopFence) -> ExecutionStopped:
+    async def _stop_execution(self, request: StopFence) -> ExecutionStopped | None:
         self._collect_finished()
         record = self.state.load()
         assert record is not None
         receipt = record.stopped
         if receipt is None:
             if record.execution_nonce is None:
-                raise WorkerProtocolError("stop blocked: session lacks execution ownership nonce")
+                return None
             if (
                 record.state == "started"
                 and self._execution is None
                 and not await asyncio.to_thread(agent_exited, self.state.worker_root, record.execution_nonce)
             ):
-                raise WorkerProtocolError("stop blocked: old process ownership is unknown")
+                return None
             execution = self._request_cancel()
             if execution is not None:
                 try:
@@ -467,7 +467,7 @@ class WorkerExecution:
         self._discard_tool_calls()
         return receipt
 
-    def _stop_finished(self, task: asyncio.Task[ExecutionStopped]) -> None:
+    def _stop_finished(self, task: asyncio.Task[ExecutionStopped | None]) -> None:
         if not task.cancelled() and task.exception() is not None:
             logger.opt(exception=task.exception()).error("worker stop remains blocked")
 

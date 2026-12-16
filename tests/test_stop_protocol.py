@@ -61,6 +61,7 @@ from tests.test_worker_workspaces import managed_seed
 from tests.test_workspace_inventory import merged_business
 from tests.wire import (
     assignment_args,
+    assignment_message,
     heartbeat_message,
     registered,
     server_message,
@@ -229,7 +230,8 @@ async def test_missing_journal_answers_stop_without_closing_session(tmp_path):
     assert ExecutionState(tmp_path, 69).load() is None
 
 
-async def test_restarted_worker_does_not_infer_stopped_from_absent_task(tmp_path):
+@pytest.mark.parametrize("unreadable", [False, True])
+async def test_missing_or_unreadable_process_record_keeps_connection_alive(tmp_path, monkeypatch, unreadable):
     work = assignment()
     journal = ExecutionState(tmp_path, 1)
     journal.record_received(work)
@@ -239,9 +241,83 @@ async def test_restarted_worker_does_not_infer_stopped_from_absent_task(tmp_path
         execution=WorkerExecution(worker_id="w", executor=SimpleNamespace(), state=journal),
     )
     request = StopFence(job_id=1, flow_id=1, assignment_token="token", request_id="stop")
-    with pytest.raises(WorkerProtocolError, match="ownership is unknown"):
-        await run_worker(client, _ack_connection(request))
+    if unreadable:
+        evidence = Mock()
+        evidence.get.side_effect = PermissionError
+        monkeypatch.setattr(process_identity, "process_key", lambda root, nonce: evidence)
+    heartbeat = asyncio.Event()
+
+    def observe(_conn, _data, message):
+        if message.control == "heartbeat" and message.job_id == request.job_id:
+            heartbeat.set()
+
+    # The server expects traffic even if a pending stop is the only assignment.
+    async def script(conn):
+        yield server_message(StopExecution(
+            **call_header(stop_call_id(request)), method="worker.stop", arguments=request,
+        ))
+        yield registered(interval=0.02)
+        await heartbeat.wait()
+
+    conn = ScriptedConnection(script=script, on_send=observe)
+    with pytest.raises(ConnectionError, match="script complete"):
+        await asyncio.wait_for(run_worker(client, conn), 3)
+    assert not conn.stop_ready.is_set()
     assert journal.load().stopped is None
+    await asyncio.wait_for(client.executions[1].shutdown(), 1)
+    if unreadable:
+        evidence.get.assert_called_once()
+
+
+async def test_stop_probe_failure_retries_while_another_workspace_finishes(tmp_path, monkeypatch):
+    # A failed identity read must leave the stop pending without interrupting other Flows.
+    journal = ExecutionState(tmp_path, 1)
+    journal.record_received(assignment())
+    nonce = journal.record_started().execution_nonce
+    process_identity.process_key(tmp_path, nonce).set(
+        process_identity.AgentProcess(pid=123, pgid=123, started_at="100").model_dump_json()
+    )
+    owner = WorkerExecution(worker_id="w", executor=SimpleNamespace(), state=journal)
+    client = await worker_runtime(execution=owner)
+    target = next(slot for slot in client.workspaces.inventory() if slot.repository == "owner/repo")
+    work = assignment_args(workspace=target.workspace, generation=target.generation, with_secret=False)
+    other = ExecutionState(tmp_path, work.flow_id)
+    client.executions[work.flow_id] = WorkerExecution(
+        worker_id="w", executor=StubExecutor(), state=other, on_change=client.notify,
+    )
+    request = StopFence(job_id=1, flow_id=1, assignment_token="token", request_id="stop")
+    failed = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    def started_at(pid):
+        assert pid == 123
+        loop.call_soon_threadsafe(failed.set)
+        raise PermissionError
+
+    monkeypatch.setattr(process_identity, "_started_at", started_at)
+    monkeypatch.setattr(os, "killpg", lambda group, sig: None)
+
+    async def script(conn):
+        yield server_message(StopExecution(
+            **call_header(stop_call_id(request)), method="worker.stop", arguments=request,
+        ))
+        yield registered(interval=0.02)
+        await failed.wait()
+        yield assignment_message(work)
+        await conn.result_ready.wait()
+        assert not conn.stop_ready.is_set() and journal.load().stopped is None
+        yield conn.accept_result()
+        monkeypatch.setattr(os, "killpg", Mock(side_effect=ProcessLookupError))
+        await conn.stop_ready.wait()
+        call = next(item for item in conn.sent_items() if isinstance(item, AcceptStop))
+        yield server_message(StopAccepted(
+            **result_header(call.message_id), method="server.accept_stop", result=request,
+        ))
+
+    with pytest.raises(ConnectionError, match="script complete"):
+        await asyncio.wait_for(run_worker(client, ScriptedConnection(script=script)), 6)
+    assert other.load().acknowledged
+    assert journal.load().acknowledged and journal.load().stopped.execution_nonce == nonce
 
 
 async def test_restarted_worker_confirms_stop_only_after_agent_exit(tmp_path):
@@ -272,8 +348,7 @@ async def test_restarted_worker_confirms_stop_only_after_agent_exit(tmp_path):
         assert set(saved) == {"pid", "pgid", "started_at"}
         assert saved["pid"] == pid
         owner = WorkerExecution(worker_id="w", executor=SimpleNamespace(), state=journal)
-        with pytest.raises(WorkerProtocolError, match="ownership is unknown"):
-            await owner.stop(request)
+        assert await owner.stop(request) is None
         assert journal.load().stopped is None
         os.kill(pid, signal.SIGTERM)
         await asyncio.wait_for(exited.wait(), 5)

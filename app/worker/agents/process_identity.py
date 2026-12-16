@@ -1,6 +1,7 @@
 """Local evidence for a stop that outlives the worker which launched the agent."""
 
 import os
+import sqlite3
 import subprocess
 import sys
 from contextvars import ContextVar
@@ -48,10 +49,10 @@ def capture_process(pid: int) -> AgentProcess | None:
 
 def agent_exited(root: Path, nonce: str) -> bool:
     """Decide whether a restarted worker can acknowledge the agent stop."""
-    raw = process_key(root, nonce).get()
-    if not raw:
-        return False
     try:
+        raw = process_key(root, nonce).get()
+        if not raw:
+            return False
         original = AgentProcess.model_validate_json(raw)
         if original.pid != original.pgid:
             return False
@@ -64,5 +65,5 @@ def agent_exited(root: Path, nonce: str) -> bool:
         # the old group has disappeared and the kernel has reused its number.
         start = _started_at(original.pid)
         return bool(start) and start != original.started_at and os.getpgid(original.pid) == original.pgid
-    except (OSError, subprocess.SubprocessError, ValueError, IndexError, OverflowError):
+    except (OSError, sqlite3.Error, subprocess.SubprocessError, ValueError, IndexError, OverflowError):
         return False

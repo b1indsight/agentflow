@@ -122,3 +122,7 @@ Worker 将进程信息写入[本地键值表](../architecture/worker-storage.md)
 ### 008 进程组探测被拒绝时确认停止
 
 调整 007 的权限处理。重启后，若 `os.killpg(pgid, 0)` 抛出 `PermissionError`，Worker 按无法管理该进程组处理，沿用原停止回执流程。缺少 PID、探测成功后读不到进程启动时间等情况仍待核实。[停止协议测试](../../tests/test_stop_protocol.py#L299)覆盖新旧记录的停止确认和读取启动时间被拒绝的情况。
+
+### 009 停止验证未通过时保持连接
+
+[执行器](../../app/worker/execution/lifecycle.py)不能确认停止时保留该 Job 的工作区，暂不生成回执。[连接层](../../app/worker/transport/state.py)继续发心跳，并按 1 至 30 秒的退避间隔重试。关闭连接会取消重试等待，已开始的停止清理仍由执行器负责。沿用 008 的进程组探测规则，保留请求身份和回执校验。[跨工作区测试](../../tests/test_stop_protocol.py#L272)验证另一项任务能正常交付，原任务也能在同一连接上完成停止确认。
