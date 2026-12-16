@@ -19,7 +19,7 @@ def test_assignment_rejection_preserves_competing_evidence(store, service, race)
     register_worker(store, "worker", repo=flow.repo, epoch="epoch")
     job = enqueue_job(store, flow.id, JobKind.INITIAL)
     assert store.assignments.assign_job("worker", "token", "epoch")
-    assert store.stops.authorize_dispatch(job.id, "worker", "token", "epoch")
+    assert store.assignments.authorize_dispatch(job.id, "worker", "token", "epoch")
     if race == "started":
         assert store.assignments.start_assignment(job.id, attempt.id, "worker", "token", "epoch")
     elif race == "result":

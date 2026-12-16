@@ -50,6 +50,7 @@ from app.persistence.jobs import (
 )
 from app.persistence.results import RESOURCE_JOB_SQL
 from app.persistence.reviews import ReviewStore
+from app.persistence.stops import StopStore
 
 if TYPE_CHECKING:
     from app.github import GitHubError
@@ -331,6 +332,25 @@ class AssignmentStore(Repository):
         return not delivery.supersedes(job.kind) and (
             allow_closed_delivery or delivery.state is not DeliveryState.CLOSED
         )
+
+    def authorize_dispatch(self, job_id: int, worker_id: str, token: str, epoch: str) -> bool:
+        """Persist the point after which a lost Started ACK cannot mean 'never sent'."""
+        with self._locked_workspace_job(job_id) as locked:
+            if locked is None:
+                return False
+            tx, job = locked
+            assignments = AssignmentStore(tx)
+            if not assignments._accepts_assignment(job, allow_closed_delivery=False):
+                return False
+            if not assignments.assignment_active(job_id, worker_id, token, epoch):
+                return False
+            now = tx.now()
+            return tx.exec(
+                "UPDATE jobs SET dispatch_authorized_at=COALESCE(dispatch_authorized_at,%s),"
+                " lease_expires_at=CASE WHEN dispatch_authorized_at IS NULL THEN %s ELSE lease_expires_at END"
+                " WHERE id=%s AND assignment_token=%s AND lease_expires_at>%s",
+                (now, now + tx.lease_duration, job_id, token, now),
+            ) == 1
 
     def start_assignment(
         self, job_id: int, attempt_id: int, worker_id: str, token: str, connection_epoch: str = "",
@@ -640,8 +660,6 @@ class AssignmentStore(Repository):
 
     def sweep_expired_assignments(self) -> tuple[int, int]:
         """Apply pure recovery decisions under the existing worker-first transaction fence."""
-        from app.persistence.stops import StopStore
-
         now = self._db.now()
         with self._db.transaction() as tx:
             tx.lock_workers()
