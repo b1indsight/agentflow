@@ -32,15 +32,6 @@ from app.worker.state.record import AgentInvocationRecord, ExecutionRecord
 _TERMINAL: TypeAdapter[TerminalPayload] = TypeAdapter(TerminalPayload)
 
 
-def _assignment_workspace(assignment: AssignmentArguments) -> WorkspaceBinding:
-    return WorkspaceBinding(
-        workspace=assignment.workspace,
-        repository=assignment.task.repo,
-        generation=assignment.generation,
-        flow_id=assignment.flow_id,
-    )
-
-
 class ExecutionState:
     """Own exactly one Flow's durable evidence, independent of other concurrent executions.
 
@@ -98,7 +89,7 @@ class ExecutionState:
         if (
             self.assignment is not assignment
             or (record.job_id, record.assignment_token) != (assignment.job_id, assignment.assignment_token)
-            or record.workspace != _assignment_workspace(assignment)
+            or record.workspace != assignment.binding
         ):
             raise ExecutionStateError("assignment does not match the worker session")
         return record
@@ -167,7 +158,7 @@ class ExecutionState:
             raise ExecutionStateError("assignment does not match this Flow journal")
         previous = self.load()
         agent = None if isinstance(assignment.task, WorkspaceInitTask) else assignment.task.coding_agent
-        selected = _assignment_workspace(assignment)
+        selected = assignment.binding
         if previous is not None and not previous.acknowledged:
             if (previous.job_id, previous.assignment_token, previous.workspace, previous.coding_agent) == (
                 assignment.job_id, assignment.assignment_token, selected, agent,

@@ -1,6 +1,7 @@
 """Durable inventory schema shared by workspace allocation and database migration."""
 
 import re
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Literal, Self
 
@@ -77,6 +78,24 @@ class WorkspaceSlot(BaseModel):
         if (self.release_job_id is None) != (self.release_assignment_token is None):
             raise ValueError("incomplete release receipt fence")
         return self
+
+
+class WorkspaceOwnershipError(VcsVerificationError):
+    """The assigned target no longer matches the pool's allocation."""
+
+
+def assigned_slot[Slot: (WorkspaceSlot, WorkspaceInventory)](
+    slots: Iterable[Slot], target: WorkspaceBinding, *, initial: bool,
+) -> Slot:
+    """Resolve a dispatch against reported inventory or the live slots under the repository lock."""
+    slot = next((s for s in slots if s.workspace == target.workspace), None)
+    if (slot is None or slot.repository != target.repository
+            or target.generation < slot.generation
+            or (target.generation > slot.generation and not initial)):
+        raise WorkspaceOwnershipError("workspace", "assigned workspace identity or generation mismatch")
+    if target.generation == slot.generation and slot.flow_id not in {None, target.flow_id}:
+        raise WorkspaceOwnershipError("workspace", "assigned workspace is still bound")
+    return slot
 
 
 class InferenceWorkspace(BaseModel):

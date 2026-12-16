@@ -77,6 +77,7 @@ from app.worker.transport.business import WorkerBusinessCallbacks
 from app.worker.transport.inference import InferenceProtocolError, WorkerInferenceCallbacks
 from app.worker.transport.state import WorkerStateCallbacks, control_ack
 from app.worker.workspace.credentials import push_redactions
+from app.worker.workspace.inventory import WorkspaceOwnershipError, assigned_slot
 from app.worker.workspace.skill import SkillService
 from app.worker.workspace.vcs import VcsVerificationError
 from app.worker.workspace.workspaces import RepositoryWorkspaces
@@ -343,30 +344,21 @@ class WorkerRuntime:
                 assignment.job_id, assignment.assignment_token,
             ):
                 agent = None if isinstance(assignment.task, WorkspaceInitTask) else assignment.task.coding_agent
-                target = (
-                    record.workspace.workspace if record.workspace else None,
-                    record.workspace.generation if record.workspace else None,
-                    record.workspace.repository if record.workspace else None,
-                    record.coding_agent,
-                )
-                if target != (assignment.workspace, assignment.generation, assignment.task.repo, agent) or (
+                if record.workspace != assignment.binding or record.coding_agent != agent or (
                     execution.state.assignment is not None and execution.state.assignment != assignment
                 ):
                     raise WorkerProtocolError("repeated assignment changed its execution target")
                 return execution
-        slot = next((item for item in self.workspaces.inventory()
-                     if item.workspace == assignment.workspace), None)
-        superseding = (slot is not None and assignment.generation > slot.generation
-                       and isinstance(assignment.task, WorkspaceInitTask))
-        if (slot is None or slot.repository != assignment.task.repo
-                or (not superseding and (slot.generation != assignment.generation
-                                        or slot.flow_id not in {None, assignment.flow_id}))):
-            raise WorkerProtocolError("assignment workspace is unavailable or has a stale generation")
+        try:
+            slot = assigned_slot(self.workspaces.inventory(), assignment.binding,
+                                 initial=isinstance(assignment.task, WorkspaceInitTask))
+        except WorkspaceOwnershipError as error:
+            raise WorkerProtocolError("assignment workspace is unavailable or has a stale generation") from error
         for other in self.executions.values():
             record = other.state.load()
             if (other is not execution and record is not None
                     and record.workspace is not None
-                    and record.workspace.workspace == assignment.workspace
+                    and record.workspace.workspace == slot.workspace
                     and other.may_modify_workspace()):
                 raise WorkerProtocolError("workspace has another live or unknown execution")
         if execution is None:

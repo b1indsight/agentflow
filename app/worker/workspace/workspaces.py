@@ -32,7 +32,9 @@ from app.worker.workspace.git_identity import configure_git_identity
 from app.worker.workspace.inventory import (
     InferenceWorkspace,
     WorkspaceManifest,
+    WorkspaceOwnershipError,
     WorkspaceSlot,
+    assigned_slot,
     validate_repository,
 )
 from app.worker.workspace.skill import SkillService
@@ -56,10 +58,6 @@ class RepositoryProvisionError(VcsVerificationError):
     def __init__(self, code: ProvisionError, message: str) -> None:
         super().__init__("workspace", message)
         self.code = code
-
-
-class WorkspaceOwnershipError(VcsVerificationError):
-    """The assigned target no longer matches the pool's allocation."""
 
 
 @dataclass(frozen=True)
@@ -343,13 +341,9 @@ class RepositoryWorkspaces:
         # Serialize seed refreshes and preparation, without blocking other repositories.
         async with self._repository_lock(target.repository):
             initial.authorize(target)
-            slot = next((s for s in self._load().slots if s.workspace == target.workspace), None)
-            if slot is None or slot.repository != target.repository or target.generation < slot.generation:
-                raise WorkspaceOwnershipError("workspace", "assigned workspace identity or generation mismatch")
-            if target.generation == slot.generation and (
-                slot.release_job_id is not None or (slot.binding is not None and slot.binding != target)
-            ):
-                raise WorkspaceOwnershipError("workspace", "assigned workspace is still bound or released")
+            slot = assigned_slot(self._load().slots, target, initial=True)
+            if target.generation == slot.generation and slot.release_job_id is not None:
+                raise WorkspaceOwnershipError("workspace", "assigned workspace was released")
             if slot.binding == target and slot.baseline is not None:
                 if not slot.preparing:
                     return

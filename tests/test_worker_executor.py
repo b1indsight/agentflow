@@ -159,6 +159,9 @@ async def test_successful_exit_with_invalid_turn_output_fails_verification(
     executor = WorkerExecutor(tmp_path, BackendlessAgent(), worker_id="worker-1", state=journal,
                               workspaces=pool)
 
+    # Even a failed turn should display the diff from the checkout it ran in.
+    lookup = AsyncMock(wraps=pool.get)
+    monkeypatch.setattr(pool, "get", lookup)
     result = await executor.execute(
         CodingTask(
             flow_id=3,
@@ -172,6 +175,8 @@ async def test_successful_exit_with_invalid_turn_output_fails_verification(
 
     assert isinstance(result, CodingResult)
     assert result.exit_code == 65
+    lookup.assert_awaited_once_with(journal.load().workspace)
+    assert result.workspace_diff is not None
     assert result.failure_stage == "result"
     assert result.failure_detail == "invalid coding output"
     assert "invalid coding output" in result.last_message
@@ -188,7 +193,7 @@ async def test_selected_agent_usage_failure_preserves_coding_result(tmp_path, in
                               workspaces=pool, allowed_agents={"amp": selected})
     result = CodingResult(session_id="session-1", last_message="done", exit_code=0)
     monkeypatch.setattr(executor, "_code", AsyncMock(return_value=result))
-    assert await executor.execute(journal.assignment.task, tool_caller=RecordingToolCaller()) is result
+    assert await executor.execute(journal.assignment.task, assignment_secret(), tool_caller=RecordingToolCaller()) is result
     sample.assert_called_once_with("session-1")
     assert not journal.agent_usage
 

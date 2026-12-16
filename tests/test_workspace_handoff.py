@@ -9,7 +9,7 @@ from app.contracts.protocol.common import StopFence
 from app.worker.config import WorkerSettings
 from app.worker.execution.lifecycle import WorkerProtocolError
 from app.worker.runtime import WorkerRuntime
-from tests.test_workspace_inventory import init_assignment
+from tests.test_workspace_inventory import assignment, init_assignment
 from tests.worker_storage import journal_json, manifest_json
 
 
@@ -22,6 +22,16 @@ async def runtime_at(root):
     await runtime.workspaces.provision("owner/repo")
     target = runtime.workspaces.inventory()[1]
     return runtime, target
+
+
+async def test_dispatch_rejects_unknown_or_unauthorized_generation_before_receipt(tmp_path):
+    runtime, target = await runtime_at(tmp_path)
+    # A rejected dispatch cannot create evidence that the Worker accepted or started a job.
+    for request in (init_assignment(1, "f" * 32), assignment(1, target.workspace, generation=2)):
+        with pytest.raises(WorkerProtocolError, match="stale generation"):
+            runtime.receive(request)
+        assert not runtime.executions
+    assert runtime.workspaces.inventory()[1] == target
 
 
 @pytest.mark.parametrize("outcome", ["terminal", "stop", "unknown"])
