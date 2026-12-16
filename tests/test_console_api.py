@@ -18,7 +18,7 @@ from pydantic import ValidationError
 from starlette.testclient import TestClient
 
 from app.contracts.console import ArchiveRequest, ResumeRequest
-from app.contracts.protocol.execution import AgentUsage, TokenUsage, UsageWindow
+from app.contracts.protocol.execution import AgentUsage, ExecutionStopped, TokenUsage, UsageWindow
 from app.controler.console.events import REPLAY_LIMIT, FlowEventStream
 from app.controler.console.sync import ConsoleSynchronizer
 from app.controler.http.api import create_app
@@ -833,6 +833,14 @@ def test_append_agent_task_accepts_without_starting_unsafe_work(console_runtime,
     queued = store.jobs.list_jobs(flow.id)[1:]
     assert [j.payload["instruction"] for j in queued] == messages
     assert all(j.state is JobState.QUEUED and j.payload["awaiting_turn"] for j in queued)
+    if scenario == "stop":
+        # After a disconnect, a confirmed stop can be the only evidence the previous writer exited.
+        stop = store.stops.pending("worker-1")
+        receipt = ExecutionStopped(**stop.fence().model_dump(), execution_nonce="owned")
+        assert store.stops.confirm("worker-1", receipt, "epoch")
+        console_runtime.service.dispatch_pending_inputs()
+        claimed = store.assignments.assign_job("worker-1", "followup", "epoch")
+        assert claimed is not None and claimed.id == queued[0].id
 
 
 async def test_early_messages_own_distinct_jobs_before_first_session(store, service, recording_resources):
