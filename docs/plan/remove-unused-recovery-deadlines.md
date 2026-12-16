@@ -55,3 +55,32 @@ assert "recovery_deadline" not in binding.model_dump()
 ### 002 只在 Job 上维护恢复期限（已实施）
 
 按修订 001 保留列定义和历史值，移除了绑定的查询字段、期限写入和两个模型字段。结果落库后根据更新行数判断是否继续检查槽位释放条件。[断线恢复](../feature-walkthroughs/recovery.md#场景一保留原工作端让它重新连接)仍按 Job 期限处理，超时不会释放绑定。
+
+### 003 由控制端重新派发中断的 Archive 清理（待确认）
+
+Worker 重连时只用 `resume` 接回原进程中的执行，用 `replay` 补传已有结果。对原进程已丢失、尚无结果的工作区归档作业，改由控制端核验后重发冻结的清理命令。保留修订 001 的数据库约定。
+
+#### 验收示例（预期，尚未运行）
+
+沿用[工作树移除后崩溃的场景](../../tests/test_workspace_archive.py#L163-L189)。控制端已派发 Job 10，原 Worker 已记录清理意图、移除工作树，但还没写入结果就退出。用同一根目录重启 Worker，以下是重连时预期的消息顺序。
+
+```text
+worker-a -> control   Register: job=10 token=token-10 state=started executor_active=false
+control -> worker-a   Registration complete, no resume for job 10
+control -> worker-a   worker.execute: job=10 token=token-10 task=archive flow=3 attempt=7 delivery_version=2
+worker-a -> control   ArchiveResult: cleanup=already_absent
+```
+
+当前 [Worker 会从日志重建分配](../../app/worker/state/execution.py#L121-L134)。改动后，仅注册或收到 `resume` 不得启动清理。重派消息丢失后再次重连仍能完成。重复投递不会并发清理，控制端只应用一次结果。若目录已换代、归属不符或缺少释放证据，不能把目录缺失当成成功，也不能触碰新占用者。
+
+#### 跨模块接口与行为
+
+- [注册与派发](../../app/controler/workers/callbacks.py#L697-L757)。优先处理停止请求、已收到的结果和已有终态。活执行器按原流程接回。仅对原 Worker 报告已启动、无活执行器且没有结果的 Archive，注册后通过 `worker.execute` 重发原命令。断线或超时本身不授权重派。普通编码作业丢失执行器仍保持阻塞。
+- [授权与结果](../../app/controler/workflow/archive.py#L73-L109)。发送前按当前连接核验原 Job、令牌、未释放的工作区及代次、当前 Attempt、已合并的交付版本和冻结的 ArchiveTask。存在待确认停止、执行冲突、结果或身份变化时不派发。保留原始启动时间，首次 Started 丢失时也必须通过相同核验。继续校验归档回执。控制端本地的[合并通知](../../app/persistence/jobs.py#L166-L181)和独立的会话归档作业不参与重派。
+- [Worker 执行](../../app/worker/execution/lifecycle.py#L200-L220)。移除从持久记录重建命令并启动执行器的逻辑。只在收到明确的派发后，核对完整任务、令牌、工作区与原日志，再使用已有的[幂等释放操作](../../app/worker/workspace/workspaces.py#L428-L489)。已完成的任务只重放结果，清理期间保留释放证据，确认回执不得再次操作目录。
+- [通信协议](../../app/contracts/protocol/execution.py#L183-L195)。移除 `RecoveryDescriptor.archive_resume`，沿用现有的注册、派发和回执消息。协议[拒绝额外字段](../../app/contracts/protocol/common.py#L13-L31)，拟从 v52 升到 v53，控制端与 Worker 协调升级。保留现有 SQLite 日志及 PostgreSQL 数据。同步更新[恢复说明](../feature-walkthroughs/recovery.md)、[执行记录说明](../architecture/worker-storage.md)和[架构导读](../architecture/roadmap.md)。
+
+#### 未采用的方案
+
+- 仅移除 `resume` 例外会让中断的清理永久等待。仅重发消息也不够，[重复派发处理](../../app/worker/transport/state.py#L355-L368)当前会跳过已启动的作业。
+- 同一 Job 每次换新令牌会与已落盘的[释放意图](../../app/worker/workspace/workspaces.py#L449-L463)冲突。保留原 Job、令牌及目标，在新连接上重新授权，无需放宽过期命令检查。
