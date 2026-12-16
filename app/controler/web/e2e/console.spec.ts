@@ -8,21 +8,23 @@ import type {
 } from "../types";
 import {
   activity,
-  activityAfter,
   activityItem,
   activityPage,
+  activityPageAt,
   archivedFlow,
   atOffset,
   blockedFlow,
   collectPageErrors,
   contentPage,
   countsOf,
+  cursorOffset,
   deferred,
   expectEvenIconSpacing,
   expectNoOverflow,
   flow,
   flowItem,
   flowsPage,
+  generatedActivityPage,
   mockActivity,
   mockActivityPages,
   mockContent,
@@ -705,7 +707,7 @@ for (const width of [1440, 390]) {
     }[] = [];
     const messages: ActivityItem[] = [activity];
     await mockActivity(page, (url) =>
-      activityAfter(url.href, messages, messages.length + 1),
+      activityPageAt(cursorOffset(url), messages, messages.length + 1),
     );
     const { promise: committed, resolve: finish } = deferred();
     await page.route("**/api/flows/42/agent-tasks", async (route) => {
@@ -1395,7 +1397,7 @@ test("shared virtual lists preserve distant focus, omitted gaps and keyboard ord
   const errors = collectPageErrors(page);
   await mockJson(page, "**/api/flows?**", (url) => {
     const phase = url.searchParams.get("phase");
-    const start = Number(url.searchParams.get("cursor") ?? 0);
+    const start = cursorOffset(url);
     const rows = (phase: string, size: number) =>
       Array.from({ length: size }, (_, i) => ({
         ...flow,
@@ -1424,7 +1426,7 @@ test("shared virtual lists preserve distant focus, omitted gaps and keyboard ord
     }),
   );
   await mockJson(page, "**/api/flows/111/jobs?**", (url) => {
-    const start = Number(url.searchParams.get("cursor") ?? 0);
+    const start = cursorOffset(url);
     return {
       items: Array.from({ length: Math.min(50, 90 - start) }, (_, i) => ({
         id: 90 - start - i,
@@ -2465,7 +2467,7 @@ test("conversation sources keep routine diagnostics collapsed and surface action
     ]),
   ];
   await mockActivity(page, (url) => ({
-    ...activityAfter(url.href, [activity]),
+    ...activityPageAt(cursorOffset(url), [activity]),
     sources,
   }));
   await page.goto("/#flow/42/conversation");
@@ -2962,7 +2964,7 @@ test("jump to latest skips intermediate pages and can load earlier replies", asy
       ? Number(cursor ?? items.length) - 20
       : Number(cursor);
     return {
-      ...activityPage(items.slice(start, start + 20), start, items.length),
+      ...activityPageAt(start, items),
       previous_cursor: backward ? String(start) : null,
       has_more: !backward,
     };
@@ -3025,11 +3027,7 @@ test("conversation keeps loading when fast pages extend the same collapsed tool 
     });
   });
   const pages = Array.from({ length: 4 }, (_, index) =>
-    activityPage(
-      items.slice(index * 20, (index + 1) * 20),
-      index * 20,
-      items.length,
-    ),
+    activityPageAt(index * 20, items),
   );
   await page.addInitScript((pages) => {
     const fetch = window.fetch;
@@ -3062,27 +3060,24 @@ test("large activity stays windowed, re-reads evicted pages, and refreshes expli
   await mockActivity(page, async (url) => {
     if (url.searchParams.get("refresh") === "true") headSnapshot = 3;
     const snapshot = Number(url.searchParams.get("snapshot") ?? headSnapshot);
-    const start = Number(url.searchParams.get("cursor") ?? 0);
+    const start = cursorOffset(url);
     rereads.push(`${start}:${url.searchParams.get("snapshot")}`);
     const total = snapshot === 3 ? 321 : 320;
-    const items = Array.from(
-      { length: Math.min(20, total - start) },
-      (_, i) => ({
+    const result = generatedActivityPage(
+      start,
+      total,
+      (n) => ({
         ...activity,
-        key: `large-${start + i}`,
-        occurred_at: new Date(
-          Date.parse(now) + (start + i) * 1000,
-        ).toISOString(),
+        key: `large-${n}`,
+        occurred_at: atOffset(n * 1000),
         version: snapshot,
-        body:
-          snapshot === 3 && start + i === 0
-            ? "补正的首条消息"
-            : `归档正文 ${start + i}`,
-        body_length: `归档正文 ${start + i}`.length,
+        body: snapshot === 3 && n === 0 ? "补正的首条消息" : `归档正文 ${n}`,
+        body_length: `归档正文 ${n}`.length,
       }),
+      snapshot,
     );
     return {
-      ...activityPage(items, start, total, snapshot),
+      ...result,
       changes: snapshot === 3 ? { edited: 1 } : {},
     };
   });
@@ -3147,29 +3142,24 @@ for (const scenario of [
       window.addEventListener("error", (event) => console.error(event.message));
     });
     await mockActivity(page, (url) => {
-      const start = Number(url.searchParams.get("cursor") ?? 0);
-      return activityPage(
-        Array.from({ length: 20 }, (_, i) => {
-          const n = start + i;
-          const message = expanded ? n === 179 : n % 20 === 19;
-          const body =
-            n % 5 === 0
-              ? `第 ${n} 条消息\n\n\`\`\`text\n${"检查变高会话的阅读位置\n".repeat(3 + (n % 11))}\`\`\``
-              : `第 ${n} 条消息。${"向上滚动时保留正文阅读位置。".repeat(1 + (n % 4))}`;
-          return activityItem({
-            key: `steady-${n}`,
-            body,
-            author: "assistant",
-            ...(tools && {
-              ...toolFields("steady-tools", n),
-              title: "exec",
-              ...(message && { kind: "message", author: "assistant" }),
-            }),
-          });
-        }),
-        start,
-        total,
-      );
+      const start = cursorOffset(url);
+      return generatedActivityPage(start, total, (n) => {
+        const message = expanded ? n === 179 : n % 20 === 19;
+        const body =
+          n % 5 === 0
+            ? `第 ${n} 条消息\n\n\`\`\`text\n${"检查变高会话的阅读位置\n".repeat(3 + (n % 11))}\`\`\``
+            : `第 ${n} 条消息。${"向上滚动时保留正文阅读位置。".repeat(1 + (n % 4))}`;
+        return activityItem({
+          key: `steady-${n}`,
+          body,
+          author: "assistant",
+          ...(tools && {
+            ...toolFields("steady-tools", n),
+            title: "exec",
+            ...(message && { kind: "message", author: "assistant" }),
+          }),
+        });
+      });
     });
     await page.goto("/#flow/42/conversation");
     const root = ui.detailBody;
@@ -3291,26 +3281,21 @@ test("height changes above, within and below the reading row preserve its top th
   // Unlike wheel-only checks, asymmetric expansion distinguishes anchoring from shifting by every height delta.
   const errors = collectPageErrors(page);
   await mockActivity(page, (url) => {
-    const start = Number(url.searchParams.get("cursor") ?? 0);
-    return activityPage(
-      Array.from({ length: Math.min(20, 100 - start) }, (_, i) => {
-        const n = start + i;
-        const body = `高度校准正文 ${n}。${"保留稳定阅读位置。".repeat(3)}`;
-        return activityItem({
-          key: `resize-${n}`,
-          author: n % 2 ? "reviewer" : "owner",
-          body,
-          metadata: {
-            diagnostics: Array.from(
-              { length: 12 },
-              (_, i) => `${n}-${i} ${"完整来源信息。".repeat(4)}`,
-            ),
-          },
-        });
-      }),
-      start,
-      100,
-    );
+    const start = cursorOffset(url);
+    return generatedActivityPage(start, 100, (n) => {
+      const body = `高度校准正文 ${n}。${"保留稳定阅读位置。".repeat(3)}`;
+      return activityItem({
+        key: `resize-${n}`,
+        author: n % 2 ? "reviewer" : "owner",
+        body,
+        metadata: {
+          diagnostics: Array.from(
+            { length: 12 },
+            (_, i) => `${n}-${i} ${"完整来源信息。".repeat(4)}`,
+          ),
+        },
+      });
+    });
   });
   await page.goto("/#flow/42/conversation");
   const root = ui.detailBody;
@@ -3427,8 +3412,6 @@ test("thread comments show archived code context automatically with optional lin
               body_length: 0,
             },
           ],
-      0,
-      parent ? replies.length : 1,
     );
   });
   await page.goto("/#flow/42/conversation");
@@ -3654,8 +3637,8 @@ test("an oversized refreshed conversation stays readable without retaining its o
   await mockActivity(page, (url) => {
     reads++;
     if (url.searchParams.has("since")) snapshot = 3;
-    return activityAfter(
-      url.href,
+    return activityPageAt(
+      cursorOffset(url),
       Array.from({ length: snapshot - 1 }, (_, i) => ({
         ...activity,
         key: `message-${i}`,
@@ -3714,7 +3697,11 @@ test("refresh resets reply cursors even when the thread version is unchanged", a
         },
       );
     }
-    return activityAfter(url.href, [{ ...activity, kind: "thread" }], snapshot);
+    return activityPageAt(
+      cursorOffset(url),
+      [{ ...activity, kind: "thread" }],
+      snapshot,
+    );
   });
   await page.goto("/#flow/42/conversation");
   await expect(ui.exactText("快照 2 回复")).toBeVisible();
@@ -3769,6 +3756,19 @@ test("cached later-page errors retain a working retry after changing tabs", asyn
   await expect(retry).toHaveCount(0);
 });
 
+/** Content offsets count Unicode code points, including emoji, rather than UTF-16 units. */
+function contentSlice(points: string[], offset: number, limit: number) {
+  const chunk = points.slice(offset, offset + limit);
+  const next = offset + chunk.length;
+  return {
+    key: activity.key,
+    version: activity.version,
+    total: points.length,
+    text: chunk.join(""),
+    next_offset: next < points.length ? next : null,
+  };
+}
+
 test("visible bodies append Unicode Markdown and retry from the failed offset", async ({
   page,
   ui,
@@ -3790,17 +3790,7 @@ test("visible bodies append Unicode Markdown and retry from the failed offset", 
     reads.push(offset);
     expect(url.searchParams.get("version")).toBe("2");
     if (fail) return route.fulfill({ status: 502, body: "" });
-    const text = points.slice(offset, offset + limit).join("");
-    return {
-      key: activity.key,
-      version: 2,
-      text,
-      total: points.length,
-      next_offset:
-        offset + Array.from(text).length < points.length
-          ? offset + Array.from(text).length
-          : null,
-    };
+    return contentSlice(points, offset, limit);
   });
   await page.goto("/#flow/42/conversation");
   const row = ui.entry("comment-1");
@@ -3850,13 +3840,7 @@ test("file tool previews load continuously on desktop and mobile", async ({
     const limit = Number(url.searchParams.get("limit"));
     reads.push(offset);
     expect(limit).toBe(8192);
-    return {
-      key: activity.key,
-      version: 2,
-      total: points.length,
-      text: points.slice(offset, offset + limit).join(""),
-      next_offset: offset + limit < points.length ? offset + limit : null,
-    };
+    return contentSlice(points, offset, limit);
   });
   await page.goto("/#flow/42/conversation");
   expect(reads).toEqual([]);
@@ -3921,13 +3905,7 @@ test("visible Markdown grows one review diff across reads without scrolling", as
     const offset = Number(url.searchParams.get("offset"));
     const limit = Number(url.searchParams.get("limit"));
     await delay;
-    return {
-      key: activity.key,
-      version: 2,
-      total: points.length,
-      text: points.slice(offset, offset + limit).join(""),
-      next_offset: offset + limit < points.length ? offset + limit : null,
-    };
+    return contentSlice(points, offset, limit);
   });
   await page.goto("/#flow/42/conversation");
   const message = page.locator("[data-entry='comment-1'] .markdown-body");
@@ -4053,7 +4031,7 @@ test("a Codex poll updates the original tool call in folded and expanded history
       call_id,
     },
   }));
-  await mockActivity(page, activityPage(items, 0, items.length));
+  await mockActivity(page, activityPage(items));
   await page.goto("/#flow/42/conversation");
   const summary = ui.summary("cmd-0");
   const label = "命令 31910 · 执行失败，退出码 1";
@@ -4093,7 +4071,7 @@ test("Codex command sessions render as historical snapshots", async ({
       body_length: body.length,
     };
   });
-  await mockActivity(page, activityPage(items, 0, items.length));
+  await mockActivity(page, activityPage(items));
   await page.goto("/#flow/42/conversation");
   const rows = page.locator("article[data-entry^='session-']");
   await expect(rows).toHaveCount(2);
@@ -4124,7 +4102,7 @@ test("Codex environment status expands into fields", async ({ page, ui }) => {
     body,
     body_length: body.length,
   };
-  await mockActivity(page, activityPage([item], 0, 1));
+  await mockActivity(page, activityPage([item]));
   await page.goto("/#flow/42/conversation");
   const row = ui.article("environment");
   const toggle = within(row).button("运行环境");
@@ -4166,8 +4144,8 @@ test("paged revision context folds the current request with its history", async 
     body: prefix,
     body_length: prefix.length + tail.length,
   };
-  await mockActivity(page, activityPage([item], 0, 1));
-  await mockJson(page, "**/api/flows/42/activity/content?**", {
+  await mockActivity(page, activityPage([item]));
+  await mockContent(page, {
     key: item.key,
     version: item.version,
     text: tail,
@@ -4846,35 +4824,30 @@ for (const kind of ["tool", "operation"] as const) {
     const errors = collectPageErrors(page);
     const continuations: string[] = [];
     await mockActivity(page, async (url) => {
-      const start = Number(url.searchParams.get("cursor") ?? 0);
+      const start = cursorOffset(url);
       if (start)
         continuations.push(`${start}:${url.searchParams.get("snapshot")}`);
-      return activityPage(
-        Array.from({ length: Math.min(20, 121 - start) }, (_, i) => {
-          const n = start + i;
-          if (n === 120) {
-            const body = "折叠记录之后的正文";
-            return activityItem({ key: "after-folded", body });
-          }
-          const body = kind === "tool" ? `折叠工具记录 ${n}` : "";
-          return activityItem({
-            key: `folded-${n}`,
-            body,
-            occurred_at: atOffset(n * 1000),
-            ...(kind === "tool"
-              ? toolFields("folded-history", n)
-              : {
-                  source: n % 2 ? "pr.timeline" : "issue.timeline",
-                  kind: "event",
-                  author: "bot[bot]",
-                  title: "labeled",
-                  metadata: { event: "labeled", label: `archive-${n}` },
-                }),
-          });
-        }),
-        start,
-        121,
-      );
+      return generatedActivityPage(start, 121, (n) => {
+        if (n === 120) {
+          const body = "折叠记录之后的正文";
+          return activityItem({ key: "after-folded", body });
+        }
+        const body = kind === "tool" ? `折叠工具记录 ${n}` : "";
+        return activityItem({
+          key: `folded-${n}`,
+          body,
+          occurred_at: atOffset(n * 1000),
+          ...(kind === "tool"
+            ? toolFields("folded-history", n)
+            : {
+                source: n % 2 ? "pr.timeline" : "issue.timeline",
+                kind: "event",
+                author: "bot[bot]",
+                title: "labeled",
+                metadata: { event: "labeled", label: `archive-${n}` },
+              }),
+        });
+      });
     });
     await page.goto("/#flow/42/conversation");
     // No scroll, expansion or manual load is needed to reach the message after the folded run.
@@ -4956,15 +4929,15 @@ for (const change of [
       const start = cursor
         ? items.findIndex((item) => item.occurred_at > cursor)
         : 0;
-      const result = start < 0 ? [] : items.slice(start, start + 20);
+      const result = activityPageAt(
+        start < 0 ? items.length : start,
+        items,
+        snapshot,
+      );
       return {
-        ...activityPage(
-          result.map((entry) => ({ ...entry, version: snapshot })),
-          start < 0 ? items.length : start,
-          items.length,
-          snapshot,
-        ),
-        next_cursor: result.at(-1)?.occurred_at ?? cursor,
+        ...result,
+        items: result.items.map((entry) => ({ ...entry, version: snapshot })),
+        next_cursor: result.items.at(-1)?.occurred_at ?? cursor,
         changes:
           snapshot === 3 ? { added: 5, removed: removeFirst ? 1 : 0 } : {},
       };
@@ -5215,24 +5188,19 @@ test("long tool activity remains bounded and readable across virtual windows", a
   const errors = collectPageErrors(page);
   const rereads: string[] = [];
   await mockActivity(page, (url) => {
-    const start = Number(url.searchParams.get("cursor") ?? 0);
+    const start = cursorOffset(url);
     rereads.push(`${start}:${url.searchParams.get("snapshot")}`);
-    return activityPage(
-      Array.from({ length: Math.min(20, 321 - start) }, (_, index) => {
-        const n = start + index;
-        const body = n === 320 ? "本次执行全部完成" : `工具记录 ${n}`;
-        const tool = toolFields("long-tools", n);
-        return activityItem({
-          ...tool,
-          key: `tool-run-${n}`,
-          body,
-          ...(n === 320 && { kind: "message", title: "message" }),
-          metadata: { ...tool.metadata, archive_locator: `tool-source-${n}` },
-        });
-      }),
-      start,
-      321,
-    );
+    return generatedActivityPage(start, 321, (n) => {
+      const body = n === 320 ? "本次执行全部完成" : `工具记录 ${n}`;
+      const tool = toolFields("long-tools", n);
+      return activityItem({
+        ...tool,
+        key: `tool-run-${n}`,
+        body,
+        ...(n === 320 && { kind: "message", title: "message" }),
+        metadata: { ...tool.metadata, archive_locator: `tool-source-${n}` },
+      });
+    });
   });
   await page.goto("/#flow/42/conversation");
   const root = ui.detailBody;
@@ -5767,21 +5735,17 @@ for (const width of [1440, 390]) {
     const body = `已保存升级检查结果。[验证日志](${baseURL}/api/files/${"a".repeat(32)}#name=upgrade.log)`;
     await mockActivity(
       page,
-      activityPage(
-        [
-          {
-            ...activity,
-            source: "worker",
-            kind: "message",
-            title: "message",
-            author: "assistant",
-            body,
-            body_length: body.length,
-          },
-        ],
-        0,
-        1,
-      ),
+      activityPage([
+        {
+          ...activity,
+          source: "worker",
+          kind: "message",
+          title: "message",
+          author: "assistant",
+          body,
+          body_length: body.length,
+        },
+      ]),
     );
     await page.goto("/console/#flow/42/conversation");
     await expect(
@@ -6316,7 +6280,7 @@ for (const width of [1440, 390]) {
       body: githubBody,
       body_length: Array.from(githubBody).length,
     };
-    await mockActivity(page, activityPage(items, 0, items.length));
+    await mockActivity(page, activityPage(items));
     let png = Buffer.alloc(0);
     let offline = true;
     const reads: string[] = [];
@@ -6648,7 +6612,7 @@ for (const width of [1440, 390]) {
 
 function mockFileMessage(page: Page, body: string) {
   const item = activityItem({ source: "worker", kind: "message", body });
-  return mockActivity(page, activityPage([item], 0, 1));
+  return mockActivity(page, activityPage([item]));
 }
 
 async function mockEditorLinks(
@@ -6663,12 +6627,10 @@ async function mockEditorLinks(
         `[打开${i}](/api/files/${id}#name=${encodeURIComponent(names[i])})`,
     )
     .join("\n\n");
-  await mockActivity(page, (url) =>
-    activityAfter(url.href, [
-      ...history,
-      activityItem({ source: "worker", kind: "message", body }),
-    ]),
-  );
+  await mockActivityPages(page, [
+    ...history,
+    activityItem({ source: "worker", kind: "message", body }),
+  ]);
 }
 
 test("dragging the divider keeps both panes on their top text", async ({
