@@ -400,7 +400,7 @@ async def test_workspace_operations_recheck_ownership_after_handoff(tmp_path, ov
 
     # Queue a read while the binding is still current, behind the next INITIAL.
     target = binding.model_copy(update={"flow_id": 3, "generation": binding.generation + 1})
-    async with pool._repository_lock(binding.repository):
+    async with pool._repository_locks[binding.repository]:
         handoff = asyncio.create_task(prepare_workspace(pool, target))
         pending = asyncio.create_task(current.diff())
         await asyncio.sleep(0)

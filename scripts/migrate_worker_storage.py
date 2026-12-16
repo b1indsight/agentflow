@@ -7,7 +7,7 @@ import re
 import sqlite3
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field, JsonValue, TypeAdapter
 
@@ -24,7 +24,6 @@ from app.worker.state.database import (
     transaction,
 )
 from app.worker.state.record import ExecutionRecord
-from app.worker.workspace.inventory import WorkspaceManifest
 from app.worker.workspace.skill import (
     SKILL_COMMIT,
     SKILL_LINKS,
@@ -33,6 +32,16 @@ from app.worker.workspace.skill import (
     version_key,
 )
 from app.worker.workspace.vcs import VcsVerificationError
+from app.worker.workspace.workspace import Workspace
+from app.worker.workspace.workspaces import InferenceWorkspace, RepositoryWorkspaces
+
+
+class _LegacyManifest(BaseModel, extra="forbid"):
+    version: Literal[3] = 3
+    worker_id: str
+    root_identity: tuple[str, int, int]
+    inference: InferenceWorkspace | None = None
+    slots: list[Workspace] = Field(default_factory=list)
 
 
 class FileRegistration(BaseModel, extra="forbid"):
@@ -85,17 +94,18 @@ def _import_kv(db: sqlite3.Connection, root: Path) -> None:
     if raw is not None:
         stat = root.stat()
         try:
-            manifest = WorkspaceManifest.model_validate_json(raw)
+            manifest = _LegacyManifest.model_validate_json(raw)
         except ValueError as error:
             raise VcsVerificationError("workspace", "invalid workspace manifest") from error
         if manifest.root_identity != (str(root.resolve()), stat.st_dev, stat.st_ino):
             raise VcsVerificationError("workspace", "workspace manifest belongs to another root")
-        manifest.validate_owner(values.get(WORKER_ID))
+        if WORKER_ID in values and values[WORKER_ID] != manifest.worker_id:
+            raise VcsVerificationError("workspace", "workspace manifest belongs to another worker")
         values[WORKER_ID] = manifest.worker_id
         values[POOL_ROOT] = json.dumps(manifest.root_identity)
         if manifest.inference is not None:
             values[INFERENCE] = manifest.inference.model_dump_json()
-        for workspace in manifest.workspaces:
+        for workspace in RepositoryWorkspaces.index(manifest.inference, manifest.slots).values():
             values[SLOTS + workspace.id] = workspace.model_dump_json()
 
     inference = root / "inference"

@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from app.contracts.protocol.execution import HistoricalArchiveResult, Succeeded
+from app.worker.errors import VcsVerificationError
 from app.worker.runtime import WorkerRootLock
 from app.worker.state.database import ExecutionStateError, FileLinks, KeyValue, transaction
 from app.worker.state.execution import ExecutionState
@@ -77,6 +78,32 @@ def test_mixed_worker_directory_imports_atomically_and_only_once(tmp_path: Path)
     with pytest.raises(FileExistsError):
         migrate(tmp_path)
     assert FileLinks(tmp_path).lookup(slot) == ("codex", {"path": "/old"})
+
+
+@pytest.mark.parametrize(("conflict", "message"), [
+    ("inference", "duplicate workspace"),
+    ("flow", "multiple workspace bindings"),
+    ("path", "invalid workspace manifest path"),
+])
+def test_legacy_inventory_conflicts_prevent_publication(tmp_path: Path, conflict: str, message: str) -> None:
+    stat = tmp_path.stat()
+    slots = [
+        {"workspace": key, "repository": "org/code", "kind": "copy", "generation": 1,
+         "flow_id": i, "relative_path": f"workspaces/org/code/{key}"}
+        for i, key in enumerate(("a" * 32, "b" * 32), 1)
+    ]
+    if conflict == "flow":
+        slots[1]["flow_id"] = slots[0]["flow_id"]
+    if conflict == "path":
+        slots[1]["relative_path"] = slots[0]["relative_path"]
+    (tmp_path / "workspace-pool.json").write_text(json.dumps({
+        "version": 3, "worker_id": "worker", "slots": slots,
+        "root_identity": [str(tmp_path.resolve()), stat.st_dev, stat.st_ino],
+        "inference": {"slot_id": ("a" if conflict == "inference" else "c") * 32},
+    }))
+    with pytest.raises(VcsVerificationError, match=message):
+        migrate(tmp_path)
+    assert not (tmp_path / "worker.sqlite3").exists()
 
 
 @pytest.mark.parametrize("kind", ["coding", "revision"])

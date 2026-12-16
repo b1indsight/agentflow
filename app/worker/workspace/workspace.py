@@ -10,7 +10,8 @@ from typing import Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 
-from app.domain.models import WorkspaceBinding, WorkspaceDiff, WorkspaceInventory
+from app.domain.models import WorkspaceBinding, WorkspaceDiff
+from app.worker.workspace.credentials import validate_repository
 from app.worker.workspace.git_identity import configure_git_identity
 from app.worker.workspace.vcs import (
     VcsVerificationError,
@@ -19,7 +20,6 @@ from app.worker.workspace.vcs import (
     clean_repository,
     filesystem_operation,
     require_idle_repository,
-    require_repository,
     worktree_registered,
 )
 from app.worker.workspace.workspace_diff import workspace_diff
@@ -48,7 +48,7 @@ class Workspace(BaseModel):
     release_assignment_token: str | None = None
 
     # Only a checkout delivered by get() can access the live directory.
-    _locate: Callable[[Workspace], Path] | None = PrivateAttr(default=None)
+    _locate: Callable[[WorkspaceBinding], tuple[Workspace, Path]] | None = PrivateAttr(default=None)
     _lock: asyncio.Lock | None = PrivateAttr(default=None)
 
     @model_validator(mode="before")
@@ -85,48 +85,28 @@ class Workspace(BaseModel):
             flow_id=self.flow_id,
         )
 
-    def inventory_item(self) -> WorkspaceInventory:
-        return WorkspaceInventory(
-            workspace=self.id,
-            repository=self.repository,
-            generation=self.generation,
-            flow_id=self.flow_id,
-        )
-
     @property
     def registered(self) -> bool:
         # An interrupted mkdir reserves an ID, but does not create usable capacity.
         return self.directory_identity is not None or self.flow_id is not None
 
-    def _matches(self, target: WorkspaceBinding) -> bool:
-        return self.flow_id is not None and self.binding == target
-
     @model_validator(mode="after")
-    def _fences(self) -> Self:
+    def _validate_record(self) -> Self:
+        expected = Path("workspaces", *validate_repository(self.repository), self.id)
+        if self.relative_path != str(expected):
+            raise VcsVerificationError("workspace", "invalid workspace manifest path")
         if self.preparing and (self.flow_id is None or self.release_job_id is not None):
             raise ValueError("preparation requires an active binding")
         if (self.release_job_id is None) != (self.release_assignment_token is None):
             raise ValueError("incomplete release receipt fence")
         return self
 
-    def _begin(self, target: WorkspaceBinding) -> Self:
-        return self.model_copy(update={
-            "generation": target.generation, "flow_id": target.flow_id, "preparing": True,
-            "revision": None, "release_job_id": None, "release_assignment_token": None,
-        })
-
-    def _open(self, locate: Callable[[Workspace], Path], lock: asyncio.Lock) -> Self:
-        if self.preparing or self.revision is None or self.release_job_id is not None:
-            raise VcsVerificationError("workspace", "workspace is not ready")
-        self._locate = locate
-        self._lock = lock
-        return self
-
     def _checkout(self) -> tuple[Path, str]:
         if self.revision is None or self._locate is None:
             raise VcsVerificationError("workspace", "workspace is not ready")
-        path = self._locate(self)
-        require_repository(path)
+        current, path = self._locate(self.binding)
+        if current.revision != self.revision:
+            raise VcsVerificationError("workspace", "workspace baseline changed")
         return path, self.revision
 
     @property
@@ -157,24 +137,20 @@ class Workspace(BaseModel):
         """Only called under the repository lock, before recording the baseline."""
         empty = not any(path.iterdir())
         if self.kind == "copy":
-            copying = False
-            try:
-                if empty:
-                    await require_idle_repository(seed)
-                    if (seed / ".git").is_file():
-                        raise VcsVerificationError("workspace", "linked seed cannot be fully copied")
-                    copying = True
+            if empty:
+                await require_idle_repository(seed)
+                if (seed / ".git").is_file():
+                    raise VcsVerificationError("workspace", "linked seed cannot be fully copied")
+                try:
                     await filesystem_operation(shutil.copytree, seed, path,
                                                symlinks=True, dirs_exist_ok=True)
-                    copying = False
-                if (path / ".git").is_file():
-                    raise VcsVerificationError("workspace", "full copy has external Git metadata")
-                await clean_repository(path)
-                await align_repository(path, seed, revision)
-            except BaseException:
-                if copying:
+                except BaseException:
                     await discard()
-                raise
+                    raise
+            if (path / ".git").is_file():
+                raise VcsVerificationError("workspace", "full copy has external Git metadata")
+            await clean_repository(path)
+            await align_repository(path, seed, revision)
         else:
             if not (seed / ".git").is_dir():
                 raise VcsVerificationError("workspace", "overflow requires a standalone Git seed")

@@ -1,7 +1,9 @@
 """Read persisted values for assertions about recovery and unrelated state."""
 
+import json
+
 from app.domain.models import PushCapability, WorkspaceBinding
-from app.worker.state.database import KeyValue
+from app.worker.state.database import SLOTS, WORKER_ID, KeyValue, transaction
 from app.worker.state.execution import ExecutionState
 from app.worker.workspace.skill import SkillService
 from app.worker.workspace.workspace import Workspace
@@ -33,4 +35,9 @@ def kv_text(entry: KeyValue) -> str:
 
 
 def manifest_json(pool: RepositoryWorkspaces) -> str:
-    return pool._load().model_dump_json()
+    with transaction(pool.root) as db:
+        rows = dict(db.execute(
+            "SELECT key,value FROM kv WHERE key GLOB 'workspace/*' OR key=? ORDER BY rowid", (WORKER_ID,),
+        ))
+    slots = [json.loads(rows.pop(key)) for key in list(rows) if key.startswith(SLOTS)]
+    return json.dumps({"slots": slots, **rows})

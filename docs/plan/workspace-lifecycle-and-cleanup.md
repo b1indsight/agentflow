@@ -317,3 +317,11 @@ Runtime 负责执行授权、取消和等待旧执行器退出，包括等待异
 修订 009 后，执行器仍需先用 `initial_checkout` 在工作区管理类中登记异步任务的初始化权限。该任务内的其他读取也会看到这份权限。这次移除登记和撤销步骤。已启动的 [INITIAL](../../app/worker/execution/executor.py#L223-L242) 在一次 `get` 调用中传入实时日志目标、分支、凭据和 Skill 服务。管理类在取得锁和完成异步准备后复核目标。ASK、CODING 和差异查询仍只传 `binding`。
 
 [验收示例](../../tests/test_worker_workspaces.py#L558-L599)在 INITIAL 刷新仓库时，从子任务读取尚未就绪的目标，预期读取失败。同一异步任务嵌套读取另一个已就绪的工作区，预期成功。首次 Skill 同步期间，其他工作区仍能查询差异。详见[工作区恢复说明](../feature-walkthroughs/recovery.md#合并后如何回收工作区)。
+
+### 011 删除独立库存模块，合并目录检查
+
+修订 010 仍把 SQLite 记录组装成旧版清单，再逐条查找位置。现在 [RepositoryWorkspaces](../../app/worker/workspace/workspaces.py#L99-L144) 直接按 ID 管理工作区，检查位置和 Flow 绑定的唯一性。[Workspace](../../app/worker/workspace/workspace.py#L93-L111) 读取自身状态时检查路径。首次获取和后续访问共用[就绪检查](../../app/worker/workspace/workspaces.py#L293-L306)。只有[离线迁移脚本](../../scripts/migrate_worker_storage.py#L90-L109)解析旧版清单，现有 SQLite 键和通信格式保持不变。
+
+[扩容中断示例](../../tests/test_workspace_provision.py#L166-L200)中，预留的位置在目录登记完成前既不上报，也不接受 INITIAL。[迁移示例](../../tests/test_worker_sqlite.py#L82-L107)中，推理目录与仓库位置重名、一个 Flow 绑定两个位置或路径与 ID 不符时，迁移会中止，原目录中不会出现半成品数据库。
+
+在临时目录运行 `uv run pytest tests/test_worker_sqlite.py -k legacy_inventory_conflicts`，三种冲突均被拒绝。仅把 `RepositoryWorkspaces.index` 换成按 ID 构造字典的表达式，再跑相同样例，路径错配仍被拒绝，另外两种冲突却会写入数据库。因此保留集合校验。该对照只覆盖旧库存导入。

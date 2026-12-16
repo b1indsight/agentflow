@@ -19,9 +19,11 @@ from app.contracts.protocol.common import (
 from app.contracts.protocol.messages import WorkerMessageUnion, parse_worker_message
 from app.contracts.protocol.workspace import ProvisionError, ProvisionResult, RepositoryDemand
 from app.controler.workers.provisioning import PROVISION_RETRY_SECONDS
+from app.domain.models import WorkspaceBinding
 from app.telemetry.logging import configure_logging
 from app.worker.state.database import KeyValue
 from app.worker.workspace.vcs import VcsVerificationError
+from app.worker.workspace.workspace import WorkspaceOwnershipError
 from app.worker.workspace.workspaces import RepositoryProvisionError, RepositoryWorkspaces
 from tests.test_workspace_claims import provision
 from tests.wire import worker_message
@@ -183,6 +185,9 @@ async def test_failed_directory_creation_retries_only_proven_absent_slots(
         assert raised.value.code is ProvisionError.FILESYSTEM_ERROR
     slot = json.loads(manifest_json(pool))["slots"][0]
     assert len(pool.inventory()) == 1  # No proven directory is advertised as capacity.
+    target = WorkspaceBinding(workspace=slot["workspace"], repository="owner/repo", generation=1, flow_id=1)
+    with pytest.raises(WorkspaceOwnershipError):
+        pool.for_assignment(target, initial=True)
     if created:
         with pytest.raises(RepositoryProvisionError) as raised:
             await pool.provision("owner/repo")
