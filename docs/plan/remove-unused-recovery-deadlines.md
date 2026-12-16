@@ -115,3 +115,34 @@ worker-a -> control   ArchiveResult: job=11 cleanup=already_absent
 ### 005 由失败回执触发新的清理 Job（已实施）
 
 按修订 004，Worker 重启时将中断的归档清理记为失败，控制端在提交失败结果的同一事务中创建后继 Job。首次重试可以立即派发，连续失败时沿用现有退避规则，避免目录持续不可清理时反复占用 Worker。后继 Job 排队和执行期间保留绑定。原任务的回执只能确认原任务，控制端仍会在派发前核对原工作区和交付版本。[恢复流程](../feature-walkthroughs/recovery.md#归档清理中断后如何重试)
+
+### 006 移除 Worker 工作区归档任务（删除范围已确认，协议升级待确认）
+
+[当前合并流程](https://github.com/b1indsight/agentflow/blob/60cac084df01cd0c6d7764424e86c68dcbbfd189/app/controler/workflow/lifecycle.py#L259-L265)已经通过停止原执行回收工作区。[修订 004](#004-清理失败后新建-archive-job已批准)的验收场景需要[手动创建第一个 Worker Archive Job](https://github.com/b1indsight/agentflow/blob/60cac084df01cd0c6d7764424e86c68dcbbfd189/tests/test_archive_recovery.py#L27-L45)。按本次确认的范围，删除这条执行路径和修订 005 新增的重试。修订 002 的数据库列和读写约定保持不变。
+
+#### 验收示例（预期）
+
+从[仍有编码进程的真实合并场景](https://github.com/b1indsight/agentflow/blob/60cac084df01cd0c6d7764424e86c68dcbbfd189/tests/test_archive_worker_recovery.py#L135-L164)出发，先暂缓停止回执，再让原 Worker 完成停止。
+
+```python
+await route_merge(store, flow)
+assert store.flows.get_flow(flow.id).state is FlowState.ARCHIVED
+assert store.stops.pending("worker-a").job_id == job.id
+(notice,) = (j for j in store.jobs.list_jobs(flow.id) if j.kind is JobKind.ARCHIVE)
+assert notice.assigned_worker_id is None
+assert notice.result_payload["terminal"]["type"] == "merge_archive"
+```
+
+- 原工作区保持占用，直到收到匹配的停止回执。确认后只推进原槽位的代次，保留未提交修改。重复合并对账、Worker 重启都不会派发 `worker.execute(task.kind="archive")` 或创建清理重试。
+- [会话归档](https://github.com/b1indsight/agentflow/blob/60cac084df01cd0c6d7764424e86c68dcbbfd189/tests/test_console_archive.py#L358-L373)断线后仍可重新领取同一 Job，旧连接的回执不能结束新调用。普通编码断线恢复保持原行为。
+- 即使库中存在旧的排队清理任务，Worker 也无法领取。新协议拒绝旧清理命令、清理结果和 `archive_resume`。历史 [PostgreSQL 回执](https://github.com/b1indsight/agentflow/blob/60cac084df01cd0c6d7764424e86c68dcbbfd189/tests/test_receipts.py#L120-L154)及 [Worker 日志](https://github.com/b1indsight/agentflow/blob/60cac084df01cd0c6d7764424e86c68dcbbfd189/tests/test_worker_sqlite.py#L109-L127)仍能读取并核对原摘要，读取不会触发执行。
+
+#### 跨模块接口与行为
+
+- 控制端保留 [`JobKind.ARCHIVE` 本地合并通知](https://github.com/b1indsight/agentflow/blob/60cac084df01cd0c6d7764424e86c68dcbbfd189/app/persistence/jobs.py#L183-L199)及其 GitHub 副作用。移除 Worker 清理的领取、准备、冻结、恢复判定、结果应用和失败重试。移除 Worker 的归档执行器分支、专用日志处理及仅由它调用的工作树删除逻辑。保留 `worker.stop`、`worker.flow_archived`、工作区归属和代次校验。
+- 拟将 [Control 与 Worker 协议](https://github.com/b1indsight/agentflow/blob/60cac084df01cd0c6d7764424e86c68dcbbfd189/app/contracts/protocol/messages.py#L171-L178)一起升级到 v53。在线 `ExecutionTask`、`ExecutionResult` 去掉 `archive` 分支，`RecoveryDescriptor` 去掉 `archive_resume`。历史结果类型仅用于读取持久化数据。保留数据库结构，沿用[无遗留 Worker 清理任务的升级前提](../operations/upgrade.md#L37-L41)，不补发任务或改写旧回执。
+- 实施时同步更新[架构导读](../architecture/roadmap.md)、[执行记录说明](../architecture/worker-storage.md)、[断线恢复示例](../feature-walkthroughs/recovery.md)及升级说明。
+
+#### 未采用的方案
+
+保留 v52 兼容字段可以避免协调升级，但要继续接受已退役的协议内容。v52 的[消息发送器](https://github.com/b1indsight/agentflow/blob/60cac084df01cd0c6d7764424e86c68dcbbfd189/app/communication/session.py#L428)连普通编码的恢复记录也会发送 `archive_resume=false`。在同一版本直接删除该字段会使[严格校验](https://github.com/b1indsight/agentflow/blob/60cac084df01cd0c6d7764424e86c68dcbbfd189/app/contracts/protocol/common.py#L28-L31)拒绝旧 Worker 的注册。升级到 v53 可在连接时明确区分版本，代价是两端需要一起更新。
