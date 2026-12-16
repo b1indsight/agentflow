@@ -144,13 +144,16 @@ def drill(work: Path, postgres_bin: Path, revision: str) -> dict:
         flow = required(FlowService(store.database).create_flow('fixture/no-network', 1, 1))
         attempt_id = flow.required_attempt_id
         pool = RepositoryWorkspaces(root, 'fixture-worker')
-        default = pool.initialize()
+        pool.initialize()
+        # Provision real empty directories without Git/network access before claiming one.
+        asyncio.run(pool.provision(flow.repo))
+        inventory = pool.inventory()
+        default = next(item for item in inventory if item.repository is None)
         store.workers.worker_connected(
             'fixture-worker', PROTOCOL_VERSION, 'fixture-epoch',
             workspace=default.workspace, repo_workspace_limit=pool.limit, coding_agent='codex',
         )
-        # Provision real empty directories without Git/network access before claiming one.
-        for item in asyncio.run(pool.provision(flow.repo)):
+        for item in inventory:
             if not store.workers.report_workspace('fixture-worker', 'fixture-epoch', item):
                 raise RuntimeError('fixture inventory rejected')
         job = store.assignments.assign_job('fixture-worker', 'fixture-token', 'fixture-epoch')
