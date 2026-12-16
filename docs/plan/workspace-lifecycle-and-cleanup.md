@@ -174,3 +174,58 @@ class Workspace:
 ### 004 收拢 Skill 依赖（已实施）
 
 `Workspace` 曾直接管理安装记录、快照路径和链接清理。沿用修订 002 的对外接口和归属检查，将这些规则集中到 [Skill 模块](../../app/worker/workspace/skill.py#L300-L342)。`SkillSnapshots` 负责共享快照的同步和回收，`WorkspaceSkills` 负责一次打开期间的选择及链接操作。[同一位置的两次选择](../feature-walkthroughs/workspace-skills.md)各自保留列出候选时的快照，较早的选择无法覆盖换版后的链接。
+
+### 005 工作区管理统一注册库存，只交付可用的 Workspace（提议，待确认）
+
+修订 002 统一了操作入口，但[连接层还在构造默认库存并找出默认位置](../../app/worker/transport/state.py#L180-L222)，[Runtime 仍遍历库存判断能否接单](../../app/worker/runtime.py#L330-L370)。[同代领取](../../app/worker/workspace/workspaces.py#L319-L350)可能在清理中断后仅凭目录非空就成功，[执行器还需补装常驻 Skill](../../app/worker/execution/executor.py#L207-L217)。本修订把判断能否交付工作区的责任交给 `RepositoryWorkspaces`。
+
+#### 注册和使用分开
+
+| 调用方 | 工作区管理提供什么 | 调用方保留什么职责 |
+|---|---|---|
+| 启动、重连、扩容 | `initialize()` 登记默认位置，`provision(repository)` 按配额登记仓库目录。`registration()` 从同一份清单生成默认 ID、仓库上限和库存条目。禁用执行时提供原有占位信息，不访问仓库目录 | 连接层组装协议消息、分页、发送，仍先上报位置再恢复执行。扩容部分成功时先上报已登记位置再返回结果 |
+| Runtime 接单 | `validate_assignment(target, *, initial)` 只读核对仓库、位置、代次和 Flow。只有 INITIAL 可以接收更新代次。实际领取和打开时重新核对 | 核对 Job、令牌和重复接单，确认旧执行器已经退出。接单检查本身不分配目录、不清理 |
+| INITIAL | `await claim(target, …) -> Workspace` 在目录、基线和常驻 Skill 准备完成后返回。未配置 Skill 来源也可成功 | 执行器提供凭据，成功后才调用 `state.bind_workspace(workspace.binding)`，无需再补装常驻 Skill |
+| ASK、CODING、差异查询 | `open_existing(target) -> Workspace` 只打开已完成准备的精确绑定，不能创建、清理或补齐目录 | ASK 按任务选择可选 Skill，CODING 按本次凭据配置提交身份。差异不可用时保持原有错误语义 |
+
+把[库存内部模型](../../app/worker/state/inventory.py#L13-L117)归入工作区包，仓库名校验供凭据模块共用。保留协议的 `WorkspaceInventory` 和 `WorkspaceBinding`。注册可以包含尚未分配的空目录，只有领取和打开会返回可操作的对象。SQLite 仍是唯一持久化依据，不增加第二份库存缓存。控制端分配、停止、释放和推进代次的职责不变。
+
+#### 何时可用
+
+新一代 INITIAL 先刷新 seed，成功后将“准备中”标记与完整绑定、空基线一起写入本地槽位。清理和对齐成功后记录基线，常驻 Skill 安装成功后再次核对绑定、目录和仓库，再清除标记并交付。等待首次 Skill 同步时不占用仓库锁，安装前在锁内复核归属。准备中的对象不能通过公开操作绕过检查。已交付的对象仍须在每次访问和等待锁后核对归属。
+
+| 同一绑定的持久化记录 | INITIAL 重试 | 打开已有目录 |
+|---|---|---|
+| 准备中，基线为空 | 在旧执行退出且目录身份可核实后，重试清理和对齐。持续冲突仍报错 | 拒绝 |
+| 准备中，基线已写入 | 只补完常驻 Skill 和最终验证，保留仓库内容 | 拒绝 |
+| 已完成，基线存在 | 复核后直接复用，保留分支、编辑、可选链接和原快照 | 允许 |
+| 历史记录没有准备标记，基线为空且目录非空 | 无法证明从未交付，报错并保留现场 | 拒绝 |
+
+旧版本有基线且目录有效的绑定按已交付处理，无法从旧基线推断当时常驻 Skill 安装是否成功。历史空目录和已登记的未完成创建沿用受控重试，目录被替换、意外缺失或旧释放凭据仍有效时不能擅自接管。新标记只用于本地恢复，升级需覆盖旧记录读取和旧版对新增字段的兼容边界。
+
+#### 验收示例
+
+沿用第 5 代到第 6 代的本地仓库。旧目录有修改过的 `README.md`、普通未跟踪文件 `old.txt` 和忽略的 `.venv/keep`。让第一次清理在触碰文件前抛出一次 I/O 错误，重启 Worker 并恢复正常 I/O。完整副本和 Git worktree 都应满足下列结果。
+
+```python
+with pytest.raises(OSError):
+    await pool.claim(target, base_branch="main", remote="origin", push_token=None)
+
+restarted = RepositoryWorkspaces(root, "worker-a")
+with pytest.raises(VcsVerificationError):
+    restarted.open_existing(target)
+workspace = await restarted.claim(target, base_branch="main", remote="origin", push_token=None)
+assert workspace.binding == target and workspace.baseline == expected_revision
+assert (workspace.path / "README.md").read_text() == "base\n"
+assert not (workspace.path / "old.txt").exists()
+assert (workspace.path / ".venv/keep").read_text() == "warm"
+
+(workspace.path / "draft.txt").write_text("ongoing edit")
+again = await restarted.claim(target, base_branch="main", remote="origin", push_token=None)
+assert (again.path / "draft.txt").read_text() == "ongoing edit"
+assert restarted.open_existing(target).baseline == expected_revision
+```
+
+补充验证首次 Skill 安装失败后重试不再清理仓库，成功返回时已能读取常驻目录。未知历史空基线保留草稿，已完成的绑定重连不重装 Skill。保留 [jj 缓存和冲突保护](../../tests/test_worker_workspaces.py#L600-L633)、[执行交接保护](../../tests/test_workspace_handoff.py#L27-L83)、[库存登记与并发更新](../../tests/test_workspace_inventory.py#L65-L188)及无执行能力、分页重连和扩容部分失败的注册行为。
+
+**取舍**　目录非空只能证明有文件，基线为空也不能证明旧版本从未把目录交给执行器。显式记录未完成的准备能区分这两种情况，代价是增加本地持久化状态。分配给具体 Flow 前无法确定目标和基线，因此注册阶段只提供库存数据。保留两个操作入口，让只读打开始终没有清理权限。
