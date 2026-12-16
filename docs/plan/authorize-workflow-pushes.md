@@ -59,3 +59,21 @@ async def create_push_capability(full_name: str, *, workflows: bool = False) -> 
 - 在凭据中增加权限状态能让 worker 提供更具体的提示，但需要协调升级严格校验的协议。本次通过 GitHub 拒绝信息和 Control 的降级记录排查，不改变凭据格式。
 
 ## 2. PR 变更时间线
+
+### 001 由 GitHub App 安装授权决定共享推送凭据的权限（拟议修订）
+
+按评审意见，取消[初始方案](#1-初始方案)中的 Control 名单和任务用途筛选。以下约定取代原方案中涉及这两项限制的配置、接口、验收及排障步骤。
+
+**验收示例。** 安装 `42` 已获 `octo/repo` 的 Contents 和 Workflows 写权限，无需配置 `AGENTFLOW_WORKFLOW_PUSH_REPOSITORIES`。首次派发和到期续签都使用现有调用。
+
+```python
+capability = await github.installation(42).create_push_capability("octo/repo")
+```
+
+预期请求只包含仓库 `repo` 和权限 `{"contents": "write", "workflows": "write"}`。用[初始示例](#验收示例拟验证)中的 Git 和 jj 命令推送，远端应指向包含工作流变更的目标提交。换用只有 Contents 写权限的安装，验证普通提交仍能推送。若 GitHub 明确拒绝工作流变更，保留本地提交，提示核对 App 的 Workflows 写权限、安装方审批及当前凭据是否已换发。
+
+**跨模块契约。** 直接修改 [Installation.create_push_capability](../../app/github/apps.py#L158) 的权限申请和返回值校验。[首次派发](../../app/controler/workflow/coordinator.py#L338)和[续签](../../app/controler/runtime.py#L149)沿用相同入口，方法签名、续签范围、执行权检查和 worker 协议均不变。每次只接受目标仓库及本次请求的权限，可附带隐式 `metadata: read`。仅当增权请求收到非限流的权限 403 或校验 422 时，单独申请一次同仓库的 `contents: write` 并严格校验，记录脱敏诊断。成功响应缺权、越权或仓库不符均拒绝交付。
+
+部署后，已有 Flow 在原工作区继续或重试编码时获取新凭据。运行中的任务沿用现有凭据，过期后按原流程续签。验证安装权限在两次签发之间变化时，新凭据反映最新授权，停止或改派的任务仍无法取得新凭据。
+
+**取舍。** 省去第二套授权配置和跨模块用途传递。安装方批准后，该安装下所有原本接收推送凭据的任务都能获得各自仓库的 Workflows 写权限，包括工作区初始化和仅答复任务。管理员若需缩小覆盖范围，应限制 GitHub App 安装可访问的仓库。[只读克隆凭据](../../app/github/apps.py#L106)和原本不接收推送凭据的作业不变。
