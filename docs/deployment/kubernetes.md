@@ -109,8 +109,8 @@ terminationGracePeriodSeconds=60 覆盖应用停止窗口。节点断连时，�
 `--grace-period=0` 绕过 StatefulSet/PVC 所有权；先隔离旧节点并核对旧执行。RWOP 和 StatefulSet
 都不替代应用停止确认。不要清 journal 或改身份让探针变绿。
 
-journal 校验包含路径、st_dev、st_ino，CSI 重挂载可能改变这些值。原卷匹配时才恢复；不匹配
-保持 blocked，跨节点/复制卷会话迁移尚未支持。必须在选定 Kubernetes、CSI、CNI 版本上分别
+CSI 重挂载改变路径、设备号或 inode 时，相同 worker ID 仍能读取完整副本。
+按[迁移步骤](../feature-walkthroughs/recovery.md#同一-worker-id-迁移到新目录)核对数据和会话引用。必须在选定 Kubernetes、CSI、CNI 版本上分别
 记录唯一执行者、挂载身份、DB 故障、正常更新及节点失联证据，然后才宣称该组合可用。
 
 依据：[RWOP 访问模式](https://kubernetes.io/docs/concepts/storage/persistent-volumes/#access-modes)、

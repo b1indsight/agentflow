@@ -11,6 +11,8 @@ from typing import Literal
 
 from loguru import logger
 
+from app.worker.agents.process_identity import capture_process, current_process
+
 TERMINATION_GRACE = 3.0
 
 
@@ -125,6 +127,12 @@ async def run_cli_process(
     """Read both pipes concurrently and reap the process group on every exit path."""
     payload = input_data.encode() if isinstance(input_data, str) else input_data
     stderr_limit = max_stdout if max_stderr is None else max_stderr
+    # Usage queries and thread maintenance run without a workspace and must not
+    # replace the evidence for the agent that could write to the checkout.
+    evidence = current_process.get() if cwd is not None else None
+    if evidence is not None:
+        # Never let a crash between spawn and registration reuse a previous invocation.
+        evidence.set("")
     proc = await asyncio.create_subprocess_exec(
         *command, cwd=cwd, env=env,
         stdin=asyncio.subprocess.PIPE if payload is not None else asyncio.subprocess.DEVNULL,
@@ -197,6 +205,10 @@ async def run_cli_process(
             await asyncio.gather(draining, return_exceptions=True)
 
     try:
+        if evidence is not None and start_new_session:
+            identity = await asyncio.to_thread(capture_process, proc.pid)
+            if identity is not None:
+                evidence.set(identity.model_dump_json())
         if timeout is None:
             await io
         elif timeout_kind == "idle":

@@ -333,9 +333,16 @@ class WorkerStateCallbacks:
 
     def heartbeat(self) -> list[WorkerMessageUnion]:
         messages: list[WorkerMessageUnion] = []
+        # The controller tracks connection liveness during stops without renewing the job lease.
+        for call, task in self._stops.values():
+            if not task.done():
+                messages.append(Heartbeat(
+                    **message_header(self.session.epoch), control="heartbeat", payload=[],
+                    job_id=call.arguments.job_id, assignment_token=call.arguments.assignment_token,
+                ))
         for execution in self.runtime.executions.values():
             assignment = execution.lease()
-            if assignment is not None and assignment.job_id in self._authorized:
+            if assignment is not None and assignment.job_id in self._authorized and assignment.job_id not in self._stops:
                 messages.append(Heartbeat(
                     **message_header(self.session.epoch), control="heartbeat", payload=[],
                     job_id=assignment.job_id, assignment_token=assignment.assignment_token,
@@ -430,7 +437,18 @@ class WorkerStateCallbacks:
             if previous[0].arguments != call.arguments:
                 raise WorkerProtocolError("stop conflicts with existing operation")
             return
-        task = asyncio.create_task(execution.stop(call.arguments))
+
+        async def wait_for_stop() -> ExecutionStopped:
+            # Only the connection owns the retry delay. Closing it leaves no polling task behind.
+            delay = 1
+            while (receipt := await execution.stop(call.arguments)) is None:
+                if delay == 1:
+                    logger.bind(job_id=call.arguments.job_id).warning("Stop verification pending, will retry")
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 30)
+            return receipt
+
+        task = asyncio.create_task(wait_for_stop())
         self._stops[call.arguments.job_id] = call, task
 
         def completed(task: asyncio.Task[ExecutionStopped]) -> None:

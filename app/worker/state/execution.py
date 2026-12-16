@@ -43,6 +43,7 @@ class ExecutionState:
         if type(flow_id) is not int or flow_id <= 0:
             raise ValueError("journal Flow must be a positive integer")
         self.worker_root = worker_root
+        self._opened_root: tuple[str, int, int] | None = None
         self.flow_id = flow_id
         self.assignment: AssignmentArguments | None = None
         # Any issued token may be echoed much later in the agent's terminal output.
@@ -61,7 +62,7 @@ class ExecutionState:
     @classmethod
     def scan(cls, root: Path) -> list[int]:
         with transaction(root) as db:
-            return [read_execution(row, root).flow_id for row in db.execute(
+            return [read_execution(row).flow_id for row in db.execute(
                 "SELECT * FROM executions WHERE deleted=0 ORDER BY flow_id"
             )]
 
@@ -167,9 +168,10 @@ class ExecutionState:
         return terminal
 
     def load(self) -> ExecutionRecord | None:
+        self._root_identity()
         with transaction(self.worker_root) as db:
             row = db.execute("SELECT * FROM executions WHERE flow_id=? AND deleted=0", (self.flow_id,)).fetchone()
-            return read_execution(row, self.worker_root) if row else None
+            return read_execution(row) if row else None
 
     def record_received(self, assignment: AssignmentArguments) -> ExecutionRecord:
         if assignment.flow_id != self.flow_id:
@@ -294,9 +296,15 @@ class ExecutionState:
         if self.worker_root.is_symlink():
             raise ExecutionStateError("worker journal root is a symlink")
         root = self.worker_root.resolve()
-        root.mkdir(parents=True, exist_ok=True)
+        if self._opened_root is None:
+            root.mkdir(parents=True, exist_ok=True)
         stat = root.stat()
-        return str(root), stat.st_dev, stat.st_ino
+        identity = str(root), stat.st_dev, stat.st_ino
+        if self._opened_root is None:
+            self._opened_root = identity
+        elif self._opened_root != identity:
+            raise ExecutionStateError("worker root changed during execution")
+        return identity
 
     def record_started(self) -> ExecutionRecord:
         record = self._required()

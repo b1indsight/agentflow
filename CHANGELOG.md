@@ -8,6 +8,10 @@
 
 ## Unreleased
 
+- Worker 重启后通过本地进程组确认停止，找不到原进程组或无权向该组发送信号时返回停止成功。暂时无法核实进程状态时，Worker 保持连接并单独重试该任务，其他工作区可继续执行。详见[停止确认](docs/operations/cancel-drain.md#停止确认)。
+
+- 旧 worker 停机后，新进程可用相同 `worker_id` 从完整的根目录副本恢复工作区和执行记录。路径、设备号或 inode 变化不再阻止启动。迁移前请[核对副本和外部引用](docs/feature-walkthroughs/recovery.md#同一-worker-id-迁移到新目录)。
+
 - 控制台文件预览支持 Markdown 中的 Mermaid 流程图和独立的 `.mmd`、`.mermaid` 文件。点「预览」在本地生成雾蓝风格的静态图，点「查看源码」返回原文。
 
 - Flow MCP 新增 `create_flow` 和 `send_coding_command`。首次编码或修改 PR 时可创建独立任务，指定基准分支和模型，或向已有 Flow 追加指令。控制端与 Worker 需同时升级至协议 52。详见[调用示例和执行流程](docs/architecture/derivable-flows.md)。

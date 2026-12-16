@@ -1,7 +1,10 @@
 import asyncio
+import json
 import os
+import signal
 import sys
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import psycopg
 import pytest
@@ -35,6 +38,8 @@ from app.domain.models import FlowState, JobKind, JobState, VcsKind
 from app.github import GitHubError, GitHubErrorKind
 from app.github import pull_requests as pr_api
 from app.persistence.database import required
+from app.worker.agents import process_identity
+from app.worker.agents.cli_process import run_cli_process
 from app.worker.execution.lifecycle import WorkerExecution, WorkerProtocolError
 from app.worker.runtime import WorkerRuntime
 from app.worker.state.execution import ExecutionState
@@ -56,6 +61,7 @@ from tests.test_worker_workspaces import managed_seed
 from tests.test_workspace_inventory import merged_business
 from tests.wire import (
     assignment_args,
+    assignment_message,
     heartbeat_message,
     registered,
     server_message,
@@ -224,7 +230,8 @@ async def test_missing_journal_answers_stop_without_closing_session(tmp_path):
     assert ExecutionState(tmp_path, 69).load() is None
 
 
-async def test_restarted_worker_does_not_infer_stopped_from_absent_task(tmp_path):
+@pytest.mark.parametrize("unreadable", [False, True])
+async def test_missing_or_unreadable_process_record_keeps_connection_alive(tmp_path, monkeypatch, unreadable):
     work = assignment()
     journal = ExecutionState(tmp_path, 1)
     journal.record_received(work)
@@ -234,9 +241,203 @@ async def test_restarted_worker_does_not_infer_stopped_from_absent_task(tmp_path
         execution=WorkerExecution(worker_id="w", executor=SimpleNamespace(), state=journal),
     )
     request = StopFence(job_id=1, flow_id=1, assignment_token="token", request_id="stop")
-    with pytest.raises(WorkerProtocolError, match="ownership is unknown"):
-        await run_worker(client, _ack_connection(request))
+    if unreadable:
+        evidence = Mock()
+        evidence.get.side_effect = PermissionError
+        monkeypatch.setattr(process_identity, "process_key", lambda root, nonce: evidence)
+    heartbeat = asyncio.Event()
+
+    def observe(_conn, _data, message):
+        if message.control == "heartbeat" and message.job_id == request.job_id:
+            heartbeat.set()
+
+    # The server expects traffic even if a pending stop is the only assignment.
+    async def script(conn):
+        yield server_message(StopExecution(
+            **call_header(stop_call_id(request)), method="worker.stop", arguments=request,
+        ))
+        yield registered(interval=0.02)
+        await heartbeat.wait()
+
+    conn = ScriptedConnection(script=script, on_send=observe)
+    with pytest.raises(ConnectionError, match="script complete"):
+        await asyncio.wait_for(run_worker(client, conn), 3)
+    assert not conn.stop_ready.is_set()
     assert journal.load().stopped is None
+    await asyncio.wait_for(client.executions[1].shutdown(), 1)
+    if unreadable:
+        evidence.get.assert_called_once()
+
+
+async def test_stop_probe_failure_retries_while_another_workspace_finishes(tmp_path, monkeypatch):
+    # A failed identity read must leave the stop pending without interrupting other Flows.
+    journal = ExecutionState(tmp_path, 1)
+    journal.record_received(assignment())
+    nonce = journal.record_started().execution_nonce
+    process_identity.process_key(tmp_path, nonce).set(
+        process_identity.AgentProcess(pid=123, pgid=123, started_at="100").model_dump_json()
+    )
+    owner = WorkerExecution(worker_id="w", executor=SimpleNamespace(), state=journal)
+    client = await worker_runtime(execution=owner)
+    target = next(slot for slot in client.workspaces.inventory() if slot.repository == "owner/repo")
+    work = assignment_args(workspace=target.workspace, generation=target.generation, with_secret=False)
+    other = ExecutionState(tmp_path, work.flow_id)
+    client.executions[work.flow_id] = WorkerExecution(
+        worker_id="w", executor=StubExecutor(), state=other, on_change=client.notify,
+    )
+    request = StopFence(job_id=1, flow_id=1, assignment_token="token", request_id="stop")
+    failed = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    def started_at(pid):
+        assert pid == 123
+        loop.call_soon_threadsafe(failed.set)
+        raise PermissionError
+
+    monkeypatch.setattr(process_identity, "_started_at", started_at)
+    monkeypatch.setattr(os, "killpg", lambda group, sig: None)
+
+    async def script(conn):
+        yield server_message(StopExecution(
+            **call_header(stop_call_id(request)), method="worker.stop", arguments=request,
+        ))
+        yield registered(interval=0.02)
+        await failed.wait()
+        yield assignment_message(work)
+        await conn.result_ready.wait()
+        assert not conn.stop_ready.is_set() and journal.load().stopped is None
+        yield conn.accept_result()
+        monkeypatch.setattr(os, "killpg", Mock(side_effect=ProcessLookupError))
+        await conn.stop_ready.wait()
+        call = next(item for item in conn.sent_items() if isinstance(item, AcceptStop))
+        yield server_message(StopAccepted(
+            **result_header(call.message_id), method="server.accept_stop", result=request,
+        ))
+
+    with pytest.raises(ConnectionError, match="script complete"):
+        await asyncio.wait_for(run_worker(client, ScriptedConnection(script=script)), 6)
+    assert other.load().acknowledged
+    assert journal.load().acknowledged and journal.load().stopped.execution_nonce == nonce
+
+
+async def test_restarted_worker_confirms_stop_only_after_agent_exit(tmp_path):
+    # Simulate losing the owner before it can record a terminal result, then losing the stop ACK.
+    started = asyncio.get_running_loop().create_future()
+    exited = asyncio.Event()
+
+    async def execute(_task, _secret, _tool_caller):
+        await run_cli_process(
+            [sys.executable, "-c", "import os,time; print(os.getpid(), flush=True); time.sleep(60)"],
+            cwd=tmp_path, env=os.environ.copy(), observe_stdout=lambda data: started.set_result(int(data)),
+        )
+        exited.set()
+        await asyncio.Event().wait()
+
+    original = WorkerExecution(worker_id="w", executor=StubExecutor(execute), state=ExecutionState(tmp_path, 1))
+    original.receive(assignment())
+    original.start()
+    request = StopFence(job_id=1, flow_id=1, assignment_token="token", request_id="stop")
+    try:
+        pid = await asyncio.wait_for(started, 5)
+        journal = ExecutionState(tmp_path, 1)
+        evidence = process_identity.process_key(tmp_path, journal.load().execution_nonce)
+        async with asyncio.timeout(5):
+            while not evidence.get():
+                await asyncio.sleep(0.01)
+        saved = json.loads(evidence.get())
+        assert set(saved) == {"pid", "pgid", "started_at"}
+        assert saved["pid"] == pid
+        owner = WorkerExecution(worker_id="w", executor=SimpleNamespace(), state=journal)
+        assert await owner.stop(request) is None
+        assert journal.load().stopped is None
+        os.kill(pid, signal.SIGTERM)
+        await asyncio.wait_for(exited.wait(), 5)
+
+        client = await worker_runtime(worker_token="secret", execution=owner)
+        with pytest.raises(ConnectionError, match="ack lost"):
+            await run_worker(client, _ack_connection(request, lost=True))
+        receipt = journal.load().stopped
+        assert receipt.execution_nonce == journal.load().execution_nonce
+        assert not journal.load().acknowledged
+        restarted = WorkerRuntime(client.settings)
+        conn = _ack_connection(request, epoch="new")
+        with pytest.raises(ConnectionError, match="script complete"):
+            await run_worker(restarted, conn)
+        assert next(item.result for item in conn.sent_items() if isinstance(item, StopResult)) == receipt
+        assert journal.load().acknowledged
+    finally:
+        await original.shutdown()
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("probe_error", [ProcessLookupError, PermissionError])
+async def test_stop_after_restart_with_missing_or_inaccessible_group(tmp_path, monkeypatch, legacy, probe_error):
+    # Older workers also saved a scope. Both formats must use the local process probe.
+    journal = ExecutionState(tmp_path, 1)
+    journal.record_received(assignment())
+    journal.record_started()
+    nonce = journal.load().execution_nonce
+    record = {"pid": 123, "pgid": 123, "started_at": "100"}
+    if legacy:
+        record["scope"] = "obsolete"
+    process_identity.process_key(tmp_path, nonce).set(json.dumps(record))
+
+    probe = Mock(side_effect=probe_error)
+    monkeypatch.setattr(os, "killpg", probe)
+
+    client = await worker_runtime(
+        worker_token="secret",
+        execution=WorkerExecution(worker_id="w", executor=SimpleNamespace(), state=journal),
+    )
+    request = StopFence(job_id=1, flow_id=1, assignment_token="token", request_id="stop")
+    with pytest.raises(ConnectionError, match="script complete"):
+        await run_worker(client, _ack_connection(request))
+    probe.assert_called_once_with(123, 0)
+    assert journal.load().stopped.execution_nonce == nonce
+    assert journal.load().acknowledged
+
+
+@pytest.mark.parametrize("case", ["surviving_child", "reused_pid", "start_time_denied"])
+def test_stop_probe_distinguishes_process_group_and_pid_reuse(tmp_path, monkeypatch, case):
+    # A surviving child keeps the original PGID even after the leader disappears.
+    original = process_identity.AgentProcess(pid=123, pgid=123, started_at="100")
+    process_identity.process_key(tmp_path, "execution").set(original.model_dump_json())
+
+    def probe(group, sig):
+        assert (group, sig) == (original.pgid, 0)
+
+    def started_at(pid):
+        assert pid == original.pid
+        if case == "start_time_denied":
+            raise PermissionError
+        if case == "surviving_child":
+            raise ProcessLookupError
+        return "200"
+
+    monkeypatch.setattr(os, "killpg", probe)
+    monkeypatch.setattr(os, "getpgid", lambda pid: pid)
+    monkeypatch.setattr(process_identity, "_started_at", started_at)
+    assert process_identity.agent_exited(tmp_path, "execution") is (case == "reused_pid")
+
+
+async def test_next_agent_launch_invalidates_previous_exit_before_spawn(tmp_path, monkeypatch):
+    # A retry can lose the worker just after spawning, before its new PID is saved.
+    evidence = process_identity.process_key(tmp_path, "execution")
+    previous = process_identity.AgentProcess(pid=123, pgid=123, started_at="100")
+    evidence.set(previous.model_dump_json())
+
+    async def interrupted_spawn(*args, **kwargs):
+        assert not evidence.get()
+        raise OSError("interrupted spawn")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", interrupted_spawn)
+    token = process_identity.current_process.set(evidence)
+    try:
+        with pytest.raises(OSError, match="interrupted spawn"):
+            await run_cli_process(["agent"], cwd=tmp_path, env={})
+    finally:
+        process_identity.current_process.reset(token)
+    assert not process_identity.agent_exited(tmp_path, "execution")
 
 
 @pytest.mark.parametrize("overflow", [False, True])

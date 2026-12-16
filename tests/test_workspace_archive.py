@@ -139,7 +139,7 @@ async def test_stop_ack_hands_same_physical_workspace_to_merged_archive(tmp_path
     assert journal.load() is None
 
 
-@pytest.mark.parametrize("case", ["absent", "top-symlink", "parent-symlink"])
+@pytest.mark.parametrize("case", ["absent", "top-symlink", "parent-symlink", "replaced"])
 async def test_cleanup_rejects_missing_ownership_or_unsafe_target(tmp_path, case):
     seed, repo, _journal, executor, assignment = await workspace(tmp_path)
     if case == "absent":
@@ -147,6 +147,10 @@ async def test_cleanup_rejects_missing_ownership_or_unsafe_target(tmp_path, case
     elif case == "top-symlink":
         shutil.rmtree(repo)
         repo.symlink_to(seed, target_is_directory=True)
+    elif case == "replaced":
+        # A valid checkout substituted while the worker is running is not its cleanup target.
+        repo.rename(repo.with_name("saved"))
+        shutil.copytree(seed, repo)
     else:
         real = repo.parent.with_name("saved-parent")
         repo.parent.rename(real)
@@ -184,13 +188,22 @@ async def test_worktree_removal_crash_keeps_proof_through_ack_and_explicit_retry
     assert seed.exists() and not repo.exists()
 
 
-async def test_copied_journal_cannot_authorize_another_worker_root(tmp_path):
-    _, _, _journal, executor, assignment = await workspace(tmp_path)
+async def test_remounted_volume_retains_archive_evidence_for_original_worker(tmp_path):
+    _, _, journal, executor, assignment = await workspace(tmp_path)
     await executor.execute(assignment.task, tool_caller=RecordingToolCaller())
-    another_root = tmp_path / "new-root"
-    shutil.copytree(tmp_path / "worker", another_root)
-    with pytest.raises(ExecutionStateError, match="root"):
-        ExecutionState(another_root, 3).load()
+    original = journal.load()
+    root = journal.worker_root
+    # Restoring a cold snapshot at the same mount point changes only physical identities.
+    snapshot = root.rename(tmp_path / "snapshot")
+    shutil.copytree(snapshot, root, symlinks=True)
+    with pytest.raises(ExecutionStateError, match="root changed"):
+        journal.load()
+    with pytest.raises(VcsVerificationError, match="another worker"):
+        RepositoryWorkspaces(root, "worker-b").initialize()
+    restored = RepositoryWorkspaces(root, "worker-a")
+    restored.initialize()
+    assert restored.lookup("owner/repo", 3) == original.workspace
+    assert ExecutionState(root, 3).load() == original
 
 
 async def test_unstarted_archive_reassignment_retains_original_allocation_proof(tmp_path):

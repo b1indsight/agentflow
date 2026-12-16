@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import shutil
 import subprocess
 from contextlib import aclosing, asynccontextmanager
 from datetime import UTC, datetime, timedelta
@@ -14,6 +15,7 @@ from pydantic import SecretStr
 
 from app.contracts.catalog import CatalogModel
 from app.contracts.protocol.execution import (
+    AcceptResultResponse,
     AgentUsage,
     ExecuteRequest,
     StopExecution,
@@ -735,3 +737,54 @@ async def test_workspace_failure_retries_initialization_before_coding(store, rem
             jobs = store.jobs.list_jobs(flow.id)
             assert [job.kind.value for job in jobs] == ["initial", "initial", "ask", "coding"]
             assert jobs[3].source_job_id == jobs[1].id and len(agent.started) == 1
+
+
+async def test_relocated_worker_recovers_unacknowledged_result(store, service, remote_flow, tmp_path, monkeypatch):
+    from uuid import uuid4
+
+    # A volume restore after a lost ACK changes every inode, including the active checkout.
+    flow, server, _, worker, agent = remote_flow
+    worker.workspaces.limit = 1  # Use a standalone copy without absolute Git worktree links.
+    lost = asyncio.Event()
+    send = QueueSocket.send_text
+
+    async def drop_coding_ack(socket, raw):
+        for item in parse_server_message(raw).payload:
+            if isinstance(item, AcceptResultResponse) and store.jobs.get_job(item.result.job_id).kind is JobKind.CODING:
+                lost.set()
+                return
+        await send(socket, raw)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(QueueSocket, "send_text", drop_coding_ack)
+        async with remote_connection(server, worker):
+            await asyncio.wait_for(lost.wait(), 10)
+    record = worker.executions[flow.id].state.load()
+    assert record.result_digest and not record.acknowledged
+    binding = worker.workspaces.lookup("owner/repo", flow.id)
+    (worker.workspaces.path(binding) / "local.txt").write_text("pending edits")
+    inventory = worker.workspaces.inventory()
+    worker.root_lock.release()
+    root = shutil.copytree(worker.settings.worker_root, tmp_path / "restored", symlinks=True)
+    restored = WorkerRuntime(worker.settings.model_copy(update={"worker_root": root}))
+    monkeypatch.setitem(restored._agents, restored.settings.coding_agent, agent)
+    restored.root_lock.acquire()
+    try:
+        restored.initialize()
+        assert restored.workspaces.inventory() == inventory
+        async with remote_connection(server, restored):
+            state = restored.executions[flow.id].state
+            await wait_until(lambda: state.load().acknowledged)
+            assert state.load().result_digest == record.result_digest
+            assert len(agent.started) == 1
+            assert restored.workspaces.lookup("owner/repo", flow.id) == binding
+            checkout = restored.workspaces.path(binding)
+            assert (checkout / "local.txt").read_text() == "pending edits"
+            (checkout / "local.txt").unlink()
+            resume = AsyncMock(wraps=agent.resume)
+            monkeypatch.setattr(agent, "resume", resume)
+            service.append_agent_task(flow.id, "Check the change again", str(uuid4()))
+            await wait_until(lambda: resume.await_count > 0)
+            assert resume.await_args.kwargs["cwd"] == checkout
+    finally:
+        restored.root_lock.release()
