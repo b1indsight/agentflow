@@ -196,20 +196,6 @@ export const toolResult = (
   });
 };
 
-export const githubComment = (
-  key: string,
-  body: string,
-  overrides: Partial<ActivityItem> = {},
-): ActivityItem =>
-  activityItem({
-    key,
-    source: "github",
-    kind: "comment",
-    title: "评论",
-    body,
-    ...overrides,
-  });
-
 export const pageOf = <T, E extends Record<string, unknown> = {}>(
   items: T[],
   extra?: E,
@@ -229,34 +215,11 @@ export const flowsPage = (
   has_more: extra.has_more ?? false,
 });
 
-/** Scenarios own the records and request gates; only the 20-record page bookkeeping is shared. */
-export function activityPage(
-  items: ActivityItem[],
-  start: number,
-  total: number,
-  snapshot = 2,
-  extra: Partial<ActivityPage> = {},
-): ActivityPage {
-  const next = start + items.length;
-  return {
-    items,
-    snapshot,
-    total,
-    next_cursor: next ? String(next) : null,
-    has_more: next < total,
-    sources: [],
-    changes: {},
-    ...extra,
-  };
-}
-
 export const singleActivityPage = (
   items: ActivityItem[],
   extra: Partial<ActivityPage> = {},
 ): ActivityPage => ({
-  items,
-  next_cursor: null,
-  has_more: false,
+  ...pageOf(items),
   snapshot: 2,
   total: items.length,
   sources: [],
@@ -264,14 +227,48 @@ export const singleActivityPage = (
   ...extra,
 });
 
-export function activityAfter(
-  url: string,
+/** Offset pages keep their numeric cursor even on the last nonempty page. */
+export function activityPage(
+  items: ActivityItem[],
+  start = 0,
+  total = items.length,
+  snapshot = 2,
+): ActivityPage {
+  const next = start + items.length;
+  return singleActivityPage(items, {
+    snapshot,
+    total,
+    next_cursor: next ? String(next) : null,
+    has_more: next < total,
+  });
+}
+
+export const cursorOffset = (url: URL) =>
+  Number(url.searchParams.get("cursor") ?? 0);
+
+const activityPageSize = 20;
+
+/** Generate only the requested records, including a short final page. */
+export function generatedActivityPage(
+  start: number,
+  total: number,
+  itemAt: (index: number) => ActivityItem,
+  snapshot = 2,
+) {
+  const items = Array.from(
+    { length: Math.min(activityPageSize, total - start) },
+    (_, i) => itemAt(start + i),
+  );
+  return activityPage(items, start, total, snapshot);
+}
+
+export function activityPageAt(
+  start: number,
   items: ActivityItem[],
   snapshot = 2,
 ) {
-  const start = Number(new URL(url).searchParams.get("cursor") ?? 0);
   return activityPage(
-    items.slice(start, start + 20),
+    items.slice(start, start + activityPageSize),
     start,
     items.length,
     snapshot,
@@ -329,104 +326,64 @@ export function shot(
   return target.screenshot({ path: artifactPath(name), ...options });
 }
 
+export function stillShot(page: Page, name: string) {
+  return shot(page, name, { animations: "disabled" });
+}
+
+type JsonBody = object | string | number | boolean | null;
+type JsonHandler<T> = (url: URL, route: Route) => T | void | Promise<T | void>;
+
+function isJsonHandler(body: JsonBody): body is JsonHandler<JsonBody> {
+  return typeof body === "function";
+}
+
+/** A handler returning void has already handled the route, e.g. by aborting it. */
 export function mockJson(
   page: Page,
   pattern: string | RegExp,
-  handler: (url: URL, route: Route) => unknown | Promise<unknown>,
-  status?: number,
-): Promise<void>;
-export function mockJson(
-  page: Page,
-  pattern: string | RegExp,
-  body: object | string | number | boolean | null,
-  status?: number,
-): Promise<void>;
-export async function mockJson(
-  page: Page,
-  pattern: string | RegExp,
-  body: unknown,
+  body: JsonBody | JsonHandler<JsonBody>,
   status = 200,
 ) {
-  await page.route(pattern, async (route) => {
-    if (typeof body !== "function")
-      return route.fulfill({ status, json: body });
-    const result = await (
-      body as (url: URL, route: Route) => unknown | Promise<unknown>
-    )(new URL(route.request().url()), route);
-    if (result !== undefined) return route.fulfill({ status, json: result });
+  return page.route(pattern, async (route) => {
+    const json = isJsonHandler(body)
+      ? await body(new URL(route.request().url()), route)
+      : body;
+    if (json !== undefined) return route.fulfill({ status, json });
   });
 }
 
-type MockActivityResult =
-  | (Omit<ActivityPage, "changes"> & {
-      changes?: Record<string, number | undefined>;
-    })
-  | void;
+type ActivityResponse = Omit<ActivityPage, "changes"> & {
+  changes?: Record<string, number | undefined>;
+};
 
 export function mockActivity(
   page: Page,
-  handler:
-    | ActivityItem[]
-    | ActivityPage
-    | ((
-        url: URL,
-        route: Route,
-      ) => MockActivityResult | Promise<MockActivityResult>),
-  flowId = 42,
+  response: ActivityItem[] | ActivityPage | JsonHandler<ActivityResponse>,
 ) {
-  return page.route(`**/api/flows/${flowId}/activity?**`, async (route) => {
-    if (Array.isArray(handler))
-      return route.fulfill({ json: singleActivityPage(handler) });
-    if (typeof handler !== "function") return route.fulfill({ json: handler });
-    const result = await handler(new URL(route.request().url()), route);
-    if (result !== undefined) return route.fulfill({ json: result });
-  });
-}
-
-export const mockActivityPages = (
-  page: Page,
-  items: ActivityItem[],
-  snapshot = 2,
-  flowId = 42,
-) =>
-  mockActivity(page, (url) => activityAfter(url.href, items, snapshot), flowId);
-
-type MockContentResult = Partial<ContentPage> | void;
-
-export function mockContent(
-  page: Page,
-  handler:
-    | Partial<ContentPage>
-    | ((
-        url: URL,
-        route: Route,
-      ) => MockContentResult | Promise<MockContentResult>),
-  flowId = 42,
-) {
-  return page.route(
-    `**/api/flows/${flowId}/activity/content?**`,
-    async (route) => {
-      if (typeof handler !== "function")
-        return route.fulfill({ json: handler });
-      const result = await handler(new URL(route.request().url()), route);
-      if (result !== undefined) return route.fulfill({ json: result });
-    },
+  return mockJson(
+    page,
+    "**/api/flows/42/activity?**",
+    Array.isArray(response) ? () => singleActivityPage(response) : response,
   );
 }
+
+export const mockActivityPages = (page: Page, items: ActivityItem[]) =>
+  mockActivity(page, (url) => activityPageAt(cursorOffset(url), items));
+
+export const mockContent = (
+  page: Page,
+  response: Partial<ContentPage> | JsonHandler<Partial<ContentPage>>,
+) => mockJson(page, "**/api/flows/42/activity/content?**", response);
 
 /** Preview real components against mutable DTOs, including post-write board refreshes. */
 export async function mockFlows(page: Page, current: () => FlowDetail[]) {
-  await page.route("**/api/flows?**", (route) =>
-    route.fulfill({ json: flowsPage(current()) }),
-  );
-  await page.route(/\/api\/flows\/\d+(?:\?sync=false)?$/, (route) => {
-    const id = Number(
-      new URL(route.request().url()).pathname.split("/").at(-1),
+  await mockJson(page, "**/api/flows?**", () => flowsPage(current()));
+  await mockJson(page, /\/api\/flows\/\d+(?:\?sync=false)?$/, (url, route) => {
+    const id = Number(url.pathname.split("/").at(-1));
+    return (
+      current().find((item) => item.id === id) ??
+      route.fulfill({ status: 404, json: { detail: "flow_not_found" } })
     );
-    const item = current().find((item) => item.id === id);
-    return item
-      ? route.fulfill({ json: item })
-      : route.fulfill({ status: 404, json: { detail: "flow_not_found" } });
   });
 }
 
@@ -448,7 +405,9 @@ export function mockDefaultApi(page: Page) {
     if (url.pathname.endsWith("/inference-notices"))
       return route.fulfill({ json: pageOf([], { snapshot: 2 }) });
     if (url.pathname.endsWith("/activity"))
-      return route.fulfill({ json: activityAfter(url.href, [activity]) });
+      return route.fulfill({
+        json: activityPageAt(cursorOffset(url), [activity]),
+      });
     if (
       url.pathname.endsWith("/content") &&
       url.searchParams.get("compare") === "true"
@@ -464,9 +423,15 @@ export function mockDefaultApi(page: Page) {
   });
 }
 
-export async function expectNoOverflow(page: Page) {
+export async function expectNoOverflow(target: Page | Locator) {
+  if ("boundingBox" in target) {
+    expect(
+      await target.evaluate((node) => node.scrollWidth <= node.clientWidth),
+    ).toBe(true);
+    return;
+  }
   expect(
-    await page.evaluate(
+    await target.evaluate(
       () => document.documentElement.scrollWidth <= innerWidth,
     ),
   ).toBe(true);
