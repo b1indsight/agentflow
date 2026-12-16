@@ -196,20 +196,6 @@ export const toolResult = (
   });
 };
 
-export const githubComment = (
-  key: string,
-  body: string,
-  overrides: Partial<ActivityItem> = {},
-): ActivityItem =>
-  activityItem({
-    key,
-    source: "github",
-    kind: "comment",
-    title: "评论",
-    body,
-    ...overrides,
-  });
-
 export const pageOf = <T, E extends Record<string, unknown> = {}>(
   items: T[],
   extra?: E,
@@ -327,6 +313,10 @@ export function shot(
   options?: Record<string, unknown>,
 ) {
   return target.screenshot({ path: artifactPath(name), ...options });
+}
+
+export function stillShot(page: Page, name: string) {
+  return shot(page, name, { animations: "disabled" });
 }
 
 export function mockJson(
@@ -464,9 +454,15 @@ export function mockDefaultApi(page: Page) {
   });
 }
 
-export async function expectNoOverflow(page: Page) {
+export async function expectNoOverflow(target: Page | Locator) {
+  if ("boundingBox" in target) {
+    expect(
+      await target.evaluate((node) => node.scrollWidth <= node.clientWidth),
+    ).toBe(true);
+    return;
+  }
   expect(
-    await page.evaluate(
+    await target.evaluate(
       () => document.documentElement.scrollWidth <= innerWidth,
     ),
   ).toBe(true);
