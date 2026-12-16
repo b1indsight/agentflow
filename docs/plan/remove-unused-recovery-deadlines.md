@@ -56,7 +56,7 @@ assert "recovery_deadline" not in binding.model_dump()
 
 按修订 001 保留列定义和历史值，移除了绑定的查询字段、期限写入和两个模型字段。结果落库后根据更新行数判断是否继续检查槽位释放条件。[断线恢复](../feature-walkthroughs/recovery.md#场景一保留原工作端让它重新连接)仍按 Job 期限处理，超时不会释放绑定。
 
-### 003 由控制端重新派发中断的 Archive 清理（待确认）
+### 003 由控制端重新派发中断的 Archive 清理（已由修订 004 取代）
 
 Worker 重连时只用 `resume` 接回原进程中的执行，用 `replay` 补传已有结果。对原进程已丢失、尚无结果的工作区归档作业，改由控制端核验后重发冻结的清理命令。保留修订 001 的数据库约定。
 
@@ -84,3 +84,30 @@ worker-a -> control   ArchiveResult: cleanup=already_absent
 
 - 仅移除 `resume` 例外会让中断的清理永久等待。仅重发消息也不够，[重复派发处理](../../app/worker/transport/state.py#L355-L368)当前会跳过已启动的作业。
 - 同一 Job 每次换新令牌会与已落盘的[释放意图](../../app/worker/workspace/workspaces.py#L449-L463)冲突。保留原 Job、令牌及目标，在新连接上重新授权，无需放宽过期命令检查。
+
+### 004 清理失败后新建 Archive Job（待确认）
+
+本修订取代[修订 003](#003-由控制端重新派发中断的-archive-清理已由修订-004-取代)。幂等的是同一工作区的清理操作。旧 Job 以失败结束，控制端为同一个清理目标创建新 Job，按正常派发流程签发新令牌。
+
+#### 验收示例（预期，尚未运行）
+
+沿用[删除工作树后中断的用例](../../tests/test_workspace_archive.py#L163-L189)，把手工构造的重试换成控制端派发。
+
+```text
+worker-a -> control   Failed: job=10 token=token-10
+control -> worker-a   ACK: job=10 state=failed
+control -> worker-a   worker.execute: job=11 token=token-11 task=archive
+worker-a -> control   ArchiveResult: job=11 cleanup=already_absent
+```
+
+若 Job 10 删除目录前就失败，Job 11 正常完成清理。重复收到 Job 10 的失败回执只产生一个后继 Job。旧回执不能结束 Job 11，已成功的清理只补传结果。
+
+#### 跨模块接口与行为
+
+- 取消 [Worker 从本地日志重建并启动旧 Archive](../../app/worker/state/execution.py#L121-L134) 的例外。进程重启时，已启动但没有终态、没有待处理停止请求的中断清理按失败收尾，沿用[失败回执与确认](../../app/worker/state/execution.py#L328-L357)。保留工作区归属和清理证据。普通断线时仍在运行的执行器、普通编码作业和已完成结果沿用原流程。
+- 控制端在[提交失败结果](../../app/controler/workflow/results.py#L372-L385)时为仍需清理的原工作区[创建新的 Archive Job](../../app/persistence/jobs.py#L124-L164)。新 Job 使用原 Worker、Flow、Attempt、交付版本、工作区和代次。归属变化或停止未确认时不能派发。合并通知、GitHub 副作用和会话归档不触发工作区重试。
+- 无需新增消息。保留 v52 的 [`archive_resume` 字段](../../app/contracts/protocol/execution.py#L183-L195)兼容旧消息，停止用它请求或授权跨进程恢复。无需改库。
+
+#### 未采用的方案
+
+重发旧 Job 需要为已启动的重复消息增加例外。同一 Job 换令牌也会被拒绝。[现有清理逻辑](../../app/worker/workspace/workspaces.py#L449-L463)允许更新的 Job 在原工作区上沿用释放证据，直接使用新 Job 即可。
