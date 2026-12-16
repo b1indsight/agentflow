@@ -19,6 +19,8 @@ class WorkspaceSlot(BaseModel):
     generation: int = Field(gt=0)
     flow_id: int | None = Field(default=None, gt=0)
     baseline: str | None = Field(default=None, pattern=r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+    # Only an explicit interrupted preparation allows a destructive same-generation retry.
+    preparing: bool = Field(default=False, strict=True, exclude_if=lambda value: not value)
     relative_path: str
     kind: Literal["copy", "worktree"]
     directory_identity: tuple[int, int] | None = None
@@ -70,6 +72,8 @@ class WorkspaceSlot(BaseModel):
 
     @model_validator(mode="after")
     def _fences(self) -> Self:
+        if self.preparing and (self.flow_id is None or self.release_job_id is not None):
+            raise ValueError("preparation requires an active binding")
         if (self.release_job_id is None) != (self.release_assignment_token is None):
             raise ValueError("incomplete release receipt fence")
         return self

@@ -23,8 +23,8 @@ from app.worker.state.database import (
     save_execution,
     transaction,
 )
-from app.worker.state.inventory import WorkspaceManifest
 from app.worker.state.record import ExecutionRecord
+from app.worker.workspace.inventory import WorkspaceManifest
 from app.worker.workspace.skill import (
     SKILL_COMMIT,
     SKILL_LINKS,

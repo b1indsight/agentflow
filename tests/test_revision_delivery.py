@@ -66,7 +66,7 @@ from tests.test_review_context import pr_data
 from tests.test_review_resolution import feedback, human, snapshot
 from tests.test_vcs import _git, _git_fixture, _jj
 from tests.test_worker_executor import RecordingAgent, RecordingToolCaller
-from tests.worker_storage import manifest_json
+from tests.worker_storage import manifest_json, prepare_workspace
 
 
 def revision_output(**updates):
@@ -84,10 +84,11 @@ async def revision_workspace(tmp_path):
     managed_seed.parent.mkdir(parents=True)
     shutil.move(seed, managed_seed)
     pool = RepositoryWorkspaces(root, "w", limit=2)
-    location = (await pool.provision("owner/repo"))[1]
+    await pool.provision("owner/repo")
+    location = pool.inventory()[1]
     binding = WorkspaceBinding(repository="owner/repo", flow_id=1, workspace=location.workspace,
                                generation=location.generation)
-    target = (await pool.claim(binding, base_branch="main", remote="origin", push_token=None)).path
+    target = (await prepare_workspace(pool, binding)).path
     _git("checkout", "-b", "flow/1", cwd=target)
     (target / "initial.txt").write_text("published by the first agent\n")
     _git("add", "initial.txt", cwd=target)
@@ -437,7 +438,7 @@ async def test_revision_verifies_real_git_delivery(revision_workspace, behavior,
     # A successful process can leave unpushed or dirty work; neither closes review feedback.
     root, repo, task, secret, pool = revision_workspace
     binding = ExecutionState(root, task.flow_id).load().workspace
-    assert pool.open_existing(binding).path == repo
+    assert (await pool.get(binding)).path == repo
     before = manifest_json(pool)
     agent = RevisionAgent(repo, behavior)
     result = await WorkerExecutor(root, agent, state=assigned_state(root, task, secret), worker_id="w",

@@ -24,13 +24,22 @@
 
 **再次收到任务时，旧编辑会保留吗？** 可以按接单时的仓库、Flow、位置和代次区分三种情况。
 
-- 同一绑定已经成功初始化。重启后再次领取，分支、基线、已跟踪修改和未跟踪草稿都保留。[完整副本和 worktree 测试](../../tests/test_worker_workspaces.py#L360-L385)分别验证两种目录。
+- 同一绑定已经成功初始化。重启后再次领取，分支、基线、已跟踪修改和未跟踪草稿都保留。[完整副本和 worktree 测试](../../tests/test_worker_workspaces.py#L365-L390)分别验证两种目录。
 - 控制端释放了旧绑定，下一代 INITIAL 领取原位置。Worker 在准备目录时清除旧修改，保留与新基线无冲突的忽略缓存。相邻位置仍可继续执行。[停止与复用测试](../../tests/test_archive_worker_recovery.py#L153-L192)核对原目录和相邻任务。
 - Flow 已移到另一个位置。迟到的 ASK 或 CODING 仍携带原目标，打开失败，agent 不会启动。[迟到任务测试](../../tests/test_worker_executor.py#L588-L613)核对错误、工作区清单和新目录里的草稿。
 
-**旧对象还在等锁时发生换代怎么办？** 假设差异查询已打开第 6 代工作区，但第 7 代 INITIAL 先取得仓库锁并完成交接。旧对象拿到锁后会[再次核对绑定](../../app/worker/workspace/workspaces.py#L384-L398)，[查询返回 `workspace_unavailable`](../../app/worker/transport/business.py#L130-L141)。旧对象也无法更改新目录的 Git 身份和 Skill 链接。已取出的路径无法自行失效，因此原执行退出检查仍是交接的前提。见[两种目录的交接测试](../../tests/test_worker_workspaces.py#L388-L434)。
+**旧对象还在等锁时发生换代怎么办？** 假设差异查询已打开第 6 代工作区，但第 7 代 INITIAL 先取得仓库锁并完成交接。旧对象拿到锁后会[再次核对绑定](../../app/worker/workspace/workspaces.py#L462-L484)，[查询返回 `workspace_unavailable`](../../app/worker/transport/business.py#L130-L141)。旧对象也无法更改新目录的 Git 身份和 Skill 链接。已取出的路径无法自行失效，因此原执行退出检查仍是交接的前提。见[两种目录的交接测试](../../tests/test_worker_workspaces.py#L394-L443)。
 
-初始化中断需要单独核查。当前 [`claim`](../../app/worker/workspace/workspaces.py#L314-L350) 仍可能把已有绑定、目录非空但基线尚未写入的仓库当成准备完成。排查时要核对初始化结果与基线，避免误删已经投入使用的目录中的修改。
+**INITIAL 中断后，从哪里重试？** Worker 在 SQLite 的[槽位记录](../../app/worker/workspace/inventory.py#L13-L31)里保存 `preparing` 和 `baseline`。同代次的 ASK、CODING 和差异查询在准备完成前都拿不到工作区。只有[已获授权的 INITIAL](../../app/worker/workspace/workspaces.py#L334-L406) 能继续准备。
+
+| 重启前最后一次成功写入 | 同一绑定再次执行 INITIAL |
+|---|---|
+| 已标记准备中，基线为空 | 重新清理并对齐仓库。[完整副本与 Git worktree](../../tests/test_worker_workspaces.py#L447-L476) 都会清除上一代的修改并保留无冲突的忽略缓存。若[缓存与目标提交冲突](../../tests/test_worker_workspaces.py#L760-L775)，重试仍会报错。 |
+| 已标记准备中，基线已写入 | [仅重试常驻 Skill 安装](../../tests/test_worker_workspaces.py#L480-L538)，保留已对齐的目录。安装成功后再核对绑定、目录与仓库，清除准备标记并持久化。 |
+| 没有准备标记，基线存在 | 核对后直接复用。旧版本的此类记录也按已交付处理，无法据此还原当时的安装结果。 |
+| 没有准备标记，基线为空 | [历史非空目录](../../tests/test_worker_workspaces.py#L541-L554) 可能有未交付的编辑，Worker 报错并保留现场。已登记的空目录仍能继续准备。 |
+
+`preparing` 只在准备期间写入本地记录，不随库存消息上报。旧版 Worker 会拒绝含此字段的清单。回退版本前，应使用当前版本完成中断的初始化，保留原始记录和目录。
 
 ### 同样是没有新消息，控制端在等什么？
 

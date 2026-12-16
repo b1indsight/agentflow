@@ -15,7 +15,7 @@ from pydantic import SecretStr
 from app.contracts.input_images import decode_image, image_ref
 from app.domain.models import CodingExecutionContext, PushCapability
 from app.worker.errors import VcsVerificationError
-from app.worker.state.inventory import validate_repository
+from app.worker.workspace.inventory import validate_repository
 
 # A resumed session may echo a previous turn's token. Keep exact redactions in task memory only.
 push_redactions: ContextVar[set[SecretStr] | None] = ContextVar("push_redactions", default=None)

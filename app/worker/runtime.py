@@ -77,6 +77,7 @@ from app.worker.transport.business import WorkerBusinessCallbacks
 from app.worker.transport.inference import InferenceProtocolError, WorkerInferenceCallbacks
 from app.worker.transport.state import WorkerStateCallbacks, control_ack
 from app.worker.workspace.credentials import push_redactions
+from app.worker.workspace.skill import SkillService
 from app.worker.workspace.vcs import VcsVerificationError
 from app.worker.workspace.workspaces import RepositoryWorkspaces
 
@@ -227,6 +228,10 @@ class WorkerRuntime:
         )
 
     @cached_property
+    def skills(self) -> SkillService:
+        return SkillService.for_pool(self.workspaces)
+
+    @cached_property
     def files(self) -> FileLinks:
         return FileLinks(self.settings.worker_root)
 
@@ -296,7 +301,7 @@ class WorkerRuntime:
         executor = WorkerExecutor(
             self.settings.worker_root,
             self.coding_agent,
-            worker_id=self.worker_id, state=state, workspaces=self.workspaces,
+            worker_id=self.worker_id, state=state, workspaces=self.workspaces, skills=self.skills,
             allowed_agents={name: self._agents[name] for name in self.settings.allowed_coding_agents},
             renew=self._renew_push_credential,
         )

@@ -1,11 +1,12 @@
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
 from app.worker.state.database import KeyValue
 from app.worker.workspace.skill import (
     SkillLinks,
-    SkillSnapshots,
+    SkillService,
     clear_skill_links,
     link_always_on_skills,
     link_selected_skills,
@@ -93,17 +94,19 @@ def test_ask_selection_stays_with_the_snapshot_shown_to_each_turn(tmp_path: Path
     # A delayed ASK must not replace links installed after the same slot was pinned again.
     workspace = tmp_path / "project"
     workspace.mkdir()
-    snapshots = SkillSnapshots(tmp_path, lambda: tmp_path, lambda: [workspace])
+    snapshots = SkillService(tmp_path, lambda: tmp_path, lambda: [workspace])
     receipt = SkillLinks(tmp_path, "slot")
-    earlier = snapshots.for_workspace("slot")
-    current = snapshots.for_workspace("slot")
+    allocation = Mock(path=workspace)
+    allocation.binding.workspace = "slot"
+    earlier = snapshots.for_workspace(allocation)
+    current = snapshots.for_workspace(allocation)
     pin_style_skill(tmp_path, tmp_path, "slot", "a" * 40)
-    assert [item.name for item in earlier.optional_candidates(workspace)] == ["style"]
+    assert [item.name for item in earlier.optional_candidates()] == ["style"]
     style = pin_style_skill(tmp_path, tmp_path, "slot", "b" * 40)
-    assert [item.name for item in current.optional_candidates(workspace)] == ["style"]
-    current.link_selected(workspace, ["style"])
-    assert current.directories(workspace) == (style,)
+    assert [item.name for item in current.optional_candidates()] == ["style"]
+    current.link_selected(["style"])
+    assert current.directories() == (style,)
     with pytest.raises(VcsVerificationError, match="pinned skill snapshot changed"):
-        earlier.link_selected(workspace, [])
-    assert current.directories(workspace) == (style,)
+        earlier.link_selected([])
+    assert current.directories() == (style,)
     assert receipt.pinned() == "b" * 40

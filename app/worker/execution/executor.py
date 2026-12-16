@@ -48,7 +48,7 @@ from app.worker.workspace.prompts import (
     build_initial_correction_prompt,
     build_initial_prompt,
 )
-from app.worker.workspace.skill import SkillMetadata
+from app.worker.workspace.skill import SkillMetadata, SkillService
 from app.worker.workspace.vcs import (
     VcsExecutionContext,
     VcsVerificationError,
@@ -61,7 +61,12 @@ from app.worker.workspace.vcs import (
     verify_revision_outcome,
     verify_vcs_outcome,
 )
-from app.worker.workspace.workspaces import RepositoryWorkspaces, Workspace, WorkspaceOwnershipError
+from app.worker.workspace.workspaces import (
+    RepositoryWorkspaces,
+    Workspace,
+    WorkspaceOwnershipError,
+    initial_checkout,
+)
 
 VCS_VERIFICATION_EXIT_CODE = 65
 CORRECTION_LIMIT = 1
@@ -153,6 +158,7 @@ class WorkerExecutor:
         worker_id: str,
         state: ExecutionState,
         workspaces: RepositoryWorkspaces,
+        skills: SkillService | None = None,
         allowed_agents: Mapping[str, CodingAgent] | None = None,
         renew: Callable[[AssignmentArguments], Awaitable[PushCapability]] | None = None,
     ) -> None:
@@ -165,6 +171,7 @@ class WorkerExecutor:
         if workspaces.root != worker_root.absolute() or workspaces.worker_id != worker_id:
             raise ValueError("shared workspace pool belongs to another worker/root")
         self.workspaces = workspaces
+        self.skills = skills or SkillService.for_pool(workspaces)
 
     async def execute(
         self, task: ExecutionTask, secret: PushCapability | None = None,
@@ -189,10 +196,8 @@ class WorkerExecutor:
         try:
             record = self.state.load()
             if record is not None and record.workspace_bound and record.workspace is not None:
-                workspace = self.workspaces.open_existing(record.workspace)
-                diff = await workspace.diff()
-                if diff is not None:
-                    result.workspace_diff, _ = diff
+                workspace = await self.workspaces.get(record.workspace)
+                result.workspace_diff, _ = await workspace.diff()
         except (OSError, ExecutionStateError, VcsVerificationError, subprocess.CalledProcessError) as error:
             # Display metadata must not turn a completed coding task into a failure.
             logger.debug("workspace diff unavailable after execution: {}", type(error).__name__)
@@ -209,17 +214,19 @@ class WorkerExecutor:
         if assignment is None or assignment.task != task:
             raise VcsVerificationError("binding", "workspace initialization target changed")
         capability = await self._credentials(secret, task.repo, assignment)
-        workspace = await self.workspaces.claim(
-            self.state.workspace_target(assignment), base_branch=task.base_branch, remote="origin", push_token=capability,
-        )
+        binding = self.state.workspace_target(assignment)
+        with initial_checkout(
+            self.workspaces, lambda: self.state.workspace_target(assignment),
+            base_branch=task.base_branch, push_token=capability, skills=self.skills,
+        ):
+            workspace = await self.workspaces.get(binding)
         self.state.bind_workspace(workspace.binding)
-        await workspace.install_always_on_skills()
         return WorkspaceInitResult()
 
-    def _open_workspace(self, assignment: AssignmentArguments) -> Workspace:
+    async def _open_workspace(self, assignment: AssignmentArguments) -> Workspace:
         binding = self.state.workspace_target(assignment)
         try:
-            workspace = self.workspaces.open_existing(binding)
+            workspace = await self.workspaces.get(binding)
         except WorkspaceOwnershipError as error:
             # Keep the public failure detail used in retry prompts.
             kind = "ask" if isinstance(assignment.task, AskTask) else "coding"
@@ -232,8 +239,9 @@ class WorkerExecutor:
         assignment = self.state.assignment
         if assignment is None or assignment.task != task:
             raise VcsVerificationError("binding", "ask assignment target is missing")
-        workspace = self._open_workspace(assignment)
-        candidates = workspace.optional_skills()
+        workspace = await self._open_workspace(assignment)
+        skills = self.skills.for_workspace(workspace)
+        candidates = skills.optional_candidates()
         if not task.need_naming and not candidates:
             return AskResult()
 
@@ -241,7 +249,7 @@ class WorkerExecutor:
         head_before, jj_before = await _head_snapshot(workspace.path)
         context = CodingExecutionContext(
             images=tuple(task.images),
-            skill_dirs=workspace.skill_dirs(),
+            skill_dirs=skills.directories(),
             keep_session=False,
         )
         with tempfile.TemporaryDirectory(prefix="agentflow-ask-schema-") as schema_dir:
@@ -292,7 +300,7 @@ class WorkerExecutor:
             if (not isinstance(raw_skills, list)
                     or any(not isinstance(item, str) or item not in allowed for item in raw_skills)):
                 raise VcsVerificationError("ask", "invalid skill selection")
-            workspace.link_skills(list(dict.fromkeys(raw_skills)))
+            skills.link_selected(list(dict.fromkeys(raw_skills)))
 
         return AskResult(title=title, branch_slug=branch_slug, session_id=run.session_id)
 
@@ -332,7 +340,7 @@ class WorkerExecutor:
             model = assignment.model
             effort = assignment.effort
             capability = await self._credentials(secret, task.repo, assignment)
-            workspace = self._open_workspace(assignment)
+            workspace = await self._open_workspace(assignment)
             answer_sha = await local_commit(workspace.path) if task.purpose == "answer" else None
             if (task.pr_number or task.previous_head_sha) and answer_sha is None:
                 vcs_context = await prepare_pr_context(workspace.path, task.branch, capability, remote=task.remote)
@@ -347,7 +355,7 @@ class WorkerExecutor:
                                           jj_base_sha=baseline if vcs_context.jj_base_sha else None)
             if answer_sha is None:
                 await workspace.configure_git_identity(capability.bot_login, capability.bot_user_id)
-            skill_dirs = workspace.skill_dirs()
+            skill_dirs = self.skills.for_workspace(workspace).directories()
         except VcsVerificationError as error:
             return _vcs_failure(task.resume_session_id, "", error.stage, str(error))
         except OSError:
@@ -408,7 +416,6 @@ class WorkerExecutor:
                     # Verification awaits subprocesses; check authority before accepting or resuming.
                     if self.state.assignment is not assignment:
                         raise VcsVerificationError("binding", "assignment changed during completion checks")
-                    workspace.verify()
                     if (result.exit_code == 0 or not session_id
                             or corrections == CORRECTION_LIMIT):
                         if result.exit_code != 0 and corrections:

@@ -19,7 +19,8 @@ async def runtime_at(root):
         worker_root=root, worker_repo_workspace_limit=1,
     ))
     runtime.initialize()
-    target = (await runtime.workspaces.provision("owner/repo"))[1]
+    await runtime.workspaces.provision("owner/repo")
+    target = runtime.workspaces.inventory()[1]
     return runtime, target
 
 
@@ -98,4 +99,5 @@ async def test_inventory_io_failure_does_not_persist_workspace_faults(tmp_path, 
         with pytest.raises(OSError):
             await pool.provision("owner/repo")
     assert manifest_json(pool) == before
-    assert len(await pool.provision("owner/repo")) == 2
+    await pool.provision("owner/repo")
+    assert len(pool.inventory()) == 2

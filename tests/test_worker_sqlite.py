@@ -11,6 +11,7 @@ from app.worker.state.database import ExecutionStateError, FileLinks, KeyValue, 
 from app.worker.state.execution import ExecutionState
 from scripts.migrate_worker_storage import migrate
 from tests.test_worker_session import _assignment
+from tests.worker_storage import prepare_workspace
 
 
 def test_mixed_worker_directory_imports_atomically_and_only_once(tmp_path: Path) -> None:
@@ -146,7 +147,8 @@ async def test_claim_writes_only_the_selected_slot(tmp_path: Path) -> None:
 
     root, _ = managed_seed(tmp_path)
     pool = RepositoryWorkspaces(root, "worker", limit=2)
-    _, target, sibling = await pool.provision("owner/repo")
+    await pool.provision("owner/repo")
+    _, target, sibling = pool.inventory()
     with transaction(root, write=True) as db:
         db.execute("CREATE TABLE writes (key TEXT)")
         for operation in ("INSERT", "UPDATE", "DELETE"):
@@ -155,7 +157,7 @@ async def test_claim_writes_only_the_selected_slot(tmp_path: Path) -> None:
                        f"BEGIN INSERT INTO writes VALUES ({row}.key); END")
     binding = WorkspaceBinding(repository="owner/repo", flow_id=1, workspace=target.workspace,
                                generation=target.generation)
-    await pool.claim(binding, base_branch="main", remote="origin", push_token=None)
+    await prepare_workspace(pool, binding)
     with transaction(root) as db:
         assert {row[0] for row in db.execute("SELECT key FROM writes")} == {
             "workspace/slot/" + target.workspace

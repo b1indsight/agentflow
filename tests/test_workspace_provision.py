@@ -189,7 +189,8 @@ async def test_failed_directory_creation_retries_only_proven_absent_slots(
         assert raised.value.code is ProvisionError.WORKSPACE_CONFLICT
         assert len(pool.inventory()) == 1
     else:
-        slots = (await pool.provision("owner/repo"))[1:]
+        await pool.provision("owner/repo")
+        slots = pool.inventory()[1:]
         assert len(slots) == 1 and slots[0].workspace == slot["workspace"]
         assert slots[0].flow_id is None
 

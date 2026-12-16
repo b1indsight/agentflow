@@ -3,6 +3,7 @@ import json
 import os
 import signal
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -78,7 +79,7 @@ from tests.worker_fixtures import (
     worker_runtime,
     worker_settings,
 )
-from tests.worker_storage import manifest_json
+from tests.worker_storage import manifest_json, prepare_workspace
 
 
 def assignment():
@@ -450,10 +451,11 @@ async def test_gateway_and_worker_cancel_over_duplex_protocol(
     _git("push", "origin", "trunk", cwd=root / "repos/owner/repo")
     started = asyncio.Event()
 
+    repo: Path
+
     def on_send(_conn: QueueConnection, raw: str) -> None:
         if any(isinstance(item, StopResult) for item in parse_worker_message(raw).payload):
             # Stop proves writer exit; dirty contents are cleaned only by the next INITIAL.
-            repo = pool.open_existing(session.load().workspace).path
             assert (repo / "README.md").read_text() == "cancelled tracked edit"
             assert (repo / "untracked").exists()
             assert store.flows.get_flow_execution(flow.id).released_at is None
@@ -461,6 +463,8 @@ async def test_gateway_and_worker_cancel_over_duplex_protocol(
     class Agent(RecordingAgent):
         async def start(self, task, path, *, output_schema=None, context=None, model=None,
                         effort=None, max_output_bytes=None):
+            nonlocal repo
+            repo = path
             assert (path / "README.md").read_text() == "base\n"
             assert not (path / "untracked").exists()
             (path / "README.md").write_text("cancelled staged edit")
@@ -479,7 +483,8 @@ async def test_gateway_and_worker_cancel_over_duplex_protocol(
     client = WorkerRuntime(worker_settings(root, worker_repo_workspace_limit=2 if overflow else 1))
     client.initialize()
     pool = client.workspaces
-    default = pool.initialize()
+    pool.initialize()
+    default = pool.inventory()[0]
     await pool.provision("owner/repo")
     unrelated = None
     if overflow:
@@ -493,7 +498,7 @@ async def test_gateway_and_worker_cancel_over_duplex_protocol(
         assert claimed.id == other_job.id
         unrelated = WorkspaceBinding(repository="owner/repo", flow_id=other.id, workspace=claimed.workspace,
                                      generation=claimed.generation)
-        other_path = (await pool.claim(unrelated, base_branch="main", remote="origin", push_token=None)).path
+        other_path = (await prepare_workspace(pool, unrelated)).path
         assert store.assignments.finish_assignment(other_job.id, "worker-1", "unrelated", JobState.DONE, "setup")
     sock, conn = queue_pair(conn_on_send=on_send)
     allocations = []
@@ -514,7 +519,7 @@ async def test_gateway_and_worker_cancel_over_duplex_protocol(
                             worker.result()
                         await asyncio.sleep(0.01)
                     binding = session.load().workspace
-                    path = pool.open_existing(binding).path
+                    path = (await pool.get(binding)).path
                     allocations.append((binding, path.stat().st_ino))
                     service.cancel(flow)
                     while not session.load().acknowledged:
@@ -527,13 +532,13 @@ async def test_gateway_and_worker_cancel_over_duplex_protocol(
                     assert store.stops.pending_for_worker("worker-1") == []
             previous = allocations[-1][0]
             replacement = previous.model_copy(update={"flow_id": flow.id + 1, "generation": previous.generation + 1})
-            reused = (await pool.claim(replacement, base_branch="main", remote="origin", push_token=None)).path
+            reused = (await prepare_workspace(pool, replacement)).path
             assert replacement.workspace == allocations[0][0].workspace == allocations[1][0].workspace
             assert replacement.generation > allocations[1][0].generation > allocations[0][0].generation
             assert reused.stat().st_ino == allocations[0][1] == allocations[1][1]
             assert (root / "repos/owner/repo/README.md").read_text() == "base\n"
             if unrelated is not None:
-                assert pool.open_existing(unrelated).path == other_path
+                assert (await pool.get(unrelated)).path == other_path
     finally:
         await asyncio.gather(*(execution.shutdown() for execution in client.executions.values()))
 
@@ -791,7 +796,7 @@ async def test_stop_without_ack_reuses_workspace_and_reconnect_ack_preserves_new
         assert successor_dispatched.is_set()
         assert store.stops.pending_for_worker("worker-1") == []
         manifest = manifest_json(pool)
-        writer = pool.open_existing(next_state.load().workspace).path / "writer"
+        writer = (await pool.get(next_state.load().workspace)).path / "writer"
         assert writer.read_text() == str(flows[1].id)
         assert store.flows.get_flow(flows[0].id).state is FlowState.ARCHIVED
     try:

@@ -8,7 +8,7 @@
 
 ## Unreleased
 
-- Worker 统一按接单时记录的仓库、Flow、位置和代次打开工作区。只有 INITIAL 可以准备目录，迟到的 ASK 和 CODING 不会跟随 Flow 切换目录。位置换代后，旧工作区对象无法再读取差异、配置 Git 或更改 Skill 链接。详见[工作区交接](docs/feature-walkthroughs/recovery.md#合并后如何回收工作区)。
+- Worker 按接单时记录的完整绑定交付工作区。清理中断后，同代 INITIAL 会重新清理并对齐仓库。若已记录基线，则只重试常驻 Skill 安装。已完成的工作区重连时保留编辑和原快照。位置换代后旧对象失效。参见[工作区交接和旧版兼容说明](docs/feature-walkthroughs/recovery.md#合并后如何回收工作区)。
 
 - 控制端与 Worker 需一起[升级至协议 v53](docs/operations/upgrade.md)。移除旧工作区归档任务及其恢复和重试。PR 合并后，控制端记录合并通知，通过 `worker.stop` 确认原执行停止。会话归档继续独立派发，历史清理回执仍可读取。
 

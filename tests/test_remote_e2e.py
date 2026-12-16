@@ -347,13 +347,13 @@ async def test_clearing_skills_during_token_issuance_discards_the_queued_source(
 
     monkeypatch.setattr(github, "repository_read_token", read_token)
     received = []
-    sync = worker.workspaces.skills.sync
+    sync = worker.skills.sync
 
     def record_sync(source):
         received.append(source)
         return sync(source)
 
-    monkeypatch.setattr(worker.workspaces.skills, "sync", record_sync)
+    monkeypatch.setattr(worker.skills, "sync", record_sync)
     async with remote_connection(server, worker):
         await asyncio.wait_for(issuing.wait(), 5)
         settings.set_value(TextSetting.SKILL_REPOSITORY, None, expected="owner/skills")
@@ -435,8 +435,8 @@ async def test_control_gateway_and_worker_client_complete_one_remote_job(store, 
         assert not refreshed.exists()
         settings.set_value(TextSetting.SKILL_REPOSITORY, None, expected="owner/skills")
         subject.request_skill_sync()
-        await wait_until(lambda: worker.workspaces.skills.repository is None)
-        await required(worker.workspaces.skills.pending)
+        await wait_until(lambda: worker.skills.repository is None)
+        await required(worker.skills.pending)
         assert linked.read_text() == original
         assert (newest / "style/SKILL.md").read_text() == published.read_text()
 
@@ -588,7 +588,7 @@ async def test_install_uses_local_skills_and_sync_retains_the_last_snapshot(tmp_
     workspace = tmp_path / "project"
     links = workspace / ".agents/skills"
     links.mkdir(parents=True)
-    cache = skill.SkillSnapshots(tmp_path, lambda: tmp_path, lambda: [workspace])
+    cache = skill.SkillService(tmp_path, lambda: tmp_path, lambda: [workspace])
     source = SkillRepositorySource(repository="owner/skills", token=SecretStr("read"))
     await cache.sync(source)
     unrelated = tmp_path / "skill-repositories" / ("0" * 40)
@@ -598,7 +598,7 @@ async def test_install_uses_local_skills_and_sync_retains_the_last_snapshot(tmp_
     _git("commit", "-am", "B", cwd=skill_repository)
 
     # A cold worker with a warm disk can start selection while the publisher is unreachable.
-    cache = skill.SkillSnapshots(tmp_path, lambda: tmp_path, lambda: [workspace])
+    cache = skill.SkillService(tmp_path, lambda: tmp_path, lambda: [workspace])
     resume = asyncio.Event()
     clone = skill.clone_skills
 
@@ -619,7 +619,7 @@ async def test_install_uses_local_skills_and_sync_retains_the_last_snapshot(tmp_
     # Restart through an alias of the parent (e.g. /var vs /private/var on macOS).
     alias = tmp_path / "worker-path-alias"
     alias.symlink_to(tmp_path, target_is_directory=True)
-    cache = skill.SkillSnapshots(tmp_path, lambda: alias, lambda: [alias / workspace.name])
+    cache = skill.SkillService(tmp_path, lambda: alias, lambda: [alias / workspace.name])
     await cache.sync(source)
     # Persisted slot pin keeps A alive across restarts and syncs even without symlinks yet.
     assert a.is_dir()
@@ -649,7 +649,7 @@ async def test_install_uses_local_skills_and_sync_retains_the_last_snapshot(tmp_
 async def test_first_new_assignment_without_a_source_ignores_previous_connection_skills(remote_flow, skill_repository):
     flow, server, _, worker, agent = remote_flow
     # The worker still has the old source, but the controller has none configured on this connection.
-    await worker.workspaces.skills.sync(SkillRepositorySource(repository="owner/skills", token=SecretStr("read")))
+    await worker.skills.sync(SkillRepositorySource(repository="owner/skills", token=SecretStr("read")))
     async with remote_connection(server, worker):
         await wait_until(lambda: bool(agent.started))
         (_, workspace), = agent.started
@@ -722,16 +722,16 @@ async def test_skill_selection_uses_utility_model_independently_of_coding_model(
 async def test_workspace_failure_retries_initialization_before_coding(store, remote_flow, monkeypatch):
     # A failed checkout must not start ask or coding; retry can reuse the reserved slot.
     flow, server, _, worker, agent = remote_flow
-    claim = worker.workspaces.claim
+    get = worker.workspaces.get
     with monkeypatch.context() as patch:
-        patch.setattr(worker.workspaces, "claim", AsyncMock(side_effect=OSError("checkout failed")))
+        patch.setattr(worker.workspaces, "get", AsyncMock(side_effect=OSError("checkout failed")))
         async with remote_connection(server, worker):
             await wait_until(lambda: store.flows.get_flow(flow.id).state is FlowState.BLOCKED)
             initial, = store.jobs.list_jobs(flow.id)
             assert initial.state is JobState.FAILED
             assert not agent.started
             await wait_until(lambda: worker.executions[flow.id].state.load().acknowledged)
-            patch.setattr(worker.workspaces, "claim", claim)
+            patch.setattr(worker.workspaces, "get", get)
             assert server.service.retry(store.flows.get_flow(flow.id))
             await wait_until(lambda: store.flows.get_flow(flow.id).state is FlowState.REVIEW)
             jobs = store.jobs.list_jobs(flow.id)
@@ -762,7 +762,7 @@ async def test_relocated_worker_recovers_unacknowledged_result(store, service, r
     record = worker.executions[flow.id].state.load()
     assert record.result_digest and not record.acknowledged
     binding = record.workspace
-    (worker.workspaces.open_existing(binding).path / "local.txt").write_text("pending edits")
+    ((await worker.workspaces.get(binding)).path / "local.txt").write_text("pending edits")
     inventory = worker.workspaces.inventory()
     worker.root_lock.release()
     root = shutil.copytree(worker.settings.worker_root, tmp_path / "restored", symlinks=True)
@@ -778,7 +778,7 @@ async def test_relocated_worker_recovers_unacknowledged_result(store, service, r
             assert state.load().result_digest == record.result_digest
             assert len(agent.started) == 1
             assert state.load().workspace == binding
-            checkout = restored.workspaces.open_existing(binding).path
+            checkout = (await restored.workspaces.get(binding)).path
             assert (checkout / "local.txt").read_text() == "pending edits"
             (checkout / "local.txt").unlink()
             resume = AsyncMock(wraps=agent.resume)

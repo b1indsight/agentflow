@@ -1,8 +1,23 @@
 """Read persisted values for assertions about recovery and unrelated state."""
 
+from app.domain.models import PushCapability, WorkspaceBinding
 from app.worker.state.database import KeyValue
 from app.worker.state.execution import ExecutionState
-from app.worker.workspace.workspaces import RepositoryWorkspaces
+from app.worker.workspace.skill import SkillService
+from app.worker.workspace.workspaces import RepositoryWorkspaces, Workspace, initial_checkout
+
+
+async def prepare_workspace(
+    pool: RepositoryWorkspaces, binding: WorkspaceBinding, *,
+    base_branch: str = "main", remote: str = "origin", push_token: PushCapability | None = None,
+    skills: SkillService | None = None,
+) -> Workspace:
+    """Run the manager lookup with an INITIAL task's authority."""
+    with initial_checkout(
+        pool, lambda: binding, base_branch=base_branch, remote=remote,
+        push_token=push_token, skills=skills or SkillService.for_pool(pool),
+    ):
+        return await pool.get(binding)
 
 
 def journal_json(state: ExecutionState) -> str:
