@@ -185,7 +185,6 @@ class FlowExecution(BaseModel):
     workspace: str
     generation: int = Field(gt=0)
     bound_at: datetime = Field(default_factory=utcnow)
-    recovery_deadline: datetime | None = None
     released_at: datetime | None = None
 
 
@@ -359,7 +358,6 @@ class WorkerView(BaseModel):
     last_error: str | None = None
     connection_epoch: str | None = None
     lease_expires_at: datetime | None = None
-    recovery_deadline: datetime | None = None
     last_disconnect_reason: str | None = None
 
 

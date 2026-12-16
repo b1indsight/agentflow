@@ -584,7 +584,7 @@ def test_result_inbox_deduplicates_and_rejects_conflicting_payloads(store: Store
     )
 
 
-def test_startup_preserves_assignments_for_lease_recovery(store: Store) -> None:
+def test_startup_preserves_assignments_for_lease_recovery(store: Store, service) -> None:
     register_worker(store, "worker-1", repo="owner/unstarted")
     register_worker(store, "worker-2", repo="owner/started")
     unstarted_flow = store.flows.create_flow("owner/unstarted", 1, installation_id=None)
@@ -610,6 +610,10 @@ def test_startup_preserves_assignments_for_lease_recovery(store: Store) -> None:
     assert recovered_started is not None
     assert recovered_started.state is JobState.RUNNING
     assert recovered_started.recovery_deadline is not None
+    worker = next(w for w in service.list_workers() if w.worker_id == "worker-2")
+    (binding,) = worker.executions
+    assert "recovery_deadline" not in worker.model_dump()
+    assert "recovery_deadline" not in binding.model_dump()
     assert recovered_flow is not None
     assert recovered_flow.state is FlowState.RUNNING
 
@@ -692,14 +696,13 @@ def test_idle_flow_binding_is_not_released_by_recovery_timeout(
         )
         report_settled(store, job.id, epoch="epoch-a")
 
-        store.workers.worker_disconnected("worker-a", "lost", "epoch-a")
         execution = store.flows.get_flow_execution(flow.id)
-        assert execution is not None
-        assert execution.recovery_deadline == now + timedelta(seconds=30)
+        assert execution is not None and execution.released_at is None
 
+        store.workers.worker_disconnected("worker-a", "lost", "epoch-a")
         now += timedelta(seconds=31)
         assert store.assignments.sweep_expired_assignments() == (0, 0)
-        assert store.flows.get_flow_execution(flow.id).released_at is None  # type: ignore[union-attr]
+        assert store.flows.get_flow_execution(flow.id) == execution
     finally:
         store.close()
 

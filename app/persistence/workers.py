@@ -244,17 +244,11 @@ class WorkerStore(Repository):
 def _fence_recovery(
     tx: Database, deadline: datetime, now: datetime, worker_id: str | None = None,
 ) -> None:
-    """Requeue unstarted/inference work and stamp recovery deadlines on surviving coding executions."""
+    """Requeue unstarted/inference work and set recovery deadlines on jobs that may have run."""
     SessionArchiveStore(tx).requeue_disconnected(worker_id)
     InferenceStore(tx).recover_inference(worker_id)
-    worker_filter = " AND worker_id=%s" if worker_id is not None else ""
     assigned_filter = " AND assigned_worker_id=%s" if worker_id is not None else ""
     extra = (worker_id,) if worker_id is not None else ()
-    tx.exec(
-        "UPDATE flow_executions SET recovery_deadline=COALESCE(recovery_deadline,%s)"
-        f" WHERE released_at IS NULL{worker_filter}",
-        (deadline, *extra),
-    )
     tx.exec(
         "UPDATE jobs SET recovery_deadline=COALESCE(recovery_deadline,%s), updated_at=%s"
         " WHERE kind<>'inference' AND state=%s AND " + MAY_HAVE_EXECUTED_SQL + assigned_filter,

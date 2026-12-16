@@ -225,7 +225,7 @@ class AssignmentStore(Repository):
                 "INSERT INTO flow_executions(flow_id,worker_id,workspace,generation,bound_at,repo_identity)"
                 " VALUES (%s,%s,%s,%s,%s,'') ON CONFLICT(flow_id) DO UPDATE SET"
                 " worker_id=EXCLUDED.worker_id,workspace=EXCLUDED.workspace,generation=EXCLUDED.generation,"
-                " bound_at=EXCLUDED.bound_at,recovery_deadline=NULL,released_at=NULL"
+                " bound_at=EXCLUDED.bound_at,released_at=NULL"
                 " WHERE flow_executions.released_at IS NOT NULL RETURNING flow_id",
                 (row["flow_id"], worker_id, row["workspace"], row["generation"], now),
             ):
