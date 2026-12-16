@@ -137,6 +137,10 @@ def validate_worker_environment(
         )
 
 
+class WorkerStartupError(RuntimeError):
+    """Identity or local startup failed and reconnecting would just repeat the error."""
+
+
 class WorkerRootLock:
     """Prevent two worker processes from mutating the same workspace root."""
 
@@ -146,7 +150,7 @@ class WorkerRootLock:
         self._require_identity = require_identity
         self._handle: IO[str] | None = None
 
-    def acquire(self) -> None:
+    def acquire(self, *, defer_identity: bool = False) -> None:
         if self._handle is not None:
             return
         self.worker_root.mkdir(parents=True, exist_ok=True)
@@ -156,26 +160,31 @@ class WorkerRootLock:
         except BlockingIOError as exc:
             handle.close()
             raise RuntimeError(f"worker root already in use: {self.worker_root}") from exc
-        try:
-            if self._require_identity or self.worker_id is not None:
-                identity = KeyValue(self.worker_root, WORKER_ID)
-                recorded = identity.get()
-                if recorded is None:
-                    if self.worker_id is None:
-                        raise RuntimeError(f"set AGENTFLOW_WORKER_ID on first startup for {self.worker_root}")
-                    identity.set(self.worker_id)
-                elif not recorded.strip():
-                    raise RuntimeError(f"empty worker identity in {self.worker_root}")
-                elif self.worker_id is None:
-                    self.worker_id = recorded.strip()
-                elif recorded.strip() != self.worker_id:
-                    raise RuntimeError(
-                        f"worker root belongs to {recorded.strip()}, not {self.worker_id}: {self.worker_root}"
-                    )
-        except BaseException:
-            handle.close()
-            raise
         self._handle = handle
+        if not defer_identity and (self._require_identity or self.worker_id is not None):
+            try:
+                self.bind(self.worker_id)
+            except BaseException:
+                self.release()
+                raise
+
+    def bind(self, worker_id: str | None) -> None:
+        """Check the configured and persisted identities before initializing a new root."""
+        if self.worker_id is not None and self.worker_id != worker_id:
+            raise WorkerStartupError("authenticated worker ID does not match the configured identity")
+        identity = KeyValue(self.worker_root, WORKER_ID)
+        recorded = identity.get()
+        if recorded is None:
+            if worker_id is None:
+                raise WorkerStartupError(f"set AGENTFLOW_WORKER_ID on first startup for {self.worker_root}")
+            identity.set(worker_id)
+            self.worker_id = worker_id
+        elif not recorded.strip():
+            raise WorkerStartupError(f"empty worker identity in {self.worker_root}")
+        elif worker_id is not None and recorded.strip() != worker_id:
+            raise WorkerStartupError(f"worker root belongs to {recorded.strip()}, not {worker_id}: {self.worker_root}")
+        else:
+            self.worker_id = recorded.strip()
 
     def release(self) -> None:
         if self._handle is None:
@@ -589,17 +598,26 @@ class WorkerRuntime:
                         max_size=16 * 1024 * 1024,
                         additional_headers={
                             "Authorization": f"Bearer {settings.worker_token.get_secret_value()}",
-                            "X-FlowTool-Worker-ID": self.worker_id,
                         },
                     ) as connection:
                         if self._shutdown_requested.is_set():
                             break
+                        response = connection.response
+                        ids = response.headers.get_all("X-FlowTool-Worker-ID") if response else []
+                        if len(ids) != 1 or not ids[0].strip():
+                            raise WorkerStartupError("missing or ambiguous worker ID in WebSocket handshake")
+                        try:
+                            self.root_lock.bind(ids[0])
+                        except WorkerStartupError:
+                            raise
+                        except Exception as error:
+                            raise WorkerStartupError("cannot load worker identity") from error
                         delay = settings.reconnect_min_backoff
                         self._connection_task = asyncio.create_task(
                             self._serve_connection(WebSocketTransport(connection))
                         )
                         await self._connection_task
-                except asyncio.CancelledError:
+                except (asyncio.CancelledError, WorkerStartupError):
                     raise
                 except Exception as error:  # noqa: BLE001 — reconnect after protocol/transport loss.
                     jitter = random.uniform(
@@ -618,7 +636,11 @@ class WorkerRuntime:
                 self._connection_task = None
 
     async def _serve_connection(self, transport: Transport) -> None:
-        self.initialize()
+        try:
+            self.initialize()
+        except Exception as error:
+            # Retrying a broken local journal as a network failure can hide startup errors indefinitely.
+            raise WorkerStartupError("cannot initialize worker root") from error
         session = Session[ServerMessageUnion, WorkerMessageUnion](
             transport,
             parse=parse_server_input,
@@ -661,12 +683,8 @@ class WorkerRuntime:
         health_task = None
         use_root = transport is None or self.settings.execute or self.settings.worker_id is None
         if use_root:
-            self.root_lock.acquire()
-            try:
-                self.initialize()
-            except BaseException:
-                self.root_lock.release()
-                raise
+            # A standalone worker learns its identity only from the authenticated handshake.
+            self.root_lock.acquire(defer_identity=transport is None and self.settings.serve_ws_url is not None)
         if self.settings.worker_status_path:
             health_task = asyncio.create_task(self._report_health())
         communication = asyncio.create_task(self._run_connections(transport))

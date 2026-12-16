@@ -33,7 +33,9 @@ GitHub 的通知 ──┐                          ┌── PostgreSQL：任�
 
 ### 一条连接如何成为可用的工作端
 
-工作端拨号后，控制端的 WebSocket 入口先把连接交给 [`serve_worker`](../../app/controler/http/api.py#L253-L259) 验证身份。通过后，[`ServerRuntime.serve_worker_session(worker_id, register, session)`](../../app/controler/runtime.py#L146-L180) 才接手：`worker_id` 标识机器，`register` 是它报告的能力，`session` 是本次连接，三者不可互换。运行时把处理执行消息与文件消息的回调装到这条连接上，再调用 `Gateway.serve`。因此能连通网络，并不自动获得领取工作或查询文件的权限。
+[控制端 CLI](../../app/cli.py) 通过 [WorkerStore](../../app/persistence/workers.py) 签发随机 token。PostgreSQL 的 `worker_identities` 每个身份一行，保存 ID、名称和 token 摘要。调度只读已注册的 `workers` 与工作区记录。名称只供列表和控制台展示，签发本身不会增加可执行容量。
+
+工作端拨号后，控制端的 WebSocket 入口先把连接交给 [`serve_worker`](../../app/controler/http/api.py#L263-L268) 查库验证 Bearer token。握手响应返回 `X-FlowTool-Worker-ID`。[工作端](../../app/worker/runtime.py) 在根目录锁内绑定或核对身份，再发送匹配的 `Register`。通过后，[`ServerRuntime.serve_worker_session(worker_id, register, session)`](../../app/controler/runtime.py#L157-L186) 才接手：`worker_id` 标识机器，`register` 是它报告的能力，`session` 是本次连接，三者不可互换。运行时把处理执行消息与文件消息的回调装到这条连接上，再调用 `Gateway.serve`。因此能连通网络，并不自动获得领取工作或查询文件的权限。
 
 同一台机器重连时会遇到一个实际问题：旧连接可能尚未关闭。[`Gateway.register`](../../app/communication/gateway.py#L104-L142) 先保留新连接的位置，等待前一条连接关闭，再检查新连接是否仍是当前连接。只在条件满足时，调用方才拿到可用的登记对象。接下来 [`ServerCallbacks.on_published`](../../app/controler/workers/callbacks.py#L202-L208) 把工作端能力与本次连接代次登记到存储。**替换连接只改变消息往哪里送**；是否有权继续某个 Job，还要对照工作区、Job 和原分配凭据。
 

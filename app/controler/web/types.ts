@@ -28,6 +28,7 @@ export interface UsageSnapshot {
 }
 
 export interface WorkerAgent {
+  name: string;
   worker_id: string;
   coding_agent: CodingAgent;
   allowed_coding_agents: CodingAgent[];

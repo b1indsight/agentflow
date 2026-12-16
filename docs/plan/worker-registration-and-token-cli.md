@@ -40,3 +40,8 @@ uv run agentflow worker
 - 用名称当主键或把旧 ID 全量改成 UUID，会牵动本地日志和[既有工作区归属](../architecture/worker-storage.md)。保留文本主键可兼容历史 ID，所有新登记统一生成 UUID。
 
 ## 2. PR 变更时间线
+
+### 001 · 已实现登记、登录和旧身份导入
+
+- [验收入口](../feature-walkthroughs/README.md)覆盖按名签发、省略名称、同名隔离与原目录重连。旧部署按[升级步骤](../operations/upgrade.md#导入原有-worker)先导入再切换。
+- 按[初始方案](#跨模块接口与行为)分离身份与工作区。CLI 在原列表末尾追加 NAME，保留原状态列顺序，控制台按名称和 ID 显示。[连接架构](../architecture/overview.md#一条连接如何成为可用的工作端)记录了握手边界。

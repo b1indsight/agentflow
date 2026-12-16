@@ -35,11 +35,8 @@ cat > "$smoke_root/serve.env" <<'ENV'
 AGENTFLOW_DATABASE_URL=postgresql://agentflow:smoke-password@postgres:5432/agentflow
 AGENTFLOW_GITHUB_APP_ID=1
 AGENTFLOW_GITHUB_WEBHOOK_SECRET=smoke-only
-AGENTFLOW_WORKER_TOKENS={"worker-1":"smoke-worker"}
 ENV
 cat > "$smoke_root/worker.env" <<'ENV'
-AGENTFLOW_WORKER_ID=worker-1
-AGENTFLOW_WORKER_TOKEN=smoke-worker
 AGENTFLOW_TRUSTED_HOST_EXECUTION=false
 ENV
 "${compose[@]}" config --quiet
@@ -58,14 +55,17 @@ if docker run --rm --entrypoint amp "$AGENTFLOW_SERVE_IMAGE" --version >/dev/nul
   echo 'Serve image must not contain the Amp CLI' >&2
   exit 1
 fi
-"${compose[@]}" up -d postgres serve worker-gateway worker
+"${compose[@]}" up -d --wait postgres serve worker-gateway
+token=$("${compose[@]}" exec -T serve agentflow worker-token --name worker-1)
+printf 'AGENTFLOW_WORKER_TOKEN=%s\n' "$token" >> "$smoke_root/worker.env"
+"${compose[@]}" up -d worker
 # Read the full epoch from the isolated fixture DB, not truncated CLI output or
 # a persisted online row which can outlive its socket when serve disappears.
 wait_online_epoch() {
   local previous="$1" current attempt
   for attempt in $(seq 1 60); do
     current=$("${compose[@]}" exec -T postgres psql -U agentflow -d agentflow -Atc \
-      "SELECT connection_epoch FROM workers WHERE worker_id='worker-1' AND status='online'" 2>/dev/null) || current=''
+      "SELECT connection_epoch FROM workers WHERE repository IS NULL AND status='online' AND worker_id IN (SELECT worker_id FROM worker_identities)" 2>/dev/null) || current=''
     if [ -n "$current" ] && [ "$current" != "$previous" ]; then
       printf '%s\n' "$current"
       return 0

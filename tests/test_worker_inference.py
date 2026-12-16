@@ -382,7 +382,7 @@ async def test_network_worker_cannot_claim_local_priority_even_with_a_configured
     socket = Mock(headers={"x-flowtool-worker-id": LOCAL_BUB_WORKER_ID,
                            "authorization": "Bearer secret"}, close=AsyncMock(), accept=AsyncMock())
     serve = AsyncMock()
-    await serve_worker(socket, worker_tokens={LOCAL_BUB_WORKER_ID: "secret"}, serve=serve)
+    await serve_worker(socket, authenticate={"secret": LOCAL_BUB_WORKER_ID}.get, serve=serve)
     socket.close.assert_awaited_once_with(code=1008)
     assert not socket.accept.called and not serve.called
 

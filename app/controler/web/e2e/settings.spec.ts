@@ -263,12 +263,14 @@ for (const width of [1440, 390]) {
     const workers: WorkerAgent[] = [
       {
         worker_id: "worker-01",
+        name: "上海构建机",
         coding_agent: "codex",
         allowed_coding_agents: ["amp", "codex"],
         default_coding_agent: null,
       },
       {
         worker_id: "worker-02",
+        name: "worker-02",
         coding_agent: "codex",
         allowed_coding_agents: ["codex"],
         default_coding_agent: "agy",
@@ -292,7 +294,9 @@ for (const width of [1440, 390]) {
     });
     await page.goto("/console/#settings");
     const panel = page.getByRole("region", { name: "Worker 与编码后端" });
-    const choice = panel.getByRole("combobox", { name: "worker-01" });
+    const choice = panel.getByRole("combobox", {
+      name: "上海构建机 (worker-01)",
+    });
     const other = panel.getByRole("combobox", { name: "worker-02" });
     await expect(panel.getByRole("form", { name: "worker-01" })).toContainText(
       "授权后端：Amp、Codex",

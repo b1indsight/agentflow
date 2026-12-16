@@ -8,6 +8,8 @@
 
 ## Unreleased
 
+- 控制端新增 `agentflow worker-token [--name NAME]`。新 worker 凭 token 登录，自动取得 UUID。已有 v53 部署先用新版 CLI [导入旧凭据](docs/operations/upgrade.md#导入原有-worker)，再依次升级控制端和 worker。服务端不再读取 `AGENTFLOW_WORKER_TOKENS`。
+
 - 控制端与 Worker 需一起[升级至协议 v53](docs/operations/upgrade.md)。移除旧工作区归档任务及其恢复和重试。PR 合并后，控制端记录合并通知，通过 `worker.stop` 确认原执行停止。会话归档继续独立派发，历史清理回执仍可读取。
 
 - `WorkerView` 和 `FlowExecution` 不再返回 `recovery_deadline`。控制端只使用 Job 的恢复期限，保留数据库里的旧绑定列和历史值，无需迁移。详见[断线恢复](docs/feature-walkthroughs/recovery.md#场景一保留原工作端让它重新连接)。

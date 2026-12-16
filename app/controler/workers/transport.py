@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import hmac
+import asyncio
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
 from typing import Protocol
@@ -30,7 +30,7 @@ class WorkerSocket(Transport, Protocol):
     @property
     def headers(self) -> Mapping[str, str]: ...
 
-    async def accept(self) -> None: ...
+    async def accept(self, *, headers: list[tuple[bytes, bytes]]) -> None: ...
 
 
 class _SocketTransport:
@@ -54,21 +54,6 @@ class _SocketTransport:
             await self.socket.close(code)
 
 
-def _authenticated_identity(
-    headers: Mapping[str, str],
-    worker_tokens: Mapping[str, str],
-) -> str | None:
-    identity = headers.get("x-flowtool-worker-id", "")
-    authorization = headers.get("authorization", "")
-    if identity == LOCAL_BUB_WORKER_ID:
-        return None  # Local priority is reserved for the controller-owned in-process peer.
-    token = worker_tokens.get(identity)
-    if token is None:
-        return None
-    expected_authorization = f"Bearer {token}"
-    return identity if hmac.compare_digest(authorization, expected_authorization) else None
-
-
 def control_ack(message_id: str) -> ServerMessage:
     """Build a receipt-only message; it grants no connection or assignment authority."""
     return ServerMessage(
@@ -81,14 +66,17 @@ def control_ack(message_id: str) -> ServerMessage:
 async def serve_worker(
     socket: WorkerSocket,
     *,
-    worker_tokens: Mapping[str, str],
+    authenticate: Callable[[str], str | None],
     serve: Callable[
         [str, Register, Session[WorkerMessageUnion, ServerMessageUnion]], Awaitable[None]
     ],
 ) -> None:
     """Validate the actual first message, then transfer cleanup to the Runtime's driver."""
-    worker_id = _authenticated_identity(socket.headers, worker_tokens)
-    if worker_id is None:
+    scheme, _, token = socket.headers.get("authorization", "").partition(" ")
+    worker_id = await asyncio.to_thread(authenticate, token) if scheme == "Bearer" and token else None
+    # Legacy clients also assert an ID. Never grant the controller's in-process priority remotely.
+    claimed = socket.headers.get("x-flowtool-worker-id")
+    if not worker_id or worker_id == LOCAL_BUB_WORKER_ID or (claimed is not None and claimed != worker_id):
         await socket.close(code=1008)
         return
     session: Session[WorkerMessageUnion, ServerMessageUnion] | None = None
@@ -96,7 +84,7 @@ async def serve_worker(
     handed_off = False
     try:
         try:
-            await socket.accept()
+            await socket.accept(headers=[(b"x-flowtool-worker-id", worker_id.encode("ascii"))])
             # Authenticate the first protocol message before publishing a Session.
             register = parse_worker_message(await socket.receive_text())
             if not isinstance(register, Register) or register.worker_id != worker_id:

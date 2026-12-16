@@ -126,15 +126,9 @@ jobs:
     env:
       AGENTFLOW_DATABASE_URL: postgresql://agentflow:agentflow@127.0.0.1:5432/agentflow_test
       AGENTFLOW_TEST_DATABASE_URL: postgresql://agentflow:agentflow@127.0.0.1:5432/agentflow_test
-      AGENTFLOW_WORKER_ID: worker-1
-      AGENTFLOW_WORKER_TOKEN: ci-worker-secret
-      AGENTFLOW_WORKER_TOKENS: '{"worker-1":"ci-worker-secret","worker-2":"ci-worker-secret-2"}'
       # The process smoke makes no GitHub requests; these values exercise startup shape checks only.
       AGENTFLOW_GITHUB_APP_ID: "123"
       AGENTFLOW_GITHUB_PRIVATE_KEY_PATH: env.example
-      AGENTFLOW_SERVE_WS_URL: ws://127.0.0.1:8000/internal/workers/connect
-      AGENTFLOW_ALLOW_INSECURE_WORKER_WS: "true"
-      AGENTFLOW_WORKER_ROOT: /tmp/agentflow-ci-worker-1
 
     steps:
       - name: Check out repository
@@ -207,10 +201,15 @@ jobs:
             sleep 0.5
           done
           curl --fail --silent http://127.0.0.1:8000/healthz
-          uv run agentflow worker > /tmp/agentflow-worker-1.log 2>&1 &
+          export AGENTFLOW_SERVE_WS_URL=ws://127.0.0.1:8000/internal/workers/connect
+          export AGENTFLOW_ALLOW_INSECURE_WORKER_WS=true
+          token_a=$(uv run agentflow worker-token --name worker-1)
+          token_b=$(uv run agentflow worker-token)
+          AGENTFLOW_WORKER_TOKEN="$token_a" \
+            AGENTFLOW_WORKER_ROOT=/tmp/agentflow-ci-worker-1 \
+            uv run agentflow worker > /tmp/agentflow-worker-1.log 2>&1 &
           worker_pid_a=$!
-          AGENTFLOW_WORKER_ID=worker-2 \
-            AGENTFLOW_WORKER_TOKEN=ci-worker-secret-2 \
+          AGENTFLOW_WORKER_TOKEN="$token_b" \
             AGENTFLOW_WORKER_ROOT=/tmp/agentflow-ci-worker-2 \
             uv run agentflow worker > /tmp/agentflow-worker-2.log 2>&1 &
           worker_pid_b=$!

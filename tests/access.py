@@ -6,7 +6,6 @@ import time
 import httpx
 import jwt
 from cryptography.hazmat.primitives.asymmetric import rsa
-from pydantic import SecretStr
 
 from app.controler.access import OwnerAccess
 from app.controler.config import ServerSettings
@@ -20,7 +19,7 @@ class AccessIssuer:
         self.status = 200
         self.body: bytes | None = None
         self.settings = ServerSettings(
-            database_url="postgresql://localhost/test", worker_tokens={"worker": SecretStr("secret")},
+            database_url="postgresql://localhost/test",
             access_issuer="https://test.cloudflareaccess.com", access_audience="test-app",
             access_owner_email="owner@example.com",
         )

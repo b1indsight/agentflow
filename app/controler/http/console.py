@@ -277,7 +277,7 @@ async def update_settings(runtime: Runtime, body: UpdateSettingsRequest) -> Codi
 async def worker_agents(runtime: Runtime) -> WorkerAgentSettings:
     workers = await runtime.console.db(WorkerStore(runtime.database).list_workers)
     return WorkerAgentSettings(workers=[
-        WorkerAgentSetting(worker_id=w.worker_id, coding_agent=w.coding_agent,
+        WorkerAgentSetting(name=w.name, worker_id=w.worker_id, coding_agent=w.coding_agent,
                            allowed_coding_agents=w.allowed_coding_agents or [w.coding_agent],
                            default_coding_agent=w.default_coding_agent)
         for w in workers if w.execute and w.coding_agent is not None

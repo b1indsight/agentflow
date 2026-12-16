@@ -4,7 +4,6 @@ import asyncio
 import subprocess
 
 import pytest
-from pydantic import SecretStr
 from pydantic_core import SchemaValidator, core_schema
 
 from app.contracts.protocol.execution import (
@@ -65,7 +64,6 @@ async def apply_result(subject: JobCoordinator, job: Job, result: ExecutionResul
 def coordinator(store: Store, github: GitHubApp) -> CoordinatorFixture:
     settings = ServerSettings(
         database_url=store.database.database_url,
-        worker_tokens={"worker-1": SecretStr("worker-secret")},
         allowlist=["alice"],
         reviewers=["carol"],
         in_review_label="flow:in-review",

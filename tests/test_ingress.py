@@ -9,7 +9,6 @@ import httpx
 import pytest
 import pytest_asyncio
 from psycopg import OperationalError
-from pydantic import SecretStr
 
 from app.communication.gateway import Gateway
 from app.controler.config import ServerSettings
@@ -30,7 +29,6 @@ class WebhookRuntime(ServerRuntime):
     def __init__(self, router: EventRouter | None = None, settings: ServerSettings | None = None, store: Store | None = None) -> None:
         self.settings = settings or ServerSettings.model_construct(
             database_url="postgresql://localhost/test",
-            worker_tokens={"worker-1": SecretStr("worker-secret")},
             github_webhook_secret="webhook-secret",
         )
         self.settings.webhook_max_body_bytes = 25 * 1024 * 1024
@@ -39,7 +37,6 @@ class WebhookRuntime(ServerRuntime):
         self.metrics = Metrics()
         self.router = router
         self.gateway = Mock(spec=Gateway)
-        self.worker_tokens = {"worker-1": "worker-secret"}
         self.conversations = Mock(spec=ConversationService)
         self.tasks: list[asyncio.Task[None]] = []
         self.webhooks = Mock(spec=WebhookConsumer)
@@ -103,7 +100,6 @@ async def test_valid_signature_dispatches_webhook(
 ) -> None:
     settings = ServerSettings.model_construct(
         database_url="postgresql://localhost/test",
-        worker_tokens={"worker-1": SecretStr("worker-secret")},
         allowlist=["alice"],
         github_webhook_secret="webhook-secret",
         host="test",

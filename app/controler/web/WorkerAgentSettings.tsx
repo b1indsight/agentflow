@@ -6,6 +6,12 @@ import { Select } from "./components/ui/select";
 import { errorMessage, useAbortController } from "./hooks";
 import { agentLabels, type CodingAgent, type WorkerAgent } from "./types";
 
+function workerLabel(worker: WorkerAgent) {
+  return worker.name === worker.worker_id
+    ? worker.name
+    : `${worker.name} (${worker.worker_id})`;
+}
+
 /** Saves one stable worker ID at a time; explicit readback resolves conflicts or lost responses. */
 export function WorkerAgentSettings({ refresh }: { refresh: number }) {
   const id = useId();
@@ -51,7 +57,7 @@ export function WorkerAgentSettings({ refresh }: { refresh: number }) {
     writing.current = true;
     setBusy(true);
     setError("");
-    setNotice(`正在保存 ${worker.worker_id}…`);
+    setNotice(`正在保存 ${workerLabel(worker)}…`);
     try {
       const result = await workerAgentSettings(undefined, {
         worker_id: worker.worker_id,
@@ -64,13 +70,13 @@ export function WorkerAgentSettings({ refresh }: { refresh: number }) {
         next.delete(worker.worker_id);
         return next;
       });
-      setNotice(`${worker.worker_id} 的默认编码 Agent 已保存。`);
+      setNotice(`${workerLabel(worker)} 的默认编码 Agent 已保存。`);
     } catch (err) {
       setNotice("");
       const refused =
         err instanceof ApiError && err.status >= 400 && err.status < 500;
       setError(
-        `${worker.worker_id}：${refused ? `未保存（${err.message}）` : "保存结果未知"}。请重新读取并核对。`,
+        `${workerLabel(worker)}：${refused ? `未保存（${err.message}）` : "保存结果未知"}。请重新读取并核对。`,
       );
       setLocked(true);
     } finally {
@@ -106,14 +112,14 @@ export function WorkerAgentSettings({ refresh }: { refresh: number }) {
           <form
             className="settings-agent settings-worker"
             key={w.worker_id}
-            aria-label={w.worker_id}
+            aria-label={workerLabel(w)}
             onSubmit={(e) => {
               e.preventDefault();
               if (!unavailable && value !== saved) void save(w, value);
             }}
           >
             <div className="settings-field">
-              <label htmlFor={`${id}-${index}`}>{w.worker_id}</label>
+              <label htmlFor={`${id}-${index}`}>{workerLabel(w)}</label>
               <p className="settings-catalog-notice">
                 授权后端：{allowed.map((a) => agentLabels[a]).join("、")}
               </p>

@@ -498,6 +498,7 @@ class ControlService:
             workspaces = self.workers.list_workspaces(worker.worker_id)
             views.append(
                 WorkerView(
+                    name=worker.name,
                     worker_id=worker.worker_id,
                     draining=worker.draining,
                     status=worker.status,

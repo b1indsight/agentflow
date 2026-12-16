@@ -30,6 +30,7 @@ from app.persistence.schema import (
     DISPATCH_NOTIFY,
     REVIEW_BATCH_JOB_INDEX,
     SCHEMAS,
+    WORKER_IDENTITIES,
 )
 
 Row = dict[str, Any]
@@ -150,6 +151,8 @@ def _pending_schema_updates(connection: Connection[Row], relations: dict[str, st
         )
     require_worker_key(connection)
     updates = [ddl for column, ddl in COLUMN_ADDITIONS.items() if column not in columns]
+    if "worker_identities" not in tables:
+        updates.append(WORKER_IDENTITIES)
     if "ux_review_batch_job" not in relations:
         updates.append(REVIEW_BATCH_JOB_INDEX)
     if ("flows", "base_branch") not in columns or connection.execute(

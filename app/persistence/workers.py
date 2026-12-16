@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import hashlib
+import secrets
 from datetime import datetime
 from enum import StrEnum
+from uuid import uuid4
 
 from psycopg import sql
 from psycopg.types.json import Jsonb
 
-from app.domain.inference_models import InferenceCapability
+from app.domain.inference_models import LOCAL_BUB_WORKER_ID, InferenceCapability
 from app.domain.models import (
     AgentModelSettings,
     CodingBackend,
@@ -71,6 +74,16 @@ class SettingsStore(Repository):
         return row
 
 
+def _token_digest(token: str) -> bytes:
+    return hashlib.sha256(token.encode()).digest()
+
+
+class ListedWorker(WorkerRecord):
+    """A connected or historical worker with its display name resolved."""
+
+    name: str
+
+
 class WorkerStore(Repository):
     """Who is connected, what each worker can run, and which workspaces it reports.
 
@@ -78,6 +91,40 @@ class WorkerStore(Repository):
     work here: unknown inference attempts are recovered and possibly-executed jobs get
     a recovery deadline. Assignments themselves belong to the assignment store.
     """
+
+    def issue_token(self, name: str | None) -> str:
+        """Create an offline identity and return its only plaintext credential."""
+        worker_id = str(uuid4())
+        token = secrets.token_urlsafe(32)
+        self._db.exec(
+            "INSERT INTO worker_identities(worker_id, name, token_digest) VALUES (%s, %s, %s)",
+            (worker_id, name or worker_id, _token_digest(token)),
+        )
+        return token
+
+    def authenticate_worker(self, token: str) -> str | None:
+        """Resolve a bearer token independently of any client-supplied ID."""
+        return self._db.scalar(
+            "SELECT worker_id FROM worker_identities WHERE token_digest=%s",
+            (_token_digest(token),),
+        )
+
+    def import_credentials(self, credentials: dict[str, str]) -> None:
+        """Import legacy identities atomically, accepting only identical repeats."""
+        with self._db.transaction() as tx:
+            for worker_id, token in credentials.items():
+                if worker_id == LOCAL_BUB_WORKER_ID:
+                    raise ValueError("cannot import the controller's local worker")
+                digest = _token_digest(token)
+                inserted = tx.exec(
+                    "INSERT INTO worker_identities(worker_id, name, token_digest) VALUES (%s, %s, %s)"
+                    " ON CONFLICT DO NOTHING", (worker_id, worker_id, digest),
+                )
+                if not inserted and not tx.exists(
+                    "SELECT 1 FROM worker_identities WHERE worker_id=%s AND token_digest=%s",
+                    (worker_id, digest),
+                ):
+                    raise ValueError("worker ID or token conflicts with an existing identity")
 
     def worker_connected(
         self,
@@ -205,8 +252,12 @@ class WorkerStore(Repository):
             tx.exec("UPDATE workers SET status=%s,inference=NULL WHERE repository IS NULL", (WorkerStatus.OFFLINE,))
             _fence_recovery(tx, now + self._db.recovery_grace, now)
 
-    def list_workers(self) -> list[WorkerRecord]:
-        return self._db.all("SELECT * FROM workers WHERE repository IS NULL ORDER BY worker_id", model=WorkerRecord)
+    def list_workers(self) -> list[ListedWorker]:
+        return self._db.all(
+            "SELECT w.*, COALESCE(i.name, w.worker_id) AS name FROM workers w"
+            " LEFT JOIN worker_identities i USING (worker_id) WHERE w.repository IS NULL ORDER BY w.worker_id",
+            model=ListedWorker,
+        )
 
     def list_workspaces(self, worker_id: str) -> list[WorkerRecord]:
         """Project shared authority from the default row onto each concrete inventory row."""

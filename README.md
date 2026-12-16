@@ -15,7 +15,7 @@ AgentFlow 把 GitHub Issue 或一段任务描述交给 Codex 或 Amp。Worker �
    chmod 600 .env
    ```
 
-   编辑 `.env`，填写数据库连接、GitHub App 私钥路径、Webhook secret、可触发用户、审核人以及每个 Worker 的独立 ID/token。不要对外使用示例凭据。
+   编辑 `.env`，填写数据库连接、GitHub App 私钥路径、Webhook secret、可触发用户和审核人。不要对外使用示例凭据。
 
 2. **启动服务和控制台。** 按 [Cloudflare Access 接入说明](docs/deployment/access.md)为 `/console/` 和同源 `/api/` 配置同一 owner 策略；没有 Access 身份不能打开本地看板。在服务端执行：
 
@@ -24,7 +24,7 @@ AgentFlow 把 GitHub Issue 或一段任务描述交给 Codex 或 Amp。Worker �
    AGENTFLOW_HOST=127.0.0.1 uv run agentflow serve
    ```
 
-3. **连接编码 Worker。** 按[部署指南](docs/deployment/README.md)在专用账号、容器或 VM 中配置 Git、gh、Codex 或 Amp 及其认证，通过进程环境设置 Worker ID、token 和服务端 WebSocket 地址，再运行 `agentflow worker`。回到服务端执行 `uv run agentflow workers` 检查注册状态。**已连接只说明通信正常**；开启编码权限前，确保 Worker 读不到服务端 `.env`、数据库凭据或 GitHub App 私钥。
+3. **连接编码 Worker。** 在控制端执行 `uv run agentflow worker-token --name worker-1`，保存只显示一次的 token。省略 `--name` 时显示 UUID。已有部署先[导入旧身份](docs/operations/upgrade.md#导入原有-worker)。按[部署指南](docs/deployment/README.md)在专用账号、容器或 VM 中配置 Git、gh、Codex 或 Amp 及其认证，通过进程环境设置 `AGENTFLOW_WORKER_TOKEN`、固定的工作根目录和服务端 WebSocket 地址，再运行 `agentflow worker`。回到服务端执行 `uv run agentflow workers` 检查注册状态。**已连接只说明通信正常**；开启编码权限前，确保 Worker 读不到服务端 `.env`、数据库凭据或 GitHub App 私钥。
 
 ## 创建第一个 Flow
 

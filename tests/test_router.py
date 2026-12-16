@@ -1,6 +1,5 @@
 
 import pytest
-from pydantic import SecretStr
 
 from app.controler.config import ServerSettings
 from app.controler.events.router import EventRouter
@@ -17,7 +16,6 @@ from tests.workspace_fixtures import register_worker
 def router(store: Store, monkeypatch) -> EventRouter:
     settings = ServerSettings.model_construct(
         database_url="postgresql://localhost/test",
-        worker_tokens={"worker-1": SecretStr("worker-secret")},
         allowlist=["alice"],
         trigger_label="flow",
         settle_seconds=75.0,
