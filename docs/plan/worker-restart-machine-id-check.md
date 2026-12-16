@@ -114,3 +114,7 @@ Worker 将进程信息写入[本地键值表](../architecture/worker-storage.md)
 ### 006 整机重启后直接确认停止
 
 005 将启动 ID 变化和 PID 命名空间变化都视为无法核实，导致整机重启后重复断联。现在[退出检查](../../app/worker/agents/process_identity.py)识别到不同的有效启动 ID 时直接确认原进程组已退出。[整机重启测试](../../tests/test_stop_protocol.py#L295)验证 Worker 跳过新系统中的进程查询并完成停止确认。仅 PID 命名空间变化或缺少进程记录时仍待核实。跨主机恢复沿用[先停旧实例的迁移流程](../feature-walkthroughs/recovery.md#同一-worker-id-迁移到新目录)。
+
+### 007 移除系统启动 ID 判断，取代 006
+
+整机重启和只重启 Worker 统一走[本地进程组检查](../../app/worker/agents/process_identity.py)。Worker 只记录 PID、进程组 ID 和进程启动时间，忽略旧记录的 `scope`。找不到进程组或确认组长 PID 已复用时返回停止成功。缺少 PID 或查询权限不足时仍待核实。[兼容性测试](../../tests/test_stop_protocol.py#L298)验证新旧记录都能完成停止确认。

@@ -1,9 +1,10 @@
 import asyncio
+import json
 import os
 import signal
 import sys
 from types import SimpleNamespace
-from uuid import uuid4
+from unittest.mock import Mock
 
 import psycopg
 import pytest
@@ -267,7 +268,9 @@ async def test_restarted_worker_confirms_stop_only_after_agent_exit(tmp_path):
         async with asyncio.timeout(5):
             while not evidence.get():
                 await asyncio.sleep(0.01)
-        assert process_identity.AgentProcess.model_validate_json(evidence.get()).pid == pid
+        saved = json.loads(evidence.get())
+        assert set(saved) == {"pid", "pgid", "started_at"}
+        assert saved["pid"] == pid
         owner = WorkerExecution(worker_id="w", executor=SimpleNamespace(), state=journal)
         with pytest.raises(WorkerProtocolError, match="ownership is unknown"):
             await owner.stop(request)
@@ -291,18 +294,20 @@ async def test_restarted_worker_confirms_stop_only_after_agent_exit(tmp_path):
         await original.shutdown()
 
 
-@pytest.mark.parametrize("namespace", ["", "/pid:[42]"])
-async def test_stop_after_system_reboot(tmp_path, monkeypatch, namespace):
-    # Numeric process IDs can already belong to unrelated processes in the new boot.
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_stop_after_restart_with_missing_process_group(tmp_path, monkeypatch, legacy):
+    # Older workers also saved a scope. Both formats must use the local process probe.
     journal = ExecutionState(tmp_path, 1)
     journal.record_received(assignment())
     journal.record_started()
     nonce = journal.load().execution_nonce
-    original = process_identity.AgentProcess(pid=123, pgid=123, started_at="100", scope=f"{uuid4()}{namespace}")
-    process_identity.process_key(tmp_path, nonce).set(original.model_dump_json())
-    current = f"{uuid4()}{namespace}"
-    monkeypatch.setattr(process_identity, "_scope", lambda: current)
-    monkeypatch.setattr(os, "killpg", lambda *_: pytest.fail("must not probe a new boot's process group"))
+    record = {"pid": 123, "pgid": 123, "started_at": "100"}
+    if legacy:
+        record["scope"] = "obsolete"
+    process_identity.process_key(tmp_path, nonce).set(json.dumps(record))
+
+    probe = Mock(side_effect=ProcessLookupError)
+    monkeypatch.setattr(os, "killpg", probe)
 
     client = await worker_runtime(
         worker_token="secret",
@@ -311,25 +316,21 @@ async def test_stop_after_system_reboot(tmp_path, monkeypatch, namespace):
     request = StopFence(job_id=1, flow_id=1, assignment_token="token", request_id="stop")
     with pytest.raises(ConnectionError, match="script complete"):
         await run_worker(client, _ack_connection(request))
+    probe.assert_called_once_with(123, 0)
     assert journal.load().stopped.execution_nonce == nonce
     assert journal.load().acknowledged
 
 
-@pytest.mark.parametrize("case", ["surviving_child", "reused_pid", "permission_denied", "other_namespace", "invalid"])
+@pytest.mark.parametrize("case", ["surviving_child", "reused_pid", "permission_denied"])
 def test_stop_probe_distinguishes_process_group_and_pid_reuse(tmp_path, monkeypatch, case):
     # A surviving child keeps the original PGID even after the leader disappears.
-    boot = uuid4()
-    original = process_identity.AgentProcess(pid=123, pgid=123, started_at="100", scope=f"{boot}/pid:[42]")
+    original = process_identity.AgentProcess(pid=123, pgid=123, started_at="100")
     process_identity.process_key(tmp_path, "execution").set(original.model_dump_json())
-    current = {"other_namespace": f"{boot}/pid:[43]", "invalid": "unknown"}.get(case, original.scope)
-    monkeypatch.setattr(process_identity, "_scope", lambda: current)
 
     def probe(group, sig):
         assert (group, sig) == (original.pgid, 0)
         if case == "permission_denied":
             raise PermissionError
-        if case in {"other_namespace", "invalid"}:
-            pytest.fail("must not inspect another namespace's group locally")
 
     def started_at(pid):
         assert pid == original.pid
@@ -346,7 +347,7 @@ def test_stop_probe_distinguishes_process_group_and_pid_reuse(tmp_path, monkeypa
 async def test_next_agent_launch_invalidates_previous_exit_before_spawn(tmp_path, monkeypatch):
     # A retry can lose the worker just after spawning, before its new PID is saved.
     evidence = process_identity.process_key(tmp_path, "execution")
-    previous = process_identity.AgentProcess(pid=123, pgid=123, started_at="100", scope="local")
+    previous = process_identity.AgentProcess(pid=123, pgid=123, started_at="100")
     evidence.set(previous.model_dump_json())
 
     async def interrupted_spawn(*args, **kwargs):
