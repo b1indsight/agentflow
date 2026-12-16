@@ -8,7 +8,7 @@
 
 ## Unreleased
 
-- Worker 重启后通过本地进程组确认停止，找不到原进程组即可返回停止成功。缺少进程信息的历史任务仍待核实。详见[停止确认](docs/operations/cancel-drain.md#停止确认)。
+- Worker 重启后通过本地进程组确认停止，找不到原进程组或无权向该组发送信号时返回停止成功。缺少进程信息的历史任务仍待核实。详见[停止确认](docs/operations/cancel-drain.md#停止确认)。
 
 - 旧 worker 停机后，新进程可用相同 `worker_id` 从完整的根目录副本恢复工作区和执行记录。路径、设备号或 inode 变化不再阻止启动。迁移前请[核对副本和外部引用](docs/feature-walkthroughs/recovery.md#同一-worker-id-迁移到新目录)。
 

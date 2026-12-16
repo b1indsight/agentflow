@@ -47,7 +47,7 @@ def capture_process(pid: int) -> AgentProcess | None:
 
 
 def agent_exited(root: Path, nonce: str) -> bool:
-    """Confirm local exit without signalling a process that may have reused the PID."""
+    """Decide whether a restarted worker can acknowledge the agent stop."""
     raw = process_key(root, nonce).get()
     if not raw:
         return False
@@ -57,7 +57,8 @@ def agent_exited(root: Path, nonce: str) -> bool:
             return False
         try:
             os.killpg(original.pgid, 0)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
+            # Treat a group we cannot signal as outside this worker's ownership.
             return True
         # A group can outlive its leader. Only a new leader with the same PID proves
         # the old group has disappeared and the kernel has reused its number.

@@ -118,3 +118,7 @@ Worker 将进程信息写入[本地键值表](../architecture/worker-storage.md)
 ### 007 移除系统启动 ID 判断，取代 006
 
 整机重启和只重启 Worker 统一走[本地进程组检查](../../app/worker/agents/process_identity.py)。Worker 只记录 PID、进程组 ID 和进程启动时间，忽略旧记录的 `scope`。找不到进程组或确认组长 PID 已复用时返回停止成功。缺少 PID 或查询权限不足时仍待核实。[兼容性测试](../../tests/test_stop_protocol.py#L298)验证新旧记录都能完成停止确认。
+
+### 008 进程组探测被拒绝时确认停止
+
+调整 007 的权限处理。重启后，若 `os.killpg(pgid, 0)` 抛出 `PermissionError`，Worker 按无法管理该进程组处理，沿用原停止回执流程。缺少 PID、探测成功后读不到进程启动时间等情况仍待核实。[停止协议测试](../../tests/test_stop_protocol.py#L299)覆盖新旧记录的停止确认和读取启动时间被拒绝的情况。

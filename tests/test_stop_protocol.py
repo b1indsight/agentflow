@@ -295,7 +295,8 @@ async def test_restarted_worker_confirms_stop_only_after_agent_exit(tmp_path):
 
 
 @pytest.mark.parametrize("legacy", [False, True])
-async def test_stop_after_restart_with_missing_process_group(tmp_path, monkeypatch, legacy):
+@pytest.mark.parametrize("probe_error", [ProcessLookupError, PermissionError])
+async def test_stop_after_restart_with_missing_or_inaccessible_group(tmp_path, monkeypatch, legacy, probe_error):
     # Older workers also saved a scope. Both formats must use the local process probe.
     journal = ExecutionState(tmp_path, 1)
     journal.record_received(assignment())
@@ -306,7 +307,7 @@ async def test_stop_after_restart_with_missing_process_group(tmp_path, monkeypat
         record["scope"] = "obsolete"
     process_identity.process_key(tmp_path, nonce).set(json.dumps(record))
 
-    probe = Mock(side_effect=ProcessLookupError)
+    probe = Mock(side_effect=probe_error)
     monkeypatch.setattr(os, "killpg", probe)
 
     client = await worker_runtime(
@@ -321,7 +322,7 @@ async def test_stop_after_restart_with_missing_process_group(tmp_path, monkeypat
     assert journal.load().acknowledged
 
 
-@pytest.mark.parametrize("case", ["surviving_child", "reused_pid", "permission_denied"])
+@pytest.mark.parametrize("case", ["surviving_child", "reused_pid", "start_time_denied"])
 def test_stop_probe_distinguishes_process_group_and_pid_reuse(tmp_path, monkeypatch, case):
     # A surviving child keeps the original PGID even after the leader disappears.
     original = process_identity.AgentProcess(pid=123, pgid=123, started_at="100")
@@ -329,11 +330,11 @@ def test_stop_probe_distinguishes_process_group_and_pid_reuse(tmp_path, monkeypa
 
     def probe(group, sig):
         assert (group, sig) == (original.pgid, 0)
-        if case == "permission_denied":
-            raise PermissionError
 
     def started_at(pid):
         assert pid == original.pid
+        if case == "start_time_denied":
+            raise PermissionError
         if case == "surviving_child":
             raise ProcessLookupError
         return "200"

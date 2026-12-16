@@ -37,7 +37,7 @@
 
 若取消发生在授权派发与 Worker 接单之间，Worker 返回 `not_received`，包括首次回答前正常重启的情况。检查控制端只发一次 stop、同一连接可启动另一项任务，见[丢失派发的双端测试](../../tests/test_remote_e2e.py)。
 
-[重启后的停止测试](../../tests/test_stop_protocol.py#L298)模拟本地已找不到原进程组的情况。无论新旧记录，Worker 收到取消请求后都会返回停止回执，并保存控制端的确认。
+[重启后的停止测试](../../tests/test_stop_protocol.py#L299)模拟本地找不到原进程组和无权向该组发送信号两种情况。无论新旧记录，Worker 收到取消请求后都会返回停止回执，并保存控制端的确认。
 
 [停止回执重放测试](../../tests/test_stop_protocol.py#L247)覆盖只重启 Worker 的情况。原 Agent 还在时不会产生回执。确认进程组退出后再收到请求，Worker 会写入停止回执。即使确认消息丢失，再次重启也会返回同一份回执。缺少 PID 的旧任务继续[等待核实](../operations/cancel-drain.md#停止确认)。
 
