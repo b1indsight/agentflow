@@ -4,14 +4,88 @@ from datetime import timedelta
 
 import pytest
 
-from app.contracts.protocol.execution import ExecutionStopped, RecoveryDescriptor
-from app.domain.models import ArchiveReason, FlowState, JobKind, JobState
+from app.contracts.protocol.execution import (
+    ArchiveResult,
+    ArchiveTask,
+    ExecutionStopped,
+    Failed,
+    RecoveryDescriptor,
+)
+from app.domain.flow_policy import FlowEvent
+from app.domain.models import ArchiveReason, DeliveryState, FlowState, JobKind, JobState
 from app.persistence.activity import ActivityStore
 from app.persistence.flows import FlowStore
+from tests.flow_fixtures import enqueue_job
+from tests.github import RecordingGitHub
+from tests.test_coordinator import apply_result, coordinator
 from tests.test_merge import merge_payload, route_merge
-from tests.test_workflow_transactions import accepted_coding
+from tests.test_workflow_transactions import accepted_coding, bound_review_flow
 from tests.worker_fixtures import server_callbacks
 from tests.workspace_fixtures import register_worker
+
+
+@pytest.fixture
+async def running_cleanup(store, recording_resources):
+    """A workspace Archive job, distinct from a control-only merge notification."""
+    flow = bound_review_flow(store)
+    delivery = store.attempts.get_delivery(flow.id)
+    delivery.state = DeliveryState.MERGED
+    delivery.merged_at, delivery.merge_commit_sha = store.now(), "a" * 40
+    store.attempts.update_delivery(delivery)
+    with store.flows.locked(flow.id) as context:
+        context.flow.archive_reason = ArchiveReason.SUCCEEDED
+        store.flows.using(context.database).transition(context.flow, FlowEvent.FINALIZATION_REQUESTED)
+    enqueue_job(store, flow.id, JobKind.ARCHIVE)
+    subject = coordinator(store, RecordingGitHub())
+    old = store.assignments.assign_job("worker-a", "old", "epoch-a")
+    task = await subject.prepare(old)
+    assert isinstance(task, ArchiveTask)
+    assert store.assignments.start_assignment(old.id, task.attempt_id, "worker-a", "old", "epoch-a")
+    return subject, flow, old, task
+
+
+async def test_failed_workspace_archive_dispatches_one_new_job(store, running_cleanup):
+    # An interrupted worktree removal can lose its success receipt. The replacement
+    # must target the same allocation even if the failure ACK was lost as well.
+    subject, flow, old, task = running_cleanup
+    failed = Failed(job_id=old.id, assignment_token="old", error="cleanup interrupted")
+    assert store.assignments.record_assignment_result(old.id, "worker-a", "old", "epoch-a", failed) == "pending"
+    assert await subject.results.apply(old.id) is JobState.FAILED
+    assert store.flows.try_archive(flow.id) is None
+    retry = store.assignments.assign_job("worker-a", "new", "epoch-a")
+    assert retry is not None and retry.id > old.id
+    assert (retry.workspace, retry.generation) == (old.workspace, old.generation)
+    assert await subject.prepare(retry) == task
+    assert store.assignments.record_assignment_result(old.id, "worker-a", "old", "epoch-a", failed) == "applied"
+    assert await subject.results.apply(old.id) is JobState.FAILED
+    assert [j.id for j in store.jobs.list_jobs(flow.id) if j.kind is JobKind.ARCHIVE] == [old.id, retry.id]
+    assert store.assignments.start_assignment(retry.id, task.attempt_id, "worker-a", "new", "epoch-a")
+    result = ArchiveResult(**task.model_dump(), cleanup="already_absent")
+    assert await apply_result(subject, retry, result) is JobState.DONE
+    assert store.flows.get_flow(flow.id).state is FlowState.ARCHIVED
+    assert store.flows.get_flow_execution(flow.id).released_at is not None
+
+
+async def test_archive_retry_cannot_clean_a_new_delivery(store, running_cleanup):
+    subject, flow, old, _ = running_cleanup
+    failed = Failed(job_id=old.id, assignment_token="old", error="interrupted")
+    store.assignments.record_assignment_result(old.id, "worker-a", "old", "epoch-a", failed)
+    await subject.results.apply(old.id)
+    retry = store.assignments.assign_job("worker-a", "new", "epoch-a")
+    delivery = store.attempts.get_delivery(flow.id)
+    delivery.version += 1
+    store.attempts.update_delivery(delivery)
+    assert await subject.prepare(retry) is JobState.FAILED
+    assert store.flows.get_flow_execution(flow.id).released_at is None
+    assert store.jobs.list_jobs(flow.id)[-1].id == retry.id
+
+
+async def test_archive_restart_hint_cannot_authorize_resume(server_runtime, running_cleanup):
+    _, _, old, _ = running_cleanup
+    handler = server_callbacks(server_runtime(), "worker-a", "epoch-a")
+    assert await handler._recover(RecoveryDescriptor(
+        job_id=old.id, assignment_token="old", state="started", archive_resume=True,
+    )) is None
 
 
 async def test_archive_release_rolls_back_and_replays_atomically(store, service, monkeypatch):

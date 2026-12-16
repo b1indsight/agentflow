@@ -8,6 +8,8 @@
 
 ## Unreleased
 
+- 工作区归档清理失败或 Worker 进程中断后，控制端用新 Job 和新令牌[重试同一清理目标](docs/feature-walkthroughs/recovery.md#归档清理中断后如何重试)。已有结果仍可补传，通信协议保持 v52。
+
 - `WorkerView` 和 `FlowExecution` 不再返回 `recovery_deadline`。控制端只使用 Job 的恢复期限，保留数据库里的旧绑定列和历史值，无需迁移。详见[断线恢复](docs/feature-walkthroughs/recovery.md#场景一保留原工作端让它重新连接)。
 
 - Worker 重启后通过本地进程组确认停止，找不到原进程组或无权向该组发送信号时返回停止成功。暂时无法核实进程状态时，Worker 保持连接并单独重试该任务，其他工作区可继续执行。详见[停止确认](docs/operations/cancel-drain.md#停止确认)。

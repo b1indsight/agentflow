@@ -30,7 +30,12 @@ from app.contracts.result_models import (
 from app.contracts.turn_content import coding_failure_status
 from app.controler.config import ServerSettings
 from app.controler.tasks import drain_bounded
-from app.controler.workflow.archive import archive_plan, merge_notice_plan, verify_archive
+from app.controler.workflow.archive import (
+    archive_plan,
+    merge_notice_plan,
+    retry_failed_archive,
+    verify_archive,
+)
 from app.controler.workflow.attempts import AttemptService
 from app.controler.workflow.effects import ResultEffects
 from app.controler.workflow.initial import initial_plan
@@ -517,7 +522,11 @@ class ResultApplication:
             return
         if job.kind is JobKind.ARCHIVE:
             if failure or plan.state is JobState.FAILED:
-                flows_tx.transition(flow, FlowEvent.RESULT_FAILED)
+                if retry_failed_archive(tx, flow, job):
+                    if flow.state is FlowState.BLOCKED:
+                        flows_tx.transition(flow, FlowEvent.RETRY_REQUESTED)
+                else:
+                    flows_tx.transition(flow, FlowEvent.RESULT_FAILED)
                 return
             assert plan.archive is not None
             try:

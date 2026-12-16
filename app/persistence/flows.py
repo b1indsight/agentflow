@@ -455,6 +455,14 @@ class FlowStore(Repository):
             if delivery is not None and delivery.state is DeliveryState.MERGED:
                 if flow.archive_reason is not ArchiveReason.SUCCEEDED:
                     return None
+                # A replacement cleanup still needs this binding after the failed
+                # job clears its worker slot. Local merge notices never use it.
+                if tx.exists(
+                    "SELECT 1 FROM jobs WHERE attempt_id=%s AND kind='archive'"
+                    " AND source_key='archive_retry' AND state IN ('queued','running')",
+                    (flow.required_attempt_id,),
+                ):
+                    return None
             elif flow.archive_reason is ArchiveReason.SUCCEEDED and (
                 not (flow.archive_summary or "").strip()
                 or (delivery is not None and delivery.pr_number is not None)

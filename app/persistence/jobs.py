@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
 from typing import Any
 
 from psycopg.rows import kwargs_row
@@ -17,6 +18,7 @@ from app.domain.models import (
     JobKind,
     JobState,
 )
+from app.github import retry_delay
 from app.persistence.database import Repository, required, stored_job_kind
 from app.persistence.flows import FlowStore
 from app.persistence.results import RESOURCE_JOB_SQL
@@ -162,6 +164,21 @@ class JobStore(Repository):
         if kind is not JobKind.ARCHIVE and "awaiting_turn" not in (payload or {}):
             FlowStore(self._db).transition(flow, FlowEvent.JOB_ENQUEUED, now=now)
         return row
+
+    def enqueue_archive_retry(self, flow: Flow, failed: Job) -> None:
+        """Retry once immediately, then space out successive failures of the same cleanup."""
+        retry = self.enqueue_job(flow, JobKind.ARCHIVE, source_job_id=failed.id, source_key="archive_retry")
+        if failed.source_key == "archive_retry":
+            # A permanently unsafe directory must not cause a tight dispatch loop.
+            attempts = self._db.scalar(
+                "SELECT count(*) FROM jobs WHERE attempt_id=%s AND source_key='archive_retry' AND id<=%s",
+                (failed.attempt_id, failed.id),
+            )
+            now = self._db.now()
+            self._db.exec(
+                "UPDATE jobs SET prepare_next_at=%s WHERE id=%s",
+                (now + timedelta(seconds=retry_delay(attempts, now)), retry.id),
+            )
 
     def record_merge_notice(self, flow: Flow, delivery: FlowDelivery) -> Job:
         """Persist local notification intent in the merge transaction, never the dispatch queue."""

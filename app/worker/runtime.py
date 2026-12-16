@@ -35,6 +35,7 @@ from app.contracts.protocol.common import (
 from app.contracts.protocol.execution import (
     ArchiveTask,
     AssignmentArguments,
+    Failed,
     MissingExecution,
     WorkspaceInitTask,
 )
@@ -255,8 +256,18 @@ class WorkerRuntime:
         for flow_id in ExecutionState.scan(self.settings.worker_root):
             execution = self._create_execution(flow_id)
             execution.state.reconcile_acknowledgement()
-            if execution.state.load() is not None:
-                self.executions[flow_id] = execution
+            record = execution.state.load()
+            if record is None:
+                continue
+            # Archive cleanup runs in this process. Only a cold start proves it
+            # was interrupted; reconnecting a live worker must not fail its job.
+            if (record.archive_task is not None and record.state == "started"
+                    and not record.acknowledged and record.stopped is None):
+                execution.state.record_terminal(Failed(
+                    job_id=record.job_id, assignment_token=record.assignment_token,
+                    error="worker restarted during archive cleanup",
+                ))
+            self.executions[flow_id] = execution
         self._initialized = True
 
     @cached_property

@@ -17,8 +17,10 @@ from app.contracts.protocol.execution import (
     Succeeded,
 )
 from app.domain.models import JobState
+from app.worker.config import WorkerSettings
 from app.worker.execution.executor import WorkerExecutor
 from app.worker.execution.lifecycle import WorkerExecution
+from app.worker.runtime import WorkerRuntime
 from app.worker.state.database import transaction
 from app.worker.state.execution import ExecutionState, ExecutionStateError
 from app.worker.workspace.vcs import VcsVerificationError
@@ -160,7 +162,7 @@ async def test_cleanup_rejects_missing_ownership_or_unsafe_target(tmp_path, case
     assert seed.is_dir()
 
 
-async def test_worktree_removal_crash_keeps_proof_through_ack_and_explicit_retry(tmp_path, monkeypatch):
+async def test_worktree_removal_crash_keeps_proof_through_ack_and_new_job(tmp_path, monkeypatch):
     seed, repo, journal, executor, assignment = await workspace(tmp_path, overflow=True)
     pool = executor.workspaces
     write = pool._write_slots
@@ -176,15 +178,21 @@ async def test_worktree_removal_crash_keeps_proof_through_ack_and_explicit_retry
     assert not repo.exists() and journal.load().cleanup_verified
     slot = json.loads(manifest_json(executor.workspaces))["slots"][1]
     assert (slot["release_job_id"], slot["release_assignment_token"]) == (10, "token-10")
-    journal.record_terminal(Failed(job_id=10, assignment_token="token-10",
-                                   error="release commit failed"))
+    # The old process exited after removing the directory but before journaling a result.
+    runtime = WorkerRuntime(WorkerSettings(
+        worker_root=journal.worker_root, worker_id="worker-a", serve_ws_url=None,
+    ))
+    runtime.initialize()
+    execution = runtime.execution_for(10, "token-10")
+    journal = execution.state
+    assert execution.recovery().state == "failed"
+    assert isinstance(journal.replay(), Failed)
     journal.acknowledge(10, JobState.FAILED)
     journal.reconcile_acknowledgement()
     retry = archive_assignment(11, workspace=assignment.workspace, generation=assignment.generation)
-    journal.record_received(retry)
+    assert runtime.receive(retry) is execution
     journal.record_started()
-    monkeypatch.setattr(pool, "_write_slots", write)
-    assert (await executor.execute(retry.task, tool_caller=RecordingToolCaller())).cleanup == "already_absent"
+    assert (await execution.executor.execute(retry.task, tool_caller=RecordingToolCaller())).cleanup == "already_absent"
     assert seed.exists() and not repo.exists()
 
 

@@ -76,7 +76,6 @@ class ExecutionState:
             state=record.state,
             result_digest=record.result_digest,
             stop_request_id=record.stopped.request_id if record.stopped else None,
-            archive_resume=record.archive_task is not None and record.state == "started",
             executor_active=record.state == "started" and executor_active,
         )
 
@@ -85,11 +84,13 @@ class ExecutionState:
         if (record.job_id, record.assignment_token) != (job_id, token):
             raise ExecutionStateError("recovery response does not match the worker session")
 
-    def resume(self, *, executor_active: bool) -> AssignmentArguments:
-        """Rebind a live execution; only archive cleanup can resume after process loss."""
+    def resume(self, *, executor_active: bool) -> None:
+        """Validate a reconnect against the original in-memory assignment."""
         record = self._required()
         assignment = self.assignment
-        if assignment is not None and (
+        if assignment is None:
+            raise ExecutionStateError("serve resumed an assignment without a live executor")
+        if (
             record.workspace is None
             or (
                 assignment.job_id,
@@ -108,30 +109,10 @@ class ExecutionState:
             raise ExecutionStateError("recovery response does not match the worker session")
         # A live task may finish after Register but before the resume decision. Its durable
         # result can rebind only with the original in-memory assignment, never after restart.
-        if (
-            assignment is not None
-            and record.terminal is not None
-            and record.state in {"succeeded", "failed"}
-            and not record.acknowledged
-            and record.stopped is None
-            and (record.terminal.job_id, record.terminal.assignment_token)
-            == (record.job_id, record.assignment_token)
-        ):
-            return assignment
-        if self.assignment is None or not executor_active:
-            if record.state != "started" or record.archive_task is None:
-                raise ExecutionStateError("serve resumed an assignment without a live executor")
-            if record.workspace is None:
-                raise ExecutionStateError("archive recovery has no selected workspace identity")
-            self.assignment = AssignmentArguments(
-                job_id=record.job_id,
-                flow_id=record.flow_id,
-                assignment_token=record.assignment_token,
-                workspace=record.workspace.workspace,
-                generation=record.workspace.generation,
-                task=record.archive_task,
-            )
-        return self.assignment
+        if record.terminal is not None and not record.acknowledged and record.stopped is None:
+            return
+        if not executor_active:
+            raise ExecutionStateError("serve resumed an assignment without a live executor")
 
     def replay(self) -> TerminalPayload:
         record = self._required()

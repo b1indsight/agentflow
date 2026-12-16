@@ -10,9 +10,17 @@
 
 断线后，两边各自掌握一部分证据。新控制端启动时[调用 `recover_abandoned_assignments`](../../app/controler/runtime.py#L204)，[在数据库事务内](../../app/persistence/workers.py#L200-L206)把 worker 标为离线，并为可能已经执行的[作业记录恢复期限](../../app/persistence/workers.py#L244-L256)。工作区绑定没有独立的恢复期限。即使作业超时，[控制端仍保留绑定](../../app/persistence/assignments.py#L699-L701)，直到确认可以安全释放。原 worker 重新注册时，[`WorkerExecution.recovery()`](../../app/worker/execution/lifecycle.py#L179-L192)先收集刚刚结束的执行，再从本地记录生成恢复说明，包括执行器是否还在；[注册消息](../../app/worker/transport/state.py#L177-L191)只带上尚未获确认的记录。断开网络没有删除这些记录。[同一场景的断言](../../tests/test_controller_update_boundary.py#L64-L98)检查断线时执行器仍活着，重连后原结果获确认，编码调用总数仍是一。
 
-对每条恢复说明，[控制端的 `_recover`](../../app/controler/workers/callbacks.py#L939-L973)按 Job ID 查库，比较 worker 身份、这次分配的令牌以及双方已有的结果摘要。对不上就拒绝恢复，不会把别的 Job 当作这次交付。核对通过、[重新绑定到新连接后](../../app/controler/workers/callbacks.py#L986-L1006)，还在运行的作业收到 `resume`，本机已结束的收到 `replay`。[worker 收到决定](../../app/worker/transport/state.py#L237-L251)后，前者调用 [`WorkerExecution.resume`](../../app/worker/execution/lifecycle.py#L194-L213)接回同一个活执行器，后者补传原结果。这里传输可以重试，编码无需重跑。
+对每条恢复说明，[控制端的 `_recover`](../../app/controler/workers/callbacks.py#L697-L736)按 Job ID 查库，比较 worker 身份、这次分配的令牌以及双方已有的结果摘要。对不上就拒绝恢复，不会把别的 Job 当作这次交付。核对通过、[重新绑定到新连接后](../../app/controler/workers/callbacks.py#L737-L756)，还在运行的作业收到 `resume`，本机已结束的收到 `replay`。[worker 收到决定](../../app/worker/transport/state.py#L262-L268)后，前者调用 [`WorkerExecution.resume`](../../app/worker/execution/lifecycle.py#L200-L216)接回同一个活执行器，后者补传原结果。这里传输可以重试，编码无需重跑。
 
 若原机器不能回来，情况不同：控制端可能已经允许执行，只是没有收到启动确认。此时等待租约过期也不能证明命令从未运行。工作区会继续保留，任务可能需要人工核查；不要删除本地记录或另起一份任务来制造一个“空闲”位置。见[丢失启动确认的测试](../../tests/test_cancel_drain.py#L220)。
+
+### 归档清理中断后如何重试
+
+假设工作区归档 Job 10 移除了工作树，Worker 在写入结果前退出。用同一根目录重启原 Worker，[启动检查](../../app/worker/runtime.py#L251-L269)会为这次中断记录失败。若已有结果，Worker 只补传结果。普通连接中断时，仍在运行的清理可以接回。
+
+控制端确认失败后，[为同一清理目标新建 Job](../../tests/test_archive_recovery.py#L47-L66)，使用新令牌。重复收到 Job 10 的失败回执也只创建一个后继 Job。若后继 Job 继续失败，控制端会逐渐延长派发间隔。旧版 v52 消息中的 `archive_resume` 标记不会触发旧任务重启。
+
+[工作树移除后崩溃的测试](../../tests/test_workspace_archive.py#L165-L198)中，Job 11 根据原释放记录确认工作树已移除，返回 `already_absent`。缺少释放证据时不能凭目录不存在判定成功。原工作区、代次或[交付版本变化](../../tests/test_archive_recovery.py#L69-L80)时不得向新目标派发。GitHub 通知失败和会话归档都不会触发这个重试。
 
 ### 同样是没有新消息，控制端在等什么？
 

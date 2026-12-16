@@ -187,7 +187,7 @@ class RecoveryDescriptor(ProtocolModel):
     result_digest: str | None = None
     stop_request_id: str | None = None
     executor_active: bool = False
-    archive_resume: bool = False
+    archive_resume: bool = False  # Accepted for v52 compatibility; never authorizes execution.
 
 
 class RecoveryDecision(ExecutionIdentity):

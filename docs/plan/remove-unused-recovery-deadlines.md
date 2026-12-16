@@ -85,7 +85,7 @@ worker-a -> control   ArchiveResult: cleanup=already_absent
 - 仅移除 `resume` 例外会让中断的清理永久等待。仅重发消息也不够，[重复派发处理](../../app/worker/transport/state.py#L355-L368)当前会跳过已启动的作业。
 - 同一 Job 每次换新令牌会与已落盘的[释放意图](../../app/worker/workspace/workspaces.py#L449-L463)冲突。保留原 Job、令牌及目标，在新连接上重新授权，无需放宽过期命令检查。
 
-### 004 清理失败后新建 Archive Job（待确认）
+### 004 清理失败后新建 Archive Job（已批准）
 
 本修订取代[修订 003](#003-由控制端重新派发中断的-archive-清理已由修订-004-取代)。幂等的是同一工作区的清理操作。旧 Job 以失败结束，控制端为同一个清理目标创建新 Job，按正常派发流程签发新令牌。
 
@@ -111,3 +111,7 @@ worker-a -> control   ArchiveResult: job=11 cleanup=already_absent
 #### 未采用的方案
 
 重发旧 Job 需要为已启动的重复消息增加例外。同一 Job 换令牌也会被拒绝。[现有清理逻辑](../../app/worker/workspace/workspaces.py#L449-L463)允许更新的 Job 在原工作区上沿用释放证据，直接使用新 Job 即可。
+
+### 005 由失败回执触发新的清理 Job（已实施）
+
+按修订 004，Worker 重启时将中断的归档清理记为失败，控制端在提交失败结果的同一事务中创建后继 Job。首次重试可以立即派发，连续失败时沿用现有退避规则，避免目录持续不可清理时反复占用 Worker。后继 Job 排队和执行期间保留绑定。原任务的回执只能确认原任务，控制端仍会在派发前核对原工作区和交付版本。[恢复流程](../feature-walkthroughs/recovery.md#归档清理中断后如何重试)

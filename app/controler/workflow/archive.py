@@ -2,17 +2,27 @@
 
 from datetime import UTC
 
-from app.contracts.protocol.execution import ArchiveResult, ArchiveTask
-from app.contracts.receipts import MergeArchiveNotice
+from app.contracts.protocol.execution import ArchiveResult, ArchiveTask, Failed
+from app.contracts.receipts import MergeArchiveNotice, decode_result_inbox
 from app.contracts.result_models import CommentEffect, Effect, EffectState, LabelEffect, ResultPlan
 from app.controler.workflow.plans import failed_plan
 from app.controler.workflow.preparation import FailJob
-from app.domain.models import DeliveryState, Flow, FlowDelivery, FlowState, Job, JobKind, JobState
+from app.domain.models import (
+    ArchiveReason,
+    DeliveryState,
+    Flow,
+    FlowDelivery,
+    FlowState,
+    Job,
+    JobKind,
+    JobState,
+)
 from app.persistence.activity import ActivityStore
 from app.persistence.database import Database
 from app.persistence.flows import AttemptStore, FlowStore
 from app.persistence.jobs import JobStore
 from app.persistence.results import ResultStore
+from app.persistence.stops import StopStore
 
 
 async def prepare_archive(
@@ -27,11 +37,35 @@ async def prepare_archive(
             if fresh is None or current is None:
                 raise ValueError("archive workflow disappeared")
             archive = archive_task(tx, fresh, current)
+            if current.source_job_id is not None:
+                previous = JobStore(tx).get_job(current.source_job_id)
+                if (previous is None or (previous.workspace, previous.generation) != (current.workspace, current.generation)
+                        or (previous.payload or {}).get("archive") != archive.model_dump(mode="json")):
+                    raise ValueError("archive retry no longer targets the original allocation")
             JobStore(tx).freeze_archive(current, archive)
             return archive
     except ValueError as error:
         await fail(job, str(error))
         return JobState.FAILED
+
+
+def retry_failed_archive(tx: Database, flow: Flow, job: Job) -> bool:
+    """Queue one successor for a failed worker cleanup in the result transaction."""
+    if (flow.archive_reason is not ArchiveReason.SUCCEEDED or job.started_at is None
+            or "archive" not in (job.payload or {}) or job.result_payload is None or job.result_digest is None):
+        return False
+    inbox = decode_result_inbox(
+        job.result_payload, job_id=job.id, assignment_token=job.assignment_token, result_digest=job.result_digest,
+    )
+    if inbox.source != "worker" or not isinstance(inbox.terminal, Failed) or StopStore(tx).has_pending(flow.id):
+        return False
+    try:
+        archive_task(tx, flow, job)
+    except ValueError:
+        # An obsolete cleanup must not be redirected to the current owner.
+        return False
+    JobStore(tx).enqueue_archive_retry(flow, job)
+    return True
 
 
 def merge_notice_plan(
@@ -85,7 +119,8 @@ def archive_task(tx: Database, flow: Flow, job: Job) -> ArchiveTask:
     ):
         raise ValueError("archive requires an active Flow with a merged delivery")
     if (execution is None or execution.released_at is not None
-            or execution.worker_id != job.assigned_worker_id):
+            or (execution.worker_id, execution.workspace, execution.generation)
+            != (job.assigned_worker_id, job.workspace, job.generation)):
         raise ValueError("archive requires the original worker and repository binding")
     if JobStore(tx).has_unsettled_jobs(flow.id, excluding_job_id=job.id):
         raise ValueError("archive is blocked by an executor or unapplied result")

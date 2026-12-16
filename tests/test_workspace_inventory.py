@@ -229,7 +229,7 @@ async def test_two_executors_share_pool_but_agents_overlap_on_assigned_paths(tmp
     assert ExecutionState(root, 2).load().coding_agent == "codex"
 
 
-async def test_flow_journals_isolate_unacknowledged_received_and_archive_resume(tmp_path):
+async def test_flow_journals_isolate_unacknowledged_received_and_refuse_archive_resume(tmp_path):
     pool = RepositoryWorkspaces(tmp_path, "worker-a")
     targets = (await pool.provision("owner/repo"))[1:]
     first, second = ExecutionState(tmp_path, 1), ExecutionState(tmp_path, 2)
@@ -257,7 +257,8 @@ async def test_flow_journals_isolate_unacknowledged_received_and_archive_resume(
     })
     first.record_received(archive)
     first.record_started()
-    assert ExecutionState(tmp_path, 1).resume(executor_active=False) == archive
+    with pytest.raises(ExecutionStateError, match="without a live executor"):
+        ExecutionState(tmp_path, 1).resume(executor_active=False)
 
 
 def test_binding_must_match_assignment_target(tmp_path):
