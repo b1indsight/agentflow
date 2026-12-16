@@ -6,6 +6,7 @@ import pytest
 
 from app.domain.models import JobState
 from app.persistence.workers import SettingsStore, TextSetting
+from app.worker.workspace.workspaces import Workspace
 from tests.fakes import queue_pair
 from tests.test_remote_e2e import remote_flow as remote_flow  # noqa: PLC0414
 from tests.test_remote_e2e import skill_repository as skill_repository  # noqa: PLC0414
@@ -22,20 +23,20 @@ async def test_running_worker_reconnects_to_new_controller_and_finishes_once(
     SettingsStore(store.database).set_value(TextSetting.SKILL_REPOSITORY, "owner/skills", expected=None)
     started, proceed = asyncio.Event(), asyncio.Event()
     issuing, issue = asyncio.Event(), asyncio.Event()
-    configure = client.workspaces.configure_git_identity
+    configure = Workspace.configure_git_identity
     read_token = github.repository_read_token
 
     async def paused(*args, **kwargs):
         await configure(*args, **kwargs)
         started.set()
-        await proceed.wait()  # Disconnect during workspace preparation, before skill installation.
+        await proceed.wait()  # Disconnect during workspace preparation, before the agent starts.
 
     async def delayed_token(repository):
         issuing.set()
         await issue.wait()
         return await read_token(repository)
 
-    monkeypatch.setattr(client.workspaces, "configure_git_identity", paused)
+    monkeypatch.setattr(Workspace, "configure_git_identity", paused)
     try:
         async with managed_tasks() as tasks:
             old_sock, old_conn = queue_pair(close_error=True)

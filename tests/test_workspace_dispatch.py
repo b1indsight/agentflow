@@ -53,7 +53,7 @@ class ControlledWorker(WorkerRuntime):
             assignment = state.assignment
             assert assignment is not None
             binding = state.workspace_target(assignment)
-            path = await self.workspaces.claim(binding, base_branch="main", remote="origin", push_token=None)
+            path = (await self.workspaces.claim(binding, base_branch="main", remote="origin", push_token=None)).path
             state.bind_workspace(binding)
             self.running[assignment.job_id] = path
             finish = self.finish.setdefault(assignment.job_id, asyncio.Event())

@@ -12,7 +12,6 @@ import re
 import shutil
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Literal
 from uuid import uuid4
 
 from app.contracts.protocol.workspace import ProvisionError
@@ -34,7 +33,13 @@ from app.worker.state.inventory import (
     validate_repository,
 )
 from app.worker.workspace.git_identity import configure_git_identity
-from app.worker.workspace.skill import SkillLinks, SkillSnapshots, clear_skill_links
+from app.worker.workspace.skill import (
+    SkillLinks,
+    SkillMetadata,
+    SkillSnapshots,
+    clear_skill_links,
+    skill_link_dirs,
+)
 from app.worker.workspace.vcs import (
     VcsVerificationError,
     _required_stdout,
@@ -65,8 +70,8 @@ class RepositoryWorkspaces:
     """Own registered directories on one event loop under the runtime's root lock.
 
     Provisioning needs no credentials or Flow. Claiming never selects a replacement location.
-    Manifest transactions contain no awaits; only seed/worktree operations share a repository
-    lock. Business acknowledgements never modify directories or allocation fences.
+    Manifest transactions contain no awaits. The repository lock serializes claims with
+    asynchronous checkout operations. Acknowledgements never change directory ownership.
     """
 
     def __init__(self, root: Path, worker_id: str, *, limit: int = 2):
@@ -204,10 +209,11 @@ class RepositoryWorkspaces:
             items.append(slot.inventory_item())
         return items
 
-    def _materialize(self, slot: WorkspaceSlot) -> Path:
+    def _materialize(self, slot: WorkspaceSlot) -> None:
         """Create only an explicitly unmaterialized location, never adopt existing contents."""
         if slot.directory_identity is not None:
-            return self._verify_slot(slot)
+            self._verify_slot(slot)
+            return
         path = self._managed(Path(slot.relative_path))
         if path.exists():
             raise VcsVerificationError("workspace", "unregistered workspace unexpectedly exists")
@@ -215,7 +221,6 @@ class RepositoryWorkspaces:
         self._opened_directories.pop(path, None)
         slot.directory_identity = self._directory_identity(path)
         sync_directory(path.parent)
-        return path
 
     async def provision(self, repository: str) -> list[WorkspaceInventory]:
         """Register empty concrete directories up to this repository's configured quota."""
@@ -263,9 +268,6 @@ class RepositoryWorkspaces:
             self._write_slots(slot)
         return self.inventory()
 
-    def skill_receipt(self, binding: WorkspaceBinding) -> SkillLinks:
-        return SkillLinks(self.root, binding.workspace)
-
     def _skill_workspaces(self) -> Iterator[Path]:
         manifest = self._load()
         yield self._verify_inference(manifest)
@@ -273,50 +275,37 @@ class RepositoryWorkspaces:
             if slot.directory_identity is not None or self._managed(Path(slot.relative_path)).exists():
                 yield self._verify_slot(slot)
 
-    def _owned(self, manifest: WorkspaceManifest, binding: WorkspaceBinding) -> WorkspaceSlot:
-        for slot in manifest.slots:
+    def _owned(self, binding: WorkspaceBinding) -> WorkspaceSlot:
+        for slot in self._load().slots:
             if slot.workspace == binding.workspace and slot.binding == binding:
                 return slot
         raise WorkspaceOwnershipError("workspace", "workspace ownership or allocation generation mismatch")
 
-    def open_existing(self, target: WorkspaceBinding) -> Path:
-        """Open only the assigned checkout, without preparing it or following a moved Flow."""
-        path = self._verify_slot(self._owned(self._load(), target))
-        require_repository(path)
-        return path
+    def _resolve(self, binding: WorkspaceBinding) -> tuple[WorkspaceSlot, Path]:
+        slot = self._owned(binding)
+        return slot, self._verify_slot(slot)
 
-    def baseline(self, binding: WorkspaceBinding) -> str:
-        baseline = self._owned(self._load(), binding).baseline
-        if baseline is None:
-            raise VcsVerificationError("workspace", "workspace has no allocation baseline")
-        return baseline
+    async def _discard_partial_copy(self, binding: WorkspaceBinding) -> None:
+        _, path = self._resolve(binding)
+        await filesystem_operation(shutil.rmtree, path)
+        slot = self._owned(binding)
+        slot.directory_identity = None
+        self._write_slots(slot)
+
+    def open_existing(self, target: WorkspaceBinding) -> Workspace:
+        """Open only the assigned checkout, without preparing it or following a moved Flow."""
+        workspace = Workspace(self, target)
+        workspace.verify()
+        return workspace
 
     def _repository_lock(self, repository: str) -> asyncio.Lock:
         return self._repository_locks.setdefault(repository, asyncio.Lock())
-
-    async def diff(self, binding: WorkspaceBinding, *, previous: bool = False) -> tuple[WorkspaceDiff, bytearray] | None:
-        """Compare one allocation while holding off reassignment."""
-        async with self._repository_lock(binding.repository):
-            slot = self._owned(self._load(), binding)
-            if slot.baseline is None or slot.release_job_id is not None:
-                return None
-            path = self._verify_slot(slot)
-            require_repository(path)
-            return await workspace_diff(path, slot.baseline, previous=previous)
-
-    async def configure_git_identity(
-        self, binding: WorkspaceBinding, bot_login: str, bot_user_id: int,
-    ) -> None:
-        """Configure attribution only for a verified, currently owned workspace."""
-        async with self._repository_lock(binding.repository):
-            path = self.open_existing(binding)
-            await configure_git_identity(path, bot_login, bot_user_id)
 
     async def claim(
         self, target: WorkspaceBinding,
         *, base_branch: str, remote: str,
         push_token: PushCapability | None,
-    ) -> Path:
+    ) -> Workspace:
         """INITIAL alone may prepare the assigned directory or reuse its existing checkout."""
         owner, name = validate_repository(target.repository)
         try:
@@ -337,7 +326,7 @@ class RepositoryWorkspaces:
                 path = self._verify_slot(slot)
                 if any(path.iterdir()):
                     require_repository(path)
-                    return path
+                    return Workspace(self, target)
             seed = self._managed(Path("repos", owner, name))
             seed.parent.mkdir(parents=True, exist_ok=True)
             # A failed fetch must not make a retry mistake stale contents for an active Flow.
@@ -357,27 +346,84 @@ class RepositoryWorkspaces:
                 slot.release_job_id = slot.release_assignment_token = None
             slot.flow_id, slot.generation, slot.baseline = target.flow_id, target.generation, None
             self._write_slots(*changed)
-            path = self._materialize(slot)
+            self._materialize(slot)
             self._write_slots(slot)
-            receipt = self.skill_receipt(target)
-            clear_skill_links(path, receipt)
-            receipt.unpin()
-            await self._prepare(target, slot.kind, path, seed, revision)
-            manifest = self._load()
-            slot = self._owned(manifest, target)
-            path = self._verify_slot(slot)
+            workspace = Workspace(self, target)
+            await workspace._prepare(seed, revision)
+            slot, _ = self._resolve(target)
             slot.baseline = revision
             self._write_slots(slot)
-            return path
+            return workspace
 
-    async def _prepare(
-        self, binding: WorkspaceBinding, kind: Literal["copy", "worktree"], path: Path,
-        seed: Path, revision: str,
-    ) -> None:
-        slot = self._owned(self._load(), binding)
-        self._verify_slot(slot)
+
+class Workspace:
+    """Operations for one allocation. A reused directory must never authorize an old binding."""
+
+    def __init__(self, pool: RepositoryWorkspaces, binding: WorkspaceBinding) -> None:
+        self._pool = pool
+        self._binding = binding
+        self._receipt = SkillLinks(pool.root, binding.workspace)
+        # ASK may spend a model turn between listing candidates and linking its selection.
+        self._snapshot: Path | None = None
+
+    @property
+    def binding(self) -> WorkspaceBinding:
+        return self._binding
+
+    def _checkout(self) -> tuple[WorkspaceSlot, Path]:
+        slot, path = self._pool._resolve(self.binding)
+        require_repository(path)
+        return slot, path
+
+    def verify(self) -> None:
+        self._checkout()
+
+    @property
+    def path(self) -> Path:
+        return self._checkout()[1]
+
+    @property
+    def baseline(self) -> str:
+        slot, _ = self._checkout()
+        if slot.baseline is None:
+            raise VcsVerificationError("workspace", "workspace has no allocation baseline")
+        return slot.baseline
+
+    async def diff(self, *, previous: bool = False) -> tuple[WorkspaceDiff, bytearray] | None:
+        async with self._pool._repository_lock(self.binding.repository):
+            slot, path = self._checkout()
+            if slot.baseline is None or slot.release_job_id is not None:
+                return None
+            return await workspace_diff(path, slot.baseline, previous=previous)
+
+    async def configure_git_identity(self, bot_login: str, bot_user_id: int) -> None:
+        async with self._pool._repository_lock(self.binding.repository):
+            await configure_git_identity(self.path, bot_login, bot_user_id)
+
+    async def install_always_on_skills(self) -> None:
+        async with self._pool._repository_lock(self.binding.repository):
+            await self._pool.skills.install_always_on(self.path, self._receipt)
+
+    def optional_skills(self) -> list[SkillMetadata]:
+        self._snapshot, candidates = self._pool.skills.optional_candidates(self.path, self._receipt)
+        return candidates
+
+    def link_skills(self, selected: list[str]) -> None:
+        path = self.path
+        if self._snapshot is None or self._receipt.pinned() != self._snapshot.name:
+            raise VcsVerificationError("bootstrap", "pinned skill snapshot changed")
+        self._pool.skills.link_selected(self._snapshot, path, selected, self._receipt)
+
+    def skill_dirs(self) -> tuple[Path, ...]:
+        return skill_link_dirs(self.path, self._receipt)
+
+    async def _prepare(self, seed: Path, revision: str) -> None:
+        """Only called under the manager's claim lock, before recording the baseline."""
+        slot, path = self._pool._resolve(self.binding)
+        clear_skill_links(path, self._receipt)
+        self._receipt.unpin()
         empty = not any(path.iterdir())
-        if kind == "copy":
+        if slot.kind == "copy":
             copying = False
             try:
                 if empty:
@@ -394,12 +440,7 @@ class RepositoryWorkspaces:
                 await align_repository(path, seed, revision)
             except BaseException:
                 if copying:
-                    self._verify_slot(self._owned(self._load(), binding))
-                    await filesystem_operation(shutil.rmtree, path)
-                    manifest = self._load()
-                    slot = self._owned(manifest, binding)
-                    slot.directory_identity = None
-                    self._write_slots(slot)
+                    await self._pool._discard_partial_copy(self.binding)
                 raise
         else:
             if not (seed / ".git").is_dir():

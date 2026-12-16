@@ -12,7 +12,10 @@
 
 **控制端分配哪个位置？** [`AssignmentStore.assign_job`](../../app/persistence/assignments.py#L127-L145) 在当前连接上为 Job 选择工作区。[`_assign_coding`](../../app/persistence/assignments.py#L185-L238) 在锁内复查仓库、库存、占用和已有绑定。只有 INITIAL 能首次占用未绑定的目录，并受排空状态和容量上限约束。不同 Flow 可以在同一 Worker 的不同位置并行。见[并发分配与停止测试](../../tests/test_workspace_dispatch.py#L116-L178)。
 
-**Worker 如何打开目录？** [Runtime](../../app/worker/runtime.py#L330-L371) 拒绝把仍可能有写入者的位置交给另一个 Flow。[`ExecutionState`](../../app/worker/state/execution.py#L96-L111) 核对当前 Job 和令牌，交出接单时记录的完整 `WorkspaceBinding`。[`WorkerExecutor`](../../app/worker/execution/executor.py#L207-L236) 只在 INITIAL 时调用 [`claim`](../../app/worker/workspace/workspaces.py#L315-L371) 准备目录。ASK 和 CODING 通过 [`open_existing`](../../app/worker/workspace/workspaces.py#L276-L286) 打开仓库、Flow、位置和代次全部匹配的目录。成功后才记录实际绑定。编码结果经过异步验证后，执行器还会[复核分配和目录归属](../../app/worker/execution/executor.py#L411-L416)。
+**Worker 如何打开目录？** [Runtime](../../app/worker/runtime.py#L330-L371) 拒绝把仍可能有写入者的位置交给另一个 Flow。[执行日志](../../app/worker/state/execution.py#L96-L111)核对当前 Job 和令牌，交出接单时记录的 `WorkspaceBinding`。它只包含仓库、Flow、位置和代次。
+
+- [`RepositoryWorkspaces`](../../app/worker/workspace/workspaces.py#L295-L356) 管理库存、清单、仓库锁和分配交接。INITIAL 用 `claim` 领取工作区，必要时刷新 seed、准备目录并记录基线。ASK 和 CODING 用 `open_existing` 核对完整绑定并打开原目录。[执行器](../../app/worker/execution/executor.py#L207-L236)在两种调用成功后都记录 `workspace.binding`。
+- [`Workspace`](../../app/worker/workspace/workspaces.py#L359-L424) 只操作一次分配的目录，负责准备副本或 worktree、读取基线、计算差异、配置 Git 和链接 Skill。它每次取路径都复核归属。编码结果经过异步验证后，执行器还会[检查分配并调用 `workspace.verify()`](../../app/worker/execution/executor.py#L407-L411)。
 
 **断线后何时能接回原执行？** [控制端](../../app/controler/workers/callbacks.py#L697-L756)收到 `started` 却没有活跃执行器的报告时，不发 `resume`。[工作端](../../app/worker/state/execution.py#L87-L115)只接回本进程中的执行。普通编码任务超过[恢复期限](../../app/domain/recovery_policy.py#L35-L49)仍无法确认结果时保持阻塞。PR 合并后，控制端记录[合并通知](../../app/persistence/jobs.py#L153-L170)，通过 `worker.stop` 确认原执行停止。参见[合并后如何回收工作区](../feature-walkthroughs/recovery.md#合并后如何回收工作区)。
 

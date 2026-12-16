@@ -762,7 +762,7 @@ async def test_relocated_worker_recovers_unacknowledged_result(store, service, r
     record = worker.executions[flow.id].state.load()
     assert record.result_digest and not record.acknowledged
     binding = record.workspace
-    (worker.workspaces.open_existing(binding) / "local.txt").write_text("pending edits")
+    (worker.workspaces.open_existing(binding).path / "local.txt").write_text("pending edits")
     inventory = worker.workspaces.inventory()
     worker.root_lock.release()
     root = shutil.copytree(worker.settings.worker_root, tmp_path / "restored", symlinks=True)
@@ -778,7 +778,7 @@ async def test_relocated_worker_recovers_unacknowledged_result(store, service, r
             assert state.load().result_digest == record.result_digest
             assert len(agent.started) == 1
             assert state.load().workspace == binding
-            checkout = restored.workspaces.open_existing(binding)
+            checkout = restored.workspaces.open_existing(binding).path
             assert (checkout / "local.txt").read_text() == "pending edits"
             (checkout / "local.txt").unlink()
             resume = AsyncMock(wraps=agent.resume)

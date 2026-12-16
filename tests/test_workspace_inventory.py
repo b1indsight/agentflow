@@ -118,7 +118,7 @@ async def test_exact_claim_accepts_assigned_generation_and_rejects_stale_or_conf
     assert [item.workspace for item in inventory if item.flow_id == 1] == [first.workspace]
     previous = next(item for item in inventory if item.workspace == second.workspace)
     assert previous.flow_id is None and previous.generation == second.generation
-    assert pool.open_existing(moved).name == first.workspace
+    assert pool.open_existing(moved).path.name == first.workspace
     # A late request must not follow the Flow to its new directory or prepare another one.
     before = manifest_json(pool)
     for stale in (
@@ -156,7 +156,7 @@ async def test_restart_retains_fence_until_newer_claim(tmp_path, overflow):
     assert manifest_json(restarted) == before
     with pytest.raises(VcsVerificationError, match="ownership"):
         restarted.open_existing(binding)
-    assert restarted.open_existing(newer).name == target.workspace
+    assert restarted.open_existing(newer).path.name == target.workspace
     item = next(i for i in restarted.inventory() if i.workspace == target.workspace)
     assert item.flow_id == 2 and item.generation == newer.generation
 
@@ -328,7 +328,7 @@ async def test_remounted_volume_retains_execution_evidence_for_original_worker(t
         RepositoryWorkspaces(root, "worker-b").initialize()
     restored = RepositoryWorkspaces(root, "worker-a")
     restored.initialize()
-    assert restored.open_existing(original.workspace).name == target.workspace
+    assert restored.open_existing(original.workspace).path.name == target.workspace
     assert ExecutionState(root, 3).load() == original
 
 
@@ -346,7 +346,7 @@ async def test_late_result_ack_never_mutates_newer_binding(tmp_path):
     before = manifest_json(pool)
     state.acknowledge(1, JobState.FAILED)
     assert manifest_json(pool) == before
-    assert pool.open_existing(newer).name == target.workspace
+    assert pool.open_existing(newer).path.name == target.workspace
     assert state.load().workspace == binding
 
 

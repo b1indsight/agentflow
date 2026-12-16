@@ -71,7 +71,7 @@ async def test_modern_merge_stops_original_worker_before_reusing_only_its_genera
     owner = None
     try:
         pool, binding, other = await matching_pool(store, root, flow, monkeypatch)
-        repo, other_repo = pool.open_existing(binding), pool.open_existing(other)
+        repo, other_repo = pool.open_existing(binding).path, pool.open_existing(other).path
         baseline = (repo / "README.md").read_bytes()
         (repo / "README.md").write_text("unfinished tracked edit")
         dirty = repo / "coding-output"
@@ -108,7 +108,7 @@ async def test_modern_merge_stops_original_worker_before_reusing_only_its_genera
             task=CodingTask.model_validate(job.payload["coding"]),
         ))
         async def execute(task, _secret, _tool_caller):
-            assert pool.open_existing(binding) == repo
+            assert pool.open_existing(binding).path == repo
             journal.bind_workspace(binding)
             await asyncio.Event().wait()
 
@@ -183,13 +183,13 @@ async def test_modern_merge_stops_original_worker_before_reusing_only_its_genera
             assert replacement.generation == binding.generation + 1
             reused = WorkspaceBinding(repository=flow.repo, flow_id=successor.id, workspace=replacement.workspace,
                                       generation=replacement.generation)
-            assert await pool.claim(reused, base_branch="main", remote="origin", push_token=None) == repo
-            assert pool.open_existing(reused) == repo
+            assert (await pool.claim(reused, base_branch="main", remote="origin", push_token=None)).path == repo
+            assert pool.open_existing(reused).path == repo
             assert repo.exists() and not dirty.exists()
             assert (repo / "README.md").read_bytes() == baseline
             assert sibling_file.read_text() == "keep this work" and journal_json(sibling) == sibling_bytes
             assert next(item for item in pool.inventory() if item.workspace == other.workspace) == sibling_inventory
-            assert pool.open_existing(other) == other_repo
+            assert pool.open_existing(other).path == other_repo
             assert store.flows.get_flow_execution(other.flow_id) == sibling_binding
             assert store.jobs.get_job(sibling_job.id) == sibling_job
     finally:
