@@ -170,7 +170,7 @@ class StopStore(Repository):
                 (worker_id, intent.workspace, intent.generation, intent.job_id),
             )
             tx.exec("UPDATE jobs SET state='failed',last_error='execution stopped',updated_at=%s"
-                    " WHERE id=%s AND result_received_at IS NULL", (tx.now(), intent.job_id))
+                    " WHERE id=%s AND state='running' AND result_received_at IS NULL", (tx.now(), intent.job_id))
             if not isinstance(receipt, MissingExecution):
                 if JobStore(tx).has_pending_result(receipt.flow_id) or tx.exists(
                     "SELECT 1 FROM result_effects e JOIN jobs j ON j.id=e.job_id"

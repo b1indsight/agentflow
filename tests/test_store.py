@@ -642,11 +642,28 @@ def test_epoch_fencing_and_started_recovery_grace(postgresql_url: str) -> None:
         store.workers.worker_disconnected(
             "worker-1", "network lost again", connection_epoch="epoch-2"
         )
-        now += timedelta(seconds=91)
+        # A lost worker can still be writing after its recovery window closes.
+        now += timedelta(seconds=89)
         assert store.assignments.sweep_expired_assignments() == (0, 0)
         assert store.jobs.get_job(queued.id).state is JobState.RUNNING  # type: ignore[union-attr]
+        now += timedelta(seconds=1)
+        assert store.assignments.sweep_expired_assignments() == (0, 1)
+        assert store.assignments.sweep_expired_assignments() == (0, 0)
+        assert store.jobs.get_job(queued.id).state is JobState.FAILED  # type: ignore[union-attr]
+        stop = store.stops.pending("worker-1")
+        assert stop is not None and stop.job_id == queued.id
         assert store.flows.get_flow(flow.id).state is FlowState.BLOCKED  # type: ignore[union-attr]
         assert store.flows.get_flow_execution(flow.id).released_at is None  # type: ignore[union-attr]
+
+        register_worker(store, "worker-1", repo=flow.repo, epoch="epoch-3")
+        receipt = ExecutionStopped(
+            request_id=stop.request_id, flow_id=flow.id, job_id=queued.id,
+            assignment_token="token-1", execution_nonce="executor",
+        )
+        assert store.stops.confirm("worker-1", receipt, "epoch-3")
+        assert not store.stops.has_pending(flow.id)
+        failed = store.jobs.get_job(queued.id)
+        assert failed is not None and "timed out" in (failed.last_error or "")
     finally:
         store.close()
 

@@ -640,6 +640,8 @@ class AssignmentStore(Repository):
 
     def sweep_expired_assignments(self) -> tuple[int, int]:
         """Apply pure recovery decisions under the existing worker-first transaction fence."""
+        from app.persistence.stops import StopStore
+
         now = self._db.now()
         with self._db.transaction() as tx:
             tx.lock_workers()
@@ -680,15 +682,15 @@ class AssignmentStore(Repository):
             )]
             for flow_id in sorted(flow_actions[RecoveryAction.REQUEUE]):
                 FlowStore(tx).transition(flows[flow_id], FlowEvent.ASSIGNMENT_REQUEUED, now=now)
-            tx.exec(
-                "UPDATE jobs SET last_error=%s WHERE id=ANY(%s) AND state='running' AND result_received_at IS NULL",
-                (RECOVERY_BLOCKED, actions[RecoveryAction.BLOCKED]),
+            failed = tx.exec(
+                "UPDATE jobs SET state='failed',last_error=%s,updated_at=%s"
+                " WHERE id=ANY(%s) AND state='running' AND result_received_at IS NULL",
+                (RECOVERY_BLOCKED, now, actions[RecoveryAction.BLOCKED]),
             )
             for flow_id in sorted(flow_actions[RecoveryAction.BLOCKED]):
                 FlowStore(tx).transition(flows[flow_id], FlowEvent.EXECUTION_UNCERTAIN, now=now)
+                # Failing the job does not prove that its writer has stopped.
+                StopStore(tx).request(flow_id)
             if requeued_ids:
                 tx.exec("UPDATE workers SET current_job_id=NULL WHERE current_job_id=ANY(%s)", (requeued_ids,))
-            # A recovery timeout says nothing about whether a writer has stopped.
-            # Keep every binding until explicit settlement and release; never clear
-            # sibling workspace claims when one Flow's recovery window expires.
-        return len(requeued_ids) + inference_requeued, inference_failed
+        return len(requeued_ids) + inference_requeued, failed + inference_failed

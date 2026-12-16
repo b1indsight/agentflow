@@ -8,7 +8,7 @@ from pydantic import BaseModel, ConfigDict
 from app.domain.models import Job
 from app.github import GitHubError, retry_delay
 
-RECOVERY_BLOCKED = "Flow blocked: original worker executor status is unknown"
+RECOVERY_BLOCKED = "Worker recovery timed out before executor status could be confirmed"
 
 
 class RecoveryAction(StrEnum):
