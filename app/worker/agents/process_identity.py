@@ -5,6 +5,7 @@ import subprocess
 import sys
 from contextvars import ContextVar
 from pathlib import Path
+from uuid import UUID
 
 from loguru import logger
 from pydantic import BaseModel, Field
@@ -66,8 +67,12 @@ def agent_exited(root: Path, nonce: str) -> bool:
         return False
     try:
         original = AgentProcess.model_validate_json(raw)
-        if original.pid != original.pgid or original.scope != _scope():
+        if original.pid != original.pgid:
             return False
+        current = _scope()
+        if original.scope != current:
+            # A reboot ends all local process groups. Changing only PID namespaces does not.
+            return UUID(original.scope.partition("/")[0]) != UUID(current.partition("/")[0])
         try:
             os.killpg(original.pgid, 0)
         except ProcessLookupError:

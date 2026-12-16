@@ -110,3 +110,7 @@ assert receipt.execution_nonce == journal.load().execution_nonce
 ### 005 已按 004 实现进程退出检查
 
 Worker 将进程信息写入[本地键值表](../architecture/worker-storage.md)，按执行 nonce 隔离并发任务。原进程组退出后，重启的 Worker 收到匹配请求时按原协议确认停止。[重启与重放测试](../../tests/test_stop_protocol.py#L245)覆盖进程仍在、退出及回执丢失三个阶段。无 PID 的历史任务继续待确认。沿用控制端和原有协议，未采用 002 的派发调整或 003 的无条件确认。
+
+### 006 整机重启后直接确认停止
+
+005 将启动 ID 变化和 PID 命名空间变化都视为无法核实，导致整机重启后重复断联。现在[退出检查](../../app/worker/agents/process_identity.py)识别到不同的有效启动 ID 时直接确认原进程组已退出。[整机重启测试](../../tests/test_stop_protocol.py#L295)验证 Worker 跳过新系统中的进程查询并完成停止确认。仅 PID 命名空间变化或缺少进程记录时仍待核实。跨主机恢复沿用[先停旧实例的迁移流程](../feature-walkthroughs/recovery.md#同一-worker-id-迁移到新目录)。

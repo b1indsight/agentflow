@@ -3,6 +3,7 @@ import os
 import signal
 import sys
 from types import SimpleNamespace
+from uuid import uuid4
 
 import psycopg
 import pytest
@@ -290,18 +291,44 @@ async def test_restarted_worker_confirms_stop_only_after_agent_exit(tmp_path):
         await original.shutdown()
 
 
-@pytest.mark.parametrize("case", ["surviving_child", "reused_pid", "permission_denied", "other_namespace"])
+@pytest.mark.parametrize("namespace", ["", "/pid:[42]"])
+async def test_stop_after_system_reboot(tmp_path, monkeypatch, namespace):
+    # Numeric process IDs can already belong to unrelated processes in the new boot.
+    journal = ExecutionState(tmp_path, 1)
+    journal.record_received(assignment())
+    journal.record_started()
+    nonce = journal.load().execution_nonce
+    original = process_identity.AgentProcess(pid=123, pgid=123, started_at="100", scope=f"{uuid4()}{namespace}")
+    process_identity.process_key(tmp_path, nonce).set(original.model_dump_json())
+    current = f"{uuid4()}{namespace}"
+    monkeypatch.setattr(process_identity, "_scope", lambda: current)
+    monkeypatch.setattr(os, "killpg", lambda *_: pytest.fail("must not probe a new boot's process group"))
+
+    client = await worker_runtime(
+        worker_token="secret",
+        execution=WorkerExecution(worker_id="w", executor=SimpleNamespace(), state=journal),
+    )
+    request = StopFence(job_id=1, flow_id=1, assignment_token="token", request_id="stop")
+    with pytest.raises(ConnectionError, match="script complete"):
+        await run_worker(client, _ack_connection(request))
+    assert journal.load().stopped.execution_nonce == nonce
+    assert journal.load().acknowledged
+
+
+@pytest.mark.parametrize("case", ["surviving_child", "reused_pid", "permission_denied", "other_namespace", "invalid"])
 def test_stop_probe_distinguishes_process_group_and_pid_reuse(tmp_path, monkeypatch, case):
     # A surviving child keeps the original PGID even after the leader disappears.
-    original = process_identity.AgentProcess(pid=123, pgid=123, started_at="100", scope="local")
+    boot = uuid4()
+    original = process_identity.AgentProcess(pid=123, pgid=123, started_at="100", scope=f"{boot}/pid:[42]")
     process_identity.process_key(tmp_path, "execution").set(original.model_dump_json())
-    monkeypatch.setattr(process_identity, "_scope", lambda: "remote" if case == "other_namespace" else "local")
+    current = {"other_namespace": f"{boot}/pid:[43]", "invalid": "unknown"}.get(case, original.scope)
+    monkeypatch.setattr(process_identity, "_scope", lambda: current)
 
     def probe(group, sig):
         assert (group, sig) == (original.pgid, 0)
         if case == "permission_denied":
             raise PermissionError
-        if case == "other_namespace":
+        if case in {"other_namespace", "invalid"}:
             pytest.fail("must not inspect another namespace's group locally")
 
     def started_at(pid):
