@@ -35,7 +35,7 @@ AgentFlow 把 GitHub Issue 或一段任务描述交给 Codex 或 Amp。Worker �
 
 首次编码推送分支后，agent 可用 `request_user_input(message)` 结束当前 Job，不创建 PR。Flow 在审核栏保留待处理说明；没有新输入就不再派发。可直接在控制台成功或废弃归档，也可通过现有输入入口提交新指令或受委托工作的结果：新 Job 会在原会话和工作区继续。
 
-首次编码和修改已有 PR 时，agent 都可通过 Flow MCP 分派工作。Control 和 Worker 需要一起升级到通信协议 52。
+首次编码和修改已有 PR 时，agent 都可通过 Flow MCP 分派工作。Control 和 Worker 需要一起[升级到协议 v53](docs/operations/upgrade.md)。
 
 - `create_flow(task_content="修复登录失败")` 在当前仓库创建文本任务，返回 `flow_id`。
   - 可用 `base_branch="release/1.x"` 指定新 Flow 的基准分支。省略时使用当前 Flow 的工作分支作为基准，请先将该分支推送到远端。新 Flow 的工作分支名仍由模型根据新任务生成。

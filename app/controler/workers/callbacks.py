@@ -734,11 +734,7 @@ class ServerCallbacks:
             await self._send_recovery_rejection(job.id, "unstarted assignment abandoned")
             return None
 
-        if (
-            recovery.state == "started"
-            and not recovery.executor_active
-            and not (job.kind is JobKind.ARCHIVE and recovery.archive_resume)
-        ):
+        if recovery.state == "started" and not recovery.executor_active:
             logger.warning("retaining job {}: original executor exit cannot be confirmed", job.id)
             return None
         if not self.assignments.resume_assignment(

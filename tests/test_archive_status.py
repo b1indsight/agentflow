@@ -175,7 +175,7 @@ async def test_merge_notice_survives_permission_failure_without_worker(
     assert plan.archive is None and plan.archive_notice is not None
     assert [number for number, _ in github.notifications] == [archived.issue_number]
     assert "notification failed" in archive_progress(
-        archived, store.jobs.list_jobs(archived.id), result_store=store.results, flows=store.flows,
+        archived, store.jobs.list_jobs(archived.id), flows=store.flows,
     )
     monkeypatch.setattr(Issue, "comment", comment)
     subject.results.settings.done_label = "changed-after-freeze"
@@ -306,7 +306,7 @@ async def test_permanent_archive_write_failure_retries_only_frozen_missing_effec
     assert store.jobs.get_job(job.id).result_applied_at is None
     assert "comment" in store.jobs.get_job(job.id).last_error
     assert "GitHub" in archive_progress(
-        flow, store.jobs.list_jobs(flow.id), result_store=store.results, flows=store.flows
+        flow, store.jobs.list_jobs(flow.id), flows=store.flows
     )
     assert [number for number, _ in github.notifications] == [flow.issue_number]
     jobs = store.jobs.list_jobs(flow.id)

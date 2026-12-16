@@ -573,7 +573,6 @@ async def test_stop_preserves_edits_until_next_initial_prepares_new_generation(
     receipt = await owner.stop(fence)
     assert journal.load().stopped == receipt
     owner.on_stop_accepted(fence)
-    journal.reconcile_acknowledgement()
     assert manifest_json(pool) == before
     assert pool.lookup("owner/repo", received.flow_id) == binding
     assert (repo / "README.md").read_text() == "stopped tracked edit"

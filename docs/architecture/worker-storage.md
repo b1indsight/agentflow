@@ -44,12 +44,12 @@ CREATE INDEX file_links_source ON file_links(source);
 | `agent-process/<execution_nonce>` | Agent 的 PID、进程组 ID 和进程启动时间 | 同一次分配每次启动工作区 CLI 前将值清空，取得进程信息后写入。缺键或空值均不能证明旧进程已退出 |
 | `workspace/root` | `["/srv/worker",1,100]` | 库存初始化时记录路径、设备号和 inode |
 | `workspace/inference` | `{"slot_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","directory_identity":[1,101]}` | 登记推理槽位和实际目录身份 |
-| `workspace/slot/A` | 下方的槽位 JSON | 该槽位的分配代次、绑定、基线或释放证据变化 |
+| `workspace/slot/A` | 下方的槽位 JSON | 该槽位的分配代次、绑定或基线变化 |
 | `skill/version/B/owner/skills` | `cccccccccccccccccccccccccccccccccccccccc` | 该技能仓库发布快照 |
 | `skill/latest/B` | `cccccccccccccccccccccccccccccccccccccccc` | 与该仓库版本一起提交，供清理时保留最近发布的快照 |
 | `skill/link/A/review` | `/srv/worker/inference/B/skill-repositories/<sha>/review` | 在槽位 A 安装或移除 review 技能 |
 
-`workspace/slot/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` 的完整值如下。同一槽位的绑定、代次和释放凭据一起提交。即使有 100 个槽位，更新其中一个的基线只写该槽位的一行；Flow 从一个槽位改绑到另一个时，同一事务更新这两个槽位。上报库存、核对目录和检查 Flow 唯一归属时仍会读取库存记录。
+`workspace/slot/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` 的完整值如下。同一槽位的绑定和代次一起提交。旧版的 `release_job_id` 和 `release_assignment_token` 只保留到下一次代次变更。即使有 100 个槽位，更新其中一个的基线只写该槽位的一行；Flow 从一个槽位改绑到另一个时，同一事务更新这两个槽位。上报库存、核对目录和检查 Flow 唯一归属时仍会读取库存记录。
 
 ```json
 {
@@ -120,12 +120,12 @@ Flow 3 的 Job 5 已开始，结果尚未产生，ACK 标记为 0。下面按列
 | 数据及数量口径 | 当前载体 | 重启后谁还需要它 |
 |---|---|---|
 | 根目录归属，每个 worker root 一份 | `worker/id` | 启动时核对配置的 worker ID，防止另一个身份接管同一目录。旁边的 `.worker.lock` 用进程持有的文件锁互斥，文件存在本身不能证明 worker 在线。[根目录锁](../../app/worker/runtime.py) |
-| 执行证据，每个保留的 Flow 一份当前记录 | `executions` 的一行 | 重连时按 Job ID、assignment token、状态、结果摘要和停止回执核对或重放。记录还保存执行 nonce、修订调用与 fallback 消耗情况、目标槽位和代次、根目录身份、归档任务及清理证据。普通结果 ACK 后仍要为下一轮保留绑定，成功归档并收到 ACK 后标记为已删除，整行证据保留。进程丢失后只有符合条件的归档清理能据此续跑。[记录模型](../../app/worker/state/record.py) · [恢复与回收](../../app/worker/state/execution.py) |
-| 工作区库存，每个仓库槽位一条，另有一个可选推理槽位 | `workspace/slot/<id>`、`workspace/inference` | 复用和释放时核对仓库、相对路径、槽位 ID、代次和 Flow 绑定。释放操作另有 Job ID 和 token，防止重试误删已复用的目录。[槽位与释放逻辑](../../app/worker/workspace/workspaces.py) |
+| 执行证据，每个保留的 Flow 一份当前记录 | `executions` 的一行 | 重连时按 Job ID、assignment token、状态、结果摘要和停止回执核对或重放。记录还保存执行 nonce、修订调用与 fallback 消耗情况、目标槽位和代次、根目录身份。旧版归档字段仅用于读取历史记录，启动扫描跳过旧工作区归档任务。[记录模型](../../app/worker/state/record.py) · [恢复与回收](../../app/worker/state/execution.py) |
+| 工作区库存，每个仓库槽位一条，另有一个可选推理槽位 | `workspace/slot/<id>`、`workspace/inference` | 复用时核对仓库、相对路径、槽位 ID、代次和 Flow 绑定。控制端确认原执行停止并释放绑定后，新分配使用更高代次。[槽位与复用逻辑](../../app/worker/workspace/workspaces.py) |
 | 文件句柄，每个已注册的不同来源一个条目 | `file_links` 的一行 | 客户端用原句柄重新打开文件。worker 保存后端及其验证过的来源身份，跨 Job 保留，在原位置替换文件也不能让旧链接指向新文件。[注册与查询](../../app/worker/state/file_links.py) |
 | 技能版本和安装记录，每个推理槽位按仓库记录版本，每个仓库槽位按技能记录链接 | `kv` 中的版本和链接记录，磁盘上的技能快照和实际链接 | 复用固定版本、识别 worker 安装的链接、回收已无引用的快照。恢复时需要核对真实链接目标。[技能安装与回收](../../app/worker/workspace/skill.py) |
 | 会话历史，按后端和会话增长 | Amp 在 `amp-history/` 按会话保存 JSONL 和检查点；Codex 和 agy 读取原生会话文件 | 用于续读对话、分页和识别记录缺口。Amp 的检查点含大小、代次和完整性。agy 还只读其 CLI 的 SQLite 库定位工作目录，该库由 CLI 管理。Bub 当前不支持历史查询。[Amp](../../app/worker/agents/amp/history.py) · [Codex](../../app/worker/agents/codex/history.py) · [agy](../../app/worker/agents/agy/history.py) · [Bub](../../app/worker/agents/bub/__init__.py) |
-| 仓库和执行现场，按仓库和槽位占用磁盘 | `repos/` 种子仓库、`workspaces/` 检出目录、`inference/` 推理目录 | 种子可从远端重新取得；活动工作区可能含未提交修改和本地 VCS 状态。修订与归档依赖原目录及其身份，单独恢复库存记录无法恢复这些内容。[目录管理](../../app/worker/workspace/workspaces.py) |
+| 仓库和执行现场，按仓库和槽位占用磁盘 | `repos/` 种子仓库、`workspaces/` 检出目录、`inference/` 推理目录 | 种子可从远端重新取得；活动工作区可能含未提交修改和本地 VCS 状态。继续修订依赖原目录及其身份，单独恢复库存记录无法恢复这些内容。[目录管理](../../app/worker/workspace/workspaces.py) |
 
 控制端 PostgreSQL 持有 Flow、分配和交付的业务事实。worker 本地只保存执行和恢复所需的证据。连接上的消息身份、活跃进程、短期推送凭据以及健康探针的 PID 和时间戳都无需导入恢复库；其中 assignment token 用于匹配分配，需要随执行记录持久化。[控制端与工作端分工](overview.md) · [执行状态](../../app/worker/state/execution.py) · [健康探针](../../app/worker/health.py)
 
@@ -137,7 +137,7 @@ Flow 3 的 Job 5 已开始，结果尚未产生，ACK 标记为 0。下面按列
 
 **同一身份可以换卷。** `workspace/root` 和执行记录的 `root_identity` 保存写入时的路径、设备号和 inode。新进程按 `worker/id` 打开整份数据，不要求当前挂载与历史值相同。推理目录和仓库槽位的 `directory_identity` 仍区分已创建与未创建或已移除的目录。Worker 首次访问已登记的目录时在内存中记录当前设备号和 inode，随后拒绝在本次运行期间被替换的目录。旧版 JSON 导入仍需在原根目录执行。见[迁移示例](../feature-walkthroughs/recovery.md#同一-worker-id-迁移到新目录)。
 
-每个 Flow 可以独立读写、按状态查询或在成功归档并收到 ACK 后将 `deleted` 置为 1。按 Flow 读取和启动恢复扫描只读取 `deleted=0` 的记录。工作区库存保留原有分配与释放顺序，文件系统操作完成后再提交相应证据。这样，若删除目录后进程退出，重启仍有释放意图可供核对。SQLite 的单写者限制要求事务保持简短。[恢复](../../app/worker/state/execution.py) · [工作区释放](../../app/worker/workspace/workspaces.py) · [SQLite 事务](https://www.sqlite.org/transactional.html)
+每个 Flow 可以独立读写和查询执行记录。[启动扫描](../../app/worker/state/execution.py#L62-L67)只加载未删除且没有旧归档命令的记录。收到停止确认后，Worker 保留工作区内容和本地证据。下一次初始化会核对代次并准备目录。SQLite 的单写者限制要求事务保持简短。[恢复](../../app/worker/state/execution.py) · [工作区复用](../../app/worker/workspace/workspaces.py) · [SQLite 事务](https://www.sqlite.org/transactional.html)
 
 ## JSON 与 SQLite 初版的本地实测
 

@@ -20,7 +20,7 @@ from app.domain.models import (
 )
 from app.persistence.database import Database, Repository, required
 from app.persistence.inference import InferenceStore
-from app.persistence.jobs import MAY_HAVE_EXECUTED_SQL
+from app.persistence.jobs import WORKSPACE_KINDS_SQL
 from app.persistence.session_archives import SessionArchiveStore
 
 
@@ -244,19 +244,14 @@ class WorkerStore(Repository):
 def _fence_recovery(
     tx: Database, deadline: datetime, now: datetime, worker_id: str | None = None,
 ) -> None:
-    """Requeue unstarted/inference work and stamp recovery deadlines on surviving coding executions."""
+    """Requeue unstarted/inference work and set recovery deadlines on jobs that may have run."""
     SessionArchiveStore(tx).requeue_disconnected(worker_id)
     InferenceStore(tx).recover_inference(worker_id)
-    worker_filter = " AND worker_id=%s" if worker_id is not None else ""
     assigned_filter = " AND assigned_worker_id=%s" if worker_id is not None else ""
     extra = (worker_id,) if worker_id is not None else ()
     tx.exec(
-        "UPDATE flow_executions SET recovery_deadline=COALESCE(recovery_deadline,%s)"
-        f" WHERE released_at IS NULL{worker_filter}",
-        (deadline, *extra),
-    )
-    tx.exec(
         "UPDATE jobs SET recovery_deadline=COALESCE(recovery_deadline,%s), updated_at=%s"
-        " WHERE kind<>'inference' AND state=%s AND " + MAY_HAVE_EXECUTED_SQL + assigned_filter,
+        f" WHERE kind IN {WORKSPACE_KINDS_SQL} AND state=%s"
+        " AND (started_at IS NOT NULL OR dispatch_authorized_at IS NOT NULL)" + assigned_filter,
         (deadline, now, JobState.RUNNING, *extra),
     )

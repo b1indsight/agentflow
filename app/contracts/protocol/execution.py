@@ -95,21 +95,18 @@ class CodingTask(ProtocolModel):
 
 
 class ArchiveIdentity(ProtocolModel):
-    """Frozen ownership and delivery facts shared by cleanup commands and receipts."""
+    """Stored identity of a workspace cleanup from before v53."""
 
     flow_id: int = Field(gt=0)
     attempt_id: int = Field(gt=0)
     repo: str
     worker_id: str
     delivery_version: int = Field(ge=0)
-
-
-class ArchiveTask(ArchiveIdentity):
     kind: Literal["archive"] = "archive"
 
 
 ExecutionTask = Annotated[
-    WorkspaceInitTask | AskTask | CodingTask | ArchiveTask,
+    WorkspaceInitTask | AskTask | CodingTask,
     Field(discriminator="kind"),
 ]
 
@@ -155,7 +152,6 @@ class CodingResult(CodingTaskResult):
 
 
 class ArchiveResult(ArchiveIdentity):
-    kind: Literal["archive"] = "archive"
     cleanup: Literal["released", "removed", "already_absent"]
 
 
@@ -168,14 +164,13 @@ def execution_result_kind(value: object) -> str | None:
 ExecutionResult = Annotated[
     Annotated[WorkspaceInitResult, Tag("workspace_init")]
     | Annotated[AskResult, Tag("ask")]
-    | Annotated[CodingResult, Tag("coding")]
-    | Annotated[ArchiveResult, Tag("archive")],
+    | Annotated[CodingResult, Tag("coding")],
     Discriminator(execution_result_kind),
 ]
 
 
 class HistoricalArchiveResult(ArchiveResult):
-    """Preserve the original digest when replaying archive receipts written before v41."""
+    """Preserve the original digest when reading archive receipts written before v41."""
 
     repo_identity: str
 
@@ -187,7 +182,6 @@ class RecoveryDescriptor(ProtocolModel):
     result_digest: str | None = None
     stop_request_id: str | None = None
     executor_active: bool = False
-    archive_resume: bool = False
 
 
 class RecoveryDecision(ExecutionIdentity):
@@ -198,7 +192,7 @@ class Succeeded(ExecutionIdentity):
     """Durable terminal data; never a standalone wire message."""
 
     type: Literal["succeeded"] = "succeeded"
-    result: ExecutionResult | InitialTaskResult | HistoricalArchiveResult
+    result: ExecutionResult | InitialTaskResult | ArchiveResult | HistoricalArchiveResult
 
 
 class Failed(ExecutionIdentity):

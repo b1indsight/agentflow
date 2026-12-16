@@ -94,7 +94,6 @@ async def test_modern_merge_stops_original_worker_before_reusing_only_its_genera
             result=CodingResult(session_id="sibling-session", last_message="", exit_code=0),
         ))
         sibling.acknowledge(sibling_job.id, JobState.DONE)
-        sibling.reconcile_acknowledgement()
         for item in pool.inventory():
             assert store.workers.report_workspace("worker-a", "epoch-a", item)
         sibling_bytes = journal_json(sibling)
@@ -145,7 +144,7 @@ async def test_modern_merge_stops_original_worker_before_reusing_only_its_genera
                 assert (stop.job_id, stop.assignment_token, stop.workspace, stop.generation) == (
                     job.id, job.assignment_token, binding.workspace, binding.generation,
                 )
-                notice = store.jobs.list_jobs(flow.id)[-1]
+                (notice,) = (j for j in store.jobs.list_jobs(flow.id) if j.kind is JobKind.ARCHIVE)
                 assert notice.kind is JobKind.ARCHIVE and notice.assigned_worker_id is None
                 assert notice.assignment_token is None
                 assert notice.result_payload["terminal"]["type"] == "merge_archive"

@@ -44,7 +44,7 @@ class FlowDelivery(BaseModel):
         return self.pr_number
 
     def supersedes(self, kind: JobKind) -> bool:
-        """Closed PRs retire coding/review intent; merged deliveries still require archive."""
+        """Closing a PR retires coding and review intent. Local merge notices survive."""
         return self.state in {DeliveryState.CLOSED, DeliveryState.MERGED} and kind is not JobKind.ARCHIVE
 
 

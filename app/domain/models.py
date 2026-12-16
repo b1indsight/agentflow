@@ -162,10 +162,8 @@ class Flow(BaseModel):
 
     def accepts(self, kind: JobKind) -> bool:
         """Finalization never authorizes more coding, even if its PR is reopened."""
-        if self.history_only:
+        if self.history_only or kind is JobKind.ARCHIVE:
             return False
-        if kind is JobKind.ARCHIVE:
-            return self.state is FlowState.FINALIZING
         return self.state in WORKING_STATES and self.archive_reason is None
 
     def retires(self, kind: JobKind, attempt_id: int | None, delivery: FlowDelivery | None) -> bool:
@@ -185,7 +183,6 @@ class FlowExecution(BaseModel):
     workspace: str
     generation: int = Field(gt=0)
     bound_at: datetime = Field(default_factory=utcnow)
-    recovery_deadline: datetime | None = None
     released_at: datetime | None = None
 
 
@@ -275,12 +272,12 @@ class Job(BaseModel):
 
     @property
     def uses_workspace(self) -> bool:
-        return self.kind not in (JobKind.INFERENCE, JobKind.SESSION_ARCHIVE)
+        return self.kind in (JobKind.INITIAL, JobKind.ASK, JobKind.CODING)
 
     @property
     def required_flow_id(self) -> int:
-        """Narrow the workspace execution boundary."""
-        if not self.uses_workspace or self.flow_id is None:
+        """Workspace jobs and local merge notices belong to a Flow."""
+        if self.kind in (JobKind.INFERENCE, JobKind.SESSION_ARCHIVE) or self.flow_id is None:
             raise ValueError(f"{self.kind.value} jobs have no coding Flow authority")
         return self.flow_id
 
@@ -359,7 +356,6 @@ class WorkerView(BaseModel):
     last_error: str | None = None
     connection_epoch: str | None = None
     lease_expires_at: datetime | None = None
-    recovery_deadline: datetime | None = None
     last_disconnect_reason: str | None = None
 
 

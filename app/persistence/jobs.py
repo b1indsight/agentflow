@@ -7,7 +7,7 @@ from typing import Any
 from psycopg.rows import kwargs_row
 from psycopg.types.json import Jsonb
 
-from app.contracts.protocol.execution import ArchiveTask, CodingTask, Failed, terminal_digest
+from app.contracts.protocol.execution import CodingTask, Failed, terminal_digest
 from app.contracts.receipts import MergeArchiveNotice, ResultInbox, merge_notice_digest
 from app.domain.flow_policy import FlowEvent
 from app.domain.models import (
@@ -16,26 +16,24 @@ from app.domain.models import (
     Job,
     JobKind,
     JobState,
-    WorkerStatus,
 )
 from app.persistence.database import Repository, required, stored_job_kind
 from app.persistence.flows import FlowStore
 from app.persistence.results import RESOURCE_JOB_SQL
 
-# Proof that a job may have run, for unaliased jobs. A frozen archive may have started
-# deleting before its Started message reached serve.
-MAY_HAVE_EXECUTED_SQL = (
-    "(started_at IS NOT NULL OR dispatch_authorized_at IS NOT NULL OR (kind='archive' AND payload->'archive' IS NOT NULL))"
-)
+# Used by dispatch and recovery to match Job.uses_workspace.
+WORKSPACE_KINDS_SQL = "('initial','ask','coding')"
 
-# New live operations require the immutable assignment's exact current claim (unaliased jobs).
-# Historical terminal receipt replays are validated against their stored digest instead.
-WRITABLE_JOB_SQL = "NOT EXISTS (SELECT 1 FROM flows WHERE id=jobs.flow_id AND history_only)"
+# Assigned archive jobs are historical. Only local merge notices may still apply effects.
+WRITABLE_JOB_SQL = (
+    "NOT EXISTS (SELECT 1 FROM flows WHERE id=jobs.flow_id AND history_only)"
+    " AND (jobs.kind<>'archive' OR jobs.assigned_worker_id IS NULL)"
+)
 CURRENT_WORKSPACE_SQL = (
     f" {WRITABLE_JOB_SQL} AND EXISTS (SELECT 1 FROM workers slot WHERE slot.worker_id=jobs.assigned_worker_id"
     " AND slot.workspace=jobs.workspace AND slot.generation=jobs.generation"
     " AND ((jobs.kind='inference' AND slot.current_inference_job_id=jobs.id)"
-    " OR (jobs.kind<>'inference' AND slot.current_job_id=jobs.id)))"
+    f" OR (jobs.kind IN {WORKSPACE_KINDS_SQL} AND slot.current_job_id=jobs.id)))"
 )
 
 
@@ -108,18 +106,6 @@ class JobStore(Repository):
             " AND attempt_id=(SELECT current_attempt_id FROM flows WHERE id=j.flow_id)"
             f" AND result_applied_at IS NULL AND {RESOURCE_JOB_SQL} LIMIT 1",
             (flow_id,),
-        )
-
-    def has_unsettled_jobs(self, flow_id: int, *, excluding_job_id: int) -> bool:
-        """Check for another executor or unapplied result without loading job payloads."""
-        return self._db.exists(
-            "SELECT 1 FROM jobs j WHERE flow_id=%s AND id<>%s AND kind<>'inference'"
-            " AND attempt_id=(SELECT current_attempt_id FROM flows WHERE id=j.flow_id)"
-            f" AND {RESOURCE_JOB_SQL}"
-            " AND (state=%s OR (result_received_at IS NOT NULL"
-            " AND result_applied_at IS NULL) OR EXISTS (SELECT 1 FROM workers w"
-            " WHERE w.current_job_id=j.id)) LIMIT 1",
-            (flow_id, excluding_job_id, JobState.RUNNING),
         )
 
     def enqueue_job(
@@ -255,13 +241,6 @@ class JobStore(Repository):
         job.payload = payload
         return task
 
-    def freeze_archive(self, job: Job, task: ArchiveTask) -> None:
-        """Persist the command under the caller's workflow/job locks before dispatch."""
-        self._db.exec(
-            "UPDATE jobs SET payload=%s WHERE id=%s",
-            (Jsonb({**(job.payload or {}), "archive": task.model_dump(mode="json")}), job.id),
-        )
-
     def latest_failed_job(self, flow_id: int) -> Job | None:
         """Return the current failed job; a later job retires every earlier retry candidate."""
         return self._db.one(
@@ -297,26 +276,25 @@ class JobStore(Repository):
             raise ValueError("persisted results can only complete terminal jobs")
         now = self._db.now()
         candidate = self.get_job(job_id)
-        if candidate is None or not candidate.uses_workspace:
+        if candidate is None or candidate.kind in (JobKind.INFERENCE, JobKind.SESSION_ARCHIVE):
             return False
         with self._db.transaction() as tx:
             tx.lock_workflow(candidate.required_flow_id)
-            completed = tx.one(
+            completed = tx.exec(
                 "UPDATE jobs SET state=%s, result_applied_at=%s, updated_at=%s,"
                 " last_error=CASE WHEN last_error=verify_last_error AND %s='done' THEN NULL ELSE last_error END,"
                 " verify_failures=0,verify_next_at=NULL,verify_last_error=NULL"
                 " WHERE id=%s AND state=%s AND result_received_at IS NOT NULL"
-                " AND kind<>'inference' AND result_applied_at IS NULL"
+                f" AND {WRITABLE_JOB_SQL} AND result_applied_at IS NULL"
                 " AND (assigned_worker_id IS NULL OR EXISTS (SELECT 1 FROM workers w"
                 " WHERE w.worker_id=jobs.assigned_worker_id AND w.workspace=jobs.workspace"
                 " AND w.generation=jobs.generation AND (w.current_job_id=jobs.id"
                 " OR (w.current_job_id IS NULL AND EXISTS (SELECT 1 FROM execution_stops s"
                 " WHERE s.job_id=jobs.id AND s.assignment_token=jobs.assignment_token"
-                " AND s.state IN ('stopped','confirmed'))))))"
-                " RETURNING assigned_worker_id",
+                " AND s.state IN ('stopped','confirmed'))))))",
                 (state, now, now, state, job_id, JobState.RUNNING),
-            )
-            if completed is not None:
+            ) == 1
+            if completed and candidate.uses_workspace:
                 # Unstarted control outcomes are preparation failures or explicit
                 # request-validation refusals, neither of which has a worker journal.
                 # A worker terminal proves exit; a started control failure does not.
@@ -326,17 +304,7 @@ class JobStore(Repository):
                     " AND j.result_payload->>'source'='control'))",
                     (job_id,),
                 )
-                if completed["assigned_worker_id"] is not None:
-                    tx.exec(
-                        "UPDATE flow_executions SET recovery_deadline=CASE WHEN EXISTS"
-                        " (SELECT 1 FROM workers WHERE repository IS NULL AND worker_id=%s AND status=%s) THEN NULL ELSE %s END"
-                        " WHERE flow_id=(SELECT f.id FROM jobs j JOIN flows f ON f.current_attempt_id=j.attempt_id"
-                        " WHERE j.id=%s AND j.generation=flow_executions.generation"
-                        " AND j.workspace=flow_executions.workspace AND j.assigned_worker_id=flow_executions.worker_id)"
-                        " AND released_at IS NULL",
-                        (completed["assigned_worker_id"], WorkerStatus.ONLINE, now + self._db.recovery_grace, job_id),
-                    )
-        return completed is not None
+        return completed
 
     def record_control_result(self, job_id: int, terminal: Failed, reason: str) -> None:
         """Record a control-generated terminal outcome while holding the workflow/job locks."""

@@ -35,7 +35,7 @@ from app.persistence.database import Database, Repository, required
 from app.persistence.results import RESOURCE_JOB_SQL, UNCONFIRMED_EFFECT_SQL
 from app.persistence.session_archives import SessionArchiveStore
 
-_EXECUTION_FIELDS = "flow_id,worker_id,workspace,generation,bound_at,recovery_deadline,released_at"
+_EXECUTION_FIELDS = "flow_id,worker_id,workspace,generation,bound_at,released_at"
 
 
 def _delivery_row(**row: Any) -> FlowDelivery | None:
@@ -410,8 +410,7 @@ class FlowStore(Repository):
                 f" AND j.attempt_id=f.current_attempt_id AND j.kind<>'inference' AND {RESOURCE_JOB_SQL}"
                 " AND (j.state='running'"
                 " OR (j.result_received_at IS NOT NULL AND j.result_applied_at IS NULL)"
-                " OR ((j.started_at IS NOT NULL OR j.dispatch_authorized_at IS NOT NULL"
-                " OR (j.kind='archive' AND j.payload->'archive' IS NOT NULL))"
+                " OR ((j.started_at IS NOT NULL OR j.dispatch_authorized_at IS NOT NULL)"
                 " AND j.result_received_at IS NULL AND NOT EXISTS (SELECT 1 FROM execution_stops s"
                 " WHERE s.job_id=j.id AND s.assignment_token=j.assignment_token AND s.state='confirmed'))))"
                 " AND NOT EXISTS (SELECT 1 FROM result_effects e JOIN jobs j ON j.id=e.job_id"

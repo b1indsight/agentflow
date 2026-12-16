@@ -13,7 +13,7 @@ from app.contracts.input_images import attach_refs
 from app.contracts.protocol.execution import CodingResult, CodingTask, Succeeded
 from app.contracts.receipts import decode_result_inbox
 from app.contracts.turn_content import coding_failure_status
-from app.controler.workflow.archive import verify_archive, verify_merge_notice
+from app.controler.workflow.archive import verify_merge_notice
 from app.controler.workflow.attempts import AttemptService
 from app.controler.workflow.creation import FlowService
 from app.controler.workflow.lifecycle import close_delivery, record_merge
@@ -476,24 +476,16 @@ class ControlService:
 
     @staticmethod
     def _retry_delivery_effects(tx: Database, flow: Flow) -> bool:
-        """Validate verified delivery or cleanup before rearming its failed GitHub effects."""
+        """Validate the delivery before rearming its failed GitHub effects."""
         result_store = ResultStore(tx)
         plan = result_store.get_pending_plan(flow.id)
         if (
             plan is None
-            or (plan.pr_turn is None and plan.archive is None)
+            or plan.pr_turn is None
             or plan.state is not JobState.DONE
             or plan.attempt_id != flow.current_attempt_id
         ):
             return False
-        if plan.archive is not None:
-            job = tx.lock_job(plan.job_id)
-            if job is None:
-                return False
-            try:
-                verify_archive(tx, flow, job, plan.archive)
-            except ValueError:
-                return False
         return result_store.retry_failed_effects(plan.job_id)
 
     def notify_flow_state(self, flow: Flow) -> None:

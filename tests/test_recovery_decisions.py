@@ -32,9 +32,6 @@ def expiring(store, *, started=False):
             "UPDATE jobs SET lease_expires_at=%s,recovery_deadline=%s WHERE id=%s",
             (NOW, NOW, job.id),
         )
-        connection.execute(
-            "UPDATE flow_executions SET recovery_deadline=%s WHERE flow_id=%s", (NOW, flow.id)
-        )
     return flow, job
 
 

@@ -8,13 +8,17 @@
 
 ## Unreleased
 
+- 控制端与 Worker 需一起[升级至协议 v53](docs/operations/upgrade.md)。移除旧工作区归档任务及其恢复和重试。PR 合并后，控制端记录合并通知，通过 `worker.stop` 确认原执行停止。会话归档继续独立派发，历史清理回执仍可读取。
+
+- `WorkerView` 和 `FlowExecution` 不再返回 `recovery_deadline`。控制端只使用 Job 的恢复期限，保留数据库里的旧绑定列和历史值，无需迁移。详见[断线恢复](docs/feature-walkthroughs/recovery.md#场景一保留原工作端让它重新连接)。
+
 - Worker 重启后通过本地进程组确认停止，找不到原进程组或无权向该组发送信号时返回停止成功。暂时无法核实进程状态时，Worker 保持连接并单独重试该任务，其他工作区可继续执行。详见[停止确认](docs/operations/cancel-drain.md#停止确认)。
 
 - 旧 worker 停机后，新进程可用相同 `worker_id` 从完整的根目录副本恢复工作区和执行记录。路径、设备号或 inode 变化不再阻止启动。迁移前请[核对副本和外部引用](docs/feature-walkthroughs/recovery.md#同一-worker-id-迁移到新目录)。
 
 - 控制台文件预览支持 Markdown 中的 Mermaid 流程图和独立的 `.mmd`、`.mermaid` 文件。点「预览」在本地生成雾蓝风格的静态图，点「查看源码」返回原文。
 
-- Flow MCP 新增 `create_flow` 和 `send_coding_command`。首次编码或修改 PR 时可创建独立任务，指定基准分支和模型，或向已有 Flow 追加指令。控制端与 Worker 需同时升级至协议 52。详见[调用示例和执行流程](docs/architecture/derivable-flows.md)。
+- Flow MCP 新增 `create_flow` 和 `send_coding_command`。首次编码或修改 PR 时可创建独立任务，指定基准分支和模型，或向已有 Flow 追加指令。详见[调用示例和执行流程](docs/architecture/derivable-flows.md)。
 
 - 任何 Agent Worker（含仅执行推理的原生 Worker）承接推理任务时，优先跟随 Flow 当前 Attempt 的 `coding_agent` 并使用对应后端的工具模型与推理强度设置；仅在缺少该 `coding_agent` 或本机未授权时回退到排名第一的后端。启动分支命名与可选 Skill 选择统一迁入工作区只读 `ASK` 作业（`INITIAL → ASK → CODING`）：Worker 在 `INITIAL` 阶段前置链接常驻 Skill 并持久化固定本地快照引用，`ASK` 阶段在目标工作区原地以工具模型（不附带推送凭据与 MCP）完成命名与可选 Skill 本地建链（已有分支保留原标题与分支，且无可选 Skill 时零模型调用短路），`CODING` 阶段不再安装 Skill。控制端与 Worker 需一起升级到协议 v46，无需数据库迁移。
 

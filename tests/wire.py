@@ -17,6 +17,7 @@ from app.contracts.protocol.execution import (
     AcceptResultArguments,
     AcceptResultRequest,
     AcceptResultResponse,
+    ArchiveResult,
     AssignmentArguments,
     CodingTask,
     ExecuteRequest,
@@ -161,7 +162,7 @@ def heartbeat_message(
 def terminal_items(terminal: TerminalPayload) -> tuple[ExecuteResult, AcceptResultRequest]:
     identity = terminal_id(terminal)
     payload = terminal.result if isinstance(terminal, Succeeded) else None
-    assert not isinstance(payload, InitialTaskResult)
+    assert not isinstance(payload, (InitialTaskResult, ArchiveResult))
     result = ExecuteResult(
         **result_header(execution_call_id(terminal.job_id, terminal.assignment_token), identity),
         method="worker.execute", job_id=terminal.job_id, assignment_token=terminal.assignment_token,

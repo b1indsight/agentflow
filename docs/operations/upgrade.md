@@ -1,6 +1,6 @@
 # 当前版本部署与重启
 
-当前 serve 与 worker 使用 [wire protocol v45](../../app/contracts/protocol.py)。每轮 agent 操作统一为编码 Job，会话归档 Job 通过 `worker.flow_archived` 接收执行回执。升级前先结清旧回执并归档所有 Flow，再一起升级控制端与 worker。控制端启动时为 Attempt 添加等待输入标志、更新控制台视图，并把待发归档通知迁入 `session_archive` Job，保留目标 worker 和会话 ID。[统一编码轮次](../plan/unify-coding-turns.md)
+当前 serve 与 worker 使用[协议 v53](../../app/contracts/protocol/common.py#L13)。v52 与 v53 无法混用。每轮 agent 操作统一为编码 Job，会话归档 Job 通过 `worker.flow_archived` 接收执行回执。升级前先结清旧回执并归档所有 Flow，再一起升级控制端与 worker。控制端启动时为 Attempt 添加等待输入标志、更新控制台视图，并把待发归档通知迁入 `session_archive` Job，保留目标 worker 和会话 ID。[统一编码轮次](../plan/unify-coding-turns.md)
 
 worker 首次打开旧 SQLite 库时，在同一事务内把已确认的 v42 coding 和 revision 回执移到本地历史字段，保留原始回执、摘要和派发标识供核验。
 首次部署选择新数据库/schema 与新 worker root，serve/worker 固定到同一 commit/镜像 digest；
@@ -35,6 +35,8 @@ uv run python -m scripts.migrate_flow_attempts --database-url 'service=restored_
 - 四态迁移不会迁移旧的单行 Worker 主键。须分别核对实际 Worker 身份、root 与 workspace，再迁移到 `(worker_id, workspace)`。保留原 ID、root、HOME 和逐 Flow journal；不要靠复制目录或替换 ID 接管未结执行。更新方式见 [Worker 安装与更新](../deployment/worker-update.md)。
 
 ## 合并归档与资源回收分离
+
+v53 移除了 `worker.execute` 的工作区清理命令和结果，以及注册消息里的 `archive_resume`。旧版 Worker 即使只恢复编码也会发送该字段。请同时更新两端。此变更无需迁移数据库，已完成的[历史清理回执](../../tests/test_receipts.py#L47-L58)仍按原摘要核验。
 
 对可运行的 Flow，Control 核验 PR 合并后先提交业务归档，原 Worker 的停止、精确回执与 GitHub 通知独立收尾。新合并不再派发 Worker ARCHIVE；当前 Control 合并通知写 inbox v3，Worker 执行写 v1。只读历史不参加这套恢复流程。
 

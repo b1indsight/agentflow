@@ -44,6 +44,20 @@ def previous_terminal(version: int = 15) -> dict[str, JsonValue]:
     }
 
 
+def test_v52_archive_inbox_preserves_the_original_digest() -> None:
+    # A pre-upgrade archive result in PostgreSQL remains readable after wire removal.
+    terminal: dict[str, JsonValue] = {
+        "job_id": 5, "assignment_token": "assignment-1", "type": "succeeded",
+        "result": {"flow_id": 3, "attempt_id": 7, "repo": "owner/repo", "worker_id": "worker-1",
+                   "delivery_version": 2, "kind": "archive", "cleanup": "released"},
+    }
+    inbox = decode_result_inbox(
+        {"version": 1, "source": "worker", "terminal": terminal},
+        job_id=5, assignment_token="assignment-1", result_digest="76359e1205f074f7e7f530a9e8001834",
+    )
+    assert inbox.terminal.model_dump(mode="json") == terminal
+
+
 def test_merge_notice_is_local_evidence_not_a_worker_result() -> None:
     notice = MergeArchiveNotice(
         job_id=5, flow_id=3, attempt_id=19, repo="owner/repo", pr_number=17,

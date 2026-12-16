@@ -30,10 +30,10 @@ from app.contracts.protocol.execution import (
     AcceptStop,
     AcceptStopArguments,
     AgentUsage,
+    ArchiveResult,
     ExecuteRequest,
     ExecuteResult,
     ExecutionStopped,
-    HistoricalArchiveResult,
     InitialTaskResult,
     RecoveryRejected,
     Started,
@@ -178,10 +178,6 @@ class WorkerStateCallbacks:
             raise WorkerProtocolError("critical protocol payload rejected; recovery required")
 
     async def on_opened(self) -> None:
-        for flow_id, execution in list(self.runtime.executions.items()):
-            execution.state.reconcile_acknowledgement()
-            if execution.state.load() is None:
-                self.runtime.executions.pop(flow_id)
         if not self.runtime.settings.execute:
             # The protocol requires one stable default workspace even without a repository root.
             inventory = [WorkspaceInventory(workspace="0" * 32, repository=None, generation=1, flow_id=None)]
@@ -415,9 +411,6 @@ class WorkerStateCallbacks:
         assert record is not None
         if reply.result.job_id not in self._stops:
             execution.on_result_accepted(reply.result)
-            execution.state.reconcile_acknowledgement()
-            if execution.state.load() is None:
-                self.runtime.executions.pop(record.flow_id)
         self._clear_accepted(record.job_id, reply)
 
     async def on_stop(self, call: StopExecution, message: ServerMessageUnion) -> None:
@@ -471,7 +464,6 @@ class WorkerStateCallbacks:
         record = execution.state.load()
         assert record is not None
         execution.on_stop_accepted(reply.result)
-        execution.state.reconcile_acknowledgement()
         self._clear_accepted(record.job_id, reply, include_stop=True)
 
     def _clear_accepted(
@@ -550,7 +542,7 @@ class WorkerStateCallbacks:
 
     async def send_terminal(self, terminal: TerminalPayload, agent_usage: AgentUsage | None) -> None:
         result_payload = terminal.result if isinstance(terminal, Succeeded) else None
-        if isinstance(result_payload, (InitialTaskResult, HistoricalArchiveResult)):
+        if isinstance(result_payload, (InitialTaskResult, ArchiveResult)):
             raise WorkerProtocolError("Historical execution receipts cannot be dispatched")
         previous = self.expected_result.get(terminal.job_id)
         if previous is not None:

@@ -1,37 +1,18 @@
-"""Prepare archive work and convert cleanup receipts or merge notices to frozen plans."""
+"""Verify local merge notices and freeze their GitHub effects."""
 
 from datetime import UTC
 
-from app.contracts.protocol.execution import ArchiveResult, ArchiveTask
 from app.contracts.receipts import MergeArchiveNotice
-from app.contracts.result_models import CommentEffect, Effect, EffectState, LabelEffect, ResultPlan
-from app.controler.workflow.plans import failed_plan
-from app.controler.workflow.preparation import FailJob
-from app.domain.models import DeliveryState, Flow, FlowDelivery, FlowState, Job, JobKind, JobState
+from app.contracts.result_models import CommentEffect, Effect, LabelEffect, ResultPlan
+from app.domain.models import (
+    Flow,
+    FlowDelivery,
+    FlowState,
+    Job,
+    JobKind,
+)
 from app.persistence.activity import ActivityStore
-from app.persistence.database import Database
-from app.persistence.flows import AttemptStore, FlowStore
-from app.persistence.jobs import JobStore
-from app.persistence.results import ResultStore
-
-
-async def prepare_archive(
-    job: Job, flow: Flow, *, database: Database, fail: FailJob,
-) -> ArchiveTask | JobState:
-    """Freeze cleanup under the workflow lock, reporting failure after the transaction exits."""
-    try:
-        with FlowStore(database).locked(flow.id) as locked:
-            tx = locked.database
-            fresh = locked.flow
-            current = tx.lock_job(job.id)
-            if fresh is None or current is None:
-                raise ValueError("archive workflow disappeared")
-            archive = archive_task(tx, fresh, current)
-            JobStore(tx).freeze_archive(current, archive)
-            return archive
-    except ValueError as error:
-        await fail(job, str(error))
-        return JobState.FAILED
+from app.persistence.flows import FlowStore
 
 
 def merge_notice_plan(
@@ -46,66 +27,6 @@ def merge_notice_plan(
             flow, notice, done_label=done_label, in_review_label=in_review_label,
         ) if flow.installation_id is not None else [],
     })
-
-
-def archive_plan(
-    tx: Database, base: ResultPlan, flow: Flow, job: Job, result: ArchiveResult, *,
-    done_label: str, in_review_label: str,
-) -> ResultPlan:
-    """Convert a verified cleanup receipt into its local outcome and ordered notifications."""
-    try:
-        verify_archive(tx, flow, job, result)
-    except ValueError as error:
-        return failed_plan(base, str(error))
-    delivery = AttemptStore(tx).get_delivery(flow.id)
-    assert delivery is not None
-    return base.model_copy(
-        update={
-            "flow_state": FlowState.ARCHIVED,
-            "archive": result,
-            "effects": archive_effects(
-                flow, delivery, done_label=done_label, in_review_label=in_review_label,
-            ),
-        }
-    )
-
-
-def archive_task(tx: Database, flow: Flow, job: Job) -> ArchiveTask:
-    """Check current ownership and quiescence before freezing or accepting cleanup."""
-    execution = FlowStore(tx).get_flow_execution(flow.id)
-    delivery = AttemptStore(tx).get_delivery(flow.id)
-    if (
-        flow.state not in {FlowState.FINALIZING, FlowState.BLOCKED}
-        or flow.current_attempt_id is None
-        or job.attempt_id != flow.current_attempt_id
-        or job.kind is not JobKind.ARCHIVE
-        or job.state is not JobState.RUNNING
-        or delivery is None
-        or delivery.state is not DeliveryState.MERGED
-    ):
-        raise ValueError("archive requires an active Flow with a merged delivery")
-    if (execution is None or execution.released_at is not None
-            or execution.worker_id != job.assigned_worker_id):
-        raise ValueError("archive requires the original worker and repository binding")
-    if JobStore(tx).has_unsettled_jobs(flow.id, excluding_job_id=job.id):
-        raise ValueError("archive is blocked by an executor or unapplied result")
-    task = ArchiveTask(
-        flow_id=flow.id, attempt_id=flow.current_attempt_id, repo=flow.repo,
-        worker_id=execution.worker_id,
-        delivery_version=delivery.version,
-    )
-    frozen = (job.payload or {}).get("archive")
-    if frozen is not None and ArchiveTask.model_validate(frozen) != task:
-        raise ValueError("archive ownership changed after dispatch")
-    return task
-
-
-def verify_archive(tx: Database, flow: Flow, job: Job, result: ArchiveResult) -> None:
-    """Accept cleanup only against both the dispatched command and current binding."""
-    expected = archive_task(tx, flow, job)
-    if (job.started_at is None or "archive" not in (job.payload or {})
-            or ArchiveTask.model_validate(result.model_dump(include=set(ArchiveTask.model_fields))) != expected):
-        raise ValueError("archive receipt does not match its frozen command")
 
 
 def verify_merge_notice(
@@ -162,51 +83,19 @@ def archive_effects(
 
 
 def archive_progress(
-    flow: Flow, jobs: list[Job], *, result_store: ResultStore, flows: FlowStore
+    flow: Flow, jobs: list[Job], *, flows: FlowStore
 ) -> str:
-    """Derive operator-visible cleanup progress from existing jobs and frozen results."""
-    archive = next((job for job in reversed(jobs)
-                    if job.kind is JobKind.ARCHIVE and job.attempt_id == flow.current_attempt_id), None)
+    """Report resource settlement independently of the local merge notification."""
+    notice = next((job for job in reversed(jobs)
+                   if job.kind is JobKind.ARCHIVE and job.assigned_worker_id is None
+                   and job.attempt_id == flow.current_attempt_id and job.result_received_at is not None), None)
     if flow.state is FlowState.ARCHIVED:
         binding = flows.get_flow_execution(flow.id)
         cleanup = ("execution binding released" if binding is None or binding.released_at is not None
                    else "workspace cleanup pending on original worker")
-        notification = ("no notification intent" if archive is None
-                        else "GitHub notification complete" if archive.result_applied_at is not None
-                        else "GitHub notification failed; use flow retry" if archive.last_error
+        notification = ("no notification intent" if notice is None
+                        else "GitHub notification complete" if notice.result_applied_at is not None
+                        else "GitHub notification failed; use flow retry" if notice.last_error
                         else "GitHub notification pending")
         return f"archived; {cleanup}; {notification}"
-    if archive is None:
-        return "blocked: no archive job; manual reconciliation required"
-    if archive.result_applied_at is not None and archive.state is JobState.DONE:
-        plan = result_store.get_plan(archive.id)
-        retained = "; workspace retained for reuse" if (
-            plan is not None and plan.archive is not None and plan.archive.cleanup == "released"
-        ) else ""
-        return f"complete at {archive.result_applied_at.isoformat()}{retained}"
-    if archive.result_received_at is not None and archive.result_applied_at is None:
-        plan = result_store.get_plan(archive.id)
-        if plan is not None and plan.archive is not None:
-            cleanup = ("released (workspace retained)" if plan.archive.cleanup == "released"
-                       else "cleaned")
-            unfinished = [record for record in result_store.list_effects(archive.id)
-                          if record.state not in {EffectState.SUCCEEDED, EffectState.SKIPPED}]
-            if unfinished:
-                first = unfinished[0]
-                reason = first.last_error or first.state.value
-                retry = ("; use flow retry after resolving the error"
-                         if first.state is EffectState.FAILED else "")
-                return (f"{cleanup}; GitHub status pending ({len(unfinished)} effects): "
-                        f"{first.effect_key}: {reason}{retry}")
-            return f"{cleanup}; waiting for atomic completion"
-        return "result received; waiting for verification"
-    if archive.state is JobState.FAILED:
-        return "cleanup failed; original worker retained; use flow retry after resolving the error"
-    if archive.state is JobState.RUNNING:
-        return "blocked: original executor status unknown" if archive.recovery_deadline else "cleaning"
-    if any(job.state is JobState.RUNNING for job in jobs):
-        return "waiting for the original executor and its result"
-    binding = flows.get_flow_execution(flow.id)
-    if binding is None or binding.released_at is not None:
-        return "blocked: original binding is missing; manual reconciliation required"
-    return "waiting for the original worker"
+    return "GitHub notification pending" if notice is not None else "waiting for execution settlement"

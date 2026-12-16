@@ -16,8 +16,6 @@ from pydantic import JsonValue, ValidationError
 
 from app.contracts.conversation import ConversationFailure
 from app.contracts.protocol.execution import (
-    ArchiveResult,
-    ArchiveTask,
     AskResult,
     AskTask,
     AssignmentArguments,
@@ -173,17 +171,6 @@ class WorkerExecutor:
         *, tool_caller: FlowToolCaller
     ) -> ExecutionResult:
         """Use the execution owner's tool caller, independent of the current connection."""
-        if isinstance(task, ArchiveTask):
-            if self.worker_id != task.worker_id:
-                raise ValueError("archive task belongs to another worker")
-            binding = self.state.verify_cleanup(task)
-            record = self.state.load()
-            assert record is not None
-            cleanup = await self.workspaces.release(
-                binding, job_id=record.job_id, token=record.assignment_token,
-            )
-            return ArchiveResult(**task.model_dump(), cleanup=cleanup)
-
         scope = push_redactions.set(self.state.push_tokens)
         try:
             if isinstance(task, WorkspaceInitTask):

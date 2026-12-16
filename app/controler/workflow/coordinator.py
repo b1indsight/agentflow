@@ -20,7 +20,6 @@ from app.contracts.protocol.execution import (
 )
 from app.controler.config import ServerSettings
 from app.controler.review.triage import triage_review
-from app.controler.workflow.archive import prepare_archive
 from app.controler.workflow.attempts import AttemptService
 from app.controler.workflow.preparation import (
     AttemptTaskUnavailable,
@@ -334,8 +333,6 @@ class JobCoordinator:
             except AttemptTaskUnavailable as exc:
                 await self.fail(job, str(exc))
                 return JobState.FAILED
-        if job.kind is JobKind.ARCHIVE:
-            return await prepare_archive(job, flow, database=self.database, fail=self.fail)
         raise ValueError(f"unsupported job kind: {job.kind}")
 
     async def _assignment_secret(self, job: Job, task: ExecutionTask) -> PushCapability | None:

@@ -311,9 +311,7 @@ def flow_show(flow_id: int) -> None:
             )
         jobs = store.jobs.list_jobs(f.id)
         if not f.history_only and delivery is not None and delivery.state is DeliveryState.MERGED:
-            typer.echo(
-                f"  archive: {archive_progress(f, jobs, result_store=store.results, flows=store.flows)}"
-            )
+            typer.echo(f"  archive: {archive_progress(f, jobs, flows=store.flows)}")
         for job in jobs:
             recovery = _remaining(job.recovery_deadline)
             result = "received" if job.result_received_at is not None else "-"
