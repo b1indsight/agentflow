@@ -14,13 +14,12 @@ from app.contracts.console import CreateFlowRequest
 from app.domain.models import WorkspaceDiff, WorkspaceInventory
 from app.worker.state.database import KeyValue
 from app.worker.workspace.skill import SkillLinks, SkillService, version_key
-from app.worker.workspace.vcs import VcsVerificationError
+from app.worker.workspace.vcs import VcsVerificationError, ensure_seed
 from app.worker.workspace.workspace_diff import workspace_diff
 from app.worker.workspace.workspaces import (
     RepositoryWorkspaces,
     WorkspaceBinding,
     WorkspaceOwnershipError,
-    initial_checkout,
 )
 from tests.test_vcs import _git, _git_fixture, _jj
 from tests.test_worker_github_environment import capability
@@ -556,19 +555,25 @@ async def test_legacy_populated_checkout_without_baseline_is_preserved(tmp_path)
     assert (path / "draft").read_text() == "in progress"
 
 
-async def test_initial_authority_is_local_to_the_task_and_first_sync_does_not_block_siblings(tmp_path):
+async def test_initial_authority_is_local_to_one_get_and_first_sync_does_not_block_siblings(tmp_path, monkeypatch):
     _, _, _, pool = seeded_pool(tmp_path)
     other = await acquire(pool, 1)
     sibling = await pool.get(other)
     binding = WorkspaceBinding(workspace=pool.inventory()[2].workspace, repository="owner/repo",
                                generation=1, flow_id=2)
     skills = SkillService.for_pool(pool)
-    with initial_checkout(pool, lambda: binding, base_branch="main", push_token=None, skills=skills):
-        with pytest.raises(WorkspaceOwnershipError):
-            await asyncio.create_task(pool.get(binding))
-        with pytest.raises(WorkspaceOwnershipError):
-            await pool.get(other)
+    with pytest.raises(WorkspaceOwnershipError, match="target changed"):
+        await pool.get(other, initial_target=lambda: binding, base_branch="main", skills=skills)
 
+    async def fetch(*args, **kwargs):
+        # Inheriting INITIAL authority would deadlock a nested lookup on this repository's lock.
+        async with asyncio.timeout(5):
+            with pytest.raises(WorkspaceOwnershipError):
+                await asyncio.create_task(pool.get(binding))
+            assert (await pool.get(other)).path == sibling.path
+        return await ensure_seed(*args, **kwargs)
+
+    monkeypatch.setattr("app.worker.workspace.workspaces.ensure_seed", fetch)
     waiting = asyncio.Event()
     resume = asyncio.Event()
 

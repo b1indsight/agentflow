@@ -311,3 +311,9 @@ Runtime 负责执行授权、取消和等待旧执行器退出，包括等待异
 修订 008 仍让 Runtime 遍历上报库存，单个工作区的状态和操作分属两个类型。本次移除 `WorkspaceSlot` 和 `assigned_slot()`。[`RepositoryWorkspaces`](../architecture/roadmap.md) 直接管理 `Workspace` 集合，负责注册、查找、跨位置交接和持久化。`Workspace` 保存自身状态并准备目录。SQLite 键、序列化字段和通信格式保持兼容。
 
 [接单示例](../../tests/test_workspace_handoff.py#L28-L63)中，未登记的位置和要求换代的 CODING 都会被拒绝，SQLite 中查不到新任务日志。合法的新一代 INITIAL 通过 `for_assignment` 取得已登记的位置，Runtime 只需确认其他执行器已经退出。此时接单日志记录新代次，库存尚未改变。发送 Started 后，执行器才通过 `await workspaces.get(binding)` 取得可用目录。这样接单不需要自行判断库存，也不会提前清理旧目录。见[交接与中断恢复](../feature-walkthroughs/recovery.md#合并后如何回收工作区)。
+
+### 010 将初始化权限限定到一次工作区获取
+
+修订 009 后，执行器仍需先用 `initial_checkout` 在工作区管理类中登记异步任务的初始化权限。该任务内的其他读取也会看到这份权限。这次移除登记和撤销步骤。已启动的 [INITIAL](../../app/worker/execution/executor.py#L223-L242) 在一次 `get` 调用中传入实时日志目标、分支、凭据和 Skill 服务。管理类在取得锁和完成异步准备后复核目标。ASK、CODING 和差异查询仍只传 `binding`。
+
+[验收示例](../../tests/test_worker_workspaces.py#L558-L599)在 INITIAL 刷新仓库时，从子任务读取尚未就绪的目标，预期读取失败。同一异步任务嵌套读取另一个已就绪的工作区，预期成功。首次 Skill 同步期间，其他工作区仍能查询差异。详见[工作区恢复说明](../feature-walkthroughs/recovery.md#合并后如何回收工作区)。

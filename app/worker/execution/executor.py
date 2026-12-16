@@ -61,12 +61,8 @@ from app.worker.workspace.vcs import (
     verify_revision_outcome,
     verify_vcs_outcome,
 )
-from app.worker.workspace.workspaces import (
-    RepositoryWorkspaces,
-    Workspace,
-    WorkspaceOwnershipError,
-    initial_checkout,
-)
+from app.worker.workspace.workspace import Workspace, WorkspaceOwnershipError
+from app.worker.workspace.workspaces import RepositoryWorkspaces
 
 VCS_VERIFICATION_EXIT_CODE = 65
 CORRECTION_LIMIT = 1
@@ -187,12 +183,7 @@ class WorkerExecutor:
         scope = push_redactions.set(self.state.push_tokens)
         try:
             if isinstance(task, WorkspaceInitTask):
-                capability = await self._credentials(secret, task.repo, assignment)
-                with initial_checkout(
-                    self.workspaces, lambda: self.state.workspace_target(assignment),
-                    base_branch=task.base_branch, push_token=capability, skills=self.skills,
-                ):
-                    await self._open_workspace(assignment)
+                await self._open_workspace(assignment, secret)
                 return WorkspaceInitResult()
 
             if task.coding_agent is None or task.coding_agent == self.code_agent.backend:
@@ -229,16 +220,24 @@ class WorkerExecutor:
                 logger.debug("usage unavailable after coding: {}", type(error).__name__)
         return result
 
-    async def _open_workspace(self, assignment: AssignmentArguments) -> Workspace:
+    async def _open_workspace(
+        self, assignment: AssignmentArguments, secret: PushCapability | None = None,
+    ) -> Workspace:
         binding = self.state.workspace_target(assignment)
-        try:
-            workspace = await self.workspaces.get(binding)
-        except WorkspaceOwnershipError as error:
-            if isinstance(assignment.task, WorkspaceInitTask):
-                raise
-            # Keep the public failure detail used in retry prompts.
-            kind = "ask" if isinstance(assignment.task, AskTask) else "coding"
-            raise VcsVerificationError("binding", f"{kind} workspace changed") from error
+        task = assignment.task
+        if isinstance(task, WorkspaceInitTask):
+            capability = await self._credentials(secret, task.repo, assignment)
+            workspace = await self.workspaces.get(
+                binding, initial_target=lambda: self.state.workspace_target(assignment),
+                base_branch=task.base_branch, push_token=capability, skills=self.skills,
+            )
+        else:
+            try:
+                workspace = await self.workspaces.get(binding)
+            except WorkspaceOwnershipError as error:
+                # Keep the public failure detail used in retry prompts.
+                kind = "ask" if isinstance(task, AskTask) else "coding"
+                raise VcsVerificationError("binding", f"{kind} workspace changed") from error
         self.state.bind_workspace(workspace.binding)
         return workspace
 

@@ -11,7 +11,6 @@ import json
 import re
 import shutil
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from uuid import uuid4
@@ -61,22 +60,6 @@ class _Initialization:
             raise WorkspaceOwnershipError("workspace", "initialization target changed")
 
 
-@contextmanager
-def initial_checkout(
-    pool: RepositoryWorkspaces, target: Callable[[], WorkspaceBinding], *,
-    base_branch: str, push_token: PushCapability | None, skills: SkillService, remote: str = "origin",
-) -> Iterator[None]:
-    """Only the started INITIAL task can prepare its journal target, never child tasks or readers."""
-    task = asyncio.current_task()
-    if task is None or task in pool._initial:
-        raise RuntimeError("expected a single INITIAL per task")
-    pool._initial[task] = _Initialization(target, base_branch, remote, skills, push_token)
-    try:
-        yield
-    finally:
-        del pool._initial[task]
-
-
 class RepositoryWorkspaces:
     """Own registered directories on one event loop under the runtime's root lock.
 
@@ -91,7 +74,6 @@ class RepositoryWorkspaces:
         self.root = root.absolute()
         self.worker_id = worker_id
         self.limit = limit
-        self._initial: dict[asyncio.Task[object], _Initialization] = {}
         self._repository_locks: dict[str, asyncio.Lock] = {}
         self._opened_directories: dict[Path, tuple[int, int]] = {}
 
@@ -321,16 +303,21 @@ class RepositoryWorkspaces:
     def _repository_lock(self, repository: str) -> asyncio.Lock:
         return self._repository_locks.setdefault(repository, asyncio.Lock())
 
-    async def get(self, binding: WorkspaceBinding) -> Workspace:
+    async def get(
+        self, binding: WorkspaceBinding, *,
+        initial_target: Callable[[], WorkspaceBinding] | None = None,
+        base_branch: str | None = None, remote: str = "origin",
+        push_token: PushCapability | None = None, skills: SkillService | None = None,
+    ) -> Workspace:
         """Return a usable checkout with a baseline and completed always-on skill setup.
 
-        Only the current INITIAL may finish interrupted work. All other callers require
-        the exact ready binding, including on reconnect.
+        Only a started INITIAL supplies a live journal target. Its authority lasts for this
+        call alone. Readers and reconnects require the exact ready binding.
         """
-        task = asyncio.current_task()
-        initial = self._initial.get(task) if task is not None else None
-        if initial is not None:
-            await self._initialize(binding, initial)
+        if initial_target is not None:
+            if base_branch is None or skills is None:
+                raise ValueError("INITIAL requires a base branch and skill service")
+            await self._initialize(binding, _Initialization(initial_target, base_branch, remote, skills, push_token))
         workspace = self._owned(binding)
         require_repository(self._directory(workspace))
         return workspace._open(self._current_path, self._repository_lock(binding.repository))
