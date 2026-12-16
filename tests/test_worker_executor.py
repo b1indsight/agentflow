@@ -146,7 +146,7 @@ async def initial_workspace(tmp_path):
     _git("push", "origin", "main", cwd=target)
     journal, pool = await assigned_workspace(tmp_path)
     assignment = journal.assignment
-    await pool.claim("owner/repo", assignment.flow_id, assignment.workspace, assignment.generation,
+    await pool.claim(journal.workspace_target(assignment),
                      base_branch="main", remote="origin", push_token=None)
     return journal, pool
 
@@ -523,7 +523,7 @@ async def test_initial_resumes_unfinished_work_with_new_credentials_after_25_hou
     )
     assert isinstance(result, CodingResult)
     assert len(agent.started) == len(agent.resumed) == 1
-    assert agent.started[0][1] == pool.path(pool.lookup("owner/repo", journal.flow_id))
+    assert agent.started[0][1] == pool.open_existing(journal.load().workspace)
     assert task_content in agent.started[0][0]
     assert result.exit_code == 0 and result.delivery_receipt is not None
     assert journal.coding_vcs(1) is VcsKind.GIT and result.branch == "flow/issue-8"
@@ -565,7 +565,7 @@ async def test_stop_preserves_edits_until_next_initial_prepares_new_generation(
     result = await executor.execute(received.task, assignment_secret(), tool_caller=RecordingToolCaller())
     journal.complete(result)
     binding = journal.load().workspace
-    repo = pool.path(binding)
+    repo = pool.open_existing(binding)
     before = manifest_json(pool)
     owner = WorkerExecution(worker_id="worker-1", executor=executor, state=journal)
     fence = StopFence(request_id="stop", flow_id=received.flow_id, job_id=received.job_id,
@@ -574,21 +574,47 @@ async def test_stop_preserves_edits_until_next_initial_prepares_new_generation(
     assert journal.load().stopped == receipt
     owner.on_stop_accepted(fence)
     assert manifest_json(pool) == before
-    assert pool.lookup("owner/repo", received.flow_id) == binding
+    assert pool.open_existing(binding) == repo
     assert (repo / "README.md").read_text() == "stopped tracked edit"
     assert (repo / "untracked").read_text() == "stopped untracked edit"
 
-    newer = await pool.claim("owner/repo", received.flow_id, binding.workspace, binding.generation + 1,
-                             base_branch="main", remote="origin", push_token=None)
-    assert newer.generation == binding.generation + 1 and pool.path(newer) == repo
+    newer = binding.model_copy(update={"generation": binding.generation + 1})
+    assert await pool.claim(newer, base_branch="main", remote="origin", push_token=None) == repo
+    assert pool.open_existing(newer) == repo
     assert (repo / "README.md").read_text() == "base\n"
     assert not (repo / "untracked").exists()
 
 
+@pytest.mark.parametrize("kind", ["ask", "coding"])
+async def test_late_job_cannot_follow_flow_to_another_checkout(tmp_path, initial_workspace, kind):
+    # A delayed job still selects the original location after the Flow moves.
+    journal, pool = initial_workspace
+    assignment = journal.assignment
+    target = journal.workspace_target(assignment)
+    other = next(item for item in pool.inventory() if item.repository == target.repository and item.flow_id is None)
+    moved = target.model_copy(update={"workspace": other.workspace, "generation": other.generation})
+    repo = await pool.claim(moved, base_branch="main", remote="origin", push_token=None)
+    (repo / "draft").write_text("in progress")
+    before = manifest_json(pool)
+    agent = RecordingAgent()
+    executor = WorkerExecutor(tmp_path, agent, worker_id=pool.worker_id, state=journal, workspaces=pool)
+    if kind == "ask":
+        assignment.task = AskTask(flow_id=target.flow_id, attempt_id=1, repo=target.repository, issue_number=None,
+                                  task_content="Name the branch", need_naming=True)
+        with pytest.raises(VcsVerificationError, match="ask workspace changed"):
+            await executor.execute(assignment.task, None, tool_caller=RecordingToolCaller())
+    else:
+        result = await executor.execute(assignment.task, assignment_secret(), tool_caller=RecordingToolCaller())
+        assert (result.failure_stage, result.failure_detail) == ("binding", "coding workspace changed")
+    assert not agent.started and not agent.resumed and not journal.load().workspace_bound
+    assert manifest_json(pool) == before
+    assert (repo / "draft").read_text() == "in progress"
+
+
 async def test_ask_short_circuits_without_candidates_and_rejects_workspace_edits(tmp_path, initial_workspace):
     journal, pool = initial_workspace
-    binding = pool.lookup("owner/repo", journal.assignment.flow_id)
-    repo = pool.path(binding)
+    binding = journal.workspace_target(journal.assignment)
+    repo = pool.open_existing(binding)
 
     # 1. Existing-branch Ask with no optional skills short-circuits with zero agent calls.
     idle_agent = RecordingAgent()

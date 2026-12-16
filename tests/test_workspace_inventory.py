@@ -56,8 +56,10 @@ def init_assignment(flow: int, workspace: str, generation: int = 1) -> Assignmen
 
 
 async def claim(pool, flow, target):
-    return await pool.claim("owner/repo", flow, target.workspace, target.generation,
-                            base_branch="main", remote="origin", push_token=None)
+    binding = WorkspaceBinding(repository="owner/repo", flow_id=flow, workspace=target.workspace,
+                               generation=target.generation)
+    await pool.claim(binding, base_branch="main", remote="origin", push_token=None)
+    return binding
 
 
 def test_default_workspace_is_real_stable_and_not_adopted_after_replacement(tmp_path):
@@ -116,7 +118,19 @@ async def test_exact_claim_accepts_assigned_generation_and_rejects_stale_or_conf
     assert [item.workspace for item in inventory if item.flow_id == 1] == [first.workspace]
     previous = next(item for item in inventory if item.workspace == second.workspace)
     assert previous.flow_id is None and previous.generation == second.generation
-    assert pool.lookup("owner/repo", 1) == moved
+    assert pool.open_existing(moved).name == first.workspace
+    # A late request must not follow the Flow to its new directory or prepare another one.
+    before = manifest_json(pool)
+    for stale in (
+        bound,
+        moved.model_copy(update={"generation": moved.generation + 1}),
+        moved.model_copy(update={"flow_id": 2}),
+        moved.model_copy(update={"repository": "other/repo"}),
+        moved.model_copy(update={"workspace": second.workspace}),
+    ):
+        with pytest.raises(VcsVerificationError, match="ownership"):
+            pool.open_existing(stale)
+    assert manifest_json(pool) == before
 
 
 @pytest.mark.parametrize("overflow", [False, True])
@@ -140,7 +154,9 @@ async def test_restart_retains_fence_until_newer_claim(tmp_path, overflow):
     with pytest.raises(VcsVerificationError, match="identity or generation"):
         await claim(restarted, 1, target)
     assert manifest_json(restarted) == before
-    assert restarted.lookup("owner/repo", 2) == newer
+    with pytest.raises(VcsVerificationError, match="ownership"):
+        restarted.open_existing(binding)
+    assert restarted.open_existing(newer).name == target.workspace
     item = next(i for i in restarted.inventory() if i.workspace == target.workspace)
     assert item.flow_id == 2 and item.generation == newer.generation
 
@@ -312,7 +328,7 @@ async def test_remounted_volume_retains_execution_evidence_for_original_worker(t
         RepositoryWorkspaces(root, "worker-b").initialize()
     restored = RepositoryWorkspaces(root, "worker-a")
     restored.initialize()
-    assert restored.lookup("owner/repo", 3) == original.workspace
+    assert restored.open_existing(original.workspace).name == target.workspace
     assert ExecutionState(root, 3).load() == original
 
 
@@ -330,7 +346,7 @@ async def test_late_result_ack_never_mutates_newer_binding(tmp_path):
     before = manifest_json(pool)
     state.acknowledge(1, JobState.FAILED)
     assert manifest_json(pool) == before
-    assert pool.lookup("owner/repo", 2) == newer
+    assert pool.open_existing(newer).name == target.workspace
     assert state.load().workspace == binding
 
 

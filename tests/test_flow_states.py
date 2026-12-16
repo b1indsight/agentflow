@@ -215,17 +215,9 @@ async def test_failed_initial_attempt_stops_workspace_before_resume(
         )
     )
     state.record_started()
-    binding = await pool.claim(
-        flow.repo,
-        flow.id,
-        job.workspace,
-        job.generation,
-        base_branch=task.base_branch,
-        remote="origin",
-        push_token=None,
-    )
+    binding = state.workspace_target(state.assignment)
+    workspace = await pool.claim(binding, base_branch=task.base_branch, remote="origin", push_token=None)
     state.bind_workspace(binding)
-    workspace = executor.workspaces.path(binding)
     _git("checkout", "-b", task.branch, cwd=workspace)
     _git("push", "origin", task.branch, cwd=workspace)
     (workspace / "README.md").write_text("unfinished old-round changes")
@@ -262,7 +254,7 @@ async def test_failed_initial_attempt_stops_workspace_before_resume(
     assert store.flows.get_flow(flow.id).state is FlowState.ARCHIVED
     assert (workspace / "README.md").read_text() == "unfinished old-round changes"
     assert (workspace / "unfinished.txt").exists()
-    assert pool.lookup(flow.repo, flow.id) == binding
+    assert pool.open_existing(binding) == workspace
     assert next(w for w in store.workers.list_workspaces("worker-a")
                 if w.workspace == job.workspace).generation == binding.generation + 1
     owner.on_stop_accepted(stop.fence())
@@ -290,15 +282,8 @@ async def test_failed_initial_attempt_stops_workspace_before_resume(
     )
     assert not state.load().workspace_bound
     state.record_started()
-    next_binding = await pool.claim(
-        flow.repo,
-        flow.id,
-        next_job.workspace,
-        next_job.generation,
-        base_branch=next_task.base_branch,
-        remote="origin",
-        push_token=None,
-    )
+    next_binding = state.workspace_target(state.assignment)
+    assert await pool.claim(next_binding, base_branch=next_task.base_branch, remote="origin", push_token=None) == workspace
     state.bind_workspace(next_binding)
     assert next_binding.generation > binding.generation
     assert (workspace / "README.md").read_text() == "base\n"

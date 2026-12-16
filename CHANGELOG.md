@@ -8,6 +8,8 @@
 
 ## Unreleased
 
+- Worker 统一按接单时记录的仓库、Flow、位置和代次打开工作区。只有 INITIAL 可以准备目录，迟到的 ASK 和 CODING 不会跟随 Flow 切换目录。详见[工作区交接](docs/feature-walkthroughs/recovery.md#合并后如何回收工作区)。
+
 - 控制端与 Worker 需一起[升级至协议 v53](docs/operations/upgrade.md)。移除旧工作区归档任务及其恢复和重试。PR 合并后，控制端记录合并通知，通过 `worker.stop` 确认原执行停止。会话归档继续独立派发，历史清理回执仍可读取。
 
 - `WorkerView` 和 `FlowExecution` 不再返回 `recovery_deadline`。控制端只使用 Job 的恢复期限，保留数据库里的旧绑定列和历史值，无需迁移。详见[断线恢复](docs/feature-walkthroughs/recovery.md#场景一保留原工作端让它重新连接)。

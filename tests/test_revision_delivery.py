@@ -33,6 +33,7 @@ from app.domain.models import (
     TriageVerdict,
     VcsKind,
     Verdict,
+    WorkspaceBinding,
 )
 from app.domain.review_models import FeedbackUpdate
 from app.github import (
@@ -84,9 +85,9 @@ async def revision_workspace(tmp_path):
     shutil.move(seed, managed_seed)
     pool = RepositoryWorkspaces(root, "w", limit=2)
     location = (await pool.provision("owner/repo"))[1]
-    binding = await pool.claim("owner/repo", 1, location.workspace, location.generation,
-                               base_branch="main", remote="origin", push_token=None)
-    target = pool.path(binding)
+    binding = WorkspaceBinding(repository="owner/repo", flow_id=1, workspace=location.workspace,
+                               generation=location.generation)
+    target = await pool.claim(binding, base_branch="main", remote="origin", push_token=None)
     _git("checkout", "-b", "flow/1", cwd=target)
     (target / "initial.txt").write_text("published by the first agent\n")
     _git("add", "initial.txt", cwd=target)
@@ -147,9 +148,9 @@ async def revision_backend(revision_workspace, request):
     return request.param
 
 
-def assigned_state(root, task, pool, secret):
+def assigned_state(root, task, secret):
     state = ExecutionState(root, task.flow_id)
-    binding = pool.lookup(task.repo, task.flow_id)
+    binding = state.load().workspace
     state.assignment = AssignmentArguments(job_id=1, flow_id=task.flow_id, assignment_token="token",
         task=task, workspace=binding.workspace, generation=binding.generation, secret=secret)
     return state
@@ -196,7 +197,7 @@ class RevisionAgent:
 async def test_correction_keeps_backend_diagnostics_out_of_the_resumed_session(revision_workspace):
     root, repo, task, secret, pool = revision_workspace
     agent = RevisionAgent(repo, behavior="timeout")
-    result = await WorkerExecutor(root, agent, state=assigned_state(root, task, pool, secret),
+    result = await WorkerExecutor(root, agent, state=assigned_state(root, task, secret),
                                   worker_id="w", workspaces=pool).execute(task, secret, tool_caller=RecordingToolCaller())
     assert result.failure_detail == "/private/agent-diagnostic"
     _, _, correction = agent.calls[1]
@@ -229,7 +230,7 @@ async def test_explicit_retry_leaves_branch_reconciliation_to_original_session(
             return await super().resume(session_id, prompt, cwd=cwd, context=context)
 
     agent = ReconcilingAgent(repo)
-    result = await WorkerExecutor(root, agent, state=assigned_state(root, task, pool, secret), worker_id="w",
+    result = await WorkerExecutor(root, agent, state=assigned_state(root, task, secret), worker_id="w",
                                   workspaces=pool).execute(task, secret, tool_caller=RecordingToolCaller())
     assert result.exit_code == 0, result.failure_detail
     assert result.baseline_sha == baseline
@@ -259,7 +260,7 @@ async def test_retry_keeps_unfinished_edits_but_does_not_accept_an_unpushed_comm
                 _git("commit", "-am", "Local change", cwd=cwd)
             return CodingExecutionResult(session_id, revision_output().model_dump_json(), 0)
 
-    result = await WorkerExecutor(root, UnpublishedAgent(repo), state=assigned_state(root, task, pool, secret), worker_id="w",
+    result = await WorkerExecutor(root, UnpublishedAgent(repo), state=assigned_state(root, task, secret), worker_id="w",
                                   workspaces=pool).execute(task, secret, tool_caller=RecordingToolCaller())
     assert len(ExecutionState(root, task.flow_id).load().invocations) == 2
     assert result.exit_code != 0 and result.failure_stage in {"push", "delivery"}
@@ -271,7 +272,7 @@ async def test_explicit_retry_reports_missing_session_without_fallback(revision_
     root, repo, task, secret, pool = revision_workspace
     task = task.model_copy(update={"task_content": "Push failed", "resume_session_id": session})
     agent = RevisionAgent(repo, "missing")
-    result = await WorkerExecutor(root, agent, state=assigned_state(root, task, pool, secret), worker_id="w",
+    result = await WorkerExecutor(root, agent, state=assigned_state(root, task, secret), worker_id="w",
                                   workspaces=pool).execute(task, secret, tool_caller=RecordingToolCaller())
     assert result.exit_code != 0 and result.failure_stage == "session"
     assert [call[0] for call in agent.calls] == (["resume"] if session else [])
@@ -368,7 +369,7 @@ async def test_answer_does_not_synchronize_external_updates(
     task = task.model_copy(update={"purpose": "answer"})
     before = await local_commit(repo)
     agent = RevisionAgent(repo)
-    result = await WorkerExecutor(root, agent, state=assigned_state(root, task, pool, secret), worker_id="w",
+    result = await WorkerExecutor(root, agent, state=assigned_state(root, task, secret), worker_id="w",
                                   workspaces=pool).execute(task, secret, tool_caller=RecordingToolCaller())
     assert result.exit_code == 0
     assert result.baseline_sha is None
@@ -381,10 +382,7 @@ async def test_answer_does_not_synchronize_external_updates(
 async def test_expired_revision_reconciles_before_resuming(revision_workspace, monkeypatch, state_at_expiry):
     root, repo, task, secret, pool = revision_workspace
     task = task.model_copy(update={"coding_agent": "amp"})
-    state = ExecutionState(root, task.flow_id)
-    binding = pool.lookup(task.repo, task.flow_id)
-    state.assignment = AssignmentArguments(job_id=1, flow_id=1, assignment_token="token", task=task,
-        workspace=binding.workspace, generation=binding.generation, secret=secret)
+    state = assigned_state(root, task, secret)
     now = datetime.now(UTC)
     monkeypatch.setattr("app.worker.execution.executor.utcnow", lambda: now)
     agent = RevisionAgent(repo)
@@ -438,10 +436,11 @@ async def test_expired_revision_reconciles_before_resuming(revision_workspace, m
 async def test_revision_verifies_real_git_delivery(revision_workspace, behavior, success):
     # A successful process can leave unpushed or dirty work; neither closes review feedback.
     root, repo, task, secret, pool = revision_workspace
-    binding = pool.lookup(task.repo, task.flow_id)
+    binding = ExecutionState(root, task.flow_id).load().workspace
+    assert pool.open_existing(binding) == repo
     before = manifest_json(pool)
     agent = RevisionAgent(repo, behavior)
-    result = await WorkerExecutor(root, agent, state=assigned_state(root, task, pool, secret), worker_id="w",
+    result = await WorkerExecutor(root, agent, state=assigned_state(root, task, secret), worker_id="w",
                                    workspaces=pool).execute(task, secret, tool_caller=RecordingToolCaller())
     assert (result.exit_code == 0) is success
     assert manifest_json(pool) == before
@@ -474,7 +473,7 @@ async def test_answer_checks_only_local_commit(revision_workspace, behavior, suc
     task = task.model_copy(update={"purpose": "answer"})
     before_config = (repo / ".git/config").read_bytes()
     agent = RevisionAgent(repo, behavior)
-    result = await WorkerExecutor(root, agent, state=assigned_state(root, task, pool, secret), worker_id="w",
+    result = await WorkerExecutor(root, agent, state=assigned_state(root, task, secret), worker_id="w",
                                   workspaces=pool).execute(task, secret, tool_caller=RecordingToolCaller())
     assert (result.exit_code == 0) is success
     assert "Do not modify code" in agent.calls[0][2]
@@ -830,7 +829,7 @@ async def test_answer_checks_real_jj_working_commit(revision_workspace, changed_
                 await _jj("new", "-m", "Unexpected new commit", cwd=repo, env=env)
             return CodingExecutionResult(session_id, revision_output().model_dump_json(), 0)
 
-    result = await WorkerExecutor(root, AnswerAgent(repo), state=assigned_state(root, task, pool, secret),
+    result = await WorkerExecutor(root, AnswerAgent(repo), state=assigned_state(root, task, secret),
                                   worker_id="w", workspaces=pool).execute(
         task, secret, tool_caller=RecordingToolCaller())
     assert (result.exit_code == 0) is not changed_commit

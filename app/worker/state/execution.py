@@ -32,6 +32,15 @@ from app.worker.state.record import AgentInvocationRecord, ExecutionRecord
 _TERMINAL: TypeAdapter[TerminalPayload] = TypeAdapter(TerminalPayload)
 
 
+def _assignment_workspace(assignment: AssignmentArguments) -> WorkspaceBinding:
+    return WorkspaceBinding(
+        workspace=assignment.workspace,
+        repository=assignment.task.repo,
+        generation=assignment.generation,
+        flow_id=assignment.flow_id,
+    )
+
+
 class ExecutionState:
     """Own exactly one Flow's durable evidence, independent of other concurrent executions.
 
@@ -84,29 +93,28 @@ class ExecutionState:
         if (record.job_id, record.assignment_token) != (job_id, token):
             raise ExecutionStateError("recovery response does not match the worker session")
 
+    def _assigned_record(self, assignment: AssignmentArguments) -> ExecutionRecord:
+        record = self._required()
+        if (
+            self.assignment is not assignment
+            or (record.job_id, record.assignment_token) != (assignment.job_id, assignment.assignment_token)
+            or record.workspace != _assignment_workspace(assignment)
+        ):
+            raise ExecutionStateError("assignment does not match the worker session")
+        return record
+
+    def workspace_target(self, assignment: AssignmentArguments) -> WorkspaceBinding:
+        """Return the exact target recorded before this job started, even before preparation."""
+        record = self._assigned_record(assignment)
+        if record.state != "started" or record.workspace is None:
+            raise ExecutionStateError("workspace requires a started assignment")
+        return record.workspace
+
     def resume(self, *, executor_active: bool) -> None:
         """Validate a reconnect against the original in-memory assignment."""
-        record = self._required()
-        assignment = self.assignment
-        if assignment is None:
+        if self.assignment is None:
             raise ExecutionStateError("serve resumed an assignment without a live executor")
-        if (
-            record.workspace is None
-            or (
-                assignment.job_id,
-                assignment.flow_id,
-                assignment.assignment_token,
-                assignment.workspace,
-                assignment.generation,
-            ) != (
-                record.job_id,
-                record.flow_id,
-                record.assignment_token,
-                record.workspace.workspace,
-                record.workspace.generation,
-            )
-        ):
-            raise ExecutionStateError("recovery response does not match the worker session")
+        record = self._assigned_record(self.assignment)
         # A live task may finish after Register but before the resume decision. Its durable
         # result can rebind only with the original in-memory assignment, never after restart.
         if record.terminal is not None and not record.acknowledged and record.stopped is None:
@@ -159,12 +167,7 @@ class ExecutionState:
             raise ExecutionStateError("assignment does not match this Flow journal")
         previous = self.load()
         agent = None if isinstance(assignment.task, WorkspaceInitTask) else assignment.task.coding_agent
-        selected = WorkspaceBinding(
-            workspace=assignment.workspace,
-            repository=assignment.task.repo,
-            generation=assignment.generation,
-            flow_id=assignment.flow_id,
-        )
+        selected = _assignment_workspace(assignment)
         if previous is not None and not previous.acknowledged:
             if (previous.job_id, previous.assignment_token, previous.workspace, previous.coding_agent) == (
                 assignment.job_id, assignment.assignment_token, selected, agent,

@@ -78,3 +78,9 @@ class RepositoryWorkspaces:
 - **把执行日志和目录清单合并**会混淆单次 Job 的执行证据与跨 Job 保留的仓库状态。保留两者及各自的持久化时点，避免改变断线恢复和停止回执语义。
 
 ## 2. PR 变更记录
+
+### 001 按完整分配目标打开工作区（第一步已实施）
+
+- **验收行为**　[重启后重复领取](../../tests/test_worker_workspaces.py#L352-L372)保留编辑。[原位置失效](../../tests/test_worker_executor.py#L588-L613)时，ASK 和 CODING 在启动 agent 前失败，不碰新目录。
+- **接口和职责**　按初始方案落地 `claim(target, …)` 和 `open_existing(target)`。执行器从接单日志取得目标，移除了按 Flow 反查绑定和绕过归属检查直接取路径的接口。[架构导读](../architecture/roadmap.md#L13-L17)和[恢复走查](../feature-walkthroughs/recovery.md#合并后如何回收工作区)记录了各方职责。
+- **保留的边界**　原有停止、释放和清理时机不变。第二步仍需处理空基线与非空目录并存时的同代重试，尚未实施。

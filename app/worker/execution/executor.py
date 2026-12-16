@@ -36,6 +36,7 @@ from app.domain.models import (
     PushCapability,
     SessionUnavailable,
     VcsKind,
+    WorkspaceBinding,
     utcnow,
 )
 from app.worker.agents.base import CodingAgent
@@ -61,7 +62,7 @@ from app.worker.workspace.vcs import (
     verify_revision_outcome,
     verify_vcs_outcome,
 )
-from app.worker.workspace.workspaces import RepositoryWorkspaces
+from app.worker.workspace.workspaces import RepositoryWorkspaces, WorkspaceOwnershipError
 
 VCS_VERIFICATION_EXIT_CODE = 65
 CORRECTION_LIMIT = 1
@@ -208,25 +209,31 @@ class WorkerExecutor:
         if assignment is None or assignment.task != task:
             raise VcsVerificationError("binding", "workspace initialization target changed")
         capability = await self._credentials(secret, task.repo, assignment)
-        binding = await self.workspaces.claim(
-            task.repo, task.flow_id, assignment.workspace, assignment.generation,
-            base_branch=task.base_branch, remote="origin", push_token=capability,
+        binding = self.state.workspace_target(assignment)
+        workspace = await self.workspaces.claim(
+            binding, base_branch=task.base_branch, remote="origin", push_token=capability,
         )
         self.state.bind_workspace(binding)
-        workspace = self.workspaces.path(binding)
         await self.workspaces.skills.install_always_on(workspace, self.workspaces.skill_receipt(binding))
         return WorkspaceInitResult()
+
+    def _open_workspace(self, assignment: AssignmentArguments) -> tuple[WorkspaceBinding, Path]:
+        binding = self.state.workspace_target(assignment)
+        try:
+            workspace = self.workspaces.open_existing(binding)
+        except WorkspaceOwnershipError as error:
+            # Keep the public failure detail used in retry prompts.
+            kind = "ask" if isinstance(assignment.task, AskTask) else "coding"
+            raise VcsVerificationError("binding", f"{kind} workspace changed") from error
+        self.state.bind_workspace(binding)
+        return binding, workspace
 
     async def _ask(self, task: AskTask, agent: CodingAgent) -> AskResult:
         """Run read-only workspace preparation (naming + optional skill linking) with utility model settings."""
         assignment = self.state.assignment
         if assignment is None or assignment.task != task:
             raise VcsVerificationError("binding", "ask assignment target is missing")
-        binding = self.workspaces.lookup(task.repo, task.flow_id)
-        if (binding.workspace, binding.generation) != (assignment.workspace, assignment.generation):
-            raise VcsVerificationError("binding", "ask workspace changed")
-        self.state.bind_workspace(binding)
-        workspace = self.workspaces.path(binding)
+        binding, workspace = self._open_workspace(assignment)
         receipt = self.workspaces.skill_receipt(binding)
         snapshot, candidates = self.workspaces.skills.optional_candidates(workspace, receipt)
         if not task.need_naming and not candidates:
@@ -328,11 +335,7 @@ class WorkerExecutor:
             model = assignment.model
             effort = assignment.effort
             capability = await self._credentials(secret, task.repo, assignment)
-            binding = self.workspaces.lookup(task.repo, task.flow_id)
-            if (binding.workspace, binding.generation) != (assignment.workspace, assignment.generation):
-                raise VcsVerificationError("binding", "coding workspace changed")
-            self.state.bind_workspace(binding)
-            workspace = self.workspaces.path(binding)
+            binding, workspace = self._open_workspace(assignment)
             answer_sha = await local_commit(workspace) if task.purpose == "answer" else None
             if (task.pr_number or task.previous_head_sha) and answer_sha is None:
                 vcs_context = await prepare_pr_context(workspace, task.branch, capability, remote=task.remote)
@@ -407,8 +410,9 @@ class WorkerExecutor:
                         mcp.vcs_context = vcs_context = replace(vcs_context, push_token=capability)
                     result = await self._turn_result(task, run, vcs_context, mcp, answer_sha)
                     # Verification awaits subprocesses; check authority before accepting or resuming.
-                    if self.state.assignment is not assignment or self.workspaces.lookup(task.repo, task.flow_id) != binding:
+                    if self.state.assignment is not assignment:
                         raise VcsVerificationError("binding", "assignment changed during completion checks")
+                    self.workspaces.open_existing(binding)
                     if (result.exit_code == 0 or not session_id
                             or corrections == CORRECTION_LIMIT):
                         if result.exit_code != 0 and corrections:

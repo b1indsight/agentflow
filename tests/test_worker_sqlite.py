@@ -140,6 +140,7 @@ def test_concurrent_first_registrations_share_a_handle(tmp_path: Path) -> None:
 async def test_claim_writes_only_the_selected_slot(tmp_path: Path) -> None:
     # Once inventory exists, claiming one slot must never publish another slot
     # or rewrite shared pool metadata, even at intermediate filesystem checkpoints.
+    from app.domain.models import WorkspaceBinding
     from app.worker.workspace.workspaces import RepositoryWorkspaces
     from tests.test_worker_workspaces import managed_seed
 
@@ -152,8 +153,9 @@ async def test_claim_writes_only_the_selected_slot(tmp_path: Path) -> None:
             row = "old" if operation == "DELETE" else "new"
             db.execute(f"CREATE TRIGGER log_{operation} AFTER {operation} ON kv "
                        f"BEGIN INSERT INTO writes VALUES ({row}.key); END")
-    await pool.claim("owner/repo", 1, target.workspace, target.generation,
-                     base_branch="main", remote="origin", push_token=None)
+    binding = WorkspaceBinding(repository="owner/repo", flow_id=1, workspace=target.workspace,
+                               generation=target.generation)
+    await pool.claim(binding, base_branch="main", remote="origin", push_token=None)
     with transaction(root) as db:
         assert {row[0] for row in db.execute("SELECT key FROM writes")} == {
             "workspace/slot/" + target.workspace

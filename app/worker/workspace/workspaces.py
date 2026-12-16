@@ -57,6 +57,10 @@ class RepositoryProvisionError(VcsVerificationError):
         self.code = code
 
 
+class WorkspaceOwnershipError(VcsVerificationError):
+    """The assigned target no longer matches the pool's allocation."""
+
+
 class RepositoryWorkspaces:
     """Own registered directories on one event loop under the runtime's root lock.
 
@@ -259,10 +263,6 @@ class RepositoryWorkspaces:
             self._write_slots(slot)
         return self.inventory()
 
-    def path(self, binding: WorkspaceBinding) -> Path:
-        return self._managed(Path("workspaces", *validate_repository(binding.repository),
-                                  binding.workspace))
-
     def skill_receipt(self, binding: WorkspaceBinding) -> SkillLinks:
         return SkillLinks(self.root, binding.workspace)
 
@@ -277,17 +277,13 @@ class RepositoryWorkspaces:
         for slot in manifest.slots:
             if slot.workspace == binding.workspace and slot.binding == binding:
                 return slot
-        raise VcsVerificationError("workspace", "workspace ownership or allocation generation mismatch")
+        raise WorkspaceOwnershipError("workspace", "workspace ownership or allocation generation mismatch")
 
-    def lookup(self, repository: str, flow_id: int) -> WorkspaceBinding:
-        """Look up only an existing live binding; revisions never clone or switch paths."""
-        slots = [slot for slot in self._load().slots
-                 if (slot.repository, slot.flow_id) == (repository, flow_id)]
-        if len(slots) != 1:
-            raise VcsVerificationError("workspace", "original workspace binding is missing")
-        require_repository(self._verify_slot(slots[0]))
-        assert slots[0].binding is not None
-        return slots[0].binding
+    def open_existing(self, target: WorkspaceBinding) -> Path:
+        """Open only the assigned checkout, without preparing it or following a moved Flow."""
+        path = self._verify_slot(self._owned(self._load(), target))
+        require_repository(path)
+        return path
 
     def baseline(self, binding: WorkspaceBinding) -> str:
         baseline = self._owned(self._load(), binding).baseline
@@ -313,19 +309,16 @@ class RepositoryWorkspaces:
     ) -> None:
         """Configure attribution only for a verified, currently owned workspace."""
         async with self._repository_lock(binding.repository):
-            path = self._verify_slot(self._owned(self._load(), binding))
-            require_repository(path)
+            path = self.open_existing(binding)
             await configure_git_identity(path, bot_login, bot_user_id)
 
     async def claim(
-        self, repository: str, flow_id: int, workspace: str, generation: int,
+        self, target: WorkspaceBinding,
         *, base_branch: str, remote: str,
         push_token: PushCapability | None,
-    ) -> WorkspaceBinding:
-        """Refresh the baseline, then claim and prepare exactly the advertised allocation."""
-        owner, name = validate_repository(repository)
-        if flow_id <= 0:
-            raise VcsVerificationError("bootstrap", "invalid Flow")
+    ) -> Path:
+        """INITIAL alone may prepare the assigned directory or reuse its existing checkout."""
+        owner, name = validate_repository(target.repository)
         try:
             validate_base_branch(base_branch)
         except ValueError as error:
@@ -333,51 +326,49 @@ class RepositoryWorkspaces:
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", remote):
             raise VcsVerificationError("bootstrap", "invalid task remote")
         # Serialize seed refreshes and preparation, without blocking other repositories.
-        async with self._repository_lock(repository):
+        async with self._repository_lock(target.repository):
             manifest = self._load()
-            slot = next((s for s in manifest.slots if s.workspace == workspace), None)
-            if slot is None or slot.repository != repository or generation < slot.generation:
+            slot = next((s for s in manifest.slots if s.workspace == target.workspace), None)
+            if slot is None or slot.repository != target.repository or target.generation < slot.generation:
                 raise VcsVerificationError("workspace", "assigned workspace identity or generation mismatch")
-            binding = WorkspaceBinding(repository=repository, workspace=workspace,
-                                       flow_id=flow_id, generation=generation)
-            if slot.binding is not None and slot.binding != binding and generation == slot.generation:
+            if slot.binding is not None and slot.binding != target and target.generation == slot.generation:
                 raise VcsVerificationError("workspace", "assigned workspace is still bound")
-            if slot.binding == binding and slot.directory_identity is not None:
+            if slot.binding == target and slot.directory_identity is not None:
                 path = self._verify_slot(slot)
                 if any(path.iterdir()):
                     require_repository(path)
-                    return binding
+                    return path
             seed = self._managed(Path("repos", owner, name))
             seed.parent.mkdir(parents=True, exist_ok=True)
             # A failed fetch must not make a retry mistake stale contents for an active Flow.
-            revision = await ensure_seed(seed, repository, base_branch, remote, push_token)
+            revision = await ensure_seed(seed, target.repository, base_branch, remote, push_token)
             # Other repositories may have updated the shared manifest while fetching.
             manifest = self._load()
-            slot = next(s for s in manifest.slots if s.workspace == workspace)
+            slot = next(s for s in manifest.slots if s.workspace == target.workspace)
             # A failed bootstrap can leave an owned empty directory or a removed partial copy.
             # Retry preparation in place; a populated existing repository keeps its Flow's edits.
             changed = [slot]
             for previous in manifest.slots:
-                if previous.workspace != workspace and previous.flow_id == flow_id:
+                if previous.workspace != target.workspace and previous.flow_id == target.flow_id:
                     # Runtime has joined/validated this Flow before accepting its new INITIAL.
                     previous.flow_id = None
                     changed.append(previous)
-            if generation > slot.generation:
+            if target.generation > slot.generation:
                 slot.release_job_id = slot.release_assignment_token = None
-            slot.flow_id, slot.generation, slot.baseline = flow_id, generation, None
+            slot.flow_id, slot.generation, slot.baseline = target.flow_id, target.generation, None
             self._write_slots(*changed)
             path = self._materialize(slot)
             self._write_slots(slot)
-            receipt = self.skill_receipt(binding)
+            receipt = self.skill_receipt(target)
             clear_skill_links(path, receipt)
             receipt.unpin()
-            await self._prepare(binding, slot.kind, path, seed, revision)
+            await self._prepare(target, slot.kind, path, seed, revision)
             manifest = self._load()
-            slot = self._owned(manifest, binding)
-            self._verify_slot(slot)
+            slot = self._owned(manifest, target)
+            path = self._verify_slot(slot)
             slot.baseline = revision
             self._write_slots(slot)
-            return binding
+            return path
 
     async def _prepare(
         self, binding: WorkspaceBinding, kind: Literal["copy", "worktree"], path: Path,

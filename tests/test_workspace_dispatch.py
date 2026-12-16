@@ -52,12 +52,10 @@ class ControlledWorker(WorkerRuntime):
         async def execute(task, _secret, _tool_caller):
             assignment = state.assignment
             assert assignment is not None
-            binding = await self.workspaces.claim(
-                task.repo, flow_id, assignment.workspace, assignment.generation,
-                base_branch="main", remote="origin", push_token=None,
-            )
+            binding = state.workspace_target(assignment)
+            path = await self.workspaces.claim(binding, base_branch="main", remote="origin", push_token=None)
             state.bind_workspace(binding)
-            self.running[assignment.job_id] = self.workspaces.path(binding)
+            self.running[assignment.job_id] = path
             finish = self.finish.setdefault(assignment.job_id, asyncio.Event())
             try:
                 await finish.wait()
