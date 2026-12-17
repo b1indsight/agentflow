@@ -162,18 +162,6 @@ class LockedFlow:
                 and self.flow.current_attempt_id == attempt_id)
 
 
-@dataclass(frozen=True)
-class FlowCheckout:
-    worker_id: str
-    workspace: str
-    generation: int
-    repo: str
-    installation_id: int | None
-    base_branch: str
-    base_sha: str | None
-    attempt_id: int
-
-
 class FlowStore(Repository):
     """Flow lifecycle and execution-binding facts using the current database transaction."""
 
@@ -242,8 +230,9 @@ class FlowStore(Repository):
         self.select_owner(selected)
         return selected
 
-    def get_flow(self, flow_id: int) -> Flow | None:
-        return self._db.one("SELECT * FROM flows WHERE id=%s", (flow_id,), model=Flow)
+    def get_flow(self, flow_id: int, *, for_share: bool = False) -> Flow | None:
+        lock = " FOR SHARE" if for_share else ""
+        return self._db.one("SELECT * FROM flows WHERE id=%s" + lock, (flow_id,), model=Flow)
 
     def set_child_flow_ids(self, flow_id: int, child_flow_ids: list[int]) -> Flow:
         """Replace child links in order, checking references since arrays cannot have foreign keys."""
@@ -383,24 +372,10 @@ class FlowStore(Repository):
             )
             connection.execute("UPDATE flows SET is_issue_owner=TRUE WHERE id=%s AND NOT is_issue_owner", (flow.id,))
 
-    def active_checkout(self, flow_id: int) -> FlowCheckout | None:
-        """Pin the current Attempt and checkout for this short transaction."""
+    def get_flow_execution(self, flow_id: int, *, for_share: bool = False) -> FlowExecution | None:
+        lock = " FOR SHARE" if for_share else ""
         return self._db.one(
-            "SELECT e.worker_id,e.workspace,e.generation,f.repo,f.current_attempt_id AS attempt_id,"
-            " f.installation_id,f.base_branch,"
-            " (SELECT COALESCE(j.result_payload #>> '{terminal,result,base_sha}',"
-            "                  j.payload #>> '{workspace_init,base_sha}')"
-            " FROM jobs j WHERE j.attempt_id=f.current_attempt_id AND j.kind='initial' AND j.state='done'"
-            " AND j.assigned_worker_id=e.worker_id AND j.workspace=e.workspace AND j.generation=e.generation"
-            " ORDER BY j.id DESC LIMIT 1) AS base_sha"
-            " FROM flows f JOIN flow_executions e ON e.flow_id=f.id"
-            " WHERE f.id=%s AND NOT f.history_only AND f.archive_reason IS NULL"
-            " AND e.released_at IS NULL FOR SHARE OF f,e", (flow_id,), model=FlowCheckout,
-        )
-
-    def get_flow_execution(self, flow_id: int) -> FlowExecution | None:
-        return self._db.one(
-            f"SELECT {_EXECUTION_FIELDS} FROM flow_executions WHERE flow_id=%s",
+            f"SELECT {_EXECUTION_FIELDS} FROM flow_executions WHERE flow_id=%s" + lock,
             (flow_id,), model=FlowExecution,
         )
 

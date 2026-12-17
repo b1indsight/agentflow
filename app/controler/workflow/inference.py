@@ -1,5 +1,6 @@
 """Submit/read inference jobs without owning workers, retries or a second scheduler."""
 
+import asyncio
 
 from app.contracts.protocol.inference import InferenceResult
 from app.domain.inference_models import (
@@ -35,8 +36,10 @@ class JobInference:
         self.flow_id, self.batch_id = flow_id, batch_id
 
     async def infer(self, task: InferenceTask, *, wait: bool = False) -> InferenceOutput:
-        job = self.inference.enqueue_inference(task, flow_id=self.flow_id, batch_id=self.batch_id,
-                                          validation="review" if self.batch_id is not None else "text")
+        job = await asyncio.to_thread(
+            self.inference.enqueue_inference, task, flow_id=self.flow_id, batch_id=self.batch_id,
+            validation="review" if self.batch_id is not None else "text",
+        )
         if wait and job.state in (JobState.QUEUED, JobState.RUNNING):
             job = await self.inference.wait_for_inference(job)
         state = job.inference
@@ -47,7 +50,7 @@ class JobInference:
             summary = state.summary
             if summary is None:
                 raise InferenceError(InferenceFailure(code="cancelled"))
-            self.inference.consume_inference(job.id)
+            await asyncio.to_thread(self.inference.consume_inference, job.id)
             raise InferenceError(
                 InferenceFailure(code=summary.last_failure_code), backend=summary.backend,
             )

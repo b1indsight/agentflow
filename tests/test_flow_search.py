@@ -17,7 +17,6 @@ from app.contracts.protocol.tools import (
     FlowSearchQuery,
     FlowSearchResult,
     ForkFlow,
-    ForkFlowResult,
     SendCodingCommand,
 )
 from app.domain.models import JobKind
@@ -72,8 +71,7 @@ def flow_route(store, runtime, job_id, *, epoch="epoch", token="token"):
             item = command.to_call(identity)
         await routes.route(worker_message(item, epoch=epoch)).run()
         reply, = send.await_args.args[0].payload
-        expected = ForkFlowResult if isinstance(command, ForkFlow) else FlowCommandResult
-        assert isinstance(reply, FlowSearchResult if command is None else expected)
+        assert isinstance(reply, FlowSearchResult if command is None else FlowCommandResult)
         assert reply.reply_to == item.message_id
         return reply
 
@@ -148,9 +146,9 @@ async def test_revision_delegation_respects_turn_purpose(store, completed_open_i
         assert refused.error == "inactive coding assignment"
         return
     assert created.error is None
-    assert store.flows.get_flow(created.flow_id).base_branch == "release/1.x"
-    sent = await call(command=SendCodingCommand(flow_id=created.flow_id, instruction="Add a regression test"))
-    assert sent.flow_id == created.flow_id
+    assert store.flows.get_flow(created.outcome).base_branch == "release/1.x"
+    sent = await call(command=SendCodingCommand(flow_id=created.outcome, instruction="Add a regression test"))
+    assert sent.outcome == created.outcome
 
 
 async def test_flow_commands_create_locally_and_send_across_repositories_and_installations(
@@ -167,7 +165,7 @@ async def test_flow_commands_create_locally_and_send_across_repositories_and_ins
     assert (await stale(command=create)).error == "inactive coding assignment"
     created = await call(command=create)
     assert created.error is None
-    target = store.flows.get_flow(created.flow_id)
+    target = store.flows.get_flow(created.outcome)
     assert (target.repo, target.installation_id) == (source.repo, source.installation_id)
     # Stack the new task on the caller's work, leaving its own branch name for the naming step.
     assert source.base_branch != request.arguments.branch
@@ -182,7 +180,7 @@ async def test_flow_commands_create_locally_and_send_across_repositories_and_ins
     command = SendCodingCommand(flow_id=other.id, instruction="  Add tests  ")
     assert (await stale(command=command)).error == "inactive coding assignment"
     sent = await call(command=command)
-    assert sent.flow_id == other.id
+    assert sent.outcome == other.id
     followup, = store.jobs.list_jobs(other.id)
     assert followup.kind is JobKind.CODING and followup.payload["instruction"] == "Add tests"
     catalog.assert_not_awaited()
@@ -200,7 +198,7 @@ async def test_create_flow_requires_one_backend_for_explicit_model(store, prepar
     assert [row.id for row in (await call()).page.items] == [source.id]
     del catalog["codex"]
     created = await call(command=create)
-    attempt = store.attempts.get_current_attempt(store.flows.get_flow(created.flow_id))
+    attempt = store.attempts.get_current_attempt(store.flows.get_flow(created.outcome))
     assert (attempt.coding_agent, attempt.coding_model) == ("amp", "shared")
 
 

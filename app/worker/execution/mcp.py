@@ -20,9 +20,9 @@ from pydantic import SecretStr
 from app.contracts.protocol.tools import (
     CreateFlow,
     FlowCommand,
+    FlowCommandOutcome,
     FlowSearchPage,
     FlowSearchQuery,
-    ForkChoices,
     ForkFlow,
     SendCodingCommand,
 )
@@ -49,7 +49,7 @@ _COMMANDS: dict[str, tuple[type[FlowCommand], str]] = {
 
 
 class FlowToolCaller(Protocol):
-    async def flow_command(self, command: FlowCommand) -> int | ForkChoices: ...
+    async def flow_command(self, command: FlowCommand) -> FlowCommandOutcome: ...
 
     async def search_flows(self, query: FlowSearchQuery) -> FlowSearchPage: ...
 
@@ -208,8 +208,13 @@ class WorkerMCP:
                 else:
                     schema, _ = _COMMANDS[name]
                     command_result = await self.caller.flow_command(schema.model_validate(arguments))
-                    data = ({"flow_id": command_result} if isinstance(command_result, int)
-                            else command_result.model_dump(mode="json"))
+                    if isinstance(command_result, int):
+                        data = {"flow_id": command_result}
+                    else:
+                        data = {"state": "ambiguous", "candidates": [
+                            {"item_id": item.id, "role": item.role, "timestamp": item.timestamp,
+                             "excerpt": item.content.text} for item in command_result
+                        ]}
             except (RuntimeError, ConnectionError, TimeoutError) as exc:
                 return {"isError": True, "content": [{"type": "text", "text": str(exc)}]}
             return {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False)}],

@@ -23,13 +23,13 @@ from app.contracts.protocol.execution import (
 )
 from app.contracts.protocol.tools import (
     FlowCommand,
+    FlowCommandOutcome,
     FlowSearchPage,
     FlowSearchQuery,
     FlowToolArguments,
     FlowToolErrorKind,
     FlowToolRequest,
     FlowToolResponse,
-    ForkChoices,
 )
 from app.domain.delivery_models import DeliveryReceipt
 from app.domain.models import JobState
@@ -74,7 +74,7 @@ class WorkerExecution:
     def __init__(
         self, *, worker_id: str, executor: WorkerExecutor, state: ExecutionState,
         on_change: Callable[[], None] | None = None,
-        command: Callable[[ExecutionIdentity, FlowCommand], Awaitable[int | ForkChoices]] | None = None,
+        command: Callable[[ExecutionIdentity, FlowCommand], Awaitable[FlowCommandOutcome]] | None = None,
         search: Callable[[ExecutionIdentity, FlowSearchQuery], Awaitable[FlowSearchPage]] | None = None,
     ) -> None:
         self.worker_id = worker_id
@@ -283,7 +283,7 @@ class WorkerExecution:
     async def search_flows(self, query: FlowSearchQuery) -> FlowSearchPage:
         return await self._live_call(self._search, query)
 
-    async def flow_command(self, command: FlowCommand) -> int | ForkChoices:
+    async def flow_command(self, command: FlowCommand) -> FlowCommandOutcome:
         return await self._live_call(self._command, command)
 
     async def _live_call[Q, R](

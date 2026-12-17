@@ -8,8 +8,10 @@ from uuid import UUID
 from app.contracts.console import ConsoleFailure
 from app.contracts.protocol.common import result_header
 from app.contracts.protocol.tools import (
+    CreateFlow,
     CreateFlowCall,
     FlowCommandCall,
+    FlowCommandOutcome,
     FlowSearchCall,
     FlowSearchItem,
     FlowSearchPage,
@@ -17,11 +19,24 @@ from app.contracts.protocol.tools import (
     FlowToolErrorKind,
     FlowToolRequest,
     FlowToolResponse,
+    ForkFlowCall,
     SendCodingCommandCall,
 )
+from app.controler.workers.conversation import ConversationService
+from app.controler.workers.flow.fork_history import ForkRejected, select_history, summarize
+from app.controler.workflow.attempts import AttemptService
+from app.controler.workflow.creation import FlowService
+from app.controler.workflow.preparation import AttemptTaskUnavailable
 from app.controler.workflow.service import AgentTaskRejected, ControlService, FlowReadOnly
 from app.domain.delivery_models import DeliveryReceipt, OpenedDelivery, PreparedDelivery
-from app.domain.models import CodingBackend, DeliveryState, Flow, FlowDelivery, JobKind
+from app.domain.models import (
+    CodingBackend,
+    DeliveryState,
+    Flow,
+    FlowDelivery,
+    FlowExecution,
+    JobKind,
+)
 from app.github import GitHubApp, GitHubError, GitHubErrorKind
 from app.github import repositories as repo_api
 from app.persistence.assignments import AssignmentStore
@@ -78,12 +93,45 @@ class FlowToolService:
             raise FlowToolRejected(FlowToolErrorKind.STALE_ASSIGNMENT, "inactive coding assignment")
         return flow
 
+    @staticmethod
+    def _fork_source(tx: Database, caller: Flow, flow_id: int, *, lock: bool = False) -> tuple[int, FlowExecution, str]:
+        source = FlowStore(tx).get_flow(flow_id, for_share=lock)
+        if (source is None or source.history_only or source.archive_reason is not None
+                or source.repo != caller.repo or source.installation_id != caller.installation_id):
+            raise ForkRejected("fork_source_unavailable")
+        try:
+            execution = AttemptService(tx).check_execution_binding(source, for_share=lock)
+        except AttemptTaskUnavailable as exc:
+            raise ForkRejected("fork_source_unavailable") from exc
+        return source.required_attempt_id, execution, source.base_branch
+
+    async def fork_flow(
+        self, request: ForkFlowCall, conversations: ConversationService, worker_id: str, epoch: str,
+    ) -> FlowCommandOutcome:
+        """Recheck the caller and source after each external read before using its result."""
+        def resolve() -> tuple[int, FlowExecution, str]:
+            with self.database.read_snapshot() as tx:
+                caller = self.require_source(tx, request, worker_id, epoch)
+                return self._fork_source(tx, caller, request.command.flow_id)
+
+        source = await asyncio.to_thread(resolve)
+        attempt_id, _, _ = source
+        history = await select_history(conversations, request.command, attempt_id)
+        if await asyncio.to_thread(resolve) != source:
+            raise ForkRejected("fork_source_changed")
+        if isinstance(history, list):
+            return history
+        command = await summarize(self.database, history)
+        return await asyncio.to_thread(
+            self.create_flow, request, command, worker_id=worker_id, connection_epoch=epoch,
+            matching_backends=[], fork=source,
+        )
+
     def create_flow(
-        self, request: CreateFlowCall, *, worker_id: str, connection_epoch: str,
-        matching_backends: list[CodingBackend],
+        self, request: CreateFlowCall | ForkFlowCall, command: CreateFlow, *, worker_id: str, connection_epoch: str,
+        matching_backends: list[CodingBackend], fork: tuple[int, FlowExecution, str] | None = None,
     ) -> int:
         """Create a task in the live assignment's repository and return its Flow ID."""
-        command = request.command
         with self.database.transaction() as tx:
             tx.lock_worker(worker_id)
             source = self.require_source(tx, request, worker_id, connection_epoch)
@@ -94,13 +142,20 @@ class FlowToolService:
                     raise FlowToolRejected(FlowToolErrorKind.INVALID_REQUEST, error)
                 backend = matching_backends[0]
             base_branch = command.base_branch
-            if base_branch is None:
+            base_sha = None
+            if isinstance(request, ForkFlowCall):
+                if self._fork_source(tx, source, request.command.flow_id, lock=True) != fork:
+                    raise ForkRejected("fork_source_changed")
+                assert fork is not None
+                attempt_id, execution, base_branch = fork
+                base_sha = AttemptService(tx).initial_sha(attempt_id, execution)
+            elif base_branch is None:
                 delivery = AttemptStore(tx).get_current_attempt(source).delivery
                 if delivery is None:
                     raise FlowToolRejected(FlowToolErrorKind.CONFLICT, "source_branch_unavailable")
                 base_branch = delivery.branch
-            created = ControlService(database=tx).create_flow(
-                source.repo, None, source.installation_id, base_branch=base_branch,
+            created = FlowService(tx).create_flow(
+                source.repo, None, source.installation_id, base_branch=base_branch, base_sha=base_sha,
                 task_content=command.task_content, coding_agent=backend, coding_model=command.model,
             )
             if created is None:

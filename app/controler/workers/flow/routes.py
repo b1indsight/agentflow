@@ -12,6 +12,8 @@ from app.contracts.protocol.messages import ServerMessageUnion, WorkerMessageUni
 from app.contracts.protocol.tools import (
     FORK_TIMEOUT_SECONDS,
     CreateFlowCall,
+    FlowCommandCall,
+    FlowCommandOutcome,
     FlowCommandResult,
     FlowSearchCall,
     FlowSearchResult,
@@ -19,12 +21,10 @@ from app.contracts.protocol.tools import (
     FlowToolRequest,
     FlowToolResponse,
     ForkFlowCall,
-    ForkFlowResult,
     SendCodingCommandCall,
 )
 from app.controler.workers.conversation import ConversationService
 from app.controler.workers.credentials import PushCredentialRenewals
-from app.controler.workers.flow.fork import ForkRequest
 from app.controler.workers.flow.fork_history import ForkRejected
 from app.controler.workers.flow.service import FlowToolRejected, FlowToolService
 from app.controler.workflow.service import FlowReadOnly
@@ -66,7 +66,7 @@ class ServerFlowCallbacks:
         self.renewals.bind(routes)
         routes.register_unrouted(self.on_unrouted)
         routes.register("flow.open_pr", FlowToolRequest, self.on_tool)
-        routes.register("flow.fork_flow", ForkFlowCall, self.on_fork)
+        routes.register("flow.fork_flow", ForkFlowCall, self.on_command)
         routes.register("flow.create_flow", CreateFlowCall, self.on_command)
         routes.register("flow.send_coding_command", SendCodingCommandCall, self.on_command)
         routes.register("flow.search_flows", FlowSearchCall, self.on_search)
@@ -74,42 +74,31 @@ class ServerFlowCallbacks:
     async def aclose(self) -> None:
         await self.renewals.aclose()
 
-    async def on_fork(self, item: ForkFlowCall, message: WorkerMessageUnion) -> None:
+    async def on_command(self, item: FlowCommandCall, message: WorkerMessageUnion) -> None:
         self.validate_active(item.arguments.job_id, item.arguments.assignment_token)
         header = result_header(item.message_id)
         try:
-            if self.is_stopping(item.arguments.job_id):
-                raise ForkRejected("assignment stopping")
-            request = ForkRequest(self.tools.database, item, self.worker_id, self.epoch)
-            async with asyncio.timeout(FORK_TIMEOUT_SECONDS):
-                outcome = await request.run(self.conversations)
-        except TimeoutError:
-            result = ForkFlowResult(**header, method=item.method, error="query_timeout")
+            outcome = await self._dispatch_command(item)
         except (FlowToolRejected, ForkRejected, ConversationFailure, FlowReadOnly) as exc:
-            result = ForkFlowResult(**header, method=item.method, error=str(exc))
-        else:
-            result = ForkFlowResult(**header, method=item.method, outcome=outcome)
-        await self.session.send_payload(result)
-
-    async def on_command(self, item: CreateFlowCall | SendCodingCommandCall, message: WorkerMessageUnion) -> None:
-        self.validate_active(item.arguments.job_id, item.arguments.assignment_token)
-        header = result_header(item.message_id)
-        try:
-            flow_id = await self._dispatch_command(item)
-        except FlowToolRejected as exc:
             result = FlowCommandResult(**header, method=item.method, error=str(exc))
         else:
-            result = FlowCommandResult(**header, method=item.method, flow_id=flow_id)
+            result = FlowCommandResult(**header, method=item.method, outcome=outcome)
         await self.session.send_payload(result)
 
-    async def _dispatch_command(self, item: CreateFlowCall | SendCodingCommandCall) -> int:
+    async def _dispatch_command(self, item: FlowCommandCall) -> FlowCommandOutcome:
         if self.is_stopping(item.arguments.job_id):
             raise FlowToolRejected(FlowToolErrorKind.STALE_ASSIGNMENT, "assignment stopping")
+        if isinstance(item, ForkFlowCall):
+            try:
+                async with asyncio.timeout(FORK_TIMEOUT_SECONDS):
+                    return await self.tools.fork_flow(item, self.conversations, self.worker_id, self.epoch)
+            except TimeoutError as exc:
+                raise ForkRejected("query_timeout") from exc
         if isinstance(item, CreateFlowCall):
             # Finish discovery before the transaction rechecks and locks the assignment.
             matches = await self.matching_backends(item.command.model) if item.command.model else []
             return await asyncio.to_thread(
-                self.tools.create_flow, item, worker_id=self.worker_id, connection_epoch=self.epoch,
+                self.tools.create_flow, item, item.command, worker_id=self.worker_id, connection_epoch=self.epoch,
                 matching_backends=matches,
             )
         return await asyncio.to_thread(

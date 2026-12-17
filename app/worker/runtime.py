@@ -44,15 +44,13 @@ from app.contracts.protocol.tools import (
     CreateFlowCall,
     FlowCommand,
     FlowCommandCall,
+    FlowCommandOutcome,
     FlowCommandResult,
     FlowSearchCall,
     FlowSearchPage,
     FlowSearchQuery,
     FlowSearchResult,
-    ForkChoices,
-    ForkFlow,
     ForkFlowCall,
-    ForkFlowResult,
 )
 from app.contracts.protocol.workspace import RenewPushCredential, RenewPushCredentialResult
 from app.contracts.validation import parse_server_input
@@ -499,16 +497,12 @@ class WorkerRuntime:
         assert response.page is not None
         return response.page
 
-    async def _flow_command(self, identity: ExecutionIdentity, command: FlowCommand) -> int | ForkChoices:
-        if isinstance(command, ForkFlow):
-            fork = await self._flow_request(command.to_call(identity), ForkFlowResult)
-            assert fork.outcome is not None
-            return fork.outcome
+    async def _flow_command(self, identity: ExecutionIdentity, command: FlowCommand) -> FlowCommandOutcome:
         response = await self._flow_request(command.to_call(identity), FlowCommandResult)
-        assert response.flow_id is not None
-        return response.flow_id
+        assert response.outcome is not None
+        return response.outcome
 
-    async def _flow_request[R: (FlowSearchResult, FlowCommandResult, ForkFlowResult)](
+    async def _flow_request[R: (FlowSearchResult, FlowCommandResult)](
         self, call: FlowSearchCall | FlowCommandCall, reply_type: type[R],
     ) -> R:
         try:

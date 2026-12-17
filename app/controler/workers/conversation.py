@@ -6,6 +6,7 @@ import asyncio
 import base64
 import hashlib
 import json
+from collections.abc import AsyncIterator
 
 from pydantic import ValidationError
 
@@ -104,6 +105,21 @@ class ConversationService:
         if len(attempts) > 128:
             raise ConversationFailure("history_limit")
         return execution.worker_id, list(attempts.values())
+
+    async def iter_items(self, flow_id: int, attempt_id: int | None = None) -> AsyncIterator[ConversationItem]:
+        """Stream complete history, refusing missing sessions and stalled page cursors."""
+        cursor = None
+        while True:
+            page = await self.read(flow_id, cursor, 100, attempt_id)
+            if page.unavailable_reason or any(s.status != "available" for s in page.sessions):
+                raise ConversationFailure(page.unavailable_reason or "history_unavailable")
+            for item in page.items:
+                yield item
+            if not page.has_more:
+                return
+            if not page.next_cursor or page.next_cursor == cursor:
+                raise ConversationFailure("cursor_invalid")
+            cursor = page.next_cursor
 
     async def read(
         self, flow_id: int, cursor: str | None, limit: int, attempt_id: int | None = None,

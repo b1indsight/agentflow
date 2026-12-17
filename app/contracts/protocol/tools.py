@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import Field, field_validator, model_validator
 
 from app.contracts.catalog import ModelId
 from app.contracts.console import Phase
+from app.contracts.conversation import HistoryItem
 from app.contracts.protocol.common import (
     ExecutionIdentity,
     ProtocolModel,
@@ -86,18 +87,6 @@ class ForkFlow(ProtocolModel):
         return ForkFlowCall(**call_header(), method="flow.fork_flow", arguments=identity, command=self)
 
 
-class ForkCandidate(ProtocolModel):
-    item_id: str
-    role: Literal["user", "assistant"]
-    timestamp: str | None
-    excerpt: str
-
-
-class ForkChoices(ProtocolModel):
-    state: Literal["ambiguous"] = "ambiguous"
-    candidates: list[ForkCandidate] = Field(min_length=2)
-
-
 # History selection, the 60s inference budget, and settlement.
 FORK_TIMEOUT_SECONDS = 110
 
@@ -108,14 +97,7 @@ class ForkFlowCall(_ExecutionCall):
     command: ForkFlow
 
 
-class ForkFlowResult(ToolResult):
-    _outcome_spec = ("outcome", "error", "fork requires exactly one outcome")
-
-    method: Literal["flow.fork_flow"]
-    outcome: ForkChoices | int | None = None
-    error: str | None = None
-
-
+type FlowCommandOutcome = int | Annotated[list[HistoryItem], Field(min_length=2, max_length=100)]
 type FlowCommand = CreateFlow | SendCodingCommand | ForkFlow
 
 
@@ -135,11 +117,17 @@ type FlowCommandCall = CreateFlowCall | SendCodingCommandCall | ForkFlowCall
 
 
 class FlowCommandResult(ToolResult):
-    _outcome_spec = ("flow_id", "error", "flow command requires exactly one outcome")
+    _outcome_spec = ("outcome", "error", "flow command requires exactly one outcome")
 
-    method: Literal["flow.create_flow", "flow.send_coding_command"]
-    flow_id: int | None = None
+    method: Literal["flow.create_flow", "flow.send_coding_command", "flow.fork_flow"]
+    outcome: FlowCommandOutcome | None = None
     error: str | None = None
+
+    @model_validator(mode="after")
+    def _check_candidates(self) -> FlowCommandResult:
+        if isinstance(self.outcome, list) and self.method != "flow.fork_flow":
+            raise ValueError("only fork can return conversation matches")
+        return self
 
 
 class FlowSearchQuery(ProtocolModel):

@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
-from app.contracts.protocol.execution import AskTask, CodingTask, WorkspaceInitTask
+from app.contracts.protocol.execution import (
+    AskTask,
+    CodingTask,
+    WorkspaceInitResult,
+    WorkspaceInitTask,
+)
 from app.controler.workflow.preparation import AttemptTaskUnavailable, PreparationReads
 from app.domain.models import (
     Attempt,
     CodingBackend,
     Flow,
     FlowDelivery,
+    FlowExecution,
     Job,
     JobKind,
 )
@@ -120,14 +126,28 @@ class AttemptService:
             raise AttemptTaskUnavailable("Ask task no longer matches its workspace")
         return task
 
-    def check_execution_binding(self, flow: Flow, job: Job | None = None) -> None:
-        execution = self._flows.get_flow_execution(flow.id)
+    def check_execution_binding(
+        self, flow: Flow, job: Job | None = None, *, for_share: bool = False,
+    ) -> FlowExecution:
+        execution = self._flows.get_flow_execution(flow.id, for_share=for_share)
         if execution is None or execution.released_at is not None:
             raise AttemptTaskUnavailable("Flow 缺少 active execution binding。")
         if job is not None and (execution.worker_id, execution.workspace, execution.generation) != (
             job.assigned_worker_id, job.workspace, job.generation
         ):
             raise AttemptTaskUnavailable("Flow execution binding 与 assignment 不匹配。")
+        return execution
+
+    def initial_sha(self, attempt_id: int, execution: FlowExecution) -> str | None:
+        """Prefer the observed SHA, then a pinned initialization task, then the original branch."""
+        initial = self._jobs.latest_initial(attempt_id, completed_on=execution)
+        if initial is None:
+            return None
+        result = self._jobs.successful_result(initial, WorkspaceInitResult)
+        if result and result.base_sha:
+            return result.base_sha
+        task = (initial.payload or {}).get("workspace_init")
+        return WorkspaceInitTask.model_validate(task).base_sha if task else None
 
     def load_coding_task(self, job: Job, flow: Flow) -> CodingTask:
         """Load the queued task and verify its identity against the assigned workspace."""

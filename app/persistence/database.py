@@ -188,6 +188,7 @@ class Database:
         recovery_grace: timedelta = timedelta(seconds=300),
     ) -> None:
         self.database_url = database_url
+        self.listener = ControllerListener(database_url)
         self._clock = clock
         self.lease_duration = lease_duration
         self.recovery_grace = recovery_grace
@@ -409,11 +410,21 @@ async def database_ready(database_url: str) -> bool:
 
 
 class ControllerListener:
-    """Subscribe to committed dispatch and console changes on a dedicated PostgreSQL session."""
+    """Subscribe to committed dispatch, inference and console changes on a dedicated PostgreSQL session."""
 
     def __init__(self, database_url: str) -> None:
         self.database_url = database_url
         self.first_listen = asyncio.Event()
+        self._inference: dict[asyncio.Event, int] = {}
+
+    @contextmanager
+    def inference_finished(self, job_id: int) -> Iterator[asyncio.Event]:
+        event = asyncio.Event()
+        self._inference[event] = job_id
+        try:
+            yield event
+        finally:
+            del self._inference[event]
 
     async def run(self, notify_detail: Callable[[int], None], notify_resync: Callable[[], None],
                   wake_workers: Callable[[], None]) -> None:
@@ -427,9 +438,13 @@ class ControllerListener:
                     if not schema or not schema[0]:
                         raise psycopg.OperationalError("controller schema unavailable")
                     dispatch = f"dispatch_{schema[0]}"
-                    for channel in (dispatch, f"console_flow_{schema[0]}"):
+                    inference = f"inference_{schema[0]}"
+                    for channel in (dispatch, inference, f"console_flow_{schema[0]}"):
                         await connection.execute(sql.SQL("LISTEN {}").format(sql.Identifier(channel)))
                     wake_workers()
+                    # First connect and reconnect can both race a completion.
+                    for event in self._inference:
+                        event.set()
                     if self.first_listen.is_set():
                         notify_resync()
                     self.first_listen.set()
@@ -439,11 +454,15 @@ class ControllerListener:
                             wake_workers()
                             continue
                         try:
-                            flow_id = int(notice.payload)
+                            identifier = int(notice.payload)
                         except ValueError:
                             continue
-                        if flow_id > 0:
-                            notify_detail(flow_id)
+                        if notice.channel == inference:
+                            for event, job_id in self._inference.items():
+                                if job_id == identifier:
+                                    event.set()
+                        elif identifier > 0:
+                            notify_detail(identifier)
             except (psycopg.Error, OSError) as error:
                 logger.warning("Controller LISTEN failed ({}); retrying in {} seconds", type(error).__name__, delay)
             else:

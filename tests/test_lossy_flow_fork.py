@@ -8,9 +8,10 @@ from xml.etree import ElementTree as ET
 import httpx
 import pytest
 
-from app.contracts.conversation import ConversationItem, ConversationPage
+from app.contracts.conversation import ConversationFailure, ConversationItem, ConversationPage
 from app.contracts.protocol.execution import WorkspaceInitResult
 from app.contracts.protocol.tools import ForkFlow
+from app.controler.workers.conversation import ConversationService
 from app.controler.workers.flow.fork_history import ForkRejected, select_history
 from app.domain.models import JobState
 from app.worker.workspace.vcs import _required_stdout
@@ -27,6 +28,8 @@ async def test_fork_from_mcp_preserves_checkout_and_creates_once(
     store, service, remote_flow, monkeypatch, tmp_path, legacy,
 ):
     source, server, _, worker, agent = remote_flow
+    listener = server.database.listener
+    server._tasks.append(asyncio.create_task(listener.run(lambda _: None, lambda: None, server.gateway.wake_all)))
     # A resumed Flow has two sessions but only the new Attempt owns the live checkout.
     source = await resume_with_history(store, service, worker, source, OTHER_SESSION, "codex")
     start = agent.start
@@ -180,7 +183,8 @@ async def test_masks_respect_pairing_across_pages_and_inclusive_cutoff():
     ])
 
     async def snapshot(**selector):
-        service = AsyncMock()
+        service = ConversationService(AsyncMock(), database=AsyncMock())
+        service.read = AsyncMock()
         service.read.side_effect = [first, second]
         selected = await select_history(service, ForkFlow(flow_id=42, **selector), attempt_id=1)
         assert "hidden" not in selected
@@ -202,12 +206,13 @@ async def test_masks_respect_pairing_across_pages_and_inclusive_cutoff():
 
 
 async def test_masked_or_missing_history_does_not_become_a_task():
-    service = AsyncMock()
+    service = ConversationService(AsyncMock(), database=AsyncMock())
+    service.read = AsyncMock()
     service.read.return_value = ConversationPage(flow_id=42, items=[record(1, "tool_call", text="CSV")])
     with pytest.raises(ForkRejected, match="position_not_found"):
         await select_history(service, ForkFlow(flow_id=42, through="CSV"), attempt_id=1)
     with pytest.raises(ForkRejected, match="empty_history"):
         await select_history(service, ForkFlow(flow_id=42, through_item_id=f"{SESSION}:1"), attempt_id=1)
     service.read.return_value = ConversationPage(flow_id=42, unavailable_reason="no_session")
-    with pytest.raises(ForkRejected, match="no_session"):
+    with pytest.raises(ConversationFailure, match="no_session"):
         await select_history(service, ForkFlow(flow_id=42), attempt_id=1)

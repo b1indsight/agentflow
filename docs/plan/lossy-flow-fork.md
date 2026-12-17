@@ -164,12 +164,12 @@ await mcp.call_tool("fork_flow", {"flow_id": 42, "through_item_id": "s1:50"})
 
 - **触发原因。** 恢复 Flow 后，历史列表可包含旧 Attempt，当前工作区只能证明本次的起始提交。[回归测试](../../tests/test_lossy_flow_fork.py)复现了旧请求出现在新候选中的问题。
 - **实际行为。** [会话读取](../../app/controler/workers/conversation.py)支持指定源 Flow 的当前 Attempt。fork 的默认截点、原文、条目 ID 和总结输入都限定在这一会话。旧记录仍可浏览，当前会话尚未保存时不能从旧会话代选。首轮编码期间无法自 fork 的限制暂时保留。
-- **精简。** [请求处理](../../app/controler/workers/flow/fork.py)共用一次校验与重试查找逻辑，提交与结算只锁相关记录。推理结果复用已校验的正文，由[创建服务](../../app/controler/workflow/creation.py)在结算事务内复核来源并创建独立 Flow。保留原参数重放与同一截点去重，避免会话更新或切换定位方式后重复创建。
+- **精简。** [请求处理](../../app/controler/workers/flow/service.py)共用一次校验与重试查找逻辑，提交与结算只锁相关记录。推理结果复用已校验的正文，由[创建服务](../../app/controler/workflow/creation.py)在结算事务内复核来源并创建独立 Flow。保留原参数重放与同一截点去重，避免会话更新或切换定位方式后重复创建。
 
 ### [006] 在一次 MCP 调用内完成总结和创建
 
 - **变更原因。** 用户选择直接等待创建结果，取代初始方案及第 004、005 条中的受理、轮询与重放约定。多处匹配仍先返回候选。选定后调用一次 `fork_flow`，成功得到 `{"flow_id": 73}`，失败收到工具错误。
-- **实现。** [调用处理](../../app/controler/workers/flow/fork.py)保留源工作区起点，等待[已有推理 Job](../../app/controler/workflow/inference.py)结算，重新校验后调用 [FlowService.create_flow](../../app/controler/workflow/creation.py)。移除专用持久化、查询别名和推理结算中的创建分支。控制端、Worker、Codex 工具等待上限分别为 110、115、120 秒。详见[协议升级](../operations/upgrade.md)和[组件职责](../architecture/components.md#有损-fork-怎样复用推理和创建流程)。
+- **实现。** [调用处理](../../app/controler/workers/flow/service.py)保留源工作区起点，等待[已有推理 Job](../../app/controler/workflow/inference.py)结算，重新校验后调用 [FlowService.create_flow](../../app/controler/workflow/creation.py)。移除专用持久化、查询别名和推理结算中的创建分支。控制端、Worker、Codex 工具等待上限分别为 110、115、120 秒。详见[协议升级](../operations/upgrade.md)和[组件职责](../architecture/components.md#有损-fork-怎样复用推理和创建流程)。
 - **取舍与验证。** 每个等待中的请求占用一个 PostgreSQL 监听连接。推理 Job 自身保留原有重试机制，重复调用 MCP 会发起新请求。[端到端测试](../../tests/test_lossy_flow_fork.py)覆盖候选、直接返回 ID、原提交检出、推理失败以及等待期间源 Flow 被归档。
 
 ### [007] 直接复制源 Attempt 的工作起点
@@ -180,4 +180,9 @@ await mcp.call_tool("fork_flow", {"flow_id": 42, "through_item_id": "s1:50"})
 ### [008] 允许从仅记录分支的 Attempt 创建 Flow
 
 - **需求与验收。** 用户确认工作流禁止起始分支前移。旧 Attempt 如果只记录 `release`，新 Flow 直接按 `release` 初始化。若已记录提交 A，仍固定到 A，取不到 A 时初始化失败。[端到端测试](../../tests/test_lossy_flow_fork.py)覆盖两种起点。
-- **接口与取舍。** 取代第 007 条的旧记录回查逻辑。[协议 v57](../operations/upgrade.md)移除 Worker 基线查询。[控制端](../../app/controler/workers/flow/fork.py)直接传递可选的 `base_sha`。没有 SHA 时，起点一致性依赖分支不前移，控制端不再额外验证。
+- **接口与取舍。** 取代第 007 条的旧记录回查逻辑。[协议 v57](../operations/upgrade.md)移除 Worker 基线查询。[控制端](../../app/controler/workers/flow/service.py)直接传递可选的 `base_sha`。没有 SHA 时，起点一致性依赖分支不前移，控制端不再额外验证。
+
+### [009] 复用会话、命令、创建和通知机制
+
+- 用户要求移除审查发现的重复实现。[协议 v58](../operations/upgrade.md)统一 Flow 命令结果。候选复用历史条目，跨页读取归会话服务，MCP 对外格式不变。[创建事务](../../app/controler/workers/flow/service.py)复用现有分配校验、工作区绑定和初始化 Job 查询。保留读取历史前后与创建时的校验，只在创建时读取起始提交。
+- 取代第 006 条的独立监听连接。推理完成通知复用[控制端监听器](../architecture/components.md#有损-fork-怎样复用推理和创建流程)。运行 `uv run pytest --no-testmon tests/test_worker_inference.py -k shared_listener`，两个调用等待期间有一个 Job 在建立监听前结束。临时去掉订阅后的唤醒时，测试在 5 秒后超时。保留唤醒时能取到已提交的结果，另一个等待者可独立取消。该测试模拟首次订阅前漏收通知，未模拟网络中断。

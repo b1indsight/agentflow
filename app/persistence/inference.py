@@ -4,13 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-from contextlib import aclosing
 from datetime import datetime, timedelta
 from typing import Literal
 from uuid import uuid4
 
 import psycopg
-from psycopg import sql
 from psycopg.types.json import Jsonb
 
 from app.contracts.protocol.inference import InferenceResult
@@ -120,18 +118,16 @@ class InferenceStore(Repository):
 
     async def wait_for_inference(self, job: Job) -> Job:
         """Subscribe before reading state so a fast completion cannot be missed."""
-        channel = f"inference_{required(job.inference).task.request_id}"
+        jobs = JobStore(self._db)
         try:
-            async with await psycopg.AsyncConnection.connect(self._db.database_url, autocommit=True) as listener:
-                await listener.execute(sql.SQL("LISTEN {}").format(sql.Identifier(channel)))
-                jobs = JobStore(self._db)
-                async with aclosing(listener.notifies()) as notices:
-                    while True:
-                        current = required(await asyncio.to_thread(jobs.get_job, job.id))
-                        if current.state in (JobState.DONE, JobState.FAILED):
-                            return current
-                        await anext(notices)
-        except (psycopg.Error, StopAsyncIteration) as exc:
+            with self._db.listener.inference_finished(job.id) as changed:
+                while True:
+                    changed.clear()
+                    current = required(await asyncio.to_thread(jobs.get_job, job.id))
+                    if current.state in (JobState.DONE, JobState.FAILED):
+                        return current
+                    await changed.wait()
+        except psycopg.Error as exc:
             raise InferenceError(InferenceFailure(code="connection_closed")) from exc
 
     def consume_inference(self, job_id: int) -> None:
@@ -257,7 +253,7 @@ class InferenceStore(Repository):
                 (job.assigned_worker_id, job.workspace, job.generation, job.id),
             )
             if state in (JobState.DONE, JobState.FAILED):
-                connection.execute("SELECT pg_notify(%s, '')", (f"inference_{call.task.request_id}",))
+                connection.execute("SELECT pg_notify('inference_' || md5(current_schema()), %s)", (str(job.id),))
         if call.summary is not None and call.batch_id is not None and job.flow_id is not None:
             InferenceNoticeStore(self._db).append(job.flow_id, call.batch_id, call.summary)
         if job.flow_id is not None:

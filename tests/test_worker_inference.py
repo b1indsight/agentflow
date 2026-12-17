@@ -130,6 +130,26 @@ async def test_pending_ask_result_honors_retry_after_and_resumes_coding(store, r
         assert not working.done() and not serving.done()
 
 
+async def test_shared_listener_rechecks_commits_missed_before_listen(store):
+    # A completion can commit while the shared listener is disconnected.
+    flow = store.flows.create_flow("owner/repo", 9, 42)
+    job = store.inference.enqueue_inference(request(), flow_id=flow.id)
+    other = store.inference.enqueue_inference(request())
+    listener = store.database.listener
+    async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+        waiting = group.create_task(store.inference.wait_for_inference(job))
+        unrelated = group.create_task(store.inference.wait_for_inference(other))
+        await wait_until(lambda: len(listener._inference) == 2)
+        store.inference.cancel_flow_inference(flow.id)
+        task = group.create_task(listener.run(lambda _: None, lambda: None, lambda: None))
+        assert (await waiting).state is JobState.FAILED
+        assert not unrelated.done()
+        unrelated.cancel()
+        task.cancel()
+    assert not listener._inference
+    assert (await store.inference.wait_for_inference(job)).state is JobState.FAILED
+
+
 async def test_pending_inference_result_keeps_worker_connected(store, remote_flow, monkeypatch):
     from app.contracts.result_models import ResultPending
 
