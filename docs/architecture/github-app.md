@@ -29,9 +29,7 @@ capability = await installation.create_push_capability("octo/repo")
 assert capability.repository == "octo/repo"
 ```
 
-[客户端契约用例](../../tests/test_github_client.py#L470)用安装 `42` 为 `octo/repo` 申请 `repositories=["repo"]`、`contents: write` 和 `workflows: write`。如果 GitHub 拒绝这次请求（权限 403 或校验 422），control 只为同一仓库再申请一次 `contents: write`。限流、认证错误和网络故障不会触发降级。不要打印令牌或改用个人账号。
-
-[签发入口](../../app/github/apps.py#L160)对两种响应做相同检查。仓库列表必须只有目标全名，权限必须与本次请求一致，仅可附带隐式 `metadata: read`。直接检查原始权限字段，防止 SDK 忽略未知授权。成功响应若缺权、越权或仓库不符，直接拒绝交付。
+[签发入口](../../app/github/apps.py#L160)只为 `octo/repo` 申请 `contents: write` 和 `workflows: write`。若 GitHub 返回权限 403 或校验 422，且未识别出限流，改为只申请一次 `contents: write`。每次都核对仓库全名和完整权限，仅允许额外的 `metadata: read`。见[签发测试](../../tests/test_github_client.py#L466)。
 
 读 PR 时也要区分「认识对象」和「知道状态」。历史回执可以只保存 PR 编号、分支、状态和 head SHA，没有 `merged_at`。用 `PullRequest.model_validate` 恢复短回执时，读取缺失的 `merged_at` 会抛出 `AttributeError`；如果输入明确写了 `"merged_at": null`，同一属性才返回 `None`。[短回执用例](../../tests/test_github_client.py#L361-L380)同时检查两种输入。把缺字段一律补成空值会凭空制造一次观察，也无法回答「从上次交付到现在是否已合并」。
 

@@ -8,7 +8,7 @@
 
 ## Unreleased
 
-- GitHub App 安装获批 Workflows 写权限后，AgentFlow 的单仓库推送凭据可用于 Git 或 jj 推送工作流变更。安装拒绝增权时可退回普通代码推送。已有 Flow 的换发方式见[部署说明](docs/deployment/README.md#4-验证-github-接入)。
+- [GitHub App 安装获批](docs/deployment/README.md#4-验证-github-接入)后，可用 Git 或 jj 推送工作流变更。
 
 - 控制台浏览器回归测试复用接口模拟、会话分页、控件定位和布局检查，保留原有场景与截图。详见[测试整理记录](docs/plan/console-e2e-reuse.md)。
 

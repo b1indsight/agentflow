@@ -68,9 +68,8 @@ VCS_VERIFICATION_EXIT_CODE = 65
 CORRECTION_LIMIT = 1
 ASK_INPUT_LIMIT = 12_000
 WORKFLOW_PUSH_GUIDANCE = (
-    "If GitHub rejects a .github/workflows/ change for missing Workflows permission, preserve the commit "
-    "and report the affected path. Ask the operator to verify GitHub App Workflows write access, "
-    "installation approval and a fresh push credential. Never print credentials."
+    "If GitHub denies .github/workflows/ changes, keep the commit, report the path and check "
+    "App installation approval for Workflows write and credential freshness. Never print credentials."
 )
 PUSH_RENEWED = "Your push credential was renewed. Continue the original task. " + WORKFLOW_PUSH_GUIDANCE
 
