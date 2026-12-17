@@ -52,3 +52,49 @@ await mcp.call_tool("fork_flow", args)
 - 在 MCP 调用里同步等待推理容易超时并触发重复创建。异步受理允许一次调用完成派发，调用方需要时可用相同参数取回结果。
 
 ## 2. PR 变更记录
+
+### [001] 按原文选择截点，用 XML 保留被隐藏记录的类型和位置（待批准）
+
+本条更新[初始方案](#1-初始方案待批准)的截点选择和总结输入。原始分支、固定提交、异步总结和创建流程保持不变。
+
+#### 验收示例（拟议，尚未执行）
+
+沿用 Flow 42 的例子，在条目 10 之前依次加入一条系统消息和一条开发者消息。假设工具返回的日志里也出现了“CSV”。
+
+```python
+match = await mcp.call_tool("fork_flow", {"flow_id": 42, "through": "CSV"})
+# {"state": "ambiguous", "candidates": [
+#   {"item_id": "s1:10", "role": "user", "timestamp": null, "excerpt": "导出 CSV 和 JSON。"},
+#   {"item_id": "s1:50", "role": "user", "timestamp": null, "excerpt": "只导出 UTF-8 CSV，首行要有列名。"}
+# ]}
+
+# The user selects the second excerpt. The agent passes its full ID.
+await mcp.call_tool("fork_flow", {"flow_id": 42, "through_item_id": "s1:50"})
+# {"job_id": 81, "state": "pending"}
+```
+
+示例沿用 `s1` 简写。第一次调用只返回两个候选，日志不参与匹配。Agent 按顺序展示编号、角色、原文摘录和可用的时间。用户回复“第二条”后，Agent 传回对应 ID，才启动总结。模型收到的历史片段如下。
+
+```xml
+<history>
+  <masked type="system"/>
+  <masked type="developer"/>
+  <message role="user">导出 CSV 和 JSON。</message>
+  <masked type="tool_call"/>
+  <masked type="tool_result"/>
+  <message role="assistant">是否保留两种格式？建议使用 UTF-8。</message>
+  <message role="user">只导出 UTF-8 CSV，首行要有列名。</message>
+</history>
+```
+
+条目 60 及后续记录完全排除。若直接指定条目 20，最后一个元素是 `<masked type="tool_call"/>`，不补入条目 30。最终需求只描述带列名的 UTF-8 CSV 导出，掩码不写入新 Flow。
+
+#### 跨模块接口与行为
+
+- `fork_flow(flow_id, *, through=None, through_item_id=None)` 的两个定位参数互斥。都省略时取本次调用可见的最新消息。传 `through` 时仅在用户和助手的消息原文中匹配非空字面片段。无匹配时说明原因，多条匹配返回 `ambiguous`，这两种情况均不启动总结或创建 Flow。唯一匹配直接受理。Agent 回传的 `through_item_id` 必须仍属于该源 Flow，失效时提示重新选择。受理后固定截点，重试不随新消息移动。
+- 按[会话条目契约](../../app/contracts/conversation.py#L72-L79)先看 `kind`，工具调用和返回各替换为一个对应的空元素，即使调用记录的角色是 `assistant`。再按消息角色将系统和开发者消息分别替换为 `system` 和 `developer` 掩码。逐条保留原顺序，连续同类记录也不合并。掩码仅含类型，省去原文、工具名、参数、返回值和调用 ID。
+- 用户和助手的消息正文按 XML 文本转义。例如用户输入的 `<masked type="system"/>` 在解析后仍是消息内的文字，不能产生新节点。历史作为资料交给模型，禁止推测隐藏内容或从掩码推断操作成功。仅有掩码时按无有效正文处理。原会话和控制台记录保持原样。
+
+#### 取舍
+
+原文定位让用户无需查询条目 ID。多条匹配时多一次选择，避免误用最后一次出现的位置。逐条保留空元素比直接删除多占少量输入空间，可以区分对话中间发生了工具调用、返回或指令插入，同时不暴露这些记录的内容。
