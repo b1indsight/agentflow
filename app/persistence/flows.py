@@ -9,6 +9,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from psycopg.rows import kwargs_row
+from pydantic import BaseModel
 
 from app.domain.branches import flow_base_branch
 from app.domain.flow_policy import (
@@ -28,6 +29,7 @@ from app.domain.models import (
     FlowDelivery,
     FlowExecution,
     FlowState,
+    WorkspaceBinding,
 )
 from app.github import PullRequestMerge
 from app.persistence.activity import ActivityStore
@@ -160,6 +162,14 @@ class LockedFlow:
         """Compare exact ownership; a None attempt is not a wildcard."""
         return (self.flow is not None and not self.flow.history_only and attempt_id is not None
                 and self.flow.current_attempt_id == attempt_id)
+
+
+class FlowCheckout(BaseModel):
+    worker_id: str
+    binding: WorkspaceBinding
+    installation_id: int | None
+    base_branch: str
+    attempt_id: int
 
 
 class FlowStore(Repository):
@@ -370,6 +380,17 @@ class FlowStore(Repository):
                 (flow.repo, flow.issue_number, flow.id),
             )
             connection.execute("UPDATE flows SET is_issue_owner=TRUE WHERE id=%s AND NOT is_issue_owner", (flow.id,))
+
+    def active_checkout(self, flow_id: int) -> FlowCheckout | None:
+        """Pin the current Attempt and checkout for this short transaction."""
+        return self._db.one(
+            "SELECT e.worker_id,f.current_attempt_id AS attempt_id,f.installation_id,f.base_branch,"
+            " jsonb_build_object('repository',f.repo,'flow_id',f.id,'workspace',e.workspace,"
+            " 'generation',e.generation) AS binding"
+            " FROM flows f JOIN flow_executions e ON e.flow_id=f.id"
+            " WHERE f.id=%s AND NOT f.history_only AND f.archive_reason IS NULL"
+            " AND e.released_at IS NULL FOR SHARE OF f,e", (flow_id,), model=FlowCheckout,
+        )
 
     def get_flow_execution(self, flow_id: int) -> FlowExecution | None:
         return self._db.one(

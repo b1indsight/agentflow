@@ -8,7 +8,7 @@
 
 ## Unreleased
 
-- 新增 MCP 工具 [`fork_flow`](docs/feature-walkthroughs/conversation.md#四从已有会话创建独立-flow)。可在源 Flow 当前 Attempt 中按原文选择截点，隐藏工具内容并提炼需求，从源 Flow 的起始分支和提交创建独立任务。控制端和 Worker 需一同升级至协议 v54。
+- 新增 MCP 工具 [`fork_flow`](docs/feature-walkthroughs/conversation.md#四从已有会话创建独立-flow)。可在源 Flow 当前 Attempt 中按原文选择截点，隐藏工具内容并提炼需求，从源 Flow 的起始分支和提交创建独立任务，并在同一次调用中返回新 Flow 的 ID。控制端和 Worker 需一同升级至协议 v55。
 
 - [GitHub App 安装获批](docs/deployment/README.md#4-验证-github-接入)后，可用 Git 或 jj 推送工作流变更。
 

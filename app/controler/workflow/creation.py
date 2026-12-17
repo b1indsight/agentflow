@@ -2,16 +2,13 @@
 
 
 from loguru import logger
-from pydantic import ValidationError
 
 from app.contracts.input_images import attach_refs
-from app.contracts.protocol.tools import CreateFlow
 from app.controler.workflow.attempts import AttemptService
-from app.domain.models import CodingBackend, Flow, Job
+from app.domain.models import CodingBackend, Flow
 from app.persistence.activity import AgentInputStore
 from app.persistence.database import Database
 from app.persistence.flows import FlowStore
-from app.persistence.forks import ForkMetadata, ForkStore
 
 
 class FlowService:
@@ -42,24 +39,3 @@ class FlowService:
             )
         logger.info("flow {} created (queued) for {}", flow.id, repo)
         return flow
-
-    def complete_fork(self, job: Job, requirements: str) -> None:
-        """Create the child and record its ID in the inference settlement transaction."""
-        metadata = ForkMetadata.model_validate(job.payload)
-        source = metadata.source
-        store = ForkStore(self.database)
-        try:
-            command = CreateFlow(task_content=requirements)
-        except ValidationError:
-            metadata.error = "invalid_fork_requirements"
-        else:
-            if store.source(source.binding.flow_id) != source:
-                metadata.error = "fork_source_changed"
-            else:
-                created = self.create_flow(
-                    source.binding.repository, None, source.installation_id,
-                    base_branch=source.base_branch, base_sha=metadata.base_sha, task_content=command.task_content,
-                )
-                assert created is not None  # Standalone tasks have no Issue reservation.
-                metadata.created_flow_id = created.id
-        store.save(job.id, metadata)

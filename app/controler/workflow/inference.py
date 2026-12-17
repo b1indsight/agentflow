@@ -26,7 +26,7 @@ class JobInference:
 
     Repeating infer with the same logical request returns its saved result. Review callers
     resume by batch identity, so rebuilding a prompt cannot reset an active job's budget.
-    Pending work yields immediately; it must not hold the batch scanner or a Session driver.
+    Batch scans yield on pending work. A tool call can await the committed result.
     """
 
     def __init__(self, database: Database, *,
@@ -34,9 +34,11 @@ class JobInference:
         self.inference = InferenceStore(database)
         self.flow_id, self.batch_id = flow_id, batch_id
 
-    async def infer(self, task: InferenceTask) -> InferenceOutput:
+    async def infer(self, task: InferenceTask, *, wait: bool = False) -> InferenceOutput:
         job = self.inference.enqueue_inference(task, flow_id=self.flow_id, batch_id=self.batch_id,
                                           validation="review" if self.batch_id is not None else "text")
+        if wait and job.state in (JobState.QUEUED, JobState.RUNNING):
+            job = await self.inference.wait_for_inference(job)
         state = job.inference
         assert state is not None
         if job.state in {JobState.QUEUED, JobState.RUNNING}:

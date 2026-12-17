@@ -15,6 +15,7 @@ from app.contracts.catalog import CatalogModel
 from app.contracts.conversation import ConversationFailure, HistoryPage, HistoryQuery
 from app.contracts.files import FileFailure
 from app.contracts.protocol.execution import AgentUsage
+from app.contracts.protocol.tools import FORK_TIMEOUT_SECONDS
 from app.domain.models import (
     CodingExecutionContext,
     CodingExecutionResult,
@@ -60,6 +61,7 @@ def _mcp_args(context: CodingExecutionContext | None) -> list[str]:
         return ["-c", 'mcp_servers.flow={url="http://127.0.0.1", enabled=false}']
     config = (
         f'{{url={json.dumps(url)}, bearer_token_env_var="AGENTFLOW_MCP_TOKEN", '
+        f'tool_timeout_sec={FORK_TIMEOUT_SECONDS + 10}, '
         'enabled_tools=["open_pr","request_user_input","search_flows","create_flow","fork_flow","send_coding_command"], required=true, '
         'default_tools_approval_mode="approve"}'
     )

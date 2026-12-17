@@ -59,7 +59,9 @@ Worker 根据持久 journal 停止执行，或用 `not_received` 确认未接单
 
 [Worker MCP](../../app/worker/execution/mcp.py) 把 `fork_flow` 请求和编码分配身份传给[控制端](../../app/controler/workers/flow/fork.py)。控制端校验同一仓库和安装，只在源 Flow 当前 Attempt 的[会话](conversation-api.md)内定位截点，向拥有该工作区的 Worker 查询原始提交。查询携带完整的工作区绑定，Worker 只返回该代工作区保存的基线。历史正文和工具内容的处理见[有损 fork 操作指南](../feature-walkthroughs/conversation.md#四从已有会话创建独立-flow)。
 
-[历史整理](../../app/controler/workers/flow/fork_history.py)在受理前完成，以便当场返回候选或固定唯一的输入。随后独立推理 Job 在后台生成需求，可与发起请求的编码任务并行。[来源记录](../../app/persistence/forks.py)随推理 Job 保存，包括调用方 Job、截点标识、选择参数的摘要、来源绑定和基线。同一编码 Job 按原参数重试或用其他方式选中同一截点时复用原记录。提交时锁定调用方 Worker，提交和[应用结果](../../app/controler/workflow/results.py)时都在各自事务内对源 Flow 和工作区绑定加共享锁，核对 Attempt 和工作区代次。结算时由[创建服务](../../app/controler/workflow/creation.py)直接用需求创建 Flow 并记下新 ID。普通创建沿用分支最新提交，fork 的 `WorkspaceInitTask.base_sha` 指定要检出的原始提交。
+[历史整理](../../app/controler/workers/flow/fork_history.py)在匹配到多条消息时直接返回候选。截点唯一时，[控制端](../../app/controler/workers/flow/fork.py)提交独立推理 Job，并在同一次 MCP 调用中等待需求正文。等待期间，[推理存储](../../app/persistence/inference.py)用独立的 PostgreSQL 连接监听该请求的完成通知，订阅后立即读取一次状态，避免漏掉已完成的任务。通知只用于唤醒等待者，正文从已提交的 Job 结果读取。
+
+控制端在创建事务中复核调用方的编码分配、源 Attempt 和工作区绑定，然后由[创建服务](../../app/controler/workflow/creation.py)用需求正文和原始分支、提交创建独立 Flow。调用方直接拿到 `flow_id`。只有发起请求的处理程序能触发创建，推理结果结算本身没有创建副作用。
 
 ### 分到一个位置，不等于已经启动进程
 

@@ -18,7 +18,6 @@ from tests.test_conversation_history import SESSION, message, rollout
 from tests.test_remote_e2e import remote_connection
 from tests.test_remote_e2e import remote_flow as remote_flow  # noqa: PLC0414
 from tests.test_vcs import _git
-from tests.test_workspace_dispatch import wait_until
 from tests.worker_fixtures import StubInference
 
 
@@ -91,18 +90,17 @@ async def test_fork_from_mcp_preserves_checkout_and_creates_once(store, service,
         (original / "private.txt").write_text("local change")
 
         cutoff = matches["candidates"][1]["item_id"]
-        pending = await fork(through_item_id=cutoff)
-        assert pending["state"] == "pending"
-        job_id = pending["job_id"]
-        await wait_until(lambda: store.jobs.get_job(job_id).state is JobState.DONE)
-        task = store.jobs.get_job(job_id).inference.task
+        completed = await asyncio.wait_for(fork(through_item_id=cutoff), 10)
+        assert set(completed) == {"flow_id"}
+        [row] = store.database.all("SELECT id FROM jobs WHERE kind='inference'")
+        summary = store.jobs.get_job(row["id"])
+        assert summary.state is JobState.DONE
+        task = summary.inference.task
         history = ET.fromstring(task.messages[-1].content)
         assert [node.text for node in history] == ["Export CSV and JSON.", None, "Use UTF-8?", requirements]
         assert history[1].attrib == {"type": "tool_call", "count": "1"}
         assert "private" not in task.model_dump_json()
 
-        completed = await fork(through_item_id=cutoff)
-        assert completed["state"] == "completed"
         created = store.flows.get_flow(completed["flow_id"])
         assert created.id != source.id and created.issue_number is None
         assert (created.base_branch, created.task_content) == ("trunk", requirements)
@@ -110,22 +108,26 @@ async def test_fork_from_mcp_preserves_checkout_and_creates_once(store, service,
         assert checkout != original and not (checkout / "private.txt").exists()
         assert await _required_stdout("workspace", "git", "rev-parse", "HEAD", cwd=checkout) == baseline
         assert (original / "private.txt").read_text() == "local change"
-        await server.results.apply(job_id)
-        assert await fork(through="UTF-8 CSV") == completed
+        await server.results.apply(summary.id)
         assert len(store.database.all("SELECT id FROM flows")) == 2
 
-        # A failed summary must remain observable on replay even if the live tail advances.
+        # Summary failures reach the original call and never create a Flow.
         monkeypatch.setattr(worker, "infer", StubInference(text=" ").infer)
-        latest = await fork()
-        await wait_until(lambda: store.jobs.get_job(latest["job_id"]).state is JobState.FAILED)
-        with transcript.open("a") as stream:
-            stream.write(json.dumps(message("user", "Another request")) + "\n")
-        assert await fork() == {"job_id": latest["job_id"], "state": "failed", "error": "invalid_response"}
+        await asyncio.wait_for(fork(error="invalid_response"), 10)
         assert len(store.database.all("SELECT id FROM flows")) == 2
 
         # The caller has no session yet. The selected Attempt belongs to the source.
         context = child_context
         assert await fork(through="CSV") == matches
+
+        # Losing the source while this call awaits the summary must prevent creation.
+        async def archive_source(task, **kwargs):
+            service.cancel(source)
+            return await StubInference(text=requirements).infer(task, **kwargs)
+
+        monkeypatch.setattr(worker, "infer", archive_source)
+        await asyncio.wait_for(fork(through="UTF-8 CSV", error="fork_source_unavailable"), 10)
+        assert len(store.database.all("SELECT id FROM flows")) == 2
 
 
 def record(index, kind, *, key=None, role="assistant", text="hidden"):
@@ -153,8 +155,8 @@ async def test_masks_respect_pairing_across_pages_and_inclusive_cutoff():
         service = AsyncMock()
         service.read.side_effect = [first, second]
         selected = await select_history(service, ForkFlow(flow_id=42, **selector), attempt_id=1)
-        assert "hidden" not in selected.xml
-        return ET.fromstring(selected.xml)
+        assert "hidden" not in selected
+        return ET.fromstring(selected)
 
     complete = {"type": "tool_call", "count": "1"}
     incomplete = {**complete, "status": "not_complete"}

@@ -98,24 +98,8 @@ class ForkChoices(ProtocolModel):
     candidates: list[ForkCandidate] = Field(min_length=2)
 
 
-class ForkPending(ProtocolModel):
-    state: Literal["pending"] = "pending"
-    job_id: int
-
-
-class ForkCompleted(ProtocolModel):
-    state: Literal["completed"] = "completed"
-    job_id: int
-    flow_id: int
-
-
-class ForkFailed(ProtocolModel):
-    state: Literal["failed"] = "failed"
-    job_id: int
-    error: str
-
-
-type ForkOutcome = ForkChoices | ForkPending | ForkCompleted | ForkFailed
+# History and baseline queries, the 60s inference budget, and settlement.
+FORK_TIMEOUT_SECONDS = 110
 
 
 class ForkFlowCall(_ExecutionCall):
@@ -128,7 +112,7 @@ class ForkFlowResult(ToolResult):
     _outcome_spec = ("outcome", "error", "fork requires exactly one outcome")
 
     method: Literal["flow.fork_flow"]
-    outcome: ForkOutcome | None = None
+    outcome: ForkChoices | int | None = None
     error: str | None = None
 
 

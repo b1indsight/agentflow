@@ -22,8 +22,8 @@ from app.contracts.protocol.tools import (
     FlowCommand,
     FlowSearchPage,
     FlowSearchQuery,
+    ForkChoices,
     ForkFlow,
-    ForkOutcome,
     SendCodingCommand,
 )
 from app.domain.delivery_models import DeliveryReceipt
@@ -37,7 +37,7 @@ _COMMANDS: dict[str, tuple[type[FlowCommand], str]] = {
             "Start an independent Flow from the original checkout using summarized conversation requirements. "
             "Only the source Flow's current Attempt is available. Defaults to its latest message. "
             "Use through for an inclusive literal excerpt. If ambiguous, ask the user "
-            "to choose, then replace through with through_item_id. Repeat the same arguments to check the job."
+            "to choose, then replace through with through_item_id. A unique selection waits for creation and returns flow_id."
         ),
     ),
     "send_coding_command": (
@@ -48,7 +48,7 @@ _COMMANDS: dict[str, tuple[type[FlowCommand], str]] = {
 
 
 class FlowToolCaller(Protocol):
-    async def flow_command(self, command: FlowCommand) -> int | ForkOutcome: ...
+    async def flow_command(self, command: FlowCommand) -> int | ForkChoices: ...
 
     async def search_flows(self, query: FlowSearchQuery) -> FlowSearchPage: ...
 

@@ -17,12 +17,6 @@ class ForkRejected(Exception):
 
 
 @dataclass(frozen=True)
-class ForkHistory:
-    item_id: str
-    xml: str
-
-
-@dataclass(frozen=True)
 class _Record:
     kind: str
     call_id: str | None
@@ -87,12 +81,12 @@ async def _items(service: ConversationService, flow_id: int, attempt_id: int) ->
 
 async def select_history(
     service: ConversationService, command: ForkFlow, attempt_id: int,
-) -> ForkHistory | ForkChoices:
+) -> str | ForkChoices:
     """Resolve literal matches across pages without retaining tool data or later messages."""
     records: list[_Record] = []
     candidates: list[ForkCandidate] = []
-    cutoff = None
-    end = size = 0
+    end = None
+    size = 0
     async for item in _items(service, command.flow_id, attempt_id):
         if command.through:
             if candidate := _candidate(item, command.through):
@@ -100,7 +94,7 @@ async def select_history(
                 if len(candidates) > 100:
                     raise ForkRejected("too_many_matches: use a longer excerpt")
             # Later pages can still disambiguate the first hit, but never enter its prompt.
-            if cutoff is not None:
+            if end is not None:
                 continue
 
         kind = item.role if item.kind == "message" else item.kind
@@ -119,16 +113,16 @@ async def select_history(
 
         if command.through_item_id:
             if item.id == command.through_item_id:
-                cutoff, end = item.id, len(records)
+                end = len(records)
                 break
         elif candidates or (not command.through and text.strip()):
-            cutoff, end = item.id, len(records)
+            end = len(records)
 
     if len(candidates) > 1:
         return ForkChoices(candidates=candidates)
-    if cutoff is None:
+    if end is None:
         raise ForkRejected("position_not_found")
     del records[end:]
     if not any(record.text for record in records):
         raise ForkRejected("empty_history")
-    return ForkHistory(cutoff, _masked_history(records))
+    return _masked_history(records)

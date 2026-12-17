@@ -31,7 +31,6 @@ from app.controler.config import ServerSettings
 from app.controler.tasks import drain_bounded
 from app.controler.workflow.archive import merge_notice_plan
 from app.controler.workflow.attempts import AttemptService
-from app.controler.workflow.creation import FlowService
 from app.controler.workflow.effects import ResultEffects
 from app.controler.workflow.initial import initial_plan
 from app.controler.workflow.plans import failed_plan
@@ -184,9 +183,6 @@ class ResultApplication:
             applied = InferenceStore(tx).complete_inference_result(job.id, failure=failure)
             current = JobStore(tx).get_job(job.id)
             assert current is not None
-            if applied and current.state is JobState.DONE and (current.source_key or "").startswith("fork:"):
-                assert result.output is not None
-                FlowService(tx).complete_fork(current, result.output.text)
         if applied and current.state in (JobState.DONE, JobState.FAILED):
             emit_hook(self.plugins, "on_job_finished", job=current, state=current.state, flow=None)
         return current.state

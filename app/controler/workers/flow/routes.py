@@ -10,6 +10,7 @@ from app.contracts.conversation import ConversationFailure
 from app.contracts.protocol.common import ToolCall, result_header
 from app.contracts.protocol.messages import ServerMessageUnion, WorkerMessageUnion
 from app.contracts.protocol.tools import (
+    FORK_TIMEOUT_SECONDS,
     CreateFlowCall,
     FlowCommandResult,
     FlowSearchCall,
@@ -80,7 +81,7 @@ class ServerFlowCallbacks:
             if self.is_stopping(item.arguments.job_id):
                 raise ForkRejected("assignment stopping")
             request = ForkRequest(self.tools.database, item, self.worker_id, self.epoch)
-            async with asyncio.timeout(40):
+            async with asyncio.timeout(FORK_TIMEOUT_SECONDS):
                 outcome = await request.run(self.conversations)
         except TimeoutError:
             result = ForkFlowResult(**header, method=item.method, error="query_timeout")

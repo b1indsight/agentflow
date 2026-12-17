@@ -165,3 +165,9 @@ await mcp.call_tool("fork_flow", {"flow_id": 42, "through_item_id": "s1:50"})
 - **触发原因。** 恢复 Flow 后，历史列表可包含旧 Attempt，当前工作区只能证明本次的起始提交。[回归测试](../../tests/test_lossy_flow_fork.py)复现了旧请求出现在新候选中的问题。
 - **实际行为。** [会话读取](../../app/controler/workers/conversation.py)支持指定源 Flow 的当前 Attempt。fork 的默认截点、原文、条目 ID 和总结输入都限定在这一会话。旧记录仍可浏览，当前会话尚未保存时不能从旧会话代选。首轮编码期间无法自 fork 的限制暂时保留。
 - **精简。** [请求处理](../../app/controler/workers/flow/fork.py)共用一次校验与重试查找逻辑，提交与结算只锁相关记录。推理结果复用已校验的正文，由[创建服务](../../app/controler/workflow/creation.py)在结算事务内复核来源并创建独立 Flow。保留原参数重放与同一截点去重，避免会话更新或切换定位方式后重复创建。
+
+### [006] 在一次 MCP 调用内完成总结和创建
+
+- **变更原因。** 用户选择直接等待创建结果，取代初始方案及第 004、005 条中的受理、轮询与重放约定。多处匹配仍先返回候选。选定后调用一次 `fork_flow`，成功得到 `{"flow_id": 73}`，失败收到工具错误。
+- **实现。** [调用处理](../../app/controler/workers/flow/fork.py)保留源工作区起点，等待[已有推理 Job](../../app/controler/workflow/inference.py)结算，重新校验后调用 [FlowService.create_flow](../../app/controler/workflow/creation.py)。移除专用持久化、查询别名和推理结算中的创建分支。控制端、Worker、Codex 工具等待上限分别为 110、115、120 秒。详见[协议升级](../operations/upgrade.md)和[组件职责](../architecture/components.md#有损-fork-怎样复用推理和创建流程)。
+- **取舍与验证。** 每个等待中的请求占用一个 PostgreSQL 监听连接。推理 Job 自身保留原有重试机制，重复调用 MCP 会发起新请求。[端到端测试](../../tests/test_lossy_flow_fork.py)覆盖候选、直接返回 ID、原提交检出、推理失败以及等待期间源 Flow 被归档。
