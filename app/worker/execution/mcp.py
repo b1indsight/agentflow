@@ -35,7 +35,8 @@ _COMMANDS: dict[str, tuple[type[FlowCommand], str]] = {
         ForkFlow,
         (
             "Start an independent Flow from the original checkout using summarized conversation requirements. "
-            "Defaults to latest. Use through for an inclusive literal excerpt. If ambiguous, ask the user "
+            "Only the source Flow's current Attempt is available. Defaults to its latest message. "
+            "Use through for an inclusive literal excerpt. If ambiguous, ask the user "
             "to choose, then replace through with through_item_id. Repeat the same arguments to check the job."
         ),
     ),

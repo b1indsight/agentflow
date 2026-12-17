@@ -17,6 +17,23 @@ from tests.test_workspace_dispatch import wait_until
 OTHER_SESSION = "019eac3b-a60c-7a93-a442-3718f660fc8d"
 
 
+async def resume_with_history(store, service, worker, flow, session, backend):
+    """Archive an assigned Attempt with readable history, then resume the same Flow."""
+    attempt = store.attempts.get_current_attempt(flow)
+    assert attempt is not None
+    attempt.codex_session_id = session
+    store.attempts.update_attempt(attempt)
+    await worker.workspaces.provision(flow.repo)
+    slots = worker.workspaces.inventory()
+    store.workers.worker_connected("worker-1", PROTOCOL_VERSION, "prior", workspace=slots[0].workspace,
+                                   repo_workspace_limit=2, coding_agent=backend)
+    for slot in slots:
+        assert store.workers.report_workspace("worker-1", "prior", slot)
+    assert store.assignments.assign_job("worker-1", "prior", "prior")
+    service.cancel(flow)
+    return service.resume(flow, expected_attempt_id=attempt.id)
+
+
 @pytest.mark.parametrize("backend,phase", [
     (backend, phase) for backend in ("codex", "amp")
     for phase in ("worker", "preparation", "tool", "result")
@@ -70,20 +87,7 @@ async def test_http_history_finishes_while_execution_is_paused(
             log.write_text("".join(json.dumps({"type": kind, "content": text}) + "\n" for kind, text in steps))
     # Real persisted metadata keeps the history cursor stable while execution moves
     # through preparation, tool dispatch and terminal application.
-    attempt = store.attempts.get_current_attempt(flow)
-    assert attempt is not None
-    attempt.codex_session_id = session
-    store.attempts.update_attempt(attempt)
-    await worker.workspaces.provision(flow.repo)
-    slots = worker.workspaces.inventory()
-    store.workers.worker_connected("worker-1", PROTOCOL_VERSION, "prior", workspace=slots[0].workspace,
-                                   repo_workspace_limit=2, coding_agent=backend)
-    for slot in slots:
-        assert store.workers.report_workspace("worker-1", "prior", slot)
-    assert store.assignments.assign_job("worker-1", "prior", "prior")
-    control = service
-    control.cancel(flow)
-    flow = control.resume(flow, expected_attempt_id=attempt.id)
+    flow = await resume_with_history(store, service, worker, flow, session, backend)
     continuation = required(store.attempts.get_current_attempt(flow))
     continuation.codex_session_id, continuation.session_generation = other_session, 1
     store.attempts.update_attempt(continuation)

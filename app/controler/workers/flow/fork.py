@@ -20,7 +20,7 @@ from app.controler.workers.conversation import ConversationService
 from app.controler.workers.flow.fork_history import ForkHistory, ForkRejected, select_history
 from app.controler.workers.flow.service import FlowToolService
 from app.domain.inference_models import InferenceMessage, InferenceTask
-from app.domain.models import Flow, Job, JobState
+from app.domain.models import Job, JobState
 from app.persistence.database import Database
 from app.persistence.forks import ForkMetadata, ForkSource, ForkStore
 from app.persistence.inference import InferenceStore
@@ -51,29 +51,35 @@ class ForkRequest:
         self.caller = request.arguments.job_id
         self.selector = hashlib.sha256(request.command.model_dump_json().encode()).hexdigest()
 
-    def _source(self, tx: Database, caller: Flow) -> ForkSource:
-        source = ForkStore(tx).source(self.request.command.flow_id)
+    def _lookup(self, tx: Database, key: str | None = None) -> ForkOutcome | ForkSource:
+        tx.lock_worker(self.worker_id)
+        caller = FlowToolService.require_source(tx, self.request, self.worker_id, self.epoch)
+        store = ForkStore(tx)
+        prior = store.find(self.caller, self.selector, key)
+        if prior:
+            metadata = ForkMetadata.model_validate(prior.payload)
+            if self.selector not in metadata.selectors:
+                metadata.selectors.append(self.selector)
+                store.save(prior.id, metadata)
+            return _outcome(prior, metadata)
+        source = store.source(self.request.command.flow_id)
         if (source is None or source.binding.repository != caller.repo
                 or source.installation_id != caller.installation_id):
             raise ForkRejected("fork_source_unavailable")
         return source
 
-    def _lookup(self) -> ForkOutcome | ForkSource:
-        with self.database.read_snapshot() as tx:
-            caller = FlowToolService.require_source(tx, self.request, self.worker_id, self.epoch)
-            prior = ForkStore(tx).find(self.caller, self.selector)
-            if prior:
-                return _outcome(prior, ForkMetadata.model_validate(prior.payload))
-            return self._source(tx, caller)
+    def _resolve(self) -> ForkOutcome | ForkSource:
+        with self.database.transaction() as tx:
+            return self._lookup(tx)
 
     async def run(self, conversations: ConversationService) -> ForkOutcome:
         """Freeze the selection before acknowledging it. Inference runs after commit."""
-        source = await asyncio.to_thread(self._lookup)
+        source = await asyncio.to_thread(self._resolve)
         if not isinstance(source, ForkSource):
             return source
-        history = await select_history(conversations, self.request.command)
+        history = await select_history(conversations, self.request.command, source.attempt_id)
         if isinstance(history, ForkChoices):
-            current = await asyncio.to_thread(self._lookup)
+            current = await asyncio.to_thread(self._resolve)
             if current != source:
                 raise ForkRejected("fork_source_changed")
             return history
@@ -93,22 +99,14 @@ class ForkRequest:
             raise ConversationFailure("history_limit") from exc
         key = f"fork:{source.binding.flow_id}:{hashlib.sha256(history.item_id.encode()).hexdigest()}"
         with self.database.transaction() as tx:
-            tx.lock_workers()
-            tx.lock_workflow(source.binding.flow_id)
-            caller = FlowToolService.require_source(tx, self.request, self.worker_id, self.epoch)
-            if self._source(tx, caller) != source:
+            current = self._lookup(tx, key)
+            if not isinstance(current, ForkSource):
+                return current
+            if current != source:
                 raise ForkRejected("fork_source_changed")
-            store = ForkStore(tx)
-            prior = store.find(self.caller, self.selector, key)
-            if prior:
-                metadata = ForkMetadata.model_validate(prior.payload)
-                if self.selector not in metadata.selectors:
-                    metadata.selectors.append(self.selector)
-                    store.save(prior.id, metadata)
-                return _outcome(prior, metadata)
             # A generic inference slot may run alongside the requesting coding assignment.
             job = InferenceStore(tx).enqueue_inference(task)
-            store.attach(job.id, self.caller, key, ForkMetadata(
+            ForkStore(tx).attach(job.id, self.caller, key, ForkMetadata(
                 source=source, base_sha=base_sha, selectors=[self.selector],
             ))
             return ForkPending(job_id=job.id)

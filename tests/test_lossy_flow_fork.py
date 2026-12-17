@@ -13,6 +13,7 @@ from app.contracts.protocol.tools import ForkFlow
 from app.controler.workers.flow.fork_history import ForkRejected, select_history
 from app.domain.models import JobState
 from app.worker.workspace.vcs import _required_stdout
+from tests.test_conversation_e2e import OTHER_SESSION, resume_with_history
 from tests.test_conversation_history import SESSION, message, rollout
 from tests.test_remote_e2e import remote_connection
 from tests.test_remote_e2e import remote_flow as remote_flow  # noqa: PLC0414
@@ -21,8 +22,10 @@ from tests.test_workspace_dispatch import wait_until
 from tests.worker_fixtures import StubInference
 
 
-async def test_fork_from_mcp_preserves_checkout_and_creates_once(store, remote_flow, monkeypatch, tmp_path):
+async def test_fork_from_mcp_preserves_checkout_and_creates_once(store, service, remote_flow, monkeypatch, tmp_path):
     source, server, _, worker, agent = remote_flow
+    # A resumed Flow has two sessions but only the new Attempt owns the live checkout.
+    source = await resume_with_history(store, service, worker, source, OTHER_SESSION, "codex")
     start = agent.start
     coding = asyncio.Queue()
 
@@ -46,22 +49,35 @@ async def test_fork_from_mcp_preserves_checkout_and_creates_once(store, remote_f
         message("user", "Compress it too."),
     ])
 
+    transcript.with_name(transcript.name.replace(SESSION, OTHER_SESSION)).write_text(
+        json.dumps({"type": "session_meta", "payload": {"id": OTHER_SESSION}}) + "\n"
+        + json.dumps(message("user", "Obsolete CSV request")) + "\n"
+    )
+
     async with remote_connection(server, worker), httpx.AsyncClient(trust_env=False) as client:
         context, original = await asyncio.wait_for(coding.get(), 10)
-        attempt = store.attempts.get_current_attempt(source)
-        attempt.codex_session_id = SESSION
-        store.attempts.update_attempt(attempt)
 
-        async def fork(**selector):
+        async def fork(*, error=None, **selector):
             response = await client.post(context.mcp_url, headers={
                 "Authorization": f"Bearer {context.mcp_token.get_secret_value()}",
             }, json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
                 "name": "fork_flow", "arguments": {"flow_id": source.id, **selector},
             }})
             reply = response.json()["result"]
+            if error:
+                assert reply["isError"] and error in reply["content"][0]["text"], reply
+                return
             assert not reply.get("isError"), reply
             return reply["structuredContent"]
 
+        await fork(error="no_session")
+        attempt = store.attempts.get_current_attempt(source)
+        attempt.codex_session_id = SESSION
+        store.attempts.update_attempt(attempt)
+
+        old_page = await server.conversations.read(source.id, None, 1)
+        assert old_page.items[0].content.text == "Obsolete CSV request"
+        await fork(through_item_id=old_page.items[0].id, error="position_not_found")
         matches = await fork(through="CSV")
         assert matches["state"] == "ambiguous"
         assert [c["excerpt"] for c in matches["candidates"]] == ["Export CSV and JSON.", requirements]
@@ -90,7 +106,7 @@ async def test_fork_from_mcp_preserves_checkout_and_creates_once(store, remote_f
         created = store.flows.get_flow(completed["flow_id"])
         assert created.id != source.id and created.issue_number is None
         assert (created.base_branch, created.task_content) == ("trunk", requirements)
-        _, checkout = await asyncio.wait_for(coding.get(), 10)
+        child_context, checkout = await asyncio.wait_for(coding.get(), 10)
         assert checkout != original and not (checkout / "private.txt").exists()
         assert await _required_stdout("workspace", "git", "rev-parse", "HEAD", cwd=checkout) == baseline
         assert (original / "private.txt").read_text() == "local change"
@@ -106,6 +122,10 @@ async def test_fork_from_mcp_preserves_checkout_and_creates_once(store, remote_f
             stream.write(json.dumps(message("user", "Another request")) + "\n")
         assert await fork() == {"job_id": latest["job_id"], "state": "failed", "error": "invalid_response"}
         assert len(store.database.all("SELECT id FROM flows")) == 2
+
+        # The caller has no session yet. The selected Attempt belongs to the source.
+        context = child_context
+        assert await fork(through="CSV") == matches
 
 
 def record(index, kind, *, key=None, role="assistant", text="hidden"):
@@ -132,7 +152,7 @@ async def test_masks_respect_pairing_across_pages_and_inclusive_cutoff():
     async def snapshot(**selector):
         service = AsyncMock()
         service.read.side_effect = [first, second]
-        selected = await select_history(service, ForkFlow(flow_id=42, **selector))
+        selected = await select_history(service, ForkFlow(flow_id=42, **selector), attempt_id=1)
         assert "hidden" not in selected.xml
         return ET.fromstring(selected.xml)
 
@@ -155,9 +175,9 @@ async def test_masked_or_missing_history_does_not_become_a_task():
     service = AsyncMock()
     service.read.return_value = ConversationPage(flow_id=42, items=[record(1, "tool_call", text="CSV")])
     with pytest.raises(ForkRejected, match="position_not_found"):
-        await select_history(service, ForkFlow(flow_id=42, through="CSV"))
+        await select_history(service, ForkFlow(flow_id=42, through="CSV"), attempt_id=1)
     with pytest.raises(ForkRejected, match="empty_history"):
-        await select_history(service, ForkFlow(flow_id=42, through_item_id=f"{SESSION}:1"))
+        await select_history(service, ForkFlow(flow_id=42, through_item_id=f"{SESSION}:1"), attempt_id=1)
     service.read.return_value = ConversationPage(flow_id=42, unavailable_reason="no_session")
     with pytest.raises(ForkRejected, match="no_session"):
-        await select_history(service, ForkFlow(flow_id=42))
+        await select_history(service, ForkFlow(flow_id=42), attempt_id=1)

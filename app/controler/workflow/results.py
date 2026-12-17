@@ -31,8 +31,8 @@ from app.controler.config import ServerSettings
 from app.controler.tasks import drain_bounded
 from app.controler.workflow.archive import merge_notice_plan
 from app.controler.workflow.attempts import AttemptService
+from app.controler.workflow.creation import FlowService
 from app.controler.workflow.effects import ResultEffects
-from app.controler.workflow.forks import complete_fork
 from app.controler.workflow.initial import initial_plan
 from app.controler.workflow.plans import failed_plan
 from app.controler.workflow.preparation import (
@@ -62,7 +62,6 @@ from app.github.console import Observation
 from app.persistence.activity import ActivityStore
 from app.persistence.database import Database
 from app.persistence.flows import AttemptStore, FlowStore
-from app.persistence.forks import ForkMetadata
 from app.persistence.inference import InferenceStore
 from app.persistence.jobs import JobStore
 from app.persistence.results import ResultStore, ToolCallStore
@@ -182,17 +181,12 @@ class ResultApplication:
         except ValueError:
             failure = InferenceFailure(code="invalid_response")
         with self.database.transaction() as tx:
-            fork = job.source_key is not None and job.source_key.startswith("fork:")
-            if fork:
-                # Lock the source allocation before settling the independent inference slot.
-                source = ForkMetadata.model_validate(job.payload).source
-                tx.lock_workers()
-                tx.lock_workflow(source.binding.flow_id)
             applied = InferenceStore(tx).complete_inference_result(job.id, failure=failure)
             current = JobStore(tx).get_job(job.id)
             assert current is not None
-            if applied and fork and current.state is JobState.DONE:
-                complete_fork(tx, current)
+            if applied and current.state is JobState.DONE and (current.source_key or "").startswith("fork:"):
+                assert result.output is not None
+                FlowService(tx).complete_fork(current, result.output.text)
         if applied and current.state in (JobState.DONE, JobState.FAILED):
             emit_hook(self.plugins, "on_job_finished", job=current, state=current.state, flow=None)
         return current.state

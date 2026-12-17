@@ -88,6 +88,8 @@ Content-Type: application/json
 
 在编码任务中让 Agent 使用 `fork_flow`。源 Flow 需要属于同一仓库和 GitHub App 安装，有可读会话和仍绑定的工作区。源 Worker 必须能返回工作区起始提交，并有可用的推理执行者处理总结。
 
+定位和总结只使用源 Flow 当前 Attempt 的会话。重新开工后，早先的会话仍可浏览，旧条目 ID 会返回 `position_not_found`。当前 Attempt 尚未保存会话时返回 `no_session`，因此首轮编码中可能暂时无法 fork 自己。
+
 1. 只传 `{"flow_id": 42}` 会截到最新一条用户或助手正文。要回到特定讨论，传 `{"flow_id": 42, "through": "CSV"}`。只匹配用户和助手的消息原文，截点包含该条消息。
 2. 若得到 `ambiguous`，Agent 展示候选的编号、角色、时间和摘录。用户选择后，Agent 用 `flow_id` 和相应的 `through_item_id` 重调，去掉 `through`。匹配过多时可以提供更长的原文。选择前不会启动总结。
 3. 收到 `pending` 和 `job_id` 后，后台会自动提炼需求并创建任务。在同一编码 Job 中用相同参数重调即可查结果。即使源会话继续追加消息，已受理的范围也不会移动。成功返回 `completed` 和新 `flow_id`，失败返回 `failed` 和原因。

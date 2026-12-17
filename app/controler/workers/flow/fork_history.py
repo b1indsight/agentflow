@@ -2,9 +2,8 @@
 
 import re
 from collections import defaultdict, deque
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
-from itertools import groupby
 from xml.etree import ElementTree as ET
 
 from app.contracts.conversation import ConversationFailure, ConversationItem
@@ -25,13 +24,12 @@ class ForkHistory:
 
 @dataclass(frozen=True)
 class _Record:
-    session: tuple[int, str, int]
     kind: str
     call_id: str | None
     text: str = ""
 
 
-def _session_nodes(records: Iterator[_Record]) -> list[ET.Element]:
+def _masked_history(records: list[_Record]) -> str:
     """Keep pending nodes in request order even when results arrive out of order."""
     nodes: list[ET.Element] = []
     pending: dict[str, deque[ET.Element]] = defaultdict(deque)
@@ -51,20 +49,13 @@ def _session_nodes(records: Iterator[_Record]) -> list[ET.Element]:
                 if key:
                     pending[key].append(node)
         nodes.append(node)
-    return nodes
-
-
-def _masked_history(records: list[_Record]) -> str:
     root = ET.Element("history")
-    for _, session in groupby(records, key=lambda item: item.session):
-        previous = None
-        for node in _session_nodes(session):
-            if (node.get("type") == "tool_call" and previous is not None
-                    and previous.get("type") == "tool_call" and previous.get("status") == node.get("status")):
-                previous.set("count", str(int(previous.attrib["count"]) + 1))
-                continue
+    for node in nodes:
+        if (len(root) and root[-1].get("type") == node.get("type") == "tool_call"
+                and root[-1].get("status") == node.get("status")):
+            root[-1].set("count", str(int(root[-1].attrib["count"]) + 1))
+        else:
             root.append(node)
-            previous = node
     return ET.tostring(root, encoding="unicode")
 
 
@@ -79,10 +70,10 @@ def _candidate(item: ConversationItem, excerpt: str) -> ForkCandidate | None:
                          excerpt=text[max(0, at - 80):at + len(excerpt) + 80])
 
 
-async def _items(service: ConversationService, flow_id: int) -> AsyncIterator[ConversationItem]:
+async def _items(service: ConversationService, flow_id: int, attempt_id: int) -> AsyncIterator[ConversationItem]:
     cursor = None
     while True:
-        page = await service.read(flow_id, cursor, 100)
+        page = await service.read(flow_id, cursor, 100, attempt_id)
         if page.unavailable_reason or any(s.status != "available" for s in page.sessions):
             raise ForkRejected(page.unavailable_reason or "history_unavailable")
         for item in page.items:
@@ -94,13 +85,15 @@ async def _items(service: ConversationService, flow_id: int) -> AsyncIterator[Co
         cursor = page.next_cursor
 
 
-async def select_history(service: ConversationService, command: ForkFlow) -> ForkHistory | ForkChoices:
+async def select_history(
+    service: ConversationService, command: ForkFlow, attempt_id: int,
+) -> ForkHistory | ForkChoices:
     """Resolve literal matches across pages without retaining tool data or later messages."""
     records: list[_Record] = []
     candidates: list[ForkCandidate] = []
     cutoff = None
     end = size = 0
-    async for item in _items(service, command.flow_id):
+    async for item in _items(service, command.flow_id, attempt_id):
         if command.through:
             if candidate := _candidate(item, command.through):
                 candidates.append(candidate)
@@ -121,9 +114,8 @@ async def select_history(service: ConversationService, command: ForkFlow) -> For
             size += len(text.encode())
         if size > MAX_INPUT_BYTES or len(records) >= MAX_INPUT_BYTES:
             raise ForkRejected("history_limit")
-        session = (item.attempt_id, item.session_id, item.session_generation)
         if text.strip() or kind not in ("user", "assistant"):
-            records.append(_Record(session, kind, item.call_id, text))
+            records.append(_Record(kind, item.call_id, text))
 
         if command.through_item_id:
             if item.id == command.through_item_id:

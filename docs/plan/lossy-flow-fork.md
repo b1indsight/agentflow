@@ -159,3 +159,9 @@ await mcp.call_tool("fork_flow", {"flow_id": 42, "through_item_id": "s1:50"})
 - **验收行为。** 实施初始方案及第 001 至 003 条修订，工具计数以第 003 条为准。[行为测试](../../tests/test_lossy_flow_fork.py)覆盖多处匹配、乱序配对、截点、分支前移、失败和重放。
 - **接口与职责。** [协议 v54](../operations/upgrade.md)增加 MCP 命令、只读基线查询和固定提交。控制端通过[既有创建与结果事务](../architecture/components.md#有损-fork-怎样复用推理和创建流程)生成独立 Flow。[操作指南](../feature-walkthroughs/conversation.md#四从已有会话创建独立-flow)说明调用及失败处理。
 - **执行时机。** 为在首次调用时消除歧义并冻结截点，控制端受理前完成历史读取和基线确认。后台只执行推理和创建。这样一次慢查询可能在受理前超时，但不会留下需要重新定位的半成品。重试可查已受理的同一请求。
+
+### [005] 让会话和工作区使用同一次开工的起点
+
+- **触发原因。** 恢复 Flow 后，历史列表可包含旧 Attempt，当前工作区只能证明本次的起始提交。[回归测试](../../tests/test_lossy_flow_fork.py)复现了旧请求出现在新候选中的问题。
+- **实际行为。** [会话读取](../../app/controler/workers/conversation.py)支持指定源 Flow 的当前 Attempt。fork 的默认截点、原文、条目 ID 和总结输入都限定在这一会话。旧记录仍可浏览，当前会话尚未保存时不能从旧会话代选。首轮编码期间无法自 fork 的限制暂时保留。
+- **精简。** [请求处理](../../app/controler/workers/flow/fork.py)共用一次校验与重试查找逻辑，提交与结算只锁相关记录。推理结果复用已校验的正文，由[创建服务](../../app/controler/workflow/creation.py)在结算事务内复核来源并创建独立 Flow。保留原参数重放与同一截点去重，避免会话更新或切换定位方式后重复创建。

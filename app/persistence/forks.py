@@ -5,7 +5,6 @@ from pydantic import BaseModel
 
 from app.domain.models import Job, WorkspaceBinding
 from app.persistence.database import Repository
-from app.persistence.flows import FlowStore
 
 
 class ForkSource(BaseModel):
@@ -28,24 +27,23 @@ class ForkStore(Repository):
     """Use the existing source job uniqueness fence for one fork per resolved cutoff."""
 
     def source(self, flow_id: int) -> ForkSource | None:
-        flows = FlowStore(self._db)
-        flow = flows.get_flow(flow_id)
-        execution = flows.get_flow_execution(flow_id)
-        if (not flow or flow.history_only or flow.archive_reason is not None
-                or execution is None or execution.released_at is not None):
-            return None
-        return ForkSource(
-            worker_id=execution.worker_id, attempt_id=flow.required_attempt_id,
-            binding=WorkspaceBinding(repository=flow.repo, flow_id=flow_id,
-                                     workspace=execution.workspace, generation=execution.generation),
-            installation_id=flow.installation_id, base_branch=flow.base_branch,
+        """Pin the current Attempt and checkout for this short transaction."""
+        return self._db.one(
+            "SELECT e.worker_id,f.current_attempt_id AS attempt_id,f.installation_id,f.base_branch,"
+            " jsonb_build_object('repository',f.repo,'flow_id',f.id,'workspace',e.workspace,"
+            " 'generation',e.generation) AS binding"
+            " FROM flows f JOIN flow_executions e ON e.flow_id=f.id"
+            " WHERE f.id=%s AND NOT f.history_only AND f.archive_reason IS NULL"
+            " AND e.released_at IS NULL FOR SHARE OF f,e", (flow_id,), model=ForkSource,
         )
 
     def find(self, caller: int, selector: str, key: str | None = None) -> Job | None:
         """Resolve retries before reading live history, including after new messages arrive."""
         return self._db.one(
             "SELECT * FROM jobs WHERE source_job_id=%s AND kind='inference'"
-            " AND (source_key=%s OR payload->'selectors' ? %s)", (caller, key, selector), model=Job,
+            " AND (source_key=%s OR payload->'selectors' ? %s)"
+            " ORDER BY (payload->'selectors' ? %s) DESC LIMIT 1 FOR UPDATE",
+            (caller, key, selector, selector), model=Job,
         )
 
     def attach(self, job_id: int, caller: int, key: str, metadata: ForkMetadata) -> None:

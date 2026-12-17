@@ -57,9 +57,9 @@ Worker 根据持久 journal 停止执行，或用 `not_received` 确认未接单
 
 ### 有损 fork 怎样复用推理和创建流程？
 
-[Worker MCP](../../app/worker/execution/mcp.py) 把 `fork_flow` 请求和编码分配身份传给[控制端](../../app/controler/workers/flow/fork.py)。控制端校验同一仓库和安装，按[会话顺序](conversation-api.md)定位截点，向拥有该工作区的 Worker 查询原始提交。查询携带完整的工作区绑定，Worker 只返回该代工作区保存的基线。历史正文和工具内容的处理见[有损 fork 操作指南](../feature-walkthroughs/conversation.md#四从已有会话创建独立-flow)。
+[Worker MCP](../../app/worker/execution/mcp.py) 把 `fork_flow` 请求和编码分配身份传给[控制端](../../app/controler/workers/flow/fork.py)。控制端校验同一仓库和安装，只在源 Flow 当前 Attempt 的[会话](conversation-api.md)内定位截点，向拥有该工作区的 Worker 查询原始提交。查询携带完整的工作区绑定，Worker 只返回该代工作区保存的基线。历史正文和工具内容的处理见[有损 fork 操作指南](../feature-walkthroughs/conversation.md#四从已有会话创建独立-flow)。
 
-[历史整理](../../app/controler/workers/flow/fork_history.py)在受理前完成，以便当场返回候选或固定唯一的输入。随后独立推理 Job 在后台生成需求，可与发起请求的编码任务并行。[来源记录](../../app/persistence/forks.py)随推理 Job 保存，包括调用方 Job、截点标识、选择参数的摘要、来源绑定和基线。重试先查询原记录。控制端在[应用结果的事务](../../app/controler/workflow/results.py)内复核来源、[用需求创建 Flow](../../app/controler/workflow/forks.py)并记下新 ID。普通创建沿用分支最新提交，fork 的 `WorkspaceInitTask.base_sha` 指定要检出的原始提交。
+[历史整理](../../app/controler/workers/flow/fork_history.py)在受理前完成，以便当场返回候选或固定唯一的输入。随后独立推理 Job 在后台生成需求，可与发起请求的编码任务并行。[来源记录](../../app/persistence/forks.py)随推理 Job 保存，包括调用方 Job、截点标识、选择参数的摘要、来源绑定和基线。同一编码 Job 按原参数重试或用其他方式选中同一截点时复用原记录。提交时锁定调用方 Worker，提交和[应用结果](../../app/controler/workflow/results.py)时都在各自事务内对源 Flow 和工作区绑定加共享锁，核对 Attempt 和工作区代次。结算时由[创建服务](../../app/controler/workflow/creation.py)直接用需求创建 Flow 并记下新 ID。普通创建沿用分支最新提交，fork 的 `WorkspaceInitTask.base_sha` 指定要检出的原始提交。
 
 ### 分到一个位置，不等于已经启动进程
 
