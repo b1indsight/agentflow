@@ -358,6 +358,8 @@ cloudflared tunnel --config "$HOME/.cloudflared/agentflow.yml" run agentflow
 
 ## 4. 验证 GitHub 接入
 
+推送 `.github/workflows/` 前，启用 GitHub App 的 [Workflows 写权限](../architecture/github-app.md#a2-注册与最小权限)并让安装方批准。升级 serve 后，[已有 Flow](../feature-walkthroughs/continuation.md#作业失败目标没变在本轮重试) 需要换发凭据。
+
 在 GitHub App 设置中填写 `https://hooks.example.com/webhook`，secret 与 serve 配置一致。
 通过 App 的 Recent deliveries 检查测试 delivery；同时检查 serve 日志。公网检查：
 
