@@ -8,6 +8,8 @@
 
 ## Unreleased
 
+- 新增 MCP 工具 [`fork_flow`](docs/feature-walkthroughs/conversation.md#四从已有会话创建独立-flow)。可按原文选择历史截点，隐藏工具内容并提炼需求，从源 Flow 的起始分支和提交创建独立任务。控制端和 Worker 需一同升级至协议 v54。
+
 - [GitHub App 安装获批](docs/deployment/README.md#4-验证-github-接入)后，可用 Git 或 jj 推送工作流变更。
 
 - 控制台浏览器回归测试复用接口模拟、会话分页、控件定位和布局检查，保留原有场景与截图。详见[测试整理记录](docs/plan/console-e2e-reuse.md)。

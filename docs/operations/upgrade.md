@@ -1,6 +1,8 @@
 # 当前版本部署与重启
 
-当前 serve 与 worker 使用[协议 v53](../../app/contracts/protocol/common.py#L13)。v52 与 v53 无法混用。每轮 agent 操作统一为编码 Job，会话归档 Job 通过 `worker.flow_archived` 接收执行回执。升级前先结清旧回执并归档所有 Flow，再一起升级控制端与 worker。控制端启动时为 Attempt 添加等待输入标志、更新控制台视图，并把待发归档通知迁入 `session_archive` Job，保留目标 worker 和会话 ID。[统一编码轮次](../plan/unify-coding-turns.md)
+当前 serve 与 worker 使用[协议 v54](../../app/contracts/protocol/common.py#L13)。v54 新增 `flow.fork_flow`、`worker.workspace_baseline` 和工作区初始化可选的固定提交。控制端和 Worker 需要一起升级。此变更沿用现有推理 Job 存储，无需新增表。参见[有损 fork](../feature-walkthroughs/conversation.md#四从已有会话创建独立-flow)。
+
+从 v52 升级时请留意 v53 的变化。每轮 agent 操作统一为编码 Job，会话归档 Job 通过 `worker.flow_archived` 接收执行回执。升级前先结清旧回执并归档所有 Flow，再一起升级控制端与 worker。控制端启动时为 Attempt 添加等待输入标志、更新控制台视图，并把待发归档通知迁入 `session_archive` Job，保留目标 worker 和会话 ID。[统一编码轮次](../plan/unify-coding-turns.md)
 
 worker 首次打开旧 SQLite 库时，在同一事务内把已确认的 v42 coding 和 revision 回执移到本地历史字段，保留原始回执、摘要和派发标识供核验。
 首次部署选择新数据库/schema 与新 worker root，serve/worker 固定到同一 commit/镜像 digest；

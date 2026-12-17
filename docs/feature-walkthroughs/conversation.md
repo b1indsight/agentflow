@@ -83,3 +83,16 @@ Content-Type: application/json
 这次 GET 会等待远端一页：[HTTP 入口](../../app/controler/api.py#L141-L160)调用 `ConversationService.read(flow_id, cursor, limit)`，由控制端拆开游标、确定本页属于哪个 Attempt，再把**单个** session ID、内部游标和条数发给[对应 worker 的 `ConversationBroker.query`](../../app/controler/workers/conversation.py#L48-L77)。worker [异步处理 `worker.history`](../../app/worker/transport/business.py#L53-L62)，[`read_history`](../../app/worker/runtime.py#L268-L278)在后台线程读取 Amp 或 Codex 的原始记录，返回 `HistoryPage`。控制端[给记录加回 Attempt、session 和代次并生成下一页游标](../../app/controler/workers/conversation.py#L183-L226)。因此「读完这个 session」与「读完这个 Flow」可以同时得到不同答案。
 
 遇到 `409 cursor_invalid`（例如已读源被替换），清空这次分页结果，不带游标重新开始。遇到 503 `query_busy`、末尾 Worker 暂时离线或 504 `query_timeout`，等待后重试同一页即可；不必点击任务的「重试」或「重新开工」。如果离线的是历史 Worker 且后面还有会话，旧页会以 `worker_unavailable` 标出缺口，仍可继续读新会话。`flow_read_only` 则表示只能读已保存活动，重连 Worker 无法解除这项限制。[历史 Worker 离线与页尾轮询测试](../../tests/test_single_session_history.py#L63-L105) · [游标失效测试](../../tests/test_conversation_history.py#L95-L108) · [只读 Flow 的边界测试](../../tests/test_console_sync.py#L41-L67)
+
+## 四、从已有会话创建独立 Flow
+
+在编码任务中让 Agent 使用 `fork_flow`。源 Flow 需要属于同一仓库和 GitHub App 安装，有可读会话和仍绑定的工作区。源 Worker 必须能返回工作区起始提交，并有可用的推理执行者处理总结。
+
+1. 只传 `{"flow_id": 42}` 会截到最新一条用户或助手正文。要回到特定讨论，传 `{"flow_id": 42, "through": "CSV"}`。只匹配用户和助手的消息原文，截点包含该条消息。
+2. 若得到 `ambiguous`，Agent 展示候选的编号、角色、时间和摘录。用户选择后，Agent 用 `flow_id` 和相应的 `through_item_id` 重调，去掉 `through`。匹配过多时可以提供更长的原文。选择前不会启动总结。
+3. 收到 `pending` 和 `job_id` 后，后台会自动提炼需求并创建任务。在同一编码 Job 中用相同参数重调即可查结果。即使源会话继续追加消息，已受理的范围也不会移动。成功返回 `completed` 和新 `flow_id`，失败返回 `failed` 和原因。
+4. 在新 Flow 查看任务正文、基准分支和初始检出提交。即使基准分支已前移，首次检出仍使用源工作区保存的提交。新 Flow 独立命名、开分支和编码，源工作区的修改留在原处。若目标 Worker 无法取得原提交，初始化会报错。
+
+系统和开发者消息在推理输入中只保留类型。连续两次工具请求各有返回时，模型看到 `<masked type="tool_call" count="2"/>`。截至所选位置没有匹配返回的调用单独标记 `status="not_complete"`。错误返回也算已配对。调用参数和结果正文都不进入推理，源历史仍可查询。
+
+截点不存在、会话缺页、正文被截断、超过推理输入上限或无法确认基线时，工具会说明原因。推理失败或来源在创建前失效时不会新建 Flow。参见[端到端与掩码测试](../../tests/test_lossy_flow_fork.py)。

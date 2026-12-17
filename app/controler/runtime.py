@@ -154,6 +154,7 @@ class ServerRuntime:
         )
         return ServerFlowCallbacks(
             worker_id=worker.worker_id, session=session, jobs=worker.jobs, tools=self.tools, renewals=renewals,
+            conversations=self.conversations,
             matching_backends=partial(matching_backends, self.gateway, self.worker_sessions),
             validate_active=worker.validate_active, is_stopping=worker.is_stopping,
         )

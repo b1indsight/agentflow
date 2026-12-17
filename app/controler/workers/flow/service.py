@@ -59,7 +59,7 @@ class FlowToolService:
         self._locks: dict[int, asyncio.Lock] = {}
 
     @staticmethod
-    def _require_source(
+    def require_source(
         tx: Database, request: FlowCommandCall | FlowSearchCall, worker_id: str, connection_epoch: str,
     ) -> Flow:
         args = request.arguments
@@ -86,7 +86,7 @@ class FlowToolService:
         command = request.command
         with self.database.transaction() as tx:
             tx.lock_worker(worker_id)
-            source = self._require_source(tx, request, worker_id, connection_epoch)
+            source = self.require_source(tx, request, worker_id, connection_epoch)
             backend = None
             if command.model is not None:
                 if len(matching_backends) != 1:
@@ -115,7 +115,7 @@ class FlowToolService:
         with self.database.transaction() as tx:
             # Cross-Flow commands can acquire two different workers in opposite order.
             tx.lock_workers()
-            self._require_source(tx, request, worker_id, connection_epoch)
+            self.require_source(tx, request, worker_id, connection_epoch)
             try:
                 ControlService(database=tx).append_agent_task(
                     command.flow_id, command.instruction, str(UUID(request.message_id)),
@@ -129,7 +129,7 @@ class FlowToolService:
         header = result_header(request.message_id)
         with self.database.read_snapshot() as tx:
             try:
-                flow = self._require_source(tx, request, worker_id, connection_epoch)
+                flow = self.require_source(tx, request, worker_id, connection_epoch)
                 page = ConsoleStore(tx).flows(repo_scope=flow.repo, q=request.query.q,
                                               limit=request.query.limit, cursor=request.query.cursor)
             except FlowToolRejected as exc:

@@ -37,6 +37,19 @@ class RenewPushCredentialResult(ToolResult):
     error: str | None = None
 
 
+class WorkspaceBaselineQuery(ToolCall):
+    method: Literal["worker.workspace_baseline"]
+    binding: WorkspaceBinding
+
+
+class WorkspaceBaselineResult(ToolResult):
+    _outcome_spec = ("base_sha", "error", "baseline requires exactly one outcome")
+
+    method: Literal["worker.workspace_baseline"]
+    base_sha: str | None = Field(default=None, pattern=r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+    error: Literal["workspace_unavailable", "query_busy"] | None = None
+
+
 class WorkspaceDiffQuery(ToolCall):
     method: Literal["worker.workspace_diff"]
     binding: WorkspaceBinding

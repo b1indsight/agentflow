@@ -55,6 +55,12 @@ Worker 根据持久 journal 停止执行，或用 `not_received` 确认未接单
 
 只需要无工作区模型判断的工作走推理路径，比如判断 PR 评审评论是在提问还是要求修改，不需要占用原 Flow 的代码目录。[推理调度](../../app/controler/workflow/inference.py)将它们作为推理 Job 派发给可用执行者：符合条件时优先使用控制端托管的 bub 推理 worker，也可以由支持推理的 Agent Worker（含仅执行推理的原生 Worker）在独立会话中完成；Agent Worker 优先按该 Flow 当前 Attempt 的 `coding_agent` 选后端并读取对应工具模型设置，缺失或未授权时回退到 Worker 排名第一的后端。如何由判断变成下一轮编码，见[评审循环](review-loop.md)。
 
+### 有损 fork 怎样复用推理和创建流程？
+
+[Worker MCP](../../app/worker/execution/mcp.py) 把 `fork_flow` 请求和编码分配身份传给[控制端](../../app/controler/workers/flow/fork.py)。控制端校验同一仓库和安装，按[会话顺序](conversation-api.md)定位截点，向拥有该工作区的 Worker 查询原始提交。查询携带完整的工作区绑定，Worker 只返回该代工作区保存的基线。历史正文和工具内容的处理见[有损 fork 操作指南](../feature-walkthroughs/conversation.md#四从已有会话创建独立-flow)。
+
+[历史整理](../../app/controler/workers/flow/fork_history.py)在受理前完成，以便当场返回候选或固定唯一的输入。随后独立推理 Job 在后台生成需求，可与发起请求的编码任务并行。[来源记录](../../app/persistence/forks.py)随推理 Job 保存，包括调用方 Job、截点标识、选择参数的摘要、来源绑定和基线。重试先查询原记录。控制端在[应用结果的事务](../../app/controler/workflow/results.py)内复核来源、[用需求创建 Flow](../../app/controler/workflow/forks.py)并记下新 ID。普通创建沿用分支最新提交，fork 的 `WorkspaceInitTask.base_sha` 指定要检出的原始提交。
+
 ### 分到一个位置，不等于已经启动进程
 
 1. **领取。** 控制端轮询时调用 [`AssignmentStore.assign_job(worker_id, token, connection_epoch, slot=…)`](../../app/persistence/assignments.py#L119-L138)。三个身份参数分别表示哪台机器、哪次分配、哪条连接。`execute` 选一份可写工作区并沿用原 Flow 的绑定（依次承接 `INITIAL`、`ASK` 和 `CODING`）；`infer` 选推理位置，不占仓库。返回 `None` 表示本次没有领到匹配的工作；返回 `Job` 只意味着分配已记录。

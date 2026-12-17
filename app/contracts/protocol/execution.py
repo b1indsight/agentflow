@@ -43,6 +43,8 @@ class WorkspaceInitTask(ProtocolModel):
     attempt_id: int
     repo: str
     base_branch: str
+    base_sha: str | None = Field(default=None, pattern=r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$",
+                                 exclude_if=lambda value: value is None)
 
 
 class WorkspaceInitResult(ProtocolModel):

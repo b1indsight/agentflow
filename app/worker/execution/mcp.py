@@ -22,6 +22,8 @@ from app.contracts.protocol.tools import (
     FlowCommand,
     FlowSearchPage,
     FlowSearchQuery,
+    ForkFlow,
+    ForkOutcome,
     SendCodingCommand,
 )
 from app.domain.delivery_models import DeliveryReceipt
@@ -29,6 +31,14 @@ from app.worker.workspace.vcs import VcsExecutionContext, VcsOutcome, verify_pus
 
 _COMMANDS: dict[str, tuple[type[FlowCommand], str]] = {
     "create_flow": (CreateFlow, "Create a Flow with an optional base branch and coding model. Returns flow_id."),
+    "fork_flow": (
+        ForkFlow,
+        (
+            "Start an independent Flow from the original checkout using summarized conversation requirements. "
+            "Defaults to latest. Use through for an inclusive literal excerpt. If ambiguous, ask the user "
+            "to choose, then replace through with through_item_id. Repeat the same arguments to check the job."
+        ),
+    ),
     "send_coding_command": (
         SendCodingCommand,
         "Queue a coding instruction by Flow ID, including across repositories and installations. Returns flow_id.",
@@ -37,7 +47,7 @@ _COMMANDS: dict[str, tuple[type[FlowCommand], str]] = {
 
 
 class FlowToolCaller(Protocol):
-    async def flow_command(self, command: FlowCommand) -> int: ...
+    async def flow_command(self, command: FlowCommand) -> int | ForkOutcome: ...
 
     async def search_flows(self, query: FlowSearchQuery) -> FlowSearchPage: ...
 
@@ -195,7 +205,9 @@ class WorkerMCP:
                     data = page.model_dump(mode="json")
                 else:
                     schema, _ = _COMMANDS[name]
-                    data = {"flow_id": await self.caller.flow_command(schema.model_validate(arguments))}
+                    command_result = await self.caller.flow_command(schema.model_validate(arguments))
+                    data = ({"flow_id": command_result} if isinstance(command_result, int)
+                            else command_result.model_dump(mode="json"))
             except (RuntimeError, ConnectionError, TimeoutError) as exc:
                 return {"isError": True, "content": [{"type": "text", "text": str(exc)}]}
             return {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False)}],

@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, PlainSerializer, model_valida
 
 from app.domain.models import PushCapability
 
-PROTOCOL_VERSION: Literal[53] = 53
+PROTOCOL_VERSION: Literal[54] = 54
 
 
 MAX_PAYLOAD_ITEMS = 32
@@ -125,7 +125,7 @@ def _stable_id(parts: list[str | int]) -> MessageId:
 
 
 class MessageHeader(TypedDict):
-    protocol_version: Literal[53]
+    protocol_version: Literal[54]
     message_id: MessageId
     connection_epoch: str | None
     ack: bool

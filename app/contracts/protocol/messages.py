@@ -55,6 +55,8 @@ from app.contracts.protocol.tools import (
     FlowSearchResult,
     FlowToolRequest,
     FlowToolResponse,
+    ForkFlowCall,
+    ForkFlowResult,
     SendCodingCommandCall,
 )
 from app.contracts.protocol.workspace import (
@@ -65,6 +67,8 @@ from app.contracts.protocol.workspace import (
     RepositoryDemand,
     SessionArchiveResult,
     SyncSkills,
+    WorkspaceBaselineQuery,
+    WorkspaceBaselineResult,
     WorkspaceDiffQuery,
     WorkspaceDiffResult,
 )
@@ -75,25 +79,25 @@ from app.domain.models import CodingBackend, WorkspaceInventory
 # the only list of its members; directional parsing and _FIXED_METHODS derive from them.
 type WorkerCalls = (
     ExecuteRequest | StopExecution | ConversationQuery | WorkspaceDiffQuery | FileQuery | InferenceRequest
-    | RecoveryRejected | RepositoryDemand | CatalogQuery | SyncSkills | FlowArchived
+    | WorkspaceBaselineQuery | RecoveryRejected | RepositoryDemand | CatalogQuery | SyncSkills | FlowArchived
 )
 
 
 type WorkerResults = (
     ExecuteResult | StopResult | ConversationResult | WorkspaceDiffResult | FileResult | InferenceResult | ProvisionResult
-    | CatalogResult | SessionArchiveResult
+    | WorkspaceBaselineResult | CatalogResult | SessionArchiveResult
 )
 
 
 type ServerCalls = (
     Started | AcceptResultRequest | AcceptStop | FileRegister
-    | CreateFlowCall | SendCodingCommandCall | FlowSearchCall | RenewPushCredential
+    | ForkFlowCall | CreateFlowCall | SendCodingCommandCall | FlowSearchCall | RenewPushCredential
 )
 
 
 type ServerResults = (
     AcceptResultResponse | StopAccepted | FileRegistered
-    | FlowCommandResult | FlowSearchResult | RenewPushCredentialResult
+    | ForkFlowResult | FlowCommandResult | FlowSearchResult | RenewPushCredentialResult
 )
 
 
@@ -175,7 +179,7 @@ class Message[Payload: ToolCall | ToolResult](ProtocolModel):
     performs static checks only; receipt ACKs confer no business completion or authority.
     """
 
-    protocol_version: Literal[53]
+    protocol_version: Literal[54]
     _no_payload_error: ClassVar[str | None] = None
 
     message_id: MessageId

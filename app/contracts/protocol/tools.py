@@ -69,7 +69,70 @@ class SendCodingCommand(ProtocolModel):
         return SendCodingCommandCall(**call_header(), method="flow.send_coding_command", arguments=identity, command=self)
 
 
-type FlowCommand = CreateFlow | SendCodingCommand
+class ForkFlow(ProtocolModel):
+    """Select an inclusive cutoff, defaulting to the latest visible message."""
+
+    flow_id: int = Field(strict=True, gt=0, le=2**63 - 1)
+    through: str | None = Field(default=None, min_length=1, max_length=2000, pattern=r"[^\s]")
+    through_item_id: str | None = Field(default=None, min_length=1, max_length=100, pattern=r"[^\s]")
+
+    @model_validator(mode="after")
+    def _one_selector(self) -> ForkFlow:
+        if self.through is not None and self.through_item_id is not None:
+            raise ValueError("choose either through or through_item_id")
+        return self
+
+    def to_call(self, identity: ExecutionIdentity) -> ForkFlowCall:
+        return ForkFlowCall(**call_header(), method="flow.fork_flow", arguments=identity, command=self)
+
+
+class ForkCandidate(ProtocolModel):
+    item_id: str
+    role: Literal["user", "assistant"]
+    timestamp: str | None
+    excerpt: str
+
+
+class ForkChoices(ProtocolModel):
+    state: Literal["ambiguous"] = "ambiguous"
+    candidates: list[ForkCandidate] = Field(min_length=2)
+
+
+class ForkPending(ProtocolModel):
+    state: Literal["pending"] = "pending"
+    job_id: int
+
+
+class ForkCompleted(ProtocolModel):
+    state: Literal["completed"] = "completed"
+    job_id: int
+    flow_id: int
+
+
+class ForkFailed(ProtocolModel):
+    state: Literal["failed"] = "failed"
+    job_id: int
+    error: str
+
+
+type ForkOutcome = ForkChoices | ForkPending | ForkCompleted | ForkFailed
+
+
+class ForkFlowCall(_ExecutionCall):
+    method: Literal["flow.fork_flow"]
+    arguments: ExecutionIdentity
+    command: ForkFlow
+
+
+class ForkFlowResult(ToolResult):
+    _outcome_spec = ("outcome", "error", "fork requires exactly one outcome")
+
+    method: Literal["flow.fork_flow"]
+    outcome: ForkOutcome | None = None
+    error: str | None = None
+
+
+type FlowCommand = CreateFlow | SendCodingCommand | ForkFlow
 
 
 class CreateFlowCall(_ExecutionCall):
@@ -84,7 +147,7 @@ class SendCodingCommandCall(_ExecutionCall):
     command: SendCodingCommand
 
 
-type FlowCommandCall = CreateFlowCall | SendCodingCommandCall
+type FlowCommandCall = CreateFlowCall | SendCodingCommandCall | ForkFlowCall
 
 
 class FlowCommandResult(ToolResult):

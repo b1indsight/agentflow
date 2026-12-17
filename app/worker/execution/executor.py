@@ -233,7 +233,7 @@ class WorkerExecutor:
             capability = await self._credentials(secret, task.repo, assignment)
             workspace = await self.workspaces.get(
                 binding, initial_target=lambda: self.state.workspace_target(assignment),
-                base_branch=task.base_branch, push_token=capability, skills=self.skills,
+                base_branch=task.base_branch, base_sha=task.base_sha, push_token=capability, skills=self.skills,
             )
         else:
             try:

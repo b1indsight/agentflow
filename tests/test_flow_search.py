@@ -16,6 +16,8 @@ from app.contracts.protocol.tools import (
     FlowSearchCall,
     FlowSearchQuery,
     FlowSearchResult,
+    ForkFlow,
+    ForkFlowResult,
     SendCodingCommand,
 )
 from app.domain.models import JobKind
@@ -70,7 +72,8 @@ def flow_route(store, runtime, job_id, *, epoch="epoch", token="token"):
             item = command.to_call(identity)
         await routes.route(worker_message(item, epoch=epoch)).run()
         reply, = send.await_args.args[0].payload
-        assert isinstance(reply, FlowSearchResult if command is None else FlowCommandResult)
+        expected = ForkFlowResult if isinstance(command, ForkFlow) else FlowCommandResult
+        assert isinstance(reply, FlowSearchResult if command is None else expected)
         assert reply.reply_to == item.message_id
         return reply
 
@@ -216,3 +219,31 @@ async def test_create_flow_rechecks_assignment_after_model_discovery(store, prep
     reply = await call(command=CreateFlow(task_content="Add tests", model="custom"))
     assert reply.error == "inactive coding assignment"
     assert [row.id for row in ConsoleStore(store.database).flows().items] == [source.id]
+
+
+async def test_fork_rechecks_authority_before_returning_excerpts(store, prepared_initial, server_runtime, monkeypatch):
+    from app.contracts.conversation import ConversationItem, ConversationPage
+    from tests.test_conversation_history import SESSION
+
+    source, _, _, request, _ = prepared_initial
+    runtime = server_runtime()
+    call = flow_route(store, runtime, request.arguments.job_id)
+
+    async def read_and_stop(*args):
+        with store.transaction() as tx:
+            tx.lock_workflow(source.id)
+            tx.stops.request(source.id)
+        return ConversationPage(flow_id=source.id, items=[
+            ConversationItem(id=f"{SESSION}:{index}", attempt_id=source.current_attempt_id,
+                             session_id=SESSION, session_generation=0, role="user", kind="message",
+                             content={"text": "CSV"})
+            for index in (1, 2)
+        ])
+
+    read = AsyncMock(side_effect=read_and_stop)
+    monkeypatch.setattr(runtime.conversations, "read", read)
+    other = store.flows.create_flow("other/repo", 1, 99)
+    assert (await call(command=ForkFlow(flow_id=other.id))).error == "fork_source_unavailable"
+    read.assert_not_awaited()
+    result = await call(command=ForkFlow(flow_id=source.id, through="CSV"))
+    assert result.error == "inactive coding assignment" and result.outcome is None
