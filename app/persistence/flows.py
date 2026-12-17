@@ -88,6 +88,15 @@ class AttemptStore(Repository):
             " AND assigned_worker_id IS NOT NULL ORDER BY (kind='initial'), id DESC LIMIT 1", (attempt_id,),
         )
 
+    def initial_sha(self, attempt_id: int, execution: FlowExecution) -> str | None:
+        """Read the checkout of this binding only. Older receipts may only have the requested SHA."""
+        return self._db.scalar(
+            "SELECT COALESCE(result_payload #>> '{terminal,result,base_sha}', payload #>> '{workspace_init,base_sha}')"
+            " FROM jobs WHERE attempt_id=%s AND kind='initial' AND state='done'"
+            " AND assigned_worker_id=%s AND workspace=%s AND generation=%s ORDER BY id DESC LIMIT 1",
+            (attempt_id, execution.worker_id, execution.workspace, execution.generation),
+        )
+
     def update_attempt(self, attempt: Attempt) -> None:
         """Update session progress independently of any concurrent delivery changes."""
         attempt.updated_at = self._db.now()
@@ -372,10 +381,9 @@ class FlowStore(Repository):
             )
             connection.execute("UPDATE flows SET is_issue_owner=TRUE WHERE id=%s AND NOT is_issue_owner", (flow.id,))
 
-    def get_flow_execution(self, flow_id: int, *, for_share: bool = False) -> FlowExecution | None:
-        lock = " FOR SHARE" if for_share else ""
+    def get_flow_execution(self, flow_id: int) -> FlowExecution | None:
         return self._db.one(
-            f"SELECT {_EXECUTION_FIELDS} FROM flow_executions WHERE flow_id=%s" + lock,
+            f"SELECT {_EXECUTION_FIELDS} FROM flow_executions WHERE flow_id=%s",
             (flow_id,), model=FlowExecution,
         )
 

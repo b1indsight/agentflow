@@ -186,3 +186,8 @@ await mcp.call_tool("fork_flow", {"flow_id": 42, "through_item_id": "s1:50"})
 
 - 用户要求移除审查发现的重复实现。[协议 v58](../operations/upgrade.md)统一 Flow 命令结果。候选复用历史条目，跨页读取归会话服务，MCP 对外格式不变。[创建事务](../../app/controler/workers/flow/service.py)复用现有分配校验、工作区绑定和初始化 Job 查询。保留读取历史前后与创建时的校验，只在创建时读取起始提交。
 - 取代第 006 条的独立监听连接。推理完成通知复用[控制端监听器](../architecture/components.md#有损-fork-怎样复用推理和创建流程)。运行 `uv run pytest --no-testmon tests/test_worker_inference.py -k shared_listener`，两个调用等待期间有一个 Job 在建立监听前结束。临时去掉订阅后的唤醒时，测试在 5 秒后超时。保留唤醒时能取到已提交的结果，另一个等待者可独立取消。该测试模拟首次订阅前漏收通知，未模拟网络中断。
+
+### [010] 缩小 fork 对公共流程的改动
+
+- 按用户要求撤回对通用 Job 读取、Ask 回执解析和控制台跨会话分页的改动。[会话服务](../../app/controler/workers/conversation.py)直接读取当前 Attempt 的会话，整理历史时完成工具配对。总结后用原调用身份构造普通创建请求，提交时仅查询[成功初始化的 SHA](../../app/persistence/flows.py)。
+- 运行 `uv run pytest --no-testmon tests/test_lossy_flow_fork.py tests/test_flow_search.py` 验证截点和权限。另与 `586f99da` 对照 200 组各 24 条的混合历史，每组覆盖默认、三种原文及所有条目截点，5,600 次选择结果一致。临时改为收到工具返回就标记完成时，掩码测试显示截点后的返回会改变历史计数，因此仅在推进截点时确认配对。对照只验证历史整理，未模拟网络和并发故障。

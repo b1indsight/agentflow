@@ -106,7 +106,7 @@ class ConversationPage(ConversationModel):
 
 ConversationError = Literal[
     "flow_not_found", "worker_unavailable", "query_timeout", "query_busy", "cursor_invalid",
-    "no_worker", "no_session", "history_unavailable", "history_unreadable", "history_limit", "invalid_response",
+    "no_session", "history_unavailable", "history_unreadable", "history_limit", "invalid_response",
 ]
 
 

@@ -57,11 +57,11 @@ Worker 根据持久 journal 停止执行，或用 `not_received` 确认未接单
 
 ### 有损 fork 怎样复用推理和创建流程？
 
-[Worker MCP](../../app/worker/execution/mcp.py) 将 `fork_flow` 作为普通 [Flow 命令](../../app/controler/workers/flow/routes.py)发送。[控制端](../../app/controler/workers/flow/service.py)校验调用方与来源属于同一仓库和安装，再用[会话服务](../../app/controler/workers/conversation.py)遍历源 Flow 当前 Attempt 的历史。多条消息命中时只返回裁剪后的 `HistoryItem`，MCP 将它们展示为[候选列表](../feature-walkthroughs/conversation.md#四从已有会话创建独立-flow)。
+[Worker MCP](../../app/worker/execution/mcp.py) 将 `fork_flow` 作为普通 [Flow 命令](../../app/controler/workers/flow/routes.py)发送。[控制端](../../app/controler/workers/flow/service.py)校验调用方与来源属于同一仓库和安装，再用[会话服务](../../app/controler/workers/conversation.py)直接读取当前 Attempt 的单个会话，分页沿用 Worker 游标。多条消息命中时只返回裁剪后的 `HistoryItem`，MCP 将它们展示为[候选列表](../feature-walkthroughs/conversation.md#四从已有会话创建独立-flow)。
 
 截点唯一时，[历史整理](../../app/controler/workers/flow/fork_history.py)将脱敏后的 XML 交给推理 Job。[推理存储](../../app/persistence/inference.py)先登记等待者，再读取 Job 状态。[控制端共享监听器](../../app/persistence/database.py)按 Job ID 唤醒等待者，建立或恢复连接时唤醒所有等待者，防止漏掉已提交的结果。正文只从 Job 回执读取。
 
-fork 与普通创建共用[创建事务](../../app/controler/workers/flow/service.py)。复核调用方、源 Attempt 和工作区绑定后，[Attempt 服务](../../app/controler/workflow/attempts.py)读取同一工作区代次的成功初始化回执。新 Flow 沿用源分支，优先使用回执中的 SHA，其次使用初始化参数指定的提交。两者都缺失时直接按分支初始化。创建完成后，原 MCP 调用返回 `flow_id`。
+fork 与普通创建共用[创建事务](../../app/controler/workers/flow/service.py)。复核调用方、源 Attempt 和工作区绑定后，[Attempt 存储](../../app/persistence/flows.py)从同一工作区代次的成功初始化记录中只取起始 SHA。新 Flow 沿用源分支，优先使用回执中的 SHA，其次使用初始化参数指定的提交。两者都缺失时直接按分支初始化。创建完成后，原 MCP 调用返回 `flow_id`。
 
 ### 分到一个位置，不等于已经启动进程
 

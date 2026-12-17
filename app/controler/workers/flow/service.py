@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Sequence
 from uuid import UUID
 
 from app.contracts.console import ConsoleFailure
 from app.contracts.protocol.common import result_header
 from app.contracts.protocol.tools import (
-    CreateFlow,
     CreateFlowCall,
     FlowCommandCall,
     FlowCommandOutcome,
@@ -24,9 +24,7 @@ from app.contracts.protocol.tools import (
 )
 from app.controler.workers.conversation import ConversationService
 from app.controler.workers.flow.fork_history import ForkRejected, select_history, summarize
-from app.controler.workflow.attempts import AttemptService
 from app.controler.workflow.creation import FlowService
-from app.controler.workflow.preparation import AttemptTaskUnavailable
 from app.controler.workflow.service import AgentTaskRejected, ControlService, FlowReadOnly
 from app.domain.delivery_models import DeliveryReceipt, OpenedDelivery, PreparedDelivery
 from app.domain.models import (
@@ -74,7 +72,7 @@ class FlowToolService:
         self._locks: dict[int, asyncio.Lock] = {}
 
     @staticmethod
-    def require_source(
+    def _require_source(
         tx: Database, request: FlowCommandCall | FlowSearchCall, worker_id: str, connection_epoch: str,
     ) -> Flow:
         args = request.arguments
@@ -95,46 +93,46 @@ class FlowToolService:
 
     @staticmethod
     def _fork_source(tx: Database, caller: Flow, flow_id: int, *, lock: bool = False) -> tuple[int, FlowExecution, str]:
-        source = FlowStore(tx).get_flow(flow_id, for_share=lock)
-        if (source is None or source.history_only or source.archive_reason is not None
-                or source.repo != caller.repo or source.installation_id != caller.installation_id):
+        flows = FlowStore(tx)
+        # Claim and release both lock the Flow before changing its execution.
+        flow = flows.get_flow(flow_id, for_share=lock)
+        if (not flow or flow.history_only or flow.archive_reason is not None
+                or flow.repo != caller.repo or flow.installation_id != caller.installation_id):
             raise ForkRejected("fork_source_unavailable")
-        try:
-            execution = AttemptService(tx).check_execution_binding(source, for_share=lock)
-        except AttemptTaskUnavailable as exc:
-            raise ForkRejected("fork_source_unavailable") from exc
-        return source.required_attempt_id, execution, source.base_branch
+        execution = flows.get_flow_execution(flow.id)
+        if not execution or execution.released_at:
+            raise ForkRejected("fork_source_unavailable")
+        return flow.required_attempt_id, execution, flow.base_branch
 
     async def fork_flow(
         self, request: ForkFlowCall, conversations: ConversationService, worker_id: str, epoch: str,
     ) -> FlowCommandOutcome:
-        """Recheck the caller and source after each external read before using its result."""
+        """Authorize the history read and its use, then submit an ordinary creation command."""
         def resolve() -> tuple[int, FlowExecution, str]:
             with self.database.read_snapshot() as tx:
-                caller = self.require_source(tx, request, worker_id, epoch)
+                caller = self._require_source(tx, request, worker_id, epoch)
                 return self._fork_source(tx, caller, request.command.flow_id)
 
-        source = await asyncio.to_thread(resolve)
-        attempt_id, _, _ = source
-        history = await select_history(conversations, request.command, attempt_id)
-        if await asyncio.to_thread(resolve) != source:
+        checkout = await asyncio.to_thread(resolve)
+        history = await select_history(conversations, request.command, checkout[0])
+        if await asyncio.to_thread(resolve) != checkout:
             raise ForkRejected("fork_source_changed")
         if isinstance(history, list):
             return history
         command = await summarize(self.database, history)
         return await asyncio.to_thread(
-            self.create_flow, request, command, worker_id=worker_id, connection_epoch=epoch,
-            matching_backends=[], fork=source,
+            self.create_flow, command.to_call(request.arguments), worker_id=worker_id, connection_epoch=epoch, fork=checkout,
         )
 
     def create_flow(
-        self, request: CreateFlowCall | ForkFlowCall, command: CreateFlow, *, worker_id: str, connection_epoch: str,
-        matching_backends: list[CodingBackend], fork: tuple[int, FlowExecution, str] | None = None,
+        self, request: CreateFlowCall, *, worker_id: str, connection_epoch: str,
+        matching_backends: Sequence[CodingBackend] = (), fork: tuple[int, FlowExecution, str] | None = None,
     ) -> int:
         """Create a task in the live assignment's repository and return its Flow ID."""
+        command = request.command
         with self.database.transaction() as tx:
             tx.lock_worker(worker_id)
-            source = self.require_source(tx, request, worker_id, connection_epoch)
+            source = self._require_source(tx, request, worker_id, connection_epoch)
             backend = None
             if command.model is not None:
                 if len(matching_backends) != 1:
@@ -143,12 +141,11 @@ class FlowToolService:
                 backend = matching_backends[0]
             base_branch = command.base_branch
             base_sha = None
-            if isinstance(request, ForkFlowCall):
-                if self._fork_source(tx, source, request.command.flow_id, lock=True) != fork:
-                    raise ForkRejected("fork_source_changed")
-                assert fork is not None
+            if fork is not None:
                 attempt_id, execution, base_branch = fork
-                base_sha = AttemptService(tx).initial_sha(attempt_id, execution)
+                if self._fork_source(tx, source, execution.flow_id, lock=True) != fork:
+                    raise ForkRejected("fork_source_changed")
+                base_sha = AttemptStore(tx).initial_sha(attempt_id, execution)
             elif base_branch is None:
                 delivery = AttemptStore(tx).get_current_attempt(source).delivery
                 if delivery is None:
@@ -170,7 +167,7 @@ class FlowToolService:
         with self.database.transaction() as tx:
             # Cross-Flow commands can acquire two different workers in opposite order.
             tx.lock_workers()
-            self.require_source(tx, request, worker_id, connection_epoch)
+            self._require_source(tx, request, worker_id, connection_epoch)
             try:
                 ControlService(database=tx).append_agent_task(
                     command.flow_id, command.instruction, str(UUID(request.message_id)),
@@ -184,7 +181,7 @@ class FlowToolService:
         header = result_header(request.message_id)
         with self.database.read_snapshot() as tx:
             try:
-                flow = self.require_source(tx, request, worker_id, connection_epoch)
+                flow = self._require_source(tx, request, worker_id, connection_epoch)
                 page = ConsoleStore(tx).flows(repo_scope=flow.repo, q=request.query.q,
                                               limit=request.query.limit, cursor=request.query.cursor)
             except FlowToolRejected as exc:

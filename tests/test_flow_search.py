@@ -220,26 +220,28 @@ async def test_create_flow_rechecks_assignment_after_model_discovery(store, prep
 
 
 async def test_fork_rechecks_authority_before_returning_excerpts(store, prepared_initial, server_runtime, monkeypatch):
-    from app.contracts.conversation import ConversationItem, ConversationPage
+    from app.contracts.conversation import HistoryItem, HistoryPage
     from tests.test_conversation_history import SESSION
 
     source, _, _, request, _ = prepared_initial
     runtime = server_runtime()
     call = flow_route(store, runtime, request.arguments.job_id)
 
+    attempt = store.attempts.get_current_attempt(source)
+    attempt.codex_session_id = SESSION
+    store.attempts.update_attempt(attempt)
+
     async def read_and_stop(*args):
         with store.transaction() as tx:
             tx.lock_workflow(source.id)
             tx.stops.request(source.id)
-        return ConversationPage(flow_id=source.id, items=[
-            ConversationItem(id=f"{SESSION}:{index}", attempt_id=source.current_attempt_id,
-                             session_id=SESSION, session_generation=0, role="user", kind="message",
-                             content={"text": "CSV"})
+        return HistoryPage(session_id=SESSION, items=[
+            HistoryItem(id=f"{SESSION}:{index}", role="user", kind="message", content={"text": "CSV"})
             for index in (1, 2)
         ])
 
     read = AsyncMock(side_effect=read_and_stop)
-    monkeypatch.setattr(runtime.conversations, "read", read)
+    monkeypatch.setattr(runtime.conversations.broker, "query", read)
     other = store.flows.create_flow("other/repo", 1, 99)
     assert (await call(command=ForkFlow(flow_id=other.id))).error == "fork_source_unavailable"
     read.assert_not_awaited()

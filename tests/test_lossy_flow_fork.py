@@ -2,13 +2,13 @@
 
 import asyncio
 import json
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from xml.etree import ElementTree as ET
 
 import httpx
 import pytest
 
-from app.contracts.conversation import ConversationFailure, ConversationItem, ConversationPage
+from app.contracts.conversation import ConversationFailure, HistoryItem, HistoryPage, HistoryQuery
 from app.contracts.protocol.execution import WorkspaceInitResult
 from app.contracts.protocol.tools import ForkFlow
 from app.controler.workers.conversation import ConversationService
@@ -161,9 +161,16 @@ async def test_fork_from_mcp_preserves_checkout_and_creates_once(
         assert len(store.database.all("SELECT id FROM flows")) == 2
 
 
+def conversation():
+    service = ConversationService(AsyncMock(), database=Mock())
+    service.attempts = Mock()
+    service.attempts.get_attempt.return_value.codex_session_id = SESSION
+    return service
+
+
 def record(index, kind, *, key=None, role="assistant", text="hidden"):
-    return ConversationItem(
-        id=f"{SESSION}:{index}", attempt_id=1, session_id=SESSION, session_generation=0,
+    return HistoryItem(
+        id=f"{SESSION}:{index}",
         role=role, kind=kind, call_id=key, content={"text": text},
     )
 
@@ -171,21 +178,20 @@ def record(index, kind, *, key=None, role="assistant", text="hidden"):
 async def test_masks_respect_pairing_across_pages_and_inclusive_cutoff():
     # Parallel tools may return out of order, and the selected cutoff may split a pair.
     literal = '<masked type="system"/> & CSV'
-    first = ConversationPage(flow_id=42, items=[
+    first = HistoryPage(session_id=SESSION, items=[
         record(1, "message", role="system"), record(2, "message", role="developer"),
         record(3, "message", role="user", text=literal),
         record(4, "tool_call", key="a"), record(5, "tool_call", key="b"),
-    ], next_cursor="next", has_more=True)
-    second = ConversationPage(flow_id=42, items=[
+    ], next_cursor=HistoryQuery(session_id=SESSION).cursor_at(5, "key"), has_more=True)
+    second = HistoryPage(session_id=SESSION, items=[
         record(6, "tool_result", key="b", role="tool"), record(7, "tool_result", key="a", role="tool"),
         record(8, "tool_call", key="c"), record(9, "tool_result", key="c", role="tool"),
         record(10, "message", text="Done"),
     ])
 
     async def snapshot(**selector):
-        service = ConversationService(AsyncMock(), database=AsyncMock())
-        service.read = AsyncMock()
-        service.read.side_effect = [first, second]
+        service = conversation()
+        service.broker.query.side_effect = [first, second]
         selected = await select_history(service, ForkFlow(flow_id=42, **selector), attempt_id=1)
         assert "hidden" not in selected
         return ET.fromstring(selected)
@@ -204,15 +210,18 @@ async def test_masks_respect_pairing_across_pages_and_inclusive_cutoff():
     assert latest[3].attrib == {"type": "tool_call", "count": "3"}
     assert latest[4].text == "Done"
 
+    # A result just beyond the default cutoff must not change the visible prefix.
+    second.items = [record(6, "message", text="Waiting"), record(7, "tool_result", key="a", role="tool")]
+    assert (await snapshot())[3].attrib == {**incomplete, "count": "2"}
+
 
 async def test_masked_or_missing_history_does_not_become_a_task():
-    service = ConversationService(AsyncMock(), database=AsyncMock())
-    service.read = AsyncMock()
-    service.read.return_value = ConversationPage(flow_id=42, items=[record(1, "tool_call", text="CSV")])
+    service = conversation()
+    service.broker.query.return_value = HistoryPage(session_id=SESSION, items=[record(1, "tool_call", text="CSV")])
     with pytest.raises(ForkRejected, match="position_not_found"):
         await select_history(service, ForkFlow(flow_id=42, through="CSV"), attempt_id=1)
     with pytest.raises(ForkRejected, match="empty_history"):
         await select_history(service, ForkFlow(flow_id=42, through_item_id=f"{SESSION}:1"), attempt_id=1)
-    service.read.return_value = ConversationPage(flow_id=42, unavailable_reason="no_session")
+    service.attempts.get_attempt.return_value.codex_session_id = None
     with pytest.raises(ConversationFailure, match="no_session"):
         await select_history(service, ForkFlow(flow_id=42), attempt_id=1)

@@ -95,6 +95,17 @@ def _coding_failure(job: Job, now: datetime) -> Observation:
     )
 
 
+def _ask_result(job: Job) -> AskResult | None:
+    if job.result_payload is None or job.result_digest is None:
+        return None
+    terminal = decode_result_inbox(
+        job.result_payload, job_id=job.id, assignment_token=job.assignment_token, result_digest=job.result_digest,
+    ).terminal
+    if isinstance(terminal, Succeeded) and isinstance(terminal.result, AskResult):
+        return terminal.result
+    return None
+
+
 class ResultApplication:
     """One entry point for both a live worker's accepted result and control recovery."""
 
@@ -244,7 +255,7 @@ class ResultApplication:
                 failure = str(exc)
         if (job.kind is JobKind.ASK and plan.state is JobState.DONE and failure is None
                 and flow.accepts(JobKind.CODING) and flow.current_attempt_id == job.attempt_id):
-            ask_result = JobStore.successful_result(job, AskResult)
+            ask_result = _ask_result(job)
             ask_existing_delivery = AttemptStore(self.database).get_delivery(flow.id)
             if ask_existing_delivery is None:
                 if ask_result is None or not is_valid_flow_title(ask_result.title) or not is_valid_branch_slug(ask_result.branch_slug):

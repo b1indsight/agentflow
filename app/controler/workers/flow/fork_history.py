@@ -23,63 +23,30 @@ class ForkRejected(Exception):
     """A public reason why the requested snapshot cannot be used."""
 
 
-def _masked_history(records: list[tuple[ET.Element, str | None]]) -> str:
-    """Pair calls inside the selected prefix before merging adjacent masks."""
-    pending: dict[str, deque[ET.Element]] = defaultdict(deque)
-    nodes = []
-    for node, key in records:
-        if node.get("type") == "tool_call":
-            node.set("count", "1")
-            node.set("status", "not_complete")
-            if key:
-                pending[key].append(node)
-        elif node.get("type") == "tool_result" and key and pending.get(key):
-            pending[key].popleft().attrib.pop("status")
-            continue
-        nodes.append(node)
-    root = ET.Element("history")
-    for node in nodes:
-        if (len(root) and root[-1].get("type") == node.get("type") == "tool_call"
-                and root[-1].get("status") == node.get("status")):
-            root[-1].set("count", str(int(root[-1].attrib["count"]) + 1))
-        else:
-            root.append(node)
-    return ET.tostring(root, encoding="unicode")
-
-
-def _candidate(item: HistoryItem, excerpt: str) -> HistoryItem | None:
-    if item.kind != "message" or item.role not in ("user", "assistant"):
-        return None
-    text = item.content.text
-    at = text.find(excerpt)
-    if at < 0:
-        return None
-    snippet = text[max(0, at - 80):at + len(excerpt) + 80]
-    return HistoryItem(id=item.id, role=item.role, timestamp=item.timestamp, kind="message",
-                       content=ConversationContent(text=snippet), truncated=item.truncated or snippet != text)
-
-
 async def select_history(
     service: ConversationService, command: ForkFlow, attempt_id: int,
 ) -> str | list[HistoryItem]:
     """Resolve literal matches across pages without retaining tool data or later messages."""
-    records: list[tuple[ET.Element, str | None]] = []
+    nodes: list[ET.Element] = []
+    pending: dict[str, deque[ET.Element]] = defaultdict(deque)
+    matched: list[ET.Element] = []
     candidates: list[HistoryItem] = []
     end = None
     size = 0
-    async for item in service.iter_items(command.flow_id, attempt_id):
-        if command.through:
-            if candidate := _candidate(item, command.through):
-                candidates.append(candidate)
-                if len(candidates) > 100:
-                    raise ForkRejected("too_many_matches: use a longer excerpt")
-            # Later pages can still disambiguate the first hit, but never enter its prompt.
-            if end is not None:
-                continue
-
+    async for item in service.iter_items(attempt_id):
         kind = item.role if item.kind == "message" else item.kind
-        text = item.content.text if kind in ("user", "assistant") else None
-        if text is not None:
+        text = item.content.text if kind in ("user", "assistant") else ""
+        if command.through and (at := text.find(command.through)) >= 0:
+            if len(candidates) == 100:
+                raise ForkRejected("too_many_matches: use a longer excerpt")
+            snippet = text[max(0, at - 80):at + len(command.through) + 80]
+            candidates.append(HistoryItem(
+                id=item.id, role=item.role, kind="message", timestamp=item.timestamp,
+                content=ConversationContent(text=snippet), truncated=item.truncated or snippet != text,
+            ))
+        if command.through and end is not None:
+            continue  # Only additional matches matter beyond the first hit.
+        if kind in ("user", "assistant"):
             if item.truncated:
                 raise ForkRejected("history_truncated")
             if re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]", text):
@@ -88,27 +55,43 @@ async def select_history(
                 size += len(text.encode())
                 node = ET.Element("message", role=kind)
                 node.text = text
-                records.append((node, None))
+                nodes.append(node)
+        elif kind == "tool_result" and item.call_id and pending.get(item.call_id):
+            matched.append(pending[item.call_id].popleft())
         else:
-            records.append((ET.Element("masked", type=kind), item.call_id))
-        if size > MAX_INPUT_BYTES or len(records) > MAX_INPUT_BYTES:
+            node = ET.Element("masked", type=kind)
+            if kind == "tool_call":
+                node.attrib.update(count="1", status="not_complete")
+                if item.call_id:
+                    pending[item.call_id].append(node)
+            nodes.append(node)
+        if size > MAX_INPUT_BYTES or len(nodes) > MAX_INPUT_BYTES:
             raise ForkRejected("history_limit")
 
-        if command.through_item_id:
-            if item.id == command.through_item_id:
-                end = len(records)
+        by_id = command.through_item_id == item.id
+        if by_id or candidates or (not command.through and not command.through_item_id and text.strip()):
+            end = len(nodes)
+            # A result after the last visible message cannot complete a call in its prefix.
+            for call in matched:
+                del call.attrib["status"]
+            matched.clear()
+            if by_id:
                 break
-        elif candidates or (not command.through and text and text.strip()):
-            end = len(records)
 
     if len(candidates) > 1:
         return candidates
     if end is None:
         raise ForkRejected("position_not_found")
-    del records[end:]
     if not size:
         raise ForkRejected("empty_history")
-    return _masked_history(records)
+    root = ET.Element("history")
+    for node in nodes[:end]:
+        if (len(root) and root[-1].get("type") == node.get("type") == "tool_call"
+                and root[-1].get("status") == node.get("status")):
+            root[-1].set("count", str(int(root[-1].attrib["count"]) + 1))
+        else:
+            root.append(node)
+    return ET.tostring(root, encoding="unicode")
 
 
 _SUMMARIZE = """Write a standalone task for a new coding agent starting from the original checkout.

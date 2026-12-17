@@ -7,18 +7,12 @@ from typing import Any
 from psycopg.rows import kwargs_row
 from psycopg.types.json import Jsonb
 
-from app.contracts.protocol.execution import CodingTask, Failed, Succeeded, terminal_digest
-from app.contracts.receipts import (
-    MergeArchiveNotice,
-    ResultInbox,
-    decode_result_inbox,
-    merge_notice_digest,
-)
+from app.contracts.protocol.execution import CodingTask, Failed, terminal_digest
+from app.contracts.receipts import MergeArchiveNotice, ResultInbox, merge_notice_digest
 from app.domain.flow_policy import FlowEvent
 from app.domain.models import (
     Flow,
     FlowDelivery,
-    FlowExecution,
     Job,
     JobKind,
     JobState,
@@ -223,25 +217,11 @@ class JobStore(Repository):
                       (Jsonb(payload), self._db.now(), job.id))
         FlowStore(self._db).transition(flow, FlowEvent.JOB_ENQUEUED)
 
-    def latest_initial(self, attempt_id: int, *, completed_on: FlowExecution | None = None) -> Job | None:
-        query = "SELECT * FROM jobs WHERE attempt_id=%s AND kind='initial'"
-        params: tuple[object, ...] = (attempt_id,)
-        if completed_on is not None:
-            query += " AND state='done' AND assigned_worker_id=%s AND workspace=%s AND generation=%s"
-            params += (completed_on.worker_id, completed_on.workspace, completed_on.generation)
-        return self._db.one(query + " ORDER BY id DESC LIMIT 1", params, model=Job)
-
-    @staticmethod
-    def successful_result[T](job: Job, expected: type[T]) -> T | None:
-        """Read a verified terminal receipt of the requested business type."""
-        if job.result_payload is None or job.result_digest is None:
-            return None
-        terminal = decode_result_inbox(
-            job.result_payload, job_id=job.id, assignment_token=job.assignment_token, result_digest=job.result_digest,
-        ).terminal
-        if isinstance(terminal, Succeeded) and isinstance(terminal.result, expected):
-            return terminal.result
-        return None
+    def latest_initial(self, attempt_id: int) -> Job | None:
+        return self._db.one(
+            "SELECT * FROM jobs WHERE attempt_id=%s AND kind='initial' ORDER BY id DESC LIMIT 1",
+            (attempt_id,), model=Job,
+        )
 
     @staticmethod
     def frozen_coding(job: Job) -> CodingTask:

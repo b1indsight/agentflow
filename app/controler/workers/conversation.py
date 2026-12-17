@@ -16,6 +16,7 @@ from app.contracts.conversation import (
     ConversationFailure,
     ConversationItem,
     ConversationPage,
+    HistoryItem,
     HistoryPage,
     HistoryQuery,
     SessionHistory,
@@ -81,7 +82,7 @@ class ConversationService:
         self.flows = FlowStore(database)
         self.broker = broker
 
-    def _resolve(self, flow_id: int, attempt_id: int | None) -> tuple[str | None, list[Attempt]]:
+    def _resolve(self, flow_id: int) -> tuple[str | None, list[Attempt]]:
         flow = self.flows.get_flow(flow_id)
         if flow is None:
             raise ConversationFailure("flow_not_found")
@@ -91,11 +92,7 @@ class ConversationService:
         if execution is None:
             return None, []
         attempts: dict[str, Attempt] = {}
-        if attempt_id is not None and attempt_id != flow.current_attempt_id:
-            raise ConversationFailure("cursor_invalid")
-        selected = ([self.attempts.get_current_attempt(flow)] if attempt_id is not None
-                    else self.attempts.list_attempts(flow_id))
-        for attempt in selected:
+        for attempt in self.attempts.list_attempts(flow_id):
             if attempt.codex_session_id:
                 try:
                     HistoryQuery(session_id=attempt.codex_session_id)
@@ -106,26 +103,34 @@ class ConversationService:
             raise ConversationFailure("history_limit")
         return execution.worker_id, list(attempts.values())
 
-    async def iter_items(self, flow_id: int, attempt_id: int | None = None) -> AsyncIterator[ConversationItem]:
-        """Stream complete history, refusing missing sessions and stalled page cursors."""
+    async def iter_items(self, attempt_id: int) -> AsyncIterator[HistoryItem]:
+        """Read one Attempt directly, without building cross-session console pages."""
+        attempt = await asyncio.to_thread(self.attempts.get_attempt, attempt_id)
+        if not attempt or not attempt.codex_session_id:
+            raise ConversationFailure("no_session")
+        owner = await asyncio.to_thread(self.attempts.session_worker, attempt_id)
+        if owner is None:
+            raise ConversationFailure("worker_unavailable")
         cursor = None
         while True:
-            page = await self.read(flow_id, cursor, 100, attempt_id)
-            if page.unavailable_reason or any(s.status != "available" for s in page.sessions):
-                raise ConversationFailure(page.unavailable_reason or "history_unavailable")
+            try:
+                query = HistoryQuery(session_id=attempt.codex_session_id, cursor=cursor)
+            except ValidationError as exc:
+                raise ConversationFailure("history_unreadable") from exc
+            page = await self.broker.query(owner, query)
+            if page.status != "available":
+                raise ConversationFailure("history_unavailable")
             for item in page.items:
                 yield item
             if not page.has_more:
                 return
-            if not page.next_cursor or page.next_cursor == cursor:
+            if not page.next_cursor or page.next_cursor == query.cursor:
                 raise ConversationFailure("cursor_invalid")
             cursor = page.next_cursor
 
-    async def read(
-        self, flow_id: int, cursor: str | None, limit: int, attempt_id: int | None = None,
-    ) -> ConversationPage:
+    async def read(self, flow_id: int, cursor: str | None, limit: int) -> ConversationPage:
         """Read one session per HTTP page; control owns cross-session continuation."""
-        worker_id, attempts = await asyncio.to_thread(self._resolve, flow_id, attempt_id)
+        worker_id, attempts = await asyncio.to_thread(self._resolve, flow_id)
         if worker_id is None or not attempts:
             if cursor:
                 raise ConversationFailure("cursor_invalid")

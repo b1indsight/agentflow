@@ -27,7 +27,6 @@ from app.controler.workers.conversation import ConversationService
 from app.controler.workers.credentials import PushCredentialRenewals
 from app.controler.workers.flow.fork_history import ForkRejected
 from app.controler.workers.flow.service import FlowToolRejected, FlowToolService
-from app.controler.workflow.service import FlowReadOnly
 from app.domain.models import CodingBackend
 from app.persistence.jobs import JobStore
 
@@ -79,7 +78,9 @@ class ServerFlowCallbacks:
         header = result_header(item.message_id)
         try:
             outcome = await self._dispatch_command(item)
-        except (FlowToolRejected, ForkRejected, ConversationFailure, FlowReadOnly) as exc:
+        except TimeoutError:
+            result = FlowCommandResult(**header, method=item.method, error="query_timeout")
+        except (FlowToolRejected, ForkRejected, ConversationFailure) as exc:
             result = FlowCommandResult(**header, method=item.method, error=str(exc))
         else:
             result = FlowCommandResult(**header, method=item.method, outcome=outcome)
@@ -89,16 +90,13 @@ class ServerFlowCallbacks:
         if self.is_stopping(item.arguments.job_id):
             raise FlowToolRejected(FlowToolErrorKind.STALE_ASSIGNMENT, "assignment stopping")
         if isinstance(item, ForkFlowCall):
-            try:
-                async with asyncio.timeout(FORK_TIMEOUT_SECONDS):
-                    return await self.tools.fork_flow(item, self.conversations, self.worker_id, self.epoch)
-            except TimeoutError as exc:
-                raise ForkRejected("query_timeout") from exc
+            async with asyncio.timeout(FORK_TIMEOUT_SECONDS):
+                return await self.tools.fork_flow(item, self.conversations, self.worker_id, self.epoch)
         if isinstance(item, CreateFlowCall):
             # Finish discovery before the transaction rechecks and locks the assignment.
             matches = await self.matching_backends(item.command.model) if item.command.model else []
             return await asyncio.to_thread(
-                self.tools.create_flow, item, item.command, worker_id=self.worker_id, connection_epoch=self.epoch,
+                self.tools.create_flow, item, worker_id=self.worker_id, connection_epoch=self.epoch,
                 matching_backends=matches,
             )
         return await asyncio.to_thread(
