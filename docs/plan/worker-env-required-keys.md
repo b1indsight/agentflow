@@ -1,10 +1,15 @@
-# 移除 Worker 的执行授权和隔离声明配置
+# 保留 Worker 执行授权，移除隔离声明配置
+
+> **当前方案见[修订 001](#2-pr-变更时间线)，待批准。** 保留 `AGENTFLOW_TRUSTED_HOST_EXECUTION`，
+> 只移除 `AGENTFLOW_EXECUTION_ISOLATION`。下方初始方案仅保留为评审记录。
+
+## 1. 初始方案
+
+### 移除 Worker 的执行授权和隔离声明配置
 
 **提案，待批准。** 移除 `AGENTFLOW_TRUSTED_HOST_EXECUTION` 和
 `AGENTFLOW_EXECUTION_ISOLATION`。启动独立 Worker 即允许它在部署提供的权限范围内
 调用已启用的编码工具。运维仍需提供隔离的账号、容器或虚拟机，并只接入可信控制端。
-
-## 1. 初始方案
 
 ### 验收示例
 
@@ -54,3 +59,39 @@ uv run agentflow worker
   同时让部署负责隔离文件、网络和账号权限。
 
 ## 2. PR 变更时间线
+
+### 001 · 保留显式执行授权，只移除隔离声明（待批准）
+
+本次修订取代[初始方案](#1-初始方案)。部署者仍需显式允许 Agent 执行命令。
+Worker 不再要求填写隔离方式，因为这个值只用于校验配置，无法建立或验证隔离。
+
+#### 验收示例
+
+在已隔离的 Worker 账号下登录 Codex，注入实例令牌，设置 WSS 地址和固定的工作目录，然后运行以下命令。
+
+```sh
+unset AGENTFLOW_EXECUTION_ISOLATION
+AGENTFLOW_TRUSTED_HOST_EXECUTION=true uv run agentflow worker
+```
+
+当前版本会因缺少隔离声明而拒绝启动。修订后，Worker 应能注册并执行
+[首次交付](../feature-walkthroughs/first-delivery.md)中的编码任务。开启授权但混入控制端凭据时，
+Worker 仍须在注册前拒绝启动。
+
+省略授权开关或设为 `false` 时，Worker 仍可连接控制端，但无法运行 Codex、Amp 或 agy，
+也不上报这些后端的推理能力。旧配置中的 `false` 继续有效，无需迁移。
+
+#### 跨模块接口与行为
+
+- [WorkerSettings](../../app/worker/config.py) 仅移除 `execution_isolation` 字段及要求它与授权开关配套的校验。
+  已部署的环境仍可包含旧隔离变量，Worker 会忽略它。保留 `trusted_host_execution`，默认值仍为 `false`。
+- [运行时](../../app/worker/runtime.py)继续将授权值作为 `trusted_host` 参数传给三个适配器。
+  保留执行、恢复、推理和控制端凭据检查。调度、内嵌 Bub 和 CI 启动方式均保持现状。
+- 实施时从镜像和 Kubernetes 清单移除隔离变量，更新 [README](../../README.md)
+  和[部署指南](../deployment/README.md)。运维仍需用专用账号、容器或虚拟机落实隔离。
+  测试覆盖授权开启且未声明隔离、旧隔离变量残留、授权关闭和控制端凭据混入。
+
+#### 取舍
+
+同时移除两个变量会让原本只做连通性检查的实例默认允许运行命令。保留显式授权可避免升级扩大权限。
+代价是未授权的 Worker 仍可能接到无法执行的编码任务。本次不改变派发条件。
