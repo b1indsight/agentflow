@@ -35,11 +35,9 @@ from app.domain.models import (
     WorkspaceBinding,
     WorkspaceDiff,
 )
+from app.domain.vcs import CommitSha
 
-_BaseSha = Annotated[
-    str | None,
-    Field(pattern=r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$", exclude_if=lambda value: value is None),
-]
+_BaseSha = Annotated[CommitSha | None, Field(exclude_if=lambda value: value is None)]
 
 
 class WorkspaceInitTask(ProtocolModel):

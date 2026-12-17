@@ -36,6 +36,7 @@ from app.worker.workspace.vcs import (
     ensure_seed,
     filesystem_operation,
     require_repository,
+    verify_checkout,
 )
 from app.worker.workspace.workspace import Workspace, WorkspaceOwnershipError
 
@@ -355,8 +356,7 @@ class RepositoryWorkspaces:
             workspace = self.for_assignment(target, initial=True)
             same = workspace.flow_id is not None and workspace.binding == target
             if same and workspace.revision is not None:
-                if base_sha is not None and workspace.revision != base_sha:
-                    raise VcsVerificationError("workspace", "existing baseline differs from pinned commit")
+                verify_checkout(workspace.revision, base_sha, stage="workspace")
                 if not workspace.preparing:
                     return
                 require_repository(self._directory(workspace))

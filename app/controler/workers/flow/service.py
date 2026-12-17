@@ -145,7 +145,10 @@ class FlowToolService:
                 attempt_id, execution, base_branch = fork
                 if self._fork_source(tx, source, execution.flow_id, lock=True) != fork:
                     raise ForkRejected("fork_source_changed")
-                base_sha = AttemptStore(tx).initial_sha(attempt_id, execution)
+                try:
+                    base_sha = AttemptStore(tx).initial_sha(attempt_id, execution)
+                except ValueError as exc:
+                    raise ForkRejected("invalid_fork_baseline") from exc
             elif base_branch is None:
                 delivery = AttemptStore(tx).get_current_attempt(source).delivery
                 if delivery is None:

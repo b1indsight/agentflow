@@ -16,6 +16,7 @@ from loguru import logger
 from pydantic import AliasChoices, AliasPath, BaseModel, Field, TypeAdapter
 
 from app.contracts.protocol.workspace import SkillRepositorySource
+from app.domain.vcs import is_commit_sha
 from app.worker.state.database import KeyValue, transaction, write_private_record
 from app.worker.workspace.credentials import repository_credential_environment
 from app.worker.workspace.vcs import (
@@ -31,7 +32,6 @@ if TYPE_CHECKING:
 
 SkillName = Annotated[str, Field(pattern=r"^[a-z0-9]+(-[a-z0-9]+)*$", max_length=64)]
 SKILL_LINKS = TypeAdapter(dict[SkillName, str])
-SKILL_COMMIT = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 
 
 def version_key(slot: str, repository: str) -> str:
@@ -76,12 +76,12 @@ class SkillLinks:
 
     def pinned(self) -> str | None:
         sha = KeyValue(self.root, self.pin_entry).get()
-        if sha is not None and not SKILL_COMMIT.fullmatch(sha):
+        if sha is not None and not is_commit_sha(sha):
             raise VcsVerificationError("bootstrap", "invalid skill snapshot pin")
         return sha
 
     def pin(self, sha: str) -> None:
-        if not SKILL_COMMIT.fullmatch(sha):
+        if not is_commit_sha(sha):
             raise VcsVerificationError("bootstrap", "invalid skill snapshot pin")
         KeyValue(self.root, self.pin_entry).set(sha)
 
@@ -147,7 +147,7 @@ async def clone_skills(inference: Path, source: SkillRepositorySource) -> Path:
 
 def _published_snapshot(path: Path) -> bool:
     """Recognize our depth-one clones, including those created before the latest record existed."""
-    if not SKILL_COMMIT.fullmatch(path.name):
+    if not is_commit_sha(path.name):
         return False
     shallow = path / ".git/shallow"
     if any(p.is_symlink() for p in (path.parent, path, shallow.parent, shallow)) or not shallow.is_file():
@@ -213,7 +213,7 @@ class SkillService:
         slot = self._slot_id(inference)
         key = latest_key(slot) if repository is None else version_key(slot, repository)
         sha = KeyValue(self.root, key).get()
-        if sha is not None and not SKILL_COMMIT.fullmatch(sha):
+        if sha is not None and not is_commit_sha(sha):
             raise VcsVerificationError("bootstrap", "invalid skill snapshot record")
         return sha
 
@@ -279,7 +279,7 @@ class SkillService:
         with transaction(self.root) as db:
             pinned_rows = db.execute("SELECT value FROM kv WHERE key GLOB 'skill/pin/*'").fetchall()
         for (sha,) in pinned_rows:
-            if isinstance(sha, str) and SKILL_COMMIT.fullmatch(sha):
+            if is_commit_sha(sha):
                 keep.add(root / sha)
         for workspace in self._workspaces():
             links = workspace / ".agents/skills"

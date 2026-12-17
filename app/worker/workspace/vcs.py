@@ -19,6 +19,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from app.domain.models import PushCapability, VcsKind
+from app.domain.vcs import is_commit_sha
 from app.worker.errors import VcsVerificationError
 from app.worker.workspace.credentials import git_credential_environment
 
@@ -127,6 +128,12 @@ async def filesystem_operation[**P, T](
         raise
 
 
+def verify_checkout(revision: str | None, expected: str | None, *, stage: str = "bootstrap") -> None:
+    """Reject invalid or mismatched baselines before publishing or reusing a checkout."""
+    if not is_commit_sha(revision, expected=expected):
+        raise VcsVerificationError(stage, "invalid or mismatched checkout commit")
+
+
 async def ensure_seed(
     seed: Path, repository: str, base_branch: str, remote: str, push_token: PushCapability | None,
     base_sha: str | None = None,
@@ -167,8 +174,7 @@ async def ensure_seed(
             "bootstrap", "git", "--git-dir", source_git, "rev-parse", "--verify",
             "refs/agentflow/base^{commit}", cwd=seed,
         )
-        if base_sha is not None and revision != base_sha:
-            raise VcsVerificationError("bootstrap", "remote returned a different commit")
+        verify_checkout(revision, base_sha)
         return revision
     temporary = Path(tempfile.mkdtemp(prefix=f"{seed.name}.clone-", dir=seed.parent))
     try:
@@ -187,8 +193,7 @@ async def ensure_seed(
         revision = await _required_stdout(
             "bootstrap", "git", "rev-parse", "--verify", (base_sha or "HEAD") + "^{commit}", cwd=temporary,
         )
-        if base_sha is not None and revision != base_sha:
-            raise VcsVerificationError("bootstrap", "clone resolved a different commit")
+        verify_checkout(revision, base_sha)
         if seed.exists():
             seed.rmdir()  # Fails without touching contents if another process populated it.
         temporary.rename(seed)

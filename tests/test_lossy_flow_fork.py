@@ -142,6 +142,17 @@ async def test_fork_from_mcp_preserves_checkout_and_creates_once(
         await server.results.apply(summary.id)
         assert len(store.database.all("SELECT id FROM flows")) == 2
 
+        if not legacy:
+            # A valid Git SHA swapped into the receipt must not override its original digest.
+            other = await _required_stdout("workspace", "git", "rev-parse", "HEAD~1", cwd=original)
+            assert other != baseline
+            store.database.exec(
+                "UPDATE jobs SET result_payload=jsonb_set(result_payload,'{terminal,result,base_sha}',to_jsonb(%s::text))"
+                " WHERE id=%s", (other, initial.id),
+            )
+            await asyncio.wait_for(fork(through_item_id=cutoff, error="invalid_fork_baseline"), 10)
+            assert len(store.database.all("SELECT id FROM flows")) == 2
+
         # Summary failures reach the original call and never create a Flow.
         monkeypatch.setattr(worker, "infer", StubInference(text=" ").infer)
         await asyncio.wait_for(fork(error="invalid_response"), 10)

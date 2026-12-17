@@ -7,11 +7,12 @@ import re
 import sqlite3
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Annotated, Literal
+from typing import Literal
 
 from pydantic import BaseModel, Field, JsonValue, TypeAdapter
 
 from app.contracts.files import FileId
+from app.domain.vcs import CommitSha
 from app.worker.runtime import WorkerRootLock
 from app.worker.state.database import (
     INFERENCE,
@@ -25,7 +26,6 @@ from app.worker.state.database import (
 )
 from app.worker.state.record import ExecutionRecord
 from app.worker.workspace.skill import (
-    SKILL_COMMIT,
     SKILL_LINKS,
     latest_key,
     link_prefix,
@@ -50,7 +50,7 @@ class FileRegistration(BaseModel, extra="forbid"):
 
 
 _LINKS = TypeAdapter(dict[FileId, FileRegistration])
-_SKILL_VERSIONS = TypeAdapter(dict[str, Annotated[str, Field(pattern=rf"^{SKILL_COMMIT.pattern}$")]])
+_SKILL_VERSIONS = TypeAdapter(dict[str, CommitSha])
 
 
 def _import_journals(db: sqlite3.Connection, root: Path) -> None:

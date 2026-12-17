@@ -11,6 +11,7 @@ from typing import Literal, Self
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 
 from app.domain.models import WorkspaceBinding, WorkspaceDiff
+from app.domain.vcs import CommitSha
 from app.worker.workspace.credentials import validate_repository
 from app.worker.workspace.git_identity import configure_git_identity
 from app.worker.workspace.vcs import (
@@ -20,6 +21,7 @@ from app.worker.workspace.vcs import (
     clean_repository,
     filesystem_operation,
     require_idle_repository,
+    verify_checkout,
     worktree_registered,
 )
 from app.worker.workspace.workspace_diff import workspace_diff
@@ -37,7 +39,7 @@ class Workspace(BaseModel):
     repository: str
     generation: int = Field(gt=0)
     flow_id: int | None = Field(default=None, gt=0)
-    revision: str | None = Field(alias="baseline", default=None, pattern=r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+    revision: CommitSha | None = Field(alias="baseline", default=None)
     # Only an explicit interrupted preparation allows a destructive same-generation retry.
     preparing: bool = Field(default=False, strict=True, exclude_if=lambda value: not value)
     relative_path: str
@@ -105,8 +107,7 @@ class Workspace(BaseModel):
         if self.revision is None or self._locate is None:
             raise VcsVerificationError("workspace", "workspace is not ready")
         current, path = self._locate(self.binding)
-        if current.revision != self.revision:
-            raise VcsVerificationError("workspace", "workspace baseline changed")
+        verify_checkout(current.revision, self.revision, stage="workspace")
         return path, self.revision
 
     @property

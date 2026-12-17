@@ -10,6 +10,8 @@ from typing import Any
 
 from psycopg.rows import kwargs_row
 
+from app.contracts.protocol.execution import Succeeded, WorkspaceInitResult, WorkspaceInitTask
+from app.contracts.receipts import decode_result_inbox
 from app.domain.branches import flow_base_branch
 from app.domain.flow_policy import (
     LEDGER_COLUMNS,
@@ -28,6 +30,7 @@ from app.domain.models import (
     FlowDelivery,
     FlowExecution,
     FlowState,
+    Job,
 )
 from app.github import PullRequestMerge
 from app.persistence.activity import ActivityStore
@@ -89,13 +92,25 @@ class AttemptStore(Repository):
         )
 
     def initial_sha(self, attempt_id: int, execution: FlowExecution) -> str | None:
-        """Read the checkout of this binding only. Older receipts may only have the requested SHA."""
-        return self._db.scalar(
-            "SELECT COALESCE(result_payload #>> '{terminal,result,base_sha}', payload #>> '{workspace_init,base_sha}')"
-            " FROM jobs WHERE attempt_id=%s AND kind='initial' AND state='done'"
+        """Verify the receipt before taking its SHA or falling back to a legacy pin."""
+        job = self._db.one(
+            "SELECT * FROM jobs WHERE attempt_id=%s AND kind='initial' AND state='done'"
             " AND assigned_worker_id=%s AND workspace=%s AND generation=%s ORDER BY id DESC LIMIT 1",
-            (attempt_id, execution.worker_id, execution.workspace, execution.generation),
+            (attempt_id, execution.worker_id, execution.workspace, execution.generation), model=Job,
         )
+        if job is None:
+            return None
+        if job.result_payload is None or job.result_digest is None:
+            raise ValueError("missing initialization receipt")
+        terminal = decode_result_inbox(
+            job.result_payload, job_id=job.id, assignment_token=job.assignment_token, result_digest=job.result_digest,
+        ).terminal
+        if isinstance(terminal, Succeeded) and isinstance(terminal.result, WorkspaceInitResult):
+            task = (job.payload or {}).get("workspace_init")
+            if terminal.result.base_sha is None and task is not None:
+                return WorkspaceInitTask.model_validate(task).base_sha
+            return terminal.result.base_sha
+        raise ValueError("invalid initialization receipt")
 
     def update_attempt(self, attempt: Attempt) -> None:
         """Update session progress independently of any concurrent delivery changes."""
