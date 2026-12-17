@@ -53,10 +53,14 @@ class ForkRequest:
         if isinstance(history, ForkChoices):
             return history
 
-        call = WorkspaceBaselineQuery(**call_header(), method="worker.workspace_baseline", binding=source.binding)
-        reply, _ = await conversations.broker.request(source.worker_id, call, WorkspaceBaselineResult)
-        if reply.base_sha is None:
-            raise ForkRejected(reply.error or "workspace_unavailable")
+        base_sha = source.base_sha
+        if base_sha is None:
+            # Pre-v56 workspaces may only have a local record of their original revision.
+            call = WorkspaceBaselineQuery(**call_header(), method="worker.workspace_baseline", binding=source.binding)
+            reply, _ = await conversations.broker.request(source.worker_id, call, WorkspaceBaselineResult)
+            if reply.base_sha is None:
+                raise ForkRejected(reply.error or "workspace_unavailable")
+            base_sha = reply.base_sha
         try:
             task = InferenceTask(messages=[
                 InferenceMessage(role="system", content=_SUMMARIZE),
@@ -71,7 +75,7 @@ class ForkRequest:
             raise ForkRejected(exc.failure.code) from exc
         except ValidationError as exc:
             raise ForkRejected("invalid_fork_requirements") from exc
-        return await asyncio.to_thread(self._create, source, reply.base_sha, command)
+        return await asyncio.to_thread(self._create, source, base_sha, command)
 
     def _create(self, source: FlowCheckout, base_sha: str, command: CreateFlow) -> int:
         with self.database.transaction() as tx:

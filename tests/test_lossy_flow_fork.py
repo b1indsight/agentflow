@@ -84,13 +84,25 @@ async def test_fork_from_mcp_preserves_checkout_and_creates_once(store, service,
 
         # Advance both the remote base and source checkout; neither is the allocation baseline.
         baseline = await _required_stdout("workspace", "git", "rev-parse", "HEAD", cwd=original)
+        initial = store.jobs.latest_initial(source.required_attempt_id)
+        assert initial.result_payload["terminal"]["result"]["base_sha"] == baseline
         _git("commit", "--allow-empty", "-m", "advance trunk", cwd=original)
         _git("push", "origin", "HEAD:trunk", cwd=original)
         _git("commit", "--allow-empty", "-m", "source work", cwd=original)
         (original / "private.txt").write_text("local change")
 
         cutoff = matches["candidates"][1]["item_id"]
-        completed = await asyncio.wait_for(fork(through_item_id=cutoff), 10)
+        # A new Attempt must be forkable without reopening the source checkout.
+        get_workspace = worker.workspaces.get
+
+        async def only_new_workspace(binding, **kwargs):
+            if binding.flow_id == source.id:
+                raise OSError("source checkout unavailable")
+            return await get_workspace(binding, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(worker.workspaces, "get", only_new_workspace)
+            completed = await asyncio.wait_for(fork(through_item_id=cutoff), 10)
         assert set(completed) == {"flow_id"}
         [row] = store.database.all("SELECT id FROM jobs WHERE kind='inference'")
         summary = store.jobs.get_job(row["id"])
@@ -105,6 +117,11 @@ async def test_fork_from_mcp_preserves_checkout_and_creates_once(store, service,
         assert created.id != source.id and created.issue_number is None
         assert (created.base_branch, created.task_content) == ("trunk", requirements)
         child_context, checkout = await asyncio.wait_for(coding.get(), 10)
+        child_initial = store.jobs.latest_initial(created.required_attempt_id)
+        expected = {**initial.payload["workspace_init"], "flow_id": created.id,
+                    "attempt_id": created.required_attempt_id, "base_sha": baseline}
+        assert child_initial.payload["workspace_init"] == expected
+        assert child_initial.result_payload["terminal"]["result"]["base_sha"] == baseline
         assert checkout != original and not (checkout / "private.txt").exists()
         assert await _required_stdout("workspace", "git", "rev-parse", "HEAD", cwd=checkout) == baseline
         assert (original / "private.txt").read_text() == "local change"

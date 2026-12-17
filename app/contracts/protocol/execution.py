@@ -36,6 +36,11 @@ from app.domain.models import (
     WorkspaceDiff,
 )
 
+_BaseSha = Annotated[
+    str | None,
+    Field(pattern=r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$", exclude_if=lambda value: value is None),
+]
+
 
 class WorkspaceInitTask(ProtocolModel):
     kind: Literal["workspace_init"] = "workspace_init"
@@ -43,12 +48,13 @@ class WorkspaceInitTask(ProtocolModel):
     attempt_id: int
     repo: str
     base_branch: str
-    base_sha: str | None = Field(default=None, pattern=r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$",
-                                 exclude_if=lambda value: value is None)
+    base_sha: _BaseSha = None
 
 
 class WorkspaceInitResult(ProtocolModel):
     kind: Literal["workspace_init"] = "workspace_init"
+    # Older receipts did not include the revision. Keep their serialized digests stable.
+    base_sha: _BaseSha = None
 
 
 class AskTask(ProtocolModel):

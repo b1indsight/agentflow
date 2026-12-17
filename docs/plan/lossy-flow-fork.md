@@ -171,3 +171,8 @@ await mcp.call_tool("fork_flow", {"flow_id": 42, "through_item_id": "s1:50"})
 - **变更原因。** 用户选择直接等待创建结果，取代初始方案及第 004、005 条中的受理、轮询与重放约定。多处匹配仍先返回候选。选定后调用一次 `fork_flow`，成功得到 `{"flow_id": 73}`，失败收到工具错误。
 - **实现。** [调用处理](../../app/controler/workers/flow/fork.py)保留源工作区起点，等待[已有推理 Job](../../app/controler/workflow/inference.py)结算，重新校验后调用 [FlowService.create_flow](../../app/controler/workflow/creation.py)。移除专用持久化、查询别名和推理结算中的创建分支。控制端、Worker、Codex 工具等待上限分别为 110、115、120 秒。详见[协议升级](../operations/upgrade.md)和[组件职责](../architecture/components.md#有损-fork-怎样复用推理和创建流程)。
 - **取舍与验证。** 每个等待中的请求占用一个 PostgreSQL 监听连接。推理 Job 自身保留原有重试机制，重复调用 MCP 会发起新请求。[端到端测试](../../tests/test_lossy_flow_fork.py)覆盖候选、直接返回 ID、原提交检出、推理失败以及等待期间源 Flow 被归档。
+
+### [007] 直接复制源 Attempt 的工作起点
+
+- **需求与验收。** 用户希望 fork 直接复用开工时的初始状态。沿用初始示例，`release` 从 A 前移到 B，源工作区又提交了 C。只要源会话可读、绑定仍有效，即使无法重新打开源工作区，新 Flow 也能从 A 初始化。新任务有独立的 Flow ID、Attempt ID、工作区、会话和交付记录。[端到端测试](../../tests/test_lossy_flow_fork.py)核对初始化参数和检出提交。
+- **接口与兼容。** [协议 v56](../operations/upgrade.md)让 Worker 在成功初始化时返回实际检出的 SHA，随既有初始化 Job 保存。fork 直接使用 [Flow 的起始分支和当前 Attempt 的初始化提交](../architecture/components.md#有损-fork-怎样复用推理和创建流程)。旧记录只有在回执和初始化参数都缺少 SHA 时才需要原工作区查询。无法确认时拒绝 fork，避免使用已前移的分支或工作区 HEAD。

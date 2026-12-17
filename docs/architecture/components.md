@@ -57,7 +57,7 @@ Worker 根据持久 journal 停止执行，或用 `not_received` 确认未接单
 
 ### 有损 fork 怎样复用推理和创建流程？
 
-[Worker MCP](../../app/worker/execution/mcp.py) 把 `fork_flow` 请求和编码分配身份传给[控制端](../../app/controler/workers/flow/fork.py)。控制端校验同一仓库和安装，只在源 Flow 当前 Attempt 的[会话](conversation-api.md)内定位截点，向拥有该工作区的 Worker 查询原始提交。查询携带完整的工作区绑定，Worker 只返回该代工作区保存的基线。历史正文和工具内容的处理见[有损 fork 操作指南](../feature-walkthroughs/conversation.md#四从已有会话创建独立-flow)。
+[Worker MCP](../../app/worker/execution/mcp.py) 把 `fork_flow` 请求和编码分配身份传给[控制端](../../app/controler/workers/flow/fork.py)。控制端校验同一仓库和安装，只在源 Flow 当前 Attempt 的[会话](conversation-api.md)内定位截点。[Worker 初始化工作区](../../app/worker/execution/executor.py)时把实际检出的 SHA 写入初始化回执。[控制端](../../app/persistence/flows.py)复制 Flow 的起始分支，以及当前 Attempt 在同一工作区代次成功初始化时的提交。旧回执缺少 SHA 时，优先采用初始化任务指定的提交。两者都缺失时才查询原 Worker 保存的基线。历史正文和工具内容的处理见[有损 fork 操作指南](../feature-walkthroughs/conversation.md#四从已有会话创建独立-flow)。
 
 [历史整理](../../app/controler/workers/flow/fork_history.py)在匹配到多条消息时直接返回候选。截点唯一时，[控制端](../../app/controler/workers/flow/fork.py)提交独立推理 Job，并在同一次 MCP 调用中等待需求正文。等待期间，[推理存储](../../app/persistence/inference.py)用独立的 PostgreSQL 连接监听该请求的完成通知，订阅后立即读取一次状态，避免漏掉已完成的任务。通知只用于唤醒等待者，正文从已提交的 Job 结果读取。
 
