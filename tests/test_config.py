@@ -156,6 +156,25 @@ def test_worker_allows_execution_without_isolation_declaration(monkeypatch, auth
         )
 
 
+@pytest.mark.parametrize("key", [
+    "AgentFlow_Database_Url", "agentflow_github_private_key_path", "AGENTFLOW_github_webhook_secret",
+    "AgentFlow_Judge_Api_Key", "agentflow_metrics_token", "Gh_Token", "github_token",
+])
+def test_control_credentials_are_rejected_and_never_inherited(key):
+    # A differently cased, empty duplicate must not mask a credential on a case-sensitive host.
+    source = {key: "private-value", key.upper(): ""}
+    with pytest.raises(RuntimeError, match=key) as rejected:
+        validate_worker_environment(WorkerSettings(serve_ws_url=None), source)
+    assert "private-value" not in str(rejected.value)
+    assert _codex_environment(source) == {}
+
+
+def test_worker_environment_is_filtered_without_rejecting_valid_worker_settings():
+    source = {"AgentFlow_Worker_Token": "worker", "git_dir": "/parent", "Custom_Mcp_Key": "custom"}
+    validate_worker_environment(WorkerSettings(serve_ws_url=None), source)
+    assert _codex_environment(source) == {"Custom_Mcp_Key": "custom"}
+
+
 def test_worker_settings_do_not_read_the_control_plane_dotenv(
     monkeypatch, tmp_path: Path
 ) -> None:

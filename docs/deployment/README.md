@@ -129,7 +129,13 @@ Codex、Amp 和 agy 都按 `FULL_ACCESS` 执行；路径与 TCP 策略只能独�
 **升级前请检查授权配置。** `AGENTFLOW_TRUSTED_HOST_EXECUTION` 现在默认为 `true`。
 旧版未配置此项的实例升级后会允许编码工具执行命令。只验证连接的实例请显式设置
 `AGENTFLOW_TRUSTED_HOST_EXECUTION=false`。旧的 `AGENTFLOW_EXECUTION_ISOLATION` 已被忽略，可以删除。
-开启执行时，Worker 会在注册前检查环境，发现控制端凭据就拒绝启动。
+开启执行时，Worker 会在注册前检查进程环境，变量名不区分大小写。以下变量只要有一个非空，Worker 就会拒绝启动，报错仅列出变量名。
+
+- `AGENTFLOW_DATABASE_URL`、`AGENTFLOW_WORKER_TOKENS`、`AGENTFLOW_JUDGE_API_KEY`、`AGENTFLOW_METRICS_TOKEN`
+- `AGENTFLOW_GITHUB_APP_ID`、`AGENTFLOW_GITHUB_PRIVATE_KEY_PATH`、`AGENTFLOW_GITHUB_WEBHOOK_SECRET`
+- `GH_TOKEN`、`GITHUB_TOKEN`
+
+Worker 自己的 `AGENTFLOW_WORKER_TOKEN` 可正常使用。编码子进程不会继承此令牌或上述变量。
 
 在 worker 账号下，将下列配置填入自己创建的私有文件（例如 `~/.config/agentflow/worker.env`），
 文件仅包含 shell 变量赋值，权限设置为 `600`；替换 token、模型和 API key 占位符：

@@ -32,8 +32,9 @@ from app.worker.agents.codex import CodexAgent
 from app.worker.agents.permissions import FULL_ACCESS
 from app.worker.config import WorkerSettings
 from app.worker.execution.lifecycle import WorkerProtocolError
-from app.worker.runtime import _CONTROL_ENVIRONMENT_KEYS, WorkerRootLock, WorkerRuntime
+from app.worker.runtime import WorkerRootLock, WorkerRuntime
 from app.worker.state.database import KeyValue
+from app.worker.workspace.credentials import environment_scope
 from app.worker.workspace.vcs import _run
 from tests.fakes import QueueConnection, QueueSocket, ScriptedConnection, StubExecutor
 from tests.test_remote_e2e import remote_connection
@@ -283,8 +284,9 @@ async def test_search_belongs_to_one_live_assignment_and_connection(tmp_path, ou
 
 @pytest.fixture
 def isolated_worker_environment(monkeypatch):
-    for key in _CONTROL_ENVIRONMENT_KEYS:
-        monkeypatch.delenv(key, raising=False)
+    for key in list(os.environ):
+        if environment_scope(key) == "control":
+            monkeypatch.delenv(key)
 
 
 @pytest.mark.parametrize("backend,expected", [("codex", CodexAgent), ("amp", AmpCodingAgent), ("agy", AgyAgent)])

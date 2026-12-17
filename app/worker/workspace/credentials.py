@@ -9,6 +9,7 @@ from collections.abc import Iterable, Mapping
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Literal
 
 from pydantic import SecretStr
 
@@ -39,18 +40,35 @@ def credential_values(environment: Mapping[str, str]) -> tuple[str, ...]:
     return tuple(sorted({value for key in keys if (value := environment.get(key))}, key=len, reverse=True))
 
 
+def environment_scope(key: str) -> Literal["control", "worker", "agent"]:
+    """Classify each original name independently using the settings parser's case rules."""
+    name = key.lower()
+    if name in {
+        "agentflow_database_url",
+        "agentflow_github_app_id",
+        "agentflow_github_private_key_path",
+        "agentflow_github_webhook_secret",
+        "agentflow_judge_api_key",
+        "agentflow_metrics_token",
+        "agentflow_worker_tokens",
+        "gh_token",
+        "github_token",
+    }:
+        return "control"
+    if name.startswith(("agentflow_", "flowtool_", "git_", "gh_", "github_", "ssh_")) or name in {
+        "amp_current_thread_id", "amp_thread_id", "codex_thread_id", "claudecode",
+    }:
+        return "worker"
+    return "agent"
+
+
 def inherited_agent_environment(source: Mapping[str, str]) -> dict[str, str]:
     """Keep native CLI/MCP configuration without ambient task or Git authentication state.
 
     Custom credentials deliberately remain available to skills and MCP servers. This
     filtering does not isolate a full-access agent from the worker account's files.
     """
-    parent_agent = {"AMP_CURRENT_THREAD_ID", "AMP_THREAD_ID", "CODEX_THREAD_ID", "CLAUDECODE"}
-    return {
-        key: value for key, value in source.items()
-        if key not in parent_agent
-        and not key.startswith(("AGENTFLOW_", "FLOWTOOL_", "GIT_", "GH_", "GITHUB_", "SSH_"))
-    }
+    return {key: value for key, value in source.items() if environment_scope(key) == "agent"}
 
 
 def agent_environment(

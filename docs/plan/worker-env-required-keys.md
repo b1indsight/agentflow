@@ -143,3 +143,10 @@ AGENTFLOW_TRUSTED_HOST_EXECUTION=false uv run agentflow worker
 内嵌 Bub 和 CI 连通性检查显式关闭原生执行。CI 将控制端专用环境变量限定在进程冒烟步骤，
 避免运行独立 Worker 测试时继承这些变量。详见[升级说明](../operations/upgrade.md#检查-worker-执行权限)
 和[首次交付](../feature-walkthroughs/first-delivery.md)。
+
+### 004 统一 Worker 环境变量分类（已实施）
+
+控制端读取配置时忽略大小写，之前 Worker 的两处检查各自匹配大写名称，导致混合大小写的凭据可能传入编码进程。
+启动检查和子进程过滤现在共用[同一套分类规则](../../app/worker/workspace/credentials.py)。
+例如 `AgentFlow_Database_Url` 非空时，开启执行的 Worker 应拒绝启动，编码进程也不能继承它。
+Worker 自身的令牌仍可用于连接控制端。参见[回归测试](../../tests/test_config.py)和[部署指南](../deployment/README.md#2-启动-serve-和-worker)。
