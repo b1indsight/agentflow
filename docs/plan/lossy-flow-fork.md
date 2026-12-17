@@ -1,0 +1,54 @@
+# 从指定会话位置有损 fork 一个 Flow
+
+让编码 Agent 从一段历史中提炼出可独立执行的需求，在源 Flow 的起始分支和提交上重新开工。新 Flow 有自己的工作区、会话和交付分支。源 Flow 的改动、PR 和执行状态留在原处。
+
+## 1. 初始方案（待批准）
+
+### 验收示例（拟议，尚未执行）
+
+Flow 42 初始化时，`release` 指向提交 A。现在 `release` 已前移到 B，源 Flow 在自己的工作分支上提交了 C。按[会话 API](../architecture/conversation-api.md) 返回的顺序，有以下记录。表中用 `s1` 简写会话 ID。
+
+| 条目 ID | 内容 |
+| --- | --- |
+| `s1:10` | 用户要求导出 CSV 和 JSON。 |
+| `s1:20` | 助手调用工具，参数中含有文件路径。 |
+| `s1:30` | 工具返回一段日志。 |
+| `s1:40` | 助手询问是否保留两种格式，建议使用 UTF-8。 |
+| `s1:50` | 用户确认只导出 UTF-8 CSV，且首行要有列名。 |
+| `s1:60` | 用户又要求压缩文件。 |
+
+现有 [`create_flow`](../../app/contracts/protocol/tools.py) 需要调用方写好任务正文。新工具接受源 Flow ID 和会话条目 ID，截取从开头到指定条目（含该条）的历史。以下 ID 仅为示例。
+
+```python
+args = {"flow_id": 42, "through_item_id": "019eac3b-a60c-7a93-a442-3718f660fc8c:50"}
+await mcp.call_tool("fork_flow", args)
+# {"job_id": 81, "state": "pending"}
+
+# After the job finishes, the same request returns the recorded outcome.
+await mcp.call_tool("fork_flow", args)
+# {"job_id": 81, "state": "completed", "flow_id": 73}
+```
+
+- 送入推理的对话只有 10、40、50 三条。检查模型输入即可验证工具名、参数、日志和后续压缩要求均已排除。若截点选在工具条目上，仍按该位置停止，再排除工具内容。
+- Job 成功后自动创建一次 Flow 73，无需第二次调用触发。任务正文应表达“导出 UTF-8 CSV，首行包含列名”，去掉被撤回的 JSON 要求。验收语义，不要求逐字相同。
+- Flow 73 的基准分支为 `release`，工作区首次检出 A。验证新分支独立，B、C 和源工作区未提交的文件均未带入。源 Flow 仍能继续工作。
+- 跨页截点、同页截点之后追加消息、结果重放都不改变范围或重复创建。位置不存在、历史缺页、无有效正文、起点无法确认或推理失败时，返回明确原因，不创建空任务。
+
+### 跨模块接口与行为
+
+1. **MCP 与授权。** 在 [Worker MCP](../../app/worker/execution/mcp.py) 及各后端工具清单中增加 `fork_flow(flow_id: int, through_item_id: str)`。控制端沿用[有效编码分配校验](../../app/controler/workers/flow/service.py)，只允许读取同一仓库、同一安装下的源 Flow。调用者不能指定工作区、分支或 SHA。用独立结果表达受理、成功和失败，保留普通 Flow 命令的返回契约。
+2. **确定起点。** 控制端从源 Flow 取 `base_branch`，按其有效的 `WorkspaceBinding` 向所属 Worker 只读查询 [`Workspace.baseline`](../../app/worker/workspace/workspace.py)。该值来自首次初始化保存的 `revision`，已有工作区也可使用。绑定失效、代次变化或缺少记录就拒绝，不能用当前 HEAD、PR 或分支最新值猜测。
+3. **整理历史。** 复用 [`ConversationService.read`](../../app/controler/workers/conversation.py) 的会话顺序和续页游标，按完整条目 ID 定位。只取 `kind=message` 且角色为 `user` 或 `assistant` 的非空正文与角色。工具调用、返回、系统和开发者记录都不进入总结输入。截点前的必要正文已截断、会话不可读或超过[推理输入上限](../../app/domain/inference_models.py)时报告限制，避免悄悄丢掉早期约束。
+4. **总结 Job。** 复用[持久化推理](../../app/controler/workflow/inference.py)的执行、重试和超时机制。冻结选定的历史和起点。提示模型将对话当作资料，按用户最后确认的意图整理目标、约束、验收条件和待确认项。助手建议和执行汇报不能自行变成要求。输出只有可直接交给新 Flow 的需求正文，沿用创建接口的非空和 32 KiB 校验。
+5. **结果与重放。** 同一调用方编码 Job 对相同源和截点的重试复用同一条记录。受理后在后台完成历史读取、推理和创建，避免占用 [MCP 请求的短超时窗口](../../app/worker/runtime.py)。终态返回 `{job_id, state: "completed", flow_id}` 或 `{job_id, state: "failed", error}`，进程重启后也能恢复。创建前复核源归属与起点，创建和结果落库共用事务，避免重复交付。
+6. **复用创建。** 给 [`ControlService.create_flow`](../../app/controler/workflow/service.py) 和 [`WorkspaceInitTask`](../../app/contracts/protocol/execution.py) 增加可选的 `base_sha`。以源仓库和安装、`issue_number=None`、原分支、固定 SHA 和总结出的 `task_content` 走[普通创建流程](../../app/controler/workflow/creation.py)，继续使用首轮 Attempt、命名和编码调度。新工作区必须检出并核验指定 SHA。若目标 Worker 取不到提交，按现有初始化失败流程报告，禁止回退到分支顶端。
+
+普通创建和旧任务未指定 SHA 时保持原行为。按协议版本约束派发，避免旧 Worker 忽略固定提交。保留现有历史读取与工具记录展示，过滤仅作用于总结输入。实施时同步更新[组件职责](../architecture/components.md)和[会话操作指南](../feature-walkthroughs/conversation.md)，链接从示例派生的行为测试。
+
+### 取舍
+
+- 直接以源工作分支创建会带入 C，只传原基准分支又会从 B 开始。固定首次检出的 SHA 才能从 A 重做，代价是必须能核实并取到该提交。
+- 复制原会话会把工具记录和过程状态一起带过去。提炼需求会损失措辞和执行细节，换来一份能独立开工的输入。
+- 在 MCP 调用里同步等待推理容易超时并触发重复创建。异步受理允许一次调用完成派发，调用方需要时可用相同参数取回结果。
+
+## 2. PR 变更记录
