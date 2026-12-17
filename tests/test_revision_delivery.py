@@ -396,6 +396,7 @@ async def test_expired_revision_reconciles_before_resuming(revision_workspace, m
         nonlocal now, original
         assert session_id == task.resume_session_id and cwd == repo
         if original is None:
+            assert "Workflows write" in prompt
             _git("commit", "--allow-empty", "-m", "revision before expiry", cwd=cwd)
             original = await local_commit(cwd)
             now += timedelta(hours=25)

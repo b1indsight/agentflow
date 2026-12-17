@@ -530,6 +530,7 @@ async def test_initial_resumes_unfinished_work_with_new_credentials_after_25_hou
     assert len(agent.started) == len(agent.resumed) == 1
     assert agent.started[0][1] == (await pool.get(journal.load().workspace)).path
     assert task_content in agent.started[0][0]
+    assert ".github/workflows/" in agent.started[0][0] and "Workflows write" in agent.resumed[0][1]
     assert result.exit_code == 0 and result.delivery_receipt is not None
     assert journal.coding_vcs(1) is VcsKind.GIT and result.branch == "flow/issue-8"
     assert result.delivery_receipt is not None and len(deliveries) == 1

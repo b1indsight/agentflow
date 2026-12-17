@@ -8,6 +8,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
+from loguru import logger
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, SecretStr
 
 from app.github._names import split_repo
@@ -16,6 +17,7 @@ from app.github.pagination import Batch
 
 if TYPE_CHECKING:
     from githubkit import AppAuthStrategy, AppInstallationAuthStrategy, GitHub
+    from githubkit_schemas.latest.types import AppPermissionsType
 
 
 class PushCapability(BaseModel):
@@ -156,27 +158,44 @@ class Installation(BaseModel):
         return client
 
     async def create_push_capability(self, full_name: str) -> PushCapability:
-        """Issue a contents-write token scoped to one repository in this installation."""
+        """Request workflow writes for one repository, retaining ordinary pushes on denial."""
         _, name = split_repo(full_name)
         bot_login = await self.app.resolve_bot_login()
         client = self.app._client()
+
+        async def mint(permissions: AppPermissionsType) -> tuple[SecretStr, datetime]:
+            with translate_errors("create_push_capability"):
+                response = await client.rest.apps.async_create_installation_access_token(
+                    self.installation_id, repositories=[name], permissions=permissions,
+                )
+                # SDK models discard unknown permission fields. Check the complete grant.
+                data = response.json()
+                repositories = [item["full_name"] for item in data["repositories"]]
+                if (repositories != [full_name] or data.get("repository_selection", "selected") != "selected"
+                        or data["permissions"] not in (permissions, {**permissions, "metadata": "read"})
+                        or not isinstance(data["token"], str)):
+                    raise GitHubError(GitHubErrorKind.UNEXPECTED_RESPONSE, "create_push_capability")
+                return SecretStr(data["token"]), datetime.fromisoformat(data["expires_at"])
+
+        try:
+            token, expires_at = await mint({"contents": "write", "workflows": "write"})
+        except GitHubError as exc:
+            if (exc.definitely_unsent or not exc.request_rejected or exc.retry_after
+                    or exc.kind not in (GitHubErrorKind.PERMISSION, GitHubErrorKind.VALIDATION)):
+                raise
+            token, expires_at = await mint({"contents": "write"})
+            logger.warning(
+                "GitHub rejected the Workflows write request for {} (HTTP {}). Issued Contents write only. "
+                "Check the GitHub App installation permissions before pushing .github/workflows/ changes.",
+                full_name, exc.status_code,
+            )
+
         with translate_errors("create_push_capability"):
-            data = (await client.rest.apps.async_create_installation_access_token(
-                self.installation_id, repositories=[name], permissions={"contents": "write"},
-            )).parsed_data
-            permissions = _permissions(data.permissions)
-            repositories = [item.full_name for item in (data.repositories or [])]
-            # GitHub may include implicit read-only repository metadata access.
-            if permissions not in (
-                {"contents": "write"}, {"contents": "write", "metadata": "read"},
-            ) or repositories != [full_name]:
-                raise GitHubError(GitHubErrorKind.UNEXPECTED_RESPONSE, "create_push_capability")
             installation_client = self._client()
             bot = (await installation_client.rest.users.async_get_by_username(bot_login)).parsed_data
             if bot.login.lower() != bot_login.lower() or bot.type != "Bot" or bot.id <= 0:
                 raise GitHubError(GitHubErrorKind.UNEXPECTED_RESPONSE, "create_push_capability")
             return PushCapability(
-                token=SecretStr(data.token), repository=full_name,
-                expires_at=datetime.fromisoformat(data.expires_at),
+                token=token, repository=full_name, expires_at=expires_at,
                 bot_login=bot_login, bot_user_id=bot.id,
             )

@@ -358,6 +358,10 @@ cloudflared tunnel --config "$HOME/.cloudflared/agentflow.yml" run agentflow
 
 ## 4. 验证 GitHub 接入
 
+若需要修改 `.github/workflows/`，在 GitHub App 的仓库权限中启用 [Workflows 写权限](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/choosing-permissions-for-a-github-app#choosing-permissions-for-git-access)，并让安装方批准。Actions 读取权限不能代替它。先核对安装覆盖的仓库和任务触发者。所有原本接收推送凭据的任务都会为各自仓库申请此权限，包括工作区初始化和仅答复任务。无需新增环境变量或修改宿主机脚本。
+
+升级 serve 后，查看新派发任务的日志。出现 `Issued Contents write only` 表示本次只能推送普通代码。核对安装授权后，按[已有 Flow 的续办步骤](../feature-walkthroughs/continuation.md#作业失败目标没变在本轮重试)取得新凭据。升级 worker 后，编码工具也会收到针对工作流推送被拒的排障指引。
+
 在 GitHub App 设置中填写 `https://hooks.example.com/webhook`，secret 与 serve 配置一致。
 通过 App 的 Recent deliveries 检查测试 delivery；同时检查 serve 日志。公网检查：
 

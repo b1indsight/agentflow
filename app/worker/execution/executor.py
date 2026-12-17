@@ -67,7 +67,12 @@ from app.worker.workspace.workspaces import RepositoryWorkspaces
 VCS_VERIFICATION_EXIT_CODE = 65
 CORRECTION_LIMIT = 1
 ASK_INPUT_LIMIT = 12_000
-PUSH_RENEWED = "Your push credential was renewed. Continue the original task."
+WORKFLOW_PUSH_GUIDANCE = (
+    "If GitHub rejects a .github/workflows/ change for missing Workflows permission, preserve the commit "
+    "and report the affected path. Ask the operator to verify GitHub App Workflows write access, "
+    "installation approval and a fresh push credential. Never print credentials."
+)
+PUSH_RENEWED = "Your push credential was renewed. Continue the original task. " + WORKFLOW_PUSH_GUIDANCE
 
 
 async def _head_snapshot(
@@ -372,6 +377,8 @@ class WorkerExecutor:
                 if task.resume_session_id
                 else agent_guidance(task.branch, remote=task.remote)
             ))
+        if task.purpose == "code":
+            prompt = add_backend_instructions(prompt, "\n\n" + WORKFLOW_PUSH_GUIDANCE)
         schema_path = _write_output_schema(CodingOutput)
         run: CodingExecutionResult | None = None
         try:
