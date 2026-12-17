@@ -19,7 +19,7 @@ chmod 600 "$AGENTFLOW_DEPLOY_DIR/"*.env
 编辑两个文件的占位值。serve 配置 GitHub App、Webhook secret、数据库和允许用户。
 worker 只配置自身 token 和模型凭据，首次启动时按下文签发 token。
 GitHub App 私钥放 `secrets/app.pem`。不要挂载个人 HOME 或 Docker socket。
-`AGENTFLOW_TRUSTED_HOST_EXECUTION=true` 允许模型在这一 worker 容器内执行命令；仅接受可信仓库。
+模型默认可以在 worker 容器内执行命令，仅接受可信仓库。只验证连接时，在 `worker.env` 中显式设置 `AGENTFLOW_TRUSTED_HOST_EXECUTION=false`。
 模型配置和权限参见[原生部署](README.md)。
 
 使用内置开发 PostgreSQL 时，将随机数据库密码写入 `secrets/db-password`，并同步到 serve.env

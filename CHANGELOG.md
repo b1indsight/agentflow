@@ -8,6 +8,8 @@
 
 ## Unreleased
 
+- **Worker 升级提醒**：`AGENTFLOW_TRUSTED_HOST_EXECUTION` 默认开启，原来省略该项的实例将允许编码工具以 Worker 账号的权限执行命令。仅验证连接的实例请在升级前显式设置 `false`。`AGENTFLOW_EXECUTION_ISOLATION` 已移除，实际隔离仍由[部署环境](docs/deployment/README.md#2-启动-serve-和-worker)提供。
+
 - 控制端新增 `agentflow worker-token [--name NAME]`。新 worker 凭 token 登录，自动取得 UUID。已有 v53 部署先用新版 CLI [导入旧凭据](docs/operations/upgrade.md#导入原有-worker)，再依次升级控制端和 worker。服务端不再读取 `AGENTFLOW_WORKER_TOKENS`。
 
 - [GitHub App 安装获批](docs/deployment/README.md#4-验证-github-接入)后，可用 Git 或 jj 推送工作流变更。

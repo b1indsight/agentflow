@@ -59,7 +59,7 @@ uv run agentflow worker-token --name worker-1
 
 在 Worker 的独立源码目录执行 `uv sync --locked`。准备 Git、GitHub CLI（`gh`）和目标项目的工具链，安装并认证所选编码工具。默认使用 Codex，其他后端可通过 `AGENTFLOW_ALLOWED_CODING_AGENTS` 启用。
 
-按[部署指南](docs/deployment/README.md#2-启动-serve-和-worker)将令牌设为 `AGENTFLOW_WORKER_TOKEN`，并在进程环境中配置 WebSocket 地址、固定的工作目录和执行隔离选项。Worker 不会自动读取 `.env`。
+按[部署指南](docs/deployment/README.md#2-启动-serve-和-worker)将令牌设为 `AGENTFLOW_WORKER_TOKEN`，并在进程环境中配置 WebSocket 地址和固定的工作目录。Worker 不会自动读取 `.env`。**默认允许编码工具以 Worker 账号的权限执行命令**，启动前请隔离该账号。仅验证连接时请设置 `AGENTFLOW_TRUSTED_HOST_EXECUTION=false`。
 
 在工作端运行 `uv run agentflow worker`，再回到控制端执行 `uv run agentflow workers`。状态为 `online` 表示连接成功。GitHub 权限和编码工具的登录状态还需在[真实环境中验证](docs/verification/m5-live-e2e.md)。
 

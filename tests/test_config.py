@@ -117,7 +117,6 @@ def test_worker_settings_do_not_require_control_plane_secrets(monkeypatch, tmp_p
     )
 
     assert settings.worker_repo_workspace_limit == 2
-    assert settings.trusted_host_execution is False
     assert not hasattr(settings, "database_url")
 
     monkeypatch.setenv("AGENTFLOW_WORKER_REPO_WORKSPACE_LIMIT", "4")
@@ -137,24 +136,18 @@ def test_coding_idle_timeout_must_be_positive_and_finite(monkeypatch, backend, t
                        serve_ws_url="wss://control.example/connect")
 
 
-def test_worker_rejects_full_access_without_external_isolation() -> None:
-    with pytest.raises(ValidationError, match="execution isolation"):
-        WorkerSettings(
-            worker_id="worker-1",
-            worker_token=SecretStr("secret"),
-            serve_ws_url="wss://control.example/internal/workers/connect",
-            trusted_host_execution=True,
-        )
-
-
-def test_full_access_worker_rejects_control_plane_environment() -> None:
+@pytest.mark.parametrize("authorization", [None, "true"])
+def test_worker_allows_execution_without_isolation_declaration(monkeypatch, authorization) -> None:
+    monkeypatch.delenv("AGENTFLOW_EXECUTION_ISOLATION", raising=False)
+    if authorization is None:
+        monkeypatch.delenv("AGENTFLOW_TRUSTED_HOST_EXECUTION", raising=False)
+    else:
+        monkeypatch.setenv("AGENTFLOW_TRUSTED_HOST_EXECUTION", authorization)
     settings = WorkerSettings(
-        worker_id="worker-1",
         worker_token=SecretStr("secret"),
         serve_ws_url="wss://control.example/internal/workers/connect",
-        trusted_host_execution=True,
-        execution_isolation="container",
     )
+    assert settings.trusted_host_execution is True
 
     with pytest.raises(RuntimeError, match="control-plane secrets"):
         validate_worker_environment(

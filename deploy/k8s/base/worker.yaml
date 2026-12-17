@@ -56,8 +56,6 @@ spec:
           value: '["codex"]'
         - name: AGENTFLOW_AMP_RUN_TIMEOUT_SECONDS
           value: '1200'
-        - name: AGENTFLOW_EXECUTION_ISOLATION
-          value: container
         - name: AGENTFLOW_TRUSTED_HOST_EXECUTION
           value: 'true'
         - name: SSL_CERT_FILE

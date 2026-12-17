@@ -1,5 +1,9 @@
 # 当前版本部署与重启
 
+## 检查 Worker 执行权限
+
+升级前检查各实例的 `worker.env`。省略 `AGENTFLOW_TRUSTED_HOST_EXECUTION` 时，旧版禁止执行，新版默认允许编码工具以 Worker 账号的权限执行命令。仅验证连接的实例应先设置 `AGENTFLOW_TRUSTED_HOST_EXECUTION=false`。执行任务的实例应先确认账号、容器或虚拟机已经隔离，且进程环境不含控制端凭据。新版忽略 `AGENTFLOW_EXECUTION_ISOLATION`，升级完成后可删除该项。
+
 ## 导入原有 worker
 
 已有协议 v53 的部署从环境变量映射切换时，先备份原配置与数据库。在能访问同一 PostgreSQL 库的控制端环境保留原 `AGENTFLOW_WORKER_TOKENS`，用**新版** CLI 运行：

@@ -238,6 +238,8 @@ async def test_local_mini_and_repo_free_worker_share_dispatch_and_results(
             async with asyncio.timeout(3):
                 while len([w for w in store.workers.list_workers() if w.inference is not None]) != 2:
                     await asyncio.sleep(.01)
+            # Embedded Bub shares the control process and must work with its database configured.
+            monkeypatch.setenv("AGENTFLOW_DATABASE_URL", store.database.database_url)
             with pytest.raises(InferencePending) as pending:
                 await caller.infer(local_task)
             local = store.jobs.get_job(pending.value.job_id)
@@ -296,12 +298,12 @@ async def test_inference_only_does_not_grant_full_host_access(monkeypatch):
     # Injecting a CLI into an embedded worker must not bypass its normal startup guards.
     monkeypatch.setenv("AGENTFLOW_DATABASE_URL", "postgresql://private")
     monkeypatch.setenv("AGENTFLOW_TRUSTED_HOST_EXECUTION", "true")
-    settings = WorkerSettings(worker_id="local", serve_ws_url=None, execute=False)
+    settings = WorkerSettings(worker_id="local", serve_ws_url=None, execute=False, trusted_host_execution=False)
     agent = CodexAgent(trusted_host=True)
     with pytest.raises(ValueError, match="requires trusted-host"):
         WorkerRuntime(settings, agent=agent)
     worker = WorkerRuntime(WorkerSettings(worker_id="local", serve_ws_url=None, execute=False,
-                                          trusted_host_execution=True, execution_isolation="container"), agent=agent)
+                                          trusted_host_execution=True), agent=agent)
     with pytest.raises(RuntimeError, match="control-plane secrets"):
         await worker.infer(request())
 
@@ -577,7 +579,7 @@ async def test_utility_model_settings_apply_to_worker_inference_independently_of
     def make_worker(worker_id: str, allowed: tuple[CodingBackend, ...], *, execute: bool = True) -> WorkerRuntime:
         runtime = WorkerRuntime(worker_settings(
             tmp_path / worker_id, worker_id=worker_id, execute=execute,
-            allowed_coding_agents=allowed, trusted_host_execution=True, execution_isolation="container",
+            allowed_coding_agents=allowed,
         ))
         runtime.initialize()
 

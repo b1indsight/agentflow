@@ -66,7 +66,6 @@ print(json.dumps({{'event':'result','result':{{'conversation_id':native,'status'
     monkeypatch.setenv("ANTIGRAVITY_APP_DATA_DIR", str(tmp_path / "data"))
     runtime = WorkerRuntime(WorkerSettings(
         worker_id="test", serve_ws_url=None, worker_root=tmp_path, allowed_coding_agents=("agy",),
-        trusted_host_execution=True, execution_isolation="dedicated-account",
     ))
     agent = runtime.coding_agent
     context = CodingExecutionContext(

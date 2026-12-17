@@ -35,8 +35,7 @@ class WorkerSettings(BaseSettings):
     codex_run_timeout_seconds: float = Field(default=1200.0, gt=0, allow_inf_nan=False)
     agy_run_timeout_seconds: float = Field(default=1200.0, gt=0, allow_inf_nan=False)
     amp_run_timeout_seconds: float = Field(default=1200.0, gt=0, allow_inf_nan=False)
-    trusted_host_execution: bool = False
-    execution_isolation: Literal["dedicated-account", "container", "vm"] | None = None
+    trusted_host_execution: bool = True
     allow_insecure_worker_ws: bool = False
     reconnect_min_backoff: float = Field(default=1.0, gt=0)
     reconnect_max_backoff: float = Field(default=30.0, gt=0)
@@ -60,15 +59,6 @@ class WorkerSettings(BaseSettings):
         if len(set(value)) != len(value):
             raise ValueError("duplicate allowed coding agent")
         return tuple(sorted(value))
-
-    @model_validator(mode="after")
-    def _require_full_access_isolation(self) -> WorkerSettings:
-        if self.trusted_host_execution and self.execution_isolation is None:
-            raise ValueError(
-                "trusted-host execution requires external execution isolation "
-                "(dedicated-account, container, or vm)"
-            )
-        return self
 
     @field_validator("worker_id")
     @classmethod
