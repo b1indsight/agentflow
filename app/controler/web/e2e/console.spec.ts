@@ -5799,6 +5799,7 @@ for (const width of [1440, 390]) {
       workers: [
         {
           worker_id: "worker-01",
+          name: "worker-01",
           coding_agent: "amp",
           allowed_coding_agents: ["amp", "codex"],
           default_coding_agent: "codex",

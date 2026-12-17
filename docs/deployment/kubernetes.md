@@ -19,8 +19,7 @@ CA bundle 应包含公共根证书和内部 CA，准备方法见 Docker 文档�
 
 模板只引用 Secret，不包含真实值。创建 namespace 后，在其下分别创建：
 
-- agentflow-serve-env：serve 专属 env 文件，含数据库 URL、App ID、Webhook secret、worker token
-  映射、allowlist/reviewers、Judge model/API key，以及可选独立 metrics token；
+- agentflow-serve-env：serve 专属 env 文件，含数据库 URL、App ID、Webhook secret、allowlist/reviewers、Judge model/API key，以及可选独立 metrics token；
   用户 API 启用时还需 Access issuer/audience/owner email，见 [单账号登录](access.md)。
 - agentflow-app-key：`app.pem`。
 - agentflow-worker-1-env：worker token、`CODEX_API_KEY`；若将该 worker 配为 Amp，可改用可选
@@ -31,7 +30,7 @@ CA bundle 应包含公共根证书和内部 CA，准备方法见 Docker 文档�
 
 使用 `kubectl -n agentflow create secret generic NAME --from-env-file=PRIVATE_FILE` 或
 `--from-file=KEY=PRIVATE_FILE`，避免把密钥正文写入 shell 历史；文件存私有目录并限制权限。
-worker ID 固定为 worker-1，需与 serve token 映射对应。模板不挂载 Kubernetes API token，
+首次部署在有数据库访问权的控制端运行 `agentflow worker-token --name worker-1`，把输出写入 `agentflow-worker-1-env` 的 `AGENTFLOW_WORKER_TOKEN`。已有部署先[导入原有 worker](../operations/upgrade.md#导入原有-worker)。资源名 worker-1 与登录 ID 相互独立。模板不挂载 Kubernetes API token，
 worker 也没有 App/DB/Cloudflare Secret。基础 NetworkPolicy 禁止 worker 访问控制面 HTTP
 端口，只允许 WSS、DNS 和公网 HTTPS/SSH；使用私有模型代理/仓库时显式补充目的地规则。
 它不是域名级模型执行隔离，实际策略行为须在目标 CNI 验证。
@@ -84,7 +83,7 @@ worker readiness 检查本进程注册状态及
 
 PVC Pending 时检查指定 StorageClass 和 CSI 的 RWOP 支持，不要降级 accessMode 或改成
 emptyDir。每个 worker 一个独立 StatefulSet、token 和 PVC；新增 worker 需复制并重命名实例，
-同步 serve 的 token 映射和 NetworkPolicy 的 worker selector，不将单实例 replicas 改成 2。
+单独签发 token 并同步 NetworkPolicy 的 worker selector，不将单实例 replicas 改成 2。
 若使用 NodeLocal DNS，需按实际 DNS 地址补充 egress，默认规则匹配 kube-system 的 kube-dns Pod。
 
 ## 可选 Cloudflare

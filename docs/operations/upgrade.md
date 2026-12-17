@@ -1,5 +1,19 @@
 # 当前版本部署与重启
 
+## 导入原有 worker
+
+已有协议 v53 的部署从环境变量映射切换时，先备份原配置与数据库。在能访问同一 PostgreSQL 库的控制端环境保留原 `AGENTFLOW_WORKER_TOKENS`，用**新版** CLI 运行：
+
+```sh
+agentflow worker-import
+```
+
+命令创建登录表并导入原 ID 与 token 摘要，名称默认沿用原 ID。重复导入相同映射不会改动记录。若已有 ID 或 token 对应另一台机器，整批导入回滚。核对原映射后再试。仅在导入成功后切换控制端。新版服务只查库，移除旧环境变量不会撤销已导入的凭据。
+
+旧版 v53 worker 继续使用原 ID、token 和目录。用 `agentflow workers` 核实原 ID 上线，再逐台升级 worker。新版 worker 需要握手响应头 `X-FlowTool-Worker-ID`，不能先连旧控制端。保留原工作区、任务绑定和 SQLite，不要为现有根目录重新签发 token。新安装直接[签发新身份](../deployment/README.md)。
+
+## 协议与数据库版本
+
 当前 serve 与 worker 使用[协议 v53](../../app/contracts/protocol/common.py#L13)。v52 与 v53 无法混用。每轮 agent 操作统一为编码 Job，会话归档 Job 通过 `worker.flow_archived` 接收执行回执。升级前先结清旧回执并归档所有 Flow，再一起升级控制端与 worker。控制端启动时为 Attempt 添加等待输入标志、更新控制台视图，并把待发归档通知迁入 `session_archive` Job，保留目标 worker 和会话 ID。[统一编码轮次](../plan/unify-coding-turns.md)
 
 worker 首次打开旧 SQLite 库时，在同一事务内把已确认的 v42 coding 和 revision 回执移到本地历史字段，保留原始回执、摘要和派发标识供核验。

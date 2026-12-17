@@ -35,7 +35,7 @@ from app.worker.execution.lifecycle import WorkerProtocolError
 from app.worker.runtime import _CONTROL_ENVIRONMENT_KEYS, WorkerRootLock, WorkerRuntime
 from app.worker.state.database import KeyValue
 from app.worker.workspace.vcs import _run
-from tests.fakes import QueueConnection, ScriptedConnection, StubExecutor
+from tests.fakes import QueueConnection, QueueSocket, ScriptedConnection, StubExecutor
 from tests.test_remote_e2e import remote_connection
 from tests.test_worker_session import _assignment
 from tests.test_workspace_dispatch import wait_until
@@ -90,7 +90,7 @@ async def test_embedded_worker_leaves_process_setup_to_the_host(tmp_path, caplog
     async def serve():
         runtime = WorkerRuntime(worker_settings(tmp_path, worker_id="embedded", worker_token="secret"))
         asyncio.get_running_loop().call_soon(runtime.stop)
-        await runtime.run()
+        await runtime.run(QueueSocket())
 
     await asyncio.to_thread(lambda: asyncio.run(serve()))
     assert kv_text(KeyValue(tmp_path, "worker/id")).strip() == "embedded"
@@ -486,7 +486,7 @@ async def test_runtime_keeps_root_locked_until_owned_process_cleanup_finishes(tm
         await runtime.workspaces.provision("owner/repo")
         inventory = runtime.workspaces.inventory()
         slot = next(item for item in inventory if item.repository == "owner/repo")
-        yield ScriptedConnection(_assignment(workspace=slot.workspace, generation=slot.generation))
+        yield ScriptedConnection(_assignment(workspace=slot.workspace, generation=slot.generation), worker_id="worker")
 
     monkeypatch.setattr("app.worker.runtime.connect", connect)
     runtime = WorkerRuntime(worker_settings(
@@ -548,24 +548,30 @@ async def test_runtime_keeps_root_locked_until_owned_process_cleanup_finishes(tm
 
 
 @pytest.mark.parametrize("execute", [True, False])
-async def test_standalone_restart_uses_stored_id_for_connection_and_registration(tmp_path, monkeypatch, execute):
-    # Only the initial start has an ID in its environment. Both network identities must survive restart.
+async def test_standalone_restart_checks_authenticated_id_before_registration(tmp_path, monkeypatch, execute):
+    # The controller authenticates the token before a new root can be bound.
     root = tmp_path / "named-root"
     monkeypatch.setenv("AGENTFLOW_WORKER_ROOT", str(root))
     monkeypatch.setenv("AGENTFLOW_WORKER_TOKEN", "example")
     monkeypatch.setenv("AGENTFLOW_SERVE_WS_URL", "wss://control.example/connect")
     monkeypatch.setenv("AGENTFLOW_EXECUTE", str(execute))
-    monkeypatch.setenv("AGENTFLOW_WORKER_ID", "stored-worker")
+    monkeypatch.delenv("AGENTFLOW_WORKER_ID", raising=False)
 
     @asynccontextmanager
     async def connect(url, *, additional_headers, **kwargs):
-        assert additional_headers["X-FlowTool-Worker-ID"] == "stored-worker"
+        assert additional_headers == {"Authorization": "Bearer example"}
         yield connection
 
     monkeypatch.setattr("app.worker.runtime.connect", connect)
+    # An old controller or a proxy dropping the header cannot authenticate the root.
+    connection = ScriptedConnection()
+    del connection.response.headers["X-FlowTool-Worker-ID"]
+    with pytest.raises(RuntimeError, match="missing or ambiguous"):
+        await WorkerRuntime(WorkerSettings(worker_id="explicit")).run()
+    assert KeyValue(root, "worker/id").get() is None
     for _ in range(2):
         worker = WorkerRuntime(WorkerSettings())
-        connection = ScriptedConnection(incoming=[registered()], hold=True)
+        connection = ScriptedConnection(incoming=[registered()], hold=True, worker_id="stored-worker")
         async with asyncio.timeout(3):
             running = asyncio.create_task(worker.run())
             try:
@@ -575,7 +581,10 @@ async def test_standalone_restart_uses_stored_id_for_connection_and_registration
             finally:
                 worker.stop()
                 await running
-        monkeypatch.delenv("AGENTFLOW_WORKER_ID", raising=False)
+    connection = ScriptedConnection(worker_id="other-worker")
+    with pytest.raises(RuntimeError, match="belongs to stored-worker"):
+        await WorkerRuntime(WorkerSettings()).run()
+    assert not connection.sent
     assert KeyValue(root, "worker/id").get() == "stored-worker"
 
 

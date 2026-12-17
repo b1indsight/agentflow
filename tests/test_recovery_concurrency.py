@@ -294,5 +294,5 @@ def test_recovery_limits_are_validated():
     with pytest.raises(ValidationError):
         ServerSettings(
             _env_file=None, database_url="postgresql://localhost/test",
-            worker_tokens={"worker": "secret"}, result_recovery_concurrency=0,
+            result_recovery_concurrency=0,
         )

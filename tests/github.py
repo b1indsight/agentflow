@@ -301,7 +301,6 @@ def github_settings(tmp_path: Path) -> ServerSettings:
     key.write_text("test-private-key")
     return ServerSettings(
         database_url="postgresql://localhost/agentflow",
-        worker_tokens={"worker-1": SecretStr("secret")},
         github_app_id=123, github_private_key_path=key,
     )
 

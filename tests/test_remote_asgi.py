@@ -1,8 +1,13 @@
 from threading import Event
 from unittest.mock import AsyncMock
+from uuid import UUID
 
+import pytest
 from starlette.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
+from typer.testing import CliRunner
 
+from app.cli import app
 from app.contracts.protocol.common import (
     ExecutionIdentity,
     call_header,
@@ -39,8 +44,57 @@ from app.persistence.database import required
 from app.persistence.store import Store
 from tests.github import RecordingGitHub
 from tests.test_worker_handler import queued_coding as queued_coding  # noqa: PLC0414
-from tests.wire import worker_message
+from tests.wire import register_message, worker_message
 from tests.worker_fixtures import inventory
+
+
+def test_worker_token_signs_in_without_an_id(store: Store, server_runtime, monkeypatch) -> None:
+    monkeypatch.setenv("AGENTFLOW_DATABASE_URL", store.database.database_url)
+    runner = CliRunner()
+    url = "/internal/workers/connect"
+    with TestClient(create_app(server_runtime())) as client:
+        # Issuance after startup must work without reloading the controller's environment.
+        result = runner.invoke(app, ["worker-token", "--name", "  上海构建机  "])
+        assert result.exit_code == 0
+        token = result.stdout.strip()
+        worker_id = store.workers.authenticate_worker(token)
+        assert worker_id and UUID(worker_id).version == 4
+        assert not store.workers.list_workers()
+        headers = {"Authorization": f"Bearer {token}"}
+        for invalid in ({"Authorization": "Bearer invalid"}, {**headers, "X-FlowTool-Worker-ID": "other"}):
+            with pytest.raises(WebSocketDisconnect), client.websocket_connect(url, headers=invalid):
+                pytest.fail("invalid credentials accepted")
+        with client.websocket_connect(url, headers=headers) as socket:
+            assert socket.extra_headers is not None
+            assert dict(socket.extra_headers)[b"x-flowtool-worker-id"].decode() == worker_id
+            socket.send_text(register_message(worker_id).model_dump_json())
+            assert isinstance(parse_server_message(socket.receive_text()), Registered)
+            listing = runner.invoke(app, ["workers"])
+            assert listing.exit_code == 0 and worker_id in listing.stdout and "上海构建机" in listing.stdout
+            assert token not in listing.stdout
+        second = runner.invoke(app, ["worker-token", "--name", "上海构建机"])
+        assert store.workers.authenticate_worker(second.stdout.strip()) not in (None, worker_id)
+        unnamed = runner.invoke(app, ["worker-token"])
+        identity = store.workers.authenticate_worker(unnamed.stdout.strip())
+        assert identity and store.database.scalar(
+            "SELECT name FROM worker_identities WHERE worker_id=%s", (identity,),
+        ) == identity
+
+
+def test_worker_import_upgrades_existing_database_atomically(store: Store, monkeypatch) -> None:
+    store.database.exec("DROP TABLE worker_identities")
+    monkeypatch.setenv("AGENTFLOW_DATABASE_URL", store.database.database_url)
+    monkeypatch.setenv("AGENTFLOW_WORKER_TOKENS", '{"worker-1":"old-token"}')
+    runner = CliRunner()
+    for _ in range(2):
+        result = runner.invoke(app, ["worker-import"])
+        assert result.exit_code == 0 and "old-token" not in result.output
+    for conflict in ('"worker-1":"new-token"', '"another":"old-token"'):
+        monkeypatch.setenv("AGENTFLOW_WORKER_TOKENS", '{"worker-2":"second-token",' + conflict + '}')
+        result = runner.invoke(app, ["worker-import"])
+        assert result.exit_code == 1 and "conflicts" in result.output
+        assert store.workers.authenticate_worker("second-token") is None
+        assert store.workers.authenticate_worker("old-token") == "worker-1"
 
 
 def test_real_asgi_websocket_completes_a_postgresql_job(
@@ -55,6 +109,7 @@ def test_real_asgi_websocket_completes_a_postgresql_job(
 
     monkeypatch.setattr(ServerRuntime, "serve_worker_session", handle_until_disconnected)
     flow, job = queued_coding
+    store.workers.import_credentials({"worker-1": "worker-secret"})
     github = RecordingGitHub()
     monkeypatch.setattr(RecordingGitHub, "fetch_installations", AsyncMock(return_value=Batch()))
     runtime = server_runtime(github=github)

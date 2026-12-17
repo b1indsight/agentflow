@@ -133,6 +133,7 @@ export async function workerAgentSettings(
       (w) =>
         w &&
         typeof w.worker_id === "string" &&
+        typeof w.name === "string" &&
         codingAgents.includes(w.coding_agent) &&
         (w.default_coding_agent === null ||
           codingAgents.includes(w.default_coding_agent)) &&

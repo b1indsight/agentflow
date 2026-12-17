@@ -9,6 +9,8 @@ from typing import Any
 
 from fastapi import WebSocketDisconnect
 from pydantic import BaseModel
+from websockets.datastructures import Headers
+from websockets.http11 import Response
 
 from app.contracts.protocol.execution import (
     AcceptResultRequest,
@@ -77,7 +79,7 @@ class Socket:
         for item in incoming:
             self.incoming.put_nowait(item if isinstance(item, Exception) else _frame(item))
 
-    async def accept(self) -> None: self.accepted = True
+    async def accept(self, *, headers: list[tuple[bytes, bytes]]) -> None: self.accepted = True
     async def send_raw(self, raw: str) -> None: await self.sent.put(raw)
     async def close(self, code: int = 1000) -> None:
         self.closed = code
@@ -224,7 +226,7 @@ class ScriptedSocket(_ScriptedPeer):
             asyncio.Event(), asyncio.Event(), asyncio.Event(),
         )
 
-    async def accept(self) -> None: self.accepted = True
+    async def accept(self, *, headers: list[tuple[bytes, bytes]]) -> None: self.accepted = True
     def sent_messages(self) -> list[ServerMessageUnion]: return list(self.messages_sent)
     def registered_message(self) -> Registered:
         return next(m for m in self.messages_sent if isinstance(m, Registered))
@@ -270,9 +272,10 @@ class ScriptedConnection(_ScriptedPeer):
 
     def __init__(
         self, work: AssignmentArguments | None = None, *, epoch: str = "epoch-1",
-        auto_accept_tool: DeliveryReceipt | None = None, **peer: Any,
+        auto_accept_tool: DeliveryReceipt | None = None, worker_id: str = "worker-1", **peer: Any,
     ) -> None:
         super().__init__(**peer)
+        self.response = Response(101, "Switching Protocols", Headers({"X-FlowTool-Worker-ID": worker_id}))
         self.work, self.epoch = work or wire.assignment_args(), epoch
         self.result_ready, self.tool_ready, self.stop_ready = (
             asyncio.Event(), asyncio.Event(), asyncio.Event(),

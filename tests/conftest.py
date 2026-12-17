@@ -144,7 +144,6 @@ async def server_runtime(store: Store, monkeypatch: pytest.MonkeyPatch):
         values = {
             "_env_file": None,
             "database_url": store.database.database_url,
-            "worker_tokens": {"worker-1": "worker-secret"},
             "worker_poll_interval": 0.01,
             **(settings or {}),
         }

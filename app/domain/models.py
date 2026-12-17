@@ -345,6 +345,7 @@ class WorkerRecord(BaseModel):
 
 
 class WorkerView(BaseModel):
+    name: str
     draining: bool = False
     worker_id: str
     status: WorkerStatus

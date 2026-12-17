@@ -33,7 +33,7 @@ chmod 600 .env
 如果本机没有 PostgreSQL，可以用 `docker compose up -d postgres` 启动开发数据库。[示例配置](env.example)中的连接串与该数据库匹配。
 
 1. 按 [GitHub App 接入指南](docs/architecture/github-app.md#a2-注册与最小权限)把 App 安装到测试仓库，配置权限、事件订阅和指向控制端 `/webhook` 的 HTTPS 地址。
-2. 在 `.env` 中填写数据库连接、App ID、私钥路径和 Webhook 密钥。设置允许触发任务的用户和评审人，并为每个 Worker 分配独立的 ID 和随机令牌。部署时请替换示例凭据。
+2. 在 `.env` 中填写数据库连接、App ID、私钥路径和 Webhook 密钥。设置允许触发任务的用户和评审人。部署时请替换示例凭据。
 3. 如果要使用控制台，按 [Cloudflare Access 指南](docs/deployment/access.md)为 `/console/` 和同源 `/api/` 配置同一个所有者账号。本地访问控制台也需要身份验证。
 
 ### 2. 启动服务
@@ -49,9 +49,17 @@ AGENTFLOW_HOST=127.0.0.1 uv run agentflow serve
 
 > **请隔离 Worker。** 编码工具有权执行本机命令。使用专用系统账号、容器或虚拟机，确保 Worker 无法读取控制端的 `.env`、数据库凭据和 GitHub App 私钥。
 
+在控制端为每个新 Worker 签发一次令牌，妥善保存只显示一次的输出。
+
+```bash
+uv run agentflow worker-token --name worker-1
+```
+
+控制端自动生成 UUID 作为 Worker ID。省略 `--name` 时，显示名默认为该 UUID。升级已有部署时，请先[导入旧凭据](docs/operations/upgrade.md#导入原有-worker)，保留原来的 ID、令牌和工作目录。
+
 在 Worker 的独立源码目录执行 `uv sync --locked`。准备 Git、GitHub CLI（`gh`）和目标项目的工具链，安装并认证所选编码工具。默认使用 Codex，其他后端可通过 `AGENTFLOW_ALLOWED_CODING_AGENTS` 启用。
 
-按[部署指南](docs/deployment/README.md#2-启动-serve-和-worker)将 Worker 的 ID、令牌、WebSocket 地址、工作目录和执行隔离选项加载到进程环境中。Worker 不会自动读取 `.env`。
+按[部署指南](docs/deployment/README.md#2-启动-serve-和-worker)将令牌设为 `AGENTFLOW_WORKER_TOKEN`，并在进程环境中配置 WebSocket 地址、固定的工作目录和执行隔离选项。Worker 不会自动读取 `.env`。
 
 在工作端运行 `uv run agentflow worker`，再回到控制端执行 `uv run agentflow workers`。状态为 `online` 表示连接成功。GitHub 权限和编码工具的登录状态还需在[真实环境中验证](docs/verification/m5-live-e2e.md)。
 

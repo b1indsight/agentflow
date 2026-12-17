@@ -8,6 +8,8 @@
 
 ## Unreleased
 
+- 控制端新增 `agentflow worker-token [--name NAME]`。新 worker 凭 token 登录，自动取得 UUID。已有 v53 部署先用新版 CLI [导入旧凭据](docs/operations/upgrade.md#导入原有-worker)，再依次升级控制端和 worker。服务端不再读取 `AGENTFLOW_WORKER_TOKENS`。
+
 - [GitHub App 安装获批](docs/deployment/README.md#4-验证-github-接入)后，可用 Git 或 jj 推送工作流变更。
 
 - 控制台浏览器回归测试复用接口模拟、会话分页、控件定位和布局检查，保留原有场景与截图。详见[测试整理记录](docs/plan/console-e2e-reuse.md)。

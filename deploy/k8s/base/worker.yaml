@@ -38,8 +38,6 @@ spec:
         - secretRef:
             name: agentflow-worker-1-env
         env:
-        - name: AGENTFLOW_WORKER_ID
-          value: worker-1
         - name: AGENTFLOW_WORKER_ROOT
           value: /var/lib/agentflow
         - name: HOME

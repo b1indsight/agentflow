@@ -65,7 +65,6 @@ class ImageCommands:
         self.env = dict(
             os.environ,
             AGENTFLOW_DATABASE_URL=store.database_url if store else "unused",
-            AGENTFLOW_WORKER_TOKENS='{"test":"test-token"}',
         )
 
     def pod(self):
@@ -364,7 +363,6 @@ def test_snapshot_across_updater_versions(store, monkeypatch):
 
     monkeypatch.delattr("app.persistence.database.required")
     monkeypatch.setenv("AGENTFLOW_DATABASE_URL", store.database_url)
-    monkeypatch.setenv("AGENTFLOW_WORKER_TOKENS", '{"test":"test-token"}')
     snapshot = runpy.run_path(str(TOOLS / "column-check.py"))["snapshot"]()
     assert required(snapshot["columns"])
 

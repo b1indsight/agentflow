@@ -54,6 +54,7 @@ from tests.wire import (
 from tests.worker_fixtures import (
     managed_tasks,
     recovery_registration,
+    serve_socket,
     server_callbacks,
 )
 from tests.workspace_fixtures import report_settled
@@ -225,9 +226,7 @@ async def test_gateway_never_acknowledges_an_uncommitted_result(
         raise ResultPending("GitHub outcome requires reconciliation")
 
     monkeypatch.setattr(handler.results, "_apply", unfinished)
-    await serve_worker(
-        socket, serve=handler.serve_worker_session, worker_tokens={"worker-1": "worker-secret"}
-    )
+    await serve_socket(handler, socket, worker_id="worker-1")
     persisted = required(store.jobs.get_job(queued_coding[1].id))
     assert persisted.result_payload is not None and persisted.result_received_at is not None
     assert persisted.result_applied_at is None
@@ -240,7 +239,7 @@ async def test_gateway_rejects_bad_credentials_before_accepting(monkeypatch):
     receive = AsyncMock(side_effect=AssertionError("unauthenticated socket must not be read"))
     monkeypatch.setattr(socket, "receive_text", receive)
     serve = AsyncMock()
-    await serve_worker(socket, serve=serve, worker_tokens={"worker-1": "worker-secret"})
+    await serve_worker(socket, serve=serve, authenticate={"worker-secret": "worker-1"}.get)
     assert not socket.accepted and socket.closed == 1008
     receive.assert_not_awaited()
     serve.assert_not_awaited()
@@ -253,16 +252,15 @@ async def test_disconnected_predecessor_does_not_reject_replacement(store, serve
 
     handler = server_runtime()
     peers = handler.gateway
-    tokens = {"worker-1": "worker-secret"}
     first = ScriptedSocket(wait_forever=True, on_close=fail_close)
     second = ScriptedSocket(wait_forever=True)
     async with managed_tasks(
-        serve_worker(first, serve=handler.serve_worker_session, worker_tokens=tokens)
+        serve_socket(handler, first, worker_id="worker-1")
     ) as tasks:
         await asyncio.wait_for(first.registered.wait(), 2)
         previous = peers.get("worker-1")
         assert previous is not None
-        tasks.spawn(serve_worker(second, serve=handler.serve_worker_session, worker_tokens=tokens))
+        tasks.spawn(serve_socket(handler, second, worker_id="worker-1"))
         await asyncio.wait_for(tasks[0], 2)
         await asyncio.wait_for(second.registered.wait(), 2)
         current = peers.get("worker-1")
@@ -284,7 +282,6 @@ async def test_overlapping_replacements_do_not_republish_old_route(store, server
     handler = server_runtime()
     gateway = handler.gateway
     broker = ConversationBroker(gateway)
-    tokens = {"worker-1": "worker-secret"}
     first = Socket(incoming=[register_message()], on_close=slow_close)
     second = Socket(incoming=[register_message()])
     third = Socket(incoming=[register_message()])
@@ -306,17 +303,17 @@ async def test_overlapping_replacements_do_not_republish_old_route(store, server
 
     try:
         async with managed_tasks(
-            serve_worker(first, serve=handler.serve_worker_session, worker_tokens=tokens)
+            serve_socket(handler, first, worker_id="worker-1")
         ) as tasks:
             assert isinstance(await next_business(first), Registered)
             query = asyncio.create_task(broker.query("worker-1", HistoryQuery(session_id=SESSION)))
             await next_business(first)
-            tasks.spawn(serve_worker(second, serve=handler.serve_worker_session, worker_tokens=tokens))
+            tasks.spawn(serve_socket(handler, second, worker_id="worker-1"))
             await asyncio.wait_for(closing.wait(), 2)
             with pytest.raises(ConversationFailure, match="worker_unavailable"):
                 await asyncio.wait_for(query, 2)
             only_receipt_acks(second)
-            tasks.spawn(serve_worker(third, serve=handler.serve_worker_session, worker_tokens=tokens))
+            tasks.spawn(serve_socket(handler, third, worker_id="worker-1"))
             reg = await next_business(third)
             assert isinstance(reg, Registered)
             newest = gateway.get("worker-1")
@@ -343,11 +340,7 @@ async def test_gateway_disconnect_policy(
             args, epoch = sock.assignment()
             yield worker_message(started_item(args.job_id, args.assignment_token), epoch=epoch)
 
-    await serve_worker(
-        ScriptedSocket(script=script),
-        serve=server_runtime().serve_worker_session,
-        worker_tokens={"worker-1": "worker-secret"},
-    )
+    await serve_socket(server_runtime(), ScriptedSocket(script=script), worker_id="worker-1")
     job = required(store.jobs.get_job(queued_coding[1].id))
     assert job.state is JobState.RUNNING and job.result_received_at is None
     assert (job.started_at is not None) == disconnect_after_start
@@ -376,9 +369,7 @@ async def test_gateway_resumes_started_assignment_under_a_new_epoch(store, serve
         yield heartbeat_message(sock.registered_epoch(), job.id, job.assignment_token)
 
     socket = ScriptedSocket(worker_id="worker-a", registration=registration, script=script)
-    await serve_worker(
-        socket, serve=server_runtime().serve_worker_session, worker_tokens={"worker-a": "worker-secret"}
-    )
+    await serve_socket(server_runtime(), socket, worker_id="worker-a")
     resumed = socket.registered_message()
     assert len(resumed.recoveries) == 1 and resumed.recoveries[0].action == "resume"
     worker, = store.workers.list_workers()
@@ -405,7 +396,7 @@ async def test_gateway_resumes_started_assignment_under_a_new_epoch(store, serve
 )
 async def test_transport_checks_actual_first_message_before_session_dispatch(first, code):
     socket, serve = ScriptedSocket(incoming=[first]), AsyncMock()
-    await serve_worker(socket, worker_tokens={"worker-1": "worker-secret"}, serve=serve)
+    await serve_worker(socket, authenticate={"worker-secret": "worker-1"}.get, serve=serve)
     serve.assert_not_called()
     assert socket.accepted and socket.closed == 1008 and len(socket.sent) == 1
     error = parse_server_message(socket.sent[0])
@@ -447,9 +438,7 @@ async def test_handler_cleanup_joins_communication_before_presence_and_propagate
         peers.seal()
     try:
         async with managed_tasks(
-            serve_worker(
-                socket, worker_tokens={"worker-1": "worker-secret"}, serve=handler.serve_worker_session
-            )
+            serve_socket(handler, socket, worker_id="worker-1")
         ) as (running,):
             if failure != "sealed":
                 await asyncio.wait_for(socket.registered.wait(), 2)
@@ -557,9 +546,7 @@ async def test_control_and_payload_keep_order_and_trailing_acceptance(
             yield worker_message(started, terminal, accept, epoch=epoch)
 
     socket = ScriptedSocket(script=script)
-    await serve_worker(
-        socket, serve=server_runtime().serve_worker_session, worker_tokens={"worker-1": "worker-secret"}
-    )
+    await serve_socket(server_runtime(), socket, worker_id="worker-1")
     responses = [item for item in socket.sent_items() if isinstance(item, AcceptResultResponse)]
     job = required(store.jobs.get_job(queued_coding[1].id))
     if batch in {"reversed", "wrong_epoch"}:
@@ -619,9 +606,7 @@ async def test_terminal_waits_for_actual_acceptance_write_before_retiring_assign
         return state
 
     monkeypatch.setattr(handler.results, "_apply", commit)
-    await serve_worker(
-        socket, serve=handler.serve_worker_session, worker_tokens={"worker-1": "worker-secret"}
-    )
+    await serve_socket(handler, socket, worker_id="worker-1")
     job = required(store.jobs.get_job(queued_coding[1].id))
     assert job.result_applied_at is not None
     assert ((job.id, job.assignment_token) not in callbacks[0].dispatch.executions) == (
@@ -652,9 +637,7 @@ async def test_result_identities_and_durable_inbox_are_required(
         yield worker_message(*([accept] if defect == "missing" else [terminal, accept]), epoch=epoch)
 
     socket = ScriptedSocket(script=script)
-    await serve_worker(
-        socket, serve=server_runtime().serve_worker_session, worker_tokens={"worker-1": "worker-secret"}
-    )
+    await serve_socket(server_runtime(), socket, worker_id="worker-1")
     assert socket.closed == 1008
     assert not any(isinstance(item, AcceptResultResponse) for item in socket.sent_items())
     job = required(store.jobs.get_job(queued_coding[1].id))
@@ -710,9 +693,7 @@ async def test_registration_only_answers_actual_committed_acceptance(
     handler = server_runtime()
     socket = ScriptedSocket(worker_id="worker-a", registration=initial, script=script, on_send=on_send)
     monkeypatch.setattr(handler.results, "_apply", pending)
-    await serve_worker(
-        socket, serve=handler.serve_worker_session, worker_tokens={"worker-a": "worker-secret"}
-    )
+    await serve_socket(handler, socket, worker_id="worker-a")
     responses = [item for item in socket.sent_items() if isinstance(item, AcceptResultResponse)]
     assert len(responses) == int(committed and with_accept)
     if responses:
@@ -757,9 +738,7 @@ async def test_duplicate_prior_job_result_does_not_retire_current_assignment(
         yield worker_message(old_t, old_a, new_t, new_a, epoch=epoch)
 
     socket = ScriptedSocket(worker_id="worker-a", registration=registration, script=script)
-    await serve_worker(
-        socket, serve=server_runtime().serve_worker_session, worker_tokens={"worker-a": "worker-secret"}
-    )
+    await serve_socket(server_runtime(), socket, worker_id="worker-a")
     responses = [item for item in socket.sent_items() if isinstance(item, AcceptResultResponse)]
     assert [item.result.job_id for item in responses] == [previous.id, following.id]
     assert required(store.jobs.get_job(following.id)).result_applied_at is not None
@@ -884,9 +863,7 @@ async def test_recovery_rejection_is_correlated_to_register_before_registered(
         ),
     )
     socket = ScriptedSocket(worker_id="worker-a", incoming=[initial])
-    await serve_worker(
-        socket, serve=server_runtime().serve_worker_session, worker_tokens={"worker-a": "worker-secret"}
-    )
+    await serve_socket(server_runtime(), socket, worker_id="worker-a")
     business = [message for message in socket.sent_messages() if message.control or message.payload]
     rejected = business[0].payload[0]
     assert isinstance(rejected, RecoveryRejected)

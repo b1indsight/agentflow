@@ -1,5 +1,7 @@
 # 跟着一项任务使用 AgentFlow
 
+首次连接时，在控制端运行 `agentflow worker-token --name 上海构建机`。在一台配置好[连接地址和独立空目录](../deployment/README.md)的 worker 上，把输出作为 `AGENTFLOW_WORKER_TOKEN` 注入进程，运行 `agentflow worker`。在控制端运行 `agentflow workers`，确认名称、UUID 和 online 状态。省略名称时显示 UUID。无效 token 不会绑定目录。重启时使用原目录和 token，同名新 token 会因 ID 不符而被拒绝。[签发与登录测试](../../tests/test_remote_asgi.py#L51-L81) · [重启与目录校验](../../tests/test_worker_runtime.py#L547-L585)
+
 选一个你有权限操作的测试仓库，准备好已连接的 worker。如果是第一次部署，先完成[快速开始](../../README.md#快速开始)。下面用「给导出功能加日期选项」作为例子；不需要了解内部类名，也可以判断每一步有没有成功。
 
 1. [提出需求，拿到 PR 或待办问题](first-delivery.md)。从 Issue 或控制台开始，观察为什么同样显示等待审核，有时却没有 PR。

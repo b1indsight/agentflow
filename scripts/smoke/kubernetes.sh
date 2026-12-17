@@ -37,10 +37,13 @@ with closing(sqlite3.connect((root / 'worker.sqlite3').as_uri() + '?mode=ro', ur
 print(f'{count} Flow journals validated; active recovery not tested')
 PY
 if [ "${AGENTFLOW_K8S_RECREATE_IDLE_WORKER:-no}" = yes ]; then
-  "${k[@]}" exec agentflow-serve-0 -c serve -- agentflow worker-drain worker-1
-  "${k[@]}" exec agentflow-serve-0 -c serve -- agentflow workers | awk '
+  worker_id=$("${k[@]}" exec agentflow-worker-1-0 -- python -c \
+    "from pathlib import Path; from app.worker.state.database import KeyValue, WORKER_ID; print(KeyValue(Path('/var/lib/agentflow'), WORKER_ID).get() or '')")
+  test -n "$worker_id"
+  "${k[@]}" exec agentflow-serve-0 -c serve -- agentflow worker-drain "$worker_id"
+  "${k[@]}" exec agentflow-serve-0 -c serve -- agentflow workers | awk -v id="$worker_id" '
     /^[^[:space:]]/ {
-      selected = ($1 == "worker-1")
+      selected = ($1 == id)
       if (selected) { found++; if ($2 != "online" || $3 != "True") bad = 1 }
       next
     }
@@ -55,7 +58,7 @@ if [ "${AGENTFLOW_K8S_RECREATE_IDLE_WORKER:-no}" = yes ]; then
   "${k[@]}" wait --for=create pod/agentflow-worker-1-0 --timeout=90s
   "${k[@]}" wait --for=condition=ready pod/agentflow-worker-1-0 --timeout=300s
   "${k[@]}" exec agentflow-worker-1-0 -- test -f /var/lib/agentflow/.k8s-smoke
-  "${k[@]}" exec agentflow-serve-0 -c serve -- agentflow worker-drain worker-1 --undo
+  "${k[@]}" exec agentflow-serve-0 -c serve -- agentflow worker-drain "$worker_id" --undo
 fi
 "$kubectl_bin" --context "$KUBE_CONTEXT" version -o json
 "$kubectl_bin" --context "$KUBE_CONTEXT" get storageclass "$AGENTFLOW_K8S_STORAGE_CLASS" -o jsonpath='{.provisioner}{"\n"}'

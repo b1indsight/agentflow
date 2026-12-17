@@ -41,7 +41,6 @@ chmod 600 .env
 | `AGENTFLOW_GITHUB_PRIVATE_KEY_PATH` | control 账号可读的私钥路径 |
 | `AGENTFLOW_GITHUB_WEBHOOK_SECRET` | 与 GitHub App 设置相同的随机 secret |
 | `AGENTFLOW_ALLOWLIST` / `AGENTFLOW_REVIEWERS` | 可触发用户 / 请求 review 的用户 |
-| `AGENTFLOW_WORKER_TOKENS` | 例如 `{"worker-1":"替换为随机token"}`，与 worker 一致 |
 | `AGENTFLOW_HOST` / `AGENTFLOW_PORT` | 本文使用 `127.0.0.1` / `8000` |
 
 Bot login 自动取自当前 App 的 `slug[bot]`，无需手工配置；旧 `.env` 中的
@@ -118,7 +117,9 @@ curl --fail http://127.0.0.1:8000/healthz
 uv run agentflow workers
 ```
 
-预期 health 返回 `{"status":"ok"}`；此时 worker 列表可能为空。
+预期 health 返回 `{"status":"ok"}`；此时 worker 列表可能为空。已有部署先[导入原有 worker](../operations/upgrade.md#导入原有-worker)。
+
+在控制端为每个新实例单独运行一次 `uv run agentflow worker-token --name worker-1`。标准输出只有一次可见的 token，直接存入该实例的私有配置。省略 `--name` 时以自动生成的 UUID 为显示名。名称可重复，每次签发都会生成新身份，不能用同名签发来恢复原机器。登录记录即时生效，连接注册后才会出现在 `agentflow workers` 中。
 
 为 worker 使用专用 OS 账号及独立应用检出目录，执行 `uv sync --locked`。确保该账号不能读取
 control 的 `.env`、App 私钥和隧道凭据。仅换终端或更换 repo 目录不等同于账号隔离。
@@ -128,8 +129,7 @@ Codex、Amp 和 agy 都按 `FULL_ACCESS` 执行；路径与 TCP 策略只能独�
 文件仅包含 shell 变量赋值，权限设置为 `600`；替换 token、模型和 API key 占位符：
 
 ```bash
-AGENTFLOW_WORKER_ID=worker-1
-AGENTFLOW_WORKER_TOKEN='替换为serve登记的token'
+AGENTFLOW_WORKER_TOKEN='替换为本实例的token'
 AGENTFLOW_SERVE_WS_URL=ws://127.0.0.1:8000/internal/workers/connect
 AGENTFLOW_ALLOW_INSECURE_WORKER_WS=true
 AGENTFLOW_WORKER_ROOT=~/.agentflow/workers/worker-1
@@ -143,9 +143,9 @@ AGENTFLOW_AMP_RUN_TIMEOUT_SECONDS=1200
 AGENTFLOW_CODEX_RUN_TIMEOUT_SECONDS=1200
 ```
 
-独立 worker 首次启动时，用控制端为该 token 配置的 `AGENTFLOW_WORKER_ID` 初始化身份。以后使用同一 `AGENTFLOW_WORKER_ROOT` 启动，省略 ID 即从 `worker.sqlite3` 的 `worker/id` 读取；显式提供 ID 时须与保存值一致。token 和服务地址仍由启动配置提供。
+控制端验证 token 后通过 WebSocket 握手响应头 `X-FlowTool-Worker-ID` 返回身份，反向代理必须透传此头。worker 首次连接时将 ID 保存到 `worker.sqlite3` 的 `worker/id`。重连时它必须与服务端返回值及可选的 `AGENTFLOW_WORKER_ID` 一致。若不一致，请核对凭据、控制端地址和挂载目录，保留原有记录。
 
-同机运行多个 worker 时，为每个实例指定独立的 `AGENTFLOW_WORKER_ROOT`，并在首次启动时提供各自的 ID 和 token。省略 `AGENTFLOW_WORKER_ROOT` 时，每次启动都会生成新的 `~/.agentflow/workers/<UUID>` 目录。重启时要复用原有身份、库存和执行记录，请将 `AGENTFLOW_WORKER_ROOT` 设为原目录。
+同机运行多个 worker 时，为每个实例指定独立的 `AGENTFLOW_WORKER_ROOT`，并提供各自的 token。省略 `AGENTFLOW_WORKER_ROOT` 时，每次启动都会生成新的 `~/.agentflow/workers/<UUID>` 目录。重启时要复用原有身份、库存和执行记录，请将 `AGENTFLOW_WORKER_ROOT` 设为原目录。
 
 首次升级到按 Attempt 选择编码 Agent 的版本前，先结清并归档所有 Flow，停止旧控制端写入，再更新控制端和 Worker。旧 Attempt 不回填编码 Agent，历史显示「未记录」；重新开工会创建新 Attempt。
 
@@ -222,7 +222,7 @@ worker 不自动读取 `.env`，上述加载仅针对 worker 私有文件。回�
 `uv run agentflow workers`，确认 `worker-1` 在线。保留 worker root、journal 和会话数据，
 不要为重启临时更换 identity/root。启动注册成功尚不代表真实编码闭环已通过。
 
-只做本机连接验证时，保留 ID、token、loopback WS 地址及明文 WS 开关，不启用 `AGENTFLOW_TRUSTED_HOST_EXECUTION`。需要调整断线重连时，在 Worker 环境设置 `AGENTFLOW_RECONNECT_MIN_BACKOFF`、`AGENTFLOW_RECONNECT_MAX_BACKOFF` 和 `AGENTFLOW_RECONNECT_JITTER`；服务端的心跳、租约与恢复宽限期则在 [control 配置](../../env.example)中设置。
+只做本机连接验证时，保留 token、loopback WS 地址及明文 WS 开关，不启用 `AGENTFLOW_TRUSTED_HOST_EXECUTION`。需要调整断线重连时，在 Worker 环境设置 `AGENTFLOW_RECONNECT_MIN_BACKOFF`、`AGENTFLOW_RECONNECT_MAX_BACKOFF` 和 `AGENTFLOW_RECONNECT_JITTER`；服务端的心跳、租约与恢复宽限期则在 [control 配置](../../env.example)中设置。
 
 正式 uv Git 安装的 Worker 使用原安装入口 `agentflow worker --update`，自动查询最新版、
 原地更新并核验后退出。操作者先停共享安装的全部 Worker，成功后按原方式重启；
@@ -387,7 +387,7 @@ curl -i https://hooks.example.com/docs
 | 隧道返回 origin 错误 | 本机 `/healthz`、serve 监听地址与端口 |
 | webhook 返回 401 | GitHub App 与 serve 的 webhook secret 是否一致 |
 | webhook 返回 404 | hostname、精确 `/webhook` 路径和配置匹配顺序 |
-| worker 不在线 | identity/token、连接地址，以及是否错误继承了 control secret |
+| worker 不在线 | token、握手响应头、连接地址，以及是否错误继承了 control secret |
 | 仓库缺少 AgentFlow 标签 | App 授权范围、Issues write 权限、是否暂停/归档；日志 `repository labels pending` / `inventory deferred` 的 kind、status、request ID；修复后等待重试 |
 | delivery 成功但没有 Flow | allowlist、触发事件/标签、App 安装仓库及 serve 日志 |
 | CodingAgent/Judge 失败 | worker 的工具链、独立认证、模型配置及 Flow 错误记录 |

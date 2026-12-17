@@ -164,7 +164,6 @@ def test_admin_cli_creates_only_valid_task_inputs(store, monkeypatch, source):
     from app.github import Installation
 
     monkeypatch.setenv("AGENTFLOW_DATABASE_URL", store.database.database_url)
-    monkeypatch.setenv("AGENTFLOW_WORKER_TOKENS", '{"worker":"test-token"}')
     monkeypatch.setattr(cli.github, "GitHubApp", lambda settings: RecordingGitHub())
 
     # Exercise the shared Issue reader, including PR responses from the Issues endpoint.

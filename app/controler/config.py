@@ -75,7 +75,6 @@ class ServerSettings(BaseSettings):
         return normalized
 
     database_url: str
-    worker_tokens: dict[str, SecretStr]
 
     judge_model: str = ""
     judge_api_key: SecretStr | None = None
@@ -148,6 +147,18 @@ class ServerSettings(BaseSettings):
             raise ValueError("AGENTFLOW_DATABASE_URL is required")
         return value
 
+    @field_validator("github_private_key_path", mode="after")
+    @classmethod
+    def _expand_path(cls, value: Path) -> Path:
+        return value.expanduser()
+
+
+class WorkerImportSettings(BaseSettings):
+    """Read the legacy credential map only for the explicit import command."""
+
+    model_config = ServerSettings.model_config
+    worker_tokens: dict[str, SecretStr]
+
     @field_validator("worker_tokens")
     @classmethod
     def _validate_worker_tokens(
@@ -157,8 +168,8 @@ class ServerSettings(BaseSettings):
             raise ValueError("AGENTFLOW_WORKER_TOKENS must configure at least one worker")
         tokens: list[str] = []
         for worker_id, token in value.items():
-            if not worker_id.strip():
-                raise ValueError("worker ids in AGENTFLOW_WORKER_TOKENS cannot be empty")
+            if not worker_id.strip() or not worker_id.isascii() or not worker_id.isprintable():
+                raise ValueError("expected printable ASCII worker IDs in AGENTFLOW_WORKER_TOKENS")
             secret = token.get_secret_value()
             if not secret.strip():
                 raise ValueError("worker tokens in AGENTFLOW_WORKER_TOKENS cannot be empty")
@@ -166,8 +177,3 @@ class ServerSettings(BaseSettings):
         if len(tokens) != len(set(tokens)):
             raise ValueError("worker tokens in AGENTFLOW_WORKER_TOKENS must be unique")
         return value
-
-    @field_validator("github_private_key_path", mode="after")
-    @classmethod
-    def _expand_path(cls, value: Path) -> Path:
-        return value.expanduser()

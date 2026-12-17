@@ -34,6 +34,7 @@ from tests.worker_fixtures import run_worker
 @asynccontextmanager
 async def connected_files(server_runtime, root):
     runtime = server_runtime()
+    runtime.workers.import_credentials({"worker-1": "worker-secret"})
     frames = []
 
     class RecordingConnection(QueueConnection):
@@ -48,7 +49,7 @@ async def connected_files(server_runtime, root):
     ))
     worker.root_lock.acquire()
     server = asyncio.create_task(serve_worker(
-        QueueSocket(to_server, to_worker), worker_tokens=runtime.worker_tokens,
+        QueueSocket(to_server, to_worker), authenticate=runtime.workers.authenticate_worker,
         serve=runtime.serve_worker_session,
     ))
     client = asyncio.create_task(run_worker(worker, RecordingConnection(to_server, to_worker)))
