@@ -21,7 +21,7 @@ from tests.review_memory import review_context as context
 @pytest.fixture
 def judge_for():
     def make(*, timeout=60, **configuration):
-        settings = WorkerSettings(worker_id="test", serve_ws_url=None, execute=False)
+        settings = WorkerSettings(worker_id="test", serve_ws_url=None, execute=False, trusted_host_execution=False)
         worker = WorkerRuntime(settings, agent=BubCodingAgent(**configuration))
         return ReviewJudge(worker, timeout=timeout)
 

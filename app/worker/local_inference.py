@@ -71,7 +71,11 @@ async def serve_local_inference(serve: ServeSession, agent: CodingAgent) -> None
     host = Session[WorkerMessageUnion, ServerMessageUnion](
         host_transport, parse=parse_worker_input, make_ack=_server_ack, epoch=uuid4().hex,
     )
-    worker = WorkerRuntime(WorkerSettings(worker_id=LOCAL_BUB_WORKER_ID, serve_ws_url=None, execute=False), agent=agent)
+    # Bub shares the control process and must never enable native host execution.
+    settings = WorkerSettings(
+        worker_id=LOCAL_BUB_WORKER_ID, serve_ws_url=None, execute=False, trusted_host_execution=False,
+    )
+    worker = WorkerRuntime(settings, agent=agent)
 
     async def serve_host() -> None:
         try:

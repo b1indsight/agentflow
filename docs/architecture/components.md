@@ -49,6 +49,10 @@ Worker 根据持久 journal 停止执行，或用 `not_received` 确认未接单
 
 ## 工作端怎样选目录、工具和模型
 
+[Worker 配置](../../app/worker/config.py)默认允许原生工具执行。[运行时](../../app/worker/runtime.py)在授权开启时检查控制端凭据，并将授权值传给各适配器。显式关闭后，Worker 不上报原生推理能力，编码工具也会拒绝执行。控制端[内嵌的 Bub](../../app/worker/local_inference.py)始终关闭原生执行，只提供无工具推理。
+
+启动检查和编码工具的环境过滤共用[变量分类规则](../../app/worker/workspace/credentials.py)。分类时忽略大小写，逐个检查原始变量，避免大小写不同的同名空值掩盖凭据。编码工具只继承允许传入的变量，保留原名和原值，再按本轮任务注入专用凭据。
+
 工作端上报的是具体[工作区库存](../../app/worker/workspace/workspaces.py)。控制端在[领取事务](../../app/persistence/assignments.py)中保存 worker 身份、位置和该次绑定的代次。后续修订由原位置继续，另一项 Flow 则可以用同机其他位置。代次用于区分同一路径先后两位使用者：旧任务迟到的结果不能仅因目录名相同就被接纳。
 
 [执行器](../../app/worker/execution/executor.py)通过同一个[编码接口](../../app/worker/agents/base.py)启动或恢复 Codex、Amp、Agy。新会话使用本次任务指定的编码设置，恢复已有会话不会把后来的全局默认设置强加给它。共享 skill 由工作端后台同步，使用来源仓库单独的只读授权。`INITIAL` 阶段取当前来源最近成功发布的本地快照，固定该槽位的快照引用并立即链接不冲突的常驻项；随后同一工作区执行只读 `ASK` 准备作业（使用当前后端的工具模型设置，无推送凭据与 MCP），在同一回合内原地完成分支命名与可选 skill 选择并在本地建软链（已有分支且无可选 skill 时零模型调用短路）；`CODING` 阶段直接沿用已建好的链接，不再安装 skill 或调用选 skill 模型。同步时依据工作区链接、槽位固定引用和正在进行的安装回收旧版，至少保留一份快照，见[安装与回收逻辑](../../app/worker/workspace/skill.py)。

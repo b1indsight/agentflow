@@ -45,7 +45,7 @@ async def connected_files(server_runtime, root):
     to_worker, to_server = asyncio.Queue(), asyncio.Queue()
     worker = WorkerRuntime(WorkerSettings(
         worker_id="worker-1", worker_token=SecretStr("worker-secret"),
-        serve_ws_url="wss://unused", worker_root=root,
+        serve_ws_url="wss://unused", worker_root=root, trusted_host_execution=False,
     ))
     worker.root_lock.acquire()
     server = asyncio.create_task(serve_worker(

@@ -117,7 +117,6 @@ def test_worker_settings_do_not_require_control_plane_secrets(monkeypatch, tmp_p
     )
 
     assert settings.worker_repo_workspace_limit == 2
-    assert settings.trusted_host_execution is False
     assert not hasattr(settings, "database_url")
 
     monkeypatch.setenv("AGENTFLOW_WORKER_REPO_WORKSPACE_LIMIT", "4")
@@ -137,30 +136,43 @@ def test_coding_idle_timeout_must_be_positive_and_finite(monkeypatch, backend, t
                        serve_ws_url="wss://control.example/connect")
 
 
-def test_worker_rejects_full_access_without_external_isolation() -> None:
-    with pytest.raises(ValidationError, match="execution isolation"):
-        WorkerSettings(
-            worker_id="worker-1",
-            worker_token=SecretStr("secret"),
-            serve_ws_url="wss://control.example/internal/workers/connect",
-            trusted_host_execution=True,
-        )
-
-
-def test_full_access_worker_rejects_control_plane_environment() -> None:
+@pytest.mark.parametrize("authorization", [None, "true"])
+def test_worker_allows_execution_without_isolation_declaration(monkeypatch, authorization) -> None:
+    monkeypatch.delenv("AGENTFLOW_EXECUTION_ISOLATION", raising=False)
+    if authorization is None:
+        monkeypatch.delenv("AGENTFLOW_TRUSTED_HOST_EXECUTION", raising=False)
+    else:
+        monkeypatch.setenv("AGENTFLOW_TRUSTED_HOST_EXECUTION", authorization)
     settings = WorkerSettings(
-        worker_id="worker-1",
         worker_token=SecretStr("secret"),
         serve_ws_url="wss://control.example/internal/workers/connect",
-        trusted_host_execution=True,
-        execution_isolation="container",
     )
+    assert settings.trusted_host_execution is True
 
     with pytest.raises(RuntimeError, match="control-plane secrets"):
         validate_worker_environment(
             settings,
             {"AGENTFLOW_DATABASE_URL": "postgresql://secret"},
         )
+
+
+@pytest.mark.parametrize("key", [
+    "AgentFlow_Database_Url", "agentflow_github_private_key_path", "AGENTFLOW_github_webhook_secret",
+    "AgentFlow_Judge_Api_Key", "agentflow_metrics_token", "Gh_Token", "github_token",
+])
+def test_control_credentials_are_rejected_and_never_inherited(key):
+    # A differently cased, empty duplicate must not mask a credential on a case-sensitive host.
+    source = {key: "private-value", key.upper(): ""}
+    with pytest.raises(RuntimeError, match=key) as rejected:
+        validate_worker_environment(WorkerSettings(serve_ws_url=None), source)
+    assert "private-value" not in str(rejected.value)
+    assert _codex_environment(source) == {}
+
+
+def test_worker_environment_is_filtered_without_rejecting_valid_worker_settings():
+    source = {"AgentFlow_Worker_Token": "worker", "git_dir": "/parent", "Custom_Mcp_Key": "custom"}
+    validate_worker_environment(WorkerSettings(serve_ws_url=None), source)
+    assert _codex_environment(source) == {"Custom_Mcp_Key": "custom"}
 
 
 def test_worker_settings_do_not_read_the_control_plane_dotenv(

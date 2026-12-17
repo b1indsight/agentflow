@@ -76,24 +76,12 @@ from app.worker.state.execution import ExecutionState, ExecutionStateError
 from app.worker.transport.business import WorkerBusinessCallbacks
 from app.worker.transport.inference import InferenceProtocolError, WorkerInferenceCallbacks
 from app.worker.transport.state import WorkerStateCallbacks, control_ack
-from app.worker.workspace.credentials import push_redactions
+from app.worker.workspace.credentials import environment_scope, push_redactions
 from app.worker.workspace.skill import SkillService
 from app.worker.workspace.vcs import VcsVerificationError
 from app.worker.workspace.workspaces import RepositoryWorkspaces, WorkspaceOwnershipError
 
 HISTORY_TIMEOUT = 25.0  # Leave time for the reply within the controller's 30-second budget.
-
-_CONTROL_ENVIRONMENT_KEYS = frozenset(
-    {
-        "AGENTFLOW_DATABASE_URL",
-        "AGENTFLOW_GITHUB_APP_ID",
-        "AGENTFLOW_GITHUB_PRIVATE_KEY_PATH",
-        "AGENTFLOW_GITHUB_WEBHOOK_SECRET",
-        "AGENTFLOW_WORKER_TOKENS",
-        "GH_TOKEN",
-        "GITHUB_TOKEN",
-    }
-)
 
 
 class Connection(Protocol):
@@ -130,7 +118,7 @@ def validate_worker_environment(
     if not settings.trusted_host_execution:
         return
     values = os.environ if source is None else source
-    exposed = sorted(key for key in _CONTROL_ENVIRONMENT_KEYS if values.get(key))
+    exposed = sorted(key for key, value in values.items() if value and environment_scope(key) == "control")
     if exposed:
         raise RuntimeError(
             "trusted-host CodingAgent cannot start with control-plane secrets in the worker "

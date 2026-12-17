@@ -125,6 +125,18 @@ uv run agentflow workers
 control 的 `.env`、App 私钥和隧道凭据。仅换终端或更换 repo 目录不等同于账号隔离。
 Codex、Amp 和 agy 都按 `FULL_ACCESS` 执行；路径与 TCP 策略只能独立判定，没有受限部署开关，
 也不会拦截进程访问文件或网络。请继续在部署层提供隔离。
+
+**升级前请检查授权配置。** `AGENTFLOW_TRUSTED_HOST_EXECUTION` 现在默认为 `true`。
+旧版未配置此项的实例升级后会允许编码工具执行命令。只验证连接的实例请显式设置
+`AGENTFLOW_TRUSTED_HOST_EXECUTION=false`。旧的 `AGENTFLOW_EXECUTION_ISOLATION` 已被忽略，可以删除。
+开启执行时，Worker 会在注册前检查进程环境，变量名不区分大小写。以下变量只要有一个非空，Worker 就会拒绝启动，报错仅列出变量名。
+
+- `AGENTFLOW_DATABASE_URL`、`AGENTFLOW_WORKER_TOKENS`、`AGENTFLOW_JUDGE_API_KEY`、`AGENTFLOW_METRICS_TOKEN`
+- `AGENTFLOW_GITHUB_APP_ID`、`AGENTFLOW_GITHUB_PRIVATE_KEY_PATH`、`AGENTFLOW_GITHUB_WEBHOOK_SECRET`
+- `GH_TOKEN`、`GITHUB_TOKEN`
+
+Worker 自己的 `AGENTFLOW_WORKER_TOKEN` 可正常使用。编码子进程不会继承此令牌或上述变量。
+
 在 worker 账号下，将下列配置填入自己创建的私有文件（例如 `~/.config/agentflow/worker.env`），
 文件仅包含 shell 变量赋值，权限设置为 `600`；替换 token、模型和 API key 占位符：
 
@@ -134,8 +146,6 @@ AGENTFLOW_SERVE_WS_URL=ws://127.0.0.1:8000/internal/workers/connect
 AGENTFLOW_ALLOW_INSECURE_WORKER_WS=true
 AGENTFLOW_WORKER_ROOT=~/.agentflow/workers/worker-1
 AGENTFLOW_WORKER_REPO_WORKSPACE_LIMIT=2
-AGENTFLOW_TRUSTED_HOST_EXECUTION=true
-AGENTFLOW_EXECUTION_ISOLATION=dedicated-account
 # Worker 按后端 ID 的字符串升序取首项作为启动默认值；下面的配置默认用 amp。未配置时只允许 codex。
 AGENTFLOW_ALLOWED_CODING_AGENTS='["codex","amp"]'
 AGENTFLOW_AGY_RUN_TIMEOUT_SECONDS=1200
@@ -163,7 +173,7 @@ AGENTFLOW_CODEX_RUN_TIMEOUT_SECONDS=1200
 先 drain 并等待正在运行的任务收尾，再协调升级 control 与 worker 至协议 v37；版本不一致不能注册。无需数据迁移，不自动重试已失败的 Flow。
 
 本文的明文 WS 只用于同机 loopback 联调；跨主机连接需要 WSS，不通过公开的 webhook 域名连接 worker。
-`dedicated-account` 必须对应已建立的真实账号边界。Codex 所需认证在该 worker 账号下独立准备，
+Codex 所需认证在该 worker 账号下独立准备，
 不复制 control 环境变量或 Judge 密钥。
 
 Amp 同样只在该专用 worker 身份下认证：使用其专用 HOME 执行 `amp login`，或提供可选
@@ -222,7 +232,7 @@ worker 不自动读取 `.env`，上述加载仅针对 worker 私有文件。回�
 `uv run agentflow workers`，确认 `worker-1` 在线。保留 worker root、journal 和会话数据，
 不要为重启临时更换 identity/root。启动注册成功尚不代表真实编码闭环已通过。
 
-只做本机连接验证时，保留 token、loopback WS 地址及明文 WS 开关，不启用 `AGENTFLOW_TRUSTED_HOST_EXECUTION`。需要调整断线重连时，在 Worker 环境设置 `AGENTFLOW_RECONNECT_MIN_BACKOFF`、`AGENTFLOW_RECONNECT_MAX_BACKOFF` 和 `AGENTFLOW_RECONNECT_JITTER`；服务端的心跳、租约与恢复宽限期则在 [control 配置](../../env.example)中设置。
+只做本机连接验证时，保留 token、loopback WS 地址及明文 WS 开关，显式设置 `AGENTFLOW_TRUSTED_HOST_EXECUTION=false`。这会禁用原生编码和推理，但不会阻止控制端派发编码任务。需要调整断线重连时，在 Worker 环境设置 `AGENTFLOW_RECONNECT_MIN_BACKOFF`、`AGENTFLOW_RECONNECT_MAX_BACKOFF` 和 `AGENTFLOW_RECONNECT_JITTER`。服务端的心跳、租约与恢复宽限期则在 [control 配置](../../env.example)中设置。
 
 正式 uv Git 安装的 Worker 使用原安装入口 `agentflow worker --update`，自动查询最新版、
 原地更新并核验后退出。操作者先停共享安装的全部 Worker，成功后按原方式重启；

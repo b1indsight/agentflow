@@ -32,8 +32,9 @@ from app.worker.agents.codex import CodexAgent
 from app.worker.agents.permissions import FULL_ACCESS
 from app.worker.config import WorkerSettings
 from app.worker.execution.lifecycle import WorkerProtocolError
-from app.worker.runtime import _CONTROL_ENVIRONMENT_KEYS, WorkerRootLock, WorkerRuntime
+from app.worker.runtime import WorkerRootLock, WorkerRuntime
 from app.worker.state.database import KeyValue
+from app.worker.workspace.credentials import environment_scope
 from app.worker.workspace.vcs import _run
 from tests.fakes import QueueConnection, QueueSocket, ScriptedConnection, StubExecutor
 from tests.test_remote_e2e import remote_connection
@@ -154,7 +155,6 @@ async def test_runtime_shares_configured_agent_for_coding_and_history(
         tmp_path, worker_id="worker", worker_token="secret",
         serve_ws_url="wss://control.example/connect", codex_run_timeout_seconds=23,
         amp_run_timeout_seconds=47, trusted_host_execution=trusted_host,
-        execution_isolation="container",
     )
     runtime = WorkerRuntime(settings)
     execution = runtime._create_execution(3)
@@ -284,8 +284,9 @@ async def test_search_belongs_to_one_live_assignment_and_connection(tmp_path, ou
 
 @pytest.fixture
 def isolated_worker_environment(monkeypatch):
-    for key in _CONTROL_ENVIRONMENT_KEYS:
-        monkeypatch.delenv(key, raising=False)
+    for key in list(os.environ):
+        if environment_scope(key) == "control":
+            monkeypatch.delenv(key)
 
 
 @pytest.mark.parametrize("backend,expected", [("codex", CodexAgent), ("amp", AmpCodingAgent), ("agy", AgyAgent)])
@@ -297,7 +298,6 @@ async def test_runtime_inference_uses_shared_agent_with_call_local_configuration
     runtime = WorkerRuntime(worker_settings(
         tmp_path, worker_id="worker", worker_token="secret",
         serve_ws_url="wss://control.example/connect", allowed_coding_agents=allowed,
-        trusted_host_execution=True, execution_isolation="container",
     ))
     runtime.initialize()
     agent = runtime._agents[backend]
@@ -350,7 +350,6 @@ async def test_runtime_inference_forwards_utility_model_and_effort(
     runtime = WorkerRuntime(worker_settings(
         tmp_path, worker_id="worker", worker_token="secret",
         serve_ws_url="wss://control.example/connect", allowed_coding_agents=(backend,),
-        trusted_host_execution=True, execution_isolation="container",
     ))
     runtime.initialize()
     agent = runtime._agents[backend]
@@ -387,7 +386,6 @@ async def test_runtime_inference_routes_requested_backend_and_rejects_unauthoriz
     runtime = WorkerRuntime(worker_settings(
         tmp_path, worker_id="worker", worker_token="secret", execute=execute,
         serve_ws_url="wss://control.example/connect", allowed_coding_agents=("agy", "codex"),
-        trusted_host_execution=True, execution_isolation="container",
     ))
     runtime.initialize()
     seen: list[tuple[str, str | None, str | None]] = []
@@ -428,8 +426,11 @@ async def test_runtime_inference_routes_requested_backend_and_rejects_unauthoriz
         assert seen == [("codex", "gpt-6-luna", "low")]
 
 
-async def test_inference_requires_trusted_host_opt_in(tmp_path):
+async def test_disabled_execution_blocks_inference_even_with_legacy_isolation(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENTFLOW_TRUSTED_HOST_EXECUTION", "false")
+    monkeypatch.setenv("AGENTFLOW_EXECUTION_ISOLATION", "container")
     runtime = WorkerRuntime(worker_settings(tmp_path, worker_id="worker", worker_token="secret"))
+    assert not hasattr(runtime.settings, "execution_isolation")
     assert runtime.inference_capability() is None
     with pytest.raises(InferenceError) as rejected:
         await runtime.infer(InferenceTask(messages=[InferenceMessage(role="user", content="Answer")]))
@@ -446,7 +447,6 @@ async def test_runtime_translates_agent_failures_to_external_inference_errors(
 ):
     runtime = WorkerRuntime(worker_settings(
         tmp_path, worker_id="worker", worker_token="secret",
-        trusted_host_execution=True, execution_isolation="container",
     ))
     runtime.initialize()
 

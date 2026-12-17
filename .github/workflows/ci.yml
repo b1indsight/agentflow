@@ -124,11 +124,7 @@ jobs:
           --health-timeout 3s
           --health-retries 15
     env:
-      AGENTFLOW_DATABASE_URL: postgresql://agentflow:agentflow@127.0.0.1:5432/agentflow_test
       AGENTFLOW_TEST_DATABASE_URL: postgresql://agentflow:agentflow@127.0.0.1:5432/agentflow_test
-      # The process smoke makes no GitHub requests; these values exercise startup shape checks only.
-      AGENTFLOW_GITHUB_APP_ID: "123"
-      AGENTFLOW_GITHUB_PRIVATE_KEY_PATH: env.example
 
     steps:
       - name: Check out repository
@@ -179,6 +175,12 @@ jobs:
 
       - name: Smoke control plane and remote worker processes
         if: matrix.shard == 1
+        env:
+          AGENTFLOW_DATABASE_URL: postgresql://agentflow:agentflow@127.0.0.1:5432/agentflow_test
+          # The process smoke makes no GitHub requests; these values exercise startup shape checks only.
+          AGENTFLOW_GITHUB_APP_ID: "123"
+          AGENTFLOW_GITHUB_PRIVATE_KEY_PATH: env.example
+          AGENTFLOW_TRUSTED_HOST_EXECUTION: "false"
         run: |
           uv run agentflow serve > /tmp/agentflow.log 2>&1 &
           server_pid=$!

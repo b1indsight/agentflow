@@ -58,5 +58,5 @@ RUN test "$(dpkg --print-architecture)" = amd64 \
     && mkdir -p /home/agentflow/.amp \
     && chown -R 10001:10001 /home/agentflow/.amp
 USER 10001:10001
-ENV AGENTFLOW_WORKER_ROOT=/var/lib/agentflow AGENTFLOW_EXECUTION_ISOLATION=container
+ENV AGENTFLOW_WORKER_ROOT=/var/lib/agentflow
 CMD ["worker"]
