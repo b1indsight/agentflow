@@ -1,7 +1,8 @@
-# 保留 Worker 执行授权，移除隔离声明配置
+# Worker 默认开启执行授权，移除隔离声明配置
 
-> **当前方案见[修订 001](#2-pr-变更时间线)，待批准。** 保留 `AGENTFLOW_TRUSTED_HOST_EXECUTION`，
-> 只移除 `AGENTFLOW_EXECUTION_ISOLATION`。下方初始方案仅保留为评审记录。
+> **当前方案见[修订 002](#002-默认开启执行授权待批准)。** `AGENTFLOW_TRUSTED_HOST_EXECUTION`
+> 默认开启，显式设为 `false` 可关闭。移除 `AGENTFLOW_EXECUTION_ISOLATION`。
+> 初始方案和修订 001 仅保留为评审记录。
 
 ## 1. 初始方案
 
@@ -95,3 +96,43 @@ Worker 仍须在注册前拒绝启动。
 
 同时移除两个变量会让原本只做连通性检查的实例默认允许运行命令。保留显式授权可避免升级扩大权限。
 代价是未授权的 Worker 仍可能接到无法执行的编码任务。本次不改变派发条件。
+
+### 002 默认开启执行授权（待批准）
+
+本次修订更新[修订 001](#2-pr-变更时间线)的授权默认值和受影响的调用方。
+继续移除隔离声明，保留显式关闭执行的能力。
+
+#### 验收示例
+
+在已隔离的 Worker 账号下登录 Codex，配置实例令牌、WSS 地址和固定的工作目录。
+分别启动以下两种配置，切换前先停止上一实例。
+
+```sh
+unset AGENTFLOW_TRUSTED_HOST_EXECUTION AGENTFLOW_EXECUTION_ISOLATION
+uv run agentflow worker
+
+AGENTFLOW_TRUSTED_HOST_EXECUTION=false uv run agentflow worker
+```
+
+- 省略两个变量时，当前版本会拒绝调用 Codex。修订后应与显式授权为 `true` 时一致，
+  可执行[首次交付](../feature-walkthroughs/first-delivery.md)的编码任务并上报原生推理能力。
+  两种开启方式下，混入控制端凭据都应在注册前报错。
+- 显式设为 `false` 时仍可验证连接，但不能调用 Codex、Amp 或 agy，也不上报它们的推理能力。
+  关闭执行不会改变编码任务派发条件。
+
+#### 跨模块接口与行为
+
+- [WorkerSettings](../../app/worker/config.py) 将 `trusted_host_execution` 默认值改为 `True`。
+  [运行时](../../app/worker/runtime.py)继续传递实际授权值，适配器自身的默认值和凭据检查保持不变。
+  `execute=False` 仅关闭仓库任务，不能替代推理授权开关。
+- [控制端内嵌 Bub](../../app/worker/local_inference.py) 显式传入 `trusted_host_execution=False`，
+  保持原有推理行为。CI 仅验证连接的 Worker 与 Docker 冒烟检查一样显式关闭执行，
+  避免默认启用全权限工具。测试分别覆盖省略、显式开启、显式关闭和内嵌推理。
+- **升级前**，只做连通性验证的实例应在 `worker.env` 中写入
+  `AGENTFLOW_TRUSTED_HOST_EXECUTION=false`。此前省略该变量的实例升级后将允许全权限执行。
+  [部署指南](../deployment/README.md)和示例需注明新默认值，提醒部署者在启动前落实账号、容器或虚拟机隔离。
+
+#### 取舍
+
+默认关闭会让准备执行任务的 Worker 在省略开关时上线后无法调用编码工具。
+默认开启可省去常规部署中的授权配置，代价是仅验证连接的实例必须主动关闭执行。
