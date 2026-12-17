@@ -129,11 +129,10 @@ class WorkerBusinessCallbacks:
 
     async def _read_workspace_diff(self, call: WorkspaceDiffQuery) -> WorkspaceDiffResult:
         try:
-            result = await self.runtime.workspaces.diff(call.binding, previous=call.previous)
-            if result is not None:
-                counts, patch = result
-                return WorkspaceDiffResult(**result_header(call.message_id), method=call.method,
-                                           counts=counts, patch=bytes(patch))
+            workspace = await self.runtime.workspaces.get(call.binding)
+            counts, patch = await workspace.diff(previous=call.previous)
+            return WorkspaceDiffResult(**result_header(call.message_id), method=call.method,
+                                       counts=counts, patch=bytes(patch))
         except (OSError, VcsVerificationError, subprocess.CalledProcessError):
             # Ownership and filesystem failures are local to this read.
             pass

@@ -181,7 +181,8 @@ async def test_runtime_shares_configured_agent_for_coding_and_history(
 
 async def test_unauthorized_coding_agent_is_rejected_before_claiming_workspace(tmp_path):
     runtime = WorkerRuntime(WorkerSettings(worker_id="worker", worker_root=tmp_path, serve_ws_url=None))
-    target = (await runtime.workspaces.provision("owner/repo"))[1]
+    await runtime.workspaces.provision("owner/repo")
+    target = runtime.workspaces.inventory()[1]
     assignment = _assignment(workspace=target.workspace, generation=target.generation)
     assignment.task.coding_agent = "amp"
     owner = runtime.receive(assignment)
@@ -204,7 +205,8 @@ async def test_unauthorized_coding_agent_is_rejected_before_claiming_workspace(t
 async def _live_flow_worker(tmp_path, *, revision=False):
     runtime = WorkerRuntime(worker_settings(tmp_path, worker_id="w", worker_token="secret"))
     runtime.initialize()
-    slots = await runtime.workspaces.provision("owner/repo")
+    await runtime.workspaces.provision("owner/repo")
+    slots = runtime.workspaces.inventory()
     assignment = _assignment(workspace=next(s.workspace for s in slots if s.repository))
     if revision:
         assignment.task.pr_number = 17
@@ -481,7 +483,8 @@ async def test_runtime_keeps_root_locked_until_owned_process_cleanup_finishes(tm
 
     @asynccontextmanager
     async def connect(*args, **kwargs):
-        inventory = await runtime.workspaces.provision("owner/repo")
+        await runtime.workspaces.provision("owner/repo")
+        inventory = runtime.workspaces.inventory()
         slot = next(item for item in inventory if item.repository == "owner/repo")
         yield ScriptedConnection(_assignment(workspace=slot.workspace, generation=slot.generation), worker_id="worker")
 

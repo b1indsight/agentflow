@@ -29,7 +29,7 @@ capability = await installation.create_push_capability("octo/repo")
 assert capability.repository == "octo/repo"
 ```
 
-在[客户端契约用例](../../tests/test_github_client.py#L427-L482)中，请求参数明确指定安装 `42`、仓库列表 `["repo"]` 和权限 `{"contents": "write"}`。成功时返回对象带有效期和经过校验的 bot 用户 ID；失败时抛出错误，调用方不能用本机个人账号顶替。断点检查仓库名、权限和有效期就足够，避免打印 token。
+[签发入口](../../app/github/apps.py#L160)只为 `octo/repo` 申请 `contents: write` 和 `workflows: write`。若 GitHub 返回权限 403 或校验 422，且未识别出限流，改为只申请一次 `contents: write`。每次都核对仓库全名和完整权限，仅允许额外的 `metadata: read`。见[签发测试](../../tests/test_github_client.py#L466)。
 
 读 PR 时也要区分「认识对象」和「知道状态」。历史回执可以只保存 PR 编号、分支、状态和 head SHA，没有 `merged_at`。用 `PullRequest.model_validate` 恢复短回执时，读取缺失的 `merged_at` 会抛出 `AttributeError`；如果输入明确写了 `"merged_at": null`，同一属性才返回 `None`。[短回执用例](../../tests/test_github_client.py#L361-L380)同时检查两种输入。把缺字段一律补成空值会凭空制造一次观察，也无法回答「从上次交付到现在是否已合并」。
 
@@ -40,6 +40,7 @@ assert capability.repository == "octo/repo"
 | 授权范围 | 谁需要，用来做什么 |
 |---|---|
 | Repository Metadata: read；Contents: read/write | 识别仓库、读分支与提交、通过 HTTP Git 推送。下发给 worker 的权限另行收窄。 |
+| Workflows: write（可选） | 允许推送 `.github/workflows/`。安装方批准后，工作区初始化、编码和仅答复任务的推送凭据均可获得此权限。每枚凭据只覆盖当前仓库。 |
 | Issues: read/write | Control 读取 Issue、管理标签、回写讨论。 |
 | Pull requests: read/write | Control 创建或复用 PR，读取评审，回复或解决线程，请求 reviewer。 |
 | Checks: read；Commit statuses: read；Actions: read | Control 读取当前 PR 的失败检查与提交状态，派发给 agent 修复。控制台使用 Actions 权限补全工作流名称。 |
@@ -90,11 +91,11 @@ Control 默认每五分钟复查评审中 PR 的当前提交。安装时可额�
 
 ## A.5 密钥管理
 
-App 私钥和验签 secret 留在 control。派发编码任务时，control 为指定仓库申请 `contents: write`，核对返回的权限（允许附带隐式 `metadata: read`）和 bot 身份。[Worker](../../app/worker/execution/executor.py) 在启动 Agent 时传入本轮令牌。一轮结束后若令牌已过期，Worker 通过当前控制连接换发。交付未完成时，用新环境恢复原会话；恢复不要求工作区干净或已有可推送的提交。control 在签发前后复查任务仍有效；请求不能延长租约或选择其他仓库。停止任务后不会再换发，先前交付的令牌仍按 GitHub 的有效期失效。[签发与校验](../../app/github/apps.py#L159-L183)
+App 私钥和验签 secret 留在 control。首次派发与续签共用[同一签发入口](../../app/controler/workflow/coordinator.py#L338)，每次都重新申请权限，核验仓库、权限和 bot 身份。[Worker](../../app/worker/execution/executor.py) 在启动 Agent 时传入本轮令牌。一轮结束后若令牌已过期，Worker 通过当前控制连接换发。交付未完成时，用新环境恢复原会话；恢复不要求工作区干净或已有可推送的提交。control 在签发前后复查任务仍有效；请求不能延长租约或选择其他仓库。停止任务后不会再换发，先前交付的令牌仍按 GitHub 的有效期失效。[续签检查](../../app/controler/workers/credentials.py#L49-L89)
 
 因此 worker 可以推分支，却不需要持有 control 用于写 PR 的凭据。首轮工具 `flow.open_pr` 只记录经远端 ref 核验的开 PR 意图；control 收到并接受终态结果后才创建或复用 PR。反过来，GitHub 收到了写请求却没返回响应，本地超时也不能证明远端没有执行：写评论要先按本 App 作者和精确标记找回，不能直接发送第二条。[工具服务](../../app/controler/workers/flow/service.py) · [外部写入处理](../../app/controler/workflow/effects.py)
 
-派发时有两种 token：[JobCoordinator.initialize_execution](../../app/controler/workflow/coordinator.py) 收到的 `token` 标识这次 Job 分配，和 worker、连接代次一起用来核对领取权。另一个 token 由 control 按 Flow 保存的 installation ID 和仓库名调用 [Installation.create_push_capability](../../app/github/apps.py#L159-L183) 换取；返回的 `PushCapability` 才含 GitHub 凭据、有效期及 bot 身份。[协调器](../../app/controler/workflow/coordinator.py#L256-L271)只为首轮和修订任务装配这个私密字段。签发失败且领取仍有效，由 control 将 Job 记为失败；签发期间领取权已变化，则丢弃本次准备结果，不交给旧 worker。
+派发时有两种 token：[JobCoordinator.initialize_execution](../../app/controler/workflow/coordinator.py) 收到的 `token` 标识这次 Job 分配，和 worker、连接代次一起用来核对领取权。另一个 token 由 control 按 Flow 保存的 installation ID 和仓库名调用 [Installation.create_push_capability](../../app/github/apps.py#L160) 换取；返回的 `PushCapability` 才含 GitHub 凭据、有效期及 bot 身份。[协调器](../../app/controler/workflow/coordinator.py#L338-L348)只为工作区初始化和 `CodingTask` 装配这个私密字段。签发失败且领取仍有效，由 control 将 Job 记为失败；签发期间领取权已变化，则丢弃本次准备结果，不交给旧 worker。
 
 `AGENTFLOW_GITHUB_REQUEST_TIMEOUT_SECONDS` 默认 30，须为正有限数；修改后重启 serve。它限制连接、读、写和连接池等待等单个网络阶段，不限制整轮分页或恢复的总时长。[错误分类](../../app/github/errors.py)区分临时故障与有证据的未发送或拒绝；即使 HTTP 200，GraphQL 写入也可能部分成功且附带 errors。[客户端契约测试](../../tests/test_github_client.py)
 

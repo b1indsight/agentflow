@@ -3,6 +3,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, call
 
 import httpx
 import pytest
@@ -422,29 +423,20 @@ def test_bound_resources_serialize_and_restore_inside_standard_container(tmp_pat
             getattr(resource, parent)
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("permissions,accepted", [
-    ({"contents": "write"}, True),
-    ({"contents": "write", "metadata": "read"}, True),
-    ({"contents": "read", "metadata": "read"}, False),
-    ({"metadata": "read"}, False),
-    ({"contents": "write", "metadata": "write"}, False),
-    ({"contents": "write", "metadata": "read", "issues": "write"}, False),
-])
-async def test_creates_repository_scoped_contents_push_capability(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-    permissions: dict[str, str], accepted: bool,
-) -> None:
-    create_token = AsyncEndpoint(
-        response(
-            SimpleNamespace(
-                token="ghs_scoped",
-                expires_at="2026-09-05T11:30:00Z",
-                permissions=SimpleNamespace(**permissions),
-                repositories=[SimpleNamespace(full_name="octo/repo")],
-            )
-        )
-    )
+CONTENTS = {"contents": "write"}
+WORKFLOWS = {**CONTENTS, "workflows": "write"}
+
+
+def push_response(**fields):
+    return httpx.Response(201, json={
+        "token": "ghs_scoped", "expires_at": "2026-09-05T11:30:00Z",
+        "permissions": WORKFLOWS, "repositories": [{"full_name": "octo/repo"}], **fields,
+    })
+
+
+@pytest.fixture
+def push_signer(tmp_path, monkeypatch):
+    create_token = AsyncMock()
     bot = {
         "login": "AgentFlow-bot[bot]", "type": "Bot", "id": 7654321, "node_id": "bot-node",
         "avatar_url": "", "url": "", "html_url": "", "followers_url": "", "following_url": "",
@@ -467,24 +459,24 @@ async def test_creates_repository_scoped_contents_push_capability(
     # Job preparation uses fresh clones; SDK namespaces only weakly reference their client.
     patch_sdk(monkeypatch, lambda _: httpx.Response(200, json=bot), auto_retry=False)
 
-    if not accepted:
-        with pytest.raises(GitHubError) as caught:
-            await github.installation(42).create_push_capability("octo/repo")
-        assert caught.value.kind is GitHubErrorKind.UNEXPECTED_RESPONSE
-        return
+    return github.installation(42), create_token, bot
 
-    capability = await github.installation(42).create_push_capability("octo/repo")
 
+@pytest.mark.asyncio
+async def test_creates_repository_scoped_workflow_push_capability(push_signer):
+    # Installation approval alone left Git/jj without permission to push workflow files.
+    installation, create_token, bot = push_signer
+    create_token.return_value = push_response(permissions=WORKFLOWS | {"metadata": "read"})
+    capability = await installation.create_push_capability("octo/repo")
+
+    create_token.assert_awaited_once_with(42, repositories=["repo"], permissions=WORKFLOWS)
     assert capability.repository == "octo/repo"
     assert capability.expires_at == datetime(2026, 9, 5, 11, 30, tzinfo=UTC)
     assert capability.token.get_secret_value() == "ghs_scoped"
     assert (capability.bot_login, capability.bot_user_id) == ("agentflow-bot[bot]", 7654321)
-    assert create_token.calls == [
-        ((42,), {"repositories": ["repo"], "permissions": {"contents": "write"}})
-    ]
     # GitHub signs by short name; reject a grant for the same name under a different owner.
     with pytest.raises(GitHubError) as caught:
-        await github.installation(42).create_push_capability("other/repo")
+        await installation.create_push_capability("other/repo")
     assert caught.value.kind is GitHubErrorKind.UNEXPECTED_RESPONSE
     # A valid scoped token must never authorize guessing a missing or different bot identity.
     for login, kind, user_id in (("other[bot]", "Bot", 7654321),
@@ -492,8 +484,65 @@ async def test_creates_repository_scoped_contents_push_capability(
                                 ("agentflow-bot[bot]", "Bot", 0)):
         bot.update(login=login, type=kind, id=user_id)
         with pytest.raises(GitHubError) as caught:
-            await github.installation(42).create_push_capability("octo/repo")
+            await installation.create_push_capability("octo/repo")
         assert caught.value.kind is GitHubErrorKind.UNEXPECTED_RESPONSE
+
+
+@pytest.mark.parametrize("fields", [
+    {"permissions": CONTENTS},
+    {"permissions": WORKFLOWS | {"contents": "read"}},
+    {"permissions": WORKFLOWS | {"workflows": "read"}},
+    {"permissions": WORKFLOWS | {"metadata": "write"}},
+    {"permissions": WORKFLOWS | {"issues": "write"}},
+    {"permissions": WORKFLOWS | {"unknown_grant": "admin"}},
+    {"repository_selection": "all"},
+    {"repositories": [{"full_name": "octo/repo"}, {"full_name": "octo/extra"}]},
+    {"repositories": []},
+    {"token": ["malformed"]},
+])
+async def test_push_rejects_unexpected_grant_without_retry(push_signer, fields):
+    installation, create_token, _ = push_signer
+    create_token.return_value = push_response(**fields)
+    with pytest.raises(GitHubError) as caught:
+        await installation.create_push_capability("octo/repo")
+    assert caught.value.kind is GitHubErrorKind.UNEXPECTED_RESPONSE
+    create_token.assert_awaited_once()
+
+
+@pytest.mark.parametrize("status", [403, 422])
+async def test_push_grant_rechecks_workflows_after_installation_approval(push_signer, status):
+    # An installation may approve Workflows between dispatch and renewal.
+    installation, create_token, _ = push_signer
+    create_token.side_effect = [request_failed(status), push_response(permissions=CONTENTS), push_response(token="renewed")]
+    first = await installation.create_push_capability("octo/repo")
+    renewed = await installation.create_push_capability("octo/repo")
+    assert first.token != renewed.token
+    assert create_token.await_args_list == [
+        call(42, repositories=["repo"], permissions=p) for p in (WORKFLOWS, CONTENTS, WORKFLOWS)
+    ]
+
+
+@pytest.mark.parametrize("status,headers,kind", [
+    (401, {}, GitHubErrorKind.AUTHENTICATION),
+    (403, {"X-RateLimit-Remaining": "0"}, GitHubErrorKind.RATE_LIMITED),
+    (422, {"Retry-After": "60"}, GitHubErrorKind.VALIDATION),
+    (503, {}, GitHubErrorKind.TRANSIENT),
+])
+async def test_push_does_not_downgrade_on_other_errors(push_signer, status, headers, kind):
+    installation, create_token, _ = push_signer
+    create_token.side_effect = request_failed(status, **headers)
+    with pytest.raises(GitHubError) as caught:
+        await installation.create_push_capability("octo/repo")
+    assert caught.value.kind is kind
+    create_token.assert_awaited_once()
+
+
+async def test_push_rejects_workflows_in_contents_only_fallback(push_signer):
+    installation, create_token, _ = push_signer
+    create_token.side_effect = [request_failed(422), push_response()]
+    with pytest.raises(GitHubError) as caught:
+        await installation.create_push_capability("octo/repo")
+    assert caught.value.kind is GitHubErrorKind.UNEXPECTED_RESPONSE
 
 
 @pytest.mark.asyncio

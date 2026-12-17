@@ -1,10 +1,12 @@
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
 from app.worker.state.database import KeyValue
 from app.worker.workspace.skill import (
     SkillLinks,
+    SkillService,
     clear_skill_links,
     link_always_on_skills,
     link_selected_skills,
@@ -75,3 +77,36 @@ async def test_flow_links_only_always_on_and_selected_skills(tmp_path: Path):
     # Unknown names and traversal paths are rejected locally, never passed to symlink().
     with pytest.raises(VcsVerificationError, match="invalid skill selection"):
         link_selected_skills(checkout, workspace, ["../outside"], receipt)
+
+
+def pin_style_skill(root: Path, inference: Path, slot: str, sha: str) -> Path:
+    """Publish a minimal shallow snapshot and pin it for a workspace."""
+    checkout = inference / "skill-repositories" / sha
+    (checkout / ".git").mkdir(parents=True)
+    (checkout / ".git/shallow").write_text(sha + "\n")
+    (checkout / "style").mkdir()
+    (checkout / "style/SKILL.md").write_text("---\nname: style\ndescription: Code style\n---\n")
+    SkillLinks(root, slot).pin(sha)
+    return (checkout / "style").resolve()
+
+
+def test_ask_selection_stays_with_the_snapshot_shown_to_each_turn(tmp_path: Path):
+    # A delayed ASK must not replace links installed after the same slot was pinned again.
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    snapshots = SkillService(tmp_path, lambda: tmp_path, lambda: [workspace])
+    receipt = SkillLinks(tmp_path, "slot")
+    allocation = Mock(path=workspace)
+    allocation.binding.workspace = "slot"
+    earlier = snapshots.for_workspace(allocation)
+    current = snapshots.for_workspace(allocation)
+    pin_style_skill(tmp_path, tmp_path, "slot", "a" * 40)
+    assert [item.name for item in earlier.optional_candidates()] == ["style"]
+    style = pin_style_skill(tmp_path, tmp_path, "slot", "b" * 40)
+    assert [item.name for item in current.optional_candidates()] == ["style"]
+    current.link_selected(["style"])
+    assert current.directories() == (style,)
+    with pytest.raises(VcsVerificationError, match="pinned skill snapshot changed"):
+        earlier.link_selected([])
+    assert current.directories() == (style,)
+    assert receipt.pinned() == "b" * 40

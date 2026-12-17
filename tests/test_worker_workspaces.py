@@ -11,14 +11,20 @@ from pathlib import Path
 import pytest
 
 from app.contracts.console import CreateFlowRequest
-from app.domain.models import WorkspaceInventory
+from app.domain.models import WorkspaceDiff, WorkspaceInventory
 from app.worker.state.database import KeyValue
-from app.worker.workspace.vcs import VcsVerificationError
+from app.worker.workspace.skill import SkillLinks, SkillService, version_key
+from app.worker.workspace.vcs import VcsVerificationError, ensure_seed
 from app.worker.workspace.workspace_diff import workspace_diff
-from app.worker.workspace.workspaces import RepositoryWorkspaces, WorkspaceBinding
+from app.worker.workspace.workspaces import (
+    RepositoryWorkspaces,
+    WorkspaceBinding,
+    WorkspaceOwnershipError,
+)
 from tests.test_vcs import _git, _git_fixture, _jj
 from tests.test_worker_github_environment import capability
-from tests.worker_storage import kv_text, manifest_json
+from tests.test_workspace_skills import pin_style_skill
+from tests.worker_storage import kv_text, manifest_json, prepare_workspace
 
 
 def commit_and_push(cwd: Path, message: str, *, add: tuple[str, ...] = (), branch: str = "main") -> None:
@@ -104,7 +110,8 @@ async def acquire(
     pool: RepositoryWorkspaces, flow_id: int, *, previous: WorkspaceBinding | None = None,
 ) -> WorkspaceBinding:
     """Simulate controller selection, explicitly advancing a released allocation when supplied."""
-    inventory = await pool.provision("owner/repo")
+    await pool.provision("owner/repo")
+    inventory = pool.inventory()
     target: WorkspaceInventory | None
     generation: int | None
     if previous is not None:
@@ -119,23 +126,24 @@ async def acquire(
                        and item.flow_id is None), None)
     if target is None:
         raise VcsVerificationError("workspace", "repository workspace capacity exhausted")
-    return await pool.claim("owner/repo", flow_id, target.workspace,
-                            generation if generation is not None else target.generation,
-                            base_branch="main", remote="origin",
-                            push_token=None)
+    binding = WorkspaceBinding(repository="owner/repo", flow_id=flow_id, workspace=target.workspace,
+                               generation=generation if generation is not None else target.generation)
+    workspace = await prepare_workspace(pool, binding)
+    return workspace.binding
 
 
 async def test_creation_and_workspace_accept_the_same_base_branch(tmp_path):
     # A valid intake branch must survive the real worker fetch and checkout.
     _, _, seed, pool = seeded_pool(tmp_path, limit=1)
-    slot = next(s for s in await pool.provision("owner/repo") if s.repository == "owner/repo")
+    await pool.provision("owner/repo")
+    slot = next(s for s in pool.inventory() if s.repository == "owner/repo")
     args = {"repo": "owner/repo", "installation_id": 1, "issue_number": 1}
     branch = "release/中文"
     request = CreateFlowRequest(**args, base_branch=branch)
     _git("push", "origin", f"HEAD:refs/heads/{branch}", cwd=seed)
-    binding = await pool.claim("owner/repo", 1, slot.workspace, slot.generation,
-                               base_branch=request.base_branch, remote="origin", push_token=None)
-    assert pool.path(binding).is_dir()
+    binding = WorkspaceBinding(repository="owner/repo", flow_id=1, workspace=slot.workspace, generation=slot.generation)
+    path = (await prepare_workspace(pool, binding, base_branch=request.base_branch, remote="origin", push_token=None)).path
+    assert path.is_dir()
     with pytest.raises(ValueError, match="invalid base_branch"):
         CreateFlowRequest(**args, base_branch="release/../main")
 
@@ -157,7 +165,8 @@ async def test_workspace_git_commits_use_bot_and_preserve_original_coauthor(
     _git("config", "committer.email", "committer@example.test", cwd=seed)
     bindings = [await acquire(pool, flow) for flow in (1, 2, 3)]
     binding = bindings[1 if overflow else 0]
-    repo = pool.path(binding)
+    workspace = await pool.get(binding)
+    repo = workspace.path
     hooks = tmp_path / "original hooks"
     hooks.mkdir()
     original_hook = hooks / "prepare-commit-msg"
@@ -173,7 +182,7 @@ async def test_workspace_git_commits_use_bot_and_preserve_original_coauthor(
                                           ["git", "rev-parse", "HEAD"], cwd=repo)
 
     for _ in range(2):
-        await pool.configure_git_identity(binding, "example-app[bot]", 7654321)
+        await workspace.configure_git_identity("example-app[bot]", 7654321)
     assert await asyncio.to_thread(subprocess.check_output,
                                     ["git", "rev-parse", "HEAD"], cwd=repo) == before_head
     _git("commit", "--allow-empty", "-m", "Bot change", "-m",
@@ -206,7 +215,7 @@ async def test_workspace_git_commits_use_bot_and_preserve_original_coauthor(
     )
     assert rejected.returncode != 0
     assert global_config.read_bytes() == before_global
-    for other in (seed, *(pool.path(b) for b in bindings if b != binding)):
+    for other in (seed, *[(await pool.get(b)).path for b in bindings if b != binding]):
         assert (await asyncio.to_thread(subprocess.check_output,
             ["git", "config", "user.name"], cwd=other, text=True,
         )).strip() == "Original Person"
@@ -220,7 +229,7 @@ async def test_workspace_git_commits_use_bot_and_preserve_original_coauthor(
         previous = (await asyncio.to_thread(subprocess.check_output,
                                             ["git", "config", key], cwd=repo, text=True)).strip()
         _git("config", "--worktree", key, value, cwd=repo)
-        await pool.configure_git_identity(binding, "example-app[bot]", 7654321)
+        await workspace.configure_git_identity("example-app[bot]", 7654321)
         rejected = await asyncio.to_thread(subprocess.run,
             ["git", "commit", "--allow-empty", "-m", "Wrong identity"],
             cwd=repo, capture_output=True, text=True, check=False,
@@ -241,19 +250,21 @@ async def test_workspace_git_commits_use_bot_and_preserve_original_coauthor(
                                    ["git", "rev-parse", "HEAD"], cwd=repo) == before_commit
     for login, user_id in (("different-app[bot]", 7654321), ("example-app[bot]", 8765432)):
         with pytest.raises(VcsVerificationError, match="bot identity"):
-            await pool.configure_git_identity(binding, login, user_id)
+            await workspace.configure_git_identity(login, user_id)
 
 
 async def test_pool_reuses_warm_copy_and_overflow_only_on_newer_generation(tmp_path):
     # Local bindings remain allocation fences until the controller assigns a newer generation.
     root, _, _, pool = seeded_pool(tmp_path)
     first = await acquire(pool, 1)
-    repo = pool.path(first)
+    original = await pool.get(first)
+    repo = original.path
     (repo / ".venv").mkdir()
     (repo / ".venv/keep").write_text("warm")
     assert await acquire(pool, 1) == first
     overflow = await acquire(pool, 2)
-    worktree = pool.path(overflow)
+    linked = await pool.get(overflow)
+    worktree = linked.path
     assert (worktree / ".git").is_file()
     assert not (worktree / ".venv").exists()
     with pytest.raises(VcsVerificationError, match="capacity"):
@@ -262,16 +273,16 @@ async def test_pool_reuses_warm_copy_and_overflow_only_on_newer_generation(tmp_p
     smaller = RepositoryWorkspaces(root, "worker-a", limit=1)
     assert await acquire(smaller, 2) == overflow
     reused = await acquire(pool, 3, previous=first)
-    assert pool.path(reused) == repo and reused.generation > first.generation
+    assert reused.generation > first.generation
     assert (repo / ".venv/keep").read_text() == "warm"
     with pytest.raises(VcsVerificationError, match="ownership"):
-        pool.baseline(first)
-    assert pool.lookup("owner/repo", 3) == reused
+        _ = original.baseline
+    assert (await pool.get(reused)).path == repo
     replacement = await acquire(pool, 2, previous=overflow)
     assert replacement.workspace == overflow.workspace and replacement.generation > overflow.generation
     with pytest.raises(VcsVerificationError, match="ownership"):
-        pool.baseline(overflow)
-    assert pool.lookup("owner/repo", 2) == replacement and worktree.exists()
+        _ = linked.baseline
+    assert (await pool.get(replacement)).path == worktree and worktree.exists()
 
 
 @pytest.mark.parametrize("location", ["copy", "reused-copy", "worktree"])
@@ -296,23 +307,24 @@ async def test_allocations_refresh_remote_baseline_without_changing_seed_or_acti
     ) == "latest remote baseline\n"
 
     binding = await acquire(pool, 2, previous=previous)
-    assert (pool.path(binding) / "README.md").read_text() == "latest remote baseline\n"
+    repo = (await pool.get(binding)).path
+    assert (repo / "README.md").read_text() == "latest remote baseline\n"
     assert (seed / "README.md").read_text() == "base\n"
     if location == "worktree":
-        (pool.path(first) / "README.md").write_text("ongoing work\n")
+        ((await pool.get(first)).path / "README.md").write_text("ongoing work\n")
         assert await acquire(pool, 1) == first
-        assert (pool.path(first) / "README.md").read_text() == "ongoing work\n"
+        assert ((await pool.get(first)).path / "README.md").read_text() == "ongoing work\n"
 
     # A newer allocation after stop must refresh too, without losing its ignored caches.
-    (pool.path(binding) / ".venv").mkdir()
-    (pool.path(binding) / ".venv/keep").write_text("warm cache")
+    (repo / ".venv").mkdir()
+    (repo / ".venv/keep").write_text("warm cache")
     (publisher / "README.md").write_text("next remote baseline\n")
     _git("commit", "-am", "advance remote again", cwd=publisher)
     _git("push", "origin", "main", cwd=publisher)
     reused = await acquire(pool, 3, previous=binding)
-    assert pool.path(reused) == pool.path(binding)
-    assert (pool.path(reused) / "README.md").read_text() == "next remote baseline\n"
-    assert (pool.path(reused) / ".venv/keep").read_text() == "warm cache"
+    assert (await pool.get(reused)).path == repo
+    assert (repo / "README.md").read_text() == "next remote baseline\n"
+    assert (repo / ".venv/keep").read_text() == "warm cache"
 
     # Follow the remote even if its base is rewritten, without rewriting the seed branch.
     seed_sha = (await asyncio.to_thread(
@@ -320,8 +332,9 @@ async def test_allocations_refresh_remote_baseline_without_changing_seed_or_acti
     )).strip()
     _git("update-ref", "refs/heads/main", seed_sha, cwd=remote)
     rewritten = await acquire(pool, 4, previous=reused)
-    assert (pool.path(rewritten) / "README.md").read_text() == "base\n"
-    assert (pool.path(rewritten) / ".venv/keep").read_text() == "warm cache"
+    assert (await pool.get(rewritten)).path == repo
+    assert (repo / "README.md").read_text() == "base\n"
+    assert (repo / ".venv/keep").read_text() == "warm cache"
 
 
 @pytest.mark.parametrize("failure", ["missing-branch", "unreachable"])
@@ -337,14 +350,14 @@ async def test_refresh_failure_does_not_reuse_stale_code_or_change_allocation(tm
         await acquire(pool, 2, previous=binding)
     assert error.value.stage == "bootstrap"
     assert manifest_json(pool) == before
-    assert (pool.path(binding) / "README.md").read_text() == "base\n"
+    assert ((await pool.get(binding)).path / "README.md").read_text() == "base\n"
     if failure == "unreachable":
         (tmp_path / "offline.git").rename(remote)
     (seed / "README.md").write_text("recovered remote baseline\n")
     commit_and_push(seed, "advance recovered remote")
     reused = await acquire(pool, 2, previous=binding)
     assert reused.workspace == binding.workspace
-    assert (pool.path(reused) / "README.md").read_text() == "recovered remote baseline\n"
+    assert ((await pool.get(reused)).path / "README.md").read_text() == "recovered remote baseline\n"
 
 
 @pytest.mark.parametrize("overflow", [False, True])
@@ -354,13 +367,20 @@ async def test_duplicate_claim_preserves_ongoing_flow_content_after_restart(tmp_
     if overflow:
         await acquire(pool, 999)
     binding = await acquire(pool, 1)
-    repo = pool.path(binding)
+    original = await pool.get(binding)
+    repo, baseline = original.path, original.baseline
     _git("checkout", "-b", "flow/1", cwd=repo)
     (repo / "README.md").write_text("ongoing tracked edit")
     (repo / "new-file").write_text("ongoing untracked edit")
     before = manifest_json(pool)
     restarted = RepositoryWorkspaces(root, "worker-a", limit=2)
-    assert await acquire(restarted, 1) == binding
+    current = await restarted.get(binding)
+    claimed = await prepare_workspace(restarted, binding)
+    assert current.binding == claimed.binding == binding
+    assert current.path == claimed.path == repo
+    assert current.baseline == claimed.baseline == baseline
+    _, patch = await current.diff()
+    assert b"ongoing tracked edit" in patch
     assert manifest_json(restarted) == before
     assert (repo / "README.md").read_text() == "ongoing tracked edit"
     assert (repo / "new-file").read_text() == "ongoing untracked edit"
@@ -369,11 +389,244 @@ async def test_duplicate_claim_preserves_ongoing_flow_content_after_restart(tmp_
     )).strip() == "flow/1"
 
 
+@pytest.mark.parametrize("overflow", [False, True])
+async def test_workspace_operations_recheck_ownership_after_handoff(tmp_path, overflow):
+    root, _, _, pool = seeded_pool(tmp_path)
+    first, second = await acquire(pool, 1), await acquire(pool, 2)
+    binding, other = (second, first) if overflow else (first, second)
+    current = await pool.get(binding)
+    sibling = await pool.get(other)
+    (sibling.path / "draft").write_text("sibling")
+
+    # Queue a read while the binding is still current, behind the next INITIAL.
+    target = binding.model_copy(update={"flow_id": 3, "generation": binding.generation + 1})
+    async with pool._repository_locks[binding.repository]:
+        handoff = asyncio.create_task(prepare_workspace(pool, target))
+        pending = asyncio.create_task(current.diff())
+        await asyncio.sleep(0)
+    successor = await handoff
+    with pytest.raises(WorkspaceOwnershipError):
+        await pending
+
+    (successor.path / "draft").write_text("new work")
+    await successor.configure_git_identity("current[bot]", 123)
+    style = pin_style_skill(root, pool.inference_path, target.workspace, "a" * 40)
+    skills = SkillService.for_pool(pool)
+    active = skills.for_workspace(successor)
+    stale = skills.for_workspace(current)
+    assert [skill.name for skill in active.optional_candidates()] == ["style"]
+    active.link_selected(["style"])
+
+    with pytest.raises(WorkspaceOwnershipError):
+        await pool.get(binding)
+    with pytest.raises(WorkspaceOwnershipError):
+        _ = current.path
+    with pytest.raises(WorkspaceOwnershipError):
+        _ = current.baseline
+    with pytest.raises(WorkspaceOwnershipError):
+        await current.configure_git_identity("stale[bot]", 456)
+    with pytest.raises(WorkspaceOwnershipError):
+        await prepare_workspace(pool, binding)
+    with pytest.raises(WorkspaceOwnershipError):
+        stale.optional_candidates()
+    with pytest.raises(WorkspaceOwnershipError):
+        stale.link_selected([])
+    with pytest.raises(WorkspaceOwnershipError):
+        stale.directories()
+
+    assert (successor.path / "draft").read_text() == "new work"
+    name = await asyncio.to_thread(subprocess.check_output, ["git", "config", "user.name"],
+                                   cwd=successor.path, text=True)
+    assert name.strip() == "current[bot]"
+    reopened = await prepare_workspace(pool, target, skills=skills)
+    assert skills.for_workspace(reopened).directories() == (style,)
+    assert (sibling.path / "draft").read_text() == "sibling"
+
+
+@pytest.mark.parametrize("overflow", [False, True])
+async def test_interrupted_cleanup_retries_before_handing_out_the_new_generation(tmp_path, monkeypatch, overflow):
+    # After a failed cleanup the previous checkout still looks like a valid, nonempty repo.
+    root, _, _, pool = seeded_pool(tmp_path)
+    if overflow:
+        await acquire(pool, 999)
+    previous = await acquire(pool, 1)
+    repo = (await pool.get(previous)).path
+    (repo / "README.md").write_text("old tracked edit")
+    (repo / "old.txt").write_text("old untracked edit")
+    (repo / ".venv").mkdir()
+    (repo / ".venv/keep").write_text("warm")
+    target = previous.model_copy(update={"generation": previous.generation + 1, "flow_id": 2})
+
+    async def fail_cleanup(path):
+        raise OSError("temporary cleanup failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("app.worker.workspace.workspace.clean_repository", fail_cleanup)
+        with pytest.raises(OSError, match="temporary cleanup failure"):
+            await prepare_workspace(pool, target)
+
+    restarted = RepositoryWorkspaces(root, "worker-a")
+    with pytest.raises(VcsVerificationError):
+        await restarted.get(target)
+    workspace = await prepare_workspace(restarted, target)
+    assert workspace.path == repo
+    assert (repo / "README.md").read_text() == "base\n"
+    assert not (repo / "old.txt").exists()
+    assert (repo / ".venv/keep").read_text() == "warm"
+    assert workspace.baseline
+
+
+@pytest.mark.parametrize("failure", ["link", "completion"])
+async def test_interrupted_skill_install_retries_only_skills(tmp_path, monkeypatch, failure):
+    root, _, _, pool = seeded_pool(tmp_path)
+    await pool.provision("owner/repo")
+    target = pool.inventory()[1]
+    binding = WorkspaceBinding(workspace=target.workspace, generation=1, repository="owner/repo", flow_id=1)
+    sha = "a" * 40
+    style = pin_style_skill(root, pool.inference_path, binding.workspace, sha)
+    (style / "SKILL.md").write_text("---\nname: style\ndescription: Code style\nalways_on: true\n---\n")
+    receipt = SkillLinks(root, binding.workspace)
+    receipt.unpin()
+    skills = SkillService.for_pool(pool)
+    skills.repository = "owner/skills"
+    KeyValue(root, version_key(pool.inference_path.name, skills.repository)).set(sha)
+    write = pool._save
+
+    def interrupt_completion(workspace):
+        if workspace.binding == binding and not workspace.preparing:
+            raise OSError("interrupted completion")
+        write(workspace)
+
+    def interrupt_link(*args, **kwargs):
+        raise OSError("interrupted link")
+
+    with monkeypatch.context() as patch:
+        if failure == "link":
+            patch.setattr(Path, "symlink_to", interrupt_link)
+        else:
+            patch.setattr(pool, "_save", interrupt_completion)
+        with pytest.raises(OSError, match="interrupted"):
+            await prepare_workspace(pool, binding, skills=skills)
+    interrupted = pool._owned(binding)
+    repo = root / interrupted.relative_path
+    assert interrupted.preparing and interrupted.revision
+    assert receipt.entries() == {"style": str(style)}
+    links = repo / ".agents/skills"
+    assert (links / "style").is_symlink() == (failure == "completion")
+    (repo / "README.md").write_text("preserve aligned checkout")
+    (links / "project").mkdir()
+    (style.parent / "project").mkdir()
+    (style.parent / "project/SKILL.md").write_text(
+        "---\nname: project\ndescription: Keep local\nalways_on: true\n---\n"
+    )
+
+    restarted = RepositoryWorkspaces(root, "worker-a")
+    restored = SkillService.for_pool(restarted)
+    restored.repository = skills.repository
+    with pytest.raises(VcsVerificationError, match="not ready"):
+        await restarted.get(binding)
+    workspace = await prepare_workspace(restarted, binding, skills=restored)
+    assert workspace.baseline == interrupted.revision
+    assert (repo / "README.md").read_text() == "preserve aligned checkout"
+    assert restored.for_workspace(workspace).directories() == (style,)
+    assert (links / "project").is_dir() and not (links / "project").is_symlink()
+    assert receipt.pinned() == sha
+
+    # A completed INITIAL must retain the old snapshot even when the source is disabled.
+    restored.reset()
+    reopened = await prepare_workspace(restarted, binding, skills=restored)
+    assert restored.for_workspace(reopened).directories() == (style,)
+    assert receipt.pinned() == sha
+
+
+async def test_legacy_populated_checkout_without_baseline_is_preserved(tmp_path):
+    root, _, _, pool = seeded_pool(tmp_path)
+    binding = await acquire(pool, 1)
+    workspace = await pool.get(binding)
+    path = workspace.path
+    (path / "draft").write_text("in progress")
+    assert "preparing" not in workspace.model_dump()
+    pool._save(workspace.model_copy(update={"revision": None}))
+    restarted = RepositoryWorkspaces(root, "worker-a")
+    with pytest.raises(VcsVerificationError, match="not ready"):
+        await restarted.get(binding)
+    with pytest.raises(VcsVerificationError, match="no allocation baseline"):
+        await prepare_workspace(restarted, binding)
+    assert (path / "draft").read_text() == "in progress"
+
+
+async def test_initial_losing_authority_during_fetch_preserves_current_checkout(tmp_path, monkeypatch):
+    _, _, _, pool = seeded_pool(tmp_path)
+    previous = await acquire(pool, 1)
+    path = (await pool.get(previous)).path
+    (path / "draft").write_text("in progress")
+    target = previous.model_copy(update={"flow_id": 2, "generation": previous.generation + 1})
+    current = target
+
+    async def fetch(*args, **kwargs):
+        nonlocal current
+        revision = await ensure_seed(*args, **kwargs)
+        current = previous
+        return revision
+
+    monkeypatch.setattr("app.worker.workspace.workspaces.ensure_seed", fetch)
+    with pytest.raises(WorkspaceOwnershipError, match="target changed"):
+        await pool.get(target, initial_target=lambda: current, base_branch="main", skills=SkillService.for_pool(pool))
+    assert (await pool.get(previous)).path == path
+    assert (path / "draft").read_text() == "in progress"
+
+
+async def test_initial_authority_is_local_to_one_get_and_first_sync_does_not_block_siblings(tmp_path, monkeypatch):
+    _, _, _, pool = seeded_pool(tmp_path)
+    other = await acquire(pool, 1)
+    sibling = await pool.get(other)
+    binding = WorkspaceBinding(workspace=pool.inventory()[2].workspace, repository="owner/repo",
+                               generation=1, flow_id=2)
+    skills = SkillService.for_pool(pool)
+    with pytest.raises(WorkspaceOwnershipError, match="target changed"):
+        await pool.get(other, initial_target=lambda: binding, base_branch="main", skills=skills)
+
+    async def fetch(*args, **kwargs):
+        # Inheriting INITIAL authority would deadlock a nested lookup on this repository's lock.
+        async with asyncio.timeout(5):
+            with pytest.raises(WorkspaceOwnershipError):
+                await asyncio.create_task(pool.get(binding))
+            assert (await pool.get(other)).path == sibling.path
+        return await ensure_seed(*args, **kwargs)
+
+    monkeypatch.setattr("app.worker.workspace.workspaces.ensure_seed", fetch)
+    waiting = asyncio.Event()
+    resume = asyncio.Event()
+
+    async def sync():
+        waiting.set()
+        await resume.wait()
+        skills.reset()
+
+    skills.repository = "owner/skills"
+    skills.pending = asyncio.create_task(sync())
+    initializing = asyncio.create_task(prepare_workspace(pool, binding, skills=skills))
+    try:
+        async with asyncio.timeout(5):
+            await waiting.wait()
+            while pool.inventory()[2].flow_id is None or pool._owned(binding).revision is None:
+                await asyncio.sleep(0.01)
+            with pytest.raises(VcsVerificationError, match="not ready"):
+                await pool.get(binding)
+            counts, patch = await sibling.diff()
+            assert counts == WorkspaceDiff(added=0, deleted=0, modified=0) and not patch
+    finally:
+        resume.set()
+        await initializing
+    assert (await pool.get(binding)).baseline
+
+
 @pytest.mark.parametrize("failure", ["seed", "copy"])
 async def test_initial_preparation_retries_in_place_after_filesystem_repair(tmp_path, monkeypatch, failure):
     # A failed INITIAL retains its allocation; retry must not need a new generation or slot.
     root, _, _, pool = seeded_pool(tmp_path, limit=1)
-    target = (await pool.provision("owner/repo"))[1]
+    await pool.provision("owner/repo")
+    target = pool.inventory()[1]
 
     async def failed_seed(*args, **kwargs):
         raise OSError("temporary seed IO failure")
@@ -386,23 +639,24 @@ async def test_initial_preparation_retries_in_place_after_filesystem_repair(tmp_
         if failure == "seed":
             patch.setattr("app.worker.workspace.workspaces.ensure_seed", failed_seed)
         else:
-            patch.setattr("app.worker.workspace.workspaces.shutil.copytree", failed_copy)
+            patch.setattr("app.worker.workspace.workspace.shutil.copytree", failed_copy)
         with pytest.raises(OSError, match="temporary"):
             await acquire(pool, 1)
     restarted = RepositoryWorkspaces(root, "worker-a", limit=1)
     binding = await acquire(restarted, 1)
     assert (binding.workspace, binding.generation) == (target.workspace, target.generation)
-    assert (restarted.path(binding) / "README.md").read_text() == "base\n"
-    assert not (restarted.path(binding) / "partial").exists()
+    repo = (await restarted.get(binding)).path
+    assert (repo / "README.md").read_text() == "base\n"
+    assert not (repo / "partial").exists()
     assert len(restarted.inventory()) == 2
 
 
 async def test_pool_rejects_corrupt_manifest_and_unproven_missing_workspace(tmp_path):
     root, _, _, pool = seeded_pool(tmp_path)
     binding = await acquire(pool, 1)
-    shutil.rmtree(pool.path(binding))
+    shutil.rmtree((await pool.get(binding)).path)
     with pytest.raises(VcsVerificationError, match="missing"):
-        pool.lookup("owner/repo", 1)
+        await pool.get(binding)
     manifest = KeyValue(root, "workspace/slot/" + binding.workspace)
     manifest.set("corrupt")
     with pytest.raises(VcsVerificationError, match="manifest"):
@@ -415,12 +669,10 @@ async def test_pool_does_not_adopt_a_replacement_at_a_previously_removed_locatio
     _, _, seed, pool = seeded_pool(tmp_path)
     await acquire(pool, 1)
     removed = await acquire(pool, 2)
-    path = pool.path(removed)
+    path = (await pool.get(removed)).path
     # Recreate the persisted state left by a pre-v53 worktree removal.
     _git("worktree", "remove", str(path), cwd=seed)
-    slot = pool._owned(pool._load(), removed)
-    slot.directory_identity = None
-    pool._write_slots(slot)
+    pool._save(pool._owned(removed).model_copy(update={"directory_identity": None}))
     shutil.copytree(seed, path)
     with pytest.raises(VcsVerificationError, match="unexpectedly exists"):
         await acquire(pool, 3, previous=removed)
@@ -464,12 +716,12 @@ async def test_bootstrap_clones_atomically_with_current_token_and_task_baseline(
 
     monkeypatch.setattr(vcs, "_run", local_remote)
     pool = RepositoryWorkspaces(root, "worker-a", limit=2)
-    location = (await pool.provision("owner/repo"))[1]
-    binding = await pool.claim("owner/repo", 1, location.workspace, location.generation,
-                               base_branch="trunk", remote="upstream",
-                               push_token=cap)
+    await pool.provision("owner/repo")
+    location = pool.inventory()[1]
+    binding = WorkspaceBinding(repository="owner/repo", flow_id=1, workspace=location.workspace,
+                               generation=location.generation)
+    repo = (await prepare_workspace(pool, binding, base_branch="trunk", remote="upstream", push_token=cap)).path
     assert len(clones) == 1 and (target / ".git").is_dir()
-    repo = pool.path(binding)
     assert (await asyncio.to_thread(subprocess.check_output, ["git", "remote"], cwd=repo,
                                    text=True)).strip() == "upstream"
     assert await asyncio.to_thread(subprocess.check_output,
@@ -479,10 +731,9 @@ async def test_bootstrap_clones_atomically_with_current_token_and_task_baseline(
     (seed / "README.md").write_text("updated trunk\n")
     _git("commit", "-am", "advance non-default baseline", cwd=seed)
     _git("push", "origin", "trunk", cwd=seed)
-    reused = await pool.claim("owner/repo", 2, binding.workspace, binding.generation + 1,
-                              base_branch="trunk", remote="upstream",
-                              push_token=cap)
-    assert (pool.path(reused) / "README.md").read_text() == "updated trunk\n"
+    newer = binding.model_copy(update={"flow_id": 2, "generation": binding.generation + 1})
+    reused = (await prepare_workspace(pool, newer, base_branch="trunk", remote="upstream", push_token=cap)).path
+    assert (reused / "README.md").read_text() == "updated trunk\n"
     assert len(refreshes) == 1 and len(clones) == 1
     assert "push-token" not in (target / ".git/config").read_text()
     assert not list(target.parent.glob("repo.clone-*"))
@@ -520,6 +771,7 @@ async def test_repository_identity_cannot_escape_managed_paths(tmp_path, reposit
 async def test_unsupported_slot_fields_are_rejected_without_adopting_contents(tmp_path):
     root, _, _, pool = seeded_pool(tmp_path, limit=1)
     binding = await acquire(pool, 1)
+    repo = (await pool.get(binding)).path
     manifest = KeyValue(root, "workspace/slot/" + binding.workspace)
     payload = json.loads(kv_text(manifest))
     payload["state"] = "preparing"
@@ -528,13 +780,13 @@ async def test_unsupported_slot_fields_are_rejected_without_adopting_contents(tm
     with pytest.raises(VcsVerificationError, match="manifest"):
         await acquire(RepositoryWorkspaces(root, "worker-a", limit=1), 1)
     assert kv_text(manifest) == before
-    assert pool.path(binding).exists()
+    assert repo.exists()
 
 
 async def test_reuse_refuses_baseline_that_would_overwrite_ignored_cache(tmp_path):
     _, _, seed, pool = seeded_pool(tmp_path)
     binding = await acquire(pool, 1)
-    repo = pool.path(binding)
+    repo = (await pool.get(binding)).path
     (repo / ".venv").mkdir()
     (repo / ".venv/keep").write_text("cache must survive")
     (seed / ".venv").mkdir()
@@ -542,6 +794,8 @@ async def test_reuse_refuses_baseline_that_would_overwrite_ignored_cache(tmp_pat
     commit_and_push(seed, "new baseline conflicts with old cache", add=("-f", ".venv/keep"))
     with pytest.raises(VcsVerificationError):
         await acquire(pool, 2, previous=binding)
+    with pytest.raises(VcsVerificationError):
+        await acquire(RepositoryWorkspaces(pool.root, "worker-a"), 2)
     assert (repo / ".venv/keep").read_text() == "cache must survive"
 
 
@@ -554,7 +808,7 @@ async def test_jj_reuse_preserves_cache_with_unusual_paths_or_blocking_ancestors
     commit_and_push(seed, "ignore cache files as well as directories", add=(".gitignore",))
     await _jj("git", "init", "--colocate", cwd=seed, env={"PATH": os.environ["PATH"]})
     binding = await acquire(pool, 1)
-    repo = pool.path(binding)
+    repo = (await pool.get(binding)).path
     name = ' leading "quote"\nline' if cache == "quoted-path" else "keep"
     if cache == "file-parent":
         preserved = repo / ".venv"
@@ -588,14 +842,15 @@ async def test_jj_copy_refreshes_remote_without_moving_seed_bookmarks(tmp_path, 
     environment = {"PATH": os.environ["PATH"]}
     await init_jj_seed(root, remote, seed, colocated, environment)
     binding = await acquire(pool, 1)
-    assert (pool.path(binding) / ".jj").is_dir()
+    repo = (await pool.get(binding)).path
+    assert (repo / ".jj").is_dir()
     state_command = ["jj", "log", "-r", "@ | main | main@origin", "--no-graph", "-T", "commit_id"]
     before = await asyncio.to_thread(subprocess.check_output, state_command, cwd=seed, env=environment)
     (publisher / "README.md").write_text("updated committed baseline\n")
     commit_and_push(publisher, "advance remote baseline")
     reused = await acquire(pool, 2, previous=binding)
-    assert pool.path(reused) == pool.path(binding)
-    assert (pool.path(reused) / "README.md").read_text() == "updated committed baseline\n"
+    assert (await pool.get(reused)).path == repo
+    assert (repo / "README.md").read_text() == "updated committed baseline\n"
     assert (seed / "README.md").read_text() == "base\n"
     assert await asyncio.to_thread(
         subprocess.check_output, state_command, cwd=seed, env=environment,
@@ -610,7 +865,7 @@ async def test_next_initial_cleans_stopped_jj_edits_when_reusing_directory(tmp_p
     environment = os.environ | {"JJ_USER": "AgentFlow Test", "JJ_EMAIL": "agentflow@example.test"}
     await init_jj_seed(root, remote, seed, colocated, environment)
     binding = await acquire(pool, 1)
-    repo = pool.path(binding)
+    repo = (await pool.get(binding)).path
     (repo / "README.md").write_text("committed agent work\n")
     await _jj("commit", "-m", "agent commit", cwd=repo, env=environment)
     (repo / "README.md").write_text("cancelled edit")
@@ -636,7 +891,7 @@ async def test_cancelled_copy_waits_for_thread_and_cleans_only_owned_partial(
         release.wait()
         return copytree(*args, **kwargs)
 
-    monkeypatch.setattr("app.worker.workspace.workspaces.shutil.copytree", delayed_copy)
+    monkeypatch.setattr("app.worker.workspace.workspace.shutil.copytree", delayed_copy)
     task = asyncio.create_task(acquire(pool, 1))
     try:
         await asyncio.wait_for(entered.wait(), 3)

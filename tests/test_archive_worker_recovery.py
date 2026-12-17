@@ -12,7 +12,7 @@ from app.contracts.protocol.execution import (
     Succeeded,
 )
 from app.contracts.protocol.messages import Registered, parse_server_message
-from app.domain.models import ArchiveReason, FlowState, JobKind, JobState
+from app.domain.models import ArchiveReason, FlowState, JobKind, JobState, WorkspaceBinding
 from app.worker.execution.lifecycle import WorkerExecution
 from app.worker.runtime import WorkerRootLock
 from app.worker.state.execution import ExecutionState
@@ -24,7 +24,7 @@ from tests.test_merge import route_merge
 from tests.test_vcs import _git_fixture
 from tests.test_workflow_transactions import accepted_coding
 from tests.worker_fixtures import managed_tasks, run_worker, serve_socket, worker_runtime
-from tests.worker_storage import journal_json
+from tests.worker_storage import journal_json, prepare_workspace
 
 
 async def matching_pool(store, root, flow, monkeypatch):
@@ -37,8 +37,9 @@ async def matching_pool(store, root, flow, monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr("app.worker.workspace.workspaces.uuid4", lambda: UUID(next(ids)))
         await pool.provision(flow.repo)
-    binding = await pool.claim(flow.repo, flow.id, original.workspace, original.generation,
-                               base_branch="main", remote="origin", push_token=None)
+    binding = WorkspaceBinding(repository=flow.repo, flow_id=flow.id, workspace=original.workspace,
+                               generation=original.generation)
+    await prepare_workspace(pool, binding)
     # Retain another real Flow on the other location, not an unreported synthetic owner.
     for item in pool.inventory():
         assert store.workers.report_workspace("worker-a", "epoch-a", item)
@@ -46,8 +47,9 @@ async def matching_pool(store, root, flow, monkeypatch):
     queued = enqueue_job(store, other.id, JobKind.INITIAL)
     claimed = store.assignments.assign_job("worker-a", "other-token", "epoch-a")
     assert claimed.id == queued.id and claimed.workspace == other_id
-    other_binding = await pool.claim(flow.repo, other.id, claimed.workspace, claimed.generation,
-                                     base_branch="main", remote="origin", push_token=None)
+    other_binding = WorkspaceBinding(repository=flow.repo, flow_id=other.id, workspace=claimed.workspace,
+                                     generation=claimed.generation)
+    await prepare_workspace(pool, other_binding)
     assert store.assignments.finish_assignment(queued.id, "worker-a", "other-token", JobState.DONE, "epoch-a")
     return pool, binding, other_binding
 
@@ -69,7 +71,7 @@ async def test_modern_merge_stops_original_worker_before_reusing_only_its_genera
     owner = None
     try:
         pool, binding, other = await matching_pool(store, root, flow, monkeypatch)
-        repo, other_repo = pool.path(binding), pool.path(other)
+        repo, other_repo = (await pool.get(binding)).path, (await pool.get(other)).path
         baseline = (repo / "README.md").read_bytes()
         (repo / "README.md").write_text("unfinished tracked edit")
         dirty = repo / "coding-output"
@@ -106,7 +108,8 @@ async def test_modern_merge_stops_original_worker_before_reusing_only_its_genera
             task=CodingTask.model_validate(job.payload["coding"]),
         ))
         async def execute(task, _secret, _tool_caller):
-            journal.bind_workspace(pool.lookup(task.repo, task.flow_id))
+            assert (await pool.get(binding)).path == repo
+            journal.bind_workspace(binding)
             await asyncio.Event().wait()
 
         executor = StubExecutor(execute)
@@ -178,16 +181,15 @@ async def test_modern_merge_stops_original_worker_before_reusing_only_its_genera
             replacement = store.assignments.assign_job("worker-a", "next-generation", epoch)
             assert replacement.id == queued.id and replacement.workspace == binding.workspace
             assert replacement.generation == binding.generation + 1
-            reused = await pool.claim(
-                flow.repo, successor.id, replacement.workspace, replacement.generation,
-                base_branch="main", remote="origin", push_token=None,
-            )
-            assert pool.path(reused) == repo and reused.generation == binding.generation + 1
+            reused = WorkspaceBinding(repository=flow.repo, flow_id=successor.id, workspace=replacement.workspace,
+                                      generation=replacement.generation)
+            assert (await prepare_workspace(pool, reused)).path == repo
+            assert (await pool.get(reused)).path == repo
             assert repo.exists() and not dirty.exists()
             assert (repo / "README.md").read_bytes() == baseline
             assert sibling_file.read_text() == "keep this work" and journal_json(sibling) == sibling_bytes
             assert next(item for item in pool.inventory() if item.workspace == other.workspace) == sibling_inventory
-            assert pool.lookup(flow.repo, other.flow_id) == other
+            assert (await pool.get(other)).path == other_repo
             assert store.flows.get_flow_execution(other.flow_id) == sibling_binding
             assert store.jobs.get_job(sibling_job.id) == sibling_job
     finally:

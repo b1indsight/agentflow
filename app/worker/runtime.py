@@ -77,8 +77,9 @@ from app.worker.transport.business import WorkerBusinessCallbacks
 from app.worker.transport.inference import InferenceProtocolError, WorkerInferenceCallbacks
 from app.worker.transport.state import WorkerStateCallbacks, control_ack
 from app.worker.workspace.credentials import push_redactions
+from app.worker.workspace.skill import SkillService
 from app.worker.workspace.vcs import VcsVerificationError
-from app.worker.workspace.workspaces import RepositoryWorkspaces
+from app.worker.workspace.workspaces import RepositoryWorkspaces, WorkspaceOwnershipError
 
 HISTORY_TIMEOUT = 25.0  # Leave time for the reply within the controller's 30-second budget.
 
@@ -236,6 +237,10 @@ class WorkerRuntime:
         )
 
     @cached_property
+    def skills(self) -> SkillService:
+        return SkillService.for_pool(self.workspaces)
+
+    @cached_property
     def files(self) -> FileLinks:
         return FileLinks(self.settings.worker_root)
 
@@ -305,7 +310,7 @@ class WorkerRuntime:
         executor = WorkerExecutor(
             self.settings.worker_root,
             self.coding_agent,
-            worker_id=self.worker_id, state=state, workspaces=self.workspaces,
+            worker_id=self.worker_id, state=state, workspaces=self.workspaces, skills=self.skills,
             allowed_agents={name: self._agents[name] for name in self.settings.allowed_coding_agents},
             renew=self._renew_push_credential,
         )
@@ -347,30 +352,22 @@ class WorkerRuntime:
                 assignment.job_id, assignment.assignment_token,
             ):
                 agent = None if isinstance(assignment.task, WorkspaceInitTask) else assignment.task.coding_agent
-                target = (
-                    record.workspace.workspace if record.workspace else None,
-                    record.workspace.generation if record.workspace else None,
-                    record.workspace.repository if record.workspace else None,
-                    record.coding_agent,
-                )
-                if target != (assignment.workspace, assignment.generation, assignment.task.repo, agent) or (
+                if record.workspace != assignment.binding or record.coding_agent != agent or (
                     execution.state.assignment is not None and execution.state.assignment != assignment
                 ):
                     raise WorkerProtocolError("repeated assignment changed its execution target")
                 return execution
-        slot = next((item for item in self.workspaces.inventory()
-                     if item.workspace == assignment.workspace), None)
-        superseding = (slot is not None and assignment.generation > slot.generation
-                       and isinstance(assignment.task, WorkspaceInitTask))
-        if (slot is None or slot.repository != assignment.task.repo
-                or (not superseding and (slot.generation != assignment.generation
-                                        or slot.flow_id not in {None, assignment.flow_id}))):
-            raise WorkerProtocolError("assignment workspace is unavailable or has a stale generation")
+        try:
+            workspace = self.workspaces.for_assignment(
+                assignment.binding, initial=isinstance(assignment.task, WorkspaceInitTask),
+            )
+        except WorkspaceOwnershipError as error:
+            raise WorkerProtocolError("assignment workspace is unavailable or has a stale generation") from error
         for other in self.executions.values():
             record = other.state.load()
             if (other is not execution and record is not None
                     and record.workspace is not None
-                    and record.workspace.workspace == assignment.workspace
+                    and record.workspace.workspace == workspace.id
                     and other.may_modify_workspace()):
                 raise WorkerProtocolError("workspace has another live or unknown execution")
         if execution is None:

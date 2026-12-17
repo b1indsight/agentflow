@@ -34,7 +34,7 @@ from app.worker.workspace.vcs import VcsOutcome, VcsVerificationError
 from app.worker.workspace.workspaces import RepositoryWorkspaces
 from tests.test_vcs import _git, _git_fixture
 from tests.test_worker_session import _assignment
-from tests.worker_storage import journal_json, manifest_json
+from tests.worker_storage import journal_json, manifest_json, prepare_workspace
 
 
 class RecordingAgent(CodingAgent):
@@ -123,7 +123,8 @@ def assignment_secret() -> PushCapability:
 
 async def assigned_workspace(root: Path) -> tuple[ExecutionState, RepositoryWorkspaces]:
     pool = RepositoryWorkspaces(root, "worker-1")
-    target = (await pool.provision("owner/repo"))[1]
+    await pool.provision("owner/repo")
+    target = pool.inventory()[1]
     received = _assignment(workspace=target.workspace, generation=target.generation)
     received.task = received.task.model_copy(update={
         "attempt_id": 1,
@@ -146,8 +147,7 @@ async def initial_workspace(tmp_path):
     _git("push", "origin", "main", cwd=target)
     journal, pool = await assigned_workspace(tmp_path)
     assignment = journal.assignment
-    await pool.claim("owner/repo", assignment.flow_id, assignment.workspace, assignment.generation,
-                     base_branch="main", remote="origin", push_token=None)
+    await prepare_workspace(pool, journal.workspace_target(assignment))
     return journal, pool
 
 
@@ -159,6 +159,9 @@ async def test_successful_exit_with_invalid_turn_output_fails_verification(
     executor = WorkerExecutor(tmp_path, BackendlessAgent(), worker_id="worker-1", state=journal,
                               workspaces=pool)
 
+    # Even a failed turn should display the diff from the checkout it ran in.
+    lookup = AsyncMock(wraps=pool.get)
+    monkeypatch.setattr(pool, "get", lookup)
     result = await executor.execute(
         CodingTask(
             flow_id=3,
@@ -172,6 +175,8 @@ async def test_successful_exit_with_invalid_turn_output_fails_verification(
 
     assert isinstance(result, CodingResult)
     assert result.exit_code == 65
+    lookup.assert_awaited_once_with(journal.load().workspace)
+    assert result.workspace_diff is not None
     assert result.failure_stage == "result"
     assert result.failure_detail == "invalid coding output"
     assert "invalid coding output" in result.last_message
@@ -188,7 +193,7 @@ async def test_selected_agent_usage_failure_preserves_coding_result(tmp_path, in
                               workspaces=pool, allowed_agents={"amp": selected})
     result = CodingResult(session_id="session-1", last_message="done", exit_code=0)
     monkeypatch.setattr(executor, "_code", AsyncMock(return_value=result))
-    assert await executor.execute(journal.assignment.task, tool_caller=RecordingToolCaller()) is result
+    assert await executor.execute(journal.assignment.task, assignment_secret(), tool_caller=RecordingToolCaller()) is result
     sample.assert_called_once_with("session-1")
     assert not journal.agent_usage
 
@@ -415,7 +420,7 @@ async def test_initial_preparation_failure_does_not_start_agent_or_expose_token(
         async def failed_prepare(*args, **kwargs):
             raise VcsVerificationError("bootstrap", problem)
 
-        monkeypatch.setattr("app.worker.execution.executor.RepositoryWorkspaces.claim", failed_prepare)
+        monkeypatch.setattr("app.worker.execution.executor.RepositoryWorkspaces.get", failed_prepare)
     agent = RecordingAgent()
     journal, pool = await assigned_workspace(tmp_path)
     journal.assignment.task = WorkspaceInitTask(flow_id=journal.flow_id, attempt_id=1, repo="owner/repo",
@@ -523,8 +528,9 @@ async def test_initial_resumes_unfinished_work_with_new_credentials_after_25_hou
     )
     assert isinstance(result, CodingResult)
     assert len(agent.started) == len(agent.resumed) == 1
-    assert agent.started[0][1] == pool.path(pool.lookup("owner/repo", journal.flow_id))
+    assert agent.started[0][1] == (await pool.get(journal.load().workspace)).path
     assert task_content in agent.started[0][0]
+    assert ".github/workflows/" in agent.started[0][0] and "Workflows write" in agent.resumed[0][1]
     assert result.exit_code == 0 and result.delivery_receipt is not None
     assert journal.coding_vcs(1) is VcsKind.GIT and result.branch == "flow/issue-8"
     assert result.delivery_receipt is not None and len(deliveries) == 1
@@ -565,7 +571,7 @@ async def test_stop_preserves_edits_until_next_initial_prepares_new_generation(
     result = await executor.execute(received.task, assignment_secret(), tool_caller=RecordingToolCaller())
     journal.complete(result)
     binding = journal.load().workspace
-    repo = pool.path(binding)
+    repo = (await pool.get(binding)).path
     before = manifest_json(pool)
     owner = WorkerExecution(worker_id="worker-1", executor=executor, state=journal)
     fence = StopFence(request_id="stop", flow_id=received.flow_id, job_id=received.job_id,
@@ -574,21 +580,47 @@ async def test_stop_preserves_edits_until_next_initial_prepares_new_generation(
     assert journal.load().stopped == receipt
     owner.on_stop_accepted(fence)
     assert manifest_json(pool) == before
-    assert pool.lookup("owner/repo", received.flow_id) == binding
+    assert (await pool.get(binding)).path == repo
     assert (repo / "README.md").read_text() == "stopped tracked edit"
     assert (repo / "untracked").read_text() == "stopped untracked edit"
 
-    newer = await pool.claim("owner/repo", received.flow_id, binding.workspace, binding.generation + 1,
-                             base_branch="main", remote="origin", push_token=None)
-    assert newer.generation == binding.generation + 1 and pool.path(newer) == repo
+    newer = binding.model_copy(update={"generation": binding.generation + 1})
+    assert (await prepare_workspace(pool, newer)).path == repo
+    assert (await pool.get(newer)).path == repo
     assert (repo / "README.md").read_text() == "base\n"
     assert not (repo / "untracked").exists()
 
 
+@pytest.mark.parametrize("kind", ["ask", "coding"])
+async def test_late_job_cannot_follow_flow_to_another_checkout(tmp_path, initial_workspace, kind):
+    # A delayed job still selects the original location after the Flow moves.
+    journal, pool = initial_workspace
+    assignment = journal.assignment
+    target = journal.workspace_target(assignment)
+    other = next(item for item in pool.inventory() if item.repository == target.repository and item.flow_id is None)
+    moved = target.model_copy(update={"workspace": other.workspace, "generation": other.generation})
+    repo = (await prepare_workspace(pool, moved)).path
+    (repo / "draft").write_text("in progress")
+    before = manifest_json(pool)
+    agent = RecordingAgent()
+    executor = WorkerExecutor(tmp_path, agent, worker_id=pool.worker_id, state=journal, workspaces=pool)
+    if kind == "ask":
+        assignment.task = AskTask(flow_id=target.flow_id, attempt_id=1, repo=target.repository, issue_number=None,
+                                  task_content="Name the branch", need_naming=True)
+        with pytest.raises(VcsVerificationError, match="ask workspace changed"):
+            await executor.execute(assignment.task, None, tool_caller=RecordingToolCaller())
+    else:
+        result = await executor.execute(assignment.task, assignment_secret(), tool_caller=RecordingToolCaller())
+        assert (result.failure_stage, result.failure_detail) == ("binding", "coding workspace changed")
+    assert not agent.started and not agent.resumed and not journal.load().workspace_bound
+    assert manifest_json(pool) == before
+    assert (repo / "draft").read_text() == "in progress"
+
+
 async def test_ask_short_circuits_without_candidates_and_rejects_workspace_edits(tmp_path, initial_workspace):
     journal, pool = initial_workspace
-    binding = pool.lookup("owner/repo", journal.assignment.flow_id)
-    repo = pool.path(binding)
+    binding = journal.workspace_target(journal.assignment)
+    repo = (await pool.get(binding)).path
 
     # 1. Existing-branch Ask with no optional skills short-circuits with zero agent calls.
     idle_agent = RecordingAgent()

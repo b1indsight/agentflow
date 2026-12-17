@@ -49,6 +49,8 @@ await inspectDelivery();
 
 ## 路径一：有明确改动，需要你审阅
 
+若 GitHub 提示缺少 Workflows 写权限，保留本地提交，核对[安装授权](../architecture/github-app.md#a2-注册与最小权限)后在[原 Flow 继续](continuation.md)。
+
 若第 25 小时第一次推送时令牌已过期，即使留下未提交修改，Agent 也能在原会话和工作区用新凭据继续。它可以改写原提交或新增提交；Worker 验收最终交付的版本。若任务已停止或被改派，旧 Worker 无法再换发。见[首次交付测试](../../tests/test_worker_executor.py)。
 
 编码工具在分配到的目录里工作，提交并推送到本次指定的分支，然后请求开 PR。等详情出现 PR 链接，再点开 GitHub 检查：目标仓库和分支应当正确，PR 顶端应是这次交付的提交。此时任务进入 `review`，由你审核。工具调用的回执或会话里一句“已经完成”，都不能代替这张实际的 PR。[远程交付测试](../../tests/test_remote_e2e.py#L167)检查从领取到关联 PR 的整条路径。

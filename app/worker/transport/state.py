@@ -178,13 +178,14 @@ class WorkerStateCallbacks:
             raise WorkerProtocolError("critical protocol payload rejected; recovery required")
 
     async def on_opened(self) -> None:
+        inventory: tuple[WorkspaceInventory, ...]
         if not self.runtime.settings.execute:
             # The protocol requires one stable default workspace even without a repository root.
-            inventory = [WorkspaceInventory(workspace="0" * 32, repository=None, generation=1, flow_id=None)]
+            inventory = (WorkspaceInventory(workspace="0" * 32, repository=None, generation=1, flow_id=None),)
             repo_limit = 1
         else:
             inventory = self.runtime.workspaces.inventory()
-            repo_limit = self.runtime.settings.worker_repo_workspace_limit
+            repo_limit = self.runtime.workspaces.limit
         coding_agent = self.runtime.registered_coding_agent
         allowed_agents = self.runtime.registered_allowed_agents
         recoveries = []
@@ -197,7 +198,7 @@ class WorkerStateCallbacks:
         # Inventory and journal ordering are independent and may span several pages.
         for start in range(0, len(inventory), MAX_PAYLOAD_ITEMS):
             self._pages.append(InventoryPage(
-                inventory=inventory[start:start + MAX_PAYLOAD_ITEMS],
+                inventory=list(inventory[start:start + MAX_PAYLOAD_ITEMS]),
                 recoveries=[], inventory_complete=False,
             ))
         # The receiver processes a page's inventory before its recovery descriptors.
@@ -365,7 +366,7 @@ class WorkerStateCallbacks:
         if not self._skills_known:
             # The controller sends a configured source before dispatch. Only a fresh assignment
             # without that message implies no source; registration alone also resumes existing jobs.
-            self.runtime.workspaces.skills.reset()
+            self.runtime.skills.reset()
             self._skills_known = True
         started = Started(
             **call_header(),
@@ -490,7 +491,7 @@ class WorkerStateCallbacks:
     async def on_sync_skills(self, call: SyncSkills, message: ServerMessageUnion) -> None:
         if not self.ready:
             raise WorkerProtocolError("skill synchronization requires completed registration")
-        clone = self.runtime.workspaces.skills.sync(call.source)
+        clone = self.runtime.skills.sync(call.source)
         self._skills_known = True
         self._skill_clones.add(clone)
         clone.add_done_callback(self._clone_finished)
@@ -524,7 +525,7 @@ class WorkerStateCallbacks:
         messages: list[WorkerMessageUnion] = [
             Inventory(
                 **message_header(self.session.epoch), control="inventory", payload=[],
-                inventory=inventory[start:start + MAX_PAYLOAD_ITEMS], recoveries=[], inventory_complete=True,
+                inventory=list(inventory[start:start + MAX_PAYLOAD_ITEMS]), recoveries=[], inventory_complete=True,
             )
             for start in range(0, len(inventory), MAX_PAYLOAD_ITEMS)
         ]

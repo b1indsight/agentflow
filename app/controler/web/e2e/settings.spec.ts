@@ -1,4 +1,4 @@
-import { expect, test, type Page, type Route } from "@playwright/test";
+import { expect, type Page, type Route } from "@playwright/test";
 import type { CodingModelSettings, ModelCatalog, WorkerAgent } from "../types";
 import {
   collectPageErrors,
@@ -10,8 +10,10 @@ import {
   mockJson,
   pageOf,
   shot,
+  stillShot,
   singleActivityPage,
 } from "./fixtures";
+import { test, within } from "./locators";
 
 const setting = (
   model: string | null = null,
@@ -27,6 +29,25 @@ const defaults: CodingModelSettings = {
   },
   revision: 0,
 };
+
+function expectLastWrite(
+  state: { puts: object[] },
+  revision: number,
+  models: CodingModelSettings["models"],
+) {
+  expect(state.puts.at(-1)).toEqual(settingsWrite(revision, models));
+}
+
+function settingsWrite(
+  expected_revision: number,
+  models: CodingModelSettings["models"],
+) {
+  return {
+    models: { ...defaults.models, ...models },
+    expected_revision,
+  };
+}
+
 const model = (id: string, efforts: string[], displayName = id) => ({
   id,
   displayName,
@@ -163,6 +184,7 @@ const save = (page: Page) =>
 
 test("Antigravity model and supported effort survive a settings reload", async ({
   page,
+  ui,
 }) => {
   const futureAgent = { model: "vendor/custom", effort: "high" };
   const state = await server(page, {
@@ -170,8 +192,8 @@ test("Antigravity model and supported effort survive a settings reload", async (
     revision: 0,
   });
   await page.goto("/console/#settings");
-  const model = page.getByRole("combobox", { name: "Antigravity 模型" });
-  const effort = page.getByRole("combobox", { name: "Antigravity 推理强度" });
+  const model = ui.combobox("Antigravity 模型");
+  const effort = ui.combobox("Antigravity 推理强度");
   await expect(effort).toHaveValue("");
   await model.selectOption("gemini-test");
   await effort.selectOption("high");
@@ -190,6 +212,7 @@ test("Antigravity model and supported effort survive a settings reload", async (
 
 test("utility models persist independently alongside coding models", async ({
   page,
+  ui,
 }) => {
   const state = await server(page, {
     models: {
@@ -200,20 +223,12 @@ test("utility models persist independently alongside coding models", async ({
     revision: 2,
   });
   await page.goto("/console/#settings");
-  const codexUtility = page.getByRole("combobox", { name: "Codex 工具模型" });
-  const codexUtilityEffort = page.getByRole("combobox", {
-    name: "Codex 工具推理强度",
-  });
-  const ampUtility = page.getByRole("combobox", { name: "Amp 工具模型" });
-  const ampUtilityEffort = page.getByRole("combobox", {
-    name: "Amp 工具推理强度",
-  });
-  const agyUtility = page.getByRole("combobox", {
-    name: "Antigravity 工具模型",
-  });
-  const agyUtilityEffort = page.getByRole("combobox", {
-    name: "Antigravity 工具推理强度",
-  });
+  const codexUtility = ui.combobox("Codex 工具模型");
+  const codexUtilityEffort = ui.combobox("Codex 工具推理强度");
+  const ampUtility = ui.combobox("Amp 工具模型");
+  const ampUtilityEffort = ui.combobox("Amp 工具推理强度");
+  const agyUtility = ui.combobox("Antigravity 工具模型");
+  const agyUtilityEffort = ui.combobox("Antigravity 工具推理强度");
 
   await expect(codexUtility).toHaveValue("");
   await expect(codexUtilityEffort).toHaveValue("");
@@ -229,19 +244,16 @@ test("utility models persist independently alongside coding models", async ({
   await agyUtilityEffort.selectOption("low");
 
   await save(page).click();
-  await expect(page.getByRole("status")).toContainText("设置已保存");
-  expect(state.puts.at(-1)).toEqual({
-    models: {
-      codex: setting("gpt-6.1-sol", "high", "gpt-6-luna", "low"),
-      amp: setting(
-        "anthropic/claude-opus-5-5",
-        "max",
-        "openai/gpt-6.1-sol",
-        "low",
-      ),
-      agy: setting(null, null, "gemini-test", "low"),
-    },
-    expected_revision: 2,
+  await expect(ui.status).toContainText("设置已保存");
+  expectLastWrite(state, 2, {
+    codex: setting("gpt-6.1-sol", "high", "gpt-6-luna", "low"),
+    amp: setting(
+      "anthropic/claude-opus-5-5",
+      "max",
+      "openai/gpt-6.1-sol",
+      "low",
+    ),
+    agy: setting(null, null, "gemini-test", "low"),
   });
 
   await page.reload();
@@ -257,6 +269,7 @@ test("utility models persist independently alongside coding models", async ({
 for (const width of [1440, 390]) {
   test(`worker agent overrides are isolated, guarded and clearable at ${width}px`, async ({
     page,
+    ui,
   }) => {
     await page.setViewportSize({ width, height: 900 });
     await server(page);
@@ -293,17 +306,12 @@ for (const width of [1440, 390]) {
       return route.fulfill({ json: { workers } });
     });
     await page.goto("/console/#settings");
-    const panel = page.getByRole("region", { name: "Worker 与编码后端" });
-    const choice = panel.getByRole("combobox", {
-      name: "上海构建机 (worker-01)",
-    });
-    const other = panel.getByRole("combobox", { name: "worker-02" });
-    await expect(panel.getByRole("form", { name: "worker-01" })).toContainText(
-      "授权后端：Amp、Codex",
-    );
-    const save = panel
-      .getByRole("form", { name: "worker-01" })
-      .getByRole("button", { name: "保存默认值" });
+    const panel = ui.region("Worker 与编码后端");
+    const choice = within(panel).combobox("上海构建机 (worker-01)");
+    const other = within(panel).combobox("worker-02");
+    const workerForm = within(panel).form("worker-01");
+    await expect(workerForm).toContainText("授权后端：Amp、Codex");
+    const save = within(workerForm).button("保存默认值");
     await expect(other.locator("option:checked")).toHaveText(
       "Antigravity · 未授权",
     );
@@ -316,7 +324,7 @@ for (const width of [1440, 390]) {
       "worker_agent_conflict",
     );
     await expect(save).toBeDisabled();
-    await panel.getByRole("button", { name: "重新读取 Worker 设置" }).click();
+    await within(panel).button("重新读取 Worker 设置").click();
     await expect(choice).toHaveValue("amp");
     await save.click();
     await expect(save).toBeDisabled();
@@ -350,15 +358,16 @@ for (const width of [1440, 390]) {
 
   test(`body and code fonts persist and reset independently at ${width}px`, async ({
     page,
+    ui,
   }) => {
     await page.setViewportSize({ width, height: 950 });
     await server(page);
     await page.goto("/console/#settings");
-    const form = page.getByRole("form", { name: "显示字体" });
+    const form = ui.form("显示字体");
     const code = form.locator("code");
     const bodyInput = form.getByLabel("正文字体");
     const codeInput = form.getByLabel("代码字体");
-    const apply = form.getByRole("button", { name: "保存字体" });
+    const apply = within(form).button("保存字体");
     await expect(form).toHaveCSS("font-family", /^Inter,/);
     const defaultCode =
       /^"Monaspace Neon", "Microsoft Sans Serif", ui-monospace,/;
@@ -393,7 +402,7 @@ for (const width of [1440, 390]) {
       "font-family",
       /^"Courier New", monospace,/,
     );
-    await page.getByRole("link", { name: "设置", exact: true }).click();
+    await ui.exactLink("设置").click();
     await expect(bodyInput).toHaveValue("Georgia, serif");
     await expect(codeInput).toHaveValue('"Courier New", monospace');
     await codeInput.fill("");
@@ -405,18 +414,19 @@ for (const width of [1440, 390]) {
 
   test(`skill repository can be saved, reloaded and cleared at ${width}px`, async ({
     page,
+    ui,
   }) => {
     await page.setViewportSize({ width, height: 950 });
     const state = await server(page);
     await page.goto("/console/#settings");
     const choice = page.getByLabel("Skill 仓库", { exact: true });
-    const submit = page.getByRole("button", { name: "保存仓库" });
+    const submit = ui.button("保存仓库");
     await expect(choice).toBeEnabled();
     await expect(submit).toBeDisabled();
     await shot(page, `skill-empty-${width}`);
     // Open the picker itself so a regression to an unstyled system popup is visible.
     await choice.click();
-    const repository = choice.getByRole("option", { name: "owner/skills" });
+    const repository = within(choice).option("owner/skills");
     await expect(repository).toBeVisible();
     await shot(page, `skill-picker-${width}`);
     await repository.click();
@@ -437,6 +447,7 @@ for (const width of [1440, 390]) {
 
 test("an empty discovery is distinct from a failed provider and keeps saved defaults", async ({
   page,
+  ui,
 }) => {
   const state = await server(page, {
     ...defaults,
@@ -456,7 +467,7 @@ test("an empty discovery is distinct from a failed provider and keeps saved defa
     }),
   );
   await page.goto("/console/#settings");
-  const coding = page.getByRole("region", { name: "Code agent 模型" });
+  const coding = ui.region("Code agent 模型");
   await expect(coding.getByText("Codex 目录未返回模型")).toBeVisible();
   await expect(coding.getByText("Amp 模型目录不可用")).toBeVisible();
   await expect(codex(page).locator("option")).toHaveCount(1);
@@ -469,6 +480,7 @@ test("an empty discovery is distinct from a failed provider and keeps saved defa
 for (const width of [1440, 390]) {
   test(`dynamic catalog refresh discovers models without changing draft or revision at ${width}px`, async ({
     page,
+    ui,
   }) => {
     await page.setViewportSize({ width, height: 900 });
     const state = await server(page, {
@@ -487,8 +499,8 @@ for (const width of [1440, 390]) {
     );
     // A worker comes online while another goes offline. Neither discovery nor its retry is a settings reread.
     const reads = state.reads.length;
-    const utility = page.getByRole("region", { name: "工具模型", exact: true });
-    const refresh = utility.getByRole("button", { name: "刷新工具模型目录" });
+    const utility = ui.exactRegion("工具模型");
+    const refresh = within(utility).button("刷新工具模型目录");
     await mockJson(page, "**/api/settings/model-catalog", {
       codex: {
         status: "partial",
@@ -521,21 +533,18 @@ for (const width of [1440, 390]) {
     expect(state.reads).toHaveLength(reads);
     expect(state.puts).toHaveLength(0);
     await save(page).click();
-    await expect(page.getByRole("status")).toContainText("设置已保存");
+    await expect(ui.status).toContainText("设置已保存");
     expect(state.puts).toEqual([
-      {
-        models: {
-          codex: setting("new-model", "high"),
-          amp: setting("anthropic/claude-opus-5-5", "max"),
-          agy: setting(),
-        },
-        expected_revision: 4,
-      },
+      settingsWrite(4, {
+        codex: setting("new-model", "high"),
+        amp: setting("anthropic/claude-opus-5-5", "max"),
+      }),
     ]);
   });
 
   test(`settings save, reload, defaults and accessible layout at ${width}px`, async ({
     page,
+    ui,
   }) => {
     await page.setViewportSize({ width, height: width === 390 ? 1200 : 1000 });
     const errors = collectPageErrors(page);
@@ -553,11 +562,9 @@ for (const width of [1440, 390]) {
     await expect(codexEffort(page).locator("option:checked")).toHaveText("mid");
     await expect(ampEffort(page)).toHaveValue("");
     await expect(ampEffort(page)).toBeDisabled();
-    await expect(
-      page
-        .getByRole("region", { name: "Code agent 模型" })
-        .getByRole("textbox"),
-    ).toHaveCount(0);
+    await expect(ui.region("Code agent 模型").getByRole("textbox")).toHaveCount(
+      0,
+    );
     await expect(
       amp(page).locator(
         'option:is([value="low"], [value="medium"], [value="high"], [value="xhigh"])',
@@ -567,29 +574,18 @@ for (const width of [1440, 390]) {
       page.getByText(/预设快照|当前设置已读取|模型默认/),
     ).toHaveCount(0);
     await expect(page.getByText(/^(Codex|Amp) 推理强度$/)).toHaveCount(0);
-    await expect(
-      page.getByRole("link", { name: "设置", exact: true }),
-    ).toHaveText("");
+    await expect(ui.exactLink("设置")).toHaveText("");
     await expect(save(page)).toBeEnabled();
-    await shot(page, `code-agent-settings-compact-default-${width}`, {
-      animations: "disabled",
-    });
+    await stillShot(page, `code-agent-settings-compact-default-${width}`);
     await save(page).click();
     await expect(save(page)).toBeDisabled();
-    expect(state.puts.at(-1)).toEqual({
-      models: {
-        codex: setting(null, "medium"),
-        amp: setting(),
-        agy: setting(),
-      },
-      expected_revision: 0,
-    });
+    expectLastWrite(state, 0, { codex: setting(null, "medium") });
 
     await codex(page).selectOption("gpt-6.1-sol");
     await amp(page).selectOption("anthropic/claude-opus-5-5");
     await expect(codexEffort(page)).toHaveValue("medium");
     await expect(ampEffort(page)).toHaveValue("medium");
-    await expect(page.getByText("未保存修改", { exact: true })).toBeVisible();
+    await expect(ui.exactText("未保存修改")).toBeVisible();
     expect(state.puts).toHaveLength(1);
     await codex(page).focus();
     await page.keyboard.press("Tab");
@@ -598,24 +594,16 @@ for (const width of [1440, 390]) {
     await expect(amp(page)).toBeFocused();
     await page.keyboard.press("Tab");
     await expect(ampEffort(page)).toBeFocused();
-    await shot(page, `code-agent-settings-compact-selected-${width}`, {
-      animations: "disabled",
-    });
+    await stillShot(page, `code-agent-settings-compact-selected-${width}`);
     await codexEffort(page).selectOption("xhigh");
     await ampEffort(page).selectOption("max");
     await save(page).click();
-    await expect(page.getByRole("status")).toContainText("设置已保存");
-    expect(state.puts.at(-1)).toEqual({
-      models: {
-        codex: setting("gpt-6.1-sol", "xhigh"),
-        amp: setting("anthropic/claude-opus-5-5", "max"),
-        agy: setting(),
-      },
-      expected_revision: 1,
+    await expect(ui.status).toContainText("设置已保存");
+    expectLastWrite(state, 1, {
+      codex: setting("gpt-6.1-sol", "xhigh"),
+      amp: setting("anthropic/claude-opus-5-5", "max"),
     });
-    await shot(page, `code-agent-settings-compact-saved-${width}`, {
-      animations: "disabled",
-    });
+    await stillShot(page, `code-agent-settings-compact-saved-${width}`);
 
     await page.reload();
     await expect(codex(page)).toHaveValue("gpt-6.1-sol");
@@ -627,14 +615,7 @@ for (const width of [1440, 390]) {
     await codexEffort(page).selectOption("medium");
     await save(page).click();
     await expect(save(page)).toBeDisabled();
-    expect(state.puts.at(-1)).toEqual({
-      models: {
-        codex: setting(null, "medium"),
-        amp: setting(),
-        agy: setting(),
-      },
-      expected_revision: 2,
-    });
+    expectLastWrite(state, 2, { codex: setting(null, "medium") });
     await page.reload();
     await expect(codex(page)).toHaveValue("");
     await expect(amp(page)).toHaveValue("");
@@ -647,25 +628,22 @@ for (const width of [1440, 390]) {
 
   test(`settings read failure, validation and conflict preserve drafts at ${width}px`, async ({
     page,
+    ui,
   }) => {
     await page.setViewportSize({ width, height: width === 390 ? 1200 : 1000 });
     const state = await server(page);
     state.get = (route) =>
       route.fulfill({ status: 503, json: { detail: "database_unavailable" } });
     await page.goto("/console/#settings");
-    await expect(page.getByRole("alert")).toContainText("设置读取失败");
+    await expect(ui.alert).toContainText("设置读取失败");
     await expect(codex(page)).toBeDisabled();
     await expect(amp(page)).toBeDisabled();
     await expect(codexEffort(page)).toBeDisabled();
     await expect(ampEffort(page)).toBeDisabled();
     await expect(save(page)).toBeDisabled();
-    await shot(page, `code-agent-settings-compact-read-error-${width}`, {
-      animations: "disabled",
-    });
+    await stillShot(page, `code-agent-settings-compact-read-error-${width}`);
     state.get = null;
-    await page
-      .getByRole("button", { name: "重新读取设置", exact: true })
-      .click();
+    await ui.exactButton("重新读取设置").click();
     await expect(codex(page)).toBeEnabled();
     await codex(page).selectOption("gpt-6.1-sol");
     await amp(page).selectOption("openai/gpt-6.1-sol");
@@ -674,7 +652,7 @@ for (const width of [1440, 390]) {
     state.put = (route) =>
       route.fulfill({ status: 422, json: { detail: "invalid_model" } });
     await save(page).click();
-    await expect(page.getByRole("alert")).toContainText("校验失败");
+    await expect(ui.alert).toContainText("校验失败");
     await expect(codex(page)).toHaveValue("gpt-6.1-sol");
     await expect(amp(page)).toHaveValue("openai/gpt-6.1-sol");
     await expect(codexEffort(page)).toHaveValue("xhigh");
@@ -683,14 +661,12 @@ for (const width of [1440, 390]) {
       route.fulfill({ status: 409, json: { detail: "settings_conflict" } });
     await codex(page).selectOption("gpt-6-astra");
     await save(page).click();
-    await expect(page.getByRole("alert")).toContainText("设置冲突");
+    await expect(ui.alert).toContainText("设置冲突");
     await expect(save(page)).toBeDisabled();
     await expect(codex(page)).toHaveValue("gpt-6-astra");
     await expect(codexEffort(page)).toHaveValue("xhigh");
     await expect(ampEffort(page)).toHaveValue("max");
-    await shot(page, `code-agent-settings-compact-conflict-${width}`, {
-      animations: "disabled",
-    });
+    await stillShot(page, `code-agent-settings-compact-conflict-${width}`);
     state.saved = {
       models: {
         codex: setting("another-owner-tab", "medium"),
@@ -701,32 +677,24 @@ for (const width of [1440, 390]) {
     };
     state.get = (route) =>
       route.fulfill({ status: 503, json: { detail: "database_unavailable" } });
-    await page
-      .getByRole("button", { name: "重新读取设置", exact: true })
-      .click();
+    await ui.exactButton("重新读取设置").click();
     await expect(page.getByText(/设置读取失败/)).toBeVisible();
     await expect(codex(page)).toHaveValue("gpt-6-astra");
     await expect(save(page)).toBeDisabled();
     state.get = null;
-    await page
-      .getByRole("button", { name: "重新读取设置", exact: true })
-      .click();
-    await expect(
-      page.getByRole("region", { name: "服务器当前设置" }),
-    ).toContainText("another-owner-tab");
+    await ui.exactButton("重新读取设置").click();
+    await expect(ui.region("服务器当前设置")).toContainText(
+      "another-owner-tab",
+    );
     await expect(codex(page)).toHaveValue("gpt-6-astra");
     await expect(codexEffort(page)).toHaveValue("xhigh");
     await expect(ampEffort(page)).toHaveValue("max");
     state.put = null;
     await save(page).click();
-    await expect(page.getByRole("status")).toContainText("设置已保存");
-    expect(state.puts.at(-1)).toEqual({
-      models: {
-        codex: setting("gpt-6-astra", "xhigh"),
-        amp: setting("openai/gpt-6.1-sol", "max"),
-        agy: setting(),
-      },
-      expected_revision: 7,
+    await expect(ui.status).toContainText("设置已保存");
+    expectLastWrite(state, 7, {
+      codex: setting("gpt-6-astra", "xhigh"),
+      amp: setting("openai/gpt-6.1-sol", "max"),
     });
   });
 }
@@ -739,6 +707,7 @@ for (const outcome of [
 ] as const) {
   test(`settings unknown ${outcome} write is verified without another PUT or draft replacement`, async ({
     page,
+    ui,
   }) => {
     const state = await server(page);
     await page.goto("/console/#settings");
@@ -774,7 +743,7 @@ for (const outcome of [
       });
     };
     await save(page).click();
-    await expect(page.getByRole("alert")).toContainText("保存结果未知");
+    await expect(ui.alert).toContainText("保存结果未知");
     await expect(save(page)).toBeDisabled();
     if (outcome === "network") {
       for (const width of [1440, 390]) {
@@ -786,18 +755,14 @@ for (const outcome of [
         await expect(amp(page)).toHaveValue("anthropic/claude-opus-5-5");
         await expect(codexEffort(page)).toHaveValue("xhigh");
         await expect(ampEffort(page)).toHaveValue("max");
-        await expect(
-          page.getByRole("button", { name: "回读核对", exact: true }),
-        ).toBeEnabled();
-        await shot(page, `code-agent-settings-compact-unknown-${width}`, {
-          animations: "disabled",
-        });
+        await expect(ui.exactButton("回读核对")).toBeEnabled();
+        await stillShot(page, `code-agent-settings-compact-unknown-${width}`);
       }
     }
     // Navigating away must not clear the uncertain-write lock and allow a blind resend.
-    await page.getByRole("button", { name: "返回看板" }).click();
-    await page.getByRole("link", { name: "设置", exact: true }).click();
-    await expect(page.getByRole("status")).toContainText("已回读核对");
+    await ui.button("返回看板").click();
+    await ui.exactLink("设置").click();
+    await expect(ui.status).toContainText("已回读核对");
     await expect(codex(page)).toHaveValue("gpt-6.1-sol");
     await expect(codexEffort(page)).toHaveValue("xhigh");
     await expect(ampEffort(page)).toHaveValue("max");
@@ -806,32 +771,26 @@ for (const outcome of [
     // An effort-only edit must be dirty and share the same uncertain-write protection.
     await codexEffort(page).selectOption("high");
     await save(page).click();
-    await expect(page.getByRole("alert")).toContainText("保存结果未知");
-    await expect(
-      page.getByRole("button", { name: "使用服务器设置", exact: true }),
-    ).toHaveCount(0);
+    await expect(ui.alert).toContainText("保存结果未知");
+    await expect(ui.exactButton("使用服务器设置")).toHaveCount(0);
     await codexEffort(page).selectOption("medium");
     await ampEffort(page).selectOption("xhigh");
     state.get = (route) =>
       route.fulfill({ status: 503, json: { detail: "database_unavailable" } });
-    await page.getByRole("button", { name: "回读核对", exact: true }).click();
+    await ui.exactButton("回读核对").click();
     await expect(page.getByText(/设置读取失败/)).toBeVisible();
     await expect(save(page)).toBeDisabled();
     // Matching models and a newer revision cannot confirm a write whose effort differs.
     state.saved.models.codex.effort = "high";
     state.saved.models.amp.effort = "low";
     state.get = null;
-    await page.getByRole("button", { name: "回读核对", exact: true }).click();
-    await expect(page.getByRole("status")).toContainText("与上次提交不同");
-    await expect(
-      page.getByRole("region", { name: "服务器当前设置" }),
-    ).toBeVisible();
+    await ui.exactButton("回读核对").click();
+    await expect(ui.status).toContainText("与上次提交不同");
+    await expect(ui.region("服务器当前设置")).toBeVisible();
     await expect(codexEffort(page)).toHaveValue("medium");
     await expect(ampEffort(page)).toHaveValue("xhigh");
     expect(state.puts).toHaveLength(2);
-    await page
-      .getByRole("button", { name: "使用服务器设置", exact: true })
-      .click();
+    await ui.exactButton("使用服务器设置").click();
     await expect(codex(page)).toHaveValue("gpt-6.1-sol");
     await expect(codexEffort(page)).toHaveValue("high");
     await expect(ampEffort(page)).toHaveValue("low");
@@ -841,6 +800,7 @@ for (const outcome of [
 
 test("settings isolates late reads, saving and route changes from the current draft", async ({
   page,
+  ui,
 }) => {
   const state = await server(page);
   await page.goto("/console/#settings");
@@ -858,11 +818,11 @@ test("settings isolates late reads, saving and route changes from the current dr
       },
     });
   };
-  await page.getByRole("button", { name: "刷新当前视图" }).click();
-  await expect(page.getByRole("status")).toContainText("正在读取设置");
+  await ui.button("刷新当前视图").click();
+  await expect(ui.status).toContainText("正在读取设置");
   await codexEffort(page).selectOption("xhigh");
   gate.resolve();
-  await expect(page.getByRole("status")).not.toContainText("正在读取设置");
+  await expect(ui.status).not.toContainText("正在读取设置");
   await expect(codex(page)).toHaveValue("");
   await expect(codexEffort(page)).toHaveValue("xhigh");
   const pending = deferred();
@@ -880,14 +840,14 @@ test("settings isolates late reads, saving and route changes from the current dr
     });
   };
   await save(page).dblclick();
-  await expect(page.getByRole("status")).toContainText("正在保存");
+  await expect(ui.status).toContainText("正在保存");
   await expect(codex(page)).toBeDisabled();
   await expect(codexEffort(page)).toBeDisabled();
   await expect(ampEffort(page)).toBeDisabled();
-  await page.getByRole("button", { name: "刷新当前视图" }).click();
+  await ui.button("刷新当前视图").click();
   expect(state.puts).toHaveLength(1);
   pending.resolve();
-  await expect(page.getByRole("status")).toContainText("设置已保存");
+  await expect(ui.status).toContainText("设置已保存");
   await expect(codex(page)).toHaveValue("");
   await expect(codexEffort(page)).toHaveValue("xhigh");
 
@@ -898,9 +858,9 @@ test("settings isolates late reads, saving and route changes from the current dr
     await route.fulfill({ json: defaults });
     oldDone.resolve();
   };
-  await page.getByRole("button", { name: "刷新当前视图" }).click();
-  await expect(page.getByRole("status")).toContainText("正在读取设置");
-  await page.getByRole("button", { name: "返回看板" }).click();
+  await ui.button("刷新当前视图").click();
+  await expect(ui.status).toContainText("正在读取设置");
+  await ui.button("返回看板").click();
   state.get = null;
   state.saved = {
     ...defaults,
@@ -912,7 +872,7 @@ test("settings isolates late reads, saving and route changes from the current dr
     },
     revision: 2,
   };
-  await page.getByRole("link", { name: "设置", exact: true }).click();
+  await ui.exactLink("设置").click();
   await expect(codex(page)).toHaveValue("new-route-model");
   oldGate.resolve();
   await oldDone.promise;
@@ -923,12 +883,13 @@ test("settings isolates late reads, saving and route changes from the current dr
 
 test("settings malformed reads and auth refusals stay actionable without changing the draft", async ({
   page,
+  ui,
 }) => {
   const state = await server(page);
   state.get = (route) =>
     route.fulfill({ status: 401, json: { detail: "unauthorized" } });
   await page.goto("/console/#settings");
-  await expect(page.getByRole("alert")).toContainText("登录已失效");
+  await expect(ui.alert).toContainText("登录已失效");
   await expect(save(page)).toBeDisabled();
   for (const malformed of [
     {
@@ -948,26 +909,25 @@ test("settings malformed reads and auth refusals stay actionable without changin
     },
   ]) {
     state.get = (route) => route.fulfill({ json: malformed });
-    await page
-      .getByRole("button", { name: "重新读取设置", exact: true })
-      .click();
-    await expect(page.getByRole("alert")).toContainText("设置响应不完整");
+    await ui.exactButton("重新读取设置").click();
+    await expect(ui.alert).toContainText("设置响应不完整");
     await expect(save(page)).toBeDisabled();
   }
   state.get = null;
-  await page.getByRole("button", { name: "重新读取设置", exact: true }).click();
+  await ui.exactButton("重新读取设置").click();
   await expect(codex(page)).toBeEnabled();
   await codex(page).selectOption("gpt-6.1-sol");
   state.put = (route) =>
     route.fulfill({ status: 403, json: { detail: "forbidden" } });
   await save(page).click();
-  await expect(page.getByRole("alert")).toContainText("没有操作权限");
+  await expect(ui.alert).toContainText("没有操作权限");
   await expect(codex(page)).toHaveValue("gpt-6.1-sol");
   expect(state.puts).toHaveLength(1);
 });
 
 test("settings preserves noncatalog current identifiers through selection, rereads and exact saves", async ({
   page,
+  ui,
 }) => {
   // An offline worker can leave saved IDs absent from discovery; never silently save them as null.
   const state = await server(page, {
@@ -998,14 +958,10 @@ test("settings preserves noncatalog current identifiers through selection, rerea
   await codex(page).selectOption("gpt-6.1-sol");
   await expect(codexEffort(page)).toHaveValue("medium");
   await save(page).click();
-  await expect(page.getByRole("status")).toContainText("设置已保存");
-  expect(state.puts.at(-1)).toEqual({
-    models: {
-      codex: setting("gpt-6.1-sol", "medium"),
-      amp: setting("future-provider/Future-Model", "future-amp-effort"),
-      agy: setting(),
-    },
-    expected_revision: 4,
+  await expect(ui.status).toContainText("设置已保存");
+  expectLastWrite(state, 4, {
+    codex: setting("gpt-6.1-sol", "medium"),
+    amp: setting("future-provider/Future-Model", "future-amp-effort"),
   });
   await amp(page).selectOption("minimax/MiniMax-M3");
   state.saved = {
@@ -1018,29 +974,21 @@ test("settings preserves noncatalog current identifiers through selection, rerea
     },
     revision: 6,
   };
-  await page.getByRole("button", { name: "刷新当前视图" }).click();
-  await expect(
-    page.getByRole("region", { name: "服务器当前设置" }),
-  ).toContainText("server/newer-amp");
+  await ui.button("刷新当前视图").click();
+  await expect(ui.region("服务器当前设置")).toContainText("server/newer-amp");
   await expect(codex(page)).toHaveValue("gpt-6.1-sol");
   await expect(amp(page)).toHaveValue("minimax/MiniMax-M3");
-  await page
-    .getByRole("button", { name: "使用服务器设置", exact: true })
-    .click();
+  await ui.exactButton("使用服务器设置").click();
   await expect(codex(page)).toHaveValue("server-newer-codex");
   await expect(amp(page)).toHaveValue("server/newer-amp");
   await expect(codexEffort(page)).toHaveValue("another-codex-effort");
   await expect(ampEffort(page)).toHaveValue("another-amp-effort");
   await codex(page).selectOption("gpt-6.1-terra");
   await save(page).click();
-  await expect(page.getByRole("status")).toContainText("设置已保存");
-  expect(state.puts.at(-1)).toEqual({
-    models: {
-      codex: setting("gpt-6.1-terra", "medium"),
-      amp: setting("server/newer-amp", "another-amp-effort"),
-      agy: setting(),
-    },
-    expected_revision: 6,
+  await expect(ui.status).toContainText("设置已保存");
+  expectLastWrite(state, 6, {
+    codex: setting("gpt-6.1-terra", "medium"),
+    amp: setting("server/newer-amp", "another-amp-effort"),
   });
   await page.reload();
   await expect(amp(page)).toHaveValue("server/newer-amp");
@@ -1051,75 +999,55 @@ test("settings model-dependent efforts preserve compatible selections and reset 
   page,
 }) => {
   const state = await server(page);
+  const codexOptions = codexEffort(page).locator("option");
+  const xhigh = codexEffort(page).locator('option[value="xhigh"]');
+  const ampOptions = ampEffort(page).locator("option");
+  const effortLabels = ["low", "mid", "high", "xhigh", "max"];
   await page.goto("/console/#settings");
   await expect(codexEffort(page)).toBeEnabled();
-  await expect(codexEffort(page).locator("option")).toHaveText([
-    "low",
-    "mid",
-    "high",
-    "xhigh",
-    "max",
-  ]);
-  await expect(ampEffort(page).locator("option")).toHaveText(["—"]);
+  await expect(codexOptions).toHaveText(effortLabels);
+  await expect(ampOptions).toHaveText(["—"]);
   await expect(ampEffort(page)).toBeDisabled();
   await codex(page).selectOption("gpt-6.1-sol");
-  await expect(codexEffort(page).locator("option")).toHaveText([
-    "low",
-    "mid",
-    "high",
-    "xhigh",
-    "max",
-  ]);
+  await expect(codexOptions).toHaveText(effortLabels);
   await codexEffort(page).selectOption("xhigh");
   await codex(page).selectOption("gpt-6-astra");
   await expect(codexEffort(page)).toHaveValue("xhigh");
   await codex(page).selectOption("gpt-6-luna");
   await expect(codexEffort(page)).toHaveValue("medium");
-  await expect(codexEffort(page).locator('option[value="xhigh"]')).toHaveCount(
-    0,
-  );
+  await expect(xhigh).toHaveCount(0);
   await codexEffort(page).selectOption("max");
   await codex(page).selectOption("gpt-5.6-luna");
   await expect(codexEffort(page)).toHaveValue("max");
-  await expect(codexEffort(page).locator('option[value="xhigh"]')).toHaveCount(
-    0,
-  );
+  await expect(xhigh).toHaveCount(0);
   await amp(page).selectOption("anthropic/claude-opus-5-5");
   await expect(ampEffort(page)).toHaveValue("medium");
-  await expect(ampEffort(page).locator("option")).toHaveText([
-    "low",
-    "mid",
-    "high",
-    "xhigh",
-    "max",
-  ]);
+  await expect(ampOptions).toHaveText(effortLabels);
   await ampEffort(page).selectOption("max");
   await amp(page).selectOption("deepseek/deepseek-v4.1-flash");
   await expect(ampEffort(page)).toHaveValue("max");
   await amp(page).selectOption("xai/grok-4.5");
   await expect(ampEffort(page)).toHaveValue("");
-  await expect(ampEffort(page).locator("option")).toHaveText(["—"]);
+  await expect(ampOptions).toHaveText(["—"]);
   await expect(ampEffort(page)).toBeDisabled();
   await amp(page).selectOption("google-vertex/gemini-3.1-pro-preview");
   await ampEffort(page).selectOption("medium");
   await amp(page).selectOption("anthropic/claude-sonnet-4-6");
   await expect(ampEffort(page)).toHaveValue("");
-  await expect(ampEffort(page).locator("option")).toHaveText([
-    "选择强度",
-    "high",
-  ]);
+  await expect(ampOptions).toHaveText(["选择强度", "high"]);
   await expect(save(page)).toBeDisabled();
   await ampEffort(page).selectOption("high");
   await expect(save(page)).toBeEnabled();
   await amp(page).selectOption("");
   await expect(ampEffort(page)).toHaveValue("");
-  await expect(ampEffort(page).locator("option")).toHaveCount(1);
+  await expect(ampOptions).toHaveCount(1);
   await expect(ampEffort(page)).toBeDisabled();
   expect(state.puts).toHaveLength(0);
 });
 
 test("settings labels saved noncatalog efforts explicitly even for known or zero-effort models", async ({
   page,
+  ui,
 }) => {
   const state = await server(page, {
     ...defaults,
@@ -1139,19 +1067,15 @@ test("settings labels saved noncatalog efforts explicitly even for known or zero
   await expect(ampEffort(page).locator("option:checked")).toContainText(
     "目录外",
   );
-  await page.getByRole("button", { name: "刷新当前视图" }).click();
+  await ui.button("刷新当前视图").click();
   await expect(save(page)).toBeDisabled();
   await expect(ampEffort(page)).toHaveValue("future-amp-effort");
   await codexEffort(page).selectOption("high");
   await save(page).click();
-  await expect(page.getByRole("status")).toContainText("设置已保存");
-  expect(state.puts.at(-1)).toEqual({
-    models: {
-      codex: setting("gpt-6.1-sol", "high"),
-      amp: setting("xai/grok-4.5", "future-amp-effort"),
-      agy: setting(),
-    },
-    expected_revision: 0,
+  await expect(ui.status).toContainText("设置已保存");
+  expectLastWrite(state, 0, {
+    codex: setting("gpt-6.1-sol", "high"),
+    amp: setting("xai/grok-4.5", "future-amp-effort"),
   });
   await amp(page).selectOption("xai/grok-build-0.1");
   await expect(ampEffort(page)).toHaveValue("");
@@ -1161,6 +1085,7 @@ test("settings labels saved noncatalog efforts explicitly even for known or zero
 for (const width of [1440, 390]) {
   test(`settings deep links, refresh and browser navigation preserve query, board and conversation cache at ${width}px`, async ({
     page,
+    ui,
   }) => {
     await page.setViewportSize({ width, height: 1000 });
     const state = await server(page);
@@ -1176,67 +1101,53 @@ for (const width of [1440, 390]) {
     expect([...new Set(state.reads)].sort()).toEqual(settingsPaths);
     // Development StrictMode may abort a first mount read; count only the explicit refresh delta.
     const initialReads = state.reads.length;
-    await page.getByRole("button", { name: "刷新当前视图" }).click();
+    await ui.button("刷新当前视图").click();
     await expect
       .poll(() => state.reads.slice(initialReads).sort())
       .toEqual(settingsPaths);
-    await page.getByRole("button", { name: "返回看板" }).click();
-    await expect(
-      page.getByRole("button", { name: /模型设置导航回归/ }),
-    ).toBeVisible();
-    await expect(
-      page.getByRole("combobox", { name: "搜索任务与筛选条件" }),
-    ).toHaveValue("repo:agentflow");
+    await ui.button("返回看板").click();
+    await expect(ui.button(/模型设置导航回归/)).toBeVisible();
+    await expect(ui.combobox("搜索任务与筛选条件")).toHaveValue(
+      "repo:agentflow",
+    );
     const boardReads = state.reads.filter(
       (path) => path === "/api/flows",
     ).length;
-    await page.getByRole("button", { name: /模型设置导航回归/ }).click();
+    await ui.button(/模型设置导航回归/).click();
     await expect(page).toHaveURL(/#flow\/42\/conversation$/);
-    await expect(
-      page.getByRole("tab", { name: "会话", exact: true }),
-    ).toHaveAttribute("aria-selected", "true");
-    await expect(
-      page.getByRole("button", { name: "已到当前本地快照末尾 · 点击刷新" }),
-    ).toBeVisible();
+    await expect(ui.exactTab("会话")).toHaveAttribute("aria-selected", "true");
+    await expect(ui.button("已到当前本地快照末尾 · 点击刷新")).toBeVisible();
     const activityReads = state.reads.filter((path) =>
       path.endsWith("/activity"),
     ).length;
-    if (width === 390)
-      await page.getByRole("button", { name: "切换任务" }).click();
-    await page.getByRole("link", { name: "设置", exact: true }).click();
+    if (width === 390) await ui.button("切换任务").click();
+    await ui.exactLink("设置").click();
     await expect(codex(page)).toBeVisible();
     await page.goBack();
-    await expect(
-      page.getByRole("tab", { name: "会话", exact: true }),
-    ).toHaveAttribute("aria-selected", "true");
-    await expect(
-      page.getByRole("button", { name: "已到当前本地快照末尾 · 点击刷新" }),
-    ).toBeVisible();
+    await expect(ui.exactTab("会话")).toHaveAttribute("aria-selected", "true");
+    await expect(ui.button("已到当前本地快照末尾 · 点击刷新")).toBeVisible();
     expect(
       state.reads.filter((path) => path.endsWith("/activity")),
     ).toHaveLength(activityReads);
     await page.goForward();
     await expect(codex(page)).toBeVisible();
-    await page.getByRole("button", { name: "返回看板" }).click();
+    await ui.button("返回看板").click();
     await expect(page).toHaveURL(/q=repo%3Aagentflow#board$/);
     expect(state.reads.filter((path) => path === "/api/flows")).toHaveLength(
       boardReads,
     );
-    const search = page.getByRole("combobox", { name: "搜索任务与筛选条件" });
+    const search = ui.combobox("搜索任务与筛选条件");
     // Let the board restore card focus before interacting with the mobile search panel.
-    await expect(
-      page.getByRole("button", { name: /模型设置导航回归/ }),
-    ).toBeFocused();
+    await expect(ui.button(/模型设置导航回归/)).toBeFocused();
     await search.fill("unsubmitted search draft");
     if (width === 390) {
-      await expect(page.getByRole("status")).toContainText("没有匹配项");
-      await page
-        .locator(".mobile-stages")
-        .getByRole("button", { name: /待处理/ })
+      await expect(ui.status).toContainText("没有匹配项");
+      await within(page.locator(".mobile-stages"))
+        .button(/待处理/)
         .click();
     }
-    await page.getByRole("link", { name: "设置", exact: true }).click();
-    await page.getByRole("button", { name: "返回看板" }).click();
+    await ui.exactLink("设置").click();
+    await ui.button("返回看板").click();
     await expect(search).toHaveValue("unsubmitted search draft");
     if (width === 390)
       await expect(page.locator(".mobile-stages button.active")).toContainText(
@@ -1257,6 +1168,7 @@ for (const width of [1440, 390]) {
 
 test("returning from settings preserves loaded board pages and column reading position", async ({
   page,
+  ui,
 }) => {
   await server(page);
   let reads = 0;
@@ -1278,15 +1190,11 @@ test("returning from settings preserves loaded board pages and column reading po
   });
   await page.goto("/console/#board");
   const column = page.locator('[data-phase="running"]');
-  await expect(
-    page.getByRole("button", { name: /看板分页任务 1 / }),
-  ).toBeVisible();
+  await expect(ui.button(/看板分页任务 1 /)).toBeVisible();
   await column.evaluate((node) => {
     node.scrollTop = node.scrollHeight;
   });
-  await expect(
-    page.getByRole("button", { name: /看板分页任务 50 / }),
-  ).toBeVisible();
+  await expect(ui.button(/看板分页任务 50 /)).toBeVisible();
   await expect(column.locator("[data-window-count]")).toHaveAttribute(
     "data-window-count",
     "80",
@@ -1312,9 +1220,9 @@ test("returning from settings preserves loaded board pages and column reading po
   });
   expect(before).not.toBeNull();
   const pageReads = reads;
-  await page.getByRole("link", { name: "设置", exact: true }).click();
+  await ui.exactLink("设置").click();
   await expect(codex(page)).toBeEnabled();
-  await page.getByRole("button", { name: "返回看板" }).click();
+  await ui.button("返回看板").click();
   const target = column.locator(`[data-flow="${before!.id}"]`);
   await expect(target).toBeInViewport();
   // Remounting discards estimated heights: preserve the card and its offset, not raw scrollTop.
@@ -1350,7 +1258,7 @@ test("returning from settings preserves loaded board pages and column reading po
       await column.evaluate((node) => {
         node.scrollTop = node.scrollHeight;
       });
-      return page.getByRole("button", { name: /看板分页任务 80 / }).isVisible();
+      return ui.button(/看板分页任务 80 /).isVisible();
     })
     .toBe(true);
   expect(reads).toBe(pageReads);

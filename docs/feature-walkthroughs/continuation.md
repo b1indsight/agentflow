@@ -55,6 +55,8 @@ if (await appendOnce(message) === 200) {
 
 ## 作业失败、目标没变：在本轮重试
 
+安装方批准 Workflows 写权限后，旧令牌不会自动增权。在原 Flow 重试或继续编码，下一次派发将重新签发凭据。运行中的任务可在令牌过期后的回合边界[续签](../../tests/test_push_credential_renewal.py)。先核对远端，再推送保留的提交。
+
 点「重试」时不带新正文：[API 调用 `ControlService.retry(flow)`](../../app/controler/console/api.py#L309-L338)。例如首次编码失败后，服务会在[当前 Attempt 内创建替代作业](../../app/controler/workflow/service.py#L480-L512)，带上失败作业的输入，再通知调度。[连点两次的测试](../../tests/test_console_api.py#L907-L926)检查了第一次返回 `queued`、Attempt ID 不变，第二次因已在排队而收到 `409 retry_no_change`，没有第三个作业。若已归档，仅有符合条件的归档通知可补做，否则收到 `retry_archived`；两者都不会开始新 Attempt。[归档后的重试分支](../../app/controler/workflow/service.py#L405-L433)
 
 ## 合并后：先看结论，再看能否重新开工

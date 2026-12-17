@@ -35,7 +35,7 @@ from tests.github import RecordingGitHub
 from tests.test_coordinator import coordinator
 from tests.test_worker_workspaces import managed_seed
 from tests.worker_fixtures import worker_settings
-from tests.worker_storage import journal_json
+from tests.worker_storage import journal_json, prepare_workspace
 
 
 class ControlledWorker(WorkerRuntime):
@@ -52,12 +52,10 @@ class ControlledWorker(WorkerRuntime):
         async def execute(task, _secret, _tool_caller):
             assignment = state.assignment
             assert assignment is not None
-            binding = await self.workspaces.claim(
-                task.repo, flow_id, assignment.workspace, assignment.generation,
-                base_branch="main", remote="origin", push_token=None,
-            )
+            binding = state.workspace_target(assignment)
+            path = (await prepare_workspace(self.workspaces, binding)).path
             state.bind_workspace(binding)
-            self.running[assignment.job_id] = self.workspaces.path(binding)
+            self.running[assignment.job_id] = path
             finish = self.finish.setdefault(assignment.job_id, asyncio.Event())
             try:
                 await finish.wait()
