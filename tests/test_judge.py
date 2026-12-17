@@ -5,6 +5,7 @@ import json
 import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from pydantic import SecretStr, ValidationError
@@ -13,8 +14,10 @@ from app.controler.review.judge import ReviewJudge
 from app.domain.inference_models import InferenceError
 from app.domain.models import TriageVerdict
 from app.worker.agents.bub import BubCodingAgent
+from app.worker.agents.cli_process import ProcessResult
 from app.worker.config import WorkerSettings
 from app.worker.runtime import WorkerRuntime
+from tests.fakes import pipe
 from tests.review_memory import review_context as context
 
 
@@ -116,13 +119,14 @@ async def test_real_bub_contract_is_stateless_and_has_no_tools(monkeypatch, judg
     '{"verdict":"answer","answer":"A final answer is no longer Judge output"}',
     '{"verdict":"answer","instruction":" "}',
 ])
-async def test_bad_model_output_waits_without_retries(output, judge_for):
-    async with model_endpoint(output=output) as (url, calls):
-        decision = await judge_for(model="openai:test", api_key=SecretStr("fake"),
-                                  api_base=url).triage(context())
+async def test_bad_model_output_waits_without_retries(output, judge_for, monkeypatch):
+    # Exercise the judge parser with the exact stdout envelope of the isolated adapter.
+    run = AsyncMock(return_value=ProcessResult(json.dumps(output).encode(), b"", 0))
+    monkeypatch.setattr("app.worker.agents.bub.run_cli_process", run)
+    decision = await judge_for(model="openai:test", api_key=SecretStr("fake")).triage(context())
     assert decision.verdict.verdict == "wait"
     assert decision.failure == "invalid_response"
-    assert len(calls) == 1
+    run.assert_awaited_once()
 
 
 async def test_missing_configuration_never_starts_a_process(monkeypatch, judge_for):
@@ -150,46 +154,26 @@ async def test_incomplete_context_waits_without_model_call(judge_for):
     assert decision.failure == "incomplete-context"
 
 
-class ChildProcess:
-    """Controllable pipes exercise the parent lifecycle without real sleeps or leaked children."""
+def child_process(code, err=b""):
+    stdin = Mock(drain=AsyncMock(), wait_closed=AsyncMock())
+    child = Mock(spec=["stdin", "stdout", "stderr", "wait", "kill", "returncode"],
+                 stdin=stdin, returncode=code, wait=AsyncMock(return_value=code))
+    if code is not None:
+        child.stdout, child.stderr = pipe(), pipe(err)
+    else:
+        child.stdout, child.stderr = asyncio.StreamReader(), asyncio.StreamReader()
 
-    def __init__(self, out=b"", err=b"", code=0):
-        self.stdout, self.stderr = asyncio.StreamReader(), asyncio.StreamReader()
-        self.stdin = self
-        self.returncode = code
-        self.killed = False
-        self.waited = False
-        self.stdout.feed_data(out)
-        self.stderr.feed_data(err)
-        if code is not None:
-            self.stdout.feed_eof()
-            self.stderr.feed_eof()
+        def kill():
+            child.returncode = -9
+            child.stdout.feed_eof()
+            child.stderr.feed_eof()
 
-    def write(self, data):
-        self.input = data
-
-    async def drain(self):
-        pass
-
-    def close(self):
-        pass
-
-    async def wait_closed(self):
-        pass
-
-    def kill(self):
-        self.killed = True
-        self.returncode = -9
-        self.stdout.feed_eof()
-        self.stderr.feed_eof()
-
-    async def wait(self):
-        self.waited = True
-        return self.returncode
+        child.kill.side_effect = kill
+    return child
 
 
 async def test_child_output_and_exit_contract(monkeypatch, tmp_path):
-    child = ChildProcess(err=b"secret", code=1)
+    child = child_process(1, b"secret")
     agent = BubCodingAgent(model="openai:test", api_key=SecretStr("fake"))
 
     async def start(*args, **kwargs):
@@ -204,30 +188,16 @@ async def test_child_output_and_exit_contract(monkeypatch, tmp_path):
     monkeypatch.setattr(asyncio, "create_subprocess_exec", start)
     result = await agent.start("Answer", tmp_path)
     assert result.failure_kind == "backend_error" and result.backend == "bub"
-    assert child.waited
-    assert not child.killed
+    child.wait.assert_awaited()
+    child.kill.assert_not_called()
     assert not list(tmp_path.iterdir())
 
 
 @pytest.mark.parametrize("error,failure", [(TimeoutError, "execution_timeout"), (asyncio.CancelledError, None)])
 async def test_timeout_and_cancellation_kill_and_reap_child(monkeypatch, error, failure, judge_for):
-    child = ChildProcess(code=None)
-
-    async def start(*args, **kwargs):
-        return child
-
-    raised = False
-    original_wait = child.wait
-
-    async def wait():
-        nonlocal raised
-        if not raised:
-            raised = True
-            raise error
-        return await original_wait()
-
-    child.wait = wait
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", start)
+    child = child_process(None)
+    child.wait.side_effect = [error, -9]
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=child))
     judge = judge_for(model="openai:test", api_key=SecretStr("fake"))
     if failure:
         with pytest.raises(InferenceError) as caught:
@@ -236,7 +206,8 @@ async def test_timeout_and_cancellation_kill_and_reap_child(monkeypatch, error, 
     else:
         with pytest.raises(asyncio.CancelledError):
             await judge.triage(context())
-    assert child.killed and child.waited
+    child.kill.assert_called_once()
+    assert child.wait.await_count == 2
 
 
 async def test_process_start_error_is_sanitized(monkeypatch, judge_for):

@@ -3,7 +3,6 @@ import pytest
 
 from app.controler.config import ServerSettings
 from app.controler.events.router import EventRouter
-from app.controler.workflow.service import ControlService
 from app.domain.models import ArchiveReason, DeliveryState, FlowState
 from app.persistence.activity import ActivityStore
 from app.persistence.console_sync import ConsoleSyncStore
@@ -13,15 +12,14 @@ from tests.workspace_fixtures import register_worker
 
 
 @pytest.fixture
-def router(store: Store, monkeypatch) -> EventRouter:
+def router(store: Store, service) -> EventRouter:
     settings = ServerSettings.model_construct(
         database_url="postgresql://localhost/test",
-        allowlist=["alice"],
+        allowlist=["alice"], github_webhook_secret="webhook-secret", host="test", port=0,
         trigger_label="flow",
         settle_seconds=75.0,
         submit_grace_seconds=15.0,
     )
-    service = ControlService(database=store.database)
     return EventRouter(
         service,
         settings,
@@ -42,7 +40,6 @@ def issue_event(*, action: str, sender: str = "alice") -> dict:
 
 
 @pytest.mark.parametrize("label", ["flow", "Flow"])
-@pytest.mark.asyncio
 async def test_allowed_label_creates_one_flow_and_job(
     router: EventRouter, store: Store, label: str,
 ) -> None:
@@ -60,7 +57,6 @@ async def test_allowed_label_creates_one_flow_and_job(
     assert store.assignments.assign_job("worker-1", "assignment-2") is None
 
 
-@pytest.mark.asyncio
 async def test_bot_and_non_allowlisted_users_do_not_trigger(
     router: EventRouter, store: Store,
 ) -> None:
@@ -73,7 +69,6 @@ async def test_bot_and_non_allowlisted_users_do_not_trigger(
 
 
 @pytest.mark.parametrize("label", ["flow", "Flow"])
-@pytest.mark.asyncio
 async def test_unlabel_and_stop_comment_cancel_active_flow(
     router: EventRouter, store: Store, label: str,
 ) -> None:
@@ -134,7 +129,6 @@ def test_late_pr_events_cannot_reach_history_or_replacement(router, store, servi
 
 
 @pytest.mark.parametrize("author", ["reviewer", "AgentFlow-bot[bot]"])
-@pytest.mark.asyncio
 async def test_review_comment_is_stored_for_current_attempt(
     router: EventRouter, store: Store, monkeypatch, author: str,
 ) -> None:

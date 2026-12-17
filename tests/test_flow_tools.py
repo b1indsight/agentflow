@@ -4,16 +4,13 @@ from uuid import UUID, uuid4
 
 import pytest
 
-from app.contracts.protocol.common import call_header
-from app.contracts.protocol.tools import FlowToolArguments, FlowToolErrorKind, FlowToolRequest
-from app.controler.workers.flow import FlowToolService
+from app.contracts.protocol.tools import FlowToolErrorKind
 from app.domain.delivery_models import PreparedDelivery
-from app.domain.models import ArchiveReason, DeliveryState, FlowState, JobKind, VcsKind
+from app.domain.models import ArchiveReason, DeliveryState, FlowState, JobKind
 from app.github import GitHubError, GitHubErrorKind, RemoteRef
 from app.github import repositories as repo_api
 from app.persistence.results import ToolCallStore
 from tests.flow_fixtures import enqueue_job
-from tests.github import RecordingGitHub
 from tests.test_merge import route_merge
 from tests.workspace_fixtures import register_worker
 
@@ -29,35 +26,23 @@ def fresh_tool_request(prepared_initial):
     })
 
 
-async def test_direct_open_pr_preserves_body_without_closing_a_fake_issue(store, service, recording_resources):
-    # Direct requirements have no Issue; preserve the worker's exact body across persisted replay.
-    flow = service.create_flow(
-        "owner/repo", None, 42, task_content="Direct",
-    )
-    attempt = store.attempts.get_current_attempt(flow)
-    assert attempt is not None
-    register_worker(store, "worker-a", repo=flow.repo, epoch="epoch")
-    from tests.test_coordinator import claim_coding, coordinator
+def with_arguments(request, **changes):
+    arguments = request.arguments.model_copy(update=changes)
+    return request.model_copy(update={"arguments": arguments})
 
-    github = RecordingGitHub()
-    github.refs = {}
-    job = await claim_coding(store, coordinator(store, github))
-    assert store.assignments.start_assignment(job.id, attempt.id, "worker-a", "token", "epoch")
-    delivery = store.attempts.get_delivery(flow.id)
-    delivery.base_branch = "trunk"
-    store.attempts.update_delivery(delivery)
-    body = "\n## Direct result\n\nPreserve trailing whitespace.  \n"
-    request = FlowToolRequest(**call_header(), method="flow.open_pr", arguments=FlowToolArguments(
-        job_id=job.id, flow_id=flow.id, attempt_id=attempt.id, assignment_token="token",
-        call_id="direct-open", arguments={"title": "Direct PR", "body": body},
-        vcs_backend=VcsKind.GIT, branch=delivery.branch, commit_sha="abc123", remote_sha="abc123",
-    ))
-    tools = FlowToolService(RecordingGitHub(), database=store.database)
-    first = await tools.execute(request, worker_id="worker-a", connection_epoch="epoch")
-    assert first.error is None
-    assert store.attempts.get_delivery(flow.id).body == body
-    replay = await tools.execute(request, worker_id="worker-a", connection_epoch="epoch")
-    assert replay.result == first.result
+
+async def invoke(subject, request, epoch="epoch"):
+    return await subject.tools.execute(request, worker_id="worker-a", connection_epoch=epoch)
+
+
+@pytest.mark.parametrize("prepared_initial", ["Direct"], indirect=True)
+@pytest.mark.parametrize("initial_body", ["\n## Direct result\n\nPreserve trailing whitespace.  \n"])
+async def test_direct_open_pr_preserves_body_on_replay(store, prepared_initial, initial_body):
+    flow, subject, _, request, result = prepared_initial
+    assert flow.issue_number is None
+    assert store.attempts.get_delivery(flow.id).body == initial_body
+    replay = await invoke(subject, request)
+    assert replay.error is None and replay.result == result.delivery_receipt
 
 
 async def test_open_pr_prepares_and_replays_without_remote_delivery(
@@ -67,8 +52,8 @@ async def test_open_pr_prepares_and_replays_without_remote_delivery(
     invocation = fresh_tool_request
     retry = invocation.model_copy(update={"message_id": uuid4().hex})
     before = len(github.resource_calls)
-    first = await subject.tools.execute(invocation, worker_id="worker-a", connection_epoch="epoch")
-    replay = await subject.tools.execute(retry, worker_id="worker-a", connection_epoch="epoch")
+    first = await invoke(subject, invocation)
+    replay = await invoke(subject, retry)
 
     assert first.error is replay.error is None
     assert first.reply_to == invocation.message_id and replay.reply_to == retry.message_id
@@ -97,16 +82,12 @@ async def test_open_pr_after_merge_cannot_restore_opening_delivery(store, comple
     assert store.assignments.start_assignment(
         job.id, request.arguments.attempt_id, "worker-a", "later-token", "epoch",
     )
-    invocation = request.model_copy(update={
-        "arguments": request.arguments.model_copy(update={
-            "job_id": job.id, "assignment_token": "later-token", "call_id": uuid4().hex,
-        }),
-    })
+    invocation = with_arguments(request, job_id=job.id, assignment_token="later-token", call_id=uuid4().hex)
     await route_merge(store, flow)
     delivery = store.attempts.get_delivery(flow.id)
     assert delivery.state is DeliveryState.MERGED
 
-    response = await subject.tools.execute(invocation, worker_id="worker-a", connection_epoch="epoch")
+    response = await invoke(subject, invocation)
 
     assert response.error_kind is FlowToolErrorKind.CONFLICT
     assert store.attempts.get_delivery(flow.id) == delivery
@@ -122,11 +103,7 @@ async def test_prepared_delivery_and_tool_receipt_roll_back_together(
     flow, subject, _, original, result = prepared_initial
     before = store.attempts.get_delivery(flow.id)
     next_sha = "b" * 40
-    invocation = fresh_tool_request.model_copy(update={
-        "arguments": fresh_tool_request.arguments.model_copy(update={
-            "commit_sha": next_sha, "remote_sha": next_sha,
-        }),
-    })
+    invocation = with_arguments(fresh_tool_request, commit_sha=next_sha, remote_sha=next_sha)
 
     async def next_ref(installation, full_name, branch, *, retry_transient=False):
         return RemoteRef(branch=branch, sha=next_sha)
@@ -141,7 +118,7 @@ async def test_prepared_delivery_and_tool_receipt_roll_back_together(
     monkeypatch.setattr(repo_api, "fetch_ref", next_ref)
     monkeypatch.setattr(ToolCallStore, "complete", crash)
     with pytest.raises(RuntimeError, match="receipt commit interrupted"):
-        await subject.tools.execute(invocation, worker_id="worker-a", connection_epoch="epoch")
+        await invoke(subject, invocation)
     assert store.attempts.get_delivery(flow.id) == before
     assert store.tool_calls.get(invocation.arguments.call_id).response is None
     assert store.tool_calls.get(original.arguments.call_id).response == result.delivery_receipt
@@ -159,9 +136,7 @@ async def test_cancel_during_remote_verification_cannot_prepare_delivery(
         return RemoteRef(branch=branch, sha="abc123")
 
     monkeypatch.setattr(repo_api, "fetch_ref", cancel_and_read)
-    response = await subject.tools.execute(
-        fresh_tool_request, worker_id="worker-a", connection_epoch="epoch",
-    )
+    response = await invoke(subject, fresh_tool_request)
     assert response.error_kind is FlowToolErrorKind.STALE_ASSIGNMENT
     current = store.flows.get_flow(flow.id)
     assert current.state is FlowState.ARCHIVED and current.archive_reason is ArchiveReason.ABANDONED
@@ -169,34 +144,21 @@ async def test_cancel_during_remote_verification_cannot_prepare_delivery(
     assert store.tool_calls.get(fresh_tool_request.arguments.call_id).response is None
 
 
-@pytest.mark.parametrize("token,epoch", [("stale-token", "epoch"), ("token", "stale-epoch")])
-async def test_stale_assignment_is_not_retryable(
-    store, prepared_initial, fresh_tool_request, token, epoch,
-):
+@pytest.mark.parametrize("changes,epoch,kind", [
+    ({"assignment_token": "stale-token"}, "epoch", FlowToolErrorKind.STALE_ASSIGNMENT),
+    ({}, "stale-epoch", FlowToolErrorKind.STALE_ASSIGNMENT),
+    ({"arguments": {"title": "", "body": "Done"}}, "epoch", FlowToolErrorKind.INVALID_REQUEST),
+    ({"arguments": {"title": "Title", "body": None}}, "epoch", FlowToolErrorKind.INVALID_REQUEST),
+])
+async def test_invalid_tool_call_fails_before_reservation(store, prepared_initial, fresh_tool_request, changes, epoch, kind):
     _, subject, github, _, _ = prepared_initial
-    invocation = fresh_tool_request.model_copy(update={
-        "arguments": fresh_tool_request.arguments.model_copy(update={"assignment_token": token}),
-    })
+    invocation = with_arguments(fresh_tool_request, **changes)
+    args = invocation.arguments
     before = list(github.resource_calls)
-    response = await subject.tools.execute(invocation, worker_id="worker-a", connection_epoch=epoch)
-    assert response.error_kind is FlowToolErrorKind.STALE_ASSIGNMENT
-    assert response.retryable is False
-    assert store.tool_calls.get(invocation.arguments.call_id) is None
+    response = await invoke(subject, invocation, epoch)
+    assert response.error_kind is kind and not response.retryable
+    assert store.tool_calls.get(args.call_id) is None
     assert github.resource_calls == before
-
-
-@pytest.mark.parametrize("arguments", [{"title": "", "body": "Done"}, {"title": "Title", "body": None}])
-async def test_invalid_arguments_are_distinct_from_stale_assignment(
-    store, prepared_initial, fresh_tool_request, arguments,
-):
-    _, subject, _, _, _ = prepared_initial
-    invocation = fresh_tool_request.model_copy(update={
-        "arguments": fresh_tool_request.arguments.model_copy(update={"arguments": arguments}),
-    })
-    response = await subject.tools.execute(invocation, worker_id="worker-a", connection_epoch="epoch")
-    assert response.error_kind is FlowToolErrorKind.INVALID_REQUEST
-    assert response.retryable is False
-    assert store.tool_calls.get(invocation.arguments.call_id) is None
 
 
 async def test_github_rate_limit_is_returned_as_retryable(
@@ -209,9 +171,7 @@ async def test_github_rate_limit_is_returned_as_retryable(
     monkeypatch.setattr(repo_api, "fetch_ref", limited)
     flow, subject, _, _, _ = prepared_initial
     before = store.attempts.get_delivery(flow.id)
-    response = await subject.tools.execute(
-        fresh_tool_request, worker_id="worker-a", connection_epoch="epoch",
-    )
+    response = await invoke(subject, fresh_tool_request)
     assert response.error_kind is FlowToolErrorKind.RATE_LIMITED
     assert response.retryable is True and response.retry_after == "30"
     assert store.attempts.get_delivery(flow.id) == before
@@ -226,12 +186,8 @@ async def test_open_pr_retry_reuses_prepared_or_bound_delivery(store, prepared_i
     if bound:
         before.state, before.pr_number, before.url = DeliveryState.OPEN, 17, "https://github.com/owner/repo/pull/17"
         store.attempts.update_delivery(before)
-    conflicting = fresh_tool_request.model_copy(update={
-        "arguments": fresh_tool_request.arguments.model_copy(update={
-            "arguments": {"title": "Different", "body": "Reworded"},
-        }),
-    })
-    response = await subject.tools.execute(conflicting, worker_id="worker-a", connection_epoch="epoch")
+    conflicting = with_arguments(fresh_tool_request, arguments={"title": "Different", "body": "Reworded"})
+    response = await invoke(subject, conflicting)
     assert response.error is None and response.result.head_sha == before.head_sha
     if bound:
         assert response.result.status == "opened" and response.result.pr_number == 17 and response.result.url == before.url
@@ -246,12 +202,8 @@ async def test_open_pr_retry_reuses_prepared_or_bound_delivery(store, prepared_i
 async def test_remote_sha_mismatch_fails_before_opening_pr(store, prepared_initial, fresh_tool_request):
     flow, subject, github, _, _ = prepared_initial
     before = store.attempts.get_delivery(flow.id)
-    mismatched = fresh_tool_request.model_copy(update={
-        "arguments": fresh_tool_request.arguments.model_copy(update={
-            "commit_sha": "different", "remote_sha": "different",
-        }),
-    })
-    response = await subject.tools.execute(mismatched, worker_id="worker-a", connection_epoch="epoch")
+    mismatched = with_arguments(fresh_tool_request, commit_sha="different", remote_sha="different")
+    response = await invoke(subject, mismatched)
     assert response.result is None and response.error_kind is FlowToolErrorKind.CONFLICT
     assert response.error == "remote branch SHA does not match the worker-verified commit"
     assert store.attempts.get_delivery(flow.id) == before
@@ -274,9 +226,7 @@ async def test_reconnect_during_tool_read_keeps_original_epoch(
         return RemoteRef(branch=branch, sha="abc123")
 
     monkeypatch.setattr(repo_api, "fetch_ref", reconnect)
-    response = await subject.tools.execute(
-        fresh_tool_request, worker_id="worker-a", connection_epoch="epoch",
-    )
+    response = await invoke(subject, fresh_tool_request)
     assert response.error_kind is FlowToolErrorKind.STALE_ASSIGNMENT
     assert response.reply_to == fresh_tool_request.message_id
     assert response.method == fresh_tool_request.method
@@ -291,7 +241,7 @@ async def test_unknown_tool_returns_correlated_domain_error(store, prepared_init
     _, subject, github, _, _ = prepared_initial
     invocation = fresh_tool_request.model_copy(update={"method": "unregistered.method"})
     before = list(github.resource_calls)
-    response = await subject.tools.execute(invocation, worker_id="worker-a", connection_epoch="epoch")
+    response = await invoke(subject, invocation)
     assert response.error_kind is FlowToolErrorKind.INVALID_REQUEST
     assert response.reply_to == invocation.message_id and response.method == invocation.method
     assert response.call_id == invocation.arguments.call_id
@@ -319,7 +269,7 @@ async def test_tool_ledger_keeps_business_arguments_and_rejects_call_id_reuse_by
             "job_id": replacement.id, "assignment_token": "token-b",
         }),
     })
-    rejected = await subject.tools.execute(conflicting, worker_id="worker-a", connection_epoch="epoch")
+    rejected = await invoke(subject, conflicting)
     assert rejected.error_kind is FlowToolErrorKind.CONFLICT
     assert rejected.error == f"tool call {invocation.arguments.call_id} conflicts with its persisted request"
     assert rejected.reply_to == conflicting.message_id

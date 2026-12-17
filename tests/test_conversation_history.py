@@ -37,10 +37,10 @@ def codex_agent(root: Path, monkeypatch: pytest.MonkeyPatch) -> CodexAgent:
     return CodexAgent()
 
 
-def rollout(root: Path, records: list[dict], *, cwd: Path | None = None) -> Path:
+def rollout(root: Path, records: list[dict], *, cwd: Path | None = None, metadata_id: str = SESSION) -> Path:
     path = root / "sessions" / "2026" / f"rollout-test-{SESSION}.jsonl"
     path.parent.mkdir(parents=True, exist_ok=True)
-    metadata = {"id": SESSION}
+    metadata = {"id": metadata_id}
     if cwd is not None:
         metadata["cwd"] = str(cwd)
     records = [{"type": "session_meta", "payload": metadata}, *records]
@@ -48,9 +48,13 @@ def rollout(root: Path, records: list[dict], *, cwd: Path | None = None) -> Path
     return path
 
 
+def response_item(kind: str, **fields: object) -> dict:
+    return {"type": "response_item", "payload": {"type": kind, **fields}}
+
+
 def message(role: str, text: str) -> dict:
-    return {"type": "response_item", "payload": {"type": "message", "role": role,
-            "content": [{"type": "input_text" if role == "user" else "output_text", "text": text}]}}
+    kind = "input_text" if role == "user" else "output_text"
+    return response_item("message", role=role, content=[{"type": kind, "text": text}])
 
 
 def test_history_roles_tools_pagination_and_live_tail(tmp_path: Path, monkeypatch) -> None:
@@ -150,98 +154,33 @@ def test_large_codex_compaction_is_one_public_message(tmp_path: Path, monkeypatc
 
 
 def test_history_converts_structured_tools_and_non_text_placeholders(tmp_path: Path, monkeypatch) -> None:
+    image = {"type": "input_image", "file_id": "file-img-1"}
+    encrypted = {"type": "encrypted_content", "encrypted_content": "ciphertext"}
     rollout(tmp_path, [
-        {
-            "type": "response_item",
-            "payload": {
-                "type": "local_shell_call",
-                "call_id": "sh-1",
-                "status": "completed",
-                "action": {
-                    "type": "exec",
-                    "command": ["pytest", "-q"],
-                    "working_directory": "/repo",
-                    "env": {"CUSTOM_SECRET": "top-secret-value"},
-                    "user": None,
-                },
-            },
-        },
-        {
-            "type": "response_item",
-            "payload": {
-                "type": "web_search_call",
-                "id": "ws-1",
-                "status": "completed",
-                "action": {"type": "search", "query": "codex rollout", "queries": None},
-            },
-        },
-        {
-            "type": "response_item",
-            "payload": {
-                "type": "tool_search_call",
-                "call_id": "ts-1",
-                "execution": "client",
-                "arguments": {"query": "github"},
-            },
-        },
-        {
-            "type": "response_item",
-            "payload": {
-                "type": "tool_search_output",
-                "call_id": "ts-1",
-                "execution": "client",
-                "status": "completed",
-                "tools": [
-                    {"type": "function", "name": "mcp__github__get_issue", "parameters": {"type": "object"}},
-                    {"function": {"name": "mcp__github__list_prs"}},
-                ],
-            },
-        },
-        {
-            "type": "response_item",
-            "payload": {
-                "type": "image_generation_call",
-                "id": "ig-1",
-                "status": "completed",
-                "revised_prompt": "Sync state diagram",
-                "result": "RAW_BASE64_IMAGE_DATA",
-            },
-        },
-        {
-            "type": "response_item",
-            "payload": {
-                "type": "agent_message",
-                "author": "planner",
-                "recipient": "coder",
-                "content": [
-                    {"type": "input_text", "text": "Inspect parser"},
-                    {"type": "encrypted_content", "encrypted_content": "ciphertext"},
-                ],
-            },
-        },
-        {
-            "type": "response_item",
-            "payload": {
-                "type": "message",
-                "role": "user",
-                "content": [
-                    {"type": "input_text", "text": "See attachment"},
-                    {"type": "input_image", "image_url": "data:image/png;base64,INLINE_IMAGE"},
-                    {"type": "input_audio", "audio_url": "data:audio/wav;base64,INLINE_AUDIO"},
-                ],
-            },
-        },
-        {
-            "type": "response_item",
-            "payload": {
-                "type": "function_call_output",
-                "output": [
-                    {"type": "input_text", "text": "Captured"},
-                    {"type": "input_image", "file_id": "file-img-1"},
-                    {"type": "encrypted_content", "encrypted_content": "opaque"},
-                ],
-            },
-        },
+        response_item("local_shell_call", call_id="sh-1", status="completed", action={
+            "type": "exec", "command": ["pytest", "-q"], "working_directory": "/repo",
+            "env": {"CUSTOM_SECRET": "top-secret-value"}, "user": None,
+        }),
+        response_item("web_search_call", id="ws-1", status="completed",
+                      action={"type": "search", "query": "codex rollout", "queries": None}),
+        response_item("tool_search_call", call_id="ts-1", execution="client", arguments={"query": "github"}),
+        response_item("tool_search_output", call_id="ts-1", execution="client", status="completed", tools=[
+            {"type": "function", "name": "mcp__github__get_issue", "parameters": {"type": "object"}},
+            {"function": {"name": "mcp__github__list_prs"}},
+        ]),
+        response_item("image_generation_call", id="ig-1", status="completed",
+                      revised_prompt="Sync state diagram", result="RAW_BASE64_IMAGE_DATA"),
+        response_item("agent_message", author="planner", recipient="coder", content=[
+            {"type": "input_text", "text": "Inspect parser"}, encrypted,
+        ]),
+        response_item("message", role="user", content=[
+            {"type": "input_text", "text": "See attachment"},
+            {"type": "input_image", "image_url": "data:image/png;base64,INLINE_IMAGE"},
+            {"type": "input_audio", "audio_url": "data:audio/wav;base64,INLINE_AUDIO"},
+        ]),
+        response_item("function_call_output", output=[
+            {"type": "input_text", "text": "Captured"}, image, encrypted | {"encrypted_content": "opaque"},
+        ]),
     ])
     page = codex_agent(tmp_path, monkeypatch).read_history(HistoryQuery(session_id=SESSION, cursor=None, limit=100))
     assert page.status == "available"
@@ -292,28 +231,13 @@ def test_history_maps_unknown_roles_blocks_and_items_to_unsupported_placeholders
 ) -> None:
     rollout(tmp_path, [
         message("user", "clean page first"),
-        {"type": "response_item", "payload": {"type": "message", "role": "observer", "content": []}},
-        {
-            "type": "response_item",
-            "payload": {
-                "type": "message",
-                "role": "assistant",
-                "content": [
-                    {"type": "output_text", "text": "Part 1"},
-                    {"type": "future_block"},
-                    "bad-block",
-                ],
-            },
-        },
-        {
-            "type": "response_item",
-            "payload": {
-                "type": "function_call_output",
-                "call_id": "c-unknown",
-                "output": [{"type": "input_text", "text": "Out"}, {"type": "mystery_output"}],
-            },
-        },
-        {"type": "response_item", "payload": {"type": "other"}},
+        response_item("message", role="observer", content=[]),
+        response_item("message", role="assistant", content=[
+            {"type": "output_text", "text": "Part 1"}, {"type": "future_block"}, "bad-block",
+        ]),
+        response_item("function_call_output", call_id="c-unknown",
+                      output=[{"type": "input_text", "text": "Out"}, {"type": "mystery_output"}]),
+        response_item("other"),
         {"type": "response_item", "payload": {}},
     ])
     reader = codex_agent(tmp_path, monkeypatch)

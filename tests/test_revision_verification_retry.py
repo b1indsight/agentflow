@@ -1,6 +1,7 @@
 """Result verification keeps server deadlines durable without consuming preparation budget."""
 
 import asyncio
+from contextlib import closing
 from datetime import timedelta
 from unittest.mock import AsyncMock
 
@@ -15,8 +16,8 @@ from app.github import repositories as repo_api
 from app.persistence.console import ConsoleStore
 from app.persistence.store import Store
 from tests.github import NATIVE_FETCH_REF, NATIVE_PULL_REQUEST_REFETCH
+from tests.github import github_settings as settings
 from tests.test_coordinator import coordinator
-from tests.test_github_client import settings
 from tests.test_revision_delivery import verified_result
 from tests.test_revision_recovery import accept
 from tests.test_revision_recovery import (
@@ -51,8 +52,7 @@ async def test_result_verification_honors_retry_after_across_restart(store, pend
     assert pending.verify_next_at >= before + timedelta(seconds=600)
     assert pending.verify_failures == 1 and pending.prepare_failures == 0
     assert len(calls) == 1
-    restarted = Store(store.database_url, clock=lambda: before + timedelta(seconds=599))
-    try:
+    with closing(Store(store.database_url, clock=lambda: before + timedelta(seconds=599))) as restarted:
         with pytest.raises(ResultPending):
             await coordinator(restarted, app).results.apply(job.id)
         assert len(calls) == 1
@@ -61,8 +61,6 @@ async def test_result_verification_honors_retry_after_across_restart(store, pend
         github.sha = "revision"
         assert await coordinator(restarted, github).results.apply(job.id) is JobState.DONE
         assert restarted.jobs.get_job(job.id).verify_next_at is None
-    finally:
-        restarted.close()
 
 
 async def test_verification_recovery_publishes_before_github_write_backoff(store, pending_revision, monkeypatch):

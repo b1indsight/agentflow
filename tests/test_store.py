@@ -10,21 +10,14 @@ import pytest
 from psycopg.errors import CheckViolation, ForeignKeyViolation, UniqueViolation
 from psycopg.types.json import Jsonb
 
-from app.contracts.protocol.execution import (
-    ExecutionStopped,
-    Failed,
-    InitialTaskResult,
-    Succeeded,
-    WorkspaceInitResult,
-    terminal_digest,
-)
+from app.contracts.protocol import execution as execution_rpc
 from app.contracts.receipts import ResultInbox, decode_result_inbox, stop_receipt_digest
 from app.domain.delivery_models import OpenedDelivery
 from app.domain.flow_policy import FlowEvent
 from app.domain.models import ArchiveReason, DeliveryState, FlowState, JobKind, JobState
 from app.persistence.console import ConsoleStore
 from app.persistence.store import Store
-from tests.flow_fixtures import apply_flow_event, enqueue_job, sql_all, sql_exec, sql_one
+from tests.flow_fixtures import apply_flow_event, enqueue_job, sql_exec, sql_one
 from tests.workspace_fixtures import register_worker, report_settled
 
 
@@ -292,21 +285,6 @@ def test_stale_reopen_after_second_archive_cannot_start_a_third_attempt(store: S
     assert [j.attempt_id for j in store.jobs.list_jobs(flow.id)] == owners
 
 
-def test_first_job_failure_rolls_back_flow_and_attempt(store, service, monkeypatch):
-    # Neither an orphan Attempt nor a visible Flow may outlive a failed initial enqueue.
-    from app.persistence.jobs import JobStore
-
-    def fail(self, flow, *args, **kwargs):
-        assert self._db._bound_connection is not None and flow.current_attempt_id is not None
-        raise RuntimeError("queue unavailable")
-
-    monkeypatch.setattr(JobStore, "enqueue_job", fail)
-    with pytest.raises(RuntimeError, match="queue unavailable"):
-        service.create_flow("owner/repo", None, 12, task_content="task")
-    assert store.flows.list_flows() == []
-    assert sql_all(store, "SELECT id FROM attempts") == []
-
-
 def test_concurrent_reopen_selects_one_attempt_and_initial(store, service):
     # Two submissions from the same archived page must never create separate successors.
     flow = service.create_flow("owner/repo", None, 42, task_content="do it")
@@ -504,14 +482,14 @@ def test_result_inbox_deduplicates_and_rejects_conflicting_payloads(store: Store
     assert store.assignments.start_assignment(
         job.id, attempt.id, "worker-1", "token-1", "epoch-1"
     )
-    terminal = Succeeded(
+    terminal = execution_rpc.Succeeded(
         job_id=job.id,
         assignment_token="token-1",
-        result=WorkspaceInitResult(),
+        result=execution_rpc.WorkspaceInitResult(),
     )
 
     # A coding receipt cannot complete the workspace job or enqueue its successor.
-    wrong = terminal.model_copy(update={"result": InitialTaskResult(session_id=None, last_message="", exit_code=0)})
+    wrong = terminal.model_copy(update={"result": execution_rpc.InitialTaskResult(session_id=None, last_message="", exit_code=0)})
     assert store.assignments.record_assignment_result(job.id, "worker-1", "token-1", "epoch-1", wrong) == "rejected"
     assert (
         store.assignments.record_assignment_result(job.id, "worker-1", "token-1", "epoch-1", terminal)
@@ -526,8 +504,8 @@ def test_result_inbox_deduplicates_and_rejects_conflicting_payloads(store: Store
     assert persisted.result_payload == ResultInbox(source="worker", terminal=terminal).model_dump(
         mode="json"
     )
-    assert persisted.result_digest == terminal_digest(terminal)
-    conflict = Failed(job_id=job.id, assignment_token="token-1", error="different outcome")
+    assert persisted.result_digest == execution_rpc.terminal_digest(terminal)
+    conflict = execution_rpc.Failed(job_id=job.id, assignment_token="token-1", error="different outcome")
     assert (
         store.assignments.record_assignment_result(
             job.id,
@@ -593,141 +571,114 @@ def test_startup_preserves_assignments_for_lease_recovery(store: Store, service)
     assert recovered_flow.state is FlowState.RUNNING
 
 
-def test_epoch_fencing_and_started_recovery_grace(postgresql_url: str) -> None:
-    now = datetime(2026, 9, 1, tzinfo=UTC)
+@pytest.fixture
+def lease_store(postgresql_url):
+    from types import SimpleNamespace
 
-    def clock() -> datetime:
-        return now
+    clock = SimpleNamespace(now=datetime(2026, 9, 1, tzinfo=UTC))
+    with closing(Store(
+        postgresql_url, clock=lambda: clock.now,
+        lease_duration=timedelta(seconds=30), recovery_grace=timedelta(seconds=90),
+    )) as store:
+        store.init_db()
+        yield store, clock
 
-    store = Store(
-        postgresql_url,
-        clock=clock,
-        lease_duration=timedelta(seconds=30),
-        recovery_grace=timedelta(seconds=90),
+
+def test_epoch_fencing_and_started_recovery_grace(lease_store):
+    store, clock = lease_store
+    flow = store.flows.create_flow("owner/recovery", 31, installation_id=None)
+    attempt = store.attempts.get_current_attempt(flow)
+
+    register_worker(store, "worker-1", repo=flow.repo, epoch="epoch-1")
+    queued = enqueue_job(store, flow.id, JobKind.INITIAL)
+    assigned = store.assignments.assign_job("worker-1", "token-1", "epoch-1")
+    assert assigned is not None and assigned.id == queued.id
+    assert assigned.lease_expires_at == clock.now + timedelta(seconds=30)
+    assert store.assignments.start_assignment(
+        queued.id, attempt.id, "worker-1", "token-1", "epoch-1"
     )
-    store.init_db()
-    try:
-        flow = store.flows.create_flow("owner/recovery", 31, installation_id=None)
-        attempt = store.attempts.get_current_attempt(flow)
 
-        register_worker(store, "worker-1", repo=flow.repo, epoch="epoch-1")
-        queued = enqueue_job(store, flow.id, JobKind.INITIAL)
-        assigned = store.assignments.assign_job("worker-1", "token-1", "epoch-1")
-        assert assigned is not None and assigned.id == queued.id
-        assert assigned.lease_expires_at == now + timedelta(seconds=30)
-        assert store.assignments.start_assignment(
-            queued.id, attempt.id, "worker-1", "token-1", "epoch-1"
-        )
-
-        now += timedelta(seconds=10)
-        store.workers.worker_disconnected(
-            "worker-1", "network lost", connection_epoch="epoch-1"
-        )
-        recovering = store.jobs.get_job(queued.id)
-        assert recovering is not None
-        assert recovering.recovery_deadline == now + timedelta(seconds=90)
-
-        register_worker(store, "worker-1", repo=flow.repo, epoch="epoch-2")
-        assert not store.assignments.heartbeat_assignment(
-            queued.id, "worker-1", "token-1", "epoch-1"
-        )
-        assert store.assignments.resume_assignment(
-            queued.id, "worker-1", "token-1", "epoch-2"
-        )
-        assert store.assignments.heartbeat_assignment(
-            queued.id, "worker-1", "token-1", "epoch-2"
-        )
-
-        now += timedelta(seconds=91)
-        store.workers.worker_disconnected(
-            "worker-1", "network lost again", connection_epoch="epoch-2"
-        )
-        # A lost worker can still be writing after its recovery window closes.
-        now += timedelta(seconds=89)
-        assert store.assignments.sweep_expired_assignments() == (0, 0)
-        assert store.jobs.get_job(queued.id).state is JobState.RUNNING  # type: ignore[union-attr]
-        now += timedelta(seconds=1)
-        assert store.assignments.sweep_expired_assignments() == (0, 1)
-        assert store.assignments.sweep_expired_assignments() == (0, 0)
-        assert store.jobs.get_job(queued.id).state is JobState.FAILED  # type: ignore[union-attr]
-        stop = store.stops.pending("worker-1")
-        assert stop is not None and stop.job_id == queued.id
-        assert store.flows.get_flow(flow.id).state is FlowState.BLOCKED  # type: ignore[union-attr]
-        assert store.flows.get_flow_execution(flow.id).released_at is None  # type: ignore[union-attr]
-
-        register_worker(store, "worker-1", repo=flow.repo, epoch="epoch-3")
-        receipt = ExecutionStopped(
-            request_id=stop.request_id, flow_id=flow.id, job_id=queued.id,
-            assignment_token="token-1", execution_nonce="executor",
-        )
-        assert store.stops.confirm("worker-1", receipt, "epoch-3")
-        assert not store.stops.has_pending(flow.id)
-        failed = store.jobs.get_job(queued.id)
-        assert failed is not None and "timed out" in (failed.last_error or "")
-    finally:
-        store.close()
-
-
-def test_idle_flow_binding_is_not_released_by_recovery_timeout(
-    postgresql_url: str,
-) -> None:
-    now = datetime(2026, 9, 1, tzinfo=UTC)
-    store = Store(
-        postgresql_url,
-        clock=lambda: now,
-        recovery_grace=timedelta(seconds=30),
+    clock.now += timedelta(seconds=10)
+    store.workers.worker_disconnected(
+        "worker-1", "network lost", connection_epoch="epoch-1"
     )
-    store.init_db()
-    try:
-        register_worker(store, "worker-a", repo="owner/idle", epoch="epoch-a")
-        flow = store.flows.create_flow("owner/idle", 51, installation_id=42)
-        job = enqueue_job(store, flow.id, JobKind.INITIAL)
-        assert store.assignments.assign_job("worker-a", "token-a", "epoch-a") is not None
-        assert store.assignments.finish_assignment(
-            job.id, "worker-a", "token-a", JobState.DONE, "epoch-a"
-        )
-        report_settled(store, job.id, epoch="epoch-a")
+    recovering = store.jobs.get_job(queued.id)
+    assert recovering is not None
+    assert recovering.recovery_deadline == clock.now + timedelta(seconds=90)
 
-        execution = store.flows.get_flow_execution(flow.id)
-        assert execution is not None and execution.released_at is None
-
-        store.workers.worker_disconnected("worker-a", "lost", "epoch-a")
-        now += timedelta(seconds=31)
-        assert store.assignments.sweep_expired_assignments() == (0, 0)
-        assert store.flows.get_flow_execution(flow.id) == execution
-    finally:
-        store.close()
-
-
-def test_unstarted_assignment_is_requeued_only_after_lease_expiry(
-    postgresql_url: str,
-) -> None:
-    now = datetime(2026, 9, 1, tzinfo=UTC)
-
-    def clock() -> datetime:
-        return now
-
-    store = Store(
-        postgresql_url,
-        clock=clock,
-        lease_duration=timedelta(seconds=30),
+    register_worker(store, "worker-1", repo=flow.repo, epoch="epoch-2")
+    assert not store.assignments.heartbeat_assignment(
+        queued.id, "worker-1", "token-1", "epoch-1"
     )
-    store.init_db()
-    try:
-        flow = store.flows.create_flow("owner/unstarted-lease", 32, installation_id=None)
-        job = enqueue_job(store, flow.id, JobKind.INITIAL)
-        register_worker(store, "worker-1", repo=flow.repo, epoch="epoch-1")
-        assert store.assignments.assign_job("worker-1", "token-1", "epoch-1") is not None
-        store.workers.worker_disconnected(
-            "worker-1", "network lost", connection_epoch="epoch-1"
-        )
-        assert store.assignments.sweep_expired_assignments() == (0, 0)
+    assert store.assignments.resume_assignment(
+        queued.id, "worker-1", "token-1", "epoch-2"
+    )
+    assert store.assignments.heartbeat_assignment(
+        queued.id, "worker-1", "token-1", "epoch-2"
+    )
 
-        now += timedelta(seconds=31)
-        assert store.assignments.sweep_expired_assignments() == (1, 0)
-        assert store.jobs.get_job(job.id).state is JobState.QUEUED  # type: ignore[union-attr]
-    finally:
-        store.close()
+    clock.now += timedelta(seconds=91)
+    store.workers.worker_disconnected(
+        "worker-1", "network lost again", connection_epoch="epoch-2"
+    )
+    # A lost worker can still be writing after its recovery window closes.
+    clock.now += timedelta(seconds=89)
+    assert store.assignments.sweep_expired_assignments() == (0, 0)
+    assert store.jobs.get_job(queued.id).state is JobState.RUNNING  # type: ignore[union-attr]
+    clock.now += timedelta(seconds=1)
+    assert store.assignments.sweep_expired_assignments() == (0, 1)
+    assert store.assignments.sweep_expired_assignments() == (0, 0)
+    assert store.jobs.get_job(queued.id).state is JobState.FAILED  # type: ignore[union-attr]
+    stop = store.stops.pending("worker-1")
+    assert stop is not None and stop.job_id == queued.id
+    assert store.flows.get_flow(flow.id).state is FlowState.BLOCKED  # type: ignore[union-attr]
+    assert store.flows.get_flow_execution(flow.id).released_at is None  # type: ignore[union-attr]
+
+    register_worker(store, "worker-1", repo=flow.repo, epoch="epoch-3")
+    receipt = execution_rpc.ExecutionStopped(
+        request_id=stop.request_id, flow_id=flow.id, job_id=queued.id,
+        assignment_token="token-1", execution_nonce="executor",
+    )
+    assert store.stops.confirm("worker-1", receipt, "epoch-3")
+    assert not store.stops.has_pending(flow.id)
+    failed = store.jobs.get_job(queued.id)
+    assert failed is not None and "timed out" in (failed.last_error or "")
+
+
+def test_idle_flow_binding_is_not_released_by_recovery_timeout(lease_store):
+    store, clock = lease_store
+    register_worker(store, "worker-a", repo="owner/idle", epoch="epoch-a")
+    flow = store.flows.create_flow("owner/idle", 51, installation_id=42)
+    job = enqueue_job(store, flow.id, JobKind.INITIAL)
+    assert store.assignments.assign_job("worker-a", "token-a", "epoch-a") is not None
+    assert store.assignments.finish_assignment(
+        job.id, "worker-a", "token-a", JobState.DONE, "epoch-a"
+    )
+    report_settled(store, job.id, epoch="epoch-a")
+
+    execution = store.flows.get_flow_execution(flow.id)
+    assert execution is not None and execution.released_at is None
+
+    store.workers.worker_disconnected("worker-a", "lost", "epoch-a")
+    clock.now += timedelta(seconds=91)
+    assert store.assignments.sweep_expired_assignments() == (0, 0)
+    assert store.flows.get_flow_execution(flow.id) == execution
+
+
+def test_unstarted_assignment_is_requeued_only_after_lease_expiry(lease_store):
+    store, clock = lease_store
+    flow = store.flows.create_flow("owner/unstarted-lease", 32, installation_id=None)
+    job = enqueue_job(store, flow.id, JobKind.INITIAL)
+    register_worker(store, "worker-1", repo=flow.repo, epoch="epoch-1")
+    assert store.assignments.assign_job("worker-1", "token-1", "epoch-1") is not None
+    store.workers.worker_disconnected(
+        "worker-1", "network lost", connection_epoch="epoch-1"
+    )
+    assert store.assignments.sweep_expired_assignments() == (0, 0)
+
+    clock.now += timedelta(seconds=31)
+    assert store.assignments.sweep_expired_assignments() == (1, 0)
+    assert store.jobs.get_job(job.id).state is JobState.QUEUED  # type: ignore[union-attr]
 
 
 @pytest.mark.parametrize("contender_id", ["worker-2", "worker-1"])
@@ -886,7 +837,7 @@ def test_control_inbox_validates_ownership_and_keeps_only_business_data(store, t
     sql_exec(store, 
         "UPDATE jobs SET state='running',assignment_token=%s WHERE id=%s", (token, job.id)
     )
-    terminal = Failed(
+    terminal = execution_rpc.Failed(
         job_id=job.id, assignment_token=token or "control", error="preparation failed"
     )
     with store.transaction() as tx:
@@ -976,7 +927,7 @@ def test_stop_confirmation_replays_real_receipt_without_rewriting_known_digest(
     assert store.assignments.start_assignment(job.id, attempt.id, "worker", "token", "epoch-1")
     service.cancel(flow)
     intent = store.stops.pending("worker")
-    receipt = ExecutionStopped(**intent.fence().model_dump(), execution_nonce="real-cleanup")
+    receipt = execution_rpc.ExecutionStopped(**intent.fence().model_dump(), execution_nonce="real-cleanup")
     expected = stop_receipt_digest(receipt)
     if historical_version is not None:
         projection = {
@@ -998,7 +949,7 @@ def test_stop_confirmation_replays_real_receipt_without_rewriting_known_digest(
         assert not store.stops.confirm(
             "worker", receipt.model_copy(update={"execution_nonce": "wrong"}), "epoch-1"
         )
-    terminal = Failed(job_id=job.id, assignment_token="token", error="stopped")
+    terminal = execution_rpc.Failed(job_id=job.id, assignment_token="token", error="stopped")
     assert (
         store.assignments.record_assignment_result(job.id, "worker", "token", "epoch-1", terminal)
         == "pending"

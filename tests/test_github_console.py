@@ -10,12 +10,7 @@ from pydantic import BaseModel, RootModel
 
 from app.github import GitHubApp, GitHubError, GitHubErrorKind, Repository
 from app.github.console import read_source, sources, webhook_observations
-from tests.github import (
-    AsyncEndpoint,
-    install_client,
-    patch_sdk,
-    response,
-)
+from tests import github as github_fakes
 from tests.github import (
     github_settings as settings,
 )
@@ -38,7 +33,7 @@ def comment(**changes):
 
 def adapter(tmp_path, monkeypatch, handler):
     app = GitHubApp(settings(tmp_path))
-    patch_sdk(monkeypatch, handler)
+    github_fakes.patch_sdk(monkeypatch, handler)
     return Repository(app.installation(42), "owner/repo")
 
 
@@ -69,13 +64,13 @@ async def test_sdk_comments_full_body_paging_and_webhook_identity(tmp_path, monk
 
 async def test_commit_archive_does_not_schedule_historical_ci(tmp_path, monkeypatch):
     # Reading the history of a busy PR must not queue a CI scan per old commit.
-    listing = AsyncEndpoint(response([
+    listing = github_fakes.AsyncEndpoint(github_fakes.response([
         RootModel({"sha": sha * 40, "commit": {
             "committer": {"date": "2026-01-01T00:00:00Z"}, "message": message,
         }}) for sha, message in (("a", "Earlier change"), ("b", "New change"))
     ]))
-    client = SimpleNamespace(rest=SimpleNamespace(pulls=SimpleNamespace(async_list_commits=listing)))
-    install_client(monkeypatch, lambda _, **kwargs: client)
+    client = github_fakes.rest_client(pulls={"async_list_commits": listing})
+    github_fakes.install_client(monkeypatch, lambda _, **kwargs: client)
     repo = Repository(GitHubApp(settings(tmp_path)).installation(42), "owner/repo")
 
     page = await read_source(repo, 7, 17, "pr.commits")
@@ -152,24 +147,20 @@ class CheckNode(BaseModel):
 async def test_check_workflows_use_suite_identity_and_deduplicate_reads(tmp_path, monkeypatch, suites):
     # A workflow can have many matrix jobs; another workflow on the same head has its own suite.
     checks = [CheckNode(id=index, check_suite={"id": suite}) for index, suite in enumerate(suites, 1)]
-    listing = AsyncEndpoint(response(SimpleNamespace(check_runs=checks)))
+    listing = github_fakes.AsyncEndpoint(github_fakes.response(SimpleNamespace(check_runs=checks)))
     head = SimpleNamespace(sha="a" * 40)
-    pull = AsyncEndpoint(response(SimpleNamespace(head=head)))
+    pull = github_fakes.AsyncEndpoint(github_fakes.response(SimpleNamespace(head=head)))
     calls = []
 
     async def workflows(owner, name, **kwargs):
         calls.append(kwargs)
         suite = kwargs["check_suite_id"]
-        return response(SimpleNamespace(workflow_runs=[SimpleNamespace(
+        return github_fakes.response(SimpleNamespace(workflow_runs=[SimpleNamespace(
             check_suite_id=suite, name="CI" if suite == 11 else "Release",
         )]))
 
-    client = SimpleNamespace(rest=SimpleNamespace(
-        pulls=SimpleNamespace(async_get=pull),
-        checks=SimpleNamespace(async_list_for_ref=listing),
-        actions=SimpleNamespace(async_list_workflow_runs_for_repo=workflows),
-    ))
-    install_client(monkeypatch, lambda _, **kwargs: client)
+    client = github_fakes.rest_client(pulls={"async_get": pull}, checks={"async_list_for_ref": listing}, actions={"async_list_workflow_runs_for_repo": workflows})
+    github_fakes.install_client(monkeypatch, lambda _, **kwargs: client)
     repo = Repository(GitHubApp(settings(tmp_path)).installation(42), "owner/repo")
     page = await read_source(repo, 7, 17, "pr.check_runs")
     assert [item.metadata["workflow_name"] for item in page.items] == [
@@ -183,7 +174,7 @@ async def test_check_workflows_use_suite_identity_and_deduplicate_reads(tmp_path
     assert page.next_cursor is not None and page.child_sources == []
     # A push during pagination must not mix the new HEAD's page two into this scan.
     head.sha = "b" * 40
-    listing.result = response(SimpleNamespace(check_runs=[]))
+    listing.result = github_fakes.response(SimpleNamespace(check_runs=[]))
     last = await read_source(repo, 7, 17, "pr.check_runs", page.next_cursor)
     assert last.next_cursor is None and last.items == []
     assert [(args[2], kwargs["page"]) for args, kwargs in listing.calls] == [("a" * 40, 1), ("a" * 40, 2)]
@@ -196,17 +187,15 @@ async def test_check_workflows_use_suite_identity_and_deduplicate_reads(tmp_path
 ])
 async def test_workflow_lookup_failure_keeps_check_rows_and_their_status(tmp_path, monkeypatch, kind):
     # Optional Actions metadata must not hide checks when the App lacks Actions read.
-    listing = AsyncEndpoint(response(SimpleNamespace(check_runs=[
+    listing = github_fakes.AsyncEndpoint(github_fakes.response(SimpleNamespace(check_runs=[
         CheckNode(id=1, check_suite={"id": 11}, status="in_progress", conclusion=None),
         CheckNode(id=2, check_suite={"id": 12}, status="in_progress", conclusion=None),
     ])))
-    workflows = AsyncEndpoint(error=GitHubError(kind, "console_check_workflow"))
-    client = SimpleNamespace(rest=SimpleNamespace(
-        pulls=SimpleNamespace(async_get=AsyncEndpoint(response(SimpleNamespace(head=SimpleNamespace(sha="a" * 40))))),
-        checks=SimpleNamespace(async_list_for_ref=listing),
-        actions=SimpleNamespace(async_list_workflow_runs_for_repo=workflows),
-    ))
-    install_client(monkeypatch, lambda _, **kwargs: client)
+    workflows = github_fakes.AsyncEndpoint(error=GitHubError(kind, "console_check_workflow"))
+    client = github_fakes.rest_client(pulls={
+                 "async_get": github_fakes.AsyncEndpoint(github_fakes.response(SimpleNamespace(head=SimpleNamespace(sha="a" * 40)))),
+             }, checks={"async_list_for_ref": listing}, actions={"async_list_workflow_runs_for_repo": workflows})
+    github_fakes.install_client(monkeypatch, lambda _, **kwargs: client)
     repo = Repository(GitHubApp(settings(tmp_path)).installation(42), "owner/repo")
     page = await read_source(repo, 7, 17, "pr.check_runs")
     assert len(page.items) == 2
@@ -221,12 +210,10 @@ async def test_workflow_lookup_failure_keeps_check_rows_and_their_status(tmp_pat
 async def test_legacy_status_list_only_reads_the_pr_head(tmp_path, monkeypatch):
     head = "b" * 40
     status = RootModel({"id": 4, "context": "legacy-ci", "state": "failure", "created_at": "2026-01-01T00:00:00Z"})
-    listing = AsyncEndpoint(response([status]))
-    pull = AsyncEndpoint(response(SimpleNamespace(head=SimpleNamespace(sha=head))))
-    client = SimpleNamespace(rest=SimpleNamespace(
-        pulls=SimpleNamespace(async_get=pull), repos=SimpleNamespace(async_list_commit_statuses_for_ref=listing),
-    ))
-    install_client(monkeypatch, lambda _, **kwargs: client)
+    listing = github_fakes.AsyncEndpoint(github_fakes.response([status]))
+    pull = github_fakes.AsyncEndpoint(github_fakes.response(SimpleNamespace(head=SimpleNamespace(sha=head))))
+    client = github_fakes.rest_client(pulls={"async_get": pull}, repos={"async_list_commit_statuses_for_ref": listing})
+    github_fakes.install_client(monkeypatch, lambda _, **kwargs: client)
     repo = Repository(GitHubApp(settings(tmp_path)).installation(42), "owner/repo")
 
     result = await read_source(repo, None, 17, "pr.statuses")

@@ -1,5 +1,7 @@
 """Offline upgrade against PostgreSQL, including rollback and opaque receipt preservation."""
 
+from contextlib import closing
+
 import psycopg
 import pytest
 from psycopg.rows import dict_row
@@ -14,11 +16,8 @@ from scripts.migrate_flow_attempts import migrate
 def legacy(postgresql_url):
     # Start with the real unrelated tables. Restore the previous shapes only for the
     # four versioned tables; exercise real DDL dependencies, FKs and immutable evidence.
-    db = Database(postgresql_url)
-    try:
+    with closing(Database(postgresql_url)) as db:
         db.init_db()
-    finally:
-        db.close()
     with psycopg.connect(postgresql_url, row_factory=dict_row) as c:
         c.execute("""
             DROP VIEW console_facts;
@@ -90,12 +89,8 @@ def legacy(postgresql_url):
 
 
 def test_upgrade_preserves_archived_history(legacy):
-    db = Database(legacy)
-    try:
-        with pytest.raises(ValueError, match="offline"):
-            db.init_db()
-    finally:
-        db.close()
+    with closing(Database(legacy)) as db, pytest.raises(ValueError, match="offline"):
+        db.init_db()
     with psycopg.connect(legacy, row_factory=dict_row) as c:
         c.execute("ALTER TABLE flow_executions ALTER COLUMN repo_identity SET NOT NULL")
         c.execute("""INSERT INTO flow_executions(flow_id,worker_id,workspace,generation,bound_at,released_at,repo_identity)
@@ -248,8 +243,7 @@ def test_preflight_rechecks_unsafe_work_under_lock(legacy):
 
 def test_cutover_does_not_freeze_later_archives(legacy):
     assert migrate(legacy, apply=True)["applied"]
-    db = Database(legacy)
-    try:
+    with closing(Database(legacy)) as db:
         archived = FlowStore(db).get_flow(7)
         assert archived and archived.history_only and archived.state == "archived"
         service = ControlService(database=db)
@@ -260,5 +254,3 @@ def test_cutover_does_not_freeze_later_archives(legacy):
         reopened = service.resume(new, expected_attempt_id=new.required_attempt_id)
         assert reopened.id == new.id and reopened.required_attempt_id != new.required_attempt_id
         assert FlowStore(db).get_flow(archived.id) == archived
-    finally:
-        db.close()

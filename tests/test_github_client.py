@@ -12,72 +12,53 @@ from githubkit.response import Response
 from githubkit_schemas.latest.models import Issue as SDKIssue
 from pydantic import BaseModel, SecretStr, ValidationError
 
-from app.github import (
-    GitHubApp,
-    GitHubError,
-    GitHubErrorKind,
-    Issue,
-    PullRequest,
-    PushCapability,
-    Repository,
-)
+from app import github as gh
 from app.github import pull_requests as pr_api
 from app.github import repositories as repo_api
-from tests.github import (
-    AsyncEndpoint as AsyncEndpoint,  # noqa: PLC0414
-)
-from tests.github import (
-    app_client as app_client,  # noqa: PLC0414
-)
+from tests import github as github_fakes
 from tests.github import (
     github_settings as settings,
 )
-from tests.github import (
-    install_client as install_client,  # noqa: PLC0414
-)
-from tests.github import (
-    mock_sdk,
-    patch_sdk,
-)
-from tests.github import (
-    response as response,  # noqa: PLC0414
-)
+
+
+@pytest.fixture
+def github_app(tmp_path):
+    return gh.GitHubApp(settings(tmp_path))
 
 
 @pytest.mark.parametrize("identity", [
     None, SimpleNamespace(id=124, slug="agentflow-bot"),
     SimpleNamespace(id=123, slug=None), SimpleNamespace(id=123, slug=""),
 ])
-async def test_app_bot_identity_retries_failures_and_shares_success(tmp_path, monkeypatch, identity):
+async def test_app_bot_identity_retries_failures_and_shares_success(github_app, monkeypatch, identity):
     # A fresh process resolves its own App slug; failed lookups must not poison later work.
     calls = []
 
     async def get_app():
         calls.append(identity)
         await asyncio.sleep(0)
-        return response(identity)
+        return github_fakes.response(identity)
 
-    client = SimpleNamespace(rest=SimpleNamespace(apps=SimpleNamespace(async_get_authenticated=get_app)))
-    app_client(monkeypatch, lambda **kwargs: client)
-    github = GitHubApp(settings(tmp_path))
+    client = github_fakes.rest_client(apps={"async_get_authenticated": get_app})
+    github_fakes.app_client(monkeypatch, lambda **kwargs: client)
     with pytest.raises(RuntimeError):
-        _ = github.bot_login
-    with pytest.raises(GitHubError) as caught:
-        await github.resolve_bot_login()
-    assert caught.value.kind is GitHubErrorKind.UNEXPECTED_RESPONSE
+        _ = github_app.bot_login
+    with pytest.raises(gh.GitHubError) as caught:
+        await github_app.resolve_bot_login()
+    assert caught.value.kind is gh.GitHubErrorKind.UNEXPECTED_RESPONSE
     with pytest.raises(RuntimeError):
-        _ = github.bot_login
+        _ = github_app.bot_login
 
     identity = SimpleNamespace(id=123, slug="agentflow-bot")
-    assert await asyncio.gather(*(github.resolve_bot_login() for _ in range(3))) == [
+    assert await asyncio.gather(*(github_app.resolve_bot_login() for _ in range(3))) == [
         "agentflow-bot[bot]",
     ] * 3
-    assert await github.resolve_bot_login() == github.bot_login == "agentflow-bot[bot]"
+    assert await github_app.resolve_bot_login() == github_app.bot_login == "agentflow-bot[bot]"
     assert len(calls) == 2
 
 
 @pytest.mark.parametrize("method", ["fetch_issue", "fetch_ref"])
-async def test_preparation_rate_limit_is_returned_without_sdk_sleep(tmp_path, monkeypatch, method):
+async def test_preparation_rate_limit_is_returned_without_sdk_sleep(github_app, monkeypatch, method):
     requests = []
 
     def limited(request):
@@ -85,19 +66,18 @@ async def test_preparation_rate_limit_is_returned_without_sdk_sleep(tmp_path, mo
         return httpx.Response(403, json={"message": "API rate limit exceeded"},
                               headers={"X-RateLimit-Remaining": "0", "Retry-After": "600"}, request=request)
 
-    app = GitHubApp(settings(tmp_path))
 
     def installation(installation_id, *, auto_retry):
         assert auto_retry is False
-        return mock_sdk(limited, auto_retry=auto_retry)
+        return github_fakes.mock_sdk(limited, auto_retry=auto_retry)
 
-    install_client(monkeypatch, installation)
-    identity = app.installation(42)
-    read = (Issue(Repository(identity, "owner/repo"), 7).refetch() if method == "fetch_issue"
+    github_fakes.install_client(monkeypatch, installation)
+    identity = github_app.installation(42)
+    read = (gh.Issue(gh.Repository(identity, "owner/repo"), 7).refetch() if method == "fetch_issue"
             else repo_api.fetch_ref(identity, "owner/repo", "flow/7"))
-    with pytest.raises(GitHubError) as caught:
+    with pytest.raises(gh.GitHubError) as caught:
         await asyncio.wait_for(read, 1)
-    assert caught.value.kind is GitHubErrorKind.RATE_LIMITED
+    assert caught.value.kind is gh.GitHubErrorKind.RATE_LIMITED
     assert caught.value.retry_after == "600" and len(requests) == 1
 
 
@@ -105,84 +85,56 @@ async def test_preparation_rate_limit_is_returned_without_sdk_sleep(tmp_path, mo
     ("ahead", "base", 0, True), ("behind", "head", 2, False),
 ])
 async def test_revision_lineage_requires_github_fast_forward(
-    tmp_path, monkeypatch, status, ancestor, behind, expected,
+    github_app, monkeypatch, status, ancestor, behind, expected,
 ):
-    endpoint = AsyncEndpoint(SimpleNamespace(parsed_data=SimpleNamespace(
+    endpoint = github_fakes.AsyncEndpoint(SimpleNamespace(parsed_data=SimpleNamespace(
         status=status, merge_base_commit=SimpleNamespace(sha=ancestor),
         base_commit=SimpleNamespace(sha="base"), behind_by=behind,
     )))
-    client = SimpleNamespace(rest=SimpleNamespace(repos=SimpleNamespace(async_compare_commits=endpoint)))
-    app = GitHubApp(settings(tmp_path))
-    install_client(monkeypatch, lambda _, **kwargs: client)
-    assert await Repository(app.installation(1), "owner/repo").compare_commits("base", "head") is expected
+    client = github_fakes.rest_client(repos={"async_compare_commits": endpoint})
+    github_fakes.install_client(monkeypatch, lambda _, **kwargs: client)
+    assert await gh.Repository(github_app.installation(1), "owner/repo").compare_commits("base", "head") is expected
     assert endpoint.calls == [(("owner", "repo", "base...head"), {"per_page": 1})]
 
 
-async def test_review_files_preserve_facts_and_page_requests(tmp_path, monkeypatch):
+@pytest.mark.parametrize("resource,size", [("files", 20), ("review_comments", 10)])
+async def test_review_pages_keep_optional_patches_and_full_bodies(github_app, monkeypatch, resource, size):
     calls = []
 
-    async def files(*args, **kwargs):
+    async def page(*args, **kwargs):
         calls.append((args, kwargs))
-        count = 20 if kwargs["page"] == 1 else 1
-        return response([SimpleNamespace(filename=f"{kwargs['page']}-{i}.py", status="modified",
-            patch=None if i == 0 else "+line", previous_filename=None) for i in range(count)])
-
-    client = SimpleNamespace(rest=SimpleNamespace(pulls=SimpleNamespace(async_list_files=files)))
-
-    def installed(installation_id, *, auto_retry):
-        assert installation_id == 1 and auto_retry is False
-        return client
-
-    app = GitHubApp(settings(tmp_path))
-    install_client(monkeypatch, installed)
-    pr = PullRequest(Repository(app.installation(1), "owner/repo"), 17)
-    result = [item async for item in pr.list_files()]
-    assert calls == [
-        (("owner", "repo", 17), {"per_page": 20, "page": 1}),
-        (("owner", "repo", 17), {"per_page": 20, "page": 2}),
-    ]
-    assert len(result) == 21
-    assert result[0].patch is None
-    assert result[20].filename == "2-0.py"
-
-
-async def test_inline_comments_preserve_bodies_and_page_requests(tmp_path, monkeypatch):
-    calls = []
-
-    def discussion(kind):
-        async def endpoint(*args, **kwargs):
-            calls.append((kind, args, kwargs))
-            count = 10 if kwargs["page"] == 1 else 1
-            return response([SimpleNamespace(id=i + kwargs["page"] * 10, body="x" * 5000,
-                user=SimpleNamespace(login="reviewer"), updated_at=datetime.now(UTC),
-                submitted_at=datetime.now(UTC), path="app.py", original_commit_id="old",
-                diff_hunk="+x") for i in range(count)])
-
-        return endpoint
-
-    client = SimpleNamespace(rest=SimpleNamespace(
-        pulls=SimpleNamespace(async_list_review_comments=discussion("inline")),
-    ))
+        number = kwargs["page"]
+        indexes = range(size if number == 1 else 1)
+        if resource == "files":
+            return github_fakes.response([SimpleNamespace(
+                filename=f"{number}-{i}.py", status="modified", patch=None if i == 0 else "+line",
+                previous_filename=None,
+            ) for i in indexes])
+        return github_fakes.response([SimpleNamespace(
+            id=i + number * size, body="x" * 5000, user=SimpleNamespace(login="reviewer"),
+            updated_at=datetime.now(UTC), submitted_at=datetime.now(UTC),
+            path="app.py", original_commit_id="old", diff_hunk="+x",
+        ) for i in indexes])
 
     def installed(installation_id, *, auto_retry):
         assert installation_id == 1 and auto_retry is False
-        return client
+        return github_fakes.rest_client(pulls={f"async_list_{resource}": page})
 
-    app = GitHubApp(settings(tmp_path))
-    install_client(monkeypatch, installed)
-    pr = PullRequest(Repository(app.installation(1), "owner/repo"), 17)
-    result = [item async for item in pr.list_review_comments()]
-    assert calls == [
-        ("inline", ("owner", "repo", 17), {"per_page": 10, "page": 1}),
-        ("inline", ("owner", "repo", 17), {"per_page": 10, "page": 2}),
-    ]
-    assert len(result) == 11
-    assert all(len(item.body) == 5000 for item in result)
+    github_fakes.install_client(monkeypatch, installed)
+    pr = gh.PullRequest(gh.Repository(github_app.installation(1), "owner/repo"), 17)
+    pages = pr.list_files() if resource == "files" else pr.list_review_comments()
+    result = [item async for item in pages]
+    assert calls == [(("owner", "repo", 17), {"per_page": size, "page": i}) for i in (1, 2)]
+    assert len(result) == size + 1
+    if resource == "files":
+        assert result[0].patch is None and result[-1].filename == "2-0.py"
+    else:
+        assert all(len(item.body) == 5000 for item in result)
 
 
 def test_push_capability_never_represents_or_serializes_secret() -> None:
     token = "ghs_this-must-stay-secret"
-    capability = PushCapability(
+    capability = gh.PushCapability(
         token=SecretStr(token),
         repository="octo/repo",
         expires_at=datetime(2026, 9, 5, 10, tzinfo=UTC),
@@ -198,15 +150,15 @@ def test_github_app_requires_positive_app_id_and_readable_nonempty_key(tmp_path:
     configured = settings(tmp_path)
 
     with pytest.raises(ValueError, match="positive integer"):
-        GitHubApp(configured.model_copy(update={"github_app_id": 0}))
+        gh.GitHubApp(configured.model_copy(update={"github_app_id": 0}))
     with pytest.raises(FileNotFoundError):
-        GitHubApp(
+        gh.GitHubApp(
             configured.model_copy(update={"github_private_key_path": tmp_path / "missing.pem"})
         )
     empty_key = tmp_path / "empty.pem"
     empty_key.write_text("")
     with pytest.raises(ValueError, match="empty file"):
-        GitHubApp(configured.model_copy(update={"github_private_key_path": empty_key}))
+        gh.GitHubApp(configured.model_copy(update={"github_private_key_path": empty_key}))
 
 
 @pytest.mark.parametrize("configured_timeout", [None, "12.5"])
@@ -218,7 +170,7 @@ def test_both_github_auth_clients_use_finite_timeouts(
     monkeypatch.delenv("AGENTFLOW_GITHUB_REQUEST_TIMEOUT_SECONDS", raising=False)
     if configured_timeout is not None:
         monkeypatch.setenv("AGENTFLOW_GITHUB_REQUEST_TIMEOUT_SECONDS", configured_timeout)
-    github = GitHubApp(settings(tmp_path))
+    github = gh.GitHubApp(settings(tmp_path))
     expected = float(configured_timeout) if configured_timeout is not None else 30.0
     transport = httpx.MockTransport(lambda _: httpx.Response(200))
     github._sdk.config = replace(github._sdk.config, transport=transport, async_transport=transport)
@@ -239,28 +191,21 @@ def test_both_github_auth_clients_use_finite_timeouts(
         assert binding._sdk.config is original and binding._sdk.config.auto_retry is original_retry
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("issue_fields", [{}, {"pull_request": None}])
 async def test_fetches_issue_and_repository(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, issue_fields
+    github_app: gh.GitHubApp, monkeypatch: pytest.MonkeyPatch, issue_fields
 ) -> None:
-    issue = AsyncEndpoint(
-        response(SDKIssue.model_construct(number=7, title="Ship it", body=None, state="open", **issue_fields))
+    issue = github_fakes.AsyncEndpoint(
+        github_fakes.response(SDKIssue.model_construct(number=7, title="Ship it", body=None, state="open", **issue_fields))
     )
-    repository = AsyncEndpoint(
-        response(SimpleNamespace(full_name="octo/repo", default_branch="trunk", archived=False))
+    repository = github_fakes.AsyncEndpoint(
+        github_fakes.response(SimpleNamespace(full_name="octo/repo", default_branch="trunk", archived=False))
     )
-    client = SimpleNamespace(
-        rest=SimpleNamespace(
-            issues=SimpleNamespace(async_get=issue),
-            repos=SimpleNamespace(async_get=repository),
-        )
-    )
-    github = GitHubApp(settings(tmp_path))
-    install_client(monkeypatch, lambda installation_id, **kwargs: client)
+    client = github_fakes.rest_client(issues={"async_get": issue}, repos={"async_get": repository})
+    github_fakes.install_client(monkeypatch, lambda installation_id, **kwargs: client)
 
-    observed_issue = await Issue(Repository(github.installation(42), "octo/repo"), 7).refetch()
-    observed_repository = await repo_api.fetch_repository(github.installation(42), "octo/repo")
+    observed_issue = await gh.Issue(gh.Repository(github_app.installation(42), "octo/repo"), 7).refetch()
+    observed_repository = await repo_api.fetch_repository(github_app.installation(42), "octo/repo")
 
     assert observed_issue.model_dump() == {
         "number": 7,
@@ -277,15 +222,15 @@ async def test_fetches_issue_and_repository(
     assert repository.calls == [(("octo", "repo"), {})]
 
 
-async def test_fetch_ref_needs_only_branch_and_commit(tmp_path, monkeypatch):
+async def test_fetch_ref_needs_only_branch_and_commit(github_app, monkeypatch):
     # Missing node IDs or URLs in a successful ref read used to block flow.open_pr
     # because GitHubKit validates the entire GitRef before exposing the commit.
     def read_ref(request):
         assert request.url.path == "/repos/octo/repo/git/ref/heads/fix/topic"
         return {"ref": "refs/heads/fix/topic", "object": {"type": "commit", "sha": "a" * 40}}
 
-    patch_sdk(monkeypatch, read_ref)
-    installation = GitHubApp(settings(tmp_path)).installation(42)
+    github_fakes.patch_sdk(monkeypatch, read_ref)
+    installation = github_app.installation(42)
     remote = await repo_api.fetch_ref(installation, "octo/repo", "refs/heads/fix/topic", retry_transient=True)
     assert remote == repo_api.RemoteRef(branch="fix/topic", sha="a" * 40)
 
@@ -297,30 +242,30 @@ async def test_fetch_ref_needs_only_branch_and_commit(tmp_path, monkeypatch):
     ("refs/heads/topic", "commit", "a" * 63),
     ("refs/heads/topic", "commit", "a" * 63 + "z"),
 ])
-async def test_fetch_ref_rejects_unverified_branch_or_commit(tmp_path, monkeypatch, ref, kind, sha):
+async def test_fetch_ref_rejects_unverified_branch_or_commit(github_app, monkeypatch, ref, kind, sha):
     # A matching SHA on another branch must not authorize a Flow delivery.
-    patch_sdk(monkeypatch, lambda _: httpx.Response(200, headers={"X-GitHub-Request-Id": "req-1"}, json={
+    github_fakes.patch_sdk(monkeypatch, lambda _: httpx.Response(200, headers={"X-GitHub-Request-Id": "req-1"}, json={
         "ref": ref, "node_id": "REF", "url": "https://api.github.com/ref",
         "object": {"type": kind, "sha": sha, "url": "https://api.github.com/commit"},
     }))
-    installation = GitHubApp(settings(tmp_path)).installation(42)
-    with pytest.raises(GitHubError) as caught:
+    installation = github_app.installation(42)
+    with pytest.raises(gh.GitHubError) as caught:
         await repo_api.fetch_ref(installation, "octo/repo", "topic")
-    assert caught.value.kind is GitHubErrorKind.UNEXPECTED_RESPONSE
+    assert caught.value.kind is gh.GitHubErrorKind.UNEXPECTED_RESPONSE
     assert caught.value.request_id == "req-1"
 
 
 @pytest.mark.parametrize("full_name", ["other/repo", "OCTO/REPO"])
-async def test_fetch_repository_keeps_identity_and_observed_casing(tmp_path, monkeypatch, full_name):
+async def test_fetch_repository_keeps_identity_and_observed_casing(github_app, monkeypatch, full_name):
     # A redirected response must not retarget a resource; casing remains an observed fact.
-    endpoint = AsyncEndpoint(response(SimpleNamespace(full_name=full_name, default_branch="trunk", archived=False)))
-    sdk = SimpleNamespace(rest=SimpleNamespace(repos=SimpleNamespace(async_get=endpoint)))
-    install_client(monkeypatch, lambda _, **kwargs: sdk)
-    installation = GitHubApp(settings(tmp_path)).installation(42)
+    endpoint = github_fakes.AsyncEndpoint(github_fakes.response(SimpleNamespace(full_name=full_name, default_branch="trunk", archived=False)))
+    sdk = github_fakes.rest_client(repos={"async_get": endpoint})
+    github_fakes.install_client(monkeypatch, lambda _, **kwargs: sdk)
+    installation = github_app.installation(42)
     if full_name == "other/repo":
-        with pytest.raises(GitHubError) as caught:
+        with pytest.raises(gh.GitHubError) as caught:
             await repo_api.fetch_repository(installation, "octo/repo")
-        assert caught.value.kind is GitHubErrorKind.UNEXPECTED_RESPONSE
+        assert caught.value.kind is gh.GitHubErrorKind.UNEXPECTED_RESPONSE
         assert caught.value.endpoint == "get_repository"
     else:
         observed = await repo_api.fetch_repository(installation, "octo/repo")
@@ -332,7 +277,7 @@ async def test_fetch_repository_keeps_identity_and_observed_casing(tmp_path, mon
 
 
 @pytest.mark.parametrize("state,merged", [("open", False), ("closed", False), ("closed", True)])
-async def test_full_pr_read_preserves_merge_sha_even_when_sdk_schema_omits_it(tmp_path, monkeypatch, state, merged):
+async def test_full_pr_read_preserves_merge_sha_even_when_sdk_schema_omits_it(github_app, monkeypatch, state, merged):
     # A closed unmerged PR still has a merge SHA in GitHub's JSON; dropping it stalls reconciliation.
     payload = {
         "number": 17, "state": state, "title": "PR", "body": None,
@@ -348,9 +293,9 @@ async def test_full_pr_read_preserves_merge_sha_even_when_sdk_schema_omits_it(tm
         assert request.method == "GET" and request.url.path == "/repos/octo/repo/pulls/17"
         return httpx.Response(200, json=payload)
 
-    patch_sdk(monkeypatch, handler)
-    repo = Repository(GitHubApp(settings(tmp_path)).installation(42), "octo/repo")
-    pr = PullRequest(repo, 17)
+    github_fakes.patch_sdk(monkeypatch, handler)
+    repo = gh.Repository(github_app.installation(42), "octo/repo")
+    pr = gh.PullRequest(repo, 17)
     observed = await pr.refetch()
     assert observed.state == state and observed.merged is merged
     assert observed.merge_commit_sha == "c" * 40
@@ -359,9 +304,9 @@ async def test_full_pr_read_preserves_merge_sha_even_when_sdk_schema_omits_it(tm
     # GitHub may omit a test-merge SHA for an unmerged PR (for example with conflicts).
     del payload["merge_commit_sha"]
     if merged:
-        with pytest.raises(GitHubError) as error:
+        with pytest.raises(gh.GitHubError) as error:
             await pr.refetch()
-        assert error.value.kind is GitHubErrorKind.UNEXPECTED_RESPONSE
+        assert error.value.kind is gh.GitHubErrorKind.UNEXPECTED_RESPONSE
     else:
         assert (await pr.refetch()).merge_commit_sha is None
 
@@ -370,12 +315,12 @@ def test_partial_pull_request_distinguishes_unobserved_nullable_facts_from_null(
     # Old short receipts omit repo and merge details; absence cannot become a known null.
     short = {"number": 17, "state": "open", "head_branch": "topic",
              "head_sha": "abc", "base_branch": "main"}
-    pr = PullRequest.model_validate(short)
+    pr = gh.PullRequest.model_validate(short)
     assert pr.model_dump() == short
     for name in ("repo", "head_repository", "merged_at", "merge_commit_sha"):
         with pytest.raises(AttributeError):
             getattr(pr, name)
-    explicit = PullRequest.model_validate(short | {
+    explicit = gh.PullRequest.model_validate(short | {
         "head_repository": None, "merged_at": None, "merge_commit_sha": None,
     })
     assert explicit.head_repository is explicit.merged_at is explicit.merge_commit_sha is None
@@ -383,7 +328,7 @@ def test_partial_pull_request_distinguishes_unobserved_nullable_facts_from_null(
         "head_repository": None, "merged_at": None, "merge_commit_sha": None,
     }
     with pytest.raises(ValidationError):
-        PullRequest.model_validate(short | {"merged": True})
+        gh.PullRequest.model_validate(short | {"merged": True})
 
 
 def test_pull_request_preserves_persisted_json_field_order():
@@ -394,19 +339,19 @@ def test_pull_request_preserves_persisted_json_field_order():
         '"base_sha":"def","head_repository":null,"merged":false,"merged_at":null,'
         '"merge_commit_sha":null}'
     )
-    assert PullRequest.model_validate_json(original).model_dump_json() == original
+    assert gh.PullRequest.model_validate_json(original).model_dump_json() == original
 
 
-def test_bound_resources_serialize_and_restore_inside_standard_container(tmp_path):
+def test_bound_resources_serialize_and_restore_inside_standard_container(github_app):
     class Document(BaseModel):
-        repository: Repository
-        issue: Issue
-        pull_request: PullRequest
+        repository: gh.Repository
+        issue: gh.Issue
+        pull_request: gh.PullRequest
 
     # Default nested serialization must omit unknown sentinels and all authentication references.
-    repository = Repository(GitHubApp(settings(tmp_path)).installation(42), "octo/repo")
+    repository = gh.Repository(github_app.installation(42), "octo/repo")
     document = Document(
-        repository=repository, issue=Issue(repository, 7), pull_request=PullRequest(repository, 17),
+        repository=repository, issue=gh.Issue(repository, 7), pull_request=gh.PullRequest(repository, 17),
     )
     expected = {"repository": {"full_name": "octo/repo"}, "issue": {"number": 7},
                 "pull_request": {"number": 17, "repo": "octo/repo"}}
@@ -415,8 +360,8 @@ def test_bound_resources_serialize_and_restore_inside_standard_container(tmp_pat
         _ = document.issue.state
     restored = Document.model_validate_json(document.model_dump_json())
     assert restored.model_dump() == expected
-    assert type(restored.repository) is Repository and type(restored.issue) is Issue
-    assert type(restored.pull_request) is PullRequest
+    assert type(restored.repository) is gh.Repository and type(restored.issue) is gh.Issue
+    assert type(restored.pull_request) is gh.PullRequest
     for resource, parent in ((restored.repository, "installation"),
                              (restored.issue, "repository"), (restored.pull_request, "repository")):
         with pytest.raises(AttributeError, match="not bound"):
@@ -447,22 +392,19 @@ def push_signer(tmp_path, monkeypatch):
         "followers": 0, "following": 0,
         "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
     }
-    get_app = AsyncEndpoint(response(SimpleNamespace(id=123, slug="agentflow-bot")))
-    client = SimpleNamespace(
-        rest=SimpleNamespace(
-            apps=SimpleNamespace(async_create_installation_access_token=create_token,
-                                 async_get_authenticated=get_app),
-        )
-    )
-    github = GitHubApp(settings(tmp_path))
-    app_client(monkeypatch, lambda **kwargs: client)
+    get_app = github_fakes.AsyncEndpoint(github_fakes.response(SimpleNamespace(id=123, slug="agentflow-bot")))
+    client = github_fakes.rest_client(apps={
+                 "async_create_installation_access_token": create_token,
+                 "async_get_authenticated": get_app,
+             })
+    github = gh.GitHubApp(settings(tmp_path))
+    github_fakes.app_client(monkeypatch, lambda **kwargs: client)
     # Job preparation uses fresh clones; SDK namespaces only weakly reference their client.
-    patch_sdk(monkeypatch, lambda _: httpx.Response(200, json=bot), auto_retry=False)
+    github_fakes.patch_sdk(monkeypatch, lambda _: httpx.Response(200, json=bot), auto_retry=False)
 
     return github.installation(42), create_token, bot
 
 
-@pytest.mark.asyncio
 async def test_creates_repository_scoped_workflow_push_capability(push_signer):
     # Installation approval alone left Git/jj without permission to push workflow files.
     installation, create_token, bot = push_signer
@@ -475,17 +417,17 @@ async def test_creates_repository_scoped_workflow_push_capability(push_signer):
     assert capability.token.get_secret_value() == "ghs_scoped"
     assert (capability.bot_login, capability.bot_user_id) == ("agentflow-bot[bot]", 7654321)
     # GitHub signs by short name; reject a grant for the same name under a different owner.
-    with pytest.raises(GitHubError) as caught:
+    with pytest.raises(gh.GitHubError) as caught:
         await installation.create_push_capability("other/repo")
-    assert caught.value.kind is GitHubErrorKind.UNEXPECTED_RESPONSE
+    assert caught.value.kind is gh.GitHubErrorKind.UNEXPECTED_RESPONSE
     # A valid scoped token must never authorize guessing a missing or different bot identity.
     for login, kind, user_id in (("other[bot]", "Bot", 7654321),
                                 ("agentflow-bot[bot]", "User", 7654321),
                                 ("agentflow-bot[bot]", "Bot", 0)):
         bot.update(login=login, type=kind, id=user_id)
-        with pytest.raises(GitHubError) as caught:
+        with pytest.raises(gh.GitHubError) as caught:
             await installation.create_push_capability("octo/repo")
-        assert caught.value.kind is GitHubErrorKind.UNEXPECTED_RESPONSE
+        assert caught.value.kind is gh.GitHubErrorKind.UNEXPECTED_RESPONSE
 
 
 @pytest.mark.parametrize("fields", [
@@ -503,9 +445,9 @@ async def test_creates_repository_scoped_workflow_push_capability(push_signer):
 async def test_push_rejects_unexpected_grant_without_retry(push_signer, fields):
     installation, create_token, _ = push_signer
     create_token.return_value = push_response(**fields)
-    with pytest.raises(GitHubError) as caught:
+    with pytest.raises(gh.GitHubError) as caught:
         await installation.create_push_capability("octo/repo")
-    assert caught.value.kind is GitHubErrorKind.UNEXPECTED_RESPONSE
+    assert caught.value.kind is gh.GitHubErrorKind.UNEXPECTED_RESPONSE
     create_token.assert_awaited_once()
 
 
@@ -523,15 +465,15 @@ async def test_push_grant_rechecks_workflows_after_installation_approval(push_si
 
 
 @pytest.mark.parametrize("status,headers,kind", [
-    (401, {}, GitHubErrorKind.AUTHENTICATION),
-    (403, {"X-RateLimit-Remaining": "0"}, GitHubErrorKind.RATE_LIMITED),
-    (422, {"Retry-After": "60"}, GitHubErrorKind.VALIDATION),
-    (503, {}, GitHubErrorKind.TRANSIENT),
+    (401, {}, gh.GitHubErrorKind.AUTHENTICATION),
+    (403, {"X-RateLimit-Remaining": "0"}, gh.GitHubErrorKind.RATE_LIMITED),
+    (422, {"Retry-After": "60"}, gh.GitHubErrorKind.VALIDATION),
+    (503, {}, gh.GitHubErrorKind.TRANSIENT),
 ])
 async def test_push_does_not_downgrade_on_other_errors(push_signer, status, headers, kind):
     installation, create_token, _ = push_signer
     create_token.side_effect = request_failed(status, **headers)
-    with pytest.raises(GitHubError) as caught:
+    with pytest.raises(gh.GitHubError) as caught:
         await installation.create_push_capability("octo/repo")
     assert caught.value.kind is kind
     create_token.assert_awaited_once()
@@ -540,14 +482,13 @@ async def test_push_does_not_downgrade_on_other_errors(push_signer, status, head
 async def test_push_rejects_workflows_in_contents_only_fallback(push_signer):
     installation, create_token, _ = push_signer
     create_token.side_effect = [request_failed(422), push_response()]
-    with pytest.raises(GitHubError) as caught:
+    with pytest.raises(gh.GitHubError) as caught:
         await installation.create_push_capability("octo/repo")
-    assert caught.value.kind is GitHubErrorKind.UNEXPECTED_RESPONSE
+    assert caught.value.kind is gh.GitHubErrorKind.UNEXPECTED_RESPONSE
 
 
-@pytest.mark.asyncio
 async def test_finds_and_opens_pull_requests_and_skips_empty_reviewers(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    github_app: gh.GitHubApp, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     existing = SimpleNamespace(
         number=9,
@@ -561,25 +502,20 @@ async def test_finds_and_opens_pull_requests_and_skips_empty_reviewers(
         head=SimpleNamespace(ref="new-topic", sha="def456"),
         base=SimpleNamespace(ref="trunk"),
     )
-    list_pulls = AsyncEndpoint(response([existing]))
-    create_pull = AsyncEndpoint(response(created))
-    reviewers = AsyncEndpoint(response(None))
-    client = SimpleNamespace(
-        rest=SimpleNamespace(
-            pulls=SimpleNamespace(
-                async_list=list_pulls,
-                async_create=create_pull,
-                async_request_reviewers=reviewers,
-            )
-        )
-    )
-    github = GitHubApp(settings(tmp_path))
-    install_client(monkeypatch, lambda installation_id, **kwargs: client)
+    list_pulls = github_fakes.AsyncEndpoint(github_fakes.response([existing]))
+    create_pull = github_fakes.AsyncEndpoint(github_fakes.response(created))
+    reviewers = github_fakes.AsyncEndpoint(github_fakes.response(None))
+    client = github_fakes.rest_client(pulls={
+                 "async_list": list_pulls,
+                 "async_create": create_pull,
+                 "async_request_reviewers": reviewers,
+             })
+    github_fakes.install_client(monkeypatch, lambda installation_id, **kwargs: client)
 
-    repo = Repository(github.installation(42), "octo/repo")
+    repo = gh.Repository(github_app.installation(42), "octo/repo")
     found = await pr_api.find_pull_request_by_head(repo, "topic")
     opened = await pr_api.open_pull_request(repo, "new-topic", "trunk", "Title", "Body")
-    await PullRequest(repo, 10).request_reviewers([])
+    await gh.PullRequest(repo, 10).request_reviewers([])
 
     assert found is not None and found.number == 9
     assert found.head_branch == "topic"
@@ -603,8 +539,7 @@ def request_failed(status: int, **headers: str) -> RequestFailed:
     return RequestFailed(Response(raw, dict))
 
 
-@pytest.mark.asyncio
-async def test_comment_recovery_checks_author_and_paginates(tmp_path, monkeypatch) -> None:
+async def test_comment_recovery_checks_author_and_paginates(github_app, monkeypatch) -> None:
     # A copied marker in a user's comment must not acknowledge an unperformed bot effect.
     marker = "<!-- flowtool:effect:stable -->"
     pages = []
@@ -612,7 +547,7 @@ async def test_comment_recovery_checks_author_and_paginates(tmp_path, monkeypatc
     async def list_comments(*args, page, **kwargs):
         pages.append(page)
         if page == 1:
-            return response(
+            return github_fakes.response(
                 [
                     SimpleNamespace(
                         id=n,
@@ -622,7 +557,7 @@ async def test_comment_recovery_checks_author_and_paginates(tmp_path, monkeypatc
                     for n in range(100)
                 ]
             )
-        return response(
+        return github_fakes.response(
             [
                 SimpleNamespace(
                     id=700,
@@ -632,28 +567,20 @@ async def test_comment_recovery_checks_author_and_paginates(tmp_path, monkeypatc
             ]
         )
 
-    client = SimpleNamespace(
-        rest=SimpleNamespace(
-            issues=SimpleNamespace(
-                async_list_comments=list_comments,
-                async_create_comment=AsyncEndpoint(response(SimpleNamespace(id=701))),
-            )
-        )
-    )
-    github = GitHubApp(settings(tmp_path))
-    get_app = AsyncEndpoint(response(SimpleNamespace(id=123, slug="agentflow-bot")))
-    app_client(monkeypatch, lambda **kwargs: SimpleNamespace(
-        rest=SimpleNamespace(apps=SimpleNamespace(async_get_authenticated=get_app)),
-    ))
-    install_client(monkeypatch, lambda _, **kwargs: client)
-    assert await PullRequest(Repository(github.installation(42), "octo/repo"), 10).find_comment(marker) == 700
+    client = github_fakes.rest_client(issues={
+                 "async_list_comments": list_comments,
+                 "async_create_comment": github_fakes.AsyncEndpoint(github_fakes.response(SimpleNamespace(id=701))),
+             })
+    get_app = github_fakes.AsyncEndpoint(github_fakes.response(SimpleNamespace(id=123, slug="agentflow-bot")))
+    github_fakes.app_client(monkeypatch, lambda **kwargs: github_fakes.rest_client(apps={"async_get_authenticated": get_app}))
+    github_fakes.install_client(monkeypatch, lambda _, **kwargs: client)
+    assert await gh.PullRequest(gh.Repository(github_app.installation(42), "octo/repo"), 10).find_comment(marker) == 700
     assert pages == [1, 2]
-    assert await PullRequest(Repository(github.installation(42), "octo/repo"), 10).comment("Another comment") == 701
+    assert await gh.PullRequest(gh.Repository(github_app.installation(42), "octo/repo"), 10).comment("Another comment") == 701
 
 
-@pytest.mark.asyncio
 async def test_reviewer_reconciliation_includes_completed_reviews_across_pages(
-    tmp_path, monkeypatch
+    github_app, monkeypatch
 ):
     # A reviewer may finish before an interrupted request is reconciled; do not request it twice.
     since = datetime(2026, 9, 6, tzinfo=UTC)
@@ -669,59 +596,44 @@ async def test_reviewer_reconciliation_includes_completed_reviews_across_pages(
     async def list_reviews(*args, page, **kwargs):
         pages.append(page)
         if page == 1:
-            return response([review("old", since - timedelta(days=1)) for _ in range(100)])
-        return response([review("finished", since), review("draft", since, "PENDING")])
+            return github_fakes.response([review("old", since - timedelta(days=1)) for _ in range(100)])
+        return github_fakes.response([review("finished", since), review("draft", since, "PENDING")])
 
-    client = SimpleNamespace(
-        rest=SimpleNamespace(
-            pulls=SimpleNamespace(
-                async_get=AsyncEndpoint(
-                    response(
-                        SimpleNamespace(
-                            requested_reviewers=[SimpleNamespace(login="requested")],
-                        )
-                    )
-                ),
-                async_list_reviews=list_reviews,
-            )
-        )
-    )
-    github = GitHubApp(settings(tmp_path))
-    install_client(monkeypatch, lambda _, **kwargs: client)
-    assert await PullRequest(Repository(github.installation(42), "octo/repo"), 10).fetch_reviewers(since=since) == {"requested", "finished"}
+    reviewers = SimpleNamespace(requested_reviewers=[SimpleNamespace(login="requested")])
+    client = github_fakes.rest_client(pulls={"async_get": github_fakes.AsyncEndpoint(github_fakes.response(reviewers)), "async_list_reviews": list_reviews})
+    github_fakes.install_client(monkeypatch, lambda _, **kwargs: client)
+    assert await gh.PullRequest(gh.Repository(github_app.installation(42), "octo/repo"), 10).fetch_reviewers(since=since) == {"requested", "finished"}
     assert pages == [1, 2]
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("status", "headers", "kind", "retryable"),
     [
-        (401, {}, GitHubErrorKind.AUTHENTICATION, False),
-        (403, {}, GitHubErrorKind.PERMISSION, False),
-        (404, {}, GitHubErrorKind.NOT_FOUND, False),
-        (408, {}, GitHubErrorKind.UNEXPECTED_RESPONSE, False),
-        (409, {}, GitHubErrorKind.CONFLICT, False),
-        (422, {}, GitHubErrorKind.VALIDATION, False),
-        (429, {"Retry-After": "30"}, GitHubErrorKind.RATE_LIMITED, True),
-        (503, {}, GitHubErrorKind.TRANSIENT, True),
+        (401, {}, gh.GitHubErrorKind.AUTHENTICATION, False),
+        (403, {}, gh.GitHubErrorKind.PERMISSION, False),
+        (404, {}, gh.GitHubErrorKind.NOT_FOUND, False),
+        (408, {}, gh.GitHubErrorKind.UNEXPECTED_RESPONSE, False),
+        (409, {}, gh.GitHubErrorKind.CONFLICT, False),
+        (422, {}, gh.GitHubErrorKind.VALIDATION, False),
+        (429, {"Retry-After": "30"}, gh.GitHubErrorKind.RATE_LIMITED, True),
+        (503, {}, gh.GitHubErrorKind.TRANSIENT, True),
     ],
 )
 async def test_maps_github_failures_without_response_bodies(
-    tmp_path: Path,
+    github_app: gh.GitHubApp,
     monkeypatch: pytest.MonkeyPatch,
     status: int,
     headers: dict[str, str],
-    kind: GitHubErrorKind,
+    kind: gh.GitHubErrorKind,
     retryable: bool,
 ) -> None:
     headers["X-GitHub-Request-Id"] = "request-123"
-    get_issue = AsyncEndpoint(error=request_failed(status, **headers))
-    client = SimpleNamespace(rest=SimpleNamespace(issues=SimpleNamespace(async_get=get_issue)))
-    github = GitHubApp(settings(tmp_path))
-    install_client(monkeypatch, lambda installation_id, **kwargs: client)
+    get_issue = github_fakes.AsyncEndpoint(error=request_failed(status, **headers))
+    client = github_fakes.rest_client(issues={"async_get": get_issue})
+    github_fakes.install_client(monkeypatch, lambda installation_id, **kwargs: client)
 
-    with pytest.raises(GitHubError) as captured:
-        await Issue(Repository(github.installation(42), "octo/repo"), 7).refetch()
+    with pytest.raises(gh.GitHubError) as captured:
+        await gh.Issue(gh.Repository(github_app.installation(42), "octo/repo"), 7).refetch()
 
     error = captured.value
     assert error.kind is kind
@@ -731,10 +643,9 @@ async def test_maps_github_failures_without_response_bodies(
     assert "secret" not in str(error)
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("transport_error", [httpx.ConnectError, httpx.ReadTimeout])
 async def test_maps_real_githubkit_transport_wrappers_as_transient(
-    tmp_path: Path,
+    github_app: gh.GitHubApp,
     monkeypatch: pytest.MonkeyPatch,
     transport_error: type[httpx.RequestError],
 ) -> None:
@@ -743,11 +654,10 @@ async def test_maps_real_githubkit_transport_wrappers_as_transient(
     def fail(request: httpx.Request) -> httpx.Response:
         raise transport_error("GitHub transport unavailable", request=request)
 
-    github = GitHubApp(settings(tmp_path))
-    patch_sdk(monkeypatch, fail)
+    github_fakes.patch_sdk(monkeypatch, fail)
 
-    with pytest.raises(GitHubError) as captured:
-        await Issue(Repository(github.installation(42), "octo/repo"), 7).refetch()
+    with pytest.raises(gh.GitHubError) as captured:
+        await gh.Issue(gh.Repository(github_app.installation(42), "octo/repo"), 7).refetch()
 
-    assert captured.value.kind is GitHubErrorKind.TRANSIENT
+    assert captured.value.kind is gh.GitHubErrorKind.TRANSIENT
     assert captured.value.retryable is True

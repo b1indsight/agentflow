@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock
 import httpx
 import jwt
 import pytest
+from cryptography.hazmat.primitives.asymmetric import rsa
 from starlette.testclient import TestClient
 
 from app.contracts.conversation import ConversationFailure, ConversationPage
@@ -71,7 +72,9 @@ def test_owner_access_cannot_be_spoofed(runtime, kind) -> None:
         headers = {"Cf-Access-Jwt-Assertion": jwt.encode({"email": "owner@example.com"},
                    "a" * 32, algorithm="HS256", headers={"kid": "current"})}
     elif kind == "bad-signature":
-        headers = AccessIssuer().headers()
+        impostor = AccessIssuer()
+        impostor.key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        headers = impostor.headers()
     elif kind == "large":
         headers = {"Cf-Access-Jwt-Assertion": "x" * 20000}
     elif kind == "duplicate":
@@ -81,7 +84,6 @@ def test_owner_access_cannot_be_spoofed(runtime, kind) -> None:
         runtime.conversations.read.assert_not_awaited()
 
 
-@pytest.mark.asyncio
 async def test_access_key_rotation_and_unknown_kid_requests_are_bounded(runtime, monkeypatch) -> None:
     clock = [100.0]
     monkeypatch.setattr(access, "time", SimpleNamespace(monotonic=lambda: clock[0]))
@@ -142,7 +144,6 @@ async def test_access_key_rotation_and_unknown_kid_requests_are_bounded(runtime,
     await runtime.access.close()
 
 
-@pytest.mark.asyncio
 async def test_expired_key_cache_fails_closed_during_outage(runtime, monkeypatch) -> None:
     clock = [100.0]
     monkeypatch.setattr(access, "time", SimpleNamespace(monotonic=lambda: clock[0]))
@@ -190,7 +191,6 @@ def test_conversation_expected_errors(runtime, code, status) -> None:
         assert response.json() == {"detail": code}
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("path", ["/api/flows/42/conversation", "/api/files/" + "a" * 32])
 async def test_http_disconnect_cancels_pending_query(runtime, path) -> None:
     started, cancelled = asyncio.Event(), asyncio.Event()

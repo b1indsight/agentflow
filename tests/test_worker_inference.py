@@ -9,29 +9,12 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from app.communication.inprocess import in_process_transport_pair
-from app.contracts.protocol.common import (
-    PayloadValidationError,
-    ValidationErrorResult,
-    message_header,
-    result_header,
-)
+from app.contracts.protocol import common, messages
 from app.contracts.protocol.execution import ExecuteRequest
 from app.contracts.protocol.inference import InferenceRequest, InferenceResult
-from app.contracts.protocol.messages import (
-    ProtocolError,
-    Register,
-    Registered,
-    parse_server_message,
-)
 from app.controler.workers.transport import serve_worker
 from app.controler.workflow.inference import InferencePending, JobInference
-from app.domain.inference_models import (
-    LOCAL_BUB_WORKER_ID,
-    InferenceCapability,
-    InferenceMessage,
-    InferenceOutput,
-    InferenceTask,
-)
+from app.domain import inference_models
 from app.domain.models import CodingExecutionResult, JobKind, JobState, utcnow
 from app.github import Batch, GitHubError, GitHubErrorKind
 from app.github import repositories as repo_api
@@ -41,38 +24,23 @@ from app.worker.agents.codex import CodexAgent
 from app.worker.config import WorkerSettings
 from app.worker.execution.lifecycle import WorkerProtocolError
 from app.worker.runtime import WorkerRuntime
+from tests import wire, worker_fixtures
 from tests.fakes import queue_pair
 from tests.flow_fixtures import enqueue_job, sql_exec
 from tests.test_remote_e2e import remote_flow as remote_flow  # noqa: PLC0414
-from tests.test_worker_session import _assignment
 from tests.test_workspace_dispatch import wait_until
-from tests.wire import (
-    assignment_message,
-    heartbeat_message,
-    register_message,
-    registered,
-    started_item,
-    worker_message,
-)
-from tests.worker_fixtures import (
-    StubInference,
-    managed_tasks,
-    run_worker,
-    serve_socket,
-    worker_settings,
-)
 
 pytestmark = pytest.mark.usefixtures("recording_resources")
 
 
 def _patch_inference(monkeypatch, worker, fn=None, *, text="Stub answer"):
-    stub = StubInference(text=text, fn=fn)
+    stub = worker_fixtures.StubInference(text=text, fn=fn)
     monkeypatch.setattr(worker, "infer", stub.infer)
     monkeypatch.setattr(worker, "inference_capability", stub.inference_capability)
 
 
 def request():
-    return InferenceTask(messages=[InferenceMessage(role="user", content="Summarize supplied facts")],
+    return inference_models.InferenceTask(messages=[inference_models.InferenceMessage(role="user", content="Summarize supplied facts")],
                          timeout_seconds=10)
 
 
@@ -86,7 +54,7 @@ async def settled(store, job, state):
 async def connected(server, worker, *, shutdown: bool = True):
     sock, conn = queue_pair(worker.settings.worker_id)
     try:
-        async with managed_tasks(serve_socket(server, sock), run_worker(worker, conn)) as (serving, working):
+        async with worker_fixtures.managed_tasks(worker_fixtures.serve_socket(server, sock), worker_fixtures.run_worker(worker, conn)) as (serving, working):
             yield working, serving
     finally:
         if shutdown:
@@ -96,11 +64,11 @@ async def connected(server, worker, *, shutdown: bool = True):
 @asynccontextmanager
 async def raw_inference_worker(server):
     sock, conn = queue_pair()
-    async with managed_tasks(serve_socket(server, sock)) as (serving,):
-        reg = register_message(inference=InferenceCapability(adapter_version="codex/v1"))
+    async with worker_fixtures.managed_tasks(worker_fixtures.serve_socket(server, sock)) as (serving,):
+        reg = wire.register_message(inference=inference_models.InferenceCapability(adapter_version="codex/v1"))
         await conn.outgoing.put(reg.model_dump_json())
         async with asyncio.timeout(3):
-            while not isinstance(ack := parse_server_message(await conn.incoming.get()), Registered):
+            while not isinstance(ack := messages.parse_server_message(await conn.incoming.get()), messages.Registered):
                 pass
         yield conn.outgoing, conn.incoming, ack.connection_epoch, serving
 
@@ -176,7 +144,7 @@ async def test_inference_cleanup_keeps_its_slot_without_blocking_coding(store, r
         infer_entered.set()
         try:
             await infer_release.wait()
-            return InferenceOutput(request_id=task.request_id, request_digest=task.digest,
+            return inference_models.InferenceOutput(request_id=task.request_id, request_digest=task.digest,
                                    text="Summary", adapter_version="codex/v1")
         finally:
             infer_cleaning.set()
@@ -226,7 +194,7 @@ async def test_local_mini_and_repo_free_worker_share_dispatch_and_results(
     server = server_runtime(settings={"judge_model": "openai:test", "judge_api_key": "fake"})
     monkeypatch.setattr(BubCodingAgent, "_run", local_completion)
     monkeypatch.setattr(type(server.github), "fetch_installations", AsyncMock(return_value=Batch()))
-    worker = WorkerRuntime(worker_settings(tmp_path / "worker", execute=False))
+    worker = WorkerRuntime(worker_fixtures.worker_settings(tmp_path / "worker", execute=False))
     _patch_inference(monkeypatch, worker, text="Remote answer")
     server.startup()
     flow = store.flows.create_flow("owner/repo", 7, 42) if flow_bound else None
@@ -244,7 +212,7 @@ async def test_local_mini_and_repo_free_worker_share_dispatch_and_results(
                 await caller.infer(local_task)
             local = store.jobs.get_job(pending.value.job_id)
             await asyncio.wait_for(entered.wait(), 3)
-            assert store.jobs.get_job(local.id).assigned_worker_id == LOCAL_BUB_WORKER_ID
+            assert store.jobs.get_job(local.id).assigned_worker_id == inference_models.LOCAL_BUB_WORKER_ID
             if flow is not None:
                 # A text call referenced as the title job must still have no naming side effect.
                 sql_exec(store, "UPDATE flows SET title_job_id=%s WHERE id=%s", (local.id, flow.id))
@@ -259,7 +227,7 @@ async def test_local_mini_and_repo_free_worker_share_dispatch_and_results(
             with store.database.connection() as connection:
                 assert connection.execute("SELECT count(*) AS n FROM flow_executions").fetchone()["n"] == 0
             assert {w.worker_id: w.execute for w in store.workers.list_workers()} == {
-                LOCAL_BUB_WORKER_ID: False, "worker-1": False,
+                inference_models.LOCAL_BUB_WORKER_ID: False, "worker-1": False,
             }
             assert not worker.settings.worker_root.exists()
     finally:
@@ -286,11 +254,11 @@ async def test_infer_only_worker_advertises_its_agent_and_refuses_coding(tmp_pat
                 await worker.run(peer)
 
         tasks.create_task(serve())
-        register = Register.model_validate_json(await host.receive_text())
+        register = messages.Register.model_validate_json(await host.receive_text())
         assert register.worker_id == "inference-2" and register.inference.adapter_version == agent.adapter_version
         assert not register.execute and register.coding_agent is None
-        await host.send_text(registered().model_dump_json())
-        await host.send_text(assignment_message(_assignment()).model_dump_json())
+        await host.send_text(wire.registered().model_dump_json())
+        await host.send_text(wire.assignment_message(wire.assignment_args()).model_dump_json())
     assert not list(tmp_path.iterdir())
 
 
@@ -314,7 +282,7 @@ async def test_blocked_flow_keeps_inference_queued_and_leaves_slot_available(sto
 
     runtime = server_runtime()
     callbacks = server_callbacks(runtime, "worker-a", "epoch")
-    callbacks.register.inference = InferenceCapability(adapter_version="codex/v1")
+    callbacks.register.inference = inference_models.InferenceCapability(adapter_version="codex/v1")
     callbacks._send = AsyncMock(return_value=True)
     callbacks.session.send = AsyncMock(return_value=True)
     routes = Dispatcher()
@@ -381,10 +349,10 @@ async def test_stopping_inference_only_worker_does_not_cancel_its_host():
 
 
 async def test_network_worker_cannot_claim_local_priority_even_with_a_configured_token():
-    socket = Mock(headers={"x-flowtool-worker-id": LOCAL_BUB_WORKER_ID,
+    socket = Mock(headers={"x-flowtool-worker-id": inference_models.LOCAL_BUB_WORKER_ID,
                            "authorization": "Bearer secret"}, close=AsyncMock(), accept=AsyncMock())
     serve = AsyncMock()
-    await serve_worker(socket, authenticate={"secret": LOCAL_BUB_WORKER_ID}.get, serve=serve)
+    await serve_worker(socket, authenticate={"secret": inference_models.LOCAL_BUB_WORKER_ID}.get, serve=serve)
     socket.close.assert_awaited_once_with(code=1008)
     assert not socket.accept.called and not serve.called
 
@@ -402,9 +370,9 @@ async def test_completed_inference_heartbeat_skips_renewal_but_dispatches_payloa
     server = server_runtime(github=github)
 
     def answer(call):
-        return InferenceResult(**result_header(call.message_id), method="worker.infer",
+        return InferenceResult(**common.result_header(call.message_id), method="worker.infer",
             job_id=call.job_id, assignment_token=call.assignment_token,
-            output=InferenceOutput(request_id=call.arguments.request_id,
+            output=inference_models.InferenceOutput(request_id=call.arguments.request_id,
                 request_digest=call.arguments.digest,
                 text='{"title":"Implement task","branch_slug":"feat/implement-task"}'
                     if call.arguments.output_schema is not None else "Answer",
@@ -414,8 +382,8 @@ async def test_completed_inference_heartbeat_skips_renewal_but_dispatches_payloa
         async def next_call(model):
             async with asyncio.timeout(3):
                 while True:
-                    message = parse_server_message(await incoming.get())
-                    assert not isinstance(message, ProtocolError)
+                    message = messages.parse_server_message(await incoming.get())
+                    assert not isinstance(message, messages.ProtocolError)
                     for item in message.payload:
                         if isinstance(item, model):
                             return item
@@ -423,14 +391,14 @@ async def test_completed_inference_heartbeat_skips_renewal_but_dispatches_payloa
         first = store.inference.enqueue_inference(request())
         server.gateway.wake_all()
         first_call = await next_call(InferenceRequest)
-        await outgoing.put(worker_message(answer(first_call), epoch=epoch).model_dump_json())
+        await outgoing.put(wire.worker_message(answer(first_call), epoch=epoch).model_dump_json())
         await settled(store, first, JobState.DONE)
 
         coding = enqueue_job(store, flow.id, JobKind.INITIAL)
         server.gateway.wake_all()
         call = await next_call(ExecuteRequest)
-        await outgoing.put(worker_message(
-            started_item(coding.id, call.arguments.assignment_token), epoch=epoch,
+        await outgoing.put(wire.worker_message(
+            wire.started_item(coding.id, call.arguments.assignment_token), epoch=epoch,
         ).model_dump_json())
         await wait_until(lambda: store.jobs.get_job(coding.id).started_at is not None)
 
@@ -442,13 +410,13 @@ async def test_completed_inference_heartbeat_skips_renewal_but_dispatches_payloa
         session = server.gateway.get("worker-1").session
         deadline = session.receive_deadline
         saved_inference = store.jobs.get_job(second.id)
-        await outgoing.put(heartbeat_message(epoch, second.id, second_call.assignment_token).model_dump_json())
+        await outgoing.put(wire.heartbeat_message(epoch, second.id, second_call.assignment_token).model_dump_json())
         await wait_until(lambda: session.receive_deadline != deadline)
         assert session.receive_deadline > deadline
         assert store.jobs.get_job(second.id).heartbeat_at > saved_inference.heartbeat_at
         assert store.jobs.get_job(coding.id) == saved_coding
 
-        heartbeat = heartbeat_message(
+        heartbeat = wire.heartbeat_message(
             epoch, first.id, "wrong-token" if wrong_token else first_call.assignment_token,
             answer(second_call),
         )
@@ -476,24 +444,24 @@ async def test_invalid_inference_exchange_fails_its_slot_and_keeps_the_connectio
             job = store.inference.enqueue_inference(request())
             server.gateway.wake_all()
             while not isinstance(
-                call := next(iter(parse_server_message(await incoming.get()).payload), None),
+                call := next(iter(messages.parse_server_message(await incoming.get()).payload), None),
                 InferenceRequest,
             ):
                 pass
-        item = InferenceResult(**result_header(call.message_id), method="worker.infer",
+        item = InferenceResult(**common.result_header(call.message_id), method="worker.infer",
             job_id=call.job_id, assignment_token=call.assignment_token,
-            output=InferenceOutput(request_id=call.arguments.request_id,
+            output=inference_models.InferenceOutput(request_id=call.arguments.request_id,
                 request_digest=call.arguments.digest, text="Answer", adapter_version="codex/v1"),
         ).model_dump(mode="json")
         if defect == "malformed_reply":
             item["output"] = {"text": "missing identity"}
         else:
-            item = ValidationErrorResult(**result_header(call.message_id), method=call.method,
-                error=PayloadValidationError(code="validation_error",
+            item = common.ValidationErrorResult(**common.result_header(call.message_id), method=call.method,
+                error=common.PayloadValidationError(code="validation_error",
                                              message="message payload failed validation"),
             ).model_dump(mode="json")
         await outgoing.put(json.dumps(
-            {**message_header(epoch), "control": None, "payload": [item]}
+            {**common.message_header(epoch), "control": None, "payload": [item]}
         ))
         async with asyncio.timeout(3):
             while not (failures := required(store.jobs.get_job(job.id)).inference.failures):
@@ -523,7 +491,7 @@ async def test_slow_coding_dispatch_keeps_inference_live(store, remote_flow, mon
     async def infer(task, **_):
         inferring.set()
         await infer_release.wait()
-        return InferenceOutput(request_id=task.request_id, request_digest=task.digest,
+        return inference_models.InferenceOutput(request_id=task.request_id, request_digest=task.digest,
                                text="Answer during preparation", adapter_version="codex/v1")
 
     _patch_inference(monkeypatch, worker, infer)
@@ -577,7 +545,7 @@ async def test_utility_model_settings_apply_to_worker_inference_independently_of
     seen: list[tuple[str, str | None, str | None, str | None]] = []
 
     def make_worker(worker_id: str, allowed: tuple[CodingBackend, ...], *, execute: bool = True) -> WorkerRuntime:
-        runtime = WorkerRuntime(worker_settings(
+        runtime = WorkerRuntime(worker_fixtures.worker_settings(
             tmp_path / worker_id, worker_id=worker_id, execute=execute,
             allowed_coding_agents=allowed,
         ))
@@ -586,7 +554,7 @@ async def test_utility_model_settings_apply_to_worker_inference_independently_of
         async def capture_infer(task, *, coding_agent=None, model=None, effort=None):
             seen.append((worker_id, coding_agent, model, effort))
             backend = coding_agent or runtime.coding_agent.backend
-            return InferenceOutput(
+            return inference_models.InferenceOutput(
                 request_id=task.request_id, request_digest=task.digest,
                 text="Utility answer", adapter_version=f"{backend}/v1", model=model,
             )

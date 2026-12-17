@@ -10,12 +10,7 @@ from loguru import logger
 
 from app.communication.dispatch import Dispatcher
 from app.communication.server_protocol import ProtocolViolation
-from app.contracts.protocol.common import (
-    MAX_PAYLOAD_ITEMS,
-    PayloadValidationError,
-    ValidationErrorResult,
-    result_header,
-)
+from app.contracts.protocol import common
 from app.contracts.protocol.messages import WorkerMessageUnion, parse_worker_message
 from app.contracts.protocol.workspace import ProvisionError, ProvisionResult, RepositoryDemand
 from app.controler.workers.provisioning import PROVISION_RETRY_SECONDS
@@ -62,7 +57,7 @@ def requests(callbacks):
 
 async def deliver(callbacks, routes, call, error=None, *, repository=None, epoch="epoch"):
     reply = ProvisionResult(
-        **result_header(call.message_id),
+        **common.result_header(call.message_id),
         method="worker.provision",
         repository=repository or call.repository,
         error=error,
@@ -73,14 +68,14 @@ async def deliver(callbacks, routes, call, error=None, *, repository=None, epoch
 
 async def test_bounded_demands_skip_blocked_repositories_and_reset_on_reconnect(store, service, controller):
     # A full page of bad repositories must not starve later demand or repeat each poll.
-    demand = [f"owner/repo-{i:03}" for i in range(MAX_PAYLOAD_ITEMS + 1)]
+    demand = [f"owner/repo-{i:03}" for i in range(common.MAX_PAYLOAD_ITEMS + 1)]
     for repo in demand:
         assert service.create_flow(repo, 1, 42) is not None
     callbacks, routes = await controller()
     await callbacks.poll()
     await callbacks.poll()
     batch = requests(callbacks)
-    assert len(batch) == MAX_PAYLOAD_ITEMS
+    assert len(batch) == common.MAX_PAYLOAD_ITEMS
     for call in batch:
         await deliver(callbacks, routes, call, ProvisionError.WORKSPACE_CONFLICT)
         await deliver(callbacks, routes, call, ProvisionError.WORKSPACE_CONFLICT)  # duplicate
@@ -93,10 +88,10 @@ async def test_bounded_demands_skip_blocked_repositories_and_reset_on_reconnect(
     assert last.repository not in store.assignments.workspace_demand("worker-1", "epoch")
     await deliver(callbacks, routes, last)
     await callbacks.poll()
-    assert len(requests(callbacks)) == MAX_PAYLOAD_ITEMS + 1
+    assert len(requests(callbacks)) == common.MAX_PAYLOAD_ITEMS + 1
     replacement, _ = await controller()
     await replacement.poll()
-    assert len(requests(replacement)) == MAX_PAYLOAD_ITEMS
+    assert len(requests(replacement)) == common.MAX_PAYLOAD_ITEMS
 
 
 @pytest.mark.parametrize("failure", ["timeout", "filesystem_error"])
@@ -146,10 +141,10 @@ async def test_provision_send_failure_and_validation_rejection_retire_waiters(st
     await callbacks.poll()
     assert len(requests(callbacks)) == 2
     call = requests(callbacks)[-1]
-    rejected = ValidationErrorResult(
-        **result_header(call.message_id),
+    rejected = common.ValidationErrorResult(
+        **common.result_header(call.message_id),
         method=call.method,
-        error=PayloadValidationError(
+        error=common.PayloadValidationError(
             code="validation_error", message="message payload failed validation"
         ),
     )
@@ -157,7 +152,7 @@ async def test_provision_send_failure_and_validation_rejection_retire_waiters(st
     await callbacks.poll()
     assert len(requests(callbacks)) == 2
     late = ProvisionResult(
-        **result_header(call.message_id), method=call.method, repository=call.repository, error=None,
+        **common.result_header(call.message_id), method=call.method, repository=call.repository, error=None,
     )
     assert not await routes.reject_reply(late, "late")
 

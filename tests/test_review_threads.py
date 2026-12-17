@@ -8,26 +8,12 @@ import pytest
 from githubkit.exception import GraphQLFailed
 from githubkit.graphql.models import GraphQLResponse
 
-from app.github import (
-    GitHubApp,
-    GitHubError,
-    GitHubErrorKind,
-    PullRequest,
-    Repository,
-    ReviewThread,
-    ReviewThreads,
-)
+from app import github
 from app.github import threads as github_threads
 from app.github.errors import translate_errors
+from tests import github as github_fakes
 from tests.github import (
     github_settings as settings,
-)
-from tests.github import (
-    graphql_comment,
-    graphql_router,
-    graphql_thread,
-    install_client,
-    patch_bot_app,
 )
 from tests.github import (
     graphql_connection as connection,
@@ -36,12 +22,12 @@ from tests.github import (
 
 def test_identity_only_thread_never_proves_coverage():
     # Recovery can know a thread ID before reading its comments or resolution.
-    identity = ReviewThread(thread_id="T1", repo="owner/repo", pr_number=17)
-    scan = ReviewThreads(repo="owner/repo", pr_number=17, fetched_at=datetime.now(UTC),
+    identity = github.ReviewThread(thread_id="T1", repo="owner/repo", pr_number=17)
+    scan = github.ReviewThreads(repo="owner/repo", pr_number=17, fetched_at=datetime.now(UTC),
                          threads=(identity,))
     assert not scan.complete
-    restored = ReviewThreads.model_validate_json(scan.model_dump_json())
-    assert type(restored.threads[0]) is ReviewThread and not restored.complete
+    restored = github.ReviewThreads.model_validate_json(scan.model_dump_json())
+    assert type(restored.threads[0]) is github.ReviewThread and not restored.complete
     assert restored.threads[0].model_dump() == {
         "thread_id": "T1", "repo": "owner/repo", "pr_number": 17,
     }
@@ -50,15 +36,21 @@ def test_identity_only_thread_never_proves_coverage():
 
 
 def comment(number, *, author="alice", bot=False, body="Fix this", reply_to=None):
-    return graphql_comment(str(number), author=author, bot=bot, body=body,
+    return github_fakes.graphql_comment(str(number), author=author, bot=bot, body=body,
                            reply_to=str(reply_to) if reply_to is not None else None)
 
 
 def thread(number=1, *, comments=None, cursor=None):
-    return graphql_thread(f"T{number}", comments or [comment(number)], cursor)
+    return github_fakes.graphql_thread(f"T{number}", comments or [comment(number)], cursor)
 
 
-async def test_threads_and_comments_have_independent_cursors(tmp_path, monkeypatch):
+@pytest.fixture
+def pr(tmp_path):
+    app = github.GitHubApp(settings(tmp_path))
+    return github.PullRequest(github.Repository(app.installation(1), "owner/repo"), 17)
+
+
+async def test_threads_and_comments_have_independent_cursors(pr, monkeypatch):
     calls = []
 
     async def graphql(query, variables):
@@ -74,9 +66,7 @@ async def test_threads_and_comments_have_independent_cursors(tmp_path, monkeypat
         return {"repository": {"pullRequest": {
             "reviewThreads": connection(nodes, "threads-1" if first else None)}}}
 
-    app = GitHubApp(settings(tmp_path))
-    install_client(monkeypatch, lambda _, **kwargs: SimpleNamespace(async_graphql=graphql))
-    pr = PullRequest(Repository(app.installation(1), "owner/repo"), 17)
+    github_fakes.install_client(monkeypatch, lambda _, **kwargs: SimpleNamespace(async_graphql=graphql))
     result = await github_threads.list_review_threads(pr)
     assert result.complete and len(result.threads) == 101
     assert len(result.threads[0].comments.items) == 21
@@ -87,7 +77,7 @@ async def test_threads_and_comments_have_independent_cursors(tmp_path, monkeypat
 @pytest.mark.parametrize("fault", [
     "cursor", "missing-node", "duplicate-comment", "missing-comment", "renamed-repository",
 ])
-async def test_invalid_thread_reads_never_look_complete(tmp_path, monkeypatch, fault):
+async def test_invalid_thread_reads_never_look_complete(pr, monkeypatch, fault):
     async def graphql(query, variables):
         if fault == "missing-node":
             return {"node": None}
@@ -102,15 +92,14 @@ async def test_invalid_thread_reads_never_look_complete(tmp_path, monkeypatch, f
             node["pullRequest"]["repository"]["nameWithOwner"] = "owner/renamed"
         return {"node": node}
 
-    app = GitHubApp(settings(tmp_path))
-    install_client(monkeypatch, lambda _, **kwargs: SimpleNamespace(async_graphql=graphql))
-    result = await ReviewThread(PullRequest(Repository(app.installation(1), "owner/repo"), 17), "T1").refetch()
+    github_fakes.install_client(monkeypatch, lambda _, **kwargs: SimpleNamespace(async_graphql=graphql))
+    result = await github.ReviewThread(pr, "T1").refetch()
     assert not result.complete
     if fault == "renamed-repository":
         assert result.limitations == ("thread:identity-mismatch",)
 
 
-async def test_reply_uses_root_rest_endpoint_and_exact_app_marker(tmp_path, monkeypatch):
+async def test_reply_uses_root_rest_endpoint_and_exact_app_marker(pr, monkeypatch):
     writes = []
 
     async def reply(*args, **kwargs):
@@ -123,30 +112,27 @@ async def test_reply_uses_root_rest_endpoint_and_exact_app_marker(tmp_path, monk
             comment(5, author="agentflow[bot]", bot=True, body="MARK", reply_to=1),
             comment(4, author="AgentFlow-bot[bot]", bot=True, body="note\nMARK", reply_to=1)])}
 
-    app = GitHubApp(settings(tmp_path))
-    patch_bot_app(monkeypatch)
+    github_fakes.patch_bot_app(monkeypatch)
     client = SimpleNamespace(async_graphql=graphql, rest=SimpleNamespace(pulls=SimpleNamespace(
         async_create_reply_for_review_comment=reply)))
-    install_client(monkeypatch, lambda _, **kwargs: client)
-    resource = ReviewThread(PullRequest(Repository(app.installation(1), "owner/repo"), 17),
-                            "T1", root_comment_id=1)
+    github_fakes.install_client(monkeypatch, lambda _, **kwargs: client)
+    resource = github.ReviewThread(pr, "T1", root_comment_id=1)
     assert await resource.find_reply("MARK") == 4
     assert await resource.reply("note") == 900
     assert writes == [(("owner", "repo", 17, 1), {"body": "note"})]
 
 
-async def test_resolve_returns_new_immutable_evidence_without_an_extra_read(tmp_path, monkeypatch):
+async def test_resolve_returns_new_immutable_evidence_without_an_extra_read(pr, monkeypatch):
     # A confirmed mutation changes only resolved; old comments and their observation stay fixed.
     calls = []
-    graphql = graphql_router(
+    graphql = github_fakes.graphql_router(
         ("threadId", {"resolveReviewThread": {"thread": {"id": "T1", "isResolved": True}}}),
         default={"node": thread()},
         on_call=lambda _q, variables: calls.append(variables),
     )
 
-    app = GitHubApp(settings(tmp_path))
-    install_client(monkeypatch, lambda _, **kwargs: SimpleNamespace(async_graphql=graphql))
-    bound = ReviewThread(PullRequest(Repository(app.installation(1), "owner/repo"), 17), "T1")
+    github_fakes.install_client(monkeypatch, lambda _, **kwargs: SimpleNamespace(async_graphql=graphql))
+    bound = github.ReviewThread(pr, "T1")
     before = await bound.refetch()
     after = await before.resolve()
     assert after is not before and after.resolved and not before.resolved
@@ -158,7 +144,7 @@ async def test_resolve_returns_new_immutable_evidence_without_an_extra_read(tmp_
     exported = before.model_dump(mode="json", exclude_unset=True)
     exported["comments"]["items"][0]["body"] = "local edit"
     assert before.comments.items[0].body == "Fix this"
-    restored = ReviewThread.model_validate_json(before.model_dump_json(exclude_unset=True))
+    restored = github.ReviewThread.model_validate_json(before.model_dump_json(exclude_unset=True))
     assert type(restored) is type(before) and restored.comments == before.comments
     with pytest.raises(AttributeError):
         _ = restored.pull_request
@@ -166,18 +152,17 @@ async def test_resolve_returns_new_immutable_evidence_without_an_extra_read(tmp_
 
 # A cancelled resolve carries no confirmation; recovery must retain the observed state.
 @pytest.mark.parametrize("failure", [
-    pytest.param(GitHubError(GitHubErrorKind.TRANSIENT, "resolve_review_thread"), id="unknown-result"),
+    pytest.param(github.GitHubError(github.GitHubErrorKind.TRANSIENT, "resolve_review_thread"), id="unknown-result"),
     pytest.param(asyncio.CancelledError(), id="cancelled"),
 ])
-async def test_unknown_resolve_result_keeps_original_state(tmp_path, monkeypatch, failure):
+async def test_unknown_resolve_result_keeps_original_state(pr, monkeypatch, failure):
     async def graphql(query, variables):
         if "threadId" in variables:
             raise failure
         return {"node": thread()}
 
-    app = GitHubApp(settings(tmp_path))
-    install_client(monkeypatch, lambda _, **kwargs: SimpleNamespace(async_graphql=graphql))
-    before = await ReviewThread(PullRequest(Repository(app.installation(1), "owner/repo"), 17), "T1").refetch()
+    github_fakes.install_client(monkeypatch, lambda _, **kwargs: SimpleNamespace(async_graphql=graphql))
+    before = await github.ReviewThread(pr, "T1").refetch()
     facts_before = before.model_dump()
     with pytest.raises(type(failure)) as caught:
         await before.resolve()
@@ -187,7 +172,7 @@ async def test_unknown_resolve_result_keeps_original_state(tmp_path, monkeypatch
 
 
 @pytest.mark.parametrize("limit", ["requests", "bytes"])
-async def test_thread_snapshot_has_a_shared_finite_budget(tmp_path, monkeypatch, limit):
+async def test_thread_snapshot_has_a_shared_finite_budget(pr, monkeypatch, limit):
     monkeypatch.setattr(github_threads, "MAX_THREAD_REQUESTS", 2)
     if limit == "bytes":
         monkeypatch.setattr(github_threads, "MAX_THREAD_BYTES", 10)
@@ -198,9 +183,8 @@ async def test_thread_snapshot_has_a_shared_finite_budget(tmp_path, monkeypatch,
         node = thread(comments=[comment(len(calls))], cursor=str(len(calls)))
         return {"node": node}
 
-    app = GitHubApp(settings(tmp_path))
-    install_client(monkeypatch, lambda _, **kwargs: SimpleNamespace(async_graphql=graphql))
-    result = await ReviewThread(PullRequest(Repository(app.installation(1), "owner/repo"), 17), "T1").refetch()
+    github_fakes.install_client(monkeypatch, lambda _, **kwargs: SimpleNamespace(async_graphql=graphql))
+    result = await github.ReviewThread(pr, "T1").refetch()
     assert not result.complete
     assert len(calls) == (1 if limit == "bytes" else 2)
 
@@ -210,7 +194,7 @@ async def test_thread_snapshot_has_a_shared_finite_budget(tmp_path, monkeypatch,
     ("NOT_FOUND", "not_found", 404), ("INTERNAL", "transient", None),
 ])
 def test_sdk_graphql_errors_with_partial_data_are_classified(kind, expected, status):
-    with pytest.raises(GitHubError) as error, translate_errors("thread"):
+    with pytest.raises(github.GitHubError) as error, translate_errors("thread"):
         raise GraphQLFailed(GraphQLResponse.model_validate({
             "data": {"node": None}, "errors": [{"type": kind, "message": "private details"}],
         }))

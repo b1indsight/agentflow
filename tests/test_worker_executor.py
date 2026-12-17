@@ -1,5 +1,4 @@
 import asyncio
-import shutil
 import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -10,22 +9,10 @@ import pytest
 from pydantic import SecretStr
 
 from app.contracts.conversation import HistoryPage, HistoryQuery
+from app.contracts.protocol import execution as execution_rpc
 from app.contracts.protocol.common import StopFence
-from app.contracts.protocol.execution import (
-    AskResult,
-    AskTask,
-    CodingResult,
-    CodingTask,
-    WorkspaceInitTask,
-)
+from app.domain import models
 from app.domain.delivery_models import PreparedDelivery
-from app.domain.models import (
-    CodingExecutionResult,
-    CodingOutput,
-    PushCapability,
-    SessionUnavailable,
-    VcsKind,
-)
 from app.worker.agents.base import AgentPrompt, CodingAgent, cli_prompt
 from app.worker.execution.executor import WorkerExecutor
 from app.worker.execution.lifecycle import WorkerExecution
@@ -33,7 +20,7 @@ from app.worker.state.execution import ExecutionState
 from app.worker.workspace.vcs import VcsOutcome, VcsVerificationError
 from app.worker.workspace.workspaces import RepositoryWorkspaces
 from tests.test_vcs import _git, _git_fixture
-from tests.test_worker_session import _assignment
+from tests.wire import assignment_args
 from tests.worker_storage import journal_json, manifest_json, prepare_workspace
 
 
@@ -57,16 +44,16 @@ class RecordingAgent(CodingAgent):
     async def _run(
         self, prompt: AgentPrompt, cwd: Path, *, session_id: str | None = None,
         output_schema=None, context=None, model=None, effort=None, max_output_bytes: int,
-    ) -> CodingExecutionResult:
+    ) -> models.CodingExecutionResult:
         """Script native execution while retaining the shared start/resume checks."""
         prompt = cli_prompt(prompt)
         if session_id is not None:
             self.resumed.append((session_id, prompt))
-            return CodingExecutionResult(session_id, "revision done", 0)
+            return models.CodingExecutionResult(session_id, "revision done", 0)
         self.started.append((prompt, cwd))
         return await self.finish(context)
 
-    async def finish(self, context) -> CodingExecutionResult:
+    async def finish(self, context) -> models.CodingExecutionResult:
         if context is not None and context.mcp_url is not None:
             async with httpx.AsyncClient(trust_env=False) as client:
                 response = await client.post(context.mcp_url, headers={
@@ -75,9 +62,9 @@ class RecordingAgent(CodingAgent):
                     "name": "open_pr", "arguments": {"title": "Implement", "body": "Done"},
                 }})
                 assert response.json()["result"]["structuredContent"]["status"] == "prepared"
-        return CodingExecutionResult(
+        return models.CodingExecutionResult(
             session_id="session-1",
-            last_message=CodingOutput(
+            last_message=models.CodingOutput(
                 summary="initial done",
                 addressed=[], deferred=[],
             ).model_dump_json(),
@@ -89,9 +76,9 @@ class BackendlessAgent(RecordingAgent):
     async def _run(
         self, prompt: AgentPrompt, cwd: Path, *, session_id: str | None = None,
         output_schema=None, context=None, model=None, effort=None, max_output_bytes: int,
-    ) -> CodingExecutionResult:
+    ) -> models.CodingExecutionResult:
         # Valid JSON gets past the shared check but still lacks required VCS evidence.
-        return CodingExecutionResult(
+        return models.CodingExecutionResult(
             session_id=session_id or "session-1",
             last_message='{"summary":"claimed success"}',
             exit_code=0,
@@ -112,8 +99,8 @@ class RecordingToolCaller:
         return PreparedDelivery(head_sha="abc", delivery_version=1)
 
 
-def assignment_secret() -> PushCapability:
-    return PushCapability(
+def assignment_secret() -> models.PushCapability:
+    return models.PushCapability(
         token=SecretStr("push-token"),
         repository="owner/repo",
         expires_at=datetime.now(UTC) + timedelta(hours=1),
@@ -125,10 +112,7 @@ async def assigned_workspace(root: Path) -> tuple[ExecutionState, RepositoryWork
     pool = RepositoryWorkspaces(root, "worker-1")
     await pool.provision("owner/repo")
     target = pool.inventory()[1]
-    received = _assignment(workspace=target.workspace, generation=target.generation)
-    received.task = received.task.model_copy(update={
-        "attempt_id": 1,
-    })
+    received = assignment_args(workspace=target.workspace, generation=target.generation, attempt_id=1)
     journal = ExecutionState(root, received.flow_id)
     journal.record_received(received)
     journal.record_started()
@@ -136,22 +120,14 @@ async def assigned_workspace(root: Path) -> tuple[ExecutionState, RepositoryWork
 
 
 @pytest.fixture
-async def initial_workspace(tmp_path):
-    seed, _ = _git_fixture(tmp_path)
-    target = tmp_path / "repos/owner/repo"
-    target.parent.mkdir(parents=True)
-    shutil.move(seed, target)
-    (target / "AGENTS.md").write_text("Run tests.")
-    _git("add", "AGENTS.md", cwd=target)
-    _git("commit", "-m", "conventions", cwd=target)
-    _git("push", "origin", "main", cwd=target)
+async def initial_workspace(tmp_path, coding_seed, fast_server_poll):
+    coding_seed(tmp_path, tmp_path, "initial")
     journal, pool = await assigned_workspace(tmp_path)
     assignment = journal.assignment
     await prepare_workspace(pool, journal.workspace_target(assignment))
     return journal, pool
 
 
-@pytest.mark.asyncio
 async def test_successful_exit_with_invalid_turn_output_fails_verification(
     monkeypatch, tmp_path: Path, initial_workspace,
 ) -> None:
@@ -163,7 +139,7 @@ async def test_successful_exit_with_invalid_turn_output_fails_verification(
     lookup = AsyncMock(wraps=pool.get)
     monkeypatch.setattr(pool, "get", lookup)
     result = await executor.execute(
-        CodingTask(
+        execution_rpc.CodingTask(
             flow_id=3,
             attempt_id=1,
             repo="owner/repo",
@@ -173,7 +149,7 @@ async def test_successful_exit_with_invalid_turn_output_fails_verification(
         ), assignment_secret(), tool_caller=RecordingToolCaller()
     )
 
-    assert isinstance(result, CodingResult)
+    assert isinstance(result, execution_rpc.CodingResult)
     assert result.exit_code == 65
     lookup.assert_awaited_once_with(journal.load().workspace)
     assert result.workspace_diff is not None
@@ -191,7 +167,7 @@ async def test_selected_agent_usage_failure_preserves_coding_result(tmp_path, in
     monkeypatch.setattr(selected, "read_usage", sample)
     executor = WorkerExecutor(tmp_path, RecordingAgent(), worker_id="worker-1", state=journal,
                               workspaces=pool, allowed_agents={"amp": selected})
-    result = CodingResult(session_id="session-1", last_message="done", exit_code=0)
+    result = execution_rpc.CodingResult(session_id="session-1", last_message="done", exit_code=0)
     monkeypatch.setattr(executor, "_code", AsyncMock(return_value=result))
     assert await executor.execute(journal.assignment.task, assignment_secret(), tool_caller=RecordingToolCaller()) is result
     sample.assert_called_once_with("session-1")
@@ -217,8 +193,8 @@ async def test_selected_cli_unavailable_does_not_fall_back_to_default(tmp_path, 
 async def test_initial_preserves_execution_failure_details(tmp_path, initial_workspace, detail):
     # INITIAL previously discarded the adapter's safe diagnostic before terminal persistence.
     agent = RecordingAgent()
-    agent.start = AsyncMock(return_value=CodingExecutionResult("session-1", "", 124, detail))
-    agent.resume = AsyncMock(return_value=CodingExecutionResult("session-1", "", 124, detail))
+    agent.start = AsyncMock(return_value=models.CodingExecutionResult("session-1", "", 124, detail))
+    agent.resume = AsyncMock(return_value=models.CodingExecutionResult("session-1", "", 124, detail))
     journal, pool = initial_workspace
     task = journal.assignment.task
     result = await WorkerExecutor(
@@ -245,7 +221,7 @@ async def test_initial_corrects_completion_in_original_session(
     from app.worker.execution import executor as executor_module
     from app.worker.workspace.vcs import VcsVerificationError
 
-    output = CodingOutput(summary="implemented", addressed=[], deferred=[]).model_dump_json()
+    output = models.CodingOutput(summary="implemented", addressed=[], deferred=[]).model_dump_json()
     journal, pool = initial_workspace
 
     class Agent(RecordingAgent):
@@ -253,9 +229,7 @@ async def test_initial_corrects_completion_in_original_session(
                         effort=None, max_output_bytes=None):
             self.started.append((task, cwd))
             self.context, self.schema = context, output_schema
-            self.base = (await asyncio.to_thread(
-                subprocess.check_output, ["git", "rev-parse", "HEAD"], cwd=cwd, text=True,
-            )).strip()
+            self.base = _git("rev-parse", "HEAD", cwd=cwd)
             _git("checkout", "-b", "flow/issue-8", cwd=cwd)
             (cwd / "README.md").write_text("implemented\n")
             _git("add", "README.md", cwd=cwd)
@@ -266,12 +240,12 @@ async def test_initial_corrects_completion_in_original_session(
                 _git("push", "origin", "flow/issue-8", cwd=cwd)
             if problem in {"schema-after-delivery", "changed-after-delivery"}:
                 await self.finish(context)
-                return CodingExecutionResult("session-1", "invalid output push-token", 0)
+                return models.CodingExecutionResult("session-1", "invalid output push-token", 0)
             if problem == "dirty":
                 (cwd / "leftover").write_text("unfinished")
             if problem == "execution-timeout":
-                return CodingExecutionResult("session-1", "", 124, "agent timed out", "timeout")
-            return CodingExecutionResult("session-1", output, 0)
+                return models.CodingExecutionResult("session-1", "", 124, "agent timed out", "timeout")
+            return models.CodingExecutionResult("session-1", output, 0)
 
         async def resume(self, session_id, prompt, *, cwd, output_schema=None, context=None):
             self.resumed.append((session_id, prompt))
@@ -290,7 +264,7 @@ async def test_initial_corrects_completion_in_original_session(
                 _git("commit", "--allow-empty", "-m", "changed after receipt", cwd=cwd)
             _git("push", "origin", "flow/issue-8", cwd=cwd)
             if problem in {"schema-after-delivery", "changed-after-delivery"} or repair_base != "captured":
-                return CodingExecutionResult(session_id, output, 0)
+                return models.CodingExecutionResult(session_id, output, 0)
             return await self.finish(context)
 
     deliveries = []
@@ -371,7 +345,7 @@ async def test_initial_correction_does_not_cross_execution_authority(
             if boundary == "no-session":
                 result.session_id = None
             elif boundary == "lost-during-verification":
-                result.last_message = CodingOutput(
+                result.last_message = models.CodingOutput(
                     summary="implemented", addressed=[], deferred=[],
                 ).model_dump_json()
             elif boundary == "assignment-lost":
@@ -384,10 +358,10 @@ async def test_initial_correction_does_not_cross_execution_authority(
         async def resume(self, session_id, prompt, **kwargs):
             self.resumed.append((session_id, prompt))
             if boundary == "session-rejected":
-                raise SessionUnavailable("private adapter diagnostic")
+                raise models.SessionUnavailable("private adapter diagnostic")
             if boundary == "cancelled":
                 raise asyncio.CancelledError
-            return CodingExecutionResult("another-session", "invalid output", 0)
+            return models.CodingExecutionResult("another-session", "invalid output", 0)
 
     agent = Agent()
     execution = WorkerExecutor(tmp_path, agent, worker_id="worker-1", state=journal,
@@ -423,7 +397,7 @@ async def test_initial_preparation_failure_does_not_start_agent_or_expose_token(
         monkeypatch.setattr("app.worker.execution.executor.RepositoryWorkspaces.get", failed_prepare)
     agent = RecordingAgent()
     journal, pool = await assigned_workspace(tmp_path)
-    journal.assignment.task = WorkspaceInitTask(flow_id=journal.flow_id, attempt_id=1, repo="owner/repo",
+    journal.assignment.task = execution_rpc.WorkspaceInitTask(flow_id=journal.flow_id, attempt_id=1, repo="owner/repo",
                                                 base_branch="main")
     with pytest.raises(VcsVerificationError) as failure:
         await WorkerExecutor(tmp_path, agent, worker_id="worker-1", state=journal, workspaces=pool).execute(
@@ -442,9 +416,7 @@ async def test_initial_resumes_unfinished_work_with_new_credentials_after_25_hou
     hook = remote / "hooks/pre-receive"
     hook.write_text('#!/bin/sh\ntest "$AGENTFLOW_PUSH_TOKEN" = renewed-token || { echo expired >&2; exit 1; }\n')
     hook.chmod(0o700)
-    base_sha = (await asyncio.to_thread(
-        subprocess.check_output, ["git", "rev-parse", "HEAD"], cwd=seed, text=True,
-    )).strip()
+    base_sha = _git("rev-parse", "HEAD", cwd=seed)
     root = tmp_path / "new-worker"
     authenticated = []
     deliveries: list[VcsOutcome] = []
@@ -482,13 +454,12 @@ async def test_initial_resumes_unfinished_work_with_new_credentials_after_25_hou
             (cwd / "README.md").write_text("implemented\n")
             _git("add", ".", cwd=cwd)
             _git("commit", "-m", "implement", cwd=cwd)
-            self.original = (await asyncio.to_thread(subprocess.check_output, ["git", "rev-parse", "HEAD"],
-                                                     cwd=cwd, text=True)).strip()
+            self.original = _git("rev-parse", "HEAD", cwd=cwd)
             first = await asyncio.to_thread(subprocess.run, ["git", "push", "origin", "flow/issue-8"], cwd=cwd,
                 env=vcs._vcs_environment() | git_credential_environment(context.github), capture_output=True, text=True)
             assert first.returncode and "expired" in first.stderr
             (cwd / "README.md").write_text("unfinished changes\n")
-            return CodingExecutionResult("session-1", first.stderr, first.returncode)
+            return models.CodingExecutionResult("session-1", first.stderr, first.returncode)
 
         async def resume(self, session_id, prompt, *, cwd, output_schema=None, context=None):
             assert session_id == "session-1" and cwd == self.started[0][1]
@@ -508,7 +479,7 @@ async def test_initial_resumes_unfinished_work_with_new_credentials_after_25_hou
 
     monkeypatch.setattr(vcs, "_run", offline)
     journal, pool = await assigned_workspace(root)
-    init = WorkspaceInitTask(flow_id=journal.flow_id, attempt_id=1, repo="owner/repo",
+    init = execution_rpc.WorkspaceInitTask(flow_id=journal.flow_id, attempt_id=1, repo="owner/repo",
                              base_branch="main")
     coding = journal.assignment.task
     journal.assignment.task = init
@@ -526,15 +497,15 @@ async def test_initial_resumes_unfinished_work_with_new_credentials_after_25_hou
                                   workspaces=pool, renew=AsyncMock(return_value=renewed)).execute(
         journal.assignment.task, secret, tool_caller=Caller(),
     )
-    assert isinstance(result, CodingResult)
+    assert isinstance(result, execution_rpc.CodingResult)
     assert len(agent.started) == len(agent.resumed) == 1
     assert agent.started[0][1] == (await pool.get(journal.load().workspace)).path
     assert task_content in agent.started[0][0]
     assert ".github/workflows/" in agent.started[0][0] and "Workflows write" in agent.resumed[0][1]
     assert result.exit_code == 0 and result.delivery_receipt is not None
-    assert journal.coding_vcs(1) is VcsKind.GIT and result.branch == "flow/issue-8"
+    assert journal.coding_vcs(1) is models.VcsKind.GIT and result.branch == "flow/issue-8"
     assert result.delivery_receipt is not None and len(deliveries) == 1
-    assert deliveries[0].backend is VcsKind.GIT and deliveries[0].branch == result.branch
+    assert deliveries[0].backend is models.VcsKind.GIT and deliveries[0].branch == result.branch
     assert (result.commit_sha == result.remote_sha == result.delivery_receipt.head_sha
             == deliveries[0].commit_sha == deliveries[0].remote_sha)
     assert result.commit_sha not in {agent.original, base_sha}
@@ -545,9 +516,7 @@ async def test_initial_resumes_unfinished_work_with_new_credentials_after_25_hou
     assert "[REDACTED] then [REDACTED]" in terminal.model_dump_json()
     assert "renewed-token" not in journal_json(journal)
     repo = agent.started[0][1]
-    identities = await asyncio.to_thread(subprocess.check_output,
-        ["git", "log", "-1", "--format=%an <%ae>%n%cn <%ce>"], cwd=repo, text=True,
-    )
+    identities = _git("log", "-1", "--format=%an <%ae>%n%cn <%ce>", cwd=repo)
     assert identities.splitlines() == [
         "agentflow[bot] <7654321+agentflow[bot]@users.noreply.github.com>",
     ] * 2
@@ -563,7 +532,7 @@ async def test_stop_preserves_edits_until_next_initial_prepares_new_generation(
         async def start(self, task, cwd, **kwargs):
             (cwd / "README.md").write_text("stopped tracked edit")
             (cwd / "untracked").write_text("stopped untracked edit")
-            return CodingExecutionResult("session", "stopped", 1)
+            return models.CodingExecutionResult("session", "stopped", 1)
 
     executor = WorkerExecutor(tmp_path, Agent(), worker_id="worker-1", state=journal,
                               workspaces=pool)
@@ -605,7 +574,7 @@ async def test_late_job_cannot_follow_flow_to_another_checkout(tmp_path, initial
     agent = RecordingAgent()
     executor = WorkerExecutor(tmp_path, agent, worker_id=pool.worker_id, state=journal, workspaces=pool)
     if kind == "ask":
-        assignment.task = AskTask(flow_id=target.flow_id, attempt_id=1, repo=target.repository, issue_number=None,
+        assignment.task = execution_rpc.AskTask(flow_id=target.flow_id, attempt_id=1, repo=target.repository, issue_number=None,
                                   task_content="Name the branch", need_naming=True)
         with pytest.raises(VcsVerificationError, match="ask workspace changed"):
             await executor.execute(assignment.task, None, tool_caller=RecordingToolCaller())
@@ -625,28 +594,28 @@ async def test_ask_short_circuits_without_candidates_and_rejects_workspace_edits
     # 1. Existing-branch Ask with no optional skills short-circuits with zero agent calls.
     idle_agent = RecordingAgent()
     idle_agent.start = AsyncMock(side_effect=AssertionError("short-circuit should not invoke agent"))
-    ask_short = AskTask(
+    ask_short = execution_rpc.AskTask(
         flow_id=journal.assignment.flow_id, attempt_id=1, repo="owner/repo", issue_number=None,
         task_content="Reuse branch", need_naming=False,
     )
     journal_short = ExecutionState(tmp_path / "short-state", flow_id=journal.assignment.flow_id)
-    journal_short.record_received(_assignment(
+    journal_short.record_received(assignment_args(
         flow_id=journal.assignment.flow_id, job_id=10,
         workspace=binding.workspace, generation=binding.generation,
     ).model_copy(update={"assignment_token": "ask-short", "task": ask_short, "secret": None}))
     journal_short.record_started()
     executor = WorkerExecutor(tmp_path, idle_agent, worker_id="worker-1", state=journal_short, workspaces=pool)
-    assert await executor.execute(ask_short, None, tool_caller=RecordingToolCaller()) == AskResult()
+    assert await executor.execute(ask_short, None, tool_caller=RecordingToolCaller()) == execution_rpc.AskResult()
 
     # 2. Ask mode rejects dirty edits made to the workspace.
     class DirtyAskAgent(RecordingAgent):
         async def start(self, task, cwd, **kwargs):
             (cwd / "dirty.txt").write_text("oops")
-            return CodingExecutionResult("ask-dirty", '{"title":"Bad","branch_slug":"fix/dirty"}', 0)
+            return models.CodingExecutionResult("ask-dirty", '{"title":"Bad","branch_slug":"fix/dirty"}', 0)
 
     ask_named = ask_short.model_copy(update={"need_naming": True})
     journal_dirty = ExecutionState(tmp_path / "dirty-state", flow_id=journal.assignment.flow_id)
-    journal_dirty.record_received(_assignment(
+    journal_dirty.record_received(assignment_args(
         flow_id=journal.assignment.flow_id, job_id=11,
         workspace=binding.workspace, generation=binding.generation,
     ).model_copy(update={"assignment_token": "ask-dirty", "task": ask_named, "secret": None}))

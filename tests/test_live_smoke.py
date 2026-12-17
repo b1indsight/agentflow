@@ -102,6 +102,13 @@ def test_truncated_issue_listing_is_not_absence(monkeypatch):
         GitHubProbe().find_issue("owner/smoke", "marker")
 
 
+def observe(smoke, probe, store, revision):
+    return smoke.observe(
+        probe, revision, database=store.database, flows=store.flows,
+        attempts=store.attempts, jobs=store.jobs,
+    )
+
+
 def test_observe_reads_without_creating_work_and_does_not_claim_partial_success(store, tmp_path, monkeypatch):
     gh = FakeGitHub()
     gh.issue = 7
@@ -116,35 +123,14 @@ def test_observe_reads_without_creating_work_and_does_not_claim_partial_success(
     monkeypatch.setattr(probe, "pull", lambda *args: remote)
     with session(tmp_path, gh) as smoke:
         smoke.ensure_issue()
-        observed = smoke.observe(
-            probe,
-            "test-revision",
-            database=store.database,
-            flows=store.flows,
-            attempts=store.attempts,
-            jobs=store.jobs,
-        )
+        observed = observe(smoke, probe, store, "test-revision")
         assert observed.pr == 8 and not observed.core_passed
         assert smoke.state.observed_heads == ["a"*40]
-        smoke.observe(
-            probe,
-            "test-revision",
-            database=store.database,
-            flows=store.flows,
-            attempts=store.attempts,
-            jobs=store.jobs,
-        )
+        observe(smoke, probe, store, "test-revision")
         assert smoke.state.observed_heads == ["a"*40]
         remote.head.ref = "unexpected"
         with pytest.raises(SmokeError, match="identity"):
-            smoke.observe(
-                probe,
-                "test-revision",
-                database=store.database,
-                flows=store.flows,
-                attempts=store.attempts,
-                jobs=store.jobs,
-            )
+            observe(smoke, probe, store, "test-revision")
     assert not store.jobs.list_jobs(flow.id)
     assert "Please" not in next(tmp_path.glob("*.json")).read_text()
 
@@ -203,14 +189,7 @@ async def test_core_pass_requires_three_verified_heads_and_matching_merge(
                 subject = coordinator(store, RecordingGitHub())
                 assert await subject.results.apply(notice.id) is JobState.DONE
                 # The full smoke still requires resource settlement after business archival.
-                assert not smoke.observe(
-                    probe,
-                    "actual-revision",
-                    database=store.database,
-                    flows=store.flows,
-                    attempts=store.attempts,
-                    jobs=store.jobs,
-                ).core_passed
+                assert not observe(smoke, probe, store, "actual-revision").core_passed
                 stop = store.stops.pending("worker-1")
                 assert store.stops.confirm(
                     "worker-1",
@@ -218,14 +197,7 @@ async def test_core_pass_requires_three_verified_heads_and_matching_merge(
                     "",
                 )
                 report_settled(store, initial.id, stopped=True)
-            result = smoke.observe(
-                probe,
-                "actual-revision",
-                database=store.database,
-                flows=store.flows,
-                attempts=store.attempts,
-                jobs=store.jobs,
-            )
+            result = observe(smoke, probe, store, "actual-revision")
             assert result.core_passed == (letter == "c")
 
 

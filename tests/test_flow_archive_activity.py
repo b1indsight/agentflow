@@ -65,9 +65,8 @@ def authority(store, flow_id, *, corrected_attempt_id=None):
     }
 
 
-def test_delayed_merge_automatically_corrects_without_resuming(store, service, archived, monkeypatch):
+def test_delayed_merge_automatically_corrects_without_resuming(store, activity, service, archived, monkeypatch):
     # GitHub merged before local archive, but its delivery arrives after abandonment.
-    activity = ActivityStore(store.database)
     original = activity.archived(archived.id, archived.required_attempt_id)
     before = authority(store, archived.id, corrected_attempt_id=archived.required_attempt_id)
     router = EventRouter(service, SimpleNamespace(), bot_login="agentflow[bot]", database=store.database)
@@ -99,9 +98,8 @@ def test_delayed_merge_automatically_corrects_without_resuming(store, service, a
     assert store.attempts.get_delivery(archived.id) == delivery
 
 
-def test_delayed_old_attempt_merge_does_not_change_resumed_flow(store, service, archived):
+def test_delayed_old_attempt_merge_does_not_change_resumed_flow(store, activity, service, archived):
     # A delayed webhook still names the previous PR after a new delivery starts.
-    activity = ActivityStore(store.database)
     original = activity.archived(archived.id, archived.required_attempt_id)
     assert original is not None and original.metadata["archive_reason"] == "abandoned"
     resumed = service.resume(archived, expected_attempt_id=archived.required_attempt_id)
@@ -145,9 +143,8 @@ def test_actual_merge_time_controls_correction_not_arrival(store, service, archi
     assert current.archived_at == NOW
 
 
-def test_conflicting_merge_is_rejected_without_changing_history(store, service, archived):
+def test_conflicting_merge_is_rejected_without_changing_history(store, activity, service, archived):
     service.on_merged(archived, "first", merge_payload(archived))
-    activity = ActivityStore(store.database)
     before = activity.history(archived.id, archived.required_attempt_id)
     conflict = MERGE.model_copy(update={"merge_commit_sha": "b" * 40})
     with pytest.raises(ValueError, match="conflict"):
@@ -155,7 +152,7 @@ def test_conflicting_merge_is_rejected_without_changing_history(store, service, 
     assert activity.history(archived.id, archived.required_attempt_id) == before
 
 
-def test_correction_activity_failure_rolls_back_merge_and_outcome(store, service, archived, monkeypatch):
+def test_correction_activity_failure_rolls_back_merge_and_outcome(store, activity, service, archived, monkeypatch):
     original_append = ActivityStore.append_flow
 
     def fail_correction(self, flow_id, attempt_id, kind, **kwargs):
@@ -163,7 +160,6 @@ def test_correction_activity_failure_rolls_back_merge_and_outcome(store, service
             raise RuntimeError("audit unavailable")
         return original_append(self, flow_id, attempt_id, kind, **kwargs)
 
-    activity = ActivityStore(store.database)
     before = activity.history(archived.id, archived.required_attempt_id)
     with monkeypatch.context() as patch:
         patch.setattr(ActivityStore, "append_flow", fail_correction)
@@ -247,8 +243,7 @@ def test_resume_and_automatic_correction_share_the_workflow_fence(store, archive
     )
 
 
-def test_saved_merge_evidence_can_be_corrected_despite_unrelated_comments(store, service, archived):
-    activity = ActivityStore(store.database)
+def test_saved_merge_evidence_can_be_corrected_despite_unrelated_comments(store, activity, service, archived):
     activity.append_flow(
         archived.id,
         archived.required_attempt_id,
@@ -283,10 +278,9 @@ def test_saved_merge_evidence_can_be_corrected_despite_unrelated_comments(store,
     assert len([e for e in events if e.kind == "archive_correction"]) == 1
 
 
-def test_history_only_rejects_new_activity_without_advancing_snapshot(store, archived):
+def test_history_only_rejects_new_activity_without_advancing_snapshot(store, activity, archived):
     # A stale collector or direct ledger call must not change the preserved conversation.
     sql_exec(store, "UPDATE flows SET history_only=TRUE WHERE id=%s", (archived.id,))
-    activity = ActivityStore(store.database)
     snapshot = activity.page(archived.id).snapshot
     observation = Observation(key="late", source="issue.comments", kind="comment", author="user",
                               occurred_at=NOW, updated_at=NOW, body="Late comment")
@@ -296,8 +290,7 @@ def test_history_only_rejects_new_activity_without_advancing_snapshot(store, arc
     assert activity.page(archived.id).snapshot == snapshot
 
 
-def test_workflow_evidence_cannot_be_overwritten_or_forged_by_observation(store, archived):
-    activity = ActivityStore(store.database)
+def test_workflow_evidence_cannot_be_overwritten_or_forged_by_observation(store, activity, archived):
     original = activity.archived(archived.id, archived.required_attempt_id)
     with pytest.raises(ValueError, match="internal activity writer"):
         activity.append(archived.id, original)

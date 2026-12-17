@@ -7,28 +7,10 @@ from datetime import UTC, datetime
 import pytest
 from pydantic import JsonValue
 
+from app.contracts import receipts
+from app.contracts.protocol import execution
 from app.contracts.protocol.common import result_header
-from app.contracts.protocol.execution import (
-    ArchiveResult,
-    ExecuteResult,
-    ExecutionStopped,
-    Failed,
-    InitialTaskResult,
-    Succeeded,
-    accept_stop_id,
-    stop_call_id,
-    stop_receipt_id,
-    terminal_digest,
-)
 from app.contracts.protocol.messages import parse_worker_message
-from app.contracts.receipts import (
-    MergeArchiveNotice,
-    ResultInbox,
-    decode_result_inbox,
-    matches_stop_receipt,
-    merge_notice_digest,
-    stop_receipt_digest,
-)
 
 DIGEST = "7d5ffce4a80c24063e4b20afae27f1eb2b9b2ff35c2e4457ce28ba5371199e8e"
 
@@ -51,7 +33,7 @@ def test_v52_archive_inbox_preserves_the_original_digest() -> None:
         "result": {"flow_id": 3, "attempt_id": 7, "repo": "owner/repo", "worker_id": "worker-1",
                    "delivery_version": 2, "kind": "archive", "cleanup": "released"},
     }
-    inbox = decode_result_inbox(
+    inbox = receipts.decode_result_inbox(
         {"version": 1, "source": "worker", "terminal": terminal},
         job_id=5, assignment_token="assignment-1", result_digest="76359e1205f074f7e7f530a9e8001834",
     )
@@ -59,31 +41,31 @@ def test_v52_archive_inbox_preserves_the_original_digest() -> None:
 
 
 def test_merge_notice_is_local_evidence_not_a_worker_result() -> None:
-    notice = MergeArchiveNotice(
+    notice = receipts.MergeArchiveNotice(
         job_id=5, flow_id=3, attempt_id=19, repo="owner/repo", pr_number=17,
         merged_at=datetime(2026, 11, 6, 8, tzinfo=UTC), merge_commit_sha="a" * 40,
     )
-    inbox = ResultInbox(version=3, source="control", terminal=notice)
+    inbox = receipts.ResultInbox(version=3, source="control", terminal=notice)
     saved = inbox.model_dump(mode="json")
     before = deepcopy(saved)
-    digest = merge_notice_digest(notice)
-    assert decode_result_inbox(saved, job_id=5, assignment_token=None,
+    digest = receipts.merge_notice_digest(notice)
+    assert receipts.decode_result_inbox(saved, job_id=5, assignment_token=None,
                                result_digest=digest) == inbox
     assert saved == before
     for changes in ({"source": "worker"}, {"version": 1}, {"version": 2}):
         with pytest.raises(ValueError):
-            ResultInbox.model_validate({**saved, **changes})
+            receipts.ResultInbox.model_validate({**saved, **changes})
     conflicts: list[tuple[int, str | None, str]] = [
         (6, None, digest), (5, "real-worker-token", digest), (5, None, "f" * 64),
     ]
     for job_id, token, result_digest in conflicts:
         with pytest.raises(ValueError):
-            decode_result_inbox(saved, job_id=job_id, assignment_token=token,
+            receipts.decode_result_inbox(saved, job_id=job_id, assignment_token=token,
                                 result_digest=result_digest)
     with pytest.raises(ValueError):
         parse_worker_message(notice.model_dump_json())
     with pytest.raises(ValueError):
-        Succeeded.model_validate({"job_id": 5, "assignment_token": "real-worker-token",
+        execution.Succeeded.model_validate({"job_id": 5, "assignment_token": "real-worker-token",
                                   "result": notice.model_dump(mode="json")})
 
 
@@ -98,9 +80,9 @@ def test_retired_coding_receipts_are_rejected(fields: dict[str, JsonValue]) -> N
         "result": {"session_id": None, "last_message": "done", "exit_code": 0, **fields},
     }
     with pytest.raises(ValueError):
-        Succeeded.model_validate(terminal)
+        execution.Succeeded.model_validate(terminal)
     with pytest.raises(ValueError):
-        ExecuteResult.model_validate({
+        execution.ExecuteResult.model_validate({
             **result_header("a" * 32, "b" * 32), "method": "worker.execute", **terminal,
         })
 
@@ -127,7 +109,7 @@ def test_retired_coding_receipts_are_rejected(fields: dict[str, JsonValue]) -> N
                 "open_pr_call_id": None,
                 "delivery_receipt": None,
             },
-            InitialTaskResult,
+            execution.InitialTaskResult,
             "3db68949ff64084d18940d4485a389872841f3b10bb35e58e9856331e5080f54",
             id="initial",
         ),
@@ -142,7 +124,7 @@ def test_retired_coding_receipts_are_rejected(fields: dict[str, JsonValue]) -> N
                 "kind": "archive",
                 "cleanup": "released",
             },
-            ArchiveResult,
+            execution.ArchiveResult,
             "346083919036876711284300614f7974436c8cc6d43a8717ccd395a25525c876",
             id="archive",
         ),
@@ -151,11 +133,11 @@ def test_retired_coding_receipts_are_rejected(fields: dict[str, JsonValue]) -> N
 def test_legacy_inbox_preserves_baseline_outcomes(
     version: int,
     result: dict[str, JsonValue],
-    result_type: type[InitialTaskResult] | type[ArchiveResult],
+    result_type: type[execution.InitialTaskResult] | type[execution.ArchiveResult],
     digest: str,
 ) -> None:
     with pytest.raises(ValueError):
-        ExecuteResult.model_validate({
+        execution.ExecuteResult.model_validate({
             **result_header("a" * 32, "b" * 32), "method": "worker.execute",
             "job_id": 5, "assignment_token": "assignment-1", "result": result,
         })
@@ -167,15 +149,15 @@ def test_legacy_inbox_preserves_baseline_outcomes(
         "connection_epoch": "epoch-1",
         "result": result,
     }
-    inbox = decode_result_inbox(
+    inbox = receipts.decode_result_inbox(
         terminal, job_id=5, assignment_token="assignment-1", result_digest=digest
     )
     assert inbox.version == 1 and inbox.source == "worker"
-    assert isinstance(inbox.terminal, Succeeded)
+    assert isinstance(inbox.terminal, execution.Succeeded)
     assert isinstance(inbox.terminal.result, result_type)
     assert inbox.terminal.result.model_dump(mode="json") == result
     assert (
-        decode_result_inbox(
+        receipts.decode_result_inbox(
             json.loads(inbox.model_dump_json()),
             job_id=5,
             assignment_token="assignment-1",
@@ -195,13 +177,13 @@ def test_result_inbox_preserves_digest_and_origin(version: int, source: str) -> 
     original = deepcopy(data)
     digest = "7d5ffce4a80c24063e4b20afae27f1eb2b9b2ff35c2e4457ce28ba5371199e8e"
 
-    inbox = decode_result_inbox(data, job_id=5, assignment_token=token, result_digest=digest)
+    inbox = receipts.decode_result_inbox(data, job_id=5, assignment_token=token, result_digest=digest)
     assert inbox.source == source and inbox.version == 1
-    assert isinstance(inbox.terminal, Failed)
+    assert isinstance(inbox.terminal, execution.Failed)
     assert inbox.terminal.assignment_token == (token or "control")
     assert data == original
     assert (
-        decode_result_inbox(
+        receipts.decode_result_inbox(
             json.loads(inbox.model_dump_json()),
             job_id=5,
             assignment_token=token,
@@ -215,7 +197,7 @@ def test_result_inbox_preserves_digest_and_origin(version: int, source: str) -> 
         (5, token, "wrong"),
     ):
         with pytest.raises(ValueError):
-            decode_result_inbox(
+            receipts.decode_result_inbox(
                 data, job_id=job_id, assignment_token=assignment_token, result_digest=result_digest
             )
 
@@ -239,7 +221,7 @@ def test_legacy_inbox_requires_known_complete_metadata(field: str, value: JsonVa
         data[field] = value
     # Inbox has no second receipt: journal's mixed-version check cannot protect this boundary.
     with pytest.raises(ValueError):
-        decode_result_inbox(data, job_id=5, assignment_token="assignment-1", result_digest=DIGEST)
+        receipts.decode_result_inbox(data, job_id=5, assignment_token="assignment-1", result_digest=DIGEST)
 
 
 def test_control_inbox_cannot_claim_worker_success_or_worker_authority() -> None:
@@ -249,25 +231,25 @@ def test_control_inbox_cannot_claim_worker_success_or_worker_authority() -> None
         "assignment_token": "assignment-1",
         "result": {"kind": "initial", "session_id": "s", "last_message": "done", "exit_code": 0},
     }
-    digest = terminal_digest(Succeeded.model_validate(success))
+    digest = execution.terminal_digest(execution.Succeeded.model_validate(success))
     cases: list[dict[str, JsonValue]] = [
         {"version": 1, "source": "control", "terminal": success},
         {"protocol_version": 15, "connection_epoch": "control", **success},
     ]
     for data in cases:
         with pytest.raises(ValueError):
-            decode_result_inbox(
+            receipts.decode_result_inbox(
                 data, job_id=5, assignment_token="assignment-1", result_digest=digest
             )
     with pytest.raises(ValueError):
-        decode_result_inbox(
+        receipts.decode_result_inbox(
             {**previous_terminal(), "assignment_token": "control"},
             job_id=5,
             assignment_token=None,
             result_digest=DIGEST,
         )
     with pytest.raises(ValueError):
-        decode_result_inbox(
+        receipts.decode_result_inbox(
             {**previous_terminal(), "unexpected": True},
             job_id=5,
             assignment_token="assignment-1",
@@ -276,26 +258,26 @@ def test_control_inbox_cannot_claim_worker_success_or_worker_authority() -> None
 
 
 def test_stop_digest_and_ids_are_transport_independent_but_nonce_bound() -> None:
-    receipt = ExecutionStopped(
+    receipt = execution.ExecutionStopped(
         request_id="stop-1",
         flow_id=3,
         job_id=5,
         assignment_token="assignment-1",
         execution_nonce="execution-1",
     )
-    digest = stop_receipt_digest(receipt)
+    digest = receipts.stop_receipt_digest(receipt)
     assert digest == "6ca59855bc756a9dafaa69f4c04b0a33a81be55d1a43b1aa3b01c78018aa204c"
-    assert matches_stop_receipt(receipt, digest)
+    assert receipts.matches_stop_receipt(receipt, digest)
     # This value is independently calculated from the literal v14 stored projection.
     import hashlib
 
     legacy_digest = hashlib.sha256(
         b'{"protocol_version":14,"request_id":"stop-1","flow_id":3,"job_id":5,"assignment_token":"assignment-1","type":"execution_stopped","execution_nonce":"execution-1"}'
     ).hexdigest()
-    assert matches_stop_receipt(receipt, legacy_digest)
+    assert receipts.matches_stop_receipt(receipt, legacy_digest)
     changed = receipt.model_copy(update={"execution_nonce": "execution-2"})
-    assert stop_call_id(receipt) == stop_call_id(changed)
-    assert stop_receipt_id(receipt) != stop_receipt_id(changed)
-    assert accept_stop_id(stop_receipt_id(receipt)) != accept_stop_id(stop_receipt_id(changed))
-    assert not matches_stop_receipt(changed, digest)
-    assert not matches_stop_receipt(receipt, "unknown")
+    assert execution.stop_call_id(receipt) == execution.stop_call_id(changed)
+    assert execution.stop_receipt_id(receipt) != execution.stop_receipt_id(changed)
+    assert execution.accept_stop_id(execution.stop_receipt_id(receipt)) != execution.accept_stop_id(execution.stop_receipt_id(changed))
+    assert not receipts.matches_stop_receipt(changed, digest)
+    assert not receipts.matches_stop_receipt(receipt, "unknown")

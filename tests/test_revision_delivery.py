@@ -15,36 +15,13 @@ import pytest
 from psycopg.types.json import Jsonb
 from pydantic import SecretStr, ValidationError
 
+from app import github as gh
 from app.contracts.protocol.execution import AssignmentArguments, CodingResult, CodingTask
 from app.contracts.result_models import ResolveEffect
 from app.controler.review.resolution import plan_resolution
 from app.controler.workflow.revisions import revision_mismatch
-from app.domain.models import (
-    AddressedComment,
-    CodingExecutionContext,
-    CodingExecutionResult,
-    CodingOutput,
-    DeferredComment,
-    JobKind,
-    JobState,
-    PushCapability,
-    ReviewItemKind,
-    SessionUnavailable,
-    TriageVerdict,
-    VcsKind,
-    Verdict,
-    WorkspaceBinding,
-)
+from app.domain import models
 from app.domain.review_models import FeedbackUpdate
-from app.github import (
-    Batch,
-    PullRequest,
-    RemoteRef,
-    Repository,
-    ReviewComment,
-    ReviewThread,
-    ReviewThreads,
-)
 from app.github import repositories as repo_api
 from app.persistence.activity import ActivityStore
 from app.worker.execution.executor import WorkerExecutor
@@ -58,49 +35,39 @@ from app.worker.workspace.vcs import (
 )
 from app.worker.workspace.workspaces import RepositoryWorkspaces
 from tests.flow_fixtures import sql_all, sql_exec
-from tests.github import NATIVE_PULL_REQUEST_REFETCH
+from tests.github import NATIVE_PULL_REQUEST_REFETCH, AsyncEndpoint, install_client, rest_client
 from tests.review_memory import judge_decision
 from tests.test_coordinator import apply_result
-from tests.test_github_client import AsyncEndpoint, install_client
 from tests.test_review_context import pr_data
 from tests.test_review_resolution import feedback, human, snapshot
-from tests.test_vcs import _git, _git_fixture, _jj
+from tests.test_vcs import _git, _jj
 from tests.test_worker_executor import RecordingAgent, RecordingToolCaller
 from tests.worker_storage import manifest_json, prepare_workspace
 
 
 def revision_output(**updates):
-    return CodingOutput.model_validate({
+    return models.CodingOutput.model_validate({
         "summary": "Already satisfied",
         "addressed": [], "deferred": [], "input_request": None, **updates,
     })
 
 
 @pytest.fixture
-async def revision_workspace(tmp_path):
+async def revision_workspace(tmp_path, coding_seed, fast_server_poll, request):
     root = tmp_path / "worker"
-    seed, _ = _git_fixture(tmp_path)
-    managed_seed = root / "repos/owner/repo"
-    managed_seed.parent.mkdir(parents=True)
-    shutil.move(seed, managed_seed)
+    coding_seed(tmp_path, root, getattr(request, "param", "revision"))
     pool = RepositoryWorkspaces(root, "w", limit=2)
     await pool.provision("owner/repo")
     location = pool.inventory()[1]
-    binding = WorkspaceBinding(repository="owner/repo", flow_id=1, workspace=location.workspace,
+    binding = models.WorkspaceBinding(repository="owner/repo", flow_id=1, workspace=location.workspace,
                                generation=location.generation)
     target = (await prepare_workspace(pool, binding)).path
-    _git("checkout", "-b", "flow/1", cwd=target)
-    (target / "initial.txt").write_text("published by the first agent\n")
-    _git("add", "initial.txt", cwd=target)
-    _git("commit", "-m", "Initial delivery", cwd=target)
-    _git("push", "origin", "flow/1", cwd=target)
-    sha = (await asyncio.to_thread(
-        subprocess.check_output, ["git", "rev-parse", "HEAD"], cwd=target, text=True,
-    )).strip()
+    _git("checkout", "flow/1", cwd=target)
+    sha = _git("rev-parse", "HEAD", cwd=target)
     task = CodingTask(flow_id=1, attempt_id=1, repo="owner/repo", issue_number=None,
                       branch="flow/1", base_branch="main", pr_number=17, previous_head_sha=sha,
                       resume_session_id="session-1", task_content="Fix the feedback")
-    secret = PushCapability(
+    secret = models.PushCapability(
         repository="owner/repo", token=SecretStr("fresh-token"),
         expires_at=datetime.now(UTC) + timedelta(minutes=30),
         bot_login="agentflow[bot]", bot_user_id=7654321,
@@ -117,9 +84,7 @@ async def revision_workspace(tmp_path):
 @pytest.fixture
 def revision_collaborator(revision_workspace, tmp_path):
     _, repo, task, _, _ = revision_workspace
-    remote = subprocess.check_output(
-        ["git", "remote", "get-url", "origin"], cwd=repo, text=True,
-    ).strip()
+    remote = _git("remote", "get-url", "origin", cwd=repo)
     collaborator = tmp_path / "collaborator"
     _git("clone", "--branch", task.branch, remote, str(collaborator), cwd=tmp_path)
     _git("config", "user.name", "Collaborator", cwd=collaborator)
@@ -134,13 +99,13 @@ def publish_external(collaborator, task, *, rewrite=False):
     _git("add", "external.txt", cwd=collaborator)
     _git("commit", "-m", "External update", cwd=collaborator)
     _git("push", "--force" if rewrite else "--no-force", "origin", task.branch, cwd=collaborator)
-    return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=collaborator, text=True).strip()
+    return _git("rev-parse", "HEAD", cwd=collaborator)
 
 
-@pytest.fixture(params=[VcsKind.GIT, VcsKind.JJ])
+@pytest.fixture(params=[models.VcsKind.GIT, models.VcsKind.JJ])
 async def revision_backend(revision_workspace, request):
     _, repo, task, _, _ = revision_workspace
-    if request.param is VcsKind.JJ:
+    if request.param is models.VcsKind.JJ:
         if shutil.which("jj") is None:
             pytest.skip("jj is not installed")
         env = os.environ | {"JJ_USER": "AgentFlow Test", "JJ_EMAIL": "agentflow@example.test"}
@@ -157,6 +122,12 @@ def assigned_state(root, task, secret):
     return state
 
 
+async def execute_revision(workspace, task, agent):
+    root, _, _, secret, pool = workspace
+    executor = WorkerExecutor(root, agent, state=assigned_state(root, task, secret), worker_id="w", workspaces=pool)
+    return await executor.execute(task, secret, tool_caller=RecordingToolCaller())
+
+
 class RevisionAgent:
     backend = "codex"
 
@@ -165,7 +136,7 @@ class RevisionAgent:
 
     def __init__(self, repo: Path, behavior="noop"):
         self.repo, self.behavior = repo, behavior
-        self.calls: list[tuple[str, CodingExecutionContext | None, str]] = []
+        self.calls: list[tuple[str, models.CodingExecutionContext | None, str]] = []
         self.models: list[str | None] = []
         self.efforts: list[str | None] = []
 
@@ -173,9 +144,9 @@ class RevisionAgent:
         assert cwd == self.repo
         self.calls.append(("resume", context, prompt))
         if self.behavior == "missing":
-            raise SessionUnavailable("session not found before execution")
+            raise models.SessionUnavailable("session not found before execution")
         if self.behavior == "timeout":
-            return CodingExecutionResult(session_id, "", 124, failure_detail="/private/agent-diagnostic")
+            return models.CodingExecutionResult(session_id, "", 124, failure_detail="/private/agent-diagnostic")
         if len(self.calls) == 1 and self.behavior in {"unpushed", "dirty", "push"}:
             (self.repo / "change.txt").write_text("revision\n")
             if self.behavior != "dirty":
@@ -183,7 +154,7 @@ class RevisionAgent:
                 _git("commit", "-m", "revision", cwd=self.repo)
                 if self.behavior == "push":
                     _git("push", "origin", "flow/1", cwd=self.repo)
-        return CodingExecutionResult(session_id,
+        return models.CodingExecutionResult(session_id,
                         "" if self.behavior == "empty" else revision_output().model_dump_json(), 0)
 
     async def start(self, prompt, cwd, *, output_schema=None, context=None, model=None,
@@ -192,14 +163,13 @@ class RevisionAgent:
         self.models.append(model)
         self.efforts.append(effort)
         self.calls.append(("start", context, prompt))
-        return CodingExecutionResult("new-session", revision_output().model_dump_json(), 0)
+        return models.CodingExecutionResult("new-session", revision_output().model_dump_json(), 0)
 
 
 async def test_correction_keeps_backend_diagnostics_out_of_the_resumed_session(revision_workspace):
-    root, repo, task, secret, pool = revision_workspace
+    _, repo, task, _, _ = revision_workspace
     agent = RevisionAgent(repo, behavior="timeout")
-    result = await WorkerExecutor(root, agent, state=assigned_state(root, task, secret),
-                                  worker_id="w", workspaces=pool).execute(task, secret, tool_caller=RecordingToolCaller())
+    result = await execute_revision(revision_workspace, task, agent)
     assert result.failure_detail == "/private/agent-diagnostic"
     _, _, correction = agent.calls[1]
     assert "124" in correction and "execution" in correction and result.failure_detail not in correction
@@ -210,19 +180,19 @@ async def test_explicit_retry_leaves_branch_reconciliation_to_original_session(
     revision_workspace, revision_collaborator, relationship,
 ):
     # A failed push can leave commits on either side. Only the resumed agent may reconcile them.
-    root, repo, task, secret, pool = revision_workspace
+    _, repo, task, _, _ = revision_workspace
     baseline = task.previous_head_sha
     if relationship != "local-ahead":
         baseline = publish_external(revision_collaborator, task)
     if relationship != "remote-ahead":
         _git("commit", "--allow-empty", "-m", "Local work awaiting push", cwd=repo)
-    before = await asyncio.to_thread(subprocess.check_output, ["git", "show-ref"], cwd=repo)
+    before = _git("show-ref", cwd=repo)
     task = task.model_copy(update={"task_content": "Previous push failed. Keep my changes."})
 
     class ReconcilingAgent(RevisionAgent):
         async def resume(self, session_id, prompt, *, cwd, output_schema=None, context=None):
             assert session_id == task.resume_session_id
-            assert await asyncio.to_thread(subprocess.check_output, ["git", "show-ref"], cwd=cwd) == before
+            assert _git("show-ref", cwd=cwd) == before
             assert "Previous push failed." in prompt and "Keep my changes." in prompt
             assert task.task_content in prompt and task.previous_head_sha not in prompt
             assert baseline not in prompt
@@ -231,8 +201,7 @@ async def test_explicit_retry_leaves_branch_reconciliation_to_original_session(
             return await super().resume(session_id, prompt, cwd=cwd, context=context)
 
     agent = ReconcilingAgent(repo)
-    result = await WorkerExecutor(root, agent, state=assigned_state(root, task, secret), worker_id="w",
-                                  workspaces=pool).execute(task, secret, tool_caller=RecordingToolCaller())
+    result = await execute_revision(revision_workspace, task, agent)
     assert result.exit_code == 0, result.failure_detail
     assert result.baseline_sha == baseline
     assert result.remote_sha == result.commit_sha
@@ -243,7 +212,7 @@ async def test_retry_keeps_unfinished_edits_but_does_not_accept_an_unpushed_comm
     revision_workspace, revision_backend,
 ):
     # Even a jj inspection can snapshot unfinished edits; leave the working copy to the session.
-    root, repo, task, secret, pool = revision_workspace
+    root, repo, task, _, _ = revision_workspace
     before = await local_commit(repo)
     (repo / "README.md").write_text("unfinished\n")
     task = task.model_copy(update={"task_content": "Delivery interrupted"})
@@ -252,17 +221,16 @@ async def test_retry_keeps_unfinished_edits_but_does_not_accept_an_unpushed_comm
         async def resume(self, session_id, prompt, *, cwd, output_schema=None, context=None):
             assert (cwd / "README.md").read_text() == "unfinished\n"
             if (cwd / "README.md").read_text() == "unfinished\n" and await local_commit(cwd) != before:
-                return CodingExecutionResult(session_id, revision_output().model_dump_json(), 0)
-            if revision_backend is VcsKind.JJ:
+                return models.CodingExecutionResult(session_id, revision_output().model_dump_json(), 0)
+            if revision_backend is models.VcsKind.JJ:
                 env = os.environ | {"JJ_USER": "AgentFlow Test", "JJ_EMAIL": "agentflow@example.test"}
                 await _jj("commit", "-m", "Local change", cwd=cwd, env=env)
                 await _jj("bookmark", "set", task.branch, "-r", "@-", cwd=cwd, env=env)
             else:
                 _git("commit", "-am", "Local change", cwd=cwd)
-            return CodingExecutionResult(session_id, revision_output().model_dump_json(), 0)
+            return models.CodingExecutionResult(session_id, revision_output().model_dump_json(), 0)
 
-    result = await WorkerExecutor(root, UnpublishedAgent(repo), state=assigned_state(root, task, secret), worker_id="w",
-                                  workspaces=pool).execute(task, secret, tool_caller=RecordingToolCaller())
+    result = await execute_revision(revision_workspace, task, UnpublishedAgent(repo))
     assert len(ExecutionState(root, task.flow_id).load().invocations) == 2
     assert result.exit_code != 0 and result.failure_stage in {"push", "delivery"}
 
@@ -270,11 +238,10 @@ async def test_retry_keeps_unfinished_edits_but_does_not_accept_an_unpushed_comm
 @pytest.mark.parametrize("session", [None, "session-1"])
 async def test_explicit_retry_reports_missing_session_without_fallback(revision_workspace, session):
     # Starting a fresh conversation would silently lose the failed agent's in-flight work.
-    root, repo, task, secret, pool = revision_workspace
+    _, repo, task, _, _ = revision_workspace
     task = task.model_copy(update={"task_content": "Push failed", "resume_session_id": session})
     agent = RevisionAgent(repo, "missing")
-    result = await WorkerExecutor(root, agent, state=assigned_state(root, task, secret), worker_id="w",
-                                  workspaces=pool).execute(task, secret, tool_caller=RecordingToolCaller())
+    result = await execute_revision(revision_workspace, task, agent)
     assert result.exit_code != 0 and result.failure_stage == "session"
     assert [call[0] for call in agent.calls] == (["resume"] if session else [])
 
@@ -285,7 +252,7 @@ async def test_revision_accepts_local_work_published_only_in_new_history(
     # A local tip need not descend from the historical delivery if the new remote publishes it.
     _, repo, task, _, _ = revision_workspace
     remote = publish_external(revision_collaborator, task, rewrite=True)
-    if revision_backend is VcsKind.JJ:
+    if revision_backend is models.VcsKind.JJ:
         env = os.environ | {"JJ_USER": "AgentFlow Test", "JJ_EMAIL": "agentflow@example.test"}
         await _jj("git", "fetch", "--remote", "origin", "-b", task.branch, cwd=repo, env=env)
         await _jj("new", task.branch, cwd=repo, env=env)
@@ -341,9 +308,7 @@ async def test_jj_baseline_path_transitions_preserve_retained_leaves(
     _git("add", "shape", cwd=revision_collaborator)
     _git("commit", "-m", "Replace the tracked path shape", cwd=revision_collaborator)
     _git("push", "origin", task.branch, cwd=revision_collaborator)
-    baseline = (await asyncio.to_thread(
-        subprocess.check_output, ["git", "rev-parse", "HEAD"], cwd=revision_collaborator, text=True,
-    )).strip()
+    baseline = _git("rev-parse", "HEAD", cwd=revision_collaborator)
     await _jj("git", "init", "--colocate", cwd=revision_collaborator, env=env)
     with (pytest.raises(VcsVerificationError, match="overwrite retained cache")
           if retained else nullcontext()):
@@ -365,13 +330,12 @@ async def test_jj_baseline_path_transitions_preserve_retained_leaves(
 async def test_answer_does_not_synchronize_external_updates(
     revision_workspace, revision_collaborator, revision_backend,
 ):
-    root, repo, task, secret, pool = revision_workspace
+    _, repo, task, _, _ = revision_workspace
     publish_external(revision_collaborator, task, rewrite=True)
     task = task.model_copy(update={"purpose": "answer"})
     before = await local_commit(repo)
     agent = RevisionAgent(repo)
-    result = await WorkerExecutor(root, agent, state=assigned_state(root, task, secret), worker_id="w",
-                                  workspaces=pool).execute(task, secret, tool_caller=RecordingToolCaller())
+    result = await execute_revision(revision_workspace, task, agent)
     assert result.exit_code == 0
     assert result.baseline_sha is None
     assert result.commit_sha == before == await local_commit(repo)
@@ -388,9 +352,7 @@ async def test_expired_revision_reconciles_before_resuming(revision_workspace, m
     monkeypatch.setattr("app.worker.execution.executor.utcnow", lambda: now)
     agent = RevisionAgent(repo)
     original = None
-    origin = (await asyncio.to_thread(
-        subprocess.check_output, ["git", "remote", "get-url", "origin"], cwd=repo, text=True,
-    )).strip()
+    origin = _git("remote", "get-url", "origin", cwd=repo)
 
     async def resume(session_id, prompt, *, cwd, context, **kwargs):
         nonlocal now, original
@@ -405,12 +367,12 @@ async def test_expired_revision_reconciles_before_resuming(revision_workspace, m
             elif state_at_expiry == "remote-changed":
                 _git("remote", "set-url", "origin", str(cwd / "wrong-remote"), cwd=cwd)
             elif state_at_expiry == "agent-error":
-                return CodingExecutionResult(session_id, "", 1, "native stderr\x00fresh-token")
+                return models.CodingExecutionResult(session_id, "", 1, "native stderr\x00fresh-token")
             elif state_at_expiry == "invalid-output":
-                return CodingExecutionResult(session_id, "invalid JSON: fresh-token", 0)
+                return models.CodingExecutionResult(session_id, "invalid JSON: fresh-token", 0)
             else:
                 (cwd / "unfinished.txt").write_text("finish after renewal\n")
-            return CodingExecutionResult(session_id, revision_output().model_dump_json(), 0)
+            return models.CodingExecutionResult(session_id, revision_output().model_dump_json(), 0)
         assert context.github.token.get_secret_value() == "replacement"
 
         assert "credential was renewed" in prompt
@@ -420,7 +382,7 @@ async def test_expired_revision_reconciles_before_resuming(revision_workspace, m
             _git("add", "unfinished.txt", cwd=cwd)
             _git("commit", "-m", "finish after renewal", cwd=cwd)
         _git("push", "origin", task.branch, cwd=cwd)
-        return CodingExecutionResult(session_id, revision_output().model_dump_json(), 0)
+        return models.CodingExecutionResult(session_id, revision_output().model_dump_json(), 0)
 
     monkeypatch.setattr(agent, "resume", resume)
     renewed = secret.model_copy(update={"expires_at": now + timedelta(hours=26), "token": SecretStr("replacement")})
@@ -442,8 +404,7 @@ async def test_revision_verifies_real_git_delivery(revision_workspace, behavior,
     assert (await pool.get(binding)).path == repo
     before = manifest_json(pool)
     agent = RevisionAgent(repo, behavior)
-    result = await WorkerExecutor(root, agent, state=assigned_state(root, task, secret), worker_id="w",
-                                   workspaces=pool).execute(task, secret, tool_caller=RecordingToolCaller())
+    result = await execute_revision(revision_workspace, task, agent)
     assert (result.exit_code == 0) is success
     assert manifest_json(pool) == before
     assert ExecutionState(root, 1).load().workspace == binding
@@ -457,9 +418,7 @@ async def test_revision_verifies_real_git_delivery(revision_workspace, behavior,
         assert result.commit_sha == result.remote_sha
         assert (result.commit_sha == task.previous_head_sha) is (behavior == "noop")
         if behavior == "push":
-            commit = await asyncio.to_thread(subprocess.check_output,
-                ["git", "log", "-1", "--format=%an <%ae>%n%cn <%ce>%n%B"], cwd=repo, text=True,
-            )
+            commit = _git("log", "-1", "--format=%an <%ae>%n%cn <%ce>%n%B", cwd=repo)
             assert commit.splitlines()[:2] == [
                 "agentflow[bot] <7654321+agentflow[bot]@users.noreply.github.com>",
             ] * 2
@@ -469,14 +428,14 @@ async def test_revision_verifies_real_git_delivery(revision_workspace, behavior,
 @pytest.mark.parametrize("behavior,success", [
     ("noop", True), ("dirty", True), ("unpushed", False), ("push", False),
 ])
+@pytest.mark.parametrize("revision_workspace", ["answer"], indirect=True)
 async def test_answer_checks_only_local_commit(revision_workspace, behavior, success):
     # A clean, committed change must fail; an uncommitted edit is outside this check's scope.
-    root, repo, task, secret, pool = revision_workspace
+    _, repo, task, _, _ = revision_workspace
     task = task.model_copy(update={"purpose": "answer"})
     before_config = (repo / ".git/config").read_bytes()
     agent = RevisionAgent(repo, behavior)
-    result = await WorkerExecutor(root, agent, state=assigned_state(root, task, secret), worker_id="w",
-                                  workspaces=pool).execute(task, secret, tool_caller=RecordingToolCaller())
+    result = await execute_revision(revision_workspace, task, agent)
     assert (result.exit_code == 0) is success
     assert "Do not modify code" in agent.calls[0][2]
     assert "Modify, test, commit" not in agent.calls[0][2]
@@ -484,24 +443,23 @@ async def test_answer_checks_only_local_commit(revision_workspace, behavior, suc
     assert not (repo / ".git/config.worktree").exists()
     if not success:
         assert result.failure_stage == "commit"
-        head = await asyncio.to_thread(subprocess.check_output, ["git", "rev-parse", "HEAD"],
-                                       cwd=repo, text=True)
-        assert head.strip() != task.previous_head_sha
+        head = _git("rev-parse", "HEAD", cwd=repo)
+        assert head != task.previous_head_sha
     if behavior == "dirty":
         assert (repo / "change.txt").read_text() == "revision\n"
 
 
 def test_revision_output_requires_every_field_and_rejects_extra_data():
     with pytest.raises(ValidationError):
-        CodingOutput.model_validate({"summary": "done"})
+        models.CodingOutput.model_validate({"summary": "done"})
     with pytest.raises(ValidationError):
-        CodingOutput.model_validate({**revision_output().model_dump(), "pushed": True})
+        models.CodingOutput.model_validate({**revision_output().model_dump(), "pushed": True})
 
 
 @pytest.fixture
 def revision_feedback():
     return [FeedbackUpdate(
-        kind=ReviewItemKind.INLINE, github_id=500, author="reviewer", body="Please fix it.",
+        kind=models.ReviewItemKind.INLINE, github_id=500, author="reviewer", body="Please fix it.",
         updated_at=datetime.now(UTC), signal="request_changes", submitted=True,
     )]
 
@@ -519,22 +477,22 @@ async def revision_control(store, completed_open_initial, revision_feedback, req
             settle_seconds=0, submit_grace_seconds=0,
         )
     batch, = store.reviews.claim_due()
-    item = next(f for f in batch.feedback if f.kind is ReviewItemKind.INLINE)
-    github.threads = [ReviewThread(
+    item = next(f for f in batch.feedback if f.kind is models.ReviewItemKind.INLINE)
+    github.threads = [gh.ReviewThread(
         thread_id="T1", repo=flow.repo, pr_number=17, path="app.py", resolved=False,
-        outdated=False, complete=True, comments=Batch[ReviewComment](items=(ReviewComment(
+        outdated=False, complete=True, comments=gh.Batch[gh.ReviewComment](items=(gh.ReviewComment(
             github_id=item.github_id, node_id="C500", author=item.author, is_bot=False,
             body=item.body, updated_at=item.updated_at,
         ),)),
     )]
     if purpose == "answer":
         judge = SimpleNamespace(triage=AsyncMock(side_effect=lambda context: judge_decision(
-            TriageVerdict(verdict=Verdict.ANSWER, instruction="Explain the existing bound"), context)))
+            models.TriageVerdict(verdict=models.Verdict.ANSWER, instruction="Explain the existing bound"), context)))
         await subject.triage(batch, judge)
         batch = store.reviews.get_batch(batch.id)
     assert batch.job_id is not None
     job = store.assignments.assign_job("worker-a", "revision-token", "epoch")
-    assert job is not None and job.id == batch.job_id and job.kind is JobKind.CODING
+    assert job is not None and job.id == batch.job_id and job.kind is models.JobKind.CODING
     task = await subject.prepare(job)
     assert isinstance(task, CodingTask)
     assert task.purpose == purpose
@@ -563,7 +521,7 @@ def verified_result(task, **updates):
 async def test_answer_publication_checks_pr_head_not_worker_delivery(revision_control, monkeypatch, change):
     store, github, job, subject, task = revision_control
     before = store.attempts.get_delivery(job.flow_id)
-    original = PullRequest.refetch
+    original = gh.PullRequest.refetch
     reads = 0
 
     async def changed_pr(pr):
@@ -575,13 +533,13 @@ async def test_answer_publication_checks_pr_head_not_worker_delivery(revision_co
             "state": "closed" if change == "closed" else "open",
         })
 
-    monkeypatch.setattr(PullRequest, "refetch", changed_pr)
+    monkeypatch.setattr(gh.PullRequest, "refetch", changed_pr)
     # No ref fetch, clean-tree claim or worker SHA/remote SHA equality is required for answer.
     monkeypatch.setattr(repo_api, "fetch_ref", AsyncMock(side_effect=AssertionError("answer read a ref")))
     item = store.reviews.for_job(job).feedback[0]
     result = verified_result(task, commit_sha="local-jj-working-commit", remote_sha=None,
                              branch=None, output=revision_output(addressed=[
-        AddressedComment(item_id=item.item_id, version=item.version, comment_id=item.github_id,
+        models.AddressedComment(item_id=item.item_id, version=item.version, comment_id=item.github_id,
                          note="The bound is read in app.py:12."),
     ]))
     state = await apply_result(subject, job, result)
@@ -589,13 +547,13 @@ async def test_answer_publication_checks_pr_head_not_worker_delivery(revision_co
     assert store.attempts.get_delivery(job.flow_id) == before
     assert github.review_requests == []
     if change != "closed":
-        assert state is JobState.DONE
+        assert state is models.JobState.DONE
         assert bool(store.reviews.pending(job.flow_id)) == (change in {"head", "late-head"})
         assert len(github.thread_replies) == 1
         assert "app.py:12" in github.thread_replies[0]
         assert github.comments == ["问题答复：Already satisfied"]
     else:
-        assert state is JobState.FAILED
+        assert state is models.JobState.FAILED
         assert store.reviews.pending(job.flow_id)
         assert github.comments == github.thread_replies == []
 
@@ -608,19 +566,19 @@ async def test_resolve_payloads_only_carry_their_threads_current_and_historical_
         root = human(number * 2 + 1, body="Earlier request " + "x" * 1000)
         reply = human(number * 2 + 2, reply_to_id=root.github_id, body="New request " + "y" * 1000)
         threads.append(snapshot(root, reply).model_copy(update={"thread_id": f"T{number}"}))
-        historical.extend([feedback(root), feedback(root, kind=ReviewItemKind.REVIEW_BODY)])
+        historical.extend([feedback(root), feedback(root, kind=models.ReviewItemKind.REVIEW_BODY)])
         current.append(feedback(reply))
     flow = store.flows.get_flow(job.flow_id)
-    remote = ReviewThreads(repo=flow.repo, pr_number=17, fetched_at=datetime.now(UTC), threads=threads)
+    remote = gh.ReviewThreads(repo=flow.repo, pr_number=17, fetched_at=datetime.now(UTC), threads=threads)
     batch = store.reviews.for_job(job).model_copy(update={"feedback": current, "threads": remote})
     result = verified_result(task.model_copy(update={"feedback": current}), output=revision_output(
-        addressed=[AddressedComment(item_id=f.item_id, version=f.version, comment_id=f.github_id,
+        addressed=[models.AddressedComment(item_id=f.item_id, version=f.version, comment_id=f.github_id,
                                     note="Fixed") for f in current]))
     plan = plan_resolution(flow, 17, batch, result, historical)
     resolves = [effect for effect in plan.effects if isinstance(effect, ResolveEffect)]
     assert len(resolves) == len(threads) and all(effect.allow_resolve for effect in resolves)
     assert all({f.github_id for f in effect.covered} == {c.github_id for c in effect.snapshot.comments.items}
-               and all(f.kind is ReviewItemKind.INLINE for f in effect.covered) for effect in resolves)
+               and all(f.kind is models.ReviewItemKind.INLINE for f in effect.covered) for effect in resolves)
     assert sum(len(effect.model_dump_json()) for effect in resolves) < 3 * len(remote.model_dump_json())
 
 
@@ -648,7 +606,7 @@ async def test_failed_revision_keeps_diagnostics_local(revision_control, stage, 
     store, github, job, subject, task = revision_control
     result = verified_result(task, exit_code=65, output=None, failure_stage=stage,
                              failure_detail=detail)
-    assert await apply_result(subject, job, result) is JobState.FAILED
+    assert await apply_result(subject, job, result) is models.JobState.FAILED
     assert detail in store.jobs.get_job(job.id).last_error
     [failure] = [item for item in ActivityStore(store.database).page(job.flow_id).items
                  if item.kind == "failure"]
@@ -681,10 +639,10 @@ async def test_thread_mapping_errors_stay_local_without_consuming_feedback(revis
     sql_exec(store, "UPDATE review_batches SET threads=%s WHERE id=%s",
                        (Jsonb(threads.model_dump(mode="json")), batch.id))
     item = store.reviews.for_job(job).feedback[0]
-    result = verified_result(task, output=revision_output(addressed=[AddressedComment(
+    result = verified_result(task, output=revision_output(addressed=[models.AddressedComment(
         item_id=item.item_id, version=item.version, comment_id=item.github_id, note="Fixed",
     )]))
-    assert await apply_result(subject, job, result) is JobState.DONE
+    assert await apply_result(subject, job, result) is models.JobState.DONE
     assert [(f.item_id, f.version) for f in store.reviews.pending(job.flow_id)] == [
         (f.item_id, f.version) for f in store.reviews.for_job(job).feedback
     ]
@@ -696,7 +654,7 @@ async def test_thread_mapping_errors_stay_local_without_consuming_feedback(revis
 @pytest.mark.parametrize("change", ["closed", "base", "head", "renamed-repository"])
 async def test_control_checks_actual_pr_and_lineage(revision_control, monkeypatch, change):
     store, github, job, subject, task = revision_control
-    original = PullRequest.refetch
+    original = gh.PullRequest.refetch
 
     async def changed_pr(pr):
         pr = await original(pr)
@@ -711,12 +669,10 @@ async def test_control_checks_actual_pr_and_lineage(revision_control, monkeypatc
         data["head"]["ref"], data["base"]["ref"] = task.branch, task.base_branch
         data["head"]["repo"]["full_name"] = data["base"]["repo"]["full_name"] = "owner/renamed"
         endpoint = AsyncEndpoint(SimpleNamespace(raw_response=httpx.Response(200, json=data)))
-        install_client(monkeypatch, lambda *args, **kwargs: SimpleNamespace(
-            rest=SimpleNamespace(pulls=SimpleNamespace(async_get=endpoint)),
-        ))
-        monkeypatch.setattr(PullRequest, "refetch", NATIVE_PULL_REQUEST_REFETCH)
+        install_client(monkeypatch, lambda *args, **kwargs: rest_client(pulls={"async_get": endpoint}))
+        monkeypatch.setattr(gh.PullRequest, "refetch", NATIVE_PULL_REQUEST_REFETCH)
     else:
-        monkeypatch.setattr(PullRequest, "refetch", changed_pr)
+        monkeypatch.setattr(gh.PullRequest, "refetch", changed_pr)
     result = verified_result(task)
     assert (await apply_result(subject, job, result)).value == "failed"
     assert store.attempts.get_delivery(job.flow_id).head_sha == task.previous_head_sha
@@ -732,25 +688,25 @@ async def test_control_checks_actual_pr_and_lineage(revision_control, monkeypatc
 @pytest.mark.parametrize("pending", ["deferred", "clarification", "none"])
 async def test_verified_partial_delivery_waits_without_rereview(revision_control, monkeypatch, pending):
     store, github, job, subject, task = revision_control
-    original = PullRequest.refetch
+    original = gh.PullRequest.refetch
 
     async def current_pr(pr):
         return (await original(pr)).model_copy(update={"head_sha": "new"})
 
     async def ref(installation, full_name, branch, *, retry_transient=False):
-        return RemoteRef(branch=task.branch, sha="new")
+        return gh.RemoteRef(branch=task.branch, sha="new")
 
     async def compare(repo, base, head):
         return True
 
-    monkeypatch.setattr(PullRequest, "refetch", current_pr)
+    monkeypatch.setattr(gh.PullRequest, "refetch", current_pr)
     monkeypatch.setattr(repo_api, "fetch_ref", ref)
-    monkeypatch.setattr(Repository, "compare_commits", compare)
+    monkeypatch.setattr(gh.Repository, "compare_commits", compare)
     item = store.reviews.for_job(job).feedback[0]
     identity = {"item_id": item.item_id, "version": item.version, "comment_id": item.github_id}
     output = revision_output(
-        addressed=[AddressedComment(**identity, note="Fixed")] if pending != "deferred" else [],
-        deferred=[DeferredComment(**identity, reason="Need a decision")] if pending == "deferred" else [],
+        addressed=[models.AddressedComment(**identity, note="Fixed")] if pending != "deferred" else [],
+        deferred=[models.DeferredComment(**identity, reason="Need a decision")] if pending == "deferred" else [],
         input_request="What timeout?" if pending == "clarification" else None,
     )
     result = verified_result(task, commit_sha="new", remote_sha="new", output=output)
@@ -769,7 +725,7 @@ async def test_verified_partial_delivery_waits_without_rereview(revision_control
 async def test_revision_rejects_fabricated_or_conflicting_feedback(revision_control, kind):
     store, github, job, subject, task = revision_control
     item = store.reviews.for_job(job).feedback[0]
-    addressed = AddressedComment(item_id=item.item_id, version=item.version,
+    addressed = models.AddressedComment(item_id=item.item_id, version=item.version,
                                   comment_id=item.github_id, note="Fixed")
     if kind == "unknown":
         addressed = addressed.model_copy(update={"item_id": 999})
@@ -777,7 +733,7 @@ async def test_revision_rejects_fabricated_or_conflicting_feedback(revision_cont
         addressed = addressed.model_copy(update={"comment_id": 999})
     output = revision_output(
         addressed=[addressed],
-        deferred=[DeferredComment(item_id=item.item_id, version=item.version,
+        deferred=[models.DeferredComment(item_id=item.item_id, version=item.version,
                                   comment_id=item.github_id, reason="Later")] if kind == "conflict" else [],
     )
     assert (await apply_result(subject, job, verified_result(task, output=output))).value == "failed"
@@ -807,12 +763,12 @@ async def test_revision_checks_real_jj_repository(revision_workspace, behavior):
             if behavior == "push":
                 await _jj("git", "push", "-b", task.branch, cwd=repo, env=env)
     if behavior in {"noop", "push"}:
-        outcome = await verify_revision_outcome(context, VcsKind.JJ)
+        outcome = await verify_revision_outcome(context, models.VcsKind.JJ)
         assert outcome.commit_sha == outcome.remote_sha
         assert (outcome.commit_sha == task.previous_head_sha) is (behavior == "noop")
     else:
         with pytest.raises(VcsVerificationError):
-            await verify_revision_outcome(context, VcsKind.JJ)
+            await verify_revision_outcome(context, models.VcsKind.JJ)
 
 
 @pytest.mark.parametrize("changed_commit", [False, True])
@@ -829,7 +785,7 @@ async def test_answer_checks_real_jj_working_commit(revision_workspace, changed_
         async def resume(self, session_id, prompt, *, cwd, output_schema=None, context=None):
             if changed_commit:
                 await _jj("new", "-m", "Unexpected new commit", cwd=repo, env=env)
-            return CodingExecutionResult(session_id, revision_output().model_dump_json(), 0)
+            return models.CodingExecutionResult(session_id, revision_output().model_dump_json(), 0)
 
     result = await WorkerExecutor(root, AnswerAgent(repo), state=assigned_state(root, task, secret),
                                   worker_id="w", workspaces=pool).execute(
@@ -868,21 +824,21 @@ async def test_jj_sync_preserves_other_unpublished_changes(revision_workspace, r
 
 @pytest.mark.parametrize("revision_feedback", [
     [FeedbackUpdate(
-        kind=ReviewItemKind.INLINE, github_id=500, author="reviewer", body="Please fix it.",
+        kind=models.ReviewItemKind.INLINE, github_id=500, author="reviewer", body="Please fix it.",
         updated_at=datetime.now(UTC), signal="request_changes", submitted=True,
     ), FeedbackUpdate(
-        kind=ReviewItemKind.REVIEW_BODY, github_id=501, author="reviewer", body="",
+        kind=models.ReviewItemKind.REVIEW_BODY, github_id=501, author="reviewer", body="",
         updated_at=datetime.now(UTC), signal=signal, submitted=True,
     )] for signal in ("request_changes", "discussion")
 ])
 async def test_empty_review_body_is_not_an_unresolved_obligation(revision_control, revision_feedback):
     store, _github, job, subject, task = revision_control
-    item = next(f for f in store.reviews.for_job(job).feedback if f.kind is ReviewItemKind.INLINE)
+    item = next(f for f in store.reviews.for_job(job).feedback if f.kind is models.ReviewItemKind.INLINE)
     assert len(store.reviews.for_job(job).feedback) == len(revision_feedback) == 2
     result = verified_result(
         task,
-        output=CodingOutput(summary="Fixed",
-                          deferred=[], input_request=None, addressed=[AddressedComment(
+        output=models.CodingOutput(summary="Fixed",
+                          deferred=[], input_request=None, addressed=[models.AddressedComment(
             item_id=item.item_id, version=item.version, comment_id=item.github_id, note="Fixed",
         )]),
     )
@@ -905,7 +861,7 @@ async def test_review_question_keeps_its_feedback_versions_after_user_reply(revi
     store, _, job, subject, task = revision_control
     feedback = store.reviews.for_job(job).feedback
     result = verified_result(task, input_request="Which limit?", commit_sha=None, remote_sha=None)
-    assert await apply_result(subject, job, result) is JobState.DONE
+    assert await apply_result(subject, job, result) is models.JobState.DONE
     assert store.jobs.get_job(job.id).coding_purpose == task.purpose
     report_settled(store, job.id, epoch="epoch")
     ControlService(database=store.database).append_agent_task(job.flow_id, "Use five", "reply")

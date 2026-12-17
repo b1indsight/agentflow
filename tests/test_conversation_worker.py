@@ -7,26 +7,8 @@ import pytest
 from pydantic import SecretStr
 
 from app.contracts.conversation import HistoryPage
+from app.contracts.protocol import execution
 from app.contracts.protocol.common import StopFence, call_header, message_header, result_header
-from app.contracts.protocol.execution import (
-    AcceptResultRequest,
-    AcceptResultResponse,
-    AcceptStop,
-    CodingResult,
-    ExecuteResult,
-    RecoveryDecision,
-    RecoveryRejected,
-    RecoveryRejectedArguments,
-    ResultAcceptance,
-    StopAccepted,
-    StopExecution,
-    StopResult,
-    accept_result_id,
-    accept_stop_id,
-    stop_call_id,
-    stop_receipt_id,
-    terminal_id,
-)
 from app.contracts.protocol.messages import Register, ServerMessage
 from app.contracts.protocol.queries import ConversationQuery, ConversationResult, HistoryArguments
 from app.worker.execution.executor import WorkerExecutor
@@ -34,12 +16,10 @@ from app.worker.execution.lifecycle import WorkerExecution, WorkerProtocolError
 from app.worker.state.execution import ExecutionState, ExecutionStateError
 from tests.fakes import QueueConnection, StubExecutor
 from tests.test_conversation_history import SESSION, rollout
-from tests.test_worker_session import _assignment
-from tests.wire import registered, server_message
+from tests.wire import assignment_args, registered, server_message
 from tests.worker_fixtures import managed_tasks, run_worker, worker_runtime
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("registered_first", [False, True])
 async def test_history_does_not_block_separate_registration(tmp_path, registered_first) -> None:
     # History can register files over this same connection, so the driver must
@@ -93,7 +73,7 @@ async def test_history_reply_masks_task_push_tokens_without_rewriting_rollout(tm
     # The history request runs outside the executor's credential context.
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
     state = ExecutionState(tmp_path, 3)
-    state.record_received(_assignment())
+    state.record_received(assignment_args())
     state.record_started()
     state.push_tokens.update(map(SecretStr, ["opaque-old", "opaque-renewed"]))
     client = await worker_runtime(execution=WorkerExecution(
@@ -168,7 +148,6 @@ async def test_history_is_bounded_and_disconnect_joins_pending_reads(tmp_path, m
         assert result.page == HistoryPage(session_id=SESSION)
 
 
-@pytest.mark.asyncio
 async def test_bad_cursor_returns_correlated_query_error(tmp_path):
     connection = QueueConnection()
     state = ExecutionState(tmp_path, 3)
@@ -205,7 +184,7 @@ async def test_handshake_stop_allows_history_but_rejection_retains_started_evide
             cleaning.set()
             await release.wait()
 
-    work = _assignment()
+    work = assignment_args()
     state, executor = ExecutionState(tmp_path, 3), StubExecutor(execute)
     owner = WorkerExecution(worker_id="worker", executor=executor, state=state)
     owner.receive(work)
@@ -219,7 +198,7 @@ async def test_handshake_stop_allows_history_but_rejection_retains_started_evide
     fence = StopFence(
         job_id=work.job_id, flow_id=work.flow_id, assignment_token=work.assignment_token, request_id="stop",
     )
-    request = StopExecution(**call_header(stop_call_id(fence)), method="worker.stop", arguments=fence)
+    request = execution.StopExecution(**call_header(execution.stop_call_id(fence)), method="worker.stop", arguments=fence)
     try:
         async with managed_tasks(run_worker(client, connection)) as (running,):
             await executor.started.wait()
@@ -229,10 +208,10 @@ async def test_handshake_stop_allows_history_but_rejection_retains_started_evide
             first = (
                 request
                 if operation == "stop"
-                else RecoveryRejected(
+                else execution.RecoveryRejected(
                     **call_header(),
                     method="worker.reject_recovery",
-                    arguments=RecoveryRejectedArguments(
+                    arguments=execution.RecoveryRejectedArguments(
                         job_id=work.job_id, reason="expired", register_message_id=register.message_id
                     ),
                 )
@@ -261,14 +240,14 @@ async def test_handshake_stop_allows_history_but_rejection_retains_started_evide
             stopped = await connection.receive_message()
             assert stopped.connection_epoch == "new" and len(stopped.payload) == 2
             receipt, acceptance = stopped.payload
-            assert isinstance(receipt, StopResult) and isinstance(acceptance, AcceptStop)
+            assert isinstance(receipt, execution.StopResult) and isinstance(acceptance, execution.AcceptStop)
             assert receipt.reply_to == request.message_id
-            assert receipt.message_id == stop_receipt_id(receipt.result)
-            assert acceptance.message_id == accept_stop_id(receipt.message_id)
+            assert receipt.message_id == execution.stop_receipt_id(receipt.result)
+            assert acceptance.message_id == execution.accept_stop_id(receipt.message_id)
             assert acceptance.arguments.receipt_id == receipt.message_id
             journal = state.load()
             assert journal is not None and not journal.acknowledged
-            accepted = StopAccepted(
+            accepted = execution.StopAccepted(
                 **result_header(acceptance.message_id), method="server.accept_stop", result=fence
             )
             await connection.incoming.put(server_message(accepted, epoch="new").model_dump_json())
@@ -287,11 +266,11 @@ async def test_handshake_stop_allows_history_but_rejection_retains_started_evide
 @pytest.mark.parametrize("conflict", [False, True])
 async def test_recovery_decision_precedes_terminal_replay_and_fences_ack_epoch(tmp_path, conflict):
     # Registration carries only evidence. Neither receipt ACK nor history permits replay.
-    work = _assignment()
+    work = assignment_args()
     state = ExecutionState(tmp_path, 3)
     state.record_received(work)
     state.record_started()
-    state.complete(CodingResult(session_id=SESSION, last_message="done", exit_code=0))
+    state.complete(execution.CodingResult(session_id=SESSION, last_message="done", exit_code=0))
     owner = WorkerExecution(worker_id="worker", executor=SimpleNamespace(), state=state)
     client = await worker_runtime(worker_token="test", execution=owner)
     connection = QueueConnection()
@@ -315,19 +294,19 @@ async def test_recovery_decision_precedes_terminal_replay_and_fences_ack_epoch(t
         assert response.payload[0].reply_to == barrier.message_id
         journal = state.load()
         assert journal is not None and not journal.acknowledged and not client._connected
-        await connection.incoming.put(registered("new", recovery=RecoveryDecision(
+        await connection.incoming.put(registered("new", recovery=execution.RecoveryDecision(
             job_id=work.job_id, assignment_token=work.assignment_token, action="replay",
         )).model_dump_json())
         replay = await connection.receive_message()
         result, acceptance = replay.payload
-        assert isinstance(result, ExecuteResult) and result.terminal() == terminal
-        assert isinstance(acceptance, AcceptResultRequest)
-        assert acceptance.arguments.result_id == terminal_id(terminal)
-        assert acceptance.message_id == accept_result_id(terminal_id(terminal))
-        accepted = AcceptResultResponse(
+        assert isinstance(result, execution.ExecuteResult) and result.terminal() == terminal
+        assert isinstance(acceptance, execution.AcceptResultRequest)
+        assert acceptance.arguments.result_id == execution.terminal_id(terminal)
+        assert acceptance.message_id == execution.accept_result_id(execution.terminal_id(terminal))
+        accepted = execution.AcceptResultResponse(
             **result_header(acceptance.message_id),
             method="server.accept_result",
-            result=ResultAcceptance(
+            result=execution.ResultAcceptance(
                 job_id=work.job_id, assignment_token=work.assignment_token, state="done"
             ),
         )

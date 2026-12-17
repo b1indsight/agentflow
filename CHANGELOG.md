@@ -8,6 +8,8 @@
 
 ## Unreleased
 
+- 精简 Python 全量测试，复用只读 Git 初始仓库，减少重复建库、工具启动和固定等待。每个用例仍独占可写工作区、远端和数据库模式。详见[测试整理记录](docs/plan/test-consolidation.md)。
+
 - Worker 启动检查与编码子进程过滤统一按不区分大小写的变量名识别凭据。开启执行时，环境中的 Judge 密钥和 Metrics 令牌也会阻止启动。
 
 - **Worker 升级提醒**：`AGENTFLOW_TRUSTED_HOST_EXECUTION` 默认开启，原来省略该项的实例将允许编码工具以 Worker 账号的权限执行命令。仅验证连接的实例请在升级前显式设置 `false`。`AGENTFLOW_EXECUTION_ISOLATION` 已移除，实际隔离仍由[部署环境](docs/deployment/README.md#2-启动-serve-和-worker)提供。

@@ -13,23 +13,13 @@ from app.contracts.protocol.common import MAX_PAYLOAD_ITEMS, ExecutionIdentity, 
 from app.contracts.protocol.execution import Started
 from app.contracts.protocol.messages import parse_worker_message
 from app.controler.workers.transport import control_ack
-from tests.test_communication_session import (
-    Call,
-    Packet,
-    Reply,
-    Socket,
-    event,
-    make_session,
-    packet,
-    query,
-    reply,
-)
+from tests import test_communication_session as packets
 from tests.wire import worker_message
 
 
 async def test_ready_fairness_rearm_and_read_failure_drain():
-    socket = Socket()
-    session = make_session(socket)
+    socket = packets.Socket()
+    session = packets.make_session(socket)
     seen = []
 
     async def source():
@@ -45,7 +35,7 @@ async def test_ready_fairness_rearm_and_read_failure_drain():
             await session.unwatch("tool")
         session.watch("tool", source, consume)
         for value in ("first", "second"):
-            await socket.incoming.put(packet(event(value)).model_dump_json())
+            await socket.incoming.put(packets.packet(packets.event(value)).model_dump_json())
         await asyncio.sleep(0)
         await asyncio.sleep(0)
         assert (await session.next_event()).payload[0].value == "first"
@@ -55,7 +45,7 @@ async def test_ready_fairness_rearm_and_read_failure_drain():
         assert seen == ["ready"]
         assert (await session.next_event()).payload[0].value == "second"
         session.watch("tool", source, consume)
-        await socket.incoming.put(packet(event("last")).model_dump_json())
+        await socket.incoming.put(packets.packet(packets.event("last")).model_dump_json())
         await socket.incoming.put(ConnectionError("EOF"))
         await asyncio.sleep(0)
         await asyncio.sleep(0)
@@ -72,7 +62,7 @@ async def test_close_joins_an_observer_already_being_unwatched(cancel_waiter):
     # A stop may cancel preparation just before a replacement closes this session.
     # Removing its callback must not release ownership of unfinished cleanup.
     entered, cleaning, release, ended = (asyncio.Event() for _ in range(4))
-    session = make_session(Socket())
+    session = packets.make_session(packets.Socket())
 
     async def source():
         entered.set()
@@ -113,9 +103,9 @@ async def test_close_joins_an_observer_already_being_unwatched(cancel_waiter):
 async def test_gateway_deadline_covers_callback_and_cleanup(reverse):
     # A slow business callback must not defeat the stop deadline or nest its own receive.
     # Independently mounted providers share the same driver regardless of bind order.
-    socket = Socket()
-    session = make_session(socket)
-    gateway = Gateway[Packet, Packet]()
+    socket = packets.Socket()
+    session = packets.make_session(socket)
+    gateway = Gateway[packets.Packet, packets.Packet]()
     seen = []
 
     class Callbacks:
@@ -145,7 +135,7 @@ async def test_gateway_deadline_covers_callback_and_cleanup(reverse):
     class Events:
         def bind(self, routes):
             self.routes = routes
-            routes.register("test.event", Call, self.on_event)
+            routes.register("test.event", packets.Call, self.on_event)
             routes.before_wait(self.prepare)
 
         async def prepare(self):
@@ -164,7 +154,7 @@ async def test_gateway_deadline_covers_callback_and_cleanup(reverse):
             session.set_deadline(asyncio.get_running_loop().time())
             await asyncio.Event().wait()
 
-    await socket.incoming.put(packet(event()).model_dump_json())
+    await socket.incoming.put(packets.packet(packets.event()).model_dump_json())
     callbacks = (Callbacks(), Events())
     with pytest.raises(TimeoutError):
         await gateway.serve(
@@ -174,9 +164,29 @@ async def test_gateway_deadline_covers_callback_and_cleanup(reverse):
     assert session.closed and gateway.get("peer") is None
 
 
+@asynccontextmanager
+async def serving(gateway, session, method, kind, handler):
+    async def ignore(*args):
+        pass
+
+    class Callbacks:
+        def bind(self, routes):
+            routes.configure(opened=ignore, message_scope=lambda _: nullcontext(),
+                             unmatched_reply=ignore, validation_error=ignore)
+            routes.register(method, kind, handler)
+
+    server = asyncio.create_task(gateway.serve("peer", session, Callbacks(), replace=False))
+    try:
+        yield
+    finally:
+        await gateway.close()
+        await asyncio.gather(server, return_exceptions=True)
+
+
 @pytest.mark.parametrize("close_while_blocked", [False, True])
 async def test_dispatch_runs_sibling_job_while_preserving_job_and_envelope_order(close_while_blocked):
-    socket = Socket()
+    gateway = Gateway()
+    socket = packets.Socket()
     session = Session(socket, parse=parse_worker_message, make_ack=control_ack, epoch="epoch")
     session.start()
     entered, release, sibling, ordered, finished = (asyncio.Event() for _ in range(5))
@@ -189,9 +199,6 @@ async def test_dispatch_runs_sibling_job_while_preserving_job_and_envelope_order
     first, same_job, other_job = (started(job) for job in (1, 1, 2))
     # A single full envelope still leaves room to dispatch an independent job.
     same_envelope = [started(1) for _ in range(MAX_PAYLOAD_ITEMS - 1)]
-
-    async def ignore(*args):
-        pass
 
     async def handle(item, message):
         seen.append(item)
@@ -206,14 +213,7 @@ async def test_dispatch_runs_sibling_job_while_preserving_job_and_envelope_order
         elif item == same_job:
             ordered.set()
 
-    class Callbacks:
-        def bind(self, routes):
-            routes.configure(opened=ignore, message_scope=lambda _: nullcontext(), unmatched_reply=ignore, validation_error=ignore)
-            routes.register(first.method, Started, handle)
-
-    gateway = Gateway()
-    server = asyncio.create_task(gateway.serve("peer", session, Callbacks(), replace=False))
-    try:
+    async with serving(gateway, session, first.method, Started, handle):
         await socket.incoming.put(worker_message(first, *same_envelope, epoch="epoch").model_dump_json())
         await asyncio.wait_for(entered.wait(), 1)
         for item in (same_job, other_job):
@@ -224,59 +224,44 @@ async def test_dispatch_runs_sibling_job_while_preserving_job_and_envelope_order
             release.set()
             await asyncio.wait_for(ordered.wait(), 1)
             assert seen == [first, other_job, *same_envelope, same_job]
-    finally:
-        await gateway.close()
-        await asyncio.gather(server, return_exceptions=True)
     assert finished.is_set()
     assert ordered.is_set() != close_while_blocked
 
 
 async def test_handler_can_await_round_trip_on_its_own_connection():
-    socket = Socket()
-    session = make_session(socket)
-    gateway = Gateway[Packet, Packet]()
+    socket = packets.Socket()
+    session = packets.make_session(socket)
+    gateway = Gateway[packets.Packet, packets.Packet]()
     received = asyncio.get_running_loop().create_future()
 
-    async def ignore(*args):
-        pass
-
     async def handle(item, message):
-        call = query(item.value)
+        call = packets.query(item.value)
         registration = gateway.get("peer")
         assert registration is not None
-        result, _ = await request_reply(registration, call, Reply, packet(call), timeout=1)
+        result, _ = await request_reply(registration, call, packets.Reply, packets.packet(call), timeout=1)
         received.set_result(result.value)
 
-    class Callbacks:
-        def bind(self, routes):
-            routes.configure(opened=ignore, message_scope=lambda _: nullcontext(), unmatched_reply=ignore, validation_error=ignore)
-            routes.register("test.event", Call, handle)
-
-    server = asyncio.create_task(gateway.serve("peer", session, Callbacks(), replace=False))
-    try:
-        socket.incoming.put_nowait(packet(event("question")).model_dump_json())
-        outgoing = Packet.model_validate_json(await asyncio.wait_for(socket.sent.get(), 1))
+    async with serving(gateway, session, "test.event", packets.Call, handle):
+        socket.incoming.put_nowait(packets.packet(packets.event("question")).model_dump_json())
+        outgoing = packets.Packet.model_validate_json(await asyncio.wait_for(socket.sent.get(), 1))
         call, = outgoing.payload
-        socket.incoming.put_nowait(packet(reply(call, "answer")).model_dump_json())
+        socket.incoming.put_nowait(packets.packet(packets.reply(call, "answer")).model_dump_json())
         assert await asyncio.wait_for(received, 1) == "answer"
-    finally:
-        await gateway.close()
-        await asyncio.gather(server, return_exceptions=True)
 
 
 def test_registration_is_exact_frozen_and_direction_local():
     async def callback(item, message):
         pass
 
-    routes = Dispatcher[Packet]()
+    routes = Dispatcher[packets.Packet]()
     for name in ("*", "test.*", "event", "test.a.b", " Test.event", "Test.event"):
         with pytest.raises(ValueError):
-            routes.register(name, Call, callback)
-    routes.register("test.event", Call, callback)
+            routes.register(name, packets.Call, callback)
+    routes.register("test.event", packets.Call, callback)
     with pytest.raises(ValueError, match="duplicate"):
-        routes.register("test.event", Call, callback)
+        routes.register("test.event", packets.Call, callback)
     with pytest.raises(TypeError, match="request"):
-        routes.register("test.query", Reply, callback)
+        routes.register("test.query", packets.Reply, callback)
     routes.configure(
         opened=lambda: callback(None, None),
         message_scope=lambda _: nullcontext(),
@@ -285,7 +270,7 @@ def test_registration_is_exact_frozen_and_direction_local():
     )
     routes.freeze()
     with pytest.raises(RuntimeError):
-        routes.register("test.query", Call, callback)
+        routes.register("test.query", packets.Call, callback)
 
 
 @pytest.mark.parametrize("registered", [False, True])
@@ -293,9 +278,9 @@ async def test_reply_hook_runs_after_correlation_before_original_caller(register
     # Two simultaneous calls of the same method must reach different callers. A hook
     # may reject a correlated reply without either Future receiving an unvalidated result.
     # A same-method request route must not intercept either reply.
-    first, second = query("first"), query("second")
+    first, second = packets.query("first"), packets.query("second")
     seen = []
-    routes = Dispatcher[Packet]()
+    routes = Dispatcher[packets.Packet]()
 
     async def unexpected(*args):
         pytest.fail("unexpected request or lifecycle dispatch")
@@ -317,7 +302,7 @@ async def test_reply_hook_runs_after_correlation_before_original_caller(register
         routes.forget_reply(second.message_id)
 
     if registered:
-        routes.register(first.method, Call, unexpected)
+        routes.register(first.method, packets.Call, unexpected)
     routes.configure(
         opened=unexpected,
         message_scope=lambda _: nullcontext(),
@@ -326,23 +311,23 @@ async def test_reply_hook_runs_after_correlation_before_original_caller(register
         unrouted=unexpected,
     )
     routes.freeze()
-    routes.expect_reply(first, Reply, deliver_first, on_reply=hook)
-    routes.expect_reply(second, Reply, deliver_second, on_reply=hook)
+    routes.expect_reply(first, packets.Reply, deliver_first, on_reply=hook)
+    routes.expect_reply(second, packets.Reply, deliver_second, on_reply=hook)
 
     # A queued reply cannot be delivered to a new owner that reused the invocation ID.
-    previous = routes.route(packet(reply(first)))
+    previous = routes.route(packets.packet(packets.reply(first)))
     routes.forget_reply(first.message_id)
-    routes.expect_reply(first, Reply, deliver_first, on_reply=hook)
+    routes.expect_reply(first, packets.Reply, deliver_first, on_reply=hook)
     await previous.run()
 
-    unrelated = reply(query())
-    await routes.route(packet(unrelated)).run()
-    invalid = reply(first, "invalid")
+    unrelated = packets.reply(packets.query())
+    await routes.route(packets.packet(unrelated)).run()
+    invalid = packets.reply(first, "invalid")
     with pytest.raises(ValueError, match="invalid reply"):
-        await routes.route(packet(invalid)).run()
+        await routes.route(packets.packet(invalid)).run()
     for request in (second, first, first):
-        response = reply(request)
-        await routes.route(packet(response)).run()
+        response = packets.reply(request)
+        await routes.route(packets.packet(response)).run()
     assert seen == [
         "unmatched",
         "unmatched",

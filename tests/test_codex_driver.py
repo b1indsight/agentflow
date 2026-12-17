@@ -138,7 +138,6 @@ def test_run_context_injects_only_scoped_push_and_mcp_capabilities() -> None:
     assert not any("mcp_servers.flow.command" in item for item in args)
 
 
-@pytest.mark.asyncio
 async def test_resume_also_requires_explicit_trusted_host_mode() -> None:
     agent = CodexAgent(trusted_host=False)
 

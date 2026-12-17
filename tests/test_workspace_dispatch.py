@@ -13,13 +13,7 @@ import pytest
 from app.communication.gateway import Gateway
 from app.communication.inprocess import in_process_transport_pair
 from app.communication.session import Session
-from app.contracts.protocol.messages import (
-    Inventory,
-    Register,
-    ServerMessageUnion,
-    WorkerMessageUnion,
-    parse_worker_message,
-)
+from app.contracts.protocol import messages as wire_messages
 from app.contracts.protocol.workspace import ProvisionResult
 from app.contracts.validation import parse_worker_input
 from app.controler.workers.callbacks import ServerCallbacks
@@ -73,8 +67,8 @@ def _make_host(store, peers, subject, *, on_callbacks=None):
     state: dict[str, ServerCallbacks | None] = {"callbacks": None}
 
     async def run(host_transport):
-        register = parse_worker_message(await host_transport.receive_text())
-        assert isinstance(register, Register)
+        register = wire_messages.parse_worker_message(await host_transport.receive_text())
+        assert isinstance(register, wire_messages.Register)
         session = Session(host_transport, parse=parse_worker_input, make_ack=control_ack, epoch=uuid4().hex)
         session.register_control(register)
         session.start()
@@ -125,7 +119,7 @@ async def test_demand_concurrent_dispatch_stop_and_result_isolate_workspaces(
     async with _locked_worker(root, limit) as worker:
         assert len(worker.workspaces.inventory()) == 1  # Only the real inference directory initially.
         assert worker.workspaces.inference_path.is_dir()
-        peers = Gateway[WorkerMessageUnion, ServerMessageUnion]()
+        peers = Gateway[wire_messages.WorkerMessageUnion, wire_messages.ServerMessageUnion]()
         host_transport, worker_transport = in_process_transport_pair()
         github = RecordingGitHub()
         github.refs = {}
@@ -223,13 +217,13 @@ async def test_provision_failure_does_not_disconnect_other_workspaces(
             (root / "workspaces" / bad_repo / "unregistered").mkdir(parents=True)
         elif failure == "filesystem_error":
             (root / "workspaces" / bad_repo).mkdir(parents=True)
-        peers = Gateway[WorkerMessageUnion, ServerMessageUnion]()
+        peers = Gateway[wire_messages.WorkerMessageUnion, wire_messages.ServerMessageUnion]()
         host_transport, worker_transport = in_process_transport_pair()
-        messages: list[WorkerMessageUnion] = []
+        messages: list[wire_messages.WorkerMessageUnion] = []
         send = worker_transport.send_text
 
         async def record_message(raw):
-            messages.append(parse_worker_message(raw))
+            messages.append(wire_messages.parse_worker_message(raw))
             await send(raw)
 
         monkeypatch.setattr(worker_transport, "send_text", record_message)
@@ -258,7 +252,7 @@ async def test_provision_failure_does_not_disconnect_other_workspaces(
             assert [(item.repository, item.error) for _, item in replies] == [
                 (bad_repo, failure), ("owner/repo", None),
             ]
-            assert all(isinstance(messages[index - 1], Inventory) for index, _ in replies)
+            assert all(isinstance(messages[index - 1], wire_messages.Inventory) for index, _ in replies)
             assert "private local path" not in "".join(message.model_dump_json() for message in messages)
             if failure == "filesystem_error":
                 slots = [w for w in store.workers.list_workspaces("worker-a") if w.repository == bad_repo]

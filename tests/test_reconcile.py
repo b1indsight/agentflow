@@ -1,6 +1,7 @@
 """Missed PR merges are applied atomically through the same path as real webhooks."""
 
 import asyncio
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
@@ -8,25 +9,17 @@ import httpx
 import pytest
 from githubkit import GitHub as SDK
 
+from app import github as gh
 from app.controler.reconciliation.pull_requests import Reconciler
 from app.controler.workflow.service import ControlService
 from app.domain.flow_policy import FlowEvent
 from app.domain.models import ArchiveReason, DeliveryState, FlowState, JobKind, JobState
-from app.github import (
-    GitHubApp,
-    GitHubError,
-    GitHubErrorKind,
-    Installation,
-    PullRequest,
-    Repository,
-    retry_delay,
-)
 from app.persistence.activity import ActivityStore
 from app.persistence.jobs import JobStore
 from app.persistence.store import Store
 from tests.flow_fixtures import apply_flow_event, sql_one
-from tests.github import RecordingGitHub, record_call
-from tests.test_github_client import AsyncEndpoint, settings
+from tests.github import AsyncEndpoint, RecordingGitHub, record_call, rest_client
+from tests.github import github_settings as settings
 from tests.test_merge import (
     merge_flow as merge_flow,  # noqa: PLC0414 - fixture re-export
 )
@@ -35,7 +28,7 @@ from tests.test_workflow_transactions import accepted_coding
 
 
 def status(flow, **updates):
-    return PullRequest(
+    return gh.PullRequest(
         repo=flow.repo, number=17, state="closed", merged=True,
         merged_at=datetime(2026, 9, 8, 8, tzinfo=UTC), merge_commit_sha="a" * 40,
         head_branch=f"flow/{flow.id}", head_sha="b" * 40,
@@ -58,9 +51,9 @@ def polling_resources(recording_resources, monkeypatch):
             state.before_return()
         if isinstance(state.remote, Exception):
             raise state.remote
-        return PullRequest(pr.repository, **state.remote.model_dump(exclude_unset=True))
+        return gh.PullRequest(pr.repository, **state.remote.model_dump(exclude_unset=True))
 
-    monkeypatch.setattr(PullRequest, "refetch", refetch)
+    monkeypatch.setattr(gh.PullRequest, "refetch", refetch)
 
 
 def subject(store, github, **options):
@@ -178,21 +171,17 @@ async def test_open_polling_resumes_its_success_and_retry_deadlines_after_restar
     first = store.reconcile.get(merge_flow.id)
     assert first.next_at == clock.now + timedelta(seconds=300)
     # Restart after an ordinary OPEN response, rather than only after a missed merge.
-    restarted = Store(store.database_url, clock=lambda: clock.now)
-    try:
+    with closing(Store(store.database_url, clock=lambda: clock.now)) as restarted:
         clock.now = first.next_at - timedelta(seconds=1)
         await subject(restarted, github)._sweep()
         assert len(github.resource_calls) == 1
         clock.now = first.next_at
-        github.remote = GitHubError(GitHubErrorKind.RATE_LIMITED, "status", retry_after="120")
+        github.remote = gh.GitHubError(gh.GitHubErrorKind.RATE_LIMITED, "status", retry_after="120")
         await subject(restarted, github)._sweep()
         failed = restarted.reconcile.get(merge_flow.id)
         assert failed.failures == 1 and failed.last_success_at == first.last_success_at
         assert failed.next_at == clock.now + timedelta(seconds=120)
-    finally:
-        restarted.close()
-    restarted = Store(store.database_url, clock=lambda: clock.now)
-    try:
+    with closing(Store(store.database_url, clock=lambda: clock.now)) as restarted:
         github.remote = remote
         clock.now = failed.next_at - timedelta(seconds=1)
         await subject(restarted, github)._sweep()
@@ -205,15 +194,13 @@ async def test_open_polling_resumes_its_success_and_retry_deadlines_after_restar
         assert recovered.next_at == clock.now + timedelta(seconds=300)
         assert restarted.attempts.get_delivery(merge_flow.id).state is DeliveryState.OPEN
         assert restarted.jobs.list_jobs(merge_flow.id) == []
-    finally:
-        restarted.close()
 
 
 async def test_read_errors_do_not_invent_pr_lifecycle_facts(store, merge_flow, polling_resources):
-    await subject(store, GitHub(GitHubError(GitHubErrorKind.NOT_FOUND, "status")))._sweep()
+    await subject(store, GitHub(gh.GitHubError(gh.GitHubErrorKind.NOT_FOUND, "status")))._sweep()
     assert store.attempts.get_delivery(merge_flow.id).state is DeliveryState.OPEN
     assert store.jobs.list_jobs(merge_flow.id) == []
-    assert GitHubErrorKind.NOT_FOUND.value in store.reconcile.get(merge_flow.id).last_error
+    assert gh.GitHubErrorKind.NOT_FOUND.value in store.reconcile.get(merge_flow.id).last_error
 
 
 @pytest.mark.parametrize("change", ["version", "merged", "attempt"])
@@ -275,7 +262,7 @@ async def test_polling_is_bounded_and_one_error_does_not_starve_later_flows(stor
         delivery = store.attempts.bind_delivery(flow.required_attempt_id, f"flow/{flow.id}")
         delivery.pr_number, delivery.state = 20 + i, DeliveryState.OPEN
         store.attempts.update_delivery(delivery)
-    github = GitHub(GitHubError(GitHubErrorKind.TRANSIENT, "status"))
+    github = GitHub(gh.GitHubError(gh.GitHubErrorKind.TRANSIENT, "status"))
     poller = subject(store, github, batch_size=2)
     await poller._sweep()
     assert len(github.resource_calls) == 2
@@ -296,11 +283,11 @@ async def test_status_adapter_reads_by_number_and_keeps_merge_sha(tmp_path, monk
         "base": {"ref": "main", "sha": "c" * 40, "repo": {"full_name": "owner/repo"}},
     }
     endpoint = AsyncEndpoint(SimpleNamespace(raw_response=httpx.Response(200, json=data)))
-    client = SimpleNamespace(rest=SimpleNamespace(pulls=SimpleNamespace(async_get=endpoint)))
-    app = GitHubApp(settings(tmp_path))
-    monkeypatch.setattr(Installation, "_client", lambda self, **kwargs: client)
-    repo = Repository(app.installation(42), "owner/repo")
-    pr = PullRequest(repo, 17)
+    client = rest_client(pulls={"async_get": endpoint})
+    app = gh.GitHubApp(settings(tmp_path))
+    monkeypatch.setattr(gh.Installation, "_client", lambda self, **kwargs: client)
+    repo = gh.Repository(app.installation(42), "owner/repo")
+    pr = gh.PullRequest(repo, 17)
     result = await pr.refetch()
     assert endpoint.calls == [(("owner", "repo", 17), {})]
     assert result.title == "PR" and result.body == ""
@@ -308,7 +295,7 @@ async def test_status_adapter_reads_by_number_and_keeps_merge_sha(tmp_path, monk
     assert result.head_sha == "b" * 40
     data["merged_at"] = None
     endpoint.result = SimpleNamespace(raw_response=httpx.Response(200, json=data))
-    with pytest.raises(GitHubError):
+    with pytest.raises(gh.GitHubError):
         await pr.refetch()
 
 
@@ -330,10 +317,10 @@ async def test_reconcile_concurrency_and_shutdown_are_bounded(store, merge_flow,
             await release.wait()
         finally:
             active.remove(pr.number)
-        return PullRequest(pr.repository, **github.remote.model_dump(exclude_unset=True))
+        return gh.PullRequest(pr.repository, **github.remote.model_dump(exclude_unset=True))
 
     github = GitHub(status(merge_flow))
-    monkeypatch.setattr(PullRequest, "refetch", waiting_read)
+    monkeypatch.setattr(gh.PullRequest, "refetch", waiting_read)
     sweep = asyncio.create_task(subject(store, github,
                                        concurrency=2)._sweep())
     try:
@@ -352,8 +339,8 @@ async def test_reconcile_concurrency_and_shutdown_are_bounded(store, merge_flow,
 ])
 def test_shared_retry_timing_preserves_server_deadlines(header, expected):
     now = datetime(2026, 9, 9, tzinfo=UTC)
-    error = GitHubError(GitHubErrorKind.RATE_LIMITED, "read", retry_after=header)
-    assert retry_delay(1, now, error) == expected
+    error = gh.GitHubError(gh.GitHubErrorKind.RATE_LIMITED, "read", retry_after=header)
+    assert gh.retry_delay(1, now, error) == expected
 
 
 async def test_sdk_rate_limit_reaches_durable_poll_owner(store, merge_flow, tmp_path, monkeypatch):
@@ -363,8 +350,8 @@ async def test_sdk_rate_limit_reaches_durable_poll_owner(store, merge_flow, tmp_
         calls.append(request)
         return httpx.Response(429, json={"message": "rate limited"}, headers={"Retry-After": "600"})
 
-    app = GitHubApp(settings(tmp_path))
-    monkeypatch.setattr(Installation, "_client", lambda self, **options: SDK(
+    app = gh.GitHubApp(settings(tmp_path))
+    monkeypatch.setattr(gh.Installation, "_client", lambda self, **options: SDK(
         "test-token", async_transport=httpx.MockTransport(limited), **options,
     ))
     # SDK sleep must not hold the failure outside PostgreSQL until cancellation.
@@ -373,9 +360,6 @@ async def test_sdk_rate_limit_reaches_durable_poll_owner(store, merge_flow, tmp_
     deadline = store.reconcile.get(merge_flow.id).next_at
     assert deadline >= before + timedelta(seconds=600)
     assert len(calls) == 1
-    restarted = Store(store.database_url, clock=store.now)
-    try:
+    with closing(Store(store.database_url, clock=store.now)) as restarted:
         await subject(restarted, app)._sweep()
         assert len(calls) == 1 and restarted.reconcile.get(merge_flow.id).next_at == deadline
-    finally:
-        restarted.close()

@@ -16,6 +16,7 @@ from app.contracts.turn_content import render_turn_message
 from app.domain.models import CodingExecutionContext, PushCapability
 from app.worker.agents.amp import AmpCodingAgent, AmpProcessResult, amp_environment
 from app.worker.workspace.git_identity import configure_git_identity
+from tests.fakes import python_cli
 from tests.flow_fixtures import PNG_IMAGE
 
 THREAD = "T-01a15d70-eb3d-722c-9f6d-563dd65eb0a8"
@@ -344,9 +345,8 @@ def test_environment_keeps_amp_login_but_excludes_ambient_credentials():
 
 async def test_interrupted_inference_archives_only_its_initialized_thread(monkeypatch, tmp_path):
     # A killed execute process cannot reach its native auto-archive step.
-    binary = tmp_path / "amp"
     init = stream().splitlines()[0].decode()
-    binary.write_text(f'''#!{sys.executable}
+    python_cli(monkeypatch, 'amp', f'''
 import pathlib, sys, time
 if sys.argv[1:3] == ["threads", "archive"]:
     pathlib.Path({str(tmp_path / "archived")!r}).write_text(sys.argv[3])
@@ -355,13 +355,11 @@ assert "--no-archive-after-execute" not in sys.argv
 print({init!r}, flush=True)
 time.sleep(30)
 ''')
-    binary.chmod(0o700)
-    monkeypatch.setattr("app.worker.agents.amp.AMP_BIN", str(binary))
-    result = await AmpCodingAgent(trusted_host=True, timeout=1).start("infer", tmp_path)
+    result = await AmpCodingAgent(trusted_host=True, timeout=0.4).start("infer", tmp_path)
     assert result.failure_kind == "timeout" and (tmp_path / "archived").read_text() == THREAD
     # One-shot Ask context with keep_session=False must also auto-archive on Amp.
     (tmp_path / "archived").unlink()
-    result = await AmpCodingAgent(trusted_host=True, timeout=1).start(
+    result = await AmpCodingAgent(trusted_host=True, timeout=0.4).start(
         "ask", tmp_path, context=CodingExecutionContext(keep_session=False),
     )
     assert result.failure_kind == "timeout" and (tmp_path / "archived").read_text() == THREAD
