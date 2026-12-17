@@ -5,9 +5,7 @@ import asyncio
 from pydantic import ValidationError
 
 from app.contracts.conversation import ConversationFailure
-from app.contracts.protocol.common import call_header
 from app.contracts.protocol.tools import CreateFlow, ForkChoices, ForkFlowCall
-from app.contracts.protocol.workspace import WorkspaceBaselineQuery, WorkspaceBaselineResult
 from app.controler.workers.conversation import ConversationService
 from app.controler.workers.flow.fork_history import ForkRejected, select_history
 from app.controler.workers.flow.service import FlowToolService
@@ -36,7 +34,7 @@ class ForkRequest:
     def _source(self, tx: Database) -> FlowCheckout:
         caller = FlowToolService.require_source(tx, self.request, self.worker_id, self.epoch)
         source = FlowStore(tx).active_checkout(self.request.command.flow_id)
-        if (source is None or source.binding.repository != caller.repo
+        if (source is None or source.repo != caller.repo
                 or source.installation_id != caller.installation_id):
             raise ForkRejected("fork_source_unavailable")
         return source
@@ -53,14 +51,6 @@ class ForkRequest:
         if isinstance(history, ForkChoices):
             return history
 
-        base_sha = source.base_sha
-        if base_sha is None:
-            # Pre-v56 workspaces may only have a local record of their original revision.
-            call = WorkspaceBaselineQuery(**call_header(), method="worker.workspace_baseline", binding=source.binding)
-            reply, _ = await conversations.broker.request(source.worker_id, call, WorkspaceBaselineResult)
-            if reply.base_sha is None:
-                raise ForkRejected(reply.error or "workspace_unavailable")
-            base_sha = reply.base_sha
         try:
             task = InferenceTask(messages=[
                 InferenceMessage(role="system", content=_SUMMARIZE),
@@ -75,16 +65,16 @@ class ForkRequest:
             raise ForkRejected(exc.failure.code) from exc
         except ValidationError as exc:
             raise ForkRejected("invalid_fork_requirements") from exc
-        return await asyncio.to_thread(self._create, source, base_sha, command)
+        return await asyncio.to_thread(self._create, source, command)
 
-    def _create(self, source: FlowCheckout, base_sha: str, command: CreateFlow) -> int:
+    def _create(self, source: FlowCheckout, command: CreateFlow) -> int:
         with self.database.transaction() as tx:
             tx.lock_worker(self.worker_id)
             if self._source(tx) != source:
                 raise ForkRejected("fork_source_changed")
             created = FlowService(tx).create_flow(
-                source.binding.repository, None, source.installation_id,
-                base_branch=source.base_branch, base_sha=base_sha, task_content=command.task_content,
+                source.repo, None, source.installation_id,
+                base_branch=source.base_branch, base_sha=source.base_sha, task_content=command.task_content,
             )
             assert created is not None  # Standalone tasks have no Issue reservation.
             return created.id

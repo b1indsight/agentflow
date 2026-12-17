@@ -9,6 +9,7 @@ import httpx
 import pytest
 
 from app.contracts.conversation import ConversationItem, ConversationPage
+from app.contracts.protocol.execution import WorkspaceInitResult
 from app.contracts.protocol.tools import ForkFlow
 from app.controler.workers.flow.fork_history import ForkRejected, select_history
 from app.domain.models import JobState
@@ -21,7 +22,10 @@ from tests.test_vcs import _git
 from tests.worker_fixtures import StubInference
 
 
-async def test_fork_from_mcp_preserves_checkout_and_creates_once(store, service, remote_flow, monkeypatch, tmp_path):
+@pytest.mark.parametrize("legacy", [False, True], ids=["pinned", "branch-only"])
+async def test_fork_from_mcp_preserves_checkout_and_creates_once(
+    store, service, remote_flow, monkeypatch, tmp_path, legacy,
+):
     source, server, _, worker, agent = remote_flow
     # A resumed Flow has two sessions but only the new Attempt owns the live checkout.
     source = await resume_with_history(store, service, worker, source, OTHER_SESSION, "codex")
@@ -54,7 +58,11 @@ async def test_fork_from_mcp_preserves_checkout_and_creates_once(store, service,
     )
 
     async with remote_connection(server, worker), httpx.AsyncClient(trust_env=False) as client:
-        context, original = await asyncio.wait_for(coding.get(), 10)
+        with monkeypatch.context() as patch:
+            if legacy:
+                # Only the source Worker predates SHA-bearing initialization receipts.
+                patch.setattr("app.worker.execution.executor.WorkspaceInitResult", lambda **_: WorkspaceInitResult())
+            context, original = await asyncio.wait_for(coding.get(), 10)
 
         async def fork(*, error=None, **selector):
             response = await client.post(context.mcp_url, headers={
@@ -82,12 +90,13 @@ async def test_fork_from_mcp_preserves_checkout_and_creates_once(store, service,
         assert [c["excerpt"] for c in matches["candidates"]] == ["Export CSV and JSON.", requirements]
         assert not store.database.exists("SELECT 1 FROM jobs WHERE kind='inference'")
 
-        # Advance both the remote base and source checkout; neither is the allocation baseline.
         baseline = await _required_stdout("workspace", "git", "rev-parse", "HEAD", cwd=original)
         initial = store.jobs.latest_initial(source.required_attempt_id)
-        assert initial.result_payload["terminal"]["result"]["base_sha"] == baseline
-        _git("commit", "--allow-empty", "-m", "advance trunk", cwd=original)
-        _git("push", "origin", "HEAD:trunk", cwd=original)
+        assert initial.result_payload["terminal"]["result"].get("base_sha") == (None if legacy else baseline)
+        if not legacy:
+            # A recorded SHA pins the checkout even if the base branch advances.
+            _git("commit", "--allow-empty", "-m", "advance trunk", cwd=original)
+            _git("push", "origin", "HEAD:trunk", cwd=original)
         _git("commit", "--allow-empty", "-m", "source work", cwd=original)
         (original / "private.txt").write_text("local change")
 
@@ -119,7 +128,9 @@ async def test_fork_from_mcp_preserves_checkout_and_creates_once(store, service,
         child_context, checkout = await asyncio.wait_for(coding.get(), 10)
         child_initial = store.jobs.latest_initial(created.required_attempt_id)
         expected = {**initial.payload["workspace_init"], "flow_id": created.id,
-                    "attempt_id": created.required_attempt_id, "base_sha": baseline}
+                    "attempt_id": created.required_attempt_id}
+        if not legacy:
+            expected["base_sha"] = baseline
         assert child_initial.payload["workspace_init"] == expected
         assert child_initial.result_payload["terminal"]["result"]["base_sha"] == baseline
         assert checkout != original and not (checkout / "private.txt").exists()

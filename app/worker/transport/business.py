@@ -24,19 +24,14 @@ from app.contracts.protocol.queries import (
     FileResult,
 )
 from app.contracts.protocol.tools import FlowToolResponse
-from app.contracts.protocol.workspace import (
-    WorkspaceBaselineQuery,
-    WorkspaceBaselineResult,
-    WorkspaceDiffQuery,
-    WorkspaceDiffResult,
-)
+from app.contracts.protocol.workspace import WorkspaceDiffQuery, WorkspaceDiffResult
 from app.worker.errors import VcsVerificationError, WorkerProtocolError
 from app.worker.execution.lifecycle import PendingToolCall, WorkerExecution
 
 if TYPE_CHECKING:
     from app.worker.runtime import WorkerRuntime
 
-type _QueryResult = ConversationResult | CatalogResult | WorkspaceBaselineResult | WorkspaceDiffResult | FileResult
+type _QueryResult = ConversationResult | CatalogResult | WorkspaceDiffResult | FileResult
 
 
 class _QueryPool[T: _QueryResult]:
@@ -103,7 +98,7 @@ class WorkerBusinessCallbacks:
         self.session, self.runtime = session, runtime
         self.ready = ready
         self.pending: dict[int, PendingToolCall] = {}
-        self._queries: _QueryPool[ConversationResult | CatalogResult | WorkspaceBaselineResult | WorkspaceDiffResult] = _QueryPool(
+        self._queries: _QueryPool[ConversationResult | CatalogResult | WorkspaceDiffResult] = _QueryPool(
             session, limit=2,
         )
         self._file_reads: _QueryPool[FileResult] = _QueryPool(session, limit=4, use_session_epoch=True)
@@ -112,7 +107,6 @@ class WorkerBusinessCallbacks:
         self.routes = routes
         routes.register("worker.history", ConversationQuery, self.on_history)
         routes.register("worker.model_catalog", CatalogQuery, self.on_catalog)
-        routes.register("worker.workspace_baseline", WorkspaceBaselineQuery, self.on_baseline)
         routes.register("worker.workspace_diff", WorkspaceDiffQuery, self.on_workspace_diff)
         routes.register("worker.file_read", FileQuery, self.on_file_read)
         routes.before_wait(self.prepare)
@@ -123,22 +117,6 @@ class WorkerBusinessCallbacks:
             partial(self._read_history, call),
             busy=ConversationResult(**result_header(call.message_id), method=call.method, error="query_busy"),
             epoch=message.connection_epoch,
-        )
-
-    async def on_baseline(self, call: WorkspaceBaselineQuery, message: ServerMessageUnion) -> None:
-        """Return the saved allocation revision only for the exact live workspace binding."""
-        header = result_header(call.message_id)
-
-        async def read() -> WorkspaceBaselineResult:
-            try:
-                workspace = await self.runtime.workspaces.get(call.binding)
-                return WorkspaceBaselineResult(**header, method=call.method, base_sha=workspace.baseline)
-            except (OSError, VcsVerificationError):
-                return WorkspaceBaselineResult(**header, method=call.method, error="workspace_unavailable")
-
-        await self._queries.start(
-            read, busy=WorkspaceBaselineResult(**header, method=call.method, error="query_busy"),
-            epoch=message.connection_epoch, allow=self.ready(),
         )
 
     async def on_workspace_diff(self, call: WorkspaceDiffQuery, message: ServerMessageUnion) -> None:

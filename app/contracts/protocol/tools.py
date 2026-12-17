@@ -98,7 +98,7 @@ class ForkChoices(ProtocolModel):
     candidates: list[ForkCandidate] = Field(min_length=2)
 
 
-# History and baseline queries, the 60s inference budget, and settlement.
+# History selection, the 60s inference budget, and settlement.
 FORK_TIMEOUT_SECONDS = 110
 
 

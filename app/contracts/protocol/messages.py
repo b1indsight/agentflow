@@ -67,8 +67,6 @@ from app.contracts.protocol.workspace import (
     RepositoryDemand,
     SessionArchiveResult,
     SyncSkills,
-    WorkspaceBaselineQuery,
-    WorkspaceBaselineResult,
     WorkspaceDiffQuery,
     WorkspaceDiffResult,
 )
@@ -79,13 +77,13 @@ from app.domain.models import CodingBackend, WorkspaceInventory
 # the only list of its members; directional parsing and _FIXED_METHODS derive from them.
 type WorkerCalls = (
     ExecuteRequest | StopExecution | ConversationQuery | WorkspaceDiffQuery | FileQuery | InferenceRequest
-    | WorkspaceBaselineQuery | RecoveryRejected | RepositoryDemand | CatalogQuery | SyncSkills | FlowArchived
+    | RecoveryRejected | RepositoryDemand | CatalogQuery | SyncSkills | FlowArchived
 )
 
 
 type WorkerResults = (
     ExecuteResult | StopResult | ConversationResult | WorkspaceDiffResult | FileResult | InferenceResult | ProvisionResult
-    | WorkspaceBaselineResult | CatalogResult | SessionArchiveResult
+    | CatalogResult | SessionArchiveResult
 )
 
 
@@ -179,7 +177,7 @@ class Message[Payload: ToolCall | ToolResult](ProtocolModel):
     performs static checks only; receipt ACKs confer no business completion or authority.
     """
 
-    protocol_version: Literal[56]
+    protocol_version: Literal[57]
     _no_payload_error: ClassVar[str | None] = None
 
     message_id: MessageId

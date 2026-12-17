@@ -9,7 +9,6 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from psycopg.rows import kwargs_row
-from pydantic import BaseModel
 
 from app.domain.branches import flow_base_branch
 from app.domain.flow_policy import (
@@ -29,7 +28,6 @@ from app.domain.models import (
     FlowDelivery,
     FlowExecution,
     FlowState,
-    WorkspaceBinding,
 )
 from app.github import PullRequestMerge
 from app.persistence.activity import ActivityStore
@@ -164,9 +162,12 @@ class LockedFlow:
                 and self.flow.current_attempt_id == attempt_id)
 
 
-class FlowCheckout(BaseModel):
+@dataclass(frozen=True)
+class FlowCheckout:
     worker_id: str
-    binding: WorkspaceBinding
+    workspace: str
+    generation: int
+    repo: str
     installation_id: int | None
     base_branch: str
     base_sha: str | None
@@ -385,14 +386,13 @@ class FlowStore(Repository):
     def active_checkout(self, flow_id: int) -> FlowCheckout | None:
         """Pin the current Attempt and checkout for this short transaction."""
         return self._db.one(
-            "SELECT e.worker_id,f.current_attempt_id AS attempt_id,f.installation_id,f.base_branch,"
+            "SELECT e.worker_id,e.workspace,e.generation,f.repo,f.current_attempt_id AS attempt_id,"
+            " f.installation_id,f.base_branch,"
             " (SELECT COALESCE(j.result_payload #>> '{terminal,result,base_sha}',"
             "                  j.payload #>> '{workspace_init,base_sha}')"
             " FROM jobs j WHERE j.attempt_id=f.current_attempt_id AND j.kind='initial' AND j.state='done'"
             " AND j.assigned_worker_id=e.worker_id AND j.workspace=e.workspace AND j.generation=e.generation"
-            " ORDER BY j.id DESC LIMIT 1) AS base_sha,"
-            " jsonb_build_object('repository',f.repo,'flow_id',f.id,'workspace',e.workspace,"
-            " 'generation',e.generation) AS binding"
+            " ORDER BY j.id DESC LIMIT 1) AS base_sha"
             " FROM flows f JOIN flow_executions e ON e.flow_id=f.id"
             " WHERE f.id=%s AND NOT f.history_only AND f.archive_reason IS NULL"
             " AND e.released_at IS NULL FOR SHARE OF f,e", (flow_id,), model=FlowCheckout,

@@ -34,7 +34,8 @@ _COMMANDS: dict[str, tuple[type[FlowCommand], str]] = {
     "fork_flow": (
         ForkFlow,
         (
-            "Start an independent Flow from the original checkout using summarized conversation requirements. "
+            "Summarize requirements and start an independent Flow on the original base branch. "
+            "Use the recorded starting commit when available. "
             "Only the source Flow's current Attempt is available. Defaults to its latest message. "
             "Use through for an inclusive literal excerpt. If ambiguous, ask the user "
             "to choose, then replace through with through_item_id. A unique selection waits for creation and returns flow_id."

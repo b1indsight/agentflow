@@ -176,3 +176,8 @@ await mcp.call_tool("fork_flow", {"flow_id": 42, "through_item_id": "s1:50"})
 
 - **需求与验收。** 用户希望 fork 直接复用开工时的初始状态。沿用初始示例，`release` 从 A 前移到 B，源工作区又提交了 C。只要源会话可读、绑定仍有效，即使无法重新打开源工作区，新 Flow 也能从 A 初始化。新任务有独立的 Flow ID、Attempt ID、工作区、会话和交付记录。[端到端测试](../../tests/test_lossy_flow_fork.py)核对初始化参数和检出提交。
 - **接口与兼容。** [协议 v56](../operations/upgrade.md)让 Worker 在成功初始化时返回实际检出的 SHA，随既有初始化 Job 保存。fork 直接使用 [Flow 的起始分支和当前 Attempt 的初始化提交](../architecture/components.md#有损-fork-怎样复用推理和创建流程)。旧记录只有在回执和初始化参数都缺少 SHA 时才需要原工作区查询。无法确认时拒绝 fork，避免使用已前移的分支或工作区 HEAD。
+
+### [008] 允许从仅记录分支的 Attempt 创建 Flow
+
+- **需求与验收。** 用户确认工作流禁止起始分支前移。旧 Attempt 如果只记录 `release`，新 Flow 直接按 `release` 初始化。若已记录提交 A，仍固定到 A，取不到 A 时初始化失败。[端到端测试](../../tests/test_lossy_flow_fork.py)覆盖两种起点。
+- **接口与取舍。** 取代第 007 条的旧记录回查逻辑。[协议 v57](../operations/upgrade.md)移除 Worker 基线查询。[控制端](../../app/controler/workers/flow/fork.py)直接传递可选的 `base_sha`。没有 SHA 时，起点一致性依赖分支不前移，控制端不再额外验证。
