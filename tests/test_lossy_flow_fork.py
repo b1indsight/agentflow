@@ -101,6 +101,14 @@ async def test_fork_from_mcp_preserves_checkout_and_creates_once(
             _git("commit", "--allow-empty", "-m", "advance trunk", cwd=original)
             _git("push", "origin", "HEAD:trunk", cwd=original)
         _git("commit", "--allow-empty", "-m", "source work", cwd=original)
+        if legacy:
+            # The receipt digest does not cover the saved task. Its pin must not override trunk.
+            _git("push", "origin", "HEAD:refs/heads/unrelated", cwd=original)
+            other = await _required_stdout("workspace", "git", "rev-parse", "HEAD", cwd=original)
+            store.database.exec(
+                "UPDATE jobs SET payload=jsonb_set(payload,'{workspace_init,base_sha}',to_jsonb(%s::text))"
+                " WHERE id=%s", (other, initial.id),
+            )
         (original / "private.txt").write_text("local change")
 
         cutoff = matches["candidates"][1]["item_id"]

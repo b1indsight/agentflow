@@ -196,3 +196,7 @@ await mcp.call_tool("fork_flow", {"flow_id": 42, "through_item_id": "s1:50"})
 
 - 按用户要求，初始化协议、工作区、技能快照和迁移脚本共用 [VCS 提交类型](../../app/domain/vcs.py)。克隆、抓取和复用工作区时都通过 [VCS 检出校验](../../app/worker/workspace/vcs.py)核对固定提交。协议格式保持不变。
 - 修正第 010 条直接读取 SHA 的做法。[回归测试](../../tests/test_lossy_flow_fork.py)把回执中的 SHA 换成另一个真实提交，保留原摘要。运行 `uv run pytest --no-testmon tests/test_lossy_flow_fork.py -k pinned`，原实现仍会创建 Flow。复用已有回执校验后返回 `invalid_fork_baseline`，未创建新 Flow。旧回执缺少 SHA 时仍按第 008 条处理。
+
+### [012] 仅从已校验的回执继承起始提交
+
+用户确认移除初始化参数回退。回执摘要不覆盖任务参数，回执没有 SHA 时按原分支初始化。[回归测试](../../tests/test_lossy_flow_fork.py)在任务参数中写入另一分支的真实提交。运行 `uv run pytest --no-testmon tests/test_lossy_flow_fork.py -k branch-only`，修改前新 Flow 收到了该提交，修改后按原分支检出。

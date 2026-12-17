@@ -10,7 +10,7 @@ from typing import Any
 
 from psycopg.rows import kwargs_row
 
-from app.contracts.protocol.execution import Succeeded, WorkspaceInitResult, WorkspaceInitTask
+from app.contracts.protocol.execution import Succeeded, WorkspaceInitResult
 from app.contracts.receipts import decode_result_inbox
 from app.domain.branches import flow_base_branch
 from app.domain.flow_policy import (
@@ -92,7 +92,7 @@ class AttemptStore(Repository):
         )
 
     def initial_sha(self, attempt_id: int, execution: FlowExecution) -> str | None:
-        """Verify the receipt before taking its SHA or falling back to a legacy pin."""
+        """Only a verified initialization receipt can pin a fork's starting commit."""
         job = self._db.one(
             "SELECT * FROM jobs WHERE attempt_id=%s AND kind='initial' AND state='done'"
             " AND assigned_worker_id=%s AND workspace=%s AND generation=%s ORDER BY id DESC LIMIT 1",
@@ -106,9 +106,6 @@ class AttemptStore(Repository):
             job.result_payload, job_id=job.id, assignment_token=job.assignment_token, result_digest=job.result_digest,
         ).terminal
         if isinstance(terminal, Succeeded) and isinstance(terminal.result, WorkspaceInitResult):
-            task = (job.payload or {}).get("workspace_init")
-            if terminal.result.base_sha is None and task is not None:
-                return WorkspaceInitTask.model_validate(task).base_sha
             return terminal.result.base_sha
         raise ValueError("invalid initialization receipt")
 
