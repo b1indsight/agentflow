@@ -498,7 +498,33 @@ function environmentFields(text: string) {
   return fields.length ? fields : null;
 }
 
-/** Keep one Markdown document per mounted message; transport offsets count Unicode code points. */
+function PromptSection({
+  label,
+  stateKey,
+  ...markdown
+}: ComponentProps<typeof ActivityMarkdown> & {
+  label: string;
+  stateKey: string;
+}) {
+  const [expanded, setExpanded] = useReadingState(stateKey, 0);
+  return (
+    <>
+      <ActivityToggle
+        expanded={Boolean(expanded)}
+        onToggle={() => setExpanded(expanded ? 0 : 1)}
+      >
+        {label}
+      </ActivityToggle>
+      {Boolean(expanded) && (
+        <MessageDiff value={{ key: stateKey, tail: "" }}>
+          <ActivityMarkdown {...markdown} />
+        </MessageDiff>
+      )}
+    </>
+  );
+}
+
+/** Assemble pages before rendering Markdown; transport offsets count Unicode code points. */
 function MessageBody({
   entry,
   flowId,
@@ -547,10 +573,6 @@ function MessageBody({
     },
     [started, page.next, error, flowId, entry.key, entry.version],
   );
-  // Codex history can prepend one image wrapper per attachment to the prompt.
-  const start =
-    /^((?:<image name=\[Image #\d+\] path="[^"\n]*">\s*\[image\]\s*<\/image>\s*)*)<agentflow_context>\n<!\[CDATA\[\n/;
-  const end = "\n]]>\n</agentflow_context>";
   let context: string | null = null;
   let body = page.text;
   const workerMessage = entry.source === "worker" && entry.kind === "message";
@@ -560,19 +582,22 @@ function MessageBody({
       workerPrompt && page.next === null ? environmentFields(page.text) : null,
     [workerPrompt, page],
   );
-  if (workerPrompt) {
-    const opening = start.exec(body);
-    if (opening) {
-      const offset = opening[0].length;
-      const at = body.indexOf(end, offset);
-      if (at !== -1 || page.next !== null) {
-        context =
-          opening[1] +
-          body
-            .slice(offset, at === -1 ? undefined : at)
-            .replaceAll("]]]]><![CDATA[>", "]]>");
-        body = at === -1 ? "" : body.slice(at + end.length);
-      }
+  // Codex history can prepend one image wrapper per attachment to the prompt.
+  const imagePrefix =
+    /^(?:<image name=\[Image #\d+\] path="[^"\n]*">\s*\[image\]\s*<\/image>\s*)+/;
+  const attachments = workerPrompt ? (imagePrefix.exec(body)?.[0] ?? "") : "";
+  const prompt = workerPrompt ? body.slice(attachments.length) : "";
+  const start = "<agentflow_context>\n<![CDATA[\n";
+  const end = "\n]]>\n</agentflow_context>";
+  if (prompt.startsWith(start)) {
+    const at = prompt.indexOf(end, start.length);
+    if (at !== -1 || page.next !== null) {
+      context =
+        attachments +
+        prompt
+          .slice(start.length, at === -1 ? undefined : at)
+          .replaceAll("]]]]><![CDATA[>", "]]>");
+      body = at === -1 ? "" : prompt.slice(at + end.length);
     }
   }
   const onFileOpen =
@@ -580,10 +605,43 @@ function MessageBody({
       ? openFile
       : undefined;
   const partial = page.next !== null && !body.endsWith("\n");
-  const [expanded, setExpanded] = useReadingState(
-    `${flowId}-${entry.key}-${entry.version}-context`,
-    0,
-  );
+  const stateKey = `${flowId}-${entry.key}-${entry.version}`;
+  const [expanded, setExpanded] = useReadingState(`${stateKey}-context`, 0);
+  const taskHeading = "# Task\n";
+  if (prompt.startsWith(taskHeading)) {
+    // The task can quote the same heading. Wait for the final separator from build_initial_prompt.
+    if (page.next !== null)
+      return (
+        <div ref={root}>
+          {error ? (
+            <BodyReadError error={error} retry={() => setError("")} />
+          ) : (
+            <p role="status">正在读取正文…</p>
+          )}
+        </div>
+      );
+    const separator = "\n\n# VCS guidance\n";
+    const at = prompt.lastIndexOf(separator);
+    if (at !== -1)
+      return (
+        <div ref={root} className="initial-prompt">
+          <PromptSection
+            label="VCS guidance"
+            stateKey={`${stateKey}-vcs`}
+            text={prompt.slice(at + separator.length)}
+            url={entry.url}
+            onFileOpen={onFileOpen}
+          />
+          <PromptSection
+            label="Task"
+            stateKey={`${stateKey}-task`}
+            text={attachments + prompt.slice(taskHeading.length, at)}
+            url={entry.url}
+            onFileOpen={onFileOpen}
+          />
+        </div>
+      );
+  }
   if (workerMessage && entry.author === "developer" && page.next === null) {
     const snapshot = commandSnapshot(page.text);
     if (snapshot)
@@ -640,7 +698,7 @@ function MessageBody({
       {!fields && (!foldedRequest || Boolean(expanded)) && (
         <MessageDiff
           value={{
-            key: `${flowId}-${entry.key}-${entry.version}`,
+            key: stateKey,
             partialEnd: partial ? body.length : undefined,
             tail: partial ? body.slice(body.lastIndexOf("\n") + 1) : "",
           }}

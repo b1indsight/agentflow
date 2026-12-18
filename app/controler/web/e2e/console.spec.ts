@@ -4112,6 +4112,55 @@ test("Codex environment status expands into fields", async ({ page, ui }) => {
   await expect(row.getByText("unrestricted")).toBeVisible();
 });
 
+test("initial worker prompt folds VCS guidance before Task independently", async ({
+  page,
+  ui,
+}) => {
+  const prefix =
+    '<image name=[Image #1] path="/work/task.png">\n[image]\n</image>\n# Task\n检查 **分支**。\n\n# VCS guidance\n任务中的示例\n\n# VCS gui';
+  const tail = "dance\n保留已有工作，使用 `feature/test`。";
+  const item = workerMsg("initial-prompt", prefix, {
+    author: "user",
+    body_length: prefix.length + tail.length,
+  });
+  await mockActivity(page, [
+    item,
+    workerMsg("answer", "# Task\n回复正文\n\n# VCS guidance\n回复说明"),
+    workerMsg("ordinary", "# Task\n普通留言", { author: "user" }),
+  ]);
+  await mockContent(page, {
+    key: item.key,
+    version: item.version,
+    text: tail,
+    next_offset: null,
+    total: item.body_length,
+  });
+  await page.goto("/#flow/42/conversation");
+  const row = ui.article(item.key);
+  const guidance = within(row).button("VCS guidance");
+  const task = within(row).button("Task");
+  await expect(row.locator(".activity-toggle")).toHaveText([
+    "VCS guidance",
+    "Task",
+  ]);
+  await expect(guidance).toHaveAttribute("aria-expanded", "false");
+  await expect(task).toHaveAttribute("aria-expanded", "false");
+  await expect(row.locator(".markdown-body")).toHaveCount(0);
+  await expect(ui.article("answer")).toContainText("回复说明");
+  await expect(ui.article("ordinary")).toContainText("普通留言");
+  await task.press("Enter");
+  await expect(row.locator("strong")).toHaveText("分支");
+  await expect(row).toContainText("任务中的示例");
+  await expect(row).toContainText("[image]");
+  await expect(row).not.toContainText("feature/test");
+  await guidance.click();
+  await expect(row.locator("code")).toHaveText("feature/test");
+  await expect(row.locator("strong")).toBeVisible();
+  await task.click();
+  await expect(row).not.toContainText("任务中的示例");
+  await expect(row.locator("code")).toBeVisible();
+});
+
 test("paged revision context folds the current request with its history", async ({
   page,
   ui,
