@@ -608,8 +608,9 @@ function MessageBody({
   const stateKey = `${flowId}-${entry.key}-${entry.version}`;
   const [expanded, setExpanded] = useReadingState(`${stateKey}-context`, 0);
   const taskHeading = "# Task\n";
-  if (prompt.startsWith(taskHeading)) {
-    // The task can quote the same heading. Wait for the final separator from build_initial_prompt.
+  const guidanceHeading = "# VCS guidance\n";
+  const taskFirst = prompt.startsWith(taskHeading);
+  if (taskFirst || prompt.startsWith(guidanceHeading)) {
     if (page.next !== null)
       return (
         <div ref={root}>
@@ -620,27 +621,36 @@ function MessageBody({
           )}
         </div>
       );
-    const separator = "\n\n# VCS guidance\n";
-    const at = prompt.lastIndexOf(separator);
-    if (at !== -1)
+    // The task may quote either heading. Search from the guidance end in both formats.
+    const separator = "\n\n" + (taskFirst ? guidanceHeading : taskHeading);
+    const at = taskFirst
+      ? prompt.lastIndexOf(separator)
+      : prompt.indexOf(separator);
+    if (at !== -1) {
+      const first = prompt.slice(
+        taskFirst ? taskHeading.length : guidanceHeading.length,
+        at,
+      );
+      const second = prompt.slice(at + separator.length);
       return (
         <div ref={root} className="initial-prompt">
           <PromptSection
             label="VCS guidance"
             stateKey={`${stateKey}-vcs`}
-            text={prompt.slice(at + separator.length)}
+            text={taskFirst ? second : first}
             url={entry.url}
             onFileOpen={onFileOpen}
           />
           <PromptSection
             label="Task"
             stateKey={`${stateKey}-task`}
-            text={attachments + prompt.slice(taskHeading.length, at)}
+            text={attachments + (taskFirst ? first : second)}
             url={entry.url}
             onFileOpen={onFileOpen}
           />
         </div>
       );
+    }
   }
   if (workerMessage && entry.author === "developer" && page.next === null) {
     const snapshot = commandSnapshot(page.text);

@@ -487,7 +487,7 @@ async def test_initial_resumes_unfinished_work_with_new_credentials_after_25_hou
         init, secret, tool_caller=RecordingToolCaller(),
     )
     journal.assignment.task = coding
-    task_content = " \nDirect requirements.\n\nPreserve all input.\t\n "
+    task_content = " \nDirect requirements.\n\n# Task\nPreserve all input.\t\n "
     journal.assignment.task = journal.assignment.task.model_copy(update={
         "issue_number": None,
         "task_content": task_content,
@@ -500,8 +500,12 @@ async def test_initial_resumes_unfinished_work_with_new_credentials_after_25_hou
     assert isinstance(result, execution_rpc.CodingResult)
     assert len(agent.started) == len(agent.resumed) == 1
     assert agent.started[0][1] == (await pool.get(journal.load().workspace)).path
-    assert task_content in agent.started[0][0]
-    assert ".github/workflows/" in agent.started[0][0] and "Workflows write" in agent.resumed[0][1]
+    guidance, separator, task = agent.started[0][0].partition("\n\n# Task\n")
+    assert guidance.startswith("# VCS guidance\n")
+    assert "flow/issue-8" in guidance and ".github/workflows/" in guidance
+    assert "Return JSON" in guidance and "At milestones" in guidance
+    assert separator and task == task_content
+    assert "Workflows write" in agent.resumed[0][1]
     assert result.exit_code == 0 and result.delivery_receipt is not None
     assert journal.coding_vcs(1) is models.VcsKind.GIT and result.branch == "flow/issue-8"
     assert result.delivery_receipt is not None and len(deliveries) == 1
