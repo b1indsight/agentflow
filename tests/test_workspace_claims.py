@@ -10,23 +10,8 @@ import pytest
 
 from app.contracts.protocol.common import PROTOCOL_VERSION
 from app.contracts.protocol.execution import ExecutionStopped, Failed
+from app.domain import inference_models, models
 from app.domain.flow_policy import FlowEvent
-from app.domain.inference_models import (
-    LOCAL_BUB_WORKER_ID,
-    InferenceCapability,
-    InferenceMessage,
-    InferenceTask,
-)
-from app.domain.models import (
-    ArchiveReason,
-    CodingBackend,
-    DeliveryState,
-    FlowState,
-    Job,
-    JobKind,
-    JobState,
-    WorkspaceInventory,
-)
 from app.persistence.database import required
 from app.persistence.store import Store
 from tests.flow_fixtures import apply_flow_event, enqueue_job, sql_exec
@@ -37,45 +22,45 @@ def identity(name: str) -> str:
 
 
 def connect(store: Store, worker: str, limit: int = 2, epoch: str = "epoch", *,
-            allowed: list[CodingBackend] | None = None) -> None:
+            allowed: list[models.CodingBackend] | None = None) -> None:
     store.workers.worker_connected(
         worker, PROTOCOL_VERSION, epoch, workspace=identity(worker + ":default"), repo_workspace_limit=limit,
-        coding_agent=None if worker == LOCAL_BUB_WORKER_ID else "codex", allowed_coding_agents=allowed,
+        coding_agent=None if worker == inference_models.LOCAL_BUB_WORKER_ID else "codex", allowed_coding_agents=allowed,
     )
-    assert store.workers.report_workspace(worker, epoch, WorkspaceInventory(
+    assert store.workers.report_workspace(worker, epoch, models.WorkspaceInventory(
         workspace=identity(worker + ":default"), repository=None, generation=1, flow_id=None,
     ))
 
 
-def inventory(worker: str, index: int = 0, repo: str = "owner/repo", **changes) -> WorkspaceInventory:
-    return WorkspaceInventory.model_validate({
+def inventory(worker: str, index: int = 0, repo: str = "owner/repo", **changes) -> models.WorkspaceInventory:
+    return models.WorkspaceInventory.model_validate({
         "workspace": identity(f"{worker}:{repo}:{index}"), "repository": repo,
         "generation": 1, "flow_id": None, **changes,
     })
 
 
-def provision(store: Store, worker: str, index: int = 0, repo: str = "owner/repo", epoch: str = "epoch") -> WorkspaceInventory:
+def provision(store: Store, worker: str, index: int = 0, repo: str = "owner/repo", epoch: str = "epoch") -> models.WorkspaceInventory:
     item = inventory(worker, index, repo)
     assert store.workers.report_workspace(worker, epoch, item)
     return item
 
 
-def queued(store: Store, issue: int = 1, repo: str = "owner/repo") -> Job:
+def queued(store: Store, issue: int = 1, repo: str = "owner/repo") -> models.Job:
     flow = store.flows.create_flow(repo, issue, None)
-    return enqueue_job(store, flow.id, JobKind.INITIAL)
+    return enqueue_job(store, flow.id, models.JobKind.INITIAL)
 
 
-def claim(store: Store, worker: str = "a", token: str = "token", epoch: str = "epoch") -> Job:
+def claim(store: Store, worker: str = "a", token: str = "token", epoch: str = "epoch") -> models.Job:
     job = store.assignments.assign_job(worker, token, epoch)
     assert job is not None
     return job
 
 
-def finish(store: Store, job: Job) -> None:
+def finish(store: Store, job: models.Job) -> None:
     assert job.assigned_worker_id is not None and job.assignment_token is not None
     terminal = Failed(job_id=job.id, assignment_token=job.assignment_token, error="test outcome")
     assert store.assignments.record_assignment_result(job.id, job.assigned_worker_id, job.assignment_token, "epoch", terminal) == "pending"
-    assert store.jobs.complete_persisted_result(job.id, JobState.FAILED)
+    assert store.jobs.complete_persisted_result(job.id, models.JobState.FAILED)
 
 
 def test_demand_never_claims_without_registered_inventory(store: Store) -> None:
@@ -83,7 +68,7 @@ def test_demand_never_claims_without_registered_inventory(store: Store) -> None:
     job = queued(store)
     assert store.assignments.workspace_demand("a", "epoch") == ["owner/repo"]
     assert store.assignments.assign_job("a", "none", "epoch") is None
-    assert required(store.jobs.get_job(job.id)).state is JobState.QUEUED
+    assert required(store.jobs.get_job(job.id)).state is models.JobState.QUEUED
     assert store.flows.get_flow_execution(job.required_flow_id) is None
     item = provision(store, "a")
     assigned = claim(store)
@@ -101,7 +86,7 @@ def test_agent_capability_filters_provisioning_and_claims(store: Store) -> None:
     for worker, epoch in (("a", "new"), ("legacy", "epoch")):
         provision(store, worker, epoch=epoch)
     explicit = store.flows.create_flow("owner/repo", 1, None, coding_agent="amp")
-    enqueue_job(store, explicit.id, JobKind.INITIAL)
+    enqueue_job(store, explicit.id, models.JobKind.INITIAL)
     for worker, epoch in (("a", "new"), ("legacy", "epoch")):
         assert not store.assignments.workspace_demand(worker, epoch)
         assert store.assignments.assign_job(worker, "no-match", epoch) is None
@@ -203,7 +188,7 @@ def test_lowered_limit_retains_bound_work_without_filling_old_idle_slots(store: 
         queued(store, issue)
     first = claim(store)
     finish(store, first)
-    revision = enqueue_job(store, first.required_flow_id, JobKind.CODING)
+    revision = enqueue_job(store, first.required_flow_id, models.JobKind.CODING)
     connect(store, "a", 1, epoch="new")
     for item in items:
         if item.workspace == first.workspace:
@@ -218,11 +203,11 @@ def test_competing_claims_cannot_overlap_flow_or_workspace(store: Store) -> None
     for index in range(3):
         provision(store, "a", index)
     first = queued(store)
-    enqueue_job(store, first.required_flow_id, JobKind.CODING)
+    enqueue_job(store, first.required_flow_id, models.JobKind.CODING)
     second = queued(store, 2)
     barrier = Barrier(4)
 
-    def compete(index: int) -> Job | None:
+    def compete(index: int) -> models.Job | None:
         barrier.wait(timeout=5)
         return store.assignments.assign_job("a", f"token-{index}", "epoch")
 
@@ -242,7 +227,7 @@ def test_late_inventory_and_reconnect_cannot_erase_claim(store: Store) -> None:
     assert current.current_job_id == job.id
     assert not store.workers.report_workspace("a", "epoch", item.model_copy(update={"generation": 2}))
     finish(store, job)
-    revision = enqueue_job(store, job.required_flow_id, JobKind.CODING)
+    revision = enqueue_job(store, job.required_flow_id, models.JobKind.CODING)
     connect(store, "a", epoch="new")
     assert not store.workers.report_workspace("a", "epoch", item)
     assert store.assignments.assign_job("a", "new", "new") is None
@@ -276,7 +261,7 @@ def test_terminal_commit_reuses_binding_without_ack_and_preserves_drain(store: S
     item = provision(store, "a")
     queued(store)
     job = claim(store)
-    next_job = enqueue_job(store, job.required_flow_id, JobKind.CODING)
+    next_job = enqueue_job(store, job.required_flow_id, models.JobKind.CODING)
     assert store.assignments.assign_job("a", "too-soon", "epoch") is None
     finish(store, job)
     queued(store, 2)
@@ -321,7 +306,7 @@ def test_stop_and_terminal_replays_after_reuse_cannot_clear_successor(store: Sto
     intent = store.stops.pending_for_worker("a")[0]
     receipt = ExecutionStopped(**intent.fence().model_dump(), execution_nonce="stopped")
     assert store.stops.confirm("a", receipt, "epoch")
-    assert required(store.flows.get_flow(job.required_flow_id)).state is FlowState.ARCHIVED
+    assert required(store.flows.get_flow(job.required_flow_id)).state is models.FlowState.ARCHIVED
     queued(store, 2)
     successor = claim(store, token="successor")
     assert successor.generation == 2
@@ -372,8 +357,8 @@ def test_started_control_failure_retains_unknown_writer_claim(store: Store) -> N
     assert attempt is not None
     assert store.assignments.start_assignment(job.id, attempt, "a", "token", "epoch")
     store.jobs.record_control_result(job.id, Failed(job_id=job.id, assignment_token="token", error="lost"), "lost")
-    assert store.jobs.complete_persisted_result(job.id, JobState.FAILED)
-    enqueue_job(store, job.required_flow_id, JobKind.CODING)
+    assert store.jobs.complete_persisted_result(job.id, models.JobState.FAILED)
+    enqueue_job(store, job.required_flow_id, models.JobKind.CODING)
     assert not store.flows.release_flow_execution(job.required_flow_id)
     assert store.assignments.assign_job("a", "unsafe", "epoch") is None
     assert next(w for w in store.workers.list_workspaces("a") if w.workspace == job.workspace).current_job_id == job.id
@@ -397,7 +382,7 @@ def test_missing_or_wrong_workspace_rejects_every_assignment_api(store: Store, c
     assert not store.assignments.heartbeat_assignment(job.id, "a", "token", "epoch")
     assert not store.assignments.resume_assignment(job.id, "a", "token", "epoch")
     assert not store.assignments.authorize_dispatch(job.id, "a", "token", "epoch")
-    assert not store.assignments.finish_assignment(job.id, "a", "token", JobState.FAILED, "epoch")
+    assert not store.assignments.finish_assignment(job.id, "a", "token", models.JobState.FAILED, "epoch")
     assert store.assignments.record_assignment_result(
         job.id, "a", "token", "epoch", Failed(job_id=job.id, assignment_token="token", error="failure"),
     ) == "rejected"
@@ -405,21 +390,21 @@ def test_missing_or_wrong_workspace_rejects_every_assignment_api(store: Store, c
 
 def test_inference_is_one_default_lane_with_local_preference(store: Store) -> None:
     connect(store, "a", 3)
-    connect(store, LOCAL_BUB_WORKER_ID)
+    connect(store, inference_models.LOCAL_BUB_WORKER_ID)
     for i in range(3):
         provision(store, "a", i)
-    for worker in ("a", LOCAL_BUB_WORKER_ID):
-        assert store.workers.worker_ready(worker, "epoch", InferenceCapability(adapter_version="test"))
-    first = store.inference.enqueue_inference(InferenceTask(messages=[InferenceMessage(role="user", content="one")]))
+    for worker in ("a", inference_models.LOCAL_BUB_WORKER_ID):
+        assert store.workers.worker_ready(worker, "epoch", inference_models.InferenceCapability(adapter_version="test"))
+    first = store.inference.enqueue_inference(inference_models.InferenceTask(messages=[inference_models.InferenceMessage(role="user", content="one")]))
     assert store.assignments.assign_job("a", "remote", "epoch", slot="infer") is None
-    local = store.assignments.assign_job(LOCAL_BUB_WORKER_ID, "local", "epoch", slot="infer")
+    local = store.assignments.assign_job(inference_models.LOCAL_BUB_WORKER_ID, "local", "epoch", slot="infer")
     assert local is not None
-    assert local.id == first.id and local.workspace == identity(LOCAL_BUB_WORKER_ID + ":default")
-    store.inference.enqueue_inference(InferenceTask(messages=[InferenceMessage(role="user", content="two")]))
+    assert local.id == first.id and local.workspace == identity(inference_models.LOCAL_BUB_WORKER_ID + ":default")
+    store.inference.enqueue_inference(inference_models.InferenceTask(messages=[inference_models.InferenceMessage(role="user", content="two")]))
     remote = store.assignments.assign_job("a", "remote", "epoch", slot="infer")
     assert remote is not None
     assert remote.workspace == identity("a:default")
-    store.inference.enqueue_inference(InferenceTask(messages=[InferenceMessage(role="user", content="three")]))
+    store.inference.enqueue_inference(inference_models.InferenceTask(messages=[inference_models.InferenceMessage(role="user", content="three")]))
     assert store.assignments.assign_job("a", "extra", "epoch", slot="infer") is None
 
 
@@ -430,18 +415,18 @@ def test_claim_eligibility_matches_the_domain_dispatch_rules(store: Store) -> No
     # storable Flow stage and delivery state and compare the claimed set with the domain.
     connect(store, "a", limit=1)
     # Each stage is reached from a freshly queued Flow through legal events; True archives the round.
-    stages: list[tuple[ArchiveReason | None, tuple[FlowEvent, ...], bool]] = [
+    stages: list[tuple[models.ArchiveReason | None, tuple[FlowEvent, ...], bool]] = [
         (None, (), False),
         (None, (FlowEvent.JOB_CLAIMED,), False),
         (None, (FlowEvent.DELIVERY_APPLIED,), False),
         (None, (FlowEvent.RESULT_FAILED,), False),
-        (ArchiveReason.ABANDONED, (FlowEvent.FINALIZATION_REQUESTED, FlowEvent.EXECUTION_UNCERTAIN), False),
-        (ArchiveReason.ABANDONED, (FlowEvent.FINALIZATION_REQUESTED,), False),
-        (ArchiveReason.ABANDONED, (FlowEvent.FINALIZATION_REQUESTED,), True),
+        (models.ArchiveReason.ABANDONED, (FlowEvent.FINALIZATION_REQUESTED, FlowEvent.EXECUTION_UNCERTAIN), False),
+        (models.ArchiveReason.ABANDONED, (FlowEvent.FINALIZATION_REQUESTED,), False),
+        (models.ArchiveReason.ABANDONED, (FlowEvent.FINALIZATION_REQUESTED,), True),
     ]
-    kinds = (JobKind.INITIAL, JobKind.CODING, JobKind.ARCHIVE)
+    kinds = (models.JobKind.INITIAL, models.JobKind.CODING, models.JobKind.ARCHIVE)
     expected: set[int] = set()
-    for index, ((reason, events, archive), delivery_state, kind) in enumerate(product(stages, DeliveryState, kinds)):
+    for index, ((reason, events, archive), delivery_state, kind) in enumerate(product(stages, models.DeliveryState, kinds)):
         repo = f"owner/repo-{index}"
         slot = provision(store, "a", 0, repo)
         flow = store.flows.create_flow(repo, 1, None)
@@ -462,7 +447,7 @@ def test_claim_eligibility_matches_the_domain_dispatch_rules(store: Store) -> No
         )
         flow = required(store.flows.get_flow(flow.id))
         # An old queued archive must remain unclaimable even on a merged, finalizing Flow.
-        if kind is JobKind.ARCHIVE:
+        if kind is models.JobKind.ARCHIVE:
             assert not flow.accepts(kind) and not job.uses_workspace
         if flow.accepts(kind) and not delivery.supersedes(kind):
             expected.add(job.id)
@@ -472,5 +457,5 @@ def test_claim_eligibility_matches_the_domain_dispatch_rules(store: Store) -> No
         claimed.add(assigned.id)
 
     # Every storable stage was really built, including the archived and concluded ones.
-    assert {flow.state for flow in store.flows.list_flows()} == set(FlowState)
+    assert {flow.state for flow in store.flows.list_flows()} == set(models.FlowState)
     assert expected and claimed == expected

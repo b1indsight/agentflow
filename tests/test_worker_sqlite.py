@@ -11,7 +11,7 @@ from app.worker.runtime import WorkerRootLock
 from app.worker.state.database import ExecutionStateError, FileLinks, KeyValue, transaction
 from app.worker.state.execution import ExecutionState
 from scripts.migrate_worker_storage import migrate
-from tests.test_worker_session import _assignment
+from tests.wire import assignment_args
 from tests.worker_storage import prepare_workspace
 
 
@@ -114,7 +114,7 @@ def test_legacy_inventory_conflicts_prevent_publication(tmp_path: Path, conflict
 def test_upgrade_only_retires_acknowledged_v42_receipts(tmp_path, kind, acknowledged):
     # The old worker retained its last result even after the controller archived the Flow.
     state = ExecutionState(tmp_path, 3)
-    assignment = _assignment()
+    assignment = assignment_args()
     state.record_received(assignment)
     receipt = {"type": "succeeded", "job_id": assignment.job_id, "assignment_token": assignment.assignment_token,
                "result": {"kind": kind, "session_id": "s", "last_message": "done", "exit_code": 0}}
@@ -134,7 +134,7 @@ def test_upgrade_only_retires_acknowledged_v42_receipts(tmp_path, kind, acknowle
     assert record.terminal is None and record.acknowledged_terminal == receipt and record.result_digest == digest
     with pytest.raises(ExecutionStateError, match="settled assignment"):
         state.record_received(assignment)
-    assert state.record_received(_assignment(job_id=6)).job_id == 6
+    assert state.record_received(assignment_args(job_id=6)).job_id == 6
 
 
 def test_migrate_finished_archive_preserves_its_original_receipt(tmp_path: Path) -> None:

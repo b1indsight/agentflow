@@ -8,12 +8,8 @@ from pydantic import ValidationError
 
 from app.communication.gateway import Gateway
 from app.contracts.files import MAX_FILE_BYTES, FileFailure
+from app.contracts.protocol import messages
 from app.contracts.protocol.common import call_header, message_header, result_header
-from app.contracts.protocol.messages import (
-    WorkerMessage,
-    parse_server_message,
-    parse_worker_message,
-)
 from app.contracts.protocol.queries import FileRegister, FileResult
 from app.controler.workers.files import FileService
 from app.persistence.database import Database
@@ -33,14 +29,14 @@ def files(store, peers):
 
 
 async def request_from(socket):
-    message = parse_server_message(await asyncio.wait_for(socket.sent.get(), 1))
+    message = messages.parse_server_message(await asyncio.wait_for(socket.sent.get(), 1))
     return message.payload[0]
 
 
 async def answer(socket, request, *, epoch="epoch", content=b"", payload=None):
     response = FileResult(**result_header(request.message_id), method="worker.file_read",
                           content_base64=payload if payload is not None else base64.b64encode(content).decode())
-    await socket.incoming.put(WorkerMessage(**message_header(epoch), control=None,
+    await socket.incoming.put(messages.WorkerMessage(**message_header(epoch), control=None,
                                             payload=[response]).model_dump_json())
 
 
@@ -131,8 +127,8 @@ async def test_file_queries_have_per_worker_backpressure(files, peers, history_c
 
 def test_file_protocol_rejects_paths_and_old_versions():
     call = FileRegister(**call_header(), method="server.file_register", file_id=uuid4().hex)
-    message = WorkerMessage(**message_header("epoch"), control=None, payload=[call])
-    assert parse_worker_message(message.model_dump_json()) == message
+    message = messages.WorkerMessage(**message_header("epoch"), control=None, payload=[call])
+    assert messages.parse_worker_message(message.model_dump_json()) == message
     payload = call.model_dump()
     with pytest.raises(ValidationError):
         FileRegister.model_validate({**payload, "path": "/private/path"})
@@ -140,4 +136,4 @@ def test_file_protocol_rejects_paths_and_old_versions():
         FileRegister.model_validate({**payload, "file_id": "../../private/path"})
     for version in (15, 16, 17, 24):
         with pytest.raises(ValidationError):
-            parse_worker_message(json.dumps({**message.model_dump(), "protocol_version": version}))
+            messages.parse_worker_message(json.dumps({**message.model_dump(), "protocol_version": version}))

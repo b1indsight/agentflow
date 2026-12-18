@@ -35,7 +35,6 @@ def test_single_session_query_validates_before_reading(tmp_path, monkeypatch):
         reader.read_history(second_query)
 
 
-@pytest.mark.asyncio
 async def test_control_owns_session_order_attribution_and_tail(store, completed_open_initial, tmp_path, monkeypatch):
     first_path = rollout(tmp_path, [message("user", "one")])
     second_path = first_path.with_name(first_path.name.replace(SESSION, OTHER))

@@ -13,23 +13,8 @@ import httpx
 from githubkit import AppAuthStrategy, GitHub
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
+from app import github
 from app.controler.config import ServerSettings
-from app.github import (
-    Batch,
-    GitHubApp,
-    GitHubError,
-    GitHubErrorKind,
-    Installation,
-    Issue,
-    PullRequest,
-    PushCapability,
-    RemoteFeedback,
-    RemoteRef,
-    Repository,
-    ReviewComment,
-    ReviewThread,
-    ReviewThreads,
-)
 from app.github import repositories as repo_api
 from tests.review_memory import review_context
 
@@ -37,28 +22,28 @@ if TYPE_CHECKING:
     from githubkit_schemas.latest.models import DiffEntry, PullRequestReviewComment
 
 # Mixed control/SDK cases call the particular native operation explicitly.
-NATIVE_ISSUE_COMMENT = Issue.comment
-NATIVE_ISSUE_FIND_COMMENT = Issue.find_comment
-NATIVE_ISSUE_ADD_LABEL = Issue.add_label
-NATIVE_ISSUE_FETCH_LABELS = Issue.fetch_labels
+NATIVE_ISSUE_COMMENT = github.Issue.comment
+NATIVE_ISSUE_FIND_COMMENT = github.Issue.find_comment
+NATIVE_ISSUE_ADD_LABEL = github.Issue.add_label
+NATIVE_ISSUE_FETCH_LABELS = github.Issue.fetch_labels
 NATIVE_FETCH_REF = repo_api.fetch_ref
-NATIVE_PULL_REQUEST_REFETCH = PullRequest.refetch
-NATIVE_THREAD_REFETCH = ReviewThread.refetch
+NATIVE_PULL_REQUEST_REFETCH = github.PullRequest.refetch
+NATIVE_THREAD_REFETCH = github.ReviewThread.refetch
 
 
-class RecordingGitHub(GitHubApp):
+class RecordingGitHub(github.GitHubApp):
     """Mutable remote state shared by explicitly installed recording resource methods."""
 
     model_config = ConfigDict(frozen=False, extra="allow")
     app_id: int = 1
     comments: list[str] = Field(default_factory=list)
     comment_bodies: list[str] = Field(default_factory=list)
-    pull_request: PullRequest | None = None
+    pull_request: github.PullRequest | None = None
     opened: list[str] = Field(default_factory=list)
     review_requests: list[list[str]] = Field(default_factory=list)
     labels: list[list[str]] = Field(default_factory=list)
     refs: dict[str, str] | None = None
-    threads: list[ReviewThread] = Field(default_factory=list)
+    threads: list[github.ReviewThread] = Field(default_factory=list)
     thread_replies: list[str] = Field(default_factory=list)
     resource_calls: list[dict[str, Any]] = Field(default_factory=list)
 
@@ -68,7 +53,7 @@ class RecordingGitHub(GitHubApp):
         self._sdk = GitHub(AppAuthStrategy(1, "unused-test-key"))
 
 
-def record_call(repo: Repository, operation: str, **identity: Any) -> RecordingGitHub:
+def record_call(repo: github.Repository, operation: str, **identity: Any) -> RecordingGitHub:
     """Record the actual bound identity; explicitly selected tests require recording state."""
     state = repo.installation.app
     assert isinstance(state, RecordingGitHub), "recording_resources requires RecordingGitHub"
@@ -79,15 +64,15 @@ def record_call(repo: Repository, operation: str, **identity: Any) -> RecordingG
     return state
 
 
-async def record_fetch_repository(installation: Installation, full_name: str) -> Repository:
-    repo = Repository(installation, full_name, default_branch="trunk", archived=False)
+async def record_fetch_repository(installation: github.Installation, full_name: str) -> github.Repository:
+    repo = github.Repository(installation, full_name, default_branch="trunk", archived=False)
     record_call(repo, "fetch_repository")
     return repo
 
 
-async def record_create_push_capability(installation: Installation, full_name: str) -> PushCapability:
-    record_call(Repository(installation, full_name), "create_push_capability")
-    return PushCapability(
+async def record_create_push_capability(installation: github.Installation, full_name: str) -> github.PushCapability:
+    record_call(github.Repository(installation, full_name), "create_push_capability")
+    return github.PushCapability(
         token=SecretStr("push-token"), repository=full_name,
         expires_at=datetime.now(UTC) + timedelta(minutes=10),
         bot_login=installation.app.bot_login, bot_user_id=7654321,
@@ -95,17 +80,17 @@ async def record_create_push_capability(installation: Installation, full_name: s
 
 
 async def record_fetch_ref(
-    installation: Installation, full_name: str, branch: str, *, retry_transient: bool = False,
-) -> RemoteRef:
-    state = record_call(Repository(installation, full_name), "fetch_ref")
+    installation: github.Installation, full_name: str, branch: str, *, retry_transient: bool = False,
+) -> github.RemoteRef:
+    state = record_call(github.Repository(installation, full_name), "fetch_ref")
     if state.refs is not None:
         if branch not in state.refs:
-            raise GitHubError(GitHubErrorKind.NOT_FOUND, "get_ref", status_code=404)
-        return RemoteRef(branch=branch, sha=state.refs[branch])
-    return RemoteRef(branch=branch, sha="abc123")
+            raise github.GitHubError(github.GitHubErrorKind.NOT_FOUND, "get_ref", status_code=404)
+        return github.RemoteRef(branch=branch, sha=state.refs[branch])
+    return github.RemoteRef(branch=branch, sha="abc123")
 
 
-class RecordingRepository(Repository):
+class RecordingRepository(github.Repository):
     """Repository operations with production signatures and real parent identities."""
 
     async def compare_commits(self, base: str, head: str) -> bool:
@@ -113,28 +98,28 @@ class RecordingRepository(Repository):
         return True
 
 
-async def record_find_pull_request_by_head(repo: Repository, branch: str) -> PullRequest | None:
+async def record_find_pull_request_by_head(repo: github.Repository, branch: str) -> github.PullRequest | None:
     state = record_call(repo, "find_pull_request_by_head")
     if state.pull_request is None:
         return None
-    return PullRequest(repo, **state.pull_request.model_dump(exclude_unset=True))
+    return github.PullRequest(repo, **state.pull_request.model_dump(exclude_unset=True))
 
 
-async def record_open_pull_request(repo: Repository, head: str, base: str, title: str, body: str) -> PullRequest:
+async def record_open_pull_request(repo: github.Repository, head: str, base: str, title: str, body: str) -> github.PullRequest:
     state = record_call(repo, "open_pull_request")
     state.opened.append(head)
-    state.pull_request = PullRequest(
+    state.pull_request = github.PullRequest(
         repo, number=17, state="open", head_branch=head, head_sha="abc123", base_branch=base,
     )
     return state.pull_request
 
 
-class RecordingIssue(Issue):
+class RecordingIssue(github.Issue):
     """Issue reads and the comment/label operations shared with pull requests."""
 
-    async def refetch(self) -> Issue:
+    async def refetch(self) -> github.Issue:
         record_call(self.repository, "fetch_issue", number=self.number)
-        return Issue(self.repository, self.number, title="Real issue", body="Real body", state="open")
+        return github.Issue(self.repository, self.number, title="Real issue", body="Real body", state="open")
 
     async def comment(self, body: str) -> int:
         state = record_call(self.repository, "comment", number=self.number)
@@ -160,22 +145,22 @@ class RecordingIssue(Issue):
         state.labels.append([item for item in await self.fetch_labels()
                              if item.casefold() != label.casefold()])
 
-    async def fetch_comments(self, *, cursor: str | None = None, limit: int = 50) -> Batch[RemoteFeedback]:
+    async def fetch_comments(self, *, cursor: str | None = None, limit: int = 50) -> github.Batch[github.RemoteFeedback]:
         record_call(self.repository, "list_issue_comments_page", number=self.number)
-        return Batch[RemoteFeedback]()
+        return github.Batch[github.RemoteFeedback]()
 
 
-class RecordingPullRequest(PullRequest):
+class RecordingPullRequest(github.PullRequest):
     """PR observations and writes; ordinary Issue endpoints are installed separately."""
 
-    async def refetch(self) -> PullRequest:
+    async def refetch(self) -> github.PullRequest:
         state = record_call(self.repository, "fetch_pull_request", number=self.number)
         pr = review_context().pull_request
         assert pr is not None
         details = pr.model_dump(exclude_unset=True)
         if state.pull_request is not None:
             details.update(state.pull_request.model_dump(exclude_unset=True))
-        return PullRequest(self.repository, **(details | {
+        return github.PullRequest(self.repository, **(details | {
             "number": self.number, "repo": self.repository.full_name,
         }))
 
@@ -187,13 +172,13 @@ class RecordingPullRequest(PullRequest):
         state = record_call(self.repository, "request_reviewers", number=self.number)
         state.review_requests.append(reviewers)
 
-    async def fetch_comments(self, *, cursor: str | None = None, limit: int = 50) -> Batch[RemoteFeedback]:
+    async def fetch_comments(self, *, cursor: str | None = None, limit: int = 50) -> github.Batch[github.RemoteFeedback]:
         record_call(self.repository, "list_pr_comments_page", number=self.number)
-        return Batch[RemoteFeedback]()
+        return github.Batch[github.RemoteFeedback]()
 
-    async def fetch_reviews(self, *, cursor: str | None = None, limit: int = 50) -> Batch[RemoteFeedback]:
+    async def fetch_reviews(self, *, cursor: str | None = None, limit: int = 50) -> github.Batch[github.RemoteFeedback]:
         record_call(self.repository, "fetch_reviews", number=self.number)
-        return Batch[RemoteFeedback]()
+        return github.Batch[github.RemoteFeedback]()
 
     async def list_files(self) -> AsyncIterator[DiffEntry]:
         record_call(self.repository, "list_files", number=self.number)
@@ -208,41 +193,41 @@ class RecordingPullRequest(PullRequest):
             yield item
 
 
-async def record_list_review_threads(pr: PullRequest) -> ReviewThreads:
+async def record_list_review_threads(pr: github.PullRequest) -> github.ReviewThreads:
     state = record_call(pr.repository, "list_review_threads", number=pr.number)
-    return ReviewThreads(
+    return github.ReviewThreads(
         repo=pr.repository.full_name, pr_number=pr.number, fetched_at=datetime.now(UTC),
-        threads=tuple(ReviewThread(pr, **thread.model_dump(exclude_unset=True))
+        threads=tuple(github.ReviewThread(pr, **thread.model_dump(exclude_unset=True))
                       for thread in state.threads),
     )
 
 
-async def record_fetch_threads(pr: PullRequest, *, cursor: str | None = None, limit: int = 100) -> Batch[ReviewThread]:
+async def record_fetch_threads(pr: github.PullRequest, *, cursor: str | None = None, limit: int = 100) -> github.Batch[github.ReviewThread]:
     state = record_call(pr.repository, "fetch_threads", number=pr.number)
-    return Batch[ReviewThread](items=tuple(state.threads))
+    return github.Batch[github.ReviewThread](items=tuple(state.threads))
 
 
-class RecordingReviewThread(ReviewThread):
+class RecordingReviewThread(github.ReviewThread):
     """Thread observations and confirmed writes without extra identity lookups."""
 
-    async def fetch_comments(self, *, cursor: str | None = None, limit: int = 20) -> Batch[ReviewComment]:
+    async def fetch_comments(self, *, cursor: str | None = None, limit: int = 20) -> github.Batch[github.ReviewComment]:
         record_call(self.pull_request.repository, "fetch_thread_comments", number=self.pull_request.number,
                     thread_id=self.thread_id)
-        return Batch[ReviewComment]()
+        return github.Batch[github.ReviewComment]()
 
-    async def refetch(self) -> ReviewThread:
+    async def refetch(self) -> github.ReviewThread:
         pr = self.pull_request
         state = record_call(pr.repository, "fetch_review_thread", number=pr.number,
                             thread_id=self.thread_id)
         observed = next((thread for thread in state.threads
                          if thread.thread_id == self.thread_id), None)
         if observed is None:
-            return ReviewThread(
+            return github.ReviewThread(
                 pr, self.thread_id, root_comment_id=self.root_comment_id,
-                comments=Batch[ReviewComment](), complete=False, fetched_at=datetime.now(UTC),
+                comments=github.Batch[github.ReviewComment](), complete=False, fetched_at=datetime.now(UTC),
                 limitations=("thread:missing-node",),
             )
-        return ReviewThread(
+        return github.ReviewThread(
             pr, self.thread_id, root_comment_id=self.root_comment_id,
             **(observed.model_dump(exclude={"thread_id"}, exclude_unset=True) | {
                 "fetched_at": datetime.now(UTC), "limitations": (),
@@ -271,7 +256,7 @@ class RecordingReviewThread(ReviewThread):
                     thread_id=self.thread_id)
         return False
 
-    async def resolve(self) -> ReviewThread:
+    async def resolve(self) -> github.ReviewThread:
         pr = self.pull_request
         state = record_call(pr.repository, "resolve_review_thread", number=pr.number,
                             thread_id=self.thread_id)
@@ -292,6 +277,13 @@ class AsyncEndpoint:
         return self.result
 
 
+def rest_client(**resources: dict[str, Any]) -> SimpleNamespace:
+    """Expose only the GitHubKit REST methods scripted by the caller."""
+    return SimpleNamespace(rest=SimpleNamespace(**{
+        name: SimpleNamespace(**methods) for name, methods in resources.items()
+    }))
+
+
 def response(data: Any) -> SimpleNamespace:
     return SimpleNamespace(parsed_data=data)
 
@@ -306,20 +298,18 @@ def github_settings(tmp_path: Path) -> ServerSettings:
 
 
 def install_client(monkeypatch: Any, factory: Any) -> None:
-    def client(installation: Installation, *, auto_retry: bool = True) -> Any:
+    def client(installation: github.Installation, *, auto_retry: bool = True) -> Any:
         return factory(installation.installation_id, auto_retry=auto_retry)
-    monkeypatch.setattr(Installation, "_client", client)
+    monkeypatch.setattr(github.Installation, "_client", client)
 
 
 def app_client(monkeypatch: Any, factory: Any) -> None:
-    monkeypatch.setattr(GitHubApp, "_client", lambda self, **kwargs: factory(**kwargs))
+    monkeypatch.setattr(github.GitHubApp, "_client", lambda self, **kwargs: factory(**kwargs))
 
 
 def patch_bot_app(monkeypatch: Any, *, slug: str = "agentflow-bot", app_id: int = 123) -> AsyncEndpoint:
     get_app = AsyncEndpoint(response(SimpleNamespace(id=app_id, slug=slug)))
-    app_client(monkeypatch, lambda **kwargs: SimpleNamespace(
-        rest=SimpleNamespace(apps=SimpleNamespace(async_get_authenticated=get_app)),
-    ))
+    app_client(monkeypatch, lambda **kwargs: rest_client(apps={"async_get_authenticated": get_app}))
     return get_app
 
 

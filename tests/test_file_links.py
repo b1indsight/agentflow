@@ -25,7 +25,8 @@ from app.worker.runtime import WorkerRuntime
 from app.worker.state.database import FileLinks
 from app.worker.transport.state import WorkerStateCallbacks
 from tests.access import AccessIssuer
-from tests.test_remote_e2e import QueueConnection, QueueSocket, remote_connection
+from tests.fakes import QueueConnection, QueueSocket
+from tests.test_remote_e2e import remote_connection
 from tests.test_remote_e2e import remote_flow as remote_flow  # noqa: PLC0414
 from tests.test_workspace_dispatch import wait_until
 from tests.worker_fixtures import run_worker

@@ -36,14 +36,12 @@ def commit_and_push(cwd: Path, message: str, *, add: tuple[str, ...] = (), branc
     _git("push", "origin", branch, cwd=cwd)
 
 
-def managed_seed(tmp_path: Path) -> tuple[Path, Path]:
-    seed, remote = _git_fixture(tmp_path)
+def managed_seed(tmp_path: Path, branch: str = "main") -> tuple[Path, Path]:
+    seed, remote = _git_fixture(tmp_path, branch)
     root = tmp_path / "worker"
     target = root / "repos/owner/repo"
     target.parent.mkdir(parents=True)
     shutil.move(seed, target)
-    (target / ".gitignore").write_text(".venv/\nbuild/\n")
-    commit_and_push(target, "ignore caches", add=(".gitignore",))
     return root, remote
 
 
@@ -68,13 +66,13 @@ async def test_workspace_diff_includes_context_without_pairing_separate_edits(tm
     path.write_text("".join(lines))
     _git("add", "numbers", cwd=repo)
     _git("commit", "-m", "add numbers", cwd=repo)
-    baseline = await asyncio.to_thread(subprocess.check_output, ["git", "rev-parse", "HEAD"], cwd=repo, text=True)
+    baseline = _git("rev-parse", "HEAD", cwd=repo)
     lines[75] = "replacement\n"
     del lines[30]
     lines.insert(20, "inserted\n")
     path.write_text("".join(lines))
 
-    counts, patch = await workspace_diff(repo, baseline.strip())
+    counts, patch = await workspace_diff(repo, baseline)
 
     assert counts.model_dump() == {"added": 1, "deleted": 1, "modified": 1}
     headers = [line.split(b" @@")[0] for line in patch.splitlines() if line.startswith(b"@@ ")]
@@ -88,7 +86,7 @@ async def test_workspace_diff_includes_context_without_pairing_separate_edits(tm
 async def test_previous_diff_excludes_earlier_commits_and_reads_live_edits(tmp_path, backend):
     # jj commit leaves an empty working change above the latest committed edit.
     repo, _ = _git_fixture(tmp_path)
-    base = (await asyncio.to_thread(subprocess.check_output, ["git", "rev-parse", "HEAD"], cwd=repo, text=True)).strip()
+    base = _git("rev-parse", "HEAD", cwd=repo)
     (repo / "earlier").write_text("earlier\n")
     _git("add", ".", cwd=repo)
     _git("commit", "-m", "earlier edit", cwd=repo)
@@ -178,76 +176,53 @@ async def test_workspace_git_commits_use_bot_and_preserve_original_coauthor(
     pre_commit.chmod(0o700)
     _git("config", "core.hooksPath", str(hooks), cwd=repo)
     before_global = global_config.read_bytes()
-    before_head = await asyncio.to_thread(subprocess.check_output,
-                                          ["git", "rev-parse", "HEAD"], cwd=repo)
+    before_head = _git("rev-parse", "HEAD", cwd=repo)
 
     for _ in range(2):
         await workspace.configure_git_identity("example-app[bot]", 7654321)
-    assert await asyncio.to_thread(subprocess.check_output,
-                                    ["git", "rev-parse", "HEAD"], cwd=repo) == before_head
+    assert _git("rev-parse", "HEAD", cwd=repo) == before_head
     _git("commit", "--allow-empty", "-m", "Bot change", "-m",
          "Co-authored-by: Amp <amp@ampcode.com>\n"
          "Co-authored-by: Original Person <original@example.test>", cwd=repo)
-    commit = await asyncio.to_thread(subprocess.check_output,
-        ["git", "log", "-1", "--format=%an <%ae>%n%cn <%ce>%n%B"], cwd=repo, text=True,
-    )
+    commit = _git("log", "-1", "--format=%an <%ae>%n%cn <%ce>%n%B", cwd=repo)
     bot = "example-app[bot] <7654321+example-app[bot]@users.noreply.github.com>"
     assert commit.splitlines()[:2] == [bot, bot]
     assert commit.count("Co-authored-by: Original Person <original@example.test>") == 1
     assert "Co-authored-by: Amp <amp@ampcode.com>" in commit and "Original-hook: ran" in commit
-    _git("commit", "--allow-empty", "-m", "No supplied trailer", cwd=repo)
-    message = await asyncio.to_thread(subprocess.check_output,
-                                      ["git", "log", "-1", "--format=%B"], cwd=repo, text=True)
-    assert message.count("Co-authored-by: Original Person <original@example.test>") == 1
     editor = tmp_path / "editor"
     editor.write_text('#!/bin/sh\nprintf "Editor change\\n" > "$1"\n')
     editor.chmod(0o700)
     monkeypatch.setenv("GIT_EDITOR", str(editor))
-    _git("commit", "--allow-empty", cwd=repo)
-    message = await asyncio.to_thread(subprocess.check_output,
-        ["git", "log", "-1", "--format=%B"], cwd=repo, text=True,
-    )
-    assert message.count("Co-authored-by: Original Person <original@example.test>") == 1
+    for args in [("-m", "No supplied trailer"), ()]:
+        _git("commit", "--allow-empty", *args, cwd=repo)
+        message = _git("log", "-1", "--format=%B", cwd=repo)
+        assert message.count("Co-authored-by: Original Person <original@example.test>") == 1
     (repo / "reject-commit").touch()
-    rejected = await asyncio.to_thread(subprocess.run,
-        ["git", "commit", "--allow-empty", "-m", "Rejected"], cwd=repo,
-        capture_output=True, check=False,
-    )
-    assert rejected.returncode != 0
+
+    def reject_commit(*args):
+        with pytest.raises(subprocess.CalledProcessError) as caught:
+            _git("commit", "--allow-empty", "-m", "Rejected", *args, cwd=repo)
+        return caught.value.stderr
+
+    reject_commit()
     assert global_config.read_bytes() == before_global
     for other in (seed, *[(await pool.get(b)).path for b in bindings if b != binding]):
-        assert (await asyncio.to_thread(subprocess.check_output,
-            ["git", "config", "user.name"], cwd=other, text=True,
-        )).strip() == "Original Person"
+        assert _git("config", "user.name", cwd=other) == "Original Person"
 
     # Later preparation must not reset identity: the commit hook rejects drift instead.
     (repo / "reject-commit").unlink()
-    before_commit = await asyncio.to_thread(subprocess.check_output,
-                                           ["git", "rev-parse", "HEAD"], cwd=repo)
+    before_commit = _git("rev-parse", "HEAD", cwd=repo)
     for key, value in (("author.name", "Changed Author"),
                        ("committer.email", "changed@example.test")):
-        previous = (await asyncio.to_thread(subprocess.check_output,
-                                            ["git", "config", key], cwd=repo, text=True)).strip()
+        previous = _git("config", key, cwd=repo)
         _git("config", "--worktree", key, value, cwd=repo)
         await workspace.configure_git_identity("example-app[bot]", 7654321)
-        rejected = await asyncio.to_thread(subprocess.run,
-            ["git", "commit", "--allow-empty", "-m", "Wrong identity"],
-            cwd=repo, capture_output=True, text=True, check=False,
-        )
-        assert rejected.returncode != 0 and "identity" in rejected.stderr
-        assert (await asyncio.to_thread(subprocess.check_output,
-                                        ["git", "config", key], cwd=repo, text=True)).strip() == value
-        assert await asyncio.to_thread(subprocess.check_output,
-                                       ["git", "rev-parse", "HEAD"], cwd=repo) == before_commit
+        assert "identity" in reject_commit()
+        assert _git("config", key, cwd=repo) == value
+        assert _git("rev-parse", "HEAD", cwd=repo) == before_commit
         _git("config", "--worktree", key, previous, cwd=repo)
-    rejected = await asyncio.to_thread(subprocess.run,
-        ["git", "commit", "--allow-empty", "-m", "Explicit author",
-         "--author", "Someone Else <someone@example.test>"],
-        cwd=repo, capture_output=True, text=True, check=False,
-    )
-    assert rejected.returncode != 0 and "identity" in rejected.stderr
-    assert await asyncio.to_thread(subprocess.check_output,
-                                   ["git", "rev-parse", "HEAD"], cwd=repo) == before_commit
+    assert "identity" in reject_commit("--author", "Someone Else <someone@example.test>")
+    assert _git("rev-parse", "HEAD", cwd=repo) == before_commit
     for login, user_id in (("different-app[bot]", 7654321), ("example-app[bot]", 8765432)):
         with pytest.raises(VcsVerificationError, match="bot identity"):
             await workspace.configure_git_identity(login, user_id)
@@ -327,9 +302,7 @@ async def test_allocations_refresh_remote_baseline_without_changing_seed_or_acti
     assert (repo / ".venv/keep").read_text() == "warm cache"
 
     # Follow the remote even if its base is rewritten, without rewriting the seed branch.
-    seed_sha = (await asyncio.to_thread(
-        subprocess.check_output, ["git", "rev-parse", "HEAD"], cwd=seed, text=True,
-    )).strip()
+    seed_sha = _git("rev-parse", "HEAD", cwd=seed)
     _git("update-ref", "refs/heads/main", seed_sha, cwd=remote)
     rewritten = await acquire(pool, 4, previous=reused)
     assert (await pool.get(rewritten)).path == repo
@@ -384,9 +357,7 @@ async def test_duplicate_claim_preserves_ongoing_flow_content_after_restart(tmp_
     assert manifest_json(restarted) == before
     assert (repo / "README.md").read_text() == "ongoing tracked edit"
     assert (repo / "new-file").read_text() == "ongoing untracked edit"
-    assert (await asyncio.to_thread(subprocess.check_output,
-        ["git", "branch", "--show-current"], cwd=repo, text=True,
-    )).strip() == "flow/1"
+    assert _git("branch", "--show-current", cwd=repo) == "flow/1"
 
 
 @pytest.mark.parametrize("overflow", [False, True])
@@ -435,9 +406,8 @@ async def test_workspace_operations_recheck_ownership_after_handoff(tmp_path, ov
         stale.directories()
 
     assert (successor.path / "draft").read_text() == "new work"
-    name = await asyncio.to_thread(subprocess.check_output, ["git", "config", "user.name"],
-                                   cwd=successor.path, text=True)
-    assert name.strip() == "current[bot]"
+    name = _git("config", "user.name", cwd=successor.path)
+    assert name == "current[bot]"
     reopened = await prepare_workspace(pool, target, skills=skills)
     assert skills.for_workspace(reopened).directories() == (style,)
     assert (sibling.path / "draft").read_text() == "sibling"
@@ -722,8 +692,7 @@ async def test_bootstrap_clones_atomically_with_current_token_and_task_baseline(
                                generation=location.generation)
     repo = (await prepare_workspace(pool, binding, base_branch="trunk", remote="upstream", push_token=cap)).path
     assert len(clones) == 1 and (target / ".git").is_dir()
-    assert (await asyncio.to_thread(subprocess.check_output, ["git", "remote"], cwd=repo,
-                                   text=True)).strip() == "upstream"
+    assert _git("remote", cwd=repo) == "upstream"
     assert await asyncio.to_thread(subprocess.check_output,
                                    ["git", "show", "HEAD:README.md"], cwd=repo) == b"base\n"
     assert not refreshes  # A new clone already obtained the current remote baseline.

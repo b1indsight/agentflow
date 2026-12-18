@@ -5,32 +5,14 @@ from datetime import UTC, datetime, timedelta
 import httpx
 import pytest
 
+from app import github as gh
 from app.contracts.protocol.execution import CodingTask
 from app.contracts.result_models import EffectState, LabelEffect, ResolveEffect, ResultPending
-from app.domain.models import (
-    AddressedComment,
-    DeferredComment,
-    DeliveryState,
-    FlowState,
-    JobKind,
-    JobState,
-    ReviewItemKind,
-)
+from app.domain import models
 from app.domain.review_models import FeedbackUpdate
-from app.github import (
-    Batch,
-    GitHubError,
-    GitHubErrorKind,
-    Issue,
-    PullRequest,
-    Repository,
-    ReviewComment,
-    ReviewThread,
-    ReviewThreads,
-)
 from app.github import threads as thread_api
 from app.persistence.jobs import JobStore
-from tests.flow_fixtures import enqueue_job, sql_exec
+from tests.flow_fixtures import sql_exec
 from tests.github import NATIVE_THREAD_REFETCH, record_call
 from tests.test_archive_status import archive_adapter
 from tests.test_coordinator import coordinator
@@ -39,7 +21,7 @@ from tests.test_review_resolution import human, snapshot
 from tests.test_revision_delivery import revision_output, verified_result
 from tests.test_revision_recovery import RevisionGitHub, accept
 from tests.test_revision_recovery import revision_resources as revision_resources  # noqa: PLC0414
-from tests.workspace_fixtures import register_worker, report_settled
+from tests.workspace_fixtures import report_settled
 
 
 class ThreadGitHub(RevisionGitHub):
@@ -56,15 +38,15 @@ class ThreadGitHub(RevisionGitHub):
 def thread_resources(revision_resources, monkeypatch):
     async def list_threads(pr):
         state = record_call(pr.repository, "list_review_threads", number=pr.number)
-        return ReviewThreads(repo=pr.repository.full_name, pr_number=pr.number,
+        return gh.ReviewThreads(repo=pr.repository.full_name, pr_number=pr.number,
             fetched_at=datetime.now(UTC),
-            threads=(ReviewThread(pr, **state.thread.model_dump(exclude_unset=True)),))
+            threads=(gh.ReviewThread(pr, **state.thread.model_dump(exclude_unset=True)),))
 
     async def refetch(thread):
         pr = thread.pull_request
         state = record_call(pr.repository, "fetch_review_thread", number=pr.number,
                             thread_id=thread.thread_id)
-        return ReviewThread(pr, root_comment_id=thread.root_comment_id,
+        return gh.ReviewThread(pr, root_comment_id=thread.root_comment_id,
             **(state.thread.model_dump(exclude_unset=True) | {
                 "fetched_at": datetime.now(UTC), "limitations": (),
             }))
@@ -84,7 +66,7 @@ def thread_resources(revision_resources, monkeypatch):
         state.replies.append(body)
         if state.lose_reply:
             state.lose_reply = False
-            raise GitHubError(GitHubErrorKind.TRANSIENT, "reply")
+            raise gh.GitHubError(gh.GitHubErrorKind.TRANSIENT, "reply")
         return 900
 
     async def resolve(thread):
@@ -96,45 +78,32 @@ def thread_resources(revision_resources, monkeypatch):
         state.thread = state.thread.model_copy(update={"resolved": True})
         if state.lose_resolve:
             state.lose_resolve = False
-            raise GitHubError(GitHubErrorKind.TRANSIENT, "resolve")
+            raise gh.GitHubError(gh.GitHubErrorKind.TRANSIENT, "resolve")
         return thread.model_copy(update={"resolved": True})
 
     monkeypatch.setattr(thread_api, "list_review_threads", list_threads)
-    monkeypatch.setattr(ReviewThread, "refetch", refetch)
-    monkeypatch.setattr(ReviewThread, "find_reply", find_reply)
-    monkeypatch.setattr(ReviewThread, "reply", reply)
-    monkeypatch.setattr(ReviewThread, "resolve", resolve)
+    monkeypatch.setattr(gh.ReviewThread, "refetch", refetch)
+    monkeypatch.setattr(gh.ReviewThread, "find_reply", find_reply)
+    monkeypatch.setattr(gh.ReviewThread, "reply", reply)
+    monkeypatch.setattr(gh.ReviewThread, "resolve", resolve)
 
 
 @pytest.fixture
-async def thread_revision(store, request, thread_resources):
+async def thread_revision(store, request, thread_resources, delivered_revision_flow):
     mode = getattr(request, "param", "one")
-    flow = store.flows.create_flow("owner/repo", 8, 42)
-    attempt = store.attempts.get_current_attempt(flow)
-    assert attempt is not None
-    attempt.codex_session_id = "old-session"
-    store.attempts.update_attempt(attempt)
-    register_worker(store, "worker-a", repo=flow.repo, epoch="epoch")
-    initial = enqueue_job(store, flow.id, JobKind.INITIAL)
-    assert store.assignments.assign_job("worker-a", "initial", "epoch") is not None
-    assert store.assignments.finish_assignment(initial.id, "worker-a", "initial", JobState.DONE, "epoch")
-    report_settled(store, initial.id, epoch="epoch")
-    delivery = store.attempts.bind_delivery(flow.required_attempt_id, "flow/1")
-    delivery.pr_number, delivery.state = 17, DeliveryState.OPEN
-    delivery.head_sha, delivery.base_branch = "baseline", "main"
-    store.attempts.update_delivery(delivery)
+    flow = delivered_revision_flow
     github = ThreadGitHub()
     if mode in {"multiple", "mixed"}:
-        github.thread = github.thread.model_copy(update={"comments": Batch[ReviewComment](items=(*github.thread.comments.items, human(2, reply_to_id=1)))})
+        github.thread = github.thread.model_copy(update={"comments": gh.Batch[gh.ReviewComment](items=(*github.thread.comments.items, human(2, reply_to_id=1)))})
     for comment in github.thread.comments.items:
-        update = FeedbackUpdate(kind=ReviewItemKind.INLINE, github_id=comment.github_id,
+        update = FeedbackUpdate(kind=models.ReviewItemKind.INLINE, github_id=comment.github_id,
             author=comment.author, body=comment.body, updated_at=comment.updated_at,
             signal="request_changes", submitted=True)
         store.reviews.ingest(flow.id, f"inline-{comment.github_id}", "pull_request_review_comment", {}, update,
                              settle_seconds=0, submit_grace_seconds=0)
     if mode == "namespace":
         store.reviews.ingest(flow.id, "review-body", "pull_request_review", {}, update.model_copy(
-            update={"kind": ReviewItemKind.REVIEW_BODY}), settle_seconds=0, submit_grace_seconds=0)
+            update={"kind": models.ReviewItemKind.REVIEW_BODY}), settle_seconds=0, submit_grace_seconds=0)
     if mode == "incomplete":
         github.thread = github.thread.model_copy(update={"complete": False})
     settle(store)
@@ -149,9 +118,9 @@ async def thread_revision(store, request, thread_resources):
     for item in store.reviews.for_job(job).feedback:
         identity = {"item_id": item.item_id, "version": item.version, "comment_id": item.github_id}
         if mode == "mixed" and item.github_id == 2:
-            deferred.append(DeferredComment(**identity, reason="Needs a decision"))
+            deferred.append(models.DeferredComment(**identity, reason="Needs a decision"))
         else:
-            addressed.append(AddressedComment(**identity, note="Added the bound"))
+            addressed.append(models.AddressedComment(**identity, note="Added the bound"))
     result = verified_result(task, commit_sha=github.sha, remote_sha=github.sha,
         output=revision_output(addressed=addressed, deferred=deferred))
     assert accept(store, job, result)
@@ -166,8 +135,8 @@ async def test_lost_response_replays_one_reply_and_one_resolve(store, thread_rev
         await subject.results.apply(job.id)
     sql_exec(store, "UPDATE result_effects SET next_attempt_at=now() WHERE job_id=%s", (job.id,))
     # Recreate the coordinator: recovery must use persisted intent, without another worker run.
-    assert await coordinator(store, github).results.apply(job.id) is JobState.DONE
-    assert await subject.results.apply(job.id) is JobState.DONE
+    assert await coordinator(store, github).results.apply(job.id) is models.JobState.DONE
+    assert await subject.results.apply(job.id) is models.JobState.DONE
     assert len(github.replies) == 1 and github.resolves == ["T1"]
     assert store.reviews.pending(flow.id) == []
     assert store.attempts.get_delivery(flow.id).head_sha == "revision"
@@ -178,7 +147,7 @@ async def test_auth_failure_after_resolve_waits_for_confirmation(
     store, thread_revision, tmp_path, monkeypatch, status,
 ):
     _, job, github, subject = thread_revision
-    read = ReviewThread.refetch
+    read = gh.ReviewThread.refetch
 
     def rejected_token(request):
         assert request.url.path == "/app/installations/42/access_tokens"
@@ -189,13 +158,13 @@ async def test_auth_failure_after_resolve_waits_for_confirmation(
 
     async def auth_after_resolve(thread):
         if github.resolves:
-            repo = Repository(adapter.installation(thread.pull_request.repository.installation.installation_id),
+            repo = gh.Repository(adapter.installation(thread.pull_request.repository.installation.installation_id),
                 thread.pull_request.repository.full_name)
-            return await NATIVE_THREAD_REFETCH(ReviewThread(PullRequest(repo, thread.pull_request.number),
+            return await NATIVE_THREAD_REFETCH(gh.ReviewThread(gh.PullRequest(repo, thread.pull_request.number),
                 thread.thread_id, root_comment_id=thread.root_comment_id))
         return await read(thread)
 
-    monkeypatch.setattr(ReviewThread, "refetch", auth_after_resolve)
+    monkeypatch.setattr(gh.ReviewThread, "refetch", auth_after_resolve)
     before = store.now()
     with pytest.raises(ResultPending):
         await subject.results.apply(job.id)
@@ -206,9 +175,9 @@ async def test_auth_failure_after_resolve_waits_for_confirmation(
     if status == 429:
         assert effect.next_attempt_at >= before + timedelta(seconds=120)
     assert github.review_requests == []
-    monkeypatch.setattr(ReviewThread, "refetch", read)
+    monkeypatch.setattr(gh.ReviewThread, "refetch", read)
     sql_exec(store, "UPDATE result_effects SET next_attempt_at=now() WHERE job_id=%s", (job.id,))
-    assert await coordinator(store, github).results.apply(job.id) is JobState.DONE
+    assert await coordinator(store, github).results.apply(job.id) is models.JobState.DONE
     assert github.resolves == ["T1"]
     assert github.review_requests
 
@@ -217,35 +186,35 @@ async def test_auth_failure_after_resolve_waits_for_confirmation(
 async def test_racing_input_survives_ack_and_prevents_rereview(store, thread_revision, change, monkeypatch):
     flow, job, github, subject = thread_revision
     if change == "edited":
-        github.thread = github.thread.model_copy(update={"comments": Batch[ReviewComment](items=(human(body="Also handle negative values"), *github.thread.comments.items[1:]))})
+        github.thread = github.thread.model_copy(update={"comments": gh.Batch[gh.ReviewComment](items=(human(body="Also handle negative values"), *github.thread.comments.items[1:]))})
     elif change == "head":
-        original = ReviewThread.reply
+        original = gh.ReviewThread.reply
 
         async def advance(thread, body):
             result = await original(thread, body)
             github.sha = "someone-elses-head"
             return result
-        monkeypatch.setattr(ReviewThread, "reply", advance)
+        monkeypatch.setattr(gh.ReviewThread, "reply", advance)
     elif change == "during-resolve":
-        original_resolve = ReviewThread.resolve
+        original_resolve = gh.ReviewThread.resolve
 
         async def race(thread):
             updated = await original_resolve(thread)
-            github.thread = github.thread.model_copy(update={"comments": Batch[ReviewComment](items=(*github.thread.comments.items, human(2)))})
+            github.thread = github.thread.model_copy(update={"comments": gh.Batch[gh.ReviewComment](items=(*github.thread.comments.items, human(2)))})
             return updated
-        monkeypatch.setattr(ReviewThread, "resolve", race)
+        monkeypatch.setattr(gh.ReviewThread, "resolve", race)
     else:
-        github.thread = github.thread.model_copy(update={"comments": Batch[ReviewComment](items=(*github.thread.comments.items, human(2)))})
+        github.thread = github.thread.model_copy(update={"comments": gh.Batch[gh.ReviewComment](items=(*github.thread.comments.items, human(2)))})
         if change == "manual-resolve":
             github.thread = github.thread.model_copy(update={"resolved": True})
-    assert await subject.results.apply(job.id) is JobState.DONE
+    assert await subject.results.apply(job.id) is models.JobState.DONE
     assert github.review_requests == []
     assert github.resolves == (["T1"] if change == "during-resolve" else [])
     if change != "head":
         pending = store.reviews.pending(flow.id)
         assert len(pending) == 1
         assert pending[0].github_id == (1 if change == "edited" else 2)
-    assert store.flows.get_flow(flow.id).state is FlowState.REVIEW
+    assert store.flows.get_flow(flow.id).state is models.FlowState.REVIEW
 
 
 @pytest.mark.parametrize("operation", ["reply_review_thread", "resolve_review_thread"])
@@ -255,11 +224,11 @@ async def test_permission_denial_keeps_diagnostic_without_rerunning_code(
     flow, job, github, subject = thread_revision
 
     async def denied(*args):
-        raise GitHubError(GitHubErrorKind.PERMISSION, operation, status_code=403,
+        raise gh.GitHubError(gh.GitHubErrorKind.PERMISSION, operation, status_code=403,
                           request_rejected=True)
 
-    monkeypatch.setattr(ReviewThread, "reply" if operation == "reply_review_thread" else "resolve", denied)
-    assert await subject.results.apply(job.id) is JobState.DONE
+    monkeypatch.setattr(gh.ReviewThread, "reply" if operation == "reply_review_thread" else "resolve", denied)
+    assert await subject.results.apply(job.id) is models.JobState.DONE
     assert store.attempts.get_delivery(flow.id).head_sha == "revision"
     batch = batch_for(store, store.jobs.get_job(job.id))
     assert batch.state.value == "waiting"
@@ -274,7 +243,7 @@ async def test_cancel_after_reply_lookup_prevents_any_write(store, service, thre
     async def cancel(thread, marker):
         service.cancel(flow)
 
-    monkeypatch.setattr(ReviewThread, "find_reply", cancel)
+    monkeypatch.setattr(gh.ReviewThread, "find_reply", cancel)
     with pytest.raises(ResultPending):
         await subject.results.apply(job.id)
     await subject.results.apply(job.id)
@@ -295,7 +264,7 @@ async def test_commit_failure_keeps_remote_receipts_and_exact_consumption(store,
             await subject.results.apply(job.id)
     assert store.jobs.get_job(job.id).result_applied_at is None
     assert len(store.reviews.pending(flow.id)) == 1
-    assert await coordinator(store, github).results.apply(job.id) is JobState.DONE
+    assert await coordinator(store, github).results.apply(job.id) is models.JobState.DONE
     assert len(github.replies) == 1 and github.resolves == ["T1"]
     assert store.reviews.pending(flow.id) == []
 
@@ -303,9 +272,9 @@ async def test_commit_failure_keeps_remote_receipts_and_exact_consumption(store,
 async def test_discovered_feedback_and_late_webhook_share_one_version(store, thread_revision):
     flow, job, github, subject = thread_revision
     new = human(2)
-    github.thread = github.thread.model_copy(update={"comments": Batch[ReviewComment](items=(*github.thread.comments.items, new))})
+    github.thread = github.thread.model_copy(update={"comments": gh.Batch[gh.ReviewComment](items=(*github.thread.comments.items, new))})
     await subject.results.apply(job.id)
-    update = FeedbackUpdate(kind=ReviewItemKind.INLINE, github_id=2, author=new.author,
+    update = FeedbackUpdate(kind=models.ReviewItemKind.INLINE, github_id=2, author=new.author,
         body=new.body, updated_at=new.updated_at, path="app.py")
     assert not store.reviews.ingest(flow.id, "late-webhook", "pull_request_review_comment", {}, update,
                                     settle_seconds=0, submit_grace_seconds=0)
@@ -316,7 +285,7 @@ async def test_discovered_feedback_and_late_webhook_share_one_version(store, thr
 
 async def test_webhook_edit_blocks_resolve_even_if_remote_read_lags(store, thread_revision):
     flow, job, github, subject = thread_revision
-    update = FeedbackUpdate(kind=ReviewItemKind.INLINE, github_id=1, author="alice",
+    update = FeedbackUpdate(kind=models.ReviewItemKind.INLINE, github_id=1, author="alice",
         body="A new requirement", updated_at=human().updated_at)
     store.reviews.ingest(flow.id, "edit", "pull_request_review_comment",
         {"changes": {"body": {"from": human().body}}}, update,
@@ -334,10 +303,10 @@ async def test_same_second_round_trip_keeps_the_latest_webhook_version(store, th
                                      ("edit-a", "Intermediate", original)]:
         store.reviews.ingest(flow.id, delivery, "pull_request_review_comment",
             {"changes": {"body": {"from": previous}}}, FeedbackUpdate(
-                kind=ReviewItemKind.INLINE, github_id=1, author="alice",
+                kind=models.ReviewItemKind.INLINE, github_id=1, author="alice",
                 body=body, updated_at=human().updated_at,
             ), settle_seconds=0, submit_grace_seconds=0)
-    github.thread = github.thread.model_copy(update={"comments": Batch[ReviewComment](items=(human(body="Intermediate"), *github.thread.comments.items[1:]))})
+    github.thread = github.thread.model_copy(update={"comments": gh.Batch[gh.ReviewComment](items=(human(body="Intermediate"), *github.thread.comments.items[1:]))})
     await subject.results.apply(job.id)
     assert [(f.version, f.body) for f in store.reviews.pending(flow.id)] == [(3, original)]
     assert github.resolves == [] and github.review_requests == []
@@ -352,13 +321,13 @@ async def test_missing_status_label_does_not_suppress_revision_or_reviewers(
     flow, job, github, subject = thread_revision
 
     async def missing(issue, label):
-        raise GitHubError(
-            GitHubErrorKind.NOT_FOUND, "add_label", status_code=404, request_rejected=True
+        raise gh.GitHubError(
+            gh.GitHubErrorKind.NOT_FOUND, "add_label", status_code=404, request_rejected=True
         )
 
-    monkeypatch.setattr(Issue, "add_label", missing)
-    assert await subject.results.apply(job.id) is JobState.DONE
-    assert store.flows.get_flow(flow.id).state is FlowState.REVIEW
+    monkeypatch.setattr(gh.Issue, "add_label", missing)
+    assert await subject.results.apply(job.id) is models.JobState.DONE
+    assert store.flows.get_flow(flow.id).state is models.FlowState.REVIEW
     assert store.attempts.get_delivery(flow.id).head_sha == "revision"
     assert store.reviews.pending(flow.id) == []
     record = next(
@@ -366,7 +335,7 @@ async def test_missing_status_label_does_not_suppress_revision_or_reviewers(
     )
     assert record.state is EffectState.SKIPPED and record.receipt is None
     assert github.review_requests == [["carol"]]
-    assert await coordinator(store, github).results.apply(job.id) is JobState.DONE
+    assert await coordinator(store, github).results.apply(job.id) is models.JobState.DONE
     assert github.review_requests == [["carol"]]
 
 
@@ -375,41 +344,41 @@ async def test_new_feedback_during_notification_query_fences_dispatch(
     store, thread_revision, monkeypatch, query, write,
 ):
     flow, job, github, subject = thread_revision
-    owner = Issue if query == "fetch_labels" else PullRequest
+    owner = gh.Issue if query == "fetch_labels" else gh.PullRequest
     original = getattr(owner, query)
 
     async def with_feedback(*args, **kwargs):
         # The old batch has already resolved its thread; a new question arrives during the last read.
         store.reviews.ingest(flow.id, "new-question", "issue_comment", {}, FeedbackUpdate(
-            kind=ReviewItemKind.CONVERSATION, github_id=2, author="alice",
+            kind=models.ReviewItemKind.CONVERSATION, github_id=2, author="alice",
             body="Please also check the edge case", updated_at=human().updated_at,
         ), settle_seconds=0, submit_grace_seconds=0)
         return await original(*args, **kwargs)
 
     monkeypatch.setattr(owner, query, with_feedback)
-    assert await subject.results.apply(job.id) is JobState.DONE
+    assert await subject.results.apply(job.id) is models.JobState.DONE
     assert getattr(github, write) == [] and github.review_requests == []
     batch = batch_for(store, store.jobs.get_job(job.id))
     assert batch.state.value == "waiting"
     assert [f.github_id for f in store.reviews.pending(flow.id)] == [2]
-    assert await coordinator(store, github).results.apply(job.id) is JobState.DONE
+    assert await coordinator(store, github).results.apply(job.id) is models.JobState.DONE
     assert getattr(github, write) == []
 
 
 async def test_dispatch_rechecks_input_arriving_during_head_read(store, thread_revision, monkeypatch):
     flow, job, github, subject = thread_revision
-    original = PullRequest.refetch
+    original = gh.PullRequest.refetch
 
     async def edited(pr):
         if github.replies:
             store.reviews.ingest(flow.id, "just-before-resolve", "pull_request_review_comment",
                 {"changes": {"body": {"from": human().body}}}, FeedbackUpdate(
-                    kind=ReviewItemKind.INLINE, github_id=1, author="alice",
+                    kind=models.ReviewItemKind.INLINE, github_id=1, author="alice",
                     body="Last moment edit", updated_at=human().updated_at,
                 ), settle_seconds=0, submit_grace_seconds=0)
         return await original(pr)
 
-    monkeypatch.setattr(PullRequest, "refetch", edited)
+    monkeypatch.setattr(gh.PullRequest, "refetch", edited)
     await subject.results.apply(job.id)
     assert github.resolves == [] and github.review_requests == []
     assert store.reviews.pending(flow.id)[0].body == "Last moment edit"
@@ -440,9 +409,9 @@ async def test_next_revision_combines_valid_historical_coverage_on_the_same_pr(
     report_settled(store, first.id, epoch="epoch")
     assert github.resolves == []
     new = human(3, reply_to_id=1, body="Decision made; finish the remaining change")
-    github.thread = github.thread.model_copy(update={"comments": Batch[ReviewComment](items=(*github.thread.comments.items, new))})
+    github.thread = github.thread.model_copy(update={"comments": gh.Batch[gh.ReviewComment](items=(*github.thread.comments.items, new))})
     store.reviews.ingest(flow.id, "decision", "pull_request_review_comment", {}, FeedbackUpdate(
-        kind=ReviewItemKind.INLINE, github_id=3, author=new.author, body=new.body,
+        kind=models.ReviewItemKind.INLINE, github_id=3, author=new.author, body=new.body,
         updated_at=new.updated_at, signal="request_changes", submitted=True,
     ), settle_seconds=0, submit_grace_seconds=0)
     settle(store)
@@ -458,12 +427,12 @@ async def test_next_revision_combines_valid_historical_coverage_on_the_same_pr(
     async def lineage(repo, base, head):
         return (base, head) == ("revision", "revision2")
 
-    monkeypatch.setattr(Repository, "compare_commits", lineage)
+    monkeypatch.setattr(gh.Repository, "compare_commits", lineage)
     result = verified_result(task, commit_sha="revision2", remote_sha="revision2",
-        output=revision_output(addressed=[AddressedComment(item_id=f.item_id, version=f.version,
+        output=revision_output(addressed=[models.AddressedComment(item_id=f.item_id, version=f.version,
             comment_id=f.github_id, note="Implemented the decision") for f in store.reviews.for_job(job).feedback]))
     assert accept(store, job, result)
-    assert await subject.results.apply(job.id) is JobState.DONE
+    assert await subject.results.apply(job.id) is models.JobState.DONE
     assert len(github.replies) == 2 and github.resolves == ["T1"]
     assert github.opened == [] and store.attempts.get_delivery(flow.id).pr_number == 17
     assert store.reviews.pending(flow.id) == []

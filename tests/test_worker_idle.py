@@ -2,7 +2,6 @@
 
 import asyncio
 import os
-import sys
 from contextlib import suppress
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -13,30 +12,25 @@ from app.worker.agents.agy import AgyAgent
 from app.worker.agents.amp import AmpCodingAgent
 from app.worker.agents.cli_process import wait_for_inactivity
 from app.worker.agents.codex import CodexAgent
+from tests.fakes import python_cli
 from tests.test_amp_driver import THREAD, stream
 
 
 @pytest.mark.parametrize("backend", ["amp", "codex"])
 async def test_cli_partial_output_renews_idle_timeout(monkeypatch, tmp_path, backend):
     # Each pipe alone stays active longer than the deadline; no newline is needed.
-    spawn = asyncio.create_subprocess_exec
-    supervisor = AmpCodingAgent.run_process
-
-    async def fake_cli(*args, **kwargs):
-        final = stream() if backend == "amp" else b'{"type":"thread.started","thread_id":"s"}\n'
-        script = ("import os,time\nfor fd in (2,1):\n for _ in range(8):\n"
-                  "  os.write(fd,b' '); time.sleep(.08)\n" f"os.write(1,{final!r})\n")
-        if backend == "codex":
-            script += f"open({args[args.index('-o') + 1]!r},'w').write('{{\"caller_owned\":true}}')\n"
-            return await spawn(sys.executable, "-c", script, **kwargs)
-        return await supervisor(["-c", script], **kwargs)
-
-    if backend == "amp":
-        monkeypatch.setattr("app.worker.agents.amp.AMP_BIN", sys.executable)
-        monkeypatch.setattr(AmpCodingAgent, "run_process", staticmethod(fake_cli))
-    else:
-        monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_cli)
-    agent = (AmpCodingAgent if backend == "amp" else CodexAgent)(trusted_host=True, timeout=0.4)
+    final = stream() if backend == "amp" else b'{"type":"thread.started","thread_id":"s"}\n'
+    python_cli(monkeypatch, backend, f"""
+import os, sys, time
+for fd in (2, 1):
+    for _ in range(6):
+        os.write(fd, b" ")
+        time.sleep(.055)
+os.write(1, {final!r})
+if "-o" in sys.argv:
+    open(sys.argv[sys.argv.index("-o") + 1], "w").write('{{"caller_owned":true}}')
+""")
+    agent = (AmpCodingAgent if backend == "amp" else CodexAgent)(trusted_host=True, timeout=0.25)
     result = await agent.start("task", tmp_path)
     assert result.exit_code == 0 and result.last_message == '{"caller_owned":true}'
 
@@ -48,7 +42,11 @@ async def test_silent_cli_reports_timeout_even_after_process_exit(monkeypatch, t
                               stdout=asyncio.StreamReader(), stderr=asyncio.StreamReader())
     process.stderr.feed_data(b"last progress")
     monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=process))
-    monkeypatch.setattr("app.worker.agents.cli_process.stop_process", AsyncMock())
+    async def close_pipes(*args, **kwargs):
+        process.stdout.feed_eof()
+        process.stderr.feed_eof()
+
+    monkeypatch.setattr("app.worker.agents.cli_process.stop_process", close_pipes)
     agent = {"amp": AmpCodingAgent, "codex": CodexAgent, "agy": AgyAgent}[backend](trusted_host=True, timeout=0.01)
     session = {"amp": THREAD, "codex": "session-1", "agy": THREAD.replace("T-", "agy-")}[backend]
     result = await agent.resume(session, "task", cwd=tmp_path)
@@ -61,11 +59,10 @@ async def test_silent_cli_reports_timeout_even_after_process_exit(monkeypatch, t
 async def test_interrupted_cli_cleans_separate_child_group(monkeypatch, tmp_path, backend, cancel):
     # A shell can start its own PGID and go silent after the CLI has announced its session.
     existing = asyncio.all_tasks()
-    cli = tmp_path / backend
     sid = THREAD.removeprefix("T-") if backend == "codex" else THREAD
     init = (f'{{"type":"thread.started","thread_id":"{sid}"}}'.encode()
             if backend == "codex" else stream().split(b"\n")[0])
-    cli.write_text(f"""#!{sys.executable}
+    python_cli(monkeypatch, backend, f"""
 import os, pathlib, signal, subprocess, sys, time
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
 child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],
@@ -74,14 +71,11 @@ os.write(1, {init!r} + b'\\n')
 pathlib.Path('child.pid').write_text(str(child.pid))
 time.sleep(60)
 """)
-    cli.chmod(0o700)
+    monkeypatch.setattr("app.worker.agents.cli_process.TERMINATION_GRACE", 0.1)
     if backend == "amp":
-        monkeypatch.setattr("app.worker.agents.amp.AMP_BIN", str(cli))
-        monkeypatch.setattr("app.worker.agents.cli_process.TERMINATION_GRACE", 0.1)
-        run = AmpCodingAgent(trusted_host=True, timeout=2).resume(sid, "task", cwd=tmp_path)
+        run = AmpCodingAgent(trusted_host=True, timeout=0.6).resume(sid, "task", cwd=tmp_path)
     else:
-        monkeypatch.setattr("app.worker.agents.codex.CODEX_BIN", str(cli))
-        run = CodexAgent(trusted_host=True, timeout=2).start("task", tmp_path)
+        run = CodexAgent(trusted_host=True, timeout=0.6).start("task", tmp_path)
     task = asyncio.create_task(run)
     pidfile = tmp_path / "child.pid"
     async with asyncio.timeout(5):

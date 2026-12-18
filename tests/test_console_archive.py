@@ -15,14 +15,17 @@ from app.github.console import Observation
 from app.persistence.activity import ActivityStore
 from app.persistence.console import ConsoleStore
 from app.persistence.session_archives import SessionArchiveStore
-from tests.flow_fixtures import apply_flow_event, enqueue_job
+from tests.flow_fixtures import activity_record, apply_flow_event, enqueue_job, later
 from tests.test_cancel_drain import running
 from tests.workspace_fixtures import register_worker
 
 
-def test_archive_versions_snapshots_and_prior_interactions(store):
-    flow = store.flows.create_flow("octo/repo", 7, 1)
-    archive = ActivityStore(store._db)
+@pytest.fixture
+def flow(store):
+    return store.flows.create_flow("octo/repo", 7, 1)
+
+
+def test_archive_versions_snapshots_and_prior_interactions(store, activity, flow):
     now = flow.created_at
     original = Observation(
         key="github:comment:9",
@@ -33,37 +36,27 @@ def test_archive_versions_snapshots_and_prior_interactions(store):
         occurred_at=now - timedelta(days=1),
         updated_at=now,
     )
-    assert archive.append(flow.id, original)
-    assert not archive.append(flow.id, original)
-    before = archive.page(flow.id, limit=1)
-    archive.append(
-        flow.id,
-        original.model_copy(update={"body": "edited", "updated_at": now + timedelta(seconds=1)}),
-    )
-    archive.append(
-        flow.id,
-        original.model_copy(
-            update={"body": "", "deleted": True, "updated_at": now + timedelta(seconds=2)}
-        ),
-    )
-    frozen = archive.page(flow.id, snapshot=before.snapshot, limit=20)
+    assert activity.append(flow.id, original)
+    assert not activity.append(flow.id, original)
+    before = activity.page(flow.id, limit=1)
+    activity.append(flow.id, later(original, 1, body="edited"))
+    activity.append(flow.id, later(original, 2, body="", deleted=True))
+    frozen = activity.page(flow.id, snapshot=before.snapshot, limit=20)
     old = next(item for item in frozen.items if item.key == original.key)
     assert old.prior and old.body_length == 15000
     assert (
-        archive.content(flow.id, original.key, old.version, 2000, 1000).text
+        activity.content(flow.id, original.key, old.version, 2000, 1000).text
         == original.body[2000:3000]
     )
-    assert archive.versions(flow.id, original.key, limit=20).total == 3
-    current = archive.page(flow.id, since=before.snapshot, limit=20)
+    assert activity.versions(flow.id, original.key, limit=20).total == 3
+    current = activity.page(flow.id, since=before.snapshot, limit=20)
     assert next(item for item in current.items if item.key == original.key).deleted
     assert current.changes["deleted"] == 1
     with pytest.raises(ConsoleFailure):
-        archive.page(flow.id + 1, cursor=before.next_cursor, limit=20)
+        activity.page(flow.id + 1, cursor=before.next_cursor, limit=20)
 
 
-def test_worker_slot_uses_recovered_version_without_changing_message_time(store):
-    flow = store.flows.create_flow("octo/repo", 7, 1)
-    archive = ActivityStore(store._db)
+def test_worker_slot_uses_recovered_version_without_changing_message_time(store, activity, flow):
 
     def message(slot, body, second):
         timestamp = flow.created_at + timedelta(seconds=second)
@@ -72,83 +65,70 @@ def test_worker_slot_uses_recovered_version_without_changing_message_time(store)
 
     # The recovered middle message predates the C previously published in its slot.
     c = message(1, "C", 2)
-    archive.append(flow.id, message(0, "A", 0))
-    archive.append(flow.id, c)
-    old = archive.page(flow.id)
+    activity.append(flow.id, message(0, "A", 0))
+    activity.append(flow.id, c)
+    old = activity.page(flow.id)
     b = message(1, "B", 1)
-    archive.append(flow.id, b)
-    archive.append(flow.id, message(2, "C", 2))
-    recovered = archive.page(flow.id, since=old.snapshot)
+    activity.append(flow.id, b)
+    activity.append(flow.id, message(2, "C", 2))
+    recovered = activity.page(flow.id, since=old.snapshot)
     assert [i.body for i in recovered.items] == ["A", "B", "C"]
     assert recovered.items[1].occurred_at == recovered.items[1].updated_at == b.occurred_at
     assert recovered.items[1].previous_version == old.items[1].version
     assert recovered.changes["edited"] == 1
-    assert archive.page(flow.id, snapshot=old.snapshot).items == old.items
-    assert archive.append(flow.id, c) and not archive.append(flow.id, c)
-    restored = archive.page(flow.id).items[1]
+    assert activity.page(flow.id, snapshot=old.snapshot).items == old.items
+    assert activity.append(flow.id, c) and not activity.append(flow.id, c)
+    restored = activity.page(flow.id).items[1]
     assert restored.body == "C" and restored.previous_version == recovered.items[1].version
 
 
-def test_activity_tail_resumes_in_latest_or_explicit_snapshot(store):
+def test_activity_tail_resumes_in_latest_or_explicit_snapshot(store, activity, flow):
     # A late observation can fall before the reader's EOF while another arrives after it.
-    flow = store.flows.create_flow("octo/repo", 7, 1)
-    archive = ActivityStore(store._db)
 
     def append(key, second):
         timestamp = flow.created_at + timedelta(seconds=second)
-        archive.append(flow.id, Observation(key=key, source="worker", kind="message",
+        activity.append(flow.id, Observation(key=key, source="worker", kind="message",
                                            author="agent", occurred_at=timestamp, updated_at=timestamp))
 
     for second, key in enumerate("abc"):
         append(key, second)
-    old = archive.page(flow.id)
+    old = activity.page(flow.id)
     assert not old.has_more and old.next_cursor
     append("x", 0)
-    backfill = archive.page(flow.id, cursor=old.next_cursor)
+    backfill = activity.page(flow.id, cursor=old.next_cursor)
     assert backfill.snapshot > old.snapshot and not backfill.items and backfill.next_cursor
     append("d", 2)  # Same timestamp as c; the key breaks the tie.
-    tail = archive.page(flow.id, cursor=backfill.next_cursor)
+    tail = activity.page(flow.id, cursor=backfill.next_cursor)
     assert [item.key for item in tail.items] == ["d"]
     assert tail.snapshot > backfill.snapshot and not tail.has_more and tail.next_cursor
-    assert not archive.page(flow.id, cursor=tail.next_cursor).items
-    assert not archive.page(flow.id, cursor=old.next_cursor, snapshot=old.snapshot).items
-    assert archive.page(flow.id, cursor=old.next_cursor, snapshot=tail.snapshot).items == tail.items
-    assert [item.key for item in archive.page(flow.id, snapshot=tail.snapshot).items] == list("axbcd")
+    assert not activity.page(flow.id, cursor=tail.next_cursor).items
+    assert not activity.page(flow.id, cursor=old.next_cursor, snapshot=old.snapshot).items
+    assert activity.page(flow.id, cursor=old.next_cursor, snapshot=tail.snapshot).items == tail.items
+    assert [item.key for item in activity.page(flow.id, snapshot=tail.snapshot).items] == list("axbcd")
 
     # Jump past the backfill, then page up across equal timestamps and reload evicted bodies.
-    latest = archive.page(flow.id, backward=True, limit=2)
+    latest = activity.page(flow.id, backward=True, limit=2)
     assert [item.key for item in latest.items] == ["c", "d"]
     assert latest.previous_cursor and not latest.has_more and latest.next_cursor == tail.next_cursor
-    assert archive.page(flow.id, cursor=latest.previous_cursor).items == latest.items
-    earlier = archive.page(flow.id, backward=True, cursor=latest.previous_cursor, limit=3)
+    assert activity.page(flow.id, cursor=latest.previous_cursor).items == latest.items
+    earlier = activity.page(flow.id, backward=True, cursor=latest.previous_cursor, limit=3)
     assert [item.key for item in earlier.items] == ["a", "x", "b"]
     assert earlier.previous_cursor is None
 
 
-def test_check_workflow_name_recovers_after_temporary_lookup_failure(store):
+def test_check_workflow_name_recovers_after_temporary_lookup_failure(store, activity, flow):
     # Actions enrichment can recover A→B→A without changing a completed check's remote clock.
-    flow = store.flows.create_flow("octo/repo", 7, 1)
-    archive = ActivityStore(store._db)
-    original = Observation(
-        key="github:octo/repo:check:9",
-        source="pr.check_runs",
-        kind="check",
-        author="GitHub Actions",
-        occurred_at=flow.created_at,
-        updated_at=flow.created_at,
-        metadata={"workflow_name": "CI"},
-    )
+    original = activity_record(flow, "github:octo/repo:check:9", "pr.check_runs", "check", "GitHub Actions",
+                   metadata={"workflow_name": "CI"})
     unavailable = original.model_copy(update={"metadata": {"workflow_name": None}})
     for item in (original, unavailable, original):
-        assert archive.append(flow.id, item)
-    assert archive.page(flow.id).items[0].metadata["workflow_name"] == "CI"
-    assert not archive.append(flow.id, original)
+        assert activity.append(flow.id, item)
+    assert activity.page(flow.id).items[0].metadata["workflow_name"] == "CI"
+    assert not activity.append(flow.id, original)
 
 
-def test_current_projection_and_history_rollback_with_facts(store):
-    flow = store.flows.create_flow("octo/repo", 7, 1)
+def test_current_projection_and_history_rollback_with_facts(store, activity, flow):
     console = ConsoleStore(store._db)
-    activity = ActivityStore(store.database)
     before = console.detail(flow.id)
     history_before = activity.history(flow.id, flow.required_attempt_id)
     with pytest.raises(RuntimeError), store.transaction() as tx:
@@ -202,13 +182,12 @@ def test_filter_counts_precede_column_pagination_and_payloads_are_private(store,
     ],
 )
 def test_delivery_facts_cannot_override_flow_phase_or_issue_ownership(
-    store, service,
+    store, flow, service,
     delivery_state,
     state,
     phase,
 ):
     # Remote observations are facts, not permission to bypass lifecycle/cleanup transitions.
-    flow = store.flows.create_flow("octo/repo", 7, 1)
     if state is not FlowState.QUEUED:
         with store.flows.locked(flow.id) as context:
             flow = context.flow
@@ -240,8 +219,7 @@ def test_delivery_facts_cannot_override_flow_phase_or_issue_ownership(
 
 
 @pytest.mark.parametrize("reason", list(ArchiveReason))
-def test_real_archive_filters_and_rebuild_preserve_business_outcome(store, service, reason):
-    flow = store.flows.create_flow("octo/repo", 7, 1)
+def test_real_archive_filters_and_rebuild_preserve_business_outcome(store, flow, service, reason):
     service.finish(flow, reason=reason, summary="本次执行调查结论", expected_attempt_id=flow.required_attempt_id)
     console = ConsoleStore(store.database)
     detail = console.detail(flow.id)
@@ -271,9 +249,8 @@ def test_real_archive_filters_and_rebuild_preserve_business_outcome(store, servi
     assert console.detail(flow.id) == detail
 
 
-def test_cli_flow_history_spans_restarts_without_internal_ids(store, monkeypatch):
+def test_cli_flow_history_spans_restarts_without_internal_ids(store, flow, monkeypatch):
     store.flows.create_flow("octo/repo", 8, 1)
-    flow = store.flows.create_flow("octo/repo", 7, 1)
     monkeypatch.setenv("AGENTFLOW_DATABASE_URL", store.database.database_url)
     runner = CliRunner()
     for command, *args in [("finish", "succeeded", "--summary", "调查完成"), ("resume",), ("show",), ("history",)]:
@@ -287,8 +264,7 @@ def test_cli_flow_history_spans_restarts_without_internal_ids(store, monkeypatch
     assert next(row for row in rows if row["title"] == "Flow 归档")["archive_summary"] == "调查完成"
 
 
-def test_resume_starts_new_attempt_without_overwriting_archive_or_conversation(store, service):
-    flow = store.flows.create_flow("octo/repo", 7, 1)
+def test_resume_starts_new_attempt_without_overwriting_archive_or_conversation(store, flow, service):
     original_job = enqueue_job(store, flow.id, JobKind.INITIAL)
     delivery = store.attempts.bind_delivery(flow.required_attempt_id, "flow/7")
     delivery.pr_number, delivery.state = 17, DeliveryState.CLOSED
@@ -297,15 +273,7 @@ def test_resume_starts_new_attempt_without_overwriting_archive_or_conversation(s
     control.cancel(flow)
     console = ConsoleStore(store.database)
     history = ActivityStore(store.database)
-    observation = Observation(
-        key="comment:7",
-        source="issue.comments",
-        kind="comment",
-        author="owner",
-        body="归档后仍可阅读",
-        occurred_at=flow.created_at,
-        updated_at=flow.created_at,
-    )
+    observation = activity_record(flow, "comment:7", "issue.comments", "comment", "owner", body="归档后仍可阅读")
     history.append(flow.id, observation)
     archived = console.detail(flow.id)
     first_archive = history.archived(flow.id, flow.required_attempt_id)
@@ -411,27 +379,11 @@ def test_archive_is_visible_before_stop_receipt_and_only_original_worker_gets_th
     assert store.flows.get_active_flow(flow.repo, flow.issue_number) is None
 
 
-def test_late_description_cannot_regress_current_title_after_unchanged_newer_observation(store):
+def test_late_description_cannot_regress_current_title_after_unchanged_newer_observation(store, activity):
     flow = store.flows.create_flow("owner/repo", 7, 42)
-    archive = ActivityStore(store._db)
-    item = Observation(
-        key="description:7",
-        source="issue.description",
-        kind="description",
-        occurred_at=flow.created_at,
-        updated_at=flow.created_at,
-        author="owner",
-        title="A",
-    )
-    archive.append(flow.id, item)
-    archive.append(
-        flow.id, item.model_copy(update={"updated_at": flow.created_at + timedelta(seconds=3)})
-    )
-    archive.append(
-        flow.id,
-        item.model_copy(
-            update={"title": "B", "updated_at": flow.created_at + timedelta(seconds=2)}
-        ),
-    )
+    item = activity_record(flow, "description:7", "issue.description", "description", "owner", title="A")
+    activity.append(flow.id, item)
+    activity.append(flow.id, later(item, 3))
+    activity.append(flow.id, later(item, 2, title="B"))
     assert ConsoleStore(store._db).detail(flow.id).title == "A"
-    assert archive.versions(flow.id, item.key).total == 3
+    assert activity.versions(flow.id, item.key).total == 3

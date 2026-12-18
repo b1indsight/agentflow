@@ -18,9 +18,10 @@ OTHER_SESSION = "019eac3b-a60c-7a93-a442-3718f660fc8d"
 
 
 @pytest.mark.parametrize("backend,phase", [
-    (backend, phase) for backend in ("codex", "amp")
-    for phase in ("worker", "preparation", "tool", "result")
-] + [("amp", "slow_export"), ("agy", "worker")])
+    # Pausing the control plane is backend-independent. Exercise each history reader.
+    ("codex", "preparation"), ("codex", "tool"), ("codex", "result"),
+    ("amp", "slow_export"), ("agy", "worker"),
+])
 async def test_http_history_finishes_while_execution_is_paused(
     store, service, remote_flow, tmp_path, phase, monkeypatch, backend,
 ) -> None:

@@ -4,13 +4,7 @@ import asyncio
 import shutil
 from uuid import UUID, uuid4
 
-from app.contracts.protocol.execution import (
-    AssignmentArguments,
-    CodingResult,
-    CodingTask,
-    StopAccepted,
-    Succeeded,
-)
+from app.contracts.protocol import execution
 from app.contracts.protocol.messages import Registered, parse_server_message
 from app.domain.models import ArchiveReason, FlowState, JobKind, JobState, WorkspaceBinding
 from app.worker.execution.lifecycle import WorkerExecution
@@ -81,19 +75,19 @@ async def test_modern_merge_stops_original_worker_before_reusing_only_its_genera
         sibling_file.write_text("keep this work")
         sibling_job = store.jobs.list_jobs(other.flow_id)[-1]
         sibling = ExecutionState(root, other.flow_id)
-        sibling.record_received(AssignmentArguments(
+        sibling.record_received(execution.AssignmentArguments(
             job_id=sibling_job.id, flow_id=other.flow_id, assignment_token="other-token",
             workspace=other.workspace, generation=other.generation,
-            task=CodingTask(
+            task=execution.CodingTask(
                 flow_id=other.flow_id, attempt_id=1, repo=flow.repo, issue_number=9000,
                 task_content="Sibling", branch="flow/sibling",
             ),
         ))
         sibling.record_started()
         sibling.bind_workspace(other)
-        sibling.record_terminal(Succeeded(
+        sibling.record_terminal(execution.Succeeded(
             job_id=sibling_job.id, assignment_token="other-token",
-            result=CodingResult(session_id="sibling-session", last_message="", exit_code=0),
+            result=execution.CodingResult(session_id="sibling-session", last_message="", exit_code=0),
         ))
         sibling.acknowledge(sibling_job.id, JobState.DONE)
         for item in pool.inventory():
@@ -102,10 +96,10 @@ async def test_modern_merge_stops_original_worker_before_reusing_only_its_genera
         sibling_inventory = next(item for item in pool.inventory() if item.workspace == other.workspace)
         sibling_binding = store.flows.get_flow_execution(other.flow_id)
         journal = ExecutionState(root, flow.id)
-        journal.record_received(AssignmentArguments(
+        journal.record_received(execution.AssignmentArguments(
             job_id=job.id, flow_id=flow.id, assignment_token=job.assignment_token,
             workspace=binding.workspace, generation=binding.generation,
-            task=CodingTask.model_validate(job.payload["coding"]),
+            task=execution.CodingTask.model_validate(job.payload["coding"]),
         ))
         async def execute(task, _secret, _tool_caller):
             assert (await pool.get(binding)).path == repo
@@ -121,7 +115,7 @@ async def test_modern_merge_stops_original_worker_before_reusing_only_its_genera
             message = parse_server_message(raw)
             if isinstance(message, Registered) and message.ready:
                 registered.set()
-            if any(isinstance(item, StopAccepted) for item in message.payload):
+            if any(isinstance(item, execution.StopAccepted) for item in message.payload):
                 ack_waiting.set()
                 await deliver_ack.wait()
             return raw

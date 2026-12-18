@@ -22,6 +22,8 @@ from app.persistence.store import Store
 from app.plugins import get_plugin_manager
 from app.telemetry.metrics import Metrics
 from tests.github import RecordingGitHub
+from tests.test_router import issue_event
+from tests.test_router import router as router  # noqa: PLC0414
 from tests.workspace_fixtures import register_worker
 
 
@@ -85,7 +87,6 @@ async def client(runtime: WebhookRuntime) -> AsyncIterator[httpx.AsyncClient]:
         yield instance
 
 
-@pytest.mark.asyncio
 async def test_health_and_invalid_signature(client: httpx.AsyncClient) -> None:
     assert (await client.get("/healthz")).json() == {"status": "ok"}
     response = await client.post(
@@ -94,40 +95,13 @@ async def test_health_and_invalid_signature(client: httpx.AsyncClient) -> None:
     assert response.status_code == 401
 
 
-@pytest.mark.asyncio
 async def test_valid_signature_dispatches_webhook(
-    store: Store, service, monkeypatch
+    store: Store, router
 ) -> None:
-    settings = ServerSettings.model_construct(
-        database_url="postgresql://localhost/test",
-        allowlist=["alice"],
-        github_webhook_secret="webhook-secret",
-        host="test",
-        port=0,
-        trigger_label="flow",
-        settle_seconds=75.0,
-        submit_grace_seconds=15.0,
-    )
-    runtime = WebhookRuntime(
-        EventRouter(
-            service,
-            settings,
-            bot_login="agentflow[bot]",
-            database=store.database,
-        ),
-        settings,
-        store,
-    )
+    runtime = WebhookRuntime(router, router.settings, store)
     application = create_app(runtime)
     transport = httpx.ASGITransport(app=application)
-    payload = {
-        "action": "labeled",
-        "label": {"name": "flow"},
-        "repository": {"full_name": "owner/repo"},
-        "issue": {"number": 7},
-        "sender": {"login": "alice"},
-        "installation": {"id": 42},
-    }
+    payload = issue_event(action="labeled")
     body = json.dumps(payload).encode()
     signature = "sha256=" + hmac.new(
         runtime.settings.github_webhook_secret.encode(), body, hashlib.sha256
@@ -162,7 +136,6 @@ def signed_headers(body: bytes) -> dict[str, str]:
                 b"webhook-secret", body, hashlib.sha256).hexdigest()}
 
 
-@pytest.mark.asyncio
 async def test_receipt_commit_failure_is_not_acknowledged(client, runtime, monkeypatch):
     def unavailable(*args):
         raise OperationalError("secret database URL")
@@ -173,7 +146,6 @@ async def test_receipt_commit_failure_is_not_acknowledged(client, runtime, monke
     assert "secret" not in response.text
 
 
-@pytest.mark.asyncio
 async def test_missing_delivery_identity_is_rejected(client):
     headers = signed_headers(b"{}")
     del headers["X-GitHub-Delivery"]
@@ -181,7 +153,6 @@ async def test_missing_delivery_identity_is_rejected(client):
 
 
 
-@pytest.mark.asyncio
 async def test_streamed_request_body_limit(client, runtime):
     runtime.settings.webhook_max_body_bytes = 3
 

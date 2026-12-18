@@ -9,8 +9,8 @@ from app.controler.reconciliation.ci import queue_ci_revision
 from app.controler.reconciliation.feedback import FeedbackReconciler
 from app.controler.workflow.service import ControlService
 from app.domain.models import FlowState, JobKind, JobState
+from tests.github import AsyncEndpoint, install_client
 from tests.test_coordinator import apply_result
-from tests.test_github_client import AsyncEndpoint, install_client
 from tests.test_revision_delivery import verified_result
 from tests.test_webhook_inbox import consumer
 from tests.workspace_fixtures import report_settled

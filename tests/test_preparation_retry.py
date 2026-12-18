@@ -20,7 +20,7 @@ from tests.test_revision_recovery import (
     pending_revision as pending_revision,  # noqa: PLC0414 - fixture re-export
 )
 from tests.test_revision_recovery import revision_resources as revision_resources  # noqa: PLC0414
-from tests.test_worker_session import _assignment
+from tests.wire import assignment_args
 from tests.worker_fixtures import server_callbacks
 from tests.workspace_fixtures import register_worker
 
@@ -34,7 +34,7 @@ async def test_initialization_does_not_block_other_flows(server_runtime):
     async def initialize(job, worker, token, epoch):
         if job.id == 1:
             await release.wait()
-        return ExecutionInputs(_assignment(job_id=job.id, flow_id=job.flow_id).task, None, None, None)
+        return ExecutionInputs(assignment_args(job_id=job.id, flow_id=job.flow_id).task, None, None, None)
 
     coordinator.initialize_execution = initialize
     enqueue = Mock()
@@ -62,7 +62,7 @@ async def test_reservations_renew_during_initialization_and_queue_wait_without_a
 
     async def initialize(*_):
         await release.wait()
-        return ExecutionInputs(_assignment().task, None, None, None)
+        return ExecutionInputs(assignment_args().task, None, None, None)
 
     def enqueue(initialized, inputs):
         waiting.append(initialized)
@@ -96,7 +96,7 @@ async def test_poll_drains_skills_then_sends_one_runnable_flow_head(server_runti
 
     requests = []
     for job_id, flow_id in ((1, 10), (2, 10), (3, 20)):
-        args = _assignment(job_id=job_id, flow_id=flow_id)
+        args = assignment_args(job_id=job_id, flow_id=flow_id)
         job = Mock(id=job_id, required_flow_id=flow_id, assignment_token=args.assignment_token,
                    state=JobState.RUNNING, assigned_worker_id="worker", workspace=args.workspace,
                    generation=args.generation, attempt_id=args.task.attempt_id)
