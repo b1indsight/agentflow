@@ -460,8 +460,8 @@ class ControlService:
                     else:
                         payload = failed_job.payload if failed_job else None
                         if kind is JobKind.INITIAL:
-                            initial_payload = payload if failed_job is not None and failed_job.kind is JobKind.INITIAL else None
-                            AttemptService(tx).enqueue_initial(fresh, initial_payload)
+                            initial = jobs_tx.latest_initial(fresh.required_attempt_id)
+                            AttemptService(tx).enqueue_initial(fresh, initial.payload if initial else None)
                         elif kind is JobKind.ASK and failed_job is not None:
                             AttemptService(tx).retry_ask(fresh, failed_job)
                         elif kind is JobKind.CODING and delivery is not None:

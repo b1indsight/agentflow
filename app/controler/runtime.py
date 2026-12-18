@@ -36,7 +36,7 @@ from app.controler.workflow.service import ControlService
 from app.domain.inference_models import InferenceError
 from app.github import GitHubApp
 from app.persistence.assignments import AssignmentStore
-from app.persistence.database import ControllerListener, Database, database_ready
+from app.persistence.database import Database, database_ready
 from app.persistence.results import ResultStore
 from app.persistence.reviews import ReviewStore
 from app.persistence.webhooks import WebhookStore
@@ -150,6 +150,7 @@ class ServerRuntime:
         )
         return ServerFlowCallbacks(
             worker_id=worker.worker_id, session=session, jobs=worker.jobs, tools=self.tools, renewals=renewals,
+            conversations=self.conversations,
             matching_backends=partial(matching_backends, self.gateway, self.worker_sessions),
             validate_active=worker.validate_active, is_stopping=worker.is_stopping,
         )
@@ -193,7 +194,7 @@ class ServerRuntime:
 
     def startup(self) -> None:
         self.database.init_db()
-        listener = ControllerListener(self.database.database_url)
+        listener = self.database.listener
         self.flow_events = FlowEventStream(listener.first_listen)
         self.service.plugins.register(self.flow_events)
         self.result_store.recover_claims()

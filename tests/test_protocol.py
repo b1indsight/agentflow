@@ -101,6 +101,29 @@ FLOW: dict[str, JsonValue] = {
 SESSION = "T-019eac3b-a60c-7a93-a442-3718f660fc8c"
 
 
+@pytest.mark.parametrize("method", ["flow.create_flow", "flow.send_coding_command", "flow.fork_flow"])
+def test_flow_command_preserves_flow_id_on_wire(method):
+    for item in (result(method, flow_id=42, error=None), result(method, flow_id=None, error="rejected")):
+        wire = json.loads(messages.parse_server_message(json.dumps(message([item]))).model_dump_json())
+        assert wire["payload"] == [item]
+
+
+def test_only_ambiguous_fork_returns_candidates():
+    candidates = [
+        {"id": key, "role": "user", "kind": "message", "content": {"text": "CSV"}} for key in ("a", "b")
+    ]
+    item = result("flow.fork_flow", candidates=candidates)
+    wire = json.loads(messages.parse_server_message(json.dumps(message([item]))).model_dump_json())
+    assert [entry["id"] for entry in wire["payload"][0]["candidates"]] == ["a", "b"]
+    for invalid in (
+        item | {"method": "flow.create_flow"}, item | {"method": "flow.send_coding_command"},
+        item | {"flow_id": 42}, item | {"error": "rejected"}, item | {"candidates": candidates[:1]},
+        result("flow.fork_flow"), result("flow.fork_flow", flow_id=42, error="rejected"),
+    ):
+        with pytest.raises(ValidationError):
+            messages.parse_server_message(json.dumps(message([invalid])))
+
+
 @pytest.mark.parametrize("task", [TASK, REVISION])
 def test_coding_agent_is_omitted_unless_selected(task):
     for fields in ({}, {"coding_agent": "amp"}):
@@ -281,7 +304,7 @@ def test_mixed_control_ack_and_business_have_independent_identities() -> None:
         [terminal_item, accept, history], control="heartbeat", **IDENTITY, ack=True, ack_id="c" * 32
     )
     parsed = messages.parse_worker_message(json.dumps(data))
-    assert PROTOCOL_VERSION == 53
+    assert PROTOCOL_VERSION == 54
     assert isinstance(parsed.payload[0], execution.ExecuteResult)
     assert parsed.payload[0].terminal() == terminal
     assert isinstance(parsed.payload[1], execution.AcceptResultRequest)

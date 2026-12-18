@@ -19,6 +19,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from app.domain.models import PushCapability, VcsKind
+from app.domain.vcs import is_commit_sha
 from app.worker.errors import VcsVerificationError
 from app.worker.workspace.credentials import git_credential_environment
 
@@ -127,10 +128,17 @@ async def filesystem_operation[**P, T](
         raise
 
 
+def verify_checkout(revision: str | None, expected: str | None, *, stage: str = "bootstrap") -> None:
+    """Reject invalid or mismatched baselines before publishing or reusing a checkout."""
+    if not is_commit_sha(revision, expected=expected):
+        raise VcsVerificationError(stage, "invalid or mismatched checkout commit")
+
+
 async def ensure_seed(
     seed: Path, repository: str, base_branch: str, remote: str, push_token: PushCapability | None,
+    base_sha: str | None = None,
 ) -> str:
-    """Return the current remote baseline, cloning a missing seed atomically.
+    """Return the pinned commit or current branch tip, cloning a missing seed atomically.
 
     Fetch into a private Git ref so seed checkouts, local branches and jj bookmarks stay
     intact. A failed refresh never returns an older cached baseline.
@@ -151,20 +159,23 @@ async def ensure_seed(
             "bootstrap", "git", "--git-dir", source_git, "remote", "get-url", remote, cwd=seed,
         )
         url = _canonical_remote_url(url, seed)
+        source = base_sha or f"refs/heads/{base_branch}"
         code, _, _ = await _run(
             "git", "-c", f"core.hooksPath={os.devnull}", "-c", "core.fsmonitor=false",
             "-c", "protocol.ext.allow=never", "--git-dir", source_git,
             "fetch", "--no-tags", "--no-recurse-submodules", "--no-auto-maintenance",
             "--no-write-fetch-head", "--refmap=", "--", url,
-            f"+refs/heads/{base_branch}:refs/agentflow/base",
+            f"+{source}:refs/agentflow/base",
             cwd=seed, stage="bootstrap", environment=environment,
         )
         if code:
             raise VcsVerificationError("bootstrap", f"repository fetch failed with exit {code}")
-        return await _required_stdout(
+        revision = await _required_stdout(
             "bootstrap", "git", "--git-dir", source_git, "rev-parse", "--verify",
             "refs/agentflow/base^{commit}", cwd=seed,
         )
+        verify_checkout(revision, base_sha)
+        return revision
     temporary = Path(tempfile.mkdtemp(prefix=f"{seed.name}.clone-", dir=seed.parent))
     try:
         # Clone outside any checkout. Local Git configuration must not rewrite the fixed URL.
@@ -179,7 +190,10 @@ async def ensure_seed(
         if code:
             raise VcsVerificationError("bootstrap", f"repository clone failed with exit {code}")
         require_repository(temporary)
-        revision = await _required_stdout("bootstrap", "git", "rev-parse", "HEAD", cwd=temporary)
+        revision = await _required_stdout(
+            "bootstrap", "git", "rev-parse", "--verify", (base_sha or "HEAD") + "^{commit}", cwd=temporary,
+        )
+        verify_checkout(revision, base_sha)
         if seed.exists():
             seed.rmdir()  # Fails without touching contents if another process populated it.
         temporary.rename(seed)
@@ -264,21 +278,19 @@ async def prepare_vcs_context(
 ) -> VcsExecutionContext:
     """Snapshot candidate backend revisions without selecting a backend for CodingAgent."""
 
-    git_base = await _optional_stdout("git", "rev-parse", "HEAD", cwd=repo_path)
-    jj = ("jj", "--ignore-working-copy") if ignore_working_copy else ("jj",)
-    jj_base = await _optional_stdout(
-        *jj, "log", "-r", "@", "--no-graph", "-T", "commit_id ++ \"\\n\"", cwd=repo_path
-    )
-    jj_ancestor = await _optional_stdout(
-        *jj,
-        "log",
-        "-r",
-        "parents(@)",
-        "--no-graph",
-        "-T",
-        'commit_id ++ "\\n"',
-        cwd=repo_path,
-    )
+    # Both CLIs search parent directories, which may belong to a different repository.
+    require_repository(repo_path)
+    git_base = jj_base = jj_ancestor = None
+    if (repo_path / ".git").exists():
+        git_base = await _optional_stdout("git", "rev-parse", "HEAD", cwd=repo_path)
+    if (repo_path / ".jj").is_dir():
+        jj = ("jj", "--ignore-working-copy") if ignore_working_copy else ("jj",)
+        jj_base = await _optional_stdout(
+            *jj, "log", "-r", "@", "--no-graph", "-T", 'commit_id ++ "\\n"', cwd=repo_path,
+        )
+        jj_ancestor = await _optional_stdout(
+            *jj, "log", "-r", "parents(@)", "--no-graph", "-T", 'commit_id ++ "\\n"', cwd=repo_path,
+        )
     if git_base is None and jj_base is None:
         raise VcsVerificationError("discovery", "repository has neither usable git nor jj metadata")
     git_remote_url = await _git_remote_url(repo_path, remote) if git_base is not None else None
@@ -419,7 +431,6 @@ async def prepare_pr_context(
     repo_path: Path, branch: str, push_token: PushCapability | None = None, *, remote: str = "origin",
 ) -> VcsExecutionContext:
     """Observe the remote delivery baseline without changing the agent's checkout."""
-    require_repository(repo_path)
     context = await prepare_vcs_context(repo_path, branch, remote=remote, ignore_working_copy=True)
     if context.git_remote_url is None:
         raise VcsVerificationError("binding", "PR updates require Git or colocated jj metadata")

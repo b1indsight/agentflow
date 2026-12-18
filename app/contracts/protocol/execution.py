@@ -35,6 +35,9 @@ from app.domain.models import (
     WorkspaceBinding,
     WorkspaceDiff,
 )
+from app.domain.vcs import CommitSha
+
+_BaseSha = Annotated[CommitSha | None, Field(exclude_if=lambda value: value is None)]
 
 
 class WorkspaceInitTask(ProtocolModel):
@@ -43,10 +46,13 @@ class WorkspaceInitTask(ProtocolModel):
     attempt_id: int
     repo: str
     base_branch: str
+    base_sha: _BaseSha = None
 
 
 class WorkspaceInitResult(ProtocolModel):
     kind: Literal["workspace_init"] = "workspace_init"
+    # Older receipts did not include the revision. Keep their serialized digests stable.
+    base_sha: _BaseSha = None
 
 
 class AskTask(ProtocolModel):

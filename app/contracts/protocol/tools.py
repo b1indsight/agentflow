@@ -9,6 +9,7 @@ from pydantic import Field, field_validator, model_validator
 
 from app.contracts.catalog import ModelId
 from app.contracts.console import Phase
+from app.contracts.conversation import HistoryItem
 from app.contracts.protocol.common import (
     ExecutionIdentity,
     ProtocolModel,
@@ -69,7 +70,35 @@ class SendCodingCommand(ProtocolModel):
         return SendCodingCommandCall(**call_header(), method="flow.send_coding_command", arguments=identity, command=self)
 
 
-type FlowCommand = CreateFlow | SendCodingCommand
+class ForkFlow(ProtocolModel):
+    """Select an inclusive cutoff, defaulting to the latest visible message."""
+
+    flow_id: int = Field(strict=True, gt=0, le=2**63 - 1)
+    through: str | None = Field(default=None, min_length=1, max_length=2000, pattern=r"[^\s]")
+    through_item_id: str | None = Field(default=None, min_length=1, max_length=100, pattern=r"[^\s]")
+
+    @model_validator(mode="after")
+    def _one_selector(self) -> ForkFlow:
+        if self.through is not None and self.through_item_id is not None:
+            raise ValueError("choose either through or through_item_id")
+        return self
+
+    def to_call(self, identity: ExecutionIdentity) -> ForkFlowCall:
+        return ForkFlowCall(**call_header(), method="flow.fork_flow", arguments=identity, command=self)
+
+
+# History selection, the 60s inference budget, and settlement.
+FORK_TIMEOUT_SECONDS = 110
+
+
+class ForkFlowCall(_ExecutionCall):
+    method: Literal["flow.fork_flow"]
+    arguments: ExecutionIdentity
+    command: ForkFlow
+
+
+type FlowCommandOutcome = int | list[HistoryItem]
+type FlowCommand = CreateFlow | SendCodingCommand | ForkFlow
 
 
 class CreateFlowCall(_ExecutionCall):
@@ -84,15 +113,24 @@ class SendCodingCommandCall(_ExecutionCall):
     command: SendCodingCommand
 
 
-type FlowCommandCall = CreateFlowCall | SendCodingCommandCall
+type FlowCommandCall = CreateFlowCall | SendCodingCommandCall | ForkFlowCall
 
 
 class FlowCommandResult(ToolResult):
-    _outcome_spec = ("flow_id", "error", "flow command requires exactly one outcome")
-
-    method: Literal["flow.create_flow", "flow.send_coding_command"]
+    method: Literal["flow.create_flow", "flow.send_coding_command", "flow.fork_flow"]
     flow_id: int | None = None
+    candidates: list[HistoryItem] | None = Field(
+        default=None, min_length=2, max_length=100, exclude_if=lambda value: value is None,
+    )
     error: str | None = None
+
+    @model_validator(mode="after")
+    def _check_result(self) -> FlowCommandResult:
+        if sum(value is not None for value in (self.flow_id, self.candidates, self.error)) != 1:
+            raise ValueError("flow command requires exactly one of flow_id, candidates or error")
+        if self.candidates is not None and self.method != "flow.fork_flow":
+            raise ValueError("only fork can return conversation matches")
+        return self
 
 
 class FlowSearchQuery(ProtocolModel):

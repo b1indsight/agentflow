@@ -209,3 +209,33 @@ async def test_create_flow_rechecks_assignment_after_model_discovery(store, prep
     reply = await call(command=tools.CreateFlow(task_content="Add tests", model="custom"))
     assert reply.error == "inactive coding assignment"
     assert [row.id for row in ConsoleStore(store.database).flows().items] == [source.id]
+
+
+async def test_fork_rechecks_authority_before_returning_excerpts(store, prepared_initial, server_runtime, monkeypatch):
+    from app.contracts.conversation import HistoryItem, HistoryPage
+    from tests.test_conversation_history import SESSION
+
+    source, _, _, request, _ = prepared_initial
+    runtime = server_runtime()
+    call = flow_route(store, runtime, request.arguments.job_id)
+
+    attempt = store.attempts.get_current_attempt(source)
+    attempt.codex_session_id = SESSION
+    store.attempts.update_attempt(attempt)
+
+    async def read_and_stop(*args):
+        with store.transaction() as tx:
+            tx.lock_workflow(source.id)
+            tx.stops.request(source.id)
+        return HistoryPage(session_id=SESSION, items=[
+            HistoryItem(id=f"{SESSION}:{index}", role="user", kind="message", content={"text": "CSV"})
+            for index in (1, 2)
+        ])
+
+    read = AsyncMock(side_effect=read_and_stop)
+    monkeypatch.setattr(runtime.conversations.broker, "query", read)
+    other = store.flows.create_flow("other/repo", 1, 99)
+    assert (await call(command=tools.ForkFlow(flow_id=other.id))).error == "fork_source_unavailable"
+    read.assert_not_awaited()
+    result = await call(command=tools.ForkFlow(flow_id=source.id, through="CSV"))
+    assert result.error == "inactive coding assignment" and result.flow_id is None and result.candidates is None

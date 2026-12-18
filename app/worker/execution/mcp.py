@@ -20,8 +20,10 @@ from pydantic import SecretStr
 from app.contracts.protocol.tools import (
     CreateFlow,
     FlowCommand,
+    FlowCommandOutcome,
     FlowSearchPage,
     FlowSearchQuery,
+    ForkFlow,
     SendCodingCommand,
 )
 from app.domain.delivery_models import DeliveryReceipt
@@ -29,6 +31,16 @@ from app.worker.workspace.vcs import VcsExecutionContext, VcsOutcome, verify_pus
 
 _COMMANDS: dict[str, tuple[type[FlowCommand], str]] = {
     "create_flow": (CreateFlow, "Create a Flow with an optional base branch and coding model. Returns flow_id."),
+    "fork_flow": (
+        ForkFlow,
+        (
+            "Summarize requirements and start an independent Flow on the original base branch. "
+            "Use the recorded starting commit when available. "
+            "Only the source Flow's current Attempt is available. Defaults to its latest message. "
+            "Use through for an inclusive literal excerpt. If ambiguous, ask the user "
+            "to choose, then replace through with through_item_id. A unique selection waits for creation and returns flow_id."
+        ),
+    ),
     "send_coding_command": (
         SendCodingCommand,
         "Queue a coding instruction by Flow ID, including across repositories and installations. Returns flow_id.",
@@ -37,7 +49,7 @@ _COMMANDS: dict[str, tuple[type[FlowCommand], str]] = {
 
 
 class FlowToolCaller(Protocol):
-    async def flow_command(self, command: FlowCommand) -> int: ...
+    async def flow_command(self, command: FlowCommand) -> FlowCommandOutcome: ...
 
     async def search_flows(self, query: FlowSearchQuery) -> FlowSearchPage: ...
 
@@ -195,7 +207,14 @@ class WorkerMCP:
                     data = page.model_dump(mode="json")
                 else:
                     schema, _ = _COMMANDS[name]
-                    data = {"flow_id": await self.caller.flow_command(schema.model_validate(arguments))}
+                    command_result = await self.caller.flow_command(schema.model_validate(arguments))
+                    if isinstance(command_result, int):
+                        data = {"flow_id": command_result}
+                    else:
+                        data = {"state": "ambiguous", "candidates": [
+                            {"item_id": item.id, "role": item.role, "timestamp": item.timestamp,
+                             "excerpt": item.content.text} for item in command_result
+                        ]}
             except (RuntimeError, ConnectionError, TimeoutError) as exc:
                 return {"isError": True, "content": [{"type": "text", "text": str(exc)}]}
             return {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False)}],

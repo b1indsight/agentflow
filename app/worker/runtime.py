@@ -40,14 +40,17 @@ from app.contracts.protocol.execution import (
 from app.contracts.protocol.messages import ServerMessageUnion, WorkerMessage, WorkerMessageUnion
 from app.contracts.protocol.queries import FileRegister, FileRegistered
 from app.contracts.protocol.tools import (
+    FORK_TIMEOUT_SECONDS,
     CreateFlowCall,
     FlowCommand,
     FlowCommandCall,
+    FlowCommandOutcome,
     FlowCommandResult,
     FlowSearchCall,
     FlowSearchPage,
     FlowSearchQuery,
     FlowSearchResult,
+    ForkFlowCall,
 )
 from app.contracts.protocol.workspace import RenewPushCredential, RenewPushCredentialResult
 from app.contracts.validation import parse_server_input
@@ -491,10 +494,12 @@ class WorkerRuntime:
         assert response.page is not None
         return response.page
 
-    async def _flow_command(self, identity: ExecutionIdentity, command: FlowCommand) -> int:
+    async def _flow_command(self, identity: ExecutionIdentity, command: FlowCommand) -> FlowCommandOutcome:
         response = await self._flow_request(command.to_call(identity), FlowCommandResult)
-        assert response.flow_id is not None
-        return response.flow_id
+        if response.flow_id is not None:
+            return response.flow_id
+        assert response.candidates is not None
+        return response.candidates
 
     async def _flow_request[R: (FlowSearchResult, FlowCommandResult)](
         self, call: FlowSearchCall | FlowCommandCall, reply_type: type[R],
@@ -502,7 +507,8 @@ class WorkerRuntime:
         try:
             # Model discovery on the controller can take up to 30 seconds.
             discover = isinstance(call, CreateFlowCall) and call.command.model is not None
-            response = await self._request_server(call, reply_type, timeout=40.0 if discover else 10.0)
+            timeout = FORK_TIMEOUT_SECONDS + 5 if isinstance(call, ForkFlowCall) else 40.0 if discover else 10.0
+            response = await self._request_server(call, reply_type, timeout=timeout)
         except TimeoutError:
             raise WorkerProtocolError("Flow tool timed out") from None
         except SessionClosed:

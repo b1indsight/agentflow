@@ -130,6 +130,18 @@ async def acquire(
     return workspace.binding
 
 
+async def test_reused_workspace_must_still_match_the_pinned_commit(tmp_path):
+    # A repeated INITIAL for the same allocation skips fetch and clone.
+    _, _, seed, pool = seeded_pool(tmp_path, limit=1)
+    older = _git("rev-parse", "HEAD", cwd=seed)
+    (seed / "README.md").write_text("updated\n")
+    commit_and_push(seed, "advance main")
+    binding = await acquire(pool, 1)
+    with pytest.raises(VcsVerificationError, match="mismatched checkout commit"):
+        await pool.get(binding, initial_target=lambda: binding, base_branch="main", base_sha=older,
+                       skills=SkillService.for_pool(pool))
+
+
 async def test_creation_and_workspace_accept_the_same_base_branch(tmp_path):
     # A valid intake branch must survive the real worker fetch and checkout.
     _, _, seed, pool = seeded_pool(tmp_path, limit=1)

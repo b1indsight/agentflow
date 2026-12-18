@@ -10,6 +10,8 @@ from typing import Any
 
 from psycopg.rows import kwargs_row
 
+from app.contracts.protocol.execution import Succeeded, WorkspaceInitResult
+from app.contracts.receipts import decode_result_inbox
 from app.domain.branches import flow_base_branch
 from app.domain.flow_policy import (
     LEDGER_COLUMNS,
@@ -28,6 +30,7 @@ from app.domain.models import (
     FlowDelivery,
     FlowExecution,
     FlowState,
+    Job,
 )
 from app.github import PullRequestMerge
 from app.persistence.activity import ActivityStore
@@ -87,6 +90,24 @@ class AttemptStore(Repository):
             "SELECT assigned_worker_id FROM jobs WHERE attempt_id=%s AND kind IN ('initial','coding','revision')"
             " AND assigned_worker_id IS NOT NULL ORDER BY (kind='initial'), id DESC LIMIT 1", (attempt_id,),
         )
+
+    def initial_sha(self, attempt_id: int, execution: FlowExecution) -> str | None:
+        """Only a verified initialization receipt can pin a fork's starting commit."""
+        job = self._db.one(
+            "SELECT * FROM jobs WHERE attempt_id=%s AND kind='initial' AND state='done'"
+            " AND assigned_worker_id=%s AND workspace=%s AND generation=%s ORDER BY id DESC LIMIT 1",
+            (attempt_id, execution.worker_id, execution.workspace, execution.generation), model=Job,
+        )
+        if job is None:
+            return None
+        if job.result_payload is None or job.result_digest is None:
+            raise ValueError("missing initialization receipt")
+        terminal = decode_result_inbox(
+            job.result_payload, job_id=job.id, assignment_token=job.assignment_token, result_digest=job.result_digest,
+        ).terminal
+        if isinstance(terminal, Succeeded) and isinstance(terminal.result, WorkspaceInitResult):
+            return terminal.result.base_sha
+        raise ValueError("invalid initialization receipt")
 
     def update_attempt(self, attempt: Attempt) -> None:
         """Update session progress independently of any concurrent delivery changes."""
@@ -230,8 +251,9 @@ class FlowStore(Repository):
         self.select_owner(selected)
         return selected
 
-    def get_flow(self, flow_id: int) -> Flow | None:
-        return self._db.one("SELECT * FROM flows WHERE id=%s", (flow_id,), model=Flow)
+    def get_flow(self, flow_id: int, *, for_share: bool = False) -> Flow | None:
+        lock = " FOR SHARE" if for_share else ""
+        return self._db.one("SELECT * FROM flows WHERE id=%s" + lock, (flow_id,), model=Flow)
 
     def set_child_flow_ids(self, flow_id: int, child_flow_ids: list[int]) -> Flow:
         """Replace child links in order, checking references since arrays cannot have foreign keys."""

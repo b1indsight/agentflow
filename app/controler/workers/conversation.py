@@ -6,6 +6,7 @@ import asyncio
 import base64
 import hashlib
 import json
+from collections.abc import AsyncIterator
 
 from pydantic import ValidationError
 
@@ -15,6 +16,7 @@ from app.contracts.conversation import (
     ConversationFailure,
     ConversationItem,
     ConversationPage,
+    HistoryItem,
     HistoryPage,
     HistoryQuery,
     SessionHistory,
@@ -100,6 +102,31 @@ class ConversationService:
         if len(attempts) > 128:
             raise ConversationFailure("history_limit")
         return execution.worker_id, list(attempts.values())
+
+    async def iter_items(self, attempt_id: int) -> AsyncIterator[HistoryItem]:
+        """Read one Attempt directly, without building cross-session console pages."""
+        attempt = await asyncio.to_thread(self.attempts.get_attempt, attempt_id)
+        if not attempt or not attempt.codex_session_id:
+            raise ConversationFailure("no_session")
+        owner = await asyncio.to_thread(self.attempts.session_worker, attempt_id)
+        if owner is None:
+            raise ConversationFailure("worker_unavailable")
+        cursor = None
+        while True:
+            try:
+                query = HistoryQuery(session_id=attempt.codex_session_id, cursor=cursor)
+            except ValidationError as exc:
+                raise ConversationFailure("history_unreadable") from exc
+            page = await self.broker.query(owner, query)
+            if page.status != "available":
+                raise ConversationFailure("history_unavailable")
+            for item in page.items:
+                yield item
+            if not page.has_more:
+                return
+            if not page.next_cursor or page.next_cursor == query.cursor:
+                raise ConversationFailure("cursor_invalid")
+            cursor = page.next_cursor
 
     async def read(self, flow_id: int, cursor: str | None, limit: int) -> ConversationPage:
         """Read one session per HTTP page; control owns cross-session continuation."""

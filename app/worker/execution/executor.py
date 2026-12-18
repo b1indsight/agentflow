@@ -187,8 +187,8 @@ class WorkerExecutor:
         scope = push_redactions.set(self.state.push_tokens)
         try:
             if isinstance(task, WorkspaceInitTask):
-                await self._open_workspace(assignment, secret)
-                return WorkspaceInitResult()
+                workspace = await self._open_workspace(assignment, secret)
+                return WorkspaceInitResult(base_sha=workspace.baseline)
 
             if task.coding_agent is None or task.coding_agent == self.code_agent.backend:
                 agent: CodingAgent | None = self.code_agent
@@ -233,7 +233,7 @@ class WorkerExecutor:
             capability = await self._credentials(secret, task.repo, assignment)
             workspace = await self.workspaces.get(
                 binding, initial_target=lambda: self.state.workspace_target(assignment),
-                base_branch=task.base_branch, push_token=capability, skills=self.skills,
+                base_branch=task.base_branch, base_sha=task.base_sha, push_token=capability, skills=self.skills,
             )
         else:
             try:

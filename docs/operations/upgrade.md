@@ -14,11 +14,15 @@ agentflow worker-import
 
 命令创建登录表并导入原 ID 与 token 摘要，名称默认沿用原 ID。重复导入相同映射不会改动记录。若已有 ID 或 token 对应另一台机器，整批导入回滚。核对原映射后再试。仅在导入成功后切换控制端。新版服务只查库，移除旧环境变量不会撤销已导入的凭据。
 
-旧版 v53 worker 继续使用原 ID、token 和目录。用 `agentflow workers` 核实原 ID 上线，再逐台升级 worker。新版 worker 需要握手响应头 `X-FlowTool-Worker-ID`，不能先连旧控制端。保留原工作区、任务绑定和 SQLite，不要为现有根目录重新签发 token。新安装直接[签发新身份](../deployment/README.md)。
+升级时保留原 ID、token 和目录。先升级控制端，再启动同版本的 worker，用 `agentflow workers` 核实原 ID 上线。新版 worker 需要握手响应头 `X-FlowTool-Worker-ID`，不能先连旧控制端。保留原工作区、任务绑定和 SQLite，不要为现有根目录重新签发 token。新安装直接[签发新身份](../deployment/README.md)。
 
 ## 协议与数据库版本
 
-当前 serve 与 worker 使用[协议 v53](../../app/contracts/protocol/common.py#L13)。v52 与 v53 无法混用。每轮 agent 操作统一为编码 Job，会话归档 Job 通过 `worker.flow_archived` 接收执行回执。升级前先结清旧回执并归档所有 Flow，再一起升级控制端与 worker。控制端启动时为 Attempt 添加等待输入标志、更新控制台视图，并把待发归档通知迁入 `session_archive` Job，保留目标 worker 和会话 ID。[统一编码轮次](../plan/unify-coding-turns.md)
+当前 serve 与 worker 使用[协议 v54](../../app/contracts/protocol/common.py#L13)，两端需一同升级。早期有损 fork 预览版也曾使用 v54，但消息格式不同。使用过预览版的部署请先让已受理的 fork 完成，再同时替换两端。
+
+[有损 fork](../feature-walkthroughs/conversation.md#四从已有会话创建独立-flow) 沿用源分支。Worker 通过 `WorkspaceInitResult.base_sha` 报告实际检出的提交，仅在已校验的回执含有 SHA 时固定新 Flow 的起点。命令成功时仍返回 `flow_id`，仅在 fork 匹配多条消息时返回 `candidates`。此功能沿用现有推理 Job 存储，无需新增表。
+
+从 v52 升级时请留意 v53 的变化。每轮 agent 操作统一为编码 Job，会话归档 Job 通过 `worker.flow_archived` 接收执行回执。升级前先结清旧回执并归档所有 Flow，再一起升级控制端与 worker。控制端启动时为 Attempt 添加等待输入标志、更新控制台视图，并把待发归档通知迁入 `session_archive` Job，保留目标 worker 和会话 ID。[统一编码轮次](../plan/unify-coding-turns.md)
 
 worker 首次打开旧 SQLite 库时，在同一事务内把已确认的 v42 coding 和 revision 回执移到本地历史字段，保留原始回执、摘要和派发标识供核验。
 首次部署选择新数据库/schema 与新 worker root，serve/worker 固定到同一 commit/镜像 digest；

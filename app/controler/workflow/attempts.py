@@ -30,6 +30,7 @@ class AttemptService:
 
     def create_attempt(
         self, flow: Flow, *, coding_agent: CodingBackend | None = None, coding_model: str | None = None,
+        base_sha: str | None = None,
     ) -> Flow:
         """Select a new Attempt, enqueue workspace initialization and return the updated Flow."""
         started_at = flow.created_at if flow.current_attempt_id is None else self._database.now()
@@ -37,13 +38,15 @@ class AttemptService:
             flow.id, coding_agent=coding_agent, coding_model=coding_model, created_at=started_at,
         )
         flow = self._flows.select_attempt(flow, attempt)
-        self.enqueue_initial(flow)
+        self.enqueue_initial(flow, base_sha=base_sha)
         return flow
 
-    def enqueue_initial(self, flow: Flow, payload: dict | None = None) -> Job:
+    def enqueue_initial(self, flow: Flow, payload: dict | None = None, *, base_sha: str | None = None) -> Job:
         details = dict(payload or {})
+        if "workspace_init" in details:
+            base_sha = WorkspaceInitTask.model_validate(details["workspace_init"]).base_sha
         task = WorkspaceInitTask(flow_id=flow.id, attempt_id=flow.required_attempt_id,
-                                 repo=flow.repo, base_branch=flow.base_branch)
+                                 repo=flow.repo, base_branch=flow.base_branch, base_sha=base_sha)
         details["workspace_init"] = task.model_dump(mode="json")
         return self._jobs.enqueue_job(flow, JobKind.INITIAL, details)
 

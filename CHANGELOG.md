@@ -8,6 +8,8 @@
 
 ## Unreleased
 
+- 新增 MCP 工具 [`fork_flow`](docs/feature-walkthroughs/conversation.md#四从已有会话创建独立-flow)。可按原文选取当前 Attempt 的历史截点，隐藏工具内容并提炼需求。工具在同一次调用中创建独立任务并返回新 Flow 的 ID。新 Flow 沿用源分支，仅在已校验的初始化回执含有 SHA 时固定提交。控制端和 Worker 需一同升级至协议 v54。
+
 - 精简 Python 全量测试，复用只读 Git 初始仓库，减少重复建库、工具启动和固定等待。每个用例仍独占可写工作区、远端和数据库模式。详见[测试整理记录](docs/plan/test-consolidation.md)。
 
 - Worker 启动检查与编码子进程过滤统一按不区分大小写的变量名识别凭据。开启执行时，环境中的 Judge 密钥和 Metrics 令牌也会阻止启动。

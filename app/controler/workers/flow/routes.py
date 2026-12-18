@@ -6,20 +6,26 @@ from collections.abc import Awaitable, Callable
 from app.communication.dispatch import Dispatcher
 from app.communication.server_protocol import ProtocolViolation
 from app.communication.session import Session
+from app.contracts.conversation import ConversationFailure
 from app.contracts.protocol.common import ToolCall, result_header
 from app.contracts.protocol.messages import ServerMessageUnion, WorkerMessageUnion
 from app.contracts.protocol.tools import (
+    FORK_TIMEOUT_SECONDS,
     CreateFlowCall,
     FlowCommandCall,
+    FlowCommandOutcome,
     FlowCommandResult,
     FlowSearchCall,
     FlowSearchResult,
     FlowToolErrorKind,
     FlowToolRequest,
     FlowToolResponse,
+    ForkFlowCall,
     SendCodingCommandCall,
 )
+from app.controler.workers.conversation import ConversationService
 from app.controler.workers.credentials import PushCredentialRenewals
+from app.controler.workers.flow.fork_history import ForkRejected
 from app.controler.workers.flow.service import FlowToolRejected, FlowToolService
 from app.domain.models import CodingBackend
 from app.persistence.jobs import JobStore
@@ -35,6 +41,7 @@ class ServerFlowCallbacks:
         session: Session[WorkerMessageUnion, ServerMessageUnion],
         jobs: JobStore,
         tools: FlowToolService,
+        conversations: ConversationService,
         matching_backends: Callable[[str], Awaitable[list[CodingBackend]]],
         renewals: PushCredentialRenewals,
         validate_active: Callable[[int, str], None],
@@ -42,6 +49,7 @@ class ServerFlowCallbacks:
     ) -> None:
         self.worker_id, self.session = worker_id, session
         self.jobs, self.tools = jobs, tools
+        self.conversations = conversations
         self.matching_backends = matching_backends
         self.renewals = renewals
         self.validate_active, self.is_stopping = validate_active, is_stopping
@@ -57,6 +65,7 @@ class ServerFlowCallbacks:
         self.renewals.bind(routes)
         routes.register_unrouted(self.on_unrouted)
         routes.register("flow.open_pr", FlowToolRequest, self.on_tool)
+        routes.register("flow.fork_flow", ForkFlowCall, self.on_command)
         routes.register("flow.create_flow", CreateFlowCall, self.on_command)
         routes.register("flow.send_coding_command", SendCodingCommandCall, self.on_command)
         routes.register("flow.search_flows", FlowSearchCall, self.on_search)
@@ -68,16 +77,24 @@ class ServerFlowCallbacks:
         self.validate_active(item.arguments.job_id, item.arguments.assignment_token)
         header = result_header(item.message_id)
         try:
-            flow_id = await self._dispatch_command(item)
-        except FlowToolRejected as exc:
+            outcome = await self._dispatch_command(item)
+        except TimeoutError:
+            result = FlowCommandResult(**header, method=item.method, error="query_timeout")
+        except (FlowToolRejected, ForkRejected, ConversationFailure) as exc:
             result = FlowCommandResult(**header, method=item.method, error=str(exc))
         else:
-            result = FlowCommandResult(**header, method=item.method, flow_id=flow_id)
+            if isinstance(outcome, int):
+                result = FlowCommandResult(**header, method=item.method, flow_id=outcome)
+            else:
+                result = FlowCommandResult(**header, method=item.method, candidates=outcome)
         await self.session.send_payload(result)
 
-    async def _dispatch_command(self, item: FlowCommandCall) -> int:
+    async def _dispatch_command(self, item: FlowCommandCall) -> FlowCommandOutcome:
         if self.is_stopping(item.arguments.job_id):
             raise FlowToolRejected(FlowToolErrorKind.STALE_ASSIGNMENT, "assignment stopping")
+        if isinstance(item, ForkFlowCall):
+            async with asyncio.timeout(FORK_TIMEOUT_SECONDS):
+                return await self.tools.fork_flow(item, self.conversations, self.worker_id, self.epoch)
         if isinstance(item, CreateFlowCall):
             # Finish discovery before the transaction rechecks and locks the assignment.
             matches = await self.matching_backends(item.command.model) if item.command.model else []

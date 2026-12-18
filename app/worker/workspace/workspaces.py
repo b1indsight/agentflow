@@ -36,6 +36,7 @@ from app.worker.workspace.vcs import (
     ensure_seed,
     filesystem_operation,
     require_repository,
+    verify_checkout,
 )
 from app.worker.workspace.workspace import Workspace, WorkspaceOwnershipError
 
@@ -315,7 +316,7 @@ class RepositoryWorkspaces:
     async def get(
         self, binding: WorkspaceBinding, *,
         initial_target: Callable[[], WorkspaceBinding] | None = None,
-        base_branch: str | None = None, remote: str = "origin",
+        base_branch: str | None = None, base_sha: str | None = None, remote: str = "origin",
         push_token: PushCapability | None = None, skills: SkillService | None = None,
     ) -> Workspace:
         """Return a usable checkout with a baseline and completed always-on skill setup.
@@ -326,7 +327,7 @@ class RepositoryWorkspaces:
         if initial_target is not None:
             if base_branch is None or skills is None:
                 raise ValueError("INITIAL requires a base branch and skill service")
-            await self._initialize(binding, initial_target, base_branch, remote, push_token, skills)
+            await self._initialize(binding, initial_target, base_branch, base_sha, remote, push_token, skills)
         workspace, _ = self._ready(binding)
         workspace._locate = self._ready
         workspace._lock = self._repository_locks[binding.repository]
@@ -334,7 +335,7 @@ class RepositoryWorkspaces:
 
     async def _initialize(
         self, target: WorkspaceBinding, current_target: Callable[[], WorkspaceBinding],
-        base_branch: str, remote: str, push_token: PushCapability | None, skills: SkillService,
+        base_branch: str, base_sha: str | None, remote: str, push_token: PushCapability | None, skills: SkillService,
     ) -> None:
         """Resume the authorized INITIAL from the last durable preparation step."""
         def authorize() -> None:
@@ -355,6 +356,7 @@ class RepositoryWorkspaces:
             workspace = self.for_assignment(target, initial=True)
             same = workspace.flow_id is not None and workspace.binding == target
             if same and workspace.revision is not None:
+                verify_checkout(workspace.revision, base_sha, stage="workspace")
                 if not workspace.preparing:
                     return
                 require_repository(self._directory(workspace))
@@ -366,7 +368,7 @@ class RepositoryWorkspaces:
                 seed = self._managed(Path("repos", owner, name))
                 seed.parent.mkdir(parents=True, exist_ok=True)
                 # A failed fetch must leave the previous allocation untouched.
-                revision = await ensure_seed(seed, target.repository, base_branch, remote, push_token)
+                revision = await ensure_seed(seed, target.repository, base_branch, remote, push_token, base_sha)
                 authorize()
                 workspace = self._begin_preparation(target)
                 path = self._directory(workspace)
