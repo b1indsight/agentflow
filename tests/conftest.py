@@ -48,6 +48,16 @@ def system_git():
 
 
 @pytest.fixture
+def offline_gh(tmp_path_factory, monkeypatch):
+    """Satisfy Worker preflight for scripted agents without invoking a host GitHub CLI."""
+    directory = tmp_path_factory.mktemp("offline-gh")
+    gh = directory / "gh"
+    gh.write_text("#!/bin/sh\necho 'unexpected gh call in offline test' >&2\nexit 1\n")
+    gh.chmod(0o700)
+    monkeypatch.setenv("PATH", f"{directory}{os.pathsep}{os.environ['PATH']}")
+
+
+@pytest.fixture
 def fast_server_poll(monkeypatch):
     # Keep the real MCP socket, HTTP exchanges and shutdown. Only accelerate Uvicorn's
     # polling and drain intervals, leaving application sleeps and deadlines unchanged.

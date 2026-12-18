@@ -23,6 +23,8 @@ from tests.test_vcs import _git, _git_fixture
 from tests.wire import assignment_args
 from tests.worker_storage import journal_json, manifest_json, prepare_workspace
 
+pytestmark = pytest.mark.usefixtures("offline_gh")
+
 
 class RecordingAgent(CodingAgent):
     backend = "codex"
@@ -389,7 +391,7 @@ async def test_initial_preparation_failure_does_not_start_agent_or_expose_token(
     elif problem == "mismatch":
         secret = secret.model_copy(update={"repository": "another/repo"})
     elif problem == "missing-gh":
-        monkeypatch.setattr("app.worker.workspace.credentials.shutil.which", lambda *_args, **_kwargs: None)
+        monkeypatch.setenv("PATH", str(tmp_path))
     else:
         async def failed_prepare(*args, **kwargs):
             raise VcsVerificationError("bootstrap", problem)
@@ -404,6 +406,8 @@ async def test_initial_preparation_failure_does_not_start_agent_or_expose_token(
             journal.assignment.task, secret, tool_caller=RecordingToolCaller(),
         )
     assert not agent.started
+    if problem == "missing-gh":
+        assert "required executable is unavailable: gh" in str(failure.value)
     assert "push-token" not in str(failure.value)
 
 
