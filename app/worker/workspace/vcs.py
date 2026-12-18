@@ -278,21 +278,19 @@ async def prepare_vcs_context(
 ) -> VcsExecutionContext:
     """Snapshot candidate backend revisions without selecting a backend for CodingAgent."""
 
-    git_base = await _optional_stdout("git", "rev-parse", "HEAD", cwd=repo_path)
-    jj = ("jj", "--ignore-working-copy") if ignore_working_copy else ("jj",)
-    jj_base = await _optional_stdout(
-        *jj, "log", "-r", "@", "--no-graph", "-T", "commit_id ++ \"\\n\"", cwd=repo_path
-    )
-    jj_ancestor = await _optional_stdout(
-        *jj,
-        "log",
-        "-r",
-        "parents(@)",
-        "--no-graph",
-        "-T",
-        'commit_id ++ "\\n"',
-        cwd=repo_path,
-    )
+    # Both CLIs search parent directories, which may belong to a different repository.
+    require_repository(repo_path)
+    git_base = jj_base = jj_ancestor = None
+    if (repo_path / ".git").exists():
+        git_base = await _optional_stdout("git", "rev-parse", "HEAD", cwd=repo_path)
+    if (repo_path / ".jj").is_dir():
+        jj = ("jj", "--ignore-working-copy") if ignore_working_copy else ("jj",)
+        jj_base = await _optional_stdout(
+            *jj, "log", "-r", "@", "--no-graph", "-T", 'commit_id ++ "\\n"', cwd=repo_path,
+        )
+        jj_ancestor = await _optional_stdout(
+            *jj, "log", "-r", "parents(@)", "--no-graph", "-T", 'commit_id ++ "\\n"', cwd=repo_path,
+        )
     if git_base is None and jj_base is None:
         raise VcsVerificationError("discovery", "repository has neither usable git nor jj metadata")
     git_remote_url = await _git_remote_url(repo_path, remote) if git_base is not None else None
@@ -433,7 +431,6 @@ async def prepare_pr_context(
     repo_path: Path, branch: str, push_token: PushCapability | None = None, *, remote: str = "origin",
 ) -> VcsExecutionContext:
     """Observe the remote delivery baseline without changing the agent's checkout."""
-    require_repository(repo_path)
     context = await prepare_vcs_context(repo_path, branch, remote=remote, ignore_working_copy=True)
     if context.git_remote_url is None:
         raise VcsVerificationError("binding", "PR updates require Git or colocated jj metadata")

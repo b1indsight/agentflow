@@ -90,6 +90,17 @@ async def test_declared_backend_must_match_repository_metadata(tmp_path: Path) -
 
 
 @pytest.mark.skipif(shutil.which("jj") is None, reason="jj is not installed")
+async def test_git_resume_ignores_enclosing_jj_workspace(tmp_path: Path) -> None:
+    outer, _ = _git_fixture(tmp_path)
+    await _jj("git", "init", "--colocate", cwd=outer, env=dict(os.environ))
+    repo, _ = _git_fixture(outer)
+
+    context = await vcs.prepare_pr_context(repo, "main")
+    assert context.git_base_sha == _git("rev-parse", "HEAD", cwd=repo)
+    assert context.jj_base_sha is None
+
+
+@pytest.mark.skipif(shutil.which("jj") is None, reason="jj is not installed")
 @pytest.mark.parametrize("branch", ["flow/jj", "feat/remove-login"])
 async def test_jj_outcome_is_verified_from_a_colocated_repository(tmp_path: Path, branch: str) -> None:
     repo, _ = _git_fixture(tmp_path)

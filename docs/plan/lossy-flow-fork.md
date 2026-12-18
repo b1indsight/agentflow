@@ -208,3 +208,7 @@ await mcp.call_tool("fork_flow", {"flow_id": 42, "through_item_id": "s1:50"})
 ### [014] 合并主线并统一协议版本
 
 主线使用 v53。按用户要求将本次协议变更从预览版 v59 降为 v54，保留第 013 条的字段约定。[升级说明](../operations/upgrade.md#协议与数据库版本)记录了旧预览版同号但格式不同的限制。合并后沿用主线的协议测试入口。主线的测试仓库只有一次提交，[工作区复用测试](../../tests/test_worker_workspaces.py)自行推进分支，继续验证固定提交不匹配时拒绝复用。
+
+### [015] 隔离工作区的版本库检测
+
+排查 CI 第 2 分片时，将 `PYTEST_DEBUG_TEMPROOT` 指向 jj 仓库内的目录，`test_relocated_worker_recovers_unacknowledged_result` 在恢复时超时。内层 Git 工作区读到了外层 jj 的远端。现在仅探测当前工作区拥有的版本库。[回归测试](../../tests/test_vcs.py)用两个独立远端重现问题。运行 `uv run pytest --no-testmon tests/test_vcs.py -k git_resume_ignores_enclosing`，修改前报远端不一致，修改后通过。相同目录下的恢复用例连续通过三次。远端任务仅公开了退出码，无法确认原始失败用例。
