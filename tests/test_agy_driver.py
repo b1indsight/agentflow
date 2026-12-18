@@ -19,6 +19,7 @@ from app.worker.agents.agy import AgyAgent, _result
 from app.worker.agents.cli_process import ProcessResult
 from app.worker.config import WorkerSettings
 from app.worker.runtime import WorkerRuntime
+from app.worker.workspace.prompts import build_initial_prompt
 from tests.flow_fixtures import PNG_IMAGE
 
 NATIVE_ID = "055a398f-db14-4c5f-abbb-1bf03f8120a7"
@@ -185,7 +186,9 @@ async def test_task_images_and_git_capability_are_scoped_to_the_turn(tmp_path, m
     owned = []
 
     async def cli(command, *, env, cwd, **kwargs):
-        image = Path(command[command.index("-p") + 1].splitlines()[-1])
+        instructions, _, task = command[command.index("-p") + 1].partition("\n\n# Task\n")
+        assert task == "Read image"
+        image = Path(instructions.splitlines()[-1])
         assert image.read_bytes() == base64.b64decode(PNG_IMAGE.split(",")[1])
         assert str(image.parent) in command and not image.is_relative_to(cwd)
         assert env["AGENTFLOW_PUSH_TOKEN"] == env["GH_TOKEN"] == "job-token"
@@ -196,6 +199,7 @@ async def test_task_images_and_git_capability_are_scoped_to_the_turn(tmp_path, m
         return ProcessResult(b"", b"rejected: job-token", 1)
 
     monkeypatch.setattr("app.worker.agents.agy.run_cli_process", cli)
-    result = await AgyAgent(trusted_host=True).start("Read image", tmp_path, context=context)
+    prompt = build_initial_prompt("Read image", "Use Git")
+    result = await AgyAgent(trusted_host=True).start(prompt, tmp_path, context=context)
     assert result.failure_detail == "rejected: [REDACTED]"
     assert all(not path.exists() for path in owned)

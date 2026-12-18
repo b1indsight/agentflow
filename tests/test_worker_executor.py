@@ -23,6 +23,8 @@ from tests.test_vcs import _git, _git_fixture
 from tests.wire import assignment_args
 from tests.worker_storage import journal_json, manifest_json, prepare_workspace
 
+pytestmark = pytest.mark.usefixtures("offline_gh")
+
 
 class RecordingAgent(CodingAgent):
     backend = "codex"
@@ -389,7 +391,7 @@ async def test_initial_preparation_failure_does_not_start_agent_or_expose_token(
     elif problem == "mismatch":
         secret = secret.model_copy(update={"repository": "another/repo"})
     elif problem == "missing-gh":
-        monkeypatch.setattr("app.worker.workspace.credentials.shutil.which", lambda *_args, **_kwargs: None)
+        monkeypatch.setenv("PATH", str(tmp_path))
     else:
         async def failed_prepare(*args, **kwargs):
             raise VcsVerificationError("bootstrap", problem)
@@ -404,6 +406,8 @@ async def test_initial_preparation_failure_does_not_start_agent_or_expose_token(
             journal.assignment.task, secret, tool_caller=RecordingToolCaller(),
         )
     assert not agent.started
+    if problem == "missing-gh":
+        assert "required executable is unavailable: gh" in str(failure.value)
     assert "push-token" not in str(failure.value)
 
 
@@ -487,7 +491,7 @@ async def test_initial_resumes_unfinished_work_with_new_credentials_after_25_hou
         init, secret, tool_caller=RecordingToolCaller(),
     )
     journal.assignment.task = coding
-    task_content = " \nDirect requirements.\n\nPreserve all input.\t\n "
+    task_content = " \nDirect requirements.\n\n# Task\nPreserve all input.\t\n "
     journal.assignment.task = journal.assignment.task.model_copy(update={
         "issue_number": None,
         "task_content": task_content,
@@ -500,8 +504,12 @@ async def test_initial_resumes_unfinished_work_with_new_credentials_after_25_hou
     assert isinstance(result, execution_rpc.CodingResult)
     assert len(agent.started) == len(agent.resumed) == 1
     assert agent.started[0][1] == (await pool.get(journal.load().workspace)).path
-    assert task_content in agent.started[0][0]
-    assert ".github/workflows/" in agent.started[0][0] and "Workflows write" in agent.resumed[0][1]
+    guidance, separator, task = agent.started[0][0].partition("\n\n# Task\n")
+    assert guidance.startswith("# VCS guidance\n")
+    assert "flow/issue-8" in guidance and ".github/workflows/" in guidance
+    assert "Return JSON" in guidance and "At milestones" in guidance
+    assert separator and task == task_content
+    assert "Workflows write" in agent.resumed[0][1]
     assert result.exit_code == 0 and result.delivery_receipt is not None
     assert journal.coding_vcs(1) is models.VcsKind.GIT and result.branch == "flow/issue-8"
     assert result.delivery_receipt is not None and len(deliveries) == 1

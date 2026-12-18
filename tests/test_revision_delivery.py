@@ -53,7 +53,7 @@ def revision_output(**updates):
 
 
 @pytest.fixture
-async def revision_workspace(tmp_path, coding_seed, fast_server_poll, request):
+async def revision_workspace(tmp_path, coding_seed, fast_server_poll, offline_gh, request):
     root = tmp_path / "worker"
     coding_seed(tmp_path, root, getattr(request, "param", "revision"))
     pool = RepositoryWorkspaces(root, "w", limit=2)
