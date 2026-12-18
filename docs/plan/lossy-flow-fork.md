@@ -200,3 +200,7 @@ await mcp.call_tool("fork_flow", {"flow_id": 42, "through_item_id": "s1:50"})
 ### [012] 仅从已校验的回执继承起始提交
 
 用户确认移除初始化参数回退。回执摘要不覆盖任务参数，回执没有 SHA 时按原分支初始化。[回归测试](../../tests/test_lossy_flow_fork.py)在任务参数中写入另一分支的真实提交。运行 `uv run pytest --no-testmon tests/test_lossy_flow_fork.py -k branch-only`，修改前新 Flow 收到了该提交，修改后按原分支检出。
+
+### [013] 保留 Flow 命令的 flow_id 字段
+
+按用户要求，协议 v59 恢复 `flow_id`，仅在 fork 匹配多条消息时返回可选的 `candidates`。`flow_id`、`candidates` 和 `error` 互斥。运行 `uv run pytest --no-testmon tests/test_protocol.py -k 'preserves_flow_id or ambiguous_fork'`，v58 拒绝原有回包和独立的候选字段，修改后 4 个用例均通过。对照三种命令的成功和失败回包，去掉空值省略规则时，6 个回包均多出 `candidates: null`。保留规则后普通命令回包与原格式一致。

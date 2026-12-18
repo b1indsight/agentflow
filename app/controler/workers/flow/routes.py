@@ -83,7 +83,10 @@ class ServerFlowCallbacks:
         except (FlowToolRejected, ForkRejected, ConversationFailure) as exc:
             result = FlowCommandResult(**header, method=item.method, error=str(exc))
         else:
-            result = FlowCommandResult(**header, method=item.method, outcome=outcome)
+            if isinstance(outcome, int):
+                result = FlowCommandResult(**header, method=item.method, flow_id=outcome)
+            else:
+                result = FlowCommandResult(**header, method=item.method, candidates=outcome)
         await self.session.send_payload(result)
 
     async def _dispatch_command(self, item: FlowCommandCall) -> FlowCommandOutcome:

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import Annotated, Literal
+from typing import Literal
 
 from pydantic import Field, field_validator, model_validator
 
@@ -97,7 +97,7 @@ class ForkFlowCall(_ExecutionCall):
     command: ForkFlow
 
 
-type FlowCommandOutcome = int | Annotated[list[HistoryItem], Field(min_length=2, max_length=100)]
+type FlowCommandOutcome = int | list[HistoryItem]
 type FlowCommand = CreateFlow | SendCodingCommand | ForkFlow
 
 
@@ -117,15 +117,18 @@ type FlowCommandCall = CreateFlowCall | SendCodingCommandCall | ForkFlowCall
 
 
 class FlowCommandResult(ToolResult):
-    _outcome_spec = ("outcome", "error", "flow command requires exactly one outcome")
-
     method: Literal["flow.create_flow", "flow.send_coding_command", "flow.fork_flow"]
-    outcome: FlowCommandOutcome | None = None
+    flow_id: int | None = None
+    candidates: list[HistoryItem] | None = Field(
+        default=None, min_length=2, max_length=100, exclude_if=lambda value: value is None,
+    )
     error: str | None = None
 
     @model_validator(mode="after")
-    def _check_candidates(self) -> FlowCommandResult:
-        if isinstance(self.outcome, list) and self.method != "flow.fork_flow":
+    def _check_result(self) -> FlowCommandResult:
+        if sum(value is not None for value in (self.flow_id, self.candidates, self.error)) != 1:
+            raise ValueError("flow command requires exactly one of flow_id, candidates or error")
+        if self.candidates is not None and self.method != "flow.fork_flow":
             raise ValueError("only fork can return conversation matches")
         return self
 

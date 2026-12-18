@@ -242,7 +242,7 @@ async def test_revision_can_send_flow_commands_but_not_search(tmp_path):
             pending = asyncio.create_task(execution.flow_command(command))
             _, sent = await _next_payload(conn, model)
             assert sent.arguments == identity and sent.command == command
-            accepted = FlowCommandResult(**result_header(sent.message_id), method=sent.method, outcome=42)
+            accepted = FlowCommandResult(**result_header(sent.message_id), method=sent.method, flow_id=42)
             await conn.incoming.put(server_message(accepted).model_dump_json())
             assert await pending == 42 and execution.pending_tool_call() is None
 
