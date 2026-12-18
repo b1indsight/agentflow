@@ -602,6 +602,7 @@ svg {
   margin-bottom: 24px;
 }
 .settings-worker {
+  overflow-wrap: anywhere;
   grid-template-columns: minmax(0, 1fr) auto;
 }
 .settings-worker > .btn {

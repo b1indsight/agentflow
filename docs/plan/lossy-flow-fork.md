@@ -204,3 +204,7 @@ await mcp.call_tool("fork_flow", {"flow_id": 42, "through_item_id": "s1:50"})
 ### [013] 保留 Flow 命令的 flow_id 字段
 
 按用户要求，协议 v59 恢复 `flow_id`，仅在 fork 匹配多条消息时返回可选的 `candidates`。`flow_id`、`candidates` 和 `error` 互斥。运行 `uv run pytest --no-testmon tests/test_protocol.py -k 'preserves_flow_id or ambiguous_fork'`，v58 拒绝原有回包和独立的候选字段，修改后 4 个用例均通过。对照三种命令的成功和失败回包，去掉空值省略规则时，6 个回包均多出 `candidates: null`。保留规则后普通命令回包与原格式一致。
+
+### [014] 合并主线并统一协议版本
+
+主线使用 v53。按用户要求将本次协议变更从预览版 v59 降为 v54，保留第 013 条的字段约定。[升级说明](../operations/upgrade.md#协议与数据库版本)记录了旧预览版同号但格式不同的限制。合并后沿用主线的协议测试入口。主线的测试仓库只有一次提交，[工作区复用测试](../../tests/test_worker_workspaces.py)自行推进分支，继续验证固定提交不匹配时拒绝复用。

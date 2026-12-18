@@ -8,21 +8,11 @@ from pathlib import Path
 import pytest
 
 from app.contracts.conversation import HistoryPage, HistoryQuery
+from app.contracts.protocol import tools
 from app.contracts.protocol.common import ExecutionIdentity, StopFence, call_header, result_header
 from app.contracts.protocol.execution import Failed
 from app.contracts.protocol.inference import InferenceRequest, InferenceResult
 from app.contracts.protocol.messages import Register, parse_worker_message
-from app.contracts.protocol.tools import (
-    CreateFlow,
-    CreateFlowCall,
-    FlowCommandResult,
-    FlowSearchCall,
-    FlowSearchPage,
-    FlowSearchQuery,
-    FlowSearchResult,
-    SendCodingCommand,
-    SendCodingCommandCall,
-)
 from app.domain.inference_models import InferenceError, InferenceMessage, InferenceTask
 from app.domain.models import CodingExecutionResult
 from app.persistence.session_archives import SessionArchiveStore
@@ -32,14 +22,14 @@ from app.worker.agents.codex import CodexAgent
 from app.worker.agents.permissions import FULL_ACCESS
 from app.worker.config import WorkerSettings
 from app.worker.execution.lifecycle import WorkerProtocolError
-from app.worker.runtime import _CONTROL_ENVIRONMENT_KEYS, WorkerRootLock, WorkerRuntime
+from app.worker.runtime import WorkerRootLock, WorkerRuntime
 from app.worker.state.database import KeyValue
+from app.worker.workspace.credentials import environment_scope
 from app.worker.workspace.vcs import _run
-from tests.fakes import QueueConnection, ScriptedConnection, StubExecutor
+from tests.fakes import QueueConnection, QueueSocket, ScriptedConnection, StubExecutor
 from tests.test_remote_e2e import remote_connection
-from tests.test_worker_session import _assignment
 from tests.test_workspace_dispatch import wait_until
-from tests.wire import assignment_message, registered, server_message
+from tests.wire import assignment_args, assignment_message, registered, server_message
 from tests.worker_fixtures import managed_tasks, run_worker, worker_settings
 from tests.worker_storage import kv_text
 
@@ -90,7 +80,7 @@ async def test_embedded_worker_leaves_process_setup_to_the_host(tmp_path, caplog
     async def serve():
         runtime = WorkerRuntime(worker_settings(tmp_path, worker_id="embedded", worker_token="secret"))
         asyncio.get_running_loop().call_soon(runtime.stop)
-        await runtime.run()
+        await runtime.run(QueueSocket())
 
     await asyncio.to_thread(lambda: asyncio.run(serve()))
     assert kv_text(KeyValue(tmp_path, "worker/id")).strip() == "embedded"
@@ -98,45 +88,26 @@ async def test_embedded_worker_leaves_process_setup_to_the_host(tmp_path, caplog
     assert "worker stopped" in caplog.messages
 
 
-def test_worker_root_lock_prevents_a_second_process_root_owner(tmp_path: Path) -> None:
-    first = WorkerRootLock(tmp_path)
-    second = WorkerRootLock(tmp_path)
-
+def test_worker_root_lock_and_identity_are_scoped_to_one_directory(tmp_path: Path) -> None:
+    root = tmp_path / "worker-a"
+    other = tmp_path / "worker-b"
+    first, second = WorkerRootLock(root, "worker-a"), WorkerRootLock(other, "worker-b")
     first.acquire()
+    second.acquire()
     try:
+        assert kv_text(KeyValue(root, "worker/id")) == "worker-a"
+        assert kv_text(KeyValue(other, "worker/id")) == "worker-b"
         with pytest.raises(RuntimeError, match="already in use"):
-            second.acquire()
-    finally:
-        first.release()
-
-    second.acquire()
-    second.release()
-
-
-def test_distinct_worker_roots_record_identity_and_lock_independently(tmp_path: Path) -> None:
-    first_root = tmp_path / "worker-a"
-    second_root = tmp_path / "worker-b"
-    first = WorkerRootLock(first_root, "worker-a")
-    second = WorkerRootLock(second_root, "worker-b")
-
-    first.acquire()
-    second.acquire()
-    try:
-        assert kv_text(KeyValue(first_root, "worker/id")) == "worker-a"
-        assert kv_text(KeyValue(second_root, "worker/id")) == "worker-b"
+            WorkerRootLock(root, "worker-a").acquire()
     finally:
         first.release()
         second.release()
 
-
-def test_worker_root_rejects_sequential_identity_reuse(tmp_path: Path) -> None:
-    root = tmp_path / "shared"
-    first = WorkerRootLock(root, "worker-a")
-    first.acquire()
-    first.release()
-
     with pytest.raises(RuntimeError, match="belongs to worker-a"):
         WorkerRootLock(root, "worker-b").acquire()
+    successor = WorkerRootLock(root, "worker-a")
+    successor.acquire()
+    successor.release()
 
 
 @pytest.mark.parametrize("backend,expected,timeout", [(None, CodexAgent, 23), ("amp", AmpCodingAgent, 47)])
@@ -154,7 +125,6 @@ async def test_runtime_shares_configured_agent_for_coding_and_history(
         tmp_path, worker_id="worker", worker_token="secret",
         serve_ws_url="wss://control.example/connect", codex_run_timeout_seconds=23,
         amp_run_timeout_seconds=47, trusted_host_execution=trusted_host,
-        execution_isolation="container",
     )
     runtime = WorkerRuntime(settings)
     execution = runtime._create_execution(3)
@@ -183,7 +153,7 @@ async def test_unauthorized_coding_agent_is_rejected_before_claiming_workspace(t
     runtime = WorkerRuntime(WorkerSettings(worker_id="worker", worker_root=tmp_path, serve_ws_url=None))
     await runtime.workspaces.provision("owner/repo")
     target = runtime.workspaces.inventory()[1]
-    assignment = _assignment(workspace=target.workspace, generation=target.generation)
+    assignment = assignment_args(workspace=target.workspace, generation=target.generation)
     assignment.task.coding_agent = "amp"
     owner = runtime.receive(assignment)
     owner.start()
@@ -207,7 +177,7 @@ async def _live_flow_worker(tmp_path, *, revision=False):
     runtime.initialize()
     await runtime.workspaces.provision("owner/repo")
     slots = runtime.workspaces.inventory()
-    assignment = _assignment(workspace=next(s.workspace for s in slots if s.repository))
+    assignment = assignment_args(workspace=next(s.workspace for s in slots if s.repository))
     if revision:
         assignment.task.pr_number = 17
         assignment.task.resume_session_id = "session"
@@ -215,7 +185,7 @@ async def _live_flow_worker(tmp_path, *, revision=False):
     executor = StubExecutor(block_forever=True)
     execution.executor = executor
     with pytest.raises(WorkerProtocolError, match="active"):
-        await execution.search_flows(FlowSearchQuery(q=""))
+        await execution.search_flows(tools.FlowSearchQuery(q=""))
 
     conn = QueueConnection()
     try:
@@ -234,15 +204,15 @@ async def _live_flow_worker(tmp_path, *, revision=False):
 async def test_revision_can_send_flow_commands_but_not_search(tmp_path):
     async with _live_flow_worker(tmp_path, revision=True) as (execution, conn, identity, _):
         with pytest.raises(WorkerProtocolError, match="initial"):
-            await execution.search_flows(FlowSearchQuery(q=""))
+            await execution.search_flows(tools.FlowSearchQuery(q=""))
         for command, model in [
-            (CreateFlow(task_content="Backport", base_branch="release/1.x"), CreateFlowCall),
-            (SendCodingCommand(flow_id=42, instruction="Add tests"), SendCodingCommandCall),
+            (tools.CreateFlow(task_content="Backport", base_branch="release/1.x"), tools.CreateFlowCall),
+            (tools.SendCodingCommand(flow_id=42, instruction="Add tests"), tools.SendCodingCommandCall),
         ]:
             pending = asyncio.create_task(execution.flow_command(command))
             _, sent = await _next_payload(conn, model)
             assert sent.arguments == identity and sent.command == command
-            accepted = FlowCommandResult(**result_header(sent.message_id), method=sent.method, flow_id=42)
+            accepted = tools.FlowCommandResult(**result_header(sent.message_id), method=sent.method, flow_id=42)
             await conn.incoming.put(server_message(accepted).model_dump_json())
             assert await pending == 42 and execution.pending_tool_call() is None
 
@@ -250,12 +220,12 @@ async def test_revision_can_send_flow_commands_but_not_search(tmp_path):
 @pytest.mark.parametrize("outcome", ["page", "disconnect", "stop"])
 async def test_search_belongs_to_one_live_assignment_and_connection(tmp_path, outcome):
     # Unlike delivery, a disconnected read must fail, and a reply after stop grants no data.
-    query = FlowSearchQuery(q="status:blocked", limit=2, cursor=None)
+    query = tools.FlowSearchQuery(q="status:blocked", limit=2, cursor=None)
     async with _live_flow_worker(tmp_path) as (execution, conn, identity, serving):
         assignment = execution.lease()
         assert assignment is not None
         search = asyncio.create_task(execution.search_flows(query))
-        frame, call = await _next_payload(conn, FlowSearchCall)
+        frame, call = await _next_payload(conn, tools.FlowSearchCall)
         assert call.arguments == identity and call.query == query
         assert frame.connection_epoch == "epoch-1" and execution.pending_tool_call() is None
         if outcome == "disconnect":
@@ -271,8 +241,8 @@ async def test_search_belongs_to_one_live_assignment_and_connection(tmp_path, ou
         if outcome == "stop":
             await execution.stop(StopFence(request_id="stop", flow_id=assignment.flow_id,
                                            **identity.model_dump()))
-        page = FlowSearchPage(items=[], counts={}, next_cursor=None, has_more=False)
-        reply = FlowSearchResult(**result_header(call.message_id), method=call.method,
+        page = tools.FlowSearchPage(items=[], counts={}, next_cursor=None, has_more=False)
+        reply = tools.FlowSearchResult(**result_header(call.message_id), method=call.method,
                                  page=page, error=None)
         await conn.incoming.put(server_message(reply).model_dump_json())
         if outcome == "stop":
@@ -284,20 +254,24 @@ async def test_search_belongs_to_one_live_assignment_and_connection(tmp_path, ou
 
 @pytest.fixture
 def isolated_worker_environment(monkeypatch):
-    for key in _CONTROL_ENVIRONMENT_KEYS:
-        monkeypatch.delenv(key, raising=False)
+    for key in list(os.environ):
+        if environment_scope(key) == "control":
+            monkeypatch.delenv(key)
 
 
-@pytest.mark.parametrize("backend,expected", [("codex", CodexAgent), ("amp", AmpCodingAgent), ("agy", AgyAgent)])
+@pytest.mark.parametrize("backend,expected,model_id", [
+    ("codex", CodexAgent, "gpt-6-fast"),
+    ("amp", AmpCodingAgent, "openai/gpt-6-fast"),
+    ("agy", AgyAgent, "gemini-flash"),
+])
 async def test_runtime_inference_uses_shared_agent_with_call_local_configuration(
-    tmp_path, monkeypatch, backend, expected, isolated_worker_environment,
+    tmp_path, monkeypatch, backend, expected, model_id, isolated_worker_environment,
 ):
     # Inference and coding can overlap: inference must never reconfigure their shared agent.
     allowed = tuple(name for name in ("codex", "amp", "agy") if name >= backend)
     runtime = WorkerRuntime(worker_settings(
         tmp_path, worker_id="worker", worker_token="secret",
         serve_ws_url="wss://control.example/connect", allowed_coding_agents=allowed,
-        trusted_host_execution=True, execution_isolation="container",
     ))
     runtime.initialize()
     agent = runtime._agents[backend]
@@ -312,10 +286,10 @@ async def test_runtime_inference_uses_shared_agent_with_call_local_configuration
     async def start(self, prompt, cwd, *, output_schema=None, context=None, model=None,
                     effort=None, max_output_bytes=None, timeout_seconds=None):
         assert self is agent and cwd == runtime.workspaces.inference_path and cwd.is_dir()
-        assert context is None and model is None and effort is None
+        assert context is None
         assert [message.model_dump() for message in prompt] == messages
-        calls.append((output_schema, max_output_bytes, timeout_seconds))
-        return CodingExecutionResult("answer-session", '"Answer"', 0, model="observed-model")
+        calls.append((model, effort, output_schema, max_output_bytes, timeout_seconds))
+        return CodingExecutionResult("answer-session", '"Answer"', 0, model=model or "observed-model")
 
     monkeypatch.setattr(expected, "start", start)
     conn = QueueConnection()
@@ -326,58 +300,20 @@ async def test_runtime_inference_uses_shared_agent_with_call_local_configuration
         assert registration.allowed_coding_agents == list(reversed(allowed))
         assert registration.inference.adapter_version == f"{backend}/v1"
         await conn.incoming.put(registered().model_dump_json())
-        task = InferenceTask(messages=[InferenceMessage(**message) for message in messages],
-                             output_schema={"type": "string"}, max_output_bytes=64, timeout_seconds=5)
-        call = InferenceRequest(**call_header(task.request_id), method="worker.infer", job_id=1,
-                                assignment_token="token", arguments=task)
-        await conn.incoming.put(server_message(call).model_dump_json())
-        _, output = await _next_payload(conn, InferenceResult)
-        assert output.reply_to == call.message_id and output.assignment_token == "token"
-        assert output.output.adapter_version == f"{backend}/v1" and output.output.model == "observed-model"
-        output.output.validate_for(task)
-        assert calls == [({"type": "string"}, 64, 5)]
-        assert vars(agent) == original_fields
-
-
-@pytest.mark.parametrize("backend,expected,model_id", [
-    ("codex", CodexAgent, "gpt-6-fast"),
-    ("amp", AmpCodingAgent, "openai/gpt-6-fast"),
-    ("agy", AgyAgent, "gemini-flash"),
-])
-async def test_runtime_inference_forwards_utility_model_and_effort(
-    tmp_path, monkeypatch, backend, expected, model_id, isolated_worker_environment,
-):
-    runtime = WorkerRuntime(worker_settings(
-        tmp_path, worker_id="worker", worker_token="secret",
-        serve_ws_url="wss://control.example/connect", allowed_coding_agents=(backend,),
-        trusted_host_execution=True, execution_isolation="container",
-    ))
-    runtime.initialize()
-    agent = runtime._agents[backend]
-    original_fields = vars(agent).copy()
-    seen = []
-
-    async def start(self, prompt, cwd, *, output_schema=None, context=None, model=None,
-                    effort=None, max_output_bytes=None, timeout_seconds=None):
-        seen.append((model, effort))
-        return CodingExecutionResult(None, "fast answer", 0, model=model)
-
-    monkeypatch.setattr(expected, "start", start)
-    conn = QueueConnection()
-    async with managed_tasks(run_worker(runtime, conn)):
-        await asyncio.wait_for(conn.outgoing.get(), 2)
-        await conn.incoming.put(registered().model_dump_json())
-        task = InferenceTask(messages=[InferenceMessage(role="user", content="Name this task")])
-        call = InferenceRequest(
-            **call_header(task.request_id), method="worker.infer", job_id=2,
-            assignment_token="token-2", arguments=task, model=model_id, effort="low",
-        )
-        await conn.incoming.put(server_message(call).model_dump_json())
-        _, output = await _next_payload(conn, InferenceResult)
-        assert output.output is not None and output.output.model == model_id
-        output.output.validate_for(task)
-        assert seen == [(model_id, "low")]
-        assert vars(agent) == original_fields
+        # Alternate a utility override with the default to detect leaked call settings.
+        for job_id, model, effort in [(1, model_id, "low"), (2, None, None)]:
+            task = InferenceTask(messages=[InferenceMessage(**m) for m in messages], output_schema={"type": "string"},
+                                 max_output_bytes=64, timeout_seconds=5)
+            call = InferenceRequest(**call_header(task.request_id), method="worker.infer", job_id=job_id,
+                                    assignment_token="token", arguments=task, model=model, effort=effort)
+            await conn.incoming.put(server_message(call).model_dump_json())
+            _, output = await _next_payload(conn, InferenceResult)
+            assert output.reply_to == call.message_id and output.assignment_token == "token"
+            assert output.output.adapter_version == f"{backend}/v1"
+            assert output.output.model == (model or "observed-model")
+            output.output.validate_for(task)
+            assert vars(agent) == original_fields
+        assert calls == [(model_id, "low", {"type": "string"}, 64, 5), (None, None, {"type": "string"}, 64, 5)]
 
 
 @pytest.mark.parametrize("execute", [True, False])
@@ -387,7 +323,6 @@ async def test_runtime_inference_routes_requested_backend_and_rejects_unauthoriz
     runtime = WorkerRuntime(worker_settings(
         tmp_path, worker_id="worker", worker_token="secret", execute=execute,
         serve_ws_url="wss://control.example/connect", allowed_coding_agents=("agy", "codex"),
-        trusted_host_execution=True, execution_isolation="container",
     ))
     runtime.initialize()
     seen: list[tuple[str, str | None, str | None]] = []
@@ -428,8 +363,11 @@ async def test_runtime_inference_routes_requested_backend_and_rejects_unauthoriz
         assert seen == [("codex", "gpt-6-luna", "low")]
 
 
-async def test_inference_requires_trusted_host_opt_in(tmp_path):
+async def test_disabled_execution_blocks_inference_even_with_legacy_isolation(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENTFLOW_TRUSTED_HOST_EXECUTION", "false")
+    monkeypatch.setenv("AGENTFLOW_EXECUTION_ISOLATION", "container")
     runtime = WorkerRuntime(worker_settings(tmp_path, worker_id="worker", worker_token="secret"))
+    assert not hasattr(runtime.settings, "execution_isolation")
     assert runtime.inference_capability() is None
     with pytest.raises(InferenceError) as rejected:
         await runtime.infer(InferenceTask(messages=[InferenceMessage(role="user", content="Answer")]))
@@ -446,7 +384,6 @@ async def test_runtime_translates_agent_failures_to_external_inference_errors(
 ):
     runtime = WorkerRuntime(worker_settings(
         tmp_path, worker_id="worker", worker_token="secret",
-        trusted_host_execution=True, execution_isolation="container",
     ))
     runtime.initialize()
 
@@ -486,7 +423,7 @@ async def test_runtime_keeps_root_locked_until_owned_process_cleanup_finishes(tm
         await runtime.workspaces.provision("owner/repo")
         inventory = runtime.workspaces.inventory()
         slot = next(item for item in inventory if item.repository == "owner/repo")
-        yield ScriptedConnection(_assignment(workspace=slot.workspace, generation=slot.generation))
+        yield ScriptedConnection(assignment_args(workspace=slot.workspace, generation=slot.generation), worker_id="worker")
 
     monkeypatch.setattr("app.worker.runtime.connect", connect)
     runtime = WorkerRuntime(worker_settings(
@@ -548,24 +485,30 @@ async def test_runtime_keeps_root_locked_until_owned_process_cleanup_finishes(tm
 
 
 @pytest.mark.parametrize("execute", [True, False])
-async def test_standalone_restart_uses_stored_id_for_connection_and_registration(tmp_path, monkeypatch, execute):
-    # Only the initial start has an ID in its environment. Both network identities must survive restart.
+async def test_standalone_restart_checks_authenticated_id_before_registration(tmp_path, monkeypatch, execute):
+    # The controller authenticates the token before a new root can be bound.
     root = tmp_path / "named-root"
     monkeypatch.setenv("AGENTFLOW_WORKER_ROOT", str(root))
     monkeypatch.setenv("AGENTFLOW_WORKER_TOKEN", "example")
     monkeypatch.setenv("AGENTFLOW_SERVE_WS_URL", "wss://control.example/connect")
     monkeypatch.setenv("AGENTFLOW_EXECUTE", str(execute))
-    monkeypatch.setenv("AGENTFLOW_WORKER_ID", "stored-worker")
+    monkeypatch.delenv("AGENTFLOW_WORKER_ID", raising=False)
 
     @asynccontextmanager
     async def connect(url, *, additional_headers, **kwargs):
-        assert additional_headers["X-FlowTool-Worker-ID"] == "stored-worker"
+        assert additional_headers == {"Authorization": "Bearer example"}
         yield connection
 
     monkeypatch.setattr("app.worker.runtime.connect", connect)
+    # An old controller or a proxy dropping the header cannot authenticate the root.
+    connection = ScriptedConnection()
+    del connection.response.headers["X-FlowTool-Worker-ID"]
+    with pytest.raises(RuntimeError, match="missing or ambiguous"):
+        await WorkerRuntime(WorkerSettings(worker_id="explicit")).run()
+    assert KeyValue(root, "worker/id").get() is None
     for _ in range(2):
         worker = WorkerRuntime(WorkerSettings())
-        connection = ScriptedConnection(incoming=[registered()], hold=True)
+        connection = ScriptedConnection(incoming=[registered()], hold=True, worker_id="stored-worker")
         async with asyncio.timeout(3):
             running = asyncio.create_task(worker.run())
             try:
@@ -575,7 +518,10 @@ async def test_standalone_restart_uses_stored_id_for_connection_and_registration
             finally:
                 worker.stop()
                 await running
-        monkeypatch.delenv("AGENTFLOW_WORKER_ID", raising=False)
+    connection = ScriptedConnection(worker_id="other-worker")
+    with pytest.raises(RuntimeError, match="belongs to stored-worker"):
+        await WorkerRuntime(WorkerSettings()).run()
+    assert not connection.sent
     assert KeyValue(root, "worker/id").get() == "stored-worker"
 
 

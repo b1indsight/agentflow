@@ -17,10 +17,14 @@ from app.worker.agents.codex import CodexAgent
 
 @pytest.fixture
 def cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[[str, str], None]:
+    spawn = model_catalog.anyio.open_process
+
     def install(name: str, code: str) -> None:
-        script = tmp_path / name
-        script.write_text(f"#!{sys.executable}\n" + textwrap.dedent(code))
-        script.chmod(0o700)
+        async def run(command, **kwargs):
+            assert Path(command[0]).name == name
+            return await spawn([sys.executable, "-c", textwrap.dedent(code), *command[1:]], **kwargs)
+
+        monkeypatch.setattr(model_catalog.anyio, "open_process", run)
 
     monkeypatch.setenv("PATH", str(tmp_path))
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -88,14 +92,15 @@ async def test_unavailable_is_sanitized(
 
 @pytest.mark.parametrize("cancel", [False, True])
 async def test_interrupted_discovery_reaps_cli(
-    cancel: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    cancel: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cli,
 ) -> None:
     pidfile = tmp_path / "pid"
-    binary = tmp_path / "amp"
-    binary.write_text(f'#!/bin/sh\necho $$ > "{pidfile}"\nexec /bin/sleep 30\n')
-    binary.chmod(0o700)
-    monkeypatch.setenv("PATH", str(tmp_path))
-    monkeypatch.setattr(model_catalog, "_TIMEOUT", 10 if cancel else 2)
+    cli("amp", f"""
+        import os, pathlib, time
+        pathlib.Path({str(pidfile)!r}).write_text(str(os.getpid()))
+        time.sleep(30)
+    """)
+    monkeypatch.setattr(model_catalog, "_TIMEOUT", 10 if cancel else 0.5)
     task = asyncio.create_task(AmpCodingAgent().discover_models())
     if cancel:
         async with asyncio.timeout(5):

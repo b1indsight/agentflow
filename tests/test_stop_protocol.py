@@ -12,25 +12,8 @@ import pytest
 from psycopg import sql
 
 from app.communication.session import Session
+from app.contracts.protocol import execution as execution_rpc
 from app.contracts.protocol.common import PROTOCOL_VERSION, StopFence, call_header, result_header
-from app.contracts.protocol.execution import (
-    AcceptResultResponse,
-    AcceptStop,
-    AcceptStopArguments,
-    CodingResult,
-    ExecuteRequest,
-    ExecutionStopped,
-    Failed,
-    RecoveryDescriptor,
-    StopAccepted,
-    StopExecution,
-    StopResult,
-    Succeeded,
-    accept_stop_id,
-    stop_call_id,
-    stop_receipt_id,
-    terminal_digest,
-)
 from app.contracts.protocol.messages import Registered, parse_server_message, parse_worker_message
 from app.contracts.protocol.tools import FlowToolArguments, FlowToolRequest
 from app.contracts.receipts import stop_receipt_digest
@@ -45,14 +28,7 @@ from app.worker.execution.lifecycle import WorkerExecution, WorkerProtocolError
 from app.worker.runtime import WorkerRuntime
 from app.worker.state.execution import ExecutionState
 from app.worker.workspace.vcs import _run
-from tests.fakes import (
-    QueueConnection,
-    QueueSocket,
-    ScriptedConnection,
-    ScriptedSocket,
-    StubExecutor,
-    queue_pair,
-)
+from tests import fakes, wire, worker_fixtures
 from tests.flow_fixtures import enqueue_job
 from tests.github import RecordingGitHub
 from tests.test_vcs import _git
@@ -60,52 +36,41 @@ from tests.test_worker_executor import RecordingAgent
 from tests.test_worker_handler import queued_coding as queued_coding  # noqa: PLC0414
 from tests.test_worker_workspaces import managed_seed
 from tests.test_workspace_inventory import merged_business
-from tests.wire import (
-    assignment_args,
-    assignment_message,
-    heartbeat_message,
-    registered,
-    server_message,
-    started_item,
-    terminal_items,
-    worker_message,
-)
-from tests.worker_fixtures import (
-    managed_tasks,
-    recovery_registration,
-    run_worker,
-    serve_socket,
-    server_callbacks,
-    worker_runtime,
-    worker_settings,
-)
 from tests.worker_storage import manifest_json, prepare_workspace
 
 
+@pytest.fixture
+def root(tmp_path, fast_server_poll):
+    # The cancelled jobs target trunk, while unrelated and replacement claims use main.
+    root, _ = managed_seed(tmp_path)
+    _git("push", "origin", "main:trunk", cwd=root / "repos/owner/repo")
+    return root
+
+
 def assignment():
-    return assignment_args(
+    return wire.assignment_args(
         job_id=1, flow_id=1, assignment_token="token", issue_number=1,
         attempt_id=1, task_content="test", branch="flow/1", with_secret=False,
     )
 
 
-def _ack_connection(request: StopFence, *, lost: bool = False, epoch: str = "epoch") -> ScriptedConnection:
-    async def script(conn: ScriptedConnection):
-        yield server_message(
-            StopExecution(**call_header(stop_call_id(request)), method="worker.stop", arguments=request),
+def _ack_connection(request: StopFence, *, lost: bool = False, epoch: str = "epoch") -> fakes.ScriptedConnection:
+    async def script(conn: fakes.ScriptedConnection):
+        yield wire.server_message(
+            execution_rpc.StopExecution(**call_header(execution_rpc.stop_call_id(request)), method="worker.stop", arguments=request),
             epoch=epoch,
         )
         await conn.stop_ready.wait()
         if lost:
             yield ConnectionError("ack lost")
-        call = next(item for item in conn.sent_items() if isinstance(item, AcceptStop))
-        yield server_message(
-            StopAccepted(**result_header(call.message_id), method="server.accept_stop", result=request),
+        call = next(item for item in conn.sent_items() if isinstance(item, execution_rpc.AcceptStop))
+        yield wire.server_message(
+            execution_rpc.StopAccepted(**result_header(call.message_id), method="server.accept_stop", result=request),
             epoch=epoch,
         )
-        yield registered(epoch)
+        yield wire.registered(epoch)
 
-    return ScriptedConnection(epoch=epoch, script=script)
+    return fakes.ScriptedConnection(epoch=epoch, script=script)
 
 
 async def test_stop_kills_owned_process_and_child_then_replays_lost_ack(tmp_path):
@@ -122,17 +87,17 @@ async def test_stop_kills_owned_process_and_child_then_replays_lost_ack(tmp_path
         await _run(sys.executable, "-c", script, str(ready))
         raise AssertionError("process should be cancelled")
 
-    owner = WorkerExecution(worker_id="w", executor=StubExecutor(execute), state=journal)
+    owner = WorkerExecution(worker_id="w", executor=fakes.StubExecutor(execute), state=journal)
     owner.receive(work)
     owner.start()
     try:
         async with asyncio.timeout(5):
             while not ready.exists():
                 await asyncio.sleep(0.01)
-        client = await worker_runtime(worker_token="secret", execution=owner)
+        client = await worker_fixtures.worker_runtime(worker_token="secret", execution=owner)
         request = StopFence(job_id=1, flow_id=1, assignment_token="token", request_id="stop")
         with pytest.raises(ConnectionError, match="ack lost"):
-            await run_worker(client, _ack_connection(request, lost=True))
+            await worker_fixtures.run_worker(client, _ack_connection(request, lost=True))
         assert journal.load().stopped is not None
         assert not journal.load().acknowledged
         # Both processes must actually be gone, not just absent from the asyncio task table.
@@ -145,7 +110,7 @@ async def test_stop_kills_owned_process_and_child_then_replays_lost_ack(tmp_path
                         break
                     await asyncio.sleep(0.01)
         restarted_state = ExecutionState(tmp_path, 1)
-        restarted = await worker_runtime(
+        restarted = await worker_fixtures.worker_runtime(
             worker_token="secret",
             execution=WorkerExecution(
                 worker_id="w", state=restarted_state, executor=SimpleNamespace(),
@@ -153,8 +118,8 @@ async def test_stop_kills_owned_process_and_child_then_replays_lost_ack(tmp_path
         )
         connection = _ack_connection(request, epoch="new")
         with pytest.raises(ConnectionError, match="script complete"):
-            await run_worker(restarted, connection)
-        assert any(isinstance(message, StopResult) for message in connection.sent_items())
+            await worker_fixtures.run_worker(restarted, connection)
+        assert any(isinstance(message, execution_rpc.StopResult) for message in connection.sent_items())
         assert journal.load().acknowledged
     finally:
         await owner.shutdown()
@@ -171,17 +136,17 @@ async def test_reconnection_during_stop_joins_executor_and_preserves_original_re
             cleaning.set()
             await release.wait()
         # Returning during cancellation cleanup is not a successful job result.
-        return CodingResult(session_id="session", last_message="cancelled", exit_code=0)
+        return execution_rpc.CodingResult(session_id="session", last_message="cancelled", exit_code=0)
 
-    state, executor = ExecutionState(tmp_path, 1), StubExecutor(execute)
+    state, executor = ExecutionState(tmp_path, 1), fakes.StubExecutor(execute)
     owner = WorkerExecution(worker_id="w", executor=executor, state=state)
     owner.receive(assignment())
     owner.start()
     request = StopFence(job_id=1, flow_id=1, assignment_token="token", request_id="stop")
-    client = await worker_runtime(execution=owner)
+    client = await worker_fixtures.worker_runtime(execution=owner)
     try:
         await asyncio.wait_for(executor.started.wait(), 1)
-        async with managed_tasks(run_worker(client, _ack_connection(request))):
+        async with worker_fixtures.managed_tasks(worker_fixtures.run_worker(client, _ack_connection(request))):
             await asyncio.wait_for(cleaning.wait(), 1)
         assert state.load().terminal is None and not state.load().acknowledged
         for field, wrong in (
@@ -193,17 +158,17 @@ async def test_reconnection_during_stop_joins_executor_and_preserves_original_re
             with pytest.raises(WorkerProtocolError):
                 await owner.stop(request.model_copy(update={field: wrong}))
         connection = _ack_connection(request, epoch="new")
-        async with managed_tasks(run_worker(client, connection)) as (second,):
+        async with worker_fixtures.managed_tasks(worker_fixtures.run_worker(client, connection)) as (second,):
             release.set()
             with pytest.raises(ConnectionError, match="script complete"):
                 await asyncio.wait_for(second, 2)
         receipt = next(
-            message.result for message in connection.sent_items() if isinstance(message, StopResult)
+            message.result for message in connection.sent_items() if isinstance(message, execution_rpc.StopResult)
         )
         assert all(
             message.connection_epoch == "new"
             for message in connection.messages_sent
-            if any(isinstance(item, StopResult) for item in message.payload)
+            if any(isinstance(item, execution_rpc.StopResult) for item in message.payload)
         )
         assert receipt.execution_nonce == state.load().execution_nonce
         assert receipt.request_id == request.request_id
@@ -215,7 +180,7 @@ async def test_reconnection_during_stop_joins_executor_and_preserves_original_re
 
 
 async def test_missing_journal_answers_stop_without_closing_session(tmp_path):
-    client = await worker_runtime(execution=WorkerExecution(
+    client = await worker_fixtures.worker_runtime(execution=WorkerExecution(
         worker_id="w", executor=SimpleNamespace(), state=ExecutionState(tmp_path, 1),
     ))
     request = StopFence(job_id=473, flow_id=69, assignment_token="legacy", request_id="cancel")
@@ -224,8 +189,8 @@ async def test_missing_journal_answers_stop_without_closing_session(tmp_path):
     for runtime in (client, WorkerRuntime(client.settings)):
         connection = _ack_connection(request, lost=True)
         with pytest.raises(ConnectionError, match="ack lost"):
-            await asyncio.wait_for(run_worker(runtime, connection), 3)
-        receipt = next(item.result for item in connection.sent_items() if isinstance(item, StopResult))
+            await asyncio.wait_for(worker_fixtures.run_worker(runtime, connection), 3)
+        receipt = next(item.result for item in connection.sent_items() if isinstance(item, execution_rpc.StopResult))
         assert receipt.model_dump() == {**request.model_dump(), "outcome": "not_received"}
     assert set(tmp_path.iterdir()) == before
     assert ExecutionState(tmp_path, 69).load() is None
@@ -237,7 +202,7 @@ async def test_missing_or_unreadable_process_record_keeps_connection_alive(tmp_p
     journal = ExecutionState(tmp_path, 1)
     journal.record_received(work)
     journal.record_started()
-    client = await worker_runtime(
+    client = await worker_fixtures.worker_runtime(
         worker_token="secret",
         execution=WorkerExecution(worker_id="w", executor=SimpleNamespace(), state=journal),
     )
@@ -254,15 +219,15 @@ async def test_missing_or_unreadable_process_record_keeps_connection_alive(tmp_p
 
     # The server expects traffic even if a pending stop is the only assignment.
     async def script(conn):
-        yield server_message(StopExecution(
-            **call_header(stop_call_id(request)), method="worker.stop", arguments=request,
+        yield wire.server_message(execution_rpc.StopExecution(
+            **call_header(execution_rpc.stop_call_id(request)), method="worker.stop", arguments=request,
         ))
-        yield registered(interval=0.02)
+        yield wire.registered(interval=0.02)
         await heartbeat.wait()
 
-    conn = ScriptedConnection(script=script, on_send=observe)
+    conn = fakes.ScriptedConnection(script=script, on_send=observe)
     with pytest.raises(ConnectionError, match="script complete"):
-        await asyncio.wait_for(run_worker(client, conn), 3)
+        await asyncio.wait_for(worker_fixtures.run_worker(client, conn), 3)
     assert not conn.stop_ready.is_set()
     assert journal.load().stopped is None
     await asyncio.wait_for(client.executions[1].shutdown(), 1)
@@ -279,12 +244,12 @@ async def test_stop_probe_failure_retries_while_another_workspace_finishes(tmp_p
         process_identity.AgentProcess(pid=123, pgid=123, started_at="100").model_dump_json()
     )
     owner = WorkerExecution(worker_id="w", executor=SimpleNamespace(), state=journal)
-    client = await worker_runtime(execution=owner)
+    client = await worker_fixtures.worker_runtime(execution=owner)
     target = next(slot for slot in client.workspaces.inventory() if slot.repository == "owner/repo")
-    work = assignment_args(workspace=target.workspace, generation=target.generation, with_secret=False)
+    work = wire.assignment_args(workspace=target.workspace, generation=target.generation, with_secret=False)
     other = ExecutionState(tmp_path, work.flow_id)
     client.executions[work.flow_id] = WorkerExecution(
-        worker_id="w", executor=StubExecutor(), state=other, on_change=client.notify,
+        worker_id="w", executor=fakes.StubExecutor(), state=other, on_change=client.notify,
     )
     request = StopFence(job_id=1, flow_id=1, assignment_token="token", request_id="stop")
     failed = asyncio.Event()
@@ -299,24 +264,24 @@ async def test_stop_probe_failure_retries_while_another_workspace_finishes(tmp_p
     monkeypatch.setattr(os, "killpg", lambda group, sig: None)
 
     async def script(conn):
-        yield server_message(StopExecution(
-            **call_header(stop_call_id(request)), method="worker.stop", arguments=request,
+        yield wire.server_message(execution_rpc.StopExecution(
+            **call_header(execution_rpc.stop_call_id(request)), method="worker.stop", arguments=request,
         ))
-        yield registered(interval=0.02)
+        yield wire.registered(interval=0.02)
         await failed.wait()
-        yield assignment_message(work)
+        yield wire.assignment_message(work)
         await conn.result_ready.wait()
         assert not conn.stop_ready.is_set() and journal.load().stopped is None
         yield conn.accept_result()
         monkeypatch.setattr(os, "killpg", Mock(side_effect=ProcessLookupError))
         await conn.stop_ready.wait()
-        call = next(item for item in conn.sent_items() if isinstance(item, AcceptStop))
-        yield server_message(StopAccepted(
+        call = next(item for item in conn.sent_items() if isinstance(item, execution_rpc.AcceptStop))
+        yield wire.server_message(execution_rpc.StopAccepted(
             **result_header(call.message_id), method="server.accept_stop", result=request,
         ))
 
     with pytest.raises(ConnectionError, match="script complete"):
-        await asyncio.wait_for(run_worker(client, ScriptedConnection(script=script)), 6)
+        await asyncio.wait_for(worker_fixtures.run_worker(client, fakes.ScriptedConnection(script=script)), 6)
     assert other.load().acknowledged
     assert journal.load().acknowledged and journal.load().stopped.execution_nonce == nonce
 
@@ -334,7 +299,7 @@ async def test_restarted_worker_confirms_stop_only_after_agent_exit(tmp_path):
         exited.set()
         await asyncio.Event().wait()
 
-    original = WorkerExecution(worker_id="w", executor=StubExecutor(execute), state=ExecutionState(tmp_path, 1))
+    original = WorkerExecution(worker_id="w", executor=fakes.StubExecutor(execute), state=ExecutionState(tmp_path, 1))
     original.receive(assignment())
     original.start()
     request = StopFence(job_id=1, flow_id=1, assignment_token="token", request_id="stop")
@@ -354,17 +319,17 @@ async def test_restarted_worker_confirms_stop_only_after_agent_exit(tmp_path):
         os.kill(pid, signal.SIGTERM)
         await asyncio.wait_for(exited.wait(), 5)
 
-        client = await worker_runtime(worker_token="secret", execution=owner)
+        client = await worker_fixtures.worker_runtime(worker_token="secret", execution=owner)
         with pytest.raises(ConnectionError, match="ack lost"):
-            await run_worker(client, _ack_connection(request, lost=True))
+            await worker_fixtures.run_worker(client, _ack_connection(request, lost=True))
         receipt = journal.load().stopped
         assert receipt.execution_nonce == journal.load().execution_nonce
         assert not journal.load().acknowledged
         restarted = WorkerRuntime(client.settings)
         conn = _ack_connection(request, epoch="new")
         with pytest.raises(ConnectionError, match="script complete"):
-            await run_worker(restarted, conn)
-        assert next(item.result for item in conn.sent_items() if isinstance(item, StopResult)) == receipt
+            await worker_fixtures.run_worker(restarted, conn)
+        assert next(item.result for item in conn.sent_items() if isinstance(item, execution_rpc.StopResult)) == receipt
         assert journal.load().acknowledged
     finally:
         await original.shutdown()
@@ -386,13 +351,13 @@ async def test_stop_after_restart_with_missing_or_inaccessible_group(tmp_path, m
     probe = Mock(side_effect=probe_error)
     monkeypatch.setattr(os, "killpg", probe)
 
-    client = await worker_runtime(
+    client = await worker_fixtures.worker_runtime(
         worker_token="secret",
         execution=WorkerExecution(worker_id="w", executor=SimpleNamespace(), state=journal),
     )
     request = StopFence(job_id=1, flow_id=1, assignment_token="token", request_id="stop")
     with pytest.raises(ConnectionError, match="script complete"):
-        await run_worker(client, _ack_connection(request))
+        await worker_fixtures.run_worker(client, _ack_connection(request))
     probe.assert_called_once_with(123, 0)
     assert journal.load().stopped.execution_nonce == nonce
     assert journal.load().acknowledged
@@ -443,18 +408,15 @@ async def test_next_agent_launch_invalidates_previous_exit_before_spawn(tmp_path
 
 @pytest.mark.parametrize("overflow", [False, True])
 async def test_gateway_and_worker_cancel_over_duplex_protocol(
-    store, service, tmp_path, overflow, recording_resources, server_runtime, monkeypatch,
+    store, service, root, overflow, recording_resources, server_runtime, monkeypatch,
 ):
     # Two cancellations used to keep both pool positions occupied, blocking the third Flow.
-    root, _ = managed_seed(tmp_path)
-    _git("branch", "trunk", cwd=root / "repos/owner/repo")
-    _git("push", "origin", "trunk", cwd=root / "repos/owner/repo")
     started = asyncio.Event()
 
     repo: Path
 
-    def on_send(_conn: QueueConnection, raw: str) -> None:
-        if any(isinstance(item, StopResult) for item in parse_worker_message(raw).payload):
+    def on_send(_conn: fakes.QueueConnection, raw: str) -> None:
+        if any(isinstance(item, execution_rpc.StopResult) for item in parse_worker_message(raw).payload):
             # Stop proves writer exit; dirty contents are cleaned only by the next INITIAL.
             assert (repo / "README.md").read_text() == "cancelled tracked edit"
             assert (repo / "untracked").exists()
@@ -480,7 +442,7 @@ async def test_gateway_and_worker_cancel_over_duplex_protocol(
     github.refs = {}
     handler = server_runtime(github=github, settings={"worker_heartbeat_interval": 0.01})
     monkeypatch.setattr("app.worker.runtime.CodexAgent", lambda **kwargs: Agent())
-    client = WorkerRuntime(worker_settings(root, worker_repo_workspace_limit=2 if overflow else 1))
+    client = WorkerRuntime(worker_fixtures.worker_settings(root, worker_repo_workspace_limit=2 if overflow else 1))
     client.initialize()
     pool = client.workspaces
     pool.initialize()
@@ -500,10 +462,10 @@ async def test_gateway_and_worker_cancel_over_duplex_protocol(
                                      generation=claimed.generation)
         other_path = (await prepare_workspace(pool, unrelated)).path
         assert store.assignments.finish_assignment(other_job.id, "worker-1", "unrelated", JobState.DONE, "setup")
-    sock, conn = queue_pair(conn_on_send=on_send)
+    sock, conn = fakes.queue_pair(conn_on_send=on_send)
     allocations = []
     try:
-        async with managed_tasks(serve_socket(handler, sock), run_worker(client, conn)) as (server, worker):
+        async with worker_fixtures.managed_tasks(worker_fixtures.serve_socket(handler, sock), worker_fixtures.run_worker(client, conn)) as (server, worker):
             async with asyncio.timeout(10):
                 for issue_number in (1, 2):
                     flow = service.create_flow("owner/repo", issue_number, 1, base_branch="trunk")
@@ -548,13 +510,13 @@ async def test_stop_registered_during_result_ack_keeps_its_entry(store, prepared
     runtime = server_runtime()
     runtime.service.cancel(flow)
     stop, = store.stops.pending_for_worker("worker-a")
-    callbacks = server_callbacks(runtime, "worker-a", "epoch")
+    callbacks = worker_fixtures.server_callbacks(runtime, "worker-a", "epoch")
     from app.communication.dispatch import Dispatcher
 
     callbacks.bind(Dispatcher())
     job = required(store.jobs.get_job(stop.job_id))
     entry = callbacks.dispatch.add(job)
-    _, accept = terminal_items(Failed(job_id=job.id, assignment_token=stop.assignment_token, error="stopped"))
+    _, accept = wire.terminal_items(execution_rpc.Failed(job_id=job.id, assignment_token=stop.assignment_token, error="stopped"))
     monkeypatch.setattr(callbacks, "_validate_result_call", lambda _: job.model_copy(update={"result_applied_at": job.updated_at}))
 
     async def write_ack(call):
@@ -563,7 +525,7 @@ async def test_stop_registered_during_result_ack_keeps_its_entry(store, prepared
         return True
 
     monkeypatch.setattr(callbacks, "_accept_result", write_ack)
-    await callbacks.on_accept_result(accept, worker_message(accept, epoch="epoch"))
+    await callbacks.on_accept_result(accept, wire.worker_message(accept, epoch="epoch"))
     assert callbacks.dispatch.executions[job.id, stop.assignment_token] is entry
     assert entry.stop == stop and entry.job is None
 
@@ -574,13 +536,13 @@ async def test_repeated_stopped_receipt_publishes_one_detail_update(store, prepa
     runtime = server_runtime(github=github)
     runtime.service.cancel(flow)
     stop, = store.stops.pending_for_worker("worker-a")
-    callbacks = server_callbacks(runtime, "worker-a", "epoch")
+    callbacks = worker_fixtures.server_callbacks(runtime, "worker-a", "epoch")
     callbacks.dispatch.stopping(stop)
-    receipt = ExecutionStopped(**stop.fence().model_dump(), execution_nonce="actual-executor")
-    result = StopResult(
-        **result_header(stop_call_id(stop.fence()), stop_receipt_id(receipt)), method="worker.stop", result=receipt,
+    receipt = execution_rpc.ExecutionStopped(**stop.fence().model_dump(), execution_nonce="actual-executor")
+    result = execution_rpc.StopResult(
+        **result_header(execution_rpc.stop_call_id(stop.fence()), execution_rpc.stop_receipt_id(receipt)), method="worker.stop", result=receipt,
     )
-    message = worker_message(result, epoch="epoch")
+    message = wire.worker_message(result, epoch="epoch")
     with psycopg.connect(store.database_url, autocommit=True) as listener:
         channel, = listener.execute("SELECT 'console_flow_' || md5(current_schema())").fetchone()
         listener.execute(sql.SQL("LISTEN {}").format(sql.Identifier(channel)))
@@ -600,7 +562,7 @@ async def test_stopping_consumes_a_and_requires_real_r_before_b(
     # before R/B, but only the real stopped receipt can release the stopping phase.
     flow, subject, github, request, initial_result = prepared_initial
     job = required(store.jobs.get_job(request.arguments.job_id))
-    terminal = Failed(job_id=job.id, assignment_token=job.assignment_token, error="cancelled")
+    terminal = execution_rpc.Failed(job_id=job.id, assignment_token=job.assignment_token, error="cancelled")
     if delivery == "effects_pending":
         create = pr_api.open_pull_request
 
@@ -609,7 +571,7 @@ async def test_stopping_consumes_a_and_requires_real_r_before_b(
             raise GitHubError(GitHubErrorKind.TRANSIENT, "open_pull_request")
 
         monkeypatch.setattr(pr_api, "open_pull_request", lost_response)
-        terminal = Succeeded(job_id=job.id, assignment_token=job.assignment_token, result=initial_result)
+        terminal = execution_rpc.Succeeded(job_id=job.id, assignment_token=job.assignment_token, result=initial_result)
         assert store.assignments.record_assignment_result(
             job.id, "worker-a", job.assignment_token, "epoch", terminal,
         ) == "pending"
@@ -618,30 +580,30 @@ async def test_stopping_consumes_a_and_requires_real_r_before_b(
         assert github.opened == [request.arguments.branch]
     service.cancel(flow)
     intent, = store.stops.pending_for_worker("worker-a")
-    receipt = ExecutionStopped(**intent.fence().model_dump(), execution_nonce="actual-executor")
-    result = StopResult(
-        **result_header(stop_call_id(intent.fence()), stop_receipt_id(receipt)),
+    receipt = execution_rpc.ExecutionStopped(**intent.fence().model_dump(), execution_nonce="actual-executor")
+    result = execution_rpc.StopResult(
+        **result_header(execution_rpc.stop_call_id(intent.fence()), execution_rpc.stop_receipt_id(receipt)),
         method="worker.stop",
         result=receipt,
     )
-    accept = AcceptStop(
-        **call_header(accept_stop_id(result.message_id)),
+    accept = execution_rpc.AcceptStop(
+        **call_header(execution_rpc.accept_stop_id(result.message_id)),
         method="server.accept_stop",
-        arguments=AcceptStopArguments(**intent.fence().model_dump(), receipt_id=result.message_id),
+        arguments=execution_rpc.AcceptStopArguments(**intent.fence().model_dump(), receipt_id=result.message_id),
     )
-    terminal_result, terminal_accept = terminal_items(terminal)
-    registration = recovery_registration(store, job, RecoveryDescriptor(
+    terminal_result, terminal_accept = wire.terminal_items(terminal)
+    registration = worker_fixtures.recovery_registration(store, job, execution_rpc.RecoveryDescriptor(
         job_id=job.id, assignment_token=job.assignment_token,
         state="succeeded" if delivery == "effects_pending" else "failed",
-        result_digest=terminal_digest(terminal),
+        result_digest=execution_rpc.terminal_digest(terminal),
     ))
 
-    async def stopping_script(sock: ScriptedSocket):
+    async def stopping_script(sock: fakes.ScriptedSocket):
         yield registration
         await sock.stop_sent.wait()
         epoch = sock.stop_epoch()
         if delivery == "B_only":
-            yield worker_message(accept, epoch=epoch)
+            yield wire.worker_message(accept, epoch=epoch)
             return
         tool = FlowToolRequest(
             **call_header(),
@@ -656,27 +618,27 @@ async def test_stopping_consumes_a_and_requires_real_r_before_b(
         items = [tool, result] if delivery == "effects_pending" else [tool, terminal_result, terminal_accept, result]
         if delivery != "split":
             items.append(accept)
-        yield heartbeat_message(epoch, job.id, job.assignment_token, *items)
+        yield wire.heartbeat_message(epoch, job.id, job.assignment_token, *items)
         if delivery == "split":
-            yield worker_message(accept, epoch=epoch)
+            yield wire.worker_message(accept, epoch=epoch)
         elif delivery in {"duplicate_B", "duplicate_RB"}:
-            yield worker_message(*([result, accept] if delivery == "duplicate_RB" else [accept]), epoch=epoch)
+            yield wire.worker_message(*([result, accept] if delivery == "duplicate_RB" else [accept]), epoch=epoch)
 
-    socket = ScriptedSocket(
+    socket = fakes.ScriptedSocket(
         worker_id="worker-a", registration=registration, script=stopping_script,
         disconnect_error=ConnectionError("script complete"),
     )
     handler = server_runtime(github=github)
-    await serve_socket(handler, socket)
+    await worker_fixtures.serve_socket(handler, socket)
     messages = socket.sent_messages()
     stop_index = next(
         i for i, message in enumerate(messages)
-        if any(isinstance(item, StopExecution) for item in message.payload)
+        if any(isinstance(item, execution_rpc.StopExecution) for item in message.payload)
     )
     assert not any(isinstance(message, Registered) for message in messages[:stop_index])
-    assert not any(isinstance(item, AcceptResultResponse) for item in socket.sent_items())
+    assert not any(isinstance(item, execution_rpc.AcceptResultResponse) for item in socket.sent_items())
     assert store.tool_calls.get("call") is None
-    accepted = [item for item in socket.sent_items() if isinstance(item, StopAccepted)]
+    accepted = [item for item in socket.sent_items() if isinstance(item, execution_rpc.StopAccepted)]
     persisted = required(store.stops.receipt_request("worker-a", intent.request_id))
     if delivery in {"combined", "split", "duplicate_B", "duplicate_RB"}:
         assert persisted.state == "confirmed" and persisted.confirmed_at is not None
@@ -698,13 +660,10 @@ async def test_stopping_consumes_a_and_requires_real_r_before_b(
 
 @pytest.mark.parametrize("merged", [False, True])
 async def test_stop_without_ack_reuses_workspace_and_reconnect_ack_preserves_new_writer(
-    store, service, tmp_path, recording_resources, merged, server_runtime, monkeypatch,
+    store, service, root, recording_resources, merged, server_runtime, monkeypatch,
 ):
     # Lost stop ACKs retain only the old journal, never occupancy. Replaying that ACK
     # after reconnect must not clean or otherwise modify the new generation's writer.
-    root, _ = managed_seed(tmp_path)
-    _git("branch", "trunk", cwd=root / "repos/owner/repo")
-    _git("push", "origin", "trunk", cwd=root / "repos/owner/repo")
     flows = []
     for issue in (1, 2):
         flow = service.create_flow("owner/repo", issue, 1, base_branch="trunk")
@@ -729,48 +688,48 @@ async def test_stop_without_ack_reuses_workspace_and_reconnect_ack_preserves_new
     github.refs = {}
     handler = server_runtime(github=github, settings={"worker_heartbeat_interval": 0.01})
     monkeypatch.setattr("app.worker.runtime.CodexAgent", lambda **kwargs: Agent())
-    client = WorkerRuntime(worker_settings(root, worker_repo_workspace_limit=1))
+    client = WorkerRuntime(worker_fixtures.worker_settings(root, worker_repo_workspace_limit=1))
     client.initialize()
     pool = client.workspaces
     session = ExecutionState(root, flows[0].id)
     next_state = ExecutionState(root, flows[1].id)
 
-    async def on_socket_send(sock: QueueSocket, raw: str) -> None:
+    async def on_socket_send(sock: fakes.QueueSocket, raw: str) -> None:
         message = parse_server_message(raw)
-        if any(isinstance(item, StopAccepted) for item in message.payload):
+        if any(isinstance(item, execution_rpc.StopAccepted) for item in message.payload):
             await sock.send_raw(raw)  # Replayed ACKs must be journal-only and idempotent.
         if any(
-            isinstance(item, ExecuteRequest) and item.arguments.flow_id == flows[1].id
+            isinstance(item, execution_rpc.ExecuteRequest) and item.arguments.flow_id == flows[1].id
             for item in message.payload
         ):
             successor_dispatched.set()
 
-    async def after_worker_send(conn: QueueConnection, raw: str) -> None:
+    async def after_worker_send(conn: fakes.QueueConnection, raw: str) -> None:
         message = parse_worker_message(raw)
         for item in message.payload:
-            if isinstance(item, StopResult):
+            if isinstance(item, execution_rpc.StopResult):
                 # A periodic heartbeat may already be queued behind the stop receipt.
                 assert message.connection_epoch is not None
                 await conn.send_raw(
-                    heartbeat_message(
+                    wire.heartbeat_message(
                         message.connection_epoch, item.result.job_id, item.result.assignment_token
                     ).model_dump_json()
                 )
 
-    def drop_stop_ack(_conn: QueueConnection, raw: str) -> str | None:
+    def drop_stop_ack(_conn: fakes.QueueConnection, raw: str) -> str | None:
         return (
             None
-            if any(isinstance(item, StopAccepted) for item in parse_server_message(raw).payload)
+            if any(isinstance(item, execution_rpc.StopAccepted) for item in parse_server_message(raw).payload)
             else raw
         )
 
     def connect(*, lose_ack: bool):
-        sock, conn = queue_pair(
+        sock, conn = fakes.queue_pair(
             socket_on_send=on_socket_send,
             conn_after_send=after_worker_send if lose_ack else None,
             conn_on_recv=drop_stop_ack if lose_ack else None,
         )
-        return managed_tasks(serve_socket(handler, sock), run_worker(client, conn))
+        return worker_fixtures.managed_tasks(worker_fixtures.serve_socket(handler, sock), worker_fixtures.run_worker(client, conn))
 
     async with connect(lose_ack=True) as (server, worker):
         async with asyncio.timeout(5):
@@ -826,24 +785,24 @@ async def test_stop_wakes_assignment_waiting_for_missing_a(
     flow, job = queued_coding
     waiting = asyncio.Event()
 
-    async def script(sock: ScriptedSocket):
+    async def script(sock: fakes.ScriptedSocket):
         yield sock.registration
         await sock.assignment_sent.wait()
         args, epoch = sock.assignment()
-        yield worker_message(started_item(args.job_id, args.assignment_token), epoch=epoch)
-        result, _ = terminal_items(
-            Failed(
+        yield wire.worker_message(wire.started_item(args.job_id, args.assignment_token), epoch=epoch)
+        result, _ = wire.terminal_items(
+            execution_rpc.Failed(
                 job_id=args.job_id, assignment_token=args.assignment_token,
                 error="terminal without acceptance",
             )
         )
-        yield worker_message(result, epoch=epoch)
+        yield wire.worker_message(result, epoch=epoch)
         await waiting.wait()
         service.cancel(flow)
         await asyncio.wait_for(sock.stop_sent.wait(), 1)
         yield ConnectionError("stop delivered while A was absent")
 
-    socket = ScriptedSocket(script=script)
+    socket = fakes.ScriptedSocket(script=script)
     handler = server_runtime()
     receive = Session.next_event
 
@@ -853,9 +812,9 @@ async def test_stop_wakes_assignment_waiting_for_missing_a(
         return await receive(connection, until=until)
 
     monkeypatch.setattr(Session, "next_event", observed)
-    await serve_socket(handler, socket)
+    await worker_fixtures.serve_socket(handler, socket)
     assert socket.stop_sent.is_set()
     intent, = store.stops.pending_for_worker("worker-1")
     assert intent.job_id == job.id and intent.state == "pending"
     assert required(store.jobs.get_job(job.id)).result_applied_at is not None
-    assert not any(isinstance(item, AcceptResultResponse) for item in socket.sent_items())
+    assert not any(isinstance(item, execution_rpc.AcceptResultResponse) for item in socket.sent_items())

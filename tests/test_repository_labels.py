@@ -14,14 +14,9 @@ from app.controler.runtime import ServerRuntime
 from app.github import Batch, GitHubApp, GitHubError, GitHubErrorKind, Repository
 from app.github import repositories as repo_api
 from app.github.repositories import LabelDefinition
-from tests.test_github_client import (
-    AsyncEndpoint,
-    app_client,
-    install_client,
-    request_failed,
-    response,
-    settings,
-)
+from tests.github import AsyncEndpoint, app_client, install_client, response, rest_client
+from tests.github import github_settings as settings
+from tests.test_github_client import request_failed
 
 
 async def test_scan_paginates_filtered_inventory_and_only_checks_current_grants(tmp_path, monkeypatch):
@@ -38,10 +33,10 @@ async def test_scan_paginates_filtered_inventory_and_only_checks_current_grants(
                  if page == 1 else [SimpleNamespace(full_name="owner/ready", archived=False)])
         return response(SimpleNamespace(repositories=items if granted else []))
 
-    client = SimpleNamespace(rest=SimpleNamespace(apps=SimpleNamespace(
-        async_list_installations=installations,
-        async_list_repos_accessible_to_installation=repositories,
-    )))
+    client = rest_client(apps={
+                 "async_list_installations": installations,
+                 "async_list_repos_accessible_to_installation": repositories,
+             })
     app_client(monkeypatch, lambda **kwargs: client)
     install_client(monkeypatch, lambda _, **kwargs: client)
     checked = []
@@ -71,9 +66,7 @@ async def test_label_bootstrap_reads_all_pages_and_only_creates_missing_definiti
         return response(existing[(page - 1) * per_page:page * per_page])
 
     create = AsyncEndpoint(response(SimpleNamespace(name="custom:review")))
-    client = SimpleNamespace(rest=SimpleNamespace(issues=SimpleNamespace(
-        async_list_labels_for_repo=listed, async_create_label=create,
-    )))
+    client = rest_client(issues={"async_list_labels_for_repo": listed, "async_create_label": create})
     install_client(monkeypatch, lambda _, **kwargs: client)
     definitions = (
         LabelDefinition(name="flow", color="5319e7", description="new text"),
@@ -98,10 +91,11 @@ async def test_duplicate_create_requires_positive_label_evidence(tmp_path, monke
     create = AsyncEndpoint(error=request_failed(422))
     get = AsyncEndpoint(response(SimpleNamespace(name="Flow")) if found else None,
                         error=None if found else request_failed(404))
-    client = SimpleNamespace(rest=SimpleNamespace(issues=SimpleNamespace(
-        async_list_labels_for_repo=AsyncEndpoint(response([])),
-        async_create_label=create, async_get_label=get,
-    )))
+    client = rest_client(issues={
+                 "async_list_labels_for_repo": AsyncEndpoint(response([])),
+                 "async_create_label": create,
+                 "async_get_label": get,
+             })
     install_client(monkeypatch, lambda _, **kwargs: client)
     repo = Repository(GitHubApp(settings(tmp_path)).installation(42), "owner/repo")
     definitions = (LabelDefinition(name="flow", color="5319e7", description="start"),)

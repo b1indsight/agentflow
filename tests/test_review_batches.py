@@ -1,55 +1,32 @@
 """Durable feedback must survive crashes without consuming a newer discussion version."""
 
 import hashlib
-from datetime import UTC, datetime, timedelta
+from contextlib import closing
+from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
 from app.controler.events.router import EventRouter
+from app.domain import models
 from app.domain.context_models import ReviewContext
 from app.domain.flow_policy import FlowEvent
 from app.domain.judge_models import JudgeDecision
-from app.domain.models import (
-    DeliveryState,
-    FlowState,
-    JobKind,
-    JobState,
-    ReviewItemKind,
-    TriageVerdict,
-    Verdict,
-)
 from app.domain.review_models import BatchState, FeedbackUpdate, ReviewBatch
 from app.github import PullRequest
 from app.persistence.jobs import JobStore
 from app.persistence.reviews import ReviewStore
 from app.persistence.store import Store
-from tests.flow_fixtures import apply_flow_event, sql_all, sql_exec
+from tests.flow_fixtures import apply_flow_event, open_flow, sql_all, sql_exec
 from tests.github import RecordingGitHub
 from tests.review_memory import feedback_threads, judge_decision, review_context
 from tests.test_coordinator import coordinator
 
 
-def open_flow(store, issue_number=7, pr_number=17):
-    flow = store.flows.create_flow("owner/repo", issue_number, 42)
-    flow = apply_flow_event(store, flow, FlowEvent.DELIVERY_APPLIED)
-    delivery = store.attempts.bind_delivery(flow.required_attempt_id, f"flow/{flow.id}")
-    delivery.pr_number, delivery.state = pr_number, DeliveryState.OPEN
-    store.attempts.update_delivery(delivery)
-    return flow
-
-
-@pytest.fixture
-def review_flow(store, monkeypatch):
-    clock = SimpleNamespace(now=datetime(2026, 9, 7, tzinfo=UTC))
-    monkeypatch.setattr(store._db, "_clock", lambda: clock.now)
-    return open_flow(store), clock
-
-
 def feedback(clock, github_id=101, **changes):
     return FeedbackUpdate(
-        kind=ReviewItemKind.INLINE,
+        kind=models.ReviewItemKind.INLINE,
         github_id=github_id,
         author="alice",
         body="Add a bound.",
@@ -83,14 +60,13 @@ def claim(store, clock):
 
 
 @pytest.mark.parametrize("legacy_column", [False, True])
-def test_legacy_frozen_context_keeps_digest_and_completed_decision(store, review_flow, legacy_column):
+def test_legacy_frozen_context_keeps_digest_and_completed_decision(store, review_flow, clock, legacy_column):
     # Old snapshots lack task_content. Adding a serialized null would invalidate saved decisions.
     if legacy_column:
         sql_exec(store, 
             "ALTER TABLE review_batches ADD COLUMN answer_dispatched BOOLEAN NOT NULL DEFAULT FALSE"
         )
-    flow, clock = review_flow
-    ingest(store, flow, feedback(clock))
+    ingest(store, review_flow, feedback(clock))
     batch = batch_for(store, claim(store, clock)[0])
     legacy = review_context(batch.id).model_dump_json(exclude={"task_content"})
     digest = hashlib.sha256(legacy.encode()).hexdigest()
@@ -99,10 +75,10 @@ def test_legacy_frozen_context_keeps_digest_and_completed_decision(store, review
     assert snapshot.model_dump_json() == legacy and snapshot.digest == digest
     decision = JudgeDecision(
         context_digest=digest, session_id="legacy", model="fake",
-        verdict=TriageVerdict(verdict=Verdict.ANSWER, confidence=1, reason="Known", answer="Ten"),
+        verdict=models.TriageVerdict(verdict=models.Verdict.ANSWER, confidence=1, reason="Known", answer="Ten"),
     )
     with store.transaction() as tx:
-        tx.lock_workflow(flow.id)
+        tx.lock_workflow(review_flow.id)
         assert tx.reviews.freeze_context(batch, snapshot) == snapshot
         tx.reviews.record_decision(batch, decision)
         tx.reviews.complete(batch.id, BatchState.COMPLETED, list(batch.feedback))
@@ -111,17 +87,13 @@ def test_legacy_frozen_context_keeps_digest_and_completed_decision(store, review
             "SELECT context FROM review_batches WHERE id=%s", (batch.id,),
         ).fetchone()["context"]
         assert "task_content" not in stored
-    restarted = Store(store.database_url, clock=lambda: clock.now)
-    try:
+    with closing(Store(store.database_url, clock=lambda: clock.now)) as restarted:
         fresh = restarted.reviews.get_batch(batch.id)
         assert fresh.context.digest == digest and fresh.decision == decision
         assert fresh.state is BatchState.COMPLETED
-    finally:
-        restarted.close()
 
 
-def test_delivery_and_feedback_are_one_transaction(store, review_flow, monkeypatch):
-    flow, clock = review_flow
+def test_delivery_and_feedback_are_one_transaction(store, review_flow, clock, monkeypatch):
     original = ReviewStore._append_version
 
     def crash(*args, **kwargs):
@@ -132,17 +104,15 @@ def test_delivery_and_feedback_are_one_transaction(store, review_flow, monkeypat
     with monkeypatch.context() as patch:
         patch.setattr(ReviewStore, "_append_version", crash)
         with pytest.raises(RuntimeError, match="interrupted"):
-            ingest(store, flow, feedback(clock))
+            ingest(store, review_flow, feedback(clock))
     assert not store.webhooks.event_seen("delivery-1")
-    assert ingest(store, flow, feedback(clock))
+    assert ingest(store, review_flow, feedback(clock))
     assert len(claim(store, clock)) == 1
 
 
-def test_settle_deadline_survives_new_store(store, review_flow):
-    flow, clock = review_flow
-    ingest(store, flow, feedback(clock))
-    restarted = Store(store.database_url, clock=lambda: clock.now)
-    try:
+def test_settle_deadline_survives_new_store(store, review_flow, clock):
+    ingest(store, review_flow, feedback(clock))
+    with closing(Store(store.database_url, clock=lambda: clock.now)) as restarted:
         assert settle(restarted) == []
         clock.now += timedelta(seconds=76)
         jobs = settle(restarted)
@@ -151,20 +121,17 @@ def test_settle_deadline_survives_new_store(store, review_flow):
         batch = batch_for(restarted, jobs[0])
         assert batch.feedback[0].github_id == 101
         assert settle(restarted) == []
-    finally:
-        restarted.close()
 
 
-def test_batch_completion_cannot_consume_new_comments_or_edits(store, review_flow):
-    flow, clock = review_flow
-    ingest(store, flow, feedback(clock))
+def test_batch_completion_cannot_consume_new_comments_or_edits(store, review_flow, clock):
+    ingest(store, review_flow, feedback(clock))
     job = claim(store, clock)[0]
     batch = batch_for(store, job)
-    ingest(store, flow, feedback(clock, body="Add an upper and lower bound."), "edit")
-    ingest(store, flow, feedback(clock, 102), "second")
+    ingest(store, review_flow, feedback(clock, body="Add an upper and lower bound."), "edit")
+    ingest(store, review_flow, feedback(clock, 102), "second")
     assert claim(store, clock) == []  # A running batch owns the Flow until result completion.
     with store.transaction() as tx:
-        tx.lock_workflow(flow.id)
+        tx.lock_workflow(review_flow.id)
         tx.reviews.complete(batch.id, BatchState.COMPLETED, batch.feedback)
     next_job = settle(store)[0]
     next_batch = batch_for(store, next_job)
@@ -172,15 +139,14 @@ def test_batch_completion_cannot_consume_new_comments_or_edits(store, review_flo
     assert batch.feedback[0].body == "Add a bound."
 
 
-def test_duplicate_and_stale_versions_do_not_extend_settle(store, review_flow):
-    flow, clock = review_flow
+def test_duplicate_and_stale_versions_do_not_extend_settle(store, review_flow, clock):
     initial = feedback(clock)
-    ingest(store, flow, initial)
+    ingest(store, review_flow, initial)
     clock.now += timedelta(seconds=60)
-    assert not ingest(store, flow, feedback(clock), "redelivery")
+    assert not ingest(store, review_flow, feedback(clock), "redelivery")
     assert not ingest(
         store,
-        flow,
+        review_flow,
         initial.model_copy(
             update={
                 "body": "stale",
@@ -193,12 +159,11 @@ def test_duplicate_and_stale_versions_do_not_extend_settle(store, review_flow):
     assert len(settle(store)) == 1
 
 
-def test_same_second_edit_uses_the_github_predecessor_to_order_versions(store, review_flow):
-    flow, clock = review_flow
-    ingest(store, flow, feedback(clock))
+def test_same_second_edit_uses_the_github_predecessor_to_order_versions(store, review_flow, clock):
+    ingest(store, review_flow, feedback(clock))
     update = feedback(clock, body="Use a strict bound.")
     assert store.reviews.ingest(
-        flow.id,
+        review_flow.id,
         "same-second-edit",
         "pull_request_review_comment",
         {"changes": {"body": {"from": "Add a bound."}}},
@@ -206,13 +171,12 @@ def test_same_second_edit_uses_the_github_predecessor_to_order_versions(store, r
         settle_seconds=75,
         submit_grace_seconds=15,
     )
-    assert not ingest(store, flow, feedback(clock), "late-original")
-    assert store.reviews.pending(flow.id)[0].body == "Use a strict bound."
+    assert not ingest(store, review_flow, feedback(clock), "late-original")
+    assert store.reviews.pending(review_flow.id)[0].body == "Use a strict bound."
 
 
-def test_failed_batch_claim_rolls_back_deadline_and_job(store, review_flow, monkeypatch):
-    flow, clock = review_flow
-    ingest(store, flow, feedback(clock, signal="request_changes"))
+def test_failed_batch_claim_rolls_back_deadline_and_job(store, review_flow, clock, monkeypatch):
+    ingest(store, review_flow, feedback(clock, signal="request_changes"))
     original = JobStore.enqueue_job
 
     def interrupted(*args, **kwargs):
@@ -223,48 +187,44 @@ def test_failed_batch_claim_rolls_back_deadline_and_job(store, review_flow, monk
         patch.setattr(JobStore, "enqueue_job", interrupted)
         with pytest.raises(RuntimeError, match="claim interrupted"):
             claim(store, clock)
-    assert store.jobs.list_jobs(flow.id) == []
+    assert store.jobs.list_jobs(review_flow.id) == []
     assert len(settle(store)) == 1
 
 
-def test_wait_needs_new_feedback(store, review_flow):
-    flow, clock = review_flow
-    ingest(store, flow, feedback(clock))
+def test_wait_needs_new_feedback(store, review_flow, clock):
+    ingest(store, review_flow, feedback(clock))
     batch = batch_for(store, claim(store, clock)[0])
     with store.transaction() as tx:
-        tx.lock_workflow(flow.id)
+        tx.lock_workflow(review_flow.id)
         tx.reviews.complete(batch.id, BatchState.WAITING, [])
     assert claim(store, clock) == []
-    ingest(store, flow, feedback(clock, 102, body="Use 10."), "answer")
+    ingest(store, review_flow, feedback(clock, 102, body="Use 10."), "answer")
     resumed = batch_for(store, claim(store, clock)[0])
     assert len(resumed.feedback) == 2
 
 
-def test_deletion_is_a_tombstone_and_cannot_be_resurrected(store, review_flow):
-    flow, clock = review_flow
+def test_deletion_is_a_tombstone_and_cannot_be_resurrected(store, review_flow, clock):
     initial = feedback(clock)
-    ingest(store, flow, initial)
+    ingest(store, review_flow, initial)
     clock.now += timedelta(seconds=1)
-    ingest(store, flow, feedback(clock, body="Newer content"), "edit")
+    ingest(store, review_flow, feedback(clock, body="Newer content"), "edit")
     # GitHub deletion can carry the object's last update timestamp, not the deletion time.
-    ingest(store, flow, initial.model_copy(update={"deleted": True, "body": ""}), "delete")
-    ingest(store, flow, initial, "late-created")
+    ingest(store, review_flow, initial.model_copy(update={"deleted": True, "body": ""}), "delete")
+    ingest(store, review_flow, initial, "late-created")
     assert claim(store, clock) == []
 
 
-def test_same_number_in_different_github_namespaces_remains_distinct(store, review_flow):
-    flow, clock = review_flow
-    ingest(store, flow, feedback(clock))
-    ingest(store, flow, feedback(clock, kind=ReviewItemKind.REVIEW_BODY), "review")
+def test_same_number_in_different_github_namespaces_remains_distinct(store, review_flow, clock):
+    ingest(store, review_flow, feedback(clock))
+    ingest(store, review_flow, feedback(clock, kind=models.ReviewItemKind.REVIEW_BODY), "review")
     batch = batch_for(store, claim(store, clock)[0])
     assert len({f.item_id for f in batch.feedback}) == 2
 
 
-def test_unchanged_comment_from_another_flow_is_not_new_feedback(store, review_flow):
+def test_unchanged_comment_from_another_flow_is_not_new_feedback(store, review_flow, clock):
     # A Flow resumed on the same Issue polls comments already handled by its predecessor.
-    earlier, clock = review_flow
-    comment = feedback(clock, 202, kind=ReviewItemKind.CONVERSATION, body="Keep the limit at 10.")
-    ingest(store, earlier, comment)
+    comment = feedback(clock, 202, kind=models.ReviewItemKind.CONVERSATION, body="Keep the limit at 10.")
+    ingest(store, review_flow, comment)
     later = open_flow(store, issue_number=8, pr_number=18)
 
     def poll(update):
@@ -280,144 +240,75 @@ def test_unchanged_comment_from_another_flow_is_not_new_feedback(store, review_f
     assert [(f.item_id, f.version, f.body) for f in store.reviews.pending(later.id)] == [
         (202 * 4 + 3, 2, "Use 20 instead."),
     ]
-    assert store.reviews.pending(earlier.id) == []
+    assert store.reviews.pending(review_flow.id) == []
 
 
-def test_empty_request_changes_waits_for_inline_then_bypasses_judge(store, review_flow):
-    flow, clock = review_flow
-    ingest(store, flow, feedback(clock, body="", signal="request_changes"))
+def test_empty_request_changes_waits_for_inline_then_bypasses_judge(store, review_flow, clock):
+    ingest(store, review_flow, feedback(clock, body="", signal="request_changes"))
     assert claim(store, clock) == []
-    ingest(store, flow, feedback(clock, 102), "inline")
+    ingest(store, review_flow, feedback(clock, 102), "inline")
     clock.now += timedelta(seconds=16)
     jobs = settle(store)
-    assert len(jobs) == 1 and jobs[0].kind is JobKind.CODING
+    assert len(jobs) == 1 and jobs[0].kind is models.JobKind.CODING
     assert "Add a bound" in jobs[0].payload["instruction"]
 
 
-def test_cancel_retires_buffer_and_batch_atomically(store, service, review_flow):
-    flow, clock = review_flow
-    ingest(store, flow, feedback(clock))
+def test_cancel_retires_buffer_and_batch_atomically(store, service, review_flow, clock):
+    ingest(store, review_flow, feedback(clock))
     batch = batch_for(store, claim(store, clock)[0])
-    ingest(store, flow, feedback(clock, 102), "next")
-    service.cancel(flow)
+    ingest(store, review_flow, feedback(clock, 102), "next")
+    service.cancel(review_flow)
     assert store.reviews.get_batch(batch.id).state is BatchState.CANCELLED
     assert claim(store, clock) == []
 
 
-@pytest.mark.parametrize(
-    "event_type,item_key,container,action",
-    [
-        ("issue_comment", "comment", "issue", "created"),
-        ("pull_request_review_comment", "comment", "pull_request", "created"),
-        ("pull_request_review", "review", "pull_request", "submitted"),
-    ],
-)
-async def test_bot_mentions_always_enter_triage(
-    store, service, review_flow, event_type, item_key, container, action,
-):
-    _, clock = review_flow
-    body = "@agentflow[bot] add a bound"
-    settings = SimpleNamespace(
-        allowlist=["alice"],
-        trigger_label="flow",
-        settle_seconds=75,
-        submit_grace_seconds=15,
-    )
-    router = EventRouter(
-        service,
-        settings,
-        bot_login="agentflow[bot]",
-        database=store.database,
-    )
-    # An allowlisted author's direct request still needs Judge.
-    router.dispatch(
-        event_type,
-        "comment",
-        {
-            "action": action,
-            "repository": {"full_name": "owner/repo"},
-            container: {"number": 17},
-            "sender": {"login": "alice", "type": "User"},
-            item_key: {
-                "id": 101,
-                "body": body,
-                "state": "commented",
-                "user": {"login": "alice"},
-                "updated_at": clock.now.isoformat(),
-            },
-        },
-    )
-    job = claim(store, clock)[0]
-    assert isinstance(job, ReviewBatch)
-    batch = batch_for(store, job)
-    assert batch.feedback[0].body == body
-    assert batch.feedback[0].signal == "discussion"
+@pytest.fixture
+def review_router(service, store):
+    settings = SimpleNamespace(allowlist=["alice"], trigger_label="flow", settle_seconds=75, submit_grace_seconds=15)
+    return EventRouter(service, settings, bot_login="agentflow[bot]", database=store.database)
 
 
-@pytest.mark.parametrize(
-    "state,action,sender,expected",
-    [
-        ("changes_requested", "submitted", "alice", JobKind.CODING),
-        ("changes_requested", "submitted", "outsider", "discussion"),
-        ("changes_requested", "edited", "alice", "discussion"),
-        ("approved", "submitted", "alice", None),
-        ("changes_requested", "dismissed", "alice", None),
-    ],
-)
-async def test_review_actions_have_explicit_dispatch_semantics(
-    store, service,
-    review_flow,
-    state,
-    action,
-    sender,
-    expected,
-):
-    _, clock = review_flow
-    settings = SimpleNamespace(
-        allowlist=["alice"],
-        trigger_label="flow",
-        settle_seconds=75,
-        submit_grace_seconds=15,
-    )
-    router = EventRouter(
-        service,
-        settings,
-        bot_login="agentflow[bot]",
-        database=store.database,
-    )
-    router.dispatch(
-        "pull_request_review",
-        "review",
-        {
-            "action": action,
-            "repository": {"full_name": "owner/repo"},
-            "pull_request": {"number": 17},
-            "sender": {"login": sender, "type": "User"},
-            "review": {
-                "id": 101,
-                "body": "Add a bound.",
-                "state": state,
-                "user": {"login": sender},
-                "updated_at": clock.now.isoformat(),
-            },
+@pytest.mark.parametrize("event,state,action,sender,expected", [
+    ("issue_comment", "commented", "created", "alice", "discussion"),
+    ("pull_request_review_comment", "commented", "created", "alice", "discussion"),
+    ("pull_request_review", "commented", "submitted", "alice", "discussion"),
+    ("pull_request_review", "changes_requested", "submitted", "alice", models.JobKind.CODING),
+    ("pull_request_review", "changes_requested", "submitted", "outsider", "discussion"),
+    ("pull_request_review", "changes_requested", "edited", "alice", "discussion"),
+    ("pull_request_review", "approved", "submitted", "alice", None),
+    ("pull_request_review", "changes_requested", "dismissed", "alice", None),
+])
+def test_review_dispatch(store, review_flow, clock, review_router, event, state, action, sender, expected):
+    # Even an allowlisted author's direct mention still needs Judge.
+    body = "@agentflow[bot] add a bound" if state == "commented" else "Add a bound."
+    review_router.dispatch(event, "review", {
+        "action": action, "repository": {"full_name": "owner/repo"},
+        ("issue" if event == "issue_comment" else "pull_request"): {"number": 17},
+        "sender": {"login": sender, "type": "User"},
+        ("review" if event == "pull_request_review" else "comment"): {
+            "id": 101, "body": body, "state": state,
+            "user": {"login": sender}, "updated_at": clock.now.isoformat(),
         },
-    )
+    })
     jobs = claim(store, clock)
     assert [j.trigger if isinstance(j, ReviewBatch) else j.kind for j in jobs] == ([] if expected is None else [expected])
+    if state == "commented":
+        batch, = jobs
+        assert isinstance(batch, ReviewBatch)
+        assert batch.feedback[0].body == body and batch.feedback[0].signal == "discussion"
 
 
-def test_blocked_batch_retry_preserves_frozen_feedback_without_dispatching(store, service, review_flow):
-    flow, clock = review_flow
-    ingest(store, flow, feedback(clock, signal="request_changes"))
+def test_blocked_batch_retry_preserves_frozen_feedback_without_dispatching(store, service, review_flow, clock):
+    ingest(store, review_flow, feedback(clock, signal="request_changes"))
     job = claim(store, clock)[0]
     with store.transaction() as tx:
-        flow = apply_flow_event(tx, flow, FlowEvent.RESULT_FAILED)
+        review_flow = apply_flow_event(tx, review_flow, FlowEvent.RESULT_FAILED)
         assert tx.reviews.get_batch(batch_for(tx, job).id).state is BatchState.READY
-        tx.assignments.retire_queued_work(flow.id)
+        tx.assignments.retire_queued_work(review_flow.id)
     assert store.reviews.get_batch(batch_for(store, job).id).state is BatchState.CANCELLED
     assert settle(store) == []
-    service.retry(flow)
-    replacement = store.jobs.list_jobs(flow.id)[-1]
+    service.retry(review_flow)
+    replacement = store.jobs.list_jobs(review_flow.id)[-1]
     assert replacement.id != job.id
     assert batch_for(store, replacement).state is BatchState.READY
     assert batch_for(store, replacement).feedback[0].github_id == 101
@@ -442,21 +333,20 @@ async def run_triage(store, flow, batch, verdict, *, before_apply=None, github=N
 
 
 
-@pytest.mark.parametrize("confidence,expected", [(0.6, JobKind.CODING), (0.599, None)])
+@pytest.mark.parametrize("confidence,expected", [(0.6, models.JobKind.CODING), (0.599, None)])
 async def test_revise_confidence_boundary(
-    store, review_flow, confidence, expected, recording_resources,
+    store, review_flow, clock, confidence, expected, recording_resources,
 ):
-    flow, clock = review_flow
-    ingest(store, flow, feedback(clock))
+    ingest(store, review_flow, feedback(clock))
     job = claim(store, clock)[0]
-    _, github, _ = await run_triage(store, flow, job, TriageVerdict(
-        verdict=Verdict.REVISE, confidence=confidence, instruction="Add a bound",
+    _, github, _ = await run_triage(store, review_flow, job, models.TriageVerdict(
+        verdict=models.Verdict.REVISE, confidence=confidence, instruction="Add a bound",
         reason="Agreed limit, but naming remains open.",
     ))
     batch = store.reviews.get_batch(batch_for(store, job).id)
     assert batch.decision.verdict.confidence == confidence
     if expected:
-        assert store.jobs.list_jobs(flow.id)[-1].kind is expected
+        assert store.jobs.list_jobs(review_flow.id)[-1].kind is expected
     else:
         assert batch.state is BatchState.WAITING
         assert github.comments == []
@@ -465,7 +355,7 @@ async def test_revise_confidence_boundary(
 
 @pytest.mark.parametrize("change", ["cancel", "closed", "head"])
 async def test_answer_rechecks_lifecycle_and_remote_head_before_queueing(
-    store, service, review_flow, change, recording_resources, monkeypatch,
+    store, service, review_flow, clock, change, recording_resources, monkeypatch,
 ):
     read = PullRequest.refetch
     changed = False
@@ -481,8 +371,7 @@ async def test_answer_rechecks_lifecycle_and_remote_head_before_queueing(
 
     monkeypatch.setattr(PullRequest, "refetch", changed_pr)
 
-    flow, clock = review_flow
-    ingest(store, flow, feedback(clock))
+    ingest(store, review_flow, feedback(clock))
     job = claim(store, clock)[0]
     github = RecordingGitHub()
 
@@ -490,70 +379,67 @@ async def test_answer_rechecks_lifecycle_and_remote_head_before_queueing(
         nonlocal changed
         changed = True
         if change == "cancel":
-            service.cancel(flow)
+            service.cancel(review_flow)
 
-    await run_triage(store, flow, job, TriageVerdict(verdict=Verdict.ANSWER, instruction="Explain the bound"),
+    await run_triage(store, review_flow, job, models.TriageVerdict(verdict=models.Verdict.ANSWER, instruction="Explain the bound"),
                      github=github, before_apply=change_state)
     assert github.comments == []
-    assert store.jobs.list_jobs(flow.id) == []
-    assert len(store.reviews.pending(flow.id)) == 1
+    assert store.jobs.list_jobs(review_flow.id) == []
+    assert len(store.reviews.pending(review_flow.id)) == 1
 
 
-async def test_ignore_consumes_frozen_input_once_and_leaves_newer_version(store, review_flow, recording_resources):
-    flow, clock = review_flow
-    ingest(store, flow, feedback(clock))
+async def test_ignore_consumes_frozen_input_once_and_leaves_newer_version(store, review_flow, clock, recording_resources):
+    ingest(store, review_flow, feedback(clock))
     job = claim(store, clock)[0]
     await run_triage(
         store,
-        flow,
+        review_flow,
         job,
-        TriageVerdict(verdict=Verdict.IGNORE),
-        before_apply=lambda: ingest(store, flow, feedback(clock, body="New request"), "edit"),
+        models.TriageVerdict(verdict=models.Verdict.IGNORE),
+        before_apply=lambda: ingest(store, review_flow, feedback(clock, body="New request"), "edit"),
     )
     assert batch_for(store, job).state is BatchState.COMPLETED
-    assert [(f.github_id, f.version) for f in store.reviews.pending(flow.id)] == [(101, 2)]
+    assert [(f.github_id, f.version) for f in store.reviews.pending(review_flow.id)] == [(101, 2)]
 
 
 @pytest.mark.parametrize("outcome", [BatchState.COMPLETED, BatchState.WAITING])
 def test_retry_after_successful_replacement_does_not_select_historical_failure(
-    store, service, review_flow, outcome,
+    store, service, review_flow, clock, outcome,
 ):
-    flow, clock = review_flow
-    ingest(store, flow, feedback(clock, signal="request_changes"))
+    ingest(store, review_flow, feedback(clock, signal="request_changes"))
     original = claim(store, clock)[0]
-    flow = apply_flow_event(store, flow, FlowEvent.RESULT_FAILED)
-    store.assignments.retire_queued_work(flow.id)
-    service.retry(flow)
-    replacement = store.jobs.list_jobs(flow.id)[-1]
+    review_flow = apply_flow_event(store, review_flow, FlowEvent.RESULT_FAILED)
+    store.assignments.retire_queued_work(review_flow.id)
+    service.retry(review_flow)
+    replacement = store.jobs.list_jobs(review_flow.id)[-1]
     batch = batch_for(store, replacement)
     store.reviews.complete(batch.id, outcome, [])
     sql_exec(store, "UPDATE jobs SET state='done' WHERE id=%s", (replacement.id,))
 
     # A new round must not resurrect the old failure whose owner was replaced.
-    service.cancel(flow)
+    service.cancel(review_flow)
     with pytest.raises(ValueError, match="archived"):
-        service.retry(flow)
-    resumed = service.resume(flow, expected_attempt_id=flow.required_attempt_id)
-    assert store.jobs.get_job(original.id).state is JobState.FAILED
-    assert [j.kind for j in store.jobs.list_jobs(flow.id)[-1:]] == [JobKind.INITIAL]
-    assert resumed.state is FlowState.QUEUED
-    assert resumed.current_attempt_id != flow.current_attempt_id
+        service.retry(review_flow)
+    resumed = service.resume(review_flow, expected_attempt_id=review_flow.required_attempt_id)
+    assert store.jobs.get_job(original.id).state is models.JobState.FAILED
+    assert [j.kind for j in store.jobs.list_jobs(review_flow.id)[-1:]] == [models.JobKind.INITIAL]
+    assert resumed.state is models.FlowState.QUEUED
+    assert resumed.current_attempt_id != review_flow.current_attempt_id
 
 
-async def test_new_question_does_not_inherit_historical_clarifications(store, review_flow, recording_resources):
-    flow, clock = review_flow
-    ingest(store, flow, feedback(clock))
+async def test_new_question_does_not_inherit_historical_clarifications(store, review_flow, clock, recording_resources):
+    ingest(store, review_flow, feedback(clock))
     job = claim(store, clock)[0]
-    await run_triage(store, flow, job, TriageVerdict(
-        verdict=Verdict.WAIT, reason="Which limit?",
+    await run_triage(store, review_flow, job, models.TriageVerdict(
+        verdict=models.Verdict.WAIT, reason="Which limit?",
     ))
     # Simulate an existing waiting row written before the column was retired.
     old_id = batch_for(store, job).id
     sql_exec(store, "UPDATE review_batches SET open_points='[\"Approve snapshot cleanup?\"]' WHERE id=%s", (old_id,))
-    ingest(store, flow, feedback(clock, 102, body="Please explain it."), "reply")
+    ingest(store, review_flow, feedback(clock, 102, body="Please explain it."), "reply")
     job = claim(store, clock)[0]
-    _, github, _ = await run_triage(store, flow, job, TriageVerdict(
-        verdict=Verdict.ANSWER, instruction="Explain the configured retry limit.", confidence=0.9,
+    _, github, _ = await run_triage(store, review_flow, job, models.TriageVerdict(
+        verdict=models.Verdict.ANSWER, instruction="Explain the configured retry limit.", confidence=0.9,
     ))
     batch = batch_for(store, job)
     assert "Approve snapshot cleanup?" not in batch.context.model_dump_json()
@@ -562,36 +448,24 @@ async def test_new_question_does_not_inherit_historical_clarifications(store, re
                               (old_id, batch.id))
     assert [row["open_points"] for row in rows] == [["Approve snapshot cleanup?"], []]
     assert batch.decision.verdict.instruction == "Explain the configured retry limit."
-    task, = store.jobs.list_jobs(flow.id)
-    assert task.kind is JobKind.CODING and task.payload["purpose"] == "answer"
+    task, = store.jobs.list_jobs(review_flow.id)
+    assert task.kind is models.JobKind.CODING and task.payload["purpose"] == "answer"
     assert task.payload["instruction"] == "Explain the configured retry limit."
     assert batch.job_id == task.id and batch.state is BatchState.READY
-    assert store.reviews.pending(flow.id)
+    assert store.reviews.pending(review_flow.id)
     assert github.comments == []
 
 
 @pytest.mark.parametrize("approval_id", [101, 102])
 async def test_approval_invalidates_body_without_waking_waiting_feedback(
-    store, service, review_flow, approval_id,
+    store, review_router, review_flow, clock, approval_id,
 ):
-    flow, clock = review_flow
-    ingest(store, flow, feedback(clock, kind=ReviewItemKind.REVIEW_BODY))
-    ingest(store, flow, feedback(clock, 201), "inline")
+    ingest(store, review_flow, feedback(clock, kind=models.ReviewItemKind.REVIEW_BODY))
+    ingest(store, review_flow, feedback(clock, 201), "inline")
     batch = batch_for(store, claim(store, clock)[0])
     store.reviews.complete(batch.id, BatchState.WAITING, [])
-    router = EventRouter(
-        service,
-        SimpleNamespace(
-            allowlist=["alice"],
-            trigger_label="flow",
-            settle_seconds=75,
-            submit_grace_seconds=15,
-        ),
-        bot_login="agentflow[bot]",
-        database=store.database,
-    )
     # Both a fresh approval and approval of an existing review must leave discussion asleep.
-    router.dispatch("pull_request_review", "approval", {
+    review_router.dispatch("pull_request_review", "approval", {
         "action": "submitted", "repository": {"full_name": "owner/repo"},
         "pull_request": {"number": 17}, "sender": {"login": "alice"},
         "review": {"id": approval_id, "state": "approved", "body": "Looks good",
@@ -599,4 +473,4 @@ async def test_approval_invalidates_body_without_waking_waiting_feedback(
     })
     assert claim(store, clock) == []
     if approval_id == 101:
-        assert all(f.kind is not ReviewItemKind.REVIEW_BODY for f in store.reviews.pending(flow.id))
+        assert all(f.kind is not models.ReviewItemKind.REVIEW_BODY for f in store.reviews.pending(review_flow.id))

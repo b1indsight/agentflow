@@ -110,7 +110,7 @@ async def serve_socket(
 ) -> None:
     resolved = worker_id or getattr(socket, "worker_id", None) or socket.headers["x-flowtool-worker-id"]
     await serve_worker(
-        socket, serve=handler.serve_worker_session, worker_tokens={resolved: token}
+        socket, serve=handler.serve_worker_session, authenticate={token: resolved}.get
     )
 
 

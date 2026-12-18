@@ -9,23 +9,12 @@ from app.worker.agents.agy import AgyAgent
 from app.worker.agents.amp import AmpCodingAgent
 from app.worker.agents.bub import BubCodingAgent
 from app.worker.agents.cli_process import ProcessResult
-from app.worker.agents.codex import CodexAgent
-
-SESSION = "019eac3b-a60c-7a93-a442-3718f660fc8c"
+from tests.test_conversation_history import SESSION, codex_agent, rollout
 
 
 @pytest.fixture
 def agent(tmp_path, monkeypatch):
-    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
-    return CodexAgent()
-
-
-def rollout(root, records, *, metadata_id=SESSION):
-    path = root / "sessions" / f"rollout-test-{SESSION}.jsonl"
-    path.parent.mkdir()
-    rows = [{"type": "session_meta", "payload": {"id": metadata_id}}, *records]
-    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
-    return path
+    return codex_agent(tmp_path, monkeypatch)
 
 
 @pytest.mark.parametrize("backend", [AmpCodingAgent, BubCodingAgent])

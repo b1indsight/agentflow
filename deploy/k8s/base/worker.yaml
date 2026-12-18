@@ -38,8 +38,6 @@ spec:
         - secretRef:
             name: agentflow-worker-1-env
         env:
-        - name: AGENTFLOW_WORKER_ID
-          value: worker-1
         - name: AGENTFLOW_WORKER_ROOT
           value: /var/lib/agentflow
         - name: HOME
@@ -58,8 +56,6 @@ spec:
           value: '["codex"]'
         - name: AGENTFLOW_AMP_RUN_TIMEOUT_SECONDS
           value: '1200'
-        - name: AGENTFLOW_EXECUTION_ISOLATION
-          value: container
         - name: AGENTFLOW_TRUSTED_HOST_EXECUTION
           value: 'true'
         - name: SSL_CERT_FILE

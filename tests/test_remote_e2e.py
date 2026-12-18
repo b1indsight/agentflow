@@ -14,28 +14,14 @@ import pytest
 from pydantic import SecretStr
 
 from app.contracts.catalog import CatalogModel
-from app.contracts.protocol.execution import (
-    AcceptResultResponse,
-    AgentUsage,
-    ExecuteRequest,
-    StopExecution,
-    TokenUsage,
-    UsageWindow,
-)
+from app.contracts.protocol import execution as execution_rpc
 from app.contracts.protocol.messages import parse_server_message
 from app.contracts.protocol.workspace import SkillRepositorySource
 from app.contracts.receipts import decode_result_inbox
 from app.controler.console.events import FlowEventStream
 from app.controler.http.api import create_app
 from app.controler.workflow.service import ControlService
-from app.domain.models import (
-    AgentModelSettings,
-    CodingExecutionResult,
-    DeliveryState,
-    FlowState,
-    JobKind,
-    JobState,
-)
+from app.domain import models
 from app.github import GitHubError, GitHubErrorKind, Installation, RemoteRef
 from app.github import pull_requests as pr_api
 from app.github import repositories as repo_api
@@ -46,27 +32,22 @@ from app.worker.workspace import skill
 from app.worker.workspace.credentials import git_credential_environment
 from app.worker.workspace.vcs import VcsVerificationError, _required_stdout
 from tests.access import AccessIssuer
-from tests.fakes import QueueConnection as QueueConnection  # noqa: PLC0414
-from tests.fakes import QueueSocket as QueueSocket  # noqa: PLC0414
-from tests.fakes import queue_pair
+from tests.fakes import QueueSocket, queue_pair
 from tests.github import RecordingGitHub, record_open_pull_request
 from tests.test_vcs import _git, _git_fixture
 from tests.test_worker_executor import RecordingAgent
-from tests.test_worker_workspaces import managed_seed
 from tests.test_workspace_dispatch import wait_until
 from tests.worker_fixtures import StubInference, run_worker, serve_socket, worker_settings
 
 
 @pytest.fixture
-def remote_flow(store, tmp_path, monkeypatch, recording_resources, server_runtime, request):
+def remote_flow(store, tmp_path, monkeypatch, recording_resources, server_runtime, request, coding_seed, fast_server_poll):
     """Use the normal coordinator/executor; only GitHub and the coding agent are scripted."""
     flow = required(ControlService(database=store.database).create_flow("owner/repo", 8, 42, base_branch="trunk"))
     github = RecordingGitHub()
     server = server_runtime(github=github)
-    root, remote = managed_seed(tmp_path)
-    seed = root / "repos/owner/repo"
-    _git("branch", "-m", "trunk", cwd=seed)
-    _git("push", "-u", "origin", "trunk", cwd=seed)
+    root = tmp_path / "worker"
+    remote = coding_seed(tmp_path, root, "remote")
 
     def remote_sha(branch):
         return subprocess.check_output(
@@ -96,7 +77,6 @@ def remote_flow(store, tmp_path, monkeypatch, recording_resources, server_runtim
         async def start(self, task, cwd, *, output_schema=None, context=None, model=None,
                         effort=None, max_output_bytes=None):
             if context is None or context.github is None:
-                from app.domain.models import CodingExecutionResult
                 payload: dict[str, object] = {}
                 schema = (
                     json.loads(output_schema.read_text(encoding="utf-8"))
@@ -110,7 +90,7 @@ def remote_flow(store, tmp_path, monkeypatch, recording_resources, server_runtim
                     payload["branch_slug"] = "feat/implement-task"
                 if "skills" in props:
                     payload["skills"] = []
-                return CodingExecutionResult("ask-session", json.dumps(payload), 0)
+                return models.CodingExecutionResult("ask-session", json.dumps(payload), 0)
             self.models.append(model)
             self.efforts.append(effort)
             self.started.append((task, cwd))
@@ -196,15 +176,15 @@ async def test_coding_completion_pushes_quota_without_persisting_it(store, remot
     events = FlowEventStream()
     server.service.plugins.register(events)
     expires = int(datetime.now(UTC).timestamp()) + 120
-    window = UsageWindow(used_percent=27, window_minutes=300, resets_at=expires)
+    window = execution_rpc.UsageWindow(used_percent=27, window_minutes=300, resets_at=expires)
     sessions = []
 
-    tokens = TokenUsage(input_tokens=100, cached_input_tokens=90, output_tokens=20,
+    tokens = execution_rpc.TokenUsage(input_tokens=100, cached_input_tokens=90, output_tokens=20,
                         reasoning_output_tokens=10, total_tokens=120)
 
     async def sample(session_id):
         sessions.append(session_id)
-        return AgentUsage(quota_group="codex", windows=[window], tokens=tokens)
+        return execution_rpc.AgentUsage(quota_group="codex", windows=[window], tokens=tokens)
 
     monkeypatch.setattr(agent, "read_usage", sample)
     async with asyncio.timeout(15), aclosing(events.frames(expires)) as stream:
@@ -219,9 +199,9 @@ async def test_coding_completion_pushes_quota_without_persisting_it(store, remot
                         "windows": [window.model_dump()],
                     }
                     break
-            await wait_until(lambda: store.flows.get_flow(flow.id).state is FlowState.REVIEW)
+            await wait_until(lambda: store.flows.get_flow(flow.id).state is models.FlowState.REVIEW)
     assert sessions == ["session-1"]
-    job = next(j for j in store.jobs.list_jobs(flow.id) if j.kind is JobKind.CODING)
+    job = next(j for j in store.jobs.list_jobs(flow.id) if j.kind is models.JobKind.CODING)
     assert attempt_id == job.attempt_id
     assert "total_tokens" not in json.dumps(job.result_payload)
     assert "used_percent" not in json.dumps(job.result_payload)
@@ -252,7 +232,7 @@ async def test_running_worker_obtains_replacement_over_current_connection(store,
         _git("checkout", "-b", branch, cwd=cwd)
         _git("commit", "--allow-empty", "-m", "original", cwd=cwd)
         clock += timedelta(hours=25)
-        return CodingExecutionResult("session-1", "push failed", 1)
+        return models.CodingExecutionResult("session-1", "push failed", 1)
 
     async def resumed_push(session, prompt, *, cwd, context, **kwargs):
         assert session == "session-1" and cwd == agent.started[0][1]
@@ -268,8 +248,8 @@ async def test_running_worker_obtains_replacement_over_current_connection(store,
     monkeypatch.setattr(agent, "start", delayed_push)
     monkeypatch.setattr(agent, "resume", resumed_push)
     async with remote_connection(server, worker):
-        await wait_until(lambda: store.flows.get_flow(flow.id).state is FlowState.REVIEW)
-        assert required(store.flows.get_flow(flow.id)).state is FlowState.REVIEW
+        await wait_until(lambda: store.flows.get_flow(flow.id).state is models.FlowState.REVIEW)
+        assert required(store.flows.get_flow(flow.id)).state is models.FlowState.REVIEW
         assert len(agent.started) == 1
 
 
@@ -281,10 +261,10 @@ async def test_cancel_unreceived_dispatch_after_worker_restart(store, service, r
 
     async def intercept(socket, raw):
         for item in parse_server_message(raw).payload:
-            if isinstance(item, ExecuteRequest) and item.arguments.flow_id == flow.id:
+            if isinstance(item, execution_rpc.ExecuteRequest) and item.arguments.flow_id == flow.id:
                 lost.set()
                 return  # Drop the dispatch before the Worker receives it.
-            if isinstance(item, StopExecution):
+            if isinstance(item, execution_rpc.StopExecution):
                 stops.append(item.arguments)
         await send(socket, raw)
 
@@ -318,7 +298,7 @@ async def test_console_reads_live_diff_and_keeps_only_completed_counts(store, re
                                  headers=issuer.headers()) as http:
         assert (await http.get(endpoint)).json()["workspace_diff"] is None
         async with remote_connection(server, worker):
-            await wait_until(lambda: store.flows.get_flow(flow.id).state is FlowState.REVIEW)
+            await wait_until(lambda: store.flows.get_flow(flow.id).state is models.FlowState.REVIEW)
             (_, repo), = agent.started
             (repo / "draft").write_text("one\ntwo\n")
             response = await http.get(f"{endpoint}/workspace-diff")
@@ -359,7 +339,7 @@ async def test_clearing_skills_during_token_issuance_discards_the_queued_source(
         settings.set_value(TextSetting.SKILL_REPOSITORY, None, expected="owner/skills")
         server.request_skill_sync()
         release.set()
-        await wait_until(lambda: store.flows.get_flow(flow.id).state is FlowState.REVIEW)
+        await wait_until(lambda: store.flows.get_flow(flow.id).state is models.FlowState.REVIEW)
         assert received == []
 
 
@@ -368,8 +348,8 @@ async def test_control_gateway_and_worker_client_complete_one_remote_job(store, 
     settings = SettingsStore(store.database)
     settings.update(
         {
-            "codex": AgentModelSettings(model="codex-wire-model", effort="ultra"),
-            "amp": AgentModelSettings(model="anthropic/claude-opus-5-5", effort="low"),
+            "codex": models.AgentModelSettings(model="codex-wire-model", effort="ultra"),
+            "amp": models.AgentModelSettings(model="anthropic/claude-opus-5-5", effort="low"),
         }, expected_revision=0,
     )
     settings.set_value(TextSetting.SKILL_REPOSITORY, "owner/skills", expected=None)
@@ -401,8 +381,8 @@ async def test_control_gateway_and_worker_client_complete_one_remote_job(store, 
     monkeypatch.setattr(agent, "start", search_then_start)
     initial, = store.jobs.list_jobs(flow.id)
     async with remote_connection(subject, worker):
-        await wait_until(lambda: store.flows.get_flow(flow.id).state is FlowState.REVIEW)
-        job = next(j for j in store.jobs.list_jobs(flow.id) if j.kind is JobKind.CODING)
+        await wait_until(lambda: store.flows.get_flow(flow.id).state is models.FlowState.REVIEW)
+        job = next(j for j in store.jobs.list_jobs(flow.id) if j.kind is models.JobKind.CODING)
         assert job.source_job_id == initial.id
         # A server commit alone is not completion: the correlated business ACK must
         # reach the worker and retire its durable journal, independently of inventory.
@@ -441,15 +421,15 @@ async def test_control_gateway_and_worker_client_complete_one_remote_job(store, 
         assert (newest / "style/SKILL.md").read_text() == published.read_text()
 
     persisted = required(store.jobs.get_job(job.id))
-    assert persisted.state is JobState.DONE and persisted.started_at is not None
+    assert persisted.state is models.JobState.DONE and persisted.started_at is not None
     terminal = decode_result_inbox(
         persisted.result_payload, job_id=job.id, assignment_token=persisted.assignment_token,
         result_digest=persisted.result_digest,
     ).terminal
     assert terminal == journal.terminal and terminal.result.session_id == "session-1"
-    assert required(store.flows.get_flow(flow.id)).state is FlowState.REVIEW
+    assert required(store.flows.get_flow(flow.id)).state is models.FlowState.REVIEW
     delivery = required(store.attempts.get_delivery(flow.id))
-    assert delivery.state is DeliveryState.OPEN and delivery.pr_number == 17
+    assert delivery.state is models.DeliveryState.OPEN and delivery.pr_number == 17
     assert delivery.head_sha == terminal.result.commit_sha
     call = required(store.tool_calls.for_delivery(job.id, terminal.result.delivery_receipt))
     assert call.response == terminal.result.delivery_receipt
@@ -459,7 +439,7 @@ async def test_control_gateway_and_worker_client_complete_one_remote_job(store, 
     assert agent.efforts == ["ultra" if worker.settings.coding_agent == "codex" else "low"]
     named = store.flows.get_flow(flow.id)
     assert named.title == "Implement task" and delivery.branch == "feat/implement-task"
-    assert len([j for j in store.jobs.list_jobs(flow.id) if j.kind is JobKind.ASK]) == 1
+    assert len([j for j in store.jobs.list_jobs(flow.id) if j.kind is models.JobKind.ASK]) == 1
 
 
 @pytest.mark.parametrize("next_action", ["continue", "dirty", "unpublished", "early_input", "succeeded", "abandoned"])
@@ -511,11 +491,11 @@ async def test_initial_yields_until_input_or_archive(store, remote_flow, monkeyp
     initial, = store.jobs.list_jobs(flow.id)
     async with (httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://test") as console,
                 remote_connection(server, worker)):
-        await wait_until(lambda: store.flows.get_flow(flow.id).state is FlowState.REVIEW)
-        job = next(j for j in store.jobs.list_jobs(flow.id) if j.kind is JobKind.CODING)
+        await wait_until(lambda: store.flows.get_flow(flow.id).state is models.FlowState.REVIEW)
+        job = next(j for j in store.jobs.list_jobs(flow.id) if j.kind is models.JobKind.CODING)
         assert job.source_job_id == initial.id
-        assert store.jobs.get_job(job.id).state is JobState.DONE
-        assert store.flows.get_flow(flow.id).state is FlowState.REVIEW and not github.opened
+        assert store.jobs.get_job(job.id).state is models.JobState.DONE
+        assert store.flows.get_flow(flow.id).state is models.FlowState.REVIEW and not github.opened
         assert ConsoleStore(store.database).detail(flow.id).action == "awaiting_input"
         assert any(item.body == "Waiting for verification" for item in ActivityStore(store.database).page(flow.id).items)
         if next_action not in {"succeeded", "abandoned"}:
@@ -539,7 +519,7 @@ async def test_initial_yields_until_input_or_archive(store, remote_flow, monkeyp
                 "reason": next_action, "summary": "Reviewed", "expected_attempt_id": flow.current_attempt_id,
             })
             response.raise_for_status()
-            await wait_until(lambda: store.flows.get_flow(flow.id).state is FlowState.ARCHIVED)
+            await wait_until(lambda: store.flows.get_flow(flow.id).state is models.FlowState.ARCHIVED)
             assert not github.opened
     await issuer.auth.close()
 
@@ -553,10 +533,10 @@ async def test_existing_remote_branch_is_not_taken_over(store, remote_flow):
     _git("push", "origin", branch, cwd=seed)
     before = _git("ls-remote", "origin", f"refs/heads/{branch}", cwd=seed)
     async with remote_connection(server, worker):
-        await wait_until(lambda: store.flows.get_flow(flow.id).state is FlowState.BLOCKED)
-    assert not any(j.kind is JobKind.CODING for j in store.jobs.list_jobs(flow.id))
+        await wait_until(lambda: store.flows.get_flow(flow.id).state is models.FlowState.BLOCKED)
+    assert not any(j.kind is models.JobKind.CODING for j in store.jobs.list_jobs(flow.id))
     failed = store.jobs.get_job(store.flows.get_flow(flow.id).title_job_id)
-    assert failed.state is JobState.FAILED
+    assert failed.state is models.JobState.FAILED
     assert "already exists" in failed.last_error
     assert store.attempts.get_delivery(flow.id) is None
     assert github.opened == agent.started == []
@@ -661,7 +641,6 @@ async def test_first_new_assignment_without_a_source_ignores_previous_connection
 async def test_skill_selection_uses_utility_model_independently_of_coding_model(
     store, remote_flow, skill_repository, monkeypatch, utility_model, utility_effort,
 ):
-    from app.domain.models import CodingExecutionResult
 
     optional = skill_repository / "database"
     optional.mkdir()
@@ -672,7 +651,7 @@ async def test_skill_selection_uses_utility_model_independently_of_coding_model(
     settings = SettingsStore(store.database)
     settings.update(
         {
-            "codex": AgentModelSettings(
+            "codex": models.AgentModelSettings(
                 model="gpt-6.1-sol", effort="high",
                 utility_model=utility_model, utility_effort=utility_effort,
             ),
@@ -693,7 +672,7 @@ async def test_skill_selection_uses_utility_model_independently_of_coding_model(
             schema = json.loads(output_schema.read_text(encoding="utf-8"))
             assert schema["properties"]["skills"]["items"]["enum"] == ["database"]
             calls.append(("ask", model, effort))
-            return CodingExecutionResult(
+            return models.CodingExecutionResult(
                 "ask-1",
                 '{"title":"Implement task","branch_slug":"feat/implement-task","skills":["database"]}',
                 0,
@@ -709,7 +688,7 @@ async def test_skill_selection_uses_utility_model_independently_of_coding_model(
 
     monkeypatch.setattr(agent, "start", capture_start)
     async with remote_connection(server, worker):
-        await wait_until(lambda: store.flows.get_flow(flow.id).state is FlowState.REVIEW)
+        await wait_until(lambda: store.flows.get_flow(flow.id).state is models.FlowState.REVIEW)
         await wait_until(lambda: worker.executions[flow.id].state.load().acknowledged)
 
     assert calls == [
@@ -726,14 +705,14 @@ async def test_workspace_failure_retries_initialization_before_coding(store, rem
     with monkeypatch.context() as patch:
         patch.setattr(worker.workspaces, "get", AsyncMock(side_effect=OSError("checkout failed")))
         async with remote_connection(server, worker):
-            await wait_until(lambda: store.flows.get_flow(flow.id).state is FlowState.BLOCKED)
+            await wait_until(lambda: store.flows.get_flow(flow.id).state is models.FlowState.BLOCKED)
             initial, = store.jobs.list_jobs(flow.id)
-            assert initial.state is JobState.FAILED
+            assert initial.state is models.JobState.FAILED
             assert not agent.started
             await wait_until(lambda: worker.executions[flow.id].state.load().acknowledged)
             patch.setattr(worker.workspaces, "get", get)
             assert server.service.retry(store.flows.get_flow(flow.id))
-            await wait_until(lambda: store.flows.get_flow(flow.id).state is FlowState.REVIEW)
+            await wait_until(lambda: store.flows.get_flow(flow.id).state is models.FlowState.REVIEW)
             jobs = store.jobs.list_jobs(flow.id)
             assert [job.kind.value for job in jobs] == ["initial", "initial", "ask", "coding"]
             assert jobs[3].source_job_id == jobs[1].id and len(agent.started) == 1
@@ -750,7 +729,7 @@ async def test_relocated_worker_recovers_unacknowledged_result(store, service, r
 
     async def drop_coding_ack(socket, raw):
         for item in parse_server_message(raw).payload:
-            if isinstance(item, AcceptResultResponse) and store.jobs.get_job(item.result.job_id).kind is JobKind.CODING:
+            if isinstance(item, execution_rpc.AcceptResultResponse) and store.jobs.get_job(item.result.job_id).kind is models.JobKind.CODING:
                 lost.set()
                 return
         await send(socket, raw)

@@ -1,41 +1,24 @@
 """Durable pages must not lose feedback or overwrite newer webhook versions."""
 
 import asyncio
+from contextlib import closing
 from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
 
+from app import github as gh
 from app.controler.reconciliation.feedback import FeedbackReconciler
+from app.domain import models
 from app.domain.flow_policy import FlowEvent
-from app.domain.models import (
-    DeliveryState,
-    FlowState,
-    JobKind,
-    ReviewItemKind,
-    TriageVerdict,
-    Verdict,
-)
-from app.github import (
-    Batch,
-    GitHubError,
-    GitHubErrorKind,
-    Issue,
-    PullRequest,
-    RemoteFeedback,
-)
 from app.persistence.reconciliation import ReconcileStore
 from app.persistence.store import Store
+from tests import github as github_fakes
 from tests.flow_fixtures import apply_flow_event, sql_exec, sql_one
-from tests.github import RecordingGitHub, record_call
-from tests.test_github_client import AsyncEndpoint, app_client, response
 from tests.test_review_batches import batch_for, claim, feedback, ingest, run_triage, settle
-from tests.test_review_batches import (
-    review_flow as review_flow,  # noqa: PLC0414 - fixture re-export
-)
 
 
-class GitHub(RecordingGitHub):
+class GitHub(github_fakes.RecordingGitHub):
     def __init__(self, clock):
         super().__init__()
         self.clock, self.calls = clock, []
@@ -44,13 +27,18 @@ class GitHub(RecordingGitHub):
 
 
 @pytest.fixture
+def github(clock):
+    return GitHub(clock)
+
+
+@pytest.fixture
 def feedback_resources(recording_resources, monkeypatch):
     def read(resource, source, cursor):
-        state = record_call(resource.repository, "list_" + source + "_page", number=resource.number)
+        state = github_fakes.record_call(resource.repository, "list_" + source + "_page", number=resource.number)
         state.calls.append((resource.number, source, cursor))
         if state.before_return:
             state.before_return()
-        value = state.pages.get((source, cursor), Batch(items=[]))
+        value = state.pages.get((source, cursor), gh.Batch(items=[]))
         if isinstance(value, Exception):
             raise value
         return value
@@ -64,13 +52,13 @@ def feedback_resources(recording_resources, monkeypatch):
     async def reviews(pr, *, cursor=None, limit=50):
         return read(pr, "reviews", cursor)
 
-    monkeypatch.setattr(Issue, "fetch_comments", issue_comments)
-    monkeypatch.setattr(PullRequest, "fetch_comments", pr_comments)
-    monkeypatch.setattr(PullRequest, "fetch_reviews", reviews)
+    monkeypatch.setattr(gh.Issue, "fetch_comments", issue_comments)
+    monkeypatch.setattr(gh.PullRequest, "fetch_comments", pr_comments)
+    monkeypatch.setattr(gh.PullRequest, "fetch_reviews", reviews)
 
 
 def page(clock, github_id=101, **changes):
-    return Batch(items=[RemoteFeedback(
+    return gh.Batch(items=[gh.RemoteFeedback(
         github_id=github_id, author="alice", body="Please add a bound.", updated_at=clock.now,
         **changes,
     )])
@@ -86,15 +74,14 @@ def poller(store, github, **options):
 
 
 async def test_three_missing_sources_are_ingested_once_without_webhook_or_strong_signal(
-    store, review_flow, feedback_resources):
-    flow, clock = review_flow
+    store, review_flow, clock, feedback_resources):
     github = GitHub(clock)
     for i, source in enumerate(("issue_comments", "pr_comments", "reviews")):
         github.pages[source, None] = page(clock, 101 + i, state="changes_requested")
     await poller(store, github)._sweep()
     clock.now += timedelta(seconds=301)
     await poller(store, github)._sweep()
-    items = store.reviews.pending(flow.id)
+    items = store.reviews.pending(review_flow.id)
     assert len(items) == 3
     assert {item.version for item in items} == {1}
     assert {item.signal for item in items} == {"discussion"}
@@ -107,7 +94,7 @@ async def test_direct_feedback_skips_issue_seed_and_stale_issue_check_but_keeps_
     flow = store.flows.create_flow("owner/repo", None, 42, task_content="Direct")
     flow = apply_flow_event(store, flow, FlowEvent.DELIVERY_APPLIED)
     delivery = store.attempts.bind_delivery(flow.current_attempt_id, flow.initial_branch)
-    delivery.pr_number, delivery.state = 17, DeliveryState.OPEN
+    delivery.pr_number, delivery.state = 17, models.DeliveryState.OPEN
     store.attempts.update_delivery(delivery)
     clock = SimpleNamespace(now=store.now())
     github = GitHub(clock)
@@ -132,34 +119,27 @@ async def test_direct_feedback_skips_issue_seed_and_stale_issue_check_but_keeps_
     assert any(call["operation"] == "fetch_threads" for call in github.resource_calls)
 
 
-async def test_continuation_survives_failure_and_restart(store, review_flow, feedback_resources):
-    flow, clock = review_flow
-    github = GitHub(clock)
+async def test_continuation_survives_failure_and_restart(store, github, review_flow, clock, feedback_resources):
     github.pages["issue_comments", None] = page(clock).model_copy(update={"next_cursor": "2"})
     github.pages["issue_comments", "2"] = RuntimeError("private token")
     await poller(store, github)._sweep()
-    check = store.reconcile.feedback_get(flow.id, "issue_comments")
+    check = store.reconcile.feedback_get(review_flow.id, "issue_comments")
     assert check.cursor == "2" and check.last_success_at is None
     clock.now += timedelta(seconds=6)
     await poller(store, github)._sweep()
-    check = store.reconcile.feedback_get(flow.id, "issue_comments")
+    check = store.reconcile.feedback_get(review_flow.id, "issue_comments")
     assert check.cursor == "2" and check.failures == 1
     assert "private token" not in check.last_error
     github.pages["issue_comments", "2"] = page(clock, 102)
     clock.now = check.next_at + timedelta(seconds=1)
-    restarted = Store(store.database_url, clock=lambda: clock.now)
-    try:
+    with closing(Store(store.database_url, clock=lambda: clock.now)) as restarted:
         await poller(restarted, github)._sweep()
-        check = restarted.reconcile.feedback_get(flow.id, "issue_comments")
-    finally:
-        restarted.close()
+        check = restarted.reconcile.feedback_get(review_flow.id, "issue_comments")
     assert check.cursor is None and check.last_success_at is not None
-    assert len(store.reviews.pending(flow.id)) == 2
+    assert len(store.reviews.pending(review_flow.id)) == 2
 
 
-async def test_page_and_cursor_commit_atomically(store, review_flow, monkeypatch, feedback_resources):
-    flow, clock = review_flow
-    github = GitHub(clock)
+async def test_page_and_cursor_commit_atomically(store, github, review_flow, clock, monkeypatch, feedback_resources):
     github.pages["issue_comments", None] = page(clock)
     original = ReconcileStore.feedback_finish
 
@@ -170,47 +150,43 @@ async def test_page_and_cursor_commit_atomically(store, review_flow, monkeypatch
     with monkeypatch.context() as patch:
         patch.setattr(ReconcileStore, "feedback_finish", crash)
         await poller(store, github)._sweep()
-    assert store.reviews.pending(flow.id) == []
-    check = store.reconcile.feedback_get(flow.id, "issue_comments")
+    assert store.reviews.pending(review_flow.id) == []
+    check = store.reconcile.feedback_get(review_flow.id, "issue_comments")
     assert check.last_success_at is None and check.cursor is None
     clock.now = check.next_at + timedelta(seconds=1)
     await poller(store, github)._sweep()
-    assert len(store.reviews.pending(flow.id)) == 1
+    assert len(store.reviews.pending(review_flow.id)) == 1
 
 
 @pytest.mark.parametrize("deleted", [False, True])
-async def test_slow_same_second_page_cannot_overwrite_webhook(store, review_flow, deleted, feedback_resources):
-    flow, clock = review_flow
-    github = GitHub(clock)
+async def test_slow_same_second_page_cannot_overwrite_webhook(store, github, review_flow, clock, deleted, feedback_resources):
     github.pages["issue_comments", None] = page(clock)
 
     def webhook():
-        ingest(store, flow, feedback(clock, body="newer webhook", deleted=deleted,
-                                    kind=ReviewItemKind.CONVERSATION))
+        ingest(store, review_flow, feedback(clock, body="newer webhook", deleted=deleted,
+                                    kind=models.ReviewItemKind.CONVERSATION))
 
     github.before_return = webhook
     await poller(store, github)._sweep()
-    items = store.reviews.pending(flow.id)
+    items = store.reviews.pending(review_flow.id)
     assert items == [] if deleted else items[0].body == "newer webhook"
 
 
-async def test_review_edits_and_invalidation_preserve_versions(store, review_flow, feedback_resources):
-    flow, clock = review_flow
-    github = GitHub(clock)
+async def test_review_edits_and_invalidation_preserve_versions(store, github, review_flow, clock, feedback_resources):
     github.pages["reviews", None] = page(clock)
     await poller(store, github)._sweep()
     clock.now += timedelta(seconds=301)
-    github.pages["reviews", None] = Batch(items=[RemoteFeedback(
+    github.pages["reviews", None] = gh.Batch(items=[gh.RemoteFeedback(
         github_id=101, author="alice", body="Edited after submission", updated_at=clock.now,
     )])
     await poller(store, github)._sweep()
-    assert store.reviews.pending(flow.id)[0].version == 2
+    assert store.reviews.pending(review_flow.id)[0].version == 2
     due = "SELECT due_at FROM review_buffers"
     edited_due = sql_one(store, due)["due_at"]
     clock.now += timedelta(seconds=301)
     github.pages["reviews", None] = page(clock, state="approved")
     await poller(store, github)._sweep()
-    assert store.reviews.pending(flow.id) == []
+    assert store.reviews.pending(review_flow.id) == []
     # Invalidation is not new discussion, so it must not move the settle deadline.
     assert sql_one(store, due)["due_at"] == edited_due
 
@@ -218,150 +194,131 @@ async def test_review_edits_and_invalidation_preserve_versions(store, review_flo
 @pytest.mark.parametrize("field,value", [("is_bot", True), ("body", "/flow stop"),
                                          ("state", "pending"), ("author", "AgentFlow-bot[bot]")])
 async def test_old_commands_and_bots_never_wake_or_control(
-    store, review_flow, field, value, feedback_resources, monkeypatch,
+    store, github, review_flow, clock, field, value, feedback_resources, monkeypatch,
 ):
-    flow, clock = review_flow
-    github = GitHub(clock)
     github._bot_login = None
-    get_app = AsyncEndpoint(response(SimpleNamespace(id=1, slug="agentflow-bot")))
-    app_client(monkeypatch, lambda **kwargs: SimpleNamespace(
-        rest=SimpleNamespace(apps=SimpleNamespace(async_get_authenticated=get_app)),
-    ))
+    get_app = github_fakes.AsyncEndpoint(github_fakes.response(SimpleNamespace(id=1, slug="agentflow-bot")))
+    github_fakes.app_client(monkeypatch, lambda **kwargs: github_fakes.rest_client(apps={"async_get_authenticated": get_app}))
     item = page(clock).items[0].model_copy(update={field: value})
-    github.pages["reviews", None] = Batch(items=[item])
+    github.pages["reviews", None] = gh.Batch(items=[item])
     await poller(store, github)._sweep()
-    assert store.reconcile.feedback_get(flow.id, "reviews").last_success_at is not None
-    assert store.reviews.pending(flow.id) == []
-    assert store.flows.get_flow(flow.id).state is FlowState.REVIEW
+    assert store.reconcile.feedback_get(review_flow.id, "reviews").last_success_at is not None
+    assert store.reviews.pending(review_flow.id) == []
+    assert store.flows.get_flow(review_flow.id).state is models.FlowState.REVIEW
 
 
-async def test_page_absence_never_infers_deletion(store, review_flow, feedback_resources):
-    flow, clock = review_flow
-    ingest(store, flow, feedback(clock, kind=ReviewItemKind.CONVERSATION))
+async def test_page_absence_never_infers_deletion(store, review_flow, clock, feedback_resources):
+    ingest(store, review_flow, feedback(clock, kind=models.ReviewItemKind.CONVERSATION))
     await poller(store, GitHub(clock))._sweep()
-    assert len(store.reviews.pending(flow.id)) == 1
+    assert len(store.reviews.pending(review_flow.id)) == 1
 
 
-async def test_changed_delivery_discards_the_page(store, review_flow, feedback_resources):
-    flow, clock = review_flow
-    github = GitHub(clock)
+async def test_changed_delivery_discards_the_page(store, github, review_flow, clock, feedback_resources):
     github.pages["issue_comments", None] = page(clock)
 
     def close():
-        delivery = store.attempts.get_delivery(flow.id)
-        delivery.state = DeliveryState.CLOSED
+        delivery = store.attempts.get_delivery(review_flow.id)
+        delivery.state = models.DeliveryState.CLOSED
         store.attempts.update_delivery(delivery)
 
     github.before_return = close
     await poller(store, github)._sweep()
-    assert store.reviews.pending(flow.id) == []
+    assert store.reviews.pending(review_flow.id) == []
 
 
-async def test_repeated_review_does_not_downgrade_an_authorized_signal(store, review_flow, feedback_resources):
-    flow, clock = review_flow
-    update = feedback(clock, kind=ReviewItemKind.REVIEW_BODY, signal="request_changes", submitted=True)
-    ingest(store, flow, update)
-    github = GitHub(clock)
-    github.pages["reviews", None] = Batch(items=[RemoteFeedback(
+async def test_repeated_review_does_not_downgrade_an_authorized_signal(store, github, review_flow, clock, feedback_resources):
+    update = feedback(clock, kind=models.ReviewItemKind.REVIEW_BODY, signal="request_changes", submitted=True)
+    ingest(store, review_flow, update)
+    github.pages["reviews", None] = gh.Batch(items=[gh.RemoteFeedback(
         github_id=update.github_id, author=update.author, body=update.body, updated_at=clock.now,
         state="changes_requested",
     )])
     await poller(store, github)._sweep()
-    item = store.reviews.pending(flow.id)[0]
+    item = store.reviews.pending(review_flow.id)[0]
     assert item.version == 1 and item.signal == "request_changes" and item.submitted
 
 
-async def test_observed_review_then_authorized_submission_preserves_request_changes(store, review_flow, feedback_resources):
-    flow, clock = review_flow
-    github = GitHub(clock)
+async def test_observed_review_then_authorized_submission_preserves_request_changes(store, github, review_flow, clock, feedback_resources):
     github.pages["reviews", None] = page(clock, state="changes_requested")
     await poller(store, github)._sweep()
-    observed = store.reviews.pending(flow.id)[0]
-    update = feedback(clock, kind=ReviewItemKind.REVIEW_BODY, body=observed.body,
+    observed = store.reviews.pending(review_flow.id)[0]
+    update = feedback(clock, kind=models.ReviewItemKind.REVIEW_BODY, body=observed.body,
                       signal="request_changes", submitted=True)
-    assert ingest(store, flow, update, "authorized-submitted")
-    assert store.reviews.pending(flow.id)[0].signal == "request_changes"
+    assert ingest(store, review_flow, update, "authorized-submitted")
+    assert store.reviews.pending(review_flow.id)[0].signal == "request_changes"
     clock.now += timedelta(seconds=16)
     assert settle(store)[0].kind.value == "coding"
 
 
 @pytest.mark.parametrize("webhook_body", ["Change old code", "/flow stop"], ids=["edited", "unchanged"])
-async def test_poll_marks_command_inert_and_later_edit_recovers(store, review_flow, feedback_resources, webhook_body):
-    flow, clock = review_flow
+async def test_poll_marks_command_inert_and_later_edit_recovers(store, github, review_flow, clock, feedback_resources, webhook_body):
     # Polling must suppress a command even when the webhook already stored the same text.
-    ingest(store, flow, feedback(clock, kind=ReviewItemKind.CONVERSATION, body=webhook_body))
-    github = GitHub(clock)
-    github.pages["issue_comments", None] = Batch(items=[page(clock).items[0].model_copy(update={"body": "/flow stop"})])
+    ingest(store, review_flow, feedback(clock, kind=models.ReviewItemKind.CONVERSATION, body=webhook_body))
+    github.pages["issue_comments", None] = gh.Batch(items=[page(clock).items[0].model_copy(update={"body": "/flow stop"})])
     await poller(store, github)._sweep()
-    assert store.reviews.pending(flow.id) == []
-    assert store.flows.get_flow(flow.id).state is FlowState.REVIEW
+    assert store.reviews.pending(review_flow.id) == []
+    assert store.flows.get_flow(review_flow.id).state is models.FlowState.REVIEW
     clock.now += timedelta(seconds=301)
     github.pages["issue_comments", None] = page(clock)
     await poller(store, github)._sweep()
-    assert store.reviews.pending(flow.id)[0].body == "Please add a bound."
+    assert store.reviews.pending(review_flow.id)[0].body == "Please add a bound."
 
 
 @pytest.mark.parametrize("verdict", ["ignore", "wait"])
-async def test_blank_backlog_cannot_hide_text_or_repeat_forever(store, review_flow, verdict, recording_resources):
-    flow, clock = review_flow
+async def test_blank_backlog_cannot_hide_text_or_repeat_forever(store, review_flow, clock, verdict, recording_resources):
     for identity in range(1, 71):
-        ingest(store, flow, feedback(clock, identity, body=" \n\t", kind=ReviewItemKind.REVIEW_BODY), str(identity))
-    ingest(store, flow, feedback(clock, 71, kind=ReviewItemKind.CONVERSATION), "text")
+        ingest(store, review_flow, feedback(clock, identity, body=" \n\t", kind=models.ReviewItemKind.REVIEW_BODY), str(identity))
+    ingest(store, review_flow, feedback(clock, 71, kind=models.ReviewItemKind.CONVERSATION), "text")
     jobs = claim(store, clock)
     assert len(jobs) == 1
     # Reserve room for actual text even when the oldest 60 records have empty bodies.
     for _ in range(2):
         batch = batch_for(store, jobs[0])
         assert len(batch.feedback) <= 60 and any(item.github_id == 71 for item in batch.feedback)
-        await run_triage(store, flow, jobs[0], TriageVerdict(verdict=Verdict(verdict), reason="Checked"))
+        await run_triage(store, review_flow, jobs[0], models.TriageVerdict(verdict=models.Verdict(verdict), reason="Checked"))
         jobs = claim(store, clock)
         if not jobs:
             break
     assert jobs == []
 
 
-def test_blank_authorized_signal_stays_with_bounded_text_batch(store, review_flow):
-    flow, clock = review_flow
+def test_blank_authorized_signal_stays_with_bounded_text_batch(store, review_flow, clock):
     for identity in range(1, 61):
-        ingest(store, flow, feedback(clock, identity, body="", kind=ReviewItemKind.REVIEW_BODY,
+        ingest(store, review_flow, feedback(clock, identity, body="", kind=models.ReviewItemKind.REVIEW_BODY,
                                     signal="request_changes" if identity == 1 else "discussion"), str(identity))
-    ingest(store, flow, feedback(clock, 61, kind=ReviewItemKind.CONVERSATION), "text")
+    ingest(store, review_flow, feedback(clock, 61, kind=models.ReviewItemKind.CONVERSATION), "text")
     jobs = claim(store, clock)
-    assert len(jobs) == 1 and jobs[0].kind is JobKind.CODING
+    assert len(jobs) == 1 and jobs[0].kind is models.JobKind.CODING
     assert {item.github_id for item in batch_for(store, jobs[0]).feedback} >= {1, 61}
 
 
 @pytest.mark.parametrize("verdict", ["ignore", "wait"])
-async def test_recovered_backlog_drains_without_oversized_or_repeated_wait_batches(store, review_flow, verdict, feedback_resources):
-    flow, clock = review_flow
-    github = GitHub(clock)
+async def test_recovered_backlog_drains_without_oversized_or_repeated_wait_batches(store, github, review_flow, clock, verdict, feedback_resources):
     comments = [page(clock, number).items[0] for number in range(1, 62)]
-    github.pages["issue_comments", None] = Batch(items=comments[:50], next_cursor="2")
-    github.pages["issue_comments", "2"] = Batch(items=comments[50:])
+    github.pages["issue_comments", None] = gh.Batch(items=comments[:50], next_cursor="2")
+    github.pages["issue_comments", "2"] = gh.Batch(items=comments[50:])
     await poller(store, github)._sweep()
     clock.now += timedelta(seconds=6)
     await poller(store, github)._sweep()
     first = claim(store, clock)[0]
     assert len(batch_for(store, first).feedback) == 60
-    await run_triage(store, flow, first, TriageVerdict(verdict=Verdict(verdict), reason="Await clarification"), github=github)
+    await run_triage(store, review_flow, first, models.TriageVerdict(verdict=models.Verdict(verdict), reason="Await clarification"), github=github)
     # No new webhook is needed to deliver feedback omitted from the bounded first batch.
     second = claim(store, clock)[0]
     assert len(batch_for(store, second).feedback) <= 60
     assert any(item.github_id == 61 for item in batch_for(store, second).feedback)
-    await run_triage(store, flow, second, TriageVerdict(verdict=Verdict(verdict), reason="Await clarification"), github=github)
+    await run_triage(store, review_flow, second, models.TriageVerdict(verdict=models.Verdict(verdict), reason="Await clarification"), github=github)
     assert claim(store, clock) == []
     if verdict == "ignore":
-        assert store.reviews.pending(flow.id) == []
+        assert store.reviews.pending(review_flow.id) == []
 
 
-async def test_rate_limit_preserves_cursor_and_deadline(store, review_flow, feedback_resources):
-    flow, clock = review_flow
-    github = GitHub(clock)
-    github.pages["reviews", None] = GitHubError(
-        GitHubErrorKind.RATE_LIMITED, "feedback_page", retry_after="600",
+async def test_rate_limit_preserves_cursor_and_deadline(store, github, review_flow, clock, feedback_resources):
+    github.pages["reviews", None] = gh.GitHubError(
+        gh.GitHubErrorKind.RATE_LIMITED, "feedback_page", retry_after="600",
     )
     await poller(store, github)._sweep()
-    check = store.reconcile.feedback_get(flow.id, "reviews")
+    check = store.reconcile.feedback_get(review_flow.id, "reviews")
     assert check.next_at >= clock.now + timedelta(seconds=600)
     assert check.cursor is None and check.last_success_at is None
     clock.now += timedelta(seconds=301)
@@ -369,8 +326,7 @@ async def test_rate_limit_preserves_cursor_and_deadline(store, review_flow, feed
     assert sum(source == "reviews" for _, source, _ in github.calls) == 1
 
 
-async def test_source_pool_is_bounded_and_cancellation_joins_reads(store, review_flow, feedback_resources, monkeypatch):
-    _, clock = review_flow
+async def test_source_pool_is_bounded_and_cancellation_joins_reads(store, review_flow, clock, feedback_resources, monkeypatch):
     entered, release = asyncio.Event(), asyncio.Event()
 
     class Slow(GitHub):
@@ -380,20 +336,20 @@ async def test_source_pool_is_bounded_and_cancellation_joins_reads(store, review
     github = Slow(clock)
 
     async def slow_page(resource, *, cursor=None, limit=50):
-        record_call(resource.repository, "list_feedback_page", number=resource.number)
+        github_fakes.record_call(resource.repository, "list_feedback_page", number=resource.number)
         github.active += 1
         github.maximum = max(github.maximum, github.active)
         if github.active == 2:
             entered.set()
         try:
             await release.wait()
-            return Batch(items=[])
+            return gh.Batch(items=[])
         finally:
             github.active -= 1
 
-    monkeypatch.setattr(Issue, "fetch_comments", slow_page)
-    monkeypatch.setattr(PullRequest, "fetch_comments", slow_page)
-    monkeypatch.setattr(PullRequest, "fetch_reviews", slow_page)
+    monkeypatch.setattr(gh.Issue, "fetch_comments", slow_page)
+    monkeypatch.setattr(gh.PullRequest, "fetch_comments", slow_page)
+    monkeypatch.setattr(gh.PullRequest, "fetch_reviews", slow_page)
     task = asyncio.create_task(poller(store, github, concurrency=2)._sweep())
     await asyncio.wait_for(entered.wait(), 1)
     task.cancel()
@@ -404,25 +360,24 @@ async def test_source_pool_is_bounded_and_cancellation_joins_reads(store, review
 
 @pytest.mark.parametrize("source", ["poll", "webhook"])
 async def test_resumed_attempt_rejects_old_issue_comments_even_if_first_seen_or_edited(
-    store, service, review_flow, feedback_resources, source,
+    store, service, review_flow, clock, feedback_resources, source,
 ):
     # Cursor reset must not attach unseen historical Issue comments to the new Attempt.
     from types import SimpleNamespace
 
     from app.controler.events.router import EventRouter
 
-    flow, clock = review_flow
-    service.cancel(flow)
+    service.cancel(review_flow)
     clock.now += timedelta(seconds=10, microseconds=500_000)
     started = clock.now
-    resumed = service.resume(flow, expected_attempt_id=flow.current_attempt_id)
+    resumed = service.resume(review_flow, expected_attempt_id=review_flow.current_attempt_id)
     # Late delivery preparation must not move the attempt's feedback boundary.
     clock.now += timedelta(seconds=10)
-    store.assignments.retire_queued_work(flow.id)
+    store.assignments.retire_queued_work(review_flow.id)
     resumed = apply_flow_event(store, resumed, FlowEvent.DELIVERY_APPLIED)
     delivery = store.attempts.get_current_attempt(resumed).delivery
     assert delivery is not None
-    delivery.state, delivery.pr_number = DeliveryState.OPEN, 18
+    delivery.state, delivery.pr_number = models.DeliveryState.OPEN, 18
     store.attempts.update_delivery(delivery)
     created = [
         started - timedelta(days=1),  # Old, never ingested; updated after resume below.
@@ -432,27 +387,27 @@ async def test_resumed_attempt_rejects_old_issue_comments_even_if_first_seen_or_
     ]
     if source == "poll":
         github = GitHub(clock)
-        github.pages["issue_comments", None] = Batch(items=[
-            RemoteFeedback(github_id=101 + i, author="alice", body="newly observed",
+        github.pages["issue_comments", None] = gh.Batch(items=[
+            gh.RemoteFeedback(github_id=101 + i, author="alice", body="newly observed",
                            updated_at=clock.now, created_at=timestamp)
             for i, timestamp in enumerate(created)
         ])
         await poller(store, github)._sweep()
-        assert store.reconcile.feedback_get(flow.id, "issue_comments").last_success_at is not None
+        assert store.reconcile.feedback_get(review_flow.id, "issue_comments").last_success_at is not None
     else:
         router = EventRouter(service, SimpleNamespace(
             allowlist={"alice"}, settle_seconds=75, submit_grace_seconds=15,
         ), bot_login="agentflow[bot]", database=store.database)
         for i, timestamp in enumerate(created):
             router.dispatch("issue_comment", f"round-comment-{i}", {
-                "repository": {"full_name": flow.repo}, "issue": {"number": flow.issue_number},
+                "repository": {"full_name": review_flow.repo}, "issue": {"number": review_flow.issue_number},
                 "sender": {"login": "alice"}, "action": "edited",
                 "comment": {"id": 101 + i, "user": {"login": "alice"}, "body": "newly observed",
                             "created_at": timestamp.isoformat() if timestamp else None,
                             "updated_at": clock.now.isoformat()},
             })
             assert store.webhooks.event_seen(f"round-comment-{i}")
-    assert [item.github_id for item in store.reviews.pending(flow.id)] == [104]
+    assert [item.github_id for item in store.reviews.pending(review_flow.id)] == [104]
     clock.now += timedelta(seconds=76)
     batch = store.reviews.claim_due()[0]
     assert [item.github_id for item in batch.feedback] == [104]

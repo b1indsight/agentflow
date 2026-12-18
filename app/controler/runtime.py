@@ -76,10 +76,6 @@ class ServerRuntime:
         self.gateway = Gateway[WorkerMessageUnion, ServerMessageUnion]()
         self.worker_sessions: dict[ServerCallbacks, WorkerSkillSync] = {}
         conversations = ConversationBroker(self.gateway)
-        self.worker_tokens = {
-            worker_id: token.get_secret_value()
-            for worker_id, token in self.settings.worker_tokens.items()
-        }
         self.coordinator = JobCoordinator(
             github,
             self.settings,

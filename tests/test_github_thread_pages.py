@@ -5,16 +5,10 @@ import httpx
 import pytest
 from githubkit import GitHub
 
-from app.github import (
-    GitHubApp,
-    GitHubError,
-    GitHubErrorKind,
-    PullRequest,
-    Repository,
-    ReviewThread,
-)
+from app import github
 from app.github.threads import fetch_threads, list_review_threads
-from tests.test_github_client import install_client, settings
+from tests.github import github_settings as settings
+from tests.github import install_client
 from tests.test_github_feedback import adapter
 
 
@@ -44,17 +38,17 @@ async def test_all_thread_reads_preserve_the_same_comment_identity(tmp_path, mon
     raw = thread["comments"]["nodes"][0]
     raw["replyTo"] = {"fullDatabaseId": str(2**33)}
     raw["author"] = None
-    app = GitHubApp(settings(tmp_path))
+    app = github.GitHubApp(settings(tmp_path))
     client = Client(outer(thread), {"node": thread}, outer(thread))
     install_client(monkeypatch, lambda *args, **kwargs: client)
 
-    pr = PullRequest(Repository(app.installation(42), "owner/repo"), 17)
+    pr = github.PullRequest(github.Repository(app.installation(42), "owner/repo"), 17)
     full = await list_review_threads(pr)
-    single = await ReviewThread(pr, "T1").refetch()
+    single = await github.ReviewThread(pr, "T1").refetch()
     page = await fetch_threads(pr, limit=1)
 
     observations = (full.threads[0], single, page.items[0])
-    assert all(type(item) is ReviewThread and item.pull_request is pr for item in observations)
+    assert all(type(item) is github.ReviewThread and item.pull_request is pr for item in observations)
     assert all(item.comments == single.comments for item in observations)
     comment = full.threads[0].comments.items[0]
     assert (comment.github_id, comment.reply_to_id) == (2**33 + 1, 2**33)
@@ -79,9 +73,9 @@ async def test_real_sdk_missing_thread_is_reported_as_not_found(tmp_path, monkey
         ]}),
     ))
     app = adapter(tmp_path, monkeypatch, client)
-    with pytest.raises(GitHubError) as caught:
-        await ReviewThread(app, "T1").fetch_comments(cursor="c20")
-    assert caught.value.kind is GitHubErrorKind.NOT_FOUND
+    with pytest.raises(github.GitHubError) as caught:
+        await github.ReviewThread(app, "T1").fetch_comments(cursor="c20")
+    assert caught.value.kind is github.GitHubErrorKind.NOT_FOUND
 
 
 @pytest.mark.parametrize("nested", [False, True])
@@ -93,9 +87,9 @@ async def test_other_graphql_errors_do_not_skip_unread_feedback(tmp_path, monkey
         lambda _: httpx.Response(200, json={"data": {"node": None}, "errors": errors}),
     ))
     app = adapter(tmp_path, monkeypatch, client)
-    with pytest.raises(GitHubError):
+    with pytest.raises(github.GitHubError):
         if nested:
-            await ReviewThread(app, "T1").fetch_comments(cursor="c20")
+            await github.ReviewThread(app, "T1").fetch_comments(cursor="c20")
         else:
             await fetch_threads(app, limit=1)
 
@@ -143,6 +137,6 @@ async def test_invalid_pages_do_not_masquerade_as_complete(tmp_path, monkeypatch
     else:
         thread["comments"]["nodes"] = [None]
     app = adapter(tmp_path, monkeypatch, Client(data))
-    with pytest.raises(GitHubError) as caught:
+    with pytest.raises(github.GitHubError) as caught:
         await fetch_threads(app, limit=1)
-    assert caught.value.kind is GitHubErrorKind.UNEXPECTED_RESPONSE
+    assert caught.value.kind is github.GitHubErrorKind.UNEXPECTED_RESPONSE

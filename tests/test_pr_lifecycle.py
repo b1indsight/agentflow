@@ -5,32 +5,17 @@ from types import SimpleNamespace
 
 import pytest
 
+from app import github as gh
 from app.contracts.protocol.execution import CodingResult, ExecutionStopped, Succeeded
 from app.contracts.result_models import ResultPending
 from app.controler.events.router import EventRouter
 from app.controler.reconciliation.pull_requests import Reconciler
 from app.controler.workflow.lifecycle import pause_delivery
 from app.controler.workflow.service import ControlService
+from app.domain import models
 from app.domain.delivery_models import PreparedDelivery
 from app.domain.flow_policy import FlowEvent
-from app.domain.models import (
-    ArchiveReason,
-    CodingOutput,
-    DeliveryState,
-    FlowState,
-    JobKind,
-    JobState,
-)
 from app.domain.review_models import BatchState
-from app.github import (
-    GitHubError,
-    GitHubErrorKind,
-    Installation,
-    Issue,
-    PullRequest,
-    RemoteRef,
-    Repository,
-)
 from app.github import repositories as repo_api
 from app.persistence.activity import ActivityStore
 from app.persistence.assignments import AssignmentStore
@@ -38,9 +23,6 @@ from tests.flow_fixtures import apply_flow_event, enqueue_job
 from tests.github import RecordingGitHub, record_call
 from tests.test_coordinator import coordinator
 from tests.test_review_batches import batch_for, feedback, ingest, settle
-from tests.test_review_batches import (
-    review_flow as review_flow,  # noqa: PLC0414 - fixture re-export
-)
 from tests.test_revision_delivery import verified_result
 from tests.test_revision_recovery import accept
 from tests.test_revision_recovery import (
@@ -55,18 +37,17 @@ from tests.workspace_fixtures import register_worker, report_settled
 
 
 @pytest.fixture
-def lifecycle_flow(store, review_flow):
-    flow, clock = review_flow
-    delivery = store.attempts.get_delivery(flow.id)
+def lifecycle_flow(store, review_flow, clock):
+    delivery = store.attempts.get_delivery(review_flow.id)
     delivery.head_sha, delivery.base_branch = "b" * 40, "main"
     store.attempts.update_delivery(delivery)
-    return flow, clock
+    return review_flow, clock
 
 
 class GitHub(RecordingGitHub):
     def __init__(self, flow, state="closed", **updates):
         super().__init__()
-        self.remote = PullRequest(title="PR", body="",
+        self.remote = gh.PullRequest(title="PR", body="",
             repo=flow.repo, number=17, state=state, merged=False, head_branch=f"flow/{flow.id}",
             head_sha="b" * 40, base_branch="main", base_sha="a" * 40, head_repository=flow.repo,
         ).model_copy(update=updates)
@@ -80,13 +61,13 @@ def lifecycle_resources(recording_resources, monkeypatch):
         state.calls += 1
         if state.before_return:
             state.before_return()
-        return PullRequest(pr.repository, **state.remote.model_dump(exclude_unset=True))
+        return gh.PullRequest(pr.repository, **state.remote.model_dump(exclude_unset=True))
 
     async def fetch_ref(installation, full_name, branch, *, retry_transient=False):
-        state = record_call(Repository(installation, full_name), "fetch_ref", branch=branch)
-        return RemoteRef(branch=branch, sha=state.remote.head_sha)
+        state = record_call(gh.Repository(installation, full_name), "fetch_ref", branch=branch)
+        return gh.RemoteRef(branch=branch, sha=state.remote.head_sha)
 
-    monkeypatch.setattr(PullRequest, "refetch", refetch)
+    monkeypatch.setattr(gh.PullRequest, "refetch", refetch)
     monkeypatch.setattr(repo_api, "fetch_ref", fetch_ref)
 
 
@@ -107,7 +88,7 @@ async def test_closed_binding_waits_for_started_executor_stop_before_reuse(
 ):
     flow, clock = lifecycle_flow
     register_worker(store, "worker", repo=flow.repo, epoch="old-epoch")
-    enqueue_job(store, flow.id, JobKind.INITIAL)
+    enqueue_job(store, flow.id, models.JobKind.INITIAL)
     job = store.assignments.assign_job("worker", "token", "old-epoch")
     if started:
         assert store.assignments.start_assignment(job.id, flow.current_attempt_id, "worker", "token", "old-epoch")
@@ -117,8 +98,8 @@ async def test_closed_binding_waits_for_started_executor_stop_before_reuse(
     store.workers.worker_disconnected("worker", "offline while PR paused", "old-epoch")
     clock.now += timedelta(seconds=601)
     store.assignments.sweep_expired_assignments()
-    assert store.flows.get_flow(flow.id).state is FlowState.ARCHIVED
-    assert store.flows.get_flow(flow.id).archive_reason is ArchiveReason.ABANDONED
+    assert store.flows.get_flow(flow.id).state is models.FlowState.ARCHIVED
+    assert store.flows.get_flow(flow.id).archive_reason is models.ArchiveReason.ABANDONED
     register_worker(store, "worker", repo=flow.repo, epoch="new-epoch")
     if started:
         assert store.flows.get_flow_execution(flow.id).released_at is None
@@ -132,10 +113,10 @@ async def test_closed_binding_waits_for_started_executor_stop_before_reuse(
             "new-epoch",
         )
         report_settled(store, stop.job_id, epoch="new-epoch", stopped=True)
-    assert store.flows.get_flow(flow.id).state is FlowState.ARCHIVED
+    assert store.flows.get_flow(flow.id).state is models.FlowState.ARCHIVED
     assert store.flows.get_flow_execution(flow.id).released_at is not None
     await check(store, flow, GitHub(flow, "open"))
-    assert store.attempts.get_delivery(flow.id).state is DeliveryState.CLOSED
+    assert store.attempts.get_delivery(flow.id).state is models.DeliveryState.CLOSED
 
 
 async def test_closed_missing_journal_preserves_late_result_and_reopen(store, pending_revision, monkeypatch, server_runtime):
@@ -151,7 +132,7 @@ async def test_closed_missing_journal_preserves_late_result_and_reopen(store, pe
     # Missing journal is not proof of execution failure: its original result may still arrive.
     await handler._reject_missing_journal(job.id)
     assert store.jobs.get_job(job.id).result_received_at is None
-    assert store.jobs.get_job(job.id).state is JobState.RUNNING
+    assert store.jobs.get_job(job.id).state is models.JobState.RUNNING
     assert store.flows.get_flow_execution(flow.id).released_at is None
 
     assert store.assignments.resume_assignment(job.id, "worker-a", "token", "restart")
@@ -160,15 +141,15 @@ async def test_closed_missing_journal_preserves_late_result_and_reopen(store, pe
         store.assignments.record_assignment_result(job.id, "worker-a", "token", "restart", message)
         == "pending"
     )
-    assert await subject.results.apply(job.id) is JobState.DONE
+    assert await subject.results.apply(job.id) is models.JobState.DONE
     remote = GitHub(flow, "open", head_branch=task.branch, head_sha=task.previous_head_sha)
     async def reopened(pr):
         record_call(pr.repository, "fetch_pull_request", number=pr.number)
-        return PullRequest(pr.repository, **remote.remote.model_dump(exclude_unset=True))
+        return gh.PullRequest(pr.repository, **remote.remote.model_dump(exclude_unset=True))
 
-    monkeypatch.setattr(PullRequest, "refetch", reopened)
+    monkeypatch.setattr(gh.PullRequest, "refetch", reopened)
     await check(store, flow, github)
-    assert store.attempts.get_delivery(flow.id).state is DeliveryState.OPEN
+    assert store.attempts.get_delivery(flow.id).state is models.DeliveryState.OPEN
     assert store.flows.get_flow_execution(flow.id).released_at is None
 
 
@@ -176,9 +157,9 @@ async def test_closed_missing_journal_preserves_late_result_and_reopen(store, pe
 async def test_reopen_retires_unstarted_jobs_requeued_after_pause(store, lifecycle_flow, recovery, lifecycle_resources):
     flow, clock = lifecycle_flow
     register_worker(store, "worker", repo=flow.repo, epoch="epoch")
-    initial = enqueue_job(store, flow.id, JobKind.INITIAL)
+    initial = enqueue_job(store, flow.id, models.JobKind.INITIAL)
     assert store.assignments.assign_job("worker", "initial", "epoch") is not None
-    assert store.assignments.finish_assignment(initial.id, "worker", "initial", JobState.DONE, "epoch")
+    assert store.assignments.finish_assignment(initial.id, "worker", "initial", models.JobState.DONE, "epoch")
     report_settled(store, initial.id, epoch="epoch")
     ingest(store, flow, feedback(clock, signal="request_changes"))
     clock.now += timedelta(seconds=76)
@@ -195,10 +176,10 @@ async def test_reopen_retires_unstarted_jobs_requeued_after_pause(store, lifecyc
         store.workers.recover_abandoned_assignments()
         clock.now += timedelta(seconds=61)
         store.assignments.sweep_expired_assignments()
-    assert store.jobs.get_job(old.id).state is JobState.FAILED
+    assert store.jobs.get_job(old.id).state is models.JobState.FAILED
     await check(store, flow, GitHub(flow, "open"))
-    assert store.attempts.get_delivery(flow.id).state is DeliveryState.CLOSED
-    assert store.jobs.get_job(old.id).state is JobState.FAILED
+    assert store.attempts.get_delivery(flow.id).state is models.DeliveryState.CLOSED
+    assert store.jobs.get_job(old.id).state is models.JobState.FAILED
     assert settle(store) == []
     register_worker(store, "worker", repo=flow.repo, epoch="new")
     assert store.reviews.pending_triage() == []
@@ -218,32 +199,32 @@ async def test_lifecycle_hint_during_query_schedules_a_fresh_observation(store, 
         database=store.database,
     )._sweep()
     assert (
-        github.calls == 2 and store.attempts.get_delivery(flow.id).state is DeliveryState.CLOSED
+        github.calls == 2 and store.attempts.get_delivery(flow.id).state is models.DeliveryState.CLOSED
     )
-    assert store.flows.get_flow(flow.id).state is FlowState.ARCHIVED
+    assert store.flows.get_flow(flow.id).state is models.FlowState.ARCHIVED
 
 
 async def test_close_retires_queued_work_and_keeps_running_executor_slot(store, service, lifecycle_flow, lifecycle_resources):
     flow, _ = lifecycle_flow
-    enqueue_job(store, flow.id, JobKind.INITIAL)
+    enqueue_job(store, flow.id, models.JobKind.INITIAL)
     register_worker(store, "worker", repo=flow.repo, epoch="epoch")
     running = store.assignments.assign_job("worker", "token", "epoch")
     assert store.assignments.start_assignment(
         running.id, flow.current_attempt_id, "worker", "token", "epoch"
     )
-    queued = enqueue_job(store, flow.id, JobKind.CODING)
+    queued = enqueue_job(store, flow.id, models.JobKind.CODING)
     github = GitHub(flow)
     await check(store, flow, github)
     version = store.attempts.get_delivery(flow.id).version
     await check(store, flow, github)
-    assert store.attempts.get_delivery(flow.id).state is DeliveryState.CLOSED
+    assert store.attempts.get_delivery(flow.id).state is models.DeliveryState.CLOSED
     assert store.attempts.get_delivery(flow.id).version == version
-    assert store.flows.get_flow(flow.id).state is FlowState.ARCHIVED
+    assert store.flows.get_flow(flow.id).state is models.FlowState.ARCHIVED
     assert store.flows.get_flow_execution(flow.id).released_at is None
-    assert store.jobs.get_job(running.id).state is JobState.RUNNING
-    assert store.jobs.get_job(queued.id).state is JobState.FAILED
-    assert await coordinator(store, github).prepare(queued) is JobState.DONE
-    assert all(job.kind is not JobKind.ARCHIVE for job in store.jobs.list_jobs(flow.id))
+    assert store.jobs.get_job(running.id).state is models.JobState.RUNNING
+    assert store.jobs.get_job(queued.id).state is models.JobState.FAILED
+    assert await coordinator(store, github).prepare(queued) is models.JobState.DONE
+    assert all(job.kind is not models.JobKind.ARCHIVE for job in store.jobs.list_jobs(flow.id))
     with pytest.raises(ValueError, match="explicit resume"):
         service.retry(flow)
 
@@ -254,7 +235,8 @@ async def test_closed_pr_http_observation_replaces_awaiting_review_in_console(st
 
     from app.github import GitHubApp
     from app.persistence.console import ConsoleStore
-    from tests.test_github_client import install_client, settings
+    from tests.github import github_settings as settings
+    from tests.github import install_client
 
     # Exercise real REST decoding and PostgreSQL projection together, not a resource refetch fake.
     flow, _ = lifecycle_flow
@@ -272,12 +254,12 @@ async def test_closed_pr_http_observation_replaces_awaiting_review_in_console(st
     install_client(monkeypatch, lambda _, **kwargs: sdk)
     await check(store, flow, GitHubApp(settings(tmp_path)))
     assert store.reconcile.get(flow.id).failures == 0
-    assert store.attempts.get_delivery(flow.id).state is DeliveryState.CLOSED
+    assert store.attempts.get_delivery(flow.id).state is models.DeliveryState.CLOSED
     detail = console.detail(flow.id)
     assert (
-        detail.lifecycle is FlowState.ARCHIVED and detail.archive_reason is ArchiveReason.ABANDONED
+        detail.lifecycle is models.FlowState.ARCHIVED and detail.archive_reason is models.ArchiveReason.ABANDONED
     )
-    assert store.flows.get_flow(flow.id).state is FlowState.ARCHIVED
+    assert store.flows.get_flow(flow.id).state is models.FlowState.ARCHIVED
     assert not store.jobs.list_jobs(flow.id)
 
 
@@ -295,15 +277,15 @@ async def test_reopening_closed_pr_leaves_cancelled_feedback_inactive(
     ingest(store, flow, feedback(clock, body="Edited while closed"), "closed-edit")
     assert settle(store) == []
     await check(store, flow, GitHub(flow, "open"))
-    assert store.attempts.get_delivery(flow.id).state is DeliveryState.CLOSED
-    assert store.flows.get_flow(flow.id).state is FlowState.ARCHIVED
+    assert store.attempts.get_delivery(flow.id).state is models.DeliveryState.CLOSED
+    assert store.flows.get_flow(flow.id).state is models.FlowState.ARCHIVED
     assert settle(store) == []
     assert batch_for(store, old).state is BatchState.CANCELLED
 
 
 async def test_reopen_waits_for_old_executor_and_pending_result(store, lifecycle_flow, lifecycle_resources):
     flow, _ = lifecycle_flow
-    enqueue_job(store, flow.id, JobKind.INITIAL)
+    enqueue_job(store, flow.id, models.JobKind.INITIAL)
     register_worker(store, "worker", repo=flow.repo, epoch="epoch")
     job = store.assignments.assign_job("worker", "token", "epoch")
     assert store.assignments.start_assignment(
@@ -311,8 +293,8 @@ async def test_reopen_waits_for_old_executor_and_pending_result(store, lifecycle
     )
     await check(store, flow, GitHub(flow))
     await check(store, flow, GitHub(flow, "open"))
-    assert store.attempts.get_delivery(flow.id).state is DeliveryState.CLOSED
-    assert store.flows.get_flow(flow.id).state is FlowState.ARCHIVED
+    assert store.attempts.get_delivery(flow.id).state is models.DeliveryState.CLOSED
+    assert store.flows.get_flow(flow.id).state is models.FlowState.ARCHIVED
     assert store.flows.get_flow_execution(flow.id).released_at is None
 
 
@@ -324,8 +306,8 @@ async def test_external_updates_keep_original_delivery_open(store, lifecycle_flo
     await check(store, flow, GitHub(flow, "open", **changed))
     delivery = store.attempts.get_delivery(flow.id)
     assert delivery == previous
-    assert delivery.state is DeliveryState.OPEN and delivery.head_sha == "b" * 40
-    assert store.flows.get_flow(flow.id).state is FlowState.REVIEW
+    assert delivery.state is models.DeliveryState.OPEN and delivery.head_sha == "b" * 40
+    assert store.flows.get_flow(flow.id).state is models.FlowState.REVIEW
     await check(store, flow, GitHub(flow, "open", **changed))
     assert store.attempts.get_delivery(flow.id) == previous
     assert store.reconcile.get(flow.id).failures == 0
@@ -335,17 +317,17 @@ async def test_external_update_cannot_replace_source_branch(store, lifecycle_flo
     flow, _ = lifecycle_flow
     await check(store, flow, GitHub(flow, "open", head_branch="another-branch"))
     delivery = store.attempts.get_delivery(flow.id)
-    assert delivery.state is DeliveryState.CLOSED
+    assert delivery.state is models.DeliveryState.CLOSED
     assert delivery.branch == f"flow/{flow.id}" and delivery.head_sha == "b" * 40
-    assert store.flows.get_flow(flow.id).state is FlowState.BLOCKED
+    assert store.flows.get_flow(flow.id).state is models.FlowState.BLOCKED
 
 
-@pytest.mark.parametrize("state", [FlowState.BLOCKED, FlowState.ARCHIVED])
+@pytest.mark.parametrize("state", [models.FlowState.BLOCKED, models.FlowState.ARCHIVED])
 async def test_reopen_never_reactivates_blocked_or_archived_flow(
     store, lifecycle_flow, state, lifecycle_resources
 ):
     flow, _ = lifecycle_flow
-    if state is FlowState.ARCHIVED:
+    if state is models.FlowState.ARCHIVED:
         await check(store, flow, GitHub(flow))
         assert ActivityStore(store.database).archived(flow.id, flow.current_attempt_id) is not None
     else:
@@ -355,7 +337,7 @@ async def test_reopen_never_reactivates_blocked_or_archived_flow(
     await check(store, flow, GitHub(flow, "open"))
     assert store.flows.get_flow(flow.id).state is state
     assert store.attempts.get_delivery(flow.id).state is (
-        DeliveryState.OPEN if state is FlowState.BLOCKED else DeliveryState.CLOSED
+        models.DeliveryState.OPEN if state is models.FlowState.BLOCKED else models.DeliveryState.CLOSED
     )
     assert settle(store) == []
 
@@ -382,10 +364,10 @@ async def test_close_webhook_archives_flow_while_other_lifecycle_events_are_hint
     assert store.webhooks.event_seen("hint")
     assert (store.reconcile.get(flow.id) is not None) is (action != "closed")
     assert store.attempts.get_delivery(flow.id).state is (
-        DeliveryState.CLOSED if action == "closed" else DeliveryState.OPEN
+        models.DeliveryState.CLOSED if action == "closed" else models.DeliveryState.OPEN
     )
     assert store.flows.get_flow(flow.id).state is (
-        FlowState.ARCHIVED if action == "closed" else FlowState.REVIEW
+        models.FlowState.ARCHIVED if action == "closed" else models.FlowState.REVIEW
     )
 
 
@@ -396,7 +378,7 @@ def test_late_pr_merge_records_only_its_original_attempt(store, service, lifecyc
     resumed = service.resume(flow, expected_attempt_id=flow.required_attempt_id)
     current = store.attempts.get_current_attempt(resumed).delivery
     assert current is not None and current.pr_number is None
-    current.pr_number, current.state = 29, DeliveryState.OPEN
+    current.pr_number, current.state = 29, models.DeliveryState.OPEN
     store.attempts.update_delivery(current)
     payload = {
         "action": "closed", "repository": {"full_name": flow.repo},
@@ -409,7 +391,7 @@ def test_late_pr_merge_records_only_its_original_attempt(store, service, lifecyc
     for receipt in ("merge", "redelivered"):
         router.dispatch("pull_request", receipt, payload)
     original = store.attempts.get_current_attempt(flow).delivery
-    assert original.state is DeliveryState.MERGED and original.pr_number == 17
+    assert original.state is models.DeliveryState.MERGED and original.pr_number == 17
     facts = [item.kind for item in ActivityStore(store.database).history(flow.id, flow.required_attempt_id)]
     assert facts.count("merge") == facts.count("archive_correction") == 1
     assert store.flows.get_flow(flow.id) == resumed
@@ -419,7 +401,7 @@ def test_late_pr_merge_records_only_its_original_attempt(store, service, lifecyc
 
 async def test_close_during_capability_preparation_never_dispatches(store, pending_revision, monkeypatch, server_runtime):
     flow, job, _, github, _subject = pending_revision
-    original = Installation.create_push_capability
+    original = gh.Installation.create_push_capability
 
     async def close_before_return(installation, full_name):
         secret = await original(installation, full_name)
@@ -430,11 +412,11 @@ async def test_close_during_capability_preparation_never_dispatches(store, pendi
             )
         return secret
 
-    monkeypatch.setattr(Installation, "create_push_capability", close_before_return)
+    monkeypatch.setattr(gh.Installation, "create_push_capability", close_before_return)
     runtime = server_runtime(github=github, clock=store.now)
     handler = server_callbacks(runtime, "worker-a", "epoch")
     prepared = await handler.coordinator.initialize_execution(job, "worker-a", "token", "epoch")
-    assert prepared is JobState.DONE
+    assert prepared is models.JobState.DONE
     assert store.jobs.get_job(job.id).started_at is None
     assert store.flows.get_flow_execution(flow.id).released_at is None
 
@@ -449,24 +431,24 @@ async def test_inflight_revision_is_acknowledged_without_reopening_closed_delive
     remote = GitHub(flow, head_sha="revision")
     async def observe_remote(pr):
         record_call(pr.repository, "fetch_pull_request", number=pr.number)
-        return PullRequest(pr.repository, **remote.remote.model_dump(exclude_unset=True))
+        return gh.PullRequest(pr.repository, **remote.remote.model_dump(exclude_unset=True))
 
     with monkeypatch.context() as patch:
-        patch.setattr(PullRequest, "refetch", observe_remote)
+        patch.setattr(gh.PullRequest, "refetch", observe_remote)
         await check(store, flow, remote)
     result = verified_result(task, commit_sha="revision", remote_sha="revision")
     assert accept(store, job, result) == "pending"
-    assert await subject.results.apply(job.id) is JobState.DONE
-    assert store.attempts.get_delivery(flow.id).state is DeliveryState.CLOSED
+    assert await subject.results.apply(job.id) is models.JobState.DONE
+    assert store.attempts.get_delivery(flow.id).state is models.DeliveryState.CLOSED
     assert store.attempts.get_delivery(flow.id).head_sha == "baseline"
     assert github.comments == [] and github.review_requests == []
     assert len(store.reviews.pending(flow.id)) == 1
     remote.remote = remote.remote.model_copy(update={"state": "open"})
-    monkeypatch.setattr(PullRequest, "refetch", observe_remote)
+    monkeypatch.setattr(gh.PullRequest, "refetch", observe_remote)
     await check(store, flow, github)
-    assert store.attempts.get_delivery(flow.id).state is DeliveryState.CLOSED
+    assert store.attempts.get_delivery(flow.id).state is models.DeliveryState.CLOSED
     assert store.attempts.get_delivery(flow.id).head_sha == "baseline"
-    assert store.flows.get_flow(flow.id).state is FlowState.ARCHIVED
+    assert store.flows.get_flow(flow.id).state is models.FlowState.ARCHIVED
     assert store.flows.get_flow_execution(flow.id).released_at is None
     assert settle(store) == []
 
@@ -478,7 +460,7 @@ async def test_close_after_comment_dispatch_recovers_only_the_existing_marker(st
     github.pull_request = github.remote
     pending = store.reviews.pending(job.flow_id)
     assert pending
-    original = Issue.comment
+    original = gh.Issue.comment
 
     async def close_and_lose_response(issue, body):
         await original(issue, body)
@@ -487,19 +469,19 @@ async def test_close_after_comment_dispatch_recovers_only_the_existing_marker(st
             pause_delivery(
                 tx.attempts.get_delivery(job.flow_id), attempts=tx.attempts, assignments=tx.assignments
             )
-        raise GitHubError(GitHubErrorKind.TRANSIENT, "comment")
+        raise gh.GitHubError(gh.GitHubErrorKind.TRANSIENT, "comment")
 
-    monkeypatch.setattr(Issue, "comment", close_and_lose_response)
+    monkeypatch.setattr(gh.Issue, "comment", close_and_lose_response)
     subject = coordinator(store, github)
     with pytest.raises(ResultPending):
         await subject.results.apply(job.id)
     future = store.now() + timedelta(seconds=300)
     monkeypatch.setattr(store._db, "_clock", lambda: future)
-    assert await subject.results.apply(job.id) is JobState.DONE
+    assert await subject.results.apply(job.id) is models.JobState.DONE
     assert len(github.comments) == 1
     assert "修订交付" in github.comments[0]
     assert store.reviews.pending(job.flow_id) == pending
-    assert [j.id for j in store.jobs.list_jobs(job.flow_id) if j.kind is JobKind.CODING] == [job.id]
+    assert [j.id for j in store.jobs.list_jobs(job.flow_id) if j.kind is models.JobKind.CODING] == [job.id]
 
 
 async def test_initial_close_before_final_commit_keeps_identity_without_authorizing_reopen(
@@ -514,7 +496,7 @@ async def test_initial_close_before_final_commit_keeps_identity_without_authoriz
     job = await claim_coding(store, coordinator(store, github), worker="worker")
     attempt = store.attempts.get_current_attempt(flow)
     delivery = store.attempts.get_delivery(flow.id)
-    delivery.state, delivery.head_sha, delivery.base_branch = DeliveryState.OPENING, "abc123", "trunk"
+    delivery.state, delivery.head_sha, delivery.base_branch = models.DeliveryState.OPENING, "abc123", "trunk"
     delivery.title, delivery.body = "Title", "Body\n\nCloses #8"
     store.attempts.update_delivery(delivery)
     prepared = PreparedDelivery(status="prepared", head_sha="abc123", delivery_version=delivery.version)
@@ -523,7 +505,7 @@ async def test_initial_close_before_final_commit_keeps_identity_without_authoriz
     store.tool_calls.complete("initial", prepared)
     assert store.assignments.start_assignment(job.id, attempt.id, "worker", "token", "epoch")
     result = CodingResult(session_id="session-1", last_message="done", exit_code=0,
-        output=CodingOutput(summary="done", addressed=[], deferred=[]), branch=delivery.branch, commit_sha="abc123", remote_sha="abc123",
+        output=models.CodingOutput(summary="done", addressed=[], deferred=[]), branch=delivery.branch, commit_sha="abc123", remote_sha="abc123",
         delivery_receipt=prepared)
     terminal = Succeeded(job_id=job.id, assignment_token="token", result=result)
     assert (
@@ -531,25 +513,25 @@ async def test_initial_close_before_final_commit_keeps_identity_without_authoriz
         == "pending"
     )
     github = RecordingGitHub()
-    github.pull_request = PullRequest(number=17, state="closed", head_branch=delivery.branch,
+    github.pull_request = gh.PullRequest(number=17, state="closed", head_branch=delivery.branch,
                                               head_sha="abc123", base_branch="trunk")
     subject = coordinator(store, github)
-    assert await subject.results.apply(job.id) is JobState.DONE
-    assert store.attempts.get_delivery(flow.id).state is DeliveryState.CLOSED
+    assert await subject.results.apply(job.id) is models.JobState.DONE
+    assert store.attempts.get_delivery(flow.id).state is models.DeliveryState.CLOSED
     assert store.attempts.get_delivery(flow.id).pr_number == 17
-    assert store.flows.get_flow(flow.id).state is FlowState.ARCHIVED
+    assert store.flows.get_flow(flow.id).state is models.FlowState.ARCHIVED
     assert store.flows.get_flow_execution(flow.id).released_at is None
     assert github.opened == github.labels == github.review_requests == []
     github.pull_request = github.pull_request.model_copy(update={"state": "open"})
     await check(store, flow, github)
-    assert store.attempts.get_delivery(flow.id).state is DeliveryState.CLOSED
-    assert store.flows.get_flow(flow.id).archive_reason is ArchiveReason.ABANDONED
+    assert store.attempts.get_delivery(flow.id).state is models.DeliveryState.CLOSED
+    assert store.flows.get_flow(flow.id).archive_reason is models.ArchiveReason.ABANDONED
     assert store.attempts.get_current_attempt(flow).codex_session_id is None
 
 
 def test_close_and_queued_retirement_roll_back_together(store, lifecycle_flow, monkeypatch):
     flow, _ = lifecycle_flow
-    queued = enqueue_job(store, flow.id, JobKind.INITIAL)
+    queued = enqueue_job(store, flow.id, models.JobKind.INITIAL)
 
     def fail(*args, **kwargs):
         raise RuntimeError("before commit")
@@ -558,8 +540,8 @@ def test_close_and_queued_retirement_roll_back_together(store, lifecycle_flow, m
     with pytest.raises(RuntimeError), store.transaction() as tx:
         tx.lock_workflow(flow.id)
         pause_delivery(tx.attempts.get_delivery(flow.id), attempts=tx.attempts, assignments=tx.assignments)
-    assert store.attempts.get_delivery(flow.id).state is DeliveryState.OPEN
-    assert store.jobs.get_job(queued.id).state is JobState.QUEUED
+    assert store.attempts.get_delivery(flow.id).state is models.DeliveryState.OPEN
+    assert store.jobs.get_job(queued.id).state is models.JobState.QUEUED
 
 
 def test_query_hints_cannot_bypass_a_rate_limit_deadline(store, lifecycle_flow):

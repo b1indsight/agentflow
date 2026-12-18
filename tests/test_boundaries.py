@@ -6,6 +6,7 @@ import re
 import subprocess
 import sys
 from collections import defaultdict
+from functools import cache
 from pathlib import Path
 
 import pytest
@@ -90,40 +91,20 @@ def contains_forbidden(modules: set[str], prefixes: set[str]) -> bool:
 
 _SERVER_ENTRYPOINTS = {"app.controler.http", "app.controler.runtime"}
 _THREAD_MODULES = {"app.github.threads"}
-_PROTOCOL_SUBS = {
-    "app.contracts.protocol.execution",
-    "app.contracts.protocol.tools",
-    "app.contracts.protocol.inference",
-    "app.contracts.protocol.workspace",
-    "app.contracts.protocol.queries",
-}
-_CODING_BACKENDS = {
-    "app.worker.agents.agy",
-    "app.worker.agents.amp",
-    "app.worker.agents.bub",
-    "app.worker.agents.codex",
-}
+_PROTOCOL_SUBS = {"execution", "tools", "inference", "workspace", "queries"}
+_CODING_BACKENDS = {f"app.worker.agents.{name}" for name in ("agy", "amp", "bub", "codex")}
+_SERVER_ONLY = {"app.controler", "app.worker", "app.persistence", "app.telemetry",
+                "psycopg", "githubkit", "fastapi"}
 
 
 @pytest.mark.parametrize(("package", "forbidden"), [
-    ("communication", {"app.controler", "app.worker", "app.persistence", "app.telemetry",
-                       "psycopg", "githubkit", "fastapi", "starlette", "websockets", "bub"}),
-    ("domain", {"app.contracts", "app.controler", "app.worker", "app.persistence",
-                "app.telemetry", "psycopg", "githubkit", "fastapi"}),
-    ("contracts", {"app.controler", "app.worker", "app.persistence",
-                   "app.telemetry", "psycopg", "githubkit", "fastapi"}),
+    ("communication", _SERVER_ONLY | {"starlette", "websockets", "bub"}),
+    ("domain", _SERVER_ONLY | {"app.contracts"}),
+    ("contracts", _SERVER_ONLY),
     ("contracts/protocol/__init__.py", {"app"}),
-    ("contracts/protocol/common.py", _PROTOCOL_SUBS | {"app.contracts.protocol.messages"}),
-    ("contracts/protocol/execution.py",
-     (_PROTOCOL_SUBS - {"app.contracts.protocol.execution"}) | {"app.contracts.protocol.messages"}),
-    ("contracts/protocol/tools.py",
-     (_PROTOCOL_SUBS - {"app.contracts.protocol.tools"}) | {"app.contracts.protocol.messages"}),
-    ("contracts/protocol/inference.py",
-     (_PROTOCOL_SUBS - {"app.contracts.protocol.inference"}) | {"app.contracts.protocol.messages"}),
-    ("contracts/protocol/workspace.py",
-     (_PROTOCOL_SUBS - {"app.contracts.protocol.workspace"}) | {"app.contracts.protocol.messages"}),
-    ("contracts/protocol/queries.py",
-     (_PROTOCOL_SUBS - {"app.contracts.protocol.queries"}) | {"app.contracts.protocol.messages"}),
+    *((f"contracts/protocol/{name}.py",
+       {f"app.contracts.protocol.{other}" for other in _PROTOCOL_SUBS | {"messages"} if other != name})
+      for name in sorted(_PROTOCOL_SUBS | {"common"})),
     ("persistence", {"app.controler", "app.worker", "githubkit"}),
     ("github", {"app.domain", "app.contracts", "app.communication", "app.controler",
                 "app.worker", "app.persistence", "app.plugins", "app.telemetry", "psycopg"}),
@@ -150,22 +131,17 @@ _CODING_BACKENDS = {
     ("worker/workspace", {"app.worker.agents", "app.worker.execution", "app.worker.transport",
                           "fastapi"}),
     ("worker/agents", {"app.worker.execution", "app.worker.transport", "fastapi"}),
-    ("worker/agents/agy", {"fastapi"} | (_CODING_BACKENDS - {"app.worker.agents.agy"})),
-    ("worker/agents/amp", {"fastapi"} | (_CODING_BACKENDS - {"app.worker.agents.amp"})),
-    ("worker/agents/bub", {"fastapi"} | (_CODING_BACKENDS - {"app.worker.agents.bub"})),
-    ("worker/agents/codex", {"fastapi"} | (_CODING_BACKENDS - {"app.worker.agents.codex"})),
+    *((backend.removeprefix("app.").replace(".", "/"), {"fastapi"} | (_CODING_BACKENDS - {backend}))
+      for backend in sorted(_CODING_BACKENDS)),
     ("worker/execution", {"app.worker.transport"} | _CODING_BACKENDS),
     ("worker/transport", {"app.worker.agents"}),
     ("controler/workflow/lifecycle.py", {"app.controler.workflow.results", "app.controler.workflow.effects",
                                          "app.controler.workflow.service", "app.controler.workers.flow"}),
-    ("controler/workflow/attempts.py", {"app.controler"}),
-    ("controler/workflow/initial.py", {"app.controler"}),
-    ("controler/workflow/preparation.py", {"app.controler"}),
-    ("controler/workflow/plans.py", {"app.controler"}),
-    ("controler/workflow/revisions.py", {"app.controler.workflow.coordinator",
-                                         "app.controler.workflow.results", "app.controler.workflow.service"}),
-    ("controler/workflow/archive.py", {"app.controler.workflow.coordinator",
-                                       "app.controler.workflow.results", "app.controler.workflow.service"}),
+    *((f"controler/workflow/{name}.py", {"app.controler"})
+      for name in ("attempts", "initial", "preparation", "plans")),
+    *((f"controler/workflow/{name}.py", {"app.controler.workflow.coordinator",
+                                        "app.controler.workflow.results", "app.controler.workflow.service"})
+      for name in ("revisions", "archive")),
     ("controler/workflow/effects.py", {"app.controler.workers.flow"}),
     ("controler/events", _SERVER_ENTRYPOINTS | {"app.worker", "app.controler.workers", "app.controler.reconciliation"}),
     ("controler/workers", _SERVER_ENTRYPOINTS | {"app.worker", "app.controler.events", "app.controler.reconciliation"}),
@@ -195,6 +171,7 @@ def test_packages_keep_responsibility_boundaries(package: str, forbidden: set[st
     )
 
 
+@cache
 def _runtime_import_graph() -> tuple[set[str], dict[str, set[str]]]:
     py_files = sorted(
         path for path in Path("app").rglob("*.py")

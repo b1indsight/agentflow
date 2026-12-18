@@ -21,14 +21,12 @@ from tests.review_memory import feedback_threads, judge_decision
 from tests.test_console_api import console_runtime as console_runtime  # noqa: PLC0414
 from tests.test_merge import route_merge
 from tests.test_review_batches import claim, feedback, ingest
-from tests.test_review_batches import review_flow as review_flow  # noqa: PLC0414
 from tests.workspace_fixtures import register_worker
 
 
 @pytest.fixture
-def triage_runtime(store, review_flow, recording_resources, monkeypatch, server_runtime):
-    flow, clock = review_flow
-    ingest(store, flow, feedback(clock))
+def triage_runtime(store, review_flow, clock, recording_resources, monkeypatch, server_runtime):
+    ingest(store, review_flow, feedback(clock))
     batch = claim(store, clock)[0]
     runtime = server_runtime(clock=lambda: clock.now)
     runtime.coordinator.github.threads = feedback_threads(batch.feedback)
@@ -39,9 +37,8 @@ def triage_runtime(store, review_flow, recording_resources, monkeypatch, server_
 
 
 @pytest.mark.parametrize("verdict, purpose", [(Verdict.ANSWER, "answer"), (Verdict.REVISE, "code")])
-async def test_feedback_tasks_enter_job_queue_once(store, triage_runtime, review_flow, verdict, purpose):
+async def test_feedback_tasks_enter_job_queue_once(store, triage_runtime, review_flow, clock, verdict, purpose):
     runtime, batch, judge = triage_runtime
-    flow, clock = review_flow
     judge.triage.side_effect = lambda context: judge_decision(
         TriageVerdict(verdict=verdict, confidence=1,
                       instruction="Explain the bound" if purpose == "answer" else "Fix the bound"),
@@ -53,15 +50,15 @@ async def test_feedback_tasks_enter_job_queue_once(store, triage_runtime, review
     jobs = store.jobs.list_jobs(batch.flow_id)
     assert len(jobs) == 1 and jobs[0].kind is JobKind.CODING
     assert jobs[0].payload["purpose"] == purpose
-    assert store.reviews.pending(flow.id)
+    assert store.reviews.pending(review_flow.id)
     assert store.reviews.get_batch(batch.id).job_id == jobs[0].id
     assert store.reviews.for_job(jobs[0]).id == batch.id
     assert runtime.coordinator.github.comments == []
     assert judge.triage.await_count == 1
-    ingest(store, flow, feedback(clock, 102), "next")
+    ingest(store, review_flow, feedback(clock, 102), "next")
     assert claim(store, clock) == []
     await runtime._run_triage()
-    assert store.jobs.list_jobs(flow.id) == jobs
+    assert store.jobs.list_jobs(review_flow.id) == jobs
     assert judge.triage.await_count == 1
     assert runtime.coordinator.github.comments == []
 
@@ -135,18 +132,17 @@ async def finish_inference(store, subject, reply: str | InferenceFailure):
 
 
 async def test_review_recomputes_after_pr_push_without_replaying_old_answer(
-    store, review_flow, recording_resources, server_runtime,
+    store, review_flow, clock, recording_resources, server_runtime,
 ):
     # A push between inference completion and task creation invalidates the saved context.
-    flow, clock = review_flow
-    ingest(store, flow, feedback(clock))
+    ingest(store, review_flow, feedback(clock))
     batch = claim(store, clock)[0]
     github = RecordingGitHub()
     github.threads = feedback_threads(batch.feedback)
     runtime = server_runtime(github=github, clock=lambda: clock.now)
     subject = runtime.coordinator
     judge = ReviewJudge(JobInference(
-        runtime.database, flow_id=flow.id, batch_id=batch.id,
+        runtime.database, flow_id=review_flow.id, batch_id=batch.id,
     ))
     register_worker(store, "plain", epoch="epoch")
     store.workers.worker_ready("plain", "epoch", InferenceCapability(adapter_version="codex/v1"))
@@ -172,17 +168,16 @@ async def test_review_recomputes_after_pr_push_without_replaying_old_answer(
     await finish_inference(store, subject, '{"verdict":"answer","instruction":"Explain new snapshot"}')
     await subject.triage(store.reviews.get_batch(batch.id), judge)
     assert github.comments == []
-    coding, = [job for job in store.jobs.list_jobs(flow.id) if job.kind is JobKind.CODING]
+    coding, = [job for job in store.jobs.list_jobs(review_flow.id) if job.kind is JobKind.CODING]
     assert coding.payload["purpose"] == "answer"
     assert coding.payload["instruction"] == "Explain new snapshot"
     assert store.jobs.get_job(first.value.job_id).state is JobState.DONE
 
 
 async def test_exhausted_inference_recovers_notice_without_a_fourth_attempt(
-    store, review_flow, recording_resources, console_runtime, monkeypatch, server_runtime,
+    store, review_flow, clock, recording_resources, console_runtime, monkeypatch, server_runtime,
 ):
-    flow, clock = review_flow
-    ingest(store, flow, feedback(clock))
+    ingest(store, review_flow, feedback(clock))
     batch = claim(store, clock)[0]
     runtime = server_runtime(settings={"judge_timeout_seconds": 5}, clock=lambda: clock.now)
     runtime.coordinator.github.threads = feedback_threads(batch.feedback)
@@ -199,7 +194,7 @@ async def test_exhausted_inference_recovers_notice_without_a_fourth_attempt(
         with pytest.raises(RuntimeError, match="database unavailable"):
             await finish_inference(store, runtime.coordinator, timeout)
         await runtime._run_triage()
-        job, = store.jobs.list_jobs(flow.id)
+        job, = store.jobs.list_jobs(review_flow.id)
         assert job.attempt == 3 and job.state is JobState.RUNNING
         assert job.result_received_at is not None and job.result_applied_at is None
 
@@ -210,12 +205,12 @@ async def test_exhausted_inference_recovers_notice_without_a_fourth_attempt(
     await runtime.results.recover_pending_results()
     await runtime.results.recover_pending_results()
     await runtime._run_triage()
-    job, = store.jobs.list_jobs(flow.id)
+    job, = store.jobs.list_jobs(review_flow.id)
     assert job.kind is JobKind.INFERENCE and job.state is JobState.FAILED and job.attempt == 3
     assert store.reviews.get_batch(batch.id).state is BatchState.READY
     assert not runtime.coordinator.github.comments
     with TestClient(create_app(console_runtime)) as client:
-        response = client.get(f"/api/flows/{flow.id}/inference-notices",
+        response = client.get(f"/api/flows/{review_flow.id}/inference-notices",
                               headers=console_runtime.issuer.headers())
         assert response.status_code == 200
         notice, = response.json()["items"]

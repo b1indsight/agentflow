@@ -4,25 +4,16 @@ import asyncio
 import subprocess
 
 import pytest
-from pydantic import SecretStr
 from pydantic_core import SchemaValidator, core_schema
 
-from app.contracts.protocol.execution import (
-    AskResult,
-    AskTask,
-    CodingResult,
-    CodingTask,
-    ExecutionResult,
-    Failed,
-    Succeeded,
-    terminal_digest,
-)
+from app.contracts.protocol import execution
 from app.controler.config import ServerSettings
 from app.controler.workers.flow import FlowToolService
 from app.controler.workflow.coordinator import JobCoordinator
 from app.controler.workflow.effects import ResultEffects
 from app.controler.workflow.results import ResultApplication
 from app.controler.workflow.service import ControlService
+from app.domain.branches import is_valid_branch_slug
 from app.domain.models import AgentModelSettings, DeliveryState, FlowState, Job, JobKind, JobState
 from app.github import GitHubApp
 from app.persistence.activity import ActivityStore
@@ -38,18 +29,18 @@ pytestmark = pytest.mark.usefixtures("recording_resources")
 class CoordinatorFixture(JobCoordinator):
     tools: FlowToolService
 
-    def load_coding_task(self, job: Job) -> CodingTask:
+    def load_coding_task(self, job: Job) -> execution.CodingTask:
         flow = self.flows.get_flow(job.required_flow_id)
         assert flow is not None
         return self.attempt_service.load_coding_task(job, flow)
 
 
-def accept_result(subject: JobCoordinator, job: Job, result: ExecutionResult) -> str:
+def accept_result(subject: JobCoordinator, job: Job, result: execution.ExecutionResult) -> str:
     """Accept through the same fenced inbox used by the live worker connection."""
     assert job.assigned_worker_id is not None and job.assignment_token is not None
     worker = next(w for w in subject.workers.list_workers() if w.worker_id == job.assigned_worker_id)
     assert worker.connection_epoch is not None
-    terminal = Succeeded(job_id=job.id, assignment_token=job.assignment_token, result=result)
+    terminal = execution.Succeeded(job_id=job.id, assignment_token=job.assignment_token, result=result)
     accepted = subject.assignments.record_assignment_result(
         job.id, job.assigned_worker_id, job.assignment_token, worker.connection_epoch, terminal,
     )
@@ -57,7 +48,7 @@ def accept_result(subject: JobCoordinator, job: Job, result: ExecutionResult) ->
     return accepted
 
 
-async def apply_result(subject: JobCoordinator, job: Job, result: ExecutionResult) -> JobState:
+async def apply_result(subject: JobCoordinator, job: Job, result: execution.ExecutionResult) -> JobState:
     accept_result(subject, job, result)
     return await subject.results.apply(job.id)
 
@@ -65,7 +56,6 @@ async def apply_result(subject: JobCoordinator, job: Job, result: ExecutionResul
 def coordinator(store: Store, github: GitHubApp) -> CoordinatorFixture:
     settings = ServerSettings(
         database_url=store.database.database_url,
-        worker_tokens={"worker-1": SecretStr("worker-secret")},
         allowlist=["alice"],
         reviewers=["carol"],
         in_review_label="flow:in-review",
@@ -110,13 +100,13 @@ async def finish_naming_and_claim(store, subject, initial, worker, token, epoch)
     has_delivery = subject.attempts.get_delivery(flow.id) is not None
     ask = subject.assignments.assign_job(worker, "ask", epoch)
     assert ask is not None and ask.kind is JobKind.ASK
-    task = AskTask.model_validate(ask.payload["ask"])
+    task = execution.AskTask.model_validate(ask.payload["ask"])
     if not has_delivery:
         assert ask.id == flow.title_job_id and task.need_naming
     else:
         assert not task.need_naming
     assert store.assignments.start_assignment(ask.id, task.attempt_id, worker, "ask", epoch)
-    result = AskResult() if has_delivery else AskResult(title="Task title", branch_slug="feat/implement-task")
+    result = execution.AskResult() if has_delivery else execution.AskResult(title="Task title", branch_slug="feat/implement-task")
     assert await apply_result(subject, ask, result) is JobState.DONE
     report_settled(store, ask.id, epoch=epoch)
     coding = store.assignments.assign_job(worker, token, epoch)
@@ -232,18 +222,18 @@ async def test_initial_waits_for_title_and_branch_from_one_ask(store, service, t
     ask = store.assignments.assign_job("worker-a", "ask", "epoch")
     assert ask is not None and ask.kind is JobKind.ASK and ask.id == store.flows.get_flow(flow.id).title_job_id
     inputs = await subject.initialize_execution(ask, "worker-a", "ask", "epoch")
-    assert isinstance(inputs.task, AskTask) and inputs.task.task_content == task_content
+    assert isinstance(inputs.task, execution.AskTask) and inputs.task.task_content == task_content
     assert inputs.secret is None  # Ask runs read-only without GitHub push credentials.
     # Like Codex structured output, the Rust regex engine rejects lookaround at compile time.
     assert SchemaValidator(core_schema.str_schema(pattern=f"^{BRANCH_SLUG_SHAPE}$")).validate_python(
         branch_slug
     ) == branch_slug
     assert store.assignments.start_assignment(ask.id, inputs.task.attempt_id, "worker-a", "ask", "epoch")
-    assert await apply_result(subject, ask, AskResult(title="移除登录功能", branch_slug=branch_slug)) is JobState.DONE
+    assert await apply_result(subject, ask, execution.AskResult(title="移除登录功能", branch_slug=branch_slug)) is JobState.DONE
     report_settled(store, ask.id, epoch="epoch")
     coding = store.assignments.assign_job("worker-a", "token", "epoch")
     task = subject.load_coding_task(coding)
-    assert isinstance(task, CodingTask) and task.branch == branch_slug
+    assert isinstance(task, execution.CodingTask) and task.branch == branch_slug
     assert task.base_branch == "main"
     assert all(c["operation"] not in {"fetch_repository", "fetch_issue"} for c in github.resource_calls)
     await asyncio.to_thread(subprocess.run, ["git", "check-ref-format", "--branch", task.branch],
@@ -260,7 +250,7 @@ async def test_initial_job_crosses_worker_boundary_and_opens_pr(store, prepared_
     github.resource_calls.clear()
     task = subject.load_coding_task(job)
     assert not any(call["operation"] == "fetch_repository" for call in github.resource_calls)
-    assert isinstance(task, CodingTask)
+    assert isinstance(task, execution.CodingTask)
     assert task.flow_id == flow.id
     assert task.task_content == (flow.task_content or "Real issue\n\nReal body")
     title_job = store.jobs.get_job(store.flows.get_flow(flow.id).title_job_id)
@@ -317,34 +307,28 @@ async def pending_naming(store):
     return flow, subject, store.jobs.get_job(flow.title_job_id)
 
 
+@pytest.mark.parametrize("slug", [
+    "/remove-login", "flow/remove-login", "heads/remove-login", "flow/feat/remove-login",
+    "feat/auth/remove-login", "feat-remove-login", "feat(auth)/remove-login", "feat!/remove-login",
+    "feat(auth)!-remove-login", "feat(auth)!: remove login", "feat/remove_login", "feat/Remove-login",
+    "feat/remove--login", "feat/remove-login\n", "feat/remove-login-attempt", "feat/remove-login-attempt-2",
+])
+def test_reserved_or_malformed_branch_slugs(slug):
+    assert not is_valid_branch_slug(slug)
+
+
 @pytest.mark.parametrize("reply,cancelled,expected", [
-    (AskResult(title="修复分页游标 😀", branch_slug="fix/cursor"), False, "修复分页游标 😀"),
-    (AskResult(title="Title", branch_slug="custom/" + "x" * 41), False, "Title"),
-    (AskResult(title="Title", branch_slug="heads2/remove-login"), False, "Title"),
-    (AskResult(title="Title", branch_slug="feat/heads-remove-login"), False, "Title"),
-    (AskResult(title="   ", branch_slug="fix/cursor"), False, None),
-    (AskResult(title="第一行\n第二行", branch_slug="fix/cursor"), False, None),
-    (AskResult(title="Title", branch_slug="feat/"), False, None),
-    (AskResult(title="Title", branch_slug="/remove-login"), False, None),
-    (AskResult(title="Title", branch_slug="flow/remove-login"), False, None),
-    (AskResult(title="Title", branch_slug="heads/remove-login"), False, None),
-    (AskResult(title="Title", branch_slug="flow/feat/remove-login"), False, None),
-    (AskResult(title="Title", branch_slug="feat/auth/remove-login"), False, None),
-    (AskResult(title="Title", branch_slug="feat-remove-login"), False, None),
-    (AskResult(title="Title", branch_slug="feat(auth)/remove-login"), False, None),
-    (AskResult(title="Title", branch_slug="feat!/remove-login"), False, None),
-    (AskResult(title="Title", branch_slug="feat(auth)!-remove-login"), False, None),
-    (AskResult(title="Title", branch_slug="feat(auth)!: remove login"), False, None),
-    (AskResult(title="Title", branch_slug="feat/remove_login"), False, None),
-    (AskResult(title="Title", branch_slug="feat/Remove-login"), False, None),
-    (AskResult(title="Title", branch_slug="feat/remove--login"), False, None),
-    (AskResult(title="Title", branch_slug="feat/remove-login\n"), False, None),
-    (AskResult(title="Title", branch_slug="feat/remove-login-attempt"), False, None),
-    (AskResult(title="Title", branch_slug="feat/remove-login-attempt-2"), False, None),
-    (AskResult(title="Title", branch_slug=None), False, None),
-    (AskResult(title=None, branch_slug="fix/cursor"), False, None),
+    (execution.AskResult(title="修复分页游标 😀", branch_slug="fix/cursor"), False, "修复分页游标 😀"),
+    (execution.AskResult(title="Title", branch_slug="custom/" + "x" * 41), False, "Title"),
+    (execution.AskResult(title="Title", branch_slug="heads2/remove-login"), False, "Title"),
+    (execution.AskResult(title="Title", branch_slug="feat/heads-remove-login"), False, "Title"),
+    (execution.AskResult(title="   ", branch_slug="fix/cursor"), False, None),
+    (execution.AskResult(title="第一行\n第二行", branch_slug="fix/cursor"), False, None),
+    (execution.AskResult(title="Title", branch_slug="feat/"), False, None),
+    (execution.AskResult(title="Title", branch_slug=None), False, None),
+    (execution.AskResult(title=None, branch_slug="fix/cursor"), False, None),
     (None, False, None),
-    (AskResult(title="不应使用的标题", branch_slug="fix/cursor"), "stop", None),
+    (execution.AskResult(title="不应使用的标题", branch_slug="fix/cursor"), "stop", None),
 ])
 async def test_title_is_inferred_once_and_replayed_atomically(store, service, pending_naming, monkeypatch, reply, cancelled, expected):
     # Recover the branch from the same Ask result after title application, before delivery exists.
@@ -359,9 +343,9 @@ async def test_title_is_inferred_once_and_replayed_atomically(store, service, pe
     assert assigned is not None and assigned.id == title_job.id
     assert store.assignments.start_assignment(assigned.id, flow.required_attempt_id, "worker-a", "title-token", "epoch")
     terminal = (
-        Succeeded(job_id=assigned.id, assignment_token="title-token", result=reply)
+        execution.Succeeded(job_id=assigned.id, assignment_token="title-token", result=reply)
         if reply is not None
-        else Failed(job_id=assigned.id, assignment_token="title-token", error="ask failed")
+        else execution.Failed(job_id=assigned.id, assignment_token="title-token", error="ask failed")
     )
     assert store.assignments.record_assignment_result(assigned.id, "worker-a", "title-token", "epoch", terminal) == "pending"
     if cancelled == "stop":
@@ -391,7 +375,7 @@ async def test_title_is_inferred_once_and_replayed_atomically(store, service, pe
     if expected is not None:
         coding = store.assignments.assign_job("worker-a", "token", "epoch")
         task = coordinator(store, subject.github).load_coding_task(coding)
-        assert isinstance(task, CodingTask) and task.branch == reply.branch_slug
+        assert isinstance(task, execution.CodingTask) and task.branch == reply.branch_slug
         assert store.attempts.get_delivery(flow.id).branch == task.branch
         assert len([j for j in store.jobs.list_jobs(flow.id) if j.kind is JobKind.ASK]) == 1
     else:
@@ -429,7 +413,7 @@ async def test_failed_ask_blocks_flow_and_retry_reuses_workspace_without_reiniti
     assigned = store.assignments.assign_job("worker-a", "ask-fail", "epoch")
     assert assigned is not None and assigned.id == ask.id
     assert store.assignments.start_assignment(assigned.id, flow.required_attempt_id, "worker-a", "ask-fail", "epoch")
-    failed = Failed(job_id=assigned.id, assignment_token="ask-fail", error="ask timed out")
+    failed = execution.Failed(job_id=assigned.id, assignment_token="ask-fail", error="ask timed out")
     assert store.assignments.record_assignment_result(assigned.id, "worker-a", "ask-fail", "epoch", failed) == "pending"
     assert await subject.results.apply(assigned.id) is JobState.FAILED
     report_settled(store, assigned.id, epoch="epoch")
@@ -442,7 +426,7 @@ async def test_failed_ask_blocks_flow_and_retry_reuses_workspace_without_reiniti
     initial = store.jobs.latest_initial(flow.required_attempt_id)
     retry = await finish_naming_and_claim(store, subject, initial, "worker-a", "retry", "epoch")
     task = subject.load_coding_task(retry)
-    assert isinstance(task, CodingTask) and task.branch == "feat/implement-task"
+    assert isinstance(task, execution.CodingTask) and task.branch == "feat/implement-task"
     named = store.flows.get_flow(flow.id)
     assert named.current_attempt_id == flow.current_attempt_id and named.title_job_id != ask.id
     assert [job.kind for job in store.jobs.list_jobs(flow.id)] == [
@@ -454,7 +438,7 @@ async def test_initial_failure_after_open_pr_request_has_no_github_pr_side_effec
     # An agent can call the tool and then fail; its prepared receipt must not open a PR.
     flow, subject, github, request, _ = prepared_initial
     job = store.jobs.get_job(request.arguments.job_id)
-    result = CodingResult(session_id="session-1", last_message="failed", exit_code=1)
+    result = execution.CodingResult(session_id="session-1", last_message="failed", exit_code=1)
     assert await apply_result(subject, job, result) is JobState.FAILED
     assert github.opened == []
     assert store.attempts.get_delivery(flow.id).state is DeliveryState.OPENING
@@ -485,7 +469,7 @@ async def test_initial_failure_keeps_diagnostics_local(store, prepared_initial, 
         delivery = store.attempts.get_delivery(flow.id)
         delivery.pr_number, delivery.state = pr_number, DeliveryState.OPEN
         store.attempts.update_delivery(delivery)
-    result = CodingResult(
+    result = execution.CodingResult(
         session_id=None if stage == "workspace" else "session-1",
         last_message="ignored raw message", exit_code=65, failure_stage=stage, failure_detail=detail,
     )
@@ -506,7 +490,7 @@ async def test_recovery_applies_unassigned_control_failure_without_rewriting_inb
     # Preparation can fail before assignment; only a control failure may use the sentinel token.
     flow = store.flows.create_flow("owner/control", 1, 42)
     job = enqueue_job(store, flow.id, JobKind.INITIAL)
-    terminal = Failed(job_id=job.id, assignment_token="control", error="preparation failed")
+    terminal = execution.Failed(job_id=job.id, assignment_token="control", error="preparation failed")
     with store.transaction() as tx:
         tx.lock_workflow(flow.id)
         tx.lock_job(job.id)
@@ -520,7 +504,7 @@ async def test_recovery_applies_unassigned_control_failure_without_rewriting_inb
     persisted = store.jobs.get_job(job.id)
     assert persisted.state is JobState.FAILED and persisted.result_applied_at is not None
     assert persisted.result_payload == accepted.result_payload
-    assert persisted.result_digest == accepted.result_digest == terminal_digest(terminal)
+    assert persisted.result_digest == accepted.result_digest == execution.terminal_digest(terminal)
     assert persisted.last_error == "preparation failed"
     [failure] = ActivityStore(store.database).page(flow.id).items
     assert failure.author == "AgentFlow" and terminal.error not in failure.body
@@ -555,17 +539,17 @@ async def test_ask_job_uses_utility_model_without_push_secret(store, service, ov
     ask = store.assignments.assign_job("worker-a", "ask-1", "epoch")
     assert ask is not None and ask.kind is JobKind.ASK
     ask_inputs = await subject.initialize_execution(ask, "worker-a", "ask-1", "epoch")
-    assert isinstance(ask_inputs, ExecutionInputs) and isinstance(ask_inputs.task, AskTask)
+    assert isinstance(ask_inputs, ExecutionInputs) and isinstance(ask_inputs.task, execution.AskTask)
     assert ask_inputs.secret is None
     assert ask_inputs.task.coding_agent == "codex"
     assert (ask_inputs.model, ask_inputs.effort) == ("gpt-6-luna", "low")
     assert store.assignments.start_assignment(ask.id, ask_inputs.task.attempt_id, "worker-a", "ask-1", "epoch")
-    assert await apply_result(subject, ask, AskResult(title="Migrate orders", branch_slug="feat/migrate-orders")) is JobState.DONE
+    assert await apply_result(subject, ask, execution.AskResult(title="Migrate orders", branch_slug="feat/migrate-orders")) is JobState.DONE
     report_settled(store, ask.id, epoch="epoch")
 
     coding = store.assignments.assign_job("worker-a", "coding-1", "epoch")
     coding_inputs = await subject.initialize_execution(coding, "worker-a", "coding-1", "epoch")
-    assert isinstance(coding_inputs, ExecutionInputs) and isinstance(coding_inputs.task, CodingTask)
+    assert isinstance(coding_inputs, ExecutionInputs) and isinstance(coding_inputs.task, execution.CodingTask)
     assert coding_inputs.secret is not None
     expected = ("gpt-6.1-sol", "high") if override is None else (override, None)
     assert (coding_inputs.model, coding_inputs.effort) == expected
@@ -592,7 +576,7 @@ async def test_existing_branch_ask_ignores_naming_result_and_preserves_title_and
     assert store.assignments.start_assignment(ask.id, task.attempt_id, "worker-a", "ask-1", "epoch")
     # Existing branch ignores any returned title/branch_slug and preserves original title and delivery branch.
     assert await apply_result(
-        subject, ask, AskResult(title="Replacement title", branch_slug="feat/replacement"),
+        subject, ask, execution.AskResult(title="Replacement title", branch_slug="feat/replacement"),
     ) is JobState.DONE
     report_settled(store, ask.id, epoch="epoch")
     assert store.flows.get_flow(flow.id).title == "Original title"

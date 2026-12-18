@@ -16,10 +16,10 @@ cp deploy/docker/worker.env.example "$AGENTFLOW_DEPLOY_DIR/worker.env"
 chmod 600 "$AGENTFLOW_DEPLOY_DIR/"*.env
 ```
 
-编辑两个文件的占位值。serve 配置 GitHub App、Webhook secret、数据库、允许用户和 worker
-身份/token 映射；worker 只配置自身 token 和模型凭据。两侧的 worker token 必须相同。
+编辑两个文件的占位值。serve 配置 GitHub App、Webhook secret、数据库和允许用户。
+worker 只配置自身 token 和模型凭据，首次启动时按下文签发 token。
 GitHub App 私钥放 `secrets/app.pem`。不要挂载个人 HOME 或 Docker socket。
-`AGENTFLOW_TRUSTED_HOST_EXECUTION=true` 允许模型在这一 worker 容器内执行命令；仅接受可信仓库。
+模型默认可以在 worker 容器内执行命令，仅接受可信仓库。只验证连接时，在 `worker.env` 中显式设置 `AGENTFLOW_TRUSTED_HOST_EXECUTION=false`。
 模型配置和权限参见[原生部署](README.md)。
 
 使用内置开发 PostgreSQL 时，将随机数据库密码写入 `secrets/db-password`，并同步到 serve.env
@@ -48,7 +48,10 @@ Compose 文件挂载的 secret 必须可被容器 UID 10001 读取，私有父�
 
 ```sh
 docker compose -f deploy/docker/compose.yaml --profile database config --quiet
-docker compose -f deploy/docker/compose.yaml --profile database up -d
+docker compose -f deploy/docker/compose.yaml --profile database up -d --wait postgres serve worker-gateway
+# For a new instance only, put the output in AGENTFLOW_WORKER_TOKEN in the private worker.env.
+docker compose -f deploy/docker/compose.yaml exec -T serve agentflow worker-token --name worker-1
+docker compose -f deploy/docker/compose.yaml --profile database up -d worker
 # 仅在容器内部访问控制面；默认不向宿主发布任何端口。
 docker compose -f deploy/docker/compose.yaml exec serve agentflow workers
 docker compose -f deploy/docker/compose.yaml exec serve python -c \
@@ -57,7 +60,7 @@ docker compose -f deploy/docker/compose.yaml exec serve python -c \
 
 等待数据库就绪及 worker 显示 online。`/healthz` 是进程探针，不保证完整闭环可用。
 没有模型凭据时，连接测试不能证明任务可执行。真实验收使用 [M5 闭环流程](../verification/m5-live-e2e.md)。
-复制 worker 服务时，为其分配独立 ID、token、root/home 卷；同时扩充 serve 的 token 映射。
+复制 worker 服务时，为其单独签发 token 并准备独立 root/home 卷。已有部署先[导入原有 worker](../operations/upgrade.md#导入原有-worker)。
 不要 `--scale worker=2` 共享同一个身份和卷。
 
 ## 可选 Cloudflare 入口

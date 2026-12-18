@@ -1,70 +1,34 @@
 import asyncio
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import Mock
 from uuid import UUID, uuid4
 
 import pytest
-from pydantic import SecretStr
 
+from app.contracts.protocol import execution as execution_rpc
 from app.contracts.protocol.common import StopFence
-from app.contracts.protocol.execution import (
-    AssignmentArguments,
-    CodingResult,
-    CodingTask,
-    ExecutionResult,
-    ExecutionStopped,
-    RecoveryDecision,
-    ResultAcceptance,
-    Succeeded,
-)
 from app.contracts.protocol.tools import FlowToolResponse
 from app.domain.delivery_models import DeliveryReceipt, PreparedDelivery
-from app.domain.models import JobState, PushCapability, VcsKind, WorkspaceBinding
+from app.domain.models import JobState, VcsKind, WorkspaceBinding
 from app.worker.execution.executor import WorkerExecutor
 from app.worker.execution.lifecycle import WorkerExecution, WorkerProtocolError
 from app.worker.state.database import transaction
 from app.worker.state.execution import ExecutionState, ExecutionStateError
 from app.worker.workspace.vcs import VcsOutcome
+from tests.wire import assignment_args
 from tests.worker_storage import journal_json
-
-
-def _assignment(
-    *, job_id: int = 5, flow_id: int = 3, workspace: str = "a" * 32, generation: int = 1,
-) -> AssignmentArguments:
-    return AssignmentArguments(
-        job_id=job_id,
-        flow_id=flow_id,
-        assignment_token="assignment-1",
-        workspace=workspace,
-        generation=generation,
-        task=CodingTask(
-            flow_id=flow_id,
-            attempt_id=7,
-            repo="owner/repo",
-            issue_number=8,
-            task_content="Issue\n\nBody",
-            branch="flow/issue-8",
-        ),
-        secret=PushCapability(
-            token=SecretStr("push-secret"),
-            repository="owner/repo",
-            expires_at=datetime.now(UTC) + timedelta(minutes=5),
-            bot_login="agentflow[bot]", bot_user_id=7654321,
-        ),
-    )
 
 
 def test_journal_persists_terminal_result_until_ack(tmp_path: Path) -> None:
     journal = ExecutionState(tmp_path, 3)
-    assignment = _assignment()
+    assignment = assignment_args()
     journal.record_received(assignment)
     assert "push-secret" not in journal_json(journal)
     journal.record_started()
-    terminal = Succeeded(
+    terminal = execution_rpc.Succeeded(
         job_id=assignment.job_id,
         assignment_token=assignment.assignment_token,
-        result=CodingResult(session_id="session-1", last_message="done", exit_code=0),
+        result=execution_rpc.CodingResult(session_id="session-1", last_message="done", exit_code=0),
     )
     journal.record_terminal(terminal)
 
@@ -81,7 +45,7 @@ def test_journal_persists_terminal_result_until_ack(tmp_path: Path) -> None:
 
 def test_scan_rejects_incomplete_allocation_evidence(tmp_path: Path) -> None:
     journal = ExecutionState(tmp_path, 3)
-    journal.record_received(_assignment())
+    journal.record_received(assignment_args())
     journal.record_started()
     journal.bind_workspace(WorkspaceBinding(repository="owner/repo", workspace="a" * 32, generation=1, flow_id=3))
     # A surviving bound flag must not recover without workspace identity.
@@ -94,14 +58,14 @@ def test_scan_rejects_incomplete_allocation_evidence(tmp_path: Path) -> None:
 def test_flow_records_preserve_previous_evidence_and_recover_current(tmp_path: Path) -> None:
     # Restart enumerates each Flow explicitly, regardless of job ordering.
     journal = ExecutionState(tmp_path, 3)
-    journal.record_received(_assignment())
+    journal.record_received(assignment_args())
     journal.record_started()
     journal.complete(RuntimeError("first result"))
     journal.acknowledge(5, JobState.FAILED)
     first, original = journal, journal_json(journal)
 
     journal = ExecutionState(tmp_path, 4)
-    journal.record_received(_assignment(job_id=4, flow_id=4))
+    journal.record_received(assignment_args(job_id=4, flow_id=4))
     journal.record_started()
     journal.complete(RuntimeError("second result"))
     journal.acknowledge(4, JobState.FAILED)
@@ -124,20 +88,20 @@ def test_flow_records_preserve_previous_evidence_and_recover_current(tmp_path: P
 @pytest.mark.parametrize("flow_id", [3, 4])
 def test_pending_journal_cannot_be_replaced(tmp_path: Path, phase: str, flow_id: int) -> None:
     journal = ExecutionState(tmp_path, 3)
-    record = journal.record_received(_assignment())
+    record = journal.record_received(assignment_args())
     if phase != "received":
         record = journal.record_started()
     if phase == "terminal":
         journal.complete(RuntimeError("result awaiting ACK"))
     elif phase == "stopped":
         assert record.execution_nonce is not None
-        journal.record_stopped(ExecutionStopped(
+        journal.record_stopped(execution_rpc.ExecutionStopped(
             request_id="stop-1", job_id=5, flow_id=3, assignment_token="assignment-1",
             execution_nonce=record.execution_nonce,
         ))
     before = journal_json(journal)
     with pytest.raises(ExecutionStateError, match="unacknowledged" if flow_id == 3 else "Flow"):
-        journal.record_received(_assignment(job_id=6, flow_id=flow_id))
+        journal.record_received(assignment_args(job_id=6, flow_id=flow_id))
     assert journal_json(journal) == before
 
 
@@ -149,7 +113,7 @@ def test_interrupted_flow_write_does_not_change_other_flow(
 
     journal = ExecutionState(tmp_path, 3)
     if has_previous:
-        journal.record_received(_assignment())
+        journal.record_received(assignment_args())
         journal.record_started()
         journal.complete(RuntimeError("previous result"))
         journal.acknowledge(5, JobState.FAILED)
@@ -161,13 +125,13 @@ def test_interrupted_flow_write_does_not_change_other_flow(
 
     monkeypatch.setattr(execution, "save_execution", fail_write)
     with pytest.raises(OSError, match="journal write interrupted"):
-        ExecutionState(tmp_path, 4).record_received(_assignment(job_id=6, flow_id=4))
+        ExecutionState(tmp_path, 4).record_received(assignment_args(job_id=6, flow_id=4))
     restarted = ExecutionState(tmp_path, 3)
     recovery = restarted.recovery(executor_active=False)
     assert (recovery.job_id if recovery else None) == (5 if has_previous else None)
     monkeypatch.setattr(execution, "save_execution", write)
     restarted = ExecutionState(tmp_path, 4)
-    restarted.record_received(_assignment(job_id=6, flow_id=4))
+    restarted.record_received(assignment_args(job_id=6, flow_id=4))
     restarted.record_started()
     recovery = ExecutionState(tmp_path, 4).recovery(executor_active=False)
     assert recovery is not None and recovery.job_id == 6
@@ -179,13 +143,13 @@ async def test_owner_reuses_tool_future_and_matches_original_item(tmp_path: Path
     executor = Mock(spec=WorkerExecutor)
     blocked = asyncio.Event()
 
-    async def execute(*args: object, **kwargs: object) -> ExecutionResult:
+    async def execute(*args: object, **kwargs: object) -> execution_rpc.ExecutionResult:
         await blocked.wait()
-        return CodingResult(session_id="s", last_message="done", exit_code=0)
+        return execution_rpc.CodingResult(session_id="s", last_message="done", exit_code=0)
 
     executor.execute.side_effect = execute
     owner = WorkerExecution(worker_id="worker", executor=executor, state=state)
-    owner.receive(_assignment())
+    owner.receive(assignment_args())
     owner.start()
     outcome = VcsOutcome(backend=VcsKind.GIT, branch="flow/3", commit_sha="abc", remote_sha="abc")
     first = asyncio.create_task(
@@ -196,7 +160,7 @@ async def test_owner_reuses_tool_future_and_matches_original_item(tmp_path: Path
         pending = await asyncio.wait_for(owner.next_tool_call(), 1)
         assert UUID(hex=pending.request.message_id).version == 4
         assert pending.request.reply_to is None
-        owner.resume(RecoveryDecision(action="resume", job_id=5, assignment_token="assignment-1"))
+        owner.resume(execution_rpc.RecoveryDecision(action="resume", job_id=5, assignment_token="assignment-1"))
         assert await owner.next_tool_call() is pending
         receipt = PreparedDelivery(head_sha="abc", delivery_version=1)
         response = FlowToolResponse(
@@ -258,7 +222,7 @@ async def test_registration_result_is_withheld_during_stop_and_shutdown(tmp_path
 
     executor.execute.side_effect = execute
     owner = WorkerExecution(worker_id="worker", executor=executor, state=state)
-    owner.receive(_assignment())
+    owner.receive(assignment_args())
     owner.start()
     await asyncio.wait_for(entered.wait(), 1)
     fence = StopFence(request_id="stop", flow_id=3, job_id=5, assignment_token="assignment-1")
@@ -273,7 +237,7 @@ async def test_registration_result_is_withheld_during_stop_and_shutdown(tmp_path
         assert owner.result_for_registration() is None
         with pytest.raises(WorkerProtocolError, match="does not match"):
             owner.on_result_accepted(
-                ResultAcceptance(job_id=5, assignment_token="assignment-1", state="failed")
+                execution_rpc.ResultAcceptance(job_id=5, assignment_token="assignment-1", state="failed")
             )
         with pytest.raises(WorkerProtocolError, match="conflicts"):
             await owner.stop(fence.model_copy(update={"request_id": "other"}))
@@ -294,7 +258,7 @@ async def test_registration_result_is_withheld_during_stop_and_shutdown(tmp_path
         await asyncio.gather(observer, return_exceptions=True)
         await owner.shutdown()
     other = ExecutionState(tmp_path / "shutdown", 3)
-    other.record_received(_assignment())
+    other.record_received(assignment_args())
     other.record_started()
     other.complete(RuntimeError("finished"))
     shutting_down = WorkerExecution(worker_id="worker", executor=executor, state=other)

@@ -1,6 +1,26 @@
 # 当前版本部署与重启
 
-当前 serve 与 worker 使用[协议 v59](../../app/contracts/protocol/common.py#L13)。`flow.fork_flow` 成功时直接返回新 Flow 的 ID，Worker 通过 `WorkspaceInitResult.base_sha` 报告实际检出的提交。新 Flow 沿用起始分支，仅在已校验的回执含有 SHA 时固定提交。v59 恢复 `FlowCommandResult.flow_id`，仅在 fork 匹配多条消息时发送可选字段 `candidates`。MCP 对外格式不变。控制端和 Worker 需要一起升级。若运行过 v54 的预览版，先让已受理的 fork 完成再升级。此变更沿用现有推理 Job 存储，无需新增表。参见[有损 fork](../feature-walkthroughs/conversation.md#四从已有会话创建独立-flow)。
+## 检查 Worker 执行权限
+
+升级前检查各实例的 `worker.env`。省略 `AGENTFLOW_TRUSTED_HOST_EXECUTION` 时，旧版禁止执行，新版默认允许编码工具以 Worker 账号的权限执行命令。仅验证连接的实例应先设置 `AGENTFLOW_TRUSTED_HOST_EXECUTION=false`。执行任务的实例应先确认账号、容器或虚拟机已经隔离，且进程环境不含控制端凭据。新版忽略 `AGENTFLOW_EXECUTION_ISOLATION`，升级完成后可删除该项。
+
+## 导入原有 worker
+
+已有协议 v53 的部署从环境变量映射切换时，先备份原配置与数据库。在能访问同一 PostgreSQL 库的控制端环境保留原 `AGENTFLOW_WORKER_TOKENS`，用**新版** CLI 运行：
+
+```sh
+agentflow worker-import
+```
+
+命令创建登录表并导入原 ID 与 token 摘要，名称默认沿用原 ID。重复导入相同映射不会改动记录。若已有 ID 或 token 对应另一台机器，整批导入回滚。核对原映射后再试。仅在导入成功后切换控制端。新版服务只查库，移除旧环境变量不会撤销已导入的凭据。
+
+升级时保留原 ID、token 和目录。先升级控制端，再启动同版本的 worker，用 `agentflow workers` 核实原 ID 上线。新版 worker 需要握手响应头 `X-FlowTool-Worker-ID`，不能先连旧控制端。保留原工作区、任务绑定和 SQLite，不要为现有根目录重新签发 token。新安装直接[签发新身份](../deployment/README.md)。
+
+## 协议与数据库版本
+
+当前 serve 与 worker 使用[协议 v54](../../app/contracts/protocol/common.py#L13)，两端需一同升级。早期有损 fork 预览版也曾使用 v54，但消息格式不同。使用过预览版的部署请先让已受理的 fork 完成，再同时替换两端。
+
+[有损 fork](../feature-walkthroughs/conversation.md#四从已有会话创建独立-flow) 沿用源分支。Worker 通过 `WorkspaceInitResult.base_sha` 报告实际检出的提交，仅在已校验的回执含有 SHA 时固定新 Flow 的起点。命令成功时仍返回 `flow_id`，仅在 fork 匹配多条消息时返回 `candidates`。此功能沿用现有推理 Job 存储，无需新增表。
 
 从 v52 升级时请留意 v53 的变化。每轮 agent 操作统一为编码 Job，会话归档 Job 通过 `worker.flow_archived` 接收执行回执。升级前先结清旧回执并归档所有 Flow，再一起升级控制端与 worker。控制端启动时为 Attempt 添加等待输入标志、更新控制台视图，并把待发归档通知迁入 `session_archive` Job，保留目标 worker 和会话 ID。[统一编码轮次](../plan/unify-coding-turns.md)
 

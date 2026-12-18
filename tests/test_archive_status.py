@@ -1,5 +1,8 @@
+from unittest.mock import AsyncMock
+
 """Merge notifications recover independently of Worker cleanup and business archival."""
 
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 
 import httpx
@@ -20,15 +23,10 @@ from app.github.threads import list_review_threads
 from app.persistence.results import ResultStore
 from app.persistence.store import Store
 from app.plugins.hookspecs import hookimpl
+from tests import github as github_fakes
 from tests.flow_fixtures import sql_exec
-from tests.github import (
-    NATIVE_ISSUE_COMMENT,
-    NATIVE_ISSUE_FIND_COMMENT,
-    RecordingGitHub,
-    record_call,
-)
+from tests.github import github_settings as settings
 from tests.test_coordinator import coordinator
-from tests.test_github_client import settings
 from tests.test_merge import (
     merge_flow as merge_flow,  # noqa: PLC0414 - fixture re-export
 )
@@ -54,7 +52,7 @@ def test_direct_archive_notifies_only_real_pr_with_no_fake_issue_identity():
     assert "本次执行已归档" in comment.body and "工作区处置已确认" not in comment.body
 
 
-class ArchiveGitHub(RecordingGitHub):
+class ArchiveGitHub(github_fakes.RecordingGitHub):
     def __init__(self) -> None:
         super().__init__()
         self.targets: dict[int, set[str]] = {}
@@ -67,16 +65,16 @@ def archive_resources(recording_resources, monkeypatch):
     original_comment = Issue.comment
 
     async def fetch_labels(issue):
-        state = record_call(issue.repository, "fetch_labels", number=issue.number)
+        state = github_fakes.record_call(issue.repository, "fetch_labels", number=issue.number)
         return list(state.targets.setdefault(issue.number, {"flow", "Flow:In-Review", "user-label"}))
 
     async def add_label(issue, label):
-        state = record_call(issue.repository, "add_label", number=issue.number)
+        state = github_fakes.record_call(issue.repository, "add_label", number=issue.number)
         state.writes.append(("add", issue.number))
         state.targets[issue.number].update({label, "concurrent-user-label"})
 
     async def remove_label(issue, label):
-        state = record_call(issue.repository, "remove_label", number=issue.number)
+        state = github_fakes.record_call(issue.repository, "remove_label", number=issue.number)
         state.writes.append(("remove", issue.number))
         state.targets[issue.number] = {item for item in state.targets[issue.number]
                                      if item.casefold() != label.casefold()}
@@ -134,6 +132,7 @@ def archive_adapter(tmp_path, monkeypatch, transport, *, invalid_key=False):
                       cache_strategy=cache)
 
     monkeypatch.setattr("githubkit.GitHub", client)
+    monkeypatch.setattr("githubkit.core.anyio.sleep", AsyncMock())
     return GitHubApp(config), cache
 
 
@@ -412,11 +411,11 @@ async def test_archive_auth_failure_preserves_whether_comment_was_sent(
         due(store, job.id)
         # A failed lookup cannot clear evidence of the preceding uncertain write.
         monkeypatch.setattr(Issue, "find_comment", lambda issue, marker:
-            NATIVE_ISSUE_FIND_COMMENT(Issue(Repository(adapter.installation(issue.repository.installation.installation_id), issue.repository.full_name), issue.number), marker))
+            github_fakes.NATIVE_ISSUE_FIND_COMMENT(Issue(Repository(adapter.installation(issue.repository.installation.installation_id), issue.repository.full_name), issue.number), marker))
     else:
         # Credentials can expire between the marker lookup and the comment request.
         monkeypatch.setattr(Issue, "comment", lambda issue, body:
-            NATIVE_ISSUE_COMMENT(Issue(Repository(adapter.installation(issue.repository.installation.installation_id), issue.repository.full_name), issue.number), body))
+            github_fakes.NATIVE_ISSUE_COMMENT(Issue(Repository(adapter.installation(issue.repository.installation.installation_id), issue.repository.full_name), issue.number), body))
     with pytest.raises(ResultPending, match=("transient" if failure == "token_unavailable"
                                              else "authentication")):
         await subject.results.apply(job.id)
@@ -457,13 +456,9 @@ async def test_archive_keeps_dispatch_evidence_when_token_expires_after_post(sto
         cache._cache = None
         return httpx.Response(503, json={"message": "comment response unavailable"})
 
-    async def no_wait(*args):
-        pass
-
     adapter, cache = archive_adapter(tmp_path, monkeypatch, transport)
-    monkeypatch.setattr("githubkit.core.anyio.sleep", no_wait)
     monkeypatch.setattr(Issue, "comment", lambda issue, body:
-        NATIVE_ISSUE_COMMENT(Issue(Repository(adapter.installation(issue.repository.installation.installation_id), issue.repository.full_name), issue.number), body))
+        github_fakes.NATIVE_ISSUE_COMMENT(Issue(Repository(adapter.installation(issue.repository.installation.installation_id), issue.repository.full_name), issue.number), body))
     with pytest.raises(ResultPending):
         await subject.results.apply(job.id)
     effect = store.results.list_effects(job.id)[2]
@@ -482,11 +477,7 @@ async def test_archive_retry_policy_keeps_push_token_acquisition_retryable(tmp_p
         requests.append(request)
         return httpx.Response(503 if len(requests) == 1 else 201, json={"token": "test-token"})
 
-    async def no_wait(*args):
-        pass
-
     adapter, _ = archive_adapter(tmp_path, monkeypatch, transport)
-    monkeypatch.setattr("githubkit.core.anyio.sleep", no_wait)
     # Credential issuance precedes the worker assignment and has no effect-ledger retry.
     response = await adapter._client().arequest(
         "POST", "/app/installations/42/access_tokens", json={"repositories": ["repo"]},
@@ -510,11 +501,7 @@ async def test_preparation_discovery_defers_retries_to_its_durable_owner(tmp_pat
             "reviewThreads": {"nodes": [], "pageInfo": {"hasNextPage": False, "endCursor": None}},
         }}}})
 
-    async def no_wait(*args):
-        pass
-
     adapter, _ = archive_adapter(tmp_path, monkeypatch, transport)
-    monkeypatch.setattr("githubkit.core.anyio.sleep", no_wait)
     pr = PullRequest(Repository(adapter.installation(42), "owner/repo"), 17)
     with pytest.raises(GitHubError) as caught:
         await list_review_threads(pr)
@@ -547,11 +534,7 @@ async def test_add_label_retries_definition_read_but_not_write(tmp_path, monkeyp
         assert (request.method, request.url.path) == ("POST", write_path)
         return httpx.Response(503, json={"message": "write outcome unknown"})
 
-    async def no_wait(*args):
-        pass
-
     adapter, _ = archive_adapter(tmp_path, monkeypatch, transport)
-    monkeypatch.setattr("githubkit.core.anyio.sleep", no_wait)
     # A transient definition lookup is safe to repeat; the subsequent write may have committed.
     with pytest.raises(GitHubError) as failure:
         await Issue(Repository(adapter.installation(42), "owner/repo"), 17).add_label("flow:done")
@@ -576,7 +559,7 @@ async def test_archive_rate_limit_waits_until_reset_without_retry_after(store, t
 
     adapter, _ = archive_adapter(tmp_path, monkeypatch, transport)
     monkeypatch.setattr(Issue, "comment", lambda issue, body:
-        NATIVE_ISSUE_COMMENT(Issue(Repository(adapter.installation(issue.repository.installation.installation_id), issue.repository.full_name), issue.number), body))
+        github_fakes.NATIVE_ISSUE_COMMENT(Issue(Repository(adapter.installation(issue.repository.installation.installation_id), issue.repository.full_name), issue.number), body))
     with pytest.raises(ResultPending):
         await subject.results.apply(job.id)
     effect = store.results.list_effects(job.id)[2]
@@ -647,13 +630,10 @@ async def test_restart_recovers_comment_before_receipt(store, monkeypatch, archi
     assert len(github.notifications) == 1
 
     # Use a new connection pool, then replay the same inbox just as serve startup does.
-    reopened = Store(store.database_url)
-    try:
+    with closing(Store(store.database_url)) as reopened:
         reopened.results.recover_claims()
         restarted = coordinator(reopened, github)
         assert await restarted.results.apply(job.id) is JobState.DONE
-    finally:
-        reopened.close()
     assert len(github.notifications) == 2
     assert store.jobs.get_job(job.id).result_applied_at is not None
     settle_cleanup(store)

@@ -80,6 +80,7 @@ class UpdateSkillRepositoryRequest(ConsoleModel):
 
 
 class WorkerAgentSetting(ConsoleModel):
+    name: str
     worker_id: str
     coding_agent: CodingBackend
     allowed_coding_agents: list[CodingBackend]

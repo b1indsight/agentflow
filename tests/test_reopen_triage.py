@@ -1,5 +1,6 @@
 """A reopened historical PR cannot authorize work from its archived review backlog."""
 
+from contextlib import closing
 from datetime import timedelta
 
 import pytest
@@ -14,7 +15,6 @@ from tests.test_pr_lifecycle import GitHub, check
 from tests.test_pr_lifecycle import lifecycle_flow as lifecycle_flow  # noqa: PLC0414
 from tests.test_pr_lifecycle import lifecycle_resources as lifecycle_resources  # noqa: PLC0414
 from tests.test_review_batches import batch_for, feedback, ingest, settle
-from tests.test_review_batches import review_flow as review_flow  # noqa: PLC0414
 
 
 @pytest.mark.parametrize("outcome", [BatchState.COMPLETED, BatchState.WAITING])
@@ -43,13 +43,10 @@ async def test_reopen_retained_signals_stay_retired_across_batches_and_restart(
     assert archived is not None and archived.metadata["archive_reason"] == "abandoned"
     assert settle(store) == []
 
-    restarted = Store(store.database_url, clock=lambda: clock.now)
-    try:
+    with closing(Store(store.database_url, clock=lambda: clock.now)) as restarted:
         assert settle(restarted) == []
         assert restarted.jobs.list_jobs(flow.id) == []
         assert ActivityStore(restarted.database).archived(flow.id, flow.current_attempt_id) == archived
-    finally:
-        restarted.close()
 
 
 @pytest.mark.parametrize("new_kind", ["new_review", "edited_version"])

@@ -8,7 +8,8 @@ import pytest
 
 from app.controler.reconciliation.feedback import FeedbackReconciler
 from app.github import GitHubApp, GitHubError, GitHubErrorKind, Issue, PullRequest, Repository
-from tests.test_github_client import AsyncEndpoint, install_client, settings
+from tests.github import AsyncEndpoint, install_client
+from tests.github import github_settings as settings
 
 
 def adapter(tmp_path, monkeypatch, client):

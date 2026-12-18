@@ -7,17 +7,8 @@ import pytest
 from pydantic import SecretStr
 
 from app.contracts.conversation import HistoryPage
+from app.contracts.protocol import execution
 from app.contracts.protocol.common import call_header
-from app.contracts.protocol.execution import (
-    AcceptResultRequest,
-    AssignmentArguments,
-    CodingResult,
-    ExecuteResult,
-    ExecutionResult,
-    ExecutionTask,
-    RecoveryDecision,
-    Started,
-)
 from app.contracts.protocol.messages import Heartbeat, Register, parse_worker_message
 from app.contracts.protocol.queries import ConversationQuery, ConversationResult, HistoryArguments
 from app.contracts.protocol.tools import FlowToolRequest
@@ -28,16 +19,9 @@ from app.worker.execution.lifecycle import WorkerExecution
 from app.worker.execution.mcp import FlowToolCaller, WorkerMCP
 from app.worker.state.execution import ExecutionState, ExecutionStateError
 from app.worker.workspace.vcs import VcsExecutionContext, VcsOutcome
+from tests import wire
 from tests.fakes import QueueConnection, ScriptedConnection, StubExecutor
 from tests.test_conversation_history import SESSION
-from tests.test_worker_session import _assignment
-from tests.wire import (
-    accepted_message,
-    assignment_message,
-    registered,
-    server_message,
-    tool_response_message,
-)
 from tests.worker_fixtures import managed_tasks, run_worker, worker_runtime
 from tests.worker_storage import journal_json
 
@@ -45,49 +29,53 @@ DELIVERY = PreparedDelivery(head_sha="abc", delivery_version=1)
 OUTCOME = VcsOutcome(backend=VcsKind.GIT, branch="flow/3", commit_sha="abc", remote_sha="abc")
 
 
-def _recording_executor() -> StubExecutor:
-    return StubExecutor(expect_repo="owner/repo")
+@pytest.fixture
+def journal(tmp_path):
+    return ExecutionState(tmp_path, 3)
+
+
+@pytest.fixture
+def owner(journal):
+    owner = WorkerExecution(worker_id="w", executor=StubExecutor(expect_repo="owner/repo"), state=journal)
+    journal.record_received(wire.assignment_args())
+    journal.record_started()
+    journal.complete(execution.CodingResult(session_id="session", last_message="done", exit_code=0))
+    journal.acknowledge(5, JobState.DONE)
+    return owner
 
 
 async def _call_open_pr(
-    _task: ExecutionTask, _secret=None, tool_caller: FlowToolCaller | None = None
-) -> ExecutionResult:
+    _task: execution.ExecutionTask, _secret=None, tool_caller: FlowToolCaller | None = None
+) -> execution.ExecutionResult:
     assert tool_caller is not None
     result = await tool_caller.call_tool(
         "flow.open_pr", {"title": "Implement", "body": "Done"}, vcs_outcome=OUTCOME
     )
     assert result == DELIVERY
-    return CodingResult(session_id="session-1", last_message="done", exit_code=0)
+    return execution.CodingResult(session_id="session-1", last_message="done", exit_code=0)
 
 
 def _tool_executor() -> StubExecutor:
     return StubExecutor(_call_open_pr)
 
 
-def _broken_heartbeat_connection(assignment: AssignmentArguments) -> ScriptedConnection:
+def _broken_heartbeat_connection(assignment: execution.AssignmentArguments) -> ScriptedConnection:
     def on_send(_conn: ScriptedConnection, _raw: str, message) -> None:
         if isinstance(message, Heartbeat):
             raise ConnectionError("connection lost")
 
     return ScriptedConnection(
         assignment,
-        incoming=[registered(interval=0.01), assignment_message(assignment)],
+        incoming=[wire.registered(interval=0.01), wire.assignment_message(assignment)],
         hold=True,
         on_send=on_send,
     )
 
 
-async def test_stop_during_dial_never_registers_or_borrows_execution(tmp_path, monkeypatch):
+async def test_stop_during_dial_skips_registration(owner, monkeypatch):
     # stop() may run while connect.__aenter__ is still waiting for the server.
     dialing, release = asyncio.Event(), asyncio.Event()
     connection = ScriptedConnection()
-    owner = WorkerExecution(
-        worker_id="w", executor=_recording_executor(), state=ExecutionState(tmp_path, 3)
-    )
-    owner.state.record_received(_assignment())
-    owner.state.record_started()
-    owner.state.complete(CodingResult(session_id="session", last_message="done", exit_code=0))
-    owner.state.acknowledge(5, JobState.DONE)
     recovery = Mock(wraps=owner.recovery)
     result = Mock(wraps=owner.result_for_registration)
     monkeypatch.setattr(owner, "recovery", recovery)
@@ -112,21 +100,12 @@ async def test_stop_during_dial_never_registers_or_borrows_execution(tmp_path, m
     assert owner.state.load().acknowledged
 
 
-async def test_overlapping_connection_cannot_borrow_owner_or_change_online_state(
-    tmp_path, monkeypatch
-):
+async def test_rejected_connection_preserves_owner_and_readiness(owner, monkeypatch):
     # A rejected second socket must not reset the first connection's readiness.
-    owner = WorkerExecution(
-        worker_id="w", executor=_recording_executor(), state=ExecutionState(tmp_path, 3)
-    )
-    owner.state.record_received(_assignment())
-    owner.state.record_started()
-    owner.state.complete(CodingResult(session_id="session", last_message="done", exit_code=0))
-    owner.state.acknowledge(5, JobState.DONE)
     recovery = Mock(side_effect=[None, AssertionError("second connection borrowed owner")])
     monkeypatch.setattr(owner, "recovery", recovery)
     client = await worker_runtime(worker_token="test", execution=owner)
-    idle = ScriptedConnection(incoming=[registered()], hold=True)
+    idle = ScriptedConnection(incoming=[wire.registered()], hold=True)
     async with managed_tasks(run_worker(client, idle)):
         async with asyncio.timeout(1):
             while not client._connected:
@@ -142,51 +121,49 @@ async def test_overlapping_connection_cannot_borrow_owner_or_change_online_state
 
 @pytest.mark.parametrize("failure", ["send", "cancel", "journal"])
 async def test_assignment_never_launches_before_started_is_sent_and_persisted(
-    tmp_path, monkeypatch, failure
+    journal, monkeypatch, failure
 ):
     # A disconnected Started send or failed journal write must not start untracked work.
-    state = ExecutionState(tmp_path, 3)
-    executor = _recording_executor()
-    owner = WorkerExecution(worker_id="worker-1", executor=executor, state=state)
+    executor = StubExecutor(expect_repo="owner/repo")
+    owner = WorkerExecution(worker_id="worker-1", executor=executor, state=journal)
     client = await worker_runtime(worker_token="test", execution=owner)
-    work = _assignment(workspace=client.workspaces.inventory()[1].workspace)
+    work = wire.assignment_args(workspace=client.workspaces.inventory()[1].workspace)
 
     def on_send(_conn: ScriptedConnection, _raw: str, message) -> None:
-        if any(isinstance(item, Started) for item in message.payload):
-            assert state.load().state == "received"
+        if any(isinstance(item, execution.Started) for item in message.payload):
+            assert journal.load().state == "received"
             if failure == "send":
                 raise ConnectionError("send failed")
             if failure == "cancel":
                 raise asyncio.CancelledError
 
     connection = ScriptedConnection(work, on_send=on_send)
-    orig_record_started = state.record_started
+    orig_record_started = journal.record_started
 
     def record_started():
-        assert any(isinstance(item, Started) for item in connection.sent_items())
+        assert any(isinstance(item, execution.Started) for item in connection.sent_items())
         if failure == "journal":
             raise OSError("journal unavailable")
         return orig_record_started()
 
-    monkeypatch.setattr(state, "record_started", record_started)
+    monkeypatch.setattr(journal, "record_started", record_started)
     owner.receive(work)
     error = asyncio.CancelledError if failure == "cancel" else OSError
     with pytest.raises(error):
         await run_worker(client, connection)
     await owner.shutdown()
-    assert state.load().state == "received"
+    assert journal.load().state == "received"
     assert executor.invocations == 0
 
 
 @pytest.mark.parametrize("journal_unavailable", [False, True])
 async def test_completion_between_register_and_resume_is_persisted_without_reexecution(
-    tmp_path, monkeypatch, journal_unavailable
+    journal, monkeypatch, journal_unavailable
 ):
     # A live task can finish between Register and resume, even failing its first journal write.
     finish, collected = asyncio.Event(), asyncio.Event()
     blocked = journal_unavailable
-    state = ExecutionState(tmp_path, 3)
-    orig_record_terminal = state.record_terminal
+    orig_record_terminal = journal.record_terminal
 
     def record_terminal(terminal):
         collected.set()
@@ -194,15 +171,15 @@ async def test_completion_between_register_and_resume_is_persisted_without_reexe
             raise OSError("journal unavailable")
         return orig_record_terminal(terminal)
 
-    monkeypatch.setattr(state, "record_terminal", record_terminal)
+    monkeypatch.setattr(journal, "record_terminal", record_terminal)
 
     async def execute(_task, _secret, _tool_caller):
         await finish.wait()
-        return CodingResult(session_id="session-1", last_message="push-secret", exit_code=0)
+        return execution.CodingResult(session_id="session-1", last_message="push-secret", exit_code=0)
 
     executor = StubExecutor(execute, expect_repo="owner/repo")
-    owner = WorkerExecution(worker_id="worker-1", executor=executor, state=state)
-    assignment = _assignment()
+    owner = WorkerExecution(worker_id="worker-1", executor=executor, state=journal)
+    assignment = wire.assignment_args()
     owner.receive(assignment)
     owner.start()
     assert owner.lease() is assignment
@@ -217,23 +194,23 @@ async def test_completion_between_register_and_resume_is_persisted_without_reexe
             finish.set()
             await collected.wait()
         for item in message.payload:
-            if isinstance(item, ExecuteResult):
+            if isinstance(item, execution.ExecuteResult):
                 terminal = item.terminal()
-                assert isinstance(item.result, CodingResult)
+                assert isinstance(item.result, execution.CodingResult)
                 assert item.result.last_message == "[REDACTED]"
-                assert state.load().terminal == terminal == await owner.wait_terminal()
+                assert journal.load().terminal == terminal == await owner.wait_terminal()
                 assert owner.result_for_registration() == terminal
-                assert state.assignment is assignment and owner.lease() is None
-                assert not state.load().acknowledged
+                assert journal.assignment is assignment and owner.lease() is None
+                assert not journal.load().acknowledged
 
     async def script(conn: ScriptedConnection):
-        before = journal_json(state)
+        before = journal_json(journal)
         with pytest.raises(ExecutionStateError, match="does not match"):
-            owner.resume(RecoveryDecision(action="resume", job_id=5, assignment_token="other"))
-        assert journal_json(state) == before
-        yield registered(
+            owner.resume(execution.RecoveryDecision(action="resume", job_id=5, assignment_token="other"))
+        assert journal_json(journal) == before
+        yield wire.registered(
             "epoch-2",
-            recovery=RecoveryDecision(action="resume", job_id=5, assignment_token="assignment-1"),
+            recovery=execution.RecoveryDecision(action="resume", job_id=5, assignment_token="assignment-1"),
         )
         await conn.result_ready.wait()
         yield conn.accept_result()
@@ -248,18 +225,18 @@ async def test_completion_between_register_and_resume_is_persisted_without_reexe
             with pytest.raises(OSError, match="journal unavailable"):
                 await reconnect()
             assert owner.lease() is None
-            assert state.load().state == "started"
+            assert journal.load().state == "started"
             blocked = False
         with pytest.raises(ConnectionError, match="script complete"):
             await reconnect()
         assert executor.invocations == 1
-        assert state.load().acknowledged and state.load().terminal is not None
-        assert state.assignment is None and owner.lease() is None
+        assert journal.load().acknowledged and journal.load().terminal is not None
+        assert journal.assignment is None and owner.lease() is None
         assert owner.result_for_registration() is None
         recovery = owner.recovery()
         assert recovery is not None and recovery.state == "succeeded" and not recovery.executor_active
-        assert recovery.result_digest == state.load().result_digest
-        assert "push-secret" not in journal_json(state)
+        assert recovery.result_digest == journal.load().result_digest
+        assert "push-secret" not in journal_json(journal)
     finally:
         finish.set()
         blocked = False
@@ -268,32 +245,31 @@ async def test_completion_between_register_and_resume_is_persisted_without_reexe
 
 @pytest.mark.parametrize("fails", [False, True])
 async def test_worker_redacts_echoed_push_capability_before_journal_and_wire(
-    tmp_path, monkeypatch, fails
+    journal, monkeypatch, fails
 ):
-    state = ExecutionState(tmp_path, 3)
-    orig_record_terminal = state.record_terminal
+    orig_record_terminal = journal.record_terminal
 
     def record_terminal(terminal):
         assert "push-secret" not in terminal.model_dump_json()
         assert "rotated-secret" not in terminal.model_dump_json()
         return orig_record_terminal(terminal)
 
-    monkeypatch.setattr(state, "record_terminal", record_terminal)
+    monkeypatch.setattr(journal, "record_terminal", record_terminal)
 
     async def execute(_task, _secret, _tool_caller):
-        state.push_tokens.add(SecretStr("rotated-secret"))
+        journal.push_tokens.add(SecretStr("rotated-secret"))
         message = "command echoed push-secret and rotated-secret"
         if fails:
             raise RuntimeError(message)
-        return CodingResult(session_id="session", last_message=message, exit_code=0)
+        return execution.CodingResult(session_id="session", last_message=message, exit_code=0)
 
-    owner = WorkerExecution(worker_id="worker-1", executor=StubExecutor(execute), state=state)
+    owner = WorkerExecution(worker_id="worker-1", executor=StubExecutor(execute), state=journal)
     client = await worker_runtime(worker_token="worker-secret", execution=owner)
-    connection = ScriptedConnection(_assignment(workspace=client.workspaces.inventory()[1].workspace))
+    connection = ScriptedConnection(wire.assignment_args(workspace=client.workspaces.inventory()[1].workspace))
     owner.receive(connection.work)
     with pytest.raises(ConnectionError, match="script complete"):
         await run_worker(client, connection)
-    terminals = [item for item in connection.sent_items() if isinstance(item, ExecuteResult)]
+    terminals = [item for item in connection.sent_items() if isinstance(item, execution.ExecuteResult)]
     assert len(terminals) == 1
     terminal = terminals[0]
     assert (terminal.error is not None) == fails
@@ -301,18 +277,16 @@ async def test_worker_redacts_echoed_push_capability_before_journal_and_wire(
     assert "[REDACTED]" in terminal.model_dump_json()
 
 
-@pytest.mark.asyncio
 async def test_replacing_connection_preserves_running_executor_and_renews_lease(
-    tmp_path, monkeypatch
+    journal, monkeypatch
 ) -> None:
     # Join Runtime's connection driver, not just one Session; execution outlives either.
     executor = StubExecutor(block_forever=True)
-    session = ExecutionState(tmp_path, 3)
     owner = WorkerExecution(
-        worker_id="worker-1", executor=Mock(spec=WorkerExecutor, wraps=executor), state=session,
+        worker_id="worker-1", executor=Mock(spec=WorkerExecutor, wraps=executor), state=journal,
     )
     client = await worker_runtime(worker_token="worker-secret", execution=owner)
-    assignment = _assignment(workspace=client.workspaces.inventory()[1].workspace)
+    assignment = wire.assignment_args(workspace=client.workspaces.inventory()[1].workspace)
     owner.receive(assignment)
     disconnected = asyncio.Event()
 
@@ -340,10 +314,10 @@ async def test_replacing_connection_preserves_running_executor_and_renews_lease(
 
         resumed_conn = ScriptedConnection(
             incoming=[
-                registered(
+                wire.registered(
                     "epoch-2",
                     interval=0.01,
-                    recovery=RecoveryDecision(
+                    recovery=execution.RecoveryDecision(
                         action="resume", job_id=5, assignment_token="assignment-1"
                     ),
                 )
@@ -361,15 +335,13 @@ async def test_replacing_connection_preserves_running_executor_and_renews_lease(
     assert executor.cancelled.is_set() is True
 
 
-@pytest.mark.asyncio
-async def test_heartbeat_failure_interrupts_waiting_for_tool_reply(tmp_path) -> None:
+async def test_heartbeat_failure_interrupts_waiting_for_tool_reply(journal) -> None:
     # A stalled control-side tool reply must not prevent a failed heartbeat from reconnecting.
-    state = ExecutionState(tmp_path, 3)
     owner = WorkerExecution(
-        worker_id="worker-1", executor=Mock(spec=WorkerExecutor, wraps=_tool_executor()), state=state
+        worker_id="worker-1", executor=Mock(spec=WorkerExecutor, wraps=_tool_executor()), state=journal
     )
     client = await worker_runtime(worker_token="worker-secret", execution=owner)
-    assignment = _assignment(workspace=client.workspaces.inventory()[1].workspace)
+    assignment = wire.assignment_args(workspace=client.workspaces.inventory()[1].workspace)
     owner.receive(assignment)
     connection = _broken_heartbeat_connection(assignment)
     try:
@@ -385,7 +357,7 @@ async def test_heartbeat_failure_interrupts_waiting_for_tool_reply(tmp_path) -> 
 
 @pytest.mark.parametrize("finish_before_reconnect", [False, True])
 async def test_cancelled_disconnected_tool_does_not_leak_into_resumed_or_next_assignment(
-    tmp_path, monkeypatch, finish_before_reconnect
+    journal, monkeypatch, finish_before_reconnect
 ):
     # MCP can cancel a requeued tool during a disconnect. The live executor may
     # resume, or its terminal may replay before another assignment uses the socket.
@@ -405,28 +377,27 @@ async def test_cancelled_disconnected_tool_does_not_leak_into_resumed_or_next_as
                 await asyncio.gather(call, return_exceptions=True)
                 cancelled.set()
             if finish_before_reconnect:
-                return CodingResult(session_id="session-1", last_message="timed out", exit_code=124)
+                return execution.CodingResult(session_id="session-1", last_message="timed out", exit_code=124)
         return await _call_open_pr(task, secret, tool_caller)
 
-    state = ExecutionState(tmp_path, 3)
-    orig_record_received = state.record_received
+    orig_record_received = journal.record_received
 
     def record_received(work):
         if work.job_id == 6:
             # Continuous reading may prefetch the next ExecuteRequest; application still waits for ACK.
-            assert state.assignment is None and state.load().acknowledged
+            assert journal.assignment is None and journal.load().acknowledged
         return orig_record_received(work)
 
-    monkeypatch.setattr(state, "record_received", record_received)
-    owner = WorkerExecution(worker_id="worker-1", executor=StubExecutor(execute), state=state)
+    monkeypatch.setattr(journal, "record_received", record_received)
+    owner = WorkerExecution(worker_id="worker-1", executor=StubExecutor(execute), state=journal)
     client = await worker_runtime(worker_token="test", execution=owner)
-    assignment = _assignment(workspace=client.workspaces.inventory()[1].workspace)
+    assignment = wire.assignment_args(workspace=client.workspaces.inventory()[1].workspace)
     following = assignment.model_copy(update={"job_id": 6, "assignment_token": "next-token"})
     owner.receive(assignment)
 
     async def disconnect_script(conn: ScriptedConnection):
-        yield registered("epoch-1")
-        yield assignment_message(assignment, "epoch-1")
+        yield wire.registered("epoch-1")
+        yield wire.assignment_message(assignment, "epoch-1")
         await conn.tool_ready.wait()
         yield ConnectionError("controller stopped")
 
@@ -435,23 +406,23 @@ async def test_cancelled_disconnected_tool_does_not_leak_into_resumed_or_next_as
         if isinstance(message, Register):
             return
         for item in message.payload:
-            if isinstance(item, Started) and item.arguments.job_id == 6:
-                assert state.assignment is not None and state.assignment.job_id == 6
-                assert state.load().state == "received"
+            if isinstance(item, execution.Started) and item.arguments.job_id == 6:
+                assert journal.assignment is not None and journal.assignment.job_id == 6
+                assert journal.load().state == "received"
             if isinstance(item, FlowToolRequest):
                 assert item.arguments.call_id != "retired"
                 assert message.connection_epoch == "epoch-2"
-                conn.enqueue(tool_response_message(item, DELIVERY, epoch="epoch-2"))
-            elif isinstance(item, AcceptResultRequest):
-                conn.enqueue(accepted_message(item, "epoch-2"))
+                conn.enqueue(wire.tool_response_message(item, DELIVERY, epoch="epoch-2"))
+            elif isinstance(item, execution.AcceptResultRequest):
+                conn.enqueue(wire.accepted_message(item, "epoch-2"))
                 conn.enqueue(
-                    assignment_message(following, "epoch-2")
+                    wire.assignment_message(following, "epoch-2")
                     if item.arguments.job_id == 5
                     else ConnectionError("script complete")
                 )
                 if item.arguments.job_id == 5:
                     # A duplicate old ACK can arrive after the next job replaced this journal.
-                    conn.enqueue(accepted_message(item, "epoch-2"))
+                    conn.enqueue(wire.accepted_message(item, "epoch-2"))
 
     try:
         with pytest.raises(ConnectionError, match="controller stopped"):
@@ -466,9 +437,9 @@ async def test_cancelled_disconnected_tool_does_not_leak_into_resumed_or_next_as
             epoch="epoch-2",
             use_queue=True,
             incoming=[
-                registered(
+                wire.registered(
                     "epoch-2",
-                    recovery=RecoveryDecision(
+                    recovery=execution.RecoveryDecision(
                         action="replay" if finish_before_reconnect else "resume",
                         job_id=5,
                         assignment_token="assignment-1",
@@ -484,35 +455,34 @@ async def test_cancelled_disconnected_tool_does_not_leak_into_resumed_or_next_as
             [6] if finish_before_reconnect else [5, 6]
         )
         assert len(invocations) == 2
-        assert state.load().job_id == 6 and state.load().acknowledged
-        assert state.assignment is None
+        assert journal.load().job_id == 6 and journal.load().acknowledged
+        assert journal.assignment is None
     finally:
         cancel_tool.set()
         await owner.shutdown()
 
 
 @pytest.mark.parametrize("sent_before_disconnect", [False, True])
-async def test_reconnection_replays_original_tool_call(tmp_path, sent_before_disconnect):
+async def test_reconnection_replays_original_tool_call(journal, sent_before_disconnect):
     # Both a ready-but-unsent call and a lost reply retain their caller across connections.
-    assignment = _assignment()
-    session = ExecutionState(tmp_path, 3)
-    owner = WorkerExecution(worker_id="worker-1", executor=_tool_executor(), state=session)
+    assignment = wire.assignment_args()
+    owner = WorkerExecution(worker_id="worker-1", executor=_tool_executor(), state=journal)
     owner.receive(assignment)
     owner.start()
     client = await worker_runtime(worker_token="test", execution=owner)
     pending = await asyncio.wait_for(owner.next_tool_call(), 1)
-    recovery = RecoveryDecision(
+    recovery = execution.RecoveryDecision(
         action="resume", job_id=assignment.job_id, assignment_token=assignment.assignment_token
     )
 
     async def disconnect_script(conn: ScriptedConnection):
-        yield registered("epoch-1", recovery=recovery)
+        yield wire.registered("epoch-1", recovery=recovery)
         if sent_before_disconnect:
             await conn.tool_ready.wait()
         yield ConnectionError("controller stopped")
 
     async def recover_script(conn: ScriptedConnection):
-        yield registered("epoch-2", recovery=recovery)
+        yield wire.registered("epoch-2", recovery=recovery)
         await conn.tool_ready.wait()
         assert len(conn.tool_requests) == 1
         yield conn.tool_response(DELIVERY)
@@ -536,18 +506,17 @@ async def test_reconnection_replays_original_tool_call(tmp_path, sent_before_dis
             if parse_worker_message(raw).payload
         )
         assert pending.future.result() == DELIVERY
-        assert session.load().acknowledged
+        assert journal.load().acknowledged
     finally:
         await owner.shutdown()
 
 
 @pytest.mark.parametrize("fails", [False, True])
 async def test_completed_disconnected_executor_is_journaled_before_recovery(
-    tmp_path, monkeypatch, fails
+    journal, monkeypatch, fails
 ):
     # No communication object exists when execution finishes. Reading the journal must suffice.
     written = asyncio.Event()
-    journal = ExecutionState(tmp_path, 3)
     orig_record_terminal = journal.record_terminal
 
     def record_terminal(terminal):
@@ -559,10 +528,10 @@ async def test_completed_disconnected_executor_is_journaled_before_recovery(
     executor = (
         StubExecutor(error=RuntimeError("push-secret was echoed"))
         if fails
-        else StubExecutor(result=CodingResult(session_id="session", last_message="push-secret", exit_code=0))
+        else StubExecutor(result=execution.CodingResult(session_id="session", last_message="push-secret", exit_code=0))
     )
     owner = WorkerExecution(worker_id="worker-a", executor=executor, state=journal)
-    owner.receive(_assignment())
+    owner.receive(wire.assignment_args())
     owner.start()
     await asyncio.wait_for(written.wait(), 1)
     assert journal.load().terminal is not None
@@ -577,7 +546,7 @@ async def test_completed_disconnected_executor_is_journaled_before_recovery(
 
 @pytest.mark.parametrize("subsequent_call", [False, True])
 async def test_tool_cancelled_after_borrow_is_not_sent_or_blocking_completion(
-    tmp_path, monkeypatch, subsequent_call
+    journal, monkeypatch, subsequent_call
 ):
     # MCP may cancel after the queue observer returns, before the socket driver resumes sending.
     caller = None
@@ -591,11 +560,10 @@ async def test_tool_cancelled_after_borrow_is_not_sent_or_blocking_completion(
             await caller
         if subsequent_call:
             return await _call_open_pr(task, secret, tool_caller)
-        return CodingResult(session_id="session-1", last_message="done", exit_code=0)
+        return execution.CodingResult(session_id="session-1", last_message="done", exit_code=0)
 
-    state = ExecutionState(tmp_path, 3)
     owner = WorkerExecution(
-        worker_id="worker-1", executor=StubExecutor(execute, expect_repo="owner/repo"), state=state
+        worker_id="worker-1", executor=StubExecutor(execute, expect_repo="owner/repo"), state=journal
     )
     orig_pending = owner.pending_tool_call
 
@@ -608,7 +576,7 @@ async def test_tool_cancelled_after_borrow_is_not_sent_or_blocking_completion(
 
     monkeypatch.setattr(owner, "pending_tool_call", cancel_after_borrow)
     client = await worker_runtime(worker_token="test", execution=owner)
-    work = _assignment(workspace=client.workspaces.inventory()[1].workspace)
+    work = wire.assignment_args(workspace=client.workspaces.inventory()[1].workspace)
     owner.receive(work)
 
     def on_send(_conn: ScriptedConnection, _raw: str, message) -> None:
@@ -626,13 +594,13 @@ async def test_tool_cancelled_after_borrow_is_not_sent_or_blocking_completion(
             await asyncio.wait_for(run_worker(client, connection), 2)
         messages = connection.sent_items()
         assert sum(isinstance(message, FlowToolRequest) for message in messages) == int(subsequent_call)
-        assert sum(isinstance(message, ExecuteResult) for message in messages) == 1
-        assert state.load().acknowledged
+        assert sum(isinstance(message, execution.ExecuteResult) for message in messages) == 1
+        assert journal.load().acknowledged
     finally:
         await owner.shutdown()
 
 
-async def test_tool_cancelled_while_history_holds_driver_is_not_sent(tmp_path):
+async def test_tool_cancelled_while_history_holds_driver_is_not_sent(journal):
     # The executor can queue/cancel work while history holds the serial driver.
     # The next event must not send that abandoned call after history finishes.
     write_started, release, call_ready, queued = (asyncio.Event() for _ in range(4))
@@ -653,13 +621,12 @@ async def test_tool_cancelled_while_history_holds_driver_is_not_sent(tmp_path):
         queued.set()
         with pytest.raises(asyncio.CancelledError):
             await caller
-        return CodingResult(session_id="session-1", last_message="done", exit_code=0)
+        return execution.CodingResult(session_id="session-1", last_message="done", exit_code=0)
 
-    state = ExecutionState(tmp_path, 3)
     owner = WorkerExecution(
-        worker_id="worker", executor=StubExecutor(execute, expect_repo="owner/repo"), state=state
+        worker_id="worker", executor=StubExecutor(execute, expect_repo="owner/repo"), state=journal
     )
-    work = _assignment()
+    work = wire.assignment_args()
     owner.receive(work)
     owner.start()
     client = await worker_runtime(
@@ -672,9 +639,9 @@ async def test_tool_cancelled_while_history_holds_driver_is_not_sent(tmp_path):
         async with managed_tasks(run_worker(client, connection)):
             await connection.outgoing.get()
             await connection.incoming.put(
-                registered(
+                wire.registered(
                     "new",
-                    recovery=RecoveryDecision(
+                    recovery=execution.RecoveryDecision(
                         action="resume", job_id=work.job_id, assignment_token=work.assignment_token
                     ),
                 ).model_dump_json()
@@ -682,7 +649,7 @@ async def test_tool_cancelled_while_history_holds_driver_is_not_sent(tmp_path):
             query = ConversationQuery(
                 **call_header(), method="worker.history", arguments=HistoryArguments(session_id=SESSION)
             )
-            await connection.incoming.put(server_message(query, epoch="new").model_dump_json())
+            await connection.incoming.put(wire.server_message(query, epoch="new").model_dump_json())
             await asyncio.wait_for(write_started.wait(), 1)
             call_ready.set()
             await asyncio.wait_for(queued.wait(), 1)
@@ -695,13 +662,13 @@ async def test_tool_cancelled_while_history_holds_driver_is_not_sent(tmp_path):
             assert len(history) == 1 and isinstance(history[0], ConversationResult)
             assert history[0].reply_to == query.message_id
             terminal = messages[1].payload
-            assert len(terminal) == 2 and isinstance(terminal[0], ExecuteResult), (
+            assert len(terminal) == 2 and isinstance(terminal[0], execution.ExecuteResult), (
                 "cancelled tool must never reach the transport"
             )
-            assert isinstance(terminal[1], AcceptResultRequest)
-            await connection.incoming.put(accepted_message(terminal[1], "new").model_dump_json())
+            assert isinstance(terminal[1], execution.AcceptResultRequest)
+            await connection.incoming.put(wire.accepted_message(terminal[1], "new").model_dump_json())
             async with asyncio.timeout(1):
-                while not state.load().acknowledged:
+                while not journal.load().acknowledged:
                     await asyncio.sleep(0)
     finally:
         release.set()
@@ -709,7 +676,7 @@ async def test_tool_cancelled_while_history_holds_driver_is_not_sent(tmp_path):
 
 
 async def test_mcp_shutdown_consumes_late_tool_response_before_delivering_result(
-    tmp_path, monkeypatch
+    tmp_path, journal, monkeypatch
 ):
     # Codex exits while open_pr waits on control. HTTP shutdown cancels the waiter,
     # but the original socket still needs to consume control's reply and deliver the job result.
@@ -721,8 +688,8 @@ async def test_mcp_shutdown_consumes_late_tool_response_before_delivering_result
     monkeypatch.setattr("app.worker.execution.mcp.verify_pushed_outcome", verify)
 
     async def late_script(conn: ScriptedConnection):
-        yield registered("epoch-1")
-        yield assignment_message(conn.work, "epoch-1")
+        yield wire.registered("epoch-1")
+        yield wire.assignment_message(conn.work, "epoch-1")
         await closed.wait()
         await conn.tool_ready.wait()
         assert len(conn.tool_requests) == 1
@@ -752,20 +719,19 @@ async def test_mcp_shutdown_consumes_late_tool_response_before_delivering_result
                 await connection.tool_ready.wait()
             await asyncio.gather(request, return_exceptions=True)
         closed.set()
-        return CodingResult(session_id="session-1", last_message="Codex timed out", exit_code=124)
+        return execution.CodingResult(session_id="session-1", last_message="Codex timed out", exit_code=124)
 
-    session = ExecutionState(tmp_path, 3)
-    owner = WorkerExecution(worker_id="worker-1", executor=StubExecutor(execute), state=session)
+    owner = WorkerExecution(worker_id="worker-1", executor=StubExecutor(execute), state=journal)
     client = await worker_runtime(worker_token="token", execution=owner)
     connection = ScriptedConnection(
-        _assignment(workspace=client.workspaces.inventory()[1].workspace), script=late_script
+        wire.assignment_args(workspace=client.workspaces.inventory()[1].workspace), script=late_script
     )
     owner.receive(connection.work)
     with pytest.raises(ConnectionError, match="script complete"):
         await asyncio.wait_for(run_worker(client, connection), 5)
     messages = connection.sent_items()
     assert sum(isinstance(message, FlowToolRequest) for message in messages) == 1
-    terminals = [message for message in messages if isinstance(message, ExecuteResult)]
-    assert len(terminals) == 1 and isinstance(terminals[0].result, CodingResult)
+    terminals = [message for message in messages if isinstance(message, execution.ExecuteResult)]
+    assert len(terminals) == 1 and isinstance(terminals[0].result, execution.CodingResult)
     assert terminals[0].result.exit_code == 124
-    assert session.load().acknowledged
+    assert journal.load().acknowledged

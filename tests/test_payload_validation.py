@@ -10,22 +10,8 @@ from pydantic import ValidationError
 
 from app.communication.session import Session
 from app.contracts.conversation import ConversationFailure, HistoryQuery
-from app.contracts.protocol.common import (
-    ExecutionIdentity,
-    PayloadValidationError,
-    ValidationErrorResult,
-    call_header,
-    message_header,
-    result_header,
-)
+from app.contracts.protocol import common, messages
 from app.contracts.protocol.execution import Started
-from app.contracts.protocol.messages import (
-    Heartbeat,
-    ServerMessage,
-    ServerMessageUnion,
-    WorkerMessageUnion,
-    parse_server_message,
-)
 from app.contracts.protocol.queries import ConversationResult
 from app.contracts.protocol.tools import FlowToolArguments, FlowToolRequest
 from app.contracts.protocol.workspace import RepositoryDemand
@@ -38,12 +24,11 @@ from app.worker.execution.executor import WorkerExecutor
 from app.worker.execution.lifecycle import FlowToolCallError, WorkerExecution, WorkerProtocolError
 from app.worker.state.execution import ExecutionState
 from app.worker.workspace.vcs import VcsOutcome
+from tests import wire
 from tests.fakes import QueueConnection, Socket, StubExecutor
 from tests.test_conversation_history import SESSION
 from tests.test_worker_handler import queued_coding as queued_coding  # noqa: PLC0414
-from tests.test_worker_session import _assignment
 from tests.test_workspace_dispatch import wait_until
-from tests.wire import assignment_message, register_message, registered, worker_message
 from tests.worker_fixtures import managed_tasks, run_worker, worker_runtime
 
 ERROR = {"code": "validation_error", "message": "message payload failed validation"}
@@ -53,12 +38,12 @@ pytestmark = pytest.mark.usefixtures("recording_resources")
 @asynccontextmanager
 async def server_connection(store, runtime):
     socket = Socket()
-    session = Session[WorkerMessageUnion, ServerMessageUnion](
+    session = Session[messages.WorkerMessageUnion, messages.ServerMessageUnion](
         socket, parse=parse_worker_input, make_ack=control_ack, epoch="epoch",
     )
     session.start()
     async with managed_tasks(
-        runtime.serve_worker_session("worker-1", register_message(), session)
+        runtime.serve_worker_session("worker-1", wire.register_message(), session)
     ) as (serving,):
         yield runtime, store, socket, serving
 
@@ -66,7 +51,7 @@ async def server_connection(store, runtime):
 async def receive(socket):
     async with asyncio.timeout(2):
         while True:
-            message = parse_server_message(await socket.sent.get())
+            message = messages.parse_server_message(await socket.sent.get())
             if message.payload and not all(isinstance(item, RepositoryDemand) for item in message.payload):
                 return message
 
@@ -81,10 +66,10 @@ async def test_bad_assignment_rejects_every_sibling_without_recording_then_conti
     try:
         async with managed_tasks(run_worker(runtime, connection)):
             await connection.outgoing.get()
-            await connection.incoming.put(registered().model_dump_json())
-            valid = assignment_message(_assignment(workspace=runtime.workspaces.inventory()[1].workspace))
-            invalid = assignment_message(_assignment()).model_dump(mode="json")
-            invalid["payload"][0]["message_id"] = call_header()["message_id"]
+            await connection.incoming.put(wire.registered().model_dump_json())
+            valid = wire.assignment_message(wire.assignment_args(workspace=runtime.workspaces.inventory()[1].workspace))
+            invalid = wire.assignment_message(wire.assignment_args()).model_dump(mode="json")
+            invalid["payload"][0]["message_id"] = common.call_header()["message_id"]
             invalid["payload"][0]["arguments"] = {"private-token": "secret-input"}
             invalid["payload"].insert(0, valid.payload[0].model_dump(mode="json"))
             await connection.incoming.put(json.dumps(invalid))
@@ -128,27 +113,27 @@ async def test_tool_failure_retires_original_waiter_before_critical_recovery(tmp
     state = ExecutionState(tmp_path, 3)
     execution = WorkerExecution(worker_id="worker", executor=StubExecutor(execute), state=state)
     runtime = await worker_runtime(worker_token="token", execution=execution)
-    work = _assignment(workspace=runtime.workspaces.inventory()[1].workspace)
+    work = wire.assignment_args(workspace=runtime.workspaces.inventory()[1].workspace)
     execution.receive(work)
     try:
         async with managed_tasks(run_worker(runtime, connection)) as (running,):
             await connection.outgoing.get()
-            await connection.incoming.put(registered().model_dump_json())
-            await connection.incoming.put(assignment_message(work).model_dump_json())
+            await connection.incoming.put(wire.registered().model_dump_json())
+            await connection.incoming.put(wire.assignment_message(work).model_dump_json())
             started = (await connection.receive_message()).payload[0]
             tool = (await connection.receive_message()).payload[0]
-            items = [ValidationErrorResult(
-                **result_header(tool.message_id), method=tool.method,
-                error=PayloadValidationError(**ERROR),
+            items = [common.ValidationErrorResult(
+                **common.result_header(tool.message_id), method=tool.method,
+                error=common.PayloadValidationError(**ERROR),
             )]
             if kind == "critical_batch":
                 # The critical error comes first; it must not prevent failing the ordinary call.
-                items.insert(0, ValidationErrorResult(
-                    **result_header(started.message_id), method=started.method,
-                    error=PayloadValidationError(**ERROR),
+                items.insert(0, common.ValidationErrorResult(
+                    **common.result_header(started.message_id), method=started.method,
+                    error=common.PayloadValidationError(**ERROR),
                 ))
-            message = ServerMessage(
-                **message_header("epoch-1"), control=None, payload=items
+            message = messages.ServerMessage(
+                **common.message_header("epoch-1"), control=None, payload=items
             ).model_dump(mode="json")
             if kind == "malformed":
                 message["payload"][0].pop("error")
@@ -171,14 +156,14 @@ async def test_tool_failure_retires_original_waiter_before_critical_recovery(tmp
 async def test_bad_heartbeat_tool_batch_has_no_ack_lease_or_tool_effect_then_continues(store, queued_coding, monkeypatch, server_runtime):
     async with server_connection(store, server_runtime()) as (_runtime, _store, socket, serving):
         assignment = (await receive(socket)).payload[0]
-        identity = ExecutionIdentity(
+        identity = common.ExecutionIdentity(
             job_id=assignment.arguments.job_id,
             assignment_token=assignment.arguments.assignment_token,
         )
         await socket.incoming.put(
-            worker_message(
+            wire.worker_message(
                 Started(
-                    **call_header(),
+                    **common.call_header(),
                     method="server.execution_started",
                     arguments=identity,
                 ),
@@ -191,7 +176,7 @@ async def test_bad_heartbeat_tool_batch_has_no_ack_lease_or_tool_effect_then_con
         monkeypatch.setattr(store.database, "_clock", lambda: later)
         task = assignment.arguments.task
         tool = FlowToolRequest(
-            **call_header(),
+            **common.call_header(),
             method="flow.open_pr",
             arguments=FlowToolArguments(
                 **identity.model_dump(),
@@ -205,8 +190,8 @@ async def test_bad_heartbeat_tool_batch_has_no_ack_lease_or_tool_effect_then_con
                 remote_sha="abc123",
             ),
         )
-        heartbeat = Heartbeat(
-            **message_header("epoch"), control="heartbeat", payload=[tool], **identity.model_dump()
+        heartbeat = messages.Heartbeat(
+            **common.message_header("epoch"), control="heartbeat", payload=[tool], **identity.model_dump()
         )
         bad = heartbeat.model_dump(mode="json")
         bad["payload"][0]["arguments"] = {"token": "private-token"}
@@ -218,7 +203,7 @@ async def test_bad_heartbeat_tool_batch_has_no_ack_lease_or_tool_effect_then_con
         assert required(store.jobs.get_job(identity.job_id)).heartbeat_at == before.heartbeat_at
         assert required(store.jobs.get_job(identity.job_id)).lease_expires_at == before.lease_expires_at
         assert store.tool_calls.get("open") is None
-        await socket.incoming.put(worker_message(tool, epoch="epoch").model_dump_json())
+        await socket.incoming.put(wire.worker_message(tool, epoch="epoch").model_dump_json())
         reply = (await receive(socket)).payload[0]
         assert reply.call_id == "open" and reply.error is None
         assert required(store.tool_calls.get("open")).response == reply.result
@@ -232,19 +217,19 @@ async def test_history_invalid_response_finishes_original_query_and_allows_next(
         broker = ConversationBroker(runtime.gateway)
         query = asyncio.create_task(broker.query("worker-1", HistoryQuery(session_id=SESSION)))
         request = (await receive(socket)).payload[0]
-        reply = ValidationErrorResult(
-            **result_header(request.message_id),
+        reply = common.ValidationErrorResult(
+            **common.result_header(request.message_id),
             method="worker.history",
-            error=PayloadValidationError(**ERROR),
+            error=common.PayloadValidationError(**ERROR),
         )
-        message = worker_message(reply, epoch="epoch").model_dump(mode="json")
+        message = wire.worker_message(reply, epoch="epoch").model_dump(mode="json")
         if kind != "rejection":
             message["payload"][0].pop("error")
             message["payload"][0]["page"] = {"session_id": 123}
         if kind == "repeated_reply":
             # Distinct reply items may share one call; reject its Future exactly once.
             message["payload"].append(
-                dict(message["payload"][0], message_id=call_header()["message_id"])
+                dict(message["payload"][0], message_id=common.call_header()["message_id"])
             )
         await socket.incoming.put(json.dumps(message))
         if kind == "eof":
@@ -264,9 +249,9 @@ async def test_history_invalid_response_finishes_original_query_and_allows_next(
         again = asyncio.create_task(broker.query("worker-1", HistoryQuery(session_id=SESSION)))
         request = (await receive(socket)).payload[0]
         await socket.incoming.put(
-            worker_message(
+            wire.worker_message(
                 ConversationResult(
-                    **result_header(request.message_id),
+                    **common.result_header(request.message_id),
                     method="worker.history",
                     error="history_unreadable",
                 ),
@@ -288,4 +273,4 @@ def test_error_has_only_fixed_required_fields(change):
     else:
         error["message"] = "secret input"
     with pytest.raises(ValidationError):
-        PayloadValidationError.model_validate(error)
+        common.PayloadValidationError.model_validate(error)

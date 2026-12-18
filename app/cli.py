@@ -208,6 +208,38 @@ def flow_create(
         typer.echo(f"flow {flow.id} created (queued) for {flow.repo}")
 
 
+@app.command("worker-token")
+def worker_token(name: Annotated[str | None, typer.Option("--name")] = None) -> None:
+    """Register a worker and print its token once."""
+    if name is not None:
+        if not name.strip() or not name.isprintable():
+            raise typer.BadParameter("expected a nonempty printable name", param_hint="--name")
+        name = name.strip()
+    with _store() as store:
+        typer.echo(store.workers.issue_token(name))
+
+
+@app.command("worker-import")
+def worker_import() -> None:
+    """Import the legacy AGENTFLOW_WORKER_TOKENS mapping without replacing credentials."""
+    from pydantic_settings import SettingsError
+
+    from app.controler.config import WorkerImportSettings
+
+    try:
+        tokens = WorkerImportSettings().worker_tokens  # type: ignore[call-arg]
+    except (ValidationError, SettingsError):
+        typer.echo("invalid AGENTFLOW_WORKER_TOKENS mapping", err=True)
+        raise typer.Exit(1) from None
+    with _store() as store:
+        try:
+            store.workers.import_credentials({key: token.get_secret_value() for key, token in tokens.items()})
+        except ValueError as error:
+            typer.echo(str(error), err=True)
+            raise typer.Exit(1) from None
+    typer.echo(f"Imported {len(tokens)} worker identities")
+
+
 @app.command("worker-drain")
 def worker_drain(worker_id: str, undo: bool = typer.Option(False, "--undo")) -> None:
     """暂停给 worker 分配新 Flow；已有绑定继续收尾。"""
@@ -222,7 +254,7 @@ def workers() -> None:
     from app.controler.workflow.service import ControlService
 
     with _store() as store:
-        typer.echo("WORKER\tSTATUS\tDRAINING\tEPOCH\tLAST_SEEN\tREASON")
+        typer.echo("WORKER\tSTATUS\tDRAINING\tEPOCH\tLAST_SEEN\tREASON\tNAME")
         for worker in ControlService(
             database=store.database,
         ).list_workers():
@@ -230,7 +262,7 @@ def workers() -> None:
                 f"{worker.worker_id}\t{worker.status.value}\t{worker.draining}\t"
                 f"{(worker.connection_epoch or '-')[:8]}\t"
                 f"{_age(worker.last_seen_at)}\t"
-                f"{worker.last_disconnect_reason or '-'}"
+                f"{worker.last_disconnect_reason or '-'}\t{worker.name}"
             )
             bindings = {item.workspace: item for item in worker.executions}
             for workspace in worker.workspaces:

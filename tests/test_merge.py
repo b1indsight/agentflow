@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 
 import pytest
-from pydantic import SecretStr, ValidationError
+from pydantic import ValidationError
 
 from app.contracts.protocol.execution import ExecutionStopped
 from app.controler.config import ServerSettings
@@ -38,7 +38,6 @@ def merge_payload(flow: Flow) -> dict:
 
 async def route_merge(store: Store, flow: Flow, event: str = "merge-1", payload=None):
     settings = ServerSettings.model_construct(database_url="postgresql://localhost/test",
-                             worker_tokens={"worker-1": SecretStr("worker-secret")},
                              allowlist=["alice"], trigger_label="flow",
                                settle_seconds=75.0, submit_grace_seconds=15.0)
     EventRouter(

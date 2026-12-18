@@ -10,27 +10,10 @@ from githubkit_schemas.latest.models import SimpleUser
 from pydantic import ValidationError
 from typer.testing import CliRunner
 
-from app import cli
+from app import cli, github
 from app.controler import config as server_config
-from app.github import (
-    GitHubApp,
-    GitHubError,
-    GitHubErrorKind,
-    Issue,
-    Project,
-    ProjectConfig,
-    ProjectItem,
-    ProjectItemsPage,
-    Repository,
-)
 from app.github.projects import ProjectStatus
-from tests.github import (
-    AsyncEndpoint,
-    app_client,
-    install_client,
-    mock_sdk,
-    response,
-)
+from tests import github as github_fakes
 from tests.github import (
     github_settings as settings,
 )
@@ -40,7 +23,7 @@ from tests.github import (
 
 
 def config(**changes):
-    return ProjectConfig(installation_id=42, project_id="P", status_field_id="F",
+    return github.ProjectConfig(installation_id=42, project_id="P", status_field_id="F",
                          options={status: status.value for status in ProjectStatus}, **changes)
 
 
@@ -70,9 +53,9 @@ class Client:
 
 
 def adapter(tmp_path, monkeypatch, *responses, installation=42):
-    app = GitHubApp(settings(tmp_path))
+    app = github.GitHubApp(settings(tmp_path))
     client = Client(*responses)
-    lookup = AsyncEndpoint(response(SimpleNamespace(
+    lookup = github_fakes.AsyncEndpoint(github_fakes.response(SimpleNamespace(
         id=installation, account=SimpleUser.model_construct(type="Organization", login="owner"),
     )))
 
@@ -82,11 +65,11 @@ def adapter(tmp_path, monkeypatch, *responses, installation=42):
 
     def app_sdk(*, auto_retry):
         assert auto_retry is False
-        return SimpleNamespace(rest=SimpleNamespace(apps=SimpleNamespace(async_get_repo_installation=lookup)))
+        return github_fakes.rest_client(apps={"async_get_repo_installation": lookup})
 
-    install_client(monkeypatch, installed)
-    app_client(monkeypatch, app_sdk)
-    return Project(app.installation(42), config()), client, lookup
+    github_fakes.install_client(monkeypatch, installed)
+    github_fakes.app_client(monkeypatch, app_sdk)
+    return github.Project(app.installation(42), config()), client, lookup
 
 
 def test_config_is_optional_and_strict(tmp_path, monkeypatch):
@@ -96,14 +79,14 @@ def test_config_is_optional_and_strict(tmp_path, monkeypatch):
     for change in ({"installation_id": 0}, {"project_id": " "}, {"options": {"todo": "x"}},
                    {"options": {status.value: "" for status in ProjectStatus}}, {"surprise": "value"}):
         with pytest.raises(ValidationError):
-            ProjectConfig.model_validate(config().model_dump() | change)
+            github.ProjectConfig.model_validate(config().model_dump() | change)
     with pytest.raises(ValidationError):
         type(settings(tmp_path))(**(settings(tmp_path).model_dump() | {"projects": {"bad": config()}}))
 
 
 async def test_validate_uses_stable_ids_and_actual_repository_installation(tmp_path, monkeypatch):
     api, client, lookup = adapter(tmp_path, monkeypatch, target())
-    checked = await api.validate(Repository(api.installation, "owner/repo"))
+    checked = await api.validate(github.Repository(api.installation, "owner/repo"))
     assert checked.title == "Renamed board" and checked.status_name == "Renamed status"
     assert lookup.calls == [(("owner", "repo"), {})]
     assert client.calls[0][1] == {"project": "P", "field": "F"}
@@ -126,18 +109,18 @@ async def test_invalid_destination_is_explicit(tmp_path, monkeypatch, bad):
     elif bad == "options":
         data["field"]["options"].pop()
     api, client, _ = adapter(tmp_path, monkeypatch, data, installation=99 if bad == "installation" else 42)
-    with pytest.raises(GitHubError):
-        await api.validate(Repository(api.installation, "owner/repo"))
+    with pytest.raises(github.GitHubError):
+        await api.validate(github.Repository(api.installation, "owner/repo"))
     assert len(client.calls) == (0 if bad == "installation" else 1)
 
 
 async def test_issue_identity_is_read_and_validated(tmp_path, monkeypatch):
     good = {"repository": {"nameWithOwner": "owner/repo", "issue": {"id": "I", "number": 7}}}
     api, client, _ = adapter(tmp_path, monkeypatch, good, {"repository": None})
-    assert await Issue(Repository(api.installation, "owner/repo"), 7).fetch_content_id() == "I"
+    assert await github.Issue(github.Repository(api.installation, "owner/repo"), 7).fetch_content_id() == "I"
     assert client.calls[0][1] == {"owner": "owner", "name": "repo", "number": 7}
-    with pytest.raises(GitHubError):
-        await Issue(Repository(api.installation, "owner/repo"), 7).fetch_content_id()
+    with pytest.raises(github.GitHubError):
+        await github.Issue(github.Repository(api.installation, "owner/repo"), 7).fetch_content_id()
 
 
 async def test_membership_pages_cover_invisible_and_archived_items(tmp_path, monkeypatch):
@@ -174,7 +157,7 @@ async def test_membership_item_can_write_and_round_trip_without_an_extra_read(tm
     assert len(client.calls) == 2 and "updateProjectV2ItemFieldValue" in client.calls[1][0]
 
     # Standard nested JSON restores the same model without serializing its parent.
-    restored = ProjectItemsPage.model_validate_json(membership.model_dump_json())
+    restored = github.ProjectItemsPage.model_validate_json(membership.model_dump_json())
     assert restored.model_dump() == membership.model_dump()
     assert isinstance(restored.items, tuple)
     with pytest.raises(AttributeError):
@@ -186,8 +169,8 @@ async def test_membership_item_can_write_and_round_trip_without_an_extra_read(tm
 
 def test_restored_item_keeps_known_null_separate_from_unqueried_facts():
     # Restoring a saved observation must not turn known absence into an unknown value.
-    observed = ProjectItem(id="ITEM", content_id=None, archived=False, option_id=None)
-    restored = ProjectItem.model_validate_json(observed.model_dump_json())
+    observed = github.ProjectItem(id="ITEM", content_id=None, archived=False, option_id=None)
+    restored = github.ProjectItem.model_validate_json(observed.model_dump_json())
     assert restored.model_dump() == {"id": "ITEM", "content_id": None, "archived": False, "option_id": None}
     assert restored.content_id is None and restored.option_id is None
     with pytest.raises(ValueError, match="not bound"):
@@ -202,7 +185,7 @@ async def test_malformed_pages_never_establish_absence(tmp_path, monkeypatch, ba
     else:
         data["node"]["items"]["nodes"] = [None]
     api, _, _ = adapter(tmp_path, monkeypatch, data)
-    with pytest.raises(GitHubError) as caught:
+    with pytest.raises(github.GitHubError) as caught:
         await api.list_items_page("old")
     assert "secret-token" not in str(caught.value)
 
@@ -226,7 +209,7 @@ async def test_add_and_set_are_separate_and_check_mutation_receipts(tmp_path, mo
     assert added.id == "ITEM"
     assert "option_id" not in added.model_dump(exclude_unset=True)
     assert len(client.calls) == 1 and "updateProject" not in client.calls[0][0]
-    before = ProjectItem(api, "ITEM", content_id="I", archived=False, option_id="todo")
+    before = github.ProjectItem(api, "ITEM", content_id="I", archived=False, option_id="todo")
     after = await before.set_status(ProjectStatus.DONE)
     assert before.option_id == "todo" and after.option_id == "done"
     assert after is not before
@@ -240,7 +223,7 @@ async def test_add_and_set_are_separate_and_check_mutation_receipts(tmp_path, mo
 async def test_add_does_not_accept_unverified_receipt(tmp_path, monkeypatch):
     data = {"addProjectV2ItemById": {"item": item("I", archived=True)}}
     api, client, _ = adapter(tmp_path, monkeypatch, data)
-    with pytest.raises(GitHubError):
+    with pytest.raises(github.GitHubError):
         await api.add_issue("I")
     assert len(client.calls) == 1
 
@@ -248,7 +231,7 @@ async def test_add_does_not_accept_unverified_receipt(tmp_path, monkeypatch):
 async def test_status_absence_requires_complete_field_traversal(tmp_path, monkeypatch):
     pages = [{"node": item() | {"fieldValues": page([], str(i))}} for i in range(10)]
     api, client, _ = adapter(tmp_path, monkeypatch, *pages)
-    with pytest.raises(GitHubError):
+    with pytest.raises(github.GitHubError):
         await api.fetch_item("ITEM")
     assert len(client.calls) == 10
     api, _, _ = adapter(tmp_path, monkeypatch, {"node": item() | {"fieldValues": page([])}})
@@ -258,7 +241,7 @@ async def test_status_absence_requires_complete_field_traversal(tmp_path, monkey
 @pytest.mark.parametrize("operation", ["add", "set"])
 @pytest.mark.parametrize("failure", ["partial", "lost", "limited"])
 async def test_real_sdk_never_retries_or_accepts_partial_mutation(tmp_path, monkeypatch, operation, failure):
-    app = GitHubApp(settings(tmp_path))
+    app = github.GitHubApp(settings(tmp_path))
     calls = []
 
     def transport(request):
@@ -273,19 +256,19 @@ async def test_real_sdk_never_retries_or_accepts_partial_mutation(tmp_path, monk
 
     def installed(_, *, auto_retry):
         assert auto_retry is False
-        return mock_sdk(transport, auto_retry=False)
+        return github_fakes.mock_sdk(transport, auto_retry=False)
 
-    install_client(monkeypatch, installed)
-    api = Project(app.installation(42), config())
-    call = api.add_issue("I") if operation == "add" else ProjectItem(api, "ITEM").set_status(ProjectStatus.DONE)
-    with pytest.raises(GitHubError) as caught:
+    github_fakes.install_client(monkeypatch, installed)
+    api = github.Project(app.installation(42), config())
+    call = api.add_issue("I") if operation == "add" else github.ProjectItem(api, "ITEM").set_status(ProjectStatus.DONE)
+    with pytest.raises(github.GitHubError) as caught:
         await asyncio.wait_for(call, 1)
     assert len(calls) == 1 and "secret-token" not in str(caught.value)
     # A mutation can return data and GraphQL errors together; its diagnostic 403
     # must not authorize a retry like an actual HTTP rejection does.
     assert caught.value.definitely_rejected is (failure == "limited")
-    assert caught.value.kind is {"partial": GitHubErrorKind.PERMISSION,
-        "lost": GitHubErrorKind.TRANSIENT, "limited": GitHubErrorKind.RATE_LIMITED}[failure]
+    assert caught.value.kind is {"partial": github.GitHubErrorKind.PERMISSION,
+        "lost": github.GitHubErrorKind.TRANSIENT, "limited": github.GitHubErrorKind.RATE_LIMITED}[failure]
 
 
 @pytest.fixture

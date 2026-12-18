@@ -7,13 +7,11 @@ import pytest
 from app.controler.workflow.service import ControlService
 from app.domain.inference_models import InferenceMessage, InferenceSummary, InferenceTask
 from app.domain.models import ArchiveReason, DeliveryState, Flow, FlowState
-from app.github.console import Observation
 from app.persistence.activity import ActivityStore, InferenceNoticeStore
 from app.persistence.console_sync import ConsoleSyncStore
 from app.persistence.store import Store
-from tests.flow_fixtures import sql_exec, sql_one
+from tests.flow_fixtures import activity_record, sql_exec, sql_one
 from tests.test_review_batches import claim, feedback, ingest
-from tests.test_review_batches import review_flow as review_flow  # noqa: PLC0414
 
 
 def attach_pr(store: Store, flow: Flow, number: int) -> None:
@@ -34,7 +32,7 @@ def archive(store: Store, flow: Flow) -> Flow:
     return archived
 
 
-def test_foreign_worker_attempt_cannot_publish_or_advance_checkpoint(store):
+def test_foreign_worker_attempt_cannot_publish_or_advance_checkpoint(store, activity):
     flow = store.flows.create_flow("owner/repo", 7, 42)
     foreign = store.flows.create_flow("owner/repo", 8, 42)
     attempt = store.attempts.get_current_attempt(foreign)
@@ -43,12 +41,7 @@ def test_foreign_worker_attempt_cannot_publish_or_advance_checkpoint(store):
     sync = ConsoleSyncStore(store.database)
     pending = sync.claim()
     assert pending is not None
-    item = Observation(
-        key="worker:foreign", source="worker", kind="message", author="assistant",
-        occurred_at=flow.created_at, updated_at=flow.created_at,
-        attempt_id=attempt.id,
-    )
-    activity = ActivityStore(store.database)
+    item = activity_record(flow, "worker:foreign", "worker", "message", "assistant", attempt_id=attempt.id)
     before = activity.page(flow.id)
     with pytest.raises(ValueError, match="Attempt does not belong"):
         sync.finish(pending, [item], cursor="eof", more=False, limitations=[])
@@ -60,7 +53,7 @@ def test_foreign_worker_attempt_cannot_publish_or_advance_checkpoint(store):
     assert checkpoint == {"cursor": None, "claim_token": pending.claim_token}
 
 
-def test_stale_pr_claim_cannot_publish_or_create_children_after_resume(store, service):
+def test_stale_pr_claim_cannot_publish_or_create_children_after_resume(store, activity, service):
     flow = store.flows.create_flow("owner/repo", 7, 42)
     attach_pr(store, flow, 17)
     with store.connection() as connection:
@@ -71,12 +64,8 @@ def test_stale_pr_claim_cannot_publish_or_create_children_after_resume(store, se
     assert pending is not None and pending.attempt_id == flow.current_attempt_id and pending.pr_number == 17
     resumed = service.resume(archive(store, flow), expected_attempt_id=flow.required_attempt_id)
     attach_pr(store, resumed, 18)
-    activity = ActivityStore(store.database)
     before = activity.page(flow.id)
-    item = Observation(
-        key="github:owner/repo:comment:old", source="pr.comments", kind="comment", author="reviewer",
-        occurred_at=flow.created_at, updated_at=flow.created_at,
-    )
+    item = activity_record(flow, "github:owner/repo:comment:old", "pr.comments", "comment", "reviewer")
     assert not sync.finish(
         pending, [item], cursor="old-next", more=True, limitations=[], children=["comment.reactions:9"],
     )
@@ -100,7 +89,7 @@ def test_stale_pr_claim_cannot_publish_or_create_children_after_resume(store, se
 
 
 @pytest.mark.parametrize("new_flow", [False, True], ids=["new-attempt", "new-issue-owner"])
-def test_old_pr_webhooks_find_original_owner_but_issue_content_stays_shared(store, service, new_flow):
+def test_old_pr_webhooks_find_original_owner_but_issue_content_stays_shared(store, activity, service, new_flow):
     flow = store.flows.create_flow("owner/repo", 7, 42)
     attach_pr(store, flow, 17)
     archived = archive(store, flow)
@@ -136,7 +125,6 @@ def test_old_pr_webhooks_find_original_owner_but_issue_content_stays_shared(stor
             "updated_at": (current.updated_at + timedelta(seconds=1)).isoformat(),
         },
     })
-    activity = ActivityStore(store.database)
     old = {item.key: item for item in activity.page(flow.id).items}
     fresh = {item.key: item for item in activity.page(current.id).items}
     assert old["github:owner/repo:comment:101"].attempt_id == flow.current_attempt_id
@@ -195,36 +183,32 @@ def test_remote_claims_only_attribute_pr_owned_objects(store, service, source, k
     sync = ConsoleSyncStore(store.database)
     pending = sync.claim()
     assert pending is not None and pending.attempt_id == resumed.current_attempt_id
-    item = Observation(
-        key="github:owner/repo:remote:12", source=source, kind=kind, author="reviewer",
-        occurred_at=flow.created_at, updated_at=flow.created_at,
-    )
+    item = activity_record(flow, "github:owner/repo:remote:12", source, kind, "reviewer")
     assert sync.finish(pending, [item], cursor=None, more=False, limitations=[])
     entry, = ActivityStore(store.database).page(flow.id).items
     assert entry.attempt_id == (resumed.current_attempt_id if expected else None)
 
 
-def test_delayed_inference_notice_uses_frozen_job_and_batch_identity(store, service, review_flow):
-    flow, clock = review_flow
-    ingest(store, flow, feedback(clock))
+def test_delayed_inference_notice_uses_frozen_job_and_batch_identity(store, service, review_flow, clock):
+    ingest(store, review_flow, feedback(clock))
     batch, = claim(store, clock)
     task = InferenceTask(messages=[InferenceMessage(role="user", content="Review feedback")])
-    job = store.inference.enqueue_inference(task, flow_id=flow.id, batch_id=batch.id)
-    resumed = service.resume(archive(store, flow), expected_attempt_id=flow.required_attempt_id)
-    assert resumed.current_attempt_id != flow.current_attempt_id
+    job = store.inference.enqueue_inference(task, flow_id=review_flow.id, batch_id=batch.id)
+    resumed = service.resume(archive(store, review_flow), expected_attempt_id=review_flow.required_attempt_id)
+    assert resumed.current_attempt_id != review_flow.current_attempt_id
     summary = InferenceSummary(
         logical_call_id=task.request_id, attempts=3, stop_reason="max_attempts",
         last_failure_code="execution_timeout", finished_at=clock.now, elapsed_ms=3000,
     )
     notices = InferenceNoticeStore(store.database)
-    assert notices.append(flow.id, batch.id, summary)
+    assert notices.append(review_flow.id, batch.id, summary)
     entry = sql_one(store, 
         "SELECT attempt_id,source FROM console_activity WHERE flow_id=%s AND key=%s",
-        (flow.id, f"inference-exhausted:{batch.id}"),
+        (review_flow.id, f"inference-exhausted:{batch.id}"),
     )
     assert entry == {"attempt_id": job.attempt_id, "source": "flow"}
-    assert notices.page(flow.id).items[0].historical
-    assert not notices.append(flow.id, batch.id, summary)
-    assert ActivityStore(store.database).page(flow.id).items == []
+    assert notices.page(review_flow.id).items[0].historical
+    assert not notices.append(review_flow.id, batch.id, summary)
+    assert ActivityStore(store.database).page(review_flow.id).items == []
     with pytest.raises(ValueError, match="does not belong"):
-        notices.append(flow.id, batch.id, summary.model_copy(update={"logical_call_id": "f" * 32}))
+        notices.append(review_flow.id, batch.id, summary.model_copy(update={"logical_call_id": "f" * 32}))

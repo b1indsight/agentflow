@@ -7,22 +7,9 @@ import shutil
 import pytest
 from psycopg.types.json import Jsonb
 
-from app.contracts.protocol.execution import (
-    AssignmentArguments,
-    CodingTask,
-    ExecutionStopped,
-    WorkspaceInitTask,
-)
+from app.contracts.protocol import execution
+from app.domain import models
 from app.domain.flow_policy import FlowEvent
-from app.domain.models import (
-    ArchiveReason,
-    CodingExecutionResult,
-    DeliveryState,
-    FlowState,
-    JobKind,
-    JobState,
-    WorkspaceInventory,
-)
 from app.persistence.flows import FlowStore
 from app.worker.config import WorkerSettings
 from app.worker.execution.executor import WorkerExecutor
@@ -36,23 +23,21 @@ from tests.test_worker_executor import RecordingAgent, RecordingToolCaller, assi
 from tests.test_worker_workspaces import managed_seed
 from tests.test_workspace_claims import claim as claim_job
 from tests.test_workspace_claims import connect, finish, provision, queued
+from tests.wire import assignment_args
 from tests.worker_storage import journal_json, manifest_json, prepare_workspace
 
 
-def assignment(flow: int, workspace: str, generation: int = 1) -> AssignmentArguments:
-    return AssignmentArguments(
-        job_id=flow, flow_id=flow, assignment_token=f"token-{flow}",
-        workspace=workspace, generation=generation,
-        task=CodingTask(flow_id=flow, attempt_id=flow, repo="owner/repo",
-                         issue_number=flow,
-                         task_content="Issue\n\nBody", branch=f"flow/{flow}"),
+def assignment(flow: int, workspace: str, generation: int = 1) -> execution.AssignmentArguments:
+    return assignment_args(
+        job_id=flow, flow_id=flow, assignment_token=f"token-{flow}", workspace=workspace,
+        generation=generation, attempt_id=flow, issue_number=flow, branch=f"flow/{flow}", with_secret=False,
     )
 
 
-def init_assignment(flow: int, workspace: str, generation: int = 1) -> AssignmentArguments:
-    return AssignmentArguments(
+def init_assignment(flow: int, workspace: str, generation: int = 1) -> execution.AssignmentArguments:
+    return execution.AssignmentArguments(
         job_id=flow, flow_id=flow, assignment_token=f"token-{flow}", workspace=workspace, generation=generation,
-        task=WorkspaceInitTask(flow_id=flow, attempt_id=flow, repo="owner/repo",
+        task=execution.WorkspaceInitTask(flow_id=flow, attempt_id=flow, repo="owner/repo",
                                base_branch="main"),
     )
 
@@ -263,11 +248,11 @@ async def test_two_executors_share_pool_but_agents_overlap_on_assigned_paths(tmp
         if len(calls) == 2:
             entered.set()
         await finish.wait()
-        return CodingExecutionResult(f"{self.backend}-session", "controlled stop", 1)
+        return models.CodingExecutionResult(f"{self.backend}-session", "controlled stop", 1)
 
     async def resume(self, session_id, *args, cwd, **kwargs):
         assert session_id == f"{calls[cwd.name][0]}-session" == f"{self.backend}-session"
-        return CodingExecutionResult(session_id, "controlled stop", 1)
+        return models.CodingExecutionResult(session_id, "controlled stop", 1)
 
     for name in ("amp", "codex"):
         adapter = type(runtime._agents[name])
@@ -318,7 +303,7 @@ async def test_flow_journals_isolate_unacknowledged_received_and_require_a_live_
     assert journal_json(first) == before and ExecutionState.scan(tmp_path) == [1, 2]
     first.record_started()
     first.complete(RuntimeError("never bound"))
-    first.acknowledge(1, JobState.FAILED)
+    first.acknowledge(1, models.JobState.FAILED)
     with pytest.raises(ExecutionStateError, match="settled assignment"):
         first.record_received(received)
     first.record_received(received.model_copy(update={"job_id": 3, "assignment_token": "next"}))
@@ -361,7 +346,7 @@ async def test_failed_preparation_ack_does_not_mutate_selected_target(
     assert not state.load().workspace_bound and not agent.started
     state.complete(failure.value)
     before = manifest_json(pool)
-    state.acknowledge(1, JobState.FAILED)
+    state.acknowledge(1, models.JobState.FAILED)
     restarted = ExecutionState(root, 1)
     assert manifest_json(pool) == before
     item = next(i for i in pool.inventory() if i.workspace == target.workspace)
@@ -410,7 +395,7 @@ async def test_late_result_ack_never_mutates_newer_binding(tmp_path):
     state.complete(RuntimeError("finished before the next allocation"))
     newer = await claim(pool, 2, target.model_copy(update={"generation": target.generation + 1}))
     before = manifest_json(pool)
-    state.acknowledge(1, JobState.FAILED)
+    state.acknowledge(1, models.JobState.FAILED)
     assert manifest_json(pool) == before
     assert (await pool.get(newer)).path.name == target.workspace
     assert state.load().workspace == binding
@@ -422,12 +407,12 @@ def merged_business(store, flow_id):
     delivery = store.attempts.get_delivery(flow.id)
     if delivery is None:
         delivery = store.attempts.bind_delivery(flow.required_attempt_id, flow.initial_branch)
-    delivery.state, delivery.pr_number = DeliveryState.MERGED, 17
+    delivery.state, delivery.pr_number = models.DeliveryState.MERGED, 17
     delivery.merged_at, delivery.merge_commit_sha = store.now(), "a" * 40
     store.attempts.update_delivery(delivery)
     with store.flows.locked(flow.id) as context:
         flow = context.flow
-        flow.archive_reason = ArchiveReason.SUCCEEDED
+        flow.archive_reason = models.ArchiveReason.SUCCEEDED
         flows = store.flows.using(context.database)
         flows.transition(flow, FlowEvent.FINALIZATION_REQUESTED)
         flows.archive_attempt(flow, delivery)
@@ -463,9 +448,9 @@ def test_archived_stop_settlement_reuses_only_exact_cleaned_generation(store, mo
         tx.stops.request(job.flow_id)
     flow = merged_business(store, job.flow_id)
     intent = store.stops.pending_for_worker("a")[0]
-    receipt = ExecutionStopped(**intent.fence().model_dump(), execution_nonce="original-cleanup")
+    receipt = execution.ExecutionStopped(**intent.fence().model_dump(), execution_nonce="original-cleanup")
     before = next(w for w in store.workers.list_workspaces("a") if w.workspace == sibling.workspace)
-    fresh = WorkspaceInventory(
+    fresh = models.WorkspaceInventory(
         workspace=job.workspace, repository=flow.repo, generation=job.generation + 1,
         flow_id=None,
     )
@@ -504,7 +489,7 @@ def test_archived_stop_settlement_reuses_only_exact_cleaned_generation(store, mo
     current = next(w for w in store.workers.list_workspaces("a") if w.workspace == job.workspace)
     assert current.current_job_id == next_job.id
     assert next(w for w in store.workers.list_workspaces("a") if w.workspace == sibling.workspace) == before
-    assert store.flows.get_flow(flow.id).state is FlowState.ARCHIVED
+    assert store.flows.get_flow(flow.id).state is models.FlowState.ARCHIVED
 
 
 @pytest.mark.parametrize("mismatch", [None, "version", "retired", "source", "assigned", "kind"])
@@ -520,7 +505,7 @@ def test_only_local_merge_notice_is_independent_of_resource_settlement(store, mi
         tx.lock_workflow(job.flow_id)
         tx.stops.request(job.flow_id)
     flow = merged_business(store, job.flow_id)
-    notice = enqueue_job(store, flow.id, JobKind.ARCHIVE)
+    notice = enqueue_job(store, flow.id, models.JobKind.ARCHIVE)
     payload = {"version": 3, "source": "control", "terminal": {
         "type": "merge_archive", "job_id": notice.id, "flow_id": flow.id, "attempt_id": notice.attempt_id,
         "repo": flow.repo, "pr_number": 17, "merged_at": store.now().isoformat(),
@@ -534,18 +519,18 @@ def test_only_local_merge_notice_is_independent_of_resource_settlement(store, mi
         "UPDATE jobs SET state='running',result_payload=%s,result_digest='test',result_received_at=%s,"
         " assigned_worker_id=%s,kind=%s WHERE id=%s",
         (Jsonb(payload), store.now(), "a" if mismatch == "assigned" else None,
-         JobKind.CODING if mismatch == "kind" else JobKind.ARCHIVE, notice.id),
+         models.JobKind.CODING if mismatch == "kind" else models.JobKind.ARCHIVE, notice.id),
     )
     uncertain_effect(store, notice.id)
     intent = store.stops.pending_for_worker("a")[0]
-    receipt = ExecutionStopped(**intent.fence().model_dump(), execution_nonce="original-cleanup")
+    receipt = execution.ExecutionStopped(**intent.fence().model_dump(), execution_nonce="original-cleanup")
     confirmed = store.stops.confirm("a", receipt, "epoch")
     assert confirmed is (mismatch is None)
     fresh = item.model_copy(update={"generation": 2})
     assert store.workers.report_workspace("a", "epoch", fresh) is (mismatch is None)
     assert (store.flows.get_flow_execution(flow.id).released_at is not None) is (mismatch is None)
     assert store.jobs.get_job(notice.id).result_applied_at is None
-    assert store.flows.get_flow(flow.id).state is FlowState.ARCHIVED
+    assert store.flows.get_flow(flow.id).state is models.FlowState.ARCHIVED
 
 
 @pytest.mark.parametrize("started", [False, True])

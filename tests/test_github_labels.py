@@ -5,22 +5,16 @@ from types import SimpleNamespace
 import pytest
 
 from app.github import GitHubApp, GitHubError, PullRequest, Repository
-from tests.test_github_client import (
-    AsyncEndpoint,
-    install_client,
-    request_failed,
-    response,
-    settings,
-)
+from tests.github import AsyncEndpoint, install_client, response, rest_client
+from tests.github import github_settings as settings
+from tests.test_github_client import request_failed
 
 
 async def test_add_label_requires_existing_definition_and_uses_incremental_api(tmp_path, monkeypatch):
     get = AsyncEndpoint(response(SimpleNamespace(name="flow:done")))
     add = AsyncEndpoint(response([SimpleNamespace(name="flow:done")]))
     github = GitHubApp(settings(tmp_path))
-    client = SimpleNamespace(rest=SimpleNamespace(issues=SimpleNamespace(
-        async_get_label=get, async_add_labels=add,
-    )))
+    client = rest_client(issues={"async_get_label": get, "async_add_labels": add})
     install_client(monkeypatch, lambda _, **kwargs: client)
     await PullRequest(Repository(github.installation(42), "octo/repo"), 7).add_label("flow:done")
     assert get.calls == [(("octo", "repo", "flow:done"), {})]
@@ -46,9 +40,7 @@ async def test_remove_label_404_requires_positive_target_lookup(tmp_path, monkey
         return response([SimpleNamespace(name=label) for label in remaining])
 
     github = GitHubApp(settings(tmp_path))
-    client = SimpleNamespace(rest=SimpleNamespace(issues=SimpleNamespace(
-        async_remove_label=missing, async_list_labels_on_issue=listed,
-    )))
+    client = rest_client(issues={"async_remove_label": missing, "async_list_labels_on_issue": listed})
     install_client(monkeypatch, lambda _, **kwargs: client)
     # A concurrent removal is success; a hidden repo or a still-present label is not.
     if remaining == []:

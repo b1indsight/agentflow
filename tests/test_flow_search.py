@@ -9,16 +9,8 @@ from app.communication.dispatch import Dispatcher
 from app.communication.server_protocol import ProtocolViolation
 from app.contracts.catalog import CatalogGroup, CatalogModel
 from app.contracts.console import ConsoleFailure
+from app.contracts.protocol import tools
 from app.contracts.protocol.common import ExecutionIdentity, call_header
-from app.contracts.protocol.tools import (
-    CreateFlow,
-    FlowCommandResult,
-    FlowSearchCall,
-    FlowSearchQuery,
-    FlowSearchResult,
-    ForkFlow,
-    SendCodingCommand,
-)
 from app.domain.models import JobKind
 from app.persistence.console import ConsoleStore, PageCursor
 from tests.flow_fixtures import enqueue_job, sql_exec
@@ -65,13 +57,13 @@ def flow_route(store, runtime, job_id, *, epoch="epoch", token="token"):
     async def call(q="", *, assignment_token=token, command=None):
         identity = ExecutionIdentity(job_id=job_id, assignment_token=assignment_token)
         if command is None:
-            item = FlowSearchCall(**call_header(), method="flow.search_flows", arguments=identity,
-                                  query=FlowSearchQuery(q=q))
+            item = tools.FlowSearchCall(**call_header(), method="flow.search_flows", arguments=identity,
+                                  query=tools.FlowSearchQuery(q=q))
         else:
             item = command.to_call(identity)
         await routes.route(worker_message(item, epoch=epoch)).run()
         reply, = send.await_args.args[0].payload
-        assert isinstance(reply, FlowSearchResult if command is None else FlowCommandResult)
+        assert isinstance(reply, tools.FlowSearchResult if command is None else tools.FlowCommandResult)
         assert reply.reply_to == item.message_id
         return reply
 
@@ -139,15 +131,15 @@ async def test_revision_delegation_respects_turn_purpose(store, completed_open_i
     call = flow_route(store, server_runtime(), job.id, token="revision")
     denied = await call()
     assert denied.error and denied.page is None
-    created = await call(command=CreateFlow(task_content="Backport fix", base_branch="release/1.x"))
+    created = await call(command=tools.CreateFlow(task_content="Backport fix", base_branch="release/1.x"))
     if purpose == "answer":
         assert created.error == "inactive coding assignment"
-        refused = await call(command=SendCodingCommand(flow_id=flow.id, instruction="Run tests"))
+        refused = await call(command=tools.SendCodingCommand(flow_id=flow.id, instruction="Run tests"))
         assert refused.error == "inactive coding assignment"
         return
     assert created.error is None
     assert store.flows.get_flow(created.flow_id).base_branch == "release/1.x"
-    sent = await call(command=SendCodingCommand(flow_id=created.flow_id, instruction="Add a regression test"))
+    sent = await call(command=tools.SendCodingCommand(flow_id=created.flow_id, instruction="Add a regression test"))
     assert sent.flow_id == created.flow_id
 
 
@@ -160,7 +152,7 @@ async def test_flow_commands_create_locally_and_send_across_repositories_and_ins
     runtime = server_runtime()
     job_id = request.arguments.job_id
     call = flow_route(store, runtime, job_id)
-    create = CreateFlow(task_content="Fix login")
+    create = tools.CreateFlow(task_content="Fix login")
     stale = flow_route(store, runtime, job_id, epoch="superseded")
     assert (await stale(command=create)).error == "inactive coding assignment"
     created = await call(command=create)
@@ -174,10 +166,10 @@ async def test_flow_commands_create_locally_and_send_across_repositories_and_ins
     assert target.task_content == create.task_content
     initial, = store.jobs.list_jobs(target.id)
     assert initial.kind is JobKind.INITIAL
-    missing = await call(command=SendCodingCommand(flow_id=target.id + 1, instruction="Add tests"))
+    missing = await call(command=tools.SendCodingCommand(flow_id=target.id + 1, instruction="Add tests"))
     assert missing.error == "flow_not_found"
     other = store.flows.create_flow("other/repo", 1, 99)
-    command = SendCodingCommand(flow_id=other.id, instruction="  Add tests  ")
+    command = tools.SendCodingCommand(flow_id=other.id, instruction="  Add tests  ")
     assert (await stale(command=command)).error == "inactive coding assignment"
     sent = await call(command=command)
     assert sent.flow_id == other.id
@@ -192,9 +184,9 @@ async def test_create_flow_requires_one_backend_for_explicit_model(store, prepar
     catalog = {"amp": group, "codex": group}
     monkeypatch.setattr("app.controler.workers.catalog.read_catalog", AsyncMock(return_value=catalog))
     call = flow_route(store, server_runtime(), request.arguments.job_id)
-    create = CreateFlow(task_content="Fix login", model="shared")
+    create = tools.CreateFlow(task_content="Fix login", model="shared")
     assert (await call(command=create)).error == "ambiguous_model"
-    assert (await call(command=CreateFlow(task_content="Fix login", model="missing"))).error == "model_not_available"
+    assert (await call(command=tools.CreateFlow(task_content="Fix login", model="missing"))).error == "model_not_available"
     assert [row.id for row in (await call()).page.items] == [source.id]
     del catalog["codex"]
     created = await call(command=create)
@@ -214,7 +206,7 @@ async def test_create_flow_rechecks_assignment_after_model_discovery(store, prep
 
     monkeypatch.setattr("app.controler.runtime.matching_backends", stop_during_discovery)
     call = flow_route(store, server_runtime(), request.arguments.job_id)
-    reply = await call(command=CreateFlow(task_content="Add tests", model="custom"))
+    reply = await call(command=tools.CreateFlow(task_content="Add tests", model="custom"))
     assert reply.error == "inactive coding assignment"
     assert [row.id for row in ConsoleStore(store.database).flows().items] == [source.id]
 
@@ -243,7 +235,7 @@ async def test_fork_rechecks_authority_before_returning_excerpts(store, prepared
     read = AsyncMock(side_effect=read_and_stop)
     monkeypatch.setattr(runtime.conversations.broker, "query", read)
     other = store.flows.create_flow("other/repo", 1, 99)
-    assert (await call(command=ForkFlow(flow_id=other.id))).error == "fork_source_unavailable"
+    assert (await call(command=tools.ForkFlow(flow_id=other.id))).error == "fork_source_unavailable"
     read.assert_not_awaited()
-    result = await call(command=ForkFlow(flow_id=source.id, through="CSV"))
+    result = await call(command=tools.ForkFlow(flow_id=source.id, through="CSV"))
     assert result.error == "inactive coding assignment" and result.flow_id is None and result.candidates is None

@@ -2,25 +2,31 @@
 
 import json
 import time
+from functools import cache
 
 import httpx
 import jwt
 from cryptography.hazmat.primitives.asymmetric import rsa
-from pydantic import SecretStr
 
 from app.controler.access import OwnerAccess
 from app.controler.config import ServerSettings
 
 
+@cache
+def signing_key():
+    """Keep one test signing key while giving each issuer an independent JWKS cache."""
+    return rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
+
 class AccessIssuer:
     def __init__(self) -> None:
-        self.key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        self.key = signing_key()
         self.kid = "current"
         self.requests = 0
         self.status = 200
         self.body: bytes | None = None
         self.settings = ServerSettings(
-            database_url="postgresql://localhost/test", worker_tokens={"worker": SecretStr("secret")},
+            database_url="postgresql://localhost/test",
             access_issuer="https://test.cloudflareaccess.com", access_audience="test-app",
             access_owner_email="owner@example.com",
         )

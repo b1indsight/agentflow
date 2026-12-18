@@ -176,7 +176,7 @@ class Message[Payload: ToolCall | ToolResult](ProtocolModel):
     performs static checks only; receipt ACKs confer no business completion or authority.
     """
 
-    protocol_version: Literal[59]
+    protocol_version: Literal[54]
     _no_payload_error: ClassVar[str | None] = None
 
     message_id: MessageId

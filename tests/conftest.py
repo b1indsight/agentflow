@@ -1,133 +1,179 @@
+import asyncio
 import os
+import shutil
+import subprocess
+import sys
 from collections.abc import Callable, Iterator
-from datetime import datetime
+from contextlib import closing
+from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
 
-import psycopg
 import pytest
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
 from app.controler.config import ServerSettings
 from app.controler.runtime import ServerRuntime
+from app.domain import models
 from app.domain.models import CodingOutput
 from app.github import Installation, Issue, PullRequest, Repository, ReviewThread
 from app.github import pull_requests as pr_api
 from app.github import repositories as repo_api
 from app.github import threads as thread_api
+from app.persistence.activity import ActivityStore
+from app.persistence.database import Database
+from app.persistence.flows import FlowStore
 from app.persistence.store import Store
-from tests.github import (
-    RecordingGitHub,
-    RecordingIssue,
-    RecordingPullRequest,
-    RecordingRepository,
-    RecordingReviewThread,
-    record_create_push_capability,
-    record_fetch_ref,
-    record_fetch_repository,
-    record_fetch_threads,
-    record_find_pull_request_by_head,
-    record_list_review_threads,
-    record_open_pull_request,
-)
+from tests import github as github_fakes
+from tests.flow_fixtures import enqueue_job, open_flow
+from tests.github import RecordingGitHub
+from tests.workspace_fixtures import register_worker, report_settled
+
+
+@pytest.fixture(scope="session", autouse=True)
+def system_git():
+    # On macOS /usr/bin/git launches the selected developer tool on every call.
+    if sys.platform != "darwin" or shutil.which("git") != "/usr/bin/git":
+        yield
+        return
+    git = subprocess.check_output(["xcrun", "--find", "git"], text=True).strip()
+    with pytest.MonkeyPatch.context() as patch:
+        paths = os.get_exec_path()
+        index = next(i for i, path in enumerate(paths) if os.path.normpath(path) == "/usr/bin")
+        paths.insert(index, os.path.dirname(git))
+        patch.setenv("PATH", os.pathsep.join(paths))
+        yield
+
+
+@pytest.fixture
+def fast_server_poll(monkeypatch):
+    # Keep the real MCP socket, HTTP exchanges and shutdown. Only accelerate Uvicorn's
+    # polling and drain intervals, leaving application sleeps and deadlines unchanged.
+    import uvicorn.server
+
+    class ServerLoop:
+        def __getattr__(self, name):
+            return getattr(asyncio, name)
+
+        async def sleep(self, delay):
+            await asyncio.sleep(min(delay, 0.001))
+
+    monkeypatch.setattr(uvicorn.server, "asyncio", ServerLoop())
+
+
+@pytest.fixture(scope="session")
+async def coding_seed(tmp_path_factory):
+    """Snapshot an initialized bot checkout. Only the immutable hook runs from the template."""
+    from app.worker.workspace.git_identity import configure_git_identity
+    from tests.test_vcs import _git, _git_fixture, copy_git
+
+    templates = {}
+    for scenario, base in (("initial", "main"), ("revision", "main"), ("remote", "trunk")):
+        template = templates[scenario] = tmp_path_factory.mktemp(scenario)
+        seed, _ = _git_fixture(template, base)
+        if scenario == "revision":
+            _git("checkout", "-b", "flow/1", cwd=seed)
+            (seed / "initial.txt").write_text("published by the first agent\n")
+            _git("add", "initial.txt", cwd=seed)
+            _git("commit", "-m", "Initial delivery", cwd=seed)
+            _git("push", "origin", "flow/1", cwd=seed)
+            _git("checkout", base, cwd=seed)
+            # Answer-only turns must start without a configured bot identity.
+            templates["answer"] = tmp_path_factory.mktemp("answer")
+            copy_git(template, templates["answer"])
+        if scenario == "initial":
+            (seed / "AGENTS.md").write_text("Run tests.")
+            _git("add", "AGENTS.md", cwd=seed)
+            _git("commit", "-m", "conventions", cwd=seed)
+            _git("push", "origin", base, cwd=seed)
+        await configure_git_identity(seed, "agentflow[bot]", 7654321)
+
+    def install(tmp_path, root, scenario):
+        seed, remote = copy_git(templates[scenario], tmp_path)
+        target = root / "repos/owner/repo"
+        target.parent.mkdir(parents=True)
+        shutil.move(seed, target)
+        return remote
+
+    return install
 
 
 @pytest.fixture
 def recording_resources(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(repo_api, "fetch_repository", record_fetch_repository)
-    monkeypatch.setattr(repo_api, "fetch_ref", record_fetch_ref)
-    monkeypatch.setattr(Installation, "create_push_capability", record_create_push_capability)
-    monkeypatch.setattr(Repository, "compare_commits", RecordingRepository.compare_commits)
-    monkeypatch.setattr(pr_api, "find_pull_request_by_head", record_find_pull_request_by_head)
-    monkeypatch.setattr(pr_api, "open_pull_request", record_open_pull_request)
-    monkeypatch.setattr(Issue, "refetch", RecordingIssue.refetch)
-    monkeypatch.setattr(Issue, "comment", RecordingIssue.comment)
-    monkeypatch.setattr(Issue, "find_comment", RecordingIssue.find_comment)
-    monkeypatch.setattr(Issue, "fetch_labels", RecordingIssue.fetch_labels)
-    monkeypatch.setattr(Issue, "add_label", RecordingIssue.add_label)
-    monkeypatch.setattr(Issue, "remove_label", RecordingIssue.remove_label)
-    monkeypatch.setattr(Issue, "fetch_comments", RecordingIssue.fetch_comments)
-    monkeypatch.setattr(PullRequest, "refetch", RecordingPullRequest.refetch)
-    monkeypatch.setattr(PullRequest, "comment", RecordingIssue.comment)
-    monkeypatch.setattr(PullRequest, "find_comment", RecordingIssue.find_comment)
-    monkeypatch.setattr(PullRequest, "fetch_labels", RecordingIssue.fetch_labels)
-    monkeypatch.setattr(PullRequest, "add_label", RecordingIssue.add_label)
-    monkeypatch.setattr(PullRequest, "remove_label", RecordingIssue.remove_label)
-    monkeypatch.setattr(PullRequest, "fetch_reviewers", RecordingPullRequest.fetch_reviewers)
-    monkeypatch.setattr(PullRequest, "request_reviewers", RecordingPullRequest.request_reviewers)
-    monkeypatch.setattr(PullRequest, "fetch_comments", RecordingPullRequest.fetch_comments)
-    monkeypatch.setattr(PullRequest, "fetch_reviews", RecordingPullRequest.fetch_reviews)
-    monkeypatch.setattr(thread_api, "list_review_threads", record_list_review_threads)
-    monkeypatch.setattr(thread_api, "fetch_threads", record_fetch_threads)
-    monkeypatch.setattr(PullRequest, "list_files", RecordingPullRequest.list_files)
-    monkeypatch.setattr(PullRequest, "list_review_comments", RecordingPullRequest.list_review_comments)
-    monkeypatch.setattr(ReviewThread, "fetch_comments", RecordingReviewThread.fetch_comments)
-    monkeypatch.setattr(ReviewThread, "refetch", RecordingReviewThread.refetch)
-    monkeypatch.setattr(ReviewThread, "find_reply", RecordingReviewThread.find_reply)
-    monkeypatch.setattr(ReviewThread, "reply", RecordingReviewThread.reply)
-    monkeypatch.setattr(ReviewThread, "fetch_resolution", RecordingReviewThread.fetch_resolution)
-    monkeypatch.setattr(ReviewThread, "resolve", RecordingReviewThread.resolve)
+    monkeypatch.setattr(repo_api, "fetch_repository", github_fakes.record_fetch_repository)
+    monkeypatch.setattr(repo_api, "fetch_ref", github_fakes.record_fetch_ref)
+    monkeypatch.setattr(Installation, "create_push_capability", github_fakes.record_create_push_capability)
+    monkeypatch.setattr(Repository, "compare_commits", github_fakes.RecordingRepository.compare_commits)
+    monkeypatch.setattr(pr_api, "find_pull_request_by_head", github_fakes.record_find_pull_request_by_head)
+    monkeypatch.setattr(pr_api, "open_pull_request", github_fakes.record_open_pull_request)
+    monkeypatch.setattr(thread_api, "list_review_threads", github_fakes.record_list_review_threads)
+    monkeypatch.setattr(thread_api, "fetch_threads", github_fakes.record_fetch_threads)
+    for resource in (Issue, PullRequest):
+        for method in ("comment", "find_comment", "fetch_labels", "add_label", "remove_label"):
+            monkeypatch.setattr(resource, method, getattr(github_fakes.RecordingIssue, method))
+    for method in ("refetch", "fetch_comments"):
+        monkeypatch.setattr(Issue, method, getattr(github_fakes.RecordingIssue, method))
+    for method in ("refetch", "fetch_reviewers", "request_reviewers", "fetch_comments",
+                   "fetch_reviews", "list_files", "list_review_comments"):
+        monkeypatch.setattr(PullRequest, method, getattr(github_fakes.RecordingPullRequest, method))
+    for method in ("fetch_comments", "refetch", "find_reply", "reply", "fetch_resolution", "resolve"):
+        monkeypatch.setattr(ReviewThread, method, getattr(github_fakes.RecordingReviewThread, method))
 
 
-def _assert_flow_ledgers(url: str) -> None:
-    """Fail a test whose Flows no longer replay from their ledger."""
-    from app.persistence.database import Database
-    from app.persistence.flows import FlowStore
+@pytest.fixture(scope="session")
+def schema_admin() -> Iterator[Database]:
+    url = os.getenv("AGENTFLOW_TEST_DATABASE_URL")
+    if not url:
+        pytest.skip("AGENTFLOW_TEST_DATABASE_URL is required for PostgreSQL integration tests")
+    with closing(Database(url)) as admin:
+        yield admin
 
-    database = Database(url)
-    try:
-        with database.connection() as connection:
-            row = connection.execute("SELECT to_regclass('console_activity') AS name").fetchone()
-            ids = [] if row is None or row["name"] is None else [
-                item["id"] for item in connection.execute("SELECT id FROM flows ORDER BY id")
-            ]
-        flows = FlowStore(database)
-        mismatches: dict[int, object] = {}
-        for flow_id in ids:
-            try:
-                differences = flows.verify(flow_id)
-            except ValueError as error:
-                mismatches[flow_id] = str(error)
-                continue
-            if differences:
-                mismatches[flow_id] = differences
-        assert not mismatches, f"Flow rows diverge from their ledger: {mismatches}"
-    finally:
-        database.close()
+
+def _assert_flow_ledgers(database: Database) -> None:
+    """Verify committed rows through a separate connection after application teardown."""
+    with database.connection() as connection:
+        row = connection.execute("SELECT to_regclass('console_activity') AS name").fetchone()
+        if not row or not row["name"]:
+            return
+        ids = [item["id"] for item in connection.execute("SELECT id FROM flows ORDER BY id")]
+    flows = FlowStore(database)
+    mismatches: dict[int, object] = {}
+    for flow_id in ids:
+        try:
+            differences = flows.verify(flow_id)
+        except ValueError as error:
+            mismatches[flow_id] = str(error)
+            continue
+        if differences:
+            mismatches[flow_id] = differences
+    assert not mismatches, f"Flow rows diverge from their ledger: {mismatches}"
 
 
 @pytest.fixture
-def postgresql_url(request: pytest.FixtureRequest) -> Iterator[str]:
-    base_url = os.getenv("AGENTFLOW_TEST_DATABASE_URL")
-    if not base_url:
-        pytest.skip("AGENTFLOW_TEST_DATABASE_URL is required for PostgreSQL integration tests")
-
+def postgresql_url(request: pytest.FixtureRequest, schema_admin: Database) -> Iterator[str]:
     schema = f"test_{uuid4().hex}"
-    with psycopg.connect(base_url, autocommit=True) as connection:
-        connection.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
-
-    schema_url = make_conninfo(base_url, options=f"-c search_path={schema}")
+    name = sql.Identifier(schema)
+    with schema_admin.connection() as connection:
+        connection.execute(sql.SQL("CREATE SCHEMA {}").format(name))
     try:
-        yield schema_url
-        # Tests marked ledger_unverified deliberately write rows the ledger cannot explain.
+        yield make_conninfo(schema_admin.database_url, options=f"-c search_path={schema}")
         if request.node.get_closest_marker("ledger_unverified") is None:
-            _assert_flow_ledgers(schema_url)
+            # Only the admin pool is shared. The search path expires with this transaction.
+            with schema_admin.transaction() as tx, tx.connection() as connection:
+                connection.execute(sql.SQL("SET LOCAL search_path TO {}").format(name))
+                _assert_flow_ledgers(tx)
     finally:
-        with psycopg.connect(base_url, autocommit=True) as connection:
-            connection.execute(
-                sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema))
-            )
+        with schema_admin.connection() as connection:
+            connection.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(name))
 
 
 @pytest.fixture
 def store(postgresql_url: str) -> Iterator[Store]:
-    instance = Store(postgresql_url)
-    instance.init_db()
-    try:
+    with closing(Store(postgresql_url)) as instance:
+        instance.init_db()
         yield instance
-    finally:
-        instance.close()
 
 
 @pytest.fixture
@@ -144,7 +190,6 @@ async def server_runtime(store: Store, monkeypatch: pytest.MonkeyPatch):
         values = {
             "_env_file": None,
             "database_url": store.database.database_url,
-            "worker_tokens": {"worker-1": "worker-secret"},
             "worker_poll_interval": 0.01,
             **(settings or {}),
         }
@@ -163,6 +208,28 @@ async def server_runtime(store: Store, monkeypatch: pytest.MonkeyPatch):
 
 
 @pytest.fixture
+def issue_flow(store):
+    return store.flows.create_flow("owner/repo", 7, 42)
+
+
+@pytest.fixture
+def activity(store):
+    return ActivityStore(store.database)
+
+
+@pytest.fixture
+def clock(store, monkeypatch):
+    clock = SimpleNamespace(now=datetime(2026, 9, 7, tzinfo=UTC))
+    monkeypatch.setattr(store._db, "_clock", lambda: clock.now)
+    return clock
+
+
+@pytest.fixture
+def review_flow(store, clock):
+    return open_flow(store)
+
+
+@pytest.fixture
 def service(store: Store):
     from app.controler.workflow.service import ControlService
 
@@ -170,16 +237,37 @@ def service(store: Store):
 
 
 @pytest.fixture
-async def prepared_initial(store: Store, recording_resources: None, request):
+def delivered_revision_flow(store):
+    flow = store.flows.create_flow("owner/repo", 8, 42)
+    attempt = store.attempts.get_current_attempt(flow)
+    assert attempt is not None
+    attempt.codex_session_id = "old-session"
+    store.attempts.update_attempt(attempt)
+    register_worker(store, "worker-a", repo=flow.repo, epoch="epoch")
+    initial = enqueue_job(store, flow.id, models.JobKind.INITIAL)
+    assert store.assignments.assign_job("worker-a", "initial", "epoch") is not None
+    assert store.assignments.finish_assignment(initial.id, "worker-a", "initial", models.JobState.DONE, "epoch")
+    report_settled(store, initial.id, epoch="epoch")
+    delivery = store.attempts.bind_delivery(flow.required_attempt_id, "flow/1")
+    delivery.pr_number, delivery.state = 17, models.DeliveryState.OPEN
+    delivery.head_sha, delivery.base_branch = "baseline", "main"
+    store.attempts.update_delivery(delivery)
+    return flow
+
+
+@pytest.fixture
+def initial_body():
+    return "Body"
+
+
+@pytest.fixture
+async def prepared_initial(store: Store, recording_resources: None, request, initial_body):
     """Reuse the INITIAL workflow up to its prepared tool receipt, before terminal acceptance."""
     from app.contracts.protocol.common import call_header
     from app.contracts.protocol.execution import CodingResult, CodingTask
     from app.contracts.protocol.tools import FlowToolArguments, FlowToolRequest
     from app.controler.workflow.service import ControlService
-    from app.domain.models import VcsKind
-    from tests.github import RecordingGitHub
     from tests.test_coordinator import claim_coding, coordinator
-    from tests.workspace_fixtures import register_worker
 
     content = getattr(request, "param", None)
     flow = ControlService(database=store.database).create_flow(
@@ -200,8 +288,8 @@ async def prepared_initial(store: Store, recording_resources: None, request):
         **call_header(), method="flow.open_pr",
         arguments=FlowToolArguments(
             job_id=job.id, flow_id=flow.id, attempt_id=task.attempt_id, assignment_token="token",
-            call_id="initial-open", arguments={"title": "Title", "body": "Body"},
-            vcs_backend=VcsKind.GIT, branch=task.branch, commit_sha="abc123", remote_sha="abc123",
+            call_id="initial-open", arguments={"title": "Title", "body": initial_body},
+            vcs_backend=models.VcsKind.GIT, branch=task.branch, commit_sha="abc123", remote_sha="abc123",
         ),
     )
     tool = await subject.tools.execute(request, worker_id="worker-a", connection_epoch="epoch")
@@ -219,14 +307,12 @@ async def prepared_initial(store: Store, recording_resources: None, request):
 @pytest.fixture
 async def completed_open_initial(store: Store, prepared_initial):
     """Continue the same assignment through its persisted terminal and inventory report."""
-    from app.domain.models import JobState
     from tests.test_coordinator import apply_result
-    from tests.workspace_fixtures import report_settled
 
     flow, subject, github, request, result = prepared_initial
     job = store.jobs.get_job(request.arguments.job_id)
     assert job is not None
-    assert await apply_result(subject, job, result) is JobState.DONE
+    assert await apply_result(subject, job, result) is models.JobState.DONE
     report_settled(store, job.id, epoch="epoch")
     completed = store.flows.get_flow(flow.id)
     assert completed is not None

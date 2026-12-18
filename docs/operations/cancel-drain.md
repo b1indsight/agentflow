@@ -69,6 +69,8 @@ blocked。恢复原 journal 不等于证明旧进程结束。不要删除 journa
 
 ## Drain
 
+先运行 `agentflow workers`，将示例中的 `worker-1` 替换为 WORKER 列的实际 ID。NAME 列可重名。
+
 ```sh
 agentflow worker-drain worker-1
 agentflow workers

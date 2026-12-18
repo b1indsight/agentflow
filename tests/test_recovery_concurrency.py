@@ -45,33 +45,6 @@ async def pending_results(store, count):
     return subject.results, jobs
 
 
-async def test_slow_result_does_not_block_another_flow(store, monkeypatch):
-    processor, jobs = await pending_results(store, 2)
-    blocked, release, advanced = asyncio.Event(), asyncio.Event(), asyncio.Event()
-    apply = processor._apply
-
-    async def commit(job_id):
-        if job_id == jobs[0].id:
-            blocked.set()
-            await release.wait()
-        result = await apply(job_id)
-        if job_id == jobs[1].id:
-            advanced.set()
-        return result
-
-    monkeypatch.setattr(processor, "_apply", commit)
-    recovery = asyncio.create_task(processor.recover_pending_results())
-    try:
-        await asyncio.wait_for(blocked.wait(), 2)
-        await asyncio.wait_for(advanced.wait(), 2)
-        assert not recovery.done()
-        assert required(store.jobs.get_job(jobs[0].id)).result_applied_at is None
-        assert required(store.jobs.get_job(jobs[1].id)).state is JobState.FAILED
-    finally:
-        release.set()
-        await recovery
-
-
 async def test_recovery_pool_is_bounded_and_cancellation_joins_all_tasks(store, monkeypatch):
     processor, jobs = await pending_results(store, 20)
     started, release = asyncio.Event(), asyncio.Event()
@@ -119,7 +92,8 @@ async def test_bounded_batches_advance_past_a_persistently_pending_result(store,
     assert [job.id for job in store.jobs.list_unapplied_results()] == [jobs[0].id]
 
 
-async def test_live_application_and_duplicate_sweeps_share_result_lock(store, monkeypatch):
+@pytest.mark.parametrize("live", [False, True])
+async def test_recovery_serializes_one_result_without_blocking_other_flows(store, monkeypatch, live):
     processor, jobs = await pending_results(store, 2)
     entered, release, advanced = asyncio.Event(), asyncio.Event(), asyncio.Event()
     apply = processor._apply
@@ -138,16 +112,21 @@ async def test_live_application_and_duplicate_sweeps_share_result_lock(store, mo
     monkeypatch.setattr(processor, "_apply", commit)
     # Live transport and recovery can observe the same durable inbox. Blocking the
     # actual application detects duplicate application if its shared lock is removed.
-    live = asyncio.create_task(processor.apply(jobs[0].id))
-    await asyncio.wait_for(entered.wait(), 2)
-    recovery = asyncio.create_task(processor.recover_pending_results())
-    duplicate = asyncio.create_task(processor.recover_pending_results())
+    tasks = []
     try:
+        if live:
+            tasks.append(asyncio.create_task(processor.apply(jobs[0].id)))
+            await asyncio.wait_for(entered.wait(), 2)
+            tasks.append(asyncio.create_task(processor.recover_pending_results()))
+        tasks.append(asyncio.create_task(processor.recover_pending_results()))
+        await asyncio.wait_for(entered.wait(), 2)
         await asyncio.wait_for(advanced.wait(), 2)
-        assert not live.done()
+        assert not tasks[0].done()
+        assert required(store.jobs.get_job(jobs[0].id)).result_applied_at is None
+        assert required(store.jobs.get_job(jobs[1].id)).state is JobState.FAILED
     finally:
         release.set()
-        await asyncio.gather(live, recovery, duplicate)
+        await asyncio.gather(*tasks)
     assert calls == [job.id for job in jobs]
     assert store.jobs.list_unapplied_results() == []
     assert all(required(store.flows.get_flow(job.flow_id)).state is FlowState.BLOCKED for job in jobs)
@@ -294,5 +273,5 @@ def test_recovery_limits_are_validated():
     with pytest.raises(ValidationError):
         ServerSettings(
             _env_file=None, database_url="postgresql://localhost/test",
-            worker_tokens={"worker": "secret"}, result_recovery_concurrency=0,
+            result_recovery_concurrency=0,
         )

@@ -1,5 +1,5 @@
 import asyncio
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 from fastapi.testclient import TestClient
 
@@ -31,10 +31,15 @@ async def test_database_failure_is_not_liveness_failure(monkeypatch, server_runt
 async def test_probe_connection_deadline_does_not_block_event_loop(monkeypatch):
     async def blocked(*args, **kwargs): await asyncio.Event().wait()
     monkeypatch.setattr(database.psycopg.AsyncConnection, 'connect', blocked)
+    deadline = asyncio.timeout(None)
+    loop = Mock(wraps=asyncio, timeout=Mock(return_value=deadline))
+    monkeypatch.setattr(database, "asyncio", loop)
     task = asyncio.create_task(database_ready('unused'))
     await asyncio.sleep(0)
     assert not task.done()
-    assert not await asyncio.wait_for(task, timeout=3)
+    loop.timeout.assert_called_once_with(2)
+    deadline.reschedule(asyncio.get_running_loop().time())
+    assert not await asyncio.wait_for(task, timeout=1)
 
 
 def test_worker_probe_is_connection_freshness_not_job_idleness(tmp_path, monkeypatch):

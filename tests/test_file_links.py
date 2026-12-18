@@ -25,7 +25,8 @@ from app.worker.runtime import WorkerRuntime
 from app.worker.state.database import FileLinks
 from app.worker.transport.state import WorkerStateCallbacks
 from tests.access import AccessIssuer
-from tests.test_remote_e2e import QueueConnection, QueueSocket, remote_connection
+from tests.fakes import QueueConnection, QueueSocket
+from tests.test_remote_e2e import remote_connection
 from tests.test_remote_e2e import remote_flow as remote_flow  # noqa: PLC0414
 from tests.test_workspace_dispatch import wait_until
 from tests.worker_fixtures import run_worker
@@ -34,6 +35,7 @@ from tests.worker_fixtures import run_worker
 @asynccontextmanager
 async def connected_files(server_runtime, root):
     runtime = server_runtime()
+    runtime.workers.import_credentials({"worker-1": "worker-secret"})
     frames = []
 
     class RecordingConnection(QueueConnection):
@@ -44,11 +46,11 @@ async def connected_files(server_runtime, root):
     to_worker, to_server = asyncio.Queue(), asyncio.Queue()
     worker = WorkerRuntime(WorkerSettings(
         worker_id="worker-1", worker_token=SecretStr("worker-secret"),
-        serve_ws_url="wss://unused", worker_root=root,
+        serve_ws_url="wss://unused", worker_root=root, trusted_host_execution=False,
     ))
     worker.root_lock.acquire()
     server = asyncio.create_task(serve_worker(
-        QueueSocket(to_server, to_worker), worker_tokens=runtime.worker_tokens,
+        QueueSocket(to_server, to_worker), authenticate=runtime.workers.authenticate_worker,
         serve=runtime.serve_worker_session,
     ))
     client = asyncio.create_task(run_worker(worker, RecordingConnection(to_server, to_worker)))

@@ -12,6 +12,7 @@ import subprocess
 import sys
 import sysconfig
 import time
+import tomllib
 import venv
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
@@ -20,6 +21,7 @@ import pytest
 from typer.testing import CliRunner
 
 from app import cli
+from app.worker.workspace.credentials import inherited_agent_environment
 
 SHA = "2" * 40
 OLD_SHA = "1" * 40
@@ -53,7 +55,14 @@ def installation(tmp_path):
     for path in Path(sysconfig.get_path("purelib")).glob("*.dist-info"):
         if not path.name.startswith("agentflow-"):
             shutil.copytree(path, site / path.name)
-    shutil.copytree(SOURCE / "app", site / "app", ignore=shutil.ignore_patterns("__pycache__"))
+    # Match the distribution even when the developer has built the web client locally.
+    backend = tomllib.loads((SOURCE / "pyproject.toml").read_text())["tool"]["uv"]["build-backend"]
+    excluded = {SOURCE / path for path in backend["source-exclude"]}
+
+    def ignore(directory, names):
+        return [name for name in names if name == "__pycache__" or Path(directory) / name in excluded]
+
+    shutil.copytree(SOURCE / "app", site / "app", ignore=ignore)
     (site / "app" / "__init__.py").write_text(f'INSTALLED_BODY = "{OLD_SHA}"\n')
     metadata = site / "agentflow-0.0.1.dist-info"
     metadata.mkdir()
@@ -154,9 +163,7 @@ subprocess.run = run
 from app.cli import app
 app()
 '''
-    environment = {
-        key: value for key, value in os.environ.items() if not key.startswith("AGENTFLOW_")
-    }
+    environment = inherited_agent_environment(os.environ)
     environment["PATH"] = str(prefix.parent) + os.pathsep + environment["PATH"]
     environment["UV_NO_DEPS"] = "true"
     environment["PIP_TARGET"] = str(prefix.parent / "wrong-target")
@@ -284,7 +291,7 @@ def start_holder(installation, *, updating=False, name="worker-a"):
     prefix, _ = installation
     ready = prefix.parent / f"{name}.ready"
     stop = prefix.parent / f"{name}.stop"
-    env = {key: value for key, value in os.environ.items() if not key.startswith("AGENTFLOW_")}
+    env = inherited_agent_environment(os.environ)
     if updating:
         code = f"""
 import time

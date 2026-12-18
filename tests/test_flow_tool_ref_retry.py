@@ -10,7 +10,7 @@ from app.controler.workers.flow import FlowToolService
 from app.github import GitHubApp, Installation
 from app.github import repositories as repo_api
 from tests.github import NATIVE_FETCH_REF
-from tests.test_github_client import settings
+from tests.github import github_settings as settings
 
 
 @pytest.mark.parametrize("status", [503, 429])

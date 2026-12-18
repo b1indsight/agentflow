@@ -4,23 +4,17 @@ from typing import Literal
 import pytest
 
 from app.communication.session import Session, SessionClosed, SessionOverflow, SessionTimeout
-from app.contracts.protocol.common import (
-    ToolCall,
-    ToolResult,
-    call_header,
-    message_header,
-    result_header,
-)
+from app.contracts.protocol import common
 from app.contracts.protocol.messages import Message
 from tests.fakes import Socket as Socket  # noqa: PLC0414
 
 
-class Call(ToolCall):
+class Call(common.ToolCall):
     method: Literal["test.query", "test.event"]
     value: str = ""
 
 
-class Reply(ToolResult):
+class Reply(common.ToolResult):
     method: Literal["test.query"]
     value: str = ""
 
@@ -30,30 +24,35 @@ class Packet(Message[Call | Reply]):
 
 
 def query(value="") -> Call:
-    return Call(**call_header(), method="test.query", value=value)
+    return Call(**common.call_header(), method="test.query", value=value)
 
 
 def event(value="") -> Call:
-    return Call(**call_header(), method="test.event", value=value)
+    return Call(**common.call_header(), method="test.event", value=value)
 
 
 def reply(call: Call, value: str | None = None) -> Reply:
     return Reply(
-        **result_header(call.message_id),
+        **common.result_header(call.message_id),
         method="test.query",
         value=call.value if value is None else value,
     )
 
 
 def packet(*items: Call | Reply, epoch="epoch", control=None) -> Packet:
-    return Packet(**message_header(epoch), control=control, payload=list(items))
+    return Packet(**common.message_header(epoch), control=control, payload=list(items))
 
 
 def ack(message_id: str) -> Packet:
-    header = message_header(None)
+    header = common.message_header(None)
     header["ack"] = True
     header["ack_id"] = message_id
     return Packet(**header, control=None, payload=[])
+
+
+@pytest.fixture
+def socket():
+    return Socket()
 
 
 def make_session(socket):
@@ -64,96 +63,80 @@ def make_session(socket):
     return session
 
 
+@pytest.fixture
+async def session(socket):
+    instance = make_session(socket)
+    try:
+        yield instance
+    finally:
+        await instance.close()
+
+
 @pytest.mark.parametrize("control", [None, "registered", "heartbeat"])
-async def test_every_payload_keeps_fifo_position_after_consumer_cancellation(control):
-    socket = Socket()
-    session = make_session(socket)
+async def test_every_payload_keeps_fifo_position_after_consumer_cancellation(session, socket, control):
     waiting = asyncio.create_task(session.next_event())
     await asyncio.sleep(0)
     waiting.cancel()
     await asyncio.gather(waiting, return_exceptions=True)
     call = query()
     mixed = packet(event("first"), reply(call), call, event("last"), control=control)
-    try:
-        await socket.incoming.put(mixed.model_dump_json())
-        assert await session.next_event() == mixed
-        if control:
-            receipt = Packet.model_validate_json(await asyncio.wait_for(socket.sent.get(), 1))
-            assert receipt.ack_id == mixed.message_id and not receipt.payload
-        assert socket.sent.empty()  # No request or reply runs outside the owner driver.
-        following = packet(event("next"))
-        await socket.incoming.put(following.model_dump_json())
-        assert await session.next_event() == following
-    finally:
-        await session.close()
+    await socket.incoming.put(mixed.model_dump_json())
+    assert await session.next_event() == mixed
+    if control:
+        receipt = Packet.model_validate_json(await asyncio.wait_for(socket.sent.get(), 1))
+        assert receipt.ack_id == mixed.message_id and not receipt.payload
+    assert socket.sent.empty()  # No request or reply runs outside the owner driver.
+    following = packet(event("next"))
+    await socket.incoming.put(following.model_dump_json())
+    assert await session.next_event() == following
 
 
 @pytest.mark.parametrize("capacity", ["count", "bytes"])
-async def test_bounded_fifo_backpressures_bursts_then_drains_before_disconnect(capacity):
-    socket = Socket()
-    session = make_session(socket)
+async def test_bounded_fifo_backpressures_bursts_then_drains_before_disconnect(session, socket, capacity):
     raw = packet(event("中" * 3_000_000 if capacity == "bytes" else "event")).model_dump_json()
     count = 2 if capacity == "bytes" else 33
-    try:
-        for _ in range(count):
-            socket.incoming.put_nowait(raw)
-        socket.incoming.put_nowait(ConnectionError("lost"))
-        await asyncio.sleep(0)  # Reader fills the bounded FIFO before the consumer resumes.
-        assert len(session._inbox) == (1 if capacity == "bytes" else 32)
-        for _ in range(count):
-            assert await session.next_event() == Packet.model_validate_json(raw)
-        with pytest.raises(ConnectionError, match="lost"):
-            await session.next_event()
-    finally:
-        await session.close()
+    for _ in range(count):
+        socket.incoming.put_nowait(raw)
+    socket.incoming.put_nowait(ConnectionError("lost"))
+    await asyncio.sleep(0)  # Reader fills the bounded FIFO before the consumer resumes.
+    assert len(session._inbox) == (1 if capacity == "bytes" else 32)
+    for _ in range(count):
+        assert await session.next_event() == Packet.model_validate_json(raw)
+    with pytest.raises(ConnectionError, match="lost"):
+        await session.next_event()
 
 
-async def test_receive_deadline_expires_during_wait_and_can_be_disabled():
-    session = make_session(Socket())
-    try:
-        waiting = asyncio.create_task(session.next_event())
-        await asyncio.sleep(0)
-        session.set_receive_timeout(.01)
-        with pytest.raises(SessionTimeout):
-            await asyncio.wait_for(waiting, 1)
-        session.set_receive_timeout(None)
-        assert await session.next_event(until=asyncio.get_running_loop().time() + .01) is None
-    finally:
-        await session.close()
+async def test_receive_deadline_expires_during_wait_and_can_be_disabled(session):
+    waiting = asyncio.create_task(session.next_event())
+    await asyncio.sleep(0)
+    session.set_receive_timeout(.01)
+    with pytest.raises(SessionTimeout):
+        await asyncio.wait_for(waiting, 1)
+    session.set_receive_timeout(None)
+    assert await session.next_event(until=asyncio.get_running_loop().time() + .01) is None
 
 
-async def test_single_oversized_message_is_rejected_without_delivery():
-    socket = Socket()
-    session = make_session(socket)
-    try:
-        socket.incoming.put_nowait(packet(event("中" * 6_000_000)).model_dump_json())
-        with pytest.raises(SessionOverflow):
-            await session.next_event()
-        assert socket.sent.empty()
-    finally:
-        await session.close()
+async def test_single_oversized_message_is_rejected_without_delivery(session, socket):
+    socket.incoming.put_nowait(packet(event("中" * 6_000_000)).model_dump_json())
+    with pytest.raises(SessionOverflow):
+        await session.next_event()
+    assert socket.sent.empty()
 
 
-async def test_consecutive_writes_stay_together_while_another_handler_sends():
-    socket = Socket()
+async def test_consecutive_writes_stay_together_while_another_handler_sends(session, socket):
     socket.release_write.clear()
-    session = make_session(socket)
     first, second, other = (packet(event(value)) for value in ("inventory", "result", "other"))
-    try:
-        group = asyncio.create_task(session.send(first, second))
-        await asyncio.wait_for(socket.write_started.wait(), 1)
-        sibling = asyncio.create_task(session.send(other))
-        socket.release_write.set()
-        assert all(await asyncio.gather(group, sibling))
-        assert [Packet.model_validate_json(socket.sent.get_nowait()) for _ in range(3)] == [
-            first, second, other,
-        ]
-    finally:
-        await session.close()
+    group = asyncio.create_task(session.send(first, second))
+    await asyncio.wait_for(socket.write_started.wait(), 1)
+    sibling = asyncio.create_task(session.send(other))
+    socket.release_write.set()
+    assert all(await asyncio.gather(group, sibling))
+    assert [Packet.model_validate_json(socket.sent.get_nowait()) for _ in range(3)] == [
+        first, second, other,
+    ]
 
 
-async def test_serialized_send_checks_guard_at_actual_write_and_close_joins_without_canceling_caller():
-    socket = Socket()
+async def test_serialized_send_checks_guard_at_actual_write_and_close_joins_without_canceling_caller(socket):
     socket.release_write.clear()
     session = make_session(socket)
     first = asyncio.create_task(session.send(packet(event("first"))))
@@ -238,8 +221,7 @@ async def test_repeated_close_cancellation_still_joins_connection_cleanup():
         await asyncio.gather(close, return_exceptions=True)
 
 
-async def test_control_ack_fifo_piggyback_is_guarded_and_does_not_mutate_caller():
-    socket = Socket()
+async def test_control_ack_fifo_piggyback_is_guarded_and_does_not_mutate_caller(socket):
     session = make_session(socket)
     socket.release_write.clear()
     first = asyncio.create_task(session.send(packet(event("blocking"))))
@@ -280,8 +262,7 @@ async def test_control_ack_fifo_piggyback_is_guarded_and_does_not_mutate_caller(
         await asyncio.gather(first, rejected, sent, return_exceptions=True)
 
 
-async def test_ack_fifo_counts_inflight_write_until_success_and_reader_keeps_progressing():
-    socket = Socket()
+async def test_ack_fifo_counts_inflight_write_until_success_and_reader_keeps_progressing(socket):
     session = make_session(socket)
     socket.release_write.clear()
     try:
@@ -304,24 +285,18 @@ async def test_ack_fifo_counts_inflight_write_until_success_and_reader_keeps_pro
 
 
 @pytest.mark.parametrize("control", [None, "heartbeat"])
-async def test_batch_waits_for_item_capacity_before_any_reply_or_control_effect(control):
-    socket = Socket()
-    session = make_session(socket)
+async def test_batch_waits_for_item_capacity_before_any_reply_or_control_effect(session, socket, control):
     buffered = packet(*(event(str(i)) for i in range(31)))
     following = packet(reply(query()), event("next"), control=control)
-    try:
-        socket.incoming.put_nowait(buffered.model_dump_json())
-        socket.incoming.put_nowait(following.model_dump_json())
-        await asyncio.sleep(0)
-        assert socket.sent.empty()  # A not-yet-buffered control has no receipt ACK.
-        assert await session.next_event() == buffered
-        assert await session.next_event() == following
-    finally:
-        await session.close()
+    socket.incoming.put_nowait(buffered.model_dump_json())
+    socket.incoming.put_nowait(following.model_dump_json())
+    await asyncio.sleep(0)
+    assert socket.sent.empty()  # A not-yet-buffered control has no receipt ACK.
+    assert await session.next_event() == buffered
+    assert await session.next_event() == following
 
 
-async def test_authenticated_initial_control_ack_and_pure_ack_do_not_bind_epoch():
-    socket = Socket()
+async def test_authenticated_initial_control_ack_and_pure_ack_do_not_bind_epoch(socket):
     session = Session[Packet, Packet](socket, parse=Packet.model_validate_json, make_ack=ack)
     initial = packet(epoch=None, control="register")
     session.register_control(initial)
@@ -341,26 +316,21 @@ async def test_authenticated_initial_control_ack_and_pure_ack_do_not_bind_epoch(
         await session.close()
 
 
-async def test_control_only_messages_still_have_a_bounded_business_inbox():
-    socket = Socket()
-    session = make_session(socket)
+async def test_control_only_messages_still_have_a_bounded_business_inbox(session, socket):
     controls = [packet(control="heartbeat") for _ in range(32)]
-    try:
-        for control in controls:
-            await socket.incoming.put(control.model_dump_json())
-            # Drain receipt writes but not the owner inbox: messages, not ACKs/items,
-            # must account for this backlog of unprocessed lease decisions.
-            receipt = Packet.model_validate_json(await asyncio.wait_for(socket.sent.get(), 1))
-            assert receipt.ack_id == control.message_id
-        following = packet(control="heartbeat")
-        await socket.incoming.put(following.model_dump_json())
-        # Wait for the reader to process the extra message without draining its inbox.
-        await socket.incoming.put(ConnectionError("reader barrier"))
-        await asyncio.sleep(0)
-        assert len(session._inbox) == 32 and socket.sent.empty()
-        assert [await session.next_event() for _ in controls] == controls
-        assert await session.next_event() == following
-        with pytest.raises(ConnectionError, match="reader barrier"):
-            await asyncio.wait_for(session.next_event(), 1)
-    finally:
-        await session.close()
+    for control in controls:
+        await socket.incoming.put(control.model_dump_json())
+        # Drain receipt writes but not the owner inbox: messages, not ACKs/items,
+        # must account for this backlog of unprocessed lease decisions.
+        receipt = Packet.model_validate_json(await asyncio.wait_for(socket.sent.get(), 1))
+        assert receipt.ack_id == control.message_id
+    following = packet(control="heartbeat")
+    await socket.incoming.put(following.model_dump_json())
+    # Wait for the reader to process the extra message without draining its inbox.
+    await socket.incoming.put(ConnectionError("reader barrier"))
+    await asyncio.sleep(0)
+    assert len(session._inbox) == 32 and socket.sent.empty()
+    assert [await session.next_event() for _ in controls] == controls
+    assert await session.next_event() == following
+    with pytest.raises(ConnectionError, match="reader barrier"):
+        await asyncio.wait_for(session.next_event(), 1)

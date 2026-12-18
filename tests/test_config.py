@@ -4,7 +4,7 @@ from uuid import UUID
 import pytest
 from pydantic import SecretStr, ValidationError
 
-from app.controler.config import ServerSettings
+from app.controler.config import ServerSettings, WorkerImportSettings
 from app.worker.agents.codex import _codex_environment
 from app.worker.config import WorkerSettings
 from app.worker.runtime import validate_worker_environment
@@ -28,7 +28,6 @@ def test_access_requires_complete_single_owner_configuration(changes: dict[str, 
     values.update(changes)
     with pytest.raises(ValidationError, match="Access"):
         ServerSettings(database_url="postgresql://localhost/test",
-                       worker_tokens={"worker": SecretStr("secret")},
                        access_issuer=values["access_issuer"], access_audience=values["access_audience"],
                        access_owner_email=values["access_owner_email"])
 
@@ -36,7 +35,7 @@ def test_access_requires_complete_single_owner_configuration(changes: dict[str, 
 def test_blank_access_configuration_disables_user_api(monkeypatch, tmp_path) -> None:
     monkeypatch.chdir(tmp_path)
     settings = ServerSettings(database_url="postgresql://localhost/test",
-                              worker_tokens={"worker": SecretStr("secret")}, access_issuer="",
+                              access_issuer="",
                               access_audience=" ", access_owner_email="")
     assert settings.access_issuer is settings.access_audience is settings.access_owner_email is None
     assert "control_api_token" not in ServerSettings.model_fields
@@ -48,7 +47,7 @@ def test_blank_access_configuration_disables_user_api(monkeypatch, tmp_path) -> 
 def test_archive_status_labels_cannot_be_empty_or_conflict(labels):
     with pytest.raises(ValidationError, match="label"):
         ServerSettings(_env_file=None, database_url="postgresql://localhost/test",
-                      worker_tokens={"worker": SecretStr("secret")}, **labels)
+                      **labels)
 
 
 def test_judge_credentials_stay_out_of_config_serialization_and_code_agent_environment(monkeypatch):
@@ -56,8 +55,7 @@ def test_judge_credentials_stay_out_of_config_serialization_and_code_agent_envir
     monkeypatch.setenv("AGENTFLOW_JUDGE_API_KEY", "judge-secret")
     # An upgraded worker can still inherit obsolete credentials from its service account.
     monkeypatch.setenv("FLOWTOOL_JUDGE_API_KEY", "stale-secret")
-    configured = ServerSettings(database_url="postgresql://localhost/test",
-                               worker_tokens={"worker": SecretStr("worker-secret")})
+    configured = ServerSettings(database_url="postgresql://localhost/test")
     assert "judge_model" not in WorkerSettings.model_fields
     assert configured.judge_model == "openai:test"
     assert configured.judge_api_key.get_secret_value() == "judge-secret"
@@ -78,8 +76,6 @@ def test_settings_parse_allowlist_environment_formats(monkeypatch, tmp_path, val
         "AGENTFLOW_DATABASE_URL", "postgresql://agentflow:secret@db.example/agentflow"
     )
 
-    monkeypatch.setenv("AGENTFLOW_WORKER_TOKENS", '{"worker-1":"secret"}')
-
     settings = ServerSettings()  # type: ignore[call-arg]
 
     assert settings.allowlist == expected
@@ -88,22 +84,17 @@ def test_settings_parse_allowlist_environment_formats(monkeypatch, tmp_path, val
     assert settings.database_url == "postgresql://agentflow:secret@db.example/agentflow"
 
 
-def test_serve_settings_require_unique_nonempty_worker_credentials(monkeypatch) -> None:
-    monkeypatch.setenv("AGENTFLOW_DATABASE_URL", "postgresql://localhost/agentflow")
-
+def test_import_settings_require_unique_nonempty_worker_credentials() -> None:
     with pytest.raises(ValidationError):
-        ServerSettings(
-            database_url="postgresql://localhost/agentflow",
+        WorkerImportSettings(
             worker_tokens={"": SecretStr("secret")},
         )
     with pytest.raises(ValidationError):
-        ServerSettings(
-            database_url="postgresql://localhost/agentflow",
+        WorkerImportSettings(
             worker_tokens={"worker-1": SecretStr("")},
         )
     with pytest.raises(ValidationError):
-        ServerSettings(
-            database_url="postgresql://localhost/agentflow",
+        WorkerImportSettings(
             worker_tokens={
                 "worker-1": SecretStr("shared"),
                 "worker-2": SecretStr("shared"),
@@ -126,7 +117,6 @@ def test_worker_settings_do_not_require_control_plane_secrets(monkeypatch, tmp_p
     )
 
     assert settings.worker_repo_workspace_limit == 2
-    assert settings.trusted_host_execution is False
     assert not hasattr(settings, "database_url")
 
     monkeypatch.setenv("AGENTFLOW_WORKER_REPO_WORKSPACE_LIMIT", "4")
@@ -146,30 +136,43 @@ def test_coding_idle_timeout_must_be_positive_and_finite(monkeypatch, backend, t
                        serve_ws_url="wss://control.example/connect")
 
 
-def test_worker_rejects_full_access_without_external_isolation() -> None:
-    with pytest.raises(ValidationError, match="execution isolation"):
-        WorkerSettings(
-            worker_id="worker-1",
-            worker_token=SecretStr("secret"),
-            serve_ws_url="wss://control.example/internal/workers/connect",
-            trusted_host_execution=True,
-        )
-
-
-def test_full_access_worker_rejects_control_plane_environment() -> None:
+@pytest.mark.parametrize("authorization", [None, "true"])
+def test_worker_allows_execution_without_isolation_declaration(monkeypatch, authorization) -> None:
+    monkeypatch.delenv("AGENTFLOW_EXECUTION_ISOLATION", raising=False)
+    if authorization is None:
+        monkeypatch.delenv("AGENTFLOW_TRUSTED_HOST_EXECUTION", raising=False)
+    else:
+        monkeypatch.setenv("AGENTFLOW_TRUSTED_HOST_EXECUTION", authorization)
     settings = WorkerSettings(
-        worker_id="worker-1",
         worker_token=SecretStr("secret"),
         serve_ws_url="wss://control.example/internal/workers/connect",
-        trusted_host_execution=True,
-        execution_isolation="container",
     )
+    assert settings.trusted_host_execution is True
 
     with pytest.raises(RuntimeError, match="control-plane secrets"):
         validate_worker_environment(
             settings,
             {"AGENTFLOW_DATABASE_URL": "postgresql://secret"},
         )
+
+
+@pytest.mark.parametrize("key", [
+    "AgentFlow_Database_Url", "agentflow_github_private_key_path", "AGENTFLOW_github_webhook_secret",
+    "AgentFlow_Judge_Api_Key", "agentflow_metrics_token", "Gh_Token", "github_token",
+])
+def test_control_credentials_are_rejected_and_never_inherited(key):
+    # A differently cased, empty duplicate must not mask a credential on a case-sensitive host.
+    source = {key: "private-value", key.upper(): ""}
+    with pytest.raises(RuntimeError, match=key) as rejected:
+        validate_worker_environment(WorkerSettings(serve_ws_url=None), source)
+    assert "private-value" not in str(rejected.value)
+    assert _codex_environment(source) == {}
+
+
+def test_worker_environment_is_filtered_without_rejecting_valid_worker_settings():
+    source = {"AgentFlow_Worker_Token": "worker", "git_dir": "/parent", "Custom_Mcp_Key": "custom"}
+    validate_worker_environment(WorkerSettings(serve_ws_url=None), source)
+    assert _codex_environment(source) == {"Custom_Mcp_Key": "custom"}
 
 
 def test_worker_settings_do_not_read_the_control_plane_dotenv(
@@ -213,14 +216,12 @@ def test_recovery_timing_settings_require_safe_ordering(monkeypatch) -> None:
     with pytest.raises(ValidationError, match="lease duration"):
         ServerSettings(
             database_url="postgresql://localhost/agentflow",
-            worker_tokens={"worker-1": SecretStr("secret")},
             worker_heartbeat_interval=10,
             worker_lease_duration=20,
         )
     with pytest.raises(ValidationError, match="recovery grace"):
         ServerSettings(
             database_url="postgresql://localhost/agentflow",
-            worker_tokens={"worker-1": SecretStr("secret")},
             worker_heartbeat_interval=10,
             worker_heartbeat_timeout=30,
             worker_lease_duration=31,

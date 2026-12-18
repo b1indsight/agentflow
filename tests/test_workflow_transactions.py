@@ -10,17 +10,8 @@ import pytest
 from app.contracts.protocol.execution import CodingTask, Succeeded
 from app.controler.workflow.creation import FlowService
 from app.controler.workflow.service import ControlService
+from app.domain import models
 from app.domain.flow_policy import FlowEvent
-from app.domain.models import (
-    ArchiveReason,
-    DeliveryState,
-    Flow,
-    FlowState,
-    Job,
-    JobKind,
-    JobState,
-    ReviewItemKind,
-)
 from app.domain.review_models import FeedbackUpdate
 from app.github import GitHubError, GitHubErrorKind
 from app.persistence.database import Database
@@ -78,20 +69,26 @@ def test_locked_flow_reads_state_and_attempt_committed_while_waiting(store, serv
             fresh, tx = context.flow, context.database
             fresh = ControlService(database=tx).resume(fresh, expected_attempt_id=flow.required_attempt_id)
         current, matches = reader.result(timeout=5)
-    assert current.state is FlowState.QUEUED
+    assert current.state is models.FlowState.QUEUED
     assert current.current_attempt_id == fresh.current_attempt_id
     assert not matches
 
 
-def test_trigger_rolls_back_flow_and_job_on_failure(store: Store, service, monkeypatch) -> None:
-    # Reservation without its first job would permanently suppress delivery retries.
-    def fail_enqueue(*args: object, **kwargs: object) -> Job:
+@pytest.mark.parametrize("issue,content", [(700, None), (None, "原子任务\n\n不能留下孤立输入")])
+def test_first_job_failure_rolls_back_flow_and_attempt(store, service, monkeypatch, issue, content):
+    # A reservation without its initial job would suppress retries or orphan a direct task.
+    def fail(self, flow, kind, *args, **kwargs):
+        assert kind is models.JobKind.INITIAL
+        assert self._db._bound_connection is not None and flow.current_attempt_id is not None
         raise RuntimeError("enqueue interrupted")
 
-    monkeypatch.setattr(JobStore, "enqueue_job", fail_enqueue)
+    monkeypatch.setattr(JobStore, "enqueue_job", fail)
     with pytest.raises(RuntimeError, match="enqueue interrupted"):
-        service.create_flow("owner/repo", 700, 42)
-    assert store.flows.get_active_flow("owner/repo", 700) is None
+        service.create_flow("owner/repo", issue, 42, task_content=content)
+    assert store.flows.list_flows() == []
+    assert sql_all(store, "SELECT id FROM attempts") == []
+    if issue:
+        assert store.flows.get_active_flow("owner/repo", issue) is None
 
 
 def test_direct_tasks_keep_independent_inputs_through_retry_and_resume(store: Store, service):
@@ -109,7 +106,7 @@ def test_direct_tasks_keep_independent_inputs_through_retry_and_resume(store: St
     assert fresh is not None
     service.cancel(fresh)
     archived = store.flows.get_flow(first.id)
-    assert archived is not None and archived.state is FlowState.ARCHIVED
+    assert archived is not None and archived.state is models.FlowState.ARCHIVED
     resumed = service.resume(archived, expected_attempt_id=archived.required_attempt_id)
     assert resumed.current_attempt_id != archived.current_attempt_id and resumed.task_content == content
     first, second = store.flows.get_flow(first.id), store.flows.get_flow(second.id)
@@ -119,7 +116,7 @@ def test_direct_tasks_keep_independent_inputs_through_retry_and_resume(store: St
     with store.connection() as connection:
         owners = connection.execute("SELECT count(*) AS n FROM flows WHERE is_issue_owner").fetchone()
         assert owners is not None and owners["n"] == 0
-    assert [job.kind for job in store.jobs.list_jobs(first.id)[-1:]] == [JobKind.INITIAL]
+    assert [job.kind for job in store.jobs.list_jobs(first.id)[-1:]] == [models.JobKind.INITIAL]
 
 
 def test_coding_waits_while_workspace_initialization_is_requeued(store, service):
@@ -127,30 +124,14 @@ def test_coding_waits_while_workspace_initialization_is_requeued(store, service)
     flow = service.create_flow("owner/repo", 8, 42)
     register_worker(store, "worker-1", repo=flow.repo, epoch="epoch")
     initial = store.assignments.assign_job("worker-1", "init", "epoch")
-    assert initial.kind is JobKind.INITIAL
+    assert initial.kind is models.JobKind.INITIAL
     state = store.assignments.defer_preparation(
         initial.id, "worker-1", "init", "epoch", GitHubError(GitHubErrorKind.TRANSIENT, "read", status_code=503),
         max_failures=3, window_seconds=900,
     )
-    assert state is JobState.QUEUED
+    assert state is models.JobState.QUEUED
     assert store.assignments.assign_job("worker-1", "early", "epoch") is None
-    assert [j.kind for j in store.jobs.list_jobs(flow.id)] == [JobKind.INITIAL]
-
-
-def test_direct_task_creation_rolls_back_input_and_initial_job(store: Store, service, monkeypatch):
-    enqueue = JobStore.enqueue_job
-
-    def fail_enqueue(self, flow, kind, *args, **kwargs):
-        if kind is JobKind.INITIAL:
-            raise RuntimeError("enqueue interrupted")
-        return enqueue(self, flow, kind, *args, **kwargs)
-
-    monkeypatch.setattr(JobStore, "enqueue_job", fail_enqueue)
-    with pytest.raises(RuntimeError, match="enqueue interrupted"):
-        service.create_flow(
-            "owner/repo", None, 42, task_content="原子任务\n\n不能留下孤立输入",
-        )
-    assert store.flows.list_flows() == []
+    assert [j.kind for j in store.jobs.list_jobs(flow.id)] == [models.JobKind.INITIAL]
 
 
 @pytest.mark.parametrize("source", ["content", "issue", "pull_request"])
@@ -164,7 +145,6 @@ def test_admin_cli_creates_only_valid_task_inputs(store, monkeypatch, source):
     from app.github import Installation
 
     monkeypatch.setenv("AGENTFLOW_DATABASE_URL", store.database.database_url)
-    monkeypatch.setenv("AGENTFLOW_WORKER_TOKENS", '{"worker":"test-token"}')
     monkeypatch.setattr(cli.github, "GitHubApp", lambda settings: RecordingGitHub())
 
     # Exercise the shared Issue reader, including PR responses from the Issues endpoint.
@@ -213,9 +193,9 @@ def test_retry_rolls_back_with_real_database(store: Store, service, monkeypatch,
     flow = store.flows.create_flow("owner/repo", 702, 42)
     flow = apply_flow_event(store, flow, FlowEvent.RESULT_FAILED)
     if command == "resume":
-        enqueue_job(store, flow.id, JobKind.INITIAL)
+        enqueue_job(store, flow.id, models.JobKind.INITIAL)
         delivery = store.attempts.bind_delivery(flow.required_attempt_id, flow.initial_branch)
-        delivery.state, delivery.pr_number = DeliveryState.OPEN, 17
+        delivery.state, delivery.pr_number = models.DeliveryState.OPEN, 17
         store.attempts.update_delivery(delivery)
         store.reconcile.feedback_seed(10)
         store.reconcile.hint(flow.id)
@@ -238,8 +218,8 @@ def test_retry_rolls_back_with_real_database(store: Store, service, monkeypatch,
 
     before = snapshot()
 
-    def fail_enqueue(self: JobStore, flow: Flow, kind: JobKind, payload: dict | None = None) -> Job:
-        assert kind is JobKind.INITIAL
+    def fail_enqueue(self: JobStore, flow: models.Flow, kind: models.JobKind, payload: dict | None = None) -> models.Job:
+        assert kind is models.JobKind.INITIAL
         raise RuntimeError("enqueue interrupted")
 
     # A failed enqueue must roll back both retry and every repository reset by resume.
@@ -282,8 +262,8 @@ def test_trigger_and_operator_resume_share_issue_reservation(store: Store, servi
     active = store.flows.get_active_flow(flow.repo, flow.issue_number)
     assert active is not None and active.id == (created.id if created else flow.id)
     assert resume_won is (created is None)
-    assert [job.kind for job in store.jobs.list_jobs(active.id) if job.state is JobState.QUEUED] == [
-        JobKind.INITIAL,
+    assert [job.kind for job in store.jobs.list_jobs(active.id) if job.state is models.JobState.QUEUED] == [
+        models.JobKind.INITIAL,
     ]
 
 
@@ -296,15 +276,15 @@ def bound_review_flow(store: Store):
     attempt.codex_session_id = "session"
     store.attempts.update_attempt(attempt)
     delivery = store.attempts.bind_delivery(flow.required_attempt_id, f"flow/{flow.id}")
-    delivery.state, delivery.base_branch, delivery.pr_number = DeliveryState.OPEN, "trunk", 17
+    delivery.state, delivery.base_branch, delivery.pr_number = models.DeliveryState.OPEN, "trunk", 17
     delivery.head_sha = "abc123"
     store.attempts.update_delivery(delivery)
-    initial = enqueue_job(store, flow.id, JobKind.INITIAL)
+    initial = enqueue_job(store, flow.id, models.JobKind.INITIAL)
     assert store.assignments.assign_job("worker-a", "initial-token", "epoch-a") is not None
     # The fixture supplies the delivery directly; no INITIAL process was dispatched.
     # Starting this job would require a real terminal receipt before any later archive.
     assert store.assignments.finish_assignment(
-        initial.id, "worker-a", "initial-token", JobState.DONE, "epoch-a"
+        initial.id, "worker-a", "initial-token", models.JobState.DONE, "epoch-a"
     )
     report_settled(store, initial.id, epoch="epoch-a")
     flow = apply_flow_event(store, flow, FlowEvent.DELIVERY_APPLIED)
@@ -315,7 +295,7 @@ def accepted_coding(store: Store, *, receive: bool = True, started: bool = True)
     """A remote coding assignment for worker journal/stop recovery tests."""
     flow = bound_review_flow(store)
     store.reviews.ingest(flow.id, "coding-review", "pull_request_review", {}, FeedbackUpdate(
-        kind=ReviewItemKind.REVIEW_BODY, github_id=101, author="alice", body="Fix the bound",
+        kind=models.ReviewItemKind.REVIEW_BODY, github_id=101, author="alice", body="Fix the bound",
         updated_at=store.now(), signal="request_changes", submitted=True,
     ), settle_seconds=0, submit_grace_seconds=0)
     batch, = store.reviews.claim_due()
@@ -352,7 +332,7 @@ def test_expired_cancelled_executor_does_not_overwrite_cancelled_flow(store: Sto
     assert flow is not None
     service.cancel(flow)
     running = store.jobs.get_job(job.id)
-    assert running is not None and running.state is JobState.RUNNING
+    assert running is not None and running.state is models.JobState.RUNNING
     store.workers.worker_disconnected("worker-a", "offline", "epoch-a")
     later = store.now() + timedelta(minutes=10)
     monkeypatch.setattr(store._db, "_clock", lambda: later)
@@ -360,8 +340,8 @@ def test_expired_cancelled_executor_does_not_overwrite_cancelled_flow(store: Sto
     execution = store.flows.get_flow_execution(flow.id)
     assert execution is not None and execution.released_at is None
     cancelled = store.flows.get_flow(job.flow_id)
-    assert cancelled is not None and cancelled.state is FlowState.ARCHIVED
-    assert cancelled.archive_reason is ArchiveReason.ABANDONED
+    assert cancelled is not None and cancelled.state is models.FlowState.ARCHIVED
+    assert cancelled.archive_reason is models.ArchiveReason.ABANDONED
 
 
 async def test_accepted_result_survives_expired_worker_recovery(
@@ -374,7 +354,7 @@ async def test_accepted_result_survives_expired_worker_recovery(
     monkeypatch.setattr(store._db, "_clock", lambda: later)
     assert store.assignments.sweep_expired_assignments() == (0, 0)
     flow = store.flows.get_flow(job.flow_id)
-    assert flow is not None and flow.state is FlowState.RUNNING
+    assert flow is not None and flow.state is models.FlowState.RUNNING
     github = RecordingGitHub()
     pull_request = review_context().pull_request
     assert pull_request is not None
@@ -383,7 +363,7 @@ async def test_accepted_result_survives_expired_worker_recovery(
     })
     await coordinator(store, github).results.apply(job.id)
     finished = store.jobs.get_job(job.id)
-    assert finished is not None and finished.state is JobState.DONE
+    assert finished is not None and finished.state is models.JobState.DONE
     execution = store.flows.get_flow_execution(job.flow_id)
     assert execution is not None and execution.released_at is None
 

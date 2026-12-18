@@ -434,8 +434,17 @@ CREATE OR REPLACE TRIGGER dispatch_stop AFTER INSERT ON execution_stops
  FOR EACH ROW WHEN (NEW.state='pending') EXECUTE FUNCTION notify_dispatch();
 """
 
+WORKER_IDENTITIES = """
+CREATE TABLE IF NOT EXISTS worker_identities (
+  worker_id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  token_digest BYTEA UNIQUE NOT NULL
+);
+"""
+
 SCHEMAS = (
     SCHEMA,
+    WORKER_IDENTITIES,
     *COLUMN_ADDITIONS.values(),
     STOP_SCHEMA,
     DISPATCH_NOTIFY,

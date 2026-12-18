@@ -2,24 +2,31 @@
 
 import copy
 import importlib.util
+import io
 import itertools
 import json
-import os
 import re
 import runpy
 import subprocess
 import sys
+from contextlib import redirect_stdout
 from pathlib import Path
+from secrets import token_urlsafe
 from types import SimpleNamespace
 
+import psycopg
 import pytest
+from psycopg import sql
+from psycopg.conninfo import make_conninfo
 
 from app.persistence.schema import SCHEMAS
 from tests.flow_fixtures import sql_exec
+from tests.test_image_event import candidate
+from tests.test_image_event import events as events  # noqa: PLC0414
 
 TOOLS = Path(__file__).parents[1] / "scripts/server_update"
 IMAGE = "ghcr.io/example/serve@sha256:" + "a" * 64
-REAL_RUN = subprocess.run
+
 
 
 class ImageCommands:
@@ -29,29 +36,14 @@ class ImageCommands:
         self.store = store
         self.failure = failure
         self.calls = []
+        self.containers = [
+            {"name": "app", "image": "old:1", "imagePullPolicy": "IfNotPresent"},
+            {"name": "gateway", "image": "gateway:1"},
+        ]
         self.workload = {
             "kind": "StatefulSet",
-            "metadata": {
-                "uid": "workload",
-                "name": "server",
-                "resourceVersion": "1",
-                "generation": 1,
-            },
-            "spec": {
-                "replicas": 1,
-                "template": {
-                    "spec": {
-                        "containers": [
-                            {
-                                "name": "app",
-                                "image": "old:1",
-                                "imagePullPolicy": "IfNotPresent",
-                            },
-                            {"name": "gateway", "image": "gateway:1"},
-                        ],
-                    }
-                },
-            },
+            "metadata": {"uid": "workload", "name": "server", "resourceVersion": "1", "generation": 1},
+            "spec": {"replicas": 1, "template": {"spec": {"containers": self.containers}}},
             "status": {"observedGeneration": 1},
         }
         if failure == "pvc-delete":
@@ -61,47 +53,25 @@ class ImageCommands:
         self.probe = None
         self.probe_result = None
         self.events = []
-        # The live snapshot validates server settings before connecting.
-        self.env = dict(
-            os.environ,
-            AGENTFLOW_DATABASE_URL=store.database_url if store else "unused",
-            AGENTFLOW_WORKER_TOKENS='{"test":"test-token"}',
-        )
 
     def pod(self):
         new = self.workload["metadata"]["generation"] > 2
-        if new and self.failure != "readiness":
-            self.events.append("new-ready")
+        ready = not new or self.failure != "readiness"
+        digest = "old"
+        if new:
+            digest = "wrong" if self.failure == "running-digest" else "checked"
+            if ready:
+                self.events.append("new-ready")
         return {
             "metadata": {
-                "name": "server-0",
-                "uid": "new" if new else "old",
+                "name": "server-0", "uid": "new" if new else "old",
                 "ownerReferences": [{"uid": "workload", "controller": True}],
             },
-            "spec": {
-                "nodeName": "node",
-                # Admission may reorder containers; match the application by name.
-                "containers": list(
-                    reversed(copy.deepcopy(self.workload["spec"]["template"]["spec"]["containers"]))
-                ),
-            },
+            # Admission may reorder containers; match the application by name.
+            "spec": {"nodeName": "node", "containers": copy.deepcopy(self.containers[::-1])},
             "status": {
-                "conditions": [
-                    {
-                        "type": "Ready",
-                        "status": "False" if new and self.failure == "readiness" else "True",
-                    }
-                ],
-                "containerStatuses": [
-                    {
-                        "name": "app",
-                        "imageID": "wrong"
-                        if new and self.failure == "running-digest"
-                        else "checked"
-                        if new
-                        else "old",
-                    }
-                ],
+                "conditions": [{"type": "Ready", "status": str(ready)}],
+                "containerStatuses": [{"name": "app", "imageID": digest}],
             },
         }
 
@@ -119,22 +89,18 @@ class ImageCommands:
                     if patch["path"].endswith("/image"):
                         assert self.old_gone, "must wait for old Pod deletion before replacement"
                     target[path[-1]] = patch["value"]
-            self.workload["metadata"]["generation"] += 1
-            self.workload["metadata"]["resourceVersion"] = str(
-                self.workload["metadata"]["generation"]
-            )
-            self.workload["status"]["observedGeneration"] = self.workload["metadata"]["generation"]
+            metadata = self.workload["metadata"]
+            metadata["generation"] += 1
+            metadata["resourceVersion"] = str(metadata["generation"])
+            self.workload["status"]["observedGeneration"] = metadata["generation"]
             return self.workload
         if resource == "node/node":
             return {"metadata": {"name": "node"}}
         if resource == "statefulset/server":
             return self.workload
         if resource == "horizontalpodautoscalers":
-            return {
-                "items": [{"spec": {"scaleTargetRef": {"kind": "StatefulSet", "name": "server"}}}]
-                if self.failure == "hpa"
-                else []
-            }
+            hpa = {"spec": {"scaleTargetRef": {"kind": "StatefulSet", "name": "server"}}}
+            return {"items": [hpa] if self.failure == "hpa" else []}
         assert resource == "pods"
         if self.workload["spec"]["replicas"] == 0:
             self.stopped_reads += 1
@@ -173,37 +139,35 @@ class ImageCommands:
         # the production checker all execute against the real test PostgreSQL.
         # CI requires TCP password auth. Give the probe role its own password,
         # preserving its non-superuser privileges instead of running DDL as admin.
-        bootstrap = (
-            "import os, psycopg\n"
-            "from secrets import token_urlsafe\n"
-            "from psycopg import sql\n"
-            "from psycopg.conninfo import make_conninfo\n"
-            "import app.persistence.schema as schema\n"
-            f"schema.SCHEMAS = {schemas!r}\n"
-            "namespace = {'__name__': 'column_probe'}\n"
-            f"exec({check[2]!r}, namespace)\n"
-            "dsn = os.environ['AGENTFLOW_DATABASE_URL']\n"
-            "password = token_urlsafe(32)\n"
-            "def connect(database, user):\n"
-            "    if user == 'postgres':\n"
-            "        return psycopg.connect(make_conninfo(dsn, dbname=database), autocommit=True)\n"
-            "    with psycopg.connect(dsn, autocommit=True) as admin:\n"
-            "        admin.execute(sql.SQL('ALTER ROLE {} PASSWORD {}').format(\n"
-            "            sql.Identifier(user), sql.Literal(password)))\n"
-            "    return psycopg.connect(\n"
-            "        make_conninfo(dsn, dbname=database, user=user, password=password),\n"
-            "        autocommit=True)\n"
-            "namespace['connect'] = connect\n"
-            "namespace['main']()\n"
-        )
-        return REAL_RUN(
-            [sys.executable, "-c", bootstrap, check[3]],
-            text=True,
-            capture_output=True,
-            env=self.env,
-            check=False,
-            timeout=30,
-        )
+        dsn = self.store.database_url
+        password = token_urlsafe(32)
+
+        def connect(database, user):
+            if user == "postgres":
+                return psycopg.connect(make_conninfo(dsn, dbname=database), autocommit=True)
+            with psycopg.connect(dsn, autocommit=True) as admin:
+                admin.execute(sql.SQL("ALTER ROLE {} PASSWORD {}").format(
+                    sql.Identifier(user), sql.Literal(password)))
+            return psycopg.connect(make_conninfo(dsn, dbname=database, user=user, password=password),
+                                   autocommit=True)
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr("app.persistence.schema.SCHEMAS", schemas)
+            return self.column_check(check, check[3], connect)
+
+    def column_check(self, command, argument, connect=None):
+        spec = importlib.util.spec_from_file_location("column_probe", TOOLS / "column-check.py")
+        checker = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(checker)
+        output = io.StringIO()
+        with pytest.MonkeyPatch.context() as patch, redirect_stdout(output):
+            patch.setattr(sys, "argv", ["column-check", argument])
+            if connect:
+                checker.connect = connect
+            else:
+                patch.setenv("AGENTFLOW_DATABASE_URL", self.store.database_url)
+            checker.main()
+        return subprocess.CompletedProcess(command, 0, output.getvalue(), "")
 
     def __call__(self, command, *, input=None, **kwargs):
         self.calls.append(tuple(command))
@@ -223,27 +187,12 @@ class ImageCommands:
             self.events.append("schema-snapshot")
             assert input == (TOOLS / "column-check.py").read_text()
             if self.store is None:
-                return subprocess.CompletedProcess(
-                    command,
-                    0,
-                    json.dumps(
-                        {
-                            "name": "public",
-                            "statements": ["CREATE TABLE sample (id INT)"],
-                            "columns": [{"table": "sample", "column": "id", "type": "integer"}],
-                        }
-                    ),
-                    "",
-                )
-            return REAL_RUN(
-                [sys.executable, "-", *inner[2:]],
-                input=input,
-                text=True,
-                capture_output=True,
-                env=self.env,
-                check=False,
-                timeout=15,
-            )
+                snapshot = {
+                    "name": "public", "statements": ["CREATE TABLE sample (id INT)"],
+                    "columns": [{"table": "sample", "column": "id", "type": "integer"}],
+                }
+                return subprocess.CompletedProcess(command, 0, json.dumps(snapshot), "")
+            return self.column_check(command, "--snapshot")
         if operation == "create":
             self.probe = json.loads(input)
             self.probe["metadata"]["uid"] = "probe-" + str(self.events.count("probe-create"))
@@ -284,23 +233,14 @@ class ImageCommands:
                     )
                 )
                 assert self.probe_result.returncode == 0, self.probe_result.stderr
-            result = {
-                "metadata": self.probe["metadata"],
-                "spec": self.probe["spec"],
-                "status": {
-                    "phase": "Failed" if self.failure == "pull" else "Running",
-                    "containerStatuses": [
-                        {
-                            "name": "check",
-                            "imageID": "checked",
-                            "state": {"terminated": {"exitCode": self.probe_result.returncode}}
-                            if self.probe_result is not None
-                            else {},
-                        },
-                        {"name": "postgres", "state": {"running": {}}},
-                    ],
-                },
-            }
+            state = {"terminated": {"exitCode": self.probe_result.returncode}} if self.probe_result else {}
+            result = {**self.probe, "status": {
+                "phase": "Failed" if self.failure == "pull" else "Running",
+                "containerStatuses": [
+                    {"name": "check", "imageID": "checked", "state": state},
+                    {"name": "postgres", "state": {"running": {}}},
+                ],
+            }}
         elif operation == "get" and resource == "pod/server-0":
             result = self.pod()
         else:
@@ -318,6 +258,25 @@ class ImageCommands:
         return subprocess.CompletedProcess(command, 0, json.dumps(copy.deepcopy(result)), "")
 
 
+def deployment_args(tmp_path):
+    return [
+        "--context",
+        "test-context",
+        "--namespace",
+        "test-namespace",
+        "--workload",
+        "statefulset/server",
+        "--container",
+        "app",
+        "--node",
+        "node",
+        "--timeout",
+        "4",
+        "--state-dir",
+        str(tmp_path),
+    ]
+
+
 @pytest.fixture
 def invoke_image_update(monkeypatch, tmp_path):
     spec = importlib.util.spec_from_file_location(
@@ -332,25 +291,7 @@ def invoke_image_update(monkeypatch, tmp_path):
             module, "time", SimpleNamespace(monotonic=lambda: next(ticks), sleep=lambda _: None)
         )
         monkeypatch.setattr(module.subprocess, "run", commands)
-        arguments = [
-            "update",
-            "--context",
-            "test-context",
-            "--namespace",
-            "test-namespace",
-            "--workload",
-            "statefulset/server",
-            "--container",
-            "app",
-            "--node",
-            "node",
-            "--image",
-            IMAGE,
-            "--timeout",
-            "4",
-            "--state-dir",
-            str(tmp_path),
-        ]
+        arguments = ["update", *deployment_args(tmp_path), "--image", IMAGE]
         monkeypatch.setattr(sys, "argv", arguments + (["--apply"] if apply else []))
         return module.main()
 
@@ -364,7 +305,6 @@ def test_snapshot_across_updater_versions(store, monkeypatch):
 
     monkeypatch.delattr("app.persistence.database.required")
     monkeypatch.setenv("AGENTFLOW_DATABASE_URL", store.database_url)
-    monkeypatch.setenv("AGENTFLOW_WORKER_TOKENS", '{"test":"test-token"}')
     snapshot = runpy.run_path(str(TOOLS / "column-check.py"))["snapshot"]()
     assert required(snapshot["columns"])
 
@@ -372,7 +312,7 @@ def test_snapshot_across_updater_versions(store, monkeypatch):
 @pytest.mark.parametrize("apply", [False, True])
 def test_preflight_and_deployment_order(invoke_image_update, tmp_path, capsys, apply):
     commands = ImageCommands()
-    commands.workload["spec"]["template"]["spec"]["containers"][0]["env"] = [
+    commands.containers[0]["env"] = [
         {
             "name": "AGENTFLOW_DATABASE_URL",
             "value": "postgresql://user:TEST-UPDATER-SECRET@localhost/database",
@@ -485,7 +425,7 @@ def test_same_image_cli_resumes_cutover_without_restarting_ready_server(
     assert commands.events.count("probe-create") == 1
     assert commands.probe is None
     assert commands.workload["spec"]["replicas"] == 1
-    assert commands.workload["spec"]["template"]["spec"]["containers"][0]["image"] == IMAGE
+    assert commands.containers[0]["image"] == IMAGE
     assert json.loads(next(tmp_path.glob("*/operation.json")).read_text())["status"] == "complete"
 
 
@@ -522,11 +462,11 @@ def test_retry_does_not_override_conflicting_image_target_or_record(
     commands = ImageCommands(failure="readiness")
     assert invoke_image_update(commands) == 1
     if conflict == "image":
-        commands.workload["spec"]["template"]["spec"]["containers"][0]["image"] = "foreign:latest"
+        commands.containers[0]["image"] = "foreign:latest"
     elif conflict == "uid":
         commands.workload["metadata"]["uid"] = "recreated"
     elif conflict == "config":
-        commands.workload["spec"]["template"]["spec"]["containers"][1]["image"] = "foreign-sidecar"
+        commands.containers[1]["image"] = "foreign-sidecar"
     else:
         next(tmp_path.glob("*/operation.json")).write_text("{corrupt")
     patches = [c for c in commands.calls if "patch" in c]
@@ -611,51 +551,23 @@ def test_changed_candidate_inputs_are_not_reused_or_deleted(invoke_image_update)
     assert "scale-zero" not in commands.events
 
 
-def test_queue_cli_resumes_completed_deployment_after_event_write_failure(monkeypatch, tmp_path):
+def test_queue_cli_resumes_completed_deployment_after_event_write_failure(events, monkeypatch, tmp_path):
     # Exercise the real event CLI wiring to Update.apply, not only a deploy callback.
-    spec = importlib.util.spec_from_file_location("image_event_e2e", TOOLS / "image_event.py")
-    events = importlib.util.module_from_spec(spec)
-    monkeypatch.setitem(sys.modules, spec.name, events)
-    spec.loader.exec_module(events)
-    target = [
-        "--context",
-        "test-context",
-        "--namespace",
-        "test-namespace",
-        "--workload",
-        "statefulset/server",
-        "--container",
-        "app",
-        "--node",
-        "node",
-        "--timeout",
-        "4",
-        "--state-dir",
-        str(tmp_path),
-    ]
+    target = deployment_args(tmp_path)
     monkeypatch.setattr(sys, "argv", ["image-event", "init", *target])
     events.main()
     queue = events.Queue(next(tmp_path.iterdir()))
     sha = "a" * 40
     queue.enqueue(2, 1, sha)
-    image = "ghcr.io/b1indsight/agentflow-serve@sha256:" + "b" * 64
-    monkeypatch.setattr(
-        events,
-        "resolve",
-        lambda *_: {
-            "run_id": 2,
-            "attempt": 1,
-            "sha": sha,
-            "run_number": 2,
-            "image": image,
-        },
-    )
+    publication = candidate(2, 1, sha)
+    monkeypatch.setattr(events, "resolve", lambda *_: publication)
     # Once verified, the image stays selected even if a later push advances main.
     monkeypatch.setattr(
         events, "github", lambda _: pytest.fail("must not recheck main after resolving the image")
     )
     commands = ImageCommands()
     monkeypatch.setattr(subprocess, "run", commands)
+    monkeypatch.setattr("time.sleep", lambda _: None)
     # The queue CLI always deploys; retry after event persistence fails must not restart it.
     monkeypatch.setattr(sys, "argv", ["image-event", "run", *target, "--once"])
     with monkeypatch.context() as failure:
@@ -666,6 +578,6 @@ def test_queue_cli_resumes_completed_deployment_after_event_write_failure(monkey
     assert json.loads((queue.directory / "operation.json").read_text())["status"] == "complete"
     events.main()
     assert queue.events()[0].state == "deployed"
-    assert commands.workload["spec"]["template"]["spec"]["containers"][0]["image"] == image
+    assert commands.containers[0]["image"] == publication["image"]
     assert commands.events.count("scale-zero") == commands.events.count("scale-one") == 1
     assert commands.probe is None

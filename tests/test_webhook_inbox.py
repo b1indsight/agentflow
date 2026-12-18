@@ -24,9 +24,8 @@ from app.persistence.workers import SettingsStore, TextSetting
 from app.plugins import get_plugin_manager
 from app.plugins.hookspecs import hookimpl
 from tests.flow_fixtures import sql_all, sql_exec, sql_one
-from tests.github import RecordingGitHub
-from tests.test_github_client import app_client, response
-from tests.test_github_client import settings as app_settings
+from tests.github import RecordingGitHub, app_client, response, rest_client
+from tests.github import github_settings as app_settings
 
 
 def settings():
@@ -76,17 +75,16 @@ def test_pushes_that_do_not_change_skill_source_do_not_wake_workers(store):
 
 
 def test_received_delivery_survives_new_consumer_and_duplicate(store):
-    inbox = store.webhooks
-    receive(inbox)
-    receive(inbox)
-    assert inbox.list()[0].state == "pending"
+    receive(store.webhooks)
+    receive(store.webhooks)
+    assert store.webhooks.list()[0].state == "pending"
     assert consumer(store).sweep() == 1
     flow = store.flows.get_active_flow("owner/repo", 7)
     assert flow is not None
-    receive(inbox)
+    receive(store.webhooks)
     assert consumer(store).sweep() == 0
     assert store.flows.get_active_flow("owner/repo", 7).id == flow.id
-    assert inbox.list()[0].state == "done"
+    assert store.webhooks.list()[0].state == "done"
 
 
 @pytest.mark.parametrize("kind,retry_after,delay,cancel", [
@@ -129,9 +127,7 @@ async def test_bot_lookup_retries_without_claiming_receipts(
             raise GitHubError(kind, "get_app", retry_after=retry_after)
         return response(SimpleNamespace(id=123, slug="agentflow-bot"))
 
-    app_client(monkeypatch, lambda **kwargs: SimpleNamespace(
-        rest=SimpleNamespace(apps=SimpleNamespace(async_get_authenticated=get_app)),
-    ))
+    app_client(monkeypatch, lambda **kwargs: rest_client(apps={"async_get_authenticated": get_app}))
     with pytest.raises(RuntimeError):
         worker.sweep()
     assert store.webhooks.list()[0].attempts == 0
@@ -163,8 +159,7 @@ async def test_bot_lookup_retries_without_claiming_receipts(
 
 
 def test_failure_after_event_reservation_rolls_back_business_and_replays(store, monkeypatch):
-    inbox = store.webhooks
-    receive(inbox)
+    receive(store.webhooks)
     trigger = ControlService.create_flow
 
     def fail_after_trigger(self, *args, **kwargs):
@@ -175,7 +170,7 @@ def test_failure_after_event_reservation_rolls_back_business_and_replays(store, 
     consumer(store).sweep()
     assert not store.webhooks.event_seen("one")
     assert store.flows.get_active_flow("owner/repo", 7) is None
-    assert inbox.list()[0].error_code == "RuntimeError"
+    assert store.webhooks.list()[0].error_code == "RuntimeError"
     monkeypatch.setattr(ControlService, "create_flow", trigger)
     sql_exec(store, "UPDATE events SET next_at=%s WHERE state='pending'", (store.now(),))
     consumer(store).sweep()
@@ -184,11 +179,10 @@ def test_failure_after_event_reservation_rolls_back_business_and_replays(store, 
 
 
 def test_expired_claim_is_replayed_but_old_ack_cannot_complete_it(store, monkeypatch):
-    inbox = store.webhooks
     now = store.now()
     store._db._clock = lambda: now
     for number in range(1, 51):
-        receive(inbox, str(number), payload(number))
+        receive(store.webhooks, str(number), payload(number))
     claim = WebhookStore.claim
 
     def pause_after_last_claim(self):
@@ -205,7 +199,7 @@ def test_expired_claim_is_replayed_but_old_ack_cannot_complete_it(store, monkeyp
     assert not store.webhooks.event_seen("50")
     assert worker.sweep() == 1
     assert store.webhooks.event_seen("50")
-    assert all(item.state == "done" for item in inbox.list())
+    assert all(item.state == "done" for item in store.webhooks.list())
 
 
 def test_poison_delivery_does_not_block_following_event_and_can_retry(store, monkeypatch):
@@ -217,32 +211,30 @@ def test_poison_delivery_does_not_block_following_event_and_can_retry(store, mon
         return trigger(self, repo, number, installation, **kwargs)
 
     monkeypatch.setattr(ControlService, "create_flow", unavailable)
-    inbox = store.webhooks
-    receive(inbox, "bad")
-    receive(inbox, "later", payload(9))
+    receive(store.webhooks, "bad")
+    receive(store.webhooks, "later", payload(9))
     following = payload(8)
     following["repository"]["full_name"] = "owner/other"
-    receive(inbox, "good", following)
+    receive(store.webhooks, "good", following)
     for _ in range(10):
         sql_exec(store, "UPDATE events SET next_at=%s WHERE delivery_id='bad'", (store.now(),))
         consumer(store).sweep()
-    rows = {row.delivery_id: row for row in inbox.list()}
+    rows = {row.delivery_id: row for row in store.webhooks.list()}
     assert rows["bad"].state == "blocked" and rows["bad"].attempts == 10
     assert rows["later"].state == "pending"
     assert rows["good"].state == "done"
     assert store.flows.get_active_flow("owner/other", 8) is not None
     assert store.flows.get_active_flow("owner/repo", 9) is None
     monkeypatch.setattr(ControlService, "create_flow", trigger)
-    assert inbox.retry("bad")
-    assert not inbox.retry("good")
+    assert store.webhooks.retry("bad")
+    assert not store.webhooks.retry("good")
     assert consumer(store).sweep() == 2
     assert store.flows.get_active_flow("owner/repo", 7) is not None
     assert store.flows.get_active_flow("owner/repo", 9) is not None
 
 
 def test_failed_completion_rolls_back_business_and_notifications(store, service, monkeypatch):
-    inbox = store.webhooks
-    receive(inbox)
+    receive(store.webhooks)
 
     def unavailable(*args):
         raise OperationalError("connection lost at completion")
@@ -273,92 +265,87 @@ def test_webhook_transaction_does_not_rebind_the_root_service(store, service):
 
 
 def test_cleanup_preserves_pending_and_dedup_identity(store):
-    inbox = store.webhooks
-    receive(inbox)
+    receive(store.webhooks)
     consumer(store).sweep()
-    receive(inbox, "pending", payload(8))
+    receive(store.webhooks, "pending", payload(8))
     sql_exec(store, "UPDATE events SET received_at=%s, processed_at=%s WHERE delivery_id='one'",
                  (store.now()-timedelta(days=8), store.now()-timedelta(days=8)))
-    inbox.cleanup()
-    rows = {row.delivery_id: row for row in inbox.list()}
+    store.webhooks.cleanup()
+    rows = {row.delivery_id: row for row in store.webhooks.list()}
     assert rows["one"].payload is None
     assert rows["pending"].payload is not None
-    receive(inbox)
+    receive(store.webhooks)
     assert consumer(store).sweep() == 1  # only the pending second Issue
 
 
 def test_receipt_expiration_keeps_only_business_registrations(store, postgresql_url):
     # An ignored webhook and one registered directly both complete; only the latter
     # must suppress business processing if GitHub redelivers after receipt expiry.
-    inbox = store.webhooks
     now = store.now()
     store._db._clock = lambda: now
-    assert inbox.record_event("registered", "issues", None, payload())
-    assert not inbox.list() and inbox.claim() is None
+    assert store.webhooks.record_event("registered", "issues", None, payload())
+    assert not store.webhooks.list() and store.webhooks.claim() is None
     assert not any(s.family == "inbox" for s in read_snapshot(postgresql_url).samples)
-    receive(inbox, "ignored")
-    receive(inbox, "registered")
+    receive(store.webhooks, "ignored")
+    receive(store.webhooks, "registered")
     now += timedelta(days=91)  # An old receipt with recent completion is not expired.
     for name in ("ignored", "registered"):
-        item = inbox.claim()
-        assert item.delivery_id == name and inbox.complete(item)
-    inbox.cleanup()
-    assert len(inbox.list()) == 2
-    assert not inbox.event_seen("ignored")
+        item = store.webhooks.claim()
+        assert item.delivery_id == name and store.webhooks.complete(item)
+    store.webhooks.cleanup()
+    assert len(store.webhooks.list()) == 2
+    assert not store.webhooks.event_seen("ignored")
     now += timedelta(days=8)
-    inbox.cleanup()
-    assert all(row.payload is None for row in inbox.list())
+    store.webhooks.cleanup()
+    assert all(row.payload is None for row in store.webhooks.list())
     with pytest.raises(DeliveryConflict):
-        receive(inbox, "registered", payload(9))
+        receive(store.webhooks, "registered", payload(9))
     with pytest.raises(DeliveryConflict):
-        inbox.receive("registered", "other", payload(), inbox.list()[0].body_digest)
+        store.webhooks.receive("registered", "other", payload(), store.webhooks.list()[0].body_digest)
     now += timedelta(days=83)
-    inbox.cleanup()
-    assert not inbox.list()
+    store.webhooks.cleanup()
+    assert not store.webhooks.list()
     assert sql_all(store, "SELECT delivery_id, payload FROM events") == [
         {"delivery_id": "registered", "payload": None},
     ]
-    receive(inbox, "first")
-    receive(inbox, "registered")
-    first = inbox.claim()
-    assert first.delivery_id == "first" and inbox.complete(first)
-    assert consumer(store).sweep() == 1 and inbox.event_seen("registered")
+    receive(store.webhooks, "first")
+    receive(store.webhooks, "registered")
+    first = store.webhooks.claim()
+    assert first.delivery_id == "first" and store.webhooks.complete(first)
+    assert consumer(store).sweep() == 1 and store.webhooks.event_seen("registered")
     assert store.flows.get_active_flow("owner/repo", 7) is None
 
 
 def test_concurrent_claim_skips_locked_repository_not_just_locked_row(store):
     # A second consumer may pass an uncommitted claim to run an unrelated repo,
     # but may not skip that claim to take a later webhook in the same repo.
-    inbox = store.webhooks
     now = store.now()
     store._db._clock = lambda: now
-    receive(inbox, "head")
-    receive(inbox, "tail")
-    receive(inbox, "other", {"repository": {"full_name": "owner/other"}})
+    receive(store.webhooks, "head")
+    receive(store.webhooks, "tail")
+    receive(store.webhooks, "other", {"repository": {"full_name": "owner/other"}})
     with store.transaction() as first:
         old = first.webhooks.claim()
         assert old.delivery_id == "head"
-        other = inbox.claim()
-        assert other.delivery_id == "other" and inbox.complete(other)
-        assert inbox.claim() is None
+        other = store.webhooks.claim()
+        assert other.delivery_id == "other" and store.webhooks.complete(other)
+        assert store.webhooks.claim() is None
     now += timedelta(seconds=61)
-    current = inbox.claim()
+    current = store.webhooks.claim()
     assert current.delivery_id == old.delivery_id and current.claim_token != old.claim_token
-    assert not inbox.lock(old) and not inbox.complete(old)
-    assert inbox.complete(current) and inbox.claim().delivery_id == "tail"
+    assert not store.webhooks.lock(old) and not store.webhooks.complete(old)
+    assert store.webhooks.complete(current) and store.webhooks.claim().delivery_id == "tail"
 
 
 def test_concurrent_duplicate_receipts_are_consumed_once(store):
-    inbox = store.webhooks
     with ThreadPoolExecutor(max_workers=2) as pool:
-        list(pool.map(lambda _: receive(inbox), range(2)))
+        list(pool.map(lambda _: receive(store.webhooks), range(2)))
     assert consumer(store).sweep() == 1
     assert consumer(store).sweep() == 0
     assert store.flows.get_active_flow("owner/repo", 7) is not None
 
 
 def test_distinct_receipt_waits_for_older_repository_transaction(store: Store) -> None:
-    inbox = store.webhooks
     backend: Queue[int] = Queue()
 
     def second_receipt():
@@ -384,12 +371,12 @@ def test_distinct_receipt_waits_for_older_repository_transaction(store: Store) -
                 assert not pending.done(), "later receipt committed before the older transaction"
                 assert monotonic() < deadline, "later receipt never waited on the repository lock"
                 Event().wait(0.01)
-            assert inbox.claim() is None
+            assert store.webhooks.claim() is None
         pending.result(timeout=5)
-    claim = inbox.claim()
+    claim = store.webhooks.claim()
     assert claim is not None and claim.delivery_id == "first"
-    assert inbox.complete(claim)
-    claim = inbox.claim()
+    assert store.webhooks.complete(claim)
+    claim = store.webhooks.claim()
     assert claim is not None and claim.delivery_id == "second"
 
 
@@ -409,8 +396,7 @@ def test_all_business_routes_rollback_with_receipt(store, monkeypatch, event, ac
     item = {"id": 101, "body": "Please improve validation", "user": {"login": "alice"},
             "state": "commented", "updated_at": "2026-09-18T01:00:00Z"}
     body.update(comment=item, review=item)
-    inbox = store.webhooks
-    inbox.receive("route", event, body, hashlib.sha256(json.dumps(body).encode()).hexdigest())
+    store.webhooks.receive("route", event, body, hashlib.sha256(json.dumps(body).encode()).hexdigest())
 
     # Receipt-local construction must keep the supplied plugin and run its hook only
     # after commit; failed completion must not leak an external merge notification.
@@ -420,11 +406,11 @@ def test_all_business_routes_rollback_with_receipt(store, monkeypatch, event, ac
     class MergeObserver:
         @hookimpl
         def on_merged(self, flow):
-            observed.append((flow.id, inbox.list()[0].state))
+            observed.append((flow.id, store.webhooks.list()[0].state))
 
         @hookimpl
         def on_flow_state(self, flow):
-            statuses.append((flow.state, inbox.list()[0].state))
+            statuses.append((flow.state, store.webhooks.list()[0].state))
 
     plugins = get_plugin_manager()
     plugins.register(MergeObserver())
@@ -450,13 +436,12 @@ def test_all_business_routes_rollback_with_receipt(store, monkeypatch, event, ac
     assert statuses == []
     sql_exec(store, "UPDATE events SET next_at=%s WHERE state='pending'", (store.now(),))
     worker.sweep()
-    assert inbox.list()[0].state == "done"
+    assert store.webhooks.list()[0].state == "done"
     assert store.webhooks.event_seen("route")
     assert observed == ([(flow.id, "done")] if event == "pull_request" else [])
     assert statuses == ([(FlowState.ARCHIVED, "done")] if event in {"issues", "pull_request"} else [])
 
 
-@pytest.mark.asyncio
 async def test_consumer_shutdown_waits_for_db_transaction_without_blocking_loop(store, monkeypatch):
     started, release = Event(), Event()
     worker = consumer(store)
@@ -477,16 +462,15 @@ async def test_consumer_shutdown_waits_for_db_transaction_without_blocking_loop(
 
 
 def test_retry_cannot_be_overtaken_by_cancellation(store, monkeypatch):
-    inbox = store.webhooks
     trigger = ControlService.create_flow
-    receive(inbox, 'trigger')
+    receive(store.webhooks, 'trigger')
     def fail(*args, **kwargs):
         raise RuntimeError('transient failure')
     monkeypatch.setattr(ControlService, 'create_flow', fail)
     consumer(store).sweep()
     cancelled = payload()
     cancelled['action'] = 'unlabeled'
-    receive(inbox, 'cancel', cancelled)
+    receive(store.webhooks, 'cancel', cancelled)
     # Cancellation must wait for the older accepted trigger, including its backoff.
     assert consumer(store).sweep() == 0
     monkeypatch.setattr(ControlService, 'create_flow', trigger)
