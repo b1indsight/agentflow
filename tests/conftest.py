@@ -32,6 +32,19 @@ from tests.github import RecordingGitHub
 from tests.workspace_fixtures import register_worker, report_settled
 
 
+def pytest_exception_interact(node, call, report):
+    """Annotate CI failures without publishing parameter values, captured logs or locals."""
+    if os.getenv("GITHUB_ACTIONS") != "true" or not report.failed or call.excinfo is None:
+        return
+    name = node.name.partition("[")[0]
+    if not name.isidentifier() or not node.path.stem.isidentifier():
+        return
+    line = next((entry.lineno + 1 for entry in reversed(call.excinfo.traceback)
+                 if entry.path == node.path), None)
+    location = f"{node.path.name}:{line}" if line else node.path.name
+    print(f"\n::error::{location} {name} ({call.when}) failed with {call.excinfo.typename}", flush=True)
+
+
 @pytest.fixture(scope="session", autouse=True)
 def system_git():
     # On macOS /usr/bin/git launches the selected developer tool on every call.
