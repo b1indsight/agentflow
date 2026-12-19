@@ -1,18 +1,16 @@
 # 按当前 Attempt 的工作分支授权合并 PR
 
-> **当前待审方案**采用[修订 001](#revision-001) 的写前目标校验。下方初稿保留供对照，其中要求 GitHub 限制合并身份只能写一个分支的条件已提议取消。
-
 编码 Agent 可以审阅并主动选择一张指向自己工作分支的同仓 PR。Controller 从当前编码分配确定唯一目标，按审阅过的提交请求 GitHub 合并并核验结果。Agent 也可以不合并。没有定时合并、父子关系、指定审批人、分支命名约定或通信权限变更。
 
-## 1. 初始方案（待批准）
+## 方案
 
 在 [main 的 88be7917](https://github.com/b1indsight/agentflow/commit/88be7917c6ee983c16cf83f95fd97b80b9ead582) 上，[Flow 工具](../../app/controler/workers/flow/routes.py#L64)能开本 Flow 的交付 PR，[GitHub 客户端](../../app/github/pull_requests.py)能按来源分支找 PR、按编号读取事实，[对账](../../app/controler/reconciliation/pull_requests.py)能发现已合并的 PR。尚无按目标分支列出候选、让 Agent 选择版本并执行合并的工具。[委派提案](../architecture/derivable-flows.md)中的验收也不执行合并。
 
-**需要批准的安全取舍**　GitHub 的普通 PR 合并接口只支持锁定 head。为保证最后一刻改目标也不能合错，写入还需 GitHub 端对合并身份强制限制可写目标。无法确认此限制时仍可查看候选，合并返回 `target_not_guarded`。仅有仓库级安装令牌的环境不能直接启用写入。下文说明条件和代价。
+**授权边界**　多个 Flow 可共用一个 GitHub App。Controller 在写前复查目标、用完整来源 SHA 请求合并，写后重新核验落点。最后一次读取后仍可能改投。发现落点异常就报告风险、保留证据并停止同步，不能靠事后检查阻止已经发生的写入。
 
-### 验收示例（拟议，未执行）
+### 验收示例
 
-模拟仓库 `octo/demo` 的默认分支为 `main`。Flow 42 的当前 Attempt 已推送工作分支 `feat/export`，远端和干净的本地都在 B。它自己的 PR #10 从这里指向 `main`。无关联的贡献者从同仓 `fix/csv` 提交 #31，指向 `feat/export`。假 GitHub 只允许合并身份更新该工作分支，仓库要求的检查均已通过。B、H、M 在示例中代表完整提交 ID。
+模拟仓库 `octo/demo` 的默认分支为 `main`。Flow 42 的当前 Attempt 已推送工作分支 `feat/export`，远端和干净的本地都在 B。它自己的 PR #10 从这里指向 `main`。另一个无父子关系的 Flow从同仓 `fix/csv` 提交 #31，指向 `feat/export`。两个 Flow 共用有多个分支写权限的 App，仓库要求的检查均已通过。B、H、M 在示例中代表完整提交 ID。
 
 ```python
 page = await mcp.call_tool("list_merge_candidates", {})
@@ -35,8 +33,9 @@ again = await mcp.call_tool("merge_pr", args)
 | --- | --- |
 | 直接传 #10、他人分支、同名前缀或大小写不同的分支、fork 的同名来源、其他仓库、已删来源或伪造目标 | 列表不暴露越界 PR。按编号查看和合并同样受限，不产生写请求。即使工作分支碰巧等于默认分支也拒绝。 |
 | 答疑任务、旧 Attempt、租约到期、换连接、停止、归档、绑定缺失或重名归属不清，包括在远端读取期间失效 | 拒绝调用，未发送的意图失效。旧凭据不能通过回放读取结果或触发新写入。 |
-| 看过 H 后推送 H2、目标前移、改投其他分支或复用其他 PR 的快照 | 写前发现变化即返回 `stale`，要求重新查看。最后一次读取后换头由 GitHub 的 SHA 条件拒绝，改投由服务端目标限制拒绝。断言其他分支无变化。 |
-| 缺少目标限制、草稿、已关闭、冲突、CI 未满足、缺审查、权限不足或必须走合并队列 | 给出不可合并的原因，不能报告成功、替代审批、开启自动合并或改用推送。条件恢复后由 Agent 再决定。 |
+| 看过 H 后推送 H2、目标前移、改投其他分支或复用其他 PR 的快照 | 写前发现变化即返回 `stale`，要求重新查看。最后一次读取后换头由 GitHub 的 SHA 条件拒绝。 |
+| 工作分支被删，PR 被改投默认分支，或目标改成同 SHA 的他人分支 | 写前发现时合并请求数为零。若最后一次读取后发生改投且 GitHub 已合并，返回 `unknown` 和 `target_mismatch` 详情，跳过同步，不重试或自动回滚。 |
+| 草稿、已关闭、冲突、CI 未满足、缺审查、权限不足或必须走合并队列 | 给出不可合并的原因，不能报告成功、替代审批、开启自动合并或改用推送。条件恢复后由 Agent 再决定。 |
 | 两次并发调用、写后超时、Controller 重启、响应丢失后换请求 ID | 至多一次未决写入。查询远端已合并且证据匹配才确认 M。读到仍开放或证据不全时返回 `unknown`，不重发。已由别人合入同一版本时返回 `already_merged`，不冒认执行者。 |
 | 合并后本地出现修改、未跟踪文件、未推送提交、冲突或拉取失败 | 仍报告远端 M 和 `sync: "manual"`、原因与恢复指引。文件内容、暂存区、本地提交及工作分支不丢。再次同步不再合并。 |
 
@@ -51,15 +50,15 @@ again = await mcp.call_tool("merge_pr", args)
 #### Agent 如何审阅具体版本
 
 - `list_merge_candidates(cursor?) → {items, next_cursor}`。Controller 按 open 和 base=D 有界分页查询 GitHub，再逐项校验范围，返回编号、链接、标题、两端分支和 SHA、草稿及检查摘要。游标只用于同一范围翻页。列表可能过时，不能据此授权。
-- `inspect_merge_candidate(number) → {number, url, title, repo, base_ref, base_sha, head_ref, head_sha, draft, checks, mergeability, snapshot?, outcome?}`。允许从已知编号直查。Controller 重新读取 PR、两端 ref 和对应 H 的检查，核对一致后签发短期快照，绑定当前分配、Attempt、安装、仓库、PR 身份、两端 ref 和完整 SHA。快照只关联观察结果，每次使用都要重新鉴权。有未决记录或已合并时返回核验结果，不签发可写快照。
+- `inspect_merge_candidate(number) → {number, url, title, repo, base_ref, base_sha, head_ref, head_sha, draft, checks, mergeability, snapshot?, outcome?}`。允许从已知编号直查。Controller 重新读取 PR、两端 ref 和对应 H 的检查，核对一致后签发有效期 30 分钟的快照，绑定当前分配、Attempt、安装、仓库、PR 身份、两端 ref 和完整 SHA。快照只关联观察结果，每次使用都要重新鉴权。有未决记录或已合并时返回核验结果，不签发可写快照。
 - Worker 从已验证的 origin 只读获取目标和 `refs/pull/<number>/head`，核对对象 ID 与 B、H 完全一致。提示 Agent 查看 `git log B..H`、`git diff B...H` 和检查结果，jj 共置仓库使用同一 Git 对象库。无需切分支或运行 PR 代码。缺对象、历史不完整、与此前选择的版本不同就停止并重新核对。版本绑定可阻止静默替换，无法证明 Agent 理解了差异。
 
 #### 写入条件与 GitHub 的限制
 
 1. `merge_pr(number, expected_head_sha, expected_base_sha, snapshot)` 必须显式选择完整版本。Controller 核对快照和当前分配，紧贴写入重新读取仓库、默认分支、PR、两端 ref、草稿和检查状态。要求仍开放、未合并、可合并、版本和目标一致。检查失败、待定或读不完整时停止。没有配置检查与查询失败分开处理。GitHub 仍裁决必需审查、CI、规则和保护，绝不授予例外。
 2. [REST 合并](https://docs.github.com/en/rest/pulls/pulls#merge-a-pull-request)的 `sha` 和 [GraphQL](https://docs.github.com/en/graphql/reference/pulls#mergepullrequestinput) 的 `expectedHeadOid` 都只约束 H。最后一次 GET 和 PUT 之间可以改投，即使两个分支指向相同提交也能合错。数据库锁、事后核验和[限定仓库的令牌](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app)都不能封住这个窗口。
-3. 因此只在已有 GitHub 端约束可验证时写入。例如受管仓库的[有效规则集](https://docs.github.com/en/rest/repos/rules#get-a-repository-ruleset)对所有分支（仅排除精确的 `refs/heads/D`）限制更新，并独立限制动态默认分支，执行身份无豁免。Controller 只读核实适用范围、执行状态和身份，不能从缺失的豁免列表推断安全。若配置不可见、存在旁路权限或无法保证操作期间约束有效，返回 `target_not_guarded`。不修改规则、不申请管理写权限。这个示例会限制同一身份更新其他分支，不能假设多 Flow 共用的 App 已满足条件。既有 [Worker 推送凭据](../architecture/github-app.md)的隔离不在本项内，本提案约束 Controller 工具，不能把持有仓库写令牌的进程视为已隔离。
-4. 只用 Controller 的安装身份调用一次 `PUT /repos/{owner}/{repo}/pulls/{number}/merge`，带 `sha=H`，关闭 SDK 写重试，沿用仓库允许的合并方式。不能同步合并则停止，不排队、不改保护、不直接写 ref。B 是写前审阅基线，GitHub 没有原子 base SHA 条件。同一 D 在途前移时须核对实际落点并报告变化，不能声称精确锁定 B。
+3. Controller 在一次 GitHub 查询中读取仓库默认分支、D 的精确 ref、PR 身份、两端 SHA 与检查状态。随后在发送事务中复核分配和绑定，拒绝遗漏或变化。使用现有安装身份，不申请管理写权限或规则豁免。既有 [Worker 推送凭据](../architecture/github-app.md)的隔离不在本项内。
+4. 只用 Controller 的安装身份调用一次 `PUT /repos/{owner}/{repo}/pulls/{number}/merge`，带 `sha=H`，关闭 SDK 写重试，按 merge、squash、rebase 顺序选择仓库允许的第一种方式。不能同步合并则停止，不排队、不改保护、不直接写 ref。B 是写前审阅基线，GitHub 没有原子 base SHA 条件。同一 D 在途前移时须核对实际落点并报告变化，不能声称精确锁定 B。
 
 #### Controller 如何确认这次写入
 
@@ -67,7 +66,7 @@ again = await mcp.call_tool("merge_pr", args)
 - `prepared → sending → verified | rejected | unknown`。在远端读取后，用短事务锁定并重查当前授权、工作分支归属、交付版本和请求，只有成功取得发送权的调用能提交 `sending` 并立即发送。网络调用不持数据库锁。发送前发现停止就放弃。发送后撤销不能召回在途请求，只允许 Controller 补记远端事实，禁止继续写、让失效 Worker 同步或把结果应用给新 Attempt。
 - 明确未执行的拒绝可在条件恢复、重新查看后另行发起。超时、断线、5xx、响应矛盾、进程在 `sending` 崩溃都按可能已执行处理。重连或重启后通过查看详情或重复调用只读对账。即便换快照或请求 ID，也不能靠等待超时或一次 open 读取消除不确定性。始终无法确认时保留记录并提示人工核查，不能自动解锁重试。
 - 对成功响应、已合并状态和未决写入都重新读取 PR、目标 ref 和提交历史。要求同仓同 PR、同 D 和 H、closed、merged、合并时间和实际合并 SHA M，若写响应有 SHA 也必须相符。验证目标 tip 等于或包含 M，且保留 B 的历史。不能用预合并测试 SHA、HTTP 200 或本地历史单独推断成功。证据缺失或不符时保留差异并告警，禁止自动回滚或同步。合并前就已改头或改目标的 PR 不得按原请求记成功。
-- 返回 `{state, number, base_ref, head_sha, merge_sha?, target_sha?, reason?, sync}`。远端状态为 `merged | already_merged | stale | blocked | unknown`，例如 `blocked` 携带 `reason="target_not_guarded"`。未证实执行者时只报告观察到的合并。Worker 另附本地状态 `updated | current | manual | skipped`。失效或越界请求只返回工具错误。
+- 返回 `{state, number, base_ref, head_sha, merge_sha?, target_sha?, reason?, sync}`。远端状态为 `merged | already_merged | stale | blocked | unknown`，目标异常时 `unknown` 的原因包含预期和观察到的目标。未证实执行者时只报告观察到的合并。Worker 另附本地状态 `updated | current | manual | skipped`。失效或越界请求只返回工具错误。
 
 #### 本地同步与原有交付
 
@@ -77,44 +76,15 @@ Worker 在允许写前检查本地能否安全同步，有未保存改动或分�
 
 合并记录不写入调用方的 [DeliveryReceipt](../../app/domain/delivery_models.py)，不改冻结的编码基线，不伪造新增提交。沿用 [VCS 验证](../../app/worker/workspace/vcs.py)、[首次交付](../feature-walkthroughs/first-delivery.md)和[后续修订](../feature-walkthroughs/continuation.md)，最终交付必须包含已核验的 M，并符合原有本地、远端和祖先校验。若 #31 属于其他 Flow，由既有 webhook 和对账按其自身 PR 归档，不直接切换任一 Flow 的状态。
 
-#### 兼容与批准后的验证
+#### 兼容与验证
 
-新增消息时递增[协议版本](../../app/contracts/protocol/common.py)，Controller 和 Worker 配套升级。新库和[已有 v3 库](../../app/persistence/database.py)均增加合并记录。保留历史工具回执、任务及结果格式，不从旧回执补造合并授权。实现时同步更新 [GitHub 边界](../architecture/github-app.md)、[Flow 工具](../architecture/derivable-flows.md)及交付走查。
+新增消息使用[协议版本 55](../../app/contracts/protocol/common.py)，Controller 和 Worker 配套升级。新库和[已有 v3 库](../../app/persistence/database.py)均增加合并记录。保留历史工具回执、任务及结果格式，不从旧回执补造合并授权。参见 [GitHub 边界](../architecture/github-app.md)、[Flow 工具](../architecture/derivable-flows.md)及交付走查。
 
-批准后用模拟 GitHub、隔离的 PostgreSQL 和本地临时 Git/jj 仓库验证上表。覆盖工具可见性、伪造协议直调、分页、完整 SHA 比对、写前失效和写后停止、最后一刻改投同 SHA 的分支、跨进程竞争及断线恢复。断言请求体、实际写次数、各分支 tip、持久记录、文件内容及后续交付。复用[工具](../../tests/test_flow_search.py)、[客户端](../../tests/test_github_client.py)、[工作区](../../tests/test_vcs.py)和[交付](../../tests/test_remote_e2e.py)测试边界。禁止向真实 PR 发送合并请求。模拟测试不能证明某个实际安装的规则配置满足前提。
+用模拟 GitHub、隔离的 PostgreSQL 和本地临时 Git/jj 仓库验证上表。覆盖工具可见性、伪造协议直调、分页、完整 SHA 比对、写前失效和写后停止、最后一刻改投同 SHA 的分支、跨进程竞争及断线恢复。断言请求体、实际写次数、各分支 tip、持久记录、文件内容及后续交付。复用[工具](../../tests/test_flow_search.py)、[客户端](../../tests/test_github_client.py)、[工作区](../../tests/test_vcs.py)和[交付](../../tests/test_remote_e2e.py)测试边界。禁止向真实 PR 发送合并请求。
 
 ### 未采用的方案
 
 - 继续只等人工合并，或 CI 变绿后自动合并，都无法表达 Agent 审阅某一版后主动选择的时机。
 - 根据父子关系、分支前缀、指定 reviewer 或来源 Flow 的完成状态授权，会误放改投的 PR，也会排除符合目标条件的外部贡献者。
-- 仅凭 PR 号、写前重读或 `sha=H` 放行，无法阻止同一 H 在途改投。接受部分仓库只能查看的代价，保留严格目标约束。
+- 要求合并身份只能更新单一分支会阻止共用 App 的其他 Flow 更新各自分支。接受写前检查与实际合并间仍可能改投的风险，并在写后核验。
 - 由 Worker 本地合并再推送或用更新 ref 代替 PR 合并，无法保证 GitHub 的 PR 规则和检查语义。把合并当作完成工具还会阻止 Agent 继续编码和交付。
-
-## 2. PR 变更时间线
-
-<a id="revision-001"></a>
-
-### 001 核对合并前的实际目标，允许共用 GitHub App（待批准）
-
-本修订替代初稿的[写入条件第 3 条](#写入条件与-github-的限制)、对应的验收预期和 `target_not_guarded` 返回值。其余授权、审阅、去重和本地同步规则沿用初稿。
-
-#### 验收示例
-
-沿用 [#31 的调用示例](#验收示例拟议未执行)。这次两个独立 Flow 共用一个仓库级 App，#31 来自另一个非子 Flow。App 能更新多个工作分支，Controller 无需读取规则集的豁免名单。仅用模拟 GitHub 验证以下情况。
-
-| 调用 `merge_pr` 时的情况 | 预期结果 |
-| --- | --- |
-| #31 仍指向本轮绑定的 `feat/export`，版本 B、H 未变，分配有效且 GitHub 允许合并 | 发送一次带 `sha=H` 的合并请求。核验 M 后返回 `merged`，按原规则同步。 |
-| 最后一次读取时发现 `feat/export` 已删除，#31 已改投 `main`，或改投他人的分支，即使新目标也指向 B | 拒绝，合并请求数为零。分支名不匹配时，提交相同也不放行。 |
-| 最后一次读取后来源从 H 变为 H2 | GitHub 拒绝原请求，返回 `stale`。需重新审阅，不能自动改用 H2。 |
-| 最后一次读取后才改投，模拟 GitHub 在其他分支完成合并 | 写后发现目标不符，返回 `state="unknown", reason="target_mismatch", sync="skipped"`。明确提示可能已合入错误分支，保留证据，不重发、不自动回滚。 |
-
-#### 跨模块接口与行为
-
-Controller 在检查 CI 等耗时读取后，紧贴发送重新读取仓库默认分支、工作分支 D 的精确 ref 和 PR 详情。核对两端仓库、PR 身份、来源 ref 和 H、目标 ref 和 B。D 必须存在且不是默认分支，PR 的 `base.ref` 必须逐字等于 D。随后在取得发送权的事务中复核分配仍有效、当前 Attempt 仍唯一绑定同一个 D。任一事实缺失或不符都不发送。继续由 GitHub 执行分支保护和必需检查，不请求绕过、不修改规则。
-
-发送后再次核对 PR 的实际目标、默认分支和 D 上的合并证据。若目标不符，记录预期和观察到的分支、PR 号和可用的合并 SHA，提示人工核查。若事实暂不可读，沿用初稿的只读对账。只有目标和版本证据都吻合才能确认成功并同步。
-
-#### 取舍与未采用的方案
-
-要求同一 App 在 GitHub 端只能更新 D，会使共用它的其他 Flow 难以更新各自的工作分支。取消该前提后，Controller 可利用现有权限执行合并。代价是 [GitHub 合并接口](https://docs.github.com/en/rest/pulls/pulls#merge-a-pull-request)只能锁定来源 H，无法同时锁定目标分支名或 B。最后一次读取与 GitHub 实际合并之间仍可能改投默认分支或他人分支。写后核验可发现落点异常，无法阻止已发生的写入。

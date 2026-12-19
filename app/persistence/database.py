@@ -28,6 +28,7 @@ from app.persistence.schema import (
     BASE_BRANCH_UPGRADE,
     COLUMN_ADDITIONS,
     DISPATCH_NOTIFY,
+    MERGE_SCHEMA,
     REVIEW_BATCH_JOB_INDEX,
     SCHEMAS,
     WORKER_IDENTITIES,
@@ -151,6 +152,8 @@ def _pending_schema_updates(connection: Connection[Row], relations: dict[str, st
         )
     require_worker_key(connection)
     updates = [ddl for column, ddl in COLUMN_ADDITIONS.items() if column not in columns]
+    if "pr_merges" not in tables:
+        updates.append(MERGE_SCHEMA)
     if "worker_identities" not in tables:
         updates.append(WORKER_IDENTITIES)
     if "ux_review_batch_job" not in relations:

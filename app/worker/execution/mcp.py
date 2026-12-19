@@ -24,9 +24,18 @@ from app.contracts.protocol.tools import (
     FlowSearchPage,
     FlowSearchQuery,
     ForkFlow,
+    InspectMergeCandidate,
+    ListMergeCandidates,
+    MergeCandidate,
+    MergeOutcome,
+    MergePage,
+    MergePR,
+    MergeQuery,
+    MergeReply,
     SendCodingCommand,
 )
 from app.domain.delivery_models import DeliveryReceipt
+from app.worker.workspace import vcs
 from app.worker.workspace.vcs import VcsExecutionContext, VcsOutcome, verify_pushed_outcome
 
 _COMMANDS: dict[str, tuple[type[FlowCommand], str]] = {
@@ -48,7 +57,21 @@ _COMMANDS: dict[str, tuple[type[FlowCommand], str]] = {
 }
 
 
+_MERGES: dict[str, tuple[type[MergeQuery], str]] = {
+    "list_merge_candidates": (ListMergeCandidates, "List same-repository PRs targeting your work branch."),
+    "inspect_merge_candidate": (InspectMergeCandidate,
+        "Fetch a review snapshot. Review git diff BASE...HEAD using the returned full SHAs and check CI."),
+    "merge_pr": (MergePR,
+        ("Only when authorized, merge the inspected version into your own work branch. "
+        "On uncertainty inspect again. Preserve local work if sync is manual. This does not complete the turn.")),
+}
+
+
 class FlowToolCaller(Protocol):
+    async def merge(self, query: MergeQuery) -> MergeReply: ...
+
+    def lease(self) -> object | None: ...
+
     async def flow_command(self, command: FlowCommand) -> FlowCommandOutcome: ...
 
     async def search_flows(self, query: FlowSearchQuery) -> FlowSearchPage: ...
@@ -78,6 +101,7 @@ class WorkerMCP:
             self.available_tools.update(("open_pr", "search_flows"))
         if allow_commands:
             self.available_tools.update(_COMMANDS)
+            self.available_tools.update(_MERGES)
         self.caller = caller
         self.vcs_context = vcs_context
         self.token = SecretStr(secrets.token_urlsafe(32))
@@ -87,6 +111,7 @@ class WorkerMCP:
         self.last_vcs_outcome: VcsOutcome | None = None
         self.input_request: str | None = None
         self._delivery_lock = asyncio.Lock()
+        self._reviewed: dict[str, MergePR] = {}
         app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
         app.add_api_route("/mcp", self._handle, methods=["POST", "GET", "DELETE"])
         self._server = _EmbeddedServer(uvicorn.Config(
@@ -151,6 +176,60 @@ class WorkerMCP:
             return JSONResponse({"jsonrpc": "2.0", "id": request_id,
                                  "error": {"code": -32602, "message": str(exc)}})
 
+    async def _incoming(self, query: MergeQuery) -> dict[str, object]:
+        """Serialize merge and delivery, including review fetch and safe local synchronization."""
+        context = self.vcs_context
+        async with self._delivery_lock:
+            if self.last_result or self.input_request:
+                raise ValueError("a completion tool already succeeded")
+            lease = self.caller.lease()
+            if lease is None:
+                raise ValueError("assignment ended")
+            if isinstance(query, MergePR):
+                if self._reviewed.get(query.snapshot) != query:
+                    raise ValueError("inspect the exact PR version first")
+                try:
+                    aligned = await vcs.merge_position(context) == query.expected_base_sha
+                except vcs.VcsVerificationError:
+                    aligned = False
+                if not aligned:
+                    # A lost reply may already have advanced this checkout. Only reconcile.
+                    detail = await self.caller.merge(InspectMergeCandidate(number=query.number))
+                    if (not isinstance(detail, MergeCandidate) or not detail.outcome
+                            or detail.outcome.head_sha != query.expected_head_sha
+                            or detail.outcome.base_sha != query.expected_base_sha):
+                        raise ValueError("preserve local work and align your branch before merging")
+                    reply: MergeReply = detail.outcome
+                else:
+                    reply = await self.caller.merge(query)
+            else:
+                reply = await self.caller.merge(query)
+            data = reply.model_dump(mode="json", exclude_none=True)
+            if isinstance(reply, MergePage):
+                data["next_cursor"] = reply.next_cursor
+            if isinstance(reply, MergeCandidate) and reply.snapshot:
+                if reply.base_ref != context.branch:
+                    raise ValueError("unexpected destination")
+                await vcs.fetch_review(context, reply.number, reply.base_sha, reply.head_sha)
+                self._reviewed[reply.snapshot] = MergePR(
+                    number=reply.number, expected_head_sha=reply.head_sha,
+                    expected_base_sha=reply.base_sha, snapshot=reply.snapshot,
+                )
+            if isinstance(reply, MergeOutcome):
+                data["sync"] = "skipped"
+                if reply.state in {"merged", "already_merged"} and reply.target_sha:
+                    try:
+                        if reply.base_ref != context.branch:
+                            raise ValueError("unexpected destination")
+                        if reply.target_sha != reply.merge_sha:
+                            raise ValueError("target advanced beyond the merge")
+                        data["sync"] = await vcs.sync_merged(
+                            context, reply.base_sha, reply.target_sha, lambda: self.caller.lease() is lease,
+                        )
+                    except (OSError, RuntimeError, ValueError) as exc:
+                        data.update(sync="manual", sync_reason=f"{exc}. Save local work, fetch and compare before integrating.")
+            return data
+
     async def _dispatch(self, request: dict) -> dict:
         method = request.get("method")
         if method == "initialize":
@@ -189,7 +268,8 @@ class WorkerMCP:
             }]
             tools.extend(
                 {"name": name, "description": description, "inputSchema": schema.model_json_schema()}
-                for name, (schema, description) in _COMMANDS.items()
+                for catalog in (_COMMANDS, _MERGES)
+                for name, (schema, description) in catalog.items()
             )
             available = [tool for tool in tools if tool["name"] in self.available_tools]
             return {"tools": sorted(available, key=lambda tool: str(tool["name"]))}
@@ -200,9 +280,11 @@ class WorkerMCP:
         name = params.get("name")
         if not isinstance(name, str) or name not in self.available_tools:
             raise ValueError("unknown MCP method or tool")
-        if name == "search_flows" or name in _COMMANDS:
+        if name == "search_flows" or name in _COMMANDS or name in _MERGES:
             try:
-                if name == "search_flows":
+                if name in _MERGES:
+                    data = await self._incoming(_MERGES[name][0].model_validate(arguments))
+                elif name == "search_flows":
                     page = await self.caller.search_flows(FlowSearchQuery.model_validate(arguments))
                     data = page.model_dump(mode="json")
                 else:
@@ -215,7 +297,7 @@ class WorkerMCP:
                             {"item_id": item.id, "role": item.role, "timestamp": item.timestamp,
                              "excerpt": item.content.text} for item in command_result
                         ]}
-            except (RuntimeError, ConnectionError, TimeoutError) as exc:
+            except (RuntimeError, OSError) as exc:
                 return {"isError": True, "content": [{"type": "text", "text": str(exc)}]}
             return {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False)}],
                     "structuredContent": data}

@@ -20,6 +20,7 @@ from app.contracts.protocol.common import (
 from app.domain.branches import validate_base_branch
 from app.domain.delivery_models import DeliveryReceipt
 from app.domain.models import VcsKind
+from app.domain.vcs import CommitSha
 
 
 class FlowToolArguments(ExecutionIdentity):
@@ -207,3 +208,72 @@ class FlowToolResponse(ToolResult):
         if self.retry_after is not None and not self.retryable:
             raise ValueError("Flow tool retry_after requires a retryable error")
         return self
+
+
+class ListMergeCandidates(ProtocolModel):
+    cursor: str | None = Field(default=None, min_length=1, max_length=1024)
+
+
+class InspectMergeCandidate(ProtocolModel):
+    number: int = Field(strict=True, gt=0, le=2**31-1)
+
+
+class MergePR(InspectMergeCandidate):
+    expected_head_sha: CommitSha
+    expected_base_sha: CommitSha
+    snapshot: str = Field(pattern=r"^[0-9a-f]{32}$")
+
+
+type MergeQuery = MergePR | InspectMergeCandidate | ListMergeCandidates
+
+
+class MergeCall(_ExecutionCall):
+    method: Literal["flow.merge_pr"]
+    arguments: ExecutionIdentity
+    query: MergeQuery
+
+
+type MergeState = Literal["merged", "already_merged", "unknown", "stale", "blocked"]
+
+
+class MergeOutcome(ProtocolModel):
+    state: MergeState
+    number: int
+    base_ref: str
+    observed_base_ref: str | None = None
+    base_sha: CommitSha
+    head_sha: CommitSha
+    merge_sha: str | None = None
+    target_sha: str | None = None
+    reason: str | None = None
+
+
+class MergeCandidate(ProtocolModel):
+    repo: str
+    number: int
+    title: str
+    url: str
+    base_ref: str
+    base_sha: str
+    head_ref: str
+    head_sha: str
+    draft: bool
+    checks: str
+    mergeability: str
+    snapshot: str | None = None
+    outcome: MergeOutcome | None = None
+
+
+class MergePage(ProtocolModel):
+    items: list[MergeCandidate]
+    next_cursor: str | None
+
+
+type MergeReply = MergePage | MergeCandidate | MergeOutcome
+
+
+class MergeResult(ToolResult):
+    _outcome_spec = ("result", "error", "merge tool requires exactly one outcome")
+    method: Literal["flow.merge_pr"]
+    result: MergeReply | None = None
+    error: str | None = None

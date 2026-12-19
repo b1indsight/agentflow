@@ -86,6 +86,12 @@ class BackendlessAgent(RecordingAgent):
 
 
 class RecordingToolCaller:
+    def lease(self):
+        return self
+
+    async def merge(self, query):
+        raise AssertionError("unexpected merge")
+
     async def flow_command(self, command):
         raise AssertionError("unexpected Flow command")
 

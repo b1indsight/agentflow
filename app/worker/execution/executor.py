@@ -377,7 +377,12 @@ class WorkerExecutor:
                 else agent_guidance(task.branch, remote=task.remote)
             ))
         if task.purpose == "code":
-            prompt = add_backend_instructions(prompt, "\n\n" + WORKFLOW_PUSH_GUIDANCE)
+            prompt = add_backend_instructions(
+                prompt, "\n\n" + WORKFLOW_PUSH_GUIDANCE +
+                "\nFor authorized incoming PR merges use flow.list_merge_candidates, flow.inspect_merge_candidate "
+                "and flow.merge_pr only. Review the fetched base...head diff and CI first. "
+                "Never merge by direct push or GitHub CLI/API. Inspect uncertain outcomes before continuing.",
+            )
         schema_path = _write_output_schema(CodingOutput)
         run: CodingExecutionResult | None = None
         try:

@@ -41,6 +41,7 @@ from app.persistence.activity import AgentInputStore
 from app.persistence.database import Database
 from app.persistence.flows import AttemptStore, FlowStore
 from app.persistence.jobs import JobStore
+from app.persistence.merges import MergeStore
 from app.persistence.results import ResultStore
 from app.persistence.reviews import ReviewStore
 
@@ -213,7 +214,10 @@ async def verify_revision_result(
         installation = github.installation(flow.installation_id)
         if result.input_request or task.purpose == "answer":
             return await verify_answer_remote(Repository(installation, flow.repo), flow, task)
-        return await verify_revision_remote(installation, flow, task, result)
+        assert result.commit_sha
+        error = await verify_incoming_merges(database, Repository(installation, flow.repo), task.attempt_id,
+                                             result.commit_sha)
+        return error or await verify_revision_remote(installation, flow, task, result)
     except GitHubError as error:
         if error.retryable:
             result_store.defer_verification(job, error)
@@ -349,6 +353,17 @@ async def verify_answer_remote(
             or pr.head_repository != task.repo or pr.head_branch != task.branch
             or pr.base_branch != task.base_branch):
         return "original PR closed or head changed; answer paused"
+    return None
+
+
+async def verify_incoming_merges(database: Database, repo: Repository, attempt_id: int, head: str) -> str | None:
+    """Neither a new PR nor a revision may publish a tip missing a confirmed incoming merge."""
+    for record in MergeStore(database).delivery_merges(attempt_id):
+        if record.state != "verified" or not record.outcome:
+            return f"inspect unresolved incoming PR #{record.number} before delivery"
+        sha = record.outcome.get("merge_sha")
+        if not isinstance(sha, str) or (sha != head and not await repo.compare_commits(sha, head)):
+            return f"delivery does not contain incoming PR #{record.number}"
     return None
 
 

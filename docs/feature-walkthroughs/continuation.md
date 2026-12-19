@@ -80,3 +80,14 @@ if (await appendOnce(message) === 200) {
 假设同事在 A 页看见第一个 Attempt 已归档，你在 B 页重新开工。A 页的归档和重新开工请求都携带当时看到的 `expected_attempt_id`。即使你在 B 页开始的第二轮后来也已归档，A 页的旧请求仍不能意外开启第三轮。遇到 `resume_rejected` 时，先刷新详情，比较这两个 ID；发现已经换轮，就查看当前轮的任务，不要替换请求中的 ID 后自动再发。如果 ID 没变，再查旧轮是否归档且已释放、同一 Issue 下是否已有活跃 Flow。这几种原因对用户的响应相同，单凭状态码不能推断 worker 已离线。[过期页面测试](../../tests/test_console_api.py#L797-L817)
 
 移交给下一班时，把上轮结论和本轮待办分开写。例如「上轮 PR 已合并，归档成功；本轮目标是增加帮助文本，目前刚排队，尚未生成新的交付」。如果旧轮没有 PR，也可以给出具体验收依据，例如「复核时区配置后确认无需改代码，已记录结论」。新一轮详情里的当前归档原因、摘要和时间会清空；需要查清当时为什么结束，请回看旧 Attempt 的归档活动。值班人据此能分别确认上一轮已经完成什么，以及下一轮还需要等待谁行动。
+
+## 合并指向工作分支的 PR
+
+首次编码或修订中，先提交并推送自己的工作分支。假设当前 Attempt 绑定 `feat/export`，同仓 PR #31 指向该分支。无需建立父子关系。下面的[端到端用例](../../tests/test_remote_e2e.py)使用模拟 GitHub 和本地仓库，不会写真实 PR。
+
+1. 调用 `list_merge_candidates({})`，按 `next_cursor` 翻页。已知编号可以直接调用 `inspect_merge_candidate({"number":31})`。核对标题、来源、目标、两端完整 SHA 和检查状态。Worker 已取回这两个提交，可用 `git diff <base_sha>...<head_sha>` 审阅差异。到此停止不会触发合并。
+2. 确认要合并后，调用 `merge_pr`，传入编号、详情返回的 `snapshot` 和对应的 `expected_head_sha`、`expected_base_sha`。快照仅在本次分配及连接有效，30 分钟过期。版本变化时重新审阅，CI、审查或保护规则阻止合并时先处理原因。
+3. 核对 `merge_sha` 和 `sync`。若为 `manual`，保留本地修改和未推送提交，拉取目标并比较历史，整合后再交付。合并不会结束当前编码任务，首次交付仍要调用 `open_pr`。
+4. 超时或 `unknown` 时再次查看详情，读取 `outcome`。若提示 `target_mismatch`，核查 GitHub 实际落点并联系仓库负责人。不要直接推送、反复合并或自动回滚。详情仍无法确认时保留现场并暂停。
+
+[Controller 验收用例](../../tests/test_pr_merges.py)覆盖授权、改投和并发恢复，[本地同步用例](../../tests/test_vcs.py)覆盖 Git 及 jj 工作区。

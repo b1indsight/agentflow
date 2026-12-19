@@ -57,6 +57,7 @@ async def test_worker_mcp_http_open_pr_and_lifecycle(tmp_path, monkeypatch):
         listed = (await client.post(server.url, headers=headers, json=request)).json()
         assert {item["name"] for item in listed["result"]["tools"]} == {
             "open_pr", "request_user_input", "search_flows", "create_flow", "fork_flow", "send_coding_command",
+            "list_merge_candidates", "inspect_merge_candidate", "merge_pr",
         }
         for _ in range(2):
             search = (await client.post(server.url, headers=headers, json={
@@ -109,6 +110,7 @@ async def test_pr_revision_can_delegate_without_reopening_pr(tmp_path):
     listed = await server._dispatch({"method": "tools/list"})
     assert {tool["name"] for tool in listed["tools"]} == {
         "request_user_input", "create_flow", "fork_flow", "send_coding_command",
+        "list_merge_candidates", "inspect_merge_candidate", "merge_pr",
     }
     for name, args in [
         ("create_flow", {"task_content": "Backport", "base_branch": "release/1.x"}),

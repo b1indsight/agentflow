@@ -20,11 +20,13 @@ from app.contracts.protocol.tools import (
     FlowToolRequest,
     FlowToolResponse,
     ForkFlowCall,
+    MergeCall,
     SendCodingCommandCall,
 )
 from app.controler.workers.conversation import ConversationService
 from app.controler.workers.flow.fork_history import ForkRejected, select_history, summarize
 from app.controler.workflow.creation import FlowService
+from app.controler.workflow.revisions import verify_incoming_merges
 from app.controler.workflow.service import AgentTaskRejected, ControlService, FlowReadOnly
 from app.domain.delivery_models import DeliveryReceipt, OpenedDelivery, PreparedDelivery
 from app.domain.models import (
@@ -73,7 +75,7 @@ class FlowToolService:
 
     @staticmethod
     def _require_source(
-        tx: Database, request: FlowCommandCall | FlowSearchCall, worker_id: str, connection_epoch: str,
+        tx: Database, request: FlowCommandCall | FlowSearchCall | MergeCall, worker_id: str, connection_epoch: str,
     ) -> Flow:
         args = request.arguments
         job = JobStore(tx).get_job(args.job_id)
@@ -329,6 +331,11 @@ class FlowToolService:
                 FlowToolErrorKind.CONFLICT,
                 "remote branch SHA does not match the worker-verified commit",
             )
+        error = await verify_incoming_merges(
+            self.database, repo_api.Repository(installation, flow.repo), arguments.attempt_id, remote.sha,
+        )
+        if error:
+            raise FlowToolRejected(FlowToolErrorKind.CONFLICT, error)
         # The remote read may overlap cancellation or reconnect. Recheck the fence and save
         # both pieces of prepared intent on one connection before acknowledging the tool call.
         with self.database.transaction() as tx:

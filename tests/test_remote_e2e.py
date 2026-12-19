@@ -767,3 +767,78 @@ async def test_relocated_worker_recovers_unacknowledged_result(store, service, r
             assert resume.await_args.kwargs["cwd"] == checkout
     finally:
         restored.root_lock.release()
+
+
+@pytest.mark.parametrize("dirty", [False, True])
+async def test_incoming_merge_then_own_delivery(store, remote_flow, tmp_path, monkeypatch, dirty):
+    """Use the real MCP, both wire directions and SDK with an in-process fake remote."""
+    from tests.github import patch_sdk
+    from tests.test_pr_merges import github_pr
+
+    flow, server, _, worker, agent = remote_flow
+    ready = asyncio.Future()
+    release = asyncio.Event()
+    finish = agent.finish
+
+    async def paused(context):
+        ready.set_result(context)
+        await release.wait()
+        return await finish(context)
+
+    monkeypatch.setattr(agent, "finish", paused)
+    async with asyncio.timeout(20), remote_connection(server, worker), httpx.AsyncClient(trust_env=False) as client:
+        context = await ready
+        cwd = agent.started[-1][1]
+        branch = _git("branch", "--show-current", cwd=cwd)
+        base = _git("rev-parse", "HEAD", cwd=cwd)
+        remote = _git("remote", "get-url", "origin", cwd=cwd)
+        author = tmp_path / "author"
+        _git("clone", "-b", branch, remote, str(author), cwd=tmp_path)
+        (author / "csv").write_text("csv")
+        _git("add", "csv", cwd=author)
+        _git("-c", "user.name=A", "-c", "user.email=a@example.com", "commit", "-m", "csv", cwd=author)
+        head = _git("rev-parse", "HEAD", cwd=author)
+        _git("push", "origin", "HEAD:refs/pull/31/head", cwd=author)
+        repo, node = github_pr(flow.repo, branch, base, head)
+        writes = []
+
+        def handler(request):
+            if request.url.path == "/graphql":
+                return {"data": {"repository": repo}}
+            assert request.method == "PUT" and request.url.path == "/repos/owner/repo/pulls/31/merge"
+            writes.append(json.loads(request.content))
+            if dirty:
+                (cwd / "csv").write_text("local work")
+            _git("push", "origin", branch, cwd=author)
+            repo["destination"]["target"]["oid"] = head
+            node.update(state="MERGED", mergedAt="2026-12-18T10:00:00Z", mergeCommit={"oid": head})
+            return {"merged": True, "sha": head}
+
+        patch_sdk(monkeypatch, handler)
+
+        async def call(name, **args):
+            response = await client.post(context.mcp_url, headers={
+                "Authorization": f"Bearer {context.mcp_token.get_secret_value()}",
+            }, json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                     "params": {"name": name, "arguments": args}})
+            data = response.json()
+            assert "structuredContent" in data.get("result", {}), data
+            return data["result"]["structuredContent"]
+
+        assert (await call("list_merge_candidates"))["items"][0]["number"] == 31
+        detail = await call("inspect_merge_candidate", number=31)
+        assert _git("diff", "--name-only", f"{base}...{head}", cwd=cwd) == "csv"
+        args = {"number": 31, "snapshot": detail["snapshot"], "expected_head_sha": head, "expected_base_sha": base}
+        result = await call("merge_pr", **args)
+        assert result["state"] == "merged"
+        if dirty:
+            assert result["sync"] == "manual" and result["merge_sha"] == head
+            assert (cwd / "csv").read_text() == "local work"
+            (cwd / "csv").rename(tmp_path / "saved")
+            result = await call("merge_pr", **args)
+        assert result["sync"] == "updated"
+        assert (await call("merge_pr", **args))["sync"] == "current"
+        assert writes == [{"sha": head, "merge_method": "merge"}]
+        release.set()
+        await wait_until(lambda: store.flows.get_flow(flow.id).state is models.FlowState.REVIEW)
+        assert store.attempts.get_delivery(flow.id).head_sha == head
