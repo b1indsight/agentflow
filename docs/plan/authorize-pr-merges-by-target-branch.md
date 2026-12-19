@@ -121,3 +121,7 @@ result = await mcp.call_tool("merge_pr", {"pr_number": 31, "expected_head_sha": 
 - 查询不占用交付锁，慢查询不妨碍暂停。查询超时只报告查询失败。合并继续独占交付锁并独立鉴权，两个入口不能互换请求和响应。
 
 已按上述约定接通[查询](../../app/controler/workers/flow/info.py)和[合并](../../app/controler/workers/flow/merges.py)。旧协议会在解析时被拒绝，Worker 与 Controller 需同时升级。查询在远端读取前后核对分配和资料是否仍有效，不产生合并凭据。写入前的独立鉴权、版本检查和防重记录继续生效。
+
+### 2026-12-19 · 合入历史查询后的授权检查
+
+合入主分支后，两端使用协议 v58。针对审查发现的排队期间撤权问题，Controller 在发送[历史页](../feature-walkthroughs/conversation.md#五在另一个-flow-编码期间查看进度)前再次核对调用方分配。数据库复核期间同一连接的后续写入需等待。Worker 只允许明确指定的完成工具进入交付流程，未接入处理器的工具会被拒绝。请求类型由协议层统一维护，查询和合并仍分别鉴权。

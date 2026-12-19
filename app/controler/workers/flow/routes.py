@@ -54,6 +54,7 @@ class ServerFlowCallbacks:
         matching_backends: Callable[[str], Awaitable[list[CodingBackend]]],
         renewals: PushCredentialRenewals,
         validate_active: Callable[[int, str], None],
+        matches_current: Callable[[int, str], bool],
         is_stopping: Callable[[int], bool],
     ) -> None:
         self.worker_id, self.session = worker_id, session
@@ -62,6 +63,7 @@ class ServerFlowCallbacks:
         self.matching_backends = matching_backends
         self.renewals = renewals
         self.validate_active, self.is_stopping = validate_active, is_stopping
+        self.matches_current = matches_current
 
     @property
     def epoch(self) -> str:
@@ -149,6 +151,12 @@ class ServerFlowCallbacks:
         )
 
     async def on_history(self, item: FlowHistoryCall, message: WorkerMessageUnion) -> None:
+        async def caller_active() -> bool:
+            args = item.arguments
+            if not await asyncio.to_thread(self.tools.history_caller_active, item, self.worker_id, self.epoch):
+                return False
+            return not self.is_stopping(args.job_id) and self.matches_current(args.job_id, args.assignment_token)
+
         header = result_header(item.message_id)
         try:
             async with asyncio.timeout(35):
@@ -159,6 +167,9 @@ class ServerFlowCallbacks:
             result = FlowHistoryResult(**header, method=item.method, error=str(exc))
         else:
             result = FlowHistoryResult(**header, method=item.method, page=page)
+            if await self.session.send_payload(result, is_current=caller_active):
+                return
+            result = FlowHistoryResult(**header, method=item.method, error="inactive coding assignment")
         await self.session.send_payload(result)
 
     async def on_search(self, item: FlowSearchCall, message: WorkerMessageUnion) -> None:

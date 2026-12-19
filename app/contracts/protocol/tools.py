@@ -145,6 +145,7 @@ class SendCodingCommandCall(_ExecutionCall):
 
 
 type FlowCommandCall = CreateFlowCall | SendCodingCommandCall | ForkFlowCall
+type FlowCall = FlowCommandCall | FlowSearchCall | FlowHistoryCall | FlowInfoCall | MergeCall
 
 
 class FlowCommandResult(ToolResult):

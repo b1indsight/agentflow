@@ -195,6 +195,52 @@ async def test_session_confirmation_and_terminal_replay(store, prepared_initial,
     assert store.attempts.get_current_attempt(flow).codex_session_id == expected
 
 
+@pytest.mark.parametrize("race", ["stop", "removed", "error"])
+async def test_history_revoked_while_waiting_to_send(store, prepared_initial, server_runtime, monkeypatch, race):
+    from app.contracts.protocol.common import ExecutionIdentity, call_header
+    from app.contracts.protocol.messages import parse_server_message
+    from app.contracts.protocol.tools import FlowHistoryCall, FlowHistoryPage, FlowHistoryQuery
+    from tests.wire import worker_message
+    from tests.worker_fixtures import server_callbacks
+
+    flow, _, _, request, _ = prepared_initial
+    runtime = server_runtime()
+    worker = server_callbacks(runtime, "worker-a", "epoch")
+    job = store.jobs.get_job(request.arguments.job_id)
+    entry = worker.dispatch.add(job)
+    routes = runtime.create_flow_callbacks(worker)
+    call = FlowHistoryCall(
+        **call_header(), method="flow.read_flow_history",
+        arguments=ExecutionIdentity(job_id=job.id, assignment_token=job.assignment_token),
+        query=FlowHistoryQuery(flow_id=flow.id),
+    )
+    ready = asyncio.Event()
+
+    async def read(*args):
+        ready.set()
+        if race == "error":
+            raise ConversationFailure("cursor_invalid")
+        return FlowHistoryPage(status="ok", attempt_id=job.attempt_id)
+
+    monkeypatch.setattr(runtime.tools, "read_flow_history", read)
+    # Another write holds the session lock after the read has authorized its page.
+    async with managed_tasks() as tasks, asyncio.timeout(3):
+        async with worker.session._send_lock:
+            reply = tasks.spawn(routes.on_history(call, worker_message(call, epoch="epoch")))
+            await ready.wait()
+            if race == "removed":
+                worker.dispatch.remove(entry)
+            else:
+                with store.transaction() as tx:
+                    tx.lock_workflow(flow.id)
+                    tx.stops.request(flow.id)
+        await reply
+    sent = worker.session._transport.sent
+    result, = parse_server_message(sent.get_nowait()).payload
+    assert result.reply_to == call.message_id and result.page is None and sent.empty()
+    assert result.error == ("cursor_invalid" if race == "error" else "inactive coding assignment")
+
+
 async def test_history_requires_live_caller_and_pinned_target(store, prepared_initial, server_runtime, monkeypatch):
     from unittest.mock import AsyncMock
 

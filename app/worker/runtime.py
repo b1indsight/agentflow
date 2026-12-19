@@ -48,8 +48,8 @@ from app.contracts.protocol.queries import FileRegister, FileRegistered
 from app.contracts.protocol.tools import (
     FORK_TIMEOUT_SECONDS,
     CreateFlowCall,
+    FlowCall,
     FlowCommand,
-    FlowCommandCall,
     FlowCommandOutcome,
     FlowCommandResult,
     FlowHistoryCall,
@@ -482,7 +482,7 @@ class WorkerRuntime:
 
     async def _request_server[R: ToolResult](
         self,
-        call: RenewPushCredential | FlowCommandCall | FlowInfoCall | MergeCall | FlowSearchCall | FlowHistoryCall | FileRegister,
+        call: RenewPushCredential | FlowCall | FileRegister,
         reply_type: type[R],
         *,
         timeout: float,
@@ -556,7 +556,7 @@ class WorkerRuntime:
         return response.result
 
     async def _flow_request[R: (FlowSearchResult, FlowHistoryResult, FlowInfoResult, FlowCommandResult, MergeResult)](
-        self, call: FlowSearchCall | FlowHistoryCall | FlowCommandCall | FlowInfoCall | MergeCall, reply_type: type[R],
+        self, call: FlowCall, reply_type: type[R],
     ) -> R:
         try:
             # Model discovery and Flow information lookups can each take up to 30 seconds.

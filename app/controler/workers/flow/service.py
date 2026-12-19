@@ -10,7 +10,7 @@ from app.contracts.console import ConsoleFailure
 from app.contracts.protocol.common import result_header
 from app.contracts.protocol.tools import (
     CreateFlowCall,
-    FlowCommandCall,
+    FlowCall,
     FlowCommandOutcome,
     FlowHistoryCall,
     FlowHistoryPage,
@@ -79,8 +79,7 @@ class FlowToolService:
 
     @staticmethod
     def _require_source(
-        tx: Database, request: FlowCommandCall | FlowSearchCall | FlowHistoryCall | FlowInfoCall | MergeCall,
-        worker_id: str, connection_epoch: str,
+        tx: Database, request: FlowCall, worker_id: str, connection_epoch: str,
     ) -> tuple[Flow, Job]:
         args = request.arguments
         job = JobStore(tx).get_job(args.job_id)
@@ -125,6 +124,15 @@ class FlowToolService:
         if not execution or execution.released_at:
             raise ForkRejected("fork_source_unavailable")
         return flow.required_attempt_id, execution, flow.base_branch
+
+    def history_caller_active(self, request: FlowHistoryCall, worker_id: str, epoch: str) -> bool:
+        """Catch revocations committed while the page waited for the session writer."""
+        with self.database.read_snapshot() as tx:
+            try:
+                self._require_source(tx, request, worker_id, epoch)
+            except FlowToolRejected:
+                return False
+            return True
 
     async def read_flow_history(
         self, request: FlowHistoryCall, conversations: ConversationService, worker_id: str, epoch: str,

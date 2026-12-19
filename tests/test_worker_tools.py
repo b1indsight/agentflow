@@ -153,6 +153,20 @@ async def test_cancelled_invocation_closes_mcp_without_replacing_worker_signal_h
             await client.get(server.url)
 
 
+async def test_unhandled_tool_cannot_open_pr(tmp_path, monkeypatch):
+    # Enabling a new tool before wiring its handler must never trigger delivery.
+    verify = AsyncMock(side_effect=AssertionError("unexpected PR delivery"))
+    monkeypatch.setattr(mcp, "verify_pushed_outcome", verify)
+    context = VcsExecutionContext(tmp_path, "flow/test", "origin", None, None, None, None, None)
+    server = mcp.WorkerMCP(UnexpectedFlowTools(), context)
+    server.available_tools.append("new_tool")
+    with pytest.raises(ValueError, match="unknown MCP"):
+        await server._dispatch({"method": "tools/call", "params": {
+            "name": "new_tool", "arguments": {"title": "Example", "body": "Details"},
+        }})
+    verify.assert_not_awaited()
+
+
 async def test_flow_info_does_not_hold_up_completion(tmp_path):
     # A slow read must not prevent the agent from pausing its assignment.
     started, release = asyncio.Event(), asyncio.Event()

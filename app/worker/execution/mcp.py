@@ -213,38 +213,43 @@ class WorkerMCP:
         name = params.get("name")
         if not isinstance(name, str) or name not in self.available_tools:
             raise ValueError("unknown MCP method or tool")
-        if name in {"search_flows", "read_flow_history", "get_flow_info", "merge_pr"} or name in FLOW_COMMANDS:
-            try:
-                if name == "get_flow_info":
+        if name in {"open_pr", "request_user_input"}:
+            return await self._complete(name, arguments)
+        try:
+            if name == "get_flow_info":
+                self._require_unfinished()
+                info = await self.caller.get_flow_info(GetFlowInfo.model_validate(arguments))
+                self._require_unfinished()
+                data = info.model_dump(mode="json")
+            elif name == "merge_pr":
+                async with self._delivery_lock:
                     self._require_unfinished()
-                    info = await self.caller.get_flow_info(GetFlowInfo.model_validate(arguments))
-                    self._require_unfinished()
-                    data = info.model_dump(mode="json")
-                elif name == "merge_pr":
-                    async with self._delivery_lock:
-                        self._require_unfinished()
-                        merged = await self.caller.merge(MergePR.model_validate(arguments))
-                        data = merged.model_dump(mode="json")
-                elif name == "read_flow_history":
-                    history = await self.caller.read_flow_history(FlowHistoryQuery.model_validate(arguments))
-                    data = history.model_dump(mode="json")
-                elif name == "search_flows":
-                    page = await self.caller.search_flows(FlowSearchQuery.model_validate(arguments))
-                    data = page.model_dump(mode="json")
+                    merged = await self.caller.merge(MergePR.model_validate(arguments))
+                    data = merged.model_dump(mode="json")
+            elif name == "read_flow_history":
+                history = await self.caller.read_flow_history(FlowHistoryQuery.model_validate(arguments))
+                data = history.model_dump(mode="json")
+            elif name == "search_flows":
+                page = await self.caller.search_flows(FlowSearchQuery.model_validate(arguments))
+                data = page.model_dump(mode="json")
+            elif name in FLOW_COMMANDS:
+                schema, _ = FLOW_COMMANDS[name]
+                command_result = await self.caller.flow_command(schema.model_validate(arguments))
+                if isinstance(command_result, int):
+                    data = {"flow_id": command_result}
                 else:
-                    schema, _ = FLOW_COMMANDS[name]
-                    command_result = await self.caller.flow_command(schema.model_validate(arguments))
-                    if isinstance(command_result, int):
-                        data = {"flow_id": command_result}
-                    else:
-                        data = {"state": "ambiguous", "candidates": [
-                            {"item_id": item.id, "role": item.role, "timestamp": item.timestamp,
-                             "excerpt": item.content.text} for item in command_result
-                        ]}
-            except (RuntimeError, OSError) as exc:
-                return {"isError": True, "content": [{"type": "text", "text": str(exc)}]}
-            return {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False)}],
-                    "structuredContent": data}
+                    data = {"state": "ambiguous", "candidates": [
+                        {"item_id": item.id, "role": item.role, "timestamp": item.timestamp,
+                         "excerpt": item.content.text} for item in command_result
+                    ]}
+            else:
+                raise ValueError("unknown MCP method or tool")
+        except (RuntimeError, OSError) as exc:
+            return {"isError": True, "content": [{"type": "text", "text": str(exc)}]}
+        return {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False)}],
+                "structuredContent": data}
+
+    async def _complete(self, name: str, arguments: object) -> dict:
         pause = name == "request_user_input"
         if (not isinstance(arguments, dict) or set(arguments) != ({"message"} if pause else {"title", "body"})
                 or any(not isinstance(value, str) for value in arguments.values())):
