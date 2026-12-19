@@ -2044,6 +2044,44 @@ test("sidebar batches sibling changes and recovers missed events without a reloa
   await expect(ui.railTabs("running")).toContainText([sibling.title]);
 });
 
+test("two hours without a successful list sync forces a fresh SSE connection", async ({
+  page,
+  ui,
+}) => {
+  await page.clock.install();
+  await page.clock.pauseAt(new Date(Date.now() + 5000));
+  const selected = flowItem({ reason: "", next_condition: "" });
+  let sibling = { ...selected, id: 43, title: "初始标题" };
+  await mockFlows(page, () => [selected, sibling]);
+  let streams = 0;
+  await page.route("**/api/flow-events", (route) => {
+    streams++;
+    return route.fulfill({ status: 204 });
+  });
+  await page.goto("/#flow/42/overview");
+  await expect(ui.railTabs("running")).toContainText([sibling.title]);
+  const minute = 60_000;
+  sibling = { ...sibling, title: "同步成功" };
+  await page.clock.fastForward(60 * minute);
+  await expect(ui.railTabs("running")).toContainText([sibling.title]);
+  // A successful read restarts the deadline. A failed read must not.
+  await page.route(
+    "**/api/flows?**",
+    (route) => route.fulfill({ status: 503 }),
+    { times: 1 },
+  );
+  const failure = page.waitForResponse((response) => response.status() === 503);
+  await page.clock.fastForward(119 * minute);
+  await failure;
+  expect(streams).toBe(1);
+  sibling = { ...sibling, title: "超时恢复" };
+  await page.clock.fastForward(minute);
+  await expect.poll(() => streams).toBe(2);
+  await expect(ui.railTabs("running")).toContainText([sibling.title]);
+  await page.clock.fastForward(minute);
+  expect(streams).toBe(2);
+});
+
 test("detail reads synchronize sidebar and board without reloading the page", async ({
   page,
   ui,

@@ -2024,6 +2024,7 @@ export default function App() {
     () => phases.flatMap(([phase]) => columns[phase].items),
     [columns],
   );
+  const lastBoardSync = useRef(0);
   const loadedIds = useRef(new Set<number>());
   const boardRequests = useRef(new Map<Phase | undefined, AbortController>());
   // Events for unrelated IDs are only needed until all pending reads and
@@ -2132,6 +2133,7 @@ export default function App() {
             );
             if (signal.aborted) return;
           }
+          lastBoardSync.current = Date.now();
           loadedIds.current = ids;
           setFirstPageTail(page.next_cursor ? (items.at(-1)?.id ?? 0) : 0);
           setCounts(page.counts);
@@ -2195,45 +2197,60 @@ export default function App() {
       if (boardRequests.current.size || creating.current) schedule();
       else refreshBoard();
     };
+    let connectedAt = Date.now();
     const reconcile = () => {
       if (document.hidden) return;
+      // A fresh stream drops a stale replay cursor. Rate-limit retries even
+      // during a prolonged outage, and include time spent in a sleeping tab.
+      const now = Date.now();
+      if (
+        now - Math.max(connectedAt, lastBoardSync.current) >=
+        2 * 60 * 60_000
+      ) {
+        connectedAt = now;
+        events.close();
+        events = connect(true);
+      }
       syncList();
       if (openFlowId() !== null) setDetailRevision((value) => value + 1);
     };
     const timer = window.setInterval(reconcile, 60_000);
     document.addEventListener("visibilitychange", reconcile);
     window.addEventListener("online", reconcile);
-    const events = subscribeFlowEvents({
-      openFlowId,
-      refreshList: () => {
-        cancelPending();
-        load();
-      },
-      invalidateList: (id) => {
-        if (id === undefined || !loadedIds.current.has(id)) schedule();
-      },
-      onUsage: setUsageSnapshot,
-      refreshDetail: () => setDetailRevision((revision) => revision + 1),
-      applyStatus: (id, status) => {
-        // Until a pending POST or page reveals its IDs, keep events for
-        // unknown rows too. All projections read the same latest status.
-        const track =
-          creating.current ||
-          boardRequests.current.size > 0 ||
-          loadedIds.current.has(id);
-        setLive((prior) => {
-          if (
-            (!track && !prior.created.has(id)) ||
-            !supersedes(status, prior.statuses.get(id))
-          )
-            return prior;
-          return {
-            ...prior,
-            statuses: new Map(prior.statuses).set(id, status),
-          };
-        });
-      },
-    });
+    const connect = (recovering = false) =>
+      subscribeFlowEvents({
+        openFlowId,
+        refreshList: () => {
+          if (recovering) return syncList();
+          cancelPending();
+          load();
+        },
+        invalidateList: (id) => {
+          if (id === undefined || !loadedIds.current.has(id)) schedule();
+        },
+        onUsage: setUsageSnapshot,
+        refreshDetail: () => setDetailRevision((revision) => revision + 1),
+        applyStatus: (id, status) => {
+          // Until a pending POST or page reveals its IDs, keep events for
+          // unknown rows too. All projections read the same latest status.
+          const track =
+            creating.current ||
+            boardRequests.current.size > 0 ||
+            loadedIds.current.has(id);
+          setLive((prior) => {
+            if (
+              (!track && !prior.created.has(id)) ||
+              !supersedes(status, prior.statuses.get(id))
+            )
+              return prior;
+            return {
+              ...prior,
+              statuses: new Map(prior.statuses).set(id, status),
+            };
+          });
+        },
+      });
+    let events = connect();
     return () => {
       cancelPending();
       window.clearInterval(timer);
