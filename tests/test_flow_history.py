@@ -81,6 +81,7 @@ Path(sys.argv[sys.argv.index('-o') + 1]).write_text(json.dumps(dict(summary='don
         context = await asyncio.wait_for(contexts.get(), 10)
         assert (store.flows.get_flow_execution(other.id).worker_id != worker.worker_id) == separate
         client = await stack.enter_async_context(httpx.AsyncClient(trust_env=False))
+        echoed = original.mcp_token.get_secret_value()
 
         async def call(ctx, name, **arguments):
             response = await client.post(ctx.mcp_url, headers={
@@ -88,6 +89,8 @@ Path(sys.argv[sys.argv.index('-o') + 1]).write_text(json.dumps(dict(summary='don
             }, json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
                 "name": name, "arguments": arguments,
             }})
+            if echoed in response.text:
+                pytest.fail("The target's temporary MCP credential reached the caller")
             assert "secret" not in response.text and SESSION not in response.text
             return response.json()["result"]
 
@@ -116,16 +119,19 @@ Path(sys.argv[sys.argv.index('-o') + 1]).write_text(json.dumps(dict(summary='don
             await stack.enter_async_context(remote_connection(server, worker))
         await wait_until(lambda: store.jobs.get_job(job.id).observed_session_id == SESSION)
         assert (await read())["status"] == "history_unavailable"
+        escaped = f"\\u{ord(echoed[0]):04x}{echoed[1:]}"
         path = rollout(tmp_path / "codex", [
-            message("user", "Check export"), message("developer", "secret"), message("system", "secret"),
-            message("assistant", "Checking headers"),
+            message("user", f'Check export "{escaped}"'), message("developer", "secret"), message("system", "secret"),
+            message("assistant", f"正在检查令牌{echoed}的请求头"),
             response_item("function_call", name="secret", arguments="secret", call_id="secret"),
         ])
         first = await read(limit=2)
         text, tool = first["items"]
-        assert text == {"kind": "message", "role": "assistant", "text": "Checking headers", "truncated": False}
+        assert text == {
+            "kind": "message", "role": "assistant", "text": "正在检查令牌[REDACTED]的请求头", "truncated": False,
+        }
         assert tool["status"] == "not_complete"
-        assert (await read(cursor=first["older_cursor"]))["items"][0]["text"] == "Check export"
+        assert (await read(cursor=first["older_cursor"]))["items"][0]["text"] == 'Check export "[REDACTED]"'
         cursor = first["next_cursor"]
         with path.open("a") as file:
             file.write(json.dumps(response_item("function_call_output", call_id="secret", output="secret")))
@@ -144,6 +150,10 @@ Path(sys.argv[sys.argv.index('-o') + 1]).write_text(json.dumps(dict(summary='don
         assert store.jobs.get_job(job.id).state == JobState.DONE
         assert store.attempts.get_current_attempt(target).codex_session_id == SESSION
         assert (await read(cursor=delta["next_cursor"]))["items"][0]["text"] == "Checked"
+        # Reread after the target has discarded all per-execution credentials.
+        assert text in (await read())["items"]
+        if echoed not in path.read_text():
+            pytest.fail("The original rollout was modified")
         assert contexts.empty()
         path.write_text("")
         invalid = await call(context, "read_flow_history", flow_id=target.id, cursor=cursor)

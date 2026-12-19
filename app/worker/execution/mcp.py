@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import hmac
 import json
-import secrets
 import socket
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -15,7 +14,6 @@ from uuid import uuid4
 import uvicorn
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
-from pydantic import SecretStr
 
 from app.contracts.protocol.tools import (
     CreateFlow,
@@ -29,6 +27,7 @@ from app.contracts.protocol.tools import (
     SendCodingCommand,
 )
 from app.domain.delivery_models import DeliveryReceipt
+from app.worker.workspace.credentials import new_mcp_token
 from app.worker.workspace.vcs import VcsExecutionContext, VcsOutcome, verify_pushed_outcome
 
 _COMMANDS: dict[str, tuple[type[FlowCommand], str]] = {
@@ -85,7 +84,7 @@ class WorkerMCP:
             self.available_tools.update(_COMMANDS)
         self.caller = caller
         self.vcs_context = vcs_context
-        self.token = SecretStr(secrets.token_urlsafe(32))
+        self.token = new_mcp_token()
         self.url = ""
         self.last_call_id: str | None = None
         self.last_result: DeliveryReceipt | None = None
