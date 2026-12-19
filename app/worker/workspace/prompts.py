@@ -14,6 +14,7 @@ from app.contracts.turn_content import (
     _OUTPUT_INSTRUCTION,
     _PROGRESS_INSTRUCTION,
     _context_text,
+    render_turn_message,
 )
 from app.domain.delivery_models import DeliveryReceipt
 from app.worker.workspace.vcs import VcsExecutionContext
@@ -39,6 +40,16 @@ def build_initial_prompt(task_content: str, vcs_guidance: str) -> str:
         _OUTPUT_INSTRUCTION,
     ])
     return guidance + _TASK_SEPARATOR + task_content
+
+
+def build_resume_prompt(instruction: str, branch: str) -> str:
+    """Continue a pre-PR session without framing the reply as a new initial task."""
+    return render_turn_message(
+        "Continue in this session. Preserve existing work. For delivery, reuse the branch "
+        f"or bookmark `{branch}` if this attempt already created it. If it does not exist, "
+        "create it from the current checkout.",
+        instruction,
+    )
 
 
 def build_initial_correction_prompt(

@@ -221,12 +221,12 @@ def test_history_reports_unknown_records_and_keeps_long_messages(tmp_path: Path,
     assert [item.content.text for item in page.items[:2]] == ["x" * 20000, prompt]
     assert not any(item.truncated for item in page.items)
     assert (page.items[2].role, page.items[2].kind, page.items[2].content.text) == (
-        "system", "message", "[unsupported: future_item]",
+        "system", "message", "[masked]",
     )
-    assert page.status == "unsupported"
+    assert page.status == "available"
 
 
-def test_history_maps_unknown_roles_blocks_and_items_to_unsupported_placeholders(
+def test_history_masks_unknown_roles_blocks_and_items_without_blocking_later_pages(
     tmp_path: Path, monkeypatch
 ) -> None:
     rollout(tmp_path, [
@@ -237,24 +237,59 @@ def test_history_maps_unknown_roles_blocks_and_items_to_unsupported_placeholders
         ]),
         response_item("function_call_output", call_id="c-unknown",
                       output=[{"type": "input_text", "text": "Out"}, {"type": "mystery_output"}]),
-        response_item("other"),
+        response_item("other", text="private"),
+        response_item("message", role="assistant", content={"private": True}),
+        {"type": "response_item", "payload": None},
+        {"type": "future_record", "content": "private"},
         {"type": "response_item", "payload": {}},
+        message("assistant", "still here"),
     ])
     reader = codex_agent(tmp_path, monkeypatch)
-    # A deferred unsupported record on the next page must not taint the current clean page.
+    # A deferred unknown record must stay at its original cursor position.
     first = reader.read_history(HistoryQuery(session_id=SESSION, cursor=None, limit=1))
     assert first.status == "available" and first.has_more
     assert [item.content.text for item in first.items] == ["clean page first"]
 
     rest = reader.read_history(HistoryQuery(session_id=SESSION, cursor=first.next_cursor, limit=100))
-    assert rest.status == "unsupported" and not rest.has_more
+    assert rest.status == "available" and not rest.has_more
+    assert "private" not in rest.model_dump_json()
+    assert len({item.id for item in rest.items}) == len(rest.items)
     assert [(item.role, item.kind, item.content.text) for item in rest.items] == [
-        ("system", "message", "[unsupported: role=observer]"),
-        ("assistant", "message", "Part 1\n[unsupported: future_block]\n[unsupported]"),
-        ("tool", "tool_result", "Out\n[unsupported: mystery_output]"),
-        ("system", "message", "[unsupported: other]"),
-        ("system", "message", "[unsupported]"),
+        ("system", "message", "[masked]"),
+        ("assistant", "message", "Part 1\n[masked]\n[masked]"),
+        ("tool", "tool_result", "Out\n[masked]"),
+        *[("system", "message", "[masked]")] * 5,
+        ("assistant", "message", "still here"),
     ]
+
+
+def test_masked_records_keep_stable_cursors_and_do_not_leak_large_unknown_content(tmp_path, monkeypatch):
+    private = "private" * 50_000
+    rows = [
+        message("user", "first"),
+        response_item("new_type", data=private),
+        response_item("message", role="user", content=[{"type": "future", "text": private}]),
+        response_item("message", role="assistant", content=[{"type": "future", "text": "private"}]),
+        response_item("function_call", name="private"),
+        message("assistant", "last"),
+    ]
+    path = rollout(tmp_path, rows)
+    original = path.read_bytes()
+    reader = codex_agent(tmp_path, monkeypatch)
+    cursor = None
+    ids = set()
+    for index, expected in enumerate(["first", *["[masked]"] * 4, "last"]):
+        query = HistoryQuery(session_id=SESSION, cursor=cursor, limit=1)
+        page = reader.read_history(query)
+        assert page == reader.read_history(query)
+        assert page.status == "available" and page.has_more == (index < len(rows) - 1)
+        item, = page.items
+        assert item.id not in ids and item.content.text == expected
+        if expected == "[masked]":
+            assert item.role == "system" and "private" not in page.model_dump_json()
+        ids.add(item.id)
+        cursor = page.next_cursor
+    assert path.read_bytes() == original
 
 
 def test_history_archive_and_truncated_source(tmp_path: Path, monkeypatch) -> None:
@@ -413,6 +448,32 @@ def test_amp_history_maps_public_blocks_and_invalidates_edited_prefix(monkeypatc
     (tmp_path / f"{AMP_SESSION}.jsonl").unlink()
     with pytest.raises(ConversationFailure, match="cursor_invalid"):
         reader.read_history(HistoryQuery(session_id=AMP_SESSION, cursor=page.next_cursor))
+
+
+def test_amp_masks_unknown_messages_and_blocks_on_cached_pages(monkeypatch, tmp_path):
+    messages = [
+        {"role": "user", "protocolMessageID": "u", "content": [{"type": "text", "text": "start"}]},
+        {"role": "private", "protocolMessageID": "m", "content": [{"type": "text", "text": "private"}]},
+        {"role": "assistant", "content": []},
+        "private",
+        {"role": "assistant", "protocolMessageID": "a", "content": [
+            {"type": "private"}, {"type": "thinking", "thinking": "private"}, {"type": "text", "text": "end"},
+        ]},
+    ]
+
+    async def export(*args, **kwargs):
+        kwargs["stream_stdout"](json.dumps({"id": AMP_SESSION, "messages": messages}).encode())
+        return AmpProcessResult(b"", b"", 0)
+
+    monkeypatch.setattr(AmpCodingAgent, "run_process", staticmethod(export))
+    reader = AmpCodingAgent(history_root=tmp_path)
+    first = reader.read_history(HistoryQuery(session_id=AMP_SESSION, limit=2))
+    rest = reader.read_history(HistoryQuery(session_id=AMP_SESSION, cursor=first.next_cursor))
+    assert first.status == rest.status == "available" and first.has_more and not rest.has_more
+    items = first.items + rest.items
+    assert [i.content.text for i in items] == ["start", *["[masked]"] * 4, "end"]
+    assert len({i.id for i in items}) == len(items)
+    assert "private" not in first.model_dump_json() + rest.model_dump_json()
 
 
 def test_amp_history_pages_inside_native_messages_and_bounds_bytes(monkeypatch, tmp_path) -> None:

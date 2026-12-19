@@ -84,13 +84,13 @@ def build_revision_retry_prompt(status: str, previous_task: str) -> str:
 
 
 def build_revision_prompt(
-    *, task_content: str, repo: str, pr_number: int, branch: str, base_branch: str, previous_summary: str,
+    *, task_content: str | None, repo: str, pr_number: int, branch: str, base_branch: str, previous_summary: str,
     feedback: list[ReviewFeedback], purpose: CodingPurpose, context: ReviewContext | None, instruction: str,
 ) -> str:
-    """Supply enough frozen context to resume or rebuild a session in the original repo."""
+    """Keep the original task in review prompts and omit it for in-session replies."""
     feedback_text = "\n".join(_format_item(i) for i in feedback) or "(no inline items)"
     parts = [
-        f"# Original task\n{task_content}\n",
+        *([f"# Original task\n{task_content}\n"] if task_content is not None else []),
         (f"# Delivery\n{repo} PR #{pr_number}; branch {branch}; "
         f"base {base_branch}\n"),
         f"# Previous summary\n{previous_summary}\n",

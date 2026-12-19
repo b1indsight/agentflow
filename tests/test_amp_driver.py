@@ -239,6 +239,25 @@ def _patch_run(monkeypatch, stdout=b"", stderr=b"", exit_code=0):
     monkeypatch.setattr(AmpCodingAgent, "run_process", staticmethod(execute))
 
 
+async def test_amp_capture_masks_unknown_blocks_without_losing_the_final_reply(monkeypatch, tmp_path):
+    async def run(args, **kw):
+        init, final = stream(result="done").splitlines()
+        row = {"type": "assistant", "message": {"content": [
+            {"type": "private", "text": "private"}, None, {"type": "text", "text": "done"},
+        ]}}
+        output = b"\n".join([init, json.dumps(row).encode(), final]) + b"\n"
+        kw["observe_stdout"](output)
+        return AmpProcessResult(output, b"", 0)
+
+    monkeypatch.setattr(AmpCodingAgent, "run_process", staticmethod(run))
+    agent = AmpCodingAgent(trusted_host=True, history_root=tmp_path / "history")
+    result = await agent.start("start", tmp_path, context=CodingExecutionContext())
+    assert result.exit_code == 0
+    page = await asyncio.to_thread(agent.read_history, HistoryQuery(session_id=THREAD))
+    assert page.status == "available" and "private" not in page.model_dump_json()
+    assert [i.content.text for i in page.items[1:]] == ["[masked]", "[masked]", "done"]
+
+
 async def test_jsonl_keeps_unicode_separators_inside_the_final_answer(monkeypatch, tmp_path):
     # These are valid JSON string characters, not JSONL record delimiters.
     answer = json.dumps({"caller_owned": "a\u0085b\u2028c\u2029d"}, ensure_ascii=False)
