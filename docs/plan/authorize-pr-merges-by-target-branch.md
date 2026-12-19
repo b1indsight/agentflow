@@ -88,3 +88,27 @@ Worker 在允许写前检查本地能否安全同步，有未保存改动或分�
 - 根据父子关系、分支前缀、指定 reviewer 或来源 Flow 的完成状态授权，会误放改投的 PR，也会排除符合目标条件的外部贡献者。
 - 要求合并身份只能更新单一分支会阻止共用 App 的其他 Flow 更新各自分支。接受写前检查与实际合并间仍可能改投的风险，并在写后核验。
 - 由 Worker 本地合并再推送或用更新 ref 代替 PR 合并，无法保证 GitHub 的 PR 规则和检查语义。把合并当作完成工具还会阻止 Agent 继续编码和交付。
+
+## 时间线
+
+### 2026-12-19 · 已确认采用两个工具，简化重试和同步
+
+用户要求按 Flow 查询，Agent 自行审阅和同步。以下约定替代上面的候选列表、强制审阅快照、自动同步和交付约束。合并权限从调用方看，来源 Flow 的身份不授予合并权。
+
+```python
+info = await mcp.call_tool("get_flow_info", {"flow_id": 73})
+# repo=octo/demo, branch=fix/csv, base_branch=feat/export, pr_number=31,
+# head_sha=H, base_sha=B, can_merge=True
+# Fetch and verify B and H, then review git diff B...H and CI.
+result = await mcp.call_tool("merge_pr", {"pr_number": 31, "expected_head_sha": H})
+# state=merged, merge_sha=M, target_sha=M. Local files are untouched.
+```
+
+- 查询同仓同安装的指定 Flow。尚未开 PR 时仍返回已有分支信息和拒绝原因。已知 PR 和审阅版本可直接合并，即使来源没有关联 Flow。查询结果过期不构成授权。
+- Controller 以执行时当前 Attempt 的工作分支和 GitHub 实时状态为准。H 改变、目标错误、工作分支被删后改投默认分支、授权失效或规则不满足时不写。目标分支名必须匹配，同一分支可以前移，返回发送前的基线和观察到的落点。保留最后一次校验后改投的限制。
+- 只持久化按仓库和 PR 排他的写入记录。查询和观察到外部合并不占用写入。明确拒绝后可重新决定，超时或进程退出后再次调用只核验，不重发。没有后台恢复，合并记录不约束其他交付。
+- Worker 不修改本地仓库。Agent 保存修改后自行获取、比较并安全整合远端提交。未核实的结果停止操作。Controller 与 Worker 配套升级，删除旧工具及其参数。
+
+### 2026-12-19 · 两个工具已接通
+
+[协议 v56](../../app/contracts/protocol/tools.py) 已替换 v55 的三个入口，旧参数会被拒绝。[合并写入表](../../app/persistence/merges.py) 取代审阅快照和交付检查。已有试用库升级时保留可能发出的请求。提交发送记录后、发出请求前若中断，同一 PR 也可能需要人工核实。选择保守地停止重发，避免在无法确认执行结果时重复写入。具体操作见[合并走查](../feature-walkthroughs/continuation.md#合并指向工作分支的-pr)。

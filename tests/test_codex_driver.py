@@ -134,7 +134,7 @@ def test_run_context_injects_only_scoped_push_and_mcp_capabilities() -> None:
     assert config["mcp_servers"]["flow"]["default_tools_approval_mode"] == "approve"
     assert set(config["mcp_servers"]["flow"]["enabled_tools"]) == {
         "open_pr", "request_user_input", "search_flows", "create_flow", "fork_flow", "send_coding_command",
-        "list_merge_candidates", "inspect_merge_candidate", "merge_pr",
+        "get_flow_info", "merge_pr",
     }
     assert not any("mcp_servers.flow.command" in item for item in args)
 

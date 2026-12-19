@@ -443,18 +443,12 @@ CREATE TABLE IF NOT EXISTS worker_identities (
 """
 
 MERGE_SCHEMA = """
-CREATE TABLE IF NOT EXISTS pr_merges (
- snapshot TEXT PRIMARY KEY, flow_id BIGINT NOT NULL, attempt_id BIGINT NOT NULL,
- job_id BIGINT NOT NULL, assignment TEXT NOT NULL, installation_id BIGINT NOT NULL,
- repo TEXT NOT NULL, repo_id TEXT NOT NULL, number INTEGER NOT NULL, node_id TEXT NOT NULL,
- base_ref TEXT NOT NULL, base_sha TEXT NOT NULL, head_ref TEXT NOT NULL, head_sha TEXT NOT NULL,
- created_at TIMESTAMPTZ NOT NULL, updated_at TIMESTAMPTZ NOT NULL,
- state TEXT NOT NULL CHECK(state IN ('prepared','sending','unknown','verified','rejected')),
- request_id TEXT UNIQUE, github_request_id TEXT, response_sha TEXT, outcome JSONB
+CREATE TABLE IF NOT EXISTS pr_merge_writes (
+ repo_id TEXT NOT NULL, number INTEGER NOT NULL, request_id TEXT NOT NULL UNIQUE,
+ attempt_id BIGINT NOT NULL, node_id TEXT NOT NULL, base_ref TEXT NOT NULL,
+ base_sha TEXT NOT NULL, head_sha TEXT NOT NULL, response_sha TEXT,
+ PRIMARY KEY (repo_id, number)
 );
-CREATE INDEX IF NOT EXISTS ix_pr_merge_attempt ON pr_merges(attempt_id);
-CREATE UNIQUE INDEX IF NOT EXISTS ux_pr_merge_write ON pr_merges(repo_id, number)
- WHERE state IN ('sending','unknown','verified');
 """
 
 SCHEMAS = (

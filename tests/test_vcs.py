@@ -245,37 +245,3 @@ async def test_git_outcome_rejects_remote_reconfiguration(tmp_path: Path) -> Non
         await vcs.verify_vcs_outcome(context, VcsKind.GIT)
 
     assert error.value.stage == "push"
-
-
-@pytest.mark.parametrize("jj", [False, True])
-async def test_incoming_pr_review_and_safe_fast_forward(tmp_path, jj):
-    branch = "feat/export"
-    repo, remote = _git_fixture(tmp_path, branch)
-    base = _git("rev-parse", "HEAD", cwd=repo)
-    if jj:
-        await _jj("git", "init", "--colocate", cwd=repo,
-                  env=os.environ | {"JJ_USER": "AgentFlow", "JJ_EMAIL": "agent@example.test"})
-    context = await vcs.prepare_vcs_context(repo, branch)
-    source = tmp_path / "author"
-    _git("clone", str(remote), str(source), cwd=tmp_path)
-    (source / "README.md").write_text("incoming\n")
-    _git("-c", "user.name=Author", "-c", "user.email=a@example.com", "commit", "-am", "change", cwd=source)
-    head = _git("rev-parse", "HEAD", cwd=source)
-    _git("push", "origin", "HEAD:refs/pull/31/head", cwd=source)
-    await vcs.fetch_review(context, 31, base, head)
-    assert (repo / "README.md").read_text() == "base\n"
-    with pytest.raises(vcs.VcsVerificationError):
-        await vcs.fetch_review(context, 31, base, base)
-    _git("push", "origin", branch, cwd=source)
-    path = repo / "local.txt"
-    path.write_text("preserve")
-    with pytest.raises(vcs.VcsVerificationError):
-        await vcs.sync_merged(context, base, head, lambda: True)
-    assert path.read_text() == "preserve"
-    path.unlink()
-    with pytest.raises(vcs.VcsVerificationError):
-        await vcs.sync_merged(context, base, head, lambda: False)
-    assert await vcs.merge_position(context) == base
-    assert await vcs.sync_merged(context, base, head, lambda: True) == "updated"
-    assert (repo / "README.md").read_text() == "incoming\n"
-    assert await vcs.sync_merged(context, base, head, lambda: True) == "current"

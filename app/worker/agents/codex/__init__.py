@@ -63,7 +63,7 @@ def _mcp_args(context: CodingExecutionContext | None) -> list[str]:
         f'{{url={json.dumps(url)}, bearer_token_env_var="AGENTFLOW_MCP_TOKEN", '
         f'tool_timeout_sec={FORK_TIMEOUT_SECONDS + 10}, '
         'enabled_tools=["open_pr","request_user_input","search_flows","create_flow","fork_flow","send_coding_command",'
-        '"list_merge_candidates","inspect_merge_candidate","merge_pr"], required=true, '
+        '"get_flow_info","merge_pr"], required=true, '
         'default_tools_approval_mode="approve"}'
     )
     return ["-c", f"mcp_servers.flow={config}"]

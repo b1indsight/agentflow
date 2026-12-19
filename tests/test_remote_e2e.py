@@ -773,7 +773,7 @@ async def test_relocated_worker_recovers_unacknowledged_result(store, service, r
 async def test_incoming_merge_then_own_delivery(store, remote_flow, tmp_path, monkeypatch, dirty):
     """Use the real MCP, both wire directions and SDK with an in-process fake remote."""
     from tests.github import patch_sdk
-    from tests.test_pr_merges import github_pr
+    from tests.test_pr_merges import github_pr, source_flow
 
     flow, server, _, worker, agent = remote_flow
     ready = asyncio.Future()
@@ -825,19 +825,21 @@ async def test_incoming_merge_then_own_delivery(store, remote_flow, tmp_path, mo
             assert "structuredContent" in data.get("result", {}), data
             return data["result"]["structuredContent"]
 
-        assert (await call("list_merge_candidates"))["items"][0]["number"] == 31
-        detail = await call("inspect_merge_candidate", number=31)
+        detail = await call("get_flow_info", flow_id=source_flow(store, flow, branch))
+        assert detail["can_merge"] and detail["pr_number"] == 31
+        _git("fetch", "origin", "refs/pull/31/head", cwd=cwd)
+        assert _git("rev-parse", "FETCH_HEAD", cwd=cwd) == detail["head_sha"]
         assert _git("diff", "--name-only", f"{base}...{head}", cwd=cwd) == "csv"
-        args = {"number": 31, "snapshot": detail["snapshot"], "expected_head_sha": head, "expected_base_sha": base}
+        args = {"pr_number": 31, "expected_head_sha": head}
         result = await call("merge_pr", **args)
-        assert result["state"] == "merged"
+        assert result["state"] == "merged" and result["merge_sha"] == head
+        assert (await call("merge_pr", **args)) == result
+        assert _git("rev-parse", "HEAD", cwd=cwd) == base
         if dirty:
-            assert result["sync"] == "manual" and result["merge_sha"] == head
             assert (cwd / "csv").read_text() == "local work"
             (cwd / "csv").rename(tmp_path / "saved")
-            result = await call("merge_pr", **args)
-        assert result["sync"] == "updated"
-        assert (await call("merge_pr", **args))["sync"] == "current"
+        _git("fetch", "origin", branch, cwd=cwd)
+        _git("merge", "--ff-only", "FETCH_HEAD", cwd=cwd)
         assert writes == [{"sha": head, "merge_method": "merge"}]
         release.set()
         await wait_until(lambda: store.flows.get_flow(flow.id).state is models.FlowState.REVIEW)

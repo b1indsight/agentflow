@@ -121,8 +121,10 @@ class ServerFlowCallbacks:
                 reply = await MergeService(self.tools, item, self.worker_id, self.epoch, self.is_stopping).execute()
             result = MergeResult(**header, method=item.method, result=reply)
         except (FlowToolRejected, GitHubError, TimeoutError) as exc:
-            result = MergeResult(**header, method=item.method, error=str(exc) or "timeout: inspect before retry")
-        await self.session.send_payload(result)
+            result = MergeResult(**header, method=item.method, error=str(exc) or "timeout: merge outcome unknown")
+        await self.session.send_payload(
+            result, is_current=lambda: result.error is not None or not self.is_stopping(item.arguments.job_id),
+        )
 
     async def on_search(self, item: FlowSearchCall, message: WorkerMessageUnion) -> None:
         self.validate_active(item.arguments.job_id, item.arguments.assignment_token)

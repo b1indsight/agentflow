@@ -6,38 +6,18 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict
 
 from app.github.errors import translate_errors
-from app.github.pagination import next_cursor
 from app.github.repositories import Repository
 
-_FIELDS = """
-  id number title url state isDraft mergeable mergeStateStatus mergedAt mergeCommit{oid}
-  baseRefName baseRefOid headRefName headRefOid headRepository{id nameWithOwner}
-  headRef{target{oid ... on Commit{statusCheckRollup{state}}}}
-"""
-_REPO = """
-  id nameWithOwner isArchived defaultBranchRef{name}
-  mergeCommitAllowed squashMergeAllowed rebaseMergeAllowed
-  destination:ref(qualifiedName:$destination){name target{oid}}
-"""
-_LIST = """
-query($owner:String!,$name:String!,$destination:String!,$branch:String!,$cursor:String){
-  repository(owner:$owner,name:$name){
-""" + _REPO + """
-    pullRequests(first:20,after:$cursor,states:[OPEN],baseRefName:$branch){
-      pageInfo{hasNextPage endCursor}
-      nodes{
-""" + _FIELDS + """
-      }
-    }
-  }
-}
-"""
 _DETAIL = """
 query($owner:String!,$name:String!,$destination:String!,$number:Int!){
   repository(owner:$owner,name:$name){
-""" + _REPO + """
+    id nameWithOwner isArchived defaultBranchRef{name}
+    mergeCommitAllowed squashMergeAllowed rebaseMergeAllowed
+    destination:ref(qualifiedName:$destination){name target{oid}}
     pullRequest(number:$number){
-""" + _FIELDS + """
+      id number state isDraft mergeable mergeStateStatus mergedAt mergeCommit{oid}
+      baseRefName baseRefOid headRefName headRefOid headRepository{id nameWithOwner}
+      headRef{target{oid ... on Commit{statusCheckRollup{state}}}}
     }
   }
 }
@@ -48,11 +28,8 @@ class IncomingPR(BaseModel):
     """GitHub observations only. The caller decides whether this version is authorized."""
 
     model_config = ConfigDict(strict=True)
-    repo_id: str
     node_id: str
     number: int
-    title: str
-    url: str
     base_ref: str
     base_sha: str
     head_ref: str
@@ -73,8 +50,7 @@ class Destination(BaseModel):
     repo_id: str
     default: str
     target_sha: str | None
-    pulls: list[IncomingPR]
-    next_cursor: str | None
+    pr: IncomingPR | None
 
 
 def _read_pr(node: dict[str, Any], repo: dict[str, Any]) -> IncomingPR | None:
@@ -90,7 +66,7 @@ def _read_pr(node: dict[str, Any], repo: dict[str, Any]) -> IncomingPR | None:
     if node["mergedAt"]:
         datetime.fromisoformat(node["mergedAt"])
     return IncomingPR(
-        repo_id=repo["id"], node_id=node["id"], number=node["number"], title=node["title"], url=node["url"],
+        node_id=node["id"], number=node["number"],
         state=node["state"], draft=node["isDraft"], checks=checks,
         mergeability=node["mergeStateStatus"] if node["mergeable"] == "MERGEABLE" else node["mergeable"],
         base_ref=node["baseRefName"], base_sha=node["baseRefOid"],
@@ -99,28 +75,19 @@ def _read_pr(node: dict[str, Any], repo: dict[str, Any]) -> IncomingPR | None:
     )
 
 
-async def incoming(repo: Repository, branch: str, *, number: int | None = None,
-                   cursor: str | None = None) -> Destination:
+async def incoming(repo: Repository, branch: str, number: int) -> Destination:
     """Bind default branch, exact destination, source and check rollup to the same read."""
-    variables: dict[str, Any] = {"owner": repo.owner, "name": repo.name, "destination": f"refs/heads/{branch}"}
-    if number is None:
-        variables.update(branch=branch, cursor=cursor)
-    else:
-        variables.update(number=number)
+    variables = {"owner": repo.owner, "name": repo.name, "destination": f"refs/heads/{branch}", "number": number}
     with translate_errors("incoming_pull_requests"):
         client = repo.installation._client(auto_retry=False)
-        data = await client.async_graphql(_LIST if number is None else _DETAIL, variables)
+        data = await client.async_graphql(_DETAIL, variables)
         remote = data["repository"]
         if data.get("errors") or remote["nameWithOwner"] != repo.full_name or remote["isArchived"] is not False:
             raise ValueError("repository unavailable")
         ref = remote["destination"]
-        if number is None:
-            page = remote["pullRequests"]
-            nodes = page["nodes"]
-            after = next_cursor(page, cursor)
-        else:
-            nodes = [remote["pullRequest"]]
-            after = None
+        node = remote["pullRequest"]
+        if node and node["number"] != number:
+            raise ValueError("unexpected pull request")
         method: Method | None = (
             "merge" if remote["mergeCommitAllowed"] is True else
             "squash" if remote["squashMergeAllowed"] is True else
@@ -130,12 +97,11 @@ async def incoming(repo: Repository, branch: str, *, number: int | None = None,
             method=method,
             repo_id=remote["id"], default=remote["defaultBranchRef"]["name"],
             target_sha=ref["target"]["oid"] if ref and ref["name"] == branch else None,
-            pulls=[pr for node in nodes if node and (pr := _read_pr(node, remote)) is not None],
-            next_cursor=after,
+            pr=_read_pr(node, remote) if node else None,
         )
 
 
-async def merge(repo: Repository, number: int, head: str, method: Method) -> tuple[str, str | None]:
+async def merge(repo: Repository, number: int, head: str, method: Method) -> str:
     """The REST API conditions on the head only. Always verify the actual destination afterwards."""
     with translate_errors("merge_pull_request"):
         client = repo.installation._client(auto_retry=False)
@@ -144,4 +110,4 @@ async def merge(repo: Repository, number: int, head: str, method: Method) -> tup
         body = raw.json()
         if raw.status_code != 200 or body["merged"] is not True or not isinstance(body["sha"], str):
             raise ValueError("missing merge evidence")
-        return body["sha"], raw.headers.get("X-GitHub-Request-Id")
+        return body["sha"]

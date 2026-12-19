@@ -152,8 +152,15 @@ def _pending_schema_updates(connection: Connection[Row], relations: dict[str, st
         )
     require_worker_key(connection)
     updates = [ddl for column, ddl in COLUMN_ADDITIONS.items() if column not in columns]
-    if "pr_merges" not in tables:
+    if "pr_merge_writes" not in tables:
         updates.append(MERGE_SCHEMA)
+        if "pr_merges" in tables:
+            # Keep the no-replay guarantee when upgrading a pre-release Controller.
+            updates.append(
+                "INSERT INTO pr_merge_writes SELECT repo_id,number,request_id,attempt_id,node_id,"
+                "base_ref,base_sha,head_sha,response_sha FROM pr_merges"
+                " WHERE state IN ('sending','unknown','verified')"
+            )
     if "worker_identities" not in tables:
         updates.append(WORKER_IDENTITIES)
     if "ux_review_batch_job" not in relations:

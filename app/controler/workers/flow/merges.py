@@ -2,29 +2,26 @@
 
 import asyncio
 from collections.abc import Callable
-from dataclasses import dataclass
-from hashlib import sha256
+from dataclasses import dataclass, replace
 
 from app.contracts.protocol.tools import (
+    FlowInfo,
     FlowToolErrorKind,
-    ListMergeCandidates,
+    GetFlowInfo,
     MergeCall,
-    MergeCandidate,
     MergeOutcome,
-    MergePage,
     MergePR,
     MergeReply,
-    MergeState,
 )
 from app.controler.workers.flow.service import FlowToolRejected, FlowToolService
 from app.domain.models import DeliveryState, FlowDelivery
 from app.domain.vcs import is_commit_sha
-from app.github import GitHubError, PullRequest, Repository, merges
-from app.github.merges import Destination, IncomingPR
+from app.github import GitHubError, GitHubErrorKind, PullRequest, Repository, merges
+from app.github.merges import Destination
 from app.persistence.database import Database
 from app.persistence.flows import AttemptStore, FlowStore
 from app.persistence.jobs import JobStore
-from app.persistence.merges import REVIEW_WINDOW, MergeRecord, MergeStore
+from app.persistence.merges import MergeStore, MergeWrite
 
 
 @dataclass(frozen=True)
@@ -32,55 +29,60 @@ class Scope:
     installation: int
     repo: str
     delivery: FlowDelivery
-    assignment: str
 
 
 def _reject(reason: str) -> FlowToolRejected:
     return FlowToolRejected(FlowToolErrorKind.CONFLICT, reason)
 
 
-def _candidate(repo: str, pr: IncomingPR) -> MergeCandidate:
-    return MergeCandidate(
-        repo=repo, number=pr.number, title=pr.title, url=pr.url, base_ref=pr.base_ref,
-        base_sha=pr.base_sha, head_ref=pr.head_ref, head_sha=pr.head_sha, draft=pr.draft,
-        checks=pr.checks, mergeability=pr.mergeability,
+async def _read(repo: Repository, branch: str, number: int) -> Destination:
+    """Validate commit IDs before using GitHub observations in the tool protocol."""
+    remote = await merges.incoming(repo, branch, number)
+    pr = remote.pr
+    if (remote.target_sha is not None and not is_commit_sha(remote.target_sha)
+            or pr and (not is_commit_sha(pr.head_sha) or not is_commit_sha(pr.base_sha)
+                       or pr.merge_sha is not None and not is_commit_sha(pr.merge_sha))):
+        raise GitHubError(GitHubErrorKind.UNEXPECTED_RESPONSE, "incoming_pull_requests")
+    return remote
+
+
+def _blocked(d: FlowDelivery, remote: Destination) -> str | None:
+    """Shared eligibility for informational reads and the independent write preflight."""
+    pr = remote.pr
+    if (not pr or not pr.head_ref or pr.head_ref == d.branch or pr.number == d.pr_number
+            or pr.base_ref != d.branch or not remote.default or remote.default == d.branch
+            or pr.base_sha != remote.target_sha):
+        return "outside_scope_or_changed_refs"
+    if (not remote.method or pr.state != "OPEN" or pr.draft or pr.checks not in {"NONE", "SUCCESS"}
+            or pr.mergeability != "CLEAN"):
+        return f"{pr.state} draft={pr.draft} {pr.checks} {pr.mergeability}"
+    return None
+
+
+async def _verify(repo: Repository, write: MergeWrite, remote: Destination) -> MergeOutcome:
+    """Read-only verification, also used for observed external merges and uncertain sends."""
+    pr, tip = remote.pr, remote.target_sha
+    result = MergeOutcome(
+        state="unknown", pr_number=write.number, base_ref=write.base_ref, base_sha=write.base_sha,
+        head_sha=write.head_sha, target_sha=tip, reason="merge_unverified",
     )
-
-
-def _eligible(scope: Scope, remote: Destination, pr: IncomingPR) -> bool:
-    d = scope.delivery
-    return (bool(remote.default) and remote.default != d.branch and d.branch == pr.base_ref
-            and pr.number != d.pr_number and bool(pr.head_ref) and pr.head_ref != d.branch
-            and is_commit_sha(remote.target_sha) and is_commit_sha(pr.base_sha)
-            and is_commit_sha(pr.head_sha) and pr.repo_id == remote.repo_id)
-
-
-def _outcome(record: MergeRecord, state: MergeState, reason: str | None = None,
-             *, sha: str | None = None, tip: str | None = None, observed: str | None = None) -> MergeOutcome:
-    return MergeOutcome(
-        number=record.number, base_ref=record.base_ref, base_sha=record.base_sha,
-        head_sha=record.head_sha, state=state, reason=reason, merge_sha=sha, target_sha=tip, observed_base_ref=observed,
-    )
-
-
-async def _verify(repo: Repository, record: MergeRecord, remote: Destination) -> MergeOutcome:
-    """A successful HTTP response or a test merge SHA alone never proves inclusion."""
-    pr = next((item for item in remote.pulls if item.number == record.number), None)
-    tip = remote.target_sha
-    if not pr or pr.node_id != record.node_id or pr.repo_id != record.repo_id:
-        return _outcome(record, "unknown", "identity_unverified")
-    if pr.base_ref != record.base_ref or not remote.default or remote.default == record.base_ref:
-        return _outcome(record, "unknown", "target_mismatch", observed=pr.base_ref,
-                        sha=pr.merge_sha, tip=tip)
+    if not pr or pr.node_id != write.node_id or remote.repo_id != write.repo_id:
+        return result
+    if pr.base_ref != write.base_ref or not remote.default or remote.default == write.base_ref:
+        result.reason = "target_mismatch"
+        result.observed_base_ref = pr.base_ref
+        return result
     sha = pr.merge_sha
-    if (pr.state != "MERGED" or not pr.merged_at or pr.head_sha != record.head_sha
-            or pr.head_ref != record.head_ref or not sha or not is_commit_sha(sha)
-            or (record.response_sha is not None and record.response_sha != sha)
-            or not tip or not is_commit_sha(tip)
+    if (pr.state != "MERGED" or not pr.merged_at or pr.head_sha != write.head_sha
+            or not sha or not tip
+            or (write.response_sha is not None and write.response_sha != sha)
             or (tip != sha and not await repo.compare_commits(sha, tip))
-            or (record.base_sha != sha and not await repo.compare_commits(record.base_sha, sha))):
-        return _outcome(record, "unknown", "merge_unverified")
-    return _outcome(record, "merged" if record.response_sha else "already_merged", sha=sha, tip=tip)
+            or (write.base_sha != sha and not await repo.compare_commits(write.base_sha, sha))):
+        return result
+    result.state = "merged" if write.response_sha else "already_merged"
+    result.merge_sha = sha
+    result.reason = None
+    return result
 
 
 class MergeService:
@@ -94,14 +96,12 @@ class MergeService:
         self.store = MergeStore(self.db)
 
     def _scope(self, tx: Database) -> Scope:
-        args = self.call.arguments
-        flow = self.tools._require_source(tx, self.call, self.worker, self.epoch)
-        job = JobStore(tx).get_job(args.job_id)
+        flow, job = self.tools._require_source(tx, self.call, self.worker, self.epoch)
         execution = FlowStore(tx).get_flow_execution(flow.id)
         d = AttemptStore(tx).get_current_attempt(flow).delivery
         if (not flow.installation_id or not d or not d.base_branch or not d.branch
                 or d.state not in {DeliveryState.NONE, DeliveryState.OPEN}
-                or not job or not job.lease_expires_at or job.lease_expires_at <= tx.now()
+                or not job.lease_expires_at or job.lease_expires_at <= tx.now()
                 or not execution or execution.released_at or execution.worker_id != self.worker
                 or (job.workspace, job.generation) != (execution.workspace, execution.generation)
                 or MergeStore(tx).shared(flow.repo, d.branch, d.attempt_id)):
@@ -114,8 +114,7 @@ class MergeService:
         if (task.flow_id, task.repo, task.branch, task.attempt_id, task.pr_number) != (
                 flow.id, flow.repo, d.branch, d.attempt_id, d.pr_number):
             raise _reject("delivery changed")
-        assignment = sha256(f"{self.worker}\0{self.epoch}\0{args.assignment_token}".encode()).hexdigest()
-        return Scope(flow.installation_id, flow.repo, d, assignment)
+        return Scope(flow.installation_id, flow.repo, d)
 
     def _check(self, expected: Scope | None = None) -> Scope:
         with self.db.read_snapshot() as tx:
@@ -124,14 +123,14 @@ class MergeService:
                 raise _reject("assignment changed")
             return scope
 
-    def _claim(self, scope: Scope, record: MergeRecord) -> bool:
+    def _claim(self, scope: Scope, write: MergeWrite) -> bool:
         with self.db.transaction() as tx:
-            tx.lock_workflow(record.flow_id)
-            tx.lock_job(record.job_id)
-            if not MergeStore(tx).claim(record, self.call.message_id):
+            tx.lock_workflow(scope.delivery.flow_id)
+            tx.lock_job(self.call.arguments.job_id)
+            if not MergeStore(tx).claim(write):
                 return False
-            if self._scope(tx) != scope or record.created_at + REVIEW_WINDOW <= tx.now():
-                raise _reject("assignment or snapshot expired")
+            if self._scope(tx) != scope:
+                raise _reject("assignment changed")
             return True
 
     async def execute(self) -> MergeReply:
@@ -144,113 +143,95 @@ class MergeService:
                     or own.head_repository != scope.repo or own.head_branch != d.branch):
                 raise _reject("delivery no longer open")
         query = self.call.query
-        if isinstance(query, ListMergeCandidates):
-            remote = await merges.incoming(repo, d.branch, cursor=query.cursor)
-            result: MergeReply = MergePage(
-                items=[_candidate(scope.repo, pr) for pr in remote.pulls
-                       if _eligible(scope, remote, pr) and pr.state == "OPEN"
-                       and pr.base_sha == remote.target_sha and pr.checks != "UNKNOWN"],
-                next_cursor=remote.next_cursor,
-            )
+        result: MergeReply
+        if isinstance(query, GetFlowInfo):
+            result = await self._info(scope, repo, query.flow_id)
         else:
-            if query.number == d.pr_number:
-                raise _reject("cannot merge own delivery")
-            if isinstance(query, MergePR):
-                result = await self._merge(scope, repo, query)
-            else:
-                result = await self._inspect(scope, repo, query.number)
+            result = await self._merge(scope, repo, query)
         await asyncio.to_thread(self._check, scope)
         if self.stopping(self.call.arguments.job_id):
             raise _reject("assignment stopping")
         return result
 
-    async def _inspect(self, scope: Scope, repo: Repository, number: int) -> MergeCandidate:
-        d = scope.delivery
-        remote = await merges.incoming(repo, d.branch, number=number)
-        pr = next((p for p in remote.pulls if p.number == number), None)
-        if not pr or not _eligible(scope, remote, pr):
-            raise _reject("PR outside merge scope")
-        candidate = _candidate(scope.repo, pr)
-        active = await asyncio.to_thread(self.store.active, pr.repo_id, number)
-        if active:
-            if (active.attempt_id, active.base_ref, active.installation_id) != (
-                    d.attempt_id, d.branch, scope.installation):
-                raise _reject("merge pending in another assignment")
-            candidate.outcome = await self._recover(repo, active, remote)
-        elif pr.state == "OPEN" and pr.checks != "UNKNOWN" and pr.base_sha == remote.target_sha:
-            candidate.snapshot = await asyncio.to_thread(
-                self.store.prepare, flow_id=d.flow_id, attempt_id=d.attempt_id, job_id=self.call.arguments.job_id,
-                assignment=scope.assignment, installation_id=scope.installation, repo=scope.repo,
-                repo_id=pr.repo_id, node_id=pr.node_id, number=number, base_ref=d.branch,
-                base_sha=pr.base_sha, head_ref=pr.head_ref, head_sha=pr.head_sha,
-            )
-        else:
-            raise _reject("PR closed or refs unavailable")
-        return candidate
+    def _source(self, scope: Scope, flow_id: int) -> FlowDelivery | None:
+        with self.db.read_snapshot() as tx:
+            flow = FlowStore(tx).get_flow(flow_id)
+            if (not flow or flow.history_only or flow.repo != scope.repo
+                    or flow.installation_id != scope.installation):
+                raise _reject("Flow unavailable")
+            return AttemptStore(tx).get_delivery(flow_id)
+
+    async def _info(self, scope: Scope, repo: Repository, flow_id: int) -> FlowInfo:
+        source = await asyncio.to_thread(self._source, scope, flow_id)
+        info = FlowInfo(
+            flow_id=flow_id, repo=scope.repo, branch=source.branch if source else None,
+            base_branch=source.base_branch if source else None, pr_number=source.pr_number if source else None,
+        )
+        if not source or not source.pr_number:
+            info.reason = "no_pull_request"
+            return info
+        remote = await _read(repo, scope.delivery.branch, source.pr_number)
+        if source != await asyncio.to_thread(self._source, scope, flow_id):
+            raise _reject("Flow delivery changed")
+        pr = remote.pr
+        if not pr or pr.head_ref != source.branch:
+            info.reason = "source_changed_or_unavailable"
+            return info
+        info.base_branch, info.head_sha, info.base_sha = pr.base_ref, pr.head_sha, pr.base_sha
+        info.checks = pr.checks
+        info.reason = _blocked(scope.delivery, remote)
+        if info.reason is None and (
+            await asyncio.to_thread(self.store.get, remote.repo_id, pr.number) is not None
+        ):
+            info.reason = "merge_pending"
+        info.can_merge = info.reason is None
+        return info
 
     async def _merge(self, scope: Scope, repo: Repository, query: MergePR) -> MergeOutcome:
-        record = await asyncio.to_thread(self.store.get, query.snapshot)
         d = scope.delivery
-        if not record or (
-            record.flow_id, record.attempt_id, record.job_id, record.assignment, record.installation_id,
-            record.repo, record.base_ref, record.number, record.base_sha, record.head_sha,
-        ) != (
-            d.flow_id, d.attempt_id, self.call.arguments.job_id, scope.assignment, scope.installation,
-            scope.repo, d.branch, query.number, query.expected_base_sha, query.expected_head_sha,
-        ):
-            raise _reject("invalid review snapshot")
-        if record.state == "rejected":
-            return MergeOutcome.model_validate(record.outcome)
-        active = await asyncio.to_thread(self.store.active, record.repo_id, record.number)
-        if active:
-            if (active.attempt_id, active.installation_id, active.base_ref, active.head_sha, active.base_sha,
-                    active.node_id, active.head_ref) != (
-                    record.attempt_id, record.installation_id, record.base_ref, record.head_sha, record.base_sha,
-                    record.node_id, record.head_ref):
-                return _outcome(record, "blocked", "other_merge_pending")
-            return await self._recover(repo, active)
-        remote = await merges.incoming(repo, d.branch, number=query.number)
-        pr = next((p for p in remote.pulls if p.number == query.number), None)
-        if (not pr or not _eligible(scope, remote, pr) or pr.node_id != record.node_id
-                or pr.repo_id != record.repo_id or pr.head_sha != record.head_sha or pr.head_ref != record.head_ref):
-            return _outcome(record, "stale", "review_changed")
-        if pr.state == "MERGED":
-            # Preserve an externally merged review as a delivery constraint too.
-            if not await asyncio.to_thread(self._claim, scope, record):
-                return _outcome(record, "unknown", "check_existing_request")
-            return await self._recover(repo, record, remote)
-        if remote.target_sha != record.base_sha or pr.base_sha != record.base_sha:
-            return _outcome(record, "stale", "base_changed")
-        if (not remote.method or pr.state != "OPEN" or pr.draft or pr.checks not in {"NONE", "SUCCESS"}
-                or pr.mergeability != "CLEAN"):
-            return _outcome(record, "blocked", f"{pr.state} draft={pr.draft} {pr.checks} {pr.mergeability}")
-        if not await asyncio.to_thread(self._claim, scope, record):
-            return _outcome(record, "unknown", "check_existing_request")
-        if self.stopping(record.job_id):
-            result = _outcome(record, "blocked", "assignment stopping")
-            await asyncio.to_thread(self.store.finish, record.snapshot, result)
+        number, head = query.pr_number, query.expected_head_sha
+        if number == d.pr_number:
+            raise _reject("cannot merge own delivery")
+        remote = await _read(repo, d.branch, number)
+        result = MergeOutcome(state="blocked", pr_number=number, base_ref=d.branch,
+                              base_sha=remote.target_sha, head_sha=head)
+        prior = await asyncio.to_thread(self.store.get, remote.repo_id, number)
+        if prior:
+            if (prior.attempt_id, prior.base_ref, prior.head_sha) != (d.attempt_id, d.branch, head):
+                result.reason = "other_merge_pending"
+                return result
+            return await _verify(repo, prior, remote)
+
+        pr = remote.pr
+        if not pr or pr.head_sha != head or pr.base_ref != d.branch:
+            result.state, result.reason = "stale", "review_changed"
             return result
+        write = MergeWrite(remote.repo_id, number, self.call.message_id, d.attempt_id,
+                           pr.node_id, d.branch, pr.base_sha, head)
+        if pr.state == "MERGED":
+            return await _verify(repo, write, remote)
+        result.reason = _blocked(d, remote)
+        if result.reason or not remote.method:
+            return result
+        if not await asyncio.to_thread(self._claim, scope, write):
+            result.state, result.reason = "unknown", "check_existing_request"
+            return result
+        if self.stopping(self.call.arguments.job_id):
+            await asyncio.to_thread(self.store.rejected, write.request_id)
+            raise _reject("assignment stopping")
         try:
-            sha, request_id = await merges.merge(repo, record.number, record.head_sha, remote.method)
+            sha = await merges.merge(repo, number, head, remote.method)
         except GitHubError as exc:
-            await asyncio.to_thread(self.store.response, record.snapshot, exc.request_id, None)
             if exc.definitely_rejected:
-                result = _outcome(record, "stale" if exc.status_code == 409 else "blocked", str(exc))
-                await asyncio.to_thread(self.store.finish, record.snapshot, result)
+                await asyncio.to_thread(self.store.rejected, write.request_id)
+                result.state = "stale" if exc.status_code == 409 else "blocked"
+                result.reason = str(exc)
                 return result
         else:
-            await asyncio.to_thread(self.store.response, record.snapshot, request_id, sha)
-        return await self._recover(repo, record)
-
-    async def _recover(self, repo: Repository, record: MergeRecord,
-                       remote: Destination | None = None) -> MergeOutcome:
-        """Read only, including after process death between reserving and sending."""
+            await asyncio.to_thread(self.store.response, write.request_id, sha)
+            write = replace(write, response_sha=sha)
         try:
-            remote = remote or await merges.incoming(repo, record.base_ref, number=record.number)
-            current = await asyncio.to_thread(self.store.get, record.snapshot)
-            assert current is not None
-            result = await _verify(repo, current, remote)
+            return await _verify(repo, write, await _read(repo, d.branch, number))
         except GitHubError:
-            result = _outcome(record, "unknown", "verification_unavailable")
-        await asyncio.to_thread(self.store.finish, record.snapshot, result)
-        return result
+            result.state, result.reason = "unknown", "verification_unavailable"
+            return result

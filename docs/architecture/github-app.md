@@ -122,8 +122,8 @@ App 私钥和验签 secret 留在 control。首次派发与续签共用[同一�
 
 ## 合并指向工作分支的 PR
 
-[Worker MCP](../../app/worker/execution/mcp.py) 只向编码任务提供候选、详情和合并工具。三种请求通过 [v55 协议](../../app/contracts/protocol/tools.py) 复用当前 Job 身份，Controller 根据连接、租约、工作区和当前 Attempt 的交付记录决定权限。Agent 只能选择 PR 及审阅版本。其他 Flow 是否与调用方存在关联、是否请求了某位 reviewer 均不授予权限。
+[Worker MCP](../../app/worker/execution/mcp.py) 通过 [v56 协议](../../app/contracts/protocol/tools.py) 向首次编码和修订提供两个工具。`get_flow_info` 限定同仓同安装，报告指定 Flow 的工作分支及调用方对其 PR 的合并资格。`merge_pr` 只接受编号和完整来源 SHA，不要求来源关联 Flow 或先查询。两个工具都复核当前编码分配、连接、租约和工作分支归属。
 
-[Controller](../../app/controler/workers/flow/merges.py) 通过 [GitHub 客户端](../../app/github/merges.py) 读取同仓两端、默认分支、精确目标 ref 和检查汇总。核对后在短事务内复查授权并取得一次发送权，用现有安装调用带 head SHA 的同步合并，不启用写重试、自动合并、规则豁免或队列。GitHub 仍执行保护规则。该接口无法原子锁定目标，若在途改投，写后核验只能发现异常。
+[Controller](../../app/controler/workers/flow/merges.py) 通过 [GitHub 客户端](../../app/github/merges.py) 查验同仓来源、默认分支、精确目标 ref 和 CI。写前在短事务内复查授权并取得一次发送权，用现有安装身份请求带来源 SHA 的同步合并。GitHub 仍执行保护规则。目标无法原子锁定，在途改投可能已生效，事后检查只能报告异常。
 
-[独立表 pr_merges](../../app/persistence/merges.py) 按仓库 ID 和 PR 号限制未决写入。工作分支包含经核实的合并提交后，Worker 才尝试安全快进。交付时再次检查结果包含已核验的提交。未决记录只允许只读对账，不能用另一次调用覆盖。原有 PR 的归档仍由事件及对账处理。
+[pr_merge_writes](../../app/persistence/merges.py) 按仓库 ID 和 PR 号排除重复写入。明确未发送或被拒绝时释放，其他情况保留原始提交和可用的响应 SHA。已有记录只允许核验，进程重启不会自动续跑。已有 v3 库启动时建表，试用旧协议的库同时迁移已发送或可能已发送的记录。该表不参与交付检查，Worker 不修改工作区。原有归档仍由 webhook 和对账处理。

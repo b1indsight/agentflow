@@ -631,7 +631,7 @@ async def _required_stdout(stage: str, *args: str, cwd: Path) -> str:
     return stdout.strip()
 
 
-def _git_args(*args: str, authenticated: bool = False) -> tuple[str, ...]:
+def _git_args(*args: str) -> tuple[str, ...]:
     """Disable repository-controlled Git hooks, helpers, and external protocols."""
 
     return (
@@ -640,97 +640,9 @@ def _git_args(*args: str, authenticated: bool = False) -> tuple[str, ...]:
         f"core.hooksPath={os.devnull}",
         "-c",
         "core.fsmonitor=false",
-        *(() if authenticated else ("-c", "credential.helper=")),
+        "-c",
+        "credential.helper=",
         "-c",
         "protocol.ext.allow=never",
         *args,
     )
-
-
-async def _fetch_merge_ref(context: VcsExecutionContext, ref: str, expected: str) -> None:
-    """Fetch objects by ref without updating the checkout, bookmark or tracking branches."""
-    repo = context.repo_path
-    url = context.git_remote_url or context.jj_remote_url
-    if not url or not is_commit_sha(expected):
-        raise VcsVerificationError("merge", "missing remote or invalid commit")
-    if context.git_remote_url:
-        _require_unchanged_remote(await _git_remote_url(repo, context.remote), url)
-        fetch_url = await _required_stdout("merge", "git", "remote", "get-url", context.remote, cwd=repo)
-        _require_unchanged_remote(_canonical_remote_url(fetch_url, repo), url)
-    git = ["git"]
-    if context.jj_remote_url:
-        _require_unchanged_remote(await _jj_remote_url(repo, context.remote), url)
-        git.extend(["--git-dir", await _required_stdout("merge", "jj", "git", "root", cwd=repo)])
-    environment = _vcs_environment()
-    environment.update(git_credential_environment(context.push_token))
-    code, _, _ = await _run(
-        *_git_args(*git[1:], "fetch", "--no-tags", "--no-recurse-submodules", "--refmap=", url, ref,
-                   authenticated=context.push_token is not None),
-        environment=environment, stage="merge", cwd=repo,
-    )
-    if code or await _required_stdout("merge", *git, "rev-parse", "FETCH_HEAD", cwd=repo) != expected:
-        raise VcsVerificationError("merge", "remote ref changed or unavailable; inspect again")
-
-
-async def fetch_review(context: VcsExecutionContext, number: int, base: str, head: str) -> None:
-    """Make the reviewed pair available without checking out incoming code."""
-    await _fetch_merge_ref(context, f"refs/heads/{context.branch}", base)
-    await _fetch_merge_ref(context, f"refs/pull/{number}/head", head)
-    git = ["git"]
-    if not context.git_remote_url:
-        git.extend(["--git-dir", await _required_stdout("merge", "jj", "git", "root", cwd=context.repo_path)])
-    await _required_stdout("merge", *git, "merge-base", base, head, cwd=context.repo_path)
-
-
-async def merge_position(context: VcsExecutionContext) -> str:
-    """Only a clean, unambiguous checkout of this delivery may advance automatically."""
-    repo = context.repo_path
-    await require_idle_repository(repo)
-    if context.jj_base_sha:
-        async def revision(revset: str) -> str:
-            return await _required_stdout("merge", "jj", "log", "-r", revset, "--no-graph",
-                                          "-T", 'commit_id ++ "\n"', cwd=repo)
-        bookmark = await revision(context.branch)
-        if not is_commit_sha(bookmark):
-            raise PendingLocalWork("merge", "ambiguous bookmark")
-        _require_jj_working_at(await revision("@"), await revision("parents(@)"), bookmark)
-        return bookmark
-    if await _required_stdout("merge", "git", "branch", "--show-current", cwd=repo) != context.branch:
-        raise PendingLocalWork("merge", "unexpected checkout branch")
-    return await _required_stdout("merge", "git", "rev-parse", "HEAD", cwd=repo)
-
-
-async def sync_merged(context: VcsExecutionContext, base: str, target: str,
-                      active: Callable[[], bool]) -> str:
-    """Fast-forward only from the reviewed base. Never clean, stash or discard local work."""
-    repo = context.repo_path
-    await _fetch_merge_ref(context, f"refs/heads/{context.branch}", target)
-    position = await merge_position(context)
-    if position == target:
-        return "current"
-    if position != base:
-        raise PendingLocalWork("merge", f"local head {position} differs from review base {base}")
-    if context.jj_base_sha:
-        root = await _required_stdout("merge", "jj", "git", "root", cwd=repo)
-        await _required_stdout("merge", "git", "--git-dir", root, "update-ref",
-                               f"refs/remotes/agentflow-merge/{target}", target, cwd=repo)
-        await _required_stdout("merge", "jj", "git", "import", cwd=repo)
-        await _require_jj_descendant(repo, base, target)
-        current = set((await _required_stdout("merge", "jj", "file", "list", "-T",
-                                              r'"\x00" ++ path ++ "\x00"', cwd=repo)).split("\0"))
-        files = await _required_stdout("merge", "jj", "file", "list", "-r", target, "-T",
-                                       r'"\x00" ++ path ++ "\x00"', cwd=repo)
-        _require_retained_paths(repo, current, files.split("\0"))
-    else:
-        await _require_git_descendant(repo, base, target)
-    if await merge_position(context) != base or not active():
-        raise PendingLocalWork("merge", "assignment or local position changed")
-    if context.jj_base_sha:
-        await _required_stdout("merge", "jj", "new", target, cwd=repo)
-        await _required_stdout("merge", "jj", "bookmark", "set", context.branch, "-r", target, cwd=repo)
-    else:
-        await _required_stdout("merge", "git", "-c", "merge.autoStash=false", "merge",
-                               "--ff-only", "--no-overwrite-ignore", target, cwd=repo)
-    if await merge_position(context) != target:
-        raise PendingLocalWork("merge", "checkout not synchronized")
-    return "updated"

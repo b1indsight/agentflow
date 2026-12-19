@@ -26,7 +26,6 @@ from app.contracts.protocol.tools import (
 from app.controler.workers.conversation import ConversationService
 from app.controler.workers.flow.fork_history import ForkRejected, select_history, summarize
 from app.controler.workflow.creation import FlowService
-from app.controler.workflow.revisions import verify_incoming_merges
 from app.controler.workflow.service import AgentTaskRejected, ControlService, FlowReadOnly
 from app.domain.delivery_models import DeliveryReceipt, OpenedDelivery, PreparedDelivery
 from app.domain.models import (
@@ -35,6 +34,7 @@ from app.domain.models import (
     Flow,
     FlowDelivery,
     FlowExecution,
+    Job,
     JobKind,
 )
 from app.github import GitHubApp, GitHubError, GitHubErrorKind
@@ -76,7 +76,7 @@ class FlowToolService:
     @staticmethod
     def _require_source(
         tx: Database, request: FlowCommandCall | FlowSearchCall | MergeCall, worker_id: str, connection_epoch: str,
-    ) -> Flow:
+    ) -> tuple[Flow, Job]:
         args = request.arguments
         job = JobStore(tx).get_job(args.job_id)
         flow = (
@@ -91,7 +91,7 @@ class FlowToolService:
             or StopStore(tx).has_pending(flow.id)
         ):
             raise FlowToolRejected(FlowToolErrorKind.STALE_ASSIGNMENT, "inactive coding assignment")
-        return flow
+        return flow, job
 
     @staticmethod
     def _fork_source(tx: Database, caller: Flow, flow_id: int, *, lock: bool = False) -> tuple[int, FlowExecution, str]:
@@ -112,7 +112,7 @@ class FlowToolService:
         """Authorize the history read and its use, then submit an ordinary creation command."""
         def resolve() -> tuple[int, FlowExecution, str]:
             with self.database.read_snapshot() as tx:
-                caller = self._require_source(tx, request, worker_id, epoch)
+                caller, _ = self._require_source(tx, request, worker_id, epoch)
                 return self._fork_source(tx, caller, request.command.flow_id)
 
         checkout = await asyncio.to_thread(resolve)
@@ -134,7 +134,7 @@ class FlowToolService:
         command = request.command
         with self.database.transaction() as tx:
             tx.lock_worker(worker_id)
-            source = self._require_source(tx, request, worker_id, connection_epoch)
+            source, _ = self._require_source(tx, request, worker_id, connection_epoch)
             backend = None
             if command.model is not None:
                 if len(matching_backends) != 1:
@@ -186,7 +186,7 @@ class FlowToolService:
         header = result_header(request.message_id)
         with self.database.read_snapshot() as tx:
             try:
-                flow = self._require_source(tx, request, worker_id, connection_epoch)
+                flow, _ = self._require_source(tx, request, worker_id, connection_epoch)
                 page = ConsoleStore(tx).flows(repo_scope=flow.repo, q=request.query.q,
                                               limit=request.query.limit, cursor=request.query.cursor)
             except FlowToolRejected as exc:
@@ -331,11 +331,6 @@ class FlowToolService:
                 FlowToolErrorKind.CONFLICT,
                 "remote branch SHA does not match the worker-verified commit",
             )
-        error = await verify_incoming_merges(
-            self.database, repo_api.Repository(installation, flow.repo), arguments.attempt_id, remote.sha,
-        )
-        if error:
-            raise FlowToolRejected(FlowToolErrorKind.CONFLICT, error)
         # The remote read may overlap cancellation or reconnect. Recheck the fence and save
         # both pieces of prepared intent on one connection before acknowledging the tool call.
         with self.database.transaction() as tx:

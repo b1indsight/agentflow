@@ -45,9 +45,6 @@ async def test_agy_delivers_and_revises_with_real_cli(tmp_path: Path, initial_wo
     calls: list[tuple[str, str]] = []
 
     class Delivery:
-        def lease(self):
-            return self
-
         async def merge(self, query):
             raise AssertionError("unexpected merge")
 

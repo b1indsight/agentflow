@@ -210,21 +210,16 @@ class FlowToolResponse(ToolResult):
         return self
 
 
-class ListMergeCandidates(ProtocolModel):
-    cursor: str | None = Field(default=None, min_length=1, max_length=1024)
+class GetFlowInfo(ProtocolModel):
+    flow_id: int = Field(strict=True, gt=0, le=2**63 - 1)
 
 
-class InspectMergeCandidate(ProtocolModel):
-    number: int = Field(strict=True, gt=0, le=2**31-1)
-
-
-class MergePR(InspectMergeCandidate):
+class MergePR(ProtocolModel):
+    pr_number: int = Field(strict=True, gt=0, le=2**31-1)
     expected_head_sha: CommitSha
-    expected_base_sha: CommitSha
-    snapshot: str = Field(pattern=r"^[0-9a-f]{32}$")
 
 
-type MergeQuery = MergePR | InspectMergeCandidate | ListMergeCandidates
+type MergeQuery = GetFlowInfo | MergePR
 
 
 class MergeCall(_ExecutionCall):
@@ -238,38 +233,31 @@ type MergeState = Literal["merged", "already_merged", "unknown", "stale", "block
 
 class MergeOutcome(ProtocolModel):
     state: MergeState
-    number: int
+    pr_number: int
     base_ref: str
     observed_base_ref: str | None = None
-    base_sha: CommitSha
+    base_sha: CommitSha | None
     head_sha: CommitSha
     merge_sha: str | None = None
     target_sha: str | None = None
     reason: str | None = None
 
 
-class MergeCandidate(ProtocolModel):
+class FlowInfo(ProtocolModel):
+    """The caller's current ability to merge this Flow's PR, never a grant."""
+    flow_id: int
     repo: str
-    number: int
-    title: str
-    url: str
-    base_ref: str
-    base_sha: str
-    head_ref: str
-    head_sha: str
-    draft: bool
-    checks: str
-    mergeability: str
-    snapshot: str | None = None
-    outcome: MergeOutcome | None = None
+    branch: str | None
+    base_branch: str | None
+    pr_number: int | None
+    head_sha: CommitSha | None = None
+    base_sha: CommitSha | None = None
+    checks: str | None = None
+    can_merge: bool = False
+    reason: str | None = None
 
 
-class MergePage(ProtocolModel):
-    items: list[MergeCandidate]
-    next_cursor: str | None
-
-
-type MergeReply = MergePage | MergeCandidate | MergeOutcome
+type MergeReply = FlowInfo | MergeOutcome
 
 
 class MergeResult(ToolResult):
