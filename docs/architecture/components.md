@@ -59,6 +59,14 @@ Worker 根据持久 journal 停止执行，或用 `not_received` 确认未接单
 
 只需要无工作区模型判断的工作走推理路径，比如判断 PR 评审评论是在提问还是要求修改，不需要占用原 Flow 的代码目录。[推理调度](../../app/controler/workflow/inference.py)将它们作为推理 Job 派发给可用执行者：符合条件时优先使用控制端托管的 bub 推理 worker，也可以由支持推理的 Agent Worker（含仅执行推理的原生 Worker）在独立会话中完成；Agent Worker 优先按该 Flow 当前 Attempt 的 `coding_agent` 选后端并读取对应工具模型设置，缺失或未授权时回退到 Worker 排名第一的后端。如何由判断变成下一轮编码，见[评审循环](review-loop.md)。
 
+### 编码尚未退出时，其他 Flow 如何读取进度？
+
+[Worker](../../app/worker/transport/state.py) 先发送 `server.execution_started` 再启动执行。[Codex 驱动](../../app/worker/agents/codex/__init__.py) 从 stdout 的完整 JSONL 行提取首个有效 `thread.started`，通过执行上下文通知 Worker。终态复用同一个解析结果，忽略格式无效的 ID。最后一行没有换行符时，驱动在进程结束后解析这一行，供终态补登记。在同一执行重新获得授权时，Worker 也会发送 `server.session_started`。
+
+[分配存储](../../app/persistence/assignments.py) 核验当前连接、分配和 Attempt 后，只把 ID 写入 `jobs.observed_session_id`。这个字段供只读查询定位正在写入的会话，恢复、重试、控制台和 fork 都不读取它。[终态处理](../../app/controler/workflow/results.py) 在交付前核对 ID，缺少早报时仍用结果登记正式会话。
+
+[Flow 工具服务](../../app/controler/workers/flow/service.py) 对 `read_flow_history` 复用 fork 的授权条件，在每次读取后复核来源。[会话服务](../../app/controler/workers/conversation.py) 管理跨 Attempt 的 HTTP 翻页和短期 MCP 游标。[HistoryWindows](../../app/controler/workers/history.py) 每次绑定一个 Attempt，负责定位原 Worker、取页和续读。HTTP 和 fork 只读正式会话，MCP 只读查询还可使用当前执行的观测会话。查询不派发编码或推理任务。见[使用示例](../feature-walkthroughs/conversation.md#五在另一个-flow-编码期间查看进度)。
+
 ### 有损 fork 怎样复用推理和创建流程？
 
 [Worker MCP](../../app/worker/execution/mcp.py) 将 `fork_flow` 作为普通 [Flow 命令](../../app/controler/workers/flow/routes.py)发送。[控制端](../../app/controler/workers/flow/service.py)校验调用方与来源属于同一仓库和安装，再用[会话服务](../../app/controler/workers/conversation.py)直接读取当前 Attempt 的单个会话，分页沿用 Worker 游标。多条消息命中时只返回裁剪后的 `HistoryItem`，MCP 将它们展示为[候选列表](../feature-walkthroughs/conversation.md#四从已有会话创建独立-flow)。

@@ -18,7 +18,9 @@ agentflow worker-import
 
 ## 协议与数据库版本
 
-当前 serve 与 worker 使用[协议 v54](../../app/contracts/protocol/common.py#L13)，两端需一同升级。早期有损 fork 预览版也曾使用 v54，但消息格式不同。使用过预览版的部署请先让已受理的 fork 完成，再同时替换两端。
+当前 serve 与 worker 使用[协议 v55](../../app/contracts/protocol/common.py#L13)。从 v54 升级时，排空正在执行的任务，同时替换两端，再恢复调度。新消息包含会话发现通知、跨 Flow 历史查询和只读历史选项。控制端启动时为现有 v3 库的 jobs 表添加可空的 `observed_session_id`，无需回填或迁移 Worker journal。确认服务账号有 DDL 权限。
+
+早期有损 fork 预览版也曾使用 v54，但消息格式不同。使用过预览版的部署请先让已受理的 fork 完成，再同时替换两端。
 
 [有损 fork](../feature-walkthroughs/conversation.md#四从已有会话创建独立-flow) 沿用源分支。Worker 通过 `WorkspaceInitResult.base_sha` 报告实际检出的提交，仅在已校验的回执含有 SHA 时固定新 Flow 的起点。命令成功时仍返回 `flow_id`，仅在 fork 匹配多条消息时返回 `candidates`。此功能沿用现有推理 Job 存储，无需新增表。
 

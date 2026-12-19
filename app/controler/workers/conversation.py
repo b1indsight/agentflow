@@ -6,7 +6,7 @@ import asyncio
 import base64
 import hashlib
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 
 from pydantic import ValidationError
 
@@ -24,8 +24,9 @@ from app.contracts.conversation import (
 from app.contracts.protocol.common import call_header
 from app.contracts.protocol.messages import ServerMessageUnion, WorkerMessageUnion
 from app.contracts.protocol.queries import ConversationQuery, ConversationResult, HistoryArguments
+from app.contracts.protocol.tools import FlowHistoryPage, FlowHistoryQuery
+from app.controler.workers.history import HistoryCursors, HistorySource, HistoryWindows
 from app.controler.workflow.service import FlowReadOnly
-from app.domain.models import Attempt
 from app.persistence.database import Database
 from app.persistence.flows import AttemptStore, FlowStore
 
@@ -81,8 +82,9 @@ class ConversationService:
         self.attempts = AttemptStore(database)
         self.flows = FlowStore(database)
         self.broker = broker
+        self._cursors = HistoryCursors()
 
-    def _resolve(self, flow_id: int) -> tuple[str | None, list[Attempt]]:
+    def _resolve(self, flow_id: int) -> tuple[str | None, list[HistoryWindows]]:
         flow = self.flows.get_flow(flow_id)
         if flow is None:
             raise ConversationFailure("flow_not_found")
@@ -91,44 +93,27 @@ class ConversationService:
         execution = self.flows.get_flow_execution(flow_id)
         if execution is None:
             return None, []
-        attempts: dict[str, Attempt] = {}
+        attempts: dict[str, HistoryWindows] = {}
         for attempt in self.attempts.list_attempts(flow_id):
-            if attempt.codex_session_id:
-                try:
-                    HistoryQuery(session_id=attempt.codex_session_id)
-                except ValidationError as exc:
-                    raise ConversationFailure("history_unreadable") from exc
-                attempts.setdefault(attempt.codex_session_id, attempt)
+            window = HistoryWindows(self, attempt)
+            if key := window.archive_key:
+                attempts.setdefault(key, window)
         if len(attempts) > 128:
             raise ConversationFailure("history_limit")
         return execution.worker_id, list(attempts.values())
 
+    async def read_flow_history(
+        self, query: FlowHistoryQuery, resolve: Callable[[], HistorySource],
+    ) -> FlowHistoryPage:
+        return await HistoryWindows.read_history(self, query, self._cursors, resolve)
+
     async def iter_items(self, attempt_id: int) -> AsyncIterator[HistoryItem]:
-        """Read one Attempt directly, without building cross-session console pages."""
+        """Read the selected Attempt without traversing earlier or later Attempts."""
         attempt = await asyncio.to_thread(self.attempts.get_attempt, attempt_id)
-        if not attempt or not attempt.codex_session_id:
+        if not attempt:
             raise ConversationFailure("no_session")
-        owner = await asyncio.to_thread(self.attempts.session_worker, attempt_id)
-        if owner is None:
-            raise ConversationFailure("worker_unavailable")
-        cursor = None
-        while True:
-            try:
-                query = HistoryQuery(session_id=attempt.codex_session_id, cursor=cursor)
-            except ValidationError as exc:
-                raise ConversationFailure("history_unreadable") from exc
-            page = await self.broker.query(owner, query)
-            # Older workers marked the whole page unsupported even when they supplied
-            # readable messages and placeholders. A backend with no history still fails.
-            if page.status != "available" and not (page.status == "unsupported" and page.items):
-                raise ConversationFailure("history_unavailable")
-            for item in page.items:
-                yield item
-            if not page.has_more:
-                return
-            if not page.next_cursor or page.next_cursor == query.cursor:
-                raise ConversationFailure("cursor_invalid")
-            cursor = page.next_cursor
+        async for item in HistoryWindows(self, attempt).iter_items():
+            yield item
 
     async def read(self, flow_id: int, cursor: str | None, limit: int) -> ConversationPage:
         """Read one session per HTTP page; control owns cross-session continuation."""
@@ -143,7 +128,7 @@ class ConversationService:
         fingerprint = hashlib.sha256(
             json.dumps(
                 ["file-links-v4-revision-context", flow_id,
-                 [[a.id, a.codex_session_id, a.session_generation] for a in attempts]]
+                 [window.identity for window in attempts]]
             ).encode()
         ).hexdigest()
         # Invalidate pre-link archive checkpoints once, using the existing bounded
@@ -164,30 +149,16 @@ class ConversationService:
                     raise ValueError("invalid flow cursor scope")
             except (ValueError, TypeError) as exc:
                 raise ConversationFailure("cursor_invalid") from exc
-        attempt = attempts[index]
-        assert attempt.codex_session_id is not None
+        window = attempts[index]
         try:
-            query = HistoryQuery(
-                session_id=attempt.codex_session_id, cursor=inner_cursor, limit=limit
-            )
-        except ValidationError as exc:
-            raise ConversationFailure("cursor_invalid") from exc
-        owner = await asyncio.to_thread(self.attempts.session_worker, attempt.id)
-        try:
-            if owner is None:
-                raise ConversationFailure("worker_unavailable")
-            page = await self.broker.query(owner, query)
+            page = await window.read(inner_cursor, limit)
         except ConversationFailure as exc:
             if exc.code != "worker_unavailable" or index + 1 == len(attempts):
                 raise
             # Persist the historical gap and advance; the live tail retains its retry semantics.
             page = None
         # Only control attaches trusted Flow/Attempt attribution to worker records.
-        attribution = {
-            "attempt_id": attempt.id,
-            "session_id": attempt.codex_session_id,
-            "session_generation": attempt.session_generation,
-        }
+        attribution = window.identity._asdict()
         next_index, next_inner = index, page.next_cursor if page else None
         has_more = page.has_more if page else False
         if not has_more and index + 1 < len(attempts):

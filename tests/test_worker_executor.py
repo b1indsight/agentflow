@@ -22,6 +22,7 @@ from app.worker.workspace.workspaces import RepositoryWorkspaces
 from tests.flow_fixtures import PNG_IMAGE
 from tests.test_vcs import _git, _git_fixture
 from tests.wire import assignment_args
+from tests.worker_fixtures import UnexpectedFlowTools, call_mcp
 from tests.worker_storage import journal_json, manifest_json, prepare_workspace
 
 pytestmark = pytest.mark.usefixtures("offline_gh")
@@ -59,12 +60,8 @@ class RecordingAgent(CodingAgent):
     async def finish(self, context) -> models.CodingExecutionResult:
         if context is not None and context.mcp_url is not None:
             async with httpx.AsyncClient(trust_env=False) as client:
-                response = await client.post(context.mcp_url, headers={
-                    "Authorization": f"Bearer {context.mcp_token.get_secret_value()}",
-                }, json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
-                    "name": "open_pr", "arguments": {"title": "Implement", "body": "Done"},
-                }})
-                assert response.json()["result"]["structuredContent"]["status"] == "prepared"
+                result = await call_mcp(client, context, "open_pr", title="Implement", body="Done")
+                assert result["status"] == "prepared"
         return models.CodingExecutionResult(
             session_id="session-1",
             last_message=models.CodingOutput(
@@ -88,13 +85,7 @@ class BackendlessAgent(RecordingAgent):
         )
 
 
-class RecordingToolCaller:
-    async def flow_command(self, command):
-        raise AssertionError("unexpected Flow command")
-
-    async def search_flows(self, query):
-        raise AssertionError("unexpected task search")
-
+class RecordingToolCaller(UnexpectedFlowTools):
     async def call_tool(self, name, arguments, *, call_id=None, vcs_outcome):
         assert name == "flow.open_pr"
         assert call_id

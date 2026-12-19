@@ -11,6 +11,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
+from loguru import logger
 from psycopg.types.json import Jsonb
 
 from app.contracts.protocol.execution import (
@@ -30,7 +31,15 @@ from app.domain.inference_policy import (
     plan_inference_attempt,
     resolve_inference_backend,
 )
-from app.domain.models import CodingBackend, DeliveryState, Flow, Job, JobState, WorkerRecord
+from app.domain.models import (
+    CodingBackend,
+    DeliveryState,
+    Flow,
+    Job,
+    JobKind,
+    JobState,
+    WorkerRecord,
+)
 from app.domain.recovery_policy import (
     RECOVERY_BLOCKED,
     JobRecoveryFacts,
@@ -277,7 +286,7 @@ class AssignmentStore(Repository):
         assigned = self._db.one(
             "UPDATE jobs SET state='running',assigned_worker_id=%s,assignment_token=%s,"
             " workspace=%s,generation=%s,"
-            " started_at=NULL,dispatch_authorized_at=%s,last_error=NULL,attempt=attempt+1,"
+            " started_at=NULL,observed_session_id=NULL,dispatch_authorized_at=%s,last_error=NULL,attempt=attempt+1,"
             " heartbeat_at=%s,lease_expires_at=%s,recovery_deadline=NULL,result_payload=NULL,"
             " result_digest=NULL,result_received_at=NULL,result_applied_at=NULL,updated_at=%s,inference=%s"
             " WHERE id=%s AND state='queued' RETURNING *",
@@ -351,6 +360,35 @@ class AssignmentStore(Repository):
                 " WHERE id=%s AND assignment_token=%s AND lease_expires_at>%s",
                 (now, now + tx.lease_duration, job_id, token, now),
             ) == 1
+
+    def observe_session(self, job_id: int, worker_id: str, token: str, epoch: str, session_id: str) -> None:
+        """Keep a read hint only. Never start, renew or resume an assignment here."""
+        with self._locked_workspace_job(job_id) as locked:
+            if locked is None:
+                return
+            tx, _ = locked
+            job = tx.one(
+                f"SELECT * FROM jobs WHERE {_ACTIVE_ASSIGNMENT} AND {_ASSIGNMENT_FLOW}"
+                " AND kind='coding' AND started_at IS NOT NULL AND result_received_at IS NULL"
+                " AND lease_expires_at>%s AND recovery_deadline IS NULL FOR UPDATE",
+                (job_id, worker_id, token, epoch, tx.now()), model=Job,
+            )
+            if job is None or job.attempt_id is None or StopStore(tx).has_pending(job.required_flow_id):
+                return
+            flow = FlowStore(tx).get_flow(job.required_flow_id)
+            binding = FlowStore(tx).get_flow_execution(job.required_flow_id)
+            if (flow is None or flow.archive_reason or not flow.accepts(JobKind.CODING)
+                    or binding is None or binding.released_at is not None or binding.worker_id != worker_id
+                    or (binding.workspace, binding.generation) != (job.workspace, job.generation)):
+                return
+            attempt = AttemptStore(tx).get_current_attempt(flow)
+            if attempt.coding_agent != "codex":
+                return
+            if any(sid and sid != session_id for sid in (attempt.codex_session_id, job.observed_session_id)):
+                logger.warning("Ignoring conflicting session observation for job {}", job_id)
+                return
+            if job.observed_session_id is None:
+                tx.exec("UPDATE jobs SET observed_session_id=%s WHERE id=%s", (session_id, job_id))
 
     def start_assignment(
         self, job_id: int, attempt_id: int, worker_id: str, token: str, connection_epoch: str = "",

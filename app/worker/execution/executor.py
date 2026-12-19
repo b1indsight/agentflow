@@ -161,6 +161,7 @@ class WorkerExecutor:
         workspaces: RepositoryWorkspaces,
         skills: SkillService | None = None,
         allowed_agents: Mapping[str, CodingAgent] | None = None,
+        on_session_started: Callable[[str], None] | None = None,
         renew: Callable[[AssignmentArguments], Awaitable[PushCapability]] | None = None,
     ) -> None:
         self.worker_root = worker_root
@@ -169,6 +170,7 @@ class WorkerExecutor:
         self.worker_id = worker_id
         self.state = state
         self.renew = renew
+        self.on_session_started = on_session_started
         if workspaces.root != worker_root.absolute() or workspaces.worker_id != worker_id:
             raise ValueError("shared workspace pool belongs to another worker/root")
         self.workspaces = workspaces
@@ -385,6 +387,7 @@ class WorkerExecutor:
                 context = CodingExecutionContext(
                     github=capability, mcp_url=mcp.url, mcp_token=mcp.token, images=tuple(task.images),
                     skill_dirs=skill_dirs,
+                    on_session_started=self.on_session_started if agent.backend == "codex" else None,
                 )
                 if task.resume_session_id:
                     try:

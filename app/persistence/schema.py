@@ -99,6 +99,7 @@ CREATE TABLE IF NOT EXISTS jobs (
   workspace TEXT,
   generation BIGINT CHECK (generation>0),
   assignment_token TEXT,
+  observed_session_id TEXT,
   started_at TIMESTAMPTZ,
   dispatch_authorized_at TIMESTAMPTZ,
   lease_expires_at TIMESTAMPTZ,
@@ -359,6 +360,7 @@ BASE_BRANCH_UPGRADE = (
 
 # These declarations also apply to existing v3 databases when the column is absent.
 COLUMN_ADDITIONS = {
+    ("jobs", "observed_session_id"): "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS observed_session_id TEXT",
     ("attempts", "awaiting_input"): "ALTER TABLE attempts ADD COLUMN IF NOT EXISTS awaiting_input BOOLEAN NOT NULL DEFAULT FALSE",
     ("flows", "base_branch"): "ALTER TABLE flows ADD COLUMN IF NOT EXISTS base_branch TEXT NOT NULL DEFAULT 'main'",
     ("flow_executions", "repo_identity"): "ALTER TABLE flow_executions ADD COLUMN IF NOT EXISTS repo_identity TEXT",
