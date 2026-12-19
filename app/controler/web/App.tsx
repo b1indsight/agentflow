@@ -2070,7 +2070,7 @@ export default function App() {
     },
     [boardStarted],
   );
-  const load = (phase?: Phase) => {
+  const load = (phase?: Phase, background = false) => {
     const requests = boardRequests.current;
     const cursor = phase && pages[phase].next;
     if (phase) {
@@ -2079,7 +2079,7 @@ export default function App() {
         ...x,
         [phase]: { ...x[phase], busy: true, error: "" },
       }));
-    } else {
+    } else if (!background) {
       requests.forEach((controller) => controller.abort());
       requests.clear();
       setUpdates(new Map());
@@ -2089,11 +2089,13 @@ export default function App() {
     }
     const c = new AbortController();
     requests.set(phase, c);
+    // A stalled initial read or pagination must not block later reconciliation.
+    const signal = AbortSignal.any([c.signal, AbortSignal.timeout(30_000)]);
     void getFlows(
       { q: query, phase, cursor: cursor ?? undefined, limit: 50 },
-      c.signal,
+      signal,
     )
-      .then((page) => {
+      .then(async (page) => {
         if (c.signal.aborted) return;
         const { items } = page;
         if (!phase) {
@@ -2105,7 +2107,32 @@ export default function App() {
             if (group.items.length < page.counts[p])
               group.next = page.next_cursor;
           }
-          loadedIds.current = new Set(items.map((item) => item.id));
+          // Rebuild expanded phases against the new cursor before swapping snapshots.
+          const ids = new Set(items.map((item) => item.id));
+          if (background) {
+            await Promise.all(
+              phases.map(async ([p]) => {
+                const group = groups[p];
+                const depth = Math.ceil(
+                  pages[p].items.filter((item) => item.paginated).length / 50,
+                );
+                for (let i = 0; i < depth && group.next; i++) {
+                  const extra = await getFlows(
+                    { q: query, phase: p, cursor: group.next, limit: 50 },
+                    signal,
+                  );
+                  for (const item of extra.items) {
+                    if (ids.has(item.id)) continue;
+                    ids.add(item.id);
+                    group.items.push({ ...item, paginated: true });
+                  }
+                  group.next = extra.next_cursor;
+                }
+              }),
+            );
+            if (signal.aborted) return;
+          }
+          loadedIds.current = ids;
           setFirstPageTail(page.next_cursor ? (items.at(-1)?.id ?? 0) : 0);
           setCounts(page.counts);
           setColumns(groups);
@@ -2135,7 +2162,7 @@ export default function App() {
         }));
       })
       .catch((e) => {
-        if (c.signal.aborted) return;
+        if (c.signal.aborted || background) return;
         setColumns((x) =>
           phase
             ? { ...x, [phase]: { ...x[phase], busy: false, error: e.message } }
@@ -2148,12 +2175,43 @@ export default function App() {
         discardUnmatchedStatuses();
       });
   };
+  const refreshBoard = useEffectEvent(() => load(undefined, true));
   const openFlowId = useEffectEvent(() => current.id);
   useEffect(() => {
     if (!boardStarted) return;
+    let pending: number | undefined;
+    const cancelPending = () => {
+      window.clearTimeout(pending);
+      pending = undefined;
+    };
+    // Use a fixed window so a continuous stream cannot postpone a refresh.
+    const schedule = () => {
+      if (pending !== undefined || document.hidden) return;
+      pending = window.setTimeout(syncList, 400);
+    };
+    const syncList = () => {
+      cancelPending();
+      if (document.hidden) return;
+      if (boardRequests.current.size || creating.current) schedule();
+      else refreshBoard();
+    };
+    const reconcile = () => {
+      if (document.hidden) return;
+      syncList();
+      if (openFlowId() !== null) setDetailRevision((value) => value + 1);
+    };
+    const timer = window.setInterval(reconcile, 60_000);
+    document.addEventListener("visibilitychange", reconcile);
+    window.addEventListener("online", reconcile);
     const events = subscribeFlowEvents({
       openFlowId,
-      refreshList: () => load(),
+      refreshList: () => {
+        cancelPending();
+        load();
+      },
+      invalidateList: (id) => {
+        if (id === undefined || !loadedIds.current.has(id)) schedule();
+      },
       onUsage: setUsageSnapshot,
       refreshDetail: () => setDetailRevision((revision) => revision + 1),
       applyStatus: (id, status) => {
@@ -2177,6 +2235,10 @@ export default function App() {
       },
     });
     return () => {
+      cancelPending();
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", reconcile);
+      window.removeEventListener("online", reconcile);
       events.close();
       boardRequests.current.forEach((controller) => controller.abort());
       boardRequests.current.clear();

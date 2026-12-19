@@ -1997,6 +1997,53 @@ for (const query of ["", "is:active"]) {
   });
 }
 
+test("sidebar batches sibling changes and recovers missed events without a reload", async ({
+  page,
+  ui,
+}) => {
+  await page.clock.install();
+  await page.clock.pauseAt(new Date(Date.now() + 5000));
+  const selected = flowItem({ reason: "", next_condition: "" });
+  let sibling = { ...selected, id: 43, title: "旧标题" };
+  let reads = 0;
+  await mockFlows(page, () => [selected, sibling]);
+  await page.route("**/api/flows?**", (route) => {
+    reads++;
+    if (reads === 4) return route.fulfill({ status: 503 });
+    return route.fulfill({ json: flowsPage([selected, sibling]) });
+  });
+  await page.route("**/api/flow-events", (route) =>
+    route.fulfill({
+      contentType: "text/event-stream",
+      body:
+        "retry: 600000\nevent: ready\ndata: {}\n\n" +
+        'event: flow.detail.v1\ndata: {"flow_id":43}\n\n'.repeat(3),
+    }),
+  );
+  await page.goto("/#flow/42/overview");
+  await expect(ui.railTabs("running")).toContainText([sibling.title]);
+  sibling = { ...sibling, title: "事件更新" };
+  await page.clock.fastForward(800);
+  await expect(ui.railTabs("running")).toContainText([sibling.title]);
+  expect(reads).toBe(2);
+  sibling = { ...sibling, title: "静默更新" };
+  await page.clock.fastForward(60000);
+  await expect(ui.railTabs("running")).toContainText([sibling.title]);
+  const failed = page.waitForResponse((response) => response.status() === 503);
+  await page.clock.fastForward(60000);
+  await failed;
+  await expect(ui.railTabs("running")).toContainText([sibling.title]);
+  sibling = { ...sibling, title: "切回页面" };
+  await page.evaluate(() =>
+    document.dispatchEvent(new Event("visibilitychange")),
+  );
+  await page.clock.fastForward(500);
+  await expect(ui.railTabs("running")).toContainText([sibling.title]);
+  sibling = { ...sibling, title: "恢复连接" };
+  await page.evaluate(() => window.dispatchEvent(new Event("online")));
+  await expect(ui.railTabs("running")).toContainText([sibling.title]);
+});
+
 test("detail reads synchronize sidebar and board without reloading the page", async ({
   page,
   ui,
