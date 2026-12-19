@@ -9,10 +9,12 @@ from pydantic import ValidationError
 
 from app.contracts.protocol.common import ExecutionIdentity, call_header
 from app.contracts.protocol.tools import (
+    FlowInfoCall,
     GetFlowInfo,
     MergeCall,
     MergePR,
 )
+from app.controler.workers.flow.info import get_flow_info
 from app.controler.workers.flow.merges import MergeService
 from app.controler.workers.flow.service import FlowToolRejected
 from app.domain.models import DeliveryState
@@ -74,6 +76,9 @@ async def incoming(store, prepared_initial, monkeypatch):
 
     async def call(query, *, epoch="epoch"):
         identity = ExecutionIdentity(job_id=request.arguments.job_id, assignment_token="token")
+        if isinstance(query, GetFlowInfo):
+            lookup = FlowInfoCall(**call_header(), method="flow.get_flow_info", arguments=identity, query=query)
+            return await get_flow_info(subject.tools, lookup, "worker-a", epoch)
         item = MergeCall(**call_header(), method="flow.merge_pr", arguments=identity, query=query)
         return await MergeService(subject.tools, item, "worker-a", epoch, lambda _: False).execute()
 
@@ -297,3 +302,19 @@ async def test_stop_during_write_preserves_evidence_without_returning_authority(
     with pytest.raises(FlowToolRejected):
         await f.call(f.query)
     f.put.assert_awaited_once()
+
+
+async def test_flow_info_without_merge_authority(incoming, store):
+    # An ambiguous destination disables writes but does not hide the source Flow.
+    f = incoming
+    query = GetFlowInfo(flow_id=source_flow(store, f.flow, f.d.branch))
+    other = store.flows.create_flow(f.flow.repo, 444, f.flow.installation_id)
+    store.attempts.bind_delivery(other.required_attempt_id, f.d.branch, base_branch="trunk")
+    info = await f.call(query)
+    assert info.branch == "fix/csv" and info.pr_number == 31 and info.head_sha == H
+    assert not info.can_merge and info.reason
+    with pytest.raises(FlowToolRejected):
+        await f.call(f.query)
+    with pytest.raises(FlowToolRejected):
+        await f.call(query, epoch="old")
+    f.put.assert_not_called()

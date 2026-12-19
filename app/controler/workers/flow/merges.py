@@ -5,21 +5,18 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 
 from app.contracts.protocol.tools import (
-    FlowInfo,
     FlowToolErrorKind,
-    GetFlowInfo,
     MergeCall,
     MergeOutcome,
     MergePR,
-    MergeReply,
 )
 from app.controler.workers.flow.service import FlowToolRejected, FlowToolService
-from app.domain.models import DeliveryState, FlowDelivery
+from app.domain.models import DeliveryState, Flow, FlowDelivery, Job
 from app.domain.vcs import is_commit_sha
 from app.github import GitHubError, GitHubErrorKind, PullRequest, Repository, merges
 from app.github.merges import Destination
 from app.persistence.database import Database
-from app.persistence.flows import AttemptStore, FlowStore
+from app.persistence.flows import AttemptStore
 from app.persistence.jobs import JobStore
 from app.persistence.merges import MergeStore, MergeWrite
 
@@ -35,7 +32,29 @@ def _reject(reason: str) -> FlowToolRejected:
     return FlowToolRejected(FlowToolErrorKind.CONFLICT, reason)
 
 
-async def _read(repo: Repository, branch: str, number: int) -> Destination:
+def merge_destination(tx: Database, flow: Flow, job: Job) -> FlowDelivery | None:
+    """Missing or ambiguous write authority must not prevent a same-repository lookup."""
+    d = AttemptStore(tx).get_current_attempt(flow).delivery
+    if (not d or not d.base_branch or not d.branch or d.state not in {DeliveryState.NONE, DeliveryState.OPEN}
+            or (d.state == DeliveryState.OPEN) != (d.pr_number is not None)
+            or MergeStore(tx).shared(flow.repo, d.branch, d.attempt_id)):
+        return None
+    task = JobStore.frozen_coding(job)
+    if (task.flow_id, task.repo, task.branch, task.attempt_id, task.pr_number) != (
+            flow.id, flow.repo, d.branch, d.attempt_id, d.pr_number):
+        return None
+    return d
+
+
+async def delivery_open(repo: Repository, d: FlowDelivery) -> bool:
+    if d.state != DeliveryState.OPEN:
+        return True
+    own = await PullRequest(repo, d.required_pr_number).refetch()
+    return (own.number == d.pr_number and own.state == "open" and not own.merged and own.repo == repo.full_name
+            and own.head_repository == repo.full_name and own.head_branch == d.branch)
+
+
+async def read_pr(repo: Repository, branch: str, number: int) -> Destination:
     """Validate commit IDs before using GitHub observations in the tool protocol."""
     remote = await merges.incoming(repo, branch, number)
     pr = remote.pr
@@ -46,7 +65,7 @@ async def _read(repo: Repository, branch: str, number: int) -> Destination:
     return remote
 
 
-def _blocked(d: FlowDelivery, remote: Destination) -> str | None:
+def merge_blocker(d: FlowDelivery, remote: Destination) -> str | None:
     """Shared eligibility for informational reads and the independent write preflight."""
     pr = remote.pr
     if (not pr or not pr.head_ref or pr.head_ref == d.branch or pr.number == d.pr_number
@@ -97,23 +116,9 @@ class MergeService:
 
     def _scope(self, tx: Database) -> Scope:
         flow, job = self.tools._require_source(tx, self.call, self.worker, self.epoch)
-        execution = FlowStore(tx).get_flow_execution(flow.id)
-        d = AttemptStore(tx).get_current_attempt(flow).delivery
-        if (not flow.installation_id or not d or not d.base_branch or not d.branch
-                or d.state not in {DeliveryState.NONE, DeliveryState.OPEN}
-                or not job.lease_expires_at or job.lease_expires_at <= tx.now()
-                or not execution or execution.released_at or execution.worker_id != self.worker
-                or (job.workspace, job.generation) != (execution.workspace, execution.generation)
-                or MergeStore(tx).shared(flow.repo, d.branch, d.attempt_id)):
+        d = merge_destination(tx, flow, job)
+        if not flow.installation_id or not d:
             raise _reject("inactive or ambiguous merge assignment")
-        if not (job.payload or {}).get("coding"):
-            raise _reject("coding assignment not frozen")
-        task = JobStore.frozen_coding(job)
-        if (d.state == DeliveryState.OPEN) != (d.pr_number is not None):
-            raise _reject("invalid delivery state")
-        if (task.flow_id, task.repo, task.branch, task.attempt_id, task.pr_number) != (
-                flow.id, flow.repo, d.branch, d.attempt_id, d.pr_number):
-            raise _reject("delivery changed")
         return Scope(flow.installation_id, flow.repo, d)
 
     def _check(self, expected: Scope | None = None) -> Scope:
@@ -133,66 +138,23 @@ class MergeService:
                 raise _reject("assignment changed")
             return True
 
-    async def execute(self) -> MergeReply:
+    async def execute(self) -> MergeOutcome:
         scope = await asyncio.to_thread(self._check)
         repo = Repository(self.tools.github.installation(scope.installation), scope.repo)
-        d = scope.delivery
-        if d.state == DeliveryState.OPEN:
-            own = await PullRequest(repo, d.required_pr_number).refetch()
-            if (own.number != d.pr_number or own.state != "open" or own.merged or own.repo != scope.repo
-                    or own.head_repository != scope.repo or own.head_branch != d.branch):
-                raise _reject("delivery no longer open")
-        query = self.call.query
-        result: MergeReply
-        if isinstance(query, GetFlowInfo):
-            result = await self._info(scope, repo, query.flow_id)
-        else:
-            result = await self._merge(scope, repo, query)
+        if not await delivery_open(repo, scope.delivery):
+            raise _reject("delivery no longer open")
+        result = await self._merge(scope, repo, self.call.query)
         await asyncio.to_thread(self._check, scope)
         if self.stopping(self.call.arguments.job_id):
             raise _reject("assignment stopping")
         return result
-
-    def _source(self, scope: Scope, flow_id: int) -> FlowDelivery | None:
-        with self.db.read_snapshot() as tx:
-            flow = FlowStore(tx).get_flow(flow_id)
-            if (not flow or flow.history_only or flow.repo != scope.repo
-                    or flow.installation_id != scope.installation):
-                raise _reject("Flow unavailable")
-            return AttemptStore(tx).get_delivery(flow_id)
-
-    async def _info(self, scope: Scope, repo: Repository, flow_id: int) -> FlowInfo:
-        source = await asyncio.to_thread(self._source, scope, flow_id)
-        info = FlowInfo(
-            flow_id=flow_id, repo=scope.repo, branch=source.branch if source else None,
-            base_branch=source.base_branch if source else None, pr_number=source.pr_number if source else None,
-        )
-        if not source or not source.pr_number:
-            info.reason = "no_pull_request"
-            return info
-        remote = await _read(repo, scope.delivery.branch, source.pr_number)
-        if source != await asyncio.to_thread(self._source, scope, flow_id):
-            raise _reject("Flow delivery changed")
-        pr = remote.pr
-        if not pr or pr.head_ref != source.branch:
-            info.reason = "source_changed_or_unavailable"
-            return info
-        info.base_branch, info.head_sha, info.base_sha = pr.base_ref, pr.head_sha, pr.base_sha
-        info.checks = pr.checks
-        info.reason = _blocked(scope.delivery, remote)
-        if info.reason is None and (
-            await asyncio.to_thread(self.store.get, remote.repo_id, pr.number) is not None
-        ):
-            info.reason = "merge_pending"
-        info.can_merge = info.reason is None
-        return info
 
     async def _merge(self, scope: Scope, repo: Repository, query: MergePR) -> MergeOutcome:
         d = scope.delivery
         number, head = query.pr_number, query.expected_head_sha
         if number == d.pr_number:
             raise _reject("cannot merge own delivery")
-        remote = await _read(repo, d.branch, number)
+        remote = await read_pr(repo, d.branch, number)
         result = MergeOutcome(state="blocked", pr_number=number, base_ref=d.branch,
                               base_sha=remote.target_sha, head_sha=head)
         prior = await asyncio.to_thread(self.store.get, remote.repo_id, number)
@@ -210,7 +172,7 @@ class MergeService:
                            pr.node_id, d.branch, pr.base_sha, head)
         if pr.state == "MERGED":
             return await _verify(repo, write, remote)
-        result.reason = _blocked(d, remote)
+        result.reason = merge_blocker(d, remote)
         if result.reason or not remote.method:
             return result
         if not await asyncio.to_thread(self._claim, scope, write):
@@ -231,7 +193,7 @@ class MergeService:
             await asyncio.to_thread(self.store.response, write.request_id, sha)
             write = replace(write, response_sha=sha)
         try:
-            return await _verify(repo, write, await _read(repo, d.branch, number))
+            return await _verify(repo, write, await read_pr(repo, d.branch, number))
         except GitHubError:
             result.state, result.reason = "unknown", "verification_unavailable"
             return result

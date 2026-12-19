@@ -12,6 +12,7 @@ from app.contracts.protocol.tools import (
     CreateFlowCall,
     FlowCommandCall,
     FlowCommandOutcome,
+    FlowInfoCall,
     FlowSearchCall,
     FlowSearchItem,
     FlowSearchPage,
@@ -75,7 +76,8 @@ class FlowToolService:
 
     @staticmethod
     def _require_source(
-        tx: Database, request: FlowCommandCall | FlowSearchCall | MergeCall, worker_id: str, connection_epoch: str,
+        tx: Database, request: FlowCommandCall | FlowSearchCall | FlowInfoCall | MergeCall,
+        worker_id: str, connection_epoch: str,
     ) -> tuple[Flow, Job]:
         args = request.arguments
         job = JobStore(tx).get_job(args.job_id)
@@ -91,6 +93,13 @@ class FlowToolService:
             or StopStore(tx).has_pending(flow.id)
         ):
             raise FlowToolRejected(FlowToolErrorKind.STALE_ASSIGNMENT, "inactive coding assignment")
+        if isinstance(request, (FlowInfoCall, MergeCall)):
+            execution = FlowStore(tx).get_flow_execution(flow.id)
+            if (not flow.installation_id or not job.lease_expires_at or job.lease_expires_at <= tx.now()
+                    or not execution or execution.released_at or execution.worker_id != worker_id
+                    or (job.workspace, job.generation) != (execution.workspace, execution.generation)
+                    or not (job.payload or {}).get("coding")):
+                raise FlowToolRejected(FlowToolErrorKind.STALE_ASSIGNMENT, "inactive coding workspace")
         return flow, job
 
     @staticmethod

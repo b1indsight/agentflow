@@ -170,6 +170,38 @@ class FlowSearchResult(ToolResult):
     error: str | None = None
 
 
+class GetFlowInfo(ProtocolModel):
+    flow_id: int = Field(strict=True, gt=0, le=2**63 - 1)
+
+
+class FlowInfoCall(_ExecutionCall):
+    method: Literal["flow.get_flow_info"]
+    arguments: ExecutionIdentity
+    query: GetFlowInfo
+
+
+class FlowInfo(ProtocolModel):
+    """The caller's current ability to merge this Flow's PR, never a grant."""
+    flow_id: int
+    repo: str
+    branch: str | None
+    base_branch: str | None
+    pr_number: int | None
+    head_sha: CommitSha | None = None
+    base_sha: CommitSha | None = None
+    checks: str | None = None
+    can_merge: bool = False
+    reason: str | None = None
+
+
+class FlowInfoResult(ToolResult):
+    _outcome_spec = ("info", "error", "flow lookup requires exactly one outcome")
+
+    method: Literal["flow.get_flow_info"]
+    info: FlowInfo | None = None
+    error: str | None = None
+
+
 class FlowToolRequest(_ExecutionCall):
     arguments: FlowToolArguments
 
@@ -210,22 +242,15 @@ class FlowToolResponse(ToolResult):
         return self
 
 
-class GetFlowInfo(ProtocolModel):
-    flow_id: int = Field(strict=True, gt=0, le=2**63 - 1)
-
-
 class MergePR(ProtocolModel):
     pr_number: int = Field(strict=True, gt=0, le=2**31-1)
     expected_head_sha: CommitSha
 
 
-type MergeQuery = GetFlowInfo | MergePR
-
-
 class MergeCall(_ExecutionCall):
     method: Literal["flow.merge_pr"]
     arguments: ExecutionIdentity
-    query: MergeQuery
+    query: MergePR
 
 
 type MergeState = Literal["merged", "already_merged", "unknown", "stale", "blocked"]
@@ -243,25 +268,8 @@ class MergeOutcome(ProtocolModel):
     reason: str | None = None
 
 
-class FlowInfo(ProtocolModel):
-    """The caller's current ability to merge this Flow's PR, never a grant."""
-    flow_id: int
-    repo: str
-    branch: str | None
-    base_branch: str | None
-    pr_number: int | None
-    head_sha: CommitSha | None = None
-    base_sha: CommitSha | None = None
-    checks: str | None = None
-    can_merge: bool = False
-    reason: str | None = None
-
-
-type MergeReply = FlowInfo | MergeOutcome
-
-
 class MergeResult(ToolResult):
     _outcome_spec = ("result", "error", "merge tool requires exactly one outcome")
     method: Literal["flow.merge_pr"]
-    result: MergeReply | None = None
+    result: MergeOutcome | None = None
     error: str | None = None

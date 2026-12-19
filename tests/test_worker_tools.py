@@ -112,6 +112,8 @@ async def test_pr_revision_can_delegate_without_reopening_pr(tmp_path):
         "request_user_input", "create_flow", "fork_flow", "send_coding_command",
         "get_flow_info", "merge_pr",
     }
+    lookup = next(tool for tool in listed["tools"] if tool["name"] == "get_flow_info")
+    assert lookup["annotations"]["readOnlyHint"] is True
     for name, args in [
         ("create_flow", {"task_content": "Backport", "base_branch": "release/1.x"}),
         ("send_coding_command", {"flow_id": 42, "instruction": "Add tests"}),
@@ -148,3 +150,31 @@ async def test_cancelled_invocation_closes_mcp_without_replacing_worker_signal_h
     async with httpx.AsyncClient(trust_env=False) as client:
         with pytest.raises(httpx.ConnectError):
             await client.get(server.url)
+
+
+async def test_flow_info_does_not_hold_up_completion(tmp_path):
+    # A slow read must not prevent the agent from pausing its assignment.
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def slow_read(query):
+        started.set()
+        await release.wait()
+        return SimpleNamespace(model_dump=lambda **kwargs: {})
+
+    context = VcsExecutionContext(tmp_path, "flow/test", "origin", None, None, None, None, None)
+    server = mcp.WorkerMCP(SimpleNamespace(get_flow_info=slow_read, merge=slow_read), context)
+    lookup = asyncio.create_task(server._dispatch({"method": "tools/call", "params": {
+        "name": "get_flow_info", "arguments": {"flow_id": 2},
+    }}))
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        assert not server._delivery_lock.locked()
+        await server._dispatch({"method": "tools/call", "params": {
+            "name": "request_user_input", "arguments": {"message": "pause"},
+        }})
+    finally:
+        release.set()
+        await asyncio.gather(lookup, return_exceptions=True)
+    assert server.input_request == "pause"
+    with pytest.raises(ValueError, match="completion"):
+        await lookup

@@ -21,13 +21,13 @@ from app.contracts.protocol.tools import (
     CreateFlow,
     FlowCommand,
     FlowCommandOutcome,
+    FlowInfo,
     FlowSearchPage,
     FlowSearchQuery,
     ForkFlow,
     GetFlowInfo,
+    MergeOutcome,
     MergePR,
-    MergeQuery,
-    MergeReply,
     SendCodingCommand,
 )
 from app.domain.delivery_models import DeliveryReceipt
@@ -52,17 +52,10 @@ _COMMANDS: dict[str, tuple[type[FlowCommand], str]] = {
 }
 
 
-_MERGES: dict[str, tuple[type[MergeQuery], str]] = {
-    "get_flow_info": (GetFlowInfo,
-        "Get a same-repository Flow's branch, PR, commit IDs and whether you can merge it into your work branch."),
-    "merge_pr": (MergePR,
-        ("Merge a reviewed PR head into your own work branch. Check the returned state. "
-        "Local files are unchanged. Preserve local work when syncing. This does not complete the turn.")),
-}
-
-
 class FlowToolCaller(Protocol):
-    async def merge(self, query: MergeQuery) -> MergeReply: ...
+    async def get_flow_info(self, query: GetFlowInfo) -> FlowInfo: ...
+
+    async def merge(self, query: MergePR) -> MergeOutcome: ...
 
     async def flow_command(self, command: FlowCommand) -> FlowCommandOutcome: ...
 
@@ -93,7 +86,7 @@ class WorkerMCP:
             self.available_tools.update(("open_pr", "search_flows"))
         if allow_commands:
             self.available_tools.update(_COMMANDS)
-            self.available_tools.update(_MERGES)
+            self.available_tools.update(("get_flow_info", "merge_pr"))
         self.caller = caller
         self.vcs_context = vcs_context
         self.token = SecretStr(secrets.token_urlsafe(32))
@@ -167,13 +160,9 @@ class WorkerMCP:
             return JSONResponse({"jsonrpc": "2.0", "id": request_id,
                                  "error": {"code": -32602, "message": str(exc)}})
 
-    async def _incoming(self, query: MergeQuery) -> dict[str, object]:
-        """Serialize with completion. The Agent owns its local checkout."""
-        async with self._delivery_lock:
-            if self.last_result or self.input_request:
-                raise ValueError("a completion tool already succeeded")
-            reply = await self.caller.merge(query)
-            return reply.model_dump(mode="json")
+    def _require_unfinished(self) -> None:
+        if self.last_result or self.input_request:
+            raise ValueError("a completion tool already succeeded")
 
     async def _dispatch(self, request: dict) -> dict:
         method = request.get("method")
@@ -210,11 +199,22 @@ class WorkerMCP:
                 ),
                 "annotations": {"readOnlyHint": True},
                 "inputSchema": FlowSearchQuery.model_json_schema(),
+            }, {
+                "name": "get_flow_info",
+                "description": "Get a same-repository Flow's branch, PR, commit IDs and whether you can merge it.",
+                "annotations": {"readOnlyHint": True},
+                "inputSchema": GetFlowInfo.model_json_schema(),
+            }, {
+                "name": "merge_pr",
+                "description": (
+                    "Merge a reviewed PR head into your own work branch. Check the returned state. "
+                    "Local files are unchanged. Preserve local work when syncing. This does not complete the turn."
+                ),
+                "inputSchema": MergePR.model_json_schema(),
             }]
             tools.extend(
                 {"name": name, "description": description, "inputSchema": schema.model_json_schema()}
-                for catalog in (_COMMANDS, _MERGES)
-                for name, (schema, description) in catalog.items()
+                for name, (schema, description) in _COMMANDS.items()
             )
             available = [tool for tool in tools if tool["name"] in self.available_tools]
             return {"tools": sorted(available, key=lambda tool: str(tool["name"]))}
@@ -225,10 +225,18 @@ class WorkerMCP:
         name = params.get("name")
         if not isinstance(name, str) or name not in self.available_tools:
             raise ValueError("unknown MCP method or tool")
-        if name == "search_flows" or name in _COMMANDS or name in _MERGES:
+        if name in ("search_flows", "get_flow_info", "merge_pr") or name in _COMMANDS:
             try:
-                if name in _MERGES:
-                    data = await self._incoming(_MERGES[name][0].model_validate(arguments))
+                if name == "get_flow_info":
+                    self._require_unfinished()
+                    info = await self.caller.get_flow_info(GetFlowInfo.model_validate(arguments))
+                    self._require_unfinished()
+                    data = info.model_dump(mode="json")
+                elif name == "merge_pr":
+                    async with self._delivery_lock:
+                        self._require_unfinished()
+                        merged = await self.caller.merge(MergePR.model_validate(arguments))
+                        data = merged.model_dump(mode="json")
                 elif name == "search_flows":
                     page = await self.caller.search_flows(FlowSearchQuery.model_validate(arguments))
                     data = page.model_dump(mode="json")

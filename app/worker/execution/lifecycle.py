@@ -24,14 +24,16 @@ from app.contracts.protocol.execution import (
 from app.contracts.protocol.tools import (
     FlowCommand,
     FlowCommandOutcome,
+    FlowInfo,
     FlowSearchPage,
     FlowSearchQuery,
     FlowToolArguments,
     FlowToolErrorKind,
     FlowToolRequest,
     FlowToolResponse,
-    MergeQuery,
-    MergeReply,
+    GetFlowInfo,
+    MergeOutcome,
+    MergePR,
 )
 from app.domain.delivery_models import DeliveryReceipt
 from app.domain.models import JobState
@@ -76,7 +78,8 @@ class WorkerExecution:
     def __init__(
         self, *, worker_id: str, executor: WorkerExecutor, state: ExecutionState,
         on_change: Callable[[], None] | None = None,
-        merge: Callable[[ExecutionIdentity, MergeQuery], Awaitable[MergeReply]] | None = None,
+        info: Callable[[ExecutionIdentity, GetFlowInfo], Awaitable[FlowInfo]] | None = None,
+        merge: Callable[[ExecutionIdentity, MergePR], Awaitable[MergeOutcome]] | None = None,
         command: Callable[[ExecutionIdentity, FlowCommand], Awaitable[FlowCommandOutcome]] | None = None,
         search: Callable[[ExecutionIdentity, FlowSearchQuery], Awaitable[FlowSearchPage]] | None = None,
     ) -> None:
@@ -84,6 +87,7 @@ class WorkerExecution:
         self.executor = executor
         self.state = state
         self._on_change = on_change
+        self._info = info
         self._merge = merge
         self._command = command
         self._search = search
@@ -287,7 +291,10 @@ class WorkerExecution:
     async def search_flows(self, query: FlowSearchQuery) -> FlowSearchPage:
         return await self._live_call(self._search, query)
 
-    async def merge(self, query: MergeQuery) -> MergeReply:
+    async def get_flow_info(self, query: GetFlowInfo) -> FlowInfo:
+        return await self._live_call(self._info, query)
+
+    async def merge(self, query: MergePR) -> MergeOutcome:
         return await self._live_call(self._merge, query)
 
     async def flow_command(self, command: FlowCommand) -> FlowCommandOutcome:

@@ -86,6 +86,9 @@ class BackendlessAgent(RecordingAgent):
 
 
 class RecordingToolCaller:
+    async def get_flow_info(self, query):
+        raise AssertionError("unexpected Flow lookup")
+
     async def merge(self, query):
         raise AssertionError("unexpected merge")
 

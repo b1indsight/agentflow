@@ -45,6 +45,9 @@ async def test_agy_delivers_and_revises_with_real_cli(tmp_path: Path, initial_wo
     calls: list[tuple[str, str]] = []
 
     class Delivery:
+        async def get_flow_info(self, query):
+            raise AssertionError("unexpected Flow lookup")
+
         async def merge(self, query):
             raise AssertionError("unexpected merge")
 

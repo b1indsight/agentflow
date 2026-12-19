@@ -15,6 +15,8 @@ from app.contracts.protocol.tools import (
     FlowCommandCall,
     FlowCommandOutcome,
     FlowCommandResult,
+    FlowInfoCall,
+    FlowInfoResult,
     FlowSearchCall,
     FlowSearchResult,
     FlowToolErrorKind,
@@ -28,6 +30,7 @@ from app.contracts.protocol.tools import (
 from app.controler.workers.conversation import ConversationService
 from app.controler.workers.credentials import PushCredentialRenewals
 from app.controler.workers.flow.fork_history import ForkRejected
+from app.controler.workers.flow.info import get_flow_info
 from app.controler.workers.flow.merges import MergeService
 from app.controler.workers.flow.service import FlowToolRejected, FlowToolService
 from app.domain.models import CodingBackend
@@ -72,6 +75,7 @@ class ServerFlowCallbacks:
         routes.register("flow.fork_flow", ForkFlowCall, self.on_command)
         routes.register("flow.create_flow", CreateFlowCall, self.on_command)
         routes.register("flow.send_coding_command", SendCodingCommandCall, self.on_command)
+        routes.register("flow.get_flow_info", FlowInfoCall, self.on_flow_info)
         routes.register("flow.merge_pr", MergeCall, self.on_merge)
         routes.register("flow.search_flows", FlowSearchCall, self.on_search)
 
@@ -109,6 +113,21 @@ class ServerFlowCallbacks:
             )
         return await asyncio.to_thread(
             self.tools.send_coding_command, item, worker_id=self.worker_id, connection_epoch=self.epoch,
+        )
+
+    async def on_flow_info(self, item: FlowInfoCall, message: WorkerMessageUnion) -> None:
+        self.validate_active(item.arguments.job_id, item.arguments.assignment_token)
+        header = result_header(item.message_id)
+        try:
+            if self.is_stopping(item.arguments.job_id):
+                raise FlowToolRejected(FlowToolErrorKind.STALE_ASSIGNMENT, "assignment stopping")
+            async with asyncio.timeout(30):
+                info = await get_flow_info(self.tools, item, self.worker_id, self.epoch)
+            result = FlowInfoResult(**header, method=item.method, info=info)
+        except (FlowToolRejected, GitHubError, TimeoutError) as exc:
+            result = FlowInfoResult(**header, method=item.method, error=str(exc) or "Flow lookup timed out")
+        await self.session.send_payload(
+            result, is_current=lambda: result.error is not None or not self.is_stopping(item.arguments.job_id),
         )
 
     async def on_merge(self, item: MergeCall, message: WorkerMessageUnion) -> None:

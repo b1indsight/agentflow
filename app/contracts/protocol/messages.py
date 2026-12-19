@@ -51,6 +51,8 @@ from app.contracts.protocol.queries import (
 from app.contracts.protocol.tools import (
     CreateFlowCall,
     FlowCommandResult,
+    FlowInfoCall,
+    FlowInfoResult,
     FlowSearchCall,
     FlowSearchResult,
     FlowToolRequest,
@@ -90,13 +92,13 @@ type WorkerResults = (
 
 type ServerCalls = (
     Started | AcceptResultRequest | AcceptStop | FileRegister
-    | ForkFlowCall | CreateFlowCall | SendCodingCommandCall | MergeCall | FlowSearchCall | RenewPushCredential
+    | ForkFlowCall | CreateFlowCall | SendCodingCommandCall | MergeCall | FlowInfoCall | FlowSearchCall | RenewPushCredential
 )
 
 
 type ServerResults = (
     AcceptResultResponse | StopAccepted | FileRegistered
-    | FlowCommandResult | MergeResult | FlowSearchResult | RenewPushCredentialResult
+    | FlowCommandResult | MergeResult | FlowInfoResult | FlowSearchResult | RenewPushCredentialResult
 )
 
 
@@ -178,7 +180,7 @@ class Message[Payload: ToolCall | ToolResult](ProtocolModel):
     performs static checks only; receipt ACKs confer no business completion or authority.
     """
 
-    protocol_version: Literal[56]
+    protocol_version: Literal[57]
     _no_payload_error: ClassVar[str | None] = None
 
     message_id: MessageId

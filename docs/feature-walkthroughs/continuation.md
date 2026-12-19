@@ -85,10 +85,10 @@ if (await appendOnce(message) === 200) {
 
 首次编码或修订中，先提交并推送自己的工作分支。假设当前 Attempt 绑定 `feat/export`，同仓 PR #31 指向该分支。无需建立父子关系。下面的[端到端用例](../../tests/test_remote_e2e.py)使用模拟 GitHub 和本地仓库，不会写真实 PR。
 
-1. 调用 `get_flow_info({"flow_id":73})`。核对仓库、工作分支、PR 编号、实际目标、`base_sha`、`head_sha` 和检查状态。`can_merge` 指调用方当前是否可以将这个 PR 合入自己的工作分支。条件不满足时查看 `reason`。来源还没发 PR 时仍可查已绑定的分支。
+1. 调用 `get_flow_info({"flow_id":73})`。核对仓库、工作分支、PR 编号、实际目标、`base_sha`、`head_sha` 和检查状态。`can_merge` 指调用方当前是否可以将这个 PR 合入自己的工作分支。条件不满足时查看 `reason`。来源还没发 PR 时仍可查已绑定的分支。即使调用方的工作分支归属不明确，也能查看同仓信息，此时 `can_merge=false`。查询超时不涉及合并写入，慢查询期间仍可暂停任务。
 2. 从可信的 origin 获取目标和 `refs/pull/31/head`，核对完整提交 ID，用 `git diff <base_sha>...<head_sha>` 审阅差异。已知 PR 和版本时可跳过 Flow 查询，来源无需关联 Flow。
 3. 决定合并才调用 `merge_pr({"pr_number":31,"expected_head_sha":"<已审阅的完整来源 SHA>"})`。来源变化需重新审阅。目标按分支名授权，允许同一分支前移。对照结果中的写前 `base_sha` 和审阅基线，核对 `merge_sha` 及目标最新提交 `target_sha`。
 4. `merged` 或 `already_merged` 表示远端已核实。本地工作区保持原样。先保留未提交、未跟踪和未推送的工作，再获取目标并比较历史。确认安全时快进 Git 分支或 jj 书签并对齐工作副本。存在冲突时暂停整合。首次交付仍用 `open_pr`。
 5. 超时或 `unknown` 时停止后续写入。已有未决记录时，同一 Attempt 用相同参数再次调用只核验远端。若提示 `target_mismatch` 或一直无法核实，保留现场并人工核查。不能直接推送、自动回滚或绕过 CI。
 
-[Controller 用例](../../tests/test_pr_merges.py)覆盖授权、外部合并和并发请求。[端到端用例](../../tests/test_remote_e2e.py)覆盖保留已有文件、Agent 手动同步和交付。
+[协议用例](../../tests/test_protocol.py)验证两个入口拒绝混用参数，[Worker 用例](../../tests/test_worker_tools.py)验证查询不会妨碍暂停。[Controller 用例](../../tests/test_pr_merges.py)覆盖授权、外部合并和并发请求。[端到端用例](../../tests/test_remote_e2e.py)覆盖保留已有文件、Agent 手动同步和交付。

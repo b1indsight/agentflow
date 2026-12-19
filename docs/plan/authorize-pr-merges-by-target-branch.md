@@ -112,3 +112,12 @@ result = await mcp.call_tool("merge_pr", {"pr_number": 31, "expected_head_sha": 
 ### 2026-12-19 · 两个工具已接通
 
 [协议 v56](../../app/contracts/protocol/tools.py) 已替换 v55 的三个入口，旧参数会被拒绝。[合并写入表](../../app/persistence/merges.py) 取代审阅快照和交付检查。已有试用库升级时保留可能发出的请求。提交发送记录后、发出请求前若中断，同一 PR 也可能需要人工核实。选择保守地停止重发，避免在无法确认执行结果时重复写入。具体操作见[合并走查](../feature-walkthroughs/continuation.md#合并指向工作分支的-pr)。
+
+### 2026-12-19 · 按读写职责拆分入口
+
+沿用两个 MCP 工具的参数和返回字段。用户指出只读查询与合并应有独立入口。协议 v57 分别使用 `flow.get_flow_info` 和 `flow.merge_pr`，Controller 与 Worker 配套升级，删除 v56 的联合请求和返回类型。
+
+- 调用方分支归属不明确时，已授权的同仓查询仍展示来源 Flow 信息并报告 `can_merge=false`，直接合并被拒绝。失效分配仍不得查询。
+- 查询不占用交付锁，慢查询不妨碍暂停。查询超时只报告查询失败。合并继续独占交付锁并独立鉴权，两个入口不能互换请求和响应。
+
+已按上述约定接通[查询](../../app/controler/workers/flow/info.py)和[合并](../../app/controler/workers/flow/merges.py)。旧协议会在解析时被拒绝，Worker 与 Controller 需同时升级。查询在远端读取前后核对分配和资料是否仍有效，不产生合并凭据。写入前的独立鉴权、版本检查和防重记录继续生效。
