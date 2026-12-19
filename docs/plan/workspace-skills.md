@@ -53,3 +53,31 @@
 ### 7. 保留最后一份快照（第 6 节及此修订已实施）
 
 即使已清空来源且没有任何工作区或安装引用，回收也不得把完整快照删到零。Worker 在成功同步时记录来源和提交，保留最后发布的版本；未记录发布顺序的旧缓存也至少留一份。保留在磁盘上不等于启用：清空配置后新安装不使用它，换仓也不会借用它。见[安装与回收演示](../feature-walkthroughs/workspace-skills.md#用工作区里的链接判断结果)。
+
+### 8. 新任务初始化时确认远端最新版，任务内固定版本（提案，待批准）
+
+新 Flow 首次安装共享 skill 时，以本次查询来源仓库默认分支得到的 HEAD 为准。取代第 6 节允许直接使用旧缓存的安装规则，保留第 6、7 节的引用保护和快照回收规则。已完成初始化的工作区继续用原版本，包括 ASK、CODING、重连、重试和后续修订。不会修改个人仓库或全局 Codex 配置。
+
+**验收示例（拟议）。** 在[远程流程测试](../../tests/test_remote_e2e.py)中用本地 Git 模拟来源。以下为场景伪代码，两个任务使用同一台 Worker 的不同工作区。
+
+```python
+source.publish("A")
+first = await initialize_flow()
+source.publish("B", notify=False)
+second = await initialize_flow()
+source.publish("C")
+await resume_flow(first)
+assert first.read_skill("style") == "A"
+assert second.read_skill("style") == "B"
+assert (await initialize_flow()).read_skill("style") == "C"
+```
+
+即使 B 的后台下载尚未完成，第二个任务也必须取得 B 才能进入 ASK。若远端不可达，即使已有 A，也应报告准备失败。恢复后重新初始化未完成的任务，再次核对远端。另测并发初始化、配置换仓或清空、旧同步迟到、重启后的引用保护，以及项目自有同名文件不被覆盖。
+
+**控制端和 Worker 的约定。** 工作区检出完成后，[初始化流程](../../app/worker/workspace/workspaces.py#L382-L394)在仓库锁外请求当前来源。新增只读请求，携带现有 INITIAL 分配身份，由控制端核验后返回 `source: SkillRepositorySource | None`。仓库名由控制端配置决定，复用[来源凭据类型](../../app/contracts/protocol/workspace.py#L66-L76)，短期凭据只在内存使用。仅明确未配置时跳过安装。断线、凭据不可用或无法确认版本时报告准备失败，不能把无响应当成未配置。新协议需控制端和 Worker 配套升级。
+
+Worker 每次查询远端 HEAD，命中该提交的完整快照就复用，否则下载并校验提交号。下载期间分支移动导致版本不符时重新核对，有限重试后仍不一致则报告失败。取得快照时保护引用，重新加锁核对任务归属后固定提交并安装。后台同步继续预取，不能替换本次选定的提交，也不能回收安装中或已固定的快照。更新[架构说明](../architecture/roadmap.md#L20)和[工作区演示](../feature-walkthroughs/workspace-skills.md)中有关缓存、断线和重试的约定。
+
+**本仓库的两个个人链接。** 建议在实施时移除本仓库跟踪的 `.agents/skills/code-principles` 和 `.agents/skills/plan-first-workflow`，保留个人目录原件。验收时明确选中这两项，确认链接指向新任务固定的提交。两项目前都是可选项，迁移后只有选中才会安装，未配置共享来源时也不会自动提供。其他项目仍保留自有同名项，Worker 不改写项目文件。
+
+**取舍。** 只等后台同步无法覆盖漏收推送的情况。每次重新克隆会重复下载未变化的内容。按提交复用可省去重复下载，但每次初始化都需要联网确认版本，来源故障会阻止新任务开始。持续切换活动链接会让同一任务前后遵循不同指引，因此只在初始化时选定版本。
