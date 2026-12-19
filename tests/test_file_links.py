@@ -124,19 +124,24 @@ async def test_register_read_restart_and_path_privacy(server_runtime, tmp_path, 
         assert (await http.get(link)).status_code == 503
 
 
-async def test_file_registration_and_read_while_assignment_is_running(remote_flow, tmp_path, monkeypatch):
-    flow, runtime, _, worker, agent = remote_flow
-    started, release = asyncio.Event(), asyncio.Event()
+def pause_coding(agent, monkeypatch):
+    """Naming also has a context. Only pause the coding job whose completion we await."""
+    started, finish = asyncio.Event(), asyncio.Event()
     original = agent.start
 
-    async def execute(*args, **kwargs):
-        # Leave the shared agent's earlier naming call free to finish.
-        if kwargs.get("context") is not None:
+    async def execute(*args, context=None, **kwargs):
+        if context is not None and context.github is not None:
             started.set()
-            await release.wait()
-        return await original(*args, **kwargs)
+            await finish.wait()
+        return await original(*args, context=context, **kwargs)
 
     monkeypatch.setattr(agent, "start", execute)
+    return started, finish
+
+
+async def test_file_registration_and_read_while_assignment_is_running(remote_flow, tmp_path, monkeypatch):
+    flow, runtime, _, worker, agent = remote_flow
+    started, release = pause_coding(agent, monkeypatch)
     path = tmp_path / "report"
     path.write_text("progress")
     async with remote_connection(runtime, worker):
@@ -148,6 +153,7 @@ async def test_file_registration_and_read_while_assignment_is_running(remote_flo
         finally:
             release.set()
         await wait_until(lambda: worker.executions[flow.id].state.load().acknowledged)
+        assert agent.started
 
 
 @pytest.mark.parametrize("operation", ["register", "read"])
@@ -156,15 +162,9 @@ async def test_slow_file_io_and_late_replies_do_not_interrupt_execution(
 ):
     # Slow disk/DB IO must leave the serial driver available for execution completion.
     flow, runtime, _, worker, agent = remote_flow
-    executing, finish, late = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    executing, finish = pause_coding(agent, monkeypatch)
+    late = asyncio.Event()
     blocked, release = threading.Event(), threading.Event()
-    start = agent.start
-
-    async def execute(*args, **kwargs):
-        if kwargs.get("context") is not None:
-            executing.set()
-            await finish.wait()
-        return await start(*args, **kwargs)
 
     callbacks = WorkerStateCallbacks if operation == "register" else ServerCallbacks
     unmatched = callbacks.on_unmatched_reply
@@ -174,7 +174,6 @@ async def test_slow_file_io_and_late_replies_do_not_interrupt_execution(
         if reply.method == ("server.file_register" if operation == "register" else "worker.file_read"):
             late.set()
 
-    monkeypatch.setattr(agent, "start", execute)
     monkeypatch.setattr(callbacks, "on_unmatched_reply", observe_late)
     path = tmp_path / "report"
     path.write_bytes(b"progress")
@@ -205,6 +204,7 @@ async def test_slow_file_io_and_late_replies_do_not_interrupt_execution(
                     await pending
             finish.set()
             await wait_until(lambda: worker.executions[flow.id].state.load().acknowledged)
+            assert agent.started
             assert not release.is_set()
             release.set()
             await asyncio.wait_for(late.wait(), 2)

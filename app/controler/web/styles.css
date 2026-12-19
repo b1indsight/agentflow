@@ -2064,6 +2064,9 @@ svg {
   text-align: left;
   cursor: pointer;
 }
+.initial-prompt > .message-body {
+  padding-block: 4px 8px;
+}
 .environment-fields {
   margin: 4px 0;
   font-size: var(--text-meta);

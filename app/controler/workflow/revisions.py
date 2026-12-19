@@ -91,8 +91,11 @@ async def prepare_revision(
             or remote.head_repository != flow.repo or remote.head_branch != delivery.branch)
         task_content = None
         if not mismatch and payload.get("coding") is None:
-            task_content = (payload["retry_context"] if retry_status is not None
-                            else await reads.task_content(job, flow, repository))
+            if retry_status is not None:
+                task_content = payload["retry_context"]
+            elif "agent_task_request_id" not in payload:
+                # Automated reviews keep their task snapshot. User replies already have it in session.
+                task_content = await reads.task_content(job, flow, repository)
     except GitHubError as exc:
         raise PreparationReadFailure(exc) from exc
     if mismatch:
@@ -152,9 +155,9 @@ async def prepare_revision(
         review_head = remote.head_sha if purpose == "answer" else None
         if (current.payload or {}).get("coding") is not None:
             return jobs.freeze_coding(current, review_head_sha=review_head)
-        assert task_content is not None
-        images = AgentInputStore(tx).images_for(flow.id, task_content + "\n" + instruction)
+        images = AgentInputStore(tx).images_for(flow.id, (task_content or "") + "\n" + instruction)
         if retry_status:
+            assert task_content is not None
             content = build_revision_retry_prompt(retry_status, task_content)
         else:
             content = build_revision_prompt(

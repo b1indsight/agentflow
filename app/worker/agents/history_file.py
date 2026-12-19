@@ -7,13 +7,22 @@ from typing import BinaryIO
 
 from pydantic import Field
 
-from app.contracts.conversation import ConversationFailure, HistoryItem
+from app.contracts.conversation import ConversationContent, ConversationFailure, HistoryItem
 from app.worker.workspace.prompts import history_text
 
 MAX_LINE = 256 * 1024
 MAX_SCAN = 8 * 1024 * 1024
 MAX_PAGE = 256 * 1024
 MAX_LOCAL_FILES = 16
+MASKED = "[masked]"
+
+
+def masked_message(item_id: str, timestamp: str | None = None) -> HistoryItem:
+    """Preserve a record's position without attributing unknown content to a participant."""
+    if not isinstance(timestamp, str) or len(timestamp) > 64:
+        timestamp = None
+    return HistoryItem(id=item_id, timestamp=timestamp, role="system", kind="message",
+                       content=ConversationContent(text=MASKED))
 
 
 class LocalFileItem(HistoryItem):

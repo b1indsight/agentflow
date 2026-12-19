@@ -10,6 +10,7 @@ from app.domain.delivery_models import PreparedDelivery
 from app.domain.models import VcsKind
 from app.worker.execution import mcp
 from app.worker.workspace.vcs import VcsExecutionContext, VcsOutcome
+from tests.worker_fixtures import UnexpectedFlowTools
 
 
 async def test_worker_mcp_http_open_pr_and_lifecycle(tmp_path, monkeypatch):
@@ -21,7 +22,7 @@ async def test_worker_mcp_http_open_pr_and_lifecycle(tmp_path, monkeypatch):
 
     commands = []
 
-    class Caller:
+    class Caller(UnexpectedFlowTools):
         async def flow_command(self, command):
             commands.append(command.model_dump())
             return 42
@@ -56,7 +57,7 @@ async def test_worker_mcp_http_open_pr_and_lifecycle(tmp_path, monkeypatch):
         assert notified.status_code == 202 and not notified.content
         listed = (await client.post(server.url, headers=headers, json=request)).json()
         assert {item["name"] for item in listed["result"]["tools"]} == {
-            "open_pr", "request_user_input", "search_flows", "create_flow", "fork_flow", "send_coding_command",
+            "open_pr", "request_user_input", "search_flows", "read_flow_history", "create_flow", "fork_flow", "send_coding_command",
             "get_flow_info", "merge_pr",
         }
         for _ in range(2):
@@ -109,7 +110,7 @@ async def test_pr_revision_can_delegate_without_reopening_pr(tmp_path):
     server = mcp.WorkerMCP(caller, context, allow_open_pr=False)
     listed = await server._dispatch({"method": "tools/list"})
     assert {tool["name"] for tool in listed["tools"]} == {
-        "request_user_input", "create_flow", "fork_flow", "send_coding_command",
+        "request_user_input", "read_flow_history", "create_flow", "fork_flow", "send_coding_command",
         "get_flow_info", "merge_pr",
     }
     lookup = next(tool for tool in listed["tools"] if tool["name"] == "get_flow_info")

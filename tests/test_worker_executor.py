@@ -19,9 +19,13 @@ from app.worker.execution.lifecycle import WorkerExecution
 from app.worker.state.execution import ExecutionState
 from app.worker.workspace.vcs import VcsOutcome, VcsVerificationError
 from app.worker.workspace.workspaces import RepositoryWorkspaces
+from tests.flow_fixtures import PNG_IMAGE
 from tests.test_vcs import _git, _git_fixture
 from tests.wire import assignment_args
+from tests.worker_fixtures import UnexpectedFlowTools, call_mcp
 from tests.worker_storage import journal_json, manifest_json, prepare_workspace
+
+pytestmark = pytest.mark.usefixtures("offline_gh")
 
 
 class RecordingAgent(CodingAgent):
@@ -56,12 +60,8 @@ class RecordingAgent(CodingAgent):
     async def finish(self, context) -> models.CodingExecutionResult:
         if context is not None and context.mcp_url is not None:
             async with httpx.AsyncClient(trust_env=False) as client:
-                response = await client.post(context.mcp_url, headers={
-                    "Authorization": f"Bearer {context.mcp_token.get_secret_value()}",
-                }, json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
-                    "name": "open_pr", "arguments": {"title": "Implement", "body": "Done"},
-                }})
-                assert response.json()["result"]["structuredContent"]["status"] == "prepared"
+                result = await call_mcp(client, context, "open_pr", title="Implement", body="Done")
+                assert result["status"] == "prepared"
         return models.CodingExecutionResult(
             session_id="session-1",
             last_message=models.CodingOutput(
@@ -85,19 +85,7 @@ class BackendlessAgent(RecordingAgent):
         )
 
 
-class RecordingToolCaller:
-    async def get_flow_info(self, query):
-        raise AssertionError("unexpected Flow lookup")
-
-    async def merge(self, query):
-        raise AssertionError("unexpected merge")
-
-    async def flow_command(self, command):
-        raise AssertionError("unexpected Flow command")
-
-    async def search_flows(self, query):
-        raise AssertionError("unexpected task search")
-
+class RecordingToolCaller(UnexpectedFlowTools):
     async def call_tool(self, name, arguments, *, call_id=None, vcs_outcome):
         assert name == "flow.open_pr"
         assert call_id
@@ -162,6 +150,25 @@ async def test_successful_exit_with_invalid_turn_output_fails_verification(
     assert result.failure_stage == "result"
     assert result.failure_detail == "invalid coding output"
     assert "invalid coding output" in result.last_message
+
+
+async def test_pre_pr_reply_and_corrections_do_not_repeat_initial_input(tmp_path, initial_workspace, monkeypatch):
+    journal, pool = initial_workspace
+    task = journal.assignment.task
+    task.resume_session_id = "session-1"
+    task.task_content = "Use five"
+    task.images = [PNG_IMAGE]
+    agent = RecordingAgent()
+    resume = AsyncMock(wraps=agent.resume)
+    executor = WorkerExecutor(tmp_path, agent, worker_id="worker-1", state=journal, workspaces=pool)
+    monkeypatch.setattr(agent, "resume", resume)
+    await executor.execute(task, assignment_secret(), tool_caller=RecordingToolCaller())
+    assert not agent.started and len(agent.resumed) > 1
+    session, prompt = agent.resumed[0]
+    assert session == task.resume_session_id and prompt.endswith("# Current request\nUse five")
+    assert task.branch in prompt and "# VCS guidance" not in prompt and "# Task" not in prompt
+    assert resume.await_args_list[0].kwargs["context"].images == (PNG_IMAGE,)
+    assert all(not call.kwargs["context"].images for call in resume.await_args_list[1:])
 
 
 async def test_selected_agent_usage_failure_preserves_coding_result(tmp_path, initial_workspace, monkeypatch):
@@ -395,7 +402,7 @@ async def test_initial_preparation_failure_does_not_start_agent_or_expose_token(
     elif problem == "mismatch":
         secret = secret.model_copy(update={"repository": "another/repo"})
     elif problem == "missing-gh":
-        monkeypatch.setattr("app.worker.workspace.credentials.shutil.which", lambda *_args, **_kwargs: None)
+        monkeypatch.setenv("PATH", str(tmp_path))
     else:
         async def failed_prepare(*args, **kwargs):
             raise VcsVerificationError("bootstrap", problem)
@@ -410,6 +417,8 @@ async def test_initial_preparation_failure_does_not_start_agent_or_expose_token(
             journal.assignment.task, secret, tool_caller=RecordingToolCaller(),
         )
     assert not agent.started
+    if problem == "missing-gh":
+        assert "required executable is unavailable: gh" in str(failure.value)
     assert "push-token" not in str(failure.value)
 
 
@@ -493,7 +502,7 @@ async def test_initial_resumes_unfinished_work_with_new_credentials_after_25_hou
         init, secret, tool_caller=RecordingToolCaller(),
     )
     journal.assignment.task = coding
-    task_content = " \nDirect requirements.\n\nPreserve all input.\t\n "
+    task_content = " \nDirect requirements.\n\n# Task\nPreserve all input.\t\n "
     journal.assignment.task = journal.assignment.task.model_copy(update={
         "issue_number": None,
         "task_content": task_content,
@@ -506,8 +515,12 @@ async def test_initial_resumes_unfinished_work_with_new_credentials_after_25_hou
     assert isinstance(result, execution_rpc.CodingResult)
     assert len(agent.started) == len(agent.resumed) == 1
     assert agent.started[0][1] == (await pool.get(journal.load().workspace)).path
-    assert task_content in agent.started[0][0]
-    assert ".github/workflows/" in agent.started[0][0] and "Workflows write" in agent.resumed[0][1]
+    guidance, separator, task = agent.started[0][0].partition("\n\n# Task\n")
+    assert guidance.startswith("# VCS guidance\n")
+    assert "flow/issue-8" in guidance and ".github/workflows/" in guidance
+    assert "Return JSON" in guidance and "At milestones" in guidance
+    assert separator and task == task_content
+    assert "Workflows write" in agent.resumed[0][1]
     assert result.exit_code == 0 and result.delivery_receipt is not None
     assert journal.coding_vcs(1) is models.VcsKind.GIT and result.branch == "flow/issue-8"
     assert result.delivery_receipt is not None and len(deliveries) == 1

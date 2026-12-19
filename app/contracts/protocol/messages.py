@@ -32,6 +32,7 @@ from app.contracts.protocol.execution import (
     RecoveryDecision,
     RecoveryDescriptor,
     RecoveryRejected,
+    SessionStarted,
     Started,
     StopAccepted,
     StopExecution,
@@ -51,6 +52,8 @@ from app.contracts.protocol.queries import (
 from app.contracts.protocol.tools import (
     CreateFlowCall,
     FlowCommandResult,
+    FlowHistoryCall,
+    FlowHistoryResult,
     FlowInfoCall,
     FlowInfoResult,
     FlowSearchCall,
@@ -91,14 +94,14 @@ type WorkerResults = (
 
 
 type ServerCalls = (
-    Started | AcceptResultRequest | AcceptStop | FileRegister
-    | ForkFlowCall | CreateFlowCall | SendCodingCommandCall | MergeCall | FlowInfoCall | FlowSearchCall | RenewPushCredential
+    SessionStarted | Started | AcceptResultRequest | AcceptStop | FileRegister
+    | ForkFlowCall | CreateFlowCall | SendCodingCommandCall | FlowHistoryCall | FlowInfoCall | MergeCall | FlowSearchCall | RenewPushCredential
 )
 
 
 type ServerResults = (
     AcceptResultResponse | StopAccepted | FileRegistered
-    | FlowCommandResult | MergeResult | FlowInfoResult | FlowSearchResult | RenewPushCredentialResult
+    | FlowCommandResult | FlowHistoryResult | FlowInfoResult | MergeResult | FlowSearchResult | RenewPushCredentialResult
 )
 
 
@@ -180,7 +183,7 @@ class Message[Payload: ToolCall | ToolResult](ProtocolModel):
     performs static checks only; receipt ACKs confer no business completion or authority.
     """
 
-    protocol_version: Literal[57]
+    protocol_version: Literal[58]
     _no_payload_error: ClassVar[str | None] = None
 
     message_id: MessageId

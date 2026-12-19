@@ -24,6 +24,8 @@ from app.contracts.protocol.execution import (
 from app.contracts.protocol.tools import (
     FlowCommand,
     FlowCommandOutcome,
+    FlowHistoryPage,
+    FlowHistoryQuery,
     FlowInfo,
     FlowSearchPage,
     FlowSearchQuery,
@@ -81,6 +83,7 @@ class WorkerExecution:
         info: Callable[[ExecutionIdentity, GetFlowInfo], Awaitable[FlowInfo]] | None = None,
         merge: Callable[[ExecutionIdentity, MergePR], Awaitable[MergeOutcome]] | None = None,
         command: Callable[[ExecutionIdentity, FlowCommand], Awaitable[FlowCommandOutcome]] | None = None,
+        history: Callable[[ExecutionIdentity, FlowHistoryQuery], Awaitable[FlowHistoryPage]] | None = None,
         search: Callable[[ExecutionIdentity, FlowSearchQuery], Awaitable[FlowSearchPage]] | None = None,
     ) -> None:
         self.worker_id = worker_id
@@ -90,6 +93,7 @@ class WorkerExecution:
         self._info = info
         self._merge = merge
         self._command = command
+        self._history = history
         self._search = search
         self._execution: asyncio.Task[ExecutionResult] | None = None
         self._cancel_requested = False
@@ -287,6 +291,9 @@ class WorkerExecution:
         ):
             raise WorkerProtocolError("result acknowledgement does not match terminal journal")
         self.state.acknowledge(accepted.job_id, JobState(accepted.state))
+
+    async def read_flow_history(self, query: FlowHistoryQuery) -> FlowHistoryPage:
+        return await self._live_call(self._history, query)
 
     async def search_flows(self, query: FlowSearchQuery) -> FlowSearchPage:
         return await self._live_call(self._search, query)

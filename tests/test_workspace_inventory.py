@@ -232,7 +232,7 @@ async def test_slow_preparation_does_not_overwrite_other_repository_inventory(tm
     assert len([i for i in pool.inventory() if i.repository == "other/repo"]) == 2
 
 
-async def test_two_executors_share_pool_but_agents_overlap_on_assigned_paths(tmp_path, monkeypatch):
+async def test_two_executors_share_pool_but_agents_overlap_on_assigned_paths(tmp_path, monkeypatch, offline_gh):
     root, _ = managed_seed(tmp_path)
     runtime = WorkerRuntime(WorkerSettings(
         worker_root=root, worker_id="worker-a", serve_ws_url=None, allowed_coding_agents=("amp", "codex"),
@@ -323,7 +323,7 @@ def test_binding_must_match_assignment_target(tmp_path):
 
 @pytest.mark.parametrize("during_claim", [False, True])
 async def test_failed_preparation_ack_does_not_mutate_selected_target(
-    tmp_path, monkeypatch, during_claim,
+    tmp_path, monkeypatch, during_claim, offline_gh,
 ):
     root, _ = managed_seed(tmp_path)
     pool = RepositoryWorkspaces(root, "worker-a")

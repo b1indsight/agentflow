@@ -30,7 +30,7 @@ from app.worker.agents.history_file import MAX_PAGE, fit_history_item
 from app.worker.state.database import write_private_record
 
 MAX_RECOVERY = 64 * 1024 * 1024
-Project = Callable[[dict[str, Any], str, tuple[str, ...]], tuple[list[HistoryItem], bool]]
+Project = Callable[[dict[str, Any], str, tuple[str, ...]], list[HistoryItem]]
 Export = Callable[[str, Callable[[bytes], None]], bool]
 
 
@@ -75,7 +75,7 @@ class Checkpoint:
     size: int = 0
     modified: int = 0
     complete: bool = False
-    unsupported: bool = False
+    unsupported: bool = False  # Older captures omitted unknown blocks. Keep their coverage status.
     # Ordered evidence of turns, independent of whether the JSONL survives.
     anchors: list[tuple[str, str]] = field(default_factory=list)
     # A later export cannot redact an expired assignment secret. Keep its public replacement.
@@ -161,6 +161,8 @@ class AmpTranscript:
 
     def query(self, query: HistoryQuery) -> HistoryPage:
         sid = query.session_id
+        if query.read_only and not self.root.exists():
+            return HistoryPage(session_id=sid, status="not_found")
         path = self.path(sid)
         with self.lock:
             state = self.active.get(sid) or self.load(path)
@@ -168,6 +170,8 @@ class AmpTranscript:
                 raise ConversationFailure("query_busy")
             if sid in self.active or (state.complete and state.matches(path)):
                 return self.page(query, path, state)
+            if query.read_only:
+                return HistoryPage(session_id=sid, status="not_found")
             if sid in self.repairing:
                 raise ConversationFailure("query_busy")
             self.repairing.add(sid)
@@ -186,13 +190,14 @@ class AmpTranscript:
                 segment: list[tuple[str, HistoryItem]] = []
 
                 def save_item(key: str, item: HistoryItem, published: str | None) -> None:
-                    native = item.id
-                    # Export-only legacy sessions may already have native IDs in Control.
+                    # Without a protocol message ID the projection only has the session
+                    # prefix. Allocate a public ID just as we do for live captures.
+                    native = item.id if item.id != sid else None
                     ids.assign(item, key, published or (native if not state.anchors else None))
                     if protected := state.protected.get(item.id):
                         item = HistoryItem.model_validate_json(protected)
                     fit_history_item(item, MAX_PAGE - 1)  # The stored JSONL row includes a newline.
-                    replacement.remember(native if item.call_id is None else key, item)
+                    replacement.remember(native if native and item.call_id is None else key, item)
                     candidate.write(item.model_dump_json().encode() + b"\n")
                     if candidate.tell() > MAX_RECOVERY:
                         raise ConversationFailure("history_limit")
@@ -214,9 +219,7 @@ class AmpTranscript:
 
                 def message(row: dict) -> None:
                     nonlocal position, byte_count
-                    public, unknown = self.project(row, sid, ())
-                    replacement.unsupported |= unknown
-                    for item in public:
+                    for item in self.project(row, sid, ()):
                         key = record_key(item)
                         byte_count += len(item.model_dump_json().encode())
                         if byte_count > MAX_RECOVERY:
@@ -308,8 +311,8 @@ def read_export(session: str, export: Export, message: Callable[[dict], None]) -
                 found_messages = True
             elif prefix == "messages.item" and kind == "start_map":
                 builder = ijson.ObjectBuilder()
-            elif prefix == "messages.item" and kind not in ("end_map", "map_key"):
-                raise ValueError("invalid export message")
+            elif prefix == "messages.item" and kind not in ("end_map", "map_key", "end_array"):
+                message({})  # A non-object member has no public fields or native ID.
             if builder is not None:
                 builder.event(kind, value)
                 if prefix == "messages.item" and kind == "end_map":
@@ -401,11 +404,16 @@ class Capture:
                 self.ids = RecordIds(sid, state.anchors, resume=True)
                 self.write("user", [{"type": "text", "text": self.prompt}])
             elif kind in ("user", "assistant"):
-                message = event["message"]
-                blocks = message["content"]
+                message = event.get("message")
+                blocks = message.get("content") if isinstance(message, dict) else None
                 if isinstance(blocks, str):
                     blocks = [{"type": "text", "text": blocks}]
+                elif not isinstance(blocks, list):
+                    blocks = [None]
                 for block in blocks:
+                    if not isinstance(block, dict):
+                        self.write(kind, [block])
+                        continue
                     if (
                         kind == "user"
                         and self.echo
@@ -427,7 +435,7 @@ class Capture:
                             "run": {"result": content},
                         }
                     self.write(kind, [block])
-                    if kind == "assistant" and block.get("type") == "text":
+                    if kind == "assistant" and block.get("type") == "text" and isinstance(block.get("text"), str):
                         self.last = block["text"]
             elif kind == "result" and isinstance(answer := event.get("result"), str):
                 if answer != self.last:
@@ -436,7 +444,7 @@ class Capture:
     def write(self, role: str, blocks: list) -> None:
         assert self.file is not None
         state = self.store.active[self.sid]
-        items, unknown = self.store.project(
+        items = self.store.project(
             {
                 "role": role,
                 "createdAt": datetime.now(UTC).isoformat(),
@@ -446,7 +454,6 @@ class Capture:
             self.sid,
             self.secrets,
         )
-        state.unsupported |= unknown
         for item in items:
             key = record_key(item)
             self.ids.assign(item, key)

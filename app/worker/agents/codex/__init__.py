@@ -4,18 +4,23 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import tempfile
-from collections.abc import Mapping
-from io import BytesIO
+from collections.abc import Callable, Mapping
 from pathlib import Path
 
 from loguru import logger
 
 from app.contracts.catalog import CatalogModel
-from app.contracts.conversation import ConversationFailure, HistoryPage, HistoryQuery
+from app.contracts.conversation import (
+    CODEX_THREAD_ID,
+    ConversationFailure,
+    HistoryPage,
+    HistoryQuery,
+)
 from app.contracts.files import FileFailure
 from app.contracts.protocol.execution import AgentUsage
-from app.contracts.protocol.tools import FORK_TIMEOUT_SECONDS
+from app.contracts.protocol.tools import FORK_TIMEOUT_SECONDS, flow_tool_names
 from app.domain.models import (
     CodingExecutionContext,
     CodingExecutionResult,
@@ -62,8 +67,7 @@ def _mcp_args(context: CodingExecutionContext | None) -> list[str]:
     config = (
         f'{{url={json.dumps(url)}, bearer_token_env_var="AGENTFLOW_MCP_TOKEN", '
         f'tool_timeout_sec={FORK_TIMEOUT_SECONDS + 10}, '
-        'enabled_tools=["open_pr","request_user_input","search_flows","create_flow","fork_flow","send_coding_command",'
-        '"get_flow_info","merge_pr"], required=true, '
+        f'enabled_tools={json.dumps(flow_tool_names())}, required=true, '
         'default_tools_approval_mode="approve"}'
     )
     return ["-c", f"mcp_servers.flow={config}"]
@@ -99,18 +103,44 @@ def _start_args(
     return args
 
 
-def _parse_thread_id(stdout: bytes) -> str | None:
-    for line in BytesIO(stdout):
-        if not line.strip():
-            continue
-        try:
-            evt = json.loads(line)
-        except (ValueError, RecursionError):
-            continue
-        if isinstance(evt, dict) and evt.get("type") == "thread.started":
-            sid = evt.get("thread_id")
-            if isinstance(sid, str) and sid.strip():
-                return sid
+class _ThreadObserver:
+    """Use the first valid Codex thread for both early reporting and the terminal result."""
+
+    def __init__(self, report: Callable[[str], None] | None) -> None:
+        self.report = report
+        self.partial = bytearray()
+        self.session_id: str | None = None
+
+    def __call__(self, chunk: bytes) -> None:
+        if self.session_id:
+            return
+        lines = chunk.split(b"\n")
+        for line in lines[:-1]:
+            self.partial.extend(line)
+            self.session_id = _thread_id(self.partial)
+            self.partial.clear()
+            if self.session_id:
+                if self.report:
+                    self.report(self.session_id)
+                return
+        self.partial.extend(lines[-1])
+
+    def finish(self) -> str | None:
+        # A final JSON record without a newline can only be consumed at EOF.
+        return self.session_id or _thread_id(self.partial)
+
+
+def _thread_id(line: bytearray) -> str | None:
+    if not line.strip():
+        return None
+    try:
+        event = json.loads(line)
+    except (ValueError, RecursionError):
+        return None
+    if isinstance(event, dict) and event.get("type") == "thread.started":
+        sid = event.get("thread_id")
+        if isinstance(sid, str) and re.fullmatch(CODEX_THREAD_ID, sid):
+            return sid
     return None
 
 
@@ -214,21 +244,23 @@ class CodexAgent(CliCodingAgent):
                 args += ["--output-schema", str(output_schema)]
 
             logger.info("codex run started: resume={} output_schema={}", session_id is not None, output_schema is not None)
+            thread = _ThreadObserver(context.on_session_started if context else None)
             process = await run_cli_process(
                 args, cwd=cwd, env=environment, timeout=self.timeout, timeout_kind="idle", grace=0,
+                observe_stdout=thread,
             )
+            observed = thread.finish()
+            interrupted_session = session_id or observed
             if process.timed_out:
-                sid = session_id or _parse_thread_id(process.stdout)
                 timeout_detail = f"Codex: no new stdout/stderr for {self.timeout:g}s; execution timed out"
                 logger.error(timeout_detail)
-                return CodingExecutionResult(session_id=sid, last_message="", exit_code=124,
+                return CodingExecutionResult(session_id=interrupted_session, last_message="", exit_code=124,
                                              failure_detail=timeout_detail, failure_kind="timeout")
             if process.overflow:
-                sid = session_id or _parse_thread_id(process.stdout)
-                return CodingExecutionResult(session_id=sid, last_message="", exit_code=1,
+                return CodingExecutionResult(session_id=interrupted_session, last_message="", exit_code=1,
                     failure_detail="Codex execution output exceeded byte limit", failure_kind="output_limit")
 
-            sid = _parse_thread_id(process.stdout) or session_id
+            sid = observed or session_id
             raw = b""
             if last_file.exists():
                 with last_file.open("rb") as stream:

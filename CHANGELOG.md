@@ -8,7 +8,9 @@
 
 ## Unreleased
 
-- 编码 Agent 可用 `get_flow_info` 查询同仓 Flow 的工作分支与合并权限，用 [`merge_pr` 合并审阅过的版本](docs/feature-walkthroughs/continuation.md#合并指向工作分支的-pr)。本地同步由 Agent 负责。查询和合并分别使用独立的请求与响应，Controller 与 Worker 需配套升级至协议 v57。
+- 编码 Agent 可用 `get_flow_info` 查询同仓 Flow 的工作分支与合并权限，用 [`merge_pr` 合并审阅过的版本](docs/feature-walkthroughs/continuation.md#合并指向工作分支的-pr)。本地同步由 Agent 负责。查询和合并分别使用独立的请求与响应，Controller 与 Worker 需配套升级至协议 v58。
+
+- 新增 [`read_flow_history`](docs/feature-walkthroughs/conversation.md#五在另一个-flow-编码期间查看进度)。同一仓库和安装下的编码 Agent 可在 Codex 首轮运行期间跨 Worker 读取已写入的消息和工具状态。控制端与 Worker 需[同步升级至协议 v58](docs/operations/upgrade.md#协议与数据库版本)。
 
 - 新增 MCP 工具 [`fork_flow`](docs/feature-walkthroughs/conversation.md#四从已有会话创建独立-flow)。可按原文选取当前 Attempt 的历史截点，隐藏工具内容并提炼需求。工具在同一次调用中创建独立任务并返回新 Flow 的 ID。新 Flow 沿用源分支，仅在已校验的初始化回执含有 SHA 时固定提交。控制端和 Worker 需一同升级至协议 v54。
 

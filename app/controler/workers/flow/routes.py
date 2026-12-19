@@ -15,6 +15,8 @@ from app.contracts.protocol.tools import (
     FlowCommandCall,
     FlowCommandOutcome,
     FlowCommandResult,
+    FlowHistoryCall,
+    FlowHistoryResult,
     FlowInfoCall,
     FlowInfoResult,
     FlowSearchCall,
@@ -77,6 +79,7 @@ class ServerFlowCallbacks:
         routes.register("flow.send_coding_command", SendCodingCommandCall, self.on_command)
         routes.register("flow.get_flow_info", FlowInfoCall, self.on_flow_info)
         routes.register("flow.merge_pr", MergeCall, self.on_merge)
+        routes.register("flow.read_flow_history", FlowHistoryCall, self.on_history)
         routes.register("flow.search_flows", FlowSearchCall, self.on_search)
 
     async def aclose(self) -> None:
@@ -144,6 +147,19 @@ class ServerFlowCallbacks:
         await self.session.send_payload(
             result, is_current=lambda: result.error is not None or not self.is_stopping(item.arguments.job_id),
         )
+
+    async def on_history(self, item: FlowHistoryCall, message: WorkerMessageUnion) -> None:
+        header = result_header(item.message_id)
+        try:
+            async with asyncio.timeout(35):
+                page = await self.tools.read_flow_history(item, self.conversations, self.worker_id, self.epoch)
+        except TimeoutError:
+            result = FlowHistoryResult(**header, method=item.method, error="query_timeout")
+        except (FlowToolRejected, ConversationFailure) as exc:
+            result = FlowHistoryResult(**header, method=item.method, error=str(exc))
+        else:
+            result = FlowHistoryResult(**header, method=item.method, page=page)
+        await self.session.send_payload(result)
 
     async def on_search(self, item: FlowSearchCall, message: WorkerMessageUnion) -> None:
         self.validate_active(item.arguments.job_id, item.arguments.assignment_token)

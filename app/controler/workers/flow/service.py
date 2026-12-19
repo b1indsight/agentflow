@@ -12,6 +12,8 @@ from app.contracts.protocol.tools import (
     CreateFlowCall,
     FlowCommandCall,
     FlowCommandOutcome,
+    FlowHistoryCall,
+    FlowHistoryPage,
     FlowInfoCall,
     FlowSearchCall,
     FlowSearchItem,
@@ -26,6 +28,7 @@ from app.contracts.protocol.tools import (
 )
 from app.controler.workers.conversation import ConversationService
 from app.controler.workers.flow.fork_history import ForkRejected, select_history, summarize
+from app.controler.workers.history import HistorySource
 from app.controler.workflow.creation import FlowService
 from app.controler.workflow.service import AgentTaskRejected, ControlService, FlowReadOnly
 from app.domain.delivery_models import DeliveryReceipt, OpenedDelivery, PreparedDelivery
@@ -76,7 +79,7 @@ class FlowToolService:
 
     @staticmethod
     def _require_source(
-        tx: Database, request: FlowCommandCall | FlowSearchCall | FlowInfoCall | MergeCall,
+        tx: Database, request: FlowCommandCall | FlowSearchCall | FlowHistoryCall | FlowInfoCall | MergeCall,
         worker_id: str, connection_epoch: str,
     ) -> tuple[Flow, Job]:
         args = request.arguments
@@ -88,6 +91,8 @@ class FlowToolService:
         if (
             job is None or job.started_at is None or job.result_received_at is not None
             or (isinstance(request, FlowSearchCall) and job.continues_pr)
+            or (isinstance(request, FlowHistoryCall) and (job.recovery_deadline is not None
+                or job.lease_expires_at is None or job.lease_expires_at <= tx.now()))
             or flow is None or not flow.accepts(JobKind.CODING) or flow.current_attempt_id != job.attempt_id
             or not AssignmentStore(tx).assignment_active(job.id, worker_id, args.assignment_token, connection_epoch)
             or StopStore(tx).has_pending(flow.id)
@@ -120,6 +125,23 @@ class FlowToolService:
         if not execution or execution.released_at:
             raise ForkRejected("fork_source_unavailable")
         return flow.required_attempt_id, execution, flow.base_branch
+
+    async def read_flow_history(
+        self, request: FlowHistoryCall, conversations: ConversationService, worker_id: str, epoch: str,
+    ) -> FlowHistoryPage:
+        def resolve() -> HistorySource:
+            with self.database.read_snapshot() as tx:
+                caller, _ = self._require_source(tx, request, worker_id, epoch)
+                try:
+                    attempt_id, execution, _ = self._fork_source(tx, caller, request.query.flow_id)
+                except ForkRejected:
+                    raise FlowToolRejected(FlowToolErrorKind.AUTHORIZATION, "source_unavailable") from None
+                source = HistorySource.for_flow(tx, attempt_id, execution, request.arguments.job_id)
+                if source is None or StopStore(tx).has_pending(execution.flow_id):
+                    raise FlowToolRejected(FlowToolErrorKind.AUTHORIZATION, "source_unavailable")
+                return source
+
+        return await conversations.read_flow_history(request.query, resolve)
 
     async def fork_flow(
         self, request: ForkFlowCall, conversations: ConversationService, worker_id: str, epoch: str,

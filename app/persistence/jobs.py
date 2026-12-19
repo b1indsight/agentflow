@@ -13,6 +13,7 @@ from app.domain.flow_policy import FlowEvent
 from app.domain.models import (
     Flow,
     FlowDelivery,
+    FlowExecution,
     Job,
     JobKind,
     JobState,
@@ -64,6 +65,18 @@ class JobStore(Repository):
             " AND (started_at IS NOT NULL OR result_received_at IS NOT NULL)",
             (attempt_id, head),
         )}
+
+    def observed_session(self, attempt_id: int, execution: FlowExecution) -> str | None:
+        """Only the current coding assignment can expose a provisional read target."""
+        return self._db.scalar(
+            "SELECT observed_session_id FROM jobs WHERE flow_id=%s AND attempt_id=%s AND kind='coding'"
+            " AND state='running' AND assigned_worker_id=%s AND workspace=%s AND generation=%s"
+            " AND started_at IS NOT NULL AND assignment_token IS NOT NULL AND result_applied_at IS NULL"
+            " AND (result_received_at IS NULL OR result_payload#>>'{terminal,result,session_id}'=observed_session_id)"
+            " AND NOT EXISTS (SELECT 1 FROM execution_stops s WHERE s.job_id=jobs.id"
+            " AND s.assignment_token=jobs.assignment_token) ORDER BY id DESC LIMIT 1",
+            (execution.flow_id, attempt_id, execution.worker_id, execution.workspace, execution.generation),
+        )
 
     def lifecycle_job(self, flow_id: int) -> Job | None:
         """Latest coding execution, excluding jobs cancelled before they could run."""

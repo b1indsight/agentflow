@@ -53,7 +53,7 @@ def revision_output(**updates):
 
 
 @pytest.fixture
-async def revision_workspace(tmp_path, coding_seed, fast_server_poll, request):
+async def revision_workspace(tmp_path, coding_seed, fast_server_poll, offline_gh, request):
     root = tmp_path / "worker"
     coding_seed(tmp_path, root, getattr(request, "param", "revision"))
     pool = RepositoryWorkspaces(root, "w", limit=2)
@@ -870,4 +870,5 @@ async def test_review_question_keeps_its_feedback_versions_after_user_reply(revi
     continued = await subject.prepare(replacement)
     assert continued.purpose == task.purpose
     assert continued.resume_session_id == task.resume_session_id
-    assert "Use five" in continued.task_content
+    assert continued.task_content.endswith("# Current request\nUse five")
+    assert "# Original task" not in continued.task_content

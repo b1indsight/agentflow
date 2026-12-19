@@ -6,7 +6,7 @@ from functools import partial
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Path, Query, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.communication.requests import ReplyRejected, server_request_reply
@@ -35,6 +35,7 @@ from app.contracts.console import (
     WorkerAgentSetting,
     WorkerAgentSettings,
 )
+from app.contracts.input_images import decode_image
 from app.contracts.protocol.common import call_header
 from app.contracts.protocol.workspace import WorkspaceDiffQuery, WorkspaceDiffResult
 from app.controler.runtime import ServerRuntime
@@ -50,7 +51,7 @@ from app.domain.models import (
 )
 from app.github import GitHubError, GitHubErrorKind, Issue, Repository
 from app.github import repositories as repo_api
-from app.persistence.activity import ActivityStore, InferenceNoticeStore
+from app.persistence.activity import ActivityStore, AgentInputStore, InferenceNoticeStore
 from app.persistence.console import ConsoleStore
 from app.persistence.flows import FlowStore
 from app.persistence.workers import SettingsConflict, SettingsStore, TextSetting, WorkerStore
@@ -430,6 +431,21 @@ async def inference_notices(
     return await runtime.console.db(partial(
         InferenceNoticeStore(runtime.database).page, flow_id, cursor=cursor, snapshot=snapshot, limit=limit,
     ))
+
+
+@router.get("/flows/{flow_id}/input-images/{digest}")
+async def input_image(
+    runtime: Runtime, flow_id: FlowId, digest: Annotated[str, Path(pattern="^[a-f0-9]{64}$")],
+) -> Response:
+    """Serve the original upload without putting image bytes in conversation pages."""
+    def read() -> tuple[str, bytes]:
+        images = AgentInputStore(runtime.database).images_for(flow_id, f"image:{digest}")
+        if not images:
+            raise ConsoleFailure("image_not_found", 404)
+        return decode_image(images[0])
+
+    kind, data = await runtime.console.db(read)
+    return Response(data, media_type=f"image/{kind}", headers={"Content-Security-Policy": "sandbox; default-src 'none'"})
 
 
 @router.get("/flows/{flow_id}/activity", response_model=ActivityPage)

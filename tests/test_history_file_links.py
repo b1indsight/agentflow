@@ -9,8 +9,9 @@ from urllib.parse import quote
 import pytest
 from pydantic import SecretStr
 
-from app.contracts.conversation import HistoryPage, HistoryQuery
+from app.contracts.conversation import ConversationFailure, HistoryPage, HistoryQuery
 from app.contracts.files import FileFailure
+from app.contracts.input_images import image_ref
 from app.contracts.turn_content import render_turn_message
 from app.persistence.activity import ActivityStore
 from app.persistence.console import ConsoleStore
@@ -36,6 +37,51 @@ def worker(tmp_path, monkeypatch):
     ))
 
 
+@pytest.mark.parametrize("kind,signature", [
+    ("png", b"\x89PNG\r\n\x1a\n"), ("jpeg", b"\xff\xd8\xff"), ("webp", b"RIFF0000WEBP"),
+])
+async def test_user_images_and_duplicate_events_do_not_block_history(worker, tmp_path, monkeypatch, kind, signature):
+    data = signature + bytes(230_000)
+    url = f"data:image/{kind};base64," + base64.b64encode(data).decode()
+    event = {"type": "event_msg", "payload": {"type": "user_message", "message": "See", "images": [url]}}
+    item = message("user", "See [notes](notes.txt)")
+    item["payload"]["content"].append({"type": "input_image", "image_url": url})
+    path = rollout(tmp_path / "codex", [event, item, message("assistant", "after")])
+    original = path.read_bytes()
+
+    async def register(path, owner, *, session_id=None):
+        assert owner == "codex"
+        if path.name != "notes.txt":
+            assert path.read_bytes() == data
+        return LINK
+
+    monkeypatch.setattr(worker, "register_file", register)
+    page = await worker.read_history(HistoryQuery(session_id=SESSION, limit=1))
+    result, = page.items
+    assert result.role == "user" and page.has_more
+    assert f"[notes]({LINK}#name=notes.txt)" in result.content.text
+    assert f"![输入图片]({LINK}#name=" in result.content.text
+    assert result.content.text.endswith(f".{kind})") and "base64" not in page.model_dump_json()
+    tail = await worker.read_history(HistoryQuery(session_id=SESSION, cursor=page.next_cursor))
+    assert [item.content.text for item in tail.items] == ["after"] and path.read_bytes() == original
+
+
+async def test_composer_image_and_bad_attachment_preserve_history_limits(worker, tmp_path):
+    url = "data:image/jpeg;base64," + base64.b64encode(b"\xff\xd8\xff" + bytes(900_000)).decode()
+    item = message("user", image_ref(url))
+    item["payload"]["content"].insert(0, {"type": "input_image", "image_url": url})
+    bad = message("user", "still readable")
+    bad["payload"]["content"].append({"type": "input_image", "image_url": "data:image/png;base64," + "!" * 300_000})
+    rollout(tmp_path / "codex", [item, bad, message("assistant", "after")])
+    query = HistoryQuery(session_id=SESSION)
+    page = await worker.read_history(query)
+    assert [i.content.text for i in page.items] == ["[image]\n" + image_ref(url), "still readable\n[image]", "after"]
+    item["payload"]["content"].append({"type": "input_text", "text": "x" * 300_000})
+    rollout(tmp_path / "codex", [item])
+    with pytest.raises(ConversationFailure, match="history_limit"):
+        await worker.read_history(query)
+
+
 async def test_oversized_tool_screenshots_use_local_file_registration(worker, tmp_path, monkeypatch):
     # Three screenshots in one tool result used to strand the cursor before the next message.
     images = [b"\x89PNG\r\n\x1a\n" + bytes([i]) * 70_000 for i in range(3)]
@@ -57,6 +103,9 @@ async def test_oversized_tool_screenshots_use_local_file_registration(worker, tm
 
     monkeypatch.setattr(worker, "register_file", register)
     query = HistoryQuery(session_id=SESSION, limit=1)
+    masked = await worker.read_history(query.model_copy(update={"read_only": True}))
+    assert not registered and "capture" not in masked.model_dump_json() and "private" not in masked.model_dump_json()
+    assert not list(worker.settings.worker_root.rglob("*.png"))
     first = await worker.read_history(query)
     result, = first.items
     assert result.call_id == "capture" and result.kind == "tool_result"
@@ -165,7 +214,10 @@ async def test_amp_repeat_and_next_page_keep_native_cursor_and_cache(worker, mon
     monkeypatch.setattr(AmpCodingAgent, "run_process", staticmethod(export))
     monkeypatch.setattr(worker, "register_file", AsyncMock(return_value=LINK))
     query = HistoryQuery(session_id=AMP_SESSION, limit=1)
+    readonly = query.model_copy(update={"read_only": True})
+    assert (await worker.read_history(readonly)).status == "not_found"
     native = await asyncio.to_thread(worker._agents["amp"].read_history, query)
+    assert (await worker.read_history(readonly)).items[0].content.text == first_text
     page = await worker.read_history(query)
     assert page.items[0].content.text == f"[报告]({LINK}#name=report%23draft.md)"
     assert page.next_cursor == native.next_cursor

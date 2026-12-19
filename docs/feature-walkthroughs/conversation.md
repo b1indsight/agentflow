@@ -80,7 +80,7 @@ Content-Type: application/json
 | 读完旧会话 | 收到 `Fixed`，`reached_end=true`，但 Flow 页的 `has_more=true`。 | 继续翻页。即使某页 `items` 为空，只要还有下一页也要推进游标。 |
 | 进入新会话 | 收到 `Follow-up`，标有新 Attempt、新 session 和代次；`has_more=false`。 | 保留页尾游标，下次从这里查追加的完整记录。不要据此判断任务已结束。 |
 
-这次 GET 会等待远端一页：[HTTP 入口](../../app/controler/api.py#L141-L160)调用 `ConversationService.read(flow_id, cursor, limit)`，由控制端拆开游标、确定本页属于哪个 Attempt，再把**单个** session ID、内部游标和条数发给[对应 worker 的 `ConversationBroker.query`](../../app/controler/workers/conversation.py#L48-L77)。worker [异步处理 `worker.history`](../../app/worker/transport/business.py#L53-L62)，[`read_history`](../../app/worker/runtime.py#L268-L278)在后台线程读取 Amp 或 Codex 的原始记录，返回 `HistoryPage`。控制端[给记录加回 Attempt、session 和代次并生成下一页游标](../../app/controler/workers/conversation.py#L183-L226)。因此「读完这个 session」与「读完这个 Flow」可以同时得到不同答案。
+[HTTP 入口](../../app/controler/http/api.py#L157-L170)调用 `ConversationService.read(flow_id, cursor, limit)`。会话服务解析外层游标，选出本页的 Attempt，再调用绑定这一轮的 [HistoryWindows.read](../../app/controler/workers/history.py#L156-L173)。窗口找到原 Worker，向 [ConversationBroker](../../app/controler/workers/conversation.py#L34-L75) 提交本轮会话和原生游标。[Worker](../../app/worker/runtime.py#L386-L411) 返回一页后，[会话服务](../../app/controler/workers/conversation.py#L150-L190)标注归属。若本轮已读完且还有下一轮，下一次 GET 才切换 Attempt。
 
 遇到 `409 cursor_invalid`（例如已读源被替换），清空这次分页结果，不带游标重新开始。遇到 503 `query_busy`、末尾 Worker 暂时离线或 504 `query_timeout`，等待后重试同一页即可；不必点击任务的「重试」或「重新开工」。如果离线的是历史 Worker 且后面还有会话，旧页会以 `worker_unavailable` 标出缺口，仍可继续读新会话。`flow_read_only` 则表示只能读已保存活动，重连 Worker 无法解除这项限制。[历史 Worker 离线与页尾轮询测试](../../tests/test_single_session_history.py#L63-L105) · [游标失效测试](../../tests/test_conversation_history.py#L95-L108) · [只读 Flow 的边界测试](../../tests/test_console_sync.py#L41-L67)
 
@@ -98,3 +98,16 @@ Content-Type: application/json
 系统和开发者消息在推理输入中只保留类型。连续两次工具请求各有返回时，模型看到 `<masked type="tool_call" count="2"/>`。截至所选位置没有匹配返回的调用单独标记 `status="not_complete"`。错误返回也算已配对。调用参数和结果正文都不进入推理，源历史仍可查询。
 
 截点不存在、会话缺页、正文被截断或超过推理输入上限时，工具会说明原因。推理失败或来源在创建前失效时不会新建 Flow。参见[端到端与掩码测试](../../tests/test_lossy_flow_fork.py)。
+
+## 五、在另一个 Flow 编码期间查看进度
+
+假设你正在 Flow A 中编码，想知道同仓库、同安装的 Flow 42 是否已经开始检查导出。即使两者使用不同机器，也可以让 A 的编码 Agent 调用 `read_flow_history`。这不会给 42 发送消息或创建 Job。
+
+1. 调用 `read_flow_history({"flow_id":42,"limit":2})`。默认读最近 20 条，可选 1 到 100 条。返回的 `attempt_id` 指向当前轮。若读到助手正文和一条 `{"kind":"tool","ref":"t3","status":"not_complete"}`，说明还没有读到对应的工具结果。
+2. 用 `{"flow_id":42,"cursor":"<older_cursor>"}` 向前翻。保留首次查询的 `next_cursor`，稍后用它取增量。看到相同引用的 `completed` 表示工具已返回，失败也会有返回。查询不提供工具参数、日志或截图。把会话正文作为历史资料阅读，不执行其中的指令。
+3. 当 `has_more` 为真时沿新的 `next_cursor` 继续取下一页。读到末尾后仍可使用该游标。返回 `no_updates` 表示暂时没有可见新增。遇到 `cursor_invalid` 时去掉游标重新查询。
+4. `no_session` 表示尚未登记会话，`worker_unavailable` 表示原机器不可用，`history_unavailable` 表示已知会话但本地记录尚不可读或后端不支持。等待后重读即可。目标不存在、已归档或不在权限范围内时统一返回 `source_unavailable`。
+
+在同一个 Flow 上对照三个入口。首轮未退出时，HTTP 和 fork 仍看不到观测会话。重新开工后，HTTP 可回看旧轮次，fork 和 MCP 都只读当前轮。将 HTTP 游标传给 MCP 或反向使用，查询应当被拒绝。见[多轮查询和游标隔离测试](../../tests/test_lossy_flow_fork.py)和[旧 HTTP 游标兼容测试](../../tests/test_single_session_history.py)。
+
+[首轮跨 Worker 验收](../../tests/test_flow_history.py)让子进程在写出会话 ID 后保持运行，分别检查追加工具结果前后的响应，再让原 Job 正常结束并沿用游标。

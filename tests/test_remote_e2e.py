@@ -37,11 +37,13 @@ from tests.github import RecordingGitHub, record_open_pull_request
 from tests.test_vcs import _git, _git_fixture
 from tests.test_worker_executor import RecordingAgent
 from tests.test_workspace_dispatch import wait_until
-from tests.worker_fixtures import StubInference, run_worker, serve_socket, worker_settings
+from tests.worker_fixtures import StubInference, call_mcp, run_worker, serve_socket, worker_settings
 
 
 @pytest.fixture
-def remote_flow(store, tmp_path, monkeypatch, recording_resources, server_runtime, request, coding_seed, fast_server_poll):
+def remote_flow(
+    store, tmp_path, monkeypatch, recording_resources, server_runtime, request, coding_seed, fast_server_poll, offline_gh,
+):
     """Use the normal coordinator/executor; only GitHub and the coding agent are scripted."""
     flow = required(ControlService(database=store.database).create_flow("owner/repo", 8, 42, base_branch="trunk"))
     github = RecordingGitHub()
@@ -159,12 +161,8 @@ async def test_mcp_create_flow_discovers_model_on_the_calling_connection(store, 
     monkeypatch.setattr(agent, "start", expose_endpoint)
     async with remote_connection(server, worker), httpx.AsyncClient(trust_env=False) as client:
         context = await asyncio.wait_for(ready, 10)
-        response = await client.post(context.mcp_url, headers={
-            "Authorization": f"Bearer {context.mcp_token.get_secret_value()}",
-        }, json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
-            "name": "create_flow", "arguments": {"task_content": "Add tests", "model": model.id},
-        }})
-        created = store.flows.get_flow(response.json()["result"]["structuredContent"]["flow_id"])
+        result = await call_mcp(client, context, "create_flow", task_content="Add tests", model=model.id)
+        created = store.flows.get_flow(result["flow_id"])
         assert created.id != flow.id
         attempt = store.attempts.get_current_attempt(created)
         assert (attempt.coding_agent, attempt.coding_model) == ("codex", model.id)
@@ -369,12 +367,7 @@ async def test_control_gateway_and_worker_client_complete_one_remote_job(store, 
         assert (link / "SKILL.md").read_text() == original
         assert context.skill_dirs == (link.resolve(),)
         async with httpx.AsyncClient(trust_env=False) as client:
-            reply = await client.post(context.mcp_url, headers={
-                "Authorization": f"Bearer {context.mcp_token.get_secret_value()}",
-            }, json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
-                "name": "search_flows", "arguments": {"q": "issue:8"},
-            }})
-        page = reply.json()["result"]["structuredContent"]
+            page = await call_mcp(client, context, "search_flows", q="issue:8")
         assert [row["id"] for row in page["items"]] == [flow.id] and sum(page["counts"].values()) == 1
         return await start(task, cwd, context=context, **kwargs)
 
@@ -466,12 +459,7 @@ async def test_initial_yields_until_input_or_archive(store, remote_flow, monkeyp
 
     async def pause(context):
         async with httpx.AsyncClient(trust_env=False) as client:
-            response = await client.post(context.mcp_url, headers={
-                "Authorization": f"Bearer {context.mcp_token.get_secret_value()}",
-            }, json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
-                "name": "request_user_input", "arguments": {"message": "Waiting for verification"},
-            }})
-            assert "error" not in response.json() and not response.json()["result"].get("isError")
+            await call_mcp(client, context, "request_user_input", message="Waiting for verification")
         if next_action == "early_input":
             # A delegated result can arrive through the input queue before the worker's terminal.
             await submit_input()

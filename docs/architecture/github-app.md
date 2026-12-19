@@ -122,7 +122,7 @@ App 私钥和验签 secret 留在 control。首次派发与续签共用[同一�
 
 ## 合并指向工作分支的 PR
 
-[Worker MCP](../../app/worker/execution/mcp.py) 向首次编码和修订提供两个工具。[协议 v57](../../app/contracts/protocol/tools.py) 为查询和合并分别定义请求和响应。[Controller 路由](../../app/controler/workers/flow/routes.py) 复用当前编码分配、连接、租约和工作区校验。
+[Worker MCP](../../app/worker/execution/mcp.py) 向首次编码和修订提供两个工具。[协议 v58](../../app/contracts/protocol/tools.py) 为查询和合并分别定义请求和响应。[Controller 路由](../../app/controler/workers/flow/routes.py) 复用当前编码分配、连接、租约和工作区校验。
 
 [flow.get_flow_info](../../app/controler/workers/flow/info.py) 限定同仓同安装，返回指定 Flow 的工作分支和 PR。调用方缺少合并权限时仍可查询，`can_merge` 表示查询时的判断。查询不占用交付锁，完成任务后丢弃迟到的结果。
 
