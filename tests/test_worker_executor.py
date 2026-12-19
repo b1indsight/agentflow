@@ -19,6 +19,7 @@ from app.worker.execution.lifecycle import WorkerExecution
 from app.worker.state.execution import ExecutionState
 from app.worker.workspace.vcs import VcsOutcome, VcsVerificationError
 from app.worker.workspace.workspaces import RepositoryWorkspaces
+from tests.flow_fixtures import PNG_IMAGE
 from tests.test_vcs import _git, _git_fixture
 from tests.wire import assignment_args
 from tests.worker_storage import journal_json, manifest_json, prepare_workspace
@@ -158,6 +159,25 @@ async def test_successful_exit_with_invalid_turn_output_fails_verification(
     assert result.failure_stage == "result"
     assert result.failure_detail == "invalid coding output"
     assert "invalid coding output" in result.last_message
+
+
+async def test_pre_pr_reply_and_corrections_do_not_repeat_initial_input(tmp_path, initial_workspace, monkeypatch):
+    journal, pool = initial_workspace
+    task = journal.assignment.task
+    task.resume_session_id = "session-1"
+    task.task_content = "Use five"
+    task.images = [PNG_IMAGE]
+    agent = RecordingAgent()
+    resume = AsyncMock(wraps=agent.resume)
+    executor = WorkerExecutor(tmp_path, agent, worker_id="worker-1", state=journal, workspaces=pool)
+    monkeypatch.setattr(agent, "resume", resume)
+    await executor.execute(task, assignment_secret(), tool_caller=RecordingToolCaller())
+    assert not agent.started and len(agent.resumed) > 1
+    session, prompt = agent.resumed[0]
+    assert session == task.resume_session_id and prompt.endswith("# Current request\nUse five")
+    assert task.branch in prompt and "# VCS guidance" not in prompt and "# Task" not in prompt
+    assert resume.await_args_list[0].kwargs["context"].images == (PNG_IMAGE,)
+    assert all(not call.kwargs["context"].images for call in resume.await_args_list[1:])
 
 
 async def test_selected_agent_usage_failure_preserves_coding_result(tmp_path, initial_workspace, monkeypatch):

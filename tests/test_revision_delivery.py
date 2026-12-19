@@ -870,4 +870,5 @@ async def test_review_question_keeps_its_feedback_versions_after_user_reply(revi
     continued = await subject.prepare(replacement)
     assert continued.purpose == task.purpose
     assert continued.resume_session_id == task.resume_session_id
-    assert "Use five" in continued.task_content
+    assert continued.task_content.endswith("# Current request\nUse five")
+    assert "# Original task" not in continued.task_content

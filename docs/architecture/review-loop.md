@@ -68,7 +68,7 @@ Judge 交回的结构化判定 [`TriageVerdict`](../../app/domain/models.py) 包
 
 时间边界也适用于同一线程的旁证。冻结时知道评论 500，随后在 GitHub 读线程时看到 499、500、501。如果 501 在截止时间之后发布，上下文可以把 499 作为背景，保留 500 作为本轮输入，却不能绕过截止时间把 501 塞回背景。否则 Judge 会看见 worker 无权消费的意见。[截止时间用例](../../tests/test_review_context.py#L318-L336)分别断言 `feedback` 和 `discussions` 的 ID，检查的正是这个区别。
 
-控制端将原任务、上次摘要、评审快照、反馈版本与本轮要求渲染为 `task_content` 文本。worker 从任务的 `purpose`、`pr_number`、`resume_session_id` 和目标分支确定执行方式。批次所有权和可消费版本由 control 按 job 保存。[提示词构建](../../app/contracts/turn_content.py) · [派发](../../app/controler/workflow/revisions.py)
+自动评审派发时，控制端将原任务、上次摘要、评审快照、反馈版本与本轮要求渲染为 `task_content` 文本。用户在控制台继续原会话时，只追加本轮要求和本轮图片。回复评审中的提问会保留反馈版本和快照，失败重试仍可恢复已派发的任务。worker 从任务的 `purpose`、`pr_number`、`resume_session_id` 和目标分支确定执行方式。批次所有权和可消费版本由 control 按 job 保存。[提示词构建](../../app/contracts/turn_content.py) · [派发](../../app/controler/workflow/revisions.py)
 
 ## B.3 判定与反馈消费
 

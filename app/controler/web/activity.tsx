@@ -524,6 +524,15 @@ function PromptSection({
   );
 }
 
+/** Resolve composer references only within the Flow that owns the message. */
+export function inputImageMarkdown(text: string, flowId: number) {
+  return text.replace(
+    /^image:([a-f0-9]{64})$/gm,
+    (_, digest) =>
+      `![输入图片](${location.origin}/api/flows/${flowId}/input-images/${digest})`,
+  );
+}
+
 /** Assemble pages before rendering Markdown; transport offsets count Unicode code points. */
 function MessageBody({
   entry,
@@ -584,8 +593,15 @@ function MessageBody({
   );
   // Codex history can prepend one image wrapper per attachment to the prompt.
   const imagePrefix =
-    /^(?:<image name=\[Image #\d+\] path="[^"\n]*">\s*\[image\]\s*<\/image>\s*)+/;
-  const attachments = workerPrompt ? (imagePrefix.exec(body)?.[0] ?? "") : "";
+    /^(?:<image name=\[Image #\d+\] path="[^"\n]*">\s*(?:\[image\]|!\[输入图片\]\(\/api\/files\/[^)\n]+\))\s*<\/image>\s*)+/;
+  let attachments = workerPrompt ? (imagePrefix.exec(body)?.[0] ?? "") : "";
+  if (workerPrompt || entry.source === "agent_task") {
+    const original = body.slice(attachments.length);
+    const content = inputImageMarkdown(original, flowId);
+    // Composer references already provide the original images, even after the CLI deletes its files.
+    if (content !== original) attachments = "";
+    body = attachments + content;
+  }
   const prompt = workerPrompt ? body.slice(attachments.length) : "";
   const start = "<agentflow_context>\n<![CDATA[\n";
   const end = "\n]]>\n</agentflow_context>";

@@ -321,10 +321,8 @@ class ControlService:
             batch = reviews.create_batch(flow, trigger=prior.trigger, feedback=prior.feedback)
             if prior.context:
                 reviews.freeze_context(batch, prior.context.model_copy(update={"batch_id": batch.id}))
+            # The session already received the paused instruction and any images it referenced.
             payload.update(pr_number=delivery.required_pr_number, purpose=paused.coding_purpose)
-            payload["instruction"] = "\n\n".join(filter(None, [
-                (paused.payload or {}).get("instruction"), payload["instruction"],
-            ]))
             reviews.advance(batch.id, job)
         elif delivery.pr_number is None:
             text = payload["instruction"]

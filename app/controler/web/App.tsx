@@ -49,6 +49,7 @@ import {
   conversationProvenanceRange,
   conversationRecordKey,
   conversationRowKey,
+  inputImageMarkdown,
   OpenWorkerFile,
   sameActivityGroup,
 } from "./activity";
@@ -1225,7 +1226,10 @@ function DetailPanel({
                                   }
                                 >
                                   <ActivityMarkdown
-                                    text={freshFlow.task_content}
+                                    text={inputImageMarkdown(
+                                      freshFlow.task_content,
+                                      freshFlow.id,
+                                    )}
                                     url={null}
                                   />
                                 </OpenWorkerFile>

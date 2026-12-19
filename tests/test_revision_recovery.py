@@ -14,6 +14,7 @@ import pytest
 from psycopg.types.json import Jsonb
 
 from app import github as gh
+from app.contracts.input_images import image_ref
 from app.contracts.protocol.execution import CodingTask, Succeeded, terminal_digest
 from app.contracts.receipts import decode_result_inbox
 from app.contracts.result_models import EffectState, ResultPending
@@ -22,7 +23,8 @@ from app.controler.workflow.lifecycle import prove_reopen
 from app.controler.workflow.revisions import verify_revision_result
 from app.domain import models
 from app.domain.review_models import FeedbackUpdate
-from tests.flow_fixtures import sql_exec, sql_one
+from app.persistence.activity import AgentInputStore
+from tests.flow_fixtures import PNG_IMAGE, sql_exec, sql_one
 from tests.github import RecordingGitHub, record_call
 from tests.review_memory import judge_decision
 from tests.test_coordinator import apply_result, coordinator
@@ -664,6 +666,19 @@ async def test_durable_result_readers_reject_corrupt_evidence_without_rewriting(
 def browser_recovery(completed_open_initial):
     flow, subject, github, _, _ = completed_open_initial
     return flow, subject, github
+
+
+@pytest.mark.parametrize("prepared_initial", ["Original requirements\n\n" + image_ref(PNG_IMAGE)], indirect=True)
+async def test_console_continuation_only_sends_current_input(store, service, browser_recovery, monkeypatch):
+    flow, subject, _ = browser_recovery
+    AgentInputStore(store.database).save_images(flow.id, [PNG_IMAGE])
+    monkeypatch.setattr(subject.reads, "task_content", AsyncMock(side_effect=AssertionError("unexpected task read")))
+    service.append_agent_task(flow.id, "Only this follow-up", str(uuid4()))
+    task = await subject.prepare(store.assignments.assign_job("worker-a", "next", "epoch"))
+    assert task.resume_session_id == "initial-session"
+    assert task.task_content.endswith("# Current request\nOnly this follow-up")
+    assert "# Original task" not in task.task_content and "Original requirements" not in task.task_content
+    assert image_ref(PNG_IMAGE) not in task.task_content and not task.images
 
 
 async def test_retry_delivers_owner_input_that_failed_before_agent_invocation(

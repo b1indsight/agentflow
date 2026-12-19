@@ -4112,6 +4112,54 @@ test("Codex environment status expands into fields", async ({ page, ui }) => {
   await expect(row.getByText("unrestricted")).toBeVisible();
 });
 
+for (const width of [1440, 390]) {
+  test(`uploaded images render once inside the task and current request at ${width}`, async ({
+    page,
+    ui,
+  }) => {
+    await page.setViewportSize({ width, height: 900 });
+    const digest = "a".repeat(64);
+    const path = `/api/flows/42/input-images/${digest}`;
+    const wrapper =
+      '<image name=[Image #1] path="/work/input.png">\n[image]\n</image>\n';
+    const task = `${wrapper}# VCS guidance\n保留已有工作。\n\n# Task\n检查图片\n\nimage:${digest}`;
+    const reply = `${wrapper}<agentflow_context>\n<![CDATA[\n继续工作\n]]>\n</agentflow_context>\n\n# Current request\nimage:${digest}`;
+    await mockActivity(page, [
+      workerMsg("task-image", task, { author: "user" }),
+      workerMsg("reply-image", reply, { author: "user" }),
+      workerMsg("after-image", "后续消息"),
+    ]);
+    await page.route(`**${path}`, (route) =>
+      route.fulfill({
+        body: Buffer.from(
+          "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAAD0lEQVR4nGP4X+Uupe8AAAprAkohTMgDAAAAAElFTkSuQmCC",
+          "base64",
+        ),
+        contentType: "image/png",
+      }),
+    );
+    await page.goto("/#flow/42/conversation");
+    for (const [key, toggle] of [
+      ["task-image", "Task"],
+      ["reply-image", "修订上下文"],
+    ]) {
+      const row = ui.article(key);
+      await within(row).button(toggle).press("Enter");
+      const image = within(row).img("输入图片");
+      await expect(image).toHaveCount(1);
+      await expect
+        .poll(() =>
+          image.evaluate((img) => (img as HTMLImageElement).naturalWidth),
+        )
+        .toBe(2);
+      await expect(row).not.toContainText("[image]");
+      await expect(row).not.toContainText(digest);
+    }
+    await expect(ui.article("after-image")).toContainText("后续消息");
+    await stillShot(page, `input-images-${width}`);
+  });
+}
+
 for (const order of ["guidance first", "task first"] as const) {
   test(`initial worker prompt folds VCS guidance before Task independently (${order})`, async ({
     page,
@@ -4180,10 +4228,10 @@ test("paged revision context folds the current request with its history", async 
 }) => {
   const file = `/api/files/${"a".repeat(32)}`;
   // Codex places attachment wrappers before the context marker in image revisions.
-  const attachments = [1, 2]
+  const attachments = [`![输入图片](${file}#name=input.png)`, "[image]"]
     .map(
-      (n) =>
-        `<image name=[Image #${n}] path="/tmp/image ${n}.png">\n[image]\n</image>\n`,
+      (image, i) =>
+        `<image name=[Image #${i + 1}] path="/tmp/image ${i + 1}.png">\n${image}\n</image>\n`,
     )
     .join("");
   const prefix = `${attachments}<agentflow_context>\n<![CDATA[\n# Previous summary\n说明评论路由。\n\n![上轮截图](${file}#name=preview.png)\n]]>\n</agentflow_`;
@@ -4224,6 +4272,7 @@ test("paged revision context folds the current request with its history", async 
   await within(row).button("修订上下文").focus();
   await page.keyboard.press("Enter");
   await expect(context).toBeVisible();
+  await expect(within(row).img("输入图片")).toBeVisible();
   await expect
     .poll(() =>
       within(row)

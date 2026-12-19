@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import os
+import re
 from collections.abc import Callable
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -51,38 +52,53 @@ _NON_TEXT_BLOCK_PLACEHOLDERS = {
 }
 
 
-def _png_url(block: object) -> str:
+_IMAGE_HEADERS = tuple(f"data:image/{kind};base64," for kind in ("png", "jpeg", "webp"))
+
+
+def _image_url(block: object) -> str:
     if isinstance(block, dict) and block.get("type") == "input_image":
         url = block.get("image_url")
-        if isinstance(url, str) and url.startswith("data:image/png;base64,"):
+        if isinstance(url, str) and url.startswith(_IMAGE_HEADERS):
             return url
     return ""
 
 
 def _large_record(raw: bytes) -> dict:
-    """Discount only structured screenshot data when applying the ordinary record limit."""
+    """Discount only image data in native attachment fields, including duplicate user events."""
     try:
-        return _project_large_record(raw, "compacted")
+        return _project_large_record(raw, checkpoint=True)
     except ConversationFailure as exc:
-        if exc.code != "history_limit" or b"data:image/png;base64," not in raw:
+        if exc.code != "history_limit" or b"data:image/" not in raw:
             raise
-    row = _project_large_record(raw, "response_item")
-    blocks = row.get("payload", {}).get("output")
-    if (row.get("payload", {}).get("type") in ("function_call_output", "custom_tool_call_output")
-            and isinstance(blocks, list) and len(raw) - sum(len(_png_url(b)) for b in blocks) <= MAX_LINE):
-        return row
+    row = _project_large_record(raw, checkpoint=False)
+    payload = row.get("payload", {})
+    kind = payload.get("type")
+    if row["type"] == "event_msg" and kind == "user_message":
+        # Only response_item is displayed. The event contains another copy of the same images.
+        images = payload.get("images", [])
+        if isinstance(images, list) and len(raw) - sum(map(len, images)) <= MAX_LINE:
+            return {"type": "event_msg"}
+    elif row["type"] == "response_item":
+        if kind == "message" and payload.get("role") == "user":
+            blocks = payload.get("content")
+        elif kind in ("function_call_output", "custom_tool_call_output"):
+            blocks = payload.get("output")
+        else:
+            raise ConversationFailure("history_limit")
+        if isinstance(blocks, list) and len(raw) - sum(len(_image_url(b)) for b in blocks) <= MAX_LINE:
+            return row
     raise ConversationFailure("history_limit")
 
 
-def _save_png(directory: Path, url: str, selected: set[Path]) -> Path | None:
+def _save_image(directory: Path, url: str, selected: set[Path]) -> Path | None:
     """Publish complete files once: repeated and concurrent reads must preserve the registered inode."""
-    if len(url) > len("data:image/png;base64,") + MAX_FILE_BASE64:
+    if len(url) > len("data:image/jpeg;base64,") + MAX_FILE_BASE64:
         return None
     try:
-        _, data = decode_image(url)
+        kind, data = decode_image(url)
         if len(data) > MAX_FILE_BYTES:
             return None
-        path = directory / (hashlib.sha256(data).hexdigest() + ".png")
+        path = directory / (hashlib.sha256(data).hexdigest() + f".{kind}")
         if path in selected:
             return path
         if len(selected) >= MAX_LOCAL_FILES:
@@ -103,13 +119,16 @@ def _save_png(directory: Path, url: str, selected: set[Path]) -> Path | None:
         return None  # Preserve the image placeholder and the rest of the conversation.
 
 
-def _project_large_record(raw: bytes, expected: str) -> dict:
+def _project_large_record(raw: bytes, *, checkpoint: bool) -> dict:
     """Project only display fields from an oversized row, regardless of key order."""
     payload_fields: dict = {
         "compaction_response_id": None, "latest_token_usage_record": {
             "response_id": None, "usage": {"input_tokens": None, "output_tokens": None, "total_tokens": None},
         },
-    } if expected == "compacted" else dict.fromkeys(("type", "phase", "channel", "id", "call_id", "output"))
+    } if checkpoint else dict.fromkeys((
+        "type", "role", "phase", "channel", "id", "call_id", "output", "content", "images",
+    ))
+    types = {"compacted"} if checkpoint else {"response_item", "event_msg"}
     fields = {"type": None, "timestamp": None, "payload": payload_fields}
     block_fields = dict.fromkeys(("type", "text", "image_url"))
     stream = io.BytesIO(raw)
@@ -123,16 +142,22 @@ def _project_large_record(raw: bytes, expected: str) -> dict:
             token, _ = next(events)
             depth += (token in ("start_map", "start_array")) - (token in ("end_map", "end_array"))
 
-    def read_blocks() -> list:
+    def read_blocks(key: str) -> list:
         blocks: list = []
         image_chars = 0
-        for kind, _ in events:
+        for kind, value in events:
             if kind == "end_array":
                 break
-            if kind == "start_map":
+            if key == "images":
+                if kind == "string" and value.startswith(_IMAGE_HEADERS):
+                    image_chars += len(value)
+                    blocks.append(value)
+                else:
+                    skip(kind)
+            elif kind == "start_map":
                 block: dict = {}
                 read_fields(block_fields, block)
-                image_chars += len(_png_url(block))
+                image_chars += len(_image_url(block))
                 blocks.append(block)
             else:
                 skip(kind)
@@ -148,11 +173,11 @@ def _project_large_record(raw: bytes, expected: str) -> dict:
             if event == "end_map":
                 return
             kind, value = next(events)
-            if result is row and key == "type" and (kind != "string" or value != expected):
+            if result is row and key == "type" and (kind != "string" or value not in types):
                 raise ConversationFailure("history_limit")
             if key in allowed:
-                if allowed is payload_fields and key == "output" and kind == "start_array":
-                    result[key] = read_blocks()
+                if allowed is payload_fields and key in ("output", "content", "images") and kind == "start_array":
+                    result[key] = read_blocks(key)
                     continue
                 if kind == "start_map" and isinstance(allowed[key], dict):
                     child: dict = {}
@@ -171,7 +196,7 @@ def _project_large_record(raw: bytes, expected: str) -> dict:
             raise ValueError("trailing checkpoint data")
     except (ijson.JSONError, StopIteration, ValueError):
         raise ConversationFailure("history_unreadable" if row.get("type") == "compacted" else "history_limit") from None
-    if row.get("type") != expected:
+    if row.get("type") not in types:
         raise ConversationFailure("history_limit")
     return row
 
@@ -379,7 +404,7 @@ class CodexHistory:
         preview = file.readline(limit + 1)
         return len(preview) > limit or preview.endswith(b"\n")
 
-    def _tool_blocks(self, blocks: list, redact: Callable[[str], str]) -> tuple[str, bool, dict[tuple[int, int], Path]]:
+    def _image_blocks(self, blocks: list, redact: Callable[[str], str]) -> tuple[str, bool, dict[tuple[int, int], Path]]:
         """Render text between screenshots normally; record spans only for files we wrote."""
         parts: list[str] = []
         spans: dict[tuple[int, int], Path] = {}
@@ -387,8 +412,8 @@ class CodexHistory:
         start = position = 0
         unsupported = False
         for i, block in enumerate(blocks):
-            if (self.history_files is None or not (url := _png_url(block))
-                    or (path := _save_png(self.history_files, url, selected)) is None):
+            if (self.history_files is None or not (url := _image_url(block))
+                    or (path := _save_image(self.history_files, url, selected)) is None):
                 continue
             selected.add(path)
             if start < i:
@@ -468,7 +493,17 @@ class CodexHistory:
                 if not isinstance(blocks, list):
                     raise TypeError("non-list content blocks")
                 body, unsupported = _content_blocks(blocks)
-                data.update(role=role, kind="message", content=ConversationContent(text=text(body)))
+                # Composer references resolve to the original uploads on the controller.
+                # Native messages without them can still use the Worker's file channel.
+                if (role == "user" and any(_image_url(b) for b in blocks)
+                        and not re.search(r"^image:[a-f0-9]{64}$", body, re.MULTILINE)):
+                    body, unsupported, files = self._image_blocks(blocks, text)
+                    if files:
+                        data.update(role=role, kind="message", content=ConversationContent(text=body))
+                        return LocalFileItem.model_validate({**data, "file_spans": files}), unsupported
+                else:
+                    body = text(body)
+                data.update(role=role, kind="message", content=ConversationContent(text=body))
         elif kind == "agent_message":
             blocks = payload.get("content", [])
             if not isinstance(blocks, list):
@@ -491,7 +526,7 @@ class CodexHistory:
             output = payload["output"]
             spans: dict[tuple[int, int], Path] = {}
             if isinstance(output, list):
-                output, unsupported, spans = self._tool_blocks(output, text)
+                output, unsupported, spans = self._image_blocks(output, text)
             else:
                 output = text(output)
             data.update(role="tool", kind="tool_result", call_id=_call_id(payload),
