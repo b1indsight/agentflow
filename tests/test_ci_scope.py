@@ -13,6 +13,8 @@ from tests.test_vcs import _git, _git_fixture
 @pytest.mark.parametrize(("paths", "expected"), [
     (["app/worker/workspace/workspace_diff.py", "tests/test_worker_workspaces.py"], "backend"),
     (["app/controler/web/App.tsx", "app/controler/web/a\nb.css"], "frontend"),
+    (["app/controler/web/generate.py"], ""),
+    (["app/controler/web/lib/types.pyi", "app/controler/web/App.tsx"], ""),
     (["app/worker/runtime.py", "app/controler/web/App.tsx"], ""),
     (["app/contracts/console.py"], ""),
     (["app/controler/http/console.py"], ""),
