@@ -104,7 +104,9 @@ Amp 新采集的条目用工具调用 ID 区分调用与结果，普通文本的
 
 ## 错误与边界
 
-单条未知消息会显示为系统消息 `[masked]`，混合内容中的未知块只替换该块。页面仍为 `available`，可以继续翻页和从历史创建 Flow。占位符不包含原始类型或正文，不能代替用户要求。旧版 Worker 可能把含占位符的页面标为 `unsupported`，从历史创建 Flow 时仍会使用其中的可读消息。损坏的 JSON、身份不匹配和读取超限仍按原有错误处理。[历史分页测试](../../tests/test_conversation_history.py) · [从历史创建 Flow](../../tests/test_lossy_flow_fork.py)
+单条未知消息会显示为系统消息 `[masked]`，混合内容中的未知块只替换该块。页面仍为 `available`，可以继续翻页和从历史创建 Flow。占位符不包含原始类型或正文，不能代替用户要求。损坏的 JSON、身份不匹配和读取超限仍按原有错误处理。[历史分页测试](../../tests/test_conversation_history.py)
+
+旧版 [Amp 历史缓存](../../app/worker/agents/amp/history.py)可能保留 `unsupported=true` 标记。Worker 升级后读取这些缓存时，仍可能将含有可读消息的页面标为 `unsupported`。此时 [fork_flow](../../tests/test_lossy_flow_fork.py) 会继续使用可读消息。如果该页的 `items` 为空，则返回 `history_unavailable`。
 
 看到空 `items` 时，先读同一响应的状态。有 Flow 但无执行绑定或无会话 ID，首次请求返回 200、`unavailable_reason: no_worker` 或 `no_session`。查到了会话但找不到源记录会标 `sessions[].status: not_found`；`unsupported` 表示当前后端无法提供可用的会话格式。旧会话的 Worker 不可用且后面还有会话，则返回 `worker_unavailable` 的空页并允许继续；最后一个会话的 Worker 不可用才返回 HTTP 503。`reached_end` 不能单独证明整段历史完整。[空页与归属处理](../../app/controler/workers/conversation.py#L87-L127) · [旧会话缺失/离线测试](../../tests/test_single_session_history.py#L82-L105)
 

@@ -167,8 +167,8 @@ class HistoryWindows:
         cursor = None
         while True:
             page = await self.read(cursor)
-            # Older workers marked the whole page unsupported even when they supplied
-            # readable messages and placeholders. A backend with no history still fails.
+            # Old Amp checkpoints can retain unsupported=True after a Worker upgrade.
+            # Forks can still use the saved items. An empty unsupported page must fail.
             if page.status != "available" and not (page.status == "unsupported" and page.items):
                 raise ConversationFailure("history_unavailable")
             for item in page.items:
