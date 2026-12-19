@@ -2,11 +2,11 @@
 
 同一仓库、同一安装下，Flow A 的编码 Agent 可以按需读取 Flow B **当前 Attempt 已经写入的公开对话和工具状态**。即使两台 Worker 不共享文件系统，B 也无需接收新指令、重新运行或等待首轮退出。查询只反映读到的记录，不能证明进程仍存活或工具执行成功。
 
-不增加普通消息、收件箱、命名空间、UUID 迁移、实时插入指令或订阅。控制台、`fork_flow` 和后续编码仍使用原来的正式会话。
+HTTP 会话查询、`fork_flow` 和 `read_flow_history` 统一由 `HistoryWindows` 负责 Worker 会话分页。只有 `read_flow_history` 可以读取首轮运行中的观测会话。控制台、`fork_flow` 和后续编码仍使用正式会话。不增加普通消息、收件箱、命名空间、UUID 迁移、实时插入指令或订阅。
 
-## 验收示例（拟议，尚未执行）
+## 验收示例
 
-在隔离环境运行两个 Worker，各有独立的工作区和 `CODEX_HOME`。A 和 B（示例 ID 42）各有一个正在执行的编码 Job。B 是首次编码，当前 Attempt 7 没有正式会话。现有 [Codex 驱动](../../app/worker/agents/codex/__init__.py#L216-L230)等进程退出才解析会话 ID，[单轮历史读取](../../app/controler/workers/conversation.py#L106-L129)此时找不到它。
+在隔离环境运行两个 Worker，各有独立的工作区和 `CODEX_HOME`。A 和 B（示例 ID 42）各有一个正在执行的编码 Job。B 是首次编码，当前 Attempt 7 没有正式会话。此时[按正式会话读取](../../app/controler/workers/conversation.py)仍找不到它。
 
 1. B 的可控 Codex 子进程先等待。观察到 `server.execution_started` 已在启动前发出。此时 A 查询得到 `no_session`。
 2. 让子进程分两次向 stdout 写出同一行 `{"type":"thread.started","thread_id":"019eac3b-a60c-7a93-a442-3718f660fc8c"}` 和换行并刷新。在 B 本机写入匹配的 rollout 元数据、用户消息「检查导出」、助手消息「正在检查表头」和一个工具调用，保持进程等待。**以下查询必须在解除等待前返回**。
@@ -16,7 +16,7 @@
 page = (await mcp.call_tool("read_flow_history", {"flow_id": 42, "limit": 2})).structuredContent
 # {"status":"ok","attempt_id":7,"items":[
 #   {"kind":"message","role":"assistant","text":"正在检查表头","truncated":false},
-#   {"kind":"tool","ref":"t1","status":"not_complete"}],
+#   {"kind":"tool","ref":"t3","status":"not_complete"}],
 #  "older_cursor":"C1","next_cursor":"C2","has_more":false}
 
 older = (await mcp.call_tool("read_flow_history", {"flow_id": 42, "cursor": page["older_cursor"]})).structuredContent
@@ -28,7 +28,7 @@ idle = (await mcp.call_tool("read_flow_history", poll)).structuredContent
 
 # B appends the matching result and another assistant message, then waits again.
 delta = (await mcp.call_tool("read_flow_history", poll)).structuredContent
-# items = [{"kind":"tool","ref":"t1","status":"completed"},
+# items = [{"kind":"tool","ref":"t3","status":"completed"},
 #          {"kind":"message","role":"assistant","text":"表头已核对","truncated":false}]
 # next_cursor = "C3", has_more = false
 ```
@@ -48,6 +48,16 @@ delta = (await mcp.call_tool("read_flow_history", poll)).structuredContent
 | 跨仓库、跨安装、仅历史、归档、执行绑定已释放、目标不存在 | 统一返回 `source_unavailable`，不暴露目标是否存在，不发历史请求。 |
 | 读取期间 A 的分配失效、B 换轮或释放，或重用其他会话的游标 | 丢弃在途内容。授权失效拒绝访问，已换来源的游标返回 `cursor_invalid`，不得跳到新会话。 |
 
+### 三个入口读取同一段历史
+
+让 B 的两次正式 Attempt 分属不同 Worker。旧会话只有一条消息，当前会话依次写入用户消息、工具调用、对应结果和助手消息。让调用和结果分属两个 Worker 响应页。用同一批记录检查三个入口，工具引用只要求前后匹配。
+
+| 入口与操作 | 预期结果 |
+| --- | --- |
+| [HTTP 会话查询](../../tests/test_single_session_history.py) 用重构前签发的第一页游标继续读取，再在末尾追加消息 | 先前的旧会话不会重复，后续页从当前会话所属 Worker 读取。末尾游标只读到新增消息。旧 Worker 离线仍可跨过缺口，新 Worker 离线仍报告不可用。 |
+| [fork 历史选择](../../tests/test_lossy_flow_fork.py) 分别截到调用和末尾助手消息 | 前一个截点中调用仍未完成，后一个截点中已配对。保留原有 XML 掩码、聚合和重复命中候选。验收只检查选取结果，无需创建 Flow。 |
+| [跨 Flow 查询](../../tests/test_flow_history.py) 在结果写入前取最近一条，回看后用原游标续读 | 先看到匿名调用，回看只得到当前会话的用户消息。追加结果后，续读更新同一引用并返回助手消息，无原始工具内容。HTTP 和 MCP 互换游标时，各入口按原有参数或游标校验拒绝读取。 |
+
 ## 跨模块契约与取舍
 
 ### 会话发现只提供读取线索
@@ -61,12 +71,26 @@ delta = (await mcp.call_tool("read_flow_history", poll)).structuredContent
 
 直接提前写 `Attempt.codex_session_id` 会影响[任务续跑](../../app/controler/workflow/attempts.py#L196)和[阻塞后的输入派发](../../app/controler/workflow/service.py#L290-L307)。单独增加一个可空字段的代价是一次增量迁移，收益是[是否可能已执行](../../app/domain/recovery_policy.py#L41-L50)、恢复和重试判断完全无需读取这个字段。把会话 ID 塞进启动通知则必须延后启动确认，失去启动前的保护。
 
+### HistoryWindows 统一处理 Worker 会话分页
+
+将 `HistoryWindows` 从 `workers/flow/history.py` 移到会话服务同级的 `app/controler/workers/history.py`，由 [ConversationService](../../app/controler/workers/conversation.py) 持有。三个入口共用同一条 Worker 单页查询路径，统一构造查询、检查游标是否推进、处理页尾和跨页续读。移除各入口独立请求下一页和推进原生游标的代码。保留 [ConversationBroker](../../app/controler/workers/conversation.py#L33-L74) 对连接、请求关联、会话身份和响应大小的校验。
+
+| 调用方保留的职责 | 交给 HistoryWindows 的职责 |
+| --- | --- |
+| 会话服务解析执行绑定、正式会话及原 Worker，保留 HTTP 返回结构 | 解析和生成兼容现有格式的 HTTP 游标，按会话顺序翻页，保留历史缺口和末尾续读位置。 |
+| [fork](../../app/controler/workers/flow/fork_history.py) 选择截点、生成候选、组织 XML、聚合并交给摘要流程 | 在选定的正式会话中逐页提供条目。与 MCP 共用公开正文筛选及跨页工具配对，按原顺序交付调用和结果，由 fork 决定在哪个截点确认完成。 |
+| [Flow 工具服务](../../app/controler/workers/flow/service.py) 负责鉴权、确定当前来源，提供重新校验的方法 | 管理 MCP 游标、最近页、回看和增量读取。每次等待 Worker 后调用来源复核，再交付公开条目或不可用状态。匿名配对和游标隔离到相应查询，不能在调用方之间共享进度。 |
+
+保留两种外部游标。HTTP 客户端和控制台同步要能沿用已保存的跨会话位置，MCP 则必须隐藏底层位置并绑定调用方。把这两种游标合并会破坏旧检查点或放宽读取范围。继续让各入口分别翻页，则每处都得处理空页、游标停滞和末尾追加。
+
+[ActivityStore.page()](../../app/persistence/activity.py#L288-L350) 继续按数据库快照分页，包含 GitHub 活动和历史版本。它的排序键和可见范围与 Worker 文件位置不同。控制台同步通过会话服务复用上述分页，浏览已入库的活动无需连接 Worker。
+
 ### MCP 只返回经过筛选的单轮历史
 
 - `read_flow_history(flow_id: int, limit: int = 20, cursor: str | None = None)` 接受正整数 Flow ID 和 1–100 条的上限。新增独立查询 `flow.read_flow_history`，Worker 附带调用方 `ExecutionIdentity`。返回有类型的页或固定错误码。与 `fork_flow` 对同一组编码调用方开放，不占用完成工具，不接受目标 Worker、路径、会话 ID 或指定旧 Attempt。
 - 复用 [fork 的调用方和目标校验](../../app/controler/workers/flow/service.py#L74-L120)。在读前、跨页和返回前核验调用方仍有活动的 code 分配和当前连接，目标仍属同一仓库和安装，当前 Attempt、执行绑定、原 Worker、会话及代次一致。网络等待不持数据库锁。同一会话由观测值转为正式值不算换源。
-- 扩展 [ConversationService 的单 Attempt 读取](../../app/controler/workers/conversation.py#L106-L129)，沿用 [ConversationBroker](../../app/controler/workers/conversation.py#L34-L74) 的关联、页校验和原 Worker 路由。通过 `worker.history` 增加默认关闭的 `read_only` 选项。此模式仅查本地已有记录，保留凭据脱敏，跳过截图落盘、[文件链接登记](../../app/worker/runtime.py#L370-L397)和需要导出回填的旧历史。找不到可读记录就报告不可用。沿用独立查询并发限制与超时，取消时释放等待资源。
-- Controller 与 fork 共享[按角色筛选和工具配对规则](../../app/controler/workers/flow/fork_history.py#L35-L78)。只输出已脱敏的 user、assistant 消息正文及截断标志。工具仅输出本次读取范围内的匿名引用和状态，`not_complete` 表示尚未见匹配结果，`completed` 只表示已见结果。跨页结果可更新此前的引用。忽略系统、开发者、内部推理和未配对的原始结果。禁止透传 `HistoryItem`、工具名称、参数、原始 ID、输出、图片、文件能力或底层异常。历史文本作为引用数据处理。保留 fork 的截点、聚合及摘要语义。
+- 仅 MCP 只读查询开启 `worker.history` 的 `read_only` 选项。此模式仅查本地已有记录，保留凭据脱敏，跳过截图落盘、[文件链接登记](../../app/worker/runtime.py#L370-L397)和需要导出回填的旧历史。找不到可读记录就报告不可用。沿用独立查询并发限制与超时，取消时释放等待资源。
+- 只输出已脱敏的 user、assistant 消息正文及截断标志。工具仅输出本次读取范围内的匿名引用和状态，`not_complete` 表示尚未见匹配结果，`completed` 只表示已见结果。跨页结果可更新此前的引用。忽略系统、开发者、内部推理和未配对的原始结果。禁止透传 `HistoryItem`、工具名称、参数、原始 ID、输出、图片、文件能力或底层异常。历史文本作为引用数据处理。
 
 ### 最近一页、往前翻与向后续读
 
