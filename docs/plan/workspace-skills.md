@@ -89,3 +89,7 @@ Worker 每次查询远端 HEAD，命中该提交的完整快照就复用，否�
 [本地快照测试](../../tests/test_remote_e2e.py#L555-L615)覆盖了版本切换的边界。B 仍在下载时，初始化立即取得 A。B 发布后，即使下一次刷新失败，新任务也能取得 B，原任务仍读取 A。该行为已由 [SkillService.acquire](../../app/worker/workspace/skill.py#L237-L265) 实现，无需改动运行代码。
 
 [项目自有同名项](../feature-walkthroughs/workspace-skills.md#用工作区里的链接判断结果)仍由项目管理。本次保留指向个人目录的两个链接，它们不随共享快照更新。
+
+### 10. 本仓库移除个人 skill 链接（取代第 9 节末段）
+
+本仓库移除 `code-principles` 和 `plan-first-workflow` 两个个人软链接，并在根目录忽略 `/.agents/skills/`，防止本机链接再次提交。新任务从包含此变更的提交初始化时，这两项可以进入[可选 skill 列表](../../app/worker/workspace/skill.py#L492-L505)，选中后使用本机已同步的快照。其他项目的同名项处理规则不变。
