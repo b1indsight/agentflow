@@ -50,6 +50,7 @@ async def test_fork_from_mcp_preserves_checkout_and_creates_once(
                                                "name": "exec_command", "arguments": "private CSV command"}},
         {"type": "response_item", "payload": {"type": "function_call_output", "call_id": "c1",
                                                "output": "private CSV log"}},
+        {"type": "response_item", "payload": {"type": "future", "text": "private CSV"}},
         message("assistant", "Use UTF-8?"),
         message("user", requirements),
         message("user", "Compress it too."),
@@ -129,7 +130,8 @@ async def test_fork_from_mcp_preserves_checkout_and_creates_once(
         assert summary.state is JobState.DONE
         task = summary.inference.task
         history = ET.fromstring(task.messages[-1].content)
-        assert [node.text for node in history] == ["Export CSV and JSON.", None, "Use UTF-8?", requirements]
+        assert [node.text for node in history] == ["Export CSV and JSON.", None, None, "Use UTF-8?", requirements]
+        assert history[2].tag == "masked" and history[2].attrib == {"type": "system"}
         assert history[1].attrib == {"type": "tool_call", "count": "1"}
         assert "private" not in task.model_dump_json()
 
@@ -232,6 +234,23 @@ async def test_masks_respect_pairing_across_pages_and_inclusive_cutoff():
     # A result just beyond the default cutoff must not change the visible prefix.
     second.items = [record(6, "message", text="Waiting"), record(7, "tool_result", key="a", role="tool")]
     assert (await snapshot())[3].attrib == {**incomplete, "count": "2"}
+
+
+async def test_legacy_unknown_message_does_not_block_fork_or_hide_missing_history():
+    service = conversation()
+    service.broker.query.side_effect = [
+        HistoryPage(session_id=SESSION, status="unsupported", has_more=True,
+                    next_cursor=HistoryQuery(session_id=SESSION).cursor_at(1, "legacy"),
+                    items=[record(1, "message", role="system", text="[unsupported: private]")]),
+        HistoryPage(session_id=SESSION, items=[record(2, "message", role="user", text="Continue")]),
+        HistoryPage(session_id=SESSION, status="unsupported"),
+    ]
+    history = await select_history(service, ForkFlow(flow_id=42), attempt_id=1)
+    assert "private" not in history
+    mask, request = ET.fromstring(history)
+    assert mask.tag == "masked" and request.text == "Continue"
+    with pytest.raises(ConversationFailure, match="history_unavailable"):
+        await select_history(service, ForkFlow(flow_id=42), attempt_id=1)
 
 
 async def test_masked_or_missing_history_does_not_become_a_task():

@@ -39,6 +39,7 @@ from app.worker.agents.base import (
 )
 from app.worker.agents.cli_process import ProcessResult as AmpProcessResult
 from app.worker.agents.cli_process import run_cli_process
+from app.worker.agents.history_file import masked_message
 from app.worker.agents.model_catalog import read_model_catalog
 from app.worker.agents.permissions import FULL_ACCESS, PermissionProfile
 from app.worker.state.database import FileLinks
@@ -432,26 +433,23 @@ class AmpHistory:
         return True
 
     def _items(self, message: dict[str, Any], session_id: str,
-               secrets: tuple[str, ...] = ()) -> tuple[list[HistoryItem], bool]:
+               secrets: tuple[str, ...] = ()) -> list[HistoryItem]:
         role = message.get("role")
         message_id = message.get("protocolMessageID")
         blocks = message.get("content")
-        if role not in {"user", "assistant", "system", "developer"} or not isinstance(message_id, str):
-            return [], True
-        if not isinstance(blocks, list):
-            return [], True
+        timestamp = message.get("createdAt") if isinstance(message.get("createdAt"), str) else None
+        if not isinstance(message_id, str):
+            # The transcript assigns an offset-based ID to records without a native identity.
+            return [masked_message(session_id, timestamp)]
+        if role not in ("user", "assistant", "system", "developer") or not isinstance(blocks, list):
+            return [masked_message(f"{session_id}:{message_id}:0", timestamp)]
         # Amp delivers automated events as user messages, but they are not human input.
         meta = message.get("meta")
         automated = role == "user" and isinstance(meta, dict) and meta.get("fromAutomation") is True
-        timestamp = message.get("createdAt") if isinstance(message.get("createdAt"), str) else None
         items: list[HistoryItem] = []
-        unsupported = False
         secrets += credential_values(os.environ)
         for block_index, block in enumerate(blocks):
-            if not isinstance(block, dict):
-                unsupported = True
-                continue
-            kind = block.get("type")
+            kind = block.get("type") if isinstance(block, dict) else None
             if kind == "thinking":
                 continue
             item_id = f"{session_id}:{message_id}:{block_index}"
@@ -460,24 +458,17 @@ class AmpHistory:
                 items.append(HistoryItem(id=item_id, timestamp=timestamp,
                                          role="system" if automated else role, kind="message",
                                          content=ConversationContent(text=text)))
-            elif kind == "tool_use" and isinstance(block.get("name"), str):
+            elif (kind == "tool_use" and isinstance(block.get("name"), str)
+                  and isinstance(block.get("id"), str)):
                 arguments = redact_amp_json(block.get("input", {}), secrets)
-                call_id = block.get("id")
-                if not isinstance(call_id, str):
-                    unsupported = True
-                    continue
                 items.append(HistoryItem(id=item_id, timestamp=timestamp, role="assistant", kind="tool_call",
-                                         call_id=call_id, content=ConversationContent(
+                                         call_id=block["id"], content=ConversationContent(
                                              name=block["name"], arguments=arguments)))
-            elif kind == "tool_result" and isinstance(block.get("toolUseID"), str):
-                run = block.get("run")
-                if not isinstance(run, dict):
-                    unsupported = True
-                    continue
-                result = run.get("result", {})
-                text = redact_amp_json(result, secrets)
+            elif (kind == "tool_result" and isinstance(block.get("toolUseID"), str)
+                  and isinstance(block.get("run"), dict)):
+                text = redact_amp_json(block["run"].get("result", {}), secrets)
                 items.append(HistoryItem(id=item_id, timestamp=timestamp, role="tool", kind="tool_result",
                                          call_id=block["toolUseID"], content=ConversationContent(text=text)))
             else:
-                unsupported = True
-        return items, unsupported
+                items.append(masked_message(item_id, timestamp))
+        return items
