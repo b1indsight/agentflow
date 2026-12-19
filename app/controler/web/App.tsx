@@ -116,13 +116,20 @@ function applyStatus(row: FlowSummary, status?: FlowStatus): FlowSummary {
 }
 
 type Column = {
+  extraPages: number;
   items: (FlowSummary & { paginated?: boolean })[];
   next: string | null;
   busy: boolean;
   error: string;
 };
 function blank(error = ""): Record<Phase, Column> {
-  const column = (): Column => ({ items: [], next: null, busy: !error, error });
+  const column = (): Column => ({
+    extraPages: 0,
+    items: [],
+    next: null,
+    busy: !error,
+    error,
+  });
   return {
     queued: column(),
     running: column(),
@@ -2026,6 +2033,7 @@ export default function App() {
   );
   const lastBoardSync = useRef(0);
   const loadedIds = useRef(new Set<number>());
+  const backgroundRead = useRef<AbortController | null>(null);
   const boardRequests = useRef(new Map<Phase | undefined, AbortController>());
   // Events for unrelated IDs are only needed until all pending reads and
   // creations have revealed which rows belong to this board.
@@ -2075,7 +2083,14 @@ export default function App() {
     const requests = boardRequests.current;
     const cursor = phase && pages[phase].next;
     if (phase) {
-      if (!cursor || requests.has(phase) || requests.has(undefined)) return;
+      if (!cursor || requests.has(phase)) return;
+      // A click on a visible cursor takes priority over a silent refresh.
+      const active = requests.get(undefined);
+      if (active) {
+        if (active !== backgroundRead.current) return;
+        active.abort();
+        requests.delete(undefined);
+      }
       setColumns((x) => ({
         ...x,
         [phase]: { ...x[phase], busy: true, error: "" },
@@ -2090,6 +2105,7 @@ export default function App() {
     }
     const c = new AbortController();
     requests.set(phase, c);
+    if (!phase) backgroundRead.current = background ? c : null;
     // A stalled initial read or pagination must not block later reconciliation.
     const signal = AbortSignal.any([c.signal, AbortSignal.timeout(30_000)]);
     void getFlows(
@@ -2114,10 +2130,7 @@ export default function App() {
             await Promise.all(
               phases.map(async ([p]) => {
                 const group = groups[p];
-                const depth = Math.ceil(
-                  pages[p].items.filter((item) => item.paginated).length / 50,
-                );
-                for (let i = 0; i < depth && group.next; i++) {
+                while (group.extraPages < pages[p].extraPages && group.next) {
                   const extra = await getFlows(
                     { q: query, phase: p, cursor: group.next, limit: 50 },
                     signal,
@@ -2127,6 +2140,7 @@ export default function App() {
                     ids.add(item.id);
                     group.items.push({ ...item, paginated: true });
                   }
+                  group.extraPages++;
                   group.next = extra.next_cursor;
                 }
               }),
@@ -2157,6 +2171,7 @@ export default function App() {
               ...x[phase].items,
               ...additional.map((item) => ({ ...item, paginated: true })),
             ],
+            extraPages: x[phase].extraPages + 1,
             next: page.next_cursor,
             busy: false,
             error: "",
@@ -2177,10 +2192,23 @@ export default function App() {
         discardUnmatchedStatuses();
       });
   };
-  const refreshBoard = useEffectEvent(() => load(undefined, true));
+  const refreshBoard = useEffectEvent((ids: Set<number | undefined>) => {
+    // A pending page or creation can reveal a previously unknown ID during
+    // the batching window. Detail events and periodic reads remain unconditional.
+    for (const id of ids) {
+      if (
+        id === undefined ||
+        (!loadedIds.current.has(id) && !created.has(id))
+      ) {
+        load(undefined, true);
+        return;
+      }
+    }
+  });
   const openFlowId = useEffectEvent(() => current.id);
   useEffect(() => {
     if (!boardStarted) return;
+    const invalidated = new Set<number | undefined>();
     let pending: number | undefined;
     const cancelPending = () => {
       window.clearTimeout(pending);
@@ -2194,8 +2222,9 @@ export default function App() {
     const syncList = () => {
       cancelPending();
       if (document.hidden) return;
-      if (boardRequests.current.size || creating.current) schedule();
-      else refreshBoard();
+      if (boardRequests.current.size || creating.current) return schedule();
+      refreshBoard(invalidated);
+      invalidated.clear();
     };
     let connectedAt = Date.now();
     const reconcile = () => {
@@ -2211,6 +2240,7 @@ export default function App() {
         events.close();
         events = connect(true);
       }
+      invalidated.add(undefined);
       syncList();
       if (openFlowId() !== null) setDetailRevision((value) => value + 1);
     };
@@ -2221,12 +2251,22 @@ export default function App() {
       subscribeFlowEvents({
         openFlowId,
         refreshList: () => {
-          if (recovering) return syncList();
+          invalidated.clear();
+          if (recovering) {
+            invalidated.add(undefined);
+            return syncList();
+          }
           cancelPending();
           load();
         },
         invalidateList: (id) => {
-          if (id === undefined || !loadedIds.current.has(id)) schedule();
+          if (
+            document.hidden ||
+            (id !== undefined && loadedIds.current.has(id))
+          )
+            return;
+          invalidated.add(id);
+          schedule();
         },
         onUsage: setUsageSnapshot,
         refreshDetail: () => setDetailRevision((revision) => revision + 1),

@@ -1993,7 +1993,10 @@ for (const query of ["", "is:active"]) {
     await expect(ui.railTabs("archived")).toHaveText(
       query ? [] : [sibling.title!],
     );
-    expect(listReads).toEqual(expectedReads);
+    // The replay also includes unknown Flow 777, which needs one list read.
+    await expect
+      .poll(() => listReads)
+      .toEqual([...expectedReads, ...expectedReads]);
   });
 }
 
@@ -2042,6 +2045,50 @@ test("sidebar batches sibling changes and recovers missed events without a reloa
   sibling = { ...sibling, title: "恢复连接" };
   await page.evaluate(() => window.dispatchEvent(new Event("online")));
   await expect(ui.railTabs("running")).toContainText([sibling.title]);
+});
+
+test("sidebar pagination wins over an in-flight refresh and survives the next sync", async ({
+  page,
+  ui,
+}) => {
+  const cursors: (string | null)[] = [];
+  let title = "第三页";
+  await page.setViewportSize({ width: 1440, height: 330 });
+  await mockJson(page, "**/api/flows?**", (url) => {
+    const cursor = url.searchParams.get("cursor");
+    cursors.push(cursor);
+    const item =
+      cursor === null
+        ? flow
+        : cursor === "second"
+          ? { ...flow, id: 41, title: "第二页" }
+          : { ...flow, id: 40, title };
+    return flowsPage([item], {
+      counts: countsOf({ running: 3 }),
+      next_cursor:
+        cursor === null ? "second" : cursor === "second" ? "third" : null,
+      has_more: cursor !== "third",
+    });
+  });
+  await page.goto("/#flow/42/overview");
+  const more = within(page.locator(".rail-group.phase-running")).button(
+    "更多进行中任务",
+  );
+  await more.click();
+  await expect(ui.railTabs("running")).toContainText(["第二页"]);
+  const { promise: pending, resolve: hold } = deferred<Route>();
+  await page.route("**/api/flows?**", hold, { times: 1 });
+  const sync = () =>
+    page.evaluate(() => window.dispatchEvent(new Event("online")));
+  await sync();
+  const delayed = await pending;
+  await more.click();
+  await expect(ui.railTabs("running")).toContainText([title]);
+  await delayed.abort();
+  title = "第三页已更新";
+  await sync();
+  await expect(ui.railTabs("running")).toContainText([title]);
+  expect(cursors).toEqual([null, "second", "third", null, "second", "third"]);
 });
 
 test("two hours without a successful list sync forces a fresh SSE connection", async ({
@@ -7406,6 +7453,7 @@ for (const pageFirst of [false, true]) {
     page,
     ui,
   }) => {
+    await page.clock.install();
     // A worker can pick up the Flow before POST returns, while an older page is still loading.
     await page.setViewportSize({ width: 1440, height: 330 });
     const created = { ...blockedFlow, id: 91, title: "新增任务" };
@@ -7513,6 +7561,7 @@ for (const pageFirst of [false, true]) {
     finishPage();
     finishDetail();
     await expect(running.getByText("第二页")).toBeVisible();
+    await page.clock.fastForward(500);
     await more.click();
     await expect(running.getByText("第三页")).toBeVisible();
     await expect(running.locator(".flow-tab")).toHaveCount(3);
