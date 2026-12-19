@@ -16,6 +16,7 @@ from app.contracts.turn_content import render_turn_message
 from app.domain.models import CodingExecutionContext, PushCapability
 from app.worker.agents.amp import AmpCodingAgent, AmpProcessResult, amp_environment
 from app.worker.workspace.git_identity import configure_git_identity
+from app.worker.workspace.prompts import build_initial_prompt
 from tests.fakes import python_cli
 from tests.flow_fixtures import PNG_IMAGE
 
@@ -181,8 +182,9 @@ async def test_amp_uses_current_capabilities_and_raw_caller_schema(monkeypatch, 
         assert "bot-secret" not in " ".join(args) and "broker-secret" not in input_text
         assert "caller_owned" in input_text and "task" in input_text
         assert "opt out of automatic GitHub follow-ups" in input_text
-        instructions, _, request = input_text.partition("\n]]>\n</agentflow_context>")
-        assert request == ("\n\n# Current request\ntask" if resume else "")
+        boundary = "\n]]>\n</agentflow_context>\n\n# Current request\n" if resume else "\n\n# Task\n"
+        instructions, _, request = input_text.partition(boundary)
+        assert request == "task"
         assert Path(instructions.splitlines()[-1]).read_bytes() == base64.b64decode(PNG_IMAGE.split(",")[1])
         assert env["GH_TOKEN"] == env["AGENTFLOW_PUSH_TOKEN"] == "bot-secret"
         assert env["EXAMPLE_MCP_TOKEN"] == "custom-mcp-token"
@@ -221,7 +223,8 @@ async def test_amp_uses_current_capabilities_and_raw_caller_schema(monkeypatch, 
     agent = AmpCodingAgent(trusted_host=True)
     result = (await agent.resume(THREAD, render_turn_message("retry", "task"), cwd=tmp_path, output_schema=schema, context=context,
                                  model=model, effort=effort)
-              if resume else await agent.start("task", tmp_path, output_schema=schema, context=context,
+              if resume else await agent.start(build_initial_prompt("task", "Use Git"), tmp_path,
+                                              output_schema=schema, context=context,
                                               model=model, effort=effort))
     assert result.session_id == THREAD and result.exit_code == 0
     assert result.backend == "amp" and result.model == (None if resume else model)
@@ -234,6 +237,25 @@ def _patch_run(monkeypatch, stdout=b"", stderr=b"", exit_code=0):
     async def execute(*args, **kwargs):
         return AmpProcessResult(stdout() if callable(stdout) else stdout, stderr, exit_code)
     monkeypatch.setattr(AmpCodingAgent, "run_process", staticmethod(execute))
+
+
+async def test_amp_capture_masks_unknown_blocks_without_losing_the_final_reply(monkeypatch, tmp_path):
+    async def run(args, **kw):
+        init, final = stream(result="done").splitlines()
+        row = {"type": "assistant", "message": {"content": [
+            {"type": "private", "text": "private"}, None, {"type": "text", "text": "done"},
+        ]}}
+        output = b"\n".join([init, json.dumps(row).encode(), final]) + b"\n"
+        kw["observe_stdout"](output)
+        return AmpProcessResult(output, b"", 0)
+
+    monkeypatch.setattr(AmpCodingAgent, "run_process", staticmethod(run))
+    agent = AmpCodingAgent(trusted_host=True, history_root=tmp_path / "history")
+    result = await agent.start("start", tmp_path, context=CodingExecutionContext())
+    assert result.exit_code == 0
+    page = await asyncio.to_thread(agent.read_history, HistoryQuery(session_id=THREAD))
+    assert page.status == "available" and "private" not in page.model_dump_json()
+    assert [i.content.text for i in page.items[1:]] == ["[masked]", "[masked]", "done"]
 
 
 async def test_jsonl_keeps_unicode_separators_inside_the_final_answer(monkeypatch, tmp_path):

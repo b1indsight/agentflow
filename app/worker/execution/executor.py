@@ -47,6 +47,7 @@ from app.worker.workspace.prompts import (
     add_backend_instructions,
     build_initial_correction_prompt,
     build_initial_prompt,
+    build_resume_prompt,
 )
 from app.worker.workspace.skill import SkillMetadata, SkillService
 from app.worker.workspace.vcs import (
@@ -371,13 +372,10 @@ class WorkerExecutor:
                 task.task_content, f"\n\n{rules} Target PR #{task.pr_number}, branch {task.branch}. "
                 "To pause this turn call flow.request_user_input. Return the requested JSON schema.",
             )
+        elif task.resume_session_id:
+            prompt = build_resume_prompt(task.task_content, task.branch)
         else:
-            prompt = build_initial_prompt(task.task_content, (
-                f"Preserve existing work. For delivery, reuse the branch or bookmark `{task.branch}` "
-                "if this attempt already created it. If it does not exist, create it from the current checkout."
-                if task.resume_session_id
-                else agent_guidance(task.branch, remote=task.remote)
-            ))
+            prompt = build_initial_prompt(task.task_content, agent_guidance(task.branch, remote=task.remote))
         if task.purpose == "code":
             prompt = add_backend_instructions(prompt, "\n\n" + WORKFLOW_PUSH_GUIDANCE)
         schema_path = _write_output_schema(CodingOutput)
@@ -402,6 +400,8 @@ class WorkerExecutor:
                         prompt, workspace.path, output_schema=schema_path, context=context, model=assignment.model, effort=assignment.effort,
                     )
                 session_id = task.resume_session_id or run.session_id
+                if context.images:
+                    context = replace(context, images=())
                 corrections = 0
                 while True:
                     self.state.record_invocation(AgentInvocationRecord(

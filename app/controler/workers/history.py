@@ -176,7 +176,9 @@ class HistoryWindows:
         cursor = None
         while True:
             page = await self.read(cursor)
-            if page.status != "available":
+            # Older workers marked the whole page unsupported even when they supplied
+            # readable messages and placeholders. A backend with no history still fails.
+            if page.status != "available" and not (page.status == "unsupported" and page.items):
                 raise ConversationFailure("history_unavailable")
             for item in page.items:
                 yield item

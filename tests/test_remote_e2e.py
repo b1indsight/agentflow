@@ -41,7 +41,9 @@ from tests.worker_fixtures import StubInference, run_worker, serve_socket, worke
 
 
 @pytest.fixture
-def remote_flow(store, tmp_path, monkeypatch, recording_resources, server_runtime, request, coding_seed, fast_server_poll):
+def remote_flow(
+    store, tmp_path, monkeypatch, recording_resources, server_runtime, request, coding_seed, fast_server_poll, offline_gh,
+):
     """Use the normal coordinator/executor; only GitHub and the coding agent are scripted."""
     flow = required(ControlService(database=store.database).create_flow("owner/repo", 8, 42, base_branch="trunk"))
     github = RecordingGitHub()

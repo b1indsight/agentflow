@@ -40,7 +40,7 @@ from tests.worker_storage import manifest_json, prepare_workspace
 
 
 @pytest.fixture
-def root(tmp_path, fast_server_poll):
+def root(tmp_path, fast_server_poll, offline_gh):
     # The cancelled jobs target trunk, while unrelated and replacement claims use main.
     root, _ = managed_seed(tmp_path)
     _git("push", "origin", "main:trunk", cwd=root / "repos/owner/repo")

@@ -184,14 +184,15 @@ async def link_history(
     destinations: list[dict[tuple[int, int], Path | AmpAttachment]] = []
     for item in page.items:
         text = item.content.text
-        if isinstance(item, LocalFileItem):
-            destinations.append({span: path for span, path in item.file_spans.items() if span[1] <= len(text)})
-        elif item.kind == "message" and item.role == "user":
+        if item.kind == "message" and item.role == "user":
             destinations.append({(positions[start], positions[end - 1] + 1): path
                                  for part, positions in revision_markdown_parts(text)
                                  for (start, end), path in _destinations(part).items()})
         else:
             destinations.append(_destinations(text) if item.kind == "message" and item.role == "assistant" else {})
+        if isinstance(item, LocalFileItem):
+            destinations[-1].update({span: path for span, path in item.file_spans.items()
+                                     if text[slice(*span)] == "[image]"})
     paths = dict.fromkeys(path for spans in destinations for path in spans.values())
     # Relative candidates must not exhaust the existing budget for explicit files.
     selected = sorted(paths, key=lambda path: isinstance(path, Path) and not path.is_absolute())[:MAX_LOCAL_FILES]
@@ -226,7 +227,10 @@ async def link_history(
             if path not in links:
                 continue
             previous = item.content.text
-            text = previous[:start] + links[path] + previous[end:]
+            link = links[path]
+            if isinstance(item, LocalFileItem) and item.role == "user" and (start, end) in item.file_spans:
+                link = f"![输入图片]({link})"
+            text = previous[:start] + link + previous[end:]
             before = len(item.model_dump_json().encode())
             item.content.text = text
             after = len(item.model_dump_json().encode())

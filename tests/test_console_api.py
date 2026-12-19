@@ -1,6 +1,7 @@
 """Owner authentication, whitelist reads and installed static routing contracts."""
 
 import asyncio
+import base64
 import json
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -18,6 +19,7 @@ from pydantic import ValidationError
 from starlette.testclient import TestClient
 
 from app.contracts import console as console_api
+from app.contracts.input_images import MAX_IMAGE_BYTES, image_ref
 from app.contracts.protocol.execution import AgentUsage, ExecutionStopped, TokenUsage, UsageWindow
 from app.controler.console.events import REPLAY_LIMIT, FlowEventStream
 from app.controler.console.sync import ConsoleSynchronizer
@@ -93,6 +95,22 @@ def client(console_runtime):
 @pytest.fixture
 def headers(console_runtime):
     return console_runtime.issuer.headers()
+
+
+def test_input_image_requires_owner_and_matching_flow(client, service, headers):
+    png = base64.b64decode(PNG_IMAGE.split(",")[1]).ljust(MAX_IMAGE_BYTES, b"\0")
+    url = "data:image/png;base64," + base64.b64encode(png).decode()
+    flow = service.create_flow("owner/repo", None, 42, task_content="", images=[url])
+    other = service.create_flow("owner/repo", None, 42, task_content="Other")
+    suffix = "/input-images/" + image_ref(url).removeprefix("image:")
+    path = f"/api/flows/{flow.id}" + suffix
+    assert client.get(path).status_code == 401
+    assert client.get(f"/api/flows/{other.id}" + suffix, headers=headers).status_code == 404
+    assert client.get(path + "x", headers=headers).status_code == 422
+    response = client.get(path, headers=headers)
+    assert response.status_code == 200 and response.content == png
+    assert response.headers["content-type"] == "image/png"
+    assert response.headers["cache-control"] == "no-store"
 
 
 def test_settings_are_owner_only_durable_and_reject_stale_tabs(client, headers, store):

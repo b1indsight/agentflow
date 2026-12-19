@@ -19,6 +19,7 @@ from app.worker.agents.history_file import (
     MAX_PAGE,
     MAX_SCAN,
     fit_history_item,
+    masked_message,
 )
 from app.worker.workspace.credentials import credential_values, redact_agent_text
 
@@ -35,6 +36,9 @@ _READS = threading.BoundedSemaphore(2)
 
 def _items(row: dict, sid: str, offset: int, secrets: tuple[str, ...], *, compact: bool) -> Iterator[HistoryItem]:
     """Project only the public message or tool fields, never the entire native step."""
+    if not isinstance(row, dict):
+        yield masked_message(f"{sid}:{offset}:masked")
+        return
     kind = row.get("type")
     source = row.get("source")
     content = row.get("content", "")
@@ -59,7 +63,11 @@ def _items(row: dict, sid: str, offset: int, secrets: tuple[str, ...], *, compac
         # agy places each tool's result immediately after its planner step, in call order.
         return f"{sid}:step:{step + index}" if type(step) is int and step >= 0 else None
 
-    if kind == "USER_INPUT" and source in (None, "USER_EXPLICIT"):
+    if source in (None, "MODEL", "USER_EXPLICIT") and (
+        not isinstance(kind, str) or kind not in _PUBLIC_STEPS or not isinstance(content, str)
+    ):
+        yield masked_message(f"{sid}:{offset}:masked", row.get("created_at"))
+    elif kind == "USER_INPUT" and source in (None, "USER_EXPLICIT"):
         if content.startswith("<USER_REQUEST>"):
             request = content.removeprefix("<USER_REQUEST>")
             content = request.partition("</USER_REQUEST>")[0].strip("\n")
@@ -67,7 +75,14 @@ def _items(row: dict, sid: str, offset: int, secrets: tuple[str, ...], *, compac
     elif kind == "PLANNER_RESPONSE" and source in (None, "MODEL"):
         if content:
             yield item("reply", "assistant", "message", content)
-        for i, tool in enumerate(row.get("tool_calls", [])):
+        calls = row.get("tool_calls", [])
+        if not isinstance(calls, list):
+            yield masked_message(f"{sid}:{offset}:masked", row.get("created_at"))
+            return
+        for i, tool in enumerate(calls):
+            if not isinstance(tool, dict) or not isinstance(tool.get("name"), str):
+                yield masked_message(f"{sid}:{offset}:call:{i}", row.get("created_at"))
+                continue
             args = tool.get("args", {})
             args_text = args if isinstance(args, str) else json.dumps(args, ensure_ascii=False)
             yield item(f"call:{i}", "assistant", "tool_call", args_text, name=tool["name"], call=call_id(i + 1))
@@ -126,8 +141,6 @@ def _page(file: BinaryIO, query: HistoryQuery, *, compact: bool) -> HistoryPage:
             break  # A live writer can finish this row after we return the EOF cursor.
         scanned += len(raw)
         row = json.loads(raw)
-        if row.get("source") in {"MODEL", "USER_EXPLICIT"} and row.get("type") not in _PUBLIC_STEPS:
-            page.status = "unsupported"
         count = 0
         for count, item in enumerate(_items(row, query.session_id, offset, secrets, compact=compact), start=1):
             if count <= part:

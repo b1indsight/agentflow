@@ -149,9 +149,24 @@ def test_scan_budget_advances_past_unknown_steps(transcript, monkeypatch):
     transcript.write_bytes(unknown + b'{"type":"PLANNER_RESPONSE","content":"done"}\n')
     monkeypatch.setattr(agy_history, "MAX_SCAN", len(unknown))
     first = page()
-    assert first.status == "unsupported" and first.has_more and not first.items
+    assert first.status == "available" and first.has_more
+    assert [(i.role, i.content.text) for i in first.items] == [("system", "[masked]")]
+    assert "private" not in first.model_dump_json()
     second = page(first.next_cursor)
     assert [i.content.text for i in second.items] == ["done"] and not second.has_more
+
+
+def test_unknown_step_and_call_do_not_hide_known_siblings(transcript):
+    rows = [None, {"type": "PLANNER_RESPONSE", "content": "start", "tool_calls": [
+        {"private": True}, {"name": "view_file", "args": {}},
+    ]}, {"type": "PLANNER_RESPONSE", "content": "done"}]
+    transcript.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    first = page(limit=3)
+    assert [i.content.text for i in first.items] == ["[masked]", "start", "[masked]"]
+    second = page(first.next_cursor)
+    call, reply = second.items
+    assert call.content.name == "view_file" and reply.content.text == "done"
+    assert not second.has_more
 
 
 async def test_register_and_read_links_from_primary_workspace(tmp_path, monkeypatch):
