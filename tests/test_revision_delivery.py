@@ -449,7 +449,11 @@ async def test_answer_checks_only_local_commit(revision_workspace, behavior, suc
         assert (repo / "change.txt").read_text() == "revision\n"
 
 
-def test_revision_output_requires_every_field_and_rejects_extra_data():
+def test_coding_output_requires_summary_and_feedback_and_rejects_extra_data():
+    schema = models.CodingOutput.model_json_schema()
+    assert set(schema["required"]) == {"summary", "addressed", "deferred"}
+    assert schema["additionalProperties"] is False
+
     with pytest.raises(ValidationError):
         models.CodingOutput.model_validate({"summary": "done"})
     with pytest.raises(ValidationError):

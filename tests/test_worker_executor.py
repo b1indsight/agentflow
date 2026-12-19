@@ -1,4 +1,5 @@
 import asyncio
+import json
 import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -463,6 +464,9 @@ async def test_initial_resumes_unfinished_work_with_new_credentials_after_25_hou
         async def start(self, task, cwd, *, output_schema=None, context=None, model=None,
                         effort=None, max_output_bytes=None):
             self.started.append((task, cwd))
+            schema = json.loads(output_schema.read_text())
+            assert set(schema["required"]) == {"summary", "addressed", "deferred", "input_request"}
+            assert schema["additionalProperties"] is False
             assert context.github.token == secret.token
             clock.return_value = late
             _git("checkout", "-b", "flow/issue-8", cwd=cwd)
@@ -523,7 +527,7 @@ async def test_initial_resumes_unfinished_work_with_new_credentials_after_25_hou
     assert "Workflows write" in agent.resumed[0][1]
     assert result.exit_code == 0 and result.delivery_receipt is not None
     assert journal.coding_vcs(1) is models.VcsKind.GIT and result.branch == "flow/issue-8"
-    assert result.delivery_receipt is not None and len(deliveries) == 1
+    assert len(deliveries) == 1
     assert deliveries[0].backend is models.VcsKind.GIT and deliveries[0].branch == result.branch
     assert (result.commit_sha == result.remote_sha == result.delivery_receipt.head_sha
             == deliveries[0].commit_sha == deliveries[0].remote_sha)
