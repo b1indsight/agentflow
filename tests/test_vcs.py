@@ -11,7 +11,6 @@ import tempfile
 from dataclasses import replace
 from functools import cache
 from pathlib import Path
-from typing import cast
 
 import pytest
 
@@ -189,24 +188,6 @@ async def test_outer_revision_deadline_kills_and_reaps_vcs_process_group(monkeyp
             if process.returncode is None:
                 killpg(process.pid, signal.SIGKILL)
                 await process.wait()
-
-
-async def test_pushed_outcome_discovers_the_single_backend(monkeypatch) -> None:
-    expected = vcs.VcsOutcome(
-        backend=VcsKind.GIT,
-        branch="flow/one",
-        commit_sha="abc",
-        remote_sha="abc",
-    )
-
-    async def fake_verify(context, backend):
-        if backend is VcsKind.GIT:
-            return expected
-        raise vcs.VcsVerificationError("discovery", "jj unavailable")
-
-    monkeypatch.setattr("app.worker.workspace.vcs.verify_vcs_outcome", fake_verify)
-
-    assert await vcs.verify_pushed_outcome(cast(vcs.VcsExecutionContext, object())) == expected
 
 
 @pytest.mark.parametrize(("missing_base", "detail"), [

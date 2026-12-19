@@ -10,7 +10,7 @@ import pytest
 from githubkit.exception import RequestFailed
 from githubkit.response import Response
 from githubkit_schemas.latest.models import Issue as SDKIssue
-from pydantic import BaseModel, SecretStr, ValidationError
+from pydantic import BaseModel, ValidationError
 
 from app import github as gh
 from app.github import pull_requests as pr_api
@@ -130,20 +130,6 @@ async def test_review_pages_keep_optional_patches_and_full_bodies(github_app, mo
         assert result[0].patch is None and result[-1].filename == "2-0.py"
     else:
         assert all(len(item.body) == 5000 for item in result)
-
-
-def test_push_capability_never_represents_or_serializes_secret() -> None:
-    token = "ghs_this-must-stay-secret"
-    capability = gh.PushCapability(
-        token=SecretStr(token),
-        repository="octo/repo",
-        expires_at=datetime(2026, 9, 5, 10, tzinfo=UTC),
-        bot_login="agentflow[bot]", bot_user_id=7654321,
-    )
-
-    assert capability.token.get_secret_value() == token
-    assert token not in repr(capability)
-    assert token not in capability.model_dump_json()
 
 
 def test_github_app_requires_positive_app_id_and_readable_nonempty_key(tmp_path: Path) -> None:
@@ -414,7 +400,10 @@ async def test_creates_repository_scoped_workflow_push_capability(push_signer):
     create_token.assert_awaited_once_with(42, repositories=["repo"], permissions=WORKFLOWS)
     assert capability.repository == "octo/repo"
     assert capability.expires_at == datetime(2026, 9, 5, 11, 30, tzinfo=UTC)
-    assert capability.token.get_secret_value() == "ghs_scoped"
+    token = capability.token.get_secret_value()
+    assert token == "ghs_scoped"
+    assert token not in repr(capability)
+    assert token not in capability.model_dump_json()
     assert (capability.bot_login, capability.bot_user_id) == ("agentflow-bot[bot]", 7654321)
     # GitHub signs by short name; reject a grant for the same name under a different owner.
     with pytest.raises(gh.GitHubError) as caught:
