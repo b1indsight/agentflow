@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from io import BytesIO
 from pathlib import Path
 
@@ -62,7 +63,7 @@ def _mcp_args(context: CodingExecutionContext | None) -> list[str]:
     config = (
         f'{{url={json.dumps(url)}, bearer_token_env_var="AGENTFLOW_MCP_TOKEN", '
         f'tool_timeout_sec={FORK_TIMEOUT_SECONDS + 10}, '
-        'enabled_tools=["open_pr","request_user_input","search_flows","create_flow","fork_flow","send_coding_command"], required=true, '
+        'enabled_tools=["open_pr","request_user_input","search_flows","read_flow_history","create_flow","fork_flow","send_coding_command"], required=true, '
         'default_tools_approval_mode="approve"}'
     )
     return ["-c", f"mcp_servers.flow={config}"]
@@ -98,7 +99,30 @@ def _start_args(
     return args
 
 
-def _parse_thread_id(stdout: bytes) -> str | None:
+class _ThreadObserver:
+    """Consume complete stdout records without taking ownership of the CLI output."""
+
+    def __init__(self, report: Callable[[str], None]) -> None:
+        self.report = report
+        self.partial = bytearray()
+        self.done = False
+
+    def __call__(self, chunk: bytes) -> None:
+        if self.done:
+            return
+        complete, separator, tail = chunk.rpartition(b"\n")
+        if not separator:
+            self.partial.extend(chunk)
+            return
+        self.partial.extend(complete)
+        sid = _parse_thread_id(bytes(self.partial), validate=True)
+        self.partial = bytearray(tail)
+        if sid:
+            self.done = True
+            self.report(sid)
+
+
+def _parse_thread_id(stdout: bytes, *, validate: bool = False) -> str | None:
     for line in BytesIO(stdout):
         if not line.strip():
             continue
@@ -108,7 +132,8 @@ def _parse_thread_id(stdout: bytes) -> str | None:
             continue
         if isinstance(evt, dict) and evt.get("type") == "thread.started":
             sid = evt.get("thread_id")
-            if isinstance(sid, str) and sid.strip():
+            if (isinstance(sid, str) and sid.strip()
+                    and (not validate or re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", sid))):
                 return sid
     return None
 
@@ -215,6 +240,8 @@ class CodexAgent(CliCodingAgent):
             logger.info("codex run started: resume={} output_schema={}", session_id is not None, output_schema is not None)
             process = await run_cli_process(
                 args, cwd=cwd, env=environment, timeout=self.timeout, timeout_kind="idle", grace=0,
+                observe_stdout=(_ThreadObserver(context.on_session_started)
+                                if context and context.on_session_started else None),
             )
             if process.timed_out:
                 sid = session_id or _parse_thread_id(process.stdout)

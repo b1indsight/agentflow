@@ -24,6 +24,7 @@ class HistoryQuery(ConversationModel):
 
     session_id: SessionId
     cursor: str | None = Field(default=None, min_length=1, max_length=1024)
+    read_only: bool = False
     limit: int = Field(default=100, ge=1, le=500)
     _position: tuple[int, str | None] = PrivateAttr(default=(0, None))
 

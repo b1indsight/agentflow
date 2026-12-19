@@ -47,6 +47,7 @@ class ExecutionState:
         self.assignment: AssignmentArguments | None = None
         # Any issued token may be echoed much later in the agent's terminal output.
         self.push_tokens: set[SecretStr] = set()
+        self.observed_session_id: str | None = None
         self.agent_usage: AgentUsage | None = None
 
     def coding_vcs(self, attempt_id: int) -> VcsKind | None:
@@ -191,6 +192,7 @@ class ExecutionState:
         )
         self._write(record)
         self.push_tokens = set()
+        self.observed_session_id = None
         self.agent_usage = None
         self.assignment = assignment
         return record

@@ -23,19 +23,40 @@ class ForkRejected(Exception):
     """A public reason why the requested snapshot cannot be used."""
 
 
+def public_message(item: HistoryItem) -> str:
+    if item.kind == "message" and item.role in ("user", "assistant"):
+        return item.content.text
+    return ""
+
+
+class PendingTools[T](defaultdict[str, deque[T]]):
+    """Match parallel calls FIFO per key, independently of page boundaries."""
+
+    def __init__(self) -> None:
+        super().__init__(deque)
+
+    def finish(self, item: HistoryItem) -> T | None:
+        if item.kind != "tool_result" or not item.call_id or not (queue := self.get(item.call_id)):
+            return None
+        value = queue.popleft()
+        if not queue:
+            del self[item.call_id]
+        return value
+
+
 async def select_history(
     service: ConversationService, command: ForkFlow, attempt_id: int,
 ) -> str | list[HistoryItem]:
     """Resolve literal matches across pages without retaining tool data or later messages."""
     nodes: list[ET.Element] = []
-    pending: dict[str, deque[ET.Element]] = defaultdict(deque)
+    pending = PendingTools[ET.Element]()
     matched: list[ET.Element] = []
     candidates: list[HistoryItem] = []
     end = None
     size = 0
     async for item in service.iter_items(attempt_id):
         kind = item.role if item.kind == "message" else item.kind
-        text = item.content.text if kind in ("user", "assistant") else ""
+        text = public_message(item)
         if command.through and (at := text.find(command.through)) >= 0:
             if len(candidates) == 100:
                 raise ForkRejected("too_many_matches: use a longer excerpt")
@@ -56,8 +77,8 @@ async def select_history(
                 node = ET.Element("message", role=kind)
                 node.text = text
                 nodes.append(node)
-        elif kind == "tool_result" and item.call_id and pending.get(item.call_id):
-            matched.append(pending[item.call_id].popleft())
+        elif (completed := pending.finish(item)) is not None:
+            matched.append(completed)
         else:
             node = ET.Element("masked", type=kind)
             if kind == "tool_call":

@@ -268,6 +268,8 @@ class CodexHistory:
         """Read one validated session query without blocking the event loop's caller."""
         with self._rollouts.reader():
             try:
+                if query.read_only and self.history_files is not None:
+                    return CodexHistory(self._rollouts)._read(query)
                 return self._read(query)
             except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
                 raise ConversationFailure("history_unreadable") from exc

@@ -103,6 +103,21 @@ class ConversationService:
             raise ConversationFailure("history_limit")
         return execution.worker_id, list(attempts.values())
 
+    async def session_page(
+        self, owner: str, session_id: str, cursor: str | None, *, limit: int = 100, read_only: bool = False,
+    ) -> HistoryPage:
+        """Read a single pinned session without traversing other Attempts."""
+        try:
+            query = HistoryQuery(session_id=session_id, cursor=cursor, limit=limit, read_only=read_only)
+        except ValidationError as exc:
+            raise ConversationFailure("history_unreadable") from exc
+        page = await self.broker.query(owner, query)
+        if page.status != "available":
+            raise ConversationFailure("history_unavailable")
+        if page.has_more and (not page.next_cursor or page.next_cursor == cursor):
+            raise ConversationFailure("cursor_invalid")
+        return page
+
     async def iter_items(self, attempt_id: int) -> AsyncIterator[HistoryItem]:
         """Read one Attempt directly, without building cross-session console pages."""
         attempt = await asyncio.to_thread(self.attempts.get_attempt, attempt_id)
@@ -113,19 +128,11 @@ class ConversationService:
             raise ConversationFailure("worker_unavailable")
         cursor = None
         while True:
-            try:
-                query = HistoryQuery(session_id=attempt.codex_session_id, cursor=cursor)
-            except ValidationError as exc:
-                raise ConversationFailure("history_unreadable") from exc
-            page = await self.broker.query(owner, query)
-            if page.status != "available":
-                raise ConversationFailure("history_unavailable")
+            page = await self.session_page(owner, attempt.codex_session_id, cursor)
             for item in page.items:
                 yield item
             if not page.has_more:
                 return
-            if not page.next_cursor or page.next_cursor == query.cursor:
-                raise ConversationFailure("cursor_invalid")
             cursor = page.next_cursor
 
     async def read(self, flow_id: int, cursor: str | None, limit: int) -> ConversationPage:

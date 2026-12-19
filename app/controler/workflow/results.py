@@ -442,6 +442,9 @@ class ResultApplication:
             if delivery is None and (not is_valid_flow_title(result.title) or not is_valid_branch_slug(result.branch_slug)):
                 return failed_plan(base, "invalid ask naming result")
             return base
+        if isinstance(result, CodingResult) and job.observed_session_id and result.session_id != job.observed_session_id:
+            # Do not construct a RunUpdate: even a failed result can otherwise install a session.
+            return failed_plan(base, "coding result does not match the observed session")
         if isinstance(result, CodingResult) and not job.continues_pr:
             return initial_plan(
                 base, flow, job, attempt, result, tool_calls=ToolCallStore(tx),

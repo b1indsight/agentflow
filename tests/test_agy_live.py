@@ -45,6 +45,9 @@ async def test_agy_delivers_and_revises_with_real_cli(tmp_path: Path, initial_wo
     calls: list[tuple[str, str]] = []
 
     class Delivery:
+        async def read_flow_history(self, query):
+            raise AssertionError("unexpected history request")
+
         async def flow_command(self, command):
             raise AssertionError("unexpected Flow command")
 

@@ -36,6 +36,8 @@ from app.contracts.protocol.execution import (
     ExecutionStopped,
     InitialTaskResult,
     RecoveryRejected,
+    SessionIdentity,
+    SessionStarted,
     Started,
     StopAccepted,
     StopExecution,
@@ -118,6 +120,7 @@ class WorkerStateCallbacks:
         self.expected_result: dict[int, AcceptResultRequest] = {}
         self.expected_stop: dict[int, AcceptStop] = {}
         self._accepted: dict[str, AcceptResultResponse | StopAccepted] = {}
+        self._reported_sessions: set[int] = set()
         self._started: dict[int, Started] = {}
         self._terminal: dict[int, ExecuteResult] = {}
         self._stopped: dict[int, StopResult] = {}
@@ -305,7 +308,7 @@ class WorkerStateCallbacks:
         )
 
     async def flush_execution(self) -> None:
-        """Deliver only completed work; a slow stop never blocks another workspace's driver."""
+        """Publish available sessions and completed work without waiting for a slow stop."""
         for job_id, (call, task) in list(self._stops.items()):
             if task.done() and job_id not in self.expected_stop:
                 receipt = task.result()
@@ -322,6 +325,17 @@ class WorkerStateCallbacks:
                 self._stopped[job_id] = stopped
                 await self._send_payload(stopped, expected)
         for execution in list(self.runtime.executions.values()):
+            assignment = execution.lease()
+            sid = execution.state.observed_session_id
+            if (assignment and sid and assignment.job_id in self._authorized
+                    and assignment.job_id not in self._reported_sessions and assignment.job_id not in self._stops):
+                # This set belongs to one connection. Only a resumed live lease can re-announce.
+                self._reported_sessions.add(assignment.job_id)
+                await self._send_payload(SessionStarted(
+                    **call_header(), method="server.session_started",
+                    arguments=SessionIdentity(job_id=assignment.job_id,
+                                              assignment_token=assignment.assignment_token, session_id=sid),
+                ))
             terminal = execution.result_for_registration()
             if (terminal is not None and terminal.job_id in self._authorized
                     and terminal.job_id not in self.expected_result
@@ -479,6 +493,7 @@ class WorkerStateCallbacks:
             self._stops.pop(job_id, None)
         self._started.pop(job_id, None)
         self._terminal.pop(job_id, None)
+        self._reported_sessions.discard(job_id)
         self._authorized.discard(job_id)
         self._remember_acceptance(reply)
 

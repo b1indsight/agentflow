@@ -86,6 +86,9 @@ class BackendlessAgent(RecordingAgent):
 
 
 class RecordingToolCaller:
+    async def read_flow_history(self, query):
+        raise AssertionError("unexpected history request")
+
     async def flow_command(self, command):
         raise AssertionError("unexpected Flow command")
 

@@ -13,6 +13,7 @@ from app.contracts.conversation import HistoryItem
 from app.contracts.protocol.common import (
     ExecutionIdentity,
     ProtocolModel,
+    ToolCall,
     ToolResult,
     _ExecutionCall,
     call_header,
@@ -131,6 +132,50 @@ class FlowCommandResult(ToolResult):
         if self.candidates is not None and self.method != "flow.fork_flow":
             raise ValueError("only fork can return conversation matches")
         return self
+
+
+class FlowHistoryQuery(ProtocolModel):
+    flow_id: int = Field(strict=True, gt=0, le=2**63 - 1)
+    limit: int = Field(default=20, strict=True, ge=1, le=100)
+    cursor: str | None = Field(default=None, min_length=1, max_length=128)
+
+
+class FlowHistoryCall(ToolCall):
+    """Separately scheduled read. The service fences the caller before and after worker I/O."""
+
+    method: Literal["flow.read_flow_history"]
+    arguments: ExecutionIdentity
+    query: FlowHistoryQuery
+
+
+class HistoryMessage(ProtocolModel):
+    kind: Literal["message"] = "message"
+    role: Literal["user", "assistant"]
+    text: str
+    truncated: bool
+
+
+class ToolStatus(ProtocolModel):
+    kind: Literal["tool"] = "tool"
+    ref: str
+    status: Literal["not_complete", "completed"]
+
+
+class FlowHistoryPage(ProtocolModel):
+    status: Literal["ok", "no_updates", "no_session", "worker_unavailable", "history_unavailable"]
+    attempt_id: int
+    items: list[HistoryMessage | ToolStatus] = Field(default_factory=list, max_length=100)
+    older_cursor: str | None = None
+    next_cursor: str | None = None
+    has_more: bool = False
+
+
+class FlowHistoryResult(ToolResult):
+    _outcome_spec = ("page", "error", "flow history requires exactly one outcome")
+
+    method: Literal["flow.read_flow_history"]
+    page: FlowHistoryPage | None = None
+    error: str | None = None
 
 
 class FlowSearchQuery(ProtocolModel):

@@ -319,6 +319,15 @@ class RecoveryRejected(ToolCall):
     arguments: RecoveryRejectedArguments
 
 
+class SessionIdentity(ExecutionIdentity):
+    session_id: str = Field(pattern=r"^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
+
+
+class SessionStarted(_ExecutionCall):
+    method: Literal["server.session_started"]
+    arguments: SessionIdentity
+
+
 class Started(_ExecutionCall):
     method: Literal["server.execution_started"]
     arguments: ExecutionIdentity

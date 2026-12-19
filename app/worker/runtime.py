@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import fcntl
+import hashlib
 import os
 import random
 from collections.abc import Mapping
@@ -23,7 +24,12 @@ from app.communication.gateway import Gateway, Registration
 from app.communication.requests import ReplyRejected, request_reply
 from app.communication.session import Session, SessionClosed, Transport
 from app.contracts.catalog import CatalogModel
-from app.contracts.conversation import ConversationFailure, HistoryPage, HistoryQuery
+from app.contracts.conversation import (
+    ConversationContent,
+    ConversationFailure,
+    HistoryPage,
+    HistoryQuery,
+)
 from app.contracts.files import FileFailure
 from app.contracts.protocol.common import (
     ExecutionIdentity,
@@ -46,6 +52,10 @@ from app.contracts.protocol.tools import (
     FlowCommandCall,
     FlowCommandOutcome,
     FlowCommandResult,
+    FlowHistoryCall,
+    FlowHistoryPage,
+    FlowHistoryQuery,
+    FlowHistoryResult,
     FlowSearchCall,
     FlowSearchPage,
     FlowSearchQuery,
@@ -298,16 +308,22 @@ class WorkerRuntime:
 
     def _create_execution(self, flow_id: int) -> WorkerExecution:
         state = ExecutionState(self.settings.worker_root, flow_id)
+
+        def observe_session(session_id: str) -> None:
+            if state.observed_session_id is None:
+                state.observed_session_id = session_id
+                self.notify()
+
         executor = WorkerExecutor(
             self.settings.worker_root,
             self.coding_agent,
             worker_id=self.worker_id, state=state, workspaces=self.workspaces, skills=self.skills,
             allowed_agents={name: self._agents[name] for name in self.settings.allowed_coding_agents},
-            renew=self._renew_push_credential,
+            renew=self._renew_push_credential, on_session_started=observe_session,
         )
         return WorkerExecution(
             worker_id=self.worker_id, executor=executor, state=state,
-            on_change=self.notify, search=self._search_flows, command=self._flow_command,
+            on_change=self.notify, history=self._read_flow_history, search=self._search_flows, command=self._flow_command,
         )
 
     def lookup_execution(self, job_id: int, token: str | None = None) -> WorkerExecution | None:
@@ -388,6 +404,15 @@ class WorkerRuntime:
         finally:
             if scope is not None:
                 push_redactions.reset(scope)
+        if query.read_only:
+            # No attachment publication, file capabilities or raw tool payloads on this wire.
+            for item in page.items:
+                if item.kind != "message" or item.role not in ("user", "assistant"):
+                    item.content = ConversationContent()
+                if item.call_id:
+                    item.call_id = hashlib.sha256(item.call_id.encode()).hexdigest()
+            return page
+
         async def register(path: Path | str, owner: str) -> str:
             if isinstance(path, Path) and not path.is_absolute():
                 return await self.register_file(path, owner, session_id=query.session_id)
@@ -448,7 +473,7 @@ class WorkerRuntime:
 
     async def _request_server[R: ToolResult](
         self,
-        call: RenewPushCredential | FlowCommandCall | FlowSearchCall | FileRegister,
+        call: RenewPushCredential | FlowCommandCall | FlowSearchCall | FlowHistoryCall | FileRegister,
         reply_type: type[R],
         *,
         timeout: float,
@@ -483,6 +508,14 @@ class WorkerRuntime:
             raise VcsVerificationError("capability", "push credential renewal denied")
         return response.secret
 
+    async def _read_flow_history(
+        self, identity: ExecutionIdentity, query: FlowHistoryQuery,
+    ) -> FlowHistoryPage:
+        call = FlowHistoryCall(**call_header(), method="flow.read_flow_history", arguments=identity, query=query)
+        response = await self._flow_request(call, FlowHistoryResult)
+        assert response.page is not None
+        return response.page
+
     async def _search_flows(
         self, identity: ExecutionIdentity, query: FlowSearchQuery,
     ) -> FlowSearchPage:
@@ -501,13 +534,15 @@ class WorkerRuntime:
         assert response.candidates is not None
         return response.candidates
 
-    async def _flow_request[R: (FlowSearchResult, FlowCommandResult)](
-        self, call: FlowSearchCall | FlowCommandCall, reply_type: type[R],
+    async def _flow_request[R: (FlowSearchResult, FlowCommandResult, FlowHistoryResult)](
+        self, call: FlowSearchCall | FlowCommandCall | FlowHistoryCall, reply_type: type[R],
     ) -> R:
         try:
             # Model discovery on the controller can take up to 30 seconds.
             discover = isinstance(call, CreateFlowCall) and call.command.model is not None
-            timeout = FORK_TIMEOUT_SECONDS + 5 if isinstance(call, ForkFlowCall) else 40.0 if discover else 10.0
+            timeout = 40.0 if discover or isinstance(call, FlowHistoryCall) else 10.0
+            if isinstance(call, ForkFlowCall):
+                timeout = FORK_TIMEOUT_SECONDS + 5
             response = await self._request_server(call, reply_type, timeout=timeout)
         except TimeoutError:
             raise WorkerProtocolError("Flow tool timed out") from None

@@ -177,6 +177,8 @@ async def prove_reopen(
         if not isinstance(message, Succeeded):
             return None, "old coding execution failed; repository requires manual reconciliation"
         result = message.result
+        if isinstance(result, CodingResult) and job.observed_session_id and result.session_id != job.observed_session_id:
+            return None, "coding result does not match the observed session"
         if isinstance(result, CodingResult) and not job.continues_pr:
             attempt = attempts.get_current_attempt(flow)
             call = tool_calls.for_delivery(job.id, result.delivery_receipt)

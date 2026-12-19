@@ -57,6 +57,9 @@ async def test_oversized_tool_screenshots_use_local_file_registration(worker, tm
 
     monkeypatch.setattr(worker, "register_file", register)
     query = HistoryQuery(session_id=SESSION, limit=1)
+    masked = await worker.read_history(query.model_copy(update={"read_only": True}))
+    assert not registered and "capture" not in masked.model_dump_json() and "private" not in masked.model_dump_json()
+    assert not list(worker.settings.worker_root.rglob("*.png"))
     first = await worker.read_history(query)
     result, = first.items
     assert result.call_id == "capture" and result.kind == "tool_result"
@@ -165,7 +168,10 @@ async def test_amp_repeat_and_next_page_keep_native_cursor_and_cache(worker, mon
     monkeypatch.setattr(AmpCodingAgent, "run_process", staticmethod(export))
     monkeypatch.setattr(worker, "register_file", AsyncMock(return_value=LINK))
     query = HistoryQuery(session_id=AMP_SESSION, limit=1)
+    readonly = query.model_copy(update={"read_only": True})
+    assert (await worker.read_history(readonly)).status == "not_found"
     native = await asyncio.to_thread(worker._agents["amp"].read_history, query)
+    assert (await worker.read_history(readonly)).items[0].content.text == first_text
     page = await worker.read_history(query)
     assert page.items[0].content.text == f"[报告]({LINK}#name=report%23draft.md)"
     assert page.next_cursor == native.next_cursor
