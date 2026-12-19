@@ -3,8 +3,17 @@
 from collections.abc import Sequence
 from typing import Literal
 
+from app.contracts.protocol.execution import CodingResult, Succeeded
 from app.contracts.result_models import Effect, LabelEffect, ResultPlan, ReviewersEffect
-from app.domain.models import Flow, FlowState, JobState
+from app.domain.models import Flow, FlowState, Job, JobState
+
+
+def observed_session_error(job: Job, message: Succeeded) -> str | None:
+    """Reject a mismatched or missing terminal ID before applying or reopening a delivery."""
+    result = message.result
+    if isinstance(result, CodingResult) and job.observed_session_id and result.session_id != job.observed_session_id:
+        return "coding result does not match the observed session"
+    return None
 
 
 def failed_plan(base: ResultPlan, reason: str) -> ResultPlan:

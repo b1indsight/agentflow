@@ -10,6 +10,7 @@ from app.domain.delivery_models import PreparedDelivery
 from app.domain.models import VcsKind
 from app.worker.execution import mcp
 from app.worker.workspace.vcs import VcsExecutionContext, VcsOutcome
+from tests.worker_fixtures import UnexpectedFlowTools
 
 
 async def test_worker_mcp_http_open_pr_and_lifecycle(tmp_path, monkeypatch):
@@ -21,10 +22,7 @@ async def test_worker_mcp_http_open_pr_and_lifecycle(tmp_path, monkeypatch):
 
     commands = []
 
-    class Caller:
-        async def read_flow_history(self, query):
-            raise AssertionError("unexpected history request")
-
+    class Caller(UnexpectedFlowTools):
         async def flow_command(self, command):
             commands.append(command.model_dump())
             return 42

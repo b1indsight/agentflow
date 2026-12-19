@@ -21,7 +21,7 @@
 GET /api/flows/42/conversation?limit=1
 ```
 
-将 `42` 换成正整数 Flow ID。`limit` 默认 100，可取 1–500；首次不要传 `cursor`，续读时原样传回服务返回的 `next_cursor`（1–2048 字符）。下面是响应形状示例，游标是占位符。[路由参数](../../app/controler/http/api.py#L139-L149) · [响应合同](../../app/contracts/conversation.py#L55-L104)
+将 `42` 换成正整数 Flow ID。`limit` 默认 100，可取 1–500；首次不要传 `cursor`，续读时原样传回服务返回的 `next_cursor`（1–2048 字符）。下面是响应形状示例，游标是占位符。[路由参数](../../app/controler/http/api.py#L139-L149) · [响应合同](../../app/contracts/conversation.py#L57-L113)
 
 ```json
 {
@@ -40,11 +40,11 @@ GET /api/flows/42/conversation?limit=1
 }
 ```
 
-`items` 按源记录顺序返回，`kind` 是 `message`、`tool_call` 或 `tool_result`，可用 `call_id` 配对工具调用与结果。`role` 可为 `user`、`assistant`、`tool`、`system`、`developer`；其中 `user` 表示编码后端收到的输入，可能是一段由系统整理的任务提示，不足以识别 GitHub 评论作者。`truncated` 提醒调用者正文或参数被截短，不应当作完整原文。[条目定义](../../app/contracts/conversation.py#L66-L96) · [角色与工具记录测试](../../tests/test_conversation_history.py#L37-L68)
+`items` 按源记录顺序返回，`kind` 是 `message`、`tool_call` 或 `tool_result`，可用 `call_id` 配对工具调用与结果。`role` 可为 `user`、`assistant`、`tool`、`system`、`developer`；其中 `user` 表示编码后端收到的输入，可能是一段由系统整理的任务提示，不足以识别 GitHub 评论作者。`truncated` 提醒调用者正文或参数被截短，不应当作完整原文。[条目定义](../../app/contracts/conversation.py#L68-L105) · [角色与工具记录测试](../../tests/test_conversation_history.py#L37-L68)
 
 ### 从一条工具记录能得出什么结论？
 
-以上面的响应为例，`flow_id=42` 是整页的查询对象，`attempt_id=3` 是这条记录的执行归属。记录中出现 `exec_command` 和字符串形式的 `arguments`，说明历史里有一次调用；要知道测试有没有通过，应继续找同一会话、同一 `call_id` 的 `tool_result` 并读其正文。不能仅凭函数名或助手随后说的「完成」填一条成功结果。若调用和结果刚好在两页，保留调用直到读到下一页；若中间有缺口，标为未找到结果。`timestamp` 允许为空，不要因缺少时间就扔掉调用，或把它和另一轮恰好同名的命令配成一对。[字段约束](../../app/contracts/conversation.py#L66-L100)
+以上面的响应为例，`flow_id=42` 是整页的查询对象，`attempt_id=3` 是这条记录的执行归属。记录中出现 `exec_command` 和字符串形式的 `arguments`，说明历史里有一次调用；要知道测试有没有通过，应继续找同一会话、同一 `call_id` 的 `tool_result` 并读其正文。不能仅凭函数名或助手随后说的「完成」填一条成功结果。若调用和结果刚好在两页，保留调用直到读到下一页；若中间有缺口，标为未找到结果。`timestamp` 允许为空，不要因缺少时间就扔掉调用，或把它和另一轮恰好同名的命令配成一对。[字段约束](../../app/contracts/conversation.py#L68-L109)
 
 一个实际的 [Codex 读取用例](../../tests/test_conversation_history.py#L37-L68)依次写入用户的 `Fix PR feedback`、对应的重复通知、内部推理、公开的 `Checking tests`、运行 `pytest` 的调用和 `passed` 结果。用两条为上限开始读，只得到用户与助手的公开消息；续页得到调用和结果，两者的 `call_id` 都是 `c1`。这里不能以「源文件行数减去显示条数」估计丢了几条消息，因为跳过重复通知和内部内容本来就是格式转换的一部分。
 
@@ -61,7 +61,7 @@ Amp 的例子展示了另一个区别。一条原生消息可以含多个块：�
 | 调用边界 | 传什么，返回什么 |
 |---|---|
 | [HTTP 路由](../../app/controler/http/api.py#L139-L170) → [ConversationService.read](../../app/controler/workers/conversation.py#L118-L128) | 路由完成 owner 验证后传 `flow_id=42, cursor=None, limit=1`。服务负责返回整个 `ConversationPage`，客户端不提供 Worker 地址或后端会话 ID。 |
-| [HistoryWindows.read](../../app/controler/workers/history.py#L156-L173) → [ConversationBroker.query](../../app/controler/workers/conversation.py#L41-L75) | 窗口用 `session_worker(3)` 找到 `worker-a`，传给 Broker 的是这个 Worker ID 和 `HistoryQuery`。数据库归属查询已结束，等 Worker 回包时不持有 Flow 事务。Broker 返回经过校验的 `HistoryPage`，它只描述这一份源记录。 |
+| [HistoryWindows.read](../../app/controler/workers/history.py#L154-L164) → [ConversationBroker.query](../../app/controler/workers/conversation.py#L41-L75) | 窗口用 `session_worker(3)` 找到 `worker-a`，传给 Broker 的是这个 Worker ID 和 `HistoryQuery`。数据库归属查询已结束，等 Worker 回包时不持有 Flow 事务。Broker 返回经过校验的 `HistoryPage`，它只描述这一份源记录。 |
 | [WorkerBusinessCallbacks.on_history](../../app/worker/transport/business.py#L114-L128) → [WorkerRuntime.read_history](../../app/worker/runtime.py#L386-L411) | Worker 按会话 ID 选读取器，`T-` 开头交给 Amp，`agy-` 开头交给 agy，裸 UUID 交给 Codex；只在发出的副本上处理文件链接。读到的页或 `ConversationFailure` 错误码由[回包逻辑](../../app/worker/transport/business.py#L86-L96)关联到原调用。control 再给条目标上 Attempt 3，并生成供下次 GET 使用的外层游标。 |
 
 例如 Worker 的历史和模型目录查询共用两个异步查询名额，用满时 `on_history` 直接回 `query_busy`。即使 Broker 自己还有名额，这次 GET 也会返回 503：由 HTTP 客户端稍后按原游标重读，运行中的编码 Job 不参与重试。[Worker 名额检查](../../app/worker/transport/business.py#L53-L71) · [HTTP 错误映射](../../app/controler/http/api.py#L161-L166)
@@ -88,7 +88,7 @@ Amp 新采集的条目用工具调用 ID 区分调用与结果，普通文本的
 
 举个回包格式错误的例子：客户端要 `limit=1`，Worker 确实回答了这次请求，且条目也来自正确的 session，却送回两条。Broker 拒绝整页，HTTP 为 `502 invalid_response`，不会替它裁成一条后发布。否则下一游标可能已经越过第二条，客户将永远少读一条。同样，Worker 声明 `has_more=true` 却没给 `next_cursor` 时，control 也不能代猜下一位置。这里的 502 与检索成功但 `items=[]` 是两种结果；不要用吞掉异常并返回空数组的方式兼容它们。[源页校验](../../app/controler/workers/conversation.py#L49-L75) · [坏页用例](../../tests/test_conversation_proxy.py#L280-L325)
 
-`read(flow_id, cursor, limit)` 在这层校验之外负责整个 Flow 的范围。外层游标包含与有序 Attempt、session 和代次有关的指纹。即使原来的后端文件还在，如果这份清单变了，服务也不能保证按照旧清单继续读不会漏掉一轮；旧游标会失效。内层游标则必须属于正在读的 session，源位置非负，身份字段合法。两层分别回答「清单里的哪一段」和「这一段的哪里」，客户端一律保存服务交付的外层值即可。[外层校验](../../app/controler/workers/conversation.py#L128-L153) · [内层校验](../../app/contracts/conversation.py#L19-L53)
+`read(flow_id, cursor, limit)` 在这层校验之外负责整个 Flow 的范围。外层游标包含与有序 Attempt、session 和代次有关的指纹。即使原来的后端文件还在，如果这份清单变了，服务也不能保证按照旧清单继续读不会漏掉一轮；旧游标会失效。内层游标则必须属于正在读的 session，源位置非负，身份字段合法。两层分别回答「清单里的哪一段」和「这一段的哪里」，客户端一律保存服务交付的外层值即可。[外层校验](../../app/controler/workers/conversation.py#L128-L153) · [内层校验](../../app/contracts/conversation.py#L21-L54)
 
 ## 分页与轮询
 
@@ -129,9 +129,9 @@ Amp 新采集的条目用工具调用 ID 区分调用与结果，普通文本的
 
 [read_flow_history](../../app/controler/workers/flow/service.py) 只接受仍在编码的调用方，目标必须属于同一安装和仓库、有未释放的执行绑定，且未归档、未停止、非历史导入。读取当前 Attempt 时优先选正式会话，首次编码期间可以使用当前 Job 的观测值。
 
-首次授权得到[来源快照](../../app/controler/workers/history.py#L64-L85)，记录调用方 Job、目标执行绑定、Attempt、会话和代次。一次查询最多创建一个读取窗口。每次返回页面或不可用状态前，控制端重新鉴权并将新快照与首次快照比较。来源变化时丢弃在途结果，返回 `cursor_invalid`。同一轮的观测会话经终态确认后，原游标仍然有效。
+首次授权得到[来源快照](../../app/controler/workers/history.py#L58-L79)，记录调用方 Job、目标执行绑定、Attempt、会话和代次。一次查询最多创建一个读取窗口。每次返回页面或不可用状态前，控制端重新鉴权并将新快照与首次快照比较。来源变化时丢弃在途结果，返回 `cursor_invalid`。同一轮的观测会话经终态确认后，原游标仍然有效。
 
-此路径用 `worker.history(read_only=true)`，禁用文件登记、截图落盘及 Amp 导出回填。Worker 清空工具内容并将配对 ID 摘要化。Controller 只选取 user 和 assistant 正文与匿名工具状态。工具结果只更新匹配的调用。控制台和 fork 保留默认读取方式。
+此路径用 `worker.history(read_only=true)`，禁用文件登记、截图落盘及 Amp 导出回填。Worker 清空工具内容并将配对 ID 摘要化。Worker、Controller 和 fork 共用 [HistoryItem.public_role](../../app/contracts/conversation.py#L83-L88) 筛选 user 和 assistant 消息。查询结果只包含这些消息的正文与匿名工具状态。工具结果只更新匹配的调用。控制台和 fork 保留默认读取方式。
 
 Worker [按格式脱敏](../../app/worker/workspace/credentials.py)正文中回显的完整临时 MCP 令牌，即使没有 `Bearer` 前缀、签发任务已结束也能识别。读取不会改写原始会话文件。旧版签发的无标记裸令牌无法靠格式识别。
 

@@ -407,7 +407,7 @@ class WorkerRuntime:
         if query.read_only:
             # No attachment publication, file capabilities or raw tool payloads on this wire.
             for item in page.items:
-                if item.kind != "message" or item.role not in ("user", "assistant"):
+                if item.public_role is None:
                     item.content = ConversationContent()
                 if item.call_id:
                     item.call_id = hashlib.sha256(item.call_id.encode()).hexdigest()

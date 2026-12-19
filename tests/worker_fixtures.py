@@ -8,6 +8,8 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
+import httpx
+import pytest
 from pydantic import SecretStr
 
 from app.communication.session import Session
@@ -24,6 +26,36 @@ from app.worker.runtime import WebSocketTransport, WorkerRuntime
 from tests.fakes import Socket
 from tests.wire import default_inventory as inventory
 from tests.wire import register_message
+
+
+class UnexpectedFlowTools:
+    """Fail on any Flow interaction the test caller has not opted into."""
+
+    async def read_flow_history(self, query):
+        raise AssertionError("unexpected history request")
+
+    async def flow_command(self, command):
+        raise AssertionError("unexpected Flow command")
+
+    async def search_flows(self, query):
+        raise AssertionError("unexpected task search")
+
+
+async def call_mcp(client: httpx.AsyncClient, context, name: str, *, error=None, hidden=(), **arguments):
+    """Call a real assignment endpoint. Check the whole response before exposing test diagnostics."""
+    response = await client.post(context.mcp_url, headers={
+        "Authorization": f"Bearer {context.mcp_token.get_secret_value()}",
+    }, json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+        "name": name, "arguments": arguments,
+    }})
+    if any(marker in response.text for marker in hidden):
+        pytest.fail("Private history data reached the MCP caller")
+    result = response.json()["result"]
+    if error:
+        assert result["isError"] and error == result["content"][0]["text"], result
+        return
+    assert not result.get("isError"), result
+    return result.get("structuredContent")
 
 
 class ManagedTasks(list[asyncio.Task[Any]]):

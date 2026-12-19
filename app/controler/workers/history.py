@@ -28,12 +28,6 @@ if TYPE_CHECKING:
     from app.controler.workers.conversation import ConversationService
 
 
-def public_message(item: HistoryItem) -> str:
-    if item.kind == "message" and item.role in ("user", "assistant"):
-        return item.content.text
-    return ""
-
-
 class PendingTools[T](defaultdict[str, deque[T]]):
     """Match parallel calls FIFO per key, independently of page boundaries."""
 
@@ -102,9 +96,8 @@ def visible_item(
         return ToolStatus(ref=ref, status="not_complete")
     if (finished := pending.finish(item)) is not None:
         return ToolStatus(ref=finished, status="completed")
-    text = public_message(item)
-    if text.strip() and item.role in ("user", "assistant"):
-        return HistoryMessage(role=item.role, text=text[:text_limit], truncated=item.truncated or len(text) > text_limit)
+    if (role := item.public_role) and (text := item.content.text).strip():
+        return HistoryMessage(role=role, text=text[:text_limit], truncated=item.truncated or len(text) > text_limit)
     return None
 
 
@@ -146,23 +139,21 @@ class HistoryWindows:
     @property
     def archive_key(self) -> str | None:
         """Duplicate formal sessions belong to the earliest Attempt in the HTTP archive."""
-        if self.identity.session_id:
-            try:
-                HistoryQuery(session_id=self.identity.session_id)
-            except ValidationError as exc:
-                raise ConversationFailure("history_unreadable") from exc
-        return self.identity.session_id
+        return self._query().session_id if self.identity.session_id else None
 
-    async def read(self, cursor: str | None = None, limit: int = 100) -> HistoryPage:
-        """Read a native page. Only the live MCP binding permits provisional history."""
+    def _query(self, cursor: str | None = None, limit: int = 100) -> HistoryQuery:
         if not self.identity.session_id:
             raise ConversationFailure("no_session")
         try:
-            query = HistoryQuery(
+            return HistoryQuery(
                 session_id=self.identity.session_id, cursor=cursor, limit=limit, read_only=self._read_only,
             )
         except ValidationError as exc:
             raise ConversationFailure("cursor_invalid" if cursor is not None else "history_unreadable") from exc
+
+    async def read(self, cursor: str | None = None, limit: int = 100) -> HistoryPage:
+        """Read a native page. Only the live MCP binding permits provisional history."""
+        query = self._query(cursor, limit)
         if self._worker_id is None:
             self._worker_id = await asyncio.to_thread(self._service.attempts.session_worker, self.identity.attempt_id)
             if self._worker_id is None:

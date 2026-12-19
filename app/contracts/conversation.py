@@ -6,10 +6,11 @@ from typing import Annotated, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 
-AMP_THREAD_PATTERN = r"^T-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$"
+CODEX_THREAD_ID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+AMP_THREAD_PATTERN = rf"^T-{CODEX_THREAD_ID}$"
 SessionId = Annotated[
     str,
-    Field(pattern=r"^(?:T-|agy-)?[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$"),
+    Field(pattern=rf"^(?:T-|agy-)?{CODEX_THREAD_ID}$"),
 ]
 
 
@@ -78,6 +79,13 @@ class HistoryItem(ConversationModel):
     call_id: str | None = Field(default=None, max_length=256)
     content: ConversationContent
     truncated: bool = False
+
+    @property
+    def public_role(self) -> Literal["user", "assistant"] | None:
+        """Only these message bodies can cross a Flow boundary."""
+        if self.kind == "message" and self.role in ("user", "assistant"):
+            return self.role
+        return None
 
 
 class HistoryPage(ConversationModel):

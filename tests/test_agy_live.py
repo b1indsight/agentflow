@@ -21,6 +21,7 @@ from tests.test_worker_executor import assignment_secret
 from tests.test_worker_executor import (
     initial_workspace as initial_workspace,  # noqa: PLC0414 -- fixture re-export
 )
+from tests.worker_fixtures import UnexpectedFlowTools
 
 
 async def _run(cwd: Path, *command: str) -> str:
@@ -44,13 +45,7 @@ async def test_agy_delivers_and_revises_with_real_cli(tmp_path: Path, initial_wo
     executor = WorkerExecutor(tmp_path, agent, worker_id=pool.worker_id, state=journal, workspaces=pool)
     calls: list[tuple[str, str]] = []
 
-    class Delivery:
-        async def read_flow_history(self, query):
-            raise AssertionError("unexpected history request")
-
-        async def flow_command(self, command):
-            raise AssertionError("unexpected Flow command")
-
+    class Delivery(UnexpectedFlowTools):
         async def search_flows(self, query: FlowSearchQuery) -> FlowSearchPage:
             return FlowSearchPage(items=[], counts={}, next_cursor=None, has_more=False)
 

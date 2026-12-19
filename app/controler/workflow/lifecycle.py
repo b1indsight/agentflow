@@ -8,6 +8,7 @@ from app.contracts.protocol.execution import CodingResult, Succeeded
 from app.contracts.receipts import decode_result_inbox
 from app.contracts.result_models import ResultPending
 from app.controler.workflow.initial import initial_delivery_mismatch
+from app.controler.workflow.plans import observed_session_error
 from app.controler.workflow.revisions import (
     revision_mismatch,
 )
@@ -177,8 +178,8 @@ async def prove_reopen(
         if not isinstance(message, Succeeded):
             return None, "old coding execution failed; repository requires manual reconciliation"
         result = message.result
-        if isinstance(result, CodingResult) and job.observed_session_id and result.session_id != job.observed_session_id:
-            return None, "coding result does not match the observed session"
+        if error := observed_session_error(job, message):
+            return None, error
         if isinstance(result, CodingResult) and not job.continues_pr:
             attempt = attempts.get_current_attempt(flow)
             call = tool_calls.for_delivery(job.id, result.delivery_receipt)

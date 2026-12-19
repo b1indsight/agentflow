@@ -102,6 +102,35 @@ type FlowCommandOutcome = int | list[HistoryItem]
 type FlowCommand = CreateFlow | SendCodingCommand | ForkFlow
 
 
+FLOW_COMMANDS: dict[str, tuple[type[FlowCommand], str]] = {
+    "create_flow": (CreateFlow, "Create a Flow with an optional base branch and coding model. Returns flow_id."),
+    "fork_flow": (
+        ForkFlow,
+        (
+            "Summarize requirements and start an independent Flow on the original base branch. "
+            "Use the recorded starting commit when available. "
+            "Only the source Flow's current Attempt is available. Defaults to its latest message. "
+            "Use through for an inclusive literal excerpt. If ambiguous, ask the user "
+            "to choose, then replace through with through_item_id. A unique selection waits for creation and returns flow_id."
+        ),
+    ),
+    "send_coding_command": (
+        SendCodingCommand,
+        "Queue a coding instruction by Flow ID, including across repositories and installations. Returns flow_id.",
+    ),
+}
+
+
+def flow_tool_names(*, allow_open_pr: bool = True, allow_commands: bool = True) -> list[str]:
+    """List the MCP capabilities shared by the coding client and assignment server."""
+    names = ["request_user_input"]
+    if allow_open_pr:
+        names.extend(("open_pr", "search_flows"))
+    if allow_commands:
+        names.extend(("read_flow_history", *FLOW_COMMANDS))
+    return names
+
+
 class CreateFlowCall(_ExecutionCall):
     method: Literal["flow.create_flow"]
     arguments: ExecutionIdentity

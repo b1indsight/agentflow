@@ -61,7 +61,7 @@ Worker 根据持久 journal 停止执行，或用 `not_received` 确认未接单
 
 ### 编码尚未退出时，其他 Flow 如何读取进度？
 
-[Worker](../../app/worker/transport/state.py) 先发送 `server.execution_started` 再启动执行。[Codex 驱动](../../app/worker/agents/codex/__init__.py) 从 stdout 的完整 JSONL 行提取首个有效 `thread.started`，通过执行上下文通知 Worker。在同一执行重新获得授权时，Worker 也会发送 `server.session_started`。
+[Worker](../../app/worker/transport/state.py) 先发送 `server.execution_started` 再启动执行。[Codex 驱动](../../app/worker/agents/codex/__init__.py) 从 stdout 的完整 JSONL 行提取首个有效 `thread.started`，通过执行上下文通知 Worker。终态复用同一个解析结果，忽略格式无效的 ID。最后一行没有换行符时，驱动在进程结束后解析这一行，供终态补登记。在同一执行重新获得授权时，Worker 也会发送 `server.session_started`。
 
 [分配存储](../../app/persistence/assignments.py) 核验当前连接、分配和 Attempt 后，只把 ID 写入 `jobs.observed_session_id`。这个字段供只读查询定位正在写入的会话，恢复、重试、控制台和 fork 都不读取它。[终态处理](../../app/controler/workflow/results.py) 在交付前核对 ID，缺少早报时仍用结果登记正式会话。
 

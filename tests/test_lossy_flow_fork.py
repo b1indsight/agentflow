@@ -20,7 +20,7 @@ from tests.test_conversation_history import SESSION, message, rollout
 from tests.test_remote_e2e import remote_connection
 from tests.test_remote_e2e import remote_flow as remote_flow  # noqa: PLC0414
 from tests.test_vcs import _git
-from tests.worker_fixtures import StubInference
+from tests.worker_fixtures import StubInference, call_mcp
 
 
 @pytest.mark.parametrize("legacy", [False, True], ids=["pinned", "branch-only"])
@@ -68,38 +68,15 @@ async def test_fork_from_mcp_preserves_checkout_and_creates_once(
                 patch.setattr("app.worker.execution.executor.WorkspaceInitResult", lambda **_: WorkspaceInitResult())
             context, original = await asyncio.wait_for(coding.get(), 10)
 
-        async def call(name, *, error=None, **selector):
-            response = await client.post(context.mcp_url, headers={
-                "Authorization": f"Bearer {context.mcp_token.get_secret_value()}",
-            }, json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
-                "name": name, "arguments": {"flow_id": source.id, **selector},
-            }})
-            reply = response.json()["result"]
-            if error:
-                assert reply["isError"] and error in reply["content"][0]["text"], reply
-                return
-            assert not reply.get("isError"), reply
-            return reply["structuredContent"]
-
         async def fork(**selector):
-            return await call("fork_flow", **selector)
+            return await call_mcp(client, context, "fork_flow", flow_id=source.id, **selector)
 
-        await fork(error="no_session")
+        if not legacy:
+            await fork(error="no_session")
         attempt = store.attempts.get_current_attempt(source)
         attempt.codex_session_id = SESSION
         store.attempts.update_attempt(attempt)
 
-        old_page = await server.conversations.read(source.id, None, 1)
-        assert old_page.items[0].content.text == "Obsolete CSV request"
-        live = await call("read_flow_history")
-        assert live["attempt_id"] == attempt.id
-        assert [item["text"] for item in live["items"] if item["kind"] == "message"] == [
-            "Export CSV and JSON.", "Use UTF-8?", requirements, "Compress it too.",
-        ]
-        with pytest.raises(ConversationFailure, match="cursor_invalid"):
-            await server.conversations.read(source.id, live["next_cursor"], 1)
-        await call("read_flow_history", cursor=old_page.next_cursor, error="cursor_invalid")
-        await fork(through_item_id=old_page.items[0].id, error="position_not_found")
         matches = await fork(through="CSV")
         assert matches["state"] == "ambiguous"
         assert [c["excerpt"] for c in matches["candidates"]] == ["Export CSV and JSON.", requirements]
@@ -109,6 +86,18 @@ async def test_fork_from_mcp_preserves_checkout_and_creates_once(
         initial = store.jobs.latest_initial(source.required_attempt_id)
         assert initial.result_payload["terminal"]["result"].get("base_sha") == (None if legacy else baseline)
         if not legacy:
+            old_page = await server.conversations.read(source.id, None, 1)
+            assert old_page.items[0].content.text == "Obsolete CSV request"
+            await fork(through_item_id=old_page.items[0].id, error="position_not_found")
+            live = await call_mcp(client, context, "read_flow_history", flow_id=source.id)
+            assert live["attempt_id"] == attempt.id
+            assert [item["text"] for item in live["items"] if item["kind"] == "message"] == [
+                "Export CSV and JSON.", "Use UTF-8?", requirements, "Compress it too.",
+            ]
+            with pytest.raises(ConversationFailure, match="cursor_invalid"):
+                await server.conversations.read(source.id, live["next_cursor"], 1)
+            await call_mcp(client, context, "read_flow_history", flow_id=source.id, cursor=old_page.next_cursor, error="cursor_invalid")
+
             # A recorded SHA pins the checkout even if the base branch advances.
             _git("commit", "--allow-empty", "-m", "advance trunk", cwd=original)
             _git("push", "origin", "HEAD:trunk", cwd=original)
@@ -163,16 +152,18 @@ async def test_fork_from_mcp_preserves_checkout_and_creates_once(
         await server.results.apply(summary.id)
         assert len(store.database.all("SELECT id FROM flows")) == 2
 
-        if not legacy:
-            # A valid Git SHA swapped into the receipt must not override its original digest.
-            other = await _required_stdout("workspace", "git", "rev-parse", "HEAD~1", cwd=original)
-            assert other != baseline
-            store.database.exec(
-                "UPDATE jobs SET result_payload=jsonb_set(result_payload,'{terminal,result,base_sha}',to_jsonb(%s::text))"
-                " WHERE id=%s", (other, initial.id),
-            )
-            await asyncio.wait_for(fork(through_item_id=cutoff, error="invalid_fork_baseline"), 10)
-            assert len(store.database.all("SELECT id FROM flows")) == 2
+        if legacy:
+            return
+
+        # A valid Git SHA swapped into the receipt must not override its original digest.
+        other = await _required_stdout("workspace", "git", "rev-parse", "HEAD~1", cwd=original)
+        assert other != baseline
+        store.database.exec(
+            "UPDATE jobs SET result_payload=jsonb_set(result_payload,'{terminal,result,base_sha}',to_jsonb(%s::text))"
+            " WHERE id=%s", (other, initial.id),
+        )
+        await asyncio.wait_for(fork(through_item_id=cutoff, error="invalid_fork_baseline"), 10)
+        assert len(store.database.all("SELECT id FROM flows")) == 2
 
         # Summary failures reach the original call and never create a Flow.
         monkeypatch.setattr(worker, "infer", StubInference(text=" ").infer)
