@@ -1,7 +1,6 @@
 """Select an inclusive conversation prefix and redact it before inference."""
 
 import re
-from collections import defaultdict, deque
 from xml.etree import ElementTree as ET
 
 from pydantic import ValidationError
@@ -9,6 +8,7 @@ from pydantic import ValidationError
 from app.contracts.conversation import ConversationContent, ConversationFailure, HistoryItem
 from app.contracts.protocol.tools import CreateFlow, ForkFlow
 from app.controler.workers.conversation import ConversationService
+from app.controler.workers.history import PendingTools, public_message
 from app.controler.workflow.inference import JobInference
 from app.domain.inference_models import (
     MAX_INPUT_BYTES,
@@ -21,27 +21,6 @@ from app.persistence.database import Database
 
 class ForkRejected(Exception):
     """A public reason why the requested snapshot cannot be used."""
-
-
-def public_message(item: HistoryItem) -> str:
-    if item.kind == "message" and item.role in ("user", "assistant"):
-        return item.content.text
-    return ""
-
-
-class PendingTools[T](defaultdict[str, deque[T]]):
-    """Match parallel calls FIFO per key, independently of page boundaries."""
-
-    def __init__(self) -> None:
-        super().__init__(deque)
-
-    def finish(self, item: HistoryItem) -> T | None:
-        if item.kind != "tool_result" or not item.call_id or not (queue := self.get(item.call_id)):
-            return None
-        value = queue.popleft()
-        if not queue:
-            del self[item.call_id]
-        return value
 
 
 async def select_history(
@@ -83,8 +62,7 @@ async def select_history(
             node = ET.Element("masked", type=kind)
             if kind == "tool_call":
                 node.attrib.update(count="1", status="not_complete")
-                if item.call_id:
-                    pending[item.call_id].append(node)
+                pending.start(item, node)
             nodes.append(node)
         if size > MAX_INPUT_BYTES or len(nodes) > MAX_INPUT_BYTES:
             raise ForkRejected("history_limit")

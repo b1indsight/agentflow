@@ -7,8 +7,8 @@
 用 Flow 查会话，要回答三个问题：谁有权读、该去哪里读、哪些记录属于这次查询。下面按请求经过的顺序列出各模块的职责；排查错误时也可以据此判断应该看 control 还是 Worker。
 
 - **HTTP 入口**在 control 上。它识别 owner，校验 Flow ID 和分页参数，启动一次只读查询，把查不到 Flow、等待超时等结果译成 HTTP 状态。调用者只需要能访问 control，不需要知道执行机的地址，更不需要在浏览器里持有 Worker 的连接凭据。[入口实现](../../app/controler/http/api.py#L139-L171)
-- **归属与分页服务**把一个 Flow 下的多轮执行整理成有序的会话清单。Flow 是用户跟踪的任务，Attempt 是该任务的一轮执行；后端 session 是编码工具实际写对话的地方。三者不能互换：一轮尚未启动时可能还没有 session，重新开工后还是原来的 Flow，却可能要去另一台机器找另一份记录。[清单构造](../../app/controler/workers/conversation.py#L114-L150)
-- **Broker 和 Worker 传输层**负责一次有期限的问答。Broker 在 control 的已注册连接中找到指定 Worker；Worker 收到请求后交给自己的历史读取逻辑。连接上还可能有其他请求或业务结果，所以仅仅收到一个看起来像历史页的回复，并不代表能把它交给这次 GET。[发起请求](../../app/controler/workers/conversation.py#L48-L82) · [回包关联测试](../../tests/test_conversation_proxy.py#L429)
+- **归属与分页服务**把一个 Flow 下的多轮执行整理成有序的会话清单。Flow 是用户跟踪的任务，Attempt 是该任务的一轮执行；后端 session 是编码工具实际写对话的地方。三者不能互换：一轮尚未启动时可能还没有 session，重新开工后还是原来的 Flow，却可能要去另一台机器找另一份记录。[清单构造](../../app/controler/workers/conversation.py#L87-L103)
+- **Broker 和 Worker 传输层**负责一次有期限的问答。Broker 在 control 的已注册连接中找到指定 Worker；Worker 收到请求后交给自己的历史读取逻辑。连接上还可能有其他请求或业务结果，所以仅仅收到一个看起来像历史页的回复，并不代表能把它交给这次 GET。[发起请求](../../app/controler/workers/conversation.py#L34-L75) · [回包关联测试](../../tests/test_conversation_proxy.py#L409)
 - **源记录读取器**在 Worker 进程一侧工作。Codex 读取本机 rollout，Amp 读取 worker 采集的公开事件，agy 读取本机 transcript。三个驱动都返回 [`HistoryPage`](../../app/contracts/conversation.py)。消费者应原样使用 `next_cursor`；条目 ID 不是文件行号。
 
 还有一个容易混淆的读者：control 的后台采集器也调用这个服务，但它会另外把归一化的条目交给活动存储。网页请求 `/activity` 时看的是那次发布的内容；直接请求 `/conversation` 时，则会触发本次 Worker 读取。比如 Worker 掉线后，前者仍能给出早先保存的说明，后者可能返回 503。选择接口取决于要核对「已保存了什么」还是「现在还能从源头读到什么」。[采集与发布](../../app/controler/console/sync.py#L102-L121)
@@ -52,17 +52,17 @@ Amp 的例子展示了另一个区别。一条原生消息可以含多个块：�
 
 ## 谁找到原来的 Worker？
 
-`ConversationService` 先查 Flow 和执行绑定，再按 Attempt 的创建时间、ID 排序，从 `codex_session_id` 取会话（该字段也承载 Amp 和 agy 会话 ID），对相同 session 保留首次归属，最多 128 个。读每一页前，它按该 Attempt 最近一次有 Worker 的 `initial` / `revision` 作业选 Worker。于是即使重新开工时换了机器，也不会向新机器索取旧轮次的历史。[归属查询](../../app/persistence/flows.py#L273-L289) · [两台 Worker 的行为测试](../../tests/test_single_session_history.py#L39-L105)
+`ConversationService` 先查 Flow 和执行绑定，再按 Attempt 的创建时间、ID 排序，从 `codex_session_id` 取会话（该字段也承载 Amp 和 agy 会话 ID），对相同 session 保留首次归属，最多 128 个。读每一页前，[HistoryWindows](../../app/controler/workers/history.py) 按该 Attempt 最近一次有 Worker 的 `initial` / `revision` 作业选 Worker。于是即使重新开工时换了机器，也不会向新机器索取旧轮次的历史。[归属查询](../../app/persistence/flows.py#L273-L289) · [两台 Worker 的行为测试](../../tests/test_single_session_history.py#L39-L105)
 
-`ConversationBroker` 在这台 Worker 的在线连接上发送一次 `worker.history`：交给后端 `session_id`、`cursor`、`limit` 和可选的 `read_only`。回复要匹配本次调用和连接，Broker 还检查会话 ID、条目数、ID 前缀和续读位置。只有 control 能给结果附上 `attempt_id`、`session_id`、`session_generation`。断连不会把旧请求改投另一台机器；查询取消或超时会释放名额。[请求与回包校验](../../app/controler/workers/conversation.py#L39-L110) · [标注与翻页](../../app/controler/workers/conversation.py#L179-L227)
+`ConversationBroker` 在这台 Worker 的在线连接上发送一次 `worker.history`：交给后端 `session_id`、`cursor`、`limit` 和可选的 `read_only`。回复要匹配本次调用和连接，Broker 还检查会话 ID、条目数、ID 前缀和续读位置。只有 control 能给结果附上 `attempt_id`、`session_id`、`session_generation`。断连不会把旧请求改投另一台机器；查询取消或超时会释放名额。[请求与回包校验](../../app/controler/workers/conversation.py#L34-L75) · [标注与翻页](../../app/controler/workers/conversation.py#L151-L191)
 
 以开头的请求为例，假设 Attempt 3 在 `worker-a` 上执行。沿一次读取看，三处的“页”各有用途：
 
 | 调用边界 | 传什么，返回什么 |
 |---|---|
-| [HTTP 路由](../../app/controler/http/api.py#L139-L170) → [ConversationService.read](../../app/controler/workers/conversation.py#L141-L150) | 路由完成 owner 验证后传 `flow_id=42, cursor=None, limit=1`。服务负责返回整个 `ConversationPage`，客户端不提供 Worker 地址或后端会话 ID。 |
-| [服务按 Attempt 查归属](../../app/controler/workers/conversation.py#L177-L198) → [ConversationBroker.query](../../app/controler/workers/conversation.py#L48-L81) | 服务用 `session_worker(3)` 找到 `worker-a`，传给 Broker 的是这个 Worker ID 和 `HistoryQuery`。数据库归属查询已结束，等 Worker 回包时不持有 Flow 事务。Broker 返回经过校验的 `HistoryPage`，它只描述这一份源记录。 |
-| [WorkerBusinessCallbacks.on_history](../../app/worker/transport/business.py#L53-L62) → [WorkerRuntime.read_history](../../app/worker/runtime.py#L268-L278) | Worker 按会话 ID 选读取器，`T-` 开头交给 Amp，`agy-` 开头交给 agy，裸 UUID 交给 Codex；只在发出的副本上处理文件链接。读到的页或 `ConversationFailure` 错误码由[回包逻辑](../../app/worker/transport/business.py#L86-L96)关联到原调用。control 再给条目标上 Attempt 3，并生成供下次 GET 使用的外层游标。 |
+| [HTTP 路由](../../app/controler/http/api.py#L139-L170) → [ConversationService.read](../../app/controler/workers/conversation.py#L119-L129) | 路由完成 owner 验证后传 `flow_id=42, cursor=None, limit=1`。服务负责返回整个 `ConversationPage`，客户端不提供 Worker 地址或后端会话 ID。 |
+| [HistoryWindows.read](../../app/controler/workers/history.py#L154-L171) → [ConversationBroker.query](../../app/controler/workers/conversation.py#L41-L75) | 窗口用 `session_worker(3)` 找到 `worker-a`，传给 Broker 的是这个 Worker ID 和 `HistoryQuery`。数据库归属查询已结束，等 Worker 回包时不持有 Flow 事务。Broker 返回经过校验的 `HistoryPage`，它只描述这一份源记录。 |
+| [WorkerBusinessCallbacks.on_history](../../app/worker/transport/business.py#L114-L128) → [WorkerRuntime.read_history](../../app/worker/runtime.py#L386-L411) | Worker 按会话 ID 选读取器，`T-` 开头交给 Amp，`agy-` 开头交给 agy，裸 UUID 交给 Codex；只在发出的副本上处理文件链接。读到的页或 `ConversationFailure` 错误码由[回包逻辑](../../app/worker/transport/business.py#L86-L96)关联到原调用。control 再给条目标上 Attempt 3，并生成供下次 GET 使用的外层游标。 |
 
 例如 Worker 的历史和模型目录查询共用两个异步查询名额，用满时 `on_history` 直接回 `query_busy`。即使 Broker 自己还有名额，这次 GET 也会返回 503：由 HTTP 客户端稍后按原游标重读，运行中的编码 Job 不参与重试。[Worker 名额检查](../../app/worker/transport/business.py#L53-L71) · [HTTP 错误映射](../../app/controler/http/api.py#L161-L166)
 
@@ -84,27 +84,27 @@ Amp 新采集的条目用工具调用 ID 区分调用与结果，普通文本的
 
 ### 方法契约：什么样的回包可以交给调用者？
 
-从 control 看，`query(worker_id, query)` 要么给出一个校验通过的源页，要么报告失败。`worker_id` 必须对应已注册且已建立连接代次的 Worker；它不是一个可随意换成其他在线节点的负载均衡提示。连接换代后，旧连接上迟到的回复不能完成新请求。等待期间连接关闭，调用者得到 `worker_unavailable`；等待到期得到 `query_timeout`；两条路径和成功路径都会在退出时归还并发名额。[Broker 的进入和退出条件](../../app/controler/workers/conversation.py#L48-L82) · [替换连接的测试](../../tests/test_conversation_proxy.py#L223-L251)
+从 control 看，`query(worker_id, query)` 要么给出一个校验通过的源页，要么报告失败。`worker_id` 必须对应已注册且已建立连接代次的 Worker；它不是一个可随意换成其他在线节点的负载均衡提示。连接换代后，旧连接上迟到的回复不能完成新请求。等待期间连接关闭，调用者得到 `worker_unavailable`；等待到期得到 `query_timeout`；两条路径和成功路径都会在退出时归还并发名额。[Broker 的进入和退出条件](../../app/controler/workers/conversation.py#L34-L75) · [替换连接的测试](../../tests/test_conversation_proxy.py#L223-L251)
 
-举个回包格式错误的例子：客户端要 `limit=1`，Worker 确实回答了这次请求，且条目也来自正确的 session，却送回两条。Broker 拒绝整页，HTTP 为 `502 invalid_response`，不会替它裁成一条后发布。否则下一游标可能已经越过第二条，客户将永远少读一条。同样，Worker 声明 `has_more=true` 却没给 `next_cursor` 时，control 也不能代猜下一位置。这里的 502 与检索成功但 `items=[]` 是两种结果；不要用吞掉异常并返回空数组的方式兼容它们。[源页校验](../../app/controler/workers/conversation.py#L84-L110) · [坏页用例](../../tests/test_conversation_proxy.py#L280-L325)
+举个回包格式错误的例子：客户端要 `limit=1`，Worker 确实回答了这次请求，且条目也来自正确的 session，却送回两条。Broker 拒绝整页，HTTP 为 `502 invalid_response`，不会替它裁成一条后发布。否则下一游标可能已经越过第二条，客户将永远少读一条。同样，Worker 声明 `has_more=true` 却没给 `next_cursor` 时，control 也不能代猜下一位置。这里的 502 与检索成功但 `items=[]` 是两种结果；不要用吞掉异常并返回空数组的方式兼容它们。[源页校验](../../app/controler/workers/conversation.py#L49-L75) · [坏页用例](../../tests/test_conversation_proxy.py#L280-L325)
 
-`read(flow_id, cursor, limit)` 在这层校验之外负责整个 Flow 的范围。外层游标包含与有序 Attempt、session 和代次有关的指纹。即使原来的后端文件还在，如果这份清单变了，服务也不能保证按照旧清单继续读不会漏掉一轮；旧游标会失效。内层游标则必须属于正在读的 session，源位置非负，身份字段合法。两层分别回答「清单里的哪一段」和「这一段的哪里」，客户端一律保存服务交付的外层值即可。[外层校验](../../app/controler/workers/conversation.py#L151-L186) · [内层校验](../../app/contracts/conversation.py#L19-L53)
+`read(flow_id, cursor, limit)` 在这层校验之外负责整个 Flow 的范围。外层游标包含与有序 Attempt、session 和代次有关的指纹。即使原来的后端文件还在，如果这份清单变了，服务也不能保证按照旧清单继续读不会漏掉一轮；旧游标会失效。内层游标则必须属于正在读的 session，源位置非负，身份字段合法。两层分别回答「清单里的哪一段」和「这一段的哪里」，客户端一律保存服务交付的外层值即可。[外层校验](../../app/controler/workers/conversation.py#L129-L154) · [内层校验](../../app/contracts/conversation.py#L19-L53)
 
 ## 分页与轮询
 
-每个 HTTP 页最多检查一个 session。内层游标指向该源记录的位置；外层游标绑定 Flow、有序会话及代次。`sessions` 只描述本页：`starts_at_beginning` 表示是否从该会话开头查起，`reached_end` 表示返回的源页已无下一页。最后一条记录来自旧 session 时，可以同时看到 `reached_end: true` 和 `has_more: true`，此时下一次 GET 会切换到另一个 session。最终 `has_more: false` 表示本次已经追到尾部；保留 EOF 游标稍后再查，可以读到新追加的记录。[续读实现](../../app/controler/workers/conversation.py#L141-L227) · [跨轮续读测试](../../tests/test_conversation_e2e.py#L119-L145)
+每个 HTTP 页最多检查一个 session。内层游标指向该源记录的位置；外层游标绑定 Flow、有序会话及代次。`sessions` 只描述本页：`starts_at_beginning` 表示是否从该会话开头查起，`reached_end` 表示返回的源页已无下一页。最后一条记录来自旧 session 时，可以同时看到 `reached_end: true` 和 `has_more: true`，此时下一次 GET 会切换到另一个 session。最终 `has_more: false` 表示本次已经追到尾部；保留 EOF 游标稍后再查，可以读到新追加的记录。[续读实现](../../app/controler/workers/conversation.py#L119-L191) · [跨轮续读测试](../../tests/test_conversation_e2e.py#L119-L145)
 
 ### 客户端如何保存进度
 
 假设两个会话分别只有一条 `one` 和 `two`。首次请求不带游标，即使上限是 100，仍只收到旧会话的 `one`；`has_more=true` 告诉客户端有第二个会话。下一页拿到 `two`，`has_more=false`。此时可结束本次追读，但要留下第二页的游标。若新会话随后追加 `tail`，用这个游标再次查询就只收到 `tail`。如果从第一页重来，先前的 `one`、`two` 又会出现。这个行为在[双 Worker 与尾部追加测试](../../tests/test_single_session_history.py#L39-L84)中有完整的调用顺序。
 
-实现消费者时，可以让一次页面处理同时保存四项：Flow 标识、本页条目、`sessions` 的覆盖说明和响应给出的续读游标。先处理完条目再确认进度：如果写入条目失败却提前推进游标，下次可能跳过整页；如果先保存条目、确认前断线，可以从原游标再读，并用条目 ID 在同一会话下识别重复。这里描述的是客户端的处理建议；GET 本身没有「已读回执」，也不会替读者记住读到了哪里。[服务构造返回页](../../app/controler/workers/conversation.py#L193-L227)
+实现消费者时，可以让一次页面处理同时保存四项：Flow 标识、本页条目、`sessions` 的覆盖说明和响应给出的续读游标。先处理完条目再确认进度：如果写入条目失败却提前推进游标，下次可能跳过整页；如果先保存条目、确认前断线，可以从原游标再读，并用条目 ID 在同一会话下识别重复。这里描述的是客户端的处理建议；GET 本身没有「已读回执」，也不会替读者记住读到了哪里。[服务构造返回页](../../app/controler/workers/conversation.py#L160-L191)
 
 不要用 `len(items) < limit` 结束循环。读取预算可能先于条数上限用完：测试把扫描预算缩小到读完一个不展示的 `turn_context`，第一页没有条目却给出 `has_more=true`，按游标继续才读到 `later`。反过来，Codex 在尾部碰到一条只写了一半的消息时，此次看不到新内容；等换行和剩余字节齐全，继续轮询才会读到完整的 `Done`。两种空页的操作分别是立即翻页和保留末尾游标稍后再查。[扫描预算用例](../../tests/test_conversation_history.py#L151-L160) · [半行追加用例](../../tests/test_conversation_history.py#L55-L68)
 
 ## 错误与边界
 
-看到空 `items` 时，先读同一响应的状态。有 Flow 但无执行绑定或无会话 ID，首次请求返回 200、`unavailable_reason: no_worker` 或 `no_session`。查到了会话但找不到源记录会标 `sessions[].status: not_found`；`unsupported` 表示有无法识别的内容。旧会话的 Worker 不可用且后面还有会话，则返回 `worker_unavailable` 的空页并允许继续；最后一个会话的 Worker 不可用才返回 HTTP 503。`reached_end` 不能单独证明整段历史完整。[空页与归属处理](../../app/controler/workers/conversation.py#L120-L151) · [旧会话缺失/离线测试](../../tests/test_single_session_history.py#L82-L105)
+看到空 `items` 时，先读同一响应的状态。有 Flow 但无执行绑定或无会话 ID，首次请求返回 200、`unavailable_reason: no_worker` 或 `no_session`。查到了会话但找不到源记录会标 `sessions[].status: not_found`；`unsupported` 表示有无法识别的内容。旧会话的 Worker 不可用且后面还有会话，则返回 `worker_unavailable` 的空页并允许继续；最后一个会话的 Worker 不可用才返回 HTTP 503。`reached_end` 不能单独证明整段历史完整。[空页与归属处理](../../app/controler/workers/conversation.py#L87-L128) · [旧会话缺失/离线测试](../../tests/test_single_session_history.py#L82-L105)
 
 | HTTP | `detail` 或响应 | 如何处理 |
 |---|---|---|
@@ -119,7 +119,7 @@ Amp 新采集的条目用工具调用 ID 区分调用与结果，普通文本的
 
 ### 用同一个 Flow 区分三种「目前读不到」
 
-以一项新建任务为例，没有执行绑定时从第一页读，得到的是 200 空页，`sessions=[]`，并带 `no_worker`。作业分配后已有绑定，但 Attempt 尚未写入会话 ID，再读同一地址，原因变成 `no_session`。这两次返回都没有可推进的页；之后有了会话再从头查询。若此时反而带了来自别处的游标，就不能当作正常首屏，服务会拒绝这个续读位置。[无归属分支](../../app/controler/workers/conversation.py#L120-L151) · [从无绑定到有会话的测试](../../tests/test_conversation_proxy.py#L327-L354)
+以一项新建任务为例，没有执行绑定时从第一页读，得到的是 200 空页，`sessions=[]`，并带 `no_worker`。作业分配后已有绑定，但 Attempt 尚未写入会话 ID，再读同一地址，原因变成 `no_session`。这两次返回都没有可推进的页；之后有了会话再从头查询。若此时反而带了来自别处的游标，就不能当作正常首屏，服务会拒绝这个续读位置。[无归属分支](../../app/controler/workers/conversation.py#L87-L128) · [从无绑定到有会话的测试](../../tests/test_conversation_proxy.py#L327-L354)
 
 另一种情况是已经有合法会话 ID，Worker 也可以接受请求，但文件早已被移走，两个历史目录都找不到它。此时应查看会话条目上的 `not_found`，记录哪一轮缺资料。若找到的文件宣称属于另一个 session，读取器会报 `history_unreadable`，不能把该文件内容当成本轮历史。这能帮助排查人员区分「源不存在」与「不能确认所读的是正确的源」。释放工作区绑定本身也不等于查无此会话；原 Worker 和源仍可用时可继续读历史。[源缺失用例](../../tests/test_single_session_history.py#L92-L105) · [身份不符用例](../../tests/test_conversation_history.py#L69-L85) · [绑定释放后的查询](../../tests/test_conversation_proxy.py#L343-L354)
 
@@ -131,6 +131,6 @@ Amp 新采集的条目用工具调用 ID 区分调用与结果，普通文本的
 
 Worker [按格式脱敏](../../app/worker/workspace/credentials.py)正文中回显的完整临时 MCP 令牌，即使没有 `Bearer` 前缀、签发任务已结束也能识别。读取不会改写原始会话文件。旧版签发的无标记裸令牌无法靠格式识别。
 
-[分页器](../../app/controler/workers/flow/history.py) 首次读取时正向扫描到末尾，保留最近一页。向前翻页会重新读取到上次窗口的起点。增量读取从上次 Worker 位置开始。单次扫描最多 64 页，控制端总时限 35 秒。时间或页数耗尽时分别报 `query_timeout` 或 `history_limit`。正文会按请求条数分配长度预算，截断的条目标记 `truncated`。
+[HistoryWindows](../../app/controler/workers/history.py) 绑定当前 Attempt，首次读取时正向扫描到末尾，保留最近一页。向前翻页会重新读取到上次窗口的起点。增量读取从上次 Worker 位置开始。单次扫描最多 64 页，控制端总时限 35 秒。时间或页数耗尽时分别报 `query_timeout` 或 `history_limit`。正文会按请求条数分配长度预算，截断的条目标记 `truncated`。
 
 Controller 在内存中保存最多 1024 个随机游标，15 分钟后失效。游标关联调用方 Job、目标执行绑定、Attempt、会话和代次，只保存位置和工具配对信息。服务重启、游标被淘汰、源文件替换或来源变化后，需重新读取最近一页。详见[行为测试](../../tests/test_flow_history.py)。

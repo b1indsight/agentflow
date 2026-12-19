@@ -8,6 +8,7 @@ from contextlib import AsyncExitStack
 import httpx
 import pytest
 
+from app.contracts.conversation import ConversationFailure
 from app.controler.workflow.service import ControlService
 from app.domain.models import JobState
 from app.worker.agents.codex import CodexAgent
@@ -126,6 +127,10 @@ Path(sys.argv[sys.argv.index('-o') + 1]).write_text(json.dumps(dict(summary='don
             response_item("function_call", name="secret", arguments="secret", call_id="secret"),
         ])
         first = await read(limit=2)
+        # Only the authorized live read may use an unconfirmed observation.
+        assert (await server.conversations.read(target.id, None, 1)).unavailable_reason == "no_session"
+        with pytest.raises(ConversationFailure, match="no_session"):
+            await anext(server.conversations.iter_items(target.required_attempt_id))
         text, tool = first["items"]
         assert text == {
             "kind": "message", "role": "assistant", "text": "正在检查令牌[REDACTED]的请求头", "truncated": False,
@@ -192,7 +197,7 @@ async def test_fenced_observation_and_terminal_replay(store, prepared_initial, o
 async def test_history_requires_live_caller_and_pinned_target(store, prepared_initial, server_runtime, monkeypatch):
     from unittest.mock import AsyncMock
 
-    from app.contracts.conversation import ConversationFailure, HistoryPage, HistoryQuery
+    from app.contracts.conversation import HistoryPage, HistoryQuery
     from app.contracts.protocol.common import ExecutionIdentity, call_header
     from app.contracts.protocol.tools import FlowHistoryCall, FlowHistoryQuery
     from app.controler.workers.flow.service import FlowToolRejected

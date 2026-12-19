@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import json
 from types import SimpleNamespace
 
@@ -70,7 +71,13 @@ async def test_control_owns_session_order_attribution_and_tail(store, completed_
     )
     first = await service.read(flow.id, None, 100)
     assert len(calls) == 1 and first.has_more
-    second = await service.read(flow.id, first.next_cursor, 100)
+    # Console sync may have stored this cross-Attempt checkpoint before the refactor.
+    scope = hashlib.sha256(json.dumps([
+        "file-links-v4-revision-context", flow.id, [[attempts[0].id, SESSION, 0], [attempts[1].id, OTHER, 1]],
+    ]).encode()).hexdigest()
+    checkpoint = base64.urlsafe_b64encode(json.dumps([scope, 1, None]).encode()).decode()
+    assert first.next_cursor == checkpoint
+    second = await service.read(flow.id, checkpoint, 100)
     assert len(calls) == 2 and not second.has_more
     assert len(second.sessions) == 1 and second.sessions[0].session_id == OTHER
     with second_path.open("a") as file:

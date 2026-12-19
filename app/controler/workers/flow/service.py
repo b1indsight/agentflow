@@ -7,7 +7,6 @@ from collections.abc import Sequence
 from uuid import UUID
 
 from app.contracts.console import ConsoleFailure
-from app.contracts.conversation import ConversationFailure
 from app.contracts.protocol.common import result_header
 from app.contracts.protocol.tools import (
     CreateFlowCall,
@@ -27,7 +26,7 @@ from app.contracts.protocol.tools import (
 )
 from app.controler.workers.conversation import ConversationService
 from app.controler.workers.flow.fork_history import ForkRejected, select_history, summarize
-from app.controler.workers.flow.history import HistorySource, HistoryWindows
+from app.controler.workers.history import HistoryWindows
 from app.controler.workflow.creation import FlowService
 from app.controler.workflow.service import AgentTaskRejected, ControlService, FlowReadOnly
 from app.domain.delivery_models import DeliveryReceipt, OpenedDelivery, PreparedDelivery
@@ -73,7 +72,6 @@ class FlowToolService:
         self.flows = FlowStore(database)
         self.assignments = AssignmentStore(database)
         self.github = github
-        self._windows = HistoryWindows()
         self._locks: dict[int, asyncio.Lock] = {}
 
     @staticmethod
@@ -114,38 +112,21 @@ class FlowToolService:
     async def read_flow_history(
         self, request: FlowHistoryCall, conversations: ConversationService, worker_id: str, epoch: str,
     ) -> FlowHistoryPage:
-        def resolve() -> HistorySource:
+        def resolve() -> HistoryWindows:
             with self.database.read_snapshot() as tx:
                 caller = self._require_source(tx, request, worker_id, epoch)
                 try:
                     attempt_id, execution, _ = self._fork_source(tx, caller, request.query.flow_id)
                 except ForkRejected:
                     raise FlowToolRejected(FlowToolErrorKind.AUTHORIZATION, "source_unavailable") from None
-                attempts = AttemptStore(tx)
-                attempt = attempts.get_attempt(attempt_id)
-                if attempt is None or StopStore(tx).has_pending(execution.flow_id):
-                    raise FlowToolRejected(FlowToolErrorKind.AUTHORIZATION, "source_unavailable")
-                sid = attempt.codex_session_id
-                if sid and attempts.session_worker(attempt_id) != execution.worker_id:
-                    raise FlowToolRejected(FlowToolErrorKind.AUTHORIZATION, "source_unavailable")
-                return HistorySource(
-                    request.arguments.job_id, attempt_id, execution, attempt.session_generation,
-                    sid or JobStore(tx).observed_session(attempt_id, execution),
+                window = HistoryWindows.for_flow(
+                    conversations, tx, attempt_id, execution, request.arguments.job_id,
                 )
+                if window is None or StopStore(tx).has_pending(execution.flow_id):
+                    raise FlowToolRejected(FlowToolErrorKind.AUTHORIZATION, "source_unavailable")
+                return window
 
-        source = await asyncio.to_thread(resolve)
-
-        async def recheck() -> None:
-            if await asyncio.to_thread(resolve) != source:
-                raise ConversationFailure("cursor_invalid")
-
-        try:
-            return await self._windows.read(conversations, request.query, source, recheck)
-        except ConversationFailure as exc:
-            if exc.code in ("worker_unavailable", "history_unavailable"):
-                await recheck()
-                return FlowHistoryPage(status=exc.code, attempt_id=source.attempt_id)
-            raise
+        return await conversations.read_flow_history(request.query, resolve)
 
     async def fork_flow(
         self, request: ForkFlowCall, conversations: ConversationService, worker_id: str, epoch: str,

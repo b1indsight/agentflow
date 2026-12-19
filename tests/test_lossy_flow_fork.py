@@ -67,11 +67,11 @@ async def test_fork_from_mcp_preserves_checkout_and_creates_once(
                 patch.setattr("app.worker.execution.executor.WorkspaceInitResult", lambda **_: WorkspaceInitResult())
             context, original = await asyncio.wait_for(coding.get(), 10)
 
-        async def fork(*, error=None, **selector):
+        async def call(name, *, error=None, **selector):
             response = await client.post(context.mcp_url, headers={
                 "Authorization": f"Bearer {context.mcp_token.get_secret_value()}",
             }, json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
-                "name": "fork_flow", "arguments": {"flow_id": source.id, **selector},
+                "name": name, "arguments": {"flow_id": source.id, **selector},
             }})
             reply = response.json()["result"]
             if error:
@@ -80,6 +80,9 @@ async def test_fork_from_mcp_preserves_checkout_and_creates_once(
             assert not reply.get("isError"), reply
             return reply["structuredContent"]
 
+        async def fork(**selector):
+            return await call("fork_flow", **selector)
+
         await fork(error="no_session")
         attempt = store.attempts.get_current_attempt(source)
         attempt.codex_session_id = SESSION
@@ -87,6 +90,14 @@ async def test_fork_from_mcp_preserves_checkout_and_creates_once(
 
         old_page = await server.conversations.read(source.id, None, 1)
         assert old_page.items[0].content.text == "Obsolete CSV request"
+        live = await call("read_flow_history")
+        assert live["attempt_id"] == attempt.id
+        assert [item["text"] for item in live["items"] if item["kind"] == "message"] == [
+            "Export CSV and JSON.", "Use UTF-8?", requirements, "Compress it too.",
+        ]
+        with pytest.raises(ConversationFailure, match="cursor_invalid"):
+            await server.conversations.read(source.id, live["next_cursor"], 1)
+        await call("read_flow_history", cursor=old_page.next_cursor, error="cursor_invalid")
         await fork(through_item_id=old_page.items[0].id, error="position_not_found")
         matches = await fork(through="CSV")
         assert matches["state"] == "ambiguous"
