@@ -6340,6 +6340,13 @@ for (const width of [1440, 390]) {
     const project = dialog.getByLabel("Project（代码仓库）");
     await project.selectOption({ label: "fresh/repo" });
     await expect(more).toBeEnabled();
+    // Refresh and pagination used to squeeze the selected repository down to zero width.
+    const label = project.locator("selectedcontent");
+    await expect(label).toHaveText("fresh/repo");
+    await expect(label).toBeVisible();
+    expect(await label.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(
+      true,
+    );
     await stillShot(page, `flow-create-partial-${width}`);
     await more.click();
     expect(cursors).toEqual([null, "next", "next", "empty-middle"]);
