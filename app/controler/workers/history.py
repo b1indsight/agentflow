@@ -67,6 +67,23 @@ class HistorySource:
     execution: FlowExecution
     identity: AttemptIdentity
 
+    @classmethod
+    def for_flow(
+        cls, tx: Database, attempt_id: int, execution: FlowExecution, caller_job: int,
+    ) -> Self | None:
+        """Pin the effective identity inside the caller's authorization snapshot."""
+        attempts = AttemptStore(tx)
+        attempt = attempts.get_attempt(attempt_id)
+        if not attempt or attempt.flow_id != execution.flow_id:
+            return None
+        session_id = attempt.codex_session_id
+        if session_id:
+            if attempts.session_worker(attempt_id) != execution.worker_id:
+                return None
+        else:
+            session_id = JobStore(tx).observed_session(attempt_id, execution)
+        return cls(caller_job, execution, AttemptIdentity(attempt.id, session_id, attempt.session_generation))
+
 
 @dataclass
 class Position:
@@ -115,11 +132,16 @@ class HistoryCursors:
 class HistoryWindows:
     """Pin all pages to the same Attempt and original worker for the duration of a read."""
 
-    def __init__(self, service: ConversationService, attempt: Attempt) -> None:
+    def __init__(self, service: ConversationService, target: Attempt | HistorySource) -> None:
         self._service = service
-        self.identity = AttemptIdentity(attempt.id, attempt.codex_session_id, attempt.session_generation)
-        self._worker_id: str | None = None
-        self._source: HistorySource | None = None
+        if isinstance(target, HistorySource):
+            self.identity = target.identity
+            self._worker_id: str | None = target.execution.worker_id
+            self._read_only = True
+        else:
+            self.identity = AttemptIdentity(target.id, target.codex_session_id, target.session_generation)
+            self._worker_id = None
+            self._read_only = False
 
     @property
     def archive_key(self) -> str | None:
@@ -131,33 +153,13 @@ class HistoryWindows:
                 raise ConversationFailure("history_unreadable") from exc
         return self.identity.session_id
 
-    @classmethod
-    def for_flow(
-        cls, service: ConversationService, tx: Database, attempt_id: int, execution: FlowExecution, caller_job: int,
-    ) -> Self | None:
-        """Resolve a read-only target inside the caller's authorization snapshot."""
-        attempts = AttemptStore(tx)
-        attempt = attempts.get_attempt(attempt_id)
-        if not attempt or attempt.flow_id != execution.flow_id:
-            return None
-        window = cls(service, attempt)
-        window._worker_id = execution.worker_id
-        if window.identity.session_id:
-            if attempts.session_worker(attempt_id) != execution.worker_id:
-                return None
-        else:
-            observed = JobStore(tx).observed_session(attempt_id, execution)
-            window.identity = window.identity._replace(session_id=observed)
-        window._source = HistorySource(caller_job, execution, window.identity)
-        return window
-
     async def read(self, cursor: str | None = None, limit: int = 100) -> HistoryPage:
         """Read a native page. Only the live MCP binding permits provisional history."""
         if not self.identity.session_id:
             raise ConversationFailure("no_session")
         try:
             query = HistoryQuery(
-                session_id=self.identity.session_id, cursor=cursor, limit=limit, read_only=self._source is not None,
+                session_id=self.identity.session_id, cursor=cursor, limit=limit, read_only=self._read_only,
             )
         except ValidationError as exc:
             raise ConversationFailure("cursor_invalid" if cursor is not None else "history_unreadable") from exc
@@ -182,26 +184,28 @@ class HistoryWindows:
                 return
             cursor = page.next_cursor
 
+    @classmethod
     async def read_history(
-        self, query: FlowHistoryQuery, cursors: HistoryCursors, resolve: Callable[[], HistoryWindows],
+        cls, service: ConversationService, query: FlowHistoryQuery, cursors: HistoryCursors,
+        resolve: Callable[[], HistorySource],
     ) -> FlowHistoryPage:
-        source = self._source
-        assert source is not None
+        source = await asyncio.to_thread(resolve)
         position = cursors.load(source, query.cursor) if query.cursor else None
-        if not self.identity.session_id:
-            return FlowHistoryPage(status="no_session", attempt_id=self.identity.attempt_id)
+        if not source.identity.session_id:
+            return FlowHistoryPage(status="no_session", attempt_id=source.identity.attempt_id)
 
         async def recheck() -> None:
-            if (await asyncio.to_thread(resolve))._source != source:
+            if await asyncio.to_thread(resolve) != source:
                 raise ConversationFailure("cursor_invalid")
 
+        window = cls(service, source)
         try:
-            return await self._scan(query, cursors, source, position, recheck)
+            return await window._scan(query, cursors, source, position, recheck)
         except ConversationFailure as exc:
             if exc.code not in ("worker_unavailable", "history_unavailable"):
                 raise
             await recheck()
-            return FlowHistoryPage(status=exc.code, attempt_id=self.identity.attempt_id)
+            return FlowHistoryPage(status=exc.code, attempt_id=source.identity.attempt_id)
 
     async def _scan(
         self, query: FlowHistoryQuery, cursors: HistoryCursors, source: HistorySource,

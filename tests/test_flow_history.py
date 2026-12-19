@@ -237,6 +237,19 @@ async def test_history_requires_live_caller_and_pinned_target(store, prepared_in
         await read(flow.id, cursor=cursor)
     broker.assert_awaited_once()
 
+    # A changed source invalidates both an in-flight page and an offline reply.
+    for offline in (False, True):
+        async def change_source(*_, offline=offline):
+            attempt.session_generation += 1
+            store.attempts.update_attempt(attempt)
+            if offline:
+                raise ConversationFailure("worker_unavailable")
+            return page
+
+        broker.side_effect = change_source
+        with pytest.raises(ConversationFailure, match="cursor_invalid"):
+            await read(flow.id)
+
     async def stop_during_read(*_):
         with store.transaction() as tx:
             tx.lock_workflow(flow.id)

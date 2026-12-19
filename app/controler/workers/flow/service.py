@@ -26,7 +26,7 @@ from app.contracts.protocol.tools import (
 )
 from app.controler.workers.conversation import ConversationService
 from app.controler.workers.flow.fork_history import ForkRejected, select_history, summarize
-from app.controler.workers.history import HistoryWindows
+from app.controler.workers.history import HistorySource
 from app.controler.workflow.creation import FlowService
 from app.controler.workflow.service import AgentTaskRejected, ControlService, FlowReadOnly
 from app.domain.delivery_models import DeliveryReceipt, OpenedDelivery, PreparedDelivery
@@ -112,19 +112,17 @@ class FlowToolService:
     async def read_flow_history(
         self, request: FlowHistoryCall, conversations: ConversationService, worker_id: str, epoch: str,
     ) -> FlowHistoryPage:
-        def resolve() -> HistoryWindows:
+        def resolve() -> HistorySource:
             with self.database.read_snapshot() as tx:
                 caller = self._require_source(tx, request, worker_id, epoch)
                 try:
                     attempt_id, execution, _ = self._fork_source(tx, caller, request.query.flow_id)
                 except ForkRejected:
                     raise FlowToolRejected(FlowToolErrorKind.AUTHORIZATION, "source_unavailable") from None
-                window = HistoryWindows.for_flow(
-                    conversations, tx, attempt_id, execution, request.arguments.job_id,
-                )
-                if window is None or StopStore(tx).has_pending(execution.flow_id):
+                source = HistorySource.for_flow(tx, attempt_id, execution, request.arguments.job_id)
+                if source is None or StopStore(tx).has_pending(execution.flow_id):
                     raise FlowToolRejected(FlowToolErrorKind.AUTHORIZATION, "source_unavailable")
-                return window
+                return source
 
         return await conversations.read_flow_history(request.query, resolve)
 

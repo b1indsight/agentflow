@@ -80,7 +80,7 @@ Content-Type: application/json
 | 读完旧会话 | 收到 `Fixed`，`reached_end=true`，但 Flow 页的 `has_more=true`。 | 继续翻页。即使某页 `items` 为空，只要还有下一页也要推进游标。 |
 | 进入新会话 | 收到 `Follow-up`，标有新 Attempt、新 session 和代次；`has_more=false`。 | 保留页尾游标，下次从这里查追加的完整记录。不要据此判断任务已结束。 |
 
-[HTTP 入口](../../app/controler/http/api.py#L157-L170)调用 `ConversationService.read(flow_id, cursor, limit)`。会话服务解析外层游标，选出本页的 Attempt，再调用绑定这一轮的 [HistoryWindows.read](../../app/controler/workers/history.py#L154-L171)。窗口找到原 Worker，向 [ConversationBroker](../../app/controler/workers/conversation.py#L34-L75) 提交本轮会话和原生游标。[Worker](../../app/worker/runtime.py#L386-L411) 返回一页后，[会话服务](../../app/controler/workers/conversation.py#L151-L191)标注归属。若本轮已读完且还有下一轮，下一次 GET 才切换 Attempt。
+[HTTP 入口](../../app/controler/http/api.py#L157-L170)调用 `ConversationService.read(flow_id, cursor, limit)`。会话服务解析外层游标，选出本页的 Attempt，再调用绑定这一轮的 [HistoryWindows.read](../../app/controler/workers/history.py#L156-L173)。窗口找到原 Worker，向 [ConversationBroker](../../app/controler/workers/conversation.py#L34-L75) 提交本轮会话和原生游标。[Worker](../../app/worker/runtime.py#L386-L411) 返回一页后，[会话服务](../../app/controler/workers/conversation.py#L150-L190)标注归属。若本轮已读完且还有下一轮，下一次 GET 才切换 Attempt。
 
 遇到 `409 cursor_invalid`（例如已读源被替换），清空这次分页结果，不带游标重新开始。遇到 503 `query_busy`、末尾 Worker 暂时离线或 504 `query_timeout`，等待后重试同一页即可；不必点击任务的「重试」或「重新开工」。如果离线的是历史 Worker 且后面还有会话，旧页会以 `worker_unavailable` 标出缺口，仍可继续读新会话。`flow_read_only` 则表示只能读已保存活动，重连 Worker 无法解除这项限制。[历史 Worker 离线与页尾轮询测试](../../tests/test_single_session_history.py#L63-L105) · [游标失效测试](../../tests/test_conversation_history.py#L95-L108) · [只读 Flow 的边界测试](../../tests/test_console_sync.py#L41-L67)
 

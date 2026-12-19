@@ -25,7 +25,7 @@ from app.contracts.protocol.common import call_header
 from app.contracts.protocol.messages import ServerMessageUnion, WorkerMessageUnion
 from app.contracts.protocol.queries import ConversationQuery, ConversationResult, HistoryArguments
 from app.contracts.protocol.tools import FlowHistoryPage, FlowHistoryQuery
-from app.controler.workers.history import HistoryCursors, HistoryWindows
+from app.controler.workers.history import HistoryCursors, HistorySource, HistoryWindows
 from app.controler.workflow.service import FlowReadOnly
 from app.persistence.database import Database
 from app.persistence.flows import AttemptStore, FlowStore
@@ -103,10 +103,9 @@ class ConversationService:
         return execution.worker_id, list(attempts.values())
 
     async def read_flow_history(
-        self, query: FlowHistoryQuery, resolve: Callable[[], HistoryWindows],
+        self, query: FlowHistoryQuery, resolve: Callable[[], HistorySource],
     ) -> FlowHistoryPage:
-        window = await asyncio.to_thread(resolve)
-        return await window.read_history(query, self._cursors, resolve)
+        return await HistoryWindows.read_history(self, query, self._cursors, resolve)
 
     async def iter_items(self, attempt_id: int) -> AsyncIterator[HistoryItem]:
         """Read the selected Attempt without traversing earlier or later Attempts."""
