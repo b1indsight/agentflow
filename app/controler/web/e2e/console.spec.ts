@@ -3385,42 +3385,45 @@ test("height changes above, within and below the reading row preserve its top th
   await page.goto("/#flow/42/conversation");
   const root = ui.detailBody;
   await scrollToSnapshotEnd(page);
-  const key = await root.evaluate(async (node) => {
-    node.scrollTop = node.scrollHeight - 1800;
-    for (let i = 0; i < 6; i++) await new Promise(requestAnimationFrame);
-    const top = node.getBoundingClientRect().top + node.clientTop;
-    const bottom = top + node.clientHeight;
-    return [...node.querySelectorAll<HTMLElement>("article[data-entry]")].find(
-      (entry) => {
+  for (const distance of [1800, 0]) {
+    const key = await root.evaluate(async (node, distance) => {
+      // At the bottom, collapsing content above the reader also clamps scrollTop.
+      node.scrollTop = node.scrollHeight - distance;
+      for (let i = 0; i < 6; i++) await new Promise(requestAnimationFrame);
+      const top = node.getBoundingClientRect().top + node.clientTop;
+      const bottom = top + node.clientHeight;
+      return [
+        ...node.querySelectorAll<HTMLElement>("article[data-entry]"),
+      ].find((entry) => {
         const rect = entry.parentElement!.getBoundingClientRect();
         return rect.top >= top && rect.bottom <= bottom;
-      },
-    )!.dataset.entry!;
-  });
-  const index = Number(key.slice("resize-".length));
-  const anchor = ui.article(key);
-  const before = await anchor.evaluate(
-    (entry) => entry.getBoundingClientRect().top,
-  );
-  for (const relative of [-2, 0, 2]) {
-    const toggle = within(ui.article(`resize-${index + relative}`)).exactButton(
-      "来源信息与查询定位",
+      })!.dataset.entry!;
+    }, distance);
+    const index = Number(key.slice("resize-".length));
+    const anchor = ui.article(key);
+    const before = await anchor.evaluate(
+      (entry) => entry.getBoundingClientRect().top,
     );
-    await toggle.evaluate((button) => button.focus({ preventScroll: true }));
-    for (const expanded of ["true", "false"]) {
-      const [frames] = await Promise.all([
-        sampleReadingFrames(root, `article[data-entry="${key}"]`),
-        page.keyboard.press("Enter"),
-      ]);
-      await expect(toggle).toHaveAttribute("aria-expanded", expanded);
-      expect(
-        frames.overlap,
-        `Rows overlapped when row ${relative} changed height`,
-      ).toBeLessThan(1);
-      expect(
-        Math.max(...frames.positions.map((top) => Math.abs(top - before))),
-        `Offset changed when row ${relative} ${expanded === "true" ? "grew" : "shrank"}: ${JSON.stringify(frames.positions)}`,
-      ).toBeLessThan(2);
+    for (const relative of [-2, 0, 2]) {
+      const toggle = within(
+        ui.article(`resize-${index + relative}`),
+      ).exactButton("来源信息与查询定位");
+      await toggle.evaluate((button) => button.focus({ preventScroll: true }));
+      for (const expanded of ["true", "false"]) {
+        const [frames] = await Promise.all([
+          sampleReadingFrames(root, `article[data-entry="${key}"]`),
+          page.keyboard.press("Enter"),
+        ]);
+        await expect(toggle).toHaveAttribute("aria-expanded", expanded);
+        expect(
+          frames.overlap,
+          `Rows overlapped when row ${relative} changed height`,
+        ).toBeLessThan(1);
+        expect(
+          Math.max(...frames.positions.map((top) => Math.abs(top - before))),
+          `Offset changed when row ${relative} ${expanded === "true" ? "grew" : "shrank"}: ${JSON.stringify(frames.positions)}`,
+        ).toBeLessThan(2);
+      }
     }
   }
   expect(errors).toEqual([]);
@@ -7690,7 +7693,8 @@ test("Agy shows session totals and the matching model quota after reconnect", as
   page,
   ui,
 }) => {
-  await mockJson(page, "**/api/flows/42", {
+  // Opening the Flow and the ready event can finish in either order.
+  await mockJson(page, /\/api\/flows\/42(?:\?sync=false)?$/, {
     ...flow,
     current_attempt_coding_agent: "agy",
   });
