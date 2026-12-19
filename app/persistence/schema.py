@@ -444,8 +444,18 @@ CREATE TABLE IF NOT EXISTS worker_identities (
 );
 """
 
+MERGE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS pr_merge_writes (
+ repo_id TEXT NOT NULL, number INTEGER NOT NULL, request_id TEXT NOT NULL UNIQUE,
+ attempt_id BIGINT NOT NULL, node_id TEXT NOT NULL, base_ref TEXT NOT NULL,
+ base_sha TEXT NOT NULL, head_sha TEXT NOT NULL, response_sha TEXT,
+ PRIMARY KEY (repo_id, number)
+);
+"""
+
 SCHEMAS = (
     SCHEMA,
+    MERGE_SCHEMA,
     WORKER_IDENTITIES,
     *COLUMN_ADDITIONS.values(),
     STOP_SCHEMA,

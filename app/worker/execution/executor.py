@@ -377,7 +377,14 @@ class WorkerExecutor:
         else:
             prompt = build_initial_prompt(task.task_content, agent_guidance(task.branch, remote=task.remote))
         if task.purpose == "code":
-            prompt = add_backend_instructions(prompt, "\n\n" + WORKFLOW_PUSH_GUIDANCE)
+            prompt = add_backend_instructions(
+                prompt, "\n\n" + WORKFLOW_PUSH_GUIDANCE +
+                "\nUse flow.get_flow_info(flow_id) for same-repo branches, PRs and merge eligibility. "
+                "Fetch and verify the target and refs/pull/<number>/head, review git diff BASE...HEAD and CI. "
+                "Only use flow.merge_pr(pr_number, expected_head_sha) for the exact reviewed head. "
+                "Never merge by direct push or GitHub CLI/API. Stop on uncertainty. After verified success, "
+                "preserve local work, fetch and compare before integrating the merge commit and delivering.",
+            )
         schema_path = _write_output_schema(CodingOutput)
         run: CodingExecutionResult | None = None
         try:

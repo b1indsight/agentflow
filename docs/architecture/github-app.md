@@ -119,3 +119,13 @@ App 私钥和验签 secret 留在 control。首次派发与续签共用[同一�
 可以把期望版本理解为「根据当前 Flow，现在应该展示什么」，把确认版本理解为「control 在 GitHub 上已经核实到哪一次变化」。例如同步器正在把卡片改为 `in_review`，用户此时取消 Flow，期望版本转为 `done`。旧请求即使成功返回，也只证明较早的一次写入；同步器不能拿旧响应确认新版本。下一轮重新核对并设置 `done` 后，两边才能追平。[并发写入用例](../../tests/test_project_sync.py#L404-L440)同时覆盖了在读取期间发生变化的情形：在写入前已发现期望过时，连那次 `in_review` 都不应发送。
 
 另一个常见现场是服务重启后看到版本落后。若添加卡片已经生效、只是响应丢失，恢复扫描先找现有卡和选项，预期仍只有一次 `add`，状态写也无需重复。若管理员明确删除或归档了已知卡，重试后记录仍可保持阻塞，避免自动推翻人的决定。同一张 Issue 取消旧 Flow 后再启动新 Flow，则由新 Flow 接管既有投影，期望回到 `todo`，不额外添加卡片。这三个场景分别涉及回执、人工操作和归属切换；判断是否要干预之前，先比对 Issue、当前 Flow 和投影版本，再看页面上的 Status 文案。[恢复与接管用例](../../tests/test_project_sync.py#L323-L359)
+
+## 合并指向工作分支的 PR
+
+[Worker MCP](../../app/worker/execution/mcp.py) 向首次编码和修订提供两个工具。[协议 v58](../../app/contracts/protocol/tools.py) 为查询和合并分别定义请求和响应。[Controller 路由](../../app/controler/workers/flow/routes.py) 复用当前编码分配、连接、租约和工作区校验。
+
+[flow.get_flow_info](../../app/controler/workers/flow/info.py) 限定同仓同安装，返回指定 Flow 的工作分支和 PR。调用方缺少合并权限时仍可查询，`can_merge` 表示查询时的判断。查询不占用交付锁，完成任务后丢弃迟到的结果。
+
+`flow.merge_pr` 只接受编号和完整来源 SHA，不要求来源关联 Flow 或先查询。Worker 将合并与交付串行执行。[Controller](../../app/controler/workers/flow/merges.py) 通过 [GitHub 客户端](../../app/github/merges.py) 查验同仓来源、默认分支、精确目标 ref 和 CI。写前在短事务内复查授权并取得一次发送权，用现有安装身份请求带来源 SHA 的同步合并。GitHub 仍执行保护规则。目标无法原子锁定，在途改投可能已生效，事后检查只能报告异常。
+
+[pr_merge_writes](../../app/persistence/merges.py) 按仓库 ID 和 PR 号排除重复写入。明确未发送或被拒绝时释放，其他情况保留原始提交和可用的响应 SHA。已有记录只允许核验，进程重启不会自动续跑。已有 v3 库启动时建表，试用旧协议的库同时迁移已发送或可能已发送的记录。该表不参与交付检查，Worker 不修改工作区。原有归档仍由 webhook 和对账处理。

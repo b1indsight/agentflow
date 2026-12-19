@@ -21,8 +21,12 @@ from app.contracts.protocol.tools import (
     FlowCommandOutcome,
     FlowHistoryPage,
     FlowHistoryQuery,
+    FlowInfo,
     FlowSearchPage,
     FlowSearchQuery,
+    GetFlowInfo,
+    MergeOutcome,
+    MergePR,
     flow_tool_names,
 )
 from app.domain.delivery_models import DeliveryReceipt
@@ -31,6 +35,10 @@ from app.worker.workspace.vcs import VcsExecutionContext, VcsOutcome, verify_pus
 
 
 class FlowToolCaller(Protocol):
+    async def get_flow_info(self, query: GetFlowInfo) -> FlowInfo: ...
+
+    async def merge(self, query: MergePR) -> MergeOutcome: ...
+
     async def flow_command(self, command: FlowCommand) -> FlowCommandOutcome: ...
 
     async def read_flow_history(self, query: FlowHistoryQuery) -> FlowHistoryPage: ...
@@ -131,6 +139,10 @@ class WorkerMCP:
             return JSONResponse({"jsonrpc": "2.0", "id": request_id,
                                  "error": {"code": -32602, "message": str(exc)}})
 
+    def _require_unfinished(self) -> None:
+        if self.last_result or self.input_request:
+            raise ValueError("a completion tool already succeeded")
+
     async def _dispatch(self, request: dict) -> dict:
         method = request.get("method")
         if method == "initialize":
@@ -175,6 +187,18 @@ class WorkerMCP:
                 ),
                 "annotations": {"readOnlyHint": True},
                 "inputSchema": FlowSearchQuery.model_json_schema(),
+            }, {
+                "name": "get_flow_info",
+                "description": "Get a same-repository Flow's branch, PR, commit IDs and whether you can merge it.",
+                "annotations": {"readOnlyHint": True},
+                "inputSchema": GetFlowInfo.model_json_schema(),
+            }, {
+                "name": "merge_pr",
+                "description": (
+                    "Merge a reviewed PR head into your own work branch. Check the returned state. "
+                    "Local files are unchanged. Preserve local work when syncing. This does not complete the turn."
+                ),
+                "inputSchema": MergePR.model_json_schema(),
             }]
             tools.extend(
                 {"name": name, "description": description, "inputSchema": schema.model_json_schema()}
@@ -189,28 +213,43 @@ class WorkerMCP:
         name = params.get("name")
         if not isinstance(name, str) or name not in self.available_tools:
             raise ValueError("unknown MCP method or tool")
-        if name in {"search_flows", "read_flow_history"} or name in FLOW_COMMANDS:
-            try:
-                if name == "read_flow_history":
-                    history = await self.caller.read_flow_history(FlowHistoryQuery.model_validate(arguments))
-                    data = history.model_dump(mode="json")
-                elif name == "search_flows":
-                    page = await self.caller.search_flows(FlowSearchQuery.model_validate(arguments))
-                    data = page.model_dump(mode="json")
+        if name in {"open_pr", "request_user_input"}:
+            return await self._complete(name, arguments)
+        try:
+            if name == "get_flow_info":
+                self._require_unfinished()
+                info = await self.caller.get_flow_info(GetFlowInfo.model_validate(arguments))
+                self._require_unfinished()
+                data = info.model_dump(mode="json")
+            elif name == "merge_pr":
+                async with self._delivery_lock:
+                    self._require_unfinished()
+                    merged = await self.caller.merge(MergePR.model_validate(arguments))
+                    data = merged.model_dump(mode="json")
+            elif name == "read_flow_history":
+                history = await self.caller.read_flow_history(FlowHistoryQuery.model_validate(arguments))
+                data = history.model_dump(mode="json")
+            elif name == "search_flows":
+                page = await self.caller.search_flows(FlowSearchQuery.model_validate(arguments))
+                data = page.model_dump(mode="json")
+            elif name in FLOW_COMMANDS:
+                schema, _ = FLOW_COMMANDS[name]
+                command_result = await self.caller.flow_command(schema.model_validate(arguments))
+                if isinstance(command_result, int):
+                    data = {"flow_id": command_result}
                 else:
-                    schema, _ = FLOW_COMMANDS[name]
-                    command_result = await self.caller.flow_command(schema.model_validate(arguments))
-                    if isinstance(command_result, int):
-                        data = {"flow_id": command_result}
-                    else:
-                        data = {"state": "ambiguous", "candidates": [
-                            {"item_id": item.id, "role": item.role, "timestamp": item.timestamp,
-                             "excerpt": item.content.text} for item in command_result
-                        ]}
-            except (RuntimeError, ConnectionError, TimeoutError) as exc:
-                return {"isError": True, "content": [{"type": "text", "text": str(exc)}]}
-            return {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False)}],
-                    "structuredContent": data}
+                    data = {"state": "ambiguous", "candidates": [
+                        {"item_id": item.id, "role": item.role, "timestamp": item.timestamp,
+                         "excerpt": item.content.text} for item in command_result
+                    ]}
+            else:
+                raise ValueError("unknown MCP method or tool")
+        except (RuntimeError, OSError) as exc:
+            return {"isError": True, "content": [{"type": "text", "text": str(exc)}]}
+        return {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False)}],
+                "structuredContent": data}
+
+    async def _complete(self, name: str, arguments: object) -> dict:
         pause = name == "request_user_input"
         if (not isinstance(arguments, dict) or set(arguments) != ({"message"} if pause else {"title", "body"})
                 or any(not isinstance(value, str) for value in arguments.values())):

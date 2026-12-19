@@ -11,6 +11,7 @@
 | [`create_flow`](../../app/controler/workers/flow/service.py#L81) | 首次编码或修改已有 PR | 在当前仓库创建独立 Flow。默认从来源 Flow 的工作分支开始，也可指定 `base_branch`。新工作分支名由模型根据新任务生成。 |
 | [`send_coding_command`](../../app/controler/workers/flow/service.py#L110) | 首次编码或修改已有 PR | 按 ID 向可写 Flow 追加指令，可以跨仓库、跨 GitHub App 安装。目标忙碌时指令会排队。 |
 | [`search_flows`](../../app/controler/workers/flow/service.py#L127) | 首次编码 | 在来源仓库内查询任务摘要。搜索结果不建立父子关系。 |
+| [`get_flow_info`](../../app/controler/workers/flow/info.py)、[`merge_pr`](../../app/controler/workers/flow/merges.py) | 首次编码和已有 PR 的编码修订 | 查询同仓 Flow。仅允许合并目标为当前 Attempt 工作分支的同仓 PR。独立于委派关系，详见[合并走查](../feature-walkthroughs/continuation.md#合并指向工作分支的-pr)。 |
 
 ### 从调用到执行
 

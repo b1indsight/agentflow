@@ -48,19 +48,27 @@ from app.contracts.protocol.queries import FileRegister, FileRegistered
 from app.contracts.protocol.tools import (
     FORK_TIMEOUT_SECONDS,
     CreateFlowCall,
+    FlowCall,
     FlowCommand,
-    FlowCommandCall,
     FlowCommandOutcome,
     FlowCommandResult,
     FlowHistoryCall,
     FlowHistoryPage,
     FlowHistoryQuery,
     FlowHistoryResult,
+    FlowInfo,
+    FlowInfoCall,
+    FlowInfoResult,
     FlowSearchCall,
     FlowSearchPage,
     FlowSearchQuery,
     FlowSearchResult,
     ForkFlowCall,
+    GetFlowInfo,
+    MergeCall,
+    MergeOutcome,
+    MergePR,
+    MergeResult,
 )
 from app.contracts.protocol.workspace import RenewPushCredential, RenewPushCredentialResult
 from app.contracts.validation import parse_server_input
@@ -324,6 +332,7 @@ class WorkerRuntime:
         return WorkerExecution(
             worker_id=self.worker_id, executor=executor, state=state,
             on_change=self.notify, history=self._read_flow_history, search=self._search_flows, command=self._flow_command,
+            info=self._get_flow_info, merge=self._merge,
         )
 
     def lookup_execution(self, job_id: int, token: str | None = None) -> WorkerExecution | None:
@@ -473,7 +482,7 @@ class WorkerRuntime:
 
     async def _request_server[R: ToolResult](
         self,
-        call: RenewPushCredential | FlowCommandCall | FlowSearchCall | FlowHistoryCall | FileRegister,
+        call: RenewPushCredential | FlowCall | FileRegister,
         reply_type: type[R],
         *,
         timeout: float,
@@ -534,15 +543,28 @@ class WorkerRuntime:
         assert response.candidates is not None
         return response.candidates
 
-    async def _flow_request[R: (FlowSearchResult, FlowCommandResult, FlowHistoryResult)](
-        self, call: FlowSearchCall | FlowCommandCall | FlowHistoryCall, reply_type: type[R],
+    async def _get_flow_info(self, identity: ExecutionIdentity, query: GetFlowInfo) -> FlowInfo:
+        call = FlowInfoCall(**call_header(), method="flow.get_flow_info", arguments=identity, query=query)
+        response = await self._flow_request(call, FlowInfoResult)
+        assert response.info is not None
+        return response.info
+
+    async def _merge(self, identity: ExecutionIdentity, query: MergePR) -> MergeOutcome:
+        call = MergeCall(**call_header(), method="flow.merge_pr", arguments=identity, query=query)
+        response = await self._flow_request(call, MergeResult)
+        assert response.result is not None
+        return response.result
+
+    async def _flow_request[R: (FlowSearchResult, FlowHistoryResult, FlowInfoResult, FlowCommandResult, MergeResult)](
+        self, call: FlowCall, reply_type: type[R],
     ) -> R:
         try:
-            # Model discovery on the controller can take up to 30 seconds.
+            # Model discovery and Flow information lookups can each take up to 30 seconds.
             discover = isinstance(call, CreateFlowCall) and call.command.model is not None
-            timeout = 40.0 if discover or isinstance(call, FlowHistoryCall) else 10.0
-            if isinstance(call, ForkFlowCall):
-                timeout = FORK_TIMEOUT_SECONDS + 5
+            if isinstance(call, (ForkFlowCall, MergeCall)):
+                timeout = FORK_TIMEOUT_SECONDS + 5.0
+            else:
+                timeout = 40.0 if discover or isinstance(call, (FlowInfoCall, FlowHistoryCall)) else 10.0
             response = await self._request_server(call, reply_type, timeout=timeout)
         except TimeoutError:
             raise WorkerProtocolError("Flow tool timed out") from None

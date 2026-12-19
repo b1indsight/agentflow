@@ -58,6 +58,7 @@ async def test_worker_mcp_http_open_pr_and_lifecycle(tmp_path, monkeypatch):
         listed = (await client.post(server.url, headers=headers, json=request)).json()
         assert {item["name"] for item in listed["result"]["tools"]} == {
             "open_pr", "request_user_input", "search_flows", "read_flow_history", "create_flow", "fork_flow", "send_coding_command",
+            "get_flow_info", "merge_pr",
         }
         for _ in range(2):
             search = (await client.post(server.url, headers=headers, json={
@@ -110,7 +111,10 @@ async def test_pr_revision_can_delegate_without_reopening_pr(tmp_path):
     listed = await server._dispatch({"method": "tools/list"})
     assert {tool["name"] for tool in listed["tools"]} == {
         "request_user_input", "read_flow_history", "create_flow", "fork_flow", "send_coding_command",
+        "get_flow_info", "merge_pr",
     }
+    lookup = next(tool for tool in listed["tools"] if tool["name"] == "get_flow_info")
+    assert lookup["annotations"]["readOnlyHint"] is True
     for name, args in [
         ("create_flow", {"task_content": "Backport", "base_branch": "release/1.x"}),
         ("send_coding_command", {"flow_id": 42, "instruction": "Add tests"}),
@@ -147,3 +151,45 @@ async def test_cancelled_invocation_closes_mcp_without_replacing_worker_signal_h
     async with httpx.AsyncClient(trust_env=False) as client:
         with pytest.raises(httpx.ConnectError):
             await client.get(server.url)
+
+
+async def test_unhandled_tool_cannot_open_pr(tmp_path, monkeypatch):
+    # Enabling a new tool before wiring its handler must never trigger delivery.
+    verify = AsyncMock(side_effect=AssertionError("unexpected PR delivery"))
+    monkeypatch.setattr(mcp, "verify_pushed_outcome", verify)
+    context = VcsExecutionContext(tmp_path, "flow/test", "origin", None, None, None, None, None)
+    server = mcp.WorkerMCP(UnexpectedFlowTools(), context)
+    server.available_tools.append("new_tool")
+    with pytest.raises(ValueError, match="unknown MCP"):
+        await server._dispatch({"method": "tools/call", "params": {
+            "name": "new_tool", "arguments": {"title": "Example", "body": "Details"},
+        }})
+    verify.assert_not_awaited()
+
+
+async def test_flow_info_does_not_hold_up_completion(tmp_path):
+    # A slow read must not prevent the agent from pausing its assignment.
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def slow_read(query):
+        started.set()
+        await release.wait()
+        return SimpleNamespace(model_dump=lambda **kwargs: {})
+
+    context = VcsExecutionContext(tmp_path, "flow/test", "origin", None, None, None, None, None)
+    server = mcp.WorkerMCP(SimpleNamespace(get_flow_info=slow_read, merge=slow_read), context)
+    lookup = asyncio.create_task(server._dispatch({"method": "tools/call", "params": {
+        "name": "get_flow_info", "arguments": {"flow_id": 2},
+    }}))
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        assert not server._delivery_lock.locked()
+        await server._dispatch({"method": "tools/call", "params": {
+            "name": "request_user_input", "arguments": {"message": "pause"},
+        }})
+    finally:
+        release.set()
+        await asyncio.gather(lookup, return_exceptions=True)
+    assert server.input_request == "pause"
+    with pytest.raises(ValueError, match="completion"):
+        await lookup

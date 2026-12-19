@@ -755,3 +755,80 @@ async def test_relocated_worker_recovers_unacknowledged_result(store, service, r
             assert resume.await_args.kwargs["cwd"] == checkout
     finally:
         restored.root_lock.release()
+
+
+@pytest.mark.parametrize("dirty", [False, True])
+async def test_incoming_merge_then_own_delivery(store, remote_flow, tmp_path, monkeypatch, dirty):
+    """Use the real MCP, both wire directions and SDK with an in-process fake remote."""
+    from tests.github import patch_sdk
+    from tests.test_pr_merges import github_pr, source_flow
+
+    flow, server, _, worker, agent = remote_flow
+    ready = asyncio.Future()
+    release = asyncio.Event()
+    finish = agent.finish
+
+    async def paused(context):
+        ready.set_result(context)
+        await release.wait()
+        return await finish(context)
+
+    monkeypatch.setattr(agent, "finish", paused)
+    async with asyncio.timeout(20), remote_connection(server, worker), httpx.AsyncClient(trust_env=False) as client:
+        context = await ready
+        cwd = agent.started[-1][1]
+        branch = _git("branch", "--show-current", cwd=cwd)
+        base = _git("rev-parse", "HEAD", cwd=cwd)
+        remote = _git("remote", "get-url", "origin", cwd=cwd)
+        author = tmp_path / "author"
+        _git("clone", "-b", branch, remote, str(author), cwd=tmp_path)
+        (author / "csv").write_text("csv")
+        _git("add", "csv", cwd=author)
+        _git("-c", "user.name=A", "-c", "user.email=a@example.com", "commit", "-m", "csv", cwd=author)
+        head = _git("rev-parse", "HEAD", cwd=author)
+        _git("push", "origin", "HEAD:refs/pull/31/head", cwd=author)
+        repo, node = github_pr(flow.repo, branch, base, head)
+        writes = []
+
+        def handler(request):
+            if request.url.path == "/graphql":
+                return {"data": {"repository": repo}}
+            assert request.method == "PUT" and request.url.path == "/repos/owner/repo/pulls/31/merge"
+            writes.append(json.loads(request.content))
+            if dirty:
+                (cwd / "csv").write_text("local work")
+            _git("push", "origin", branch, cwd=author)
+            repo["destination"]["target"]["oid"] = head
+            node.update(state="MERGED", mergedAt="2026-12-18T10:00:00Z", mergeCommit={"oid": head})
+            return {"merged": True, "sha": head}
+
+        patch_sdk(monkeypatch, handler)
+
+        async def call(name, **args):
+            response = await client.post(context.mcp_url, headers={
+                "Authorization": f"Bearer {context.mcp_token.get_secret_value()}",
+            }, json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                     "params": {"name": name, "arguments": args}})
+            data = response.json()
+            assert "structuredContent" in data.get("result", {}), data
+            return data["result"]["structuredContent"]
+
+        detail = await call("get_flow_info", flow_id=source_flow(store, flow, branch))
+        assert detail["can_merge"] and detail["pr_number"] == 31
+        _git("fetch", "origin", "refs/pull/31/head", cwd=cwd)
+        assert _git("rev-parse", "FETCH_HEAD", cwd=cwd) == detail["head_sha"]
+        assert _git("diff", "--name-only", f"{base}...{head}", cwd=cwd) == "csv"
+        args = {"pr_number": 31, "expected_head_sha": head}
+        result = await call("merge_pr", **args)
+        assert result["state"] == "merged" and result["merge_sha"] == head
+        assert (await call("merge_pr", **args)) == result
+        assert _git("rev-parse", "HEAD", cwd=cwd) == base
+        if dirty:
+            assert (cwd / "csv").read_text() == "local work"
+            (cwd / "csv").rename(tmp_path / "saved")
+        _git("fetch", "origin", branch, cwd=cwd)
+        _git("merge", "--ff-only", "FETCH_HEAD", cwd=cwd)
+        assert writes == [{"sha": head, "merge_method": "merge"}]
+        release.set()
+        await wait_until(lambda: store.flows.get_flow(flow.id).state is models.FlowState.REVIEW)
+        assert store.attempts.get_delivery(flow.id).head_sha == head

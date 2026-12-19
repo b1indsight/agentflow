@@ -204,6 +204,21 @@ def test_worker_execution_rejects_retired_archive_commands_and_results() -> None
         execution.ExecuteResult.model_validate(result("worker.execute", **IDENTITY, result=receipt))
 
 
+def test_flow_lookup_and_merge_have_disjoint_wire_types() -> None:
+    # A v56 lookup on the write route must never reach the merge handler.
+    lookup: dict[str, JsonValue] = {**call("flow.get_flow_info", IDENTITY), "query": {"flow_id": 2}}
+    merge: dict[str, JsonValue] = {**call("flow.merge_pr", IDENTITY), "query": {"pr_number": 31, "expected_head_sha": "a" * 40}}
+    for item in (lookup, merge):
+        assert messages.parse_worker_message(json.dumps(message([item]))).payload[0].method == item["method"]
+    with pytest.raises(ValidationError):
+        messages.parse_worker_message(json.dumps(message([lookup | {"method": "flow.merge_pr"}])))
+    with pytest.raises(ValidationError):
+        messages.parse_worker_message(json.dumps(message([merge | {"method": "flow.get_flow_info"}])))
+    info: JsonValue = {"flow_id": 2, "repo": "owner/repo", "branch": "fix", "base_branch": "feat", "pr_number": 31}
+    with pytest.raises(ValidationError):
+        messages.parse_server_message(json.dumps(message([result("flow.merge_pr", result=info)])))
+
+
 def test_assignment_secret_remains_wire_only_and_flow_identity_is_checked() -> None:
     arguments: dict[str, JsonValue] = {
         **IDENTITY,
@@ -304,7 +319,7 @@ def test_mixed_control_ack_and_business_have_independent_identities() -> None:
         [terminal_item, accept, history], control="heartbeat", **IDENTITY, ack=True, ack_id="c" * 32
     )
     parsed = messages.parse_worker_message(json.dumps(data))
-    assert PROTOCOL_VERSION == 55
+    assert PROTOCOL_VERSION == 58
     assert isinstance(parsed.payload[0], execution.ExecuteResult)
     assert parsed.payload[0].terminal() == terminal
     assert isinstance(parsed.payload[1], execution.AcceptResultRequest)

@@ -31,6 +31,12 @@ from tests.wire import register_message
 class UnexpectedFlowTools:
     """Fail on any Flow interaction the test caller has not opted into."""
 
+    async def get_flow_info(self, query):
+        raise AssertionError("unexpected Flow lookup")
+
+    async def merge(self, query):
+        raise AssertionError("unexpected merge")
+
     async def read_flow_history(self, query):
         raise AssertionError("unexpected history request")
 

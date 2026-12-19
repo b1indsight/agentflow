@@ -21,6 +21,7 @@ from app.contracts.protocol.common import (
 from app.domain.branches import validate_base_branch
 from app.domain.delivery_models import DeliveryReceipt
 from app.domain.models import VcsKind
+from app.domain.vcs import CommitSha
 
 
 class FlowToolArguments(ExecutionIdentity):
@@ -127,7 +128,7 @@ def flow_tool_names(*, allow_open_pr: bool = True, allow_commands: bool = True) 
     if allow_open_pr:
         names.extend(("open_pr", "search_flows"))
     if allow_commands:
-        names.extend(("read_flow_history", *FLOW_COMMANDS))
+        names.extend(("read_flow_history", "get_flow_info", "merge_pr", *FLOW_COMMANDS))
     return names
 
 
@@ -144,6 +145,7 @@ class SendCodingCommandCall(_ExecutionCall):
 
 
 type FlowCommandCall = CreateFlowCall | SendCodingCommandCall | ForkFlowCall
+type FlowCall = FlowCommandCall | FlowSearchCall | FlowHistoryCall | FlowInfoCall | MergeCall
 
 
 class FlowCommandResult(ToolResult):
@@ -243,6 +245,38 @@ class FlowSearchResult(ToolResult):
     error: str | None = None
 
 
+class GetFlowInfo(ProtocolModel):
+    flow_id: int = Field(strict=True, gt=0, le=2**63 - 1)
+
+
+class FlowInfoCall(_ExecutionCall):
+    method: Literal["flow.get_flow_info"]
+    arguments: ExecutionIdentity
+    query: GetFlowInfo
+
+
+class FlowInfo(ProtocolModel):
+    """The caller's current ability to merge this Flow's PR, never a grant."""
+    flow_id: int
+    repo: str
+    branch: str | None
+    base_branch: str | None
+    pr_number: int | None
+    head_sha: CommitSha | None = None
+    base_sha: CommitSha | None = None
+    checks: str | None = None
+    can_merge: bool = False
+    reason: str | None = None
+
+
+class FlowInfoResult(ToolResult):
+    _outcome_spec = ("info", "error", "flow lookup requires exactly one outcome")
+
+    method: Literal["flow.get_flow_info"]
+    info: FlowInfo | None = None
+    error: str | None = None
+
+
 class FlowToolRequest(_ExecutionCall):
     arguments: FlowToolArguments
 
@@ -281,3 +315,36 @@ class FlowToolResponse(ToolResult):
         if self.retry_after is not None and not self.retryable:
             raise ValueError("Flow tool retry_after requires a retryable error")
         return self
+
+
+class MergePR(ProtocolModel):
+    pr_number: int = Field(strict=True, gt=0, le=2**31-1)
+    expected_head_sha: CommitSha
+
+
+class MergeCall(_ExecutionCall):
+    method: Literal["flow.merge_pr"]
+    arguments: ExecutionIdentity
+    query: MergePR
+
+
+type MergeState = Literal["merged", "already_merged", "unknown", "stale", "blocked"]
+
+
+class MergeOutcome(ProtocolModel):
+    state: MergeState
+    pr_number: int
+    base_ref: str
+    observed_base_ref: str | None = None
+    base_sha: CommitSha | None
+    head_sha: CommitSha
+    merge_sha: str | None = None
+    target_sha: str | None = None
+    reason: str | None = None
+
+
+class MergeResult(ToolResult):
+    _outcome_spec = ("result", "error", "merge tool requires exactly one outcome")
+    method: Literal["flow.merge_pr"]
+    result: MergeOutcome | None = None
+    error: str | None = None

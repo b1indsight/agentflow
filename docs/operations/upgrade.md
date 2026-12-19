@@ -18,7 +18,7 @@ agentflow worker-import
 
 ## 协议与数据库版本
 
-当前 serve 与 worker 使用[协议 v55](../../app/contracts/protocol/common.py#L13)。从 v54 升级时，排空正在执行的任务，同时替换两端，再恢复调度。新消息包含会话发现通知、跨 Flow 历史查询和只读历史选项。控制端启动时为现有 v3 库的 jobs 表添加可空的 `observed_session_id`，无需回填或迁移 Worker journal。确认服务账号有 DDL 权限。
+当前 serve 与 worker 使用[协议 v58](../../app/contracts/protocol/common.py#L13)。从旧版升级时，排空正在执行的任务，同时替换两端，再恢复调度。新消息包含会话发现通知、跨 Flow 历史查询、只读历史选项、Flow 信息查询和 PR 合并。控制端启动时为现有 v3 库的 jobs 表添加可空的 `observed_session_id`，并创建防止重复合并的 `pr_merge_writes` 表，无需回填或迁移 Worker journal。确认服务账号有 DDL 权限。
 
 早期有损 fork 预览版也曾使用 v54，但消息格式不同。使用过预览版的部署请先让已受理的 fork 完成，再同时替换两端。
 
