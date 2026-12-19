@@ -199,16 +199,17 @@ async def test_explicit_rejection_releases_only_this_write(incoming, status, exp
     assert (await f.call(f.query)).state == "merged"
 
 
-@pytest.mark.parametrize("cause", ["lease", "shared"])
-async def test_stale_or_ambiguous_authorization(incoming, store, cause):
+@pytest.mark.parametrize("cause", ["lease", "generation"])
+async def test_stale_workspace_blocks_lookup_and_merge(incoming, store, cause):
     f = incoming
     if cause == "lease":
         store.database.exec("UPDATE jobs SET lease_expires_at=now()-interval '1 day' WHERE flow_id=%s", (f.flow.id,))
-    elif cause == "shared":
-        other = store.flows.create_flow(f.flow.repo, 333, 42)
-        store.attempts.bind_delivery(other.required_attempt_id, f.d.branch, base_branch="trunk")
-    with pytest.raises(FlowToolRejected):
-        await f.call(f.query)
+    else:
+        store.database.exec("UPDATE flow_executions SET generation=generation+1 WHERE flow_id=%s", (f.flow.id,))
+    for query in (GetFlowInfo(flow_id=f.flow.id), f.query):
+        with pytest.raises(FlowToolRejected, match="inactive coding workspace"):
+            await f.call(query)
+    f.read.assert_not_called()
     f.put.assert_not_called()
 
 

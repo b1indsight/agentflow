@@ -93,14 +93,20 @@ class FlowToolService:
             or StopStore(tx).has_pending(flow.id)
         ):
             raise FlowToolRejected(FlowToolErrorKind.STALE_ASSIGNMENT, "inactive coding assignment")
-        if isinstance(request, (FlowInfoCall, MergeCall)):
-            execution = FlowStore(tx).get_flow_execution(flow.id)
-            if (not flow.installation_id or not job.lease_expires_at or job.lease_expires_at <= tx.now()
-                    or not execution or execution.released_at or execution.worker_id != worker_id
-                    or (job.workspace, job.generation) != (execution.workspace, execution.generation)
-                    or not (job.payload or {}).get("coding")):
-                raise FlowToolRejected(FlowToolErrorKind.STALE_ASSIGNMENT, "inactive coding workspace")
         return flow, job
+
+    def require_coding_workspace(
+        self, tx: Database, request: FlowInfoCall | MergeCall, worker_id: str, connection_epoch: str,
+    ) -> tuple[Flow, Job, int]:
+        """Validate the live workspace and return its Flow, Job and GitHub installation ID."""
+        flow, job = self._require_source(tx, request, worker_id, connection_epoch)
+        execution = FlowStore(tx).get_flow_execution(flow.id)
+        if (not flow.installation_id or not job.lease_expires_at or job.lease_expires_at <= tx.now()
+                or not execution or execution.released_at or execution.worker_id != worker_id
+                or (job.workspace, job.generation) != (execution.workspace, execution.generation)
+                or not (job.payload or {}).get("coding")):
+            raise FlowToolRejected(FlowToolErrorKind.STALE_ASSIGNMENT, "inactive coding workspace")
+        return flow, job, flow.installation_id
 
     @staticmethod
     def _fork_source(tx: Database, caller: Flow, flow_id: int, *, lock: bool = False) -> tuple[int, FlowExecution, str]:

@@ -20,13 +20,12 @@ async def get_flow_info(tools: FlowToolService, call: FlowInfoCall, worker: str,
     """Authorize the lookup independently and recheck both Attempts after remote I/O."""
     def resolve() -> tuple[int, str, FlowDelivery | None, FlowDelivery | None]:
         with tools.database.read_snapshot() as tx:
-            caller, job = tools._require_source(tx, call, worker, epoch)
+            caller, job, installation = tools.require_coding_workspace(tx, call, worker, epoch)
             flow = FlowStore(tx).get_flow(call.query.flow_id)
-            if (not flow or flow.history_only or not caller.installation_id
-                    or flow.repo != caller.repo or flow.installation_id != caller.installation_id):
+            if not flow or flow.history_only or flow.repo != caller.repo or flow.installation_id != installation:
                 raise FlowToolRejected(FlowToolErrorKind.CONFLICT, "Flow unavailable")
             source = AttemptStore(tx).get_delivery(flow.id)
-            return caller.installation_id, flow.repo, source, merge_destination(tx, caller, job)
+            return installation, flow.repo, source, merge_destination(tx, caller, job)
 
     snapshot = await asyncio.to_thread(resolve)
     installation, name, source, destination = snapshot

@@ -115,11 +115,11 @@ class MergeService:
         self.store = MergeStore(self.db)
 
     def _scope(self, tx: Database) -> Scope:
-        flow, job = self.tools._require_source(tx, self.call, self.worker, self.epoch)
+        flow, job, installation = self.tools.require_coding_workspace(tx, self.call, self.worker, self.epoch)
         d = merge_destination(tx, flow, job)
-        if not flow.installation_id or not d:
+        if not d:
             raise _reject("inactive or ambiguous merge assignment")
-        return Scope(flow.installation_id, flow.repo, d)
+        return Scope(installation, flow.repo, d)
 
     def _check(self, expected: Scope | None = None) -> Scope:
         with self.db.read_snapshot() as tx:
