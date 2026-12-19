@@ -30,6 +30,7 @@ test("Flow events revalidate only the open detail and ready restores snapshots",
   });
   let open: number | null = 42;
   let snapshots = 0;
+  const invalidations: (number | undefined)[] = [];
   const statuses: number[] = [];
   const usage: (number | undefined)[] = [];
   const totals: (number | undefined)[] = [];
@@ -41,6 +42,7 @@ test("Flow events revalidate only the open detail and ready restores snapshots",
   const events = subscribeFlowEvents({
     openFlowId: () => open,
     refreshList: () => snapshots++,
+    invalidateList: (id) => invalidations.push(id),
     onUsage: (snapshot) => {
       usage.push(snapshot.windows.get("codex:w")?.[0].used_percent);
       totals.push(snapshot.sessions[7]?.tokens?.total_tokens);
@@ -63,6 +65,7 @@ test("Flow events revalidate only the open detail and ready restores snapshots",
   open = 7;
   send("flow.detail.v1", 42, {});
   send("flow.detail.v1", 7, {});
+  assert.deepEqual(invalidations, [7, 42, undefined, undefined]);
   const window = {
     used_percent: 5,
     window_minutes: 300,

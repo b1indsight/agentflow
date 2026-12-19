@@ -1993,9 +1993,141 @@ for (const query of ["", "is:active"]) {
     await expect(ui.railTabs("archived")).toHaveText(
       query ? [] : [sibling.title!],
     );
-    expect(listReads).toEqual(expectedReads);
+    // The replay also includes unknown Flow 777, which needs one list read.
+    await expect
+      .poll(() => listReads)
+      .toEqual([...expectedReads, ...expectedReads]);
   });
 }
+
+test("sidebar batches sibling changes and recovers missed events without a reload", async ({
+  page,
+  ui,
+}) => {
+  await page.clock.install();
+  await page.clock.pauseAt(new Date(Date.now() + 5000));
+  const selected = flowItem({ reason: "", next_condition: "" });
+  let sibling = { ...selected, id: 43, title: "旧标题" };
+  let reads = 0;
+  await mockFlows(page, () => [selected, sibling]);
+  await page.route("**/api/flows?**", (route) => {
+    reads++;
+    if (reads === 4) return route.fulfill({ status: 503 });
+    return route.fulfill({ json: flowsPage([selected, sibling]) });
+  });
+  await page.route("**/api/flow-events", (route) =>
+    route.fulfill({
+      contentType: "text/event-stream",
+      body:
+        "retry: 600000\nevent: ready\ndata: {}\n\n" +
+        'event: flow.detail.v1\ndata: {"flow_id":43}\n\n'.repeat(3),
+    }),
+  );
+  await page.goto("/#flow/42/overview");
+  await expect(ui.railTabs("running")).toContainText([sibling.title]);
+  sibling = { ...sibling, title: "事件更新" };
+  await page.clock.fastForward(800);
+  await expect(ui.railTabs("running")).toContainText([sibling.title]);
+  expect(reads).toBe(2);
+  sibling = { ...sibling, title: "静默更新" };
+  await page.clock.fastForward(60000);
+  await expect(ui.railTabs("running")).toContainText([sibling.title]);
+  const failed = page.waitForResponse((response) => response.status() === 503);
+  await page.clock.fastForward(60000);
+  await failed;
+  await expect(ui.railTabs("running")).toContainText([sibling.title]);
+  sibling = { ...sibling, title: "切回页面" };
+  await page.evaluate(() =>
+    document.dispatchEvent(new Event("visibilitychange")),
+  );
+  await page.clock.fastForward(500);
+  await expect(ui.railTabs("running")).toContainText([sibling.title]);
+  sibling = { ...sibling, title: "恢复连接" };
+  await page.evaluate(() => window.dispatchEvent(new Event("online")));
+  await expect(ui.railTabs("running")).toContainText([sibling.title]);
+});
+
+test("sidebar pagination wins over an in-flight refresh and survives the next sync", async ({
+  page,
+  ui,
+}) => {
+  const cursors: (string | null)[] = [];
+  let title = "第三页";
+  await page.setViewportSize({ width: 1440, height: 330 });
+  await mockJson(page, "**/api/flows?**", (url) => {
+    const cursor = url.searchParams.get("cursor");
+    cursors.push(cursor);
+    const item =
+      cursor === null
+        ? flow
+        : cursor === "second"
+          ? { ...flow, id: 41, title: "第二页" }
+          : { ...flow, id: 40, title };
+    return flowsPage([item], {
+      counts: countsOf({ running: 3 }),
+      next_cursor:
+        cursor === null ? "second" : cursor === "second" ? "third" : null,
+      has_more: cursor !== "third",
+    });
+  });
+  await page.goto("/#flow/42/overview");
+  const more = within(page.locator(".rail-group.phase-running")).button(
+    "更多进行中任务",
+  );
+  await more.click();
+  await expect(ui.railTabs("running")).toContainText(["第二页"]);
+  const { promise: pending, resolve: hold } = deferred<Route>();
+  await page.route("**/api/flows?**", hold, { times: 1 });
+  const sync = () =>
+    page.evaluate(() => window.dispatchEvent(new Event("online")));
+  await sync();
+  const delayed = await pending;
+  await more.click();
+  await expect(ui.railTabs("running")).toContainText([title]);
+  await delayed.abort();
+  title = "第三页已更新";
+  await sync();
+  await expect(ui.railTabs("running")).toContainText([title]);
+  expect(cursors).toEqual([null, "second", "third", null, "second", "third"]);
+});
+
+test("two hours without a successful list sync forces a fresh SSE connection", async ({
+  page,
+  ui,
+}) => {
+  await page.clock.install();
+  await page.clock.pauseAt(new Date(Date.now() + 5000));
+  const selected = flowItem({ reason: "", next_condition: "" });
+  let sibling = { ...selected, id: 43, title: "初始标题" };
+  await mockFlows(page, () => [selected, sibling]);
+  let streams = 0;
+  await page.route("**/api/flow-events", (route) => {
+    streams++;
+    return route.fulfill({ status: 204 });
+  });
+  await page.goto("/#flow/42/overview");
+  await expect(ui.railTabs("running")).toContainText([sibling.title]);
+  const minute = 60_000;
+  sibling = { ...sibling, title: "同步成功" };
+  await page.clock.fastForward(60 * minute);
+  await expect(ui.railTabs("running")).toContainText([sibling.title]);
+  // A successful read restarts the deadline. A failed read must not.
+  await page.route(
+    "**/api/flows?**",
+    (route) => route.fulfill({ status: 503 }),
+    { times: 1 },
+  );
+  const failure = page.waitForResponse((response) => response.status() === 503);
+  await page.clock.fastForward(119 * minute);
+  await failure;
+  expect(streams).toBe(1);
+  sibling = { ...sibling, title: "超时恢复" };
+  await page.clock.fastForward(minute);
+  await expect.poll(() => streams).toBe(2);
+  await expect(ui.railTabs("running")).toContainText([sibling.title]);
+  await page.clock.fastForward(minute);
+  expect(streams).toBe(2);
+});
 
 test("detail reads synchronize sidebar and board without reloading the page", async ({
   page,
@@ -3300,42 +3432,45 @@ test("height changes above, within and below the reading row preserve its top th
   await page.goto("/#flow/42/conversation");
   const root = ui.detailBody;
   await scrollToSnapshotEnd(page);
-  const key = await root.evaluate(async (node) => {
-    node.scrollTop = node.scrollHeight - 1800;
-    for (let i = 0; i < 6; i++) await new Promise(requestAnimationFrame);
-    const top = node.getBoundingClientRect().top + node.clientTop;
-    const bottom = top + node.clientHeight;
-    return [...node.querySelectorAll<HTMLElement>("article[data-entry]")].find(
-      (entry) => {
+  for (const distance of [1800, 0]) {
+    const key = await root.evaluate(async (node, distance) => {
+      // At the bottom, collapsing content above the reader also clamps scrollTop.
+      node.scrollTop = node.scrollHeight - distance;
+      for (let i = 0; i < 6; i++) await new Promise(requestAnimationFrame);
+      const top = node.getBoundingClientRect().top + node.clientTop;
+      const bottom = top + node.clientHeight;
+      return [
+        ...node.querySelectorAll<HTMLElement>("article[data-entry]"),
+      ].find((entry) => {
         const rect = entry.parentElement!.getBoundingClientRect();
         return rect.top >= top && rect.bottom <= bottom;
-      },
-    )!.dataset.entry!;
-  });
-  const index = Number(key.slice("resize-".length));
-  const anchor = ui.article(key);
-  const before = await anchor.evaluate(
-    (entry) => entry.getBoundingClientRect().top,
-  );
-  for (const relative of [-2, 0, 2]) {
-    const toggle = within(ui.article(`resize-${index + relative}`)).exactButton(
-      "来源信息与查询定位",
+      })!.dataset.entry!;
+    }, distance);
+    const index = Number(key.slice("resize-".length));
+    const anchor = ui.article(key);
+    const before = await anchor.evaluate(
+      (entry) => entry.getBoundingClientRect().top,
     );
-    await toggle.evaluate((button) => button.focus({ preventScroll: true }));
-    for (const expanded of ["true", "false"]) {
-      const [frames] = await Promise.all([
-        sampleReadingFrames(root, `article[data-entry="${key}"]`),
-        page.keyboard.press("Enter"),
-      ]);
-      await expect(toggle).toHaveAttribute("aria-expanded", expanded);
-      expect(
-        frames.overlap,
-        `Rows overlapped when row ${relative} changed height`,
-      ).toBeLessThan(1);
-      expect(
-        Math.max(...frames.positions.map((top) => Math.abs(top - before))),
-        `Offset changed when row ${relative} ${expanded === "true" ? "grew" : "shrank"}: ${JSON.stringify(frames.positions)}`,
-      ).toBeLessThan(2);
+    for (const relative of [-2, 0, 2]) {
+      const toggle = within(
+        ui.article(`resize-${index + relative}`),
+      ).exactButton("来源信息与查询定位");
+      await toggle.evaluate((button) => button.focus({ preventScroll: true }));
+      for (const expanded of ["true", "false"]) {
+        const [frames] = await Promise.all([
+          sampleReadingFrames(root, `article[data-entry="${key}"]`),
+          page.keyboard.press("Enter"),
+        ]);
+        await expect(toggle).toHaveAttribute("aria-expanded", expanded);
+        expect(
+          frames.overlap,
+          `Rows overlapped when row ${relative} changed height`,
+        ).toBeLessThan(1);
+        expect(
+          Math.max(...frames.positions.map((top) => Math.abs(top - before))),
+          `Offset changed when row ${relative} ${expanded === "true" ? "grew" : "shrank"}: ${JSON.stringify(frames.positions)}`,
+        ).toBeLessThan(2);
+      }
     }
   }
   expect(errors).toEqual([]);
@@ -7318,6 +7453,7 @@ for (const pageFirst of [false, true]) {
     page,
     ui,
   }) => {
+    await page.clock.install();
     // A worker can pick up the Flow before POST returns, while an older page is still loading.
     await page.setViewportSize({ width: 1440, height: 330 });
     const created = { ...blockedFlow, id: 91, title: "新增任务" };
@@ -7425,6 +7561,7 @@ for (const pageFirst of [false, true]) {
     finishPage();
     finishDetail();
     await expect(running.getByText("第二页")).toBeVisible();
+    await page.clock.fastForward(500);
     await more.click();
     await expect(running.getByText("第三页")).toBeVisible();
     await expect(running.locator(".flow-tab")).toHaveCount(3);
@@ -7605,7 +7742,8 @@ test("Agy shows session totals and the matching model quota after reconnect", as
   page,
   ui,
 }) => {
-  await mockJson(page, "**/api/flows/42", {
+  // Opening the Flow and the ready event can finish in either order.
+  await mockJson(page, /\/api\/flows\/42(?:\?sync=false)?$/, {
     ...flow,
     current_attempt_coding_agent: "agy",
   });
