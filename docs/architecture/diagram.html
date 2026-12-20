@@ -86,6 +86,32 @@
       <li>打开对应 PR，核对目标分支和最新提交。评审后若有修订，再对照新的 SHA。</li>
     </ol>
   </figure>
+  <figure>
+    <figcaption>03　同一次执行，断线发生在哪一步？</figcaption>
+    <div class="route">
+      <section class="node worker">
+        <div class="label">01 / WORKER</div><h3>保留终态</h3>
+        <p>Job 42 推送了提交 A。执行结束后，工作端把结果或异常写入本机记录。</p>
+        <p class="storage">此处断线，原 Worker 重连后补发同一份结果。</p>
+      </section>
+      <div class="edge">执行结果</div>
+      <section class="node control">
+        <div class="label">02 / CONTROLLER</div><h3>接收并核对分配</h3>
+        <p>用 Job、Worker 与分配令牌核对来源。相同结果可重放，矛盾结果不能覆盖已存记录。</p>
+        <p class="storage">此处重启，控制端从已保存的结果继续核验。</p>
+      </section>
+      <div class="edge">核对远端</div>
+      <section class="node">
+        <div class="label">03 / GITHUB</div><h3>确认交付</h3>
+        <p>对照开 PR 意图、目标分支与远端 SHA，确认创建或复用的是对应 PR。</p>
+        <p class="storage">响应丢失时先查已有 PR，避免重复创建。</p>
+      </section>
+    </div>
+    <p class="git">沿源码追踪　<a href="../../app/worker/state/execution.py#L123">本地终态</a> →
+      <a href="../../app/controler/workers/callbacks.py#L436">回复关联</a> →
+      <a href="../../app/persistence/assignments.py#L490">结果入库</a> →
+      <a href="../../app/controler/workflow/results.py#L133">交付核验</a></p>
+  </figure>
   <div class="notes">
     <section><h3>从会话能知道什么？</h3><p>消息能解释代理做了什么。要判断任务是否完成，还要查控制端保存的结果。</p></section>
     <section><h3>从 PR 能知道什么？</h3><p>PR 标明当前评审对象。旧提交上的检查通过，仍要复核新提交的检查结果。</p></section>
@@ -97,6 +123,14 @@
     </details>
     <details><summary>远端有提交，开 PR 的回复却丢了</summary>
       <p>用仓库和分支查已有 PR，核对当前提交和控制端的工具回执，再决定是否重试。参见<a href="../feature-walkthroughs/recovery.md">断线恢复</a>。</p>
+    </details>
+    <details><summary>控制端重启了，能让另一台 Worker 立刻接手吗？</summary>
+      <p>先查原分配。租约过期且没有派发授权、启动记录和待确认的停止请求时，可以重新排队。若已经授权，原进程仍可能在写文件。恢复期限到达后仍不能确认，就保留归属并报告阻塞。</p>
+      <p>让原 Worker 带上本地记录重新连接。即使另一台机器也能克隆仓库，它仍缺少原目录里的未提交修改和执行记录。参见<a href="../plan/remove-unused-recovery-deadlines.md">恢复示例</a>与<a href="../../tests/test_remote_e2e.py#L845">控制端替换测试</a>。</p>
+    </details>
+    <details><summary>页面显示 review，为什么还没有 PR？</summary>
+      <p>查看本轮 Attempt 是否在等人补充要求。代理可能需要先确认日期按什么时区计算。回复「使用 UTC」后，先检查输入记录，再核对续聊作业是否已激活。只有提交与 PR 都已确认，才进入代码评审。</p>
+      <p><a href="simplified-architecture-table.md">跟踪 Job 42</a>，查看怎样从一条网页留言走到工作区执行。</p>
     </details>
     <details><summary>评审说日期差了一天</summary>
       <p>用带偏移量的时间重算。下例在当地已经是三月，导出的 UTC 日期仍在二月。</p>
