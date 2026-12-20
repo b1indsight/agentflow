@@ -283,9 +283,11 @@ class Database:
                 (f"flowtool:{repo}#{issue_number}",),
             )
 
-    def lock_workflow(self, flow_id: int) -> Flow | None:
-        """Lock both slots' owners before the Flow, rediscovering ownership after waits."""
+    def lock_workflow(self, flow_id: int, *, share_flow_id: int | None = None) -> Flow | None:
+        """Lock slot owners, then the writable Flow and optional read source in ID order."""
         connection = self._tx_connection("workflow lock requires a transaction")
+        # A and B can fork each other. A self-fork only needs the caller's write lock.
+        targets = (flow_id,) if share_flow_id is None else sorted({flow_id, share_flow_id})
         owners = (
             "SELECT worker_id,workspace FROM workers WHERE worker_id IN"
             " (SELECT worker_id FROM flow_executions WHERE flow_id=%s)"
@@ -297,9 +299,14 @@ class Database:
                 with connection.transaction():
                     locked = connection.execute(owners + " ORDER BY worker_id,workspace FOR UPDATE",
                                                 (flow_id, flow_id, flow_id)).fetchall()
-                    with connection.cursor(row_factory=class_row(Flow)) as cursor:
-                        flow = cursor.execute("SELECT * FROM flows WHERE id=%s FOR NO KEY UPDATE",
-                                              (flow_id,)).fetchone()
+                    flow = None
+                    for target in targets:
+                        if target == flow_id:
+                            with connection.cursor(row_factory=class_row(Flow)) as cursor:
+                                flow = cursor.execute("SELECT * FROM flows WHERE id=%s FOR NO KEY UPDATE",
+                                                      (flow_id,)).fetchone()
+                        else:
+                            connection.execute("SELECT id FROM flows WHERE id=%s FOR SHARE", (target,))
                     current = connection.execute(owners, (flow_id, flow_id, flow_id)).fetchall()
                     if not {(row["worker_id"], row["workspace"]) for row in current} <= {
                         (row["worker_id"], row["workspace"]) for row in locked

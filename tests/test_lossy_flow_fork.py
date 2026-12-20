@@ -9,18 +9,22 @@ import httpx
 import pytest
 
 from app.contracts.conversation import ConversationFailure, HistoryItem, HistoryPage, HistoryQuery
+from app.contracts.protocol.common import ExecutionIdentity
 from app.contracts.protocol.execution import WorkspaceInitResult
-from app.contracts.protocol.tools import ForkFlow
+from app.contracts.protocol.tools import CreateFlow, ForkFlow
 from app.controler.workers.conversation import ConversationService
 from app.controler.workers.flow.fork_history import ForkRejected, select_history
 from app.domain.models import JobState
+from app.persistence.console import ConsoleStore
 from app.worker.workspace.vcs import _required_stdout
 from tests.test_conversation_e2e import OTHER_SESSION, resume_with_history
 from tests.test_conversation_history import SESSION, message, rollout
+from tests.test_coordinator import claim_coding
 from tests.test_remote_e2e import remote_connection
 from tests.test_remote_e2e import remote_flow as remote_flow  # noqa: PLC0414
 from tests.test_vcs import _git
 from tests.worker_fixtures import StubInference, call_mcp
+from tests.workspace_fixtures import register_worker
 
 
 @pytest.mark.parametrize("legacy", [False, True], ids=["pinned", "branch-only"])
@@ -79,6 +83,7 @@ async def test_fork_from_mcp_preserves_checkout_and_creates_once(
 
         matches = await fork(through="CSV")
         assert matches["state"] == "ambiguous"
+        assert ConsoleStore(store.database).detail(source.id).child_flow_ids == []
         assert [c["excerpt"] for c in matches["candidates"]] == ["Export CSV and JSON.", requirements]
         assert not store.database.exists("SELECT 1 FROM jobs WHERE kind='inference'")
 
@@ -137,9 +142,12 @@ async def test_fork_from_mcp_preserves_checkout_and_creates_once(
 
         created = store.flows.get_flow(completed["flow_id"])
         assert created.id != source.id and created.issue_number is None
-        assert store.flows.get_flow(source.id).child_flow_ids == [source.id]
+        assert store.flows.get_flow(source.id).child_flow_ids == [created.id]
         assert (created.base_branch, created.task_content) == ("trunk", requirements)
         child_context, checkout = await asyncio.wait_for(coding.get(), 10)
+        page = await call_mcp(client, child_context, "search_flows", q=str(source.id))
+        parent = next(row for row in page["items"] if row["id"] == source.id)
+        assert parent["child_flow_ids"] == [created.id]
         child_initial = store.jobs.latest_initial(created.required_attempt_id)
         expected = {**initial.payload["workspace_init"], "flow_id": created.id,
                     "attempt_id": created.required_attempt_id}
@@ -183,6 +191,40 @@ async def test_fork_from_mcp_preserves_checkout_and_creates_once(
         monkeypatch.setattr(worker, "infer", archive_source)
         await asyncio.wait_for(fork(through="UTF-8 CSV", error="fork_source_unavailable"), 10)
         assert len(store.database.all("SELECT id FROM flows")) == 2
+        assert store.flows.get_flow(source.id).child_flow_ids == [created.id]
+        assert ConsoleStore(store.database).detail(created.id).child_flow_ids == []
+
+
+async def test_concurrent_forks_belong_to_callers_and_preserve_direct_children(store, service, prepared_initial):
+    a, subject, _, request, _ = prepared_initial
+    b = service.create_flow(a.repo, None, a.installation_id, task_content="second caller", base_branch="release")
+    store.attempts.bind_delivery(b.required_attempt_id, "feat/second-caller", base_branch=b.base_branch)
+    register_worker(store, "worker-b", repo=b.repo, epoch="epoch")
+    job = await claim_coding(store, subject, worker="worker-b")
+    assert store.assignments.start_assignment(job.id, b.required_attempt_id, "worker-b", "token", "epoch")
+    subject.mark_started(job, "worker-b")
+
+    def create(worker, job_id, origin=None):
+        identity = ExecutionIdentity(job_id=job_id, assignment_token="token")
+        call = CreateFlow(task_content="new task").to_call(identity)
+        checkout = None
+        if origin:
+            checkout = (origin.required_attempt_id, store.flows.get_flow_execution(origin.id), origin.base_branch)
+        return subject.tools.create_flow(call, worker_id=worker, connection_epoch="epoch", fork=checkout)
+
+    direct, from_b, from_a = await asyncio.gather(
+        asyncio.to_thread(create, "worker-a", request.arguments.job_id),
+        asyncio.to_thread(create, "worker-a", request.arguments.job_id, b),
+        asyncio.to_thread(create, "worker-b", job.id, a),
+    )
+    console = ConsoleStore(store.database)
+    assert sorted(console.detail(a.id).child_flow_ids) == sorted([direct, from_b])
+    assert console.detail(b.id).child_flow_ids == [from_a]
+    for child, origin in ((from_a, a), (from_b, b)):
+        item = console.detail(child)
+        assert item.depends_on == [] and item.start_wait is None
+        initial, = store.jobs.list_jobs(child)
+        assert initial.payload["workspace_init"]["base_branch"] == origin.base_branch
 
 
 def conversation():

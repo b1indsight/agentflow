@@ -86,7 +86,7 @@ flowchart LR
 
 ## 创建与查询契约
 
-沿用 [MCP 命令和响应](../../app/worker/execution/mcp.py#L230-L250)与[控制端来源校验](../../app/controler/workers/flow/service.py#L175-L223)。接口草图如下。
+沿用 [MCP 命令和响应](../../app/worker/execution/mcp.py#L230-L250)与[控制端来源校验](../../app/controler/workers/flow/service.py#L174-L217)。接口草图如下。
 
 ```text
 create_flow(*, task_content: str, base_branch: str | None = None,
@@ -101,12 +101,12 @@ StartWait:
     baseline: BaselineWait | None  # reason, missing_flow_ids
 ```
 
-- **来源与归属。** Controller 从有效的编码分配取得调用方 A、仓库和安装身份，不接受调用方指定父级。移除[共享创建入口](../../app/controler/workers/flow/service.py#L175-L223)中按 `fork is None` 区分加锁和子项登记的两处判断。两条路径都在[创建事务](../../app/controler/workflow/creation.py#L18-L41)内写入新 Flow、首个 Attempt 和创建事实、适用的依赖和初始作业，并向 A 的最新子项列表保序追加新 ID。任一失败全部回滚，提交后才返回 ID。每个新 Flow 独立放行，另一次主动调用仍可创建同内容的任务。控制台和 Issue 创建不增加隐含父级。
-- **并发与来源校验。** 沿用[先 Worker 后 Flow 的锁顺序](../../app/persistence/database.py#L286-L315)。先锁调用方的相关 Worker，再按 Flow ID 升序锁定调用方及涉及的 fork 来源，相同 ID 只锁一次。锁内重新校验调用方分配，保留 fork 对来源 Attempt、执行绑定和基线的校验。会话选择和摘要仍在写事务外完成。两个 Flow 互相 fork 时，若各自先锁调用方再锁来源，会有相互等待的风险。
+- **来源与归属。** Controller 从有效的编码分配取得调用方 A、仓库和安装身份，不接受调用方指定父级。[共享创建入口](../../app/controler/workers/flow/service.py#L174-L217)统一加锁并登记子项。两条路径都在[创建事务](../../app/controler/workflow/creation.py#L18-L41)内写入新 Flow、首个 Attempt 和创建事实、适用的依赖和初始作业，并向 A 的最新子项列表保序追加新 ID。任一失败全部回滚，提交后才返回 ID。每个新 Flow 独立放行，另一次主动调用仍可创建同内容的任务。控制台和 Issue 创建不增加隐含父级。
+- **并发与来源校验。** 沿用[先 Worker 后 Flow 的锁顺序](../../app/persistence/database.py#L286-L320)。先锁调用方的相关 Worker，再按 Flow ID 升序锁定调用方及涉及的 fork 来源，相同 ID 只锁一次。锁内重新校验调用方分配，保留 fork 对来源 Attempt、执行绑定和基线的校验。会话选择和摘要仍在写事务外完成。两个 Flow 互相 fork 时，若各自先锁调用方再锁来源，会有相互等待的风险。
 - **历史兼容。** [原模型](../../app/domain/models.py#L116-L143)把 NULL 读为自身，历史单值也可能已[迁入数组](../../app/persistence/schema.py#L411-L414)。底层读取仍兼容 NULL、`[A]`、空数组和已有有序引用。展示有效子项和追加时滤掉 A 自身，第一次追加将占位替换为真实子项，保留其他已有 ID。无需批量改写历史，不根据历史引用生成启动边。见[升级与重启用例](../../tests/test_store.py#L42-L66)。
 - **有效性和防环。** 只接受不重复的严格正整数 Flow ID，范围与 `send_coding_command` 一致。目标必须在创建 D 前已提交、可见、同仓库同安装、有当前 Attempt 且非 `history_only`，允许跨父级、已归档和已受阻的目标。非法列表整体拒绝，不泄露不可见对象信息。仅在新建时为新 Flow 写入对既有 Flow 的不可变引用，禁止指向 D 自身和未来 ID。并发创建看不到彼此未提交的新节点，重开也不加边，因此沿依赖引用只会回到更早创建的节点，无需按数字大小推断顺序或遍历父子树。
 - **存储。** PostgreSQL 增加 `flow_start_dependencies(flow_id, upstream_flow_id, position)`，两端外键、边唯一、禁止自环，按输入顺序读出并索引上游。首次放行的 Attempt 记在 `start_released_attempt_id`。`start_wait` 只保存可供查询的等待原因，调度从依赖关系和当前执行事实重新计算。无边即无约束，旧 Flow 不回填、不重新排队。依赖不是生命周期状态，不修改[账本重放](../architecture/flow-ledger.md)的既有判据。
-- **可见性。** [控制台投影](../../app/persistence/console_schema.py#L59-L95)和[同仓库搜索](../../app/controler/workers/flow/service.py#L242-L258)共享这些字段。未放行时保留 `phase=queued`，用 `action=waiting_dependencies` 区分普通排队，详情的 `reason` 和 `next_condition` 展示具体 ID、阻塞原因和恢复条件。创建时立即投影，后续由调度服务在每轮按差异刷新等待原因，不能只等 D 自己发生 Job 事件。前置已成功但尚在核验基线时，显示 `baseline.reason=checking`。已放行、已取消或无依赖时 `start_wait=null`，保留原始关系。升级时从存量子项刷新可写 Flow 的归属，旧投影缺字段时兼容读取，不伪造历史等待。同步更新严格的[协议版本](../../app/contracts/protocol/common.py#L13-L31)、两端模型和工具说明，避免旧 Worker 忽略依赖。
+- **可见性。** [控制台投影](../../app/persistence/console_schema.py#L59-L95)和[同仓库搜索](../../app/controler/workers/flow/service.py#L236-L252)共享这些字段。未放行时保留 `phase=queued`，用 `action=waiting_dependencies` 区分普通排队，详情的 `reason` 和 `next_condition` 展示具体 ID、阻塞原因和恢复条件。创建时立即投影，后续由调度服务在每轮按差异刷新等待原因，不能只等 D 自己发生 Job 事件。前置已成功但尚在核验基线时，显示 `baseline.reason=checking`。已放行、已取消或无依赖时 `start_wait=null`，保留原始关系。升级时从存量子项刷新可写 Flow 的归属，旧投影缺字段时兼容读取，不伪造历史等待。同步更新严格的[协议版本](../../app/contracts/protocol/common.py#L13-L31)、两端模型和工具说明，避免旧 Worker 忽略依赖。
 
 ## 何时可以启动
 
@@ -133,7 +133,7 @@ StartWait:
 
 ### 职责与触发方式
 
-在 [Controller 运行时](../../app/controler/runtime.py#L195-L226)内注册独立服务，由[FlowSchedulingService](../../app/controler/workflow/starts.py)统一调度。服务有自己的运行循环和单轮调度入口，随 Controller 启停，不增加独立部署进程。
+在 [Controller 运行时](../../app/controler/runtime.py#L195-L226)内注册独立服务，由[FlowSchedulingService](../../app/controler/workflow/scheduler.py)统一调度。服务有自己的运行循环和单轮调度入口，随 Controller 启停，不增加独立部署进程。
 
 | 边界 | 输入与输出 |
 | --- | --- |
@@ -142,7 +142,7 @@ StartWait:
 | `FlowSchedulingService.schedule_once()` | 每次重新构图、拓扑排序并选出候选，核验基线后提交首次放行。拓扑选取只读内存快照，可独立验证选取结果。 |
 | [Job 领取与工作区分配](../../app/persistence/assignments.py#L122-L151) | 沿用现有 Worker 容量、执行权限和绑定规则。只消费已经入队的作业，不遍历依赖图。 |
 
-服务启动、监听重连、创建依赖或上游状态变化时触发一轮。复用[数据库提交通知](../../app/persistence/database.py#L454-L490)唤醒服务，合并连续通知。调度期间收到变化要保留下一轮唤醒。周期性重建可补偿通知丢失和仅远端分支发生变化的情况。等待原因未变化时不写回，避免更新自身反复触发调度。
+服务启动、监听重连、创建依赖或上游状态变化时触发一轮。复用[数据库提交通知](../../app/persistence/database.py#L461-L499)唤醒服务，合并连续通知。调度期间收到变化要保留下一轮唤醒。周期性重建可补偿通知丢失和仅远端分支发生变化的情况。等待原因未变化时不写回，避免更新自身反复触发调度。
 
 ### 每轮先构图，再选取
 
@@ -154,7 +154,7 @@ StartWait:
 
 ### 放行、取消与恢复
 
-- 远端读取结束后，每个候选各自进入短事务。遵循[已有锁顺序](../../app/persistence/database.py#L286-L315)，重新核对下游当前 Attempt、可写性、排队状态、放行标记以及上游当前 Attempt、成功结论、PR 和合并 SHA。证据改变则丢弃旧决定，下一轮重新构图。写回等待原因也要校验当前 Attempt 和未放行状态，不能用旧结果覆盖取消或放行。
+- 远端读取结束后，每个候选各自进入短事务。遵循[已有锁顺序](../../app/persistence/database.py#L286-L320)，重新核对下游当前 Attempt、可写性、排队状态、放行标记以及上游当前 Attempt、成功结论、PR 和合并 SHA。证据改变则丢弃旧决定，下一轮重新构图。写回等待原因也要校验当前 Attempt 和未放行状态，不能用旧结果覆盖取消或放行。
 - 仅当首次放行标记仍为空时写入当前 Attempt，和 INITIAL 入队一起提交。提交前崩溃则一起回滚，提交后崩溃由现有作业恢复机制继续。并发调度实例至多一个提交成功。[正常初始化重试](../../app/controler/workflow/service.py#L441-L466)仍复用已验证基线。
 - [取消 D](../../app/controler/workflow/service.py#L112-L160)不影响 A、B、C。取消先提交则旧决定失效，放行先提交则沿用停派和回收。等待时拒绝手工成功结束和绕过等待的重试。[显式重开](../../app/controler/workflow/service.py#L161-L194)仍检查原 Attempt、归档和释放状态。首次放行前取消的 D 重开后重新进入图，已放行的 D 重开沿用普通初始化。
 - [追加指令](../../app/controler/workflow/service.py#L252-L310)仍按请求 ID 入队。等待中的指令保持为不可领取的 `awaiting_turn`。正常启动后按现有会话条件处理。上游成功不会给运行中的 D 或父 Flow 注入指令。
@@ -177,7 +177,7 @@ StartWait:
 | 迁移前三个独立任务中，X 的检查时间远在未来但依赖已满足，Y 已到期但前置仍未完成，Z 已放行 | 重启首轮只选中 X。Y 仍可查询等待原因，Z 保留原作业且不重复入队。无状态变化的后续轮次不改写相同等待原因。 |
 | 旧 A 的原始子项分别为 NULL、`[A]`、`[]`、`[X,A,Y]`，并发创建 B、C | 查询无自身，已有 X、Y 顺序不变，B、C 各一次。失败创建不留半条关系。无依赖和 fork 的原基线行为各自不变。 |
 | A 同时直接创建和从 B 分叉，或 A、B 同时从对方分叉 | 两次创建均能完成，各自只向实际调用方追加新 ID。无死锁、无覆盖、无隐含依赖。 |
-| [fork 选择或摘要期间](../../tests/test_lossy_flow_fork.py#L116-L185)来源失效，或初始提交校验失败 | 保留原错误，不创建新任务，不改动任何子项。 |
+| [fork 选择或摘要期间](../../tests/test_lossy_flow_fork.py#L121-L195)来源失效，或初始提交校验失败 | 保留原错误，不创建新任务，不改动任何子项。 |
 | 提交重复、布尔、非正、越界、未知、自己、未来、跨库、跨安装或只读 ID，或在并发创建中尝试互指 | 非法请求整体失败，无残留 Flow、Attempt、边或作业。合法的跨父级依赖能启动。 |
 | B、C 创建 D 前已成功，或 B 为无 PR 成功结论 | 首轮复查直接计入，仅核验涉及的合并 SHA。即使最后一个 M 正好等于 H 也能放行。 |
 | B 取消，重开后旧 PR 迟到合并，新一轮再完成 | 依次可见阻塞、等待新一轮、仍等待、自动放行。另测当前轮有效归档更正能解除阻塞。 |

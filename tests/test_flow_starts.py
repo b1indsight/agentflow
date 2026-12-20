@@ -10,7 +10,7 @@ from pydantic import ValidationError
 
 from app.contracts.protocol.tools import CreateFlow, SendCodingCommand
 from app.controler.workflow.attempts import AttemptService
-from app.controler.workflow.starts import FlowSchedulingService, select_starts
+from app.controler.workflow.scheduler import FlowSchedulingService, select_starts
 from app.domain.flow_policy import FlowEvent
 from app.domain.models import ArchiveReason, DeliveryState, JobKind
 from app.github import GitHubError, GitHubErrorKind, Repository

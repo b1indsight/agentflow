@@ -253,9 +253,8 @@ class FlowStore(Repository):
         self.select_owner(selected)
         return selected
 
-    def get_flow(self, flow_id: int, *, for_share: bool = False) -> Flow | None:
-        lock = " FOR SHARE" if for_share else ""
-        return self._db.one("SELECT * FROM flows WHERE id=%s" + lock, (flow_id,), model=Flow)
+    def get_flow(self, flow_id: int) -> Flow | None:
+        return self._db.one("SELECT * FROM flows WHERE id=%s", (flow_id,), model=Flow)
 
     def awaiting_start(self, flow_id: int) -> bool:
         return self._db.exists(

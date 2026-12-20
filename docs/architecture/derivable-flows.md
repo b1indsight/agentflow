@@ -8,9 +8,10 @@
 
 | 工具 | 可用时机 | 范围和行为 |
 |---|---|---|
-| [`create_flow`](../../app/controler/workers/flow/service.py#L175) | 首次编码或修改已有 PR | 在当前仓库创建子 Flow，`depends_on` 可指定必须先完成的 Flow。默认从来源 Flow 的工作分支开始，也可指定 `base_branch`。新工作分支名由模型根据新任务生成。 |
-| [`send_coding_command`](../../app/controler/workers/flow/service.py#L225) | 首次编码或修改已有 PR | 按 ID 向可写 Flow 追加指令，可以跨仓库、跨 GitHub App 安装。目标忙碌时指令会排队。 |
-| [`search_flows`](../../app/controler/workers/flow/service.py#L242) | 首次编码 | 在来源仓库内查询任务摘要。搜索结果不建立父子关系。 |
+| [`create_flow`](../../app/controler/workers/flow/service.py#L174) | 首次编码或修改已有 PR | 在当前仓库创建子 Flow，`depends_on` 可指定必须先完成的 Flow。默认从来源 Flow 的工作分支开始，也可指定 `base_branch`。新工作分支名由模型根据新任务生成。 |
+| [`fork_flow`](../../app/controler/workers/flow/service.py#L154) | 首次编码或修改已有 PR | 从同仓库、同安装的来源 Flow 提炼需求，按来源的初始基线创建调用方的子 Flow。 |
+| [`send_coding_command`](../../app/controler/workers/flow/service.py#L219) | 首次编码或修改已有 PR | 按 ID 向可写 Flow 追加指令，可以跨仓库、跨 GitHub App 安装。目标忙碌时指令会排队。 |
+| [`search_flows`](../../app/controler/workers/flow/service.py#L236) | 首次编码 | 在来源仓库内查询任务摘要。搜索结果不建立父子关系。 |
 | [`get_flow_info`](../../app/controler/workers/flow/info.py)、[`merge_pr`](../../app/controler/workers/flow/merges.py) | 首次编码和已有 PR 的编码修订 | 查询同仓 Flow。仅允许合并目标为当前 Attempt 工作分支的同仓 PR。独立于委派关系，详见[合并走查](../feature-walkthroughs/continuation.md#合并指向工作分支的-pr)。 |
 
 ### 从调用到执行
@@ -18,15 +19,15 @@
 1. [Worker MCP](../../app/worker/execution/mcp.py#L232) 校验参数并通过当前连接发送请求。[控制端路由](../../app/controler/workers/flow/routes.py#L106)按工具名分派。纯问答任务不能创建 Flow 或追加指令。
 2. 创建时若指定 `model`，控制端先查询[在线模型目录](../../app/controler/workers/catalog.py#L55)。模型 ID 需要精确匹配一个后端。指定的模型和后端保存在当前 Attempt，重试时沿用。[准备任务仍使用辅助模型](../../app/controler/workflow/coordinator.py#L227)。
 3. [写入前](../../app/controler/workers/flow/service.py#L82)，控制端在事务内重新核对当前 Attempt、编码任务、连接、分配凭据和停止状态。即使查询模型期间发生停止，也不能继续创建。见[停止时序测试](../../tests/test_flow_search.py#L204)。
-4. [常规创建流程](../../app/controler/workflow/creation.py#L18)写入 Flow 和首个 Attempt。直接调用还会在同一事务中向调用方的 `child_flow_ids` 追加真实子项，过滤历史自身占位。没有依赖时立即安排工作区初始化。[追加指令](../../app/controler/workflow/service.py#L252)沿用目标 Flow 的编码队列。追加指令按请求 ID 去重，直接创建 Flow 不按任务正文去重。重新调用 MCP 会生成新请求 ID，连接中断后应先核对任务记录，避免重复提交。
+4. [常规创建流程](../../app/controler/workflow/creation.py#L18)写入 Flow 和首个 Attempt。`create_flow` 和 `fork_flow` 都在同一事务中向调用方的 `child_flow_ids` 追加真实子项，过滤历史自身占位。没有依赖时立即安排工作区初始化。[追加指令](../../app/controler/workflow/service.py#L252)沿用目标 Flow 的编码队列。追加指令按请求 ID 去重，直接创建 Flow 不按任务正文去重。重新调用 MCP 会生成新请求 ID，连接中断后应先核对任务记录，避免重复提交。
 
 当前 Flow 可用 `request_user_input` 暂停，待收到新输入后继续。其他 Flow 完成时不会自动唤醒它，也不会自动提交结果供它验收。下面的 `spawn`、`wait`、`accept` 等名称用于描述提案。
 
 ### 启动依赖与父子归属
 
-父子列表不约束顺序。`depends_on` 只能在创建新任务时一次指定，目标须已存在、同仓库同安装、非历史只读，允许不同父级。只有新节点能指向已有节点，重开不增加边。`fork_flow` 保留独立分叉和原始检出语义。通过 `search_flows` 查询 `child_flow_ids`、`depends_on` 和 `start_wait`，具体操作见[首次启动走查](../feature-walkthroughs/first-delivery.md#提前创建有前置依赖的-flow)。
+父子列表不约束顺序。`depends_on` 只能在创建新任务时一次指定，目标须已存在、同仓库同安装、非历史只读，允许不同父级。只有新节点能指向已有节点，重开不增加边。A 从 B 分叉出 C 时，C 登记为 A 的子项，沿用 B 的原始检出规则，无需等待 A 或 B 完成。通过 `search_flows` 查询 `child_flow_ids`、`depends_on` 和 `start_wait`，具体操作见[首次启动走查](../feature-walkthroughs/first-delivery.md#提前创建有前置依赖的-flow)。
 
-[调度服务](../../app/controler/workflow/starts.py)只展开尚未首次放行的活动依赖。每轮拓扑遍历中，选中某个 Flow 只意味着它可以进入基线检查。它的下游仍须等它实际成功。若历史数据中存在环，环内节点和受影响的后继保持阻塞，独立分支仍能入队。首次放行与 INITIAL 一并提交，等待原因仅用于查询。
+[调度服务](../../app/controler/workflow/scheduler.py)只展开尚未首次放行的活动依赖。每轮拓扑遍历中，选中某个 Flow 只意味着它可以进入基线检查。它的下游仍须等它实际成功。若历史数据中存在环，环内节点和受影响的后继保持阻塞，独立分支仍能入队。首次放行与 INITIAL 一并提交，等待原因仅用于查询。
 
 ## 提案一：扩展委派与验收权限
 

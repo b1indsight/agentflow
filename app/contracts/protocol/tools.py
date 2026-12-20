@@ -115,7 +115,8 @@ FLOW_COMMANDS: dict[str, tuple[type[FlowCommand], str]] = {
     "fork_flow": (
         ForkFlow,
         (
-            "Summarize requirements and start an independent Flow on the original base branch. "
+            "Summarize requirements and start a child of the calling Flow on the source's original base branch. "
+            "The child starts without waiting for either Flow to finish. "
             "Use the recorded starting commit when available. "
             "Only the source Flow's current Attempt is available. Defaults to its latest message. "
             "Use through for an inclusive literal excerpt. If ambiguous, ask the user "

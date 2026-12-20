@@ -32,8 +32,8 @@ from app.controler.workflow.coordinator import JobCoordinator
 from app.controler.workflow.effects import ResultEffects
 from app.controler.workflow.inference import InferencePending, JobInference
 from app.controler.workflow.results import ResultApplication
+from app.controler.workflow.scheduler import FlowSchedulingService
 from app.controler.workflow.service import ControlService
-from app.controler.workflow.starts import FlowSchedulingService
 from app.domain.inference_models import InferenceError
 from app.github import GitHubApp
 from app.persistence.assignments import AssignmentStore
