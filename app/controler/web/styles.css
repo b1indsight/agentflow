@@ -1119,7 +1119,7 @@ svg {
   aspect-ratio: 1;
   margin-inline: calc(9px - var(--die-depth));
   transform-style: preserve-3d;
-  transform: rotateX(-28deg) rotateY(40deg);
+  transform: rotateX(-45deg) rotateY(45deg);
 }
 .status-die > span {
   position: absolute;
@@ -1133,15 +1133,10 @@ svg {
     animation: spin-die 8s linear infinite;
   }
 }
-/* Align a body diagonal with the spindle, then let it lean as it spins. */
+/* Keep the viewing angle fixed while the cube spins about its vertical axis. */
 @keyframes spin-die {
-  from {
-    transform: rotateX(-76deg) rotateY(0deg) rotateZ(6deg) rotateX(35.26deg)
-      rotateZ(45deg);
-  }
   to {
-    transform: rotateX(-76deg) rotateY(360deg) rotateZ(6deg) rotateX(35.26deg)
-      rotateZ(45deg);
+    transform: rotateX(-45deg) rotateY(405deg);
   }
 }
 .flow-tab .name {
