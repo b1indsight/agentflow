@@ -79,6 +79,7 @@ def console_runtime(store):
         service=ControlService(database=store._db),
         startup=lambda: None,
         shutdown=issuer.auth.close,
+        console_store=ConsoleStore(store._db),
         console=ConsoleSynchronizer(SimpleNamespace(), SimpleNamespace(), database=store._db),
         conversations=SimpleNamespace(read=AsyncMock()),
         worker_sessions=set(),

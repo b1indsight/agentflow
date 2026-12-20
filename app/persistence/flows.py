@@ -9,9 +9,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from psycopg.rows import kwargs_row
-from psycopg.types.json import Jsonb
 
-from app.contracts.console import StartWait
 from app.contracts.protocol.execution import Succeeded, WorkspaceInitResult
 from app.contracts.receipts import decode_result_inbox
 from app.domain.branches import flow_base_branch
@@ -262,16 +260,9 @@ class FlowStore(Repository):
             " WHERE f.id=%s AND f.start_released_attempt_id IS NULL", (flow_id,),
         )
 
-    def set_start_wait(self, flow_id: int, wait: StartWait) -> None:
-        value = Jsonb(wait.model_dump())
-        self._db.exec(
-            "UPDATE flows SET start_wait=%s WHERE id=%s AND start_released_attempt_id IS NULL"
-            " AND start_wait IS DISTINCT FROM %s", (value, flow_id, value),
-        )
-
     def release_start(self, flow: Flow) -> bool:
         return self._db.exec(
-            "UPDATE flows SET start_released_attempt_id=current_attempt_id,start_wait=NULL"
+            "UPDATE flows SET start_released_attempt_id=current_attempt_id"
             " WHERE id=%s AND current_attempt_id=%s AND start_released_attempt_id IS NULL",
             (flow.id, flow.required_attempt_id),
         ) == 1

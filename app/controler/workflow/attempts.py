@@ -17,7 +17,6 @@ from app.persistence.activity import AgentInputStore
 from app.persistence.database import Database
 from app.persistence.flows import AttemptStore, FlowStore
 from app.persistence.jobs import JobStore
-from app.persistence.starts import StartStore
 
 
 class AttemptService:
@@ -40,9 +39,7 @@ class AttemptService:
             flow.id, coding_agent=coding_agent, coding_model=coding_model, created_at=started_at,
         )
         flow = self._flows.select_attempt(flow, attempt)
-        if self._flows.awaiting_start(flow.id):
-            self._flows.set_start_wait(flow.id, StartStore(self._database).read(flow).wait)
-        else:
+        if not self._flows.awaiting_start(flow.id):
             self.enqueue_initial(flow, base_sha=base_sha)
         return flow
 

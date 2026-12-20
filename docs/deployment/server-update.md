@@ -61,11 +61,11 @@ Server 更新不设置全局 pause/resume，不等待通信 activity、Worker �
 
 ### 清理早期依赖调度字段
 
-仅运行过 PR #351 早期版本且仍有 `flows.start_check_at` 的库需要此步骤。新库和从 main 升级的库无需操作。保留上面的自动删列检查。若检查报告该列，安排离线升级，避免旧 Controller 在删列后重新启动。
+仅运行过 PR #351 早期版本且仍有 `flows.start_wait` 或 `flows.start_check_at` 的库需要此步骤。新库和从 main 升级的库无需操作。保留上面的自动删列检查。若检查报告任一列，安排离线升级，避免旧 Controller 在删列后重新启动。
 
-1. 核对目标数据库与 schema，备份后停用所有旧版 Controller。记录依赖边、等待原因、首次放行记录和已有作业。
-2. 在仓库根目录，使用已配置目标库和搜索路径的 PostgreSQL 客户端执行 `psql -X -v ON_ERROR_STOP=1 --single-transaction -f scripts/remove_flow_start_check.sql`。[脚本](../../scripts/remove_flow_start_check.sql)可重复执行，遇到其他依赖对象会失败并回滚。不要加 `CASCADE`。
-3. 用 `\d flows` 确认该列和 `ix_start_due` 索引均已移除，核对第 1 步记录未变，再启动新版 Controller。检查等待任务按当前依赖恢复，已放行的任务保留原作业。见[升级测试](../../tests/test_flow_starts.py#L262-L291)。
+1. 核对目标数据库与 schema，备份后停用所有旧版 Controller。记录依赖边、首次放行记录、Attempt、已有作业和历史活动数。
+2. 在仓库根目录，确认 `AGENTFLOW_DATABASE_URL` 指向目标库和正确的搜索路径，再执行 `uv run python -m scripts.remove_flow_start_check`。[脚本](../../scripts/remove_flow_start_check.py)在同一事务中替换 `console_refresh`、清除控制台投影中的旧等待信息并恢复普通动作，最后删除旧索引和列。可重复执行，遇到其他依赖对象会失败并回滚。不要加 `CASCADE`。
+3. 用 `\d flows` 确认两列和 `ix_start_due` 索引均已移除，核对第 1 步记录未变，再启动新版 Controller。检查等待任务按当前依赖恢复，已放行的任务保留原作业。见[升级测试](../../tests/test_flow_starts.py#L302-L343)。
 
 ### 跨版本快照导入失败
 

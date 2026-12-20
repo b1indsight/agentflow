@@ -52,7 +52,6 @@ from app.domain.models import (
 from app.github import GitHubError, GitHubErrorKind, Issue, Repository
 from app.github import repositories as repo_api
 from app.persistence.activity import ActivityStore, AgentInputStore, InferenceNoticeStore
-from app.persistence.console import ConsoleStore
 from app.persistence.flows import FlowStore
 from app.persistence.workers import SettingsConflict, SettingsStore, TextSetting, WorkerStore
 
@@ -137,7 +136,7 @@ async def flows(
     limit: int = Query(default=50, ge=1, le=100),
 ) -> FlowPage:
     return await runtime.console.db(
-        partial(ConsoleStore(runtime.database).flows, q=q, phase=phase, cursor=cursor, limit=limit)
+        partial(runtime.console_store.flows, q=q, phase=phase, cursor=cursor, limit=limit)
     )
 
 
@@ -145,7 +144,7 @@ async def flows(
 async def repos(
     runtime: Runtime, cursor: Cursor = None, limit: int = Query(default=100, ge=1, le=100)
 ) -> RepositoryPage:
-    return await runtime.console.db(partial(ConsoleStore(runtime.database).repos, cursor=cursor, limit=limit))
+    return await runtime.console.db(partial(runtime.console_store.repos, cursor=cursor, limit=limit))
 
 
 @router.get("/flow-events", response_class=StreamingResponse)
@@ -156,7 +155,7 @@ async def events(request: Request, runtime: Runtime) -> StreamingResponse:
 
 @router.get("/flows/{flow_id}", response_model=FlowDetail)
 async def detail(runtime: Runtime, flow_id: FlowId, sync: bool = True) -> FlowDetail:
-    store = ConsoleStore(runtime.database)
+    store = runtime.console_store
     if sync:
         await runtime.console.db(partial(store.request_sync, flow_id))
     return await runtime.console.db(partial(store.detail, flow_id))
@@ -315,7 +314,7 @@ async def _run_flow_command(runtime: ServerRuntime, flow_id: int, action: Callab
         if flow is None:
             raise ConsoleFailure("flow_not_found", 404)
         action(flow)
-        return ConsoleStore(runtime.database).detail(flow_id)
+        return runtime.console_store.detail(flow_id)
 
     return await runtime.console.db(command)
 
@@ -342,7 +341,7 @@ async def create_flow(request: Request, runtime: Runtime, body: CreateFlowReques
         )
         if flow is None:
             raise ConsoleFailure("flow_conflict")
-        return ConsoleStore(runtime.database).detail(flow.id)
+        return runtime.console_store.detail(flow.id)
 
     return await runtime.console.db(command)
 
@@ -408,7 +407,7 @@ async def append_agent_task(
         except AgentTaskRejected as error:
             code = str(error)
             raise ConsoleFailure(code, 404 if code == "flow_not_found" else 409) from error
-        return ConsoleStore(runtime.database).detail(flow_id)
+        return runtime.console_store.detail(flow_id)
 
     return await runtime.console.db(command)
 
@@ -417,7 +416,7 @@ async def append_agent_task(
 async def jobs(
     runtime: Runtime, flow_id: FlowId, cursor: Cursor = None, limit: int = Query(default=50, ge=1, le=100),
 ) -> JobPage:
-    return await runtime.console.db(partial(ConsoleStore(runtime.database).jobs, flow_id, cursor=cursor, limit=limit))
+    return await runtime.console.db(partial(runtime.console_store.jobs, flow_id, cursor=cursor, limit=limit))
 
 
 @router.get("/flows/{flow_id}/inference-notices", response_model=InferenceNoticePage)
@@ -461,7 +460,7 @@ async def activity(
     limit: int = Query(default=20, ge=1, le=50),
 ) -> ActivityPage:
     if refresh:
-        await runtime.console.db(partial(ConsoleStore(runtime.database).request_sync, flow_id, active_only=False))
+        await runtime.console.db(partial(runtime.console_store.request_sync, flow_id, active_only=False))
     return await runtime.console.db(partial(
         ActivityStore(runtime.database).page, flow_id,
         backward=backward, cursor=cursor, snapshot=snapshot, since=since, parent=parent, limit=limit,

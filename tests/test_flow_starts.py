@@ -2,7 +2,6 @@
 
 import asyncio
 from datetime import timedelta
-from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
@@ -15,6 +14,7 @@ from app.domain.flow_policy import FlowEvent
 from app.domain.models import ArchiveReason, DeliveryState, JobKind
 from app.github import GitHubError, GitHubErrorKind, Repository
 from app.persistence.console import ConsoleStore
+from scripts.remove_flow_start_check import migrate
 from tests.flow_fixtures import apply_flow_event, sql_exec, sql_one
 from tests.github import RecordingGitHub
 from tests.test_flow_archive_activity import MERGE, merge_payload
@@ -49,7 +49,7 @@ async def test_parallel_children_and_verified_first_start(store, delegation, mon
     monkeypatch.setattr(runtime.database, "_clock", lambda: now)
     b, c = await asyncio.gather(create("dates"), create("timezone"))
     d = await create("combined", b.id, c.id)
-    console = ConsoleStore(store.database)
+    console = runtime.console_store
     children = console.detail(parent.id).child_flow_ids
     assert sorted(children[:2]) == sorted([b.id, c.id]) and children[2:] == [d.id]
     for child in (b, c):
@@ -65,19 +65,19 @@ async def test_parallel_children_and_verified_first_start(store, delegation, mon
 
     await call(command=SendCodingCommand(flow_id=d.id, instruction="Also test UTC"))
     pr_b, pr_c = make_pr(store, b, 11), make_pr(store, c, 12)
+    before = console.detail(d.id).state_version
     runtime.service.on_merged(c, "merge-c", merge_payload(c, pr_c))
-    await runtime.flow_scheduler.schedule_once()
     assert console.detail(d.id).start_wait.pending == [b.id]
     instruction, = store.jobs.list_jobs(d.id)
     assert instruction.payload["awaiting_turn"]
     apply_flow_event(store, b, FlowEvent.RESULT_FAILED)
-    now += timedelta(minutes=1)
-    await runtime.flow_scheduler.schedule_once()
-    assert console.detail(d.id).start_wait.blocked[0].reason == "execution_blocked"
+    wait = console.detail(d.id).start_wait
+    assert wait.blocked[0].reason == "execution_blocked"
+    assert next(i for i in (await call(str(d.id))).page.items if i.id == d.id).start_wait == wait
+    assert next(i for i in console.flows().items if i.id == d.id).start_wait == wait
     apply_flow_event(store, b, FlowEvent.RETRY_REQUESTED)
-    now += timedelta(minutes=1)
-    await runtime.flow_scheduler.schedule_once()
     assert console.detail(d.id).start_wait.pending == [b.id]
+    assert console.detail(d.id).state_version == before
     runtime.service.on_merged(b, "merge-b", merge_payload(b, pr_b))
     now += timedelta(minutes=1)
     await runtime.flow_scheduler.schedule_once()
@@ -88,7 +88,14 @@ async def test_parallel_children_and_verified_first_start(store, delegation, mon
     monkeypatch.setattr(Repository, "compare_commits", compare)
     now += timedelta(minutes=1)
     await runtime.flow_scheduler.schedule_once()
-    assert console.detail(d.id).start_wait.baseline.missing_flow_ids == [c.id]
+    wait = console.detail(d.id).start_wait
+    assert wait.baseline.missing_flow_ids == [c.id]
+    assert next(i for i in (await call(str(d.id))).page.items if i.id == d.id).start_wait == wait
+    assert next(i for i in console.flows().items if i.id == d.id).start_wait == wait
+    restarted = FlowSchedulingService(runtime.database, github)
+    fresh = ConsoleStore(runtime.database, baseline_wait=restarted.baseline_wait)
+    assert fresh.detail(d.id).start_wait.baseline.reason == "checking"
+    assert console.detail(d.id).state_version == before
     compare.assert_awaited_once_with(pr_c.merge_commit_sha, pr_b.merge_commit_sha)
     assert not store.flows.get_flow_execution(d.id)
 
@@ -110,7 +117,7 @@ async def test_parallel_children_and_verified_first_start(store, delegation, mon
 
     compare.side_effect = both_observed
     now += timedelta(minutes=1)
-    restarted = FlowSchedulingService(runtime.database, github)
+    assert console.detail(d.id).start_wait.baseline.reason == "checking"
     await asyncio.gather(restarted.schedule_once(), runtime.flow_scheduler.schedule_once())
     assert compare.await_count == 4
     await restarted.schedule_once()
@@ -182,7 +189,19 @@ async def test_upstream_reopen_during_remote_read_invalidates_start(store, deleg
     b = await create("upstream")
     merge = make_pr(store, b, 43)
     runtime.service.on_merged(b, "merge-b", merge_payload(b, merge))
-    d = await create("downstream", b.id)
+    other = await create("no PR")
+    runtime.service.finish(other, reason=ArchiveReason.SUCCEEDED, summary="done",
+                           expected_attempt_id=other.required_attempt_id)
+    d = await create("downstream", b.id, other.id)
+    console = runtime.console_store
+    await runtime.flow_scheduler.schedule_once()
+    assert console.detail(d.id).start_wait.baseline.reason == "branch_missing"
+    # A new attempt invalidates the backoff even when the required merge SHA is unchanged.
+    resumed = runtime.service.resume(other, expected_attempt_id=other.required_attempt_id)
+    assert console.detail(d.id).start_wait.pending == [other.id]
+    runtime.service.finish(resumed, reason=ArchiveReason.SUCCEEDED, summary="again",
+                           expected_attempt_id=resumed.required_attempt_id)
+    assert console.detail(d.id).start_wait.baseline.reason == "checking"
     github.refs["main"] = "c" * 40
 
     async def reopen(repo, base, head):
@@ -191,9 +210,9 @@ async def test_upstream_reopen_during_remote_read_invalidates_start(store, deleg
 
     monkeypatch.setattr(Repository, "compare_commits", reopen)
     await runtime.flow_scheduler.schedule_once()
+    assert console.detail(d.id).start_wait.pending == [b.id]
     await runtime.flow_scheduler.schedule_once()
     assert not store.jobs.list_jobs(d.id)
-    assert ConsoleStore(store.database).detail(d.id).start_wait.pending == [b.id]
 
 
 async def test_invalid_edges_leave_no_child_or_attempt(store, delegation):
@@ -219,10 +238,28 @@ async def test_invalid_edges_leave_no_child_or_attempt(store, delegation):
     assert ConsoleStore(store.database).detail(dependent.id).start_wait.pending == [other_parent.id]
 
 
-async def test_topological_frontier_beyond_blocked_prefix(store, delegation):
+async def test_topological_frontier_beyond_blocked_prefix(store, delegation, monkeypatch):
     parent, create, _, runtime, _ = delegation
     for n in range(32):
         await create(f"waiting {n}", parent.id)
+    # The page, including shared upstream evidence, has a fixed query count.
+    with monkeypatch.context() as patch:
+        database = type(runtime.database)
+        query = database._query
+        reads = []
+
+        def record(db, statement, *args, **kwargs):
+            reads.append(statement)
+            return query(db, statement, *args, **kwargs)
+
+        patch.setattr(database, "_query", record)
+        one = runtime.console_store.flows(limit=1)
+        single_reads = len(reads)
+        reads.clear()
+        many = runtime.console_store.flows(limit=32)
+        assert len(reads) == single_reads
+        assert one.counts == many.counts and one.has_more and many.has_more
+        assert len(many.items) == 32 and all(item.start_wait.pending == [parent.id] for item in many.items)
     b, c = await create("dates"), await create("timezone")
     d, f = await create("combined", b.id, c.id), await create("dates only", b.id)
     g = await create("join", d.id, f.id)
@@ -231,7 +268,7 @@ async def test_topological_frontier_beyond_blocked_prefix(store, delegation):
                                expected_attempt_id=upstream.required_attempt_id)
     nodes = runtime.flow_scheduler.starts.snapshot()
     for graph in (nodes, dict(reversed(nodes.items()))):
-        assert {node.flow.id for node, wait in select_starts(graph) if wait is None} == {d.id, f.id}
+        assert {node.flow.id for node in select_starts(graph)} == {d.id, f.id}
     await runtime.flow_scheduler.schedule_once()
     for flow in (d, f):
         initial, = store.jobs.list_jobs(flow.id)
@@ -249,18 +286,20 @@ async def test_cycle_blocks_only_affected_component(store, delegation):
     z = await create("affected", y.id)
     other = await create("independent", b.id)
     sql_exec(store, "INSERT INTO flow_start_dependencies VALUES (%s,%s,2)", (x.id, y.id))
-    await runtime.flow_scheduler.schedule_once()
     for flow, upstream in ((x, y), (y, x), (z, y)):
         assert not store.jobs.list_jobs(flow.id)
         wait = ConsoleStore(store.database).detail(flow.id).start_wait
         assert not wait.pending
         block, = wait.blocked
         assert block.flow_id == upstream.id and block.reason == "unavailable"
+    await runtime.flow_scheduler.schedule_once()
+    assert all(not store.jobs.list_jobs(flow.id) for flow in (x, y, z))
     initial, = store.jobs.list_jobs(other.id)
     assert initial.kind is JobKind.INITIAL
 
 
-async def test_offline_upgrade_ignores_old_deadlines_and_preserves_release(store, delegation):
+@pytest.mark.parametrize("deadline", [True, False])
+async def test_offline_upgrade_ignores_old_deadlines_and_preserves_release(store, delegation, deadline):
     parent, create, _, runtime, github = delegation
     b = await create("done")
     runtime.service.finish(b, reason=ArchiveReason.SUCCEEDED, summary="done", expected_attempt_id=b.required_attempt_id)
@@ -268,16 +307,29 @@ async def test_offline_upgrade_ignores_old_deadlines_and_preserves_release(store
     await runtime.flow_scheduler.schedule_once()
     initial, = store.jobs.list_jobs(z.id)
     x, y = await create("ready", b.id), await create("pending", parent.id)
-    sql_exec(store, "ALTER TABLE flows ADD COLUMN start_check_at TIMESTAMPTZ")
-    sql_exec(store, "CREATE INDEX ix_start_due ON flows(start_check_at,id)")
-    sql_exec(store, "UPDATE flows SET start_check_at='infinity',start_wait=NULL WHERE id=%s", (x.id,))
-    sql_exec(store, "UPDATE flows SET start_check_at='-infinity' WHERE id=%s", (y.id,))
-    migration = Path("scripts/remove_flow_start_check.sql").read_text()
-    for _ in range(2):
-        sql_exec(store, migration)
+    sql_exec(store, "ALTER TABLE flows ADD COLUMN start_wait JSONB")
+    if deadline:
+        sql_exec(store, "ALTER TABLE flows ADD COLUMN start_check_at TIMESTAMPTZ")
+        sql_exec(store, "CREATE INDEX ix_start_due ON flows(start_check_at,id)")
+        sql_exec(store, "UPDATE flows SET start_check_at='infinity' WHERE id=%s", (x.id,))
+        sql_exec(store, "UPDATE flows SET start_check_at='-infinity' WHERE id=%s", (y.id,))
+    sql_exec(store, "UPDATE console_flows SET facts=facts || jsonb_build_object("
+                    "'start_wait','{}'::jsonb,'action','waiting_dependencies') WHERE flow_id=%s", (y.id,))
+    sql_exec(store, "CREATE OR REPLACE FUNCTION console_refresh(identity bigint, baseline boolean DEFAULT false)"
+                    " RETURNS void AS $$ BEGIN PERFORM start_wait FROM flows; END; $$ LANGUAGE plpgsql")
+    count = store.database.scalar("SELECT count(*) FROM console_activity")
+    with store.database.connection() as conn:
+        migrate(conn)
+        migrate(conn)
+    assert store.database.scalar("SELECT count(*) FROM console_activity") == count
+    sql_exec(store, "SELECT console_refresh(%s)", (y.id,))
+    assert not store.database.exists(
+        "SELECT FROM console_flows WHERE facts ? 'start_wait' OR facts->>'action'='waiting_dependencies'"
+    )
     store.init_db()
     assert not store.database.exists(
-        "SELECT FROM pg_attribute WHERE attrelid='flows'::regclass AND attname='start_check_at' AND NOT attisdropped"
+        "SELECT FROM pg_attribute WHERE attrelid='flows'::regclass AND attname IN ('start_wait','start_check_at')"
+        " AND NOT attisdropped"
     )
     assert sql_one(store, "SELECT to_regclass('ix_start_due') AS idx")["idx"] is None
     before = sql_one(store, "SELECT xmin FROM flows WHERE id=%s", (y.id,))

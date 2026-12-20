@@ -5,13 +5,16 @@ import hashlib
 import json
 import re
 import shlex
+from collections.abc import Callable
 from typing import Self
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict
 
 from app.contracts.console import (
+    BaselineWait,
     ConsoleFailure,
+    DependencyBlock,
     FlowDetail,
     FlowPage,
     FlowSummary,
@@ -20,8 +23,10 @@ from app.contracts.console import (
     Phase,
     RepositoryPage,
     SourceStatus,
+    StartWait,
 )
-from app.persistence.database import Repository, Row, required, stored_job_kind
+from app.persistence.database import Database, Repository, Row, required, stored_job_kind
+from app.persistence.starts import PendingStart, StartStore, start_order
 
 PHASES: tuple[Phase, ...] = ("queued", "running", "review", "blocked", "archived")
 _REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
@@ -170,7 +175,7 @@ _KIND_LABELS = {"initial": "初始化", "ask": "准备", "coding": "编码", "ar
 
 
 def _explanation(facts: Row) -> tuple[str, str]:
-    """Explain persisted blockers, without exposing errors or promising retry eligibility."""
+    """Explain current blockers, without exposing errors or promising retry eligibility."""
     if facts["history_only"]:
         return "历史记录 · 只读", "仅展示升级前已保存的记录。"
     if facts["lifecycle"] == "archived":
@@ -257,6 +262,32 @@ def _page_position(
 class ConsoleStore(Repository):
     """Own console display state without changing execution or making network calls."""
 
+    def __init__(self, db: Database, *, baseline_wait: Callable[[PendingStart], BaselineWait | None] | None = None):
+        super().__init__(db)
+        self._baseline_wait = baseline_wait
+
+    def _add_start_waits(self, rows: list[Row]) -> None:
+        ids = [row["flow_id"] for row in rows if row["facts"].get("depends_on") and row["facts"]["phase"] == "queued"]
+        if not ids:
+            return
+        nodes = StartStore(self._db).snapshot(ids)
+        _, affected = start_order(nodes)
+        for row in rows:
+            node = nodes.get(row["flow_id"])
+            if node is None:
+                continue
+            facts = node.facts
+            wait = StartWait(
+                pending=[key for key in facts.pending if key not in affected],
+                blocked=[DependencyBlock(flow_id=key, reason=facts.blocked.get(key, "unavailable"))
+                         for key in facts.evidence if key in facts.blocked or key in affected],
+            )
+            if facts.ready:
+                cached = self._baseline_wait(node) if facts.merges and self._baseline_wait else None
+                wait.baseline = cached or BaselineWait(reason="checking")
+            row["facts"].update(action="waiting_dependencies", depends_on=list(facts.evidence),
+                                start_wait=wait.model_dump())
+
     def flows(
         self, *, q: str = "", phase: Phase | None = None, cursor: str | None = None, limit: int = 50,
         repo_scope: str | None = None,
@@ -290,7 +321,8 @@ class ConsoleStore(Repository):
                 " ORDER BY flow_id DESC LIMIT %s",
                 (*values, *((phase,) if phase else ()), position.ceiling, upper, limit + 1),
             )
-        page, more = slice_page(rows, limit)
+            page, more = slice_page(rows, limit)
+            self.using(tx)._add_start_waits(page)
         return FlowPage(
             items=[_summary(row) for row in page],
             counts=counts,
@@ -300,6 +332,10 @@ class ConsoleStore(Repository):
         )
 
     def detail(self, flow_id: int) -> FlowDetail:
+        with self._db.read_snapshot() as tx:
+            return self.using(tx)._detail(flow_id)
+
+    def _detail(self, flow_id: int) -> FlowDetail:
         row = self._db.one(
             "SELECT c.flow_id,c.facts-'delivery_body'-'delivery_title' AS facts,"
             "coalesce(c.facts->>'task_title',c.title,c.facts->>'delivery_title') AS title,"
@@ -317,6 +353,7 @@ class ConsoleStore(Repository):
         )
         if row is None:
             raise ConsoleFailure("flow_not_found", 404)
+        self._add_start_waits([row])
         facts = row["facts"]
         reason, condition = _explanation(facts)
         if facts["action"] in ("initial:queued", "coding:queued", "revision:queued") and not facts["history_only"]:

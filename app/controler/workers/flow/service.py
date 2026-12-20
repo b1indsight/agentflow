@@ -69,8 +69,10 @@ class FlowToolService:
         github: GitHubApp,
         *,
         database: Database,
+        console: ConsoleStore | None = None,
     ) -> None:
         self.database = database
+        self.console = console or ConsoleStore(database)
         self.attempts = AttemptStore(database)
         self.tool_calls = ToolCallStore(database)
         self.flows = FlowStore(database)
@@ -239,8 +241,9 @@ class FlowToolService:
         with self.database.read_snapshot() as tx:
             try:
                 flow, _ = self._require_source(tx, request, worker_id, connection_epoch)
-                page = ConsoleStore(tx).flows(repo_scope=flow.repo, q=request.query.q,
-                                              limit=request.query.limit, cursor=request.query.cursor)
+                page = self.console.using(tx).flows(
+                    repo_scope=flow.repo, q=request.query.q, limit=request.query.limit, cursor=request.query.cursor,
+                )
             except FlowToolRejected as exc:
                 return FlowSearchResult(**header, method=request.method, error=str(exc))
             except ConsoleFailure as exc:

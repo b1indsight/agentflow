@@ -38,6 +38,7 @@ from app.controler.workflow.service import ControlService
 from app.domain.inference_models import InferenceError
 from app.github import GitHubApp
 from app.persistence.assignments import AssignmentStore
+from app.persistence.console import ConsoleStore
 from app.persistence.database import Database, database_ready
 from app.persistence.results import ResultStore
 from app.persistence.reviews import ReviewStore
@@ -75,7 +76,8 @@ class ServerRuntime:
             database=database,
         )
         self.flow_scheduler = FlowSchedulingService(database, github)
-        self.tools = FlowToolService(github, database=database)
+        self.console_store = ConsoleStore(database, baseline_wait=self.flow_scheduler.baseline_wait)
+        self.tools = FlowToolService(github, database=database, console=self.console_store)
         self.gateway = Gateway[WorkerMessageUnion, ServerMessageUnion]()
         self.worker_sessions: dict[ServerCallbacks, WorkerSkillSync] = {}
         conversations = ConversationBroker(self.gateway)

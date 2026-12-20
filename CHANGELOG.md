@@ -8,7 +8,7 @@
 
 ## Unreleased
 
-- [Flow 首次启动依赖](docs/feature-walkthroughs/first-delivery.md#提前创建有前置依赖的-flow)支持通过 `create_flow(depends_on=[...])` 提前拿到任务 ID。`create_flow` 和 `fork_flow` 都将新任务登记到调用方的子项列表。调度服务与控制端的恢复任务共用定时循环，收到变更通知可提前复查。调度服务每轮按依赖图拓扑排序，等待全部前置成功、确认共同基线后自动排队。运行过早期版本的库请参阅[离线清理步骤](docs/deployment/server-update.md#清理早期依赖调度字段)。控制端和 Worker 需一同升级到协议 v59。
+- [Flow 首次启动依赖](docs/feature-walkthroughs/first-delivery.md#提前创建有前置依赖的-flow)支持通过 `create_flow(depends_on=[...])` 提前拿到任务 ID。`create_flow` 和 `fork_flow` 都将新任务登记到调用方的子项列表。调度服务与控制端的恢复任务共用定时循环，收到变更通知可提前复查。调度服务每轮按依赖图拓扑排序，等待全部前置成功、确认共同基线后自动排队。控制台和 MCP 搜索在查询时计算等待原因，不再存储等待快照。运行过早期版本的库请参阅[离线清理步骤](docs/deployment/server-update.md#清理早期依赖调度字段)。控制端和 Worker 需一同升级到协议 v59。
 
 - 修复点击文件链接时查看器加载或渲染失败导致的整页白屏。错误提示只显示在对应文件页签，仍可切回会话继续编辑草稿。
 
