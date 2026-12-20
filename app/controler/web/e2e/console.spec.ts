@@ -253,7 +253,7 @@ test("workspace diff shares the PR row and links the repository", async ({
   snapshot = { added: 0, deleted: 0, modified: 0 };
   const indicator = within(header).button(/工作区/);
   await refreshWorkspace(page);
-  await expect(indicator).toHaveCount(0);
+  await expect(indicator).toHaveText("+0−0~0");
   await shot(header, "workspace-diff-clean");
   snapshot = { added: 0, deleted: 7, modified: 0 };
   await refreshWorkspace(page);
@@ -261,7 +261,10 @@ test("workspace diff shares the PR row and links the repository", async ({
   await shot(header, "workspace-diff-single");
   snapshot = null;
   await refreshWorkspace(page);
-  await expect(indicator).toHaveCount(0);
+  await expect(indicator).toHaveText("查看差异");
+  await indicator.click();
+  await expect(indicator).toHaveText("+0−0~2");
+  await expect(ui.button("相对 base")).toBeVisible();
 });
 
 test("an open diff refreshes only on confirmed review entry", async ({
