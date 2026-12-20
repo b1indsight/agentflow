@@ -115,7 +115,7 @@ StartWait:
 - **并发与来源校验。** 沿用[先 Worker 后 Flow 的锁顺序](../../app/persistence/database.py#L286-L320)。先锁调用方的相关 Worker，再按 Flow ID 升序锁定调用方及涉及的 fork 来源，相同 ID 只锁一次。锁内重新校验调用方分配，保留 fork 对来源 Attempt、执行绑定和基线的校验。会话选择和摘要仍在写事务外完成。两个 Flow 互相 fork 时，若各自先锁调用方再锁来源，会有相互等待的风险。
 - **历史兼容。** [原模型](../../app/domain/models.py#L116-L143)把 NULL 读为自身，历史单值也可能已[迁入数组](../../app/persistence/schema.py#L411-L414)。底层读取仍兼容 NULL、`[A]`、空数组和已有有序引用。展示有效子项和追加时滤掉 A 自身，第一次追加将占位替换为真实子项，保留其他已有 ID。无需批量改写历史，不根据历史引用生成启动边。见[升级与重启用例](../../tests/test_store.py#L42-L66)。
 - **有效性和防环。** Controller 在进程内按整数校验，要求元素为不重复的严格正整数，最大值为 `2**63 - 1`。拒绝字符串、布尔值和浮点数。插入前在创建事务内按整数 ID 批量核对目标。目标必须在创建 D 前已提交、可见、同仓库同安装、有当前 Attempt 且非 `history_only`，允许跨父级、已归档和已受阻的目标。非法列表整体拒绝，不泄露不可见对象信息。仅在新建时为新 Flow 写入对既有 Flow 的不可变引用，禁止指向 D 自身和未来 ID。并发创建看不到彼此未提交的新节点，重开也不加边，因此沿依赖引用只会回到更早创建的节点，无需按数字大小推断顺序或遍历父子树。
-- **存储。** 在 [Flow 插入](../../app/persistence/flows.py#L211-L236)时才将已校验的 ID 按声明顺序逐项转为十进制字符串，随新行写入 `flows.depends_on TEXT[] NOT NULL DEFAULT '{}'`。省略依赖或显式给空列表均存空数组。移除插入后另写关联表的步骤。放行、取消和重开都保留原数组。首次放行由已有的 [INITIAL 作业](../../app/persistence/jobs.py#L127-L166)证明，不额外保存放行字段。Flow 主键、`child_flow_ids` 和[账本重放](../architecture/flow-ledger.md)判据不变。
+- **存储。** 在 [Flow 插入](../../app/persistence/flows.py#L211-L236)时才将已校验的 ID 按声明顺序逐项转为十进制字符串，随新行写入 `flows.depends_on TEXT[] NOT NULL DEFAULT '{}'`。省略依赖或显式给空列表均存空数组。放行、取消和重开都保留原数组。首次放行由已有的 [INITIAL 作业](../../app/persistence/jobs.py#L127-L166)证明，不额外保存放行字段。Flow 主键、`child_flow_ids` 和[账本重放](../architecture/flow-ledger.md)判据不变。
 - **读取。** 持久层将数组元素还原为整数，供构图、批量读取上游证据和放行前复核使用。控制台投影保持数字 ID，接口不暴露存储字符串。读取依赖时保留原顺序，不能因目标缺失就丢弃该项或把整个数组当作无依赖。
 - **接口兼容。** 保留 `start_wait` 的响应结构。只有组装查询结果时才创建 `StartWait`。未放行且正在等待的任务保留 `phase=queued`，返回 `action=waiting_dependencies`，详情的 `reason` 和 `next_condition` 由同一结果生成。已放行、已取消、历史只读或无依赖时返回 `start_wait=null`，保留原始关系。沿用本 PR 的协议版本。
 
@@ -175,18 +175,16 @@ StartWait:
 - **首次放行判据。** `depends_on` 非空，并且同一 Flow 的所有 Attempt 中均不存在 `kind='initial'` 的作业时，首次启动依赖仍生效。首次 INITIAL 入队事务提交即为放行，无需等待 Worker 领取或完成。已失败、已取消的 INITIAL 也算。追加指令、归档及其他作业均不算。[当前 Attempt 的初始化查询](../../app/persistence/jobs.py#L234-L238)仍用于重试取基线，不能用来判断整个 Flow 是否已经放行。
 - 远端读取结束后，每个候选各自进入短事务。[按 ID 顺序锁定下游和上游](../../app/persistence/starts.py#L145-L157)后，用独立的后续查询复核历史 INITIAL、下游依赖数组、当前 Attempt、可写性、排队状态及上游成功证据。这样等锁的调度实例能读到前一个事务刚提交的作业。已存在 INITIAL 或快照失效时退出。
 - 持锁到[首次 INITIAL 入队](../../app/controler/workflow/attempts.py#L46-L53)事务提交。提交前崩溃会回滚，下轮仍能选中该 Flow。提交后崩溃由已有作业恢复机制继续。并发调度实例至多一个提交首次作业。[正常初始化重试](../../app/controler/workflow/service.py#L441-L466)仍复用已验证基线。
-
 - [取消 D](../../app/controler/workflow/service.py#L112-L160)不影响 A、B、C。取消先提交则旧决定失效，放行先提交则沿用停派和回收。等待时拒绝手工成功结束和绕过等待的重试。[显式重开](../../app/controler/workflow/service.py#L161-L194)仍检查原 Attempt、归档和释放状态。首次放行前取消的 D 重开后重新进入图，已放行的 D 重开沿用普通初始化。
 - [追加指令](../../app/controler/workflow/service.py#L252-L310)仍按请求 ID 入队。等待中的指令保持为不可领取的 `awaiting_turn`。正常启动后按现有会话条件处理。上游成功不会给运行中的 D 或父 Flow 注入指令。
 
-### 存储升级与旧结构清理
+### 新库与从 main 升级
 
-[创建与重开](../../app/controler/workflow/attempts.py#L29-L44)、手工结束、重试、查询和调度共用首次放行判据。去掉 Flow 模型上的 `start_released_attempt_id`、依赖该字段的属性和单独的放行写入。调度仍按图选取，不保存等待快照和下次检查时间。
+[创建与重开](../../app/controler/workflow/attempts.py#L29-L44)、手工结束、重试、查询和调度共用首次放行判据。移除 Flow 模型和调度路径中对 `start_released_attempt_id` 的依赖，取消单独的放行写入。等待原因继续在查询时计算。
 
-- **新库和从 main 升级的库**只为启动依赖增加 `flows.depends_on`。为 `jobs(flow_id) WHERE kind='initial'` 建非唯一部分索引，支持跨 Attempt 查询，同时允许重试和重开创建后续 INITIAL。[结构检查](../../app/persistence/database.py#L141-L177)识别数组和索引，缺失时补建。原有 Flow 默认无依赖，不重新排队。常规启动不删表或列。
-- **运行过本 PR 早期版本的库**可能仍有 `flow_start_dependencies`，也可能已迁入数组、只剩旧放行列。检测到旧表或旧放行列时，提示停用旧服务、备份并按[离线迁移说明](../deployment/server-update.md#清理早期依赖调度字段)处理。保留[更新器的删列保护](../../scripts/server_update/column-check.py#L157-L166)。[离线脚本](../../scripts/remove_flow_start_check.py)不能因旧表已移除而跳过放行列检查。
-- 在同一事务内，若有旧表，按各 Flow 的 `position` 顺序将上游 ID 转为字符串数组，核对数量、内容和顺序。已有数组不得覆盖，位置重复或内容冲突时回滚。对有依赖且存在旧放行列的任务，空标记应对应没有历史 INITIAL，非空标记应对应同一 Flow 首次 INITIAL 所属的 Attempt。两者不一致时报告冲突并回滚，不补造作业。
-- 替换引用旧结构的 `console_refresh`，保留控制台中的整数依赖列表并清理旧等待信息。核验通过后按存在性移除旧表及其索引、`ix_start_due`、`flows.start_check_at`、`flows.start_wait` 和 `flows.start_released_attempt_id`。不级联删除，保留原有 Attempt、Job 和历史活动。重复执行结果不变。重启后首轮按当前依赖和历史作业恢复调度。
+- 新库和现有库使用同一份结构定义。沿用[启动时的结构检查](../../app/persistence/database.py#L141-L177)，缺少时增加 `flows.depends_on TEXT[] NOT NULL DEFAULT '{}'` 和 `jobs(flow_id) WHERE kind='initial'` 非唯一部分索引。索引加速跨 Attempt 查询，同时允许正常重试和重开。
+- 从 main 升级时更新 [`console_refresh`](../../app/persistence/console_schema.py#L58-L94)，让已有子项在控制台可见。保留历史 `child_flow_ids` 及其自引用兼容逻辑。原有 Flow 的依赖默认为空，不从子项推导依赖，不改动历史作业或触发重新排队。
+- 本 PR 的中间版本未部署。移除仅服务于这些版本的启动拦截、`scripts/remove_flow_start_check.py`、离线迁移用例和部署说明，清理变更日志中的相关提示。升级无需删表、删列或手工运行脚本，保留[更新器的通用保护](../../scripts/server_update/column-check.py#L157-L166)。
 
 ## 边界验收
 
@@ -194,11 +192,10 @@ StartWait:
 | --- | --- |
 | B、C 同轮成功，D、F 同时就绪，G 依赖 D、F | 同轮选中 D、F，G 在两者都成功前始终没有 INITIAL。交换节点和边的输入顺序，候选集合不变。 |
 | 先有 32 个长期阻塞节点，后有已满足依赖的任务 | 同轮发现后者，不因前 32 个任务阻塞而漏选。共享上游只加载一次，未就绪节点不请求 GitHub。 |
-| 注入历史异常环，另有独立可运行分支 | 环内节点及受影响下游不放行，独立分支正常入队。父子自引用不产生环。 |
-| 新建库、从 main 升级、对早期分支库重复执行离线迁移 | 三种路径均有 `depends_on TEXT[]` 和 INITIAL 部分索引，无旧依赖表、等待列和放行列。控制台投影无旧等待字段，更新 Flow 不引用旧结构。再次启动无需修改表结构。 |
-| 旧表内 D 按位置依次依赖 202、201，另有无依赖和已放行任务 | 迁移两次后 D 仍存 `["202", "201"]`，查询返回 `[202, 201]`。无依赖任务存空数组。已放行任务保留依赖和原始作业。人为制造冲突时迁移回滚，旧表完整。 |
-| 已用数组、只剩放行列的库，包含无依赖任务、未放行任务和放行后重开的任务 | 迁移后各任务的启动资格、数组和作业保持不变。无依赖任务即使已有 INITIAL 且旧列为空也正常迁移。若有依赖的任务旧标记与历史作业矛盾，迁移回滚并保留旧列。 |
-| 迁移前三个独立任务中，X 的检查时间远在未来但依赖已满足，Y 已到期但前置仍未完成，Z 已放行 | 重启首轮只选中 X。Y 仍可查询等待原因，Z 保留原作业且不重复入队。后续等待原因变化不更新 Y 的行版本或控制台投影。 |
+| 注入异常依赖环，另有独立可运行分支 | 环内节点及受影响下游不放行，独立分支正常入队。父子自引用不产生环。 |
+| 新建库、从 main 升级后再次启动 | 两条路径均有 `depends_on TEXT[]` 和 INITIAL 非唯一部分索引。旧 Flow 的依赖为空，原有子项可见，作业数量不变。再次启动无需修改表结构。 |
+| 新建 D 按顺序依赖 202、201，启动前重启 Controller | D 保存 `["202", "201"]`，查询按原顺序返回 `[202, 201]`，两个前置均满足后才可放行。 |
+| 重启时 X 依赖已满足且基线可用，Y 的前置未完成，Z 已有 INITIAL | 首轮只选中 X。Y 的等待原因可查询且变化时不更新 Y 的行版本或控制台投影。Z 保留原作业，不重复入队。 |
 | 当前页多个下游共享前置，暂停调度后前置受阻、恢复或重开 | 详情、列表和 MCP 搜索立即一致。已打开的详情收到前置通知后刷新。批量读取不随同层下游个数逐个增加查询，分页和计数不变。 |
 | 基线缺少 B 的合并后，B 重开或 Controller 重启 | B 重开后立即显示新 Attempt 的等待原因。仅 Controller 重启时先显示 `checking`，下一次核验恢复准确提示。重复查询不增加远端请求或创建 INITIAL。 |
 | 旧 A 的原始子项分别为 NULL、`[A]`、`[]`、`[X,A,Y]`，并发创建 B、C | 查询无自身，已有 X、Y 顺序不变，B、C 各一次。失败创建不留半条关系。无依赖和 fork 的原基线行为各自不变。 |
