@@ -179,6 +179,7 @@ class ControlService:
             binding = flows.get_flow_execution(fresh.id)
             if binding is not None and binding.released_at is None:
                 raise ValueError("archived execution is not released")
+            flows.require_flow_capacity()
             ConsoleSyncStore(tx).reset_attempt(fresh.id)
             ReconcileStore(tx).reset_attempt(fresh.id)
             resumed = AttemptService(tx).create_attempt(fresh, coding_agent=coding_agent)

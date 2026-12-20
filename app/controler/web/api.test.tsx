@@ -1,15 +1,25 @@
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
 import {
+  ApiError,
+  createFailure,
   getActivity,
   getContent,
   getDiff,
   getFlow,
   getFlowTargets,
   getThread,
+  roundFailureMessage,
   subscribeFlowEvents,
 } from "./api";
 import type { ActivityPage, ContentPage } from "./types";
+
+test("quota refuses creation and resume with a recovery action", () => {
+  const error = new ApiError("flow_quota_exceeded", 409);
+  const message = "全局未归档 Flow 已达上限，请等待任务归档后重试。";
+  assert.deepEqual(createFailure(error), { unknown: false, message });
+  assert.equal(roundFailureMessage("resume", error), message);
+});
 
 Object.defineProperty(globalThis, "location", {
   configurable: true,

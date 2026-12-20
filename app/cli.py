@@ -103,6 +103,7 @@ def project_retry(repo: str) -> None:
 def _store() -> Iterator[Store]:
     from app.controler.config import ServerSettings
     from app.controler.workflow.service import FlowReadOnly
+    from app.persistence.flows import FlowQuotaExceeded
     from app.persistence.store import Store
 
     settings = ServerSettings()  # type: ignore[call-arg]
@@ -110,6 +111,9 @@ def _store() -> Iterator[Store]:
     store.init_db()
     try:
         yield store
+    except FlowQuotaExceeded as error:
+        typer.echo(f"{error}: global Flow limit reached, retry after a Flow is archived", err=True)
+        raise typer.Exit(1) from None
     except FlowReadOnly as error:
         typer.echo(str(error), err=True)
         raise typer.Exit(1) from None
@@ -147,6 +151,16 @@ def flows(active: bool = typer.Option(False, help="只看未终结的")) -> None
             target = f"{f.repo}#{f.issue_number}" if f.issue_number is not None else f.repo
             mode = " [历史只读]" if f.history_only else ""
             typer.echo(f"[{f.id}] {target} {f.state:<10} {pr} cycles={cycles}{mode}")
+
+
+@flow_app.command("quota")
+def flow_quota(limit: Annotated[int | None, typer.Option(min=1, max=2147483647)] = None) -> None:
+    """Show global unarchived Flow usage and optionally set the shared limit."""
+    with _store() as store, store.transaction() as tx:
+        if limit is not None:
+            tx.flows.set_quota(limit)
+        used, maximum = tx.flows.quota()
+    typer.echo(f"unarchived={used} limit={maximum}")
 
 
 @flow_app.command("create")

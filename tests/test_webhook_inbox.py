@@ -74,6 +74,23 @@ def test_pushes_that_do_not_change_skill_source_do_not_wake_workers(store):
     assert not notifications
 
 
+def test_full_quota_blocks_issue_until_explicit_replay(store, service):
+    store.flows.set_quota(1)
+    existing = store.flows.create_flow("other/repo", 7, 99)
+    receive(store.webhooks)
+    worker = consumer(store)
+    assert worker.sweep() == 0
+    receipt, = store.webhooks.list()
+    assert (receipt.state, receipt.error_code) == ("blocked", "FlowQuotaExceeded")
+    service.cancel(existing)
+    receive(store.webhooks)
+    assert worker.sweep() == 0
+    assert store.flows.get_active_flow("owner/repo", 7) is None
+    assert store.webhooks.retry(receipt.delivery_id)
+    assert worker.sweep() == 1
+    assert store.flows.get_active_flow("owner/repo", 7) is not None
+
+
 def test_received_delivery_survives_new_consumer_and_duplicate(store):
     receive(store.webhooks)
     receive(store.webhooks)
@@ -181,6 +198,7 @@ def test_failure_after_event_reservation_rolls_back_business_and_replays(store, 
 def test_expired_claim_is_replayed_but_old_ack_cannot_complete_it(store, monkeypatch):
     now = store.now()
     store._db._clock = lambda: now
+    store.flows.set_quota(50)
     for number in range(1, 51):
         receive(store.webhooks, str(number), payload(number))
     claim = WebhookStore.claim

@@ -6,6 +6,12 @@
 
 从测试仓库导出一份关闭日期列的 CSV，留作对照。记录原有列名、顺序和一条跨日记录。后面两次导出使用同一批数据。
 
+## 确认全局剩余名额
+
+在控制端运行 `agentflow flow quota`。若显示 `unarchived=19 limit=20`，所有用户、Agent、仓库和 Worker 合计还能创建或重开一个任务。等待依赖、排队、运行、等待输入、评审、阻塞和收尾都占名额。管理员可用 `agentflow flow quota --limit 30` 设置正整数上限。降低上限不会中断已有任务。
+
+在测试环境让两个不同仓库同时提交任务。核对只有一方拿到新 ID，另一方收到 HTTP 409 和 `flow_quota_exceeded`。控制台会保留输入，CLI 非零退出，Agent 的 `create_flow` 和 `fork_flow` 返回相同错误码。[Issue 标签触发](../operations/webhook-inbox.md)需另查收件箱。等任务真正归档且用量低于上限后手动再试。见[多入口竞争测试](../../tests/test_console_api.py)和[跨事务回滚测试](../../tests/test_workflow_transactions.py)。
+
 ## 提前创建有前置依赖的 Flow
 
 在 A 的首次编码中，让 Agent 分别用 `create_flow` 从 `main` 创建日期列 B 和时区配置 C。拿到两个 ID 后，立即调用 `create_flow(task_content="按配置时区导出日期", base_branch="main", depends_on=[b, c])`。这里的 `b`、`c` 代表上两次返回的整数 ID。省略分支时默认用 A 的工作分支。

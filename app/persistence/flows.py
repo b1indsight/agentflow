@@ -184,6 +184,11 @@ class LockedFlow:
                 and self.flow.current_attempt_id == attempt_id)
 
 
+class FlowQuotaExceeded(Exception):
+    def __init__(self) -> None:
+        super().__init__("flow_quota_exceeded")
+
+
 class InvalidDependency(ValueError):
     """Do not disclose whether an inaccessible target exists."""
 
@@ -207,6 +212,34 @@ class FlowStore(Repository):
         """Read after acquiring worker then Flow locks; callers may subsequently lock jobs."""
         with self._db.transaction() as tx:
             yield LockedFlow(tx, tx.lock_workflow(flow_id))
+
+    def quota(self) -> tuple[int, int]:
+        """Return global unarchived usage and limit from one snapshot."""
+        row = required(self._db.one(
+            "SELECT max_unarchived_flows, (SELECT count(*) FROM flows WHERE state <> 'archived') AS used"
+            " FROM runtime_settings WHERE id=1",
+        ))
+        return row["used"], row["max_unarchived_flows"]
+
+    def set_quota(self, limit: int) -> None:
+        """Change future admissions without modifying existing Flows."""
+        required(self._db.one(
+            "UPDATE runtime_settings SET max_unarchived_flows=%s WHERE id=1 RETURNING id", (limit,),
+        ))
+
+    def require_flow_capacity(self) -> None:
+        """Serialize all admissions until the outer create or resume transaction commits."""
+        if self._db._bound_connection is None:
+            raise RuntimeError("flow admission requires a workflow transaction")
+        required(self._db.one("SELECT id FROM runtime_settings WHERE id=1 FOR UPDATE"))
+        # A separate READ COMMITTED statement sees admissions that committed while we waited.
+        self.check_flow_capacity()
+
+    def check_flow_capacity(self) -> None:
+        """Read-only preflight for expensive work. Never reserves a slot."""
+        used, limit = self.quota()
+        if used >= limit:
+            raise FlowQuotaExceeded()
 
     def create_flow(
         self, repo: str, issue_number: int | None, installation_id: int | None,
@@ -240,6 +273,7 @@ class FlowStore(Repository):
             )
             if count != len(ids):
                 raise InvalidDependency()
+        self.require_flow_capacity()
         now = self._db.now()
         return required(self._db.one(
             "INSERT INTO flows(repo, issue_number, installation_id, task_content, base_branch, state,"

@@ -21,6 +21,8 @@ status 仅显示身份、状态、次数、下次时间和错误类别，不输�
 retry 仅重置保留 payload 的 blocked 项，不复活 done、不抢占 processing。
 先排查并修复错误，再 retry；字段错误需要核对源事件，不能修改已接收正文掩盖身份冲突。
 
+Issue 标签触发遇到全局配额时，收件仍返回 202。消费端回滚创建，`inbox status` 显示 `state=blocked` 和 `error=FlowQuotaExceeded`。它不会自动补建，**同仓库后续事件也会等待**。运行 `agentflow flow quota` 核对用量。等待归档释放名额，或由管理员调整上限。确认原触发仍需执行后，运行 `agentflow inbox retry DELIVERY_ID`，再查状态和 Flow ID。重放时会重新检查额度。重复投递本身不会解除阻塞。见[拒绝与重放测试](../../tests/test_webhook_inbox.py)。
+
 `LegacyDelivery` 表示 inbox 之前已存在 events 去重记录，无法证明旧业务是否完整执行。
 自动重放会继续 blocked，必须人工核对 Flow/job/远端事实后单独修复；不要删除 events 强行
 重试或生成新 delivery ID，否则可能重复触发业务。原有业务事件本身不会因升级主动重放。

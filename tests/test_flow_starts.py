@@ -15,7 +15,7 @@ from app.domain.flow_policy import FlowEvent
 from app.domain.models import ArchiveReason, DeliveryState, JobKind
 from app.github import GitHubError, GitHubErrorKind, Repository
 from app.persistence.console import ConsoleStore
-from app.persistence.flows import InvalidDependency
+from app.persistence.flows import FlowStore, InvalidDependency
 from tests.flow_fixtures import apply_flow_event, sql_exec, sql_one
 from tests.github import RecordingGitHub
 from tests.test_flow_archive_activity import MERGE, merge_payload
@@ -64,6 +64,8 @@ async def test_parallel_children_and_verified_first_start(store, delegation, mon
     assert item.phase == "queued" and item.depends_on == item.start_wait.pending == [b.id, c.id]
     assert not store.jobs.list_jobs(d.id) and not store.flows.get_flow_execution(d.id)
     assert console.detail(d.id).action == "waiting_dependencies"
+    store.flows.set_quota(4)
+    assert store.flows.quota() == (4, 4)
     assert not runtime.service.retry(d)
     with pytest.raises(ValueError, match="start dependencies"):
         runtime.service.finish(d, reason=ArchiveReason.SUCCEEDED, summary="early", expected_attempt_id=d.required_attempt_id)
@@ -130,6 +132,8 @@ async def test_parallel_children_and_verified_first_start(store, delegation, mon
         await asyncio.wait_for(barrier.wait(), timeout=5)
         return True
 
+    store.flows.set_quota(2)
+    assert store.flows.quota() == (2, 2)
     compare.side_effect = both_observed
     now += timedelta(minutes=1)
     assert console.detail(d.id).start_wait.baseline.reason == "checking"
@@ -139,6 +143,7 @@ async def test_parallel_children_and_verified_first_start(store, delegation, mon
     assert console.detail(d.id).start_wait is None
     initial, = [job for job in store.jobs.list_jobs(d.id) if job.kind is JobKind.INITIAL]
     assert initial.payload["workspace_init"]["base_sha"] == pr_b.merge_commit_sha
+    store.flows.set_quota(4)
     runtime.service.resume(b, expected_attempt_id=b.required_attempt_id)
     await runtime.flow_scheduler.schedule_once()
     assert len(store.jobs.list_jobs(d.id)) == 2
@@ -249,6 +254,30 @@ async def test_upstream_reopen_during_remote_read_invalidates_start(store, deleg
     assert not store.jobs.list_jobs(d.id)
 
 
+async def test_failed_child_link_rolls_back_last_slot(store, delegation, monkeypatch):
+    parent, create, call, _, _ = delegation
+    store.flows.set_quota(2)
+    link = FlowStore.set_child_flow_ids
+
+    def fail_after_link(self, flow_id, children):
+        link(self, flow_id, children)
+        raise RuntimeError("parent write interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(FlowStore, "set_child_flow_ids", fail_after_link)
+        with pytest.raises(RuntimeError, match="parent write interrupted"):
+            await create("rolled back")
+    assert store.flows.quota() == (1, 2)
+    assert store.flows.get_flow(parent.id).child_flow_ids == [parent.id]
+    assert not store.database.exists("SELECT FROM attempts WHERE flow_id<>%s", (parent.id,))
+    assert not store.database.exists("SELECT FROM jobs WHERE flow_id<>%s", (parent.id,))
+    child = await create("last slot", parent.id)
+    assert not store.jobs.list_jobs(child.id)
+    refused = await call(command=CreateFlow(task_content="overflow", depends_on=[parent.id]))
+    assert refused.error == "flow_quota_exceeded" and refused.flow_id is None
+    assert store.flows.get_flow(parent.id).child_flow_ids == [child.id]
+
+
 async def test_invalid_edges_leave_no_child_or_attempt(store, delegation):
     parent, create, call, runtime, _ = delegation
     for ids in ([1, 1], [True], [0], [-1], [2**63], [1.0], ["1"], [parent.id, "2"]):
@@ -277,6 +306,7 @@ async def test_invalid_edges_leave_no_child_or_attempt(store, delegation):
 
 async def test_topological_frontier_beyond_blocked_prefix(store, delegation, monkeypatch):
     parent, create, call, runtime, github = delegation
+    store.flows.set_quota(40)
     for n in range(32):
         await create(f"waiting {n}", parent.id)
     # The page, including shared upstream evidence, has a fixed query count.

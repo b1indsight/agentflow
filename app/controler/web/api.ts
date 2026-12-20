@@ -374,11 +374,19 @@ export const createFlow = async (
   return completeSummary(summary) ? { id, summary } : { id };
 };
 
+const quotaMessage = "全局未归档 Flow 已达上限，请等待任务归档后重试。";
+
 /** Only explicit refusals prove no Flow was created; lost responses must never be resent. */
 export function createFailure(error: unknown): {
   unknown: boolean;
   message: string;
 } {
+  if (
+    error instanceof ApiError &&
+    error.status === 409 &&
+    error.message === "flow_quota_exceeded"
+  )
+    return { unknown: false, message: quotaMessage };
   if (
     error instanceof ApiError &&
     [400, 401, 403, 404, 409, 410, 422].includes(error.status)
@@ -565,6 +573,8 @@ export function roundFailureMessage(
   if (error instanceof ApiError) {
     if (error.status === 401) return "登录已失效，请重新登录后再操作。";
     if (error.status === 403) return "没有操作权限，或请求未通过同源校验。";
+    if (error.status === 409 && error.message === "flow_quota_exceeded")
+      return quotaMessage;
     if (error.status === 404) return "Flow 不存在，请刷新确认。";
     if (error.status === 409)
       return `未受理${label}：执行身份、状态或安全条件不满足，请刷新核对后再操作（${error.message}）。`;

@@ -69,6 +69,7 @@ async def deliver(callbacks, routes, call, error=None, *, repository=None, epoch
 async def test_bounded_demands_skip_blocked_repositories_and_reset_on_reconnect(store, service, controller):
     # A full page of bad repositories must not starve later demand or repeat each poll.
     demand = [f"owner/repo-{i:03}" for i in range(common.MAX_PAYLOAD_ITEMS + 1)]
+    store.flows.set_quota(len(demand))
     for repo in demand:
         assert service.create_flow(repo, 1, 42) is not None
     callbacks, routes = await controller()

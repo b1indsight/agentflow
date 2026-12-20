@@ -314,6 +314,96 @@ def test_manual_creation_without_issue_is_atomic_visible_and_owner_only(console_
     assert [job.kind for job in store.jobs.list_jobs(flow.id)] == [JobKind.INITIAL]
 
 
+def test_last_global_slot_across_creation_paths(
+    console_runtime, client, headers, prepared_initial, store, service, monkeypatch,
+):
+    from typer.testing import CliRunner
+
+    from app import cli
+    from app.contracts.protocol.common import ExecutionIdentity
+    from app.contracts.protocol.tools import CreateFlow
+    from app.controler.workers.flow.service import FlowToolRejected
+    from app.persistence.flows import FlowQuotaExceeded
+    from tests.test_webhook_inbox import consumer, receive
+
+    parent, subject, _, request, _ = prepared_initial
+    console_runtime.github = RecordingGitHub()
+    monkeypatch.setenv("AGENTFLOW_DATABASE_URL", store.database_url)
+    monkeypatch.setattr(cli.github, "GitHubApp", lambda settings: RecordingGitHub())
+    archived = store.flows.create_flow("another/repo", 1, 99)
+    service.cancel(archived)
+    for number in range(2, 19):
+        store.flows.create_flow("another/repo", number, 99)
+    waiting = service.flow_service.create_flow(parent.repo, None, 42, task_content="waiting", depends_on=[parent.id])
+    assert not store.jobs.list_jobs(waiting.id)
+    assert store.flows.quota() == (19, 20)
+    receive(store.webhooks)
+    identity = ExecutionIdentity(job_id=request.arguments.job_id, assignment_token="token")
+    checkout = (parent.required_attempt_id, store.flows.get_flow_execution(parent.id), parent.base_branch)
+    payload = {"repo": "owner/new-repo", "installation_id": 42, "task_content": "console"}
+
+    def console():
+        response = client.post("/api/flows", json=payload, headers=headers)
+        if response.status_code == 201:
+            return True
+        assert response.status_code == 409 and response.json() == {"detail": "flow_quota_exceeded"}
+        return False
+
+    def admin():
+        result = CliRunner().invoke(cli.app, [
+            "flow", "create", "owner/cli", "--installation-id", "42", "--content", "cli",
+        ])
+        if result.exit_code == 0:
+            return True
+        assert result.exit_code == 1 and "flow_quota_exceeded" in result.output
+        return False
+
+    def issue():
+        if consumer(store).sweep():
+            return True
+        receipt, = store.webhooks.list()
+        assert receipt.error_code == "FlowQuotaExceeded"
+        return False
+
+    def agent(fork=None):
+        call = CreateFlow(task_content="child", base_branch="main").to_call(identity)
+        try:
+            subject.tools.create_flow(call, worker_id="worker-a", connection_epoch="epoch", fork=fork)
+        except FlowToolRejected as exc:
+            assert str(exc) == "flow_quota_exceeded"
+            return False
+        return True
+
+    def resume():
+        try:
+            service.resume(archived, expected_attempt_id=archived.required_attempt_id)
+        except FlowQuotaExceeded:
+            return False
+        return True
+
+    commands = [console, admin, issue, agent, lambda: agent(checkout), resume]
+    start = Barrier(len(commands), timeout=5)
+
+    def compete(command):
+        start.wait()
+        return command()
+
+    def counts():
+        return tuple(store.database.scalar(query) for query in (
+            "SELECT count(*) FROM flows", "SELECT count(*) FROM attempts", "SELECT count(*) FROM jobs",
+        ))
+
+    before = counts()
+    with ThreadPoolExecutor(max_workers=len(commands)) as pool:
+        results = list(pool.map(compete, commands))
+    assert sum(results) == 1
+    assert store.flows.quota() == (20, 20)
+    assert counts() == (before[0] + int(not results[-1]), before[1] + 1, before[2] + 1)
+    children = ConsoleStore(store.database).detail(parent.id).child_flow_ids
+    assert len(children) == sum(results[3:5])
+    assert not console()
+
+
 def test_history_link_stays_readable_and_rejects_writes(client, headers, store, service):
     source = store.flows.create_flow("owner/repo", None, 42, task_content="旧任务")
     service.cancel(source)
@@ -1077,6 +1167,16 @@ def test_archive_is_idempotent_and_resume_starts_a_new_attempt(headers, activity
     )
     assert archived["archived_at"] is not None
     assert client.post(path, json=payload, headers=headers).json() == archived
+    store.flows.set_quota(1)
+    other = store.flows.create_flow("another/repo", 7, 43)
+    refused = client.post(f"/api/flows/{flow.id}/resume", headers=headers,
+                          json={"expected_attempt_id": flow.current_attempt_id})
+    assert refused.status_code == 409 and refused.json() == {"detail": "flow_quota_exceeded"}
+    assert client.get(f"/api/flows/{flow.id}", headers=headers).json() == archived
+    assert store.database.scalar("SELECT count(*) FROM attempts WHERE flow_id=%s", (flow.id,)) == 1
+    assert client.post(f"/api/flows/{other.id}/archive", headers=headers,
+                       json=payload | {"expected_attempt_id": other.current_attempt_id}).status_code == 200
+    assert store.flows.quota() == (0, 1)
     first_archive = activity.archived(flow.id, flow.required_attempt_id)
     assert first_archive is not None and first_archive.metadata["archive_reason"] == reason
     assert first_archive.metadata["archive_summary"] == payload["summary"]
@@ -1183,6 +1283,7 @@ def test_archive_request_reports_server_outcome_while_stop_is_pending(headers, c
 
 
 def test_retry_commits_one_replacement_job(headers, issue_flow, client, store):
+    store.flows.set_quota(1)
     # A blocked retry requeues work within this round and notifies only after commit.
     original = enqueue_job(store, issue_flow.id, JobKind.INITIAL, payload={"issue_number": 7})
     sql_exec(store, "UPDATE jobs SET state='failed' WHERE id=%s", (original.id,))
@@ -1353,6 +1454,7 @@ def test_detail_explains_execution_facts_without_exposing_internal_errors(
     assert condition in body["next_condition"]
     assert "private-" not in response.text and "/private/repo" not in response.text
     assert body["lifecycle"] == state
+    assert store.flows.quota() == (1, 20)
     assert body["phase"] == ("running" if state is FlowState.FINALIZING else state.value)
     assert body["current_attempt_id"] == issue_flow.current_attempt_id and body["archived_at"] is None
     if scenario.startswith("archive_"):
