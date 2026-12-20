@@ -11,7 +11,13 @@ import anyio
 from anyio.abc import ByteReceiveStream
 
 from app.domain.models import MAX_WORKSPACE_DIFF_BYTES, WorkspaceDiff
-from app.worker.workspace.vcs import VcsVerificationError, _required_stdout, _vcs_environment
+from app.worker.workspace.vcs import (
+    VcsVerificationError,
+    _git_args,
+    _required_stdout,
+    _run,
+    _vcs_environment,
+)
 
 
 async def _line_prefixes(stream: ByteReceiveStream, patch: bytearray | None) -> AsyncIterator[bytes]:
@@ -54,6 +60,39 @@ async def _change_counts(stream: ByteReceiveStream, patch: bytearray | None) -> 
     return WorkspaceDiff(added=added - modified, deleted=deleted - modified, modified=modified)
 
 
+async def _branch_base(
+    repo: Path, git_dir: str, allocation: str, target_ref: str, delivered: str | None,
+    git: list[str], env: dict[str, str],
+) -> str:
+    """Advance only to a shared descendant of the allocation, without fetching during a read."""
+    code, output, _ = await _run(
+        *_git_args("--git-dir", git_dir, "show-ref", "--verify", "--hash", target_ref), cwd=repo,
+    )
+    target = output.strip()
+    if code or target == allocation:
+        return allocation
+    if delivered:
+        tip = delivered
+    elif (repo / ".jj").exists():
+        tip = await _required_stdout(
+            "workspace", "jj", "--ignore-working-copy", "log", "-r", "@", "--no-graph",
+            "-T", "commit_id", cwd=repo,
+        )
+    else:
+        tip = await _required_stdout("workspace", "git", "rev-parse", "HEAD", cwd=repo)
+    # Resolve history in the same isolated object store as the diff.
+    shared = await anyio.run_process([*git, "merge-base", target, tip], cwd=repo, env=env, check=False)
+    if shared.returncode:
+        return allocation
+    candidate = shared.stdout.decode().strip()
+    if candidate == allocation:
+        return allocation
+    ancestor = await anyio.run_process(
+        [*git, "merge-base", "--is-ancestor", allocation, candidate], cwd=repo, env=env, check=False,
+    )
+    return allocation if ancestor.returncode else candidate
+
+
 async def _previous_base(repo: Path, allocation: str, git: list[str], env: dict[str, str]) -> str:
     """Resolve the first parent using the private index, without snapshotting jj's working copy."""
     if (repo / ".jj").exists():
@@ -86,6 +125,7 @@ async def _previous_base(repo: Path, allocation: str, git: list[str], env: dict[
 
 async def workspace_diff(
     repo: Path, baseline: str, *, previous: bool = False, delivered: str | None = None,
+    target_ref: str = "refs/remotes/origin/main",
 ) -> tuple[WorkspaceDiff, bytearray]:
     """Preview live changes, or count a verified delivery without reading the index or keeping a patch."""
     async with asyncio.timeout(8):
@@ -114,6 +154,8 @@ async def workspace_diff(
                                         env=env, cwd=repo, stderr=subprocess.DEVNULL)
                 if previous:
                     baseline = await _previous_base(repo, baseline, git, env)
+            if not previous:
+                baseline = await _branch_base(repo, git_dir, baseline, target_ref, delivered, git, env)
             revisions = [baseline, delivered] if delivered else [baseline]
             async with await anyio.open_process(
                 [*git, "diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "--find-renames",
