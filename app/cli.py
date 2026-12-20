@@ -39,11 +39,14 @@ app.add_typer(inbox_app, name="inbox")
 
 
 @inbox_app.command("status")
-def inbox_status(limit: int = typer.Option(50, min=1, max=500)) -> None:
+def inbox_status(
+    limit: int = typer.Option(50, min=1, max=500),
+    blocked: bool = typer.Option(False, "--blocked", help="Show only blocked receipts, oldest first."),
+) -> None:
     """Show bounded delivery diagnostics without payload or authentication data."""
 
     with _store() as store:
-        for item in store.webhooks.list(limit):
+        for item in store.webhooks.list(limit, blocked=blocked):
             typer.echo(f"{item.delivery_id} event={item.event_type} state={item.state} "
                        f"attempts={item.attempts} next={item.next_at.isoformat()} error={item.error_code or '-'}")
 
@@ -103,7 +106,7 @@ def project_retry(repo: str) -> None:
 def _store() -> Iterator[Store]:
     from app.controler.config import ServerSettings
     from app.controler.workflow.service import FlowReadOnly
-    from app.persistence.flows import FlowQuotaExceeded, FlowQuotaIsolationError
+    from app.persistence.flows import FlowQuotaError, FlowQuotaExceeded
     from app.persistence.store import Store
 
     settings = ServerSettings()  # type: ignore[call-arg]
@@ -114,7 +117,7 @@ def _store() -> Iterator[Store]:
     except FlowQuotaExceeded as error:
         typer.echo(f"{error}: global Flow limit reached, retry after a Flow is archived", err=True)
         raise typer.Exit(1) from None
-    except (FlowReadOnly, FlowQuotaIsolationError) as error:
+    except (FlowReadOnly, FlowQuotaError) as error:
         typer.echo(str(error), err=True)
         raise typer.Exit(1) from None
     finally:

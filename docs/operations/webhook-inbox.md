@@ -14,9 +14,11 @@
 
 ```bash
 uv run agentflow inbox status --limit 50
+uv run agentflow inbox status --blocked --limit 50
 uv run agentflow inbox retry DELIVERY_ID
 ```
 
+默认按最近收件时间查看。加 `--blocked` 先筛选阻塞投递，再按收件序号从早到晚取指定条数。即使后续已有超过 500 条普通投递，也能查到仍需处理的旧记录。
 status 仅显示身份、状态、次数、下次时间和错误类别，不输出事件正文。
 retry 仅重置保留 payload 的 blocked 项，不复活 done、不抢占 processing。
 先排查并修复错误，再 retry；字段错误需要核对源事件，不能修改已接收正文掩盖身份冲突。

@@ -320,13 +320,16 @@ def test_creation_reports_incompatible_isolation_even_with_free_slots(
     console_runtime.github = RecordingGitHub()
     with store.database.transaction() as tx:
         tx.exec("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+        # A quota change after the snapshot would make FOR UPDATE fail before the refusal.
+        assert tx.scalar("SELECT max_unarchived_flows FROM runtime_settings") == 20
+        store.flows.set_quota(2)
         console_runtime.database = tx
         response = client.post("/api/flows", headers=headers, json={
             "repo": "owner/repo", "installation_id": 42, "task_content": "new task",
         })
     assert response.status_code == 409
     assert response.json() == {"detail": "flow_quota_requires_read_committed"}
-    assert store.flows.quota() == (0, 20)
+    assert store.flows.quota() == (0, 2)
 
 
 def test_last_global_slot_across_creation_paths(
@@ -396,12 +399,15 @@ def test_last_global_slot_across_creation_paths(
             return False
         return True
 
-    commands = [console, admin, issue, agent, lambda: agent(checkout), resume]
+    commands = {
+        "console": console, "cli": admin, "issue": issue, "resume": resume,
+        "create_flow": agent, "fork_flow": lambda: agent(checkout),
+    }
     start = Barrier(len(commands), timeout=5)
 
-    def compete(command):
+    def compete(name):
         start.wait()
-        return command()
+        return name if commands[name]() else None
 
     def counts():
         return tuple(store.database.scalar(query) for query in (
@@ -410,12 +416,11 @@ def test_last_global_slot_across_creation_paths(
 
     before = counts()
     with ThreadPoolExecutor(max_workers=len(commands)) as pool:
-        results = list(pool.map(compete, commands))
-    assert sum(results) == 1
+        winner, = [name for name in pool.map(compete, commands) if name is not None]
     assert store.flows.quota() == (20, 20)
-    assert counts() == (before[0] + int(not results[-1]), before[1] + 1, before[2] + 1)
+    assert counts() == (before[0] + int(winner != "resume"), before[1] + 1, before[2] + 1)
     children = ConsoleStore(store.database).detail(parent.id).child_flow_ids
-    assert len(children) == sum(results[3:5])
+    assert len(children) == int(winner in {"create_flow", "fork_flow"})
     assert not console()
 
 

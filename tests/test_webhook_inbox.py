@@ -91,6 +91,42 @@ def test_full_quota_blocks_issue_until_explicit_replay(store, service):
     assert store.flows.get_active_flow("owner/repo", 7) is not None
 
 
+def test_isolation_refusal_requires_explicit_replay_after_quota_change(store):
+    receive(store.webhooks)
+    with store.transaction() as stale:
+        stale.database.exec("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        assert stale.flows.quota() == (0, 20)
+        store.flows.set_quota(1)
+        assert consumer(stale).sweep() == 0
+
+    receipt, = store.webhooks.list()
+    assert (receipt.state, receipt.error_code) == ("blocked", "FlowQuotaIsolationError")
+    worker = consumer(store)
+    assert worker.sweep() == 0
+    assert store.flows.quota() == (0, 1)
+    assert store.webhooks.retry(receipt.delivery_id)
+    assert worker.sweep() == 1
+    assert store.flows.get_active_flow("owner/repo", 7) is not None
+
+
+def test_blocked_inbox_lookup_filters_before_limiting_recent_traffic(store, monkeypatch):
+    from typer.testing import CliRunner
+
+    from app import cli
+
+    monkeypatch.setenv("AGENTFLOW_DATABASE_URL", store.database_url)
+    store.flows.set_quota(1)
+    store.flows.create_flow("other/repo", 1, 99)
+    receive(store.webhooks, "older")
+    assert consumer(store).sweep() == 0
+    receive(store.webhooks, "newer", payload(8))
+    assert store.webhooks.list(limit=1)[0].delivery_id == "newer"
+    result = CliRunner().invoke(cli.app, ["inbox", "status", "--blocked", "--limit", "1"])
+    assert result.exit_code == 0, result.output
+    assert "older event=issues state=blocked" in result.output
+    assert "error=FlowQuotaExceeded" in result.output and "newer" not in result.output
+
+
 def test_received_delivery_survives_new_consumer_and_duplicate(store):
     receive(store.webhooks)
     receive(store.webhooks)

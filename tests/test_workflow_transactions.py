@@ -15,7 +15,7 @@ from app.domain.flow_policy import FlowEvent
 from app.domain.review_models import FeedbackUpdate
 from app.github import GitHubError, GitHubErrorKind
 from app.persistence.database import Database
-from app.persistence.flows import FlowQuotaExceeded
+from app.persistence.flows import FlowQuotaExceeded, FlowQuotaIsolationError
 from app.persistence.jobs import JobStore
 from app.persistence.store import Store
 from tests.flow_fixtures import PNG_IMAGE, apply_flow_event, enqueue_job, sql_all
@@ -209,33 +209,38 @@ def test_admin_cli_creates_only_valid_task_inputs(store, monkeypatch, source):
 def test_stale_snapshot_cannot_claim_last_slot(store, service, resume):
     archived = store.flows.create_flow("owner/repo", 7, 42)
     service.cancel(archived)
-    for number in range(1, 20):
-        store.flows.create_flow("other/repo", number, 43)
+    store.flows.set_quota(1)
 
     # A second connection takes the last slot after the first has fixed its snapshot.
     with store.transaction() as stale:
         stale.database.exec("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-        assert stale.flows.quota() == (19, 20)
-        assert service.create_flow("other/repo", 20, 43)
-        assert stale.flows.quota() == (19, 20)
+        assert stale.flows.quota() == (0, 1)
+        assert service.create_flow("other/repo", 1, 43)
+        assert stale.flows.quota() == (0, 1)
         caller = ControlService(database=stale.database)
-        with pytest.raises(RuntimeError, match="flow_quota_requires_read_committed"):
+        with pytest.raises(FlowQuotaIsolationError):
             if resume:
                 caller.resume(archived, expected_attempt_id=archived.required_attempt_id)
             else:
                 caller.create_flow("owner/repo", 8, 42)
 
-    assert store.flows.quota() == (20, 20)
+    assert store.flows.quota() == (1, 1)
     assert store.flows.get_flow(archived.id).state is models.FlowState.ARCHIVED
-    assert store.database.scalar("SELECT count(*) FROM attempts") == 21
+    assert store.database.scalar("SELECT count(*) FROM attempts") == 2
     assert store.database.scalar("SELECT count(*) FROM jobs") == 1
 
 
 @pytest.mark.parametrize("rollback", [True, False])
-def test_outer_commit_controls_last_slot(store, rollback):
+@pytest.mark.parametrize("operation", ["create", "lower_limit"])
+def test_outer_commit_controls_last_slot(store, service, rollback, operation):
     from time import monotonic
 
-    store.flows.set_quota(1)
+    expected = []
+    if operation == "lower_limit":
+        store.flows.set_quota(2)
+        expected.append(service.create_flow("owner/repo", 1, 42).id)
+    else:
+        store.flows.set_quota(1)
     ready = Event()
 
     def compete():
@@ -247,7 +252,12 @@ def test_outer_commit_controls_last_slot(store, rollback):
         try:
             with store.transaction() as first:
                 pid = first.database.scalar("SELECT pg_backend_pid()")
-                created = FlowService(first.database).create_flow("owner/repo", 7, 42)
+                if operation == "lower_limit":
+                    first.flows.set_quota(1)
+                else:
+                    created = FlowService(first.database).create_flow("owner/repo", 7, 42)
+                    if not rollback:
+                        expected.append(created.id)
                 pending = pool.submit(compete)
                 assert ready.wait(5)
                 deadline = monotonic() + 5
@@ -261,15 +271,16 @@ def test_outer_commit_controls_last_slot(store, rollback):
         except RuntimeError as exc:
             assert rollback and str(exc) == "abort outer transaction"
         if rollback:
-            winner = pending.result(timeout=5)
-            assert store.flows.get_flow(created.id) is None
+            expected.append(pending.result(timeout=5).id)
         else:
             with pytest.raises(FlowQuotaExceeded):
                 pending.result(timeout=5)
-            winner = created
-    assert store.flows.quota() == (1, 1)
-    assert sql_all(store, "SELECT flow_id FROM attempts") == [{"flow_id": winner.id}]
-    assert sql_all(store, "SELECT flow_id FROM jobs") == [{"flow_id": winner.id}]
+
+    assert store.flows.quota() == (len(expected), len(expected))
+    assert sorted(flow.id for flow in store.flows.list_flows()) == expected
+    owners = [{"flow_id": key} for key in expected]
+    assert sql_all(store, "SELECT flow_id FROM attempts ORDER BY flow_id") == owners
+    assert sql_all(store, "SELECT flow_id FROM jobs ORDER BY flow_id") == owners
 
 
 def test_upgrade_with_excess_flows_keeps_existing_work(store, service):

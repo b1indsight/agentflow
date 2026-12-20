@@ -42,7 +42,7 @@ fork_flow(flow_id=17, through_item_id="item-3")
 
 ### 同一个名额只交给一个事务
 
-- [FlowStore](../../app/persistence/flows.py) 提供事务内的 `require_flow_capacity() -> None`，额度用尽抛出专用 `FlowQuotaExceeded`。先以 `SELECT id FROM runtime_settings WHERE id=1 FOR UPDATE` 锁住同一行，检查当前写事务隔离级别为 PostgreSQL 默认的 READ COMMITTED，再用**独立的下一条语句**统计未归档行。等待前一笔提交后才能取得新的计数快照。总量大于等于上限就拒绝。上限调整也由同一行锁串行化。若隔离级别不兼容，拒绝新增占用，避免锁等待结束后仍读到旧快照。控制台返回 HTTP 409，控制台、CLI 和 Agent 使用 `flow_quota_requires_read_committed`，Issue 收件箱标记 `blocked` 和 `FlowQuotaIsolationError`。
+- [FlowStore](../../app/persistence/flows.py) 提供事务内的 `require_flow_capacity() -> None`，额度用尽抛出专用 `FlowQuotaExceeded`。先检查当前写事务隔离级别，仅在 PostgreSQL 默认的 READ COMMITTED 下对 `runtime_settings` 单行执行 `FOR UPDATE`，再用**独立的下一条语句**统计未归档行。等待前一笔提交后才能取得新的计数快照。总量大于等于上限就拒绝。上限调整也由同一行锁串行化。若隔离级别不兼容，拒绝新增占用，避免锁等待结束后仍读到旧快照。控制台返回 HTTP 409，控制台、CLI 和 Agent 使用 `flow_quota_requires_read_committed`，Issue 收件箱标记 `blocked` 和 `FlowQuotaIsolationError`。
 - [创建服务](../../app/controler/workflow/creation.py)保留 Issue 去重与参数校验。在唯一插入点 `FlowStore.insert_flow` 执行准入，覆盖直接使用 `FlowStore.create_flow` 的无调度路径。新 Flow 选首个 Attempt 不再检查。附件、活动、首轮、按需入队的 INITIAL 及 Agent 更新调用方 `child_flow_ids` 共用外层事务。失败向外传播并整体回滚。
 - [显式重开](../../app/controler/workflow/service.py)保留 Issue 互斥、工作流锁、当前轮次、归档凭证和资源释放校验，在重置同步状态和创建 Attempt 前执行同一准入。继续会话、解除依赖、调度、普通 retry 及归档通知补偿都不增加未归档行，沿用原有条件。retry 不能替代 resume 复活归档任务。
 - 沿用各入口现有的 Issue、调用者和源 Flow 锁顺序，最后才取配置行锁，持有到[最外层事务](../../app/persistence/database.py)结束。嵌套保存点成功不提前释放锁。持锁期间不等待远端或领取其他已有 Flow 的锁。归档只减少用量，无须获取配额锁。与归档重叠的检查可按计数时已提交的旧状态拒绝。若最后一个名额的写入回滚，下一位等待者能读到 19 并成功。
