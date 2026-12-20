@@ -59,19 +59,16 @@ uv run pytest -q -rs
 
 第二条命令分别检查两种远端响应、两类页面的事务回滚，以及两类页面在评论被修改或删除后的表现。检查收集清单时，把原用例对应到新文件、测试名和参数。仅对比总数无法发现同名函数覆盖或不同场景被误合并。
 
-## 配套文档的重写范围
+## 从用户看到的异常追到测试
 
-以 [PR #357 的文档清单](https://github.com/b1indsight/agentflow/compare/a4186925cdbc8cc5dd564d228c83825d965fd1c3...e92739300d2ce60c563393cd024546b79f3d9d9e)为界，沿用 [Session 协议说明](session-event-architecture.md)从具体问题切入的写法。读者应能找到触发条件、预期结果、失败后的处理方式和验证依据。
+以「旧 Worker 离线，为什么还能看到新消息」为例。
 
-- **架构文档**覆盖[总览](../architecture/overview.md)、[组件](../architecture/components.md)、[交付图](../architecture/diagram.html)、[会话 API](../architecture/conversation-api.md)、[GitHub 接入](../architecture/github-app.md)、[评审循环](../architecture/review-loop.md)和[简化评估](../architecture/simplified-architecture-table.md)。用同一条任务串起各模块的输入、输出和状态归属。保留图示及其文字说明，区分已实现行为和候选改进。
-- **功能走查**覆盖[首次交付](../feature-walkthroughs/first-delivery.md)、[会话](../feature-walkthroughs/conversation.md)、[评审](../feature-walkthroughs/review.md)、[断线恢复](../feature-walkthroughs/recovery.md)和[工作区技能](../feature-walkthroughs/workspace-skills.md)。先说明操作者需要的条件，再按实际操作顺序写清每一步能看到什么，以及异常时从哪里继续。
-- **方案记录**按主题区分现行合同和历史取舍。协议与历史查询涉及 [Session](session-event-architecture.md)、[统一消息](unified-message-protocol.md)和[跨 Flow 历史](early-session-and-cross-flow-history.md)。工作流涉及 [Attempt](flow-attempt-lifecycle.md)、[任务作废](job-retirement-simplification.md)、[恢复期限](remove-unused-recovery-deadlines.md)、[决策归属](workflow-decision-boundaries.md)和[任务类型](workflow-job-kinds.md)。部署与工作区涉及[更新](server-auto-update.md)、[迁移](worker-restart-machine-id-check.md)、[并发](worker-workspace-concurrency.md)、[工作区生命周期](workspace-lifecycle-and-cleanup.md)和[技能来源](workspace-skills.md)。另有 [GitHub 能力边界](github-capability-boundaries.md)和本页。
-- **更新日志**只改[本次条目](../../CHANGELOG.md)，保留其他版本的发布记录。文档重写不改变应用行为、协议、测试代码和部署配置。
+1. 在[会话走查](../feature-walkthroughs/conversation.md)中区分当前页为空和历史有缺口。
+2. 对照[会话 API](../architecture/conversation-api.md)，检查缺口、游标和末尾 Worker 的可用性。
+3. 在[跨 Worker 测试](../../tests/test_conversation_proxy.py)里分别让旧端和末端离线。如果只有单条请求失败，再看[消息往返示例](session-event-architecture.md)与[历史读取器](../../tests/test_conversation_history.py)。
 
-例如，读者从「旧 Worker 离线，为什么还能看到新消息」出发，应能从会话走查找到 API 的缺页表现，沿链接查到跨 Worker 的验证场景，并分清旧会话缺失和当前 Worker 离线。协议页应区分心跳与普通消息能携带的内容、固定格式校验与业务拒绝，以及调度键对执行顺序的影响。
-
-保留已有文件路径和仍被引用的章节入口。将长篇修订过程链接到固定提交，避免读者把旧提案当成操作步骤。核对本地链接、章节和源码位置，运行可离线复现的示例，检查架构图的浏览器显示。需要真实发布、账号或外部服务的操作注明前提和未验证部分。
+查其他问题时，可以从[交付图](../architecture/diagram.html)确定负责状态的组件，再用上表定位测试。
 
 ## 历史依据
 
-[原始需求](https://ampcode.com/threads/T-01a1ced6-76ec-73e7-bdd4-bf05dcbb0875) · [早期测试精简方案](https://github.com/b1indsight/agentflow/blob/7af2bbe2fc5af827487857f18803dbc8f272c6c1/docs/plan/test-consolidation.md) · [重写前的场景与取舍](https://github.com/b1indsight/agentflow/blob/e92739300d2ce60c563393cd024546b79f3d9d9e/docs/plan/test-consolidation.md)
+[配套文档的重写范围](https://github.com/b1indsight/agentflow/blob/870a9bf35d6f2f4883f3f31d0f88108d96477d3b/docs/plan/test-consolidation.md#配套文档的重写范围) · [原始需求](https://ampcode.com/threads/T-01a1ced6-76ec-73e7-bdd4-bf05dcbb0875) · [早期测试精简方案](https://github.com/b1indsight/agentflow/blob/7af2bbe2fc5af827487857f18803dbc8f272c6c1/docs/plan/test-consolidation.md) · [重写前的场景与取舍](https://github.com/b1indsight/agentflow/blob/e92739300d2ce60c563393cd024546b79f3d9d9e/docs/plan/test-consolidation.md)

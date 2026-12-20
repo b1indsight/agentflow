@@ -10,7 +10,7 @@
 
 - 控制台统一搜索框、选择器和图文按钮的可见留白。新建 Flow 的标题、提示和编辑区对齐，设置页选项垂直居中，文件工具栏两端按文字和图标轮廓对齐。
 
-- 按职责合并协议、GitHub 反馈与对账、评审和修订恢复、会话历史、工作区及远程执行等测试，精简重复准备、参数组合及断言。
+- 按职责合并协议、GitHub 反馈、评审与修订恢复、会话和工作区等测试，保留重试与重放各自的断言。重写[架构说明](docs/architecture/overview.md)、[功能走查](docs/feature-walkthroughs/first-delivery.md)和[测试索引](docs/plan/test-consolidation.md)，补充可运行的验证示例。
 
 - 编码 Agent 可用 `get_flow_info` 查询同仓 Flow 的工作分支与合并权限，用 [`merge_pr` 合并审阅过的版本](docs/feature-walkthroughs/continuation.md#合并指向工作分支的-pr)。本地同步由 Agent 负责。查询和合并分别使用独立的请求与响应，Controller 与 Worker 需配套升级至协议 v58。
 

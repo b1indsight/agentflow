@@ -54,7 +54,7 @@ assert result.error == "history_unreadable" and result.page is None
 
 1. Worker 用 `register` 声明身份、能力、工作区和恢复信息。首次注册不带旧连接的 ACK，也不能夹带业务请求。
 2. 控制端用 `registered` 返回连接代际、心跳间隔、恢复决定和 `ready`。清单需要分页时，Worker 继续发送 `inventory`。收到注册 ACK 不能推断清单已齐或可以派发任务。
-3. 已建立连接上，`heartbeat` 可以携带业务项。带执行身份的项必须匹配心跳的任务和分配令牌。推送凭证续期必须单独发送，避免续凭证时顺带更新租约。
+3. 已建立连接上，`heartbeat` 可以携带业务项。带执行身份的项必须匹配心跳的任务和分配令牌。心跳不能携带推送凭证续期请求。普通 `WorkerMessage` 可以把续期与文件登记放在同一批。
 
 [Session](../../app/communication/session.py#L125)只为 `register`、`registered`、`heartbeat` 排队发送接收回执。回执可以随下一次写入捎带，也可以单独发送。其他控制消息的约束见[控制消息定义](../../app/contracts/protocol/messages.py#L243)。
 
@@ -73,13 +73,13 @@ assert result.error == "history_unreadable" and result.page is None
 
 - Worker 的[状态回调](../../app/worker/transport/state.py)处理执行、停止、恢复拒绝和工作区准备。[业务回调](../../app/worker/transport/business.py)处理历史、文件、模型目录和工作区差异查询。
 - 控制端的[连接回调](../../app/controler/workers/callbacks.py)处理启动通知、结果和停止接纳。[Flow 路由](../../app/controler/workers/flow/routes.py)处理 `flow.open_pr`、历史读取、搜索等调用。
-- 已知方法用固定模型解析。参数损坏或方向错误时不能退回通用模型。来自 Worker 的未知方法只有符合 Flow 调用结构时，才可进入返回 `INVALID_REQUEST` 的路径。接收端不会根据输入动态查找同名函数。[方法选择测试](../../tests/test_protocol.py#L248-L257)
+- 有固定协议模型的方法若参数损坏或方向错误，不能退回通用模型。注册了处理函数的方法也可能使用通用 `FlowToolRequest`。例如 `flow.open_pr` 的标题类型错误时，请求可以通过消息解析，随后由业务层向该调用返回 `invalid_request`，同批其他调用仍可处理。来自 Worker 的未知方法只有符合 Flow 调用结构时，才可进入返回 `INVALID_REQUEST` 的路径。接收端不会根据输入动态查找同名函数。[方法选择测试](../../tests/test_protocol.py#L248-L257)
 
 回复接收器按调用动态登记。发送前调用 `expect_reply`，回复执行时再次检查接收器仍有效、方法一致、模型匹配。可选的 `on_reply` 先执行，成功后才调用 `deliver`。查询结束时移除接收器，迟到回复不能交给后续查询。[请求生命周期](../../app/communication/requests.py#L23)还要求发送成功，即使已读到回复，也不能把未完成的写入当作成功。
 
 ### 哪些操作可以同时运行
 
-同一条消息的业务项依序运行。不同消息若涉及同一任务、同一调用或同一工作区清单更新，就必须等待前面的相关处理完成。例如，一条任务的停止请求不能越过该任务先到的消息，另一条任务仍可继续。注册、注册决定、协议错误以及校验错误回复需要等待整条连接上先前的处理结束。[调度规则](../../app/communication/dispatch.py#L236)和[并发测试](../../tests/test_session_events.py#L187)展示了这些约束。
+同一条消息的业务项依序运行。不同消息按调度键排队。共享任务、调用或清单更新键时，后到的消息等待前面的相关处理完成。业务数组为空的心跳不会仅因携带任务身份就获得任务调度键，可以在处理函数运行期间续租。例如，一条任务的停止请求不能越过该任务先到的消息，另一条任务仍可继续。注册、注册决定、协议错误以及校验错误回复需要等待整条连接上先前的处理结束。[调度规则](../../app/communication/dispatch.py#L236)和[并发测试](../../tests/test_session_events.py#L187)展示了这些约束。
 
 读取与业务执行分开，处理函数可以通过原连接发起查询并等待回复。待处理消息或字节数达到上限时，读循环暂停，腾出空间后再继续。单条消息本身超限则报告 `SessionOverflow`。这样既限制了内存使用，也避免把短时积压误判为连接故障。[容量检查](../../app/communication/session.py#L474)
 
