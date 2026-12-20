@@ -53,19 +53,18 @@ class FlowSchedulingService:
         self.database = database
         self.github = github
         self.starts = StartStore(database)
-        self.wakeup = asyncio.Event()
         self._backoff: dict[BaselineRequest, tuple[float, BaselineWait]] = {}
 
     async def run(self, interval: float) -> None:
+        """Rebuild on startup, committed Flow changes, reconnect or periodic recovery."""
         while True:
-            # A notification during this round must trigger another snapshot.
-            self.wakeup.clear()
+            changed = self.database.listener.next_flow_change()
             try:
                 await self.schedule_once()
             except Exception:  # noqa: BLE001 -- recover after database outages
                 logger.exception("dependency scan failed")
             try:
-                await asyncio.wait_for(self.wakeup.wait(), timeout=interval)
+                await asyncio.wait_for(changed.wait(), timeout=interval)
             except TimeoutError:
                 pass
 

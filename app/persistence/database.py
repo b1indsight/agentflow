@@ -447,7 +447,15 @@ class ControllerListener:
     def __init__(self, database_url: str) -> None:
         self.database_url = database_url
         self.first_listen = asyncio.Event()
+        self._flow_change = asyncio.Event()
         self._inference: dict[asyncio.Event, int] = {}
+
+    def next_flow_change(self) -> asyncio.Event:
+        """Capture before reading a snapshot. Commits and reconnects invalidate it for all readers."""
+        if self._flow_change.is_set():
+            # Never clear an event held by a reader still processing the previous snapshot.
+            self._flow_change = asyncio.Event()
+        return self._flow_change
 
     @contextmanager
     def inference_finished(self, job_id: int) -> Iterator[asyncio.Event]:
@@ -459,8 +467,17 @@ class ControllerListener:
             del self._inference[event]
 
     async def run(self, notify_detail: Callable[[int], None], notify_resync: Callable[[], None],
-                  wake_workers: Callable[[], None], wake_starts: Callable[[], None] = lambda: None) -> None:
+                  wake_workers: Callable[[], None]) -> None:
         """Establish LISTEN before the first snapshot, and invalidate snapshots after a lost session."""
+        def notify_flow(flow_id: int | None = None) -> None:
+            self._flow_change.set()
+            if flow_id is not None:
+                notify_detail(flow_id)
+            elif self.first_listen.is_set():
+                notify_resync()
+            else:
+                self.first_listen.set()
+
         delay = 1
         while True:
             try:
@@ -474,13 +491,10 @@ class ControllerListener:
                     for channel in (dispatch, inference, f"console_flow_{schema[0]}"):
                         await connection.execute(sql.SQL("LISTEN {}").format(sql.Identifier(channel)))
                     wake_workers()
-                    wake_starts()
                     # First connect and reconnect can both race a completion.
                     for event in self._inference:
                         event.set()
-                    if self.first_listen.is_set():
-                        notify_resync()
-                    self.first_listen.set()
+                    notify_flow()
                     delay = 1
                     async for notice in connection.notifies():
                         if notice.channel == dispatch:
@@ -495,8 +509,7 @@ class ControllerListener:
                                 if job_id == identifier:
                                     event.set()
                         elif identifier > 0:
-                            wake_starts()
-                            notify_detail(identifier)
+                            notify_flow(identifier)
             except (psycopg.Error, OSError) as error:
                 logger.warning("Controller LISTEN failed ({}); retrying in {} seconds", type(error).__name__, delay)
             else:

@@ -291,14 +291,20 @@ async def test_offline_upgrade_ignores_old_deadlines_and_preserves_release(store
     assert [job.id for job in store.jobs.list_jobs(z.id)] == [initial.id]
 
 
-async def test_notification_during_schedule_triggers_next_snapshot(store, delegation, monkeypatch):
+@pytest.mark.parametrize("trigger", ["commit", "reconnect", "timeout"])
+async def test_notification_during_schedule_triggers_next_snapshot(store, delegation, monkeypatch, trigger):
     _, create, _, runtime, _ = delegation
     b = await create("upstream")
     d = await create("dependent", b.id)
     service = runtime.flow_scheduler
     listener = runtime.database.listener
     first, resume, released = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    notified = asyncio.Event()
     schedule = service.schedule_once
+
+    def on_detail(flow_id):
+        if flow_id == b.id:
+            notified.set()
 
     async def round_with_pause():
         await schedule()
@@ -310,12 +316,19 @@ async def test_notification_during_schedule_triggers_next_snapshot(store, delega
 
     monkeypatch.setattr(service, "schedule_once", round_with_pause)
     async with asyncio.timeout(5), asyncio.TaskGroup() as group:
-        listen = group.create_task(listener.run(lambda _: None, lambda: None, lambda: None, service.wakeup.set))
+        listen = group.create_task(listener.run(on_detail, notified.set, lambda: None))
         await listener.first_listen.wait()
-        runner = group.create_task(service.run(3600))
+        runner = group.create_task(service.run(0.05 if trigger == "timeout" else 3600))
         await first.wait()
+        if trigger != "commit":
+            # Commit in the LISTEN gap. A reconnect or the periodic scan must recover it.
+            listen.cancel()
+            await asyncio.gather(listen, return_exceptions=True)
         runtime.service.finish(b, reason=ArchiveReason.SUCCEEDED, summary="done", expected_attempt_id=b.required_attempt_id)
-        await service.wakeup.wait()
+        if trigger == "reconnect":
+            listen = group.create_task(listener.run(on_detail, notified.set, lambda: None))
+        if trigger != "timeout":
+            await notified.wait()
         resume.set()
         await released.wait()
         runner.cancel()

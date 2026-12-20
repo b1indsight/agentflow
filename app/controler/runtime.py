@@ -205,7 +205,6 @@ class ServerRuntime:
         self._tasks = [
             asyncio.create_task(listener.run(
                 self.flow_events.notify_detail, self.flow_events.notify_resync, self.gateway.wake_all,
-                self.flow_scheduler.wakeup.set,
             )),
             asyncio.create_task(self.webhooks.run()),
             asyncio.create_task(self.console.run()),
