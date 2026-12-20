@@ -130,21 +130,21 @@ StartWait:
 - **并发与来源校验。** 沿用[先 Worker 后 Flow 的锁顺序](../../app/persistence/database.py#L286-L320)。先锁调用方的相关 Worker，再按 Flow ID 升序锁定调用方及涉及的 fork 来源，相同 ID 只锁一次。锁内重新校验调用方分配，保留 fork 对来源 Attempt、执行绑定和基线的校验。会话选择和摘要仍在写事务外完成。两个 Flow 互相 fork 时，若各自先锁调用方再锁来源，会有相互等待的风险。
 - **历史兼容。** [原模型](../../app/domain/models.py#L116-L143)把 NULL 读为自身，历史单值也可能已[迁入数组](../../app/persistence/schema.py#L411-L414)。底层读取仍兼容 NULL、`[A]`、空数组和已有有序引用。展示有效子项和追加时滤掉 A 自身，第一次追加将占位替换为真实子项，保留其他已有 ID。无需批量改写历史，不根据历史引用生成启动边。见[升级与重启用例](../../tests/test_store.py#L42-L66)。
 - **有效性和防环。** Controller 在进程内按整数校验，要求元素为不重复的严格正整数，最大值为 `2**63 - 1`。拒绝字符串、布尔值和浮点数。插入前在创建事务内按整数 ID 批量核对目标。目标必须在创建 D 前已提交、可见、同仓库同安装、有当前 Attempt 且非 `history_only`，允许跨父级、已归档和已受阻的目标。非法列表整体拒绝，不泄露不可见对象信息。仅在新建时为新 Flow 写入对既有 Flow 的不可变引用，禁止指向 D 自身和未来 ID。并发创建看不到彼此未提交的新节点，重开也不加边，因此沿依赖引用只会回到更早创建的节点，无需按数字大小推断顺序或遍历父子树。
-- **存储。** 在 [Flow 插入](../../app/persistence/flows.py#L222-L247)时才将已校验的 ID 按声明顺序逐项转为十进制字符串，随新行写入 `flows.depends_on TEXT[] NOT NULL DEFAULT '{}'`。省略依赖或显式给空列表均存空数组。放行、取消和重开都保留原数组。首次放行由已有的 [INITIAL 作业](../../app/persistence/jobs.py#L127-L166)证明，不额外保存放行字段。Flow 主键、`child_flow_ids` 和[账本重放](../architecture/flow-ledger.md)判据不变。
+- **存储。** 在 [Flow 插入](../../app/persistence/flows.py#L223-L248)时才将已校验的 ID 按声明顺序逐项转为十进制字符串，随新行写入 `flows.depends_on TEXT[] NOT NULL DEFAULT '{}'`。省略依赖或显式给空列表均存空数组。放行、取消和重开都保留原数组。首次放行由已有的 [INITIAL 作业](../../app/persistence/jobs.py#L127-L166)证明，不额外保存放行字段。Flow 主键、`child_flow_ids` 和[账本重放](../architecture/flow-ledger.md)判据不变。
 - **读取。** 持久层将数组元素还原为整数，供构图、批量读取上游证据和放行前复核使用。控制台投影保持数字 ID，接口不暴露存储字符串。读取依赖时保留原顺序，不能因目标缺失就丢弃该项或把整个数组当作无依赖。
 - **接口兼容。** 保留 `start_wait` 的响应结构。只有组装查询结果时才创建 `StartWait`。未放行且正在等待的任务保留 `phase=queued`，返回 `action=waiting_dependencies`，详情的 `reason` 和 `next_condition` 由同一结果生成。已放行、已取消、历史只读或无依赖时返回 `start_wait=null`，保留原始关系。沿用本 PR 的协议版本。
 
 ### 查询时计算等待原因
 
 1. [控制台列表和详情](../../app/controler/http/console.py#L136-L161)与[同仓库搜索](../../app/controler/workers/flow/service.py#L236-L252)直接使用 [ConsoleStore](../../app/persistence/console.py)。在原权限、筛选、计数和分页确定后，沿用同一个只读快照，批量读取本页等待首次启动的 Flow 及其上游证据。详情仅查询目标 ID。MCP 搜索通过 `console.using(tx).flows(...)` 复用调用方授权快照。没有相关项时跳过依赖读取。
-2. 查询和调度将当前 Flow、按声明顺序排列的依赖 ID 及上游当前 Attempt、交付和归档证据交给同一组领域纯函数。函数返回待完成的 ID、阻塞原因和需要核验的合并 SHA，不读数据库、时钟或网络。查询只为本页组装 `StartWait`、`action` 和详情说明。共享上游只读一次。
-3. 对异常环，查询沿[本页可达的未放行前置](../../app/persistence/flows.py#L597-L609)检查直接前置是否通向环。此类前置从 `pending` 转入 `blocked`，原因是 `unavailable`。共享祖先本身不算环，已放行节点不再展开。查询不构造全局调度图、不做拓扑排序、不选取候选。
+2. 查询和调度将当前 Flow、按声明顺序排列的依赖 ID 及上游当前 Attempt、交付和归档证据交给同一组[领域纯函数](../../app/domain/prerequisites.py)。函数返回待完成的 ID、阻塞原因和需要核验的合并 SHA，不读数据库、时钟或网络。查询只为本页组装 `StartWait`、`action` 和详情说明。共享上游只读一次。
+3. 对异常环，查询沿[本页可达的未放行前置](../../app/persistence/flows.py#L598-L610)检查直接前置是否通向环。此类前置从 `pending` 转入 `blocked`，原因是 `unavailable`。共享祖先本身不算环，已放行节点不再展开。查询不构造全局调度图、不做拓扑排序、不选取候选。
 4. 前置全部成功、尚未放行时默认显示 `baseline.reason=checking`。Controller 将现有的进程内基线退避记录以只读视图提供给查询端。只有安装、仓库、目标分支、上游 ID、Attempt、PR 和合并 SHA 均匹配且未过期时，才采用其中的具体失败原因。查询不请求 GitHub，也不写入、清理或延长退避。记录缺失、过期、输入变化或重启后回到 `checking`。不同 Controller 的远端核验提示可能短暂不同。
 5. [控制台投影](../../app/persistence/console_schema.py#L58-L110)不保存 `start_wait`、`waiting_dependencies` 或原因副本，也不为等待变化写入活动记录或递增下游版本。[已打开的详情](../../app/controler/web/api.ts#L471-L475)在等待期间收到直接前置的变更通知也重读本地数据，接受下游版本未变的新解释。保留现有页面定期校准和重连刷新，不增加调度唤醒入口。
 
 ## 何时可以启动
 
-放行前始终按上游 **Flow 当前 Attempt** 判断。以[归档事务](../../app/persistence/flows.py#L477-L542)、[实际合并记录](../../app/controler/workflow/lifecycle.py#L256-L284)和[迟到更正](../../app/persistence/flows.py#L543-L595)为准，不根据单条通知或 Worker 是否已清理目录推断。
+放行前始终按上游 **Flow 当前 Attempt** 判断。以[归档事务](../../app/persistence/flows.py#L478-L543)、[实际合并记录](../../app/controler/workflow/lifecycle.py#L256-L284)和[迟到更正](../../app/persistence/flows.py#L544-L596)为准，不根据单条通知或 Worker 是否已清理目录推断。
 
 | 上游事实 | D 的处理 |
 | --- | --- |
@@ -179,12 +179,12 @@ StartWait:
 | `ConsoleStore` | 读取控制台数据，按页组合等待状态及展示文案。保持原筛选、计数、排序、分页和对外响应。 |
 | [Job 领取与工作区分配](../../app/persistence/assignments.py#L122-L151) | 沿用现有 Worker 容量、执行权限和绑定规则。只消费已经入队的作业，不遍历依赖图。 |
 
-移除 `FlowQueries`、`runtime.flow_queries` 和 `FlowSchedulingService.start_waits()`。列表、详情、操作后返回的详情及 MCP 搜索均使用同一查询路径。持久层不引用 Controller，不接收调度器实例或绑定方法。每次读取在[同一数据库快照](../../app/persistence/database.py#L262-L271)内完成。
+列表、详情、操作后返回的详情及 MCP 搜索均使用同一查询路径。持久层不引用 Controller，不接收调度器实例或绑定方法。每次读取在[同一数据库快照](../../app/persistence/database.py#L262-L271)内完成。
 
 内部接口草图如下。
 
 ```text
-evaluate_prerequisites(flow, upstream_evidence) -> pending, blocked, merges
+Prerequisites.evaluate(flow, upstream_evidence) -> Prerequisites
 ConsoleStore(database, *, baseline_failures=None)
 FlowToolService(github, *, database, console)
 ```

@@ -32,9 +32,10 @@ from app.domain.models import (
     FlowState,
     Job,
 )
+from app.domain.prerequisites import UpstreamEvidence
 from app.github import PullRequestMerge
 from app.persistence.activity import ActivityStore
-from app.persistence.database import Database, Repository, Row, required
+from app.persistence.database import Database, Repository, required
 from app.persistence.results import RESOURCE_JOB_SQL, UNCONFIRMED_EFFECT_SQL
 from app.persistence.session_archives import SessionArchiveStore
 
@@ -607,9 +608,9 @@ class FlowStore(Repository):
             " SELECT a.* FROM active a JOIN reachable r ON r.id=a.id", (flow_ids,), model=Flow,
         )
 
-    def upstream_evidence(self, ids: set[int]) -> dict[int, Row]:
+    def upstream_evidence(self, ids: set[int]) -> dict[int, UpstreamEvidence]:
         """Read current attempt, delivery and archive facts once per upstream."""
-        return {row["id"]: row for row in self._db.all(
+        return {row.id: row for row in self._db.all(
             "SELECT f.id,f.current_attempt_id,f.state,f.history_only,f.archive_reason,f.repo,f.installation_id,"
             " a.delivery_state,a.delivery_pr_number,a.delivery_merged_at,a.delivery_merge_commit_sha,"
             " archive.metadata AS archive,correction.metadata AS correction"
@@ -618,7 +619,7 @@ class FlowStore(Repository):
             " AND archive.source='flow' AND archive.kind='archive'"
             " LEFT JOIN console_activity correction ON correction.flow_id=f.id AND correction.attempt_id=a.id"
             " AND correction.source='flow' AND correction.kind='archive_correction'"
-            " WHERE f.id=ANY(%s)", (list(ids),),
+            " WHERE f.id=ANY(%s)", (list(ids),), row_factory=kwargs_row(UpstreamEvidence),
         )}
 
     def lock_start(self, flow: Flow) -> bool:

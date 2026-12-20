@@ -136,7 +136,7 @@ async def flows(
     limit: int = Query(default=50, ge=1, le=100),
 ) -> FlowPage:
     return await runtime.console.db(
-        partial(runtime.flow_queries.flows, q=q, phase=phase, cursor=cursor, limit=limit)
+        partial(runtime.console_store.flows, q=q, phase=phase, cursor=cursor, limit=limit)
     )
 
 
@@ -158,7 +158,7 @@ async def detail(runtime: Runtime, flow_id: FlowId, sync: bool = True) -> FlowDe
     store = runtime.console_store
     if sync:
         await runtime.console.db(partial(store.request_sync, flow_id))
-    return await runtime.console.db(partial(runtime.flow_queries.detail, flow_id))
+    return await runtime.console.db(partial(store.detail, flow_id))
 
 
 @router.get("/flows/{flow_id}/workspace-diff")
@@ -314,7 +314,7 @@ async def _run_flow_command(runtime: ServerRuntime, flow_id: int, action: Callab
         if flow is None:
             raise ConsoleFailure("flow_not_found", 404)
         action(flow)
-        return runtime.flow_queries.detail(flow_id)
+        return runtime.console_store.detail(flow_id)
 
     return await runtime.console.db(command)
 
@@ -341,7 +341,7 @@ async def create_flow(request: Request, runtime: Runtime, body: CreateFlowReques
         )
         if flow is None:
             raise ConsoleFailure("flow_conflict")
-        return runtime.flow_queries.detail(flow.id)
+        return runtime.console_store.detail(flow.id)
 
     return await runtime.console.db(command)
 
@@ -407,7 +407,7 @@ async def append_agent_task(
         except AgentTaskRejected as error:
             code = str(error)
             raise ConsoleFailure(code, 404 if code == "flow_not_found" else 409) from error
-        return runtime.flow_queries.detail(flow_id)
+        return runtime.console_store.detail(flow_id)
 
     return await runtime.console.db(command)
 

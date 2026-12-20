@@ -23,7 +23,7 @@ from app.domain.flow_policy import ORIGIN_KINDS, FlowFact
 from app.domain.inference_models import InferenceSummary
 from app.domain.models import Flow
 from app.github.console import Observation
-from app.persistence.console import ConsoleStore, Cursor, resolve_snapshot, slice_page
+from app.persistence.console_page import Cursor, resolve_snapshot, slice_page, source_statuses
 from app.persistence.database import LIVE_FLOW_SQL, Repository, Row, required
 
 _FLOW_FACT_TITLES = {
@@ -351,7 +351,7 @@ class ActivityStore(Repository):
             total=total,
             has_more=more,
             next_cursor=next_cursor,
-            sources=ConsoleStore(self._db).sources(flow_id),
+            sources=source_statuses(self._db, flow_id),
             changes=self._changes(flow_id, since, snapshot) if since is not None else {},
         )
 

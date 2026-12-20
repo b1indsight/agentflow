@@ -9,12 +9,11 @@ from githubkit import GitHub as SDK
 
 from app.contracts.protocol.tools import FlowToolErrorKind
 from app.controler.workers.flow import FlowToolService
-from app.controler.workflow.queries import FlowQueries
-from app.controler.workflow.scheduler import FlowSchedulingService
 from app.domain.delivery_models import PreparedDelivery
 from app.domain.models import ArchiveReason, DeliveryState, FlowState, JobKind
 from app.github import GitHubApp, GitHubError, GitHubErrorKind, Installation, RemoteRef
 from app.github import repositories as repo_api
+from app.persistence.console import ConsoleStore
 from app.persistence.results import ToolCallStore
 from tests.flow_fixtures import enqueue_job
 from tests.github import NATIVE_FETCH_REF, github_settings
@@ -201,7 +200,7 @@ async def test_open_pr_ref_recovers_within_the_same_tool_call(
     monkeypatch.setattr("githubkit.core.anyio.sleep", sleep)
     monkeypatch.setattr(repo_api, "fetch_ref", NATIVE_FETCH_REF)
     service = FlowToolService(
-        app, database=store.database, queries=FlowQueries(FlowSchedulingService(store.database, app)),
+        app, database=store.database, console=ConsoleStore(store.database),
     )
     response = await service.execute(invocation, worker_id="worker-a", connection_epoch="epoch")
     assert response.error_kind is None and response.result is not None

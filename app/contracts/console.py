@@ -27,6 +27,7 @@ from app.domain.models import (
     FlowState,
     WorkspaceDiff,
 )
+from app.domain.prerequisites import BlockReason
 
 Phase = Literal["queued", "running", "review", "blocked", "archived"]
 
@@ -158,9 +159,6 @@ class AppendAgentTaskRequest(ConsoleModel):
         if not self.instruction and not self.images:
             raise ValueError("provide text or an image")
         return self
-
-
-type BlockReason = Literal["execution_blocked", "pr_closed", "abandoned", "unavailable", "missing_evidence"]
 
 
 class DependencyBlock(ConsoleModel):

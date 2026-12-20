@@ -11,14 +11,13 @@ from app.controler.config import ServerSettings
 from app.controler.workers.flow import FlowToolService
 from app.controler.workflow.coordinator import JobCoordinator
 from app.controler.workflow.effects import ResultEffects
-from app.controler.workflow.queries import FlowQueries
 from app.controler.workflow.results import ResultApplication
-from app.controler.workflow.scheduler import FlowSchedulingService
 from app.controler.workflow.service import ControlService
 from app.domain.branches import is_valid_branch_slug
 from app.domain.models import AgentModelSettings, DeliveryState, FlowState, Job, JobKind, JobState
 from app.github import GitHubApp
 from app.persistence.activity import ActivityStore
+from app.persistence.console import ConsoleStore
 from app.persistence.store import Store
 from app.plugins import get_plugin_manager
 from tests.flow_fixtures import enqueue_job
@@ -72,7 +71,7 @@ def coordinator(store: Store, github: GitHubApp) -> CoordinatorFixture:
     results = ResultApplication(github, settings, plugins, effects=effects, database=store.database)
     subject = CoordinatorFixture(github, settings, plugins, database=store.database, results=results)
     subject.tools = FlowToolService(
-        github, database=store.database, queries=FlowQueries(FlowSchedulingService(store.database, github)),
+        github, database=store.database, console=ConsoleStore(store.database),
     )
     return subject
 
