@@ -1112,53 +1112,36 @@ svg {
   color: var(--accent);
 }
 .status-die {
-  --die-depth: 7px;
+  --die-depth: 4.5px;
   position: relative;
   flex: none;
   width: calc(2 * var(--die-depth));
   aspect-ratio: 1;
-  /* Keep the title aligned in the same 18px slot as the die turns. */
   margin-inline: calc(9px - var(--die-depth));
   transform-style: preserve-3d;
+  transform: rotateX(-28deg) rotateY(40deg);
 }
 .status-die > span {
   position: absolute;
-  inset: 0;
-  display: grid;
-  place-items: center;
+  inset: -0.5px;
+  border: 1px solid var(--phase);
+  border-radius: 2.5px;
   backface-visibility: hidden;
-}
-.status-die .dot {
-  width: 6px;
-  height: 6px;
-  outline: 3px solid color-mix(in srgb, var(--phase) 14%, transparent);
 }
 @media (prefers-reduced-motion: no-preference) {
   .phase-running .status-die {
-    --die-depth: 5px;
-    animation: roll-die 8s linear infinite;
-  }
-  .phase-running .status-die > span {
-    background: color-mix(in srgb, var(--phase) 30%, var(--paper));
-  }
-  .phase-running .status-die > span:nth-child(even) {
-    background: color-mix(in srgb, var(--phase) 48%, var(--paper));
-  }
-  .phase-running .status-die > span:nth-last-child(-n + 2) {
-    background: color-mix(in srgb, var(--phase) 16%, var(--paper));
-  }
-  .phase-running .status-die .dot {
-    width: 5px;
-    height: 5px;
-    outline: none;
+    animation: spin-die 8s linear infinite;
   }
 }
-@keyframes roll-die {
+/* Align a body diagonal with the spindle, then let it lean as it spins. */
+@keyframes spin-die {
   from {
-    transform: rotateX(-30deg) rotateY(35deg);
+    transform: rotateX(-76deg) rotateY(0deg) rotateZ(6deg) rotateX(35.26deg)
+      rotateZ(45deg);
   }
   to {
-    transform: rotateX(-30deg) rotateY(395deg);
+    transform: rotateX(-76deg) rotateY(360deg) rotateZ(6deg) rotateX(35.26deg)
+      rotateZ(45deg);
   }
 }
 .flow-tab .name {

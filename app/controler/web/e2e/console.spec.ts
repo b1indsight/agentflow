@@ -555,7 +555,16 @@ for (const width of [1440, 390]) {
     await page.goto("/#flow/42/overview");
     await openWorkspaceActions(page);
     const running = ui.railTabs("running").locator(".status-die");
-    await expect(running.locator(".dot")).toHaveCount(6);
+    const faces = running.locator(":scope > span:empty");
+    await expect(faces).toHaveCount(6);
+    await expect(faces.first()).toHaveCSS(
+      "background-color",
+      "rgba(0, 0, 0, 0)",
+    );
+    await expect(faces.first()).toHaveCSS("border-style", "solid");
+    const blue = await faces
+      .first()
+      .evaluate((face) => getComputedStyle(face).borderColor);
     await expect(running).toHaveCSS("animation-duration", "8s");
     await shot(page.locator(".rail"), `sidebar-dice-${width}`);
 
@@ -572,18 +581,22 @@ for (const width of [1440, 390]) {
     }
 
     await update({ lifecycle: "finalizing" });
-    await expect(running).toHaveCSS("animation-name", "roll-die");
+    await expect(running).toHaveCSS("animation-name", "spin-die");
     await update({ phase: "review", lifecycle: "review" });
     for (const die of [
       ui.railTabs("review").locator(".status-die"),
       page.locator(".rail-inbox .status-die"),
     ]) {
       await expect(die).toHaveCSS("animation-name", "none");
-      await expect(die).toHaveCSS("transform", "none");
+      await expect(die.locator("span").first()).not.toHaveCSS(
+        "border-color",
+        blue,
+      );
     }
     await shot(page.locator(".rail"), `sidebar-dice-review-${width}`);
     await update({ phase: "running", lifecycle: "running" });
-    await expect(running).toHaveCSS("animation-name", "roll-die");
+    await expect(running).toHaveCSS("animation-name", "spin-die");
+    await expect(faces.first()).toHaveCSS("border-color", blue);
     await page.emulateMedia({ reducedMotion: "reduce" });
     await expect(running).toHaveCSS("animation-name", "none");
   });

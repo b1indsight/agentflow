@@ -169,9 +169,7 @@ const statusDie = (
       <span
         key={rotation}
         style={{ transform: `${rotation} translateZ(var(--die-depth))` }}
-      >
-        <i className="dot" />
-      </span>
+      />
     ))}
   </span>
 );
