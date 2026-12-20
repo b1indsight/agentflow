@@ -573,16 +573,42 @@ for (const width of [1440, 390]) {
         ...current,
         ...detail,
         state_version: current.state_version + 1,
+        title: `Flow · ${detail.lifecycle}`,
       };
-      await refreshWorkspace(page);
-      // Refresh closes the mobile drawer after the click handler returns.
-      if (width === 390) await expect(page.locator(".rail")).toBeHidden();
-      await openWorkspaceActions(page);
+      // Reconnect refreshes the live list without closing the mobile drawer.
+      await page.evaluate(() => window.dispatchEvent(new Event("online")));
+      await expect(ui.railTabs(current.phase)).toHaveText(current.title!);
     }
 
+    // Freeze the short slide at creation so assertions don't race the compositor.
+    await page.locator(".rail-scroll").evaluate((rail) => {
+      new MutationObserver(() => {
+        for (const row of rail.querySelectorAll(".flow-tab"))
+          for (const animation of row.getAnimations()) animation.pause();
+      }).observe(rail, { childList: true, subtree: true });
+    });
+    const runningRow = ui.railTabs("running");
+    const reviewRow = ui.railTabs("review");
+    const start = (await runningRow.boundingBox())!.y;
     await update({ lifecycle: "finalizing" });
     await expect(running).toHaveCSS("animation-name", "spin-die");
     await update({ phase: "review", lifecycle: "review" });
+    const inboxRow = page.locator(".rail-inbox .flow-tab");
+    expect(await inboxRow.evaluate((row) => row.getAnimations().length)).toBe(
+      0,
+    );
+    function slidePath(tab: typeof runningRow) {
+      return tab.evaluate((row) => {
+        const [slide] = row.getAnimations();
+        slide.currentTime = 0;
+        const from = row.getBoundingClientRect().top;
+        slide.finish();
+        return { from, to: row.getBoundingClientRect().top };
+      });
+    }
+    const path = await slidePath(reviewRow);
+    expect(path.from).toBeCloseTo(start);
+    expect(path.to).toBeGreaterThan(start);
     for (const die of [
       ui.railTabs("review").locator(".status-die"),
       page.locator(".rail-inbox .status-die"),
@@ -597,8 +623,15 @@ for (const width of [1440, 390]) {
     await update({ phase: "running", lifecycle: "running" });
     await expect(running).toHaveCSS("animation-name", "spin-die");
     await expect(faces.first()).toHaveCSS("border-color", blue);
+    const back = await slidePath(runningRow);
+    expect(back.from).toBeCloseTo(path.to);
+    expect(back.to).toBeCloseTo(start);
     await page.emulateMedia({ reducedMotion: "reduce" });
     await expect(running).toHaveCSS("animation-name", "none");
+    await update({ phase: "review", lifecycle: "review" });
+    expect(await reviewRow.evaluate((row) => row.getAnimations().length)).toBe(
+      0,
+    );
   });
 }
 

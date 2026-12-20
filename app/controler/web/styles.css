@@ -1092,12 +1092,13 @@ svg {
   font-size: var(--text-meta);
 }
 .flow-tab {
+  position: relative;
   border: 0;
   display: flex;
   width: 100%;
   gap: 10px;
   align-items: center;
-  background: transparent;
+  background: var(--surface);
   padding: 11px 20px;
   border-radius: 0;
   text-align: left;

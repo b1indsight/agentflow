@@ -1,5 +1,6 @@
 import {
   Component,
+  createRef,
   lazy,
   Suspense,
   type CSSProperties,
@@ -553,7 +554,7 @@ function Detail({
             {collapsed ? <PanelLeftOpen /> : <PanelLeftClose />}
           </button>
         </div>
-        <nav className="rail-scroll" data-scroll-root>
+        <SidebarList columns={columns}>
           {sidebarGroups.map(({ key, label, members }) => {
             const group = members.flatMap(([p]) => columns[p].items);
             const inbox = key === "inbox";
@@ -579,6 +580,7 @@ function Detail({
                 >
                   {(i) => (
                     <button
+                      data-slide-id={inbox ? undefined : group[i].id}
                       className={`flow-tab phase-${group[i].phase}${group[i].id === id ? " active" : ""}`}
                       aria-current={group[i].id === id ? "page" : undefined}
                       onClick={() => {
@@ -646,7 +648,7 @@ function Detail({
               </SavedDetails>
             );
           })}
-        </nav>
+        </SidebarList>
       </ResizableRail>
       <button
         className="mobile-shade"
@@ -668,6 +670,78 @@ function Detail({
       />
     </div>
   );
+}
+
+type SidebarListProps = {
+  columns: Record<Phase, Column>;
+  children: ReactNode;
+};
+
+type VisibleRows = Map<
+  string,
+  { row: HTMLElement; group: Element; top: number }
+>;
+
+/** Read both layouts around the React commit, before the browser paints the new group. */
+class SidebarList extends Component<SidebarListProps, {}, VisibleRows | null> {
+  private root = createRef<HTMLElement>();
+
+  private visibleRows(): VisibleRows {
+    const rows: VisibleRows = new Map();
+    const root = this.root.current!;
+    const viewport = root.getBoundingClientRect();
+    if (!viewport.height) return rows;
+    for (const group of root.querySelectorAll(".rail-group[open]")) {
+      for (const row of group.querySelectorAll<HTMLElement>(
+        "[data-slide-id]",
+      )) {
+        const rect = row.getBoundingClientRect();
+        if (
+          rect.height &&
+          rect.top >= viewport.top &&
+          rect.bottom <= viewport.bottom
+        )
+          rows.set(row.dataset.slideId!, { row, group, top: rect.top });
+      }
+    }
+    return rows;
+  }
+
+  getSnapshotBeforeUpdate(previous: SidebarListProps) {
+    if (
+      previous.columns === this.props.columns ||
+      matchMedia("(prefers-reduced-motion: reduce)").matches
+    )
+      return null;
+    return this.visibleRows();
+  }
+
+  componentDidUpdate(
+    _props: SidebarListProps,
+    _state: {},
+    before?: VisibleRows | null,
+  ) {
+    if (!before?.size) return;
+    for (const [id, { row, group, top }] of this.visibleRows()) {
+      const from = before.get(id);
+      if (!from || from.group === group || from.top === top) continue;
+      row.animate(
+        {
+          transform: [`translateY(${from.top - top}px)`, "translateY(0)"],
+          zIndex: [1, 1],
+        },
+        { duration: 240, easing: "ease-out" },
+      );
+    }
+  }
+
+  render() {
+    return (
+      <nav ref={this.root} className="rail-scroll" data-scroll-root>
+        {this.props.children}
+      </nav>
+    );
+  }
 }
 
 function DetailPanel({
