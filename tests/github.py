@@ -366,6 +366,18 @@ def graphql_thread(
     }
 
 
+def thread_node(thread="T1", number=1, *, following=None):
+    comment = graphql_comment(
+        str(2**33 + number), updated_at="2026-09-09T00:00:00Z", oid="a" * 40,
+    )
+    comment["id"] = f"C{number}"
+    return graphql_thread(thread, [comment], following, resolved=True)
+
+
+def thread_page(*threads, following=None):
+    return {"repository": {"pullRequest": {"reviewThreads": graphql_connection(threads, following)}}}
+
+
 def graphql_router(
     *routes: tuple[str | Callable[[str, dict[str, Any]], bool], Any],
     default: Any = None,

@@ -13,6 +13,7 @@ from app.contracts.conversation import HistoryItem
 from app.contracts.protocol.common import (
     ExecutionIdentity,
     ProtocolModel,
+    ToolCall,
     ToolResult,
     _ExecutionCall,
     call_header,
@@ -20,6 +21,7 @@ from app.contracts.protocol.common import (
 from app.domain.branches import validate_base_branch
 from app.domain.delivery_models import DeliveryReceipt
 from app.domain.models import VcsKind
+from app.domain.vcs import CommitSha
 
 
 class FlowToolArguments(ExecutionIdentity):
@@ -101,6 +103,35 @@ type FlowCommandOutcome = int | list[HistoryItem]
 type FlowCommand = CreateFlow | SendCodingCommand | ForkFlow
 
 
+FLOW_COMMANDS: dict[str, tuple[type[FlowCommand], str]] = {
+    "create_flow": (CreateFlow, "Create a Flow with an optional base branch and coding model. Returns flow_id."),
+    "fork_flow": (
+        ForkFlow,
+        (
+            "Summarize requirements and start an independent Flow on the original base branch. "
+            "Use the recorded starting commit when available. "
+            "Only the source Flow's current Attempt is available. Defaults to its latest message. "
+            "Use through for an inclusive literal excerpt. If ambiguous, ask the user "
+            "to choose, then replace through with through_item_id. A unique selection waits for creation and returns flow_id."
+        ),
+    ),
+    "send_coding_command": (
+        SendCodingCommand,
+        "Queue a coding instruction by Flow ID, including across repositories and installations. Returns flow_id.",
+    ),
+}
+
+
+def flow_tool_names(*, allow_open_pr: bool = True, allow_commands: bool = True) -> list[str]:
+    """List the MCP capabilities shared by the coding client and assignment server."""
+    names = ["request_user_input"]
+    if allow_open_pr:
+        names.extend(("open_pr", "search_flows"))
+    if allow_commands:
+        names.extend(("read_flow_history", "get_flow_info", "merge_pr", *FLOW_COMMANDS))
+    return names
+
+
 class CreateFlowCall(_ExecutionCall):
     method: Literal["flow.create_flow"]
     arguments: ExecutionIdentity
@@ -114,6 +145,7 @@ class SendCodingCommandCall(_ExecutionCall):
 
 
 type FlowCommandCall = CreateFlowCall | SendCodingCommandCall | ForkFlowCall
+type FlowCall = FlowCommandCall | FlowSearchCall | FlowHistoryCall | FlowInfoCall | MergeCall
 
 
 class FlowCommandResult(ToolResult):
@@ -131,6 +163,50 @@ class FlowCommandResult(ToolResult):
         if self.candidates is not None and self.method != "flow.fork_flow":
             raise ValueError("only fork can return conversation matches")
         return self
+
+
+class FlowHistoryQuery(ProtocolModel):
+    flow_id: int = Field(strict=True, gt=0, le=2**63 - 1)
+    limit: int = Field(default=20, strict=True, ge=1, le=100)
+    cursor: str | None = Field(default=None, min_length=1, max_length=128)
+
+
+class FlowHistoryCall(ToolCall):
+    """Separately scheduled read. The service fences the caller before and after worker I/O."""
+
+    method: Literal["flow.read_flow_history"]
+    arguments: ExecutionIdentity
+    query: FlowHistoryQuery
+
+
+class HistoryMessage(ProtocolModel):
+    kind: Literal["message"] = "message"
+    role: Literal["user", "assistant"]
+    text: str
+    truncated: bool
+
+
+class ToolStatus(ProtocolModel):
+    kind: Literal["tool"] = "tool"
+    ref: str
+    status: Literal["not_complete", "completed"]
+
+
+class FlowHistoryPage(ProtocolModel):
+    status: Literal["ok", "no_updates", "no_session", "worker_unavailable", "history_unavailable"]
+    attempt_id: int
+    items: list[HistoryMessage | ToolStatus] = Field(default_factory=list, max_length=100)
+    older_cursor: str | None = None
+    next_cursor: str | None = None
+    has_more: bool = False
+
+
+class FlowHistoryResult(ToolResult):
+    _outcome_spec = ("page", "error", "flow history requires exactly one outcome")
+
+    method: Literal["flow.read_flow_history"]
+    page: FlowHistoryPage | None = None
+    error: str | None = None
 
 
 class FlowSearchQuery(ProtocolModel):
@@ -166,6 +242,38 @@ class FlowSearchResult(ToolResult):
 
     method: Literal["flow.search_flows"]
     page: FlowSearchPage | None = None
+    error: str | None = None
+
+
+class GetFlowInfo(ProtocolModel):
+    flow_id: int = Field(strict=True, gt=0, le=2**63 - 1)
+
+
+class FlowInfoCall(_ExecutionCall):
+    method: Literal["flow.get_flow_info"]
+    arguments: ExecutionIdentity
+    query: GetFlowInfo
+
+
+class FlowInfo(ProtocolModel):
+    """The caller's current ability to merge this Flow's PR, never a grant."""
+    flow_id: int
+    repo: str
+    branch: str | None
+    base_branch: str | None
+    pr_number: int | None
+    head_sha: CommitSha | None = None
+    base_sha: CommitSha | None = None
+    checks: str | None = None
+    can_merge: bool = False
+    reason: str | None = None
+
+
+class FlowInfoResult(ToolResult):
+    _outcome_spec = ("info", "error", "flow lookup requires exactly one outcome")
+
+    method: Literal["flow.get_flow_info"]
+    info: FlowInfo | None = None
     error: str | None = None
 
 
@@ -207,3 +315,36 @@ class FlowToolResponse(ToolResult):
         if self.retry_after is not None and not self.retryable:
             raise ValueError("Flow tool retry_after requires a retryable error")
         return self
+
+
+class MergePR(ProtocolModel):
+    pr_number: int = Field(strict=True, gt=0, le=2**31-1)
+    expected_head_sha: CommitSha
+
+
+class MergeCall(_ExecutionCall):
+    method: Literal["flow.merge_pr"]
+    arguments: ExecutionIdentity
+    query: MergePR
+
+
+type MergeState = Literal["merged", "already_merged", "unknown", "stale", "blocked"]
+
+
+class MergeOutcome(ProtocolModel):
+    state: MergeState
+    pr_number: int
+    base_ref: str
+    observed_base_ref: str | None = None
+    base_sha: CommitSha | None
+    head_sha: CommitSha
+    merge_sha: str | None = None
+    target_sha: str | None = None
+    reason: str | None = None
+
+
+class MergeResult(ToolResult):
+    _outcome_spec = ("result", "error", "merge tool requires exactly one outcome")
+    method: Literal["flow.merge_pr"]
+    result: MergeOutcome | None = None
+    error: str | None = None

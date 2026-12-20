@@ -397,12 +397,14 @@ export function createFailure(error: unknown): {
 export function subscribeFlowEvents({
   openFlowId,
   refreshList,
+  invalidateList,
   refreshDetail,
   onUsage,
   applyStatus,
 }: {
   openFlowId: () => number | null;
   refreshList: () => void;
+  invalidateList: (unknownId?: number) => void;
   refreshDetail: () => void;
   onUsage: (usage: UsageSnapshot) => void;
   applyStatus: (id: number, status: FlowStatus) => void;
@@ -461,12 +463,14 @@ export function subscribeFlowEvents({
       flow_id: number;
       payload: { status?: FlowStatus | null };
     } = JSON.parse(event.data);
+    invalidateList(flow_id);
     if (payload.status) applyStatus(flow_id, payload.status);
   };
   events.addEventListener("flow.status.v1", changed);
   events.addEventListener("flow.job.finished.v2", changed);
   events.addEventListener("flow.detail.v1", (event: MessageEvent<string>) => {
     const { flow_id }: { flow_id: number } = JSON.parse(event.data);
+    invalidateList();
     if (flow_id === openFlowId()) refreshDetail();
   });
   return events;

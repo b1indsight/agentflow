@@ -95,13 +95,17 @@ async def test_previous_diff_excludes_earlier_commits_and_reads_live_edits(tmp_p
     _git("commit", "-m", "latest edit", cwd=repo)
     if backend == "jj":
         await _jj("git", "init", "--colocate", cwd=repo, env={"PATH": os.environ["PATH"]})
+    latest = _git("rev-parse", "HEAD", cwd=repo)
+    _, patch = await workspace_diff(repo, latest, previous=True)
+    assert not patch
+
     _, patch = await workspace_diff(repo, base, previous=True)
     assert b"+latest" in patch and b"+earlier" not in patch
     (repo / "live").write_text("live\n")
     _, patch = await workspace_diff(repo, base, previous=True)
-    assert b"+live" in patch and b"+earlier" not in patch
+    assert b"+live" in patch and b"+latest" not in patch and b"+earlier" not in patch
     _, patch = await workspace_diff(repo, base)
-    assert b"+live" in patch and b"+earlier" in patch
+    assert b"+live" in patch and b"+latest" in patch and b"+earlier" in patch
 
 
 async def acquire(

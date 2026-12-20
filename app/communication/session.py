@@ -29,6 +29,8 @@ _MAX_ITEMS = 32
 _MAX_ACKS = 32
 _MAX_BYTES = 16 * 1024 * 1024
 
+type WriteGuard = Callable[[], bool | Awaitable[bool]]
+
 
 class Transport(Protocol):
     async def send_text(self, data: str) -> None: ...
@@ -369,14 +371,14 @@ class Session[Incoming: Message, Outgoing: Message]:
         self: Session[Incoming, ServerMessageUnion],
         item: ServerPayload,
         *,
-        is_current: Callable[[], bool] | None = None,
+        is_current: WriteGuard | None = None,
     ) -> bool:
         """Send one server call or reply on this connection, preserving the write-time guard."""
         message = ServerMessage(**message_header(self.epoch), control=None, payload=[item])
         return await self.send(message, is_current=is_current)
 
     async def send(
-        self, message: Outgoing, *following: Outgoing, is_current: Callable[[], bool] | None = None
+        self, message: Outgoing, *following: Outgoing, is_current: WriteGuard | None = None
     ) -> bool:
         """Write consecutive envelopes under one lock, or return False if the guard declined.
 
@@ -411,13 +413,17 @@ class Session[Incoming: Message, Outgoing: Message]:
                 self._write = None
 
     async def _write_messages(
-        self, messages: tuple[Outgoing, ...], is_current: Callable[[], bool] | None
+        self, messages: tuple[Outgoing, ...], is_current: WriteGuard | None
     ) -> bool:
         if self._closed:
             raise SessionClosed("session closed")
-        # No await between this check and transport entry: covers lock AND task scheduling.
-        if is_current is not None and not is_current():
-            return False
+        # No await between the guard's final decision and transport entry.
+        if is_current is not None:
+            current = is_current()
+            if not isinstance(current, bool):
+                current = await current
+            if not current:
+                return False
         for message in messages:
             if self._closed:
                 raise SessionClosed("session closed during write")

@@ -49,80 +49,101 @@
   </style>
 </head>
 <body><main>
-  <header><div class="label">AGENTFLOW / 系统架构</div>
-    <h1>一次交付如何完成</h1>
-    <p>从打上 flow 标签的 Issue 或控制台任务开始：控制端记下要做的事，工作端修改代码，GitHub 保存推送的提交和 PR。</p>
+  <header>
+    <div class="label">AGENTFLOW / 系统架构</div>
+    <h1>代码推送了，为什么还看不到 PR？</h1>
+    <p>以 CSV 新增可选的 UTC 日期列为例。先看三端各自保存什么，再沿着一次交付核对进度。</p>
   </header>
   <figure>
-    <figcaption>图 01　控制端连接两侧；业务记录与工作目录分别保存</figcaption>
+    <figcaption>01　从需求到代码，三端各有一份记录</figcaption>
     <div class="route">
-      <section class="node"><span class="label">外部仓库</span><h2>GitHub</h2>
-        <p>接收提交、展示 PR。评审者留下反馈，并决定是否合并。</p>
-        <p class="storage">远端事实：分支指向、PR 是否关闭或合并、评审线程。</p>
+      <section class="node">
+        <div class="label">GITHUB</div><h2>需求与评审</h2>
+        <p>Issue 说明默认应保留旧列。评审者在 PR 上检查跨午夜样例。</p>
+        <p class="storage">核对分支、提交 SHA、PR 和评论版本。</p>
       </section>
-      <div class="edge">事件通知<br>API 读写</div>
-      <section class="node control"><span class="label">调度与交付</span><h2>控制端 · serve</h2>
-        <p>处理 webhook 和控制台请求，安排 Job，核验结果，调用 GitHub App 接口。</p>
-        <p class="storage"><strong>↕ PostgreSQL</strong><br>保存 Flow 状态、Attempt 交付记录、任务租约、结果和待执行的外部操作。</p>
+      <div class="edge">Webhook / API</div>
+      <section class="node control">
+        <div class="label">CONTROLLER</div><h2>控制端安排工作</h2>
+        <p>接受 Issue 或控制台任务，分配工作区，核验交付，判断反馈是否需要修订。</p>
+        <p class="storage">PostgreSQL 保存 Flow、每次开工的 Attempt、各项 Job 和交付记录。</p>
       </section>
-      <div class="edge">任务与授权<br>心跳与结果</div>
-      <section class="node worker"><span class="label">代码执行</span><h2>工作端 · worker</h2>
-        <p>主动连接控制端，经认证的 WebSocket 领任务，在绑定目录运行 Codex 或 Amp。</p>
-        <p class="storage"><strong>↕ 本地磁盘</strong><br>保留工作区、会话和执行日志，重连时据此核对执行进度。</p>
+      <div class="edge">WebSocket</div>
+      <section class="node worker">
+        <div class="label">WORKER</div><h2>工作端执行</h2>
+        <p>准备仓库，修改导出逻辑，运行测试，提交并推送分支。</p>
+        <p class="storage">本地保留工作区、会话日志和等待确认的执行结果。</p>
       </section>
     </div>
-    <p class="git"><strong>独立的 Git 数据流：</strong>工作端使用限定仓库的授权向 GitHub 推送分支；控制端核对远端提交，再处理 PR。</p>
+    <p class="git"><strong>提交走另一条路径</strong>　Worker 通过 Git 直接推送到远端仓库。控制端通过 GitHub API 核对分支并处理 PR。</p>
   </figure>
-  <div class="notes">
-    <section><span class="label">01 / 交付边界</span><h2>分支已推送，PR 就开好了吗？</h2>
-      <ol><li>Flow 是持续跟踪的任务。一次开工称为 Attempt；其下可以有多个执行步骤（Job）。</li>
-        <li>首轮调用 <code>flow.open_pr</code> 时，控制端先核对分支并保存交付意图。收到匹配的执行结果后，才创建或认领 PR。</li>
-        <li>评审修订沿用这一轮的分支和 PR。控制端用 webhook 和主动查询核对已追踪 PR；归档后重新开工会产生新的 Attempt。</li></ol>
-    </section>
-    <section><span class="label">02 / 恢复边界</span><h2>工作端断线，谁能接着跑？</h2>
-      <ul><li>同一身份的工作端重连，核对任务凭据与原工作区；结果若已生成，可以重送，控制端按持久记录继续处理。</li>
-        <li>能证明没有启动、没有待确认停止的任务，租约过期后才可重新排队。可能已执行但无法确认的任务过了恢复期限会被阻塞。</li>
-        <li>断线、归档或结果入库本身都不能证明旧进程已经停止。回收旧执行并确认清理后，工作区才可安全复用。</li></ul>
-    </section>
-  </div>
   <figure>
-    <figcaption>图 02　沿一次编码结果，读懂跨进程的三个确认点</figcaption>
+    <figcaption>02　按交付顺序查证</figcaption>
     <ol>
-      <li><strong>工作端先保留自己的答卷。</strong> <a href="../../app/worker/state/execution.py#L194-L219">ExecutionState.complete</a> 接收执行结果或异常，写成本次分配的最终记录。连接断开时可以重送这份记录；此刻数据库可能还不知道编码已结束。</li>
-      <li><strong>控制端确认收到的是同一次执行。</strong> <a href="../../app/controler/workers/callbacks.py#L547-L573">ServerCallbacks.on_result</a> 核对回复编号、工作端和分配凭据，交由 <a href="../../app/persistence/assignments.py#L429-L482">record_assignment_result</a> 保存。重送相同内容可以继续处理，同一分配的矛盾结果不能覆盖旧记录。</li>
-      <li><strong>工作流按已保存的证据交付。</strong> <a href="../../app/controler/workflow/results.py#L112-L133">ResultApplication.apply</a> 接收 Job ID，核验并应用结果。远端操作还需确认时，由恢复循环继续处理这个 Job；完成后返回数据库里的工作状态，不再调用一次编码后端。</li>
+      <li>在控制台打开 Flow，确认任务要求和当前 Attempt。</li>
+      <li>按 Job 找到执行的 Worker。查看测试结果，确认关闭选项时 CSV 保持原样。</li>
+      <li>比对工作端提交和远端分支 SHA，再检查开 PR 请求及其回执。</li>
+      <li>打开对应 PR，核对目标分支和最新提交。评审后若有修订，再对照新的 SHA。</li>
     </ol>
   </figure>
+  <figure>
+    <figcaption>03　同一次执行，断线发生在哪一步？</figcaption>
+    <div class="route">
+      <section class="node worker">
+        <div class="label">01 / WORKER</div><h3>保留终态</h3>
+        <p>Job 42 推送了提交 A。执行结束后，工作端把结果或异常写入本机记录。</p>
+        <p class="storage">此处断线，原 Worker 重连后补发同一份结果。</p>
+      </section>
+      <div class="edge">执行结果</div>
+      <section class="node control">
+        <div class="label">02 / CONTROLLER</div><h3>接收并核对分配</h3>
+        <p>用 Job、Worker 与分配令牌核对来源。相同结果可重放，矛盾结果不能覆盖已存记录。</p>
+        <p class="storage">此处重启，控制端从已保存的结果继续核验。</p>
+      </section>
+      <div class="edge">核对远端</div>
+      <section class="node">
+        <div class="label">03 / GITHUB</div><h3>确认交付</h3>
+        <p>对照开 PR 意图、目标分支与远端 SHA，确认创建或复用的是对应 PR。</p>
+        <p class="storage">响应丢失时先查已有 PR，避免重复创建。</p>
+      </section>
+    </div>
+    <p class="git">沿源码追踪　<a href="../../app/worker/state/execution.py#L123">本地终态</a> →
+      <a href="../../app/controler/workers/callbacks.py#L436">回复关联</a> →
+      <a href="../../app/persistence/assignments.py#L490">结果入库</a> →
+      <a href="../../app/controler/workflow/results.py#L133">交付核验</a></p>
+  </figure>
+  <div class="notes">
+    <section><h3>从会话能知道什么？</h3><p>消息能解释代理做了什么。要判断任务是否完成，还要查控制端保存的结果。</p></section>
+    <section><h3>从 PR 能知道什么？</h3><p>PR 标明当前评审对象。旧提交上的检查通过，仍要复核新提交的检查结果。</p></section>
+  </div>
   <section class="casebook" aria-labelledby="casebook-title">
-    <span class="label">03 / 对照实例</span>
-    <h2 id="casebook-title">同一项需求，在三端分别能看到什么？</h2>
-    <p>假设你提交了「导出报表时支持按日期筛选」。任务编号是 42，首轮编码交给工作端 A。下面四个片段分别截取这次工作在不同条件下的一个时刻，编号和仓库内容都是示例。展开片段，可以看到应以哪一侧的记录为准，以及另一侧为什么可能暂时没有结果。</p>
-    <details open>
-      <summary>控制台已经返回任务编号，GitHub 上还没有 PR</summary>
-      <p><strong>先看控制端。</strong>浏览器向控制台提交任务，控制端重新核对 GitHub 安装和目标仓库，再让工作流服务登记 Flow、首次开工和编码作业。这些记录在同一笔数据库事务里提交。此时页面可以展示任务；即使工作端 A 正在忙，用户也不需要重复创建它。</p>
-      <pre aria-label="任务详情的示例字段"><code>GET /api/flows/42
-id: 42          lifecycle: queued
-pr_number: null</code></pre>
-      <p>这里只摘取详情响应的三个字段，并非完整的 JSON。编号指向可以继续查询的业务记录；排队表示控制端仍在安排工作。创建任务与打开 PR 发生在不同阶段，因此没有 PR 编号不能说明创建失败。若要知道 A 是否已经领到作业，应查看这个 Flow 的 Job 记录。</p>
+    <h2 id="casebook-title">进度停在哪里？</h2>
+    <details><summary>发出了需求，会话还空着</summary>
+      <p>先看是否正在等待目录、准备分支或选择技能。编码会话建立后，按<a href="../feature-walkthroughs/conversation.md">会话走查</a>区分空页和历史缺口。</p>
     </details>
-    <details>
-      <summary>工作端已经推送提交，评审者在哪里找 PR？</summary>
-      <p><strong>先区分 Git 推送和 PR 创建。</strong>工作端在已绑定目录里运行编码工具，修改和测试通过后可以把版本推到目标分支。GitHub 此时已经能展示分支差异；评审者通常需要的却是带标题、说明和讨论记录的 PR。这是后来由控制端负责的另一项操作。</p>
-      <p>首轮编码工具向控制端提出 <code>flow.open_pr</code> 请求时，工作流先核对推送的分支并保存交付意图。工作端随后交回与这次意图相符的执行结果，控制端核验后才向 GitHub 创建或认领 PR。若创建请求已经送达但应答丢失，直接重发可能产生重复的远端操作。控制端要先按仓库和分支核对远端状态，不能凭本机进程已经退出就向用户报告成功。</p>
-      <p><strong>读者可以这样核对：</strong>从任务详情里的交付链接打开当前 Attempt 对应的 PR；若只能看到分支，先确认结果是否已由控制端接收。手动新建一张同名 PR 会改变核对现场，不能作为排查的第一步。</p>
+    <details><summary>远端有提交，开 PR 的回复却丢了</summary>
+      <p>用仓库和分支查已有 PR，核对当前提交和控制端的工具回执，再决定是否重试。参见<a href="../feature-walkthroughs/recovery.md">断线恢复</a>。</p>
     </details>
-    <details>
-      <summary>控制端重启，工作端 A 上的编码进程还在运行</summary>
-      <p><strong>先保留原执行现场。</strong>WebSocket 断开只切断了两台机器的消息传输。本机工作区仍可能有未提交的修改，编码进程也可能正等一个工具回复。新的控制端能从数据库读出原 Job 的分配，但不能从一条离线状态推断进程已经停止。</p>
-      <p>原工作端重连后会报告自己保留的执行记录。控制端核对 Job、工作端身份和分配凭据；若原执行还活着，就让它接回通信。若原执行已经结束并留下最终结果，就让它补传结果。另一个工作端 B 即便能克隆同一仓库，也没有 A 的分配凭据和本地记录。让 B 重新编码既可能覆盖未交付的工作，也不能解释 A 稍后交回的结果。</p>
-      <p>对照图 02：如果断点位于第一与第二个确认点之间，A 应补传本机保存的结果；若数据库早已收妥结果，控制端可以继续核验交付。两条恢复路径处理的都是原 Job。<a href="../../tests/test_controller_update_boundary.py#L38-L96">控制端替换测试</a>让连接在编码期间真实断开，再检查同一个编码调用最终只交付一张 PR。</p>
+    <details><summary>控制端重启了，能让另一台 Worker 立刻接手吗？</summary>
+      <p>先查原分配。租约过期且没有派发授权、启动记录和待确认的停止请求时，可以重新排队。若已经授权，原进程仍可能在写文件。恢复期限到达后仍不能确认，就保留归属并报告阻塞。</p>
+      <p>让原 Worker 带上本地记录重新连接。即使另一台机器也能克隆仓库，它仍缺少原目录里的未提交修改和执行记录。参见<a href="../plan/remove-unused-recovery-deadlines.md">恢复示例</a>与<a href="../../tests/test_remote_e2e.py#L845">控制端替换测试</a>。</p>
     </details>
-    <details>
-      <summary>已经进入 review，为什么任务仍在等我回答？</summary>
-      <p><strong>看交付状态和问题正文。</strong>编码工具可能已经理解了「按日期筛选」，但无法自行决定以用户时区还是 UTC 划分一天。这时可以请求人工输入。控制端记下问题，保留 Flow 及本次开工的归属，供用户回到详情里回答。进入需要评审或人工参与的阶段，并不要求仓库里已经有一张 PR。</p>
-      <p>假设你回答「全部使用 UTC，以跨午夜的一条记录做测试」。控制端可以先把这句话保存下来。页面显示消息已记录，说明网络请求成功传到了控制端；原工作端是否已经收到、编码工具是否采用要求、GitHub 是否已经出现新的测试，分别要从后续的作业、会话和提交核对。只见到第一项时，重复发送同一句话不能证明后面三项已经完成。</p>
-      <p>如果后来要追查「哪一次开工回答了这个问题」，使用 Flow 编号查整项工作，再对照当前 Attempt 与 PR。重新开工会保留同一个 Flow 的历史，但产生新的一次执行归属。旧 PR 上已有的答复有助于理解背景，不能替代新一轮交付记录。</p>
+    <details><summary>页面显示 review，为什么还没有 PR？</summary>
+      <p>查看本轮 Attempt 是否在等人补充要求。代理可能需要先确认日期按什么时区计算。回复「使用 UTC」后，先检查输入记录，再核对续聊作业是否已激活。只有提交与 PR 都已确认，才进入代码评审。</p>
+      <p><a href="simplified-architecture-table.md">跟踪 Job 42</a>，查看怎样从一条网页留言走到工作区执行。</p>
+    </details>
+    <details><summary>评审说日期差了一天</summary>
+      <p>用带偏移量的时间重算。下例在当地已经是三月，导出的 UTC 日期仍在二月。</p>
+      <pre>2026-03-01 00:30 +08:00
+→ 2026-02-28 16:30 UTC
+→ export_date = 2026-02-28</pre>
+      <p>在<a href="../feature-walkthroughs/review.md">评审走查</a>中核对反馈、修订提交和测试。</p>
     </details>
   </section>
-  <footer><a href="../feature-walkthroughs/README.md">逐项功能走查</a><a href="../../app/controler/workflow/initial.py">首轮交付核验</a><a href="../../app/domain/recovery_policy.py">恢复判定源码</a><a href="roadmap.md">现状与演进边界</a></footer>
-</main></body></html>
+  <footer>
+    <a href="overview.md">架构总览</a><a href="components.md">组件与源码</a>
+    <a href="../feature-walkthroughs/first-delivery.md">首次交付</a>
+    <a href="https://github.com/b1indsight/agentflow/blob/870a9bf35d6f2f4883f3f31d0f88108d96477d3b/docs/architecture/diagram.html">历史图示源码</a>
+  </footer>
+</main></body>
+</html>

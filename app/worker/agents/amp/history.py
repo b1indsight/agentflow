@@ -161,6 +161,8 @@ class AmpTranscript:
 
     def query(self, query: HistoryQuery) -> HistoryPage:
         sid = query.session_id
+        if query.read_only and not self.root.exists():
+            return HistoryPage(session_id=sid, status="not_found")
         path = self.path(sid)
         with self.lock:
             state = self.active.get(sid) or self.load(path)
@@ -168,6 +170,8 @@ class AmpTranscript:
                 raise ConversationFailure("query_busy")
             if sid in self.active or (state.complete and state.matches(path)):
                 return self.page(query, path, state)
+            if query.read_only:
+                return HistoryPage(session_id=sid, status="not_found")
             if sid in self.repairing:
                 raise ConversationFailure("query_busy")
             self.repairing.add(sid)

@@ -430,7 +430,12 @@ export function WindowList({
       const clamped = anchor.scrollTop > max && root.scrollTop >= max - 0.5;
       const externalPosition =
         scrollMoved && (!clamped || Math.abs(rootTop - anchor.rootTop) > 0.5);
-      if (anchor.inputVersion !== before.inputVersion || externalPosition) {
+      // A disclosure keypress can shrink the list under the viewport. The
+      // browser already clamped scrollTop, so keep the pre-collapse anchor.
+      if (
+        externalPosition ||
+        (!clamped && anchor.inputVersion !== before.inputVersion)
+      ) {
         before.restoredKey = null;
         // Read the latest input against the previous layout, not a request-start scroll position.
         anchor = pickAnchor(before.geometry);

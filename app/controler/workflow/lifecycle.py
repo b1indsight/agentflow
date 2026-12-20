@@ -8,6 +8,7 @@ from app.contracts.protocol.execution import CodingResult, Succeeded
 from app.contracts.receipts import decode_result_inbox
 from app.contracts.result_models import ResultPending
 from app.controler.workflow.initial import initial_delivery_mismatch
+from app.controler.workflow.plans import observed_session_error
 from app.controler.workflow.revisions import (
     revision_mismatch,
 )
@@ -118,13 +119,38 @@ def pause_delivery(
     delivery: FlowDelivery, *, attempts: AttemptStore, assignments: AssignmentStore,
 ) -> None:
     """Runs under the Flow lock; leave running executors and the binding untouched."""
+    if _mark_closed(delivery, attempts):
+        assignments.retire_queued_work(
+            delivery.flow_id, reason="PR closed or baseline changed; queued work retired")
+
+
+def _mark_closed(delivery: FlowDelivery, attempts: AttemptStore) -> bool:
     if delivery.state in {DeliveryState.CLOSED, DeliveryState.MERGED}:
-        return
+        return False
     delivery.state = DeliveryState.CLOSED
     delivery.version += 1
     attempts.update_delivery(delivery)
-    assignments.retire_queued_work(
-        delivery.flow_id, reason="PR closed or baseline changed; queued work retired")
+    return True
+
+
+def finalize_flow(
+    tx: Database, flow: Flow, reason: ArchiveReason, *, summary: str | None = None,
+    merged: FlowDelivery | None = None, retirement_reason: str = "Flow cancelled",
+) -> Flow:
+    """Under the Flow lock, persist intent before retiring even undispatched assignments."""
+    flows = FlowStore(tx)
+    if flow.archive_reason is None or merged is not None:
+        flow.archive_reason = reason
+        if merged is None:
+            flow.archive_summary = summary
+        flows.transition(flow, FlowEvent.FINALIZATION_REQUESTED)
+    StopStore(tx).request(flow.id)
+    AssignmentStore(tx).retire_queued_work(flow.id, reason=retirement_reason)
+    if merged is not None:
+        JobStore(tx).record_merge_notice(flow, merged)
+        flows.archive_attempt(flow, merged)
+        return flow
+    return flows.try_archive(flow.id) or flow
 
 
 def close_delivery(tx: Database, flow: Flow, delivery: FlowDelivery) -> Flow:
@@ -132,16 +158,11 @@ def close_delivery(tx: Database, flow: Flow, delivery: FlowDelivery) -> Flow:
     if (delivery.attempt_id != flow.current_attempt_id or flow.state is FlowState.ARCHIVED
             or delivery.state is DeliveryState.MERGED):
         return flow
-    assignments = AssignmentStore(tx)
-    flows = FlowStore(tx)
-    pause_delivery(delivery, attempts=AttemptStore(tx), assignments=assignments)
-    if flow.archive_reason is None:
-        flow.archive_reason = ArchiveReason.ABANDONED
-        flow.archive_summary = "Current PR closed without merge"
-        flows.transition(flow, FlowEvent.FINALIZATION_REQUESTED)
-    StopStore(tx).request(flow.id)
-    assignments.retire_queued_work(flow.id)
-    return flows.try_archive(flow.id) or flow
+    _mark_closed(delivery, AttemptStore(tx))
+    return finalize_flow(
+        tx, flow, ArchiveReason.ABANDONED, summary="Current PR closed without merge",
+        retirement_reason="PR closed or baseline changed; queued work retired",
+    )
 
 
 async def prove_reopen(
@@ -177,6 +198,8 @@ async def prove_reopen(
         if not isinstance(message, Succeeded):
             return None, "old coding execution failed; repository requires manual reconciliation"
         result = message.result
+        if error := observed_session_error(job, message):
+            return None, error
         if isinstance(result, CodingResult) and not job.continues_pr:
             attempt = attempts.get_current_attempt(flow)
             call = tool_calls.for_delivery(job.id, result.delivery_receipt)
@@ -256,10 +279,6 @@ def record_merge(
     if delivery.attempt_id != flow.current_attempt_id or flow.state is FlowState.ARCHIVED:
         flows.observe_archived_merge(flow.id, delivery.attempt_id, merge, origin=origin)
         return False
-    flow.archive_reason = ArchiveReason.SUCCEEDED
-    flows.transition(flow, FlowEvent.FINALIZATION_REQUESTED)
-    StopStore(tx).request(flow.id)
-    AssignmentStore(tx).retire_queued_work(flow.id, reason="PR merged; queued work retired")
-    JobStore(tx).record_merge_notice(flow, delivery)
-    flows.archive_attempt(flow, delivery)
+    finalize_flow(tx, flow, ArchiveReason.SUCCEEDED, merged=delivery,
+                  retirement_reason="PR merged; queued work retired")
     return True

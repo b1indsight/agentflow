@@ -141,11 +141,8 @@ def stream(*, result=None, session=THREAD, tools=None, **overrides):
     ]).encode()
 
 
-@pytest.mark.parametrize("resume", [False, True])
-@pytest.mark.parametrize("model,effort", [
-    (None, None), ("anthropic/claude-opus-5-5", None), ("anthropic/claude-opus-5-5", "xhigh"),
-])
-async def test_amp_uses_current_capabilities_and_raw_caller_schema(monkeypatch, tmp_path, resume, model, effort):
+@pytest.mark.parametrize("resume", [False, True], ids=["start", "resume"])
+async def test_amp_uses_current_capabilities_and_raw_caller_schema(monkeypatch, tmp_path, resume):
     # Native workspace/user config and custom MCP credentials must survive every round.
     settings = tmp_path / ".amp" / "settings.jsonc"
     settings.parent.mkdir()
@@ -170,6 +167,8 @@ async def test_amp_uses_current_capabilities_and_raw_caller_schema(monkeypatch, 
         images=(PNG_IMAGE,),
     )
     directories = []
+    model = "anthropic/claude-opus-5-5"
+    effort = "xhigh"
 
     def github(capability, directory, source):
         directories.append(directory)
@@ -200,17 +199,9 @@ async def test_amp_uses_current_capabilities_and_raw_caller_schema(monkeypatch, 
             assert broker == {"url": "http://127.0.0.1:0/mcp"}
             assert "AGENTFLOW_MCP_TOKEN" not in env
         else:
-            if model is None:
-                assert args[args.index("--mode") + 1] == "low"
-                assert "--model" not in args
-            else:
-                # A concrete model must not compete with the old default --mode low.
-                assert args[args.index("--model") + 1] == model
-                assert "--mode" not in args
-            if effort is None:
-                assert "--effort" not in args
-            else:
-                assert args[args.index("--effort") + 1] == effort
+            assert args[args.index("--model") + 1] == model
+            assert "--mode" not in args
+            assert args[args.index("--effort") + 1] == effort
             assert broker["url"] == context.mcp_url
             assert broker["headers"]["Authorization"] == "Bearer ${AGENTFLOW_MCP_TOKEN}"
             assert env["AGENTFLOW_MCP_TOKEN"] == "broker-secret"
@@ -231,6 +222,22 @@ async def test_amp_uses_current_capabilities_and_raw_caller_schema(monkeypatch, 
     assert result.last_message == '{"caller_owned":"[REDACTED]"}'
     assert settings.read_text() == native_settings
     assert all(not directory.exists() for directory in directories)
+
+
+@pytest.mark.parametrize("model,expected", [
+    (None, {"--mode": "low"}),
+    ("anthropic/claude-opus-5-5", {"--model": "anthropic/claude-opus-5-5"}),
+])
+async def test_start_model_flags_without_effort(monkeypatch, tmp_path, model, expected):
+    async def execute(args, **kwargs):
+        flags = {arg: args[i + 1] for i, arg in enumerate(args) if arg in {"--mode", "--model", "--effort"}}
+        assert flags == expected
+        return AmpProcessResult(stream(), b"", 0)
+
+    monkeypatch.setattr(AmpCodingAgent, "run_process", staticmethod(execute))
+    agent = AmpCodingAgent(trusted_host=True)
+    result = await agent.start("task", tmp_path, model=model)
+    assert result.exit_code == 0 and result.model == model
 
 
 def _patch_run(monkeypatch, stdout=b"", stderr=b"", exit_code=0):
@@ -329,7 +336,7 @@ async def test_incomplete_or_failed_execution_never_succeeds(monkeypatch, tmp_pa
     assert result.exit_code != 0 and result.failure_detail
 
 
-async def test_unproven_missing_thread_does_not_trigger_replay(monkeypatch, tmp_path):
+async def test_missing_thread_failure_keeps_bounded_redacted_diagnostics(monkeypatch, tmp_path):
     # A single observed stderr spelling cannot establish all authentication/network cases.
     monkeypatch.setenv("AMP_API_KEY", "current-test-token")
     stderr = ("startup diagnostic\n" * 300
@@ -342,9 +349,24 @@ async def test_unproven_missing_thread_does_not_trigger_replay(monkeypatch, tmp_
     assert len(result.failure_detail) <= 4000
     assert "current-test-token" not in result.failure_detail
     assert "sgamp_old-client_ABC" not in result.failure_detail
+
+
+@pytest.fixture
+def forbid_amp_process(monkeypatch):
+    def unexpected_process(*args, **kwargs):
+        pytest.fail("Worker validation reached Amp process execution")
+
+    monkeypatch.setattr(AmpCodingAgent, "run_process", staticmethod(unexpected_process))
+
+
+async def test_resume_rejects_invalid_thread_ids(tmp_path, forbid_amp_process):
+    # Uppercasing a real thread ID changes its native identity even when it still looks like a UUID.
     for invalid_session in ("../thread", THREAD.upper(), THREAD[2:]):
         with pytest.raises(ValueError, match="Amp thread"):
             await AmpCodingAgent(trusted_host=True).resume(invalid_session, "task", cwd=tmp_path)
+
+
+async def test_start_requires_a_trusted_host(tmp_path, forbid_amp_process):
     with pytest.raises(RuntimeError, match="trusted-host"):
         await AmpCodingAgent().start("task", tmp_path)
 

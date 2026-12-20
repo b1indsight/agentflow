@@ -1,7 +1,6 @@
 """Select an inclusive conversation prefix and redact it before inference."""
 
 import re
-from collections import defaultdict, deque
 from xml.etree import ElementTree as ET
 
 from pydantic import ValidationError
@@ -9,6 +8,7 @@ from pydantic import ValidationError
 from app.contracts.conversation import ConversationContent, ConversationFailure, HistoryItem
 from app.contracts.protocol.tools import CreateFlow, ForkFlow
 from app.controler.workers.conversation import ConversationService
+from app.controler.workers.history import PendingTools
 from app.controler.workflow.inference import JobInference
 from app.domain.inference_models import (
     MAX_INPUT_BYTES,
@@ -28,14 +28,14 @@ async def select_history(
 ) -> str | list[HistoryItem]:
     """Resolve literal matches across pages without retaining tool data or later messages."""
     nodes: list[ET.Element] = []
-    pending: dict[str, deque[ET.Element]] = defaultdict(deque)
+    pending = PendingTools[ET.Element]()
     matched: list[ET.Element] = []
     candidates: list[HistoryItem] = []
     end = None
     size = 0
     async for item in service.iter_items(attempt_id):
-        kind = item.role if item.kind == "message" else item.kind
-        text = item.content.text if kind in ("user", "assistant") else ""
+        role = item.public_role
+        text = item.content.text if role else ""
         if command.through and (at := text.find(command.through)) >= 0:
             if len(candidates) == 100:
                 raise ForkRejected("too_many_matches: use a longer excerpt")
@@ -46,24 +46,24 @@ async def select_history(
             ))
         if command.through and end is not None:
             continue  # Only additional matches matter beyond the first hit.
-        if kind in ("user", "assistant"):
+        if role:
             if item.truncated:
                 raise ForkRejected("history_truncated")
             if re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]", text):
                 raise ForkRejected("history_unreadable")
             if text.strip():
                 size += len(text.encode())
-                node = ET.Element("message", role=kind)
+                node = ET.Element("message", role=role)
                 node.text = text
                 nodes.append(node)
-        elif kind == "tool_result" and item.call_id and pending.get(item.call_id):
-            matched.append(pending[item.call_id].popleft())
+        elif (completed := pending.finish(item)) is not None:
+            matched.append(completed)
         else:
+            kind = item.role if item.kind == "message" else item.kind
             node = ET.Element("masked", type=kind)
             if kind == "tool_call":
                 node.attrib.update(count="1", status="not_complete")
-                if item.call_id:
-                    pending[item.call_id].append(node)
+                pending.start(item, node)
             nodes.append(node)
         if size > MAX_INPUT_BYTES or len(nodes) > MAX_INPUT_BYTES:
             raise ForkRejected("history_limit")

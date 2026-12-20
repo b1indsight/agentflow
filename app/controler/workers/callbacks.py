@@ -31,6 +31,7 @@ from app.contracts.protocol.execution import (
     RecoveryRejected,
     RecoveryRejectedArguments,
     ResultAcceptance,
+    SessionStarted,
     Started,
     StopAccepted,
     StopExecution,
@@ -131,6 +132,7 @@ class ServerCallbacks:
 
     def bind(self, routes: Dispatcher[WorkerMessageUnion]) -> None:
         self.routes = routes
+        routes.register("server.session_started", SessionStarted, self.on_session_started)
         routes.register("server.execution_started", Started, self.on_started)
         routes.before_wait(self._claim_executions)
         self.provisioning = WorkspaceProvisioning(
@@ -356,7 +358,7 @@ class ServerCallbacks:
     def should_refresh_deadline(self, message: WorkerMessageUnion) -> bool:
         """Decide liveness for an authorized, current message before handling its payload."""
         return message.control is not None or any(
-            (item.execution() is not None and not isinstance(item, RenewPushCredential))
+            (item.execution() is not None and not isinstance(item, (RenewPushCredential, SessionStarted)))
             or (isinstance(item, InferenceResult) and self.inference_slot.matches_result(item))
             for item in message.payload
         )
@@ -408,6 +410,13 @@ class ServerCallbacks:
         for stop in self.stops.pending_for_worker(self.worker_id):
             if not self._awaiting_start(stop.job_id, stop.assignment_token):
                 await self._begin_stop(stop)
+
+    async def on_session_started(self, item: SessionStarted, message: WorkerMessageUnion) -> None:
+        args = item.arguments
+        if self.matches_current(args.job_id, args.assignment_token) and not self.is_stopping(args.job_id):
+            self.assignments.observe_session(
+                args.job_id, self.worker_id, args.assignment_token, self.epoch, args.session_id,
+            )
 
     async def on_started(self, item: Started, message: WorkerMessageUnion) -> None:
         job_id = item.arguments.job_id

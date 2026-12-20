@@ -1,4 +1,5 @@
 import {
+  Component,
   lazy,
   Suspense,
   type CSSProperties,
@@ -86,6 +87,23 @@ import { focusableControls } from "./focus";
 const diffTab = { id: "workspace-diff", name: "分支差异" };
 const WorkspaceDiffViewer = lazy(() => import("./WorkspaceDiffViewer"));
 const FileViewer = lazy(() => import("./FileViewer"));
+
+/** Keep a rejected lazy import or render error local to the open file tab. */
+class FileViewerBoundary extends Component<
+  { children: ReactNode; fallback: ReactNode },
+  { failed: boolean }
+> {
+  state = { failed: false };
+
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+
+  render() {
+    return this.state.failed ? this.props.fallback : this.props.children;
+  }
+}
+
 const recordedAgent = (agent: CodingAgent | null) =>
   agent ? agentLabels[agent] : "未记录";
 
@@ -116,13 +134,20 @@ function applyStatus(row: FlowSummary, status?: FlowStatus): FlowSummary {
 }
 
 type Column = {
+  extraPages: number;
   items: (FlowSummary & { paginated?: boolean })[];
   next: string | null;
   busy: boolean;
   error: string;
 };
 function blank(error = ""): Record<Phase, Column> {
-  const column = (): Column => ({ items: [], next: null, busy: !error, error });
+  const column = (): Column => ({
+    extraPages: 0,
+    items: [],
+    next: null,
+    busy: !error,
+    error,
+  });
   return {
     queued: column(),
     running: column(),
@@ -1507,11 +1532,19 @@ function DetailPanel({
                       />,
                     )
                   ) : (
-                    <FileViewer
-                      linkId={file.id}
-                      filename={file.name}
-                      target={target}
-                    />
+                    <FileViewerBoundary
+                      fallback={inPane(
+                        <p role="alert">
+                          文件查看器打开失败，请保存草稿后刷新页面重试。
+                        </p>,
+                      )}
+                    >
+                      <FileViewer
+                        linkId={file.id}
+                        filename={file.name}
+                        target={target}
+                      />
+                    </FileViewerBoundary>
                   )}
                 </Suspense>
               </section>
@@ -2024,7 +2057,9 @@ export default function App() {
     () => phases.flatMap(([phase]) => columns[phase].items),
     [columns],
   );
+  const lastBoardSync = useRef(0);
   const loadedIds = useRef(new Set<number>());
+  const backgroundRead = useRef<AbortController | null>(null);
   const boardRequests = useRef(new Map<Phase | undefined, AbortController>());
   // Events for unrelated IDs are only needed until all pending reads and
   // creations have revealed which rows belong to this board.
@@ -2070,16 +2105,23 @@ export default function App() {
     },
     [boardStarted],
   );
-  const load = (phase?: Phase) => {
+  const load = (phase?: Phase, background = false) => {
     const requests = boardRequests.current;
     const cursor = phase && pages[phase].next;
     if (phase) {
-      if (!cursor || requests.has(phase) || requests.has(undefined)) return;
+      if (!cursor || requests.has(phase)) return;
+      // A click on a visible cursor takes priority over a silent refresh.
+      const active = requests.get(undefined);
+      if (active) {
+        if (active !== backgroundRead.current) return;
+        active.abort();
+        requests.delete(undefined);
+      }
       setColumns((x) => ({
         ...x,
         [phase]: { ...x[phase], busy: true, error: "" },
       }));
-    } else {
+    } else if (!background) {
       requests.forEach((controller) => controller.abort());
       requests.clear();
       setUpdates(new Map());
@@ -2089,11 +2131,14 @@ export default function App() {
     }
     const c = new AbortController();
     requests.set(phase, c);
+    if (!phase) backgroundRead.current = background ? c : null;
+    // A stalled initial read or pagination must not block later reconciliation.
+    const signal = AbortSignal.any([c.signal, AbortSignal.timeout(30_000)]);
     void getFlows(
       { q: query, phase, cursor: cursor ?? undefined, limit: 50 },
-      c.signal,
+      signal,
     )
-      .then((page) => {
+      .then(async (page) => {
         if (c.signal.aborted) return;
         const { items } = page;
         if (!phase) {
@@ -2105,7 +2150,31 @@ export default function App() {
             if (group.items.length < page.counts[p])
               group.next = page.next_cursor;
           }
-          loadedIds.current = new Set(items.map((item) => item.id));
+          // Rebuild expanded phases against the new cursor before swapping snapshots.
+          const ids = new Set(items.map((item) => item.id));
+          if (background) {
+            await Promise.all(
+              phases.map(async ([p]) => {
+                const group = groups[p];
+                while (group.extraPages < pages[p].extraPages && group.next) {
+                  const extra = await getFlows(
+                    { q: query, phase: p, cursor: group.next, limit: 50 },
+                    signal,
+                  );
+                  for (const item of extra.items) {
+                    if (ids.has(item.id)) continue;
+                    ids.add(item.id);
+                    group.items.push({ ...item, paginated: true });
+                  }
+                  group.extraPages++;
+                  group.next = extra.next_cursor;
+                }
+              }),
+            );
+            if (signal.aborted) return;
+          }
+          lastBoardSync.current = Date.now();
+          loadedIds.current = ids;
           setFirstPageTail(page.next_cursor ? (items.at(-1)?.id ?? 0) : 0);
           setCounts(page.counts);
           setColumns(groups);
@@ -2128,6 +2197,7 @@ export default function App() {
               ...x[phase].items,
               ...additional.map((item) => ({ ...item, paginated: true })),
             ],
+            extraPages: x[phase].extraPages + 1,
             next: page.next_cursor,
             busy: false,
             error: "",
@@ -2135,7 +2205,7 @@ export default function App() {
         }));
       })
       .catch((e) => {
-        if (c.signal.aborted) return;
+        if (c.signal.aborted || background) return;
         setColumns((x) =>
           phase
             ? { ...x, [phase]: { ...x[phase], busy: false, error: e.message } }
@@ -2148,35 +2218,110 @@ export default function App() {
         discardUnmatchedStatuses();
       });
   };
+  const refreshBoard = useEffectEvent((ids: Set<number | undefined>) => {
+    // A pending page or creation can reveal a previously unknown ID during
+    // the batching window. Detail events and periodic reads remain unconditional.
+    for (const id of ids) {
+      if (
+        id === undefined ||
+        (!loadedIds.current.has(id) && !created.has(id))
+      ) {
+        load(undefined, true);
+        return;
+      }
+    }
+  });
   const openFlowId = useEffectEvent(() => current.id);
   useEffect(() => {
     if (!boardStarted) return;
-    const events = subscribeFlowEvents({
-      openFlowId,
-      refreshList: () => load(),
-      onUsage: setUsageSnapshot,
-      refreshDetail: () => setDetailRevision((revision) => revision + 1),
-      applyStatus: (id, status) => {
-        // Until a pending POST or page reveals its IDs, keep events for
-        // unknown rows too. All projections read the same latest status.
-        const track =
-          creating.current ||
-          boardRequests.current.size > 0 ||
-          loadedIds.current.has(id);
-        setLive((prior) => {
+    const invalidated = new Set<number | undefined>();
+    let pending: number | undefined;
+    const cancelPending = () => {
+      window.clearTimeout(pending);
+      pending = undefined;
+    };
+    // Use a fixed window so a continuous stream cannot postpone a refresh.
+    const schedule = () => {
+      if (pending !== undefined || document.hidden) return;
+      pending = window.setTimeout(syncList, 400);
+    };
+    const syncList = () => {
+      cancelPending();
+      if (document.hidden) return;
+      if (boardRequests.current.size || creating.current) return schedule();
+      refreshBoard(invalidated);
+      invalidated.clear();
+    };
+    let connectedAt = Date.now();
+    const reconcile = () => {
+      if (document.hidden) return;
+      // A fresh stream drops a stale replay cursor. Rate-limit retries even
+      // during a prolonged outage, and include time spent in a sleeping tab.
+      const now = Date.now();
+      if (
+        now - Math.max(connectedAt, lastBoardSync.current) >=
+        2 * 60 * 60_000
+      ) {
+        connectedAt = now;
+        events.close();
+        events = connect(true);
+      }
+      invalidated.add(undefined);
+      syncList();
+      if (openFlowId() !== null) setDetailRevision((value) => value + 1);
+    };
+    const timer = window.setInterval(reconcile, 60_000);
+    document.addEventListener("visibilitychange", reconcile);
+    window.addEventListener("online", reconcile);
+    const connect = (recovering = false) =>
+      subscribeFlowEvents({
+        openFlowId,
+        refreshList: () => {
+          invalidated.clear();
+          if (recovering) {
+            invalidated.add(undefined);
+            return syncList();
+          }
+          cancelPending();
+          load();
+        },
+        invalidateList: (id) => {
           if (
-            (!track && !prior.created.has(id)) ||
-            !supersedes(status, prior.statuses.get(id))
+            document.hidden ||
+            (id !== undefined && loadedIds.current.has(id))
           )
-            return prior;
-          return {
-            ...prior,
-            statuses: new Map(prior.statuses).set(id, status),
-          };
-        });
-      },
-    });
+            return;
+          invalidated.add(id);
+          schedule();
+        },
+        onUsage: setUsageSnapshot,
+        refreshDetail: () => setDetailRevision((revision) => revision + 1),
+        applyStatus: (id, status) => {
+          // Until a pending POST or page reveals its IDs, keep events for
+          // unknown rows too. All projections read the same latest status.
+          const track =
+            creating.current ||
+            boardRequests.current.size > 0 ||
+            loadedIds.current.has(id);
+          setLive((prior) => {
+            if (
+              (!track && !prior.created.has(id)) ||
+              !supersedes(status, prior.statuses.get(id))
+            )
+              return prior;
+            return {
+              ...prior,
+              statuses: new Map(prior.statuses).set(id, status),
+            };
+          });
+        },
+      });
+    let events = connect();
     return () => {
+      cancelPending();
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", reconcile);
+      window.removeEventListener("online", reconcile);
       events.close();
       boardRequests.current.forEach((controller) => controller.abort());
       boardRequests.current.clear();

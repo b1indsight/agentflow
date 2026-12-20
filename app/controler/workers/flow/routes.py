@@ -15,19 +15,28 @@ from app.contracts.protocol.tools import (
     FlowCommandCall,
     FlowCommandOutcome,
     FlowCommandResult,
+    FlowHistoryCall,
+    FlowHistoryResult,
+    FlowInfoCall,
+    FlowInfoResult,
     FlowSearchCall,
     FlowSearchResult,
     FlowToolErrorKind,
     FlowToolRequest,
     FlowToolResponse,
     ForkFlowCall,
+    MergeCall,
+    MergeResult,
     SendCodingCommandCall,
 )
 from app.controler.workers.conversation import ConversationService
 from app.controler.workers.credentials import PushCredentialRenewals
 from app.controler.workers.flow.fork_history import ForkRejected
+from app.controler.workers.flow.info import get_flow_info
+from app.controler.workers.flow.merges import MergeService
 from app.controler.workers.flow.service import FlowToolRejected, FlowToolService
 from app.domain.models import CodingBackend
+from app.github import GitHubError
 from app.persistence.jobs import JobStore
 
 
@@ -45,6 +54,7 @@ class ServerFlowCallbacks:
         matching_backends: Callable[[str], Awaitable[list[CodingBackend]]],
         renewals: PushCredentialRenewals,
         validate_active: Callable[[int, str], None],
+        matches_current: Callable[[int, str], bool],
         is_stopping: Callable[[int], bool],
     ) -> None:
         self.worker_id, self.session = worker_id, session
@@ -53,6 +63,7 @@ class ServerFlowCallbacks:
         self.matching_backends = matching_backends
         self.renewals = renewals
         self.validate_active, self.is_stopping = validate_active, is_stopping
+        self.matches_current = matches_current
 
     @property
     def epoch(self) -> str:
@@ -68,6 +79,9 @@ class ServerFlowCallbacks:
         routes.register("flow.fork_flow", ForkFlowCall, self.on_command)
         routes.register("flow.create_flow", CreateFlowCall, self.on_command)
         routes.register("flow.send_coding_command", SendCodingCommandCall, self.on_command)
+        routes.register("flow.get_flow_info", FlowInfoCall, self.on_flow_info)
+        routes.register("flow.merge_pr", MergeCall, self.on_merge)
+        routes.register("flow.read_flow_history", FlowHistoryCall, self.on_history)
         routes.register("flow.search_flows", FlowSearchCall, self.on_search)
 
     async def aclose(self) -> None:
@@ -105,6 +119,58 @@ class ServerFlowCallbacks:
         return await asyncio.to_thread(
             self.tools.send_coding_command, item, worker_id=self.worker_id, connection_epoch=self.epoch,
         )
+
+    async def on_flow_info(self, item: FlowInfoCall, message: WorkerMessageUnion) -> None:
+        self.validate_active(item.arguments.job_id, item.arguments.assignment_token)
+        header = result_header(item.message_id)
+        try:
+            if self.is_stopping(item.arguments.job_id):
+                raise FlowToolRejected(FlowToolErrorKind.STALE_ASSIGNMENT, "assignment stopping")
+            async with asyncio.timeout(30):
+                info = await get_flow_info(self.tools, item, self.worker_id, self.epoch)
+            result = FlowInfoResult(**header, method=item.method, info=info)
+        except (FlowToolRejected, GitHubError, TimeoutError) as exc:
+            result = FlowInfoResult(**header, method=item.method, error=str(exc) or "Flow lookup timed out")
+        await self.session.send_payload(
+            result, is_current=lambda: result.error is not None or not self.is_stopping(item.arguments.job_id),
+        )
+
+    async def on_merge(self, item: MergeCall, message: WorkerMessageUnion) -> None:
+        self.validate_active(item.arguments.job_id, item.arguments.assignment_token)
+        header = result_header(item.message_id)
+        try:
+            if self.is_stopping(item.arguments.job_id):
+                raise FlowToolRejected(FlowToolErrorKind.STALE_ASSIGNMENT, "assignment stopping")
+            async with asyncio.timeout(90):
+                reply = await MergeService(self.tools, item, self.worker_id, self.epoch, self.is_stopping).execute()
+            result = MergeResult(**header, method=item.method, result=reply)
+        except (FlowToolRejected, GitHubError, TimeoutError) as exc:
+            result = MergeResult(**header, method=item.method, error=str(exc) or "timeout: merge outcome unknown")
+        await self.session.send_payload(
+            result, is_current=lambda: result.error is not None or not self.is_stopping(item.arguments.job_id),
+        )
+
+    async def on_history(self, item: FlowHistoryCall, message: WorkerMessageUnion) -> None:
+        async def caller_active() -> bool:
+            args = item.arguments
+            if not await asyncio.to_thread(self.tools.history_caller_active, item, self.worker_id, self.epoch):
+                return False
+            return not self.is_stopping(args.job_id) and self.matches_current(args.job_id, args.assignment_token)
+
+        header = result_header(item.message_id)
+        try:
+            async with asyncio.timeout(35):
+                page = await self.tools.read_flow_history(item, self.conversations, self.worker_id, self.epoch)
+        except TimeoutError:
+            result = FlowHistoryResult(**header, method=item.method, error="query_timeout")
+        except (FlowToolRejected, ConversationFailure) as exc:
+            result = FlowHistoryResult(**header, method=item.method, error=str(exc))
+        else:
+            result = FlowHistoryResult(**header, method=item.method, page=page)
+            if await self.session.send_payload(result, is_current=caller_active):
+                return
+            result = FlowHistoryResult(**header, method=item.method, error="inactive coding assignment")
+        await self.session.send_payload(result)
 
     async def on_search(self, item: FlowSearchCall, message: WorkerMessageUnion) -> None:
         self.validate_active(item.arguments.job_id, item.arguments.assignment_token)

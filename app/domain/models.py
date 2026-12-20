@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
@@ -200,6 +201,9 @@ class FlowToolCall(BaseModel):
     updated_at: datetime = Field(default_factory=utcnow)
 
 
+WORKSPACE_KINDS = (JobKind.INITIAL, JobKind.ASK, JobKind.CODING)
+
+
 class Job(BaseModel):
     id: int
     flow_id: int | None
@@ -215,6 +219,7 @@ class Job(BaseModel):
     generation: int | None = None
     assignment_token: str | None = None
     started_at: datetime | None = None
+    observed_session_id: str | None = None
     dispatch_authorized_at: datetime | None = None
     lease_expires_at: datetime | None = None
     recovery_deadline: datetime | None = None
@@ -272,7 +277,7 @@ class Job(BaseModel):
 
     @property
     def uses_workspace(self) -> bool:
-        return self.kind in (JobKind.INITIAL, JobKind.ASK, JobKind.CODING)
+        return self.kind in WORKSPACE_KINDS
 
     @property
     def required_flow_id(self) -> int:
@@ -391,6 +396,7 @@ class CodingExecutionContext:
     images: tuple[str, ...] = ()
     skill_dirs: tuple[Path, ...] = ()
     keep_session: bool = True
+    on_session_started: Callable[[str], None] | None = None
 
 
 # ------------------------------------------------------------ 跨模型 JSON 契约（pydantic）

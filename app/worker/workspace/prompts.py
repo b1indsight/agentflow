@@ -21,6 +21,11 @@ from app.worker.workspace.vcs import VcsExecutionContext
 
 _INITIAL_START = "# VCS guidance\n"
 _TASK_SEPARATOR = "\n\n# Task\n"
+_COMPLETION_GUIDANCE = (
+    "Use one completion tool. For answers, investigation, or waiting for approval without delivery, "
+    "call flow.request_user_input even if no reply is needed. Returning input_request in JSON alone "
+    "does not pause the turn. For authorized delivery, call flow.open_pr after committing and pushing."
+)
 _DELIVERY_SCOPE = (
     "Follow the applicable repository instructions and tool descriptions. "
     "Delivery details do not authorize implementation or override approval requirements. "
@@ -28,7 +33,7 @@ _DELIVERY_SCOPE = (
     "Only deliver repository changes when the current phase calls for them. "
     "Otherwise, finish the turn without a commit, push or PR.\n"
     "Before delivering repository changes, ensure all applicable tests and lint checks pass.\n"
-    "Use one completion tool. Do not use GitHub API/CLI to open a PR or post comments.\n"
+    f"{_COMPLETION_GUIDANCE} Do not use GitHub API/CLI to open a PR or post comments.\n"
 )
 
 
@@ -47,7 +52,7 @@ def build_resume_prompt(instruction: str, branch: str) -> str:
     return render_turn_message(
         "Continue in this session. Preserve existing work. For delivery, reuse the branch "
         f"or bookmark `{branch}` if this attempt already created it. If it does not exist, "
-        "create it from the current checkout.",
+        f"create it from the current checkout. {_COMPLETION_GUIDANCE}",
         instruction,
     )
 
@@ -63,7 +68,8 @@ def build_initial_correction_prompt(
         if delivery is not None else
         "No successful flow.open_pr receipt was received. Inspect earlier tool results and verify "
         "any uncertain side effects before retrying them. If request_user_input already "
-        "succeeded, keep that choice and correct the final result."
+        "succeeded, keep that choice and correct the final result. Otherwise, "
+        f"complete the turn as follows. {_COMPLETION_GUIDANCE}"
     )
     return "\n\n".join([
         f"Completion verification failed [{stage}]: {detail}",

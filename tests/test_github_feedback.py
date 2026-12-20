@@ -7,8 +7,17 @@ from unittest.mock import Mock
 import pytest
 
 from app.controler.reconciliation.feedback import FeedbackReconciler
-from app.github import GitHubApp, GitHubError, GitHubErrorKind, Issue, PullRequest, Repository
-from tests.github import AsyncEndpoint, install_client
+from app.github import (
+    GitHubApp,
+    GitHubError,
+    GitHubErrorKind,
+    Issue,
+    PullRequest,
+    Repository,
+    ReviewThread,
+)
+from app.github.threads import fetch_threads, list_review_threads
+from tests.github import AsyncEndpoint, install_client, mock_sdk, thread_node, thread_page
 from tests.github import github_settings as settings
 
 
@@ -98,4 +107,113 @@ async def test_incomplete_graphql_data_never_commits_a_page(tmp_path, monkeypatc
     app = adapter(tmp_path, monkeypatch, SimpleNamespace(async_graphql=AsyncEndpoint(data)))
     with pytest.raises(GitHubError) as caught:
         await app.fetch_reviews(cursor="previous", limit=1)
+    assert caught.value.kind is GitHubErrorKind.UNEXPECTED_RESPONSE
+
+
+async def test_all_thread_reads_preserve_the_same_comment_identity(tmp_path, monkeypatch):
+    # Full snapshots and durable polling see the same large IDs, including reply targets.
+    thread = thread_node()
+    raw = thread["comments"]["nodes"][0]
+    raw["replyTo"] = {"fullDatabaseId": str(2**33)}
+    raw["author"] = None
+    app = GitHubApp(settings(tmp_path))
+    client = ThreadClient(thread_page(thread), {"node": thread}, thread_page(thread))
+    install_client(monkeypatch, lambda *args, **kwargs: client)
+
+    pr = PullRequest(Repository(app.installation(42), "owner/repo"), 17)
+    full = await list_review_threads(pr)
+    single = await ReviewThread(pr, "T1").refetch()
+    page = await fetch_threads(pr, limit=1)
+
+    observations = (full.threads[0], single, page.items[0])
+    assert all(type(item) is ReviewThread and item.pull_request is pr for item in observations)
+    assert all(item.comments == single.comments for item in observations)
+    comment = full.threads[0].comments.items[0]
+    assert (comment.github_id, comment.reply_to_id) == (2**33 + 1, 2**33)
+    assert comment.author == "deleted-user" and not comment.is_bot
+    assert all("fullDatabaseId" in query and "databaseId" not in query for query, _ in client.calls)
+
+
+class ThreadClient:
+    def __init__(self, *responses):
+        self.responses = iter(responses)
+        self.calls = []
+
+    async def async_graphql(self, query, variables):
+        self.calls.append((query, variables))
+        return next(self.responses)
+
+
+def thread_error_client(errors):
+    return mock_sdk(lambda _: {"data": {"node": None}, "errors": errors}, auto_retry=False)
+
+
+async def test_real_sdk_missing_thread_is_reported_as_not_found(tmp_path, monkeypatch):
+    errors = [{"type": "NOT_FOUND", "message": "not accessible", "path": ["node"]}]
+    app = adapter(tmp_path, monkeypatch, thread_error_client(errors))
+    with pytest.raises(GitHubError) as caught:
+        await ReviewThread(app, "T1").fetch_comments(cursor="c20")
+    assert caught.value.kind is GitHubErrorKind.NOT_FOUND
+
+
+@pytest.mark.parametrize("nested", [False, True])
+async def test_other_graphql_errors_do_not_skip_unread_feedback(tmp_path, monkeypatch, nested):
+    errors = [{"type": "NOT_FOUND", "message": "missing"}]
+    if nested:
+        errors.append({"type": "FORBIDDEN", "message": "permission"})
+    app = adapter(tmp_path, monkeypatch, thread_error_client(errors))
+    with pytest.raises(GitHubError):
+        if nested:
+            await ReviewThread(app, "T1").fetch_comments(cursor="c20")
+        else:
+            await fetch_threads(app, limit=1)
+
+
+async def test_thread_batches_and_comment_suffixes_have_independent_cursors(tmp_path, monkeypatch):
+    # Each thread keeps its own comment continuation; the outer cursor skips neither thread.
+    data = thread_page(
+        thread_node(following="comments-A"),
+        thread_node("T2", number=2, following="comments-B"),
+        following="threads-next",
+    )
+    client = ThreadClient(data, {"node": thread_node(number=21)}, thread_page(thread_node("T3", 22)))
+    app = adapter(tmp_path, monkeypatch, client)
+    first = await fetch_threads(app, cursor="threads-before", limit=2)
+    assert len(client.calls) == 1
+    assert [(item.comments.items[0].github_id, item.comments.next_cursor) for item in first.items] == [
+        (2**33 + 1, "comments-A"), (2**33 + 2, "comments-B"),
+    ]
+    assert all(thread.pull_request is app and not thread.complete for thread in first.items)
+    thread = first.items[0]
+    second = await thread.fetch_comments(cursor=thread.comments.next_cursor, limit=20)
+    third = await fetch_threads(app, cursor=first.next_cursor, limit=1)
+    assert thread.comments.items[0].github_id == 2**33 + 1
+    assert thread.comments.next_cursor == "comments-A"
+    assert second.items[0].github_id == 2**33 + 21 and second.next_cursor is None
+    assert third.items[0].thread_id == "T3" and third.items[0].complete and third.next_cursor is None
+    assert client.calls[0][1] == {"owner": "owner", "name": "repo", "pr": 17,
+                                "cursor": "threads-before", "limit": 2}
+    assert client.calls[1][1] == {"id": "T1", "cursor": "comments-A", "limit": 20}
+    assert client.calls[2][1]["cursor"] == "threads-next"
+
+
+@pytest.mark.parametrize("bad", ["duplicate", "cursor", "size", "null"])
+async def test_invalid_pages_do_not_masquerade_as_complete(tmp_path, monkeypatch, bad):
+    thread = thread_node()
+    data = thread_page(thread)
+    if bad == "duplicate":
+        thread["comments"]["nodes"] *= 2
+    elif bad == "cursor":
+        thread["comments"]["pageInfo"] = {"hasNextPage": True, "endCursor": None}
+    elif bad == "size":
+        # Twenty legal 60KB comments exceed the serialized budget through Unicode escapes.
+        thread["comments"]["nodes"] = [
+            thread_node(number=number)["comments"]["nodes"][0] | {"body": "界" * 20_000}
+            for number in range(1, 21)
+        ]
+    else:
+        thread["comments"]["nodes"] = [None]
+    app = adapter(tmp_path, monkeypatch, ThreadClient(data))
+    with pytest.raises(GitHubError) as caught:
+        await fetch_threads(app, limit=1)
     assert caught.value.kind is GitHubErrorKind.UNEXPECTED_RESPONSE

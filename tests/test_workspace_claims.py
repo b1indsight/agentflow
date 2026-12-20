@@ -424,7 +424,7 @@ def test_claim_eligibility_matches_the_domain_dispatch_rules(store: Store) -> No
         (models.ArchiveReason.ABANDONED, (FlowEvent.FINALIZATION_REQUESTED,), False),
         (models.ArchiveReason.ABANDONED, (FlowEvent.FINALIZATION_REQUESTED,), True),
     ]
-    kinds = (models.JobKind.INITIAL, models.JobKind.CODING, models.JobKind.ARCHIVE)
+    kinds = (*models.WORKSPACE_KINDS, models.JobKind.ARCHIVE)
     expected: set[int] = set()
     for index, ((reason, events, archive), delivery_state, kind) in enumerate(product(stages, models.DeliveryState, kinds)):
         repo = f"owner/repo-{index}"

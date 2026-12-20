@@ -8,6 +8,16 @@
 
 ## Unreleased
 
+- 修复点击文件链接时查看器加载或渲染失败导致的整页白屏。错误提示只显示在对应文件页签，仍可切回会话继续编辑草稿。
+
+- 控制台统一搜索框、选择器和图文按钮的可见留白。新建 Flow 的标题、提示和编辑区对齐，设置页选项垂直居中，文件工具栏两端按文字和图标轮廓对齐。
+
+- 按职责合并协议、GitHub 反馈、评审与修订恢复、会话和工作区等测试，保留重试与重放各自的断言。重写[架构说明](docs/architecture/overview.md)、[功能走查](docs/feature-walkthroughs/first-delivery.md)和[测试索引](docs/plan/test-consolidation.md)，补充可运行的验证示例。
+
+- 编码 Agent 可用 `get_flow_info` 查询同仓 Flow 的工作分支与合并权限，用 [`merge_pr` 合并审阅过的版本](docs/feature-walkthroughs/continuation.md#合并指向工作分支的-pr)。本地同步由 Agent 负责。查询和合并分别使用独立的请求与响应，Controller 与 Worker 需配套升级至协议 v58。
+
+- 新增 [`read_flow_history`](docs/feature-walkthroughs/conversation.md#五在另一个-flow-编码期间查看进度)。同一仓库和安装下的编码 Agent 可在 Codex 首轮运行期间跨 Worker 读取已写入的消息和工具状态。控制端与 Worker 需[同步升级至协议 v58](docs/operations/upgrade.md#协议与数据库版本)。
+
 - 新增 MCP 工具 [`fork_flow`](docs/feature-walkthroughs/conversation.md#四从已有会话创建独立-flow)。可按原文选取当前 Attempt 的历史截点，隐藏工具内容并提炼需求。工具在同一次调用中创建独立任务并返回新 Flow 的 ID。新 Flow 沿用源分支，仅在已校验的初始化回执含有 SHA 时固定提交。控制端和 Worker 需一同升级至协议 v54。
 
 - 精简 Python 全量测试，复用只读 Git 初始仓库，减少重复建库、工具启动和固定等待。每个用例仍独占可写工作区、远端和数据库模式。详见[测试整理记录](docs/plan/test-consolidation.md)。

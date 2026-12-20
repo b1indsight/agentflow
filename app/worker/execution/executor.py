@@ -161,6 +161,7 @@ class WorkerExecutor:
         workspaces: RepositoryWorkspaces,
         skills: SkillService | None = None,
         allowed_agents: Mapping[str, CodingAgent] | None = None,
+        on_session_started: Callable[[str], None] | None = None,
         renew: Callable[[AssignmentArguments], Awaitable[PushCapability]] | None = None,
     ) -> None:
         self.worker_root = worker_root
@@ -169,6 +170,7 @@ class WorkerExecutor:
         self.worker_id = worker_id
         self.state = state
         self.renew = renew
+        self.on_session_started = on_session_started
         if workspaces.root != worker_root.absolute() or workspaces.worker_id != worker_id:
             raise ValueError("shared workspace pool belongs to another worker/root")
         self.workspaces = workspaces
@@ -375,7 +377,14 @@ class WorkerExecutor:
         else:
             prompt = build_initial_prompt(task.task_content, agent_guidance(task.branch, remote=task.remote))
         if task.purpose == "code":
-            prompt = add_backend_instructions(prompt, "\n\n" + WORKFLOW_PUSH_GUIDANCE)
+            prompt = add_backend_instructions(
+                prompt, "\n\n" + WORKFLOW_PUSH_GUIDANCE +
+                "\nUse flow.get_flow_info(flow_id) for same-repo branches, PRs and merge eligibility. "
+                "Fetch and verify the target and refs/pull/<number>/head, review git diff BASE...HEAD and CI. "
+                "Only use flow.merge_pr(pr_number, expected_head_sha) for the exact reviewed head. "
+                "Never merge by direct push or GitHub CLI/API. Stop on uncertainty. After verified success, "
+                "preserve local work, fetch and compare before integrating the merge commit and delivering.",
+            )
         schema_path = _write_output_schema(CodingOutput)
         run: CodingExecutionResult | None = None
         try:
@@ -385,6 +394,7 @@ class WorkerExecutor:
                 context = CodingExecutionContext(
                     github=capability, mcp_url=mcp.url, mcp_token=mcp.token, images=tuple(task.images),
                     skill_dirs=skill_dirs,
+                    on_session_started=self.on_session_started if agent.backend == "codex" else None,
                 )
                 if task.resume_session_id:
                     try:
@@ -473,6 +483,8 @@ class WorkerExecutor:
             if not run.session_id:
                 raise VcsVerificationError("session", "missing coding session")
             output = CodingOutput.model_validate_json(run.last_message)
+            if task.pr_number is None and mcp.input_request is None and mcp.last_result is None:
+                raise VcsVerificationError("delivery", "completion tool required")
             if answer_sha is not None:
                 if await local_commit(vcs_context.repo_path) != answer_sha:
                     raise VcsVerificationError("commit", "answer changed the local commit")
@@ -493,8 +505,6 @@ class WorkerExecutor:
                     raise VcsVerificationError("delivery", "delivery head changed after flow.open_pr")
                 self.state.bind_coding_vcs(task.attempt_id, backend)
                 result.branch, result.commit_sha, result.remote_sha = outcome.branch, outcome.commit_sha, outcome.remote_sha
-            if task.pr_number is None and mcp.input_request is None and mcp.last_result is None:
-                raise VcsVerificationError("delivery", "completion tool required")
             result.output = output
             result.delivery_receipt = mcp.last_result
             result.input_request = mcp.input_request

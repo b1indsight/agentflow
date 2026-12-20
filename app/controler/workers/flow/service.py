@@ -10,8 +10,11 @@ from app.contracts.console import ConsoleFailure
 from app.contracts.protocol.common import result_header
 from app.contracts.protocol.tools import (
     CreateFlowCall,
-    FlowCommandCall,
+    FlowCall,
     FlowCommandOutcome,
+    FlowHistoryCall,
+    FlowHistoryPage,
+    FlowInfoCall,
     FlowSearchCall,
     FlowSearchItem,
     FlowSearchPage,
@@ -20,10 +23,12 @@ from app.contracts.protocol.tools import (
     FlowToolRequest,
     FlowToolResponse,
     ForkFlowCall,
+    MergeCall,
     SendCodingCommandCall,
 )
 from app.controler.workers.conversation import ConversationService
 from app.controler.workers.flow.fork_history import ForkRejected, select_history, summarize
+from app.controler.workers.history import HistorySource
 from app.controler.workflow.creation import FlowService
 from app.controler.workflow.service import AgentTaskRejected, ControlService, FlowReadOnly
 from app.domain.delivery_models import DeliveryReceipt, OpenedDelivery, PreparedDelivery
@@ -33,6 +38,7 @@ from app.domain.models import (
     Flow,
     FlowDelivery,
     FlowExecution,
+    Job,
     JobKind,
 )
 from app.github import GitHubApp, GitHubError, GitHubErrorKind
@@ -73,8 +79,8 @@ class FlowToolService:
 
     @staticmethod
     def _require_source(
-        tx: Database, request: FlowCommandCall | FlowSearchCall, worker_id: str, connection_epoch: str,
-    ) -> Flow:
+        tx: Database, request: FlowCall, worker_id: str, connection_epoch: str,
+    ) -> tuple[Flow, Job]:
         args = request.arguments
         job = JobStore(tx).get_job(args.job_id)
         flow = (
@@ -84,12 +90,27 @@ class FlowToolService:
         if (
             job is None or job.started_at is None or job.result_received_at is not None
             or (isinstance(request, FlowSearchCall) and job.continues_pr)
+            or (isinstance(request, FlowHistoryCall) and (job.recovery_deadline is not None
+                or job.lease_expires_at is None or job.lease_expires_at <= tx.now()))
             or flow is None or not flow.accepts(JobKind.CODING) or flow.current_attempt_id != job.attempt_id
             or not AssignmentStore(tx).assignment_active(job.id, worker_id, args.assignment_token, connection_epoch)
             or StopStore(tx).has_pending(flow.id)
         ):
             raise FlowToolRejected(FlowToolErrorKind.STALE_ASSIGNMENT, "inactive coding assignment")
-        return flow
+        return flow, job
+
+    def require_coding_workspace(
+        self, tx: Database, request: FlowInfoCall | MergeCall, worker_id: str, connection_epoch: str,
+    ) -> tuple[Flow, Job, int]:
+        """Validate the live workspace and return its Flow, Job and GitHub installation ID."""
+        flow, job = self._require_source(tx, request, worker_id, connection_epoch)
+        execution = FlowStore(tx).get_flow_execution(flow.id)
+        if (not flow.installation_id or not job.lease_expires_at or job.lease_expires_at <= tx.now()
+                or not execution or execution.released_at or execution.worker_id != worker_id
+                or (job.workspace, job.generation) != (execution.workspace, execution.generation)
+                or not (job.payload or {}).get("coding")):
+            raise FlowToolRejected(FlowToolErrorKind.STALE_ASSIGNMENT, "inactive coding workspace")
+        return flow, job, flow.installation_id
 
     @staticmethod
     def _fork_source(tx: Database, caller: Flow, flow_id: int, *, lock: bool = False) -> tuple[int, FlowExecution, str]:
@@ -104,13 +125,39 @@ class FlowToolService:
             raise ForkRejected("fork_source_unavailable")
         return flow.required_attempt_id, execution, flow.base_branch
 
+    def history_caller_active(self, request: FlowHistoryCall, worker_id: str, epoch: str) -> bool:
+        """Catch revocations committed while the page waited for the session writer."""
+        with self.database.read_snapshot() as tx:
+            try:
+                self._require_source(tx, request, worker_id, epoch)
+            except FlowToolRejected:
+                return False
+            return True
+
+    async def read_flow_history(
+        self, request: FlowHistoryCall, conversations: ConversationService, worker_id: str, epoch: str,
+    ) -> FlowHistoryPage:
+        def resolve() -> HistorySource:
+            with self.database.read_snapshot() as tx:
+                caller, _ = self._require_source(tx, request, worker_id, epoch)
+                try:
+                    attempt_id, execution, _ = self._fork_source(tx, caller, request.query.flow_id)
+                except ForkRejected:
+                    raise FlowToolRejected(FlowToolErrorKind.AUTHORIZATION, "source_unavailable") from None
+                source = HistorySource.for_flow(tx, attempt_id, execution, request.arguments.job_id)
+                if source is None or StopStore(tx).has_pending(execution.flow_id):
+                    raise FlowToolRejected(FlowToolErrorKind.AUTHORIZATION, "source_unavailable")
+                return source
+
+        return await conversations.read_flow_history(request.query, resolve)
+
     async def fork_flow(
         self, request: ForkFlowCall, conversations: ConversationService, worker_id: str, epoch: str,
     ) -> FlowCommandOutcome:
         """Authorize the history read and its use, then submit an ordinary creation command."""
         def resolve() -> tuple[int, FlowExecution, str]:
             with self.database.read_snapshot() as tx:
-                caller = self._require_source(tx, request, worker_id, epoch)
+                caller, _ = self._require_source(tx, request, worker_id, epoch)
                 return self._fork_source(tx, caller, request.command.flow_id)
 
         checkout = await asyncio.to_thread(resolve)
@@ -132,7 +179,7 @@ class FlowToolService:
         command = request.command
         with self.database.transaction() as tx:
             tx.lock_worker(worker_id)
-            source = self._require_source(tx, request, worker_id, connection_epoch)
+            source, _ = self._require_source(tx, request, worker_id, connection_epoch)
             backend = None
             if command.model is not None:
                 if len(matching_backends) != 1:
@@ -184,7 +231,7 @@ class FlowToolService:
         header = result_header(request.message_id)
         with self.database.read_snapshot() as tx:
             try:
-                flow = self._require_source(tx, request, worker_id, connection_epoch)
+                flow, _ = self._require_source(tx, request, worker_id, connection_epoch)
                 page = ConsoleStore(tx).flows(repo_scope=flow.repo, q=request.query.q,
                                               limit=request.query.limit, cursor=request.query.cursor)
             except FlowToolRejected as exc:

@@ -11,18 +11,20 @@ from app.contracts.protocol.execution import CodingTask, Failed, terminal_digest
 from app.contracts.receipts import MergeArchiveNotice, ResultInbox, merge_notice_digest
 from app.domain.flow_policy import FlowEvent
 from app.domain.models import (
+    WORKSPACE_KINDS,
     Flow,
     FlowDelivery,
+    FlowExecution,
     Job,
     JobKind,
     JobState,
 )
-from app.persistence.database import Repository, required, stored_job_kind
+from app.persistence.database import Repository, enum_values_sql, required, stored_job_kind
 from app.persistence.flows import FlowStore
 from app.persistence.results import RESOURCE_JOB_SQL
 
 # Used by dispatch and recovery to match Job.uses_workspace.
-WORKSPACE_KINDS_SQL = "('initial','ask','coding')"
+WORKSPACE_KINDS_SQL = enum_values_sql(WORKSPACE_KINDS)
 
 # Assigned archive jobs are historical. Only local merge notices may still apply effects.
 WRITABLE_JOB_SQL = (
@@ -64,6 +66,18 @@ class JobStore(Repository):
             " AND (started_at IS NOT NULL OR result_received_at IS NOT NULL)",
             (attempt_id, head),
         )}
+
+    def observed_session(self, attempt_id: int, execution: FlowExecution) -> str | None:
+        """Only the current coding assignment can expose a provisional read target."""
+        return self._db.scalar(
+            "SELECT observed_session_id FROM jobs WHERE flow_id=%s AND attempt_id=%s AND kind='coding'"
+            " AND state='running' AND assigned_worker_id=%s AND workspace=%s AND generation=%s"
+            " AND started_at IS NOT NULL AND assignment_token IS NOT NULL AND result_applied_at IS NULL"
+            " AND (result_received_at IS NULL OR result_payload#>>'{terminal,result,session_id}'=observed_session_id)"
+            " AND NOT EXISTS (SELECT 1 FROM execution_stops s WHERE s.job_id=jobs.id"
+            " AND s.assignment_token=jobs.assignment_token) ORDER BY id DESC LIMIT 1",
+            (execution.flow_id, attempt_id, execution.worker_id, execution.workspace, execution.generation),
+        )
 
     def lifecycle_job(self, flow_id: int) -> Job | None:
         """Latest coding execution, excluding jobs cancelled before they could run."""

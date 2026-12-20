@@ -91,6 +91,45 @@ test.beforeEach(async ({ page }) => {
   await mockDefaultApi(page);
 });
 
+/** Measure painted paths including strokes, independent of the SVG slot. */
+function iconBounds(locator: Locator) {
+  return locator.evaluateAll((icons) =>
+    icons.map((svg) => {
+      const bounds = [...svg.children].map((shape) => {
+        const rect = shape.getBoundingClientRect();
+        const style = getComputedStyle(shape);
+        const stroke =
+          style.stroke === "none"
+            ? 0
+            : parseFloat(style.strokeWidth) *
+              (style.vectorEffect === "non-scaling-stroke"
+                ? 1
+                : Math.hypot(
+                    (shape as SVGGraphicsElement).getScreenCTM()!.a,
+                    (shape as SVGGraphicsElement).getScreenCTM()!.b,
+                  ));
+        return {
+          left: rect.left - stroke / 2,
+          right: rect.right + stroke / 2,
+          top: rect.top - stroke / 2,
+          bottom: rect.bottom + stroke / 2,
+        };
+      });
+      const left = Math.min(...bounds.map((b) => b.left)),
+        right = Math.max(...bounds.map((b) => b.right)),
+        top = Math.min(...bounds.map((b) => b.top)),
+        bottom = Math.max(...bounds.map((b) => b.bottom));
+      return {
+        left,
+        right,
+        width: right - left,
+        height: bottom - top,
+        centerY: (top + bottom) / 2,
+      };
+    }),
+  );
+}
+
 test("workspace diff shares the PR row and links the repository", async ({
   page,
   ui,
@@ -1624,9 +1663,29 @@ for (const width of [1440, 390]) {
       "搜索任务与筛选条件",
     );
     await expect(search).toBeVisible();
+    const field = page.locator(".workspace-bar .query-field");
+    const lens = field.locator(".query-icon");
+    const placeholder = await search.evaluate(
+      (el) => getComputedStyle(el, "::placeholder").color,
+    );
+    await expect(lens).toHaveCSS("color", placeholder);
     // A broad local match should fit in three slots even with every phase loaded.
     await search.fill("owner/agentflow");
     await expect(page.getByRole("option")).toHaveCount(3);
+    // Different click targets must still leave equal space around the painted icons.
+    const [leading, trailing] = await iconBounds(field.locator("svg"));
+    const box = (await search.boundingBox())!;
+    expect(
+      Math.abs(leading.left - box.x - (box.x + box.width - trailing.right)),
+    ).toBeLessThanOrEqual(1);
+    for (const icon of [leading, trailing]) {
+      expect(
+        Math.abs(icon.centerY - box.y - box.height / 2),
+      ).toBeLessThanOrEqual(1);
+    }
+    const color = await search.evaluate((el) => getComputedStyle(el).color);
+    await expect(lens).toHaveCSS("color", color);
+    await expect(field.locator(".query-clear svg")).toHaveCSS("color", color);
     await shot(page, `loaded-flow-search-${width}`);
     await search.fill("没有这个任务");
     await expect(ui.status).toContainText("没有匹配项");
@@ -1993,9 +2052,141 @@ for (const query of ["", "is:active"]) {
     await expect(ui.railTabs("archived")).toHaveText(
       query ? [] : [sibling.title!],
     );
-    expect(listReads).toEqual(expectedReads);
+    // The replay also includes unknown Flow 777, which needs one list read.
+    await expect
+      .poll(() => listReads)
+      .toEqual([...expectedReads, ...expectedReads]);
   });
 }
+
+test("sidebar batches sibling changes and recovers missed events without a reload", async ({
+  page,
+  ui,
+}) => {
+  await page.clock.install();
+  await page.clock.pauseAt(new Date(Date.now() + 5000));
+  const selected = flowItem({ reason: "", next_condition: "" });
+  let sibling = { ...selected, id: 43, title: "旧标题" };
+  let reads = 0;
+  await mockFlows(page, () => [selected, sibling]);
+  await page.route("**/api/flows?**", (route) => {
+    reads++;
+    if (reads === 4) return route.fulfill({ status: 503 });
+    return route.fulfill({ json: flowsPage([selected, sibling]) });
+  });
+  await page.route("**/api/flow-events", (route) =>
+    route.fulfill({
+      contentType: "text/event-stream",
+      body:
+        "retry: 600000\nevent: ready\ndata: {}\n\n" +
+        'event: flow.detail.v1\ndata: {"flow_id":43}\n\n'.repeat(3),
+    }),
+  );
+  await page.goto("/#flow/42/overview");
+  await expect(ui.railTabs("running")).toContainText([sibling.title]);
+  sibling = { ...sibling, title: "事件更新" };
+  await page.clock.fastForward(800);
+  await expect(ui.railTabs("running")).toContainText([sibling.title]);
+  expect(reads).toBe(2);
+  sibling = { ...sibling, title: "静默更新" };
+  await page.clock.fastForward(60000);
+  await expect(ui.railTabs("running")).toContainText([sibling.title]);
+  const failed = page.waitForResponse((response) => response.status() === 503);
+  await page.clock.fastForward(60000);
+  await failed;
+  await expect(ui.railTabs("running")).toContainText([sibling.title]);
+  sibling = { ...sibling, title: "切回页面" };
+  await page.evaluate(() =>
+    document.dispatchEvent(new Event("visibilitychange")),
+  );
+  await page.clock.fastForward(500);
+  await expect(ui.railTabs("running")).toContainText([sibling.title]);
+  sibling = { ...sibling, title: "恢复连接" };
+  await page.evaluate(() => window.dispatchEvent(new Event("online")));
+  await expect(ui.railTabs("running")).toContainText([sibling.title]);
+});
+
+test("sidebar pagination wins over an in-flight refresh and survives the next sync", async ({
+  page,
+  ui,
+}) => {
+  const cursors: (string | null)[] = [];
+  let title = "第三页";
+  await page.setViewportSize({ width: 1440, height: 330 });
+  await mockJson(page, "**/api/flows?**", (url) => {
+    const cursor = url.searchParams.get("cursor");
+    cursors.push(cursor);
+    const item =
+      cursor === null
+        ? flow
+        : cursor === "second"
+          ? { ...flow, id: 41, title: "第二页" }
+          : { ...flow, id: 40, title };
+    return flowsPage([item], {
+      counts: countsOf({ running: 3 }),
+      next_cursor:
+        cursor === null ? "second" : cursor === "second" ? "third" : null,
+      has_more: cursor !== "third",
+    });
+  });
+  await page.goto("/#flow/42/overview");
+  const more = within(page.locator(".rail-group.phase-running")).button(
+    "更多进行中任务",
+  );
+  await more.click();
+  await expect(ui.railTabs("running")).toContainText(["第二页"]);
+  const { promise: pending, resolve: hold } = deferred<Route>();
+  await page.route("**/api/flows?**", hold, { times: 1 });
+  const sync = () =>
+    page.evaluate(() => window.dispatchEvent(new Event("online")));
+  await sync();
+  const delayed = await pending;
+  await more.click();
+  await expect(ui.railTabs("running")).toContainText([title]);
+  await delayed.abort();
+  title = "第三页已更新";
+  await sync();
+  await expect(ui.railTabs("running")).toContainText([title]);
+  expect(cursors).toEqual([null, "second", "third", null, "second", "third"]);
+});
+
+test("two hours without a successful list sync forces a fresh SSE connection", async ({
+  page,
+  ui,
+}) => {
+  await page.clock.install();
+  await page.clock.pauseAt(new Date(Date.now() + 5000));
+  const selected = flowItem({ reason: "", next_condition: "" });
+  let sibling = { ...selected, id: 43, title: "初始标题" };
+  await mockFlows(page, () => [selected, sibling]);
+  let streams = 0;
+  await page.route("**/api/flow-events", (route) => {
+    streams++;
+    return route.fulfill({ status: 204 });
+  });
+  await page.goto("/#flow/42/overview");
+  await expect(ui.railTabs("running")).toContainText([sibling.title]);
+  const minute = 60_000;
+  sibling = { ...sibling, title: "同步成功" };
+  await page.clock.fastForward(60 * minute);
+  await expect(ui.railTabs("running")).toContainText([sibling.title]);
+  // A successful read restarts the deadline. A failed read must not.
+  await page.route(
+    "**/api/flows?**",
+    (route) => route.fulfill({ status: 503 }),
+    { times: 1 },
+  );
+  const failure = page.waitForResponse((response) => response.status() === 503);
+  await page.clock.fastForward(119 * minute);
+  await failure;
+  expect(streams).toBe(1);
+  sibling = { ...sibling, title: "超时恢复" };
+  await page.clock.fastForward(minute);
+  await expect.poll(() => streams).toBe(2);
+  await expect(ui.railTabs("running")).toContainText([sibling.title]);
+  await page.clock.fastForward(minute);
+  expect(streams).toBe(2);
+});
 
 test("detail reads synchronize sidebar and board without reloading the page", async ({
   page,
@@ -2621,41 +2812,11 @@ test("activity content hierarchy keeps provenance secondary and expandable", asy
     expect(icon.x - link.x - link.width).toBeCloseTo(4);
     // Plus and refresh have different path extents even with equal SVG boxes.
     // Only measure toolbar triggers, not buttons inside the closed create dialog.
-    const ink = await page
-      .locator(".workspace-actions > button:visible svg, .message-actions svg")
-      .evaluateAll((icons) =>
-        icons.map((svg) => {
-          const bounds = [...svg.children].map((shape) => {
-            const rect = shape.getBoundingClientRect();
-            const style = getComputedStyle(shape);
-            const stroke =
-              style.stroke === "none"
-                ? 0
-                : parseFloat(style.strokeWidth) *
-                  (style.vectorEffect === "non-scaling-stroke"
-                    ? 1
-                    : Math.hypot(
-                        (shape as SVGGraphicsElement).getScreenCTM()!.a,
-                        (shape as SVGGraphicsElement).getScreenCTM()!.b,
-                      ));
-            return {
-              left: rect.left - stroke / 2,
-              right: rect.right + stroke / 2,
-              top: rect.top - stroke / 2,
-              bottom: rect.bottom + stroke / 2,
-            };
-          });
-          const left = Math.min(...bounds.map((b) => b.left)),
-            right = Math.max(...bounds.map((b) => b.right)),
-            top = Math.min(...bounds.map((b) => b.top)),
-            bottom = Math.max(...bounds.map((b) => b.bottom));
-          return {
-            width: right - left,
-            height: bottom - top,
-            centerY: (top + bottom) / 2,
-          };
-        }),
-      );
+    const ink = await iconBounds(
+      page.locator(
+        ".workspace-actions > button:visible svg, .message-actions svg",
+      ),
+    );
     for (const icon of ink) {
       expect(Math.max(icon.width, icon.height)).toBeCloseTo(14, 1);
     }
@@ -3300,42 +3461,45 @@ test("height changes above, within and below the reading row preserve its top th
   await page.goto("/#flow/42/conversation");
   const root = ui.detailBody;
   await scrollToSnapshotEnd(page);
-  const key = await root.evaluate(async (node) => {
-    node.scrollTop = node.scrollHeight - 1800;
-    for (let i = 0; i < 6; i++) await new Promise(requestAnimationFrame);
-    const top = node.getBoundingClientRect().top + node.clientTop;
-    const bottom = top + node.clientHeight;
-    return [...node.querySelectorAll<HTMLElement>("article[data-entry]")].find(
-      (entry) => {
+  for (const distance of [1800, 0]) {
+    const key = await root.evaluate(async (node, distance) => {
+      // At the bottom, collapsing content above the reader also clamps scrollTop.
+      node.scrollTop = node.scrollHeight - distance;
+      for (let i = 0; i < 6; i++) await new Promise(requestAnimationFrame);
+      const top = node.getBoundingClientRect().top + node.clientTop;
+      const bottom = top + node.clientHeight;
+      return [
+        ...node.querySelectorAll<HTMLElement>("article[data-entry]"),
+      ].find((entry) => {
         const rect = entry.parentElement!.getBoundingClientRect();
         return rect.top >= top && rect.bottom <= bottom;
-      },
-    )!.dataset.entry!;
-  });
-  const index = Number(key.slice("resize-".length));
-  const anchor = ui.article(key);
-  const before = await anchor.evaluate(
-    (entry) => entry.getBoundingClientRect().top,
-  );
-  for (const relative of [-2, 0, 2]) {
-    const toggle = within(ui.article(`resize-${index + relative}`)).exactButton(
-      "来源信息与查询定位",
+      })!.dataset.entry!;
+    }, distance);
+    const index = Number(key.slice("resize-".length));
+    const anchor = ui.article(key);
+    const before = await anchor.evaluate(
+      (entry) => entry.getBoundingClientRect().top,
     );
-    await toggle.evaluate((button) => button.focus({ preventScroll: true }));
-    for (const expanded of ["true", "false"]) {
-      const [frames] = await Promise.all([
-        sampleReadingFrames(root, `article[data-entry="${key}"]`),
-        page.keyboard.press("Enter"),
-      ]);
-      await expect(toggle).toHaveAttribute("aria-expanded", expanded);
-      expect(
-        frames.overlap,
-        `Rows overlapped when row ${relative} changed height`,
-      ).toBeLessThan(1);
-      expect(
-        Math.max(...frames.positions.map((top) => Math.abs(top - before))),
-        `Offset changed when row ${relative} ${expanded === "true" ? "grew" : "shrank"}: ${JSON.stringify(frames.positions)}`,
-      ).toBeLessThan(2);
+    for (const relative of [-2, 0, 2]) {
+      const toggle = within(
+        ui.article(`resize-${index + relative}`),
+      ).exactButton("来源信息与查询定位");
+      await toggle.evaluate((button) => button.focus({ preventScroll: true }));
+      for (const expanded of ["true", "false"]) {
+        const [frames] = await Promise.all([
+          sampleReadingFrames(root, `article[data-entry="${key}"]`),
+          page.keyboard.press("Enter"),
+        ]);
+        await expect(toggle).toHaveAttribute("aria-expanded", expanded);
+        expect(
+          frames.overlap,
+          `Rows overlapped when row ${relative} changed height`,
+        ).toBeLessThan(1);
+        expect(
+          Math.max(...frames.positions.map((top) => Math.abs(top - before))),
+          `Offset changed when row ${relative} ${expanded === "true" ? "grew" : "shrank"}: ${JSON.stringify(frames.positions)}`,
+        ).toBeLessThan(2);
+      }
     }
   }
   expect(errors).toEqual([]);
@@ -5958,6 +6122,20 @@ for (const width of [1440, 390]) {
     const create = form.exactButton("创建 ⌘↵");
     await expect(create).toHaveCSS("border-top-width", "0px");
     await expect(create.locator("svg")).toHaveCount(1);
+    const insets = await content.evaluate((el) => {
+      const style = getComputedStyle(el);
+      return [style.paddingLeft, style.paddingRight];
+    });
+    expect(insets[0]).toBe(insets[1]);
+    const titleBox = (await dialog.locator("h2").boundingBox())!;
+    const editorBox = (await content.boundingBox())!;
+    expect(titleBox.x).toBeCloseTo(editorBox.x + parseFloat(insets[0]), 0);
+    const projectColor = await project.evaluate(
+      (el) => getComputedStyle(el).color,
+    );
+    await expect(
+      dialog.locator("header .console-select > svg:last-child"),
+    ).toHaveCSS("color", projectColor);
     // Escape from the project picker must return focus inside the creation dialog.
     await project.click();
     const target = within(project).option(created.repo);
@@ -6162,6 +6340,13 @@ for (const width of [1440, 390]) {
     const project = dialog.getByLabel("Project（代码仓库）");
     await project.selectOption({ label: "fresh/repo" });
     await expect(more).toBeEnabled();
+    // Refresh and pagination used to squeeze the selected repository down to zero width.
+    const label = project.locator("selectedcontent");
+    await expect(label).toHaveText("fresh/repo");
+    await expect(label).toBeVisible();
+    expect(await label.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(
+      true,
+    );
     await stillShot(page, `flow-create-partial-${width}`);
     await more.click();
     expect(cursors).toEqual([null, "next", "next", "empty-middle"]);
@@ -6347,6 +6532,37 @@ test("direct Flow cards use Flow IDs for null titles and preserve PR and Issue i
 });
 
 for (const width of [1440, 390]) {
+  test(`worker file viewer failure preserves the draft at ${width}px`, async ({
+    page,
+    ui,
+  }) => {
+    // An old console can request a missing viewer chunk after a deployment.
+    await page.setViewportSize({ width, height: 900 });
+    await mockEditorLinks(page, ["d".repeat(32)], ["example.ts"]);
+    await page.route(
+      "**/FileViewer.tsx*",
+      (route) => route.fulfill({ status: 404 }),
+      { times: 1 },
+    );
+    await page.route("**/api/files/*", (route) =>
+      route.fulfill({ body: "const ok = true;" }),
+    );
+    await page.goto("/console/#flow/42/conversation");
+    const draft = page.getByRole("textbox", { name: "补充要求" });
+    await draft.fill("已有草稿");
+    await ui.exactLink("打开0").click();
+    await expect(ui.tabpanel.getByRole("alert")).toContainText(
+      "文件查看器打开失败",
+    );
+    if (width === 390) await ui.exactTab("会话").click();
+    else await expect(ui.railTabs("running")).toBeVisible();
+    await ui.exactButton("关闭 example.ts").click();
+    await expect(draft).toHaveValue("已有草稿");
+    await page.reload();
+    await ui.exactLink("打开0").click();
+    await expect(ui.fileSource).toHaveText("const ok = true;");
+  });
+
   test(`worker files open named editor tabs safely at ${width}px`, async ({
     page,
     ui,
@@ -6515,6 +6731,13 @@ for (const width of [1440, 390]) {
     await expect(ui.fileSource).toContainText(
       "<script>window.fileExecuted=true</script>",
     );
+    const toolbar = panel.locator(".file-toolbar");
+    const bar = (await toolbar.boundingBox())!;
+    const status = (await toolbar.locator(".file-status").boundingBox())!;
+    const [refresh] = await iconBounds(toolbar.locator(".lucide-refresh-cw"));
+    expect(
+      Math.abs(status.x - bar.x - (bar.x + bar.width - refresh.right)),
+    ).toBeLessThanOrEqual(1);
     // Inspect untrusted source separately from the toolbar icons.
     await expect(ui.fileSource.locator("script, svg, iframe, img")).toHaveCount(
       0,
@@ -7245,6 +7468,39 @@ for (const [extension, content] of [
   });
 }
 
+test("worker file viewer failure stays in the affected tab", async ({
+  page,
+  ui,
+}) => {
+  // A render exception in one document must leave its sibling mounted.
+  await mockEditorLinks(
+    page,
+    ["a".repeat(32), "b".repeat(32)],
+    ["ok.txt", "broken.txt"],
+  );
+  await page.route("**/FileViewer.tsx*", (route) =>
+    route.fulfill({
+      contentType: "text/javascript",
+      body: `export default function Viewer({filename, target}) {
+      if (!target) return null;
+      if (filename === "broken.txt") throw new Error("render failed");
+      return "readable content";
+    }`,
+    }),
+  );
+  await page.goto("/console/#flow/42/conversation");
+  await ui.exactLink("打开0").click();
+  await expect(ui.exactText("readable content")).toBeVisible();
+  await ui.exactLink("打开1").click();
+  const error = ui.tabpanel.getByRole("alert");
+  await expect(error).toContainText("文件查看器打开失败");
+  await ui.exactTab("ok.txt").click();
+  await expect(error).toBeHidden();
+  await expect(ui.exactText("readable content")).toBeVisible();
+  await ui.exactTab("broken.txt").click();
+  await expect(error).toBeVisible();
+});
+
 test("pending worker file reads survive switching tabs and cancel on close", async ({
   page,
   ui,
@@ -7318,6 +7574,7 @@ for (const pageFirst of [false, true]) {
     page,
     ui,
   }) => {
+    await page.clock.install();
     // A worker can pick up the Flow before POST returns, while an older page is still loading.
     await page.setViewportSize({ width: 1440, height: 330 });
     const created = { ...blockedFlow, id: 91, title: "新增任务" };
@@ -7425,6 +7682,7 @@ for (const pageFirst of [false, true]) {
     finishPage();
     finishDetail();
     await expect(running.getByText("第二页")).toBeVisible();
+    await page.clock.fastForward(500);
     await more.click();
     await expect(running.getByText("第三页")).toBeVisible();
     await expect(running.locator(".flow-tab")).toHaveCount(3);
@@ -7605,7 +7863,8 @@ test("Agy shows session totals and the matching model quota after reconnect", as
   page,
   ui,
 }) => {
-  await mockJson(page, "**/api/flows/42", {
+  // Opening the Flow and the ready event can finish in either order.
+  await mockJson(page, /\/api\/flows\/42(?:\?sync=false)?$/, {
     ...flow,
     current_attempt_coding_agent: "agy",
   });

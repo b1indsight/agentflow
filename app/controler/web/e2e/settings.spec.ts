@@ -316,6 +316,17 @@ for (const width of [1440, 390]) {
       "Antigravity · 未授权",
     );
     await expect(other.locator('option[value="amp"]')).toHaveCount(0);
+    // The native picker can pin its label to the top while the arrow stays centered.
+    const box = (await choice.boundingBox())!;
+    const label = (await choice.locator("selectedcontent").boundingBox())!;
+    expect(
+      Math.abs(label.y + label.height / 2 - box.y - box.height / 2),
+    ).toBeLessThanOrEqual(1);
+    const color = await choice.evaluate((el) => getComputedStyle(el).color);
+    await expect(workerForm.locator(".console-select > svg")).toHaveCSS(
+      "color",
+      color,
+    );
     await choice.selectOption("amp");
     // A second tab changes this worker after the draft opens. No blind overwrite or retry.
     workers[0].default_coding_agent = "codex";

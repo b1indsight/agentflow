@@ -40,21 +40,20 @@ async def _previous_base(repo: Path, allocation: str, git: list[str], env: dict[
             "workspace", "jj", "--ignore-working-copy", "log", "-r", "@", "--no-graph",
             "-T", "parents.first().commit_id()", cwd=repo,
         )
-        if tip == allocation:
-            return tip
-        if tip.strip("0"):
-            # An empty @ after jj commit should show the commit just made. Include unsnapshotted edits otherwise.
-            check = await anyio.run_process(
-                [*git, "diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "--quiet", tip, "--"],
-                check=False, cwd=repo, env=env,
-            )
-            if check.returncode == 1:
-                return tip
-            if check.returncode:
-                raise VcsVerificationError("workspace", "diff unavailable")
     else:
         tip = await _required_stdout("workspace", "git", "rev-parse", "HEAD", cwd=repo)
+    if tip == allocation:
+        return tip
     if tip.strip("0"):
+        # Show only live edits when present, otherwise show the latest commit.
+        check = await anyio.run_process(
+            [*git, "diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "--quiet", tip, "--"],
+            check=False, cwd=repo, env=env,
+        )
+        if check.returncode == 1:
+            return tip
+        if check.returncode:
+            raise VcsVerificationError("workspace", "diff unavailable")
         history = await anyio.run_process([*git, "rev-list", "--parents", "-1", tip], env=env, cwd=repo)
         commits = history.stdout.decode().split()
         if len(commits) > 1:

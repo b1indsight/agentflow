@@ -11,10 +11,12 @@ from unittest.mock import AsyncMock
 import pytest
 from pydantic import SecretStr
 
+from app.contracts.protocol.tools import flow_tool_names
 from app.domain.models import CodingExecutionContext, PushCapability, SessionUnavailable
 from app.worker.agents.codex import CodexAgent, _codex_environment, _start_args
 from tests.fakes import FakeProcess
 from tests.flow_fixtures import PNG_IMAGE
+from tests.test_conversation_history import SESSION
 
 
 def _patch_spawn(monkeypatch, fn_or_process):
@@ -55,12 +57,12 @@ async def test_adapter_returns_raw_output_without_interpreting_business_schema(m
             [f'model_reasoning_effort="{effort}"'] if effort is not None else []
         )
         Path(args[args.index("-o") + 1]).write_text(raw)
-        return FakeProcess(b'{"type":"thread.started","thread_id":"session-1"}\n')
+        return FakeProcess(json.dumps({"type": "thread.started", "thread_id": SESSION}).encode())
 
     _patch_spawn(monkeypatch, spawn)
     run = await CodexAgent(trusted_host=True).start("task", tmp_path, output_schema=schema, model=model, effort=effort,
                                                    context=CodingExecutionContext(images=(PNG_IMAGE,)))
-    assert (run.session_id, run.last_message, run.exit_code) == ("session-1", raw, 0)
+    assert (run.session_id, run.last_message, run.exit_code) == (SESSION, raw, 0)
     assert run.backend == "codex" and run.model == model
 
 
@@ -132,9 +134,7 @@ def test_run_context_injects_only_scoped_push_and_mcp_capabilities() -> None:
     config = tomllib.loads(next(item for item in args if item.startswith("mcp_servers.flow=")))
     # Codex exec cancels interactive approvals for Flow's completion tools.
     assert config["mcp_servers"]["flow"]["default_tools_approval_mode"] == "approve"
-    assert set(config["mcp_servers"]["flow"]["enabled_tools"]) == {
-        "open_pr", "request_user_input", "search_flows", "create_flow", "fork_flow", "send_coding_command",
-    }
+    assert config["mcp_servers"]["flow"]["enabled_tools"] == flow_tool_names()
     assert not any("mcp_servers.flow.command" in item for item in args)
 
 

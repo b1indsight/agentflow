@@ -152,7 +152,8 @@ class ServerRuntime:
             worker_id=worker.worker_id, session=session, jobs=worker.jobs, tools=self.tools, renewals=renewals,
             conversations=self.conversations,
             matching_backends=partial(matching_backends, self.gateway, self.worker_sessions),
-            validate_active=worker.validate_active, is_stopping=worker.is_stopping,
+            validate_active=worker.validate_active, matches_current=worker.matches_current,
+            is_stopping=worker.is_stopping,
         )
 
     async def serve_worker_session(

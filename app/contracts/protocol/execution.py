@@ -9,6 +9,7 @@ from typing import Annotated, Literal, Self
 
 from pydantic import Discriminator, Field, Tag, model_validator
 
+from app.contracts.conversation import CODEX_THREAD_ID
 from app.contracts.input_images import InputImage
 from app.contracts.protocol.common import (
     ExecutionIdentity,
@@ -317,6 +318,15 @@ class StopExecution(ToolCall):
 class RecoveryRejected(ToolCall):
     method: Literal["worker.reject_recovery"]
     arguments: RecoveryRejectedArguments
+
+
+class SessionIdentity(ExecutionIdentity):
+    session_id: str = Field(pattern=rf"^{CODEX_THREAD_ID}$")
+
+
+class SessionStarted(_ExecutionCall):
+    method: Literal["server.session_started"]
+    arguments: SessionIdentity
 
 
 class Started(_ExecutionCall):

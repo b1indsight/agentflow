@@ -33,7 +33,7 @@ from app.controler.workflow.archive import merge_notice_plan
 from app.controler.workflow.attempts import AttemptService
 from app.controler.workflow.effects import ResultEffects
 from app.controler.workflow.initial import initial_plan
-from app.controler.workflow.plans import failed_plan
+from app.controler.workflow.plans import failed_plan, observed_session_error
 from app.controler.workflow.preparation import (
     AttemptTaskUnavailable,
     PreparationReadFailure,
@@ -376,7 +376,7 @@ class ResultApplication:
                 result_store_tx.skip_remaining(job_id, failure or plan.error or "result failed")
             if not jobs_tx.complete_persisted_result(job_id, state):
                 raise ResultPending("result has not reached its atomic completion boundary")
-            if state is JobState.FAILED and current.kind in {JobKind.INITIAL, JobKind.ASK, JobKind.CODING}:
+            if state is JobState.FAILED and current.uses_workspace:
                 ActivityStore(tx).append(flow.id, _coding_failure(current, tx.now()))
             flows_tx = FlowStore(tx)
             if current.attempt_id == flow.current_attempt_id:
@@ -442,6 +442,9 @@ class ResultApplication:
             if delivery is None and (not is_valid_flow_title(result.title) or not is_valid_branch_slug(result.branch_slug)):
                 return failed_plan(base, "invalid ask naming result")
             return base
+        if error := observed_session_error(job, message):
+            # Do not construct a RunUpdate: even a failed result can otherwise install a session.
+            return failed_plan(base, error)
         if isinstance(result, CodingResult) and not job.continues_pr:
             return initial_plan(
                 base, flow, job, attempt, result, tool_calls=ToolCallStore(tx),

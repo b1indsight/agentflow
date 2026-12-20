@@ -1,5 +1,6 @@
 """Closing a PR ends its attempt without discarding outstanding execution evidence."""
 
+from contextlib import closing
 from datetime import timedelta
 from types import SimpleNamespace
 
@@ -13,13 +14,15 @@ from app.controler.reconciliation.pull_requests import Reconciler
 from app.controler.workflow.lifecycle import pause_delivery
 from app.controler.workflow.service import ControlService
 from app.domain import models
+from app.domain.context_models import MAX_DISCUSSIONS
 from app.domain.delivery_models import PreparedDelivery
 from app.domain.flow_policy import FlowEvent
-from app.domain.review_models import BatchState
+from app.domain.review_models import BatchState, FeedbackRef
 from app.github import repositories as repo_api
 from app.persistence.activity import ActivityStore
 from app.persistence.assignments import AssignmentStore
-from tests.flow_fixtures import apply_flow_event, enqueue_job
+from app.persistence.store import Store
+from tests.flow_fixtures import apply_flow_event, enqueue_job, sql_one
 from tests.github import RecordingGitHub, record_call
 from tests.test_coordinator import coordinator
 from tests.test_review_batches import batch_for, feedback, ingest, settle
@@ -529,6 +532,25 @@ async def test_initial_close_before_final_commit_keeps_identity_without_authoriz
     assert store.attempts.get_current_attempt(flow).codex_session_id is None
 
 
+async def test_close_retires_unstarted_assignment_once(store, lifecycle_flow, lifecycle_resources, monkeypatch):
+    flow, _ = lifecycle_flow
+    enqueue_job(store, flow.id, models.JobKind.INITIAL)
+    register_worker(store, "worker", repo=flow.repo, epoch="epoch")
+    assigned = store.assignments.assign_job("worker", "token", "epoch")
+    retired = []
+    original = AssignmentStore.retire_queued_work
+
+    def retire(self, flow_id, **kwargs):
+        retired.append(flow_id)
+        original(self, flow_id, **kwargs)
+
+    monkeypatch.setattr(AssignmentStore, "retire_queued_work", retire)
+    await check(store, flow, GitHub(flow))
+    assert retired == [flow.id]
+    assert store.jobs.get_job(assigned.id).state is models.JobState.FAILED
+    assert store.flows.get_flow(flow.id).state is models.FlowState.ARCHIVED
+
+
 def test_close_and_queued_retirement_roll_back_together(store, lifecycle_flow, monkeypatch):
     flow, _ = lifecycle_flow
     queued = enqueue_job(store, flow.id, models.JobKind.INITIAL)
@@ -551,3 +573,84 @@ def test_query_hints_cannot_bypass_a_rate_limit_deadline(store, lifecycle_flow):
     deadline = store.reconcile.get(flow.id).next_at
     store.reconcile.hint(flow.id)
     assert store.reconcile.get(flow.id).next_at == deadline
+
+
+@pytest.mark.parametrize("outcome", [BatchState.COMPLETED, BatchState.WAITING])
+async def test_reopen_retained_signals_stay_retired_across_batches_and_restart(
+    store, lifecycle_flow, outcome, lifecycle_resources,
+):
+    flow, clock = lifecycle_flow
+    # A backlog larger than one bounded batch must stay inert after close/reopen,
+    # regardless of whether the first discussion completed or awaited clarification.
+    for index in range(MAX_DISCUSSIONS + 1):
+        ingest(store, flow, feedback(clock, github_id=1000 + index), f"old-{index}")
+    clock.now += timedelta(seconds=76)
+    first = settle(store)[0]
+    assert first.job_id is None
+    batch = batch_for(store, first)
+    assert len(batch.feedback) == MAX_DISCUSSIONS
+    with store.transaction() as tx:
+        tx.lock_workflow(flow.id)
+        tx.reviews.relayed(batch_for(tx, first))
+        consumed = ([FeedbackRef(item_id=f.item_id, version=f.version) for f in batch.feedback]
+                    if outcome is BatchState.COMPLETED else [])
+        tx.reviews.complete(batch.id, outcome, consumed)
+    await check(store, flow, GitHub(flow))
+    await check(store, flow, GitHub(flow, "open"))
+    archived = ActivityStore(store.database).archived(flow.id, flow.current_attempt_id)
+    assert archived is not None and archived.metadata["archive_reason"] == "abandoned"
+    assert settle(store) == []
+
+    with closing(Store(store.database_url, clock=lambda: clock.now)) as restarted:
+        assert settle(restarted) == []
+        assert restarted.jobs.list_jobs(flow.id) == []
+        assert ActivityStore(restarted.database).archived(flow.id, flow.current_attempt_id) == archived
+
+
+@pytest.mark.parametrize("new_kind", ["new_review", "edited_version"])
+async def test_reopen_rejects_duplicate_and_new_authorization_for_archived_attempt(
+    store,
+    lifecycle_flow,
+    new_kind,
+    lifecycle_resources,
+):
+    flow, clock = lifecycle_flow
+    old = feedback(clock, signal="request_changes", submitted=True)
+    ingest(store, flow, old)
+    await check(store, flow, GitHub(flow))
+    await check(store, flow, GitHub(flow, "open"))
+    # A duplicate webhook or a poll of unchanged content must not revive old authority.
+    assert not ingest(store, flow, old, "duplicate")
+    row = sql_one(store, "SELECT content,consumed_at,relayed_at FROM review_versions")
+    assert row["content"]["body"] == old.body
+    assert row["consumed_at"] is None and row["relayed_at"] is None
+    assert settle(store) == []
+
+    clock.now += timedelta(seconds=1)
+    new = feedback(clock, github_id=102 if new_kind == "new_review" else 101,
+                   body="A new requested change", signal="request_changes", submitted=True)
+    assert not ingest(store, flow, new, "new-signal")
+    clock.now += timedelta(seconds=76)
+    assert settle(store) == []
+    # Repeated lifecycle observations still grant no new attempt or coding authority.
+    await check(store, flow, GitHub(flow))
+    await check(store, flow, GitHub(flow, "open"))
+    assert settle(store) == []
+    assert store.flows.get_flow(flow.id).state is models.FlowState.ARCHIVED
+    assert store.flows.get_flow(flow.id).current_attempt_id == flow.current_attempt_id
+    assert store.jobs.list_jobs(flow.id) == []
+
+
+async def test_empty_reopen_batch_does_not_restore_retired_review_authorization(
+    store, lifecycle_flow, lifecycle_resources,
+):
+    flow, clock = lifecycle_flow
+    ingest(store, flow, feedback(clock, body="", signal="request_changes", submitted=True))
+    await check(store, flow, GitHub(flow))
+    await check(store, flow, GitHub(flow, "open"))
+    assert settle(store) == []
+    clock.now += timedelta(seconds=1)
+    assert not ingest(store, flow, feedback(clock, github_id=102), "new-discussion")
+    clock.now += timedelta(seconds=76)
+    assert settle(store) == []
+    assert store.flows.get_flow(flow.id).state is models.FlowState.ARCHIVED

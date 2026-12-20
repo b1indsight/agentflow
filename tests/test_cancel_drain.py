@@ -16,12 +16,17 @@ from tests.test_merge import route_merge
 from tests.workspace_fixtures import register_worker
 
 
-def running(store):
+def queued_initial(store):
     flow = store.flows.create_flow("owner/repo", 1, 1)
-    attempt = store.attempts.get_current_attempt(flow)
-    assert attempt is not None
     register_worker(store, "w", repo=flow.repo, epoch="epoch")
     job = enqueue_job(store, flow.id, JobKind.INITIAL)
+    return flow, job
+
+
+def running(store):
+    flow, job = queued_initial(store)
+    attempt = store.attempts.get_current_attempt(flow)
+    assert attempt is not None
     assert store.assignments.assign_job("w", "token", "epoch")
     assert store.assignments.start_assignment(job.id, attempt.id, "w", "token", "epoch")
     return flow, store.jobs.get_job(job.id)
@@ -203,9 +208,7 @@ async def test_finished_flow_releases_issue_while_workspace_waits_for_stop(store
 
 
 def test_lost_started_ack_cannot_requeue_then_cancel_as_unsent(store, service):
-    flow = store.flows.create_flow("owner/repo", 1, 1)
-    register_worker(store, "w", repo=flow.repo, epoch="epoch")
-    job = enqueue_job(store, flow.id, JobKind.INITIAL)
+    flow, job = queued_initial(store)
     assert store.assignments.assign_job("w", "token", "epoch")
     assert store.assignments.authorize_dispatch(job.id, "w", "token", "epoch")
     assert not store.assignments.requeue_assignment(job.id, "w", "token", "epoch")
@@ -219,9 +222,7 @@ def test_lost_started_ack_cannot_requeue_then_cancel_as_unsent(store, service):
 
 
 def test_cancel_during_preparation_releases_slot_without_nonexistent_journal(store, service):
-    flow = store.flows.create_flow("owner/repo", 1, 1)
-    register_worker(store, "w", repo=flow.repo, epoch="epoch")
-    job = enqueue_job(store, flow.id, JobKind.INITIAL)
+    flow, job = queued_initial(store)
     assert store.assignments.assign_job("w", "preparing", "epoch")
     service.cancel(flow)
     assert store.stops.pending("w") is None
@@ -351,9 +352,7 @@ async def test_cancelled_creation_persists_pr_identity_and_merge_before_stop(
 async def test_preparation_result_releases_cancelled_binding_after_application(
     store, service, recording_resources
 ):
-    flow = store.flows.create_flow("owner/repo", 1, 1)
-    register_worker(store, "w", repo=flow.repo, epoch="epoch")
-    job = enqueue_job(store, flow.id, JobKind.INITIAL)
+    flow, job = queued_initial(store)
     assert store.assignments.assign_job("w", "preparing", "epoch")
     message = Failed(job_id=job.id, assignment_token="preparing", error="prepare failed")
     store.jobs.record_control_result(job.id, message, "prepare failed")

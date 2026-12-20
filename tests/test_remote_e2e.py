@@ -31,13 +31,21 @@ from app.worker.runtime import WorkerRuntime
 from app.worker.workspace import skill
 from app.worker.workspace.credentials import git_credential_environment
 from app.worker.workspace.vcs import VcsVerificationError, _required_stdout
+from app.worker.workspace.workspaces import Workspace
 from tests.access import AccessIssuer
 from tests.fakes import QueueSocket, queue_pair
 from tests.github import RecordingGitHub, record_open_pull_request
 from tests.test_vcs import _git, _git_fixture
 from tests.test_worker_executor import RecordingAgent
 from tests.test_workspace_dispatch import wait_until
-from tests.worker_fixtures import StubInference, run_worker, serve_socket, worker_settings
+from tests.worker_fixtures import (
+    StubInference,
+    call_mcp,
+    managed_tasks,
+    run_worker,
+    serve_socket,
+    worker_settings,
+)
 
 
 @pytest.fixture
@@ -161,12 +169,8 @@ async def test_mcp_create_flow_discovers_model_on_the_calling_connection(store, 
     monkeypatch.setattr(agent, "start", expose_endpoint)
     async with remote_connection(server, worker), httpx.AsyncClient(trust_env=False) as client:
         context = await asyncio.wait_for(ready, 10)
-        response = await client.post(context.mcp_url, headers={
-            "Authorization": f"Bearer {context.mcp_token.get_secret_value()}",
-        }, json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
-            "name": "create_flow", "arguments": {"task_content": "Add tests", "model": model.id},
-        }})
-        created = store.flows.get_flow(response.json()["result"]["structuredContent"]["flow_id"])
+        result = await call_mcp(client, context, "create_flow", task_content="Add tests", model=model.id)
+        created = store.flows.get_flow(result["flow_id"])
         assert created.id != flow.id
         attempt = store.attempts.get_current_attempt(created)
         assert (attempt.coding_agent, attempt.coding_model) == ("codex", model.id)
@@ -371,12 +375,7 @@ async def test_control_gateway_and_worker_client_complete_one_remote_job(store, 
         assert (link / "SKILL.md").read_text() == original
         assert context.skill_dirs == (link.resolve(),)
         async with httpx.AsyncClient(trust_env=False) as client:
-            reply = await client.post(context.mcp_url, headers={
-                "Authorization": f"Bearer {context.mcp_token.get_secret_value()}",
-            }, json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
-                "name": "search_flows", "arguments": {"q": "issue:8"},
-            }})
-        page = reply.json()["result"]["structuredContent"]
+            page = await call_mcp(client, context, "search_flows", q="issue:8")
         assert [row["id"] for row in page["items"]] == [flow.id] and sum(page["counts"].values()) == 1
         return await start(task, cwd, context=context, **kwargs)
 
@@ -468,12 +467,7 @@ async def test_initial_yields_until_input_or_archive(store, remote_flow, monkeyp
 
     async def pause(context):
         async with httpx.AsyncClient(trust_env=False) as client:
-            response = await client.post(context.mcp_url, headers={
-                "Authorization": f"Bearer {context.mcp_token.get_secret_value()}",
-            }, json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
-                "name": "request_user_input", "arguments": {"message": "Waiting for verification"},
-            }})
-            assert "error" not in response.json() and not response.json()["result"].get("isError")
+            await call_mcp(client, context, "request_user_input", message="Waiting for verification")
         if next_action == "early_input":
             # A delegated result can arrive through the input queue before the worker's terminal.
             await submit_input()
@@ -769,3 +763,150 @@ async def test_relocated_worker_recovers_unacknowledged_result(store, service, r
             assert resume.await_args.kwargs["cwd"] == checkout
     finally:
         restored.root_lock.release()
+
+
+@pytest.mark.parametrize("dirty", [False, True])
+async def test_incoming_merge_then_own_delivery(store, remote_flow, tmp_path, monkeypatch, dirty):
+    """Use the real MCP, both wire directions and SDK with an in-process fake remote."""
+    from tests.github import patch_sdk
+    from tests.test_pr_merges import github_pr, source_flow
+
+    flow, server, _, worker, agent = remote_flow
+    ready = asyncio.Future()
+    release = asyncio.Event()
+    finish = agent.finish
+
+    async def paused(context):
+        ready.set_result(context)
+        await release.wait()
+        return await finish(context)
+
+    monkeypatch.setattr(agent, "finish", paused)
+    async with asyncio.timeout(20), remote_connection(server, worker), httpx.AsyncClient(trust_env=False) as client:
+        context = await ready
+        cwd = agent.started[-1][1]
+        branch = _git("branch", "--show-current", cwd=cwd)
+        base = _git("rev-parse", "HEAD", cwd=cwd)
+        remote = _git("remote", "get-url", "origin", cwd=cwd)
+        author = tmp_path / "author"
+        _git("clone", "-b", branch, remote, str(author), cwd=tmp_path)
+        (author / "csv").write_text("csv")
+        _git("add", "csv", cwd=author)
+        _git("-c", "user.name=A", "-c", "user.email=a@example.com", "commit", "-m", "csv", cwd=author)
+        head = _git("rev-parse", "HEAD", cwd=author)
+        _git("push", "origin", "HEAD:refs/pull/31/head", cwd=author)
+        repo, node = github_pr(flow.repo, branch, base, head)
+        writes = []
+
+        def handler(request):
+            if request.url.path == "/graphql":
+                return {"data": {"repository": repo}}
+            assert request.method == "PUT" and request.url.path == "/repos/owner/repo/pulls/31/merge"
+            writes.append(json.loads(request.content))
+            if dirty:
+                (cwd / "csv").write_text("local work")
+            _git("push", "origin", branch, cwd=author)
+            repo["destination"]["target"]["oid"] = head
+            node.update(state="MERGED", mergedAt="2026-12-18T10:00:00Z", mergeCommit={"oid": head})
+            return {"merged": True, "sha": head}
+
+        patch_sdk(monkeypatch, handler)
+
+        async def call(name, **args):
+            response = await client.post(context.mcp_url, headers={
+                "Authorization": f"Bearer {context.mcp_token.get_secret_value()}",
+            }, json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                     "params": {"name": name, "arguments": args}})
+            data = response.json()
+            assert "structuredContent" in data.get("result", {}), data
+            return data["result"]["structuredContent"]
+
+        detail = await call("get_flow_info", flow_id=source_flow(store, flow, branch))
+        assert detail["can_merge"] and detail["pr_number"] == 31
+        _git("fetch", "origin", "refs/pull/31/head", cwd=cwd)
+        assert _git("rev-parse", "FETCH_HEAD", cwd=cwd) == detail["head_sha"]
+        assert _git("diff", "--name-only", f"{base}...{head}", cwd=cwd) == "csv"
+        args = {"pr_number": 31, "expected_head_sha": head}
+        result = await call("merge_pr", **args)
+        assert result["state"] == "merged" and result["merge_sha"] == head
+        assert (await call("merge_pr", **args)) == result
+        assert _git("rev-parse", "HEAD", cwd=cwd) == base
+        if dirty:
+            assert (cwd / "csv").read_text() == "local work"
+            (cwd / "csv").rename(tmp_path / "saved")
+        _git("fetch", "origin", branch, cwd=cwd)
+        _git("merge", "--ff-only", "FETCH_HEAD", cwd=cwd)
+        assert writes == [{"sha": head, "merge_method": "merge"}]
+        release.set()
+        await wait_until(lambda: store.flows.get_flow(flow.id).state is models.FlowState.REVIEW)
+        assert store.attempts.get_delivery(flow.id).head_sha == head
+
+
+async def test_running_worker_reconnects_to_new_controller_and_finishes_once(
+    store, remote_flow, server_runtime, skill_repository, monkeypatch,
+):
+    # Normal disconnect must not cancel the executor. Tools and terminal journal
+    # replay on the new connection without a deployment pause or second execution.
+    flow, original, github, client, agent = remote_flow
+    SettingsStore(store.database).set_value(TextSetting.SKILL_REPOSITORY, "owner/skills", expected=None)
+    started, proceed = asyncio.Event(), asyncio.Event()
+    issuing, issue = asyncio.Event(), asyncio.Event()
+    configure = Workspace.configure_git_identity
+    read_token = github.repository_read_token
+
+    async def paused(*args, **kwargs):
+        await configure(*args, **kwargs)
+        started.set()
+        await proceed.wait()  # Disconnect during workspace preparation, before the agent starts.
+
+    async def delayed_token(repository):
+        issuing.set()
+        await issue.wait()
+        return await read_token(repository)
+
+    monkeypatch.setattr(Workspace, "configure_git_identity", paused)
+    try:
+        async with managed_tasks() as tasks:
+            old_sock, old_conn = queue_pair(close_error=True)
+            server = tasks.spawn(serve_socket(original, old_sock))
+            worker = tasks.spawn(run_worker(client, old_conn))
+            await asyncio.wait_for(started.wait(), 5)
+            job, = [j for j in store.jobs.list_jobs(flow.id) if j.kind.value == "coding"]
+            owner = client.executions[flow.id]
+            session = owner.state
+            await old_sock.close(code=1001)
+            with pytest.raises(ConnectionError, match="1001"):
+                await asyncio.wait_for(worker, 2)
+            await asyncio.wait_for(server, 2)
+            assert owner.lease() is not None
+            assert github.opened == []
+            assert store.jobs.get_job(job.id).state is models.JobState.RUNNING
+            assert store.jobs.get_job(job.id).result_received_at is None
+
+            replacement = server_runtime(github=github)
+            replacement.workers.recover_abandoned_assignments()
+            monkeypatch.setattr(github, "repository_read_token", delayed_token)
+            new_sock, new_conn = queue_pair(close_error=True)
+            tasks.spawn(serve_socket(replacement, new_sock))
+            tasks.spawn(run_worker(client, new_conn))
+            await asyncio.wait_for(issuing.wait(), 5)
+            await wait_until(lambda: client._connected)
+            proceed.set()
+            await wait_until(lambda: bool(agent.started))
+            (_, workspace), = agent.started
+            installed = workspace / ".agents/skills/style/SKILL.md"
+            assert installed.read_bytes() == (skill_repository / "style/SKILL.md").read_bytes()
+            issue.set()
+            await wait_until(lambda: session.load().acknowledged)
+            assert len(agent.started) == 1
+            assert owner.lease() is None
+            assert store.jobs.get_job(job.id).state is models.JobState.DONE
+            assert github.opened == ["feat/implement-task"]
+            receipt = session.load().terminal.result.delivery_receipt
+            assert receipt.status == "prepared"
+            assert receipt.head_sha == store.attempts.get_delivery(flow.id).head_sha
+            assert store.flows.get_flow_execution(flow.id).released_at is None
+    finally:
+        proceed.set()
+        issue.set()
+        await asyncio.gather(*(execution.shutdown() for execution in client.executions.values()))

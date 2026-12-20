@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import secrets
 import shlex
 import shutil
 from collections.abc import Iterable, Mapping
@@ -183,7 +184,17 @@ def repository_credential_environment(repository: str, token: SecretStr) -> dict
     return env
 
 
+# History can outlive the issuing worker. Give bare MCP tokens a recognizable format
+# so readers can mask them without keeping a registry of past credentials.
+_MCP_TOKEN_PREFIX = "afmcp_"
+
+
+def new_mcp_token() -> SecretStr:
+    return SecretStr(_MCP_TOKEN_PREFIX + secrets.token_hex(32))
+
+
 _SECRET_PATTERN = re.compile(
+    rf"{_MCP_TOKEN_PREFIX}[0-9a-f]{{64}}|"
     r"\b(?:gh[pousr]_[A-Za-z0-9_.-]+|github_pat_[A-Za-z0-9_]+|sgamp_[A-Za-z0-9_-]+|sk-[A-Za-z0-9_-]{16,})"
 )
 _BEARER_PATTERN = re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/-]+")
