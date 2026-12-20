@@ -59,7 +59,7 @@ uv run agentflow worker-token --name worker-1
 
 在 Worker 的独立源码目录执行 `uv sync --locked`。准备 Git、GitHub CLI（`gh`）和目标项目的工具链，安装并认证所选编码工具。默认使用 Codex，其他后端可通过 `AGENTFLOW_ALLOWED_CODING_AGENTS` 启用。
 
-要同时启用 Codex CLI 和 App Server，先升级控制端，再为 Worker 设置 `AGENTFLOW_ALLOWED_CODING_AGENTS='["codex","codex-app-server"]'` 并重启。按后端 ID 排序后，启动默认值仍为 CLI，可在新建 Flow 时选择「Codex App Server」。两个后端使用同一套 Codex 安装和登录信息，分别配置模型。App Server 每次执行启动独立的 stdio 进程，沿用现有会话历史、用量和超时设置。运行中追加的消息仍按原流程排队。两个后端可能提供同名模型，使用 Flow 工具创建子任务时，单凭模型名无法区分后端会返回 `ambiguous_model`。
+要同时启用 Codex CLI 和 App Server，先升级控制端，再为 Worker 设置 `AGENTFLOW_ALLOWED_CODING_AGENTS='["codex","codex-app-server"]'` 并重启。按后端 ID 排序后，启动默认值仍为 CLI，可在新建 Flow 时选择「Codex App Server」。两个后端使用同一套 Codex 安装和登录信息，分别配置模型。App Server 每次执行启动独立的 stdio 进程，沿用现有会话历史、用量和超时设置。运行中追加的消息仍按原流程排队。两个后端可能提供同名模型，使用 Flow 工具创建子任务时，单凭模型名无法区分后端会返回 `ambiguous_model`。 参见[迁移待办清单](docs/plan/codex-app-server-todo.md)。
 
 按[部署指南](docs/deployment/README.md#2-启动-serve-和-worker)将令牌设为 `AGENTFLOW_WORKER_TOKEN`，并在进程环境中配置 WebSocket 地址和固定的工作目录。Worker 不会自动读取 `.env`。**默认允许编码工具以 Worker 账号的权限执行命令**，启动前请隔离该账号。仅验证连接时请设置 `AGENTFLOW_TRUSTED_HOST_EXECUTION=false`。
 
