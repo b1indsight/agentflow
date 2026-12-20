@@ -23,8 +23,10 @@ async def _query(peer: Registration[WorkerMessageUnion, ServerMessageUnion]) -> 
     return reply.catalogs
 
 
-async def read_catalog(gateway: Gateway[WorkerMessageUnion, ServerMessageUnion],
-                       connections: Iterable[ServerCallbacks]) -> dict[CodingBackend, CatalogGroup]:
+async def read_catalog(
+    gateway: Gateway[WorkerMessageUnion, ServerMessageUnion],
+    connections: Iterable[ServerCallbacks], *, shared_settings: bool = False,
+) -> dict[CodingBackend, CatalogGroup]:
     """Take one live snapshot; do not count a superseded session as a second worker."""
     agents = []
     queries = []
@@ -38,7 +40,12 @@ async def read_catalog(gateway: Gateway[WorkerMessageUnion, ServerMessageUnion],
     replies = await asyncio.gather(*queries)
     groups = {}
     for backend in get_args(CodingBackend.__value__):
-        entries = [reply.get(backend) for allowed, reply in zip(agents, replies, strict=True) if backend in allowed]
+        entries = []
+        for allowed, reply in zip(agents, replies, strict=True):
+            if backend in allowed:
+                entries.append(reply.get(backend))
+            elif shared_settings and backend == "codex" and "codex-app-server" in allowed:
+                entries.append(reply.get("codex-app-server"))
         successful = [entry for entry in entries if entry is not None]
         by_id: dict[str, CatalogModel] = {}
         for models in successful:
@@ -57,4 +64,8 @@ async def matching_backends(
 ) -> list[CodingBackend]:
     """Find each online backend advertising the exact model ID, once per backend."""
     catalog = await read_catalog(gateway, connections)
-    return [name for name, group in catalog.items() if any(model.id == model_id for model in group.models)]
+    matches = [name for name, group in catalog.items() if any(model.id == model_id for model in group.models)]
+    # Preserve CLI routing for model-only requests when both Codex transports are available.
+    if "codex" in matches and "codex-app-server" in matches:
+        matches.remove("codex-app-server")
+    return matches

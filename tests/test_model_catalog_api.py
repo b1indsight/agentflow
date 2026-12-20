@@ -62,3 +62,25 @@ async def test_catalog_unions_live_workers_and_survives_partial_failure(server_r
             "status": "partial", "models": [model("d").model_dump()],
         }
         assert (await http.get("/api/settings")).json() == before
+
+
+async def test_codex_transports_share_discovery_without_ambiguous_routing(server_runtime, tmp_path, monkeypatch):
+    from app.contracts.catalog import CatalogModel
+    from app.controler.workers.catalog import matching_backends, read_catalog
+
+    runtime = server_runtime()
+    for i, allowed in enumerate((("codex", "codex-app-server"), ("codex-app-server",), ("codex",))):
+        worker = WorkerRuntime(WorkerSettings(
+            worker_id=f"w{i}", worker_token="worker-secret", allowed_coding_agents=allowed,
+            serve_ws_url="wss://unused", worker_root=tmp_path / str(i),
+        ))
+        discovery = AsyncMock(return_value=[CatalogModel(id="shared", displayName="Shared", efforts=["low"])])
+        monkeypatch.setattr(worker._agents[allowed[0]], "discover_models", discovery)
+        if len(allowed) == 2:
+            monkeypatch.setattr(worker._agents[allowed[1]], "discover_models", AsyncMock(side_effect=AssertionError))
+        async with remote_connection(runtime, worker):
+            await wait_until(lambda worker=worker: worker._connected)
+            catalog = await read_catalog(runtime.gateway, runtime.worker_sessions, shared_settings=True)
+            assert [m.id for m in catalog["codex"].models] == ["shared"]
+            discovery.assert_awaited_once()
+            assert await matching_backends(runtime.gateway, runtime.worker_sessions, "shared") == [allowed[0]]

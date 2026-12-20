@@ -318,7 +318,13 @@ class WorkerRuntime:
             return models if len(models) <= 1024 else None
 
         backends = self.settings.allowed_coding_agents
-        return dict(zip(backends, await asyncio.gather(*(discover(b) for b in backends)), strict=True))
+        # Both Codex transports use the same binary, credentials and model discovery.
+        shared = "codex" in backends and "codex-app-server" in backends
+        sources = [b for b in backends if not (shared and b == "codex-app-server")]
+        catalogs = dict(zip(sources, await asyncio.gather(*(discover(b) for b in sources)), strict=True))
+        if shared:
+            catalogs["codex-app-server"] = catalogs["codex"]
+        return catalogs
 
     def _create_execution(self, flow_id: int) -> WorkerExecution:
         state = ExecutionState(self.settings.worker_root, flow_id)

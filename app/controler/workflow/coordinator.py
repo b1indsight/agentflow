@@ -223,7 +223,7 @@ class JobCoordinator:
             # A legacy worker supports only its startup agent and rejects unknown task fields.
             if owner.allowed_coding_agents is not None:
                 prepared.coding_agent = attempt.coding_agent
-            defaults = SettingsStore(self.database).get().models.get(attempt.coding_agent)
+            defaults = SettingsStore(self.database).get().for_backend(attempt.coding_agent)
             if defaults is not None:
                 if isinstance(prepared, AskTask):
                     model, effort = defaults.utility_model, defaults.utility_effort

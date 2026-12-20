@@ -224,6 +224,9 @@ test("utility models persist independently alongside coding models", async ({
     revision: 2,
   });
   await page.goto("/console/#settings");
+  await expect(
+    page.getByRole("combobox", { name: /Codex App Server/ }),
+  ).toHaveCount(0);
   const codexUtility = ui.combobox("Codex 工具模型");
   const codexUtilityEffort = ui.combobox("Codex 工具推理强度");
   const ampUtility = ui.combobox("Amp 工具模型");

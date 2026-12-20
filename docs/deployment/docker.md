@@ -107,7 +107,7 @@ Amp 仅在 worker target 安装，固定为 `0.0.1794672034-g01d6fa`，不使用
 
 ### 可选 Amp worker
 
-`AGENTFLOW_ALLOWED_CODING_AGENTS` 未设置时只允许 Codex。要让一个**空闲且已 drain** 的
+`AGENTFLOW_ALLOWED_CODING_AGENTS` 未设置时默认授权 Codex CLI 和 Codex App Server，两者共用 Codex 模型设置，启动默认值为 CLI。要让一个**空闲且已 drain** 的
 worker 使用 Amp，在其 worker.env 中设置 `AGENTFLOW_ALLOWED_CODING_AGENTS=["amp"]`；
 `AGENTFLOW_AMP_RUN_TIMEOUT_SECONDS=1200` 是 Amp 连续无新 stdout/stderr 输出的空闲上限，
 Codex 对应 `AGENTFLOW_CODEX_RUN_TIMEOUT_SECONDS`，同样默认 1200；两者必须为正有限值。

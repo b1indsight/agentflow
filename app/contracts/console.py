@@ -26,6 +26,7 @@ from app.domain.models import (
     CodingBackend,
     FlowState,
     WorkspaceDiff,
+    shared_model_settings,
 )
 from app.domain.prerequisites import BlockReason
 
@@ -44,6 +45,7 @@ class UpdateSettingsRequest(ConsoleModel):
 
     @model_validator(mode="after")
     def _validate_model_settings(self) -> UpdateSettingsRequest:
+        self.models = shared_model_settings(self.models)
         amp = self.models.get("amp")
         if amp is not None:
             identifier = r"[A-Za-z0-9][A-Za-z0-9._-]*"

@@ -107,11 +107,25 @@ class AgentModelSettings(BaseModel):
         return value.strip() or None
 
 
+def shared_model_settings(models: dict[str, AgentModelSettings]) -> dict[str, AgentModelSettings]:
+    """Older settings may have a separate App Server row. Prefer the CLI row when both exist."""
+    if "codex-app-server" not in models:
+        return models
+    shared = models.copy()
+    shared.setdefault("codex", shared.pop("codex-app-server"))
+    return shared
+
+
 class CodingModelSettings(BaseModel):
     """Global defaults applied to new coding sessions and utility inference calls."""
 
     models: dict[str, AgentModelSettings]
     revision: int
+
+    _share_codex = field_validator("models")(shared_model_settings)
+
+    def for_backend(self, backend: CodingBackend) -> AgentModelSettings | None:
+        return self.models.get("codex" if backend == "codex-app-server" else backend)
 
 
 class Flow(BaseModel):

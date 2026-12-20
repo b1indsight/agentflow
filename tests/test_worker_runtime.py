@@ -160,7 +160,7 @@ async def test_unauthorized_coding_agent_is_rejected_before_claiming_workspace(t
     terminal = await owner.wait_terminal()
     assert isinstance(terminal, Failed) and "amp is not authorized" in terminal.error
     assert not owner.state.load().workspace_bound
-    assert runtime.settings.allowed_coding_agents == ("codex",)
+    assert runtime.settings.allowed_coding_agents == ("codex", "codex-app-server")
 
     # After restart only the journal remains; a duplicate cannot switch a failed call to Codex.
     restarted = WorkerRuntime(runtime.settings)
@@ -539,7 +539,6 @@ def test_codex_and_app_server_can_share_worker(tmp_path):
     settings = worker_settings(
         tmp_path, worker_id="worker", worker_token="secret",
         serve_ws_url="wss://control.example/connect",
-        allowed_coding_agents=("codex", "codex-app-server"),
     )
     runtime = WorkerRuntime(settings)
     executor = runtime._create_execution(1).executor
