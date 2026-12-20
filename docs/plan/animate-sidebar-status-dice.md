@@ -10,7 +10,7 @@
 
 上图使用模拟任务录制。第 4 秒，任务从进行中向下滑到待审核。第 6 秒，任务向上滑回进行中。
 
-打开[首次交付流程](../feature-walkthroughs/first-delivery.md)中的任务详情，展开侧栏和 Inbox。在[控制台浏览器用例](../../app/controler/web/e2e/console.spec.ts#L547)的模拟数据环境里，依次更新同一个 Flow，每次等侧栏同步后观察。
+打开[首次交付流程](../feature-walkthroughs/first-delivery.md)中的任务详情，展开侧栏和 Inbox。在[控制台浏览器用例](../../app/controler/web/e2e/console.spec.ts#L558)的模拟数据环境里，依次更新同一个 Flow，每次等侧栏同步后观察。
 
 ```ts
 await update({ phase: "running", lifecycle: "running" });
@@ -29,7 +29,7 @@ await update({ phase: "running", lifecycle: "running" });
 
 沿用[现有阶段定义](../../app/controler/web/types.ts#L3)和[阶段色与图标尺寸约定](../STYLE_GUIDE.md)。仅在侧栏任务行使用 CSS 立体旋转，由当前阶段决定是否播放。收尾沿用进行中阶段。无需更改接口、事件订阅或任务生命周期。看板、详情状态栏和其他位置保留原有标记。
 
-[侧栏阶段组](../../app/controler/web/App.tsx#L557)按 Flow ID 匹配更新前后的可见任务行，排除 Inbox 副本。在新位置渲染任务后，用位移让它从原位置滑入。保持[窗口化列表](../../app/controler/web/windowing.tsx#L217)的渲染范围和滚动行为。
+[侧栏阶段组](../../app/controler/web/App.tsx#L558)按 Flow ID 匹配更新前后的可见任务行，排除 Inbox 副本。在新位置渲染任务后，用位移让它从原位置滑入。保持[窗口化列表](../../app/controler/web/windowing.tsx#L217)的渲染范围和滚动行为。
 
 ## 取舍
 

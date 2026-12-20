@@ -175,6 +175,7 @@ const statusDie = (
   </span>
 );
 
+const inboxPhases = phases.filter(([p]) => p === "blocked" || p === "review");
 const sidebarGroups: {
   key: string;
   label: string;
@@ -183,7 +184,7 @@ const sidebarGroups: {
   {
     key: "inbox",
     label: "Inbox",
-    members: phases.filter(([p]) => p === "blocked" || p === "review"),
+    members: inboxPhases,
   },
   ...phases.map((phase) => ({
     key: phase[0],
@@ -581,6 +582,7 @@ function Detail({
                   {(i) => (
                     <button
                       data-slide-id={inbox ? undefined : group[i].id}
+                      data-inbox-id={inbox ? group[i].id : undefined}
                       className={`flow-tab phase-${group[i].phase}${group[i].id === id ? " active" : ""}`}
                       aria-current={group[i].id === id ? "page" : undefined}
                       onClick={() => {
@@ -693,7 +695,7 @@ class SidebarList extends Component<SidebarListProps, {}, VisibleRows | null> {
     const viewport = root.getBoundingClientRect();
     if (!viewport.height) return rows;
     for (const row of root.querySelectorAll<HTMLElement>(
-      ".rail-group > summary, .rail-group[open] :is(.flow-tab, .inbox-note)",
+      ".rail-group > summary, .rail-group[open] :is(button, .inbox-note)",
     )) {
       const rect = row.getBoundingClientRect();
       if (
@@ -722,17 +724,17 @@ class SidebarList extends Component<SidebarListProps, {}, VisibleRows | null> {
   }
 
   componentDidUpdate(
-    _props: SidebarListProps,
+    previous: SidebarListProps,
     _state: {},
     before?: VisibleRows | null,
   ) {
     if (!before?.size) return;
-    let after = this.visibleRows();
-    const moved = [...after].some(([id, { group }]) => {
-      const from = before.get(id);
-      return from && from.group !== group;
-    });
-    if (!moved) return;
+    // A phase change replaces the source button even when its destination is
+    // collapsed or offscreen. Same-phase refreshes keep the active slide.
+    const removed = [...before].some(
+      ([id, { row }]) => typeof id === "string" && !row.isConnected,
+    );
+    if (!removed) return;
 
     const timing = {
       duration: 320,
@@ -740,19 +742,38 @@ class SidebarList extends Component<SidebarListProps, {}, VisibleRows | null> {
       id: "sidebar-slide",
     };
     // On a rapid reversal, start at the painted positions but target the new layout.
-    const interrupted = this.root
-      .current!.getAnimations({ subtree: true })
-      .filter((animation) => animation.id === timing.id);
-    if (interrupted.length) {
-      for (const animation of interrupted) animation.cancel();
-      after = this.visibleRows();
+    for (const animation of this.root.current!.getAnimations({
+      subtree: true,
+    })) {
+      if (animation.id === timing.id) animation.cancel();
     }
+    const after = this.visibleRows();
+    const moved = [...after].some(([id, { group }]) => {
+      const from = before.get(id);
+      return from && from.group !== group;
+    });
+    if (!moved) return;
+
+    // A clipped or virtualized Inbox entry may already belong to the list.
+    const previousInbox = new Set(
+      inboxPhases.flatMap(([phase]) =>
+        previous.columns[phase].items.map((item) => item.id),
+      ),
+    );
     for (const [id, { row, group, center }] of after) {
       const from = before.get(id);
       if (!from) {
-        // Give the displaced headings time to clear the new Inbox entry.
-        if (group.classList.contains("rail-inbox"))
-          row.animate({ opacity: [0, 0, 1] }, timing);
+        // Retargeting movement must not interrupt an ongoing fade.
+        if (
+          group.classList.contains("rail-inbox") &&
+          (row.classList.contains("inbox-note") ||
+            (row.dataset.inboxId &&
+              !previousInbox.has(Number(row.dataset.inboxId))))
+        )
+          row.animate(
+            { opacity: [0, 0, 1] },
+            { ...timing, id: "sidebar-fade" },
+          );
         continue;
       }
       const offset = from.center - center;
