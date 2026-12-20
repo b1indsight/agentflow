@@ -19,6 +19,7 @@ from app.contracts.protocol.common import (
     ConnectionEpoch,
     MessageId,
     ProtocolModel,
+    ProtocolVersion,
     ToolCall,
     ToolResult,
     ValidationErrorResult,
@@ -183,7 +184,7 @@ class Message[Payload: ToolCall | ToolResult](ProtocolModel):
     performs static checks only; receipt ACKs confer no business completion or authority.
     """
 
-    protocol_version: Literal[59]
+    protocol_version: ProtocolVersion
     _no_payload_error: ClassVar[str | None] = None
 
     message_id: MessageId
