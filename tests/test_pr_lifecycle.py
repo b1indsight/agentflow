@@ -529,6 +529,25 @@ async def test_initial_close_before_final_commit_keeps_identity_without_authoriz
     assert store.attempts.get_current_attempt(flow).codex_session_id is None
 
 
+async def test_close_retires_unstarted_assignment_once(store, lifecycle_flow, lifecycle_resources, monkeypatch):
+    flow, _ = lifecycle_flow
+    enqueue_job(store, flow.id, models.JobKind.INITIAL)
+    register_worker(store, "worker", repo=flow.repo, epoch="epoch")
+    assigned = store.assignments.assign_job("worker", "token", "epoch")
+    retired = []
+    original = AssignmentStore.retire_queued_work
+
+    def retire(self, flow_id, **kwargs):
+        retired.append(flow_id)
+        original(self, flow_id, **kwargs)
+
+    monkeypatch.setattr(AssignmentStore, "retire_queued_work", retire)
+    await check(store, flow, GitHub(flow))
+    assert retired == [flow.id]
+    assert store.jobs.get_job(assigned.id).state is models.JobState.FAILED
+    assert store.flows.get_flow(flow.id).state is models.FlowState.ARCHIVED
+
+
 def test_close_and_queued_retirement_roll_back_together(store, lifecycle_flow, monkeypatch):
     flow, _ = lifecycle_flow
     queued = enqueue_job(store, flow.id, models.JobKind.INITIAL)

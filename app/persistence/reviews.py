@@ -38,6 +38,12 @@ _CURRENT = ("NOT EXISTS (SELECT 1 FROM review_versions n"
 _KIND_CODES = {ReviewItemKind.REVIEW_BODY: 1, ReviewItemKind.INLINE: 2, ReviewItemKind.CONVERSATION: 3}
 _BATCH_COLUMNS = ",".join(f"b.{name}" for name in ReviewBatch.model_fields)
 
+_REVIEWABLE = f"{LIVE_FLOW_SQL} AND a.delivery_state='open' AND NOT a.awaiting_input"
+_TRIAGE_FROM = (
+    " FROM review_batches b JOIN flows f ON f.id=b.flow_id JOIN attempts a ON a.id=f.current_attempt_id"
+    f" WHERE b.attempt_id=a.id AND b.state='ready' AND b.job_id IS NULL AND {_REVIEWABLE}"
+)
+
 
 class ReviewStore(Repository):
     """Use the database clock and explicit transaction views; never hold locks across I/O."""
@@ -273,12 +279,13 @@ class ReviewStore(Repository):
         flow_id, attempt_id = flow.id, flow.current_attempt_id
         if attempt_id is None:
             return None
-        attempt = AttemptStore(self._db).get_current_attempt(flow)
-        if attempt.awaiting_input or attempt.delivery is None or attempt.delivery.state is not DeliveryState.OPEN:
-            return None
-        if (not self._db.exists("SELECT 1 FROM review_buffers WHERE flow_id=%s AND due_at<=%s",
-                                (flow_id, self._db.now()))
-                or self.has_active_batch(flow_id)):
+        candidate = self._db.one(
+            "SELECT a.delivery_pr_number FROM review_buffers r JOIN flows f ON f.id=r.flow_id"
+            " JOIN attempts a ON a.id=f.current_attempt_id"
+            f" WHERE f.id=%s AND a.id=%s AND r.due_at<=%s AND {_REVIEWABLE}",
+            (flow_id, attempt_id, self._db.now()),
+        )
+        if candidate is None or self.has_active_batch(flow_id):
             return None
         feedback = sorted(self.pending(flow_id, for_batch=True), key=lambda item: item.item_id)
         has_unused_signal = self._has_unused_signal(flow_id, feedback)
@@ -291,8 +298,10 @@ class ReviewStore(Repository):
         )
         batch = self.create_batch(flow, trigger=decision.trigger, feedback=feedback)
         if decision.instruction is not None:
+            if candidate["delivery_pr_number"] is None:
+                raise ValueError(f"flow {flow.id} has no pull request")
             job = JobStore(self._db).enqueue_job(flow, JobKind.CODING, {
-                "pr_number": attempt.delivery.required_pr_number,
+                "pr_number": candidate["delivery_pr_number"],
                 "instruction": decision.instruction, "purpose": "code",
             })
             self.advance(batch.id, job)
@@ -322,28 +331,13 @@ class ReviewStore(Repository):
 
     def pending_triage(self) -> list[ReviewBatch]:
         """Read unfinished prerequisites; they have no job or execution ownership."""
-        return self._db.all(
-            f"SELECT {_BATCH_COLUMNS} FROM review_batches b JOIN flows f ON f.id=b.flow_id"
-            " JOIN attempts a ON a.id=b.attempt_id"
-            f" WHERE b.state='ready' AND b.job_id IS NULL AND {LIVE_FLOW_SQL}"
-            " AND b.attempt_id=f.current_attempt_id"
-            " AND a.delivery_state='open' AND NOT a.awaiting_input ORDER BY b.id",
-            model=ReviewBatch,
-        )
+        return self._db.all(f"SELECT {_BATCH_COLUMNS}{_TRIAGE_FROM} ORDER BY b.id", model=ReviewBatch)
 
     def current(self, batch: ReviewBatch) -> bool:
-        """Check under the workflow lock before accepting a batch prerequisite."""
-        flow = FlowStore(self._db).get_flow(batch.flow_id)
-        delivery = AttemptStore(self._db).get_delivery(batch.flow_id)
-        fresh = self.get_batch(batch.id)
-        return (
-            flow is not None
-            and flow.accepts(JobKind.CODING)
-            and flow.current_attempt_id == batch.attempt_id
-            and delivery is not None
-            and delivery.state is DeliveryState.OPEN
-            and fresh.state is BatchState.READY
-            and fresh.job_id is None
+        """Recheck the same eligibility under the workflow lock after remote I/O."""
+        return self._db.exists(
+            f"SELECT 1{_TRIAGE_FROM} AND b.id=%s AND b.flow_id=%s AND b.attempt_id=%s",
+            (batch.id, batch.flow_id, batch.attempt_id),
         )
 
     def get_batch(self, batch_id: int) -> ReviewBatch:

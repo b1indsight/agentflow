@@ -18,6 +18,9 @@ class DeliveryState(StrEnum):
     MERGED = "merged"
 
 
+SUPERSEDING_DELIVERY_STATES = frozenset({DeliveryState.CLOSED, DeliveryState.MERGED})
+
+
 class FlowDelivery(BaseModel):
     """The branch and pull request belonging to a specific Attempt."""
 
@@ -45,7 +48,7 @@ class FlowDelivery(BaseModel):
 
     def supersedes(self, kind: JobKind) -> bool:
         """Closing a PR retires coding and review intent. Local merge notices survive."""
-        return self.state in {DeliveryState.CLOSED, DeliveryState.MERGED} and kind is not JobKind.ARCHIVE
+        return self.state in SUPERSEDING_DELIVERY_STATES and kind is not JobKind.ARCHIVE
 
 
 type CodingBackend = Literal["codex", "amp", "agy"]
