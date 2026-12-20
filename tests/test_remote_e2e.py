@@ -157,26 +157,29 @@ async def test_mcp_create_flow_discovers_model_on_the_calling_connection(store, 
     model = CatalogModel(id="custom-model", displayName="Custom model", efforts=[])
     monkeypatch.setattr(agent, "discover_models", AsyncMock(return_value=[model]))
     start = agent.start
-    ready = asyncio.Future()
+    endpoints = asyncio.Queue()
 
     async def expose_endpoint(task, cwd, *, context, **kwargs):
         if context is None or context.github is None:
             return await start(task, cwd, context=context, **kwargs)
-        if not ready.done():
-            ready.set_result(context)
+        endpoints.put_nowait(context)
         await asyncio.Event().wait()
 
     monkeypatch.setattr(agent, "start", expose_endpoint)
     async with remote_connection(server, worker), httpx.AsyncClient(trust_env=False) as client:
-        context = await asyncio.wait_for(ready, 10)
-        result = await call_mcp(client, context, "create_flow", task_content="Add tests", model=model.id)
+        context = await asyncio.wait_for(endpoints.get(), 10)
+        # The paused caller never pushes its working branch. Both children need the published base.
+        result = await call_mcp(client, context, "create_flow", task_content="Add tests",
+                                base_branch=flow.base_branch, model=model.id)
         created = store.flows.get_flow(result["flow_id"])
         assert created.id != flow.id
         attempt = store.attempts.get_current_attempt(created)
         assert (attempt.coding_agent, attempt.coding_model) == ("codex", model.id)
         later = await call_mcp(client, context, "create_flow", task_content="Integrate tests",
-                               base_branch="trunk", depends_on=[created.id])
+                               base_branch=flow.base_branch, depends_on=[created.id])
         waiting = later["flow_id"]
+        # Observe the dependency after its checkout, even when the worker is slow.
+        await asyncio.wait_for(endpoints.get(), 10)
         page = await call_mcp(client, context, "search_flows", q=str(waiting))
         item = next(row for row in page["items"] if row["id"] == waiting)
         assert item["depends_on"] == item["start_wait"]["pending"] == [created.id]
