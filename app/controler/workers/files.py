@@ -26,17 +26,29 @@ class FileService(BoundedQueryBroker[FileFailure]):
         super().__init__(peers, error_type=FileFailure, timeout=10.0)
         self.store = FileLinkStore(database)
 
-    async def read(self, link_id: str) -> bytes:
-        """Retrieve current bytes with no cache or retry on a different connection."""
+    async def _query(self, link_id: str, *, markdown_links: bool) -> tuple[str, FileResult]:
+        """Query the registering worker without retrying on a different connection."""
         if not re.fullmatch(r"[0-9a-f]{32}", link_id):
             raise FileFailure("file_not_found")
         link = await asyncio.to_thread(self.store.get, link_id)
         if link is None:
             raise FileFailure("file_not_found")
-        request = FileQuery(**call_header(), method="worker.file_read", file_id=link.file_id)
+        request = FileQuery(**call_header(), method="worker.file_read", file_id=link.file_id,
+                            markdown_links=markdown_links)
         response, _ = await self.request(link.worker_id, request, FileResult)
         if response.error is not None:
             raise FileFailure(response.error)
+        if markdown_links != (response.references is not None):
+            raise FileFailure("invalid_response")
+        return link.worker_id, response
+
+    async def markdown_links(self, link_id: str) -> dict[str, str]:
+        worker, result = await self._query(link_id, markdown_links=True)
+        return {digest: (await asyncio.to_thread(self.store.register, worker, handle)).link_id
+                for digest, handle in (result.references or {}).items()}
+
+    async def read(self, link_id: str) -> bytes:
+        _, response = await self._query(link_id, markdown_links=False)
         assert response.content_base64 is not None
         try:
             content = base64.b64decode(response.content_base64, validate=True)

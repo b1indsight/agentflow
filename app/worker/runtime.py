@@ -86,6 +86,7 @@ from app.worker.agents.amp.archive import AmpThreadArchives
 from app.worker.agents.base import CodingAgent
 from app.worker.agents.codex import CodexAgent
 from app.worker.agents.history_links import link_history
+from app.worker.agents.markdown_files import markdown_files
 from app.worker.agents.model_catalog import CatalogUnavailable
 from app.worker.agents.permissions import FULL_ACCESS
 from app.worker.config import WorkerSettings
@@ -469,6 +470,13 @@ class WorkerRuntime:
             request_id=task.request_id, request_digest=task.digest, text=result.last_message,
             adapter_version=adapter_version, model=result.model,
         )
+
+    async def read_linked_file(self, file_id: str, *, markdown_links: bool) -> bytes | dict[str, str]:
+        agent, source = await self.resolve_file(file_id)
+        content = await agent.read_file(source, root=self.settings.worker_root)
+        if not markdown_links:
+            return content
+        return await asyncio.to_thread(markdown_files, source, content, agent.backend, self.files)
 
     async def resolve_file(self, file_id: str) -> tuple[CodingAgent, dict[str, JsonValue]]:
         """Recover the registering backend independently of active Flows and coding settings."""

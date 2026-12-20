@@ -7942,3 +7942,106 @@ test("Agy shows session totals and the matching model quota after reconnect", as
     await page.keyboard.press("Escape");
   }
 });
+
+for (const width of [1440, 390]) {
+  test(`worker file Markdown navigation, math and safe HTML at ${width}px`, async ({
+    page,
+    ui,
+  }) => {
+    await page.setViewportSize({ width, height: 900 });
+    const id = "e".repeat(32),
+      related = "a".repeat(32);
+    await mockEditorLinks(page, [id], ["guide.md"]);
+    const body = [
+      "# 使用指南",
+      "[下一节](#示例-1) · [网站](https://example.org) · [相对文档](./readme.md#目的地)",
+      "行内公式 $x^2$ 和脚注[^a]，再次引用[^a]。",
+      "$$\n\\frac{a}{b} = c\n$$",
+      "<details><summary>查看详情</summary>H<sub>2</sub>O <sup>2</sup></details>",
+      ...["NOTE", "TIP", "WARNING", "IMPORTANT", "CAUTION"].map(
+        (type) => `> [!${type}]\n> 支持 **Markdown** 格式。`,
+      ),
+      "## 示例",
+      "## 示例",
+      '<script>alert(1)</script><iframe src="/unsafe"></iframe><a href="javascript:alert(1)">危险</a>',
+      '<img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAAD0lEQVR4nGP4X+Uupe8AAAprAkohTMgDAAAAAElFTkSuQmCC" alt="小图" onload="alert(1)">',
+      "![工作区图片](pic.png) ![矢量图](chart.svg) ![失效图片](https://example.org/missing.png)",
+      "[^a]: 参考说明",
+    ].join("\n\n");
+    await page.route(`**/api/files/${id}`, (route) => route.fulfill({ body }));
+    const { createHash } = await import("node:crypto");
+    await mockJson(page, `**/api/files/${id}/markdown-links`, {
+      [createHash("sha256").update("./readme.md").digest("hex")]: related,
+      [createHash("sha256").update("chart.svg").digest("hex")]: "c".repeat(32),
+      [createHash("sha256").update("pic.png").digest("hex")]: "b".repeat(32),
+    });
+    await page.route(`**/api/files/${related}`, (route) =>
+      route.fulfill({ body: "# 另一个文件\n\n## 目的地" }),
+    );
+    await page.route("**/api/files/" + "c".repeat(32), (route) =>
+      route.fulfill({
+        body: '<svg xmlns="http://www.w3.org/2000/svg" width="23" height="4" onload="alert(1)"/>',
+      }),
+    );
+    await page.route("https://example.org/missing.png", (route) =>
+      route.abort(),
+    );
+    await page.route("**/api/files/" + "b".repeat(32), (route) =>
+      route.fulfill({
+        body: Buffer.from(
+          "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAAD0lEQVR4nGP4X+Uupe8AAAprAkohTMgDAAAAAElFTkSuQmCC",
+          "base64",
+        ),
+      }),
+    );
+    await page.goto("/console/#flow/42/conversation");
+    await ui.link("打开0").click();
+    const viewer = ui.region("文件查看器");
+    await within(viewer).exactButton("预览").click();
+    const doc = viewer.locator(".file-markdown");
+    await expect(doc.locator(".katex")).toHaveCount(2);
+    await expect(doc.locator(".katex-display")).toHaveCount(1);
+    await expect(doc.locator(".markdown-alert strong")).toHaveCount(5);
+    await expect(
+      doc.locator('script,iframe,[onload],a[href^="javascript:"]'),
+    ).toHaveCount(0);
+    await expect(doc.getByRole("link", { name: "网站" })).toHaveAttribute(
+      "rel",
+      "noopener noreferrer",
+    );
+    await expect(doc.getByRole("img", { name: "小图" })).toHaveJSProperty(
+      "naturalWidth",
+      2,
+    );
+    await expect(doc.getByRole("img", { name: "工作区图片" })).toHaveJSProperty(
+      "naturalWidth",
+      2,
+    );
+    await expect(doc.getByRole("img", { name: "矢量图" })).toHaveJSProperty(
+      "naturalWidth",
+      23,
+    );
+    await expect(doc.getByText("失效图片", { exact: true })).toBeVisible();
+    await doc.getByText("查看详情").click();
+    await expect(doc.locator("sub")).toHaveText("2");
+    await doc.getByText("目录", { exact: true }).press("Enter");
+    const toc = doc.getByRole("navigation", { name: "文档目录" });
+    await expect(toc.getByRole("link")).toHaveCount(3);
+    await expectNoOverflow(viewer);
+    await shot(page, `markdown-preview-${width}`);
+    const url = page.url();
+    const second = doc.getByRole("heading", { name: /示例/ }).last();
+    await toc.getByText("示例").last().click();
+    await expect(second).toBeFocused();
+    await doc.getByText("下一节").click();
+    await expect(second).toBeFocused();
+    const ref = doc.locator("[data-footnote-ref]").last();
+    await ref.click();
+    await expect(doc.locator(".footnotes li")).toBeFocused();
+    await doc.locator("[data-footnote-backref]").last().click();
+    await expect(ref).toBeFocused();
+    expect(page.url()).toBe(url);
+    await doc.getByText("相对文档").click();
+    await expect(page.getByRole("heading", { name: /目的地/ })).toBeFocused();
+  });
+}

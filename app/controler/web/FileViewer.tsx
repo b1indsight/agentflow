@@ -1,13 +1,10 @@
-import { useMemo, useRef, useState } from "react";
-import Markdown, { type Components } from "react-markdown";
-import remarkGfm from "remark-gfm";
+import { useEffect, lazy, Suspense, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { CodeXml, Download, Eye, RefreshCw } from "lucide-react";
-import { markdownComponents, MarkdownPre } from "./activity";
 import { MermaidPreview } from "./MermaidPreview";
 import { ApiError } from "./api";
 import { Button } from "./components/ui/button";
-import { readFile, type FilePreview } from "./files";
+import { readFile, type FilePreview, type WorkerFile } from "./files";
 import { parserForFile, sourceLines } from "./fileSyntax";
 import { useAbortableEffect, useScrollSentinel } from "./hooks";
 import { CODE_LINES, textEnd, WindowList } from "./windowing";
@@ -160,18 +157,19 @@ function previewFormat(filename: string | null): PreviewFormat | undefined {
   }
 }
 
-const fileMarkdown: Components = {
-  ...markdownComponents,
-  pre: (props) => <MarkdownPre {...props} Mermaid={MermaidPreview} />,
-  a: ({ children }) => <span>{children}</span>,
-  img: ({ alt }) => <span>{alt}</span>,
-};
+const MarkdownPreview = lazy(() => import("./MarkdownPreview"));
 
 function TextPreview({
   format,
+  linkId,
+  navigation,
+  onOpen,
   text,
 }: {
   format: PreviewFormat;
+  linkId: string;
+  navigation?: WorkerFile["navigation"];
+  onOpen: (file: WorkerFile) => void;
   text: string;
 }) {
   switch (format) {
@@ -189,15 +187,14 @@ function TextPreview({
       return <MermaidPreview text={text} />;
     case "markdown":
       return (
-        <div className="markdown-body file-markdown">
-          <Markdown
-            remarkPlugins={[remarkGfm]}
-            skipHtml
-            components={fileMarkdown}
-          >
-            {text}
-          </Markdown>
-        </div>
+        <Suspense fallback={<p role="status">正在加载预览…</p>}>
+          <MarkdownPreview
+            text={text}
+            linkId={linkId}
+            navigation={navigation}
+            onOpen={onOpen}
+          />
+        </Suspense>
       );
   }
 }
@@ -206,13 +203,20 @@ function TextPreview({
 export default function FileViewer({
   linkId,
   filename,
+  navigation,
+  onOpen,
   target,
 }: {
   linkId: string;
   filename: string | null;
+  navigation?: WorkerFile["navigation"];
+  onOpen: (file: WorkerFile) => void;
   target: "inline" | HTMLElement | null;
 }) {
-  const [rendered, setRendered] = useState(false);
+  const [rendered, setRendered] = useState(Boolean(navigation));
+  useEffect(() => {
+    if (navigation) setRendered(true);
+  }, [navigation]);
   const toggleLabel = rendered ? "查看源码" : "预览";
   const ToggleIcon = rendered ? CodeXml : Eye;
   const [attempt, setAttempt] = useState(0);
@@ -311,7 +315,13 @@ export default function FileViewer({
         {state.kind === "ready" &&
           (state.preview.kind === "text" ? (
             format && rendered ? (
-              <TextPreview format={format} text={state.preview.text} />
+              <TextPreview
+                linkId={linkId}
+                navigation={navigation}
+                onOpen={onOpen}
+                format={format}
+                text={state.preview.text}
+              />
             ) : (
               <>
                 {state.size === 0 && <p>空文件</p>}

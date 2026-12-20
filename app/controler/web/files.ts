@@ -4,7 +4,11 @@ import { jsonCacheBytes, SessionCache } from "./sessionCache";
 const FILE_BYTES = 512 * 1024;
 const fileId = /^[0-9a-f]{32}$/;
 
-export type WorkerFile = { id: string; name: string | null };
+export type WorkerFile = {
+  id: string;
+  name: string | null;
+  navigation?: { fragment: string };
+};
 
 type Preview =
   | { kind: "text"; text: string }

@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Annotated, Literal
+from typing import Annotated, Literal, Self
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from app.contracts.catalog import CatalogModel
 from app.contracts.conversation import ConversationError, HistoryPage, SessionId
@@ -52,6 +52,7 @@ class FileRegister(ToolCall):
 class FileQuery(ToolCall):
     method: Literal["worker.file_read"]
     file_id: FileId
+    markdown_links: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class FileRegistered(ToolResult):
@@ -63,8 +64,14 @@ class FileRegistered(ToolResult):
 
 
 class FileResult(ToolResult):
-    _outcome_spec = ("content_base64", "error", "file result requires exactly one outcome")
-
     method: Literal["worker.file_read"]
+    references: dict[Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")], FileId] | None = Field(
+        default=None, max_length=16, exclude_if=lambda value: value is None)
     content_base64: str | None = Field(default=None, max_length=MAX_FILE_BASE64)
     error: FileError | None = None
+
+    @model_validator(mode="after")
+    def _check_outcome(self) -> Self:
+        if sum(value is not None for value in (self.references, self.content_base64, self.error)) != 1:
+            raise ValueError("file result requires exactly one outcome")
+        return self

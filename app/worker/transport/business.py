@@ -158,8 +158,10 @@ class WorkerBusinessCallbacks:
 
     async def _read_file(self, call: FileQuery) -> FileResult:
         try:
-            agent, source = await self.runtime.resolve_file(call.file_id)
-            content = await agent.read_file(source, root=self.runtime.settings.worker_root)
+            content = await self.runtime.read_linked_file(
+                call.file_id, markdown_links=call.markdown_links)
+            if isinstance(content, dict):
+                return FileResult(**result_header(call.message_id), method=call.method, references=content)
             return FileResult(**result_header(call.message_id), method=call.method,
                               content_base64=base64.b64encode(content).decode())
         except FileFailure as error:

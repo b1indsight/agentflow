@@ -269,8 +269,19 @@ HTTP/RPC 仍只接收随机 ID。文件名片段须通过长度、解码与路�
 整页刷新会清空缓存，容量不足时先淘汰最久未用的预览。每次按实际响应流限制最多 512 KiB，空文件也可查看。
 超限时预览与同一 API 下载均不可用，不提示绕过限额。UTF-8 文本、Markdown、HTML 和 SVG
 默认按带行号的等宽转义源码分段显示（每段最多 8192 字符、200 行）。
-非空的 HTML（`.html`、`.htm`）、SVG（`.svg`）、Markdown（`.md`、`.markdown`）和 Mermaid（`.mmd`、`.mermaid`）可在工具栏切换「预览」和「查看源码」，无需重新读取。
-HTML 在沙箱中静态展示，支持内联样式和内嵌图片；SVG 按图片显示；Markdown 支持 GFM，忽略原始 HTML，链接和图片仅显示文字。预览不执行脚本或加载外部资源。
+非空的 HTML（`.html`、`.htm`）、SVG（`.svg`）、Markdown（`.md`、`.markdown`）和 Mermaid（`.mmd`、`.mermaid`）可在工具栏切换「预览」和「查看源码」，切换时复用文件正文。
+HTML 在沙箱中静态展示，支持内联样式和内嵌图片。SVG 按图片显示。这两种预览不加载外部资源。
+
+Markdown 文件预览支持 GFM、折叠目录、标题锚点、脚注往返和 NOTE、TIP、IMPORTANT、WARNING、CAUTION 提示块。
+用 `$…$` 写行内公式，在独立的两行 `$$` 之间写块级公式。预览先过滤 HTML，再用本地 KaTeX 排版。
+可以使用 `details`、`summary`、`sub`、`sup` 等标签。脚本、事件属性、任意样式和 iframe 会被过滤。
+页内跳转只作用于当前文件栏。HTTP(S) 外链在新标签页打开，远程图片按需匿名跨域加载，不发送来源地址，图片服务器需允许跨域读取。
+支持内嵌的 Base64 PNG、JPEG、GIF 和 WebP。图片不可用时显示替代文字。
+
+预览含链接或图片的 Markdown 时，浏览器可用文件 ID 请求 `GET /api/files/{link_id}/markdown-links`。
+Worker 重新读取已登记的工作区文档，从正文提取前 16 个不同的相对引用，只登记同一工作区内不超过 512 KiB 的普通文件。
+隐藏路径、符号链接和多硬链接文件不登记。接口仅返回文中相对路径的 SHA-256 摘要与公开文件 ID 的对应关系，不接受浏览器提交路径。
+相对链接在文件页签中打开，链接到另一份 Markdown 时切到预览并定位到指定标题。
 Markdown 文件的 `mermaid` 代码块和独立 Mermaid 文件支持 `flowchart`、`graph` 流程图。进入预览并靠近可见区域时，浏览器在独立的 Web Worker 中用 Pele 生成静态 SVG，禁用图中链接和图片。图表以图片展示，宽图可在栏内横向滚动。
 每张图最多 50,000 个字符、500 条边。语法不支持、超限、加载失败或生成超过 5 秒时，该图显示提示和可复制的源码。离开预览会终止未完成的渲染。会话正文仍按代码块显示。
 查看器按文件扩展名给 JS/JSX、TS/TSX、Python、Rust（`.rs`）、JSON、YAML、CSS、HTML、XML/SVG 和 Markdown 源码着色；没有匹配的扩展名时保留纯文本。
@@ -348,6 +359,7 @@ PNG/JPEG/GIF/WebP 必须通过内容签名和浏览器解码验证，才以已�
 | `SettingsPage.tsx`                   | 编码默认值草稿、版本冲突与未知保存结果的回读核对     |
 | `activity.tsx`                       | 作者分组、结构化活动、安全 Markdown 与原文工具输出   |
 | `FileViewer.tsx` / `files.ts`        | 详情内文件预览、精确链接识别与有界原始字节读取       |
+| `MarkdownPreview.tsx`                | 文件内导航、安全 HTML、提示块、公式和相对引用        |
 | `MermaidPreview.tsx`                 | 流程图的按需加载、主题、图片展示与失败回退           |
 | `mermaid.worker.ts`                  | 在浏览器内解析 Mermaid 流程图并生成静态 SVG          |
 | `DiffWindow.tsx`                     | 编辑 patch 的有界窗口、行号与行内高亮                |
