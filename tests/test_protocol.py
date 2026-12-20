@@ -7,10 +7,11 @@ import pytest
 from pydantic import JsonValue, ValidationError
 
 from app.contracts.protocol import execution, messages
-from app.contracts.protocol.common import PROTOCOL_VERSION, call_header
-from app.contracts.protocol.tools import FlowToolRequest
+from app.contracts.protocol.common import PROTOCOL_VERSION, call_header, result_header
+from app.contracts.protocol.tools import FlowToolRequest, FlowToolResponse
 from app.contracts.protocol.workspace import FlowArchived
 from app.domain.models import Job, JobKind, JobState
+from tests.wire import server_message, worker_message
 
 
 def test_execute_request_requires_a_claim_and_its_own_attempt() -> None:
@@ -486,3 +487,45 @@ def test_ask_task_and_result_protocol_contracts() -> None:
         execution.AssignmentArguments.model_validate({
             **IDENTITY, "flow_id": 3, **LOCATION, "task": TASK, "utility_model": "fast",
         })
+
+
+@pytest.mark.parametrize("receipt", [
+    {"status": "prepared", "head_sha": "abc", "delivery_version": 2},
+    {"status": "opened", "pr_number": 17, "url": "https://github.com/owner/repo/pull/17",
+     "head_sha": "abc", "delivery_version": 2},
+], ids=["prepared", "opened"])
+def test_current_receipts_round_trip_through_tool_and_terminal_messages(receipt):
+    response = FlowToolResponse.model_validate(
+        {
+            **result_header("1" * 32),
+            "method": "flow.open_pr",
+            "call_id": "open-pr",
+            "result": receipt,
+        }
+    )
+    assert response.model_dump(mode="json")["result"] == receipt
+    assert messages.parse_server_message(
+        server_message(response, epoch="epoch").model_dump_json()
+    ).payload == [response]
+    terminal = execution.Succeeded.model_validate(
+        {
+            "job_id": 1,
+            "assignment_token": "token",
+            "result": {
+                "session_id": "session",
+                "last_message": "done",
+                "exit_code": 0,
+                "delivery_receipt": receipt,
+            },
+        }
+    )
+    message = execution.ExecuteResult(
+        **result_header(execution.execution_call_id(1, "token"), execution.terminal_id(terminal)),
+        method="worker.execute",
+        job_id=1,
+        assignment_token="token",
+        result=terminal.result,
+    )
+    restored = messages.parse_worker_message(worker_message(message, epoch="epoch").model_dump_json())
+    assert restored.payload == [message]
+    assert restored.payload[0].result.delivery_receipt == response.result

@@ -1509,10 +1509,10 @@ wire 版本不变；JSON schema 中的类名标题与对应引用随重命名更
 [S13]: https://github.com/b1indsight/agentflow/blob/086e68efe55403e2c7c66b23771e2db3cf78bcbd/app/controler/runtime.py#L66-L105
 [S14]: https://github.com/b1indsight/agentflow/blob/086e68efe55403e2c7c66b23771e2db3cf78bcbd/app/contracts/protocol.py#L286-L484
 [S15]: https://github.com/b1indsight/agentflow/blob/086e68efe55403e2c7c66b23771e2db3cf78bcbd/app/controler/workflow/tools.py#L46-L71
-[S16]: https://github.com/b1indsight/agentflow/blob/086e68efe55403e2c7c66b23771e2db3cf78bcbd/tests/test_protocol.py#L185-L193
+[S16]: https://github.com/b1indsight/agentflow/blob/086e68efe55403e2c7c66b23771e2db3cf78bcbd/tests/test_protocol.py#L186-L194
 [S17]: https://github.com/b1indsight/agentflow/blob/086e68efe55403e2c7c66b23771e2db3cf78bcbd/tests/test_flow_tools.py#L383-L391
 [S18]: https://github.com/b1indsight/agentflow/blob/086e68efe55403e2c7c66b23771e2db3cf78bcbd/app/contracts/conversation.py#L106-L117
-[S19]: https://github.com/b1indsight/agentflow/blob/086e68efe55403e2c7c66b23771e2db3cf78bcbd/tests/test_protocol.py#L299-L325
+[S19]: https://github.com/b1indsight/agentflow/blob/086e68efe55403e2c7c66b23771e2db3cf78bcbd/tests/test_protocol.py#L300-L326
 [S20]: https://github.com/b1indsight/agentflow/blob/086e68efe55403e2c7c66b23771e2db3cf78bcbd/app/persistence/workers.py#L479-L527
 [S21]: https://github.com/b1indsight/agentflow/blob/086e68efe55403e2c7c66b23771e2db3cf78bcbd/app/controler/workflow/coordinator.py#L505-L520
 [S22]: https://github.com/b1indsight/agentflow/blob/086e68efe55403e2c7c66b23771e2db3cf78bcbd/app/worker/execution/lifecycle.py#L347-L404

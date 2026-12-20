@@ -85,9 +85,9 @@ def _plan_stale(flow: Flow, job: Job, plan: ResultPlan) -> bool:
 
 **现有公开行为回归优先，不为 helper 单独新增永久测试。** 先运行 `test_coordinator.py`、`test_result_recovery.py`、`test_revision_recovery.py`、`test_archive_status.py`、`test_archive_recovery.py` 和 `test_merge.py`。重点保留以下可观察结果：
 
-- merge/cancel 发生在远程查询与 dispatch 之间，不产生新评论、review 或错误的 session/delivery 更新。[I/O 后合并](../../tests/test_result_recovery.py#L322-L346)、[校验或提交前合并](../../tests/test_revision_recovery.py#L490-L524)。
+- merge/cancel 发生在远程查询与 dispatch 之间，不产生新评论、review 或错误的 session/delivery 更新。[I/O 后合并](../../tests/test_result_recovery.py#L322-L346)、[校验或提交前合并](../../tests/test_revision_recovery.py#L499-L533)。
 - 已发评论结果未知时不重发；有远端回执才结清，没有回执继续 pending。[merge/cancel 对账矩阵](../../tests/test_result_recovery.py#L349-L398)。
-- BLOCKED 中的已核验结果仍能在显式 retry 后完成；merge/cancel 后不再派发旧结果的副作用。[失败通知恢复](../../tests/test_revision_recovery.py#L401-L487)。
+- BLOCKED 中的已核验结果仍能在显式 retry 后完成；merge/cancel 后不再派发旧结果的副作用。[失败通知恢复](../../tests/test_revision_recovery.py#L411-L496)。
 - 当前轮归档通知正常完成，旧轮次只观察已发送写入，新 Issue owner 的标签不被覆盖，伪造通知仍被拒绝。[通知恢复与身份边界](../../tests/test_archive_status.py#L140-L254)。
 
 **临时等价性与简化对照：** 遍历 FlowState、ArchiveReason、JobKind、当前/旧轮次、delivery 缺失及各状态，将原内联表达式与拟议方法比较；对 plan 另覆盖 attempt 相同/不同（含 None）以及无 archive/ARCHIVE 结果/merge notice。分别检查各调用阶段，不能拿一个 helper 的结果作为另一个 helper 的预期。包括 ARCHIVE kind 相同、plan.archive 却为空的反例，证明两组规则不能合并；也包括 BLOCKED 下拒绝新派发但允许旧结果恢复的对照。保留 `_prepare` 两个返回路径的 plan.attempt_id，对照 `_dispatch` 两种异常归属。临时脚本运行后删除，结论记入本记录。

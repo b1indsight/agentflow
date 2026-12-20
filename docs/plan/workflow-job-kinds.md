@@ -33,7 +33,7 @@
 - 已核验 revision/archive 的 GitHub effect 失败，只重新启用失败 effect；不重新运行 worker。
 - 未确认停止、未结清执行和不确定的远端写入继续拒绝重试；拒绝代码及事务回滚不变。
 
-依据：[通知重试](../../tests/test_archive_status.py#L140-L191)、[修订通知恢复](../../tests/test_revision_recovery.py#L403-L489)、[事务回滚](../../tests/test_workflow_transactions.py#L196-L242)。这是相对原审查建议的一项范围判断，随本计划一起批准。
+依据：[通知重试](../../tests/test_archive_status.py#L140-L191)、[修订通知恢复](../../tests/test_revision_recovery.py#L413-L498)、[事务回滚](../../tests/test_workflow_transactions.py#L196-L242)。这是相对原审查建议的一项范围判断，随本计划一起批准。
 
 ### 模块职责和接口
 
@@ -191,9 +191,9 @@ def delivered_pr_number(flow: Flow, *, deliveries: DeliveryStore) -> int: ...
 
 ### 验证和简化比较
 
-**保留的测试：** 本次是纯重构，优先不增加永久行为测试，也不因新函数名逐个新增测试。现有 [`test_revision_recovery`](../../tests/test_revision_recovery.py#L637-L675) 直接调用 `_check_revision`，迁为调用 `verify_revision_result`，不改损坏证据必须拒绝且不改写 inbox 的断言；边界测试按上述职责调整。发现真实公共合同覆盖缺口时再说明并补最小场景。
+**保留的测试：** 本次是纯重构，优先不增加永久行为测试，也不因新函数名逐个新增测试。现有 [`test_revision_recovery`](../../tests/test_revision_recovery.py#L644-L682) 直接调用 `_check_revision`，迁为调用 `verify_revision_result`，不改损坏证据必须拒绝且不改写 inbox 的断言；边界测试按上述职责调整。发现真实公共合同覆盖缺口时再说明并补最小场景。
 
-**相关回归：** `test_coordinator`、`test_preparation_retry`、`test_result_recovery`、`test_revision_recovery`、`test_revision_verification_retry`、`test_revision_delivery`、`test_archive_status`、`test_archive_recovery`、`test_archive_worker_recovery`、`test_workflow_transactions`、`test_console_api`、`test_pr_lifecycle`、`test_cancel_drain`、`test_boundaries`。
+**相关回归：** `test_coordinator`、`test_preparation_retry`、`test_result_recovery`、`test_revision_recovery`、`test_revision_delivery`、`test_archive_status`、`test_archive_recovery`、`test_archive_worker_recovery`、`test_workflow_transactions`、`test_console_api`、`test_pr_lifecycle`、`test_cancel_drain`、`test_boundaries`。
 
 **临时基线对照：** 同一冻结时钟、固定 ID 和脚本化 GitHub 场景，分别执行基线与改动后代码，比较公开 prepare/apply/retry 的 task/state/拒绝码、持久 plan 与有序 effect、batch/attempt/delivery/binding 最终状态。代表场景为 INITIAL 命名成功/超时，REVISION answer/revise 与准备失败后 retry，远端读取期间 assignment/context 变化，通知在已归档或新轮次后的恢复，确定拒绝和不确定写入的区别，以及事务提交故障后重放。只归一化已识别的随机 ID 与时刻，保留 round、attempt、digest 及它们的关联；并发场景比较因果关系和最终结果，不把不确定调度顺序当合同。
 

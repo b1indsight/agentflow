@@ -38,7 +38,7 @@ uv run agentflow worker
 
 ### 001 同 ID 接管已实现
 
-- [迁移用例](../../tests/test_remote_e2e.py#L742)在编码确认丢失后冷复制根目录，核对结果、库存和下一轮修订使用的路径。[换卷用例](../../tests/test_workspace_archive.py#L191)覆盖原路径恢复和旧实例拒绝继续操作。
+- [迁移用例](../../tests/test_remote_e2e.py#L750)在编码确认丢失后冷复制根目录，核对结果、库存和下一轮修订使用的路径。[换卷用例](../../tests/test_workspace_archive.py#L191)覆盖原路径恢复和旧实例拒绝继续操作。
 - 现有 SQLite 字段和控制端协议保持不变。设备号和 inode 的比较限于当前运行期，旧 JSON 导入仍按原路径核验。恢复演练单独报告副本中的记录是否一致。
 - 沿用初始方案的取舍。独立副本间无法共享目录锁，切换前需要停掉旧实例并核验副本。详见[恢复流程](../feature-walkthroughs/recovery.md#同一-worker-id-迁移到新目录)。
 

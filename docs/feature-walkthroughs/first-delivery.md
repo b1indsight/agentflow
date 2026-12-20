@@ -55,17 +55,17 @@ await inspectDelivery();
 
 若第 25 小时第一次推送时令牌已过期，即使留下未提交修改，Agent 也能在原会话和工作区用新凭据继续。它可以改写原提交或新增提交；Worker 验收最终交付的版本。若任务已停止或被改派，旧 Worker 无法再换发。见[首次交付测试](../../tests/test_worker_executor.py)。
 
-编码工具在分配到的目录里工作，提交并推送到本次指定的分支，然后请求开 PR。等详情出现 PR 链接，再点开 GitHub 检查：目标仓库和分支应当正确，PR 顶端应是这次交付的提交。此时任务进入 `review`，由你审核。工具调用的回执或会话里一句“已经完成”，都不能代替这张实际的 PR。[远程交付测试](../../tests/test_remote_e2e.py#L167)检查从领取到关联 PR 的整条路径。
+编码工具在分配到的目录里工作，提交并推送到本次指定的分支，然后请求开 PR。等详情出现 PR 链接，再点开 GitHub 检查：目标仓库和分支应当正确，PR 顶端应是这次交付的提交。此时任务进入 `review`，由你审核。工具调用的回执或会话里一句“已经完成”，都不能代替这张实际的 PR。[远程交付测试](../../tests/test_remote_e2e.py#L175)检查从领取到关联 PR 的整条路径。
 
-为什么工具成功了还要等？第一次调用 [`_open_pr`](../../app/controler/workers/flow/service.py#L260-L307) 时，控制端复核本次分配仍有效，把已核对的提交 SHA、标题、正文存下，返回 `PreparedDelivery`，里面还没有 PR 号。等 worker 交回终态结果，[`initial_plan`](../../app/controler/workflow/initial.py#L38-L77) 才把结果和保存的工具调用对上，生成创建请求。控制端[先存计划，离开事务再执行远端操作](../../app/controler/workflow/results.py#L225-L233)：按分支查找已有 PR，确实尚未发出请求才调用 [`open_pull_request(repository, …)`](../../app/controler/workflow/effects.py#L394-L408)。上次已发出却无法确认结果时会等待核对，不盲目再开一张。[测试最后逐项核对](../../tests/test_remote_e2e.py#L225-L238)了 PR 号、远端 SHA、工具回执以及实际开 PR 的次数。
+为什么工具成功了还要等？第一次调用 [`_open_pr`](../../app/controler/workers/flow/service.py#L260-L307) 时，控制端复核本次分配仍有效，把已核对的提交 SHA、标题、正文存下，返回 `PreparedDelivery`，里面还没有 PR 号。等 worker 交回终态结果，[`initial_plan`](../../app/controler/workflow/initial.py#L38-L77) 才把结果和保存的工具调用对上，生成创建请求。控制端[先存计划，离开事务再执行远端操作](../../app/controler/workflow/results.py#L225-L233)：按分支查找已有 PR，确实尚未发出请求才调用 [`open_pull_request(repository, …)`](../../app/controler/workflow/effects.py#L394-L408)。上次已发出却无法确认结果时会等待核对，不盲目再开一张。[测试最后逐项核对](../../tests/test_remote_e2e.py#L233-L246)了 PR 号、远端 SHA、工具回执以及实际开 PR 的次数。
 
 ## 路径二：还缺一个人的决定
 
-例如需求只写了“当地时间”，却没说是读者所在时区还是仓库配置的时区。编码工具可以留下这个问题，暂停而不创建 PR。详情会显示待办消息；此时同样可能是 `review`，成功的标志是**人看得到问题，而且没有凭空多出一张 PR**。在同一个 Flow 里补充答案，原会话可接着处理，已经留下的本地工作也不应被丢弃；若决定不做，可结束本轮。[等待输入的行为测试](../../tests/test_remote_e2e.py#L248)覆盖继续交付和直接归档两种结果。
+例如需求只写了“当地时间”，却没说是读者所在时区还是仓库配置的时区。编码工具可以留下这个问题，暂停而不创建 PR。详情会显示待办消息；此时同样可能是 `review`，成功的标志是**人看得到问题，而且没有凭空多出一张 PR**。在同一个 Flow 里补充答案，原会话可接着处理，已经留下的本地工作也不应被丢弃；若决定不做，可结束本轮。[等待输入的行为测试](../../tests/test_remote_e2e.py#L256)覆盖继续交付和直接归档两种结果。
 
-这条路在同一个 [`initial_plan` 的 `input_request` 分支](../../app/controler/workflow/initial.py#L44-L65)分开：返回的问题和已推送的提交一起记入等待状态，计划里没有开 PR 的动作。所有者补答后，[`_queue_agent_inputs`](../../app/controler/workflow/service.py#L362-L377) 为这次等待中的交付排一个带 `owner_messages` 的 `CODING`；[worker 用原 session 调用 `resume`](../../app/worker/execution/executor.py#L183-L198)。所以测试里有一个初始化作业和两个编码作业，却只启动过一次新会话，最后也只有一张 PR；若选择归档，则始终没有 PR。[两条分支的断言](../../tests/test_remote_e2e.py#L296-L322)
+这条路在同一个 [`initial_plan` 的 `input_request` 分支](../../app/controler/workflow/initial.py#L44-L65)分开：返回的问题和已推送的提交一起记入等待状态，计划里没有开 PR 的动作。所有者补答后，[`_queue_agent_inputs`](../../app/controler/workflow/service.py#L362-L377) 为这次等待中的交付排一个带 `owner_messages` 的 `CODING`；[worker 用原 session 调用 `resume`](../../app/worker/execution/executor.py#L183-L198)。所以测试里有一个初始化作业和两个编码作业，却只启动过一次新会话，最后也只有一张 PR；若选择归档，则始终没有 PR。[两条分支的断言](../../tests/test_remote_e2e.py#L304-L330)
 
-还有一种情况确实是失败：首次准备时，远端已经有同名分支。系统不会把它当作自己的工作，原分支保持原样，也不创建 PR。详情里的准备错误应与暂停提问区别处理；不要为了让任务通过就删除或强推那条分支。见[同名分支保护测试](../../tests/test_remote_e2e.py#L326)。
+还有一种情况确实是失败：首次准备时，远端已经有同名分支。系统不会把它当作自己的工作，原分支保持原样，也不创建 PR。详情里的准备错误应与暂停提问区别处理；不要为了让任务通过就删除或强推那条分支。见[同名分支保护测试](../../tests/test_remote_e2e.py#L334)。
 
 ## 当班交接：下一步交给谁？
 

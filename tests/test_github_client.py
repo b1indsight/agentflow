@@ -650,3 +650,40 @@ async def test_maps_real_githubkit_transport_wrappers_as_transient(
 
     assert captured.value.kind is gh.GitHubErrorKind.TRANSIENT
     assert captured.value.retryable is True
+
+
+async def test_add_label_requires_existing_definition_and_uses_incremental_api(github_app, monkeypatch):
+    get = github_fakes.AsyncEndpoint(github_fakes.response(SimpleNamespace(name="flow:done")))
+    add = github_fakes.AsyncEndpoint(github_fakes.response([SimpleNamespace(name="flow:done")]))
+    client = github_fakes.rest_client(issues={"async_get_label": get, "async_add_labels": add})
+    pr = gh.PullRequest(gh.Repository(github_app.installation(42), "octo/repo"), 7)
+    github_fakes.install_client(monkeypatch, lambda _, **kwargs: client)
+    await pr.add_label("flow:done")
+    assert get.calls == [(("octo", "repo", "flow:done"), {})]
+    assert add.calls == [(("octo", "repo", 7), {"labels": ["flow:done"]})]
+
+    client.rest.issues.async_get_label = github_fakes.AsyncEndpoint(error=request_failed(404))
+    with pytest.raises(gh.GitHubError, match="label"):
+        await pr.add_label("missing")
+    assert len(add.calls) == 1
+
+
+@pytest.mark.parametrize("remaining", [[], ["Flow:In-Review"], None])
+async def test_remove_label_404_requires_positive_target_lookup(github_app, monkeypatch, remaining):
+    async def listed(*args, **kwargs):
+        if remaining is None:
+            raise request_failed(404)
+        return github_fakes.response([SimpleNamespace(name=label) for label in remaining])
+
+    client = github_fakes.rest_client(issues={
+        "async_remove_label": github_fakes.AsyncEndpoint(error=request_failed(404)),
+        "async_list_labels_on_issue": listed,
+    })
+    pr = gh.PullRequest(gh.Repository(github_app.installation(42), "octo/repo"), 7)
+    github_fakes.install_client(monkeypatch, lambda _, **kwargs: client)
+    # A concurrent removal is success; a hidden repo or a still-present label is not.
+    if remaining == []:
+        await pr.remove_label("flow:in-review")
+    else:
+        with pytest.raises(gh.GitHubError):
+            await pr.remove_label("flow:in-review")

@@ -177,6 +177,6 @@ Session 保持有界 FIFO。有效消息突发填满队列时暂停 reader，由
 
 影响范围为领域模型/schema、领取与结果/停止事务、双端 callbacks、本地 pool/runtime/journal、推理注册、CLI 与 Kubernetes smoke 的占用检查；不改变 UI 外观或增加依赖。补充请求的关联成功/失败回报、在途上限和冷却仍保留，之前的缺报问题不回退。
 
-验证以[交接与原执行退出](../../tests/test_workspace_handoff.py)、[数据库绑定](../../tests/test_workspace_claims.py)、[真实连接派发](../../tests/test_workspace_dispatch.py)及已有 archive、journal、Git/jj 回归为入口。seed/复制故障先复现修复后仍无法重试，再验证相同位置、代际能够完成准备。真实 PostgreSQL 17 dump/restore、原 journal 不变和复制根拒绝检查通过；Kubernetes 脚本的占用检查用实际 awk 片段验证，未连接集群或重建 Pod。最终完整检查和一次后续审查结果记录在[线程实施记录](https://ampcode.com/artifacts/worker-workspace-206bc2d8-54dd-48f9-934a-52242e13f040)，未推送或部署。
+验证以[交接与原执行退出](../../tests/test_workspace_inventory.py)、[数据库绑定](../../tests/test_workspace_claims.py)、[真实连接派发](../../tests/test_workspace_dispatch.py)及已有 archive、journal、Git/jj 回归为入口。seed/复制故障先复现修复后仍无法重试，再验证相同位置、代际能够完成准备。真实 PostgreSQL 17 dump/restore、原 journal 不变和复制根拒绝检查通过；Kubernetes 脚本的占用检查用实际 awk 片段验证，未连接集群或重建 Pod。最终完整检查和一次后续审查结果记录在[线程实施记录](https://ampcode.com/artifacts/worker-workspace-206bc2d8-54dd-48f9-934a-52242e13f040)，未推送或部署。
 
 简化对照执行 `uv run python .amp/in/handoff-ablation.py <variant>`，在独立进程替换方法，不修改产品文件。`control` 通过相同输入；`lease-only` 误放行未知 started journal 和 cancel 后尚未退出的任务；`ack-gate` 阻止已结束或已停止、但 ACK 尚未送达的合法接替。由此保留实际 task/journal 退出检查，删除 ACK 占用门槛。日志位于 `.amp/in/artifacts/handoff-ablation-{control,lease-only,ack-gate}.log`；这些对照失败不是最终实现的测试失败。

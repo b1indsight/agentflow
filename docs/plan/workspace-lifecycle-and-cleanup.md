@@ -36,8 +36,8 @@ with pytest.raises(VcsVerificationError):
 预期完整副本和 Git worktree 都满足以下条件。
 
 - 第 6 代首次领取会清除第 5 代遗留的已跟踪修改和普通未跟踪文件，保留忽略规则覆盖且与新基线无冲突的缓存。成功后再次领取同一绑定，保留新编辑、分支和基线。参见[重复领取](../../tests/test_worker_workspaces.py#L350-L369)。
-- ASK、CODING 只打开精确匹配的已有目录。即使同一 Flow 已经移到另一个位置，旧任务也无法跟过去。仓库、Flow、位置或代次任一不符时，拒绝交付路径，不启动 agent，不刷新 seed 或改写清单。参见[位置变更](../../tests/test_workspace_inventory.py#L98-L119)。
-- 旧执行器仍在取消或退出情况不明时，Runtime 拒绝交接。编码验证过程中分配失效时，执行器不得继续纠错或接受成功结果。参见[交接保护](../../tests/test_workspace_handoff.py#L26-L81)和[验证期间失去授权](../../tests/test_worker_executor.py#L345-L377)。
+- ASK、CODING 只打开精确匹配的已有目录。即使同一 Flow 已经移到另一个位置，旧任务也无法跟过去。仓库、Flow、位置或代次任一不符时，拒绝交付路径，不启动 agent，不刷新 seed 或改写清单。参见[位置变更](../../tests/test_workspace_inventory.py#L108-L129)。
+- 旧执行器仍在取消或退出情况不明时，Runtime 拒绝交接。编码验证过程中分配失效时，执行器不得继续纠错或接受成功结果。参见[交接保护](../../tests/test_workspace_inventory.py#L567-L622)和[验证期间失去授权](../../tests/test_worker_executor.py#L345-L377)。
 
 ### 模块接口和责任
 
@@ -120,7 +120,7 @@ with pytest.raises(WorkspaceOwnershipError):
 assert (successor.path / "draft.txt").read_text() == "new work"
 ```
 
-完整副本和 worktree 都要覆盖同代重开和换代拒绝。旧对象取路径、读基线和修改 Skill 链接也应失败，新目录的 Git 配置、Skill 和相邻位置不变。保留[执行交接保护](../../tests/test_workspace_handoff.py#L26-L81)及[迟到任务拒绝](../../tests/test_worker_executor.py#L588-L613)。
+完整副本和 worktree 都要覆盖同代重开和换代拒绝。旧对象取路径、读基线和修改 Skill 链接也应失败，新目录的 Git 配置、Skill 和相邻位置不变。保留[执行交接保护](../../tests/test_workspace_inventory.py#L567-L622)及[迟到任务拒绝](../../tests/test_worker_executor.py#L588-L613)。
 
 #### 两个类的接口和职责
 
@@ -226,7 +226,7 @@ assert (again.path / "draft.txt").read_text() == "ongoing edit"
 assert restarted.open_existing(target).baseline == expected_revision
 ```
 
-补充验证首次 Skill 安装失败后重试不再清理仓库，成功返回时已能读取常驻目录。未知历史空基线保留草稿，已完成的绑定重连不重装 Skill。保留 [jj 缓存和冲突保护](../../tests/test_worker_workspaces.py#L600-L633)、[执行交接保护](../../tests/test_workspace_handoff.py#L27-L83)、[库存登记与并发更新](../../tests/test_workspace_inventory.py#L65-L188)及无执行能力、分页重连和扩容部分失败的注册行为。
+补充验证首次 Skill 安装失败后重试不再清理仓库，成功返回时已能读取常驻目录。未知历史空基线保留草稿，已完成的绑定重连不重装 Skill。保留 [jj 缓存和冲突保护](../../tests/test_worker_workspaces.py#L600-L633)、[执行交接保护](../../tests/test_workspace_inventory.py#L568-L624)、[库存登记与并发更新](../../tests/test_workspace_inventory.py#L75-L195)及无执行能力、分页重连和扩容部分失败的注册行为。
 
 **取舍**　目录非空只能证明有文件，基线为空也不能证明旧版本从未把目录交给执行器。显式记录未完成的准备能区分这两种情况，代价是增加本地持久化状态。分配给具体 Flow 前无法确定目标和基线，因此注册阶段只提供库存数据。保留两个操作入口，让只读打开始终没有清理权限。
 
@@ -290,7 +290,7 @@ counts, patch = await workspace.diff()
 
 Runtime 负责执行授权、取消和等待旧执行器退出，包括等待异步验证结束。断线和发出取消请求都不能证明已经停止。[控制端](../../app/persistence/flows.py#L395-L428)核对停止回执及待结算任务，在同一事务中释放绑定并推进代次。工作区管理类不新增 `stop()`、`release()` 或公开清理入口。
 
-验收时让旧执行器在收到取消后暂缓退出，再派发同一位置的新一代 INITIAL。[退出前必须拒绝交接](../../tests/test_workspace_handoff.py#L50-L81)。释放后原目录仍在，只有获授权的新一代 INITIAL 才准备该目录，旧对象不能操作新一代目录，相邻工作区不受影响。合并通知和会话归档继续独立处理。见[合并与复用测试](../../tests/test_archive_worker_recovery.py#L135-L193)。
+验收时让旧执行器在收到取消后暂缓退出，再派发同一位置的新一代 INITIAL。[退出前必须拒绝交接](../../tests/test_workspace_inventory.py#L591-L622)。释放后原目录仍在，只有获授权的新一代 INITIAL 才准备该目录，旧对象不能操作新一代目录，相邻工作区不受影响。合并通知和会话归档继续独立处理。见[合并与复用测试](../../tests/test_archive_worker_recovery.py#L135-L193)。
 
 ### 007 按修订 006 交付已完成初始化的工作区
 
@@ -310,7 +310,7 @@ Runtime 负责执行授权、取消和等待旧执行器退出，包括等待异
 
 修订 008 仍让 Runtime 遍历上报库存，单个工作区的状态和操作分属两个类型。本次移除 `WorkspaceSlot` 和 `assigned_slot()`。[`RepositoryWorkspaces`](../architecture/roadmap.md) 直接管理 `Workspace` 集合，负责注册、查找、跨位置交接和持久化。`Workspace` 保存自身状态并准备目录。SQLite 键、序列化字段和通信格式保持兼容。
 
-[接单示例](../../tests/test_workspace_handoff.py#L28-L63)中，未登记的位置和要求换代的 CODING 都会被拒绝，SQLite 中查不到新任务日志。合法的新一代 INITIAL 通过 `for_assignment` 取得已登记的位置，Runtime 只需确认其他执行器已经退出。此时接单日志记录新代次，库存尚未改变。发送 Started 后，执行器才通过 `await workspaces.get(binding)` 取得可用目录。这样接单不需要自行判断库存，也不会提前清理旧目录。见[交接与中断恢复](../feature-walkthroughs/recovery.md#合并后如何回收工作区)。
+[接单示例](../../tests/test_workspace_inventory.py#L569-L604)中，未登记的位置和要求换代的 CODING 都会被拒绝，SQLite 中查不到新任务日志。合法的新一代 INITIAL 通过 `for_assignment` 取得已登记的位置，Runtime 只需确认其他执行器已经退出。此时接单日志记录新代次，库存尚未改变。发送 Started 后，执行器才通过 `await workspaces.get(binding)` 取得可用目录。这样接单不需要自行判断库存，也不会提前清理旧目录。见[交接与中断恢复](../feature-walkthroughs/recovery.md#合并后如何回收工作区)。
 
 ### 010 将初始化权限限定到一次工作区获取
 

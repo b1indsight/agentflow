@@ -79,7 +79,7 @@ SQL 保留版本、授权信号和并发事实查询；TRIAGE/REVISION 选择、
 ### 验证与消融
 
 - 纯函数测试：TRIAGE/REVISION/空反馈、force-triage、open points 顺序；lease/deadline 边界、stop、closed/merged、已接收结果及未知执行保护。
-- PostgreSQL 回归：`test_review_batches`、`test_feedback_replay`、`test_reopen_triage`、`test_store`、`test_gateway`、`test_recovery_concurrency`、`test_cancel_drain`、`test_pr_lifecycle`、`test_archive_worker_recovery` 及相关事务测试。
+- PostgreSQL 回归：`test_review_batches`、`test_feedback_replay`、`test_store`、`test_gateway`、`test_recovery_concurrency`、`test_cancel_drain`、`test_pr_lifecycle`、`test_archive_worker_recovery` 及相关事务测试。
 - 行为对比：同一组固定时钟与冻结输入，比较提取前后派生任务、状态、诊断及返回计数；并发用例验证结果接收/停止确认不会被 sweep 覆盖。
 - 消融：实现后、代码评审前，分别移除 force-triage 优先规则、未决结果/stop 的释放保护，确认代表性用例捕获错误，并恢复最终代码。每次只移除一个机制，证据写入时间线；不保留无效果的包装层。
 - 检查：Ruff、Mypy、`git diff --check` 和项目构建；完整 PostgreSQL 测试用于最终回归。

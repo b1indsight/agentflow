@@ -413,11 +413,11 @@ worker 合同可以引用同一个资源模型，但不创建 SDK 或认证。�
 | 行为 | 主要既有验证 |
 | --- | --- |
 | 认证、跨安装身份、timeout、推送凭证、错误与逐操作重试 | `test_github_client.py`、`test_flow_tools.py`、`test_archive_status.py` |
-| 线程证据、分页、回复/resolve 和恢复 | `test_review_threads.py`、`test_github_feedback.py`、`test_reconcile_threads.py`、`test_thread_recovery.py` |
+| 线程证据、分页、回复/resolve 和恢复 | `test_review_threads.py`、`test_github_feedback.py`、`test_reconcile_feedback.py`、`test_thread_recovery.py` |
 | 完整反馈及持久续扫/重放 | `test_github_feedback.py`、`test_reconcile_feedback.py`、`test_feedback_replay.py` |
 | Project 权限、不可见内容、回执与未知写入恢复 | `test_github_projects.py`、`test_project_sync.py` |
 | 冻结 JSON/digest、来源配额、过滤、哨兵及 UTF-8 预算 | `test_review_context.py` |
-| 边界、delivery 和副作用恢复 | `test_boundaries.py`、`test_delivery_receipts.py`、`test_revision_delivery.py`、`test_reconcile.py` |
+| 边界、delivery 和副作用恢复 | `test_boundaries.py`、`test_protocol.py`、`test_revision_delivery.py`、`test_reconcile.py` |
 
 新增验证只覆盖真实风险：不同安装不会串用身份、同一资源混合 retry 不修改共享配置、
 已有 ID 的属性构造及写入/恢复不新增 GET、嵌套事实不会被外部输入或导出数据修改、

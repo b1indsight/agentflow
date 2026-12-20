@@ -58,7 +58,7 @@ Control 默认每五分钟复查评审中 PR 的当前提交。安装时可额�
 
 ## A.3 仓库标签：建好定义和触发任务是两件事
 
-`AGENTFLOW_TRIGGER_LABEL`、`AGENTFLOW_IN_REVIEW_LABEL`、`AGENTFLOW_DONE_LABEL` 默认分别是 `flow`、`flow:in-review`、`flow:done`；三个名字不能为空，也不能忽略大小写后重名。[后台扫描器](../../app/controler/reconciliation/labels.py)约每 300 秒枚举有效安装及非归档仓库，完整读取标签后补缺，不改已有颜色、描述，也不代人给 Issue 加标签。确认齐全后每 24 小时复查，重启后重新确认。限流会延后扫描；`/readyz` 正常不保证标签已建好。[标签核对测试](../../tests/test_github_labels.py)
+`AGENTFLOW_TRIGGER_LABEL`、`AGENTFLOW_IN_REVIEW_LABEL`、`AGENTFLOW_DONE_LABEL` 默认分别是 `flow`、`flow:in-review`、`flow:done`；三个名字不能为空，也不能忽略大小写后重名。[后台扫描器](../../app/controler/reconciliation/labels.py)约每 300 秒枚举有效安装及非归档仓库，完整读取标签后补缺，不改已有颜色、描述，也不代人给 Issue 加标签。确认齐全后每 24 小时复查，重启后重新确认。限流会延后扫描；`/readyz` 正常不保证标签已建好。[标签核对测试](../../tests/test_github_client.py)
 
 真正启动任务的是白名单用户的 `labeled` 事件；移除触发标签会取消该 Issue 上活动的 Flow。系统回写评审、完成状态时只增删对应标签，保留用户的其他标签。[事件路由](../../app/controler/events/router.py) · [标签操作](../../app/github/issues.py)
 

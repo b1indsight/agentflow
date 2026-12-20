@@ -201,7 +201,7 @@ agentflow worker --update
 4. **验证公共行为。** 扩展 [test_image_event.py](../../tests/test_image_event.py)、
    [test_worker_cli.py](../../tests/test_worker_cli.py)，覆盖下一节合同；新增模块不要求逐函数测试。
    复跑 [镜像停启](../../tests/test_image_update.py)、
-   [Server 恢复边界](../../tests/test_controller_update_boundary.py) 和
+   [Server 恢复边界](../../tests/test_remote_e2e.py) 和
    [发布核验](../../tests/test_update_publication.py) 回归。
 5. **更新当前指南。** 同步 [Server](../deployment/server-update.md)、
    [Worker](../deployment/worker-update.md)、[部署入口](../deployment/README.md)、
