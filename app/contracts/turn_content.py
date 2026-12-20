@@ -12,6 +12,7 @@ _PUBLIC_STAGES = {
 }
 # Only fixed Worker diagnostics (or the strictly numeric timeout) belong in chat or retry prompts.
 _PUBLIC_DETAILS = {
+    "completion tool required",
     "unregistered workspace unexpectedly exists", "repository has uncommitted changes",
     "local commit does not match the remote branch", "coding workspace changed",
     "original coding session is unavailable", "invalid coding output", "Amp execution output exceeded byte limit",
