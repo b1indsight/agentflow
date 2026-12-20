@@ -677,9 +677,10 @@ type SidebarListProps = {
   children: ReactNode;
 };
 
+// Phase rows move between lists. Headings and Inbox copies keep their DOM identity.
 type VisibleRows = Map<
-  string,
-  { row: HTMLElement; group: Element; top: number }
+  string | HTMLElement,
+  { row: HTMLElement; group: Element; center: number }
 >;
 
 /** Read both layouts around the React commit, before the browser paints the new group. */
@@ -691,18 +692,22 @@ class SidebarList extends Component<SidebarListProps, {}, VisibleRows | null> {
     const root = this.root.current!;
     const viewport = root.getBoundingClientRect();
     if (!viewport.height) return rows;
-    for (const group of root.querySelectorAll(".rail-group[open]")) {
-      for (const row of group.querySelectorAll<HTMLElement>(
-        "[data-slide-id]",
-      )) {
-        const rect = row.getBoundingClientRect();
-        if (
-          rect.height &&
-          rect.top >= viewport.top &&
-          rect.bottom <= viewport.bottom
-        )
-          rows.set(row.dataset.slideId!, { row, group, top: rect.top });
-      }
+    for (const row of root.querySelectorAll<HTMLElement>(
+      ".rail-group > summary, .rail-group[open] :is(.flow-tab, .inbox-note)",
+    )) {
+      const rect = row.getBoundingClientRect();
+      if (
+        !rect.height ||
+        rect.top < viewport.top ||
+        rect.bottom > viewport.bottom
+      )
+        continue;
+      // Empty group headings have less padding, so align their text by center.
+      rows.set(row.dataset.slideId ?? row, {
+        row,
+        group: row.closest("details")!,
+        center: rect.top + rect.height / 2,
+      });
     }
     return rows;
   }
@@ -722,15 +727,42 @@ class SidebarList extends Component<SidebarListProps, {}, VisibleRows | null> {
     before?: VisibleRows | null,
   ) {
     if (!before?.size) return;
-    for (const [id, { row, group, top }] of this.visibleRows()) {
+    let after = this.visibleRows();
+    const moved = [...after].some(([id, { group }]) => {
       const from = before.get(id);
-      if (!from || from.group === group || from.top === top) continue;
+      return from && from.group !== group;
+    });
+    if (!moved) return;
+
+    const timing = {
+      duration: 320,
+      easing: "ease-in-out",
+      id: "sidebar-slide",
+    };
+    // On a rapid reversal, start at the painted positions but target the new layout.
+    const interrupted = this.root
+      .current!.getAnimations({ subtree: true })
+      .filter((animation) => animation.id === timing.id);
+    if (interrupted.length) {
+      for (const animation of interrupted) animation.cancel();
+      after = this.visibleRows();
+    }
+    for (const [id, { row, group, center }] of after) {
+      const from = before.get(id);
+      if (!from) {
+        // Give the displaced headings time to clear the new Inbox entry.
+        if (group.classList.contains("rail-inbox"))
+          row.animate({ opacity: [0, 0, 1] }, timing);
+        continue;
+      }
+      const offset = from.center - center;
+      if (!offset) continue;
       row.animate(
         {
-          transform: [`translateY(${from.top - top}px)`, "translateY(0)"],
-          zIndex: [1, 1],
+          transform: [`translateY(${offset}px)`, "translateY(0)"],
+          zIndex: from.group === group ? "auto" : [1, 1],
         },
-        { duration: 240, easing: "ease-out" },
+        timing,
       );
     }
   }

@@ -583,8 +583,8 @@ for (const width of [1440, 390]) {
     // Freeze the short slide at creation so assertions don't race the compositor.
     await page.locator(".rail-scroll").evaluate((rail) => {
       new MutationObserver(() => {
-        for (const row of rail.querySelectorAll(".flow-tab"))
-          for (const animation of row.getAnimations()) animation.pause();
+        for (const animation of rail.getAnimations({ subtree: true }))
+          if (animation.id === "sidebar-slide") animation.pause();
       }).observe(rail, { childList: true, subtree: true });
     });
     const runningRow = ui.railTabs("running");
@@ -594,21 +594,36 @@ for (const width of [1440, 390]) {
     await expect(running).toHaveCSS("animation-name", "spin-die");
     await update({ phase: "review", lifecycle: "review" });
     const inboxRow = page.locator(".rail-inbox .flow-tab");
-    expect(await inboxRow.evaluate((row) => row.getAnimations().length)).toBe(
-      0,
-    );
+    await expect(inboxRow).toHaveCSS("transform", "none");
+    await expect(inboxRow).toHaveCSS("opacity", "0");
     function slidePath(tab: typeof runningRow) {
       return tab.evaluate((row) => {
         const [slide] = row.getAnimations();
         slide.currentTime = 0;
         const from = row.getBoundingClientRect().top;
-        slide.finish();
-        return { from, to: row.getBoundingClientRect().top };
+        const heading = row.closest("details")!.querySelector("summary")!;
+        const headingStart = heading.getBoundingClientRect().top;
+        slide.currentTime = 40;
+        const early = row.getBoundingClientRect().top;
+        for (const animation of row
+          .closest("nav")!
+          .getAnimations({ subtree: true }))
+          if (animation.id === slide.id) animation.finish();
+        return {
+          from,
+          early,
+          to: row.getBoundingClientRect().top,
+          headingShift: heading.getBoundingClientRect().top - headingStart,
+        };
       });
     }
     const path = await slidePath(reviewRow);
     expect(path.from).toBeCloseTo(start);
     expect(path.to).toBeGreaterThan(start);
+    expect(path.early).toBeGreaterThan(start);
+    expect(path.early - start).toBeLessThan((path.to - start) / 8);
+    expect(path.headingShift).not.toBe(0);
+    await expect(inboxRow).toHaveCSS("opacity", "1");
     for (const die of [
       ui.railTabs("review").locator(".status-die"),
       page.locator(".rail-inbox .status-die"),
