@@ -1117,7 +1117,8 @@ svg {
   flex: none;
   width: calc(2 * var(--die-depth));
   aspect-ratio: 1;
-  margin-inline: var(--icon-inset);
+  /* Keep the title aligned in the same 18px slot as the die turns. */
+  margin-inline: calc(9px - var(--die-depth));
   transform-style: preserve-3d;
 }
 .status-die > span {
@@ -1125,29 +1126,40 @@ svg {
   inset: 0;
   display: grid;
   place-items: center;
-  border: 1px solid var(--accent-soft);
-  background: var(--paper);
   backface-visibility: hidden;
 }
-.status-die > span:nth-child(even) {
-  background: var(--wash);
+.status-die .dot {
+  width: 6px;
+  height: 6px;
+  outline: 3px solid color-mix(in srgb, var(--phase) 14%, transparent);
 }
 @media (prefers-reduced-motion: no-preference) {
-  .flow-tab.phase-running .status-die {
+  .phase-running .status-die {
+    --die-depth: 5px;
     animation: roll-die 8s linear infinite;
+  }
+  .phase-running .status-die > span {
+    background: color-mix(in srgb, var(--phase) 30%, var(--paper));
+  }
+  .phase-running .status-die > span:nth-child(even) {
+    background: color-mix(in srgb, var(--phase) 48%, var(--paper));
+  }
+  .phase-running .status-die > span:nth-last-child(-n + 2) {
+    background: color-mix(in srgb, var(--phase) 16%, var(--paper));
+  }
+  .phase-running .status-die .dot {
+    width: 5px;
+    height: 5px;
+    outline: none;
   }
 }
 @keyframes roll-die {
   from {
-    transform: scale3d(0.8, 0.8, 0.8) rotateX(-24deg) rotateY(35deg);
+    transform: rotateX(-30deg) rotateY(35deg);
   }
   to {
-    transform: scale3d(0.8, 0.8, 0.8) rotateX(-24deg) rotateY(395deg);
+    transform: rotateX(-30deg) rotateY(395deg);
   }
-}
-.flow-tab .dot {
-  width: 6px;
-  height: 6px;
 }
 .flow-tab .name {
   min-width: 0;
