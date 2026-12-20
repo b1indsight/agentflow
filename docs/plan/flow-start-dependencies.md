@@ -124,7 +124,7 @@ StartWait:
 
 ### 职责与触发方式
 
-在 [Controller 运行时](../../app/controler/runtime.py#L195-L226)内注册独立服务，替换[逐条复查的 StartScheduler](../../app/controler/workflow/starts.py#L17-L43)。服务有自己的运行循环和单轮调度入口，随 Controller 启停，不增加独立部署进程。
+在 [Controller 运行时](../../app/controler/runtime.py#L195-L226)内注册独立服务，由[FlowSchedulingService](../../app/controler/workflow/starts.py)统一调度。服务有自己的运行循环和单轮调度入口，随 Controller 启停，不增加独立部署进程。
 
 | 边界 | 输入与输出 |
 | --- | --- |
@@ -152,10 +152,10 @@ StartWait:
 
 ### 彻底移除 start_check_at
 
-删除 Flow 模型和持久化读写中的 `start_check_at`、[按到期时间取前 32 项的查询](../../app/persistence/starts.py#L111-L115)及逐项延期逻辑。每轮按图选取，不为 Flow 保存下次检查时间。创建、重开、重试和手工结束统一用“存在启动依赖且 `start_released_attempt_id` 为空”判断首次启动依赖是否仍生效。`start_wait` 仅供展示。提交前复核依赖边、当前 Attempt、放行标记和上游证据，防止过期结果覆盖新状态。
+删除 Flow 模型和持久化读写中的 `start_check_at`、按到期时间取前 32 项的查询及逐项延期逻辑。每轮按图选取，不为 Flow 保存下次检查时间。创建、重开、重试和手工结束统一用“存在启动依赖且 `start_released_attempt_id` 为空”判断首次启动依赖是否仍生效。`start_wait` 仅供展示。提交前复核依赖边、当前 Attempt、放行标记和上游证据，防止过期结果覆盖新状态。
 
 - **新库和从 main 升级的库**均不创建 `flows.start_check_at` 和 `ix_start_due`。常规启动不执行删列操作。
-- **运行过本 PR 早期版本的库**可能已有这列。[更新器会拦截删列](../../scripts/server_update/column-check.py#L157-L166)，保留该保护。提供一次性离线迁移步骤，停用旧版服务后，在同一事务中按存在性先删除 `ix_start_due`，再删除 `flows.start_check_at`，不级联删除。保留依赖边、等待原因、放行标记、Attempt 和 Job。核对迁移结果后再启动新版服务，首轮按当前依赖关系恢复调度。
+- **运行过本 PR 早期版本的库**可能已有这列。[更新器会拦截删列](../../scripts/server_update/column-check.py#L157-L166)，保留该保护。提供[一次性离线迁移步骤](../deployment/server-update.md#清理早期依赖调度字段)，停用旧版服务后，在同一事务中按存在性先删除 `ix_start_due`，再删除 `flows.start_check_at`，不级联删除。保留依赖边、等待原因、放行标记、Attempt 和 Job。核对迁移结果后再启动新版服务，首轮按当前依赖关系恢复调度。
 
 ## 边界验收
 
@@ -174,7 +174,7 @@ StartWait:
 | 两个调度实例并发、重复通知、放行事务前后进程退出 | 重启后 D 只有一个首次放行记录和一个原始 INITIAL。等待中的补充指令不抢先执行，启动后上游重开不生成新 Job。 |
 | D 在远端检查期间取消，再显式重开 | 旧检查无法唤醒已取消或新一轮 D。新一轮仍须通过检查。已放行后的重开和普通重试不再检查依赖。 |
 
-实施时用同一组图验证拓扑选取、异常环和批量读取，再以真实数据库事务、并发恢复、工作区初始化和端到端测试验证上述行为。同步更新[派生 Flow](../architecture/derivable-flows.md)、[模块职责](../architecture/components.md)、[首次交付](../feature-walkthroughs/first-delivery.md)和[续办走查](../feature-walkthroughs/continuation.md)，从走查链接对应行为测试。
+用[启动行为测试](../../tests/test_flow_starts.py)验证拓扑选取、异常环和批量读取，再以真实数据库事务、并发恢复、工作区初始化和端到端测试验证上述行为。同步更新[派生 Flow](../architecture/derivable-flows.md)、[模块职责](../architecture/components.md)、[首次交付](../feature-walkthroughs/first-delivery.md)和[续办走查](../feature-walkthroughs/continuation.md)，从走查链接对应行为测试。
 
 ## 取舍
 

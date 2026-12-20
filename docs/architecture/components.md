@@ -80,7 +80,7 @@ Worker 根据持久 journal 停止执行，或用 `not_received` 确认未接单
 
 ### 有 ID 的任务为什么还没有初始化作业？
 
-[创建服务](../../app/controler/workflow/creation.py)先保存启动依赖和首个 Attempt。[StartStore](../../app/persistence/starts.py)从当前 Attempt 的交付、归档及更正事实区分等待和阻塞。[控制端调度器](../../app/controler/workflow/starts.py)在启动时和定期扫描到期记录。没有可领取的 INITIAL 就不会触发工作区需求。等待信息随 Flow 更新到控制台和搜索结果。
+[创建服务](../../app/controler/workflow/creation.py)先保存启动依赖和首个 Attempt。[StartStore](../../app/persistence/starts.py)从当前 Attempt 的交付、归档及更正事实区分等待和阻塞。[FlowSchedulingService](../../app/controler/workflow/starts.py)在启动、数据库监听重连和收到 Flow 变更通知后重建活跃依赖图，定期重建以补偿丢失的通知或远端变化。每轮在一个只读快照中批量加载依赖边和共享上游，按拓扑顺序选出直接前置都已成功的任务。仅对选中任务分批核验共同基线。没有可领取的 INITIAL 就不会触发工作区需求。等待信息随 Flow 更新到控制台和搜索结果。
 
 已交付 PR 的上游须实际合并且成功归档。所有上游成功后，控制端在事务外验证目标分支的同一提交包含全部合并 SHA，再锁定相关 Flow 并复核当前轮次与证据。[FlowStore](../../app/persistence/flows.py)记录首次放行的 Attempt，与携带已核验 SHA 的 INITIAL 同事务提交。重启可继续扫描，多个实例也只有一个能放行。无 PR 的显式成功结论不提供 SHA。见[并发与回滚测试](../../tests/test_flow_starts.py)。
 

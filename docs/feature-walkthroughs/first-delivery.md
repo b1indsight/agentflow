@@ -13,6 +13,7 @@
 1. 用 `search_flows(q=str(d))` 找到 ID 等于 D 的条目。A 的子项包含 B、C、D。B、C 可并行。D 保持排队，详情显示前置 ID，此时不占工作区。
 2. 只合入 C，检查 `start_wait.pending` 仍包含 B。B 执行失败时查看 `blocked`，恢复后控制端自动复查。打开 PR、通过检查或关闭未合并的 PR 都不能替代合并。
 3. 合入 B 后，控制端检查 `main`。若 `baseline.reason` 为 `missing_merge`，核对 `missing_flow_ids` 列出的交付是否已进入该分支。用户自行处理合并，调度器只读取证据。验证通过后 `start_wait` 为空，D 自动排入初始化队列。检查首次检出能读到两项改动。
+4. 另起一组任务，在 B、C 完成前再建 F 只依赖 B，G 依赖 D、F。若 B、C 在同一轮调度前都已成功，D 和 F 可以同轮启动。此时 G 仍显示两个前置待完成。等 D、F 都成功后，G 自动进入下一轮候选。见[同轮选取与异常环隔离测试](../../tests/test_flow_starts.py#L222-L261)。
 
 [远程 MCP 创建和查询](../../tests/test_remote_e2e.py) · [放行与异常恢复](../../tests/test_flow_starts.py) · [冷启动和旧缓存的检出](../../tests/test_worker_workspaces.py)
 

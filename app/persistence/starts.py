@@ -9,7 +9,6 @@ from app.contracts.console import BaselineWait, BlockReason, DependencyBlock, St
 from app.domain.models import Flow
 from app.domain.vcs import is_commit_sha
 from app.persistence.database import Repository, Row
-from app.persistence.flows import FlowStore
 
 
 class InvalidDependency(ValueError):
@@ -18,15 +17,19 @@ class InvalidDependency(ValueError):
 
 @dataclass
 class Prerequisites:
-    attempts: dict[int, int] = field(default_factory=dict)
+    evidence: dict[int, tuple[int | None, int | None]] = field(default_factory=dict)
     merges: dict[int, str] = field(default_factory=dict)
     wait: StartWait = field(default_factory=StartWait)
 
-    def observe(self, row: Row) -> None:
-        upstream = row["id"]
-        self.attempts[upstream] = row["current_attempt_id"]
+    def observe(self, flow: Flow, upstream: int, row: Row | None) -> None:
+        if not row:
+            self.evidence[upstream] = (None, None)
+            self.wait.blocked.append(DependencyBlock(flow_id=upstream, reason="unavailable"))
+            return
+        self.evidence[upstream] = (row["current_attempt_id"], row["delivery_pr_number"])
         reason: BlockReason
-        if row["history_only"] or not row["same_scope"]:
+        if (row["history_only"] or row["repo"] != flow.repo or flow.installation_id is None
+                or row["installation_id"] != flow.installation_id):
             reason = "unavailable"
         elif row["delivery_state"] == "closed":
             reason = "pr_closed"
@@ -69,6 +72,13 @@ class Prerequisites:
                     and evidence.get("after", evidence.get("archive_reason")) == "succeeded")
 
 
+@dataclass
+class PendingStart:
+    flow: Flow
+    facts: Prerequisites
+    previous_wait: Row | None
+
+
 class StartStore(Repository):
     def attach(self, flow: Flow, ids: list[int]) -> None:
         # Only the not-yet-selected new Flow can acquire edges. Every target
@@ -83,45 +93,62 @@ class StartStore(Repository):
         )
         if count != len(ids):
             raise InvalidDependency()
-        FlowStore(self._db).defer_start(flow.id, self.read(flow.id).wait, delay=0)
 
-    def read(self, flow_id: int) -> Prerequisites:
-        facts = Prerequisites()
-        for row in self._db.all(
-            "SELECT f.id,f.current_attempt_id,f.state,f.history_only,f.archive_reason,f.repo,"
-            " (f.repo=child.repo AND f.installation_id=child.installation_id) AS same_scope,"
+    def snapshot(self) -> dict[int, PendingStart]:
+        """Read every active edge and each shared upstream once in the same snapshot."""
+        with self._db.read_snapshot() as tx:
+            rows = tx.all(
+                "SELECT f.* FROM flows f WHERE state='queued' AND NOT history_only"
+                " AND archive_reason IS NULL AND current_attempt_id IS NOT NULL"
+                " AND start_released_attempt_id IS NULL"
+                " AND EXISTS (SELECT FROM flow_start_dependencies WHERE flow_id=f.id) ORDER BY f.id"
+            )
+            if not rows:
+                return {}
+            nodes = {row["id"]: PendingStart(Flow.model_validate(row), Prerequisites(), row["start_wait"])
+                     for row in rows}
+            self.using(tx)._populate(nodes)
+            return nodes
+
+    def read(self, flow: Flow) -> Prerequisites:
+        node = PendingStart(flow, Prerequisites(), None)
+        self._populate({flow.id: node})
+        return node.facts
+
+    def _populate(self, nodes: dict[int, PendingStart]) -> None:
+        edges = self._db.all(
+            "SELECT flow_id,upstream_flow_id FROM flow_start_dependencies"
+            " WHERE flow_id=ANY(%s) ORDER BY flow_id,position", (list(nodes),),
+        )
+        ids = {edge["upstream_flow_id"] for edge in edges}
+        evidence = {row["id"]: row for row in self._db.all(
+            "SELECT f.id,f.current_attempt_id,f.state,f.history_only,f.archive_reason,f.repo,f.installation_id,"
             " a.delivery_state,a.delivery_pr_number,a.delivery_merged_at,a.delivery_merge_commit_sha,"
             " archive.metadata AS archive,correction.metadata AS correction"
-            " FROM flow_start_dependencies d JOIN flows child ON child.id=d.flow_id"
-            " JOIN flows f ON f.id=d.upstream_flow_id"
-            " JOIN attempts a ON a.id=f.current_attempt_id"
+            " FROM flows f JOIN attempts a ON a.id=f.current_attempt_id AND a.flow_id=f.id"
             " LEFT JOIN console_activity archive ON archive.flow_id=f.id AND archive.attempt_id=a.id"
             " AND archive.source='flow' AND archive.kind='archive'"
             " LEFT JOIN console_activity correction ON correction.flow_id=f.id AND correction.attempt_id=a.id"
             " AND correction.source='flow' AND correction.kind='archive_correction'"
-            " WHERE d.flow_id=%s ORDER BY d.position", (flow_id,),
-        ):
-            facts.observe(row)
-        if not facts.attempts:
-            raise InvalidDependency()
-        if not facts.wait.pending and not facts.wait.blocked:
-            facts.wait.baseline = BaselineWait(reason="checking")
-        return facts
+            " WHERE f.id=ANY(%s)", (list(ids),),
+        )}
+        for edge in edges:
+            node = nodes[edge["flow_id"]]
+            upstream = edge["upstream_flow_id"]
+            node.facts.observe(node.flow, upstream, evidence.get(upstream))
+        for node in nodes.values():
+            wait = node.facts.wait
+            if not wait.pending and not wait.blocked:
+                wait.baseline = BaselineWait(reason="checking")
 
-    def due(self) -> list[Flow]:
-        return self._db.all(
-            "SELECT * FROM flows WHERE start_wait IS NOT NULL AND state='queued' AND NOT history_only"
-            " AND start_check_at<=%s ORDER BY start_check_at,id LIMIT 32", (self._db.now(),), model=Flow,
-        )
-
-    def lock_current(self, flow: Flow, facts: Prerequisites) -> bool:
-        # No Worker is owned by a waiting Flow. Do not touch upstream worker
-        # slots or jobs. Lock all Flow rows in one order before comparing facts.
+    def lock_current(self, node: PendingStart) -> bool:
+        # Lock all related Flows in one order. Never hold these locks over remote I/O.
+        flow = node.flow
         self._db.all("SELECT id FROM flows WHERE id=ANY(%s) ORDER BY id FOR NO KEY UPDATE",
-                     ([flow.id, *facts.attempts],))
+                     ([flow.id, *node.facts.evidence],))
         return self._db.exists(
             "SELECT FROM flows WHERE id=%s AND current_attempt_id=%s AND state='queued'"
-            " AND NOT history_only AND archive_reason IS NULL AND start_wait IS NOT NULL"
-            " AND start_check_at=%s AND start_released_attempt_id IS NULL",
-            (flow.id, flow.required_attempt_id, flow.start_check_at),
-        ) and self.read(flow.id) == facts
+            " AND NOT history_only AND archive_reason IS NULL AND start_released_attempt_id IS NULL"
+            " AND repo=%s AND installation_id IS NOT DISTINCT FROM %s AND base_branch=%s",
+            (flow.id, flow.required_attempt_id, flow.repo, flow.installation_id, flow.base_branch),
+        ) and self.read(flow) == node.facts

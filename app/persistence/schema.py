@@ -463,10 +463,7 @@ CREATE TABLE IF NOT EXISTS flow_start_dependencies (
 );
 CREATE INDEX IF NOT EXISTS ix_start_upstream ON flow_start_dependencies(upstream_flow_id);
 ALTER TABLE flows ADD COLUMN IF NOT EXISTS start_wait JSONB,
-  ADD COLUMN IF NOT EXISTS start_check_at TIMESTAMPTZ,
   ADD COLUMN IF NOT EXISTS start_released_attempt_id BIGINT REFERENCES attempts(id);
-CREATE INDEX IF NOT EXISTS ix_start_due ON flows(start_check_at,id)
-  WHERE start_wait IS NOT NULL AND state='queued' AND NOT history_only;
 """
 
 SCHEMAS = (

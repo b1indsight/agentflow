@@ -46,9 +46,13 @@ def test_child_flow_ids_survive_upgrade_and_restart(store):
     sql_exec(store, "CREATE OR REPLACE FUNCTION console_refresh(identity bigint, baseline boolean DEFAULT false)"
                     " RETURNS void AS $$ BEGIN RETURN; END; $$ LANGUAGE plpgsql")
     sql_exec(store, "DROP TABLE flow_start_dependencies")
-    sql_exec(store, "ALTER TABLE flows DROP COLUMN child_flow_ids, DROP COLUMN start_check_at,"
+    sql_exec(store, "ALTER TABLE flows DROP COLUMN child_flow_ids,"
                     " DROP COLUMN start_wait, DROP COLUMN start_released_attempt_id")
     store.init_db()
+    assert not store.database.exists(
+        "SELECT FROM pg_attribute WHERE attrelid='flows'::regclass AND attname='start_check_at' AND NOT attisdropped"
+    )
+    assert sql_one(store, "SELECT to_regclass('ix_start_due') AS idx")["idx"] is None
     assert store.flows.get_flow(parent.id).child_flow_ids == [first.id]
     assert store.flows.get_flow(first.id).child_flow_ids == [first.id]
     console = ConsoleStore(store.database)

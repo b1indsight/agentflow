@@ -257,15 +257,22 @@ class FlowStore(Repository):
         lock = " FOR SHARE" if for_share else ""
         return self._db.one("SELECT * FROM flows WHERE id=%s" + lock, (flow_id,), model=Flow)
 
-    def defer_start(self, flow_id: int, wait: StartWait, *, delay: float) -> None:
+    def awaiting_start(self, flow_id: int) -> bool:
+        return self._db.exists(
+            "SELECT FROM flows f JOIN flow_start_dependencies d ON d.flow_id=f.id"
+            " WHERE f.id=%s AND f.start_released_attempt_id IS NULL", (flow_id,),
+        )
+
+    def set_start_wait(self, flow_id: int, wait: StartWait) -> None:
+        value = Jsonb(wait.model_dump())
         self._db.exec(
-            "UPDATE flows SET start_wait=%s,start_check_at=%s WHERE id=%s AND start_released_attempt_id IS NULL",
-            (Jsonb(wait.model_dump()), self._db.now() + timedelta(seconds=delay), flow_id),
+            "UPDATE flows SET start_wait=%s WHERE id=%s AND start_released_attempt_id IS NULL"
+            " AND start_wait IS DISTINCT FROM %s", (value, flow_id, value),
         )
 
     def release_start(self, flow: Flow) -> bool:
         return self._db.exec(
-            "UPDATE flows SET start_released_attempt_id=current_attempt_id,start_wait=NULL,start_check_at=NULL"
+            "UPDATE flows SET start_released_attempt_id=current_attempt_id,start_wait=NULL"
             " WHERE id=%s AND current_attempt_id=%s AND start_released_attempt_id IS NULL",
             (flow.id, flow.required_attempt_id),
         ) == 1

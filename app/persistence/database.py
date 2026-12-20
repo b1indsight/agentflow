@@ -452,7 +452,7 @@ class ControllerListener:
             del self._inference[event]
 
     async def run(self, notify_detail: Callable[[int], None], notify_resync: Callable[[], None],
-                  wake_workers: Callable[[], None]) -> None:
+                  wake_workers: Callable[[], None], wake_starts: Callable[[], None] = lambda: None) -> None:
         """Establish LISTEN before the first snapshot, and invalidate snapshots after a lost session."""
         delay = 1
         while True:
@@ -467,6 +467,7 @@ class ControllerListener:
                     for channel in (dispatch, inference, f"console_flow_{schema[0]}"):
                         await connection.execute(sql.SQL("LISTEN {}").format(sql.Identifier(channel)))
                     wake_workers()
+                    wake_starts()
                     # First connect and reconnect can both race a completion.
                     for event in self._inference:
                         event.set()
@@ -487,6 +488,7 @@ class ControllerListener:
                                 if job_id == identifier:
                                     event.set()
                         elif identifier > 0:
+                            wake_starts()
                             notify_detail(identifier)
             except (psycopg.Error, OSError) as error:
                 logger.warning("Controller LISTEN failed ({}); retrying in {} seconds", type(error).__name__, delay)

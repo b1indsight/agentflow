@@ -143,7 +143,7 @@ class ControlService:
                 )
             else:
                 if reason is ArchiveReason.SUCCEEDED:
-                    if fresh.start_check_at is not None:
+                    if FlowStore(tx).awaiting_start(fresh.id):
                         raise ValueError("cannot finish before start dependencies are satisfied")
                     if not summary.strip():
                         raise ValueError("successful completion requires a conclusion")
@@ -383,7 +383,7 @@ class ControlService:
                 if result_store_tx.retry_failed_effects(job.id):
                     return True
                 raise RetryRejected("retry_result_pending", "archive notification is awaiting reconciliation")
-            if fresh.start_check_at is not None:
+            if flows_tx.awaiting_start(fresh.id):
                 return False
             delivery = attempts_tx.get_delivery(fresh.id)
             if (StopStore(tx).has_pending(fresh.id)

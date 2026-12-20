@@ -40,10 +40,10 @@ class AttemptService:
             flow.id, coding_agent=coding_agent, coding_model=coding_model, created_at=started_at,
         )
         flow = self._flows.select_attempt(flow, attempt)
-        if flow.start_check_at is None:
+        if self._flows.awaiting_start(flow.id):
+            self._flows.set_start_wait(flow.id, StartStore(self._database).read(flow).wait)
+        else:
             self.enqueue_initial(flow, base_sha=base_sha)
-        elif not first:
-            self._flows.defer_start(flow.id, StartStore(self._database).read(flow.id).wait, delay=0)
         return flow
 
     def enqueue_initial(self, flow: Flow, payload: dict | None = None, *, base_sha: str | None = None) -> Job:
